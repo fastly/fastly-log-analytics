@@ -2459,6 +2459,86 @@ describe("adapter.ts Milestone 3 domain route dispatching", () => {
     }
   });
 
+  it("shares one follow-up budget across the split scans, so the split never reads more than a single follow-up may", async () => {
+    const detectors = ["low_and_slow", "stale_browser_version", "crawler_disparity"];
+    const mib = 1024 * 1024;
+    const budgets: number[] = [];
+    vi.mocked(ensureCloudRange).mockClear().mockImplementation(async (_from, _to, _signal, _datasets, options) => {
+      const projection = options?.projection;
+      const limit = projection?.maxBytes ?? 64 * mib;
+      // The combined scan and the per-IP scan (which reads `url`) are too big; each other scan needs 10 MiB.
+      const needed = projection?.columns.includes("url") ? 34 * mib : 10 * mib;
+      budgets.push(limit);
+      if (needed > limit) throw new CloudBudgetError("over", { unit: "bytes", needed, limit });
+      projection?.onMeasured?.(needed);
+      return getDuckDBEngine().readContext();
+    });
+    vi.mocked(cloudActiveLogFieldIds).mockResolvedValue(
+      new Set(["timestamp", "url", "ua", "referer", "ip", "resp_bytes"]),
+    );
+    try {
+      const res = await handleCloudAnalyticalRequest(new Request("http://localhost/api/insights", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-service-id": "svc-1", "x-flp-insights-followup": "1" },
+        body: JSON.stringify({ window_size_hrs: 24, baseline_hours: 168, filters: {},
+          end_time: "2026-11-06T00:00:00Z", detectors }),
+      }));
+      expect(res?.status).toBe(200);
+      const json = await res!.json() as {
+        insights: { id: string; not_evaluated?: unknown }[];
+        unevaluated_detectors: unknown[];
+      };
+      const card = (id: string) => json.insights.find((c) => c.id === id)!;
+      // The stale-browser scan takes 10 of the 16 MiB; the crawler scan no longer fits in the 6 MiB left.
+      expect(card("stale_browser_version").not_evaluated).toBeUndefined();
+      expect(card("low_and_slow").not_evaluated).toEqual(
+        { reason: "scan_budget", unit: "bytes", needed: 34 * mib, limit: 16 * mib });
+      expect(card("crawler_disparity").not_evaluated).toEqual(
+        { reason: "scan_budget", unit: "bytes", needed: 20 * mib, limit: 16 * mib });
+      expect(budgets.at(-1)).toBe(6 * mib);
+      expect(Math.max(...budgets)).toBe(16 * mib);
+    } finally {
+      vi.mocked(ensureCloudRange).mockReset().mockImplementation(async () => getDuckDBEngine().readContext());
+      vi.mocked(cloudActiveLogFieldIds).mockReset().mockImplementation(async () => new Set<string>());
+    }
+  });
+
+  it("stops splitting once the shared follow-up budget is spent", async () => {
+    const detectors = ["stale_browser_version", "crawler_disparity", "asn_metro_performance"];
+    const mib = 1024 * 1024;
+    let splitScans = 0;
+    vi.mocked(ensureCloudRange).mockClear().mockImplementation(async (_from, _to, _signal, _datasets, options) => {
+      const projection = options?.projection;
+      const limit = projection?.maxBytes ?? 64 * mib;
+      // The combined scan (user agents and ASNs together) needs 40 MiB; any single scan uses the whole 16 MiB.
+      const combined = Boolean(projection?.columns.includes("ua") && projection.columns.includes("asn"));
+      if (!combined) splitScans += 1;
+      const needed = combined ? 40 * mib : 16 * mib;
+      if (needed > limit) throw new CloudBudgetError("over", { unit: "bytes", needed, limit });
+      projection?.onMeasured?.(needed);
+      return getDuckDBEngine().readContext();
+    });
+    vi.mocked(cloudActiveLogFieldIds).mockResolvedValue(
+      new Set(["timestamp", "ua", "referer", "ip", "resp_bytes", "asn", "metro", "tcp_rtt", "country"]),
+    );
+    try {
+      const res = await handleCloudAnalyticalRequest(new Request("http://localhost/api/insights", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-service-id": "svc-1", "x-flp-insights-followup": "1" },
+        body: JSON.stringify({ window_size_hrs: 24, baseline_hours: 168, filters: {},
+          end_time: "2026-11-06T00:00:00Z", detectors }),
+      }));
+      const json = await res!.json() as { insights: { id: string; not_evaluated?: unknown }[] };
+      const evaluated = json.insights.filter((c) => c.not_evaluated === undefined).map((c) => c.id);
+      expect(evaluated).toHaveLength(1);
+      // The other two scans are not even planned once the budget is gone.
+      expect(splitScans).toBe(1);
+    } finally {
+      vi.mocked(ensureCloudRange).mockReset().mockImplementation(async () => getDuckDBEngine().readContext());
+      vi.mocked(cloudActiveLogFieldIds).mockReset().mockImplementation(async () => new Set<string>());
+    }
+  });
+
   it("loads /origin, /fastly-value, /assets-shield and /performance scans as their routes' column projections", async () => {
     const options = async (path: string, body?: Record<string, unknown>) => {
       vi.mocked(ensureCloudRange).mockClear();

@@ -918,6 +918,8 @@ const PREFETCH_PROJECTION_BYTES = 32 * 1024 * 1024;
 /** Bounded raw scan budget for /insights deferred-detector UI follow-ups. */
 const FOLLOWUP_PROJECTION_BYTES = 16 * 1024 * 1024;
 const FOLLOWUP_MAX_FILES = 64;
+/** What is left of one follow-up's byte budget while its detectors are read as several smaller scans. */
+type FollowUpBudget = { remaining: number; measured: number };
 
 function isReadOnlyCloudPost(path: string): boolean {
   return (
@@ -960,6 +962,7 @@ function isLocalScan(path: string, method: string): boolean {
 async function prepareInsightsScan(
   request: Request,
   entryMetaEpoch: number = currentStoreMetaEpoch(),
+  followUpBudget?: FollowUpBudget,
 ): Promise<Request> {
   assertAdapterEpoch(request, entryMetaEpoch);
   if (request.method !== "POST" || new URL(request.url).pathname !== "/api/insights") {
@@ -967,7 +970,7 @@ async function prepareInsightsScan(
   }
   const baseline = await cloudInsightsBaseline(request, entryMetaEpoch);
   assertAdapterEpoch(request, entryMetaEpoch);
-  return prepareCloudScan(request, baseline ?? undefined, entryMetaEpoch);
+  return prepareCloudScan(request, baseline ?? undefined, entryMetaEpoch, followUpBudget);
 }
 
 async function loadServiceRollupFlags(
@@ -1867,6 +1870,7 @@ async function prepareCloudScan(
   request: Request,
   insightBaseline?: RollupResult,
   entryMetaEpoch: number = currentStoreMetaEpoch(),
+  followUpBudget?: FollowUpBudget,
 ): Promise<Request> {
   assertAdapterEpoch(request, entryMetaEpoch);
   const engine = getDuckDBEngine();
@@ -2065,7 +2069,11 @@ async function prepareCloudScan(
     ...insights ? { projection: {
       columns: insightScanColumns(filters, detectors),
       ...request.headers.get("x-flp-cloud-prefetch") === "1" ? { maxBytes: PREFETCH_PROJECTION_BYTES } : {},
-      ...isBoundedFollowUp ? { maxBytes: FOLLOWUP_PROJECTION_BYTES, maxFiles: FOLLOWUP_MAX_FILES } : {},
+      ...isBoundedFollowUp ? {
+        maxBytes: Math.min(FOLLOWUP_PROJECTION_BYTES, followUpBudget?.remaining ?? FOLLOWUP_PROJECTION_BYTES),
+        maxFiles: FOLLOWUP_MAX_FILES,
+        ...followUpBudget ? { onMeasured: (bytes: number) => { followUpBudget.measured = bytes; } } : {},
+      } : {},
       // A detector follow-up reuses the window its summary pass already loaded with every insight column.
       ...wider ? { wider: {
         from: new Date(Date.parse(end) - Number(params.window_size_hrs ?? 24) * 3_600_000).toISOString(),
@@ -2707,9 +2715,10 @@ async function handleCloudRequestInner(
 /**
  * A detector follow-up is one section of an /insights page already rendered
  * from summaries: when its raw scan stays over budget after the baseline
- * ladder, it is retried as one smaller follow-up per coalesced scan, each
- * under the same budget, and only the detectors of scans still over budget
- * come back marked not evaluated instead of failing.
+ * ladder, it is retried as one smaller follow-up per coalesced scan. The scans
+ * share the budget of the one follow-up they replace, so the split never reads
+ * more than that follow-up could have; the detectors of scans that no longer
+ * fit come back marked not evaluated instead of failing.
  */
 async function insightsFollowUpOverBudget(
   request: Request,
@@ -2735,21 +2744,30 @@ async function insightsFollowUpOverBudget(
     unavailable_detectors?: unknown[];
   };
   const chunks = insightFollowUpChunks(body.detectors.map(String));
-  const evaluated: { envelope: FollowUpEnvelope; windowOnly: boolean }[] = [];
+  const evaluated: FollowUpEnvelope[] = [];
   const skipped: ReturnType<typeof insightsOverBudget>[] = [];
+  // Only a bounded follow-up (the page's) has a budget to share; an unbounded one keeps the general scan budget per scan.
+  const budget: FollowUpBudget | undefined = request.headers.get("x-flp-insights-followup") === "1"
+    ? { remaining: FOLLOWUP_PROJECTION_BYTES, measured: 0 } : undefined;
   // A single chunk is the request that just failed.
   for (const chunk of chunks.length > 1 ? chunks : []) {
     let detail = error.detail;
     let read: DuckDBReadContext | undefined;
+    if (budget && budget.remaining <= 0) {
+      skipped.push(insightsOverBudget({ ...body, detectors: chunk.ids } as OverBudgetBody, detail));
+      continue;
+    }
     try {
       const headers = new Headers(request.headers);
       if (chunk.windowOnly) headers.set("x-flp-insights-window-only", "1");
+      if (budget) budget.measured = 0;
       const prepared = await prepareInsightsScan(new Request(request.url, {
         method: request.method,
         headers,
         signal: request.signal,
         body: JSON.stringify({ ...body, detectors: chunk.ids }),
-      }), entryMetaEpoch);
+      }), entryMetaEpoch, budget);
+      if (budget) budget.remaining -= budget.measured;
       assertAdapterEpoch(prepared, entryMetaEpoch);
       read = cloudReadContext(prepared);
       const response = await withRawWindow(
@@ -2759,12 +2777,19 @@ async function insightsFollowUpOverBudget(
       read.assertCurrent();
       assertAdapterEpoch(prepared, entryMetaEpoch);
       if (response?.ok) {
-        evaluated.push({ envelope: (await response.json()) as FollowUpEnvelope, windowOnly: chunk.windowOnly });
+        evaluated.push((await response.json()) as FollowUpEnvelope);
         continue;
       }
     } catch (chunkError) {
       if (!(chunkError instanceof CloudBudgetError)) throw chunkError;
-      detail = chunkError.detail ?? detail;
+      // What this scan needs on top of the scans already read, against the whole follow-up budget.
+      detail = budget && chunkError.detail?.unit === "bytes"
+        ? {
+          unit: "bytes",
+          needed: FOLLOWUP_PROJECTION_BYTES - budget.remaining + chunkError.detail.needed,
+          limit: FOLLOWUP_PROJECTION_BYTES,
+        }
+        : chunkError.detail ?? detail;
     } finally {
       read?.release?.();
     }
@@ -2774,10 +2799,9 @@ async function insightsFollowUpOverBudget(
     console.warn(`flp: /insights ${body.detectors.join(", ")} not evaluated: ${error.message}`);
     return jsonResponse(insightsOverBudget(body as OverBudgetBody, error.detail), request);
   }
-  // The shortest raw baseline any scan applied is the one the page reports.
-  const frame = evaluated.filter((entry) => !entry.windowOnly).map((entry) => entry.envelope)
-    .sort((a, b) => a.baseline_hours - b.baseline_hours)[0] ?? evaluated[0].envelope;
-  const envelopes = evaluated.map((entry) => entry.envelope);
+  // Every scan covers the same selected window and baseline, so any envelope frames the answer.
+  const frame = evaluated[0];
+  const envelopes = evaluated;
   const byId = new Map<string, InsightCard>();
   for (const card of [...envelopes, ...skipped].flatMap((envelope) => envelope.insights)) byId.set(card.id, card);
   const unsupported = envelopes.flatMap((envelope) => envelope.unsupported_detectors ?? []);

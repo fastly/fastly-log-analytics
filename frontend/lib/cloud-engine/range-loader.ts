@@ -281,6 +281,8 @@ export async function ensureCloudRange(
       preferWholeUpToBytes?: number;
       maxBytes?: number;
       maxFiles?: number;
+      /** Called once a load is within budget, with the bytes it was budgeted on, so a caller can share one budget across loads. */
+      onMeasured?: (bytes: number) => void;
       wider?: { from: string; columns: readonly string[] };
     };
   } = {},
@@ -657,6 +659,7 @@ export async function ensureCloudRange(
           return total + (willFetchWhole ? file.size : plannedRangeBytes);
         }, 0);
         if (wireNeeded > byteLimit) throw overBudget({ unit: "bytes", needed: wireNeeded, limit: byteLimit });
+        projection?.onMeasured?.(Math.max(needed, wireNeeded));
       }
       const progress = { phase: "files" as const, cached: 0, toFetch: activeFiles.length,
         toDecode: 0, done: 0, downloadedBytes: 0, cachedBytes: 0 };

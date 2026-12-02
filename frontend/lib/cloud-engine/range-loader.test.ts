@@ -187,6 +187,25 @@ describe("Cloud first-page analytical range loading", () => {
     read.release?.();
   });
 
+  it("reports the bytes a projected load is budgeted on, and nothing when it is over budget", async () => {
+    const { fullBytes } = projectedFiles(4);
+    const measured = vi.fn();
+    const read = await ensureCloudRange(from, to, signal, ["request"], {
+      projection: { columns: ["timestamp", "status", "cache"], maxBytes: fullBytes / 4, onMeasured: measured },
+    });
+    read.release?.();
+    expect(measured).toHaveBeenCalledTimes(1);
+    const bytes = measured.mock.calls[0][0] as number;
+    expect(bytes).toBeGreaterThan(0);
+    expect(bytes).toBeLessThanOrEqual(fullBytes / 4);
+
+    const rejected = vi.fn();
+    await expect(ensureCloudRange(from, to, signal, ["request"], {
+      projection: { columns: ["timestamp", "status", "cache", "ua", "referer"], maxBytes: 4096, onMeasured: rejected },
+    })).rejects.toBeInstanceOf(CloudBudgetError);
+    expect(rejected).not.toHaveBeenCalled();
+  });
+
   it("reads small closed-hour files whole in one request each, without footer or column ranges", async () => {
     Object.assign(wholeReadLimits, DEFAULT_WHOLE_READ_LIMITS);
     const { entries, ranges, fullBytes } = projectedFiles(3);
