@@ -16,7 +16,7 @@ Shared range and filter parameters (see [dashboard.md](dashboard.md)) plus compo
 - **PoP health heatmap** (data fed via `POST /api/network/bundle` `pop_health` section).
 - **ASN Health Score over Time** heatmap, **ASN Performance Leaderboard**, **Metro / Region Leaderboard**.
 - **Network Quality**: Avg RTT by Country / ASN / Region (country selectable, default `US`) / POP, and an RTT vs TTFB scatter. Clicking a bar adds the matching filter.
-- **Shielding Analysis** and Edge-to-Shield transit map, with a minimum-request threshold; rows with fewer than 30 requests are not graded.
+- **Shielding Analysis** and Edge-to-Shield transit map, with a selectable minimum-request threshold (`SHIELDING_MIN_REQUESTS_DEFAULT = 10` in the UI, `min_requests = 30` backend/help default); rows below the threshold are not graded.
 - If the health response has `available: false`, the page shows "Network Metrics Unavailable" with the server's `reason`.
 
 ## Roles
