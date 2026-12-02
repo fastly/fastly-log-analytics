@@ -95,7 +95,10 @@ def install_clickhouse_schema(client: HttpClickHouseClient | None = None) -> Non
                 "SELECT part_name FROM system.parts_columns "
                 "WHERE database = currentDatabase() AND table = 'request_facts' "
                 "AND column = '_cf_sample_prob' AND active = 1"
-                ")) AS with_col "
+                ")) AS with_col, "
+                "(SELECT count() FROM system.mutations "
+                "WHERE database = currentDatabase() AND table = 'request_facts' "
+                "AND is_done = 0 AND command LIKE '%_cf_sample_prob%') AS pending_muts "
                 "FROM system.parts "
                 "WHERE database = currentDatabase() AND table = 'request_facts' AND active = 1"
             )
@@ -104,11 +107,11 @@ def install_clickhouse_schema(client: HttpClickHouseClient | None = None) -> Non
         if part_rows and isinstance(part_rows, list) and isinstance(part_rows[0], dict):
             active_parts = int(part_rows[0].get("active_parts") or 0)
             with_col = int(part_rows[0].get("with_col") or 0)
-            if active_parts > 0 and with_col < active_parts:
+            pending_muts = int(part_rows[0].get("pending_muts") or 0)
+            if active_parts > 0 and with_col < active_parts and pending_muts == 0:
                 try:
                     client.execute(
-                        "ALTER TABLE request_facts MATERIALIZE COLUMN _cf_sample_prob "
-                        "SETTINGS mutations_sync=1, max_execution_time=25"
+                        "ALTER TABLE request_facts MATERIALIZE COLUMN _cf_sample_prob SETTINGS mutations_sync=0"
                     )
                 except Exception as exc:
                     logging.getLogger(__name__).warning("Failed to materialize _cf_sample_prob: %s", exc)

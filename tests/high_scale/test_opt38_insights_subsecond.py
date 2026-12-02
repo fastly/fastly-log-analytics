@@ -429,14 +429,23 @@ def test_install_clickhouse_schema_materializes_cf_sample_prob_when_parts_missin
     executed: list[str] = []
 
     class _FakeCH:
+        def __init__(self, pending_muts: int = 0) -> None:
+            self.pending_muts = pending_muts
+
         def execute(self, stmt: str) -> list[dict[str, Any]]:
             executed.append(stmt)
             if "system.parts_columns" in stmt:
-                return [{"active_parts": 4, "with_col": 1}]
+                return [{"active_parts": 4, "with_col": 1, "pending_muts": self.pending_muts}]
             return []
 
-    install_clickhouse_schema(_FakeCH())
-    assert any("ALTER TABLE request_facts MATERIALIZE COLUMN _cf_sample_prob" in s for s in executed)
+    install_clickhouse_schema(_FakeCH(pending_muts=0))
+    assert any(
+        "ALTER TABLE request_facts MATERIALIZE COLUMN _cf_sample_prob SETTINGS mutations_sync=0" in s for s in executed
+    )
+
+    executed.clear()
+    install_clickhouse_schema(_FakeCH(pending_muts=1))
+    assert not any("MATERIALIZE COLUMN" in s for s in executed)
 
 
 def test_meta_wait_and_hour_history_cache_reuse_and_delete_invalidation(
@@ -538,7 +547,12 @@ def test_meta_wait_and_hour_history_cache_reuse_and_delete_invalidation(
     second_sql = seen_history_sqls[-1]
     oldest_cached_hour = int((now - timedelta(hours=36)).timestamp())
     assert f"toDateTime({oldest_cached_hour}" not in second_sql
-    assert "min(earliest) AS earliest" in second_sql
+    assert "min(h_earliest) AS earliest" in second_sql
+    assert "groupArray(h_earliest) AS hour_earliest" in second_sql
+    assert "groupArray(h_min_prob) AS hour_min_probs" in second_sql
+    assert "groupArray(earliest)" not in second_sql
+    assert "groupArray(min_sample_prob)" not in second_sql
+    assert "groupArray(window_total)" not in second_sql
 
     # delete_batch_rows invalidates hour cache so full range is queried again
     client.delete_batch_rows("request_facts", "11111111-1111-4111-8111-111111111111")
@@ -670,5 +684,117 @@ def test_shield_path_degradation_chdb_parity() -> None:
         assert float(res[0]["b_p50"]) == pytest.approx(10.0)
         assert float(res[0]["w_p50"]) == pytest.approx(250.0)
         assert float(res[0]["w_cnt"]) == 8.0
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def test_sec_combined_overview_avoids_outer_custom_fields_references(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from backend.high_scale import security as hs_security
+
+    seen: list[str] = []
+
+    class _FakeRealCHClient(_FakeClickHouseClient):
+        def __init__(self) -> None:
+            def _handler(sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
+                seen.append(sql)
+                if "/* hs_security:overview_5in1 */" in sql:
+                    return [
+                        {
+                            "bucket_ts": 1_790_002_800,
+                            "total_rows": 100,
+                            "tls_populated": 40,
+                            "ipv6_rows": 25,
+                            "h_map": {"0-256B": 100},
+                            "c_map": {"1 (New)": 100},
+                            "p_map": {},
+                        }
+                    ]
+                return []
+
+            super().__init__(_handler)
+            self._http = SimpleNamespace(_transport=object())
+
+    hs_security._security_memo.cache.clear()
+    monkeypatch.setattr("backend.config.get_ngwaf_workspace_id", lambda *_args, **_kwargs: "")
+    client = _FakeRealCHClient()
+    end = datetime(2026, 9, 21, 16, 0, tzinfo=UTC)
+    start = end - timedelta(hours=1)
+    svc = HighScaleService(
+        service_id="svc-sec-overview-outer",
+        client=client,
+        cursor_secret=b"opt38-sec-secret-32-bytes-long!!",
+        request_watermark=lambda: end,
+    )
+    res = hs_security.security_aggregates(
+        svc,
+        SimpleNamespace(filters={}, bucket_seconds=3600),
+        start.isoformat(),
+        end.isoformat(),
+        sections={"fingerprint_coverage", "req_size_dist", "ipv6_adoption", "proxy_dist", "conn_reuse_dist"},
+    )
+    overview_sql = next(q for q in seen if "/* hs_security:overview_5in1 */" in q)
+    outer_select = overview_sql.split("FROM (SELECT", 1)[0]
+    assert "custom_fields[" not in outer_select
+    assert "countIf(has_tls) AS tls_populated" in outer_select
+    assert "countIf(is_v6) AS ipv6_rows" in outer_select
+    assert res.model_dump()["fingerprint_coverage"]["tls_ciphers_sha"] == 0.4
+
+
+def test_insights_history_and_security_overview_chdb_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from backend.high_scale import security as hs_security
+    from tests.high_scale.test_schema import _CH_SKIP, NOW, SERVICE, _Fixture, _make_client
+
+    if _CH_SKIP.args[0]:
+        pytest.skip(_CH_SKIP.kwargs.get("reason", "chdb not installed"))
+
+    import shutil
+    import tempfile
+    from pathlib import Path
+
+    monkeypatch.setattr("backend.config.load_config", lambda _sid: {})
+    monkeypatch.setattr("backend.config.active_log_field_ids", lambda _cfg: ALL_FIELDS)
+    evaluator._INSIGHTS_CACHE.clear()
+    evaluator._INSIGHTS_TELEMETRY_CACHE.clear()
+    evaluator._INSIGHTS_PARTIAL_CACHE.clear()
+    evaluator._INSIGHTS_HISTORY_CACHE.clear()
+    evaluator._INSIGHTS_COVERAGE_CACHE.clear()
+    evaluator._INSIGHTS_HOUR_HISTORY_CACHE.clear()
+
+    tmpdir = tempfile.mkdtemp(prefix="fdt_hist_sec_chdb_")
+    try:
+        fx = _Fixture(Path(tmpdir))
+        rows = [
+            fx.request(NOW - timedelta(minutes=15), "/a", tls_ciphers_sha="sha-1", is_ipv6="1"),
+            fx.request(NOW - timedelta(hours=3), "/b", tls_ciphers_sha="", is_ipv6="0"),
+        ]
+        fx.insert("request_facts", "request", rows)
+        client = _make_client(fx.seed)
+        try:
+            svc = HighScaleService(
+                service_id=SERVICE,
+                client=client,
+                cursor_secret=b"opt38-chdb-hist-sec-32-bytes!!!!",
+                request_watermark=lambda: NOW,
+            )
+            payload, _partial = evaluator._evaluate(
+                svc, 1.0, 24.0, None, NOW.isoformat(), False, "", {}, frozenset(ALL_FIELDS)
+            )
+            assert isinstance(payload, dict)
+
+            scope = hs_security._scope(
+                svc,
+                SimpleNamespace(filters={}, bucket_seconds=3600),
+                (NOW - timedelta(hours=24)).isoformat(),
+                NOW.isoformat(),
+            )
+            sec_out = hs_security._sec_combined_overview(svc, scope, None)
+            assert sec_out["fingerprint_coverage"]["tls_ciphers_sha"] == pytest.approx(0.5)
+            assert sec_out["ipv6_adoption"]
+        finally:
+            client.close()
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
