@@ -205,6 +205,7 @@ import {
 } from "./usage/summary";
 import { handleValueRequest, queryValueSummaryChunked, valueScanColumns, type ValueQueryParams } from "./value";
 import { valueRollupEligible } from "./value-rollup";
+import { hasFilterValues } from "./rollup-sections";
 import {
   useDebugStore,
   useFilterStore,
@@ -2163,10 +2164,10 @@ async function prepareCloudScan(
     serviceId: decodedServiceId, customFields,
     ...insights ? { projection: {
       columns: insightScanColumns(filters, detectors),
+      ...(isBoundedFollowUp || hasFilterValues(filters) ? { maxFiles: FOLLOWUP_MAX_FILES } : {}),
       ...request.headers.get("x-flp-cloud-prefetch") === "1" ? { maxBytes: PREFETCH_PROJECTION_BYTES } : {},
       ...isBoundedFollowUp ? {
         maxBytes: Math.min(FOLLOWUP_PROJECTION_BYTES, followUpBudget?.remaining ?? FOLLOWUP_PROJECTION_BYTES),
-        maxFiles: FOLLOWUP_MAX_FILES,
         ...followUpBudget ? { onMeasured: (bytes: number) => { followUpBudget.measured = bytes; } } : {},
       } : {},
       // A detector follow-up reuses the window its summary pass already loaded with every insight column.
@@ -4002,10 +4003,8 @@ async function dispatchCloudRequest(
       return jsonResponse(computed, request, usageDebug(computed.source === "fastly" ? computed.data.length : 0));
     }
 
-    // Shares the Compute charts' Platform Metrics read; resolves to null (logged lines) on failure.
-    const costBilling = pathname === "/api/usage/current-storage"
-      ? usageComputeBilling({ from: fromMs, to: toMs }, request.signal)
-      : Promise.resolve(null);
+    // Shares the Compute and front CDN stats read; resolves to null on failure.
+    const costBilling = usageComputeBilling({ from: fromMs, to: toMs }, request.signal);
     const summaryRef: { current?: ReturnType<typeof fetchUsageSummary> } = {};
     // Start the 30-day lifecycle reads before fetchUsageSummary so their settings.then()
     // registers the wider fos_usage read first and fetchUsageSummary slices from it.
@@ -4067,6 +4066,8 @@ async function dispatchCloudRequest(
         summary,
         storageBilling: resolvedStorageBilling,
         billing: resolvedBilling,
+        cdnBandwidthByHour: resolvedBilling?.cdnBandwidthByHour,
+        cdnRequestsByHour: resolvedBilling?.cdnRequestsByHour,
         omitIntervals,
       });
       if (usageEndpointsCache.has(endpointsCacheKey)) {

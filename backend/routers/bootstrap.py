@@ -785,7 +785,7 @@ def _resolve_schema_for_source(request: Request, source: dict, *, stats: bool = 
     from backend import config as svcconfig
 
     cached_status = svcconfig.get_status(source["name"])
-    if cached_status and "schema" in cached_status and (stats or cached_status["schema"]):
+    if cached_status and cached_status.get("schema"):
         return cached_status["schema"]
 
     catalog_fields = _compute_log_fields_catalog(source.get("service_id") or source["name"]).get("fields", [])

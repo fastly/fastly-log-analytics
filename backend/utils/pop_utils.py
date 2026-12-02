@@ -152,11 +152,16 @@ def get_pop_location_map() -> dict[str, dict]:
         for p in resp_data:
             if not isinstance(p, dict) or not p.get("code"):
                 continue
-            shield_parts = str(p.get("shield") or "").split("-")
+            code = str(p["code"]).upper()
+            name = str(p.get("name") or "")
+            shield_raw = str(p.get("shield") or "")
+            if not shield_raw and name.upper() == code:
+                continue
+            shield_parts = shield_raw.split("-")
             region = shield_parts[1] if len(shield_parts) == 3 else ""
             country = shield_parts[-1] if len(shield_parts) >= 2 else ""
-            result[str(p["code"]).upper()] = {
-                "city": str(p.get("name") or ""),
+            result[code] = {
+                "city": name,
                 "region": region,
                 "country": country,
             }

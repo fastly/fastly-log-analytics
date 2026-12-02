@@ -81,6 +81,7 @@ export class QueryConsolidator {
         : "";
 
     const hasWindowQualify = this.targets.some((t) => Boolean(t.orderBy || t.limit));
+    const rankArms: string[] = [];
     const qualifyClauses = hasWindowQualify
       ? this.targets.map((t) => {
           let clause = `grouping_key = '${t.key}'`;
@@ -89,15 +90,23 @@ export class QueryConsolidator {
               ? this.rewriteExpr(t.orderBy, t.key, Object.keys(t.metrics))
               : "";
             const orderPart = rewrittenOrder ? ` ORDER BY ${rewrittenOrder}` : "";
+            const rnExpr = `ROW_NUMBER() OVER (PARTITION BY grouping_key${orderPart})`;
+            if (rewrittenOrder) {
+              rankArms.push(`WHEN grouping_key = '${t.key}' THEN ${rnExpr}`);
+            }
             const limitPart =
               t.limit !== undefined ? ` <= ${Math.max(0, Math.trunc(t.limit))}` : " <= 1000000";
-            clause = `(${clause} AND ROW_NUMBER() OVER (PARTITION BY grouping_key${orderPart})${limitPart})`;
+            clause = `(${clause} AND ${rnExpr}${limitPart})`;
           }
           return clause;
         })
       : [];
     const qualifyExpr =
       qualifyClauses.length > 0 ? `QUALIFY ${qualifyClauses.join(" OR ")}` : "";
+    const rankSelect =
+      rankArms.length > 0 ? `, CASE ${rankArms.join(" ")} ELSE 0 END AS __consolidator_rank` : "";
+    const orderByExpr =
+      rankArms.length > 0 ? "ORDER BY grouping_key ASC, __consolidator_rank ASC" : "";
 
     const sql = `
       WITH grouped AS (
@@ -110,9 +119,10 @@ export class QueryConsolidator {
         ${fromWhere}
         GROUP BY GROUPING SETS (${sets.join(", ")})
       )
-      SELECT * FROM grouped
+      SELECT *${rankSelect} FROM grouped
       ${havingOr}
       ${qualifyExpr}
+      ${orderByExpr}
     `;
 
     let rows: Record<string, unknown>[];

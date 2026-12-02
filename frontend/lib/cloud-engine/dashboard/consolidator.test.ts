@@ -50,6 +50,22 @@ test("QueryConsolidator consolidates multiple queries into one pass with mixed o
     const out2 = await noWindow.execute(`FROM my_test_logs`);
     expect(out2.b).toEqual([{ total: 65 }]);
     expect(out2.a).toHaveLength(3);
+
+    await engine.executeSql(`CREATE TABLE my_order_logs (asn VARCHAR, ms INT)`);
+    await engine.executeSql(
+      `INSERT INTO my_order_logs VALUES ('AS1', 10), ('AS1', 20), ('AS2', 500), ('AS2', 600), ('AS3', 100)`,
+    );
+    const ordered = new QueryConsolidator(interceptingEngine);
+    ordered.add({
+      key: "top_asns",
+      dimensions: ["asn"],
+      metrics: { p99: "MAX(ms)" },
+      orderBy: "p99 DESC NULLS LAST, asn ASC",
+      limit: 3,
+    });
+    ordered.add({ key: "totals", dimensions: [], metrics: { cnt: "COUNT(*)::BIGINT" } });
+    const out3 = await ordered.execute(`FROM my_order_logs`);
+    expect(out3.top_asns.map((r) => r.asn)).toEqual(["AS2", "AS3", "AS1"]);
   } finally {
     await engine.reset();
   }

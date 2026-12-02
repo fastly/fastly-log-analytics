@@ -2242,7 +2242,7 @@ describe("adapter.ts domain route dispatching", () => {
     expect(vi.mocked(ensureCloudRange).mock.calls[0][0]).toBe(new Date(Date.parse(end) - 24 * 3_600_000).toISOString());
     expect(vi.mocked(ensureCloudRange).mock.calls[0][4]?.projection).toMatchObject({
       maxBytes: 16 * 1024 * 1024,
-      maxFiles: 64,
+      maxFiles: 512,
     });
 
     // Mixed INSIGHTS_DEFERRED UI follow-up skips summary merge and reads the selected 168h baseline (192h total).
@@ -2267,7 +2267,7 @@ describe("adapter.ts domain route dispatching", () => {
     expect(vi.mocked(ensureCloudRange).mock.calls[0][0]).toBe(new Date(Date.parse(end) - 192 * 3_600_000).toISOString());
     expect(vi.mocked(ensureCloudRange).mock.calls[0][4]?.projection).toMatchObject({
       maxBytes: 16 * 1024 * 1024,
-      maxFiles: 64,
+      maxFiles: 512,
     });
   });
 

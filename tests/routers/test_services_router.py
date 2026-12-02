@@ -628,6 +628,30 @@ def test_get_enriched_services_normalizes_legacy_and_custom_snapshot_interval():
     assert by_id["svc_custom"]["cron_sync"]["snapshot_interval_minutes"] == 60
 
 
+@pytest.mark.no_postgres
+def test_get_enriched_services_reads_high_scale_row_count_when_storage_mode_defaults_cloud():
+    from unittest.mock import MagicMock
+
+    from backend.services.service_manager import get_enriched_services
+
+    cfg = {"service_id": "svc_hs_1", "name": "HS", "storage_mode": "cloud"}
+    fake_reg = MagicMock()
+    fake_reg.resolve.return_value = MagicMock(service_id="svc_hs_1")
+    with (
+        patch("backend.services.service_manager.svcconfig.list_configs", return_value=[cfg]),
+        patch("backend.services.service_manager.svcconfig.refresh_all_service_names", return_value={"svc_hs_1": "HS"}),
+        patch("backend.services.service_manager.svcconfig.get_status", return_value={"local_rows": 0}),
+        patch("backend.services.service_manager._get_dir_stats", return_value=(0, 0)),
+        patch("backend.high_scale.ingest_controller.get_high_scale_service_registry", return_value=fake_reg),
+        patch(
+            "backend.high_scale.dashboard.header_metrics",
+            return_value={"request": {"total_rows": 7_966_587}},
+        ),
+    ):
+        services = get_enriched_services()
+    assert services[0]["log_row_count"] == 7_966_587
+
+
 def test_write_service_config_persists_and_preserves_snapshot_interval_minutes():
     from backend import config as svcconfig
     from backend.provision.orchestrator import write_service_config

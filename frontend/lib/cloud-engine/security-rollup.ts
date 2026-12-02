@@ -73,7 +73,7 @@ const IPV6_TRUE = new Set(["1", "true", "t", "yes"]);
 const GROUPS = ["overview", "time_series", "bins", "dim_totals", "field_totals", "all_fields"];
 const PROXY_COLUMNS = ["ip", "asn", "rtt_min", "tcp_rtt", "lat_sum", "lon_sum", "pop"];
 const ONLY: Record<string, readonly string[]> = {
-  count: ["all_fields", "field_totals", "bot_ua"],
+  count: ["all_fields", "field_totals", "bot_ua", "dim_totals"],
   requests: ["overview", "time_series", "bins", "bot_ua"],
   ip_sketch: ["all_fields_ip"],
   value_max: ["header_ip"],

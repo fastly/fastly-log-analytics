@@ -380,3 +380,43 @@ def test_security_combined_ngwaf_falls_back_to_postgres_when_clickhouse_unenrich
     assert dumped["ngwaf_verified_bots_ts"] == [
         {"time": "2026-09-21T14:13:20Z", "bot_name": "OpenAI SearchBot", "count": 4}
     ]
+
+
+def test_network_bundle_forwards_filters_to_pop_health() -> None:
+    from types import SimpleNamespace
+
+    from backend.high_scale import network as hs_network
+
+    captured: dict[str, Any] = {}
+
+    def _fake_pop(service, start_time, end_time, *, filters=None, **_kwargs):
+        captured["filters"] = filters
+        return hs_network.PopHealthListResponse(data=[], _approx=False)
+
+    client = _FakeRealClickHouseClient(lambda _s, _p: [])
+    req = SimpleNamespace(
+        filters={"country": {"mode": "include", "values": ["US"]}},
+        metric="health_score",
+        bucket_seconds=3600,
+        top_n=30,
+        map_asn="all",
+        region_country="US",
+        sections=["pop_health"],
+    )
+    with patch.object(hs_network, "get_pop_health", side_effect=_fake_pop):
+        hs_network.network_bundle(
+            _service(client, "svc-net-pop-flt"),
+            req,
+            "2026-09-21T00:00:00Z",
+            "2026-09-22T00:00:00Z",
+        )
+    assert captured["filters"] == req.filters
+
+
+def test_pop_location_map_skips_code_only_bundled_entries() -> None:
+    from backend.utils import pop_utils
+
+    pop_utils._loc_cache.clear()
+    with patch("backend.utils.pop_utils.get_pop_locations", return_value=[{"code": "LGA", "name": "LGA"}]):
+        assert pop_utils.get_pop_location_map() == {}
+    pop_utils._loc_cache.clear()

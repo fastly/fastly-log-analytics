@@ -1421,6 +1421,10 @@ def network_quality(
             def _bar(group_expr: str, extra_where: str = "") -> list[dict]:
                 q_span_s = (end - start).total_seconds() if start is not None and end is not None else 0.0
                 scale_factor = _network_sample_stride(q_span_s) if is_real_ch else 1
+                if scale_factor > 1 and _hs_window_small_enough_for_exact(
+                    service.client, service.service_id, start, end
+                ):
+                    scale_factor = 1
                 hash_clause = _network_time_sample_clause(scale_factor, start=start, end=end)
                 if is_real_ch and group_expr != _ASN:
                     sql = (
@@ -1465,6 +1469,10 @@ def network_quality(
                 )
                 q_span_s = (end - start).total_seconds() if start is not None and end is not None else 0.0
                 region_scale = _network_sample_stride(q_span_s)
+                if region_scale > 1 and _hs_window_small_enough_for_exact(
+                    service.client, service.service_id, start, end
+                ):
+                    region_scale = 1
                 region_hash = _network_time_sample_clause(region_scale, start=start, end=end)
                 want_pop_rollup = pop_rollup_sink is not None or (
                     pop_rollup_cache_key is not None and _pop_rollup_cache.get(pop_rollup_cache_key) is None
@@ -2156,6 +2164,10 @@ def get_transport_metrics(
             if is_real_ch:
                 tr_span_s = (end - start).total_seconds() if start is not None and end is not None else 0.0
                 scale_factor = _network_sample_stride(tr_span_s)
+                if scale_factor > 1 and _hs_window_small_enough_for_exact(
+                    service.client, service.service_id, start, end
+                ):
+                    scale_factor = 1
                 hash_clause = _network_time_sample_clause(scale_factor, start=start, end=end)
                 pop_fact_cache_key = _pop_fact_key(service, start, end, filters) if not filter_sql else None
                 want_pop_fact = not filter_sql and (
@@ -2373,6 +2385,7 @@ def network_bundle(
                     service,
                     _range_value(start_time),
                     _range_value(end_time),
+                    filters=req.filters,
                     pop_rollup_fut=pop_rollup_fut,
                     pop_fact_fut=pop_fact_fut,
                 ),

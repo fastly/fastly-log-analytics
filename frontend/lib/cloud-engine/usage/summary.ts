@@ -2028,6 +2028,7 @@ export interface ComputeBilling {
   computeBandwidthBytes: number;
   /** Front-service CDN requests; null when the front service was not read. */
   cdnRequests: number | null;
+  cdnRequestsByHour?: Array<{ t: number; requests: number }>;
   kvClassA: number;
   kvClassB: number;
   kvStorageGb?: number | null;
@@ -2199,6 +2200,17 @@ export function parseComputeBilling(raw: unknown): ComputeBilling {
             (b) => ({
               t: num(b, "start_time", "billing.bandwidth_buckets") * 1000,
               bytes: num(b, "bandwidth", "billing.bandwidth_buckets"),
+            }),
+          ),
+        ];
+      }
+      if (Array.isArray(service.requests_buckets)) {
+        billing.cdnRequestsByHour = [
+          ...(billing.cdnRequestsByHour ?? []),
+          ...(service.requests_buckets as Record<string, unknown>[]).map(
+            (b) => ({
+              t: num(b, "start_time", "billing.requests_buckets") * 1000,
+              requests: num(b, "requests", "billing.requests_buckets"),
             }),
           ),
         ];

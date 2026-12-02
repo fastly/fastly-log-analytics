@@ -2756,6 +2756,7 @@ def test_enrichment_tags_events_whose_waf_req_id_is_in_the_bot_cache():
     tagged, unknown, bare = events
     assert tagged["_ngwaf_bot_name"] == "bingbot" and tagged["ngwaf_bot_verification_state"] == "verified"
     assert persisted_fact_fields(tagged) == {
+        "waf_req_id": "req-1",
         "ngwaf_bot": "bingbot",
         "ngwaf_bot_category": "search",
         "ngwaf_wellknown_bot": "bing",

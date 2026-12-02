@@ -230,6 +230,15 @@ def test_bootstrap_falls_back_to_live_schema_when_cache_empty(client, test_servi
     assert resp.status_code == 200 and isinstance(resp.json()["schema"], list)
 
 
+def test_schema_endpoint_falls_back_to_catalog_when_cached_schema_is_empty(client, tmp_path, monkeypatch):
+    _seed_active_service(monkeypatch, tmp_path, {"status": {"schema": []}})
+    resp = client.get(f"/api/schema?service_id={MOCK_SERVICE_ID}")
+    assert resp.status_code == 200
+    cols = resp.json().get("schema") or []
+    assert len(cols) > 0
+    assert any(c.get("name") == "timestamp" for c in cols)
+
+
 def test_bootstrap_includes_custom_dashboard_cards_when_configured(client, tmp_path, monkeypatch):
     cfs = [
         {

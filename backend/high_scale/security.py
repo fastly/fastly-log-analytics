@@ -733,7 +733,12 @@ def _populate_sec_memo_bundle(sec_base_key: str | None, bundle: dict[str, Any]) 
 
 
 def _sec_combined_ngwaf(
-    service: HighScaleService, scope: _Scope, bucket_seconds: int, sec_base_key: str | None
+    service: HighScaleService,
+    scope: _Scope,
+    bucket_seconds: int,
+    sec_base_key: str | None,
+    *,
+    allow_unenriched_fallback: bool = True,
 ) -> dict[str, Any]:
     sql = (
         f"SELECT intDiv(toUnixTimestamp(event_timestamp), {bucket_seconds}) * {bucket_seconds} AS bucket_ts, "
@@ -770,7 +775,7 @@ def _sec_combined_ngwaf(
         cat = str(r.get("bot_cat") or "")
         if cat and bot_name not in bot_cat:
             bot_cat[bot_name] = cat
-    if not rows and is_real_clickhouse_client(service.client):
+    if allow_unenriched_fallback and not rows and is_real_clickhouse_client(service.client):
         fb_totals, fb_wk, fb_cat, fb_ts = _resolve_unenriched_ngwaf_bots(service, scope, bucket_seconds)
         for bname, cnt in fb_totals.items():
             bot_totals[bname] += cnt
@@ -825,10 +830,12 @@ def _sec_combined_overview(
         "count() AS total_rows, "
         "countIf(has_tls) AS tls_populated, "
         "countIf(is_v6) AS ipv6_rows, "
+        "countIf(has_unenriched_vb) AS unenriched_vb, "
         "sumMap(if(h IS NOT NULL, [h_b], []), if(h IS NOT NULL, [toUInt64(1)], [])) AS h_map, "
         "sumMap(if(c IS NOT NULL AND c > 0, [c_b], []), if(c IS NOT NULL AND c > 0, [toUInt64(1)], [])) AS c_map, "
         f"sumMap(if(p_t != '', [p_t], []), if(p_t != '', [toUInt64(1)], [])) AS p_map{vb_select} "
         f"FROM (SELECT event_timestamp, custom_fields['tls_ciphers_sha'] != '' AS has_tls, {_IS_IPV6} AS is_v6, "
+        "custom_fields['ngwaf_bot'] = '' AND position(custom_fields['waf_sig'], 'VERIFIED-BOT') > 0 AS has_unenriched_vb, "
         "custom_fields['p_type'] AS p_t, toUInt64OrNull(custom_fields['req_header_bytes']) AS h, "
         f"{h_case} AS h_b, toUInt64OrNull(custom_fields['conn_requests']) AS c, {c_case} AS c_b{vb_inner} "
         f"FROM request_facts PREWHERE __WHERE__{sample_clause}) GROUP BY bucket_ts ORDER BY bucket_ts"
@@ -836,6 +843,7 @@ def _sec_combined_overview(
     rows = _run(service, scope, "overview_5in1", overview_sql)
     total_rows = 0
     tls_pop = 0
+    unenriched_vb = 0
     ipv6_by_hour: dict[int, list[int]] = {}
     h_counts: dict[str, int] = defaultdict(int)
     c_counts: dict[str, int] = defaultdict(int)
@@ -845,6 +853,7 @@ def _sec_combined_overview(
         tr = int(r.get("total_rows") or 0) * stride
         total_rows += tr
         tls_pop += int(r.get("tls_populated") or 0) * stride
+        unenriched_vb += int(r.get("unenriched_vb") or 0)
         b_ts = int(r["bucket_ts"])
         if tr > 0:
             hr_ts = (b_ts // 3600) * 3600
@@ -886,6 +895,7 @@ def _sec_combined_overview(
             for ts, bt, cnt in sorted(vb_entries, key=lambda item: (item[0], item[1]))
         ]
     _populate_sec_memo_bundle(sec_base_key, bundle)
+    bundle["_unenriched_vb"] = unenriched_vb
     return bundle
 
 
@@ -1054,6 +1064,11 @@ def security_aggregates(
             if (is_real_ch and span_s > 0 and (span_s >= 259_200 or not os.getenv("PYTEST_CURRENT_TEST")))
             else 1
         )
+        if stride > 1:
+            from backend.high_scale.network import _hs_window_small_enough_for_exact
+
+            if _hs_window_small_enough_for_exact(service.client, service.service_id, scope.start, scope.end):
+                stride = 1
         candidates: tuple[tuple[str, bool, Callable[[], Any]], ...] = (
             (
                 "_combined_tls_ips",
@@ -1120,7 +1135,13 @@ def security_aggregates(
             (
                 "_combined_ngwaf",
                 use_combined_ngwaf,
-                lambda: _sec_combined_ngwaf(service, scope, bucket_seconds, sec_base_key),
+                lambda: _sec_combined_ngwaf(
+                    service,
+                    scope,
+                    bucket_seconds,
+                    sec_base_key,
+                    allow_unenriched_fallback=not use_combined_overview,
+                ),
             ),
             (
                 "ngwaf_verified_bots",
@@ -1157,6 +1178,7 @@ def security_aggregates(
             )
 
         res: dict[str, Any] = {}
+        unenriched_vb = 0
         for k, val in trace.run_parallel(
             tasks,
             source=source_for,
@@ -1169,6 +1191,7 @@ def security_aggregates(
             elif k == "_proxies":
                 res.update(val)
             elif k == "_combined_overview":
+                unenriched_vb = int(val.get("_unenriched_vb") or 0)
                 for ok in overview_keys:
                     if ok in val and want(ok):
                         res[ok] = val[ok]
@@ -1176,6 +1199,33 @@ def security_aggregates(
                 res.update(val)
             else:
                 res[k] = val
+        if (
+            use_combined_ngwaf
+            and use_combined_overview
+            and unenriched_vb > 0
+            and not res.get("ngwaf_verified_bots")
+            and is_real_clickhouse_client(service.client)
+        ):
+            fb_totals, fb_wk, fb_cat, fb_ts = trace.run(
+                "_combined_ngwaf_fallback",
+                lambda: _resolve_unenriched_ngwaf_bots(service, scope, bucket_seconds),
+                source="fact",
+            )
+            if fb_totals:
+                bots_rows = [
+                    shape_security_ngwaf_bot_row(name, fb_wk.get(name, ""), fb_cat.get(name, ""), total)
+                    for name, total in sorted(fb_totals.items(), key=lambda kv: kv[1], reverse=True)
+                ]
+                ts_rows = [
+                    {"time": r["time"], "bot_name": str(r["bot_name"]), "count": int(r["count"])}
+                    for r in sorted(fb_ts, key=lambda r: (r["time"], str(r["bot_name"])))
+                ]
+                res["ngwaf_verified_bots"] = bots_rows
+                res["ngwaf_verified_bots_ts"] = ts_rows
+                _populate_sec_memo_bundle(
+                    sec_base_key,
+                    {"ngwaf_verified_bots": bots_rows, "ngwaf_verified_bots_ts": ts_rows},
+                )
         if stride > 1:
             res["_approx"] = True
             res["_approx_note"] = f"Security counts are sampled at 1/{stride} and scaled."

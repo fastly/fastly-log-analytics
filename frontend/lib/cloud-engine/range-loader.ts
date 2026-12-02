@@ -369,7 +369,7 @@ export async function ensureCloudRange(
   const byteLimit = Math.min(projection?.maxBytes ?? MAX_RANGE_BYTES, MAX_REGISTERED_BYTES);
   const fileLimit = datasets.every((dataset) => dataset === "rum")
     ? MAX_RUM_RANGE_FILES
-    : Math.min(projection?.maxFiles ?? MAX_RANGE_FILES, MAX_RANGE_FILES);
+    : Math.min(projection?.maxFiles ?? MAX_RANGE_FILES, 1024);
   const rumTableSet = options.rumTables ? new Set(options.rumTables) : null;
   const fileKeyFilter = options.fileKeys;
   const rumTableForKey = (key: string): "vitals" | "errors" | null =>

@@ -141,7 +141,8 @@ test.describe('SQL Query Pad Page Contract (/query)', () => {
     const schemaRes = await page.request.get(`/api/schema?service_id=${encodeURIComponent(serviceId)}`)
     expect(schemaRes.ok()).toBeTruthy()
     const schemaData = await schemaRes.json()
-    expect(Array.isArray(schemaData.columns) && schemaData.columns.length > 0).toBeTruthy()
+    const schemaCols = schemaData.schema ?? schemaData.columns
+    expect(Array.isArray(schemaCols) && schemaCols.length > 0).toBeTruthy()
 
     await page.goto('/query')
     await expect(page.locator('[data-testid="query-page-root"]')).toBeVisible({ timeout: 30_000 })

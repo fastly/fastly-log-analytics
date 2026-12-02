@@ -1558,14 +1558,14 @@ impl Runtime for FastlyRuntime {
             for field in crate::telemetry::usage::FRONT_BILLING_FIELDS {
                 if matches!(
                     field,
-                    "kv_store_class_a_operations" | "kv_store_class_b_operations"
+                    "requests" | "kv_store_class_a_operations" | "kv_store_class_b_operations"
                 ) {
                     let (total, _, _, buckets) =
                         crate::telemetry::usage::stats_field_buckets(&body, field)?;
-                    let bucket_key = if field == "kv_store_class_a_operations" {
-                        "kv_class_a_buckets"
-                    } else {
-                        "kv_class_b_buckets"
+                    let bucket_key = match field {
+                        "requests" => "requests_buckets",
+                        "kv_store_class_a_operations" => "kv_class_a_buckets",
+                        _ => "kv_class_b_buckets",
                     };
                     service[field] = total.into();
                     service[bucket_key] = buckets.into();

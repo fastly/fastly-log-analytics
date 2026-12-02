@@ -77,10 +77,10 @@ def get_enriched_services(active_service_id: str | None = None) -> list[dict[str
         cached_status = svcconfig.get_status(sid)
         cron_stats = cached_status.get("cron_stats", {})
         log_row_count = cached_status.get("local_rows", 0)
-        if not log_row_count and cfg.get("storage_mode") == "high_scale":
+        if not log_row_count:
             try:
                 from backend.high_scale.dashboard import header_metrics as hs_header_metrics
-                from backend.high_scale.registry import get_high_scale_service_registry
+                from backend.high_scale.ingest_controller import get_high_scale_service_registry
 
                 hs_service = get_high_scale_service_registry().resolve(sid)
                 if hs_service is not None:

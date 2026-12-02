@@ -147,7 +147,7 @@ export function ShieldingSection({
                   <p className="text-sm text-muted-foreground font-medium">Edge-only logging detected</p>
                   <p className="text-xs text-muted-foreground max-w-sm">Edge-to-shield transit analysis requires log lines from both edge and shield POPs. Your service is currently logging edge requests only — enable full (non-edge-only) logging to use this analysis.</p>
                 </>
-              ) : shieldingData?.requires_fields ? (
+              ) : shieldingData?.requires_fields?.length ? (
                 <p className="text-sm text-muted-foreground italic">Required fields missing: {shieldingData.requires_fields.join(', ')}</p>
               ) : (
                 <p className="text-sm text-muted-foreground italic">No shielding data detected in this time range.</p>
