@@ -2622,7 +2622,7 @@ def test_insights_read_fully_matched_baseline_hours_from_the_rollup() -> None:
     assert all(card["severity"] == "clean" for card in cards.values())
     queries = client.queries()
     history_sql, params = queries["history"]
-    assert "sum(cityHash64(batch_id)) AS batch_checksum" in history_sql and "GROUP BY hour" in history_sql
+    assert "sum(cityHash64(batch_id)) AS h_checksum" in history_sql and "GROUP BY hour" in history_sql
     expected = (_ceil_hour(params["baseline_start"]), _floor_hour(params["window_start"]))
     coverage_sql, coverage_params = queries["rollup_coverage"]
     assert (coverage_params["coverage_start"], coverage_params["coverage_end"]) == expected
