@@ -172,12 +172,6 @@ export const queryKeys = {
       endTime: string | null | undefined,
       filterPayload: unknown,
     ): unknown[] => ["network", "bundle", "transport", serviceId, startTime, endTime, filterPayload],
-    popHealth: (
-      serviceId: string | null | undefined,
-      startTime: string | null | undefined,
-      endTime: string | null | undefined,
-      serializedFilters: string | undefined,
-    ): unknown[] => ["network", "pop-health", serviceId, startTime, endTime, serializedFilters],
   },
 
   security: {

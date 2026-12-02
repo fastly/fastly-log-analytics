@@ -235,7 +235,7 @@ export function SystemHealthCard() {
     return (
       <AnalyticsCard
         title="System Health"
-        description="Live snapshot of the host machine — polls every 1s while this page is open."
+        description="Live snapshot of the host machine — polls every 5m (plus live SSE updates) while this page is open."
         helpContent={<SystemHealthHelp isCloud={false} />}
         // Before mount, force the loading overlay so the first client render is
         // byte-identical to the server's (which never has data). The real query
@@ -302,7 +302,7 @@ export function SystemHealthCard() {
   return (
     <AnalyticsCard
       title="System Health"
-      description="Live snapshot of the host machine — polls every 1s while this page is open."
+      description="Live snapshot of the host machine — polls every 5m (plus live SSE updates) while this page is open."
       helpContent={<SystemHealthHelp isCloud={false} />}
       isFetching={isFetching}
       error={error as AnalyticsCardError | null}

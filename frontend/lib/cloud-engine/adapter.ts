@@ -558,7 +558,6 @@ function dashboardChartScanColumns(
     "4xx": ["status"],
     "5xx": ["status"],
     hit_rate: ["cache"],
-    bandwidth: ["resp_bytes"],
     requests: [],
   };
   const filterCols = filtersPayloadToPredicates(
@@ -3609,11 +3608,20 @@ async function dispatchCloudRequest(
         total_count: card.total ?? topRows.length,
       };
     }
-    const wantAggregates =
-      !Array.isArray(body.sections) ||
-      body.sections.includes("core") ||
-      body.sections.includes("topten");
-    const wantBots = !Array.isArray(body.sections) || body.sections.includes("bots");
+    const sectionSet =
+      Array.isArray(body.sections) && body.sections.length > 0
+        ? new Set(body.sections.map((s) => String(s)))
+        : null;
+    const wantCore = sectionSet === null || sectionSet.has("core");
+    const wantTopTen = sectionSet === null || sectionSet.has("topten");
+    const wantAggregates = wantCore || wantTopTen;
+    const wantBots = sectionSet === null || sectionSet.has("bots");
+    const scopedAggregates = {
+      ...aggregates,
+      data: wantTopTen ? aggregates.data : {},
+      map_data: wantCore ? aggregates.map_data : [],
+      time_series: wantCore ? aggregates.time_series : [],
+    };
     const uaCounts = (result.cards?.ua?.ranked ?? [])
       .map((row) => [String(row.value), row.count] as const);
 
@@ -3634,8 +3642,8 @@ async function dispatchCloudRequest(
                 total_bandwidth_bytes: totalBytes,
                 unique_visitors: result.cards?.ip?.distinct ?? result.cards?.client_ip?.distinct ?? 0,
               },
-              aggregates,
-              fields,
+              aggregates: scopedAggregates,
+              fields: wantTopTen ? fields : {},
             }
           : {}),
         ...(wantBots

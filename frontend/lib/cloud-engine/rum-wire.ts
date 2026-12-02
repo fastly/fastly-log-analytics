@@ -578,10 +578,10 @@ export async function cloudRumAnalytics(
   ORDER BY error_rate DESC NULLS LAST, ps.avg_load_time DESC NULLS LAST, pw.page_url LIMIT 5`, [], params.signal);
 
   const truthy = (v: unknown) => v === "1" || v === "true" || v === true;
-  const { slowest_urls, slowest_networks } = truthy(
+  const { slowest_urls, slowest_networks, capped: resourceCapped } = truthy(
     (params as Record<string, unknown>).defer_resources,
   )
-    ? { slowest_urls: [], slowest_networks: [] }
+    ? { slowest_urls: [], slowest_networks: [], capped: false }
     : await queryRumResourceTimings({ ...params, engine });
 
   const environments = await engine.executeSql<Record<string, unknown>>(`${events}, env_beacons AS (
@@ -760,6 +760,7 @@ export async function cloudRumAnalytics(
     })),
     slowest_urls,
     slowest_networks,
+    ...(resourceCapped ? { capped: true } : {}),
     errors: errorRows.map((row) => ({
       message: String(row.message ?? ""),
       file: String(row.file ?? "") || "unknown.js",
