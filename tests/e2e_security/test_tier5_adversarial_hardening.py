@@ -689,7 +689,7 @@ fn main() {
     let st_save_slash_view = view_save_status("release/v3");
     let st_save_dotdot_view = view_save_status("..");
 
-    // <sid> healing), and view DR input validation
+    // Shared-bucket SIEM, cold-start scoring DR + partial svc:<sid> healing, and view DR input validation
     let rt_2a = ProbeRt::new();
     rt_2a.admin.seed_resource(
         "fixtureService",
@@ -1111,7 +1111,7 @@ fn main() {
         "dr_failed".to_owned()
     };
 
-    // :new();
+    let rt_dr12 = ProbeRt::new();
     seed_coexist(&rt_dr12);
     rt_dr12.admin.seed_resource("fixtureService", "snippet", json!({
         "name": "Fastly Log Analytics - Session Scoring (vcl_recv)", "type": "recv", "priority": "20", "content": "# gce-sc-recv"
@@ -1638,7 +1638,7 @@ fn main() {
     let dr17_backends = rt_dr17.admin.resources(&sc17_sid, "backend").len();
     let dr17_links = rt_dr17.admin.resources(&sc17_sid, "resource").len();
 
-    // // 1) 4-matrix cleanup_scoring_state_step on scoring/disable(delete_matrices=true) without livelock,
+    // 1) 4-matrix cleanup_scoring_state_step on scoring/disable(delete_matrices=true) without livelock,
     // 2) rollback_failed_enable rewind to logging_reconcile on validate failure + retry!
     let mut dr18_versions = Vec::new();
     for n in 1..=4usize {
@@ -1711,7 +1711,7 @@ fn main() {
     let dr18b_retry_status = jb_dr18_rt["status"].as_str().unwrap_or("").to_owned();
     let dr18b_enabled_after = rt_dr17.call("GET", "/api/services/fixtureService/scoring/status", json!({})).1["scoring"]["enabled"] == json!(true);
 
-    // // 19A: customer VCL backend "session_scorer" created even when rum.enabled == false!
+    // Customer VCL backend "session_scorer" created even when rum.enabled == false!
     let dr19a_customer_backends: Vec<String> = rt_dr17
         .admin
         .resources("fixtureService", "backend")
