@@ -1433,48 +1433,6 @@ def test_get_rum_tracker_js_error_does_not_leak_exception_text(with_config, monk
     assert "\n" not in r.text.strip() and r.text.count("*/") == 1
 
 
-@pytest.mark.parametrize(
-    ("mode", "expected_recent", "expected_complete", "expected_msg_substr"),
-    [
-        ("recent", 1, True, "RUM is working"),
-        ("stale", 0, False, "No beacons received"),
-        ("empty", 0, False, "No beacons received"),
-        ("no_high_scale", 0, False, "Waiting for beacons..."),
-    ],
-)
-def test_beacon_health_states(
-    monkeypatch, mode: str, expected_recent: int, expected_complete: bool, expected_msg_substr: str
-):
-    monkeypatch.setattr(
-        "backend.config.load_config", lambda sid: {"service_id": sid, "rum": {"enabled": True}, "rum_enabled": True}
-    )
-    now = datetime.datetime.now(datetime.UTC)
-    if mode == "no_high_scale":
-        monkeypatch.setattr(
-            "backend.high_scale.ingest_controller.get_high_scale_service_registry",
-            lambda: SimpleNamespace(resolve=lambda sid: None),
-        )
-    else:
-        delta = datetime.timedelta(minutes=5) if mode == "recent" else datetime.timedelta(hours=3)
-        c_val = 1 if mode in ("recent", "stale") else 0
-        last_ts = (now - delta) if c_val > 0 else None
-        svc = SimpleNamespace(
-            service_id=f"test_beacon_health_{mode}",
-            client=SimpleNamespace(execute=lambda sql, params=None, settings=None: [{"c": c_val, "last_ts": last_ts}]),
-            watermark=lambda: None,
-        )
-        monkeypatch.setattr(
-            "backend.high_scale.ingest_controller.get_high_scale_service_registry",
-            lambda: SimpleNamespace(resolve=lambda sid: svc),
-        )
-
-    r = client.get(f"/api/services/test_beacon_health_{mode}/rum/beacon-health")
-    assert r.status_code == 200
-    data = r.json()
-    assert data["enabled"] is True and data["recent_beacons"] == expected_recent
-    assert data["setup_complete"] is expected_complete and expected_msg_substr in data["message"]
-
-
 # ── Section 5: Token Window Resolution ───────────────────────────────────────
 
 

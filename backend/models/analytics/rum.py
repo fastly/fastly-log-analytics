@@ -33,15 +33,6 @@ class RumSettingsUpdateResponse(_OkWireSafeBase):
     skipped: bool | None = None
 
 
-class RumBeaconHealthResponse(WireSafeModel):
-    enabled: bool | None = None
-    beacon_fire_rate: int | None = None
-    recent_beacons: int | None = None
-    last_beacon_time: str | None = None
-    setup_complete: bool | None = None
-    message: str | None = None
-
-
 RumNumber = int | float
 
 

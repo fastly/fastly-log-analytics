@@ -249,7 +249,7 @@ def _background_startup():
 
             # Pre-compile the bot-UA matcher off the request path. build_matcher
             # is mtime-cached, but a fresh process pays the full pattern compile
-            # on the first /top-bots (or bot_name field-values) request otherwise
+            # on the first bot_name field-values request otherwise
             # — ~300ms observed on prod after each deploy (2026-07-06). Best-
             # effort: on failure the first request compiles it as before.
             try:

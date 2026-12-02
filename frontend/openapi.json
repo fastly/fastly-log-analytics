@@ -199,7 +199,7 @@
           "dashboard"
         ],
         "summary": "Dashboard Bundle",
-        "description": "Composite endpoint returning /api/dashboard/aggregates + /api/security/top-bots.",
+        "description": "Composite endpoint returning /api/dashboard/aggregates + top_bots.",
         "operationId": "dashboard_bundle_api_dashboard_bundle_post",
         "parameters": [
           {
@@ -3377,184 +3377,6 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/RumSettingsUpdateResponse"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "Bad request",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorEnvelope"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Unauthenticated",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorEnvelope"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Forbidden",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorEnvelope"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Not found",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorEnvelope"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation failed",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorEnvelope"
-                }
-              }
-            }
-          },
-          "429": {
-            "description": "Rate limited",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorEnvelope"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "Internal error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorEnvelope"
-                }
-              }
-            }
-          },
-          "502": {
-            "description": "Upstream error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorEnvelope"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "Service unavailable",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorEnvelope"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/services/{service_id}/rum/beacon-health": {
-      "get": {
-        "tags": [
-          "rum"
-        ],
-        "summary": "Rum Beacon Health",
-        "description": "Check if RUM beacons are arriving (validation endpoint for setup).",
-        "operationId": "rum_beacon_health_api_services__service_id__rum_beacon_health_get",
-        "parameters": [
-          {
-            "name": "service",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Service"
-            }
-          },
-          {
-            "name": "service_id",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Service Id"
-            }
-          },
-          {
-            "name": "x-fastly-service-id",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "X-Fastly-Service-Id"
-            }
-          },
-          {
-            "name": "x-service-id",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "X-Service-Id"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RumBeaconHealthResponse"
                 }
               }
             }
@@ -38919,20 +38741,6 @@
             ],
             "title": "Rollup"
           },
-          "raw_window": {
-            "anyOf": [
-              {
-                "additionalProperties": {
-                  "type": "string"
-                },
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Raw Window"
-          },
           "_approx": {
             "anyOf": [
               {
@@ -40408,20 +40216,6 @@
               }
             ],
             "title": "Rollup"
-          },
-          "raw_window": {
-            "anyOf": [
-              {
-                "additionalProperties": {
-                  "type": "string"
-                },
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Raw Window"
           },
           "_approx": {
             "anyOf": [
@@ -48619,6 +48413,40 @@
         ],
         "title": "HealthResponse"
       },
+      "HealthSchedulerLiveness": {
+        "properties": {
+          "last_run_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Run At"
+          },
+          "age_s": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Age S"
+          },
+          "running_count": {
+            "type": "integer",
+            "title": "Running Count",
+            "default": 0
+          }
+        },
+        "type": "object",
+        "title": "HealthSchedulerLiveness",
+        "description": "Scheduler liveness derived from recent cron/job runs and active in-flight runs."
+      },
       "HealthServiceState": {
         "properties": {
           "service_id": {
@@ -48787,6 +48615,16 @@
             "anyOf": [
               {
                 "$ref": "#/components/schemas/HealthHighScale"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "scheduler": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/HealthSchedulerLiveness"
               },
               {
                 "type": "null"
@@ -58904,20 +58742,6 @@
             ],
             "title": "Rollup"
           },
-          "raw_window": {
-            "anyOf": [
-              {
-                "additionalProperties": {
-                  "type": "string"
-                },
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Raw Window"
-          },
           "_approx": {
             "anyOf": [
               {
@@ -59224,20 +59048,6 @@
               }
             ],
             "title": "Rollup"
-          },
-          "raw_window": {
-            "anyOf": [
-              {
-                "additionalProperties": {
-                  "type": "string"
-                },
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Raw Window"
           },
           "_approx": {
             "anyOf": [
@@ -60066,20 +59876,6 @@
               }
             ],
             "title": "Rollup"
-          },
-          "raw_window": {
-            "anyOf": [
-              {
-                "additionalProperties": {
-                  "type": "string"
-                },
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Raw Window"
           },
           "_approx": {
             "anyOf": [
@@ -61291,20 +61087,6 @@
               }
             ],
             "title": "Rollup"
-          },
-          "raw_window": {
-            "anyOf": [
-              {
-                "additionalProperties": {
-                  "type": "string"
-                },
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Raw Window"
           },
           "_approx": {
             "anyOf": [
@@ -62970,20 +62752,6 @@
               }
             ],
             "title": "Rollup"
-          },
-          "raw_window": {
-            "anyOf": [
-              {
-                "additionalProperties": {
-                  "type": "string"
-                },
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Raw Window"
           },
           "_approx": {
             "type": "boolean",
@@ -67782,79 +67550,6 @@
         "additionalProperties": true,
         "type": "object",
         "title": "RumAnalyticsResponse"
-      },
-      "RumBeaconHealthResponse": {
-        "properties": {
-          "enabled": {
-            "anyOf": [
-              {
-                "type": "boolean"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Enabled"
-          },
-          "beacon_fire_rate": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Beacon Fire Rate"
-          },
-          "recent_beacons": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Recent Beacons"
-          },
-          "last_beacon_time": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Last Beacon Time"
-          },
-          "setup_complete": {
-            "anyOf": [
-              {
-                "type": "boolean"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Setup Complete"
-          },
-          "message": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Message"
-          }
-        },
-        "additionalProperties": true,
-        "type": "object",
-        "title": "RumBeaconHealthResponse"
       },
       "RumBreakdownPoint": {
         "properties": {
@@ -80143,20 +79838,6 @@
               }
             ],
             "title": "Rollup"
-          },
-          "raw_window": {
-            "anyOf": [
-              {
-                "additionalProperties": {
-                  "type": "string"
-                },
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Raw Window"
           },
           "_approx": {
             "anyOf": [

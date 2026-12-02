@@ -103,7 +103,6 @@ describe("Cloud dashboard response contract", () => {
     ["4xx", [0, 1]],
     ["5xx", [0, 1]],
     ["hit_rate", [100, 50]],
-    ["bandwidth", [100, 500]],
   ])("measures one-second %s buckets from raw events", async (metric, values) => {
     const engine = getDuckDBEngine();
     await engine.reset();

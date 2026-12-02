@@ -256,7 +256,8 @@ def health_snapshot(probe_fos: bool = False) -> dict[str, Any]:
     except Exception:
         out["in_flight_runs"] = []
 
-    # ── Recent cron failures ─────────────────────────────────────────
+    # ── Recent cron failures & scheduler liveness ───────────────────
+    latest_run_ts: str | None = None
     try:
         from backend import config as _svcconfig
         from backend.core.metadata.usage_log import latest_cron_per_task
@@ -267,13 +268,20 @@ def health_snapshot(probe_fos: bool = False) -> dict[str, Any]:
                 for task, run in latest_cron_per_task(
                     sid, exclude_error_messages=("Process interrupted by server restart",)
                 ).items():
+                    started_at = run.get("started_at")
+                    if (
+                        isinstance(started_at, str)
+                        and started_at
+                        and (latest_run_ts is None or started_at > latest_run_ts)
+                    ):
+                        latest_run_ts = started_at
                     if run.get("status") == "error":
                         failures.append(
                             {
                                 "service_id": sid,
                                 "task": task,
                                 "status": run.get("status"),
-                                "started_at": run.get("started_at"),
+                                "started_at": started_at,
                                 "error_message": run.get("error_message"),
                             }
                         )
@@ -283,6 +291,29 @@ def health_snapshot(probe_fos: bool = False) -> dict[str, Any]:
         out["recent_cron_failures"] = failures[:50]
     except Exception:
         out["recent_cron_failures"] = []
+
+    try:
+        running_count = len(out.get("in_flight_runs") or [])
+        for r in out.get("in_flight_runs") or []:
+            sa = r.get("started_at")
+            if isinstance(sa, str) and sa and (latest_run_ts is None or sa > latest_run_ts):
+                latest_run_ts = sa
+        sched_age_s: float | None = None
+        if latest_run_ts:
+            try:
+                parsed_ts = datetime.fromisoformat(latest_run_ts.replace("Z", "+00:00"))
+                if parsed_ts.tzinfo is None:
+                    parsed_ts = parsed_ts.replace(tzinfo=UTC)
+                sched_age_s = max(0.0, round((datetime.now(UTC) - parsed_ts).total_seconds(), 1))
+            except Exception:
+                sched_age_s = None
+        out["scheduler"] = {
+            "last_run_at": latest_run_ts,
+            "age_s": sched_age_s,
+            "running_count": running_count,
+        }
+    except Exception:
+        out["scheduler"] = None
 
     from backend.config import config_lock_degraded
 

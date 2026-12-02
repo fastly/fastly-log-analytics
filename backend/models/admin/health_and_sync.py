@@ -126,6 +126,14 @@ class HealthHighScale(BaseModel):
     topology: HealthHighScaleTopology | None = None
 
 
+class HealthSchedulerLiveness(BaseModel):
+    """Scheduler liveness derived from recent cron/job runs and active in-flight runs."""
+
+    last_run_at: str | None = None
+    age_s: float | None = None
+    running_count: int = 0
+
+
 class HealthSnapshotResponse(BaseModel):
     """One-shot health snapshot served by ``GET /api/admin/health-snapshot``.
 
@@ -155,6 +163,8 @@ class HealthSnapshotResponse(BaseModel):
     fos: dict[str, HealthFosProbe] | None = None
     # Serving-volume disk guard and topology profile.
     high_scale: HealthHighScale | None = None
+    # Scheduler liveness from recent cron runs and active in-flight runs.
+    scheduler: HealthSchedulerLiveness | None = None
 
 
 class TreeNode(BaseModel):

@@ -178,7 +178,13 @@ export function RumClient({
   const analyticsHasResources = Boolean(
     (analytics?.slowest_urls?.length ?? 0) > 0 || (analytics?.slowest_networks?.length ?? 0) > 0,
   )
-  const { data: resourceTimings, isLoading: isResourceTimingsLoading } = useQuery({
+  const {
+    data: resourceTimings,
+    isLoading: isResourceTimingsLoading,
+    isError: isResourceTimingsError,
+    error: resourceTimingsError,
+    refetch: refetchResourceTimings,
+  } = useQuery({
     queryKey: queryKeys.rumResourceTimings(serviceId, liveRangeKey, anchor, filterPayload),
     queryFn: async ({ signal }) => {
       if (!serviceId) return null
@@ -269,6 +275,9 @@ export function RumClient({
             slowestUrls={resourceTimings?.slowest_urls ?? analytics.slowest_urls ?? []}
             slowestNetworks={resourceTimings?.slowest_networks ?? analytics.slowest_networks ?? []}
             isLoading={cloudMode && analyticsReadyForDetails && !analyticsHasResources && isResourceTimingsLoading}
+            isError={cloudMode && analyticsReadyForDetails && !analyticsHasResources && isResourceTimingsError}
+            error={resourceTimingsError instanceof Error ? resourceTimingsError : null}
+            onRetry={() => void refetchResourceTimings()}
             capped={Boolean(resourceTimings?.capped ?? (analytics as { capped?: boolean }).capped)}
           />
         ) : (

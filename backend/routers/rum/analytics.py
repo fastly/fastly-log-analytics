@@ -1,4 +1,4 @@
-"""RUM analytics, beacon health, and live events endpoints."""
+"""RUM analytics and live events endpoints."""
 
 from __future__ import annotations
 
@@ -9,14 +9,12 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
-from backend import config as svcconfig
 from backend.core.request_context import (
     RequestContext,
     build_request_context,
 )
 from backend.models.analytics import (
     RumAnalyticsResponse,
-    RumBeaconHealthResponse,
     RumLiveEventItem,
     RumRequestLogResponse,
     RumWaterfallResponse,
@@ -46,49 +44,6 @@ def _inject_telemetry(res: dict, *, is_cached: bool = False) -> dict:
         return payload
     payload["_is_cached"] = is_cached
     return debug_envelope(payload, gated=False)
-
-
-def _rum_beacon_health_sync(ctx: RequestContext) -> dict[str, Any]:
-    high_scale_service = ctx.high_scale
-    if high_scale_service is not None:
-        from backend.high_scale.rum import rum_beacon_health as hs_rum_health
-
-        try:
-            return hs_rum_health(high_scale_service, source=ctx.source)
-        except TypeError:
-            return hs_rum_health(high_scale_service)
-
-    service_id = ctx.service_id
-    cfg = svcconfig.load_config(service_id) or {}
-    if not svcconfig.is_rum_enabled(cfg):
-        return {
-            "enabled": False,
-            "beacon_fire_rate": 0,
-            "recent_beacons": 0,
-            "last_beacon_time": None,
-            "setup_complete": False,
-            "message": "RUM not enabled for this service",
-        }
-
-    return {
-        "enabled": True,
-        "beacon_fire_rate": 0,
-        "recent_beacons": 0,
-        "last_beacon_time": None,
-        "setup_complete": False,
-        "message": "Waiting for beacons...",
-    }
-
-
-@rum_analytics_router.get(
-    "/{service_id}/rum/beacon-health", response_model=RumBeaconHealthResponse, response_model_exclude_unset=True
-)
-async def rum_beacon_health(
-    request: Request,
-    ctx: RequestContext = Depends(build_request_context),
-) -> dict[str, Any]:
-    """Check if RUM beacons are arriving (validation endpoint for setup)."""
-    return _inject_telemetry(await asyncio.to_thread(_rum_beacon_health_sync, ctx))
 
 
 @rum_analytics_router.get(

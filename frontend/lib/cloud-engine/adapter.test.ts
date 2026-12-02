@@ -1793,6 +1793,7 @@ describe("adapter.ts domain route dispatching", () => {
       new Request("http://localhost/api/network/bundle"),
       new Request("http://localhost/api/origin/timeseries", { method: "POST", body: JSON.stringify({}) }),
       new Request("http://localhost/api/origin/slow-urls", { method: "POST", body: JSON.stringify({}) }),
+      new Request("http://localhost/api/query/schema"),
       new Request("http://localhost/api/query/schema/svc-1"),
     ]) {
       const unsupported = await handleCloudAnalyticalRequest(req);

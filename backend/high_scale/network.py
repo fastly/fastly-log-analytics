@@ -1683,9 +1683,11 @@ def get_pop_health(
         trace = HighScaleSections(service.service_id, "network")
         params = {"service_id": service.service_id, "start": start, "end": end, **filter_params}
         base_where = f"{_BASE_WHERE}{filter_sql}"
+        approx_meta: dict[str, Any] = {"_approx": False}
         if is_real_ch:
             pop_span_s = (end - start).total_seconds()
             pop_stride = _network_sample_stride(pop_span_s)
+            dim_stride = 1
             hash_clause = _network_time_sample_clause(pop_stride, start=start, end=end)
             cache_hit_pred = "(startsWith(custom_fields['cache'], 'HIT') OR startsWith(custom_fields['cache'], 'hit'))"
             fact_sql = (
@@ -1990,6 +1992,10 @@ def get_pop_health(
                     }
                 )
             rows.sort(key=lambda x: int(x.get("requests") or 0), reverse=True)
+            approx_meta = _network_approximation(
+                max(pop_stride, dim_stride if rollup_by_pop else 1),
+                approximate_quantiles=True,
+            )
         else:
             sql = _ch_fact_query(
                 f"custom_fields['pop'] AS pop, count() AS requests, countIf({_STATUS} >= 500) AS errors, "
@@ -2018,7 +2024,7 @@ def get_pop_health(
             )
             for r in rows
         ]
-        payload = {"data": data, "section_timings": trace.timings()}
+        payload = {"data": data, "section_timings": trace.timings(), **approx_meta}
         if memo_key is not None:
             _network_memo.put(memo_key, dict(payload))
         return payload
@@ -2339,6 +2345,16 @@ def network_bundle(
             if r is not None
             for t in (getattr(r, "section_timings", None) or [])
         ]
+        approx_notes = [
+            str(getattr(r, "approx_note"))
+            for r in (pop_response, health_resp, quality_resp, transport_resp)
+            if r is not None and getattr(r, "approx", False) and getattr(r, "approx_note", None)
+        ]
+        is_approx = any(
+            getattr(r, "approx", False) is True
+            for r in (pop_response, health_resp, quality_resp, transport_resp)
+            if r is not None
+        )
         payload: dict[str, Any] = {
             "available": True,
             "section_timings": combined_timings,
@@ -2347,6 +2363,7 @@ def network_bundle(
             "quality": quality_resp,
             "pop_health": pop_response.data if pop_response is not None else None,
             "transport": transport_resp,
+            **({"approx": True, "approx_note": " ".join(dict.fromkeys(approx_notes)) or None} if is_approx else {}),
         }
         if memo_key is not None:
             _network_memo.put(memo_key, dict(payload))

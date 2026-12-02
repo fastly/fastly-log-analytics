@@ -369,8 +369,14 @@ function NetworkBody({ startTime, endTime, activeServiceId, filterPayload }: Rep
             externalData={bundleQuery.data?.pop_health ?? null}
             externalLoading={isCoreLoadingInitial}
             externalError={bundleQuery.error}
-            approx={bundleQuery.data?._approx}
-            approxNote={bundleQuery.data?._approx_note}
+            approx={
+              (bundleQuery.data?._component_observations?.pop_health as { _approx?: boolean | null } | undefined)?._approx ??
+              bundleQuery.data?._approx
+            }
+            approxNote={
+              (bundleQuery.data?._component_observations?.pop_health as { _approx_note?: string | null } | undefined)?._approx_note ??
+              bundleQuery.data?._approx_note
+            }
           />
         )}
       </div>

@@ -285,6 +285,12 @@ export function SystemHealthCard() {
     'default'
 
   const inFlight = snap.in_flight_runs ?? []
+  const scheduler = (snap as { scheduler?: { last_run_at?: string | null; age_s?: number | null; running_count?: number } | null }).scheduler ?? null
+  const schedAgeS = scheduler?.age_s ?? null
+  const schedTone: Tone =
+    scheduler == null || schedAgeS == null ? 'unknown' :
+    schedAgeS > 3600 ? 'warn' :
+    'default'
 
   const hsDisk = snap.high_scale?.disk ?? null
   const hsTopology = snap.high_scale?.topology ?? null
@@ -338,6 +344,22 @@ export function SystemHealthCard() {
           label="Active ClickHouse queries"
           value={inFlight.length}
           sub={inFlight.length > 0 ? `${inFlight.length} tasks running` : 'idle'}
+        />
+        <Stat
+          label="Scheduler"
+          value={
+            (scheduler?.running_count ?? inFlight.length) > 0
+              ? 'active'
+              : schedAgeS == null
+                ? 'waiting'
+                : `${formatElapsed(schedAgeS, ELAPSED_AGE_COMPACT)} ago`
+          }
+          sub={
+            scheduler?.last_run_at
+              ? `last run ${scheduler.last_run_at}`
+              : 'no cron run recorded yet'
+          }
+          tone={schedTone}
         />
         <Stat
           label="Config backup"

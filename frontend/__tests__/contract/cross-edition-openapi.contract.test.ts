@@ -992,14 +992,8 @@ describe("Cross-edition OpenAPI 3.1 contract parity (Cloud Edition)", () => {
       expect(raw, `${tc.url} leaked raw IPv6`).not.toContain("2001:db8:abcd:1234:5678::1");
     }
 
-    const schemaRes = await handleCloudAnalyticalRequest(
-      new Request("http://localhost/api/query/schema/svc-1?mask_ips=true", {
-        method: "GET",
-        headers: { "x-share-role": "analyst_masked" },
-      }),
-    );
-    expect(schemaRes?.status).toBe(200);
-    const schemaJson = (await schemaRes!.json()) as { schema: Array<{ name: string }> };
+    const { getQuerySchema } = await import("@/lib/cloud-engine/query");
+    const schemaJson = getQuerySchema("svc-1", true);
     const colNames = schemaJson.schema.map((c) => c.name);
     expect(colNames).not.toContain("ip");
     expect(colNames).not.toContain("client_ip");

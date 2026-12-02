@@ -314,7 +314,6 @@ from backend.models.analytics.performance import (
 )
 from backend.models.analytics.rum import (
     RumAnalyticsResponse,
-    RumBeaconHealthResponse,
     RumCwvDistribution,
     RumCwvVital,
     RumEnvironments,
@@ -661,7 +660,6 @@ __all__ = [
     "ResidentialFingerprintDispersionMeta",
     "RollupPathCoverage",
     "RumAnalyticsResponse",
-    "RumBeaconHealthResponse",
     "RumCwvDistribution",
     "RumCwvVital",
     "RumEnvironments",

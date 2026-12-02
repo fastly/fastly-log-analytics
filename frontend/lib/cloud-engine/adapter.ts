@@ -67,7 +67,6 @@ import { securityRollupEligible } from "./security-rollup";
 import {
   executeCloudQuery,
   getQueryPresets,
-  getQuerySchema,
   IP_PII_COLUMNS,
   planCloudQueryScan,
   redactQueryRowsForPii,
@@ -516,7 +515,6 @@ const ROLLUP_CHART_METRICS = new Map([
   ["5xx", "COUNT(*) FILTER (WHERE status >= 500 AND status < 600)"],
   ["4xx", "COUNT(*) FILTER (WHERE status >= 400 AND status < 500)"],
   ["hit_rate", "ROUND(100.0 * COUNT(*) FILTER (WHERE cache ILIKE 'HIT%') / NULLIF(COUNT(*), 0), 2)"],
-  ["bandwidth", "COALESCE(SUM(resp_bytes), 0)"],
 ]);
 const RAW_CHART_METRICS = new Map([
   ["p50_latency", "QUANTILE_CONT(elapsed, 0.5) / 1000.0"],
@@ -581,7 +579,7 @@ async function dashboardTimeseriesFromFilteredRollup(
 ): Promise<{ totalRows: number; timeSeries: Array<{ time: string; value: number; category: null }> } | null> {
   if (bucketMs < 300_000) return null;
   if (![
-    "requests", "5xx", "4xx", "hit_rate", "bandwidth",
+    "requests", "5xx", "4xx", "hit_rate",
     "p50_latency", "p95_latency", "p99_latency", "ttfb",
   ].includes(metric)) return null;
   const result = await queryRollup(cloudFileSource(serviceId), {
@@ -637,7 +635,6 @@ async function dashboardTimeseriesFromFilteredRollup(
     else if (metric === "5xx") value = agg.status5xx;
     else if (metric === "4xx") value = Math.max(0, agg.errors - agg.status5xx);
     else if (metric === "hit_rate") value = agg.requests > 0 ? Math.round((agg.cacheHits / agg.requests) * 10_000) / 100 : 0;
-    else if (metric === "bandwidth") value = agg.respBytes;
     else if (metric === "p50_latency") { const q = agg.hists.elapsed?.quantile(0.5); value = q == null ? null : q / 1000; }
     else if (metric === "p95_latency") { const q = agg.hists.elapsed?.quantile(0.95); value = q == null ? null : q / 1000; }
     else if (metric === "p99_latency") { const q = agg.hists.elapsed?.quantile(0.99); value = q == null ? null : q / 1000; }
@@ -3574,8 +3571,7 @@ async function dispatchCloudRequest(
         category: null,
       })) : [...series.values()].sort((a, b) => a.t - b.t).map((pt) => {
         let value = pt.requests;
-        if (metric === "bandwidth") value = pt.bytes;
-        else if (metric === "5xx") value = pt.s5xx;
+        if (metric === "5xx") value = pt.s5xx;
         else if (metric === "4xx") value = pt.s4xx;
         else if (metric === "hit_rate") value = pt.requests > 0
           ? Math.round(pt.hits / pt.requests * 10_000) / 100 : 0;
@@ -3613,6 +3609,10 @@ async function dispatchCloudRequest(
         total_count: card.total ?? topRows.length,
       };
     }
+    const wantAggregates =
+      !Array.isArray(body.sections) ||
+      body.sections.includes("core") ||
+      body.sections.includes("topten");
     const wantBots = !Array.isArray(body.sections) || body.sections.includes("bots");
     const uaCounts = (result.cards?.ua?.ranked ?? [])
       .map((row) => [String(row.value), row.count] as const);
@@ -3620,20 +3620,24 @@ async function dispatchCloudRequest(
     return jsonResponse(
       {
         _is_cached: false,
-        summary: {
-          total_requests: totalReqs,
-          error_rate: totalReqs > 0 ? ((total4xx + total5xx) / totalReqs) * 100 : 0,
-          error_5xx_rate: totalReqs > 0 ? (total5xx / totalReqs) * 100 : 0,
-          error_4xx_rate: totalReqs > 0 ? (total4xx / totalReqs) * 100 : 0,
-          avg_latency_ms: 0,
-          p95_latency_ms: 0,
-          p99_latency_ms: 0,
-          cache_hit_ratio: totalCacheRows > 0 ? (totalHits / totalCacheRows) * 100 : 0,
-          total_bandwidth_bytes: totalBytes,
-          unique_visitors: result.cards?.ip?.distinct ?? result.cards?.client_ip?.distinct ?? 0,
-        },
-        aggregates,
-        fields,
+        ...(wantAggregates
+          ? {
+              summary: {
+                total_requests: totalReqs,
+                error_rate: totalReqs > 0 ? ((total4xx + total5xx) / totalReqs) * 100 : 0,
+                error_5xx_rate: totalReqs > 0 ? (total5xx / totalReqs) * 100 : 0,
+                error_4xx_rate: totalReqs > 0 ? (total4xx / totalReqs) * 100 : 0,
+                avg_latency_ms: 0,
+                p95_latency_ms: 0,
+                p99_latency_ms: 0,
+                cache_hit_ratio: totalCacheRows > 0 ? (totalHits / totalCacheRows) * 100 : 0,
+                total_bandwidth_bytes: totalBytes,
+                unique_visitors: result.cards?.ip?.distinct ?? result.cards?.client_ip?.distinct ?? 0,
+              },
+              aggregates,
+              fields,
+            }
+          : {}),
         ...(wantBots
           ? {
               top_bots: await (async () => {
@@ -4540,64 +4544,13 @@ async function dispatchCloudRequest(
     return jsonResponse(res.body, request, undefined, res.status);
   }
 
-  // Page 15: SQL Query Console (/api/presets, /api/query/schema*, /api/query)
+  // Page 15: SQL Query Console (/api/presets, /api/query)
   if (pathname === "/api/presets" && method === "GET") {
     const serviceId =
       searchParams.get("service_id") ??
       request.headers.get("x-service-id") ??
       undefined;
     return jsonResponse(getQueryPresets(serviceId), request);
-  }
-
-  if (pathname === "/api/query/schema" && method === "GET") {
-    const params = await parseRequestParams();
-    const { maskIps } = resolveMaskIpsAndRole(params);
-    const serviceId = String(params.service_id ?? "logs");
-    let activeFieldIds: ReadonlySet<string> | undefined;
-    const rawCustomColumnTypes = read?.getCustomColumnTypes();
-    let customColumnTypes: Map<string, DuckDBColumnType> | undefined = rawCustomColumnTypes
-      ? new Map(rawCustomColumnTypes)
-      : undefined;
-    const lookupServiceId =
-      typeof params.service_id === "string" && params.service_id !== "logs" ? params.service_id : undefined;
-    const servicesRes = await fetchCloudMetadata("/api/services", request.signal).catch(() => null);
-    if (servicesRes?.ok) {
-      const servicesPayload = (await servicesRes.json().catch(() => null)) as {
-        services?: Array<{
-          service_id?: string;
-          active_log_field_ids?: string[];
-          log_fields?: { custom_fields?: Array<{ name?: string; sql_type?: string; duckdb_type?: string; enabled?: boolean }> };
-        }>;
-      } | null;
-      const service = lookupServiceId
-        ? servicesPayload?.services?.find((item) => item.service_id === lookupServiceId)
-        : servicesPayload?.services?.[0];
-      if (Array.isArray(service?.active_log_field_ids)) {
-        activeFieldIds = new Set(service.active_log_field_ids);
-      }
-      const cfList = service?.log_fields?.custom_fields ?? [];
-      if (cfList.length > 0) {
-        const merged = new Map<string, DuckDBColumnType>(customColumnTypes ?? []);
-        for (const cf of cfList) {
-          if (cf.enabled === false || typeof cf.name !== "string" || !cf.name) continue;
-          const rawType = String(cf.sql_type ?? cf.duckdb_type ?? "VARCHAR").toUpperCase();
-          const dtype: DuckDBColumnType = /BOOL/.test(rawType)
-            ? "BOOLEAN"
-            : /INT|FLOAT|DOUBLE|DECIMAL|REAL|NUM/.test(rawType)
-              ? "DOUBLE"
-              : "VARCHAR";
-          merged.set(cf.name, dtype);
-        }
-        customColumnTypes = merged;
-      }
-    }
-    return jsonResponse(
-      getQuerySchema(serviceId, maskIps, {
-        ...(activeFieldIds ? { activeFieldIds } : {}),
-        ...(customColumnTypes ? { customColumnTypes } : {}),
-      }),
-      request,
-    );
   }
 
   if ((pathname === "/api/query" || pathname === "/api/query/pipe") && method === "POST") {

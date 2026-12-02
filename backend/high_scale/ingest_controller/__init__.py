@@ -221,7 +221,6 @@ from backend.high_scale.rum import (  # noqa: E402
     _ttfb_ms,
     parse_rum_filters,
     rum_analytics,
-    rum_beacon_health,
     rum_events,
     rum_live_events,
 )
@@ -447,7 +446,6 @@ __all__ = [
     "_ttfb_ms",
     "parse_rum_filters",
     "rum_analytics",
-    "rum_beacon_health",
     "rum_events",
     "rum_live_events",
     "_WORKER_EXPORTS",

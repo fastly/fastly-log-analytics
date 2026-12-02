@@ -67,7 +67,7 @@ def _build_test_app() -> FastAPI:
     def _svc_handler(service_id: str):
         return {"ok": True, "service_id": service_id}
 
-    rum_sub = "status versions beacon-health analytics live-events request-log".split()
+    rum_sub = "status versions analytics live-events request-log".split()
     score_sub = (
         "status config audit threshold exclude-regex enforce-status-code labels top-flagged threshold-preview".split()
     )
@@ -322,7 +322,7 @@ def test_analyst_blocked_from_scoring_admin_suffix(client, suffix):
     (
         "/api/services/svcA/scoring/labels /api/services/svcA/scoring/sessions/sess-1/events "
         "/api/services/svcA/scoring/top-flagged /api/services/svcA/scoring/threshold-preview "
-        "/api/services/svcA/rum/status /api/services/svcA/rum/beacon-health "
+        "/api/services/svcA/rum/status "
         "/api/services/svcA/rum/analytics /api/services/svcA/rum/live-events"
     ).split(),
 )
@@ -777,14 +777,11 @@ _READ_PATHS = (
     "/api/services/{service_id}/realtime-seed"
 ).split() + [
     *(f"/api/services/{{service_id}}/scoring/{s}" for s in _SCORING_READS),
-    *(
-        f"/api/services/{{service_id}}/rum/{s}"
-        for s in "status beacon-health analytics live-events request-log waterfall".split()
-    ),
+    *(f"/api/services/{{service_id}}/rum/{s}" for s in "status analytics live-events request-log waterfall".split()),
 ]
 _READ_ALLOWLIST: set[tuple[str, str]] = {("GET", p) for p in _READ_PATHS}
 
-_ORIGIN_WRITES = "aggregates slow-urls timeseries".split()
+_ORIGIN_WRITES = "aggregates".split()
 _HS_WRITES = "request-facts".split()
 _WRITE_PATHS = (
     "/api/share/acknowledge /api/share/claim/{token} /api/share/login /api/share/logout "
@@ -905,13 +902,20 @@ class _Holder:
         return False
 
 
-def _beacon_health_disabled(client):
-    return client.get(f"/api/services/{_SVC}/rum/beacon-health", headers=_HEADERS)
-
-
-def _beacon_health_check_failed(client):
-    with patch("backend.routers.rum.analytics.svcconfig.load_config", return_value={"rum": {"enabled": True}}):
-        return client.get(f"/api/services/{_SVC}/rum/beacon-health", headers=_HEADERS)
+_DIST = {"good": 80, "needs_improvement": 15, "poor": 5}
+_HS_ANALYTICS = {
+    "is_mock": False, "no_data": False, "beacon_count": 3, "pageview_count": 3, "interaction_count": 0, "error_count": 0,
+    "vitals": {
+        "lcp": {"p75": 2.1, "distribution": _DIST}, "cls": {"p75": 0.05, "distribution": _DIST},
+        "inp": {"p75": 180, "distribution": _DIST}, "fid": {"p75": 12.0, "fcp": 1.1, "ttfb": 0.4},
+    },
+    "worst_pages": [], "errors": [],
+    "trends": {
+        "timestamps": ["2026-10-17T00:00:00Z"], "lcp": [2.1], "cls": [0.05],
+        "error_rate": [0.0], "pageviews": [3], "interactions": [0], "errors": [0],
+    },
+    "environments": {"browsers": {}, "os": {}, "devices": {}},
+}  # fmt: skip
 
 
 def _analytics_no_data(client):
@@ -940,29 +944,6 @@ def _analytics_success(client):
         return client.get(f"/api/services/{_SVC}/rum/analytics", headers=_HEADERS)
 
 
-_DIST = {"good": 80, "needs_improvement": 15, "poor": 5}
-_HS_ANALYTICS = {
-    "is_mock": False, "no_data": False, "beacon_count": 3, "pageview_count": 3, "interaction_count": 0, "error_count": 0,
-    "vitals": {
-        "lcp": {"p75": 2.1, "distribution": _DIST}, "cls": {"p75": 0.05, "distribution": _DIST},
-        "inp": {"p75": 180, "distribution": _DIST}, "fid": {"p75": 12.0, "fcp": 1.1, "ttfb": 0.4},
-    },
-    "worst_pages": [], "errors": [],
-    "trends": {
-        "timestamps": ["2026-10-17T00:00:00Z"], "lcp": [2.1], "cls": [0.05],
-        "error_rate": [0.0], "pageviews": [3], "interactions": [0], "errors": [0],
-    },
-    "environments": {"browsers": {}, "os": {}, "devices": {}},
-}  # fmt: skip
-
-
-def _hs_beacon_health(client):
-    svc = MagicMock(service_id=_SVC)
-    svc.client.execute.return_value = [{"c": 3}]
-    with patch("backend.core.request_context.RequestContext.high_scale", new_callable=PropertyMock, return_value=svc):
-        return client.get(f"/api/services/{_SVC}/rum/beacon-health", headers=_HEADERS)
-
-
 def _hs_analytics(client):
     with (
         patch(
@@ -974,8 +955,9 @@ def _hs_analytics(client):
 
 
 _ROUTES = [
-    _beacon_health_disabled, _beacon_health_check_failed, _analytics_no_data,
-    _analytics_success, _hs_beacon_health, _hs_analytics,
+    _analytics_no_data,
+    _analytics_success,
+    _hs_analytics,
 ]  # fmt: skip
 
 
@@ -1005,8 +987,17 @@ def test_share_setting_opens_only_the_matching_envelope_keys(analyst_client, cal
 
 @pytest.mark.security_regression
 def test_admin_rum_response_still_carries_the_envelope() -> None:
-    with TestClient(_rum_app()) as c:
-        body = c.get(f"/api/services/{_SVC}/rum/beacon-health").json()
+    with (
+        TestClient(_rum_app()) as c,
+        patch(
+            "backend.core.request_context.RequestContext.high_scale", new_callable=PropertyMock, return_value=object()
+        ),
+        patch(
+            "backend.high_scale.rum.rum_analytics",
+            return_value={**dict(_HS_ANALYTICS), "no_data": True, "beacon_count": 0},
+        ),
+    ):
+        body = c.get(f"/api/services/{_SVC}/rum/analytics").json()
     assert {"_debug_queries", "_debug_calls"} <= set(body)
 
 
@@ -1026,10 +1017,7 @@ def test_rum_pre_attached_envelope_respects_master_switch(
     monkeypatch.setattr(telemetry, "get_tracked_calls", lambda: calls)
     remote = audience != "admin"
     query_visible, api_visible = audience in ("admin", "both", "query"), audience in ("admin", "both", "api")
-    expected = {
-        "enabled": False, "beacon_fire_rate": 0, "recent_beacons": 0,
-        "last_beacon_time": None, "setup_complete": False, "message": "RUM not enabled for this service",
-    }  # fmt: skip
+    expected = {**dict(_HS_ANALYTICS), "no_data": True, "beacon_count": 0}
     if master_enabled and (opt_in or force_include):
         if query_visible:
             expected.update(_debug_queries=queries, _debug_sqlite=queries)
@@ -1043,8 +1031,18 @@ def test_rum_pre_attached_envelope_respects_master_switch(
             share_db.set_setting("query_debug_visibility", "analysts" if query_visible else "disabled")
             share_db.set_setting("api_call_debug_visibility", "analysts" if api_visible else "disabled")
         headers = {**(_HEADERS if remote else {}), **({"x-debug-responses": "1"} if opt_in else {})}
-        with patch("backend.routers.rum.svcconfig.load_config", return_value={}):
-            response = client.get(f"/api/services/{_SVC}/rum/beacon-health", headers=headers)
+        with (
+            patch(
+                "backend.core.request_context.RequestContext.high_scale",
+                new_callable=PropertyMock,
+                return_value=object(),
+            ),
+            patch(
+                "backend.high_scale.rum.rum_analytics",
+                return_value={**dict(_HS_ANALYTICS), "no_data": True, "beacon_count": 0},
+            ),
+        ):
+            response = client.get(f"/api/services/{_SVC}/rum/analytics", headers=headers)
 
     assert response.status_code == 200 and response.json() == expected
     assert response.headers["content-type"] == "application/json" and int(response.headers["content-length"]) == len(

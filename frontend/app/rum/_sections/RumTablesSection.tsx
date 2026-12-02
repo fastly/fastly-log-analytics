@@ -4,7 +4,7 @@ import React, { useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import type { ColumnDef } from '@/lib/table'
 import { Activity, Globe, Monitor, Server, ShieldAlert, Terminal } from 'lucide-react'
-import { AnalyticsCard } from '@/components/AnalyticsCard'
+import { AnalyticsCard, CardErrorState } from '@/components/AnalyticsCard'
 import { RequestWaterfallDrawer, WaterfallParams } from '@/components/RequestWaterfallDrawer'
 import {
   JsExceptionsHelp,
@@ -180,11 +180,17 @@ export function RumClientResourceTablesSection({
   slowestUrls = [],
   slowestNetworks = [],
   isLoading = false,
+  isError = false,
+  error = null,
+  onRetry,
   capped = false,
 }: {
   slowestUrls?: RumSlowestUrlItem[]
   slowestNetworks?: RumSlowestNetworkItem[]
   isLoading?: boolean
+  isError?: boolean
+  error?: Error | null
+  onRetry?: () => void
   capped?: boolean
 }) {
   const [sortMetric, setSortMetric] = useState<RumSortMetric>('p99')
@@ -214,7 +220,14 @@ export function RumClientResourceTablesSection({
 
   return (
     <div className="space-y-3">
-      {capped && (
+      {isError && (
+        <CardErrorState
+          title="Client resource timings unavailable"
+          message={error?.message || 'Could not load Slowest URLs or Slowest Networks for this window.'}
+          onRetry={onRetry}
+        />
+      )}
+      {!isError && capped && (
         <div
           role="status"
           data-testid="rum-resources-capped-notice"
@@ -223,7 +236,8 @@ export function RumClientResourceTablesSection({
           Results capped at 10,000 request IDs; choose a shorter range or add a filter for exact coverage.
         </div>
       )}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+      {!isError && (
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
         <AnalyticsCard
           title="Slowest URLs (Client TTLB vs Edge)"
           icon={<Server className="h-4 w-4" />}
@@ -265,7 +279,8 @@ export function RumClientResourceTablesSection({
             />
           </div>
         </AnalyticsCard>
-      </div>
+        </div>
+      )}
     </div>
   )
 }

@@ -2168,7 +2168,6 @@ def test_is_blocked_path_rum_suffix_admin_only(suffix):
     "path",
     [
         "/api/services/abc/rum/status",
-        "/api/services/abc/rum/beacon-health",
         "/api/services/abc/rum/analytics",
         "/api/services/abc/rum/live-events",
     ],

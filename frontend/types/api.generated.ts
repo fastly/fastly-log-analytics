@@ -32,7 +32,7 @@ export interface paths {
         put?: never;
         /**
          * Dashboard Bundle
-         * @description Composite endpoint returning /api/dashboard/aggregates + /api/security/top-bots.
+         * @description Composite endpoint returning /api/dashboard/aggregates + top_bots.
          */
         post: operations["dashboard_bundle_api_dashboard_bundle_post"];
         delete?: never;
@@ -332,26 +332,6 @@ export interface paths {
          * @description Update RUM capture settings and re-deploy rum-tracker.js (admin-only).
          */
         post: operations["update_rum_settings_api_services__service_id__rum_settings_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/services/{service_id}/rum/beacon-health": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Rum Beacon Health
-         * @description Check if RUM beacons are arriving (validation endpoint for setup).
-         */
-        get: operations["rum_beacon_health_api_services__service_id__rum_beacon_health_get"];
-        put?: never;
-        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -4343,10 +4323,6 @@ export interface components {
             rollup?: {
                 [key: string]: unknown;
             } | null;
-            /** Raw Window */
-            raw_window?: {
-                [key: string]: string;
-            } | null;
             /** Approx */
             _approx?: boolean | null;
             /** Approx Note */
@@ -4844,10 +4820,6 @@ export interface components {
             /** Rollup */
             rollup?: {
                 [key: string]: unknown;
-            } | null;
-            /** Raw Window */
-            raw_window?: {
-                [key: string]: string;
             } | null;
             /** Approx */
             _approx?: boolean | null;
@@ -7820,6 +7792,21 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        /**
+         * HealthSchedulerLiveness
+         * @description Scheduler liveness derived from recent cron/job runs and active in-flight runs.
+         */
+        HealthSchedulerLiveness: {
+            /** Last Run At */
+            last_run_at?: string | null;
+            /** Age S */
+            age_s?: number | null;
+            /**
+             * Running Count
+             * @default 0
+             */
+            running_count: number;
+        };
         /** HealthServiceState */
         HealthServiceState: {
             /** Service Id */
@@ -7872,6 +7859,7 @@ export interface components {
                 [key: string]: components["schemas"]["HealthFosProbe"];
             } | null;
             high_scale?: components["schemas"]["HealthHighScale"] | null;
+            scheduler?: components["schemas"]["HealthSchedulerLiveness"] | null;
         };
         /** HighScale5xxInsightCard */
         HighScale5xxInsightCard: {
@@ -10991,10 +10979,6 @@ export interface components {
             rollup?: {
                 [key: string]: unknown;
             } | null;
-            /** Raw Window */
-            raw_window?: {
-                [key: string]: string;
-            } | null;
             /** Approx */
             _approx?: boolean | null;
             /** Approx Note */
@@ -11090,10 +11074,6 @@ export interface components {
             /** Rollup */
             rollup?: {
                 [key: string]: unknown;
-            } | null;
-            /** Raw Window */
-            raw_window?: {
-                [key: string]: string;
             } | null;
             /** Approx */
             _approx?: boolean | null;
@@ -11373,10 +11353,6 @@ export interface components {
             /** Rollup */
             rollup?: {
                 [key: string]: unknown;
-            } | null;
-            /** Raw Window */
-            raw_window?: {
-                [key: string]: string;
             } | null;
             /** Approx */
             _approx?: boolean | null;
@@ -11827,10 +11803,6 @@ export interface components {
             /** Rollup */
             rollup?: {
                 [key: string]: unknown;
-            } | null;
-            /** Raw Window */
-            raw_window?: {
-                [key: string]: string;
             } | null;
             /** Approx */
             _approx?: boolean | null;
@@ -12385,10 +12357,6 @@ export interface components {
             /** Rollup */
             rollup?: {
                 [key: string]: unknown;
-            } | null;
-            /** Raw Window */
-            raw_window?: {
-                [key: string]: string;
             } | null;
             /**
              * Approx
@@ -14022,23 +13990,6 @@ export interface components {
             errors?: components["schemas"]["RumJsError"][] | null;
             trends?: components["schemas"]["RumTrends"] | null;
             environments?: components["schemas"]["RumEnvironments"] | null;
-        } & {
-            [key: string]: unknown;
-        };
-        /** RumBeaconHealthResponse */
-        RumBeaconHealthResponse: {
-            /** Enabled */
-            enabled?: boolean | null;
-            /** Beacon Fire Rate */
-            beacon_fire_rate?: number | null;
-            /** Recent Beacons */
-            recent_beacons?: number | null;
-            /** Last Beacon Time */
-            last_beacon_time?: string | null;
-            /** Setup Complete */
-            setup_complete?: boolean | null;
-            /** Message */
-            message?: string | null;
         } & {
             [key: string]: unknown;
         };
@@ -17988,10 +17939,6 @@ export interface components {
             rollup?: {
                 [key: string]: unknown;
             } | null;
-            /** Raw Window */
-            raw_window?: {
-                [key: string]: string;
-            } | null;
             /** Approx */
             _approx?: boolean | null;
             /** Approx Note */
@@ -20178,113 +20125,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["RumSettingsUpdateResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    rum_beacon_health_api_services__service_id__rum_beacon_health_get: {
-        parameters: {
-            query?: {
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["RumBeaconHealthResponse"];
                 };
             };
             /** @description Bad request */

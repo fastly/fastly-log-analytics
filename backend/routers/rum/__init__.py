@@ -33,10 +33,8 @@ from backend.routers.rum.analytics import (
     _RUM_FILTERS_MESSAGE,
     _inject_telemetry,
     _live_events_cache,
-    _rum_beacon_health_sync,
     rum_analytics,
     rum_analytics_router,
-    rum_beacon_health,
     rum_live_events,
 )
 from backend.routers.rum.beacon_ingest import (
@@ -99,7 +97,6 @@ __all__ = [
     "_reload_rum_scheduler_and_cfg",
     "_require_rum_status_access",
     "_resolve_rum_js_service_id",
-    "_rum_beacon_health_sync",
     "_rum_status_sync",
     "asset_router",
     "build_request_context",
@@ -123,7 +120,6 @@ __all__ = [
     "router",
     "rum_analytics",
     "rum_analytics_router",
-    "rum_beacon_health",
     "rum_live_events",
     "rum_provisioning_router",
     "rum_router",

@@ -25,7 +25,6 @@
     "/api/services/{service_id}/rum/versions": {},
     "/api/services/{service_id}/rum/upgrade": {},
     "/api/services/{service_id}/rum/settings": {},
-    "/api/services/{service_id}/rum/beacon-health": {},
     "/api/services/{service_id}/rum/analytics": {},
     "/api/services/{service_id}/rum/live-events": {},
     "/js/rum.js": {},
