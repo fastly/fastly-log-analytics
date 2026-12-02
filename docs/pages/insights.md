@@ -8,7 +8,7 @@ Source: [`frontend/app/insights/page.tsx`](../../frontend/app/insights/page.tsx)
 
 | Parameter | Meaning |
 |---|---|
-| `tab` | `all` or a category key: `security`, `origin`, `edge`, `network`, `traffic`. `performance` is an alias of `edge`, `routing` of `network` (`normalizeTabKey`). |
+| `tab` | `all`, `patterns`, or a category key: `security`, `origin`, `edge`, `network`, `traffic`. `performance` is an alias of `edge`, `routing` of `network` (`normalizeTabKey`). |
 | `window` | Window in hours: `0.25`, `1`, `4`, `24`. |
 | `baseline` | Baseline in hours: `1`, `24`, `168`, `720`. |
 | `status` | Severity filter (default `all`). |
@@ -34,7 +34,7 @@ Defaults adapt to available history (a young service compares the last hour agai
 
 **network** (9): `asn_metro_performance`, `region_latency`, `network_asn_health`, `metro_delivery_degradation`, `http3_fallback`, `asn_concentration`, `new_asn_traffic`, `asn_hosting_shift`, `connection_type_mix`
 
-Definitions (id, category, title, `required_fields`, `required_groups`, ClickHouse SQL, row processor) live in [`backend/high_scale/insights/`](../../backend/high_scale/insights/) and [`backend/core/insight_definitions.py`](../../backend/core/insight_definitions.py) (`INSIGHT_DEFINITIONS`). Key invariants:
+Definitions (id, category, title, `required_fields`, `required_groups`, ClickHouse SQL, row processor) live in [`backend/repositories/insights/`](../../backend/repositories/insights/) (registry and `definitions/`) with the ClickHouse SQL in [`backend/high_scale/insights/`](../../backend/high_scale/insights/); [`backend/core/insight_definitions.py`](../../backend/core/insight_definitions.py) exposes the catalog (`INSIGHT_DEFINITIONS`) loaded from the shared catalog data. Key invariants:
 - Every definition must declare an `InsightCategory` (`INSIGHT_DEFINITIONS`; registration without one fails validation at import). A new insight in an existing category needs no frontend change; a new category needs a tab entry in [`frontend/components/Insights/InsightTabsAndControls.tsx`](../../frontend/components/Insights/InsightTabsAndControls.tsx).
 - Set `required_groups=[]` when the gate should be only core fields — declaring a group grays the card out in previews even if it would run.
 
@@ -78,6 +78,19 @@ On High-Scale an evaluation runs every detection over the whole baseline and can
 Cache misses use the existing `HighScaleSections` telemetry: metadata reads are `insights.history` and `insights.fields`, and detector reads are `insights.<detector_id>`, all with `source=fact`. These stable labels and request correlation survive the async and worker-thread boundaries. Section events contain timings and outcomes, not SQL, filter values or request bodies.
 
 The Insights engine ([`backend/high_scale/insights/`](../../backend/high_scale/insights/)) runs every registered detection natively in ClickHouse over visible `request_facts` (`sql_queries.py`, one query per detection), so cards, thresholds and severities come from the unified registry. For sampled services, `_base_sql(..., weight_counts=True)` scales counts by `_sample_weight` (`1 / sample_prob`) in `detection.sql` (leaving `from_clause` subqueries unweighted so nested window guards do not reference outer aliases) and propagates `_sample_weight` through intermediate CTEs. Unfiltered evaluations read the baseline hours of 20 count-only detections from the exact hourly rollup (`request_insight_hourly_v2_effective`), only for whole hours whose row counts and batch checksums match the raw facts; the window, edge hours and any mismatched hour read raw facts, so results are identical ([rollup runbook](../runbooks/high-scale-insights-rollup.md)). Detections whose required field is absent are omitted; a service with less history than the baseline gets the standard `info` card ("Requires Nh of historical data"), except `impossible_distance`, which needs no baseline; a failing query becomes an `error` card, never `clean`.
+
+## Widgets and data
+
+One row per data request the page makes. "Cloud" is the in-browser engine (`frontend/lib/cloud-engine/`); "summaries" are the v3 summary bundles written at ingest; "raw scan" is a DuckDB-WASM read of Parquet under the browser scan limit (64 MiB, 256 files). "Narrowed" means an over-limit raw scan answers over only the newest part of the range and returns `raw_window`.
+
+| Widget | Request | Data needed | High-Scale source | Cloud source, unfiltered | Cloud when filtered or over the scan limit |
+|---|---|---|---|---|---|
+| Detector grid, first pass | `POST /api/insights` (`components/Insights/index.tsx`); polls every 5 s while High-Scale is still evaluating | Per detector, the selected window compared with the selected baseline; distinct counts, per-IP and per-fingerprint rows, percentiles | `backend/high_scale/insights/evaluator.py`: raw `request_facts` for the window; baseline hours of the count-only detections from the hourly rollup `request_insight_hourly_v2_effective` (`insights/rollup.py`) where its coverage is verified. Filtered: `request_facts` only. Results cached 300 s | Summaries merged with residual raw files (`cloudInsightsRollup`, `insights-rollup.ts`, `insights-residual.ts`) | Any filter turns summaries off: the whole window plus baseline is a raw scan (`insightScanColumns`), or `413` when over the limit. The baseline is never shortened |
+| Detector grid, follow-up for detectors summaries cannot answer | `POST /api/insights` with `detectors` and `x-flp-insights-followup: 1`; Cloud only, sent when the first response lists `deferred_detectors` | The 11 `INSIGHTS_DEFERRED` and 4 `SUMMARY_WINDOW_DEFERRED` detectors, from raw rows | Not applicable: High-Scale evaluates every detector in the first pass | Raw scan under a 16 MiB / 64-file bound | Split per scan when over the bound, with all the scans sharing that one 16 MiB; detectors of a scan that no longer fits are marked `not_evaluated: { reason: "scan_budget" }` |
+| 24 h / 720 h prefetch | Same route with `x-flp-cloud-prefetch: 1`, 3 s after the page settles when at least 720 h of history exists | Speculative warm-up | Same as the first pass | Same as the first pass, under a 32 MiB bound | A miss is discarded silently |
+| Skeleton cards and unavailable banner | `GET /api/insight-availability` | Detector catalog against the enabled log fields | `backend/routers/bootstrap.py` | `handleInsightAvailability`, from the service's log field settings; no file read | Not applicable |
+| Patterns tab | `POST /api/insights/patterns` (`PatternsTab.tsx`) with window and baseline hours | Per URL, counts in the window and baseline, with sample request IDs | `backend/repositories/patterns.py`: `request_facts`, first 50,000 URLs with no ordering | Raw scan, first 50,000 URLs with no ordering | No filters are sent. Narrowed when over the limit; the tab does not show the narrowed range |
+| Cache-collapse drill-down | `POST /api/insights/cache-collapse-detail`, while the dialog is open | One URL: hit, miss and pass counts, timeline buckets, 50 recent misses | `evaluator.py`: three `request_facts` queries for that URL | Raw scan of the window plus baseline with every Insights column | Not narrowed. Over the limit: `413` |
 
 ## Tests
 

@@ -32,7 +32,7 @@ High-Scale routes are in [`backend/routers/query.py`](../../backend/routers/quer
 
 - `POST /api/query` (`QueryRequest`: `sql`, `dataset`, `max_rows` 1 to 10,000 default 500, `explain`) returns `QueryResponse` (`columns`, `data`, `row_count`, `total_rows`, `truncated`, `elapsed_ms`, `explain_plan`). Empty SQL is 400 `empty_sql`.
 - `POST /api/query/pipe` (`PipeQueryRequest`: `pipe`, `dataset`, `max_rows` 1 to 10,000 default 500, `explain`) returns `QueryResponse`. Compiles pipe syntax via `compile_pipe_to_clickhouse_sql` ([`backend/high_scale/pipe_compiler.py`](../../backend/high_scale/pipe_compiler.py)) on High-Scale and `compilePipeToDuckDBSql` ([`frontend/lib/pipe-compiler/`](../../frontend/lib/pipe-compiler/)) on Cloud; empty pipe is `400 empty_pipe` / invalid syntax is `400 invalid_pipe`.
-- `GET /api/schema` (`bootstrap.py`), `GET /api/presets` (curated `PresetQuery` list), and High-Scale-only `GET /api/query/schema/{service_id}` (`query.py`, unused by `QueryClient.tsx`) support the page.
+- `GET /api/schema` (`bootstrap.py`), `GET /api/presets` (curated `PresetQuery` list), and `GET /api/query/schema/{service_id}` (`query.py` on High-Scale, `adapter.ts` on Cloud; unused by `QueryClient.tsx`) support the page.
 
 Validation ([`backend/core/sql_validator.py`](../../backend/core/sql_validator.py), `validate_user_sql`) parses the statement AST allowing only `SELECT` and set operations (403 `sql_not_permitted` on reject) and executes against **ClickHouse** with server-enforced `additional_table_filters`. On **Cloud**, `frontend/lib/cloud-engine/query.ts` validates and runs **DuckDB SQL** in DuckDB-WASM (aliasing `logs` -> `requests` with normalized columns including `sample_prob`, `trace_id`, `span_id`, and `client_ip`, `validateUserSql`, `MAX_QUERY_ROWS`, `ctx.since` scoping).
 
@@ -69,6 +69,19 @@ projection. Client vitals and errors still load whole files.
 
 When the needed bytes or files still exceed the limit, the 413 response names the
 needed and allowed size and asks for a shorter range or fewer columns.
+
+## Widgets and data
+
+One row per data request the page makes. "Cloud" is the in-browser engine (`frontend/lib/cloud-engine/`); "summaries" are the v3 summary bundles written at ingest; "raw scan" is a DuckDB-WASM read of Parquet under the browser scan limit (64 MiB, 256 files). "Narrowed" means an over-limit raw scan answers over only the newest part of the range and returns `raw_window`.
+
+| Widget | Request | Data needed | High-Scale source | Cloud source, unfiltered | Cloud when filtered or over the scan limit |
+|---|---|---|---|---|---|
+| SQL editor (structured or raw SQL) | `POST /api/query` (`QueryClient.tsx`, a mutation with no client cache). UI row limit defaults to 100; options up to 10,000 | Row-level results or whatever the SQL aggregates | `backend/routers/query.py`: runs the SQL against the tables it names. The page's time range is not applied to raw SQL (`ctx.clamp(None, None)`) | Raw scan planned by `planCloudQueryScan` (`query.ts`): only the columns the SQL needs. A plain `SELECT ... LIMIT` loads the newest hour first and widens 4x until the result is full | Structured mode embeds the page filters in the generated SQL. Over the limit: `413` with the needed and allowed size; not narrowed |
+| Pipe query | `POST /api/query/pipe` | Same | Compiled to ClickHouse SQL (`compile_pipe_to_clickhouse_sql`), then the same executor | Compiled to DuckDB SQL (`compilePipeToDuckDBSql`), then the same plan | Same |
+| Patterns tab | `POST /api/insights/patterns`, sent with window and baseline hours only (`PatternsTab.tsx`); it does not use the page's time range | Per URL, counts in the window and baseline, with sample request IDs; clustered in the browser | `backend/repositories/patterns.py`: `request_facts`, first 50,000 URLs with no ordering | Raw scan, first 50,000 URLs with no ordering | No filters are sent. Narrowed when over the limit; the tab does not show the narrowed range |
+| Schema sidebar | `GET /api/schema`; shares its cache entry with the Logs schema tab | Column list | Bootstrap schema handler | Built from the field catalog and service settings; no Parquet read | Not applicable |
+| Presets | `GET /api/presets` | Saved query presets | Presets handler | `getQueryPresets` | Not applicable |
+| Facets and fields sub-tab | None: computed in the browser from the loaded rows | Top 5 values per field over the rows shown | Not applicable | Not applicable | Not applicable |
 
 ## Tests
 

@@ -36,7 +36,7 @@ The ClickHouse reader ([`backend/high_scale/performance.py`](../../backend/high_
 
 Unfiltered, `ttl_dist` (exact counts from v3 `urls/ttl_bucket` summary rows, with fallback to `all_fields` TTL counts), `waterfall` (exact averages), `top_urls`, `top_asns` and `scatter` come from v3 summaries ([`performance-rollup.ts`](../../frontend/lib/cloud-engine/performance-rollup.ts)), with a raw fallback. The page reads all five in one summary call and loads no raw Parquet; any filter keeps one raw read for every section.
 
-- `top_urls` and `top_asns` come from the summaries' `urls` rows, one per URL and per ASN with an elapsed histogram and an exact elapsed sum and count. Request counts and averages are exact, so sorting by average ranks like raw. p50, p95 and p99, and a ranking by them, come from the histogram, so the cards show Approximate. Each summary keeps its 2,000 busiest URLs and ASNs; when it cut some, the card title shows "≥ counts" and a rarely requested slow URL can be missing from the ranking. Summaries written before the `urls` rows existed can't answer the rankings.
+- `top_urls` and `top_asns` come from the summaries' `urls` rows, one per URL and per ASN with an elapsed histogram and an exact elapsed sum and count. Request counts and averages are exact, so sorting by average ranks like raw. p50, p95 and p99, and a ranking by them, come from the histogram, so the cards show Approximate. Each window summary keeps its 4,000 busiest URLs and 2,000 busiest ASNs (1,000 of each in day bundles); when it cut some, the card title shows "≥ counts" and a rarely requested slow URL can be missing from the ranking. Summaries written before the `urls` rows existed can't answer the rankings.
 - `scatter` comes from the summaries' `sample` rows: each summary keeps the 300 rows with TTFB and OTTFB that have the smallest sample key, so the 300 smallest across the range are a uniform sample of it. Rows without positive OTTFB/TTFB or with `TTFB - OTTFB < 0` are dropped like raw. Raw samples by `hash(timestamp|url)` instead, so the points differ from a raw read's (each is still a real request), and a range can show fewer than 300 points where raw shows 300. The card title says "≈ sample" when the scatter came from summaries.
 
 The raw sections run against normalized Parquet views in local DuckDB. Cached compressed files stay reusable; loading
@@ -58,6 +58,14 @@ exceed the budget; Cloud does not thin the selected data to make them pass.
 Analytical windows use half-open `[start, end)` bounds. File discovery rounds
 outward to native second precision without widening the SQL window, so an
 exact-endpoint record cannot change the count merely because files are regrouped.
+
+## Widgets and data
+
+One row per data request the page makes. "Cloud" is the in-browser engine (`frontend/lib/cloud-engine/`); "summaries" are the v3 summary bundles written at ingest; "raw scan" is a DuckDB-WASM read of Parquet under the browser scan limit (64 MiB, 256 files). "Narrowed" means an over-limit raw scan answers over only the newest part of the range and returns `raw_window`.
+
+| Widget | Request | Data needed | High-Scale source | Cloud source, unfiltered | Cloud when filtered or over the scan limit |
+|---|---|---|---|---|---|
+| Latency waterfall, scatter, Slowest URLs, Slowest networks, TTL distribution (one request) | `POST /api/performance/aggregates` (`PerformanceClient.tsx`). The query key includes the sort, so changing it refetches every section | Waterfall averages; top URLs and ASNs with count, average, p50, p95, p99; TTL buckets; about 300 scatter points | `backend/high_scale/performance.py` `performance_aggregates`. Unfiltered: `performance_minute_dimensions`, `performance_minute_summary`, `performance_scatter_samples`, TTL from `request_aggregates`. Filtered: `request_facts` | `urls`, `waterfall` and `sample` summary rows (`performance-rollup.ts`); percentiles and the sample are marked approximate, cut lists as lower bounds | One raw scan for all sections (`PERFORMANCE_SCAN_COLUMNS` plus filter columns). Narrowed when over the limit, shown by the page's range note |
 
 ## Tests
 

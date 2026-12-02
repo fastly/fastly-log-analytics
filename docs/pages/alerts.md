@@ -30,6 +30,16 @@ Routes in [`backend/routers/alerts.py`](../../backend/routers/alerts.py) (prefix
 
 Alerts are stored in the PostgreSQL `alerts` table ([`backend/core/metadata/alerts_db.py`](../../backend/core/metadata/alerts_db.py)) and are per instance (not synced in `admin_state.json`). Continuous evaluation is the `alerts_evaluation_{service_id}` cron ([spec](../cron/jobs/alerts-evaluation.md)).
 
+## Widgets and data
+
+One row per data request the page makes.
+
+| Widget | Request | Data needed | Source (High-Scale only) |
+|---|---|---|---|
+| Rule list, KPI cards, status filter | `GET /api/alerts/{service_id}` or `GET /api/alerts/` (`AlertsClient.tsx`); refetched every log period and on window focus | Rule rows | Postgres `alerts` |
+| Evaluate Rules (header action and cron) | `POST /api/alerts/evaluate` | Each rule's metric over its window against its threshold, baseline or z-score | `request_facts`; SLO rules read `slo_burn_5m` and `slo_burn_hourly` |
+| Create / edit preview chart | `POST /api/alerts/preview` (`CreateAlertForm.tsx`) | Historical series for the candidate rule | `request_facts`; SLO rules read `slo_burn_5m`. Cached 300 s |
+
 ## Tests
 
 - Frontend: [`frontend/__tests__/app/alerts.test.tsx`](../../frontend/__tests__/app/alerts.test.tsx)

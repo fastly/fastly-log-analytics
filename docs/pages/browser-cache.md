@@ -23,6 +23,10 @@ Source: [`frontend/app/cache/`](../../frontend/app/cache/) (`page.tsx`, `CacheCl
 - **Cloud:** linked under `getSystemNavigation(cloudMode)` (`SYSTEM_NAVIGATION` alias in [`AppLayoutChrome.tsx`](../../frontend/components/AppLayoutChrome.tsx)) as **Browser Cache** for all signed-in roles (admins and analysts each manage their own browser's local cache; exempted from the `needsWizard` redirect in `AppLayout.tsx` when no service is provisioned yet) and allowlisted in `compute/cloud/src/shell.rs` (`ANALYTICS_SITE_ROUTES`).
 - **High-Scale:** hidden from navigation; visiting `/cache` directly displays an informational notice that browser Parquet caching is only used in Cloud deployments.
 
+## Widgets and data
+
+The page makes no API requests. It reads local browser storage only: the OPFS Parquet directory and the Cache API buckets (`inspectBrowserCaches`, `frontend/lib/cloud-engine/dashboard/browser-cache-stats.ts`). On High-Scale it shows a description line and nothing else.
+
 ## Tests
 
 - [`frontend/lib/cloud-engine/dashboard/browser-cache-stats.test.ts`](../../frontend/lib/cloud-engine/dashboard/browser-cache-stats.test.ts)

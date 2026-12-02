@@ -36,6 +36,14 @@ The HTTP cap is 100 artifacts per request **and per dataset** (activation verifi
 - Replay requires a `read_write` service and uses only `FosArtifacts.load`, never export.
 - Metrics: query IDs belong in logs, never metric labels; unknown lag/disk is not zero; enabled callbacks share a bounded authenticated disk probe and never run full generation readiness; replay CLI commands force-flush telemetry before exit.
 
+## Widgets and data
+
+One row per data request the page makes.
+
+| Widget | Request | Data needed | Source (High-Scale only) |
+|---|---|---|---|
+| Status panel and replay action | `GET /api/admin/clickhouse/status`, `POST /api/admin/clickhouse/replay` (`ClickHouseAdminClient.tsx`) | Cluster status and publication manifests | `backend/routers/admin/clickhouse.py`: Postgres manifests plus ClickHouse health |
+
 ## Tests
 
 - E2E: `Page Spec: /admin/clickhouse (Admin ClickHouse Replay & Cluster Operations)` in [`frontend/e2e/pages/admin-overview.spec.ts`](../../../frontend/e2e/pages/admin-overview.spec.ts)

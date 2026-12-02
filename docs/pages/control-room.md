@@ -34,6 +34,16 @@ Source: [`frontend/app/control-room/`](../../frontend/app/control-room/) (`page.
   - `GET /api/realtime/seed` & `GET /api/realtime/tick` on Compute (`Class::Session`): proxy `https://rt.fastly.com/v1/channel/{service_id}/ts/...` over backend `rt_fastly` using the service's Fastly API token, with `1s`–`2s` Core Cache coalescing and `300s` `lastgood` preservation on `rt_down`.
   - `GET /api/services/{service_id}/realtime-seed`, `GET /api/services/{service_id}/control-room/recent-errors`, and `POST /api/services/{service_id}/control-room/correlate` in `adapter.ts` / `control-room.ts`: bridge seed + execute serialized DuckDB-WASM scans over `[latest_log_at - window, latest_log_at + 1s]`.
 
+## Widgets and data
+
+One row per data request the page makes. "Cloud" is the in-browser engine (`frontend/lib/cloud-engine/`); "summaries" are the v3 summary bundles written at ingest; "raw scan" is a DuckDB-WASM read of Parquet under the browser scan limit (64 MiB, 256 files). "Narrowed" means an over-limit raw scan answers over only the newest part of the range and returns `raw_window`.
+
+| Widget | Request | Data needed | High-Scale source | Cloud source | Cloud over the scan limit |
+|---|---|---|---|---|---|
+| Live metric tiles and charts (all tabs) | `GET /api/services/{id}/realtime-seed`, then SSE `/realtime-stream` (High-Scale) or a 1-second poll of `/api/realtime/tick` (Cloud) (`useControlRoomStream.ts`) | 1-second Fastly real-time ticks; 120 kept in memory | Pooled `rt.fastly.com` reads (`backend/routers/control_room.py`); not ClickHouse | Compute proxy to the real-time API (`compute/cloud/src/realtime.rs`) | Not applicable |
+| Live errors (High-Scale), Recent ingested errors (Cloud) | High-Scale: SSE `/control-room/error-stream`. Cloud: `GET /control-room/recent-errors`, refetched every 60 s and when new logs are committed | Latest 20 4xx/5xx rows: time, status, URL, PoP, client IP | `request_facts`, last 2 minutes | Raw scan of five columns under a 16 MiB / 64-file bound, over the hour ending at the latest log, widened to 24 hours when that hour is empty (`control-room.ts`) | Returns an empty list with `budget_exceeded: true`; the card shows its normal empty text |
+| Top WAF Signals | `POST /control-room/correlate` with `waf_sig`, 60 minutes, limit 5 | Top values of one dimension among 4xx/5xx | `request_facts`, now minus 60 minutes | Raw scan of time, status and the signal columns, anchored at the latest log; signal lists are split on commas | Returns no rows with `budget_exceeded: true`; the card shows "No data in window" |
+
 ## Tests
 
 - Rust Compute: `compute/cloud/src/realtime.rs` unit tests + `compute/cloud/tests/route_auth/` (`/control-room` in `ANALYTICS_SITE_ROUTES`, `/api/realtime/{seed,tick}` session auth).

@@ -11,7 +11,7 @@ Metrics come from the `cmcd_*` log fields the generated edge VCL extracts (`cmcd
 ## Panels
 
 - Headline cards: Total Sessions, Peak Viewers, Avg Duration, Rebuffer Rate, Avg Bitrate, Avg Buffer, Median Throughput.
-- Charts and tables: Active Viewers, Session Starts, Buffer Health (buffer length plus starvation rate), Bitrate & Quality, ABR Bitrate Ladder (`bitrate_ladder`), Stream Type (`stream_type_dist`, Live vs VOD), Measured Throughput, Startup Requests, Top Content, Session Duration Distribution, Object Type Distribution, Streaming Format Distribution (`streaming_format_dist`), Rebuffer Rate by Country, Rebuffer Rate by ASN, plus an **Inspect Streaming Sessions** link to `/sessions?streaming=true` and `RawWindowNote` when Cloud scans raw windows.
+- Charts and tables: Active Viewers, Session Starts, Buffer Health (buffer length plus starvation rate), Bitrate & Quality, ABR Bitrate Ladder (`bitrate_ladder`), Stream Type (Live vs VOD) (`stream_type_dist`), Measured Throughput, Startup Requests, Top Content, Session Duration, Object Type Distribution, Streaming Formats (`streaming_format_dist`), Rebuffer Rate by Country, Rebuffer Rate by ASN, plus an **Inspect Streaming Sessions** link to `/sessions?streaming=true` and `RawWindowNote` when Cloud scans raw windows.
 - Each card has its own loading and error state; a failed query does not blank the page. Zooming a time-series chart writes the global range. The query refetches every 30 seconds (`staleTime` 30 s) and cancels `cmcd` queries on unmount.
 
 Global range and filters apply plus `bucket_seconds` (default `300`) and `top_n` (default `30`), synced via `nuqs` (`StreamingClient.tsx`).
@@ -29,6 +29,15 @@ Global range and filters apply plus `bucket_seconds` (default `300`) and `top_n`
 
 - **High-Scale:** The ClickHouse reader ([`backend/high_scale/cmcd.py`](../../backend/high_scale/cmcd.py)) computes the requested sections over `cmcd_projection_facts`. For >= 24 h windows it applies session-hash sampling (`_cmcd_sample_stride`: 4/8/10/20) and automatically retries unsampled (`allow_sampling=False`) when sampled results are sparse (`events == 0`, `sessions < 10`, or `peak_viewers < 5`). `_approx_note` discloses active sampling; throughput percentiles use approximate quantiles in both editions, and Cloud rollups reconstruct them from histograms.
 - **Cloud Serverless:** [`frontend/lib/cloud-engine/cmcd.ts`](../../frontend/lib/cloud-engine/cmcd.ts) and [`cmcd-rollup.ts`](../../frontend/lib/cloud-engine/cmcd-rollup.ts) serve unfiltered ranges with `bucket_seconds >= 300` from `cmcd_summary` bundles (`cmcdRollupEligible`, falling back to raw Parquet above 250 files or `64 MiB`), while `bitrate_ladder` and `stream_type_dist` (`CMCD_RESIDUAL_SECTIONS`) load lazily via `useInViewOnce` (`extendedQuery`) over raw Parquet with `requireAnyColumns: CMCD_REQUIRED_ANY_COLUMNS` (`256` files / `64 MiB` budget).
+
+## Widgets and data
+
+One row per data request the page makes. "Cloud" is the in-browser engine (`frontend/lib/cloud-engine/`); "summaries" are the v3 summary bundles written at ingest; "raw scan" is a DuckDB-WASM read of Parquet under the browser scan limit (64 MiB, 256 files). "Narrowed" means an over-limit raw scan answers over only the newest part of the range and returns `raw_window`.
+
+| Widget | Request | Data needed | High-Scale source | Cloud source, unfiltered | Cloud when filtered or over the scan limit |
+|---|---|---|---|---|---|
+| Headline cards, time-series charts, Top Content, Session Duration, Object Type, Streaming Formats, Rebuffer by Country and ASN, Streaming Telemetry | `POST /api/cmcd/aggregates` (`StreamingClient.tsx`), refetched every 30 s | Per time bucket, content ID, country, ASN, object type and format: sessions, rebuffer share, bitrate, buffer length, throughput percentiles, startup time | `backend/high_scale/cmcd.py`: `cmcd_projection_facts`; filters other than country and ASN switch the query to `request_facts`. Stride-sampled on longer ranges | `cmcd_summary` bundles (`cmcd-rollup.ts`) when unfiltered and the bucket is at least 300 s; session counts are estimates | Raw scan (`cmcdScanColumns`). Narrowed when over the limit, shown by the range note |
+| ABR Bitrate Ladder, Stream Type (Live vs VOD) | The same route with the sections the first response listed as `partial_sections`, started when scrolled near; refetched every 30 s | Counts per bitrate and stream type | In the first response | Not in summaries: always a raw scan | Narrowed when over the limit; the range note reads only the first response |
 
 ## Tests
 

@@ -26,7 +26,17 @@ Routes in [`backend/routers/admin/high_scale.py`](../../backend/routers/admin/hi
 
 A service must be bound through `HighScaleServiceRegistry`. Pagination uses HMAC-signed opaque cursors; ClickHouse readers require the batch's publication row to be `visible`. High-scale startup requires `HIGH_SCALE_CURSOR_SECRET`; use a stable, long, random value across all API replicas so existing cursors remain verifiable.
 
+## Widgets and data
+
+One row per data request the page makes.
+
+| Widget | Request | Data needed | Source |
+|---|---|---|---|
+| Request facts table, metadata bar, pager | `POST /api/high-scale/services/{service_id}/request-facts` (`useHighScaleRequestFacts`, `HighScaleRequestFactsClient.tsx`) | Row-level request facts, paged with signed cursors; page size 100 in the UI, 500 maximum; exactness and coverage metadata | `backend/routers/admin/high_scale.py` -> `query_request_facts` (`backend/high_scale/query_service.py`): raw `request_facts`, visible publications only, window clamped to the caller's ceiling. Responses are cached and coalesced per argument set (`_REQUEST_FACTS_CACHE`) |
+
+High-Scale only; the page is pruned from the Cloud export.
+
 ## Tests
 
 - Backend: [`tests/high_scale/test_query_service.py`](../../tests/high_scale/test_query_service.py)
-- E2E: `High-Scale Request Facts Page Contract` in [`frontend/e2e/pages/dashboard.spec.ts`](../../frontend/e2e/pages/dashboard.spec.ts)
+- E2E: `High-Scale Request Facts API Contract` in [`frontend/e2e/pages/dashboard.spec.ts`](../../frontend/e2e/pages/dashboard.spec.ts)

@@ -53,6 +53,20 @@ Cloud's measured Compute figures appear only in the cost card's Compute row and 
 
 High-Scale estimator traffic comes from the selected monitored logging service, not the separate archive-delivery CDN service. Missing Fastly edge-request counters remain unavailable; an explicit zero remains measured zero.
 
+## Widgets and data
+
+One row per data request the page makes. "Cloud" is the in-browser engine (`frontend/lib/cloud-engine/`); "summaries" are the v3 summary bundles written at ingest; "raw scan" is a DuckDB-WASM read of Parquet under the browser scan limit (64 MiB, 256 files). "Narrowed" means an over-limit raw scan answers over only the newest part of the range and returns `raw_window`.
+
+| Widget | Request | Data needed | High-Scale source | Cloud source |
+|---|---|---|---|---|
+| Stat cards, Storage Impact, Estimated Incurred Cost | `GET /api/usage/current-storage?start&end` (`UsageClient.tsx`) | Billed GB-hours, lifecycle intervals, incurred cost lines | `backend/routers/usage.py`: Postgres source-object and archive manifests plus the usage log; cached 60 s, served stale up to 24 h | `fetchUsageSummary` and `storageBillingIntervals` over the `ops:` datasets (`fos_usage`, `ingest_files`, `storage_inventory`) |
+| Class A / B operations cards and FOS Operations chart | `GET /api/usage/operations?start&end&by` | Operation counts over time | Usage log tables | `fos_usage` (`usage/endpoints.ts`) |
+| CDN Bandwidth chart | `GET /api/usage/bandwidth` | CDN bytes and requests over time | Fastly stats API, cached 60 s | Hourly CDN stats when they are available (`hasCdnStats` in `usage/endpoints.ts`); otherwise the chart is marked incomplete |
+| Log Activity (Processed) chart | `GET /api/usage/log-activity` | Rows and bytes over time | Ingest log merged with Fastly stats | `usage/endpoints.ts` `logActivity` |
+| RUM Operations chart | `GET /api/usage/rum-breakdown?start&end&by=day`, only when RUM is enabled and the chart is in view | Distinct beacons per day | `rum_beacons_by_date`, cached 60 s | Raw scan counting distinct beacon IDs over the RUM files; narrowed when over the scan limit, and the chart does not show the narrowed range |
+| Compute Requests / vCPU charts and the cost card's Compute row | `GET /api/usage/compute?start_time&end_time` | Hourly Platform Metrics | Fastly Platform Metrics; falls back to counts logged in `request_facts` | `GET /api/admin/usage/compute-billing` through Compute; falls back to logged counts |
+| Cost Estimator prefill | `GET /api/usage/prefill/rates` on load; `GET /api/usage/prefill` once the estimator is in view | Rates and measured volumes | `usage.py` prefill handlers, cached 60 s | `buildCloudPrefillRatesResponse`, `buildCloudPrefillResponse` |
+
 ## Tests
 
 - Frontend: [`frontend/__tests__/app/usage-sessions-streaming.test.tsx`](../../frontend/__tests__/app/usage-sessions-streaming.test.tsx)

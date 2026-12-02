@@ -15,7 +15,7 @@ Shared range and filter parameters (`range`, `start_time`, `end_time`, `filters`
 
 ## Panels
 
-- KPI cards: Origin TTFB (P50), Origin TTFB (P95), Origin Error Rate, Fetch Volume (`Aggregates.tsx`). An `Approximate` badge appears when a section carries `_approx`.
+- KPI cards: Origin TTFB (P50), Origin TTFB (P95), Origin TTFB (P99), Origin TTLB (P95), CDN Overhead (P50), Origin Error Rate, Fetch Volume, Origin Payload (P50) (`Aggregates.tsx`). An `Approximate` badge appears when a section carries `_approx`.
 - Origin Latency time series (metric/percentile toggles, trend smoothing) and Status Code Distribution (`Timeseries.tsx`).
 - Tables: slowest URLs, latency by POP, origin IP health, plus the Origin Payload Size card; each table has a column-visibility dropdown (`LatencyHeatmap.tsx`).
 - When no request reached origin the page shows "No Origin Metrics Yet" / "No Origin Metrics Found" instead of empty panels.
@@ -45,9 +45,21 @@ Unfiltered, the page splits sections v3 summaries can answer (`originRollupSecti
 - `ip_health`: counts and error shares exact, p50/p95 ≈ from the IP's OTTFB or client TTFB histogram. Raw when an IP mixes the two or has rows without an origin status. Requests are shown as "≥ N" when the IP list was cut to a top K.
 - `timeseries`: TTFB or OTTLB, with or without the leg split, on whole-minute buckets that tile a day. Miss counts exact, percentiles ≈. TTFB and the split read the per-leg origin series (`COALESCE(ottfb, ttfb)` and OTTLB histograms): `series5` for buckets that tile 5 minutes, otherwise the per-minute `series1` rows, which window summaries and hour bundles carry but day bundles don't (ranges under 24 hours get 1-minute buckets and never read a day bundle). Raw when a summary predates the rows it needs.
 - `summary`: MISS/PASS counts and the origin 5xx rate exact; OTTFB, OTTLB, CDN overhead (`elapsed − ottlb`) and origin-bytes percentiles ≈, all over rows with an origin latency. Raw when the median CDN overhead falls among negative values, which the histogram can't place.
-- `slow_urls`: per-URL request counts exact, percentiles ≈, ranked by the histogram p95. Summaries keep each window's busiest 2,000 URLs (500 in day bundles); when the list was cut, request counts are lower bounds (the card's Approximate note says so) and the ranking is approximate.
+- `slow_urls`: per-URL request counts exact, percentiles ≈, ranked by the histogram p95. Summaries keep each window's busiest 4,000 URLs (1,000 in day bundles); when the list was cut, request counts are lower bounds (the card's Approximate note says so) and the ranking is approximate.
 - `path_breakdown` and `pop_latency`: request counts per edge flag and per POP exact, percentiles ≈.
 - A section whose summary rows are missing (written before they existed) sends the request to the raw scan.
+
+## Widgets and data
+
+One row per data request the page makes. "Cloud" is the in-browser engine (`frontend/lib/cloud-engine/`); "summaries" are the v3 summary bundles written at ingest; "raw scan" is a DuckDB-WASM read of Parquet under the browser scan limit (64 MiB, 256 files). "Narrowed" means an over-limit raw scan answers over only the newest part of the range and returns `raw_window`.
+
+| Widget | Request | Data needed | High-Scale source | Cloud source, unfiltered | Cloud when filtered or over the scan limit |
+|---|---|---|---|---|---|
+| KPI cards (eight), payload size | `POST /api/origin/aggregates`: a summary request when unfiltered on Cloud (`rollupQuery`), otherwise one request for all sections (`bundle`, `OriginClient.tsx`) | Overall miss and pass counts, 5xx share, origin TTFB, TTLB, CDN overhead and payload percentiles | `backend/high_scale/origin.py` `_origin_summary`: `origin_minute_summary`; filtered: `request_facts` | `origin` / `overview` summary rows (`originAggregatesFromRollup`) | One raw scan carrying all seven sections (`originScanColumns`). Narrowed when over the limit; the range note reads only the all-sections response |
+| Latency timeseries | Same request, `timeseries` section | Per bucket: p50, p95, p99, miss count | `_timeseries`: `origin_minute_summary` | `series5` or `series1` rows, when the bucket is a whole number of minutes dividing a day and the metric is TTFB or TTLB; the 1-second interval is read raw | Raw scan (`buildOriginTimeseriesSql`) |
+| Status code pie | Same request, `status_codes` | Status counts | `_status_codes`: `origin_minute_dimensions` | Per-field origin status counts; raw when cut to the top values | Raw scan |
+| Slowest URLs | Same request, `slow_urls` (limit 20, minimum 50 requests) | Per URL: count, p50, p95, p99, ranked by p95 | `_slow_urls`: `origin_minute_dimensions` | `urls/url` histogram; counts are lower bounds when the URL list was cut | Raw scan (`buildOriginSlowUrlsSql`) |
+| Latency by PoP, Origin IP health | Same request, `pop_latency`, `ip_health` (limit 30) | Per PoP and per origin IP: counts, p50, p95, 5xx share | `origin_minute_dimensions`, above a minimum request count | `dims` `pop` / `oip` rows; IPs under 10 origin-status rows are dropped | Raw scan |
 
 ## Tests
 

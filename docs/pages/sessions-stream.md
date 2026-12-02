@@ -2,7 +2,7 @@
 
 Per-session video QoE inspector for a session that carries CMCD data. It is reached from the Sessions table through an opaque token; the fleet-level view is [streaming.md](streaming.md).
 
-Source: [`frontend/app/sessions/stream/page.tsx`](../../frontend/app/sessions/stream/page.tsx) (client page with `loading.tsx`), [`streamAggregates.ts`](../../frontend/app/sessions/stream/_components/streamAggregates.ts), and help dialogs in [`frontend/app/sessions/_sections/SessionsHelp.tsx`](../../frontend/app/sessions/_sections/SessionsHelp.tsx). Aggregation happens client-side in `computeAggregates` over the returned request rows.
+Source: [`frontend/app/sessions/stream/page.tsx`](../../frontend/app/sessions/stream/page.tsx) (client page with `loading.tsx`), [`streamAggregates.ts`](../../frontend/app/sessions/stream/_components/streamAggregates.ts), and help dialogs in [`frontend/app/sessions/_sections/SessionsHelp.tsx`](../../frontend/app/sessions/_sections/SessionsHelp.tsx). Aggregation happens client-side in `computeStreamAggregates` over the returned request rows.
 
 ## URL parameters
 
@@ -24,6 +24,14 @@ Admin and analyst both load the page. An analyst's IPs are masked per invite; th
 `POST /api/sessions/detail` with `{session_token}` returns `SessionDetailResponse` (`columns`, `data`) capped at 500 rows:
 - **High-Scale:** Served by [`backend/routers/session_scoring/scoring_analytics.py`](../../backend/routers/session_scoring/scoring_analytics.py) against ClickHouse `request_facts`, unsealing the AES-GCM `session_token` and masking IPs for share analysts.
 - **Cloud Serverless:** Handled in the browser by `handleSessionsDetail` ([`frontend/lib/cloud-engine/sessions.ts`](../../frontend/lib/cloud-engine/sessions.ts)) over DuckDB-WASM Parquet files using client-sealed `fls_...` tokens and applying `redactQueryRowsForPii` for `analyst_masked`.
+
+## Widgets and data
+
+One row per data request the page makes.
+
+| Widget | Request | Data needed | Source |
+|---|---|---|---|
+| Every panel on the page | `POST /api/sessions/detail` with the sealed token (`stream/page.tsx`); the page computes its aggregates in the browser (`computeStreamAggregates`) | Up to 500 request rows for one session | Same as the session detail request in [sessions.md](sessions.md#widgets-and-data): `request_facts` on High-Scale, a raw scan of the token's bounds on Cloud. A "Partial data" alert shows at 500 rows |
 
 ## Tests
 

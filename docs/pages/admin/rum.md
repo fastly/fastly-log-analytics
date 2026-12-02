@@ -8,7 +8,7 @@ Source: [`frontend/app/admin/rum/page.tsx`](../../../frontend/app/admin/rum/page
 
 - Status card: enabled state and enable time, a VCL drift warning (`vcl_drift`) with a one-click **Re-apply** action when the deployed VCL no longer matches the expected one, refresh.
 - Enable RUM and Disable RUM dialogs that stream provisioning progress. Enabling RUM in either edition automatically claims the `rid` request-log field (if not already enabled) so per-request Client TTLB measurements can be joined back to edge request logs; disabling RUM releases `rid` only if RUM claimed it and no other enabled feature requires it. Reconcile also scopes `Timing-Allow-Origin` to the Fastly service's own hostnames (capped at 20 `https://` origins), emits `Server-Timing: rid;desc=<x-req-id>` in `vcl_deliver`, and when edge session scoring is active emits `Set-Cookie: rum_cid=<x-edge-score:sid>` at `vcl_deliver` priority 101 so RUM sessions correlate with `edge_sid`.
-- Settings & Faro SDK selection: `RumStatusSection` shows the Faro SDK version badge alongside `"RUM Settings"`, opening `RumSettingsDialog` with 5 capture toggles (`capture_vitals`, `capture_performance`, `capture_errors`, `capture_events`, `capture_resources`), 3 sampling rates (`sample_rate`, `error_sample_rate`, `resource_sample_rate`, default `0.1`), **RUM Log Period** (`log_period`), **RUM Retention** (`retention_days`), `selected_version` (updating `faro_version`), and a custom VCL condition. (High-Scale fetches available stable `@grafana/faro-web-sdk` versions from npm with SRI/shasum verification and also exposes `POST .../rum/upgrade` directly; Cloud Serverless selects among the self-hosted vendored Faro SDK bundles compiled into Compute — `2.13.0` default and `2.10.0` legacy, SHA-256 verified.)
+- Settings & Faro SDK selection: `RumStatusSection` shows the Faro SDK version badge alongside `"RUM Settings"`, opening `RumSettingsDialog` with 5 capture toggles (`capture_vitals`, `capture_performance`, `capture_errors`, `capture_events`, `capture_resources`), 3 sampling rates (`sample_rate` and `error_sample_rate`, default `1.0`; `resource_sample_rate`, default `0.1`), **RUM Log Period** (`log_period`), **RUM Retention** (`retention_days`), `selected_version` (updating `faro_version`), and a custom VCL condition. (High-Scale fetches available stable `@grafana/faro-web-sdk` versions from npm with SRI/shasum verification and also exposes `POST .../rum/upgrade` directly; Cloud Serverless selects among the self-hosted vendored Faro SDK bundles compiled into Compute — `2.13.0` default and `2.10.0` legacy, SHA-256 verified.)
 
 ### Cloud runtime
 
@@ -34,6 +34,14 @@ Routes in [`backend/routers/rum/provisioning.py`](../../../backend/routers/rum/p
 - `GET .../rum/versions` (`RumVersionsResponse`: `available`, `current`, `latest`, `update_available`) and `POST .../rum/upgrade` (SSE, `version`, `token`): pin a different Faro SDK version; unknown versions are `400 unknown_faro_version`.
 
 **Ingest & Storage:** High-Scale drives RUM ingest via `rum_discovery` + stateless worker (`backend/high_scale/`) into ClickHouse (`rum_vitals`, `rum_errors`) with `ledger_rum_sweep` recovery ([docs/cron](../../cron/README.md)); Cloud Serverless converts `raw/rum/` via Compute `/_tick` [`rum_ingest`](../../cloud/crons/rum-ingest.md) (`client_vitals`, `client_errors` Parquet + `rum_summary_bundle`) read locally in DuckDB-WASM ([rum.md](../rum.md)).
+
+## Widgets and data
+
+One row per data request the page makes.
+
+| Widget | Request | Data needed | High-Scale source | Cloud source |
+|---|---|---|---|---|
+| RUM status panel, settings, enable, disable, upgrade | `GET /api/services/{id}/rum/status`, `GET .../rum/versions`, `POST .../rum/settings`, `enable`, `disable`, `upgrade` (`RumStatusPanel`) | Configuration | `backend/routers/rum/provisioning.py` | Compute reconcile job, bridged by the adapter |
 
 ## Tests
 

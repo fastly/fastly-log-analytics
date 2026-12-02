@@ -2,7 +2,7 @@
 
 Admin landing page: operational status cards, service management, system health, ingest quarantine and global settings.
 
-Source: [`frontend/app/admin/page.tsx`](../../../frontend/app/admin/page.tsx) (`force-dynamic`) and [`frontend/app/admin/_sections/`](../../../frontend/app/admin/_sections/) (`AdminOverviewCards.tsx`, `AdminServicesTable.tsx`, `AdminGlobalSettings.tsx`, `OperationsOverview.tsx`). The System Health card is [`frontend/components/SystemHealthCard.tsx`](../../../frontend/components/SystemHealthCard.tsx); the quarantine section is `QuarantineSection` in [`frontend/app/control-room/_sections/QuarantineSection.tsx`](../../../frontend/app/control-room/_sections/QuarantineSection.tsx).
+Source: [`frontend/app/admin/page.tsx`](../../../frontend/app/admin/page.tsx) (`force-dynamic`) and [`frontend/app/admin/_sections/`](../../../frontend/app/admin/_sections/) (`AdminOverviewCards.tsx`, which exports `OperationsOverview`, `AdminServicesTable.tsx`, `AdminGlobalSettings.tsx`, `AdminDeferredSections.tsx`, `AdminHelp.tsx`). The System Health card is [`frontend/components/SystemHealthCard.tsx`](../../../frontend/components/SystemHealthCard.tsx); the quarantine section is `QuarantineSection` in [`frontend/app/control-room/_sections/QuarantineSection.tsx`](../../../frontend/app/control-room/_sections/QuarantineSection.tsx).
 
 ## Roles
 
@@ -35,6 +35,15 @@ Admin routes are in [`backend/routers/admin/`](../../../backend/routers/admin/) 
 | Global settings | `GET`/`PATCH /api/admin/debug-settings`, `GET`/`PATCH /api/admin/usage-logging`, `GET /api/admin/pop-locations`, `POST /api/admin/pop-locations/refresh` |
 
 Operational metadata is PostgreSQL 16 only on High-Scale ([ADR-22](../../adr/22-postgres-only-metadata.md); crons in [docs/cron](../../cron/README.md)), or Fastly KV + FOS Operational Parquet on Cloud ([docs/cloud/crons](../../cloud/crons/README.md)).
+
+## Widgets and data
+
+One row per data request the page makes.
+
+| Widget | Request | Data needed | High-Scale source | Cloud source |
+|---|---|---|---|---|
+| Live Queries, Ingest Gap, Slow Queries and Ingest Ledger cards | `GET /api/admin/queries/summary`, `/api/admin/log-accounting?hours=24`, `/api/admin/slow-queries/count`, `/api/admin/ingest/status` (`AdminOverviewCards.tsx`) | Counters | `admin_queries.py`, `log_accounting.py`, `health.py` | Only the Ingest Gap card is rendered |
+| Services table, System Health, Quarantine, Global settings | `GET /api/services`, `/api/admin/health-snapshot`, quarantine routes, `/api/admin/pop-locations`, `/api/admin/debug-settings`, `/api/admin/usage-logging` | Configuration and operational metadata | Postgres and the health handlers | Services and settings from Compute. Cloud does not serve `/api/admin/health-snapshot`; its health card reads the edge clock and sync status instead |
 
 ## Tests
 

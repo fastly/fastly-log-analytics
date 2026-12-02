@@ -2,7 +2,7 @@
 
 Admin console for edge session scoring: a 0 to 100 risk score per request (quantized to multiples of 5 in `[0..=100]`) that combines Cookie Schema `v3` (`59`-byte head + `prev_route_path`, sliding 20-entry dwell window with upper-trimmed outlier resistance dropping top 10% longest dwells when `dwell_len >= 8` and lock-free `REPLAY_WINDOW_S = 5` s sustained-replay protection in L1) with a Laplace-smoothed (`L2_LAPLACE_ALPHA = 0.5`) direct route-transition anomaly matrix (L2, failing closed `L2 = 100` on unseen transitions in a populated matrix; `L2_SKIPGRAM_BETA = 0.7` remains defined in `backend/scoring/__init__.py` helpers). The Rust scorer in [`compute/scorer/`](../../../compute/scorer/) runs on Fastly Compute and reads the binary `FSM1` matrix from KV at runtime (valid legacy `v2` cookies rotate cleanly as `"missing"` rather than `"tampered"`). Operational background is in the [session scoring runbook](../../session_scoring_runbook.md).
 
-Source: [`frontend/app/admin/session-scoring/page.tsx`](../../../frontend/app/admin/session-scoring/page.tsx) and [`frontend/components/SessionScoring/`](../../../frontend/components/SessionScoring/) (`StatusPanel.tsx`, `SessionScoringClient.tsx`, threshold slider, exclude-regex, matrix versions, labels, health, evaluation and top-flagged components).
+Source: [`frontend/app/admin/session-scoring/page.tsx`](../../../frontend/app/admin/session-scoring/page.tsx), [`_sections/SessionScoringClient.tsx`](../../../frontend/app/admin/session-scoring/_sections/SessionScoringClient.tsx) and [`frontend/components/SessionScoring/`](../../../frontend/components/SessionScoring/) (`StatusPanel.tsx`, threshold slider, exclude-regex, matrix versions, labels, health, evaluation and top-flagged components).
 
 ## UI & Edition Parity
 
@@ -21,7 +21,7 @@ Both **High-Scale** and **Cloud Serverless** render the full `SessionScoringClie
 
 ## Roles
 
-- **High-Scale:** Admin only for control/config routes (`require_admin`, `_ANALYST_BLOCKED_SCORING_SUFFIXES`); `/dashboard` and `/evaluation/per-reason` plus mutating/config suffixes return `403` for share analysts.
+- **High-Scale:** Admin only for control/config routes (`require_admin`, `_ANALYST_BLOCKED_SCORING_SUFFIXES`); `/evaluation`, `/curves` and `/evaluation/per-reason` plus the mutating and config suffixes return `403` for share analysts.
 - **Cloud Serverless:** Strictly `Role::Admin` across every `/api/services/*/scoring/*` endpoint (`compute/cloud/src/shell.rs`).
 
 ## Backend
@@ -30,7 +30,7 @@ High-Scale routers in [`backend/routers/session_scoring/`](../../../backend/rout
 
 | Group | Endpoints |
 |---|---|
-| Composites | `GET config`, `GET analytics` (`since_hours` 1 to 168), `GET dashboard` |
+| Composites | `GET config`, `GET analytics` (`since_hours` 1 to 168) |
 | Status and edge | `GET status`, `POST enable`, `POST disable`, `POST teardown` (Cloud native) |
 | Thresholds | `GET`/`PUT threshold`, `GET`/`PUT enforce-threshold`, `GET`/`PUT l2-enforce`, `GET`/`PUT enforce-status-code`, `GET`/`PUT exclude-regex`, `POST exclude-regex/validate` |
 | Matrix and keys | `GET matrix-versions` (`scoring/matrix/versions` on Cloud), `POST matrix-versions/{version}/restore` (`matrix/versions/restore` on Cloud), `POST retrain`, `POST rotate-key` |
@@ -38,6 +38,15 @@ High-Scale routers in [`backend/routers/session_scoring/`](../../../backend/rout
 | Labels and audit | `GET`/`POST labels`, `PATCH`/`DELETE labels/{label_id}`, `GET audit` (`limit`, `since`) |
 
 Deploy and teardown orchestration is in [`backend/provision/session_scoring/`](../../../backend/provision/session_scoring/) (KV store, config store, secret store, Wasm deploy, VCL snippets). The internal scoring sub-fetch carries `x-sigsci-skip-inspection-once` so NGWAF does not inspect the internal call; the VCL does not retry the sub-fetch and fails open on timeout or error. Matrix and history are stored under `meta/` in FOS beside the admin state. CLI equivalents: `python -m backend.provision.cli enable-scoring|disable-scoring --service-id <id>`.
+
+## Widgets and data
+
+One row per data request the page makes. "Cloud" is the in-browser engine (`frontend/lib/cloud-engine/`); "summaries" are the v3 summary bundles written at ingest; "raw scan" is a DuckDB-WASM read of Parquet under the browser scan limit (64 MiB, 256 files). "Narrowed" means an over-limit raw scan answers over only the newest part of the range and returns `raw_window`.
+
+| Widget | Request | Data needed | High-Scale source | Cloud source | Cloud over the scan limit |
+|---|---|---|---|---|---|
+| Health, top flagged (200), score distribution, compliance, latency timeseries, evaluation, per-reason | `GET /api/services/{id}/scoring/analytics?since_hours` (`scoringQueryOptions.ts`), which seeds the child cards' cache entries; children can also call their own routes | Hourly aggregates over the edge score columns; AUC and ROC against labels | `scoring_analytics.py`: the per-route handlers run in a thread pool over `request_facts`, window relative to now, cached 20 s | No summaries: a raw scan of `SCORING_CORE_COLUMNS` (`scoring-reads.ts`) | Narrowed when over the limit; no card shows the narrowed range. Top-flagged enrichment skips a time cluster that is over the limit and returns nulls |
+| Status, threshold slider and preview, L2 card, exclude-regex, matrix versions, audit, labels | `GET /api/services/{id}/scoring/config` plus the individual `status`, `threshold`, `threshold-preview`, `enforce-threshold`, `l2-enforce`, `exclude-regex`, `matrix-versions`, `audit`, `labels` routes | Control-plane state; the threshold preview counts rows by score | `scoring_admin.py`, `scoring_vcl.py`; preview over `request_facts` | Compute (`compute/cloud/src/admin/scoring.rs`) through `scoring-bridge.ts`; the preview is a raw scan | Preview: as above |
 
 ## Tests
 

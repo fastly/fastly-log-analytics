@@ -34,6 +34,17 @@ Routes in [`backend/routers/admin/admin_queries.py`](../../../backend/routers/ad
 
 All query/slow-query data endpoints return 404 when `QUERY_MONITOR_ENABLED=0` (except `/app-config/query-monitor` which returns `{enabled: false}`); `QUERY_REGISTRY_DISABLED=1` bypasses the registry hot path entirely. The registry hooks the PostgreSQL cursor wrapper and the ClickHouse client.
 
+## Widgets and data
+
+One row per data request the page makes.
+
+| Widget | Request | Data needed | Source (High-Scale only) |
+|---|---|---|---|
+| Live query table | `GET /api/admin/queries`, polled every 300 ms while queries are active and every 1,500 ms otherwise (`QueryMonitorClient.tsx`) | Query registry rows | In-memory registry (`admin_queries.py`), latest 500 completed |
+| Query detail dialog | `GET /api/admin/queries/{qid}`, refetched every 2 s | One query | Same |
+| Slow queries | `GET /api/admin/slow-queries` | Slow query rows | Postgres `slow_queries` |
+| Cancel | `POST /api/admin/queries/{qid}/cancel` | Action | ClickHouse |
+
 ## Tests
 
 - E2E: `Admin Live Query Monitor Page Contract (/admin/queries)` in [`frontend/e2e/pages/admin-overview.spec.ts`](../../../frontend/e2e/pages/admin-overview.spec.ts)

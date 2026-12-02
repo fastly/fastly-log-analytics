@@ -10,7 +10,7 @@ Source: [`frontend/app/sessions/`](../../frontend/app/sessions/) (`page.tsx` re-
 
 ## URL parameters
 
-Shared range and filter parameters (see [dashboard.md](dashboard.md)) plus `page` (integer, default `1`), `flagged` (boolean), `streaming` (boolean, only when CMCD is enabled), `min_reqs` and `min_4xx_pct` (integer thresholds that highlight sessions). `/sessions/detail` reads `token` (required sealed `session_token`) and `service`.
+Shared range and filter parameters (see [dashboard.md](dashboard.md)) plus `page` (integer, default `1`), `flagged` (boolean), `streaming` (boolean, only when CMCD is enabled), `min_reqs` and `min_4xx_pct` (integer thresholds, sent as `min_reqs_flag` and `min_4xx_pct_flag`, that define a flagged session: at least that many requests, or at least that share of 4xx; the Flagged only switch filters on them). `/sessions/detail` reads `token` (required sealed `session_token`) and `service`.
 
 ## Panels
 
@@ -54,6 +54,17 @@ The default newest-first page loads only the files from the last 45 minutes: ses
 On `session-scans.test.ts`'s day of 5-minute files (57,691 rows, 1.65 MiB of Parquet), page 1 reads 2,214 rows and 47 KiB instead of the whole day.
 
 A filter or `flagged_only` that matches few sessions can widen to the whole range. The 256-file and 64 MiB compressed scan limits still apply to every load, and going over them returns their 413 (`… choose a shorter time range`). `total` reports the window's total matching sessions (`COUNT(*) OVER ()`, falling back to `sessions.length` only when empty), and analyst/masked sessions mask `ip` (`[redacted]`) and `edge_sid` identically on both `/sessions` and `/sessions/detail`.
+
+## Widgets and data
+
+One row per data request the page makes. "Cloud" is the in-browser engine (`frontend/lib/cloud-engine/`); "summaries" are the v3 summary bundles written at ingest; "raw scan" is a DuckDB-WASM read of Parquet under the browser scan limit (64 MiB, 256 files). "Narrowed" means an over-limit raw scan answers over only the newest part of the range and returns `raw_window`.
+
+| Widget | Request | Data needed | High-Scale source | Cloud source, unfiltered | Cloud when filtered or over the scan limit |
+|---|---|---|---|---|---|
+| Sessions table, pager, controls | `POST /api/sessions` (`SessionsClient.tsx`); disabled when the range exceeds 7 days | Sessions built from request rows by client IP (and JA4) with a 30-minute gap; 100 per page; median RTT; distinct URLs | `backend/high_scale/sessions.py` `sessions_endpoint`: `request_facts` window functions, 30 s memo | No summaries: a raw scan, newest-first in slices of 15 minutes widening 4x (`sessions.ts`) | Filters are applied in SQL. Narrowed when over the limit, shown by the range note. The pager total counts the loaded slice |
+| Flag state and flag popover | `GET /api/services/{id}/scoring/labels` (`useScoringLabels`); `POST` / `DELETE` on the same route to flag and unflag | One label per edge session ID | Postgres `scoring_labels` (`backend/scoring/__init__.py`) | `processed/scoring/labels.json` through Compute; admin only | Not applicable |
+| Session inspector, `/sessions/detail`, `/sessions/stream` | `POST /api/sessions/detail` with the sealed token; three separate client cache entries for the same request | Up to 500 request rows for one session | `sessions.py` detail query | Raw scan of every column for the token's exact bounds (`handleSessionsDetail`) | Not narrowed. Over the limit: `413` |
+| Session events | `GET /api/services/{id}/scoring/sessions/{sid}/events` | Scoring events for one session | `_fetch_session_events` | Raw scan (`SCORING_EVENTS_COLUMNS`) | `403` when client IPs are masked. Not narrowed |
 
 ## Tests
 

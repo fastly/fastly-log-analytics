@@ -46,6 +46,14 @@ Share state (`remote_invites`, `invite_services`, `remote_sessions`, `remote_sha
 - **Idle-timeout activity model:** the 2-hour idle deadline is refreshed only on genuine user interaction — requests carry `X-User-Active: 1|0` (driven by real DOM activity via `useAnalystHeartbeat`, not background refetches); SSE streams (`/api/log-extents/stream`) are exempt; an IP change updates the recorded address without bumping the clock; `/api/share/heartbeat` doubles as the activity channel. A watermark mounts in `AppLayout` when `bootstrap.settings.is_remote_analyst === true`.
 - **Analyst OAuth/OIDC login** (opt-in alternative to passcode): `GET /api/share/oauth/authorize` and `/callback` are top-level browser navigations where every outcome is a 302 (never JSON), converging on the same `TunnelManager` session so RBAC/masking/ToS/boot are inherited. Provider registry in [`backend/core/oauth/`](../../../backend/core/oauth/): gitignored `data/system/oauth_providers.json` (`OAUTH_PROVIDERS_CONFIG_PATH` override), credentials via `OAUTH_<KEY>_CLIENT_ID` / `_CLIENT_SECRET`, inert unless `OAUTH_FLOW_STATE_SECRET` is set; `SHARE_PASSCODE_LOGIN_ENABLED=0` disables passcode login (enforced at the endpoint, not just the UI); `GET /api/share/auth-config` is unauthenticated and the frontend fails open to passcode on fetch error. Invites carry `auth_method` / `oauth_provider` / `oauth_subject`, with optional JIT invite provisioning for trusted org-restricted providers. The mock IdP mounts only when `OAUTH_MOCK_IDP=1`.
 
+## Widgets and data
+
+One row per data request the page makes.
+
+| Widget | Request | Data needed | High-Scale source | Cloud source |
+|---|---|---|---|---|
+| Share status, live sessions, invites, audit log | High-Scale: `/api/admin/share/{status,live,invites,audit-logs}`. Cloud: `/api/admin/invites` | Admin records | `backend/routers/share_admin/` | Compute (`compute/cloud/src/auth/`) |
+
 ## Tests
 
 - E2E: `/admin/share — Admin Live Share Management Contract` in [`frontend/e2e/pages/admin-overview.spec.ts`](../../../frontend/e2e/pages/admin-overview.spec.ts)

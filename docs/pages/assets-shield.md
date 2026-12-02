@@ -22,7 +22,7 @@ Source: [`frontend/app/assets-shield/`](../../frontend/app/assets-shield/): `pag
 
 ## Backend
 
-`POST /api/assets/aggregates` (and a query-string `GET` mirror) in [`backend/routers/performance.py`](../../backend/routers/performance.py); models in [`backend/models/analytics/performance.py`](../../backend/models/analytics/performance.py). Request is `AssetsRequest` (range fields plus `filters`). Response `AssetsAggregatesResponse`: `asset_type_breakdown`, `cache_performance`, `compression_performance`, `large_uncompressed_assets`, `low_ttl_assets`, `missing_fields`. The ClickHouse reader ([`backend/high_scale/performance.py`](../../backend/high_scale/performance.py)) classifies URLs into asset types over visible `request_facts`.
+`POST /api/assets/aggregates` (and a query-string `GET` mirror) in [`backend/routers/performance.py`](../../backend/routers/performance.py); models in [`backend/models/analytics/performance.py`](../../backend/models/analytics/performance.py). Request is `AssetsRequest` (range fields plus `filters`). Response `AssetsAggregatesResponse`: `asset_type_breakdown`, `cache_performance`, `compression_performance`, `large_uncompressed_assets`, `low_ttl_assets`, `missing_fields`. The ClickHouse reader (`assets_aggregates` in [`backend/high_scale/ingest_controller/service.py`](../../backend/high_scale/ingest_controller/service.py)) classifies URLs into asset types over visible `request_facts`.
 
 ## Classification (both editions)
 
@@ -38,6 +38,17 @@ Both editions classify and count by the same rules (High-Scale's `_ASSET_TYPE_CA
 Cloud answers `POST /api/assets/aggregates` in the browser and accepts a Cloud-only `sections` field (`summary`, `large_uncompressed_assets`, `low_ttl_assets`; omitted means all). When the view is unfiltered, or its only filter is an exact-value `cache` filter, the page makes two reads: `summary` (the totals, the overview grid, Cache Efficiency and Payload Compression) and the two URL tables. The first is served from v3 summaries (the `assets` rows' `[asset_type, cache, encoding, compressed, compressible]` sums; summaries written before those keys fall back to the raw scan) and shows "Data through" above the grid. The URL tables mount when visible (`useInViewOnce` with `rootMargin: '0px'` in `AssetsClient.tsx`), and `assetsScanColumns` requests the `ASSETS_SCAN_COLUMNS` superset (URL, asset type, encoding, body size, status, TTL, cache, plus TTFB/origin timing columns so summary-fallback and table reads coalesce onto one scoped dataset). Any other filter keeps one raw read for every section.
 
 The summary read falls back to the raw scan when the summaries cut the asset keys to their top K, a key holds non-ASCII text, the asset request total differs from the overview's, or the range isn't covered by bundles. With a cache filter it also falls back when a `cache_status` column is logged, the `cache` values are cut to their top K, or any logged `cache` value is `OTHER` or not upper case. The URL tables always scan raw: summaries hold no per-URL TTL or body bytes.
+
+## Widgets and data
+
+One row per data request the page makes. "Cloud" is the in-browser engine (`frontend/lib/cloud-engine/`); "summaries" are the v3 summary bundles written at ingest; "raw scan" is a DuckDB-WASM read of Parquet under the browser scan limit (64 MiB, 256 files). "Narrowed" means an over-limit raw scan answers over only the newest part of the range and returns `raw_window`.
+
+| Widget | Request | Data needed | High-Scale source | Cloud source, unfiltered | Cloud when filtered or over the scan limit |
+|---|---|---|---|---|---|
+| Overview grid, Cache Efficiency, Payload Compression | `POST /api/assets/aggregates` with `summary` (`rollupQuery`, `AssetsClient.tsx`) when unfiltered or filtered only by an exact cache status; otherwise one request for all sections | Sums per asset type, cache status and encoding | `backend/high_scale/ingest_controller/service.py` `assets_aggregates`: `request_facts` | `assets` summary rows (`assets-rollup.ts`); raw when a summary predates those keys, the keys were cut to their top values, or a key holds non-ASCII text | An exact `cache` filter is applied to the same summary rows; any other filter is a raw scan. Narrowed when over the limit, shown by the range note |
+| Large Uncompressed and Low-TTL tables | Same route with the URL-table sections, started after the summary succeeds and the tables are in view | Top 20 URLs per table | Same handler, URL hotspot queries | Never summarised: always a raw scan (`ASSETS_SCAN_COLUMNS`) | Raw scan. Narrowed when over the limit; the note sits above the tables, so the grid and the tables can cover different ranges |
+
+The same panel is embedded in the Assets tab of [Fastly Value](fastly-value.md) and issues the same requests there.
 
 ## Tests
 

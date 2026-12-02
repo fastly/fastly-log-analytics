@@ -35,6 +35,15 @@ Routes in [`backend/routers/admin/admin_queries.py`](../../../backend/routers/ad
 
 Every FOS and CDN call is recorded with a process context set by the caller (for example `cron:sync:<service>`, `api:GET /api/...`, or High-Scale worker contexts `worker:ingest:<domain>`, `worker:archive_flush:<domain>`, `worker:publication_retry`, `worker:deletion_sweep`, `worker:publication_reaper`, and `worker:system_cleanup`); entries are buffered in memory and flushed to PostgreSQL `usage_log`, with compact rollups kept in `usage_log_hourly_summary` ([`backend/core/metadata/usage_log.py`](../../../backend/core/metadata/usage_log.py), [`fos_usage.py`](../../../backend/core/metadata/fos_usage.py)). [`pg_schema.py`](../../../backend/core/metadata/pg_schema.py) configures insert-driven autovacuum on `usage_log` (`autovacuum_vacuum_insert_scale_factor = 0.0`, `autovacuum_vacuum_insert_threshold = 5000`, `autovacuum_vacuum_scale_factor = 0.01`, `autovacuum_analyze_scale_factor = 0.02`) so append-heavy telemetry tables maintain index-only visibility maps. Costs are computed at query time from the configured rates, so changing a rate re-prices history. Detailed rows are pruned by the `metadata_cleanup` cron after `retention_days` while the hourly summary is kept ([spec](../../cron/jobs/metadata-cleanup.md)).
 
+## Widgets and data
+
+One row per data request the page makes.
+
+| Widget | Request | Data needed | High-Scale source | Cloud source |
+|---|---|---|---|---|
+| Ledger table | `GET /api/admin/usage-log`, first 500 rows, refetched every 30 s (`UsageLogClient.tsx`); `GET /api/admin/usage-log/export`; `DELETE /api/admin/usage-log` | Per-operation ledger rows | `admin_queries.py` usage-log handlers | `fos_usage` through the admin wire |
+| Log accounting panel | `GET /api/admin/log-accounting` (`LogAccountingPanel.tsx`) | Aggregate accounting | `log_accounting.py` | Admin wire |
+
 ## Tests
 
 - E2E: `/admin/usage-log — Admin FOS Usage & Class A/B Ledger Contract` in [`frontend/e2e/pages/admin-overview.spec.ts`](../../../frontend/e2e/pages/admin-overview.spec.ts)

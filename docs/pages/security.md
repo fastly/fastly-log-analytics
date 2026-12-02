@@ -10,8 +10,8 @@ Shared range and filter parameters (see [dashboard.md](dashboard.md)) plus `tab`
 
 ## Tabs and panels
 
-- **WAF Activity**: Verified Bots (NGWAF) series, Verified Bot Names (NGWAF), Well-Known Bots (with rDNS verification state), Top TLS Fingerprints, Bot & Crawler Cost vs. Referrals chart and Value vs. Cost table. NGWAF cards only render when the service has an NGWAF workspace (`bootstrap.ngwaf_configured`).
-- **Threat Intelligence**: TLS fingerprint / threat-intel list (`/api/security/threat-intel`), Request Header Size Distribution, Oversized Request Headers (by IP), IPv6 Adoption over Time, Proxy/Anonymizer Breakdown, Connection Reuse distribution.
+- **WAF Activity**: Verified Bots (NGWAF) series, Verified Bot Names (NGWAF), Well-Known Bots (with rDNS verification state), Top TLS Fingerprints, Bot & Crawler Cost vs. Referrals chart and Value vs. Cost table, Request Header Size Distribution, Oversized Request Headers (by IP), IPv6 Adoption over Time, Proxy/Anonymizer Breakdown, Connection Reuse distribution. NGWAF cards only render when the service has an NGWAF workspace (`bootstrap.ngwaf_configured`).
+- **Threat Intelligence**: TLS fingerprint / threat-intel list (`/api/security/threat-intel`). It sends the time range only, so page filters do not apply to this tab.
 - **VPN & Proxy Watchdog**: Active VPN & Proxy Users, Tunnel Requests, Impossible Distance Mismatches, Traffic Quality, Suspicious ISPs, and an export center that downloads a blocklist for a chosen threshold.
 
 Rows link to the Dashboard with the relevant filter applied. Tables have column-visibility dropdowns; cards show per-card loading messages and error states.
@@ -35,7 +35,7 @@ Bot enrichment uses the PostgreSQL `ngwaf_bots` and `rdns` tables. The ClickHous
 
 ### Known-bot classification
 
-`top_bots.bots` (here and in the dashboard bundle's Fastly Bots card) takes the top 2,000 user agents by request count in the filtered range and classifies them at query time: every well-known-bots entry with an accepted pattern that matches the UA (case-insensitive search) adds that UA's count to the entry. Rows are `{id, name, category, request_count}` with `name` the title-cased id and `category` the entry's first category, sorted descending, top 10. With no UA logged the list is empty.
+`top_bots.bots` (requested by the dashboard bundle's Fastly Bots card; the Security page itself does not request `top_bots`) takes the top 2,000 user agents by request count in the filtered range and classifies them at query time: every well-known-bots entry with an accepted pattern that matches the UA (case-insensitive search) adds that UA's count to the entry. Rows are `{id, name, category, request_count}` with `name` the title-cased id and `category` the entry's first category, sorted descending, top 10. With no UA logged the list is empty.
 
 - High-Scale: `classify_ua_counts` in [`backend/repositories/security/watchdog.py`](../../backend/repositories/security/watchdog.py), using the list `bot_data_refresh` keeps current.
 - Cloud: [`frontend/lib/cloud-engine/bots/classify.ts`](../../frontend/lib/cloud-engine/bots/classify.ts) in the browser (and Web Worker via `engine.worker.ts`), reading enabled UA bot-source IDs and classifier generation from `GET /api/bot-sources/classifier` via plain `fetch()` (kept decoupled from `@/lib/api` to avoid cyclic worker bundles, enforced by [`worker-import-safety.test.ts`](../../frontend/lib/cloud-engine/worker-import-safety.test.ts)) and compiling patterns against the bundled seed per generation. The seed is generated from [`backend/utils/well_known_bots_seed.json`](../../backend/utils/well_known_bots_seed.json) into `well-known-bots.generated.ts` (id, first category, patterns, referral stems, verification domains and aliases, about 74 KB raw / 19 KB gzip) and loaded lazily on the first classification. After changing the backend seed, run `node scripts/generate-well-known-bots.mjs` from `frontend/`; `classify.test.ts` fails when ids, categories, patterns, domains or aliases drift, and [`tests/utils/test_well_known_bots_browser_copy.py`](../../tests/utils/test_well_known_bots_browser_copy.py) fails when the referral stems differ from the backend's `extract_entry_referral_stems`. NGWAF verified bots (`ngwaf_configured`, `ngwaf_verified_bots`, `ngwaf_verified_bots_ts`, `ngwaf_bots`) are populated on Cloud from Compute `GET /api/security/ngwaf-bots` ([`compute/cloud/src/ingest/ngwaf_bots.rs`](../../compute/cloud/src/ingest/ngwaf_bots.rs), `securityNgwafBotsDecorator` in `adapter.ts`).
@@ -50,7 +50,7 @@ Both installs use the same classification and the same row shapes (`WellknownBot
 
 ### Cloud summaries
 
-- High-Scale unfiltered (`!cloudMode && unfiltered`) calls `GET /api/security/bundle` excluding `proxies`, and loads `proxies` lazily when `activeTab === 'proxy-watchdog'`; filtered or long (`>= 24h`) windows apply `_security_sample_stride` (up to `200`) on `request_facts`.
+- High-Scale unfiltered (`!cloudMode && unfiltered`) calls `GET /api/security/bundle` excluding `proxies`, and loads `proxies` lazily when `activeTab === 'proxy-watchdog'`; windows of 24 hours or longer, filtered or not, apply `_security_sample_stride` (up to `200`) on `request_facts` and scale the counts back up.
 - With no filter values, Cloud answers sections from the v3 summary files ([`frontend/lib/cloud-engine/security-rollup.ts`](../../frontend/lib/cloud-engine/security-rollup.ts)). On the WAF Activity tab, Cloud splits two `POST /api/security/aggregates` requests:
   - The summary distributions request covers `SUMMARY_SECTIONS` (`verified_bots_ts`, `ngwaf_verified_bots`, `ngwaf_verified_bots_ts`, `tls_fingerprints`, `fingerprint_coverage`, `req_size_dist`, `ipv6_adoption`, `proxy_dist`, `conn_reuse_dist`).
   - The row request covers `WAF_ACTIVITY_RAW_SECTIONS` (`wellknown_bots`, `bot_efficiency`, `top_ips_header`); `proxies` is loaded lazily for Proxy Watchdog.
@@ -78,6 +78,18 @@ Cloud falls back to the raw scan when any of these holds:
 - IPv6 is requested and a file spans more than one UTC hour (or only day bundles cover the range).
 
 The summaries keep the per-value distinct-IP sketches only for `tls_ciphers_sha` and the referrer stem; nothing reads the others.
+
+## Widgets and data
+
+One row per data request the page makes. "Cloud" is the in-browser engine (`frontend/lib/cloud-engine/`); "summaries" are the v3 summary bundles written at ingest; "raw scan" is a DuckDB-WASM read of Parquet under the browser scan limit (64 MiB, 256 files). "Narrowed" means an over-limit raw scan answers over only the newest part of the range and returns `raw_window`.
+
+| Widget | Request | Data needed | High-Scale source | Cloud source, unfiltered | Cloud when filtered or over the scan limit |
+|---|---|---|---|---|---|
+| WAF Activity: distribution cards (NGWAF names and series, TLS fingerprints, fingerprint coverage, header size, IPv6, proxy type, connection reuse) | High-Scale unfiltered: `GET /api/security/bundle`. High-Scale filtered and Cloud: `POST /api/security/aggregates` (`SecurityClient.tsx`); Cloud unfiltered sends the summary sections in their own request | Counts per TLS fingerprint, header-size bucket, connection bucket, IPv6 by hour, proxy type, NGWAF bot name per time bucket; distinct IPs per fingerprint | `backend/high_scale/security.py`: `request_facts`, stride-sampled from 24 h upward with counts scaled back; NGWAF from `security_minute_dimensions` unfiltered | Summaries (`all_fields`, `field_totals`, `bins`, `dim_totals`, `all_fields_ip`) through `securityFromRollup`; NGWAF from `GET /api/security/ngwaf-bots` | Raw scan (`SECURITY_SECTION_COLUMNS`). The NGWAF overlay is not filtered by the page filters. Narrowed when over the limit, shown by the range note |
+| WAF Activity: row cards (Well-Known Bots, Bot Cost vs Referrals, Value vs Cost, Oversized Headers by IP) | A second `POST /api/security/aggregates` | Per user agent and per IP rows; distinct IPs per referral source | `_wellknown_bots`, `_bot_efficiency`, `_top_ips_header`: `request_aggregates(_1h)` for the UA list when unfiltered, then `request_facts` | `bot_ua`, `header_ip`, `overview`, `all_fields_ip` summary rows. Cloud counts distinct IPs per UA where High-Scale ranks (UA, IP) pairs | Raw scan of `ip`, `ua`, `referer`, `resp_bytes`. As above |
+| Threat Intelligence fingerprint list | `GET /api/security/threat-intel` with the time range only (`ThreatIntelSection.tsx`); page filters are not sent | Per JA3/JA4: count, top country, proxy flag; top 50 | `get_security_threat_intel`: `request_facts`, no filters | `tls_fp` summary rows (`threatIntelFromRollup`) | Raw scan (`THREAT_INTEL_SCAN_COLUMNS`). Narrowed when over the limit, shown by the range note |
+| Proxy Watchdog | `POST /api/security/aggregates` with `proxies`, only while that tab is open | Per IP: RTT, geography, distance, tunnel counts | `_proxies`: `request_facts`, stride-sampled | `proxy` summary rows, a per-file sample marked approximate | Raw scan, 5,000-row cap. Narrowing is not shown on this tab |
+| Proxy blocklist export | `GET /api/security/proxies/export` | Active clients at or above the chosen risk level (High, Medium or Low) | `routers/security.py`: calls the proxies reader with no filters | Always a raw scan; no summary path | Page filters are not applied. Over the limit: `413`, logged to the console only |
 
 ## Tests
 

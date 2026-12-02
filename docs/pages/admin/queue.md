@@ -26,6 +26,16 @@ Routes in [`backend/routers/admin/health.py`](../../../backend/routers/admin/hea
 
 Control-plane state comes from PostgreSQL `high_scale_source_objects` ([ADR-16](../../adr/16-ingest-ledger.md)), scoped per service. See [docs/cron](../../cron/README.md) for the sweep jobs.
 
+## Widgets and data
+
+One row per data request the page makes.
+
+| Widget | Request | Data needed | Source (High-Scale only) |
+|---|---|---|---|
+| Status counters and schedules | `GET /api/admin/ingest/status`, polled every 5 s unless the SSE stream is open (`AdminQueueClient.tsx`) | Counts per ingest state | `health.py`, cached 5 s |
+| Ledger inspector | `GET /api/admin/ingest/ledger` (limit 50), loaded only when problems exist or a non-default filter is chosen | Ledger rows | Postgres `high_scale_source_objects` |
+| Retry and purge | Ledger action routes | Actions | Same |
+
 ## Tests
 
 - E2E: `Admin Task Queue & Ingest Ledger Page Contract (/admin/queue)` in [`frontend/e2e/pages/admin-overview.spec.ts`](../../../frontend/e2e/pages/admin-overview.spec.ts)

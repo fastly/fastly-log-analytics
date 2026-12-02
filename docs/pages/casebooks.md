@@ -18,6 +18,17 @@ Source: [`frontend/app/casebooks/page.tsx`](../../frontend/app/casebooks/page.ts
 | Admin / Analyst | List, read, create, update, and delete casebooks (`GET`/`POST` `/api/casebooks`, `GET`/`PATCH`/`DELETE` `/api/casebooks/{casebook_id}`). |
 | `analyst_masked` / `analyst_no_pii` | Read-only (`GET` only, with IPv4 addresses scrubbed across text fields); writes return `403 role_not_authorized`. |
 
+## Widgets and data
+
+One row per data request the page makes.
+
+| Widget | Request | Data needed | High-Scale source | Cloud source |
+|---|---|---|---|---|
+| Casebook list and detail (detail is picked from the list by `?id=`) | `GET /api/casebooks` (`lib/casebooks.ts`, `CasebooksClient.tsx`); writes through `POST`, `PATCH`, `DELETE` | Small JSON documents | Postgres `incident_casebooks` (`backend/repositories/casebooks.py`) | Compute KV `casebooks:{service_id}` (`compute/cloud/src/admin/casebooks.rs`) |
+| Pin to casebook button on BubbleUp, Query and Insight cards | Same routes (`PinToCasebookButton.tsx`), fetched while the popover is open; shares the list's cache entry | Same | Same | Same |
+
+Casebooks read no request logs, so the browser scan limit does not apply.
+
 ## Storage & Tests
 
 - **High-Scale:** Persisted in PostgreSQL (`incident_casebooks`) scoped by `service_id`.

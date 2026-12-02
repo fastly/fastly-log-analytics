@@ -65,3 +65,5 @@ One document per route. Each describes what the page shows, High-Scale vs Cloud 
 ## Writing or updating a page spec
 
 State only what exists: the route and its source files, URL parameters, panels, roles, endpoints with request and response fields taken from the Pydantic models, and tests that exist in the repository. Keep it short.
+
+Every page that loads data has a **Widgets and data** section: one row per request the page makes, naming the caller, the data it needs, the High-Scale source, the Cloud source, and what Cloud does when the page is filtered or over the scan limit. Read the code for each row before writing it, and update the row in the same change as the code.
