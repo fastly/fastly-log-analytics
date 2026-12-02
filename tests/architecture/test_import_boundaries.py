@@ -156,7 +156,7 @@ def test_frontend_vitest_threshold_parity() -> None:
 _SHARED_COMMAND_GATES = [
     ("lint", "Lint (ruff)", "uv run ruff check ."),
     ("format-check", "Format check (ruff)", "uv run ruff format --check ."),
-    ("import-contracts", "Architectural contracts (import-linter, R-9)", "uv run lint-imports"),
+    ("import-contracts", "Architectural contracts (import-linter)", "uv run lint-imports"),
     ("osv", "Dependency vulnerability scan (osv-scanner, CRITICAL gate)", "uv run python scripts/check_osv.py"),
     (
         "otel-guard",
