@@ -1897,8 +1897,8 @@ def test_handle_update_logs_preserves_scoring_custom_fields_on_preset_swap():
         patch("backend.provision.cli.update_logging_endpoint", side_effect=_record_update),
         patch("backend.core.log_fields.format_hash", return_value="h"),
     ):
-        # --preset triggers the rebuild path (the bug-bait branch). Without
-        # the merge guard, the persisted cfg's custom_fields would be empty.
+        # --preset triggers the rebuild path; without the merge guard,
+        # the persisted cfg's custom_fields would be empty.
         cli.handle_update_logs(_args(service_id="svc", preset="standard"))
 
     from backend.provision.session_scoring_orchestrator import _SCORING_FIELD_NAMES
@@ -2115,7 +2115,7 @@ def test_wizard_exits_1_when_log_format_validation_fails(capsys):
 
 
 def test_wizard_sanitises_service_id_for_bucket_name():
-    """Default bucket name is an opaque S3-safe CSPRNG identifier (SEC-22),
+    """Default bucket name is an opaque S3-safe CSPRNG identifier,
     never deriving from ``service_id`` and containing no invalid chars
     (``_``, ``.``, uppercase) that would fail at ``CreateBucket`` time."""
     with (

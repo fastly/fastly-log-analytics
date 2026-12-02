@@ -39,7 +39,7 @@ pytestmark = pytest.mark.no_postgres
 REPO_ROOT = Path(__file__).resolve().parents[2]
 FASTLY_STUBS_VCL = REPO_ROOT / "tests" / "fixtures" / "fastly_stubs.vcl"
 
-# 18 shared PII keys enforced across both High-Scale (SEC-08) and Cloud (SEC-19)
+# 18 shared PII keys enforced across both High-Scale and Cloud
 SHARED_18_PII_KEYS: tuple[str, ...] = (
     "ip",
     "client_ip",

@@ -376,8 +376,7 @@ class TunnelManager:
         concurrent logins (valid credentials, an invite with
         ``allow_concurrent_sessions``, or two distinct invites) could both
         observe ``active_session_count() < cap`` and both proceed, transiently
-        overshooting the configured cap (audit finding 016). Raises
-        :class:`TunnelCapacityError` instead of inserting when at capacity —
+        overshooting the configured cap. Raises :class:`TunnelCapacityError` instead of inserting when at capacity —
         callers that previously pre-checked ``active_session_count() >= cap``
         themselves should pass ``cap`` here instead and drop that check.
         """

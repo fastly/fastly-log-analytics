@@ -90,9 +90,9 @@ async def telemetry_middleware(request: Request, call_next):
     _LATEST_PROCESS_CONTEXT mirror reverts when the request exits. Otherwise
     out-of-thread readers keep reading
     the last-completed request's context and attribute cron-driven CDN
-    reads to whichever API request happened most recently (observed in
-    the 2026-05-24 audit: dashboard's cdn.miss rows landed tagged as
-    `api:GET /api/debug/recent-sqlite` because the debug poller ran last).
+    reads to whichever API request happened most recently (for example,
+    dashboard cdn.miss rows would otherwise be tagged under a prior debug
+    request if that poller ran last).
 
     Also sets the Live Query Monitor's :data:`current_attribution`
     ContextVar here (NOT in :func:`build_request_context`) so the value
@@ -103,10 +103,9 @@ async def telemetry_middleware(request: Request, call_next):
     avoids that gap.
 
     Registered INSIDE RemoteAccessMiddleware so ``request.state.analyst_session``
-    is populated by the time we read it for attribution — see ADR-04 + audit
-    finding 003. As a side benefit, blocked-by-RemoteAccess analyst requests
-    no longer reach this layer, so they no longer pollute usage_log with
-    admin-scoped rows.
+    is populated by the time we read it for attribution (see ADR-04). As a
+    side benefit, blocked-by-RemoteAccess analyst requests no longer reach this
+    layer, so they no longer pollute usage_log with admin-scoped rows.
     """
     import backend.scoring as _scoring_labels
     from backend import config as svcconfig
@@ -157,7 +156,7 @@ async def telemetry_middleware(request: Request, call_next):
     # the request is local-only / non-analyst.
     analyst_session = getattr(request.state, "analyst_session", None)
     request_path = request.url.path
-    # SRE-01: the attribution correlation id MUST be populated in every
+    # The attribution correlation id MUST be populated in every
     # environment. The OTel trace_id is only valid when an exporter is wired
     # (OTEL_EXPORTER != none); in the prod default it is invalid → blank,
     # which left slow_queries.attr_request_id uniformly empty and broke the
@@ -165,7 +164,7 @@ async def telemetry_middleware(request: Request, call_next):
     # real (keeps trace correlation working once a collector exists), else
     # fall back to the app-level id minted by RemoteAccessMiddleware. Stamp
     # the resolved value back onto request.state so the outer access-log
-    # lines (SRE-02) join on exactly the same id.
+    # lines join on exactly the same id.
     request_id = getattr(request.state, "request_id", None)
     try:
         from opentelemetry import trace as _otel_trace
@@ -332,19 +331,18 @@ def configure_root_system(app: FastAPI) -> None:
     )
 
     # INVARIANT: BaseHTTPMiddleware (the telemetry decorator) is INNER to
-    # RemoteAccessMiddleware (see ADR-04 + audit finding 003). Registered
-    # first here so it ends up innermost relative to RemoteAccess — that
-    # way ``request.state.analyst_session`` is already populated by the
-    # time the dispatch reads it for attribution. Pre-fix, telemetry sat
-    # OUTSIDE RemoteAccess and silently misattributed every analyst
-    # request to a generic admin-by-client-host.
+    # RemoteAccessMiddleware (see ADR-04). Registered first here so it ends up
+    # innermost relative to RemoteAccess — that way ``request.state.analyst_session``
+    # is already populated by the time the dispatch reads it for attribution.
+    # Otherwise telemetry would sit outside RemoteAccess and misattribute
+    # analyst requests to a generic admin-by-client-host.
     app.middleware("http")(telemetry_middleware)
 
     # INVARIANT: RemoteAccessMiddleware sits OUTSIDE the telemetry decorator
-    # (see ADR-04 + audit finding 003). Blocks analyst requests before they
-    # reach the telemetry layer so blocked analyst hits don't pollute
-    # usage_log with admin-scoped rows AND sets analyst_session early so
-    # the inner telemetry middleware can attribute correctly.
+    # (see ADR-04). Blocks analyst requests before they reach the telemetry
+    # layer so blocked analyst hits don't pollute usage_log with admin-scoped
+    # rows AND sets analyst_session early so the inner telemetry middleware
+    # can attribute correctly.
     app.add_middleware(RemoteAccessMiddleware)
 
     # INVARIANT: TelemetryResponseBodyMiddleware inside Compress, outside
@@ -396,7 +394,7 @@ except Exception:
 # out-of-scope wire-format change). See tests/test_openapi_and_contracts.py.
 _HEALTH_ERROR_RESPONSES = {code: spec for code, spec in DEFAULT_ERROR_RESPONSES.items() if code != 422}
 
-# SRE-04: how long a sync row may sit in ``status='running'`` before deep
+# How long a sync row may sit in ``status='running'`` before deep
 # /api/health treats it as a stall rather than a healthy in-progress sync. A
 # normal sync caps at 240s (_run_service_cron max_seconds) and the orphan
 # reaper reclaims leaked rows at 10 min; 15 min is comfortably past both, so a
@@ -443,19 +441,19 @@ def health_check(
     freshness in PostgreSQL. A service is reported ``degraded`` when ANY of:
       - the last terminal ``log_discovery`` cron run ended in ``error``;
       - a ``log_discovery`` row is stuck in ``running`` past
-        ``_STUCK_SYNC_RUNNING_MINS`` (SRE-04);
+        ``_STUCK_SYNC_RUNNING_MINS``;
       - the latest terminal run of the critical ingest task ``ledger_sweep``
-        in the last 24h ended in ``error`` (SRE-05).
+        in the last 24h ended in ``error``.
     A service is reported ``stale`` when its newest
     ``ingested_files.ingested_at`` is older than ``stale_minutes`` (default 30),
-    widened to the service's historical p95 gap between non-empty ingests
-    (SRE-22). The endpoint returns HTTP 503 when ClickHouse is unhealthy or ANY
+    widened to the service's historical p95 gap between non-empty ingests.
+    The endpoint returns HTTP 503 when ClickHouse is unhealthy or ANY
     service is ``degraded``; otherwise 200.
 
     Cost: hits PostgreSQL metadata and ClickHouse health only — no FOS, no CDN,
     no Fastly API. Safe to wire into a load-balancer health check.
 
-    Security (finding 003): the deep variant enumerates every configured
+    Security: the deep variant enumerates every configured
     service_id and reports per-service discovery errors / staleness, which is
     operational metadata an analyst should not see. Force ``deep`` to
     False for remote (live-share) callers so analysts only ever get the
@@ -532,7 +530,7 @@ def health_check(
                     svc_state["status"] = "degraded"
                     svc_state["reason"] = f"last sync errored: {cron_row['error_message'] or 'unknown'}"
 
-            # SRE-04: a sync row stuck in 'running' (the documented orphan
+            # A sync row stuck in 'running' (the documented orphan
             # stall / OOM-restart leak) is EXCLUDED by the filter above, so
             # without this the probe reports the older success as ok during
             # the stall window — and forever if the self-healing reaper never
@@ -561,7 +559,7 @@ def health_check(
                 except Exception:
                     logger.debug("deep health stuck-sync probe failed", exc_info=True)
 
-            # SRE-05: degrade if the latest terminal run of any critical
+            # Degrade if the latest terminal run of any critical
             # ingest task errored. Maintenance tasks are intentionally excluded
             # — their failure doesn't freeze ingestion.
             if svc_state["status"] == "ok":

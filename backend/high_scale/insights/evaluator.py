@@ -33,9 +33,6 @@ from backend.high_scale._common import format_iso_utc_or_empty as _iso_or_empty
 from backend.models.analytics import CacheCollapseDetailResponse, InsightsResponse
 from backend.repositories.insights import InsightDefinition, registry  # noqa: F401  (registers the detections)
 from backend.repositories.insights.shaping import (
-    AUTH_PATHS as _AUTH_PATHS,  # noqa: F401
-)
-from backend.repositories.insights.shaping import (
     AUTH_REGEX,
     BOT_UA_REGEX,
     COMPRESSIBLE_REGEX,
@@ -50,22 +47,10 @@ from backend.repositories.insights.shaping import (
     shape_insight_card_from_rows,
 )
 from backend.repositories.insights.shaping import (
-    BOT_UA_TOKENS as _BOT_UA_TOKENS,  # noqa: F401
-)
-from backend.repositories.insights.shaping import (
-    COMPRESSIBLE_EXTENSIONS as _COMPRESSIBLE_EXTENSIONS,  # noqa: F401
-)
-from backend.repositories.insights.shaping import (
-    build_insight_card as _card,  # noqa: F401
-)
-from backend.repositories.insights.shaping import (
     clamp_insight_window as _window,
 )
 from backend.repositories.insights.shaping import (
     fingerprint_column as _fingerprint_column,
-)
-from backend.repositories.insights.shaping import (
-    format_insight_summary as _summary,  # noqa: F401
 )
 from backend.repositories.insights.shaping import (
     make_investigate_url_builder as _make_investigate_url,

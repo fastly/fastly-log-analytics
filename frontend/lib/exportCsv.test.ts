@@ -13,7 +13,7 @@ vi.mock('./cloud-engine/telemetry/client', async (importOriginal) => {
   return { ...actual, queryOpsLogs: vi.fn() }
 })
 
-describe('T5-FE-07: CSV formula-injection neutralization in exportCsv and cloud-engine admin-wire', () => {
+describe('CSV formula-injection neutralization in exportCsv and cloud-engine admin-wire', () => {
   it('neutralizes formula prefixes including leading whitespace/control/zero-width chars while preserving signed numbers', () => {
     for (const dangerous of [
       '=HYPERLINK("https://evil.example","click")',

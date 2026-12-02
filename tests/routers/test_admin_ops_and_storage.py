@@ -2718,7 +2718,7 @@ def test_usage_log_export_returns_just_header_when_no_rows(client):
 
 
 def test_usage_log_export_escapes_formula_triggers_with_leading_whitespace(client):
-    """Finding 015: whitespace-prefixed formula triggers (=, +, -, @) get a defensive ``'`` prefix."""
+    """Whitespace-prefixed formula triggers (=, +, -, @) get a defensive ``'`` prefix."""
     fake_rows = [_make_usage_row(url=" =cmd|' /C calc.exe'!A0", bytes_=100, duration_ms=1.0, process_context="cron")]
     with patch("backend.core.metadata.iter_usage_logs_chunks", return_value=iter([fake_rows])):
         resp = client.get("/api/admin/usage-log/export", headers=SVC_HEADERS)

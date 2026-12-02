@@ -78,7 +78,7 @@ export function planShards(objects: number): number {
   );
 }
 
-/** Planning times from the live research (docs/research/07-live-verification.md §6). */
+/** Planning times derived from measured Compute execution latencies. */
 export const INGEST_TIMING = {
   /** Coordinator calls before and after the dispatch, plus the 1 s clock gap. */
   tickFixedS: 5,
@@ -89,7 +89,7 @@ export const INGEST_TIMING = {
   windowsPerShard: 2,
 } as const;
 
-/** Unmeasured costs of the high-RPS paths, to be replaced by Task 25.4 measurements. */
+/** Default model assumptions for segment skip decompression and relay dispatch vCPU. */
 export const INGEST_ASSUMPTIONS = {
   /** Worker vCPU to decompress and skip 1 MiB before a segment's range (~100 MiB/s inflate). */
   skipVcpuMsPerMib: 10,

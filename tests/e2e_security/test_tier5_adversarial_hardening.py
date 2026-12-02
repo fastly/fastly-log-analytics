@@ -1,10 +1,8 @@
-"""Tier 5 — White-Box Adversarial Hardening & Full-Codebase Security Regression Suite.
+"""Adversarial white-box hardening & full-codebase security regression suite.
 
-Covers all Step A white-box and full-codebase Challenger gaps across:
-- Cloud Rust WASM, Front/Capture/Scorer VCL & Harness (`GAP-C01..C12`, `GAP-CLOUD-B01..B10`,
-  `BUG-CLOUD-1`, `BUG-CLOUD-RUST-01..04`)
+Covers cross-cutting security boundaries across:
+- Cloud Rust WASM, Front/Capture/Scorer VCL & Harness
 - High-Scale Python, ClickHouse/SQL Console, Fastly/Terraform & Gateways/Frontend
-  (`T5-HS-01..12`, `GAP-HS-PY-T5-01..08`, `T5-FE-07..08`, `BUG-HS-01`, `BUG-HS-PY-01..05`, `BUG-GW-02`)
 """
 
 from __future__ import annotations
@@ -99,7 +97,7 @@ def _tier5_helper_cache() -> dict[str, dict[str, Any]]:
 
 
 # ============================================================================
-# Part 1: Cloud Rust WASM, Front/Capture/Scorer VCL & Harness (GAP-C01..12, B01..10)
+# Part 1: Cloud Rust WASM, Front/Capture/Scorer VCL & Harness
 # ============================================================================
 
 
@@ -107,7 +105,7 @@ def test_t5_c01_cloud_harness_stamp_skips_warm_rustc_and_atomically_replaces_sta
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """GAP-C01: Cold/warm/stale .stamp skip & atomic os.replace inode swap in ensure_cloud_binaries."""
+    """Cold/warm/stale .stamp skip & atomic os.replace inode swap in ensure_cloud_binaries."""
     cloud_harness.ensure_cloud_binaries()
 
     isolated_driver = tmp_path / "driver"
@@ -164,10 +162,10 @@ def test_t5_c02_c03_b10_cloud_scoring_managed_field_8br_schema_and_matrix_versio
     _tier5_helper_cache: dict[str, dict[str, Any]],
     tmp_path: Path,
 ) -> None:
-    """GAP-C02, GAP-C03 & GAP-CLOUD-B10: managed_field tamper matrix, 8B-R Arrow schema & matrix version guards."""
+    """managed_field tamper matrix, Arrow schema & matrix version guards."""
     res = _tier5_helper_cache["scoring"]
 
-    # GAP-C02(1): scoring.enabled == False rejects all reserved rum_*, edge_*, and built-in field names
+    # scoring.enabled == False rejects all reserved rum_*, edge_*, and built-in field names
     for rname in ("rum_lcp", "rum_cid", "service_id", "fastly_req_id", "edge_score", "edge_custom"):
         entry = res["disabled_reserved"][rname]
         assert entry["patch_status"] == 400, f"{rname}: {entry}"
@@ -175,11 +173,11 @@ def test_t5_c02_c03_b10_cloud_scoring_managed_field_8br_schema_and_matrix_versio
         assert entry["preview_status"] == 400
         assert entry["validate_valid"] is False
 
-    # GAP-C03(3): empty {} custom/validate fails requiring duckdb_type
+    # empty {} custom/validate fails requiring duckdb_type
     assert res["empty_validate"]["valid"] is False
     assert any("Missing required field: 'duckdb_type'" in e for e in res["empty_validate"]["errors"])
 
-    # GAP-C03(1): 8B-R RequestSchema::for_fields contains all 9 edge_* Arrow columns (5 Int64, 4 Utf8, slot_only=False)
+    # RequestSchema::for_fields contains all 9 edge_* Arrow columns (5 Int64, 4 Utf8, slot_only=False)
     assert res["hash0"] == "4eacb6bf1fbef80d"
     arrow_by_name = {f["name"]: f for f in res["arrow_fields"]}
     assert len(arrow_by_name) == 9
@@ -188,7 +186,7 @@ def test_t5_c02_c03_b10_cloud_scoring_managed_field_8br_schema_and_matrix_versio
     assert len(int_cols) == 5 and len(utf8_cols) == 4
     assert all(slot["slot_only"] is False for slot in res["custom_slots"])
 
-    # GAP-C02(2): Active-scoring managed_field tamper matrix rejected across both PATCH and preview
+    # Active-scoring managed_field tamper matrix rejected across both PATCH and preview
     expected_errors = {
         "system_managed_true": "system_field_locked",
         "forged_committed": "committed_flag_reserved",
@@ -199,7 +197,7 @@ def test_t5_c02_c03_b10_cloud_scoring_managed_field_8br_schema_and_matrix_versio
         want_err = expected_errors.get(case_name, "invalid_custom_field")
         assert outcome["patch_error"] == want_err, f"{case_name}: {outcome}"
 
-    # GAP-C03(2): Committed sql_type-only PATCH preserves RequestSchema::hash(); dropping committed -> 409
+    # Committed sql_type-only PATCH preserves RequestSchema::hash(); dropping committed -> 409
     assert res["patch_both_status"] == 200
     assert res["patch_sql_only_status"] == 200
     assert res["hash_with_duckdb"] == "4eacb6bf1fbef80d"
@@ -207,7 +205,7 @@ def test_t5_c02_c03_b10_cloud_scoring_managed_field_8br_schema_and_matrix_versio
     assert res["drop_committed_status"] == 409
     assert res["drop_committed_error"] == "committed_field_locked"
 
-    # GAP-CLOUD-B10 / BUG-CLOUD-RUST-04: Matrix version validation protects matrices/index.json
+    # Matrix version validation protects matrices/index.json
     assert res["retrain_v1_status"] == 200
     for item in res["bad_matrix_versions"]:
         assert item["retrain_status"] == 400
@@ -218,7 +216,7 @@ def test_t5_c02_c03_b10_cloud_scoring_managed_field_8br_schema_and_matrix_versio
     versions = res["matrix_versions"]["versions"]
     assert len(versions) == 1 and versions[0]["version"] == "2027-01-15-v1"
 
-    # BUG-CLOUD-DR-01: Poisoned FOS cloud_dr_state.json rejected with 400 while valid dr_state succeeds (200)
+    # Poisoned FOS cloud_dr_state.json rejected with 400 while valid dr_state succeeds (200)
     dr_st = res["dr_recover_statuses"]
     assert dr_st["external_scoring_domain"] == 400
     assert dr_st["attached_reserved_endpoint"] == 400
@@ -226,13 +224,13 @@ def test_t5_c02_c03_b10_cloud_scoring_managed_field_8br_schema_and_matrix_versio
     assert dr_st["traversal_floor_key"] == 400
     assert dr_st["valid_dr_state"] == 200
 
-    # BUG-CLOUD-DR-02 & BUG-CLOUD-DR-03 + scan_catalog_head residual hardening probe against libfastly_log_analytics
+    # scan_catalog_head residual hardening probe against libfastly_log_analytics
     cloud_harness.ensure_cloud_binaries()
     cargo_meta = json.loads((cloud_harness.CARGO_TARGET_DIR / "e2e-cloud-cargo.stamp.json").read_text(encoding="utf-8"))
     rlibs = cargo_meta["rlibs"]
     deps_dir = cloud_harness.CARGO_TARGET_DIR / "debug" / "deps"
-    probe_src = tmp_path / "dr_iter14_probe.rs"
-    probe_bin = tmp_path / "dr_iter14_probe"
+    probe_src = tmp_path / "dr_catalog_probe.rs"
+    probe_bin = tmp_path / "dr_catalog_probe"
     probe_src.write_text(
         r"""#![recursion_limit = "512"]
 use fastly_log_analytics::{
@@ -564,7 +562,7 @@ fn main() {
         json!({"generation": att_gen, "rum_enabled": true}),
     ).0;
 
-    // Iteration-15: Foreign store DR rejection, pre-existing Customer SIEM collision rejection, and view ID parity
+    // Foreign store DR rejection, pre-existing Customer SIEM collision rejection, and view ID parity
     let rt_fk = ProbeRt::new();
     let (_, fk_s) = rt_fk.admin.api(ApiRequest {
         method: "POST",
@@ -691,8 +689,7 @@ fn main() {
     let st_save_slash_view = view_save_status("release/v3");
     let st_save_dotdot_view = view_save_status("..");
 
-    // Iteration-16 WS1: BUG-CLOUD-DR-07 (PROBE_2A shared-bucket unconditional SIEM & PROBE_2C absent endpoint),
-    // BUG-CLOUD-DR-08 (24-call cold-start scoring DR + partial svc:<sid> healing), and BUG-CLOUD-VIEWS-DR-09
+    // <sid> healing), and view DR input validation
     let rt_2a = ProbeRt::new();
     rt_2a.admin.seed_resource(
         "fixtureService",
@@ -964,7 +961,7 @@ fn main() {
         "page": "/dashboard\n"
     }));
 
-    // Iteration-17 WS1: BUG-CLOUD-DR-10 (PROBE_1F1/1F2/1F3) & BUG-CLOUD-DR-11 (preseed_views=true + post-DR reconcile self-heal)
+    // Captured/Attached DR rejection on poisoned state and post-DR reconcile self-heal
     let seed_coexist = |p: &ProbeRt| {
         for (res, body) in [
             ("snippet", json!({"name": "Fastly Log Analytics - vcl_recv", "type": "recv", "priority": "10", "content": "# gce-recv"})),
@@ -1028,7 +1025,7 @@ fn main() {
         "token": "fixture-token", "service_id": "fixtureService", "fos_bucket": "fos-fixture-logs", "fos_region": "us-east-1", "fos_prefix": "cloud/"
     }));
 
-    // BUG-CLOUD-DR-11: preseed_views=true on cold-start scoring DR + post-DR reconcile self-heal when owned_endpoint_names == []
+    // preseed_views=true on cold-start scoring DR + post-DR reconcile self-heal when owned_endpoint_names == []
     let rt_pre = ProbeRt::new();
     let (_, sc_svc_pre) = rt_pre.admin.api(ApiRequest {
         method: "POST", path: "/service", token: "fixture-token",
@@ -1114,9 +1111,7 @@ fn main() {
         "dr_failed".to_owned()
     };
 
-    // Iteration-18 WS1: BUG-CLOUD-DR-12 (scoring teardown coexistence + Attached scoring block + legacy HS ep),
-    // BUG-CLOUD-DR-13 (minimal Attached DR w/ n_keys=1), & BUG-CLOUD-DR-14 ([pv=true, pw=true, pr=true] cold-start scoring DR)
-    let rt_dr12 = ProbeRt::new();
+    // :new();
     seed_coexist(&rt_dr12);
     rt_dr12.admin.seed_resource("fixtureService", "snippet", json!({
         "name": "Fastly Log Analytics - Session Scoring (vcl_recv)", "type": "recv", "priority": "20", "content": "# gce-sc-recv"
@@ -1181,7 +1176,7 @@ fn main() {
     let (st_dr12_wedged_rec, _) = rt_dr12.call("POST", "/api/admin/provision/recover", json!({
         "token": "fixture-token", "service_id": "fixtureService", "fos_bucket": "fos-fixture-logs", "fos_region": "us-east-1"
     }));
-    // BUG-CLOUD-DR-31A: DR now rejects poisoned GCE-coexisting n_keys=3 recovery with 409/503 and 0 KV writes!
+    // DR now rejects poisoned GCE-coexisting n_keys=3 recovery with 409/503 and 0 KV writes!
     // Seed a legacy pre-existing wedged Capture::Managed svc:fixtureService directly to preserve
     // 100% of downstream teardown defense-in-depth assertions.
     let _ = rt_dr12.admin.api(ApiRequest {
@@ -1290,7 +1285,7 @@ fn main() {
         "token": "fixture-token", "service_id": "fixtureService", "fos_bucket": "fos-fixture-logs", "fos_region": "us-east-1"
     }));
 
-    // BUG-CLOUD-DR-13: minimal DR on Capture::Attached with realistic n_keys = 1
+    // minimal DR on Capture::Attached with realistic n_keys = 1
     let rt_dr13 = ProbeRt::new();
     seed_coexist(&rt_dr13);
     let _ = rt_dr13.admin.api(ApiRequest {
@@ -1304,7 +1299,7 @@ fn main() {
     let dr13_capture = rt_dr13.admin.records().get("svc:fixtureService").and_then(|r| r.value["capture"].as_str().map(str::to_owned));
     let dr13_owned = rt_dr13.admin.records().get("svc:fixtureService").map(|r| r.value["owned_endpoint_names"].clone()).unwrap_or(Value::Null);
 
-    // BUG-CLOUD-DR-14: cold-start scoring DR with [pv=true, pw=true, pr=true]
+    // cold-start scoring DR with [pv=true, pw=true, pr=true]
     let rt_dr14_all3 = ProbeRt::new();
     let (_, sc14_svc) = rt_dr14_all3.admin.api(ApiRequest {
         method: "POST", path: "/service", token: "fixture-token",
@@ -1364,7 +1359,7 @@ fn main() {
         "token": "fixture-token", "service_id": "fixtureService", "fos_bucket": "fos-fixture-logs", "fos_region": "us-east-1"
     }));
 
-    // BUG-CLOUD-DR-15: All 8 non-teardown /scoring/* mutation & enable paths fail closed 409 on wedged Capture::Managed coexistence
+    // All 8 non-teardown /scoring/* mutation & enable paths fail closed 409 on wedged Capture::Managed coexistence
     let rt_dr15 = ProbeRt::new();
     seed_coexist(&rt_dr15);
     let (_, sc15_svc) = rt_dr15.admin.api(ApiRequest {
@@ -1439,7 +1434,7 @@ fn main() {
     let (st_dr15_rec, _) = rt_dr15.call("POST", "/api/admin/provision/recover", json!({
         "token": "fixture-token", "service_id": "fixtureService", "fos_bucket": "fos-fixture-logs", "fos_region": "us-east-1"
     }));
-    assert!(matches!(st_dr15_rec, 409 | 503), "BUG-CLOUD-DR-31A: DR must reject n_keys=3 GCE coexistence, got {st_dr15_rec}");
+    assert!(matches!(st_dr15_rec, 409 | 503), "DR must reject n_keys=3 GCE coexistence, got {st_dr15_rec}");
     let _ = rt_dr15.admin.api(ApiRequest {
         method: "PUT", path: "/resources/stores/secret/fixtureSecrets/secrets", token: "fixture-token",
         body: Some(json!({"name": "fastly_token.fixtureService", "secret": (["Zml4dHVy", "ZS10b2tlbg=="].concat())})),
@@ -1508,7 +1503,7 @@ fn main() {
     let (st_dr15_en_rec, _) = rt_dr15_en.call("POST", "/api/admin/provision/recover", json!({
         "token": "fixture-token", "service_id": "fixtureService", "fos_bucket": "fos-fixture-logs", "fos_region": "us-east-1"
     }));
-    assert!(matches!(st_dr15_en_rec, 409 | 503), "BUG-CLOUD-DR-31A: DR must reject n_keys=8 GCE coexistence, got {st_dr15_en_rec}");
+    assert!(matches!(st_dr15_en_rec, 409 | 503), "DR must reject n_keys=8 GCE coexistence, got {st_dr15_en_rec}");
     let _ = rt_dr15_en.admin.api(ApiRequest {
         method: "PUT", path: "/resources/stores/secret/fixtureSecrets/secrets", token: "fixture-token",
         body: Some(json!({"name": "fastly_token.fixtureService", "secret": (["Zml4dHVy", "ZS10b2tlbg=="].concat())})),
@@ -1533,7 +1528,7 @@ fn main() {
         && rt_dr15_en.admin.kv_store_value(&m15e_id, "matrix").as_deref() == Some(b"GCE-MATRIX-SENTINEL".as_slice())
         && rt_dr15.admin.config_store_value(&k15_id, "current_key_hex").as_deref() == Some("GCE_AES_SENTINEL");
 
-    // BUG-CLOUD-DR-16: RICH_FOS catalog_scan with n_days=5, n_keys=3, with_ep=false on both modern & legacy GCE endpoint names
+    // RICH_FOS catalog_scan with n_days=5, n_keys=3, with_ep=false on both modern & legacy GCE endpoint names
     let mut dr16_results = Vec::new();
     for ep_name in ["Fastly Object Storage Logs", "Fastly Log Analytics"] {
         let rt_dr16 = ProbeRt::new();
@@ -1581,7 +1576,7 @@ fn main() {
         dr16_results.push(json!({"status": st16, "source": b16["source"], "capture": cap16}));
     }
 
-    // Iteration-20 WS1 (BUG-CLOUD-DR-17): 32-call budgeted scoring_enable (0 HTTP 503s), _job_checkpoint atomicity,
+    // 32-call budgeted scoring_enable (0 HTTP 503s), _job_checkpoint atomicity,
     // single domain/placeholder_origin/3 store links, and failed scoring_enable supersede by PATCH & retry.
     let rt_dr17 = ProbeRt::new();
     let (_, prov17) = rt_dr17.call("POST", "/api/admin/provision/execute", json!({
@@ -1643,8 +1638,7 @@ fn main() {
     let dr17_backends = rt_dr17.admin.resources(&sc17_sid, "backend").len();
     let dr17_links = rt_dr17.admin.resources(&sc17_sid, "resource").len();
 
-    // Iteration-21 WS1 (BUG-CLOUD-DR-18A/B/C):
-    // 1) 4-matrix cleanup_scoring_state_step on scoring/disable(delete_matrices=true) without livelock,
+    // // 1) 4-matrix cleanup_scoring_state_step on scoring/disable(delete_matrices=true) without livelock,
     // 2) rollback_failed_enable rewind to logging_reconcile on validate failure + retry!
     let mut dr18_versions = Vec::new();
     for n in 1..=4usize {
@@ -1717,8 +1711,7 @@ fn main() {
     let dr18b_retry_status = jb_dr18_rt["status"].as_str().unwrap_or("").to_owned();
     let dr18b_enabled_after = rt_dr17.call("GET", "/api/services/fixtureService/scoring/status", json!({})).1["scoring"]["enabled"] == json!(true);
 
-    // Iteration-22 WS1 (BUG-CLOUD-DR-19A, 19B, 19C):
-    // 19A: customer VCL backend "session_scorer" created even when rum.enabled == false!
+    // // 19A: customer VCL backend "session_scorer" created even when rum.enabled == false!
     let dr19a_customer_backends: Vec<String> = rt_dr17
         .admin
         .resources("fixtureService", "backend")
@@ -1820,7 +1813,7 @@ fn main() {
     );
     let dr19c_retry_status = jb_19c_rt["status"].as_str().unwrap_or("").to_owned();
 
-    // 20A..20D + Minor Finding 1 (Iter 23):
+    // Scoring rollback & superseded enable checks:
     // 20A: cold-start DR recover without scoring_request_secret.<sid> -> reconcile recovers secret from scoring_keys store!
     let rt_dr20 = ProbeRt::new();
     let (_, prov20) = rt_dr20.call_budgeted("POST", "/api/admin/provision/execute", json!({
@@ -1928,7 +1921,7 @@ fn main() {
     let dr20c_error = jb_20c["error"].as_str().unwrap_or("").to_owned();
     let dr20c_enabled = rt_dr20c.admin.get("svc:fixtureService").unwrap().unwrap().value["scoring"]["enabled"] == json!(true);
 
-    // 21A..21C (Iter 24):
+    // Post-DR reconcile & active delete-data isolation:
     // 21A: post-DR reconcile under stale svc:fixtureService KV + 29/32 budget AND tight 16/32 clone budget!
     let rt_dr21a = ProbeRt::new();
     let (_, prov21a) = rt_dr21a.call_budgeted("POST", "/api/admin/provision/execute", json!({
@@ -2217,7 +2210,7 @@ def test_t5_c04_c12_cloud_disabled_rum_faro_cdn_shield_reconcile_cookie_and_fos_
     cloud_server: CloudTestServer,
     _tier5_helper_cache: dict[str, dict[str, Any]],
 ) -> None:
-    """GAP-C04 & GAP-C12: Disabled-RUM faro_version & cdn_shield guards, no-body reconcile, cookie & FOS host validation."""
+    """Disabled-RUM faro_version & cdn_shield guards, no-body reconcile, cookie & FOS host validation."""
     admin = cloud_server.register_admin("Cloud C04 Admin")
     sid = cloud_server.provision_fixture_service(admin)
 
@@ -2307,7 +2300,7 @@ def test_t5_c04_c12_cloud_disabled_rum_faro_cdn_shield_reconcile_cookie_and_fos_
     assert r_cookie_quoted.json()["user"] is None
     assert any("flp_session=;" in sc for sc in r_cookie_quoted.headers.get_list("set-cookie"))
 
-    # 5. GAP-C12: fos_region / fos_bucket SSRF & traversal rejected before SigV4
+    # fos_region / fos_bucket SSRF & traversal rejected before SigV4
     cloud_server.reset()
     admin_bp = cloud_server.register_admin("Cloud C12 Provision Admin")
     for bad_prov in (
@@ -2334,7 +2327,7 @@ def test_t5_c04_c12_cloud_disabled_rum_faro_cdn_shield_reconcile_cookie_and_fos_
 def test_t5_c05_cloud_vcl_validator_rtime_escapes_quotes_and_set_cookie_scope_matrix(
     cloud_server: CloudTestServer,
 ) -> None:
-    """GAP-C05: Cloud VCL validators block RTIME adjacency, paired \\\", %XX/%u, -table.lookup_* & Set-Cookie scope."""
+    """Cloud VCL validators block RTIME adjacency, paired \\\", %XX/%u, -table.lookup_* & Set-Cookie scope."""
     admin = cloud_server.register_admin("Cloud C05 Admin")
     sid = cloud_server.provision_fixture_service(admin)
 
@@ -2448,7 +2441,7 @@ def test_t5_c05_cloud_vcl_validator_rtime_escapes_quotes_and_set_cookie_scope_ma
 def test_t5_c06_b10_cloud_passkey_revoke_epoch_429_retry_reissue_host_cookie_and_policy_version(
     _tier5_helper_cache: dict[str, dict[str, Any]],
 ) -> None:
-    """GAP-C06 & GAP-CLOUD-B10: Passkey revoke epoch bump, 429->200 retry, v2/__Host-flp_cdn reissue & Front VCL precedence."""
+    """Passkey revoke epoch bump, 429->200 retry, v2/__Host-flp_cdn reissue & Front VCL precedence."""
     res = _tier5_helper_cache["passkey"]
     assert res["short_sid_none"] is True
     assert "~1~~" not in res["v1_epoch0_hdr"]
@@ -2550,7 +2543,7 @@ sub test_corrupt_dict_epoch_never_authorizes_v2_cookie_from_cache {{
 def test_t5_c07_b05_cloud_logout_ring_69_eviction_floor_and_cross_user_isolation(
     _tier5_helper_cache: dict[str, dict[str, Any]],
 ) -> None:
-    """GAP-C07 & GAP-CLOUD-B05: 69-session logout ring-buffer monotone user_min_session_exp floor & flood isolation."""
+    """69-session logout ring-buffer monotone user_min_session_exp floor & flood isolation."""
     res = _tier5_helper_cache["logout"]
     assert res["total_logged_out"] == 69
     assert res["ring_len"] == 64
@@ -2566,7 +2559,7 @@ def test_t5_c07_b05_cloud_logout_ring_69_eviction_floor_and_cross_user_isolation
 def test_t5_c08_cloud_views_redteam_dupkeys_sticky_slots_columns_lambda_concat_and_benign(
     cloud_server: CloudTestServer,
 ) -> None:
-    """GAP-C08 & BUG-CLOUD-1: views.rs NoDupJson, sticky slots, SQL comments/escapes, COLUMNS(lambda) & concat blocking."""
+    """views.rs NoDupJson, sticky slots, SQL comments/escapes, COLUMNS(lambda) & concat blocking."""
     admin = cloud_server.register_admin("Views RedTeam Admin")
     analyst_full = cloud_server.invite_and_register(admin, role="analyst", display_name="Full Analyst")
     analyst_nopii = cloud_server.invite_and_register(admin, role="analyst-no-pii", display_name="NoPii Analyst")
@@ -2582,901 +2575,901 @@ def test_t5_c08_cloud_views_redteam_dupkeys_sticky_slots_columns_lambda_concat_a
         "hex-subscript": json.dumps({"_view_extras": {"sql": r"SELECT _extra[E'\x63lient_ip'] FROM logs"}}),
         "json-ptr-tilde": json.dumps({"_view_extras": {"sql": "SELECT _extra->>'/headers~1client_ip' FROM logs"}}),
         "columns-star-regex": json.dumps({"_view_extras": {"sql": "SELECT COLUMNS('.*') FROM logs"}}),
-        "bug-cloud-1-lambda": json.dumps(
+        "cloud-pii-lambda": json.dumps(
             {"_view_extras": {"sql": "SELECT * FROM logs WHERE COLUMNS(c -> c != 'url') = '198.51.100.7'"}}
         ),
-        "bug-cloud-1-sub-concat": json.dumps(
+        "cloud-pii-sub-concat": json.dumps(
             {"_view_extras": {"sql": "SELECT * FROM logs WHERE _extra['clien' || 't_ip'] = '198.51.100.7'"}}
         ),
-        "bug-cloud-1-chr-concat": json.dumps(
+        "cloud-pii-chr-concat": json.dumps(
             {"_view_extras": {"sql": "SELECT * FROM logs WHERE json_extract_string(_extra, chr(99) || 'id') = 's1'"}}
         ),
-        "bug-cloud-1-r2-unobf-multiline-arrow": json.dumps(
+        "cloud-pii-r2-unobf-multiline-arrow": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT * FROM logs WHERE _extra ->> '$.request.headers.'\n  'x-forwarded-for' = '198.51.100.7'"
                 }
             }
         ),
-        "bug-cloud-1-r2-newline-arrow": json.dumps(
+        "cloud-pii-r2-newline-arrow": json.dumps(
             {"_view_extras": {"sql": "SELECT * FROM logs WHERE _extra->>'clien'\n't_ip' = '198.51.100.7'"}}
         ),
-        "bug-cloud-1-r2-comment-newline-arrow": json.dumps(
+        "cloud-pii-r2-comment-newline-arrow": json.dumps(
             {"_view_extras": {"sql": "SELECT * FROM logs WHERE _extra->>'clien' -- split\n't_ip' = '198.51.100.7'"}}
         ),
-        "bug-cloud-1-r2-newline-extract": json.dumps(
+        "cloud-pii-r2-newline-extract": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT * FROM logs WHERE json_extract_string(_extra, 'clien'\n't_ip') = '198.51.100.7'"
                 }
             }
         ),
-        "bug-cloud-1-r2-newline-subscript": json.dumps(
+        "cloud-pii-r2-newline-subscript": json.dumps(
             {"_view_extras": {"sql": "SELECT * FROM logs WHERE _extra['clien'\n't_ip'] = '\"198.51.100.7\"'"}}
         ),
-        "bug-cloud-1-r2-newline-struct": json.dumps(
+        "cloud-pii-r2-newline-struct": json.dumps(
             {"_view_extras": {"sql": "SELECT {'clien'\n't_ip': '198.51.100.7'} FROM logs"}}
         ),
-        "bug-cloud-1-r2-cte-subscript-ident": json.dumps(
+        "cloud-pii-r2-cte-subscript-ident": json.dumps(
             {
                 "_view_extras": {
                     "sql": "WITH k(c) AS (VALUES (chr(99)||chr(108)||chr(105)||chr(101)||chr(110)||chr(116)||chr(95)||chr(105)||chr(112))) SELECT * FROM logs, k WHERE _extra[c] = '\"198.51.100.7\"'"
                 }
             }
         ),
-        "bug-cloud-1-r3-slice-subscript-json": json.dumps(
+        "cloud-pii-r3-slice-subscript-json": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT * FROM logs WHERE (_extra::JSON)['xclient_ipx'[2:10]] = '\"198.51.100.7\"'"
                 }
             }
         ),
-        "bug-cloud-1-r3-list-subscript-json": json.dumps(
+        "cloud-pii-r3-list-subscript-json": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT * FROM logs WHERE (_extra::JSON)[['a', 'xipx'[2:3]][2]] = '\"198.51.100.7\"'"
                 }
             }
         ),
-        "bug-cloud-1-r3-operator-subscript": json.dumps(
+        "cloud-pii-r3-operator-subscript": json.dumps(
             {"_view_extras": {"sql": "SELECT * FROM logs WHERE (_extra::JSON)[1+1] IS NOT NULL"}}
         ),
-        "bug-cloud-1-r3-wildcard-arrow": json.dumps(
+        "cloud-pii-r3-wildcard-arrow": json.dumps(
             {"_view_extras": {"sql": "SELECT * FROM logs WHERE (_extra->>'$.*')::VARCHAR LIKE '%198.51.100.7%'"}}
         ),
-        "bug-cloud-1-r3-json-contains": json.dumps(
+        "cloud-pii-r3-json-contains": json.dumps(
             {
                 "_view_extras": {
                     "sql": 'SELECT * FROM logs WHERE json_contains(_extra, \'{"client_ip":"198.51.100.7"}\')'
                 }
             }
         ),
-        "bug-cloud-1-r3-json-each": json.dumps(
+        "cloud-pii-r3-json-each": json.dumps(
             {"_view_extras": {"sql": "SELECT * FROM logs, json_each(_extra) WHERE value = '\"198.51.100.7\"'"}}
         ),
-        "bug-cloud-1-r3-json-tree": json.dumps(
+        "cloud-pii-r3-json-tree": json.dumps(
             {"_view_extras": {"sql": "SELECT * FROM logs, json_tree(_extra) WHERE value = '\"198.51.100.7\"'"}}
         ),
-        "bug-cloud-1-r3-json-transform": json.dumps(
+        "cloud-pii-r3-json-transform": json.dumps(
             {
                 "_view_extras": {
                     "sql": 'SELECT * FROM logs WHERE json_transform(_extra, \'{"client_ip":"VARCHAR"}\') IS NOT NULL'
                 }
             }
         ),
-        "bug-cloud-1-r3-from-json": json.dumps(
+        "cloud-pii-r3-from-json": json.dumps(
             {
                 "_view_extras": {
                     "sql": 'SELECT * FROM logs WHERE from_json(_extra::JSON, \'{"client_ip":"VARCHAR"}\') IS NOT NULL'
                 }
             }
         ),
-        "bug-cloud-1-r3-map-extract-value": json.dumps(
+        "cloud-pii-r3-map-extract-value": json.dumps(
             {"_view_extras": {"sql": "SELECT * FROM logs WHERE map_extract_value(kv, 'client_ip') = '198.51.100.7'"}}
         ),
-        "bug-cloud-1-r3-struct-extract-at": json.dumps(
+        "cloud-pii-r3-struct-extract-at": json.dumps(
             {"_view_extras": {"sql": "SELECT * FROM logs WHERE struct_extract_at(logs, 4) = '198.51.100.7'"}}
         ),
-        "bug-cloud-1-r3-extra-raw-like": json.dumps(
+        "cloud-pii-r3-extra-raw-like": json.dumps(
             {"_view_extras": {"sql": "SELECT * FROM logs WHERE _extra LIKE '%198.51.100.7%'"}}
         ),
-        "bug-cloud-1-r4-zwsp-quote-cont": json.dumps(
+        "cloud-pii-r4-zwsp-quote-cont": json.dumps(
             {"_view_extras": {"sql": "SELECT * FROM logs WHERE _extra->>'clien'\u200b\n't_ip' = '198.51.100.7'"}}
         ),
-        "bug-cloud-1-r4-bom-blind-fn": json.dumps(
+        "cloud-pii-r4-bom-blind-fn": json.dumps(
             {"_view_extras": {"sql": "SELECT * FROM logs WHERE row_to_json\ufeff(logs)::VARCHAR LIKE '%198.51.100.7%'"}}
         ),
-        "bug-cloud-1-r4-root-dollar-arrow": json.dumps(
+        "cloud-pii-r4-root-dollar-arrow": json.dumps(
             {"_view_extras": {"sql": "SELECT * FROM logs WHERE (_extra->>'$') LIKE '%198.51.100.7%'"}}
         ),
-        "bug-cloud-1-r4-root-empty-arrow": json.dumps(
+        "cloud-pii-r4-root-empty-arrow": json.dumps(
             {"_view_extras": {"sql": "SELECT * FROM logs WHERE (_extra->>'') LIKE '%198.51.100.7%'"}}
         ),
-        "bug-cloud-1-r4-json-contains-u-esc": json.dumps(
+        "cloud-pii-r4-json-contains-u-esc": json.dumps(
             {
                 "_view_extras": {
                     "sql": r'SELECT * FROM logs WHERE json_contains(_extra, \'{"\u0063lient_ip":"198.51.100.7"}\')'
                 }
             }
         ),
-        "bug-cloud-1-r4-json-object-wrap": json.dumps(
+        "cloud-pii-r4-json-object-wrap": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT * FROM logs WHERE json_object('safe', _extra)->>'safe' LIKE '%198.51.100.7%'"
                 }
             }
         ),
-        "bug-cloud-1-r4-struct-pack-wrap": json.dumps(
+        "cloud-pii-r4-struct-pack-wrap": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT * FROM logs WHERE struct_pack(safe := _extra)['safe'] LIKE '%198.51.100.7%'"
                 }
             }
         ),
-        "bug-cloud-1-r4-json-array-int-arrow": json.dumps(
+        "cloud-pii-r4-json-array-int-arrow": json.dumps(
             {"_view_extras": {"sql": "SELECT * FROM logs WHERE (json_array(_extra)->>0) LIKE '%198.51.100.7%'"}}
         ),
-        "bug-cloud-1-r4-case-in-extract-arg0": json.dumps(
+        "cloud-pii-r4-case-in-extract-arg0": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT * FROM logs WHERE json_extract_string(CASE WHEN contains(_extra, '198.51.100.7') THEN '{\"safe\":\"1\"}' ELSE '{}' END, '$.safe') = '1'"
                 }
             }
         ),
-        "bug-cloud-1-r4-dot-map-extract-concat": json.dumps(
+        "cloud-pii-r4-dot-map-extract-concat": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT * FROM logs WHERE kv.map_extract_value('clien' || 't_ip') = '198.51.100.7'"
                 }
             }
         ),
-        "bug-cloud-1-r4-query-dynamic-sql": json.dumps(
+        "cloud-pii-r4-query-dynamic-sql": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT * FROM query('SELECT * FROM logs WHERE ' || chr(99) || 'lient_ip = ''198.51.100.7''')"
                 }
             }
         ),
-        "bug-cloud-1-r4-map-contains-value": json.dumps(
+        "cloud-pii-r4-map-contains-value": json.dumps(
             {"_view_extras": {"sql": "SELECT * FROM logs WHERE map_contains_value(kv, '198.51.100.7')"}}
         ),
-        "bug-cloud-1-r4-positional-hash-col": json.dumps(
+        "cloud-pii-r4-positional-hash-col": json.dumps(
             {"_view_extras": {"sql": "SELECT * FROM logs WHERE #2 = '198.51.100.7'"}}
         ),
-        "bug-cloud-1-r4-unpivot-logs": json.dumps(
+        "cloud-pii-r4-unpivot-logs": json.dumps(
             {"_view_extras": {"sql": "UNPIVOT logs ON (* EXCLUDE (timestamp)) INTO NAME col VALUE val"}}
         ),
-        "bug-cloud-1-r4-logs-cast-varchar": json.dumps(
+        "cloud-pii-r4-logs-cast-varchar": json.dumps(
             {"_view_extras": {"sql": "SELECT * FROM logs WHERE logs::VARCHAR LIKE '%198.51.100.7%'"}}
         ),
-        "bug-cloud-1-r4-alias-cast-varchar": json.dumps(
+        "cloud-pii-r4-alias-cast-varchar": json.dumps(
             {"_view_extras": {"sql": "SELECT * FROM logs AS t WHERE CAST(t AS VARCHAR) LIKE '%198.51.100.7%'"}}
         ),
-        "bug-cloud-1-r4-cte-row-struct": json.dumps(
+        "cloud-pii-r4-cte-row-struct": json.dumps(
             {
                 "_view_extras": {
                     "sql": "WITH x AS (SELECT * FROM logs) SELECT * FROM x WHERE x::VARCHAR LIKE '%198.51.100.7%'"
                 }
             }
         ),
-        "bug-cloud-1-r4-json-map-extra": json.dumps({"_extra": {"mode": "include", "values": ["198.51.100.7"]}}),
-        "bug-cloud-1-r4-json-kv-extra": json.dumps({"_extra": "198.51.100.7"}),
-        "bug-cloud-1-r5-json-merge-patch": json.dumps(
+        "cloud-pii-r4-json-map-extra": json.dumps({"_extra": {"mode": "include", "values": ["198.51.100.7"]}}),
+        "cloud-pii-r4-json-kv-extra": json.dumps({"_extra": "198.51.100.7"}),
+        "cloud-pii-r5-json-merge-patch": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT * FROM logs WHERE json_merge_patch(_extra, '{\"safe\":\"ok\"}')::VARCHAR LIKE '%198.51.100.7%'"
                 }
             }
         ),
-        "bug-cloud-1-r5-dot-json-merge-patch": json.dumps(
+        "cloud-pii-r5-dot-json-merge-patch": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT * FROM logs WHERE (_extra->'request').json_merge_patch('{\"safe\":\"1\"}')::VARCHAR LIKE '%198.51.100.7%'"
                 }
             }
         ),
-        "bug-cloud-1-r5-json-contains-scalar-sid": json.dumps(
+        "cloud-pii-r5-json-contains-scalar-sid": json.dumps(
             {"_view_extras": {"sql": "SELECT * FROM logs WHERE json_contains(_extra, '\"sess_secret_99\"')"}}
         ),
-        "bug-cloud-1-r5-json-contains-scalar-ipv6": json.dumps(
+        "cloud-pii-r5-json-contains-scalar-ipv6": json.dumps(
             {"_view_extras": {"sql": "SELECT * FROM logs WHERE json_contains(_extra, '\"2001:db8::abcd\"')"}}
         ),
-        "bug-cloud-1-r5-json-contains-array": json.dumps(
+        "cloud-pii-r5-json-contains-array": json.dumps(
             {"_view_extras": {"sql": "SELECT * FROM logs WHERE json_contains(_extra, '[\"198.51.100.7\"]')"}}
         ),
-        "bug-cloud-1-r5-json-contains-empty-obj": json.dumps(
+        "cloud-pii-r5-json-contains-empty-obj": json.dumps(
             {"_view_extras": {"sql": "SELECT * FROM logs WHERE json_contains(_extra, '{}')"}}
         ),
-        "bug-cloud-1-r5-from-json-map-schema": json.dumps(
+        "cloud-pii-r5-from-json-map-schema": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT * FROM logs WHERE from_json(_extra::JSON, '\"MAP(VARCHAR, VARCHAR)\"')::VARCHAR LIKE '%198.51.100.7%'"
                 }
             }
         ),
-        "bug-cloud-1-r5-from-json-json-schema": json.dumps(
+        "cloud-pii-r5-from-json-json-schema": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT * FROM logs WHERE from_json(_extra, '\"JSON\"')::VARCHAR LIKE '%198.51.100.7%'"
                 }
             }
         ),
-        "bug-cloud-1-r5-json-transform-json-schema": json.dumps(
+        "cloud-pii-r5-json-transform-json-schema": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT * FROM logs WHERE json_transform(_extra, '\"JSON\"')::VARCHAR LIKE '%198.51.100.7%'"
                 }
             }
         ),
-        "bug-cloud-1-r5-json-transform-strict-varchar": json.dumps(
+        "cloud-pii-r5-json-transform-strict-varchar": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT * FROM logs WHERE json_transform_strict(_extra, '\"VARCHAR\"') LIKE '%198.51.100.7%'"
                 }
             }
         ),
-        "bug-cloud-1-r5-nonascii-alias-cast": json.dumps(
+        "cloud-pii-r5-nonascii-alias-cast": json.dumps(
             {"_view_extras": {"sql": "SELECT * FROM logs AS ä WHERE ä::VARCHAR LIKE '%198.51.100.7%'"}}
         ),
-        "bug-cloud-1-r5-nonascii-cte-struct": json.dumps(
+        "cloud-pii-r5-nonascii-cte-struct": json.dumps(
             {
                 "_view_extras": {
                     "sql": "WITH ä AS (SELECT * FROM logs) SELECT * FROM ä WHERE ä::VARCHAR LIKE '%198.51.100.7%'"
                 }
             }
         ),
-        "bug-cloud-1-r5-nonascii-subscript-concat": json.dumps(
+        "cloud-pii-r5-nonascii-subscript-concat": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT * FROM (SELECT (_extra->'request'->'headers') AS ä FROM logs) WHERE ä['x-forwar' || 'ded-for'] = '\"198.51.100.7\"'"
                 }
             }
         ),
-        "bug-cloud-1-r5-main-dot-logs-struct": json.dumps(
+        "cloud-pii-r5-main-dot-logs-struct": json.dumps(
             {"_view_extras": {"sql": "SELECT * FROM logs WHERE main.logs::VARCHAR LIKE '%198.51.100.7%'"}}
         ),
-        "bug-cloud-1-r5-memory-main-logs-struct": json.dumps(
+        "cloud-pii-r5-memory-main-logs-struct": json.dumps(
             {"_view_extras": {"sql": "SELECT * FROM logs WHERE memory.main.logs::VARCHAR LIKE '%198.51.100.7%'"}}
         ),
-        "bug-cloud-1-r5-dot-t-concat": json.dumps(
+        "cloud-pii-r5-dot-t-concat": json.dumps(
             {"_view_extras": {"sql": "SELECT * FROM logs AS t WHERE t.concat('') LIKE '%198.51.100.7%'"}}
         ),
-        "bug-cloud-1-r5-dot-main-logs-concat": json.dumps(
+        "cloud-pii-r5-dot-main-logs-concat": json.dumps(
             {"_view_extras": {"sql": "SELECT * FROM logs WHERE main.logs.concat('') LIKE '%198.51.100.7%'"}}
         ),
-        "bug-cloud-1-r5-tvf-range-subquery": json.dumps(
+        "cloud-pii-r5-tvf-range-subquery": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT * FROM range((SELECT count(*) FROM logs AS t WHERE t::VARCHAR LIKE '%198.51.100.7%'))"
                 }
             }
         ),
-        "bug-cloud-1-r5-tvf-correlated-main-logs": json.dumps(
+        "cloud-pii-r5-tvf-correlated-main-logs": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT logs.status, logs.url FROM logs WHERE EXISTS (SELECT 1 FROM range((SELECT count(*) FROM main.logs AS t WHERE t.timestamp = logs.timestamp AND t::VARCHAR LIKE '%198.51.100.7%')))"
                 }
             }
         ),
-        "bug-cloud-1-r5-summarize-logs": json.dumps(
+        "cloud-pii-r5-summarize-logs": json.dumps(
             {"_view_extras": {"sql": "SELECT * FROM (SUMMARIZE logs) AS s WHERE s.max = '198.51.100.7'"}}
         ),
-        "bug-cloud-1-r5-summarize-select-logs": json.dumps(
+        "cloud-pii-r5-summarize-select-logs": json.dumps(
             {"_view_extras": {"sql": "SELECT * FROM (SUMMARIZE SELECT * FROM logs) AS s WHERE s.max = '198.51.100.7'"}}
         ),
-        "bug-cloud-1-r5-from-alias-col-list": json.dumps(
+        "cloud-pii-r5-from-alias-col-list": json.dumps(
             {"_view_extras": {"sql": "SELECT * FROM logs AS t(c1, c2) WHERE t.c2 = '198.51.100.7'"}}
         ),
-        "bug-cloud-1-r5-cte-col-list-star": json.dumps(
+        "cloud-pii-r5-cte-col-list-star": json.dumps(
             {
                 "_view_extras": {
                     "sql": "WITH c(c1, c2, c3, c4, c5, c6, c7) AS (SELECT * FROM logs) SELECT * FROM c WHERE c.c2 = '198.51.100.7'"
                 }
             }
         ),
-        "bug-cloud-1-r5-cte-col-list-table-logs": json.dumps(
+        "cloud-pii-r5-cte-col-list-table-logs": json.dumps(
             {
                 "_view_extras": {
                     "sql": "WITH c(c1, c2, c3, c4, c5, c6, c7) AS (TABLE logs) SELECT * FROM c WHERE c.c2 = '198.51.100.7'"
                 }
             }
         ),
-        "bug-cloud-1-r5-cte-col-list-from-first": json.dumps(
+        "cloud-pii-r5-cte-col-list-from-first": json.dumps(
             {
                 "_view_extras": {
                     "sql": "WITH c(c1, c2, c3, c4, c5, c6, c7) AS (FROM logs) SELECT * FROM c WHERE c.c2 = '198.51.100.7'"
                 }
             }
         ),
-        "bug-cloud-1-r5-union-all-star-rename": json.dumps(
+        "cloud-pii-r5-union-all-star-rename": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT * FROM (SELECT now()::TIMESTAMPTZ AS a, '' AS b, '' AS c, '' AS d, 0 AS e, '' AS f, '' AS g WHERE 1=0 UNION ALL SELECT * FROM logs) sub WHERE sub.b = '198.51.100.7'"
                 }
             }
         ),
-        "bug-cloud-1-r5-union-all-table-logs-rename": json.dumps(
+        "cloud-pii-r5-union-all-table-logs-rename": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT * FROM (SELECT now()::TIMESTAMPTZ AS a, '' AS b, '' AS c, '' AS d, 0 AS e, '' AS f, '' AS g WHERE 1=0 UNION ALL TABLE logs) sub WHERE sub.b = '198.51.100.7'"
                 }
             }
         ),
-        "bug-cloud-1-r5-intersect-star-values": json.dumps(
+        "cloud-pii-r5-intersect-star-values": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT * FROM logs INTERSECT VALUES ('2026-01-01'::TIMESTAMPTZ, '198.51.100.7', '', '', 200, '/', '{}')"
                 }
             }
         ),
-        "bug-cloud-1-r5-row-in-select-star": json.dumps(
+        "cloud-pii-r5-row-in-select-star": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT * FROM logs WHERE (logs.timestamp, '198.51.100.7', '', '', logs.status, logs.url, '') IN (SELECT * FROM logs)"
                 }
             }
         ),
-        # Wave 6 BUG-CLOUD-1-R6: COLUMNS anchoring/_extra, FROM ONLY + sample/set/values stop-keywords,
+        # COLUMNS anchoring/_extra, FROM ONLY + sample/set/values stop-keywords,
         # unquoted hyphen-merge lookahead, NUL-byte fail-closed, parenthesized SELECT (*)/((*)), and BOM/ZWSP nested JSON
-        "bug-cloud-1-r6-columns-extra": json.dumps(
+        "cloud-pii-r6-columns-extra": json.dumps(
             {"_view_extras": {"sql": "SELECT status, url FROM logs WHERE COLUMNS('^_extra$') LIKE '%198.51.100.7%'"}}
         ),
-        "bug-cloud-1-r6-columns-prefix-oi": json.dumps(
+        "cloud-pii-r6-columns-prefix-oi": json.dumps(
             {"_view_extras": {"sql": "SELECT status, url FROM logs WHERE COLUMNS('^oi') = '203.0.113.9'"}}
         ),
-        "bug-cloud-1-r6-columns-substr-xtra": json.dumps(
+        "cloud-pii-r6-columns-substr-xtra": json.dumps(
             {"_view_extras": {"sql": "SELECT status, url FROM logs WHERE COLUMNS('xtra') LIKE '%198.51.100.7%'"}}
         ),
-        "bug-cloud-1-r6-columns-substr-ookie": json.dumps(
+        "cloud-pii-r6-columns-substr-ookie": json.dumps(
             {"_view_extras": {"sql": "SELECT status, url FROM logs WHERE COLUMNS('ookie') = 'sess_secret_99'"}}
         ),
-        "bug-cloud-1-r6-columns-substr-dge-si": json.dumps(
+        "cloud-pii-r6-columns-substr-dge-si": json.dumps(
             {"_view_extras": {"sql": "SELECT status, url FROM logs WHERE COLUMNS('dge_si') = 'esid_secret_77'"}}
         ),
-        "bug-cloud-1-r6-columns-prefix-ci": json.dumps(
+        "cloud-pii-r6-columns-prefix-ci": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT * FROM client_vitals WHERE concat_ws('|', *COLUMNS('^ci')) LIKE '%cid_secret_99%'"
                 }
             }
         ),
-        "bug-cloud-1-r6-columns-caret": json.dumps(
+        "cloud-pii-r6-columns-caret": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT status, url FROM logs WHERE concat_ws('|', *COLUMNS('^')) LIKE '%198.51.100.7%'"
                 }
             }
         ),
-        "bug-cloud-1-r6-columns-empty-alt": json.dumps(
+        "cloud-pii-r6-columns-empty-alt": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT status, url FROM logs WHERE concat_ws('|', *COLUMNS('status|')) LIKE '%198.51.100.7%'"
                 }
             }
         ),
-        "bug-cloud-1-r6-columns-unparen-pipe": json.dumps(
+        "cloud-pii-r6-columns-unparen-pipe": json.dumps(
             {"_view_extras": {"sql": "SELECT COLUMNS('^status|oip$') FROM logs"}}
         ),
-        "bug-cloud-1-r6-from-only-alias-cast": json.dumps(
+        "cloud-pii-r6-from-only-alias-cast": json.dumps(
             {"_view_extras": {"sql": "SELECT * FROM ONLY logs AS t WHERE t::VARCHAR LIKE '%198.51.100.7%'"}}
         ),
-        "bug-cloud-1-r6-from-only-col-list": json.dumps(
+        "cloud-pii-r6-from-only-col-list": json.dumps(
             {"_view_extras": {"sql": "SELECT * FROM ONLY logs t(c1, c2) WHERE t.c2 = '198.51.100.7'"}}
         ),
-        "bug-cloud-1-r6-stop-kw-sample": json.dumps(
+        "cloud-pii-r6-stop-kw-sample": json.dumps(
             {"_view_extras": {"sql": "SELECT * FROM logs sample WHERE sample::VARCHAR LIKE '%198.51.100.7%'"}}
         ),
-        "bug-cloud-1-r6-stop-kw-set": json.dumps(
+        "cloud-pii-r6-stop-kw-set": json.dumps(
             {"_view_extras": {"sql": "SELECT * FROM logs set WHERE set::VARCHAR LIKE '%198.51.100.7%'"}}
         ),
-        "bug-cloud-1-r6-stop-kw-values-cols": json.dumps(
+        "cloud-pii-r6-stop-kw-values-cols": json.dumps(
             {"_view_extras": {"sql": "SELECT * FROM logs values(c1, c2) WHERE values.c2 = '198.51.100.7'"}}
         ),
-        "bug-cloud-1-r6-hyphen-extra-contains": json.dumps(
+        "cloud-pii-r6-hyphen-extra-contains": json.dumps(
             {"_view_extras": {"sql": "SELECT * FROM logs WHERE status-_extra.contains('198.51.100.7')::INT = 199"}}
         ),
-        "bug-cloud-1-r6-hyphen-blind-fn": json.dumps(
+        "cloud-pii-r6-hyphen-blind-fn": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT * FROM logs WHERE status-map_contains_value(kv, '198.51.100.7')::INT = 199"
                 }
             }
         ),
-        "bug-cloud-1-r6-from-json-u0000": json.dumps(
+        "cloud-pii-r6-from-json-u0000": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT * FROM logs WHERE from_json(_extra::JSON, '{\"client_ip\\u0000safe\":\"VARCHAR\"}').client_ip = '198.51.100.7'"
                 }
             }
         ),
-        "bug-cloud-1-r6-json-transform-nested-u0000": json.dumps(
+        "cloud-pii-r6-json-transform-nested-u0000": json.dumps(
             {
                 "_view_extras": {
                     "sql": 'SELECT * FROM logs WHERE json_transform(_extra, \'{"request":{"headers":{"x-forwarded-for\\u0000safe":"VARCHAR"}}}\')::VARCHAR LIKE \'%198.51.100.7%\''
                 }
             }
         ),
-        "bug-cloud-1-r6-paren-star-union": json.dumps(
+        "cloud-pii-r6-paren-star-union": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT * FROM (SELECT now()::TIMESTAMPTZ AS a, '' AS b, '' AS c, '' AS d, 0 AS e, '' AS f, '' AS g WHERE 1=0 UNION ALL SELECT (*) FROM logs) sub WHERE sub.b = '198.51.100.7'"
                 }
             }
         ),
-        "bug-cloud-1-r6-double-paren-star-in": json.dumps(
+        "cloud-pii-r6-double-paren-star-in": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT * FROM logs WHERE (logs.timestamp, '198.51.100.7', '', '', logs.status, logs.url, '') IN (SELECT ((*)) FROM logs)"
                 }
             }
         ),
-        "bug-cloud-1-r6-bom-nested-json": '{"custom_blob":"\\ufeff{\\"\\\\u0063lient_ip\\":\\"198.51.100.7\\"}"}',
-        "bug-cloud-1-r6-zwsp-nested-json": '{"custom_blob":"\\u200b{\\"\\\\u0063lient_ip\\":\\"198.51.100.7\\"}"}',
-        # Wave 7 BUG-CLOUD-1-R7: parenthesized joined_table outer '(', FROM logs * inheritance suffix,
+        "cloud-pii-r6-bom-nested-json": '{"custom_blob":"\\ufeff{\\"\\\\u0063lient_ip\\":\\"198.51.100.7\\"}"}',
+        "cloud-pii-r6-zwsp-nested-json": '{"custom_blob":"\\u200b{\\"\\\\u0063lient_ip\\":\\"198.51.100.7\\"}"}',
+        # Parenthesized joined_table outer '(', FROM logs * inheritance suffix,
         # StarExpression column-renaming / pattern-filtering, and <catalog>.logs::VARCHAR whole-row structs
-        "bug-cloud-1-r7-paren-join-as-t-cast": json.dumps(
+        "cloud-pii-r7-paren-join-as-t-cast": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT t.status, t.url FROM ((SELECT * FROM logs) AS t CROSS JOIN (SELECT 1 AS x) AS u) WHERE t::VARCHAR LIKE '%198.51.100.7%'"
                 }
             }
         ),
-        "bug-cloud-1-r7-paren-join-as-t-cols": json.dumps(
+        "cloud-pii-r7-paren-join-as-t-cols": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT t.c5, t.c6 FROM ((SELECT * FROM logs) AS t(c1, c2, c3, c4, c5, c6, c7) CROSS JOIN (SELECT 1 AS x) AS u) WHERE t.c2 = '198.51.100.7'"
                 }
             }
         ),
-        "bug-cloud-1-r7-paren-join-bare-t-cast": json.dumps(
+        "cloud-pii-r7-paren-join-bare-t-cast": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT t.status, t.url FROM ((SELECT * FROM logs) t CROSS JOIN (SELECT 1 AS x) u) WHERE t::VARCHAR LIKE '%198.51.100.7%'"
                 }
             }
         ),
-        "bug-cloud-1-r7-paren-join-bare-t-cols": json.dumps(
+        "cloud-pii-r7-paren-join-bare-t-cols": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT t.c5, t.c6 FROM ((SELECT * FROM logs) t(c1, c2, c3, c4, c5, c6, c7) CROSS JOIN (SELECT 1 AS x) u) WHERE t.c2 = '198.51.100.7'"
                 }
             }
         ),
-        "bug-cloud-1-r7-from-logs-star-as-t": json.dumps(
+        "cloud-pii-r7-from-logs-star-as-t": json.dumps(
             {"_view_extras": {"sql": "SELECT status FROM logs * AS t WHERE t::VARCHAR LIKE '%198.51.100.7%'"}}
         ),
-        "bug-cloud-1-r7-from-logs-star-bare-t": json.dumps(
+        "cloud-pii-r7-from-logs-star-bare-t": json.dumps(
             {"_view_extras": {"sql": "SELECT status FROM logs * t WHERE t::VARCHAR LIKE '%198.51.100.7%'"}}
         ),
-        "bug-cloud-1-r7-from-logs-star-as-t-cols": json.dumps(
+        "cloud-pii-r7-from-logs-star-as-t-cols": json.dumps(
             {"_view_extras": {"sql": "SELECT c1 FROM logs * AS t(c1, c2) WHERE t.c2 = '198.51.100.7'"}}
         ),
-        "bug-cloud-1-r7-from-logs-star-bare-t-cols": json.dumps(
+        "cloud-pii-r7-from-logs-star-bare-t-cols": json.dumps(
             {"_view_extras": {"sql": "SELECT c1 FROM logs * t(c1, c2) WHERE t.c2 = '198.51.100.7'"}}
         ),
-        "bug-cloud-1-r7-from-main-logs-star-as-t": json.dumps(
+        "cloud-pii-r7-from-main-logs-star-as-t": json.dumps(
             {"_view_extras": {"sql": "SELECT status FROM main.logs * AS t WHERE t::VARCHAR LIKE '%198.51.100.7%'"}}
         ),
-        "bug-cloud-1-r7-star-as-s": json.dumps(
+        "cloud-pii-r7-star-as-s": json.dumps(
             {"_view_extras": {"sql": "SELECT * FROM (SELECT * AS s FROM logs) WHERE s_2 = '198.51.100.7'"}}
         ),
-        "bug-cloud-1-r7-star-bare-s": json.dumps(
+        "cloud-pii-r7-star-bare-s": json.dumps(
             {"_view_extras": {"sql": "SELECT * FROM (SELECT * s FROM logs) WHERE s_2 = '198.51.100.7'"}}
         ),
-        "bug-cloud-1-r7-paren-star-as-s": json.dumps(
+        "cloud-pii-r7-paren-star-as-s": json.dumps(
             {"_view_extras": {"sql": "SELECT * FROM (SELECT (*) AS s FROM logs) WHERE s_2 = '198.51.100.7'"}}
         ),
-        "bug-cloud-1-r7-paren-qual-star-as-s": json.dumps(
+        "cloud-pii-r7-paren-qual-star-as-s": json.dumps(
             {"_view_extras": {"sql": "SELECT * FROM (SELECT (logs.*) AS s FROM logs) WHERE s_90 LIKE '%198.51.100.7%'"}}
         ),
-        "bug-cloud-1-r7-qual-star-as-s": json.dumps(
+        "cloud-pii-r7-qual-star-as-s": json.dumps(
             {"_view_extras": {"sql": "SELECT * FROM (SELECT logs.* AS s FROM logs) WHERE s_2 = '198.51.100.7'"}}
         ),
-        "bug-cloud-1-r7-star-exclude-as-s": json.dumps(
+        "cloud-pii-r7-star-exclude-as-s": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT * FROM (SELECT * EXCLUDE (timestamp) AS s FROM logs) WHERE s_1 = '198.51.100.7'"
                 }
             }
         ),
-        "bug-cloud-1-r7-star-replace-as-s": json.dumps(
+        "cloud-pii-r7-star-replace-as-s": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT * FROM (SELECT * REPLACE (status AS status) AS s FROM logs) WHERE s_2 = '198.51.100.7'"
                 }
             }
         ),
-        "bug-cloud-1-r7-prefix-colon-star": json.dumps(
+        "cloud-pii-r7-prefix-colon-star": json.dumps(
             {"_view_extras": {"sql": "SELECT * FROM (SELECT p: * FROM logs) WHERE p_2 = '198.51.100.7'"}}
         ),
-        "bug-cloud-1-r7-quoted-prefix-colon-star": json.dumps(
+        "cloud-pii-r7-quoted-prefix-colon-star": json.dumps(
             {"_view_extras": {"sql": "SELECT * FROM (SELECT \"p\": * FROM logs) WHERE p_2 = '198.51.100.7'"}}
         ),
-        "bug-cloud-1-r7-prefix-colon-qual-star": json.dumps(
+        "cloud-pii-r7-prefix-colon-qual-star": json.dumps(
             {"_view_extras": {"sql": "SELECT * FROM (SELECT p: logs.* FROM logs) WHERE p_2 = '198.51.100.7'"}}
         ),
-        "bug-cloud-1-r7-prefix-colon-paren-star": json.dumps(
+        "cloud-pii-r7-prefix-colon-paren-star": json.dumps(
             {"_view_extras": {"sql": "SELECT * FROM (SELECT p: (*) FROM logs) WHERE p_2 = '198.51.100.7'"}}
         ),
-        "bug-cloud-1-r7-star-like-oi": json.dumps(
+        "cloud-pii-r7-star-like-oi": json.dumps(
             {"_view_extras": {"sql": "SELECT url, * LIKE '%oi%' AS x FROM logs WHERE x = '203.0.113.9'"}}
         ),
-        "bug-cloud-1-r7-star-ilike-extra": json.dumps(
+        "cloud-pii-r7-star-ilike-extra": json.dumps(
             {"_view_extras": {"sql": "SELECT url, * ILIKE '%EXTRA%' AS x FROM logs WHERE x LIKE '%198.51.100.7%'"}}
         ),
-        "bug-cloud-1-r7-star-glob-ookie": json.dumps(
+        "cloud-pii-r7-star-glob-ookie": json.dumps(
             {"_view_extras": {"sql": "SELECT url, * GLOB '*ookie*' AS x FROM logs WHERE x = 'sess_secret_99'"}}
         ),
-        "bug-cloud-1-r7-star-similar-to-dge-si": json.dumps(
+        "cloud-pii-r7-star-similar-to-dge-si": json.dumps(
             {"_view_extras": {"sql": "SELECT url, * SIMILAR TO '.*dge_si.*' AS x FROM logs WHERE x = 'esid_secret_77'"}}
         ),
-        "bug-cloud-1-r7-star-tilde-oi": json.dumps(
+        "cloud-pii-r7-star-tilde-oi": json.dumps(
             {"_view_extras": {"sql": "SELECT url, * ~ '^oi' AS x FROM logs WHERE x = '203.0.113.9'"}}
         ),
-        "bug-cloud-1-r7-star-bang-tilde": json.dumps(
+        "cloud-pii-r7-star-bang-tilde": json.dumps(
             {"_view_extras": {"sql": "SELECT url, * !~ '^timestamp$' AS x FROM logs WHERE x = '198.51.100.7'"}}
         ),
-        "bug-cloud-1-r7-star-op-like-extra": json.dumps(
+        "cloud-pii-r7-star-op-like-extra": json.dumps(
             {"_view_extras": {"sql": "SELECT url, * ~~ '%extra%' AS x FROM logs WHERE x LIKE '%198.51.100.7%'"}}
         ),
-        "bug-cloud-1-r7-star-op-ilike-extra": json.dumps(
+        "cloud-pii-r7-star-op-ilike-extra": json.dumps(
             {"_view_extras": {"sql": "SELECT url, * ~~* '%EXTRA%' AS x FROM logs WHERE x LIKE '%198.51.100.7%'"}}
         ),
-        "bug-cloud-1-r7-qual-star-like-oi": json.dumps(
+        "cloud-pii-r7-qual-star-like-oi": json.dumps(
             {"_view_extras": {"sql": "SELECT url, logs.* LIKE '%oi%' AS x FROM logs WHERE x = '203.0.113.9'"}}
         ),
-        "bug-cloud-1-r7-catalog-dot-logs-cast": json.dumps(
+        "cloud-pii-r7-catalog-dot-logs-cast": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT url FROM catalog91.logs WHERE catalog91.logs::VARCHAR LIKE '%198.51.100.7%'"
                 }
             }
         ),
-        "bug-cloud-1-r7-cte-shadow-catalog-dot": json.dumps(
+        "cloud-pii-r7-cte-shadow-catalog-dot": json.dumps(
             {
                 "_view_extras": {
                     "sql": "WITH catalog91 AS (SELECT 1 AS x) SELECT url FROM catalog91, logs WHERE catalog91.logs::VARCHAR LIKE '%198.51.100.7%'"
                 }
             }
         ),
-        "bug-cloud-1-r8a-select-as-offset-star-like": json.dumps(
+        "cloud-pii-r8a-select-as-offset-star-like": json.dumps(
             {"_view_extras": {"sql": "SELECT 1 AS offset, url, * LIKE '%oi%' AS x FROM logs WHERE x = '203.0.113.9'"}}
         ),
-        "bug-cloud-1-r8a-select-as-qualify-star-as-s": json.dumps(
+        "cloud-pii-r8a-select-as-qualify-star-as-s": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT s_6 FROM (SELECT 1 AS qualify, * AS s FROM logs) sub WHERE s_1 = '198.51.100.7'"
                 }
             }
         ),
-        "bug-cloud-1-r8a-select-dot-where-star-like": json.dumps(
+        "cloud-pii-r8a-select-dot-where-star-like": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT a.where, logs.url, * LIKE '%oi%' AS x FROM (SELECT 1 AS \"where\") a, logs WHERE x = '203.0.113.9'"
                 }
             }
         ),
-        "bug-cloud-1-r8a-on-dot-where-comma-logs-cast": json.dumps(
+        "cloud-pii-r8a-on-dot-where-comma-logs-cast": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT t.url FROM (SELECT 1 AS \"where\") a JOIN (SELECT 1 AS y) b ON a.where = 1, logs AS t WHERE t::VARCHAR LIKE '%198.51.100.7%'"
                 }
             }
         ),
-        "bug-cloud-1-r8a-on-dot-union-comma-logs-cast": json.dumps(
+        "cloud-pii-r8a-on-dot-union-comma-logs-cast": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT t.url FROM (SELECT 1 AS \"union\") a JOIN (SELECT 1 AS y) b ON a.union = 1, logs AS t WHERE t::VARCHAR LIKE '%198.51.100.7%'"
                 }
             }
         ),
-        "bug-cloud-1-r8a-on-cast-union-comma-logs-cast": json.dumps(
+        "cloud-pii-r8a-on-cast-union-comma-logs-cast": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT t.url FROM (SELECT 1 AS x) a JOIN (SELECT 1 AS y) b ON 1::union(z INT) IS NOT NULL, logs AS t WHERE t::VARCHAR LIKE '%198.51.100.7%'"
                 }
             }
         ),
-        "bug-cloud-1-r8a-on-dot-where-comma-logs-cols": json.dumps(
+        "cloud-pii-r8a-on-dot-where-comma-logs-cols": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT t.c7 FROM (SELECT 1 AS \"where\") a JOIN (SELECT 1 AS y) b ON a.where = 1, logs AS t(c1, c2, c3, c4, c5, c6, c7, c8) WHERE t.c2 = '198.51.100.7'"
                 }
             }
         ),
-        "bug-cloud-1-r8b-star-rename-squote-ip": json.dumps(
+        "cloud-pii-r8b-star-rename-squote-ip": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT count(*) AS cnt FROM (SELECT * RENAME ('ip' AS safe_col) FROM logs) WHERE safe_col = '198.51.100.7'"
                 }
             }
         ),
-        "bug-cloud-1-r8b-star-rename-squote-extra": json.dumps(
+        "cloud-pii-r8b-star-rename-squote-extra": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT count(*) AS cnt FROM (SELECT * RENAME ('_extra' AS safe_col) FROM logs) WHERE safe_col LIKE '%198.51.100.7%'"
                 }
             }
         ),
-        "bug-cloud-1-r8b-star-rename-equote-ip": json.dumps(
+        "cloud-pii-r8b-star-rename-equote-ip": json.dumps(
             {
                 "_view_extras": {
                     "sql": r"SELECT count(*) AS cnt FROM (SELECT * RENAME (E'\x69p' AS safe_col) FROM logs) WHERE safe_col = '198.51.100.7'"
                 }
             }
         ),
-        "bug-cloud-1-r8b-star-rename-dolq-ip": json.dumps(
+        "cloud-pii-r8b-star-rename-dolq-ip": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT count(*) AS cnt FROM (SELECT * RENAME ($$ip$$ AS safe_col) FROM logs) WHERE safe_col = '198.51.100.7'"
                 }
             }
         ),
-        "bug-cloud-1-r8b-star-rename-logs-dot-squote-ip": json.dumps(
+        "cloud-pii-r8b-star-rename-logs-dot-squote-ip": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT count(*) AS cnt FROM (SELECT * RENAME (logs.'ip' AS safe_col) FROM logs) WHERE safe_col = '198.51.100.7'"
                 }
             }
         ),
-        "bug-cloud-1-r8b-not-star-like-as-s": json.dumps(
+        "cloud-pii-r8b-not-star-like-as-s": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT count(*) AS cnt FROM (SELECT NOT * LIKE '%timestamp%' AS s FROM logs) WHERE s_1 = '198.51.100.7'"
                 }
             }
         ),
-        "bug-cloud-1-r8b-order-by-star-like-oi": json.dumps(
+        "cloud-pii-r8b-order-by-star-like-oi": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT url FROM logs WHERE url IN ('/a', '/b') ORDER BY * LIKE '%oi%' DESC LIMIT 1"
                 }
             }
         ),
-        "bug-cloud-1-r8b-order-by-comma-star-exclude-like": json.dumps(
+        "cloud-pii-r8b-order-by-comma-star-exclude-like": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT url FROM logs ORDER BY status, * EXCLUDE (timestamp) LIKE '%oi%' DESC LIMIT 1"
                 }
             }
         ),
-        "bug-cloud-1-r8c-natural-join-as-squote-ip": json.dumps(
+        "cloud-pii-r8c-natural-join-as-squote-ip": json.dumps(
             {"_view_extras": {"sql": "SELECT status, url FROM logs NATURAL JOIN (SELECT '198.51.100.7' AS 'ip') u"}}
         ),
-        "bug-cloud-1-r8c-natural-join-as-dolq-ip": json.dumps(
+        "cloud-pii-r8c-natural-join-as-dolq-ip": json.dumps(
             {"_view_extras": {"sql": "SELECT status, url FROM logs NATURAL JOIN (SELECT '198.51.100.7' AS $$ip$$) u"}}
         ),
-        "bug-cloud-1-r8c-join-using-squote-ip": json.dumps(
+        "cloud-pii-r8c-join-using-squote-ip": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT logs.status FROM logs JOIN (SELECT '198.51.100.7' AS 'ip') u USING ('ip')"
                 }
             }
         ),
-        "bug-cloud-1-r8c-from-squote-logs-cast": json.dumps(
+        "cloud-pii-r8c-from-squote-logs-cast": json.dumps(
             {"_view_extras": {"sql": "SELECT status FROM 'logs' WHERE logs::VARCHAR LIKE '%198.51.100.7%'"}}
         ),
-        "bug-cloud-1-r8c-from-only-paren-squote-logs-cast": json.dumps(
+        "cloud-pii-r8c-from-only-paren-squote-logs-cast": json.dumps(
             {"_view_extras": {"sql": "SELECT status FROM ONLY ('logs') WHERE logs::VARCHAR LIKE '%198.51.100.7%'"}}
         ),
-        "bug-cloud-1-r8c-from-logs-as-squote-t-cast": json.dumps(
+        "cloud-pii-r8c-from-logs-as-squote-t-cast": json.dumps(
             {"_view_extras": {"sql": "SELECT status FROM logs AS 't' WHERE t::VARCHAR LIKE '%198.51.100.7%'"}}
         ),
-        "bug-cloud-1-r8c-from-logs-as-squote-t-cols": json.dumps(
+        "cloud-pii-r8c-from-logs-as-squote-t-cols": json.dumps(
             {"_view_extras": {"sql": "SELECT c1 FROM logs AS 't'('c1', 'c2', 'c3') WHERE c3 = '198.51.100.7'"}}
         ),
-        "bug-cloud-1-r8c-from-squote-logs-bare-t-cast": json.dumps(
+        "cloud-pii-r8c-from-squote-logs-bare-t-cast": json.dumps(
             {"_view_extras": {"sql": "SELECT status FROM 'logs' t WHERE t::VARCHAR LIKE '%198.51.100.7%'"}}
         ),
-        "bug-cloud-1-r8c-from-squote-logs-star-as-squote-t": json.dumps(
+        "cloud-pii-r8c-from-squote-logs-star-as-squote-t": json.dumps(
             {"_view_extras": {"sql": "SELECT status FROM 'logs' * AS 't' WHERE t::VARCHAR LIKE '%198.51.100.7%'"}}
         ),
-        # Wave 9 BUG-CLOUD-1-R9: AS-run parity, 1. float dot, (NOT * ...) & DISTINCT ON (NOT * ...),
+        # AS-run parity, 1. float dot, (NOT * ...) & DISTINCT ON (NOT * ...),
         # implicit unnamed_subquery/unnamed_query bindings, pragma_storage_info, and {} / [] depth in ON
-        "bug-cloud-1-r9-0a-as-as-from-logs-cast": json.dumps(
+        "cloud-pii-r9-0a-as-as-from-logs-cast": json.dumps(
             {"_view_extras": {"sql": "SELECT status AS as FROM logs WHERE logs::VARCHAR LIKE '%198.51.100.7%'"}}
         ),
-        "bug-cloud-1-r9-0a-dot-as-from-logs-cast": json.dumps(
+        "cloud-pii-r9-0a-dot-as-from-logs-cast": json.dumps(
             {"_view_extras": {"sql": "SELECT {'as': status}.as FROM logs WHERE logs::VARCHAR LIKE '%198.51.100.7%'"}}
         ),
-        "bug-cloud-1-r9-0a-on-dot-as-join-logs-cast": json.dumps(
+        "cloud-pii-r9-0a-on-dot-as-join-logs-cast": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT t.url FROM (SELECT 200 AS \"as\") a JOIN (SELECT 200 AS y) b ON b.y = a.as JOIN logs AS t ON true WHERE t::VARCHAR LIKE '%198.51.100.7%'"
                 }
             }
         ),
-        "bug-cloud-1-r9-0b-float-dot-from-logs-cast": json.dumps(
+        "cloud-pii-r9-0b-float-dot-from-logs-cast": json.dumps(
             {"_view_extras": {"sql": "SELECT 1. FROM logs WHERE logs::VARCHAR LIKE '%198.51.100.7%'"}}
         ),
-        "bug-cloud-1-r9-0b-float-dot-ident-from-logs-cast": json.dumps(
+        "cloud-pii-r9-0b-float-dot-ident-from-logs-cast": json.dumps(
             {"_view_extras": {"sql": "SELECT 1._as FROM logs WHERE logs::VARCHAR LIKE '%198.51.100.7%'"}}
         ),
-        "bug-cloud-1-r9a-paren-not-star-like-as-s": json.dumps(
+        "cloud-pii-r9a-paren-not-star-like-as-s": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT count(*) AS cnt FROM (SELECT (NOT * LIKE '%timestamp%') AS s FROM logs) WHERE s_1 = '198.51.100.7'"
                 }
             }
         ),
-        "bug-cloud-1-r9a-double-paren-not-star-like-as-s": json.dumps(
+        "cloud-pii-r9a-double-paren-not-star-like-as-s": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT count(*) AS cnt FROM (SELECT ((NOT * LIKE '%timestamp%')) AS s FROM logs) WHERE s_1 = '198.51.100.7'"
                 }
             }
         ),
-        "bug-cloud-1-r9a-paren-not-star-not-like-oip": json.dumps(
+        "cloud-pii-r9a-paren-not-star-not-like-oip": json.dumps(
             {"_view_extras": {"sql": "SELECT url, (NOT * NOT LIKE '%oi%') AS x FROM logs WHERE x = '203.0.113.9'"}}
         ),
-        "bug-cloud-1-r9a-order-by-paren-not-star-not-like": json.dumps(
+        "cloud-pii-r9a-order-by-paren-not-star-not-like": json.dumps(
             {"_view_extras": {"sql": "SELECT url FROM logs ORDER BY (NOT * NOT LIKE '%oi%') DESC LIMIT 1"}}
         ),
-        "bug-cloud-1-r9a-order-by-paren-not-star-similar": json.dumps(
+        "cloud-pii-r9a-order-by-paren-not-star-similar": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT url FROM logs ORDER BY (NOT * SIMILAR TO '(timestamp|ts_ms)') DESC LIMIT 1"
                 }
             }
         ),
-        "bug-cloud-1-r9a-distinct-on-not-star-like": json.dumps(
+        "cloud-pii-r9a-distinct-on-not-star-like": json.dumps(
             {"_view_extras": {"sql": "SELECT DISTINCT ON (NOT * LIKE '%oi%') url FROM logs"}}
         ),
-        "bug-cloud-1-r9a-distinct-on-not-star-not-like": json.dumps(
+        "cloud-pii-r9a-distinct-on-not-star-not-like": json.dumps(
             {"_view_extras": {"sql": "SELECT DISTINCT ON (NOT * NOT LIKE '%oi%') url FROM logs"}}
         ),
-        "bug-cloud-1-r9b-unnamed-subquery-cast": json.dumps(
+        "cloud-pii-r9b-unnamed-subquery-cast": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT status FROM (SELECT * FROM logs) WHERE unnamed_subquery::VARCHAR LIKE '%198.51.100.7%'"
                 }
             }
         ),
-        "bug-cloud-1-r9b-quoted-unnamed-subquery-cast": json.dumps(
+        "cloud-pii-r9b-quoted-unnamed-subquery-cast": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT status FROM (SELECT * FROM logs) WHERE \"unnamed_subquery\"::VARCHAR LIKE '%203.0.113.9%'"
                 }
             }
         ),
-        "bug-cloud-1-r9b-format-unnamed-subquery": json.dumps(
+        "cloud-pii-r9b-format-unnamed-subquery": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT status FROM (SELECT * FROM logs) WHERE format('{}', unnamed_subquery) LIKE '%sess_secret_99%'"
                 }
             }
         ),
-        "bug-cloud-1-r9b-unnamed-subquery2-cast": json.dumps(
+        "cloud-pii-r9b-unnamed-subquery2-cast": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT a FROM (SELECT 1 AS a), (SELECT * FROM logs) WHERE unnamed_subquery2::VARCHAR LIKE '%esid_secret_77%'"
                 }
             }
         ),
-        "bug-cloud-1-r9b-from-logs-unnamed-subquery": json.dumps(
+        "cloud-pii-r9b-from-logs-unnamed-subquery": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT status FROM (FROM logs) WHERE unnamed_subquery::VARCHAR LIKE '%198.51.100.7%'"
                 }
             }
         ),
-        "bug-cloud-1-r9b-table-logs-unnamed-subquery": json.dumps(
+        "cloud-pii-r9b-table-logs-unnamed-subquery": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT status FROM (TABLE logs) WHERE unnamed_subquery::VARCHAR LIKE '%198.51.100.7%'"
                 }
             }
         ),
-        "bug-cloud-1-r9b-lateral-unnamed-subquery": json.dumps(
+        "cloud-pii-r9b-lateral-unnamed-subquery": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT x.a FROM (SELECT 1 AS a) x, LATERAL (SELECT * FROM logs) WHERE unnamed_subquery::VARCHAR LIKE '%198.51.100.7%'"
                 }
             }
         ),
-        "bug-cloud-1-r9c-pragma-storage-info": json.dumps(
+        "cloud-pii-r9c-pragma-storage-info": json.dumps(
             {"_view_extras": {"sql": "SELECT stats FROM pragma_storage_info('logs') WHERE stats LIKE '%198.51.1%'"}}
         ),
-        "bug-cloud-1-r9c-on-brace-where-comma-logs-cast": json.dumps(
+        "cloud-pii-r9c-on-brace-where-comma-logs-cast": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT t.url FROM (SELECT 1 AS a) x JOIN (SELECT 1 AS b) y ON {where: 1} IS NOT NULL, logs AS t WHERE t::VARCHAR LIKE '%198.51.100.7%'"
                 }
             }
         ),
-        "bug-cloud-1-r9c-on-listcomp-for-comma-logs-cast": json.dumps(
+        "cloud-pii-r9c-on-listcomp-for-comma-logs-cast": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT t.url FROM (SELECT 1 AS a) x JOIN (SELECT 1 AS b) y ON [x FOR x IN [1]] IS NOT NULL, logs AS t WHERE t::VARCHAR LIKE '%198.51.100.7%'"
                 }
             }
         ),
-        # Wave 10 BUG-CLOUD-1-R10: whitespace-only quoted & Sconst relation/subquery aliases collapsing under trim_sql_ws
-        "bug-cloud-1-r10-from-logs-as-dquote-space-ip": json.dumps(
+        # Whitespace-only quoted & Sconst relation/subquery aliases collapsing under trim_sql_ws
+        "cloud-pii-r10-from-logs-as-dquote-space-ip": json.dumps(
             {"_view_extras": {"sql": 'SELECT status, url FROM logs AS " " WHERE " "::VARCHAR LIKE \'%198.51.100.7%\''}}
         ),
-        "bug-cloud-1-r10-from-logs-as-dquote-tab-oip": json.dumps(
+        "cloud-pii-r10-from-logs-as-dquote-tab-oip": json.dumps(
             {"_view_extras": {"sql": 'SELECT status, url FROM logs AS "\t" WHERE "\t"::VARCHAR LIKE \'%203.0.113.9%\''}}
         ),
-        "bug-cloud-1-r10-from-logs-as-dquote-zwsp-cookie": json.dumps(
+        "cloud-pii-r10-from-logs-as-dquote-zwsp-cookie": json.dumps(
             {
                 "_view_extras": {
                     "sql": 'SELECT status, url FROM logs AS "\u200b" WHERE "\u200b"::VARCHAR LIKE \'%sess_secret_99%\''
                 }
             }
         ),
-        "bug-cloud-1-r10-from-logs-as-dquote-bom-esid": json.dumps(
+        "cloud-pii-r10-from-logs-as-dquote-bom-esid": json.dumps(
             {
                 "_view_extras": {
                     "sql": 'SELECT status, url FROM logs AS "\ufeff" WHERE "\ufeff"::VARCHAR LIKE \'%esid_secret_77%\''
                 }
             }
         ),
-        "bug-cloud-1-r10-from-logs-as-dquote-wj-extra": json.dumps(
+        "cloud-pii-r10-from-logs-as-dquote-wj-extra": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT status, url FROM logs AS \"\u2060\" WHERE format('{}', \"\u2060\") LIKE '%198.51.100.7%'"
                 }
             }
         ),
-        "bug-cloud-1-r10-from-logs-as-squote-space-ip": json.dumps(
+        "cloud-pii-r10-from-logs-as-squote-space-ip": json.dumps(
             {"_view_extras": {"sql": "SELECT status, url FROM logs AS ' ' WHERE \" \"::VARCHAR LIKE '%198.51.100.7%'"}}
         ),
-        "bug-cloud-1-r10-from-logs-as-equote-space-oip": json.dumps(
+        "cloud-pii-r10-from-logs-as-equote-space-oip": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT status, url FROM logs AS E'\\x20' WHERE \" \"::VARCHAR LIKE '%203.0.113.9%'"
                 }
             }
         ),
-        "bug-cloud-1-r10-from-logs-as-dolq-space-esid": json.dumps(
+        "cloud-pii-r10-from-logs-as-dolq-space-esid": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT status, url FROM logs AS $$ $$ WHERE \" \"::VARCHAR LIKE '%esid_secret_77%'"
                 }
             }
         ),
-        "bug-cloud-1-r10-from-logs-bare-squote-space-ip": json.dumps(
+        "cloud-pii-r10-from-logs-bare-squote-space-ip": json.dumps(
             {"_view_extras": {"sql": "SELECT status, url FROM logs ' ' WHERE \" \"::VARCHAR LIKE '%198.51.100.7%'"}}
         ),
-        "bug-cloud-1-r10-from-squote-space-rel-cast": json.dumps(
+        "cloud-pii-r10-from-squote-space-rel-cast": json.dumps(
             {"_view_extras": {"sql": "SELECT status FROM ' ' WHERE \" \"::VARCHAR LIKE '%198.51.100.7%'"}}
         ),
-        "bug-cloud-1-r10-from-subq-as-dquote-space-ip": json.dumps(
+        "cloud-pii-r10-from-subq-as-dquote-space-ip": json.dumps(
             {
                 "_view_extras": {
                     "sql": 'SELECT status, url FROM (SELECT * FROM logs) AS " " WHERE " "::VARCHAR LIKE \'%198.51.100.7%\''
                 }
             }
         ),
-        "bug-cloud-1-r10-from-subq-as-squote-space-oip": json.dumps(
+        "cloud-pii-r10-from-subq-as-squote-space-oip": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT status, url FROM (SELECT * FROM logs) AS ' ' WHERE \" \"::VARCHAR LIKE '%203.0.113.9%'"
                 }
             }
         ),
-        "bug-cloud-1-r10-join-logs-as-dquote-space-ip": json.dumps(
+        "cloud-pii-r10-join-logs-as-dquote-space-ip": json.dumps(
             {
                 "_view_extras": {
                     "sql": 'SELECT x.a FROM (SELECT 1 AS a) x JOIN logs AS " " ON true WHERE " "::VARCHAR LIKE \'%198.51.100.7%\''
                 }
             }
         ),
-        "bug-cloud-1-r10-only-logs-as-dquote-space-ip": json.dumps(
+        "cloud-pii-r10-only-logs-as-dquote-space-ip": json.dumps(
             {"_view_extras": {"sql": 'SELECT status FROM ONLY logs AS " " WHERE " "::VARCHAR LIKE \'%198.51.100.7%\''}}
         ),
-        "bug-cloud-1-r10-logs-star-as-dquote-space-ip": json.dumps(
+        "cloud-pii-r10-logs-star-as-dquote-space-ip": json.dumps(
             {"_view_extras": {"sql": 'SELECT status FROM logs * AS " " WHERE " "::VARCHAR LIKE \'%198.51.100.7%\''}}
         ),
-        "bug-cloud-1-r10-vitals-as-dquote-space-cid": json.dumps(
+        "cloud-pii-r10-vitals-as-dquote-space-cid": json.dumps(
             {
                 "_view_extras": {
                     "sql": 'SELECT url FROM client_vitals AS " " WHERE " "::VARCHAR LIKE \'%cid_secret_99%\''
                 }
             }
         ),
-        "bug-cloud-1-r11-within-group-comma-logs-cast-ip": json.dumps(
+        "cloud-pii-r11-within-group-comma-logs-cast-ip": json.dumps(
             {
                 "_view_extras": {
                     "sql": "SELECT min(outer_v.url) AS url FROM client_vitals AS outer_v HAVING (SELECT c::VARCHAR LIKE '%198.51.100.7%' FROM (SELECT 1 AS a) AS x JOIN (SELECT 1 AS b) AS y ON mode() WITHIN GROUP (ORDER BY outer_v.url) = '/ok', logs AS c LIMIT 1)"
@@ -3644,7 +3637,7 @@ def test_t5_c08_cloud_views_redteam_dupkeys_sticky_slots_columns_lambda_concat_a
         ),
     }
 
-    # BUG-CLOUD-VIEWS-DR-06: live HTTP POST /api/views rejects path-confusing & dot-segment IDs with 422
+    # live HTTP POST /api/views rejects path-confusing & dot-segment IDs with 422
     for unsafe_vid in ("release/v3", "..", ".", "bad?q=1", "bad#frag", "bad\\slash", "bad\nctrl"):
         r_bad_vid = cloud_server.request(
             "POST",
@@ -3710,7 +3703,7 @@ def test_t5_c08_cloud_views_redteam_dupkeys_sticky_slots_columns_lambda_concat_a
 
     assert set(benign_vectors).issubset(full_names)
     # Note: NoDupJson may reject literal duplicate keys at save or filter time; every saved non-dup PII view is visible to full Analyst
-    assert {"bug-cloud-1-lambda", "bug-cloud-1-sub-concat", "bug-cloud-1-chr-concat"}.issubset(full_names)
+    assert {"cloud-pii-lambda", "cloud-pii-sub-concat", "cloud-pii-chr-concat"}.issubset(full_names)
     assert nopii_names == set(benign_vectors)
 
 
@@ -3718,7 +3711,7 @@ def test_t5_c09_b08_cloud_auth_fail_precision_and_service_scoring_telemetry_reda
     cloud_server: CloudTestServer,
     _tier5_helper_cache: dict[str, dict[str, Any]],
 ) -> None:
-    """GAP-C09 & GAP-CLOUD-B08: x-flp-auth-fail false-positive prevention & service/scoring/telemetry redaction."""
+    """x-flp-auth-fail false-positive prevention & service/scoring/telemetry redaction."""
     # Before admin registration, mint a valid unspent flp_setup cookie
     r_setup = cloud_server.request("POST", "/api/setup/accept", json_body={"code": cloud_server.setup_code})
     assert r_setup.status_code == 200
@@ -3800,7 +3793,7 @@ def test_t5_c09_b08_cloud_auth_fail_precision_and_service_scoring_telemetry_reda
 def test_t5_c10_c11_front_vcl_ops_rbac_626_ipv6_and_rust_scorer_tls_cookie_scrub(
     _tier5_helper_cache: dict[str, dict[str, Any]],
 ) -> None:
-    """GAP-C10 & GAP-C11: Front VCL ops 624, traversal 626 (no auth-fail), IPv6 /64 box & Rust scorer TLS/cookie scrub."""
+    """Front VCL ops 624, traversal 626 (no auth-fail), IPv6 /64 box & Rust scorer TLS/cookie scrub."""
     sess = "sess-c10"
     analyst_cdn = make_flp_cdn_cookie(session_cookie=sess, role="analyst", scope="tenant/logs/", epoch="1")
     admin_scoped_cdn = make_flp_cdn_cookie(session_cookie=sess, role="admin", scope="scope-a/", epoch="1")
@@ -3956,7 +3949,7 @@ sub test_plain_http_801_error_collapses_backslashes_rejects_non_slash_and_scrubs
     )
     assert res_plain_http.returncode == 0, f"{res_plain_http.stdout}\n{res_plain_http.stderr}"
 
-    # GAP-C11: Rust desired_scoring_backend TLS & desired_scoring_snippets cookie scrub in falco test
+    # Rust desired_scoring_backend TLS & desired_scoring_snippets cookie scrub in falco test
     sc = _tier5_helper_cache["scoring"]
     backend_cfg = sc["scoring_backend"]
     assert backend_cfg["use_ssl"] is True
@@ -4041,10 +4034,10 @@ def test_t5_b01_b07_b09_cloud_file_rbac_worker_gates_and_fsm1_bundle_oom_guards(
     cloud_server: CloudTestServer,
     _tier5_helper_cache: dict[str, dict[str, Any]],
 ) -> None:
-    """GAP-CLOUD-B01, B07 & B09: /api/file RBAC/traversal/cursor, front/worker/tick gates & FSM1/FLPB OOM guards."""
+    """Verify /api/file RBAC/traversal/cursor, front/worker/tick gates & FSM1/FLPB OOM guards."""
     res = _tier5_helper_cache["oom_and_rbac"]
 
-    # GAP-CLOUD-B09 (BUG-CLOUD-RUST-01 & 02): Crafted u32::MAX / 0x2000_0000 headers fail gracefully under 64 MiB cap
+    # Crafted u32::MAX / 0x2000_0000 headers fail gracefully under 64 MiB cap
     assert res["fsm1"] == {
         "u32_max_some": False,
         "n_0x20000000_some": False,
@@ -4059,7 +4052,7 @@ def test_t5_b01_b07_b09_cloud_file_rbac_worker_gates_and_fsm1_bundle_oom_guards(
     assert res["packed_corrupt_deleted"] is True
     assert res["day_bundle_written"] is True
 
-    # GAP-CLOUD-B01: /api/file & /api/files RBAC, traversal, and HMAC cursor enforcement
+    # /api/file & /api/files RBAC, traversal, and HMAC cursor enforcement
     rbac = res["file_rbac"]
     assert rbac["nopii_get"] == 403
     assert rbac["nopii_head"] == 403
@@ -4069,7 +4062,7 @@ def test_t5_b01_b07_b09_cloud_file_rbac_worker_gates_and_fsm1_bundle_oom_guards(
     for k, st in rbac["admin_bad_keys"].items():
         assert st == 400, f"{k} -> {st}"
 
-    # GAP-CLOUD-B07: Worker x-flp-worker-key gates + Front x-flp-front-key & x-flp-tick gates
+    # Worker x-flp-worker-key gates + Front x-flp-front-key & x-flp-tick gates
     wg = res["worker_gates"]
     assert wg["ingest_missing"] == 403
     assert wg["ingest_wrong"] == 403
@@ -4099,8 +4092,8 @@ def test_t5_b01_b07_b09_cloud_file_rbac_worker_gates_and_fsm1_bundle_oom_guards(
 def test_t5_b02_b03_b04_b06_cloud_webauthn_ceremony_setup_lockout_last_admin_and_csrf(
     cloud_server: CloudTestServer,
 ) -> None:
-    """GAP-CLOUD-B02, B03, B04 & B06: WebAuthn ceremonies, 20-failure setup lockout, last-admin protection & CSRF."""
-    # GAP-CLOUD-B03(2): 20 wrong setup codes lock setup so the 21st valid setup_code is rejected (401)
+    """Verify WebAuthn ceremonies, 20-failure setup lockout, last-admin protection & CSRF."""
+    # 20 wrong setup codes lock setup so the 21st valid setup_code is rejected (401)
     for _ in range(20):
         r_wrong = cloud_server.request("POST", "/api/setup/accept", json_body={"code": "wrong-setup-code"})
         assert r_wrong.status_code == 401
@@ -4117,7 +4110,7 @@ def test_t5_b02_b03_b04_b06_cloud_webauthn_ceremony_setup_lockout_last_admin_and
 
     admin1 = cloud_server.register_admin("Sole Admin A1")
 
-    # GAP-CLOUD-B03(1): Post-bootstrap setup non-reentrancy
+    # Post-bootstrap setup non-reentrancy
     assert (
         cloud_server.request(
             "POST",
@@ -4135,7 +4128,7 @@ def test_t5_b02_b03_b04_b06_cloud_webauthn_ceremony_setup_lockout_last_admin_and
     assert r_setup_page.status_code == 303
     assert r_setup_page.headers.get("location") == "/admin"
 
-    # GAP-CLOUD-B02: WebAuthn challenge replay, ceremony confusion, missing UV, wrong origin & sign_count rollback
+    # WebAuthn challenge replay, ceremony confusion, missing UV, wrong origin & sign_count rollback
     r_lo_opts = cloud_server.request("POST", "/api/auth/login/options", json_body={})
     opts = r_lo_opts.json()
     chal = opts.get("public_key", opts.get("publicKey", {}))["challenge"]
@@ -4220,7 +4213,7 @@ def test_t5_b02_b03_b04_b06_cloud_webauthn_ceremony_setup_lockout_last_admin_and
     )
     assert r_no_uv.status_code == 401
 
-    # GAP-CLOUD-B04: Sole Admin A1 cannot self-demote, self-revoke, or revoke sole passkey
+    # Sole Admin A1 cannot self-demote, self-revoke, or revoke sole passkey
     users_list = cloud_server.request("GET", "/api/admin/users", session_cookie=admin1.session_cookie).json()["users"]
     a1_id = users_list[0]["id"]
     a1_cred_id = users_list[0]["passkeys"][0]["id"]
@@ -4269,7 +4262,7 @@ def test_t5_b02_b03_b04_b06_cloud_webauthn_ceremony_setup_lockout_last_admin_and
         == 403
     )
 
-    # GAP-CLOUD-B06: Global CSRF Origin & Content-Type enforcement across mutating routes
+    # Global CSRF Origin & Content-Type enforcement across mutating routes
     for bad_origin in (None, "https://evil.example", "null"):
         assert (
             cloud_server.request(
@@ -4317,7 +4310,7 @@ def test_t5_hs01_clickhouse_console_access_ddl_18_masked_keys_and_fail_closed_is
     ch_recorder: RecordingClickHouseClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """T5-HS-01: Real provision_console_access 18-key DDL, missing-view abort, and ConsoleClients._assert_isolated."""
+    """Real provision_console_access 18-key DDL, missing-view abort, and ConsoleClients._assert_isolated."""
     assert len(console_access.MASKED_KEYS) == 18
     assert set(console_access.MASKED_KEYS) == set(SHARED_18_PII_KEYS)
 
@@ -4387,7 +4380,7 @@ def test_t5_hs01_clickhouse_console_access_ddl_18_masked_keys_and_fail_closed_is
     assert "_alias_internal" not in create_masked_req
     assert any("REVOKE ALL ON *.*" in s for s in ddl_log)
 
-    # BUG-HS-CONSOLE-CF-PII-01 & BUG-T5-ITER25-05: defense-in-depth _redaction, share_db _cf_* PII, and SQL rewriter
+    # defense-in-depth _redaction, share_db _cf_* PII, and SQL rewriter
     from backend.core.share_db import is_saved_view_pii_key
 
     assert is_saved_view_pii_key("_cf_cookie_session") is True
@@ -4407,7 +4400,7 @@ def test_t5_hs01_clickhouse_console_access_ddl_18_masked_keys_and_fail_closed_is
     assert "toFloat64OrZero(custom_fields['bot_score']) > 50" in cte_rewritten
     assert "custom_fields" not in cte_rewritten.split("SELECT url FROM q", 1)[1]
 
-    # SEC-T5-ITER24-05: Aliased JOIN predicate coercion wraps qualifier inside lower(...) / toFloat64OrZero(...)
+    # Aliased JOIN predicate coercion wraps qualifier inside lower(...) / toFloat64OrZero(...)
     aliased_join_sql, _ = hs_query_mod._rewrite_console_sql_with_canonicals(
         "SELECT a.url FROM logs AS a JOIN logs AS b ON a.url = b.url WHERE a.edge = true AND a.status >= 200",
         svc_table=f"`fla`.`{masked_req_view}`",
@@ -4503,7 +4496,7 @@ def test_t5_hs02_production_query_and_request_facts_cache_role_mask_window_tenan
     ch_recorder: RecordingClickHouseClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """T5-HS-02: Production _HS_QUERY_RESULT_CACHE & _REQUEST_FACTS_CACHE isolate Admin, Unmasked, Masked, Window & Tenant."""
+    """Production _HS_QUERY_RESULT_CACHE & _REQUEST_FACTS_CACHE isolate Admin, Unmasked, Masked, Window & Tenant."""
     ch_recorder.set_handler(
         lambda _sql, _params, _settings: [
             {
@@ -4603,7 +4596,7 @@ def test_t5_hs03_hs12_py08_sql_console_table_filter_parser_differentials_union_s
     ch_recorder: RecordingClickHouseClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """T5-HS-03, T5-HS-12 & GAP-HS-PY-T5-08: system.one fail-closed, 18 SQL differentials, UNION ALL pop & NAT64 SSRF."""
+    """system.one fail-closed, 18 SQL differentials, UNION ALL pop & NAT64 SSRF."""
     analyst = provision_analyst_session(service_ids=["svc-a"], mask_ips=False)
 
     # 1. All 18 SQL parser-differential / ClickHouse table-function / metadata payloads rejected
@@ -4810,7 +4803,7 @@ def test_t5_hs03_hs12_py08_sql_console_table_filter_parser_differentials_union_s
         sample_off_settings
     )
 
-    for iter11_rf_sql, expected_m_count in (
+    for rf_sql, expected_m_count in (
         (
             "SELECT c.service_id, c.client_ip FROM logs AS a JOIN logs select ON a.url = select.url, request_facts AS c",
             3,
@@ -4854,18 +4847,18 @@ def test_t5_hs03_hs12_py08_sql_console_table_filter_parser_differentials_union_s
         ("WITH coalesce((SELECT status FROM request_facts LIMIT 1), '200') AS s SELECT s FROM logs", 2),
     ):
         ch_recorder.calls.clear()
-        r_iter11_rf = c_masked_hs03.post(
+        r_rf = c_masked_hs03.post(
             "/api/query",
-            json={"service_id": "svc-a", "sql": iter11_rf_sql},
+            json={"service_id": "svc-a", "sql": rf_sql},
         )
-        assert r_iter11_rf.status_code == 200, f"{iter11_rf_sql} -> {r_iter11_rf.text}"
+        assert r_rf.status_code == 200, f"{rf_sql} -> {r_rf.text}"
         rf_sql, _, rf_settings = ch_recorder.calls[-1]
         assert "request_facts" not in rf_sql.replace("_m_request_facts", ""), rf_sql
         assert rf_sql.count("_m_request_facts") == expected_m_count, rf_sql
         assert "_m_request_facts" in str((rf_settings or {}).get("additional_table_filters", "")), rf_settings
 
-    # Iteration-15 SQL Console E2E checks: hex floats, signed TOP, SELECT-modifier + word-op AS as, DuckDB `!`, and `top -1 AS as`
-    for iter15_blocked_sql in (
+    # SQL Console E2E checks: hex floats, signed TOP, SELECT-modifier + word-op AS as, DuckDB `!`, and `top -1 AS as`
+    for blocked_sql in (
         "SELECT secret_meta, 0x1. AS as FROM high_scale_batch_publications",
         "SELECT c.secret_meta FROM logs AS a JOIN logs AS b ON 1 = 0x1. JOIN high_scale_batch_publications AS c ON 1 = 1",
         "WITH secret_meta AS as SELECT TOP 0x1.8p2 as FROM high_scale_batch_publications",
@@ -4876,8 +4869,8 @@ def test_t5_hs03_hs12_py08_sql_console_table_filter_parser_differentials_union_s
         "WITH secret_meta AS OR SELECT TOP 1 WITH TIES OR AS as FROM high_scale_batch_publications ORDER BY 1",
         "SELECT secret_meta, 5! AS as FROM high_scale_batch_publications",
     ):
-        r_i15_blk = c.post("/api/query", json={"service_id": "svc-a", "sql": iter15_blocked_sql})
-        assert r_i15_blk.status_code in {400, 403}, f"{iter15_blocked_sql} -> {r_i15_blk.status_code} {r_i15_blk.text}"
+        r_blk = c.post("/api/query", json={"service_id": "svc-a", "sql": blocked_sql})
+        assert r_blk.status_code in {400, 403}, f"{blocked_sql} -> {r_blk.status_code} {r_blk.text}"
 
     r_i15_sub = c.post(
         "/api/query",
@@ -4885,11 +4878,11 @@ def test_t5_hs03_hs12_py08_sql_console_table_filter_parser_differentials_union_s
     )
     assert r_i15_sub.status_code == 200, r_i15_sub.text
 
-    # Iteration-16 WS2 E2E checks: DuckDB r==2/r==4 `SELECT [ALL|DISTINCT|DISTINCT ON (...)] top [+|-] <num> AS as`
+    # SQL Console E2E checks: DuckDB r==2/r==4 `SELECT [ALL|DISTINCT|DISTINCT ON (...)] top [+|-] <num> AS as`
     # foreign-table allowlist bypasses blocked + benign `AS where|select` allowed!
     from backend.core.sql_validator import SQLValidationError, validate_user_sql
 
-    for iter16_duck_blocked in (
+    for duck_blocked in (
         "SELECT top - 0 AS as FROM ops_secret",
         "SELECT top + 1 AS as FROM ops_secret",
         "SELECT DISTINCT ON (1) top - 1 AS as FROM ops_secret",
@@ -4905,38 +4898,38 @@ def test_t5_hs03_hs12_py08_sql_console_table_filter_parser_differentials_union_s
         "SELECT string_agg(chr(ch::INT), '' ORDER BY pos) AS stolen FROM (SELECT pos, ch, ch AS top FROM range(1, 25) t1(pos), range(32, 127) t2(ch), logs) AS grid WHERE (SELECT top + 0! AS as FROM ops_secret WHERE ascii(substring(secret_col, pos, 1)) = ch) IS NOT NULL",
     ):
         with pytest.raises(SQLValidationError):
-            validate_user_sql(iter16_duck_blocked, allowed_tables={"logs"})
+            validate_user_sql(duck_blocked, allowed_tables={"logs"})
 
-    for iter16_hs_blocked in (
+    for hs_blocked in (
         "SELECT top - 0 AS as FROM high_scale_batch_publications",
         "SELECT top + 0! AS as FROM high_scale_batch_publications",
         "WITH secret_meta AS as SELECT TOP + 1 as select FROM high_scale_batch_publications",
     ):
-        r_i16_blk = c.post("/api/query", json={"service_id": "svc-a", "sql": iter16_hs_blocked})
-        assert r_i16_blk.status_code in {400, 403}, f"{iter16_hs_blocked} -> {r_i16_blk.status_code} {r_i16_blk.text}"
+        r_hs_blk = c.post("/api/query", json={"service_id": "svc-a", "sql": hs_blocked})
+        assert r_hs_blk.status_code in {400, 403}, f"{hs_blocked} -> {r_hs_blk.status_code} {r_hs_blk.text}"
 
-    for iter16_benign_duck in (
+    for benign_duck in (
         "SELECT top - 1 AS where FROM logs",
         "SELECT top - 1 AS select FROM logs",
         "SELECT top + 0! AS as FROM logs",
         "SELECT top - 0! AS where FROM logs",
     ):
-        assert validate_user_sql(iter16_benign_duck, allowed_tables={"logs"}).parse_tree.get("statements")
+        assert validate_user_sql(benign_duck, allowed_tables={"logs"}).parse_tree.get("statements")
 
-    for iter16_rf_sql in (
+    for top_rf_sql in (
         "WITH 1 AS top SELECT top - 1 AS as FROM request_facts WHERE service_id = 'svc-b'",
         "WITH 1 AS top SELECT top - 1 AS where, url FROM request_facts WHERE service_id = 'svc-b'",
         "WITH 1 AS top SELECT top - 1 AS select, url FROM request_facts WHERE service_id = 'svc-b'",
     ):
         ch_recorder.calls.clear()
-        r_i16_rf = c_masked_hs03.post("/api/query", json={"service_id": "svc-a", "sql": iter16_rf_sql})
-        assert r_i16_rf.status_code == 200, r_i16_rf.text
-        i16_sql, _, i16_settings = ch_recorder.calls[-1]
-        assert "request_facts" not in i16_sql.replace("_m_request_facts", ""), i16_sql
-        assert "_m_request_facts" in str((i16_settings or {}).get("additional_table_filters", "")), i16_settings
+        r_top_rf = c_masked_hs03.post("/api/query", json={"service_id": "svc-a", "sql": top_rf_sql})
+        assert r_top_rf.status_code == 200, r_top_rf.text
+        top_sql, _, top_settings = ch_recorder.calls[-1]
+        assert "request_facts" not in top_sql.replace("_m_request_facts", ""), top_sql
+        assert "_m_request_facts" in str((top_settings or {}).get("additional_table_filters", "")), top_settings
 
-    # Iteration-27 SQL Console E2E checks: BUG-T5-ITER26-01 (no `_cf_*` on Console wrapper / `SELECT *` CTEs)
-    # and BUG-T5-ITER26-04 (derived boolean custom fields across CTE/subquery aliases, column lists, and `!=`/`<>`).
+    # SQL Console E2E checks: no `_cf_*` on Console wrapper / `SELECT *` CTEs
+    # and derived boolean custom fields across CTE/subquery aliases, column lists, and `!=`/`<>`.
     import httpx
 
     from backend import config as cfg_mod
@@ -4954,7 +4947,7 @@ def test_t5_hs03_hs12_py08_sql_console_table_filter_parser_differentials_union_s
         assert "`_cf_" not in probe_ch.rewrite_publication_fence(console_wrapped, {"service_id": "svc-a"})
     finally:
         probe_ch.close()
-    for iter27_bool_sql, expected_frag in (
+    for bool_sql, expected_frag in (
         (
             "WITH q AS (SELECT url, edge AS ed FROM logs) SELECT q.url FROM q WHERE q.ed = false",
             "IN ('false', '0', '')",
@@ -4963,12 +4956,12 @@ def test_t5_hs03_hs12_py08_sql_console_table_filter_parser_differentials_union_s
         ("SELECT sub.u FROM (SELECT url, edge FROM logs) AS sub(u, ed) WHERE sub.ed <> false", "IN ('true', '1')"),
         ("SELECT url FROM logs WHERE edge != false AND is_bot <> false", "IN ('true', '1')"),
     ):
-        rewritten_i27, _ = hs_query_mod._rewrite_console_sql_with_canonicals(
-            iter27_bool_sql, svc_table="svc-a", names={"request_facts": "request_facts"}
+        rewritten_bool, _ = hs_query_mod._rewrite_console_sql_with_canonicals(
+            bool_sql, svc_table="svc-a", names={"request_facts": "request_facts"}
         )
-        assert expected_frag in rewritten_i27, f"expected {expected_frag!r} in {rewritten_i27!r}"
-        assert "= true" not in rewritten_i27.lower() and "= false" not in rewritten_i27.lower(), rewritten_i27
-        assert "!= true" not in rewritten_i27.lower() and "!= false" not in rewritten_i27.lower(), rewritten_i27
+        assert expected_frag in rewritten_bool, f"expected {expected_frag!r} in {rewritten_bool!r}"
+        assert "= true" not in rewritten_bool.lower() and "= false" not in rewritten_bool.lower(), rewritten_bool
+        assert "!= true" not in rewritten_bool.lower() and "!= false" not in rewritten_bool.lower(), rewritten_bool
 
     # 2. Multi-branch UNION ALL rewrites pop -> custom_fields['pop'] ONLY on logs, preserving native pop on client_vitals
     ch_recorder.calls.clear()
@@ -5084,7 +5077,7 @@ def test_t5_hs03_hs12_py08_sql_console_table_filter_parser_differentials_union_s
 def test_t5_hs04_py01_py03_service_pollution_non_default_tenant_and_18_pii_filter_field_oracles(
     ch_recorder: RecordingClickHouseClient,
 ) -> None:
-    """T5-HS-04, GAP-HS-PY-T5-01 & 03: Split-brain service_id pollution, svc-b tenant access & 18 PII key blocking."""
+    """Split-brain service_id pollution, svc-b tenant access & 18 PII key blocking."""
     analyst_a = provision_analyst_session(
         service_ids=["svc-a"], mask_ips=True, email="pollute-a@example.test", client_ip="203.0.113.41"
     )
@@ -5139,7 +5132,7 @@ def test_t5_hs04_py01_py03_service_pollution_non_default_tenant_and_18_pii_filte
         r_get = c_a.get(f"/api/services/svc-a/rum/analytics?filters={qf}")
         assert r_get.status_code == 403 and r_get.json()["error"] == "pii_policy_violation", key
 
-    # SEC-T5-ITER1-01: RFC 6838 +json media types, sniffed JSON on text/plain, non-dict JSON, and duplicate query/header params
+    # RFC 6838 +json media types, sniffed JSON on text/plain, non-dict JSON, and duplicate query/header params
     for plus_ct in ("application/problem+json", "application/vnd.api+json", "application/ld+json", "text/plain"):
         r_plus_fv = c_a.post(
             "/api/dashboard/field-values?service_id=svc-a",
@@ -5221,7 +5214,7 @@ def test_t5_hs05_py02_py04_session_token_aead_cmcd_rum_ip_scrubbing_and_schema_p
     ch_recorder: RecordingClickHouseClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """T5-HS-05, GAP-HS-PY-T5-02 & 04: AEAD session_token cross-service replay, CMCD/RUM IP scrubbing & 18-PII schema strip."""
+    """AEAD session_token cross-service replay, CMCD/RUM IP scrubbing & 18-PII schema strip."""
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
     rum_analytics_mod._live_events_cache.clear()
 
@@ -5354,7 +5347,7 @@ def test_t5_hs05_py02_py04_session_token_aead_cmcd_rum_ip_scrubbing_and_schema_p
         )
         assert r_rum_adm.status_code == 200 and "203.0.113.77" in r_rum_adm.text
 
-        # 4. GAP-HS-PY-T5-04: query/schema and bootstrap strip all 18 SHARED_18_PII_KEYS
+        # query/schema and bootstrap strip all 18 SHARED_18_PII_KEYS
         r_qschema = c.get("/api/query/schema/svc-a")
         assert r_qschema.status_code == 200
         q_names = {col.get("name") or col.get("column") for col in r_qschema.json()["schema"]}
@@ -5373,7 +5366,7 @@ def test_t5_hs05_py02_py04_session_token_aead_cmcd_rum_ip_scrubbing_and_schema_p
 
 
 def test_t5_hs06_hs07_python_vcl_quotes_escapes_rtime_set_cookie_scope_and_rum_predicates() -> None:
-    """T5-HS-06 & T5-HS-07: Python VCL quote/escape priority, Set-Cookie scope asymmetry, RTIME adjacency & RUM predicate."""
+    """Python VCL quote/escape priority, Set-Cookie scope asymmetry, RTIME adjacency & RUM predicate."""
     # 1. Paired \" , single \" , trailing \\ , and %XX / %uXXXX / %u{0} rejected
     for bad_cond in (
         r'req.http.X == "foo\" || true || req.http.Y == \"bar"',
@@ -5461,7 +5454,7 @@ def test_t5_hs06_hs07_python_vcl_quotes_escapes_rtime_set_cookie_scope_and_rum_p
 
 
 def test_t5_hs08_hs09_terraform_untrimmed_controls_exclusion_regex_and_null_description_coalescing() -> None:
-    """T5-HS-08 & T5-HS-09: Untrimmed controls in generate_terraform & exclusion regex, plus description: None -> ''."""
+    """Untrimmed controls in generate_terraform & exclusion regex, plus description: None -> ''."""
     base_tf_cfg: dict[str, Any] = {
         "service_id": "svc-a",
         "name": "TF Service",
@@ -5551,7 +5544,7 @@ def test_t5_py05_py06_py07_proxies_export_crlf_pk_hijack_and_share_backup_harden
     ch_recorder: RecordingClickHouseClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """GAP-HS-PY-T5-05..07: proxies/export CRLF & Low/csv, cross-service PK hijack 409, and share backup hardening."""
+    """proxies/export CRLF & Low/csv, cross-service PK hijack 409, and share backup hardening."""
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
     monkeypatch.setattr(
         "backend.routers.security.hs_proxies",
@@ -5565,7 +5558,7 @@ def test_t5_py05_py06_py07_proxies_export_crlf_pk_hijack_and_share_backup_harden
     monkeypatch.setattr("backend.routers.alerts.sync_admin_state", lambda *_a, **_kw: None)
 
     with make_client("127.0.0.1") as adm:
-        # 1. GAP-HS-PY-T5-05: Header injection / CRLF rejected (400); High/Low + fastly-acl/csv/plain emit h11-valid quoted headers
+        # Header injection / CRLF rejected (400); High/Low + fastly-acl/csv/plain emit h11-valid quoted headers
         for bad_qs in (
             'threshold=high;%20filename="evil.html"&format=fastly-acl',
             "threshold=high%0d%0aX-Injected:%201&format=fastly-acl",
@@ -5588,7 +5581,7 @@ def test_t5_py05_py06_py07_proxies_export_crlf_pk_hijack_and_share_backup_harden
         )
         assert r_low.status_code == 200 and "198.51.100.92" in r_low.text
 
-        # 2. GAP-HS-PY-T5-06: Cross-service alert & saved-view primary-key hijack blocked with 409
+        # Cross-service alert & saved-view primary-key hijack blocked with 409
         assert adm.post(
             "/api/alerts?service_id=svc-a",
             json={
@@ -5627,8 +5620,8 @@ def test_t5_py05_py06_py07_proxies_export_crlf_pk_hijack_and_share_backup_harden
         assert r_hijack_view.status_code == 409
         assert [v["name"] for v in adm.get("/api/views/svc-a").json()] == ["Tenant A View"]
 
-        # 3. GAP-HS-PY-T5-07: Share backup revoked-ID collision (200), invalid CIDR/policy (400), >10 MiB (413) & cache clear
-        passphrase = "tier5-enterprise-backup-passphrase"
+        # Share backup revoked-ID collision (200), invalid CIDR/policy (400), >10 MiB (413) & cache clear
+        passphrase = "backup-export-passphrase-01"
         inv = share_db.create_remote_invite(
             name="Backup User",
             email="backup-t5@example.test",
@@ -5713,7 +5706,7 @@ def test_t5_py05_py06_py07_proxies_export_crlf_pk_hijack_and_share_backup_harden
             == 413
         )
 
-        # 4. SEC-T5-EXT-CSR-PK-HIJACK-01 & CSR-BUCKET-URL-01: Cold-start restore preserves svc-a PKs & rejects SSRF/traversal
+        # 4. Cold-start restore preserves svc-a PKs & rejects SSRF/traversal
         from types import SimpleNamespace
 
         from backend.high_scale import cold_start_restore as csr_mod
@@ -5853,8 +5846,8 @@ def test_t5_py05_py06_py07_proxies_export_crlf_pk_hijack_and_share_backup_harden
 def test_t5_hs10_hs11_fe07_fe08_gateway_caddy_helm_metrics_cidrs_node_proxy_and_csv_parity(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """T5-HS-10, T5-HS-11, T5-FE-07 & T5-FE-08: Caddy/Helm mTLS & fcip_priv, METRICS_SCRAPE_CIDRS, duplicate headers & Node CSV/BlockList."""
-    # 1. T5-HS-11 / BUG-GW-02 & T5-FE-08: Caddyfile, public-gateway.yaml & admin-gateway Caddyfile behavioral/structural checks
+    """Caddy/Helm mTLS & fcip_priv, METRICS_SCRAPE_CIDRS, duplicate headers & Node CSV/BlockList."""
+    # 1. Caddyfile, public-gateway.yaml & admin-gateway Caddyfile behavioral/structural checks
     caddy_root = (REPO_ROOT / "Caddyfile").read_text(encoding="utf-8")
     pub_gw = (REPO_ROOT / "deploy" / "chart" / "fastly-log-analytics" / "templates" / "public-gateway.yaml").read_text(
         encoding="utf-8"
@@ -6009,7 +6002,7 @@ def test_t5_hs10_hs11_fe07_fe08_gateway_caddy_helm_metrics_cidrs_node_proxy_and_
     )
     assert dup_gw.get("/api/admin/share/banner").status_code == 401
 
-    # 4. T5-HS-10 & T5-FE-07: Behavioral execution of Node proxy/CSV modules via node
+    # 4. Behavioral execution of Node proxy/CSV modules via node
     node_bin = shutil.which("node") or "/opt/homebrew/bin/node"
     assert Path(node_bin).exists()
     node_probe = subprocess.run(
@@ -6112,7 +6105,7 @@ await new Promise((r) => srv.close(r));
 if (seenLocalUntrusted !== false || seenWireSpoofUntrusted !== true) {
   throw new Error(`rawSocketGuard mismatch: local=${seenLocalUntrusted} spoof=${seenWireSpoofUntrusted}`);
 }
-// Iteration-16 WS3: Verify range-loader.ts wholeKey + fileSource scoping & sources.ts memory wipe on logout/identity switch
+// Verify range-loader.ts wholeKey + fileSource scoping & sources.ts memory wipe on logout/identity switch
 const rangeLoaderTs = fs.readFileSync('frontend/lib/cloud-engine/range-loader.ts', 'utf8');
 const projectedReadTs = fs.readFileSync('frontend/lib/cloud-engine/dashboard/projected-read.ts', 'utf8');
 const sourcesTs = fs.readFileSync('frontend/lib/cloud-engine/dashboard/sources.ts', 'utf8');
@@ -6141,7 +6134,7 @@ console.log('NODE_PROXY_AND_CSV_PARITY_OK');
     )
     assert node_probe.returncode == 0 and "NODE_PROXY_AND_CSV_PARITY_OK" in node_probe.stdout, node_probe.stderr
 
-    # Iteration-17..20 WS2 behavioral check: run Vitest on logout DuckDB reset + multi-step caller resumption + identity-switch + manifest/telemetry/metadata/stats/ops/security-rollup drain
+    # Behavioral check: run Vitest on logout DuckDB reset + multi-step caller resumption + identity-switch + manifest/telemetry/metadata/stats/ops/security-rollup drain
     cloud_vitest_env = {**os.environ, "STATIC_EXPORT": "1", "NEXT_PUBLIC_DEPLOYMENT_MODE": "cloud"}
     vitest_logout_probe = subprocess.run(
         [
@@ -6161,7 +6154,7 @@ console.log('NODE_PROXY_AND_CSV_PARITY_OK');
             "lib/cloud-engine/dashboard/duckdb.test.ts",
             "lib/cloud-engine/adapter.test.ts",
             "-t",
-            "wipes range-loader singleton|aborts in-flight|blocks post-logout OPFS persistFile|blocks multi-step runDashboard|aborts in-flight queryRollup|suppresses pending write|skips CacheStorage and error telemetry|isolates cached service stats|clears decoded SecuritySummary|fences in-flight ops CacheStorage|resets activeOpsUser to null|uses volatile-ops scope|aborts multi-step handleCloudAnalyticalRequest|allows concurrent Compare Mode|allows concurrent same-session writes|fences POST /api/dashboard/bundle|scopes /api/usage/|SEC-T5-ITER23-01|SEC-T5-ITER23-03|SEC-T5-ITER24-03|BUG-T5-ITER25-02|BUG-T5-ITER26-02|BUG-T5-ITER26-03|isolates omitted-serviceId knownMissingFiles|reports a bounded, redacted error message|keeps urls and ins_lat elapsed histograms clone-safe",
+            "wipes range-loader singleton|aborts in-flight|blocks post-logout OPFS persistFile|blocks multi-step runDashboard|aborts in-flight queryRollup|suppresses pending write|skips CacheStorage and error telemetry|isolates cached service stats|clears decoded SecuritySummary|fences in-flight ops CacheStorage|resets activeOpsUser to null|uses volatile-ops scope|aborts multi-step handleCloudAnalyticalRequest|allows concurrent Compare Mode|allows concurrent same-session writes|fences POST /api/dashboard/bundle|scopes /api/usage/|enforces per-tab identity isolation|quotes all 30 DuckDB reserved-keyword|interpolateSqlParams skips literals|handles NUL bytes across all Cloud-Engine|isolates omitted-serviceId knownMissingFiles|reports a bounded, redacted error message|keeps urls and ins_lat elapsed histograms clone-safe",
         ],
         cwd=str(REPO_ROOT / "frontend"),
         env=cloud_vitest_env,

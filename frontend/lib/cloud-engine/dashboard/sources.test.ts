@@ -1805,7 +1805,7 @@ describe("persistent Parquet store", () => {
     expect(seenFileServiceHeaders).toEqual(["svc-a"]);
     adminRead.release?.();
 
-    // Auditor Challenge 3: clearRequestLogCaches() with UNCHANGED (scope, serviceId, etag) must evict >64 KiB memoryFiles in RAM!
+    // clearRequestLogCaches() with UNCHANGED (scope, serviceId, etag) must evict >64 KiB memoryFiles in RAM!
     await clearRequestLogCaches();
     await getDuckDBEngine().reset();
     clearManifestCache();
@@ -1980,7 +1980,7 @@ describe("persistent Parquet store", () => {
     // Sign out Alice while both <65% fetchRange and whole-file fetchFile are in flight!
     await clearDashboardData();
 
-    // Auditor Challenge 3: prove inFlightRanges aborted immediately BEFORE releasing pendingDataGate!
+    // Prove inFlightRanges aborted immediately BEFORE releasing pendingDataGate!
     const rangeOutcome = await inFlightRangePromise;
     expect(rangeOutcome).toBe("REJECTED");
 
@@ -1998,7 +1998,7 @@ describe("persistent Parquet store", () => {
     expect(duckRowsAfter).toEqual([{ cnt: 0 }]);
     expect([...stores.keys()]).toEqual([]);
 
-    // Auditor Challenge 2 + Reviewer Challenge 1:
+    // Range abort semantics:
     // (a) Direct un-signaled fetchRange(file, 0, 64) aborts across clearDashboardData() without resetRangeLoaderCache signal.
     // (b) Same-tick re-entry after sole caller aborts existing inFlightRanges starts a fresh range read instead of reusing aborted controller.
     let directRangeCalls = 0;
@@ -2415,7 +2415,7 @@ describe("persistent Parquet store", () => {
       return [...dir.children.keys()];
     };
 
-    // 1. REPRO_C across clearDashboardData(): in-flight persistFile (with slow non-abort-cooperative fetch) must NOT write raw PII to OPFS!
+    // 1. Across clearDashboardData(): in-flight persistFile (with slow non-abort-cooperative fetch) must NOT write raw PII to OPFS!
     await setDashboardCacheIdentity("alice:admin");
     const fetchStarted1 = new Promise<void>((r) => {
       notifyPersistFetchStarted = r;
@@ -2447,7 +2447,7 @@ describe("persistent Parquet store", () => {
     expect([...opfsRootTree.keys()]).toEqual([]);
     expect(await globalThis.caches.keys()).toEqual([]);
 
-    // Also verify REPRO_C across setDashboardCacheIdentity("bob:analyst-no-pii"):
+    // Also verify persistFile isolation across setDashboardCacheIdentity("bob:analyst-no-pii"):
     await setDashboardCacheIdentity("alice:admin");
     const fetchStarted2 = new Promise<void>((r) => {
       notifyPersistFetchStarted = r;
@@ -2477,7 +2477,7 @@ describe("persistent Parquet store", () => {
     expect([...opfsRootTree.keys()]).toEqual([]);
     expect(await globalThis.caches.keys()).toEqual([]);
 
-    // 2. REPRO_A: StoreIndex.flush() already fired and awaiting openMeta() across clearDashboardData()
+    // 2. StoreIndex.flush() already fired and awaiting openMeta() across clearDashboardData()
     await setDashboardCacheIdentity("alice:admin");
     const idx = new StoreIndex();
     idx.touch("svc-alice/raw/first-file.parquet", 4);
@@ -2497,7 +2497,7 @@ describe("persistent Parquet store", () => {
     expect(await globalThis.caches.keys()).toEqual([]);
     expect([...stores.keys()]).toEqual([]);
 
-    // 3. REPRO_B: writeRollup with OPFS mock in flight across clearDashboardData() must NOT recordStoreError into flp-parquet-meta-v1!
+    // 3. writeRollup with OPFS mock in flight across clearDashboardData() must NOT recordStoreError into flp-parquet-meta-v1!
     await setDashboardCacheIdentity("alice:admin");
     const rollupSrc = browserSource("", { serviceId: "svc-alice" }, { cacheScope: "alice-scope" });
     const fakeRollup = {
@@ -2848,7 +2848,6 @@ describe("persistent Parquet store", () => {
     const { parquetWriteBuffer } = await import("hyparquet-writer");
     const { runDashboard: runInline } = await import("./engine");
     const { fetchManifest } = await import("./manifest");
-    const { getDuckDBEngine } = await import("./duckdb");
     const { clearDashboardData, setDashboardCacheIdentity } = await import("./client");
     const { OPFS_DIRECTORY } = await import("./store-index");
     const { clearCloudSessionKeys, openSessionToken, sealSessionToken } = await import("../sessions");
@@ -2927,7 +2926,7 @@ describe("persistent Parquet store", () => {
       return [...dir.children.keys()];
     };
 
-    // 1. V1c (SEC-T5-ITER18-01): runDashboard paused in addPending -> hasFile across clearDashboardData() must NOT write raw PII to OPFS!
+    // 1. Concurrent runDashboard paused in addPending -> hasFile across clearDashboardData() must NOT write raw PII to OPFS!
     await setDashboardCacheIdentity("alice:admin");
     const singletonSrc = browserSource("");
     pauseHasFileMatch = true;
@@ -2955,7 +2954,7 @@ describe("persistent Parquet store", () => {
     expect([...opfsRootTree.keys()]).toEqual([]);
     expect(await globalThis.caches.keys()).toEqual([]);
 
-    // 1b. V1a (SEC-T5-ITER18-01 REPRO_1): persistFile rejecting mid-logout without external signal abort must NOT proceed to openParquet!
+    // 1b. persistFile rejecting mid-logout without external signal abort must NOT proceed to openParquet!
     await setDashboardCacheIdentity("alice:admin");
     let releasePersistGate: () => void = () => {};
     let notifyPersistPaused: () => void = () => {};
@@ -2995,7 +2994,7 @@ describe("persistent Parquet store", () => {
     expect(openParquetCalls).toBe(0);
     expect(listOpfsFiles()).toEqual([]);
 
-    // 2. V2 (SEC-T5-ITER18-03a): persistFile 401 paused in storageEstimate() across clearDashboardData() must NOT re-create flp-parquet-meta-v1!
+    // 2. persistFile 401 paused in storageEstimate() across clearDashboardData() must NOT re-create flp-parquet-meta-v1!
     await setDashboardCacheIdentity("alice:admin");
     return401OnFile = true;
     pauseStorageEstimate = true;
@@ -3030,7 +3029,7 @@ describe("persistent Parquet store", () => {
     expect(await globalThis.caches.keys()).toEqual([]);
     expect([...stores.keys()]).toEqual([]);
 
-    // 3. V3 (SEC-T5-ITER18-03b): fetchManifest paused in persistManifestSnapshot cache.put across clearDashboardData() must be awaited before clearDashboardData resolves!
+    // 3. fetchManifest paused in persistManifestSnapshot cache.put across clearDashboardData() must be awaited before clearDashboardData resolves!
     await setDashboardCacheIdentity("alice:admin");
     pauseManifestPut = true;
     const putPaused = new Promise<void>((r) => {
@@ -3057,7 +3056,7 @@ describe("persistent Parquet store", () => {
     expect(clearResolvedWhilePutPending).toBe(false);
     expect(await globalThis.caches.keys()).toEqual([]);
 
-    // 4. V6 + dynamic cacheScope + durable session token key wipe + metadataCache (SEC-T5-ITER18-02):
+    // 4. Dynamic cacheScope + durable session token key wipe + metadataCache:
     const sampleSession = {
       ip: "203.0.113.55",
       ja4: null,

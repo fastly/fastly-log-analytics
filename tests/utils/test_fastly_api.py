@@ -1075,7 +1075,7 @@ def test_load_vcl_authenticates_only_at_the_edge():
 
 @pytest.mark.security_regression
 def test_load_vcl_x_amz_date_rounds_seconds_to_minute_boundary():
-    """Finding 006: a per-request ``x-amz-date`` makes every concurrent
+    """A per-request ``x-amz-date`` makes every concurrent
     request to the same FOS object produce a unique SigV4 signature, which
     defeats Fastly's per-(URL, method) collapsed-forwarding / request
     coalescing — instead of one in-flight fetch serving an entire burst,
@@ -1094,10 +1094,8 @@ def test_load_vcl_x_amz_date_rounds_seconds_to_minute_boundary():
     assignment = amz_lines[0]
     # The fix replaces ``%S`` (per-second) with literal ``00`` so all
     # requests within a minute produce the same signed timestamp.
-    assert "%H%M00Z" in assignment, (
-        f"x-amz-date strftime format must pin seconds to 00 (finding 006); got: {assignment!r}"
-    )
-    # Negative: the pre-fix per-second ``%S`` form must NOT remain.
+    assert "%H%M00Z" in assignment, f"x-amz-date strftime format must pin seconds to 00; got: {assignment!r}"
+    # Negative: the unrounded per-second ``%S`` form must NOT remain.
     assert 'strftime({"%Y%m%dT%H%M%SZ"}, now);' not in vcl, (
         "unrounded x-amz-date strftime still present — fix not applied"
     )
@@ -3215,10 +3213,9 @@ def test_ensure_fos_access_key_emits_status_callbacks_on_recreate():
 def test_provisioning_tracker_records_create_bucket_to_usage_log():
     """The headline pin: when service_id is supplied, every S3 call
     made during ``ensure_fos_bucket`` lands in usage_log via
-    ``metadata_db.log_usage_calls``. Pinned because provisioning ops
-    were silently dropped pre-fix — the wrapper did not exist, so
-    head_bucket / create_bucket attempts never appeared in any
-    dashboard, hiding a class of cost from the operator."""
+    ``metadata_db.log_usage_calls``. Pinned so provisioning ops are
+    never silently dropped — otherwise head_bucket / create_bucket
+    attempts never appear in any dashboard, hiding cost from the operator."""
     fake_s3 = MagicMock()
     fake_s3.head_bucket.side_effect = ClientError({"Error": {"Code": "404", "Message": "x"}}, "HeadBucket")
     fake_s3.create_bucket.return_value = {"ResponseMetadata": {"HTTPStatusCode": 200}}

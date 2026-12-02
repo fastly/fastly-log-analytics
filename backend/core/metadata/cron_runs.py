@@ -997,7 +997,7 @@ def adaptive_stale_minutes(
     safety_multiplier: float = 2.0,
     max_minutes: int = 1440,
 ) -> int:
-    """SRE-22: widen (never narrow) ``default_minutes`` to this service's own
+    """Widen (never narrow) ``default_minutes`` to this service's own
     p95 gap between non-empty ingests, so a low-traffic service's organic
     quiet periods don't trip ``/api/health``'s staleness probe. See
     ``backend.main.health_check``.

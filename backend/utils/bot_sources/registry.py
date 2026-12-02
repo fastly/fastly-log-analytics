@@ -746,7 +746,7 @@ def extract_entry_referral_stems(entry: dict[str, Any]) -> set[str]:
     return stems
 
 
-# R-1: drain the matcher + source caches between tests. Both are
+# Drain the matcher + source caches between tests. Both are
 # mtime-revalidated in prod but tests use a sandboxed FS that doesn't
 # share inodes across runs — leaks would surface as cross-test
 # matcher state.

@@ -1,4 +1,4 @@
-"""R-13 helper: launch the FastAPI backend with sandboxed DATA_* paths.
+"""Launch the FastAPI backend with sandboxed DATA_* paths for contract tests.
 
 With CONTRACT_CONFIGS_DIR / CONTRACT_DATA_DIR set, require sibling configs/
 and data/ directories, change CWD to their sandbox parent, and redirect config

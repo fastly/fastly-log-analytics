@@ -1,5 +1,5 @@
 /**
- * R-3c journey: analyst share-login.
+ * Analyst share-login lockout and flow tests.
  *
  * Lockout traffic uses a separate simulated loopback client through the
  * isolated backend's trusted local proxy boundary. Locking the shared browser
@@ -15,7 +15,7 @@
  *   2. Happy path — seed a passcode via the test-only seed route,
  *      POST to /share-login, assert the cookie is set, navigate to
  *      /dashboard, assert data loads. Skipped here when the seeding
- *      route isn't wired (Phase 3 adds it as a follow-up); leaves a
+ *      route isn't wired; leaves a
  *      placeholder test to keep the file honest about scope.
  */
 import AxeBuilder from '@axe-core/playwright'

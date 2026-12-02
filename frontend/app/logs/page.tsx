@@ -12,7 +12,7 @@ import { queryKeys } from "@/lib/api"
 // HydrationBoundaries so the Cron Jobs grid and Recent Cron Activity table
 // render without paying client round-trips or shifting layout on cold load.
 //
-// Failure path mirrors Phase V / X: SSR helpers return null on
+// Failure path is non-fatal: SSR helpers return null on
 // timeout / non-2xx, client useQuery picks up unchanged.
 //
 // force-dynamic because the fetcher reads cookies + Caddy marker

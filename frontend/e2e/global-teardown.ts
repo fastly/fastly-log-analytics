@@ -1,5 +1,5 @@
 /**
- * R-3a: kill the spawned backend + remove the tmp configs/data sandbox.
+ * Kill the spawned backend + remove the tmp configs/data sandbox.
  */
 import type { ChildProcess } from 'node:child_process'
 import { rmSync } from 'node:fs'

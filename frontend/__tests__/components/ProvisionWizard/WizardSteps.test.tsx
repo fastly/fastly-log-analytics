@@ -1744,7 +1744,7 @@ describe('DeleteDataDialog & TeardownDialog', () => {
 
 })
 
-describe('SEC-22 Item #6 — ProvisionWizard generated flags & collision-retry signaling', () => {
+describe('ProvisionWizard generated flags & collision-retry signaling', () => {
   it('marks fos_bucket_generated and cdn_domain_generated true on validate defaults and sends them in runDeploy', () => {
     let current = { ...INITIAL_CONFIG }
     const setConfig = vi.fn((updater: (prev: typeof INITIAL_CONFIG) => typeof INITIAL_CONFIG) => {

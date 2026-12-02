@@ -366,7 +366,7 @@ def test_resolve_archive_manifest_ids_queries_postgres_and_filters_stems(monkeyp
         def fetchall(self):
             return [
                 ("m1", "s3://archive/stem_one.parquet"),
-                ("m1_dup", "s3://archive/stem_one.parquet"),
+                ("m2_dup", "s3://archive/stem_one.parquet"),
                 ("fallback_manifest_id", "s3://bucket/prefixed/stem_two.parquet"),
                 ("../evil", "s3://archive/../evil.parquet"),
                 ("bad{brace", "s3://archive/bad{brace.parquet"),

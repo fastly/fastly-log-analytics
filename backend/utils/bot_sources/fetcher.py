@@ -15,7 +15,6 @@ from backend.utils.http import _DEFAULT_UA
 from backend.utils.telemetry import atomic_write_json
 
 from .registry import (
-    _CACHE_DIR,  # noqa: F401
     BOT_SOURCES,
     _cache_path,
     _compiled_ip_feeds,

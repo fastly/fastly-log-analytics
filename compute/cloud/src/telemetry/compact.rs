@@ -1,5 +1,4 @@
-//! `log_compact`: merges a closed day's operational window files into `compact=` chunks
-//! (design spec 2026-10-30, §4).
+//! `log_compact`: merges a closed day's operational window files into `compact=` chunks.
 //!
 //! `compact={a}-{b}-c{nsrc}-n{rows}-{tags}.parquet` sits in the `day=DD/` folder. `tags` is the
 //! sorted 16-hex-digit FNV-1a hash of every source window's file name, so the key itself records

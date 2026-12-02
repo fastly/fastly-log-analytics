@@ -67,10 +67,6 @@ A `partial` outcome is a stage that stopped at its execution budget (calls, wall
 
 Field details are in [clock.md](clock.md).
 
-## TODOs
-
-Cross-cutting items (plan checkboxes, the wanted tick view and per-tick counters) are in [clock.md](clock.md). Job-specific items are in each file.
-
 ## Code
 
 - `compute/cloud/src/admin/schedule.rs`: the Core Cache dispatcher's claim, due rules, sleep TTL (`next_ttl_s`), and release.

@@ -201,8 +201,6 @@ export function getSystemNavigation(cloudMode: boolean) {
   ]
 }
 
-export const SYSTEM_NAVIGATION = getSystemNavigation(IS_CLOUD_MODE)
-
 export const CLOUD_PRUNED_NAV_HREFS = new Set<string>([
   '/high-scale/request-facts',
   '/alerts',

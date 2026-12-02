@@ -682,7 +682,6 @@ describe("networkFromRollup", () => {
     rttHist.buckets.set(45, 4);
     const rttBytes = rttHist.toBytes()!;
     const hourStart = Math.floor(T0 / 3_600_000) * 3_600_000;
-    const hourEnd = hourStart + 3_600_000;
     const t = new Date(hourStart);
     const summaryBuf = parquetWriteBuffer({
       kvMetadata: [{ key: "flp_summary", value: "3" }],

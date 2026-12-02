@@ -174,7 +174,7 @@ export function buildFiltersPayload(filters: FilterPill[]): FiltersPayload {
     }
 
     if (!payload[targetKey]) {
-      payload[targetKey] = { mode: f.mode as any, values: [] };
+      payload[targetKey] = { mode: f.mode as FilterSpec['mode'], values: [] };
     }
     payload[targetKey].values.push(f.value);
   })

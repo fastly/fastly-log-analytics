@@ -1,6 +1,6 @@
 'use client'
 
-import React, { Suspense, useMemo } from 'react'
+import React, { Suspense } from 'react'
 import Link from 'next/link'
 import { useSearchParams } from 'next/navigation'
 import { parseAsString, useQueryState } from 'nuqs'
@@ -30,19 +30,11 @@ import { Badge } from '@/components/ui/badge'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button, buttonVariants } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
-import { OBJECT_TYPE_LABELS } from '@/app/streaming/_sections/StreamingClient'
 import { formatDuration, CHART_COLORS } from '@/lib/utils'
 import {
   useStreamAggregates,
-  type BitrateShifts,
-  type BitrateTier,
-  type BufferBucket,
-  type NetworkPoint,
-  type ObjectTypeDist,
   type StarvationEvent,
   type StreamAggregates,
-  type StreamRow as Row,
-  type StreamSummary,
   type TimelinePoint,
 } from './_components/streamAggregates'
 

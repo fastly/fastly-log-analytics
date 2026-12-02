@@ -546,7 +546,7 @@ fn raw_delete_requeues_manifests_it_could_not_delete() {
     assert_eq!(processed_ips(&fake), ["a", "a"]);
 }
 
-/// F5 and the 1 s dispatcher: the front service's `/_tick` and `/_flush` probes reach flp every
+/// Dispatcher cadence: the front service's `/_tick` and `/_flush` probes reach flp every
 /// second, fast-forwarded over a 52-files-per-period load with a 60 s log period.
 mod simulation {
     use super::*;
@@ -1023,7 +1023,7 @@ mod simulation {
     }
 }
 
-/// Task 22.2: closed hours' window summaries merge into hour bundles, closed days into day
+/// Closed hours' window summaries merge into hour bundles, closed days into day
 /// bundles, bounded per execution and resumable.
 mod summary_bundles {
     use super::*;
@@ -3386,8 +3386,7 @@ fn a_burst_backlog_writes_one_summary_file_per_closed_window() {
 }
 
 #[test]
-fn coex_iter24_02_retention_sweeps_expired_cmcd_summary_windows_and_skips_prefix_on_request_sweep()
-{
+fn retention_sweeps_expired_cmcd_summary_windows_and_skips_prefix_on_request_sweep() {
     let fake = Fake::new(BASE + 40 * DAY);
     let expired_hour = ingest::hour_dir(BASE);
     let fresh_hour = ingest::hour_dir(BASE + 20 * DAY);

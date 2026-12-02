@@ -466,7 +466,7 @@ describe("readLogs request sharing", () => {
     await workerSrc.fetchFile("processed/ops/audit_log/part-worker.parquet");
     expect([...bucketEntries.keys()]).toEqual(["flp-ops-parquet-v1:alice:admin"]);
 
-    // 4. BUG-T5-ITER25-01: Colon-bearing user.id values must NOT collide, lose segments across hops, or drop -no-pii!
+    // 4. Colon-bearing user.id values must NOT collide, lose segments across hops, or drop -no-pii!
     bucketEntries.clear();
     await setDashboardCacheIdentity("org:alice:analyst-no-pii");
     await clientMod.syncOpsCacheForSession({
@@ -540,7 +540,7 @@ describe("readLogs request sharing", () => {
       role: "analyst_masked",
     });
 
-    // BUG-T5-ITER26-02 (dashboardRoleForUser): colon-bearing dashId without a known role suffix ("org:alice")
+    // colon-bearing dashId without a known role suffix ("org:alice")
     // must NOT treat "alice" as user "org"'s role, and legacy roles normalize to "analyst_masked":
     await clientMod.clearOpsCaches();
     await setDashboardCacheIdentity("org:alice");

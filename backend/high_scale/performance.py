@@ -37,8 +37,6 @@ from backend.repositories.utils.response_cache import (
 from backend.repositories.utils.response_shaping import (
     PERF_TTL_BUCKETS,
     chart_interval_seconds,
-    float_or_zero,
-    shape_latency_percentiles,
     shape_perf_scatter_row,
     shape_perf_top_url_row,
     shape_perf_ttl_dist_rows,
@@ -267,10 +265,6 @@ def _weighted(column: str, count_column: str = "latency_count") -> str:
     return f"sum({column} * {count_column}) / nullIf(sum(if({column} IS NOT NULL, {count_column}, 0)), 0)"
 
 
-def _optional_float(value: Any) -> float:
-    return float_or_zero(value)
-
-
 def _merged_percentile(index: int, legacy_column: str) -> str:
     return (
         f"if(sumArray(latency_sk_w) > 0, "
@@ -329,10 +323,6 @@ def _facts_percentile_rows(
         f"ORDER BY {sort_column} DESC NULLS LAST, value ASC LIMIT {{limit:UInt32}}",
         {**params, "limit": _TOP_N},
     )
-
-
-def _latency_row(row: Mapping[str, Any]) -> dict[str, Any]:
-    return shape_latency_percentiles(row)
 
 
 def _asn_rows(service: HighScaleService, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:

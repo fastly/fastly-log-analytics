@@ -252,13 +252,12 @@ def rum_vcl_fingerprint(logging_service_id: str, cfg: dict[str, Any] | None = No
     Covers BOTH the Phase 1 snippets (recv beacon + deliver cookie) and the
     Phase 3 Faro asset-fetch snippets (asset routing, SigV4 object-path
     rewrite, fetch-cache policy) — the latter is where a pinned
-    ``faro_version`` actually surfaces in generated VCL. Before this fix
-    (F-4 audit finding) this function called ``generate_rum_vcl()`` alone,
-    whose Phase 1 output never varies with ``faro_version`` at all — the
-    fingerprint was structurally incapable of detecting drift in the faro
-    snippets, e.g. a service whose VCL was generated with
-    ``faro_version=None`` (never reconciled after a version was pinned)
-    would report no drift.
+    ``faro_version`` actually surfaces in generated VCL. Previously this
+    function called ``generate_rum_vcl()`` alone, whose Phase 1 output never
+    varies with ``faro_version`` — the fingerprint was structurally incapable
+    of detecting drift in the faro snippets, e.g. a service whose VCL was
+    generated with ``faro_version=None`` (never reconciled after a version was
+    pinned) would report no drift.
 
     Args:
         logging_service_id: Fastly service ID.
@@ -332,8 +331,8 @@ def _purge_faro_surrogate_key(logging_service_id: str, token: str) -> None:
     """Fire-and-forget surrogate-key purge on the logging service after a Faro bundle upload.
 
     Purges on ``logging_service_id`` — NOT the CDN service fronting FOS for
-    log downloads (F-1 audit finding). ``Surrogate-Key: rum-faro-sdk`` is
-    set only in the RUM fetch-cache snippet
+    log downloads. ``Surrogate-Key: rum-faro-sdk`` is set only in the RUM
+    fetch-cache snippet
     (``backend.core.fastly.rum_provisioning._generate_faro_fetch_vcl``),
     which is deployed to the instrumented *logging* service by
     ``reconcile_vcl_state(logging_service_id, ...)`` — it never exists on
@@ -342,8 +341,8 @@ def _purge_faro_surrogate_key(logging_service_id: str, token: str) -> None:
 
     Deliberately duplicated (not imported) from
     ``backend.cron.jobs.rum_sync._faro_purge_surrogate_key`` — provision code
-    must not import from cron modules (see task-6 report). Keep both in sync
-    if the purge shape ever changes, including this never-raise contract: a
+    must not import from cron modules (enforced by import-linter). Keep both
+    in sync if the purge shape ever changes, including this never-raise contract: a
     missing service id/token or a purge failure must never surface here —
     the upload/reconcile this purge follows has already succeeded, and a
     stale cache is a warning, not a failed upgrade. Callers may still wrap
@@ -477,7 +476,7 @@ def enable_rum(
         claim_feature_fields(target, "rum")
         _set_faro_version(target, resolved_faro_version)
         # Computed AFTER faro_version is set above: rum_vcl_fingerprint's hash
-        # depends on the pinned version (F-4 fix), so it must be derived from
+        # depends on the pinned version, so it must be derived from
         # the state about to be deployed, not a read from before the version was set.
         target["rum_vcl_sha"] = rum_vcl_fingerprint(logging_service_id, target)
 
@@ -554,8 +553,8 @@ def enable_rum(
 
     # Step 6: Upload RUM tracker JS to FOS now that the VCL is actually live
     # and serving /js/faro-sdk.js — deliberately AFTER a successful
-    # reconcile, never before. Publishing the tracker earlier (the pre-fix
-    # ordering) would point browsers at a route that doesn't exist yet.
+    # reconcile, never before. Publishing the tracker earlier would
+    # point browsers at a route that doesn't exist yet.
     # The asset-fetch VCL snippet (backend/core/fastly/client.py)
     # routes client requests from GET /js/rum.js to /rum/rum-tracker.js on
     # FOS. This path MUST match the upload path (rum_assets.py:
@@ -613,8 +612,8 @@ def upgrade_faro_version(
     config, then reconciles VCL state so the deployed routing matches. On
     upload or reconcile failure, config is rolled back to the previous
     ``faro_version`` so it never claims a version that isn't actually
-    deployed (Task 3's cron and the status endpoint both trust this
-    invariant). A best-effort surrogate-key purge and old-version cleanup
+    deployed (both the sync cron and status endpoint trust this invariant). A
+    best-effort surrogate-key purge and old-version cleanup
     follow a successful reconcile; neither failure fails the upgrade.
 
     Deliberately does NOT call ``upload_rum_tracker_js``: the tracker body
@@ -726,11 +725,11 @@ def upgrade_faro_version(
     # Step 2.5: Refresh the stored VCL fingerprint once the new version is
     # actually live. Without this, /rum/status's vcl_drift would read
     # "drifted" forever after every upgrade — rum_vcl_fingerprint's hash
-    # depends on faro_version (F-4 fix), so the fingerprint stored at the
+    # depends on faro_version, so the fingerprint stored at the
     # last enable/upgrade (the OLD version) would never again match the
     # generator's current output (the NEW version) even though the VCL is
     # correctly reconciled. Gated on activation for the same reason as the
-    # cleanup below (F-6): with activate=False the live VCL still serves the
+    # cleanup below: with activate=False the live VCL still serves the
     # old version, so the stored fingerprint must keep reflecting that.
     if result.activated_version is not None:
 
@@ -756,11 +755,10 @@ def upgrade_faro_version(
             status_cb(f"⚠️  Purge failed (non-blocking): {e}")
 
     # Step 4: Best-effort cleanup of now-stale bundle versions in FOS — only
-    # once the new version is actually live (F-6 audit finding). With
-    # activate=False the draft was validated but never activated, so the
-    # OLD bundle is still what the live VCL serves; deleting it here would
-    # take down production while config already claims the new,
-    # not-yet-live pin.
+    # once the new version is actually live. With activate=False the draft was
+    # validated but never activated, so the OLD bundle is still what the live
+    # VCL serves; deleting it here would take down production while config
+    # already claims the new, not-yet-live pin.
     if result.activated_version is not None:
         asyncio.run(cleanup_old_faro_versions(logging_service_id, keep_current=True))
 

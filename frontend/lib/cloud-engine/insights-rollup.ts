@@ -94,7 +94,7 @@ const INS_IP_DETECTORS = ["credential_enumeration", "content_discovery"] as cons
 const hasBotnetSketch = (rollup: Rollup): boolean =>
   Boolean(rollup.present?.has("all_fields_ip/ja4") || rollup.present?.has("all_fields_ip/ja3"));
 
-/** Detectors whose rollup fields are missing from pre-Phase-2 summaries and cannot run from summaries alone. */
+/** Detectors whose rollup fields are missing from legacy summaries and cannot run from summaries alone. */
 export function insightsSchemaUnevaluatedDetectors(rollup: Rollup): ReadonlySet<string> {
   const out = new Set<string>();
   if (!rollupGroup(rollup, "shield_routes", "route")) out.add("shield_path_degradation");

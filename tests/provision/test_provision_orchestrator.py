@@ -2454,7 +2454,7 @@ def test_write_only_dictionary_parity():
 
 @pytest.mark.security_regression
 @pytest.mark.no_postgres
-def test_sec14_rum_tracker_js_escapes_script_and_string_breakout(monkeypatch) -> None:
+def test_rum_tracker_js_escapes_script_and_string_breakout(monkeypatch) -> None:
     monkeypatch.setattr(svcconfig, "load_config", lambda _sid: {})
     injected_sid = "svc'; globalThis.pwned = 1; //</script><script>alert(1)</script>&x=1"
     injected_beacon = "/rum-beacon'); globalThis.pwned = 2; //</script><script>alert(1)</script>"
@@ -2519,7 +2519,7 @@ process.stdout.write(JSON.stringify({ pwned: sandbox.pwned, calls }));
 
 @pytest.mark.security_regression
 @pytest.mark.no_postgres
-def test_sec14_rum_tracker_js_blocks_capture_flag_injection_none_and_format_leak(monkeypatch) -> None:
+def test_rum_tracker_js_blocks_capture_flag_injection_none_and_format_leak(monkeypatch) -> None:
     monkeypatch.setattr(
         svcconfig,
         "load_config",

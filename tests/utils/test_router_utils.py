@@ -355,9 +355,9 @@ def test_query_errors_async_exception_mapping(raised, expected_status, expected_
 def test_raise_internal_does_not_leak_exception_string_to_client(caplog):
     """Server-side log captures the traceback (operators can triage); the
     HTTPException detail returned to the client carries ONLY a generic
-    ``code`` and an ``error_id`` for correlation. Pinned because the v2.0
-    audit found 8 routers that interpolated ``str(e)`` directly into
-    HTTPException.detail — when the exception originates in
+    ``code`` and an ``error_id`` for correlation. Pinned because routers
+    must never interpolate ``str(e)`` directly into HTTPException.detail
+    — when the exception originates in
     ``backend.core.fastly.client.fastly()`` that ``str(e)`` includes
     the upstream Fastly response body (potentially internal hostnames,
     token fragments, etc.). Re-introducing that pattern would re-open
@@ -1013,9 +1013,8 @@ def test_valid_user_queries_pass(con, sql):
         ("SELECT * FROM postgres_scan('host=evil', 'public', 't')", "postgres_scan"),
         ("SELECT * FROM sqlite_scan('/tmp/x.db', 't')", "sqlite_scan"),
         ("SELECT * FROM iceberg_scan('/tmp/iceberg')", "iceberg_scan"),
-        # Regression for audit finding 014: parquet_scan / parquet_metadata
-        # / parquet_schema / parquet_kv_metadata are table-function aliases that
-        # bypassed the denylist before. They must be rejected for the same
+        # parquet_scan / parquet_metadata / parquet_schema / parquet_kv_metadata
+        # are table-function aliases that must be rejected for the same
         # reason as read_parquet (arbitrary path → exfil).
         ("SELECT * FROM parquet_scan('/etc/passwd.parquet')", "parquet_scan"),
         ("SELECT * FROM parquet_metadata('/tmp/x.parquet')", "parquet_metadata"),
@@ -1029,14 +1028,13 @@ def test_blocked_functions_rejected(con, sql, blocked_function):
     assert exc.value.reason == f"function_denylist:{blocked_function}"
 
 
-# ── REGRESSION (C1): denylist→allowlist for table functions ─────────────────
+# ── Table-function allowlist vs. denylist ───────────────────────────────────
 #
-# The pre-fix gate was a function-NAME denylist. SQL engines ship file/
-# external-resource table functions that were never in that list, so an
-# authenticated analyst could read arbitrary server files and other tenants'
-# databases through /api/query. The fix adds (a) a static name-prefix
-# denylist and (b) a table-function ALLOWLIST derived from the live engine's
-# function catalog. These tests pin both halves.
+# Prior denylisting left file/external-resource table functions exposed,
+# so an authenticated analyst could read arbitrary server files and other
+# tenants' databases through /api/query. The validator enforces (a) a
+# static name-prefix denylist and (b) a table-function ALLOWLIST derived
+# from the live engine's function catalog. These tests pin both halves.
 
 
 @pytest.mark.parametrize(
@@ -1208,8 +1206,8 @@ def test_multi_statement_rejected(con):
 
 
 def test_injection_classic_attempted(con):
-    """The original audit attack vector: prepended ATTACH after the
-    legitimate SELECT. Must be caught by either the multi-statement check
+    """Classic injection vector: prepended ATTACH after the legitimate SELECT.
+    Must be caught by either the multi-statement check
     or the statement-type check on the ATTACH branch."""
     with pytest.raises(SQLValidationError):
         validate_user_sql("SELECT 1; ATTACH '/etc/passwd' AS x", parser_con=con)
@@ -1242,7 +1240,7 @@ def test_empty_or_whitespace_input_rejected(con, sql):
         validate_user_sql(sql, parser_con=con)
 
 
-# ── SHOW_REF reject & allowed_tables per-call allowlist (audit F-8/9/10) ────
+# ── SHOW_REF reject & allowed_tables per-call allowlist ──────────────────────
 
 
 @pytest.mark.parametrize(
@@ -1308,10 +1306,10 @@ def test_allowed_tables_permits_valid_queries(con, sql, allowed):
         ("SELECT * FROM (SELECT count(*) FROM logs_other) AS sub", frozenset({"logs"})),
         # A JOIN against a foreign table must be rejected.
         ("SELECT * FROM logs a JOIN logs_other b ON a.id = b.id", frozenset({"logs"})),
-        # Finding 009 (run 80e9f210): a CTE declared in an INNER subquery must not whitelist its name
+        # A CTE declared in an INNER subquery must not whitelist its name
         # for a SIBLING outer reference, which resolves to the real base table.
         ("SELECT * FROM logs_other, (WITH logs_other AS (SELECT 1) SELECT * FROM logs_other) sub", frozenset({"logs"})),
-        # Finding 017 (run 80e9f210): a same-named CTE must not excuse a schema/catalog-qualified
+        # A same-named CTE must not excuse a schema/catalog-qualified
         # reference — ``main.logs_other`` resolves to the base table, not the CTE.
         ("WITH logs_other AS (SELECT 1) SELECT * FROM main.logs_other", frozenset({"logs"})),
         # CTE expansion only whitelists the declared alias names — not an unrelated foreign table.
@@ -1326,8 +1324,8 @@ def test_allowed_tables_blocks_foreign_references(con, sql, allowed):
 
 # ── escape_sql_literal characterization tests (security) ───────────────
 #
-# These tests target the REAL attack vectors enumerated in the v6
-# remediation doc, not just the happy path. They round-trip the escaped
+# These tests target the REAL smuggling vectors against SQL string escaping,
+# not just the happy path. They round-trip the escaped
 # value back through a real SQL parser, so any future bug in the escape
 # function fails the test instead of silently allowing a known attack shape.
 
@@ -1349,7 +1347,7 @@ def _roundtrip(con: sqlite3.Connection, value: str) -> str:
             " CREATE MACRO ignore(records, filename, columns, ignore_errors) AS NULL;"
             " CREATE TABLE pwned AS SELECT 1 AS flag;"
             " SELECT ignore(--"
-        ),  # exact payload shape from the audit's proof-of-concept
+        ),  # compound multi-statement smuggling payload
         r"a\nb\tc\\d",  # backslash is literal in standard SQL
         "a\tb\nc",  # control chars pass through unchanged
         "café'résumé",  # multibyte UTF-8 with U+0027
@@ -1389,12 +1387,12 @@ def test_escape_rejects_non_string(bad_input):
 @pytest.mark.parametrize(
     ("sql", "reason"),
     [
-        # Finding 010: Ensure query() table function is blocked.
+        # Ensure query() table function is blocked.
         ("SELECT * FROM query('SELECT * FROM pg_shadow')", "function_denylist:query"),
-        # Finding 029: Ensure table names containing slashes, backslashes, or dots (replacement scans) are rejected.
+        # Ensure table names containing slashes, backslashes, or dots (replacement scans) are rejected.
         ("SELECT * FROM '/etc/passwd'", "catalog_blocklist:table_name_path"),
         ("SELECT * FROM 'data.parquet'", "catalog_blocklist:table_name_path"),
-        # Finding 011: Ensure query_table() table function is blocked.
+        # Ensure query_table() table function is blocked.
         ("SELECT * FROM query_table('my_table')", "function_denylist:query_table"),
     ],
 )

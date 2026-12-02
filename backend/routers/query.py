@@ -76,13 +76,6 @@ def _redact_paths(msg: str) -> str:
     return redact_error_text(msg)
 
 
-def _console_masked(analyst_session: object) -> bool:
-    """Masked identity unless the role or legacy policy explicitly allows unmasked access."""
-    from backend.high_scale.query import console_masked
-
-    return console_masked(analyst_session)
-
-
 def _resolve_query_client_and_tables(
     analyst_session: object | None,
     high_scale_service: object,

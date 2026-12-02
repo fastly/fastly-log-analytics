@@ -36,7 +36,7 @@ const KEYS = new Set([
   "shield_routes/route",
 ]);
 
-/** Keys `present` in every v3 summary that has the Phase-2 /insights groups. */
+/** Keys `present` in every v3 summary that has the full `/insights` rollup groups. */
 const PRESENT = [
   "dims/city", "dims/proto", "dims/oip",
   "ins_url/url", "ins_ip/ip", "ins_ip/ip_win",

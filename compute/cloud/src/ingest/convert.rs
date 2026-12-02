@@ -128,7 +128,7 @@ pub struct CustomColumn {
 }
 
 /// The request table's columns for one service: every catalog column, then each custom field
-/// that is committed or enabled (master plan 8B-R). A disabled committed field stays a null
+/// that is committed or enabled. A disabled committed field stays a null
 /// column, so the schema never shrinks once a field is locked. A logged field of an unsupported
 /// type is a [`CustomColumn::slot_only`] entry.
 pub fn custom_columns(log_fields: &Value) -> Vec<CustomColumn> {

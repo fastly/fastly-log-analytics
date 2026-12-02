@@ -122,8 +122,8 @@ def is_real_clickhouse_client(client: Any) -> bool:
     return hasattr(client, "_http") and "MockTransport" not in type(client._http._transport).__name__
 
 
-def is_opt27_ch(client: Any) -> bool:
-    """Return True when Opt-27 real-ClickHouse paths should run outside pytest."""
+def is_live_clickhouse_client(client: Any) -> bool:
+    """Return True when real-ClickHouse optimized SQL paths should run outside pytest."""
     return is_real_clickhouse_client(client) and not os.getenv("PYTEST_CURRENT_TEST")
 
 

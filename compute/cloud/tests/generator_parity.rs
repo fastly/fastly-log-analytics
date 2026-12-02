@@ -818,7 +818,7 @@ fn cloud_endpoints_never_use_a_period_below_one_minute() {
 }
 
 #[test]
-fn sec16_rum_fos_request_scrubbing_and_sigv4_backend_path_guard() {
+fn rum_fos_request_scrubbing_and_sigv4_backend_path_guard() {
     let templates: Value =
         serde_json::from_str(include_str!("../vcl/capture/templates.json")).unwrap();
     assert!(templates["scrub_headers"]
@@ -906,7 +906,7 @@ fn sec16_rum_fos_request_scrubbing_and_sigv4_backend_path_guard() {
                 ));
             }
             let tmp = std::env::temp_dir().join(format!(
-                "flp-sec16-{logging_enabled}-{rum_enabled}-{}.vcl",
+                "flp-rum-fos-{logging_enabled}-{rum_enabled}-{}.vcl",
                 std::process::id()
             ));
             std::fs::write(&tmp, &vcl).unwrap();
@@ -926,7 +926,7 @@ fn sec16_rum_fos_request_scrubbing_and_sigv4_backend_path_guard() {
 }
 
 #[test]
-fn sec20ab_vcl_condition_and_log_expression_validators_block_breakouts_and_exfiltration() {
+fn vcl_condition_and_log_expression_validators_block_breakouts_and_exfiltration() {
     let valid_conditions = [
         "",
         "req.method == \"GET\"",
@@ -1122,7 +1122,7 @@ fn sec20ab_vcl_condition_and_log_expression_validators_block_breakouts_and_exfil
 }
 
 #[test]
-fn sec21_vcl_validators_block_setcookie_rtime_adjacency_unary_table_and_unicode_percent_null() {
+fn vcl_validators_block_setcookie_rtime_adjacency_unary_table_and_unicode_percent_null() {
     let parity_bad = [
         "setcookie.get_value_by_name(resp, \"sid\")",
         "setcookie.delete_by_name(resp, \"rum_cid\")",

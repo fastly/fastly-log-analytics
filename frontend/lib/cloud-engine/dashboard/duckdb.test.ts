@@ -135,7 +135,7 @@ describe("DuckDB browser assets", () => {
     await engine.reset();
   });
 
-  it("quotes all 30 DuckDB reserved-keyword custom field names in views, card stats, bounded qualify, and selective Parquet scans (SEC-T5-ITER23-03)", async () => {
+  it("quotes all 30 DuckDB reserved-keyword custom field names in views, card stats, bounded qualify, and selective Parquet scans", async () => {
     const reservedCustomIds = [
       "desc",
       "asc",
@@ -246,7 +246,7 @@ describe("DuckDB browser assets", () => {
     await engine.reset();
   });
 
-  it("SEC-T5-ITER24-03: interpolateSqlParams skips literals/identifiers/comments and DuckDB safely handles NUL bytes", async () => {
+  it("interpolateSqlParams skips literals/identifiers/comments and DuckDB safely handles NUL bytes", async () => {
     // 1. Single-pass token-aware interpolateSqlParams:
     const raw = `SELECT "col?$1" FROM requests -- comment ? $1\n/* block ? $2 */ WHERE ts_ms >= ? AND ts_ms < ? AND url = '/search?q=alpha&p=$1' AND tag = 'prefix_$1_suffix' AND extra = $3`;
     const interpolated = interpolateSqlParams(raw, [
@@ -339,7 +339,7 @@ describe("DuckDB browser assets", () => {
     await engine.reset();
   });
 
-  it("BUG-T5-ITER25-02 & BUG-T5-ITER25-04: all Cloud-Engine DuckDB builders handle NUL bytes and interpolateSqlParams handles E'...', a$1, and $π$ in real DuckDB-WASM", async () => {
+  it("handles NUL bytes across all Cloud-Engine DuckDB builders and handles E'...', a$1, and $π$ in interpolateSqlParams under real DuckDB-WASM", async () => {
     const { buildSecurityWellKnownBotPairsSql } = await import("../security");
     const { buildSessionsEnrichSql } = await import("../sessions-window");
     const { handleSessionsDetail } = await import("../sessions");
@@ -353,7 +353,7 @@ describe("DuckDB browser assets", () => {
     const { queryNetworkQuality } = await import("../network");
     const { queryRumAnalytics } = await import("../rum");
 
-    // 1. BUG-T5-ITER25-04: E'...' escapes, $-identifiers (a$1, cost$2), and Unicode dollar tags ($π$...$π$)
+    // 1. E'...' escapes, $-identifiers (a$1, cost$2), and Unicode dollar tags ($π$...$π$)
     const eLitSql = interpolateSqlParams(
       `SELECT E'foo\\'bar?baz$1' AS esc_s, a$1, cost$2, $π$hello ? $1$π$ AS uni_s, $1 AS p1 FROM (SELECT 10 AS a$1, 20 AS cost$2) WHERE 1 = 1`,
       [999, 888],
@@ -396,7 +396,7 @@ describe("DuckDB browser assets", () => {
       await lease.publishView();
       const ctx = lease.readContext();
 
-      // Verify BUG-T5-ITER25-04 query actually executes in real @duckdb/duckdb-wasm!
+      // Verify E'...' / $π$ query actually executes in real @duckdb/duckdb-wasm!
       const lexRows = await ctx.executeSql<{ esc_s: string; "a$1": number; "cost$2": number; uni_s: string; p1: number }>(
         `SELECT E'foo\\'bar?baz$1' AS esc_s, a$1, cost$2, $π$hello ? $1$π$ AS uni_s, $1 AS p1 FROM (SELECT 10 AS a$1, 20 AS cost$2)`,
         [999, 888],
@@ -407,7 +407,7 @@ describe("DuckDB browser assets", () => {
       expect(lexRows[0]?.uni_s).toBe("hello ? $1");
       expect(Number(lexRows[0]?.p1)).toBe(999);
 
-      // 2. BUG-T5-ITER25-02: Stored & direct NUL bytes across ALL Cloud-Engine DuckDB SQL builders:
+      // 2. Stored & direct NUL bytes across ALL Cloud-Engine DuckDB SQL builders:
       const startIso = "2026-11-20T00:00:00.000Z";
       const endIso = "2026-11-20T00:15:00.000Z";
       const ac = new AbortController();

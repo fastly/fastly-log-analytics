@@ -12,8 +12,8 @@ Run at two scales:
     perf-nightly.yml): a 36×–360× scale gap from production lets
     a superlinear regression (extra n-ary join, missing index,
     O(N log N) instead of O(N)) cross the threshold even though
-    the smoke run cleared it. This is the "passes CI, fails in
-    prod" generator the audit flagged.
+    the smoke run cleared it, preventing queries that pass CI from
+    regressing in production.
 
 Both scales write to ``tests/perf/latest.json`` and the gate
 (``scripts/perf_gate.sh``) reads the corresponding section of
@@ -85,9 +85,8 @@ def _scale_key_for(num_rows: int) -> str:
 
     Tiers:
       - smoke_100k:  ≤  250K — PR-blocking smoke
-      - mid_500k:    ≤  750K — mid-tier gate (catches scan-bound
-                              regressions hidden at 100K constant
-                              factors but visible before 1M; audit R-9d)
+      - mid_500k:    ≤  750K — mid-tier gate (catches scan-bound regressions
+                              hidden at 100K constant factors before 1M)
       - nightly_1m:  ≤ 1.5M  — nightly cron
       - nightly_5m:  >  1.5M — explicit large-scale opt-in
     """

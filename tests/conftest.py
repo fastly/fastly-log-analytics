@@ -142,12 +142,10 @@ def pytest_sessionstart(session):  # noqa: ARG001 — pytest hook signature
         #   2. ``st_birthtime`` (macOS, BSD) — set when the file was
         #      created in the working tree.
         #   3. ``st_mtime`` — last-resort fallback for ext4 (< 2.6.39)
-        #      and a small number of CI runners. NOTE: this is what the
-        #      audit identified as the bug. ``git checkout`` resets
-        #      mtime, so it always reports "fresh" right after a branch
-        #      switch — defeating the gate. mtime is here only because
-        #      something has to be returned; the explicit fields above
-        #      are the load-bearing signal.
+        #      and a small number of CI runners. ``git checkout`` resets
+        #      mtime, so mtime alone reports "fresh" right after a branch
+        #      switch — keep mtime only as a final fallback while relying on
+        #      the explicit fields above as the load-bearing signal.
         stat = os.stat(path)
         ref = _cassette_recorded_at(path)
         if ref is None:

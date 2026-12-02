@@ -10,31 +10,26 @@ use crate::cookie::{quantize_score, SessionState, DWELL_WINDOW_SIZE};
 use crate::matrix::TransitionMatrix;
 use crate::normalize::Route;
 
-// ── Layer 1 tuning (research doc §4.1) ──────────────────────────────────────
+// ── Layer 1 tuning ──────────────────────────────────────────────────────────
 
 pub const L1_TIMING_WARMUP_SEQ: u16 = 3;
 pub const L1_FAST_DWELL_THRESHOLD_S: f64 = 0.20;
 pub const L1_ROBOTIC_VARIANCE_THRESHOLD: f64 = 0.05;
 pub const L1_TRIMMED_WINDOW_MIN_SAMPLES: usize = 8;
-// Security #037: was 0.5 — there was a "robotic safe zone" between
-// L1_FAST_DWELL_THRESHOLD_S (0.20) and L1_ROBOTIC_DWELL_LOW_S (0.50)
-// where a low-variance bot averaging 0.30s/page scored zero. The
-// audit verified the gap was exploitable. Lower the threshold so the
-// robotic detector covers the previously-uncovered band; the only
-// behavior change is that bots in that gap now get the ROBOTIC score
-// instead of zero.
+// Keep L1_ROBOTIC_DWELL_LOW_S aligned with L1_FAST_DWELL_THRESHOLD_S (0.20)
+// rather than 0.50 so low-variance bots averaging 0.20s-0.50s per page do not
+// fall into an unscored gap between fast-dwell and robotic detection.
 pub const L1_ROBOTIC_DWELL_LOW_S: f64 = 0.20;
 pub const L1_ROBOTIC_DWELL_HIGH_S: f64 = 3.0;
 pub const L1_SCORE_FAST: u8 = 50;
 pub const L1_SCORE_ROBOTIC: u8 = 40;
 pub const L1_SCORE_COOKIE_MISSING: u8 = 75;
-// Security #036: cookie tampering is a strictly stronger anomaly signal
-// than missing — missing might be a fresh visitor or a privacy-mode
-// browser, tampering is intentional. Cap tampered sessions at 100
-// rather than the 75 ceiling missing/expired share.
+// Cookie tampering is a strictly stronger anomaly signal than missing cookies
+// (which can come from a fresh visitor or privacy-mode browser), so tampered
+// sessions cap at 100 rather than the 75 ceiling missing/expired share.
 pub const L1_SCORE_COOKIE_TAMPERED: u8 = 100;
 
-// ── Layer 2 tuning (research doc §4.2) ──────────────────────────────────────
+// ── Layer 2 tuning ──────────────────────────────────────────────────────────
 
 pub const L2_LAPLACE_ALPHA: f64 = 0.5;
 pub const L2_SKIPGRAM_BETA: f64 = 0.7;
@@ -280,12 +275,9 @@ pub fn score_combined(inp: ScoreInputs<'_>) -> ScoreResult {
         ..Default::default()
     };
 
-    // Security #036: tampered cookies score 100 (the audit's required
-    // ceiling); missing/expired keep the historical 75. This matters
-    // because the threshold-matrix admin UI uses score==100 to enable
-    // hard-block enforcement — capping tampered at 75 meant an attacker
-    // editing the cookie's payload to evade an L2 anomaly could keep
-    // their session below the enforcement bar.
+    // Tampered cookies score 100; missing/expired keep the 75 ceiling so
+    // payload tampering cannot evade the threshold-matrix enforcement bar
+    // triggered at score == 100.
     let mut l1_from_cookie: u8 = 0;
     match inp.cookie_compliance {
         "tampered" => {
@@ -623,7 +615,7 @@ mod tests {
 
     #[test]
     fn l2_unseen_anchor_does_not_rescue_anomalous_transition() {
-        // Parity with the Python finding-021 guard: an unseen skip-gram
+        // Parity with the Python unseen-anchor guard: an unseen skip-gram
         // anchor must not mask an anomalous direct transition. Python
         // filters unseen anchors via `in counts`; on the Rust side the
         // unseen-prev fail-closed makes the anchor contribute ~0 so max()

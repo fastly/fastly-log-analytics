@@ -2,7 +2,7 @@ export const DAY_MS = 86_400_000;
 export const FREE_SECRETS = 10;
 
 /**
- * Published Fastly marginal list rates (`docs/research/09-usage-and-cost-visibility.md`),
+ * Published Fastly marginal list rates,
  * single-sourced across `summary.ts` and `estimate.ts`.
  */
 export const LIST_RATES = {

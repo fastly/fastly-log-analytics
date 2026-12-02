@@ -200,7 +200,7 @@
               set var.fosHost = var.fosRegion ".object.fastlystorage.app";
       
               set bereq.http.x-amz-content-sha256 = digest.hash_sha256("");
-              # Round x-amz-date down to the minute (finding 006). The SigV4
+              # Round x-amz-date down to the minute. The SigV4
               # signature is computed over this header — making it per-request
               # invalidates Fastly's per-(URL, method) collapsed-forwarding /
               # request coalescing: every concurrent request gets its own unique
@@ -209,8 +209,8 @@
               # to ``00`` collapses all requests within a minute to the SAME
               # signature, restoring coalescing and capping the per-minute origin
               # spend regardless of incoming RPS. Still well inside AWS SigV4's
-              # 15-minute validity window. (Audit limited VCL arithmetic — no %
-              # or / operator — so per-minute granularity via strftime format
+              # 15-minute validity window. (VCL has no % or / arithmetic
+              # operators, so per-minute granularity via strftime format
               # is the cleanest expression of the rounding.)
               set bereq.http.x-amz-date = strftime({"%Y%m%dT%H%M00Z"}, now);
               set bereq.http.host = var.fosHost;

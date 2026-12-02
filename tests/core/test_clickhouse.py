@@ -1863,7 +1863,7 @@ def test_sections_propagation_queue_wait_persistence_and_nesting(monkeypatch) ->
 def test_rewrite_publication_fence_skips_cf_literal_rewrite_on_console_wrapper_and_star_subqueries(
     settings, monkeypatch
 ) -> None:
-    """BUG-T5-ITER26-01: Do not rewrite custom_fields[...] to `_cf_*` on SQL Console wrapper or SELECT * CTEs/subqueries."""
+    """Do not rewrite custom_fields[...] to `_cf_*` on SQL Console wrapper or SELECT * CTEs/subqueries."""
     c = ch.ClickHouseClient(settings, transport=httpx.MockTransport(lambda _r: response([])))
     try:
         c._enable_cf_rewrite_in_tests = True

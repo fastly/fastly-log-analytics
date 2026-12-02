@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { Drain, clusterUrlsWithDrain, matchesTemplate } from "./drain";
+import { clusterUrlsWithDrain, matchesTemplate } from "./drain";
 
 describe("Drain pattern clustering", () => {
   it("clusters URLs correctly", () => {

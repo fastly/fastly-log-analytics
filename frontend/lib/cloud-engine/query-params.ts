@@ -60,10 +60,6 @@ export function analyticsFiltersToSql(
   return dashboardFiltersToSql(filtersPayloadToPredicates(filters), customColumnTypes);
 }
 
-export function sqlString(value: unknown): string {
-  return String(value).replaceAll("'", "''");
-}
-
 export function serviceScopeSql(serviceId: string | null | undefined): string {
   return serviceId ? `service_id = ${duckSqlString(String(serviceId))}` : "1=1";
 }

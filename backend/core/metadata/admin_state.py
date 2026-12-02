@@ -30,7 +30,7 @@ def get_source_for_service(service_id: str | None = None) -> dict[str, Any] | No
     return _impl(service_id or "")
 
 
-# ── Pydantic v2 validation & serialization models (Round 30) ──────────────────
+# ── Pydantic v2 validation & serialization models ─────────────────────────────
 
 
 _JSON_DICT_ADAPTER: TypeAdapter[dict[str, Any]] = TypeAdapter(dict[str, Any])

@@ -163,11 +163,11 @@ jobs:
           RUN_DISPOSABLE_PERF_RECOVERY_GATE: "1"
           DISPOSABLE_POSTGRES_DSN: postgresql://fla:fla_test_password@localhost:5432/fla_test
           DISPOSABLE_CLICKHOUSE_HTTP_URL: http://fla:fla_local_dev@127.0.0.1:8123/
-        run: uv run pytest -n 0 tests/high_scale/test_p1_perf_recovery_gates.py -k disposable
+        run: uv run pytest -n 0 tests/high_scale/test_perf_recovery_gates.py -k disposable
 
-      - name: Nightly disposable P1 provisioning, access & custom-field journey
+      - name: Nightly disposable provisioning, access & custom-field journey
         env:
-          RUN_DISPOSABLE_P1_JOURNEY: "1"
+          RUN_DISPOSABLE_JOURNEY: "1"
           DISPOSABLE_POSTGRES_DSN: postgresql://fla:fla_test_password@localhost:5432/fla_test
           DISPOSABLE_CLICKHOUSE_HTTP_URL: http://fla:fla_local_dev@127.0.0.1:8123/
-        run: uv run pytest -n 0 tests/high_scale/test_p1_disposable_journey.py
+        run: uv run pytest -n 0 tests/high_scale/test_disposable_journey.py

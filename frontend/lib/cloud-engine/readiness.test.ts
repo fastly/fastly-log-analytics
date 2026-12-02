@@ -95,7 +95,7 @@ it("reports a bounded, redacted error message so a failed query can be diagnosed
     await expect(measureCloudQuery("dashboard.bundle", async () => { throw basicAuth; })).rejects.toBe(basicAuth);
     expect(events[7].error).not.toContain("YWRtaW46c2VjcmV0");
 
-    // BUG-T5-ITER25-03: Multiline quoted strings and unterminated trailing quotes must be redacted,
+    // Multiline quoted strings and unterminated trailing quotes must be redacted,
     // while contractions like can't / doesn't remain intact:
     for (const secretErr of [
       new Error('Failed fetching for user "MyShortPass123\ninvalid"'),
@@ -118,7 +118,7 @@ it("reports a bounded, redacted error message so a failed query can be diagnosed
     await expect(measureCloudQuery("dashboard.bundle", async () => { throw contractionErr; })).rejects.toBe(contractionErr);
     expect(events[cIdx + 1]?.error).toBe("Error: Backend can't reach cache metadata");
 
-    // BUG-T5-ITER26-02 / 01: Contractions/possessives before single-quoted secrets, E'...' backslash
+    // Contractions/possessives before single-quoted secrets, E'...' backslash
     // escapes, JSON \" escapes, and SQL dollar-quoted strings ($$...$$ / $tag$...$tag$):
     const multiContractionErr = new Error("Backend can't reach don't user's metadata");
     const mcIdx = events.length;
@@ -132,7 +132,7 @@ it("reports a bounded, redacted error message so a failed query can be diagnosed
       ['JSON Error: bad value "foo\\"AliceRowValue99"', ["AliceRowValue99", "foo"], "Error: JSON Error: bad value [redacted]"],
       ["Binder Error: invalid literal $$SecDollar66$$ in query", ["SecDollar66"], "Error: Binder Error: invalid literal [redacted] in query"],
       ["Binder Error: invalid literal $tag$SecTag55\nSELECT 1$tag$ in query", ["SecTag55", "SELECT 1"], "Error: Binder Error: invalid literal [redacted] in query"],
-      // BUG-T5-ITER27-01 (tightened in Iter32 closed-vocab): Unicode possessives, plural possessives, trailing SQL backslashes, N'/R' prefixes, unspaced keyword quotes, and raw IPv4:
+      // Unicode possessives, plural possessives, trailing SQL backslashes, N'/R' prefixes, unspaced keyword quotes, and raw IPv4:
       ["Binder Error: café's owner '198.51.100.42' in filter", ["198.51.100.42", "café"], "Error: Binder Error: [redacted]"],
       ["Binder Error: users' 'SecAfterPlural' in filter", ["SecAfterPlural", "users"], "Error: Binder Error: [redacted]"],
       ["Binder Error: invalid pattern LIKE '%\\' for client '198.51.100.42'", ["198.51.100.42", "%\\"], "Error: Binder Error: invalid pattern LIKE [redacted]"],
@@ -242,7 +242,7 @@ it("keeps High-Scale silent and allowlists worker statistics without SQL or toke
   }
 });
 
-it("BUG-T5-ITER27-01: redacts real @duckdb/duckdb-wasm runtime conversion errors over apostrophe-bearing rows", async () => {
+it("redacts real @duckdb/duckdb-wasm runtime conversion errors over apostrophe-bearing rows", async () => {
   const { createNodeBackend } = await import("./dashboard/duckdb");
   const backend = await createNodeBackend();
   setCloudModeRuntime(true);
@@ -274,7 +274,7 @@ it("BUG-T5-ITER27-01: redacts real @duckdb/duckdb-wasm runtime conversion errors
   }
 });
 
-it("BUG-T5-ITER28-FE-01 & BUG-T5-ITER28-02: redacts internal apostrophe+delimiter URLs, unspaced SQL keyword quotes, name apostrophes, adjacent quotes, and IPv6 literals", async () => {
+it("redacts internal apostrophe+delimiter URLs, unspaced SQL keyword quotes, name apostrophes, adjacent quotes, and IPv6 literals", async () => {
   const { createNodeBackend } = await import("./dashboard/duckdb");
   const backend = await createNodeBackend();
   setCloudModeRuntime(true);
@@ -284,12 +284,12 @@ it("BUG-T5-ITER28-FE-01 & BUG-T5-ITER28-02: redacts internal apostrophe+delimite
   try {
     for (const [tbl, rawUrl, forbidden] of [
       [
-        "t_iter28_plural_url",
+        "t_plural_url",
         "/search?q=users'' profile&cid=SecCid99&ip6=2001:db8::42",
         ["SecCid99", "2001:db8::42", "profile", "users"],
       ],
       [
-        "t_iter28_sqli_url",
+        "t_sqli_url",
         "/login?u=admin'';&sid=SecSid88&ip=198.51.100.42",
         ["SecSid88", "198.51.100.42", "admin"],
       ],
@@ -372,7 +372,7 @@ it("BUG-T5-ITER28-FE-01 & BUG-T5-ITER28-02: redacts internal apostrophe+delimite
   }
 });
 
-it("SEC-T5-ITER29-FE-01 & BUG-T5-ITER29-FE-01: redacts multiline DuckDB casts, double-quoted parse errors, multi-quote strings, IPv6 zone/port, and 2200-trial fuzzer", async () => {
+it("redacts multiline DuckDB casts, double-quoted parse errors, multi-quote strings, IPv6 zone/port, and 2200-trial fuzzer", async () => {
   const { createNodeBackend } = await import("./dashboard/duckdb");
   const backend = await createNodeBackend();
   setCloudModeRuntime(true);
@@ -381,7 +381,7 @@ it("SEC-T5-ITER29-FE-01 & BUG-T5-ITER29-FE-01: redacts multiline DuckDB casts, d
   window.addEventListener("fla:cloud-query", listener);
   try {
     await backend.query(
-      "CREATE OR REPLACE TABLE t_iter30_adv AS SELECT " +
+      "CREATE OR REPLACE TABLE t_multiline_cast_adv AS SELECT " +
         "'/cb?q=users'' SecMultiLine99' || chr(10) || 'line2' AS u_nl, " +
         "'/up?m=go'' to VIP&u=SecToLeak88' || chr(10) || 'tail' AS u_to, " +
         "'/q=admin''; SecMid88''; Tail99' AS s_semi, " +
@@ -389,11 +389,11 @@ it("SEC-T5-ITER29-FE-01 & BUG-T5-ITER29-FE-01: redacts multiline DuckDB casts, d
     );
 
     const realQueries: readonly [string, readonly string[]][] = [
-      ["SELECT CAST(u_nl AS INT) FROM t_iter30_adv", ["SecMultiLine99", "users", "line2"]],
-      ["SELECT CAST(u_to AS INT) FROM t_iter30_adv", ["SecToLeak88", "VIP", "tail"]],
-      ["SELECT CAST(s_semi AS STRUCT(a INT)) FROM t_iter30_adv", ["SecMid88", "Tail99", "admin"]],
-      ["SELECT CAST(s_semi AS INT[]) FROM t_iter30_adv", ["SecMid88", "Tail99", "admin"]],
-      ["SELECT CAST(s_dq_nl AS TIMESTAMP) FROM t_iter30_adv", ["SecDqNl99", "search", "line2"]],
+      ["SELECT CAST(u_nl AS INT) FROM t_multiline_cast_adv", ["SecMultiLine99", "users", "line2"]],
+      ["SELECT CAST(u_to AS INT) FROM t_multiline_cast_adv", ["SecToLeak88", "VIP", "tail"]],
+      ["SELECT CAST(s_semi AS STRUCT(a INT)) FROM t_multiline_cast_adv", ["SecMid88", "Tail99", "admin"]],
+      ["SELECT CAST(s_semi AS INT[]) FROM t_multiline_cast_adv", ["SecMid88", "Tail99", "admin"]],
+      ["SELECT CAST(s_dq_nl AS TIMESTAMP) FROM t_multiline_cast_adv", ["SecDqNl99", "search", "line2"]],
       [
         "SELECT regexp_matches('x', '[unclosed_SecRegex66_198.51.100.42_2001:db8::42')",
         ["SecRegex66", "198.51.100.42", "2001:db8", "db8::42"],
@@ -552,7 +552,7 @@ it("SEC-T5-ITER29-FE-01 & BUG-T5-ITER29-FE-01: redacts multiline DuckDB casts, d
   }
 }, 30000);
 
-it("SEC-T5-ITER30-FE-01: closed-vocabulary O(N) sanitizer blocks DECIMAL/TIME/base64 casts, RE2 unquoted echoes, multi-span quote phase inversion, IPv6 colon/zone/port, 5000-trial fuzzer, and runs <50ms on 8KB", async () => {
+it("closed-vocabulary O(N) sanitizer blocks DECIMAL/TIME/base64 casts, RE2 unquoted echoes, multi-span quote phase inversion, IPv6 colon/zone/port, 5000-trial fuzzer, and runs <50ms on 8KB", async () => {
   const { createNodeBackend } = await import("./dashboard/duckdb");
   const backend = await createNodeBackend();
   setCloudModeRuntime(true);
@@ -561,20 +561,20 @@ it("SEC-T5-ITER30-FE-01: closed-vocabulary O(N) sanitizer blocks DECIMAL/TIME/ba
   window.addEventListener("fla:cloud-query", listener);
   try {
     await backend.query(
-      "CREATE OR REPLACE TABLE t_iter31_sec AS SELECT "
+      "CREATE OR REPLACE TABLE t_closed_vocab_sec AS SELECT "
         + "'/p?\" SecDecEven1 \" SecDecEven2' AS c_dq_even, "
         + "' sec val ' AS secret_col",
     );
     const realDuckRepros: readonly [string, readonly string[]][] = [
-      ["SELECT CAST(c_dq_even AS DECIMAL(3,1)) FROM t_iter31_sec", ["SecDecEven1", "SecDecEven2", "c_dq_even"]],
-      ["SELECT CAST(c_dq_even AS TIME) FROM t_iter31_sec", ["SecDecEven1", "SecDecEven2", "c_dq_even"]],
-      ["SELECT from_base64(c_dq_even) FROM t_iter31_sec", ["SecDecEven1", "SecDecEven2"]],
+      ["SELECT CAST(c_dq_even AS DECIMAL(3,1)) FROM t_closed_vocab_sec", ["SecDecEven1", "SecDecEven2", "c_dq_even"]],
+      ["SELECT CAST(c_dq_even AS TIME) FROM t_closed_vocab_sec", ["SecDecEven1", "SecDecEven2", "c_dq_even"]],
+      ["SELECT from_base64(c_dq_even) FROM t_closed_vocab_sec", ["SecDecEven1", "SecDecEven2"]],
       ["SELECT regexp_matches('x', '[u=Alice SecBrackSpace99')", ["Alice", "SecBrackSpace99"]],
       ["SELECT regexp_matches('x', '(unclosed_SecParen99')", ["SecParen99", "unclosed"]],
       ["SELECT regexp_matches('x', '(u=Alice&s=Sec99')", ["Alice", "Sec99"]],
       ["SELECT regexp_matches('x', '(2001:db8::42:end')", ["2001:db8", "db8::42"]],
       ["SELECT regexp_matches('x', '(fe80::1%eth0:end')", ["fe80", "eth0"]],
-      ["SELECT regexp_matches('x', '(?P<bad' || secret_col) FROM t_iter31_sec", ["sec val", "?P<"]],
+      ["SELECT regexp_matches('x', '(?P<bad' || secret_col) FROM t_closed_vocab_sec", ["sec val", "?P<"]],
       ["SELECT regexp_matches('x', '[z-a]\\p{Alice_Sec77}')", ["Alice", "Sec77", "z-a"]],
       ["SELECT * FROM no_such_tbl_SecTbl", ["no_such_tbl", "SecTbl"]],
       ["SELECT no_such_fn_SecFn(1)", ["no_such_fn", "secfn"]],
@@ -644,7 +644,7 @@ it("SEC-T5-ITER30-FE-01: closed-vocabulary O(N) sanitizer blocks DECIMAL/TIME/ba
       " can't ",
     ];
     for (let trial = 0; trial < 5000; trial += 1) {
-      const sentinel = `SecIter31Fz${trial}Q`;
+      const sentinel = `SecFz${trial}Q`;
       const body = `${fzPick(fzNoise)}${sentinel}${fzPick(fzNoise)}`;
       const kind = trial % 10;
       let rawMsg: string;
@@ -691,7 +691,7 @@ it("SEC-T5-ITER30-FE-01: closed-vocabulary O(N) sanitizer blocks DECIMAL/TIME/ba
   }
 }, 45000);
 
-it("SEC-T5-ITER31-FE-01: closed DIAGNOSTIC_VOCAB, anchored Stage-1 templates, compound/Bignum/array/ENUM/Binder/Duplicate/strptime frames, no safeLabel/clock leaks, and <20ms 60KB O(N)", async () => {
+it("closed DIAGNOSTIC_VOCAB, anchored Stage-1 templates, compound/Bignum/array/ENUM/Binder/Duplicate/strptime frames, no safeLabel/clock leaks, and <20ms 60KB O(N)", async () => {
   const { createNodeBackend } = await import("./dashboard/duckdb");
   const backend = await createNodeBackend();
   setCloudModeRuntime(true);
@@ -699,27 +699,27 @@ it("SEC-T5-ITER31-FE-01: closed DIAGNOSTIC_VOCAB, anchored Stage-1 templates, co
   const listener = (event: Event) => events.push((event as CustomEvent).detail);
   window.addEventListener("fla:cloud-query", listener);
   try {
-    await backend.query("CREATE TABLE t_iter32 (id INT PRIMARY KEY, u VARCHAR, u_q VARCHAR, \"bad\"\"secret\" VARCHAR)");
-    await backend.query("INSERT INTO t_iter32 VALUES (1, 'alice private email token', 'alice'' to INT32 bob private', 'x')");
-    await backend.query("CREATE TABLE t_iter32_pk (k VARCHAR PRIMARY KEY, v VARCHAR)");
-    await backend.query("INSERT INTO t_iter32_pk VALUES ('alice violates bob customer pii', 'a')");
-    await backend.query("CREATE TYPE iter32_enum AS ENUM ('canaryenum')");
+    await backend.query("CREATE TABLE t_compound_err (id INT PRIMARY KEY, u VARCHAR, u_q VARCHAR, \"bad\"\"secret\" VARCHAR)");
+    await backend.query("INSERT INTO t_compound_err VALUES (1, 'alice private email token', 'alice'' to INT32 bob private', 'x')");
+    await backend.query("CREATE TABLE t_compound_pk (k VARCHAR PRIMARY KEY, v VARCHAR)");
+    await backend.query("INSERT INTO t_compound_pk VALUES ('alice violates bob customer pii', 'a')");
+    await backend.query("CREATE TYPE canary_enum_type AS ENUM ('canaryenum')");
 
     const realDuckCases: readonly [string, readonly string[], string?][] = [
-      ["SELECT CAST(u AS BIGNUM) FROM t_iter32", ["alice", "private", "email", "token"], "Bignum"],
-      ["SELECT CAST(u_q AS BIGNUM) FROM t_iter32", ["alice", "bob", "private", "INT32"], "Bignum"],
-      ["SELECT CAST(u AS VARINT) FROM t_iter32", ["alice", "private", "email", "token"], "Bignum"],
-      ["SELECT CAST(u AS INTEGER[3]) FROM t_iter32", ["alice", "private", "email", "token"], "INTEGER[3]"],
-      ["SELECT CAST(u AS STRUCT(secretfield INT)) FROM t_iter32", ["alice", "private", "secretfield"], "STRUCT([redacted])"],
-      ['SELECT CAST(u AS STRUCT("a)secretfield" INT)) FROM t_iter32', ["alice", "private", "secretfield"], "STRUCT([redacted])"],
+      ["SELECT CAST(u AS BIGNUM) FROM t_compound_err", ["alice", "private", "email", "token"], "Bignum"],
+      ["SELECT CAST(u_q AS BIGNUM) FROM t_compound_err", ["alice", "bob", "private", "INT32"], "Bignum"],
+      ["SELECT CAST(u AS VARINT) FROM t_compound_err", ["alice", "private", "email", "token"], "Bignum"],
+      ["SELECT CAST(u AS INTEGER[3]) FROM t_compound_err", ["alice", "private", "email", "token"], "INTEGER[3]"],
+      ["SELECT CAST(u AS STRUCT(secretfield INT)) FROM t_compound_err", ["alice", "private", "secretfield"], "STRUCT([redacted])"],
+      ['SELECT CAST(u AS STRUCT("a)secretfield" INT)) FROM t_compound_err', ["alice", "private", "secretfield"], "STRUCT([redacted])"],
       [
-        "SELECT CAST(u AS UNION(secretmember INT, canarymember DOUBLE)) FROM t_iter32",
+        "SELECT CAST(u AS UNION(secretmember INT, canarymember DOUBLE)) FROM t_compound_err",
         ["secretmember", "canarymember", "alice"],
         "UNION([redacted])",
       ],
       ["SELECT CAST(1 AS STRUCT(secretfield INT))", ["secretfield"], "STRUCT([redacted])"],
-      ["SELECT CAST(u AS MAP(VARCHAR, INT)) FROM t_iter32", ["alice", "private"], "MAP([redacted])"],
-      ["SELECT abs(CAST('canaryenum' AS iter32_enum))", ["canaryenum"]],
+      ["SELECT CAST(u AS MAP(VARCHAR, INT)) FROM t_compound_err", ["alice", "private"], "MAP([redacted])"],
+      ["SELECT abs(CAST('canaryenum' AS canary_enum_type))", ["canaryenum"]],
       [
         "SELECT regexp_matches('x', '[' || 'alice bob private at or near x')",
         ["alice", "bob", "private", "at or near"],
@@ -731,17 +731,17 @@ it("SEC-T5-ITER31-FE-01: closed DIAGNOSTIC_VOCAB, anchored Stage-1 templates, co
       ["SELECT strptime('x', 'canaryfmt%')", ["canaryfmt"], "Failed to parse format specifier [redacted]"],
       ["SELECT strftime(DATE '2025-01-01', 'canaryfmt%')", ["canaryfmt"], "Failed to parse format specifier [redacted]"],
       ["SELECT strptime('x', '%1canaryfmt')", ["canaryfmt"], "Failed to parse format specifier [redacted]"],
-      ["SELECT error(u) FROM t_iter32", ["alice", "private", "email", "token"]],
-      ['SELECT "missing""secret" FROM t_iter32', ["missing", "secret"], "Referenced column [redacted] not found in FROM clause!"],
-      ['SELECT t_iter32."missing""secret" FROM t_iter32', ["t_iter32", "missing", "secret"], "Table [redacted] does not have a column named [redacted]"],
+      ["SELECT error(u) FROM t_compound_err", ["alice", "private", "email", "token"]],
+      ['SELECT "missing""secret" FROM t_compound_err', ["missing", "secret"], "Referenced column [redacted] not found in FROM clause!"],
+      ['SELECT t_compound_err."missing""secret" FROM t_compound_err', ["t_compound_err", "missing", "secret"], "Table [redacted] does not have a column named [redacted]"],
       [
         'SELECT "a""secret" FROM (SELECT 1 AS "a""secret") x, (SELECT 2 AS "a""secret") y',
         ["secret"],
         "Ambiguous reference to column name [redacted]",
       ],
-      ['SELECT "bad""secret", count(*) FROM t_iter32', ["bad", "secret"], "must appear in the GROUP BY clause"],
+      ['SELECT "bad""secret", count(*) FROM t_compound_err', ["bad", "secret"], "must appear in the GROUP BY clause"],
       [
-        "INSERT INTO t_iter32_pk VALUES ('alice violates bob customer pii', 'b')",
+        "INSERT INTO t_compound_pk VALUES ('alice violates bob customer pii', 'b')",
         ["alice", "bob", "customer", "pii"],
         "Duplicate key [redacted] violates primary key constraint.",
       ],
@@ -757,7 +757,7 @@ it("SEC-T5-ITER31-FE-01: closed DIAGNOSTIC_VOCAB, anchored Stage-1 templates, co
       }
     }
 
-    const syntheticWave31: readonly [string, readonly string[], string?][] = [
+    const syntheticDiagnosticCases: readonly [string, readonly string[], string?][] = [
       // Closed DIAGNOSTIC_VOCAB blocks arbitrary lowercase row tokens:
       [
         "Invalid Input Error: alice bob private secretfield canaryalpha canaryfmt mysecretword privateemail secretmember canaryenum",
@@ -832,7 +832,7 @@ it("SEC-T5-ITER31-FE-01: closed DIAGNOSTIC_VOCAB, anchored Stage-1 templates, co
         "Error: Runtime Error: query failed at [redacted] and [redacted]",
       ],
     ];
-    for (const [msg, forbidden, expectedExact] of syntheticWave31) {
+    for (const [msg, forbidden, expectedExact] of syntheticDiagnosticCases) {
       const err = new Error(msg);
       await expect(measureCloudQuery("dashboard.bundle", async () => { throw err; })).rejects.toBe(err);
       const got = events.at(-1)?.error ?? "";
@@ -859,7 +859,7 @@ it("SEC-T5-ITER31-FE-01: closed DIAGNOSTIC_VOCAB, anchored Stage-1 templates, co
   }
 }, 45000);
 
-it("SEC-T5-ITER32-FE-01: redacts real DuckDB numeric cast/overflow/range row values and Stage-2B auth=Scheme credentials", async () => {
+it("redacts real DuckDB numeric cast/overflow/range row values and Stage-2B auth=Scheme credentials", async () => {
   const { createNodeBackend } = await import("./dashboard/duckdb");
   const backend = await createNodeBackend();
   setCloudModeRuntime(true);
@@ -936,7 +936,7 @@ it("SEC-T5-ITER32-FE-01: redacts real DuckDB numeric cast/overflow/range row val
       expect(got, `sql=${sql}`).toBe(expectedExact);
     }
 
-    const syntheticWave32: readonly [string, readonly string[], string][] = [
+    const syntheticNumericAndAuthCases: readonly [string, readonly string[], string][] = [
       [
         "Conversion Error: Could not cast value 847291 to DECIMAL(4,0) when casting from source column pin",
         ["847291", "pin"],
@@ -1008,7 +1008,7 @@ it("SEC-T5-ITER32-FE-01: redacts real DuckDB numeric cast/overflow/range row val
         "Error: Out of Range Error: Failed to cast value: [redacted]",
       ],
     ];
-    for (const [msg, forbidden, expectedExact] of syntheticWave32) {
+    for (const [msg, forbidden, expectedExact] of syntheticNumericAndAuthCases) {
       const err = new Error(msg);
       await expect(measureCloudQuery("dashboard.bundle", async () => { throw err; })).rejects.toBe(err);
       const got = events.at(-1)?.error ?? "";
@@ -1023,7 +1023,7 @@ it("SEC-T5-ITER32-FE-01: redacts real DuckDB numeric cast/overflow/range row val
   }
 }, 45000);
 
-it("SEC-T5-ITER32-FE-02: redacts Stage-2B auth-scheme credentials after = and : separators without swallowing [url]", async () => {
+it("redacts Stage-2B auth-scheme credentials after = and : separators without swallowing [url]", async () => {
   setCloudModeRuntime(true);
   const events: { state?: string; error?: string }[] = [];
   const listener = (event: Event) => events.push((event as CustomEvent).detail);
@@ -1100,7 +1100,7 @@ it("SEC-T5-ITER32-FE-02: redacts Stage-2B auth-scheme credentials after = and : 
   }
 });
 
-it("SEC-T5-ITER32-FE-03: caps RFC 3986 URL-scheme lookahead so valid schemes redact to [url] while 64 KiB DoS inputs finish in <5ms", async () => {
+it("caps RFC 3986 URL-scheme lookahead so valid schemes redact to [url] while 64 KiB DoS inputs finish in <5ms", async () => {
   setCloudModeRuntime(true);
   const events: { state?: string; error?: string }[] = [];
   const listener = (event: Event) => events.push((event as CustomEvent).detail);
@@ -1173,7 +1173,7 @@ it("SEC-T5-ITER32-FE-03: caps RFC 3986 URL-scheme lookahead so valid schemes red
   }
 }, 30000);
 
-it("SEC-T5-ITER34-FE-01: removes blanket numeric allowlist to redact real DuckDB numeric row leaks while preserving diagnostic numbers and Left-shift", async () => {
+it("removes blanket numeric allowlist to redact real DuckDB numeric row leaks while preserving diagnostic numbers and Left-shift", async () => {
   const { createNodeBackend } = await import("./dashboard/duckdb");
   const backend = await createNodeBackend();
   setCloudModeRuntime(true);
@@ -1296,13 +1296,13 @@ it("SEC-T5-ITER34-FE-01: removes blanket numeric allowlist to redact real DuckDB
   }
 }, 45000);
 
-it("SEC-T5-ITER34-FE-02: redacts Stage-2A/2B delimited/spaced secrets, spaced SQL key assignments, Basic/Digest/Cookie headers, JSON secret pairs, suffix stems, and stays <25ms on 64 KiB", async () => {
+it("redacts Stage-2A/2B delimited/spaced secrets, spaced SQL key assignments, Basic/Digest/Cookie headers, JSON secret pairs, suffix stems, and stays <25ms on 64 KiB", async () => {
   setCloudModeRuntime(true);
   const events: { state?: string; error?: string }[] = [];
   const listener = (event: Event) => events.push((event as CustomEvent).detail);
   window.addEventListener("fla:cloud-query", listener);
   try {
-    const wave34Cases: readonly [string, readonly string[], string][] = [
+    const spacedAndDelimitedSecretCases: readonly [string, readonly string[], string][] = [
       // Finding 2: delimiter immediately after = / :
       ["Runtime Error: token=(847291) rejected", ["847291", "token", "("], "Error: Runtime Error: [redacted] rejected"],
       ["Runtime Error: token=[847291] rejected", ["847291", "token"], "Error: Runtime Error: [redacted] rejected"],
@@ -1382,7 +1382,7 @@ it("SEC-T5-ITER34-FE-02: redacts Stage-2A/2B delimited/spaced secrets, spaced SQ
       ["Runtime Error: signature_b64 = client rejected", ["client", "signature_b64", "="], "Error: Runtime Error: [redacted] rejected"],
       ["Runtime Error: session expired", [], "Error: Runtime Error: session expired"],
     ];
-    for (const [msg, forbidden, expectedExact] of wave34Cases) {
+    for (const [msg, forbidden, expectedExact] of spacedAndDelimitedSecretCases) {
       const err = new Error(msg);
       await expect(measureCloudQuery("dashboard.bundle", async () => { throw err; })).rejects.toBe(err);
       const got = events.at(-1)?.error ?? "";
@@ -1422,7 +1422,7 @@ it("SEC-T5-ITER34-FE-02: redacts Stage-2A/2B delimited/spaced secrets, spaced SQ
   }
 }, 30000);
 
-it("SEC-T5-ITER35-FE-01: redacts camelCase and dot-separated secret keys in Stage 2A JSON and Stage 2B k=v without over-redacting benign identifiers", async () => {
+it("redacts camelCase and dot-separated secret keys in Stage 2A JSON and Stage 2B k=v without over-redacting benign identifiers", async () => {
   setCloudModeRuntime(true);
   const events: { state?: string; error?: string }[] = [];
   const listener = (event: Event) => events.push((event as CustomEvent).detail);
@@ -1522,7 +1522,7 @@ it("SEC-T5-ITER35-FE-01: redacts camelCase and dot-separated secret keys in Stag
   }
 });
 
-it("SEC-T5-ITER35-FE-02: redacts Stage 2A quoted secret keys with = and backticks, glued post-quote values, and real @duckdb/duckdb-wasm error() probes", async () => {
+it("redacts Stage 2A quoted secret keys with = and backticks, glued post-quote values, and real @duckdb/duckdb-wasm error() probes", async () => {
   const { createNodeBackend } = await import("./dashboard/duckdb");
   const backend = await createNodeBackend();
   setCloudModeRuntime(true);
@@ -1530,10 +1530,10 @@ it("SEC-T5-ITER35-FE-02: redacts Stage 2A quoted secret keys with = and backtick
   const listener = (event: Event) => events.push((event as CustomEvent).detail);
   window.addEventListener("fla:cloud-query", listener);
   try {
-    await backend.query("CREATE TABLE t_iter35 (pin INT)");
-    await backend.query("INSERT INTO t_iter35 VALUES (847291)");
+    await backend.query("CREATE TABLE t_quoted_secret_err (pin INT)");
+    await backend.query("INSERT INTO t_quoted_secret_err VALUES (847291)");
 
-    const realDuckWave34: readonly [string, readonly string[], string][] = [
+    const realDuckSecretProbeCases: readonly [string, readonly string[], string][] = [
       [
         `SELECT error('"secret" = server')`,
         ["secret", "server", "="],
@@ -1580,17 +1580,17 @@ it("SEC-T5-ITER35-FE-02: redacts Stage 2A quoted secret keys with = and backtick
         "Error: Invalid Input Error: [redacted] rejected",
       ],
       [
-        `SELECT error('accessToken = ' || pin || ' rejected') FROM t_iter35`,
+        `SELECT error('accessToken = ' || pin || ' rejected') FROM t_quoted_secret_err`,
         ["accessToken", "847291", "="],
         "Error: Invalid Input Error: [redacted] rejected",
       ],
       [
-        `SELECT error('"token" = ' || pin || ' rejected') FROM t_iter35`,
+        `SELECT error('"token" = ' || pin || ' rejected') FROM t_quoted_secret_err`,
         ["token", "847291", "="],
         "Error: Invalid Input Error: [redacted] rejected",
       ],
     ];
-    for (const [sql, forbidden, expectedExact] of realDuckWave34) {
+    for (const [sql, forbidden, expectedExact] of realDuckSecretProbeCases) {
       await expect(measureCloudQuery("query.console", () => backend.query(sql))).rejects.toThrow();
       const got = events.at(-1)?.error ?? "";
       for (const frag of forbidden) {
@@ -1676,7 +1676,7 @@ it("SEC-T5-ITER35-FE-02: redacts Stage 2A quoted secret keys with = and backtick
   }
 }, 45000);
 
-it("SEC-T5-ITER35-FE-03: redacts Cookie/Set-Cookie/Authorization headers with no-space colons, quoted keys, expanded/mixed-case schemes, URL params, RFC 6265 Expires, and RFC 2965 $ attrs", async () => {
+it("redacts Cookie/Set-Cookie/Authorization headers with no-space colons, quoted keys, expanded/mixed-case schemes, URL params, RFC 6265 Expires, and RFC 2965 $ attrs", async () => {
   setCloudModeRuntime(true);
   const events: { state?: string; error?: string }[] = [];
   const listener = (event: Event) => events.push((event as CustomEvent).detail);
@@ -1823,7 +1823,7 @@ it("SEC-T5-ITER35-FE-03: redacts Cookie/Set-Cookie/Authorization headers with no
   }
 });
 
-it("SEC-T5-ITER35-FE-04: maintains strict O(N) performance (<10ms) across 64 KiB Wave 34/35 adversarial inputs", async () => {
+it("maintains strict O(N) performance (<10ms) across 64 KiB adversarial delimited/spaced inputs", async () => {
   setCloudModeRuntime(true);
   const events: { state?: string; error?: string }[] = [];
   const listener = (event: Event) => events.push((event as CustomEvent).detail);
@@ -1862,7 +1862,7 @@ it("SEC-T5-ITER35-FE-04: maintains strict O(N) performance (<10ms) across 64 KiB
   }
 }, 30000);
 
-it("SEC-T5-ITER36-FE-01: preserves quoted secret key context for auth/cookie values, key= value spacing, glued compound separators, and bare AWS4-HMAC-SHA256", async () => {
+it("preserves quoted secret key context for auth/cookie values, key= value spacing, glued compound separators, and bare AWS4-HMAC-SHA256", async () => {
   setCloudModeRuntime(true);
   const events: { state?: string; error?: string }[] = [];
   const listener = (event: Event) => events.push((event as CustomEvent).detail);
@@ -2008,7 +2008,7 @@ it("SEC-T5-ITER36-FE-01: preserves quoted secret key context for auth/cookie val
   }
 });
 
-it("SEC-T5-ITER36-FE-02: redacts non-ASCII/vertical inline whitespace secrets and WWW-Authenticate/Proxy-Authenticate/Negotiate headers", async () => {
+it("redacts non-ASCII/vertical inline whitespace secrets and WWW-Authenticate/Proxy-Authenticate/Negotiate headers", async () => {
   setCloudModeRuntime(true);
   const events: { state?: string; error?: string }[] = [];
   const listener = (event: Event) => events.push((event as CustomEvent).detail);
@@ -2122,7 +2122,7 @@ it("SEC-T5-ITER36-FE-02: redacts non-ASCII/vertical inline whitespace secrets an
   }
 });
 
-it("SEC-T5-ITER36-FE-03: handles empty/URL continuation segments, non-separator key prefixes, and >32-char dollar-quoted tags", async () => {
+it("handles empty/URL continuation segments, non-separator key prefixes, and >32-char dollar-quoted tags", async () => {
   setCloudModeRuntime(true);
   const events: { state?: string; error?: string }[] = [];
   const listener = (event: Event) => events.push((event as CustomEvent).detail);
@@ -2229,7 +2229,7 @@ it("SEC-T5-ITER36-FE-03: handles empty/URL continuation segments, non-separator 
   }
 });
 
-it("SEC-T5-ITER36-FE-04: redacts Wave 35 bypass classes end-to-end through real @duckdb/duckdb-wasm SELECT error() probes", async () => {
+it("redacts auth and delimiter bypass classes end-to-end through real @duckdb/duckdb-wasm SELECT error() probes", async () => {
   const { createNodeBackend } = await import("./dashboard/duckdb");
   const backend = await createNodeBackend();
   setCloudModeRuntime(true);
@@ -2237,33 +2237,33 @@ it("SEC-T5-ITER36-FE-04: redacts Wave 35 bypass classes end-to-end through real 
   const listener = (event: Event) => events.push((event as CustomEvent).detail);
   window.addEventListener("fla:cloud-query", listener);
   try {
-    await backend.query("CREATE TABLE t_iter36 (secret_val VARCHAR)");
-    await backend.query("INSERT INTO t_iter36 VALUES ('memory')");
+    await backend.query("CREATE TABLE t_auth_bypass_err (secret_val VARCHAR)");
+    await backend.query("INSERT INTO t_auth_bypass_err VALUES ('memory')");
     const tag40 = "a".repeat(40);
 
-    const realDuckWave35: readonly [string, readonly string[], string][] = [
+    const realDuckAuthBypassCases: readonly [string, readonly string[], string][] = [
       [
-        `SELECT error('"Authorization" = Bearer ' || secret_val || ' rejected') FROM t_iter36`,
+        `SELECT error('"Authorization" = Bearer ' || secret_val || ' rejected') FROM t_auth_bypass_err`,
         ["Authorization", "Bearer", "memory", "="],
         "Error: Invalid Input Error: [redacted] rejected",
       ],
       [
-        `SELECT error('Authorization=>Bearer ' || secret_val || ' rejected') FROM t_iter36`,
+        `SELECT error('Authorization=>Bearer ' || secret_val || ' rejected') FROM t_auth_bypass_err`,
         ["Authorization", "Bearer", "memory", "="],
         "Error: Invalid Input Error: [redacted] rejected",
       ],
       [
-        `SELECT error('Authorization::Bearer ' || secret_val || ' rejected') FROM t_iter36`,
+        `SELECT error('Authorization::Bearer ' || secret_val || ' rejected') FROM t_auth_bypass_err`,
         ["Authorization", "Bearer", "memory"],
         "Error: Invalid Input Error: [redacted] rejected",
       ],
       [
-        `SELECT error('AWS4-HMAC-SHA256 Credential=abc, response = ' || secret_val || ' rejected') FROM t_iter36`,
+        `SELECT error('AWS4-HMAC-SHA256 Credential=abc, response = ' || secret_val || ' rejected') FROM t_auth_bypass_err`,
         ["AWS4", "Credential", "abc", "response", "memory", "="],
         "Error: Invalid Input Error: [redacted] rejected",
       ],
       [
-        `SELECT error('Authorization=Digest username=alice, response= ' || secret_val || ' rejected') FROM t_iter36`,
+        `SELECT error('Authorization=Digest username=alice, response= ' || secret_val || ' rejected') FROM t_auth_bypass_err`,
         ["Authorization", "Digest", "alice", "response", "memory", "="],
         "Error: Invalid Input Error: [redacted] rejected",
       ],
@@ -2273,7 +2273,7 @@ it("SEC-T5-ITER36-FE-04: redacts Wave 35 bypass classes end-to-end through real 
         "Error: Invalid Input Error: [redacted] rejected",
       ],
       [
-        `SELECT error('WWW-Authenticate=Bearer realm=a, error = ' || secret_val || ' rejected') FROM t_iter36`,
+        `SELECT error('WWW-Authenticate=Bearer realm=a, error = ' || secret_val || ' rejected') FROM t_auth_bypass_err`,
         ["WWW-Authenticate", "Bearer", "realm", "error", "memory", "="],
         "Error: Invalid Input Error: [redacted] rejected",
       ],
@@ -2283,7 +2283,7 @@ it("SEC-T5-ITER36-FE-04: redacts Wave 35 bypass classes end-to-end through real 
         "Error: Invalid Input Error: [redacted] rejected",
       ],
       [
-        `SELECT error('Cookie=a=1; ; b = ' || secret_val || ' rejected') FROM t_iter36`,
+        `SELECT error('Cookie=a=1; ; b = ' || secret_val || ' rejected') FROM t_auth_bypass_err`,
         ["Cookie", "memory", "="],
         "Error: Invalid Input Error: [redacted] rejected",
       ],
@@ -2293,12 +2293,12 @@ it("SEC-T5-ITER36-FE-04: redacts Wave 35 bypass classes end-to-end through real 
         "Error: Invalid Input Error: [redacted] rejected",
       ],
       [
-        `SELECT error('$${tag40}$' || secret_val || ' 42 MB 100ms$${tag40}$ rejected') FROM t_iter36`,
+        `SELECT error('$${tag40}$' || secret_val || ' 42 MB 100ms$${tag40}$ rejected') FROM t_auth_bypass_err`,
         [tag40, "memory", "42", "MB", "100ms"],
         "Error: Invalid Input Error: [redacted] rejected",
       ],
     ];
-    for (const [sql, forbidden, expectedExact] of realDuckWave35) {
+    for (const [sql, forbidden, expectedExact] of realDuckAuthBypassCases) {
       await expect(measureCloudQuery("query.console", () => backend.query(sql))).rejects.toThrow();
       const got = events.at(-1)?.error ?? "";
       for (const frag of forbidden) {
@@ -2312,7 +2312,7 @@ it("SEC-T5-ITER36-FE-04: redacts Wave 35 bypass classes end-to-end through real 
   }
 }, 45000);
 
-it("SEC-T5-ITER36-FE-05: maintains strict O(N) performance (<10ms) across 64 KiB Wave 35/36 adversarial inputs including long dollar-quote tags and Unicode whitespace", async () => {
+it("maintains strict O(N) performance (<10ms) across 64 KiB adversarial auth/delimiter inputs including long dollar-quote tags and Unicode whitespace", async () => {
   setCloudModeRuntime(true);
   const events: { state?: string; error?: string }[] = [];
   const listener = (event: Event) => events.push((event as CustomEvent).detail);
@@ -2357,7 +2357,7 @@ it("SEC-T5-ITER36-FE-05: maintains strict O(N) performance (<10ms) across 64 KiB
   }
 }, 30000);
 
-it("SEC-T5-ITER37-FE-01: redacts spaced = on quoted first params in Cookie/Auth headers", async () => {
+it("redacts spaced = on quoted first params in Cookie/Auth headers", async () => {
   setCloudModeRuntime(true);
   const events: { state?: string; error?: string }[] = [];
   const listener = (event: Event) => events.push((event as CustomEvent).detail);
@@ -2409,7 +2409,7 @@ it("SEC-T5-ITER37-FE-01: redacts spaced = on quoted first params in Cookie/Auth 
   }
 });
 
-it("SEC-T5-ITER37-FE-02: redacts custom Authorization and Proxy-Authorization schemes not in AUTH_SCHEMES", async () => {
+it("redacts custom Authorization and Proxy-Authorization schemes not in AUTH_SCHEMES", async () => {
   setCloudModeRuntime(true);
   const events: { state?: string; error?: string }[] = [];
   const listener = (event: Event) => events.push((event as CustomEvent).detail);
@@ -2496,7 +2496,7 @@ it("SEC-T5-ITER37-FE-02: redacts custom Authorization and Proxy-Authorization sc
   }
 });
 
-it("SEC-T5-ITER37-FE-03: handles non-E backslash-escaped single quotes in Stage 2A without exposing inner tokens", async () => {
+it("handles non-E backslash-escaped single quotes in Stage 2A without exposing inner tokens", async () => {
   setCloudModeRuntime(true);
   const events: { state?: string; error?: string }[] = [];
   const listener = (event: Event) => events.push((event as CustomEvent).detail);
@@ -2553,7 +2553,7 @@ it("SEC-T5-ITER37-FE-03: handles non-E backslash-escaped single quotes in Stage 
   }
 });
 
-it("SEC-T5-ITER37-FE-04: redacts values for >64-char JSON secret keys including 256+ char keys", async () => {
+it("redacts values for >64-char JSON secret keys including 256+ char keys", async () => {
   setCloudModeRuntime(true);
   const events: { state?: string; error?: string }[] = [];
   const listener = (event: Event) => events.push((event as CustomEvent).detail);
@@ -2600,7 +2600,7 @@ it("SEC-T5-ITER37-FE-04: redacts values for >64-char JSON secret keys including 
   }
 });
 
-it("SEC-T5-ITER37-FE-05: maintains strict O(N) performance (<10ms median) on 64 KiB Wave 37 adversarial inputs", async () => {
+it("maintains strict O(N) performance (<10ms median) on 64 KiB adversarial auth-scheme/quote inputs", async () => {
   setCloudModeRuntime(true);
   const events: { state?: string; error?: string }[] = [];
   const listener = (event: Event) => events.push((event as CustomEvent).detail);
@@ -2640,7 +2640,7 @@ it("SEC-T5-ITER37-FE-05: maintains strict O(N) performance (<10ms median) on 64 
   }
 }, 30000);
 
-it("SEC-T5-ITER39-FE-01: prevents non-E backslash-quote phase inversion with trailing apostrophes or truncated quotes", async () => {
+it("prevents non-E backslash-quote phase inversion with trailing apostrophes or truncated quotes", async () => {
   setCloudModeRuntime(true);
   const events: { state?: string; error?: string }[] = [];
   const listener = (event: Event) => events.push((event as CustomEvent).detail);
@@ -2687,7 +2687,7 @@ it("SEC-T5-ITER39-FE-01: prevents non-E backslash-quote phase inversion with tra
   }
 });
 
-it("SEC-T5-ITER39-FE-02: prevents double-quote and backtick trailing-backslash quote desync while preserving JSON escapes", async () => {
+it("prevents double-quote and backtick trailing-backslash quote desync while preserving JSON escapes", async () => {
   setCloudModeRuntime(true);
   const events: { state?: string; error?: string }[] = [];
   const listener = (event: Event) => events.push((event as CustomEvent).detail);
@@ -2734,7 +2734,7 @@ it("SEC-T5-ITER39-FE-02: prevents double-quote and backtick trailing-backslash q
   }
 });
 
-it("SEC-T5-ITER39-FE-03: maintains strict O(N) performance (<10ms median, <150ms max) on 64 KiB Wave 39 adversarial quote payloads", async () => {
+it("maintains strict O(N) performance (<10ms median, <150ms max) on 64 KiB adversarial trailing-backslash quote payloads", async () => {
   setCloudModeRuntime(true);
   const events: { state?: string; error?: string }[] = [];
   const listener = (event: Event) => events.push((event as CustomEvent).detail);
@@ -2768,7 +2768,7 @@ it("SEC-T5-ITER39-FE-03: maintains strict O(N) performance (<10ms median, <150ms
   }
 }, 30000);
 
-it("SEC-T5-ITER40-FE-01: prevents multi-trailing-backslash quote parity inversion across double, backtick, and single quotes", async () => {
+it("prevents multi-trailing-backslash quote parity inversion across double, backtick, and single quotes", async () => {
   setCloudModeRuntime(true);
   const events: { state?: string; error?: string }[] = [];
   const listener = (event: Event) => events.push((event as CustomEvent).detail);
@@ -2815,7 +2815,7 @@ it("SEC-T5-ITER40-FE-01: prevents multi-trailing-backslash quote parity inversio
   }
 });
 
-it("SEC-T5-ITER40-FE-02: prevents dot and colon delimiter bypasses after trailing-backslash quotes", async () => {
+it("prevents dot and colon delimiter bypasses after trailing-backslash quotes", async () => {
   setCloudModeRuntime(true);
   const events: { state?: string; error?: string }[] = [];
   const listener = (event: Event) => events.push((event as CustomEvent).detail);
@@ -2857,7 +2857,7 @@ it("SEC-T5-ITER40-FE-02: prevents dot and colon delimiter bypasses after trailin
   }
 });
 
-it("SEC-T5-ITER40-FE-03: prevents non-contraction apostrophe mismatch and cross-quote parity inversion", async () => {
+it("prevents non-contraction apostrophe mismatch and cross-quote parity inversion", async () => {
   setCloudModeRuntime(true);
   const events: { state?: string; error?: string }[] = [];
   const listener = (event: Event) => events.push((event as CustomEvent).detail);
@@ -3359,7 +3359,7 @@ it("SEC-T5-ITER40-FE-03: prevents non-contraction apostrophe mismatch and cross-
         ["error", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // Wave 58 / Iter 59: AUTH_SCHEMES followed by ;/, (inline or spaced)
+      // AUTH_SCHEMES followed by ;/, (inline or spaced)
       [
         "Runtime Error: Cookie:bearer; a = error",
         ["bearer", "error", "="],
@@ -3405,7 +3405,7 @@ it("SEC-T5-ITER40-FE-03: prevents non-contraction apostrophe mismatch and cross-
         ["Digest", "error", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // Wave 58 / Iter 59: Nameless =value continuation item (Stage 2A & 2B)
+      // Nameless =value continuation item (Stage 2A & 2B)
       [
         "Runtime Error: Cookie: a=1; =error; b = cache",
         ["error", "cache", "="],
@@ -3426,7 +3426,7 @@ it("SEC-T5-ITER40-FE-03: prevents non-contraction apostrophe mismatch and cross-
         ["error", "cache", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // Wave 58 / Iter 59: Comma-folded Set-Cookie headers & JSON member boundaries
+      // Comma-folded Set-Cookie headers & JSON member boundaries
       [
         "Runtime Error: Set-Cookie: a=1; HttpOnly, b = error",
         ["HttpOnly", "error", "="],
@@ -3447,7 +3447,7 @@ it("SEC-T5-ITER40-FE-03: prevents non-contraction apostrophe mismatch and cross-
         ["HttpOnly", "status", "500"],
         "Error: Runtime Error: [redacted], [redacted]: [redacted]",
       ],
-      // Wave 58 / Iter 59: Backslash escapes in JSON secret keys
+      // Backslash escapes in JSON secret keys
       [
         'Runtime Error: "my\\\\token": error',
         ["token", "error"],
@@ -3463,7 +3463,7 @@ it("SEC-T5-ITER40-FE-03: prevents non-contraction apostrophe mismatch and cross-
         ["Authorization", "Digest", "error", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // Wave 59 / Iter 60: Bypass A — Nameless = value as FIRST item in Cookie / Set-Cookie / Multi-Param Auth
+      // Nameless = value as FIRST item in Cookie / Set-Cookie / Multi-Param Auth
       [
         "Runtime Error: Cookie: = error; sid = cache",
         ["Cookie", "error", "sid", "cache", "="],
@@ -3494,7 +3494,7 @@ it("SEC-T5-ITER40-FE-03: prevents non-contraction apostrophe mismatch and cross-
         ["Cookie", "1234s", "500ms", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // Wave 59 / Iter 60: Bypass B — Comma-folded Set-Cookie / Cookie with no space after , and unknown boolean attr before ,
+      // Comma-folded Set-Cookie / Cookie with no space after , and unknown boolean attr before ,
       [
         "Runtime Error: Set-Cookie: a=1,b = error",
         ["Set-Cookie", "error", "="],
@@ -3525,7 +3525,7 @@ it("SEC-T5-ITER40-FE-03: prevents non-contraction apostrophe mismatch and cross-
         ["Set-Cookie", "CustomFlag", "error", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // Wave 59 / Iter 60: Bypass C — AUTH_SCHEMES followed by spaced =
+      // AUTH_SCHEMES followed by spaced =
       [
         "Runtime Error: Authorization: Bearer = error",
         ["Authorization", "Bearer", "error", "="],
@@ -3556,7 +3556,7 @@ it("SEC-T5-ITER40-FE-03: prevents non-contraction apostrophe mismatch and cross-
         ["Authorization", "Bearer", "error", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // Wave 59 / Iter 60: Bypass D — unescapeJsonKey + hasKeyStemSegment non-alphanumeric separator gap
+      // unescapeJsonKey + hasKeyStemSegment non-alphanumeric separator gap
       [
         'Runtime Error: {"\\"token\\"": error}',
         ["token", "error"],
@@ -3587,7 +3587,7 @@ it("SEC-T5-ITER40-FE-03: prevents non-contraction apostrophe mismatch and cross-
         ["token", "error"],
         "Error: Runtime Error: [redacted]",
       ],
-      // Wave 60 / Iter 61: Bypass 1 — AUTH_SCHEMES glued to = or : followed by space + value (Stage 2A & 2B)
+      // AUTH_SCHEMES glued to = or : followed by space + value (Stage 2A & 2B)
       [
         "Runtime Error: X-Token: Bearer= error",
         ["Token", "Bearer", "error", "="],
@@ -3623,7 +3623,7 @@ it("SEC-T5-ITER40-FE-03: prevents non-contraction apostrophe mismatch and cross-
         ["Authorization", "Bearer", "error"],
         "Error: Runtime Error: [redacted]",
       ],
-      // Wave 60 / Iter 61: Bypass 2 — Set-Cookie Expires= with non-GMT/UTC timezone (PST, Z, +00:00)
+      // Set-Cookie Expires= with non-GMT/UTC timezone (PST, Z, +00:00)
       [
         "Runtime Error: Set-Cookie: a=1; Expires=Wed, 21 Oct 2015 07:28:00 PST; sid = error",
         ["Set-Cookie", "Expires", "PST", "sid", "error", "="],
@@ -3639,7 +3639,7 @@ it("SEC-T5-ITER40-FE-03: prevents non-contraction apostrophe mismatch and cross-
         ["Set-Cookie", "Expires", "error", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // Wave 60 / Iter 61: Bypass 3 — AWS4-HMAC-SHA256 with = or quoted JSON key
+      // AWS4-HMAC-SHA256 with = or quoted JSON key
       [
         "Runtime Error: AWS4-HMAC-SHA256= Credential=abc, host = error",
         ["AWS4", "HMAC", "Credential", "abc", "host", "error", "="],
@@ -3650,7 +3650,7 @@ it("SEC-T5-ITER40-FE-03: prevents non-contraction apostrophe mismatch and cross-
         ["AWS4", "HMAC", "Credential", "abc", "host", "error", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // Wave 60 / Iter 61: Bypass 4 — WWW-Authenticate / Proxy-Authenticate multi-challenge with custom scheme after ,
+      // WWW-Authenticate / Proxy-Authenticate multi-challenge with custom scheme after ,
       [
         "Runtime Error: WWW-Authenticate: Basic realm=host, CustomAuth param = error",
         ["WWW-Authenticate", "Basic", "realm", "host", "CustomAuth", "param", "error", "="],
@@ -3661,7 +3661,7 @@ it("SEC-T5-ITER40-FE-03: prevents non-contraction apostrophe mismatch and cross-
         ["Proxy-Authenticate", "Bearer", "realm", "host", "CustomScheme", "error", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // Wave 60 / Iter 61: Bypass 5 — Comma-folded Set-Cookie with quoted cookie name in Stage 2A
+      // Comma-folded Set-Cookie with quoted cookie name in Stage 2A
       [
         'Runtime Error: "Set-Cookie": a=1, "b" = error',
         ["Set-Cookie", "error", "="],
@@ -3672,7 +3672,7 @@ it("SEC-T5-ITER40-FE-03: prevents non-contraction apostrophe mismatch and cross-
         ["Set-Cookie", "error", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // Wave 61 / Iter 62: Verifier 3 — Glued inline compound separators =>, ::, := and repeated :::
+      // Glued inline compound separators =>, ::, := and repeated :::
       [
         "Runtime Error: X-Token=Bearer=> error",
         ["Token", "Bearer", "error", "="],
@@ -3693,7 +3693,7 @@ it("SEC-T5-ITER40-FE-03: prevents non-contraction apostrophe mismatch and cross-
         ["Authorization", "Bearer", "error"],
         "Error: Runtime Error: [redacted]",
       ],
-      // Wave 61 / Iter 62: Verifier 5 #1 — Set-Cookie Expires= extended date formats
+      // Set-Cookie Expires= extended date formats
       [
         "Runtime Error: Set-Cookie: a=1; Expires=Thu, 01 Jan 2099 00:00:00 GMT+0000, status = valid",
         ["Set-Cookie", "Expires", "GMT", "status", "valid", "="],
@@ -3724,7 +3724,7 @@ it("SEC-T5-ITER40-FE-03: prevents non-contraction apostrophe mismatch and cross-
         ["Set-Cookie", "Expires", "GMT", "status", "valid", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // Wave 61 / Iter 62: Verifier 5 #2 — HMAC multi-param, glued key=scheme:val/=, Authorization: Bearer realm = local
+      // HMAC multi-param, glued key=scheme:val/=, Authorization: Bearer realm = local
       [
         "Runtime Error: X-Auth: HMAC id = valid, mode = local",
         ["Auth", "HMAC", "id", "valid", "mode", "local", "="],
@@ -3760,7 +3760,7 @@ it("SEC-T5-ITER40-FE-03: prevents non-contraction apostrophe mismatch and cross-
         ["Authorization", "Bearer", "realm", "local", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // Wave 61 / Iter 62: Verifier 5 #3 — Custom auth schemes (_/., glued :, grouped (/[] in multi-challenge)
+      // Custom auth schemes (_/., glued :, grouped (/[] in multi-challenge)
       [
         "Runtime Error: Authorization: MY_CUSTOM_SCHEME error",
         ["Authorization", "MY_CUSTOM_SCHEME", "error"],
@@ -3816,13 +3816,13 @@ it("SEC-T5-ITER40-FE-03: prevents non-contraction apostrophe mismatch and cross-
         ["WWW-Authenticate", "Digest", "realm", "host", "MyScheme", "error", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // Wave 61 / Iter 62: Verifier 5 #4 — Comma-folded quoted cookie name with unquoted suffix in Stage 2A
+      // Comma-folded quoted cookie name with unquoted suffix in Stage 2A
       [
         'Runtime Error: "Set-Cookie": a=1, "my"status = error',
         ["Set-Cookie", "status", "error", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // Wave 62 / Iter 63: Verifier 5 #1 — Multi-challenge custom auth scheme with {...} group
+      // Multi-challenge custom auth scheme with {...} group
       [
         "Runtime Error: WWW-Authenticate: Digest realm=host, MyScheme{error}",
         ["WWW-Authenticate", "Digest", "realm", "host", "MyScheme", "error", "="],
@@ -3838,7 +3838,7 @@ it("SEC-T5-ITER40-FE-03: prevents non-contraction apostrophe mismatch and cross-
         ["WWW-Authenticate", "Digest", "realm", "host", "MyScheme", "error", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // Wave 62 / Iter 63: Verifier 5 #2 — Bearer/Basic multi-param continuations & bare Bearer realm = local
+      // Bearer/Basic multi-param continuations & bare Bearer realm = local
       [
         "Runtime Error: Authorization: Bearer realm = local, scope = valid",
         ["Authorization", "Bearer", "realm", "local", "scope", "valid", "="],
@@ -3864,7 +3864,7 @@ it("SEC-T5-ITER40-FE-03: prevents non-contraction apostrophe mismatch and cross-
         ["Bearer", "realm", "local", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // Wave 62 / Iter 63: Verifier 5 #3 — Extended Expires= date formats & >64-char TZ labels
+      // Extended Expires= date formats & >64-char TZ labels
       [
         "Runtime Error: Set-Cookie: a=1; Expires=Wednesday, 01-Jan-2099 00:00:00 GMT+0000 (Coordinated Universal Time), status = valid",
         ["Set-Cookie", "Expires", "GMT", "Coordinated", "status", "valid", "="],
@@ -3895,7 +3895,7 @@ it("SEC-T5-ITER40-FE-03: prevents non-contraction apostrophe mismatch and cross-
         ["Set-Cookie", "Expires", "January", "GMT", "status", "valid", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // Wave 62 / Iter 63: Verifier 5 #4 — Repeated/compound separators & => / := in KV/auth params
+      // Repeated/compound separators & => / := in KV/auth params
       [
         "Runtime Error: token::: error",
         ["token", "error"],
@@ -3941,7 +3941,7 @@ it("SEC-T5-ITER40-FE-03: prevents non-contraction apostrophe mismatch and cross-
         ["Authorization", "MyScheme", "error", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // Wave 62 / Iter 63: Verifier 5 #5 — Stage 2A comma-folded compound quoted cookie name without '='
+      // Stage 2A comma-folded compound quoted cookie name without '='
       [
         'Runtime Error: "Set-Cookie": a=1, "my"status; mode = local',
         ["Set-Cookie", "status", "mode", "local", "="],
@@ -3957,7 +3957,7 @@ it("SEC-T5-ITER40-FE-03: prevents non-contraction apostrophe mismatch and cross-
         ["Cookie", "status", "mode", "local", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // Benign preservation checks for Iter 63 fixes
+      // Benign preservation checks for multi-challenge and delimiter fixes
       [
         "Runtime Error: Authorization: Basic YWRtaW46c2VjcmV= rejected",
         ["Authorization", "Basic", "YWRtaW46c2VjcmV"],
@@ -3968,7 +3968,7 @@ it("SEC-T5-ITER40-FE-03: prevents non-contraction apostrophe mismatch and cross-
         ["Set-Cookie", "a=1"],
         "Error: Runtime Error: [redacted], [redacted]: [redacted]",
       ],
-      // Wave 63 / Iter 64: Verifier 5 #1 — Bearer/Basic key= value not misclassified as base64 padding
+      // Bearer/Basic key= value not misclassified as base64 padding
       [
         "Runtime Error: Authorization: Bearer realm= local, scope = valid",
         ["Authorization", "Bearer", "realm", "local", "scope", "valid", "="],
@@ -3994,7 +3994,7 @@ it("SEC-T5-ITER40-FE-03: prevents non-contraction apostrophe mismatch and cross-
         ["Token", "Bearer", "realm", "local", "status", "valid", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // Wave 63 / Iter 64: Verifier 5 #2 — Spaced => / := / =: / : after Bearer/Basic & Bearer = local, scope = valid
+      // Spaced => / := / =: / : after Bearer/Basic & Bearer = local, scope = valid
       [
         "Runtime Error: Authorization: Bearer => error",
         ["Authorization", "Bearer", "error", "="],
@@ -4035,7 +4035,7 @@ it("SEC-T5-ITER40-FE-03: prevents non-contraction apostrophe mismatch and cross-
         ["Authorization", "Bearer", "local", "scope", "valid", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // Wave 63 / Iter 64: Verifier 5 #3 — Spaced : after custom auth scheme
+      // Spaced : after custom auth scheme
       [
         "Runtime Error: Authorization: MyScheme : error",
         ["Authorization", "MyScheme", "error"],
@@ -4056,7 +4056,7 @@ it("SEC-T5-ITER40-FE-03: prevents non-contraction apostrophe mismatch and cross-
         ["WWW-Authenticate", "Digest", "realm", "host", "MyScheme", "error", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // Wave 63 / Iter 64: Verifier 5 #4 — Stage 2A quoted "Digest" / "oauth" / "Basic" JSON keys
+      // Stage 2A quoted "Digest" / "oauth" / "Basic" JSON keys
       [
         'Runtime Error: "Digest": realm = local, mode = valid',
         ["Digest", "realm", "local", "mode", "valid", "="],
@@ -4072,7 +4072,7 @@ it("SEC-T5-ITER40-FE-03: prevents non-contraction apostrophe mismatch and cross-
         ["Basic", "error"],
         "Error: Runtime Error: [redacted]",
       ],
-      // Wave 63 / Iter 64: Verifier 5 #5 — Stage 2A comma-folded compound quoted cookie name at EOL / before } or )
+      // Stage 2A comma-folded compound quoted cookie name at EOL / before } or )
       [
         'Runtime Error: "Set-Cookie": a=1, "my"status',
         ["Set-Cookie", "status", "="],
@@ -4088,7 +4088,7 @@ it("SEC-T5-ITER40-FE-03: prevents non-contraction apostrophe mismatch and cross-
         ["Set-Cookie", "status", "="],
         "Error: Runtime Error: ([redacted])",
       ],
-      // Wave 63 / Iter 64: Verifier 5 #6 — Set-Cookie Expires= optional seconds, punct in TZ label, >128-char spaces & >64-char TZ
+      // Set-Cookie Expires= optional seconds, punct in TZ label, >128-char spaces & >64-char TZ
       [
         "Runtime Error: Set-Cookie: a=1; Expires=Thu, 01 Jan 2099 00:00 GMT, status = valid",
         ["Set-Cookie", "Expires", "GMT", "status", "valid", "="],
@@ -4109,7 +4109,7 @@ it("SEC-T5-ITER40-FE-03: prevents non-contraction apostrophe mismatch and cross-
         ["Set-Cookie", "Expires", "GMT", "AAA", "status", "valid", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // Wave 63 / Iter 64: Verifier 5 #7 — Custom auth scheme >32 chars & SQL E'token':
+      // Custom auth scheme >32 chars & SQL E'token':
       [
         "Runtime Error: Authorization: CUSTOM_ENTERPRISE_VEND_SCHEME_V2X error",
         ["Authorization", "CUSTOM_ENTERPRISE_VEND_SCHEME_V2X", "error"],
@@ -4125,7 +4125,7 @@ it("SEC-T5-ITER40-FE-03: prevents non-contraction apostrophe mismatch and cross-
         ["token", "error"],
         "Error: Runtime Error: [redacted]",
       ],
-      // Wave 64 / Iter 65: Verifier 3 & Verifier 5 #5 — Spaced : in authParamMode, continuation params, and : : : runs
+      // Spaced : in authParamMode, continuation params, and : : : runs
       [
         "Runtime Error: WWW-Authenticate: Bearer : error",
         ["WWW-Authenticate", "Bearer", "error"],
@@ -4176,7 +4176,7 @@ it("SEC-T5-ITER40-FE-03: prevents non-contraction apostrophe mismatch and cross-
         ["Authorization", "Bearer", "error"],
         "Error: Runtime Error: [redacted]",
       ],
-      // Wave 64 / Iter 65: Verifier 5 #1 — Dot-prefixed secret keys in Stage 2B
+      // Dot-prefixed secret keys in Stage 2B
       [
         "Runtime Error: config[0].password = error",
         ["password", "error", "="],
@@ -4197,7 +4197,7 @@ it("SEC-T5-ITER40-FE-03: prevents non-contraction apostrophe mismatch and cross-
         ["token", "error"],
         "Error: Runtime Error: [redacted]",
       ],
-      // Wave 64 / Iter 65: Verifier 5 #2 — SQL typed single-quoted secret keys & E'...' / U&'...' escapes
+      // SQL typed single-quoted secret keys & E'...' / U&'...' escapes
       [
         "Runtime Error: N'token': error",
         ["token", "error"],
@@ -4243,7 +4243,7 @@ it("SEC-T5-ITER40-FE-03: prevents non-contraction apostrophe mismatch and cross-
         ["tok", "error"],
         "Error: Runtime Error: [redacted]",
       ],
-      // Wave 64 / Iter 65: Verifier 5 #3 — isNonBase64KvParamAfterKey real kv params
+      // isNonBase64KvParamAfterKey real kv params
       [
         "Runtime Error: Authorization: Bearer accessToken= error",
         ["Authorization", "Bearer", "accessToken", "error", "="],
@@ -4259,7 +4259,7 @@ it("SEC-T5-ITER40-FE-03: prevents non-contraction apostrophe mismatch and cross-
         ["Authorization", "Bearer", "accessToken", "error", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // Wave 64 / Iter 65: Verifier 5 #4 — scanCookieExpiresValueEnd Go/JS/HTTP date formats
+      // scanCookieExpiresValueEnd Go/JS/HTTP date formats
       [
         "Runtime Error: Set-Cookie: sid=1; Expires=2099-01-01 00:00:00 +0000 UTC; path = error",
         ["Set-Cookie", "sid", "Expires", "2099", "UTC", "path", "error", "="],
@@ -4280,7 +4280,7 @@ it("SEC-T5-ITER40-FE-03: prevents non-contraction apostrophe mismatch and cross-
         ["Set-Cookie", "sid", "Expires", "2099", "UTC", "path", "error", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // Wave 65 / Iter 66: Verifier 3 & Verifier 5 #5 — Dot-prefixed & dotted-path AUTH_SCHEMES
+      // Dot-prefixed & dotted-path AUTH_SCHEMES
       [
         "Runtime Error: .Basic= error",
         ["Basic", "error", "="],
@@ -4326,7 +4326,7 @@ it("SEC-T5-ITER40-FE-03: prevents non-contraction apostrophe mismatch and cross-
         ["Digest", "realm", "error", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // Wave 65 / Iter 66: Verifier 5 #1 — Spaced separator runs before/around auth schemes
+      // Spaced separator runs before/around auth schemes
       [
         "Runtime Error: Authorization: : Bearer error",
         ["Authorization", "Bearer", "error"],
@@ -4377,7 +4377,7 @@ it("SEC-T5-ITER40-FE-03: prevents non-contraction apostrophe mismatch and cross-
         ["Authorization", "Digest", "Bearer", "error", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // Wave 65 / Iter 66: Verifier 5 #2 — scanCookieExpiresValueEnd Go monotonic clock & UnixDate + comma
+      // scanCookieExpiresValueEnd Go monotonic clock & UnixDate + comma
       [
         "Runtime Error: Set-Cookie: sid=1; Expires=2099-01-01 00:00:00 +0000 UTC m=+0.000000001; path = error",
         ["Set-Cookie", "sid", "Expires", "2099", "UTC", "path", "error", "="],
@@ -4393,7 +4393,7 @@ it("SEC-T5-ITER40-FE-03: prevents non-contraction apostrophe mismatch and cross-
         ["Set-Cookie", "sid", "Expires", "MST", "2006", "sid2", "error", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // Wave 65 / Iter 66: Verifier 5 #3 — SQL typed U&"..." & unescapeJsonKey \u{...} / non-special \c
+      // SQL typed U&"..." & unescapeJsonKey \u{...} / non-special \c
       [
         'Runtime Error: U&"tok\\0065n": error',
         ["tok", "error"],
@@ -4424,7 +4424,7 @@ it("SEC-T5-ITER40-FE-03: prevents non-contraction apostrophe mismatch and cross-
         ["oken", "error"],
         "Error: Runtime Error: [redacted]",
       ],
-      // Wave 65 / Iter 66: Verifier 5 #4 — isNonBase64KvParamAfterKey quoted/grouped value & 16-char KV params
+      // isNonBase64KvParamAfterKey quoted/grouped value & 16-char KV params
       [
         'Runtime Error: "Authorization": Bearer clientId1234567= "hello world", scope = error',
         ["Authorization", "Bearer", "clientId1234567", "hello", "world", "scope", "error", "="],
@@ -4440,7 +4440,7 @@ it("SEC-T5-ITER40-FE-03: prevents non-contraction apostrophe mismatch and cross-
         ["Authorization", "Bearer", "clientId1234567", "error", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // Wave 66 / Iter 67: Verifier 5 Bypass A — Spaced separators after Bearer/Basic before KV params
+      // Spaced separators after Bearer/Basic before KV params
       [
         "Runtime Error: Authorization: Bearer : realm = local",
         ["Authorization", "Bearer", "realm", "local", "="],
@@ -4486,7 +4486,7 @@ it("SEC-T5-ITER40-FE-03: prevents non-contraction apostrophe mismatch and cross-
         ["X-Token", "Bearer", "realm", "local", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // Wave 66 / Iter 67: Verifier 5 Bypass B — Prefixed / compound Basic, Digest, and OAuth credential keys
+      // Prefixed / compound Basic, Digest, and OAuth credential keys
       [
         "Runtime Error: X-Basic: error",
         ["X-Basic", "Basic", "error"],
@@ -4547,7 +4547,7 @@ it("SEC-T5-ITER40-FE-03: prevents non-contraction apostrophe mismatch and cross-
         ["oauth2", "error"],
         "Error: Runtime Error: config[[redacted]][redacted]",
       ],
-      // Wave 66 / Iter 67: Verifier 5 Bypass C — scanCookieExpiresValueEnd 1-digit TZ offset, 12h AM/PM, slash dates
+      // scanCookieExpiresValueEnd 1-digit TZ offset, 12h AM/PM, slash dates
       [
         "Runtime Error: Set-Cookie: sid=1; Expires=Thu, 01 Jan 2099 00:00:00 UTC+2, path = error",
         ["Set-Cookie", "sid", "Expires", "2099", "UTC", "path", "error", "="],
@@ -4583,7 +4583,7 @@ it("SEC-T5-ITER40-FE-03: prevents non-contraction apostrophe mismatch and cross-
   }
 });
 
-it("SEC-T5-ITER40-FE-04: maintains strict O(N) performance (<10ms median, <150ms max) on 64 KiB Wave 40 adversarial union payloads", async () => {
+it("maintains strict O(N) performance (<10ms median, <150ms max) on 64 KiB adversarial multi-backslash and apostrophe payloads", async () => {
   setCloudModeRuntime(true);
   const events: { state?: string; error?: string }[] = [];
   const listener = (event: Event) => events.push((event as CustomEvent).detail);

@@ -51,7 +51,6 @@ from backend.repositories.utils.response_cache import (
 from backend.repositories.utils.response_shaping import (
     empty_origin_aggregates,
     empty_origin_summary,
-    is_pop_latency_elevated,
     opt_float,
     shape_origin_ip_health_response,
     shape_origin_ip_health_row,
@@ -758,10 +757,6 @@ def origin_section(
     if "_response_cache" in agg:
         out["_response_cache"] = agg["_response_cache"]
     return out
-
-
-def _is_elevated(value_us: object, median_p95_ms: float) -> bool:
-    return is_pop_latency_elevated(_milliseconds(value_us), median_p95_ms)
 
 
 # ── Pure request-event projection (folded from backend.high_scale.origin_projection) ──

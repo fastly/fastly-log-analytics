@@ -49,14 +49,6 @@ const config: KnipConfig = {
   ],
 
   ignoreDependencies: [
-    // Loaded by react-plotly.js via the cartesian-only factory at
-    // ``components/PlotlyChart/PlotlyChart.tsx`` through a stringly-
-    // typed dynamic import (``import('plotly.js-cartesian-dist-min'
-    // as any)``). Knip can't follow the string through ``as any``.
-    'plotly.js-cartesian-dist-min',
-    // Invoked by ``npm run gen:types``; knip doesn't introspect npm
-    // scripts.
-    'openapi-typescript',
     // Tailwind / shadcn ecosystem deps loaded via PostCSS / shadcn
     // CLI / Tailwind's content-scan pipeline. Knip's import graph
     // doesn't traverse CSS imports or shadcn's vendoring pipeline.
@@ -68,12 +60,6 @@ const config: KnipConfig = {
     // components/CodeEditor for keymap composition. Knip resolves
     // this as "unlisted" because the import looks transitive.
     '@codemirror/commands',
-    // Cloud browser engine dependencies
-    '@duckdb/duckdb-wasm',
-    '@simplewebauthn/browser',
-    'hyparquet',
-    'hyparquet-compressors',
-    'hyparquet-writer',
   ],
 
   ignoreBinaries: [

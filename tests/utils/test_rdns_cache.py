@@ -192,7 +192,7 @@ def test_enqueue_empty_list_is_noop():
 @pytest.mark.usefixtures("isolated_db")
 @pytest.mark.security_regression
 def test_enqueue_drops_new_ips_once_pending_backlog_at_cap(monkeypatch):
-    """Audit finding 008: without a backlog cap, a client rotating through
+    """Without a backlog cap, a client rotating through
     many source IPs (or spoofing a bot User-Agent to hit the
     classification enqueue path) can grow the pending backlog without
     bound. Once at cap, new IPs are dropped rather than inserted."""
@@ -260,7 +260,7 @@ def test_do_lookup_returns_nxdomain_on_herror():
     """``socket.herror`` (PTR record missing) → ('nxdomain', no
     hostname). Pinned because the classifier treats nxdomain as
     impersonator only when the bot defines a verification domain.
-    Phase 1.4a: assertion targets the sync fallback (the running-loop
+    Assertion targets the sync fallback (the running-loop
     safety net); the aiodns hot path translates ARES_ENOTFOUND /
     ARES_ENODATA to the same status."""
     with patch("socket.gethostbyaddr", side_effect=socket.herror("no PTR")):
@@ -273,10 +273,10 @@ def test_do_lookup_returns_nxdomain_on_herror():
 @pytest.mark.usefixtures("isolated_db")
 def test_do_lookup_returns_error_on_unexpected_exception():
     """Any other exception (timeout, gaierror) → 'error' status.
-    Phase 1.4a: the socket-based path lives in
-    ``_do_lookup_sync_fallback`` (production uses the aiodns async
-    path); this test pins the fallback contract because the running-
-    loop fallback branch still relies on it."""
+    The socket-based path lives in ``_do_lookup_sync_fallback``
+    (production uses the aiodns async path); this test pins the
+    fallback contract because the running-loop fallback branch still
+    relies on it."""
     with patch("socket.gethostbyaddr", side_effect=OSError("timeout")):
         host, status, fcrdns = rdns_cache._do_lookup("1.2.3.4")
     assert host is None
@@ -429,7 +429,7 @@ def test_enrich_batch_no_op_when_nothing_pending():
     assert summary == {"resolved": 0, "errors": 0, "discovered": 0, "batch_limit": 10}
 
 
-# ── reap (audit finding 008) ─────────────────────────────────────────────────
+# ── reap (retention and table cap) ───────────────────────────────────────────
 
 
 @pytest.mark.usefixtures("isolated_db")
@@ -480,7 +480,7 @@ def test_reap_never_deletes_pending_rows_regardless_of_age():
 @pytest.mark.usefixtures("isolated_db")
 @pytest.mark.security_regression
 def test_reap_trims_oldest_non_pending_rows_once_over_total_cap(monkeypatch):
-    """Audit finding 008: even resolved rows must not accumulate forever —
+    """Even resolved rows must not accumulate forever —
     once past the hard cap, the oldest-looked-up rows go first."""
     monkeypatch.setattr(rdns_cache, "_MAX_TOTAL_ROWS", 2)
     con = rdns_cache._write_con()

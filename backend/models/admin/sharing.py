@@ -81,7 +81,7 @@ class ShareLoginPayload(BaseModel):
 class TosAckPayload(BaseModel):
     """Body for ``POST /api/share/acknowledge`` — the TOS version the analyst
     is acknowledging. Server compares against the latest stored version and
-    rejects on mismatch (audit finding 021)."""
+    rejects on mismatch."""
 
     version: str
 

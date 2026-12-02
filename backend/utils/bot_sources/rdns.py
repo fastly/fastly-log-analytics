@@ -21,11 +21,9 @@ logger = logging.getLogger(__name__)
 _write_lock = threading.Lock()
 _last_enrichment_at: str | None = None
 
-# Phase 1.4a — concurrency knobs for the async resolver. 50 in-flight PTR
-# lookups keeps c-ares well under typical FD limits (1024) and avoids
-# saturating upstream resolvers; 2.0s timeout matches the design spec —
-# slow PTRs are common for unmaintained IPs and 2s catches real answers
-# without blocking the loop.
+# Concurrency knobs for the async resolver: 50 in-flight PTR lookups keeps
+# c-ares well under typical FD limits (1024) and avoids saturating upstream
+# resolvers; 2.0s timeout catches real answers on slow PTRs without blocking.
 _CONCURRENCY_LIMIT = 50
 _RESOLVER_TIMEOUT = 2.0
 
@@ -35,7 +33,7 @@ _RESOLVER_TIMEOUT = 2.0
 # a client rotating through many source IPs (a botnet is the natural
 # vector; the bot-classification enqueue path at repositories/security.py
 # additionally keys off a spoofable User-Agent) can grow the pending
-# backlog and the on-disk table without bound. Audit finding 008.
+# backlog and the on-disk table without bound.
 _MAX_PENDING_BACKLOG = 50_000
 _MAX_TOTAL_ROWS = 250_000
 _STALE_ROW_RETENTION_DAYS = 30
@@ -171,7 +169,7 @@ def _do_lookup(ip: str) -> tuple[str | None, str, bool]:
 _DEFAULT_DO_LOOKUP = _do_lookup
 
 
-# ── Async resolver (Phase 1.4a hot path) ──────────────────────────────────────
+# ── Async resolver hot path ───────────────────────────────────────────────────
 
 
 async def _do_lookup_async(

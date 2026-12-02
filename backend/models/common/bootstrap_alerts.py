@@ -240,7 +240,7 @@ class BootstrapResponse(BaseResponse):
     # Full log-fields catalog (same payload as /api/log-fields/catalog)
     # for the active service. Folded in so the frontend can seed its
     # ['log-fields-catalog', service_id] React Query cache and skip the
-    # 35-KB round-trip on every cold page load (perf audit Phase D).
+    # 35-KB round-trip on every cold page load.
     # None when no active service.
     log_fields_catalog: LogFieldsCatalogResponse | None = None
     # Cached sync-status (same fast-path payload /api/sync-status?skip_fos=true
@@ -279,9 +279,8 @@ class BootstrapResponse(BaseResponse):
     # /api/cron-runs?per_page=10 with ``with_total=False`` so the
     # count(*) precount stays off the cold-path WAL writer. The heavy
     # 500-row cron-history pull is intentionally NOT seeded — it's
-    # tab-gated and a session-3 lesson (commit bbbd381) showed seeding
-    # expensive payloads dominates the bootstrap hot path. The cron
-    # schedule itself is a lazy-load on the cron tab (P1#5).
+    # tab-gated and seeding expensive payloads dominates the bootstrap hot
+    # path. The cron schedule itself is a lazy-load on the cron tab.
     # ADMIN ONLY — analysts don't reach /logs.
     cron_runs_first_page: CronRunsResponse | None = None
     # Seed for useLastSync (the "Last Sync: Xs ago" header badge).

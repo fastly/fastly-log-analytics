@@ -31,7 +31,7 @@
 #   misconfiguration).
 
 x-prod-logging: &prod-logging
-  # Extra E2 (security remediation v6): the default Docker json-file driver
+  # Log rotation: the default Docker json-file driver has no size cap and no rotation.
   # has no size cap and no rotation. A container that's been up for months
   # can either run the host disk to zero or, conversely, lose months of
   # access-log history every time the container is restarted (which kills

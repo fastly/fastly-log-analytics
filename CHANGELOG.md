@@ -5,7 +5,34 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [3.0.0-beta1] - 2026-12-02
+
+> **Upgrading from v2:** there is no upgrade path. Tear down your services on v2, install v3 fresh, and re-provision. All v2 data is discarded. See [the migration guide](docs/MIGRATION_v3.0.0_GUIDE.md).
+
+### Highlights
+
+- **Two deployment editions in one codebase** — **High-Scale** (ClickHouse + PostgreSQL 16 + stateless ingest workers on Docker Compose or Kubernetes) and **Cloud** (serverless Fastly Compute + Fastly Object Storage + browser DuckDB-WASM analytical engine) share one frontend and response contract.
+- **Unified ClickHouse + PostgreSQL 16 + FOS Archive Parquet architecture** — ClickHouse serves all analytical queries across every deployment footprint (from single-worker Docker Compose on a laptop up to 1,000,000 RPS on Kubernetes), PostgreSQL 16 stores all operational metadata and ingest control-plane state, and stateless ingest workers write canonical Archive Parquet batches to Fastly Object Storage (`{prefix}/archive/`).
+- **Unified local storage and usage billing** — `/usage` computes incurred Fastly Object Storage GB-hours (including 30-day minimum billing on deleted objects) and Class A/B operations directly from service-local telemetry on both editions, keeping Fastly Platform stats informational.
+- **Cross-edition parity across all analytics pages** — `/network` (DMA polygons, health score, request-weighted summaries), `/streaming` (CMCD), `/insights` (28 Cloud Tier-1 rollup detectors with HLL/sketch parity), `/rum`, `/assets-shield`, `/fastly-value`, `/security`, `/performance`, `/sessions`, and `/admin/session-scoring` share consistent metrics, contracts, and contextual `?` card help modals across all analytical and operational views on Cloud and High-Scale.
+- **Query, ingest, and bandwidth optimizations** — High-Scale batches 40 insight detectors into 13 single-pass ClickHouse queries with 15 s header / 30 s SSR cache tuning and adds 60 s bucketed warm caching on `/usage` and `/streaming`; Cloud folds 30-day FOS deletions in-worker, bounds multi-file/whole-file compaction and catalog manifest reuse, caps projected wire-byte scans, defers `/rum` offscreen resource queries, and uses narrow two-pass projections for `/admin/session-scoring`.
+- **Hardened ingest, recovery, and security gates** — archive replay, receipt fencing, stale-owner/epoch protection, offline access lifecycle, DR parity, SQL validation, secret redaction, and multi-browser Playwright E2E coverage.
+
+### Changed
+
+- **Cloud dashboard startup and file access hardened** — persisted generation-scoped manifests, scoped in-flight file coalescing, whole-file range reuse, and compact/open-bundle planning remove redundant reads without weakening completeness checks.
+- **High-Scale publication and recovery strengthened** — archive replay, receipt fencing, stale-owner/epoch protection, and disposable Postgres/ClickHouse proofs cover interrupted publication paths.
+- **Removed legacy mode flags and catalog fields** — removed single-mode compatibility shims, legacy catalog/pool status fields, and obsolete custom-field `sql_type` aliases across backend models, frontend components, Helm templates, Docker Compose manifests, and operational scripts.
+- **KEDA scales ingest workers on the real backlog** — with `autoscaling.enabled`, the worker ScaledObject now uses a PostgreSQL trigger on the count of `discovered` rows in `high_scale_source_objects` (target `autoscaling.workerBacklogPerReplica`, default 100) instead of unused Redis lists. It needs `secrets.metadataDsn` or `secrets.existingSecret` (a `METADATA_DSN` key) whose host resolves from KEDA's namespace; the unused `broker` values block is removed.
+- **Removed the unused Celery worker** — ingest runs directly in the High-Scale workers (`python -m backend.high_scale.worker`). Removed the `celery` dependency, the Celery app and worker inspection, the `broker_reachable` / `workers` / `queues` fields of ingest status, the `celery` field of the health snapshot, `dispatched` from ledger retry/purge responses, the queue-depth/worker/Celery trend panels on `/admin/queue` and the System Health card, and the `celery-exporter` (`observability.exporters.celery`, its Compose service, Prometheus job, and Grafana panels). The admin overview's Workers & Queues card is now an Ingest Ledger card. Valkey remains active as the SSE backplane and log flusher.
+- **Release and security gates expanded** — offline access lifecycle, DR parity, SQL validation, raw-socket forwarding, secret redaction, generated-file hygiene, and multi-browser Playwright E2E contracts are covered by CI.
+
+### Deprecated
+
+- `CELERY_BROKER_URL` is now `VALKEY_URL`, and the Helm value
+  `secrets.celeryBrokerUrl` is now `secrets.valkeyUrl`. The old names are still
+  read when the new ones are unset, including a `CELERY_BROKER_URL` key in a
+  pre-created `secrets.existingSecret`; they will be removed in a later release.
 
 ### Breaking
 
@@ -53,48 +80,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `/api/admin/share/invites/{invite_id}/regenerate-passcode`,
   `/api/admin/share/invites/{invite_id}/revoke`, and
   `/api/admin/share/sessions/{session_id}/revoke`.
-
-### Deprecated
-
-- `CELERY_BROKER_URL` is now `VALKEY_URL`, and the Helm value
-  `secrets.celeryBrokerUrl` is now `secrets.valkeyUrl`. The old names are still
-  read when the new ones are unset, including a `CELERY_BROKER_URL` key in a
-  pre-created `secrets.existingSecret`; they will be removed in a later release.
-
-## [3.0.0-beta1] - 2026-11-24
-
-> **Upgrading from v2:** there is no upgrade path. Tear down your services on v2, install v3 fresh, and re-provision. All v2 data is discarded. See [the migration guide](docs/MIGRATION_v3.0.0_GUIDE.md).
-
-### Highlights
-
-- **Two deployment editions in one codebase** — **High-Scale** (ClickHouse + PostgreSQL 16 + stateless ingest workers on Docker Compose or Kubernetes) and **Cloud** (serverless Fastly Compute + Fastly Object Storage + browser DuckDB-WASM analytical engine) share one frontend and response contract.
-- **Unified local storage and usage billing** — `/usage` computes incurred Fastly Object Storage GB-hours (including 30-day minimum billing on deleted objects) and Class A/B operations directly from service-local telemetry on both editions, keeping Fastly Platform stats informational.
-- **Cross-edition parity across all analytics pages** — `/network` (DMA polygons, health score, request-weighted summaries), `/streaming` (CMCD), `/insights` (28 Cloud Tier-1 rollup detectors with HLL/sketch parity), `/rum`, `/assets-shield`, `/fastly-value`, `/security`, `/performance`, `/sessions`, and `/admin/session-scoring` share consistent metrics, contracts, and contextual `?` card help modals across all analytical and operational views on Cloud and High-Scale.
-- **Query, ingest, and bandwidth optimizations** — High-Scale batches 40 insight detectors into 13 single-pass ClickHouse queries with 15 s header / 30 s SSR cache tuning and adds 60 s bucketed warm caching on `/usage` and `/streaming`; Cloud folds 30-day FOS deletions in-worker, bounds multi-file/whole-file compaction and catalog manifest reuse, caps projected wire-byte scans, defers `/rum` offscreen resource queries, and uses narrow two-pass projections for `/admin/session-scoring`.
-- **Hardened ingest, recovery, and security gates** — archive replay, receipt fencing, stale-owner/epoch protection, offline access lifecycle, DR parity, SQL validation, secret redaction, and multi-browser Playwright E2E coverage.
-
-## [3.0.0-rc4] - 2026-11-21
-
-> This release candidate consolidates the rc3 hardening and verification work into the final pre-release branch.
-
-### Changed
-
-- **Combined deployment and load verification** — Cloud and High-Scale are deployed and verified together at one SHA, with exact request/RUM reconciliation, page sweeps, browser verification, and cron checks.
-- **Cloud dashboard startup and file access hardened** — persisted generation-scoped manifests, scoped in-flight file coalescing, whole-file range reuse, and compact/open-bundle planning remove redundant reads without weakening completeness checks.
-- **High-Scale publication and recovery strengthened** — archive replay, receipt fencing, stale-owner/epoch protection, and disposable Postgres/ClickHouse proofs cover interrupted publication paths.
-- **Release and security gates expanded** — offline access lifecycle, DR parity, SQL validation, raw-socket forwarding, secret redaction, generated-file hygiene, and E2E contracts are covered by CI.
-- **Obsolete product deploy/browser harness removed** — packaging and application tooling remain in this repository; combined deploy, browser verification, and billed load orchestration belong to external operator tooling.
-
-## [3.0.0-rc3] - 2026-11-05
-
-> **Upgrading from v2:** there is no upgrade path. Tear down your services on v2, install v3 fresh, and re-provision. All v2 data is discarded. See [the migration guide](docs/MIGRATION_v3.0.0_GUIDE.md).
-
-### Changes since 3.0.0-rc1
-
-- **Unified ClickHouse + PostgreSQL 16 + FOS Archive Parquet architecture** — ClickHouse serves all analytical queries across every deployment footprint (from single-worker Docker Compose on a laptop up to 1,000,000 RPS on Kubernetes), PostgreSQL 16 stores all operational metadata and ingest control-plane state, and stateless ingest workers write canonical Archive Parquet batches to Fastly Object Storage (`{prefix}/archive/`).
-- **Removed legacy mode flags and catalog fields** — removed single-mode compatibility shims, legacy catalog/pool status fields, and obsolete custom-field `sql_type` aliases across backend models, frontend components, Helm templates, Docker Compose manifests, and operational scripts.
-- **KEDA scales ingest workers on the real backlog** — with `autoscaling.enabled`, the worker ScaledObject now uses a PostgreSQL trigger on the count of `discovered` rows in `high_scale_source_objects` (target `autoscaling.workerBacklogPerReplica`, default 100) instead of three Celery Redis lists that nothing filled, so workers never scaled above `minReplicas`. It needs `secrets.metadataDsn` or `secrets.existingSecret` (a `METADATA_DSN` key) whose host resolves from KEDA's namespace; the unused `broker` values block is removed.
-- **Removed the unused Celery worker** — it had no registered tasks; ingest runs in the High-Scale workers (`python -m backend.high_scale.worker`). Removed the `celery` dependency, the Celery app and worker inspection, the `broker_reachable` / `workers` / `queues` fields of `GET /api/admin/celery/status`, the always-null `celery` field of the health snapshot, `dispatched` from the ledger retry/purge responses, the queue-depth, worker and Celery trend panels on `/admin/queue` and the System Health card, and the celery-exporter (`observability.exporters.celery`, its Compose service, Prometheus job and Grafana panels). The admin overview's Workers & Queues card is now an Ingest Ledger card. Valkey stays: `CELERY_BROKER_URL` / `secrets.celeryBrokerUrl` keep their names and still carry the Valkey URL for the SSE backplane and log flusher, and the `/api/admin/celery/*` routes and `celery-status` stream channel are unchanged.
 
 ## [3.0.0-rc1] - 2026-11-02
 
@@ -212,7 +197,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   through `GET /api/admin/quarantine` and
   `GET /api/admin/quarantine/download/{item_id}`.
 
-## [3.0.0-beta1] - 2026-09-02
+## [3.0.0-alpha1] - 2026-09-02
 
 Scalable ingest architecture. The commit-path storage engine, the ingest data
 plane, and the metadata backend were all replaced to allow ingestion to scale
@@ -1959,7 +1944,6 @@ Initial public release. Self-hosted dashboard for searching, filtering, and visu
 
 See [docs/features.md](docs/features.md) for the full feature reference.
 
-[3.0.0-rc3]: https://github.com/fastly/fastly-log-analytics/releases/tag/v3.0.0-rc3
 [3.0.0-rc1]: https://github.com/fastly/fastly-log-analytics/releases/tag/v3.0.0-rc1
 [3.0.0-beta4]: https://github.com/fastly/fastly-log-analytics/releases/tag/v3.0.0-beta4
 [3.0.0-beta1]: https://github.com/fastly/fastly-log-analytics/releases/tag/v3.0.0-beta1

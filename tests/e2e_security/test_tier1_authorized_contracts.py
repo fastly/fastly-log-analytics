@@ -1,4 +1,4 @@
-"""Tier 1 — Core Security & Authorized Feature Coverage (37 tests across F1-F6)."""
+"""Core security & authorized feature coverage across High-Scale and Cloud."""
 
 from __future__ import annotations
 
@@ -95,7 +95,7 @@ sub vcl_recv {
 
 
 # ============================================================================
-# Area F1 — Edge/Proxy Trust, Loopback Admin, mTLS Admin Gateway & /metrics (6)
+# Edge/Proxy Trust, Loopback Admin, mTLS Admin Gateway & /metrics (6)
 # ============================================================================
 
 
@@ -215,7 +215,7 @@ def test_f1_authorized_same_origin_web_vitals_post_succeeds() -> None:
 
 
 # ============================================================================
-# Area F2 — Share Lifecycle, Sanitized Analyst Bootstrap & Live Control Room (6)
+# Share Lifecycle, Sanitized Analyst Bootstrap & Live Control Room (6)
 # ============================================================================
 
 
@@ -337,7 +337,7 @@ def test_f2_open_window_analyst_permitted_on_live_sse_streams(
 
 
 # ============================================================================
-# Area F3 — Multi-Service Scoping, mask_ips, Harness SQL, Downloads & CSV (7)
+# Multi-Service Scoping, mask_ips, Harness SQL, Downloads & CSV (7)
 # ============================================================================
 
 
@@ -547,7 +547,7 @@ def test_f3_authorized_saved_views_roundtrip_for_admin_and_unmasked_analyst() ->
 
 
 # ============================================================================
-# Area F4 — High-Scale Fastly/VCL, CDN secret_key/secret, RUM & Domain Check (6)
+# High-Scale Fastly/VCL, CDN secret_key/secret, RUM & Domain Check (6)
 # ============================================================================
 
 
@@ -706,7 +706,7 @@ def test_f4_session_scorer_backend_tls_config_enforces_ssl_check_cert() -> None:
 
 
 # ============================================================================
-# Area F5 — compute/cloud Front VCL, Crons, flp_cdn Refresh & Capture RUM (6)
+# compute/cloud Front VCL, Crons, flp_cdn Refresh & Capture RUM (6)
 # ============================================================================
 
 
@@ -927,7 +927,7 @@ sub test_cloud_rum_js_miss_signs {
 
 
 # ============================================================================
-# Area F6 — compute/cloud RBAC, /api/views, Admin/Logs Pages & Validators (6)
+# compute/cloud RBAC, /api/views, Admin/Logs Pages & Validators (6)
 # ============================================================================
 
 

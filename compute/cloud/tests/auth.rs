@@ -164,7 +164,7 @@ fn roles_accept_legacy_masked_values_but_serialize_only_canonical_values() {
 }
 
 #[test]
-fn sec20e_audit_entries_requires_active_admin_actor() {
+fn audit_entries_requires_active_admin_actor() {
     use fastly_log_analytics::auth::{webauthn::Credential, AuditEntry, AuthState, Role, User};
     use fastly_log_analytics::state::StateStore;
 
@@ -227,7 +227,7 @@ fn sec20e_audit_entries_requires_active_admin_actor() {
 }
 
 #[test]
-fn sec18_logout_revokes_session_server_side_without_kv_writes_on_forged_or_expired_cookies() {
+fn logout_revokes_session_server_side_without_kv_writes_on_forged_or_expired_cookies() {
     use fastly_log_analytics::auth::{webauthn::Credential, AuthState, Role, User};
     use fastly_log_analytics::state::{StateError, StateStore, VersionedState};
     use std::cell::Cell;
@@ -343,7 +343,7 @@ fn sec18_logout_revokes_session_server_side_without_kv_writes_on_forged_or_expir
 }
 
 #[test]
-fn sec18_per_user_logout_isolation_blocks_cross_user_eviction_self_eviction_and_resurrection() {
+fn per_user_logout_isolation_blocks_cross_user_eviction_self_eviction_and_resurrection() {
     use fastly_log_analytics::auth::{
         webauthn::Credential, AuthState, Role, User, MAX_USER_REVOKED_SESSIONS, SESSION_TTL,
     };

@@ -8,7 +8,7 @@ Lets an admin remove operational log history on demand, for example after a nois
 
 ## Why it exists
 
-Retention only removes data once it ages past a cutoff. The master plan (D1, line 113) says destructive data operations run only on demand and never on a schedule. A deletion can span thousands of objects, more than one Compute execution's 32 calls, so the job persists its own state and the tick finishes whatever the request could not.
+Scheduled retention only removes data once it ages past the configured cutoff. Destructive ad-hoc history deletion runs strictly on demand and never on a schedule. A deletion can span thousands of objects, more than one Compute execution's 32 calls, so the job persists its own state and the tick finishes whatever the request could not.
 
 ## How it works
 

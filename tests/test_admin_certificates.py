@@ -584,9 +584,9 @@ def test_hardened_container_enforces_client_mtls(pki, container_gateway):
         assert b"forged" not in response
 
 
-# ── Merged from tests/test_security_topology.py ──
+# ── Trusted proxy & local-access topology tests ──
 
-"""Consolidated tests for test_security_topology."""
+"""Trusted proxy and request-origin topology tests."""
 
 
 # Trust topology invariant — every test in this file pins one of the two
@@ -807,8 +807,7 @@ def test_admin_host_spoof_rejected_after_phase0_fix():
         return {"type": "http.request", "body": b"", "more_body": False}
 
     # Synthesise a request whose TCP peer is a public IP and Host header is
-    # spoofed to 'localhost'. Pre-fix this would have been classified local;
-    # post-fix it's remote because the peer != loopback.
+    # spoofed to 'localhost'. It must be classified remote because the peer != loopback.
     scope = {
         "type": "http",
         "method": "GET",

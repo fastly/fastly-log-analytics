@@ -20,7 +20,7 @@ configure({ asyncUtilTimeout: 10000 })
 
 // jsdom polyfills: only patch globals when the runtime actually has
 // them. Test files that opt into the ``node`` environment (e.g. the
-// R-13 backend-contract test) load this same setup file but don't
+// backend-contract test) load this same setup file but don't
 // expose a ``window`` global, so the unconditional access throws on
 // import. Skip the polyfills in that case — jsdom-specific tests are
 // the only consumers.

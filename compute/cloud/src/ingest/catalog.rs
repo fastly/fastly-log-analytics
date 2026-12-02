@@ -1492,7 +1492,7 @@ mod tests {
     }
 
     #[test]
-    fn iter36_f7_catalog_prepare_proof_rejects_cycle_and_mismatched_block_metadata() {
+    fn catalog_prepare_proof_rejects_cycle_and_mismatched_block_metadata() {
         let svc = test_service();
         let hour = 1_800_000_000i64; // 2027-01-15T08:00:00Z
         let day = day_start(hour);
@@ -1648,19 +1648,19 @@ mod tests {
             assert_eq!(
                 err.as_deref(),
                 Some("catalog_manifest_invalid"),
-                "iter36 F7 ({label}): proof block metadata mismatch must be rejected!"
+                "({label}): proof block metadata mismatch must be rejected!"
             );
         }
     }
 
     #[test]
-    fn iter37_prepare_reserving_validates_proof_head_gen_and_parent_block_merge() {
+    fn prepare_reserving_validates_proof_head_gen_and_parent_block_merge() {
         let svc = test_service();
         let hour = 1_800_000_000i64; // 2027-01-15T08:00:00Z
         let day = day_start(hour);
-        let day_key = "processed/_catalog/day-iter37.json".to_owned();
-        let key_a = "processed/_catalog/block-iter37-a.json".to_owned();
-        let key_b = "processed/_catalog/block-iter37-b.json".to_owned();
+        let day_key = "processed/_catalog/day-head-gen.json".to_owned();
+        let key_a = "processed/_catalog/block-merge-a.json".to_owned();
+        let key_b = "processed/_catalog/block-merge-b.json".to_owned();
         let target_file =
             "processed/request/year=2027/month=01/day=15/hour=08/window=1800000000-1800000120-0.parquet"
                 .to_owned();
@@ -1752,7 +1752,7 @@ mod tests {
             assert_eq!(
                 err.as_deref(),
                 Some("catalog_manifest_invalid"),
-                "iter37: proof loop must reject current.generation > head.generation!"
+                "proof loop must reject current.generation > head.generation!"
             );
         }
 
@@ -1878,18 +1878,18 @@ mod tests {
             assert_eq!(
                 err.as_deref(),
                 Some(expected_err),
-                "iter37 ({label}): parent block merge must reject invalid parent!"
+                "({label}): parent block merge must reject invalid parent!"
             );
         }
     }
 
     #[test]
-    fn iter39_f1_catalog_prepare_and_retire_validate_day_version_and_service_id() {
+    fn catalog_prepare_and_retire_validate_day_version_and_service_id() {
         let mut svc = test_service();
         svc.log_retention_days = 1;
         let hour = 1_800_000_000i64; // 2027-01-15T08:00:00Z
         let day = day_start(hour);
-        let day_key = "processed/_catalog/day-iter39.json".to_owned();
+        let day_key = "processed/_catalog/day-schema.json".to_owned();
         let new_file = Output {
             key: "processed/request/year=2027/month=01/day=15/hour=08/window=1800000120-1800000240-0.parquet"
                 .into(),
@@ -1970,12 +1970,12 @@ mod tests {
             assert_eq!(
                 err.as_deref(),
                 Some(expected_err),
-                "iter39 ({label}): prepare_reserving must reject invalid Day without laundering"
+                "({label}): prepare_reserving must reject invalid Day without laundering"
             );
             assert_eq!(
                 rt.objects.borrow().len(),
                 1,
-                "iter39 ({label}): prepare_reserving must not write laundered Day/Block objects"
+                "({label}): prepare_reserving must not write laundered Day/Block objects"
             );
         }
 
@@ -2004,7 +2004,7 @@ mod tests {
         );
         assert!(
             prepared.is_ok(),
-            "iter39: prepare_reserving must accept legacy v2 Day with service_id: None, got {:?}",
+            "prepare_reserving must accept legacy v2 Day with service_id: None, got {:?}",
             prepared.err()
         );
 
@@ -2012,7 +2012,7 @@ mod tests {
         let cutoff =
             (rt.now() as i64 - i64::from(svc.log_retention_days) * 86_400).div_euclid(3600) * 3600;
         let cutoff_day = day_start(cutoff);
-        let retire_day_key = "processed/_catalog/day-retire-iter39.json".to_owned();
+        let retire_day_key = "processed/_catalog/day-retire-schema.json".to_owned();
         let retire_wm = json!({
             "catalog": Head {
                 version: VERSION,
@@ -2076,12 +2076,12 @@ mod tests {
             assert_eq!(
                 err.as_deref(),
                 Some(expected_err),
-                "iter39 ({label}): retire_reserving must reject invalid Day without laundering"
+                "({label}): retire_reserving must reject invalid Day without laundering"
             );
             assert_eq!(
                 rt.objects.borrow().len(),
                 1,
-                "iter39 ({label}): retire_reserving must not write laundered Day objects"
+                "({label}): retire_reserving must not write laundered Day objects"
             );
         }
 
@@ -2109,13 +2109,13 @@ mod tests {
         let retired = retire_reserving(&store, 0);
         assert!(
             retired.is_ok(),
-            "iter39: retire_reserving must accept legacy v2 Day with service_id: None, got {:?}",
+            "retire_reserving must accept legacy v2 Day with service_id: None, got {:?}",
             retired.err()
         );
     }
 
     #[test]
-    fn opt33_fetch_batched_reserving_skips_caching_transient_prefetch_and_retries_primary() {
+    fn fetch_batched_reserving_skips_caching_transient_prefetch_and_retries_primary() {
         struct RetryPrefetchRt {
             inner: MockRt,
             attempts: RefCell<BTreeMap<String, u32>>,

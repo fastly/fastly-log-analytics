@@ -25,7 +25,7 @@ const SHARED_18_PII_KEYS = [
   'session_id',
 ] as const
 
-describe('T5-FE-05: cloud-engine executeCloudQuery shadow-masked CTE and handleSessionsDetail PII redaction', () => {
+describe('cloud-engine executeCloudQuery shadow-masked CTE and handleSessionsDetail PII redaction', () => {
   let engine: DuckDBAnalyticalEngine
 
   beforeAll(async () => {
@@ -149,7 +149,7 @@ describe('T5-FE-05: cloud-engine executeCloudQuery shadow-masked CTE and handleS
       expect(serializedRum, rumSql).not.toContain('CANARY_RUM_SID_012')
     }
 
-    // 6. SEC-T5-ITER1-03: Quoted "main"."requests", main."requests", "logs", comma-joins, parenthesized joins, and multi-table queries
+    // 6. Quoted "main"."requests", main."requests", "logs", comma-joins, parenthesized joins, and multi-table queries
     for (const bypassSql of [
       'SELECT b.ip AS leaked_ip, b.cookie_session AS leaked_sess FROM range(1) AS a, main.requests AS b',
       'SELECT b.ip AS leaked_ip, b.cookie_session AS leaked_sess FROM range(1) AS a, "main"."requests" AS b',
@@ -280,7 +280,7 @@ describe('T5-FE-05: cloud-engine executeCloudQuery shadow-masked CTE and handleS
     expect(text).toContain('Chrome/131.0.6778.85')
   })
 
-  it('closes SEC-T5-ITER2-01..04: nested LIST/STRUCT/MAP/BLOB scrubbing, pre-query split_part/LIKE embedded-IP scrubbing, AS "distinct" rewriter parity, and SHOW COLUMNS / SUMMARIZE SELECT support under maskIps', async () => {
+  it('handles nested LIST/STRUCT/MAP/BLOB scrubbing, pre-query split_part/LIKE embedded-IP scrubbing, AS "distinct" rewriter parity, and SHOW COLUMNS / SUMMARIZE SELECT support under maskIps', async () => {
     const runSql = (sql: string) => engine.executeSql(sql)
 
     // 1. Disallowed E-string table, bare/(DESCRIBE) catalog enumeration, and AS "distinct" disallowed-table vectors return 403
@@ -449,7 +449,7 @@ describe('T5-FE-05: cloud-engine executeCloudQuery shadow-masked CTE and handleS
     expect((directRedacted[0].badBinary as Uint8Array).byteLength).toBe(0)
   })
 
-  it('closes SEC-T5-ITER3-01..03 & Unicode-space differentials: nested subquery WITH collisions, DESCRIBE TABLE PII column stripping, and WINDOW/PIVOT/SHOW/Unicode-ws isolation under maskIps', async () => {
+  it('handles nested subquery WITH collisions, DESCRIBE TABLE PII column stripping, and WINDOW/PIVOT/SHOW/Unicode-ws isolation under maskIps', async () => {
     const runSql = (sql: string) => engine.executeSql(sql)
 
     // 1. Nested subquery WITH colliding with reserved/protected tables inside an outer WITH body is rejected with 403
@@ -502,8 +502,8 @@ describe('T5-FE-05: cloud-engine executeCloudQuery shadow-masked CTE and handleS
       expect(explainWithQuotedRes.body.explain_plan).toBeTruthy()
     }
 
-    // 3. Wave-3 PIVOT_LONGER/PIVOT_WIDER, memory catalog, WINDOW fake-CTE, self/sibling/subquery CTE, and subquery SHOW/DESC/DESCRIBE all return 403
-    for (const wave3BlockedSql of [
+    // 3. PIVOT_LONGER/PIVOT_WIDER, memory catalog, WINDOW fake-CTE, self/sibling/subquery CTE, and subquery SHOW/DESC/DESCRIBE all return 403
+    for (const blockedSql of [
       'WITH p AS (PIVOT_LONGER memory.main.requests ON cookie_session) SELECT value AS leaked_sess FROM p',
       'WITH p AS (PIVOT_WIDER memory.main.requests ON cookie_session) SELECT * FROM p',
       'SELECT client_id AS leaked_cid, session_id AS leaked_sid FROM client_vitals WINDOW w AS (), client_vitals AS ()',
@@ -519,10 +519,10 @@ describe('T5-FE-05: cloud-engine executeCloudQuery shadow-masked CTE and handleS
       "SELECT 1,\u00a0$a$'$a$ AS a, client_id FROM client_vitals WHERE $b$'$b$ != $b$y$b$",
     ]) {
       const r = await executeCloudQuery(
-        { sql: wave3BlockedSql },
+        { sql: blockedSql },
         { maskIps: true, tableName: 'requests', allowedTables: ['logs', 'requests'], runSql },
       )
-      expect(r.status, wave3BlockedSql).toBe(403)
+      expect(r.status, blockedSql).toBe(403)
     }
 
     // 4. Unicode ZWSP/NBSP around main.requests still rewrites and masks all PII columns cleanly
@@ -550,7 +550,7 @@ describe('T5-FE-05: cloud-engine executeCloudQuery shadow-masked CTE and handleS
       expect(okText, benignSql).not.toContain('CANARY_SESS_')
     }
 
-    // 6. SEC-T5-ITER5-01: WITH "only" AS (...) SELECT ... FROM ONLY <disallowed> returns 403,
+    // 6. WITH "only" AS (...) SELECT ... FROM ONLY <disallowed> returns 403,
     // while quoted CTE SELECT * FROM "only" and FROM ONLY logs / FROM ONLY main.logs work with PII masked
     for (const blockedOnlySql of [
       'WITH "only" AS (SELECT 1 AS x) SELECT client_id FROM ONLY client_vitals',
@@ -588,7 +588,7 @@ describe('T5-FE-05: cloud-engine executeCloudQuery shadow-masked CTE and handleS
     }
   })
 
-  it('closes SEC-T5-ITER7-FE-01: blocks numeric-underscore/radix dollar-quote smuggling and non-keyword ./::/AS comma-joins while masking main.requests PII', async () => {
+  it('blocks numeric-underscore/radix dollar-quote smuggling and non-keyword ./::/AS comma-joins while masking main.requests PII', async () => {
     const runSql = (sql: string) => engine.executeSql(sql)
 
     for (const blockedSql of [
@@ -670,7 +670,7 @@ describe('T5-FE-05: cloud-engine executeCloudQuery shadow-masked CTE and handleS
     }
   })
 
-  it('closes SEC-T5-ITER8-FE-01: blocks AS-shield cascades and {where: 1}/[x FOR x IN [1]] comma-joins on live executeCloudQuery while preserving benign AS/1./[]/{} queries with PII masked', async () => {
+  it('blocks AS-shield cascades and {where: 1}/[x FOR x IN [1]] comma-joins on live executeCloudQuery while preserving benign AS/1./[]/{} queries with PII masked', async () => {
     const runSql = (sql: string) => engine.executeSql(sql)
 
     for (const blockedSql of [

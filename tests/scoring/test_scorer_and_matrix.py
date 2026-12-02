@@ -662,7 +662,7 @@ def test_score_layer2_scenarios():
     )
     assert p > 0.5 and score < 10
 
-    # Finding 021: unseen anchor does NOT override anomalous direct transition
+    # Unseen anchor does NOT override anomalous direct transition
     m_f21 = _matrix({"/about-us": {"/home": 1000}}, vocab=10)
     score, reasons, p = score_layer2(
         m_f21,

@@ -181,10 +181,9 @@ def _ensure_scoring_matrix():
     Each service's matrix lands at the tenant-scoped path
     ``matrix_{sid}.json`` (matches what ``_load_matrix`` checks first in
     ``backend/routers/session_scoring/``) so multiple
-    scoring-enabled services don't trample each other. Pre-audit-finding-005
-    the loop wrote everyone to the shared ``matrix.json`` and broke after
-    the first success; service A's matrix would then serve service B until
-    B's first retrain.
+    scoring-enabled services don't trample each other; previously writing to a
+    single shared ``matrix.json`` broke multi-service setups where service A's
+    matrix would serve service B until B's first retrain.
     """
     try:
         import json as _json

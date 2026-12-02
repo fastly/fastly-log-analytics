@@ -8,7 +8,7 @@ import { useServiceStore } from '@/stores/filterStore'
 import { renderWithQuery } from '../helpers/page-smoke'
 import { server } from '../helpers/msw/handlers'
 
-describe('Campaign B3 frontend DOM / URL hardening', () => {
+describe('Frontend DOM / URL hardening', () => {
   it('blocks javascript: and data: URLs in SSEProgressView errorLink while allowing https: URLs with noopener noreferrer', () => {
     const { rerender } = render(
       <SSEProgressView

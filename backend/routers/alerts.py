@@ -1003,7 +1003,7 @@ def list_views(
 @views_router.post("/", status_code=201, response_model=ViewSaveResponse)
 def create_view(view: SavedView, request: Request) -> ViewSaveResponse:
     """Security: analyst can only create views for services in their scope."""
-    # SEC-08.2: Saved view creation is restricted to administrators.
+    # Saved view creation is restricted to administrators.
     require_service_in_scope(request, view.service_id)
     require_admin(request)
     res = repo.save_view(view)

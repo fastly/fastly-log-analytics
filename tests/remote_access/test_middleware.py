@@ -1734,7 +1734,7 @@ def test_acknowledge_marks_tos_and_validates_version_and_session(share_routes_cl
     sid = _sid_from_login(r)
     share_routes_client.cookies.set("analyst_session_id", sid)
 
-    # Mismatched version must fail with 400 invalid_tos_version (finding 021).
+    # Mismatched version must fail with 400 invalid_tos_version.
     r_bad = share_routes_client.post(
         "/api/share/acknowledge", json={"version": "0000.00-fabricated"}, headers=_ANALYST_HEADERS
     )
@@ -1907,7 +1907,7 @@ def test_login_rate_limiting_and_audit_email_sanitization(share_routes_client):
     assert "\n" not in out and "\r" not in out
     assert len(_safe_audit_email("x" * 9999)) <= 254
 
-    # L2: successful login does not clear failure counter (finding 016)
+    # L2: successful login does not clear failure counter
     _activate_share()
     _seed_invite_from_share_routes(email="l2@example.com")
     rl = tunnel.get_tunnel_manager()._rate_limiter

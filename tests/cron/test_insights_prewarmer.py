@@ -1658,7 +1658,7 @@ def test_contract_status_success_when_no_alerts_trigger():
 
 
 def test_contract_status_error_on_unhandled_exception():
-    """When an unexpected exception occurs during Phase 2, status='error' with error_message."""
+    """When an unexpected exception occurs during evaluation, status='error' with error_message."""
     src = _sample_source()
     alerts = [_make_alert("svc-alerts-contract", alert_id="a1")]
     log_calls = []

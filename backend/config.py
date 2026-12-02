@@ -1412,7 +1412,7 @@ _CacheRegistry.register("config._name_refresh_in_flight", _name_refresh_in_fligh
 _CacheRegistry.register("config._config_cache", _config_cache)
 _CacheRegistry.register("config._scalar_caches", _ConfigScalarCaches())
 
-# Cloud / Scalability Overrides (Phase 2+)
+# Cloud / Scalability Overrides
 
 
 def valkey_url(default: str = "") -> str:

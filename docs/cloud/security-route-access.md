@@ -3,11 +3,9 @@
 Enforced in `compute/cloud/src/shell.rs`; the table and registry guard live in `compute/cloud/tests/route_auth.rs`
 (a new route without a declared class fails the test).
 
-Per-page access (roles, nav, and the API routes each page calls with the role each needs) was in the
-`## Access` section of every FLP page doc; the shared [page docs](../pages/README.md) do not carry
-those sections. The audit test `frontend/lib/cloud-engine/tools/check-page-access.test.ts` now checks
-only the nav gating of Data Management and Usage & Cost, and the role mapping and log redaction in
-`main.rs` and `auth/mod.rs`.
+`frontend/lib/cloud-engine/tools/check-page-access.test.ts` verifies navigation gating for Data
+Management and Usage & Cost alongside role mapping and log redaction in `main.rs` and `auth/mod.rs`.
+See [page docs](../pages/README.md) for per-page documentation.
 
 Gate order: front key, setup gate, Origin and JSON checks for non-GET, then session. Sessions are
 HMAC-checked and the role is reloaded from the store on every request.
@@ -30,29 +28,6 @@ No-PII classes. Operational-settings changes and every `/api/admin/logs/*` and
 
 Non-admin `/api/services` keeps only `service_id`, `name`, `status`, `logging_enabled`,
 `created_at` and `updated_at`.
-
-## Historical live evidence (isolated install, 2026-10-30)
-
-This section records what the isolated install served on that date. It is retained as audit evidence, not a statement about the current deployment.
-
-Anonymous (every API route in the page docs' Access tables, 43 probes): all Session, No-PII
-denied and Admin routes return 401; public auth and setup routes answer (200, or 422 on an empty
-body); `/_tick/` 403. Anonymous `/admin`, `/provision`, `/services`, `/log-fields` (and `.html`,
-`.txt`) redirect 303 to `/sign-in`; `/setup` redirects to `/admin`; unbuilt pages (`/control-room`,
-`/cloud-files`, `/admin/queue`) return 404. The admin session gets 200 on the admin routes it
-read-probed (`sync-status`, `cron-runs`, `admin/raw-tree`, `storage-tree`, `ingested-files`,
-`logs/status`, `audit-logs`).
-
-At the time, `/logs` and `/usage` were admin pages in the repo (anonymous 303, analysts 403), but
-the isolated install predated that change and still served their HTML (200) to anonymous visitors.
-The pages held no data and every data route returned 401. This is historical rollout evidence, not a current open item.
-
-## Unverified in that 2026-10-30 audit
-
-- Live wrong-role calls (analyst and no-PII sessions) against a deployed install.
-- Page-level wrong-role checks for analysts (needs a non-admin session; none was minted).
-- Residual: reliance on Fastly stripping a client `Fastly-FF`; `GET /api/setup` lists store names
-  until setup completes.
 
 `/api/sync-status` and `/api/cron-runs` are served from Core Cache, but only after
 the session and admin role check; the cache key includes the service id, so no

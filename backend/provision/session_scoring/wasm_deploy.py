@@ -662,8 +662,8 @@ if (req.restarts == 0 && fastly.ff.visits_this_service == 0) {{
   # prev_anchor to None (compute/scorer/src/main.rs), but a client-supplied
   # X-Edge-Prev-Anchor must never reach Compute regardless: a SEEN
   # high-probability anchor would otherwise raise the L2 transition prob and
-  # depress the sequence-anomaly score (the audit F009 evasion class, which
-  # the codebase already closed for the sibling X-Edge-Prev-Route header).
+  # depress the sequence-anomaly score (matching the guard on the sibling
+  # X-Edge-Prev-Route header).
   unset req.http.X-Edge-Prev-Anchor;
   # NGWAF skip-inspection bypass guard. Only WE may set
   # x-sigsci-skip-inspection-once (below, on the scoring sub-fetch) — strip any

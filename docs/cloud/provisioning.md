@@ -12,7 +12,7 @@ Ownership checks, preflight, reconcile, DR recovery and teardown operate on `log
 
 Cloud still creates its own bucket-scoped Object Storage key: ingest, the RUM assets and the CDN front service use it. The provisioning token needs the Engineer role with access to all services, or Superuser; Fastly requires one of those to create a `logging/fos` endpoint.
 
-## Opaque resource naming (SEC-22)
+## Opaque resource naming
 
 Newly provisioned system-generated resources default to independent 96-bit CSPRNG opaque labels (`fla-<24 lowercase hex chars>`) rather than install-name or `service_id`-derived names:
 

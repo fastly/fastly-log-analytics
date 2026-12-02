@@ -1695,7 +1695,7 @@ fn superseded_teardown_cannot_delete_data_after_loading_service_before_lease() {
 }
 
 #[test]
-fn sec20a_service_patch_rejects_poisoned_custom_and_disabled_rum_conditions() {
+fn service_patch_rejects_poisoned_custom_and_disabled_rum_conditions() {
     let platform = Platform::new();
     platform.drain(platform.provision()["job"].clone());
     let generation = platform.service()["generation"].clone();
@@ -1799,7 +1799,7 @@ fn cleanup_temp_secrets_waits_for_permanent_credentials_before_deleting_temp_sec
 }
 
 #[test]
-fn sec21_service_patch_rejects_poisoned_disabled_rum_faro_version_and_reserved_custom_fields() {
+fn service_patch_rejects_poisoned_disabled_rum_faro_version_and_reserved_custom_fields() {
     let platform = Platform::new();
     platform.drain(platform.provision()["job"].clone());
     let generation = platform.service()["generation"].clone();

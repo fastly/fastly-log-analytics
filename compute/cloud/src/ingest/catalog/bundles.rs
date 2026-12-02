@@ -525,7 +525,7 @@ mod tests {
     }
 
     #[test]
-    fn iter36_f7_bundles_collect_rejects_equal_gen_cycle_self_loop_and_upward_parent() {
+    fn bundles_collect_rejects_equal_gen_cycle_self_loop_and_upward_parent() {
         let svc = test_service();
         let hour = 1_800_000_000i64;
         let key_a = "processed/_catalog/block-a.json".to_owned();

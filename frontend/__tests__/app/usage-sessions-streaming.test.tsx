@@ -1580,7 +1580,7 @@ describe('parseMetricsTick', () => {
     expect(tick!.data.requests_per_second).toBe(0)
   })
 
-  it('preserves new Wave 1 fields through parsing', () => {
+  it('preserves extended metrics fields through parsing', () => {
     const tick = parseMetricsTick(REALISTIC_SSE_LINE)
     expect(tick!.data.origin_offload).toBe(0.85)
     expect(tick!.data.hit_latency_ms).toBe(1.0)

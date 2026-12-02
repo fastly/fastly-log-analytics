@@ -49,7 +49,7 @@ class HealthInFlightRun(BaseModel):
 class HealthCronFailure(BaseModel):
     """One service+task whose most recent terminal cron run ended in error.
 
-    Powers the SRE-03 ``recent_cron_failures`` glance surface: a non-``sync``
+    Powers the ``recent_cron_failures`` glance surface: a non-``sync``
     per-service cron (commit / optimize / rollup_compact / …)
     erroring every tick is otherwise visible only by opening that service's
     Cron History. The aggregate keeps the standing System Health card honest.
@@ -63,7 +63,7 @@ class HealthCronFailure(BaseModel):
 
 
 class HealthObservability(BaseModel):
-    """Effective logging/telemetry mode (SRE-20).
+    """Effective logging/telemetry mode.
 
     Tells an incident responder what their ``jq``/``grep`` over ``docker logs``
     will actually match: prod leaves ``STRUCTLOG_FORMAT`` unset → ConsoleRenderer
@@ -76,7 +76,7 @@ class HealthObservability(BaseModel):
 
 
 class HealthConfigBackup(BaseModel):
-    """Freshness of the off-VM service-config backup (SRE-11 / ADR-13 §2.1).
+    """Freshness of the off-VM service-config backup (ADR-13 §2.1).
 
     Read from a VM-local marker the backup writes on success. ``None`` fields
     mean no backup has ever been recorded — the honest answer when the only
@@ -89,7 +89,7 @@ class HealthConfigBackup(BaseModel):
 
 
 class HealthFosProbe(BaseModel):
-    """Per-service FOS reachability result (SRE-13), populated only when the
+    """Per-service FOS reachability result, populated only when the
     snapshot is requested with ``?probe_fos=1``."""
 
     reachable: bool
@@ -142,16 +142,16 @@ class HealthSnapshotResponse(BaseModel):
     data_mount: HealthDiskStats | None = None
     root_disk: HealthDiskStats | None = None
     in_flight_runs: list[HealthInFlightRun] = Field(default_factory=list)
-    # SRE-03: services+tasks whose latest terminal cron run errored — the
+    # Services+tasks whose latest terminal cron run errored — the
     # cross-service glance the ADR-09 §2.3 runbook assumes exists.
     recent_cron_failures: list[HealthCronFailure] = Field(default_factory=list)
     # True once this process ran a config write without the cross-process flock (read-only FS / no fcntl).
     config_lock_degraded: bool = False
-    # SRE-20: effective log/exporter mode so an incident grep is informed.
+    # Effective log/exporter mode so an incident grep is informed.
     observability: HealthObservability | None = None
-    # SRE-11: freshness of the off-VM service-config backup (None = no marker).
+    # Freshness of the off-VM service-config backup (None = no marker).
     config_backup: HealthConfigBackup | None = None
-    # SRE-13: per-service FOS reachability — only populated when probe_fos=1.
+    # Per-service FOS reachability — only populated when probe_fos=1.
     fos: dict[str, HealthFosProbe] | None = None
     # Serving-volume disk guard and topology profile.
     high_scale: HealthHighScale | None = None

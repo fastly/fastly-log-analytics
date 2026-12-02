@@ -16,7 +16,7 @@ One document per route. Each describes what the page shows, High-Scale vs Cloud 
 | `/streaming` | Both | [streaming.md](streaming.md) | CMCD video quality across all viewers |
 | `/rum` | Both | [rum.md](rum.md) | Core Web Vitals, JS errors, environments, live events |
 | `/sessions` | Both | [sessions.md](sessions.md) | Reconstructed request sessions, flagging, inspector |
-| `/sessions/detail` | Both | [sessions.md#request-trace](sessions.md#request-trace) | Standalone non-media session request trace (`?token=...`) |
+| `/sessions/detail` | Both | [sessions.md#request-trace](sessions.md#request-trace-sessionsdetail) | Standalone non-media session request trace (`?token=...`) |
 | `/sessions/stream` | Both | [sessions-stream.md](sessions-stream.md) | Per-session video QoE |
 | `/fastly-value` | Both | [fastly-value.md](fastly-value.md) | Offload, cache, bandwidth, threats, Image Optimizer |
 | `/assets-shield` | Both | [assets-shield.md](assets-shield.md) | Cache and compression by asset type |

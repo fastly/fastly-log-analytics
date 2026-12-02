@@ -5050,7 +5050,7 @@ mod tests {
     }
 
     #[test]
-    fn sec19_blocks_all_nine_bypass_shapes_while_preserving_non_pii_filter_pills() {
+    fn blocks_all_nine_bypass_shapes_while_preserving_non_pii_filter_pills() {
         assert_eq!(PII_FILTER_KEYS.len(), 18);
 
         let pii_bypasses = [
@@ -5125,51 +5125,51 @@ mod tests {
     }
 
     #[test]
-    fn sec19_blocks_wave2_redteam_lexer_edge_cases_and_structural_bypasses() {
+    fn blocks_lexer_edge_cases_and_structural_bypasses() {
         let blocked_vectors = [
-            // Wave-2 redteam-1 .. redteam-11
+            // SQL comment-splice and lexer bypass vectors
             (
-                "redteam-1",
+                "lexer-case-1",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE /*x*/client_ip = '198.51.100.7'"}}"#,
             ),
             (
-                "redteam-2",
+                "lexer-case-2",
                 "{\"_view_extras\":{\"sql\":\"-- Admin's investigation\\nSELECT * FROM logs WHERE client_ip = '198.51.100.7'\"}}",
             ),
             (
-                "redteam-3",
+                "lexer-case-3",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE /* ' */ client_ip = '198.51.100.7' -- '"}}"#,
             ),
             (
-                "redteam-4",
+                "lexer-case-4",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE list_contains([client_ip, oip], '198.51.100.7')"}}"#,
             ),
             (
-                "redteam-5",
+                "lexer-case-5",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE [c_ip = '198.51.100.7'][1]"}}"#,
             ),
             (
-                "redteam-6",
+                "lexer-case-6",
                 r#"{"where":{"value":"client_ip = '198.51.100.7'"}}"#,
             ),
             (
-                "redteam-7",
+                "lexer-case-7",
                 r#"{"_view_extras":{"sql":{"value":"SELECT * FROM logs WHERE sid = 'sess_secret_99'"}}}"#,
             ),
             (
-                "redteam-8",
+                "lexer-case-8",
                 r#"{"_view_extras":{"sql":"SELECT 1/sid FROM logs WHERE 1=1"}}"#,
             ),
             (
-                "redteam-9",
+                "lexer-case-9",
                 r#"{"_view_extras":{"sql":"SELECT status AS \"Admin's status\" FROM logs WHERE client_ip = '198.51.100.7'"}}"#,
             ),
             (
-                "redteam-10",
+                "lexer-case-10",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE path = $$Admin's path$$ AND client_ip = '198.51.100.7'"}}"#,
             ),
             (
-                "redteam-11",
+                "lexer-case-11",
                 r#"{"filters":[{"name":"suspicious_traffic","value":"SELECT * FROM logs WHERE client_ip = '198.51.100.7'"}]}"#,
             ),
             // Lexer adversarial edge cases 21..34
@@ -5371,7 +5371,7 @@ mod tests {
     }
 
     #[test]
-    fn sec19_catalog_non_pii_fields_including_4xx_and_5xx_never_false_positive() {
+    fn catalog_non_pii_fields_including_4xx_and_5xx_never_false_positive() {
         let catalog = crate::catalog::data();
         let mut seen = std::collections::BTreeSet::new();
         for section in ["fields", "api_fields"] {
@@ -5452,98 +5452,98 @@ mod tests {
     }
 
     #[test]
-    fn sec19_blocks_wave3_dupkeys_sticky_slots_columns_and_json_paths() {
+    fn blocks_dupkeys_sticky_slots_columns_and_json_paths() {
         let blocked_vectors = [
-            // Challenge 1: duplicate & case-colliding JSON object keys (top-level & nested JSON strings)
+            // Duplicate & case-colliding JSON object keys (top-level & nested JSON strings)
             (
-                "rt3-dupkey-view-extras",
+                "dupkey-view-extras",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE client_ip = '198.51.100.7'"},"_view_extras":{"edgeOnly":true}}"#,
             ),
             (
-                "rt3-dupkey-pill-column",
+                "dupkey-pill-column",
                 r#"{"filters":[{"column":"client_ip","mode":"include","value":"198.51.100.7","column":"url"}]}"#,
             ),
             (
-                "rt3-dupkey-case-colliding-column",
+                "dupkey-case-colliding-column",
                 r#"{"filters":[{"column":"client_ip","mode":"include","value":"198.51.100.7","Column":"url"}]}"#,
             ),
             (
-                "rt3-dupkey-nested-json-str",
+                "dupkey-nested-json-str",
                 r#"{"filters":"[{\"column\":\"client_ip\",\"mode\":\"include\",\"value\":\"198.51.100.7\",\"column\":\"url\"}]"}"#,
             ),
-            // Challenge 2: sticky `in_query_or_extras` & non-scalar selector keys
+            // Sticky `in_query_or_extras` & non-scalar selector keys
             (
-                "rt3-sticky-escape-name-map",
+                "sticky-escape-name-map",
                 r#"{"_view_extras":{"name":{"url":{"mode":"include","values":["SELECT * FROM logs WHERE client_ip = '198.51.100.7'"]}}}}"#,
             ),
             (
-                "rt3-sticky-escape-key-pill",
+                "sticky-escape-key-pill",
                 r#"{"_view_extras":{"key":{"column":"url","mode":"include","value":"SELECT * FROM logs WHERE sid = 'sess_secret_99'"}}}"#,
             ),
             (
-                "rt3-sticky-escape-where-lhs",
+                "sticky-escape-where-lhs",
                 r#"{"where":{"lhs":{"status":{"mode":"include","values":["client_ip = '198.51.100.7'"]}}}}"#,
             ),
             (
-                "rt3-sticky-escape-left-json-str",
+                "sticky-escape-left-json-str",
                 r#"{"_view_extras":{"left":"[{\"column\":\"status\",\"mode\":\"include\",\"value\":\"SELECT * FROM logs WHERE client_ip = '198.51.100.7'\"}]"}}"#,
             ),
             (
-                "rt3-selector-nonscalar-root",
+                "selector-nonscalar-root",
                 r#"{"lhs":{"url":{"mode":"include","values":["SELECT * FROM logs WHERE client_ip = '198.51.100.7'"]}}}"#,
             ),
-            // Challenge 3: DuckDB `COLUMNS(...)` exact, regex, wildcard, lambda, and quoted `"COLUMNS"`
+            // DuckDB `COLUMNS(...)` exact, regex, wildcard, lambda, and quoted `"COLUMNS"`
             (
-                "rt3-duckdb-columns-exact",
+                "duckdb-columns-exact",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE COLUMNS('client_ip') = '198.51.100.7'"}}"#,
             ),
             (
-                "rt3-duckdb-columns-regex",
+                "duckdb-columns-regex",
                 r#"{"_view_extras":{"sql":"SELECT COLUMNS('^(c_ip|oip|sid)$') FROM logs"}}"#,
             ),
             (
-                "rt3-duckdb-columns-wildcard",
+                "duckdb-columns-wildcard",
                 r#"{"_view_extras":{"sql":"SELECT COLUMNS('.*') FROM logs"}}"#,
             ),
             (
-                "rt3-duckdb-columns-lambda",
+                "duckdb-columns-lambda",
                 r#"{"_view_extras":{"sql":"SELECT COLUMNS(c -> c = 'client_ip') FROM logs"}}"#,
             ),
             (
-                "rt3-duckdb-columns-quoted-fn",
+                "duckdb-columns-quoted-fn",
                 r#"{"_view_extras":{"sql":"SELECT \"COLUMNS\"('^(status|c-ip)$') FROM logs"}}"#,
             ),
             (
-                "rt3-duckdb-columns-group-split",
+                "duckdb-columns-group-split",
                 r#"{"_view_extras":{"sql":"SELECT COLUMNS('^cl(ie)nt_ip$') FROM logs"}}"#,
             ),
-            // Challenge 4 + Reviewer Minor 1: RFC 6901 JSON Pointer, `VARCHAR[]` path list, and parenthesized keys
+            // RFC 6901 JSON Pointer, `VARCHAR[]` path list, and parenthesized keys
             (
-                "rt3-duckdb-json-pointer-arrow",
+                "duckdb-json-pointer-arrow",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE _extra->>'/client_ip' = '198.51.100.7'"}}"#,
             ),
             (
-                "rt3-duckdb-json-pointer-fn",
+                "duckdb-json-pointer-fn",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE json_extract_string(_extra, '/headers/x-forwarded-for') = '198.51.100.7'"}}"#,
             ),
             (
-                "rt3-duckdb-json-pointer-rfc6901-tilde1",
+                "duckdb-json-pointer-rfc6901-tilde1",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE _extra->>'/headers~1client_ip' = '198.51.100.7'"}}"#,
             ),
             (
-                "rt3-duckdb-json-arrow-path-list",
+                "duckdb-json-arrow-path-list",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE _extra->>['headers', 'client_ip'] = '198.51.100.7'"}}"#,
             ),
             (
-                "rt3-duckdb-json-single-arrow-path-list",
+                "duckdb-json-single-arrow-path-list",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE _extra->['headers', 'sid'] IS NOT NULL"}}"#,
             ),
             (
-                "rt3-duckdb-paren-subscript-key",
+                "duckdb-paren-subscript-key",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE _extra[('client_ip')] = '198.51.100.7'"}}"#,
             ),
             (
-                "rt3-duckdb-paren-arrow-key",
+                "duckdb-paren-arrow-key",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE _extra->>('sid') = 'sess_secret_99'"}}"#,
             ),
         ];
@@ -5583,335 +5583,335 @@ mod tests {
     }
 
     #[test]
-    fn sec19_blocks_columns_lambdas_and_dynamic_key_concat_while_preserving_benign_views() {
+    fn blocks_columns_lambdas_and_dynamic_key_concat_while_preserving_benign_views() {
         let blocked_vectors = [
             (
-                "bug-cloud-1-columns-negated-lambda",
+                "columns-negated-lambda",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE COLUMNS(c -> c != 'url') = '198.51.100.7'"}}"#,
             ),
             (
-                "bug-cloud-1-columns-starts-with-lambda",
+                "columns-starts-with-lambda",
                 r#"{"_view_extras":{"sql":"SELECT COLUMNS(c -> starts_with(c, 'clien')) FROM logs"}}"#,
             ),
             (
-                "bug-cloud-1-columns-concat",
+                "columns-concat",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE COLUMNS('clien' || 't_ip') = '198.51.100.7'"}}"#,
             ),
             (
-                "bug-cloud-1-subscript-concat",
+                "subscript-concat",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE _extra['clien' || 't_ip'] = '198.51.100.7'"}}"#,
             ),
             (
-                "bug-cloud-1-json-extract-concat",
+                "json-extract-concat",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE json_extract_string(_extra, 'clien' || 't_ip') = '198.51.100.7'"}}"#,
             ),
             (
-                "bug-cloud-1-json-extract-chr-concat",
+                "json-extract-chr-concat",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE json_extract_string(_extra, chr(99) || 'id') = 'sess1'"}}"#,
             ),
             (
-                "bug-cloud-1-struct-key-concat",
+                "struct-key-concat",
                 r#"{"_view_extras":{"sql":"SELECT {'clien' || 't_ip': 1}"}}"#,
             ),
             (
-                "bug-cloud-1-columns-empty",
+                "columns-empty",
                 r#"{"_view_extras":{"sql":"SELECT COLUMNS() FROM logs"}}"#,
             ),
             (
-                "bug-cloud-1-columns-two-literals",
+                "columns-two-literals",
                 r#"{"_view_extras":{"sql":"SELECT COLUMNS('url', 'pop') FROM logs"}}"#,
             ),
             (
-                "bug-cloud-1-json-arrow-paren-concat",
+                "json-arrow-paren-concat",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE _extra->>('clien' || 't_ip') = '198.51.100.7'"}}"#,
             ),
             (
-                "bug-cloud-1-json-arrow-fn-rhs",
+                "json-arrow-fn-rhs",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE _extra->>concat('clien', 't_ip') = '198.51.100.7'"}}"#,
             ),
             (
-                "bug-cloud-1-json-arrow-list-concat",
+                "json-arrow-list-concat",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE _extra->['headers', 'clien' || 't_ip'] IS NOT NULL"}}"#,
             ),
             (
-                "bug-cloud-1-subscript-fn-key",
+                "subscript-fn-key",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE _extra[concat('clien', 't_ip')] = '198.51.100.7'"}}"#,
             ),
             (
-                "bug-cloud-1-struct-fn-key",
+                "struct-fn-key",
                 r#"{"_view_extras":{"sql":"SELECT {format('{}', 'cid'): 1}"}}"#,
             ),
             (
-                "bug-cloud-1-r2-unobf-multiline-arrow",
+                "unobf-multiline-arrow",
                 "{\"_view_extras\":{\"sql\":\"SELECT * FROM logs WHERE _extra ->> '$.request.headers.'\\n  'x-forwarded-for' = '198.51.100.7'\"}}",
             ),
             (
-                "bug-cloud-1-r2-newline-arrow",
+                "newline-arrow",
                 "{\"_view_extras\":{\"sql\":\"SELECT * FROM logs WHERE _extra->>'clien'\\n't_ip' = '198.51.100.7'\"}}",
             ),
             (
-                "bug-cloud-1-r2-comment-newline-arrow",
+                "comment-newline-arrow",
                 "{\"_view_extras\":{\"sql\":\"SELECT * FROM logs WHERE _extra->>'clien' -- split\\n't_ip' = '198.51.100.7'\"}}",
             ),
             (
-                "bug-cloud-1-r2-newline-extract",
+                "newline-extract",
                 "{\"_view_extras\":{\"sql\":\"SELECT * FROM logs WHERE json_extract_string(_extra, 'clien'\\n't_ip') = '198.51.100.7'\"}}",
             ),
             (
-                "bug-cloud-1-r2-newline-subscript",
+                "newline-subscript",
                 "{\"_view_extras\":{\"sql\":\"SELECT * FROM logs WHERE _extra['clien'\\n't_ip'] = '\\\"198.51.100.7\\\"'\"}}",
             ),
             (
-                "bug-cloud-1-r2-newline-struct",
+                "newline-struct",
                 "{\"_view_extras\":{\"sql\":\"SELECT {'clien'\\n't_ip': '198.51.100.7'} FROM logs\"}}",
             ),
             (
-                "bug-cloud-1-r2-cte-subscript-ident",
+                "cte-subscript-ident",
                 "{\"_view_extras\":{\"sql\":\"WITH k(c) AS (VALUES (chr(99)||chr(108)||chr(105)||chr(101)||chr(110)||chr(116)||chr(95)||chr(105)||chr(112))) SELECT * FROM logs, k WHERE _extra[c] = '\\\"198.51.100.7\\\"'\"}}",
             ),
             (
-                "bug-cloud-1-r3-slice-subscript-json",
+                "slice-subscript-json",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE (_extra::JSON)['xclient_ipx'[2:10]] = '\"198.51.100.7\"'"}}"#,
             ),
             (
-                "bug-cloud-1-r3-fn-slice-subscript",
+                "fn-slice-subscript",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE json(_extra)['xipx'[2:3]] = '\"198.51.100.7\"'"}}"#,
             ),
             (
-                "bug-cloud-1-r3-chained-slice-subscript",
+                "chained-slice-subscript",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE (_extra::JSON)['request']['headers']['xx-forwarded-forx'[2:16]] = '\"198.51.100.7\"'"}}"#,
             ),
             (
-                "bug-cloud-1-r3-arrow-slice",
+                "arrow-slice",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE _extra->>'xclient_ipx'[2:10] = '198.51.100.7'"}}"#,
             ),
             (
-                "bug-cloud-1-r3-extract-slice",
+                "extract-slice",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE json_extract_string(_extra, 'xclient_ipx'[2:10]) = '198.51.100.7'"}}"#,
             ),
             (
-                "bug-cloud-1-r3-dollar-slice",
+                "dollar-slice",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE _extra[$$xclient_ipx$$[2:10]] = '\"198.51.100.7\"'"}}"#,
             ),
             (
-                "bug-cloud-1-r3-list-nested-subscript",
+                "list-nested-subscript",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE (_extra::JSON)[['a', 'xipx'[2:3]][2]] = '\"198.51.100.7\"'"}}"#,
             ),
             (
-                "bug-cloud-1-r3-operator-subscript",
+                "operator-subscript",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE (_extra::JSON)[1+1] IS NOT NULL"}}"#,
             ),
             (
-                "bug-cloud-1-r3-wildcard-arrow",
+                "wildcard-arrow",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE (_extra->>'$.*')::VARCHAR LIKE '%198.51.100.7%'"}}"#,
             ),
             (
-                "bug-cloud-1-r3-filter-jsonpath",
+                "filter-jsonpath",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE _extra->>'$[?(@.a==1)]' IS NOT NULL"}}"#,
             ),
             (
-                "bug-cloud-1-r3-json-contains",
+                "json-contains",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE json_contains(_extra, '{\"client_ip\":\"198.51.100.7\"}')"}}"#,
             ),
             (
-                "bug-cloud-1-r3-json-each",
+                "json-each",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs, json_each(_extra) WHERE value = '\"198.51.100.7\"'"}}"#,
             ),
             (
-                "bug-cloud-1-r3-json-tree",
+                "json-tree",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs, json_tree(_extra) WHERE value = '\"198.51.100.7\"'"}}"#,
             ),
             (
-                "bug-cloud-1-r3-json-transform",
+                "json-transform",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE json_transform(_extra, '{\"client_ip\":\"VARCHAR\"}') IS NOT NULL"}}"#,
             ),
             (
-                "bug-cloud-1-r3-from-json",
+                "from-json",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE from_json(_extra::JSON, '{\"client_ip\":\"VARCHAR\"}') IS NOT NULL"}}"#,
             ),
             (
-                "bug-cloud-1-r3-map-extract-value",
+                "map-extract-value",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE map_extract_value(kv, 'client_ip') = '198.51.100.7'"}}"#,
             ),
             (
-                "bug-cloud-1-r3-struct-extract-at",
+                "struct-extract-at",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE struct_extract_at(logs, 4) = '198.51.100.7'"}}"#,
             ),
             (
-                "bug-cloud-1-r3-row-to-json",
+                "row-to-json",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE row_to_json(logs)::VARCHAR LIKE '%198.51.100.7%'"}}"#,
             ),
             (
-                "bug-cloud-1-r3-extra-raw-like",
+                "extra-raw-like",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE _extra LIKE '%198.51.100.7%'"}}"#,
             ),
             (
-                "bug-cloud-1-r3-extra-cast-varchar",
+                "extra-cast-varchar",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE CAST(_extra AS VARCHAR) LIKE '%198.51.100.7%'"}}"#,
             ),
             (
-                "bug-cloud-1-r3-extra-contains",
+                "extra-contains",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE contains(_extra, '198.51.100.7')"}}"#,
             ),
             (
-                "bug-cloud-1-r3-select-raw-extra",
+                "select-raw-extra",
                 r#"{"_view_extras":{"sql":"SELECT _extra FROM logs"}}"#,
             ),
-            // BUG-CLOUD-1-R4: Unicode spaces, root/escaped JSON paths, _extra paren wrappers, dot-chain extractors, blind/dynamic fns, #N/PIVOT/UNPIVOT, whole-row structs, and JSON _extra keys
+            // Unicode spaces, root/escaped JSON paths, _extra paren wrappers, dot-chain extractors, blind/dynamic fns, #N/PIVOT/UNPIVOT, whole-row structs, and JSON _extra keys
             (
-                "bug-cloud-1-r4-zwsp-quote-cont",
+                "zwsp-quote-cont",
                 "{\"_view_extras\":{\"sql\":\"SELECT * FROM logs WHERE _extra->>'clien'\\u200b\\n't_ip' = '198.51.100.7'\"}}",
             ),
             (
-                "bug-cloud-1-r4-wj-quote-cont",
+                "wj-quote-cont",
                 "{\"_view_extras\":{\"sql\":\"SELECT * FROM logs WHERE _extra->>'clien'\\u2060\\n't_ip' = '198.51.100.7'\"}}",
             ),
             (
-                "bug-cloud-1-r4-bom-blind-fn",
+                "bom-blind-fn",
                 "{\"_view_extras\":{\"sql\":\"SELECT * FROM logs WHERE row_to_json\\ufeff(logs)::VARCHAR LIKE '%198.51.100.7%'\"}}",
             ),
             (
-                "bug-cloud-1-r4-root-dollar-arrow",
+                "root-dollar-arrow",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE (_extra->>'$') LIKE '%198.51.100.7%'"}}"#,
             ),
             (
-                "bug-cloud-1-r4-root-sarrow",
+                "root-sarrow",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE (_extra->'$')::VARCHAR LIKE '%198.51.100.7%'"}}"#,
             ),
             (
-                "bug-cloud-1-r4-root-dollar-fn",
+                "root-dollar-fn",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE json_extract_string(_extra, '$') LIKE '%198.51.100.7%'"}}"#,
             ),
             (
-                "bug-cloud-1-r4-root-empty-arrow",
+                "root-empty-arrow",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE (_extra->>'') LIKE '%198.51.100.7%'"}}"#,
             ),
             (
-                "bug-cloud-1-r4-root-slash-ptr",
+                "root-slash-ptr",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE (_extra->>'/') LIKE '%198.51.100.7%'"}}"#,
             ),
             (
-                "bug-cloud-1-r4-pos-jsonpath",
+                "pos-jsonpath",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE (_extra->>'$[0]') LIKE '%198.51.100.7%'"}}"#,
             ),
             (
-                "bug-cloud-1-r4-json-contains-u-esc",
+                "json-contains-u-esc",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE json_contains(_extra, '{\"\\u0063lient_ip\":\"198.51.100.7\"}')"}}"#,
             ),
             (
-                "bug-cloud-1-r4-json-transform-u-esc",
+                "json-transform-u-esc",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE json_transform(_extra, '{\"\\u0063lient_ip\":\"VARCHAR\"}') IS NOT NULL"}}"#,
             ),
             (
-                "bug-cloud-1-r4-from-json-u-esc",
+                "from-json-u-esc",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE from_json(_extra::JSON, '{\"\\u0063lient_ip\":\"VARCHAR\"}') IS NOT NULL"}}"#,
             ),
             (
-                "bug-cloud-1-r4-json-object-wrap",
+                "json-object-wrap",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE json_object('safe', _extra)->>'safe' LIKE '%198.51.100.7%'"}}"#,
             ),
             (
-                "bug-cloud-1-r4-struct-pack-wrap",
+                "struct-pack-wrap",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE struct_pack(safe := _extra)['safe'] LIKE '%198.51.100.7%'"}}"#,
             ),
             (
-                "bug-cloud-1-r4-json-array-int-arrow",
+                "json-array-int-arrow",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE (json_array(_extra)->>0) LIKE '%198.51.100.7%'"}}"#,
             ),
             (
-                "bug-cloud-1-r4-position-in-extra-wrap",
+                "position-in-extra-wrap",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE struct_pack(ok := POSITION('198.51.100.7' IN _extra))['ok'] > 0"}}"#,
             ),
             (
-                "bug-cloud-1-r4-case-in-extract-arg0",
+                "case-in-extract-arg0",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE json_extract_string(CASE WHEN contains(_extra, '198.51.100.7') THEN '{\"safe\":\"1\"}' ELSE '{}' END, '$.safe') = '1'"}}"#,
             ),
             (
-                "bug-cloud-1-r4-if-in-extract-arg0",
+                "if-in-extract-arg0",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE json_extract_string(if(contains(_extra, '198.51.100.7'), '{\"a\":\"1\"}', '{}'), '$.a') = '1'"}}"#,
             ),
             (
-                "bug-cloud-1-r4-dot-map-extract-concat",
+                "dot-map-extract-concat",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE kv.map_extract_value('clien' || 't_ip') = '198.51.100.7'"}}"#,
             ),
             (
-                "bug-cloud-1-r4-dot-json-extract-concat",
+                "dot-json-extract-concat",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE (_extra->'request'->'headers').json_extract_string('x-forwar' || 'ded-for') = '198.51.100.7'"}}"#,
             ),
             (
-                "bug-cloud-1-r4-dot-cte-ident",
+                "dot-cte-ident",
                 r#"{"_view_extras":{"sql":"WITH k(c) AS (VALUES ('ip')) SELECT * FROM logs, k WHERE kv.map_extract_value(c) = '198.51.100.7'"}}"#,
             ),
             (
-                "bug-cloud-1-r4-query-dynamic-sql",
+                "query-dynamic-sql",
                 r#"{"_view_extras":{"sql":"SELECT * FROM query('SELECT * FROM logs WHERE ' || chr(99) || 'lient_ip = ''198.51.100.7''')"}}"#,
             ),
             (
-                "bug-cloud-1-r4-json-exec-serialized",
+                "json-exec-serialized",
                 r#"{"_view_extras":{"sql":"SELECT * FROM json_execute_serialized_sql('{\"statements\":[]}')"}}"#,
             ),
             (
-                "bug-cloud-1-r4-map-contains-value",
+                "map-contains-value",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE map_contains_value(kv, '198.51.100.7')"}}"#,
             ),
             (
-                "bug-cloud-1-r4-json-pretty-extra",
+                "json-pretty-extra",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE json_pretty(_extra) LIKE '%198.51.100.7%'"}}"#,
             ),
             (
-                "bug-cloud-1-r4-positional-hash-col",
+                "positional-hash-col",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE #2 = '198.51.100.7'"}}"#,
             ),
             (
-                "bug-cloud-1-r4-unpivot-logs",
+                "unpivot-logs",
                 r#"{"_view_extras":{"sql":"UNPIVOT logs ON (* EXCLUDE (timestamp)) INTO NAME col VALUE val"}}"#,
             ),
             (
-                "bug-cloud-1-r4-pivot-logs",
+                "pivot-logs",
                 r#"{"_view_extras":{"sql":"PIVOT logs ON status USING first(url)"}}"#,
             ),
             (
-                "bug-cloud-1-r4-pivot-longer",
+                "pivot-longer",
                 r#"{"_view_extras":{"sql":"WITH p AS (PIVOT_LONGER logs ON url) SELECT * FROM p"}}"#,
             ),
             (
-                "bug-cloud-1-r4-logs-cast-varchar",
+                "logs-cast-varchar",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE logs::VARCHAR LIKE '%198.51.100.7%'"}}"#,
             ),
             (
-                "bug-cloud-1-r4-alias-cast-varchar",
+                "alias-cast-varchar",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs AS t WHERE CAST(t AS VARCHAR) LIKE '%198.51.100.7%'"}}"#,
             ),
             (
-                "bug-cloud-1-r4-format-logs-struct",
+                "format-logs-struct",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE format('{}', logs) LIKE '%198.51.100.7%'"}}"#,
             ),
             (
-                "bug-cloud-1-r4-json-logs-struct",
+                "json-logs-struct",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE json(logs)::VARCHAR LIKE '%198.51.100.7%'"}}"#,
             ),
             (
-                "bug-cloud-1-r4-list-logs-struct",
+                "list-logs-struct",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE [logs]::VARCHAR LIKE '%198.51.100.7%'"}}"#,
             ),
             (
-                "bug-cloud-1-r4-select-logs-struct",
+                "select-logs-struct",
                 r#"{"_view_extras":{"sql":"SELECT logs FROM logs"}}"#,
             ),
             (
-                "bug-cloud-1-r4-cte-row-struct",
+                "cte-row-struct",
                 r#"{"_view_extras":{"sql":"WITH x AS (SELECT * FROM logs) SELECT * FROM x WHERE x::VARCHAR LIKE '%198.51.100.7%'"}}"#,
             ),
             (
-                "bug-cloud-1-r4-subquery-alias-struct",
+                "subquery-alias-struct",
                 r#"{"_view_extras":{"sql":"SELECT * FROM (SELECT * FROM logs) sub WHERE sub::VARCHAR LIKE '%198.51.100.7%'"}}"#,
             ),
             (
-                "bug-cloud-1-r4-json-map-extra",
+                "json-map-extra",
                 r#"{"_extra":{"mode":"include","values":["198.51.100.7"]}}"#,
             ),
             (
-                "bug-cloud-1-r4-json-kv-extra",
+                "json-kv-extra",
                 r#"{"_extra":"198.51.100.7"}"#,
             ),
         ];
@@ -6003,7 +6003,7 @@ mod tests {
     }
 
     #[test]
-    fn sec19_blocks_wave5_r5_json_object_specs_nonascii_tvf_summarize_and_positional_wildcards() {
+    fn blocks_json_object_specs_nonascii_tvf_summarize_and_positional_wildcards() {
         let blocked_vectors = [
             // 1. 2-arg JSON/struct/map functions & file readers
             (
@@ -6275,7 +6275,7 @@ mod tests {
     }
 
     #[test]
-    fn sec19_blocks_wave6_r6_columns_only_stop_kw_hyphen_nul_paren_star_and_bom() {
+    fn blocks_columns_only_stop_kw_hyphen_nul_paren_star_and_bom() {
         let blocked_vectors = [
             // 1. COLUMNS(...) unanchored RE2 substrings, bare anchors, empty branches, unparenthesized '|', and '^_extra$'
             (
@@ -6464,7 +6464,7 @@ mod tests {
     }
 
     #[test]
-    fn sec19_blocks_wave7_r7_paren_join_inheritance_star_alias_pattern_and_catalog_dot() {
+    fn blocks_paren_join_inheritance_star_alias_pattern_and_catalog_dot() {
         let blocked_vectors = [
             // 1. (RS-A) Parenthesized joined_table outer '('
             (
@@ -6646,7 +6646,7 @@ mod tests {
     }
 
     #[test]
-    fn sec19_blocks_wave8_r8_non_kw_contexts_star_rename_not_order_by_and_sconst_identifiers() {
+    fn blocks_non_kw_contexts_star_rename_not_order_by_and_sconst_identifiers() {
         let blocked_vectors = [
             // 1. (RS-8A) Non-keyword ., ::, and AS resetting in_select_list or in_from
             (
@@ -6872,8 +6872,7 @@ mod tests {
     }
 
     #[test]
-    fn sec19_blocks_wave9_r9_as_parity_float_dot_paren_not_star_unnamed_subquery_pragma_and_delims()
-    {
+    fn blocks_as_parity_float_dot_paren_not_star_unnamed_subquery_pragma_and_delims() {
         let blocked_vectors = [
             // 1. (R9-0a) Iterative AS-run parity (AS as, .as, .as AS as, ::as) before FROM / JOIN
             (
@@ -7033,7 +7032,7 @@ mod tests {
     }
 
     #[test]
-    fn sec19_blocks_wave10_r10_whitespace_quoted_and_sconst_relation_aliases() {
+    fn blocks_whitespace_quoted_and_sconst_relation_aliases() {
         let blocked_vectors = [
             (
                 "r10-from-logs-as-dquote-space-ip",
@@ -7128,7 +7127,7 @@ mod tests {
     }
 
     #[test]
-    fn sec19_blocks_wave11_r11_within_group_ordered_set_aggregate_comma_join_relations() {
+    fn blocks_within_group_ordered_set_aggregate_comma_join_relations() {
         let blocked_vectors = [
             (
                 "r11-within-group-mode-comma-logs-cast-ip",

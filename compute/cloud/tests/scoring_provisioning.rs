@@ -346,7 +346,7 @@ fn scoring_enable_isolates_secrets_and_completes_control_plane_ops() {
     let cfg_store_id = sc["scoring_config_store_id"].as_str().unwrap();
     let matrix_store_id = sc["scoring_matrix_store_id"].as_str().unwrap();
 
-    // BUG-CLOUD-DR-17: fresh enable must populate both domain and placeholder_origin backend + 3 resource links.
+    // Fresh enable must populate both domain and placeholder_origin backend + 3 resource links.
     let scorer_domains = p.adapter.resources(scorer_sid, "domain");
     assert_eq!(
         scorer_domains.len(),
@@ -659,7 +659,7 @@ fn full_teardown_strips_scoring_vcl_and_deletes_scorer_before_logging_teardown()
 }
 
 #[test]
-fn sec21_scoring_validators_backend_tls_and_cookie_scrub_parity() {
+fn scoring_validators_backend_tls_and_cookie_scrub_parity() {
     for bad_regex in [
         "^/api/%00admin",
         "^/api/%u0000admin",
@@ -703,7 +703,7 @@ fn sec21_scoring_validators_backend_tls_and_cookie_scrub_parity() {
 }
 
 #[test]
-fn sec21_active_scoring_service_patch_round_trips_canonical_fields_and_blocks_spoof() {
+fn active_scoring_service_patch_round_trips_canonical_fields_and_blocks_spoof() {
     let p = Platform::new();
     p.provision_logging_service();
     let en = p.ok(
@@ -983,7 +983,7 @@ fn sec21_active_scoring_service_patch_round_trips_canonical_fields_and_blocks_sp
     let with_duckdb_gen = committed_ok["generation"].as_str().unwrap().to_owned();
 
     // Round-trip omitting duckdb_type (sending canonical sql_type + committed=true) must preserve
-    // edge_score in RequestSchema::arrow() and keep RequestSchema::hash() invariant (8B-R).
+    // edge_score in RequestSchema::arrow() and keep RequestSchema::hash() invariant.
     let mut omit_duckdb_lf = committed_ok["service"]["log_fields"].clone();
     for cf in omit_duckdb_lf["custom_fields"].as_array_mut().unwrap() {
         if cf["name"] == "edge_score" {
@@ -1013,7 +1013,7 @@ fn sec21_active_scoring_service_patch_round_trips_canonical_fields_and_blocks_sp
     assert_eq!(
         omit_duckdb_schema.hash(),
         expected_schema_hash,
-        "committed PATCH omitting duckdb_type must preserve RequestSchema::hash() (8B-R)"
+        "committed PATCH omitting duckdb_type must preserve RequestSchema::hash()"
     );
     let post_committed_gen = omit_duckdb_ok["generation"].as_str().unwrap().to_owned();
 
@@ -1208,7 +1208,7 @@ fn scoring_retrain_and_restore_validate_matrix_versions_and_protect_index_json()
 }
 
 #[test]
-fn bug_cloud_dr_17_stale_kv_locked_reuse_post_activate_retry_and_failed_job_supersede() {
+fn dr_stale_kv_locked_reuse_post_activate_retry_and_failed_job_supersede() {
     // 1. Cross-POP stale svc:fixtureService KV cache on Tick 0 (scorer_service) AND on scorer_stores:
     // must complete with 0 HTTP 503s, domains == 1, backends == 1 ("placeholder_origin"), and _job_checkpoint.
     let p = Platform::new();
@@ -1860,7 +1860,7 @@ fn scoring_cleanup_state_deletes_multi_batch_matrices_without_livelock() {
 }
 
 #[test]
-fn bug_cloud_dr_19a_scoring_enable_without_rum_creates_backend_and_reconcile_cleans_orphans() {
+fn dr_scoring_enable_without_rum_creates_backend_and_reconcile_cleans_orphans() {
     let p = Platform::new();
     // Provision with default rum.enabled == false:
     p.provision_logging_service();
@@ -2026,7 +2026,7 @@ fn bug_cloud_dr_19a_scoring_enable_without_rum_creates_backend_and_reconcile_cle
 }
 
 #[test]
-fn bug_cloud_dr_19b_retry_ignores_stale_job_tagged_draft_after_customer_activates_newer_version() {
+fn dr_retry_ignores_stale_job_tagged_draft_after_customer_activates_newer_version() {
     let p = Platform::new();
     p.provision_logging_service();
     let en = p.ok(
@@ -2146,8 +2146,7 @@ fn bug_cloud_dr_19b_retry_ignores_stale_job_tagged_draft_after_customer_activate
 }
 
 #[test]
-fn bug_cloud_dr_19c_low_budget_post_logging_reconcile_failure_defers_rollback_and_retries_cleanly()
-{
+fn dr_low_budget_post_logging_reconcile_failure_defers_rollback_and_retries_cleanly() {
     let p = Platform::new();
     let prov = p.ok(
         "POST",
@@ -2282,7 +2281,7 @@ fn bug_cloud_dr_19c_low_budget_post_logging_reconcile_failure_defers_rollback_an
 }
 
 #[test]
-fn bug_cloud_dr_20a_post_dr_recover_reconcile_backfills_missing_scoring_request_secret() {
+fn dr_post_recover_reconcile_backfills_missing_scoring_request_secret() {
     let p = Platform::new();
     p.provision_logging_service();
     let en = p.ok(
@@ -2435,7 +2434,7 @@ fn bug_cloud_dr_20a_post_dr_recover_reconcile_backfills_missing_scoring_request_
 }
 
 #[test]
-fn bug_cloud_dr_20b_mutating_scoring_and_label_routes_reject_active_jobs_leases_and_data_reset() {
+fn dr_mutating_scoring_and_label_routes_reject_active_jobs_leases_and_data_reset() {
     let p = Platform::new();
     p.provision_logging_service();
     let en = p.ok(
@@ -2563,7 +2562,7 @@ fn bug_cloud_dr_20b_mutating_scoring_and_label_routes_reject_active_jobs_leases_
     p.clock.fetch_add(35, Ordering::SeqCst);
     assert_eq!(p.run_job(rec)["status"], "complete");
 
-    // 1b. Standalone active reconcile_lock lease when pending_job_id is None (Auditor Challenge 1):
+    // 1b. Standalone active reconcile_lock lease when pending_job_id is None (standalone lock):
     let post_rec_svc = p.adapter.record_snapshot("svc:fixtureService").unwrap();
     assert!(
         post_rec_svc.value["pending_job_id"].is_null(),
@@ -2674,8 +2673,7 @@ fn bug_cloud_dr_20b_mutating_scoring_and_label_routes_reject_active_jobs_leases_
 }
 
 #[test]
-fn bug_cloud_dr_20c_scoring_rollback_never_livelocks_preserves_pending_failure_and_skips_superseded(
-) {
+fn dr_scoring_rollback_never_livelocks_preserves_pending_failure_and_skips_superseded() {
     // Part A: _audit_outbox reaches 4095 right before logging_reconcile (4091 before scoring/enable),
     // logging_reconcile pushes #4096, and validate fails with draft_validation_failed ->
     // must roll back cleanly to status="failed", error="draft_validation_failed", scoring.enabled=false in <= 2 ticks!
@@ -2893,7 +2891,7 @@ fn bug_cloud_dr_20c_scoring_rollback_never_livelocks_preserves_pending_failure_a
         "non-retryable scoring_rollback termination must preserve original pending_failure: {res_term}"
     );
 
-    // Part C (Reviewer Minor Finding 1): Superseded scoring_enable (after provision/teardown starts)
+    // Superseded scoring_enable (after provision/teardown starts)
     // must NOT touch svc:fixtureService or break teardown!
     let p3 = Platform::new();
     p3.provision_logging_service();
@@ -2965,8 +2963,7 @@ fn bug_cloud_dr_20c_scoring_rollback_never_livelocks_preserves_pending_failure_a
 }
 
 #[test]
-fn bug_cloud_dr_20d_strip_logging_activate_guards_source_version_and_retries_preserving_customer_vcl(
-) {
+fn dr_strip_logging_activate_guards_source_version_and_retries_preserving_customer_vcl() {
     let p = Platform::new();
     p.provision_logging_service();
     let en = p.ok(
@@ -3129,7 +3126,7 @@ fn bug_cloud_dr_20d_strip_logging_activate_guards_source_version_and_retries_pre
 }
 
 #[test]
-fn bug_cloud_dr_21a_post_dr_reconcile_recovers_secret_under_stale_kv_and_tight_budgets_without_livelock_or_clone_poison(
+fn dr_post_recover_reconcile_recovers_secret_under_stale_kv_and_tight_budgets_without_livelock_or_clone_poison(
 ) {
     let make_post_dr_platform = || -> (Platform, Option<Record>, String) {
         let p = Platform::new();
@@ -3311,7 +3308,7 @@ fn bug_cloud_dr_21a_post_dr_reconcile_recovers_secret_under_stale_kv_and_tight_b
 }
 
 #[test]
-fn bug_cloud_dr_21b_audit_outbox_boundary_headroom_and_post_activate_strip_kv_idempotency() {
+fn dr_audit_outbox_boundary_headroom_and_post_activate_strip_kv_idempotency() {
     let seed_outbox = |p: &Platform, count: usize| -> String {
         let snap = p.adapter.record_snapshot("svc:fixtureService").unwrap();
         let mut val = snap.value.clone();
@@ -3581,7 +3578,7 @@ fn bug_cloud_dr_21b_audit_outbox_boundary_headroom_and_post_activate_strip_kv_id
 }
 
 #[test]
-fn bug_cloud_dr_21c_rejects_patch_reconcile_and_teardown_during_active_delete_data() {
+fn dr_rejects_patch_reconcile_and_teardown_during_active_delete_data() {
     let p = Platform::new();
     p.provision_logging_service();
 
@@ -3670,7 +3667,7 @@ fn bug_cloud_dr_21c_rejects_patch_reconcile_and_teardown_during_active_delete_da
     );
     assert_eq!(td_res["error"], "data_reset_in_progress");
 
-    // 4b. Auditor Challenge 2: POST /api/admin/provision/execute and POST /api/admin/provision/recover
+    // 4b. POST /api/admin/provision/execute and POST /api/admin/provision/recover
     // during active delete-data must ALSO fail closed with 409 data_reset_in_progress!
     let (prov_st, prov_res) = p.call(
         "POST",
@@ -3732,7 +3729,7 @@ fn bug_cloud_dr_21c_rejects_patch_reconcile_and_teardown_during_active_delete_da
 }
 
 #[test]
-fn bug_cloud_dr_24a_front_clone_tight_budget_never_self_poisons_provision() {
+fn dr_front_clone_tight_budget_never_self_poisons_provision() {
     for init_used in 15..=17u32 {
         let p = Platform::new();
         let start = p.ok(
@@ -3766,11 +3763,11 @@ fn bug_cloud_dr_24a_front_clone_tight_budget_never_self_poisons_provision() {
             assert_ne!(
                 job["error"],
                 json!("uncheckpointed_front_clone_requires_review"),
-                "BUG-CLOUD-DR-24A: provision self-poisoned at init_used={init_used}: {job}"
+                "provision self-poisoned at init_used={init_used}: {job}"
             );
             assert_ne!(
                 job["status"], "failed",
-                "BUG-CLOUD-DR-24A: provision must not fail under tight front clone budget init_used={init_used}: {job}"
+                "provision must not fail under tight front clone budget init_used={init_used}: {job}"
             );
             if let Some(at) = job["retry_at"].as_u64() {
                 p.clock.fetch_max(at + 1, Ordering::SeqCst);
@@ -3782,13 +3779,13 @@ fn bug_cloud_dr_24a_front_clone_tight_budget_never_self_poisons_provision() {
         let done = p.run_job(job);
         assert_eq!(
             done["status"], "complete",
-            "BUG-CLOUD-DR-24A: provision must complete cleanly after tight front budget init_used={init_used}: {done}"
+            "provision must complete cleanly after tight front budget init_used={init_used}: {done}"
         );
     }
 }
 
 #[test]
-fn bug_cloud_dr_24b_scoring_tight_budget_backoff_and_zero_redundant_outbox_checkpoints() {
+fn dr_scoring_tight_budget_backoff_and_zero_redundant_outbox_checkpoints() {
     let seed_outbox = |p: &Platform, count: usize| {
         let snap = p.adapter.record_snapshot("svc:fixtureService").unwrap();
         let mut val = snap.value.clone();
@@ -3862,7 +3859,7 @@ fn bug_cloud_dr_24b_scoring_tight_budget_backoff_and_zero_redundant_outbox_check
         job_st = res["job"].clone();
         assert_ne!(
             job_st["status"], "failed",
-            "BUG-CLOUD-DR-24B: scorer_stores must never burn outbox to 4112 and crash: {job_st}"
+            "scorer_stores must never burn outbox to 4112 and crash: {job_st}"
         );
         if job_st["retry_at"].is_null() {
             null_retry_ticks += 1;
@@ -3872,7 +3869,7 @@ fn bug_cloud_dr_24b_scoring_tight_budget_backoff_and_zero_redundant_outbox_check
     }
     assert!(
         null_retry_ticks <= 1,
-        "BUG-CLOUD-DR-24B: scorer_stores may checkpoint discovered keys_store at most once, then must set retry_at backoff (null_retry_ticks={null_retry_ticks}): {job_st}"
+        "scorer_stores may checkpoint discovered keys_store at most once, then must set retry_at backoff (null_retry_ticks={null_retry_ticks}): {job_st}"
     );
     let outbox_after_constrained = p_st
         .adapter
@@ -3884,7 +3881,7 @@ fn bug_cloud_dr_24b_scoring_tight_budget_backoff_and_zero_redundant_outbox_check
         .len();
     assert!(
         outbox_after_constrained <= 4098,
-        "BUG-CLOUD-DR-24B: scorer_stores must not burn _audit_outbox on no-op ticks (got {outbox_after_constrained})"
+        "scorer_stores must not burn _audit_outbox on no-op ticks (got {outbox_after_constrained})"
     );
     assert_eq!(p_st.run_job(job_st)["status"], "complete");
 
@@ -3924,7 +3921,7 @@ fn bug_cloud_dr_24b_scoring_tight_budget_backoff_and_zero_redundant_outbox_check
     }
     assert!(
         dep_null_streak <= 1,
-        "BUG-CLOUD-DR-24B: scorer_deploy spun with retry_at=null (streak={dep_null_streak}): {job_dep}"
+        "scorer_deploy spun with retry_at=null (streak={dep_null_streak}): {job_dep}"
     );
     assert_eq!(p_dep.run_job(job_dep)["status"], "complete");
 
@@ -3976,13 +3973,13 @@ fn bug_cloud_dr_24b_scoring_tight_budget_backoff_and_zero_redundant_outbox_check
     }
     assert!(
         cl_null_streak <= 1,
-        "BUG-CLOUD-DR-24B: scoring_cleanup_state spun with retry_at=null (streak={cl_null_streak}): {job_cl}"
+        "scoring_cleanup_state spun with retry_at=null (streak={cl_null_streak}): {job_cl}"
     );
     assert_eq!(p_cl.run_job(job_cl)["status"], "complete");
 }
 
 #[test]
-fn bug_cloud_dr_24e_synchronous_scoring_routes_reject_full_outbox_before_external_side_effects() {
+fn dr_synchronous_scoring_routes_reject_full_outbox_before_external_side_effects() {
     let p = Platform::new();
     p.provision_logging_service();
 
@@ -4098,11 +4095,8 @@ fn bug_cloud_dr_24e_synchronous_scoring_routes_reject_full_outbox_before_externa
         ),
     ] {
         let (st, res) = p.call(method, path, body);
-        assert_eq!(st, 409, "BUG-CLOUD-DR-24E [{label}]: {res}");
-        assert_eq!(
-            res["error"], "audit_archive_required",
-            "BUG-CLOUD-DR-24E [{label}]: {res}"
-        );
+        assert_eq!(st, 409, "[{label}]: {res}");
+        assert_eq!(res["error"], "audit_archive_required", "[{label}]: {res}");
     }
 
     let (_, vers_after) = p
@@ -4125,19 +4119,19 @@ fn bug_cloud_dr_24e_synchronous_scoring_routes_reject_full_outbox_before_externa
         .unwrap();
     assert_eq!(
         max_ver_after, max_ver_before,
-        "BUG-CLOUD-DR-24E: customer Fastly VCL must NOT be cloned/activated when outbox >= 4096"
+        "customer Fastly VCL must NOT be cloned/activated when outbox >= 4096"
     );
     assert_eq!(
         p.adapter.kv_store_value(&matrix_store_id, "matrix"),
         matrix_kv_before,
-        "BUG-CLOUD-DR-24E: scoring_matrix KV must NOT be overwritten before 409 audit_archive_required"
+        "scoring_matrix KV must NOT be overwritten before 409 audit_archive_required"
     );
     assert!(
         !p.adapter
             .object_keys("fla-000000000000000000000001")
             .iter()
             .any(|k| k == "processed/scoring/matrices/v-desync-1.json"),
-        "BUG-CLOUD-DR-24E: S3 matrices must NOT be written before 409 audit_archive_required"
+        "S3 matrices must NOT be written before 409 audit_archive_required"
     );
 
     for (label, method, path, body) in [
@@ -4159,11 +4153,8 @@ fn bug_cloud_dr_24e_synchronous_scoring_routes_reject_full_outbox_before_externa
         ),
     ] {
         let (st, res) = p.call(method, path, body);
-        assert_eq!(st, 409, "BUG-CLOUD-DR-24E [{label}]: {res}");
-        assert_eq!(
-            res["error"], "audit_archive_required",
-            "BUG-CLOUD-DR-24E [{label}]: {res}"
-        );
+        assert_eq!(st, 409, "[{label}]: {res}");
+        assert_eq!(res["error"], "audit_archive_required", "[{label}]: {res}");
     }
     assert_eq!(
         p.adapter
@@ -4171,12 +4162,12 @@ fn bug_cloud_dr_24e_synchronous_scoring_routes_reject_full_outbox_before_externa
             .unwrap()
             .as_deref(),
         Some("fixture-token"),
-        "BUG-CLOUD-DR-24E: fastly_token.fixtureService must NOT be overwritten before 409 audit_archive_required"
+        "fastly_token.fixtureService must NOT be overwritten before 409 audit_archive_required"
     );
 }
 
 #[test]
-fn bug_cloud_dr_24c_delete_data_torn_down_reconcile_lock_superseded_job_and_cancel_at_4095() {
+fn dr_delete_data_torn_down_reconcile_lock_superseded_job_and_cancel_at_4095() {
     // 1. Torn-down service (both delete_fos_keys = true and false) rejects POST /delete-data with 409 service_torn_down
     // WITHOUT writing svc:fixtureService.data_reset, so re-provisioning succeeds!
     for delete_fos_keys in [true, false] {
@@ -4355,7 +4346,7 @@ fn bug_cloud_dr_24c_delete_data_torn_down_reconcile_lock_superseded_job_and_canc
     );
     assert_eq!(
         cancel_4095_st, 200,
-        "BUG-CLOUD-DR-24C: delete-data/cancel after start at outbox=4095 must succeed: {cancel_4095_res}"
+        "delete-data/cancel after start at outbox=4095 must succeed: {cancel_4095_res}"
     );
     assert!(
         p_ob.adapter
@@ -4364,6 +4355,6 @@ fn bug_cloud_dr_24c_delete_data_torn_down_reconcile_lock_superseded_job_and_canc
             .value
             .get("data_reset")
             .is_none_or(Value::is_null),
-        "BUG-CLOUD-DR-24C: svc.data_reset must be cleared by synchronous cancel at outbox=4096"
+        "svc.data_reset must be cleared by synchronous cancel at outbox=4096"
     );
 }

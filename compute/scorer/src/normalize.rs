@@ -165,7 +165,7 @@ fn category_for(first_segment: &str) -> &'static str {
 /// characters that appear in real-world paths. Required so the Rust
 /// scorer's category matching keeps parity with the Python normalizer —
 /// without this, an attacker can submit `/%61dmin` and bypass the
-/// `admin` category match downstream. See audit finding 013.
+/// `admin` category match downstream.
 fn percent_decode(s: &str) -> Cow<'_, str> {
     if !s.as_bytes().contains(&b'%') {
         return Cow::Borrowed(s);
@@ -193,7 +193,7 @@ fn percent_decode(s: &str) -> Cow<'_, str> {
 /// which are preserved verbatim. Mirrors Python's `unquote_except_slash`:
 /// encoded traversal dots (`%2e%2e`) decode so they can be resolved by the
 /// structural collapse, but an encoded slash never becomes a path separator
-/// (audit finding 014 — anti category-evasion).
+/// (preventing category evasion).
 fn unquote_except_slash(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
@@ -226,10 +226,9 @@ fn unquote_except_slash(s: &str) -> String {
 
 /// Iteratively run [`unquote_except_slash`] until the string stops changing.
 ///
-/// Finding 011 (2026-06-15): a single decode pass only peels one
-/// encoding layer, so a doubly-encoded traversal like
-/// `/admin/%252e%252e/items` would decode to `/admin/%2e%2e/items` and
-/// the segment-split + traversal-resolution loop wouldn't see `..`
+/// A single decode pass only peels one encoding layer, so a doubly-encoded
+/// traversal like `/admin/%252e%252e/items` would decode to `/admin/%2e%2e/items`
+/// and the segment-split + traversal-resolution loop wouldn't see `..`
 /// segments. Iterating until fixed-point unwinds multi-level encoding
 /// so attacker payloads converge to the real characters before
 /// segments are evaluated. Encoded slashes are preserved on every pass.
@@ -271,13 +270,13 @@ pub fn normalize(url: &str) -> Route {
         url
     };
     let raw_path = strip_query(url);
-    // 011/013/014: iteratively decode everything EXCEPT encoded slashes so
+    // Iteratively decode everything EXCEPT encoded slashes so
     //   - encoded traversals (`%2e%2e`) and multi-level variants (`%252e…`)
     //     resolve to `..` before the structural collapse below, and
     //   - encoded slashes (`%2F`) survive as data and cannot act as path
-    //     separators (finding 014, anti category-evasion). Porting this
-    //     "%2F-as-data" model here makes the edge scorer enforce 014 too,
-    //     instead of leaving it to the Python trainer alone — and keeps the
+    //     separators (preventing category evasion). Porting this
+    //     "%2F-as-data" model here makes the edge scorer match the
+    //     Python normalizer rather than diverging — keeping the
     //     train key == score key for encoded-slash URLs.
     let decoded = unquote_except_slash_until_stable(raw_path, 4);
     if decoded.is_empty() || decoded == "/" {
@@ -341,8 +340,8 @@ mod tests {
     //
     // Every row produces the SAME (path, category) in both languages. The
     // encoded-`%2F` rows used to diverge (this side decoded `%2F` and popped
-    // `..`); porting Python's "%2F-as-data" model here closed that gap, so
-    // finding 014 (anti category-evasion) is now enforced at the edge too. If
+    // `..`); porting Python's "%2F-as-data" model here closed that gap and
+    // enforces anti-evasion at the edge too. If
     // you change either normalizer and a row flips, update BOTH this test and
     // the Python counterpart AND the doc — never re-baseline one side alone.
 
@@ -359,7 +358,7 @@ mod tests {
         ("/static/../admin", "/admin", "admin"),
         ("/admin/%2e%2e/items/foo", "/items/foo", "product"),
         ("/search?q=red+shoes&page=2", "/search", "browse"),
-        // Encoded `%2F` stays data (finding 014): the slash never separates, so
+        // Encoded `%2F` stays data: the slash never separates, so
         // the literal `..` survives inside the segment and the FIRST real
         // segment drives the category — no auth→product evasion.
         (
@@ -525,7 +524,7 @@ mod tests {
 
     #[test]
     fn percent_decoding_matches_python_normalizer() {
-        // Audit finding 013: ensure encoded characters in the path are
+        // Ensure encoded characters in the path are
         // decoded before category matching + segment collapse so the
         // scorer can't be evaded with `/%61dmin` / `/%2e%2e/`.
         assert_eq!(normalize("/%61dmin").category, "admin");
@@ -534,7 +533,7 @@ mod tests {
 
     #[test]
     fn embedded_scheme_separator_does_not_truncate_path() {
-        // Regression for audit finding 023: an unanchored "://" search
+        // Regression guard: an unanchored "://" search
         // in strip_query treated ANY occurrence of "://" as a scheme/host
         // separator, letting an attacker bypass route-specific rules by
         // crafting paths like /admin/delete/http://x/. Now we only strip

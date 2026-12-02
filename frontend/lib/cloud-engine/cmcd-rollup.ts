@@ -11,7 +11,7 @@ import { readColumns } from "./dashboard/parquet";
 import { mapLimit } from "./dashboard/sources";
 import { parseEpochMs, roundTo } from "./engine-utils";
 import { fetchLanes } from "./fetch-lanes";
-import { hasFilterValues, getCmcdResidualSections, isCmcdPartial, type CmcdAggregateSection } from "./rollup-sections";
+import { hasFilterValues } from "./rollup-sections";
 export { getCmcdResidualSections, isCmcdPartial, type CmcdAggregateSection } from "./rollup-sections";
 import { formatAsnDisplayLabel, loadAsnNames } from "./asn-names";
 

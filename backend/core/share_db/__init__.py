@@ -1492,10 +1492,6 @@ def revoke_remote_invite(invite_id: str, *, con: Any = None) -> bool:
     return _exec_rowcount("UPDATE remote_invites SET revoked=1 WHERE id=?", (invite_id,), con=con)
 
 
-def reactivate_remote_invite(invite_id: str, *, con: Any = None) -> bool:
-    return _exec_rowcount("UPDATE remote_invites SET revoked=0 WHERE id=?", (invite_id,), con=con)
-
-
 def delete_remote_invite(invite_id: str, *, con: Any = None) -> bool:
     return _exec_rowcount("DELETE FROM remote_invites WHERE id=?", (invite_id,), con=con)
 

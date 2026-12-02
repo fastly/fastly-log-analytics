@@ -33,7 +33,7 @@ function preMaskUrl(url: string): string[] {
     const urlObj = new URL(url, "http://localhost");
     path = urlObj.pathname;
     qs = urlObj.search;
-  } catch (e) {
+  } catch {
     // fallback
   }
 

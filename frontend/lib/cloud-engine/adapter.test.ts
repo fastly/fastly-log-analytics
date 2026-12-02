@@ -62,7 +62,7 @@ vi.mock("./insights-rollup", async (importOriginal) => ({
   insightsFromRollup: vi.fn(async () => null),
 }));
 
-describe("adapter.ts Milestone 3 domain route dispatching", () => {
+describe("adapter.ts domain route dispatching", () => {
   it("serves the canonical POP dataset read-only in Cloud", async () => {
     const response = await handleCloudAnalyticalRequest(
       new Request("http://localhost/api/admin/pop-locations"),
@@ -3741,7 +3741,7 @@ describe("adapter.ts Milestone 3 domain route dispatching", () => {
     expect(names.some((k) => /^flp-ops-parquet-v1:volatile-ops-\d+:admin$/.test(k))).toBe(true);
   });
 
-  it("enforces per-tab identity isolation on cross-tab localStorage demotion/switch/logout, serializes concurrent setDashboardCacheIdentity calls, and scopes current-storage deletion reads by currentOpsIdentity + epoch (SEC-T5-ITER23-01, SEC-T5-ITER23-02, COEX-ITER24-01)", async () => {
+  it("enforces per-tab identity isolation on cross-tab localStorage demotion/switch/logout, serializes concurrent setDashboardCacheIdentity calls, and scopes current-storage deletion reads by currentOpsIdentity + epoch", async () => {
     const { clearDashboardData, setDashboardCacheIdentity } = await import("./dashboard/client");
     const { getDuckDBEngine } = await import("./dashboard/duckdb");
     const { currentStoreMetaEpoch } = await import("./dashboard/file-store");
@@ -3822,7 +3822,7 @@ describe("adapter.ts Milestone 3 domain route dispatching", () => {
 
     await clearDashboardData();
 
-    // 1. SEC-T5-ITER23-01: Tab 1 initializes as alice:admin, populates DuckDB raw IP rows, sessionStorage ref,
+    // 1. Tab 1 initializes as alice:admin, populates DuckDB raw IP rows, sessionStorage ref,
     // ops cache for alice:admin, and starts an in-flight admin metadata fetch.
     await setDashboardCacheIdentity("alice:admin");
     await syncOpsCacheForSession({ userId: "alice", role: "admin", needsLogin: false });
@@ -3919,7 +3919,7 @@ describe("adapter.ts Milestone 3 domain route dispatching", () => {
       expect(openSessionToken(secondToken)).toBeNull();
     }
 
-    // 2. SEC-T5-ITER23-02: Concurrent setDashboardCacheIdentity("bob:admin") calls MUST coalesce & wait for full cleanup!
+    // 2. Concurrent setDashboardCacheIdentity("bob:admin") calls MUST coalesce & wait for full cleanup!
     const preBobCache = await caches.open("flp-parquet-v1");
     await preBobCache.put("http://localhost/__pre_bob", new Response("stale"));
     holdCacheDelete = true;
@@ -3957,7 +3957,7 @@ describe("adapter.ts Milestone 3 domain route dispatching", () => {
     );
     expect(postSwitchRes?.status).toBe(200);
 
-    // 3. COEX-ITER24-01: /api/usage/current-storage passes currentOpsIdentity() (bob:admin, NOT default:admin)
+    // 3. /api/usage/current-storage passes currentOpsIdentity() (bob:admin, NOT default:admin)
     // and enforces checkUsageEpoch() after awaiting fetchIngestDeletedBytes!
     await syncOpsCacheForSession({ userId: "bob", role: "admin", needsLogin: false });
     vi.spyOn(usage, "fetchUsageSettings").mockResolvedValue({
@@ -4016,7 +4016,7 @@ describe("adapter.ts Milestone 3 domain route dispatching", () => {
     fnIngestDel?.();
     expect(await inFlightStorage).toBe("ERR:AbortError");
 
-    // 3b. Auditor Challenge 1: opsCacheEpoch-only bump (via syncOpsCacheForSession role demotion WITHOUT storeMetaEpoch bump)
+    // opsCacheEpoch-only bump (via syncOpsCacheForSession role demotion WITHOUT storeMetaEpoch bump)
     // mid-storageBillingIntervals MUST ALSO abort /api/usage/current-storage via inner checkUsageEpoch()!
     await setDashboardCacheIdentity("bob:admin");
     await syncOpsCacheForSession({ userId: "bob", role: "admin", maskIps: false, needsLogin: false });
@@ -4043,7 +4043,7 @@ describe("adapter.ts Milestone 3 domain route dispatching", () => {
     fnIngestOpsOnly?.();
     expect(await inFlightOpsOnly).toBe("ERR:AbortError");
 
-    // 4. SEC-T5-ITER24-01: cloudCacheIdentity & currentOpsIdentity() enforce needs_login & mask_ips boundaries:
+    // 4. cloudCacheIdentity & currentOpsIdentity() enforce needs_login & mask_ips boundaries:
     const { cloudCacheIdentity } = await import("./cache-identity");
     const { currentOpsIdentity } = await import("./telemetry/sources");
     expect(
@@ -4065,7 +4065,7 @@ describe("adapter.ts Milestone 3 domain route dispatching", () => {
     await syncOpsCacheForSession({ userId: "alice", role: "admin", maskIps: true, needsLogin: false });
     expect(currentOpsIdentity()).toEqual({ user: "alice", role: "analyst_masked" });
 
-    // 5. SEC-T5-ITER24-02: Mid-clear sessionRef write followed by explicit await clearDashboardData() must NOT be skipped,
+    // 5. Mid-clear sessionRef write followed by explicit await clearDashboardData() must NOT be skipped,
     // cross-tab syncStorage:false clear must NOT clobber local syncStorage:true clear, and rejected reset() must NOT orphan cache deletes!
     holdCacheDelete = true;
     const clear1 = clearDashboardData();
@@ -4113,7 +4113,7 @@ describe("adapter.ts Milestone 3 domain route dispatching", () => {
     await bobAfterFail;
     expect(cacheBuckets.get("flp-parquet-v1")?.has("http://localhost/__bob_survives")).toBe(true);
 
-    // 6. SEC-T5-ITER24-04: Malformed %ZZ in service_id / path returns HTTP 400 instead of throwing uncaught URIError:
+    // 6. Malformed %ZZ in service_id / path returns HTTP 400 instead of throwing uncaught URIError:
     const badSchemaRes = await handleCloudAnalyticalRequest(
       new Request("http://localhost/api/query/schema/svc%ZZbad"),
     );

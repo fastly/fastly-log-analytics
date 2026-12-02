@@ -116,12 +116,12 @@ def _iter_route_dep_calls(route: Any) -> set[Any]:
 
 
 # ============================================================================
-# Area F4 — High-Scale VCL, CDN Rate-Limiting, SSRF & Scorer/RUM Hardening (10)
+# High-Scale VCL, CDN Rate-Limiting, SSRF & Scorer/RUM Hardening (10)
 # ============================================================================
 
 
 def test_f4_hs_customer_vcl_scrubs_client_x_fos_request_in_logging_and_rum_only_modes() -> None:
-    """SEC-11: Client-supplied X-FOS-Request: 1 is scrubbed in both full logging+RUM and RUM-only modes."""
+    """Client-supplied X-FOS-Request: 1 is scrubbed in both full logging+RUM and RUM-only modes."""
     assert any(h.lower() == "x-fos-request" for h in fastly_api._SCRUB_HEADERS), (
         "X-FOS-Request missing from fastly_api._SCRUB_HEADERS"
     )
@@ -156,11 +156,11 @@ sub test_scrub_spoofed_x_fos_request {
 }
 """
         res = run_falco_test(main_vcl, test_vcl)
-        assert res.returncode == 0, f"SEC-11 failed for logging_enabled={logging_enabled}:\n{res.stdout}\n{res.stderr}"
+        assert res.returncode == 0, f"failed for logging_enabled={logging_enabled}:\n{res.stdout}\n{res.stderr}"
 
 
 def test_f4_hs_rum_sigv4_refuses_non_rum_paths_wrong_backend_and_shield_hops() -> None:
-    """SEC-11: vcl_miss SigV4 signing requires F_fos_origin && !is_shield && (/js/rum.js || /js/faro-sdk.js)."""
+    """vcl_miss SigV4 signing requires F_fos_origin && !is_shield && (/js/rum.js || /js/faro-sdk.js)."""
     state = FeatureState(
         service_id="svc-a",
         log_period=60,
@@ -212,11 +212,11 @@ sub test_refuse_shield_hop_double_sign {
 }
 """
     res = run_falco_test(main_vcl, test_vcl)
-    assert res.returncode == 0, f"SEC-11 miss guard failed:\n{res.stdout}\n{res.stderr}"
+    assert res.returncode == 0, f"miss guard failed:\n{res.stdout}\n{res.stderr}"
 
 
 def test_f4_load_vcl_deterministic_and_fails_closed_on_empty_dict_query_key_and_post() -> None:
-    """SEC-12: load_vcl() is deterministic, fails closed when cdn_auth is empty, rejects ?key=, and 405s POST."""
+    """load_vcl() is deterministic, fails closed when cdn_auth is empty, rejects ?key=, and 405s POST."""
     vcl_a = load_vcl(rate_limiting=True)
     vcl_b = load_vcl(rate_limiting=True)
     assert vcl_a == vcl_b, "load_vcl() contains non-deterministic random drift across calls"
@@ -276,7 +276,7 @@ sub test_post_rejected_with_405 {
 
 
 def test_f4_load_vcl_enforces_pre_auth_penaltybox_429_no_store_15m_and_secure_is_equal() -> None:
-    """SEC-12: load_vcl() checks penaltybox BEFORE secret check (429 no-store, 15m TTL, digest.secure_is_equal, IPv6 /64)."""
+    """load_vcl() checks penaltybox BEFORE secret check (429 no-store, 15m TTL, digest.secure_is_equal, IPv6 /64)."""
     vcl_src = load_vcl(rate_limiting=True)
     assert "digest.secure_is_equal(" in vcl_src, "load_vcl() must use digest.secure_is_equal"
     assert "15m" in vcl_src, "load_vcl() must enforce 15m penaltybox duration"
@@ -333,11 +333,11 @@ sub test_429_error_sets_no_store_and_retry_after {{
 }}
 """
     res = run_falco_test(main_vcl, test_vcl)
-    assert res.returncode == 0, f"SEC-12 IPv6 /64 pre-auth penaltybox failed:\n{res.stdout}\n{res.stderr}"
+    assert res.returncode == 0, f"IPv6 /64 pre-auth penaltybox failed:\n{res.stdout}\n{res.stderr}"
 
 
 def test_f4_state_sync_cdn_get_uses_header_only_and_terraform_cdn_auth_write_only() -> None:
-    """SEC-12: state_sync._cdn_get sends x-fastly-key header (never ?key=) and Terraform sets write_only + secret_key."""
+    """state_sync._cdn_get sends x-fastly-key header (never ?key=) and Terraform sets write_only + secret_key."""
     captured: list[Any] = []
 
     class _FakeResp:
@@ -395,7 +395,7 @@ def test_f4_state_sync_cdn_get_uses_header_only_and_terraform_cdn_auth_write_onl
 
 
 def test_f4_check_domain_rejects_ip_literals_internal_tlds_and_private_dns() -> None:
-    """SEC-13: GET /api/provision/check-domain blocks IP literals, internal suffixes, and non-global DNS answers."""
+    """GET /api/provision/check-domain blocks IP literals, internal suffixes, and non-global DNS answers."""
     client = make_client("127.0.0.1")
     http_calls: list[str] = []
 
@@ -431,7 +431,7 @@ def test_f4_check_domain_rejects_ip_literals_internal_tlds_and_private_dns() -> 
 
 
 def test_f4_check_domain_blocks_http_redirects_and_sanitizes_internal_errors() -> None:
-    """SEC-13: check-domain never follows 301/302 redirects and never leaks raw internal exception details."""
+    """check-domain never follows 301/302 redirects and never leaks raw internal exception details."""
     client = make_client("127.0.0.1")
     visited: list[str] = []
 
@@ -492,7 +492,7 @@ def test_f4_check_domain_blocks_http_redirects_and_sanitizes_internal_errors() -
 
 
 def test_f4_provision_and_vcl_routers_enforce_router_level_require_admin() -> None:
-    """SEC-13: provision.py and services/vcl.py attach Depends(require_admin) and block analyst callers."""
+    """provision.py and services/vcl.py attach Depends(require_admin) and block analyst callers."""
     for label, rtr in (
         ("provision.router", provision_router_mod.router),
         ("services.vcl.router", services_vcl_router_mod.router),
@@ -515,7 +515,7 @@ def test_f4_provision_and_vcl_routers_enforce_router_level_require_admin() -> No
 
 
 def test_f4_scorer_pass_snippet_strips_customer_cookies_preserving_x_session_state_and_rum_hardening() -> None:
-    """SEC-14: pass_snippet strips customer cookies (session_id, other) forwarding only X-Session-State (and _ess); rum_cid has Secure; rum_assets uses json.dumps; deploy_remote_frontend sets ssl_check_cert."""
+    """pass_snippet strips customer cookies (session_id, other) forwarding only X-Session-State (and _ess); rum_cid has Secure; rum_assets uses json.dumps; deploy_remote_frontend sets ssl_check_cert."""
     snip = pass_snippet("svc-a", "test-sentinel-scorer-sec-0001")
     main_vcl = f"""backend F_origin {{ .host = "127.0.0.1"; .port = "8080"; }}
 backend F_session_scorer {{ .host = "scorer.edgecompute.app"; .port = "443"; }}
@@ -546,7 +546,7 @@ sub test_scorer_cookie_unset_when_only_customer_cookies_present {
 }
 """
     res = run_falco_test(main_vcl, test_vcl)
-    assert res.returncode == 0, f"SEC-14 pass_snippet cookie scoping failed:\n{res.stdout}\n{res.stderr}"
+    assert res.returncode == 0, f"pass_snippet cookie scoping failed:\n{res.stdout}\n{res.stderr}"
 
     deliver_cookie_vcl = _generate_deliver_set_cookie_vcl("svc-a")
     assert "Secure" in deliver_cookie_vcl, "rum_cid Set-Cookie missing '; Secure'"
@@ -590,7 +590,7 @@ sub test_scorer_cookie_unset_when_only_customer_cookies_present {
 
 
 def test_f4_vcl_breakout_and_table_lookup_blocked_across_rum_catalog_provision_and_terraform() -> None:
-    """SEC-15: table.lookup, block breakouts, unbalanced parens/quotes, and }V rejected across all VCL validators and HTTP endpoints."""
+    """table.lookup, block breakouts, unbalanced parens/quotes, and }V rejected across all VCL validators and HTTP endpoints."""
     bad_conditions = [
         'table.lookup(fos_credentials, "secret_key", "") != ""',
         'table.lookup(cdn_auth, "secret_key", "") != ""',
@@ -684,12 +684,12 @@ def test_f4_vcl_breakout_and_table_lookup_blocked_across_rum_catalog_provision_a
 
 
 # ============================================================================
-# Area F5 — compute/cloud Capture VCL, Front VCL Rate-Limiting & Shell Auth (9)
+# compute/cloud Capture VCL, Front VCL Rate-Limiting & Shell Auth (9)
 # ============================================================================
 
 
 def test_f5_cloud_templates_and_capture_scrub_x_fos_request_in_full_and_rum_only_modes() -> None:
-    """SEC-16: templates.json scrub_headers contains X-FOS-Request and Cloud scrubs it even when logging_enabled == false && rum.enabled == true."""
+    """templates.json scrub_headers contains X-FOS-Request and Cloud scrubs it even when logging_enabled == false && rum.enabled == true."""
     templates_json = json.loads((CLOUD_DIR / "vcl" / "capture" / "templates.json").read_text(encoding="utf-8"))
     scrub_list = templates_json.get("scrub_headers") or []
     assert any(str(h).lower() == "x-fos-request" for h in scrub_list), (
@@ -720,13 +720,11 @@ sub test_cloud_scrubs_spoofed_x_fos_request {
 }
 """
         res = run_falco_test(main_vcl, test_vcl)
-        assert res.returncode == 0, (
-            f"SEC-16 scrub failed for logging_enabled={logging_enabled}:\n{res.stdout}\n{res.stderr}"
-        )
+        assert res.returncode == 0, f"scrub failed for logging_enabled={logging_enabled}:\n{res.stdout}\n{res.stderr}"
 
 
 def test_f5_cloud_rum_sigv4_restricted_to_f_fos_origin_non_shield_and_rum_paths() -> None:
-    """SEC-16: Cloud sigv4_sign_vcl signs ONLY F_fos_origin && !req.backend.is_shield && (/js/rum.js || /js/faro-sdk.js)."""
+    """Cloud sigv4_sign_vcl signs ONLY F_fos_origin && !req.backend.is_shield && (/js/rum.js || /js/faro-sdk.js)."""
     snippets = cloud_desired_snippets(
         {
             "logging_enabled": False,
@@ -771,11 +769,11 @@ sub test_cloud_refuses_shield_hop {
 }
 """
     res = run_falco_test(main_vcl, test_vcl)
-    assert res.returncode == 0, f"SEC-16 sigv4 guard failed:\n{res.stdout}\n{res.stderr}"
+    assert res.returncode == 0, f"sigv4 guard failed:\n{res.stdout}\n{res.stderr}"
 
 
 def test_f5_cloud_front_vcl_uses_digest_secure_is_equal_on_x_fastly_key() -> None:
-    """SEC-17: compute/cloud/vcl/front/main.vcl compares x-fastly-key in constant time via digest.secure_is_equal."""
+    """compute/cloud/vcl/front/main.vcl compares x-fastly-key in constant time via digest.secure_is_equal."""
     front_src = FRONT_MAIN_VCL.read_text(encoding="utf-8")
     non_comment_src = "\n".join(line for line in front_src.splitlines() if not line.lstrip().startswith(("#", "//")))
     assert (
@@ -822,7 +820,7 @@ sub test_secure_is_equal_accepts_valid_and_rejects_wrong_x_fastly_key {{
 
 
 def test_f5_cloud_front_vcl_enforces_penaltybox_on_fos_sign_in_and_fos_pq_before_rewrites() -> None:
-    """SEC-17: Penaltyboxed IPv4 client is blocked (618 -> 429) on /fos/*, /sign-in, and /fos/pq/* BEFORE rewrites."""
+    """Penaltyboxed IPv4 client is blocked (618 -> 429) on /fos/*, /sign-in, and /fos/pq/* BEFORE rewrites."""
     main_vcl, extra = build_front_vcl_wrapper()
     sess = "valid-session-after-lockout"
     valid_cdn = make_flp_cdn_cookie(session_cookie=sess, exp=int(time.time()) + 240)
@@ -924,13 +922,11 @@ sub test_error_618_emits_429_no_store_and_retry_after {{
 }}
 """
     res = run_falco_test(main_vcl, test_vcl, extra_files=extra)
-    assert res.returncode == 0, (
-        f"SEC-17 penaltybox coverage on /fos, /sign-in, /fos/pq failed:\n{res.stdout}\n{res.stderr}"
-    )
+    assert res.returncode == 0, f"penaltybox coverage on /fos, /sign-in, /fos/pq failed:\n{res.stdout}\n{res.stderr}"
 
 
 def test_f5_cloud_front_vcl_normalizes_ipv6_64_subnet_for_penaltybox_lockout() -> None:
-    """SEC-17: Penaltybox normalizes IPv6 client.ip to /64 so host rotation within /64 cannot evade lockout."""
+    """Penaltybox normalizes IPv6 client.ip to /64 so host rotation within /64 cannot evade lockout."""
     main_vcl, extra = build_front_vcl_wrapper()
     deliver_calls = "\n  ".join(
         [
@@ -984,11 +980,11 @@ sub test_cloud_ipv6_64_recv_blocks_rotated_host_only {{
 }}
 """
     res = run_falco_test(main_vcl, test_vcl, extra_files=extra)
-    assert res.returncode == 0, f"SEC-17 IPv6 /64 normalization failed:\n{res.stdout}\n{res.stderr}"
+    assert res.returncode == 0, f"IPv6 /64 normalization failed:\n{res.stdout}\n{res.stderr}"
 
 
 def test_f5_cloud_front_vcl_emits_auth_fail_and_penalizes_621_622_and_624() -> None:
-    """SEC-17: 621, 622, and 624 errors set obj.http.x-flp-auth-fail = '1' and feed auth_fail_pb via vcl_deliver."""
+    """621, 622, and 624 errors set obj.http.x-flp-auth-fail = '1' and feed auth_fail_pb via vcl_deliver."""
     main_vcl, extra = build_front_vcl_wrapper()
     deliver_10 = "\n  ".join(
         [
@@ -1032,7 +1028,7 @@ sub test_code_{code}_penaltybox_blocks_recv {{
 
 
 def test_f5_cloud_front_vcl_tampered_flp_cdn_hmac_triggers_auth_fail_and_penaltybox() -> None:
-    """SEC-17: Tampered flp_cdn HMAC signature raises 629 -> x-flp-auth-fail + cookie clear -> penaltybox lockout."""
+    """Tampered flp_cdn HMAC signature raises 629 -> x-flp-auth-fail + cookie clear -> penaltybox lockout."""
     main_vcl, extra = build_front_vcl_wrapper()
     sess = "victim-browser-session"
     tampered_cdn = make_flp_cdn_cookie(
@@ -1099,7 +1095,7 @@ sub test_tampered_flp_cdn_recv_enforces_618 {{
 def test_f5_cloud_shell_invalid_non_empty_flp_session_clears_cookie_and_sets_auth_fail(
     cloud_server: CloudTestServer,
 ) -> None:
-    """SEC-17: Invalid non-empty flp_session returns 401 with x-flp-auth-fail: 1 and clears stale flp_session."""
+    """Invalid non-empty flp_session returns 401 with x-flp-auth-fail: 1 and clears stale flp_session."""
     resp = cloud_server.request(
         "GET",
         "/api/services",
@@ -1118,7 +1114,7 @@ def test_f5_cloud_shell_invalid_non_empty_flp_session_clears_cookie_and_sets_aut
 def test_f5_cloud_shell_invalid_non_empty_flp_setup_cookie_sets_auth_fail(
     cloud_server: CloudTestServer,
 ) -> None:
-    """SEC-17: Invalid non-empty flp_setup cookie sets x-flp-auth-fail: 1."""
+    """Invalid non-empty flp_setup cookie sets x-flp-auth-fail: 1."""
     resp = cloud_server.request(
         "GET",
         "/api/admin/system-checks",
@@ -1131,14 +1127,14 @@ def test_f5_cloud_shell_invalid_non_empty_flp_setup_cookie_sets_auth_fail(
 
 
 # ============================================================================
-# Area F6 — compute/cloud Logout Revocation, /api/views RBAC & RSC Gating (8)
+# compute/cloud Logout Revocation, /api/views RBAC & RSC Gating (8)
 # ============================================================================
 
 
 def test_f6_cloud_logout_clears_all_three_cookies_and_revokes_session_server_side(
     cloud_server: CloudTestServer,
 ) -> None:
-    """SEC-18: POST /api/auth/logout clears flp_session, flp_cdn, and __Host-flp_cdn, and invalidates session replay."""
+    """POST /api/auth/logout clears flp_session, flp_cdn, and __Host-flp_cdn, and invalidates session replay."""
     admin = cloud_server.register_admin()
     old_session = admin.session_cookie
 
@@ -1162,7 +1158,7 @@ def test_f6_cloud_logout_clears_all_three_cookies_and_revokes_session_server_sid
 def test_f6_cloud_flp_cdn_enforces_short_ttl_window(
     cloud_server: CloudTestServer,
 ) -> None:
-    """SEC-18: flp_cdn cookie issued by Compute uses tightened short TTL (<= 300s, never 3600s)."""
+    """flp_cdn cookie issued by Compute uses tightened short TTL (<= 300s, never 3600s)."""
     admin = cloud_server.register_admin()
     cloud_server.provision_fixture_service(admin)
 
@@ -1179,7 +1175,7 @@ def test_f6_cloud_flp_cdn_enforces_short_ttl_window(
     assert issued["ttl"] == ttl
     assert 180 <= ttl <= 300, f"Expected tightened CDN_COOKIE_TTL in 180..300s, got Max-Age={ttl}"
 
-    # Verify SEC-18 auth_epoch (M7) & flp_session hash binding (M8) in front/main.vcl
+    # Verify auth_epoch & flp_session hash binding in front/main.vcl
     now_ts = int(time.time()) + 240
     sess_owner = admin.session_cookie
     stale_epoch_cdn = make_flp_cdn_cookie(
@@ -1246,7 +1242,7 @@ sub test_matching_epoch_and_session_authorizes_fos_lookup {{
 """
     res_epoch = run_falco_test(epoch2_vcl, epoch_and_shash_test, extra_files=epoch2_extra)
     assert res_epoch.returncode == 0, (
-        f"SEC-18 auth_epoch / session_shash VCL check failed:\n{res_epoch.stdout}\n{res_epoch.stderr}"
+        f"auth_epoch / session_shash VCL check failed:\n{res_epoch.stdout}\n{res_epoch.stderr}"
     )
 
     # Backwards-compat rollout window: unset auth_epoch dictionary item defaults to "0" and accepts v1/epoch=0 cookie
@@ -1275,7 +1271,7 @@ sub test_unset_auth_epoch_backwards_compat_v1_cookie {{
         extra_files=unset_epoch_extra,
     )
     assert res_compat.returncode == 0, (
-        f"SEC-18 unset auth_epoch backwards-compat check failed:\n{res_compat.stdout}\n{res_compat.stderr}"
+        f"unset auth_epoch backwards-compat check failed:\n{res_compat.stdout}\n{res_compat.stderr}"
     )
 
     # Verify admin role change and user revocation advance auth_epoch and sync flp_front_auth["auth_epoch"]
@@ -1292,7 +1288,7 @@ sub test_unset_auth_epoch_backwards_compat_v1_cookie {{
 def test_f6_cloud_views_post_and_delete_restricted_to_admin_role(
     cloud_server: CloudTestServer,
 ) -> None:
-    """SEC-19: POST /api/views and DELETE /api/views/* return 403 for Analyst and AnalystNoPii."""
+    """POST /api/views and DELETE /api/views/* return 403 for Analyst and AnalystNoPii."""
     admin = cloud_server.register_admin()
     sid = cloud_server.provision_fixture_service(admin)
     analyst = cloud_server.invite_and_register(admin, role="analyst", display_name="Analyst")
@@ -1335,7 +1331,7 @@ def test_f6_cloud_views_post_and_delete_restricted_to_admin_role(
 def test_f6_cloud_analyst_no_pii_hides_or_redacts_pii_filter_views(
     cloud_server: CloudTestServer,
 ) -> None:
-    """SEC-19: AnalystNoPii never receives raw PII filter values from GET /api/views/{sid}."""
+    """AnalystNoPii never receives raw PII filter values from GET /api/views/{sid}."""
     admin = cloud_server.register_admin()
     sid = cloud_server.provision_fixture_service(admin)
     nopii = cloud_server.invite_and_register(admin, role="analyst-no-pii", display_name="NoPii")
@@ -1377,7 +1373,7 @@ def test_f6_cloud_analyst_no_pii_hides_or_redacts_pii_filter_views(
 def test_f6_cloud_blocks_unauthenticated_and_non_admin_nested_rsc_subpaths(
     cloud_server: CloudTestServer,
 ) -> None:
-    """SEC-20: Nested /admin/* and /logs/* RSC payload subpaths (__next.*.txt) require Admin."""
+    """Nested /admin/* and /logs/* RSC payload subpaths (__next.*.txt) require Admin."""
     admin = cloud_server.register_admin()
     analyst = cloud_server.invite_and_register(admin, role="analyst", display_name="Analyst")
     nopii = cloud_server.invite_and_register(admin, role="analyst-no-pii", display_name="NoPii")
@@ -1404,7 +1400,7 @@ def test_f6_cloud_blocks_unauthenticated_and_non_admin_nested_rsc_subpaths(
 def test_f6_cloud_rejects_vcl_breakout_and_dictionary_exfiltration_in_conditions_and_fields(
     cloud_server: CloudTestServer,
 ) -> None:
-    """SEC-20: Cloud validate_custom_condition and vcl_log_expression block }V, {, }, \\r, table.lookup, secret headers, and unbalanced parens/quotes."""
+    """Cloud validate_custom_condition and vcl_log_expression block }V, {, }, \\r, table.lookup, secret headers, and unbalanced parens/quotes."""
     admin = cloud_server.register_admin()
     sid = cloud_server.provision_fixture_service(admin)
 
@@ -1482,7 +1478,7 @@ def test_f6_cloud_rejects_secret_headers_in_vcl_conditions_and_rum_conditions(
     cloud_server: CloudTestServer,
     secret_hdr: str,
 ) -> None:
-    """SEC-20: Cloud validate_vcl_condition rejects internal/secret headers on both service PATCH and RUM reconcile."""
+    """Cloud validate_vcl_condition rejects internal/secret headers on both service PATCH and RUM reconcile."""
     admin = cloud_server.register_admin()
     sid = cloud_server.provision_fixture_service(admin)
     cond = f'req.http.{secret_hdr} != ""'
@@ -1515,7 +1511,7 @@ def test_f6_cloud_rejects_secret_headers_in_vcl_conditions_and_rum_conditions(
 
 
 def test_f6_cloud_rum_tracker_js_escapes_service_id_via_json_encoding() -> None:
-    """SEC-20 / SEC-22: compute/cloud logging/rum.rs omits service_id from client JS entirely."""
+    """compute/cloud logging/rum.rs omits service_id from client JS entirely."""
     payload = "svc'; alert(1); // */"
     js = cloud_rum_tracker_js(payload)
     assert "SERVICE_ID" not in js
@@ -1526,7 +1522,7 @@ def test_f6_cloud_rum_tracker_js_escapes_service_id_via_json_encoding() -> None:
 def test_f6_cloud_audit_entries_enforces_internal_admin_check_and_http_403(
     cloud_server: CloudTestServer,
 ) -> None:
-    """SEC-20: GET /api/admin/audit-logs returns 403 for non-Admin and AuthService::audit_entries enforces admin()."""
+    """GET /api/admin/audit-logs returns 403 for non-Admin and AuthService::audit_entries enforces admin()."""
     admin = cloud_server.register_admin()
     analyst = cloud_server.invite_and_register(admin, role="analyst", display_name="Analyst")
     nopii = cloud_server.invite_and_register(admin, role="analyst-no-pii", display_name="NoPii")

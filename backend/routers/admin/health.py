@@ -18,7 +18,6 @@ from backend.core import metadata as _meta_mod
 from backend.core.request_context import require_admin
 from backend.core.request_telemetry import query_registry
 from backend.core.share_db import get_setting, set_setting
-from backend.cron.scheduler import compute_sync_status_cached  # noqa: F401
 from backend.ingest_status import (
     get_ingest_status,
     list_ingest_ledger_entries,
@@ -40,19 +39,8 @@ from backend.utils.router_utils import (
     make_error,
     redact_error_text,
 )
-from backend.utils.sse import (  # noqa: F401
-    ClientDisconnected,
-    _AbortableQueue,
-    _stream_from_worker,
-)
 
-from ._helpers import (  # noqa: F401
-    _fetch_file_to_zip,
-    _QueueFile,
-    attach_debug_db_snapshot,
-    service_id_from_source,
-    stream_zip,
-)
+from ._helpers import attach_debug_db_snapshot
 from ._router import router
 from .admin_queries import _ensure_enabled
 
@@ -268,7 +256,7 @@ def health_snapshot(probe_fos: bool = False) -> dict[str, Any]:
     except Exception:
         out["in_flight_runs"] = []
 
-    # ── Recent cron failures (SRE-03) ────────────────────────────────
+    # ── Recent cron failures ─────────────────────────────────────────
     try:
         from backend import config as _svcconfig
         from backend.core.metadata.usage_log import latest_cron_per_task
@@ -300,7 +288,7 @@ def health_snapshot(probe_fos: bool = False) -> dict[str, Any]:
 
     out["config_lock_degraded"] = config_lock_degraded()
 
-    # ── Effective observability mode (SRE-20) ────────────────────────
+    # ── Effective observability mode ─────────────────────────────────
     try:
         from backend.core.request_telemetry import effective_exporter
         from backend.utils.telemetry import effective_format
@@ -312,7 +300,7 @@ def health_snapshot(probe_fos: bool = False) -> dict[str, Any]:
     except Exception:
         out["observability"] = None
 
-    # ── Config-backup freshness (SRE-11 / ADR-13 §2.1) ───────────────
+    # ── Config-backup freshness (ADR-13 §2.1) ────────────────────────
     try:
         import json as _json
 
@@ -341,7 +329,7 @@ def health_snapshot(probe_fos: bool = False) -> dict[str, Any]:
     except Exception:
         out["config_backup"] = None
 
-    # ── FOS reachability probe (SRE-13, opt-in) ──────────────────────
+    # ── FOS reachability probe (opt-in) ──────────────────────────────
     if probe_fos:
         try:
             from backend import config as _svcconfig

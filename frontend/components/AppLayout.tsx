@@ -48,7 +48,7 @@ import {
   MobileNavDrawer,
 } from './AppLayoutChrome'
 
-export { ThemeToggle, TimezoneSwitcher, useShareStatusBanner }
+export { TimezoneSwitcher, useShareStatusBanner }
 
 function FilterBarPlaceholder({
   compact = false,

@@ -59,7 +59,7 @@ secret-loading requirements.
 
 For zero-origin serverless deployments running entirely on Fastly Compute (`compute/cloud/`), Fastly VCL, Fastly Object Storage (FOS), and the Browser DuckDB-Wasm engine (`frontend/lib/cloud-engine/`):
 
-- [Architecture & Recommendation](../cloud/recommendation.md) — pipeline design ("Option F"), VCL `/_tick` clock, and Compute coordinator/worker fan-out.
+- [System Architecture](../ARCHITECTURE.md#2-cloud-edition-architecture-computecloud) and [Cloud Provisioning](../cloud/provisioning.md) — serverless pipeline design, VCL `/_tick` clock, and Compute coordinator/worker fan-out.
 - [Cost Methodology](../cloud/cost-methodology.md) — Fastly Compute, VCL, and FOS pricing formulas and rollup economics.
 - [Security & Route Access](../cloud/security-route-access.md) — passkey authentication, front-service header validation, and route-level access control.
 - [Autonomous Cron Jobs](../cloud/crons/README.md) — bounded ingest conversion, compaction, rollup construction, and retention stages.

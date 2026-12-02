@@ -6,7 +6,7 @@ import { classifySsrRequest } from './apiSsrProxy'
 import { applyRawSocketProxyGuard, RAW_SOCKET_UNTRUSTED_HEADER } from './rawSocketGuard'
 import { ACTIVE_SERVICE_COOKIE } from './utils'
 
-describe('SEC-02 & SEC-10.3 frontend proxy gating and cookie hardening', () => {
+describe('Frontend proxy gating and cookie hardening', () => {
   it('gates /admin when X-FLA-Public-Gateway is true while allowing local admin', () => {
     const pubReq = new NextRequest('https://share.example.com/admin', {
       headers: { 'x-fla-public-gateway': 'true' },
@@ -73,7 +73,7 @@ describe('SEC-02 & SEC-10.3 frontend proxy gating and cookie hardening', () => {
     nextSpy.mockRestore()
   })
 
-  it('T5-FE-03: gates /admin, /logs, Server Actions, and _next/data under direct K8s Ingress or non-1 markers while allowing mTLS admin-gateway with XFF and localhost', () => {
+  it('gates /admin, /logs, Server Actions, and _next/data under direct K8s Ingress or non-1 markers while allowing mTLS admin-gateway with XFF and localhost', () => {
     const prevSecret = process.env.ADMIN_GATEWAY_SECRET
     const prevReq = process.env.ADMIN_GATEWAY_REQUIRED
     try {
@@ -152,7 +152,7 @@ describe('SEC-02 & SEC-10.3 frontend proxy gating and cookie hardening', () => {
     }
   })
 
-  it('SEC-T5-EXT-63EDE5786-XFF-01: stamps x-fla-frontend-proxy on external/multi-hop x-forwarded-for while preserving Next.js loopback backfill and mTLS admin-gateway', () => {
+  it('stamps x-fla-frontend-proxy on external/multi-hop x-forwarded-for while preserving Next.js loopback backfill and mTLS admin-gateway', () => {
     const prevSecret = process.env.ADMIN_GATEWAY_SECRET
     const prevReq = process.env.ADMIN_GATEWAY_REQUIRED
     const nextSpy = vi.spyOn(NextResponse, 'next')
@@ -272,7 +272,7 @@ describe('SEC-02 & SEC-10.3 frontend proxy gating and cookie hardening', () => {
     }
   })
 
-  it('SEC-T5-ITER12-NEXT-XFF-01: http.Server raw-socket guard distinguishes genuine loopback base-server.js backfill from remote/wire-spoofed 127.0.0.1 XFF', async () => {
+  it('http.Server raw-socket guard distinguishes genuine loopback base-server.js backfill from remote/wire-spoofed 127.0.0.1 XFF', async () => {
     const prevRuntime = process.env.NEXT_RUNTIME
     const prevSecret = process.env.ADMIN_GATEWAY_SECRET
     const prevReq = process.env.ADMIN_GATEWAY_REQUIRED
@@ -454,7 +454,7 @@ describe('SEC-02 & SEC-10.3 frontend proxy gating and cookie hardening', () => {
     }
   })
 
-  it('SEC-22: public proxy responses do not leak service_id, fos_bucket, or .edgecompute.app headers', () => {
+  it('public proxy responses do not leak service_id, fos_bucket, or .edgecompute.app headers', () => {
     const pubReq = new NextRequest('https://share.example.com/dashboard?service=svc-prod-1', {
       headers: { 'x-fla-public-gateway': 'true' },
     })
@@ -474,7 +474,7 @@ describe('SEC-02 & SEC-10.3 frontend proxy gating and cookie hardening', () => {
     expect(csp).toContain("'wasm-unsafe-eval'")
   })
 
-  it('Campaign B3: enforces object-src none CSP parity and strips x-nonce from HTTP responses while forwarding it on SSR request headers', () => {
+  it('enforces object-src none CSP parity and strips x-nonce from HTTP responses while forwarding it on SSR request headers', () => {
     const nextSpy = vi.spyOn(NextResponse, 'next')
     try {
       const req = new NextRequest('https://share.example.com/dashboard', {
@@ -501,7 +501,7 @@ describe('SEC-02 & SEC-10.3 frontend proxy gating and cookie hardening', () => {
     }
   })
 
-  it('Campaign B3: gates encoded, case-varied, double-slash, dot-traversal, backslash, and rawPathname-divergent admin paths', () => {
+  it('gates encoded, case-varied, double-slash, dot-traversal, backslash, and rawPathname-divergent admin paths', () => {
     const gatedPagePaths = [
       '/%61dmin',
       '/%41dmin/settings',

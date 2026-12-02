@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 from backend.core.request_telemetry import HighScaleSections
 from backend.high_scale._common import (
-    is_opt27_ch,
+    is_live_clickhouse_client,
     normalize_cache_bound,
     parse_time_window,
     range_value,
@@ -114,7 +114,7 @@ _EVENT_COL_EXPRS: dict[str, str] = {
 }
 
 
-_is_opt27_ch = is_opt27_ch
+_is_live_clickhouse_client = is_live_clickhouse_client
 
 
 _SPARSE_SAMPLED_SESSIONS_FLOOR = 10
@@ -184,12 +184,6 @@ def _asn_names(service_id: str, asns: list[int]) -> dict[int, str]:
     return _db.get_asn_names(service_id, asns)
 
 
-def _asn_label(asn: int, names: Mapping[int, str]) -> str:
-    from backend.core import fos_client as _db
-
-    return _db.format_asn_label(asn, names.get(asn, ""))
-
-
 def _spec(config: Any) -> tuple[str, list[Any]]:
     if isinstance(config, Mapping):
         return str(config.get("mode", "include")), list(config.get("values") or [])
@@ -252,7 +246,7 @@ def _cmcd_scope(
     start: datetime,
     end: datetime,
     *,
-    opt27: bool = False,
+    live_ch: bool = False,
     sample_stride: int = 1,
 ) -> tuple[str, str, str, str, dict[str, Any]]:
     prewhere_filters, where_filters, filter_params, use_request_facts = _filter_clauses(req.filters or {})
@@ -281,7 +275,7 @@ def _cmcd_scope(
             *where_filters,
         ]
     else:
-        if opt27:
+        if live_ch:
             prewhere_parts.append("cmcd['sid'] != ''")
             if sample_clause:
                 prewhere_parts.append(sample_clause)
@@ -428,10 +422,10 @@ def _cmcd_aggregates_compute(
     eff_bs = clamp_bucket_seconds(int(req.bucket_seconds), start, end, max_buckets=8640)
     if eff_bs != int(req.bucket_seconds):
         req = req.model_copy(update={"bucket_seconds": eff_bs})
-    opt27 = _is_opt27_ch(service.client)
-    sample_stride = _cmcd_sample_stride((end - start).total_seconds()) if (opt27 and allow_sampling) else 1
+    live_ch = _is_live_clickhouse_client(service.client)
+    sample_stride = _cmcd_sample_stride((end - start).total_seconds()) if (live_ch and allow_sampling) else 1
     from_table, asn_expr, prewhere, where, params = _cmcd_scope(
-        service, req, start, end, opt27=opt27, sample_stride=sample_stride
+        service, req, start, end, live_ch=live_ch, sample_stride=sample_stride
     )
     prewhere_clause = f"\n    PREWHERE {prewhere}" if prewhere else ""
     events = _EVENTS_BASE.format(from_table=from_table, asn_expr=asn_expr, prewhere_clause=prewhere_clause, where=where)
@@ -457,7 +451,7 @@ def _cmcd_aggregates_compute(
     req_sf = wanted("streaming_format_dist")
     req_ladder = wanted("bitrate_ladder")
     req_st = wanted("stream_type_dist")
-    fold_probe_into_ts = opt27 and any(req_ts.values())
+    fold_probe_into_ts = live_ch and any(req_ts.values())
 
     from backend import config as svcconfig
 
@@ -472,7 +466,7 @@ def _cmcd_aggregates_compute(
 
     tasks: list[tuple[str, Callable[[], dict[str, Any]]]] = []
     if not fold_probe_into_ts:
-        sid_probe_expr = "sid_h" if opt27 else "sid"
+        sid_probe_expr = "sid_h" if live_ch else "sid"
         probe_select = [
             "count() AS events",
             f"uniqExact({sid_probe_expr}) AS sessions",
@@ -507,7 +501,7 @@ def _cmcd_aggregates_compute(
                 prewhere_clause=prewhere_clause,
                 where=where,
             )
-            if opt27
+            if live_ch
             else events
         )
         tasks.append(
@@ -528,16 +522,16 @@ def _cmcd_aggregates_compute(
     need_peak_query = want_overview and not req_ts["sessions_ts"]
     need_duration_query = want_overview and not want_duration_dist
     if need_peak_query or need_duration_query:
-        overview_events = _ev("ts", "sid_h" if opt27 else "sid")
-        ov_sid = "sid_h" if opt27 else "sid"
-        ov_hash = "sid_h" if opt27 else "cityHash64(sid)"
+        overview_events = _ev("ts", "sid_h" if live_ch else "sid")
+        ov_sid = "sid_h" if live_ch else "sid"
+        ov_hash = "sid_h" if live_ch else "cityHash64(sid)"
 
         def _run_overview_extras() -> dict[str, Any]:
             out: dict[str, Any] = {}
             if need_peak_query:
                 peak_bucket = (
                     "toUnixTimestamp(toStartOfInterval(ts, INTERVAL {bucket_seconds:UInt32} SECOND))"
-                    if opt27
+                    if live_ch
                     else _BUCKET.format(column="ts")
                 )
                 peak = execute(
@@ -789,10 +783,10 @@ def _cmcd_aggregates_compute(
             tasks.append(("timeseries", _run_timeseries))
 
     # Consolidate per-session aggregations (new_sessions + session_duration_dist) into one scan.
-    sess_group_col = "sid_h" if opt27 else "sid"
+    sess_group_col = "sid_h" if live_ch else "sid"
     sess_bucket_expr = (
         "toString(toUnixTimestamp(toStartOfInterval(first_ts, INTERVAL {bucket_seconds:UInt32} SECOND)))"
-        if opt27
+        if live_ch
         else _BUCKET.format(column="first_ts")
     )
     if req_ts["sessions_ts"] and want_duration_dist:
@@ -818,7 +812,7 @@ def _cmcd_aggregates_compute(
             dur_rows: list[dict[str, Any]] = []
             for row in rows:
                 if row.get("kind") == "new_sessions":
-                    b_key = _format_bucket_ts(row["k"]) if opt27 else str(row["k"])
+                    b_key = _format_bucket_ts(row["k"]) if live_ch else str(row["k"])
                     new_sessions[b_key] = int(row.get("session_count") or 0)
                 elif row.get("kind") == "duration":
                     dur_rows.append(row)
@@ -855,7 +849,7 @@ def _cmcd_aggregates_compute(
             )
             return {
                 "_new_sessions": {
-                    (_format_bucket_ts(row["bucket"]) if opt27 else str(row["bucket"])): int(row["new_sessions"] or 0)
+                    (_format_bucket_ts(row["bucket"]) if live_ch else str(row["bucket"])): int(row["new_sessions"] or 0)
                     for row in first_seen
                 }
             }
@@ -969,7 +963,7 @@ def _cmcd_aggregates_compute(
             "had_rebuffer",
         ]
         if need_br_bl:
-            if opt27:
+            if live_ch:
                 inner_aggs.extend(
                     [
                         f"sumIf(br, {_VIDEO} AND br IS NOT NULL) AS sum_br",
@@ -1140,7 +1134,7 @@ def _cmcd_aggregates_compute(
     if req_st:
         flat_dims.append(("st", "st"))
     flat_event_cols: list[str] = []
-    flat_sid_col = "sid_h" if opt27 else "sid"
+    flat_sid_col = "sid_h" if live_ch else "sid"
     if req_sf or req_ladder or req_st:
         flat_event_cols.append(flat_sid_col)
     if req_ot or req_ladder:
@@ -1162,7 +1156,7 @@ def _cmcd_aggregates_compute(
                 sess_cases.append(f"grouping({col}) = 0, toUInt64(count())")
             elif kind == "sf":
                 sess_cases.append(f"grouping({col}) = 0, toUInt64(uniqExact({flat_sid_col}))")
-            elif opt27:
+            elif live_ch:
                 sess_cases.append(f"grouping({col}) = 0, toUInt64(uniqExact(sid_h))")
             else:
                 sess_cases.append(f"grouping({col}) = 0, toUInt64(uniqExactIf(sid, sid != ''))")
@@ -1176,7 +1170,7 @@ def _cmcd_aggregates_compute(
             if req_ladder
             else "CAST(NULL, 'Nullable(Float64)') AS avg_br, "
         )
-        if opt27:
+        if live_ch:
             ladder_col = (
                 f", if(br IS NOT NULL AND br > 0 AND (({_VIDEO}) OR ot = ''), "
                 f"if({_VIDEO}, "
@@ -1211,7 +1205,7 @@ def _cmcd_aggregates_compute(
             "CAST(NULL, 'Nullable(Float64)') AS avg_bl, CAST(NULL, 'Nullable(Float64)') AS avg_bl_all, "
             "CAST(NULL, 'Nullable(Float64)') AS median_mtp, CAST(NULL, 'Nullable(Float64)') AS median_mtp_all"
         )
-        uniq_sid = "uniqExact(sid_h)" if opt27 else "uniqExactIf(sid, sid != '')"
+        uniq_sid = "uniqExact(sid_h)" if live_ch else "uniqExactIf(sid, sid != '')"
         if req_ot:
             flat_sql = (
                 "SELECT 'ot' AS kind, ot AS k, toUInt64(count()) AS session_count, toUInt64(count()) AS request_count, "

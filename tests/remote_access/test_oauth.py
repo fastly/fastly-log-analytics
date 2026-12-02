@@ -1715,7 +1715,7 @@ def test_strip_envelope_admin_top_n_ip_panel_not_masked():
 
 @pytest.mark.security_regression
 def test_strip_envelope_masks_oip_panel_for_analyst():
-    """SEC-08 18-key PII policy: both ``ip`` and origin IP (``oip``) top-N values are masked when mask_ips=True."""
+    """18-key PII policy: both ``ip`` and origin IP (``oip``) top-N values are masked when mask_ips=True."""
     payload = {
         "data": {
             "ip": {"top": [{"value": "203.0.113.45", "count": 9}], "total": 9},
@@ -1860,7 +1860,7 @@ def test_get_analyst_time_bounds_session_variants():
     assert (out_rel.end - out_rel.start) == timedelta(hours=24)
 
 
-# ── clamp_or_400 — route-layer helper (audit R-1) ──────────────────────────
+# ── clamp_or_400 — route-layer helper ──────────────────────────────────────
 
 
 def test_clamp_or_400_admin_and_analyst_cases():
@@ -2052,7 +2052,7 @@ def test_body_service_id_authorization(ra_client, body_svc, expected_status, exp
         ("POST", "application/json", b"<not json>", set()),
         ("POST", "application/json", json.dumps({"service_id": "svcA", "service": "svcB"}).encode(), {"svcA", "svcB"}),
         ("POST", "application/json", b"[1, 2, 3]", set()),
-        # Regression for F002 (audit run 7ba15352): int service_id coerced to str.
+        # Regression guard: int service_id coerced to str.
         ("POST", "application/json", json.dumps({"service_id": 12345, "service": 67890}).encode(), {"12345", "67890"}),
     ],
 )
@@ -2063,7 +2063,7 @@ def test_body_service_ids_helper_cases(method, content_type, body, expected):
 
 def test_body_service_ids_helper_caps_buffered_body_at_4mib():
     """Streaming an arbitrarily large chunked body must not unboundedly
-    accumulate in memory (Regression for F003, audit run 7ba15352)."""
+    accumulate in memory."""
     scope = {
         "type": "http",
         "method": "POST",
@@ -2095,7 +2095,7 @@ def test_body_service_ids_helper_caps_buffered_body_at_4mib():
 @pytest.mark.parametrize(
     ("client_peer", "extra_headers", "expected"),
     [
-        # Loopback + X-Remote-Analyst: 1 is ALWAYS classified remote even when sharing is inactive (SEC-03).
+        # Loopback + X-Remote-Analyst: 1 is ALWAYS classified remote even when sharing is inactive.
         (("127.0.0.1", 12345), [(b"host", b"testserver"), (b"x-remote-analyst", b"1")], True),
         # Non-loopback peer is treated as remote regardless of sharing state.
         (("8.8.8.8", 12345), [], True),
@@ -2159,7 +2159,7 @@ def test_is_blocked_path_rum_suffix_admin_only(suffix):
     /rum/disable endpoints too — before this gate was added they had no
     ``/rum/`` entry anywhere in the analyst blocklists and were reachable
     by an authenticated analyst. /rum/status is deliberately NOT in this
-    list (F1 audit fix) — see test_is_blocked_path_rum_reads_stay_open."""
+    list — see test_is_blocked_path_rum_reads_stay_open."""
     assert _is_blocked_path(f"/api/services/abc/rum{suffix}") is True
 
 
@@ -2176,7 +2176,7 @@ def test_is_blocked_path_rum_suffix_admin_only(suffix):
 def test_is_blocked_path_rum_reads_stay_open(path):
     """Negative control: read-only RUM telemetry must NOT be shadowed by
     the suffix gate (mirrors the scoring-suffix negative control).
-    /rum/status was blocked pre-fix (F1 audit finding), which made the
+    /rum/status was previously blocked, which made the
     analystVisible RUM page 403 → dead; the route itself now projects an
     analyst-safe body ({enabled, enabled_at}, no VCL fingerprint fields)."""
     assert _is_blocked_path(path) is False

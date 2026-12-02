@@ -14,7 +14,6 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from backend.core.catalog import PROXY_TYPE_ENCODE
 from backend.core.request_telemetry import HighScaleSections, clickhouse_source
-from backend.core.share_db import mask_ip
 from backend.high_scale._common import (
     _bucket_case,
     is_real_clickhouse_client,
@@ -763,13 +762,6 @@ def _sec_combined_tls_ips(
     }
     _populate_sec_memo_bundle(sec_base_key, bundle)
     return bundle
-
-
-def _maybe_mask(ip: Any, mask_ips: bool) -> Any:
-    if not mask_ips or not ip:
-        return ip
-
-    return mask_ip(str(ip))
 
 
 def security_aggregates(

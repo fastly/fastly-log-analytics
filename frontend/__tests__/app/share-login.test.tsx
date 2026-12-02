@@ -724,7 +724,7 @@ describe('ShareLogin & Sessions Pages', () => {
     })
   })
 
-  describe('safeReturnTarget (post-login open-redirect guard, finding 008)', () => {
+  describe('safeReturnTarget (post-login open-redirect guard)', () => {
     it('accepts in-app absolute paths', () => {
       expect(safeReturnTarget('/dashboard')).toBe('/dashboard')
       expect(safeReturnTarget('/sessions?x=1')).toBe('/sessions?x=1')
@@ -736,7 +736,7 @@ describe('ShareLogin & Sessions Pages', () => {
       }
     })
 
-    it('rejects whitespace-smuggled protocol-relative targets (the finding-008 bypass)', () => {
+    it('rejects whitespace-smuggled protocol-relative targets', () => {
       for (const target of ['/\t/evil.com', '/\n/evil.com', '/ /evil.com', '/\t\\evil.com']) {
         expect(safeReturnTarget(target)).toBeNull()
       }

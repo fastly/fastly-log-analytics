@@ -17,7 +17,7 @@ from backend.high_scale._common import (
     _row_timestamp,
     decode_pct,
     format_iso_utc_or_empty,
-    is_opt27_ch,
+    is_live_clickhouse_client,
     is_real_clickhouse_client,
     normalize_cache_bound,
     parse_time_window,
@@ -85,7 +85,7 @@ _CASE_INSENSITIVE_FILTER_COLUMNS = frozenset(
 )
 
 
-_is_opt27_ch = is_opt27_ch
+_is_live_clickhouse_client = is_live_clickhouse_client
 
 
 def _rum_sample_stride(span_s: float) -> int:
@@ -407,9 +407,9 @@ def _rum_analytics_compute(
     allow_sampling: bool = True,
 ) -> dict[str, Any]:
     params = {"service_id": service.service_id, "start": start, "end": end, **filter_params}
-    opt27 = _is_opt27_ch(service.client)
+    live_ch = _is_live_clickhouse_client(service.client)
     span_s = max(0.0, (end - start).total_seconds())
-    rum_stride = _rum_sample_stride(span_s) if (opt27 and allow_sampling) else 1
+    rum_stride = _rum_sample_stride(span_s) if (live_ch and allow_sampling) else 1
     rum_pk_clause, req_pk_clause = _rum_pk_sample_clauses(rum_stride, start=start, end=end)
     row_weight_expr = f"(({_ROW_WEIGHT}) * {rum_stride})" if rum_stride > 1 else _ROW_WEIGHT
     q_exact = "quantileTDigest" if rum_stride > 1 else "quantileExactInclusive"
@@ -434,7 +434,7 @@ def _rum_analytics_compute(
     rem_sql = " AND ".join(rem_flt)
     err_rem_sql = " AND ".join(err_rem_flt)
 
-    if opt27:
+    if live_ch:
         pk_extra = [rum_pk_clause] if rum_pk_clause != "1" else []
         vitals_prewhere = prewhere_scope("rum_vitals", _PAGE_VITALS, *pk_extra, *pre_flt)
         ttlb_prewhere = prewhere_scope("rum_vitals", "metric_name = 'ttlb'", *pk_extra, *pre_flt)
@@ -453,7 +453,7 @@ def _rum_analytics_compute(
         ttlb_req_where_clause = f" WHERE {ttlb_where} AND req_id != ''"
 
     req_edge_scope = " AND ".join(visible_fact_clauses("request"))
-    req_edge_pk = f"AND {req_pk_clause} " if (opt27 and req_pk_clause != "1") else ""
+    req_edge_pk = f"AND {req_pk_clause} " if (live_ch and req_pk_clause != "1") else ""
     req_edge_cte = (
         f"req_edge AS (SELECT _cf_rid AS rid, any(toFloat64OrNull(nullIf(_cf_elapsed, ''))) / 1000.0 AS edge_ms, "
         f"any(_cf_asn) AS req_asn FROM request_facts PREWHERE {req_edge_scope} "
@@ -478,8 +478,8 @@ def _rum_analytics_compute(
         f"{q_exact}OrNullIf(0.99)(edge_ms, edge_ms IS NOT NULL) AS edge_p99_ms"
     )
     identity = _BEACON_IDENTITY
-    beacon_expr = f"cityHash64({identity})" if opt27 else identity
-    beacon_col = "beacon_h" if opt27 else "beacon_id"
+    beacon_expr = f"cityHash64({identity})" if live_ch else identity
+    beacon_col = "beacon_h" if live_ch else "beacon_id"
     hourly = end - start <= timedelta(hours=48)
     bucket_sql = "toStartOfHour(event_timestamp, 'UTC')" if hourly else "toStartOfDay(event_timestamp, 'UTC')"
     pageview = "src = 'vitals' AND metric_name NOT LIKE 'event_%'"
@@ -519,7 +519,7 @@ def _rum_analytics_compute(
         f"sumIf({row_weight_expr}, {vitals_poor}) as poor "
         f"FROM rum_vitals_facts PREWHERE {vitals_prewhere}{vitals_where_clause} GROUP BY metric_name"
     )
-    env_identity = f"cityHash64({identity})" if opt27 else identity
+    env_identity = f"cityHash64({identity})" if live_ch else identity
     environments_sql = (
         f"/* rum_analytics_environments */ SELECT if(browser = '', 'Unknown', browser) AS env_browser, "
         f"if(os = '', 'Unknown', os) AS env_os, if(device = '', 'Unknown', device) AS env_device, "
@@ -535,7 +535,7 @@ def _rum_analytics_compute(
         f"GROUP BY error_message, error_file, error_line, error_col "
         f"ORDER BY count DESC, error_message, error_file, error_line, error_col LIMIT 3"
     )
-    ttlb_where_clause = f" WHERE {rem_sql}" if opt27 and rem_sql else ("" if opt27 else f" WHERE {ttlb_where}")
+    ttlb_where_clause = f" WHERE {rem_sql}" if live_ch and rem_sql else ("" if live_ch else f" WHERE {ttlb_where}")
     slowest_sql = (
         f"/* rum_analytics_slowest */ WITH ttlb_rows AS ("
         f"SELECT req_id, resource_url, asn, metric_value, {row_weight_expr} AS w "
@@ -556,7 +556,7 @@ def _rum_analytics_compute(
         f"LIMIT 20 BY kind"
     )
 
-    if opt27:
+    if live_ch:
         events_folded = (
             f"WITH events AS ("
             f"SELECT {bucket_sql} AS bucket_col, {beacon_expr} AS {beacon_col}, 'vitals' AS src, "

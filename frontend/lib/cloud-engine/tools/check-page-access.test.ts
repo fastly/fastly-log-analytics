@@ -15,7 +15,7 @@ describe("analyst and admin page access", () => {
     expect(chrome).toMatch(
       /name:\s*['"]Usage & Cost['"],\s*href:\s*['"]\/usage['"][^\n]*analystVisible:\s*false/,
     );
-    expect(chrome).toContain("SYSTEM_NAVIGATION");
+    expect(chrome).toContain("getSystemNavigation");
   });
 
   it("redacts user and invite ids in Compute request.end logs and maps analyst-no-pii to analyst_masked", () => {

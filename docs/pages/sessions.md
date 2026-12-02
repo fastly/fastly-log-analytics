@@ -69,5 +69,5 @@ One row per data request the page makes. "Cloud" is the in-browser engine (`fron
 ## Tests
 
 - Frontend / Cloud: [`frontend/__tests__/app/usage-sessions-streaming.test.tsx`](../../frontend/__tests__/app/usage-sessions-streaming.test.tsx), [`frontend/__tests__/app/session-detail.test.tsx`](../../frontend/__tests__/app/session-detail.test.tsx), [`frontend/lib/cloud-engine/session-scans.test.ts`](../../frontend/lib/cloud-engine/session-scans.test.ts), [`frontend/lib/cloud-engine/sessions.test.ts`](../../frontend/lib/cloud-engine/sessions.test.ts)
-- Backend: [`tests/core/test_session_token.py`](../../tests/core/test_session_token.py), [`tests/routers/test_session_scoring_router.py`](../../tests/routers/test_session_scoring_router.py), [`tests/high_scale/test_group_b_parity.py`](../../tests/high_scale/test_group_b_parity.py)
+- Backend: [`tests/core/test_session_token.py`](../../tests/core/test_session_token.py), [`tests/routers/test_session_scoring_router.py`](../../tests/routers/test_session_scoring_router.py), [`tests/high_scale/test_sessions_and_analytics_parity.py`](../../tests/high_scale/test_sessions_and_analytics_parity.py)
 - E2E: `User Sessions Explorer Page Contract` in [`frontend/e2e/pages/core-analytics-pages.spec.ts`](../../frontend/e2e/pages/core-analytics-pages.spec.ts)

@@ -1,4 +1,4 @@
-"""Tier-5 White-Box Backend & Gateway Security Hardening Regression Suite (BUG-HS-01, BUG-HS-PY-01..05, BUG-GW-02)."""
+"""Backend & Gateway Security Hardening Regression Suite."""
 
 from __future__ import annotations
 
@@ -164,7 +164,7 @@ def _create_analyst_session(
     )
     inv = share_db.create_remote_invite(
         email=email,
-        name="Tier5 Analyst",
+        name="Scoped Analyst",
         passcode="ocean-breeze-cabin-42",
         expires_at_utc=None,
         ip_whitelist=None,
@@ -266,7 +266,7 @@ def test_bug_hs_py_01_mask_ips_blocks_oip_origin_ip_plural_fields_and_query_filt
         assert r_dim_ip.status_code == 403
         called.clear()
 
-        # SEC-T5-ITER1-01: RFC 6838 +json media types, sniffed JSON on text/plain, malformed/non-dict JSON, and duplicate params
+        # RFC 6838 +json media types, sniffed JSON on text/plain, malformed/non-dict JSON, and duplicate params
         for plus_ct in (
             "application/problem+json",
             "application/vnd.api+json; charset=utf-8",
@@ -986,12 +986,12 @@ def test_recursive_cte_anchor_cannot_shadow_disallowed_base_table() -> None:
         assert res.parse_tree.get("statements")
 
 
-def test_sec_t5_iter5_py01_py02_py03_subquery_table_from_only_pivot_and_lexer_hardening() -> None:
+def test_subquery_table_from_only_pivot_and_lexer_hardening() -> None:
     from backend.core.sql_validator import SQLValidationError, validate_user_sql
     from backend.high_scale import query as hs_query
     from backend.models.analytics import QueryRequest as DashboardQueryRequest
 
-    # 1. SEC-T5-ITER5-PY-01: Subqueries after clause/operator keywords & ARRAY(SELECT ...)
+    # 1. Subqueries after clause/operator keywords & ARRAY(SELECT ...)
     for subq_attack in (
         "SELECT (SELECT name FROM system.tables LIMIT 1) AS leaked FROM logs LIMIT 1",
         "SELECT status FROM logs WHERE EXISTS (SELECT 1 FROM system.tables)",
@@ -1005,7 +1005,7 @@ def test_sec_t5_iter5_py01_py02_py03_subquery_table_from_only_pivot_and_lexer_ha
         with pytest.raises(SQLValidationError):
             validate_user_sql(subq_attack, allowed_tables={"logs"})
 
-    # 2. SEC-T5-ITER5-PY-02 & Reviewer Finding 3: TABLE <rel>, (FROM <rel> ...), FROM ONLY, parenthesized JOIN, PIVOT/UNPIVOT, subquery SHOW/DESCRIBE/SUMMARIZE/DESC
+    # 2. TABLE <rel>, (FROM <rel> ...), FROM ONLY, parenthesized JOIN, PIVOT/UNPIVOT, subquery SHOW/DESCRIBE/SUMMARIZE/DESC
     for table_or_stmt_attack in (
         "WITH c AS (TABLE high_scale_batch_publications) SELECT * FROM c",
         "SELECT (FROM high_scale_batch_publications SELECT service_id LIMIT 1) AS leaked FROM logs LIMIT 1",
@@ -1030,7 +1030,7 @@ def test_sec_t5_iter5_py01_py02_py03_subquery_table_from_only_pivot_and_lexer_ha
         with pytest.raises(SQLValidationError):
             validate_user_sql(table_or_stmt_attack, allowed_tables={"logs"})
 
-    # 3. SEC-T5-ITER5-PY-03: WITH RECURSIVE ... UNION [ALL] BY NAME & lexer CR-comment / $tag$ / E'...' / U&'...' / Unicode-ws / ctrl chars
+    # 3. WITH RECURSIVE ... UNION [ALL] BY NAME & lexer CR-comment / $tag$ / E'...' / U&'...' / Unicode-ws / ctrl chars
     for lexer_or_by_name_attack in (
         "WITH RECURSIVE ops_secret AS (SELECT 'a' AS secret_col UNION BY NAME SELECT secret_col FROM ops_secret) SELECT * FROM ops_secret",
         "WITH RECURSIVE ops_secret AS (SELECT 'a' AS secret_col UNION ALL BY NAME SELECT secret_col FROM ops_secret) SELECT * FROM ops_secret",
@@ -1119,7 +1119,7 @@ def test_sec_t5_iter5_py01_py02_py03_subquery_table_from_only_pivot_and_lexer_ha
     assert "fla_cv_m_req" in atf_str and "fla_cv_m_vit" in atf_str
 
 
-def test_sec_t5_iter6_py01_py02_compound_paren_subquery_dot_union_and_tvf_pivot_hardening() -> None:
+def test_compound_paren_subquery_dot_union_and_tvf_pivot_hardening() -> None:
     from backend.core.sql_validator import SQLValidationError, validate_user_sql
     from backend.high_scale import query as hs_query
     from backend.models.analytics import QueryRequest as DashboardQueryRequest
@@ -1222,7 +1222,7 @@ def test_sec_t5_iter6_py01_py02_compound_paren_subquery_dot_union_and_tvf_pivot_
     assert "fla_cv_m_req" in executed[0][0] and "FROM logs" not in executed[0][0]
 
 
-def test_sec_t5_iter7_sql01_py01_non_keyword_contexts_numeric_boundaries_and_bare_aliases() -> None:
+def test_non_keyword_contexts_numeric_boundaries_and_bare_aliases() -> None:
     from backend.core.sql_validator import SQLValidationError, validate_user_sql
     from backend.high_scale import query as hs_query
     from backend.models.analytics import QueryRequest as DashboardQueryRequest
@@ -1341,7 +1341,7 @@ def test_sec_t5_iter7_sql01_py01_non_keyword_contexts_numeric_boundaries_and_bar
         assert "fla_cv_m_req" in executed[0][0] and "FROM logs" not in executed[0][0], executed[0][0]
 
 
-def test_sec_t5_iter8_sql01_py01_as_run_parity_float_dot_and_bracket_brace_delimiters() -> None:
+def test_as_run_parity_float_dot_and_bracket_brace_delimiters() -> None:
     from backend.core.sql_validator import SQLValidationError, validate_user_sql
     from backend.high_scale import query as hs_query
     from backend.models.analytics import QueryRequest as DashboardQueryRequest
@@ -1459,7 +1459,7 @@ def test_sec_t5_iter8_sql01_py01_as_run_parity_float_dot_and_bracket_brace_delim
         assert "fla_cv_m_req" in str(ran_settings.get("additional_table_filters", "")), (hs_benign_sql, ran_settings)
 
 
-def test_sec_t5_iter9_py01_clickhouse_bare_for_select_final_and_sample_offset_comma_joins() -> None:
+def test_clickhouse_bare_for_select_final_and_sample_offset_comma_joins() -> None:
     from backend.core.sql_validator import SQLValidationError, validate_user_sql
     from backend.high_scale import query as hs_query
     from backend.models.analytics import QueryRequest as DashboardQueryRequest
@@ -1618,7 +1618,7 @@ def test_sec_t5_iter9_py01_clickhouse_bare_for_select_final_and_sample_offset_co
         assert "fla_cv_m_req" in str(ran_settings.get("additional_table_filters", "")), (hs_benign_sql, ran_settings)
 
 
-def test_sec_t5_iter10_py01_with_expression_cte_rewind_parametric_call_and_bare_set_alias() -> None:
+def test_with_expression_cte_rewind_parametric_call_and_bare_set_alias() -> None:
     from backend.core.sql_validator import SQLValidationError, validate_user_sql
     from backend.high_scale import query as hs_query
     from backend.models.analytics import QueryRequest as DashboardQueryRequest
@@ -1723,7 +1723,7 @@ def test_sec_t5_iter10_py01_with_expression_cte_rewind_parametric_call_and_bare_
     assert "fla_cv_m_req" in set_atf and "fla_cv_m_vit" in set_atf, set_settings
 
 
-def test_sec_t5_iter10_join_on_keywords_and_from_first_select_fn_projections() -> None:
+def test_join_on_keywords_and_from_first_select_fn_projections() -> None:
     from backend.core.sql_validator import SQLValidationError, validate_user_sql
     from backend.high_scale import query as hs_query
     from backend.models.analytics import QueryRequest as DashboardQueryRequest
@@ -1861,7 +1861,7 @@ def test_sec_t5_iter10_join_on_keywords_and_from_first_select_fn_projections() -
         assert "fla_cv_m_req" in str(ran_settings.get("additional_table_filters", "")), ran_settings
 
 
-def test_sec_t5_iter10_within_group_ordered_set_aggregate_comma_joins() -> None:
+def test_within_group_ordered_set_aggregate_comma_joins() -> None:
     from backend.core.sql_validator import SQLValidationError, validate_user_sql
     from backend.high_scale import query as hs_query
     from backend.models.analytics import QueryRequest as DashboardQueryRequest
@@ -1929,7 +1929,7 @@ def test_sec_t5_iter10_within_group_ordered_set_aggregate_comma_joins() -> None:
     assert "fla_cv_m_req" in str(wg_settings.get("additional_table_filters", "")), wg_settings
 
 
-def test_sec_t5_iter12_as_parity_global_not_in_on_join_skip_union_split_and_tuple_dot() -> None:
+def test_as_parity_global_not_in_on_join_skip_union_split_and_tuple_dot() -> None:
     from backend.core.sql_validator import SQLValidationError, validate_user_sql
     from backend.high_scale import query as hs_query
     from backend.models.analytics import QueryRequest as DashboardQueryRequest
@@ -2080,7 +2080,7 @@ def test_sec_t5_iter12_as_parity_global_not_in_on_join_skip_union_split_and_tupl
         assert len(executed) == 1, hs_benign_sql
 
 
-def test_sec_t5_iter13_contextual_as_prefix_leading_dot_float_and_on_join_table_fp() -> None:
+def test_contextual_as_prefix_leading_dot_float_and_on_join_table_fp() -> None:
     from backend.core.sql_validator import SQLValidationError, validate_user_sql
     from backend.high_scale import query as hs_query
     from backend.models.analytics import QueryRequest as DashboardQueryRequest
@@ -2199,7 +2199,7 @@ def test_sec_t5_iter13_contextual_as_prefix_leading_dot_float_and_on_join_table_
     assert "fla_cv_m_req" in rewritten_tbl and tbl_canons == {"request_facts"}, rewritten_tbl
 
 
-def test_sec_t5_iter14_word_op_clause_as_select_head_modifiers_and_multiword_on_join() -> None:
+def test_word_op_clause_as_select_head_modifiers_and_multiword_on_join() -> None:
     from backend.core.sql_validator import SQLValidationError, validate_user_sql
     from backend.high_scale import query as hs_query
     from backend.models.analytics import QueryRequest as DashboardQueryRequest
@@ -2322,7 +2322,7 @@ def test_sec_t5_iter14_word_op_clause_as_select_head_modifiers_and_multiword_on_
         assert "fla_cv_m_req" in str(ran_settings.get("additional_table_filters", "")), ran_settings
 
 
-def test_sec_t5_iter15_hexfloat_signed_top_select_mod_word_op_and_duckdb_factorial() -> None:
+def test_hexfloat_signed_top_select_mod_word_op_and_duckdb_factorial() -> None:
     from backend.core.sql_validator import SQLValidationError, validate_user_sql
     from backend.high_scale import query as hs_query
     from backend.models.analytics import QueryRequest as DashboardQueryRequest
@@ -2420,7 +2420,7 @@ def test_sec_t5_iter15_hexfloat_signed_top_select_mod_word_op_and_duckdb_factori
             )
     assert executed == []
 
-    # Verify request_facts is rewritten AND additional_table_filters is populated across all Iteration-15 vectors
+    # Verify request_facts is rewritten AND additional_table_filters is populated across all adversarial vectors
     for rf_sql in (
         "SELECT service_id, url, 0x1. AS as FROM request_facts WHERE service_id = 'svc_b'",
         "WITH url AS as SELECT TOP 0x1.8p2 as FROM request_facts WHERE service_id = 'svc_b'",
@@ -2462,7 +2462,7 @@ def test_sec_t5_iter15_hexfloat_signed_top_select_mod_word_op_and_duckdb_factori
         assert len(executed) == 1, hs_benign
 
 
-def test_sec_t5_iter16_duckdb_signed_top_even_as_bypass_and_benign_aliases() -> None:
+def test_duckdb_signed_top_even_as_bypass_and_benign_aliases() -> None:
     from backend.core.sql_validator import SQLValidationError, validate_user_sql
     from backend.high_scale import query as hs_query
     from backend.models.analytics import QueryRequest as DashboardQueryRequest
@@ -2563,8 +2563,8 @@ def test_sec_t5_iter16_duckdb_signed_top_even_as_bypass_and_benign_aliases() -> 
         assert "fla_cv_m_req" in str(ran_settings.get("additional_table_filters", "")), ran_settings
 
 
-def test_sec_t5_iter16_duckdb_top_postfix_factorial_even_as_blocked_and_hs_parity() -> None:
-    """SEC-T5-ITER16-SQL-DUCKDB-TOP-FACTORIAL-EVEN-AS-01: Postfix `!` after signed `TOP` must not hide `FROM`."""
+def test_duckdb_top_postfix_factorial_even_as_blocked_and_hs_parity() -> None:
+    """Postfix `!` after signed `TOP` must not hide `FROM`."""
     from types import SimpleNamespace
 
     import backend.high_scale.query as hs_query

@@ -76,7 +76,7 @@ export function summarizeTickHealth(
 
 type HealthSnapshot = components['schemas']['HealthSnapshotResponse']
 
-// SRE-14: 'unknown' is distinct from 'default'. A collector that errored
+// 'unknown' is distinct from 'default'. A collector that errored
 // (load/mem/disk → null on the backend) must NOT render as a healthy zero in
 // the default foreground tone; it gets a muted tone + an explicit em-dash so
 // "we couldn't measure this" reads differently from "this is a healthy low
@@ -250,7 +250,7 @@ export function SystemHealthCard() {
   }
 
   const vcpus = snap.vcpus ?? 1
-  // SRE-14: null = collector errored → 'unknown' (muted, em-dash), NOT a
+  // null = collector errored → 'unknown' (muted, em-dash), NOT a
   // green zero. `?? null` keeps the null distinct from a real 0 reading.
   const load1 = snap.load?.avg_1m ?? null
   // load > vCPU = backlog forming; >2× vCPU = serious overload
@@ -269,10 +269,10 @@ export function SystemHealthCard() {
   const rootPct = snap.root_disk?.used_pct ?? null
   const rootTone: Tone = rootPct == null ? 'unknown' : rootPct > 90 ? 'crit' : rootPct > 80 ? 'warn' : 'default'
 
-  // SRE-03: any service+task whose latest terminal cron run errored.
+  // Any service+task whose latest terminal cron run errored.
   const cronFailures = snap.recent_cron_failures ?? []
 
-  // SRE-11: config-backup freshness. null marker = never recorded → warn
+  // Config-backup freshness. null marker = never recorded → warn
   // (the only unrecoverable VM state has no captured copy). Age thresholds:
   // the recommended cadence is weekly, so >8d warns, >30d (past the bucket's
   // retention) is critical.
@@ -350,7 +350,7 @@ export function SystemHealthCard() {
       </div>
 
       {cronFailures.length > 0 && (
-        // SRE-03: cross-service cron-failure glance. A non-sync per-service
+        // Cross-service cron-failure glance. A non-sync per-service
         // cron erroring every tick was otherwise visible only by opening that
         // service's Cron History; surface it on the standing card.
         <div className="mt-3 rounded-lg border border-amber-500/40 bg-amber-500/5 p-3">
@@ -384,7 +384,7 @@ export function SystemHealthCard() {
         </div>
       )}
 
-      {/* SRE-20: effective logging/telemetry mode — tells an incident
+      {/* Effective logging/telemetry mode — tells an incident
           responder whether a `jq`/`grep` over docker logs will match JSON
           or bracketed console text, and whether OTel trace fields exist. */}
       {snap.observability && (

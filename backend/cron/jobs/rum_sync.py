@@ -14,12 +14,12 @@ def _faro_purge_surrogate_key(logging_service_id: str, token: str) -> None:
     """Fire-and-forget surrogate-key purge on the logging service after a Faro bundle (re)upload.
 
     Purges on ``logging_service_id`` — NOT the CDN service fronting FOS for
-    log downloads (F-1 audit finding). ``Surrogate-Key: rum-faro-sdk`` is
-    set only in the RUM fetch-cache snippet, which is deployed to the
-    instrumented *logging* service, never the CDN service — a purge
-    targeting the CDN service can never match anything there. Fire-and-forget:
-    a missing service id/token or a purge failure must never surface — the
-    FOS upload it follows already succeeded.
+    log downloads. ``Surrogate-Key: rum-faro-sdk`` is set only in the RUM
+    fetch-cache snippet, which is deployed to the instrumented *logging*
+    service, never the CDN service — a purge targeting the CDN service can
+    never match anything there. Fire-and-forget: a missing service id/token or
+    a purge failure must never surface — the FOS upload it follows already
+    succeeded.
     """
     if not logging_service_id or not token:
         return
@@ -51,8 +51,8 @@ def _reconcile_faro_bundle(service_id: str, run_id: int | None) -> bool:
     one-time — the next tick sees a pinned version and skips straight to the
     normal integrity check, so this never repeats or thrashes).
 
-    That one-time self-heal also calls ``reconcile_vcl_state`` (F-4 audit
-    finding): a service in this state was enabled before ``faro_version``
+    That one-time self-heal also calls ``reconcile_vcl_state``:
+    a service in this state was enabled before ``faro_version``
     existed, so its LIVE VCL was generated with ``faro_version=None`` — the
     ``/js/faro-sdk.js`` route, the SigV4 object-path rewrite, and the
     fetch-cache snippet are all absent from it. Uploading the bundle alone
@@ -63,8 +63,8 @@ def _reconcile_faro_bundle(service_id: str, run_id: int | None) -> bool:
     those never need to touch VCL.
 
     Each ``download_and_upload_faro`` call below passes
-    ``expected_current_version`` — a compare-and-set guard (F-5 audit
-    finding) against an operator's concurrent ``upgrade_faro_version`` call
+    ``expected_current_version`` — a compare-and-set guard
+    against an operator's concurrent ``upgrade_faro_version`` call
     moving the pin while this (possibly slow, unpkg-round-trip-bearing)
     call is in flight; see that function's docstring.
 

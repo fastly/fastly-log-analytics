@@ -569,7 +569,7 @@ def test_history_cap_is_400():
     assert QueryRegistry()._history.maxlen == 400
 
 
-# ── SRE-04 / SRE-05 / SRE-22: deep /api/health ──────────────────────────────
+# ── Deep /api/health checks ──────────────────────────────────────────────────
 
 
 @pytest.mark.usefixtures("_clean_registry")
@@ -627,7 +627,7 @@ def test_deep_health_adaptive_staleness(quiet_mins: int, expected_status: str, r
         assert reason_substr in svc["reason"]
 
 
-# ── SRE-03 / 06 / 11 / 13 / 20: health-snapshot additions ────────────────────
+# ── Health-snapshot observability and backup fields ──────────────────────────
 
 
 @pytest.mark.usefixtures("_clean_registry")

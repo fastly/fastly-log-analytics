@@ -1607,7 +1607,7 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
     const W0 = END - 2 * HOUR;
     const W1 = END - HOUR;
 
-    const mkPhase2Summary = async (opts: {
+    const mkFullInsightsSummary = async (opts: {
       fromMs: number;
       toMs: number;
       ip: string;
@@ -1696,8 +1696,8 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
     const bKey = "processed/summary_bundle/request/year=2030/month=01/day=02/hour_bundle=00-c1-n60-h1.parquet";
     const wKey = "processed/summary_bundle/request/year=2030/month=01/day=02/hour_bundle=01-c1-n80-h2.parquet";
     const bufs = {
-      [bKey]: await mkPhase2Summary({ fromMs: W0, toMs: W1, ip: "198.51.100.44", denied: 2, authAttempts: 2, c404: 1, totalReqs: 60, nfUrls: 1, ja4Ips: 2 }),
-      [wKey]: await mkPhase2Summary({ fromMs: W1, toMs: END, ip: "198.51.100.44", denied: 30, authAttempts: 35, c404: 50, totalReqs: 65, nfUrls: 20, ja4Ips: 20 }),
+      [bKey]: await mkFullInsightsSummary({ fromMs: W0, toMs: W1, ip: "198.51.100.44", denied: 2, authAttempts: 2, c404: 1, totalReqs: 60, nfUrls: 1, ja4Ips: 2 }),
+      [wKey]: await mkFullInsightsSummary({ fromMs: W1, toMs: END, ip: "198.51.100.44", denied: 30, authAttempts: 35, c404: 50, totalReqs: 65, nfUrls: 20, ja4Ips: 20 }),
     };
     const sumFiles = [
       { key: bKey, start: new Date(W0).toISOString(), end: new Date(W1).toISOString(), size: bufs[bKey].byteLength, rows: 60, kind: "hour" as const, sources: 1 },

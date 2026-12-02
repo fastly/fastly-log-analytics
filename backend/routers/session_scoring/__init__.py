@@ -129,7 +129,6 @@ from .scoring_analytics import (
     _cached,
     _cached_scoring_rows,
     _check_min_samples,
-    _dispatch_sessions_query,
     _enforce_scoring_service_scope,
     _fetch_session_events,
     _finalize_cached,

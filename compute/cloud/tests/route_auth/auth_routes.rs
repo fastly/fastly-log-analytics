@@ -926,7 +926,7 @@ fn host_flp_cdn_cookie_issued_with_precedence_and_malformed_or_cookieless_auth_h
 }
 
 #[test]
-fn sec19_route_level_saved_views_blocks_all_nine_bypasses_and_allows_non_pii_pills() {
+fn route_level_saved_views_blocks_all_nine_bypasses_and_allows_non_pii_pills() {
     let h = Harness::new();
     let pii_bypasses = [
         r#"{"clauses":[{"col":"c_ip","op":"=","value":"198.51.100.7"}]}"#,
@@ -1004,51 +1004,51 @@ fn sec19_route_level_saved_views_blocks_all_nine_bypasses_and_allows_non_pii_pil
 }
 
 #[test]
-fn sec19_route_level_wave2_redteam_and_structural_bypasses_blocked_while_analyst_sees_all() {
+fn route_level_lexer_and_structural_bypasses_blocked_while_analyst_sees_all() {
     let h = Harness::new();
     let pii_vectors = [
         (
-            "redteam-1",
+            "lexer-case-1",
             r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE /*x*/client_ip = '198.51.100.7'"}}"#,
         ),
         (
-            "redteam-2",
+            "lexer-case-2",
             "{\"_view_extras\":{\"sql\":\"-- Admin's investigation\\nSELECT * FROM logs WHERE client_ip = '198.51.100.7'\"}}",
         ),
         (
-            "redteam-3",
+            "lexer-case-3",
             r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE /* ' */ client_ip = '198.51.100.7' -- '"}}"#,
         ),
         (
-            "redteam-4",
+            "lexer-case-4",
             r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE list_contains([client_ip, oip], '198.51.100.7')"}}"#,
         ),
         (
-            "redteam-5",
+            "lexer-case-5",
             r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE [c_ip = '198.51.100.7'][1]"}}"#,
         ),
         (
-            "redteam-6",
+            "lexer-case-6",
             r#"{"where":{"value":"client_ip = '198.51.100.7'"}}"#,
         ),
         (
-            "redteam-7",
+            "lexer-case-7",
             r#"{"_view_extras":{"sql":{"value":"SELECT * FROM logs WHERE sid = 'sess_secret_99'"}}}"#,
         ),
         (
-            "redteam-8",
+            "lexer-case-8",
             r#"{"_view_extras":{"sql":"SELECT 1/sid FROM logs WHERE 1=1"}}"#,
         ),
         (
-            "redteam-9",
+            "lexer-case-9",
             r#"{"_view_extras":{"sql":"SELECT status AS \"Admin's status\" FROM logs WHERE client_ip = '198.51.100.7'"}}"#,
         ),
         (
-            "redteam-10",
+            "lexer-case-10",
             r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE path = $$Admin's path$$ AND client_ip = '198.51.100.7'"}}"#,
         ),
         (
-            "redteam-11",
+            "lexer-case-11",
             r#"{"filters":[{"name":"suspicious_traffic","value":"SELECT * FROM logs WHERE client_ip = '198.51.100.7'"}]}"#,
         ),
         (
@@ -1149,79 +1149,79 @@ fn sec19_route_level_wave2_redteam_and_structural_bypasses_blocked_while_analyst
 }
 
 #[test]
-fn sec19_route_level_wave3_dupkeys_sticky_slots_columns_and_json_paths_blocked() {
+fn route_level_dupkeys_sticky_slots_columns_and_json_paths_blocked() {
     let h = Harness::new();
     let pii_vectors = [
         (
-            "rt3-dupkey-view-extras",
+            "dupkey-view-extras",
             r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE client_ip = '198.51.100.7'"},"_view_extras":{"edgeOnly":true}}"#,
         ),
         (
-            "rt3-dupkey-pill-column",
+            "dupkey-pill-column",
             r#"{"filters":[{"column":"client_ip","mode":"include","value":"198.51.100.7","column":"url"}]}"#,
         ),
         (
-            "rt3-dupkey-case-colliding-column",
+            "dupkey-case-colliding-column",
             r#"{"filters":[{"column":"client_ip","mode":"include","value":"198.51.100.7","Column":"url"}]}"#,
         ),
         (
-            "rt3-dupkey-nested-json-str",
+            "dupkey-nested-json-str",
             r#"{"filters":"[{\"column\":\"client_ip\",\"mode\":\"include\",\"value\":\"198.51.100.7\",\"column\":\"url\"}]"}"#,
         ),
         (
-            "rt3-sticky-escape-name-map",
+            "sticky-escape-name-map",
             r#"{"_view_extras":{"name":{"url":{"mode":"include","values":["SELECT * FROM logs WHERE client_ip = '198.51.100.7'"]}}}}"#,
         ),
         (
-            "rt3-sticky-escape-key-pill",
+            "sticky-escape-key-pill",
             r#"{"_view_extras":{"key":{"column":"url","mode":"include","value":"SELECT * FROM logs WHERE sid = 'sess_secret_99'"}}}"#,
         ),
         (
-            "rt3-sticky-escape-where-lhs",
+            "sticky-escape-where-lhs",
             r#"{"where":{"lhs":{"status":{"mode":"include","values":["client_ip = '198.51.100.7'"]}}}}"#,
         ),
         (
-            "rt3-sticky-escape-left-json-str",
+            "sticky-escape-left-json-str",
             r#"{"_view_extras":{"left":"[{\"column\":\"status\",\"mode\":\"include\",\"value\":\"SELECT * FROM logs WHERE client_ip = '198.51.100.7'\"}]"}}"#,
         ),
         (
-            "rt3-selector-nonscalar-root",
+            "selector-nonscalar-root",
             r#"{"lhs":{"url":{"mode":"include","values":["SELECT * FROM logs WHERE client_ip = '198.51.100.7'"]}}}"#,
         ),
         (
-            "rt3-duckdb-columns-exact",
+            "duckdb-columns-exact",
             r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE COLUMNS('client_ip') = '198.51.100.7'"}}"#,
         ),
         (
-            "rt3-duckdb-columns-regex",
+            "duckdb-columns-regex",
             r#"{"_view_extras":{"sql":"SELECT COLUMNS('^(c_ip|oip|sid)$') FROM logs"}}"#,
         ),
         (
-            "rt3-duckdb-columns-wildcard",
+            "duckdb-columns-wildcard",
             r#"{"_view_extras":{"sql":"SELECT COLUMNS('.*') FROM logs"}}"#,
         ),
         (
-            "rt3-duckdb-columns-lambda",
+            "duckdb-columns-lambda",
             r#"{"_view_extras":{"sql":"SELECT COLUMNS(c -> c = 'client_ip') FROM logs"}}"#,
         ),
         (
-            "rt3-duckdb-json-pointer-arrow",
+            "duckdb-json-pointer-arrow",
             r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE _extra->>'/client_ip' = '198.51.100.7'"}}"#,
         ),
         (
-            "rt3-duckdb-json-pointer-fn",
+            "duckdb-json-pointer-fn",
             r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE json_extract_string(_extra, '/headers/x-forwarded-for') = '198.51.100.7'"}}"#,
         ),
         (
-            "rt3-duckdb-json-arrow-path-list",
+            "duckdb-json-arrow-path-list",
             r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE _extra->>['headers', 'client_ip'] = '198.51.100.7'"}}"#,
         ),
         (
-            "rt3-duckdb-paren-subscript-key",
+            "duckdb-paren-subscript-key",
             r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE _extra[('client_ip')] = '198.51.100.7'"}}"#,
         ),
         (
-            "rt3-duckdb-paren-arrow-key",
+            "duckdb-paren-arrow-key",
             r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE _extra->>('sid') = 'sess_secret_99'"}}"#,
         ),
     ];
@@ -1263,9 +1263,7 @@ fn sec19_route_level_wave3_dupkeys_sticky_slots_columns_and_json_paths_blocked()
         );
         if matches!(
             *id,
-            "rt3-dupkey-view-extras"
-                | "rt3-dupkey-pill-column"
-                | "rt3-dupkey-case-colliding-column"
+            "dupkey-view-extras" | "dupkey-pill-column" | "dupkey-case-colliding-column"
         ) {
             assert_eq!(
                 post.status, 422,

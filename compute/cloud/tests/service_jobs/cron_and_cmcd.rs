@@ -1117,7 +1117,7 @@ fn teardown_preserves_customer_cmcd_snippet_added_after_installation() {
 }
 
 #[test]
-fn sec_coex_vcl_31a_spoofed_continue_without_tick_pass_does_not_suppress_clock_continuation() {
+fn spoofed_continue_without_tick_pass_does_not_suppress_clock_continuation() {
     use fastly_log_analytics::{
         setup::SetupStores,
         shell::{CoreCacheEntry, CoreCacheError, Runtime, Shell},
@@ -1217,7 +1217,7 @@ fn sec_coex_vcl_31a_spoofed_continue_without_tick_pass_does_not_suppress_clock_c
         assert_eq!(
             *rt.continued.borrow(),
             vec![(path.to_owned(), 1)],
-            "SEC-COEX-VCL-31A: spoofed x-flp-continue: 20 without x-flp-tick-pass suppressed continuation on {path}"
+            "spoofed x-flp-continue: 20 without x-flp-tick-pass suppressed continuation on {path}"
         );
 
         // Wrong x-flp-tick-pass value ("0") must ALSO ignore spoofed x-flp-continue: 20:

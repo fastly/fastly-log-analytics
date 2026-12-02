@@ -4,11 +4,11 @@ Deletes raw `.zst`/`.zstd` (and legacy `.gz`) objects only after ingest has queu
 
 ## Purpose
 
-Remove raw logs from `raw/request/` once they exist as Parquet, so that raw storage does not grow without bound. It is the Q17 `delete_after` behaviour.
+Remove raw logs from `raw/request/` once they exist as Parquet, so that raw storage does not grow without bound when `delete_after` is enabled.
 
 ## Why it exists
 
-The ingest watermark only proves that a key was listed. It does not prove the key was converted. Deleting only from per-run queues written at ingest commit means a raw object is never removed unless its rows are already in `processed/` (spec §5.2, `ingest/mod.rs:8-11`).
+The ingest watermark only proves that a key was listed. It does not prove the key was converted. Deleting only from per-run queues written at ingest commit means a raw object is never removed unless its rows are already in `processed/` (`ingest/mod.rs:8-11`).
 
 ## How it works
 
@@ -71,7 +71,7 @@ There is no endpoint. The stage runs from `/_tick` or from the admin manual trig
 - If the budget runs out after the delete, a queue that was fully deleted is not updated (`room(1)`, `retention.rs:427-447`). The next tick deletes those keys again. If FOS behaves like S3 and reports missing keys as `<Deleted>` (this has not been verified live), that tick writes a second `ingest_files` v2 row for each one.
 - `failed` and `quarantined` raw objects are never deleted by this stage. Their keys travel as `held` and land in `ingest:quarantine:{run_id}`. Because they are at or below the watermark, they are never re-listed or re-ingested.
 - Queue records written before `held` existed have no held objects; their failed and quarantined keys appear only in `ingest_files` rows and are not listed by the quarantine view.
-- The fallback depends on the `worker_delete_fallback` setting, not on the outcome of Task 0.2. log_compact forces it off (`compact.rs:659-664`).
+- The worker fallback depends on the `worker_delete_fallback` setting. log_compact forces it off (`compact.rs:659-664`).
 
 ## Failure modes and recovery
 

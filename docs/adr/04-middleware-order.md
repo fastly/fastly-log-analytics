@@ -33,7 +33,7 @@ Rationale per layer (one-liner each):
 
 - **Compress outermost** — must see the final response body to compute encoding; reordering breaks `Content-Encoding`.
 - **TelemetryResponseBody between Compress and RemoteAccess** — needs the raw JSON body before compression to back the debug panel.
-- **RemoteAccessGate above the telemetry decorator** — admin-only routes must be rejected on origin before CORS pre-flight reveals their existence, AND it resolves `analyst_session` so the decorator's attribution sees it (audit finding 003). This inverts the decorator-vs-gate position from the original draft.
+- **RemoteAccessGate above the telemetry decorator** — admin-only routes must be rejected on origin before CORS pre-flight reveals their existence, AND it resolves `analyst_session` so the decorator's attribution sees it. This inverts the decorator-vs-gate position from the original draft.
 - **TelemetryDecorator inside RemoteAccess** — opens the per-request root span after `analyst_session` is populated, so attribution is correct; surfaces in `app.user_middleware` as `BaseHTTPMiddleware` (FastAPI's wrapper for `@app.middleware("http")`).
 - **CORS innermost** — closest to the route allows route-specific overrides without re-entering outer layers.
 

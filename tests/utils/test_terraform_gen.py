@@ -384,7 +384,7 @@ def test_quotes_in_user_input_are_json_escaped():
     assert parsed["resource"]["aws_s3_bucket"]["fos_bucket"]["bucket"] == 'bucket"with"quotes'
 
 
-# ── Syrupy snapshot of generated Terraform (audit follow-up) ────────────────
+# ── Syrupy snapshot of generated Terraform ──────────────────────────────────
 
 
 def test_baseline_output_matches_snapshot(snapshot):
@@ -463,12 +463,12 @@ provider "fastly" {
     )
 
 
-# ── M2 Security Regressions (SEC-12 / SEC-14 / SEC-15) ──────────────────────
+# ── Terraform & VCL Validation Regressions ───────────────────────────────────
 
 
 @pytest.mark.security_regression
 @pytest.mark.no_postgres
-def test_sec12_cdn_auth_dictionary_write_only_and_secret_key_alignment():
+def test_cdn_auth_dictionary_write_only_and_secret_key_alignment():
     out = generate_terraform(_baseline_cfg(), "AKIA", "sec")
     cdn = json.loads(out["cdn_proxy.tf.json"])
     dicts = {d["name"]: d for d in cdn["resource"]["fastly_service_vcl"]["cdn_proxy"]["dictionary"]}
@@ -480,7 +480,7 @@ def test_sec12_cdn_auth_dictionary_write_only_and_secret_key_alignment():
 
 @pytest.mark.security_regression
 @pytest.mark.no_postgres
-def test_sec14_scoring_backend_in_terraform_enforces_tls_and_override_host():
+def test_scoring_backend_in_terraform_enforces_tls_and_override_host():
     cfg = {
         **_baseline_cfg(),
         "scoring": {
@@ -540,7 +540,7 @@ def test_sec14_scoring_backend_in_terraform_enforces_tls_and_override_host():
         ),
     ],
 )
-def test_sec15_generate_terraform_rejects_vcl_injection_and_secret_exfil(bad_cfg_patch, match_re):
+def test_generate_terraform_rejects_vcl_injection_and_secret_exfil(bad_cfg_patch, match_re):
     cfg = {**_baseline_cfg(), **bad_cfg_patch}
     with pytest.raises(ValueError, match=match_re):
         generate_terraform(cfg, "AKIA", "sec")
@@ -548,7 +548,7 @@ def test_sec15_generate_terraform_rejects_vcl_injection_and_secret_exfil(bad_cfg
 
 @pytest.mark.security_regression
 @pytest.mark.no_postgres
-def test_sec15_safe_filename_stem_and_readme_hcl_escaping(monkeypatch):
+def test_safe_filename_stem_and_readme_hcl_escaping(monkeypatch):
     from backend.provision.declarative.models import LoggingEndpoint
     from backend.utils import terraform_gen
 
@@ -588,7 +588,7 @@ def test_sec15_safe_filename_stem_and_readme_hcl_escaping(monkeypatch):
 
 
 @pytest.mark.security_regression
-def test_sec14_terraform_gen_resolves_scoring_domain_variants_and_pins_cdn_proxy_tls():
+def test_terraform_gen_resolves_scoring_domain_variants_and_pins_cdn_proxy_tls():
     # 1. Nested scoring.scoring_domain (written by enable_scoring)
     cfg_nested = {
         **_baseline_cfg(),
@@ -639,7 +639,7 @@ def test_sec14_terraform_gen_resolves_scoring_domain_variants_and_pins_cdn_proxy
 
 @pytest.mark.security_regression
 @pytest.mark.no_postgres
-def test_sec15_generate_terraform_rejects_exclude_url_regex_and_cdn_shield_breakouts():
+def test_generate_terraform_rejects_exclude_url_regex_and_cdn_shield_breakouts():
     breakout_regex = r'") { error 999; } if (req.url !~ "'
     for bad_patch in (
         {"scoring": {"enabled": True, "domain": "scorer.edgecompute.app", "exclude_url_regex": breakout_regex}},
@@ -656,7 +656,7 @@ def test_sec15_generate_terraform_rejects_exclude_url_regex_and_cdn_shield_break
 
 @pytest.mark.security_regression
 @pytest.mark.no_postgres
-def test_sec15_wave6_generate_terraform_null_coalescing_and_type_confusion(monkeypatch):
+def test_generate_terraform_null_coalescing_and_type_confusion(monkeypatch):
     from backend.provision.declarative.models import FeatureState
     from backend.utils import terraform_gen
 
@@ -710,8 +710,8 @@ def test_sec15_wave6_generate_terraform_null_coalescing_and_type_confusion(monke
 
 @pytest.mark.security_regression
 @pytest.mark.no_postgres
-def test_sec15_wave7_generate_terraform_empty_service_id_and_scoring_aliases():
-    """SEC-15 Wave 7: empty logging_service_id falls back cleanly and all scoring_* aliases are validated without short-circuiting."""
+def test_generate_terraform_empty_service_id_and_scoring_aliases():
+    """Empty logging_service_id falls back cleanly and all scoring_* aliases are validated without short-circuiting."""
     out_empty = generate_terraform({"logging_service_id": ""}, "AKIA", "sec")
     assert "YOUR_SERVICE_ID" in out_empty["instructions"]
 

@@ -40035,7 +40035,7 @@
           "meta"
         ],
         "summary": "Health Check",
-        "description": "Liveness/readiness probe.\n\nDefault (``?deep=0``) is a cheap liveness response \u2014 200 as soon as the\nHTTP server is answering. Pass ``?deep=1`` to also verify ClickHouse\nconnectivity (``get_clickhouse_client().health()``) and per-service ingest\nfreshness in PostgreSQL. A service is reported ``degraded`` when ANY of:\n  - the last terminal ``log_discovery`` cron run ended in ``error``;\n  - a ``log_discovery`` row is stuck in ``running`` past\n    ``_STUCK_SYNC_RUNNING_MINS`` (SRE-04);\n  - the latest terminal run of the critical ingest task ``ledger_sweep``\n    in the last 24h ended in ``error`` (SRE-05).\nA service is reported ``stale`` when its newest\n``ingested_files.ingested_at`` is older than ``stale_minutes`` (default 30),\nwidened to the service's historical p95 gap between non-empty ingests\n(SRE-22). The endpoint returns HTTP 503 when ClickHouse is unhealthy or ANY\nservice is ``degraded``; otherwise 200.\n\nCost: hits PostgreSQL metadata and ClickHouse health only \u2014 no FOS, no CDN,\nno Fastly API. Safe to wire into a load-balancer health check.\n\nSecurity (finding 003): the deep variant enumerates every configured\nservice_id and reports per-service discovery errors / staleness, which is\noperational metadata an analyst should not see. Force ``deep`` to\nFalse for remote (live-share) callers so analysts only ever get the\nshallow ok/degraded liveness signal.",
+        "description": "Liveness/readiness probe.\n\nDefault (``?deep=0``) is a cheap liveness response \u2014 200 as soon as the\nHTTP server is answering. Pass ``?deep=1`` to also verify ClickHouse\nconnectivity (``get_clickhouse_client().health()``) and per-service ingest\nfreshness in PostgreSQL. A service is reported ``degraded`` when ANY of:\n  - the last terminal ``log_discovery`` cron run ended in ``error``;\n  - a ``log_discovery`` row is stuck in ``running`` past\n    ``_STUCK_SYNC_RUNNING_MINS``;\n  - the latest terminal run of the critical ingest task ``ledger_sweep``\n    in the last 24h ended in ``error``.\nA service is reported ``stale`` when its newest\n``ingested_files.ingested_at`` is older than ``stale_minutes`` (default 30),\nwidened to the service's historical p95 gap between non-empty ingests.\nThe endpoint returns HTTP 503 when ClickHouse is unhealthy or ANY\nservice is ``degraded``; otherwise 200.\n\nCost: hits PostgreSQL metadata and ClickHouse health only \u2014 no FOS, no CDN,\nno Fastly API. Safe to wire into a load-balancer health check.\n\nSecurity: the deep variant enumerates every configured\nservice_id and reports per-service discovery errors / staleness, which is\noperational metadata an analyst should not see. Force ``deep`` to\nFalse for remote (live-share) callers so analysts only ever get the\nshallow ok/degraded liveness signal.",
         "operationId": "health_check_api_health_get",
         "parameters": [
           {
@@ -50283,7 +50283,7 @@
         },
         "type": "object",
         "title": "HealthConfigBackup",
-        "description": "Freshness of the off-VM service-config backup (SRE-11 / ADR-13 \u00a72.1).\n\nRead from a VM-local marker the backup writes on success. ``None`` fields\nmean no backup has ever been recorded \u2014 the honest answer when the only\nunrecoverable VM state has never been captured."
+        "description": "Freshness of the off-VM service-config backup (ADR-13 \u00a72.1).\n\nRead from a VM-local marker the backup writes on success. ``None`` fields\nmean no backup has ever been recorded \u2014 the honest answer when the only\nunrecoverable VM state has never been captured."
       },
       "HealthCronFailure": {
         "properties": {
@@ -50329,7 +50329,7 @@
           "status"
         ],
         "title": "HealthCronFailure",
-        "description": "One service+task whose most recent terminal cron run ended in error.\n\nPowers the SRE-03 ``recent_cron_failures`` glance surface: a non-``sync``\nper-service cron (commit / optimize / rollup_compact / \u2026)\nerroring every tick is otherwise visible only by opening that service's\nCron History. The aggregate keeps the standing System Health card honest."
+        "description": "One service+task whose most recent terminal cron run ended in error.\n\nPowers the ``recent_cron_failures`` glance surface: a non-``sync``\nper-service cron (commit / optimize / rollup_compact / \u2026)\nerroring every tick is otherwise visible only by opening that service's\nCron History. The aggregate keeps the standing System Health card honest."
       },
       "HealthDiskStats": {
         "properties": {
@@ -50388,7 +50388,7 @@
           "reachable"
         ],
         "title": "HealthFosProbe",
-        "description": "Per-service FOS reachability result (SRE-13), populated only when the\nsnapshot is requested with ``?probe_fos=1``."
+        "description": "Per-service FOS reachability result, populated only when the\nsnapshot is requested with ``?probe_fos=1``."
       },
       "HealthHighScale": {
         "properties": {
@@ -50621,7 +50621,7 @@
           "otel_exporter"
         ],
         "title": "HealthObservability",
-        "description": "Effective logging/telemetry mode (SRE-20).\n\nTells an incident responder what their ``jq``/``grep`` over ``docker logs``\nwill actually match: prod leaves ``STRUCTLOG_FORMAT`` unset \u2192 ConsoleRenderer\n(bracketed text, not JSON), and ``OTEL_EXPORTER=none`` means no span records\n\u2192 empty trace fields. The ADR documents the wiring; this is the runtime truth."
+        "description": "Effective logging/telemetry mode.\n\nTells an incident responder what their ``jq``/``grep`` over ``docker logs``\nwill actually match: prod leaves ``STRUCTLOG_FORMAT`` unset \u2192 ConsoleRenderer\n(bracketed text, not JSON), and ``OTEL_EXPORTER=none`` means no span records\n\u2192 empty trace fields. The ADR documents the wiring; this is the runtime truth."
       },
       "HealthResponse": {
         "properties": {
@@ -80510,7 +80510,7 @@
           "version"
         ],
         "title": "TosAckPayload",
-        "description": "Body for ``POST /api/share/acknowledge`` \u2014 the TOS version the analyst\nis acknowledging. Server compares against the latest stored version and\nrejects on mismatch (audit finding 021)."
+        "description": "Body for ``POST /api/share/acknowledge`` \u2014 the TOS version the analyst\nis acknowledging. Server compares against the latest stored version and\nrejects on mismatch."
       },
       "TosDocument": {
         "properties": {

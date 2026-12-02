@@ -1,5 +1,5 @@
-//! `api_telemetry` and `platform_errors` for Compute API requests, outbound Fastly API calls and
-//! browser query beacons (design spec 2026-10-30, §2.6, §3.6 and §3.7).
+//! `api_telemetry` and `platform_errors` for Compute API requests, outbound Fastly API calls, and
+//! browser query beacons.
 
 use super::{
     redact, write_log, LogBuffer, LogKind, OperationalLogSettings, WritableLogKind, REDACTED,

@@ -108,7 +108,7 @@ export interface UnitCosts {
   scorerKvAPerDay?: number;
 }
 
-/** Per-service compaction setting (`svc:<id>` `compaction`), server side in Task 23. */
+/** Per-service compaction setting (`svc:<id>` `compaction`). */
 export type CompactionSetting = components["schemas"]["CompactionSetting"];
 
 /** The calculator's compaction what-if. */
@@ -986,9 +986,9 @@ export interface EstimateMeasurements {
     /** Fraction of sessions the RUM tracker samples. */
     rum_sample_rate?: number;
     rum_retention_days?: number;
-    /** Absent until the server reports the Task 23 setting. */
+    /** Service compaction configuration when reported by the backend. */
     compaction?: CompactionSetting;
-    /** Config `ingest_relay`; absent before Task 25. */
+    /** Configured `ingest_relay` fan-out when set. */
     ingest_relay?: number;
   } | null;
   /** Fastly-reported traffic per complete UTC day on the logged service. */

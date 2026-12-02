@@ -1124,7 +1124,7 @@ fn rum_zstd_positional_array_and_sorted_parquet_round_trip() {
     assert!(col_meta("req_id").dictionary_page_offset().is_none());
 }
 
-/// Task 23: size-aware compaction of closed request hours.
+/// Size-aware compaction of closed request hours.
 mod request_compaction {
     use super::*;
     use arrow_array::BinaryArray;

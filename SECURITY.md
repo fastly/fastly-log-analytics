@@ -49,7 +49,7 @@ Regardless of which mode you pick, the share feature enforces:
 - **Instant revoke** — single-invite revoke or **Sever All Access** (immediate eviction of every analyst + tunnel teardown).
 - **Audit log** — every login, heartbeat, query, and admin action is appended to the share audit log for forensic review.
 
-For implementation details, see [docs/pages/admin/share.md](docs/pages/admin/share.md) and the **Live Dashboard Sharing Architecture** section of [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#4-live-dashboard-sharing-architecture).
+For implementation details, see [docs/pages/admin/share.md](docs/pages/admin/share.md) and the **Live Dashboard Sharing Architecture** section of [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#5-live-dashboard-sharing-architecture).
 
 ## Admin Access — Trust Model
 

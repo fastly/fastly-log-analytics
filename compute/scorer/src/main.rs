@@ -4,16 +4,16 @@
 //!   1. Read `X-Session-State` cookie from inbound request.
 //!   2. Look up the AES-GCM key(s) from the `scoring_keys` Edge Dictionary.
 //!   3. Decode + verify the cookie. On any failure, mark compliance accordingly.
-//!   4. Pull the previous route from the cookie's seq context (carried in
-//!      separate header by VCL; see vcl/snippet.fetch.vcl in Phase D).
+//!   4. Pull the previous route from the cookie's seq context (carried in a
+//!      separate header set by the VCL capture snippet).
 //!   5. Normalize the current request URL → Route.
 //!   6. Score (L1 + L2 + combined) against the embedded matrix.
 //!   7. Re-encode the updated state into a fresh cookie.
-//!   8. Return X-Edge-* headers + Set-Cookie. VCL strips X-Edge-* before
-//!      client delivery (research doc §1.3).
+//!   8. Return X-Edge-* headers + Set-Cookie; VCL strips X-Edge-* before
+//!      client delivery.
 //!
 //! Fail-open: any internal error path returns score=0 + reason=internal-error
-//! so a Compute-side bug never blocks real users (§6).
+//! so a Compute-side bug never blocks real users.
 
 mod cookie;
 mod matrix;
@@ -321,7 +321,7 @@ fn try_score_request<R: ScorerRuntime>(
     // fresh and the encryption nonce never repeats. The just-scored
     // current_route becomes the next request's prev_route. `now_secs` was
     // computed near the top of the function so the expiration check could
-    // run before scoring (see audit finding 009).
+    // run before scoring.
     let updated = update_state(
         state.as_ref(),
         &result,
@@ -352,8 +352,7 @@ fn try_score_request<R: ScorerRuntime>(
     // capture it into the log line. Used by the admin to label specific
     // sessions (good / bad / neutral) for ROC-AUC training. The VCL
     // deliver snippet strips this header from the client-facing response
-    // (same hardening as the other X-Edge-* fields, per research doc
-    // §1.3).
+    // alongside the other X-Edge-* headers.
     resp.set_header("X-Edge-Sid", hex::encode(updated.sid));
 
     // ENFORCEMENT signal: when the operator has committed an

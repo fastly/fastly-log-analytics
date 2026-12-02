@@ -1212,12 +1212,7 @@ def provision_terraform_export(body: ProvisionConfigRequest):
     )
 
 
-def _require_ngwaf_token(
-    service_id: str,
-    authorization: str | None,
-    *,
-    missing_message: str = "A Fastly API token is required.",
-) -> str:
+def _require_ngwaf_token(service_id: str, authorization: str | None) -> str:
     """Resolve and validate a caller-supplied Fastly token for NGWAF operations."""
     from backend.core.vcl_generator import validate_destructive_token
 
@@ -1237,11 +1232,7 @@ def provision_ngwaf_workspaces(
     from backend.utils.router_utils import format_debug_request
 
     service_id = require_service_id(service_id)
-    token = _require_ngwaf_token(
-        service_id,
-        authorization,
-        missing_message="A Fastly API token is required to list NGWAF workspaces.",
-    )
+    token = _require_ngwaf_token(service_id, authorization)
     _ngwaf_url = "https://api.fastly.com/ngwaf/v1/workspaces"
     _req_headers = {"Fastly-Key": token, "Accept": "application/json"}
 

@@ -1211,7 +1211,7 @@ fn main() {
                 }),
             ));
 
-            // 7. Scoring retrain/restore matrix version validation (BUG-CLOUD-RUST-04)
+            // 7. Scoring retrain/restore matrix version validation
             let (rt_ok_st, _) = runtime.admin_call(
                 "POST",
                 "/api/services/fixtureService/scoring/retrain",
@@ -1261,7 +1261,7 @@ fn main() {
                 json!({}),
             );
 
-            // 8. Non-admin service redaction + Admin scoring secret redaction (GAP-C09 & GAP-CLOUD-B08)
+            // 8. Non-admin service redaction + Admin scoring secret redaction
             let r_svc_analyst = shell.handle(&shell_req(
                 "GET",
                 "/api/services",
@@ -1292,7 +1292,7 @@ fn main() {
                 json!({}),
             );
 
-            // 9. Rust scoring backend TLS + desired_scoring_snippets (GAP-C11)
+            // 9. Rust scoring backend TLS + desired_scoring_snippets
             let scoring_backend = scoring::desired_scoring_backend("scorer.edgecompute.app");
             let scoring_snippets = scoring::desired_scoring_snippets(
                 "fixtureService",
@@ -1302,7 +1302,7 @@ fn main() {
             )
             .expect("desired_scoring_snippets");
 
-            // 10. BUG-CLOUD-DR-01: Poisoned FOS cloud_dr_state.json validation in POST /api/admin/provision/recover
+            // 10. Poisoned FOS cloud_dr_state.json validation in POST /api/admin/provision/recover
             let mut dr_recover_statuses = BTreeMap::new();
             for (dr_case, dr_payload) in [
                 (
@@ -1786,7 +1786,7 @@ fn main() {
             )
             .expect("v1 epoch=0 fallback");
 
-            // Queue HTTP 429 then 200 on PUT .../item/auth_epoch during passkey revoke (BUG-CLOUD-RUST-03 + GAP-C06)
+            // Queue HTTP 429 then 200 on PUT .../item/auth_epoch during passkey revoke
             *runtime.api_status_queue.borrow_mut() = VecDeque::from([429, 200]);
             let r_pk_rev = shell.handle(&shell_req(
                 "POST",
@@ -1898,7 +1898,7 @@ fn main() {
             ALLOC_CAP.with(|cap| cap.set(64 * 1024 * 1024));
             let _guard = AllocCapGuard;
 
-            // 1. Scorer FSM1 crafted header checks (BUG-CLOUD-RUST-01)
+            // 1. Scorer FSM1 crafted header checks
             let mut fsm1_u32_max = b"FSM1\x01".to_vec();
             fsm1_u32_max.extend_from_slice(&1u32.to_le_bytes()); // vocab_size
             fsm1_u32_max.extend_from_slice(&u32::MAX.to_le_bytes()); // n_routes
@@ -1942,7 +1942,7 @@ fn main() {
                 "valid_some": scorer_matrix::check_parse_fsm1(&fsm1_valid),
             });
 
-            // 2. Cloud summary_bundle crafted partial= decode check (BUG-CLOUD-RUST-02)
+            // 2. Cloud summary_bundle crafted partial= decode check
             let day_start: i64 = 1_799_971_200; // 2027-01-15T00:00:00Z (exact UTC day multiple of 86400)
             let mini = MiniBundleRuntime::new((day_start + 2 * 86_400) as u64);
             mini.kv.borrow_mut().insert(
@@ -2200,7 +2200,7 @@ fn main() {
             )
             .status;
 
-            // Query-bearing /api/file & /api/files RBAC/traversal/cursor via Shell::handle (GAP-CLOUD-B01)
+            // Query-bearing /api/file & /api/files RBAC/traversal/cursor via Shell::handle
             let auth_store = MemoryStore::default();
             let now = runtime.now();
             let mut st = AuthState {
@@ -2327,7 +2327,7 @@ fn main() {
                 ))
                 .status;
 
-            // Stored poisoned condition check on no-body POST /api/admin/services/fixtureService/reconcile (GAP-C04)
+            // Stored poisoned condition check on no-body POST /api/admin/services/fixtureService/reconcile
             let clean_rec = runtime.admin_get("svc:fixtureService").unwrap().unwrap();
             let mut poisoned_cc = clean_rec.value.clone();
             poisoned_cc["custom_condition"] = json!("req.url ~ \"a\"; set req.http.X = \"1\"");

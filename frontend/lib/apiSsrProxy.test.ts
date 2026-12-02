@@ -11,7 +11,7 @@ async function withUpstreamServer(handler: (req: IncomingMessage, res: ServerRes
   return { port, close: () => new Promise<void>((resolve) => server.close(() => resolve())) }
 }
 
-describe('SEC-02 apiSsrProxy trust-boundary header sanitization', () => {
+describe('apiSsrProxy trust-boundary header sanitization', () => {
   afterEach(() => {
     delete process.env.API_PROXY_URL
     delete process.env.ADMIN_GATEWAY_SECRET
@@ -161,7 +161,7 @@ describe('SEC-02 apiSsrProxy trust-boundary header sanitization', () => {
     }
   })
 
-  it('T5-FE-01: preserves mTLS admin-gateway auth when Caddy appends X-Forwarded-For, refuses co-occurring public markers, and forwards sanitized XFF in ssrUpstreamGet', async () => {
+  it('preserves mTLS admin-gateway auth when Caddy appends X-Forwarded-For, refuses co-occurring public markers, and forwards sanitized XFF in ssrUpstreamGet', async () => {
     const secret = 'g'.repeat(40)
     process.env.ADMIN_GATEWAY_SECRET = secret
     process.env.ADMIN_GATEWAY_REQUIRED = '1'
@@ -231,7 +231,7 @@ describe('SEC-02 apiSsrProxy trust-boundary header sanitization', () => {
           }),
       })
       seenHeaders = {}
-      const ssrRes = await ssrUpstreamGet({ path: '/api/bootstrap', logPrefix: 't5' })
+      const ssrRes = await ssrUpstreamGet({ path: '/api/bootstrap', logPrefix: 'ssr-test' })
       expect(ssrRes?.statusCode).toBe(200)
       expect(seenHeaders['x-forwarded-for']).toBe('203.0.113.50')
 
@@ -242,7 +242,7 @@ describe('SEC-02 apiSsrProxy trust-boundary header sanitization', () => {
         headers: () => new Headers({ host: 'localhost:3000' }),
       })
       seenHeaders = {}
-      const localRes = await ssrUpstreamGet({ path: '/api/bootstrap', logPrefix: 't5-local' })
+      const localRes = await ssrUpstreamGet({ path: '/api/bootstrap', logPrefix: 'ssr-local' })
       expect(localRes?.statusCode).toBe(200)
       expect(seenHeaders['x-forwarded-for']).toBeUndefined()
     } finally {
@@ -278,7 +278,7 @@ describe('SEC-02 apiSsrProxy trust-boundary header sanitization', () => {
     }
   })
 
-  it('SEC-22: strips internal service_id, fos_bucket, and .edgecompute.app headers from public proxied responses', async () => {
+  it('strips internal service_id, fos_bucket, and .edgecompute.app headers from public proxied responses', async () => {
     const server = await withUpstreamServer((_req, res) => {
       res.writeHead(200, {
         'Content-Type': 'application/json',

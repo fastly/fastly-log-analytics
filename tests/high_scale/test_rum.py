@@ -410,7 +410,7 @@ def test_rum_live_events_returns_resource_events_with_req_id() -> None:
 
 
 @pytest.mark.security_regression
-def test_sec_rum_request_log_masks_ips_for_analyst_and_preserves_for_admin() -> None:
+def test_rum_request_log_masks_ips_for_analyst_and_preserves_for_admin() -> None:
     class ReqClient:
         def execute(self, sql: str, params: dict | None = None) -> list[dict]:
             assert params is not None and params["req_id"] == "rid-sec-1"

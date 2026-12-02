@@ -17,7 +17,7 @@ A Compute service cannot call its own domain, so the fan-out goes to a peer serv
 - 1 budget call is charged per request up front.
 - All requests are polled until done or the deadline. A non-200 answer is `worker_http_<status>`; an unfinished request is `worker_deadline`. Bodies are read with the 2 MiB `bounded_json` cap.
 - Dispatch is refused when `worker_service_id` is unset. On the worker service itself only shard requests (`/_internal/ingest`, `/_internal/ingest-range`) may be dispatched, and they go to backend `flp_compute` (host config `compute_host`): a service can't call its own domain, so a relay reaches the main service, never itself.
-- The batch is generic: F4 can send `/_internal/stage` requests in it too.
+- The batch is generic: the stage worker can send `/_internal/stage` requests in it too.
 
 **Relay** (`POST /_internal/relay`, `worker.rs` `handle_worker_relay`), opt-in with config `ingest_relay` = shards per relay (2..=16; 0 or 1 is off)
 - Body `{deadline_ms, requests: [[path, ShardRequest]…]}`, at most 60,000 bytes (`RELAY_BODY_LIMIT`), 2..=16 requests (`MAX_RELAY_SHARDS`), each path a shard path and `deadline_ms` ≤ 32 s. Anything else is 400; a wrong worker key is 403.
@@ -42,7 +42,7 @@ A segment shard (`segment: {start, end?}`, exactly one key) is sent to `POST /_i
 6. PUT the intent manifest `processed/_inflight/<plan_id>/<shard>.json` = `{plan_id, shard, attempt, keys}`.
 7. For each window, write Parquet and PUT `processed/<table>/<hour_dir>window=<s>-<e>-<plan_id>s<shard>-n<rows>.parquet`. Before the manifest and each window PUT, the worker checks the stop time and refuses to start within 30 s of `lease_until` (`WORKER_LEASE_MARGIN_S`, error `worker_lease_expired`).
    - Every PUT is `Store::put_verified`: the ETag returned by FOS must equal the body's MD5, or the shard fails with `etag_mismatch`.
-   - A window file over 8 MiB (`compaction::PART_BYTES`) is uploaded as 8 MiB multipart parts when the remaining calls cover create + parts + complete and still leave every later window PUT, the summary PUT and one spare. Each part is ETag-checked, any failure aborts the upload, and `md5` is the whole body's MD5. Otherwise the window falls back to one PUT. A crash between create and complete leaves an open upload until FOS cleans it up on its platform-managed schedule (per the object-storage-writes research note in the former fastly-logs-parquet repository); the shard is retried under a new upload.
+   - A window file over 8 MiB (`compaction::PART_BYTES`) is uploaded as 8 MiB multipart parts when the remaining calls cover create + parts + complete and still leave every later window PUT, the summary PUT and one spare. Each part is ETag-checked, any failure aborts the upload, and `md5` is the whole body's MD5. Otherwise the window falls back to one PUT. A crash between create and complete leaves an open upload until FOS cleans it up on its platform-managed schedule; the shard is retried under a new upload.
 8. Answer `{status: "ok", result: {attempt, manifest, outputs: [{key, rows, bytes, md5}], objects: [...]}}`. The `objects` list gives per raw key: status, rows, lines, bad lines and a bad sample of at most 512 bytes. Every reply also carries `usage` (FOS usage rows), `calls` and `vcpu_ms`.
 
 ## Budgets

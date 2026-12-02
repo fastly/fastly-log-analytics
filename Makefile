@@ -160,7 +160,7 @@ format-check:
 typecheck:
 	uv run mypy backend/
 
-# R-9: enforce no cross-router imports + core ↛ routers. Same gate CI
+# Enforce no cross-router imports + core ↛ routers. Same gate CI
 # runs in .github/workflows/ci.yml. Pre-existing edges are baselined
 # in pyproject.toml [tool.importlinter]; new ones fail.
 import-contracts:
@@ -321,8 +321,8 @@ test-ci:
 	FALCO_REQUIRED=1 nice -n 15 uv run pytest -n auto -m "not terraform_cli and not flaky_quarantine" --cov=backend --cov-report=
 	FALCO_REQUIRED=1 TERRAFORM_VALIDATE=1 uv run pytest -n 0 -m terraform_cli --cov=backend --cov-append --cov-report=term --cov-fail-under=85
 
-# Frontend tests AS CI RUNS THEM: vitest with the four coverage floors
-# (GATE-03). Bare `npm test` applies none of these.
+# Frontend tests AS CI RUNS THEM: vitest with all four coverage floors.
+# Bare `npm test` applies none of these.
 test-frontend-ci:
 	cd frontend && npx vitest run --coverage --coverage.thresholds.lines=66 --coverage.thresholds.statements=65 --coverage.thresholds.functions=54 --coverage.thresholds.branches=52
 
@@ -356,10 +356,10 @@ release-confidence-tests:
 	uv run pytest \
 		tests/high_scale/test_ingest_controller.py::test_canonical_fixture_ingest_and_query_parity \
 		tests/high_scale/test_canonical_parity.py::test_canonical_fixture_six_paginated_objects_interrupted_publication_parity \
-		tests/high_scale/test_p1_perf_recovery_gates.py::test_pr_deterministic_query_work_and_backlog_chunk_bounds \
+		tests/high_scale/test_perf_recovery_gates.py::test_pr_deterministic_query_work_and_backlog_chunk_bounds \
 		tests/remote_access/test_middleware.py::test_admin_attachment_analyst_scope_and_revocation_lifecycle \
 		tests/routers/test_services_router.py::test_custom_field_lifecycle_validates_changes_rejects_unsupported_values_and_removes
-	cd frontend && STATIC_EXPORT=1 NEXT_PUBLIC_DEPLOYMENT_MODE=cloud npx vitest run lib/cloud-engine/dashboard/p1-bounded-scan.test.ts
+	cd frontend && STATIC_EXPORT=1 NEXT_PUBLIC_DEPLOYMENT_MODE=cloud npx vitest run lib/cloud-engine/dashboard/bounded-scan.test.ts
 	cd compute && PATH="$$HOME/.cargo/bin:$$PATH" cargo test --locked -p fastly-logs-parquet-shell --test ingest canonical_fixture_has_cross_stack_ingest_parity
 	cd compute && PATH="$$HOME/.cargo/bin:$$PATH" cargo test --locked -p fastly-logs-parquet-shell --test ingest canonical_fixture_six_paginated_objects_interrupted_publication_parity
 	cd compute && PATH="$$HOME/.cargo/bin:$$PATH" cargo test --locked -p fastly-logs-parquet-shell --test ingest storage_tree_replays_the_same_cursor_after_a_failed_list
@@ -401,41 +401,39 @@ ci:
 	$(MAKE) perf-ci
 	$(MAKE) e2e
 
-# ── v2.0 cleanup targets ──────────────────────────────────────────────────────
+# ── Quality & compliance gates ────────────────────────────────────────────────
 
 # Synthetic Parquet microbenchmark gate. Reads tests/perf/baseline.json + latest.json.
-# Phase 0 ships scaffolding (no-op if latest.json missing). Phase 1.6
-# hooks the emitter and turns the skip into a hard fail.
+# Skips if latest.json is absent unless emitted via `make perf-ci` / `emit_perf_latest.py`.
 perf:
 	bash scripts/perf_gate.sh
 
 # Security-regression count gate. Asserts the
-# @pytest.mark.security_regression count is monotonically >= floor
-# (Phase 0.8 baseline: 24, from the since-removed audit-findings/ verified fixes).
+# @pytest.mark.security_regression count stays monotonically >= floor.
 security-regression:
 	bash scripts/check_security_regression_count.sh
 
-# SRE-10 / ADR-08 §5: fail if a tracked deploy file activates the
+# ADR-08 §5: fail if a tracked deploy file activates the
 # OTEL_EXPORTER=console spam mode (the 2026-06-10 prod-stdout-flood incident).
 otel-guard:
 	bash scripts/check_no_console_otel.sh
 
-# B12: ban raw urllib HTTP in backend app modules (route Fastly calls through
+# Ban raw urllib HTTP in backend app modules (route Fastly calls through
 # the central client, other fetches through backend.utils.http).
 urllib-guard:
 	bash scripts/check_no_raw_urllib.sh
 
-# B5/B11: ban new raw strptime/fromisoformat/.replace(tzinfo=UTC) in
+# Ban new raw strptime/fromisoformat/.replace(tzinfo=UTC) in
 # backend/core + backend/repositories (use backend/utils/date_utils.py).
 dateparse-guard:
 	bash scripts/check_no_raw_dateparse.sh
 
-# B4/B11: ban new hand-rolled for/while + try/except + sleep retry loops in
+# Ban new hand-rolled for/while + try/except + sleep retry loops in
 # backend/ (use backend/core/retry.py:retry_call).
 retry-guard:
 	bash scripts/check_no_handrolled_retry.sh
 
-# B3/B6/B11: ban new inline COALESCE( null-default SQL in repositories and
+# Ban new inline COALESCE( null-default SQL in repositories and
 # analytical query builders (use backend/core/metric_expressions.py).
 coalesce-guard:
 	bash scripts/check_no_inline_metric_coalesce.sh
@@ -514,8 +512,8 @@ stray-file-gate:
 # e2e.yml), so verify is just an alias kept for muscle memory / older docs.
 verify: ci
 
-# CI gate ratchet helper. After a phase lifts coverage in a touched
-# module, bump the gate in .github/workflows/ci.yml's --cov-fail-under.
+# CI gate ratchet helper. After lifting coverage in a touched module,
+# bump the gate in .github/workflows/ci.yml's --cov-fail-under.
 # This target prints the current values + suggests the next floor
 # ("current actual − 2pp" per existing convention).
 ratchet:

@@ -64,9 +64,9 @@ def test_cmcd_timeseries_hoists_cte_and_short_circuits_sparse(monkeypatch: pytes
 
     client = _FakeRealCHClient(_handler)
     svc = HighScaleService(
-        service_id="svc-opt39-cmcd-sparse",
+        service_id="svc-cmcd-sparse",
         client=client,
-        cursor_secret=b"opt39-cmcd-secret-32-bytes-long!",
+        cursor_secret=b"test-cmcd-secret-32-bytes-long!!",
         request_watermark=lambda: end,
     )
     res = hs_cmcd.cmcd_aggregates(
@@ -100,7 +100,7 @@ def test_minute_top_query_embeds_total_count_eliminating_separate_totals_query()
             ]
 
     wm = ServingWatermark(
-        "svc-opt39-dash",
+        "svc-dash-inline",
         "request",
         1,
         datetime(2026, 10, 23, 0, 0, tzinfo=UTC),
@@ -112,7 +112,7 @@ def test_minute_top_query_embeds_total_count_eliminating_separate_totals_query()
     )
     res = query_clickhouse_aggregates_batch(
         _InlineTotalsClient(),  # type: ignore[arg-type]
-        service_id="svc-opt39-dash",
+        service_id="svc-dash-inline",
         domain="request",
         dimensions=["url", "country"],
         start=datetime(2026, 10, 24, 0, 0, tzinfo=UTC),
@@ -165,9 +165,9 @@ def test_network_bundle_shares_top_asns_between_quality_and_health(monkeypatch: 
 
     client = _FakeRealCHClient(_handler)
     svc = HighScaleService(
-        service_id="svc-opt39-net-bundle",
+        service_id="svc-net-bundle-shared",
         client=client,
-        cursor_secret=b"opt39-net-secret-32-bytes-long!!",
+        cursor_secret=b"test-net-secret-32-bytes-long!!!",
         request_watermark=lambda: end,
     )
     hs_network.network_bundle(

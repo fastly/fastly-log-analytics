@@ -1,4 +1,4 @@
-//! High-RPS ingest (Task 25): raw objects split into decompressed-byte segments converted by
+//! High-RPS ingest: raw objects split into decompressed-byte segments converted by
 //! separate workers, multipart window output and relayed fan-out past the coordinator's
 //! direct dispatch width.
 

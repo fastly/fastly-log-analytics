@@ -1071,7 +1071,7 @@ def test_mask_ip_v6():
 
 
 def test_mask_ip_unparseable_fails_closed():
-    """Finding 019: a value that doesn't cleanly parse as an IP must NOT be
+    """A value that doesn't cleanly parse as an IP must NOT be
     returned verbatim — that fails open and leaks PII the mask exists to
     hide. Garbage, malformed octets, an XFF list, and trailing whitespace
     all redact. Empty/None stay empty (nothing to leak)."""
@@ -1221,14 +1221,14 @@ def test_rate_limiter_locks_after_threshold():
 def test_rate_limiter_failures_persist_across_lockout():
     """Per-IP failure counters must NOT be clearable by a successful login —
     otherwise an attacker with valid credentials can interleave brute-force
-    guesses with valid logins to keep the counter below threshold indefinitely
-    (finding 016). The clear() method was removed."""
+    guesses with valid logins to keep the counter below threshold indefinitely.
+    The clear() method was removed."""
     rl = tunnel._LoginRateLimiter()
     for _ in range(tunnel.LOGIN_FAILURE_THRESHOLD):
         rl.record_failure("1.2.3.4")
     locked, _ = rl.is_locked("1.2.3.4")
     assert locked
-    assert not hasattr(rl, "clear"), "clear() method must not exist (finding 016)"
+    assert not hasattr(rl, "clear"), "clear() method must not exist"
 
 
 def test_rate_limiter_per_ip_isolation():
@@ -1307,7 +1307,7 @@ def test_create_session_cap_none_preserves_uncapped_behavior():
 
 @pytest.mark.security_regression
 def test_create_session_cap_is_atomic_under_concurrent_logins():
-    """Regression for finding 016: concurrent logins racing the capacity
+    """Concurrent logins racing the capacity
     check must not both observe count < cap and both insert. Before the
     fix, active_session_count() and create_session() were two separate
     lock acquisitions in the caller (share_auth.py / share_oauth.py); now
@@ -1819,7 +1819,7 @@ def test_validate_session_propagates_explicit_service_ids_null_revocation(monkey
     must immediately empty the session's service_ids on the next
     validate_session() call — i.e. no services accessible.
 
-    Regression for F014 (audit run 7ba15352): the prior
+    Regression guard: the prior
     ``if fresh_service_ids is not None: session.service_ids = ...``
     silently dropped the revocation, leaving the cached permissive list
     in place until natural session timeout.

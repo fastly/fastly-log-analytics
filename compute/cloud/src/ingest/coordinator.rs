@@ -810,8 +810,8 @@ fn step<R: Runtime>(ctx: &mut Ctx<'_, '_, R>) -> Result<(), String> {
 }
 
 /// Locks the custom fields a new plan is about to write: each one the schema includes is marked
-/// `committed` in `svc:<id>` before any plan names it, so its name and type can no longer change
-/// (master plan 8B-R). Returns false, having planned nothing, when the config changed since the
+/// `committed` in `svc:<id>` before any plan names it, so its name and type can no longer change.
+/// Returns false, having planned nothing, when the config changed since the
 /// tick loaded it, the write lost a race or fewer than `after` calls would remain; a later tick
 /// retries.
 fn commit_fields<R: Runtime>(ctx: &mut Ctx<'_, '_, R>, after: u32) -> Result<bool, String> {

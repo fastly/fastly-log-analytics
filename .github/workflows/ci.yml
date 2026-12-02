@@ -84,7 +84,7 @@ jobs:
       - name: Type check (mypy)
         run: uv run mypy backend/
 
-      - name: Architectural contracts (import-linter, R-9)
+      - name: Architectural contracts (import-linter)
         # Enforces:
         #   - Routers are independent (no router imports another router,
         #     transitively). Pre-existing cross-router edges are
@@ -260,7 +260,7 @@ jobs:
         # The 2pp buffer absorbs CI-vs-local jitter so it can't force-fail a build;
         # raise it as backend coverage clears the next floor. `make ratchet` prints actual.
         #
-        # `-n auto` parallelizes via pytest-xdist (TESTING_PLAN_3 item 21).
+        # `-n auto` parallelizes via pytest-xdist.
         # Verified safe: PostgreSQL per-worker test DBs (`fla_test_slot<N>`) + per-test
         # tmp_path give isolation; autouse `_reset_module_caches` resets
         # the module-level caches between tests; moto fixtures are per-test.
@@ -283,12 +283,12 @@ jobs:
         env:
           RUN_DISPOSABLE_POSTGRES_INTEGRATION: "1"
           RUN_HS_READERS_CLICKHOUSE_INTEGRATION: "1"
-          RUN_DISPOSABLE_P1_JOURNEY: "1"
+          RUN_DISPOSABLE_JOURNEY: "1"
         run: |
           uv run pytest -n 0 \
             tests/high_scale/test_postgres_control_integration.py \
             tests/high_scale/test_insights_rollup.py::test_real_clickhouse_receipt_predicates_fence_serving_and_legacy_hourly_rows
-          uv run pytest -n 0 "tests/high_scale/test_p1_disposable_journey.py::test_p1_disposable_real_store_journey[high_scale]"
+          uv run pytest -n 0 "tests/high_scale/test_disposable_journey.py::test_disposable_real_store_journey[high_scale]"
 
       - name: Worker-crash diagnostics (memory and kernel log)
         # pytest-xdist reports a killed worker only as "node down: Not properly terminated";
@@ -306,14 +306,14 @@ jobs:
           done || true
 
       - name: Observability guard (no OTEL_EXPORTER=console in deploy files)
-        # SRE-10 / ADR-08 §5: the console exporter floods prod stdout with
+        # ADR-08 §5: the console exporter floods prod stdout with
         # ~1 MB/min of JSON (the 2026-06-10 incident). The default is `none`
         # in code; this catches a hardcoded `console` slipping into a tracked
         # compose/Dockerfile/env. Also runnable locally via `make ci`.
         run: bash scripts/check_no_console_otel.sh
 
       - name: HTTP client guard (no raw urllib in backend app modules)
-        # B12: all Fastly API traffic must route through the central
+        # All Fastly API traffic must route through the central
         # backend.core.fastly.client.fastly() wrapper and other external
         # fetches through backend.utils.http.http_get_text(); a hand-rolled
         # urllib.request bypasses auth/retry/telemetry. Baseline ratchet with a
@@ -321,20 +321,20 @@ jobs:
         run: bash scripts/check_no_raw_urllib.sh
 
       - name: Date-parsing guard (no new raw strptime/fromisoformat in core + repositories)
-        # B5/B11: partition keys and naive->UTC normalisation go through
+        # Partition keys and naive->UTC normalisation go through
         # backend/utils/date_utils.py. Baseline ratchet (counts only go down).
         # Also runnable locally via `make dateparse-guard`.
         run: bash scripts/check_no_raw_dateparse.sh
 
       - name: Retry-loop guard (no new hand-rolled retry loops in backend)
-        # B4/B11: for/while + try/except + sleep loops re-derive attempt
+        # for/while + try/except + sleep loops re-derive attempt
         # counting and backoff; use backend/core/retry.py:retry_call.
         # Baseline ratchet (counts only go down). Also runnable locally via
         # `make retry-guard`.
         run: bash scripts/check_no_handrolled_retry.sh
 
       - name: Metric COALESCE guard (no new inline COALESCE in repositories + rollups)
-        # B3/B6/B11: null-default SQL fragments live in
+        # null-default SQL fragments live in
         # backend/core/metric_expressions.py. Baseline ratchet (counts only go
         # down). Also runnable locally via `make coalesce-guard`.
         run: bash scripts/check_no_inline_metric_coalesce.sh
@@ -358,11 +358,9 @@ jobs:
           fi
 
       - name: Security-regression count gate
-        # v2.0 cleanup Phase 0.8: asserts the
-        # @pytest.mark.security_regression count never drops below the
-        # baseline floor (24 — from the since-removed audit-findings/
-        # verified fixes). A refactor cannot silently delete coverage of a
-        # verified fix without surfacing the change.
+        # Asserts the @pytest.mark.security_regression count never drops below
+        # the baseline floor so a refactor cannot silently delete security
+        # regression coverage without surfacing the change.
         run: bash scripts/check_security_regression_count.sh
 
       - name: Emit perf samples (CI-scale synthetic load)
@@ -460,7 +458,7 @@ jobs:
 
       - name: Tests (vitest with coverage)
         # Coverage gate convention: ratchet each threshold to current actual − 2pp
-        # (the 2pp buffer absorbs CI-vs-local jitter). GATE-03 (2026-06-19): enforce
+        # (the 2pp buffer absorbs CI-vs-local jitter). Enforce
         # statements/functions/branches floors too, not just lines — else an uncovered
         # error-path branch (no new lines) can't drop the gate, and the branch floor is
         # what catches a happy-path-only test. `make ratchet` prints all four.
@@ -621,10 +619,10 @@ jobs:
       - name: Offline 4-tier E2E security suite
         run: uv run pytest -n 0 --timeout=300 tests/e2e_security
 
-      - name: Disposable Cloud P1 provisioning, ingest & access journey
+      - name: Disposable Cloud provisioning, ingest & access journey
         env:
-          RUN_DISPOSABLE_P1_JOURNEY: "1"
-        run: uv run pytest -n 0 --timeout=300 "tests/high_scale/test_p1_disposable_journey.py::test_p1_disposable_real_store_journey[cloud]"
+          RUN_DISPOSABLE_JOURNEY: "1"
+        run: uv run pytest -n 0 --timeout=300 "tests/high_scale/test_disposable_journey.py::test_disposable_real_store_journey[cloud]"
 
       - name: Cloud Python infra/tools tests & secret value scan
         run: make cloud-infra-test

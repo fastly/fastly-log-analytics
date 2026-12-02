@@ -2261,7 +2261,7 @@ def test_recover_latest_version_and_normalize_origin_edge_cases() -> None:
             provision._normalize_origin(bad_url)
 
 
-def test_sec22_default_compute_and_worker_domains_are_independent_csprng_opaque() -> None:
+def test_default_compute_and_worker_domains_are_independent_csprng_opaque() -> None:
     plan_a = provision.resource_plan("acme-prod")
     plan_b = provision.resource_plan("acme-prod")
 
@@ -2286,7 +2286,7 @@ def test_sec22_default_compute_and_worker_domains_are_independent_csprng_opaque(
     assert plan_a["domains"]["compute"] != plan_a["domains"]["worker"]
 
 
-def test_sec22_explicit_host_overrides_are_preserved() -> None:
+def test_explicit_host_overrides_are_preserved() -> None:
     plan = provision.resource_plan(
         "team-a",
         public_host="analytics.example.com",
@@ -2302,7 +2302,7 @@ def test_sec22_explicit_host_overrides_are_preserved() -> None:
     assert plan["generated_domains"] == {"front": False, "compute": False, "worker": False}
 
 
-def test_sec22_idempotent_reuse_of_persisted_and_legacy_inventory_domains(tmp_path: Path) -> None:
+def test_idempotent_reuse_of_persisted_and_legacy_inventory_domains(tmp_path: Path) -> None:
     inv_path = tmp_path / "team-a-resources.local.json"
     inv_path.write_text(
         json.dumps(
@@ -2326,7 +2326,7 @@ def test_sec22_idempotent_reuse_of_persisted_and_legacy_inventory_domains(tmp_pa
     assert plan["generated_domains"] == {"front": False, "compute": False, "worker": False}
 
 
-def test_sec22_bootstrap_retries_409_domain_collision_and_persists_winner(
+def test_bootstrap_retries_409_domain_collision_and_persists_winner(
     inventory_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2379,7 +2379,7 @@ def test_sec22_bootstrap_retries_409_domain_collision_and_persists_winner(
     assert config_puts["compute_host"] == winning_compute
 
 
-def test_sec22_recover_relink_reuses_surviving_legacy_fastly_and_config_domains(
+def test_recover_relink_reuses_surviving_legacy_fastly_and_config_domains(
     inventory_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

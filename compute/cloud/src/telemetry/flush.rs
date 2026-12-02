@@ -1,5 +1,4 @@
-//! `log_flush`: archives unflushed operational rows to `processed/ops/{kind}/` Parquet files
-//! (design spec 2026-10-30, §2.5 and §2.8).
+//! `log_flush`: archives unflushed operational rows to `processed/ops/{kind}/` Parquet files.
 //!
 //! One global cursor (`logs:cursor:{sid}`) tracks the scan watermark and a summary of pending
 //! buckets. A flush persists an immutable manifest (`logs:flush_txn:{sid}`) that carries the
@@ -34,7 +33,7 @@ pub const EXPIRY_MIN: u64 = 1440;
 /// 2-minute buckets. A quiet service lets about an hour (the default `flush_max_age_s`) build
 /// up before the flush is due, so only twice that means the flush is not keeping up.
 pub const OUTBOX_WARN_DEPTH: usize = 60;
-/// Newest `audit:<seq>` keys kept regardless of age (D10).
+/// Newest `audit:<seq>` keys kept regardless of age.
 pub const AUDIT_KEEP: usize = 50;
 pub const SVC_OUTBOX_KEEP: usize = 50;
 const FIXED_CALLS: u32 = 16;
@@ -1725,7 +1724,7 @@ fn trim_svc_outbox(runtime: &impl Runtime, sid: &str, manifest: &Manifest) -> Re
     runtime.admin_cas(&key, Some(&record.generation), &value)
 }
 
-/// D10: deletes `audit:<seq>` keys that are archived and older than the retention window,
+/// Deletes `audit:<seq>` keys that are archived and older than the retention window,
 /// always keeping the newest `AUDIT_KEEP`. Returns the number of keys deleted.
 #[cfg(test)]
 fn audit_key_gc(
@@ -1914,7 +1913,7 @@ pub fn flush_overdue(runtime: &impl Runtime, sid: &str, settings: &OperationalLo
 }
 
 /// One tick of the flush. Does nothing before FOS is provisioned (`target` is `None`).
-/// `manual` flushes every pending kind and ignores the minimum-interval floor (D11).
+/// `manual` flushes every pending kind and ignores the minimum-interval floor.
 pub fn log_flush(
     runtime: &impl Runtime,
     sid: &str,

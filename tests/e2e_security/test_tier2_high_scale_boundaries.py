@@ -1,4 +1,4 @@
-"""Tier 2 (Part A) — High-Scale Boundary, Spoofing & Bypass Rejection (28 tests across F1-F3)."""
+"""High-Scale boundary, spoofing & bypass rejection across trust and API layers."""
 
 from __future__ import annotations
 
@@ -35,12 +35,12 @@ pytestmark = pytest.mark.no_postgres
 
 
 # ============================================================================
-# Area F1 — Edge/Proxy Client-IP Spoofing, SSR Proxy & Gateway Hardening (9)
+# Edge/Proxy Client-IP Spoofing, SSR Proxy & Gateway Hardening (9)
 # ============================================================================
 
 
 def test_f1_rejects_fastly_client_ip_loopback_spoofing_via_caddy_marker() -> None:
-    """SEC-01: Loopback TCP peer carrying X-Proxied-By-Caddy + spoofed Fastly-Client-IP: 127.0.0.1 must NOT get Admin."""
+    """Loopback TCP peer carrying X-Proxied-By-Caddy + spoofed Fastly-Client-IP: 127.0.0.1 must NOT get Admin."""
     # Without active tunnel, untrusted remote Host is rejected 400 (never 200 Admin)
     resp_untrusted_host = make_client(
         "127.0.0.1",
@@ -65,7 +65,7 @@ def test_f1_rejects_fastly_client_ip_loopback_spoofing_via_caddy_marker() -> Non
 
 
 def test_f1_rejects_xff_loopback_spoofing_from_pod_and_public_gateway() -> None:
-    """SEC-01/SEC-02: Pod peer or public-gateway marker with X-Forwarded-For: 127.0.0.1 must NOT get Admin."""
+    """Pod peer or public-gateway marker with X-Forwarded-For: 127.0.0.1 must NOT get Admin."""
     provision_analyst_session(service_ids=["svc-a"])
     pod_client = make_client(
         "10.244.1.9",
@@ -88,7 +88,7 @@ def test_f1_rejects_xff_loopback_spoofing_from_pod_and_public_gateway() -> None:
 
 
 def test_f1_rejects_non_loopback_tcp_peer_with_spoofed_loopback_headers() -> None:
-    """SEC-01/SEC-02: External TCP peer spoofing loopback IP headers is unconditionally remote."""
+    """External TCP peer spoofing loopback IP headers is unconditionally remote."""
     provision_analyst_session(service_ids=["svc-a"])
     client = make_client(
         "93.184.216.34",
@@ -104,7 +104,7 @@ def test_f1_rejects_non_loopback_tcp_peer_with_spoofed_loopback_headers() -> Non
 
 
 def test_f1_ssr_api_proxy_does_not_forward_untrusted_client_xff() -> None:
-    """SEC-02: frontend/lib/apiSsrProxy.ts strips raw client x-forwarded-for and drops loopback literals."""
+    """frontend/lib/apiSsrProxy.ts strips raw client x-forwarded-for and drops loopback literals."""
     ssr_proxy = (REPO_ROOT / "frontend" / "lib" / "apiSsrProxy.ts").read_text(encoding="utf-8")
     assert "STRIPPED_FORWARDED_HEADERS" in ssr_proxy, "Missing STRIPPED_FORWARDED_HEADERS in apiSsrProxy.ts"
     assert '"x-forwarded-for"' in ssr_proxy, "x-forwarded-for must be handled explicitly in apiSsrProxy.ts"
@@ -165,7 +165,7 @@ def _extract_caddy_block(text: str, directive: str) -> str:
 
 
 def test_f1_caddyfile_enforces_fastly_ipv6_ranges_and_safe_rate_limit_key() -> None:
-    """SEC-01: Caddyfile must include Fastly IPv6 ranges (2a04:4e40::/32, 2a04:4e42::/32) and X-Forwarded-For rate_limit key."""
+    """Caddyfile must include Fastly IPv6 ranges (2a04:4e40::/32, 2a04:4e42::/32) and X-Forwarded-For rate_limit key."""
     caddy_texts = [
         _non_comment_lines(p.read_text(encoding="utf-8"))
         for p in [REPO_ROOT / "Caddyfile", *sorted((REPO_ROOT / "caddy").glob("*"))]
@@ -181,7 +181,7 @@ def test_f1_caddyfile_enforces_fastly_ipv6_ranges_and_safe_rate_limit_key() -> N
 
 
 def test_f1_helm_public_gateway_and_values_enforce_trusted_proxies_and_limits() -> None:
-    """SEC-02: Non-comment Helm public-gateway.yaml and values.yaml enforce trusted_proxies, header strips, 172.16.0.0/12, 25MB, and security headers."""
+    """Non-comment Helm public-gateway.yaml and values.yaml enforce trusted_proxies, header strips, 172.16.0.0/12, 25MB, and security headers."""
     pub_gw_nc = _non_comment_lines(
         (REPO_ROOT / "deploy" / "chart" / "fastly-log-analytics" / "templates" / "public-gateway.yaml").read_text(
             encoding="utf-8"
@@ -215,7 +215,7 @@ def test_f1_helm_public_gateway_and_values_enforce_trusted_proxies_and_limits() 
 
 
 def test_f1_api_fallback_csp_blocks_scripts_and_framing() -> None:
-    """SEC-10: /api/* responses carry strict fallback CSP (default-src 'none'; frame-ancestors 'none')."""
+    """/api/* responses carry strict fallback CSP (default-src 'none'; frame-ancestors 'none')."""
     resp = make_client("127.0.0.1").get("/api/bootstrap")
     assert resp.status_code == 200
     csp = resp.headers.get("content-security-policy", "")
@@ -227,7 +227,7 @@ def test_f1_active_service_cookie_regex_and_proxy_ts_cookie_hardening(
     isolated_e2e_security_state: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """SEC-10b: Execute real frontend/proxy.ts via offline Node harness + FastAPI x-service-id/X-Fastly-Service-Id validation."""
+    """Execute real frontend/proxy.ts via offline Node harness + FastAPI x-service-id/X-Fastly-Service-Id validation."""
     proxy_ts_path = REPO_ROOT / "frontend" / "proxy.ts"
     ts_mod_dir = REPO_ROOT / "frontend" / "node_modules" / "typescript"
     node_runner = r"""
@@ -463,7 +463,7 @@ console.log(JSON.stringify({
 
 
 def test_f1_admin_router_require_admin_and_cross_origin_web_vitals_rejected() -> None:
-    """SEC-10: admin/_router.py blocks analyst sessions (403) and unauthenticated cross-origin /api/web-vitals is rejected."""
+    """admin/_router.py blocks analyst sessions (403) and unauthenticated cross-origin /api/web-vitals is rejected."""
     bundle = provision_analyst_session(service_ids=["svc-a"], client_ip="203.0.113.19")
     analyst_client = make_client("203.0.113.19", cookies=bundle.cookies())
     r_admin = analyst_client.get("/api/admin/raw-tree", headers=bundle.headers())
@@ -494,12 +494,12 @@ def test_f1_admin_router_require_admin_and_cross_origin_web_vitals_rejected() ->
 
 
 # ============================================================================
-# Area F2 — Share Inactive Leak, Stop Sharing/Panic, Rate-Limit & SSE Clamp (9)
+# Share Inactive Leak, Stop Sharing/Panic, Rate-Limit & SSE Clamp (9)
 # ============================================================================
 
 
 def test_f2_rejects_x_remote_analyst_header_when_sharing_inactive() -> None:
-    """SEC-03: SSR X-Remote-Analyst: 1 when sharing is off/inactive MUST NOT fall through to loopback Admin."""
+    """SSR X-Remote-Analyst: 1 when sharing is off/inactive MUST NOT fall through to loopback Admin."""
     share_db.set_setting("sharing_enabled", "false")
     client = make_client(
         "127.0.0.1",
@@ -517,7 +517,7 @@ def test_f2_rejects_x_remote_analyst_header_when_sharing_inactive() -> None:
 
 
 def test_f2_stop_sharing_immediately_blocks_active_session_and_relogin() -> None:
-    """SEC-04: POST /api/admin/share/stop immediately blocks active analyst sessions AND passcode re-login."""
+    """POST /api/admin/share/stop immediately blocks active analyst sessions AND passcode re-login."""
     bundle = provision_analyst_session(service_ids=["svc-a"], client_ip="203.0.113.31")
     admin_client = make_client("127.0.0.1")
     r_stop = admin_client.post("/api/admin/share/stop", json={})
@@ -536,7 +536,7 @@ def test_f2_stop_sharing_immediately_blocks_active_session_and_relogin() -> None
 
 
 def test_f2_panic_lockdown_revokes_sessions_invites_and_blocks_claim() -> None:
-    """SEC-04: POST /api/admin/share/panic revokes sessions + invites and blocks claim tokens."""
+    """POST /api/admin/share/panic revokes sessions + invites and blocks claim tokens."""
     bundle = provision_analyst_session(service_ids=["svc-a"], client_ip="203.0.113.32")
     claim_tok = share_db.create_claim_token(bundle.invite_id)
 
@@ -558,7 +558,7 @@ def test_f2_panic_lockdown_revokes_sessions_invites_and_blocks_claim() -> None:
 
 
 def test_f2_rejects_external_host_localhost_spoofing_on_remote_requests() -> None:
-    """SEC-04: External caller sending Host: localhost must be rejected when no localhost public share endpoint exists."""
+    """External caller sending Host: localhost must be rejected when no localhost public share endpoint exists."""
     bundle = provision_analyst_session(
         service_ids=["svc-a"],
         public_host="share.example.test",
@@ -577,7 +577,7 @@ def test_f2_rejects_external_host_localhost_spoofing_on_remote_requests() -> Non
 def test_f2_enforces_per_ip_rate_limiting_on_share_claim_and_oauth(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """SEC-10c: /api/share/claim/* AND /api/share/oauth/* enforce per-IP 429 rate-limiting, and SESSION_TOKEN_SECRET is wired."""
+    """/api/share/claim/* AND /api/share/oauth/* enforce per-IP 429 rate-limiting, and SESSION_TOKEN_SECRET is wired."""
     bundle = provision_analyst_session(service_ids=["svc-a"], client_ip="203.0.113.34")
     client_claim = make_client("203.0.113.34")
     claim_statuses = [
@@ -666,7 +666,7 @@ def test_f2_enforces_per_ip_rate_limiting_on_share_claim_and_oauth(
 
 
 def test_f2_blocks_remote_caddy_and_analyst_access_to_metrics() -> None:
-    """SEC-05: Remote, Caddy-proxied, and Analyst callers must all receive 401/403 on GET /metrics."""
+    """Remote, Caddy-proxied, and Analyst callers must all receive 401/403 on GET /metrics."""
     r_ext = make_client("93.184.216.34").get("/metrics")
     assert r_ext.status_code in {401, 403}
 
@@ -682,7 +682,7 @@ def test_f2_blocks_remote_caddy_and_analyst_access_to_metrics() -> None:
 
 
 def test_f2_blocks_unauthenticated_and_analyst_debug_and_sql_query_endpoints() -> None:
-    """SEC-05: Debug SQLite/Postgres/telemetry and admin SQL query endpoints reject unauth & analyst callers."""
+    """Debug SQLite/Postgres/telemetry and admin SQL query endpoints reject unauth & analyst callers."""
     bundle = provision_analyst_session(service_ids=["svc-a"], client_ip="203.0.113.37")
     unauth = make_client("203.0.113.37", headers={"Host": "share.example.test"})
     analyst = make_client("203.0.113.37", cookies=bundle.cookies())
@@ -700,7 +700,7 @@ def test_f2_blocks_unauthenticated_and_analyst_debug_and_sql_query_endpoints() -
 
 
 def test_f2_historical_analyst_window_clamped_off_realtime_seed() -> None:
-    """SEC-06: Analyst with bounded historical query_end_time < now receives 403 on realtime-seed."""
+    """Analyst with bounded historical query_end_time < now receives 403 on realtime-seed."""
     past_start = (datetime.now(UTC) - timedelta(hours=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
     past_end = (datetime.now(UTC) - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
     bundle = provision_analyst_session(
@@ -719,7 +719,7 @@ def test_f2_historical_analyst_window_clamped_off_realtime_seed() -> None:
 def test_f2_historical_and_future_analyst_windows_clamped_off_live_sse_streams(
     ch_recorder: RecordingClickHouseClient,
 ) -> None:
-    """SEC-06: Historical (query_end_time < now) and future (query_start_time > now) analysts get 403 on live SSE."""
+    """Historical (query_end_time < now) and future (query_start_time > now) analysts get 403 on live SSE."""
     past_bundle = provision_analyst_session(
         service_ids=["svc-a"],
         query_start_time="2026-01-01T00:00:00Z",
@@ -752,12 +752,12 @@ def test_f2_historical_and_future_analyst_windows_clamped_off_live_sse_streams(
 
 
 # ============================================================================
-# Area F3 — Body Limits, CSV Formula, Download Traversal/SSRF & SQL Safety (10)
+# Body Limits, CSV Formula, Download Traversal/SSRF & SQL Safety (10)
 # ============================================================================
 
 
 def test_f3_rejects_oversized_body_with_413_without_silent_truncation() -> None:
-    """SEC-09: RemoteAccessMiddleware rejects >4MiB bodies with 413 instead of silently truncating."""
+    """RemoteAccessMiddleware rejects >4MiB bodies with 413 instead of silently truncating."""
     bundle = provision_analyst_session(service_ids=["svc-a"], client_ip="203.0.113.70")
     huge_payload = b'{"email":"a@b.co","pad":"' + (b"A" * (4 * 1024 * 1024 + 4096)) + b'"}'
     resp = make_client("203.0.113.70").post(
@@ -769,7 +769,7 @@ def test_f3_rejects_oversized_body_with_413_without_silent_truncation() -> None:
 
 
 def test_f3_rejects_malformed_and_negative_content_length_with_400() -> None:
-    """SEC-09: Malformed or negative Content-Length headers on remote requests return 400."""
+    """Malformed or negative Content-Length headers on remote requests return 400."""
     bundle = provision_analyst_session(service_ids=["svc-a"], client_ip="203.0.113.71")
     for bad_cl in ("-10", "not-a-number"):
         resp = make_client("203.0.113.71").post(
@@ -781,7 +781,7 @@ def test_f3_rejects_malformed_and_negative_content_length_with_400() -> None:
 
 
 def test_f3_downloads_reject_unauthenticated_and_analyst_callers() -> None:
-    """SEC-09: /api/download and /api/download-folder enforce require_admin."""
+    """/api/download and /api/download-folder enforce require_admin."""
     bundle = provision_analyst_session(service_ids=["svc-a"], client_ip="203.0.113.72")
     unauth = make_client("203.0.113.72", headers={"Host": "share.example.test"})
     analyst = make_client("203.0.113.72", cookies=bundle.cookies())
@@ -795,7 +795,7 @@ def test_f3_downloads_reject_unauthenticated_and_analyst_callers() -> None:
 
 
 def test_f3_download_folder_rejects_invalid_root_and_dotdot_traversal() -> None:
-    """SEC-09: /api/download-folder restricts root to allowlist and rejects '..' traversal in prefix/key with 400."""
+    """/api/download-folder restricts root to allowlist and rejects '..' traversal in prefix/key with 400."""
     admin_client = make_client("127.0.0.1")
     for bad_query in (
         "/api/download-folder?root=../../etc&prefix=passwd",
@@ -811,7 +811,7 @@ def test_f3_downloads_sanitize_crlf_and_quote_injection_in_content_disposition(
     isolated_e2e_security_state: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """SEC-09b: /api/download-folder and /api/download reject CRLF with 400 and sanitize quotes/semicolons on 200 OK."""
+    """/api/download-folder and /api/download reject CRLF with 400 and sanitize quotes/semicolons on 200 OK."""
     admin_client = make_client("127.0.0.1", headers={"X-Fastly-Service-Id": "svc-a"})
 
     # Phase A: CRLF injection in prefix and key is unconditionally rejected 400 without header splitting
@@ -966,7 +966,7 @@ def test_f3_downloads_reject_unsafe_ssrf_and_redirecting_cdn_urls(
     isolated_e2e_security_state: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """SEC-09c: /api/download blocks metadata cdn_url SSRF with 400 and SafeRedirectHandler blocks 302 redirects on Fastly CDN URLs."""
+    """/api/download blocks metadata cdn_url SSRF with 400 and SafeRedirectHandler blocks 302 redirects on Fastly CDN URLs."""
 
     # Phase A: Private/metadata cdn_url is rejected 400 BEFORE any network attempt
     def _set_metadata_cdn_url(c: dict[str, Any]) -> None:
@@ -1079,7 +1079,7 @@ def test_f3_downloads_reject_unsafe_ssrf_and_redirecting_cdn_urls(
 def test_f3_wellknown_bots_parameterizes_matching_uas_instead_of_sql_repr(
     ch_recorder: RecordingClickHouseClient,
 ) -> None:
-    """SEC-07: _wellknown_bots binds matching UAs via ClickHouse query params instead of repr(u) SQL interpolation."""
+    """_wellknown_bots binds matching UAs via ClickHouse query params instead of repr(u) SQL interpolation."""
     injected_bot_ua = "Mozilla/5.0 (compatible; Googlebot/2.1) ' OR 1=1 --"
     ch_recorder._http = SimpleNamespace(_transport=object())  # type: ignore[attr-defined]
 
@@ -1116,7 +1116,7 @@ def test_f3_wellknown_bots_parameterizes_matching_uas_instead_of_sql_repr(
 def test_f3_sql_console_rewriter_preserves_string_literals_and_blocks_ddl(
     ch_recorder: RecordingClickHouseClient,
 ) -> None:
-    """SEC-07: SQL Console query rewriter must not mutate inside '...' literals while blocking multi-statement/DDL/system escapes."""
+    """SQL Console query rewriter must not mutate inside '...' literals while blocking multi-statement/DDL/system escapes."""
     ch_recorder.set_handler(lambda sql, params, settings: [{"lit": "ok"}])
     client = make_client("127.0.0.1", headers={"X-Fastly-Service-Id": "svc-a"})
 
@@ -1144,7 +1144,7 @@ def test_f3_sql_console_rewriter_preserves_string_literals_and_blocks_ddl(
 def test_f3_cross_service_isolation_blocks_svc_a_analyst_from_svc_b_routes(
     ch_recorder: RecordingClickHouseClient,
 ) -> None:
-    """SEC-07/SEC-08: Analyst scoped to svc-a is denied (403) across every svc-b query, CSV, view, and scoring route."""
+    """Analyst scoped to svc-a is denied (403) across every svc-b query, CSV, view, and scoring route."""
     bundle = provision_analyst_session(
         service_ids=["svc-a"],
         mask_ips=True,

@@ -1535,23 +1535,23 @@ mod tests {
             let open_occurrences = all_keys.iter().filter(|k| *k == &open_key).count();
             assert_eq!(
                 open_occurrences, 1,
-                "RT-E1a (with_fast_skip={with_fast_skip}): open_bundle emitted {open_occurrences} times (expected 1)"
+                "(with_fast_skip={with_fast_skip}): open_bundle emitted {open_occurrences} times (expected 1)"
             );
             assert_eq!(
                 all_keys.len(),
                 FILES_PAGE,
-                "RT-E1a (with_fast_skip={with_fast_skip}): expected exactly {FILES_PAGE} files, got {}",
+                "(with_fast_skip={with_fast_skip}): expected exactly {FILES_PAGE} files, got {}",
                 all_keys.len()
             );
             if !with_fast_skip {
                 assert_eq!(
                     pages, 2,
-                    "RT-E1a (no fast-skip): expected 2 pages to exercise checkpoint resume"
+                    "(no fast-skip): expected 2 pages to exercise checkpoint resume"
                 );
             } else {
                 assert_eq!(
                     pages, 1,
-                    "RT-E1a (fast-skip): covered last hour should complete on page 1 without redundant cursor"
+                    "(fast-skip): covered last hour should complete on page 1 without redundant cursor"
                 );
             }
         }
@@ -1778,7 +1778,7 @@ mod tests {
             let hb_occurrences = all_keys.iter().filter(|k| *k == &hour_bundle).count();
             assert_eq!(
                 hb_occurrences, 1,
-                "RT-E1a (hour_bundle): emitted {hb_occurrences} times (expected 1)"
+                "(hour_bundle): emitted {hb_occurrences} times (expected 1)"
             );
             assert_eq!(pages, 2);
             assert_eq!(all_keys.len(), FILES_PAGE + 1);
@@ -1787,7 +1787,7 @@ mod tests {
     }
 
     #[test]
-    fn iter35_m2_two_node_equal_gen_block_cycle_terminates_with_error() {
+    fn two_node_equal_gen_block_cycle_terminates_with_error() {
         use std::cell::Cell;
 
         struct BoundedRt {
@@ -1969,7 +1969,7 @@ mod tests {
     }
 
     #[test]
-    fn iter36_f10_discovery_near_i64_max_hour_and_day_do_not_overflow() {
+    fn discovery_near_i64_max_hour_and_day_do_not_overflow() {
         let svc = test_service();
         let near_max_hour = i64::MAX - 100;
         let near_max_day = i64::MAX - 10_000;
@@ -2057,11 +2057,11 @@ mod tests {
     }
 
     #[test]
-    fn iter39_f1_discovery_walk_and_forked_page_validate_day_version_and_service_id() {
+    fn discovery_walk_and_forked_page_validate_day_version_and_service_id() {
         let svc = test_service();
         let hour = BASE;
         let day = day_start(hour);
-        let day_key = "processed/_catalog/day-iter39-disc.json".to_owned();
+        let day_key = "processed/_catalog/day-schema-disc.json".to_owned();
         let head = Head {
             version: VERSION,
             generation: 5,
@@ -2131,7 +2131,7 @@ mod tests {
             assert_eq!(
                 walk_res.err().as_deref(),
                 expected_err,
-                "iter39 ({label}): discovery::walk Day validation mismatch"
+                "({label}): discovery::walk Day validation mismatch"
             );
 
             // 2. forked_page (> FORK_MIN_SECONDS and <= FORK_DAY_INDEXES so it reads Day indexes)
@@ -2146,13 +2146,13 @@ mod tests {
             assert_eq!(
                 fork_res.err().as_deref(),
                 expected_err,
-                "iter39 ({label}): discovery::forked_page Day validation mismatch"
+                "({label}): discovery::forked_page Day validation mismatch"
             );
         }
     }
 
     #[test]
-    fn opt33_forked_page_retries_transient_put_503_and_trims_shard_state() {
+    fn forked_page_retries_transient_put_503_and_trims_shard_state() {
         use std::cell::Cell;
 
         struct TransientPutRt {
@@ -2240,7 +2240,7 @@ mod tests {
         let svc = test_service();
         let day = day_start(BASE);
         let stale_day = day - 5 * 86_400;
-        let day_key = "processed/_catalog/day-opt33.json".to_owned();
+        let day_key = "processed/_catalog/day-test.json".to_owned();
         let mut hours = BTreeMap::new();
         let mut summary_counts = BTreeMap::new();
         let mut hour_bundles = BTreeMap::new();

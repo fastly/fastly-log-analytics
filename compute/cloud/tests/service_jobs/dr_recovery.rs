@@ -564,7 +564,7 @@ fn re_recovery_after_teardown_respects_budget_with_existing_kv_and_many_catalog_
     });
 
     // Realistic Compute budget (CALLS=5 -> 27 calls, well under 32-call cap) with mandatory
-    // 3-call BUG-CLOUD-DR-31A pre-upsert collision inspection enabled.
+    // 3-call pre-upsert collision inspection enabled.
     ELAPSED_MS.with(|e| e.set(0));
     CALLS.with(|c| c.set(5));
     SECRETS.with(|s| {
@@ -1049,7 +1049,7 @@ fn recover_retry_after_fresh_kv_partial_failure_respects_budget() {
     });
 
     // Realistic Compute budget (CALLS=3 -> 29 calls, under 30 call_cap and 32-call Compute cap)
-    // with mandatory 4-call [V-2C] active-version inspection (incl. /condition) + [STRICT-2B] catalog verification.
+    // with mandatory 4-call active-version inspection (incl. /condition) + reset-fence catalog verification.
     ELAPSED_MS.with(|e| e.set(0));
     CALLS.with(|c| c.set(3));
     SECRETS.with(|s| {
@@ -2049,7 +2049,7 @@ fn recover_overwrites_poisoned_owned_endpoint_names_and_scoring_protects_foreign
 
 #[test]
 fn recover_and_scoring_close_foreign_store_siem_attached_rum_and_view_id_confused_deputies() {
-    // 1. BUG-CLOUD-DR-04 (EXPLOIT-1A): dr::recover rejects unowned/foreign scorer service & stores,
+    // 1. dr::recover rejects unowned/foreign scorer service & stores,
     //    and runtime scoring endpoints (enforce-threshold, l2-enforce, rotate-key, retrain, restore)
     //    reject foreign Fastly ConfigStore & KVStore IDs even if KV svc:<sid> were tampered directly.
     let p1 = Platform::new();
@@ -2384,8 +2384,7 @@ fn recover_and_scoring_close_foreign_store_siem_attached_rum_and_view_id_confuse
         .kv_store_value(&foreign_kv_id, "matrix")
         .is_none());
 
-    // 2. BUG-CLOUD-DR-04 (EXPLOIT-1B + cleanup_scoring_state_step valid_matrix_version):
-    //    404 scorer service in teardown must NOT delete orphaned foreign scorer stores, and invalid matrix versions are skipped.
+    // 2. 404 scorer service in teardown must NOT delete orphaned foreign scorer stores, and invalid matrix versions are skipped.
     let orphan_sid = "otherScorerSid22Chars0";
     let (_, orph_k) = p1
         .adapter
@@ -2485,7 +2484,7 @@ fn recover_and_scoring_close_foreign_store_siem_attached_rum_and_view_id_confuse
         "cleanup_scoring_state_step must reject traversal matrix versions in index.json!"
     );
 
-    // 3. BUG-CLOUD-DR-05 + Reviewer Finding 1: Pre-existing customer SIEM protection & Capture::Attached RUM normalization
+    // 3. Pre-existing customer SIEM protection & Capture::Attached RUM normalization
     let p_siem = Platform::new();
     p_siem.adapter.seed_resource(
         "fixtureService",
@@ -2564,7 +2563,7 @@ fn recover_and_scoring_close_foreign_store_siem_attached_rum_and_view_id_confuse
         );
     }
 
-    // EXPLOIT-2B & EXPLOIT-2A-PATCH: Capture::Attached recovery with rum.enabled=false normalizes rum.endpoint_name,
+    // attached-rum-normalization: Capture::Attached recovery with rum.enabled=false normalizes rum.endpoint_name,
     // allows PATCH {"rum_enabled": true}, and rejects PATCH {"rum_endpoint_name": "Customer Production SIEM"}.
     let p_att = Platform::new();
     for (resource, body) in [
@@ -2651,7 +2650,7 @@ fn recover_and_scoring_close_foreign_store_siem_attached_rum_and_view_id_confuse
         "FLP Cloud RUM"
     );
 
-    // 4. BUG-CLOUD-VIEWS-DR-06: views::handle (POST /api/views) and dr::recover reject '.', '..', '/', '?', '#', '\\', and control chars
+    // 4. views::handle (POST /api/views) and dr::recover reject '.', '..', '/', '?', '#', '\\', and control chars
     for bad_view_id in [
         "release/v3",
         "bad?q=1",
@@ -2731,9 +2730,9 @@ fn recover_and_scoring_close_foreign_store_siem_attached_rum_and_view_id_confuse
 }
 
 #[test]
-fn bug_cloud_dr_07_fail_closed_endpoint_verification_protects_shared_bucket_absent_non2xx_and_deactivated_siem(
-) {
-    // PROBE_2A: Shared FOS bucket (via fos_prefix = "flp/") where customer has an unconditional
+fn dr_fail_closed_endpoint_verification_protects_shared_bucket_absent_non2xx_and_deactivated_siem()
+{
+    // Shared FOS bucket (via fos_prefix = "flp/") where customer has an unconditional
     // FOS SIEM endpoint ("Customer Audit FOS", response_condition: "") in the same bucket.
     let p_2a = Platform::new();
     p_2a.adapter.seed_resource(
@@ -2785,15 +2784,15 @@ fn bug_cloud_dr_07_fail_closed_endpoint_verification_protects_shared_bucket_abse
     assert_eq!(
         r_2a.status,
         409,
-        "PROBE_2A: unconditional customer FOS SIEM in shared bucket must collide (409), not be claimed: {}",
+        "unconditional customer FOS SIEM in shared bucket must collide (409), not be claimed: {}",
         String::from_utf8_lossy(&r_2a.body)
     );
     assert!(
         !p_2a.adapter.records().contains_key("svc:fixtureService"),
-        "PROBE_2A: svc record must not be created when shared-bucket SIEM collides"
+        "svc record must not be created when shared-bucket SIEM collides"
     );
 
-    // PROBE_2A (teardown survival when Customer Audit FOS is smuggled via owned_endpoint_names):
+    // (teardown survival when Customer Audit FOS is smuggled via owned_endpoint_names):
     let p_2a_td = Platform::new();
     p_2a_td.adapter.seed_resource(
         "fixtureService",
@@ -2882,7 +2881,7 @@ fn bug_cloud_dr_07_fail_closed_endpoint_verification_protects_shared_bucket_abse
         .collect();
     assert_eq!(remaining_2a, vec!["Customer Audit FOS"]);
 
-    // PROBE_2B: Non-2xx logging/fos must fail closed (RT-D2-PERSISTENT: 502 with 0 KV writes)
+    // Non-2xx logging/fos must fail closed (502 with 0 KV writes)
     // and deactivated service (409 active_version_required) leaves owned_endpoint_names == [] so customer SIEM survives teardown!
     #[allow(clippy::single_element_loop)]
     for fault_path in ["/service/fixtureService/version/1/logging/fos"] {
@@ -2934,11 +2933,11 @@ fn bug_cloud_dr_07_fail_closed_endpoint_verification_protects_shared_bucket_abse
         );
         assert_eq!(
             r_2b.status, 502,
-            "PROBE_2B ({fault_path}): non-2xx endpoint listing must fail closed 502"
+            "({fault_path}): non-2xx endpoint listing must fail closed 502"
         );
         assert!(
             p_2b.adapter.records().is_empty(),
-            "PROBE_2B ({fault_path}): non-2xx endpoint listing must do 0 KV writes"
+            "({fault_path}): non-2xx endpoint listing must do 0 KV writes"
         );
         // Also verify deactivated service (409 active_version_required) recovers with empty
         // owned_endpoint_names so Customer FOS SIEM survives teardown after reactivation:
@@ -2966,7 +2965,7 @@ fn bug_cloud_dr_07_fail_closed_endpoint_verification_protects_shared_bucket_abse
         assert_eq!(
             p_2b.adapter.records()["svc:fixtureService"].value["owned_endpoint_names"],
             json!([]),
-            "PROBE_2B ({fault_path}): deactivated service recovery must leave owned_endpoint_names empty"
+            "({fault_path}): deactivated service recovery must leave owned_endpoint_names empty"
         );
         p_2b.adapter
             .api(fastly_log_analytics::admin::ApiRequest {
@@ -2999,11 +2998,11 @@ fn bug_cloud_dr_07_fail_closed_endpoint_verification_protects_shared_bucket_abse
         assert_eq!(
             fos_rem,
             vec!["Customer FOS SIEM"],
-            "PROBE_2B ({fault_path}): Customer FOS SIEM must survive teardown"
+            "({fault_path}): Customer FOS SIEM must survive teardown"
         );
     }
 
-    // PROBE_2C: Absent endpoint at DR time must NOT be pre-claimed in owned_endpoint_names,
+    // Absent endpoint at DR time must NOT be pre-claimed in owned_endpoint_names,
     // so if customer adds a FOS SIEM with that name before reconcile, reconcile fails 409 instead of overwriting!
     let p_2c = Platform::new();
     p_2c.adapter.seed_resource(
@@ -3046,7 +3045,7 @@ fn bug_cloud_dr_07_fail_closed_endpoint_verification_protects_shared_bucket_abse
     assert_eq!(
         p_2c.adapter.records()["svc:fixtureService"].value["owned_endpoint_names"],
         json!([]),
-        "PROBE_2C: absent endpoint must not be pre-claimed at DR time"
+        "absent endpoint must not be pre-claimed at DR time"
     );
     p_2c.adapter.seed_resource(
         "fixtureService",
@@ -3074,14 +3073,14 @@ fn bug_cloud_dr_07_fail_closed_endpoint_verification_protects_shared_bucket_abse
     }
     assert_eq!(
         job_2c["status"], "failed",
-        "PROBE_2C: reconcile must fail closed on newly added customer FOS SIEM"
+        "reconcile must fail closed on newly added customer FOS SIEM"
     );
     assert_eq!(job_2c["error"], "resource_name_collision");
     let fos_2c = p_2c.adapter.resources("fixtureService", "logging/fos");
     assert_eq!(fos_2c.len(), 1);
     assert_eq!(fos_2c[0]["bucket_name"], "customer-fos-siem-bucket");
 
-    // PROBE_2D: Active version HTTP error (404) fails closed 502 (0 KV writes), while genuinely
+    // Active version HTTP error (404) fails closed 502 (0 KV writes), while genuinely
     // deactivated service (409 active_version_required) leaves owned_endpoint_names empty!
     let p_2d = Platform::new();
     p_2d.adapter.seed_resource(
@@ -3157,12 +3156,12 @@ fn bug_cloud_dr_07_fail_closed_endpoint_verification_protects_shared_bucket_abse
     assert_eq!(
         p_2d.adapter.records()["svc:fixtureService"].value["owned_endpoint_names"],
         json!([]),
-        "PROBE_2D: deactivated service must fail closed with empty owned_endpoint_names"
+        "deactivated service must fail closed with empty owned_endpoint_names"
     );
 }
 
 #[test]
-fn bug_cloud_dr_08_cold_start_scoring_fits_24_call_budget_and_heals_partial_svc_commit() {
+fn dr_cold_start_scoring_fits_24_call_budget_and_heals_partial_svc_commit() {
     // 1. Cold-start DR with scoring + pre-existing permanent FOS key ("flp-fixtureApp-fixtureService")
     // + views + catalog_head + rum_stats fits cleanly in single 24-call budget with front_synced == true!
     let p = Platform::new();
@@ -3321,7 +3320,7 @@ fn bug_cloud_dr_08_cold_start_scoring_fits_24_call_budget_and_heals_partial_svc_
     );
 
     // Realistic Compute budget (CALLS=3 -> 29 calls, under 30 call_cap and 32-call cap) with mandatory
-    // 3-call [V-2C] active-version inspection, [STRICT-2B] catalog verification, [M4a] legacy manifest
+    // 3-call active-version inspection, reset-fence catalog verification, legacy manifest
     // JSON ownership GET, and zero-partial-write upserts.
     ELAPSED_MS.with(|e| e.set(0));
     CALLS.with(|c| c.set(3));
@@ -3351,7 +3350,7 @@ fn bug_cloud_dr_08_cold_start_scoring_fits_24_call_budget_and_heals_partial_svc_
     assert_eq!(
         r_full.status,
         200,
-        "BUG-CLOUD-DR-08: cold-start DR with scoring + FOS key + views + head + rum_stats must succeed in 1 request: {}",
+        "cold-start DR with scoring + FOS key + views + head + rum_stats must succeed in 1 request: {}",
         String::from_utf8_lossy(&r_full.body)
     );
     let full_body: Value = serde_json::from_slice(&r_full.body).unwrap();
@@ -3361,7 +3360,7 @@ fn bug_cloud_dr_08_cold_start_scoring_fits_24_call_budget_and_heals_partial_svc_
     assert_eq!(
         p.adapter.records()["svc:fixtureService"].value["owned_endpoint_names"],
         json!(["Fastly Object Storage Logs"]),
-        "BUG-CLOUD-DR-11: single-shot cold-start DR with scoring + 1 FOS key + views + head + rum_stats must verify owned_endpoint_names (16 + 3 + 5 = 24 <= 24)"
+        "single-shot cold-start DR with scoring + 1 FOS key + views + head + rum_stats must verify owned_endpoint_names (16 + 3 + 5 = 24 <= 24)"
     );
     assert_eq!(full_body["front_synced"], true);
 
@@ -3432,7 +3431,7 @@ fn bug_cloud_dr_08_cold_start_scoring_fits_24_call_budget_and_heals_partial_svc_
     assert_eq!(
         r_heal.status,
         200,
-        "BUG-CLOUD-DR-08: partial svc:fixtureService with uncommitted admin:install must heal on retry: {}",
+        "partial svc:fixtureService with uncommitted admin:install must heal on retry: {}",
         String::from_utf8_lossy(&r_heal.body)
     );
     assert_eq!(
@@ -3471,17 +3470,17 @@ fn bug_cloud_dr_08_cold_start_scoring_fits_24_call_budget_and_heals_partial_svc_
     assert_eq!(r_atomic.status, 503);
     assert!(
         !p_atomic.adapter.records().contains_key("svc:fixtureService"),
-        "BUG-CLOUD-DR-08: svc:fixtureService must NOT be written when < 2 calls remain for atomic svc+install commit"
+        "svc:fixtureService must NOT be written when < 2 calls remain for atomic svc+install commit"
     );
 }
 
 #[test]
-fn bug_cloud_views_dr_09_views_save_rejects_dup_keys_and_control_chars_preserving_dr_roundtrip() {
+fn views_save_rejects_dup_keys_and_control_chars_preserving_dr_roundtrip() {
     let p = Platform::new();
     let provisioned = p.provision();
     p.drain(provisioned["job"].clone());
 
-    for (label, payload) in [
+    for (_label, payload) in [
         (
             "dup_keys_filters_json",
             json!({
@@ -3538,7 +3537,7 @@ fn bug_cloud_views_dr_09_views_save_rejects_dup_keys_and_control_chars_preservin
         );
         assert!(
             matches!(res, Err(fastly_log_analytics::auth::Error::InvalidInput)),
-            "BUG-CLOUD-VIEWS-DR-09 ({label}): POST /api/views must reject DR-incompatible view input"
+            "POST /api/views must reject DR-incompatible view input"
         );
     }
 
@@ -3639,8 +3638,8 @@ fn seed_coexisting_gce_and_attached_cloud(p: &Platform) {
 }
 
 #[test]
-fn bug_cloud_dr_10_coexistence_and_shared_bucket_path_scope_protects_primary_install() {
-    // PROBE_1F1: Poisoned cloud_dr_state.json downgrading Attached -> Managed must be rejected 409 at DR time,
+fn dr_coexistence_and_shared_bucket_path_scope_protects_primary_install() {
+    // Poisoned cloud_dr_state.json downgrading Attached -> Managed must be rejected 409 at DR time,
     // AND even if svc:<sid> were tampered to Capture::Managed with own_marker == true, reconcile/teardown
     // must fail closed with 409 managed_resources_not_owned without touching GCE VM VCL/backends/dictionaries!
     let p_1f1 = Platform::new();
@@ -3678,7 +3677,7 @@ fn bug_cloud_dr_10_coexistence_and_shared_bucket_path_scope_protects_primary_ins
     assert_eq!(
         r_1f1.status,
         409,
-        "PROBE_1F1: Capture::Managed DR against coexisting Attached/GCE service must fail 409: {}",
+        "Capture::Managed DR against coexisting Attached/GCE service must fail 409: {}",
         String::from_utf8_lossy(&r_1f1.body)
     );
     assert!(!p_1f1.adapter.records().contains_key("svc:fixtureService"));
@@ -3776,7 +3775,7 @@ fn bug_cloud_dr_10_coexistence_and_shared_bucket_path_scope_protects_primary_ins
         "gce-rum.object.fastlystorage.app"
     );
 
-    // PROBE_1F2: Benign "minimal" DR (missing cloud_dr_state.json) on a Capture::Attached service
+    // Benign "minimal" DR (missing cloud_dr_state.json) on a Capture::Attached service
     // must infer Capture::Attached, set FLP Cloud Logs / FLP Cloud RUM, verify owned_endpoint_names,
     // and preserve 100% of GCE VM VCL/backends/dictionaries/endpoints across teardown!
     let p_1f2 = Platform::new();
@@ -3838,7 +3837,7 @@ fn bug_cloud_dr_10_coexistence_and_shared_bucket_path_scope_protects_primary_ins
         1
     );
 
-    // PROBE_1F3: Shared FOS bucket with fos_prefix ("cloud/") must reject High-Scale's "hs/raw/" endpoint
+    // Shared FOS bucket with fos_prefix ("cloud/") must reject High-Scale's "hs/raw/" endpoint
     // with 409 resource_name_collision instead of claiming and deleting it!
     let p_1f3 = Platform::new();
     for (resource, body) in [
@@ -3889,15 +3888,14 @@ fn bug_cloud_dr_10_coexistence_and_shared_bucket_path_scope_protects_primary_ins
     assert_eq!(
         r_1f3.status,
         409,
-        "PROBE_1F3: shared-bucket foreign prefix 'hs/raw/' must be rejected 409: {}",
+        "shared-bucket foreign prefix 'hs/raw/' must be rejected 409: {}",
         String::from_utf8_lossy(&r_1f3.body)
     );
     assert!(!p_1f3.adapter.records().contains_key("svc:fixtureService"));
 }
 
 #[test]
-fn bug_cloud_dr_11_post_dr_reconcile_self_heals_verified_endpoints_and_preseed_views_fits_24_call_budget(
-) {
+fn dr_post_recover_reconcile_self_heals_verified_endpoints_and_preseed_views_fits_24_call_budget() {
     let make_scoring_platform = |n_keys: usize, preseed_views: bool| -> Platform {
         let p = Platform::new();
         let (_, sc_svc) = p
@@ -4045,8 +4043,8 @@ fn bug_cloud_dr_11_post_dr_reconcile_self_heals_verified_endpoints_and_preseed_v
         p
     };
 
-    // 1. PROBE_2A_BUDGET [n_keys=1, preseed_views=true]: realistic Compute budget (CALLS=2 -> 30 calls == call_cap)
-    //    with mandatory 4-call [V-2C] active-version inspection, [STRICT-2B] catalog verification, and zero-partial-write upserts!
+    // 1. shared_siem_budget [n_keys=1, preseed_views=true]: realistic Compute budget (CALLS=2 -> 30 calls == call_cap)
+    //    with mandatory 4-call active-version inspection, reset-fence catalog verification, and zero-partial-write upserts!
     let p_preseed = make_scoring_platform(1, true);
     ELAPSED_MS.with(|e| e.set(0));
     CALLS.with(|c| c.set(2));
@@ -4076,7 +4074,7 @@ fn bug_cloud_dr_11_post_dr_reconcile_self_heals_verified_endpoints_and_preseed_v
     assert_eq!(
         r_preseed.status,
         200,
-        "PROBE_2A_BUDGET [n_keys=1, preseed_views=true] must succeed 200 OK within <=24 calls: {}",
+        "shared_siem_budget [n_keys=1, preseed_views=true] must succeed 200 OK within <=24 calls: {}",
         String::from_utf8_lossy(&r_preseed.body)
     );
     assert!(p_preseed
@@ -4088,8 +4086,8 @@ fn bug_cloud_dr_11_post_dr_reconcile_self_heals_verified_endpoints_and_preseed_v
         "fixtureService"
     );
 
-    // 2. PROBE_2B [n_keys=3]: BUG-CLOUD-DR-31A never skips collision inspection at tight budget (503, 0 KV writes);
-    //    when active_version is transiently unavailable (404, like PROBE_2D) producing owned_endpoint_names == [],
+    // 2. [n_keys=3]: never skips collision inspection at tight budget (503, 0 KV writes);
+    //    when active_version is transiently unavailable (404, like ) producing owned_endpoint_names == [],
     //    subsequent reconcile still self-heals verified Cloud endpoint into owned_endpoint_names and completes cleanly!
     let p_2keys = make_scoring_platform(3, false);
     let r_2keys = p_2keys.call(
@@ -4172,7 +4170,7 @@ fn bug_cloud_dr_11_post_dr_reconcile_self_heals_verified_endpoints_and_preseed_v
     let rec_done = p_2keys.drain(rec_job);
     assert_eq!(
         rec_done["status"], "complete",
-        "PROBE_2B: post-DR reconcile must self-heal verified Cloud endpoint instead of wedging 409: {rec_done}"
+        "post-DR reconcile must self-heal verified Cloud endpoint instead of wedging 409: {rec_done}"
     );
     assert_eq!(
         p_2keys.adapter.records()["svc:fixtureService"].value["owned_endpoint_names"],
@@ -4181,7 +4179,7 @@ fn bug_cloud_dr_11_post_dr_reconcile_self_heals_verified_endpoints_and_preseed_v
 }
 
 #[test]
-fn bug_cloud_dr_12_13_14_coexistence_scoring_teardown_minimal_attached_and_cold_retry_budget() {
+fn dr_coexistence_scoring_teardown_minimal_attached_and_cold_retry_budget() {
     let seed_gce_scoring = |p: &Platform, n_keys: usize| -> (String, String, String, String) {
         seed_coexisting_gce_and_attached_cloud(p);
         for (res, body) in [
@@ -4289,7 +4287,7 @@ fn bug_cloud_dr_12_13_14_coexistence_scoring_teardown_minimal_attached_and_cold_
         )
     };
 
-    // --- BUG-CLOUD-DR-12 (i): n_keys=2 + poisoned capture:"managed" + scoring DR ---
+    // --- n_keys=2 + poisoned capture:"managed" + scoring DR ---
     // Must preserve 100% of GCE VM scoring snippets, session_scorer backend, scorer WASM service, & stores
     // across reconcile (409), teardown(remove_snippets=true -> 409), AND teardown(remove_logging=false, remove_snippets=false -> complete)!
     let p_dr12 = Platform::new();
@@ -4415,7 +4413,7 @@ fn bug_cloud_dr_12_13_14_coexistence_scoring_teardown_minimal_attached_and_cold_
         );
         assert!(
             matches!(r_dr12_n3.status, 409 | 503),
-            "BUG-CLOUD-DR-31A: n_keys=3 on GCE coexistence must never skip collision inspection, got {}",
+            "n_keys=3 on GCE coexistence must never skip collision inspection, got {}",
             r_dr12_n3.status
         );
         assert!(
@@ -4423,9 +4421,9 @@ fn bug_cloud_dr_12_13_14_coexistence_scoring_teardown_minimal_attached_and_cold_
                 .adapter
                 .records()
                 .contains_key("svc:fixtureService"),
-            "BUG-CLOUD-DR-31A: 0 KV writes on rejected n_keys=3 DR"
+            "0 KV writes on rejected n_keys=3 DR"
         );
-        // Transient /version 404 now fails closed 502 (RT-D2-PERSISTENT); seed pre-existing
+        // Transient /version 404 now fails closed 502 ; seed pre-existing
         // wedged Capture::Managed state via deactivated version -> recover -> reactivate to
         // keep testing downstream reconcile & teardown defense-in-depth guards unchanged!
         p_dr12_wedged.api_faults.lock().unwrap().push(ApiFault {
@@ -4618,12 +4616,12 @@ fn bug_cloud_dr_12_13_14_coexistence_scoring_teardown_minimal_attached_and_cold_
             .clone();
         assert_eq!(
             td_rm_step["status"], "failed",
-            "BUG-CLOUD-DR-12: teardown(remove_snippets=true) on coexisting GCE service must fail closed before touching scorer!"
+            "teardown(remove_snippets=true) on coexisting GCE service must fail closed before touching scorer!"
         );
         assert_eq!(td_rm_step["error"], "managed_resources_not_owned");
         assert!(
             p_dr12.adapter.has_service(&sc_sid),
-            "BUG-CLOUD-DR-12: GCE Compute scorer WASM service must survive!"
+            "GCE Compute scorer WASM service must survive!"
         );
         assert!(p_dr12
             .adapter
@@ -4669,7 +4667,7 @@ fn bug_cloud_dr_12_13_14_coexistence_scoring_teardown_minimal_attached_and_cold_
             .any(|b| b["name"] == "session_scorer"));
     }
 
-    // Also verify GCE-coexisting DR without scoring (n_keys=8): BUG-CLOUD-DR-31A rejects
+    // Also verify GCE-coexisting DR without scoring (n_keys=8): rejects
     // active-version GCE collision synchronously (409/503, 0 KV writes), while a pre-existing
     // wedged recovery (e.g. transient /version 404) can still cleanly unprovision via local-only teardown:
     let p_nkeys5 = Platform::new();
@@ -4701,7 +4699,7 @@ fn bug_cloud_dr_12_13_14_coexistence_scoring_teardown_minimal_attached_and_cold_
     );
     assert!(
         matches!(r_nkeys5_reject.status, 409 | 503),
-        "BUG-CLOUD-DR-31A: GCE-coexisting n_keys=8 recover must reject 409/503, got {}: {}",
+        "GCE-coexisting n_keys=8 recover must reject 409/503, got {}: {}",
         r_nkeys5_reject.status,
         String::from_utf8_lossy(&r_nkeys5_reject.body)
     );
@@ -4786,7 +4784,7 @@ fn bug_cloud_dr_12_13_14_coexistence_scoring_teardown_minimal_attached_and_cold_
         json!([])
     );
 
-    // --- BUG-CLOUD-DR-12 (ii): Capture::Attached forbids scoring across DR, validate_service, and /scoring/* ---
+    // --- Capture::Attached forbids scoring across DR, validate_service, and /scoring/* ---
     let p_att_sc = Platform::new();
     let (att_sc_sid, att_k, att_c, att_m) = seed_gce_scoring(&p_att_sc, 0);
     p_att_sc.adapter.seed_object_bytes(
@@ -4834,7 +4832,7 @@ fn bug_cloud_dr_12_13_14_coexistence_scoring_teardown_minimal_attached_and_cold_
     assert_eq!(
         r_att_sc_dr.status,
         400,
-        "BUG-CLOUD-DR-12: Capture::Attached DR with scoring must be rejected 400: {}",
+        "Capture::Attached DR with scoring must be rejected 400: {}",
         String::from_utf8_lossy(&r_att_sc_dr.body)
     );
 
@@ -4894,7 +4892,7 @@ fn bug_cloud_dr_12_13_14_coexistence_scoring_teardown_minimal_attached_and_cold_
         assert_eq!(
             resp.status,
             409,
-            "BUG-CLOUD-DR-12: POST /scoring/{subpath} on Capture::Attached must fail 409: {}",
+            "POST /scoring/{subpath} on Capture::Attached must fail 409: {}",
             String::from_utf8_lossy(&resp.body)
         );
     }
@@ -4930,10 +4928,10 @@ fn bug_cloud_dr_12_13_14_coexistence_scoring_teardown_minimal_attached_and_cold_
     );
     assert_eq!(
         patch_att_sc.status, 400,
-        "BUG-CLOUD-DR-12: validate_service must reject scoring on Capture::Attached with 400"
+        "validate_service must reject scoring on Capture::Attached with 400"
     );
 
-    // --- BUG-CLOUD-DR-12 (iii): Legacy High-Scale endpoint names & condition-matched primary endpoints ---
+    // --- Legacy High-Scale endpoint names & condition-matched primary endpoints ---
     for (ep_name, ep_cond) in [
         ("Fastly Log Analytics", "log_analytics_condition"),
         ("Fastly RUM Object Storage Logs", "rum_log_condition"),
@@ -4988,11 +4986,11 @@ fn bug_cloud_dr_12_13_14_coexistence_scoring_teardown_minimal_attached_and_cold_
         );
         assert_eq!(
             r_leg.status, 409,
-            "BUG-CLOUD-DR-12: foreign primary endpoint ({ep_name}, {ep_cond}) must reject Managed DR with 409"
+            "foreign primary endpoint ({ep_name}, {ep_cond}) must reject Managed DR with 409"
         );
     }
 
-    // --- BUG-CLOUD-DR-13: "minimal" / "catalog_scan" fallback DR on Capture::Attached with n_keys = 1, 2, 3 ---
+    // --- "minimal" / "catalog_scan" fallback DR on Capture::Attached with n_keys = 1, 2, 3 ---
     for n_keys in [1usize, 2, 3] {
         let p_min = Platform::new();
         seed_coexisting_gce_and_attached_cloud(&p_min);
@@ -5030,12 +5028,12 @@ fn bug_cloud_dr_12_13_14_coexistence_scoring_teardown_minimal_attached_and_cold_
         let svc_min = &p_min.adapter.records()["svc:fixtureService"].value;
         assert_eq!(
             svc_min["capture"], "attached",
-            "BUG-CLOUD-DR-13 [n_keys={n_keys}]: minimal DR must infer Capture::Attached"
+            "[n_keys={n_keys}]: minimal DR must infer Capture::Attached"
         );
         assert_eq!(
             svc_min["owned_endpoint_names"],
             json!(["FLP Cloud Logs"]),
-            "BUG-CLOUD-DR-13 [n_keys={n_keys}]: minimal DR must verify FLP Cloud Logs"
+            "[n_keys={n_keys}]: minimal DR must verify FLP Cloud Logs"
         );
         let rec_min = p_min.json(
             "POST",
@@ -5063,7 +5061,7 @@ fn bug_cloud_dr_12_13_14_coexistence_scoring_teardown_minimal_attached_and_cold_
             .any(|e| e["name"] == "Fastly Object Storage Logs"));
     }
 
-    // --- BUG-CLOUD-DR-14: Cold-start DR with scoring + n_keys = 1 across ALL 8 (pv, pw, pr) combinations ---
+    // --- Cold-start DR with scoring + n_keys = 1 across ALL 8 (pv, pw, pr) combinations ---
     for identical in [true, false] {
         for pv in [false, true] {
             for pw in [false, true] {
@@ -5251,13 +5249,13 @@ fn bug_cloud_dr_12_13_14_coexistence_scoring_teardown_minimal_attached_and_cold_
                     assert_eq!(
                         r_b.status,
                         200,
-                        "BUG-CLOUD-DR-14 [identical={identical}, pv={pv}, pw={pw}, pr={pr}] must fit 32-call Compute budget with mandatory inspection: {}",
+                        "[identical={identical}, pv={pv}, pw={pw}, pr={pr}] must fit 32-call Compute budget with mandatory inspection: {}",
                         String::from_utf8_lossy(&r_b.body)
                     );
                     assert_eq!(
                         p_b.adapter.records()["svc:fixtureService"].value["owned_endpoint_names"],
                         json!(["Fastly Object Storage Logs"]),
-                        "BUG-CLOUD-DR-14 [identical={identical}, pv={pv}, pw={pw}, pr={pr}] must verify owned_endpoint_names"
+                        "[identical={identical}, pv={pv}, pw={pw}, pr={pr}] must verify owned_endpoint_names"
                     );
                 }
             }
@@ -5266,8 +5264,7 @@ fn bug_cloud_dr_12_13_14_coexistence_scoring_teardown_minimal_attached_and_cold_
 }
 
 #[test]
-fn bug_cloud_dr_15_16_coexistence_scoring_mutation_routes_catalog_scan_and_foreign_owner_local_teardown(
-) {
+fn dr_coexistence_scoring_mutation_routes_catalog_scan_and_foreign_owner_local_teardown() {
     struct RichFosReset;
     impl Drop for RichFosReset {
         fn drop(&mut self) {
@@ -5477,10 +5474,10 @@ fn bug_cloud_dr_15_16_coexistence_scoring_mutation_routes_catalog_scan_and_forei
             (scorer_sid, k_id, c_id, m_id)
         };
 
-    // --- 1A. BUG-CLOUD-DR-15: All 7 synchronous /scoring/* mutation routes on wedged n_keys=3 Capture::Managed + scoring ---
+    // --- 1A. All 7 synchronous /scoring/* mutation routes on wedged n_keys=3 Capture::Managed + scoring ---
     let p_dr15 = Platform::new();
     let (sc15_sid, k15_id, c15_id, m15_id) = seed_gce_coexist_with_scoring(&p_dr15, 3);
-    // Also seed foreign owner marker `# flp-owner:otherApp:fixtureService` to pin Wave-18 Auditor Challenge 2 (`fn teardown` in mod.rs:1427-1451)
+    // Also seed foreign owner marker `# flp-owner:otherApp:fixtureService` (`fn teardown` in mod.rs:1427-1451)
     p_dr15.adapter.seed_resource(
         "fixtureService",
         "snippet",
@@ -5569,11 +5566,11 @@ fn bug_cloud_dr_15_16_coexistence_scoring_mutation_routes_catalog_scan_and_forei
     );
     assert!(
         matches!(r_dr15_n3.status, 409 | 503),
-        "BUG-CLOUD-DR-31A: n_keys=3 on GCE coexistence must reject DR, got {}",
+        "n_keys=3 on GCE coexistence must reject DR, got {}",
         r_dr15_n3.status
     );
     assert!(!p_dr15.adapter.records().contains_key("svc:fixtureService"));
-    // Transient /version 404 fails closed 502 (RT-D2-PERSISTENT); seed pre-existing wedged
+    // Transient /version 404 fails closed 502 ; seed pre-existing wedged
     // Capture::Managed state via deactivated version -> recover -> reactivate so all 8
     // downstream /scoring/* defense-in-depth 409 assertions continue executing unchanged!
     p_dr15.api_faults.lock().unwrap().push(ApiFault {
@@ -5694,22 +5691,22 @@ fn bug_cloud_dr_15_16_coexistence_scoring_mutation_routes_catalog_scan_and_forei
         assert_eq!(
             resp.status,
             409,
-            "BUG-CLOUD-DR-15 [{label}]: expected 409 managed_resources_not_owned, got {}: {}",
+            "[{label}]: expected 409 managed_resources_not_owned, got {}: {}",
             resp.status,
             String::from_utf8_lossy(&resp.body)
         );
         let parsed: Value = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
-        assert_eq!(
-            parsed["error"], "managed_resources_not_owned",
-            "BUG-CLOUD-DR-15 [{label}]"
-        );
+        assert_eq!(parsed["error"], "managed_resources_not_owned", "[{label}]");
     }
 
     // Verify ZERO GCE VCL snippets, ConfigStore items, AES keys, or trained Markov matrix bytes were mutated!
     let snips15 = p_dr15.adapter.resources("fixtureService", "snippet");
     assert!(
-        !snips15.iter().any(|s| s["name"] == "Session Scoring - Recv" || s["name"] == "Session Scoring - Enforce"),
-        "BUG-CLOUD-DR-15: Cloud must NOT inject Session Scoring - Recv/Enforce onto GCE VM customer service!"
+        !snips15
+            .iter()
+            .any(|s| s["name"] == "Session Scoring - Recv"
+                || s["name"] == "Session Scoring - Enforce"),
+        "Cloud must NOT inject Session Scoring - Recv/Enforce onto GCE VM customer service!"
     );
     assert_eq!(
         p_dr15
@@ -5717,7 +5714,7 @@ fn bug_cloud_dr_15_16_coexistence_scoring_mutation_routes_catalog_scan_and_forei
             .config_store_value(&c15_id, "enforce_threshold")
             .as_deref(),
         Some("95"),
-        "BUG-CLOUD-DR-15: GCE enforce_threshold must remain 95!"
+        "GCE enforce_threshold must remain 95!"
     );
     assert_eq!(
         p_dr15
@@ -5725,7 +5722,7 @@ fn bug_cloud_dr_15_16_coexistence_scoring_mutation_routes_catalog_scan_and_forei
             .config_store_value(&c15_id, "l2_enforce_enabled")
             .as_deref(),
         Some("0"),
-        "BUG-CLOUD-DR-15: GCE l2_enforce_enabled must remain 0!"
+        "GCE l2_enforce_enabled must remain 0!"
     );
     assert_eq!(
         p_dr15
@@ -5733,15 +5730,15 @@ fn bug_cloud_dr_15_16_coexistence_scoring_mutation_routes_catalog_scan_and_forei
             .config_store_value(&k15_id, "current_key_hex")
             .as_deref(),
         Some("GCE_ORIG_AES_KEY"),
-        "BUG-CLOUD-DR-15: GCE AES cookie key must remain untouched!"
+        "GCE AES cookie key must remain untouched!"
     );
     assert_eq!(
         p_dr15.adapter.kv_store_value(&m15_id, "matrix").as_deref(),
         Some(b"GCE-TRAINED-MATRIX-SENTINEL".as_slice()),
-        "BUG-CLOUD-DR-15: GCE trained Markov matrix must remain untouched!"
+        "GCE trained Markov matrix must remain untouched!"
     );
 
-    // Wave-18 Auditor Challenge 2: with foreign `# flp-owner:otherApp:fixtureService` present,
+    // With foreign `# flp-owner:otherApp:fixtureService` present,
     // local-only teardown(remove_logging=false, remove_snippets=false) bypasses preflight in `fn teardown` (mod.rs:1427-1451) and completes cleanly!
     let td_foreign_local = p_dr15.call(
         "POST",
@@ -5759,7 +5756,7 @@ fn bug_cloud_dr_15_16_coexistence_scoring_mutation_routes_catalog_scan_and_forei
     assert_eq!(
         td_foreign_local.status,
         200,
-        "Auditor Challenge 2: local-only teardown with foreign flp-owner-otherApp must pass fn teardown preflight bypass: {}",
+        "local-only teardown with foreign flp-owner-otherApp must pass fn teardown preflight bypass: {}",
         String::from_utf8_lossy(&td_foreign_local.body)
     );
     let td_foreign_job: Value = serde_json::from_slice(&td_foreign_local.body).unwrap();
@@ -5767,7 +5764,7 @@ fn bug_cloud_dr_15_16_coexistence_scoring_mutation_routes_catalog_scan_and_forei
     assert_eq!(td_foreign_done["status"], "complete");
     assert!(p_dr15.adapter.has_service(&sc15_sid));
 
-    // --- 1B. BUG-CLOUD-DR-15: POST /scoring/enable & ensure_scorer_service_step on wedged n_keys=8 Capture::Managed (scoring: null) ---
+    // --- 1B. POST /scoring/enable & ensure_scorer_service_step on wedged n_keys=8 Capture::Managed (scoring: null) ---
     let p_en15 = Platform::new();
     let (_en_sc_sid, en_k_id, _en_c_id, en_m_id) = seed_gce_coexist_with_scoring(&p_en15, 8);
     p_en15.adapter.seed_object_bytes(
@@ -5797,7 +5794,7 @@ fn bug_cloud_dr_15_16_coexistence_scoring_mutation_routes_catalog_scan_and_forei
     );
     assert!(
         matches!(r_en15_reject.status, 409 | 503),
-        "BUG-CLOUD-DR-31A: GCE-coexisting n_keys=8 recover must reject 409/503, got {}: {}",
+        "GCE-coexisting n_keys=8 recover must reject 409/503, got {}: {}",
         r_en15_reject.status,
         String::from_utf8_lossy(&r_en15_reject.body)
     );
@@ -5870,7 +5867,7 @@ fn bug_cloud_dr_15_16_coexistence_scoring_mutation_routes_catalog_scan_and_forei
     assert_eq!(
         en_resp.status,
         409,
-        "BUG-CLOUD-DR-15 [enable]: POST /scoring/enable must fail synchronously with 409 managed_resources_not_owned, got {}: {}",
+        "[enable]: POST /scoring/enable must fail synchronously with 409 managed_resources_not_owned, got {}: {}",
         en_resp.status,
         String::from_utf8_lossy(&en_resp.body)
     );
@@ -5879,7 +5876,7 @@ fn bug_cloud_dr_15_16_coexistence_scoring_mutation_routes_catalog_scan_and_forei
     assert_eq!(
         p_en15.adapter.kv_store_value(&en_m_id, "matrix").as_deref(),
         Some(b"GCE-TRAINED-MATRIX-SENTINEL".as_slice()),
-        "BUG-CLOUD-DR-15 [enable]: GCE matrix must NOT be wiped!"
+        "[enable]: GCE matrix must NOT be wiped!"
     );
     assert!(
         p_en15
@@ -5887,7 +5884,7 @@ fn bug_cloud_dr_15_16_coexistence_scoring_mutation_routes_catalog_scan_and_forei
             .secret("scoring_request_secret.fixtureService")
             .unwrap()
             .is_none(),
-        "BUG-CLOUD-DR-15 [enable]: GCE request_secret must NOT be copied into Cloud Secret Store!"
+        "[enable]: GCE request_secret must NOT be copied into Cloud Secret Store!"
     );
     assert_eq!(
         p_en15
@@ -5917,7 +5914,7 @@ fn bug_cloud_dr_15_16_coexistence_scoring_mutation_routes_catalog_scan_and_forei
         .clone();
     assert_eq!(
         step_res["status"], "failed",
-        "BUG-CLOUD-DR-15 [ensure_scorer_service_step]: must fail closed before adopting GCE scorer!"
+        "[ensure_scorer_service_step]: must fail closed before adopting GCE scorer!"
     );
     assert_eq!(step_res["error"], "managed_resources_not_owned");
     assert_eq!(step_res["completed_steps"], json!([]));
@@ -5929,7 +5926,7 @@ fn bug_cloud_dr_15_16_coexistence_scoring_mutation_routes_catalog_scan_and_forei
         Some(b"GCE-TRAINED-MATRIX-SENTINEL".as_slice())
     );
 
-    // --- 2. BUG-CLOUD-DR-16: RICH_FOS = true "catalog_scan" reserve across n_days = 1..=6, n_keys = 0..=3, with_ep = false & true, modern & legacy GCE endpoint names ---
+    // --- 2. RICH_FOS = true "catalog_scan" reserve across n_days = 1..=6, n_keys = 0..=3, with_ep = false & true, modern & legacy GCE endpoint names ---
     let _rich_guard = RichFosReset;
     for primary_ep_name in ["Fastly Object Storage Logs", "Fastly Log Analytics"] {
         for with_ep in [false, true] {
@@ -6090,19 +6087,19 @@ fn bug_cloud_dr_15_16_coexistence_scoring_mutation_routes_catalog_scan_and_forei
                     assert_eq!(
                         r_cat.status,
                         200,
-                        "BUG-CLOUD-DR-16 [ep={primary_ep_name}, with_ep={with_ep}, n_days={n_days}, n_keys={n_keys}] must succeed 200: {}",
+                        "[ep={primary_ep_name}, with_ep={with_ep}, n_days={n_days}, n_keys={n_keys}] must succeed 200: {}",
                         String::from_utf8_lossy(&r_cat.body)
                     );
                     let r_cat_json: Value = serde_json::from_slice(&r_cat.body).unwrap();
                     assert_eq!(
                         r_cat_json["source"], "catalog_scan",
-                        "BUG-CLOUD-DR-16 [ep={primary_ep_name}, with_ep={with_ep}, n_days={n_days}, n_keys={n_keys}] must use catalog_scan"
+                        "[ep={primary_ep_name}, with_ep={with_ep}, n_days={n_days}, n_keys={n_keys}] must use catalog_scan"
                     );
                     let svc_cat = &p_cat.adapter.records()["svc:fixtureService"].value;
                     assert_eq!(
                         svc_cat["capture"],
                         "attached",
-                        "BUG-CLOUD-DR-16 [ep={primary_ep_name}, with_ep={with_ep}, n_days={n_days}, n_keys={n_keys}] must infer Capture::Attached, got: {}",
+                        "[ep={primary_ep_name}, with_ep={with_ep}, n_days={n_days}, n_keys={n_keys}] must infer Capture::Attached, got: {}",
                         svc_cat["capture"]
                     );
                     let expected_owned = if with_ep {
@@ -6119,8 +6116,7 @@ fn bug_cloud_dr_15_16_coexistence_scoring_mutation_routes_catalog_scan_and_forei
 }
 
 #[test]
-fn bug_cloud_dr_24d_post_delete_data_dr_recovery_preserves_reset_manifest_floor_and_cleared_rum_stats(
-) {
+fn dr_post_delete_data_dr_recovery_preserves_reset_manifest_floor_and_cleared_rum_stats() {
     use fastly_log_analytics::ingest::{self, storage::Store};
     use std::sync::atomic::Ordering;
 
@@ -6233,7 +6229,7 @@ fn bug_cloud_dr_24d_post_delete_data_dr_recovery_preserves_reset_manifest_floor_
     .unwrap();
     assert_ne!(
         mid_dr["service"]["sample_rate"], 11,
-        "BUG-CLOUD-DR-24D: dr::sync_best_effort must skip while service.data_reset.is_some()"
+        "dr::sync_best_effort must skip while service.data_reset.is_some()"
     );
 
     // Step Delete Data through fencing -> resetting -> cleanup -> complete:
@@ -6335,37 +6331,37 @@ fn bug_cloud_dr_24d_post_delete_data_dr_recovery_preserves_reset_manifest_floor_
         );
         assert_eq!(
             rec_res["catalog_generation"], 8,
-            "BUG-CLOUD-DR-24D [replay_stale_dr={replay_stale_dr}]: recover must restore post-reset gen=8, not deleted gen=7: {rec_res}"
+            "[replay_stale_dr={replay_stale_dr}]: recover must restore post-reset gen=8, not deleted gen=7: {rec_res}"
         );
         let rec_records = p_rec.adapter.records();
         let rec_wm = &rec_records[ingest::WATERMARK_KEY].value;
         assert_eq!(
             rec_wm["catalog"]["manifest"], post_dd_manifest,
-            "BUG-CLOUD-DR-24D [replay_stale_dr={replay_stale_dr}]: restored manifest must be post-reset manifest"
+            "[replay_stale_dr={replay_stale_dr}]: restored manifest must be post-reset manifest"
         );
         if replay_stale_dr {
             let restored_floor = rec_wm["floor_key"].as_str().unwrap_or("");
             assert!(
                 restored_floor >= post_dd_floor.as_str(),
-                "BUG-CLOUD-DR-24D [replay_stale_dr=true]: restored floor_key {restored_floor:?} must not rewind before post_dd_floor {post_dd_floor:?}"
+                "[replay_stale_dr=true]: restored floor_key {restored_floor:?} must not rewind before post_dd_floor {post_dd_floor:?}"
             );
         } else {
             assert_eq!(
                 rec_wm["floor_key"], post_dd_floor,
-                "BUG-CLOUD-DR-24D [replay_stale_dr=false]: restored floor_key must equal exact post-reset floor_key"
+                "[replay_stale_dr=false]: restored floor_key must equal exact post-reset floor_key"
             );
         }
         assert!(
             rec_records
                 .get(&ingest::watermark_key("rum"))
                 .is_none_or(|r| r.value.get("rum_stats").is_none_or(Value::is_null)),
-            "BUG-CLOUD-DR-24D [replay_stale_dr={replay_stale_dr}]: deleted rum_stats must NOT be resurrected"
+            "[replay_stale_dr={replay_stale_dr}]: deleted rum_stats must NOT be resurrected"
         );
     }
 }
 
 #[test]
-fn bug_cloud_dr_25a_post_delete_data_dr_recovery_handles_none_head_and_post_reset_ingest_batches() {
+fn dr_post_delete_data_dr_recovery_handles_none_head_and_post_reset_ingest_batches() {
     use fastly_log_analytics::ingest::{self, storage::Store};
     use std::sync::atomic::Ordering;
 
@@ -6429,7 +6425,7 @@ fn bug_cloud_dr_25a_post_delete_data_dr_recovery_handles_none_head_and_post_rese
         assert_eq!(post_dd_job["status"], "complete", "{post_dd_job}");
     };
 
-    // Sub-defect A: Stale pre-reset cloud_dr_state.json where catalog_head == None (0 request commits prior to Delete Data),
+    // Case A: Stale pre-reset cloud_dr_state.json where catalog_head == None (0 request commits prior to Delete Data),
     // pre-reset floor_key, and pre-reset rum_stats (42,000 rows).
     {
         let p = Platform::new();
@@ -6515,18 +6511,18 @@ fn bug_cloud_dr_25a_post_delete_data_dr_recovery_handles_none_head_and_post_rese
             rec_records
                 .get(&ingest::watermark_key("rum"))
                 .is_none_or(|r| r.value.get("rum_stats").is_none_or(Value::is_null)),
-            "BUG-CLOUD-DR-25A Sub-defect A: deleted rum_stats must NOT be resurrected when stale cloud_dr_state.json had catalog_head=None"
+            "Case A: deleted rum_stats must NOT be resurrected when stale cloud_dr_state.json had catalog_head=None"
         );
         let restored_floor = rec_records[ingest::WATERMARK_KEY].value["floor_key"]
             .as_str()
             .unwrap_or("");
         assert!(
             restored_floor >= post_dd_floor.as_str(),
-            "BUG-CLOUD-DR-25A Sub-defect A: floor_key {restored_floor:?} must NOT rewind before post_dd_floor {post_dd_floor:?}"
+            "Case A: floor_key {restored_floor:?} must NOT rewind before post_dd_floor {post_dd_floor:?}"
         );
     }
 
-    // Sub-defect B + Auditor Low note: Stale pre-reset cloud_dr_state.json (gen=7) + reset manifest (gen=8 at 08:14:05Z)
+    // Case B + Stale pre-reset cloud_dr_state.json (gen=7) + reset manifest (gen=8 at 08:14:05Z)
     // + post-reset ingest batch manifest (gen=9 at 08:45:00Z), tested both during DELETE_GRACE_S (in_grace=true)
     // and after DELETE_GRACE_S (in_grace=false), plus total _catalog/ wipe (dr_manifest_missing && scanned_opt.is_none()).
     {
@@ -6697,19 +6693,19 @@ fn bug_cloud_dr_25a_post_delete_data_dr_recovery_handles_none_head_and_post_rese
             );
             assert_eq!(
                 rec_res["catalog_generation"], 9,
-                "BUG-CLOUD-DR-25A [in_grace={in_grace}]: must restore latest gen=9: {rec_res}"
+                "[in_grace={in_grace}]: must restore latest gen=9: {rec_res}"
             );
             let rec_records = p_rec.adapter.records();
             assert!(
                 rec_records
                     .get(&ingest::watermark_key("rum"))
                     .is_none_or(|r| r.value.get("rum_stats").is_none_or(Value::is_null)),
-                "BUG-CLOUD-DR-25A [in_grace={in_grace}]: deleted rum_stats must NOT be resurrected"
+                "[in_grace={in_grace}]: deleted rum_stats must NOT be resurrected"
             );
             assert_eq!(
                 rec_records[ingest::WATERMARK_KEY].value["floor_key"],
                 expected_reset_floor,
-                "BUG-CLOUD-DR-25A [in_grace={in_grace}]: floor_key must equal gen=8 reset minute (not rewound to 2026-11-20 and not jumped 45m forward to gen=9)"
+                "[in_grace={in_grace}]: floor_key must equal gen=8 reset minute (not rewound to 2026-11-20 and not jumped 45m forward to gen=9)"
             );
         }
     }
@@ -6778,7 +6774,7 @@ fn commit_real_catalog_batch(
 }
 
 #[test]
-fn bug_cloud_dr_26a_post_delete_data_3file_commits_day_filtering_and_rum_floor() {
+fn dr_post_delete_data_3file_commits_day_filtering_and_rum_floor() {
     use fastly_log_analytics::ingest::{self, storage::Store};
     use std::sync::atomic::Ordering;
 
@@ -6838,7 +6834,7 @@ fn bug_cloud_dr_26a_post_delete_data_3file_commits_day_filtering_and_rum_floor()
     let stale_some_dr_val: Value = serde_json::from_slice(&stale_some_dr_bytes).unwrap();
     assert_eq!(
         stale_some_dr_val["rum_floor_key"], "raw/rum/year=2026/month=11/day=19/hour=00/minute=00/",
-        "BUG-CLOUD-DR-26A(c): sync_best_effort must persist ingest:watermark:rum[floor_key]"
+        "sync_best_effort must persist ingest:watermark:rum[floor_key]"
     );
 
     let mut stale_none_dr_val = stale_some_dr_val.clone();
@@ -6900,11 +6896,11 @@ fn bug_cloud_dr_26a_post_delete_data_3file_commits_day_filtering_and_rum_floor()
         serde_json::from_slice(&in_grace_objs["meta/cloud_dr_state.json"]).unwrap();
     assert!(
         synced_cleanup_dr.get("rum_stats").is_none_or(Value::is_null),
-        "BUG-CLOUD-DR-26A(a): entering Delete Data cleanup must immediately sanitize meta/cloud_dr_state.json rum_stats: {synced_cleanup_dr}"
+        "entering Delete Data cleanup must immediately sanitize meta/cloud_dr_state.json rum_stats: {synced_cleanup_dr}"
     );
     assert_eq!(
         synced_cleanup_dr["catalog_head"]["generation"], 3,
-        "BUG-CLOUD-DR-26A(a): entering Delete Data cleanup must mirror reset catalog_head (gen=3)"
+        "entering Delete Data cleanup must mirror reset catalog_head (gen=3)"
     );
 
     let post_dd_wm = p.adapter.records()[ingest::WATERMARK_KEY].value.clone();
@@ -6989,7 +6985,7 @@ fn bug_cloud_dr_26a_post_delete_data_3file_commits_day_filtering_and_rum_floor()
             let rec_records = p_rec.adapter.records();
             let rum_wm = rec_records
                 .get(&ingest::watermark_key("rum"))
-                .expect("BUG-CLOUD-DR-26A(c): ingest:watermark:rum must be upserted with floor_key after reset");
+                .expect("ingest:watermark:rum must be upserted with floor_key after reset");
             assert!(
                 rum_wm.value.get("rum_stats").is_none_or(Value::is_null),
                 "[post_commits={post_commits}, head_is_some={head_is_some}] rum_stats resurrected: {:?}",
@@ -7073,7 +7069,7 @@ fn bug_cloud_dr_26a_post_delete_data_3file_commits_day_filtering_and_rum_floor()
 }
 
 #[test]
-fn bug_cloud_dr_26b_reconcile_reserve_preserves_front_dictionary_sync_across_budgets() {
+fn dr_reconcile_reserve_preserves_front_dictionary_sync_across_budgets() {
     use fastly_log_analytics::{admin, http::Request};
     use std::collections::BTreeSet;
     use std::sync::atomic::Ordering;
@@ -7169,7 +7165,7 @@ fn bug_cloud_dr_26b_reconcile_reserve_preserves_front_dictionary_sync_across_bud
         let body: Value = serde_json::from_slice(&resp.body).unwrap();
         assert_eq!(
             body["front_synced"], true,
-            "[cold_start remaining={remaining}] BUG-CLOUD-DR-26B: front_synced must be true: {body}"
+            "[cold_start remaining={remaining}] front_synced must be true: {body}"
         );
         assert_eq!(
             p_cold
@@ -7223,12 +7219,12 @@ fn bug_cloud_dr_26b_reconcile_reserve_preserves_front_dictionary_sync_across_bud
     RICH_FOS.with(|r| r.set(false));
     assert_eq!(
         warm_res["front_synced"], true,
-        "[teardown_re_recovery remaining=25] BUG-CLOUD-DR-26B: front_synced must be true: {warm_res}"
+        "[teardown_re_recovery remaining=25] front_synced must be true: {warm_res}"
     );
 }
 
 #[test]
-fn bug_cloud_dr_26c_shared_prefix_foreign_day_isolation() {
+fn dr_shared_prefix_foreign_day_isolation() {
     use fastly_log_analytics::ingest;
     use std::sync::atomic::Ordering;
 
@@ -7378,7 +7374,7 @@ fn bug_cloud_dr_26c_shared_prefix_foreign_day_isolation() {
     let mix_ext = ingest::api::extents(&p_mix, &mix_svc, std::time::Instant::now()).unwrap();
     assert_eq!(
         mix_ext["total_rows"], 10,
-        "BUG-CLOUD-DR-26C: foreign Day rows must NOT leak into log-extents: {mix_ext}"
+        "foreign Day rows must NOT leak into log-extents: {mix_ext}"
     );
     CALLS.with(|c| c.set(0));
     let mix_files = ingest::api::files(
@@ -7387,7 +7383,7 @@ fn bug_cloud_dr_26c_shared_prefix_foreign_day_isolation() {
         "from=2026-11-20T00:00:00Z&to=2026-11-21T00:00:00Z",
         std::time::Instant::now(),
     )
-    .expect("BUG-CLOUD-DR-26C: /api/files must succeed 200 OK without foreign Block 503");
+    .expect("/api/files must succeed 200 OK without foreign Block 503");
     let returned_keys: Vec<&str> = mix_files["files"]
         .as_array()
         .unwrap()
@@ -7470,7 +7466,7 @@ fn bug_cloud_dr_26c_shared_prefix_foreign_day_isolation() {
 }
 
 #[test]
-fn bug_cloud_dr_27b_paused_prepare_manifest_not_dangling_and_gen_sorted_manifests() {
+fn dr_paused_prepare_manifest_not_dangling_and_gen_sorted_manifests() {
     use fastly_log_analytics::ingest::{self, storage::Store};
     use std::sync::atomic::Ordering;
 
@@ -7590,7 +7586,7 @@ fn bug_cloud_dr_27b_paused_prepare_manifest_not_dangling_and_gen_sorted_manifest
         let dk = dk_val.as_str().unwrap();
         assert!(
             bucket_objs.contains_key(dk),
-            "BUG-CLOUD-DR-27B: manifest.head_days key {dk} is a dangling 404 in S3!"
+            "manifest.head_days key {dk} is a dangling 404 in S3!"
         );
         assert!(
             mtimes[m_key] >= mtimes[dk],
@@ -7652,8 +7648,7 @@ fn bug_cloud_dr_27b_paused_prepare_manifest_not_dangling_and_gen_sorted_manifest
 }
 
 #[test]
-fn bug_cloud_dr_27a_summary_bundle_publish_and_drop_missing_preserve_manifest_days_and_reset_fence()
-{
+fn dr_summary_bundle_publish_and_drop_missing_preserve_manifest_days_and_reset_fence() {
     use fastly_log_analytics::ingest::{
         self,
         bundle::{open_bundle_key, Unit},
@@ -7812,7 +7807,7 @@ fn bug_cloud_dr_27a_summary_bundle_publish_and_drop_missing_preserve_manifest_da
     assert_eq!(
         rec1_head.statistics.values().map(|s| s.rows).sum::<u64>(),
         500,
-        "BUG-CLOUD-DR-27A: summary_bundle commits must not wipe Head.days on DR recover!"
+        "summary_bundle commits must not wipe Head.days on DR recover!"
     );
 
     // Part 2: Post-Delete-Data reset + 1 post-reset ingest (10 rows) + 12 open_bundle publishes + stale pre-reset dr_state (42,000 RUM rows):
@@ -7956,12 +7951,12 @@ fn bug_cloud_dr_27a_summary_bundle_publish_and_drop_missing_preserve_manifest_da
         rec2_recs
             .get(&ingest::watermark_key("rum"))
             .is_none_or(|r| r.value.get("rum_stats").is_none_or(Value::is_null)),
-        "BUG-CLOUD-DR-27A: deleted 42,000 RUM rows must NOT be resurrected!"
+        "deleted 42,000 RUM rows must NOT be resurrected!"
     );
 }
 
 #[test]
-fn bug_cloud_dr_27a_reset_manifest_tie_exact_job_floor_and_rum_part_gate() {
+fn dr_reset_manifest_tie_exact_job_floor_and_rum_part_gate() {
     use fastly_log_analytics::ingest::{self, storage::Store};
     use std::sync::atomic::Ordering;
 
@@ -8088,18 +8083,18 @@ fn bug_cloud_dr_27a_reset_manifest_tie_exact_job_floor_and_rum_part_gate() {
     let tie_head = catalog::head(&tie_recs[ingest::WATERMARK_KEY].value).unwrap();
     assert!(
         tie_head.days.is_empty(),
-        "BUG-CLOUD-DR-27A: same-second tie resurrected pre-reset days: {:?}",
+        "same-second tie resurrected pre-reset days: {:?}",
         tie_head.days
     );
     assert_eq!(
         tie_recs[ingest::WATERMARK_KEY].value["floor_key"].as_str(),
         Some(expected_req_floor.as_str()),
-        "BUG-CLOUD-DR-27A: recovered request floor_key must match job.reset_at, not post-fence reset_cas_at!"
+        "recovered request floor_key must match job.reset_at, not post-fence reset_cas_at!"
     );
     assert_eq!(
         tie_recs[&ingest::watermark_key("rum")].value["floor_key"].as_str(),
         Some(expected_rum_floor.as_str()),
-        "BUG-CLOUD-DR-27A: recovered rum floor_key must match job.reset_at!"
+        "recovered rum floor_key must match job.reset_at!"
     );
     assert!(tie_recs[&ingest::watermark_key("rum")]
         .value
@@ -8225,7 +8220,7 @@ fn bug_cloud_dr_27a_reset_manifest_tie_exact_job_floor_and_rum_part_gate() {
 }
 
 #[test]
-fn bug_cloud_dr_27bcd_retire_isolation_mixed_legacy_days_and_cold_catalog_scan_front_sync() {
+fn dr_retire_isolation_mixed_legacy_days_and_cold_catalog_scan_front_sync() {
     use fastly_log_analytics::ingest::{self, storage::Store};
     use std::sync::atomic::Ordering;
 
@@ -8240,7 +8235,7 @@ fn bug_cloud_dr_27bcd_retire_isolation_mixed_legacy_days_and_cold_catalog_scan_f
     RICH_FOS.with(|r| r.set(true));
     MTIMES.with(|m| m.borrow_mut().clear());
 
-    // 1. BUG-CLOUD-DR-27B/C (2A): catalog::retire + POST /api/admin/provision/recover must NOT resurrect retired Day objects:
+    // 1. catalog::retire + POST /api/admin/provision/recover must NOT resurrect retired Day objects:
     let p = Platform::new();
     let provisioned = p.provision();
     p.drain(provisioned["job"].clone());
@@ -8308,11 +8303,11 @@ fn bug_cloud_dr_27bcd_retire_isolation_mixed_legacy_days_and_cold_catalog_scan_f
     assert_eq!(
         head_after.statistics.values().map(|s| s.rows).sum::<u64>(),
         50,
-        "BUG-CLOUD-DR-27B: DR recovery resurrected retired Day rows: {:?}",
+        "DR recovery resurrected retired Day rows: {:?}",
         head_after.days
     );
 
-    // 2. BUG-CLOUD-DR-27C (4A): Mixed legacy own Day (10 rows) + foreign Day (9,999 rows) without manifest:
+    // 2. Mixed legacy own Day (10 rows) + foreign Day (9,999 rows) without manifest:
     let p_mix = Platform::new();
     p_mix.adapter.seed_resource(
         "fixtureService",
@@ -8411,11 +8406,11 @@ fn bug_cloud_dr_27bcd_retire_isolation_mixed_legacy_days_and_cold_catalog_scan_f
     assert_eq!(
         mix_head.statistics.values().map(|s| s.rows).sum::<u64>(),
         10,
-        "BUG-CLOUD-DR-27C (4A): foreign unattributed legacy Day leaked 9,999 rows: {:?}",
+        "foreign unattributed legacy Day leaked 9,999 rows: {:?}",
         mix_head.days
     );
 
-    // 3. BUG-CLOUD-DR-27D: Cold-start catalog_scan (NO meta/cloud_dr_state.json) with 27+ .json objects
+    // 3. Cold-start catalog_scan (NO meta/cloud_dr_state.json) with 27+ .json objects
     // must achieve front_synced == true across remaining = 24, 25, AND 32:
     let p_seed = Platform::new();
     let prov_s = p_seed.provision();
@@ -8479,7 +8474,7 @@ fn bug_cloud_dr_27bcd_retire_isolation_mixed_legacy_days_and_cold_catalog_scan_f
         assert_eq!(body["source"], "catalog_scan");
         assert_eq!(
             body["front_synced"], true,
-            "[catalog_scan remaining={remaining}] BUG-CLOUD-DR-27D: front_synced must be true: {body}"
+            "[catalog_scan remaining={remaining}] front_synced must be true: {body}"
         );
         assert_eq!(
             p_cold
@@ -8493,7 +8488,7 @@ fn bug_cloud_dr_27bcd_retire_isolation_mixed_legacy_days_and_cold_catalog_scan_f
 }
 
 #[test]
-fn bug_cloud_budget_27e_provision_and_scoring_propagate_503_backend_budget() {
+fn budget_provision_and_scoring_propagate_503_backend_budget() {
     use fastly_log_analytics::{admin, http::Request};
     use std::collections::BTreeSet;
 
@@ -8523,7 +8518,7 @@ fn bug_cloud_budget_27e_provision_and_scoring_propagate_503_backend_budget() {
         );
         assert!(
             matches!(resp.status, 200 | 503),
-            "BUG-CLOUD-BUDGET-27E: provision/execute at budget={budget} returned {} instead of 200/503: {}",
+            "provision/execute at budget={budget} returned {} instead of 200/503: {}",
             resp.status,
             String::from_utf8_lossy(&resp.body)
         );
@@ -8551,7 +8546,7 @@ fn bug_cloud_budget_27e_provision_and_scoring_propagate_503_backend_budget() {
         );
         assert!(
             matches!(resp.status, 200 | 503),
-            "BUG-CLOUD-BUDGET-27E: scoring/enable at budget={budget} returned {} instead of 200/503: {}",
+            "scoring/enable at budget={budget} returned {} instead of 200/503: {}",
             resp.status,
             String::from_utf8_lossy(&resp.body)
         );
@@ -8559,7 +8554,7 @@ fn bug_cloud_budget_27e_provision_and_scoring_propagate_503_backend_budget() {
 }
 
 #[test]
-fn bug_cloud_dr_28ac_reverse_manifest_keys_scale_past_1000_hex_and_foreign_manifests() {
+fn dr_reverse_manifest_keys_scale_past_1000_hex_and_foreign_manifests() {
     use fastly_log_analytics::ingest;
     use std::collections::BTreeSet;
     use std::sync::atomic::Ordering;
@@ -8683,19 +8678,19 @@ fn bug_cloud_dr_28ac_reverse_manifest_keys_scale_past_1000_hex_and_foreign_manif
     assert_eq!(stale_rec["ok"], true);
     assert_eq!(
         stale_rec["catalog_generation"], 2,
-        "BUG-CLOUD-DR-28A: stale dr_state with >1,000 hex objects missed Gen 2 reset manifest: {stale_rec}"
+        "stale dr_state with >1,000 hex objects missed Gen 2 reset manifest: {stale_rec}"
     );
     let stale_head =
         catalog::head(&p_stale.adapter.records()[ingest::WATERMARK_KEY].value).unwrap();
     assert_eq!(
         stale_head.statistics.values().map(|s| s.rows).sum::<u64>(),
         0,
-        "BUG-CLOUD-DR-28A: pre-reset rows resurrected!"
+        "pre-reset rows resurrected!"
     );
     let rum_wm = &p_stale.adapter.records()[&ingest::watermark_key("rum")].value;
     assert!(
         rum_wm.get("rum_stats").is_none(),
-        "BUG-CLOUD-DR-28A: pre-reset rum_stats resurrected: {rum_wm}"
+        "pre-reset rum_stats resurrected: {rum_wm}"
     );
 
     // 1B. Cold-start catalog_scan at remaining = 24 with 1,005 hex objects must achieve front_synced == true and Gen 2:
@@ -8739,7 +8734,7 @@ fn bug_cloud_dr_28ac_reverse_manifest_keys_scale_past_1000_hex_and_foreign_manif
     assert_eq!(cold24_body["catalog_generation"], 2);
     assert_eq!(cold24_body["front_synced"], true, "{cold24_body}");
 
-    // 2. >1,000 manifests (both service-scoped reverse-gen AND pre-Iter29 ascending manifest-{:020}-):
+    // 2. >1,000 manifests (both service-scoped reverse-gen AND legacy ascending manifest-{:020}-):
     for use_legacy_keys in [false, true] {
         let p_m1005 = Platform::new();
         p_m1005.adapter.seed_resource(
@@ -8799,11 +8794,11 @@ fn bug_cloud_dr_28ac_reverse_manifest_keys_scale_past_1000_hex_and_foreign_manif
         );
         assert_eq!(
             rec_1005["catalog_generation"], 1005,
-            "BUG-CLOUD-DR-28A (legacy={use_legacy_keys}): >1,000 manifests missed Gen 1005: {rec_1005}"
+            ">1,000 manifests missed Gen 1005: {rec_1005}"
         );
     }
 
-    // 3. BUG-CLOUD-DR-28C: Shared bucket with 35 higher-generation foreign legacy manifests + foreign rev manifests
+    // 3. Shared bucket with 35 higher-generation foreign legacy manifests + foreign rev manifests
     // must NOT starve own catalog manifest OR own Delete Data reset manifest:
     let p_shared = Platform::new();
     p_shared.clock.store(p_hex.now() + 60, Ordering::SeqCst);
@@ -8859,7 +8854,7 @@ fn bug_cloud_dr_28ac_reverse_manifest_keys_scale_past_1000_hex_and_foreign_manif
     assert_eq!(shared_rec["ok"], true);
     assert_eq!(
         shared_rec["catalog_generation"], 2,
-        "BUG-CLOUD-DR-28C: foreign higher-gen manifests starved own reset manifest recovery: {shared_rec}"
+        "foreign higher-gen manifests starved own reset manifest recovery: {shared_rec}"
     );
     assert_eq!(shared_rec["front_synced"], true);
     let shared_head =
@@ -8871,7 +8866,7 @@ fn bug_cloud_dr_28ac_reverse_manifest_keys_scale_past_1000_hex_and_foreign_manif
 }
 
 #[test]
-fn bug_cloud_dr_28b_legacy_day_verifies_all_blocks_avoids_clobber_and_filters_retention() {
+fn dr_legacy_day_verifies_all_blocks_avoids_clobber_and_filters_retention() {
     use fastly_log_analytics::ingest;
 
     struct RichGuard;
@@ -8962,7 +8957,7 @@ fn bug_cloud_dr_28b_legacy_day_verifies_all_blocks_avoids_clobber_and_filters_re
     );
     assert_eq!(
         splice_rec["source"], "minimal",
-        "BUG-CLOUD-DR-28B: spliced multi-hour legacy Day with foreign block must be rejected: {splice_rec}"
+        "spliced multi-hour legacy Day with foreign block must be rejected: {splice_rec}"
     );
     assert!(splice_rec["catalog_generation"].is_null());
 
@@ -9070,13 +9065,13 @@ fn bug_cloud_dr_28b_legacy_day_verifies_all_blocks_avoids_clobber_and_filters_re
     assert_eq!(clob_rec["ok"], true);
     assert!(
         clob_rec["catalog_generation"].is_number(),
-        "BUG-CLOUD-DR-28B: p_clob failed to recover catalog_head: {clob_rec}"
+        "p_clob failed to recover catalog_head: {clob_rec}"
     );
     let clob_head = catalog::head(&p_clob.adapter.records()[ingest::WATERMARK_KEY].value).unwrap();
     assert_eq!(
         clob_head.days.get(&active_day).map(String::as_str),
         Some(own_d2),
-        "BUG-CLOUD-DR-28B: higher-gen foreign legacy Day clobbered own legacy Day: {:?}",
+        "higher-gen foreign legacy Day clobbered own legacy Day: {:?}",
         clob_head.days
     );
     assert!(
@@ -9091,7 +9086,7 @@ fn bug_cloud_dr_28b_legacy_day_verifies_all_blocks_avoids_clobber_and_filters_re
 }
 
 #[test]
-fn bug_cloud_outbox_dr_28d_recover_and_reprovision_preserve_audit_outbox_and_flush_continuity() {
+fn dr_recover_and_reprovision_preserve_audit_outbox_and_flush_continuity() {
     use fastly_log_analytics::telemetry::{
         flush::{log_flush, FlushStatus, FlushTarget},
         schema::from_parquet,
@@ -9209,7 +9204,7 @@ fn bug_cloud_outbox_dr_28d_recover_and_reprovision_preserve_audit_outbox_and_flu
         let post_svc = &p.adapter.records()["svc:fixtureService"].value;
         assert!(
             post_svc["_audit_outbox_base"].as_u64().unwrap_or(0) >= pre_base,
-            "BUG-CLOUD-OUTBOX-DR-28D ({mode}): _audit_outbox_base was wiped: {post_svc}"
+            "_audit_outbox_base was wiped: {post_svc}"
         );
         let outbox_arr = post_svc["_audit_outbox"]
             .as_array()
@@ -9223,7 +9218,7 @@ fn bug_cloud_outbox_dr_28d_recover_and_reprovision_preserve_audit_outbox_and_flu
                 e["event"].as_str() == Some("job.completed")
                     && e["job_id"].as_str() == Some(td_job_id.as_str())
             }),
-            "BUG-CLOUD-OUTBOX-DR-28D ({mode}): unarchived teardown audit entries were wiped: {outbox_arr:?}"
+            "unarchived teardown audit entries were wiped: {outbox_arr:?}"
         );
         if mode == "recover" {
             assert!(outbox_events.contains(&"service.recovered"));
@@ -9233,7 +9228,7 @@ fn bug_cloud_outbox_dr_28d_recover_and_reprovision_preserve_audit_outbox_and_flu
                     e["event"].as_str() == Some("job.started")
                         && e["job_id"].as_str() == Some(reprov_job_id.as_str())
                 }),
-                "BUG-CLOUD-OUTBOX-DR-28D (reprovision): job.started provision entry missing: {outbox_arr:?}"
+                "job.started provision entry missing: {outbox_arr:?}"
             );
         }
 
@@ -9276,7 +9271,7 @@ fn bug_cloud_outbox_dr_28d_recover_and_reprovision_preserve_audit_outbox_and_flu
         let archived_after = count_audit_rows(&p);
         assert!(
             archived_after >= archived_before + 3,
-            "BUG-CLOUD-OUTBOX-DR-28D ({mode}): post-{mode} log_flush blackholed admin_audit rows ({archived_before} -> {archived_after})"
+            "post-{mode} log_flush blackholed admin_audit rows ({archived_before} -> {archived_after})"
         );
     }
 
@@ -9307,7 +9302,7 @@ fn bug_cloud_outbox_dr_28d_recover_and_reprovision_preserve_audit_outbox_and_flu
 }
 
 #[test]
-fn bug_cloud_budget_28e_scorer_store_5xx_and_teardown_503_propagation() {
+fn budget_scorer_store_5xx_and_teardown_503_propagation() {
     use fastly_log_analytics::{admin, http::Request};
     use std::collections::BTreeSet;
 
@@ -9343,7 +9338,7 @@ fn bug_cloud_budget_28e_scorer_store_5xx_and_teardown_503_propagation() {
         );
         assert!(
             matches!(resp.status, 200 | 503),
-            "BUG-CLOUD-BUDGET-28A/28B: non-destructive teardown at budget={budget} returned {} instead of 200/503: {}",
+            "non-destructive teardown at budget={budget} returned {} instead of 200/503: {}",
             resp.status,
             String::from_utf8_lossy(&resp.body)
         );
@@ -9441,7 +9436,7 @@ fn bug_cloud_budget_28e_scorer_store_5xx_and_teardown_503_propagation() {
         let orig_mat_id = orig_mat["id"].as_str().unwrap().to_owned();
 
         // Inject upstream 5xx (520 CDN/gateway error, which api_status returns directly as Ok((520, {})))
-        // on fault_path — before BUG-CLOUD-BUDGET-28E fix, scoring.rs treated non-2xx as an empty store list
+        // on fault_path — previously, scoring.rs treated non-2xx as an empty store list
         // and created duplicate stores!
         p_sc.api_faults.lock().unwrap().push(ApiFault {
             method: "GET",
@@ -9457,7 +9452,7 @@ fn bug_cloud_budget_28e_scorer_store_5xx_and_teardown_503_propagation() {
         );
         assert_eq!(
             step_5xx["job"]["status"], "failed",
-            "BUG-CLOUD-BUDGET-28E: scorer_stores treated 520 on {fault_path} as empty store list and created duplicates: {step_5xx}"
+            "scorer_stores treated 520 on {fault_path} as empty store list and created duplicates: {step_5xx}"
         );
         assert_eq!(step_5xx["job"]["error"], "store_lookup_failed");
         assert_eq!(step_5xx["job"]["step"], "scorer_stores");
@@ -9469,18 +9464,18 @@ fn bug_cloud_budget_28e_scorer_store_5xx_and_teardown_503_propagation() {
         let final_sc = &p_sc.adapter.records()["svc:fixtureService"].value["scoring"];
         assert_eq!(
             final_sc["scoring_keys_store_id"], orig_keys_id,
-            "BUG-CLOUD-BUDGET-28E ({fault_path}): orphaned original scoring_keys store!"
+            "orphaned original scoring_keys store!"
         );
         assert_eq!(final_sc["scoring_config_store_id"], orig_cfg_id);
         assert_eq!(
             final_sc["scoring_matrix_store_id"], orig_mat_id,
-            "BUG-CLOUD-BUDGET-28E ({fault_path}): orphaned original scoring_matrix store!"
+            "orphaned original scoring_matrix store!"
         );
     }
 }
 
 #[test]
-fn bug_cloud_catalog_28f_paused_prepare_reserving_preserves_exact_pre_batch_parents() {
+fn catalog_paused_prepare_reserving_preserves_exact_pre_batch_parents() {
     use fastly_log_analytics::ingest::{self, storage::Store};
     use std::sync::atomic::Ordering;
 
@@ -9630,7 +9625,7 @@ fn bug_cloud_catalog_28f_paused_prepare_reserving_preserves_exact_pre_batch_pare
     for (hr, parent_ref) in &paused_m.parents {
         assert_eq!(
             parent_ref.generation, 1,
-            "BUG-CLOUD-CATALOG-28F: hour {hr} self-parented to Generation {} instead of Generation 1!",
+            "hour {hr} self-parented to Generation {} instead of Generation 1!",
             parent_ref.generation
         );
     }
@@ -9647,7 +9642,7 @@ fn bug_cloud_catalog_28f_paused_prepare_reserving_preserves_exact_pre_batch_pare
 }
 
 #[test]
-fn bug_cloud_dr_29a_cold_start_inspected_active_reserve_sweep_20_to_32() {
+fn dr_cold_start_inspected_active_reserve_sweep_20_to_32() {
     use fastly_log_analytics::{admin, http::Request};
     use std::collections::BTreeSet;
 
@@ -9759,7 +9754,7 @@ fn bug_cloud_dr_29a_cold_start_inspected_active_reserve_sweep_20_to_32() {
         let body_str = String::from_utf8_lossy(&resp.body);
         assert_eq!(
             resp.status, 200,
-            "BUG-CLOUD-DR-29A: cold-start recover failed at budget={budget} with status={}: {body_str}",
+            "cold-start recover failed at budget={budget} with status={}: {body_str}",
             resp.status
         );
         let body: Value = serde_json::from_slice(&resp.body).unwrap();
@@ -9767,7 +9762,7 @@ fn bug_cloud_dr_29a_cold_start_inspected_active_reserve_sweep_20_to_32() {
         if budget >= 22 {
             assert_eq!(
                 body["catalog_generation"], 1,
-                "BUG-CLOUD-DR-29A: expected catalog_generation == 1 at budget={budget}, got {body}"
+                "expected catalog_generation == 1 at budget={budget}, got {body}"
             );
         }
         assert!(
@@ -9781,14 +9776,14 @@ fn bug_cloud_dr_29a_cold_start_inspected_active_reserve_sweep_20_to_32() {
         if budget >= 24 {
             assert_eq!(
                 body["front_synced"], true,
-                "BUG-CLOUD-DR-29A: expected front_synced == true at budget={budget}, got {body}"
+                "expected front_synced == true at budget={budget}, got {body}"
             );
         }
     }
 }
 
 #[test]
-fn bug_cloud_outbox_dr_29abc_provision_recover_compaction_and_outbox_limit() {
+fn dr_outbox_provision_recover_compaction_and_outbox_limit() {
     use fastly_log_analytics::{
         ingest::storage::Store,
         telemetry::{
@@ -10084,7 +10079,7 @@ fn bug_cloud_outbox_dr_29abc_provision_recover_compaction_and_outbox_limit() {
         assert_eq!(
             audit_rows.len(),
             61,
-            "BUG-CLOUD-OUTBOX-DR-29A-2: log_compact dropped colliding post-reset rows!"
+            "-2: log_compact dropped colliding post-reset rows!"
         );
         assert_eq!(unique_ids.len(), 61);
     }
@@ -10105,7 +10100,7 @@ fn bug_cloud_outbox_dr_29abc_provision_recover_compaction_and_outbox_limit() {
         assert_eq!(
             p_prov.adapter.records()["svc:fixtureService"].value["_audit_outbox_base"].as_u64(),
             Some(58),
-            "BUG-CLOUD-OUTBOX-DR-29A-3: provision with previous == None ignored surviving logs:cursor:fixtureService!"
+            "-3: provision with previous == None ignored surviving logs:cursor:fixtureService!"
         );
     }
 
@@ -10219,7 +10214,7 @@ fn bug_cloud_outbox_dr_29abc_provision_recover_compaction_and_outbox_limit() {
         assert_eq!(
             p_dr.adapter.records()["svc:fixtureService"].value["_audit_outbox_base"].as_u64(),
             Some(58),
-            "BUG-CLOUD-OUTBOX-DR-29B: cold-start dr::recover skipped logs:cursor:fixtureService in mixed shared bucket!"
+            "cold-start dr::recover skipped logs:cursor:fixtureService in mixed shared bucket!"
         );
     }
 
@@ -10277,7 +10272,7 @@ fn bug_cloud_outbox_dr_29abc_provision_recover_compaction_and_outbox_limit() {
         assert_eq!(
             reprov_resp.status,
             409,
-            "BUG-CLOUD-OUTBOX-DR-29C: provision over torn_down bypassed AUDIT_OUTBOX_LIMIT: {}",
+            "provision over torn_down bypassed AUDIT_OUTBOX_LIMIT: {}",
             String::from_utf8_lossy(&reprov_resp.body)
         );
         let reprov_body: Value = serde_json::from_slice(&reprov_resp.body).unwrap();
@@ -10300,14 +10295,14 @@ fn bug_cloud_outbox_dr_29abc_provision_recover_compaction_and_outbox_limit() {
         let after_dr = &p_lim.adapter.records()["svc:fixtureService"].value;
         assert_eq!(
             after_dr["_audit_outbox"][0]["event"], "unarchived.0",
-            "BUG-CLOUD-OUTBOX-DR-29C: dr::recover drained unarchived.0!"
+            "dr::recover drained unarchived.0!"
         );
         assert_eq!(after_dr["_audit_outbox"].as_array().unwrap().len(), 4097);
     }
 }
 
 #[test]
-fn bug_cloud_dr_30abc_delete_data_saved_views_no_front_cursor_and_post_reset_4120_sweeps() {
+fn dr_delete_data_saved_views_no_front_cursor_and_post_reset_4120_sweeps() {
     use fastly_log_analytics::{admin, http::Request, ingest::storage::Store};
     use sha2::{Digest, Sha256};
     use std::collections::BTreeSet;
@@ -10379,7 +10374,7 @@ fn bug_cloud_dr_30abc_delete_data_saved_views_no_front_cursor_and_post_reset_412
         (d_key.to_string(), m1_key)
     };
 
-    // 1. 1B-i (BUG-CLOUD-DR-30A & 30B): End-to-end Delete Data (default rum.enabled == false) -> dr::sync_best_effort
+    // 1. 1B-i (& 30B): End-to-end Delete Data (default rum.enabled == false) -> dr::sync_best_effort
     // -> cold-start dr::recover across budget = 1..=32 (0 partial KV writes on 503, 200 OK across 16..=32,
     // front_synced == true across 20..=32, surviving logs:cursor:fixtureService seeded to 58 across 21..=32):
     {
@@ -10501,7 +10496,7 @@ fn bug_cloud_dr_30abc_delete_data_saved_views_no_front_cursor_and_post_reset_412
                 assert_eq!(resp.status, 503, "unexpected status at budget={budget}");
                 assert!(
                     budget <= 21,
-                    "BUG-CLOUD-DR-30A (1B-i): post-Delete-Data recover failed at budget={budget}: {}",
+                    "post-Delete-Data recover failed at budget={budget}: {}",
                     String::from_utf8_lossy(&resp.body)
                 );
                 for k in [
@@ -10513,7 +10508,7 @@ fn bug_cloud_dr_30abc_delete_data_saved_views_no_front_cursor_and_post_reset_412
                 ] {
                     assert!(
                         !recs.contains_key(k),
-                        "BUG-CLOUD-DR-30A (1B-i): partial KV write to {k} on 503 at budget={budget}"
+                        "partial KV write to {k} on 503 at budget={budget}"
                     );
                 }
             } else {
@@ -10530,14 +10525,14 @@ fn bug_cloud_dr_30abc_delete_data_saved_views_no_front_cursor_and_post_reset_412
                     assert_eq!(
                         recs["svc:fixtureService"].value["_audit_outbox_base"].as_u64(),
                         Some(58),
-                        "BUG-CLOUD-OUTBOX-DR-30B: missing cursor seeding at budget={budget}"
+                        "missing cursor seeding at budget={budget}"
                     );
                 }
             }
         }
     }
 
-    // 2. 1A (BUG-CLOUD-DR-30A & 30B): Cold-start dr_state with non-empty SavedViews across budget = 1..=32:
+    // 2. 1A (& 30B): Cold-start dr_state with non-empty SavedViews across budget = 1..=32:
     {
         let day_ts = 1_799_971_200i64;
         for budget in 1..=32u32 {
@@ -10652,7 +10647,7 @@ fn bug_cloud_dr_30abc_delete_data_saved_views_no_front_cursor_and_post_reset_412
         }
     }
 
-    // 3. 2B-4 (BUG-CLOUD-OUTBOX-DR-30B): dr_state + !has_front_dicts cursor seeding across budget = 20..=32:
+    // 3. 2B-4 (): dr_state + !has_front_dicts cursor seeding across budget = 20..=32:
     {
         struct NoFrontPlatform<'a>(&'a Platform);
         impl SetupStores for NoFrontPlatform<'_> {
@@ -10799,13 +10794,13 @@ fn bug_cloud_dr_30abc_delete_data_saved_views_no_front_cursor_and_post_reset_412
                 assert_eq!(
                     p.adapter.records()["svc:fixtureService"].value["_audit_outbox_base"].as_u64(),
                     Some(58),
-                    "BUG-CLOUD-OUTBOX-DR-30B (2B-4): !has_front_dicts missed cursor seeding at budget={budget}"
+                    "!has_front_dicts missed cursor seeding at budget={budget}"
                 );
             }
         }
     }
 
-    // 4. 2C-adv1 & 2C-adv2 (BUG-CLOUD-OUTBOX-DR-30C):
+    // 4. 2C-adv1 & 2C-adv2 ():
     // 2C-adv1: 4120 unarchived post-reset entries (base = 0, cursor.svc_outbox_archived = 5000, svc_last_base = 100)
     // -> 409 audit_archive_required with 0 KV writes and 0 Secret Store writes!
     // 2C-adv2: 4120 entries where 100 are genuinely archived (base = 0, cursor.svc_outbox_archived = 100, matching svc_zero_anchor)
@@ -10883,7 +10878,7 @@ fn bug_cloud_dr_30abc_delete_data_saved_views_no_front_cursor_and_post_reset_412
         assert_eq!(
             resp_adv1.status,
             409,
-            "BUG-CLOUD-OUTBOX-DR-30C (2C-adv1): post-reset 4120 unarchived outbox bypassed 409! got {}: {}",
+            "post-reset 4120 unarchived outbox bypassed 409! got {}: {}",
             resp_adv1.status,
             String::from_utf8_lossy(&resp_adv1.body)
         );
@@ -11000,7 +10995,7 @@ fn bug_cloud_dr_30abc_delete_data_saved_views_no_front_cursor_and_post_reset_412
             assert_eq!(
                 resp_adv2.status,
                 200,
-                "BUG-CLOUD-OUTBOX-DR-30C (2C-adv2) failed at budget={budget}: {}",
+                "(2C-adv2) failed at budget={budget}: {}",
                 String::from_utf8_lossy(&resp_adv2.body)
             );
             let after2 = &p_adv2.adapter.records()["svc:fixtureService"].value;
@@ -11023,7 +11018,7 @@ fn bug_cloud_dr_30abc_delete_data_saved_views_no_front_cursor_and_post_reset_412
 }
 
 #[test]
-fn bug_cloud_dr_31abc_outbox_31b_and_scoring_u3_monotonic() {
+fn dr_outbox_monotonic_and_scoring_u3_monotonic() {
     use fastly_log_analytics::{admin, http::Request, ingest};
     use sha2::{Digest, Sha256};
     use std::collections::BTreeSet;
@@ -11052,7 +11047,7 @@ fn bug_cloud_dr_31abc_outbox_31b_and_scoring_u3_monotonic() {
         hex::encode(Sha256::digest(canonical.to_string().as_bytes()))
     };
 
-    // 1. BUG-CLOUD-OUTBOX-DR-31B: torn_down svc with raw_base = 0, len = 4120, matching svc_zero_anchor,
+    // 1. torn_down svc with raw_base = 0, len = 4120, matching svc_zero_anchor,
     //    cursor.svc_outbox_archived = 5000 (> 0 + 4120 rollback/truncation) -> MUST reject 409 audit_archive_required
     //    with 0 KV writes and 0 Secret Store writes (NEVER drain 25 entries & return 200 OK!).
     {
@@ -11131,7 +11126,7 @@ fn bug_cloud_dr_31abc_outbox_31b_and_scoring_u3_monotonic() {
         assert_eq!(
             resp.status,
             409,
-            "BUG-CLOUD-OUTBOX-DR-31B: rollback/truncation with matching anchor (archived=5000 > 0+4120) must return 409 audit_archive_required, got {}: {}",
+            "rollback/truncation with matching anchor (archived=5000 > 0+4120) must return 409 audit_archive_required, got {}: {}",
             resp.status,
             String::from_utf8_lossy(&resp.body)
         );
@@ -11146,7 +11141,7 @@ fn bug_cloud_dr_31abc_outbox_31b_and_scoring_u3_monotonic() {
         });
         assert!(
             kv_writes.is_empty(),
-            "BUG-CLOUD-OUTBOX-DR-31B: 0 KV writes allowed on 409, got {kv_writes:?}"
+            "0 KV writes allowed on 409, got {kv_writes:?}"
         );
         assert_eq!(
             p.adapter.secret("fastly_token.fixtureService").unwrap(),
@@ -11158,7 +11153,7 @@ fn bug_cloud_dr_31abc_outbox_31b_and_scoring_u3_monotonic() {
         );
     }
 
-    // 2. BUG-CLOUD-DR-31A: Zero partial KV writes before 409 resource_name_collision AND never skip
+    // 2. Zero partial KV writes before 409 resource_name_collision AND never skip
     //    collision inspection at tight budget! Verify BOTH u=2 and u=3 (API-token-only)
     //    at production budget=32 AND tight budget=1..=32.
     for u_count in [2u32, 3u32] {
@@ -11240,13 +11235,13 @@ fn bug_cloud_dr_31abc_outbox_31b_and_scoring_u3_monotonic() {
             assert_ne!(
                 resp.status,
                 200,
-                "BUG-CLOUD-DR-31A [u={u_count}, budget={budget}]: colliding endpoint bypassed inspection and returned 200 OK!"
+                "[u={u_count}, budget={budget}]: colliding endpoint bypassed inspection and returned 200 OK!"
             );
             if budget >= 24 {
                 assert_eq!(
                     resp.status,
                     409,
-                    "BUG-CLOUD-DR-31A [u={u_count}, budget={budget}]: expected 409 resource_name_collision, got {}: {}",
+                    "[u={u_count}, budget={budget}]: expected 409 resource_name_collision, got {}: {}",
                     resp.status,
                     String::from_utf8_lossy(&resp.body)
                 );
@@ -11255,7 +11250,7 @@ fn bug_cloud_dr_31abc_outbox_31b_and_scoring_u3_monotonic() {
             } else {
                 assert!(
                     matches!(resp.status, 409 | 503),
-                    "BUG-CLOUD-DR-31A [u={u_count}, budget={budget}]: expected 409 or 503, got {}",
+                    "[u={u_count}, budget={budget}]: expected 409 or 503, got {}",
                     resp.status
                 );
             }
@@ -11269,14 +11264,14 @@ fn bug_cloud_dr_31abc_outbox_31b_and_scoring_u3_monotonic() {
             ] {
                 assert!(
                     !recs.contains_key(k),
-                    "BUG-CLOUD-DR-31A [u={u_count}, budget={budget}]: partial KV write to {k} before {}",
+                    "[u={u_count}, budget={budget}]: partial KV write to {k} before {}",
                     resp.status
                 );
             }
         }
     }
 
-    // 3. BUG-CLOUD-DR-31B: Stale pre-Delete-Data dr_state.catalog_head where old manifest is deleted
+    // 3. Stale pre-Delete-Data dr_state.catalog_head where old manifest is deleted
     //    (dr_manifest_missing == true) and FOS only has reset manifest gen=2 (reset_at = 1_800_000_000):
     //    Across budget = 1..=32, NEVER return 200 OK without clamping floor_key, rum_floor_key, and reset_at!
     {
@@ -11381,7 +11376,7 @@ fn bug_cloud_dr_31abc_outbox_31b_and_scoring_u3_monotonic() {
                 ] {
                     assert!(
                         !recs.contains_key(k),
-                        "BUG-CLOUD-DR-31B [budget={budget}]: partial KV write to {k} on 503"
+                        "[budget={budget}]: partial KV write to {k} on 503"
                     );
                 }
             } else {
@@ -11391,31 +11386,31 @@ fn bug_cloud_dr_31abc_outbox_31b_and_scoring_u3_monotonic() {
                 // Even at tight budget, if scan ran and saw dr_manifest_missing, catalog_head cannot be None!
                 if wm.get("catalog").is_none() || wm["catalog"].is_null() {
                     panic!(
-                        "BUG-CLOUD-DR-31B [budget={budget}]: dr_manifest_missing cleared catalog_head and returned 200 OK without clamping deleted raw logs! wm={wm}"
+                        "[budget={budget}]: dr_manifest_missing cleared catalog_head and returned 200 OK without clamping deleted raw logs! wm={wm}"
                     );
                 }
                 if budget >= 24 {
                     assert_eq!(
                         wm["floor_key"].as_str(),
                         Some(expected_floor),
-                        "BUG-CLOUD-DR-31B [budget={budget}]: floor_key not clamped to reset_at"
+                        "[budget={budget}]: floor_key not clamped to reset_at"
                     );
                     assert_eq!(
                         recs["ingest:rum:watermark"].value["floor_key"].as_str(),
                         Some(expected_rum_floor),
-                        "BUG-CLOUD-DR-31B [budget={budget}]: rum_floor_key not clamped to reset_at"
+                        "[budget={budget}]: rum_floor_key not clamped to reset_at"
                     );
                     assert_eq!(
                         wm["catalog"]["reset_at"].as_i64(),
                         Some(reset_at),
-                        "BUG-CLOUD-DR-31B [budget={budget}]: reset_at missing"
+                        "[budget={budget}]: reset_at missing"
                     );
                 }
             }
         }
     }
 
-    // 4. BUG-CLOUD-DR-31C: Cold start with views:<sid> ABSENT and ingest:watermark PRE-EXISTING STALE
+    // 4. Cold start with views:<sid> ABSENT and ingest:watermark PRE-EXISTING STALE
     //    across budget = 1..=32 -> 0 partial KV writes on EVERY 503 (views:<sid> must NOT be written!).
     {
         let head = Head {
@@ -11489,20 +11484,20 @@ fn bug_cloud_dr_31abc_outbox_31b_and_scoring_u3_monotonic() {
                 assert_eq!(resp.status, 503, "31C budget={budget}");
                 assert!(
                     !recs.contains_key("views:fixtureService"),
-                    "BUG-CLOUD-DR-31C [budget={budget}]: partial KV write to views:fixtureService on 503!"
+                    "[budget={budget}]: partial KV write to views:fixtureService on 503!"
                 );
                 assert!(
                     !recs.contains_key("svc:fixtureService"),
-                    "BUG-CLOUD-DR-31C [budget={budget}]: partial KV write to svc:fixtureService on 503!"
+                    "[budget={budget}]: partial KV write to svc:fixtureService on 503!"
                 );
                 assert!(
                     !recs.contains_key("admin:install"),
-                    "BUG-CLOUD-DR-31C [budget={budget}]: partial KV write to admin:install on 503!"
+                    "[budget={budget}]: partial KV write to admin:install on 503!"
                 );
                 assert_eq!(
                     recs[ingest::WATERMARK_KEY].value["floor_key"],
                     "raw/request/year=2025/month=01/day=01/hour=00/minute=00/",
-                    "BUG-CLOUD-DR-31C [budget={budget}]: stale ingest:watermark mutated on 503!"
+                    "[budget={budget}]: stale ingest:watermark mutated on 503!"
                 );
             }
         }
@@ -11995,7 +11990,7 @@ fn bug_cloud_dr_31abc_outbox_31b_and_scoring_u3_monotonic() {
 }
 
 #[test]
-fn bug_cloud_dr_33a_gce_catalog_budget_monotonic_and_outbox_epoch() {
+fn dr_catalog_budget_monotonic_and_outbox_epoch() {
     use fastly_log_analytics::{admin, http::Request, ingest};
     use sha2::{Digest, Sha256};
     use std::collections::{BTreeMap, BTreeSet};
@@ -12360,7 +12355,7 @@ fn bug_cloud_dr_33a_gce_catalog_budget_monotonic_and_outbox_epoch() {
         assert_eq!(after_svc["_audit_outbox"][0]["event"], "ev.0");
     }
 
-    // === 2. [V-2C]: GCE coexistence /snippet & /condition NEVER silently skipped on tight budget ===
+    // === 2. active-version: GCE coexistence /snippet & /condition NEVER silently skipped on tight budget ===
     for (gce_kind, minimal) in [
         ("attach_condition_real", false),
         ("foreign_primary_plus_capture_snippets", false),
@@ -12502,24 +12497,24 @@ fn bug_cloud_dr_33a_gce_catalog_budget_monotonic_and_outbox_epoch() {
                                 .unwrap_or("managed(default)");
                             assert_eq!(
                                 cap, "attached",
-                                "[V-2C:{gce_kind}:minimal=true] sc={with_scoring} n_keys={n_keys} b={budget}: wrong capture={cap}"
+                                "[active-version:{gce_kind}:minimal=true] sc={with_scoring} n_keys={n_keys} b={budget}: wrong capture={cap}"
                             );
                         } else {
                             assert_eq!(resp.status, 503);
                             assert!(
                                 recs.is_empty(),
-                                "[V-2C:{gce_kind}:minimal=true] sc={with_scoring} n_keys={n_keys} b={budget}: 503 leaked KV writes"
+                                "[active-version:{gce_kind}:minimal=true] sc={with_scoring} n_keys={n_keys} b={budget}: 503 leaked KV writes"
                             );
                         }
                     } else {
                         assert!(
                             matches!(resp.status, 409 | 503),
-                            "[V-2C:{gce_kind}:minimal=false] sc={with_scoring} n_keys={n_keys} b={budget}: 409_BYPASS HTTP {}!",
+                            "[active-version:{gce_kind}:minimal=false] sc={with_scoring} n_keys={n_keys} b={budget}: 409_BYPASS HTTP {}!",
                             resp.status
                         );
                         assert!(
                             recs.is_empty(),
-                            "[V-2C:{gce_kind}:minimal=false] sc={with_scoring} n_keys={n_keys} b={budget}: {} leaked KV writes",
+                            "[active-version:{gce_kind}:minimal=false] sc={with_scoring} n_keys={n_keys} b={budget}: {} leaked KV writes",
                             resp.status
                         );
                     }
@@ -12528,7 +12523,7 @@ fn bug_cloud_dr_33a_gce_catalog_budget_monotonic_and_outbox_epoch() {
         }
     }
 
-    // === 3. [STRICT-2B]: Stale dr_state + post-reset manifest NEVER resurrected across all 3 scenarios ===
+    // === 3. reset-fence: Stale dr_state + post-reset manifest NEVER resurrected across all 3 scenarios ===
     for (label, page_size, use_legacy_manifests) in [
         ("non_trunc_reset_present", 1000usize, false),
         ("trunc_expected_deleted_reset_present", 2usize, false),
@@ -12668,7 +12663,7 @@ fn bug_cloud_dr_33a_gce_catalog_budget_monotonic_and_outbox_epoch() {
                 if resp.status == 503 {
                     assert!(
                         recs.is_empty(),
-                        "[STRICT-2B:{label}] front={with_front} b={budget}: 503 leaked KV writes"
+                        "[reset-fence:{label}] front={with_front} b={budget}: 503 leaked KV writes"
                     );
                 } else {
                     assert_eq!(resp.status, 200);
@@ -12688,11 +12683,11 @@ fn bug_cloud_dr_33a_gce_catalog_budget_monotonic_and_outbox_epoch() {
                     assert_eq!(
                         cat_gen,
                         Some(11),
-                        "[STRICT-2B:{label}] front={with_front} b={budget}: stale dr_state resurrected (cat_gen={cat_gen:?})"
+                        "[reset-fence:{label}] front={with_front} b={budget}: stale dr_state resurrected (cat_gen={cat_gen:?})"
                     );
                     assert!(
                         !has_stale_days && !has_stale_rum && floor_clamped,
-                        "[STRICT-2B:{label}] front={with_front} b={budget}: stale_days={has_stale_days} stale_rum={has_stale_rum} floor_clamped={floor_clamped}"
+                        "[reset-fence:{label}] front={with_front} b={budget}: stale_days={has_stale_days} stale_rum={has_stale_rum} floor_clamped={floor_clamped}"
                     );
                     control_ok = true;
                 }
@@ -12700,7 +12695,7 @@ fn bug_cloud_dr_33a_gce_catalog_budget_monotonic_and_outbox_epoch() {
         }
         assert!(
             control_ok,
-            "[STRICT-2B:{label}] control at budget=32 must succeed"
+            "[reset-fence:{label}] control at budget=32 must succeed"
         );
     }
 
@@ -12881,7 +12876,7 @@ fn bug_cloud_dr_33a_gce_catalog_budget_monotonic_and_outbox_epoch() {
         }
     }
 
-    // === 5. [STRICT-2E]: Job step call_cap == 24 invariant ===
+    // === 5. [job-call-cap]: Job step call_cap == 24 invariant ===
     {
         let p = Platform::new();
         let prov = p.provision();
@@ -12910,7 +12905,7 @@ fn bug_cloud_dr_33a_gce_catalog_budget_monotonic_and_outbox_epoch() {
         }
         assert!(
             max_step_calls <= 24,
-            "[STRICT-2E] job step exceeded call_cap=24: used {max_step_calls}"
+            "[job-call-cap] job step exceeded call_cap=24: used {max_step_calls}"
         );
     }
 }
@@ -13118,7 +13113,7 @@ fn rt_d1_d2_d3_d4_cloud_dr_monotonic_fail_closed_catalog_and_outbox() {
         hex::encode(hasher.finalize())
     };
 
-    // === 1. [RT-D1]: Exhaustive monotonicity sweep budget=1..=32 x 3^u (u=1,2,3) x 5 configs ===
+    // === 1. [monotonicity]: Exhaustive monotonicity sweep budget=1..=32 x 3^u (u=1,2,3) x 5 configs ===
     {
         let m_ingest =
             "processed/_catalog/manifest-s-fixtureService-rev-18446744073709551608-a.json";
@@ -13294,19 +13289,19 @@ fn rt_d1_d2_d3_d4_cloud_dr_monotonic_fail_closed_catalog_and_outbox() {
                     if resp.status == 503 {
                         assert!(
                             !saw_200,
-                            "[RT-D1:{label}] modes={modes:?} regressed 200 -> 503 at b={budget}"
+                            "[monotonicity:{label}] modes={modes:?} regressed 200 -> 503 at b={budget}"
                         );
                         assert!(
                             !recs.contains_key("svc:fixtureService")
                                 && !recs.contains_key("admin:install"),
-                            "[RT-D1:{label}] modes={modes:?} b={budget}: svc/install written on 503"
+                            "[monotonicity:{label}] modes={modes:?} b={budget}: svc/install written on 503"
                         );
                         for &ki in &perm_keys {
                             let cur = recs.get(keys_all[ki]).map(|r| &r.value);
                             assert_eq!(
                                 cur,
                                 pre_snapshot.get(keys_all[ki]),
-                                "[RT-D1:{label}] modes={modes:?} b={budget}: partial KV mutation on {} during 503!",
+                                "[monotonicity:{label}] modes={modes:?} b={budget}: partial KV mutation on {} during 503!",
                                 keys_all[ki]
                             );
                         }
@@ -13314,7 +13309,7 @@ fn rt_d1_d2_d3_d4_cloud_dr_monotonic_fail_closed_catalog_and_outbox() {
                         assert_eq!(
                             resp.status,
                             200,
-                            "[RT-D1:{label}] modes={modes:?} b={budget}: {}",
+                            "[monotonicity:{label}] modes={modes:?} b={budget}: {}",
                             String::from_utf8_lossy(&resp.body)
                         );
                         saw_200 = true;
@@ -13326,13 +13321,13 @@ fn rt_d1_d2_d3_d4_cloud_dr_monotonic_fail_closed_catalog_and_outbox() {
                         if saw_front {
                             assert!(
                                 cur_front,
-                                "[RT-D1:{label}] modes={modes:?} regressed front_synced true -> false at b={budget}"
+                                "[monotonicity:{label}] modes={modes:?} regressed front_synced true -> false at b={budget}"
                             );
                         }
                         if saw_cursor {
                             assert!(
                                 cur_cursor,
-                                "[RT-D1:{label}] modes={modes:?} regressed cursor_seeded true -> false at b={budget}"
+                                "[monotonicity:{label}] modes={modes:?} regressed cursor_seeded true -> false at b={budget}"
                             );
                         }
                         saw_front |= cur_front;
@@ -13341,13 +13336,13 @@ fn rt_d1_d2_d3_d4_cloud_dr_monotonic_fail_closed_catalog_and_outbox() {
                 }
                 assert!(
                     saw_200 && saw_cursor && (!with_front || saw_front),
-                    "[RT-D1:{label}] modes={modes:?} must reach 200 + cursor + front by b=32"
+                    "[monotonicity:{label}] modes={modes:?} must reach 200 + cursor + front by b=32"
                 );
             }
         }
     }
 
-    // === 2. [RT-D2-PERSISTENT]: inspect_active_version_for_dr fails closed on 404/429/500/503 ===
+    // === 2. inspect_active_version_for_dr fails closed on 404/429/500/503 ===
     for fault_path in [
         "/service/fixtureService/version",
         "/service/fixtureService/version/1/logging/fos",
@@ -13432,13 +13427,13 @@ fn rt_d1_d2_d3_d4_cloud_dr_monotonic_fail_closed_catalog_and_outbox() {
                 );
                 assert!(
                     matches!(resp.status, 502 | 503),
-                    "[RT-D2-PERSISTENT] path={fault_path} status={status} minimal={minimal}: must fail closed 502/503, got {}: {}",
+                    "path={fault_path} status={status} minimal={minimal}: must fail closed 502/503, got {}: {}",
                     resp.status,
                     String::from_utf8_lossy(&resp.body)
                 );
                 assert!(
                     p.adapter.records().is_empty(),
-                    "[RT-D2-PERSISTENT] path={fault_path} status={status} minimal={minimal}: must do 0 KV writes!"
+                    "path={fault_path} status={status} minimal={minimal}: must do 0 KV writes!"
                 );
             }
         }
@@ -13473,7 +13468,7 @@ fn rt_d1_d2_d3_d4_cloud_dr_monotonic_fail_closed_catalog_and_outbox() {
         );
     }
 
-    // === 3. [RT-D3a]: Truncated _catalog/ with BOTH older manifest-s-{sid}-rev-* AND newer legacy manifest-0011-reset.json ===
+    // === 3. [truncated-catalog]: Truncated _catalog/ with BOTH older manifest-s-{sid}-rev-* AND newer legacy manifest-0011-reset.json ===
     {
         let mut control_ok = false;
         let expected_m =
@@ -13558,7 +13553,10 @@ fn rt_d1_d2_d3_d4_cloud_dr_monotonic_fail_closed_catalog_and_outbox() {
             );
             let recs = p.adapter.records();
             if resp.status == 503 {
-                assert!(recs.is_empty(), "[RT-D3a] b={budget}: 503 leaked KV writes");
+                assert!(
+                    recs.is_empty(),
+                    "[truncated-catalog] b={budget}: 503 leaked KV writes"
+                );
             } else {
                 assert_eq!(resp.status, 200);
                 let wm = recs.get(ingest::WATERMARK_KEY).map(|r| &r.value);
@@ -13567,25 +13565,25 @@ fn rt_d1_d2_d3_d4_cloud_dr_monotonic_fail_closed_catalog_and_outbox() {
                 assert_eq!(
                     cat_gen,
                     Some(11),
-                    "[RT-D3a] b={budget}: older manifest-s-rev hid newer legacy reset manifest! cat_gen={cat_gen:?}"
+                    "[truncated-catalog] b={budget}: older manifest-s-rev hid newer legacy reset manifest! cat_gen={cat_gen:?}"
                 );
                 assert!(
                     wm.and_then(|v| v["catalog"]["days"].as_object())
                         .is_none_or(serde_json::Map::is_empty),
-                    "[RT-D3a] b={budget}: stale days resurrected!"
+                    "[truncated-catalog] b={budget}: stale days resurrected!"
                 );
                 assert!(
                     rum.and_then(|v| v.get("rum_stats"))
                         .is_none_or(Value::is_null),
-                    "[RT-D3a] b={budget}: stale rum_stats resurrected!"
+                    "[truncated-catalog] b={budget}: stale rum_stats resurrected!"
                 );
                 control_ok = true;
             }
         }
-        assert!(control_ok, "[RT-D3a] must succeed by b=32");
+        assert!(control_ok, "[truncated-catalog] must succeed by b=32");
     }
 
-    // === 4. [RT-D3b]: Completely wiped empty processed/_catalog/ (0 objects, !truncated) must NOT resurrect stale dr_state ===
+    // === 4. [empty-catalog]: Completely wiped empty processed/_catalog/ (0 objects, !truncated) must NOT resurrect stale dr_state ===
     {
         let p = Platform::new();
         let expected_m =
@@ -13636,20 +13634,20 @@ fn rt_d1_d2_d3_d4_cloud_dr_monotonic_fail_closed_catalog_and_outbox() {
         let body: Value = serde_json::from_slice(&resp.body).unwrap();
         assert!(
             body["catalog_generation"].is_null(),
-            "[RT-D3b] wiped empty _catalog/ resurrected stale catalog_generation: {body}"
+            "[empty-catalog] wiped empty _catalog/ resurrected stale catalog_generation: {body}"
         );
         let recs = p.adapter.records();
         assert!(
             !recs.contains_key(ingest::WATERMARK_KEY),
-            "[RT-D3b] wiped empty _catalog/ must not write stale ingest:watermark"
+            "[empty-catalog] wiped empty _catalog/ must not write stale ingest:watermark"
         );
         assert!(
             !recs.contains_key("ingest:rum:watermark"),
-            "[RT-D3b] wiped empty _catalog/ must not resurrect stale rum_stats"
+            "[empty-catalog] wiped empty _catalog/ must not resurrect stale rum_stats"
         );
     }
 
-    // === 5. [RT-D4a, RT-D4b, RT-D4c]: DR outbox fail-closed checks ===
+    // === 5. DR outbox fail-closed checks ===
     let shared_event = json!({
         "actor": "admin",
         "at": 1_800_000_000u64,
@@ -13674,9 +13672,9 @@ fn rt_d1_d2_d3_d4_cloud_dr_monotonic_fail_closed_catalog_and_outbox() {
     let shared_anchor = anchor_of(&shared_event);
 
     let d4_cases: Vec<(&str, u64, Vec<Value>, Value)> = vec![
-        // RT-D4a (last_flush_s = 0 and last_flush_s = 1_800_005_000): legacy anchorless cursor
+        // anchorless cursor (last_flush_s = 0 and last_flush_s = 1_800_005_000): legacy anchorless cursor
         (
-            "RT-D4a_zero_ts",
+            "anchorless_zero_ts",
             0,
             (0..4125)
                 .map(|i| json!({"actor": "admin", "at": 1_800_000_000u64, "event": format!("u.{i}"), "config_version": i + 1}))
@@ -13684,16 +13682,16 @@ fn rt_d1_d2_d3_d4_cloud_dr_monotonic_fail_closed_catalog_and_outbox() {
             json!({"svc_outbox_archived": 50, "last_flush_s": 0}),
         ),
         (
-            "RT-D4a_past_ts",
+            "anchorless_past_ts",
             0,
             (0..4125)
                 .map(|i| json!({"actor": "admin", "at": 1_800_000_000u64, "event": format!("u.{i}"), "config_version": i + 1}))
                 .collect(),
             json!({"svc_outbox_archived": 50, "svc_last_base": 0, "last_flush_s": 1_800_005_000, "last_svc_flush_s": 1_800_005_000}),
         ),
-        // RT-D4b: shifted-base (0 -> 10) where entries[39] matches shared_event
+        // shifted-base: shifted-base (0 -> 10) where entries[39] matches shared_event
         (
-            "RT-D4b_shifted_base",
+            "shifted_base_shifted_base",
             10,
             (0..4125)
                 .map(|i| {
@@ -13714,9 +13712,9 @@ fn rt_d1_d2_d3_d4_cloud_dr_monotonic_fail_closed_catalog_and_outbox() {
                 "last_svc_flush_s": 1_800_005_000
             }),
         ),
-        // RT-D4c (Wave 34 cursor with svc_prefix_anchor): same-base 0 -> 0, identical endpoints entries[0] & entries[49], distinct middle entries[1..48]
+        // Cursor with svc_prefix_anchor: same-base 0 -> 0, identical endpoints entries[0] & entries[49], distinct middle entries[1..48]
         (
-            "RT-D4c_same_base_prefix_anchor",
+            "same_base_same_base_prefix_anchor",
             0,
             (0..4125)
                 .map(|i| {
@@ -13737,9 +13735,9 @@ fn rt_d1_d2_d3_d4_cloud_dr_monotonic_fail_closed_catalog_and_outbox() {
                 "last_svc_flush_s": 1_800_005_000
             }),
         ),
-        // RT-D4c (Wave 33 endpoint-only cursor without svc_prefix_anchor): must ALSO fail closed!
+        // Endpoint-only cursor without svc_prefix_anchor: must ALSO fail closed!
         (
-            "RT-D4c_same_base_wave33_cursor",
+            "same_base_same_base_endpoint_only_cursor",
             0,
             (0..4125)
                 .map(|i| {
@@ -13816,7 +13814,7 @@ fn rt_d1_d2_d3_d4_cloud_dr_monotonic_fail_closed_catalog_and_outbox() {
         );
     }
 
-    // === 6. [RT-F1 in dr.rs]: Rebased+trimmed svc:fixtureService (raw_base=270, svc_rebased_base=100, svc_kv_archived=295, archived=300) ===
+    // === 6. dr.rs rebase+trim: Rebased+trimmed svc:fixtureService (raw_base=270, svc_rebased_base=100, svc_kv_archived=295, archived=300) ===
     // Branch 1a must NOT match rebased raw_base=270 >= svc_rebased_base=100 and drift base to 300!
     {
         let p = Platform::new();
@@ -13873,14 +13871,14 @@ fn rt_d1_d2_d3_d4_cloud_dr_monotonic_fail_closed_catalog_and_outbox() {
         assert_eq!(
             resp.status,
             200,
-            "[RT-F1-DR] verified rebased+trimmed outbox should succeed 200: {}",
+            "verified rebased+trimmed outbox should succeed 200: {}",
             String::from_utf8_lossy(&resp.body)
         );
         let after = &p.adapter.records()["svc:fixtureService"].value;
         assert_eq!(
             after["_audit_outbox_base"].as_u64(),
             Some(295),
-            "[RT-F1-DR] Branch 1a coordinate-space bug drifted base to {:?} instead of 295!",
+            "Branch 1a coordinate-space bug drifted base to {:?} instead of 295!",
             after["_audit_outbox_base"]
         );
         assert_eq!(after["_audit_outbox"].as_array().unwrap().len(), 4096);
@@ -13888,17 +13886,17 @@ fn rt_d1_d2_d3_d4_cloud_dr_monotonic_fail_closed_catalog_and_outbox() {
 }
 
 #[test]
-fn iter35_m2_no_dr_state_svc_rev_does_not_hide_newer_legacy_reset_or_drop_days() {
+fn no_dr_state_svc_rev_does_not_hide_newer_legacy_reset_or_drop_days() {
     use fastly_log_analytics::ingest;
 
-    struct RichGuard35M2;
-    impl Drop for RichGuard35M2 {
+    struct RichFosGuard;
+    impl Drop for RichFosGuard {
         fn drop(&mut self) {
             RICH_FOS.with(|r| r.set(false));
             MTIMES.with(|m| m.borrow_mut().clear());
         }
     }
-    let _guard = RichGuard35M2;
+    let _guard = RichFosGuard;
     RICH_FOS.with(|r| r.set(true));
     MTIMES.with(|m| m.borrow_mut().clear());
 
@@ -14131,18 +14129,18 @@ fn iter35_m2_no_dr_state_svc_rev_does_not_hide_newer_legacy_reset_or_drop_days()
 }
 
 #[test]
-fn iter35_m3_u0_budget_monotonicity_sweep_1_to_32() {
+fn u0_budget_monotonicity_sweep_1_to_32() {
     use fastly_log_analytics::{admin, http::Request, ingest};
     use std::collections::BTreeSet;
 
-    struct RichGuard35M3;
-    impl Drop for RichGuard35M3 {
+    struct RichFosGuard;
+    impl Drop for RichFosGuard {
         fn drop(&mut self) {
             RICH_FOS.with(|r| r.set(false));
             MTIMES.with(|m| m.borrow_mut().clear());
         }
     }
-    let _guard = RichGuard35M3;
+    let _guard = RichFosGuard;
     RICH_FOS.with(|r| r.set(true));
     MTIMES.with(|m| m.borrow_mut().clear());
 
@@ -14357,25 +14355,25 @@ fn iter35_m3_u0_budget_monotonicity_sweep_1_to_32() {
                 if resp.status == 503 {
                     assert!(
                         !saw_200,
-                        "M3 [{label}] kv_mask={kv_mask}: regressed 200 -> 503 at b={budget}!"
+                        "[{label}] kv_mask={kv_mask}: regressed 200 -> 503 at b={budget}!"
                     );
                     assert!(
                         !recs.contains_key("svc:fixtureService")
                             && !recs.contains_key("admin:install"),
-                        "M3 [{label}] kv_mask={kv_mask} b={budget}: svc/install written on 503"
+                        "[{label}] kv_mask={kv_mask} b={budget}: svc/install written on 503"
                     );
                     for key in kv_keys {
                         assert_eq!(
                             recs.get(key).map(|r| &r.value),
                             pre_snapshot.get(key),
-                            "M3 [{label}] kv_mask={kv_mask} b={budget}: partial KV write to {key} on 503!"
+                            "[{label}] kv_mask={kv_mask} b={budget}: partial KV write to {key} on 503!"
                         );
                     }
                 } else {
                     assert_eq!(
                         resp.status,
                         200,
-                        "M3 [{label}] kv_mask={kv_mask} b={budget}: {}",
+                        "[{label}] kv_mask={kv_mask} b={budget}: {}",
                         String::from_utf8_lossy(&resp.body)
                     );
                     saw_200 = true;
@@ -14386,13 +14384,13 @@ fn iter35_m3_u0_budget_monotonicity_sweep_1_to_32() {
                     if saw_front {
                         assert!(
                             cur_front,
-                            "M3 [{label}] kv_mask={kv_mask}: regressed front_synced true -> false at b={budget}!"
+                            "[{label}] kv_mask={kv_mask}: regressed front_synced true -> false at b={budget}!"
                         );
                     }
                     if saw_cursor {
                         assert!(
                             cur_cursor,
-                            "M3 [{label}] kv_mask={kv_mask}: regressed cursor_seeded true -> false at b={budget}!"
+                            "[{label}] kv_mask={kv_mask}: regressed cursor_seeded true -> false at b={budget}!"
                         );
                     }
                     saw_front |= cur_front;
@@ -14401,25 +14399,25 @@ fn iter35_m3_u0_budget_monotonicity_sweep_1_to_32() {
             }
             assert!(
                 saw_200 && saw_cursor && (!with_front || saw_front),
-                "M3 [{label}] kv_mask={kv_mask}: must reach 200 + cursor + front by b=32"
+                "[{label}] kv_mask={kv_mask}: must reach 200 + cursor + front by b=32"
             );
         }
     }
 }
 
 #[test]
-fn iter35_m4_cross_service_manifest_hijack_and_probe_d_corrupt_newer_svc_manifest() {
+fn cross_service_manifest_hijack_and_probe_d_corrupt_newer_svc_manifest() {
     use fastly_log_analytics::{admin, http::Request, ingest};
     use std::collections::BTreeSet;
 
-    struct RichGuard35M4;
-    impl Drop for RichGuard35M4 {
+    struct RichFosGuard;
+    impl Drop for RichFosGuard {
         fn drop(&mut self) {
             RICH_FOS.with(|r| r.set(false));
             MTIMES.with(|m| m.borrow_mut().clear());
         }
     }
-    let _guard = RichGuard35M4;
+    let _guard = RichFosGuard;
     RICH_FOS.with(|r| r.set(true));
     MTIMES.with(|m| m.borrow_mut().clear());
 
@@ -14556,7 +14554,7 @@ fn iter35_m4_cross_service_manifest_hijack_and_probe_d_corrupt_newer_svc_manifes
         }
     }
 
-    // === Probe C1 (M4a): Svc-scoped foreign manifest in cloud_dr_state.json ===
+    // === Case C1: Svc-scoped foreign manifest in cloud_dr_state.json ===
     {
         let p = Platform::new();
         let foreign_m_key =
@@ -14625,18 +14623,18 @@ fn iter35_m4_cross_service_manifest_hijack_and_probe_d_corrupt_newer_svc_manifes
         assert_eq!(
             resp.status,
             400,
-            "M4a Probe C1: foreign manifest-s-<other>-rev-* in cloud_dr_state.json must be rejected 400! got {}: {}",
+            "foreign manifest-s-<other>-rev-* in cloud_dr_state.json must be rejected 400! got {}: {}",
             resp.status,
             String::from_utf8_lossy(&resp.body)
         );
         let recs = p.adapter.records();
         assert!(
             !recs.contains_key(ingest::WATERMARK_KEY),
-            "M4a Probe C1: foreign catalog_head was persisted into ingest:watermark!"
+            "foreign catalog_head was persisted into ingest:watermark!"
         );
     }
 
-    // === Probe C2 (M4a): Legacy foreign manifest in cloud_dr_state.json ===
+    // === Case C2: Legacy foreign manifest in cloud_dr_state.json ===
     {
         let p = Platform::new();
         let foreign_legacy_key = "processed/_catalog/manifest-0010-foreign.json";
@@ -14704,20 +14702,20 @@ fn iter35_m4_cross_service_manifest_hijack_and_probe_d_corrupt_newer_svc_manifes
         let recs = p.adapter.records();
         assert!(
             !recs.contains_key(ingest::WATERMARK_KEY),
-            "M4a Probe C2: legacy foreign manifest catalog_head was persisted into ingest:watermark! status={} wm={:?}",
+            "legacy foreign manifest catalog_head was persisted into ingest:watermark! status={} wm={:?}",
             resp.status,
             recs.get(ingest::WATERMARK_KEY).map(|r| &r.value)
         );
         assert_eq!(
             resp.status,
             400,
-            "M4a Probe C2: legacy foreign manifest in cloud_dr_state.json must be rejected 400 invalid_dr_catalog_head, got {}: {}",
+            "legacy foreign manifest in cloud_dr_state.json must be rejected 400 invalid_dr_catalog_head, got {}: {}",
             resp.status,
             String::from_utf8_lossy(&resp.body)
         );
     }
 
-    // === Probe D (M4b): Corrupt OR foreign-service_id newer `manifest-s-{sid}-rev-*` on truncated listing with wiped `expected_manifest` ===
+    // === Case D: Corrupt OR foreign-service_id newer `manifest-s-{sid}-rev-*` on truncated listing with wiped `expected_manifest` ===
     for variant in ["corrupt_json", "foreign_service_id"] {
         let p = Platform::new();
         let wiped_expected =
@@ -14814,28 +14812,28 @@ fn iter35_m4_cross_service_manifest_hijack_and_probe_d_corrupt_newer_svc_manifes
         assert_eq!(
             resp.status,
             200,
-            "M4b Probe D ({variant}): {}",
+            "corrupt/foreign manifest case ({variant}): {}",
             String::from_utf8_lossy(&resp.body)
         );
         let body: Value = serde_json::from_slice(&resp.body).unwrap();
         assert!(
             body["catalog_generation"].is_null(),
-            "M4b Probe D ({variant}): spoofed newer manifest cleared expected_missing and resurrected stale gen 10! body={body}"
+            "corrupt/foreign manifest case ({variant}): spoofed newer manifest cleared expected_missing and resurrected stale gen 10! body={body}"
         );
         let recs = p.adapter.records();
         assert!(
             !recs.contains_key(ingest::WATERMARK_KEY),
-            "M4b Probe D ({variant}): stale ingest:watermark resurrected!"
+            "corrupt/foreign manifest case ({variant}): stale ingest:watermark resurrected!"
         );
         assert!(
             !recs.contains_key("ingest:rum:watermark"),
-            "M4b Probe D ({variant}): stale rum_stats resurrected!"
+            "corrupt/foreign manifest case ({variant}): stale rum_stats resurrected!"
         );
     }
 }
 
 #[test]
-fn iter35_m5_legacy_svc_zero_anchor_without_prefix_anchor_returns_409() {
+fn legacy_svc_zero_anchor_without_prefix_anchor_returns_409() {
     use sha2::{Digest, Sha256};
 
     let anchor_of = |entry: &Value| -> String {
@@ -14859,7 +14857,7 @@ fn iter35_m5_legacy_svc_zero_anchor_without_prefix_anchor_returns_409() {
     });
     let head_anchor = anchor_of(&head_entry);
 
-    // Challenger 1 Probe F in dr.rs — BOTH Branch 2b (svc_zero_virtual_base == 0) AND Branch 1b (svc_zero_virtual_base > 0):
+    // Verify both zero and non-zero virtual_base branches in dr.rs:
     // Head-only `svc_zero_anchor` without full-slice `svc_prefix_anchor` MUST fail closed 409 audit_archive_required
     // with 0 KV writes instead of permanently draining 29 unverified entries!
     for (label, archived, virtual_base) in [
@@ -14942,7 +14940,7 @@ fn iter35_m5_legacy_svc_zero_anchor_without_prefix_anchor_returns_409() {
 }
 
 #[test]
-fn iter35_m1_dr_outbox_u64_max_base_overflow_fails_closed_without_panic() {
+fn dr_outbox_u64_max_base_overflow_fails_closed_without_panic() {
     let entries4120: Vec<Value> = (0..4120usize)
         .map(|i| {
             json!({
@@ -15014,7 +15012,7 @@ fn iter35_m1_dr_outbox_u64_max_base_overflow_fails_closed_without_panic() {
 }
 
 #[test]
-fn iter35_m3_post_dr_partial_trim_updates_cursor_for_zero_duplicate_next_flush() {
+fn post_dr_partial_trim_updates_cursor_for_zero_duplicate_next_flush() {
     use fastly_log_analytics::{
         admin,
         http::Request,
@@ -15309,8 +15307,7 @@ fn iter35_m3_post_dr_partial_trim_updates_cursor_for_zero_duplicate_next_flush()
 }
 
 #[test]
-fn iter36_f1_m2_post_reset_manifest_without_head_days_preserves_post_reset_days_and_filters_pre_reset(
-) {
+fn post_reset_manifest_without_head_days_preserves_post_reset_days_and_filters_pre_reset() {
     use fastly_log_analytics::{admin, http::Request, ingest};
     use std::collections::BTreeSet;
 
@@ -15452,11 +15449,11 @@ fn iter36_f1_m2_post_reset_manifest_without_head_days_preserves_post_reset_days_
     assert_eq!(
         head.days.get(&day_post).map(String::as_str),
         Some(post_day_key),
-        "iter36 F1: post-reset day (gen 10) dropped when manifest lacked head_days and effective_reset=Some(5)! head={head:?}"
+        "post-reset day (gen 10) dropped when manifest lacked head_days and effective_reset=Some(5)! head={head:?}"
     );
     assert!(
         !head.days.contains_key(&day_pre),
-        "iter36 F1: pre-reset day (gen 4 <= 5) must remain filtered out!"
+        "pre-reset day (gen 4 <= 5) must remain filtered out!"
     );
 
     // Budget monotonicity sweep 1..=32
@@ -15506,27 +15503,21 @@ fn iter36_f1_m2_post_reset_manifest_without_head_days_preserves_post_reset_days_
             },
         );
         if resp.status == 503 {
-            assert!(
-                !saw_200,
-                "iter36 F1 mono: regressed 200 -> 503 at b={budget}"
-            );
+            assert!(!saw_200, "regressed 200 -> 503 at b={budget}");
             assert!(!pm.adapter.records().contains_key("admin:install"));
         } else {
-            assert_eq!(resp.status, 200, "iter36 F1 mono b={budget}");
+            assert_eq!(resp.status, 200, "b={budget}");
             saw_200 = true;
             if let Some(wm) = pm.adapter.records().get(ingest::WATERMARK_KEY) {
                 if let Ok(h) = catalog::head(&wm.value) {
                     assert!(
                         !h.days.contains_key(&day_pre),
-                        "iter36 F1 mono b={budget}: pre-reset leaked"
+                        "b={budget}: pre-reset leaked"
                     );
                     if h.days.contains_key(&day_post) {
                         saw_post_day = true;
                     } else {
-                        assert!(
-                            !saw_post_day,
-                            "iter36 F1 mono: post-reset day regressed at b={budget}"
-                        );
+                        assert!(!saw_post_day, "post-reset day regressed at b={budget}");
                     }
                 }
             }
@@ -15534,12 +15525,12 @@ fn iter36_f1_m2_post_reset_manifest_without_head_days_preserves_post_reset_days_
     }
     assert!(
         saw_200 && saw_post_day,
-        "iter36 F1 mono must recover post-reset day by b=32"
+        "must recover post-reset day by b=32"
     );
 }
 
 #[test]
-fn iter36_f2_m2_legacy_m_truncated_fails_closed_even_with_older_effective_reset() {
+fn legacy_m_truncated_fails_closed_even_with_older_effective_reset() {
     use fastly_log_analytics::{admin, http::Request};
     use std::collections::BTreeSet;
 
@@ -15666,7 +15657,7 @@ fn iter36_f2_m2_legacy_m_truncated_fails_closed_even_with_older_effective_reset(
     let day_ts = 1_799_971_200i64;
     // Test BOTH: (a) post-reset ingest gen 10 carrying older reset_generation=5, AND (b) older reset gen 5
     // while a newer gen 12 reset is hidden behind a truncated legacy_m_prefix page 2 error!
-    for (label, batch, gen) in [
+    for (_label, batch, gen) in [
         ("post_reset_ingest_gen10", "ingest", 10u64),
         ("older_reset_gen5", "reset", 5u64),
     ] {
@@ -15749,17 +15740,17 @@ fn iter36_f2_m2_legacy_m_truncated_fails_closed_even_with_older_effective_reset(
                 .into_bytes(),
             },
         );
-        assert_eq!(resp.status, 200, "iter36 F2 ({label})");
+        assert_eq!(resp.status, 200);
         let body: Value = serde_json::from_slice(&resp.body).unwrap();
         assert!(
             body["catalog_generation"].is_null(),
-            "iter36 F2 ({label}): legacy_m_truncated must fail closed even when older effective_reset=Some(5) exists! got {body}"
+            "legacy_m_truncated must fail closed even when older effective_reset=Some(5) exists! got {body}"
         );
     }
 }
 
 #[test]
-fn iter36_f3_m4_expected_manifest_tier3_always_fetches_and_verifies_json() {
+fn expected_manifest_tier3_always_fetches_and_verifies_json() {
     use fastly_log_analytics::{admin, http::Request, ingest};
     use std::collections::BTreeSet;
 
@@ -15861,19 +15852,16 @@ fn iter36_f3_m4_expected_manifest_tier3_always_fetches_and_verifies_json() {
         assert_eq!(
             resp.status,
             400,
-            "iter36 F3 ({label}): m_tier==3 spoofed expected_manifest bypassed verification! got {}: {}",
+            "m_tier==3 spoofed expected_manifest bypassed verification! got {}: {}",
             resp.status,
             String::from_utf8_lossy(&resp.body)
         );
         let body: Value = serde_json::from_slice(&resp.body).unwrap();
         assert_eq!(
             body["error"], "invalid_dr_catalog_head",
-            "iter36 F3 ({label})"
+            "{label}: status check"
         );
-        assert!(
-            p.adapter.records().is_empty(),
-            "iter36 F3 ({label}): 0 KV writes on 400"
-        );
+        assert!(p.adapter.records().is_empty(), "0 KV writes on 400");
     }
 
     // Subcase 4: `m10_key` in FOS has `batch: "reset"` at gen 10 while dr_state claimed days + rum_stats
@@ -15918,7 +15906,7 @@ fn iter36_f3_m4_expected_manifest_tier3_always_fetches_and_verifies_json() {
         let head = catalog::head(&recs[ingest::WATERMARK_KEY].value).unwrap();
         assert!(
             head.days.is_empty(),
-            "iter36 F3 (reset): m_tier==3 batch=reset must clear dr_state days! got {:?}",
+            "m_tier==3 batch=reset must clear dr_state days! got {:?}",
             head.days
         );
         assert!(
@@ -15926,11 +15914,11 @@ fn iter36_f3_m4_expected_manifest_tier3_always_fetches_and_verifies_json() {
                 .value
                 .get("rum_stats")
                 .is_none(),
-            "iter36 F3 (reset): m_tier==3 batch=reset must clear stale rum_stats!"
+            "m_tier==3 batch=reset must clear stale rum_stats!"
         );
         assert!(
             recs[ingest::WATERMARK_KEY].value["floor_key"].is_string(),
-            "iter36 F3 (reset): must clamp floor_key"
+            "must clamp floor_key"
         );
     }
 
@@ -15985,21 +15973,18 @@ fn iter36_f3_m4_expected_manifest_tier3_always_fetches_and_verifies_json() {
                 },
             );
             if resp.status == 503 {
-                assert!(
-                    !saw_200,
-                    "iter36 F3 mono: regressed 200 -> 503 at b={budget}"
-                );
+                assert!(!saw_200, "regressed 200 -> 503 at b={budget}");
                 assert!(
                     p.adapter.records().is_empty(),
-                    "iter36 F3 mono b={budget}: 0 partial writes on 503"
+                    "b={budget}: 0 partial writes on 503"
                 );
             } else {
-                assert_eq!(resp.status, 200, "iter36 F3 mono b={budget}");
+                assert_eq!(resp.status, 200, "b={budget}");
                 saw_200 = true;
                 let body: Value = serde_json::from_slice(&resp.body).unwrap();
                 let f = body["front_synced"] == true;
                 if saw_front {
-                    assert!(f, "iter36 F3 mono: front_synced regressed at b={budget}");
+                    assert!(f, "front_synced regressed at b={budget}");
                 }
                 saw_front |= f;
             }
@@ -16009,7 +15994,7 @@ fn iter36_f3_m4_expected_manifest_tier3_always_fetches_and_verifies_json() {
 }
 
 #[test]
-fn iter36_f4_truncated_catalog_sets_legacy_m_truncated_and_never_reuses_prefix_token() {
+fn truncated_catalog_sets_legacy_m_truncated_and_never_reuses_prefix_token() {
     use fastly_log_analytics::{admin, http::Request};
     use std::cell::Cell;
     use std::collections::BTreeSet;
@@ -16248,11 +16233,11 @@ fn iter36_f4_truncated_catalog_sets_legacy_m_truncated_and_never_reuses_prefix_t
         );
         assert!(
             !rt.cross_prefix_token_seen.get(),
-            "iter36 F4 (Part A): reused next_cat_tok from &prefix on &legacy_m_prefix!"
+            "reused next_cat_tok from &prefix on &legacy_m_prefix!"
         );
         assert_eq!(resp.status, 200);
         let body: Value = serde_json::from_slice(&resp.body).unwrap();
-        assert_eq!(body["catalog_generation"], 11, "iter36 F4 (Part A): {body}");
+        assert_eq!(body["catalog_generation"], 11, "{body}");
     }
 
     // Part B: Non-503 LIST error on `legacy_m_prefix` inside `page_was_truncated` MUST set `legacy_m_truncated = true`
@@ -16311,13 +16296,13 @@ fn iter36_f4_truncated_catalog_sets_legacy_m_truncated_and_never_reuses_prefix_t
         let body: Value = serde_json::from_slice(&resp.body).unwrap();
         assert!(
             body["catalog_generation"].is_null(),
-            "iter36 F4 (Part B): non-503 legacy_m_prefix error resurrected pre-reset gen 10! got {body}"
+            "non-503 legacy_m_prefix error resurrected pre-reset gen 10! got {body}"
         );
     }
 }
 
 #[test]
-fn iter36_f5_budget_stop_scans_all_remaining_objects_for_unranked_reset_manifest() {
+fn budget_stop_scans_all_remaining_objects_for_unranked_reset_manifest() {
     use fastly_log_analytics::{admin, http::Request};
     use std::collections::BTreeSet;
 
@@ -16423,21 +16408,18 @@ fn iter36_f5_budget_stop_scans_all_remaining_objects_for_unranked_reset_manifest
             let body: Value = serde_json::from_slice(&resp.body).unwrap();
             assert_ne!(
                 body["catalog_generation"], 10,
-                "iter36 F5 (b={budget}): budget stop on m9 missed trailing unranked manifest-reset.json and resurrected pre-reset gen 10! body={body}"
+                "budget stop on m9 missed trailing unranked manifest-reset.json and resurrected pre-reset gen 10! body={body}"
             );
             if body["catalog_generation"] == 11 {
                 saw_reset_11 = true;
             }
         }
     }
-    assert!(
-        saw_reset_11,
-        "iter36 F5: must reach gen 11 reset at full budget"
-    );
+    assert!(saw_reset_11, "must reach gen 11 reset at full budget");
 }
 
 #[test]
-fn iter36_f6_legacy_reset_not_skipped_by_filename_hint_and_wins_same_gen_tie() {
+fn legacy_reset_not_skipped_by_filename_hint_and_wins_same_gen_tie() {
     use fastly_log_analytics::ingest;
 
     struct RichGuard;
@@ -16544,11 +16526,11 @@ fn iter36_f6_legacy_reset_not_skipped_by_filename_hint_and_wins_same_gen_tie() {
                 .value
                 .get("rum_stats")
                 .is_none(),
-            "iter36 F6 Mode A: legacy manifest-0011-reset.json was skipped and stale rum_stats survived!"
+            "legacy manifest-0011-reset.json was skipped and stale rum_stats survived!"
         );
         assert!(
             recs[ingest::WATERMARK_KEY].value["floor_key"].is_string(),
-            "iter36 F6 Mode A: floor_key must be clamped to manifest-0011-reset.json reset_at!"
+            "floor_key must be clamped to manifest-0011-reset.json reset_at!"
         );
     }
 
@@ -16610,7 +16592,7 @@ fn iter36_f6_legacy_reset_not_skipped_by_filename_hint_and_wins_same_gen_tie() {
         let head = catalog::head(&p.adapter.records()[ingest::WATERMARK_KEY].value).unwrap();
         assert!(
             head.days.is_empty(),
-            "iter36 F6 Mode B: gen 10 reset must win equal-generation tie over gen 10 ingest! days={:?}",
+            "gen 10 reset must win equal-generation tie over gen 10 ingest! days={:?}",
             head.days
         );
     }
@@ -16672,15 +16654,15 @@ fn iter36_f6_legacy_reset_not_skipped_by_filename_hint_and_wins_same_gen_tie() {
         assert_eq!(res["ok"], true);
         assert_eq!(
             res["catalog_generation"], 15,
-            "iter36 F6 Mode C: manifest-0001-reset.json with JSON generation 15 was skipped! {res}"
+            "manifest-0001-reset.json with JSON generation 15 was skipped! {res}"
         );
         let head = catalog::head(&p.adapter.records()[ingest::WATERMARK_KEY].value).unwrap();
-        assert!(head.days.is_empty(), "iter36 F6 Mode C: days must be empty");
+        assert!(head.days.is_empty(), "days must be empty");
     }
 }
 
 #[test]
-fn iter36_f8_partial_dr_outbox_trim_retries_cursor_409_and_prevents_duplicates() {
+fn partial_dr_outbox_trim_retries_cursor_409_and_prevents_duplicates() {
     use fastly_log_analytics::{
         admin,
         http::Request,
@@ -16885,31 +16867,31 @@ fn iter36_f8_partial_dr_outbox_trim_retries_cursor_409_and_prevents_duplicates()
     assert_eq!(
         resp.status,
         200,
-        "iter36 F8: DR recover failed: {}",
+        "DR recover failed: {}",
         String::from_utf8_lossy(&resp.body)
     );
-    assert!(race_rt.raced.get(), "iter36 F8: 409 race must have fired");
+    assert!(race_rt.raced.get(), "409 race must have fired");
 
     let cur_after = &p.adapter.records()["logs:cursor:fixtureService"].value;
     assert_eq!(
         cur_after["svc_trimmed_base"].as_u64(),
         Some(25),
-        "iter36 F8: 409 on cursor CAS was swallowed; svc_trimmed_base missing! cursor={cur_after}"
+        "409 on cursor CAS was swallowed; svc_trimmed_base missing! cursor={cur_after}"
     );
     assert_eq!(
         cur_after["svc_trimmed_prefix_anchor"].as_str(),
         Some(slice_anchor_of(&entries4120[25..40]).as_str()),
-        "iter36 F8: remaining anchor must match entries[25..40] against live cursor!"
+        "remaining anchor must match entries[25..40] against live cursor!"
     );
     assert_eq!(
         cur_after["svc_outbox_archived"].as_u64(),
         Some(40),
-        "iter36 F8: live cursor svc_outbox_archived=40 must be preserved!"
+        "live cursor svc_outbox_archived=40 must be preserved!"
     );
     assert_eq!(
         cur_after["scan_min"].as_u64(),
         Some((base_s + 5_500) / 60 - 2),
-        "iter36 F8: live cursor scan_min must be preserved!"
+        "live cursor scan_min must be preserved!"
     );
 
     // Follow-up log_flush must archive starting at entry 40 with ZERO duplicates of 25..40!
@@ -16972,7 +16954,7 @@ fn iter36_f8_partial_dr_outbox_trim_retries_cursor_409_and_prevents_duplicates()
         .collect();
     assert!(
         dups.is_empty(),
-        "iter36 F8: follow-up log_flush duplicated {} already-archived entries!",
+        "follow-up log_flush duplicated {} already-archived entries!",
         dups.len()
     );
     assert!(audit_rows
@@ -16981,7 +16963,7 @@ fn iter36_f8_partial_dr_outbox_trim_retries_cursor_409_and_prevents_duplicates()
 }
 
 #[test]
-fn iter36_f10_dr_negative_and_i64_min_timestamps_do_not_panic_or_wrap() {
+fn dr_negative_and_i64_min_timestamps_do_not_panic_or_wrap() {
     use fastly_log_analytics::ingest;
 
     struct RichGuard;
@@ -17063,7 +17045,7 @@ fn iter36_f10_dr_negative_and_i64_min_timestamps_do_not_panic_or_wrap() {
         if let Some(fk) = wm["floor_key"].as_str() {
             assert!(
                 fk.contains("year=2027/"),
-                "iter36 F10: negative reset_at wrapped floor_key! got {fk}"
+                "negative reset_at wrapped floor_key! got {fk}"
             );
         }
     }
@@ -17103,7 +17085,7 @@ fn iter36_f10_dr_negative_and_i64_min_timestamps_do_not_panic_or_wrap() {
 }
 
 #[test]
-fn iter37_expected_manifest_verified_trace_a_tier3_and_trace_b_tier0() {
+fn expected_manifest_verified_trace_a_tier3_and_trace_b_tier0() {
     struct RichGuard;
     impl Drop for RichGuard {
         fn drop(&mut self) {
@@ -17162,7 +17144,7 @@ fn iter37_expected_manifest_verified_trace_a_tier3_and_trace_b_tier0() {
         ),
     ];
 
-    for (label, exp_key) in cases {
+    for (_label, exp_key) in cases {
         let p = Platform::new();
         let dr_state = CloudDrState {
             schema_version: SCHEMA_VERSION,
@@ -17214,17 +17196,17 @@ fn iter37_expected_manifest_verified_trace_a_tier3_and_trace_b_tier0() {
         assert_eq!(
             resp.status,
             400,
-            "iter37 ({label}): on-page foreign expected_manifest bypassed verification! got {}: {}",
+            "on-page foreign expected_manifest bypassed verification! got {}: {}",
             resp.status,
             String::from_utf8_lossy(&resp.body)
         );
         let body: Value = serde_json::from_slice(&resp.body).unwrap();
-        assert_eq!(body["error"], "invalid_dr_catalog_head", "iter37 ({label})");
+        assert_eq!(body["error"], "invalid_dr_catalog_head");
     }
 }
 
 #[test]
-fn iter37_minimal_recovery_recovers_own_days_when_only_foreign_manifests_exist() {
+fn minimal_recovery_recovers_own_days_when_only_foreign_manifests_exist() {
     use fastly_log_analytics::ingest;
 
     struct RichGuard;
@@ -17314,17 +17296,17 @@ fn iter37_minimal_recovery_recovers_own_days_when_only_foreign_manifests_exist()
     assert_eq!(
         wm["catalog"]["generation"],
         json!(3),
-        "iter37: minimal recovery must fall back to scanning own Day/Block objects when only foreign manifests exist! wm={wm}"
+        "minimal recovery must fall back to scanning own Day/Block objects when only foreign manifests exist! wm={wm}"
     );
     assert_eq!(
         wm["catalog"]["days"][day_ts.to_string()],
         json!(day_key),
-        "iter37: recovered catalog_head must include the own Day object! wm={wm}"
+        "recovered catalog_head must include the own Day object! wm={wm}"
     );
 }
 
 #[test]
-fn iter40_manifest_version_and_generation_bound_in_scan_loop() {
+fn manifest_version_and_generation_bound_in_scan_loop() {
     use fastly_log_analytics::ingest;
 
     struct RichGuard;
@@ -17437,7 +17419,7 @@ fn iter40_manifest_version_and_generation_bound_in_scan_loop() {
     assert_eq!(res["source"], "catalog_scan");
     assert_eq!(
         res["catalog_generation"], 5,
-        "iter40: invalid manifest version/generation must not displace legitimate v2 manifest! res={res}"
+        "invalid manifest version/generation must not displace legitimate v2 manifest! res={res}"
     );
     let wm = &p.adapter.records()[ingest::WATERMARK_KEY].value;
     assert_eq!(wm["catalog"]["manifest"], json!(own_m5_key));
@@ -17446,12 +17428,12 @@ fn iter40_manifest_version_and_generation_bound_in_scan_loop() {
         wm["catalog"]["days"]
             .get(poison_day_ts.to_string())
             .is_none(),
-        "iter40: invalid manifest head_days must not be imported! wm={wm}"
+        "invalid manifest head_days must not be imported! wm={wm}"
     );
 }
 
 #[test]
-fn iter40_expected_manifest_rejects_bad_version_on_page_and_direct_get() {
+fn expected_manifest_rejects_bad_version_on_page_and_direct_get() {
     struct RichGuard;
     impl Drop for RichGuard {
         fn drop(&mut self) {
@@ -17585,17 +17567,17 @@ fn iter40_expected_manifest_rejects_bad_version_on_page_and_direct_get() {
         assert_eq!(
             resp.status,
             400,
-            "iter40 ({label}): expected_manifest with version={bad_ver} must be rejected with 400! got {}: {}",
+            "({label}): expected_manifest with version={bad_ver} must be rejected with 400! got {}: {}",
             resp.status,
             String::from_utf8_lossy(&resp.body)
         );
         let body: Value = serde_json::from_slice(&resp.body).unwrap();
-        assert_eq!(body["error"], "invalid_dr_catalog_head", "iter40 ({label})");
+        assert_eq!(body["error"], "invalid_dr_catalog_head", "({label})");
     }
 }
 
 #[test]
-fn iter40_legacy_day_rejects_unsupported_block_version_all_three_sites() {
+fn legacy_day_rejects_unsupported_block_version_all_three_sites() {
     use fastly_log_analytics::ingest;
 
     struct RichGuard;
@@ -17665,13 +17647,13 @@ fn iter40_legacy_day_rejects_unsupported_block_version_all_three_sites() {
         assert_eq!(res["ok"], true);
         assert_eq!(
             res["source"], "minimal",
-            "iter40 (site1): legacy Day backed by v99 Block must not be promoted! res={res}"
+            "(site1): legacy Day backed by v99 Block must not be promoted! res={res}"
         );
         assert!(res["catalog_generation"].is_null());
         assert!(!p.adapter.records().contains_key(ingest::WATERMARK_KEY));
     }
 
-    // Site 2: M2 fallback `_catalog/` scan (`dr.rs:1269`) — manifest lacks `head_days`, so M2
+    // Site 2: fallback `_catalog/` scan (`dr.rs:1269`) — manifest lacks `head_days`, so recovery
     // lists `_catalog/` and reads the v99 `.json` block.
     {
         let p = Platform::new();
@@ -17744,7 +17726,7 @@ fn iter40_legacy_day_rejects_unsupported_block_version_all_three_sites() {
         let wm = &p.adapter.records()[ingest::WATERMARK_KEY].value;
         assert!(
             wm["catalog"]["days"].get(day_ts.to_string()).is_none(),
-            "iter40 (site2 M2 fallback): legacy Day backed by v99 Block must not be promoted into Head! wm={wm}"
+            "(site2 fallback): legacy Day backed by v99 Block must not be promoted into Head! wm={wm}"
         );
     }
 
@@ -17800,7 +17782,7 @@ fn iter40_legacy_day_rejects_unsupported_block_version_all_three_sites() {
         assert_eq!(res["ok"], true);
         assert_eq!(
             res["source"], "minimal",
-            "iter40 (site3 on-demand): legacy Day backed by v99 Block must not be promoted! res={res}"
+            "(site3 on-demand): legacy Day backed by v99 Block must not be promoted! res={res}"
         );
         assert!(res["catalog_generation"].is_null());
         assert!(!p.adapter.records().contains_key(ingest::WATERMARK_KEY));
@@ -17808,7 +17790,7 @@ fn iter40_legacy_day_rejects_unsupported_block_version_all_three_sites() {
 }
 
 #[test]
-fn iter41_day_max_gen_bound_and_manifest_zero_gen_rejected() {
+fn day_max_gen_bound_and_manifest_zero_gen_rejected() {
     use fastly_log_analytics::admin::dr::{CloudDrState, SCHEMA_VERSION};
     use fastly_log_analytics::ingest::catalog::{Day, Head, Reference, VERSION};
     use std::collections::BTreeMap;
@@ -17870,7 +17852,7 @@ fn iter41_day_max_gen_bound_and_manifest_zero_gen_rejected() {
         assert_eq!(res["ok"], true);
         assert_eq!(
             res["catalog_generation"], 5,
-            "iter41: poisoned Day max_gen > MAX_SAFE_INT must be skipped so valid Day gen=5 recovers! res={res}"
+            "poisoned Day max_gen > MAX_SAFE_INT must be skipped so valid Day gen=5 recovers! res={res}"
         );
     }
 
@@ -17929,7 +17911,7 @@ fn iter41_day_max_gen_bound_and_manifest_zero_gen_rejected() {
         assert_eq!(res["ok"], true);
         assert_eq!(
             res["catalog_generation"], 5,
-            "iter41: generation=0 Manifest must be ignored so valid Day gen=5 recovers! res={res}"
+            "generation=0 Manifest must be ignored so valid Day gen=5 recovers! res={res}"
         );
     }
 
@@ -17986,7 +17968,7 @@ fn iter41_day_max_gen_bound_and_manifest_zero_gen_rejected() {
         assert_eq!(
             resp.status,
             400,
-            "iter41: generation=0 head with manifest must return 400, got {}: {}",
+            "generation=0 head with manifest must return 400, got {}: {}",
             resp.status,
             String::from_utf8_lossy(&resp.body)
         );

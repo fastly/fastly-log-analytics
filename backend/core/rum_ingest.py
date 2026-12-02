@@ -10,12 +10,6 @@ from urllib.parse import parse_qs, unquote, urlparse
 import orjson
 
 from backend.core.faro_versions import DEFAULT_FARO_VERSION  # noqa: F401
-from backend.core.fos_client import (
-    finalize_cron_run_if_running,  # noqa: F401
-    get_source_for_service,  # noqa: F401
-    log_cron_run,  # noqa: F401
-    start_cron_run,  # noqa: F401
-)
 from backend.core.ingest.parser import _sum_evidence_counts
 from backend.utils.date_utils import parse_iso_utc
 from backend.utils.telemetry import log_once_per

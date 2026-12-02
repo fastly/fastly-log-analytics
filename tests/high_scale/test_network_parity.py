@@ -610,7 +610,7 @@ def test_network_quality_avoids_star_subquery_and_scatter_full_sort(monkeypatch:
         return []
 
     client = _RecordingClient(responder)
-    svc = HighScaleService(service_id="svc-nq-opt12", client=client, cursor_secret=b"secret", request_watermark=None)
+    svc = HighScaleService(service_id="svc-nq-ch", client=client, cursor_secret=b"secret", request_watermark=None)
     network_quality(svc, NetworkQualityRequest(), start_s, end_s)
 
     ((bars_sql, _),) = client.matching("FROM network_minute_dimensions")
@@ -637,9 +637,7 @@ def test_network_quality_avoids_star_subquery_and_scatter_full_sort(monkeypatch:
             }
         ]
     )
-    tr_svc = HighScaleService(
-        service_id="svc-tr-opt12", client=tr_client, cursor_secret=b"secret", request_watermark=None
-    )
+    tr_svc = HighScaleService(service_id="svc-tr-ch", client=tr_client, cursor_secret=b"secret", request_watermark=None)
     get_transport_metrics(tr_svc, start_s, end_s)
     ((tr_sql, _),) = tr_client.matching("rtt_quants")
     assert "quantilesTDigest(0.50, 0.90, 0.95, 0.99)" in tr_sql

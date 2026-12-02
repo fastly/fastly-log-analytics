@@ -106,7 +106,7 @@ def _record_reconcile_audit(
         logger.warning("Failed to record reconcile audit for %s", service_id, exc_info=True)
 
 
-def _load_or_bootstrap_feature_state(service_id: str, token: str, *, persist_bootstrap: bool = False) -> FeatureState:
+def _load_or_bootstrap_feature_state(service_id: str) -> FeatureState:
     from backend import config as svcconfig
 
     cfg = svcconfig.load_config(service_id)
@@ -147,7 +147,7 @@ def reconcile_vcl_state(
     start_time = time.time()
     try:
         with acquire_vcl_lock(service_id):
-            desired_state = _load_or_bootstrap_feature_state(service_id, token, persist_bootstrap=True)
+            desired_state = _load_or_bootstrap_feature_state(service_id)
             if status_cb:
                 status_cb("⏳ Fetching active configuration from Fastly...")
             if desired_state.rum_enabled:
@@ -701,7 +701,7 @@ def _bootstrap_featurestate_from_fastly(service_id: str, token: str) -> FeatureS
 
 def build_desired_state(logging_service_id: str, token: str) -> UnifiedDesiredState:
     """Build the complete, unified desired infrastructure state from configuration."""
-    state = _load_or_bootstrap_feature_state(logging_service_id, token, persist_bootstrap=False)
+    state = _load_or_bootstrap_feature_state(logging_service_id)
     vcl_service = DeclarativeVCLService(
         name=state.logging_endpoint_name,
         custom_fields=state.log_fields.custom_fields,

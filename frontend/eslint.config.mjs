@@ -20,13 +20,12 @@ const eslintConfig = defineConfig([
       ],
     },
   },
-  // F5/F6 DRY enforcement (app-wide): UI must format numbers/dates through the
-  // shared helpers in lib/format.ts (formatCount) and lib/date.ts
+  // DRY formatting enforcement (app-wide): UI must format numbers/dates through
+  // the shared helpers in lib/format.ts (formatCount) and lib/date.ts
   // (formatLocalDateTime), never ad-hoc `.toLocaleString()` /
   // `.toLocaleDateString()` / `.toLocaleTimeString()` / `new Intl.*`. This keeps
-  // locale/precision consistent and prevents the inline-formatting drift the
-  // 2026 DRY audit flagged. The shared helpers themselves live in lib/ and are
-  // intentionally outside this scope.
+  // locale/precision consistent and prevents inline formatting drift. The
+  // shared helpers themselves live in lib/ and are intentionally outside this scope.
   {
     files: ["app/**", "components/**", "hooks/**"],
     rules: {

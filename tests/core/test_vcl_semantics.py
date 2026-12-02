@@ -1044,7 +1044,7 @@ def test_recorded_front_clock_and_write_only_dictionary_configuration() -> None:
     assert clock[0]["expected_response"] == 200
 
 
-# ─── M2 Security Regressions (SEC-11 / SEC-12 / SEC-14 / SEC-15 + Falco) ─────
+# ─── Security Regressions (VCL / Capture / Falco) ────────────────────────────
 
 
 def _run_raw_falco_test(main_vcl: str, test_vcl: str) -> subprocess.CompletedProcess[str]:
@@ -1077,7 +1077,7 @@ def _run_raw_falco_lint(main_vcl: str) -> subprocess.CompletedProcess[str]:
 
 @pytest.mark.security_regression
 @pytest.mark.no_postgres
-def test_sec11_x_fos_request_scrubbed_and_sigv4_scoped_to_fos_rum_assets() -> None:
+def test_x_fos_request_scrubbed_and_sigv4_scoped_to_fos_rum_assets() -> None:
     from backend.core.fastly.client import (
         RUM_DELIVER_SET_COOKIE_NAME,
         RUM_RECV_NAME,
@@ -1091,7 +1091,7 @@ def test_sec11_x_fos_request_scrubbed_and_sigv4_scoped_to_fos_rum_assets() -> No
     # Both logging+RUM and RUM-only declarative vcl_recv scrub X-FOS-Request at the edge first hop
     for logging_on in (True, False):
         state = FeatureState(
-            service_id="svc_sec11",
+            service_id="svc_fos_rum",
             log_period=60,
             sample_rate=100,
             edge_only=False,
@@ -1122,9 +1122,9 @@ def test_sec11_x_fos_request_scrubbed_and_sigv4_scoped_to_fos_rum_assets() -> No
 @requires_falco
 @pytest.mark.security_regression
 @pytest.mark.no_postgres
-def test_sec11_falco_simulation_blocks_spoofed_x_fos_request_and_signs_only_rum_assets() -> None:
+def test_falco_simulation_blocks_spoofed_x_fos_request_and_signs_only_rum_assets() -> None:
     state = FeatureState(
-        service_id="svc_sec11",
+        service_id="svc_fos_rum",
         log_period=60,
         sample_rate=100,
         edge_only=False,
@@ -1216,7 +1216,7 @@ sub test_legitimate_rum_and_faro_assets_signed_on_fos_origin {
 @requires_falco
 @pytest.mark.security_regression
 @pytest.mark.no_postgres
-def test_sec12_cdn_load_vcl_deterministic_and_falco_auth_ratelimit_simulation() -> None:
+def test_cdn_load_vcl_deterministic_and_falco_auth_ratelimit_simulation() -> None:
     from backend.core.fastly.client import load_vcl
 
     vcl_rl = load_vcl(rate_limiting=True)
@@ -1385,7 +1385,7 @@ sub test_vcl_error_sets_no_store_allow_and_retry_after {
 @requires_falco
 @pytest.mark.security_regression
 @pytest.mark.no_postgres
-def test_sec14_scorer_pass_snippet_strips_customer_cookies_and_preserves_allowlist() -> None:
+def test_scorer_pass_snippet_strips_customer_cookies_and_preserves_allowlist() -> None:
     from backend.provision.session_scoring.wasm_deploy import SCORING_BACKEND_VCL_NAME, pass_snippet
 
     snip = pass_snippet("svc_scorer_1", "scorer-sec-1")
@@ -1489,7 +1489,7 @@ sub test_strips_all_cookies_when_no_scorer_cookie_present {{
         r"req.http.Host == \"ok\"",
     ],
 )
-def test_sec15_vcl_validators_block_all_breakout_and_exfiltration_vectors(bad_expr: str) -> None:
+def test_vcl_validators_block_all_breakout_and_exfiltration_vectors(bad_expr: str) -> None:
     from backend.core.catalog import validate_vcl_custom_condition, validate_vcl_log_expression
     from backend.core.fastly.client import validate_rum_custom_condition
 
@@ -1501,7 +1501,7 @@ def test_sec15_vcl_validators_block_all_breakout_and_exfiltration_vectors(bad_ex
 @requires_falco
 @pytest.mark.security_regression
 @pytest.mark.no_postgres
-def test_sec15_valid_catalog_and_system_expressions_pass_validators_and_falco(run_falco_test) -> None:
+def test_valid_catalog_and_system_expressions_pass_validators_and_falco(run_falco_test) -> None:
     from backend.core.catalog import LOG_FIELD_CATALOG, validate_vcl_custom_condition, validate_vcl_log_expression
     from backend.core.fastly.client import validate_rum_custom_condition
     from backend.provision.cmcd_fields import _CMCD_CUSTOM_FIELDS
@@ -1559,7 +1559,7 @@ sub test_lt_run_id_captured {
 @requires_falco
 @pytest.mark.security_regression
 @pytest.mark.no_postgres
-def test_sec11_sec14_scoring_scrub_without_logging_rum_add_set_cookie_and_rum_js_fetch_guard() -> None:
+def test_scoring_scrub_without_logging_rum_add_set_cookie_and_rum_js_fetch_guard() -> None:
     from backend.core.fastly.client import generate_rum_vcl
     from backend.provision.declarative.models import FeatureState
     from backend.provision.declarative.vcl_builder import generate_consolidated_snippet
@@ -1744,7 +1744,7 @@ sub test_fos_rum_js_marked_cacheable_on_200 {
 @requires_falco
 @pytest.mark.security_regression
 @pytest.mark.no_postgres
-def test_sec15_vcl_backslash_quote_lexer_differential_blocked_and_regex_escape_allowed() -> None:
+def test_vcl_backslash_quote_lexer_differential_blocked_and_regex_escape_allowed() -> None:
     from backend.core.catalog import (
         _CANONICAL_SYSTEM_FIELD_SPECS,
         check_vcl_quotes_and_parens,
@@ -1857,7 +1857,7 @@ sub vcl_log {{
 @requires_falco
 @pytest.mark.security_regression
 @pytest.mark.no_postgres
-def test_sec15_vcl_forbidden_header_and_setcookie_functions_blocked() -> None:
+def test_vcl_forbidden_header_and_setcookie_functions_blocked() -> None:
     from backend.core.catalog import (
         _CANONICAL_SYSTEM_FIELD_SPECS,
         _filter_user_custom_fields,
@@ -1946,7 +1946,7 @@ def test_sec15_vcl_forbidden_header_and_setcookie_functions_blocked() -> None:
 @requires_falco
 @pytest.mark.security_regression
 @pytest.mark.no_postgres
-def test_sec15_vcl_rtime_adjacent_functions_and_identifiers_blocked() -> None:
+def test_vcl_rtime_adjacent_functions_and_identifiers_blocked() -> None:
     from backend.core.catalog import (
         _CANONICAL_SYSTEM_FIELD_SPECS,
         _FORBIDDEN_VCL_IDENTIFIERS_RE,
@@ -2043,8 +2043,8 @@ def test_sec15_vcl_rtime_adjacent_functions_and_identifiers_blocked() -> None:
 
 @pytest.mark.no_postgres
 @pytest.mark.security_regression
-def test_sec15_vcl_interpolation_sinks_exclude_regex_and_shield_pop_blocked():
-    """SEC-15 Wave 5: block exclude_url_regex & shield_pop VCL breakouts in generators."""
+def test_vcl_interpolation_sinks_exclude_regex_and_shield_pop_blocked():
+    """Block exclude_url_regex & shield_pop VCL breakouts in generators."""
     from backend.core.fastly.client import RUM_ASSET_FETCH_NAME, generate_rum_asset_fetch_vcl
 
     breakout_regex = r'") { set req.http.X-Exfil = table.lookup(fos_credentials, "secret_key"); } if (req.url !~ "'
@@ -2109,8 +2109,8 @@ def test_sec15_vcl_interpolation_sinks_exclude_regex_and_shield_pop_blocked():
 
 @pytest.mark.no_postgres
 @pytest.mark.security_regression
-def test_sec15_get_capture_vcl_statements_coerces_and_rejects_bad_field_limits():
-    """SEC-15 Wave 6 defense-in-depth: get_capture_vcl_statements coerces int limits and rejects bool/non-int."""
+def test_get_capture_vcl_statements_coerces_and_rejects_bad_field_limits():
+    """get_capture_vcl_statements coerces int limits and rejects bool/non-int."""
     from backend.provision.fastly_api import get_capture_vcl_statements
 
     ok_lines = get_capture_vcl_statements(
@@ -2142,8 +2142,8 @@ def test_sec15_get_capture_vcl_statements_coerces_and_rejects_bad_field_limits()
 
 @pytest.mark.no_postgres
 @pytest.mark.security_regression
-def test_sec15_wave7_catalog_custom_field_null_description_and_strict_types():
-    """SEC-15 Wave 7: validate_custom_field & validate_custom_field_entry handle description=None and reject mistyped fields cleanly."""
+def test_catalog_custom_field_null_description_and_strict_types():
+    """validate_custom_field & validate_custom_field_entry handle description=None and reject mistyped fields cleanly."""
     from backend.core.catalog import _CANONICAL_SYSTEM_FIELD_SPECS, validate_custom_field, validate_custom_field_entry
 
     valid_cf = {
@@ -2315,7 +2315,7 @@ def test_m4_wave2_cross_edition_vcl_validator_and_duplicate_system_field_parity(
     assert validate_vcl_custom_condition('req.http.X-Test == "100% ok"') is None
     assert validate_vcl_log_expression('"100% ok"') == []
 
-    # Reviewer Iter 2 Finding 2: Reject \" inside double-quoted VCL string literals while preserving regex escapes
+    # Reject \" inside double-quoted VCL string literals while preserving regex escapes
     for bs_quote_expr in (
         r'req.http.Host == "foo\" || true || req.http.Host == "bar\"',
         r'req.http.Host == "foo\" || true || req.http.Host == "bar\""',
@@ -2343,7 +2343,7 @@ def test_m4_wave2_cross_edition_vcl_validator_and_duplicate_system_field_parity(
         assert validate_rum_custom_condition(bad_rum) is not None, f"Expected RUM rejection for {bad_rum}"
     assert validate_rum_custom_condition('req.url.ext != "png"') is None
 
-    # Minor Finding 2: Reject duplicate system_names entries across catalog and provision validator
+    # Reject duplicate system_names entries across catalog and provision validator
     from fastapi import HTTPException
 
     from backend.routers.provision import _validate_provision_vcl_inputs

@@ -1,4 +1,4 @@
-"""Security regression and functional tests for RUM provisioning routes (SEC-13 / SEC-15)."""
+"""Security regression and functional tests for RUM provisioning routes."""
 
 from __future__ import annotations
 
@@ -77,7 +77,7 @@ def _settings_payload(custom_condition: str) -> dict[str, object]:
         'REQ.URL.PATH == "/rum-beacon"',
     ],
 )
-def test_sec15_rum_settings_rejects_vcl_injection_and_secret_exfiltration(malicious_condition: str) -> None:
+def test_rum_settings_rejects_vcl_injection_and_secret_exfiltration(malicious_condition: str) -> None:
     client = TestClient(_make_rum_app(analyst=False))
     cfg = {
         "fastly_api_key": "tok-stored",
@@ -111,7 +111,7 @@ def test_sec15_rum_settings_rejects_vcl_injection_and_secret_exfiltration(malici
         'req.http.User-Agent !~ "bot\\b" && (client.geo.country_code == "US")',
     ],
 )
-def test_sec15_rum_settings_allows_valid_conditions(valid_condition: str) -> None:
+def test_rum_settings_allows_valid_conditions(valid_condition: str) -> None:
     client = TestClient(_make_rum_app(analyst=False))
     cfg = {
         "fastly_api_key": "tok-stored",
@@ -168,7 +168,7 @@ def test_sec15_rum_settings_allows_valid_conditions(valid_condition: str) -> Non
         (f"/api/services/{SVC}/rum/upgrade", {"token": "tok-test", "version": "2.9.0"}),
     ],
 )
-def test_sec13_rum_admin_endpoints_reject_analyst_sessions(path: str, payload: dict[str, object]) -> None:
+def test_rum_admin_endpoints_reject_analyst_sessions(path: str, payload: dict[str, object]) -> None:
     analyst_client = TestClient(_make_rum_app(analyst=True))
     res = analyst_client.post(path, json=payload)
     assert res.status_code == 403
@@ -176,7 +176,7 @@ def test_sec13_rum_admin_endpoints_reject_analyst_sessions(path: str, payload: d
 
 
 @pytest.mark.security_regression
-def test_sec13_enable_rum_defers_fastly_api_key_persist_until_enable_succeeds() -> None:
+def test_enable_rum_defers_fastly_api_key_persist_until_enable_succeeds() -> None:
     client = TestClient(_make_rum_app(analyst=False))
     cfg: dict[str, Any] = {"service_id": SVC, "fastly_api_key": "tok-stored", "rum_enabled": False}
 
@@ -238,7 +238,7 @@ def test_sec13_enable_rum_defers_fastly_api_key_persist_until_enable_succeeds() 
         ("POST", "settings", _settings_payload("")),
     ],
 )
-def test_sec13_rum_handlers_enforce_require_service_in_scope(
+def test_rum_handlers_enforce_require_service_in_scope(
     method: str, suffix: str, payload: dict[str, object] | None
 ) -> None:
     from backend.core.request_context import require_admin
@@ -255,7 +255,7 @@ def test_sec13_rum_handlers_enforce_require_service_in_scope(
 
 
 @pytest.mark.security_regression
-def test_sec13_rum_upgrade_and_settings_validate_explicit_caller_token() -> None:
+def test_rum_upgrade_and_settings_validate_explicit_caller_token() -> None:
     client = TestClient(_make_rum_app(analyst=False))
     cfg = {
         "service_id": SVC,
@@ -309,7 +309,7 @@ def test_sec13_rum_upgrade_and_settings_validate_explicit_caller_token() -> None
         'now + 0dsetcookie.delete_by_name(resp, "rum_cid") != ""',
     ],
 )
-def test_sec15_rum_settings_rejects_header_and_setcookie_builtin_functions(bad_condition: str) -> None:
+def test_rum_settings_rejects_header_and_setcookie_builtin_functions(bad_condition: str) -> None:
     client = TestClient(_make_rum_app(analyst=False))
     cfg = {
         "service_id": SVC,

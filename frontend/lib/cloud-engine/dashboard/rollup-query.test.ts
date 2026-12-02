@@ -797,7 +797,7 @@ describe("queryRollup", () => {
       expect(replay).not.toBeNull();
       expect(rangeReads + wholeFetches).toBeGreaterThan(0);
 
-      // Auditor Challenge 1: un-signaled queryRollup must ALSO abort and evict decoded solely via clearRollupQueryCache():
+      // Un-signaled queryRollup must ALSO abort and evict decoded state when clearRollupQueryCache() runs:
       clearFn?.();
       rangeReads = 0;
       wholeFetches = 0;

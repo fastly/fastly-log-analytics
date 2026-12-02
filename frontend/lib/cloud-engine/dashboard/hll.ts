@@ -82,11 +82,6 @@ function hashWords(item: string): [number, number] {
   return [view.getUint32(4, true), view.getUint32(0, true)];
 }
 
-export function hllHash(item: string): bigint {
-  const [hi, lo] = hashWords(item);
-  return (BigInt(hi) << BigInt(32)) | BigInt(lo);
-}
-
 /** The sparse entry `idx25 << 6 | rank` of an item; always below 2^31. */
 function entryOf(item: string): number {
   const [hi, lo] = hashWords(item);

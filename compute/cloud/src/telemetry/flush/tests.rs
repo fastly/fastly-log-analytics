@@ -1445,7 +1445,7 @@ fn a_closed_outbox_bucket_is_due_once_the_interval_floor_passes_not_only_at_max_
 }
 
 #[test]
-fn bug_cloud_outbox_dr_28d_reanchors_svc_outbox_cursor_after_external_kv_reset() {
+fn outbox_reanchors_svc_outbox_cursor_after_external_kv_reset() {
     let rt = Rt::new();
     // Simulate a surviving logs:cursor:svc1 with svc_outbox_archived = 57 while svc:svc1 was reset to base = 0:
     rt.put_kv(
@@ -1478,7 +1478,7 @@ fn bug_cloud_outbox_dr_28d_reanchors_svc_outbox_cursor_after_external_kv_reset()
     assert_eq!(
         string_rows(&rt, "admin_audit").len(),
         2,
-        "BUG-CLOUD-OUTBOX-DR-28D: post-reset svc outbox entries must not be blackholed when cursor.svc_outbox_archived > base + len"
+        "post-reset svc outbox entries must not be blackholed when cursor.svc_outbox_archived > base + len"
     );
     assert_eq!(
         rt.cursor().svc_outbox_archived,
@@ -1509,7 +1509,7 @@ fn bug_cloud_outbox_dr_28d_reanchors_svc_outbox_cursor_after_external_kv_reset()
 }
 
 #[test]
-fn bug_cloud_outbox_dr_29a_equal_len_reset_and_58_plus_3_unique_event_ids() {
+fn outbox_equal_len_reset_and_58_plus_3_unique_event_ids() {
     // 29A-1: Pre-reset 3 entries archived (svc_outbox_archived == 3), then external KV reset of svc:svc1
     // (_audit_outbox_base = 0) with 3 new entries (len == 3 == archived) -> 0 blackholed, archived at indices 3, 4, 5!
     let rt = Rt::new();
@@ -1567,7 +1567,7 @@ fn bug_cloud_outbox_dr_29a_equal_len_reset_and_58_plus_3_unique_event_ids() {
     assert_eq!(
         all_rows.len(),
         6,
-        "BUG-CLOUD-OUTBOX-DR-29A-1: equal-length post-reset entries (len == 3 == archived) were blackholed!"
+        "equal-length post-reset entries (len == 3 == archived) were blackholed!"
     );
     let mut seqs: Vec<i64> = all_rows
         .iter()
@@ -1631,11 +1631,7 @@ fn bug_cloud_outbox_dr_29a_equal_len_reset_and_58_plus_3_unique_event_ids() {
         .iter()
         .map(|r| r["event_id"].as_str().unwrap().to_owned())
         .collect();
-    assert_eq!(
-        ids61.len(),
-        61,
-        "BUG-CLOUD-OUTBOX-DR-29A-2: duplicate event_ids emitted after reset!"
-    );
+    assert_eq!(ids61.len(), 61, "duplicate event_ids emitted after reset!");
     assert_eq!(rt2.cursor().svc_outbox_archived, 61);
     assert_eq!(
         rt2.get_kv("svc:svc1").unwrap()["_audit_outbox_base"].as_u64(),
@@ -1644,8 +1640,7 @@ fn bug_cloud_outbox_dr_29a_equal_len_reset_and_58_plus_3_unique_event_ids() {
 }
 
 #[test]
-fn bug_cloud_outbox_dr_30a_post_nonzero_base_reset_and_tight_budget_flush_preserve_reset_detection()
-{
+fn outbox_post_nonzero_base_reset_and_tight_budget_flush_preserve_reset_detection() {
     // 2A-adv-i: Flush svc:svc1 when _audit_outbox_base > 0 (base = 1, len = 2 -> archived = 3),
     // then external KV reset of svc:svc1 to base = 0 with 3 entries at same/earlier second (at <= last_flush_s).
     // Must detect reset (raw_base dropped from 1 -> 0), archive all 3 post-reset rows at seqs 3..6, 0 blackholed!
@@ -1710,7 +1705,7 @@ fn bug_cloud_outbox_dr_30a_post_nonzero_base_reset_and_tight_budget_flush_preser
     assert_eq!(
         rows_2a1.len(),
         5,
-        "BUG-CLOUD-OUTBOX-DR-30A (2A-adv-i): post-base>0 reset rows were blackholed! got {}",
+        "post-base>0 reset rows were blackholed! got {}",
         rows_2a1.len()
     );
     let mut seqs_2a1: Vec<i64> = rows_2a1
@@ -1783,7 +1778,7 @@ fn bug_cloud_outbox_dr_30a_post_nonzero_base_reset_and_tight_budget_flush_preser
     assert_eq!(
         rows_2a2.len(),
         3,
-        "BUG-CLOUD-OUTBOX-DR-30A (2A-adv-ii): tight-budget outbox flush clobbered reset timestamp baseline!"
+        "tight-budget outbox flush clobbered reset timestamp baseline!"
     );
     let mut seqs_2a2: Vec<i64> = rows_2a2
         .iter()
@@ -1795,7 +1790,7 @@ fn bug_cloud_outbox_dr_30a_post_nonzero_base_reset_and_tight_budget_flush_preser
 }
 
 #[test]
-fn bug_cloud_outbox_dr_31a_and_31b_trim_observed_base_guards_and_matching_anchor_rollback() {
+fn outbox_trim_observed_base_guards_and_matching_anchor_rollback() {
     let make_entries = |prefix: &str, count: usize, start_at: u64| -> Vec<Value> {
         (0..count)
             .map(|i| {
@@ -1948,12 +1943,12 @@ fn bug_cloud_outbox_dr_31a_and_31b_trim_observed_base_guards_and_matching_anchor
         assert_eq!(
             after_gcp["_audit_outbox_base"].as_u64(),
             Some(0),
-            "BUG-CLOUD-OUTBOX-DR-31A (GcPending): base=10->0 reset must NOT be overwritten"
+            "base=10->0 reset must NOT be overwritten"
         );
         assert_eq!(
             after_gcp["_audit_outbox"].as_array().unwrap().len(),
             80,
-            "BUG-CLOUD-OUTBOX-DR-31A (GcPending): 80 post-reset entries must be preserved (0 dropped)"
+            "80 post-reset entries must be preserved (0 dropped)"
         );
         assert_eq!(after_gcp["_audit_outbox"][0]["event"], "post_reset.0");
 
@@ -1972,7 +1967,7 @@ fn bug_cloud_outbox_dr_31a_and_31b_trim_observed_base_guards_and_matching_anchor
         assert_eq!(
             post_rows.len(),
             80,
-            "BUG-CLOUD-OUTBOX-DR-31A (GcPending): all 80 post_reset entries must be archived (0 lost)"
+            "all 80 post_reset entries must be archived (0 lost)"
         );
         assert_eq!(rt_gcp.cursor().svc_outbox_archived, 170);
     }
@@ -2138,12 +2133,12 @@ fn bug_cloud_outbox_dr_31a_and_31b_trim_observed_base_guards_and_matching_anchor
         assert_eq!(
             after["_audit_outbox_base"].as_u64(),
             Some(post_base),
-            "BUG-CLOUD-OUTBOX-DR-31A ({label}): _audit_outbox_base was clobbered!"
+            "_audit_outbox_base was clobbered!"
         );
         assert_eq!(
             after["_audit_outbox"].as_array().unwrap().len(),
             80,
-            "BUG-CLOUD-OUTBOX-DR-31A ({label}): post-reset entries were dropped!"
+            "post-reset entries were dropped!"
         );
         assert_eq!(after["_audit_outbox"][0]["event"], "race_post.0");
     }
@@ -2194,17 +2189,17 @@ fn bug_cloud_outbox_dr_31a_and_31b_trim_observed_base_guards_and_matching_anchor
         assert_eq!(
             after_vb["_audit_outbox_base"].as_u64(),
             Some(10),
-            "BUG-CLOUD-OUTBOX-DR-31A (virtual_base=50 vs raw_base=10, len={len}): must NOT overwrite nonzero raw_base"
+            "must NOT overwrite nonzero raw_base"
         );
         assert_eq!(
             after_vb["_audit_outbox"].as_array().unwrap().len(),
             len,
-            "BUG-CLOUD-OUTBOX-DR-31A (virtual_base=50 vs raw_base=10, len={len}): 0 entries may be dropped"
+            "0 entries may be dropped"
         );
         assert_eq!(after_vb["_audit_outbox"][0]["event"], "vb_post.0");
     }
 
-    // 5. BUG-CLOUD-OUTBOX-DR-31B: rollback/truncation preserving entries[0] (archived = 5 > 0 + 4)
+    // 5. rollback/truncation preserving entries[0] (archived = 5 > 0 + 4)
     {
         let rt_rb = Rt::new();
         rt_rb.set_cursor(NOW_MIN - 2);
@@ -2252,13 +2247,13 @@ fn bug_cloud_outbox_dr_31a_and_31b_trim_observed_base_guards_and_matching_anchor
         assert_eq!(
             rows_rb.len(),
             9,
-            "BUG-CLOUD-OUTBOX-DR-31B: rollback preserving entries[0] (archived=5 > 0+4) must detect reset and archive all 4 post-rollback entries, got {}",
+            "rollback preserving entries[0] (archived=5 > 0+4) must detect reset and archive all 4 post-rollback entries, got {}",
             rows_rb.len()
         );
         assert!(
             rows_rb.iter().any(|r| r["action"] == "post_rollback.2")
                 && rows_rb.iter().any(|r| r["action"] == "post_rollback.3"),
-            "BUG-CLOUD-OUTBOX-DR-31B: post_rollback.2 and post_rollback.3 were blackholed! rows={rows_rb:?}"
+            "post_rollback.2 and post_rollback.3 were blackholed! rows={rows_rb:?}"
         );
         assert_eq!(rt_rb.cursor().svc_outbox_archived, 9);
         assert_eq!(
@@ -2269,7 +2264,7 @@ fn bug_cloud_outbox_dr_31a_and_31b_trim_observed_base_guards_and_matching_anchor
 }
 
 #[test]
-fn bug_cloud_outbox_33a_epoch_anchor_rebase_and_gc_pending_continuity() {
+fn outbox_epoch_anchor_rebase_and_gc_pending_continuity() {
     let make_entries = |prefix: &str, count: usize, start_ts: u64| -> Vec<Value> {
         (0..count)
             .map(|i| {
@@ -2803,7 +2798,7 @@ fn rt_f1_f2_f3_cloud_outbox_coordinate_space_slice_anchor_and_stopped_resume() {
             .collect()
     };
 
-    // === RT-F1a: Branch 1a coordinate-space mismatch (95 -> 270 after trim, len=220) ===
+    // === Branch 1a coordinate-space mismatch (95 -> 270 after trim, len=220) ===
     {
         let rt = Rt::new();
         rt.put_kv(
@@ -2856,7 +2851,7 @@ fn rt_f1_f2_f3_cloud_outbox_coordinate_space_slice_anchor_and_stopped_resume() {
         assert_eq!(
             rt.get_kv("svc:svc1").unwrap()["_audit_outbox_base"].as_u64(),
             Some(270),
-            "RT-F1a: Tick 1 must rebase and trim 95 -> 270"
+            "Tick 1 must rebase and trim 95 -> 270"
         );
         assert_eq!(audit_rows(&rt).len(), 200);
 
@@ -2870,13 +2865,13 @@ fn rt_f1_f2_f3_cloud_outbox_coordinate_space_slice_anchor_and_stopped_resume() {
         assert_eq!(
             rows.len(),
             220,
-            "RT-F1a: Tick 2 must archive only the 20 remaining entries (total 220, not 225 duplicate rows), got {}",
+            "Tick 2 must archive only the 20 remaining entries (total 220, not 225 duplicate rows), got {}",
             rows.len()
         );
         assert_eq!(rt.cursor().svc_outbox_archived, 320);
     }
 
-    // === RT-F1b: Branch 1a coordinate-space mismatch (95 -> 100 after rebase with removable=0, len=20 + 1) ===
+    // === Branch 1a coordinate-space mismatch (95 -> 100 after rebase with removable=0, len=20 + 1) ===
     {
         let rt = Rt::new();
         rt.put_kv(
@@ -2915,7 +2910,7 @@ fn rt_f1_f2_f3_cloud_outbox_coordinate_space_slice_anchor_and_stopped_resume() {
         assert_eq!(
             rt.get_kv("svc:svc1").unwrap()["_audit_outbox_base"].as_u64(),
             Some(100),
-            "RT-F1b: Tick 1 must rebase 95 -> 100"
+            "Tick 1 must rebase 95 -> 100"
         );
 
         entries.push(json!({
@@ -2937,13 +2932,13 @@ fn rt_f1_f2_f3_cloud_outbox_coordinate_space_slice_anchor_and_stopped_resume() {
         assert_eq!(
             rows.len(),
             21,
-            "RT-F1b: Tick 2 must archive only 1 new entry (total 21, not 26), got {}",
+            "Tick 2 must archive only 1 new entry (total 21, not 26), got {}",
             rows.len()
         );
         assert_eq!(rt.cursor().svc_outbox_archived, 121);
     }
 
-    // === RT-F2a: Shifted-base replacement (0 -> 5 and 0 -> 10) with matching same-second boundary event ===
+    // === Shifted-base replacement (0 -> 5 and 0 -> 10) with matching same-second boundary event ===
     for shifted_base in [5u64, 10u64] {
         let rt = Rt::new();
         rt.set_cursor(NOW_MIN - 2);
@@ -3015,17 +3010,17 @@ fn rt_f1_f2_f3_cloud_outbox_coordinate_space_slice_anchor_and_stopped_resume() {
         assert_eq!(
             rows.len(),
             40,
-            "RT-F2a (shifted_base={shifted_base}): shifted-base replacement must archive all 20 replaced entries (total 40), got {}",
+            "shifted_base={shifted_base}: shifted-base replacement must archive all 20 replaced entries (total 40), got {}",
             rows.len()
         );
         assert!(
             rows.iter().any(|r| r["action"] == "shifted.0"),
-            "RT-F2a (shifted_base={shifted_base}): shifted.0 was silently dropped!"
+            "shifted_base={shifted_base}: shifted.0 was silently dropped!"
         );
         assert_eq!(rt.cursor().svc_outbox_archived, 40);
     }
 
-    // === RT-F2b: Legacy anchorless cursor (last_flush_s = 0 and last_flush_s = NOW_S) must fail safe & archive ===
+    // === Legacy anchorless cursor (last_flush_s = 0 and last_flush_s = NOW_S) must fail safe & archive ===
     for last_flush_s in [0u64, NOW_S] {
         let rt = Rt::new();
         rt.put_kv(
@@ -3065,13 +3060,13 @@ fn rt_f1_f2_f3_cloud_outbox_coordinate_space_slice_anchor_and_stopped_resume() {
         assert_eq!(
             rows.len(),
             20,
-            "RT-F2b (last_flush_s={last_flush_s}): legacy anchorless cursor must archive all 20 entries instead of blackholing, got {}",
+            "last_flush_s={last_flush_s}: legacy anchorless cursor must archive all 20 entries instead of blackholing, got {}",
             rows.len()
         );
         assert_eq!(rt.cursor().svc_outbox_archived, 40);
     }
 
-    // === RT-F3: Uncommitted Stopped manifest resume must NOT archive swapped svc outbox twice ===
+    // === Uncommitted Stopped manifest resume must NOT archive swapped svc outbox twice ===
     {
         let rt = Rt::new();
         rt.put_kv(
@@ -3155,13 +3150,13 @@ fn rt_f1_f2_f3_cloud_outbox_coordinate_space_slice_anchor_and_stopped_resume() {
         assert_eq!(
             swap0_count,
             1,
-            "RT-F3: swap.0 must be archived exactly once (got {swap0_count}, total_rows={})",
+            "swap.0 must be archived exactly once (got {swap0_count}, total_rows={})",
             rows.len()
         );
         assert_eq!(
             rows.len(),
             20,
-            "RT-F3: expected exactly 20 archived rows (swap.0..19 once), got {}",
+            "expected exactly 20 archived rows (swap.0..19 once), got {}",
             rows.len()
         );
         assert_eq!(rt.cursor().svc_outbox_archived, 120);
@@ -3169,7 +3164,7 @@ fn rt_f1_f2_f3_cloud_outbox_coordinate_space_slice_anchor_and_stopped_resume() {
 }
 
 #[test]
-fn iter35_m1_pre_lease_stale_manifest_cannot_delete_committed_fos_or_active_manifest() {
+fn pre_lease_stale_manifest_cannot_delete_committed_fos_or_active_manifest() {
     let audit_rows = |r: &Rt| -> Vec<Value> {
         r.objects
             .borrow()
@@ -3191,7 +3186,7 @@ fn iter35_m1_pre_lease_stale_manifest_cannot_delete_committed_fos_or_active_mani
             .collect()
     };
 
-    // Challenger 1 Probe A:
+    // Stale pre-lease manifest check:
     // 1. T1 is written as uncommitted manifest (Stopped) for 60 svc audit entries.
     // 2. Worker A reads cursor_record + manifest_record (T1) BEFORE acquiring `logs:flush_lease`.
     // 3. Before Worker A acquires `logs:flush_lease`:
@@ -3377,7 +3372,7 @@ fn iter35_m1_pre_lease_stale_manifest_cannot_delete_committed_fos_or_active_mani
         assert_eq!(
             rows_after.len(),
             60,
-            "M1 Probe A (with_t3={with_t3}): stale Worker A deleted T1's 60 committed FOS audit rows! status={:?}, remaining={}",
+            "stale writer (with_t3={with_t3}) deleted T1's 60 committed FOS audit rows! status={:?}, remaining={}",
             rep_a.status,
             rows_after.len()
         );
@@ -3387,14 +3382,14 @@ fn iter35_m1_pre_lease_stale_manifest_cannot_delete_committed_fos_or_active_mani
             assert_eq!(
                 cur_m.as_ref().and_then(|v| v["txn_id"].as_str()),
                 Some(expected_t3.as_str()),
-                "M1 Probe A: stale Worker A deleted or clobbered T3's active manifest! got {cur_m:?}"
+                "stale writer deleted or clobbered T3's active manifest! got {cur_m:?}"
             );
         }
     }
 }
 
 #[test]
-fn iter35_m5_legacy_svc_zero_anchor_without_prefix_anchor_fails_closed() {
+fn legacy_svc_zero_anchor_without_prefix_anchor_fails_closed() {
     let audit_rows = |r: &Rt| -> Vec<Value> {
         r.objects
             .borrow()
@@ -3412,7 +3407,7 @@ fn iter35_m5_legacy_svc_zero_anchor_without_prefix_anchor_fails_closed() {
     });
     let head_anchor = svc_entry_anchor(&head_entry);
 
-    // Challenger 1 Probe F — BOTH Branch 2b (svc_zero_virtual_base == 0) AND Branch 1b (svc_zero_virtual_base > 0):
+    // Missing prefix anchor handling across both svc_zero_virtual_base == 0 and > 0:
     // Head-only `svc_zero_anchor` cursors lacking full-slice `svc_prefix_anchor` MUST fail closed
     // and re-archive all 50 entries instead of silently dropping 49 forged middle/boundary entries!
     for (label, archived, virtual_base) in [
@@ -3461,25 +3456,25 @@ fn iter35_m5_legacy_svc_zero_anchor_without_prefix_anchor_fails_closed() {
         assert_eq!(
             rows.len(),
             50,
-            "M5 Probe F ({label}): head-only svc_zero_anchor cursor failed open and dropped entries! archived={}",
+            "({label}): head-only svc_zero_anchor cursor failed open and dropped entries! archived={}",
             rows.len()
         );
         assert!(
             rows.iter()
                 .any(|r| r["action"] == format!("forged_{label}.1")),
-            "M5 Probe F ({label}): forged entry 1 was silently dropped"
+            "({label}): forged entry 1 was silently dropped"
         );
         assert!(
             rows.iter()
                 .any(|r| r["action"] == format!("forged_{label}.49")),
-            "M5 Probe F ({label}): forged entry 49 was silently dropped"
+            "({label}): forged entry 49 was silently dropped"
         );
         assert_eq!(rt.cursor().svc_outbox_archived, archived + 50);
     }
 }
 
 #[test]
-fn iter35_m1_svc_outbox_u64_max_base_overflow_resets_cleanly() {
+fn svc_outbox_u64_max_base_overflow_resets_cleanly() {
     let audit_rows = |r: &Rt| -> Vec<Value> {
         r.objects
             .borrow()
@@ -3575,7 +3570,7 @@ fn iter35_m1_svc_outbox_u64_max_base_overflow_resets_cleanly() {
 }
 
 #[test]
-fn iter36_f9_expired_lease_never_deletes_new_owner_lease_or_active_manifest_or_fos() {
+fn expired_lease_never_deletes_new_owner_lease_or_active_manifest_or_fos() {
     // Subcase A: Worker A acquires lease; clock passes expiry; Worker B steals lease;
     // Worker A calls `release()` -> MUST NOT delete Worker B's active lease!
     {
@@ -3594,7 +3589,7 @@ fn iter36_f9_expired_lease_never_deletes_new_owner_lease_or_active_manifest_or_f
         assert_eq!(
             rt.get_kv(LEASE_KEY),
             Some(b_record),
-            "iter36 F9 (A): expired Worker A lease.release() deleted Worker B's active lease!"
+            "A: expired Worker A lease.release() deleted Worker B's active lease!"
         );
     }
 
@@ -3736,16 +3731,16 @@ fn iter36_f9_expired_lease_never_deletes_new_owner_lease_or_active_manifest_or_f
         assert_eq!(
             rep.status,
             FlushStatus::Stopped,
-            "iter36 F9 (B1): must stop after lease expiry"
+            "B1: must stop after lease expiry"
         );
         assert_eq!(
             rt.fos_deletes.get(),
             0,
-            "iter36 F9 (B1): must NOT call FOS DELETE after lease expiry!"
+            "B1: must NOT call FOS DELETE after lease expiry!"
         );
         assert!(
             rt.inner.get_kv(&manifest_key(SID)).is_some(),
-            "iter36 F9 (B1): must NOT delete manifest_key after lease expiry!"
+            "B1: must NOT delete manifest_key after lease expiry!"
         );
         assert_eq!(
             rt.inner
@@ -3753,7 +3748,7 @@ fn iter36_f9_expired_lease_never_deletes_new_owner_lease_or_active_manifest_or_f
                 .and_then(|v| v["owner"].as_str().map(str::to_owned))
                 .as_deref(),
             Some("worker-b-owner"),
-            "iter36 F9 (B1): must NOT delete Worker B's stolen lease!"
+            "B1: must NOT delete Worker B's stolen lease!"
         );
     }
 
@@ -3788,15 +3783,15 @@ fn iter36_f9_expired_lease_never_deletes_new_owner_lease_or_active_manifest_or_f
         assert_eq!(
             rep.status,
             FlushStatus::GcPending,
-            "iter36 F9 (B2): gc must defer cleanly on expired lease"
+            "B2: gc must defer cleanly on expired lease"
         );
         assert!(
             rt.inner.get_kv(&manifest_key(SID)).is_some(),
-            "iter36 F9 (B2): gc must NOT delete manifest_key after lease expiry!"
+            "B2: gc must NOT delete manifest_key after lease expiry!"
         );
         assert!(
             rt.inner.get_kv(&q("aa")).is_some(),
-            "iter36 F9 (B2): gc must NOT delete outbox key after lease expiry!"
+            "B2: gc must NOT delete outbox key after lease expiry!"
         );
         assert_eq!(
             rt.inner
@@ -3804,18 +3799,18 @@ fn iter36_f9_expired_lease_never_deletes_new_owner_lease_or_active_manifest_or_f
                 .and_then(|v| v["owner"].as_str().map(str::to_owned))
                 .as_deref(),
             Some("worker-b-owner"),
-            "iter36 F9 (B2): must NOT delete Worker B's stolen lease!"
+            "B2: must NOT delete Worker B's stolen lease!"
         );
     }
 }
 
 #[test]
-fn iter36_f10_flush_u64_max_bucket_and_oldest_min_zero_do_not_panic_or_wrap() {
+fn flush_u64_max_bucket_and_oldest_min_zero_do_not_panic_or_wrap() {
     let max_key = outbox_key(SID, u64::MAX, Some("ovf"));
     assert_eq!(
         closed_bucket(&max_key, SID, NOW_S),
         None,
-        "iter36 F10: u64::MAX outbox bucket must not overflow or wrap to closed!"
+        "u64::MAX outbox bucket must not overflow or wrap to closed!"
     );
     let zero_key = outbox_key(SID, 0, Some("z"));
     assert_eq!(closed_bucket(&zero_key, SID, 0), None);
@@ -3852,7 +3847,7 @@ fn iter36_f10_flush_u64_max_bucket_and_oldest_min_zero_do_not_panic_or_wrap() {
 }
 
 #[test]
-fn iter37_abandon_fenced_low_budget_defers_without_orphan_upload_or_lease_leak() {
+fn abandon_fenced_low_budget_defers_without_orphan_upload_or_lease_leak() {
     let rt = Rt::new();
     // Seed a cursor at a new generation with a different txn_id so the uncommitted manifest is fenced.
     rt.put_kv(
@@ -3897,24 +3892,24 @@ fn iter37_abandon_fenced_low_budget_defers_without_orphan_upload_or_lease_leak()
     assert_eq!(
         rep.status,
         FlushStatus::Deferred,
-        "iter37: low-budget abandon_fenced must return Deferred instead of falling through to run_txn_with"
+        "low-budget abandon_fenced must return Deferred instead of falling through to run_txn_with"
     );
     assert!(
         rt.objects.borrow().is_empty(),
-        "iter37: low-budget abandon_fenced must not upload orphan Parquet files!"
+        "low-budget abandon_fenced must not upload orphan Parquet files!"
     );
     assert!(
         rt.get_kv(&manifest_key(SID)).is_some(),
-        "iter37: deferred fenced manifest must remain intact for a later tick with budget"
+        "deferred fenced manifest must remain intact for a later tick with budget"
     );
     assert!(
         rt.get_kv(LEASE_KEY).is_none(),
-        "iter37: lease must be released when abandon_fenced returns Deferred"
+        "lease must be released when abandon_fenced returns Deferred"
     );
 }
 
 #[test]
-fn iter37_not_due_cursor_write_releases_lease_on_manifest_get_error() {
+fn not_due_cursor_write_releases_lease_on_manifest_get_error() {
     struct FailSecondManifestGetRt {
         inner: Rt,
         manifest_gets: Cell<u32>,
@@ -4033,11 +4028,11 @@ fn iter37_not_due_cursor_write_releases_lease_on_manifest_get_error() {
     assert_eq!(
         err.as_deref(),
         Some("injected_manifest_get_error"),
-        "iter37: injected admin_get error should propagate"
+        "injected admin_get error should propagate"
     );
     assert_eq!(rt.manifest_gets.get(), 2);
     assert!(
         rt.inner.get_kv(LEASE_KEY).is_none(),
-        "iter37: lease must be released when admin_get(&manifest_key) fails in !due.due path!"
+        "lease must be released when admin_get(&manifest_key) fails in !due.due path!"
     );
 }

@@ -359,20 +359,6 @@ export async function listCasebooks(
   )
 }
 
-export async function getCasebook(
-  id: string,
-  serviceId?: string | null,
-  signal?: AbortSignal,
-): Promise<CasebookRecord> {
-  const res = await adminFetch(`/api/casebooks/${encodeURIComponent(id)}${serviceQuery(serviceId)}`, {
-    method: 'GET',
-    headers: buildHeaders(serviceId),
-    signal,
-  })
-  await throwIfNotOk(res, `Failed to load casebook (${res.status})`)
-  return (await res.json()) as CasebookRecord
-}
-
 export async function createCasebook(
   payload: CasebookCreatePayload,
   serviceId?: string | null,

@@ -1,5 +1,5 @@
 /**
- * R-3a (testing_suite_audit_2026-06-14.md): Playwright config.
+ * Playwright end-to-end test configuration.
  *
  * Backend is spawned by `e2e/global-setup.ts` on 127.0.0.1:18004 with
  * FASTLY_MOCK_MODE=1 so every Fastly/NGWAF API call is short-circuited

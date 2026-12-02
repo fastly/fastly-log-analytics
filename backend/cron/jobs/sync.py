@@ -31,8 +31,6 @@ from backend.core.fos_client import (
 from backend.core.service_defaults import DEFAULT_LOG_PERIOD_SECONDS
 from backend.cron.jobs import _common
 from backend.cron.jobs._common import (
-    _INGEST_ERROR_OUTCOME_KEYS,  # noqa: F401
-    _has_ingest_outcome_errors,  # noqa: F401
     _orig_finalize_cron_duration,
     _orig_publish_sync_status_safe,
     _refuse_if_dev_no_crons,
@@ -40,7 +38,6 @@ from backend.cron.jobs._common import (
 )
 from backend.cron.jobs.rum_ledger import _discover_high_scale_prefix
 from backend.cron.scheduler import (
-    _check_disk_space,  # noqa: F401
     _claim_heavy_refresh,
     _display_label,
     _elapsed_since,
@@ -49,7 +46,6 @@ from backend.cron.scheduler import (
     _record_heavy_refresh_cost,
     cron_run,
     cron_task,
-    dev_mode_no_crons,  # noqa: F401
 )
 from backend.repositories.utils.response_cache import invalidate_service_cache
 from backend.utils.bounded_cache import CacheRegistry as _CacheRegistry

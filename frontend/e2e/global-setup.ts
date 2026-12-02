@@ -1,12 +1,11 @@
 /**
- * R-3a: spawn the FastAPI backend for the Playwright suite.
+ * Spawn the FastAPI backend for the Playwright suite.
  *
- * Uses scripts/run_contract_backend.py (already-existing launcher
- * shared with the R-13 backend-contract suite) so the sandboxing
- * is centralised — CONTRACT_CONFIGS_DIR / CONTRACT_DATA_DIR redirect
- * backend.config.CONFIGS_DIR / DATA_DIR away from the dev workstation's
- * real configs. FASTLY_MOCK_MODE=1 short-circuits Fastly + NGWAF API
- * calls per R-3b.
+ * Uses scripts/run_contract_backend.py (shared with the backend-contract
+ * suite) so sandboxing is centralised — CONTRACT_CONFIGS_DIR / CONTRACT_DATA_DIR
+ * redirect backend.config.CONFIGS_DIR / DATA_DIR away from the dev
+ * workstation's real configs. FASTLY_MOCK_MODE=1 short-circuits Fastly and
+ * NGWAF API calls.
  *
  * The Playwright backend runs on port 18004 — distinct from dev (18002)
  * and the contract suite (13003) so all three can run side-by-side

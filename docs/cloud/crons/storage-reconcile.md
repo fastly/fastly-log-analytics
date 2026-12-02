@@ -15,7 +15,7 @@ The `/usage` storage panel adds later `fos_usage` PUT bytes and subtracts delete
 
 ## Why it exists
 
-Spec D13 (lines 268, 272, 342) rules out a recursive storage-tree walk on every page load, which would use too many calls and too much CPU for Compute. Instead, storage is a ledger: the last snapshot plus deltas. A full LIST takes many 1,000-key pages, so it runs as a bounded job spread across ticks.
+A recursive storage-tree walk on every page load would consume too many backend calls and too much Compute CPU. Instead, storage is a ledger: the last snapshot plus deltas. A full LIST takes many 1,000-key pages, so it runs as a bounded job spread across ticks.
 
 ## How it works
 

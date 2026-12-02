@@ -1264,7 +1264,7 @@ def test_cli_scrubs_sentinel_secrets_from_stderr(
     assert "[REDACTED]" in captured.err
 
 
-# ── 9. Iteration 2 Security, Integrity & Edge-Case Regression Tests ──────────
+# ── 9. Security, Integrity & Edge-Case Regression Tests ──────────────────────
 
 
 @pytest.mark.no_postgres
@@ -1796,7 +1796,7 @@ def test_compute_warm_window_and_replay_with_90_day_old_manifest() -> None:
     assert result.domains_rebuilt["request"]["rows_replayed"] == 1
 
 
-# ── 10. Iteration 3 Exception Chain & Nested DR State Regression Tests ───────
+# ── 10. Exception Chain & Nested DR State Regression Tests ───────────────────
 
 
 @pytest.mark.no_postgres
@@ -1939,7 +1939,7 @@ def test_mismatched_nested_service_config_service_id_rejected_without_writes() -
     assert con.execute("SELECT COUNT(*) FROM audit_logs").fetchone()[0] == 0
 
 
-# ── 11. Iteration 12 Tier-5 Security Hardening Regression Tests ──────────────
+# ── 11. Tenant Isolation & Restore Security Hardening Regression Tests ───────
 
 
 @pytest.mark.no_postgres

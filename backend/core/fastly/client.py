@@ -69,7 +69,7 @@ def render_vcl_sigv4_signing_block(
     client_ip_line = f"\n{body_indent}unset bereq.http.Fastly-Client-IP;" if unset_client_ip else ""
     date_comment_lines = (
         [
-            f"{body_indent}# Round x-amz-date down to the minute (finding 006). The SigV4",
+            f"{body_indent}# Round x-amz-date down to the minute. The SigV4",
             f"{body_indent}# signature is computed over this header — making it per-request",
             f"{body_indent}# invalidates Fastly's per-(URL, method) collapsed-forwarding /",
             f"{body_indent}# request coalescing: every concurrent request gets its own unique",
@@ -78,8 +78,8 @@ def render_vcl_sigv4_signing_block(
             f"{body_indent}# to ``00`` collapses all requests within a minute to the SAME",
             f"{body_indent}# signature, restoring coalescing and capping the per-minute origin",
             f"{body_indent}# spend regardless of incoming RPS. Still well inside AWS SigV4's",
-            f"{body_indent}# 15-minute validity window. (Audit limited VCL arithmetic — no %",
-            f"{body_indent}# or / operator — so per-minute granularity via strftime format",
+            f"{body_indent}# 15-minute validity window. (VCL has no % or / arithmetic",
+            f"{body_indent}# operators, so per-minute granularity via strftime format",
             f"{body_indent}# is the cleanest expression of the rounding.)",
         ]
         if detailed_comments

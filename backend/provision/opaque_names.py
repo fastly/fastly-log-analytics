@@ -1,4 +1,4 @@
-"""CSPRNG opaque resource-naming helpers (SEC-22 / M5).
+"""CSPRNG opaque resource-naming helpers.
 
 Generates DNS- and S3-valid random identifiers with 96 bits of entropy
 (``secrets.token_hex(12)``, 24 lowercase hex chars) so system-generated

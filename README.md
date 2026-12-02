@@ -164,7 +164,7 @@ See [docs/deploy/README.md](docs/deploy/README.md#cloud-serverless-fastly-comput
 Run the provisioning wizard to set up a Fastly Object Storage bucket, deploy a CDN-fronting service for cheap log reads, and attach a structured JSON logging endpoint to a VCL service:
 
 - **High-Scale edition (Docker Compose / Kubernetes):** Stateless Python ingest workers (`backend.high_scale.worker`) continuously discover new `.zst` log files from the bucket, checkpoint canonical Archive Parquet batches to FOS, and publish verified batches into ClickHouse with PostgreSQL 16 managing metadata and control state ([architecture](docs/ARCHITECTURE.md), [crons](docs/cron/README.md)).
-- **Cloud edition (`compute/cloud/`):** Autonomous VCL `/_tick` and `/_flush` probes wake Fastly Compute coordinators (`flp` + `flp-worker`), converting raw logs directly into immutable Parquet windows and v3 summary bundles in FOS while your browser runs SQL queries and all 51 anomaly detectors locally in DuckDB-WASM ([architecture](docs/ARCHITECTURE.md#2-cloud-edition-architecture-computecloud), [cloud crons](docs/cloud/crons/README.md)). [`docs/cloud/recommendation.md`](docs/cloud/recommendation.md) is a historical design and benchmark record, not the current architecture.
+- **Cloud edition (`compute/cloud/`):** Autonomous VCL `/_tick` and `/_flush` probes wake Fastly Compute coordinators (`flp` + `flp-worker`), converting raw logs directly into immutable Parquet windows and v3 summary bundles in FOS while your browser runs SQL queries and all 51 anomaly detectors locally in DuckDB-WASM ([architecture](docs/ARCHITECTURE.md#2-cloud-edition-architecture-computecloud), [cloud crons](docs/cloud/crons/README.md)).
 
 ![Provisioning Process](docs/assets/provisioning.png)
 

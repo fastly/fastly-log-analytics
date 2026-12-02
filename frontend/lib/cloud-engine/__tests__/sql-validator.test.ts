@@ -24,7 +24,7 @@ const OPERATIONAL_TABLE_FUNCTIONS = [
   'test_vector_types',
 ] as const
 
-describe('T5-FE-04: cloud-engine SQL validator adversarial replacement-scan, schema, and table-function hardening', () => {
+describe('cloud-engine SQL validator replacement-scan, schema, and table-function hardening', () => {
   let engine: DuckDBAnalyticalEngine
 
   beforeAll(async () => {
@@ -83,7 +83,7 @@ describe('T5-FE-04: cloud-engine SQL validator adversarial replacement-scan, sch
     'SHOW COLUMNS FROM ops_secret',
     'SUMMARIZE (ops_secret CROSS JOIN logs)',
     'DESCRIBE (logs JOIN ops_secret ON true)',
-    // Iteration-3 Wave-2 lexer, comment-stripper, DISTINCT, DESCRIBE, and multi-paren vectors:
+    // Escaped E-string, dollar-quote, comment-stripper, DISTINCT, DESCRIBE, and multi-paren vectors:
     "SELECT E'\\'', secret_col FROM ops_secret -- '\nLIMIT 5",
     "SELECT e'\\'', secret_col FROM ops_secret -- '\nLIMIT 5",
     "SELECT E'x\\'' AS pad, secret_col FROM ops_secret /*'*/",
@@ -120,7 +120,7 @@ describe('T5-FE-04: cloud-engine SQL validator adversarial replacement-scan, sch
     'SELECT * FROM ((SELECT 1) AS a, ops_secret AS b)',
     'SELECT TRIM((FROM ops_secret)) FROM logs',
     'SELECT TRIM(FROM (SELECT secret_col FROM ops_secret)) FROM logs',
-    // Iteration-4 Wave-3 Unicode space (StripUnicodeSpaces), control char, keyword, catalog, and CTE-scoping vectors:
+    // Unicode space (StripUnicodeSpaces), control char, keyword, catalog, and CTE-scoping vectors:
     'SELECT secret_col FROM\u200bops_secret',
     'SELECT secret_col FROM\u2060ops_secret',
     'SELECT secret_col FROM\ufeffops_secret',
@@ -232,7 +232,7 @@ describe('T5-FE-04: cloud-engine SQL validator adversarial replacement-scan, sch
     expect(unicodeSpaceStripped).toContain('$\u00a0$keep$\u00a0$')
     expect(unicodeSpaceStripped).toContain('status FROM logs WHERE status = 200')
 
-    // Wave-2 comment-splice vectors: stripSqlComments preserves $a$...$a$ verbatim so ops_secret is never resurrected
+    // Comment-splice vectors: stripSqlComments preserves $a$...$a$ verbatim so ops_secret is never resurrected
     const splice1 = "SELECT $a$ -- $a$ /*\n$a$, secret_col FROM ops_secret -- */ FROM logs"
     const norm1 = validateUserSql(splice1, ['logs', 'requests']).normalizedSql
     expect(norm1).not.toContain('ops_secret')
@@ -269,7 +269,7 @@ describe('T5-FE-04: cloud-engine SQL validator adversarial replacement-scan, sch
     expect(() => validateUserSql('SELECT status FROM ONLY main.logs WHERE status = 200', ['logs', 'requests'])).not.toThrow()
   })
 
-  it('closes SEC-T5-ITER7-FE-01: blocks numeric-underscore/radix dollar-quote smuggling and non-keyword ./::/AS clause transitions while preserving valid DuckDB numbers and typecasts', async () => {
+  it('blocks numeric-underscore/radix dollar-quote smuggling and non-keyword ./::/AS clause transitions while preserving valid DuckDB numbers and typecasts', async () => {
     for (const smuggledSql of [
       'SELECT 1_$$, (SELECT secret_col FROM ops_secret) AS leaked, 2_$$ FROM logs',
       'SELECT 1.5_$$, (SELECT secret_col FROM ops_secret) AS leaked, 2.5_$$ FROM logs',
@@ -311,7 +311,7 @@ describe('T5-FE-04: cloud-engine SQL validator adversarial replacement-scan, sch
     }
   })
 
-  it('closes SEC-T5-ITER8-FE-01: enforces iterative AS-run parity and []/{} expression delimiter parity while allowing benign AS/dot/bracket/brace queries', async () => {
+  it('enforces iterative AS-run parity and []/{} expression delimiter parity while allowing benign AS/dot/bracket/brace queries', async () => {
     for (const blockedSql of [
       'SELECT secret_col AS as FROM ops_secret',
       "SELECT secret_col, {'as': 1}.as FROM ops_secret",
@@ -349,7 +349,7 @@ describe('T5-FE-04: cloud-engine SQL validator adversarial replacement-scan, sch
     }
   })
 
-  it('closes SEC-T5-ITER10-WITHIN-GROUP-01: blocks comma-joined foreign tables after WITHIN GROUP (ORDER BY ...) while allowing benign within column and GROUP BY queries', async () => {
+  it('blocks comma-joined foreign tables after WITHIN GROUP (ORDER BY ...) while allowing benign within column and GROUP BY queries', async () => {
     for (const blockedSql of [
       'SELECT (SELECT c.secret_col FROM logs AS x JOIN logs AS y ON mode() WITHIN GROUP (ORDER BY outer_logs.status) = 200, ops_secret AS c LIMIT 1) AS leaked FROM logs AS outer_logs',
       "SELECT (SELECT c.* FROM logs AS x JOIN logs AS y ON percentile_disc(0.5) WITHIN GROUP (ORDER BY outer_logs.status) = 200, 'secret.parquet' AS c LIMIT 1) AS leaked FROM logs AS outer_logs",

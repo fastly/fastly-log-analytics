@@ -400,9 +400,9 @@ class LogExtentsMixin(BaseModel):
     """Mixin for responses that expose the per-service log time-extents.
 
     ``earliest_log_at`` / ``latest_log_at`` appear together on four
-    response models (admin status + dashboard variants) — the audit
-    flagged them as a one-shape pair worth co-locating so a new field
-    on this pair (e.g. ``coverage_pct``) lands in one place.
+    response models (admin status + dashboard variants) — co-located
+    as a single shared pair so a new field on this pair (e.g.
+    ``coverage_pct``) lands in one place.
     """
 
     earliest_log_at: str | None = None

@@ -144,7 +144,7 @@ fn footer_len(bytes: &[u8]) -> usize {
 #[test]
 #[ignore = "measurement; run with --release --ignored --nocapture"]
 fn summary_window_and_bundle_cost() {
-    // Phase −1's busiest hour: ~170k requests over ~210 two-minute shard windows, ~800 rows
+    // High-volume reference hour: ~170k requests over ~210 two-minute shard windows, ~800 rows
     // each. `FLA_BENCH_ROWS` overrides it to stress one execution with denser windows.
     let per_window: usize = std::env::var("FLA_BENCH_ROWS")
         .ok()

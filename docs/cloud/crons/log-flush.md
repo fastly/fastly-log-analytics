@@ -18,7 +18,7 @@ Rows are buffered by tier (`telemetry/mod.rs:90-98`, `152-158`):
   - When retries, rollovers or the budget run out, the rows go to a create-only overflow key `{bucket}_x{first_event_id}` in the same bucket, so nothing is lost.
   - The bucket is recomputed on every attempt, so a write never lands in a bucket that had already closed when it started.
   - Per-request `logq:{sid}:{ms}-{id}` keys written before batching have the same value format. The flush and `read_live` list the `logq` prefix and treat them as closed outbox keys of the bucket their timestamp names, so rows already waiting live are archived and then deleted (`legacy_per_request_outbox_keys_are_archived_and_removed`).
-  - Each 2-minute bucket should hold one key. `/_flush` keeps 3 calls (`FLUSH_TAIL_CALLS`) so its own row joins the bucket key with a GET and CAS. With 2 it fell back to an overflow key every probe, doubling inflow; live g2 (56b6d24) then held about 214 keys that never fell, because each commit cleared only 2–3. The clock tick keeps the same GET and CAS in `TICK_TAIL`, so catch-up dispatches in one bucket share its key until it fills.
+  - Each 2-minute bucket should hold one key. `/_flush` keeps 3 calls (`FLUSH_TAIL_CALLS`) so its own row joins the bucket key with a GET and CAS. With only 2 reserved calls it would fall back to creating an overflow key on every probe, growing the key backlog faster than each commit could clear it. The clock tick keeps the same GET and CAS in `TICK_TAIL`, so catch-up dispatches in one bucket share its key until it fills.
 - **Audit:** KV `audit:` keys and `svc:{sid}._audit_outbox`.
 
 ## How it works
@@ -73,7 +73,7 @@ Rows are buffered by tier (`telemetry/mod.rs:90-98`, `152-158`):
     - No separate commit-mark write: a cursor carrying the `txn_id` is the commit, and the load treats such a manifest as committed. The GC's manifest write records it. The 2 calls saved go to outbox deletes.
 11. **`finish_committed`** (`1258`). Every step keeps `FLUSH_TAIL_CALLS` back, so `record_flush`'s own row write always fits:
     - Delete the archived outbox keys and trim the `svc` outbox to the newest 50 (`gc`, `1083`; `trim_svc_outbox`, `1122`). The trim is skipped when no svc rows were archived.
-    - Audit-key GC per D10 (`1147`): only archived keys older than the `admin_audit` retention, always keeping the newest 50.
+    - Audit-key GC (`1147`): only archived keys older than the `admin_audit` retention, always keeping the newest 50.
     - Core Cache purge `flp-log-{kind}-{sid}-h{hour}` for every hour fully below `cache_min` (`purge_ready`, `1196`). It is skipped when no purge is pending.
 
 **State**
@@ -116,7 +116,7 @@ Admin only. The manual flush, clear-cache and settings endpoints go through `she
 - Wall time is measured from the start of the `/_flush` execution. `Stopped` resumes from the manifest.
 - The manual and automatic flushes share the lease. Clear-cache also takes it.
 - The row's `cache_lookups` field records every Core Cache operation in the flush (lookups, replaces and purges), not lookups alone.
-- **A closed outbox key makes the next flush due.** Before 2026-11-10 `check_due` counted each closed outbox key as one row, and the clock writes about one key per 2-minute bucket, so about 30 keys never reached `flush_max_rows` (500) and the flush waited for `flush_max_age_s` (3600). Live g2 showed `log_flush` rows about every 58 min and `cron_runs/live` reads paging through an hour of outbox under load. Now any closed outbox key is due once `flush_min_interval_s` (300) has passed, so a busy install archives about every 5 minutes, as the design intended, at the cost of one PUT per (kind, hour) group per flush.
+- **A closed outbox key makes the next flush due.** Counting each closed outbox key as one row prevented steady 2-minute bucket keys from reaching `flush_max_rows` (500) until `flush_max_age_s` (3600) elapsed (~58 minutes). Treating any closed outbox key as due once `flush_min_interval_s` (300) has passed ensures active installs archive roughly every 5 minutes, at the cost of one PUT per `(kind, hour)` group per flush.
 
 ## Failure modes and recovery
 

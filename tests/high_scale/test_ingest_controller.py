@@ -2347,7 +2347,7 @@ def test_maps_performance_projection_domains_to_allowlisted_tables(domain, table
         assert rows[0][columns.index("semantic_version")] == 2
 
 
-# ── Merged from tests/high_scale/test_security.py ──
+# ── High-scale security analytics tests ──
 
 START = "2026-10-18T00:00:00Z"
 END = "2026-10-19T00:00:00Z"
@@ -2698,7 +2698,7 @@ def test_dashboard_bundle_serves_real_top_bots():
     assert [b.name for b in out["top_bots"].ngwaf_bots] == ["bingbot"]
 
 
-# ── Merged from test_security_ngwaf.py ───────────────────────────────
+# ── NGWAF security analytics tests ───────────────────────────────────────
 
 NOW_security = datetime(2026, 9, 11, 20, 0, tzinfo=UTC)
 _PG_TARGET = "backend.core.metadata.base.get_pg_readonly_connection"

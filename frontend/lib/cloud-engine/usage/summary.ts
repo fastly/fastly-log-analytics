@@ -958,11 +958,6 @@ function ranked(map: Map<string, RouteTotals>): RouteTotals[] {
   );
 }
 
-/** Bytes deleted since `from`; FOS still bills them for its minimum storage duration. */
-export function deletedBytesSince(rows: FosUsageRow[], from: number): number {
-  return rows.reduce((sum, row) => (row.timestamp >= from ? sum + row.bytes_deleted : sum), 0);
-}
-
 export function deletedBytesAccountingSince(
   rows: FosUsageRow[],
   from: number,
@@ -2579,34 +2574,6 @@ export async function requestStorageReconcile(): Promise<boolean> {
 }
 
 export const buildSevenLineCostTable = incurredCost;
-
-export function billedVcpuForSegments(
-  segments: readonly ComputeExecutionSegment[],
-  settings: Pick<
-    UsageLoggingSettings,
-    | "compute_vcpu_free_ms_per_request"
-    | "compute_vcpu_excess_rate_per_second"
-    | "compute_vcpu_rounding_ms"
-  > & { compute_vcpu_rate_per_million_ms?: number } = DEFAULT_SETTINGS,
-): { billedMs: number; usd: number } {
-  let billedMs = 0;
-  let usd = 0;
-  for (const seg of segments) {
-    const res = billedVcpuForExecutions(seg.vcpuMs, seg.requests, settings);
-    billedMs += res.billedMs;
-    usd += res.usd;
-  }
-  return { billedMs, usd };
-}
-
-export function filterRowsInWindow<
-  T extends { timestamp?: number; started_at?: number },
->(rows: readonly T[], fromMs: number, toMs: number): T[] {
-  return rows.filter((row) => {
-    const ts = Number(row.timestamp ?? row.started_at ?? 0);
-    return Number.isFinite(ts) && ts >= fromMs && ts <= toMs;
-  });
-}
 
 type UsageSummaryResult = UsageSummary & {
   input: UsageInput;

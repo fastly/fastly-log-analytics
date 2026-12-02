@@ -14,7 +14,6 @@ from typing import Any
 from backend.core.fos_client import _safe_cdn_url
 from backend.utils.sse import (  # noqa: F401
     ClientDisconnected,
-    _AbortableQueue,
     _stream_from_worker,
 )
 

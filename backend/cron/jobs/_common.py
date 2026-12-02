@@ -150,20 +150,5 @@ def apply_time_range_pinning(
     return start_time, end_time
 
 
-_INGEST_ERROR_OUTCOME_KEYS = (
-    "malformed_records",
-    "corrupt_containers",
-    "quarantine_capture_failures",
-    "source_delete_failures",
-    "objects_failed",
-)
-
-
-def _has_ingest_outcome_errors(outcome_counters: dict | None, corrupt_rows: int = 0) -> bool:
-    return bool(
-        corrupt_rows > 0 or (outcome_counters and any(outcome_counters.get(k, 0) for k in _INGEST_ERROR_OUTCOME_KEYS))
-    )
-
-
 _orig_finalize_cron_duration = finalize_cron_duration
 _orig_publish_sync_status_safe = publish_sync_status_safe

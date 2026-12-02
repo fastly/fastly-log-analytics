@@ -92,7 +92,7 @@ Ingest is split between a **coordinator**, which runs inside the tick and owns a
   - The worker emits no telemetry; it returns usage and file rows in its response.
   - The coordinator only appends to the request's `LogBuffer`, which the tick flushes with a few bucket inserts per log kind.
 
-## F4 entry point
+## Stage-worker entry point
 
 ```rust
 pub fn coordinate<R: Runtime>(runtime: &R, service: &Service, access_key: &str, secret_key: &str,

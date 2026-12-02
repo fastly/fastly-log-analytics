@@ -42,5 +42,5 @@ One row per data request the page makes. "Cloud" is the in-browser engine (`fron
 ## Tests
 
 - Frontend / Cloud: [`frontend/__tests__/app/usage-sessions-streaming.test.tsx`](../../frontend/__tests__/app/usage-sessions-streaming.test.tsx), [`frontend/lib/cloud-engine/cmcd.test.ts`](../../frontend/lib/cloud-engine/cmcd.test.ts)
-- Backend: [`tests/high_scale/test_opt27_cmcd_rum.py`](../../tests/high_scale/test_opt27_cmcd_rum.py)
+- Backend: [`tests/high_scale/test_cmcd_rum_clickhouse.py`](../../tests/high_scale/test_cmcd_rum_clickhouse.py)
 - E2E: `Streaming (CMCD) Page Contract` in [`frontend/e2e/pages/dashboard.spec.ts`](../../frontend/e2e/pages/dashboard.spec.ts) (populated render, not-available state, accessibility and layout stability on a warm reload). The e2e dataset has no CMCD columns, so the isolated contract backend ([`scripts/run_contract_backend.py`](../../scripts/run_contract_backend.py)) serves a per-browser fixture when `CONTRACT_STREAMING_FIXTURES=1`.

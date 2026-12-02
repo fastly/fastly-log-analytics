@@ -1221,7 +1221,7 @@ fn scan_catalog_head(
         }
     }
 
-    // M2 fallback: if the `!from_dr_state` `svc_rev_prefix` path only scanned manifests and the
+    // Fallback: if the `!from_dr_state` `svc_rev_prefix` path only scanned manifests and the
     // selected non-reset manifest lacked `head_days`, fall back to listing `_catalog/` for days.
     let day_opt_floor = if effective_reset.is_some() {
         opt_floor
@@ -1364,7 +1364,7 @@ fn scan_catalog_head(
         }
     }
 
-    // M4b: Only clear `expected_missing` on truncated listings if a newer manifest was actually
+    // Only clear `expected_missing` on truncated listings if a newer manifest was actually
     // fetched, parsed cleanly, AND verified to belong to `service.service_id` (never filename-only).
     let has_verified_newer_own = dr_head_gen.is_some_and(|g| {
         best_manifest

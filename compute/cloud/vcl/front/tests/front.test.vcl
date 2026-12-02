@@ -988,7 +988,7 @@ sub edge_auth_denials_emit_auth_fail_marker_and_clear_bad_cdn_cookies {
 
 
 // @scope: recv
-sub sec_coex_vcl_31a_strips_unauthenticated_clock_continue_on_tick_and_flush {
+sub strips_unauthenticated_clock_continue_on_tick_and_flush {
   // Unauthenticated HTTPS /_tick with spoofed x-flp-continue: 20
   testing.inject_variable("req.is_ssl", true);
   testing.inject_variable("fastly.ff.visits_this_service", 0);
@@ -1055,7 +1055,7 @@ sub sec_coex_vcl_31a_strips_unauthenticated_clock_continue_on_tick_and_flush {
 
 
 // @scope: recv
-sub sec_coex_vcl_31a_shield_hop_strips_unauth_continue_and_preserves_auth_continue {
+sub shield_hop_strips_unauth_continue_and_preserves_auth_continue {
   // Shield hop (visits_this_service == 1) without valid x-fastly-key must strip x-flp-continue & x-flp-tick-pass
   testing.inject_variable("req.is_ssl", true);
   testing.inject_variable("fastly.ff.visits_this_service", 1);
@@ -1103,7 +1103,7 @@ sub sec_coex_vcl_31a_shield_hop_strips_unauth_continue_and_preserves_auth_contin
 
 
 // @scope: deliver
-sub sec22_edge_deliver_strips_internal_headers_and_surrogate_key {
+sub edge_deliver_strips_internal_headers_and_surrogate_key {
   testing.inject_variable("fastly.ff.visits_this_service", 0);
   set resp.status = 200;
   set resp.http.Surrogate-Key = "flp-html svc-123";

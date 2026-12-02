@@ -2278,7 +2278,7 @@ def test_logging_endpoint_zstd_compression_and_migration_from_gzip():
 
 @pytest.mark.security_regression
 @pytest.mark.no_postgres
-def test_sec12_create_or_update_dictionary_preserves_existing_without_mutating_write_only():
+def test_create_or_update_dictionary_preserves_existing_without_mutating_write_only():
     from backend.provision.declarative import fastly_ops as fi
 
     calls: list[tuple[str, str, Any]] = []
@@ -2328,7 +2328,7 @@ def test_sec12_create_or_update_dictionary_preserves_existing_without_mutating_w
 
 @pytest.mark.security_regression
 @pytest.mark.no_postgres
-def test_sec14_backend_tls_fields_roundtrip_without_drift():
+def test_backend_tls_fields_roundtrip_without_drift():
     from backend.provision.declarative import fastly_ops as fi
 
     state = _state(
@@ -2441,14 +2441,14 @@ def test_sec14_backend_tls_fields_roundtrip_without_drift():
         ),
     ],
 )
-def test_sec15_feature_state_rejects_unsafe_conditions_and_expressions(bad_kwargs, err_match):
+def test_feature_state_rejects_unsafe_conditions_and_expressions(bad_kwargs, err_match):
     with pytest.raises(ValueError, match=err_match):
         _state(**bad_kwargs)
 
 
 @pytest.mark.security_regression
 @pytest.mark.no_postgres
-def test_sec15_feature_state_allows_rum_url_condition_and_enforces_canonical_system_fields():
+def test_feature_state_allows_rum_url_condition_and_enforces_canonical_system_fields():
     # 1. Safe rum_custom_condition succeeds across FeatureState.from_config and FeatureState; req.url path predicates are rejected
     st_rum = _state(rum_enabled=True, rum={"custom_condition": 'req.url.ext != "png"'})
     assert st_rum.rum_custom_condition == 'req.url.ext != "png"'
@@ -2534,7 +2534,7 @@ def test_sec15_feature_state_allows_rum_url_condition_and_enforces_canonical_sys
 
 
 @pytest.mark.security_regression
-def test_sec12_reconcile_cdn_service_state_lifecycle_and_write_only_dictionaries(mock_config_dir):
+def test_reconcile_cdn_service_state_lifecycle_and_write_only_dictionaries(mock_config_dir):
     from backend.core.fastly.client import load_vcl
     from backend.provision.declarative import fastly_ops as fi
     from backend.provision.declarative import orchestrate as orch_mod
@@ -2550,7 +2550,7 @@ def test_sec12_reconcile_cdn_service_state_lifecycle_and_write_only_dictionaries
             "fos_region": "us-east-1",
             "fos_access_key_id": "AKIA_X",
             "fos_secret_access_key": "SEC_X",
-            "cdn_url": "https://cdn-sec12.global.ssl.fastly.net",
+            "cdn_url": "https://cdn-test.global.ssl.fastly.net",
             "cdn_secret": "cdn-secret-abc",
         },
     )
@@ -2660,11 +2660,11 @@ def test_sec12_reconcile_cdn_service_state_lifecycle_and_write_only_dictionaries
 
 
 @pytest.mark.security_regression
-def test_sec15_apply_diff_and_highest_version_helpers(mock_config_dir):
+def test_apply_diff_and_highest_version_helpers(mock_config_dir):
     from backend.provision.declarative import fastly_ops as fi
     from backend.provision.declarative.models import ServiceDictionary
 
-    sid = "srv_apply_sec15"
+    sid = "srv_apply_diff"
     svcconfig.save_config(
         sid,
         {
@@ -2964,7 +2964,7 @@ def test_declarative_error_and_normalization_edge_cases(mock_config_dir):
 
     # 4. Missing config guards across _load_or_bootstrap_feature_state and reconcile_infrastructure
     with pytest.raises(RuntimeError, match="No service config found for srv_boot_missing"):
-        orch_mod._load_or_bootstrap_feature_state("srv_boot_missing", "tok", persist_bootstrap=True)
+        orch_mod._load_or_bootstrap_feature_state("srv_boot_missing")
 
     with (
         patch.object(orch_mod, "build_desired_state"),
@@ -2991,7 +2991,7 @@ def test_declarative_error_and_normalization_edge_cases(mock_config_dir):
         "Fastly API error 500: Internal Server Error",
     ],
 )
-def test_sec12_create_or_update_dictionary_reraises_non_404_errors(err_msg: str) -> None:
+def test_create_or_update_dictionary_reraises_non_404_errors(err_msg: str) -> None:
     from backend.provision.declarative import fastly_ops
 
     d = ServiceDictionary(name="cdn_auth", write_only=True, items={"secret_key": "s", "secret": "s"})
@@ -3010,7 +3010,7 @@ def test_sec12_create_or_update_dictionary_reraises_non_404_errors(err_msg: str)
 
 @pytest.mark.no_postgres
 @pytest.mark.security_regression
-def test_sec12_create_or_update_dictionary_creates_only_on_404() -> None:
+def test_create_or_update_dictionary_creates_only_on_404() -> None:
     from backend.provision.declarative import fastly_ops
 
     d = ServiceDictionary(name="cdn_auth", write_only=True, items={"secret_key": "s", "secret": "s"})
@@ -3033,7 +3033,7 @@ def test_sec12_create_or_update_dictionary_creates_only_on_404() -> None:
 
 
 @pytest.mark.security_regression
-def test_sec15_custom_fields_endpoints_protect_all_system_fields_and_list_cleanly_after_rum_toggle(
+def test_custom_fields_endpoints_protect_all_system_fields_and_list_cleanly_after_rum_toggle(
     mock_config_dir,
 ) -> None:
     from fastapi.testclient import TestClient
@@ -3158,8 +3158,8 @@ def test_sec15_custom_fields_endpoints_protect_all_system_fields_and_list_cleanl
 
 
 @pytest.mark.security_regression
-def test_sec15_declarative_rejects_exclude_url_regex_scoring_and_shield_breakouts():
-    """SEC-15 Wave 5: FeatureState and generate_consolidated_snippet reject scoring & shield VCL breakouts."""
+def test_declarative_rejects_exclude_url_regex_scoring_and_shield_breakouts():
+    """FeatureState and generate_consolidated_snippet reject scoring & shield VCL breakouts."""
     breakout_regex = r'") { error 999; } if (req.url !~ "'
     for bad_cfg in (
         {
@@ -3237,8 +3237,8 @@ def test_sec15_declarative_rejects_exclude_url_regex_scoring_and_shield_breakout
 
 
 @pytest.mark.security_regression
-def test_sec15_wave6_feature_state_type_safety_faro_and_shield_aliases():
-    """SEC-15 Wave 6: FeatureState handles null strings cleanly and raises ValueError on JSON type confusion & bad faro/shield aliases."""
+def test_feature_state_type_safety_faro_and_shield_aliases():
+    """FeatureState handles null strings cleanly and raises ValueError on JSON type confusion & bad faro/shield aliases."""
     # Benign null custom_condition and container nulls coalesce cleanly
     null_state = FeatureState.from_config(
         {
@@ -3327,8 +3327,8 @@ def test_sec15_wave6_feature_state_type_safety_faro_and_shield_aliases():
 
 
 @pytest.mark.security_regression
-def test_sec15_wave7_feature_state_custom_fields_null_desc_and_type_confusion():
-    """SEC-15 Wave 7: FeatureState normalizes description=None and raises ValueError (never AttributeError/TypeError) on mistyped custom_fields."""
+def test_feature_state_custom_fields_null_desc_and_type_confusion():
+    """FeatureState normalizes description=None and raises ValueError (never AttributeError/TypeError) on mistyped custom_fields."""
     valid_cf_null_desc = {
         "name": "my_cf",
         "label": "My CF",

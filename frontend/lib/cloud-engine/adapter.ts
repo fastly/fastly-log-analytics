@@ -35,7 +35,7 @@ import { fetchManifest, type Manifest } from "./dashboard/manifest";
 import type { MinuteBucket } from "./dashboard/engine";
 import { currentStoreMetaEpoch } from "./dashboard/file-store";
 import { WHOLE_FALLBACK_HIGH_FANOUT_MAX_BYTES } from "./dashboard/parquet-projection";
-import { dashboardCacheIdentity, parseVcpuMsHeader } from "./dashboard/sources";
+import { parseVcpuMsHeader } from "./dashboard/sources";
 import { customCards, type CardField, type CustomField } from "./dashboard/summaries";
 import {
   build_insights_envelope,
@@ -155,7 +155,6 @@ import {
 import { queryOpsLogs, resetOpsReadCache } from "./telemetry/client";
 import type { OpsKind } from "./telemetry/kinds";
 import {
-  activeOpsUser,
   assertOpsEpoch,
   currentOpsCacheEpoch,
   currentOpsIdentity,

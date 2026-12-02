@@ -1,4 +1,4 @@
-//! Spec §3 column lists and the strict NDJSON → Parquet conversion for operational logs.
+//! Column schemas and strict NDJSON → Parquet conversion for operational logs.
 
 use super::LogKind;
 use crate::ingest::convert::{rows_to_parquet, Column, Kind};

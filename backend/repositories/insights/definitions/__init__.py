@@ -104,10 +104,6 @@ from backend.repositories.insights.definitions.security import (
     waf_signal_spikes_processor,
 )
 from backend.repositories.insights.definitions.sql_coalesced import (
-    _AUTH_PATHS,  # noqa: F401
-    _BOT_UA_TOKENS,  # noqa: F401
-    _COALESCED_URL_CORE_COLS,  # noqa: F401
-    _COMPRESSIBLE_EXTS,  # noqa: F401
     AUTH_PATHS_REGEX,
     COALESCED_ASN_AGGREGATES,
     COALESCED_CITY_AGGREGATES,

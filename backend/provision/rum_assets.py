@@ -908,18 +908,18 @@ async def download_and_upload_faro(
         that comparison needs an MD5 specifically, independent of whichever
         algorithm ``faro_content_hash`` uses.
 
-    ``expected_current_version`` guards against a cron/upgrade race (F-5
-    audit finding): the RUM sync cron calls this to *restore* or *re-sync*
-    whatever version is CURRENTLY pinned — never to change the pin — but the
-    download from unpkg + upload to FOS between reading that pinned version
-    and persisting the config below can take long enough for an operator's
-    concurrent ``upgrade_faro_version`` call to land in between. Without a
-    guard, the cron's write lands last and reverts ``cfg["rum"]["faro_version"]``
-    back to the version it originally read — which then makes
-    ``cleanup_old_faro_versions(keep_current=True)`` (run right after a
-    successful upgrade) compute its "keep" key from the reverted, stale
-    version and delete the FOS object the live VCL actually routes to.
-    Pass the version the caller observed before starting this (possibly
+    ``expected_current_version`` guards against a cron/upgrade race: the RUM sync
+    cron calls this to *restore* or *re-sync* whatever version is CURRENTLY
+    pinned — never to change the pin — but the download from unpkg + upload to
+    FOS between reading that pinned version and persisting the config below
+    can take long enough for an operator's concurrent ``upgrade_faro_version``
+    call to land in between. Without a guard, the cron's write lands last and
+    reverts ``cfg["rum"]["faro_version"]`` back to the version it originally
+    read — which then makes ``cleanup_old_faro_versions(keep_current=True)``
+    (run right after a successful upgrade) compute its "keep" key from the
+    reverted, stale version and delete the FOS object the live VCL actually
+    routes to. Pass the version the caller observed before starting this
+    (possibly
     slow) download+upload; immediately before persisting, config is
     reloaded fresh and the write is skipped (bytes are still uploaded to
     this version's own FOS key — that part is unaffected) if the stored pin
@@ -1016,7 +1016,7 @@ async def download_and_upload_faro(
             status_cb(f"❌ {fail_msg}")
         raise RuntimeError(fail_msg) from exc
 
-    # Reload fresh immediately before persisting (F-5): the download+upload
+    # Reload fresh immediately before persisting: the download+upload
     # above may have taken long enough for a concurrent, explicit pin change
     # to land. See the expected_current_version note in this function's
     # docstring.

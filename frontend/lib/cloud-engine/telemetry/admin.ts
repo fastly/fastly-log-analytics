@@ -190,26 +190,9 @@ const json = (method: string, body: unknown): RequestInit => ({
 export const getOperationalLogging = () =>
   adminRequest<OperationalLoggingState>("/api/admin/operational-logging");
 
-export const patchOperationalLogging = (
-  patch: Partial<OperationalLogSettings>,
-) =>
-  adminRequest<OperationalLoggingChange>(
-    "/api/admin/operational-logging",
-    json("PATCH", patch),
-  );
-
-export const getLogsStatus = () =>
-  adminRequest<LogsStatus>("/api/admin/logs/status");
-
 /** Flushes every kind; the endpoint takes no body. */
 export const flushLogs = () =>
   adminRequest<FlushResult>("/api/admin/logs/flush", { method: "POST" });
-
-export const clearLogCache = (kind: OpsKind | "all") =>
-  adminRequest<{ cleared: string }>(
-    "/api/admin/logs/clear-cache",
-    json("POST", { kind }),
-  );
 
 export const deleteLogHistory = (kind: OpsKind, olderThanDays?: number) =>
   adminRequest<{ job: HistoryJob }>(
@@ -251,23 +234,6 @@ export type QuarantinePurgeStep =
 export type QuarantineTarget =
   | { target: "all" }
   | { target: string; record: string };
-
-export const getQuarantinePage = (cursor?: string | null) =>
-  adminRequest<QuarantinePage>(
-    `/api/admin/quarantine${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`,
-  );
-
-/** Every quarantine page, oldest record key first. */
-export async function getQuarantine(): Promise<QuarantineItem[]> {
-  const items: QuarantineItem[] = [];
-  let cursor: string | null = null;
-  do {
-    const page: QuarantinePage = await getQuarantinePage(cursor);
-    items.push(...page.items);
-    cursor = page.complete ? null : (page.next_cursor ?? null);
-  } while (cursor);
-  return items;
-}
 
 const MAX_PURGE_STEPS = 500;
 

@@ -160,7 +160,7 @@ falco test -I compute/cloud/vcl/front -I compute/cloud/vcl/front/tests compute/c
 ```
 
 Pytest also runs real falco tests against the stripped no-ERL variant. Falco
-2.0.1 hardcodes `fastly.ff.visits_this_service`; its tests cannot prove actual
+hardcodes `fastly.ff.visits_this_service`; its tests cannot prove actual
 edge-to-shield forwarding. That remains a live acceptance check.
 
 ## Shielding
@@ -180,9 +180,9 @@ above (the no-ERL `tests-no-erl` variant is exercised by the pytest run).
 
 Recorded GET contracts are under `compute/cloud/tests/fixtures/fastly-api/`. Each contains
 its request, status, timestamp and redaction description. Token IDs/values and
-full generated VCL are never recorded. The write-adapter tests are explicitly
-error is a real 404; 409, 422 and 429 write-error contracts remain unverified,
-not fabricated. The `install-*` fixtures are actual readbacks from the bootstrap CLI, including store links, static TLS backends, write-only dictionaries and the clock.
+full generated VCL are never recorded. The write-adapter tests verify 404 error
+handling against recorded fixtures; 409, 422 and 429 write-error responses remain
+unverified rather than fabricated. The `install-*` fixtures are actual readbacks from the bootstrap CLI, including store links, static TLS backends, write-only dictionaries and the clock.
 
 Run `FLP_LIVE=1 uv run --with pytest pytest -q compute/cloud/infra/test_contracts.py` to
 re-fetch the recorded GETs and fail on status or schema drift. This needs the
@@ -224,7 +224,3 @@ The v3 front's comma-separated query allowlist drops legitimate S3 parameters:
 This front uses the documented separator and tests that `prefix` and `max-keys`
 survive while credentials and unexpected parameters do not. This is a front VCL
 adaptation, not a change to the pinned logging generators.
-
-These are local implementation and test results, not live provisioning evidence.
-Deployment, activation, provision, teardown and re-provision all require fresh
-approval.

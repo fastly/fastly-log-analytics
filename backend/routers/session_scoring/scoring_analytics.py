@@ -1167,11 +1167,6 @@ def scoring_evaluation_per_reason(service_id: ServiceId) -> dict:
     return _cached(cache_key, _produce)
 
 
-def _dispatch_sessions_query(ctx: RequestContext, hs_fn, duck_fn=None) -> dict:
-    del duck_fn
-    return hs_fn(require_high_scale(ctx))
-
-
 def _seal_session_rows(rows: list[dict], service_id: str) -> None:
     for row in rows:
         row["session_token"] = seal_session_token(

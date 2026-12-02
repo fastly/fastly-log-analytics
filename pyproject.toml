@@ -107,13 +107,13 @@ dev = [
     "pytest-asyncio>=0.23",
     "pytest-xdist>=3.6",
     # vcrpy hooks the socket layer so it captures the production
-    # urllib.request transport without us rewriting clients to httpx.
-    # TESTING_PLAN_3 item 8. Floor raised to 8.2.0 — earlier releases
-    # inherited `streams.AsyncStreamReaderMixin` which aiohttp 3.14
-    # removed, so the import broke at collection time. PR #996 in
-    # vcrpy shipped 8.2.0 with the compat shim.
+    # urllib.request transport without rewriting clients to httpx. Floor
+    # raised to 8.2.0 — earlier releases inherited
+    # `streams.AsyncStreamReaderMixin` which aiohttp 3.14 removed, so the
+    # import broke at collection time. PR #996 in vcrpy shipped 8.2.0
+    # with the compat shim.
     "vcrpy>=8.2.0",
-    # syrupy provides string-snapshot assertions. Used by R-4 to pin
+    # syrupy provides string-snapshot assertions to pin
     # SQL strings emitted by the repository builders so a future
     # query rewrite that keeps the response shape valid but alters
     # semantics fails with a readable diff.
@@ -122,7 +122,7 @@ dev = [
     # imports, core stays router-free). Configured under
     # [tool.importlinter] below; CI runs `uv run lint-imports`.
     "import-linter>=2.0",
-    # testcontainers-python (A-4) — opt-in dependency for the rare
+    # testcontainers-python — opt-in dependency for the rare
     # integration test that needs a real-container dep (Postgres,
     # LocalStack S3, etc.). Most of the suite is happy with moto's
     # in-process mocks; this dep stays unused until a future test
@@ -211,7 +211,7 @@ testpaths = ["tests"]
 # with `make ci -j2` running vitest in parallel was pushing 16 GB Macs into
 # swap. -n 4 caps the worker pool at 4 regardless of CPU count.
 #
-# --strict-markers (GATE-02): unregistered markers used in a `-m EXPR`
+# --strict-markers: unregistered markers used in a `-m EXPR`
 # selection are an error. (The companion guard for a typo'd *applied*
 # @pytest.mark.<typo> — which pytest 9 only warns about — is the
 # `error::pytest.PytestUnknownMarkWarning` filter below; together they ensure a
@@ -244,7 +244,7 @@ markers = [
 ]
 # Test-only warning suppressions for third-party and test-runner noise:
 filterwarnings = [
-    # GATE-02: a misspelled marker applied via @pytest.mark.<typo> only WARNS
+    # A misspelled marker applied via @pytest.mark.<typo> only WARNS
     # under pytest 9's --strict-markers (which still gates -m EXPR typos), so a
     # typo'd @pytest.mark.security_regression would silently fall out of the
     # count gate. Elevate the unknown-mark warning to a collection ERROR so the
@@ -286,50 +286,19 @@ ignore_missing_imports = true
 implicit_optional = true
 exclude = ["frontend/", "docs/", "scripts/", "compute/cloud/infra/", "compute/cloud/tools/"]
 
-# ignore_errors burndown — Phase 10.13.
-#
-# This list is the **explicit** set of backend modules that still have
-# pre-existing type errors mypy is suppressing. Each subsequent burndown
-# session picks one module, fixes its errors, removes it from the list.
-# Plan target: ≤ 3 entries by v2.0.0 tag.
-#
-# History:
-#   - r1: broad wildcards (backend.routers.*, backend.utils.*, etc.) —
-#     silently covered 120 files in those packages even though 98 were
-#     already clean by default mypy. Effectively zero coverage on those
-#     packages because the patterns ate everything.
-#   - r2 (this commit): wildcards replaced with the per-file list of the
-#     22 files that actually have errors today. Net effect: 93 files
-#     that had no real mypy coverage are now type-checked. The remaining
-#     28 entries below are the actual burndown list.
-#
-# Refresh procedure when burning down an entry:
-#   1. Remove the line from this list.
-#   2. Run `uv run mypy backend/` — fix or annotate the errors.
-#   3. Run `make test` to make sure no behavior changed.
-#   4. Commit the fix + the override removal in the same commit.
-# NOTE: per the v2.0 zero-tech-debt goal (cleanup_plan §10.13), this
-# block is intentionally empty — every backend module now type-checks
-# under the default settings. Re-add a module here ONLY as a last resort
-# when a fix is genuinely impractical, and document why in a comment
-# alongside the entry.
+# Keep this override block empty under default settings; add a module here only
+# when a fix is genuinely impractical and document why alongside the entry.
 [[tool.mypy.overrides]]
 module = []
 ignore_errors = true
 
-# Per-module mypy-strict ratchet (cleanup_plan §10.14). Modules listed
-# below are checked with `disallow_untyped_defs` + friends — every
-# function declares its parameter and return types, no `Any` return
-# leakage from declared concrete types, no unused `# type: ignore` slips.
-# Add a module here once it's clean under default checks AND has the
-# annotations to support the stricter set; new files in these packages
-# inherit the stricter checks automatically.
+# Per-module mypy-strict ratchet. Modules listed below are checked with
+# `disallow_untyped_defs` + friends — every function declares parameter and
+# return types, no `Any` return leakage from concrete types, and no unused
+# `# type: ignore` comments. Add a module here once it is clean under default
+# checks and typed tightly enough for strict checking.
 [[tool.mypy.overrides]]
 module = [
-    # v2.0 final wave (2026-06-12): post-split modules with fresh test
-    # coverage. Each verified clean under the strict flags below before
-    # opt-in; new files in these packages inherit the stricter checks
-    # automatically.
     "backend.routers.admin.health",
 ]
 disallow_untyped_defs = true
@@ -369,10 +338,10 @@ ignore = [
 # Tests can print benchmark timings, debug dumps, etc. — not production code.
 "tests/*" = ["T201"]
 
-# R-9: import-linter contracts.
+# import-linter contracts.
 #
-# The forbidden contracts prevent two specific drift patterns the audit
-# flagged: routers reaching across to other routers (the dependency
+# The forbidden contracts prevent two specific structural drift
+# patterns: routers reaching across to other routers (the dependency
 # direction should always be router → repository → core), and core
 # modules importing router code (which would invert the layering and
 # pull web-framework concerns into the analytics engine).

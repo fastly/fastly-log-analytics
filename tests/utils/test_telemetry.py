@@ -927,7 +927,7 @@ class TestTelemetryResponseMiddleware:
         assert TestClient(_build_app()).get("/plain-dict").json() == {"foo": 1, "bar": "two"}
 
     def test_is_remote_flag_skips_telemetry_injection(self):
-        """N-1 audit fix: analyst (is_remote=True) responses MUST NOT carry telemetry."""
+        """Analyst (is_remote=True) responses MUST NOT carry telemetry."""
         app = FastAPI()
         app.get("/plain")(lambda: {"ok": True})
 

@@ -92,7 +92,7 @@ Compute runs only when a request arrives, and there is no server, scheduler proc
 ## Constraints and gotchas
 
 - **No memory between ticks:** every resume point is a KV record. The Core Cache record is an accelerator, not a source of truth.
-- **Executions:** each probe that reaches Compute is one billed execution, idle or not, and each continuation adds one front request and one execution while a backlog lasts. At one execution a second, `/_tick` would be about 86,400 a day, 2.6 M a month, and `/_flush` doubles that; the sleep TTL cuts this while nothing is due. The probes themselves are billed front requests whatever reaches Compute; the Cost Estimator models them from the log period (`clockIntervalS`, [cost-methodology.md](../cost-methodology.md)). See the cost note in [recommendation.md](../recommendation.md#1-s-clock-executions).
+- **Executions:** each probe that reaches Compute is one billed execution, idle or not, and each continuation adds one front request and one execution while a backlog lasts. At one execution a second, `/_tick` would be about 86,400 a day, 2.6 M a month, and `/_flush` doubles that; the sleep TTL cuts this while nothing is due. The probes themselves are billed front requests whatever reaches Compute; the Cost Estimator models them from the log period (`clockIntervalS`, [cost-methodology.md](../cost-methodology.md)).
 - **Wall time:** the limits assume the 60 s trial limit and a documented 50 ms CPU per execution. Every guard measures from the start of the execution. Nothing enforces 50 ms CPU except the compaction stop.
 - **KV writes:** repeated writes to one key within an execution are spaced at least 1.1 s apart (`transport.rs:49-52`).
 - **Cadence:** the probe interval is the clock checks' `check_interval`: 1000 ms at provisioning, then `clock_interval_ms` from every reconcile. `CLOCK_INTERVAL_S` (1) remains the shield cache's minimum TTL and the fallback without an installed service. The ingest cadence comes from `log_period` (at least 60 s); the maintenance cadence is `MAINT_INTERVAL_S`. The Config Store keys `grace_s` and `run_interval_s` are legacy: provisioning still writes them (180 and 120) and the setup check still requires them, but nothing reads them, so changing them has no effect. Log rows and the outbox still use 120 s buckets (`ROW_BUCKET_S`).
@@ -119,7 +119,6 @@ Compute runs only when a request arrives, and there is no server, scheduler proc
 
 ## Tests
 
-Native tests only; none is live evidence.
 - `compute/cloud/tests/ingest/` (`catalog_and_retention.rs`, `core_and_backfill.rs`, `freshness.rs`, `plans_and_workers.rs`, `rum_and_wire_formats.rs`, `sweep_and_api.rs`):
   - `record_tick_logs_only_runs_carries_idle_ticks_and_keeps_fifty_runs`
   - `idle_ticks_and_flush_probes_make_no_backend_call_or_kv_write`
@@ -130,11 +129,6 @@ Native tests only; none is live evidence.
   - `simulation::*`: two simulated days of 1 s `/_tick` and `/_flush` probes at 52 raw files per 60 s log period, with per-execution call and cache-op budgets, exact-row checks and ingest latency
 - `compute/cloud/tests/service_jobs/cron_and_cmcd.rs` (`shield_ticks_manual_trigger_fos_manifest_and_audit_logs_end_to_end`), `compute/cloud/tests/service_jobs/provisioning.rs` (`reconcile_sets_the_front_clock_health_checks_from_the_log_periods`), `compute/cloud/tests/route_auth/auth_routes.rs` (`tick_requires_exact_path`)
 - `compute/cloud/src/shell.rs`, `src/admin/schedule.rs`, `src/admin/reconcile.rs`, `src/checks.rs`, `compute/cloud/vcl/front/tests/front.test.vcl`
-
-## TODOs
-
-- **Code, spec and plan disagreements**
-  - `grace_s` and `run_interval_s` are required at setup but never read (see Cadence above).
 
 **Resource limits**
 - Guarded limits enforced in Compute: `MAX_WINDOWS_PER_OBJECT` (12, `ingest/mod.rs`), `MAX_DECOMPRESSED_BYTES` (48 MiB, `ingest/convert.rs`), `MAX_PENDING_ENTRIES` (1,000, `telemetry/flush.rs`), `MAX_RECONCILE_KINDS` (32, `ingest/retention.rs`), and heap snapshots (`heap_mib`, `sdk.rs`).

@@ -112,7 +112,7 @@ class _BatchFakeClient:
 
 
 def _run(client: _BatchFakeClient, *, mask_ips: bool = False, window: float = 24.0, baseline: float = 168.0):
-    service = SimpleNamespace(service_id="svc-opt", client=client)
+    service = SimpleNamespace(service_id="svc-ch-test", client=client)
     req = InsightsRequest(window_size_hrs=window, baseline_hours=baseline)
     return evaluator.insights_endpoint(service, req, None, None, mask_ips)  # type: ignore[arg-type]
 
@@ -235,7 +235,7 @@ def test_batched_rollup_queries_use_rollup_table_and_preserve_visibility_fence()
         sql, params = queries[batch_name]
         assert f"shape = '{shape}'" in sql
         assert "FROM request_insight_hourly" in sql
-        assert "svc-opt" not in sql
+        assert "svc-ch-test" not in sql
         assert all(name in params for name in re.findall(r"\{(\w+):", sql))
 
 
@@ -907,7 +907,7 @@ def test_cache_collapse_detail_runs_three_queries_concurrently() -> None:
                 ]
             return []
 
-    service = SimpleNamespace(service_id="svc-opt", client=_DetailClient())
+    service = SimpleNamespace(service_id="svc-ch-test", client=_DetailClient())
     req = CacheCollapseDetailRequest(url="/api/slow", window_size_hrs=24, baseline_hours=168)
     resp = evaluator.cache_collapse_detail_endpoint(service, req, None, None)  # type: ignore[arg-type]
     assert resp.url == "/api/slow"
@@ -1017,7 +1017,7 @@ def test_materialized_cf_columns_used_across_insights_and_cache_collapse_when_en
     # 2. Client with materialized _cf_* columns enabled rewrites all raw-fact insight queries + filters.
     cf_client = _BatchFakeClient(with_rollup=True)
     cf_client._enable_cf_rewrite_in_tests = True  # type: ignore[attr-defined]
-    service = SimpleNamespace(service_id="svc-opt", client=cf_client)
+    service = SimpleNamespace(service_id="svc-ch-test", client=cf_client)
     req = InsightsRequest(window_size_hrs=24.0, baseline_hours=168.0, filters={"cache": ["MISS"]})
     evaluator.insights_endpoint(service, req, None, None)  # type: ignore[arg-type]
 
@@ -1037,7 +1037,7 @@ def test_materialized_cf_columns_used_across_insights_and_cache_collapse_when_en
     cf_rollup_client = _BatchFakeClient(with_rollup=True)
     cf_rollup_client._enable_cf_rewrite_in_tests = True  # type: ignore[attr-defined]
     evaluator.insights_endpoint(
-        SimpleNamespace(service_id="svc-opt-rollup-cf", client=cf_rollup_client),  # type: ignore[arg-type]
+        SimpleNamespace(service_id="svc-ch-rollup-cf", client=cf_rollup_client),  # type: ignore[arg-type]
         InsightsRequest(window_size_hrs=24.0, baseline_hours=168.0),
         None,
         None,
@@ -1076,7 +1076,7 @@ def test_materialized_cf_columns_used_across_insights_and_cache_collapse_when_en
                 ]
             return []
 
-    detail_svc = SimpleNamespace(service_id="svc-opt", client=_DetailCFClient())
+    detail_svc = SimpleNamespace(service_id="svc-ch-test", client=_DetailCFClient())
     evaluator.cache_collapse_detail_endpoint(
         detail_svc,  # type: ignore[arg-type]
         CacheCollapseDetailRequest(url="/api/slow", window_size_hrs=24, baseline_hours=168),

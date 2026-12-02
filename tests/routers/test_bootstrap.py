@@ -286,8 +286,12 @@ def test_bootstrap_views_survives_repo_error(client, tmp_path, monkeypatch):
 
 def test_bootstrap_drops_cron_schedule_and_share_status_seeds(client, tmp_path, monkeypatch):
     _seed_active_service(monkeypatch, tmp_path)
-    monkeypatch.setattr(_sched, "build_cron_schedule_payload", MagicMock(side_effect=AssertionError("P1#5")))
-    monkeypatch.setattr(share_admin, "build_share_status", MagicMock(side_effect=AssertionError("P1#5")))
+    monkeypatch.setattr(
+        _sched, "build_cron_schedule_payload", MagicMock(side_effect=AssertionError("unexpected cron schedule call"))
+    )
+    monkeypatch.setattr(
+        share_admin, "build_share_status", MagicMock(side_effect=AssertionError("unexpected share status call"))
+    )
     resp = _get(client)
     assert resp.status_code == 200
     data = resp.json()
@@ -942,7 +946,7 @@ def test_alerts_and_views_create_rejects_unauthorized_analyst(app_with_session):
 @pytest.mark.security_regression
 @pytest.mark.parametrize("view_exists", [False, True], ids=["nonexistent", "existing"])
 def test_views_delete_rejects_unauthorized_analyst(app_with_session, view_exists: bool):
-    """Finding 017: scope gate runs before any DB lookup so both existing and non-existent ids return 403."""
+    """Scope gate runs before any DB lookup so both existing and non-existent ids return 403."""
     view_row = {"id": "v-target", "service_id": "svc-B", "name": "n"} if view_exists else None
     with patch("backend.repositories.assets.get_view_by_id", return_value=view_row), TestClient(app_with_session) as c:
         r = c.delete("/api/views/v-target?service_id=svc-B", headers={"x-test-session-services": "svc-A"})

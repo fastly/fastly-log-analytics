@@ -1,5 +1,5 @@
 //! Operational logging core: `write_log`, durability tiers, the per-request buffer, live reads,
-//! redaction and settings (design spec 2026-10-30, §2 and §3).
+//! redaction, and settings.
 //!
 //! `write_log` takes a [`WritableLogKind`], which has no `AdminAudit` variant, so audit rows
 //! cannot be written directly:

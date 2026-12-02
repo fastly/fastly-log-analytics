@@ -61,11 +61,6 @@ def coalesce[T](key: str, build: Callable[[], T]) -> tuple[T, bool]:
         slot.event.set()
 
 
-class SingleFlightGroup:
-    def coalesce[T](self, key: str, build: Callable[[], T]) -> tuple[T, bool]:
-        return coalesce(key, build)
-
-
 def client_cache_token(client: Any) -> int:
     if client is None:
         return 0

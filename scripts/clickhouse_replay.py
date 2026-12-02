@@ -120,7 +120,7 @@ def replay_main(argv: list[str] | None = None) -> int:
         return 0
     except Exception as exc:
         # Driver/SDK errors can embed DSNs, paths and credentials.
-        sys.stderr.write(f"ClickHouse prototype command failed ({type(exc).__name__})\n")
+        sys.stderr.write(f"ClickHouse replay command failed ({type(exc).__name__})\n")
         return 1
     finally:
         force_flush()

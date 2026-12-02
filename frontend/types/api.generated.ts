@@ -4293,19 +4293,19 @@ export interface paths {
          *     freshness in PostgreSQL. A service is reported ``degraded`` when ANY of:
          *       - the last terminal ``log_discovery`` cron run ended in ``error``;
          *       - a ``log_discovery`` row is stuck in ``running`` past
-         *         ``_STUCK_SYNC_RUNNING_MINS`` (SRE-04);
+         *         ``_STUCK_SYNC_RUNNING_MINS``;
          *       - the latest terminal run of the critical ingest task ``ledger_sweep``
-         *         in the last 24h ended in ``error`` (SRE-05).
+         *         in the last 24h ended in ``error``.
          *     A service is reported ``stale`` when its newest
          *     ``ingested_files.ingested_at`` is older than ``stale_minutes`` (default 30),
-         *     widened to the service's historical p95 gap between non-empty ingests
-         *     (SRE-22). The endpoint returns HTTP 503 when ClickHouse is unhealthy or ANY
+         *     widened to the service's historical p95 gap between non-empty ingests.
+         *     The endpoint returns HTTP 503 when ClickHouse is unhealthy or ANY
          *     service is ``degraded``; otherwise 200.
          *
          *     Cost: hits PostgreSQL metadata and ClickHouse health only — no FOS, no CDN,
          *     no Fastly API. Safe to wire into a load-balancer health check.
          *
-         *     Security (finding 003): the deep variant enumerates every configured
+         *     Security: the deep variant enumerates every configured
          *     service_id and reports per-service discovery errors / staleness, which is
          *     operational metadata an analyst should not see. Force ``deep`` to
          *     False for remote (live-share) callers so analysts only ever get the
@@ -7859,7 +7859,7 @@ export interface components {
         };
         /**
          * HealthConfigBackup
-         * @description Freshness of the off-VM service-config backup (SRE-11 / ADR-13 §2.1).
+         * @description Freshness of the off-VM service-config backup (ADR-13 §2.1).
          *
          *     Read from a VM-local marker the backup writes on success. ``None`` fields
          *     mean no backup has ever been recorded — the honest answer when the only
@@ -7877,7 +7877,7 @@ export interface components {
          * HealthCronFailure
          * @description One service+task whose most recent terminal cron run ended in error.
          *
-         *     Powers the SRE-03 ``recent_cron_failures`` glance surface: a non-``sync``
+         *     Powers the ``recent_cron_failures`` glance surface: a non-``sync``
          *     per-service cron (commit / optimize / rollup_compact / …)
          *     erroring every tick is otherwise visible only by opening that service's
          *     Cron History. The aggregate keeps the standing System Health card honest.
@@ -7907,7 +7907,7 @@ export interface components {
         };
         /**
          * HealthFosProbe
-         * @description Per-service FOS reachability result (SRE-13), populated only when the
+         * @description Per-service FOS reachability result, populated only when the
          *     snapshot is requested with ``?probe_fos=1``.
          */
         HealthFosProbe: {
@@ -7996,7 +7996,7 @@ export interface components {
         };
         /**
          * HealthObservability
-         * @description Effective logging/telemetry mode (SRE-20).
+         * @description Effective logging/telemetry mode.
          *
          *     Tells an incident responder what their ``jq``/``grep`` over ``docker logs``
          *     will actually match: prod leaves ``STRUCTLOG_FORMAT`` unset → ConsoleRenderer
@@ -17620,7 +17620,7 @@ export interface components {
          * TosAckPayload
          * @description Body for ``POST /api/share/acknowledge`` — the TOS version the analyst
          *     is acknowledging. Server compares against the latest stored version and
-         *     rejects on mismatch (audit finding 021).
+         *     rejects on mismatch.
          */
         TosAckPayload: {
             /** Version */

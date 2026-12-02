@@ -22,7 +22,7 @@ const SHARED_18_PII_KEYS = [
   'session_id',
 ] as const
 
-describe('T5-FE-06: PII field guard covers all 18 canonical SHARED_18_PII_KEYS case-insensitively', () => {
+describe('PII field guard covers all 18 canonical SHARED_18_PII_KEYS case-insensitively', () => {
   it('retains IP_FAMILY_FIELDS 4-key tuple while isIpFamilyField matches all 18 canonical PII keys', () => {
     expect(IP_FAMILY_FIELDS).toEqual(['ip', 'client_ip', 'ip_address', 'remote_addr'])
     for (const key of SHARED_18_PII_KEYS) {

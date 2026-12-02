@@ -4,7 +4,7 @@ Deletes whole expired hour folders, and expired day-level `compact=` files, from
 
 ## Purpose
 
-Applies Q17 retention:
+Applies per-dataset retention limits:
 - `log_retention_days` to `processed/request/`
 - `rum_retention_days` to `processed/rum/`
 - the per-kind operational retention to `processed/ops/{kind}/`
@@ -31,7 +31,7 @@ The UI offers v3's choices: 1, 3, 7, 14, 30, 90, 180 or 365 days, or Forever.
 
 ## Why it exists
 
-Without it, FOS storage would grow without bound. The master plan answers Q17 with a retention sweep, and it replaces v3's `expire` job. The sweep never rewrites files: it removes whole folders, so the listing-based manifests reflect the deletion immediately.
+Without it, FOS storage would grow without bound. This retention sweep replaces High-Scale's `expire` job and removes whole folders, so listing-based manifests reflect deletions immediately without rewriting files.
 
 ## How it works
 

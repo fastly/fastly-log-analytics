@@ -233,8 +233,8 @@ export function ViewSelector() {
   const activeServiceId = useServiceStore((s) => s.activeServiceId)
   const queryClient = useQueryClient()
 
-  // Perf audit Phase D: useBootstrap seeds ['views', service_id] in
-  // its queryFn. Gate on bootstrap pending so this query hits the
+  // useBootstrap seeds ['views', service_id] in its queryFn.
+  // Gate on bootstrap pending so this query hits the
   // seeded cache on cold load instead of racing the seed.
   const bootstrapPending = useBootstrapPending()
 

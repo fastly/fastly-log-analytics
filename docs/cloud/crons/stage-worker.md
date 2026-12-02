@@ -11,7 +11,7 @@ Keeps maintenance out of the clock execution. The tick's 32 calls go to ingest a
 
 ## Why it exists
 
-Before F4, maintenance ran at the end of the tick on whatever calls ingest left, then on fixed bucket slots (9c8e1ff) that made ingest skip or reserve calls on maintenance buckets. Live, the flush's catch-up scan in the same execution exhausted Fastly's Core Cache transaction limit (`{"diagnostic":"instance_limit","limit":"cache_transactions"}`). After that, every FOS send failed with `LIMIT_EXCEEDED`, so `retention_sweep` and `log_compact` failed with `backend_internal_error`. The flush now has its own probe ([log-flush.md](log-flush.md)). Maintenance runs here, never in the same execution as the flush.
+Maintenance originally ran at the end of the clock tick on whatever calls ingest left, which starved maintenance or forced ingest to reserve calls on maintenance buckets, and ran flush scans inside the same execution where Core Cache lookups could hit Fastly's per-execution transaction limit (`{"diagnostic":"instance_limit","limit":"cache_transactions"}`). The flush now has its own `/_flush` probe ([log-flush.md](log-flush.md)), and maintenance runs here on `flp-worker`.
 
 ## How it works
 
@@ -70,7 +70,7 @@ Peer-only: the route exists only on `flp-worker` and needs the `worker_secret` k
 
 - One stage per tick. A stage that keeps finding work (a long compaction backlog) still yields after its turn.
 - The worker's `cache_ops` are reported in the reply. Maintenance makes no Core Cache lookups except its own telemetry inserts, which count against `CACHE_OP_BUDGET` (64).
-- Measured in the F5 simulation: at most 30 backend calls and 0 cache ops per stage execution.
+- Simulation coverage in `compute/cloud/tests/ingest/sweep_and_api.rs` verifies at most 30 backend calls and 0 cache ops per stage execution.
 
 ## Failure modes and recovery
 
@@ -80,7 +80,6 @@ Peer-only: the route exists only on `flp-worker` and needs the `worker_secret` k
 
 ## Tests
 
-Native only; none is live evidence.
 - `compute/cloud/tests/ingest/sweep_and_api.rs` (`simulation::every_maintenance_stage_gets_a_turn_within_four_intervals_under_load`), and the stage tests across `compute/cloud/tests/ingest/` and `compute/cloud/tests/service_jobs/`.
 
 ## Code

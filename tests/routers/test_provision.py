@@ -389,7 +389,7 @@ def test_destructive_teardown_get_method_rejected(isolated_configs_dir):
 
 @pytest.mark.security_regression
 def test_destructive_teardown_text_plain_content_type_rejected(isolated_configs_dir):
-    """Regression for audit finding 012: text/plain POST must be rejected with 415."""
+    """Regression guard: text/plain POST must be rejected with 415."""
     sid = "svc-csrf-text-plain"
     _seed_cfg(sid)
     with TestClient(app) as client:
@@ -1421,7 +1421,7 @@ def test_reconcile_route_and_json_content_type():
         assert exc.value.status_code == 415
 
 
-# ─── Milestone M2 Security Regressions (SEC-13 & SEC-15) ────────────────────
+# ─── Provisioning & VCL Input Validation Regressions ─────────────────────────
 
 
 @pytest.mark.security_regression
@@ -1447,7 +1447,7 @@ def test_reconcile_route_and_json_content_type():
         "user@example.com",
     ],
 )
-def test_sec13_check_domain_rejects_ip_literals_and_internal_suffixes(bad_domain: str):
+def test_check_domain_rejects_ip_literals_and_internal_suffixes(bad_domain: str):
     with patch("backend.routers.provision.socket.getaddrinfo") as mock_dns:
         available, reason = _check_domain_available(bad_domain)
     assert available is False
@@ -1468,7 +1468,7 @@ def test_sec13_check_domain_rejects_ip_literals_and_internal_suffixes(bad_domain
         [(2, 1, 6, "", ("93.184.216.34", 443)), (2, 1, 6, "", ("10.0.0.1", 443))],
     ],
 )
-def test_sec13_check_domain_blocks_private_and_mapped_dns_answers(records: list[tuple]):
+def test_check_domain_blocks_private_and_mapped_dns_answers(records: list[tuple]):
     with (
         patch("backend.routers.provision.socket.getaddrinfo", return_value=records),
         patch("backend.routers.provision.socket.create_connection") as mock_conn,
@@ -1483,7 +1483,7 @@ def test_sec13_check_domain_blocks_private_and_mapped_dns_answers(records: list[
 
 @pytest.mark.security_regression
 @pytest.mark.no_postgres
-def test_sec13_check_domain_pins_resolved_ip_and_disables_redirects():
+def test_check_domain_pins_resolved_ip_and_disables_redirects():
     import socket
     import urllib.request
 
@@ -1541,7 +1541,7 @@ def test_sec13_check_domain_pins_resolved_ip_and_disables_redirects():
 
 @pytest.mark.security_regression
 @pytest.mark.no_postgres
-def test_sec13_routers_require_admin_blocks_analyst_sessions():
+def test_routers_require_admin_blocks_analyst_sessions():
     from types import SimpleNamespace
 
     from fastapi import FastAPI
@@ -1594,7 +1594,7 @@ def test_sec13_routers_require_admin_blocks_analyst_sessions():
 
 
 @pytest.mark.security_regression
-def test_sec15_provision_and_vcl_routers_reject_malicious_vcl_inputs(tmp_path, monkeypatch):
+def test_provision_and_vcl_routers_reject_malicious_vcl_inputs(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "CONFIGS_DIR", tmp_path / "cfgs")
     (tmp_path / "cfgs").mkdir(parents=True, exist_ok=True)
     svcconfig.save_config("svc1", _seed_cfg("svc1"))
@@ -1694,7 +1694,7 @@ def test_sec15_provision_and_vcl_routers_reject_malicious_vcl_inputs(tmp_path, m
 
 
 @pytest.mark.security_regression
-def test_sec13_execute_normalizes_trailing_slash_cdn_url_and_rejects_malformed_cdn_url(isolated_configs_dir):
+def test_execute_normalizes_trailing_slash_cdn_url_and_rejects_malformed_cdn_url(isolated_configs_dir):
     captured: dict = {}
 
     def _fake_provision(cfg, _resume_from_state=False):
@@ -1793,8 +1793,8 @@ def test_sec13_execute_normalizes_trailing_slash_cdn_url_and_rejects_malformed_c
 
 
 @pytest.mark.security_regression
-def test_sec15_provision_routers_reject_exclude_url_regex_and_cdn_shield_breakouts(tmp_path, monkeypatch):
-    """SEC-15 Wave 5: /terraform/{preview,export}, /execute, and /reconcile reject scoring & shield breakouts."""
+def test_provision_routers_reject_exclude_url_regex_and_cdn_shield_breakouts(tmp_path, monkeypatch):
+    """/terraform/{preview,export}, /execute, and /reconcile reject scoring & shield breakouts."""
     monkeypatch.setattr(config, "CONFIGS_DIR", tmp_path / "cfgs")
     (tmp_path / "cfgs").mkdir(parents=True, exist_ok=True)
     svcconfig.save_config("svc1", _seed_cfg("svc1"))
@@ -1857,7 +1857,7 @@ def test_sec15_provision_routers_reject_exclude_url_regex_and_cdn_shield_breakou
                 "/api/provision/execute",
                 json={
                     "token": "tok",
-                    "service_id": "svc-new-sec15",
+                    "service_id": "svc-new-vcl",
                     "fos_bucket_name": "fla-000000000000000000000001",
                     **exec_extra,
                 },
@@ -1899,8 +1899,8 @@ def test_sec15_provision_routers_reject_exclude_url_regex_and_cdn_shield_breakou
 
 
 @pytest.mark.security_regression
-def test_sec15_sec13_wave6_ingest_and_terraform_type_confusion_and_alias_hardening(tmp_path, monkeypatch):
-    """SEC-15 & SEC-13 Wave 6: /terraform/* null-coalescing & type safety + /ingest unmocked defaults, alias shadow & cdn_url."""
+def test_ingest_and_terraform_type_confusion_and_alias_hardening(tmp_path, monkeypatch):
+    """/terraform/* null-coalescing & type safety + /ingest unmocked defaults, alias shadow & cdn_url."""
     cfg_dir = tmp_path / "cfgs"
     cfg_dir.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(config, "CONFIGS_DIR", cfg_dir)
@@ -1993,8 +1993,8 @@ def test_sec15_sec13_wave6_ingest_and_terraform_type_confusion_and_alias_hardeni
 
 
 @pytest.mark.security_regression
-def test_sec15_wave7_all_seven_routes_null_description_empty_sid_and_log_fields_schema(tmp_path, monkeypatch):
-    """SEC-15 Wave 7: description=None returns 200 OK across all 7 routes, empty logging_service_id never 500s, and bad custom_fields/log_fields return 400/422."""
+def test_all_seven_routes_null_description_empty_sid_and_log_fields_schema(tmp_path, monkeypatch):
+    """description=None returns 200 OK across all 7 routes, empty logging_service_id never 500s, and bad custom_fields/log_fields return 400/422."""
     from backend.provision.declarative.models import ReconciliationResult
 
     cfg_dir = tmp_path / "cfgs_w7"
@@ -2108,7 +2108,7 @@ def test_sec15_wave7_all_seven_routes_null_description_empty_sid_and_log_fields_
             )
             assert r_imp_bad.status_code in (400, 422), f"Expected 400/422 on /custom-fields/import for {bad_cf}"
 
-        # Challenger 7_1 Challenge 2: log_fields.groups, field_overrides, field_limits schema validation on /execute & /terraform/preview
+        # log_fields.groups, field_overrides, field_limits schema validation on /execute & /terraform/preview
         for bad_lf_shape in (
             {"groups": 123},
             {"groups": [123]},

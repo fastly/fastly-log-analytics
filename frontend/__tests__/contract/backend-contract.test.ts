@@ -1,7 +1,7 @@
 /**
- * R-13 (testing_suite_audit_2026-06-14.md). Drive the openapi-fetch client
- * against a real FastAPI process so the wire serialisation (Pydantic →
- * JSON → openapi-fetch decode → generated TS type) is verified end-to-end.
+ * Drive the openapi-fetch client against a real FastAPI process so the wire
+ * serialisation (Pydantic → JSON → openapi-fetch decode → generated TS type)
+ * is verified end-to-end.
  *
  * Lives outside __tests__/ so this file is the only one in the project
  * that pays the ~3 s backend boot cost. The rest of the vitest suite

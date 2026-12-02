@@ -476,7 +476,7 @@ fn resource_timing_is_skipped_when_unsampled_or_off_and_capped_per_pageview() {
 }
 
 #[test]
-fn sec20d_validate_service_id_and_js_escaping_prevent_script_breakout() {
+fn validate_service_id_and_js_escaping_prevent_script_breakout() {
     for valid in ["svc1", "svc-1", "fixtureService", "AbCdEfGhIjKlMnOpQrSt12"] {
         assert!(
             rum::validate_service_id(valid).is_ok(),

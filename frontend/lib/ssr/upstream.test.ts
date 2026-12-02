@@ -33,7 +33,7 @@ import {
   SECURITY_SSR_TIMEOUT_MS,
 } from './upstream'
 
-describe('T5-FE-02: SSR resolvePageServiceId service parameter validation', () => {
+describe('SSR resolvePageServiceId service parameter validation', () => {
   beforeEach(() => {
     mockSsrUpstreamGet.mockReset()
     mockSsrUpstreamGet.mockResolvedValue({

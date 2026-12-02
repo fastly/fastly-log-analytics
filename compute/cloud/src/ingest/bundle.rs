@@ -1,4 +1,4 @@
-//! Hour and day summary bundles (Task 22.2): the `summary_bundle` maintenance stage merges a
+//! Hour and day summary bundles: the `summary_bundle` maintenance stage merges a
 //! closed hour's per-window summaries ([`super::summary`]) into one hour bundle, then a closed
 //! day's hour bundles into one day bundle, like fla v3's `hour_bundled`/`day_bundled` rollups.
 //! The open hour gets a rolling `open_bundle=` snapshot whose catalog coverage lists its exact
@@ -5966,7 +5966,7 @@ mod tests {
     }
 
     #[test]
-    fn iter39_f1_bundle_ctx_catalog_windows_and_present_validate_day_version_and_service_id() {
+    fn bundle_ctx_catalog_windows_and_present_validate_day_version_and_service_id() {
         use crate::{
             admin::{FosRequest, FosResponse, Record, Service},
             ingest::catalog::{Day, Head, Reference, VERSION},
@@ -6066,7 +6066,7 @@ mod tests {
 
         let hour = 1_800_000_000i64;
         let day = hour - hour.rem_euclid(DAY_S);
-        let day_key = "processed/_catalog/day-iter39-bundle.json".to_owned();
+        let day_key = "processed/_catalog/day-schema-bundle.json".to_owned();
         let catalog = Head {
             version: VERSION,
             generation: 5,
@@ -6149,7 +6149,7 @@ mod tests {
             assert_eq!(
                 cw_res.err().as_deref(),
                 expected_err,
-                "iter39 ({label}): Ctx::catalog_windows Day validation mismatch"
+                "({label}): Ctx::catalog_windows Day validation mismatch"
             );
 
             // 2. Ctx::present
@@ -6158,14 +6158,12 @@ mod tests {
                 Some(expected) => assert_eq!(
                     present_res.err().as_deref(),
                     Some(expected),
-                    "iter39 ({label}): Ctx::present Day validation mismatch"
+                    "({label}): Ctx::present Day validation mismatch"
                 ),
                 None => {
                     let hours = present_res
-                        .expect(
-                            "iter39: Ctx::present must accept legacy v2 Day with service_id: None",
-                        )
-                        .expect("iter39: Ctx::present must have budget");
+                        .expect("Ctx::present must accept legacy v2 Day with service_id: None")
+                        .expect("Ctx::present must have budget");
                     assert!(hours.contains(&(hour + HOUR_S)));
                 }
             }

@@ -16,9 +16,9 @@ deployments configured for mTLS. Include the exact gateway hostname in
 `LOCAL_HOSTS`, never `*`. The public ingress must strip `X-Admin-Gateway-Token`,
 preserving the legitimate `X-Remote-Analyst` marker.
 
-This is optional. The experimental application chart is **not** the current
-main application chart. Installing the companion does not take ownership
-of an existing application's Deployments or change its ingest topology.
+This companion chart is optional and pairs with
+`deploy/chart/fastly-log-analytics`. Installing the companion does not take
+ownership of an existing application's Deployments or change its ingest topology.
 
 ## Certificate lifecycle (operator machine)
 

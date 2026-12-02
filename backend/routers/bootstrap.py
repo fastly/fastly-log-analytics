@@ -52,7 +52,7 @@ _BOOTSTRAP_CACHE_TTL_S = 10.0
 _bootstrap_cache: BoundedTTLCache = BoundedTTLCache(maxsize=128, ttl_seconds=_BOOTSTRAP_CACHE_TTL_S)
 _bootstrap_inflight: dict[str, asyncio.Future] = {}
 
-# SRE-X: Service-level cache for the expensive real-time ClickHouse/PostgreSQL queries
+# Service-level cache for the expensive real-time ClickHouse/PostgreSQL queries
 # inside header_badge_and_extents. Caps the query overhead on cold page loads
 # and remote analyst requests (which don't hit the short-TTL _bootstrap_cache).
 _HEADER_BADGE_CACHE_TTL_S = 30.0
@@ -609,7 +609,7 @@ def _bootstrap_sync(
 
     timer.call("ops_overview", _resolve_ops_overview)
 
-    # P1#5 (perf audit): cron_schedule is NOT folded into bootstrap.
+    # cron_schedule is NOT folded into bootstrap:
     # build_cron_schedule_payload cost ~2.6s p50 / 3.2s p95 and sat on the
     # admin SSR first-paint critical path. It's a lazy-load instead: the
     # /logs cron tab refetches GET /api/cron-schedule on mount (see
@@ -684,7 +684,7 @@ def _bootstrap_sync(
 
     timer.call("scoring_labels", _resolve_scoring_labels)
 
-    # P1#5 (perf audit): share_status is NOT folded into bootstrap.
+    # share_status is NOT folded into bootstrap:
     # build_share_status cost ~2.1s and sat on the admin SSR first-paint
     # critical path. It's a lazy-load instead: the /admin/share page
     # refetches GET /api/admin/share/status on mount (see
@@ -850,8 +850,7 @@ def _compute_log_fields_catalog(service_id: str | None) -> dict:
     """Build the log-fields catalog payload for ``service_id``.
 
     Extracted so /api/bootstrap can fold the catalog into its response
-    (page-shell composite, perf audit Phase D) without paying a second
-    HTTP round-trip on every cold page load.
+    without paying a second HTTP round-trip on every cold page load.
 
     Caller is responsible for analyst-scope enforcement on ``service_id``
     before invoking — this helper trusts the caller.
