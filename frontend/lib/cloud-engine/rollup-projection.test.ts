@@ -194,6 +194,7 @@ const PAGES: Record<string, Page> = {
     fixtureInert: [
       "auth_attempts",
       "auth_path_sketch",
+      "elapsed_sum",
       "ip_sketch",
       "ip_total_reqs",
       "not_found_path_sketch",

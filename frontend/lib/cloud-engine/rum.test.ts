@@ -1,7 +1,6 @@
 // @vitest-environment node
 import { parquetWriteBuffer } from "hyparquet-writer";
 import { describe, expect, it, vi } from "vitest";
-import { MissingCloudFileError } from "./dashboard/file-errors";
 import { Histogram } from "./dashboard/histogram";
 import { Hll } from "./dashboard/hll";
 import { fetchLanes } from "./fetch-lanes";

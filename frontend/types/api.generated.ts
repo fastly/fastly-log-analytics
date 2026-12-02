@@ -95,40 +95,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/origin/timeseries": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Origin Timeseries */
-        post: operations["origin_timeseries_api_origin_timeseries_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/origin/slow-urls": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Origin Slow Urls */
-        post: operations["origin_slow_urls_api_origin_slow_urls_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/network-health": {
         parameters: {
             query?: never;
@@ -163,26 +129,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/network/pop-health": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Get Pop Health
-         * @description Aggregate edge-routing and cache metrics across Fastly POP locations.
-         */
-        get: operations["get_pop_health_api_network_pop_health_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/network/bundle": {
         parameters: {
             query?: never;
@@ -190,8 +136,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Network Bundle Get */
-        get: operations["network_bundle_get_api_network_bundle_get"];
+        get?: never;
         put?: never;
         /** Network Bundle */
         post: operations["network_bundle_api_network_bundle_post"];
@@ -561,26 +506,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/query/schema/{service_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Query Schema Endpoint
-         * @description Reflect schema columns and types for the active service.
-         */
-        get: operations["query_schema_endpoint_api_query_schema__service_id__get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/presets": {
         parameters: {
             query?: never;
@@ -841,43 +766,6 @@ export interface paths {
         options?: never;
         head?: never;
         patch?: never;
-        trace?: never;
-    };
-    "/api/casebooks": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** List Casebooks */
-        get: operations["list_casebooks_api_casebooks_get"];
-        put?: never;
-        /** Create Casebook */
-        post: operations["create_casebook_api_casebooks_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/casebooks/{casebook_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Get Casebook */
-        get: operations["get_casebook_api_casebooks__casebook_id__get"];
-        put?: never;
-        post?: never;
-        /** Delete Casebook */
-        delete: operations["delete_casebook_api_casebooks__casebook_id__delete"];
-        options?: never;
-        head?: never;
-        /** Update Casebook */
-        patch: operations["update_casebook_api_casebooks__casebook_id__patch"];
         trace?: never;
     };
     "/api/alerts/": {
@@ -4556,8 +4444,15 @@ export interface components {
              * @default true
              */
             enabled: boolean;
+            /**
+             * Is Alerting
+             * @default false
+             */
+            is_alerting: boolean;
             /** Last Triggered At */
             last_triggered_at?: string | null;
+            /** Last Evaluated At */
+            last_evaluated_at?: string | null;
             /** Created At */
             created_at?: string | null;
         };
@@ -4657,7 +4552,7 @@ export interface components {
             /** Data */
             data: components["schemas"]["Alert"][];
             /** Evaluated At */
-            evaluated_at: string;
+            evaluated_at?: string | null;
         };
         /** AlertMutationData */
         AlertMutationData: {
@@ -5511,9 +5406,9 @@ export interface components {
             /** Anchor */
             anchor?: string | null;
             /** Baseline Start Time */
-            baseline_start_time: string | number;
+            baseline_start_time?: string | number | null;
             /** Baseline End Time */
-            baseline_end_time: string | number;
+            baseline_end_time?: string | number | null;
             /** Dimensions */
             dimensions?: string[] | null;
         };
@@ -5557,6 +5452,16 @@ export interface components {
             _section_timings?: components["schemas"]["SectionTimingEntry"][];
             aggregates?: components["schemas"]["AggregatesResponse"] | null;
             top_bots?: components["schemas"]["SecurityTopBotsResponse"] | null;
+            /** Summary */
+            summary?: {
+                [key: string]: unknown;
+            } | null;
+            /** Fields */
+            fields?: {
+                [key: string]: {
+                    [key: string]: unknown;
+                };
+            } | null;
         };
         /** CacheBreakdown */
         CacheBreakdown: {
@@ -5875,111 +5780,6 @@ export interface components {
             state: "cancelled" | "not_found" | "already_finished" | "connection_gone";
             /** Query Id */
             query_id: number;
-        };
-        /** Casebook */
-        Casebook: {
-            /** Id */
-            id: string;
-            /** Service Id */
-            service_id: string;
-            /** Title */
-            title: string;
-            /** Summary */
-            summary: string;
-            /**
-             * Status
-             * @enum {string}
-             */
-            status: "open" | "mitigated" | "resolved";
-            /** Pinned Charts */
-            pinned_charts: string;
-            /** Bubbleup Diffs */
-            bubbleup_diffs: string;
-            /** Patterns */
-            patterns: string;
-            /** Sample Req Ids */
-            sample_req_ids: string;
-            /** Hypotheses */
-            hypotheses: string;
-            /** Unknowns */
-            unknowns: string;
-            /**
-             * Confidence
-             * @enum {string}
-             */
-            confidence: "high" | "medium" | "low";
-            /** Coverage */
-            coverage: string;
-            /** Limitation */
-            limitation: string;
-            /** Created By */
-            created_by: string;
-            /** Created At */
-            created_at: number;
-            /** Updated At */
-            updated_at: number;
-        };
-        /** CasebookCreate */
-        CasebookCreate: {
-            /** Service Id */
-            service_id: string;
-            /** Title */
-            title: string;
-            /** Summary */
-            summary: string;
-            /**
-             * Status
-             * @enum {string}
-             */
-            status: "open" | "mitigated" | "resolved";
-            /** Pinned Charts */
-            pinned_charts: string;
-            /** Bubbleup Diffs */
-            bubbleup_diffs: string;
-            /** Patterns */
-            patterns: string;
-            /** Sample Req Ids */
-            sample_req_ids: string;
-            /** Hypotheses */
-            hypotheses: string;
-            /** Unknowns */
-            unknowns: string;
-            /**
-             * Confidence
-             * @enum {string}
-             */
-            confidence: "high" | "medium" | "low";
-            /** Coverage */
-            coverage: string;
-            /** Limitation */
-            limitation: string;
-        };
-        /** CasebookUpdate */
-        CasebookUpdate: {
-            /** Title */
-            title?: string | null;
-            /** Summary */
-            summary?: string | null;
-            /** Status */
-            status?: ("open" | "mitigated" | "resolved") | null;
-            /** Pinned Charts */
-            pinned_charts?: string | null;
-            /** Bubbleup Diffs */
-            bubbleup_diffs?: string | null;
-            /** Patterns */
-            patterns?: string | null;
-            /** Sample Req Ids */
-            sample_req_ids?: string | null;
-            /** Hypotheses */
-            hypotheses?: string | null;
-            /** Unknowns */
-            unknowns?: string | null;
-            /** Confidence */
-            confidence?: ("high" | "medium" | "low") | null;
-            /** Coverage */
-            coverage?: string | null;
-            /** Limitation */
-            limitation?: string | null;
         };
         /** CipherSpreadInsightCard */
         CipherSpreadInsightCard: {
@@ -10399,6 +10199,12 @@ export interface components {
             url: string;
             /** Requests */
             requests: number;
+            /** Asset Type */
+            asset_type?: string | null;
+            /** Content Encoding */
+            content_encoding?: string | null;
+            /** Avg Size Bytes */
+            avg_size_bytes?: number | null;
             /** Avg Bytes */
             avg_bytes: number;
             /** Total Bytes */
@@ -10873,8 +10679,20 @@ export interface components {
             requests: number;
             /** Avg Ttl */
             avg_ttl: number;
+            /** Avg Ttl Seconds */
+            avg_ttl_seconds?: number | null;
             /** Asset Type */
             asset_type: string;
+            /**
+             * Cache Status
+             * @default MISS
+             */
+            cache_status: string;
+            /**
+             * Hit Ratio Pct
+             * @default 0
+             */
+            hit_ratio_pct: number;
         };
         /** MapPoint */
         MapPoint: {
@@ -12283,80 +12101,6 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
-        /** OriginSlowUrlsRequest */
-        OriginSlowUrlsRequest: {
-            /** Start Time */
-            start_time?: string | null;
-            /** End Time */
-            end_time?: string | null;
-            /**
-             * Filters
-             * @default {}
-             */
-            filters: {
-                [key: string]: components["schemas"]["FilterSpec"];
-            };
-            /**
-             * Limit
-             * @default 20
-             */
-            limit: number;
-            /**
-             * Min Requests
-             * @default 10
-             */
-            min_requests: number;
-        };
-        /** OriginSlowUrlsResponse */
-        OriginSlowUrlsResponse: {
-            /** Debug Queries */
-            _debug_queries?: components["schemas"]["DebugQuery"][];
-            /** Debug Calls */
-            _debug_calls?: components["schemas"]["DebugCall"][];
-            /** Debug Sqlite */
-            _debug_sqlite?: {
-                [key: string]: unknown;
-            }[];
-            /** Debug Postgres */
-            _debug_postgres?: {
-                [key: string]: unknown;
-            }[];
-            /**
-             * Is Cached
-             * @default false
-             */
-            _is_cached: boolean;
-            _response_cache?: components["schemas"]["ResponseCacheObservation"] | null;
-            /** Section Timings */
-            _section_timings?: components["schemas"]["SectionTimingEntry"][];
-            /**
-             * Has Data
-             * @default false
-             */
-            has_data: boolean;
-            /**
-             * Total
-             * @default 0
-             */
-            total: number;
-            /**
-             * Rows
-             * @default []
-             */
-            rows: components["schemas"]["OriginSlowUrlRow"][];
-            /** Rollup */
-            rollup?: {
-                [key: string]: unknown;
-            } | null;
-            /** Raw Window */
-            raw_window?: {
-                [key: string]: string;
-            } | null;
-            /** Approx */
-            _approx?: boolean | null;
-            /** Approx Note */
-            _approx_note?: string | null;
-        };
         /** OriginSlowUrlsSection */
         OriginSlowUrlsSection: {
             /**
@@ -12454,92 +12198,6 @@ export interface components {
             edge?: boolean | null;
         } & {
             [key: string]: unknown;
-        };
-        /** OriginTimeseriesRequest */
-        OriginTimeseriesRequest: {
-            /** Start Time */
-            start_time?: string | null;
-            /** End Time */
-            end_time?: string | null;
-            /**
-             * Filters
-             * @default {}
-             */
-            filters: {
-                [key: string]: components["schemas"]["FilterSpec"];
-            };
-            /**
-             * Bucket Minutes
-             * @default 5
-             */
-            bucket_minutes: number;
-            /**
-             * Split By Leg
-             * @default false
-             */
-            split_by_leg: boolean;
-            /**
-             * Metric
-             * @default ttfb
-             * @enum {string}
-             */
-            metric: "ttfb" | "ttlb";
-            /**
-             * Percentile
-             * @default p95
-             * @enum {string}
-             */
-            percentile: "p50" | "p95" | "p99";
-        };
-        /** OriginTimeseriesResponse */
-        OriginTimeseriesResponse: {
-            /** Debug Queries */
-            _debug_queries?: components["schemas"]["DebugQuery"][];
-            /** Debug Calls */
-            _debug_calls?: components["schemas"]["DebugCall"][];
-            /** Debug Sqlite */
-            _debug_sqlite?: {
-                [key: string]: unknown;
-            }[];
-            /** Debug Postgres */
-            _debug_postgres?: {
-                [key: string]: unknown;
-            }[];
-            /**
-             * Is Cached
-             * @default false
-             */
-            _is_cached: boolean;
-            _response_cache?: components["schemas"]["ResponseCacheObservation"] | null;
-            /** Section Timings */
-            _section_timings?: components["schemas"]["SectionTimingEntry"][];
-            /**
-             * Has Data
-             * @default false
-             */
-            has_data: boolean;
-            /**
-             * Total
-             * @default 0
-             */
-            total: number;
-            /**
-             * Series
-             * @default []
-             */
-            series: components["schemas"]["OriginTimeseriesPoint"][];
-            /** Rollup */
-            rollup?: {
-                [key: string]: unknown;
-            } | null;
-            /** Raw Window */
-            raw_window?: {
-                [key: string]: string;
-            } | null;
-            /** Approx */
-            _approx?: boolean | null;
-            /** Approx Note */
-            _approx_note?: string | null;
         };
         /** OriginTimeseriesSection */
         OriginTimeseriesSection: {
@@ -12661,6 +12319,11 @@ export interface components {
         PatternsResponse: {
             /** Clusters */
             clusters: components["schemas"]["PatternCluster"][];
+            /**
+             * Capped
+             * @default false
+             */
+            capped: boolean;
         };
         /** PayloadCompressionRegressionInsightCard */
         PayloadCompressionRegressionInsightCard: {
@@ -12909,6 +12572,10 @@ export interface components {
              * @default false
              */
             explain: boolean;
+            /** Start Time */
+            start_time?: string | null;
+            /** End Time */
+            end_time?: string | null;
         };
         /** PopHealthItem */
         PopHealthItem: {
@@ -12928,43 +12595,6 @@ export interface components {
             cache_hit_rate: number;
             /** Bandwidth Bytes */
             bandwidth_bytes: number;
-        };
-        /** PopHealthListResponse */
-        PopHealthListResponse: {
-            /** Debug Queries */
-            _debug_queries?: components["schemas"]["DebugQuery"][];
-            /** Debug Calls */
-            _debug_calls?: components["schemas"]["DebugCall"][];
-            /** Debug Sqlite */
-            _debug_sqlite?: {
-                [key: string]: unknown;
-            }[];
-            /** Debug Postgres */
-            _debug_postgres?: {
-                [key: string]: unknown;
-            }[];
-            /**
-             * Is Cached
-             * @default false
-             */
-            _is_cached: boolean;
-            _response_cache?: components["schemas"]["ResponseCacheObservation"] | null;
-            /** Section Timings */
-            _section_timings?: components["schemas"]["SectionTimingEntry"][];
-            /** Rollup */
-            rollup?: {
-                [key: string]: unknown;
-            } | null;
-            /** Raw Window */
-            raw_window?: {
-                [key: string]: string;
-            } | null;
-            /** Approx */
-            _approx?: boolean | null;
-            /** Approx Note */
-            _approx_note?: string | null;
-            /** Data */
-            data: components["schemas"]["PopHealthItem"][];
         };
         /** PopLatencyRegressionInsightCard */
         PopLatencyRegressionInsightCard: {
@@ -13839,6 +13469,10 @@ export interface components {
              * @default false
              */
             explain: boolean;
+            /** Start Time */
+            start_time?: string | null;
+            /** End Time */
+            end_time?: string | null;
         };
         /** QueryResponse */
         QueryResponse: {
@@ -13892,46 +13526,6 @@ export interface components {
              * @constant
              */
             mode: "clickhouse";
-        };
-        /** QuerySchemaResponse */
-        QuerySchemaResponse: {
-            /** Debug Queries */
-            _debug_queries?: components["schemas"]["DebugQuery"][];
-            /** Debug Calls */
-            _debug_calls?: components["schemas"]["DebugCall"][];
-            /** Debug Sqlite */
-            _debug_sqlite?: {
-                [key: string]: unknown;
-            }[];
-            /** Debug Postgres */
-            _debug_postgres?: {
-                [key: string]: unknown;
-            }[];
-            /**
-             * Is Cached
-             * @default false
-             */
-            _is_cached: boolean;
-            _response_cache?: components["schemas"]["ResponseCacheObservation"] | null;
-            /** Section Timings */
-            _section_timings?: components["schemas"]["SectionTimingEntry"][];
-            /** Source */
-            source?: string | null;
-            /**
-             * Table Name
-             * @default logs
-             */
-            table_name: string;
-            /** Service Id */
-            service_id?: string | null;
-            /** Schema */
-            schema?: components["schemas"]["SchemaColumn"][];
-            /** Columns */
-            columns?: components["schemas"]["SchemaColumn"][];
-            /** Auxiliary Tables */
-            auxiliary_tables?: {
-                [key: string]: components["schemas"]["SchemaColumn"][];
-            } | null;
         };
         /** RdnsEnrichResponse */
         RdnsEnrichResponse: {
@@ -16105,6 +15699,10 @@ export interface components {
              * @default true
              */
             rdns_verification_available: boolean;
+            /** Approx */
+            _approx?: boolean | null;
+            /** Approx Note */
+            _approx_note?: string | null;
         };
         /** SecurityBotRow */
         SecurityBotRow: {
@@ -19135,228 +18733,6 @@ export interface operations {
             };
         };
     };
-    origin_timeseries_api_origin_timeseries_post: {
-        parameters: {
-            query?: {
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["OriginTimeseriesRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["OriginTimeseriesResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    origin_slow_urls_api_origin_slow_urls_post: {
-        parameters: {
-            query?: {
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["OriginSlowUrlsRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["OriginSlowUrlsResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
     network_health_api_network_health_post: {
         parameters: {
             query?: {
@@ -19494,233 +18870,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["NetworkQualityResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    get_pop_health_api_network_pop_health_get: {
-        parameters: {
-            query?: {
-                start_time?: string | null;
-                end_time?: string | null;
-                filters?: string | null;
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["PopHealthListResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    network_bundle_get_api_network_bundle_get: {
-        parameters: {
-            query?: {
-                start_time?: string | null;
-                end_time?: string | null;
-                range_token?: string | null;
-                anchor?: string | null;
-                metric?: string;
-                bucket_seconds?: number;
-                top_n?: number;
-                map_asn?: string;
-                region_country?: string;
-                sections?: ("health" | "summary" | "heatmap" | "buckets" | "leaderboard" | "metro_leaderboard" | "cities" | "map_buckets" | "shielding_analysis" | "quality" | "pop_health" | "transport")[] | null;
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["NetworkBundleResponse"];
                 };
             };
             /** @description Bad request */
@@ -20259,6 +19408,7 @@ export interface operations {
                 end_time: string;
                 threshold?: string;
                 format?: string;
+                filters?: string | null;
                 service?: string | null;
                 service_id?: string | null;
             };
@@ -20368,6 +19518,7 @@ export interface operations {
             query?: {
                 start_time?: string | null;
                 end_time?: string | null;
+                filters?: string | null;
                 service?: string | null;
                 service_id?: string | null;
             };
@@ -22007,115 +21158,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["QueryResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    query_schema_endpoint_api_query_schema__service_id__get: {
-        parameters: {
-            query?: {
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path: {
-                service_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["QuerySchemaResponse"];
                 };
             };
             /** @description Bad request */
@@ -23879,555 +22921,6 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    list_casebooks_api_casebooks_get: {
-        parameters: {
-            query?: {
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Casebook"][];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    create_casebook_api_casebooks_post: {
-        parameters: {
-            query?: {
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["CasebookCreate"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Casebook"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    get_casebook_api_casebooks__casebook_id__get: {
-        parameters: {
-            query?: {
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path: {
-                casebook_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Casebook"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    delete_casebook_api_casebooks__casebook_id__delete: {
-        parameters: {
-            query?: {
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path: {
-                casebook_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["OkResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    update_casebook_api_casebooks__casebook_id__patch: {
-        parameters: {
-            query?: {
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path: {
-                casebook_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["CasebookUpdate"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Casebook"];
-                };
             };
             /** @description Bad request */
             400: {
@@ -38629,6 +37122,8 @@ export interface operations {
         parameters: {
             query?: {
                 since_hours?: number;
+                end_time?: string | null;
+                clamp_end?: string | null;
             };
             header?: never;
             path: {
@@ -39162,6 +37657,8 @@ export interface operations {
             query?: {
                 since_hours?: number;
                 limit?: number;
+                end_time?: string | null;
+                clamp_end?: string | null;
             };
             header?: never;
             path: {
@@ -39267,6 +37764,8 @@ export interface operations {
         parameters: {
             query?: {
                 since_hours?: number;
+                end_time?: string | null;
+                clamp_end?: string | null;
             };
             header?: never;
             path: {
@@ -39372,6 +37871,8 @@ export interface operations {
         parameters: {
             query?: {
                 since_hours?: number;
+                end_time?: string | null;
+                clamp_end?: string | null;
             };
             header?: never;
             path: {
@@ -39477,6 +37978,8 @@ export interface operations {
         parameters: {
             query?: {
                 since_hours?: number;
+                end_time?: string | null;
+                clamp_end?: string | null;
             };
             header?: never;
             path: {
@@ -39582,6 +38085,8 @@ export interface operations {
         parameters: {
             query?: {
                 since_hours?: number;
+                end_time?: string | null;
+                clamp_end?: string | null;
             };
             header?: never;
             path: {
@@ -39894,6 +38399,8 @@ export interface operations {
             query?: {
                 threshold?: number;
                 since_hours?: number;
+                end_time?: string | null;
+                clamp_end?: string | null;
             };
             header?: never;
             path: {
@@ -39999,6 +38506,8 @@ export interface operations {
         parameters: {
             query?: {
                 since_days?: number;
+                end_time?: string | null;
+                clamp_end?: string | null;
             };
             header?: never;
             path: {

@@ -21,9 +21,9 @@ Admin and analyst both load the page. An analyst's IPs are masked per invite; th
 
 ## Backend & Cloud Differences
 
-`POST /api/sessions/detail` with `{session_token}` returns `SessionDetailResponse` (`columns`, `data`) capped at 500 rows:
+`POST /api/sessions/detail` (dispatched with `x-service-id` under the unified `queryKeys.sessions.detail(serviceId, token)` cache key) with `{session_token}` returns `SessionDetailResponse` (`columns`, `data`) capped at 500 rows:
 - **High-Scale:** Served by [`backend/routers/session_scoring/scoring_analytics.py`](../../backend/routers/session_scoring/scoring_analytics.py) against ClickHouse `request_facts`, unsealing the AES-GCM `session_token` and masking IPs for share analysts.
-- **Cloud Serverless:** Handled in the browser by `handleSessionsDetail` ([`frontend/lib/cloud-engine/sessions.ts`](../../frontend/lib/cloud-engine/sessions.ts)) over DuckDB-WASM Parquet files using client-sealed `fls_...` tokens and applying `redactQueryRowsForPii` for `analyst_masked`.
+- **Cloud Serverless:** Handled in the browser by `handleSessionsDetail` ([`frontend/lib/cloud-engine/sessions.ts`](../../frontend/lib/cloud-engine/sessions.ts)) over DuckDB-WASM Parquet files projected to `SESSIONS_DETAIL_COLUMNS` (25 core + `cmcd_*` columns) using client-sealed `fls_...` tokens and applying `redactQueryRowsForPii` for `analyst_masked`.
 
 ## Widgets and data
 
@@ -31,7 +31,7 @@ One row per data request the page makes.
 
 | Widget | Request | Data needed | Source |
 |---|---|---|---|
-| Every panel on the page | `POST /api/sessions/detail` with the sealed token (`stream/page.tsx`); the page computes its aggregates in the browser (`computeStreamAggregates`) | Up to 500 request rows for one session | Same as the session detail request in [sessions.md](sessions.md#widgets-and-data): `request_facts` on High-Scale, a raw scan of the token's bounds on Cloud. A "Partial data" alert shows at 500 rows |
+| Every panel on the page | `POST /api/sessions/detail` with the sealed token and `x-service-id` (`stream/page.tsx`); shares `queryKeys.sessions.detail` with the modal and `/sessions/detail`; computes aggregates in the browser (`computeStreamAggregates`) | Up to 500 request rows for one session | Same as the session detail request in [sessions.md](sessions.md#widgets-and-data): `request_facts` on High-Scale, a raw scan projected to `SESSIONS_DETAIL_COLUMNS` over the token's bounds on Cloud. A "Partial data" alert shows at 500 rows |
 
 ## Tests
 

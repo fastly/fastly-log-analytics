@@ -296,6 +296,7 @@ export function CreateAlertForm({
       zscore_threshold: !isSlo && isZ ? parseFloat(zscoreThreshold) : undefined,
       baseline_period_days: !isSlo && isZ ? parseInt(baselinePeriodDays) : undefined,
       enabled: initialAlert ? initialAlert.enabled : true,
+      is_alerting: initialAlert?.is_alerting ?? false,
       alert_type: isSlo ? 'slo_burn' : 'standard',
       config: isSlo
         ? {

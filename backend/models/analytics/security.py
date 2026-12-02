@@ -155,7 +155,7 @@ class SecurityAggregatesResponse(_SecurityBotsPairMixin):
     wellknown_bots: list[WellknownBotRow] = []
     bot_efficiency: list[BotEfficiencyRow] = []
     rdns_verification_available: bool = True
-    approx: bool = Field(default=False, alias="_approx")
+    approx: bool | None = Field(default=None, alias="_approx", exclude_if=lambda value: value is None)
     approx_note: str | None = Field(default=None, alias="_approx_note", exclude_if=lambda value: value is None)
 
 

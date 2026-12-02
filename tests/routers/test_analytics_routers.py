@@ -1091,7 +1091,7 @@ def test_control_room_error_events_accept_clickhouse_timestamps(timestamp: str |
         }
     ]
     sql = ch.execute.call_args.args[0]
-    assert "event_timestamp >= now() - INTERVAL 1 HOUR" in sql
+    assert "event_timestamp >= now() - INTERVAL 15 MINUTE" in sql
     assert "ORDER BY event_timestamp DESC, event_id DESC" in sql
 
 

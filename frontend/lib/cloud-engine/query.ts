@@ -26,7 +26,7 @@ import {
   getDuckDBEngine,
   type DuckDBColumnType,
 } from "./dashboard/duckdb";
-import type { Schema, WithRequired, components } from "@/types/api";
+import type { Schema, components } from "@/types/api";
 import type { ProductRole } from "@/types/product-role";
 import catalogData from "../../../catalog_data/catalogs.json";
 import requestLogSchema from "../../../catalog_data/request_log_schema.json";
@@ -55,17 +55,19 @@ export interface QuerySchemaColumn {
   edition?: string;
 }
 
-export type QuerySchemaResponse = WithRequired<
-  components["schemas"]["QuerySchemaResponse"],
-  | "_debug_queries"
-  | "_debug_calls"
-  | "_is_cached"
-  | "_section_timings"
-  | "source"
-  | "table_name"
-  | "schema"
-  | "columns"
->;
+export interface QuerySchemaResponse {
+  _debug_queries: NonNullable<components["schemas"]["DebugQuery"]>[];
+  _debug_calls: NonNullable<components["schemas"]["DebugCall"]>[];
+  _debug_sqlite?: Record<string, unknown>[] | null;
+  _is_cached: boolean;
+  _section_timings: NonNullable<components["schemas"]["SchemaResponse"]["_section_timings"]>;
+  source: string;
+  table_name: string;
+  service_id?: string | null;
+  schema: QuerySchemaColumn[];
+  columns: QuerySchemaColumn[];
+  auxiliary_tables?: Record<string, QuerySchemaColumn[]> | null;
+}
 
 export interface GetQuerySchemaOptions {
   customColumns?: readonly QuerySchemaColumn[];

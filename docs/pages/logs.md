@@ -10,7 +10,7 @@ Source: [`frontend/app/logs/`](../../frontend/app/logs/): `page.tsx` is a server
 
 ## Roles
 
-Admin only in both editions. High-Scale blocks remote share analysts in sidebar/UI and `_ANALYST_BLOCKED_PREFIXES` (`403 admin_only`). Cloud Serverless rejects non-admin roles (`analyst`, `analyst_masked`) on `/logs` with `403` in `compute/cloud/src/shell.rs` (redirecting unauthenticated GETs to `/share-login`).
+Admin only in both editions (`analystVisible: false` in `SERVICE_NAVIGATION` in [`AppLayoutChrome.tsx`](../../frontend/components/AppLayoutChrome.tsx)). High-Scale blocks remote share analysts in sidebar/UI and `_ANALYST_BLOCKED_PREFIXES` (`403 admin_only`) alongside `require_admin` on admin endpoints. Cloud Serverless rejects non-admin roles (`analyst`, `analyst_masked`) on `/logs` and `/api/admin/logs/*` with `403` in `compute/cloud/src/shell.rs` (redirecting unauthenticated GETs to `/share-login`).
 
 ## Quick actions
 

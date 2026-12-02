@@ -454,6 +454,15 @@ def _resolve_scoring_end_anchor(
     return parsed
 
 
+def _anchor_kwargs(end_time: str | None, clamp_end: str | None) -> dict[str, str]:
+    kw: dict[str, str] = {}
+    if isinstance(end_time, str):
+        kw["end_time"] = end_time
+    if isinstance(clamp_end, str):
+        kw["clamp_end"] = clamp_end
+    return kw
+
+
 def _scoring_time_window(
     request: Request,
     since_hours: int,
@@ -873,7 +882,7 @@ def scoring_top_flagged(
 ) -> dict:
     """Recent rows with non-null edge_score, sorted by score DESC."""
     src, _cols, ts_pred, win_disc = _prepare_scoring_query(
-        request, service_id, since_hours, end_time=end_time, clamp_end=clamp_end
+        request, service_id, since_hours, **_anchor_kwargs(end_time, clamp_end)
     )
     out = _cached_scoring_rows(
         ("top-flagged", service_id, since_hours, limit, win_disc),
@@ -906,7 +915,7 @@ def scoring_score_distribution(
 ) -> dict:
     """Hourly buckets × score buckets (0, 25, 50, 75, 100)."""
     src, _cols, ts_pred, win_disc = _prepare_scoring_query(
-        request, service_id, since_hours, end_time=end_time, clamp_end=clamp_end
+        request, service_id, since_hours, **_anchor_kwargs(end_time, clamp_end)
     )
     return _cached_scoring_rows(
         ("score-distribution", service_id, since_hours, win_disc),
@@ -929,7 +938,7 @@ def scoring_compliance_breakdown(
 ) -> dict:
     """Hourly count grouped by edge_cookie_compliance."""
     src, _cols, ts_pred, win_disc = _prepare_scoring_query(
-        request, service_id, since_hours, end_time=end_time, clamp_end=clamp_end
+        request, service_id, since_hours, **_anchor_kwargs(end_time, clamp_end)
     )
     return _cached_scoring_rows(
         ("compliance-breakdown", service_id, since_hours, win_disc),
@@ -952,7 +961,7 @@ def scoring_latency_timeseries(
 ) -> dict:
     """Time-series of scorer latency + fail-open errors (minute buckets for <=1h, hourly otherwise)."""
     src, cols, ts_pred, win_disc = _prepare_scoring_query(
-        request, service_id, since_hours, end_time=end_time, clamp_end=clamp_end
+        request, service_id, since_hours, **_anchor_kwargs(end_time, clamp_end)
     )
     has_rtt, has_exec = "edge_score_rtt_us" in cols, "edge_score_exec_us" in cols
     bucket = "minute" if int(since_hours) <= 1 else "hour"
@@ -975,7 +984,7 @@ def scoring_health(
 ) -> dict:
     """High-level scoring health snapshot for the admin dashboard."""
     src, cols, ts_pred, win_disc = _prepare_scoring_query(
-        request, service_id, since_hours, end_time=end_time, clamp_end=clamp_end
+        request, service_id, since_hours, **_anchor_kwargs(end_time, clamp_end)
     )
     has_rtt, has_exec = "edge_score_rtt_us" in cols, "edge_score_exec_us" in cols
 
@@ -1158,7 +1167,7 @@ def scoring_threshold_preview(
     import backend.scoring as _labels
 
     src, _cols, ts_pred, win_disc = _prepare_scoring_query(
-        request, service_id, since_hours, end_time=end_time, clamp_end=clamp_end
+        request, service_id, since_hours, **_anchor_kwargs(end_time, clamp_end)
     )
     threshold_int = int(threshold)
 

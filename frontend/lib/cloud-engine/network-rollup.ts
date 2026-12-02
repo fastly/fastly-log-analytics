@@ -1,5 +1,5 @@
 import type { RollupAgg, RollupResult } from "./dashboard/rollup-query";
-import { emptyAgg, queryRollup, rebucketSeries, rollupGroup, sumAggs } from "./dashboard/rollup-query";
+import { queryRollup, rebucketSeries, rollupGroup, sumAggs } from "./dashboard/rollup-query";
 import {
   asnTrendFromBuckets,
   computeGlobalHealthScoreFromLeaderboard,

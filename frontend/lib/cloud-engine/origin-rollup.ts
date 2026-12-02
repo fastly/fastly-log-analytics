@@ -1,6 +1,6 @@
 import type { Histogram } from "./dashboard/histogram";
 import type { RollupAgg, RollupResult } from "./dashboard/rollup-query";
-import { emptyAgg, queryRollup, rebucketSeries, rollupGroup, sumAggs } from "./dashboard/rollup-query";
+import { queryRollup, rebucketSeries, rollupGroup, sumAggs } from "./dashboard/rollup-query";
 import { parseEpochMs, roundTo } from "./network";
 import type { NetworkRollupMeta } from "./network-rollup";
 import {

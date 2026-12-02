@@ -1,5 +1,4 @@
 import { z } from "zod";
-import { scopedFetchJson } from "./range-loader";
 import { streamCloudRange, type EnsureCloudRangeOptions } from "./chunk-runner";
 import {
   answerRollupInWorker,

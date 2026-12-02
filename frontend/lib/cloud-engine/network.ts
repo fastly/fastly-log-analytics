@@ -1502,8 +1502,8 @@ export async function handleNetworkRequestChunked(
 
   // Quality accumulators
   let qReqs = 0; let qCwndSum = 0; let qCwndCnt = 0; let qRttSum = 0; let qRttCnt = 0;
-  let qRttvarAnySum = 0; let qRttvarAnyCnt = 0; let qRttvarClientSum = 0; let qRttvarClientCnt = 0;
-  let qPlossSum = 0; let qPlossCnt = 0; let qRetransCnt = 0; let qTpSum = 0; let qTpCnt = 0;
+  let qRttvarAnySum = 0; let qRttvarAnyCnt = 0;
+  let qRetransCnt = 0; let qTpSum = 0; let qTpCnt = 0;
   type QGroupAcc = { reqs: number; rttSum: number; rttCnt: number; rttvarSum: number; rttvarCnt: number; plossSum: number; plossCnt: number; cwndSum: number; cwndCnt: number };
   const qCountries = new Map<string, QGroupAcc>();
   const qAsns = new Map<number, QGroupAcc & { asName: string }>();
@@ -1787,7 +1787,6 @@ export async function handleNetworkRequestChunked(
             qCwndSum += Number(r.cwnd_sum ?? 0); qCwndCnt += Number(r.cwnd_n ?? 0);
             qRttSum += Number(r.rtt_sum ?? 0); qRttCnt += Number(r.rtt_n ?? 0);
             qRttvarAnySum += Number(r.any_rttvar_sum ?? 0); qRttvarAnyCnt += Number(r.any_rttvar_n ?? 0);
-            qPlossSum += Number(r.ploss_sum ?? 0); qPlossCnt += Number(r.ploss_n ?? 0);
             qRetransCnt += Number(r.retrans_n ?? 0);
             qTpSum += Number(r.tp_sum ?? 0); qTpCnt += Number(r.tp_n ?? 0);
           } else if (r.grouping_set === "region") {

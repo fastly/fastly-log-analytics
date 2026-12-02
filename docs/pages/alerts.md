@@ -16,8 +16,8 @@ Admin only. `/api/alerts` is in the analyst blocklist (`_ANALYST_BLOCKED_PREFIXE
 
 ## UI
 
-- KPI cards: Total Rules, Alerting, Healthy (OK), Muted.
-- Configured Alerts card with a status filter (`all`, alerting, ok, muted), per-rule enable/mute toggle, Test, Edit and Delete actions, and an empty state. Header actions: Evaluate Rules, Refresh Now and Create Alert.
+- KPI cards: Total Rules, Alerting, Healthy (OK), Muted. Breach counts and row state badges (`Alerting`, `OK`, `Muted` in the `Last Triggered` column) track `enabled` + `is_alerting` (current breach state, separate from `last_triggered_at` notification history).
+- Configured Alerts card with a status filter (`all`, alerting, ok, muted), per-rule enable/mute toggle, Test, Edit and Delete actions, and an empty state. Header actions: `Last Checked` badge (from `evaluated_at`, or "Not yet evaluated"), Evaluate Rules, Refresh Now and Create Alert.
 - Rule editor: name, category (`reliability`, `performance`, `traffic`, `caching`), metric, scope (`all`, `edge`, `origin`), evaluation type (`absolute`, `relative_increase`, `relative_decrease`, `anomaly_zscore`, `slo_burn`), operator (`>`, `<`, `>=`, `<=`), threshold, window and comparison period (minutes), status codes for the specific-status metrics, z-score threshold and baseline days, SLO objective (`slo_objective`) and minimum request floor (`slo_min_requests`) for SLO Burn Rate Alerts, and notification channels (Slack, PagerDuty, webhook). A live preview chart (`/api/alerts/preview`) helps tune the threshold.
 - Metrics (UI selector): `requests`, `5xx`, `5xx_rate`, `4xx`, `4xx_rate`, `specific_status`, `specific_status_rate`, `p95_latency`, `hit_rate`, `bandwidth`, `ttfb`, `slo_burn` (backend schema in `alerts.py` also accepts `req_size`, `latency_p95`, and `throughput`).
 
@@ -25,7 +25,7 @@ Admin only. `/api/alerts` is in the analyst blocklist (`_ANALYST_BLOCKED_PREFIXE
 
 Routes in [`backend/routers/alerts.py`](../../backend/routers/alerts.py) (prefix `/api/alerts`); models `Alert`, `AlertChannel` in [`backend/models/common/bootstrap_alerts.py`](../../backend/models/common/bootstrap_alerts.py).
 
-- `GET /api/alerts/` (all alerts, `limit` up to 2000, `status` filter) and `GET /api/alerts/{service_id}`.
+- `GET /api/alerts/` (all alerts, `limit` up to 2000, `status` filter `all|alerting|ok|muted` over `enabled` and `is_alerting`) and `GET /api/alerts/{service_id}`. Each `Alert` row carries `is_alerting` (`bool`, current breach state) and `last_evaluated_at` (`str | None`); `AlertListResponse` sets `evaluated_at` to `max(last_evaluated_at)` across returned alerts.
 - `POST /api/alerts/` create; `PUT /api/alerts/{alert_id}` update; `PATCH /api/alerts/{alert_id}/enabled`; `DELETE /api/alerts/{alert_id}`.
 - `POST /api/alerts/evaluate`: evaluate a service's enabled rules now. `POST /api/alerts/preview`: historical series for a candidate rule.
 - `POST /api/alerts/{alert_id}/test` and `POST /api/alerts/{service_id}/{alert_id}/test`: send (or dry-run) a test notification.

@@ -9,7 +9,6 @@ vi.mock("./active-log-fields", () => ({
     cmcdEnabled: false,
   }),
 }));
-import { parquetWriteBuffer } from "hyparquet-writer";
 import { DuckDBAnalyticalEngine as ParquetEngine } from "./dashboard/duckdb";
 import type { ManifestFile } from "./dashboard/manifest";
 import { Histogram } from "./dashboard/histogram";

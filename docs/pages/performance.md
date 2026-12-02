@@ -6,15 +6,15 @@ Source: [`frontend/app/performance/`](../../frontend/app/performance/) (`page.ts
 
 ## URL parameters
 
-Shared range and filter parameters (see [dashboard.md](dashboard.md)) plus `sort_by` (`avg`, `p50`, `p95`, `p99`; default `p99`) which orders the URL and ASN tables.
+Shared range and filter parameters (see [dashboard.md](dashboard.md)) plus `sort_by` (`avg`, `p50`, `p95`, `p99`; default `p99`) which sorts `top_urls` client-side in `PerformanceClient.tsx` (without refetching the page).
 
 ## Panels
 
 - End-to-End Latency Waterfall (Average): edge processing, origin wait, origin download, client download.
-- Slowest URLs and Slowest Networks tables (columns: requests, avg, p50, p95, p99) with column-visibility dropdowns.
+- Slowest URLs (`Includes URLs with > 5 requests in the selected window`) and Slowest Networks (`Includes networks (ASNs) with > 10 requests in the selected window`) tables (columns: requests, avg, p50, p95, p99) with column-visibility dropdowns. `PerformanceClient.tsx` sorts `top_urls` client-side by `sort_by`.
 - Cache TTL Distribution histogram.
 - Origin vs Edge Processing scatter (sampled points, coloured by cache state). Origin is OTTFB; edge processing is TTFB minus OTTFB. Rows need positive OTTFB and TTFB and a non-negative edge duration.
-- An `Approximate` badge shows when `_approx: true` (or rollup `≥ counts` / `≈ sample`); in rollup mode the tooltip clarifies that percentiles and ranking are estimated from summary histograms (`≈`) while averages and request counts are exact unless marked `≥` (non-rollup `_approx` notes weighted per-hour percentile estimates). `RollupDataThroughSlot` and `RawWindowNote` appear when applicable.
+- An `Approximate` badge shows when `_approx: true` (or rollup `≥ counts` / `≈ sample`); in rollup mode the tooltip clarifies that percentiles and ranking are estimated from summary histograms (`≈`) while averages and request counts are exact unless marked `≥` (non-rollup `_approx` notes weighted per-hour percentile estimates). `RollupDataThroughSlot` appears when applicable.
 
 ## Roles
 
@@ -47,7 +47,7 @@ files: unchanged files stay loaded, fresh tails are added, and retired or replac
 files are removed before querying. File identities include the service and file
 version, so changing services or replacing a file cannot reuse its old rows.
 Discovered custom filters retain their native string, numeric or boolean types.
-The existing 256-file and 64 MiB compressed scan limits still apply.
+The existing 256-file and 64 MiB compressed single-load limits still apply; when a raw scan exceeds them, `handlePerformanceRequestChunked` / `executePerformanceAggregatesChunked` ([`performance.ts`](../../frontend/lib/cloud-engine/performance.ts)) streams and merges disjoint chunks via `streamCloudRange` across the full requested range instead of narrowing.
 
 The 256 MB DuckDB query budget is separate from the compressed-file budget.
 An out-of-memory or fatal database error fails the current request without replay.
@@ -61,11 +61,11 @@ exact-endpoint record cannot change the count merely because files are regrouped
 
 ## Widgets and data
 
-One row per data request the page makes. "Cloud" is the in-browser engine (`frontend/lib/cloud-engine/`); "summaries" are the v3 summary bundles written at ingest; "raw scan" is a DuckDB-WASM read of Parquet under the browser scan limit (64 MiB, 256 files). "Narrowed" means an over-limit raw scan answers over only the newest part of the range and returns `raw_window`.
+One row per data request the page makes. "Cloud" is the in-browser engine (`frontend/lib/cloud-engine/`); "summaries" are the v3 summary bundles written at ingest; "raw scan" is a DuckDB-WASM read of Parquet under the single-load browser scan limit (64 MiB, 256 files). Over-limit raw scans stream disjoint chunks via `handlePerformanceRequestChunked` (`streamCloudRange`) and merge results across the full range rather than narrowing.
 
 | Widget | Request | Data needed | High-Scale source | Cloud source, unfiltered | Cloud when filtered or over the scan limit |
 |---|---|---|---|---|---|
-| Latency waterfall, scatter, Slowest URLs, Slowest networks, TTL distribution (one request) | `POST /api/performance/aggregates` (`PerformanceClient.tsx`). The query key includes the sort, so changing it refetches every section | Waterfall averages; top URLs and ASNs with count, average, p50, p95, p99; TTL buckets; about 300 scatter points | `backend/high_scale/performance.py` `performance_aggregates`. Unfiltered: `performance_minute_dimensions`, `performance_minute_summary`, `performance_scatter_samples`, TTL from `request_aggregates`. Filtered: `request_facts` | `urls`, `waterfall` and `sample` summary rows (`performance-rollup.ts`); percentiles and the sample are marked approximate, cut lists as lower bounds | One raw scan for all sections (`PERFORMANCE_SCAN_COLUMNS` plus filter columns). Narrowed when over the limit, shown by the page's range note |
+| Latency waterfall, scatter, Slowest URLs, Slowest networks, TTL distribution (one request) | `POST /api/performance/aggregates` (`PerformanceClient.tsx`). Always sends `sort_by: 'p99'` (key fixed to `['p99']`) and sorts `top_urls` client-side by `sort_by` without refetching | Waterfall averages; top URLs and ASNs with count, average, p50, p95, p99; TTL buckets; about 300 scatter points | `backend/high_scale/performance.py` `performance_aggregates`. Unfiltered: `performance_minute_dimensions`, `performance_minute_summary`, `performance_scatter_samples`, TTL from `request_aggregates`. Filtered: `request_facts` | `urls`, `waterfall` and `sample` summary rows (`performance-rollup.ts`); percentiles and the sample are marked approximate, cut lists as lower bounds | One projected raw scan (`PERFORMANCE_SCAN_COLUMNS` plus filter columns); streams and merges chunks via `executePerformanceAggregatesChunked` when over the single-load limit |
 
 ## Tests
 

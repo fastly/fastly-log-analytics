@@ -372,7 +372,7 @@ export interface InsightCardProps {
   limitationHint?: string
 }
 
-export function InsightCard({ insight, windowHours, baselineHours, limitationHint }: InsightCardProps) {
+export function InsightCard({ insight, windowHours, baselineHours, limitationHint: _limitationHint }: InsightCardProps) {
   const [isHelpOpen, setIsHelpOpen] = useState(false)
   // Latches true on first help-button click so the lazy InsightHelpModal
   // mounts once and stays mounted (close animation), loading its chunk only

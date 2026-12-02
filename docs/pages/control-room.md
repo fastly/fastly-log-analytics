@@ -16,7 +16,7 @@ Source: [`frontend/app/control-room/`](../../frontend/app/control-room/) (`page.
 - Tabs: Summary, CDN & Caching, Security, Performance, Network and Admin. Each historical tab links to its report page (`/dashboard`, `/origin`, `/security`, `/performance`, `/network`). The Network tab includes a PoP traffic map. The Admin tab is hidden from analysts and shows `ControlRoomAdminHealthTab` (RT Stream, Active PoPs, Compute Scorer Health, and VCL Execution telemetry); its bottom admin link routes to `/admin`.
 - The chart is seeded with up to 60 recent ticks on load (`GET /api/services/{service_id}/realtime-seed`), then updated every second:
   - **High-Scale:** server SSE push from `GET /api/services/{service_id}/realtime-stream`, paired with SSE `Live errors` (`GET /api/services/{service_id}/control-room/error-stream`).
-  - **Cloud Serverless:** sequential 1-second polls to `GET /api/realtime/tick?service_id=...&cursor=...` (bypassing Query Debug telemetry, with Core Cache coalescing and 300s `lastgood` fallback), paired with `Recent ingested errors` (`GET /api/services/{service_id}/control-room/recent-errors`, displaying `Latest log: Xs ago` lag) and Security `Top WAF Signals` (`CorrelatorLeaderboard` via `POST /api/services/{service_id}/control-room/correlate`), both running in browser DuckDB-WASM within a `16 MiB` / `64`-file cap and auto-refreshing immediately on catalog manifest commits (`subscribeCatalogCommit`) or on a 60s fallback timer.
+  - **Cloud Serverless:** sequential 1-second polls to `GET /api/realtime/tick?service_id=...&cursor=...` (bypassing Query Debug telemetry, with Core Cache coalescing and 300s `lastgood` fallback), paired with `Recent ingested errors` (`GET /api/services/{service_id}/control-room/recent-errors` over a fixed 15-minute window with no silent widening, displaying `Latest log: Xs ago` lag) and Security `Top WAF Signals` (`CorrelatorLeaderboard` via `POST /api/services/{service_id}/control-room/correlate` with `window_minutes: 60` on both editions), both running in browser DuckDB-WASM within a `16 MiB` / `64`-file cap, showing an amber `role="alert"` over-budget banner when `budget_exceeded: true`, and auto-refreshing immediately on catalog manifest commits (`subscribeCatalogCommit`) or on a 60s fallback timer.
 - Narrow viewports switch from tabs to a condensed `MobileOverview`.
 - Background tabs stop polling (`refetchIntervalInBackground: false`).
 
@@ -32,11 +32,11 @@ Source: [`frontend/app/control-room/`](../../frontend/app/control-room/) (`page.
 
 - **High-Scale (`backend/routers/control_room.py`):** scoped by `service_id` (`require_service_access`):
   - `GET /api/services/{service_id}/realtime-seed` & `GET /api/services/{service_id}/realtime-stream`: FastAPI's pooled `rt.fastly.com` poller (`backend/core/realtime`).
-  - `GET /api/services/{service_id}/control-room/error-stream`: ClickHouse `request_facts` SSE poll every 2s.
-  - `POST /api/services/{service_id}/control-room/correlate` (`CorrelateRequest`: `dimension`, `window_minutes` 1 to 60 default 5, `limit` 1 to 100 default 10): top values among 4xx/5xx requests.
+  - `GET /api/services/{service_id}/control-room/error-stream`: ClickHouse `request_facts` SSE poll every 2s over the last 15 minutes (`RECENT_HIGH_SCALE_ERRORS`).
+  - `POST /api/services/{service_id}/control-room/correlate` (`CorrelateRequest`: `dimension`, `window_minutes` 1 to 60 default 5, `limit` 1 to 100 default 10; `CorrelatorLeaderboard` sends `60`): top values among 4xx/5xx requests.
 - **Cloud Serverless (`compute/cloud/src/realtime.rs` & `frontend/lib/cloud-engine/control-room.ts`):**
   - `GET /api/realtime/seed` & `GET /api/realtime/tick` on Compute (`Class::Session`): proxy `https://rt.fastly.com/v1/channel/{service_id}/ts/...` over backend `rt_fastly` using the service's Fastly API token, with `1s`–`2s` Core Cache coalescing and `300s` `lastgood` preservation on `rt_down`.
-  - `GET /api/services/{service_id}/realtime-seed`, `GET /api/services/{service_id}/control-room/recent-errors`, and `POST /api/services/{service_id}/control-room/correlate` in `adapter.ts` / `control-room.ts`: bridge seed + execute serialized DuckDB-WASM scans over `[latest_log_at - window, latest_log_at + 1s]`.
+  - `GET /api/services/{service_id}/realtime-seed`, `GET /api/services/{service_id}/control-room/recent-errors` (fixed 15-minute window, no 1h→24h widening), and `POST /api/services/{service_id}/control-room/correlate` in `adapter.ts` / `control-room.ts`: bridge seed + execute serialized DuckDB-WASM scans over `[latest_log_at - window, latest_log_at + 1s]`, returning `budget_exceeded: true` when over the 16 MiB / 64-file cap.
 
 ## Widgets and data
 

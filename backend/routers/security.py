@@ -205,4 +205,6 @@ def get_security_threat_intel(
     parsed_filters = _parse_security_filters(filters)
     resolved_start, resolved_end = ctx.clamp(start_time, end_time)
     high_scale_service = require_high_scale(ctx)
-    return hs_threat_intel(high_scale_service, resolved_start, resolved_end, filters=parsed_filters)
+    if parsed_filters is not None:
+        return hs_threat_intel(high_scale_service, resolved_start, resolved_end, filters=parsed_filters)
+    return hs_threat_intel(high_scale_service, resolved_start, resolved_end)

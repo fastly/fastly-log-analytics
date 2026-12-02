@@ -727,8 +727,6 @@ describe("Cross-edition OpenAPI 3.1 contract parity (Cloud Edition)", () => {
       { method: "POST", openapiPath: "/api/dashboard/field-values", url: "/api/dashboard/field-values", body: { field: "country", ...rangeBody } },
       // Origin
       { method: "POST", openapiPath: "/api/origin/aggregates", url: "/api/origin/aggregates", body: rangeBody },
-      { method: "POST", openapiPath: "/api/origin/timeseries", url: "/api/origin/timeseries", body: rangeBody },
-      { method: "POST", openapiPath: "/api/origin/slow-urls", url: "/api/origin/slow-urls", body: rangeBody },
       // Performance, Assets, Value, Network
       { method: "POST", openapiPath: "/api/performance/aggregates", url: "/api/performance/aggregates", body: rangeBody },
       { method: "POST", openapiPath: "/api/assets/aggregates", url: "/api/assets/aggregates", body: rangeBody },
@@ -736,7 +734,6 @@ describe("Cross-edition OpenAPI 3.1 contract parity (Cloud Edition)", () => {
       { method: "POST", openapiPath: "/api/network-health", url: "/api/network-health", body: rangeBody },
       { method: "POST", openapiPath: "/api/network-quality", url: "/api/network-quality", body: rangeBody },
       { method: "POST", openapiPath: "/api/network/bundle", url: "/api/network/bundle", body: rangeBody },
-      { method: "GET", openapiPath: "/api/network/pop-health", url: `/api/network/pop-health?${rangeQs}` },
       // Security
       { method: "POST", openapiPath: "/api/security/aggregates", url: "/api/security/aggregates", body: rangeBody },
       { method: "POST", openapiPath: "/api/security/bundle", url: "/api/security/bundle", body: rangeBody },
@@ -781,7 +778,6 @@ describe("Cross-edition OpenAPI 3.1 contract parity (Cloud Edition)", () => {
       { method: "GET", openapiPath: "/api/usage/rum-breakdown", url: `/api/usage/rum-breakdown?${rangeQs}` },
       // Query, Admin, Share, Telemetry Beacons & Cloud Bridges
       { method: "GET", openapiPath: "/api/presets", url: "/api/presets" },
-      { method: "GET", openapiPath: "/api/query/schema/{service_id}", url: "/api/query/schema/svc-1" },
       { method: "POST", openapiPath: "/api/query", url: "/api/query", body: { sql: "SELECT status, COUNT(*) AS requests FROM logs GROUP BY status", ...rangeBody } },
       { method: "GET", openapiPath: "/api/admin/metadata-storage", url: "/api/admin/metadata-storage" },
       { method: "GET", openapiPath: "/api/admin/debug-settings", url: "/api/admin/debug-settings" },

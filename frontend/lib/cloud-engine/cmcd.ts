@@ -1,5 +1,4 @@
 import {
-  duckSqlString,
   getDuckDBEngine,
   type DuckDBAnalyticalEngine,
   type DuckDBReadContext,
@@ -893,7 +892,7 @@ export async function queryCmcdAggregatesChunked(
   };
 
   let totalRequests = 0; let rebufferEvents = 0;
-  let hasBs = 0; let hasOt = 0; let hasBl = 0; let hasBr = 0; let hasMtp = 0; let hasSt = 0; let hasSu = 0; let hasCid = 0;
+  let hasBs = 0; let hasOt = 0; let hasBl = 0; let hasBr = 0; let hasMtp = 0; let hasSu = 0;
   let brSum = 0; let brCnt = 0; let tbSum = 0; let tbCnt = 0; let blSum = 0; let blCnt = 0; let mtpSum = 0; let mtpCnt = 0;
   let vBrSum = 0; let vBrCnt = 0; let vBlSum = 0; let vBlCnt = 0;
   const allSid = new Hll();
@@ -965,8 +964,8 @@ export async function queryCmcdAggregatesChunked(
     rebufferEvents += Number(c0.rebuffer_events ?? 0);
     hasBs += Number(c0.has_bs ?? 0); hasOt += Number(c0.has_ot ?? 0);
     hasBl += Number(c0.has_bl ?? 0); hasBr += Number(c0.has_br ?? 0);
-    hasMtp += Number(c0.has_mtp ?? 0); hasSt += Number(c0.has_st ?? 0);
-    hasSu += Number(c0.has_su ?? 0); hasCid += Number(c0.has_cid ?? 0);
+    hasMtp += Number(c0.has_mtp ?? 0);
+    hasSu += Number(c0.has_su ?? 0);
     brSum += Number(c0.br_sum ?? 0); brCnt += Number(c0.br_cnt ?? 0);
     tbSum += Number(c0.tb_sum ?? 0); tbCnt += Number(c0.tb_cnt ?? 0);
     blSum += Number(c0.bl_sum ?? 0); blCnt += Number(c0.bl_cnt ?? 0);
@@ -1074,7 +1073,7 @@ export async function queryCmcdAggregatesChunked(
       sfMap.set(k, cur);
     }
 
-    const mergeAxisRows = (rows: Record<string, unknown>[], map: Map<any, AxisAcc>, keyFn: (r: Record<string, unknown>) => any, labelFn?: (r: Record<string, unknown>) => string | undefined) => {
+    const mergeAxisRows = <K extends string | number>(rows: Record<string, unknown>[], map: Map<K, AxisAcc>, keyFn: (r: Record<string, unknown>) => K | null | undefined, labelFn?: (r: Record<string, unknown>) => string | undefined) => {
       for (const r of rows) {
         const k = keyFn(r);
         if (k == null || k === "") continue;

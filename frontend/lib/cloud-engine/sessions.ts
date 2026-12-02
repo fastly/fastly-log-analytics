@@ -1040,7 +1040,7 @@ export async function handleSessionsListChunked(
 
   const byKey = new Map<string, PartialSess[]>();
   const wantUrls = body.sort_by === "unique_urls" || !ctx.loadRange;
-  let observedCols = new Set<string>(ctx.availableColumns ?? []);
+  const observedCols = new Set<string>(ctx.availableColumns ?? []);
 
   await streamChunks(async (read) => {
     const chunkCols = ctx.availableColumns ?? await read.getPresentColumns(undefined);
@@ -1397,11 +1397,12 @@ export async function handleSessionsDetail(
   const timestampSql = ctx.availableColumns?.has("ts_ms")
     ? 'EPOCH_MS(CAST("ts_ms" AS BIGINT))'
     : 'EPOCH_MS(EPOCH_MS("timestamp"))';
-  const selectCols = ctx.availableColumns
+  const hasFullColumnList = Boolean(
+    ctx.availableColumns && (ctx.availableColumns.has("ip") || ctx.availableColumns.has("url")),
+  );
+  const selectCols = hasFullColumnList
     ? SESSIONS_DETAIL_COLUMNS.filter((col) => ctx.availableColumns!.has(col))
-    : tableName === "requests"
-      ? [...SESSIONS_DETAIL_COLUMNS]
-      : null;
+    : null;
   const projectionSql = selectCols
     ? (selectCols.length > 0 ? selectCols.map((col) => `"${col}"`).join(", ") : '"timestamp"')
     : "*";

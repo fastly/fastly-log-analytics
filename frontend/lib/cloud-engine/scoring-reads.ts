@@ -1227,7 +1227,12 @@ export async function queryCloudScoringChunked(
       const pr: Array<{ threshold: number; precision: number; recall: number }> = [];
       for (let t = 100; t >= 0; t--) {
         let tp = 0; let fp = 0;
-        for (const item of scoredBinary) if (item.score >= t) (item.label === "bad" ? tp++ : fp++);
+        for (const item of scoredBinary) {
+          if (item.score >= t) {
+            if (item.label === "bad") tp++;
+            else fp++;
+          }
+        }
         const tpr = tp / totalPos; const fpr = fp / totalNeg;
         const precision = tp + fp > 0 ? tp / (tp + fp) : 1.0;
         roc.push({ threshold: t, fpr: roundTo(fpr, 4), tpr: roundTo(tpr, 4) });

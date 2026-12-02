@@ -117,8 +117,6 @@ def test_dashboard_half_open_window_excludes_exact_end_everywhere() -> None:
         ("ttfb_ms", ("quantile", "0.5", "ttfb")),
         ("req_size", ("quantile", "0.5", "req_bytes", "req_header_bytes")),
         ("throughput", ("resp_bytes", "HIT")),
-        ("bandwidth", ("resp_bytes",)),
-        ("error_rate", ("400", "599")),
     ],
 )
 def test_dashboard_facts_time_series_implements_all_chart_metrics(
