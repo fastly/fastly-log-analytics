@@ -65,10 +65,6 @@ export interface CmcdQueryParams {
   start_time?: string | number;
   end_time?: string | number;
   service_id?: string;
-  filter_sf?: string;
-  filter_ot?: string;
-  filter_st?: string;
-  filter_cid?: string;
   filters?: FiltersPayload;
   bucket_seconds?: number;
   top_n?: number;
@@ -238,18 +234,6 @@ function buildCmcdWhere(params: CmcdQueryParams): string {
       "(NULLIF(cmcd_sid, '') IS NOT NULL OR cmcd_br IS NOT NULL OR cmcd_bl IS NOT NULL OR NULLIF(cmcd_ot, '') IS NOT NULL)",
     ]),
   ];
-  if (params.filter_sf) {
-    clauses.push(`cmcd_sf = ${duckSqlString(String(params.filter_sf))}`);
-  }
-  if (params.filter_ot) {
-    clauses.push(`cmcd_ot = ${duckSqlString(String(params.filter_ot))}`);
-  }
-  if (params.filter_st) {
-    clauses.push(`cmcd_st = ${duckSqlString(String(params.filter_st))}`);
-  }
-  if (params.filter_cid) {
-    clauses.push(`cmcd_cid = ${duckSqlString(String(params.filter_cid))}`);
-  }
   clauses.push(analyticsFiltersToSql(params.filters, params.customColumnTypes));
   return clauses.join(" AND ");
 }
@@ -286,7 +270,6 @@ function isBreakdownOnlySections(sections: readonly string[] | null | undefined)
 export function cmcdScanColumns(
   filters: unknown,
   sections?: unknown,
-  cmcdFilters?: Pick<CmcdQueryParams, "filter_sf" | "filter_ot" | "filter_st" | "filter_cid">,
 ): string[] | null {
   const sectionList = Array.isArray(sections)
     ? sections.filter((s): s is string => typeof s === "string")
@@ -297,10 +280,6 @@ export function cmcdScanColumns(
     for (const s of sectionList!) {
       for (const col of CMCD_BREAKDOWN_SECTION_COLUMNS[s]) cols.add(col);
     }
-    if (cmcdFilters?.filter_sf) cols.add("cmcd_sf");
-    if (cmcdFilters?.filter_ot) cols.add("cmcd_ot");
-    if (cmcdFilters?.filter_st) cols.add("cmcd_st");
-    if (cmcdFilters?.filter_cid) cols.add("cmcd_cid");
     base = [...cols];
   } else {
     base = [...CMCD_SCAN_COLUMNS];

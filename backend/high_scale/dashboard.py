@@ -636,8 +636,6 @@ _STATIC_METRIC_SQL: dict[str, str] = {
     "5xx": "countIf(custom_fields['status'] >= '500' AND custom_fields['status'] <= '599')",
     "4xx": "countIf(custom_fields['status'] >= '400' AND custom_fields['status'] <= '499')",
     "hit_rate": "round(100.0 * countIf(custom_fields['cache'] IN ('HIT', 'HIT-CLUSTER', 'HIT-STALE')) / nullIf(count(), 0), 2)",
-    "error_rate": "round(100.0 * countIf(custom_fields['status'] >= '400' AND custom_fields['status'] <= '599') / nullIf(count(), 0), 2)",
-    "bandwidth": "sum(coalesce(toFloat64OrZero(custom_fields['resp_bytes']), 0.0))",
     "p50_latency": (
         "round(ifNull(quantileExactOrNullIf(0.5)("
         "toFloat64OrNull(custom_fields['elapsed']), toFloat64OrNull(custom_fields['elapsed']) IS NOT NULL"

@@ -231,7 +231,6 @@ fn analytics_site_routes_allowlist_covers_all_exported_pages() {
         "/sessions/stream",
         "/query",
         "/insights",
-        "/casebooks",
         "/usage",
         "/cache",
         "/how-it-works",

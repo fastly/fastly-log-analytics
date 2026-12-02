@@ -34,7 +34,7 @@ pub mod file_metadata;
 pub mod hist;
 pub mod hll;
 pub mod listing;
-pub mod microcube;
+
 pub mod ngwaf_bots;
 pub mod retention;
 pub mod rum;

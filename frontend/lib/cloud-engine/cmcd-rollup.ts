@@ -254,10 +254,6 @@ const CMCD_RESIDUAL_SECTIONS = ["bitrate_ladder", "stream_type_dist"] as const;
 /** Whether `cmcd_summary` may answer this /api/cmcd/aggregates read. */
 export function cmcdRollupEligible(params: CmcdQueryParams): boolean {
   if (
-    params.filter_sf ||
-    params.filter_ot ||
-    params.filter_st ||
-    params.filter_cid ||
     hasFilterValues(params.filters) ||
     params.sections?.some((s) => s === "bitrate_ladder" || s === "stream_type_dist")
   ) {

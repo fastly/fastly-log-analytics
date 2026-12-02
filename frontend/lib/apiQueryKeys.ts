@@ -15,9 +15,6 @@ export const queryKeys = {
 
   presets: (serviceId: string | null | undefined) => ["query", "presets", serviceId] as const,
 
-  casebooksAll: () => ["casebooks"] as const,
-  casebooks: (serviceId: string | null | undefined) => ["casebooks", serviceId] as const,
-
   logExtents: (serviceId: string | null | undefined) => ["log-extents", serviceId] as const,
   logExtentsAll: () => ["log-extents"] as const,
 

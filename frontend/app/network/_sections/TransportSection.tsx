@@ -10,9 +10,7 @@ import {
   Wifi,
   Activity,
 } from 'lucide-react'
-import { client, queryKeys, unwrapClient } from '@/lib/api'
-import type { components, FiltersPayload } from '@/types/api'
-import { useServiceQuery } from '@/hooks/useReportPageState'
+import type { components } from '@/types/api'
 import { formatCompactCount } from '@/lib/utils'
 import { AnalyticsCard } from '@/components/AnalyticsCard'
 import { StatCard } from '@/components/ui/confirm-dialog'
@@ -23,29 +21,12 @@ const PROTOCOL_COLORS = ['bg-emerald-500', 'bg-sky-500', 'bg-amber-500', 'bg-pur
 type TransportMetrics = components['schemas']['TransportMetrics']
 type TransportProtocolShare = components['schemas']['TransportProtocolShare']
 
-export function TransportSection({ activeServiceId, startTime, endTime, filterPayload, externalData, externalLoading }: {
-  activeServiceId?: string | null; startTime?: string | null; endTime?: string | null; filterPayload?: FiltersPayload
+export function TransportSection({ externalData, externalLoading }: {
+  activeServiceId?: string | null; startTime?: string | null; endTime?: string | null; filterPayload?: unknown
   externalData?: TransportMetrics | null; externalLoading?: boolean
 }) {
-  const useExternal = externalData !== undefined || externalLoading !== undefined
-  const transportQuery = useServiceQuery(
-    queryKeys.network.transport(activeServiceId, startTime, endTime, filterPayload),
-    async ({ signal }) => {
-      const data = await unwrapClient(client.POST('/api/network/bundle', {
-        signal,
-        body: {
-          start_time: startTime ?? undefined, end_time: endTime ?? undefined, filters: filterPayload ?? {},
-          sections: ['transport'], metric: 'health_score', bucket_seconds: 300, top_n: 30, map_asn: 'all', region_country: 'US',
-        },
-      }))
-      return (data as { transport?: TransportMetrics } | undefined)?.transport ?? null
-    },
-    { enabled: !useExternal && Boolean(activeServiceId && startTime && endTime) },
-    3,
-  )
-
-  const transport = useExternal ? externalData : transportQuery.data
-  const isLoading = useExternal ? Boolean(externalLoading) : (transportQuery.isLoading || (transportQuery.isFetching && !transport))
+  const transport = externalData ?? null
+  const isLoading = Boolean(externalLoading)
   const missingFields = transport?.missing_fields ?? []
 
   return (

@@ -355,7 +355,7 @@ sub vcl_recv {
     return(pass);
   }
   # Compute serves these static shells to everyone; the APIs enforce data access.
-  if (req.url.path ~ "^/(dashboard|control-room|origin|performance|security|network|fastly-value|assets-shield|rum|streaming|sessions|query|insights|casebooks)(\.(html|txt)|/|$)") {
+  if (req.url.path ~ "^/(dashboard|control-room|origin|performance|security|network|fastly-value|assets-shield|rum|streaming|sessions|query|insights)(\.(html|txt)|/|$)") {
     set req.url = req.url.path;
     return(lookup);
   }

@@ -7,10 +7,10 @@ const computeCloudSrc = join(frontendRoot, "../compute/cloud/src");
 const read = (rel: string) => readFileSync(join(frontendRoot, rel), "utf8");
 
 describe("analyst and admin page access", () => {
-  it("keeps Data Management visible to analysts while operational pages stay admin-only", () => {
+  it("keeps Data Management and Usage & Cost admin-only in nav config", () => {
     const chrome = read("components/AppLayoutChrome.tsx");
     expect(chrome).toMatch(
-      /name:\s*['"]Data Management['"],\s*href:\s*['"]\/logs['"][^\n]*analystVisible:\s*true/,
+      /name:\s*['"]Data Management['"],\s*href:\s*['"]\/logs['"][^\n]*analystVisible:\s*false/,
     );
     expect(chrome).toMatch(
       /name:\s*['"]Usage & Cost['"],\s*href:\s*['"]\/usage['"][^\n]*analystVisible:\s*false/,

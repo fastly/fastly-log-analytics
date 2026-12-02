@@ -319,11 +319,8 @@ describe('PopHealthHeatmap', () => {
     pop: 'LIS', requests: 500, errors: 0, error_rate: 0, bandwidth_bytes: 1024,
     cache_hit_rate: 40, p50_rtt_us: 12_000, p95_ttfb_ms: 150,
   }
-  const respond = (body: Record<string, unknown>) => server.use(
-    http.get(`${getApiBase()}/api/network/pop-health`, () => HttpResponse.json(body)),
-  )
 
-  const renderPopHeatmap = () => {
+  const renderPopHeatmap = (rollupMeta?: ReturnType<typeof rollup>) => {
     const queryClient = createTestQueryClient({ queries: { retry: false } })
     queryClient.setQueryData(queryKeys.bootstrap(), {
       runtime_mode: 'cloud',
@@ -332,14 +329,19 @@ describe('PopHealthHeatmap', () => {
       settings: {},
     })
     return renderWithQuery(
-      <PopHealthHeatmap serviceId="svc-1" startTime="2027-01-15T08:00:00Z" endTime="2027-01-15T10:00:00Z" />,
+      <PopHealthHeatmap
+        serviceId="svc-1"
+        startTime="2027-01-15T08:00:00Z"
+        endTime="2027-01-15T10:00:00Z"
+        externalData={[pop]}
+        rollup={rollupMeta}
+      />,
       { queryClient },
     )
   }
 
   it('marks a summary-served hit rate as a lower bound and its latency approximate', async () => {
-    respond({ data: [pop], rollup: { ...rollup([]), approximate: ['p50_rtt_us', 'p95_ttfb_ms'], lower_bound: ['cache_hit_rate'] } })
-    renderPopHeatmap()
+    renderPopHeatmap({ ...rollup([]), approximate: ['p50_rtt_us', 'p95_ttfb_ms'], lower_bound: ['cache_hit_rate'] })
     fireEvent.click(await screen.findByText('≥40.0% Hit'))
     expect(await screen.findByText('≈12.0 ms')).toBeInTheDocument()
     expect(screen.getByText('≈150.0 ms')).toBeInTheDocument()
@@ -347,7 +349,6 @@ describe('PopHealthHeatmap', () => {
   })
 
   it('shows raw-scan values unmarked', async () => {
-    respond({ data: [pop] })
     renderPopHeatmap()
     fireEvent.click(await screen.findByText('40.0% Hit'))
     expect(await screen.findByText('12.0 ms')).toBeInTheDocument()

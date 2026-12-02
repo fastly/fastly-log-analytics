@@ -1,5 +1,4 @@
 pub mod bot_sources;
-pub mod casebooks;
 pub mod dr;
 pub mod fixture;
 mod fos;

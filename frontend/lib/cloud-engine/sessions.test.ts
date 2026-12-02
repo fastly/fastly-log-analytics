@@ -9,7 +9,6 @@ import {
   SESSIONS_MAX_WINDOW_DAYS,
   buildScoringSourceSql,
   buildSessionsCteSql,
-  buildSessionsRollupStitchSql,
   clearCloudSessionKeys,
   clearSessionTokens,
   handleSessionsDetail,
@@ -129,9 +128,6 @@ describe("cloud-engine sessions & session scoring module", () => {
     });
     expect(cteSql).toContain("gap > 1800000");
     expect(cteSql).toContain("first_t - LAG(last_t) OVER (PARTITION BY");
-
-    const stitchSql = buildSessionsRollupStitchSql("sessions_rollup");
-    expect(stitchSql).toContain("INTERVAL 30 MINUTES");
   });
 
   it("rejects session windows exceeding 7 days with HTTP 400", async () => {

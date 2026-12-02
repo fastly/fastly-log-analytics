@@ -199,6 +199,20 @@ test('hides restricted items for analysts', async () => {
   renderWithQueryClient(<AppLayout><div>Content</div></AppLayout>)
   expect(screen.getAllByText('Dashboard').length).toBeGreaterThan(0)
   expect(screen.queryByText('Usage & Cost')).not.toBeInTheDocument()
+  expect(screen.queryByRole('link', { name: 'Data Management' })).not.toBeInTheDocument()
+})
+
+test('shows Usage & Cost to analysts in Cloud mode while keeping Data Management hidden', async () => {
+  const { useIsAnalyst } = await import('@/hooks/useBootstrap')
+  vi.mocked(useIsAnalyst).mockReturnValue(true)
+  setCloudModeRuntime(true)
+  try {
+    renderWithQueryClient(<AppLayout><div>Content</div></AppLayout>)
+    expect(screen.getByRole('link', { name: 'Usage & Cost' })).toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: 'Data Management' })).not.toBeInTheDocument()
+  } finally {
+    setCloudModeRuntime(false)
+  }
 })
 
 test('blocks /logs for analysts in both High-Scale and Cloud modes and disables heartbeat when heartbeat_required is false', async () => {

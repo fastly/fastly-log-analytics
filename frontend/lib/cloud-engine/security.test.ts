@@ -131,21 +131,25 @@ describe("security cloud-engine module (F20)", () => {
       `);
       const topBots = async (filters?: object) => {
         const response = await handleSecurityRequest(
-          new Request("https://example.test/api/security/top-bots", {
+          new Request("https://example.test/api/security/aggregates", {
             method: "POST",
-            body: JSON.stringify({ start_time: "2023-11-14T22:00:00Z", end_time: "2023-11-14T23:00:00Z", filters }),
+            body: JSON.stringify({
+              start_time: "2023-11-14T22:00:00Z",
+              end_time: "2023-11-14T23:00:00Z",
+              sections: ["top_bots"],
+              filters,
+            }),
           }),
         );
         return response!.json();
       };
-      expect(await topBots()).toEqual({
+      expect(await topBots()).toMatchObject({
         bots: [
           { id: "curl", name: "Curl", category: "tool", request_count: 4 },
           { id: "bing-crawler", name: "Bing Crawler", category: "microsoft", request_count: 3 },
           { id: "google-crawler", name: "Google Crawler", category: "google", request_count: 3 },
           { id: "bing-ads", name: "Bing Ads", category: "microsoft", request_count: 1 },
         ],
-        ngwaf_bots: [],
       });
       expect((await topBots({ country: { mode: "include", values: ["CA"] } })).bots).toEqual([
         { id: "curl", name: "Curl", category: "tool", request_count: 4 },
@@ -269,9 +273,16 @@ describe("security cloud-engine module (F20)", () => {
     const query = vi.fn().mockResolvedValue([]);
     setSecurityEngineClient({ getAvailableColumns: vi.fn().mockResolvedValue(new Set(["ts_ms", "timestamp"])), query });
     const response = await handleSecurityRequest(
-      new Request("https://example.test/api/security/top-bots?start_time=2023-11-14T22:00:00Z&end_time=2023-11-14T23:00:00Z"),
+      new Request("https://example.test/api/security/aggregates", {
+        method: "POST",
+        body: JSON.stringify({
+          start_time: "2023-11-14T22:00:00Z",
+          end_time: "2023-11-14T23:00:00Z",
+          sections: ["top_bots"],
+        }),
+      }),
     );
-    expect(await response!.json()).toEqual({ bots: [], ngwaf_bots: [] });
+    expect(await response!.json()).toMatchObject({ bots: [] });
     expect(query).not.toHaveBeenCalled();
   });
 

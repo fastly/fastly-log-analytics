@@ -49,7 +49,6 @@ const ID_AFTER: &[&str] = &[
     "dictionary_item",
     "config",
     "views",
-    "casebooks",
     "bot-sources",
     "labels",
     "workspaces",
@@ -60,10 +59,8 @@ const ID_AFTER: &[&str] = &[
 /// Literal path segments of our own routes and of the Fastly API calls we make. Anything else
 /// is attacker-chosen and collapses to `:unknown`, which bounds path cardinality.
 const KNOWN_SEGMENTS: &[&str] = &[
-    "microcube",
     "api",
     "views",
-    "casebooks",
     "bot-sources",
     "bots",
     "classifier",

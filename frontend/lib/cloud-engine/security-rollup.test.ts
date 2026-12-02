@@ -440,7 +440,7 @@ describe("securityFromRollup", () => {
       expect(securityRollupEligible(PATH, params) && await securityFromRollup(PATH, params, source()), JSON.stringify(params))
         .toBeFalsy();
     }
-    for (const path of ["/api/security/proxies", "/api/security/top-bots", "/api/security/proxies/export"]) {
+    for (const path of ["/api/security/proxies/export"]) {
       expect(securityRollupEligible(path, body())).toBe(false);
     }
     expect(securityRollupEligible("/api/security/threat-intel", { start_time: START, end_time: END })).toBe(true);

@@ -569,13 +569,7 @@ def test_bug_hs_py_02_cmcd_session_aliases_sessions_detail_rum_live_and_schema_p
         assert "203.0.113.45" not in r_rum.text
         assert "203.0.113.xxx" in r_rum.text
 
-        # 4. Query schema & /api/schema strip all 18 SHARED_PII_KEYS + origin_ip + cmcd_sid
-        r_qschema = client.get("/api/query/schema/svc-a", headers=headers)
-        assert r_qschema.status_code == 200, r_qschema.text
-        q_cols = {c.get("name") or c.get("column") for c in r_qschema.json()["schema"]}
-        assert q_cols.isdisjoint((*share_db.SHARED_PII_KEYS, "origin_ip", "cmcd_sid"))
-        assert {"url", "status"} <= q_cols
-
+        # 4. /api/schema strips all 18 SHARED_PII_KEYS + origin_ip + cmcd_sid
         r_bschema = client.get("/api/schema?service=svc-a", headers=headers)
         assert r_bschema.status_code == 200, r_bschema.text
         b_cols = {c.get("name") or c.get("column") for c in r_bschema.json()["schema"]}
@@ -654,11 +648,7 @@ def test_bug_hs_py_03_included_router_path_service_ids_active_cookie_and_no_admi
     with TestClient(app, client=("198.51.100.25", 50000), base_url="https://share.example.com") as client:
         client.cookies.set(ANALYST_SESSION_COOKIE, sess.session_id)
 
-        # 1. Path service_id inside _IncludedRouter (/api/query/schema/svc-b and /api/high-scale/services/svc-b/...)
-        r_qs = client.get("/api/query/schema/svc-b", headers=headers)
-        assert r_qs.status_code == 200, r_qs.text
-        assert r_qs.json()["source"] == "svc-b"
-
+        # 1. Path service_id inside _IncludedRouter (/api/high-scale/services/svc-b/...)
         r_hs = client.post(
             "/api/high-scale/services/svc-b/request-facts",
             json={"start_time": "2026-06-01T00:00:00Z", "end_time": "2026-06-01T01:00:00Z"},

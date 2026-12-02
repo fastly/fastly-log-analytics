@@ -770,10 +770,10 @@ _READ_PATHS = (
     "/api/health /api/bootstrap /api/share/auth-config /api/share/heartbeat /api/share/tos "
     "/api/share/oauth/authorize /api/share/oauth/callback /js/rum.js /js/faro-sdk.js "
     "/api/log-fields/catalog /api/presets /api/schema /api/services /api/insight-availability "
-    "/api/views/{service_id} /api/casebooks /api/casebooks/{casebook_id} /api/log-extents /api/log-extents/stream "
+    "/api/views/{service_id} /api/log-extents /api/log-extents/stream "
     "/api/services/{service_id}/realtime-stream /api/services/{service_id}/control-room/error-stream "
-    "/api/security/proxies/export /api/assets/aggregates /api/network/bundle /api/network/pop-health "
-    "/api/security/bundle /api/security/threat-intel /api/query/schema/{service_id} "
+    "/api/security/proxies/export /api/assets/aggregates /api/network/bundle "
+    "/api/security/bundle /api/security/threat-intel "
     "/api/services/{service_id}/realtime-seed"
 ).split() + [
     *(f"/api/services/{{service_id}}/scoring/{s}" for s in _SCORING_READS),

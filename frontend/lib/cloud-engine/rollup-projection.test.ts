@@ -14,9 +14,9 @@ import type { InsightsRequest } from "./insights";
 import {
   INSIGHTS_SUMMARY_SPEC, insightsBaselineFromRollup, insightsBaselineRollup, rollupInsightsBaseline,
 } from "./insights-rollup";
-import { NETWORK_FILTERED_SUMMARY_SPEC, NETWORK_SUMMARY_SPEC, networkFromRollup } from "./network-rollup";
+import { NETWORK_SUMMARY_SPEC, networkFromRollup } from "./network-rollup";
 import {
-  ORIGIN_FILTERED_SUMMARY_SPEC, ORIGIN_SUMMARY_SPEC, originFromRollup, type OriginRollupBody,
+  ORIGIN_SUMMARY_SPEC, originFromRollup, type OriginRollupBody,
 } from "./origin-rollup";
 import { PERFORMANCE_SUMMARY_SPEC, performanceFromRollup, type PerformanceRollupBody } from "./performance-rollup";
 import type { RollupAnswerSource } from "./rollup-answer";
@@ -135,14 +135,6 @@ const PAGES: Record<string, Page> = {
       network("/api/network-health", { sections: ["shielding_analysis"] }),
     ],
   },
-  networkFiltered: {
-    spec: NETWORK_FILTERED_SUMMARY_SPEC,
-    fixtures: ["network", "dashboard"],
-    inert: { cwnd_count: ["filtered_rollups"] },
-    answers: [
-      network("/api/network/bundle", { sections: ["summary"], filters: { status: { mode: "include", values: ["200"] } } }),
-    ],
-  },
   origin: {
     spec: ORIGIN_SUMMARY_SPEC,
     fixtures: ["origin", "dashboard"],
@@ -150,13 +142,6 @@ const PAGES: Record<string, Page> = {
       origin({}),
       origin({ timeseries_metric: "ttfb", timeseries_percentile: "p50", split_by_leg: true, bucket_minutes: 5 }),
       origin({ slow_urls_min_requests: 1, slow_urls_limit: 100, sections: ["slow_urls", "summary"] }),
-    ],
-  },
-  originFiltered: {
-    spec: ORIGIN_FILTERED_SUMMARY_SPEC,
-    fixtures: ["origin", "dashboard"],
-    answers: [
-      origin({ sections: ["summary"], filters: { status: { mode: "include", values: ["200"] } } }),
     ],
   },
   performance: {

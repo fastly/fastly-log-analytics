@@ -84,7 +84,6 @@ from backend.routers import (  # noqa: E402
     admin,
     alerts,
     bootstrap,
-    casebooks,
     control_room,
     dashboard,
     insights,
@@ -134,7 +133,6 @@ app.include_router(high_scale.router)
 app.include_router(insights.router)
 app.include_router(session_scoring.sessions_router)
 app.include_router(alerts.views_router)
-app.include_router(casebooks.router)
 app.include_router(alerts.alerts_router)
 app.include_router(control_room.router)
 app.include_router(mcp.router)

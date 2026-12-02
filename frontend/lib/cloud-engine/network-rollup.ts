@@ -28,7 +28,7 @@ import {
 import { defineSummarySpec, type SummarySpec } from "./dashboard/summary-projection";
 import { NETWORK_RESIDUAL } from "./network-residual";
 import { shieldingFromRollup } from "./origin-rollup";
-import { hasFilterValues, singleLowCardFilter, type FilteredRollupFilter } from "./rollup-sections";
+import { hasFilterValues } from "./rollup-sections";
 import { formatAsnDisplayLabel, formatCityCountryLabel, loadAsnNames } from "./asn-names";
 import { resolveCountryName } from "@/lib/format";
 
@@ -719,72 +719,10 @@ function hasAnyNetworkFilter(params: NetworkQueryParams): boolean {
   );
 }
 
-function networkSingleFilter(params: NetworkQueryParams): FilteredRollupFilter | null {
-  if (params.filter_asn !== undefined && params.filter_asn !== "") return null;
-  const fromMs = parseEpochMs(params.start_time);
-  const toMs = parseEpochMs(params.end_time);
-  if (fromMs === null || toMs === null || fromMs >= toMs) return null;
-  if (fromMs % 3_600_000 !== 0 || toMs % 3_600_000 !== 0) return null;
-  const hasFilters = hasFilterValues(params.filters);
-  if (params.filter_country && !params.filter_pop && !hasFilters) {
-    return { field: "country", value: params.filter_country };
-  }
-  if (params.filter_pop && !params.filter_country && !hasFilters) {
-    return { field: "pop", value: params.filter_pop };
-  }
-  if (!params.filter_country && !params.filter_pop) {
-    return singleLowCardFilter(params.filters, undefined, params);
-  }
-  return null;
-}
-
-function filteredNetworkHealthSummary(
-  result: RollupResult,
-  filter: FilteredRollupFilter,
-  activeLogFieldIds?: readonly string[],
-) {
-  const group = rollupGroup(result.rollup, "filtered_rollups", filter.field);
-  if (!group) return null;
-  const isTruncated = result.rollup.truncated.has(`filtered_rollups/${filter.field}`);
-  const found = group.get(filter.value);
-  if (!found && isTruncated) return null;
-  const agg = found ?? emptyAgg();
-  const rollupMeta = meta(result, HEALTH_APPROXIMATE, isTruncated ? ["summary"] : []);
-  const missing = missingTcpFields(agg, activeLogFieldIds);
-  const total = stats(agg);
-  if (total.reqs === 0) return { ...emptyNetworkHealth(missing), rollup: rollupMeta };
-  const medRttUs = total.medRttUs ?? 0;
-  const avgPloss = total.avgPloss ?? 0;
-  const healthScore = total.medRttUs == null ? null : computeNetworkHealthScore(
-    medRttUs, Math.max(1, total.p10RttUs ?? medRttUs), avgPloss, total.errorPct,
-  );
-  return {
-    ...emptyNetworkHealth(missing),
-    has_data: true,
-    summary: {
-      total_requests: total.reqs,
-      total_reqs: total.reqs,
-      global_health_score: healthScore ?? 0,
-      worst_asn: null,
-      worst_country: null,
-      avg_rtt_ms: roundTo((total.avgRttUs ?? 0) / 1000, 2),
-      median_rtt_ms: roundTo(medRttUs / 1000, 2),
-      p95_rtt_ms: roundTo((total.p95RttUs ?? 0) / 1000, 2),
-      avg_ploss_pct: roundTo(avgPloss <= 1 ? avgPloss * 100 : avgPloss, 2),
-      health_score: healthScore,
-    },
-    rollup: rollupMeta,
-  };
-}
-
 /** Whether summaries may answer this read at all, before any range or listing is resolved. */
 export function networkRollupEligible(path: string, params: NetworkQueryParams): boolean {
   if (params.network_residual || params.quality_parts?.length) return false;
-  if (hasAnyNetworkFilter(params)) {
-    if (path !== "/api/network/bundle" && path !== "/api/network-health") return false;
-    if (!params.sections?.length || !params.sections.every((s) => s === "summary")) return false;
-    return networkSingleFilter(params) !== null;
-  }
+  if (hasAnyNetworkFilter(params)) return false;
   if (path === "/api/network/bundle") return canServeBundleFromRollup(params.sections);
   if (path === "/api/network-health") return canServeHealthFromRollup(params.sections, params.map_asn);
   return path === "/api/network/pop-health" || path === "/api/network-quality";
@@ -838,19 +776,9 @@ export const NETWORK_SUMMARY_SPEC = defineSummarySpec({
   wholeBelowBytes: 64 * 1024,
 });
 
-/** Summary spec for single-filter /network summary reads (`filtered_rollups` only). */
-export const NETWORK_FILTERED_SUMMARY_SPEC = defineSummarySpec({
-  groups: ["filtered_rollups", "dim_totals"],
-  columns: [
-    "requests", "status_5xx", "rtt_sum", "rtt_count", "ploss_sum", "ploss_count",
-    "cwnd_count", "rttvar_count", "rtt_hist",
-  ],
-});
-
 /**
  * Answers a Cloud /network read from v3 summaries, or returns null when the raw
- * scan must: unsupported filters (only hour-aligned single low-card filters on
- * `summary` can use `filtered_rollups`), a section that needs rows (shielding,
+ * scan must: unsupported filters, a section that needs rows (shielding,
  * or the map for one ASN), a bucket finer than the summaries, summaries older
  * than the map rows, or a range the summaries don't cover (see `queryRollup`).
  * /network-quality over summaries older than its `quality` rows returns a
@@ -861,35 +789,25 @@ export async function networkFromRollup(
   params: NetworkQueryParams,
   source: Parameters<typeof queryRollup>[0],
   signal?: AbortSignal,
-  /** Null reads whole files; undefined picks the unfiltered or filtered spec. */
+  /** Null reads whole files; undefined picks the unfiltered summary spec. */
   spec?: SummarySpec | null,
 ) {
   if (!networkRollupEligible(path, params)) return null;
   const fromMs = parseEpochMs(params.start_time);
   const toMs = parseEpochMs(params.end_time);
   if (fromMs === null || toMs === null || fromMs >= toMs) return null;
-  const filtered = hasAnyNetworkFilter(params);
-  const effectiveSpec = spec === undefined
-    ? (filtered ? NETWORK_FILTERED_SUMMARY_SPEC : NETWORK_SUMMARY_SPEC)
-    : spec;
+  const effectiveSpec = spec === undefined ? NETWORK_SUMMARY_SPEC : spec;
   const [result] = await Promise.all([
     queryRollup(source, {
       fromMs,
       toMs,
       signal,
       spec: effectiveSpec ?? undefined,
-      residual: filtered ? undefined : NETWORK_RESIDUAL,
+      residual: NETWORK_RESIDUAL,
     }),
     loadAsnNames(),
   ]);
   if (!result) return null;
-  if (filtered) {
-    const filter = networkSingleFilter(params);
-    if (!filter) return null;
-    const core = filteredNetworkHealthSummary(result, filter, params.active_log_field_ids);
-    if (!core) return null;
-    return path === "/api/network/bundle" ? networkBundle(core, null, null, null) : core;
-  }
   if (path === "/api/network/bundle") {
     const sections = params.sections!;
     const wantsHealth = sections.some((section) => HEALTH_SECTIONS.has(section));

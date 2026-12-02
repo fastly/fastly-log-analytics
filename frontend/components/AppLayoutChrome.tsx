@@ -6,7 +6,7 @@ import { usePathname, useRouter, useSearchParams } from 'next/navigation'
 import { Dialog as DialogPrimitive } from '@base-ui/react/dialog'
 import {
   LayoutDashboard, Network, Users, Settings, Database, Search, Activity, Sparkles,
-  Timer, Shield, Bell, Server, Loader2, Radio, Play, TrendingUp, X, Eye, Moon, Sun, Monitor, BookOpen, HardDrive, ClipboardList,
+  Timer, Shield, Bell, Server, Loader2, Radio, Play, TrendingUp, X, Eye, Moon, Sun, Monitor, BookOpen, HardDrive,
 } from 'lucide-react'
 import { useTheme } from 'next-themes'
 import { QueryClientContext, useQuery, useQueryClient } from '@tanstack/react-query'
@@ -20,7 +20,6 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { useFilterStore, useTimezoneStore, useServiceStore } from '@/stores/filterStore'
 import { useMounted, useUrlServiceToStore, useServiceUrlWriteback } from '@/hooks/useBootstrap'
-import { IS_CLOUD_MODE } from '@/lib/cloud-engine/mode'
 import type { BootstrapResponse, ShareBanner } from '@/types/api'
 import { productRoleFromBootstrap, productRoleIsAnalyst } from '@/types/product-role'
 
@@ -171,7 +170,7 @@ export function useShareStatusBanner({ enabled }: { enabled: boolean }) {
 
 export interface ServiceNavItem {
   name: string; href: string; icon: React.ComponentType<{ className?: string }>
-  analystVisible: boolean; shareAnalystVisible?: boolean; requiresCmcd?: boolean; requiresRum?: boolean
+  analystVisible: boolean; requiresCmcd?: boolean; requiresRum?: boolean
 }
 
 export const SERVICE_NAVIGATION: ServiceNavItem[] = [
@@ -186,11 +185,10 @@ export const SERVICE_NAVIGATION: ServiceNavItem[] = [
   { name: 'Streaming', href: '/streaming', icon: Play, analystVisible: true, requiresCmcd: true },
   { name: 'RUM', href: '/rum', icon: Eye, analystVisible: true, requiresRum: true },
   { name: 'Sessions', href: '/sessions', icon: Users, analystVisible: true },
-  { name: 'Usage & Cost', href: '/usage', icon: Activity, analystVisible: false, shareAnalystVisible: IS_CLOUD_MODE },
+  { name: 'Usage & Cost', href: '/usage', icon: Activity, analystVisible: false },
   { name: 'Query', href: '/query', icon: Search, analystVisible: true },
-  { name: 'Casebooks', href: '/casebooks', icon: ClipboardList, analystVisible: true, shareAnalystVisible: true },
   { name: 'Alerts', href: '/alerts', icon: Bell, analystVisible: false },
-  { name: 'Data Management', href: '/logs', icon: Database, analystVisible: true, shareAnalystVisible: false },
+  { name: 'Data Management', href: '/logs', icon: Database, analystVisible: false },
 ]
 
 export function getSystemNavigation(cloudMode: boolean) {
@@ -227,7 +225,7 @@ const ROUTE_FRIENDLY_NAMES: Record<string, string> = {
   '/assets-shield': 'Assets & Shield', '/security': 'Security', '/network': 'Network',
   '/streaming': 'Streaming', '/origin': 'Origin', '/performance': 'Performance', '/rum': 'RUM',
   '/sessions': 'Sessions', '/sessions/detail': 'Session Details', '/sessions/stream': 'Stream Details',
-  '/insights': 'Insights', '/query': 'Query', '/casebooks': 'Casebooks', '/alerts': 'Alerts',
+  '/insights': 'Insights', '/query': 'Query', '/alerts': 'Alerts',
   '/logs': 'Data Management', '/usage': 'Usage and Cost', '/cache': 'Browser Cache', '/admin': 'Admin',
   '/share-login': 'Sign in', '/how-it-works': 'How it works',
 }

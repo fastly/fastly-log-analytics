@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import json
 import logging
 from collections.abc import Mapping
-from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -13,7 +11,6 @@ from fastapi import APIRouter, Depends, HTTPException
 from backend.core.fos_client import _safe_table_name, get_source_for_service
 from backend.core.request_context import (
     RequestContext,
-    ServiceId,
     build_request_context,
     get_service_id,
     require_service_access,
@@ -22,7 +19,6 @@ from backend.models.analytics import (
     PresetQuery,
     QueryRequest,
     QueryResponse,
-    QuerySchemaResponse,
 )
 from backend.models.analytics.dashboard import PipeQueryRequest
 from backend.models.common import DEFAULT_ERROR_RESPONSES
@@ -196,56 +192,6 @@ def query_pipe_endpoint(
             status_code=400,
             detail=make_error("query_failed", _redact_paths(str(e))),
         )
-
-
-_REQUEST_LOG_SCHEMA = json.loads(
-    (Path(__file__).resolve().parents[2] / "catalog_data" / "request_log_schema.json").read_text()
-)
-_FALLBACK_SCHEMA_COLUMNS: list[dict[str, object]] = [
-    {"column": column["name"], **column}
-    for column in (_REQUEST_LOG_SCHEMA["shared"] + _REQUEST_LOG_SCHEMA["extensions"]["high_scale"])
-]
-
-
-@router.get("/query/schema/{service_id}", response_model=QuerySchemaResponse)
-def query_schema_endpoint(
-    service_id: ServiceId,
-    ctx: RequestContext = Depends(build_request_context),
-):
-    """Reflect schema columns and types for the active service."""
-    del service_id
-    from backend import config as svcconfig
-
-    source_name = ctx.source["name"]
-    status = svcconfig.get_status(source_name) or {}
-    runtime_schema = status.get("schema")
-    schema = (
-        list(runtime_schema) if isinstance(runtime_schema, list) and runtime_schema else list(_FALLBACK_SCHEMA_COLUMNS)
-    )
-
-    if mask_ips_for(ctx.analyst_session):
-        from backend.core.share_db import is_saved_view_pii_key
-
-        schema = [
-            col
-            for col in schema
-            if not is_saved_view_pii_key(str(col.get("name") or col.get("column") or ""))
-            and str(col.get("name") or col.get("column") or "").strip().lower() != "origin_ip"
-        ]
-
-    result = {
-        "source": source_name,
-        "schema": schema,
-        "debug_queries": [],
-        "debug_calls": [],
-    }
-    if ctx.high_scale is not None:
-        result["auxiliary_tables"] = {
-            "archive_logs": [dict(c) for c in schema],
-            "slo_burn_5m": [dict(c) for c in _SLO_MV_SCHEMA_COLUMNS],
-            "slo_burn_hourly": [dict(c) for c in _SLO_MV_SCHEMA_COLUMNS],
-        }
-    return result
 
 
 @router.get("/presets", response_model=list[PresetQuery], response_model_exclude_unset=True)

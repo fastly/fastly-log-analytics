@@ -434,8 +434,8 @@ test.describe('Streaming (CMCD) Page Contract (/streaming)', () => {
   })
 })
 
-const CLEAN_ROUTES = ['/origin', '/performance', '/security', '/query', '/casebooks', '/insights', '/sessions', '/network', '/control-room', '/fastly-value', '/streaming', '/admin', '/admin/queries', '/admin/session-scoring', '/admin/share', '/admin/usage-log', '/alerts', '/logs', '/usage']
-const HYDRATION_ROUTES = ['/admin', '/admin/share', '/admin/session-scoring', '/admin/usage-log', '/admin/queries', '/dashboard', '/sessions', '/security', '/network', '/origin', '/performance', '/rum', '/usage', '/alerts', '/logs', '/query', '/casebooks', '/insights', '/control-room']
+const CLEAN_ROUTES = ['/origin', '/performance', '/security', '/query', '/insights', '/sessions', '/network', '/control-room', '/fastly-value', '/streaming', '/admin', '/admin/queries', '/admin/session-scoring', '/admin/share', '/admin/usage-log', '/alerts', '/logs', '/usage']
+const HYDRATION_ROUTES = ['/admin', '/admin/share', '/admin/session-scoring', '/admin/usage-log', '/admin/queries', '/dashboard', '/sessions', '/security', '/network', '/origin', '/performance', '/rum', '/usage', '/alerts', '/logs', '/query', '/insights', '/control-room']
 const SERVICE_ID = 'svc-playwright-e2e'
 const HYDRATION_PATTERNS = [/hydrat/i, /did not match/i, /cannot be a descendant/i, /text content does not match/i, /minified react error #(418|423|425)/i]
 const isHydrationError = (text: string) => HYDRATION_PATTERNS.some((re) => re.test(text))
@@ -716,25 +716,5 @@ test.describe('High-Scale Request Facts API Contract', () => {
     expect(serviceId).toBeTruthy()
     const now = new Date(), oneHourAgo = new Date(now.getTime() - 3600 * 1000)
     await assertPostTelemetry(page, `/api/high-scale/services/${encodeURIComponent(serviceId!)}/request-facts`, { start_time: oneHourAgo.toISOString(), end_time: now.toISOString(), limit: 10 }, { 'X-Page-Load-ID': `e2e-hs-facts-${Date.now()}` })
-  })
-})
-
-test.describe('Casebooks Page Contract (/casebooks)', () => {
-  test('1. Admin CRUD lifecycle and detail navigation', async ({ page }) => {
-    const serviceId = (await getFirstServiceId(page)) ?? 'default'
-    await gotoHeading(page, `/casebooks?service=${encodeURIComponent(serviceId)}`, 'Casebooks')
-    await expect(page.getByTestId('new-casebook-btn')).toBeVisible({ timeout: 15_000 })
-    const uniqueTitle = `E2E Casebook ${Date.now()}`
-    await page.getByTestId('new-casebook-btn').click()
-    await page.getByLabel('Title').fill(uniqueTitle)
-    await page.getByLabel('Summary').fill('Automated E2E verification')
-    await page.getByTestId('casebook-form-submit').click()
-    const cardLink = page.getByRole('link', { name: uniqueTitle })
-    await expect(cardLink).toBeVisible({ timeout: 15_000 })
-    await cardLink.click()
-    await expect(page.getByTestId('casebook-detail-panel')).toBeVisible({ timeout: 15_000 })
-    await page.getByTestId('casebook-delete-btn').click()
-    await page.getByRole('alertdialog').getByRole('button', { name: 'Delete Casebook' }).click()
-    await expect(page.getByRole('link', { name: uniqueTitle })).toHaveCount(0, { timeout: 15_000 })
   })
 })

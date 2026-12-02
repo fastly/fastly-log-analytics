@@ -1227,16 +1227,6 @@ export function resolveInsightWindow(body: InsightsRequest, now = new Date()) {
   return { windowHours, baselineHours, end, windowStart, start };
 }
 
-export function canUseInsightsRollupFastpath(
-  filters: Record<string, unknown> | undefined,
-  hourlyRollupCoverage: number,
-): boolean {
-  const hasActiveFilters =
-    filters != null && Object.keys(filters).length > 0;
-  if (hasActiveFilters) return false;
-  return hourlyRollupCoverage >= INSIGHTS_ROLLUP_MIN_COVERAGE;
-}
-
 export async function handleInsights(
   body: InsightsRequest = {},
   ctx: CloudInsightsContext = {},

@@ -72,9 +72,6 @@ export function CommandPalette() {
               <CommandItem onSelect={() => runCommand(() => router.push('/performance'))}>
                 Performance
               </CommandItem>
-              <CommandItem onSelect={() => runCommand(() => router.push('/casebooks'))}>
-                Casebooks
-              </CommandItem>
               <CommandItem onSelect={() => runCommand(() => router.push('/admin'))}>
                 Admin
               </CommandItem>

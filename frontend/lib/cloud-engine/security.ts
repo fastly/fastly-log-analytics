@@ -1462,23 +1462,6 @@ export async function handleSecurityRequest(
     return Response.json(data, { status: 200 });
   }
 
-  if (pathname === "/api/security/top-bots") {
-    const secReq = await parseSecurityRequest(req, parsedUrl);
-    secReq.sections = ["top_bots"];
-    const data = await executeSecurityAggregates(secReq, context);
-    return Response.json(
-      { bots: data.bots ?? [], ngwaf_bots: data.ngwaf_bots ?? [] },
-      { status: 200 },
-    );
-  }
-
-  if (pathname === "/api/security/proxies") {
-    const secReq = await parseSecurityRequest(req, parsedUrl);
-    secReq.sections = ["proxies"];
-    const data = await executeSecurityAggregates(secReq, context);
-    return Response.json(data, { status: 200 });
-  }
-
   if (pathname === "/api/security/threat-intel") {
     const secReq = await parseSecurityRequest(req, parsedUrl);
     const data = await executeSecurityThreatIntel(secReq, context);

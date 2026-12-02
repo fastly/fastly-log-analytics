@@ -352,35 +352,7 @@ def test_network_health_selectors_and_error_sentinel(client):
     assert "leaderboard" in combo and "shielding_analysis" in combo
 
 
-def test_get_pop_health_returns_data(client, monkeypatch):
-    def _exec(sql: str, params: dict | None = None, settings: dict | None = None):
-        if "custom_fields['pop'] AS pop" in str(sql):
-            return [
-                {
-                    "pop": "IAD",
-                    "requests": 5,
-                    "errors": 0,
-                    "p50_rtt_us": 12000.0,
-                    "p95_ttfb_ms": 50.0,
-                    "cache_hits": 5,
-                    "bandwidth_bytes": 1000,
-                }
-            ]
-        return []
-
-    svc = SimpleNamespace(service_id=MOCK_SERVICE_ID, client=SimpleNamespace(execute=_exec), watermark=lambda: None)
-    monkeypatch.setattr(
-        "backend.high_scale.ingest_controller.get_high_scale_service_registry",
-        lambda: SimpleNamespace(resolve=lambda _sid: svc),
-    )
-    st, et = _naive_iso_window(3)
-    response = client.get(f"/api/network/pop-health?start_time={st}&end_time={et}", headers=_SVC_HEADERS)
-    assert response.status_code == 200
-    row = response.json()["data"][0]
-    assert (row["pop"], row["requests"], row["errors"], row["cache_hit_rate"]) == ("IAD", 5, 0, 100.0)
-
-
-def test_network_bundle_post_get_selective_and_debug(client, monkeypatch):
+def test_network_bundle_post_selective_and_debug(client, monkeypatch):
     monkeypatch.setenv("DEBUG_RESPONSES_FORCE_INCLUDE", "0")
 
     def _exec(sql: str, params: dict | None = None, settings: dict | None = None):
@@ -461,9 +433,6 @@ def test_network_bundle_post_get_selective_and_debug(client, monkeypatch):
     )
     assert t_vals == (10, 20.0, 1.0, 0.5, 80.0) and len(t["protocol_distribution"]) > 0
 
-    get_resp = client.get(f"/api/network/bundle?start_time={st}&end_time={et}", headers=_SVC_HEADERS)
-    assert get_resp.status_code == 200 and "health" in get_resp.json() and "transport" in get_resp.json()
-
     debug_headers = {**_SVC_HEADERS, "x-debug-responses": "1"}
     sel_resp = client.post(
         "/api/network/bundle",
@@ -525,25 +494,31 @@ def test_network_bundle_names_transport_fields_the_settings_leave_off(client, mo
 @pytest.mark.parametrize(
     ("endpoint", "payload"),
     [
-        ("/api/origin/timeseries", {"filters": {}, "metric": "totally_made_up"}),
-        ("/api/origin/timeseries", {"filters": {}, "percentile": "p42"}),
+        ("/api/origin/aggregates", {"filters": {}, "timeseries_metric": "totally_made_up"}),
+        ("/api/origin/aggregates", {"filters": {}, "timeseries_percentile": "p42"}),
     ],
 )
 def test_origin_enum_validation_returns_422(client, endpoint, payload):
     assert client.post(endpoint, headers=_SVC_HEADERS, json=payload).status_code == 422
 
 
-_TS_KW = {"bucket_minutes": 15, "split_by_leg": True, "metric": "ttlb", "percentile": "p99"}
+_TS_KW = {"bucket_minutes": 15, "split_by_leg": True, "timeseries_metric": "ttlb", "timeseries_percentile": "p99"}
 _ORIGIN_FORWARD_CASES = [
-    ("timeseries", "hs_origin_section", {"has_data": False, "series": []}, _TS_KW, _TS_KW),
+    ("aggregates", "high_scale_aggregates", {"has_data": False}, _TS_KW, _TS_KW),
     (
-        "slow-urls",
-        "hs_origin_section",
-        {"has_data": False, "rows": []},
-        {"limit": 5, "min_requests": 25},
-        {"limit": 5, "min_requests": 25},
+        "aggregates",
+        "high_scale_aggregates",
+        {"has_data": False},
+        {"slow_urls_limit": 5, "slow_urls_min_requests": 25},
+        {"slow_urls_limit": 5, "slow_urls_min_requests": 25},
     ),
-    ("slow-urls", "hs_origin_section", {"has_data": False, "rows": []}, {"limit": 100_000}, {"limit": 100}),
+    (
+        "aggregates",
+        "high_scale_aggregates",
+        {"has_data": False},
+        {"slow_urls_limit": 100_000},
+        {"slow_urls_limit": 100},
+    ),
 ]
 
 
@@ -1103,8 +1078,7 @@ def test_control_room_error_events_accept_clickhouse_timestamps(timestamp: str |
 
 # ── Page & Endpoint Smoke Tests ──
 _SMOKE_ENDPOINTS = [
-    ("POST", "/api/origin/timeseries", {"filters": {}}, ("has_data",)),
-    ("POST", "/api/origin/slow-urls", {"filters": {}}, ("has_data",)),
+    ("POST", "/api/origin/aggregates", {"filters": {}}, ("has_data",)),
     ("POST", "/api/network-quality", {"filters": {}}, ("available",)),
     ("POST", "/api/dashboard/aggregates", {"filters": {}}, ("data",)),
     ("POST", "/api/performance/aggregates", {"filters": {}, "sort_by": "p99"}, ("top_urls", "top_asns")),

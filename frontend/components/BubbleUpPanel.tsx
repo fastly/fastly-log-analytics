@@ -4,7 +4,6 @@ import { useFilterStore } from "@/stores/filterStore";
 import { buildFiltersPayload } from "@/types/api";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Button } from "@/components/ui/button";
-import { PinToCasebookButton } from "@/components/Casebooks/PinToCasebookButton";
 
 interface BubbleUpValueItem {
   value: string | number;
@@ -100,38 +99,12 @@ export function BubbleUpPanel({
     return <div className="p-4 text-sm text-muted-foreground">No differential data found.</div>;
   }
 
-  const topDim = data.dimensions[0];
-  const dimSummary = data.dimensions
-    .slice(0, 3)
-    .map((d) => {
-      const topVal = d.values[0];
-      return topVal
-        ? `${d.dimension}: ${topVal.value} (${topVal.lift.toFixed(1)}x lift)`
-        : `${d.dimension} (score ${d.divergence.toFixed(2)})`;
-    })
-    .join("; ");
-
   return (
     <div className="bubbleup-panel space-y-6" data-testid="bubbleup-panel">
       <div className="flex items-center justify-between gap-2">
         <span className="text-xs font-medium text-muted-foreground">
           {data.dimensions.length} differential dimension{data.dimensions.length === 1 ? "" : "s"}
         </span>
-        <PinToCasebookButton
-          size="xs"
-          variant="outline"
-          evidence={{
-            id: `bubbleup-${startTime}-${endTime}`,
-            kind: "bubbleup",
-            title: topDim
-              ? `BubbleUp: ${topDim.dimension} (score ${topDim.divergence.toFixed(2)})`
-              : "BubbleUp Differential",
-            subtitle: `${data.dimensions.length} dimensions compared`,
-            summary: dimSummary,
-            href: "/dashboard",
-          }}
-          defaultCoverage={`${new Date(startTime).toISOString()} to ${new Date(endTime).toISOString()} vs baseline`}
-        />
       </div>
       {data.dimensions.map((dim) => (
         <div key={dim.dimension} className="rounded-md border p-4">

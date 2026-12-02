@@ -367,7 +367,6 @@ describe("Cloud route column projections", () => {
     await guard([
       cmcd({ service_id: "svc" }),
       cmcd({ service_id: "svc", filters: { host: { mode: "include", values: ["a.example"] } }, bucket_seconds: 600, top_n: 3 }),
-      cmcd({ service_id: "svc", filter_sf: "cmcd_sf-1", filter_ot: "cmcd_ot-2", filter_st: "cmcd_st-3", filter_cid: "cmcd_cid-4" }),
     ]);
     expect(cmcdScanColumns({ host: { mode: "include", values: ["a.example"] } })).toContain("host");
     expect(cmcdScanColumns("host")).toBeNull();

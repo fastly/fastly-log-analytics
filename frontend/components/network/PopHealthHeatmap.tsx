@@ -1,14 +1,13 @@
 'use client'
 
 import React from 'react'
-import { useServiceQuery } from '@/hooks/useDashboardCards'
-import { client, extractApiError, queryKeys, unwrapClient } from "@/lib/api";
+import { extractApiError } from "@/lib/api";
 import { formatBytes, formatCompactCount, formatCount, cn } from "@/lib/utils";
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/card'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import { Activity, ShieldAlert, Globe, Wifi, Zap, Percent, HardDrive, AlertTriangle } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
-import type { components, FiltersPayload } from '@/types/api'
+import type { components } from '@/types/api'
 import {
   Dialog,
   DialogContent,
@@ -16,7 +15,7 @@ import {
   DialogTitle,
   DialogDescription,
 } from '@/components/ui/dialog'
-import { approxMark, boundMark, readRollupMeta } from '@/components/network/rollupLabels'
+import { approxMark, boundMark } from '@/components/network/rollupLabels'
 import { CardHelpButton } from '@/components/ui/confirm-dialog'
 import { PopHealthHeatmapHelp } from '@/app/network/_sections/NetworkHelp'
 
@@ -48,65 +47,29 @@ function classifyPopHealth(pop: PopHealthItem): 'critical' | 'degraded' | 'healt
 }
 
 interface PopHealthHeatmapProps {
-  serviceId: string
-  startTime: string | null
-  endTime: string | null
-  filterPayload?: FiltersPayload
+  serviceId?: string
+  startTime?: string | null
+  endTime?: string | null
+  filterPayload?: unknown
   externalData?: PopHealthItem[] | null
   externalLoading?: boolean
   externalError?: Error | null
+  rollup?: Parameters<typeof boundMark>[0]
 }
 
 export function PopHealthHeatmap({
-  serviceId,
-  startTime,
-  endTime,
-  filterPayload,
   externalData,
   externalLoading,
   externalError,
+  rollup,
 }: PopHealthHeatmapProps) {
   const [selectedPop, setSelectedPop] = React.useState<PopHealthItem | null>(null)
-  const useExternal = externalData !== undefined || externalLoading !== undefined
-  const serializedFilters = React.useMemo(
-    () => (filterPayload && Object.keys(filterPayload).length > 0 ? JSON.stringify(filterPayload) : undefined),
-    [filterPayload],
-  )
-
-  // Query PoP Health data using the service-query hook
-  const popHealthQuery = useServiceQuery(
-    queryKeys.network.popHealth(serviceId, startTime, endTime, serializedFilters),
-    async ({ signal }) => {
-      const data = await unwrapClient(
-        client.GET('/api/network/pop-health', {
-          signal,
-          params: {
-            query: {
-              start_time: startTime ?? undefined,
-              end_time: endTime ?? undefined,
-              filters: serializedFilters,
-            },
-          },
-        }),
-        'Failed to load PoP health data',
-      )
-      return { items: data?.data ?? [], rollup: readRollupMeta(data) }
-    },
-    { enabled: !useExternal },
-  )
-
-  const items = React.useMemo(
-    () => (useExternal ? (externalData ?? []) : (popHealthQuery.data?.items ?? [])),
-    [useExternal, externalData, popHealthQuery.data],
-  )
-  const rollup = useExternal ? undefined : popHealthQuery.data?.rollup
+  const items = React.useMemo(() => externalData ?? [], [externalData])
   const hitMark = boundMark(rollup, 'cache_hit_rate')
   const rttMark = approxMark(rollup, 'p50_rtt_us')
   const ttfbMark = approxMark(rollup, 'p95_ttfb_ms')
-  const isLoading = useExternal
-    ? Boolean(externalLoading)
-    : popHealthQuery.isLoading || (popHealthQuery.isFetching && !popHealthQuery.data)
-  const error = useExternal ? (externalError ?? null) : popHealthQuery.error
+  const isLoading = Boolean(externalLoading)
+  const error = externalError ?? null
 
   // Metrics aggregates
   const totalRequests = React.useMemo(() => items.reduce((acc, curr) => acc + curr.requests, 0), [items])

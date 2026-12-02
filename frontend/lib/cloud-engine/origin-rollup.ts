@@ -22,7 +22,7 @@ import {
   type OriginTimeseriesPoint,
   type OriginTimeseriesSection,
 } from "./origin";
-import { hasFilterValues, originRollupSections, singleLowCardFilter, type FilteredRollupFilter } from "./rollup-sections";
+import { hasFilterValues, originRollupSections } from "./rollup-sections";
 import { defineSummarySpec, type SummarySpec } from "./dashboard/summary-projection";
 import { ORIGIN_RESIDUAL } from "./origin-residual";
 
@@ -262,13 +262,7 @@ function ottlbSeries(result: RollupResult, bucketMinutes: number, percentile: st
 
 /** Whether summaries may answer this /origin read at all, before any range or listing is resolved. */
 export function originRollupEligible(path: string, body: OriginRollupBody): boolean {
-  if (hasFilterValues(body.filters, body.custom_filters)) {
-    if (path !== "/api/origin/aggregates") return false;
-    if (!Array.isArray(body.sections) || body.sections.length === 0 || !body.sections.every((s) => s === "summary")) {
-      return false;
-    }
-    return singleLowCardFilter(body.filters, body.custom_filters, body) !== null;
-  }
+  if (hasFilterValues(body.filters, body.custom_filters)) return false;
   if (path !== "/api/origin/aggregates") return false;
   const servable = new Set<string>(originRollupSections({
     metric: body.timeseries_metric ?? "ttfb",
@@ -453,52 +447,6 @@ export function shieldingFromRollup(
   };
 }
 
-function filteredOriginSummary(
-  result: RollupResult,
-  filter: FilteredRollupFilter,
-): (OriginAggregatesResponse & { rollup: NetworkRollupMeta }) | null {
-  const group = rollupGroup(result.rollup, "filtered_rollups", filter.field);
-  if (!group) return null;
-  const isTruncated = result.rollup.truncated.has(`filtered_rollups/${filter.field}`);
-  const found = group.get(filter.value);
-  if (!found && isTruncated) return null;
-  const agg = found ?? emptyAgg();
-  const out = emptyOriginAggregates();
-  const { ottfb, ottlb } = agg.hists;
-  out.summary = {
-    ...(ottfb?.count()
-      ? shapeOriginSummaryRow({
-        total_misses: agg.missRequests,
-        total_passes: agg.passRequests,
-        ottfb_p50_ms: ms(ottfb, 0.5),
-        ottfb_p75_ms: ms(ottfb, 0.75),
-        ottfb_p95_ms: ms(ottfb, 0.95),
-        ottfb_p99_ms: ms(ottfb, 0.99),
-        ottlb_p50_ms: ms(ottlb, 0.5),
-        ottlb_p95_ms: ms(ottlb, 0.95),
-        cdn_overhead_p50_ms: null,
-        origin_error_rate: agg.ostTotal ? agg.ost5xx / agg.ostTotal : null,
-        obytes_p50: null,
-      })
-      : emptyOriginSummary()),
-    _approx: true,
-    _approx_note: isTruncated ? APPROX_LOWER_BOUND_NOTE : APPROX_EXACT_NOTE,
-  };
-  out.has_data = out.summary.has_data;
-  return {
-    ...out,
-    rollup: {
-      data_from: new Date(result.dataFromMs).toISOString(),
-      data_through: new Date(result.dataThroughMs).toISOString(),
-      approximate: [
-        "summary.ottfb_p50_ms", "summary.ottfb_p75_ms", "summary.ottfb_p95_ms", "summary.ottfb_p99_ms",
-        "summary.ottlb_p50_ms", "summary.ottlb_p95_ms",
-      ],
-      lower_bound: isTruncated ? ["summary"] : [],
-    },
-  };
-}
-
 const ORIGIN_COLUMNS = [
   "count", "requests", "ost_5xx_count", "ost_total_count", "lat_us_count", "miss_requests", "pass_requests",
   "ttfb_hist", "ottfb_hist", "ottlb_hist", "overhead_hist", "obytes_hist",
@@ -552,20 +500,6 @@ export const ORIGIN_MINUTE_SUMMARY_SPEC = defineSummarySpec({
   },
 });
 
-/** Summary spec for single-filter /origin summary reads (`filtered_rollups` only). */
-export const ORIGIN_FILTERED_SUMMARY_SPEC = defineSummarySpec({
-  groups: ["filtered_rollups", "dim_totals"],
-  columns: ["miss_requests", "pass_requests", "ost_5xx_count", "ost_total_count", "ottfb_hist", "ottlb_hist"],
-  only: {
-    miss_requests: ["filtered_rollups"],
-    pass_requests: ["filtered_rollups"],
-    ost_5xx_count: ["filtered_rollups"],
-    ost_total_count: ["filtered_rollups"],
-    ottfb_hist: ["filtered_rollups"],
-    ottlb_hist: ["filtered_rollups"],
-  },
-});
-
 /**
  * Answers a Cloud /origin aggregates or shielding-analysis read from
  * v3 summaries, or returns null when the raw scan must: unsupported filters, a
@@ -577,32 +511,25 @@ export async function originFromRollup(
   body: OriginRollupBody & { limit?: number },
   source: Parameters<typeof queryRollup>[0],
   signal?: AbortSignal,
-  /** Null reads whole files; undefined picks the unfiltered, minute, or filtered spec. */
+  /** Null reads whole files; undefined picks the unfiltered or minute spec. */
   spec?: SummarySpec | null,
 ) {
   if (!originRollupEligible(path, body)) return null;
   const fromMs = parseEpochMs(body.start_time);
   const toMs = parseEpochMs(body.end_time);
   if (fromMs === null || toMs === null || fromMs >= toMs) return null;
-  const filtered = hasFilterValues(body.filters, body.custom_filters);
   const effectiveSpec = spec === undefined
-    ? (filtered
-      ? ORIGIN_FILTERED_SUMMARY_SPEC
-      : body.sections?.includes("timeseries") && minuteSeries(body)
-        ? ORIGIN_MINUTE_SUMMARY_SPEC
-        : ORIGIN_SUMMARY_SPEC)
+    ? (body.sections?.includes("timeseries") && minuteSeries(body)
+      ? ORIGIN_MINUTE_SUMMARY_SPEC
+      : ORIGIN_SUMMARY_SPEC)
     : spec;
   const result = await queryRollup(source, {
     fromMs,
     toMs,
     signal,
     spec: effectiveSpec ?? undefined,
-    residual: filtered ? undefined : ORIGIN_RESIDUAL,
+    residual: ORIGIN_RESIDUAL,
   });
   if (!result) return null;
-  if (hasFilterValues(body.filters, body.custom_filters)) {
-    const filter = singleLowCardFilter(body.filters, body.custom_filters, body);
-    return filter ? filteredOriginSummary(result, filter) : null;
-  }
   return originAggregatesFromRollup(result, body);
 }

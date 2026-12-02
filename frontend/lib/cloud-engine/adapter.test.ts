@@ -1692,7 +1692,6 @@ describe("adapter.ts domain route dispatching", () => {
       ["POST", "/api/security/aggregates", { filters: host }],
       ["POST", "/api/security/bundle", {}],
       ["POST", "/api/security/threat-intel", {}],
-      ["GET", "/api/security/top-bots", null],
       ["POST", "/api/network/bundle", { sections: ["transport"], filters: host }],
       ["GET", "/api/network/pop-health", null],
       ["POST", "/api/value/summary", { filters: host }],

@@ -285,26 +285,6 @@ _SCHEMA = [
         revision INTEGER NOT NULL DEFAULT 1,
         updated_at TEXT NOT NULL DEFAULT (datetime('now'))
     )""",
-    """CREATE TABLE IF NOT EXISTS incident_casebooks (
-        id TEXT PRIMARY KEY,
-        service_id TEXT NOT NULL,
-        title TEXT NOT NULL,
-        summary TEXT NOT NULL,
-        status TEXT NOT NULL CHECK (status IN ('open', 'mitigated', 'resolved')),
-        pinned_charts TEXT NOT NULL,
-        bubbleup_diffs TEXT NOT NULL,
-        patterns TEXT NOT NULL,
-        sample_req_ids TEXT NOT NULL,
-        hypotheses TEXT NOT NULL,
-        unknowns TEXT NOT NULL,
-        confidence TEXT NOT NULL CHECK (confidence IN ('high', 'medium', 'low')),
-        coverage TEXT NOT NULL,
-        limitation TEXT NOT NULL,
-        created_by TEXT NOT NULL,
-        created_at REAL NOT NULL,
-        updated_at REAL NOT NULL
-    )""",
-    "CREATE INDEX IF NOT EXISTS idx_incident_casebooks_service_id ON incident_casebooks(service_id)",
 ]
 
 # No ``_init_schema`` here anymore: nothing calls ``get_con`` against a raw
@@ -625,6 +605,8 @@ def pg_schema_statements() -> list[str]:
     statements.append(_JOB_RUNS_PRUNE_INDEX_DDL)
     statements.append(_ALERTS_SLO_COLUMNS_DDL)
     statements.append(_USAGE_LOG_AUTOVACUUM_DDL)
+    statements.append("DROP TABLE IF EXISTS metric_snapshots")
+    statements.append("DROP TABLE IF EXISTS incident_casebooks")
     return statements
 
 

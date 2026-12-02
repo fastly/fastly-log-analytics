@@ -175,7 +175,6 @@ export function AppLayout({
 
   const isAnalyst = useIsAnalyst()
   useEnforceMaskedFilters()
-  const isShareAnalyst = bootstrapSettings?.is_remote_analyst === true
   const analystEmail = (bootstrapSettings?.analyst_email as string | undefined) || undefined
   const analystName = (bootstrapSettings?.analyst_name as string | undefined) || undefined
 
@@ -199,11 +198,10 @@ export function AppLayout({
     if (cloudMode && CLOUD_PRUNED_NAV_HREFS.has(item.href)) return false
     if (item.requiresCmcd && !hasCmcd) return false
     if (item.requiresRum && !hasRum) return false
-    if (isShareAnalyst) {
+    if (isAnalyst) {
       if (item.href === '/usage') return cloudMode
-      return item.shareAnalystVisible ?? item.analystVisible ?? false
+      return item.analystVisible
     }
-    if (isAnalyst) return item.analystVisible
     return true
   })
   const systemNavigation = getSystemNavigation(cloudMode)
@@ -216,8 +214,13 @@ export function AppLayout({
   const needsLogin = bootstrapSettings?.needs_login === true
   const isPublicPage = pathname.startsWith('/how-it-works')
   const analystBlocked =
-    (isAnalyst && matchesPrefix(pathname, cloudMode ? ['/admin', '/alerts', '/high-scale'] : ['/admin', '/usage', '/alerts', '/high-scale'])) ||
-    ((isAnalyst || isShareAnalyst) && pathname.startsWith('/logs'))
+    isAnalyst &&
+    matchesPrefix(
+      pathname,
+      cloudMode
+        ? ['/admin', '/alerts', '/high-scale', '/logs']
+        : ['/admin', '/usage', '/alerts', '/high-scale', '/logs'],
+    )
   const needsSignIn = needsLogin && !isPublicPage && !pathname.startsWith('/share-login')
   const needsWizard = !needsLogin && !isAnalyst && !hasServices && !isPublicPage && !pathname.startsWith('/admin') && !pathname.startsWith('/cache') && !pathname.startsWith('/share-login')
 
@@ -304,7 +307,7 @@ export function AppLayout({
 
   const isQueryRawMode = pathname.startsWith('/query') && isRawQueryMode
   const routeHidesFilterBar =
-    matchesPrefix(pathname, ['/admin', '/cache', '/casebooks', '/insights', '/alerts', '/control-room', '/how-it-works', '/sessions/detail', '/sessions/stream']) ||
+    matchesPrefix(pathname, ['/admin', '/cache', '/insights', '/alerts', '/control-room', '/how-it-works', '/sessions/detail', '/sessions/stream']) ||
     isQueryRawMode
   const hideFilterBar = routeHidesFilterBar || !hasServices
   const reserveFilterBar = !routeHidesFilterBar && !hasServices && isLoading

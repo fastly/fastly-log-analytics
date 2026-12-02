@@ -649,22 +649,6 @@ def test_query_high_scale_validates_ast_and_masks_ips(client, monkeypatch):
         assert body["row_count"] == 1 and body["_debug_queries"][0]["engine"] == "ClickHouse"
 
 
-def test_query_schema_endpoint_returns_columns_and_falls_back(client):
-    with patch(
-        "backend.config.get_status",
-        return_value={"schema": [{"column": "timestamp", "type": "TIMESTAMPTZ"}, {"column": "url", "type": "VARCHAR"}]},
-    ):
-        resp = client.get(f"/api/query/schema/{MOCK_SERVICE_ID}")
-    assert resp.status_code == 200
-    body = resp.json()
-    assert body["source"] == "test_service" and len(body["schema"]) == 2 and body["schema"][0]["column"] == "timestamp"
-
-    with patch("backend.config.get_status", return_value={}):
-        resp_fb = client.get(f"/api/query/schema/{MOCK_SERVICE_ID}")
-    assert resp_fb.status_code == 200
-    assert {"timestamp", "url", "status"}.issubset({c["column"] for c in resp_fb.json()["schema"]})
-
-
 @pytest.mark.security_regression
 def test_query_high_scale_is_closed_to_analysts_until_clickhouse_enforces_the_boundary(client, test_service_source):
     calls: list[str] = []

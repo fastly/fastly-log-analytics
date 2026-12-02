@@ -671,47 +671,6 @@ export function buildSessionsCteSql(options: {
 }
 
 /**
- * Stitch per-hour `sessions.parquet` rollup bundles across hour boundaries using
- * a 30-minute inactivity threshold (`(first_ts - prev_last_ts) > INTERVAL 30 MINUTES`).
- */
-export function buildSessionsRollupStitchSql(
-  rollupTable = "sessions_rollup",
-): string {
-  const tbl = requireSafeIdent(rollupTable, "rollupTable");
-  return `
-    WITH ordered AS (
-      SELECT f.*,
-        LAG(f.last_ts) OVER (PARTITION BY f.ip, f.ja4 ORDER BY f.first_ts) AS prev_last_ts
-      FROM ${tbl} f
-    ),
-    marked AS (
-      SELECT *,
-        CASE WHEN prev_last_ts IS NULL OR (first_ts - prev_last_ts) > INTERVAL 30 MINUTES THEN 1 ELSE 0 END AS is_new
-      FROM ordered
-    ),
-    grouped AS (
-      SELECT *,
-        SUM(is_new) OVER (PARTITION BY ip, ja4 ORDER BY first_ts ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS stitched_sid
-      FROM marked
-    )
-    SELECT
-      ip,
-      ja4,
-      MIN(first_ts) AS session_start,
-      MAX(last_ts) AS session_end,
-      SUM(req_count) AS req_count,
-      SUM(reqs_4xx) AS reqs_4xx,
-      SUM(reqs_5xx) AS reqs_5xx,
-      SUM(total_bytes) AS total_bytes,
-      MIN(country) AS country,
-      MIN(asn) AS asn,
-      MIN(ua) AS ua
-    FROM grouped
-    GROUP BY ip, ja4, stitched_sid
-  `;
-}
-
-/**
  * Pass 2: each page session's smallest UA and distinct URL count (unless that ranked it), read from
  * only the files its span overlaps, one merged span at a time.
  */

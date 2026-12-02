@@ -185,10 +185,17 @@ class FastlyAPI:
         received = 0
         error_type: str | None = None
         url = API_BASE + path
+        retry_validate_5xx = method.upper() == "GET" and path.split("?")[0].endswith("/validate")
 
         def _do_request() -> httpx.Response:
             with _http_client(timeout=timeout, transport=self._transport) as client:
-                return client.request(method, url, content=data, headers=headers)
+                resp = client.request(method, url, content=data, headers=headers)
+            if retry_validate_5xx and 500 <= resp.status_code < 600:
+                raise APIError(
+                    f"Fastly {method} {path.split('?')[0]} returned {resp.status_code}",
+                    status=resp.status_code,
+                )
+            return resp
 
         retry_attempts = self._attempts if attempts is None else max(1, attempts)
         retry_count = 0
@@ -211,10 +218,17 @@ class FastlyAPI:
                 )
             )
 
+        def _should_retry(exc: BaseException) -> bool:
+            if isinstance(exc, (httpx.TransportError, TimeoutError)):
+                return True
+            return (
+                retry_validate_5xx and isinstance(exc, APIError) and exc.status is not None and 500 <= exc.status < 600
+            )
+
         try:
             response = retry_call(
                 _do_request,
-                retry_on=lambda exc: isinstance(exc, (httpx.TransportError, TimeoutError)),
+                retry_on=_should_retry,
                 attempts=retry_attempts,
                 base_delay=retry_base_delay,
                 sleep=time.sleep,
@@ -228,6 +242,8 @@ class FastlyAPI:
             return json.loads(body) if body else None
         except APIError as exc:
             error_type = type(exc).__name__
+            if status is None and exc.status is not None:
+                status = exc.status
             raise
         except (httpx.HTTPError, TimeoutError, OSError, json.JSONDecodeError) as exc:
             error_type = type(exc).__name__

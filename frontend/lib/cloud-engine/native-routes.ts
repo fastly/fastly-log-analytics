@@ -1,6 +1,5 @@
 export const NATIVE_ROUTES: ReadonlyArray<readonly [string, string]> = [
   ["GET", "/api/bootstrap"],
-  ["POST", "/api/microcube"],
   ["GET", "/api/services"],
   ["GET", "/api/realtime/seed"],
   ["GET", "/api/realtime/tick"],
@@ -81,11 +80,6 @@ export const NATIVE_ROUTES: ReadonlyArray<readonly [string, string]> = [
   ["GET", "/api/views/{service_id}"],
   ["POST", "/api/views/"],
   ["DELETE", "/api/views/{view_id}"],
-  ["GET", "/api/casebooks"],
-  ["POST", "/api/casebooks"],
-  ["GET", "/api/casebooks/{casebook_id}"],
-  ["PATCH", "/api/casebooks/{casebook_id}"],
-  ["DELETE", "/api/casebooks/{casebook_id}"],
   ["POST", "/api/mcp"],
   ["GET", "/api/services/{service_id}/scoring/status"],
   ["GET", "/api/services/{service_id}/scoring/config"],

@@ -1,9 +1,4 @@
 import { z } from "zod";
-import {
-  aggregateMicrocubeToNetworkQuality,
-  isEligibleMicrocubeFilter,
-  queryEdgeMicrocube,
-} from "./microcube";
 import { scopedFetchJson } from "./range-loader";
 import {
   answerRollupInWorker,
@@ -76,7 +71,7 @@ import {
   type CloudQueryScanPlan,
   type QueryRequest,
 } from "./query";
-import { handleRumRequest, UnsupportedRumFilterError, type RumQueryParams } from "./rum";
+import { UnsupportedRumFilterError, type RumQueryParams } from "./rum";
 import { rumRollupEligible } from "./rum-rollup";
 import {
   cloudRumAnalytics,
@@ -504,8 +499,6 @@ const ROLLUP_CHART_METRICS = new Map([
   ["5xx", "COUNT(*) FILTER (WHERE status >= 500 AND status < 600)"],
   ["4xx", "COUNT(*) FILTER (WHERE status >= 400 AND status < 500)"],
   ["hit_rate", "ROUND(100.0 * COUNT(*) FILTER (WHERE cache ILIKE 'HIT%') / NULLIF(COUNT(*), 0), 2)"],
-  ["bandwidth", "SUM(COALESCE(resp_bytes, 0))"],
-  ["error_rate", "100.0 * COUNT(*) FILTER (WHERE status >= 400 AND status < 600) / NULLIF(COUNT(*), 0)"],
 ]);
 const RAW_CHART_METRICS = new Map([
   ["p50_latency", "QUANTILE_CONT(elapsed, 0.5) / 1000.0"],
@@ -944,13 +937,13 @@ function isReadOnlyCloudPost(path: string): boolean {
 
 function isLocalScan(path: string, method: string): boolean {
   if (!["GET", "POST"].includes(method)) return false;
-  if (method === "GET" && /^\/api\/(?:services\/[^/]+\/)?rum\/(?:request-log|waterfall)$/.test(path)) return true;
+  if (method === "GET" && /^\/api\/services\/[^/]+\/rum\/(?:request-log|waterfall)$/.test(path)) return true;
   if (method === "POST" && path === "/api/dashboard/bubbleup") return true;
   const scoring = path.match(/^\/api\/services\/[^/]+\/scoring\/(.+)$/);
   if (scoring) return method === "GET" && (CLOUD_SCORING_SCAN_ROUTES.has(scoring[1]) || /^sessions\/[^/]+\/events$/.test(scoring[1]));
   if (path === "/api/insight-availability") return method === "GET";
-  return /^\/api\/(?:origin\/(?:aggregates|timeseries|slow-urls)|performance(?:\/aggregates)?|security\/(?:aggregates|bundle|top-bots|proxies(?:\/export)?|threat-intel)|network(?:\/(?:bundle|pop-health)|-health|-quality)|value\/summary|assets\/aggregates|cmcd\/aggregates|sessions(?:\/detail)?|query(?:\/pipe)?|insights(?:\/(?:cache-collapse-detail|patterns))?|usage\/rum-breakdown|rum\/(?:analytics|live-events|beacon-health))$/.test(path) ||
-    /^\/api\/services\/[^/]+\/rum\/(?:analytics|live-events|beacon-health|waterfall)$/.test(path);
+  return /^\/api\/(?:origin\/(?:aggregates|timeseries|slow-urls)|performance(?:\/aggregates)?|security\/(?:aggregates|bundle|proxies\/export|threat-intel)|network(?:\/(?:bundle|pop-health)|-health|-quality)|value\/summary|assets\/aggregates|cmcd\/aggregates|sessions(?:\/detail)?|query(?:\/pipe)?|insights(?:\/(?:cache-collapse-detail|patterns))?|usage\/rum-breakdown)$/.test(path) ||
+    /^\/api\/services\/[^/]+\/rum\/(?:analytics|live-events|waterfall)$/.test(path);
 }
 
 /**
@@ -1570,10 +1563,10 @@ const rawWindows = new WeakMap<Request, { data_from: string; data_through: strin
  * exports must cover exactly what they were asked for.
  */
 const RAW_WINDOW_ROUTES = new RegExp(
-  "^/api/(?:dashboard/bubbleup|origin/.+|performance(?:/aggregates)?|security/(?:aggregates|bundle|top-bots|proxies|threat-intel)" +
+  "^/api/(?:dashboard/bubbleup|origin/.+|performance(?:/aggregates)?|security/(?:aggregates|bundle|threat-intel)" +
   "|network(?:/(?:bundle|pop-health)|-health|-quality)|value/summary|assets/aggregates|cmcd/aggregates|sessions" +
-  "|insights/patterns|usage/rum-breakdown|rum/(?:analytics|live-events|beacon-health))$" +
-  "|^/api/services/[^/]+/(?:rum/(?:analytics|live-events|beacon-health)|scoring/(?!sessions/).+)$",
+  "|insights/patterns|usage/rum-breakdown)$" +
+  "|^/api/services/[^/]+/(?:rum/(?:analytics|live-events)|scoring/(?!sessions/).+)$",
 );
 
 /** Adds the window a narrowed scan's answer covers to its JSON response. */
@@ -1779,10 +1772,6 @@ function extractRowGroupFilters(params: Record<string, unknown>): RowGroupFilter
     ["filter_country", "country"],
     ["filter_pop", "pop"],
     ["filter_asn", "asn"],
-    ["filter_sf", "cmcd_sf"],
-    ["filter_ot", "cmcd_ot"],
-    ["filter_st", "cmcd_st"],
-    ["filter_cid", "cmcd_cid"],
   ];
   for (const [paramKey, col] of scalarMap) {
     const val = params[paramKey];
@@ -1983,25 +1972,18 @@ async function prepareCloudScan(
     : url.pathname === "/api/assets/aggregates" ? assetsScanColumns(params.filters, params.sections)
     : /^\/api\/performance(?:\/aggregates)?$/.test(url.pathname) ? performanceScanColumns(params.filters)
     : url.pathname === "/api/sessions" ? sessionsListColumns(params.filters, params.sort_by)
-    : /^\/api\/security\/(?:aggregates|bundle|top-bots|proxies(?:\/export)?)$/.test(url.pathname)
+    : /^\/api\/security\/(?:aggregates|bundle|proxies\/export)$/.test(url.pathname)
       ? securityScanColumns(
           params.filters,
-          url.pathname === "/api/security/top-bots"
-            ? ["top_bots"]
-            : url.pathname.startsWith("/api/security/proxies")
-              ? ["proxies"]
-              : Array.isArray(params.sections)
-                ? params.sections.filter((s): s is string => typeof s === "string")
-                : undefined,
+          url.pathname === "/api/security/proxies/export"
+            ? ["proxies"]
+            : Array.isArray(params.sections)
+              ? params.sections.filter((s): s is string => typeof s === "string")
+              : undefined,
         )
     : url.pathname === "/api/security/threat-intel" ? threatIntelScanColumns(params.filters)
     : url.pathname === "/api/cmcd/aggregates"
-      ? cmcdScanColumns(params.filters, params.sections, {
-          filter_sf: typeof params.filter_sf === "string" ? params.filter_sf : undefined,
-          filter_ot: typeof params.filter_ot === "string" ? params.filter_ot : undefined,
-          filter_st: typeof params.filter_st === "string" ? params.filter_st : undefined,
-          filter_cid: typeof params.filter_cid === "string" ? params.filter_cid : undefined,
-        })
+      ? cmcdScanColumns(params.filters, params.sections)
     : rumRequestLog ? [
         "timestamp", "ts_ms", "service_id", "rid", "method", "url", "host", "status", "cache",
         "pop", "country", "city", "region", "asn", "elapsed", "ttfb", "resp_bytes", "ip", "ua", "proto", "tls",
@@ -3939,8 +3921,7 @@ async function dispatchCloudRequest(
         : request;
     const wantsNgwafOverlay =
       pathname === "/api/security/aggregates" ||
-      pathname === "/api/security/bundle" ||
-      pathname === "/api/security/top-bots";
+      pathname === "/api/security/bundle";
     if (!wantsNgwafOverlay) {
       return handleSecurityRequest(secRequest, pathname, url, read);
     }
@@ -3964,21 +3945,11 @@ async function dispatchCloudRequest(
     const finishNgwaf = securityNgwafBotsDecorator(start, end, {
       ...secParams,
       ...(secServiceId ? { service_id: secServiceId } : {}),
-      ...(pathname === "/api/security/top-bots" ? { sections: ["top_bots"] } : {}),
     });
     const rawRes = await handleSecurityRequest(secRequest, pathname, url, read);
     if (!rawRes || !rawRes.ok) return rawRes;
     const payload = (await rawRes.json()) as Record<string, unknown>;
     const decorated = (await finishNgwaf(payload)) as Record<string, unknown>;
-    if (pathname === "/api/security/top-bots") {
-      return jsonResponse(
-        {
-          bots: decorated.bots ?? payload.bots ?? [],
-          ngwaf_bots: decorated.ngwaf_bots ?? payload.ngwaf_bots ?? [],
-        },
-        request,
-      );
-    }
     return jsonResponse(decorated, request);
   }
 
@@ -4012,35 +3983,6 @@ async function dispatchCloudRequest(
     pathname.startsWith("/api/network/")
   ) {
     const params = await parseRequestParams();
-    const sections = Array.isArray(params.sections) ? params.sections : undefined;
-    const summaryOnly = pathname === "/api/network-quality"
-      || pathname === "/api/network/quality"
-      || (sections !== undefined && sections.length === 1 && sections[0] === "summary");
-    if (
-      summaryOnly
-      && isEligibleMicrocubeFilter(params.filters as unknown as Record<string, { mode?: string; values?: readonly unknown[] }>)
-    ) {
-      try {
-        const sid = params.service_id ? decodeUriStrict(String(params.service_id)) : undefined;
-        const fetchJson = scopedFetchJson(sid);
-        const endStr = String(params.end_time ?? params.end ?? new Date().toISOString());
-        const { start } = queryRange({ ...params, end: endStr }, 24);
-        const manifest = await fetchManifest(fetchJson, start, endStr, request.signal, "request");
-        const keys = manifest.files.map((f: { key: string }) => f.key);
-        const mcResponse = await queryEdgeMicrocube(
-          Date.parse(start),
-          Date.parse(endStr),
-          keys,
-          params.filters as unknown as Record<string, { mode?: string; values?: readonly unknown[] }>,
-          request.signal,
-        );
-        if (!mcResponse.partial) {
-          return jsonResponse(aggregateMicrocubeToNetworkQuality(mcResponse.buckets), request);
-        }
-      } catch {
-        // Fall through to standard DuckDB/rollup network execution
-      }
-    }
     const data = await handleNetworkRequest(pathname, {
       ...params,
       signal: request.signal,
@@ -4074,22 +4016,14 @@ async function dispatchCloudRequest(
     return jsonResponse(data, request);
   }
 
-  // Page 13: Real User Monitoring (/api/services/{id}/rum/*, /api/rum/analytics, /api/rum/live-events, /api/rum/beacon-health)
+  // Page 13: Real User Monitoring (/api/services/{id}/rum/*)
   const rumServiceMatch = pathname.match(
-    /^\/api\/services\/([^/]+)\/rum\/(.+)$/,
+    /^\/api\/services\/([^/]+)\/rum\/(analytics|live-events|request-log|waterfall)$/,
   );
-  if (
-    rumServiceMatch ||
-    pathname === "/api/rum/analytics" ||
-    pathname === "/api/rum/live-events" ||
-    pathname === "/api/rum/request-log" ||
-    pathname === "/api/rum/beacon-health"
-  ) {
+  if (rumServiceMatch) {
     const params = await parseRequestParams();
     const { maskIps } = resolveMaskIpsAndRole(params);
-    const serviceId = rumServiceMatch
-      ? decodeUriStrict(rumServiceMatch[1])
-      : String(params.service_id ?? "default");
+    const serviceId = decodeUriStrict(rumServiceMatch[1]);
     const rumParams = {
       ...params,
       service_id: serviceId,
@@ -4112,7 +4046,7 @@ async function dispatchCloudRequest(
       let data: unknown;
       if (pathname.endsWith("/analytics")) {
         data = await cloudRumAnalytics({ ...rumParams, maskIps, loadRequestEdges: rumRequestEdgesScans.get(request) });
-      } else if (pathname.endsWith("/live-events")) {
+      } else {
         let events = await cloudRumLiveEvents({ ...rumParams, maskIps });
         const liveScan = rumLiveEventsScans.get(request);
         const targetLimit = Math.min(200, Math.max(1, Number(rumParams.limit ?? 50)));
@@ -4133,8 +4067,6 @@ async function dispatchCloudRequest(
           }
         }
         data = events;
-      } else {
-        data = await handleRumRequest(pathname, { ...rumParams, maskIps });
       }
       return jsonResponse(data, request);
     } catch (error) {

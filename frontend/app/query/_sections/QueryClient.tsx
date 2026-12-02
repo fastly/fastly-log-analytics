@@ -22,7 +22,6 @@ import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Play, Search, AlertCircle, Database, Terminal } from 'lucide-react'
 import { NoServiceSelected } from '@/components/ReportLayout'
 import { CardHelpButton, PageHeader } from '@/components/ui/confirm-dialog'
-import { PinToCasebookButton } from '@/components/Casebooks/PinToCasebookButton'
 import { QueryEditorHelp, QueryResultsHelp } from './QueryHelp'
 import { QueryAccelerationBadge } from '@/components/QueryAccelerationBadge'
 import { applyUrlFiltersJsonToStore, downloadAsCsv } from '@/lib/utils'
@@ -579,28 +578,6 @@ function QueryPageInner() {
               )}
             </span>
             <div className="flex items-center gap-2">
-              <PinToCasebookButton
-                size="xs"
-                variant="outline"
-                evidence={{
-                  id: `query-${dataset}-${lastQueryKind}`,
-                  kind: 'query',
-                  title:
-                    lastQueryKind === 'pipe' && pipeExpr.trim()
-                      ? `Pipe query (${dataset})`
-                      : `SQL query (${dataset})`,
-                  subtitle: `${activeResult.data?.length ?? 0} rows returned`,
-                  summary:
-                    lastQueryKind === 'pipe' && pipeExpr.trim()
-                      ? pipeExpr.trim()
-                      : effectiveSql.trim(),
-                  href:
-                    lastQueryKind === 'pipe' && pipeExpr.trim()
-                      ? '/query'
-                      : `/query?mode=raw&q=${encodeURIComponent(effectiveSql.trim())}`,
-                }}
-                defaultCoverage={startTime && endTime ? `${startTime} to ${endTime}` : ''}
-              />
               <CardHelpButton title="Query Results" label="Query Results help">
                 <QueryResultsHelp />
               </CardHelpButton>

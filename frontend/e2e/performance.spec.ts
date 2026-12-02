@@ -40,7 +40,6 @@ const ALL_PAGES = [
   { name: 'Sessions Stream', path: '/sessions/stream', adminOnly: false },
   { name: 'Usage & Cost', path: '/usage', adminOnly: true },
   { name: 'SQL Query Pad', path: '/query', adminOnly: false },
-  { name: 'Casebooks', path: '/casebooks', adminOnly: false },
   { name: 'Alerts', path: '/alerts', adminOnly: true },
   { name: 'Data Management', path: '/logs', adminOnly: true },
   { name: 'Assets & Shield', path: '/assets-shield', adminOnly: false },

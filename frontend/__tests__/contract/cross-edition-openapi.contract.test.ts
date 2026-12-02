@@ -491,9 +491,6 @@ function stubCloudFetch(role: ProductRole = "admin") {
     if (pathname === "/api/services/svc-1/rum/versions") {
       return Response.json({ current_version: "1.12.0", versions: ["1.12.0"] });
     }
-    if (pathname === "/api/services/svc-1/rum/beacon-health") {
-      return Response.json({ enabled: true, setup_complete: true, recent_beacons: 1 });
-    }
     if (pathname === "/api/services/svc-1/logging-settings") {
       return Response.json({ period: 60, gzip_level: 6, path: "/logs" });
     }
@@ -772,7 +769,6 @@ describe("Cross-edition OpenAPI 3.1 contract parity (Cloud Edition)", () => {
       { method: "POST", openapiPath: "/api/cmcd/aggregates", url: "/api/cmcd/aggregates", body: rangeBody },
       { method: "GET", openapiPath: "/api/services/{service_id}/rum/analytics", url: `/api/services/svc-1/rum/analytics?${rangeQs}` },
       { method: "GET", openapiPath: "/api/services/{service_id}/rum/live-events", url: `/api/services/svc-1/rum/live-events?${rangeQs}` },
-      { method: "GET", openapiPath: "/api/services/{service_id}/rum/beacon-health", url: "/api/services/svc-1/rum/beacon-health" },
       { method: "GET", openapiPath: "/api/services/{service_id}/rum/request-log", url: `/api/services/svc-1/rum/request-log?${rangeQs}` },
       // Usage
       { method: "GET", openapiPath: "/api/usage/current-storage", url: "/api/usage/current-storage?days=30" },

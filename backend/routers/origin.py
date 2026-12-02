@@ -10,16 +10,9 @@ from backend.core.request_context import RequestContext, build_request_context
 from backend.high_scale.origin import (
     aggregates as high_scale_aggregates,
 )
-from backend.high_scale.origin import (
-    origin_section as hs_origin_section,
-)
 from backend.models.analytics import (
     OriginAggregatesRequest,
     OriginAggregatesResponse,
-    OriginSlowUrlsRequest,
-    OriginSlowUrlsResponse,
-    OriginTimeseriesRequest,
-    OriginTimeseriesResponse,
 )
 from backend.models.analytics import (
     SectionName as OriginSectionName,
@@ -52,30 +45,4 @@ async def origin_aggregates(
     )
     return OriginAggregatesResponse.with_telemetry(
         **(res if "_response_cache" in res else cache_result(res, state="bypass", prewarmer=False))
-    )
-
-
-@router.post("/timeseries", response_model=OriginTimeseriesResponse)
-@query_errors()
-def origin_timeseries(
-    req: OriginTimeseriesRequest,
-    ctx: RequestContext = Depends(build_request_context),
-):
-    start_time, end_time = ctx.clamp(req.start_time, req.end_time)
-    high_scale_service = require_high_scale(ctx)
-    return OriginTimeseriesResponse.with_telemetry(
-        **hs_origin_section(high_scale_service, req, start_time, end_time, "timeseries")
-    )
-
-
-@router.post("/slow-urls", response_model=OriginSlowUrlsResponse)
-@query_errors()
-def origin_slow_urls(
-    req: OriginSlowUrlsRequest,
-    ctx: RequestContext = Depends(build_request_context),
-):
-    start_time, end_time = ctx.clamp(req.start_time, req.end_time)
-    high_scale_service = require_high_scale(ctx)
-    return OriginSlowUrlsResponse.with_telemetry(
-        **hs_origin_section(high_scale_service, req, start_time, end_time, "slow_urls")
     )

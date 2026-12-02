@@ -1514,6 +1514,38 @@ def test_read_request_retries_one_transient_transport_failure(monkeypatch) -> No
     assert len(requests) == 2
 
 
+def test_validate_request_retries_transient_5xx_and_stops_after_three_failures(monkeypatch) -> None:
+    attempts = 0
+
+    def flaky_validate(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(502, json={"msg": "bad gateway"})
+        return httpx.Response(200, json={"status": "ok"})
+
+    monkeypatch.setattr(provision, "HTTP_TRANSPORT", httpx.MockTransport(flaky_validate))
+    monkeypatch.setattr(provision.time, "sleep", lambda _: None)
+
+    result = provision.FastlyAPI("deploy-token").request("GET", "/service/front-id/version/4/validate")
+    assert result == {"status": "ok"}
+    assert attempts == 2
+
+    fail_attempts = 0
+
+    def failing_validate(request: httpx.Request) -> httpx.Response:
+        nonlocal fail_attempts
+        fail_attempts += 1
+        return httpx.Response(500, json={"msg": "internal error"})
+
+    monkeypatch.setattr(provision, "HTTP_TRANSPORT", httpx.MockTransport(failing_validate))
+
+    with pytest.raises(provision.APIError, match="returned 500") as exc_info:
+        provision.FastlyAPI("deploy-token").request("GET", "/service/front-id/version/4/validate")
+    assert exc_info.value.status == 500
+    assert fail_attempts == 3
+
+
 def test_package_upload_stops_after_three_transport_failures(package, monkeypatch) -> None:
     attempts = 0
 

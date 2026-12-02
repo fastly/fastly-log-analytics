@@ -22,7 +22,6 @@ import {
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { ScrollArea } from '@/components/ui/scroll-area'
-import { PinToCasebookButton } from '@/components/Casebooks/PinToCasebookButton'
 import { cn, formatCount, formatCountMaybe, keyByOccurrence } from '@/lib/utils'
 import { useServiceStore } from '@/stores/filterStore'
 import type { InsightCardData } from '@/types/api'
@@ -415,22 +414,6 @@ export function InsightCard({ insight, windowHours, baselineHours, limitationHin
               >
                 {insight.severity}
               </Badge>
-              <PinToCasebookButton
-                size="icon"
-                variant="ghost"
-                className="h-6 w-6 text-muted-foreground hover:text-foreground"
-                evidence={{
-                  id: `insight-${insight.id}`,
-                  kind: 'insight',
-                  title: insight.title,
-                  subtitle: `${insight.severity.toUpperCase()} · ${windowHours}h vs ${baselineHours}h baseline`,
-                  summary: insight.summary,
-                  href: `/insights?window=${encodeURIComponent(windowHours)}&baseline=${encodeURIComponent(baselineHours)}`,
-                }}
-                defaultConfidence={insight.severity === 'critical' || insight.severity === 'error' ? 'high' : 'medium'}
-                defaultCoverage={`Window ${windowHours}h vs ${baselineHours}h baseline`}
-                defaultLimitation={limitationHint ?? ''}
-              />
               <Button
                 variant="ghost"
                 size="icon"

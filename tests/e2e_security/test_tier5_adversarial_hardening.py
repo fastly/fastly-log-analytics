@@ -5194,9 +5194,6 @@ def test_t5_hs04_py01_py03_service_pollution_non_default_tenant_and_18_pii_filte
     )
     assert r_rf.status_code == 200, r_rf.text
 
-    r_qs = c_b.get("/api/query/schema/svc-b")
-    assert r_qs.status_code == 200 and r_qs.json()["source"] == "svc-b"
-
     # Omitted param/cookie fails closed without leaking Admin's active service ("svc-a")
     r_omit = c_b.get("/api/presets")
     assert r_omit.status_code == 403
@@ -5347,13 +5344,7 @@ def test_t5_hs05_py02_py04_session_token_aead_cmcd_rum_ip_scrubbing_and_schema_p
         )
         assert r_rum_adm.status_code == 200 and "203.0.113.77" in r_rum_adm.text
 
-        # query/schema and bootstrap strip all 18 SHARED_18_PII_KEYS
-        r_qschema = c.get("/api/query/schema/svc-a")
-        assert r_qschema.status_code == 200
-        q_names = {col.get("name") or col.get("column") for col in r_qschema.json()["schema"]}
-        assert q_names.isdisjoint((*SHARED_18_PII_KEYS, "origin_ip"))
-        assert {"url", "status"} <= q_names
-
+        # bootstrap strips all 18 SHARED_18_PII_KEYS
         r_boot = c.get("/api/bootstrap")
         assert r_boot.status_code == 200
         top_boot_cols = {col.get("name") or col.get("column") for col in r_boot.json()["schema"]}

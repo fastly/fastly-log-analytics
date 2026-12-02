@@ -12,7 +12,6 @@ One document per route. Each describes what the page shows, High-Scale vs Cloud 
 | `/security` | Both | [security.md](security.md) | Bots, TLS fingerprints, header anomalies, proxy watchdog |
 | `/network` | Both | [network.md](network.md) | ASN and PoP health, transport metrics, RTT breakdowns, shielding |
 | `/insights` | Both | [insights.md](insights.md) | 51 anomaly detectors in five categories (full 51/51 parity on Cloud) |
-| `/casebooks` | Both | [casebooks.md](casebooks.md) | Incident casebooks with hypotheses, BubbleUp diffs, patterns, and sample request IDs |
 | `/streaming` | Both | [streaming.md](streaming.md) | CMCD video quality across all viewers |
 | `/rum` | Both | [rum.md](rum.md) | Core Web Vitals, JS errors, environments, live events |
 | `/sessions` | Both | [sessions.md](sessions.md) | Reconstructed request sessions, flagging, inspector |

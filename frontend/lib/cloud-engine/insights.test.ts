@@ -14,7 +14,6 @@ import {
   _coalesced_scalar_aggregates,
   _coalesced_url_aggregates,
   build_insights_envelope,
-  canUseInsightsRollupFastpath,
   handleCacheCollapseDetail,
   handleInsightAvailability,
   handleInsights,
@@ -37,15 +36,6 @@ describe("cloud-engine insights module", () => {
     expect(_coalesced_geo_latency_aggregates()).toContain("GROUPING SETS");
     expect(_coalesced_asn_aggregates()).toContain("w_hosting");
     expect(_coalesced_scalar_aggregates()).toContain("w_quic");
-  });
-
-  it("enforces 80% (0.8) rollup coverage and empty-filters fastpath gate", () => {
-    expect(canUseInsightsRollupFastpath(undefined, 0.8)).toBe(true);
-    expect(canUseInsightsRollupFastpath(undefined, 0.95)).toBe(true);
-    expect(canUseInsightsRollupFastpath(undefined, 0.79)).toBe(false);
-    expect(
-      canUseInsightsRollupFastpath({ country: ["US"] }, 1.0),
-    ).toBe(false);
   });
 
   it("computes insight availability based on active service columns", () => {

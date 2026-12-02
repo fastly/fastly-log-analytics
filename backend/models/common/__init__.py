@@ -87,12 +87,6 @@ from backend.models.common.bootstrap_alerts import (
     WebVitalsPayload,
     _ToggleBody,
 )
-from backend.models.common.casebook import (
-    Casebook,
-    CasebookCreate,
-    CasebookUpdate,
-    Hypothesis,
-)
 from backend.models.common.mcp import (
     McpError,
     McpJsonRpcRequest,
@@ -181,7 +175,6 @@ _SUBMODULES = (
     _sys.modules[f"{__name__}.bootstrap_alerts"],
     _sys.modules[f"{__name__}.provision"],
     _sys.modules[f"{__name__}.services"],
-    _sys.modules[f"{__name__}.casebook"],
     _sys.modules[f"{__name__}.mcp"],
 )
 
@@ -216,10 +209,6 @@ __all__ = [
     "BootstrapSettings",
     "ClearSqliteResponse",
     "ClickHouseQueryObservation",
-    "Casebook",
-    "CasebookCreate",
-    "CasebookUpdate",
-    "Hypothesis",
     "CmcdSettingsResponse",
     "CorrelateRequest",
     "CorrelateResponse",

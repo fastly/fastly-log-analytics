@@ -274,10 +274,9 @@ describe("Feature F24 — CMCD Streaming Media cloud-engine", () => {
     const withFilter = cmcdScanColumns(
       { host: { mode: "include", values: ["cdn.example"] }, filter_mode: "and" },
       ["bitrate_ladder"],
-      { filter_sf: "h" },
     );
     expect(withFilter).toEqual([
-      "timestamp", "ts_ms", "service_id", "cmcd_sid", "cmcd_br", "cmcd_bl", "cmcd_ot", "cmcd_bs", "cmcd_sf", "host",
+      "timestamp", "ts_ms", "service_id", "cmcd_sid", "cmcd_br", "cmcd_bl", "cmcd_ot", "cmcd_bs", "host",
     ]);
 
     const engine = new DuckDBAnalyticalEngine();

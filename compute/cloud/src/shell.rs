@@ -1024,39 +1024,6 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                 };
                 return Ok(json_response(payload));
             }
-            if path == "/api/casebooks" || path.starts_with("/api/casebooks/") {
-                let user = user.as_ref().ok_or(AuthError::Unauthorized)?;
-                if !matches!(request.method.as_str(), "GET" | "POST" | "PATCH" | "DELETE") {
-                    return Err(AuthError::NotFound);
-                }
-                if matches!(request.method.as_str(), "POST" | "PATCH" | "DELETE") {
-                    authorize_admin(user.role)?;
-                }
-                let service = crate::admin::active_service(self.runtime).map_err(storage)?;
-                let Some(service) = service else {
-                    return Ok(error(409, "No active service is provisioned."));
-                };
-                let response = match crate::admin::casebooks::handle(
-                    self.runtime,
-                    &service.service_id,
-                    user.role,
-                    request,
-                ) {
-                    Ok(response) => response,
-                    Err(err) => {
-                        return Ok(Response::json(
-                            err.status,
-                            &json!({ "detail": { "error": err.code, "message": err.code } }),
-                        ));
-                    }
-                };
-                if matches!(request.method.as_str(), "POST" | "PATCH" | "DELETE")
-                    && (200..300).contains(&response.status)
-                {
-                    crate::admin::dr::sync_best_effort(self.runtime, &service);
-                }
-                return Ok(response);
-            }
             if path == "/api/mcp" {
                 let user = user.as_ref().ok_or(AuthError::Unauthorized)?;
                 if request.method != "POST" {
@@ -1170,14 +1137,12 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
             if matches!(
                 path,
                 "/api/log-extents"
-                    | "/api/microcube"
                     | "/api/files"
                     | "/api/file"
                     | "/api/ingest/events"
                     | "/api/security/ngwaf-bots"
-            ) && ((request.method == "GET" && path != "/api/microcube")
-                || request.method == "HEAD" && path == "/api/file"
-                || request.method == "POST" && path == "/api/microcube")
+            ) && (request.method == "GET"
+                || request.method == "HEAD" && path == "/api/file")
             {
                 let user = user.as_ref().ok_or(AuthError::Unauthorized)?;
                 if path == "/api/file" && user.role == Role::AnalystNoPii {
@@ -1210,12 +1175,6 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                 }
                 let started = std::time::Instant::now();
                 let mut response = match path {
-                    "/api/microcube" => crate::ingest::microcube::partial_agg_worker(
-                        self.runtime,
-                        &service,
-                        request,
-                        started,
-                    ),
                     "/api/ingest/events" => {
                         match crate::ingest::catalog::events(self.runtime, &service, query) {
                             Ok(body) => Response::new(200, body)
@@ -2448,7 +2407,6 @@ pub const ANALYTICS_SITE_ROUTES: &[&str] = &[
     "/sessions/stream",
     "/query",
     "/insights",
-    "/casebooks",
     "/control-room",
     "/usage",
     "/cache",

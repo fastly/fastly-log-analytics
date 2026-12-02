@@ -12,8 +12,6 @@ describe('queryKeys', () => {
   })
 
   it('preserves scoring key segment order and prefix keys', () => {
-    expect(queryKeys.casebooksAll()).toEqual(['casebooks'])
-    expect(queryKeys.casebooks('svc-1')).toEqual(['casebooks', 'svc-1'])
     expect(queryKeys.scoring.cloudOperationalLogging()).toEqual(['cloud-operational-logging'])
     expect(queryKeys.scoring.analyticsComposite('svc-1')).toEqual(['scoring-analytics-composite', 'svc-1'])
     expect(queryKeys.scoring.configComposite('svc-1')).toEqual(['scoring-config-composite', 'svc-1'])
