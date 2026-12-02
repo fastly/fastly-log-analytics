@@ -7,7 +7,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   CARD_FIELDS,
   customCards,
-  decodeSummary,
   fingerprint,
   normalizeDashboardValue,
   planCoarsestFirst,
@@ -16,7 +15,9 @@ import {
   planSummaries,
   SLICE_GROUPS,
   summaryValue,
+  type CustomField,
 } from "./summaries";
+import { decodeRollup, rollupToDecodedSummary } from "./rollup-query";
 import {
   classifySummaryAgainstFilters,
   clearDashboardMemo,
@@ -36,6 +37,17 @@ import { readColumns } from "./parquet";
 import { editSummaryRows, LAYOUT_B, withSummaryLayout } from "./summary-layout-fixture";
 import { defineSummarySpec, readSummaryProjection, summaryProjectionLimits } from "./summary-projection";
 import { fixtureSource, parquetFixture, projectingSource, rangedReadsOnly } from "./test-fixtures";
+
+async function decodeSummary(
+  data: ArrayBuffer | readonly ArrayBuffer[],
+  fromMs: number,
+  toMs: number,
+  custom: readonly CustomField[] = [],
+  options: { slices?: boolean } = {},
+) {
+  const rollup = await decodeRollup(data, 300_000);
+  return rollup ? rollupToDecodedSummary(rollup, fromMs, toMs, custom, options) : null;
+}
 
 // Written by `cargo test --test summary -- --ignored write_dashboard_fixtures`:
 // raw windows of 2027-01-15 08:00-10:00Z, their summaries and the bundles the

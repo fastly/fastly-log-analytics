@@ -58,6 +58,7 @@ import { handleNetworkRequest, handleNetworkRequestChunked, networkScanColumns, 
 import { isNetworkPartial, mergeNetworkPartial, networkRollupEligible } from "./network-rollup";
 import { queryRollup, rebucketSeries, rollupFilteredSeries, type RollupResult } from "./dashboard/rollup-query";
 import { answerFromRollup } from "./rollup-answer";
+import { singleLowCardFilter } from "./rollup-sections";
 import { handleOriginRequest, handleOriginRequestChunked, originScanColumns } from "./origin";
 import { originRollupEligible } from "./origin-rollup";
 import { handlePerformanceRequest, handlePerformanceRequestChunked, performanceScanColumns } from "./performance";
@@ -515,7 +516,6 @@ const ROLLUP_CHART_METRICS = new Map([
   ["5xx", "COUNT(*) FILTER (WHERE status >= 500 AND status < 600)"],
   ["4xx", "COUNT(*) FILTER (WHERE status >= 400 AND status < 500)"],
   ["hit_rate", "ROUND(100.0 * COUNT(*) FILTER (WHERE cache ILIKE 'HIT%') / NULLIF(COUNT(*), 0), 2)"],
-  ["error_rate", "ROUND(100.0 * COUNT(*) FILTER (WHERE status >= 400 AND status < 600) / NULLIF(COUNT(*), 0), 2)"],
   ["bandwidth", "COALESCE(SUM(resp_bytes), 0)"],
 ]);
 const RAW_CHART_METRICS = new Map([
@@ -526,10 +526,6 @@ const RAW_CHART_METRICS = new Map([
   ["ttfb_ms", "MEDIAN(ttfb) * 1000.0"],
   ["req_size", "MEDIAN(CASE WHEN req_bytes IS NULL AND req_header_bytes IS NULL THEN NULL ELSE COALESCE(req_bytes, 0) + COALESCE(req_header_bytes, 0) END)"],
   ["throughput", "SUM(CASE WHEN cache ILIKE 'HIT%' THEN COALESCE(resp_bytes, 0) ELSE 0 END)"],
-]);
-
-const DASHBOARD_FILTERED_ROLLUP_FIELDS = new Set([
-  "status", "cache", "pop", "country", "proto", "method", "content_type", "edge",
 ]);
 
 const DASHBOARD_FILTERED_ROLLUP_SPEC = defineSummarySpec({
@@ -563,7 +559,6 @@ function dashboardChartScanColumns(
     throughput: ["cache", "resp_bytes"],
     "4xx": ["status"],
     "5xx": ["status"],
-    error_rate: ["status"],
     hit_rate: ["cache"],
     bandwidth: ["resp_bytes"],
     requests: [],
@@ -586,7 +581,7 @@ async function dashboardTimeseriesFromFilteredRollup(
 ): Promise<{ totalRows: number; timeSeries: Array<{ time: string; value: number; category: null }> } | null> {
   if (bucketMs < 300_000) return null;
   if (![
-    "requests", "5xx", "4xx", "hit_rate", "error_rate", "bandwidth",
+    "requests", "5xx", "4xx", "hit_rate", "bandwidth",
     "p50_latency", "p95_latency", "p99_latency", "ttfb",
   ].includes(metric)) return null;
   const result = await queryRollup(cloudFileSource(serviceId), {
@@ -642,7 +637,6 @@ async function dashboardTimeseriesFromFilteredRollup(
     else if (metric === "5xx") value = agg.status5xx;
     else if (metric === "4xx") value = Math.max(0, agg.errors - agg.status5xx);
     else if (metric === "hit_rate") value = agg.requests > 0 ? Math.round((agg.cacheHits / agg.requests) * 10_000) / 100 : 0;
-    else if (metric === "error_rate") value = agg.requests > 0 ? (agg.errors / agg.requests) * 100 : 0;
     else if (metric === "bandwidth") value = agg.respBytes;
     else if (metric === "p50_latency") { const q = agg.hists.elapsed?.quantile(0.5); value = q == null ? null : q / 1000; }
     else if (metric === "p95_latency") { const q = agg.hists.elapsed?.quantile(0.95); value = q == null ? null : q / 1000; }
@@ -1084,10 +1078,11 @@ function isLocalScan(path: string, method: string): boolean {
   if (!["GET", "POST"].includes(method)) return false;
   if (method === "GET" && /^\/api\/services\/[^/]+\/rum\/(?:request-log|waterfall)$/.test(path)) return true;
   if (method === "POST" && path === "/api/dashboard/bubbleup") return true;
+  if (method === "POST" && path === "/api/network/bundle") return true;
   const scoring = path.match(/^\/api\/services\/[^/]+\/scoring\/(.+)$/);
   if (scoring) return method === "GET" && (CLOUD_SCORING_SCAN_ROUTES.has(scoring[1]) || /^sessions\/[^/]+\/events$/.test(scoring[1]));
   if (path === "/api/insight-availability") return method === "GET";
-  return /^\/api\/(?:origin\/(?:aggregates|timeseries|slow-urls)|performance(?:\/aggregates)?|security\/(?:aggregates|bundle|proxies\/export|threat-intel)|network(?:\/(?:bundle|pop-health)|-health|-quality)|value\/summary|assets\/aggregates|cmcd\/aggregates|sessions(?:\/detail)?|query(?:\/pipe)?|insights(?:\/(?:cache-collapse-detail|patterns))?|usage\/rum-breakdown)$/.test(path) ||
+  return /^\/api\/(?:origin\/aggregates|performance(?:\/aggregates)?|security\/(?:aggregates|bundle|proxies\/export|threat-intel)|network(?:-health|-quality)|value\/summary|assets\/aggregates|cmcd\/aggregates|sessions(?:\/detail)?|query(?:\/pipe)?|insights(?:\/(?:cache-collapse-detail|patterns))?|usage\/rum-breakdown)$/.test(path) ||
     /^\/api\/services\/[^/]+\/rum\/(?:analytics|live-events|waterfall)$/.test(path);
 }
 
@@ -2078,7 +2073,7 @@ async function prepareCloudScan(
   const isDashboard = DASHBOARD_PATH.test(url.pathname);
   const filters = insights
     ? filtersPayloadToPredicates(params.filters as Parameters<typeof filtersPayloadToPredicates>[0], undefined) : [];
-  const network = /^\/api\/network(?:\/(?:bundle|pop-health)|-health|-quality)$/.test(url.pathname);
+  const network = /^\/api\/network(?:\/bundle|-health|-quality)$/.test(url.pathname);
   const originScan = url.pathname.startsWith("/api/origin/");
   const scoringRoute = url.pathname.match(/^\/api\/services\/[^/]+\/scoring\/(.+)$/)?.[1];
   const scanColumns = url.pathname === "/api/insights/patterns" ? ["url", "rid", "ts_ms", "service_id"]
@@ -2640,15 +2635,109 @@ async function handleCloudRequestInner(
     assertAdapterEpoch(request, entryMetaEpoch);
     let localScan = isLocalScan(path, request.method);
     if (request.method === "POST" && DASHBOARD_PATH.test(path)) {
-      const body = await request.clone().json() as {
-        chart_metric?: string; metric?: string; chart_interval?: string; interval?: string;
+      const body = await request.clone().json().catch(() => ({})) as {
+        start_time?: string | number;
+        end_time?: string | number;
+        chart_metric?: string;
+        metric?: string;
+        chart_interval?: string;
+        interval?: string;
+        filters?: Record<string, { mode?: string; values?: string[] }>;
+        custom_filters?: Record<string, { mode?: string; values?: string[] }>;
+        fields?: string[];
+        include_time_series?: boolean;
+        include_map_data?: boolean;
+        service_id?: string;
       };
       assertAdapterEpoch(request, entryMetaEpoch);
       const chartInterval = body.chart_interval ?? body.interval;
-      localScan ||= RAW_CHART_METRICS.has(body.chart_metric ?? body.metric ?? "requests") ||
+      const metric = body.chart_metric ?? body.metric ?? "requests";
+      const isChartOnly =
+        path === "/api/timeseries" ||
+        (path === "/api/dashboard/aggregates" &&
+          Array.isArray(body.fields) &&
+          body.fields.length === 0 &&
+          body.include_time_series === true &&
+          body.include_map_data === false);
+      if (isChartOnly) {
+        const startedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
+        const now = Date.now();
+        const fromMs = parseEpochMs(body.start_time) ?? now - 86_400_000;
+        const toMs = parseEpochMs(body.end_time) ?? now;
+        const interval = toBucketInterval(chartInterval, fromMs, toMs);
+        if (interval !== "1s") {
+          const filter = singleLowCardFilter(body.filters, body.custom_filters, body);
+          if (filter && Number.isFinite(fromMs) && Number.isFinite(toMs) && fromMs < toMs) {
+            const bucketMs = { "1m": 60_000, "5m": 300_000, "1h": 3_600_000, "1d": 86_400_000 }[interval];
+            const serviceId =
+              url.searchParams.get("service_id") ??
+              request.headers.get("x-service-id") ??
+              (typeof body.service_id === "string" && body.service_id ? body.service_id : undefined);
+            const filteredRollupAnswer = await dashboardTimeseriesFromFilteredRollup(
+              serviceId,
+              fromMs,
+              toMs,
+              bucketMs,
+              metric,
+              filter,
+              request.signal,
+            ).catch(() => null);
+            assertAdapterEpoch(request, entryMetaEpoch);
+            if (filteredRollupAnswer) {
+              const filters = filtersPayloadToPredicates(body.filters, body.custom_filters);
+              const whereClause = compileFiltersToSql(filters, false, [], new Map());
+              const durationMs = Math.max(1, Math.round(
+                (typeof performance !== "undefined" ? performance.now() : Date.now()) - startedAt,
+              ));
+              const sqlText = `ROLLUP_FILTERED_SLICE(${filter.field}=${filter.value})`;
+              useFilterStore.getState().setLastFetchMeta({
+                vcpuMs: null,
+                engine: "Rollups",
+                cachedFiles: 0,
+                fetchedFiles: 0,
+              });
+              void postCloudQueryTelemetry({
+                files_listed: 0,
+                files_fetched: 0,
+                files_cached: 0,
+                cdn_hits: 0,
+                vcpu_ms: null,
+                bytes_scanned: 0,
+                rows_scanned: filteredRollupAnswer.totalRows,
+                duration_ms: durationMs,
+                surface: "dashboard",
+                outcome: "ok",
+                sql: sqlText,
+                engine: "Rollups",
+                endpoint: path,
+              }, serviceId, origin);
+              return jsonResponse({
+                _is_cached: false,
+                earliest_log_at: filteredRollupAnswer.totalRows > 0 ? new Date(fromMs).toISOString() : null,
+                latest_log_at: filteredRollupAnswer.totalRows > 0 ? new Date(toMs).toISOString() : null,
+                data: {},
+                map_data: [],
+                total_rows: filteredRollupAnswer.totalRows,
+                total_rows_total: filteredRollupAnswer.totalRows,
+                where_clause: whereClause,
+                interval: { "1m": "1 minute", "5m": "5 minutes", "1h": "1 hour", "1d": "1 day" }[interval],
+                metric,
+                time_series: filteredRollupAnswer.timeSeries,
+              }, request, {
+                sql: sqlText,
+                duration_ms: durationMs,
+                engine: "Rollups",
+                vcpu_ms: null,
+                rows: filteredRollupAnswer.totalRows,
+              });
+            }
+          }
+        }
+      }
+      localScan ||= RAW_CHART_METRICS.has(metric) ||
         chartInterval === "1 second" || chartInterval === "1s";
     }
-    if (localScan && /^\/api\/network(?:-health|-quality|\/pop-health|\/bundle)$/.test(path)) {
+    if (localScan && /^\/api\/network(?:-health|-quality|\/bundle)$/.test(path)) {
       const answer = await cloudNetworkRollup(request, path, origin, entryMetaEpoch);
       if (answer) return answer;
     }
@@ -3283,26 +3372,6 @@ async function dispatchCloudRequest(
     const rawMetric = RAW_CHART_METRICS.get(metric) ??
       (interval === "1s" ? ROLLUP_CHART_METRICS.get(metric) : undefined);
 
-    let filteredRollupAnswer: { totalRows: number; timeSeries: Array<{ time: string; value: number; category: null }> } | null = null;
-    if (
-      pathname === "/api/timeseries" &&
-      interval !== "1s" &&
-      filters.length === 1 &&
-      filters[0].mode === "include" &&
-      DASHBOARD_FILTERED_ROLLUP_FIELDS.has(filters[0].field)
-    ) {
-      filteredRollupAnswer = await dashboardTimeseriesFromFilteredRollup(
-        bundleServiceId,
-        fromMs,
-        toMs,
-        bucketMs,
-        metric,
-        filters[0],
-        request.signal,
-      ).catch(() => null);
-      assertAdapterEpoch(request, entryMetaEpoch);
-    }
-
     const filterTypes = new Map<string, DuckDBColumnType>();
     const readCustomTypes = read?.getCustomColumnTypes();
     if (readCustomTypes) {
@@ -3335,9 +3404,7 @@ async function dispatchCloudRequest(
     `;
     const chunkPlan = chunkedScans.get(request);
     let rawSeries: Record<string, unknown>[] | null = null;
-    if (filteredRollupAnswer) {
-      rawSeries = null;
-    } else if (rawMetric && chunkPlan) {
+    if (rawMetric && chunkPlan) {
       const isQuantileMetric = ["p50_latency", "p95_latency", "p99_latency", "ttfb", "ttfb_ms", "req_size"].includes(metric);
       if (isQuantileMetric) {
         const valExpr =
@@ -3387,11 +3454,9 @@ async function dispatchCloudRequest(
         rawSeries = [...byBucket.entries()]
           .sort((a, b) => a[0] - b[0])
           .map(([bucket_ms, d]) => ({ bucket_ms, value: d.quantile(q) }));
-      } else if (metric === "hit_rate" || metric === "error_rate") {
+      } else if (metric === "hit_rate") {
         const byBucket = new Map<number, { num: number; total: number }>();
-        const numExpr = metric === "hit_rate"
-          ? "COUNT(*) FILTER (WHERE cache ILIKE 'HIT%')"
-          : "COUNT(*) FILTER (WHERE status >= 400 AND status < 600)";
+        const numExpr = "COUNT(*) FILTER (WHERE cache ILIKE 'HIT%')";
         await runChunkedPlan(chunkPlan, request.signal, async (chunkRead) => {
           const rows = await chunkRead.executeSql<Record<string, unknown>>(
             `SELECT FLOOR(ts_ms / ${bucketMs}) * ${bucketMs} AS bucket_ms,
@@ -3436,13 +3501,11 @@ async function dispatchCloudRequest(
     const durationMs = Math.max(1, Math.round(
       (typeof performance !== "undefined" ? performance.now() : Date.now()) - startedAt,
     ));
-    const engineName = filteredRollupAnswer ? "Rollups" : rawMetric || result.stats.fetched > 0 ? "DuckDB-Wasm" : "Rollups";
+    const engineName = rawMetric || result.stats.fetched > 0 ? "DuckDB-Wasm" : "Rollups";
     const vcpuMs: number | null = null;
-    const sqlText = filteredRollupAnswer
-      ? `ROLLUP_FILTERED_SLICE(${filters[0].field}=${filters[0].value})`
-      : rawMetric ? rawSql : result.stats.fetched > 0
-        ? `SELECT time_bucket('${interval}', timestamp), ... FROM read_parquet(${result.stats.fetched} window files)`
-        : `ROLLUP_FAST_PATH(${result.stats.cached} summary files)`;
+    const sqlText = rawMetric ? rawSql : result.stats.fetched > 0
+      ? `SELECT time_bucket('${interval}', timestamp), ... FROM read_parquet(${result.stats.fetched} window files)`
+      : `ROLLUP_FAST_PATH(${result.stats.cached} summary files)`;
 
     useFilterStore.getState().setLastFetchMeta({
       vcpuMs,
@@ -3500,12 +3563,12 @@ async function dispatchCloudRequest(
       )),
       map_data: (result.cards.country?.all ?? result.cards.country?.top ?? [])
         .map((row) => ({ country: String(row.value), count: row.count })),
-      total_rows: filteredRollupAnswer ? filteredRollupAnswer.totalRows : totalReqs,
-      total_rows_total: filteredRollupAnswer ? filteredRollupAnswer.totalRows : result.stats.rows,
+      total_rows: totalReqs,
+      total_rows_total: result.stats.rows,
       where_clause: whereClause,
       interval: { "1s": "1 second", "1m": "1 minute", "5m": "5 minutes", "1h": "1 hour", "1d": "1 day" }[interval],
       metric,
-      time_series: filteredRollupAnswer ? filteredRollupAnswer.timeSeries : rawSeries ? rawSeries.filter((row) => row.value !== null).map((row) => ({
+      time_series: rawSeries ? rawSeries.filter((row) => row.value !== null).map((row) => ({
         time: new Date(Number(row.bucket_ms)).toISOString(),
         value: Number(row.value),
         category: null,
@@ -3516,8 +3579,6 @@ async function dispatchCloudRequest(
         else if (metric === "4xx") value = pt.s4xx;
         else if (metric === "hit_rate") value = pt.requests > 0
           ? Math.round(pt.hits / pt.requests * 10_000) / 100 : 0;
-        else if (metric === "error_rate") value = pt.requests > 0
-          ? ((pt.s4xx + pt.s5xx) / pt.requests) * 100 : 0;
         return { time: new Date(pt.t).toISOString(), value, category: null };
       }),
     };
@@ -4083,8 +4144,8 @@ async function dispatchCloudRequest(
   if (pathname === "/api/admin/metadata-retention" && method === "PATCH") {
     return unsupportedCloudEndpoint(request);
   }
-  // Page 8: Origin Analytics (/api/origin/*)
-  if (pathname.startsWith("/api/origin/")) {
+  // Page 8: Origin Analytics (/api/origin/aggregates)
+  if (pathname === "/api/origin/aggregates") {
     const params = await (async () => {
       if (method !== "POST") return {} as Record<string, unknown>;
       return (await request.clone().json().catch(() => ({}))) as Record<string, unknown>;
@@ -4207,13 +4268,11 @@ async function dispatchCloudRequest(
     return out;
   };
 
-  // Page 11: Network Analytics (/api/network/bundle, /api/network-health, /api/network-quality, /api/network/pop-health)
+  // Page 11: Network Analytics (/api/network/bundle, /api/network-health, /api/network-quality)
   if (
-    pathname === "/api/network/bundle" ||
+    (pathname === "/api/network/bundle" && method === "POST") ||
     pathname === "/api/network-health" ||
-    pathname === "/api/network-quality" ||
-    pathname === "/api/network/pop-health" ||
-    pathname.startsWith("/api/network/")
+    pathname === "/api/network-quality"
   ) {
     const params = await parseRequestParams();
     const chunkPlan = chunkedScans.get(request);
@@ -4490,25 +4549,17 @@ async function dispatchCloudRequest(
     return jsonResponse(getQueryPresets(serviceId), request);
   }
 
-  if (
-    (pathname === "/api/query/schema" ||
-      pathname.startsWith("/api/query/schema/")) &&
-    method === "GET"
-  ) {
+  if (pathname === "/api/query/schema" && method === "GET") {
     const params = await parseRequestParams();
     const { maskIps } = resolveMaskIpsAndRole(params);
-    const serviceId = pathname.startsWith("/api/query/schema/")
-      ? decodeUriStrict(pathname.slice("/api/query/schema/".length))
-      : String(params.service_id ?? "logs");
+    const serviceId = String(params.service_id ?? "logs");
     let activeFieldIds: ReadonlySet<string> | undefined;
     const rawCustomColumnTypes = read?.getCustomColumnTypes();
     let customColumnTypes: Map<string, DuckDBColumnType> | undefined = rawCustomColumnTypes
       ? new Map(rawCustomColumnTypes)
       : undefined;
     const lookupServiceId =
-      pathname.startsWith("/api/query/schema/") && serviceId && serviceId !== "logs"
-        ? serviceId
-        : (typeof params.service_id === "string" && params.service_id !== "logs" ? params.service_id : undefined);
+      typeof params.service_id === "string" && params.service_id !== "logs" ? params.service_id : undefined;
     const servicesRes = await fetchCloudMetadata("/api/services", request.signal).catch(() => null);
     if (servicesRes?.ok) {
       const servicesPayload = (await servicesRes.json().catch(() => null)) as {

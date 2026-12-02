@@ -7,10 +7,12 @@ import {
   addElapsed,
   getOrCreateAgg as aggOf,
   parquetKind,
+  toFiniteNumber,
   type ParquetKind,
 } from "./residual-primitives";
 
 const SERIES_STEP_MS = 300_000;
+const REF_STEM = "_ref_stem";
 
 /** The `all_fields` counts /insights reads (`insights-rollup.ts`); `ip` bounds content discovery. */
 export const INSIGHTS_RESIDUAL_FIELDS = [
@@ -18,20 +20,31 @@ export const INSIGHTS_RESIDUAL_FIELDS = [
   "ost", "waf_sig_ind", "tls_ciphers_sha", "ja4", "ja3", "c_type", "metro",
 ] as const;
 
-const IP_SKETCH_FIELDS = ["tls_ciphers_sha", "ja4", "ja3"] as const;
+const IP_SKETCH_FIELDS = ["tls_ciphers_sha", "ja4", "ja3", REF_STEM] as const;
 
 const KEYS = new Set([
   "dims/city",
   "dims/proto",
   "dims/oip",
   ...INSIGHTS_RESIDUAL_FIELDS.map((field) => `all_fields/${field}`),
+  `all_fields/${REF_STEM}`,
   ...IP_SKETCH_FIELDS.map((field) => `all_fields_ip/${field}`),
   "ins_url/url",
   "ins_ip/ip",
   "ins_ip/ip_win",
+  "ins_ip/stale_browser",
+  "ins_ip/ip_ls",
+  "ins_ip/ip_odc",
+  "ins_ip/ip_ca",
+  "ins_ip/ip_sh",
+  "ins_ip/rfd_ja4",
+  "ins_ip/rfd_ja3",
   "ins_lat/city",
   "ins_lat/pop",
+  "ins_lat/metro_dr",
+  "ins_lat/asn_metro",
   "ins_asn/asn",
+  "ins_asn/c_type_mix",
   "urls/url",
   "shield_routes/route",
 ]);
@@ -40,7 +53,10 @@ const KEYS = new Set([
 const PRESENT = [
   "dims/city", "dims/proto", "dims/oip",
   "ins_url/url", "ins_ip/ip", "ins_ip/ip_win",
-  "ins_lat/city", "ins_lat/pop", "ins_asn/asn",
+  "ins_ip/stale_browser", "ins_ip/ip_ls", "ins_ip/ip_odc", "ins_ip/ip_ca", "ins_ip/ip_sh",
+  "ins_ip/rfd_ja4", "ins_ip/rfd_ja3",
+  "ins_lat/city", "ins_lat/pop", "ins_lat/metro_dr", "ins_lat/asn_metro",
+  "ins_asn/asn", "ins_asn/c_type_mix",
   "urls/url", "shield_routes/route",
   ...IP_SKETCH_FIELDS.map((field) => `all_fields_ip/${field}`),
 ];
@@ -49,7 +65,7 @@ const COLUMNS = [
   "timestamp", "status", "cache", "url", "elapsed", "ip", "country", "geo_country", "city", "geo_city",
   "region", "pop", "asn", "p_type", "method", "referer", "ua", "transport", "protocol", "proto",
   "oip", "ost", "waf_sig", "tls_ciphers_sha", "ja4", "ja3", "rid", "prid", "edge", "ottfb", "ttfb",
-  "c_type", "metro",
+  "c_type", "c_speed", "metro", "conn_requests", "edge_sid", "delivery_rate", "tcpi_delivery_rate", "tcp_rtt",
 ];
 
 /** summary.rs `AUTH_TOKENS`, matched ASCII case-insensitively. */
@@ -57,6 +73,71 @@ const AUTH_TOKENS = [
   "login", "signin", "sign-in", "log-in", "auth", "oauth", "openid", "token", "sso", "saml", "session",
   "account", "password", "passwd", "passwrd", "credential", "xmlrpc", "mfa", "otp", "2fa", "verify",
 ];
+
+/** summary.rs `NEW_PROBE_TOKENS`, matched ASCII case-insensitively. */
+const NEW_PROBE_TOKENS = [
+  "admin", ".env", ".git", "wp-", "phpmyadmin", "config", "backup", "shell",
+  "passwd", "xmlrpc", "actuator", "console", "cgi-bin", ".php", ".asp",
+  "../../", "swagger", "api-docs", "graphql", "debug",
+];
+
+const NOT_HUMAN = [
+  "bot", "crawler", "spider", "slurp", "archiver", "scraper", "externalagent", "extended", "headless",
+];
+
+const asciiLower = (s: string) => s.replace(/[A-Z]+/g, (c) => c.toLowerCase());
+
+function agentStem(uaL: string): string {
+  const match = /([a-z0-9]+)-(?:user|externalfetcher)/.exec(uaL);
+  return match ? match[1] : "";
+}
+
+function refererStem(refL: string): string {
+  const match = /https?:\/\/(?:www\.)?([^/.:;\s]+)/.exec(refL);
+  return match ? match[1] : "";
+}
+
+function refStem(ip: string, ua: string, referer: string): string | null {
+  if (!ip) return null;
+  const uaL = asciiLower(ua);
+  const fetcher = uaL.includes("-user") || uaL.includes("-externalfetcher");
+  if ((!fetcher && (referer === "" || referer === "-")) || NOT_HUMAN.some((w) => uaL.includes(w))) {
+    return null;
+  }
+  const stem = (fetcher ? agentStem(uaL) : "") || refererStem(asciiLower(referer));
+  return stem || null;
+}
+
+const isNewProbeUrl = (url: string) => {
+  if (!url) return false;
+  const lower = asciiLower(url);
+  return NEW_PROBE_TOKENS.some((token) => lower.includes(token));
+};
+
+function isDeepUrl(url: string): boolean {
+  if (!url.startsWith("/") || url.includes(".")) return false;
+  let slashes = 0;
+  for (let i = 0; i < url.length; i++) {
+    if (url.charCodeAt(i) === 47 && ++slashes >= 3) return true;
+  }
+  return false;
+}
+
+function staleChromeMajor(ua: string): number | null {
+  const lower = asciiLower(ua);
+  if (!lower.includes("chrome") || lower.includes("bot") || lower.includes("crawler") || lower.includes("spider")) {
+    return null;
+  }
+  const idx = ua.indexOf("Chrome/");
+  if (idx < 0) return null;
+  const rest = ua.slice(idx + "Chrome/".length);
+  const dot = rest.indexOf(".");
+  if (dot <= 0) return null;
+  const digits = rest.slice(0, dot);
+  if (!/^\d+$/.test(digits)) return null;
+  const major = Number(digits);
+  return Number.isSafeInteger(major) && major < 131 ? major : null;
+}
 
 const PARQUET_KIND_POLICY = { boolean: true, int32: false, float32: false } as const;
 
@@ -114,13 +195,24 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
     const protos = new Map<string, RollupAgg>();
     const oips = new Map<string, RollupAgg>();
     const fields = new Map<string, Map<string, number>>(INSIGHTS_RESIDUAL_FIELDS.map((field) => [field, new Map()]));
+    const refStemCounts = new Map<string, number>();
     const fieldIpSketches = new Map<string, Map<string, Hll>>(IP_SKETCH_FIELDS.map((field) => [field, new Map()]));
     const insUrl = new Map<string, RollupAgg>();
     const insIp = new Map<string, RollupAgg>();
     const insIpWin = new Map<string, RollupAgg>();
+    const staleBrowser = new Map<string, RollupAgg>();
+    const ipLs = new Map<string, RollupAgg>();
+    const ipOdc = new Map<string, RollupAgg>();
+    const ipCa = new Map<string, RollupAgg>();
+    const ipSh = new Map<string, RollupAgg>();
+    const rfdJa4 = new Map<string, RollupAgg>();
+    const rfdJa3 = new Map<string, RollupAgg>();
     const latCity = new Map<string, RollupAgg>();
     const latPop = new Map<string, RollupAgg>();
+    const latMetroDr = new Map<string, RollupAgg>();
+    const latAsnMetro = new Map<string, RollupAgg>();
     const insAsn = new Map<string, RollupAgg>();
+    const insAsnCTypeMix = new Map<string, RollupAgg>();
     const urls = new Map<string, RollupAgg>();
     const shieldRoutes = new Map<string, RollupAgg>();
     return {
@@ -142,11 +234,21 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
         const status = int("status");
         const elapsedCol = int("elapsed");
         const ostCol = int("ost");
+        const tcpRttCol = columns.get("tcp_rtt") ?? empty;
         const ottfbCol = columns.get("ottfb") ?? empty;
         const ttfbCol = columns.get("ttfb") ?? empty;
+        const connReqsCol = columns.get("conn_requests") ?? empty;
+        const deliveryRateCol = columns.get("delivery_rate") ?? empty;
+        const tcpiDeliveryRateCol = columns.get("tcpi_delivery_rate") ?? empty;
+        const metroCol = columns.get("metro") ?? empty;
         const edgeCol = column("edge", "b");
-        const [cache, ip, plainCountry, plainCity, region, pop, pType, protocol, protoCol, oipCol, wafSigCol, ridCol, pridCol] =
-          ["cache", "ip", "country", "city", "region", "pop", "p_type", "protocol", "proto", "oip", "waf_sig", "rid", "prid"].map(str);
+        const [
+          cache, ip, plainCountry, plainCity, region, pop, pType, protocol, protoCol,
+          oipCol, wafSigCol, ridCol, pridCol, uaCol, refererCol, ja4Col, ja3Col, edgeSidCol, cTypeCol, cSpeedCol,
+        ] = [
+          "cache", "ip", "country", "city", "region", "pop", "p_type", "protocol", "proto",
+          "oip", "waf_sig", "rid", "prid", "ua", "referer", "ja4", "ja3", "edge_sid", "c_type", "c_speed",
+        ].map(str);
         const geoCountry = str("geo_country");
         const geoCity = str("geo_city");
         const urlKind = kinds.get("url") ?? null;
@@ -160,11 +262,12 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
           kind: kinds.get(field) ?? null,
           values: columns.get(field) ?? empty,
         }));
-        const sketchCols = IP_SKETCH_FIELDS.map((field) => ({
+        const sketchCols = (["tls_ciphers_sha", "ja4", "ja3"] as const).map((field) => ({
           sketches: fieldIpSketches.get(field)!,
           kind: kinds.get(field) ?? null,
           values: columns.get(field) ?? empty,
         }));
+        const refStemSketches = fieldIpSketches.get(REF_STEM)!;
         const wafCounts = fields.get("waf_sig_ind")!;
         const nonEmpty = (v: string | null | undefined) => (v ? v : null);
         const shields = new Map<string, Array<{ pop: string; us: number | null }>>();
@@ -229,6 +332,38 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
           }
 
           const addr = nonEmpty(ip[i]);
+          const uaVal = nonEmpty(uaCol[i]);
+          if (uaVal !== null) {
+            const major = staleChromeMajor(uaVal);
+            if (major !== null) {
+              const sb = aggOf(staleBrowser, `Chrome ${major}`);
+              sb.requests += 1;
+              if (addr !== null) (sb.sketches.authPath ??= new Hll()).add(addr);
+            }
+          }
+
+          const proxy = nonEmpty(pType[i]);
+          if (proxy !== "hosting") {
+            const asnNum = toFiniteNumber(asn[i]);
+            const rfdAsnKey = asnNum !== null && Number.isSafeInteger(asnNum)
+              ? String(asnNum)
+              : fieldKey(asnKind, asn[i]);
+            const fpJa4 = nonEmpty(ja4Col[i]);
+            if (fpJa4 !== null) {
+              const agg = aggOf(rfdJa4, fpJa4);
+              agg.requests += 1;
+              if (addr !== null) (agg.sketches.authPath ??= new Hll()).add(addr);
+              if (rfdAsnKey !== null && rfdAsnKey !== "") (agg.sketches.notFoundPath ??= new Hll()).add(rfdAsnKey);
+            }
+            const fpJa3 = nonEmpty(ja3Col[i]);
+            if (fpJa3 !== null) {
+              const agg = aggOf(rfdJa3, fpJa3);
+              agg.requests += 1;
+              if (addr !== null) (agg.sketches.authPath ??= new Hll()).add(addr);
+              if (rfdAsnKey !== null && rfdAsnKey !== "") (agg.sketches.notFoundPath ??= new Hll()).add(rfdAsnKey);
+            }
+          }
+
           if (addr !== null) {
             for (const { sketches, kind, values } of sketchCols) {
               const key = fieldKey(kind, values[i]);
@@ -240,6 +375,16 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
                 }
                 hll.add(addr);
               }
+            }
+            const stem = refStem(addr, uaVal ?? "", refererCol[i] ?? "");
+            if (stem !== null) {
+              refStemCounts.set(stem, (refStemCounts.get(stem) ?? 0) + 1);
+              let hll = refStemSketches.get(stem);
+              if (!hll) {
+                hll = new Hll();
+                refStemSketches.set(stem, hll);
+              }
+              hll.add(addr);
             }
             const win = aggOf(insIpWin, addr);
             win.ipTotalReqs += 1;
@@ -263,6 +408,33 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
               x.requests += 1;
               if (target !== null) (win.sketches.notFoundPath ??= new Hll()).add(target);
             }
+            if (target !== null && isNewProbeUrl(target)) {
+              const ls = aggOf(ipLs, addr);
+              ls.requests += 1;
+              (ls.sketches.authPath ??= new Hll()).add(target);
+              (ls.hists.elapsed ??= new Histogram()).add(Math.floor(t / 1000));
+            }
+            if (target !== null && isDeepUrl(target)) {
+              const ref = refererCol[i];
+              if (ref == null || ref === "" || ref === "-") {
+                const odc = aggOf(ipOdc, addr);
+                odc.requests += 1;
+                (odc.sketches.authPath ??= new Hll()).add(target);
+              }
+            }
+            const cr = toFiniteNumber(connReqsCol[i]);
+            if (cr !== null && cr > 0) {
+              const ca = aggOf(ipCa, addr);
+              ca.requests += 1;
+              ca.elapsedSum += cr;
+              (ca.hists.elapsed ??= new Histogram()).add(Math.round(cr));
+            }
+            const sid = nonEmpty(edgeSidCol[i]);
+            if (sid !== null) {
+              const sh = aggOf(ipSh, addr);
+              sh.requests += 1;
+              (sh.sketches.authPath ??= new Hll()).add(sid);
+            }
           }
 
           const latCityName = nonEmpty(plainCity[i]);
@@ -277,12 +449,38 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
             x.requests += 1;
             addElapsed(x, elapsed);
           }
-          const proxy = nonEmpty(pType[i]);
+          const metroRaw = toFiniteNumber(metroCol[i]);
+          const metroInt = metroRaw !== null ? Math.trunc(metroRaw) : null;
+          if (metroInt !== null && metroInt > 0 && metroInt === metroRaw && Number.isSafeInteger(metroInt)) {
+            const dr = toFiniteNumber(deliveryRateCol[i]) ?? toFiniteNumber(tcpiDeliveryRateCol[i]);
+            if (dr !== null && dr > 0) {
+              const drI = Math.round(dr);
+              if (drI > 0) {
+                const x = aggOf(latMetroDr, String(metroInt));
+                x.requests += 1;
+                addElapsed(x, drI);
+              }
+            }
+            if (plainCountry[i] === "US") {
+              const asnNum = toFiniteNumber(asn[i]);
+              const rtt = toFiniteNumber(tcpRttCol[i]);
+              if (asnNum !== null && Number.isSafeInteger(asnNum) && rtt !== null && rtt > 0) {
+                const x = aggOf(latAsnMetro, JSON.stringify([asnNum, metroInt]));
+                x.requests += 1;
+                addElapsed(x, Math.round(rtt));
+              }
+            }
+          }
           const asnKey = proxy === null ? null : fieldKey(asnKind, asn[i]);
           if (asnKey !== null) {
             const x = aggOf(insAsn, asnKey);
             x.requests += 1;
             if (proxy === "hosting") x.count += 1;
+          }
+          const cType = nonEmpty(cTypeCol[i]);
+          if (cType !== null) {
+            const x = aggOf(insAsnCTypeMix, JSON.stringify([cType, nonEmpty(cSpeedCol[i])]));
+            x.requests += 1;
           }
 
           const ottfbUs = toNumber(ottfbCol[i]);
@@ -317,6 +515,7 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
         }
       },
       finish(): Rollup {
+        if (refStemCounts.size > 0) fields.set(REF_STEM, refStemCounts);
         const dims = new Map<string, Map<string, RollupAgg>>([["city", cities], ["proto", protos]]);
         if (oips.size > 0) dims.set("oip", oips);
         return {
@@ -328,9 +527,24 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
           truncated: new Set(),
           groups: new Map([
             ["ins_url", new Map([["url", insUrl]])],
-            ["ins_ip", new Map([["ip", insIp], ["ip_win", insIpWin]])],
-            ["ins_lat", new Map([["city", latCity], ["pop", latPop]])],
-            ["ins_asn", new Map([["asn", insAsn]])],
+            ["ins_ip", new Map([
+              ["ip", insIp],
+              ["ip_win", insIpWin],
+              ["stale_browser", staleBrowser],
+              ["ip_ls", ipLs],
+              ["ip_odc", ipOdc],
+              ["ip_ca", ipCa],
+              ["ip_sh", ipSh],
+              ["rfd_ja4", rfdJa4],
+              ["rfd_ja3", rfdJa3],
+            ])],
+            ["ins_lat", new Map([
+              ["city", latCity],
+              ["pop", latPop],
+              ["metro_dr", latMetroDr],
+              ["asn_metro", latAsnMetro],
+            ])],
+            ["ins_asn", new Map([["asn", insAsn], ["c_type_mix", insAsnCTypeMix]])],
             ["urls", new Map([["url", urls]])],
             ["shield_routes", new Map([["route", shieldRoutes]])],
           ]),

@@ -58,7 +58,6 @@ afterEach(() => {
 describe("answerFromRollup", () => {
   it.each([
     ["/api/network-health", health, source, networkFromRollup],
-    ["/api/network/pop-health", range, source, networkFromRollup],
     ["/api/network-health", { ...range, sections: ["buckets", "cities", "map_buckets"], map_asn: "all", bucket_seconds: 3600 },
       source, networkFromRollup],
     ["/api/network-quality", { ...range, region_country: "US" }, source, networkFromRollup],

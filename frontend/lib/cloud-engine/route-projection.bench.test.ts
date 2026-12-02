@@ -165,7 +165,7 @@ const NETWORK_PAGE: [string, Record<string, unknown>][] = [
   ["/api/network-health", { bucket_seconds: 3600, top_n: 30, map_asn: "all", sections: ["buckets", "cities", "map_buckets"] }],
   ["/api/network-quality", { region_country: "US", quality_parts: ["throughput", "region", "asn_client"],
     quality_asns: Array.from({ length: 100 }, (_, i) => 64500 + i) }],
-  ["/api/network/pop-health", {}],
+  ["/api/network/bundle", { sections: ["pop_health"] }],
   ["/api/network/bundle", { sections: ["transport"], bucket_seconds: 300, top_n: 30, map_asn: "all", region_country: "US" }],
 ];
 

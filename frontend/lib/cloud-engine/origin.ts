@@ -743,8 +743,6 @@ export const ORIGIN_SCAN_COLUMNS = {
   aggregates: [...ORIGIN_LATENCY_COLUMNS, "cache", "ottlb", "elapsed", "ost", "obytes", "edge", "url", "pop", "oip"],
 } as const;
 
-const ORIGIN_AGGREGATE_ROUTES = new Set(["aggregates", "timeseries", "slow-urls"]);
-
 function filterFields(filters: unknown): string[] | null {
   if (filters == null || filters === "") return [];
   if (typeof filters !== "object" || Array.isArray(filters)) return null;
@@ -766,25 +764,16 @@ function originSectionColumns(sections: readonly string[], body: Record<string, 
   return sections.flatMap((section) => columns[section] ?? ORIGIN_SCAN_COLUMNS.aggregates);
 }
 
-const ORIGIN_ROUTE_SECTIONS: Record<string, string> = {
-  timeseries: "timeseries", "slow-urls": "slow_urls",
-};
-
-/** The columns a projected /api/origin load needs, or null when the route or filters can't name theirs. */
+/** The columns a projected /api/origin/aggregates load needs, or null when the route or filters can't name theirs. */
 export function originScanColumns(pathname: string, body: Record<string, unknown>): string[] | null {
-  const route = pathname.replace(/^\/api\/origin\//, "");
-  const sections = route === "aggregates"
-    ? Array.isArray(body.sections) && body.sections.length > 0 ? body.sections.map(String) : null
-    : ORIGIN_ROUTE_SECTIONS[route] ? [ORIGIN_ROUTE_SECTIONS[route]] : null;
+  if (pathname !== "/api/origin/aggregates") return null;
+  const sections = Array.isArray(body.sections) && body.sections.length > 0 ? body.sections.map(String) : null;
   const base = sections
-    ? ["timestamp", "ts_ms", ...originSectionColumns(sections, body,
-      (route === "timeseries" ? body.metric ?? body.timeseries_metric : body.timeseries_metric) === "ttlb")]
-    : ORIGIN_AGGREGATE_ROUTES.has(route)
-      ? ORIGIN_SCAN_COLUMNS.aggregates
-      : null;
+    ? ["timestamp", "ts_ms", ...originSectionColumns(sections, body, body.timeseries_metric === "ttlb")]
+    : ORIGIN_SCAN_COLUMNS.aggregates;
   const filters = filterFields(body.filters);
   const custom = filterFields(body.custom_filters);
-  if (!base || !filters || !custom) return null;
+  if (!filters || !custom) return null;
   return [...new Set([...base, ...filters, ...custom])];
 }
 
@@ -1404,38 +1393,6 @@ export async function handleOriginRequestChunked(
   if (pathname === "/api/origin/aggregates") {
     return jsonResp(await queryOriginAggregatesChunked(body, streamChunks, request.signal));
   }
-  if (pathname === "/api/origin/timeseries") {
-    const res = await queryOriginAggregatesChunked(
-      {
-        ...body,
-        timeseries_metric:
-          (body.metric as "ttfb" | "ttlb" | undefined) ??
-          (body.timeseries_metric as "ttfb" | "ttlb" | undefined) ??
-          "ttfb",
-        timeseries_percentile:
-          (body.percentile as "p50" | "p95" | "p99" | undefined) ??
-          (body.timeseries_percentile as "p50" | "p95" | "p99" | undefined) ??
-          "p95",
-        sections: ["timeseries"],
-      },
-      streamChunks,
-      request.signal,
-    );
-    return jsonResp(res.timeseries);
-  }
-  if (pathname === "/api/origin/slow-urls") {
-    const res = await queryOriginAggregatesChunked(
-      {
-        ...body,
-        slow_urls_limit: Number(body.limit ?? body.slow_urls_limit ?? 20),
-        slow_urls_min_requests: Number(body.min_requests ?? body.slow_urls_min_requests ?? 50),
-        sections: ["slow_urls"],
-      },
-      streamChunks,
-      request.signal,
-    );
-    return jsonResp(res.slow_urls);
-  }
   return null;
 }
 
@@ -1449,7 +1406,7 @@ export async function handleOriginRequest(
   const pathname = pathArg ?? url.pathname;
   const method = (request.method || "GET").toUpperCase();
 
-  if (!pathname.startsWith("/api/origin/")) {
+  if (pathname !== "/api/origin/aggregates") {
     return null;
   }
   if (method !== "POST" && method !== "GET") {
@@ -1462,44 +1419,6 @@ export async function handleOriginRequest(
       ? ((await request.clone().json().catch(() => ({}))) as Record<string, unknown>)
       : {};
 
-  if (pathname === "/api/origin/aggregates") {
-    const res = await queryOriginAggregates(body, request.signal, executor);
-    return jsonResp(res);
-  }
-  if (pathname === "/api/origin/timeseries") {
-    const res = await queryOriginAggregates(
-      {
-        ...body,
-        timeseries_metric:
-          (body.metric as "ttfb" | "ttlb" | undefined) ??
-          (body.timeseries_metric as "ttfb" | "ttlb" | undefined) ??
-          "ttfb",
-        timeseries_percentile:
-          (body.percentile as "p50" | "p95" | "p99" | undefined) ??
-          (body.timeseries_percentile as "p50" | "p95" | "p99" | undefined) ??
-          "p95",
-        sections: ["timeseries"],
-      },
-      request.signal,
-      executor,
-    );
-    return jsonResp(res.timeseries);
-  }
-  if (pathname === "/api/origin/slow-urls") {
-    const res = await queryOriginAggregates(
-      {
-        ...body,
-        slow_urls_limit: Number(body.limit ?? body.slow_urls_limit ?? 20),
-        slow_urls_min_requests: Number(
-          body.min_requests ?? body.slow_urls_min_requests ?? 50,
-        ),
-        sections: ["slow_urls"],
-      },
-      request.signal,
-      executor,
-    );
-    return jsonResp(res.slow_urls);
-  }
-
-  return null;
+  const res = await queryOriginAggregates(body, request.signal, executor);
+  return jsonResp(res);
 }

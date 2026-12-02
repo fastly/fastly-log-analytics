@@ -234,6 +234,7 @@ export function _coalesced_ip_security_aggregates(
   tableName = "requests",
   windowStartIso = "1970-01-01T00:00:00Z",
   columns?: ReadonlySet<string>,
+  windowOnly = false,
 ): string {
   const tbl = requireSafeIdent(tableName, "tableName");
   const wEsc = escapeSqlLiteral(windowStartIso);
@@ -285,7 +286,7 @@ export function _coalesced_ip_security_aggregates(
       PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY "conn_requests") FILTER (WHERE is_b AND "conn_requests" > 0) AS ca_b_p95
     FROM base
     GROUP BY "ip"
-    HAVING COUNT(*) FILTER (WHERE is_w) >= 5 OR COUNT(*) FILTER (WHERE is_sensitive) >= 5
+    HAVING COUNT(*) FILTER (WHERE is_w) >= 5 OR COUNT(*) FILTER (WHERE is_sensitive) >= ${windowOnly ? 1 : 5}
   `;
 }
 
@@ -526,6 +527,7 @@ export function _coalesced_asn_metro_aggregates(
   tableName = "requests",
   windowStartIso = "1970-01-01T00:00:00Z",
   columns?: ReadonlySet<string>,
+  windowOnly = false,
 ): string {
   if (columns && (!columns.has("asn") || !columns.has("metro") || !columns.has("tcp_rtt") || !columns.has("country"))) {
     return "SELECT NULL::BIGINT AS asn WHERE FALSE";
@@ -542,19 +544,21 @@ export function _coalesced_asn_metro_aggregates(
     )
     SELECT "asn", "metro",
       PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY "tcp_rtt") FILTER (WHERE is_w) / 1000.0 AS w_med,
-      PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY "tcp_rtt") FILTER (WHERE is_b) / 1000.0 AS b_med,
+      ${windowOnly ? "0.0" : `PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY "tcp_rtt") FILTER (WHERE is_b) / 1000.0`} AS b_med,
       COUNT(*) FILTER (WHERE is_w) AS w_total,
-      COUNT(*) FILTER (WHERE is_b) AS b_total
+      ${windowOnly ? "0::BIGINT" : "COUNT(*) FILTER (WHERE is_b)"} AS b_total
     FROM base
     GROUP BY "asn", "metro"
-    HAVING COUNT(*) FILTER (WHERE is_w) >= 20
+    ${windowOnly
+      ? "HAVING COUNT(*) FILTER (WHERE is_w) >= 20 ORDER BY w_med DESC"
+      : `HAVING COUNT(*) FILTER (WHERE is_w) >= 20
       AND COUNT(*) FILTER (WHERE is_b) >= 50
       AND PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY "tcp_rtt") FILTER (WHERE is_w) / 1000.0 >=
           PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY "tcp_rtt") FILTER (WHERE is_b) / 1000.0 * 1.5
       AND PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY "tcp_rtt") FILTER (WHERE is_w) / 1000.0 -
           PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY "tcp_rtt") FILTER (WHERE is_b) / 1000.0 >= 20
     ORDER BY (w_med - b_med) DESC
-    LIMIT 15
+    LIMIT 15`}
   `;
 }
 

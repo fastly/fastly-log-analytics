@@ -4,8 +4,6 @@
  * Parity with `backend/routers/security.py`, `backend/high_scale/security.py`,
  * `backend/repositories/security/watchdog.py`, and `backend/repositories/utils/response_shaping/domains.py` + `asn.py`:
  * - POST `/api/security/aggregates` and POST/GET `/api/security/bundle`
- * - POST `/api/security/top-bots`
- * - POST `/api/security/proxies`
  * - GET `/api/security/threat-intel`
  * - GET `/api/security/proxies/export` (`format=fastly-acl` with `"ip,comment"` and `format=plain`)
  */
@@ -1874,7 +1872,7 @@ export async function handleSecurityRequest(
 ): Promise<Response | null> {
   const parsedUrl = url ?? new URL(req.url, "http://localhost");
   const pathname = (path ?? parsedUrl.pathname).replace(/\/+$/, "");
-  if (/^\/api\/security\/(?:aggregates|bundle|top-bots|proxies(?:\/export)?|threat-intel)$/.test(pathname)) {
+  if (/^\/api\/security\/(?:aggregates|bundle|proxies\/export|threat-intel)$/.test(pathname)) {
     context ??= getDuckDBEngine().readContext();
   }
 

@@ -134,7 +134,7 @@ const PAGE_REQUESTS: [string, string, NetworkQueryParams][] = [
     sections: ["summary", "leaderboard", "metro_leaderboard", "heatmap", "buckets", "cities", "map_buckets"] }],
   ["shielding", "/api/network-health", { bucket_seconds: 3600, top_n: 30, map_asn: "all", sections: ["shielding_analysis"] }],
   ["quality", "/api/network-quality", { region_country: "US" }],
-  ["pop-health", "/api/network/pop-health", {}],
+  ["pop-health", "/api/network/bundle", { sections: ["pop_health"] }],
   ["transport", "/api/network/bundle", { sections: ["transport"], bucket_seconds: 300, top_n: 30, map_asn: "all", region_country: "US" }],
 ];
 

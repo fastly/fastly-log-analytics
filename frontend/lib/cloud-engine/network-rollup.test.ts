@@ -437,13 +437,14 @@ describe("networkFromRollup", () => {
     fixtureSource([fixturePage(RAW)], buffers, { json: [], files: [] }, [fixturePage(summaries)]);
   const health = { start_time: new Date(T0).toISOString(), end_time: new Date(T1).toISOString(), sections: SECTIONS };
 
-  it("answers unfiltered health and PoP reads from summaries without reading raw files", async () => {
+  it("answers unfiltered health and PoP bundle reads from summaries without reading raw files", async () => {
     const s = source();
     const served = await networkFromRollup("/api/network-health", health, s) as { summary: { total_requests: number } };
     const direct = networkHealthFromRollup(await rollupOf(WINDOWS), {})!;
     expect(served.summary.total_requests).toBe(direct.summary.total_requests);
-    const pops = await networkFromRollup("/api/network/pop-health", { start_time: T0, end_time: T1 }, s);
-    expect(pops).toMatchObject({ total_pops: popHealthFromRollup(await rollupOf(WINDOWS)).total_pops });
+    const pops = await networkFromRollup("/api/network/bundle", { start_time: T0, end_time: T1, sections: ["pop_health"] }, s);
+    expect(pops).toMatchObject({ pop_health: popHealthFromRollup(await rollupOf(WINDOWS)).data });
+    expect(await networkFromRollup("/api/network/pop-health", { start_time: T0, end_time: T1 }, s)).toBeNull();
     expect(s.log.files.every((key) => WINDOWS.some((f) => f.key === key))).toBe(true);
   });
 
@@ -454,7 +455,7 @@ describe("networkFromRollup", () => {
     expect([served.network_health, served.pop_health, served.quality]).toEqual([null, null, null]);
     expect(s.log.files.length).toBeGreaterThan(0);
     expect(s.log.files.every((key) => WINDOWS.some((f) => f.key === key))).toBe(true);
-    const both = await networkFromRollup("/api/network/bundle", { ...health, sections: ["summary", "transport"] }, source()) as
+    const both = await networkFromRollup("/api/network/bundle", { ...health, sections: ["summary", "transport"] }, source()) as unknown as
       Record<string, { total_requests?: number; summary?: { total_requests: number } }>;
     expect(both.transport.total_requests).toBe(both.network_health.summary!.total_requests);
   });

@@ -725,7 +725,7 @@ export function networkRollupEligible(path: string, params: NetworkQueryParams):
   if (hasAnyNetworkFilter(params)) return false;
   if (path === "/api/network/bundle") return canServeBundleFromRollup(params.sections);
   if (path === "/api/network-health") return canServeHealthFromRollup(params.sections, params.map_asn);
-  return path === "/api/network/pop-health" || path === "/api/network-quality";
+  return path === "/api/network-quality";
 }
 
 /**
@@ -818,5 +818,5 @@ export async function networkFromRollup(
     return networkBundle(core, null, sections.includes("pop_health") ? popHealthFromRollup(result) : null, transport);
   }
   if (path === "/api/network-quality") return qualityFromRollup(result, params);
-  return path === "/api/network-health" ? healthFromRollup(result, params) : popHealthFromRollup(result);
+  return healthFromRollup(result, params);
 }

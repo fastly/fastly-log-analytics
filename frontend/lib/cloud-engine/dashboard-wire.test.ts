@@ -103,7 +103,6 @@ describe("Cloud dashboard response contract", () => {
     ["4xx", [0, 1]],
     ["5xx", [0, 1]],
     ["hit_rate", [100, 50]],
-    ["error_rate", [0, 100]],
     ["bandwidth", [100, 500]],
   ])("measures one-second %s buckets from raw events", async (metric, values) => {
     const engine = getDuckDBEngine();
@@ -430,5 +429,43 @@ describe("Cloud dashboard response contract", () => {
       { time: new Date(t0).toISOString(), value: 80, category: null },
     ]);
     expect(ensureCloudRange).not.toHaveBeenCalled();
+
+    // chartQuery on /dashboard sends POST /api/dashboard/aggregates with fields: [],
+    // include_time_series: true, include_map_data: false -> must hit filtered_rollups without runInWorker or ensureCloudRange.
+    vi.mocked(runInWorker).mockClear();
+    const chartRes = await handleCloudAnalyticalRequest(new Request("http://localhost/api/dashboard/aggregates", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-service-id": "svc-1" },
+      body: JSON.stringify({
+        start_time: hour.start,
+        end_time: hour.end,
+        chart_interval: "5 minutes",
+        chart_metric: "requests",
+        fields: [],
+        include_time_series: true,
+        include_map_data: false,
+        filters: { status: { mode: "include", values: ["200"] } },
+      }),
+    }));
+    expect(chartRes?.status).toBe(200);
+    const chartBody = await chartRes!.json();
+    expect(chartBody.time_series).toEqual([
+      { time: new Date(t0).toISOString(), value: 80, category: null },
+    ]);
+    expect(chartBody.total_rows).toBe(80);
+    expect(ensureCloudRange).not.toHaveBeenCalled();
+    expect(runInWorker).not.toHaveBeenCalled();
+
+    const errMetricRes = await handleCloudAnalyticalRequest(new Request("http://localhost/api/dashboard/aggregates", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        start_time: hour.start,
+        end_time: hour.end,
+        chart_interval: "5 minutes",
+        chart_metric: "error_rate",
+      }),
+    }));
+    expect(errMetricRes?.status).toBe(400);
   });
 });

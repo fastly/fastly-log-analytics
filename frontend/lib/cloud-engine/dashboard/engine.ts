@@ -60,7 +60,7 @@ import {
 
 export type Scalar = string | number | boolean;
 
-/** The summary groups and columns `decodeSummary` reads. */
+/** The summary groups and columns `readDashboardSummaryViaRollup` reads. */
 export const DASHBOARD_SUMMARY_SPEC = defineSummarySpec({
   groups: ["overview", "time_series", "field_totals", "all_fields"],
   columns: [...SUMMARY_COLUMNS, "ip_sketch"],

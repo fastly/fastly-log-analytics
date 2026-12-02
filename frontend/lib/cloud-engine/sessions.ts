@@ -88,7 +88,6 @@ export type SessionSummaryRow = Schema<"Session"> & CloudSessionExtensions & {
 type GeneratedSessionsResponse = Schema<"SessionsResponse">;
 
 export interface CloudSessionsResponseExtensions {
-  raw_window?: { data_from: string; data_through: string };
   total_scope?: "full" | "loaded_slice";
 }
 

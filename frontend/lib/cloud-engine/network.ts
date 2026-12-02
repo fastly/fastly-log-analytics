@@ -516,7 +516,6 @@ export function networkScans(path: string, sections: unknown): NetworkScan[] | n
     : !bundle || wantShielding(list) ? ["shielding"] : [];
   if (path === "/api/network-health") return health(false);
   if (path === "/api/network-quality") return ["quality"];
-  if (path === "/api/network/pop-health") return ["pop_health"];
   if (path !== "/api/network/bundle" || !list?.length) return ["health", "shielding", "quality", "pop_health", "transport"];
   return [...health(true), ...(["quality", "pop_health", "transport"] as const).filter((scan) => list.includes(scan))];
 }
@@ -1464,17 +1463,16 @@ export async function handleNetworkRequestChunked(
   params: NetworkQueryParams,
   streamChunks: (onChunk: (read: DuckDBReadContext) => Promise<void>) => Promise<void>,
 ) {
-  const isBundle = path.includes("/api/network/bundle") || (!path.includes("/api/network-health") && !path.includes("/api/network-quality") && !path.includes("/api/network/pop-health"));
+  const isBundle = path.includes("/api/network/bundle") || (!path.includes("/api/network-health") && !path.includes("/api/network-quality"));
   const isHealth = path.includes("/api/network-health");
   const isQuality = path.includes("/api/network-quality");
-  const isPopHealth = path.includes("/api/network/pop-health");
   const sections = params.sections?.length ? params.sections : null;
 
   const wantHealth = isHealth || (isBundle && (!sections || wantCore(sections) || wantShielding(sections)));
   const wantHealthCore = isHealth ? wantCore(sections ?? undefined) : (isBundle && (!sections || wantCore(sections)));
   const wantHealthShield = isHealth ? wantShielding(sections ?? undefined) : (isBundle && (!sections || wantShielding(sections)));
   const wantQuality = isQuality || (isBundle && (!sections || sections.includes("quality")));
-  const wantPopHealth = isPopHealth || (isBundle && (!sections || sections.includes("pop_health"))) || (isHealth && !sections?.length);
+  const wantPopHealth = (isBundle && (!sections || sections.includes("pop_health"))) || (isHealth && !sections?.length);
   const wantTransport = isBundle && (!sections || sections.includes("transport"));
 
   const qParts = isQuality ? qualityParts(params.quality_parts) : null;
@@ -2247,7 +2245,6 @@ export async function handleNetworkRequestChunked(
 
   if (isHealth) return finalizeHealth();
   if (isQuality) return finalizeQuality();
-  if (isPopHealth) return finalizePopHealth();
   return networkBundle(
     wantHealth ? finalizeHealth() : null,
     wantQuality ? finalizeQuality() : null,
@@ -2270,9 +2267,6 @@ export async function handleNetworkRequest(
   if (path.includes("/api/network-quality")) {
     const parts = qualityParts(params.quality_parts);
     return parts ? { quality_parts: await queryNetworkQualityParts(params, parts) } : queryNetworkQuality(params);
-  }
-  if (path.includes("/api/network/pop-health")) {
-    return queryPopHealth(params);
   }
   return queryNetworkBundle(params);
 }

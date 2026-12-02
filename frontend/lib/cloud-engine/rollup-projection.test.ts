@@ -131,7 +131,7 @@ const PAGES: Record<string, Page> = {
       network("/api/network-health", { sections: [...HEALTH, "cities", "map_buckets"] }),
       network("/api/network-health", { sections: ["cities", "map_buckets"] }),
       network("/api/network-quality", { region_country: "US" }),
-      network("/api/network/pop-health", {}),
+      network("/api/network/bundle", { sections: ["pop_health"] }),
       network("/api/network-health", { sections: ["shielding_analysis"] }),
     ],
   },

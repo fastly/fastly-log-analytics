@@ -842,10 +842,6 @@ describe("IP detectors from the window's ins_ip", () => {
       "repeated_patterns",
       "repeated_patterns_fp",
       "impossible_distance",
-      "connection_abuse",
-      "connection_type_mix",
-      "session_harvesting",
-      "residential_fingerprint_dispersion",
     ]);
     expect(result.deferred_detectors).not.toContain("credential_enumeration");
     expect(result.deferred_detectors).not.toContain("content_discovery");
@@ -861,11 +857,6 @@ describe("IP detectors from the window's ins_ip", () => {
       "repeated_patterns",
       "repeated_patterns_fp",
       "impossible_distance",
-      "connection_abuse",
-      "connection_type_mix",
-      "session_harvesting",
-      "crawler_disparity",
-      "residential_fingerprint_dispersion",
     ];
     const detected = await answer(20);
     expect(detected.deferred_detectors).toEqual(expectedRawDeferred);
@@ -2387,6 +2378,183 @@ describe("P2-5 summary-backed Insights detectors", () => {
       ))!;
       expect(truncRes.deferred_detectors).toContain("session_harvesting");
       expect(truncRes.deferred_detectors).toContain("new_probe_urls");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("preserves P2-5 keys across open-hour residual raw merge in Tier 1 and evaluates them in Tier 2 without needless deferral", async () => {
+    const W2 = END + HOUR;
+    const bKey = "processed/summary_bundle/request/year=2030/month=01/day=02/hour_bundle=00-c1-n1000-hp25m.parquet";
+    const wSumKey = "processed/summary_bundle/request/year=2030/month=01/day=02/hour_bundle=01-c1-n1000-hp25mw.parquet";
+    const openRawKey = "processed/request/year=2030/month=01/day=02/hour=02/window=open.parquet";
+
+    const bBuf = writeSummaryParquet([
+      ...basePresenceRows(1000),
+      { bundle: "ins_asn", bucket: W0, field: "c_type_mix", value: JSON.stringify(["residential", "broadband"]), requests: 90 },
+      { bundle: "ins_asn", bucket: W0, field: "c_type_mix", value: JSON.stringify(["cellular", "mobile"]), requests: 10 },
+      { bundle: "ins_lat", bucket: W0, field: "metro_dr", value: "501", requests: 60, elapsed_count: 60, elapsed_hist: makeHist(Array(60).fill(10_000_000)) },
+      { bundle: "ins_lat", bucket: W0, field: "asn_metro", value: JSON.stringify([15169, 501]), requests: 60, elapsed_count: 60, elapsed_hist: makeHist(Array(60).fill(20_000)) },
+      { bundle: "ins_ip", bucket: W0, field: "stale_browser", value: "Chrome 118", requests: 100, auth_path_sketch: makeHll(["10.0.0.1"]) },
+      { bundle: "ins_ip", bucket: W0, field: "ip_ca", value: "198.51.100.4", requests: 60, elapsed_sum: 600, elapsed_hist: makeHist(Array(60).fill(10)) },
+      { bundle: "ins_ip", bucket: W0, field: "ip_sh", value: "198.51.100.5", requests: 10, auth_path_sketch: makeHll(["s0", "s1"]) },
+      { bundle: "ins_ip", bucket: W0, field: "rfd_ja4", value: "t13_rfd", requests: 20, auth_path_sketch: makeHll(["10.1.0.1", "10.1.0.2"]), not_found_path_sketch: makeHll(["7018"]) },
+      { bundle: "all_fields", bucket: W0, field: "ua", value: "BadScraper/1.0", count: 10 },
+      { bundle: "all_fields_ip", bucket: W0, field: "_ref_stem", value: "badscraper", count: 1, ip_sketch: makeHll(["10.2.0.1"]) },
+    ]);
+    const wSumBuf = writeSummaryParquet([
+      ...basePresenceRows(100),
+      { bundle: "ins_asn", bucket: W1, field: "c_type_mix", value: JSON.stringify(["residential", "broadband"]), requests: 10 },
+    ]);
+    // Open-hour raw rows covering [END, W2): triggers low_and_slow, stale_browser, asn_metro, crawler_disparity, etc.
+    const rawRows: Array<{
+      ts: number; ip: string; status: number; url: string; ua: string; ref: string | null;
+      ja4: string; p_type: string | null; asn: number; country: string; metro: number;
+      dr: number; rtt: number; cr: number; sid: string; c_type: string; c_speed: string;
+    }> = [];
+    for (let i = 0; i < 60; i++) {
+      const isLs = i >= 35 && i < 41;
+      rawRows.push({
+        ts: isLs ? END + (i - 35) * 300_000 : END + i * 30_000,
+        ip: i < 35 ? `192.0.2.${i}` : "198.51.100.2",
+        status: 200,
+        url: isLs ? ["/.env", "/.git", "/admin", "/.env", "/.git", "/admin"][i - 35] : "/home",
+        ua: "BadScraper/1.0",
+        ref: null,
+        ja4: "t13_rfd",
+        p_type: null,
+        asn: 15169,
+        country: "US",
+        metro: 501,
+        dr: 1_000_000,
+        rtt: 80_000,
+        cr: i === 0 ? 120 : 10,
+        sid: `sess_${i}`,
+        c_type: "cellular",
+        c_speed: "mobile",
+      });
+    }
+    for (let i = 0; i < 600; i++) {
+      rawRows.push({
+        ts: END + 1000 + i,
+        ip: i % 2 === 0 ? "10.0.0.1" : "10.0.0.2",
+        status: 200,
+        url: "/index",
+        ua: "Mozilla/5.0 Chrome/118.0.0.0",
+        ref: "https://www.google.com/",
+        ja4: "t13_other",
+        p_type: null,
+        asn: 7018 + (i % 6),
+        country: "US",
+        metro: 501,
+        dr: 1_000_000,
+        rtt: 80_000,
+        cr: 5,
+        sid: "s_norm",
+        c_type: "cellular",
+        c_speed: "mobile",
+      });
+    }
+    const openRawBuf = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: rawRows.map((r) => new Date(r.ts)) },
+        { name: "ip", type: "STRING", data: rawRows.map((r) => r.ip) },
+        { name: "status", type: "INT64", data: rawRows.map((r) => BigInt(r.status)) },
+        { name: "url", type: "STRING", data: rawRows.map((r) => r.url) },
+        { name: "ua", type: "STRING", data: rawRows.map((r) => r.ua) },
+        { name: "referer", type: "STRING", data: rawRows.map((r) => r.ref) },
+        { name: "ja4", type: "STRING", data: rawRows.map((r) => r.ja4) },
+        { name: "p_type", type: "STRING", data: rawRows.map((r) => r.p_type) },
+        { name: "asn", type: "INT64", data: rawRows.map((r) => BigInt(r.asn)) },
+        { name: "country", type: "STRING", data: rawRows.map((r) => r.country) },
+        { name: "metro", type: "INT64", data: rawRows.map((r) => BigInt(r.metro)) },
+        { name: "delivery_rate", type: "INT64", data: rawRows.map((r) => BigInt(r.dr)) },
+        { name: "tcp_rtt", type: "INT64", data: rawRows.map((r) => BigInt(r.rtt)) },
+        { name: "conn_requests", type: "INT64", data: rawRows.map((r) => BigInt(r.cr)) },
+        { name: "edge_sid", type: "STRING", data: rawRows.map((r) => r.sid) },
+        { name: "c_type", type: "STRING", data: rawRows.map((r) => r.c_type) },
+        { name: "c_speed", type: "STRING", data: rawRows.map((r) => r.c_speed) },
+        { name: "resp_bytes", type: "INT64", data: rawRows.map(() => BigInt(100)) },
+      ],
+    });
+
+    const sumFiles = [
+      { key: bKey, start: new Date(W0).toISOString(), end: new Date(W1).toISOString(), size: bBuf.byteLength, rows: 1000, kind: "hour" as const, sources: 1 },
+      { key: wSumKey, start: new Date(W1).toISOString(), end: new Date(END).toISOString(), size: wSumBuf.byteLength, rows: 100, kind: "hour" as const, sources: 1 },
+    ];
+    const rawFiles = [
+      { key: openRawKey, start: new Date(END).toISOString(), end: new Date(W2).toISOString(), size: openRawBuf.byteLength, rows: rawRows.length },
+    ];
+    const bufs = { [bKey]: bBuf, [wSumKey]: wSumBuf, [openRawKey]: openRawBuf };
+    const src = {
+      ...fixtureSource([fixturePage(rawFiles)], bufs, { json: [], files: [] }, [fixturePage(sumFiles)]),
+      cacheScope: "p2-5-open-residual",
+    };
+
+    vi.useFakeTimers({ toFake: ["Date"], now: W2 });
+    try {
+      const tier1 = (await insightsFromRollup(
+        withSettings({ service_id: "example", window_size_hrs: 2, baseline_hours: 1, mask_ips: false, clamp_end: new Date(W2).toISOString(), earliest_log_at: new Date(W0).toISOString() }),
+        [],
+        src,
+        signal,
+      ))!;
+      for (const id of [
+        "crawler_disparity",
+        "connection_type_mix",
+        "metro_delivery_degradation",
+        "asn_metro_performance",
+        "stale_browser_version",
+        "low_and_slow",
+      ]) {
+        expect(tier1.deferred_detectors, id).not.toContain(id);
+        const card = tier1.insights.find((c) => c.id === id)!;
+        expect(card.placeholder, id).toBeFalsy();
+        expect(card.items.length, id).toBeGreaterThan(0);
+      }
+
+      // Tier 2: baseline from INSIGHTS_BASELINE_SUMMARY_SPEC + window DuckDB scan does NOT defer the 4 detectors.
+      const baselineRes = (await insightsBaselineFromRollup(
+        { service_id: "example", window_size_hrs: 1, baseline_hours: 1, clamp_end: new Date(END).toISOString() },
+        [],
+        src,
+        signal,
+      ))!;
+      const tier2Direct = rollupInsightsBaseline(insightsBaselineRollup(baselineRes), {
+        ip: [{ ip: "198.51.100.2", ls_hits: 6, ls_distinct: 3, ls_min_sec: END / 1000, ls_max_sec: END / 1000 + 1200 }],
+        city: [],
+        dimension: [],
+        asn: [],
+        scalar: [],
+        asnMetro: [{ asn: 15169, metro: 501, w_med: 80, w_total: 30 }],
+        staleBrowser: [{ label: "Chrome 118", w_reqs: 500, w_ips: 2 }],
+        crawlerDisparity: [{ label: "badscraper", sample_ua: "BadScraper/1.0", w_crawls: 60, w_referrals: 0, w_bytes: 0, crawls_per_referral: 60, baseline_crawls_per_referral: 0, bytes_per_referral: 0, baseline_bytes_per_referral: 0, bandwidth_share_pct: 0 }],
+      });
+      for (const id of ["crawler_disparity", "asn_metro_performance", "stale_browser_version", "low_and_slow"]) {
+        expect(tier2Direct.source.deferred.has(id), id).toBe(false);
+      }
+      expect(tier2Direct.rows.asnMetro?.[0]).toMatchObject({ b_total: 60, b_med: 20 });
+      expect(tier2Direct.rows.staleBrowser?.[0]).toMatchObject({ b_reqs: 100 });
+      expect(tier2Direct.rows.crawlerDisparity?.[0]).toMatchObject({ baseline_crawls_per_referral: 10 });
+
+      const engine = new ParquetEngine();
+      const lease = engine.lease([]);
+      try {
+        await lease.ingestFile(openRawKey, `${openRawKey}.parquet`, openRawBuf);
+        const tier2 = await queryCloudInsights(
+          { service_id: "example", window_size_hrs: 1, baseline_hours: 1, clamp_end: new Date(W2).toISOString() },
+          { signal, maskIps: false, filters: [], engine: lease.readContext(), baseline: baselineRes },
+        );
+        for (const id of ["crawler_disparity", "asn_metro_performance", "stale_browser_version", "low_and_slow"]) {
+          expect(tier2.deferred_detectors, id).not.toContain(id);
+          const card = tier2.insights.find((c) => c.id === id)!;
+          expect(card.placeholder, id).toBeFalsy();
+          expect(card.items.length, id).toBeGreaterThan(0);
+        }
+      } finally {
+        lease.release();
+        await engine.reset();
+      }
     } finally {
       vi.useRealTimers();
     }

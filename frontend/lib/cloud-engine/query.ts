@@ -1,7 +1,7 @@
 /**
  * Cloud Engine handlers for Page 15 SQL Query Console (`/query`):
  * - `POST /api/query`
- * - `GET /api/query/schema` (`/api/query/schema/{service_id}`)
+ * - `GET /api/query/schema`
  * - `GET /api/presets`
  */
 

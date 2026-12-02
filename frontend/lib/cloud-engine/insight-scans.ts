@@ -351,14 +351,19 @@ export async function queryCloudInsights(
     urlRows, ipRows, fpRows, wafRows, ostRows, oipRows, shieldRows, cityRows, dimensionRows, asnRows, geoRows, scalarRows,
     asnMetroRows, staleBrowserRows, crawlerDisparityRows, impossibleDistanceRows, repeatedPatternsRows, repeatedPatternsFpRows,
   ] = await Promise.all([
-    scan(INSIGHT_SCANS.url), scan(INSIGHT_SCANS.ip),
+    scan(INSIGHT_SCANS.url),
+    needsRun(INSIGHT_SCANS.ip.ids)
+      ? engine.executeSql(`${scope} SELECT * FROM (${weightedSql(_coalesced_ip_security_aggregates("cloud_insight_scope", windowStart, colArg, Boolean(options.baseline)))})`, [], options.signal)
+      : Promise.resolve([]),
     needsRun(INSIGHT_SCANS.fp.ids)
       ? engine.executeSql(`${scope} SELECT * FROM (${weightedSql(_coalesced_fp_aggregates("cloud_insight_scope", windowStart, fpCol, colArg))})`, [], options.signal)
       : Promise.resolve([]),
     scan(INSIGHT_SCANS.waf, false), scan(INSIGHT_SCANS.ost, false), scan(INSIGHT_SCANS.oip, false), scan(INSIGHT_SCANS.shield, false),
     scan(INSIGHT_SCANS.city, false), scan(INSIGHT_SCANS.dimension),
     scan(INSIGHT_SCANS.asn), scan(INSIGHT_SCANS.geo), scan(INSIGHT_SCANS.scalar),
-    scan(INSIGHT_SCANS.asnMetro),
+    needsRun(INSIGHT_SCANS.asnMetro.ids)
+      ? engine.executeSql(`${scope} SELECT * FROM (${weightedSql(_coalesced_asn_metro_aggregates("cloud_insight_scope", windowStart, colArg, Boolean(options.baseline)))})`, [], options.signal)
+      : Promise.resolve([]),
     scan(INSIGHT_SCANS.staleBrowser),
     scan(INSIGHT_SCANS.crawlerDisparity),
     needsRun(INSIGHT_SCANS.impossibleDistance.ids)
@@ -372,6 +377,7 @@ export async function queryCloudInsights(
   const summarized = options.baseline && rollupInsightsBaseline(options.baseline, {
     url: urlRows, ip: ipRows, fp: fpRows, waf: wafRows, ost: ostRows, oip: oipRows, shield: shieldRows,
     city: cityRows, dimension: dimensionRows, asn: asnRows, geo: geoRows, scalar: scalarRows,
+    asnMetro: asnMetroRows, staleBrowser: staleBrowserRows, crawlerDisparity: crawlerDisparityRows,
   });
   const envelope = await handleInsights(body, {
     now: new Date(end),
@@ -390,9 +396,9 @@ export async function queryCloudInsights(
     asnAggregateRows: summarized?.rows.asn ?? asnRows,
     geoLatencyRows: summarized?.rows.geo ?? geoRows,
     scalarAggregateRows: summarized?.rows.scalar ?? scalarRows,
-    asnMetroRows,
-    staleBrowserRows,
-    crawlerDisparityRows,
+    asnMetroRows: summarized?.rows.asnMetro ?? asnMetroRows,
+    staleBrowserRows: summarized?.rows.staleBrowser ?? staleBrowserRows,
+    crawlerDisparityRows: summarized?.rows.crawlerDisparity ?? crawlerDisparityRows,
     impossibleDistanceRows,
     repeatedPatternsRows,
     repeatedPatternsFpRows,

@@ -1519,7 +1519,8 @@ describe("adapter.ts domain route dispatching", () => {
     const transport = (await options("/api/network/bundle", post({ sections: ["transport"] })))?.projection;
     expect(transport).toEqual(columns("/api/network/bundle", { sections: ["transport"] }));
     expect(transport?.columns?.toSorted()).toEqual([...NETWORK_SCAN_COLUMNS].toSorted());
-    expect((await options("/api/network/pop-health"))?.projection).toEqual(columns("/api/network/pop-health"));
+    expect((await options("/api/network/bundle", post({ sections: ["pop_health"] })))?.projection)
+      .toEqual(columns("/api/network/bundle", { sections: ["pop_health"] }));
     expect((await options("/api/network/bundle", post({})))?.projection?.columns?.toSorted())
       .toEqual([...NETWORK_SCAN_COLUMNS].toSorted());
     expect((await options("/api/network-health", post({
@@ -1704,7 +1705,7 @@ describe("adapter.ts domain route dispatching", () => {
       ["POST", "/api/security/bundle", {}],
       ["POST", "/api/security/threat-intel", {}],
       ["POST", "/api/network/bundle", { sections: ["transport"], filters: host }],
-      ["GET", "/api/network/pop-health", null],
+      ["POST", "/api/network/bundle", { sections: ["pop_health"], filters: host }],
       ["POST", "/api/value/summary", { filters: host }],
       ["POST", "/api/assets/aggregates", { filters: host }],
       ["POST", "/api/cmcd/aggregates", { filters: host }],
@@ -1777,15 +1778,6 @@ describe("adapter.ts domain route dispatching", () => {
     });
     expect(source.cacheScope).toContain("svc-1");
 
-    vi.mocked(networkFromRollup).mockClear().mockResolvedValueOnce({ served: "pops" } as never);
-    const pops = await handleCloudAnalyticalRequest(new Request(
-      "http://localhost/api/network/pop-health?start_time=2026-11-05T12:00:00Z&end_time=2026-11-05T18:00:00Z",
-    ));
-    expect(await pops!.json()).toEqual({ served: "pops" });
-    expect(vi.mocked(networkFromRollup).mock.calls[0][1])
-      .toMatchObject({ start_time: "2026-11-05T12:00:00Z", end_time: "2026-11-05T18:00:00Z" });
-    expect(ensureCloudRange).not.toHaveBeenCalled();
-
     vi.mocked(networkFromRollup).mockClear().mockResolvedValueOnce({ served: "bundle" } as never);
     const bundle = await handleCloudAnalyticalRequest(new Request("http://localhost/api/network/bundle", {
       method: "POST", headers: { "content-type": "application/json" },
@@ -1794,6 +1786,18 @@ describe("adapter.ts domain route dispatching", () => {
     expect(await bundle!.json()).toEqual({ served: "bundle" });
     expect(vi.mocked(networkFromRollup).mock.calls[0][0]).toBe("/api/network/bundle");
     expect(ensureCloudRange).not.toHaveBeenCalled();
+
+    // Deleted P5-1 routes & GET /api/network/bundle return 501 unsupported
+    for (const req of [
+      new Request("http://localhost/api/network/pop-health"),
+      new Request("http://localhost/api/network/bundle"),
+      new Request("http://localhost/api/origin/timeseries", { method: "POST", body: JSON.stringify({}) }),
+      new Request("http://localhost/api/origin/slow-urls", { method: "POST", body: JSON.stringify({}) }),
+      new Request("http://localhost/api/query/schema/svc-1"),
+    ]) {
+      const unsupported = await handleCloudAnalyticalRequest(req);
+      expect(unsupported?.status, req.url).toBe(501);
+    }
 
     vi.mocked(networkFromRollup).mockClear().mockResolvedValueOnce({ served: "transport" } as never);
     const transport = await handleCloudAnalyticalRequest(new Request("http://localhost/api/network/bundle", {
@@ -2561,7 +2565,8 @@ describe("adapter.ts domain route dispatching", () => {
     const summaryColumns = ORIGIN_SCAN_COLUMNS.aggregates.filter((c) => !["edge", "url", "pop", "oip"].includes(c));
     expect(await options("/api/origin/aggregates", { filters, sections: ["summary"] }))
       .toEqual({ columns: [...summaryColumns, "host"], filters: [{ field: "host", mode: "include", values: ["example.com"] }] });
-    expect(await options("/api/origin/slow-urls")).toEqual({ columns: ["timestamp", "ts_ms", "ottfb", "ttfb", "cache", "url"] });
+    expect(await options("/api/origin/aggregates", { sections: ["slow_urls"] }))
+      .toEqual({ columns: ["timestamp", "ts_ms", "ottfb", "ttfb", "cache", "url"] });
     const team = { team: { mode: "include", values: ["a"] } };
     const overview = await options("/api/value/summary", { sections: ["overview"], custom_filters: team });
     expect(overview?.columns).toEqual(expect.arrayContaining(["cache", "elapsed", "resp_bytes", "team"]));
@@ -2948,7 +2953,11 @@ describe("adapter.ts domain route dispatching", () => {
     );
 
     const n3aPending = handleCloudAnalyticalRequest(
-      new Request("http://localhost/api/network/bundle?service_id=svc-alice"),
+      new Request("http://localhost/api/network/bundle?service_id=svc-alice", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({}),
+      }),
     ).then(() => "RESOLVED", () => "REJECTED");
 
     await extentsStarted;
@@ -3886,7 +3895,11 @@ describe("adapter.ts domain route dispatching", () => {
     );
 
     const inFlightBundle = handleCloudAnalyticalRequest(
-      new Request("http://localhost/api/network/bundle?service_id=svc-1"),
+      new Request("http://localhost/api/network/bundle?service_id=svc-1", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({}),
+      }),
     ).then(
       (r) => `STATUS:${r?.status}`,
       (e: unknown) => `ERR:${(e as Error)?.name ?? String(e)}`,
@@ -3961,7 +3974,11 @@ describe("adapter.ts domain route dispatching", () => {
       ),
     );
     const postSwitchRes = await handleCloudAnalyticalRequest(
-      new Request("http://localhost/api/network/bundle?service_id=svc-1"),
+      new Request("http://localhost/api/network/bundle?service_id=svc-1", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({}),
+      }),
     );
     expect(postSwitchRes?.status).toBe(200);
 
@@ -4122,10 +4139,14 @@ describe("adapter.ts domain route dispatching", () => {
     expect(cacheBuckets.get("flp-parquet-v1")?.has("http://localhost/__bob_survives")).toBe(true);
 
     // 6. Malformed %ZZ in service_id / path returns HTTP 400 instead of throwing uncaught URIError:
-    const badSchemaRes = await handleCloudAnalyticalRequest(
-      new Request("http://localhost/api/query/schema/svc%ZZbad"),
+    const badRumRes = await handleCloudAnalyticalRequest(
+      new Request("http://localhost/api/services/svc%ZZbad/rum/analytics", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({}),
+      }),
     );
-    expect(badSchemaRes?.status).toBe(400);
+    expect(badRumRes?.status).toBe(400);
     const badInsightsRes = await handleCloudAnalyticalRequest(
       new Request("http://localhost/api/insights", {
         method: "POST",

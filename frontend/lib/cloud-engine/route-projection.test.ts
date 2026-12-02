@@ -167,7 +167,6 @@ describe("Cloud route column projections", () => {
       origin("/api/origin/aggregates", page),
       origin("/api/origin/aggregates", { split_by_leg: true, timeseries_metric: "ttlb" }),
       origin("/api/origin/aggregates", { ...page, filters: { country_1: { mode: "include", values: ["country-1"] } } }),
-      origin("/api/origin/timeseries", { metric: "ttlb", split_by_leg: true }),
     ]);
     expect(originScanColumns("/api/origin/aggregates", {
       filters: { host_2: { mode: "include", values: ["a"] } }, custom_filters: { team: { mode: "exclude", values: ["x"] } },
@@ -179,12 +178,12 @@ describe("Cloud route column projections", () => {
     await guard([
       origin("/api/origin/aggregates", rawSeries),
       origin("/api/origin/aggregates", { ...rawSeries, timeseries_metric: "ttlb", split_by_leg: true }),
-      origin("/api/origin/timeseries", { metric: "ttlb" }),
       ...page.sections.map((section) => origin("/api/origin/aggregates", { ...page, sections: [section] })),
-      origin("/api/origin/slow-urls", {}),
     ]);
     expect(originScanColumns("/api/origin/aggregates", { filters: [{ field: "host" }] })).toBeNull();
     expect(originScanColumns("/api/origin/aggregates", { custom_filters: "host" })).toBeNull();
+    expect(originScanColumns("/api/origin/timeseries", {})).toBeNull();
+    expect(originScanColumns("/api/origin/slow-urls", {})).toBeNull();
     expect(originScanColumns("/api/origin/unknown", {})).toBeNull();
   });
 
@@ -412,7 +411,7 @@ describe("Cloud route column projections", () => {
       network("/api/network-health", { ...page, sections: ["shielding_analysis"] }),
       network("/api/network-health", { filter_country: "geo_country-1", filter_asn: 600, filter_pop: "IAD" }),
       network("/api/network-quality", { region_country: "US", filters: { host: { mode: "include", values: ["a.example"] } } }),
-      network("/api/network/pop-health", {}),
+      network("/api/network/bundle", { sections: ["pop_health"] }),
       network("/api/network/bundle", transport),
       network("/api/network/bundle", { sections: ["quality", "pop_health", "transport"] }),
       network("/api/network/bundle", {}),
@@ -426,7 +425,7 @@ describe("Cloud route column projections", () => {
     expect(networkScanColumns("/api/network-quality", {})?.toSorted()).toEqual(canonical);
     expect(networkScanColumns("/api/network-quality", { quality_parts: ["throughput"] })?.toSorted()).toEqual(canonical);
     expect(networkScanColumns("/api/network-quality", { quality_parts: ["throughput", "region", "asn_client"] })?.toSorted()).toEqual(canonical);
-    expect(networkScanColumns("/api/network/pop-health", {})?.toSorted()).toEqual(canonical);
+    expect(networkScanColumns("/api/network/bundle", { sections: ["pop_health"] })?.toSorted()).toEqual(canonical);
     expect(networkScanColumns("/api/network/bundle", { sections: ["transport"], filters: { host: ["a.example"] } })?.toSorted())
       .toEqual([...NETWORK_SCAN_COLUMNS, "host"].toSorted());
     expect(networkScanColumns("/api/network/bundle", { filters: "host" })).toBeNull();

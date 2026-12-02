@@ -223,8 +223,10 @@ describe("Feature F21 — Network cloud-engine", () => {
       expect(bundle.health.map_buckets[0]).toMatchObject({ cities: [expect.objectContaining({ reqs: 1 })] });
       expect(bundle.health.heatmap[0]).toMatchObject({ buckets: [expect.objectContaining({ reqs: 1 })] });
       expect(bundle.transport).toMatchObject({ total_requests: 1, tcp_rtt_p50_ms: 10 });
-      const pop = await handleNetworkRequest("/api/network/pop-health", { engine });
-      expect(pop).toHaveProperty("data", expect.arrayContaining([
+      const pop = await handleNetworkRequest("/api/network/bundle", { engine, sections: ["pop_health"] }) as {
+        pop_health: unknown[];
+      };
+      expect(pop.pop_health).toEqual(expect.arrayContaining([
         expect.objectContaining({ pop: "DEN", bandwidth_bytes: 20000, cache_hit_rate: 100, p95_ttfb_ms: 50 }),
         expect.objectContaining({ pop: "YYZ", errors: 1, p50_rtt_us: null }),
       ]));
@@ -548,7 +550,7 @@ describe("Feature F21 — Network cloud-engine", () => {
     expect(networkScanColumns("/api/network-health", { sections: ["summary"] })?.toSorted()).toEqual(canonical);
     expect(networkScanColumns("/api/network-health", { sections: ["buckets", "cities", "map_buckets"] })?.toSorted()).toEqual(canonical);
     expect(networkScanColumns("/api/network-quality", { quality_parts: ["throughput"] })?.toSorted()).toEqual(canonical);
-    expect(networkScanColumns("/api/network/pop-health", {})?.toSorted()).toEqual(canonical);
+    expect(networkScanColumns("/api/network/bundle", { sections: ["pop_health"] })?.toSorted()).toEqual(canonical);
     expect(networkScanColumns("/api/network/bundle", { sections: ["transport"] })?.toSorted()).toEqual(canonical);
     expect(networkScanColumns("/api/network/bundle", {
       sections: ["transport"],

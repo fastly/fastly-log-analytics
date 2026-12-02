@@ -149,4 +149,57 @@ describe("INSIGHTS_RESIDUAL", () => {
     expect(route.requests).toBe(1);
     expect(route.hists.overhead?.quantile(0.5)).toBeCloseTo(60_000, -3);
   });
+
+  it("accumulates and marks present all 12 P2-5 keys from raw rows", async () => {
+    const t0 = 1_800_000_000_000;
+    const rows = [
+      { ts: t0 + 1000, ip: "198.51.100.1", status: 200, url: "/.env", ua: "Mozilla/5.0 Chrome/118.0.0.0", ref: "https://www.google.com/search", ja4: "fp_res", ja3: "j3_res", p_type: null, asn: 15169, country: "US", metro: 501, dr: 5_000_000, rtt: 40_000, cr: 75, sid: "s1", c_type: "residential", c_speed: "broadband" },
+      { ts: t0 + 1_201_000, ip: "198.51.100.1", status: 200, url: "/a/b/c", ua: "Mozilla/5.0 Chrome/118.0.0.0", ref: "-", ja4: "fp_res", ja3: "j3_res", p_type: "hosting", asn: 15169, country: "US", metro: 501, dr: 10_000_000, rtt: 60_000, cr: 120, sid: "s2", c_type: "cellular", c_speed: "mobile" },
+    ];
+    const file = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: rows.map((r) => new Date(r.ts)) },
+        { name: "ip", type: "STRING", data: rows.map((r) => r.ip) },
+        { name: "status", type: "INT64", data: rows.map((r) => BigInt(r.status)) },
+        { name: "url", type: "STRING", data: rows.map((r) => r.url) },
+        { name: "ua", type: "STRING", data: rows.map((r) => r.ua) },
+        { name: "referer", type: "STRING", data: rows.map((r) => r.ref) },
+        { name: "ja4", type: "STRING", data: rows.map((r) => r.ja4) },
+        { name: "ja3", type: "STRING", data: rows.map((r) => r.ja3) },
+        { name: "p_type", type: "STRING", data: rows.map((r) => r.p_type) },
+        { name: "asn", type: "INT64", data: rows.map((r) => BigInt(r.asn)) },
+        { name: "country", type: "STRING", data: rows.map((r) => r.country) },
+        { name: "metro", type: "INT64", data: rows.map((r) => BigInt(r.metro)) },
+        { name: "delivery_rate", type: "INT64", data: rows.map((r) => BigInt(r.dr)) },
+        { name: "tcp_rtt", type: "INT64", data: rows.map((r) => BigInt(r.rtt)) },
+        { name: "conn_requests", type: "INT64", data: rows.map((r) => BigInt(r.cr)) },
+        { name: "edge_sid", type: "STRING", data: rows.map((r) => r.sid) },
+        { name: "c_type", type: "STRING", data: rows.map((r) => r.c_type) },
+        { name: "c_speed", type: "STRING", data: rows.map((r) => r.c_speed) },
+      ],
+    });
+    const r = await residualOf([file]);
+    for (const key of [
+      "all_fields_ip/_ref_stem",
+      "ins_ip/stale_browser", "ins_ip/ip_ls", "ins_ip/ip_odc", "ins_ip/ip_ca", "ins_ip/ip_sh",
+      "ins_ip/rfd_ja4", "ins_ip/rfd_ja3",
+      "ins_lat/metro_dr", "ins_lat/asn_metro", "ins_asn/c_type_mix",
+    ]) {
+      expect(r.present?.has(key), key).toBe(true);
+    }
+    expect(r.fields.get("_ref_stem")?.get("google")).toBe(1);
+    expect(r.fieldIpSketches?.get("_ref_stem")?.get("google")?.count()).toBe(1);
+    expect(r.groups!.get("ins_ip")!.get("stale_browser")!.get("Chrome 118")?.requests).toBe(2);
+    expect(r.groups!.get("ins_ip")!.get("ip_ls")!.get("198.51.100.1")?.requests).toBe(1);
+    expect(r.groups!.get("ins_ip")!.get("ip_odc")!.get("198.51.100.1")?.requests).toBe(1);
+    expect(r.groups!.get("ins_ip")!.get("ip_ca")!.get("198.51.100.1")?.requests).toBe(2);
+    expect(r.groups!.get("ins_ip")!.get("ip_sh")!.get("198.51.100.1")?.sketches.authPath?.count()).toBe(2);
+    // p_type == "hosting" is excluded from rfd_ja4/rfd_ja3
+    expect(r.groups!.get("ins_ip")!.get("rfd_ja4")!.get("fp_res")?.requests).toBe(1);
+    expect(r.groups!.get("ins_ip")!.get("rfd_ja3")!.get("j3_res")?.requests).toBe(1);
+    expect(r.groups!.get("ins_lat")!.get("metro_dr")!.get("501")?.elapsedCount).toBe(2);
+    expect(r.groups!.get("ins_lat")!.get("asn_metro")!.get(JSON.stringify([15169, 501]))?.elapsedCount).toBe(2);
+    expect(r.groups!.get("ins_asn")!.get("c_type_mix")!.get(JSON.stringify(["residential", "broadband"]))?.requests).toBe(1);
+    expect(r.groups!.get("ins_asn")!.get("c_type_mix")!.get(JSON.stringify(["cellular", "mobile"]))?.requests).toBe(1);
+  });
 });

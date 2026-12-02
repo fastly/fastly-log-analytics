@@ -648,9 +648,18 @@ export type InsightScanRows = {
   asn: Row[];
   geo?: Row[];
   scalar: Row[];
+  asnMetro?: Row[];
+  staleBrowser?: Row[];
+  crawlerDisparity?: Row[];
 };
 
-const hllCount = (hll: Hll | Uint8Array | undefined): number => {
+const toHll = (hll: Hll | Uint8Array | null | undefined): Hll | null => {
+  if (!hll) return null;
+  if (hll instanceof Uint8Array) return Hll.fromBytes(hll);
+  return hll;
+};
+
+const hllCount = (hll: Hll | Uint8Array | null | undefined): number => {
   if (!hll) return 0;
   if (hll instanceof Uint8Array) return Hll.fromBytes(hll)?.count() ?? 0;
   return hll.count();
@@ -712,7 +721,14 @@ export function insightsBaselineRollup(result: RollupResult): RollupResult {
         requests: a.requests,
         ...(withElapsed ? { elapsedSum: a.elapsedSum } : {}),
         ...(elapsedBytes ? { elapsedHist: elapsedBytes } : {}),
-        ...(authBytes ? { sketches: { authPath: Hll.fromBytes(authBytes), notFoundPath: nfBytes ? Hll.fromBytes(nfBytes) : null } } : nfBytes ? { sketches: { authPath: null, notFoundPath: Hll.fromBytes(nfBytes) } } : {}),
+        ...(authBytes || nfBytes
+          ? {
+              sketches: {
+                authPath: (authBytes ?? null) as unknown as Hll | null,
+                notFoundPath: (nfBytes ?? null) as unknown as Hll | null,
+              },
+            }
+          : {}),
       }];
     }));
   const insIpFields = new Map<string, Map<string, RollupAgg>>();
@@ -959,9 +975,22 @@ export function rollupInsightsBaseline(result: RollupResult, rows: InsightScanRo
   const insIpOdc = rollupGroup(rollup, "ins_ip", "ip_odc");
   const insIpCa = rollupGroup(rollup, "ins_ip", "ip_ca");
   const insIpSh = rollupGroup(rollup, "ins_ip", "ip_sh");
-  const ip = (rows.ip ?? []).map((row) => {
+  const seenLsIps = new Set<string>();
+  const ip: Row[] = (rows.ip ?? []).map((row) => {
     const key = row.ip == null ? null : String(row.ip);
+    if (key != null) seenLsIps.add(key);
     const agg = key == null ? undefined : insIp?.get(key);
+    const lsAgg = key == null ? undefined : insIpLs?.get(key);
+    const lsHist = lsAgg ? (lsAgg.hists.elapsed ?? (lsAgg.elapsedHist ? Histogram.fromBytes(lsAgg.elapsedHist) : null)) : null;
+    const wLsHits = Number(row.ls_hits ?? 0);
+    const lsMin = Math.min(
+      wLsHits > 0 && row.ls_min_sec != null ? Number(row.ls_min_sec) : Infinity,
+      lsHist && lsHist.count() > 0 ? lsHist.min : Infinity,
+    );
+    const lsMax = Math.max(
+      wLsHits > 0 && row.ls_max_sec != null ? Number(row.ls_max_sec) : -Infinity,
+      lsHist && lsHist.count() > 0 ? lsHist.max : -Infinity,
+    );
     const caAgg = key == null ? undefined : insIpCa?.get(key);
     const caHist = caAgg ? (caAgg.hists.elapsed ?? (caAgg.elapsedHist ? Histogram.fromBytes(caAgg.elapsedHist) : null)) : null;
     const shAgg = key == null ? undefined : insIpSh?.get(key);
@@ -973,9 +1002,27 @@ export function rollupInsightsBaseline(result: RollupResult, rows: InsightScanRo
       ...(insIpSh && !rollup.truncated.has("ins_ip/ip_sh") && key != null
         ? { sh_b_sessions: hllCount(shAgg?.sketches.authPath ?? undefined) }
         : {}),
-      ...(insIpLs && key != null ? { ls_b_present: true } : {}),
+      ...(insIpLs && key != null ? {
+        ls_hits: wLsHits + (lsAgg?.requests ?? 0),
+        ls_distinct: Math.max(Number(row.ls_distinct ?? 0), hllCount(lsAgg?.sketches.authPath)),
+        ls_min_sec: Number.isFinite(lsMin) ? lsMin : null,
+        ls_max_sec: Number.isFinite(lsMax) ? lsMax : null,
+      } : {}),
     };
   });
+  if (insIpLs) {
+    for (const [key, lsAgg] of insIpLs) {
+      if (seenLsIps.has(key) || lsAgg.requests < 5) continue;
+      const lsHist = lsAgg.hists.elapsed ?? (lsAgg.elapsedHist ? Histogram.fromBytes(lsAgg.elapsedHist) : null);
+      ip.push({
+        ip: key,
+        ls_hits: lsAgg.requests,
+        ls_distinct: hllCount(lsAgg.sketches.authPath),
+        ls_min_sec: lsHist && lsHist.count() > 0 ? lsHist.min : null,
+        ls_max_sec: lsHist && lsHist.count() > 0 ? lsHist.max : null,
+      });
+    }
+  }
 
   const fpSketchMap = (field: string): Map<string, Hll | Uint8Array> | undefined =>
     (rollup.fieldIpSketches?.get(field) as Map<string, Hll | Uint8Array> | undefined)
@@ -1037,20 +1084,76 @@ export function rollupInsightsBaseline(result: RollupResult, rows: InsightScanRo
     return { ...row, b_p50: shieldP50Ms(agg) };
   });
 
+  const insAsnMetro = rollupGroup(rollup, "ins_lat", "asn_metro");
+  const asnMetro = rows.asnMetro?.map((row) => {
+    if (!insAsnMetro || row.asn == null || row.metro == null) return row;
+    const agg = insAsnMetro.get(JSON.stringify([Number(row.asn), Number(row.metro)]));
+    const hist = agg && agg.elapsedCount > 0
+      ? (agg.hists.elapsed ?? (agg.elapsedHist ? Histogram.fromBytes(agg.elapsedHist) : null))
+      : null;
+    const q50 = hist?.quantile(0.5) ?? null;
+    return {
+      ...row,
+      b_total: agg?.elapsedCount ?? 0,
+      b_med: q50 == null ? 0 : q50 / 1000,
+    };
+  });
+
+  const insStaleBrowser = rollupGroup(rollup, "ins_ip", "stale_browser");
+  const staleBrowser = rows.staleBrowser?.map((row) => {
+    if (!insStaleBrowser) return row;
+    const label = typeof row.label === "string" ? row.label : "";
+    return { ...row, b_reqs: label ? (insStaleBrowser.get(label)?.requests ?? 0) : 0 };
+  });
+
+  const hasRefStem = Boolean(rollup.present?.has(`all_fields_ip/${REF_STEM}`));
+  const crawlerDisparity = (() => {
+    if (!rows.crawlerDisparity || !hasRefStem) return rows.crawlerDisparity;
+    const BOT_STEM_STRIP_RE = /(-searchbot|-assistbot|-externalagent|-externalfetcher|-extended|-user|searchbot|assistbot|externalagent|externalfetcher|extended|crawler|spider|slurp|archiver|scraper|preview|other|bot).*$/;
+    const UA_DOM_RE = /http[s]*:\/\/(?:www\.)*([^/.:;\s)]+)/;
+    const bUa = fields("ua");
+    const bRefSketches = fpSketchMap(REF_STEM) ?? new Map<string, Hll | Uint8Array>();
+    const bCrawlsByStem = new Map<string, number>();
+    for (const [uaStr, count] of bUa) {
+      if (!uaStr || count <= 0) continue;
+      const m = CRAWLER_UA_RE.exec(uaStr.toLowerCase());
+      if (!m) continue;
+      const rawTok = m[1];
+      const stem = rawTok.replace(BOT_STEM_STRIP_RE, "") || rawTok;
+      bCrawlsByStem.set(stem, (bCrawlsByStem.get(stem) ?? 0) + count);
+    }
+    const refStems = [...bRefSketches.keys()].filter(Boolean);
+    return rows.crawlerDisparity.map((row) => {
+      const sampleUa = typeof row.sample_ua === "string" ? row.sample_ua : String(row.label ?? "");
+      const low = sampleUa.toLowerCase();
+      const rawTok = CRAWLER_UA_RE.exec(low)?.[1] ?? String(row.label ?? "").toLowerCase();
+      const botStem = rawTok.replace(BOT_STEM_STRIP_RE, "") || rawTok;
+      const uaDom = UA_DOM_RE.exec(low)?.[1] ?? "";
+      const bCrawls = bCrawlsByStem.get(botStem) ?? 0;
+      let bRefUnion: Hll | null = null;
+      for (const rs of refStems) {
+        if (stemsMatch(botStem, rs) || (uaDom && uaDom === rs)) {
+          const sk = toHll(bRefSketches.get(rs));
+          if (sk) {
+            if (!bRefUnion) bRefUnion = sk.clone();
+            else bRefUnion.merge(sk);
+          }
+        }
+      }
+      const bRefs = bRefUnion?.count() ?? 0;
+      return { ...row, baseline_crawls_per_referral: bCrawls / Math.max(bRefs, 1) };
+    });
+  })();
+
   const deferred = new Set(insightsDeferredDetectors(rollup));
-  // Tier 2 (rollupInsightsBaseline) relies on window DuckDB scans that aren't passed for these three:
-  // keep them deferred unless raw window+baseline follow-up runs, while Tier 1 (insightsFromRollup) computes them directly.
-  if (deferred.has("crawler_disparity") === false) deferred.add("crawler_disparity");
-  if (deferred.has("asn_metro_performance") === false) deferred.add("asn_metro_performance");
-  if (deferred.has("stale_browser_version") === false) deferred.add("stale_browser_version");
-  if (deferred.has("low_and_slow") === false) deferred.add("low_and_slow");
   const notEvaluated = insightsSchemaUnevaluatedDetectors(rollup);
   const skipped = new Set([...deferred, ...notEvaluated]);
   const approximate = new Set(ALWAYS_APPROXIMATE);
   for (const id of [
     "latency_regression", "city_latency_regressions", "pop_latency_regression",
     "cipher_spread", "botnet_grouping", "shield_path_degradation",
-    "metro_delivery_degradation", "orphaned_deep_crawl", "connection_abuse",
+    "metro_delivery_degradation", "asn_metro_performance", "crawler_disparity",
+    "low_and_slow", "orphaned_deep_crawl", "connection_abuse",
     "session_harvesting", "residential_fingerprint_dispersion",
   ]) {
     if (!skipped.has(id)) approximate.add(id);
@@ -1061,7 +1164,14 @@ export function rollupInsightsBaseline(result: RollupResult, rows: InsightScanRo
     (RATIO_DETECTORS.has(id) ? approximate : lowerBound).add(id);
   }
   return {
-    rows: { url, ip, fp, waf, ost, oip: rows.oip ?? [], shield, city, dimension, asn, ...(geo ? { geo } : {}), scalar },
+    rows: {
+      url, ip, fp, waf, ost, oip: rows.oip ?? [], shield, city, dimension, asn,
+      ...(geo ? { geo } : {}),
+      scalar,
+      ...(asnMetro ? { asnMetro } : {}),
+      ...(staleBrowser ? { staleBrowser } : {}),
+      ...(crawlerDisparity ? { crawlerDisparity } : {}),
+    },
     baselineRequests,
     source: { approximate, lowerBound, deferred, ...(notEvaluated.size ? { notEvaluated } : {}) },
     meta: {
