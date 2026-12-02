@@ -261,12 +261,11 @@ describe('applySyncStatus, applySystemMetrics & applyShare', () => {
   it('fans non-null slices into their cache keys, skips null/omitted slices, and ignores non-object payloads', () => {
     const qc = makeQueryClient()
     const payload = {
-      health_snapshot: { status: 'ok' }, metric_history_1h: [{ t: 1, v: 2 }], queries_summary: { total: 42 },
+      health_snapshot: { status: 'ok' }, queries_summary: { total: 42 },
       slow_queries_count: 3, log_accounting: { rows: 1000 }, metadata_storage: { bytes: 9999 }, system_jobs: [{ id: 'job-1' }],
     }
     applySystemMetrics(qc, 'svc-1', payload)
     expect(qc.getQueryData(['admin', 'health-snapshot'])).toEqual(payload.health_snapshot)
-    expect(qc.getQueryData(['admin', 'metric-history-batch', '1h'])).toEqual(payload.metric_history_1h)
     expect(qc.getQueryData(['admin', 'overview', 'queries-summary'])).toEqual(payload.queries_summary)
     expect(qc.getQueryData(['admin', 'overview', 'slow-queries-count', 'svc-1'])).toEqual(payload.slow_queries_count)
     expect(qc.getQueryData(['admin', 'overview', 'log-accounting', 'svc-1'])).toEqual(payload.log_accounting)

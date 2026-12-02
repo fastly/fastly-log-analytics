@@ -2453,26 +2453,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/admin/metric-history/batch": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Metric History Batch
-         * @description Return every recorded series newer than ``since``.
-         */
-        get: operations["metric_history_batch_api_admin_metric_history_batch_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/admin/debug-settings": {
         parameters: {
             query?: never;
@@ -8078,8 +8058,6 @@ export interface components {
             root_disk?: components["schemas"]["HealthDiskStats"] | null;
             /** In Flight Runs */
             in_flight_runs?: components["schemas"]["HealthInFlightRun"][];
-            /** Scheduler Last Tick Age S */
-            scheduler_last_tick_age_s?: number | null;
             /** Recent Cron Failures */
             recent_cron_failures?: components["schemas"]["HealthCronFailure"][];
             /**
@@ -11039,29 +11017,6 @@ export interface components {
             };
         } & {
             [key: string]: unknown;
-        };
-        /**
-         * MetricHistoryBatchResponse
-         * @description Every series newer than ``since``, returned by ``GET /api/admin/metric-history/batch``.
-         *
-         *     Key shape: ``"{metric}"`` for global metrics, ``"{metric}|{service_id}"``
-         *     for per-service, ``"{metric}|{service_id}|{task}"`` for per-task.
-         */
-        MetricHistoryBatchResponse: {
-            /** Series */
-            series?: {
-                [key: string]: components["schemas"]["MetricHistoryPoint"][];
-            };
-        };
-        /**
-         * MetricHistoryPoint
-         * @description One sample from the metric_snapshots time-series.
-         */
-        MetricHistoryPoint: {
-            /** Ts */
-            ts: string;
-            /** Value */
-            value: number;
         };
         /** MetroDeliveryDegradationInsightCard */
         MetroDeliveryDegradationInsightCard: {
@@ -34164,110 +34119,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HealthSnapshotResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    metric_history_batch_api_admin_metric_history_batch_get: {
-        parameters: {
-            query?: {
-                /** @description Lookback window: 30m, 1h, 6h, 24h, 7d, etc. */
-                since?: string;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["MetricHistoryBatchResponse"];
                 };
             };
             /** @description Bad request */

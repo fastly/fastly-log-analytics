@@ -247,7 +247,6 @@ export const queryKeys = {
   admin: {
     shareStatus: () => ["admin", "share", "status"] as const,
     shareLive: () => ["admin", "share", "live"] as const,
-    metricHistoryBatch: (window: string) => ["admin", "metric-history-batch", window] as const,
     ingestStatus: () => ["admin", "ingest-status"] as const,
     ingestLedger: (statusFilter: string, serviceId: string | null | undefined, offset: number) =>
       ["admin", "ingest-ledger", statusFilter, serviceId ?? null, offset] as const,

@@ -1480,7 +1480,6 @@ describe('AdminQueuePage (/admin/queue)', () => {
     expect(screen.getByText('log_discovery_svc-alpha')).toBeInTheDocument()
     expect(screen.queryByTestId('admin-queue-broker-badge')).not.toBeInTheDocument()
     expect(screen.queryByText(/Celery|Active Workers|Queue Depth/i)).not.toBeInTheDocument()
-    expect(clientGetSpy).not.toHaveBeenCalledWith('/api/admin/metric-history/batch', expect.anything())
 
     const refreshBtn = screen.getByTestId('admin-queue-refresh-btn')
     expect(refreshBtn).not.toBeDisabled()

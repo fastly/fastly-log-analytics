@@ -155,7 +155,6 @@
     "/api/admin/health-snapshot": {},
     "/api/admin/health": {},
     "/api/admin/system-metrics": {},
-    "/api/admin/metric-history/batch": {},
     "/api/admin/debug-settings": {},
     "/api/admin/celery/status": {},
     "/api/admin/celery/ledger": {},

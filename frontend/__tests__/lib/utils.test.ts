@@ -489,7 +489,7 @@ const ALLOWED_GAPS = new Set<string>([
   'DELETE /api/cron-runs/:log_id', 'POST /api/assets/aggregates', 'GET /api/assets/aggregates', 'POST /api/sharing/deploy-frontend', 'POST /api/sharing/teardown-frontend',
   'GET /api/network/pop-health', 'GET /api/security/threat-intel', 'GET /api/cron-runs/:run_id/stream',
   'GET /api/log-extents/stream', 'GET /api/admin/events/stream', 'GET /api/usage/operations', 'GET /api/usage/bandwidth', 'GET /api/usage/log-activity', 'GET /api/usage/rum-breakdown',
-  'GET /api/admin/metric-history', 'GET /api/admin/storage-tree',
+  'GET /api/admin/storage-tree',
   'GET /api/admin/usage-log/export', 'GET /api/admin/slow-queries/count', 'GET /api/admin/slow-queries', 'GET /api/download-folder', 'GET /api/download',
   'POST /api/provision/reconcile',
   'POST /api/admin/usage-logging', 'POST /api/admin/reset-rum', 'POST /api/provision/teardown',

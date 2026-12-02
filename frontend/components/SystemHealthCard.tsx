@@ -5,7 +5,6 @@ import { useQuery } from '@tanstack/react-query'
 import { AnalyticsCard, type AnalyticsCardError } from '@/components/AnalyticsCard'
 import { SystemHealthHelp } from '@/app/admin/_sections/AdminHelp'
 import { Badge } from '@/components/ui/badge'
-import { Sparkline } from '@/components/Sparkline'
 import { ELAPSED_AGE_COMPACT, formatCount, formatElapsed } from "@/lib/utils"
 import { useCapabilities, useMounted } from '@/hooks/useBootstrap'
 import { useSyncStatus } from '@/hooks/useSSE'
@@ -75,8 +74,6 @@ export function summarizeTickHealth(
   }
 }
 
-type TrendPoint = components['schemas']['MetricHistoryPoint']
-type TrendBatch = components['schemas']['MetricHistoryBatchResponse']
 type HealthSnapshot = components['schemas']['HealthSnapshotResponse']
 
 // SRE-14: 'unknown' is distinct from 'default'. A collector that errored
@@ -86,16 +83,11 @@ type HealthSnapshot = components['schemas']['HealthSnapshotResponse']
 // reading".
 type Tone = 'default' | 'warn' | 'crit' | 'unknown'
 
-function Stat({ label, value, sub, tone = 'default', trend, trendDomain, formatTrendValue }: {
+function Stat({ label, value, sub, tone = 'default' }: {
   label: string
   value: React.ReactNode
   sub?: React.ReactNode
   tone?: Tone
-  trend?: TrendPoint[]
-  trendDomain?: [number | 'auto', number | 'auto']
-  /** Per-stat value formatter for the hover tooltip on the sparkline.
-   *  When absent, the tooltip shows the raw number to 2 decimals. */
-  formatTrendValue?: (value: number) => string
 }) {
   const valueClass =
     // WCAG AA (UX a11y gate): red-500/amber-500 on the white card fail 4.5:1 at
@@ -110,20 +102,6 @@ function Stat({ label, value, sub, tone = 'default', trend, trendDomain, formatT
       <div className="text-[11px] sm:text-[10px] uppercase tracking-wider text-muted-foreground">{label}</div>
       <div className={`text-lg font-semibold tabular-nums ${valueClass}`}>{value}</div>
       {sub && <div className="text-[11px] sm:text-[10px] text-muted-foreground">{sub}</div>}
-      {trend && trend.length > 1 && (
-        <div className={`mt-1 ${valueClass}`}>
-          {/* Opt into the hover overlay even at 28px — the user wants
-              to be able to inspect individual samples here, not just
-              see the trend shape. */}
-          <Sparkline
-            points={trend}
-            yDomain={trendDomain}
-            interactive
-            label={label}
-            formatValue={formatTrendValue}
-          />
-        </div>
-      )}
     </div>
   )
 }
@@ -155,23 +133,6 @@ export function SystemHealthCard() {
       )) as HealthSnapshot
     },
     staleTime: 5_000,
-    refetchInterval: 5 * 60_000,
-    refetchIntervalInBackground: false,
-  })
-
-  // Trend lines for the last hour. Backend sampler is 60s cadence,
-  // so a 1h window gives ~60 points per series. SSE pushes via
-  // useAdminEventStream; 5-min poll is the safety net.
-  const { data: trends } = useQuery({
-    queryKey: queryKeys.admin.metricHistoryBatch('1h'),
-    enabled: !cloud,
-    queryFn: async () => {
-      return (await unwrapClient(
-        client.GET('/api/admin/metric-history/batch', { params: { query: { since: '1h' } } }),
-        'Failed to load metric history batch',
-      )) as TrendBatch
-    },
-    staleTime: 60_000,
     refetchInterval: 5 * 60_000,
     refetchIntervalInBackground: false,
   })
@@ -288,8 +249,6 @@ export function SystemHealthCard() {
     )
   }
 
-  const series = trends?.series ?? {}
-
   const vcpus = snap.vcpus ?? 1
   // SRE-14: null = collector errored → 'unknown' (muted, em-dash), NOT a
   // green zero. `?? null` keeps the null distinct from a real 0 reading.
@@ -309,17 +268,6 @@ export function SystemHealthCard() {
 
   const rootPct = snap.root_disk?.used_pct ?? null
   const rootTone: Tone = rootPct == null ? 'unknown' : rootPct > 90 ? 'crit' : rootPct > 80 ? 'warn' : 'default'
-
-  // SRE-06: scheduler liveness. The metric sampler is a 60s global job, so a
-  // stale tick age witnesses a dead scheduler (vs. healthy-idle, which the
-  // "Active queries: 0" tile cannot distinguish). null = no samples yet
-  // (fresh boot) → unknown, not an alarm.
-  const tickAge = snap.scheduler_last_tick_age_s ?? null
-  const tickTone: Tone =
-    tickAge == null ? 'unknown' :
-    tickAge > 180 ? 'crit' :
-    tickAge > 90 ? 'warn' :
-    'default'
 
   // SRE-03: any service+task whose latest terminal cron run errored.
   const cronFailures = snap.recent_cron_failures ?? []
@@ -361,35 +309,24 @@ export function SystemHealthCard() {
             ? 'collector unavailable'
             : `${snap.load?.avg_5m?.toFixed(2) ?? '–'} / ${snap.load?.avg_15m?.toFixed(2) ?? '–'} (5m/15m) · ${vcpus} vCPU`}
           tone={loadTone}
-          trend={series['cpu_load_1m']}
-          formatTrendValue={(v) => v.toFixed(2)}
         />
         <Stat
           label="Memory"
           value={memPct == null ? '–' : `${memPct.toFixed(1)}%`}
           sub={snap.memory ? `${snap.memory.available_mb}MB free / ${snap.memory.total_mb}MB` : 'collector unavailable'}
           tone={memTone}
-          trend={series['mem_used_pct']}
-          trendDomain={[0, 100]}
-          formatTrendValue={(v) => `${v.toFixed(1)}%`}
         />
         <Stat
           label="Data disk"
           value={dataPct == null ? '–' : `${dataPct.toFixed(1)}%`}
           sub={snap.data_mount ? `${snap.data_mount.used_gb}GB / ${snap.data_mount.total_gb}GB` : 'collector unavailable'}
           tone={dataTone}
-          trend={series['disk_used_pct']}
-          trendDomain={[0, 100]}
-          formatTrendValue={(v) => `${v.toFixed(1)}%`}
         />
         <Stat
           label="Boot disk"
           value={rootPct == null ? '–' : `${rootPct.toFixed(1)}%`}
           sub={snap.root_disk ? `${snap.root_disk.used_gb}GB / ${snap.root_disk.total_gb}GB` : 'collector unavailable'}
           tone={rootTone}
-          trend={series['disk_used_pct_root']}
-          trendDomain={[0, 100]}
-          formatTrendValue={(v) => `${v.toFixed(1)}%`}
         />
         <Stat
           label="ClickHouse"
@@ -401,16 +338,6 @@ export function SystemHealthCard() {
           label="Active ClickHouse queries"
           value={inFlight.length}
           sub={inFlight.length > 0 ? `${inFlight.length} tasks running` : 'idle'}
-          trend={series['active_query_count']}
-          formatTrendValue={(v) => v.toFixed(0)}
-        />
-        <Stat
-          label="Scheduler"
-          value={tickAge == null ? '–' : `${formatElapsed(tickAge, ELAPSED_AGE_COMPACT)} ago`}
-          sub={tickAge == null
-            ? 'no ticks yet'
-            : tickTone === 'default' ? 'cron loop alive' : 'last metric tick — overdue?'}
-          tone={tickTone}
         />
         <Stat
           label="Config backup"

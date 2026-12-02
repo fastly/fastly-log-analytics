@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from backend import config
@@ -20,7 +20,6 @@ from backend.core.request_context import get_source, require_admin
 from backend.main import app
 from backend.routers.admin import events as ev
 from backend.routers.admin import health as sampler
-from backend.routers.admin import router as admin_router
 from backend.utils.remote_access import _is_blocked_path
 from tests._helpers.sources import make_source
 from tests._helpers.wire import await_until
@@ -31,7 +30,6 @@ Usage = namedtuple("Usage", ["total", "used", "free"])
 Snippet = namedtuple("Snippet", ["name"])
 EXPECTED_KEYS = (
     "health_snapshot",
-    "metric_history_1h",
     "queries_summary",
     "slow_queries_count",
     "log_accounting",
@@ -636,38 +634,6 @@ def test_reset_endpoints(overview_client, override_source, endpoint, patch_targe
         assert resp.status_code == 200 and "text/event-stream" in resp.headers["content-type"]
         events = [json.loads(line[5:]) for line in resp.iter_lines() if line.startswith("data:")]
         assert [e["type"] for e in events] == ["status", "done"]
-
-
-@pytest.mark.parametrize("window", ["30m", "1h", "6h", "24h", "7d"])
-def test_metric_history_batch_windows(window: str):
-    with TestClient(app) as c:
-        r = c.get(f"/api/admin/metric-history/batch?since={window}")
-    assert r.status_code == 200
-    assert r.json()["series"] == {}
-
-
-@pytest.mark.parametrize("bad_window", ["invalid", "0h", "-5h", "1w", "abc", ""])
-def test_metric_history_batch_rejects_invalid_window(bad_window: str):
-    with TestClient(app) as c:
-        r = c.get(f"/api/admin/metric-history/batch?since={bad_window}")
-    assert r.status_code == 400 and "Invalid lookback window" in r.json()["detail"]["error"]
-
-
-def test_metric_history_batch_rejects_analyst_path_b():
-    assert _is_blocked_path("/api/admin/metric-history/batch") is True
-    analyst_app = FastAPI()
-
-    @analyst_app.middleware("http")
-    async def _stamp_analyst(request: Request, call_next):
-        request.state.analyst_session = SimpleNamespace(
-            session_id="sess-analyst-1", service_ids=["svc-a"], email="analyst@example.com"
-        )
-        return await call_next(request)
-
-    analyst_app.include_router(admin_router)
-    with TestClient(analyst_app) as c:
-        r = c.get("/api/admin/metric-history/batch?since=1h")
-    assert r.status_code == 403 and r.json().get("detail", r.json())["error"] == "admin_only"
 
 
 @pytest.fixture

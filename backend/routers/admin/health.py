@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-import re
 import threading
 import time
 from collections.abc import Callable
@@ -13,7 +12,6 @@ from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import Depends, HTTPException, Query
-from fastapi.responses import JSONResponse
 
 from backend.core import fos_client as _db_mod
 from backend.core import metadata as _meta_mod
@@ -35,13 +33,10 @@ from backend.models.admin import (
     IngestLedgerActionResponse,
     IngestLedgerListResponse,
     IngestStatusResponse,
-    MetricHistoryBatchResponse,
 )
 from backend.utils.bounded_cache import BoundedTTLCache
 from backend.utils.bounded_cache import CacheRegistry as _CacheRegistry
-from backend.utils.date_utils import parse_relative_time_window
 from backend.utils.router_utils import (
-    bad_request,
     make_error,
     redact_error_text,
 )
@@ -108,7 +103,6 @@ def sample_system_metrics(service_id: str | None) -> dict[str, Any]:
     """Snapshot every admin-overview metric for ``service_id``."""
     return {
         "health_snapshot": _safe(_sample_health_snapshot),
-        "metric_history_1h": _safe(_sample_metric_history),
         "queries_summary": _safe(_sample_queries_summary),
         "slow_queries_count": _safe(lambda: _sample_slow_queries_count(service_id)),
         "log_accounting": _safe(lambda: _sample_log_accounting(service_id)),
@@ -127,10 +121,6 @@ def _safe(fn: Callable[[], Any]) -> Any:
 
 def _sample_health_snapshot() -> dict[str, Any]:
     return health_snapshot()
-
-
-def _sample_metric_history() -> dict[str, Any]:
-    return {"series": {}}
 
 
 def _sample_queries_summary() -> dict[str, Any] | None:
@@ -190,9 +180,6 @@ _CacheRegistry.register("routers.admin.health._cache", _cache)
 _CacheRegistry.register("routers.admin.health._HEALTH_SNAPSHOT_CACHE", _HEALTH_SNAPSHOT_CACHE)
 _CacheRegistry.register("routers.admin.health._INGEST_STATUS_CACHE", _INGEST_STATUS_CACHE)
 _CacheRegistry.register("routers.admin.health._locks", _locks)
-
-_MAX_LOOKBACK_DAYS = 30
-_VALID_WINDOW_RE = re.compile(r"^[1-9]\d*[mhd]\Z", re.IGNORECASE)
 
 
 @router.get("/admin/system-metrics", response_model=HealthSnapshotResponse)
@@ -407,26 +394,6 @@ def health_snapshot(probe_fos: bool = False) -> dict[str, Any]:
     if use_cache:
         _HEALTH_SNAPSHOT_CACHE.set(cache_key, dict(out))
     return out
-
-
-@router.get(
-    "/admin/metric-history/batch",
-    response_model=MetricHistoryBatchResponse,
-    dependencies=[Depends(require_admin)],
-)
-def metric_history_batch(
-    since: str = Query(default="1h", description="Lookback window: 30m, 1h, 6h, 24h, 7d, etc."),
-) -> JSONResponse:
-    """Return every recorded series newer than ``since``."""
-    if not since or not _VALID_WINDOW_RE.fullmatch(since.strip()):
-        raise HTTPException(
-            status_code=400,
-            detail=bad_request(
-                f"Invalid lookback window '{since}'. Expected <N>m, <N>h, or <N>d (e.g. 30m, 1h, 6h, 24h, 7d)."
-            ),
-        )
-    parse_relative_time_window(since, max_lookback_days=_MAX_LOOKBACK_DAYS)
-    return JSONResponse(content=attach_debug_db_snapshot({"series": {}}))
 
 
 @router.get(

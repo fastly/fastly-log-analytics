@@ -24520,132 +24520,6 @@
         }
       }
     },
-    "/api/admin/metric-history/batch": {
-      "get": {
-        "tags": [
-          "admin"
-        ],
-        "summary": "Metric History Batch",
-        "description": "Return every recorded series newer than ``since``.",
-        "operationId": "metric_history_batch_api_admin_metric_history_batch_get",
-        "parameters": [
-          {
-            "name": "since",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "description": "Lookback window: 30m, 1h, 6h, 24h, 7d, etc.",
-              "default": "1h",
-              "title": "Since"
-            },
-            "description": "Lookback window: 30m, 1h, 6h, 24h, 7d, etc."
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/MetricHistoryBatchResponse"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "Bad request",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorEnvelope"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Unauthenticated",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorEnvelope"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Forbidden",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorEnvelope"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Not found",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorEnvelope"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation failed",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorEnvelope"
-                }
-              }
-            }
-          },
-          "429": {
-            "description": "Rate limited",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorEnvelope"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "Internal error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorEnvelope"
-                }
-              }
-            }
-          },
-          "502": {
-            "description": "Upstream error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorEnvelope"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "Service unavailable",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorEnvelope"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
     "/api/admin/debug-settings": {
       "get": {
         "tags": [
@@ -50900,17 +50774,6 @@
             "type": "array",
             "title": "In Flight Runs"
           },
-          "scheduler_last_tick_age_s": {
-            "anyOf": [
-              {
-                "type": "number"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Scheduler Last Tick Age S"
-          },
           "recent_cron_failures": {
             "items": {
               "$ref": "#/components/schemas/HealthCronFailure"
@@ -60596,42 +60459,6 @@
           "filters"
         ],
         "title": "MethodDriftMeta"
-      },
-      "MetricHistoryBatchResponse": {
-        "properties": {
-          "series": {
-            "additionalProperties": {
-              "items": {
-                "$ref": "#/components/schemas/MetricHistoryPoint"
-              },
-              "type": "array"
-            },
-            "type": "object",
-            "title": "Series"
-          }
-        },
-        "type": "object",
-        "title": "MetricHistoryBatchResponse",
-        "description": "Every series newer than ``since``, returned by ``GET /api/admin/metric-history/batch``.\n\nKey shape: ``\"{metric}\"`` for global metrics, ``\"{metric}|{service_id}\"``\nfor per-service, ``\"{metric}|{service_id}|{task}\"`` for per-task."
-      },
-      "MetricHistoryPoint": {
-        "properties": {
-          "ts": {
-            "type": "string",
-            "title": "Ts"
-          },
-          "value": {
-            "type": "number",
-            "title": "Value"
-          }
-        },
-        "type": "object",
-        "required": [
-          "ts",
-          "value"
-        ],
-        "title": "MetricHistoryPoint",
-        "description": "One sample from the metric_snapshots time-series."
       },
       "MetroDeliveryDegradationInsightCard": {
         "properties": {

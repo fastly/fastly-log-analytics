@@ -17,26 +17,6 @@ from catalog_data.bot_sources_generated import (
 
 MAX_PAGE_SIZE = 500
 
-# ── Metric snapshots history ───────────────────────────────────────────────
-
-
-class MetricHistoryPoint(BaseModel):
-    """One sample from the metric_snapshots time-series."""
-
-    ts: str
-    value: float
-
-
-class MetricHistoryBatchResponse(BaseModel):
-    """Every series newer than ``since``, returned by ``GET /api/admin/metric-history/batch``.
-
-    Key shape: ``"{metric}"`` for global metrics, ``"{metric}|{service_id}"``
-    for per-service, ``"{metric}|{service_id}|{task}"`` for per-task.
-    """
-
-    series: dict[str, list[MetricHistoryPoint]] = Field(default_factory=dict)
-
-
 # ── Health snapshot ──────────────────────────────────────────────────────
 
 
@@ -162,10 +142,6 @@ class HealthSnapshotResponse(BaseModel):
     data_mount: HealthDiskStats | None = None
     root_disk: HealthDiskStats | None = None
     in_flight_runs: list[HealthInFlightRun] = Field(default_factory=list)
-    # SRE-06: age of the newest metric_snapshots row. The 60s sampler is a
-    # global scheduler job, so a large/None value witnesses a dead scheduler
-    # (vs. a healthy-idle one). None = no samples yet (fresh boot).
-    scheduler_last_tick_age_s: float | None = None
     # SRE-03: services+tasks whose latest terminal cron run errored — the
     # cross-service glance the ADR-09 §2.3 runbook assumes exists.
     recent_cron_failures: list[HealthCronFailure] = Field(default_factory=list)

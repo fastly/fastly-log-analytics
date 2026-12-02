@@ -412,7 +412,6 @@ export const handlers = [
   get('/api/admin/metadata-storage', { bytes: 0, tables: [] }),
   http.patch(url('/api/admin/metadata-retention'), okFor('/api/admin/metadata-retention', 'patch', { ok: true })),
   get('/api/admin/log-accounting', { entries: [] }),
-  get('/api/admin/metric-history/batch', { series: [] }),
   http.post(url('/api/admin/reset-logs'), okFor('/api/admin/reset-logs', 'post', { type: 'done', message: 'ok' })),
   get('/api/admin/usage-log', { rows: [] }),
   del('/api/admin/usage-log'),

@@ -357,7 +357,6 @@ const SERVICELESS_PATH_PREFIXES = [
   "/api/admin/queries/summary",
   "/api/admin/ingest/status",
   "/api/admin/ingest/ledger",
-  "/api/admin/metric-history",
   "/api/admin/bot-sources",
   "/rum/versions",
 ];

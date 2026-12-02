@@ -2511,7 +2511,7 @@ async function handleCloudRequestInner(
       read_only: true,
     });
   }
-  if (/^\/api\/admin\/(?:health-snapshot|metric-history(?:\/batch)?|system-jobs|pop-locations)$/.test(path) && !isNativeCloudRoute(request.method, path)) {
+  if (/^\/api\/admin\/(?:health-snapshot|system-jobs|pop-locations)$/.test(path) && !isNativeCloudRoute(request.method, path)) {
     return unsupportedCloudEndpoint(request);
   }
   const listedViews = request.method === "GET" && path.match(/^\/api\/views\/([^/]+)\/?$/);

@@ -199,12 +199,6 @@ describe('serviceless service-discovery & global-admin observability exemptions 
       call: () => client.GET('/api/admin/health-snapshot'),
     },
     {
-      label: 'does NOT abort GET /api/admin/metric-history/batch',
-      path: '/api/admin/metric-history/batch',
-      payload: { series: {} },
-      call: () => client.GET('/api/admin/metric-history/batch', { params: { query: { since: '1h' } } }),
-    },
-    {
       label: 'does NOT abort GET /api/admin/bot-sources',
       path: '/api/admin/bot-sources',
       payload: { sources: [], rdns: { total: 0, pending: 0, last_enrichment_at: null } },
@@ -428,7 +422,6 @@ describe('queryKeys.admin shapes', () => {
   const cases: [string, readonly unknown[], readonly unknown[]][] = [
     ['shareStatus', k.shareStatus(), ['admin', 'share', 'status']],
     ['shareLive', k.shareLive(), ['admin', 'share', 'live']],
-    ['metricHistoryBatch', k.metricHistoryBatch('1h'), ['admin', 'metric-history-batch', '1h']],
     ['ingestStatus', k.ingestStatus(), ['admin', 'ingest-status']],
     ['ingestLedger', k.ingestLedger('problem', 's', 0), ['admin', 'ingest-ledger', 'problem', 's', 0]],
     ['ingestLedgerAll', k.ingestLedgerAll(), ['admin', 'ingest-ledger']],

@@ -18,7 +18,6 @@ import {
   Server,
   Settings,
   Shield,
-  TrendingUp,
   Wifi,
   Zap,
 } from 'lucide-react'
@@ -90,7 +89,7 @@ export const SystemHealthHelp = ({ isCloud }: { isCloud: boolean }) => (
           ]
         : [
             { icon: Cpu, color: 'text-blue-500', label: 'Host Resource Thresholds', body: 'Load above vCPU count, memory/disk above 75% (amber) or 90% (red), and emergency ClickHouse disk modes warrant immediate cleanup or scaling.' },
-            { icon: Shield, color: 'text-emerald-500', label: 'Scheduler & Config Backup', body: 'Confirms background cron ticks and off-VM configuration snapshots are staying fresh.' },
+            { icon: Shield, color: 'text-emerald-500', label: 'Config Backup', body: 'Confirms off-VM configuration snapshots are staying fresh.' },
           ]
     }
   />
@@ -128,15 +127,6 @@ export const BotSourcesHelp = () => (
     intro="External verified-bot registries (Google, Bing, OpenAI, etc.) and asynchronous reverse-DNS (FCrDNS) verification queue state."
     items={[
       { icon: Bot, color: 'text-blue-500', label: 'Registry Refresh & rDNS Cache', body: 'Refresh individual bot IP lists on demand or monitor pending FCrDNS verification lookups.' },
-    ]}
-  />
-)
-
-export const OperationalTrendHelp = ({ title }: { title: string }) => (
-  <HelpSection
-    intro={`60-second sampled historical metric for ${title}, retained for 30 days in PostgreSQL metric snapshots.`}
-    items={[
-      { icon: TrendingUp, color: 'text-blue-500', label: 'Correlation Across Windows', body: 'Switch between 1h, 6h, 24h, and 7d windows to distinguish transient traffic bursts from sustained resource growth or ingest lag.' },
     ]}
   />
 )

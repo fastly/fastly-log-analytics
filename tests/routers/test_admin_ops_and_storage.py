@@ -142,7 +142,7 @@ def test_ingest_ledger_summary_reuses_counts_between_admin_polls():
         assert get_con.call_count == 2
 
 
-def test_ingest_status_inprocess_scheduler_and_metric_history(client):
+def test_ingest_status_inprocess_scheduler(client):
     nxt = SimpleNamespace(timestamp=lambda: 1700000010.0)
     fake_job = SimpleNamespace(
         id="log_discovery_svc-a", name="log_discovery_svc-a", trigger="interval[0:00:10]", next_run_time=nxt
@@ -163,15 +163,11 @@ def test_ingest_status_inprocess_scheduler_and_metric_history(client):
         assert data["inprocess_active_runs"] == active_entry
         assert data["ledger"] == {"committed": 420, "quarantined": 1}
 
-    resp_hist = client.get("/api/admin/metric-history/batch?since=1h")
-    assert resp_hist.status_code == 200
-    assert resp_hist.json()["series"] == {}
-
 
 _ADMIN_403_ROUTES = [
     tuple(x.split(":"))
     for x in (
-        "GET:/api/admin/ingest/status GET:/api/admin/metric-history/batch?since=1h "
+        "GET:/api/admin/ingest/status "
         "GET:/api/admin/events/stream?channels=ingest-status GET:/api/admin/queries "
         "GET:/api/admin/queries/summary GET:/api/admin/queries/1 POST:/api/admin/queries/1/cancel "
         "GET:/api/admin/slow-queries?service_id=svc1 GET:/api/admin/slow-queries/count?service_id=svc1 "

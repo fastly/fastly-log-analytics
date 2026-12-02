@@ -310,7 +310,6 @@ _PER_TEST_RESET_TABLES = (
     "usage_log",
     "usage_log_hourly_summary",
     "cloud_copy_deletions",
-    "metric_snapshots",
     "slow_queries",
     "ngwaf_bots",
     "ngwaf_sync_state",

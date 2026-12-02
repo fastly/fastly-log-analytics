@@ -82,7 +82,6 @@ export function applySyncStatus(qc: QueryClient, serviceId: string | null, data:
 
 interface SystemMetricsPayload {
   health_snapshot?: unknown
-  metric_history_1h?: unknown
   queries_summary?: unknown
   slow_queries_count?: unknown
   log_accounting?: unknown
@@ -94,7 +93,6 @@ export function applySystemMetrics(qc: QueryClient, serviceId: string | null, da
   if (!data || typeof data !== 'object') return
   const payload = data as SystemMetricsPayload
   if (payload.health_snapshot != null) qc.setQueryData(queryKeys.admin.healthSnapshot(), payload.health_snapshot)
-  if (payload.metric_history_1h != null) qc.setQueryData(queryKeys.admin.metricHistoryBatch('1h'), payload.metric_history_1h)
   if (payload.queries_summary != null) qc.setQueryData(queryKeys.admin.overviewQueriesSummary(), payload.queries_summary)
   if (payload.slow_queries_count != null) qc.setQueryData(queryKeys.admin.overviewSlowQueriesCount(serviceId), payload.slow_queries_count)
   if (payload.log_accounting != null) qc.setQueryData(queryKeys.admin.overviewLogAccounting(serviceId), payload.log_accounting)

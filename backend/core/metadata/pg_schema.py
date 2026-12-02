@@ -444,23 +444,6 @@ _SLOW_QUERIES_INDEX_DDL = (
     "CREATE INDEX IF NOT EXISTS idx_slow_queries_started_at ON slow_queries (started_at_utc DESC)",
 )
 
-
-_METRIC_SNAPSHOTS_DDL = """
-CREATE TABLE IF NOT EXISTS metric_snapshots (
-    ts          TEXT NOT NULL,
-    metric      TEXT NOT NULL,
-    service_id  TEXT NOT NULL DEFAULT '',
-    task        TEXT NOT NULL DEFAULT '',
-    value       DOUBLE PRECISION NOT NULL,
-    PRIMARY KEY (metric, service_id, task, ts)
-)
-"""
-
-_METRIC_SNAPSHOTS_INDEX_DDL = (
-    "CREATE INDEX IF NOT EXISTS idx_metric_lookup ON metric_snapshots (metric, ts)",
-    "CREATE INDEX IF NOT EXISTS idx_metric_snapshots_ts ON metric_snapshots (ts)",
-)
-
 _SEED_INITIAL_TOS_DDL = """
 INSERT INTO share_tos_versions (version, text, published_at)
 VALUES (
@@ -629,8 +612,6 @@ def pg_schema_statements() -> list[str]:
     ]
     statements.append(_SLOW_QUERIES_DDL)
     statements.extend(_SLOW_QUERIES_INDEX_DDL)
-    statements.append(_METRIC_SNAPSHOTS_DDL)
-    statements.extend(_METRIC_SNAPSHOTS_INDEX_DDL)
     statements.append(_WIDEN_INGESTED_FILES_SUMMARY_DDL)
     statements.extend(_INGEST_LEDGER_INDEXES)
     statements.extend(CLICKHOUSE_CONTROL_DDL)

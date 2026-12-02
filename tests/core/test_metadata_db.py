@@ -857,7 +857,7 @@ def _pg_error(sqlstate: str, message: str) -> Exception:
 def test_pg_schema_dialect_and_apply():
     statements = pg_schema.pg_schema_statements()
     blob = "\n".join(statements)
-    for tbl in "cron_runs slow_queries ingest_ledger metric_snapshots high_scale_ownership high_scale_source_objects high_scale_publication_manifests".split():
+    for tbl in "cron_runs slow_queries ingest_ledger high_scale_ownership high_scale_source_objects high_scale_publication_manifests".split():
         assert tbl in blob
     assert "AUTOINCREMENT" not in blob and "datetime('now')" not in blob
     assert not any(s.strip().startswith("CREATE TRIGGER") for s in statements)
