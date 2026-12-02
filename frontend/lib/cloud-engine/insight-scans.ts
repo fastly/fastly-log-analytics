@@ -209,6 +209,22 @@ export const DETECTOR_SCAN_COLUMNS: Record<string, readonly string[]> = {
 };
 
 /**
+ * Splits a follow-up's detectors into smaller follow-ups: the window-only
+ * detectors (when baseline ones accompany them), then one per coalesced scan,
+ * so each reads only its own scan's columns.
+ */
+export function insightFollowUpChunks(detectors: readonly string[]): { ids: string[]; windowOnly: boolean }[] {
+  const windowIds = detectors.filter((id) => CURRENT_WINDOW_INSIGHT_DETECTORS.has(id));
+  const baselineIds = detectors.filter((id) => !CURRENT_WINDOW_INSIGHT_DETECTORS.has(id));
+  const chunks = windowIds.length && baselineIds.length ? [{ ids: windowIds, windowOnly: true }] : [];
+  for (const scan of Object.values(INSIGHT_SCANS)) {
+    const ids = baselineIds.filter((id) => (scan.ids as readonly string[]).includes(id));
+    if (ids.length) chunks.push({ ids, windowOnly: false });
+  }
+  return chunks;
+}
+
+/**
  * The columns a column-projected Insights load needs, including filtered
  * fields; with `detectors`, only those the requested detectors read.
  */

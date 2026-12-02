@@ -2423,6 +2423,46 @@ describe("adapter.ts Milestone 3 domain route dispatching", () => {
     }
   });
 
+  it("splits an over-budget follow-up by scan so one heavy scan does not leave the others unevaluated", async () => {
+    const detectors = ["low_and_slow", "crawler_disparity", "stale_browser_version"];
+    const detail = { unit: "bytes" as const, needed: 34 << 20, limit: 16 << 20 };
+    vi.mocked(ensureCloudRange).mockClear().mockImplementation(async (_from, _to, _signal, _datasets, options) => {
+      if (options?.projection?.columns.includes("url")) throw new CloudBudgetError("over", detail);
+      return getDuckDBEngine().readContext();
+    });
+    vi.mocked(cloudActiveLogFieldIds).mockResolvedValue(
+      new Set(["timestamp", "url", "ua", "referer", "ip", "resp_bytes"]),
+    );
+    try {
+      const res = await handleCloudAnalyticalRequest(new Request("http://localhost/api/insights", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-service-id": "svc-1", "x-flp-insights-followup": "1" },
+        body: JSON.stringify({ window_size_hrs: 24, baseline_hours: 168, filters: {},
+          end_time: "2026-11-06T00:00:00Z", detectors }),
+      }));
+      expect(res?.status).toBe(200);
+      const json = await res!.json() as {
+        baseline_hours: number;
+        insights: { id: string; not_evaluated?: unknown }[];
+        unevaluated_detectors: unknown[];
+      };
+      expect(json.insights.map((card) => card.id).sort()).toEqual([...detectors].sort());
+      const card = (id: string) => json.insights.find((c) => c.id === id)!;
+      expect(card("crawler_disparity").not_evaluated).toBeUndefined();
+      expect(card("stale_browser_version").not_evaluated).toBeUndefined();
+      expect(card("low_and_slow").not_evaluated).toEqual({ reason: "scan_budget", ...detail });
+      expect(json.unevaluated_detectors).toEqual([{ id: "low_and_slow", reason: "scan_budget", ...detail }]);
+      expect(json.baseline_hours).toBe(24);
+      const projections = vi.mocked(ensureCloudRange).mock.calls.map(([, , , , options]) => options?.projection);
+      expect(projections.some((projection) =>
+        projection?.maxBytes === 16 * 1024 * 1024 &&
+        projection.columns.includes("referer") && !projection.columns.includes("url"))).toBe(true);
+    } finally {
+      vi.mocked(ensureCloudRange).mockReset().mockImplementation(async () => getDuckDBEngine().readContext());
+      vi.mocked(cloudActiveLogFieldIds).mockReset().mockImplementation(async () => new Set<string>());
+    }
+  });
+
   it("loads /origin, /fastly-value, /assets-shield and /performance scans as their routes' column projections", async () => {
     const options = async (path: string, body?: Record<string, unknown>) => {
       vi.mocked(ensureCloudRange).mockClear();

@@ -46,7 +46,7 @@ import {
   type InsightCard,
   type InsightsRequest,
 } from "./insights";
-import { insightScanColumns, insightsOverBudget, queryCloudInsights, queryCloudCacheCollapse } from "./insight-scans";
+import { insightFollowUpChunks, insightScanColumns, insightsOverBudget, queryCloudInsights, queryCloudCacheCollapse } from "./insight-scans";
 import { INSIGHTS_DEFERRED, insightsDeferredDetectors, insightsSchemaUnevaluatedDetectors } from "./insights-rollup";
 import {
   CLOUD_SCORING_SCAN_ROUTES,
@@ -2748,7 +2748,9 @@ async function handleCloudRequestInner(
 /**
  * A detector follow-up is one section of an /insights page already rendered
  * from summaries: when its raw scan stays over budget after the baseline
- * ladder, its detectors come back marked not evaluated instead of failing.
+ * ladder, it is retried as one smaller follow-up per coalesced scan, each
+ * under the same budget, and only the detectors of scans still over budget
+ * come back marked not evaluated instead of failing.
  */
 async function insightsFollowUpOverBudget(
   request: Request,
@@ -2759,76 +2761,88 @@ async function insightsFollowUpOverBudget(
   if (request.method !== "POST" || new URL(request.url).pathname !== "/api/insights" || !error.detail) return null;
   const body = await request.clone().json() as Record<string, unknown>;
   if (!Array.isArray(body.detectors) || body.detectors.length === 0) return null;
-  const detectors = body.detectors.map(String);
-  const winIds = detectors.filter((id) => CURRENT_WINDOW_INSIGHT_DETECTORS.has(id));
-  const baseIds = detectors.filter((id) => !CURRENT_WINDOW_INSIGHT_DETECTORS.has(id));
-  if (winIds.length > 0 && baseIds.length > 0) {
-    let winRead: DuckDBReadContext | undefined;
+  type OverBudgetBody = Parameters<typeof insightsOverBudget>[0];
+  type FollowUpEnvelope = {
+    window_start: string;
+    window_end: string;
+    baseline_start: string;
+    baseline_end: string;
+    window_hours: number;
+    baseline_hours: number;
+    window_total_requests?: number;
+    insights: InsightCard[];
+    unevaluated_detectors?: Array<{ id: string } & Record<string, unknown>>;
+    unsupported_detectors?: Array<{ id: string; reason: string }>;
+    unavailable_detectors?: unknown[];
+  };
+  const chunks = insightFollowUpChunks(body.detectors.map(String));
+  const evaluated: { envelope: FollowUpEnvelope; windowOnly: boolean }[] = [];
+  const skipped: ReturnType<typeof insightsOverBudget>[] = [];
+  // A single chunk is the request that just failed.
+  for (const chunk of chunks.length > 1 ? chunks : []) {
+    let detail = error.detail;
+    let read: DuckDBReadContext | undefined;
     try {
       const headers = new Headers(request.headers);
-      headers.set("x-flp-insights-window-only", "1");
-      const winRequest = new Request(request.url, {
+      if (chunk.windowOnly) headers.set("x-flp-insights-window-only", "1");
+      const prepared = await prepareInsightsScan(new Request(request.url, {
         method: request.method,
         headers,
         signal: request.signal,
-        body: JSON.stringify({ ...body, detectors: winIds }),
-      });
-      const preparedWin = await prepareCloudScan(winRequest, undefined, entryMetaEpoch);
-      assertAdapterEpoch(preparedWin, entryMetaEpoch);
-      winRead = cloudReadContext(preparedWin);
-      const winRes = await withRawWindow(
-        preparedWin,
-        await dispatchCloudRequest(preparedWin, origin, winRead, entryMetaEpoch),
+        body: JSON.stringify({ ...body, detectors: chunk.ids }),
+      }), entryMetaEpoch);
+      assertAdapterEpoch(prepared, entryMetaEpoch);
+      read = cloudReadContext(prepared);
+      const response = await withRawWindow(
+        prepared,
+        await dispatchCloudRequest(prepared, origin, read, entryMetaEpoch),
       );
-      winRead.assertCurrent();
-      assertAdapterEpoch(preparedWin, entryMetaEpoch);
-      if (winRes?.ok) {
-        const winEnvelope = (await winRes.json()) as {
-          window_start: string;
-          window_end: string;
-          baseline_start: string;
-          baseline_end: string;
-          window_hours: number;
-          baseline_hours: number;
-          window_total_requests?: number;
-          insights: InsightCard[];
-          unevaluated_detectors?: Array<{ id: string } & Record<string, unknown>>;
-          unsupported_detectors?: Array<{ id: string; reason: string }>;
-          unavailable_detectors?: unknown[];
-        };
-        const over = insightsOverBudget({ ...body, detectors: baseIds } as Parameters<typeof insightsOverBudget>[0], error.detail);
-        const byId = new Map<string, InsightCard>();
-        for (const card of [...winEnvelope.insights, ...over.insights]) byId.set(card.id, card);
-        const ordered = INSIGHT_DEFINITIONS.map((d) => byId.get(d.id)).filter((c): c is InsightCard => Boolean(c));
-        const merged = {
-          ...build_insights_envelope(
-            ordered,
-            winEnvelope.window_start,
-            winEnvelope.window_end,
-            winEnvelope.baseline_start,
-            winEnvelope.baseline_end,
-            winEnvelope.window_hours,
-            winEnvelope.baseline_hours,
-            winEnvelope.window_total_requests ?? 0,
-          ),
-          unevaluated_detectors: [
-            ...(winEnvelope.unevaluated_detectors ?? []),
-            ...over.unevaluated_detectors,
-          ],
-          ...(winEnvelope.unsupported_detectors ? { unsupported_detectors: winEnvelope.unsupported_detectors } : {}),
-          ...(winEnvelope.unavailable_detectors ? { unavailable_detectors: winEnvelope.unavailable_detectors } : {}),
-        };
-        console.warn(`flp: /insights ${baseIds.join(", ")} not evaluated (evaluated window-only ${winIds.join(", ")}): ${error.message}`);
-        return jsonResponse(merged, request);
+      read.assertCurrent();
+      assertAdapterEpoch(prepared, entryMetaEpoch);
+      if (response?.ok) {
+        evaluated.push({ envelope: (await response.json()) as FollowUpEnvelope, windowOnly: chunk.windowOnly });
+        continue;
       }
-    } catch (winError) {
-      if (!(winError instanceof CloudBudgetError)) throw winError;
+    } catch (chunkError) {
+      if (!(chunkError instanceof CloudBudgetError)) throw chunkError;
+      detail = chunkError.detail ?? detail;
     } finally {
-      winRead?.release?.();
+      read?.release?.();
     }
+    skipped.push(insightsOverBudget({ ...body, detectors: chunk.ids } as OverBudgetBody, detail));
   }
-  console.warn(`flp: /insights ${body.detectors.join(", ")} not evaluated: ${error.message}`);
-  return jsonResponse(insightsOverBudget(body as Parameters<typeof insightsOverBudget>[0], error.detail), request);
+  if (evaluated.length === 0) {
+    console.warn(`flp: /insights ${body.detectors.join(", ")} not evaluated: ${error.message}`);
+    return jsonResponse(insightsOverBudget(body as OverBudgetBody, error.detail), request);
+  }
+  // The shortest raw baseline any scan applied is the one the page reports.
+  const frame = evaluated.filter((entry) => !entry.windowOnly).map((entry) => entry.envelope)
+    .sort((a, b) => a.baseline_hours - b.baseline_hours)[0] ?? evaluated[0].envelope;
+  const envelopes = evaluated.map((entry) => entry.envelope);
+  const byId = new Map<string, InsightCard>();
+  for (const card of [...envelopes, ...skipped].flatMap((envelope) => envelope.insights)) byId.set(card.id, card);
+  const unsupported = envelopes.flatMap((envelope) => envelope.unsupported_detectors ?? []);
+  const unavailable = envelopes.flatMap((envelope) => envelope.unavailable_detectors ?? []);
+  const unevaluatedIds = skipped.flatMap((envelope) => envelope.insights.map((card) => card.id));
+  if (unevaluatedIds.length) {
+    console.warn(`flp: /insights ${unevaluatedIds.join(", ")} not evaluated (evaluated ${
+      envelopes.flatMap((envelope) => envelope.insights.map((card) => card.id)).join(", ")}): ${error.message}`);
+  }
+  return jsonResponse({
+    ...build_insights_envelope(
+      INSIGHT_DEFINITIONS.map((d) => byId.get(d.id)).filter((c): c is InsightCard => Boolean(c)),
+      frame.window_start,
+      frame.window_end,
+      frame.baseline_start,
+      frame.baseline_end,
+      frame.window_hours,
+      frame.baseline_hours,
+      frame.window_total_requests ?? 0,
+    ),
+    unevaluated_detectors: [...envelopes, ...skipped].flatMap((envelope) => envelope.unevaluated_detectors ?? []),
+    ...(unsupported.length ? { unsupported_detectors: unsupported } : {}),
+    ...(unavailable.length ? { unavailable_detectors: unavailable } : {}),
+  }, request);
 }
 
 async function dispatchCloudRequest(
