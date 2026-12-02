@@ -2,7 +2,7 @@
 
 import React, { useState } from 'react'
 import dynamic from 'next/dynamic'
-import { approxMark, RawWindowNote, readRawWindow, readRollupMeta, RollupDataThroughSlot } from '@/components/network/rollupLabels'
+import { approxMark, readRollupMeta, RollupDataThroughSlot } from '@/components/network/rollupLabels'
 import { isCloudMode } from '@/lib/cloud-engine/mode'
 import { hasFilterValues } from '@/lib/cloud-engine/rollup-sections'
 import { client, unwrapClient } from '@/lib/api'
@@ -337,7 +337,6 @@ function NetworkBody({ startTime, endTime, activeServiceId, filterPayload }: Rep
         </div>
       )}
       <RollupDataThroughSlot reserve={rollupFirst} meta={rollup} />
-      <RawWindowNote window={readRawWindow(bundleQuery.data ?? data)} />
       <NetworkMap
         data={mapData} isLoading={isMapLoadingInitial}
         error={mapFromCore ? coreError : mapQuery.error}

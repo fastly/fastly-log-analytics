@@ -4,7 +4,7 @@ import React from 'react'
 import { AlertTriangle, Layers } from 'lucide-react'
 import { useInViewOnce } from '@/components/AnalyticsCard'
 import { ReportLayout } from '@/components/ReportLayout'
-import { RawWindowNote, readRawWindow, readRollupMeta, RollupDataThroughSlot } from '@/components/network/rollupLabels'
+import { readRollupMeta, RollupDataThroughSlot } from '@/components/network/rollupLabels'
 import { useActiveLogFields } from '@/hooks/useBootstrap'
 import { useAnalyticsReportQuery, useReportRangeAnchor } from '@/hooks/useReportPageState'
 import { client, unwrapClient } from '@/lib/api'
@@ -163,15 +163,12 @@ export function AssetsReportContent({
   const lowTtl = data?.low_ttl_assets || []
   const urlFilterHrefPrefix = `/dashboard?service=${activeServiceId}${getTimeQueryString()}&filter_url=`
   const missingFields = ASSET_LOG_FIELDS.filter((field) => logFields.ready && !logFields.isFieldActive(field))
-  const rollupRawWindow = readRawWindow(rollupQuery.data)
-  const bundleRawWindow = readRawWindow(bundle.data)
 
   return (
     <div className={cn('space-y-8 transition-opacity duration-150', !embedded && 'py-6', isFetching && !isLoading && 'opacity-60 pointer-events-none')}>
       <RollupDataThroughSlot
         reserve={embedded ? Boolean(rollup) : rollupFirst}
         meta={rollup}
-        rawWindow={rollup ? undefined : (rollupRawWindow ?? bundleRawWindow)}
       />
 
       <AssetsOverviewGrid
@@ -195,7 +192,6 @@ export function AssetsReportContent({
       />
 
       <div ref={hotspotsRef}>
-        {rollup && bundleRawWindow && <RawWindowNote window={bundleRawWindow} className="mb-4" />}
         <AssetsHotspotsSection
           largeUncompressed={largeUncompressed}
           lowTtl={lowTtl}

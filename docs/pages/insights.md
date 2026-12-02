@@ -2,7 +2,7 @@
 
 Automated anomaly detection. Each registered detector compares a recent window against a baseline and renders a card with severity, current vs baseline values and a drill-down modal. There are 51 detectors in five categories.
 
-Source: [`frontend/app/insights/page.tsx`](../../frontend/app/insights/page.tsx) (barrel re-export of [`frontend/app/insights/_sections/InsightsClient.tsx`](../../frontend/app/insights/_sections/InsightsClient.tsx)) and [`frontend/components/Insights/`](../../frontend/components/Insights/) (`index.tsx`, `InsightCard.tsx`, `InsightTabsAndControls.tsx`, `InsightDetailModal/`, `InsightHelpModal/`). Category labels and order are in `INSIGHT_SECTIONS` in [`frontend/lib/utils.ts`](../../frontend/lib/utils.ts).
+Source: [`frontend/app/insights/page.tsx`](../../frontend/app/insights/page.tsx) (`force-dynamic` RSC server wrapper that prefetches and dehydrates `fetchInsightsServerSide` via `<HydrationBoundary>` on default High-Scale loads, rendering [`frontend/app/insights/_sections/InsightsClient.tsx`](../../frontend/app/insights/_sections/InsightsClient.tsx)) and [`frontend/components/Insights/`](../../frontend/components/Insights/) (`index.tsx`, `InsightCard.tsx`, `InsightTabsAndControls.tsx`, `InsightDetailModal/`, `InsightHelpModal/`). Category labels and order are in `INSIGHT_SECTIONS` in [`frontend/lib/utils.ts`](../../frontend/lib/utils.ts).
 
 ## URL parameters
 
@@ -81,7 +81,7 @@ The Insights engine ([`backend/high_scale/insights/`](../../backend/high_scale/i
 
 ## Widgets and data
 
-One row per data request the page makes. "Cloud" is the in-browser engine (`frontend/lib/cloud-engine/`); "summaries" are the v3 summary bundles written at ingest; "raw scan" is a DuckDB-WASM read of Parquet under the browser scan limit (64 MiB, 256 files). "Narrowed" means an over-limit raw scan answers over only the newest part of the range and returns `raw_window`.
+One row per data request the page makes. "Cloud" is the in-browser engine (`frontend/lib/cloud-engine/`); "summaries" are the v3 summary bundles written at ingest; "raw scan" is a DuckDB-WASM read of Parquet under the browser scan limit (64 MiB, 256 files). Over-limit raw scans either split follow-ups across the 16 MiB bound (marking remaining scans `not_evaluated: { reason: "scan_budget" }`), chunk via `streamCloudRange` (`patterns`), or return `413` rather than narrowing.
 
 | Widget | Request | Data needed | High-Scale source | Cloud source, unfiltered | Cloud when filtered or over the scan limit |
 |---|---|---|---|---|---|

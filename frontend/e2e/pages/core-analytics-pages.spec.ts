@@ -131,14 +131,14 @@ test.describe('SQL Query Pad Page Contract (/query)', () => {
     await assertIntrinsicCount(page, 2)
   })
 
-  test('3. Schema explorer & schema reflection contract (/api/query/schema/{service_id})', async ({ page }) => {
+  test('3. Schema explorer & schema reflection contract (/api/schema)', async ({ page }) => {
     const servicesRes = await page.request.get('/api/services')
     expect(servicesRes.ok()).toBeTruthy()
     const servicesJson = await servicesRes.json()
     const services = Array.isArray(servicesJson) ? servicesJson : (servicesJson?.services ?? [])
     const serviceId = services[0]?.id ?? services[0]?.service_id ?? 'default'
 
-    const schemaRes = await page.request.get(`/api/query/schema/${encodeURIComponent(serviceId)}`)
+    const schemaRes = await page.request.get(`/api/schema?service_id=${encodeURIComponent(serviceId)}`)
     expect(schemaRes.ok()).toBeTruthy()
     const schemaData = await schemaRes.json()
     expect(Array.isArray(schemaData.columns) && schemaData.columns.length > 0).toBeTruthy()

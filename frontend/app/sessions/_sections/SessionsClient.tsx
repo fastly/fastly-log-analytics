@@ -15,7 +15,6 @@ import { useServiceStore } from '@/stores/filterStore'
 import { ReportLayout } from '@/components/ReportLayout'
 import { Button } from '@/components/ui/button'
 import { UpdatingBadge } from '@/components/AnalyticsCard'
-import { RawWindowNote, readRawWindow } from '@/components/network/rollupLabels'
 import {
   ScoringControls,
   SessionsTable,
@@ -150,8 +149,6 @@ function SessionsBody({
         </div>
       ) : null}
 
-      <RawWindowNote window={readRawWindow(data)} />
-
       <ScoringControls
         cmcdEnabled={cmcdEnabled}
         flaggedOnly={flaggedOnly}
@@ -173,10 +170,12 @@ function SessionsBody({
         const totalPages = Math.max(1, Math.ceil(total / limit))
         const rangeStart = (page - 1) * limit + 1
         const rangeEnd = Math.min(page * limit, total)
+        const totalScope = (data as (SessionsResponse & { total_scope?: 'full' | 'loaded_slice' }) | undefined)?.total_scope
         return (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2 text-xs text-muted-foreground">
             <span className="tabular-nums">
-              Showing {formatCount(rangeStart)}–{formatCount(rangeEnd)} of {formatCount(total)} sessions (Page {page} of {totalPages})
+              Showing {formatCount(rangeStart)}–{formatCount(rangeEnd)} of {formatCount(total)} sessions
+              {totalScope === 'loaded_slice' ? ' in loaded slice' : ''} (Page {page} of {totalPages})
             </span>
             <div className="flex items-center gap-2">
               <Button

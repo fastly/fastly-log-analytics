@@ -13,7 +13,6 @@ class AnalyticsCompletenessMixin(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
     rollup: dict[str, Any] | None = Field(default=None, exclude_if=lambda value: value is None)
-    raw_window: dict[str, str] | None = Field(default=None, exclude_if=lambda value: value is None)
     approx: bool | None = Field(
         default=None,
         alias="_approx",

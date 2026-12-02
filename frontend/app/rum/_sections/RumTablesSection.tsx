@@ -180,10 +180,12 @@ export function RumClientResourceTablesSection({
   slowestUrls = [],
   slowestNetworks = [],
   isLoading = false,
+  capped = false,
 }: {
   slowestUrls?: RumSlowestUrlItem[]
   slowestNetworks?: RumSlowestNetworkItem[]
   isLoading?: boolean
+  capped?: boolean
 }) {
   const [sortMetric, setSortMetric] = useState<RumSortMetric>('p99')
 
@@ -211,48 +213,59 @@ export function RumClientResourceTablesSection({
   )
 
   return (
-    <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-      <AnalyticsCard
-        title="Slowest URLs (Client TTLB vs Edge)"
-        icon={<Server className="h-4 w-4" />}
-        helpContent={<SlowestUrlsHelp />}
-        headerAction={sortSelector}
-        isLoading={isLoading}
-        isEmpty={sortedUrls.length === 0}
-        contentClassName="p-0"
-      >
-        <div className="h-[340px] overflow-auto">
-          <DataTableReadonly
-            columns={CLIENT_URL_COLUMNS}
-            data={sortedUrls}
-            hideToolbar
-            showPagination={false}
-            tableCaption="Slowest URLs by client TTLB"
-            emptyMessage="No client resource timing data in this window"
-          />
+    <div className="space-y-3">
+      {capped && (
+        <div
+          role="status"
+          data-testid="rum-resources-capped-notice"
+          className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300"
+        >
+          Results capped at 10,000 request IDs; choose a shorter range or add a filter for exact coverage.
         </div>
-      </AnalyticsCard>
+      )}
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+        <AnalyticsCard
+          title="Slowest URLs (Client TTLB vs Edge)"
+          icon={<Server className="h-4 w-4" />}
+          helpContent={<SlowestUrlsHelp />}
+          headerAction={sortSelector}
+          isLoading={isLoading}
+          isEmpty={sortedUrls.length === 0}
+          contentClassName="p-0"
+        >
+          <div className="h-[340px] overflow-auto">
+            <DataTableReadonly
+              columns={CLIENT_URL_COLUMNS}
+              data={sortedUrls}
+              hideToolbar
+              showPagination={false}
+              tableCaption="Slowest URLs by client TTLB"
+              emptyMessage="No client resource timing data in this window"
+            />
+          </div>
+        </AnalyticsCard>
 
-      <AnalyticsCard
-        title="Slowest Networks (Client TTLB vs Edge)"
-        icon={<Globe className="h-4 w-4" />}
-        helpContent={<SlowestNetworksHelp />}
-        headerAction={sortSelector}
-        isLoading={isLoading}
-        isEmpty={sortedNetworks.length === 0}
-        contentClassName="p-0"
-      >
-        <div className="h-[340px] overflow-auto">
-          <DataTableReadonly
-            columns={CLIENT_NETWORK_COLUMNS}
-            data={sortedNetworks}
-            hideToolbar
-            showPagination={false}
-            tableCaption="Slowest networks by client TTLB"
-            emptyMessage="No client network timing data in this window"
-          />
-        </div>
-      </AnalyticsCard>
+        <AnalyticsCard
+          title="Slowest Networks (Client TTLB vs Edge)"
+          icon={<Globe className="h-4 w-4" />}
+          helpContent={<SlowestNetworksHelp />}
+          headerAction={sortSelector}
+          isLoading={isLoading}
+          isEmpty={sortedNetworks.length === 0}
+          contentClassName="p-0"
+        >
+          <div className="h-[340px] overflow-auto">
+            <DataTableReadonly
+              columns={CLIENT_NETWORK_COLUMNS}
+              data={sortedNetworks}
+              hideToolbar
+              showPagination={false}
+              tableCaption="Slowest networks by client TTLB"
+              emptyMessage="No client network timing data in this window"
+            />
+          </div>
+        </AnalyticsCard>
+      </div>
     </div>
   )
 }

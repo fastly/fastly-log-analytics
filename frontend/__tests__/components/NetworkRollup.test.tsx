@@ -68,7 +68,6 @@ function coreResponse(meta?: ReturnType<typeof rollup>) {
 function recordNetworkBundle(core: ReturnType<typeof coreResponse>, extra: Record<string, unknown> = {}) {
   const healthSections: string[][] = []
   const bundleSections: string[][] = []
-  const popHealthCalls: string[] = []
   server.use(
     http.post(`${getApiBase()}/api/network/bundle`, async ({ request }) => {
       const body = await request.json() as { sections: string[] }
@@ -87,19 +86,14 @@ function recordNetworkBundle(core: ReturnType<typeof coreResponse>, extra: Recor
         ? { ...coreResponse(), cities: [{ name: 'Lisbon', lat: 38.7, lon: -9.1 }] }
         : core)
     }),
-    http.get(`${getApiBase()}/api/network/pop-health`, ({ request }) => {
-      popHealthCalls.push(request.url)
-      return HttpResponse.json({ data: [] })
-    }),
   )
-  return { healthSections, bundleSections, popHealthCalls }
+  return { healthSections, bundleSections }
 }
 
 beforeEach(() => {
   useServiceStore.setState({ activeServiceId: 'svc-1' })
   useTimezoneStore.setState({ timezone: 'UTC' })
   layout.filterPayload = {}
-  server.use(http.get(`${getApiBase()}/api/network/pop-health`, () => HttpResponse.json({ data: [] })))
 })
 
 afterEach(() => {
@@ -112,7 +106,7 @@ afterEach(() => {
 describe('NetworkClient on Cloud', () => {
   it('asks summaries for the unfiltered core + pop_health + transport in one /api/network/bundle, reads the map apart, and labels what summaries answer', async () => {
     setCloudModeRuntime(true)
-    const { healthSections, bundleSections, popHealthCalls } = recordNetworkBundle(
+    const { healthSections, bundleSections } = recordNetworkBundle(
       coreResponse(rollup(['leaderboard', 'metro_leaderboard'])),
     )
     renderWithQuery(<NetworkClient />, { withNuqs: true })
@@ -123,7 +117,6 @@ describe('NetworkClient on Cloud', () => {
     expect(bundleSections).toEqual([[...ROLLUP_SECTIONS, 'pop_health', 'transport']])
     expect(healthSections).toEqual(expect.arrayContaining([MAP_SECTIONS]))
     expect(healthSections).not.toContainEqual(ROLLUP_SECTIONS)
-    expect(popHealthCalls).toEqual([])
     expect(await screen.findByText('1 cities')).toBeInTheDocument()
     expect(screen.getByText('≈87/100')).toBeInTheDocument()
     expect(screen.getByText('Score: ≈40')).toBeInTheDocument()
@@ -153,7 +146,6 @@ describe('NetworkClient on Cloud', () => {
     layout.filterPayload = { pop: { mode: 'include', values: ['LIS'] } }
     const healthCalls: string[][] = []
     const qualityCalls: unknown[] = []
-    const popHealthCalls: string[] = []
     const bundleCalls: string[][] = []
     server.use(
       http.post(`${getApiBase()}/api/network-health`, async ({ request }) => {
@@ -167,10 +159,6 @@ describe('NetworkClient on Cloud', () => {
       http.post(`${getApiBase()}/api/network-quality`, async ({ request }) => {
         qualityCalls.push(await request.json())
         return HttpResponse.json({ available: true, has_data: true })
-      }),
-      http.get(`${getApiBase()}/api/network/pop-health`, ({ request }) => {
-        popHealthCalls.push(request.url)
-        return HttpResponse.json({ data: [] })
       }),
       http.post(`${getApiBase()}/api/network/bundle`, async ({ request }) => {
         const body = await request.json() as { sections: string[] }
@@ -197,7 +185,6 @@ describe('NetworkClient on Cloud', () => {
     expect(await screen.findByText('18.4')).toBeInTheDocument()
     expect(await screen.findByText('50.0% Hit')).toBeInTheDocument()
     expect(bundleCalls).toEqual([[...ROLLUP_SECTIONS, 'cities', 'map_buckets', 'pop_health', 'quality', 'transport']])
-    expect(popHealthCalls).toEqual([])
     expect(healthCalls).toEqual([])
     expect(qualityCalls).toEqual([])
     expect(screen.queryByText(/Data through/)).not.toBeInTheDocument()
@@ -254,7 +241,6 @@ describe('NetworkClient on Cloud', () => {
   it('reserves no slot outside Cloud and consolidates High-Scale requests into one /api/network/bundle call', async () => {
     const healthCalls: string[][] = []
     const qualityCalls: unknown[] = []
-    const popHealthCalls: string[] = []
     const bundleCalls: string[][] = []
     server.use(
       http.post(`${getApiBase()}/api/network-health`, async ({ request }) => {
@@ -265,10 +251,6 @@ describe('NetworkClient on Cloud', () => {
       http.post(`${getApiBase()}/api/network-quality`, async ({ request }) => {
         qualityCalls.push(await request.json())
         return HttpResponse.json({ available: true })
-      }),
-      http.get(`${getApiBase()}/api/network/pop-health`, ({ request }) => {
-        popHealthCalls.push(request.url)
-        return HttpResponse.json({ data: [] })
       }),
       http.post(`${getApiBase()}/api/network/bundle`, async ({ request }) => {
         const body = await request.json() as { sections: string[] }
@@ -291,7 +273,6 @@ describe('NetworkClient on Cloud', () => {
     ]])
     expect(healthCalls).toEqual([])
     expect(qualityCalls).toEqual([])
-    expect(popHealthCalls).toEqual([])
   })
 
   it('renders em-dash for 1h Change when health_score_1h_ago is null and displays P95/P99 RTT without content-visibility CLS traps', async () => {

@@ -6,12 +6,12 @@ Source: [`frontend/app/performance/`](../../frontend/app/performance/) (`page.ts
 
 ## URL parameters
 
-Shared range and filter parameters (see [dashboard.md](dashboard.md)) plus `sort_by` (`avg`, `p50`, `p95`, `p99`; default `p99`) which sorts `top_urls` client-side in `PerformanceClient.tsx` (without refetching the page).
+Shared range and filter parameters (see [dashboard.md](dashboard.md)) plus `sort_by` (`avg`, `p50`, `p95`, `p99`; default `p99`). `PerformanceClient.tsx` keeps `distQuery` at `sort_by: 'p99'` and enables `topUrlsOverrideQuery` (`sections: ['top_urls']`, `sort_by`) when `sort_by !== 'p99'` so all 4 sort modes return the true top 20 URLs without refetching the other 4 sections.
 
 ## Panels
 
 - End-to-End Latency Waterfall (Average): edge processing, origin wait, origin download, client download.
-- Slowest URLs (`Includes URLs with > 5 requests in the selected window`) and Slowest Networks (`Includes networks (ASNs) with > 10 requests in the selected window`) tables (columns: requests, avg, p50, p95, p99) with column-visibility dropdowns. `PerformanceClient.tsx` sorts `top_urls` client-side by `sort_by`.
+- Slowest URLs (`Includes URLs with > 5 requests in the selected window`) and Slowest Networks (`Includes networks (ASNs) with > 10 requests in the selected window`) tables (columns: requests, avg, p50, p95, p99) with column-visibility dropdowns. `PerformanceClient.tsx` fetches `top_urls` via `topUrlsOverrideQuery` whenever `sort_by` is not `p99` (and sorts the returned rows client-side as well).
 - Cache TTL Distribution histogram.
 - Origin vs Edge Processing scatter (sampled points, coloured by cache state). Origin is OTTFB; edge processing is TTFB minus OTTFB. Rows need positive OTTFB and TTFB and a non-negative edge duration.
 - An `Approximate` badge shows when `_approx: true` (or rollup `≥ counts` / `≈ sample`); in rollup mode the tooltip clarifies that percentiles and ranking are estimated from summary histograms (`≈`) while averages and request counts are exact unless marked `≥` (non-rollup `_approx` notes weighted per-hour percentile estimates). `RollupDataThroughSlot` appears when applicable.
@@ -65,7 +65,7 @@ One row per data request the page makes. "Cloud" is the in-browser engine (`fron
 
 | Widget | Request | Data needed | High-Scale source | Cloud source, unfiltered | Cloud when filtered or over the scan limit |
 |---|---|---|---|---|---|
-| Latency waterfall, scatter, Slowest URLs, Slowest networks, TTL distribution (one request) | `POST /api/performance/aggregates` (`PerformanceClient.tsx`). Always sends `sort_by: 'p99'` (key fixed to `['p99']`) and sorts `top_urls` client-side by `sort_by` without refetching | Waterfall averages; top URLs and ASNs with count, average, p50, p95, p99; TTL buckets; about 300 scatter points | `backend/high_scale/performance.py` `performance_aggregates`. Unfiltered: `performance_minute_dimensions`, `performance_minute_summary`, `performance_scatter_samples`, TTL from `request_aggregates`. Filtered: `request_facts` | `urls`, `waterfall` and `sample` summary rows (`performance-rollup.ts`); percentiles and the sample are marked approximate, cut lists as lower bounds | One projected raw scan (`PERFORMANCE_SCAN_COLUMNS` plus filter columns); streams and merges chunks via `executePerformanceAggregatesChunked` when over the single-load limit |
+| Latency waterfall, scatter, Slowest URLs, Slowest networks, TTL distribution | `POST /api/performance/aggregates` (`PerformanceClient.tsx`). `distQuery` sends `sort_by: 'p99'` (`keyParts: ['p99']`); when `sort_by !== 'p99'`, `topUrlsOverrideQuery` sends `sections: ['top_urls']` and `sort_by` without refetching the other 4 sections | Waterfall averages; top URLs and ASNs with count, average, p50, p95, p99; TTL buckets; about 300 scatter points | `backend/high_scale/performance.py` `performance_aggregates`. Unfiltered: `performance_minute_dimensions`, `performance_minute_summary`, `performance_scatter_samples`, TTL from `request_aggregates`. Filtered: `request_facts` | `urls`, `waterfall` and `sample` summary rows (`performance-rollup.ts`); percentiles and the sample are marked approximate, cut lists as lower bounds | One projected raw scan (`PERFORMANCE_SCAN_COLUMNS` plus filter columns); streams and merges chunks via `executePerformanceAggregatesChunked` when over the single-load limit |
 
 ## Tests
 

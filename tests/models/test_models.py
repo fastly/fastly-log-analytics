@@ -1502,7 +1502,6 @@ def test_analytics_completeness_schema_and_assets_sections():
 
     completeness = {
         "rollup": {"data_from": "2026-11-27T00:00:00Z", "data_through": "2026-11-27T01:00:00Z"},
-        "raw_window": {"data_from": "2026-11-27T00:30:00Z", "data_through": "2026-11-27T01:00:00Z"},
         "_approx": True,
         "_approx_note": "Percentiles estimated from histograms.",
     }
@@ -1521,7 +1520,6 @@ def test_analytics_completeness_schema_and_assets_sections():
     for cls, required in models_and_required:
         empty_dumped = cls.model_validate(required).model_dump(by_alias=True)
         assert "rollup" not in empty_dumped, cls.__name__
-        assert "raw_window" not in empty_dumped, cls.__name__
         assert "_approx_note" not in empty_dumped, cls.__name__
         if cls is not PerformanceAggregatesResponse:
             assert "_approx" not in empty_dumped, cls.__name__
@@ -1529,6 +1527,5 @@ def test_analytics_completeness_schema_and_assets_sections():
         populated = cls.model_validate({**required, **completeness})
         dumped = populated.model_dump(by_alias=True)
         assert dumped["rollup"] == completeness["rollup"], cls.__name__
-        assert dumped["raw_window"] == completeness["raw_window"], cls.__name__
         assert dumped["_approx"] is True, cls.__name__
         assert dumped["_approx_note"] == completeness["_approx_note"], cls.__name__

@@ -25,7 +25,7 @@ Admin routes are in [`backend/routers/admin/`](../../../backend/routers/admin/) 
 | Area | Endpoints |
 |---|---|
 | Sync and storage state | `GET /api/sync-status` (`sync_status.py`) |
-| Health | `GET /api/admin/health-snapshot` (aliases `/system-metrics`, `/health`) in `health.py`; unsupported in Cloud along with `/system-jobs` and `/pop-locations` |
+| Health | `GET /api/admin/health-snapshot` (aliases `/system-metrics`, `/health`) in `health.py`; unsupported in Cloud along with `/system-jobs` and `POST /api/admin/pop-locations/refresh` (`GET /api/admin/pop-locations` is implemented in Cloud returning the bundled read-only dataset) |
 | Bot sources | `GET /api/admin/bot-sources`, `POST /api/admin/bot-sources/{source_id}/refresh`, and `POST /api/admin/bot-sources/refresh` (`/bots/refresh`) on High-Scale ([`bot_sources.py`](../../../backend/routers/admin/bot_sources.py)); full `GET`/`POST /api/admin/bot-sources`, `PATCH`/`DELETE /api/admin/bot-sources/{source_id}`, `GET /api/admin/bot-sources/classifier`, and session-readable `GET /api/bot-sources/classifier` on Cloud ([`bot_sources.rs`](../../../compute/cloud/src/admin/bot_sources.rs)) |
 | Log accounting | `GET /api/admin/log-accounting[/{service_id}]`: compares Fastly's per-bucket log-emission counter with ingested rows and reports a sustained-loss alert after 2 or more consecutive completed buckets at or above 5% deficit (daily completed-UTC-day model on Cloud) |
 | Operations cards | `GET /api/admin/queries/summary`, `GET /api/admin/slow-queries/count`, `GET /api/admin/ingest/status` (High-Scale only) |

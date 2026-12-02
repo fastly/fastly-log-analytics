@@ -96,7 +96,6 @@ export const handlers = [
   get('/api/bootstrap', { services: defaultServiceList, active_service_id: 'svc-default' }),
   get('/api/services', { services: defaultServiceList }),
   http.get(url('/api/health'), okFor('/api/health', 'get', { status: 'ok', version: 'test' })),
-  get('/api/query/schema/:service_id', { source: 'svc-default', table_name: 'logs', schema: [], columns: [] }),
   get('/api/admin/health', { status: 'ok', load: [0, 0, 0], recent_cron_failures: [] }),
   get('/api/admin/system-metrics', { load: [0, 0, 0], vcpus: 1, in_flight_runs: [] }),
   get('/api/admin/log-accounting/:service_id', {
@@ -244,7 +243,6 @@ export const handlers = [
   }),
 
   // ── Sessions, Alerts, Saved views, Provisioning ────────────────────
-  get('/api/sessions', { rows: [], total: 0 }),
   get('/api/sessions/detail', { session_id: null, events: [] }),
   get('/api/alerts/', { data: [] }),
   get('/api/alerts/:service_id', { data: [] }),
@@ -396,9 +394,6 @@ export const handlers = [
   post('/api/sessions/detail', { events: [], detail: null }),
   post('/api/network-quality', { buckets: [], pop_breakdown: [] }),
   post('/api/value/summary', {}),
-  post('/api/origin/timeseries', { series: [], has_data: false }),
-  post('/api/origin/slow-urls', { rows: [] }),
-  post('/api/performance/origin-ts', { series: [], has_data: false }),
   post('/api/cmcd/aggregates', {
     available: false,
     has_data: false,

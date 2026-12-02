@@ -35,6 +35,7 @@ export {
 export interface TopFlaggedTableProps {
   serviceId: string
   sinceHours?: number
+  enrichmentPartial?: boolean
 }
 
 type FlaggedRow = components['schemas']['ScoringTopFlaggedRow']
@@ -85,7 +86,7 @@ const DEFAULT_HIDDEN: Record<string, boolean> = {
   ua: false,
 }
 
-export function TopFlaggedTable({ serviceId, sinceHours = 24 }: TopFlaggedTableProps) {
+export function TopFlaggedTable({ serviceId, sinceHours = 24, enrichmentPartial = false }: TopFlaggedTableProps) {
   const qc = useQueryClient()
   const [complianceFilter, setComplianceFilter] = React.useState<string>('all')
   const [minScore, setMinScore] = React.useState<string>('0')
@@ -95,6 +96,9 @@ export function TopFlaggedTable({ serviceId, sinceHours = 24 }: TopFlaggedTableP
     client.GET('/api/services/{service_id}/scoring/top-flagged', {
       params: { path: { service_id: serviceId }, query: { since_hours: sinceHours, limit: 200 } },
     }),
+  )
+  const isEnrichmentPartial = Boolean(
+    enrichmentPartial || (flagged.data as { enrichment_partial?: boolean } | undefined)?.enrichment_partial,
   )
   const { labelBySid } = useScoringLabels(serviceId)
   const onFlagged = React.useCallback(() => {
@@ -259,6 +263,15 @@ export function TopFlaggedTable({ serviceId, sinceHours = 24 }: TopFlaggedTableP
       helpTitle="About Top Flagged Sessions"
       headerAction={
         <div className="flex items-center gap-2">
+          {isEnrichmentPartial && (
+            <Badge
+              variant="outline"
+              data-testid="top-flagged-enrichment-partial-badge"
+              className="border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300 text-xs"
+            >
+              Partial enrichment
+            </Badge>
+          )}
           <Select value={complianceFilter} onValueChange={(v) => v && setComplianceFilter(v)}>
             <SelectTrigger className="h-7 text-xs w-32">
               <SelectValue placeholder="Cookie: any" />
@@ -303,6 +316,15 @@ export function TopFlaggedTable({ serviceId, sinceHours = 24 }: TopFlaggedTableP
         </div>
       }
     >
+      {isEnrichmentPartial && (
+        <div
+          role="status"
+          data-testid="top-flagged-enrichment-partial-alert"
+          className="mx-4 mt-3 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300"
+        >
+          Some rows could not be fully enriched within budget.
+        </div>
+      )}
       <DataTable
         columns={columns}
         data={filteredData}

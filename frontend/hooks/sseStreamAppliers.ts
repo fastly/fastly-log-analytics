@@ -211,7 +211,6 @@ export function cronCacheBust(queryClient: QueryClient, _serviceId?: string | nu
     queryKeys.logExtentsAll(),
     queryKeys.syncStatusAll(),
     ['dashboard', 'aggregates'],
-    ['dashboard', 'top-bots'],
     ['dashboard', 'raw'],
     ['dashboard', 'bundle'],
     queryKeys.bootstrap(),

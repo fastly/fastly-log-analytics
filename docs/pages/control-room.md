@@ -22,10 +22,10 @@ Source: [`frontend/app/control-room/`](../../frontend/app/control-room/) (`page.
 
 ## Roles
 
-| Capability | High-Scale Admin / Analyst | Cloud `admin` / `analyst` / `analyst-no-pii` |
+| Capability | High-Scale Admin / Analyst | Cloud `admin` / `analyst` / `analyst_masked` |
 |---|---|---|
 | Seed and live metrics stream | Yes (`/realtime-seed`, `/realtime-stream` SSE) | Yes (`/api/realtime/seed` & `/api/realtime/tick`; `Class::Session`) |
-| Recent errors & correlator | Yes (`client_ip` masked when `mask_ips` active; PII dimensions blocked with `403 pii_policy_violation`) | `admin`/`analyst` query Parquet in browser (`client_ip` masked when `mask_ips` active; `client_ip` correlate blocked `403 pii_policy_violation`); `analyst-no-pii` receives `200` with `pii_restricted: true` without reading raw `/api/file` |
+| Recent errors & correlator | Yes (`client_ip` masked when `mask_ips` active; PII dimensions blocked with `403 pii_policy_violation`) | `admin`/`analyst` query Parquet in browser (`client_ip` masked when `mask_ips` active; `client_ip` correlate blocked `403 pii_policy_violation`); `analyst_masked` receives `200` with `pii_restricted: true` without reading raw `/api/file` |
 | Admin tab | Admin only (`/admin` & log-field audit) | Admin only (links to `/admin`) |
 
 ## Serving & Proxies
@@ -40,7 +40,7 @@ Source: [`frontend/app/control-room/`](../../frontend/app/control-room/) (`page.
 
 ## Widgets and data
 
-One row per data request the page makes. "Cloud" is the in-browser engine (`frontend/lib/cloud-engine/`); "summaries" are the v3 summary bundles written at ingest; "raw scan" is a DuckDB-WASM read of Parquet under the browser scan limit (64 MiB, 256 files). "Narrowed" means an over-limit raw scan answers over only the newest part of the range and returns `raw_window`.
+One row per data request the page makes. "Cloud" is the in-browser engine (`frontend/lib/cloud-engine/`); "raw scan" is a DuckDB-WASM read of Parquet under Control Room's `16 MiB` / `64`-file cap (returning `budget_exceeded: true` rather than narrowing when exceeded).
 
 | Widget | Request | Data needed | High-Scale source | Cloud source | Cloud over the scan limit |
 |---|---|---|---|---|---|

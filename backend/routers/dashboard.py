@@ -72,7 +72,7 @@ async def dashboard_bundle(
     req: AggregatesRequest,
     ctx: RequestContext = Depends(build_request_context),
 ):
-    """Composite endpoint returning /api/dashboard/aggregates + /api/security/top-bots."""
+    """Composite endpoint returning /api/dashboard/aggregates + top_bots."""
     start_time, end_time = ctx.resolve_window(req)
     _expand_sections(req.sections)
     high_scale_service = require_high_scale(ctx)

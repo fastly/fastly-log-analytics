@@ -13,7 +13,7 @@ import { PlotlyChart } from '@/components/PlotlyChart'
 import { ColumnVisibilityDropdown, DataTable } from '@/components/DataTable'
 import { ReportLayout } from '@/components/ReportLayout'
 import { AnalyticsCard, type AnalyticsCardError } from '@/components/AnalyticsCard'
-import { approxMark, boundMark, RawWindowNote, readRawWindow, readRollupMeta, RollupDataThroughSlot } from '@/components/network/rollupLabels'
+import { approxMark, boundMark, readRollupMeta, RollupDataThroughSlot } from '@/components/network/rollupLabels'
 import { isCloudMode } from '@/lib/cloud-engine/mode'
 import { hasFilterValues } from '@/lib/cloud-engine/rollup-sections'
 import { CHART_COLORS, type RangeWire } from '@/lib/utils'
@@ -77,13 +77,18 @@ function PerformanceBody({
 }: PerformanceBodyProps) {
   const [sortBy] = useQueryState('sort_by', parseAsStringLiteral(PERF_SORT_BY).withDefault('p99'))
   const range = { relativeRange, isAutoRange, startTime, endTime, anchor }
-  const postPerformance = (sections: PerformanceSection[] | undefined, rangeBody: RangeWire['rangeBody'], signal: AbortSignal | undefined) =>
+  const postPerformance = (
+    sections: PerformanceSection[] | undefined,
+    rangeBody: RangeWire['rangeBody'],
+    signal: AbortSignal | undefined,
+    sort: (typeof PERF_SORT_BY)[number] = 'p99',
+  ) =>
     unwrapClient(
       client.POST('/api/performance/aggregates', {
         signal,
         body: {
           filters: filterPayload,
-          sort_by: 'p99',
+          sort_by: sort,
           sections,
           ...rangeBody,
         },
@@ -96,17 +101,31 @@ function PerformanceBody({
     filterPayload,
     range,
     keyParts: ['p99'],
-    queryFn: ({ rangeBody, signal }) => postPerformance(undefined, rangeBody, signal),
+    queryFn: ({ rangeBody, signal }) => postPerformance(undefined, rangeBody, signal, 'p99'),
+  })
+
+  const topUrlsSortChanged = sortBy !== 'p99'
+  const topUrlsOverrideQuery = useAnalyticsReportQuery({
+    namespace: ['performance', 'aggregates', 'top_urls'],
+    serviceId: activeServiceId,
+    filterPayload,
+    range,
+    keyParts: [sortBy],
+    queryOptions: { enabled: topUrlsSortChanged },
+    queryFn: ({ rangeBody, signal }) => postPerformance(['top_urls'], rangeBody, signal, sortBy),
   })
 
   const distData = distQuery.data
   const rollup = readRollupMeta(distData)
+  const topUrlsSource = topUrlsSortChanged ? topUrlsOverrideQuery : distQuery
+  const topUrlsData = topUrlsSource.data
+  const topUrlsRollup = readRollupMeta(topUrlsData) ?? rollup
 
   const sortedTopUrls = React.useMemo(() => {
-    const rows = distData?.top_urls
+    const rows = topUrlsData?.top_urls
     if (!rows?.length) return []
     return [...rows].sort((a, b) => Number(b[sortBy] ?? -Infinity) - Number(a[sortBy] ?? -Infinity))
-  }, [distData?.top_urls, sortBy])
+  }, [topUrlsData?.top_urls, sortBy])
 
   const ttlDist = distData?.ttl_dist
   const ttlDistData = React.useMemo((): PlotlyTrace[] => {
@@ -161,7 +180,6 @@ function PerformanceBody({
   return (
     <>
       <RollupDataThroughSlot reserve={isCloudMode() && !hasFilterValues(filterPayload)} meta={rollup} className="mb-4" />
-      <RawWindowNote window={readRawWindow(distData)} className="mb-4" />
       <div className="mb-6">
         <AnalyticsCard
           title="End-to-End Latency Waterfall (Average)"
@@ -191,14 +209,14 @@ function PerformanceBody({
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-6 mb-6">
         <AnalyticsCard
-          title={boundMark(rollup, 'top_urls.requests') ? 'Slowest URLs (≥ counts)' : 'Slowest URLs'}
+          title={boundMark(topUrlsRollup, 'top_urls.requests') ? 'Slowest URLs (≥ counts)' : 'Slowest URLs'}
           description="Includes URLs with > 5 requests in the selected window"
           icon={<Server className="h-4 w-4" />}
           headerAction={
             <div className="flex items-center gap-2">
-              {distData?._approx === true && (
+              {topUrlsData?._approx === true && (
                 <span
-                  title={rollup
+                  title={topUrlsRollup
                     ? 'Latency percentiles and the ranking by them are estimated from summary histograms (≈); averages are exact. Request counts are exact unless marked ≥: summaries keep only their busiest values.'
                     : 'Latency percentiles on this window are request-weighted averages of per-hour percentiles (sub-second accuracy on most services). Request counts are exact.'}
                   className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-muted text-muted-foreground text-[10px] font-bold uppercase tracking-wider cursor-help"
@@ -214,10 +232,10 @@ function PerformanceBody({
               />
             </div>
           }
-          isLoading={distQuery.isLoading}
-          isFetching={distQuery.isFetching}
+          isLoading={topUrlsSource.isLoading}
+          isFetching={topUrlsSource.isFetching}
           loadingMessage="Profiling endpoint latency..."
-          error={distQuery.error as AnalyticsCardError | null}
+          error={topUrlsSource.error as AnalyticsCardError | null}
           isEmpty={sortedTopUrls.length === 0}
           className="min-h-[560px] [contain-intrinsic-size:560px] [content-visibility:auto]"
           contentClassName="p-0"

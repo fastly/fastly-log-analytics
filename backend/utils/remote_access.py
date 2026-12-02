@@ -569,7 +569,6 @@ def _is_blocked_path(path: str) -> bool:
 _PATH_SERVICE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"^/api/services/([^/]+)(?:/|$)"),
     re.compile(r"^/api/high-scale/services/([^/]+)(?:/|$)"),
-    re.compile(r"^/api/query/schema/([^/]+)(?:/|$)"),
     re.compile(r"^/api/alerts/([^/]+)(?:/|$)"),
     re.compile(r"^/api/views/([^/]+)(?:/|$)"),
 )

@@ -15,12 +15,14 @@ import { Switch } from '@/components/ui/switch'
 import { SessionsScoringControlsHelp, SessionsTableHelp } from './SessionsHelp'
 import { Label } from '@/components/ui/label'
 import { Input } from '@/components/ui/input'
-import { cn, formatCountMaybe } from '@/lib/utils'
+import { cn, formatCount, formatCountMaybe } from '@/lib/utils'
 import type { components } from '@/types/api.generated'
 import type { Session, SessionsResponse } from '@/types/api'
 
+type SessionsResponseWithScope = SessionsResponse & { total_scope?: 'full' | 'loaded_slice' }
+
 export interface SessionsTableProps {
-  data: SessionsResponse | undefined
+  data: SessionsResponseWithScope | undefined
   activeServiceId: string | null
   isLoadingInitial: boolean
   isFetching: boolean
@@ -154,6 +156,8 @@ export function SessionsTable({
     return cols
   }, [data, relative, full, abbr, labelBySid, idBySid, activeServiceId, onFlagged, onRowClick])
 
+  const totalScope = data?.total_scope
+
   return (
     <div
       data-testid="sessions-table-container"
@@ -163,7 +167,17 @@ export function SessionsTable({
       )}
     >
       <div className="flex items-center justify-between px-4 py-2 border-b bg-muted/20">
-        <span className="text-sm font-medium">Sessions</span>
+        <div className="flex items-center gap-2">
+          <span className="text-sm font-medium">Sessions</span>
+          {totalScope === 'loaded_slice' && data && (
+            <span
+              data-testid="sessions-loaded-slice-badge"
+              className="rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300"
+            >
+              {formatCount(data.total)} in loaded slice
+            </span>
+          )}
+        </div>
         <CardHelpButton title="Sessions" label="Sessions table help">
           <SessionsTableHelp />
         </CardHelpButton>

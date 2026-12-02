@@ -133,20 +133,6 @@ describe('OriginClient on Cloud', () => {
     expect(screen.queryByText(/Data through/)).not.toBeInTheDocument()
     expect(screen.queryByTestId('rollup-data-through-slot')).not.toBeInTheDocument()
   })
-
-  it('says when the raw read covered only the newest part of the range', async () => {
-    setCloudModeRuntime(true)
-    layout.filterPayload = { status: { mode: 'include', values: ['200'] } }
-    recordPosts('/api/origin/aggregates', () => ({
-      ...originRaw,
-      raw_window: { data_from: '2027-01-15T09:00:00.000Z', data_through: '2027-01-15T10:00:00.000Z' },
-    }))
-    renderWithQuery(<OriginClient />, { withNuqs: true })
-
-    const note = await screen.findByTestId('raw-window-note')
-    expect(note).toHaveTextContent(/Showing 09:00–10:00 only/)
-    expect(note).toHaveTextContent(/browser scan budget/)
-  })
 })
 
 const waterfall = { avg: { edge_processing: 1.5, origin_wait: 40, origin_download: 3, client_download: 7 } }
@@ -207,16 +193,38 @@ describe('PerformanceClient on Cloud', () => {
     expect(screen.queryByTestId('rollup-data-through-slot')).not.toBeInTheDocument()
   })
 
-  it('says when a filtered raw read covered only the newest part of the range', async () => {
+  it('uses topUrlsOverrideQuery for non-p99 sort_by without refetching the other 4 sections', async () => {
     setCloudModeRuntime(true)
-    layout.filterPayload = { host: { mode: 'include', values: ['example.com'] } }
-    recordPosts('/api/performance/aggregates', () => ({
-      ttl_dist: ttlDist, waterfall, top_urls: [], top_asns: [], scatter: [], _approx: false,
-      raw_window: { data_from: '2027-01-15T06:00:00.000Z', data_through: '2027-01-15T10:00:00.000Z' },
+    window.history.replaceState(null, '', '/performance?sort_by=avg')
+    const calls: Array<{ sections?: string[]; sort_by?: string }> = []
+    server.use(http.post(`${getApiBase()}/api/performance/aggregates`, async ({ request }) => {
+      const body = await request.json() as { sections?: string[]; sort_by?: string }
+      calls.push(body)
+      if (body.sections?.includes('top_urls')) {
+        return HttpResponse.json({
+          top_urls: [
+            { url: '/outside-p99-top20-high-avg', requests: 20, avg: 400, p50: 350, p95: 420, p99: 450 },
+          ],
+          _approx: false,
+        })
+      }
+      return HttpResponse.json({
+        ttl_dist: ttlDist,
+        waterfall,
+        top_urls: [{ url: '/high-p99', requests: 20, avg: 10, p50: 8, p95: 40, p99: 900 }],
+        top_asns: [],
+        scatter: [],
+        _approx: true,
+        rollup: meta(['top_urls.p99'], []),
+      })
     }))
+
     renderWithQuery(<PerformanceClient />, { withNuqs: true, queryClient: seededCloudQueryClient() })
 
-    const note = await screen.findByTestId('raw-window-note')
-    expect(note).toHaveTextContent(/Showing 06:00–10:00 only/)
+    expect(await screen.findByText('/outside-p99-top20-high-avg')).toBeInTheDocument()
+    expect(screen.queryByText('/high-p99')).not.toBeInTheDocument()
+    expect(calls).toHaveLength(2)
+    expect(calls.find((c) => c.sections === undefined)).toMatchObject({ sort_by: 'p99' })
+    expect(calls.find((c) => c.sections?.includes('top_urls'))).toMatchObject({ sort_by: 'avg', sections: ['top_urls'] })
   })
 })

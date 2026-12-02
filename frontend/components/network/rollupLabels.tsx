@@ -44,43 +44,15 @@ export function RollupDataThrough({ meta }: { meta: NetworkRollupMeta }) {
  * from summaries, so the note landing (or a raw answer leaving it out) never
  * moves the content below. Two lines until the note fits on one.
  */
-export function RollupDataThroughSlot({ reserve, meta, rawWindow, className }: {
+export function RollupDataThroughSlot({ reserve, meta, className }: {
   reserve: boolean
   meta: NetworkRollupMeta | undefined
-  rawWindow?: RawWindow | undefined
   className?: string
 }) {
-  if (!reserve && !meta && !rawWindow) return null
+  if (!reserve && !meta) return null
   return (
     <div data-testid="rollup-data-through-slot" className={cn('min-h-[2.875rem] lg:min-h-[2.25rem]', className)}>
-      {meta ? <RollupDataThrough meta={meta} /> : rawWindow ? <RawWindowNote window={rawWindow} /> : null}
-    </div>
-  )
-}
-
-/** The newest window Cloud narrowed an over-budget raw read to; absent when the whole range was read. */
-export type RawWindow = { data_from: string; data_through: string }
-
-export function readRawWindow(data: unknown): RawWindow | undefined {
-  return (data as { raw_window?: RawWindow } | null | undefined)?.raw_window
-}
-
-export function RawWindowNote({ window, className }: { window: RawWindow | undefined; className?: string }) {
-  const timezone = useTimezone()
-  if (!window) return null
-  const title = `${formatDate(window.data_from, timezone, 'yyyy-MM-dd HH:mm:ss')} – ${
-    formatDate(window.data_through, timezone, 'yyyy-MM-dd HH:mm:ss')}`
-  return (
-    <div role="note" data-testid="raw-window-note"
-      className={cn('flex flex-wrap items-center gap-x-1.5 gap-y-0.5 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs', className)}>
-      <Info className="h-3.5 w-3.5 shrink-0" />
-      <span title={title}>
-        Showing {formatDate(window.data_from, timezone, 'HH:mm')}–{formatDate(window.data_through, timezone, 'HH:mm')} only:
-      </span>
-      <span>the whole range needs more log data</span>
-      <span>than the browser scan budget allows.</span>
-      <span>Values are exact for this window;</span>
-      <span>choose a shorter range to see all of it.</span>
+      {meta ? <RollupDataThrough meta={meta} /> : null}
     </div>
   )
 }

@@ -335,18 +335,26 @@ describe('Phase 3 refetch optimizations', () => {
     expect(bundleCalls).toHaveLength(1)
   })
 
-  it('P3-4: PerformanceClient sorts top_urls client-side without refetching when sort_by changes', async () => {
+  it('P3-4: PerformanceClient uses topUrlsOverrideQuery (sections: [top_urls]) for non-p99 sort_by without refetching other sections', async () => {
     layoutState.enabled = true
     const qc = createTestQueryClient({ queries: { staleTime: 60_000 } })
     seedBootstrap(qc)
-    let perfCalls = 0
+    const perfCalls: Array<{ sections?: string[]; sort_by?: string }> = []
     server.use(
-      http.post(`${getApiBase()}/api/performance/aggregates`, () => {
-        perfCalls += 1
+      http.post(`${getApiBase()}/api/performance/aggregates`, async ({ request }) => {
+        const body = (await request.json()) as { sections?: string[]; sort_by?: string }
+        perfCalls.push(body)
+        if (body.sections?.includes('top_urls')) {
+          return HttpResponse.json({
+            top_urls: [
+              { url: '/high-avg', requests: 20, avg: 250, p50: 200, p95: 300, p99: 320 },
+              { url: '/high-p99', requests: 20, avg: 10, p50: 8, p95: 40, p99: 500 },
+            ],
+          })
+        }
         return HttpResponse.json({
           top_urls: [
             { url: '/high-p99', requests: 20, avg: 10, p50: 8, p95: 40, p99: 500 },
-            { url: '/high-avg', requests: 20, avg: 250, p50: 200, p95: 300, p99: 320 },
           ],
           top_asns: [],
           ttl_dist: [],
@@ -359,21 +367,30 @@ describe('Phase 3 refetch optimizations', () => {
     const NuqsAvg = withNuqsTestingAdapter({ searchParams: '?sort_by=avg' })
     renderWithQuery(<NuqsAvg><PerformanceClient /></NuqsAvg>, { queryClient: qc })
     await waitFor(() => expect(screen.getByText('/high-avg')).toBeInTheDocument())
-    expect(perfCalls).toBe(1)
+    expect(perfCalls).toHaveLength(2)
+    expect(perfCalls.find((c) => c.sections === undefined)).toMatchObject({ sort_by: 'p99' })
+    expect(perfCalls.find((c) => c.sections?.includes('top_urls'))).toMatchObject({ sort_by: 'avg', sections: ['top_urls'] })
 
     const rows = screen.getAllByRole('row')
     // First data row (after header row) should be /high-avg when sorted by avg.
     expect(within(rows[1]).getByText('/high-avg')).toBeInTheDocument()
     expect(within(rows[2]).getByText('/high-p99')).toBeInTheDocument()
 
-    // Changing to sort_by=p99 in the same queryClient hits the exact same cache entry (0 extra POSTs).
+    // Changing to sort_by=p99 in the same queryClient hits the cached distQuery entry (0 extra POSTs).
     cleanup()
     const NuqsP99 = withNuqsTestingAdapter({ searchParams: '?sort_by=p99' })
     renderWithQuery(<NuqsP99><PerformanceClient /></NuqsP99>, { queryClient: qc })
     await waitFor(() => expect(screen.getByText('/high-p99')).toBeInTheDocument())
-    expect(perfCalls).toBe(1)
+    expect(perfCalls).toHaveLength(2)
     const p99Rows = screen.getAllByRole('row')
     expect(within(p99Rows[1]).getByText('/high-p99')).toBeInTheDocument()
+
+    // Changing to sort_by=p95 fetches ONLY sections: ['top_urls'] without refetching distQuery.
+    cleanup()
+    const NuqsP95 = withNuqsTestingAdapter({ searchParams: '?sort_by=p95' })
+    renderWithQuery(<NuqsP95><PerformanceClient /></NuqsP95>, { queryClient: qc })
+    await waitFor(() => expect(perfCalls).toHaveLength(3))
+    expect(perfCalls[2]).toMatchObject({ sort_by: 'p95', sections: ['top_urls'] })
   })
 
   it('P3-5: OriginClient keeps summary sections in rollupQuery when 1 second interval is selected', async () => {

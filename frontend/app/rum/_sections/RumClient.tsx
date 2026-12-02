@@ -6,7 +6,6 @@ import { useQuery } from '@tanstack/react-query'
 import { BookOpen, Radio } from 'lucide-react'
 import { CardErrorState, useInViewOnce } from '@/components/AnalyticsCard'
 import { ReportLayout } from '@/components/ReportLayout'
-import { RawWindowNote, readRawWindow } from '@/components/network/rollupLabels'
 import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
 import { useIsAnalyst, useMounted } from '@/hooks/useBootstrap'
@@ -193,7 +192,7 @@ export function RumClient({
         { signal },
       )
       if (!res.ok) throw new Error(res.errorText || `RUM resource timings failed (HTTP ${res.status})`)
-      return recordOrNull(res.data)
+      return recordOrNull(res.data) as (Pick<RumAnalytics, 'slowest_urls' | 'slowest_networks'> & { capped?: boolean }) | null
     },
     enabled: cloudMode && queriesEnabled && analyticsReadyForDetails && !analyticsHasResources && resourcesVisible,
     refetchInterval: false,
@@ -248,7 +247,6 @@ export function RumClient({
           RUM does not support filtering by {unsupportedFilterKeys.map((k) => k.replace(/_\d+$/, '')).join(', ')}; those filters are disabled on this page.
         </div>
       )}
-      <RawWindowNote window={readRawWindow(analytics)} />
       <RumVitalsTopSection
         analytics={analytics}
         startTime={startTime}
@@ -271,6 +269,7 @@ export function RumClient({
             slowestUrls={resourceTimings?.slowest_urls ?? analytics.slowest_urls ?? []}
             slowestNetworks={resourceTimings?.slowest_networks ?? analytics.slowest_networks ?? []}
             isLoading={cloudMode && analyticsReadyForDetails && !analyticsHasResources && isResourceTimingsLoading}
+            capped={Boolean(resourceTimings?.capped ?? (analytics as { capped?: boolean }).capped)}
           />
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-6" aria-busy="true">

@@ -151,28 +151,4 @@ describe('SecurityClient on Cloud', () => {
       expect(sections).toContainEqual(['proxies'])
     })
   })
-
-  it('places raw_window inside the reserved rollup slot before rollup arrives and moves it below NetworkSection once rollup lands', async () => {
-    setCloudModeRuntime(true)
-    const rawWindow = { data_from: '2027-01-15T09:15:00.000Z', data_through: '2027-01-15T09:45:00.000Z' }
-    let releaseRollup!: () => void
-    const rollupGate = new Promise<void>((resolve) => { releaseRollup = resolve })
-    recordPosts(async (asked) => {
-      if (asked?.includes('wellknown_bots')) {
-        return { wellknown_bots: [], bot_efficiency: [], top_ips_header: [], raw_window: rawWindow }
-      }
-      await rollupGate
-      return { ...summaryAnswer, rollup: meta }
-    })
-
-    renderWithQuery(<SecurityClient />, { withNuqs: true })
-    const slot = screen.getByTestId('rollup-data-through-slot')
-    expect(await within(slot).findByTestId('raw-window-note')).toBeInTheDocument()
-
-    releaseRollup()
-    expect(await within(slot).findByText(/Data through 09:45/)).toBeInTheDocument()
-    expect(within(slot).queryByTestId('raw-window-note')).toBeNull()
-    const bottomNote = screen.getByTestId('raw-window-note')
-    expect(slot.compareDocumentPosition(bottomNote) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
-  })
 })

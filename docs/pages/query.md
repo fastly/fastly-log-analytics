@@ -72,7 +72,7 @@ needed and allowed size and asks for a shorter range or fewer columns.
 
 ## Widgets and data
 
-One row per data request the page makes. "Cloud" is the in-browser engine (`frontend/lib/cloud-engine/`); "summaries" are the v3 summary bundles written at ingest; "raw scan" is a DuckDB-WASM read of Parquet under the browser scan limit (64 MiB, 256 files). "Narrowed" means an over-limit raw scan answers over only the newest part of the range and returns `raw_window`.
+One row per data request the page makes. "Cloud" is the in-browser engine (`frontend/lib/cloud-engine/`); "raw scan" is a DuckDB-WASM read of Parquet under the browser scan limit (64 MiB, 256 files). Over-limit SQL/pipe queries return `413` with the needed and allowed size rather than narrowing.
 
 | Widget | Request | Data needed | High-Scale source | Cloud source, unfiltered | Cloud when filtered or over the scan limit |
 |---|---|---|---|---|---|

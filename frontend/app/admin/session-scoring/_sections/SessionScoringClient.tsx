@@ -197,8 +197,14 @@ export function SessionScoringClient() {
 
   const seedAnalyticsSubQueries = React.useCallback(
     (d: NonNullable<typeof analyticsComposite.data>) => {
+      const partial = Boolean((d as { enrichment_partial?: boolean }).enrichment_partial)
       if (d.health) qc.setQueryData(queryKeys.scoring.health(effectiveServiceId, sinceHours), d.health)
-      if (d.top_flagged) qc.setQueryData(queryKeys.scoring.topFlagged(effectiveServiceId, sinceHours), d.top_flagged)
+      if (d.top_flagged) {
+        qc.setQueryData(
+          queryKeys.scoring.topFlagged(effectiveServiceId, sinceHours),
+          partial ? { ...d.top_flagged, enrichment_partial: true } : d.top_flagged,
+        )
+      }
       if (d.score_distribution) qc.setQueryData(queryKeys.scoring.scoreDistribution(effectiveServiceId, sinceHours), d.score_distribution)
       if (d.latency_timeseries) qc.setQueryData(queryKeys.scoring.latencyTimeseries(effectiveServiceId, sinceHours), d.latency_timeseries)
       if (d.compliance_breakdown) qc.setQueryData(queryKeys.scoring.compliance(effectiveServiceId, sinceHours), d.compliance_breakdown)
@@ -415,7 +421,15 @@ export function SessionScoringClient() {
                   )}
                   <RocPrCurves serviceId={effectiveServiceId} sinceHours={sinceHours} />
                   <PerReasonAucCard serviceId={effectiveServiceId} />
-                  <TopFlaggedTable serviceId={effectiveServiceId} sinceHours={sinceHours} />
+                  <TopFlaggedTable
+                    serviceId={effectiveServiceId}
+                    sinceHours={sinceHours}
+                    enrichmentPartial={Boolean(
+                      (analyticsComposite.data as { enrichment_partial?: boolean } | undefined)?.enrichment_partial ??
+                        (analyticsComposite.data?.top_flagged as { enrichment_partial?: boolean } | null | undefined)
+                          ?.enrichment_partial,
+                    )}
+                  />
                   <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
                     <ScoreDistChart serviceId={effectiveServiceId} sinceHours={sinceHours} />
                     <ComplianceChart serviceId={effectiveServiceId} sinceHours={sinceHours} />
