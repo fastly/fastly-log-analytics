@@ -1520,7 +1520,10 @@ describe("tagged compact files (Rust parity)", () => {
           name: "output_keys_json",
           type: "STRING",
           data: Array.from({ length: rowCount }, (_, i) =>
-            JSON.stringify([{ key: `processed/request/out-${i}-${(i * 2654435761).toString(16)}-${"y".repeat(32)}.parquet`, bytes: 4096 }])),
+            JSON.stringify(Array.from({ length: 4 }, (_, p) => ({
+              key: `processed/request/year=2026/month=10/day=29/hour=10/part-${i}-${p}-${(i * 2654435761).toString(16)}-${(i * 1597334677).toString(16)}.parquet`,
+              bytes: 4096,
+            })))),
         },
         { name: "raw_deleted", type: "BOOLEAN", data: Array.from({ length: rowCount }, () => false) },
         { name: "raw_deleted_at", type: "TIMESTAMP", data: Array.from({ length: rowCount }, () => null) },
@@ -1566,5 +1569,87 @@ describe("tagged compact files (Rust parity)", () => {
     });
     expect(rangeCalls.length).toBeGreaterThan(0);
     expect(persistedWrites).toEqual([]);
+  });
+
+  it("readIngestLifecycle shares historical fold cache across shifting outputsFromMs and persists raw-only folds", async () => {
+    clearOpsDecodedCache();
+    const rowCount = 6_000;
+    const baseTs = DAY_MS + 10 * 3_600_000;
+    const buf = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: rowCount }, (_, i) => new Date(baseTs + i * 200)) },
+        { name: "raw_key", type: "STRING", data: Array.from({ length: rowCount }, (_, i) => `raw/s-${i % 10}.zst`) },
+        { name: "raw_size", type: "INT64", data: Array.from({ length: rowCount }, () => BigInt(4096)) },
+        { name: "status", type: "STRING", data: Array.from({ length: rowCount }, () => "converted") },
+        { name: "state_version", type: "INT64", data: Array.from({ length: rowCount }, () => BigInt(1)) },
+        {
+          name: "output_keys_json",
+          type: "STRING",
+          data: Array.from({ length: rowCount }, (_, i) =>
+            JSON.stringify(Array.from({ length: 4 }, (_, p) => ({
+              key: `processed/request/year=2026/month=10/day=29/hour=10/part-${i}-${p}-${(i * 2654435761).toString(16)}-${(i * 1597334677).toString(16)}.parquet`,
+              bytes: 4096,
+            })))),
+        },
+        { name: "raw_deleted", type: "BOOLEAN", data: Array.from({ length: rowCount }, () => false) },
+        { name: "raw_deleted_at", type: "TIMESTAMP", data: Array.from({ length: rowCount }, () => null) },
+      ],
+      codec: "SNAPPY",
+    });
+    const key = `processed/ops/ingest_files/year=2026/month=10/day=29/hour=10/compact=600-660-c2-n${rowCount}.parquet`;
+    const persisted = new Map<string, unknown>();
+    let rangeOps = 0;
+    const { src } = source({
+      live: noLive,
+      manifest: [{
+        files: [{
+          key,
+          start: "2026-10-29T10:00:00Z",
+          end: "2026-10-29T10:40:00Z",
+          size: buf.byteLength,
+          rows: rowCount,
+        }],
+        next_cursor: null,
+      }],
+      files: { [key]: buf },
+    });
+    src.cacheScope = "svc-step5-raw-only-persist";
+    src.fetchRange = async (_file, start, end) => {
+      rangeOps++;
+      return { bytes: buf.slice(start, end), cached: false, cdn: "HIT" };
+    };
+    src.readIngestFold = async (k) => (persisted.get(k) as never) ?? null;
+    src.writeIngestFold = async (k, f) => {
+      persisted.set(k, f);
+    };
+
+    await readIngestLifecycle(src, {
+      from: "2026-10-29T00:00:00Z",
+      to: "2026-10-29T12:00:00Z",
+      minimumBilledDays: 30,
+      outputsFromMs: Date.parse("2026-10-29T10:50:00Z"),
+    });
+    const firstOps = rangeOps;
+    expect(firstOps).toBeGreaterThan(0);
+    expect([...persisted.keys()]).toEqual([`${key}\0raw-only`]);
+
+    // Shifting outputsFromMs must reuse the cached in-memory fold without more Range fetches.
+    await readIngestLifecycle(src, {
+      from: "2026-10-29T00:00:00Z",
+      to: "2026-10-29T12:00:00Z",
+      minimumBilledDays: 30,
+      outputsFromMs: Date.parse("2026-10-29T11:10:00Z"),
+    });
+    expect(rangeOps).toBe(firstOps);
+
+    // Clearing in-memory cache simulates a page reload: must hit persisted `${key}\0raw-only` with 0 network reads.
+    clearOpsDecodedCache();
+    await readIngestLifecycle(src, {
+      from: "2026-10-29T00:00:00Z",
+      to: "2026-10-29T12:00:00Z",
+      minimumBilledDays: 30,
+      outputsFromMs: Date.parse("2026-10-29T11:10:00Z"),
+    });
+    expect(rangeOps).toBe(firstOps);
   });
 });

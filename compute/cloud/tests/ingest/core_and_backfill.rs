@@ -1726,6 +1726,8 @@ fn record_tick_logs_only_runs_carries_idle_ticks_and_keeps_fifty_runs() {
     put_raw(&fake, BASE, "a", &[line(BASE, "a")]);
     freshness::finish_tick(&fake);
     let committed_at = fake.kv.borrow()["cron:state"].1["last_ingest_at"].clone();
+    fake.now.set(fake.now.get() + 60);
+    run_tick(&fake);
     assert!(
         rows(&fake, LogKind::CronTicks).is_empty(),
         "cron_ticks is retired"
@@ -2030,6 +2032,9 @@ fn idle_ticks_and_flush_probes_make_no_backend_call_or_kv_write() {
     put_raw(&fake, BASE, "a", &[line(BASE, "a")]);
     freshness::finish_tick(&fake);
     run_flush(&fake);
+    fake.now.set(fake.now.get() + 60);
+    run_tick(&fake);
+    run_flush(&fake);
     for _ in 0..20 {
         fake.now.set(fake.now.get() + 1);
         let kv = fake.kv.borrow().clone();
@@ -2293,6 +2298,34 @@ fn ingest_is_scheduled_by_the_clamped_log_period_after_its_grace() {
     );
     mirror.configured = false;
     assert!(!due(&mirror, now + 3600).any());
+}
+
+#[test]
+fn active_tail_polls_every_ten_seconds_for_one_period_after_productive_run_then_resumes_cadence() {
+    use fastly_log_analytics::admin::schedule::{
+        due, next_ingest_at, ready_period, Mirror, INGEST_GRACE_S, INGEST_TAIL_POLL_S,
+    };
+    assert_eq!(INGEST_TAIL_POLL_S, 10);
+    let base = 1_000_000 * 60;
+    let now = base + INGEST_GRACE_S;
+    let mut mirror = Mirror {
+        configured: true,
+        log_period_s: 60,
+        ..Default::default()
+    };
+    mirror.jobs.ingest.record_success(ready_period(now, 60), 60);
+    mirror.jobs.ingest.last_run = Some(now);
+    mirror.jobs.ingest.last_productive = Some(now);
+    mirror.jobs.maint.last_run = Some(now);
+
+    assert_eq!(next_ingest_at(&mirror), now + 10);
+    assert!(due(&mirror, now + 9).ingest.is_none());
+    assert_eq!(due(&mirror, now + 10).ingest, Some(1_000_000));
+
+    mirror.jobs.ingest.last_run = Some(now + 55);
+    assert_eq!(next_ingest_at(&mirror), base + 60 + INGEST_GRACE_S);
+    assert!(due(&mirror, now + 59).ingest.is_none());
+    assert_eq!(due(&mirror, now + 60).ingest, Some(1_000_001));
 }
 
 #[test]

@@ -576,7 +576,6 @@ async function sharedRead(
     identity.role,
     activeOpsUser(),
     dashboardCacheIdentity(),
-    getPageLoadId(),
     startEpoch,
     Boolean(latestCompleteSnapshotOnly),
   ]);
@@ -736,7 +735,6 @@ function sharedFoldRead<T extends { liveTruncated?: boolean }>(params: {
     identity.role,
     activeOpsUser(),
     dashboardCacheIdentity(),
-    getPageLoadId(),
     startEpoch,
     range.from,
     range.to,

@@ -34,6 +34,7 @@ import {
 } from "./insights";
 import { INSIGHTS_RESIDUAL_FIELDS } from "./insights-residual";
 import {
+  INSIGHTS_BASELINE_SUMMARY_SPEC,
   INSIGHTS_SUMMARY_SPEC,
   coalesceUncoveredIntervals,
   insightsBaselineFromRollup,
@@ -1352,18 +1353,18 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
     expect(single[0].endMs - single[0].startMs).toBe(8 * DAY);
   });
 
-  it("coalesces nearby uncovered gaps without bridging across >2h of covered bundles", async () => {
+  it("coalesces nearby uncovered gaps without bridging across >12h of covered bundles", async () => {
     const END = Date.UTC(2025, 0, 9, 0, 0, 0);
     const day2 = Date.UTC(2025, 0, 2, 0, 0, 0);
     const day8 = Date.UTC(2025, 0, 8, 0, 0, 0);
-    // Cluster A on day2 (1h, 3h = 1h gap between them), Cluster B on day2 (18h),
-    // and two distant gaps on day8 (2h and 15h = 12h of covered bundles between them).
+    // Cluster A on day2 (1h, 3h = 1h gap), Cluster B on day2 (18h = 14h gap > 12h),
+    // and two distant gaps on day8 (2h and 16h = 13h of covered bundles between them).
     const missingHourStartsMs = [
       day2 + 1 * HOUR,
       day2 + 3 * HOUR,
       day2 + 18 * HOUR,
       day8 + 2 * HOUR,
-      day8 + 15 * HOUR,
+      day8 + 16 * HOUR,
     ];
     const { src, rawCalls, summaryCalls } = makeMultiDayServer({
       endMs: END,
@@ -1391,7 +1392,7 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
     expect(result!.window_total_requests).toBe(22 * perHourReqs + 2 * 2);
 
     expect(summaryCalls).toHaveLength(1);
-    // [day2+1h..4h), [day2+18h..19h), [day8+2h..3h), [day8+15h..16h) -> 4 bounded listings, never bridging 12h of bundles.
+    // [day2+1h..4h), [day2+18h..19h), [day8+2h..3h), [day8+16h..17h) -> 4 bounded listings, never bridging >12h of bundles.
     expect(rawCalls).toHaveLength(4);
     const ranges = rawCalls.map((url) => {
       const p = new URL(url, "http://x").searchParams;
@@ -1401,7 +1402,7 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
       [new Date(day2 + 1 * HOUR).toISOString(), new Date(day2 + 4 * HOUR).toISOString()],
       [new Date(day2 + 18 * HOUR).toISOString(), new Date(day2 + 19 * HOUR).toISOString()],
       [new Date(day8 + 2 * HOUR).toISOString(), new Date(day8 + 3 * HOUR).toISOString()],
-      [new Date(day8 + 15 * HOUR).toISOString(), new Date(day8 + 16 * HOUR).toISOString()],
+      [new Date(day8 + 16 * HOUR).toISOString(), new Date(day8 + 17 * HOUR).toISOString()],
     ]);
   });
 
@@ -2159,6 +2160,26 @@ const defaultCtx = {
       expect(res).not.toBeNull();
       expect(res!.unavailable_detectors.map((d) => d.id)).not.toContain("session_harvesting");
       expect(res!.insights.some((c) => c.id === "session_harvesting")).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("uses narrower INSIGHTS_BASELINE_SUMMARY_SPEC without dropping any baseline signals", async () => {
+    expect([...(INSIGHTS_BASELINE_SUMMARY_SPEC.fields?.get("dims") ?? [])].sort()).toEqual(["city", "proto"]);
+    expect(INSIGHTS_BASELINE_SUMMARY_SPEC.columns.has("auth_attempts")).toBe(false);
+    expect(INSIGHTS_BASELINE_SUMMARY_SPEC.columns.has("ip_total_reqs")).toBe(false);
+    expect(INSIGHTS_BASELINE_SUMMARY_SPEC.columns.has("auth_path_sketch")).toBe(false);
+    expect(INSIGHTS_BASELINE_SUMMARY_SPEC.columns.has("not_found_path_sketch")).toBe(false);
+
+    const srcFull = fixtureSource([fixturePage(RAW)], BUFFERS, { json: [], files: [] }, [fixturePage(fixtureFiles("window"))]);
+    const srcOpt = fixtureSource([fixturePage(RAW)], BUFFERS, { json: [], files: [] }, [fixturePage(fixtureFiles("window"))]);
+    const fields = [...new Set(INSIGHT_DEFINITIONS.flatMap((d) => d.required_fields))];
+    vi.useFakeTimers({ toFake: ["Date"], now: T1 });
+    try {
+      const fullRes = await insightsFromRollup({ ...body, enabled_log_fields: fields }, [], srcFull, signal, null);
+      const optRes = await insightsFromRollup({ ...body, enabled_log_fields: fields }, [], srcOpt, signal);
+      expect(optRes).toEqual(fullRes);
     } finally {
       vi.useRealTimers();
     }

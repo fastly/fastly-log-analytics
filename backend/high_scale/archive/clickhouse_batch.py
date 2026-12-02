@@ -87,6 +87,33 @@ def install_clickhouse_schema(client: HttpClickHouseClient | None = None) -> Non
                         except Exception:
                             pass
                     logging.getLogger(__name__).warning("Failed to install schema %s: %s", filename, e)
+    try:
+        part_rows = (
+            client.execute(
+                "SELECT countIf(active) AS active_parts, "
+                "countIf(active AND name IN ("
+                "SELECT part_name FROM system.parts_columns "
+                "WHERE database = currentDatabase() AND table = 'request_facts' "
+                "AND column = '_cf_sample_prob' AND active = 1"
+                ")) AS with_col "
+                "FROM system.parts "
+                "WHERE database = currentDatabase() AND table = 'request_facts' AND active = 1"
+            )
+            or []
+        )
+        if part_rows and isinstance(part_rows, list) and isinstance(part_rows[0], dict):
+            active_parts = int(part_rows[0].get("active_parts") or 0)
+            with_col = int(part_rows[0].get("with_col") or 0)
+            if active_parts > 0 and with_col < active_parts:
+                try:
+                    client.execute(
+                        "ALTER TABLE request_facts MATERIALIZE COLUMN _cf_sample_prob "
+                        "SETTINGS mutations_sync=1, max_execution_time=25"
+                    )
+                except Exception as exc:
+                    logging.getLogger(__name__).warning("Failed to materialize _cf_sample_prob: %s", exc)
+    except Exception as exc:
+        logging.getLogger(__name__).warning("Failed to inspect request_facts _cf_sample_prob parts: %s", exc)
 
 
 _MAX_CACHED_BATCH_LOCKS = 1024

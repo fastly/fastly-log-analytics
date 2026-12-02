@@ -421,3 +421,254 @@ def test_crawler_disparity_sql_structure_and_regex():
     assert "site_totals AS (" in sql
     assert "CROSS JOIN site_totals" in sql
     assert r"\s)" not in sql
+
+
+def test_install_clickhouse_schema_materializes_cf_sample_prob_when_parts_missing_column() -> None:
+    from backend.high_scale.archive.clickhouse_batch import install_clickhouse_schema
+
+    executed: list[str] = []
+
+    class _FakeCH:
+        def execute(self, stmt: str) -> list[dict[str, Any]]:
+            executed.append(stmt)
+            if "system.parts_columns" in stmt:
+                return [{"active_parts": 4, "with_col": 1}]
+            return []
+
+    install_clickhouse_schema(_FakeCH())
+    assert any("ALTER TABLE request_facts MATERIALIZE COLUMN _cf_sample_prob" in s for s in executed)
+
+
+def test_meta_wait_and_hour_history_cache_reuse_and_delete_invalidation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("backend.config.load_config", lambda _sid: {})
+    monkeypatch.setattr("backend.config.active_log_field_ids", lambda _cfg: ALL_FIELDS)
+    assert evaluator._META_WAIT_SECONDS <= 0.5
+
+    evaluator._INSIGHTS_CACHE.clear()
+    evaluator._INSIGHTS_TELEMETRY_CACHE.clear()
+    evaluator._INSIGHTS_PARTIAL_CACHE.clear()
+    evaluator._INSIGHTS_HISTORY_CACHE.clear()
+    evaluator._INSIGHTS_COVERAGE_CACHE.clear()
+    evaluator._INSIGHTS_HOUR_HISTORY_CACHE.clear()
+
+    now = datetime(2026, 11, 28, 12, 0, tzinfo=UTC)
+    seen_history_sqls: list[str] = []
+
+    def _handler(sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "/* insight:history */" in sql:
+            seen_history_sqls.append(sql)
+            # Filter synthetic hours by query range if narrowed by hour cache
+            b_dt = params["baseline_start"]
+            if not isinstance(b_dt, datetime):
+                b_dt = datetime.fromisoformat(str(b_dt))
+            w_dt = params["window_start"]
+            if not isinstance(w_dt, datetime):
+                w_dt = datetime.fromisoformat(str(w_dt))
+            e_dt = params["window_end"]
+            if not isinstance(e_dt, datetime):
+                e_dt = datetime.fromisoformat(str(e_dt))
+            all_h = _hours(b_dt, e_dt)
+            matched_h = [h for h in all_h if f"toDateTime({h}, 'UTC')" in sql or "toDateTime(" not in sql]
+            if "toDateTime(" in sql:
+                matched_h = [
+                    h
+                    for h in all_h
+                    if (
+                        datetime.fromtimestamp(h, UTC) >= w_dt - timedelta(hours=1)
+                        and datetime.fromtimestamp(h, UTC) < w_dt + timedelta(hours=1)
+                    )
+                    or h >= int((now - timedelta(hours=2)).timestamp())
+                ]
+            return [
+                {
+                    "earliest": b_dt,
+                    "window_total": float(sum(20 for h in matched_h if datetime.fromtimestamp(h, UTC) >= w_dt)),
+                    "min_sample_prob": 1.0,
+                    "hours": matched_h,
+                    "hour_rows": [20] * len(matched_h),
+                    "hour_checksums": [str(h * 7) for h in matched_h],
+                    "hour_earliest": [datetime.fromtimestamp(h, UTC).isoformat() for h in matched_h],
+                    "hour_totals": [20.0] * len(matched_h),
+                    "hour_min_probs": [1.0] * len(matched_h),
+                }
+            ]
+        if "/* insight:fields */" in sql:
+            return [{"fields": ALL_FIELDS}]
+        if "/* insight:rollup_coverage */" in sql:
+            hours = _hours(params["coverage_start"], params["coverage_end"] - timedelta(seconds=1))
+            return [
+                {"shape": shape, "hour": str(h), "row_count": "20", "batch_checksum": str(h * 7)}
+                for shape in ROLLUP_SHAPES
+                for h in hours
+            ]
+        if "DELETE WHERE batch_id=" in sql:
+            return []
+        return []
+
+    class _FakeCHWithDelete(_FakeClickHouseClient):
+        def delete_batch_rows(self, table: str, batch_id: str) -> None:
+            del table, batch_id
+            from backend.core.clickhouse import client as ch_client_mod
+
+            ch_client_mod.bump_batch_delete_generation()
+
+    client = _FakeCHWithDelete(_handler)
+    svc = HighScaleService(
+        service_id="svc-hour-hist-cache",
+        client=client,
+        cursor_secret=b"opt38-hour-cache-secret-32bytes!",
+        request_watermark=lambda: now,
+    )
+    evaluator._evaluate(
+        svc, 24.0, 48.0, None, now.isoformat(), True, "", {}, frozenset(ALL_FIELDS), bypass_history_cache=True
+    )
+    assert seen_history_sqls
+    first_sql = seen_history_sqls[-1]
+    assert "toStartOfHour(event_timestamp) AS hour_bucket" in first_sql
+    assert "groupArray(hour)" in first_sql
+
+    # Second force_refresh=True should narrow SQL away from cached completed hours (< now - 2h)
+    evaluator._INSIGHTS_CACHE.clear()
+    evaluator._evaluate(
+        svc, 24.0, 48.0, None, now.isoformat(), True, "", {}, frozenset(ALL_FIELDS), bypass_history_cache=True
+    )
+    assert len(seen_history_sqls) == 2
+    second_sql = seen_history_sqls[-1]
+    oldest_cached_hour = int((now - timedelta(hours=36)).timestamp())
+    assert f"toDateTime({oldest_cached_hour}" not in second_sql
+    assert "min(earliest) AS earliest" in second_sql
+
+    # delete_batch_rows invalidates hour cache so full range is queried again
+    client.delete_batch_rows("request_facts", "11111111-1111-4111-8111-111111111111")
+    evaluator._INSIGHTS_CACHE.clear()
+    evaluator._evaluate(
+        svc, 24.0, 48.0, None, now.isoformat(), True, "", {}, frozenset(ALL_FIELDS), bypass_history_cache=True
+    )
+    assert len(seen_history_sqls) == 3
+    third_sql = seen_history_sqls[-1]
+    assert "event_timestamp >= {baseline_start:DateTime64(3)}" in third_sql
+
+
+def test_crawler_stale_and_shield_sql_optimizations() -> None:
+    from backend.high_scale.insights import sql_queries
+
+    end = datetime(2026, 11, 28, 12, 0, tzinfo=UTC)
+    w_start = end - timedelta(hours=24)
+    b_start = end - timedelta(hours=168)
+
+    crawler_in_win = sql_queries._CRAWLER_IN_WINDOW
+    assert "PREWHERE " in crawler_in_win
+    prewhere_segment = crawler_in_win.split("PREWHERE ", 1)[1].split("GROUP BY ua", 1)[0]
+    assert "multiSearchAnyCaseInsensitive(custom_fields['ua']" in prewhere_segment
+    assert " WHERE custom_fields['ua']" not in prewhere_segment
+    assert "HAVING sum(cnt) >= 50 LIMIT 1" in crawler_in_win
+    assert "toLowCardinality(" in DETECTIONS["crawler_disparity"].sql
+
+    crawler_sql = sql_queries._base_sql(
+        DETECTIONS["crawler_disparity"],
+        "crawler_disparity",
+        baseline_hours=168.0,
+        window_hours=24.0,
+        baseline_start=b_start,
+        window_start=w_start,
+        window_end=end,
+    )
+    crawler_pre = crawler_sql.split("FROM request_facts PREWHERE ", 1)[1].split(" WHERE (ua !=", 1)[0]
+    assert "toDateTime(" in crawler_pre and "'UTC')" in crawler_pre
+
+    assert DETECTIONS["stale_browser_version"].prewhere == sql_queries._STALE_CHROME_WIN_FILTER
+    stale_sql = sql_queries._base_sql(
+        DETECTIONS["stale_browser_version"],
+        "stale_browser_version",
+        baseline_hours=168.0,
+        window_hours=24.0,
+        baseline_start=b_start,
+        window_start=w_start,
+        window_end=end,
+    )
+    stale_pre = stale_sql.split("FROM request_facts PREWHERE ", 1)[1].split(" WHERE (positionCaseInsensitive", 1)[0]
+    assert "service_id={service_id:String}" in stale_pre
+    assert "Chrome/" in stale_pre
+
+    shield_sql = sql_queries._base_sql(
+        DETECTIONS["shield_path_degradation"],
+        "shield_path_degradation",
+        baseline_hours=168.0,
+        window_hours=24.0,
+        baseline_start=b_start,
+        window_start=w_start,
+        window_end=end,
+    )
+    assert "edge_logs AS (" not in shield_sql
+    assert "FROM base e LEFT JOIN shield_logs s ON s.prid = e.rid" in shield_sql
+    assert "shield_logs AS (SELECT" in shield_sql
+    assert "FROM request_facts PREWHERE " in shield_sql.split("shield_logs AS (", 1)[1]
+    assert "quantileIf(0.50)" in shield_sql
+    assert "quantileTDigestIf" not in shield_sql
+    assert "e._sample_weight AS _sample_weight" in shield_sql
+
+
+def test_shield_path_degradation_chdb_parity() -> None:
+    from backend.high_scale.insights import sql_queries
+    from tests.high_scale.test_schema import _CH_SKIP, NOW, SERVICE, _Fixture, _make_client
+
+    if _CH_SKIP.args[0]:
+        pytest.skip(_CH_SKIP.kwargs.get("reason", "chdb not installed"))
+
+    import shutil
+    import tempfile
+
+    tmpdir = tempfile.mkdtemp(prefix="fdt_shield_chdb_")
+    try:
+        from pathlib import Path
+
+        fx = _Fixture(Path(tmpdir))
+        w_end = NOW
+        w_start = NOW - timedelta(hours=1)
+        b_start = NOW - timedelta(hours=12)
+        rows: list[dict[str, Any]] = []
+        # Baseline: normal 10ms transit (edge ottfb 30_000us, shield ottfb 20_000us)
+        for i in range(10):
+            rid = f"b-rid-{i}"
+            ts = b_start + timedelta(minutes=20 + i)
+            rows.append(fx.request(ts, "/item", pop="LAX", edge="1", rid=rid, prid="", ottfb=30000))
+            rows.append(fx.request(ts, "/item", pop="SJC", edge="0", rid=f"s-b-{i}", prid=rid, ottfb=20000))
+        # Window: degraded 250ms transit (edge ottfb 270_000us, shield ottfb 20_000us)
+        for i in range(8):
+            rid = f"w-rid-{i}"
+            ts = w_start + timedelta(minutes=5 + i)
+            rows.append(fx.request(ts, "/item", pop="LAX", edge="1", rid=rid, prid="", ottfb=270000))
+            rows.append(fx.request(ts, "/item", pop="SJC", edge="0", rid=f"s-w-{i}", prid=rid, ottfb=20000))
+        fx.insert("request_facts", "request", rows)
+        client = _make_client(fx.seed)
+        try:
+            sql = sql_queries._base_sql(
+                DETECTIONS["shield_path_degradation"],
+                "shield_path_degradation",
+                baseline_hours=11.0,
+                window_hours=1.0,
+                baseline_start=b_start,
+                window_start=w_start,
+                window_end=w_end,
+            )
+            res = client.execute(
+                sql,
+                {
+                    "service_id": SERVICE,
+                    "baseline_start": b_start.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
+                    "window_start": w_start.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
+                    "window_end": w_end.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
+                },
+            )
+        finally:
+            client.close()
+        assert len(res) == 1
+        assert res[0]["edge_pop"] == "LAX"
+        assert res[0]["shield_pop"] == "SJC"
+        assert float(res[0]["b_p50"]) == pytest.approx(10.0)
+        assert float(res[0]["w_p50"]) == pytest.approx(250.0)
+        assert float(res[0]["w_cnt"]) == 8.0
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)

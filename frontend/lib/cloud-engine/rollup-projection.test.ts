@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { parquetWriteBuffer } from "hyparquet-writer";
 import { ASSETS_SUMMARY_SPEC, assetsFromRollup, type AssetsRollupBody } from "./assets-rollup";
 import type { ManifestFile } from "./dashboard/manifest";
 import { decodeRollup, mergeRollups, rollupGroup } from "./dashboard/rollup-query";
@@ -285,9 +286,29 @@ afterAll(() => Object.assign(summaryProjectionLimits, LIMITS));
 
 const BASE = new Set(["bundle", "bucket", "field", "value", "truncated"]);
 
-it("projects the origin timing needed for performance scatter", () => {
+it("projects the origin timing needed for performance scatter", async () => {
   expect(PERFORMANCE_SUMMARY_SPEC.columns.has("ottfb_us")).toBe(true);
   expect([...(PERFORMANCE_SUMMARY_SPEC.only.get("ottfb_us") ?? [])]).toEqual(["sample"]);
+  const buf = parquetWriteBuffer({
+    kvMetadata: [{ key: "flp_summary", value: "3" }],
+    columnData: [
+      { name: "bundle", type: "STRING", data: ["sample"] },
+      { name: "bucket", type: "TIMESTAMP", data: [new Date(T0)] },
+      { name: "field", type: "STRING", data: ["HIT"] },
+      { name: "value", type: "STRING", data: [""] },
+      { name: "truncated", type: "BOOLEAN", data: [false] },
+      { name: "sample_key", type: "INT64", data: [BigInt(1)] },
+      { name: "ttfb_sum", type: "INT64", data: [BigInt(10_000)] },
+      { name: "elapsed_us", type: "INT64", data: [BigInt(50_000)] },
+      { name: "ottfb_us", type: "INT64", data: [BigInt(5_000)] },
+    ],
+  });
+  const decoded = await decodeRollup(buf, 300_000, PERFORMANCE_SUMMARY_SPEC);
+  expect(decoded?.present?.has("sample/ottfb_us")).toBe(true);
+  expect(NETWORK_SUMMARY_SPEC.wholeBelowBytes).toBe(64 * 1024);
+  expect([...(NETWORK_SUMMARY_SPEC.fields?.get("dims") ?? [])].sort()).toEqual(
+    ["asn", "city", "country", "metro", "pop", "proto"],
+  );
 });
 
 describe.each(Object.entries(PAGES))("%s from projected summaries", (_name, page) => {

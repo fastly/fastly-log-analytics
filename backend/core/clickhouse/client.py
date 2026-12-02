@@ -202,6 +202,24 @@ def rewrite_materialized_cf_sql(sql: str, params: Mapping[str, Any] | None = Non
     return sql
 
 
+_BATCH_DELETE_LOCK = threading.Lock()
+_BATCH_DELETE_GENERATION = 0
+
+
+def batch_delete_generation() -> int:
+    """Monotonic counter bumped whenever batch rows are deleted."""
+    with _BATCH_DELETE_LOCK:
+        return _BATCH_DELETE_GENERATION
+
+
+def bump_batch_delete_generation() -> int:
+    """Increment and return the batch-delete invalidation generation."""
+    global _BATCH_DELETE_GENERATION
+    with _BATCH_DELETE_LOCK:
+        _BATCH_DELETE_GENERATION += 1
+        return _BATCH_DELETE_GENERATION
+
+
 class ClickHouseClient:
     """One reusable HTTP pool; bounded admission also applies to injected transports."""
 
@@ -547,6 +565,7 @@ class ClickHouseClient:
                 f"ALTER TABLE `{target}` DELETE WHERE batch_id={{batch_id:UUID}} SETTINGS mutations_sync=2",
                 {"batch_id": batch_id},
             )
+        bump_batch_delete_generation()
 
     def _table_exists(self, name: str) -> bool:
         rows = self.execute(

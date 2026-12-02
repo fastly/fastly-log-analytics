@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-vi.mock("@/lib/api", () => ({ getPageLoadId: () => "test-page" }));
+const pageLoadRef = vi.hoisted(() => ({ id: "page-1" }));
+vi.mock("@/lib/api", () => ({ getPageLoadId: () => pageLoadRef.id }));
 
 type Job = {
   id: number;
@@ -755,5 +756,15 @@ describe("readLogs request sharing", () => {
       result: lifecycleResult,
     });
     expect(await p5).toEqual(lifecycleResult);
+
+    // Rotating pageLoadId across SPA route transitions must still hit settled ops cache (0 new jobs).
+    pageLoadRef.id = "page-2";
+    const p6 = await readIngestLifecycle(range, {
+      ...identity,
+      minimumBilledDays: 30,
+      outputsFromMs,
+    });
+    expect(p6).toEqual(lifecycleResult);
+    expect(worker.jobs()).toHaveLength(3);
   });
 });

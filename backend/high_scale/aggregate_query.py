@@ -529,7 +529,8 @@ def query_clickhouse_aggregates_batch(
         uniform_limit, multi_limit_expr = _per_dim_limit_expr(dims_subset, sub_params)
         if uniform_limit is not None:
             sql = (
-                f"SELECT dimension, {batch_val_sql} AS value, sum({metric}) AS aggregate_count "
+                f"SELECT dimension, {batch_val_sql} AS value, sum({metric}) AS aggregate_count, "
+                f"sum(sum({metric})) OVER (PARTITION BY dimension) AS dim_total "
                 f"FROM {table} WHERE {' AND '.join(sub_clauses)} "
                 "GROUP BY dimension, value "
                 "ORDER BY dimension ASC, aggregate_count DESC, value ASC "
@@ -537,8 +538,9 @@ def query_clickhouse_aggregates_batch(
             )
             return sql, sub_params
         sql = (
-            "SELECT dimension, value, aggregate_count FROM ("
+            "SELECT dimension, value, aggregate_count, dim_total FROM ("
             f"SELECT dimension, {batch_val_sql} AS value, sum({metric}) AS aggregate_count, "
+            f"sum(sum({metric})) OVER (PARTITION BY dimension) AS dim_total, "
             f"row_number() OVER (PARTITION BY dimension ORDER BY sum({metric}) DESC, value ASC) AS _rn "
             f"FROM {table} WHERE {' AND '.join(sub_clauses)} "
             "GROUP BY dimension, value"
@@ -711,18 +713,24 @@ def query_clickhouse_aggregates_batch(
                 if "client_ip" in unique_dims and len(unique_dims) > 2:
                     fast_sql, fast_params = _build_minute_top_query(tuple(d for d in unique_dims if d != "client_ip"))
                     ip_sql, ip_params = _build_minute_top_query(("client_ip",))
-                    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
-                        totals_fut = pool.submit(contextvars.copy_context().run, client.execute, totals_sql, params)
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
                         fast_fut = pool.submit(contextvars.copy_context().run, client.execute, fast_sql, fast_params)
                         ip_fut = pool.submit(contextvars.copy_context().run, client.execute, ip_sql, ip_params)
-                        totals_rows = totals_fut.result()
                         top_rows = list(fast_fut.result()) + list(ip_fut.result())
                 else:
-                    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-                        totals_fut = pool.submit(contextvars.copy_context().run, client.execute, totals_sql, params)
-                        top_fut = pool.submit(contextvars.copy_context().run, client.execute, top_sql, top_params)
-                        totals_rows = totals_fut.result()
-                        top_rows = top_fut.result()
+                    top_rows = list(client.execute(top_sql, top_params))
+                if top_rows and all(r.get("dim_total") is not None for r in top_rows if "dimension" in r):
+                    seen_min_dims: set[str] = set()
+                    totals_rows = []
+                    for r in top_rows:
+                        d = str(r.get("dimension") or "")
+                        if d and d not in seen_min_dims:
+                            seen_min_dims.add(d)
+                            totals_rows.append({"dimension": d, "total_count": int(r["dim_total"])})
+                elif top_rows:
+                    totals_rows = client.execute(totals_sql, params)
+                else:
+                    totals_rows = [{"dimension": d, "total_count": 0} for d in unique_dims]
             if totals_rows and "dimension" not in totals_rows[0]:
                 return {
                     dim: query_clickhouse_aggregate(

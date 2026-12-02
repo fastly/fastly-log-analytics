@@ -684,6 +684,7 @@ export async function decodeRollup(
     "sample_key",
     "ttfb_sum",
     "elapsed_us",
+    "ottfb_us",
     ...sumNames,
     ...Object.values(WATERFALL_COLUMNS),
     ...Object.values(OVERVIEW_COLUMNS),

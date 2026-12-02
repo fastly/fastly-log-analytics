@@ -829,6 +829,13 @@ export const NETWORK_SUMMARY_SPEC = defineSummarySpec({
     ttfb_hist: ["dims"],
     overhead_hist: ["shield_routes"],
   },
+  fields: {
+    dims: ["country", "asn", "metro", "city", "pop", "proto"],
+    series5: ["overall", "asn", "city"],
+    quality: ["overall", "region", "asn"],
+    transport: ["overall", "proto"],
+  },
+  wholeBelowBytes: 64 * 1024,
 });
 
 /** Summary spec for single-filter /network summary reads (`filtered_rollups` only). */

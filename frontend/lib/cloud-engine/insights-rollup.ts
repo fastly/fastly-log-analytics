@@ -285,6 +285,42 @@ export const INSIGHTS_SUMMARY_SPEC = defineSummarySpec({
   wholeBelowBytes: 256 * 1024,
 });
 
+/** Narrower summary projection for /insights baseline (omits window-only oip and IP sketch columns). */
+export const INSIGHTS_BASELINE_SUMMARY_SPEC = defineSummarySpec({
+  groups: [
+    "dims", "all_fields", "all_fields_ip", "field_totals", "field_ip_totals",
+    "dim_totals", "urls", "ins_url", "ins_ip", "ins_lat", "ins_asn", "shield_routes",
+  ],
+  columns: [
+    "count", "requests", "errors",
+    "status_5xx", "hit_requests", "miss_requests", "pass_requests",
+    "ost_5xx_count", "ost_total_count",
+    "elapsed_count", "elapsed_hist", "overhead_hist",
+    "ip_sketch",
+  ],
+  only: {
+    count: ["all_fields", "ins_ip", "ins_asn"],
+    requests: ["dims", "ins_url", "ins_ip", "ins_asn", "shield_routes"],
+    errors: ["dims", "ins_ip"],
+    status_5xx: ["ins_url"],
+    hit_requests: ["ins_url"],
+    miss_requests: ["ins_url"],
+    pass_requests: ["ins_url"],
+    ost_5xx_count: ["dims"],
+    ost_total_count: ["dims"],
+    elapsed_count: ["urls", "ins_lat"],
+    elapsed_hist: ["urls", "ins_lat"],
+    overhead_hist: ["shield_routes"],
+    ip_sketch: ["all_fields_ip"],
+  },
+  fields: {
+    dims: ["city", "proto"],
+    all_fields: INSIGHTS_RESIDUAL_FIELDS,
+    all_fields_ip: IP_SKETCH_FIELDS,
+  },
+  wholeBelowBytes: 256 * 1024,
+});
+
 function sumTotalRequests(rollup: Rollup): number {
   const protos = rollup.dims.get("proto");
   if (protos?.size) {
@@ -521,7 +557,7 @@ export async function insightsBaselineFromRollup(
   source: Parameters<typeof queryRollup>[0],
   signal?: AbortSignal,
   /** Null reads whole files. */
-  spec: SummarySpec | null = INSIGHTS_SUMMARY_SPEC,
+  spec: SummarySpec | null = INSIGHTS_BASELINE_SUMMARY_SPEC,
 ): Promise<RollupResult | null> {
   if (filters.length) return null;
   const { start, windowStart } = resolveInsightWindow(body);
@@ -1069,7 +1105,7 @@ const HOUR_MS = 3_600_000;
 const DAY_MS = 24 * HOUR_MS;
 const ALIGN_MIN_WINDOW_HOURS = 6;
 const UNCOVERED_COALESCE_MAX_SPAN_MS = DAY_MS;
-const UNCOVERED_COALESCE_MAX_GAP_MS = 2 * HOUR_MS;
+const UNCOVERED_COALESCE_MAX_GAP_MS = 12 * HOUR_MS;
 
 export type CoalescedUncoveredGroup = {
   startMs: number;
@@ -1161,9 +1197,10 @@ export async function insightsFromRollup(
       throw error;
     }
 
+    const baselineSpec = spec === INSIGHTS_SUMMARY_SPEC ? INSIGHTS_BASELINE_SUMMARY_SPEC : spec;
     const wCoverage = planBundleCoverage(windowSummaries, fromWindow, toEnd);
     const bCoverage = planBundleCoverage(baselineSummaries, fromStart, fromWindow);
-    const bInMemKey = baselineCacheKey(source.cacheScope, fromStart, fromWindow, spec);
+    const bInMemKey = baselineCacheKey(source.cacheScope, fromStart, fromWindow, baselineSpec);
     let cachedBaseline = getCachedBaselineRollup(bInMemKey);
     if (!cachedBaseline && bCoverage.uncovered.length === 0) {
       const coveredBaselineManifest: PrefetchedRollupManifest = {
@@ -1171,17 +1208,16 @@ export async function insightsFromRollup(
         summaries: { files: baselineSummaries, complete: true },
         summaryFirst: true,
       };
-      cachedBaseline = await readDerivedBaselineRollup(source, fromStart, fromWindow, spec, coveredBaselineManifest);
+      cachedBaseline = await readDerivedBaselineRollup(source, fromStart, fromWindow, baselineSpec, coveredBaselineManifest);
     }
     const uncovered = clipPreHistory([...bCoverage.uncovered, ...wCoverage.uncovered]);
-    const prefetchBundles = cachedBaseline ? wCoverage.bundles : [...wCoverage.bundles, ...bCoverage.bundles];
-    if (uncovered.length && prefetchBundles.length) {
-      prefetchSummaryRollups(
-        source,
-        prefetchBundles,
-        spec ?? undefined,
-        signal,
-      );
+    if (uncovered.length) {
+      if (wCoverage.bundles.length) {
+        prefetchSummaryRollups(source, wCoverage.bundles, spec ?? undefined, signal);
+      }
+      if (!cachedBaseline && bCoverage.bundles.length) {
+        prefetchSummaryRollups(source, bCoverage.bundles, baselineSpec ?? undefined, signal);
+      }
     }
     const allRaw = await fetchUncoveredRawFiles(source, uncovered, signal);
     if (!allRaw) return [null, null] as const;
@@ -1198,7 +1234,7 @@ export async function insightsFromRollup(
     };
 
     const persistedBaseline = cachedBaseline
-      ?? await readDerivedBaselineRollup(source, fromStart, fromWindow, spec, baselineManifest);
+      ?? await readDerivedBaselineRollup(source, fromStart, fromWindow, baselineSpec, baselineManifest);
     const [wRes, computedBaseline] = await Promise.all([
       queryRollup(source, {
         fromMs: fromWindow,
@@ -1214,13 +1250,13 @@ export async function insightsFromRollup(
             fromMs: fromStart,
             toMs: fromWindow,
             signal,
-            spec: spec ?? undefined,
+            spec: baselineSpec ?? undefined,
             residual: INSIGHTS_RESIDUAL,
             manifest: baselineManifest,
           }),
     ]);
     if (!persistedBaseline) {
-      await writeDerivedBaselineRollup(source, fromStart, fromWindow, spec, baselineManifest, computedBaseline);
+      await writeDerivedBaselineRollup(source, fromStart, fromWindow, baselineSpec, baselineManifest, computedBaseline);
     }
     setCachedBaselineRollup(bInMemKey, computedBaseline);
     return [wRes, computedBaseline] as const;

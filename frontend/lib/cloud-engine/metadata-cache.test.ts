@@ -233,4 +233,23 @@ describe("Cloud bootstrap", () => {
     const response = await handleCloudAnalyticalRequest(new Request("http://localhost/api/bootstrap"));
     expect(await response?.json()).toMatchObject({ ngwaf_configured: false });
   });
+
+  it("seeds metadata cache when client.GET('/api/log-extents') runs so scans avoid a second request", async () => {
+    setCloudModeRuntime(true);
+    const extentsFetcher = vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(typeof input === "string" ? input : input instanceof Request ? input.url : String(input), "http://localhost");
+      if (url.pathname === "/api/log-extents") {
+        return Response.json({ earliest_log_at: "2026-11-01T00:00:00Z", latest_log_at: "2026-11-02T00:00:00Z" });
+      }
+      return metadataFetcher()(input);
+    });
+    vi.stubGlobal("fetch", extentsFetcher);
+    const { client } = await import("@/lib/api");
+    await client.GET("/api/log-extents");
+    await handleCloudAnalyticalRequest(scan());
+    const extentsCalls = extentsFetcher.mock.calls.filter(([input]) =>
+      String(input instanceof Request ? input.url : input).includes("/api/log-extents"),
+    );
+    expect(extentsCalls).toHaveLength(1);
+  });
 });

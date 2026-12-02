@@ -1,0 +1,181 @@
+"""Regression tests for ClickHouse query deduplication across streaming, dashboard, and network."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from backend.core.clickhouse.client import ClickHouseClient
+from backend.high_scale import cmcd as hs_cmcd
+from backend.high_scale import network as hs_network
+from backend.high_scale.aggregate_query import query_clickhouse_aggregates_batch
+from backend.high_scale.archive import ServingWatermark
+from backend.high_scale.ingest_controller import HighScaleService
+from backend.models.analytics import CmcdRequest, NetworkBundleRequest
+
+pytestmark = pytest.mark.no_postgres
+
+
+class _FakeRealCHClient(ClickHouseClient):
+    """Fake ClickHouse client treated as a real server by is_real_clickhouse_client()."""
+
+    def __init__(self, handler: Any) -> None:
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+        self._handler = handler
+        self._http = SimpleNamespace(_transport=object())
+
+    def _has_materialized_cf_columns(self) -> bool:
+        return True
+
+    def _get_pending_batches(self, _service_id: str) -> dict[str, tuple[str, ...]] | None:
+        return None
+
+    def execute(self, sql: str, params: dict[str, Any] | None = None, **_kw: Any) -> list[dict[str, Any]]:
+        self.calls.append((sql, dict(params or {})))
+        return self._handler(sql, params or {})
+
+
+def test_cmcd_timeseries_hoists_cte_and_short_circuits_sparse(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    hs_cmcd._memo.cache.clear()
+    end = datetime(2026, 11, 26, 0, 0, tzinfo=UTC)
+    start_30d = end - timedelta(days=30)
+    bucket_epoch = int((end - timedelta(hours=1)).timestamp())
+
+    def _handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
+        is_sampled = "% 20 = 0" in sql
+        if "/* cmcd:timeseries */" in sql:
+            if is_sampled:
+                return [{"is_probe": 1, "bucket_ts": 0, "events": 2, "concurrent_sessions": 1}]
+            return [
+                {"is_probe": 0, "bucket_ts": bucket_epoch, "events": 100, "concurrent_sessions": 5},
+                {"is_probe": 1, "bucket_ts": 0, "events": 100, "concurrent_sessions": 8},
+            ]
+        if "/* cmcd:sessions */" in sql:
+            return [{"kind": "new_sessions", "k": str(bucket_epoch), "session_count": 4}]
+        if "/* cmcd:session_breakdowns */" in sql:
+            return [{"kind": "content", "k": "c1", "session_count": 3}]
+        if "/* cmcd:breakdowns */" in sql:
+            return [{"kind": "ot", "k": "v", "session_count": 10, "request_count": 10}]
+        return []
+
+    client = _FakeRealCHClient(_handler)
+    svc = HighScaleService(
+        service_id="svc-opt39-cmcd-sparse",
+        client=client,
+        cursor_secret=b"opt39-cmcd-secret-32-bytes-long!",
+        request_watermark=lambda: end,
+    )
+    res = hs_cmcd.cmcd_aggregates(
+        svc,
+        CmcdRequest(bucket_seconds=3600, top_n=10),
+        start_30d.isoformat(),
+        end.isoformat(),
+        None,
+        False,
+    )
+    assert res["has_data"] is True
+    assert len(client.calls) == 5
+    ts_sqls = [sql for sql, _ in client.calls if "/* cmcd:timeseries */" in sql]
+    assert len(ts_sqls) == 2
+    assert ts_sqls[0].startswith("/* cmcd:timeseries */ WITH _ts_events AS (")
+    assert ts_sqls[0][:2000] != ts_sqls[1][:2000]
+
+
+def test_minute_top_query_embeds_total_count_eliminating_separate_totals_query() -> None:
+    calls: list[str] = []
+
+    class _InlineTotalsClient:
+        def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            del params
+            calls.append(sql)
+            if "request_aggregates_1h" in sql:
+                return []
+            return [
+                {"dimension": "url", "value": "/a", "aggregate_count": 40, "dim_total": 120},
+                {"dimension": "country", "value": "US", "aggregate_count": 90, "dim_total": 200},
+            ]
+
+    wm = ServingWatermark(
+        "svc-opt39-dash",
+        "request",
+        1,
+        datetime(2026, 10, 23, 0, 0, tzinfo=UTC),
+        datetime(2026, 10, 24, 1, 0, tzinfo=UTC),
+        "cursor",
+        "evt-1",
+        "evt-1",
+        True,
+    )
+    res = query_clickhouse_aggregates_batch(
+        _InlineTotalsClient(),  # type: ignore[arg-type]
+        service_id="svc-opt39-dash",
+        domain="request",
+        dimensions=["url", "country"],
+        start=datetime(2026, 10, 24, 0, 0, tzinfo=UTC),
+        end=datetime(2026, 10, 24, 1, 0, tzinfo=UTC),
+        watermark=wm,
+        limits={"country": 250},
+    )
+    agg_calls = [c for c in calls if "request_aggregates" in c and "request_aggregates_1h" not in c]
+    assert len(agg_calls) == 1
+    assert "dim_total" in agg_calls[0]
+    assert res["url"].request_count == 120
+    assert res["country"].request_count == 200
+
+
+def test_network_bundle_shares_top_asns_between_quality_and_health(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    hs_network._network_memo.cache.clear()
+    hs_network._network_model_cache.clear()
+    hs_network._network_json_cache.clear()
+    hs_network._pop_rollup_cache.clear()
+
+    end = datetime(2026, 11, 26, 6, 0, tzinfo=UTC)
+    start = end - timedelta(hours=6)
+
+    def _handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
+        if "FROM network_minute_dimensions" in sql:
+            return [
+                {
+                    "dimension": "asn",
+                    "label": "7922",
+                    "rtt_ms": 20.0,
+                    "reqs": 500,
+                    "pop_reqs": 0,
+                    "pop_errors": 0,
+                    "p50_rtt_us": None,
+                    "p95_ttfb_ms": None,
+                },
+                {
+                    "dimension": "pop",
+                    "label": "SJC",
+                    "rtt_ms": 15.0,
+                    "reqs": 500,
+                    "pop_reqs": 500,
+                    "pop_errors": 1,
+                    "p50_rtt_us": 15000.0,
+                    "p95_ttfb_ms": 40.0,
+                },
+            ]
+        return []
+
+    client = _FakeRealCHClient(_handler)
+    svc = HighScaleService(
+        service_id="svc-opt39-net-bundle",
+        client=client,
+        cursor_secret=b"opt39-net-secret-32-bytes-long!!",
+        request_watermark=lambda: end,
+    )
+    hs_network.network_bundle(
+        svc,
+        NetworkBundleRequest(bucket_seconds=300, top_n=10),
+        start.isoformat(),
+        end.isoformat(),
+    )
+    assert not any("FROM request_aggregates" in sql for sql, _ in client.calls)
+    heatmap_sql = next(sql for sql, _ in client.calls if "AS throughput_bps" in sql)
+    assert "'7922'" in heatmap_sql

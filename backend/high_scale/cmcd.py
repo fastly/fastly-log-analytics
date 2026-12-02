@@ -703,7 +703,8 @@ def _cmcd_aggregates_compute(
                 if req_ts["startup_ts"]:
                     select.append("countIf(su = 1) * 100.0 / nullIf(count(), 0) AS startup_ratio")
                 rows = execute(
-                    f"/* cmcd:timeseries */ SELECT {', '.join(select)} FROM ({ts_sub}) "
+                    f"/* cmcd:timeseries */ WITH _ts_events AS ({ts_sub}) "
+                    f"SELECT {', '.join(select)} FROM _ts_events "
                     "GROUP BY GROUPING SETS ((bucket_ts), ()) ORDER BY is_probe, bucket_ts",
                     params,
                 )
@@ -1249,15 +1250,48 @@ def _cmcd_aggregates_compute(
 
         tasks.append(("breakdowns", _run_breakdowns))
 
-    parallel_out = trace.run_parallel(
-        tasks,
-        source="projected_fact",
-        activity=lambda key: "overhead" if key == "probe" else "compute",
-        max_workers=8,
-    )
     raw_results: dict[str, Any] = {}
-    for d in parallel_out.values():
-        raw_results.update(d)
+    if sample_stride > 1 and any(key == "timeseries" for key, _ in tasks):
+        ts_fn = next(fn for key, fn in tasks if key == "timeseries")
+        rest_tasks = [(key, fn) for key, fn in tasks if key != "timeseries"]
+        raw_results.update(trace.run("timeseries", ts_fn, source="projected_fact", activity="compute"))
+        probe_early = raw_results.get("_probe", {})
+        early_events = int(probe_early.get("events") or 0)
+        sampled_sessions_early = (
+            int(probe_early.get("sessions") or 0) if probe_early.get("sessions") is not None else None
+        )
+        peak_early: int | None = None
+        if "_ts_rows" in raw_results and req_ts["sessions_ts"]:
+            peak_early = max(
+                (int(row.get("concurrent_sessions") or 0) for row in raw_results["_ts_rows"]),
+                default=0,
+            )
+        if (
+            not early_events
+            or (sampled_sessions_early is not None and sampled_sessions_early < _SPARSE_SAMPLED_SESSIONS_FLOOR)
+            or (peak_early is not None and peak_early < _SPARSE_SAMPLED_PEAK_VIEWERS_FLOOR)
+        ):
+            return _cmcd_aggregates_compute(
+                service, req, start_time, end_time, sections, mask_ips, allow_sampling=False
+            )
+        if rest_tasks:
+            parallel_out = trace.run_parallel(
+                rest_tasks,
+                source="projected_fact",
+                activity=lambda key: "overhead" if key == "probe" else "compute",
+                max_workers=8,
+            )
+            for d in parallel_out.values():
+                raw_results.update(d)
+    else:
+        parallel_out = trace.run_parallel(
+            tasks,
+            source="projected_fact",
+            activity=lambda key: "overhead" if key == "probe" else "compute",
+            max_workers=8,
+        )
+        for d in parallel_out.values():
+            raw_results.update(d)
 
     probe = raw_results.pop("_probe", {})
     if not int(probe.get("events") or 0):

@@ -14,7 +14,7 @@ from collections.abc import Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import wait as _wait_futures
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from backend.high_scale.ingest_controller import HighScaleService
 
 from backend.core.clickhouse import ClickHouseError
+from backend.core.clickhouse.client import batch_delete_generation
 from backend.core.request_telemetry import HighScaleSections
 from backend.high_scale._common import (
     build_clickhouse_filters,
@@ -97,6 +98,7 @@ _INSIGHTS_TELEMETRY_CACHE: BoundedTTLCache = BoundedTTLCache(maxsize=200, ttl_se
 # Results with error cards are kept briefly so retries and prewarms reuse the cards that did succeed.
 _INSIGHTS_PARTIAL_CACHE: BoundedTTLCache = BoundedTTLCache(maxsize=200, ttl_seconds=60)
 _INSIGHTS_HISTORY_CACHE: BoundedTTLCache = BoundedTTLCache(maxsize=128, ttl_seconds=60)
+_INSIGHTS_HOUR_HISTORY_CACHE: BoundedTTLCache = BoundedTTLCache(maxsize=4096, ttl_seconds=3600)
 _INSIGHTS_COVERAGE_CACHE: BoundedTTLCache = BoundedTTLCache(maxsize=128, ttl_seconds=900)
 _CacheRegistry.register("high_scale.insights._INSIGHTS_CACHE", _INSIGHTS_CACHE)
 _CacheRegistry.register("high_scale.insights._INSIGHTS_TELEMETRY_CACHE", _INSIGHTS_TELEMETRY_CACHE)
@@ -108,7 +110,7 @@ _CacheRegistry.register("high_scale.insights._INSIGHTS_COVERAGE_CACHE", _INSIGHT
 # request shape refreshes it, and a cold shape answers with pending cards after a short wait.
 _STALE_MAX_SECONDS = 24 * 3600
 _COLD_WAIT_SECONDS = 1.3
-_META_WAIT_SECONDS = 15.0
+_META_WAIT_SECONDS = 0.4
 # A failed scan is raised to the next page request only while it is this recent; after that, retry.
 _FAILURE_REPLAY_SECONDS = 60.0
 _INSIGHTS_LAST_RESULT: BoundedTTLCache = BoundedTTLCache(maxsize=200, ttl_seconds=_STALE_MAX_SECONDS)
@@ -239,19 +241,67 @@ def _evaluate(
     )
     # The rollup has no per-request columns, so a filtered evaluation always reads raw facts.
     use_rollup = not filter_clause
+    del_gen = batch_delete_generation()
+    client_tok = client_cache_token(service.client)
+    b_ts = int(baseline_start.timestamp())
+    w_ts = int(window_start.timestamp())
+    e_ts = int(now.timestamp())
+    cutoff_ts = min(e_ts, int((now - timedelta(hours=2)).timestamp()))
+    first_full_h = ((b_ts + 3599) // 3600) * 3600
+    last_full_h_end = (cutoff_ts // 3600) * 3600
+    w_split_h = (w_ts // 3600) * 3600 if (w_ts % 3600) != 0 else None
+    cached_hour_entries: dict[int, dict[str, Any]] = {}
+    missing_completed_hours: set[int] = set()
+    if use_rollup and first_full_h < last_full_h_end:
+        for h in range(first_full_h, last_full_h_end, 3600):
+            if h == w_split_h:
+                continue
+            cached_h = _INSIGHTS_HOUR_HISTORY_CACHE.get((service.service_id, client_tok, del_gen, h))
+            if cached_h is not None:
+                cached_hour_entries[h] = cached_h
+            else:
+                missing_completed_hours.add(h)
+
+    if use_rollup and cached_hour_entries:
+        uncached_spans: list[tuple[int, int]] = []
+        cursor = b_ts
+        for h in sorted(cached_hour_entries):
+            if h > cursor:
+                uncached_spans.append((cursor, h))
+            cursor = max(cursor, h + 3600)
+        if cursor < e_ts:
+            uncached_spans.append((cursor, e_ts))
+        if uncached_spans:
+            clauses = []
+            for lo_ts, hi_ts in uncached_spans:
+                lo_expr = "{baseline_start:DateTime64(3)}" if lo_ts == b_ts else f"toDateTime({lo_ts}, 'UTC')"
+                hi_expr = "{window_end:DateTime64(3)}" if hi_ts == e_ts else f"toDateTime({hi_ts}, 'UTC')"
+                clauses.append(f"(event_timestamp >= {lo_expr} AND event_timestamp < {hi_expr})")
+            in_range_expr = f"({' OR '.join(clauses)})" if len(clauses) > 1 else clauses[0]
+        else:
+            in_range_expr = in_range
+    else:
+        in_range_expr = in_range
+
     if use_rollup:
         # Per-hour row counts and batch checksums let the rollup replace exactly the hours it matches.
         history_sql = (
             "/* insight:history */ SELECT min(earliest) AS earliest, sum(window_total) AS window_total, "
             "min(min_sample_prob) AS min_sample_prob, "
             "groupArray(hour) AS hours, groupArray(row_count) AS hour_rows, "
-            "groupArray(batch_checksum) AS hour_checksums FROM ("
-            "SELECT toUInt32(toUnixTimestamp(toStartOfHour(event_timestamp))) AS hour, "
+            "groupArray(batch_checksum) AS hour_checksums, "
+            "groupArray(earliest) AS hour_earliest, "
+            "groupArray(hour_total) AS hour_totals, "
+            "groupArray(min_sample_prob) AS hour_min_probs FROM ("
+            "SELECT toUInt32(toUnixTimestamp(hour_bucket)) AS hour, "
+            "earliest, hour_total, window_total, min_sample_prob, row_count, batch_checksum FROM ("
+            "SELECT toStartOfHour(event_timestamp) AS hour_bucket, "
             "min(event_timestamp) AS earliest, "
+            f"sum(1.0 / ({sample_prob})) AS hour_total, "
             f"sumIf(1.0 / ({sample_prob}), event_timestamp >= {{window_start:DateTime64(3)}}) AS window_total, "
             f"min({sample_prob}) AS min_sample_prob, "
             "count() AS row_count, sum(cityHash64(batch_id)) AS batch_checksum "
-            f"FROM request_facts PREWHERE {scope} AND {in_range} GROUP BY hour)"
+            f"FROM request_facts PREWHERE {scope} AND {in_range_expr} GROUP BY hour_bucket))"
         )
     else:
         history_sql = (
@@ -261,6 +311,94 @@ def _evaluate(
             f"FROM request_facts PREWHERE {scope} AND {in_range}"
         )
     history_sql = rewrite_materialized_cf(history_sql, params, use_cf=use_cf)
+    hist_settings: Mapping[str, str] | None = (
+        {**(query_settings or {}), "max_threads": "4", "optimize_aggregation_in_order": "1"}
+        if (
+            is_real_ch
+            and not os.getenv("PYTEST_CURRENT_TEST")
+            and "settings" in inspect.signature(service.client.execute).parameters
+        )
+        else None
+    )
+
+    def _run_history_query() -> list[dict[str, Any]]:
+        if hist_settings is not None:
+            return service.client.execute(history_sql, params, settings=hist_settings)
+        return _exec(history_sql, params)
+
+    def _parse_dt(val: Any) -> datetime | None:
+        if isinstance(val, datetime):
+            return val.replace(tzinfo=UTC) if val.tzinfo is None else val.astimezone(UTC)
+        if isinstance(val, str) and val.strip():
+            try:
+                dt = datetime.fromisoformat(val.strip().replace("Z", "+00:00"))
+                return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+            except ValueError:
+                return None
+        return None
+
+    def _merge_hour_history(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if not use_rollup or not rows:
+            return rows
+        row = rows[0]
+        if "hour_totals" not in row:
+            return rows
+        raw_hours = row.get("hours") or []
+        raw_rows = row.get("hour_rows") or []
+        raw_checksums = row.get("hour_checksums") or []
+        raw_earliest = row.get("hour_earliest") or []
+        raw_totals = row.get("hour_totals") or []
+        raw_probs = row.get("hour_min_probs") or []
+        returned_by_h: dict[int, dict[str, Any]] = {}
+        for idx, h_val in enumerate(raw_hours):
+            h_int = int(h_val)
+            returned_by_h[h_int] = {
+                "empty": False,
+                "row_count": int(raw_rows[idx]) if idx < len(raw_rows) else 0,
+                "batch_checksum": raw_checksums[idx] if idx < len(raw_checksums) else "0",
+                "earliest": raw_earliest[idx] if idx < len(raw_earliest) else None,
+                "hour_total": float(raw_totals[idx]) if idx < len(raw_totals) else 0.0,
+                "min_sample_prob": float(raw_probs[idx])
+                if idx < len(raw_probs) and raw_probs[idx] is not None
+                else 1.0,
+            }
+        for h in missing_completed_hours:
+            entry = returned_by_h.get(h, {"empty": True})
+            _INSIGHTS_HOUR_HISTORY_CACHE[(service.service_id, client_tok, del_gen, h)] = entry
+        if not cached_hour_entries:
+            return rows
+        combined_hours: dict[int, tuple[int, Any]] = {
+            h_int: (int(info["row_count"]), info["batch_checksum"]) for h_int, info in returned_by_h.items()
+        }
+        earliest_val = row.get("earliest")
+        earliest_dt = _parse_dt(earliest_val)
+        window_total_val = float(row.get("window_total") or 0.0)
+        min_prob_val = float(row.get("min_sample_prob") or 1.0)
+        for h, cached_h in cached_hour_entries.items():
+            if cached_h.get("empty"):
+                continue
+            combined_hours[h] = (int(cached_h["row_count"]), cached_h["batch_checksum"])
+            cand_dt = _parse_dt(cached_h.get("earliest"))
+            if cand_dt is not None and (earliest_dt is None or cand_dt < earliest_dt):
+                earliest_dt = cand_dt
+                earliest_val = cached_h.get("earliest")
+            if h >= w_ts:
+                window_total_val += float(cached_h.get("hour_total") or 0.0)
+            prob_c = float(cached_h.get("min_sample_prob") or 1.0)
+            if prob_c < min_prob_val:
+                min_prob_val = prob_c
+        sorted_hs = sorted(combined_hours)
+        return [
+            {
+                "earliest": earliest_val,
+                "window_total": window_total_val,
+                "min_sample_prob": min_prob_val,
+                "hours": sorted_hs,
+                "hour_rows": [combined_hours[h][0] for h in sorted_hs],
+                "hour_checksums": [combined_hours[h][1] for h in sorted_hs],
+            }
+        ]
+
     coverage_start, coverage_end = baseline_hours_span(baseline_start, window_start)
     coverage_params = {**params, "coverage_start": coverage_start, "coverage_end": coverage_end}
 
@@ -296,7 +434,8 @@ def _evaluate(
     # Pending cards need only history and fields; the coverage read finishes behind them.
     history_cache_key = (
         service.service_id,
-        client_cache_token(service.client),
+        client_tok,
+        del_gen,
         use_rollup,
         filter_clause,
         tuple(sorted((k, str(v)) for k, v in filter_params.items())),
@@ -310,13 +449,11 @@ def _evaluate(
     cached_coverage: list[dict[str, Any]] | None = None
     try:
         fut_history = (
-            trace.submit(meta_pool, "history", lambda: _exec(history_sql, params), source="fact")
-            if cached_history is None
-            else None
+            trace.submit(meta_pool, "history", _run_history_query, source="fact") if cached_history is None else None
         )
         fut_sample = trace.submit(meta_pool, "fields", lambda: _exec(sample_sql, params), source="fact")
         if fut_history is not None:
-            history = fut_history.result()
+            history = _merge_hour_history(fut_history.result())
             _INSIGHTS_HISTORY_CACHE[history_cache_key] = history
         else:
             history = cached_history or []
@@ -350,7 +487,8 @@ def _evaluate(
             )
             coverage_cache_key = (
                 service.service_id,
-                client_cache_token(service.client),
+                client_tok,
+                del_gen,
                 cov_start_ts,
                 cov_end_ts,
                 cov_pairs,
@@ -426,6 +564,9 @@ def _evaluate(
             query_params = {**params, "rollup_start": span[0], "rollup_end": span[1]}
             source = "mixed"
         else:
+            unsampled_real_ch = (
+                is_real_ch and not os.getenv("PYTEST_CURRENT_TEST") and bool(history) and not sampling_meta
+            )
             sql = _base_sql(
                 detection,
                 definition.id,
@@ -434,7 +575,8 @@ def _evaluate(
                 baseline_start=baseline_start,
                 window_start=window_start,
                 window_end=now,
-                weight_counts=True,
+                weight_counts=(not unsampled_real_ch),
+                constant_sample_weight=unsampled_real_ch,
             )
         if filter_clause:
             sql = sql.replace(

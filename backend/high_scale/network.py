@@ -605,7 +605,12 @@ def _shielding_analysis(service: HighScaleService, start: datetime, end: datetim
 
 
 def network_health(
-    service: HighScaleService, req: Any, start_time: str | None, end_time: str | None
+    service: HighScaleService,
+    req: Any,
+    start_time: str | None,
+    end_time: str | None,
+    *,
+    top_asn_fut: Future[list[int] | None] | None = None,
 ) -> NetworkHealthResponse:
     start, end = parse_time_window(start_time, end_time)
     bs = int(getattr(req, "bucket_seconds", 300) or 300)
@@ -682,49 +687,53 @@ def network_health(
             top_asn_ints: list[int] = []
             raw_speed_rows: list[dict[str, Any]] | None = None
             if not map_only and not filter_sql and start is not None and end is not None:
-                from backend.high_scale.aggregate_query import _hourly_edge_time_clause, can_use_hourly_rollup
-
-                hourly_bounds = can_use_hourly_rollup(service.client, "request", start, end)
-                agg_fence = visible_publication_fence_sql(
-                    "request_aggregate", client=service.client, service_id=service.service_id
-                )
-                if hourly_bounds is not None:
-                    h_start, h_end = hourly_bounds
-                    edge_clause = _hourly_edge_time_clause(start, end, h_start, h_end)
-                    rollup_fence = visible_rollup_publication_fence_sql("request_aggregate")
-                    union_sql = (
-                        "SELECT value AS asn_s, sum(request_count) AS cnt FROM request_aggregates_1h "
-                        "WHERE service_id={service_id:String} AND dimension='asn' AND value != '' "
-                        "AND bucket_start >= {h_start:DateTime64(3)} AND bucket_start < {h_end:DateTime64(3)} "
-                        f"AND {rollup_fence} GROUP BY asn_s"
-                    )
-                    if edge_clause is not None:
-                        union_sql += (
-                            f" UNION ALL SELECT value AS asn_s, sum(request_count) AS cnt FROM request_aggregates "
-                            f"WHERE service_id={{service_id:String}} AND dimension='asn' AND value != '' AND {edge_clause} AND {agg_fence} GROUP BY asn_s"
-                        )
-                    top_asn_sql = (
-                        f"SELECT toInt32OrNull(asn_s) AS asn, sum(cnt) AS cnt FROM ({union_sql}) "
-                        f"GROUP BY asn HAVING asn IS NOT NULL ORDER BY cnt DESC LIMIT {top_n}"
-                    )
-                    top_asn_rows = trace.run(
-                        "top_asns",
-                        lambda: service.client.execute(top_asn_sql, {**params, "h_start": h_start, "h_end": h_end}),
-                        source="projection",
-                    )
+                shared_asns = top_asn_fut.result(timeout=5.0) if top_asn_fut is not None else None
+                if shared_asns:
+                    top_asn_ints = shared_asns[:top_n]
                 else:
-                    top_asn_sql = (
-                        f"SELECT toInt32OrNull(value) AS asn, sum(request_count) AS cnt FROM request_aggregates "
-                        f"WHERE service_id={{service_id:String}} AND dimension='asn' AND value != '' "
-                        f"AND bucket_start >= toStartOfMinute({{start:DateTime64(3)}}) AND bucket_start < {{end:DateTime64(3)}} AND {agg_fence} "
-                        f"GROUP BY asn HAVING asn IS NOT NULL ORDER BY cnt DESC LIMIT {top_n}"
+                    from backend.high_scale.aggregate_query import _hourly_edge_time_clause, can_use_hourly_rollup
+
+                    hourly_bounds = can_use_hourly_rollup(service.client, "request", start, end)
+                    agg_fence = visible_publication_fence_sql(
+                        "request_aggregate", client=service.client, service_id=service.service_id
                     )
-                    top_asn_rows = trace.run(
-                        "top_asns",
-                        lambda: service.client.execute(top_asn_sql, params),
-                        source="projection",
-                    )
-                top_asn_ints = [int(r["asn"]) for r in top_asn_rows if r.get("asn") is not None][:top_n]
+                    if hourly_bounds is not None:
+                        h_start, h_end = hourly_bounds
+                        edge_clause = _hourly_edge_time_clause(start, end, h_start, h_end)
+                        rollup_fence = visible_rollup_publication_fence_sql("request_aggregate")
+                        union_sql = (
+                            "SELECT value AS asn_s, sum(request_count) AS cnt FROM request_aggregates_1h "
+                            "WHERE service_id={service_id:String} AND dimension='asn' AND value != '' "
+                            "AND bucket_start >= {h_start:DateTime64(3)} AND bucket_start < {h_end:DateTime64(3)} "
+                            f"AND {rollup_fence} GROUP BY asn_s"
+                        )
+                        if edge_clause is not None:
+                            union_sql += (
+                                f" UNION ALL SELECT value AS asn_s, sum(request_count) AS cnt FROM request_aggregates "
+                                f"WHERE service_id={{service_id:String}} AND dimension='asn' AND value != '' AND {edge_clause} AND {agg_fence} GROUP BY asn_s"
+                            )
+                        top_asn_sql = (
+                            f"SELECT toInt32OrNull(asn_s) AS asn, sum(cnt) AS cnt FROM ({union_sql}) "
+                            f"GROUP BY asn HAVING asn IS NOT NULL ORDER BY cnt DESC LIMIT {top_n}"
+                        )
+                        top_asn_rows = trace.run(
+                            "top_asns",
+                            lambda: service.client.execute(top_asn_sql, {**params, "h_start": h_start, "h_end": h_end}),
+                            source="projection",
+                        )
+                    else:
+                        top_asn_sql = (
+                            f"SELECT toInt32OrNull(value) AS asn, sum(request_count) AS cnt FROM request_aggregates "
+                            f"WHERE service_id={{service_id:String}} AND dimension='asn' AND value != '' "
+                            f"AND bucket_start >= toStartOfMinute({{start:DateTime64(3)}}) AND bucket_start < {{end:DateTime64(3)}} AND {agg_fence} "
+                            f"GROUP BY asn HAVING asn IS NOT NULL ORDER BY cnt DESC LIMIT {top_n}"
+                        )
+                        top_asn_rows = trace.run(
+                            "top_asns",
+                            lambda: service.client.execute(top_asn_sql, params),
+                            source="projection",
+                        )
+                    top_asn_ints = [int(r["asn"]) for r in top_asn_rows if r.get("asn") is not None][:top_n]
             if not map_only and not top_asn_ints:
                 speed_sql = (
                     f"SELECT {_ASN} AS asn, custom_fields['c_speed'] AS c_speed, count() AS cnt "
@@ -1306,6 +1315,7 @@ def network_quality(
     end_time: str | None,
     *,
     pop_rollup_sink: Future[dict[str, tuple[int, int, Any, Any]] | None] | None = None,
+    top_asn_sink: Future[list[int] | None] | None = None,
 ) -> NetworkQualityResponse:
     start, end = parse_time_window(start_time, end_time)
     region_country = getattr(req, "region_country", "US") or "US"
@@ -1325,6 +1335,15 @@ def network_quality(
         if pop_rollup_sink is not None and not pop_rollup_sink.done():
             pop_rollup_sink.set_result(val)
 
+    def _finish_top_asn(val: list[int] | None) -> None:
+        if top_asn_sink is not None and not top_asn_sink.done():
+            top_asn_sink.set_result(val)
+
+    def _asns_from_payload(payload_dict: Mapping[str, Any]) -> list[int] | None:
+        rows = payload_dict.get("by_asn") or []
+        asns = [int(r["value"]) for r in rows if str(r.get("value", "")).lstrip("-").isdigit()]
+        return asns or None
+
     try:
         memo_key: str | None = None
         if is_real_ch and start_time is not None and end_time is not None:
@@ -1343,6 +1362,7 @@ def network_quality(
                 _finish_pop_rollup(
                     _pop_rollup_cache.get(pop_rollup_cache_key) if pop_rollup_cache_key is not None else None
                 )
+                _finish_top_asn(_asns_from_payload(cached))
                 return NetworkQualityResponse.with_telemetry(**cached)
 
         def _compute_quality() -> dict[str, Any]:
@@ -1350,6 +1370,7 @@ def network_quality(
                 _finish_pop_rollup(
                     _pop_rollup_cache.get(pop_rollup_cache_key) if pop_rollup_cache_key is not None else None
                 )
+                _finish_top_asn(_asns_from_payload(cached_inner))
                 return cached_inner
             filter_sql, filter_params = _filter_clause(getattr(req, "filters", None))
             params = {
@@ -1434,7 +1455,7 @@ def network_quality(
                     else f"tcp_rtt_count > 0 AND {fence}"
                 )
                 dim_having = "(reqs > 0 OR dimension = 'pop')" if want_pop_rollup else "reqs > 0"
-                dim_limit = 200 if want_pop_rollup else 25
+                dim_limit = 200 if want_pop_rollup else (30 if top_asn_sink is not None else 25)
 
                 def _build_bars_sql(d_sample: str, d_scale: int | float) -> str:
                     scale_mul = f" * {d_scale}" if d_scale != 1 else ""
@@ -1506,6 +1527,12 @@ def network_quality(
                         )
                 for dim, dim_rows in out.items():
                     dim_rows.sort(key=lambda row: row["reqs"], reverse=True)
+                if top_asn_sink is not None:
+                    shared_asn_ints = [
+                        int(row["value"]) for row in out["asn"] if str(row.get("value", "")).lstrip("-").isdigit()
+                    ]
+                    _finish_top_asn(shared_asn_ints or None)
+                for dim, dim_rows in out.items():
                     if len(dim_rows) > 25:
                         out[dim] = dim_rows[:25]
                 if want_pop_rollup:
@@ -1610,6 +1637,7 @@ def network_quality(
             _finish_pop_rollup(
                 _pop_rollup_cache.get(pop_rollup_cache_key) if pop_rollup_cache_key is not None else None
             )
+            _finish_top_asn(_asns_from_payload(result))
             return NetworkQualityResponse.with_telemetry(**result)
         return NetworkQualityResponse.with_telemetry(
             **cache_result({}, state="bypass", prewarmer=False),
@@ -1617,6 +1645,7 @@ def network_quality(
         )
     finally:
         _finish_pop_rollup(None)
+        _finish_top_asn(None)
 
 
 def get_pop_health(
@@ -2260,16 +2289,21 @@ def network_bundle(
         pop_fact_fut: Future[tuple[list[dict[str, Any]], int] | None] | None = (
             Future() if (share_pop_rollup and want_transport) else None
         )
+        top_asn_fut: Future[list[int] | None] | None = (
+            Future() if (is_real_ch and want_quality and want_health and not getattr(req, "filters", None)) else None
+        )
         bundle_specs: tuple[tuple[str, bool, Callable[[], Any]], ...] = (
             (
                 "health",
                 want_health,
-                lambda: network_health(service, req, start_time, end_time),
+                lambda: network_health(service, req, start_time, end_time, top_asn_fut=top_asn_fut),
             ),
             (
                 "quality",
                 want_quality,
-                lambda: network_quality(service, q_req, start_time, end_time, pop_rollup_sink=pop_rollup_fut),
+                lambda: network_quality(
+                    service, q_req, start_time, end_time, pop_rollup_sink=pop_rollup_fut, top_asn_sink=top_asn_fut
+                ),
             ),
             (
                 "pop",

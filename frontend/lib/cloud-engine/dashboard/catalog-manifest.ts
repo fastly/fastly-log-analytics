@@ -51,8 +51,8 @@ export function filterUnavailableCustomFields<T extends CustomCard>(
 export const MAX_MANIFEST_BYTES = 16 * 1024 * 1024;
 export const MAX_IDENTITIES = 16_384;
 const MAX_REPLAY = 32;
-const MAX_SNAPSHOTS = 8;
-const MAX_WINDOWS_PER_KEY = 8;
+const MAX_SNAPSHOTS = 16;
+const MAX_WINDOWS_PER_KEY = 24;
 const MAX_DELTA_PAGES = 64;
 const DAY_MS = 86_400_000;
 const HOUR_MS = 3_600_000;
@@ -74,7 +74,7 @@ function uncoveredStripMs(
  * listing this young is served again without a round trip unless a commit
  * notification or a cache reset arrived since.
  */
-export const SNAPSHOT_REUSE_MS = 30_000;
+export const SNAPSHOT_REUSE_MS = 120_000;
 type Recent = {
   key: string;
   fromMs: number;

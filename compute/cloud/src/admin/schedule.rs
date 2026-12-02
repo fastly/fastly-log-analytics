@@ -71,6 +71,9 @@ pub const INGEST_GRACE_S: u64 = 12;
 pub fn ingest_grace_s(_log_period_s: u64) -> u64 {
     INGEST_GRACE_S
 }
+/// While recent uploads arrived, re-poll at this interval for one log period so unsynchronized
+/// POP flushes are picked up promptly without polling during idle periods.
+pub const INGEST_TAIL_POLL_S: u64 = 10;
 /// One maintenance stage dispatch per this many seconds (the 120 s clock's old cadence) ...
 pub const MAINT_INTERVAL_S: u64 = 120;
 /// ... or this many while `summary_bundle` has work left, so closed hours get their bundles
@@ -125,6 +128,9 @@ pub struct JobState {
     /// Consecutive `request_ingest` runs that found no raw files and left no pending work.
     #[serde(default)]
     pub idle_streak: u32,
+    /// Timestamp of the last productive run (found/converted work), driving active-tail polling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_productive: Option<u64>,
 }
 
 impl JobState {
@@ -136,6 +142,13 @@ impl JobState {
     pub fn record_success(&mut self, period: u64, log_period_s: u64) {
         self.last_success_period = self.success_period(log_period_s).max(Some(period));
         self.last_success_period_s = Some(period_s(log_period_s));
+    }
+
+    fn active_tail_next(&self, period: u64) -> Option<u64> {
+        let (prod_at, last_run) = self.last_productive.zip(self.last_run)?;
+        let tail_end = prod_at.saturating_add(period);
+        let tail_next = last_run.saturating_add(INGEST_TAIL_POLL_S);
+        (tail_next < tail_end).then_some(tail_next)
     }
 }
 
@@ -168,12 +181,14 @@ impl Jobs {
             let same_cadence = mine.last_success_period_s.is_some()
                 && mine.last_success_period_s == theirs.last_success_period_s;
             let success = mine.last_success_period.max(theirs.last_success_period);
+            let productive = mine.last_productive.max(theirs.last_productive);
             if theirs.last_run >= mine.last_run {
                 *mine = theirs.clone();
             }
             if same_cadence {
                 mine.last_success_period = success;
             }
+            mine.last_productive = productive;
         }
     }
 }
@@ -369,15 +384,16 @@ pub fn ready_period(now: u64, log_period_s: u64) -> u64 {
 /// When ingest is next due with no backlog: the end of the next polling period.
 pub fn next_ingest_at(mirror: &Mirror) -> u64 {
     let period = period_s(mirror.log_period_s);
+    let cadence_at = mirror.jobs.ingest.success_period(period).map_or(0, |p| {
+        p.saturating_add(1)
+            .saturating_mul(period)
+            .saturating_add(ingest_grace_s(mirror.log_period_s))
+    });
     mirror
         .jobs
         .ingest
-        .success_period(period)
-        .map_or(0, |p| {
-            p.saturating_add(1)
-                .saturating_mul(period)
-                .saturating_add(ingest_grace_s(mirror.log_period_s))
-        })
+        .active_tail_next(period)
+        .map_or(cadence_at, |tail_next| tail_next.min(cadence_at))
         .max(mirror.jobs.ingest.retry_after)
 }
 
@@ -420,6 +436,11 @@ pub fn due(mirror: &Mirror, now: u64) -> Due {
     }
     let jobs = &mirror.jobs;
     let ready = ready_period(now, mirror.log_period_s);
+    let active_tail = !jobs.ingest.more_pending
+        && jobs
+            .ingest
+            .active_tail_next(period_s(mirror.log_period_s))
+            .is_some_and(|tail_next| now >= tail_next);
     let ingest_at = if jobs.ingest.more_pending {
         jobs.ingest.retry_after
     } else {
@@ -427,6 +448,7 @@ pub fn due(mirror: &Mirror, now: u64) -> Due {
     };
     let ingest = (now >= ingest_at
         && (jobs.ingest.more_pending
+            || active_tail
             || jobs.ingest.success_period(mirror.log_period_s) < Some(ready)))
     .then_some(ready);
     Due {

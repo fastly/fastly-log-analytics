@@ -886,7 +886,9 @@ interface FoldedOpsReadSpec<TFold extends { rowCount: number; minTs: number; max
     loader: (signal: AbortSignal) => Promise<TFold>,
     signal?: AbortSignal,
   ) => Promise<{ fold: TFold; coalesced: boolean }>;
+  foldCacheKey?: (file: ManifestFile) => string;
   readPersistedFold?: (key: string, signal?: AbortSignal) => Promise<TFold | null>;
+  readPersistedForFile?: (file: ManifestFile, signal?: AbortSignal) => Promise<TFold | null>;
   writePersistedFold?: (key: string, fold: TFold, signal?: AbortSignal) => Promise<void>;
 }
 
@@ -962,14 +964,18 @@ async function readCompactedOpsFold<
     const interior =
       parsed !== null && parsed.spanFrom >= fromMs && parsed.spanTo <= toMs;
     if (source.cacheScope && interior) {
+      const memKey = spec.foldCacheKey ? spec.foldCacheKey(file) : file.key;
       const { fold, coalesced } = await spec.loadFileFold(
         source.cacheScope,
-        file.key,
+        memKey,
         async (sharedSignal) => {
-          if (spec.readPersistedFold) {
-            const persisted = await spec
-              .readPersistedFold(file.key, sharedSignal)
-              .catch(() => null);
+          const readPersisted = spec.readPersistedForFile
+            ? () => spec.readPersistedForFile!(file, sharedSignal)
+            : spec.readPersistedFold
+              ? () => spec.readPersistedFold!(file.key, sharedSignal)
+              : null;
+          if (readPersisted) {
+            const persisted = await readPersisted().catch(() => null);
             sharedSignal.throwIfAborted();
             if (persisted) {
               stats.cached++;
@@ -1127,6 +1133,10 @@ export async function readIngestLifecycle(
   const rawColumns = [...INGEST_RAW_LIFECYCLE_COLUMNS];
   const outputsFromMs = options.outputsFromMs;
   const hasOutputsCutoff = typeof outputsFromMs === "number" && Number.isFinite(outputsFromMs);
+  const isHistoricalFile = (file: ManifestFile): boolean =>
+    hasOutputsCutoff
+    && manifestFileEndMs(file, parseKey(file.key)) < outputsFromMs
+    && file.size > 128 * 1024;
   const outputStrippedFolds = new WeakSet<IngestLifecycleFold>();
   const { fold, live, stats } = await readCompactedOpsFold(source, options, {
     kind: "ingest_files",
@@ -1134,15 +1144,18 @@ export async function readIngestLifecycle(
     createFold: createIngestLifecycleFold,
     mergeFold: mergeIngestLifecycleFold,
     foldLive: foldIngestRows,
-    loadFileFold: hasOutputsCutoff
-      ? (scope, key, loader, signal) => loadIngestFileFold(scope, `${key}\0hist:${outputsFromMs}`, loader, signal)
-      : loadIngestFileFold,
-    readPersistedFold: source.readIngestFold,
-    writePersistedFold: source.writeIngestFold
-      ? async (key, fold, sig) => {
-          if (outputStrippedFolds.has(fold)) return;
-          return source.writeIngestFold!(key, fold, sig);
+    foldCacheKey: (file) => (isHistoricalFile(file) ? `${file.key}\0raw` : file.key),
+    loadFileFold: loadIngestFileFold,
+    readPersistedForFile: source.readIngestFold
+      ? async (file, sig) => {
+          const full = await source.readIngestFold!(file.key, sig);
+          if (full || !isHistoricalFile(file)) return full;
+          return source.readIngestFold!(`${file.key}\0raw-only`, sig);
         }
+      : undefined,
+    writePersistedFold: source.writeIngestFold
+      ? async (key, fold, sig) =>
+          source.writeIngestFold!(outputStrippedFolds.has(fold) ? `${key}\0raw-only` : key, fold, sig)
       : undefined,
     // INGEST_LIFECYCLE_COLUMNS includes raw_key and output_keys_json, which dominate
     // ingest_files Parquet files (>50% of bytes), so default to fetching whole files in one
@@ -1150,8 +1163,7 @@ export async function readIngestLifecycle(
     // For historical files strictly older than `outputsFromMs`, project only the 7 raw-lifecycle
     // columns and fall back to reading `output_keys_json` only if any row has `status === "parquet_deleted"`.
     fetchAndFold: async (file, cachedKeys, stats, progress, loadSignal, filterFrom, filterTo) => {
-      const fileEndMs = manifestFileEndMs(file, parseKey(file.key));
-      const historicalOnly = hasOutputsCutoff && fileEndMs < outputsFromMs && file.size > 128 * 1024;
+      const historicalOnly = isHistoricalFile(file);
       if (historicalOnly) {
         const fetched = await fetchParquetWithOptionalRange({
           source,
@@ -1184,13 +1196,28 @@ export async function readIngestLifecycle(
           }
         }
         if (hasParquetDeleted) {
-          const { bytes, cached, cdn } = await source.fetchFile(file.key, loadSignal);
-          if (cached) stats.cached++;
-          if (isCdnHit(cdn)) stats.cdnHits++;
-          if (cached) progress.cachedBytes += bytes.byteLength;
-          else progress.downloadedBytes += bytes.byteLength;
-          const fullDecoded = await readColumns(bytes, columns);
-          foldIngestColumns(part, fullDecoded, filterFrom, filterTo);
+          const outFetched = await fetchParquetWithOptionalRange({
+            source,
+            file,
+            requestedColumns: ["output_keys_json"],
+            cachedKeys,
+            rangeProject: true,
+            minBytes: 128 * 1024,
+            stats,
+            progress,
+            onProgress: options.onProgress,
+            loadSignal,
+          });
+          if (outFetched.kind === "empty") return part;
+          if (outFetched.wholeFile) {
+            const fullDecoded = await readColumns(outFetched.bytes, columns);
+            foldIngestColumns(part, fullDecoded, filterFrom, filterTo);
+            return part;
+          }
+          const outDecoded = await readColumns(outFetched.bytes, ["output_keys_json"]);
+          const outCol = outDecoded.columns.get("output_keys_json");
+          if (outCol) decoded.columns.set("output_keys_json", outCol);
+          foldIngestColumns(part, decoded, filterFrom, filterTo);
           return part;
         }
         foldIngestColumns(part, decoded, filterFrom, filterTo);

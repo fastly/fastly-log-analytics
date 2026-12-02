@@ -115,6 +115,17 @@ export const client = createClient<paths>({
       if (response.ok && isCloudConfigMutation(req.method.toUpperCase(), url.pathname)) {
         const { invalidateCloudConfigMetadata } = await import("@/lib/cloud-engine/metadata-cache");
         invalidateCloudConfigMetadata();
+      } else if (
+        response.ok
+        && req.method.toUpperCase() === "GET"
+        && url.pathname === "/api/log-extents"
+        && !url.search
+      ) {
+        const text = await response.clone().text().catch(() => null);
+        if (text) {
+          const { seedCloudMetadata } = await import("@/lib/cloud-engine/metadata-cache");
+          seedCloudMetadata("/api/log-extents", text);
+        }
       }
       return response;
     }

@@ -536,8 +536,9 @@ _CRAWLER_IN_WINDOW = (
     f"PREWHERE {_CRAWLER_WIN_SCOPE} AND event_timestamp >= {{window_start:DateTime64(3)}} "
     "AND event_timestamp < {window_end:DateTime64(3)} "
     f"AND intDiv(toUnixTimestamp(event_timestamp), 300) % {_CRAWLER_WINDOW_SAMPLE_STRIDE} = 0 "
-    f"WHERE custom_fields['ua'] != '' AND multiSearchAnyCaseInsensitive(custom_fields['ua'], {_CRAWLER_UA_NEEDLES}) GROUP BY ua"
-    ")) WHERE raw_tok != '' AND bot_stem != '' GROUP BY bot_stem HAVING sum(cnt) >= 50)) > 0"
+    f"AND custom_fields['ua'] != '' AND multiSearchAnyCaseInsensitive(custom_fields['ua'], {_CRAWLER_UA_NEEDLES}) "
+    "GROUP BY ua"
+    ")) WHERE raw_tok != '' AND bot_stem != '' GROUP BY bot_stem HAVING sum(cnt) >= 50 LIMIT 1)) > 0"
 )
 _STALE_CHROME_WIN_FILTER = (
     "custom_fields['ua'] != '' AND positionCaseInsensitive(custom_fields['ua'], 'chrome') > 0 "
@@ -903,14 +904,14 @@ DETECTIONS: dict[str, Detection] = {
     ),
     "shield_path_degradation": Detection(
         ("rid", "prid", "pop", "ottfb", "edge"),
-        """ , edge_logs AS (SELECT rid, pop, ottfb, _sample_weight, is_w, is_b FROM base WHERE edge IN ('1', 'true', 'True', 'TRUE') AND rid != ''),
-    shield_logs AS (SELECT prid, pop, ottfb FROM base WHERE edge IN ('0', 'false', 'False', 'FALSE') AND prid != ''),
+        """ , shield_logs AS (SELECT custom_fields['prid'] AS prid, custom_fields['pop'] AS pop, toFloat64OrNull(custom_fields['ottfb']) AS ottfb FROM request_facts PREWHERE __SHIELD_PREWHERE__ AND custom_fields['edge'] IN ('0', 'false', 'False', 'FALSE') AND custom_fields['prid'] != '' AND custom_fields['ottfb'] != '' WHERE toFloat64OrNull(custom_fields['ottfb']) IS NOT NULL),
     joined AS (SELECT e.pop AS edge_pop, if(ifNull(s.prid, '') = '', 'Direct to Origin', s.pop) AS shield_pop,
                (e.ottfb - ifNull(s.ottfb, 0)) / 1000.0 AS transit_ms, e._sample_weight AS _sample_weight, e.is_w AS is_w, e.is_b AS is_b
-        FROM edge_logs e LEFT JOIN shield_logs s ON s.prid = e.rid)
-    SELECT edge_pop, shield_pop, quantileTDigestIf(0.50)(transit_ms, is_w) AS w_p50, quantileTDigestIf(0.50)(transit_ms, is_b) AS b_p50, countIf(is_w)__W_SCALE__ AS w_cnt
+        FROM base e LEFT JOIN shield_logs s ON s.prid = e.rid WHERE e.edge IN ('1', 'true', 'True', 'TRUE') AND e.rid != '')
+    SELECT edge_pop, shield_pop, quantileIf(0.50)(transit_ms, is_w) AS w_p50, quantileIf(0.50)(transit_ms, is_b) AS b_p50, countIf(is_w)__W_SCALE__ AS w_cnt
     FROM joined GROUP BY edge_pop, shield_pop HAVING w_cnt >= 5 AND w_p50 > b_p50 * 1.5 ORDER BY (w_p50 / nullIf(b_p50, 0)) DESC LIMIT 20 """,
         row_filter=f"custom_fields['ottfb'] != '' AND ottfb IS NOT NULL AND (rid != '' OR prid != '') AND {_SHIELD_IN_WINDOW}",
+        prewhere="custom_fields['ottfb'] != '' AND custom_fields['edge'] IN ('1', 'true', 'True', 'TRUE') AND custom_fields['rid'] != ''",
         baseline_sampled=True,
         window_sampled=True,
     ),
@@ -932,6 +933,7 @@ DETECTIONS: dict[str, Detection] = {
             "AND chrome_version != '' AND toInt32OrZero(chrome_version) < 131 "
             f"AND {_STALE_CHROME_IN_WINDOW}"
         ),
+        prewhere=_STALE_CHROME_WIN_FILTER,
         baseline_sampled=True,
         window_sampled=True,
     ),
@@ -963,7 +965,7 @@ DETECTIONS: dict[str, Detection] = {
         FROM base),
     site_totals AS (SELECT greatest((SELECT sum(toInt64OrZero(custom_fields['resp_bytes'])) FROM request_facts PREWHERE {_CRAWLER_WIN_SCOPE} AND event_timestamp >= {{window_start:DateTime64(3)}} AND event_timestamp < {{window_end:DateTime64(3)}}__W_SAMPLE__)__W_SCALE__, 1) AS site_resp_total),
     tagged AS (SELECT ip, referer, resp_bytes, _sample_weight, is_w, is_b, is_bot_ua,
-            if(is_bot_ua, extract(lower(ua), {_CRAWLER_TOKEN}), '') AS raw_tok,
+            toLowCardinality(if(is_bot_ua, extract(lower(ua), {_CRAWLER_TOKEN}), '')) AS raw_tok,
             if(is_bot_ua, extract(lower(ua), 'https?://(?:www\\.)?([^/.:;[:space:])]+)'), '') AS ua_dom,
             if(NOT is_bot_ua AND ip != '' AND is_ref_ua,
                 lower(extract(ua, '(?i)([a-z0-9]+)-(?:user|externalfetcher)')), '') AS ua_ref_tok
@@ -1043,6 +1045,7 @@ def _base_sql(
     window_start: datetime | None = None,
     window_end: datetime | None = None,
     weight_counts: bool = False,
+    constant_sample_weight: bool = False,
 ) -> str:
     projection = ", ".join(f"{COLUMNS[column]} AS {column}" for column in detection.columns)
     lower = "{window_start:DateTime64(3)}" if detection.window_only else "{baseline_start:DateTime64(3)}"
@@ -1107,10 +1110,21 @@ def _base_sql(
         )
     elif detection.prewhere:
         row_filter = f" AND ({detection.row_filter})" if detection.row_filter else ""
-        from_clause = (
-            f"FROM request_facts PREWHERE {detection.prewhere} WHERE {scope} AND event_timestamp >= {lower} "
-            f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample}{row_filter}"
-        )
+        if window_start is not None and insight_id in (
+            "crawler_disparity",
+            "stale_browser_version",
+            "shield_path_degradation",
+        ):
+            where_filter = f" WHERE ({detection.row_filter})" if detection.row_filter else ""
+            from_clause = (
+                f"FROM request_facts PREWHERE {scope} AND event_timestamp >= {lower} "
+                f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample} AND ({detection.prewhere}){where_filter}"
+            )
+        else:
+            from_clause = (
+                f"FROM request_facts PREWHERE {detection.prewhere} WHERE {scope} AND event_timestamp >= {lower} "
+                f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample}{row_filter}"
+            )
     else:
         where_clause = f" WHERE ({detection.row_filter})" if detection.row_filter else ""
         from_clause = (
@@ -1118,13 +1132,21 @@ def _base_sql(
             f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample}{where_clause}"
         )
     body_sql = weight_clickhouse_counts(detection.sql) if weight_counts else detection.sql
+    if "__SHIELD_PREWHERE__" in body_sql:
+        shield_prewhere = (
+            f"{scope} AND event_timestamp >= {lower} AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample}"
+        )
+        body_sql = body_sql.replace("__SHIELD_PREWHERE__", shield_prewhere)
+    sample_weight_sql = "1.0" if constant_sample_weight else clickhouse_sample_weight_sql()
     sql = (
         f"/* insight:{insight_id} */ WITH {lead_cte}base AS (SELECT {projection}, "
-        f"{clickhouse_sample_weight_sql()} AS _sample_weight, "
+        f"{sample_weight_sql} AS _sample_weight, "
         "event_timestamp < {window_start:DateTime64(3)} AS is_b, "
         "event_timestamp >= {window_start:DateTime64(3)} AS is_w "
         f"{from_clause}) {body_sql}"
     )
+    if constant_sample_weight:
+        sql = sql.replace(f"sum({_INLINE_SAMPLE_WEIGHT})", "count()")
     sql = sql.replace("__B_SCALE__", b_scale).replace("__W_SCALE__", w_scale).replace("__W_SAMPLE__", w_only_sample)
     crawler_mod = f" AND intDiv(toUnixTimestamp(event_timestamp), 300) % {_CRAWLER_WINDOW_SAMPLE_STRIDE} = 0"
     if window_start is not None and window_end is not None and crawler_mod in sql:

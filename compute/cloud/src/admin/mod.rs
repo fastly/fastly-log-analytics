@@ -3354,6 +3354,7 @@ fn job_state(
         last_status: outcome.into(),
         last_duration_ms: duration_ms,
         idle_streak: previous.idle_streak,
+        last_productive: previous.last_productive,
     }
 }
 
@@ -3807,6 +3808,7 @@ fn dispatch(
                 jobs.ingest.idle_streak = cron_state.jobs.ingest.idle_streak.saturating_add(1);
             } else if matches!(stage.outcome, "done" | "partial") || stage.more_pending {
                 jobs.ingest.idle_streak = 0;
+                jobs.ingest.last_productive = Some(now);
             }
             // A scheduled ingest is logged even when it found nothing: its row carries the
             // idle ticks and keeps the once-per-period cadence visible.
