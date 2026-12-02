@@ -1423,8 +1423,13 @@ export function networkBundle<H extends object | null, Q, P, T>(
     : pop_health && typeof pop_health === "object" && "data" in pop_health && Array.isArray((pop_health as { data?: unknown }).data)
       ? (pop_health as { data: unknown[] }).data
       : null;
+  const popObservation =
+    pop_health && typeof pop_health === "object" && !Array.isArray(pop_health)
+      ? pop_health
+      : null;
   return {
     available: true,
+    ...(popObservation ? { _component_observations: { pop_health: popObservation } } : {}),
     health: network_health,
     quality: network_quality,
     transport,

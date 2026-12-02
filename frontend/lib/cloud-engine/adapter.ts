@@ -3310,7 +3310,7 @@ async function dispatchCloudRequest(
       searchParams.get("service_id") ?? request.headers.get("x-service-id") ?? undefined;
     const wantBundleBots =
       pathname === "/api/dashboard/bundle" &&
-      (!Array.isArray(body.sections) || body.sections.includes("bots"));
+      (!Array.isArray(body.sections) || body.sections.length === 0 || body.sections.includes("bots"));
     const finishBundleBots = wantBundleBots
       ? securityNgwafBotsDecorator(
           new Date(fromMs).toISOString(),

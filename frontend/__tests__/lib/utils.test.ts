@@ -508,7 +508,7 @@ const ALLOWED_GAPS = new Set<string>([
   'GET /api/services/:service_id/scoring/evaluation/per-reason', 'GET /api/security/proxies/export',
   'GET /api/services/:service_id/rum/analytics', 'GET /api/services/:service_id/rum/live-events', 'GET /api/services/:service_id/rum/request-log',
   'POST /api/services/:service_id/rum/settings', 'POST /api/services/:service_id/rum/enable',
-  'POST /api/services/:service_id/rum/disable', 'GET /api/services/:service_id/rum/beacon-health', 'GET /api/services/:service_id/rum/health', 'GET /api/services/:service_id/rum/vitals',
+  'POST /api/services/:service_id/rum/disable', 'GET /api/services/:service_id/rum/health', 'GET /api/services/:service_id/rum/vitals',
   'GET /api/services/:service_id/rum/errors', 'POST /api/services/:service_id/rum/upgrade',
   'GET /api/services/:service_id/realtime-stream', 'POST /api/services/:service_id/control-room/correlate',
   'GET /api/services/:service_id/control-room/error-stream', 'POST /api/share/logout', 'GET /api/share/heartbeat', 'POST /api/share/claim/:token',

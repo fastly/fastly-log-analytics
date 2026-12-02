@@ -658,7 +658,7 @@ describe("Feature F23 — RUM & Web Vitals cloud-engine", () => {
     }
   });
 
-  it("enforces RUM parity: live-events maskIps/ttfb/pageview/limit, beacon-health contract, removed stubs, errors[].file fallback, and worst_pages sort", async () => {
+  it("enforces RUM parity: live-events maskIps/ttfb/pageview/limit, removed stubs, errors[].file fallback, and worst_pages sort", async () => {
     expect("queryRumStatus" in rumModule).toBe(false);
     expect("queryRumVersions" in rumModule).toBe(false);
 
