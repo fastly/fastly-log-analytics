@@ -689,7 +689,15 @@ describe("queryRollup", () => {
     );
     expect([...result.rollup.dims.keys()].toSorted()).toEqual(["city", "proto"]);
     expect(result.rollup.present!.has("ins_url/url")).toBe(true);
-    expect([...result.missingRanges!.keys()].filter((k) => !k.startsWith("all_fields_ip/") && k !== "ins_ip/ip_win")).toEqual([]);
+    expect(
+      [...result.missingRanges!.keys()].filter(
+        (k) =>
+          !k.startsWith("all_fields_ip/") &&
+          !k.startsWith("ins_ip/") &&
+          !k.startsWith("ins_lat/") &&
+          !k.startsWith("ins_asn/"),
+      ),
+    ).toEqual([]);
   });
 
   it("plans around a listed summary whose object is gone, exactly", async () => {

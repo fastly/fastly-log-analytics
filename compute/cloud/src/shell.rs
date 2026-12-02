@@ -1141,8 +1141,7 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                     | "/api/file"
                     | "/api/ingest/events"
                     | "/api/security/ngwaf-bots"
-            ) && (request.method == "GET"
-                || request.method == "HEAD" && path == "/api/file")
+            ) && (request.method == "GET" || request.method == "HEAD" && path == "/api/file")
             {
                 let user = user.as_ref().ok_or(AuthError::Unauthorized)?;
                 if path == "/api/file" && user.role == Role::AnalystNoPii {

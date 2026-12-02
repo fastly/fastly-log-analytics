@@ -374,7 +374,7 @@ describe("Feature F22 — Fastly Value cloud-engine", () => {
       await engine.ingestFile("no-sid", "no-sid.parquet", bytes);
       const res = await queryValueSummary({
         engine,
-        service_id: "cVnu9mYB3Cvmob3lsqjQU3",
+        service_id: "svc-no-sid",
         start_time: "2023-11-14T22:00:00Z",
         end_time: "2023-11-14T23:00:00Z",
         sections: ["security"],
