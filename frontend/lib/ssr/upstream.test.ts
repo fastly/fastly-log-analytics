@@ -24,7 +24,6 @@ import {
   fetchBootstrapServerSide,
   fetchCronRunsServerSide,
   fetchCronScheduleServerSide,
-  fetchMetricHistoryBatchServerSide,
   fetchPerformanceServerSide,
   fetchStreamingServerSide,
   fetchUsageLogServerSide,
@@ -81,9 +80,6 @@ describe('R18-FE-01: SSR upstream timeout budgets and bootstrap admin TTL', () =
     expect(mockSsrUpstreamGet).toHaveBeenLastCalledWith(expect.objectContaining({ timeoutMs: 280 }))
 
     await fetchStreamingServerSide('svc-1')
-    expect(mockSsrUpstreamGet).toHaveBeenLastCalledWith(expect.objectContaining({ timeoutMs: 280 }))
-
-    await fetchMetricHistoryBatchServerSide()
     expect(mockSsrUpstreamGet).toHaveBeenLastCalledWith(expect.objectContaining({ timeoutMs: 280 }))
 
     await fetchCronRunsServerSide('svc-1')

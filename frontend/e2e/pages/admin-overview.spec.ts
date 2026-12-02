@@ -1,6 +1,6 @@
 /**
  * E2E Page Contract Suite: Admin Surfaces (/admin, /admin/share, /admin/queries,
- * /admin/session-scoring, /admin/queue, /admin/trends, /admin/rum, /admin/usage-log,
+ * /admin/session-scoring, /admin/queue, /admin/rum, /admin/usage-log,
  * /admin/clickhouse, and /control-room).
  */
 import AxeBuilder from '@axe-core/playwright'
@@ -557,57 +557,6 @@ test.describe('Control Room', () => {
       for (const m of metrics) await expect(page.locator(`text=${m}`).first()).toBeVisible({ timeout: 10_000 })
     })
   }
-})
-
-test.describe('/admin/trends — Operational Trends & Health Sparklines Contract', () => {
-  test.setTimeout(90_000)
-
-  test('1. Route accessibility, ServerFooter, zero-CLS reservations, warm-load budget & backend contract', async ({ page }) => {
-    await assertAdminMount(page, '/admin/trends', {
-      rootTestId: 'admin-trends-root', heading: /Operational Trends/i, visibleTestIds: ['admin-trends-toolbar'],
-      intrinsicIds: ['admin-trends-toolbar', 'admin-trends-grid-reservation'],
-      warmLocators: [page.locator('[data-testid="admin-trends-root"]:visible'), page.locator('[data-testid="admin-trends-card-cpu_load_1m"]:visible')],
-      warmMaxFcpMs: 1200,
-    })
-    expect((await page.locator('[data-testid="admin-trends-toolbar"]:visible').boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(32)
-    expect((await page.locator('[data-testid="admin-trends-grid-reservation"]:visible').boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(400)
-    const res = await page.request.get('/api/admin/metric-history/batch?since=1h')
-    expect(res.status()).toBe(200)
-    const body = (await res.json()) as Record<string, unknown>
-    expect(typeof body['series'] === 'object' && body['series'] !== null).toBe(true)
-    expect((await page.request.get('/api/admin/metric-history/batch?since=invalid')).status()).toBe(400)
-  })
-
-  test('4. Time-window selector interaction (1h -> 6h -> 24h -> 7d) and 6 sparkline cards', async ({ page }) => {
-    const windowStatuses = new Map<string, number>()
-    page.on('response', (res) => {
-      if (res.url().includes('/api/admin/metric-history/batch') && res.request().method() === 'GET') {
-        const match = res.url().match(/[?&]since=([^&]+)/)
-        if (match) windowStatuses.set(match[1], res.status())
-      }
-    })
-    await page.goto('/admin/trends')
-    await expect(page.locator('[data-testid="admin-trends-root"]:visible')).toBeVisible({ timeout: 30_000 })
-    for (const metric of ['cpu_load_1m', 'mem_used_pct', 'disk_used_pct', 'disk_used_pct_root', 'active_query_count', 'ingest_lag_s']) {
-      await expect(page.locator(`[data-testid="admin-trends-card-${metric}"]:visible`)).toBeVisible({ timeout: 15_000 })
-    }
-    await expect(page.locator('[data-testid="admin-trends-window-1h"]:visible')).toHaveAttribute('aria-pressed', 'true')
-    for (const win of ['6h', '24h', '7d'] as const) {
-      const btn = page.locator(`[data-testid="admin-trends-window-${win}"]:visible`)
-      await expect(btn).toBeVisible()
-      await expect.poll(async () => {
-        if ((await btn.getAttribute('aria-pressed')) !== 'true') await btn.click()
-        return windowStatuses.get(win) ?? 0
-      }, { timeout: 30_000, intervals: [250, 500, 1000] }).toBe(200)
-      await expect(btn).toHaveAttribute('aria-pressed', 'true')
-    }
-    await assertManualRefreshAttribution(page, {
-      url: '/admin/trends', readyLocator: page.locator('[data-testid="admin-trends-card-cpu_load_1m"]:visible'),
-      ssrQueryKey: 'metric-history-batch',
-      refreshLocator: page.locator('[data-testid="admin-trends-refresh-btn"]:visible'),
-      requestFilter: (url) => url.includes('/api/admin/metric-history/batch'),
-    })
-  })
 })
 
 test.describe('/admin/rum — Admin RUM Ingestion & Configuration Contract', () => {

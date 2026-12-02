@@ -7,7 +7,6 @@ import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { CardHelpButton } from '@/components/ui/confirm-dialog'
 import { useServiceStore } from '@/stores/filterStore'
-import { IS_CLOUD_MODE } from '@/lib/cloud-engine/mode'
 import { buildServiceHref, CHART_COLORS } from '@/lib/utils'
 import {
   type MetricsData,
@@ -230,7 +229,7 @@ export function AdminHealthTab({
         />
       </div>
       <div className="flex justify-end">
-        <Link href={buildServiceHref(IS_CLOUD_MODE ? '/admin' : '/admin/trends', activeServiceId)} prefetch={false}>
+        <Link href={buildServiceHref('/admin', activeServiceId)} prefetch={false}>
           <Button variant="outline" size="sm">
             View admin dashboard
             <ArrowRight className="ml-1.5 h-3.5 w-3.5" />

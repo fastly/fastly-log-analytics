@@ -470,18 +470,6 @@ export async function resolveReportPageParams(
 
 // ── Admin Gateway SSR Fetchers ────────────────────────────────────────────────
 
-export async function fetchMetricHistoryBatchServerSide(): Promise<unknown | null> {
-  if (process.env.STATIC_EXPORT === '1') return null
-  return parseSsrJson(
-    await ssrUpstreamGet({
-      path: '/api/admin/metric-history/batch?since=1h',
-      logPrefix: 'ssr/admin-trends',
-      timeoutMs: 280,
-    }),
-    'ssr/admin-trends',
-  )
-}
-
 type AlertListResponse = components['schemas']['AlertListResponse']
 
 export async function fetchAlertsServerSide(

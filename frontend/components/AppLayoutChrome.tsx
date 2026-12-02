@@ -212,7 +212,6 @@ export const CLOUD_PRUNED_ADMIN_HREFS = new Set<string>([
   '/admin/clickhouse',
   '/admin/queue',
   '/admin/queries',
-  '/admin/trends',
 ])
 
 export function UrlServiceSync() {

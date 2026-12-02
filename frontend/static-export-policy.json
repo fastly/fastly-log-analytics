@@ -10,7 +10,6 @@
     "app/admin/clickhouse",
     "app/admin/queue",
     "app/admin/queries",
-    "app/admin/trends",
     "app/alerts",
     "app/share",
     "components/high-scale",

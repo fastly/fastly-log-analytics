@@ -434,8 +434,8 @@ test.describe('Streaming (CMCD) Page Contract (/streaming)', () => {
   })
 })
 
-const CLEAN_ROUTES = ['/origin', '/performance', '/security', '/query', '/casebooks', '/insights', '/sessions', '/network', '/control-room', '/fastly-value', '/streaming', '/admin', '/admin/queries', '/admin/session-scoring', '/admin/share', '/admin/trends', '/admin/usage-log', '/alerts', '/logs', '/usage']
-const HYDRATION_ROUTES = ['/admin', '/admin/share', '/admin/session-scoring', '/admin/trends', '/admin/usage-log', '/admin/queries', '/dashboard', '/sessions', '/security', '/network', '/origin', '/performance', '/rum', '/usage', '/alerts', '/logs', '/query', '/casebooks', '/insights', '/control-room']
+const CLEAN_ROUTES = ['/origin', '/performance', '/security', '/query', '/casebooks', '/insights', '/sessions', '/network', '/control-room', '/fastly-value', '/streaming', '/admin', '/admin/queries', '/admin/session-scoring', '/admin/share', '/admin/usage-log', '/alerts', '/logs', '/usage']
+const HYDRATION_ROUTES = ['/admin', '/admin/share', '/admin/session-scoring', '/admin/usage-log', '/admin/queries', '/dashboard', '/sessions', '/security', '/network', '/origin', '/performance', '/rum', '/usage', '/alerts', '/logs', '/query', '/casebooks', '/insights', '/control-room']
 const SERVICE_ID = 'svc-playwright-e2e'
 const HYDRATION_PATTERNS = [/hydrat/i, /did not match/i, /cannot be a descendant/i, /text content does not match/i, /minified react error #(418|423|425)/i]
 const isHydrationError = (text: string) => HYDRATION_PATTERNS.some((re) => re.test(text))

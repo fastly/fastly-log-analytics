@@ -222,7 +222,6 @@ export type RouteSkeletonVariant =
   | 'admin-rum'
   | 'admin-session-scoring'
   | 'admin-share'
-  | 'admin-trends'
   | 'admin-usage-log'
   | 'high-scale-request-facts'
   | 'logs'
@@ -375,27 +374,6 @@ export function RouteSkeleton({ variant }: { variant: RouteSkeletonVariant }) {
             <div className="min-h-[360px]" data-testid="admin-share-panel-reservation">
               <Skeleton className="h-[360px] w-full rounded-xl" />
             </div>
-          </div>
-        </div>
-      )
-    case 'admin-trends':
-      return (
-        <div data-testid="admin-trends-loading" className="container mx-auto p-4 space-y-4">
-          <SkeletonHeader
-            title="Operational Trends"
-            description="Sampled every 60 s. Retained 30 days. Backed by PostgreSQL metric_snapshots."
-          />
-          <div
-            data-testid="admin-trends-toolbar"
-            className="flex flex-wrap items-center gap-2 min-h-[36px] [contain-intrinsic-size:auto_36px] [content-visibility:visible]"
-          >
-            <Skeleton className="h-8 w-48" />
-          </div>
-          <div
-            data-testid="admin-trends-grid-reservation"
-            className="grid grid-cols-1 lg:grid-cols-2 gap-4 min-h-[680px] [contain-intrinsic-size:auto_680px] [content-visibility:visible]"
-          >
-            <SkeletonGrid count={4} height="160px" />
           </div>
         </div>
       )

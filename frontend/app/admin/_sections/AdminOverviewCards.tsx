@@ -2,7 +2,7 @@
 import React from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import Link from 'next/link'
-import { Activity, AlertTriangle, Database, Eye, Layers, ShieldCheck, TrendingUp, UserPlus } from 'lucide-react'
+import { Activity, AlertTriangle, Database, Eye, Layers, ShieldCheck, UserPlus } from 'lucide-react'
 import type { components } from '@/types/api.generated'
 import { adminJson, client, unwrapClient, queryKeys } from '@/lib/api'
 import { buildServiceHref, formatCount } from '@/lib/utils'
@@ -20,7 +20,6 @@ const ADMIN_PREFETCH_LINKS = [
   { href: '/admin/share', testId: 'open-share-dialog', label: 'Share Dashboard', icon: UserPlus, key: 'share' },
   { href: '/admin/session-scoring', label: 'Session Scoring', icon: ShieldCheck, key: 'scoring' },
   { href: '/admin/queries', label: 'Live Queries', icon: Activity, key: 'queries' },
-  { href: '/admin/trends', label: 'Trends', icon: TrendingUp, key: 'trends' },
   { href: '/admin/queue', label: 'Queue', icon: Layers, key: 'queue' },
   { href: '/admin/rum', label: 'RUM', icon: Eye, key: 'rum' },
   { href: '/admin/clickhouse', label: 'ClickHouse', icon: Database, key: 'clickhouse' },
@@ -44,7 +43,6 @@ export function AdminPrefetchLinks() {
         queryClient.prefetchQuery(scoringConfigCompositeOptions(activeServiceId))
       })
     }
-    else if (key === 'trends') queryClient.prefetchQuery({ queryKey: queryKeys.admin.metricHistoryBatch('1h'), queryFn: async ({ signal }) => unwrapClient(client.GET('/api/admin/metric-history/batch', { params: { query: { since: '1h' } }, signal })) })
     else if (key === 'queue') queryClient.prefetchQuery({ queryKey: queryKeys.admin.ingestStatus(), queryFn: async ({ signal }) => unwrapClient(client.GET('/api/admin/ingest/status', { signal })) })
     else if (key === 'clickhouse' && activeServiceId) queryClient.prefetchQuery({
       queryKey: queryKeys.admin.clickhouseStatus(activeServiceId),

@@ -52,7 +52,6 @@ const ALL_PAGES = [
   { name: 'RUM Ingestion', path: '/admin/rum', adminOnly: true },
   { name: 'Session Scoring Config', path: '/admin/session-scoring', adminOnly: true },
   { name: 'Live Share Admin', path: '/admin/share', adminOnly: true },
-  { name: 'System Trends', path: '/admin/trends', adminOnly: true },
   { name: 'FOS Usage Ledger', path: '/admin/usage-log', adminOnly: true }
 ]
 

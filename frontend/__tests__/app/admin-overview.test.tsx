@@ -248,7 +248,6 @@ import ClickHouseLoading from '@/app/admin/clickhouse/loading'
 import ClickHouseAdminPage from '@/app/admin/clickhouse/page'
 import { ClickHouseAdminClient, ClickHouseStatusNotice } from '@/app/admin/clickhouse/page'
 import { OperationsOverview } from '@/app/admin/_sections/AdminOverviewCards'
-import { AdminTrendsClient } from '@/app/admin/_sections/AdminTrendsSection'
 import { ServicesTable } from '@/app/admin/_sections/AdminServicesTable'
 import {
   DeferredGlobalSettings,
@@ -260,8 +259,6 @@ import { QuarantineSection } from '@/app/control-room/_sections/ControlRoomClien
 import { QuarantineSection as ExtractedQuarantineSection } from '@/app/control-room/_sections/QuarantineSection'
 import ControlRoomPage from '@/app/control-room/page'
 import ControlRoomLoading from '@/app/control-room/loading'
-import TrendsLoading from '@/app/admin/trends/loading'
-import AdminTrendsPage from '@/app/admin/trends/page'
 import { getApiBase, queryKeys } from '@/lib/api'
 import { server } from '@/__tests__/helpers/msw/handlers'
 import { InvitationsPanel } from '@/app/admin/share/InvitationsPanel'
@@ -614,68 +611,6 @@ describe('QuarantineSection', () => {
     expect(await screen.findByText('Quarantine unavailable')).toBeInTheDocument()
     expect(screen.getByText('metadata unavailable')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument()
-  })
-})
-
-const SAMPLE_SERIES = {
-  cpu_load_1m: [{ ts: '2026-04-19T12:00:00Z', value: 0.45 }, { ts: '2026-04-19T12:01:00Z', value: 0.82 }],
-  mem_used_pct: [{ ts: '2026-04-19T12:00:00Z', value: 52.0 }, { ts: '2026-04-19T12:01:00Z', value: 54.3 }],
-  disk_used_pct: [{ ts: '2026-04-19T12:01:00Z', value: 31.2 }],
-  disk_used_pct_root: [{ ts: '2026-04-19T12:01:00Z', value: 44.8 }],
-  active_query_count: [{ ts: '2026-04-19T12:01:00Z', value: 2.0 }],
-  'ingest_lag_s|svc-a': [{ ts: '2026-04-19T12:01:00Z', value: 18.0 }],
-  'ingest_lag_s|svc-b': [{ ts: '2026-04-19T12:01:00Z', value: 7.0 }],
-}
-
-describe('/admin/trends Page & Client', () => {
-  beforeEach(() => { clientGetSpy.mockReset() })
-  afterEach(() => { if (realApiRef.clientGet) clientGetSpy.mockImplementation(realApiRef.clientGet) })
-
-  it('renders loading.tsx and pending skeleton reservations with zero-CLS geometry', () => {
-    const { unmount } = render(<TrendsLoading />)
-    expect(screen.getByTestId('admin-trends-loading')).toBeInTheDocument()
-    expect(screen.getByTestId('admin-trends-toolbar').className).toContain('[contain-intrinsic-size:auto_36px]')
-    expect(screen.getByTestId('admin-trends-grid-reservation').className).toContain('[contain-intrinsic-size:auto_680px]')
-    unmount()
-
-    clientGetSpy.mockImplementation(() => new Promise(() => {}))
-    renderWithQuery(<AdminTrendsClient />)
-    expect(screen.getByTestId('admin-trends-root')).toBeInTheDocument()
-    expect(screen.getByTestId('admin-trends-grid-reservation').className).toContain('[contain-intrinsic-size:auto_680px]')
-  })
-
-  it('renders all 6 vital series cards, switches lookback windows, and triggers manual Refresh', async () => {
-    clientGetSpy.mockResolvedValue({ data: { series: SAMPLE_SERIES }, response: new Response(null, { status: 200 }) })
-    renderWithQuery(<AdminTrendsClient />)
-    await waitFor(() => expect(screen.getByTestId('admin-trends-latest-cpu_load_1m')).toHaveTextContent('0.82'))
-    for (const [k, v] of [['mem_used_pct', '54.3%'], ['disk_used_pct', '31.2%'], ['disk_used_pct_root', '44.8%'], ['active_query_count', '2.00'], ['ingest_lag_s', '18s']] as const) {
-      expect(screen.getByTestId(`admin-trends-latest-${k}`)).toHaveTextContent(v)
-    }
-
-    for (const win of ['6h', '24h', '7d'] as const) {
-      const btn = screen.getByTestId(`admin-trends-window-${win}`)
-      fireEvent.click(btn)
-      await waitFor(() => expect(clientGetSpy).toHaveBeenCalledWith(
-        '/api/admin/metric-history/batch',
-        expect.objectContaining({ params: { query: { since: win } } }),
-      ))
-      expect(btn).toHaveAttribute('aria-pressed', 'true')
-    }
-
-    const callsBeforeRefresh = clientGetSpy.mock.calls.length
-    fireEvent.click(screen.getByTestId('admin-trends-refresh-btn'))
-    await waitFor(() => expect(clientGetSpy.mock.calls.length).toBeGreaterThan(callsBeforeRefresh))
-  })
-
-  it('streams AdminTrendsPage synchronously behind a Suspense boundary with TrendsLoading fallback', () => {
-    const element = AdminTrendsPage() as React.ReactElement<{ fallback: React.ReactElement; children: React.ReactElement }>
-    expect(element).not.toBeInstanceOf(Promise)
-    expect(element.type).toBe(React.Suspense)
-    expect(element.props.fallback.type).toBe(TrendsLoading)
-
-    const { unmount } = render(element.props.fallback)
-    expect(screen.getByTestId('admin-trends-loading')).toBeInTheDocument()
-    unmount()
   })
 })
 
