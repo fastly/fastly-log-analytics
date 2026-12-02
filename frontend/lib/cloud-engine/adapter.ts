@@ -952,14 +952,10 @@ function isLocalScan(path: string, method: string): boolean {
     /^\/api\/services\/[^/]+\/rum\/(?:analytics|live-events|beacon-health|waterfall)$/.test(path);
 }
 
-/** Baselines the Insights page offers, longest first. */
-const INSIGHT_BASELINE_LADDER_HOURS = [720, 168, 24, 1];
-
 /**
- * An Insights scan covers the window plus its baseline, so a week of busy
- * traffic can outgrow the browser budget. Rather than fail the page, give up
- * baseline one step at a time; the envelope's `baseline_hours` reports what
- * was applied. Speculative prefetches keep failing fast within their own budget.
+ * An Insights scan covers the window plus the baseline the page selected, read
+ * from summaries when they can answer it. A range over the browser budget is
+ * reported, never compared against a shorter baseline.
  */
 async function prepareInsightsScan(
   request: Request,
@@ -971,44 +967,7 @@ async function prepareInsightsScan(
   }
   const baseline = await cloudInsightsBaseline(request, entryMetaEpoch);
   assertAdapterEpoch(request, entryMetaEpoch);
-  if (baseline) return prepareCloudScan(request, baseline, entryMetaEpoch);
-  if (request.headers.get("x-flp-cloud-prefetch") === "1") {
-    return prepareCloudScan(request, undefined, entryMetaEpoch);
-  }
-  let current = request;
-  if (request.headers.get("x-flp-insights-followup") === "1") {
-    const body = await current.clone().json() as Record<string, unknown>;
-    assertAdapterEpoch(current, entryMetaEpoch);
-    const detectors = Array.isArray(body.detectors) ? body.detectors.map(String) : undefined;
-    const isWindowOnly = Boolean(
-      request.headers.get("x-flp-insights-window-only") === "1" ||
-      (detectors?.length && detectors.every((id) => CURRENT_WINDOW_INSIGHT_DETECTORS.has(id) && id !== "content_discovery")),
-    );
-    const baselineHours = Number(body.baseline_hours ?? 168);
-    if (!isWindowOnly && Number.isFinite(baselineHours) && baselineHours > 24) {
-      current = new Request(current.url, {
-        method: current.method,
-        headers: current.headers,
-        signal: current.signal,
-        body: JSON.stringify({ ...body, baseline_hours: 24 }),
-      });
-    }
-  }
-  for (;;) {
-    try {
-      return await prepareCloudScan(current, undefined, entryMetaEpoch);
-    } catch (error) {
-      if (!(error instanceof CloudBudgetError)) throw error;
-      assertAdapterEpoch(current, entryMetaEpoch);
-      const body = await current.clone().json() as Record<string, unknown>;
-      const shorter = INSIGHT_BASELINE_LADDER_HOURS.find((hours) => hours < Number(body.baseline_hours ?? 168));
-      if (shorter === undefined) throw error;
-      current = new Request(current.url, {
-        method: current.method, headers: current.headers, signal: current.signal,
-        body: JSON.stringify({ ...body, baseline_hours: shorter }),
-      });
-    }
-  }
+  return prepareCloudScan(request, baseline ?? undefined, entryMetaEpoch);
 }
 
 async function loadServiceRollupFlags(
@@ -1605,8 +1564,8 @@ const rawWindows = new WeakMap<Request, { data_from: string; data_through: strin
 /**
  * Raw scans whose answer over the newest part of a range is still meaningful,
  * so an over-budget range narrows (see `prepareCloudScan`) rather than 413s.
- * /query and /insights shorten their own ways; session detail, session events
- * and exports must cover exactly what they were asked for.
+ * /query shortens its own way; /insights, session detail, session events and
+ * exports must cover exactly what they were asked for.
  */
 const RAW_WINDOW_ROUTES = new RegExp(
   "^/api/(?:dashboard/bubbleup|origin/.+|performance(?:/aggregates)?|security/(?:aggregates|bundle|top-bots|proxies|threat-intel)" +

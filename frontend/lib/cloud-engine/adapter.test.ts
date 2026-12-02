@@ -1427,25 +1427,19 @@ describe("adapter.ts Milestone 3 domain route dispatching", () => {
     }
   });
 
-  it("shortens an over-budget Insights baseline step by step and reports the baseline it applied", async () => {
-    const budget = new CloudBudgetError("over budget");
+  it("reports an over-budget Insights scan instead of comparing against a shorter baseline than selected", async () => {
     vi.mocked(ensureCloudRange).mockClear();
-    vi.mocked(ensureCloudRange).mockRejectedValueOnce(budget).mockRejectedValueOnce(budget);
+    vi.mocked(ensureCloudRange).mockRejectedValueOnce(new CloudBudgetError("over budget"));
     const res = await handleCloudAnalyticalRequest(new Request("http://localhost/api/insights", {
       method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ window_size_hrs: 24, baseline_hours: 720, filters: {} }),
+      body: JSON.stringify({ window_size_hrs: 24, baseline_hours: 720, filters: {}, end_time: "2026-11-06T00:00:00Z" }),
     }));
-    expect(res?.status).toBe(200);
-    const body = await res!.json() as { baseline_hours: number; window_hours: number };
-    expect(body.baseline_hours).toBe(24);
-    expect(body.window_hours).toBe(24);
-    const starts = vi.mocked(ensureCloudRange).mock.calls.map(([start]) => Date.parse(start));
-    expect(starts).toHaveLength(3);
-    expect(starts[0]).toBeLessThan(starts[1]);
-    expect(starts[1]).toBeLessThan(starts[2]);
+    expect(res?.status).toBe(413);
+    const starts = vi.mocked(ensureCloudRange).mock.calls.map(([start]) => start);
+    expect(starts).toEqual([new Date(Date.parse("2026-11-06T00:00:00Z") - 744 * 3_600_000).toISOString()]);
   });
 
-  it("does not shorten other over-budget scans, which have no baseline to give up", async () => {
+  it("reports other over-budget scans the same way", async () => {
     vi.mocked(ensureCloudRange).mockClear();
     vi.mocked(ensureCloudRange).mockRejectedValueOnce(new CloudBudgetError("over budget"));
     const res = await handleCloudAnalyticalRequest(new Request("http://localhost/api/insights/cache-collapse-detail", {
@@ -2209,7 +2203,7 @@ describe("adapter.ts Milestone 3 domain route dispatching", () => {
     expect(vi.mocked(insightsBaselineFromRollup).mock.calls[0]?.[1]).not.toEqual([]);
   });
 
-  it("short-circuits summary baseline lookup and clamps baseline to 24h for UI deferred follow-ups", async () => {
+  it("short-circuits summary baseline lookup and keeps the selected baseline for UI deferred follow-ups", async () => {
     const end = "2026-11-06T00:00:00Z";
     vi.mocked(ensureCloudRange).mockClear();
     vi.mocked(insightsBaselineFromRollup).mockClear();
@@ -2238,7 +2232,7 @@ describe("adapter.ts Milestone 3 domain route dispatching", () => {
       maxFiles: 64,
     });
 
-    // Mixed INSIGHTS_DEFERRED UI follow-up skips summary merge and clamps 168h baseline to 24h (48h total).
+    // Mixed INSIGHTS_DEFERRED UI follow-up skips summary merge and reads the selected 168h baseline (192h total).
     vi.mocked(ensureCloudRange).mockClear();
     const mixedRes = await handleCloudAnalyticalRequest(new Request("http://localhost/api/insights", {
       method: "POST",
@@ -2257,14 +2251,14 @@ describe("adapter.ts Milestone 3 domain route dispatching", () => {
     }));
     expect(mixedRes?.status).toBe(200);
     expect(insightsBaselineFromRollup).not.toHaveBeenCalled();
-    expect(vi.mocked(ensureCloudRange).mock.calls[0][0]).toBe(new Date(Date.parse(end) - 48 * 3_600_000).toISOString());
+    expect(vi.mocked(ensureCloudRange).mock.calls[0][0]).toBe(new Date(Date.parse(end) - 192 * 3_600_000).toISOString());
     expect(vi.mocked(ensureCloudRange).mock.calls[0][4]?.projection).toMatchObject({
       maxBytes: 16 * 1024 * 1024,
       maxFiles: 64,
     });
   });
 
-  it("reads a deferred-detector follow-up raw under its own projection, shortening its baseline when over budget", async () => {
+  it("reads a deferred-detector follow-up raw under its own projection, splitting it by scan over the selected baseline when over budget", async () => {
     const detectors = ["error_spikes", "pop_latency_regression"];
     const followUp = () => handleCloudAnalyticalRequest(new Request("http://localhost/api/insights", {
       method: "POST", headers: { "content-type": "application/json", "x-service-id": "svc-1" },
@@ -2280,12 +2274,14 @@ describe("adapter.ts Milestone 3 domain route dispatching", () => {
     expect(options?.projection?.columns).toEqual(insightScanColumns([], detectors));
     expect(options?.projection?.columns).not.toContain("referer");
 
-    // Over budget with and without the wider window columns: the baseline shortens.
-    const budget = new CloudBudgetError("over budget");
+    // Over budget with and without the wider window columns: each scan's detectors are read apart, never a shorter baseline.
+    const budget = new CloudBudgetError("over budget", { unit: "bytes", needed: 34 << 20, limit: 16 << 20 });
     vi.mocked(ensureCloudRange).mockClear().mockRejectedValueOnce(budget).mockRejectedValueOnce(budget);
-    const shortened = await followUp();
-    expect((await shortened!.json() as { baseline_hours: number }).baseline_hours).toBe(24);
-    expect(vi.mocked(ensureCloudRange).mock.calls).toHaveLength(3);
+    const split = await (await followUp())!.json() as { baseline_hours: number; unevaluated_detectors: unknown[] };
+    expect(split.baseline_hours).toBe(168);
+    expect(split.unevaluated_detectors).toEqual([]);
+    const from = new Date(Date.parse("2026-11-06T00:00:00Z") - 192 * 3_600_000).toISOString();
+    expect(vi.mocked(ensureCloudRange).mock.calls.map(([start]) => start)).toEqual([from, from, from, from]);
   });
 
   it("reads an IP-detector follow-up's baseline from ins_ip summaries, so only the window loads raw", async () => {
@@ -2452,7 +2448,7 @@ describe("adapter.ts Milestone 3 domain route dispatching", () => {
       expect(card("stale_browser_version").not_evaluated).toBeUndefined();
       expect(card("low_and_slow").not_evaluated).toEqual({ reason: "scan_budget", ...detail });
       expect(json.unevaluated_detectors).toEqual([{ id: "low_and_slow", reason: "scan_budget", ...detail }]);
-      expect(json.baseline_hours).toBe(24);
+      expect(json.baseline_hours).toBe(168);
       const projections = vi.mocked(ensureCloudRange).mock.calls.map(([, , , , options]) => options?.projection);
       expect(projections.some((projection) =>
         projection?.maxBytes === 16 * 1024 * 1024 &&

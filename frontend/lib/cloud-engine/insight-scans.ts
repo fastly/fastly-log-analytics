@@ -415,8 +415,8 @@ export async function queryCloudInsights(
 }
 
 /**
- * The envelope of a detector follow-up whose raw scan, even shortened, exceeds
- * the browser budget: each requested detector comes back as a finished card
+ * The envelope of a detector follow-up whose raw scan exceeds the browser
+ * budget: each requested detector comes back as a finished card
  * saying it was not evaluated and why, so the rest of the page still renders.
  */
 export function insightsOverBudget(body: InsightsRequest & { end_time?: string }, detail: CloudBudgetDetail) {

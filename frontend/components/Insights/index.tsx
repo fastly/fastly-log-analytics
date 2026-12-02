@@ -251,23 +251,9 @@ function InsightsBody({
     (entry) => 'reason' in entry && entry.reason === 'cloud_detector_unsupported',
   ) ?? []
   const missingFieldCount = (availability?.unavailable?.length ?? 0) - unsupportedInsights.length
-  // Cloud shortens the baseline when window + baseline outgrow the browser scan budget.
-  const appliedBaselineHours = data?.baseline_hours
-  const baselineShortened = appliedBaselineHours !== undefined && appliedBaselineHours < parseFloat(baselineHours)
-  const rawBaselineHours = followUpData?.baseline_hours
-  const rawBaselineShortened = rawBaselineHours !== undefined && rawBaselineHours < parseFloat(baselineHours)
   // Cloud reads an unfiltered baseline from log summaries; only the window is raw.
   const rollupMeta = readRollupMeta(data)
-  const limitationHint = useMemo(() => {
-    const hints: string[] = []
-    if (rollupMeta) hints.push('Baseline estimated from log summaries')
-    if (baselineShortened && appliedBaselineHours !== undefined) {
-      hints.push(`Baseline shortened to ${appliedBaselineHours}h`)
-    } else if (rawBaselineShortened && rawBaselineHours !== undefined) {
-      hints.push(`Raw-log baseline shortened to ${rawBaselineHours}h`)
-    }
-    return hints.length > 0 ? hints.join('; ') : undefined
-  }, [rollupMeta, baselineShortened, appliedBaselineHours, rawBaselineShortened, rawBaselineHours])
+  const limitationHint = rollupMeta ? 'Baseline estimated from log summaries' : undefined
   const timezone = useTimezone()
 
   // Cards keep the severity order of the primary response, so a follow-up
@@ -454,28 +440,6 @@ function InsightsBody({
               Baseline values marked ≈ are estimated and ≥ are lower bounds; detectors the summaries can&apos;t compare read their baseline from raw logs.
             </span>
           </div>
-        )}
-        {baselineShortened && (
-          <Alert role="status" className="border-amber-500/30 bg-amber-500/5 mb-2">
-            <Info className="h-4 w-4 text-amber-500 shrink-0" />
-            <AlertTitle className="text-amber-600 dark:text-amber-400 font-medium">
-              Baseline shortened to {appliedBaselineHours}h
-            </AlertTitle>
-            <AlertDescription className="text-xs text-muted-foreground mt-1">
-              The {baselineHours}h baseline plus the {windowHours}h window exceeded the browser scan budget, so the comparison uses the last {appliedBaselineHours}h instead. Pick a shorter window or baseline to compare against more history.
-            </AlertDescription>
-          </Alert>
-        )}
-        {rawBaselineShortened && (
-          <Alert role="status" className="border-amber-500/30 bg-amber-500/5 mb-2">
-            <Info className="h-4 w-4 text-amber-500 shrink-0" />
-            <AlertTitle className="text-amber-600 dark:text-amber-400 font-medium">
-              Raw-log baseline shortened to {rawBaselineHours}h
-            </AlertTitle>
-            <AlertDescription className="text-xs text-muted-foreground mt-1">
-              Reading the {baselineHours}h baseline from raw logs exceeded the browser scan budget, so detectors the summaries can&apos;t compare use the last {rawBaselineHours}h instead.
-            </AlertDescription>
-          </Alert>
         )}
         {availability?.unavailable && availability.unavailable.length > 0 && (
           // Informational, not a failure: Cloud always lists its unimplemented detectors here.
