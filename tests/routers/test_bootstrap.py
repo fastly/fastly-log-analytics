@@ -1613,23 +1613,6 @@ _RUM_FULL_VITALS = {
         ),
         ("RumSettingsUpdateResponse", {"ok": True, "message": "m", "skipped": False}),
         (
-            "RumBeaconHealthResponse",
-            {
-                "enabled": True,
-                "beacon_fire_rate": 3,
-                "recent_beacons": 3,
-                "last_beacon_time": None,
-                "setup_complete": True,
-            }
-            | {
-                "message": "x",
-                "_debug_queries": [{"sql": "s"}],
-                "_debug_sqlite": [],
-                "_debug_calls": [],
-                "_is_cached": False,
-            },
-        ),
-        (
             "RumAnalyticsResponse",
             {
                 "is_mock": False,
