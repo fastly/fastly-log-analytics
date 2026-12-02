@@ -357,6 +357,35 @@ describe("Feature F22 — Fastly Value cloud-engine", () => {
     }
   });
 
+  it("matches Parquet rows whose schema omits service_id when service_id is passed", async () => {
+    const { parquetWriteBuffer } = await import("hyparquet-writer");
+    const engine = new DuckDBAnalyticalEngine();
+    try {
+      const ts = new Date(1700000000000);
+      const bytes = parquetWriteBuffer({
+        columnData: [
+          { name: "timestamp", type: "TIMESTAMP", data: [ts] },
+          { name: "ts_ms", type: "INT64", data: [BigInt(1700000000000)] },
+          { name: "waf", type: "BOOLEAN", data: [true] },
+          { name: "waf_resp", type: "INT64", data: [BigInt(406)] },
+          { name: "waf_sig", type: "STRING", data: ["SQLI"] },
+        ],
+      });
+      await engine.ingestFile("no-sid", "no-sid.parquet", bytes);
+      const res = await queryValueSummary({
+        engine,
+        service_id: "cVnu9mYB3Cvmob3lsqjQU3",
+        start_time: "2023-11-14T22:00:00Z",
+        end_time: "2023-11-14T23:00:00Z",
+        sections: ["security"],
+      });
+      expect(res.security?.total_requests).toBe(1);
+      expect(res.security?.waf_blocked).toBe(1);
+    } finally {
+      await engine.reset();
+    }
+  });
+
   it("includes SYNTH and ERROR in origin_requests, clamps bucket_sec >= 60, and trims/limits top_bots and top_waf_signals to 10", async () => {
     const engine = new DuckDBAnalyticalEngine();
     const queries = vi.spyOn(engine, "executeSql");

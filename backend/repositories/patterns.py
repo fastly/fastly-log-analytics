@@ -91,6 +91,8 @@ class Drain:
     def seq_dist(self, seq1: list[str], seq2: list[str]) -> float:
         if len(seq1) != len(seq2):
             return 0.0
+        if not seq1:
+            return 1.0
         simTokens = sum(1 for token1, token2 in zip(seq1, seq2) if token1 == token2)
         return float(simTokens) / len(seq1)
 

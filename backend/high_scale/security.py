@@ -9,7 +9,7 @@ from collections import defaultdict
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal
 
 from backend.core.catalog import PROXY_TYPE_ENCODE
@@ -290,6 +290,138 @@ _UA_PROJECTION_WHERE = (
 )
 
 
+def _ngwaf_workspace_id(service: HighScaleService) -> str | None:
+    try:
+        from backend import config as svcconfig
+
+        ws = svcconfig.get_ngwaf_workspace_id(service.service_id)
+        return str(ws) if ws else None
+    except Exception:
+        return None
+
+
+def _ngwaf_configured(service: HighScaleService) -> bool:
+    return bool(_ngwaf_workspace_id(service))
+
+
+def _resolve_unenriched_ngwaf_bots(
+    service: HighScaleService,
+    scope: _Scope,
+    bucket_seconds: int,
+) -> tuple[dict[str, int], dict[str, str], dict[str, str], list[dict[str, Any]]]:
+    """Resolve VERIFIED-BOT rows missing ``custom_fields['ngwaf_bot']`` via Postgres ``ngwaf_bots``."""
+    bot_totals: dict[str, int] = defaultdict(int)
+    bot_wk: dict[str, str] = {}
+    bot_cat: dict[str, str] = {}
+    ts_buckets: dict[tuple[int, str], int] = defaultdict(int)
+    ws_id = _ngwaf_workspace_id(service)
+    if not ws_id or not is_real_clickhouse_client(service.client):
+        return bot_totals, bot_wk, bot_cat, []
+
+    unenriched_sql = (
+        f"SELECT intDiv(toUnixTimestamp(event_timestamp), {int(bucket_seconds)}) * {int(bucket_seconds)} AS bucket_ts, "
+        "custom_fields['waf_req_id'] AS waf_req_id, count() AS cnt "
+        "FROM request_facts WHERE __WHERE__ AND custom_fields['ngwaf_bot'] = '' "
+        "AND position(custom_fields['waf_sig'], 'VERIFIED-BOT') > 0 "
+        "GROUP BY bucket_ts, waf_req_id"
+    )
+    unenriched = _run(service, scope, "ngwaf_unenriched", unenriched_sql)
+    if not unenriched:
+        return bot_totals, bot_wk, bot_cat, []
+
+    req_ids = sorted({str(r.get("waf_req_id") or "") for r in unenriched if r.get("waf_req_id")})
+    has_missing_req_id = any(not r.get("waf_req_id") for r in unenriched)
+
+    from backend.core.metadata import base as pg_connection
+
+    try:
+        pconn = pg_connection.get_pg_readonly_connection()
+    except Exception:
+        return bot_totals, bot_wk, bot_cat, []
+
+    try:
+        if req_ids:
+            bot_map: dict[str, tuple[str, str, str]] = {}
+            chunk_size = 1000
+            for i in range(0, len(req_ids), chunk_size):
+                chunk = req_ids[i : i + chunk_size]
+                placeholders = ",".join("?" for _ in chunk)
+                cur = pconn.execute(
+                    f"SELECT waf_req_id, bot_name, category, wellknown_bot_name "
+                    f"FROM ngwaf_bots WHERE waf_req_id IN ({placeholders}) AND bot_name IS NOT NULL",
+                    chunk,
+                )
+                for row in cur.fetchall():
+                    rid = row["waf_req_id"] if isinstance(row, Mapping) else row[0]
+                    bname = row["bot_name"] if isinstance(row, Mapping) else row[1]
+                    bcat = (row["category"] if isinstance(row, Mapping) else row[2]) or ""
+                    bwk = (row["wellknown_bot_name"] if isinstance(row, Mapping) else row[3]) or ""
+                    if bname:
+                        bot_map[str(rid)] = (str(bname), str(bcat), str(bwk))
+            for r in unenriched:
+                rid = str(r.get("waf_req_id") or "")
+                if rid and rid in bot_map:
+                    bname, bcat, bwk = bot_map[rid]
+                    cnt = int(r.get("cnt") or 0)
+                    bts = int(r.get("bucket_ts") or 0)
+                    bot_totals[bname] += cnt
+                    if bwk and bname not in bot_wk:
+                        bot_wk[bname] = bwk
+                    if bcat and bname not in bot_cat:
+                        bot_cat[bname] = bcat
+                    ts_buckets[(bts, bname)] += cnt
+
+        if (
+            not bot_totals
+            and has_missing_req_id
+            and not scope.filtered
+            and scope.start is not None
+            and scope.end is not None
+        ):
+            start_iso = scope.start.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+            end_pad_iso = (scope.end + timedelta(hours=2)).astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+            end_iso = scope.end.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+            cur = pconn.execute(
+                "SELECT bot_name, category, wellknown_bot_name, COALESCE(event_timestamp, synced_at) AS ts_raw "
+                "FROM ngwaf_bots "
+                "WHERE bot_name IS NOT NULL AND bot_name != '' "
+                "AND (workspace_id = ? OR workspace_id IS NULL) "
+                "AND ((event_timestamp IS NOT NULL AND event_timestamp >= ? AND event_timestamp < ?) "
+                "OR (event_timestamp IS NULL AND synced_at >= ? AND synced_at < ?))",
+                (ws_id, start_iso, end_iso, start_iso, end_pad_iso),
+            )
+            start_epoch = int(scope.start.timestamp())
+            end_epoch = max(start_epoch, int(scope.end.timestamp()) - 1)
+            for row in cur.fetchall():
+                bname = str((row["bot_name"] if isinstance(row, Mapping) else row[0]) or "")
+                if not bname:
+                    continue
+                bcat = str((row["category"] if isinstance(row, Mapping) else row[1]) or "")
+                bwk = str((row["wellknown_bot_name"] if isinstance(row, Mapping) else row[2]) or "")
+                ts_raw = str((row["ts_raw"] if isinstance(row, Mapping) else row[3]) or "")
+                try:
+                    dt = datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
+                    epoch = max(start_epoch, min(end_epoch, int(dt.timestamp())))
+                except Exception:
+                    epoch = start_epoch
+                bts = (epoch // bucket_seconds) * bucket_seconds
+                bot_totals[bname] += 1
+                if bwk and bname not in bot_wk:
+                    bot_wk[bname] = bwk
+                if bcat and bname not in bot_cat:
+                    bot_cat[bname] = bcat
+                ts_buckets[(bts, bname)] += 1
+    except Exception:
+        pass
+    finally:
+        pconn.close()
+
+    ts_rows = [
+        {"time": _sec_iso(bts), "bot_name": bname, "count": cnt} for (bts, bname), cnt in sorted(ts_buckets.items())
+    ]
+    return bot_totals, bot_wk, bot_cat, ts_rows
+
+
 def _ngwaf_summary(service: HighScaleService, scope: _Scope, limit: int | None = None) -> list[dict[str, Any]]:
     suffix = f" LIMIT {int(limit)}" if limit is not None else ""
     sql = (
@@ -303,7 +435,25 @@ def _ngwaf_summary(service: HighScaleService, scope: _Scope, limit: int | None =
         "anyIf(bot_category, bot_category != '') AS bot_cat, sum(requests) AS request_count "
         f"FROM security_minute_dimensions WHERE {_NGWAF_PROJECTION_WHERE} GROUP BY bot_name ORDER BY request_count DESC{suffix}"
     )
-    return _run(service, scope, "ngwaf_bots", sql)
+    rows = _run(service, scope, "ngwaf_bots", sql)
+    if not rows and is_real_clickhouse_client(service.client):
+        fb_totals, fb_wk, fb_cat, _ = _resolve_unenriched_ngwaf_bots(service, scope, 3600)
+        if fb_totals:
+            merged: dict[str, dict[str, Any]] = {str(r["bot_name"]): dict(r) for r in rows if r.get("bot_name")}
+            for bname, cnt in fb_totals.items():
+                if bname in merged:
+                    merged[bname]["request_count"] = int(merged[bname].get("request_count") or 0) + cnt
+                else:
+                    merged[bname] = {
+                        "bot_name": bname,
+                        "wk_name": fb_wk.get(bname, ""),
+                        "bot_cat": fb_cat.get(bname, ""),
+                        "request_count": cnt,
+                    }
+            rows = sorted(merged.values(), key=lambda x: int(x.get("request_count") or 0), reverse=True)
+            if limit is not None:
+                rows = rows[: int(limit)]
+    return rows
 
 
 def _ngwaf_verified_bots(service: HighScaleService, scope: _Scope) -> list[dict[str, Any]]:
@@ -323,19 +473,19 @@ def _ngwaf_verified_bots_ts(service: HighScaleService, scope: _Scope, bucket_sec
         f"value AS bot_name, sum(requests) AS count FROM security_minute_dimensions WHERE {_NGWAF_PROJECTION_WHERE} "
         "GROUP BY bucket_ts, bot_name ORDER BY bucket_ts, bot_name"
     )
-    return [
+    out = [
         {"time": _sec_iso(r["bucket_ts"]), "bot_name": r["bot_name"], "count": int(r["count"])}
         for r in _run(service, scope, "ngwaf_verified_bots_ts", sql)
     ]
-
-
-def _ngwaf_configured(service: HighScaleService) -> bool:
-    try:
-        from backend import config as svcconfig
-
-        return bool(svcconfig.get_ngwaf_workspace_id(service.service_id))
-    except Exception:
-        return False
+    if not out and is_real_clickhouse_client(service.client):
+        _, _, _, fb_ts = _resolve_unenriched_ngwaf_bots(service, scope, bucket_seconds)
+        if fb_ts:
+            counts: dict[tuple[str, str], int] = {(r["time"], str(r["bot_name"])): int(r["count"]) for r in out}
+            for r in fb_ts:
+                k = (r["time"], str(r["bot_name"]))
+                counts[k] = counts.get(k, 0) + int(r["count"])
+            out = [{"time": t, "bot_name": b, "count": c} for (t, b), c in sorted(counts.items())]
+    return out
 
 
 def _wellknown_bots(service: HighScaleService, scope: _Scope) -> list[dict[str, Any]]:
@@ -603,14 +753,16 @@ def _sec_combined_ngwaf(
         "GROUP BY bucket_ts, bot_name ORDER BY bucket_ts, bot_name"
     )
     rows = _run(service, scope, "ngwaf_combined", sql)
-    ts_rows: list[dict[str, Any]] = []
+    ts_counts: dict[tuple[str, str], int] = defaultdict(int)
     bot_totals: dict[str, int] = defaultdict(int)
     bot_wk: dict[str, str] = {}
     bot_cat: dict[str, str] = {}
     for r in rows:
         bot_name = r["bot_name"]
         cnt = int(r["count"] or 0)
-        ts_rows.append({"time": _sec_iso(r["bucket_ts"]), "bot_name": bot_name, "count": cnt})
+        ts_iso = _sec_iso(r["bucket_ts"])
+        if ts_iso:
+            ts_counts[(ts_iso, str(bot_name))] += cnt
         bot_totals[bot_name] += cnt
         wk = str(r.get("wk_name") or "")
         if wk and bot_name not in bot_wk:
@@ -618,6 +770,17 @@ def _sec_combined_ngwaf(
         cat = str(r.get("bot_cat") or "")
         if cat and bot_name not in bot_cat:
             bot_cat[bot_name] = cat
+    if not rows and is_real_clickhouse_client(service.client):
+        fb_totals, fb_wk, fb_cat, fb_ts = _resolve_unenriched_ngwaf_bots(service, scope, bucket_seconds)
+        for bname, cnt in fb_totals.items():
+            bot_totals[bname] += cnt
+            if bname not in bot_wk and fb_wk.get(bname):
+                bot_wk[bname] = fb_wk[bname]
+            if bname not in bot_cat and fb_cat.get(bname):
+                bot_cat[bname] = fb_cat[bname]
+        for r in fb_ts:
+            ts_counts[(r["time"], str(r["bot_name"]))] += int(r["count"])
+    ts_rows = [{"time": t, "bot_name": b, "count": c} for (t, b), c in sorted(ts_counts.items())]
     bots_rows = [
         shape_security_ngwaf_bot_row(name, bot_wk.get(name, ""), bot_cat.get(name, ""), total)
         for name, total in sorted(bot_totals.items(), key=lambda kv: kv[1], reverse=True)

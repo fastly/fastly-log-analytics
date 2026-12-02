@@ -219,6 +219,40 @@ def _pk_range_or_clause(windows: list[tuple[int, int]]) -> str:
     return f" AND {pk_range_or_expr(windows)}"
 
 
+def _hs_window_small_enough_for_exact(
+    client: Any,
+    service_id: str,
+    start: datetime | None,
+    end: datetime | None,
+    *,
+    max_rows: int = 1_500_000,
+) -> bool:
+    if start is None or end is None or (end - start).total_seconds() > 86400:
+        return False
+    try:
+        from backend.high_scale.dashboard import _header_metrics_cache
+
+        cached = _header_metrics_cache.get_stale((service_id, client_cache_token(client)))
+        if not cached:
+            return False
+        req_info = cached.get("request") or {}
+        total_rows = int(req_info.get("total_rows") or 0)
+        earliest_raw = req_info.get("earliest_log_at")
+        latest_raw = req_info.get("latest_log_at")
+        if total_rows <= 0 or not earliest_raw or not latest_raw:
+            return False
+        if total_rows <= max_rows:
+            return True
+        earliest_dt = datetime.fromisoformat(str(earliest_raw).replace("Z", "+00:00"))
+        latest_dt = datetime.fromisoformat(str(latest_raw).replace("Z", "+00:00"))
+        total_span_s = max(86400.0, (latest_dt - earliest_dt).total_seconds())
+        win_span_s = max(1.0, (end - start).total_seconds())
+        est_window_rows = total_rows * min(1.0, win_span_s / total_span_s)
+        return est_window_rows <= max_rows
+    except Exception:
+        return False
+
+
 def _network_dim_sample_stride(span_s: float) -> int:
     if span_s >= 1_728_000:
         return 20
@@ -682,6 +716,8 @@ def network_health(
         if is_real_ch:
             nh_span_s = (end - start).total_seconds() if start is not None and end is not None else 0.0
             sample_stride = _network_sample_stride(nh_span_s) if not os.getenv("PYTEST_CURRENT_TEST") else 1
+            if sample_stride > 1 and _hs_window_small_enough_for_exact(service.client, service.service_id, start, end):
+                sample_stride = 1
             stride_sql = _network_time_sample_clause(sample_stride, bucket_seconds=bs, start=start, end=end)
             rtt_prewhere = f"{_BASE_WHERE}{filter_sql}{stride_sql} AND custom_fields['tcp_rtt'] != '' AND custom_fields['tcp_rtt'] != '0'"
             top_asn_ints: list[int] = []
@@ -1687,6 +1723,8 @@ def get_pop_health(
         if is_real_ch:
             pop_span_s = (end - start).total_seconds()
             pop_stride = _network_sample_stride(pop_span_s)
+            if pop_stride > 1 and _hs_window_small_enough_for_exact(service.client, service.service_id, start, end):
+                pop_stride = 1
             dim_stride = 1
             hash_clause = _network_time_sample_clause(pop_stride, start=start, end=end)
             cache_hit_pred = "(startsWith(custom_fields['cache'], 'HIT') OR startsWith(custom_fields['cache'], 'hit'))"
@@ -1956,8 +1994,10 @@ def get_pop_health(
                             source="fact",
                         )
             rows = []
+            seen_pops: set[str] = set()
             for r in fact_rows:
                 pop_key = str(r["pop"])
+                seen_pops.add(pop_key)
                 r_entry = rollup_by_pop.get(pop_key, (0, 0, None, None))
                 sampled_reqs = max(1, int(r.get("requests") or 0))
                 if pop_stride > 1:
@@ -1991,6 +2031,19 @@ def get_pop_health(
                         "p95_ttfb_ms": r.get("p95_ttfb_ms") if r.get("p95_ttfb_ms") is not None else r_entry[3],
                     }
                 )
+            for pop_key, r_entry in rollup_by_pop.items():
+                if pop_key not in seen_pops and r_entry[0] > 0:
+                    rows.append(
+                        {
+                            "pop": pop_key,
+                            "requests": r_entry[0],
+                            "errors": r_entry[1],
+                            "cache_hits": 0,
+                            "bandwidth_bytes": 0,
+                            "p50_rtt_us": r_entry[2],
+                            "p95_ttfb_ms": r_entry[3],
+                        }
+                    )
             rows.sort(key=lambda x: int(x.get("requests") or 0), reverse=True)
             approx_meta = _network_approximation(
                 max(pop_stride, dim_stride if rollup_by_pop else 1),

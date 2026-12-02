@@ -93,6 +93,7 @@ import { handlePatternsRequest } from "./drain";
 import { compilePipeToDuckDBSql } from "../pipe-compiler";
 import { cloudLogFieldsCatalog, cloudSchema } from "./log-fields";
 import { parseEpochMs } from "./engine-utils";
+import { serviceScopeSql } from "./query-params";
 import { parquetColumns, sampleStats } from "./schema";
 import { isNativeCloudRoute } from "./native-routes";
 import { valueStatsDecorator } from "./value-stats";
@@ -1044,7 +1045,7 @@ let analyticalQueue = Promise.resolve();
 const PREFETCH_PROJECTION_BYTES = 32 * 1024 * 1024;
 /** Bounded raw scan budget for /insights deferred-detector UI follow-ups. */
 const FOLLOWUP_PROJECTION_BYTES = 16 * 1024 * 1024;
-const FOLLOWUP_MAX_FILES = 64;
+const FOLLOWUP_MAX_FILES = 512;
 /** What is left of one follow-up's byte budget while its detectors are read as several smaller scans. */
 type FollowUpBudget = { remaining: number; measured: number };
 
@@ -1349,7 +1350,7 @@ async function loadRumRequestEdges(
   if (!uniqueRids.length) return result;
   const clauses = [
     serviceId && serviceId !== "default"
-      ? `service_id = ${duckSqlString(serviceId)}`
+      ? serviceScopeSql(serviceId)
       : "1=1",
     "rid IS NOT NULL",
     "rid != ''",

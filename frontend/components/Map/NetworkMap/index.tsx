@@ -160,6 +160,7 @@ export function NetworkMap({
               : ''
         return {
           code,
+          cityIdx: c.city_idx,
           city,
           hasIdentity: c.metro_code != null || validCity,
           value: (c as Record<string, unknown>)[metric],
@@ -216,7 +217,7 @@ export function NetworkMap({
           </thead>
           <tbody>
             {currentBucketRows.map((r, i) => (
-              <tr key={r.code}>
+              <tr key={`${r.code}-${r.cityIdx}`}>
                 <td>{i + 1}</td>
                 <td>{r.code}</td>
                 <td>{r.value != null ? (typeof r.value === 'number' ? r.value.toFixed(2) : String(r.value)) : 'n/a'}</td>

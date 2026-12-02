@@ -224,6 +224,8 @@ export function AppLayout({
   const needsSignIn = needsLogin && !isPublicPage && !pathname.startsWith('/share-login')
   const needsWizard = !needsLogin && !isAnalyst && !hasServices && !isPublicPage && !pathname.startsWith('/admin') && !pathname.startsWith('/cache') && !pathname.startsWith('/share-login')
 
+  const cloudPruned = cloudMode && (CLOUD_PRUNED_ADMIN_HREFS.has(pathname) || CLOUD_PRUNED_NAV_HREFS.has(pathname))
+
   const redirectAnnouncement = isLoading || !isSuccess
     ? ''
     : needsSignIn
@@ -232,7 +234,9 @@ export function AppLayout({
         ? 'This page is not available for your account. Redirecting to the dashboard.'
         : needsWizard
           ? 'No services configured yet. Redirecting to the admin setup page.'
-          : ''
+          : cloudPruned
+            ? 'Redirecting to an available page.'
+            : ''
 
   React.useEffect(() => {
     if (isLoading || !isSuccess) return
@@ -498,6 +502,8 @@ export function AppLayout({
                 <main id="main" tabIndex={0} className="flex-1 overflow-auto p-4 md:p-6 outline-none">
               {isLoading && !bootstrapData ? (
                 <CenteredSpinner label="Loading app configuration…" />
+              ) : cloudPruned ? (
+                <CenteredSpinner label="Redirecting…" />
               ) : !hasServices && !matchesPrefix(pathname, ['/admin', '/cache', '/share-login', '/how-it-works']) ? (
                 <>
                   <CenteredSpinner label="Setting up your workspace…" />

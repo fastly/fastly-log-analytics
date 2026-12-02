@@ -225,6 +225,8 @@ def upsert_bots(records: list[dict], workspace_id: str, latest_timestamp: str | 
             r.get("wellknown_bot_id"),
             r.get("wellknown_bot_name"),
             now,
+            r.get("timestamp"),
+            workspace_id,
         )
         for r in records
         if r.get("waf_req_id")
@@ -234,14 +236,16 @@ def upsert_bots(records: list[dict], workspace_id: str, latest_timestamp: str | 
             con.executemany(
                 """
                 INSERT INTO ngwaf_bots
-                    (waf_req_id, bot_name, category, wellknown_bot_id, wellknown_bot_name, synced_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                    (waf_req_id, bot_name, category, wellknown_bot_id, wellknown_bot_name, synced_at, event_timestamp, workspace_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (waf_req_id) DO UPDATE SET
                     bot_name = EXCLUDED.bot_name,
                     category = EXCLUDED.category,
                     wellknown_bot_id = EXCLUDED.wellknown_bot_id,
                     wellknown_bot_name = EXCLUDED.wellknown_bot_name,
-                    synced_at = EXCLUDED.synced_at
+                    synced_at = EXCLUDED.synced_at,
+                    event_timestamp = COALESCE(EXCLUDED.event_timestamp, ngwaf_bots.event_timestamp),
+                    workspace_id = COALESCE(EXCLUDED.workspace_id, ngwaf_bots.workspace_id)
                 """,
                 rows,
             )

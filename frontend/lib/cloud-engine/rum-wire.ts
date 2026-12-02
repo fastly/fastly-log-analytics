@@ -14,6 +14,7 @@ import {
   rumRowWeightExpr,
   type RumQueryParams,
 } from "./rum";
+import { serviceScopeSql } from "./query-params";
 import { queryRumWireFromRollup, type RumRollupSource } from "./rum-rollup";
 
 const BEACON_IDENTITY = `coalesce(nullif(request_event_id, ''),
@@ -150,9 +151,7 @@ export async function queryRumResourceTimings(params: RumQueryParams): Promise<{
   const engine = params.engine ?? getDuckDBEngine().readContext();
   const vitalsWeight = await rumRowWeightExpr(engine, "client_vitals", params.signal);
   const ttlbWhere = `${buildRumWhere(params, "client_vitals", { includeTtlb: true })} AND metric_name = 'ttlb'`;
-  const reqServiceClause = params.service_id
-    ? `service_id = ${duckSqlString(String(params.service_id))}`
-    : "1=1";
+  const reqServiceClause = serviceScopeSql(params.service_id);
   const reqWindowClauses = [reqServiceClause, "rid IS NOT NULL", "rid != ''"];
   const startMs = parseEpochMs(params.start_time);
   const endMs = parseEpochMs(params.end_time);
@@ -352,7 +351,7 @@ export async function queryRumResourceTimingsChunked(
           `(${duckSqlString(rid)}, ${edge.edgeMs != null && Number.isFinite(edge.edgeMs) ? `${Number(edge.edgeMs)}::DOUBLE` : "NULL::DOUBLE"}, ${edge.asn != null && Number.isFinite(edge.asn) ? `${Math.trunc(Number(edge.asn))}::BIGINT` : "NULL::BIGINT"})`).join(", ")}) AS t(rid, edge_ms, req_asn))`
       : params.loadRequestEdges
         ? `req_edge AS (SELECT NULL::VARCHAR AS rid, NULL::DOUBLE AS edge_ms, NULL::BIGINT AS req_asn WHERE FALSE)`
-        : `req_edge AS (SELECT rid, AVG(TRY_CAST(elapsed AS DOUBLE) / 1000.0) AS edge_ms, ANY_VALUE(asn) AS req_asn FROM requests WHERE ${params.service_id ? `service_id = ${duckSqlString(String(params.service_id))}` : "1=1"} AND rid IS NOT NULL AND rid != '' GROUP BY rid)`;
+        : `req_edge AS (SELECT rid, AVG(TRY_CAST(elapsed AS DOUBLE) / 1000.0) AS edge_ms, ANY_VALUE(asn) AS req_asn FROM requests WHERE ${serviceScopeSql(params.service_id)} AND rid IS NOT NULL AND rid != '' GROUP BY rid)`;
 
     const urlRows = await engine.executeSql<Record<string, unknown>>(
       `WITH ttlb_rows AS (
@@ -648,12 +647,9 @@ export async function cloudRumAnalytics(
   const errorCount = Number(counts?.errors ?? 0);
   let noData = beaconCount === 0 && errorCount === 0;
   if (noData && (params.device_type || params.country || params.page_url || params.filters || params.start_time != null || params.end_time != null)) {
-    const svcClause = params.service_id
-      ? `service_id = ${duckSqlString(String(params.service_id))}`
-      : "1=1";
     const [anyV, anyE] = await Promise.all([
-      engine.executeSql<{ n: number }>(`SELECT 1 AS n FROM client_vitals WHERE ${svcClause} LIMIT 1`, [], params.signal),
-      engine.executeSql<{ n: number }>(`SELECT 1 AS n FROM client_errors WHERE ${svcClause} LIMIT 1`, [], params.signal),
+      engine.executeSql<{ n: number }>(`SELECT 1 AS n FROM client_vitals WHERE ${serviceScopeSql(params.service_id, "client_vitals")} LIMIT 1`, [], params.signal),
+      engine.executeSql<{ n: number }>(`SELECT 1 AS n FROM client_errors WHERE ${serviceScopeSql(params.service_id, "client_errors")} LIMIT 1`, [], params.signal),
     ]);
     noData = anyV.length === 0 && anyE.length === 0;
   }
@@ -951,7 +947,7 @@ export async function cloudRumRequestLog(
   const engine = params.engine ?? getDuckDBEngine().readContext();
   const clauses = [`rid = ${duckSqlString(reqId)}`];
   if (params.service_id && params.service_id !== "default") {
-    clauses.push(`service_id = ${duckSqlString(String(params.service_id))}`);
+    clauses.push(serviceScopeSql(params.service_id));
   }
   const anchorMs = parseEpochMs(params.timestamp);
   if (anchorMs != null) {
@@ -1040,10 +1036,9 @@ export async function cloudRumWaterfall(
   const errClauses: string[] = [];
 
   if (params.service_id && params.service_id !== "default") {
-    const svcSql = duckSqlString(String(params.service_id));
-    reqClauses.push(`service_id = ${svcSql}`);
-    vitalClauses.push(`service_id = ${svcSql}`);
-    errClauses.push(`service_id = ${svcSql}`);
+    reqClauses.push(serviceScopeSql(params.service_id, "requests"));
+    vitalClauses.push(serviceScopeSql(params.service_id, "client_vitals"));
+    errClauses.push(serviceScopeSql(params.service_id, "client_errors"));
   }
 
   const anchorMs = parseEpochMs(params.timestamp);
@@ -1301,10 +1296,9 @@ export async function cloudRumAnalyticsChunked(
     if (c0?.sampled) sampled = true;
 
     if (!anyDataInService && Number(c0?.beacons ?? 0) === 0 && Number(c0?.errors ?? 0) === 0) {
-      const svcClause = params.service_id ? `service_id = ${duckSqlString(String(params.service_id))}` : "1=1";
       const [anyV, anyE] = await Promise.all([
-        engine.executeSql<{ n: number }>(`SELECT 1 AS n FROM client_vitals WHERE ${svcClause} LIMIT 1`, [], params.signal),
-        engine.executeSql<{ n: number }>(`SELECT 1 AS n FROM client_errors WHERE ${svcClause} LIMIT 1`, [], params.signal),
+        engine.executeSql<{ n: number }>(`SELECT 1 AS n FROM client_vitals WHERE ${serviceScopeSql(params.service_id, "client_vitals")} LIMIT 1`, [], params.signal),
+        engine.executeSql<{ n: number }>(`SELECT 1 AS n FROM client_errors WHERE ${serviceScopeSql(params.service_id, "client_errors")} LIMIT 1`, [], params.signal),
       ]);
       if (anyV.length > 0 || anyE.length > 0) anyDataInService = true;
     }

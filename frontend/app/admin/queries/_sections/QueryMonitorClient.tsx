@@ -18,6 +18,7 @@ import { ConfirmDialog, PageHeader } from '@/components/ui/confirm-dialog'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { useCopyToClipboard } from '@/hooks/useSSE'
 import { adminJson, adminJsonResult, extractApiError, queryKeys } from '@/lib/api'
+import { isCloudMode } from '@/lib/cloud-engine/mode'
 import {
   type ActiveRow,
   type AnyRow,
@@ -99,9 +100,10 @@ export function QueryMonitorPage() {
         '/api/admin/app-config/query-monitor',
         { signal },
       ),
+    enabled: !isCloudMode(),
     staleTime: 60_000,
   })
-  const enabled = cfg?.enabled !== false
+  const enabled = !isCloudMode() && cfg?.enabled !== false
   const includeCompleted = viewMode !== 'live'
   const lastSeqRef = React.useRef(0)
   const completedRef = React.useRef<Map<number, CompletedRow>>(new Map())

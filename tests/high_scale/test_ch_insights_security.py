@@ -326,3 +326,57 @@ def test_security_combined_ngwaf_filtered_uses_request_facts_prewhere(
         {"bot_name": "claudebot", "wellknown_bot_name": "claude", "category": "ai", "request_count": 7}
     ]
     assert dumped["ngwaf_verified_bots_ts"] == [{"time": "2026-09-21T14:13:20Z", "bot_name": "claudebot", "count": 7}]
+
+
+def test_clickhouse_batch_preserves_waf_req_id_in_custom_fields() -> None:
+    from backend.high_scale.archive.clickhouse_batch import _extract_custom_fields
+
+    cf = _extract_custom_fields({"waf_req_id": "req-abc-123", "waf": "true", "ip": "1.2.3.4"})
+    assert cf["waf_req_id"] == "req-abc-123"
+
+
+def test_security_combined_ngwaf_falls_back_to_postgres_when_clickhouse_unenriched() -> None:
+    def _handler(sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "/* hs_security:ngwaf_combined */" in sql:
+            return []
+        if "/* hs_security:ngwaf_unenriched */" in sql:
+            return [{"bucket_ts": 1_790_000_000, "waf_req_id": "wr-1", "cnt": 4}]
+        return []
+
+    class _FakePgConn:
+        def execute(self, _sql: str, _params: Any = None):
+            class _Cur:
+                def fetchall(self_inner):
+                    return [("wr-1", "OpenAI SearchBot", "ai-crawler", "OAI-SearchBot")]
+
+            return _Cur()
+
+        def close(self) -> None:
+            pass
+
+    client = _FakeRealClickHouseClient(_handler)
+    req, start_s, end_s = _sec_req()
+    with (
+        patch("backend.config.get_ngwaf_workspace_id", return_value="ws-ngwaf-test"),
+        patch("backend.core.metadata.base.get_pg_readonly_connection", return_value=_FakePgConn()),
+    ):
+        res = security.security_aggregates(
+            _service(client, "svc-ch-ngwaf-fb"),
+            req,
+            start_s,
+            end_s,
+            sections={"ngwaf_verified_bots", "ngwaf_verified_bots_ts"},
+        )
+
+    dumped = res.model_dump()
+    assert dumped["ngwaf_verified_bots"] == [
+        {
+            "bot_name": "OpenAI SearchBot",
+            "wellknown_bot_name": "OAI-SearchBot",
+            "category": "ai-crawler",
+            "request_count": 4,
+        }
+    ]
+    assert dumped["ngwaf_verified_bots_ts"] == [
+        {"time": "2026-09-21T14:13:20Z", "bot_name": "OpenAI SearchBot", "count": 4}
+    ]

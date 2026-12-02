@@ -443,7 +443,9 @@ CREATE TABLE IF NOT EXISTS ngwaf_bots (
     category           TEXT,
     wellknown_bot_id   TEXT,
     wellknown_bot_name TEXT,
-    synced_at          TEXT
+    synced_at          TEXT,
+    event_timestamp    TEXT,
+    workspace_id       TEXT
 )
 """
 
@@ -553,6 +555,17 @@ BEGIN
 END $$
 """
 
+_NGWAF_BOTS_COLUMNS_DDL = """
+DO $$
+BEGIN
+    IF to_regclass('ngwaf_bots') IS NOT NULL THEN
+        ALTER TABLE ngwaf_bots
+            ADD COLUMN IF NOT EXISTS event_timestamp TEXT,
+            ADD COLUMN IF NOT EXISTS workspace_id TEXT;
+    END IF;
+END $$
+"""
+
 _RACE_SQLSTATES = frozenset({"42P07", "42710", "23505"})
 
 _ensured = False
@@ -609,6 +622,7 @@ def pg_schema_statements() -> list[str]:
     statements.append(AUTHORITATIVE_MEMBERSHIP_SYNC_DDL)
     statements.append(_SEED_INITIAL_TOS_DDL)
     statements.append(_NGWAF_BOTS_DDL)
+    statements.append(_NGWAF_BOTS_COLUMNS_DDL)
     statements.append(_NGWAF_SYNC_STATE_DDL)
     statements.append(_RDNS_DDL)
     statements.append(_RDNS_INDEX_DDL)

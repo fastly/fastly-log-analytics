@@ -17,6 +17,7 @@ import {
   Zap,
 } from 'lucide-react'
 import { client, extractApiError, queryKeys, unwrapClient } from '@/lib/api'
+import { isCloudMode } from '@/lib/cloud-engine/mode'
 import {
   useBootstrapCacheSelector,
   useEffectiveServiceId,
@@ -86,7 +87,7 @@ export default function AlertsClient() {
         : null,
     // Defer live Fastly VCL logging-settings lookup until the create/edit modal opens so
     // an expired Fastly token never injects a 400 failed request on passive /alerts page views.
-    enabled: !!activeServiceId && !isAnalyst && isFormOpen,
+    enabled: !isCloudMode() && !!activeServiceId && !isAnalyst && isFormOpen,
     staleTime: 5 * 60_000,
   })
   const bootstrapLogPeriod = useBootstrapCacheSelector(
@@ -120,7 +121,7 @@ export default function AlertsClient() {
           )
         : unwrapClient(client.GET('/api/alerts/', { signal })),
     placeholderData: keepPreviousWithinService(queryKeys.alerts(activeServiceId), 1),
-    enabled: !isAnalyst,
+    enabled: !isCloudMode() && !isAnalyst,
     refetchInterval: logPeriodSeconds * 1000,
     refetchIntervalInBackground: false,
   })

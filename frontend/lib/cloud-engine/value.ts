@@ -1,13 +1,14 @@
 import type { components } from "@/types/api";
 import { BOT_UA_CLASSIFY_LIMIT, classifyUserAgentCountsSync, loadWellKnownBots } from "./bots/classify";
 import {
-  compileFiltersToSql, duckSqlString, FIELD_DUCKDB_TYPES, getDuckDBEngine,
+  compileFiltersToSql, FIELD_DUCKDB_TYPES, getDuckDBEngine,
   type DuckDBAnalyticalEngine, type DuckDBColumnType,
 } from "./dashboard/duckdb";
 import { TDigest } from "./dashboard/tdigest";
 import type { DashboardFilter } from "./dashboard/filters";
 import type { DuckDBReadContext } from "./dashboard/duckdb";
 import { parseEpochMs, roundTo } from "./engine-utils";
+import { serviceScopeSql } from "./query-params";
 
 export const IO_LARGE_IMAGE_THRESHOLD_BYTES = 51200;
 
@@ -79,7 +80,7 @@ function buildWhereClause(params: ValueQueryParams, types: Map<string, DuckDBCol
   if (startMs !== null) clauses.push(`ts_ms >= ${startMs}`);
   if (endMs !== null) clauses.push(`ts_ms < ${endMs}`);
   if (params.service_id) {
-    clauses.push(`service_id = ${duckSqlString(String(params.service_id))}`);
+    clauses.push(serviceScopeSql(params.service_id));
   }
   const filters: DashboardFilter[] = [];
   for (const source of [params.filters, params.custom_filters]) {

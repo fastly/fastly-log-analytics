@@ -194,6 +194,8 @@ export type SecuritySummary = {
   fpCountry: Map<string, number>;
   /** `proxy` `sample`: rows by sample key, shaped as `buildSecurityProxiesSql` reads them. */
   proxy: Map<string, Record<string, unknown>>;
+  /** Total RTT-bearing rows represented by `proxy` before sample truncation. */
+  proxyTotalRows?: number;
 };
 
 const num = (value: unknown) =>
@@ -297,6 +299,9 @@ export async function decodeSecuritySummary(
         if (value[i] === "bins" && truncated[i] === true) out.binsCut.add(name);
         out.groups.add(`${value[i]}/${name}`);
         if (truncated[i] === true) out.groupsCut.add(`${value[i]}/${name}`);
+        if (value[i] === "proxy" && name === "sample") {
+          out.proxyTotalRows = (out.proxyTotalRows ?? 0) + num(count[i]);
+        }
         break;
       case "field_totals": {
         const total = out.totals.get(name) ?? { count: 0, truncated: false };
@@ -817,7 +822,21 @@ export async function securityAggregatesFromRollup(
   if (sections.has("proxies")) {
     if (!everyGroup(rollup, "proxy/sample")) return null;
     const { rows, exact } = proxySample(rollup);
-    Object.assign(out, shapeSecurityProxiesFromRawRows(rows, maskIps));
+    const shaped = shapeSecurityProxiesFromRawRows(rows, maskIps);
+    const totalProxyRows = rollup.files.reduce((sum, { summary }) => sum + (summary.proxyTotalRows ?? 0), 0);
+    if (!exact && rows.length > 0 && totalProxyRows > rows.length) {
+      const scale = totalProxyRows / rows.length;
+      if (typeof shaped.tunnel_requests_count === "number") {
+        shaped.tunnel_requests_count = Math.round(shaped.tunnel_requests_count * scale);
+      }
+      if (Array.isArray(shaped.suspicious_isps)) {
+        shaped.suspicious_isps = shaped.suspicious_isps.map((isp) => ({
+          ...isp,
+          count: Math.round(isp.count * scale),
+        }));
+      }
+    }
+    Object.assign(out, shaped);
     if (!exact) approximate.push("proxies");
   }
 

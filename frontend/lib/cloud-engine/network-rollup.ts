@@ -228,8 +228,13 @@ export function networkHealthFromRollup(
     medRttUs, Math.max(1, total.p10RttUs ?? medRttUs), avgPloss, total.errorPct,
   );
   const heatmapByAsn = new Map(heatmap.map((entry) => [entry.asn, entry.buckets]));
+  const leaderboard = by_asn.slice(0, topN).map((row) => ({
+    ...row, label: row.as_name, total_reqs: row.reqs,
+    health_score_now: row.health_score,
+    ...asnTrendFromBuckets(heatmapByAsn.get(row.asn), buckets.length, bucketMs / 1000, row.health_score),
+  }));
   const worstAsn = pickWorstSignificant(
-    by_asn,
+    leaderboard,
     total.reqs,
     (row) => row.as_name,
     (row) => row.asn,
@@ -240,12 +245,6 @@ export function networkHealthFromRollup(
     (row) => resolveCountryName(row.country),
     (row) => row.country,
   );
-
-  const leaderboard = by_asn.slice(0, topN).map((row) => ({
-    ...row, label: row.as_name, total_reqs: row.reqs,
-    health_score_now: row.health_score,
-    ...asnTrendFromBuckets(heatmapByAsn.get(row.asn), buckets.length, bucketMs / 1000, row.health_score),
-  }));
 
   return {
     available: true,

@@ -74,3 +74,11 @@ def test_get_patterns_orders_by_count_desc_and_sets_capped():
     assert "ORDER BY count() DESC" in executed_sql
     assert "LIMIT 50000" in executed_sql
     assert res.capped is True
+
+
+def test_drain_handles_multiple_empty_token_urls_without_zero_division():
+    drain = Drain(depth=4, sim_threshold=0.4)
+    for url in ("/", "/?", "//"):
+        drain.train(pre_mask_url(url))
+    assert drain.seq_dist([], []) == 1.0
+    assert len(drain.clusters) == 1

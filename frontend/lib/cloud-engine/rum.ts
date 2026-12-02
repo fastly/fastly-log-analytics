@@ -8,7 +8,7 @@ import {
 import type { FiltersPayload } from "@/types/api";
 import { parseEpochMs, roundTo } from "./engine-utils";
 import type { RumRollupSource } from "./rum-rollup";
-import { dashboardFiltersToSql, rangeServiceSql } from "./query-params";
+import { dashboardFiltersToSql, rangeServiceSql, serviceScopeSql } from "./query-params";
 
 export const CWV_THRESHOLDS = {
   LCP: { good: 2500, poor: 4000 },
@@ -180,7 +180,7 @@ export function buildRumWhere(
 ): string {
   const clauses: string[] = [rangeServiceSql({ ...params, service_id: undefined })];
   if (params.service_id) {
-    clauses.push(`service_id = ${duckSqlString(String(params.service_id))}`);
+    clauses.push(serviceScopeSql(params.service_id, table));
   }
   // A resource timing (`ttlb`) measures one request, not a page view: page-level readers skip it.
   if (table === "client_vitals" && !options?.includeTtlb) {

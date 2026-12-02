@@ -60,8 +60,13 @@ export function analyticsFiltersToSql(
   return dashboardFiltersToSql(filtersPayloadToPredicates(filters), customColumnTypes);
 }
 
-export function serviceScopeSql(serviceId: string | null | undefined): string {
-  return serviceId ? `service_id = ${duckSqlString(String(serviceId))}` : "1=1";
+export function serviceScopeSql(
+  serviceId: string | null | undefined,
+  tableName: "requests" | "client_vitals" | "client_errors" = "requests",
+): string {
+  if (!serviceId) return "1=1";
+  const lit = duckSqlString(String(serviceId));
+  return `(service_id = ${lit} OR NOT EXISTS (SELECT 1 FROM ${tableName} WHERE service_id IS NOT NULL LIMIT 1))`;
 }
 
 export function rangeServiceSql(

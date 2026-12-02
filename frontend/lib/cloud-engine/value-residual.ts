@@ -44,6 +44,7 @@ const COLUMNS = [
   "resp_bytes",
   "elapsed",
   "edge",
+  "waf_resp",
   ...VALUE_ALL_FIELDS_BASE,
 ] as const;
 
@@ -147,6 +148,7 @@ export const VALUE_SUMMARY_TAB_RESIDUAL: RollupResidual = {
         const cacheCol = columns.get("cache") ?? empty;
         const protoCol = columns.get("proto") ?? empty;
         const wafCol = columns.get("waf") ?? empty;
+        const wafRespCol = columns.get("waf_resp") ?? empty;
         const presentFieldCols = VALUE_ALL_FIELDS_BASE
           .map((name) => [name, columns.get(name)] as const)
           .filter((entry): entry is readonly [typeof VALUE_ALL_FIELDS_BASE[number], ArrayLike<unknown>] => entry[1] !== undefined);
@@ -160,6 +162,7 @@ export const VALUE_SUMMARY_TAB_RESIDUAL: RollupResidual = {
           const elapsedVal = toFiniteNumber(elapsedCol[i]);
           const edgeBool = toBoolean(edgeCol[i]);
           const wafBool = toBoolean(wafCol[i]);
+          const wafResp = toFiniteNumber(wafRespCol[i]);
           const cacheCell = cacheCol[i];
           const rawCache = typeof cacheCell === "string" && cacheCell.length > 0 ? cacheCell : null;
           const cls = cacheClass(rawCache);
@@ -168,7 +171,7 @@ export const VALUE_SUMMARY_TAB_RESIDUAL: RollupResidual = {
 
           overview.requests += 1;
           overview.totalBandwidth += bodyInt;
-          if (wafBool === true) overview.threatsBlocked += 1;
+          if (wafBool === true && wafResp === 406) overview.threatsBlocked += 1;
           if (elapsedVal !== null) {
             if (rawCache === "HIT" || rawCache === "HIT-STALE" || rawCache === "HIT-CLUSTER") {
               overview.hitElapsedSum += elapsedVal;

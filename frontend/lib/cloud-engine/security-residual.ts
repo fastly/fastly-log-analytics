@@ -327,6 +327,7 @@ export async function readSecurityResidual(
       const rttMin = toNum(rttMinCol?.[i]) ?? toNum(tcpiMinRttCol?.[i]);
       if (rttMin !== null) {
         acc.proxyTotal += 1;
+        s.proxyTotalRows = (s.proxyTotalRows ?? 0) + 1;
         if (s.proxy.size < PROXY_ROW_LIMIT) {
           const sampleKey = `${ts}:${seq}:${i}`;
           s.proxy.set(sampleKey, {

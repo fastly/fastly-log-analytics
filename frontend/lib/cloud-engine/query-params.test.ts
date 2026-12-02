@@ -41,9 +41,14 @@ describe("Cloud query parameter helpers", () => {
       "1=1",
       "ts_ms >= 1767225600000",
       "ts_ms < 1767229200000",
-      "service_id = 'svc''one'",
+      "(service_id = 'svc''one' OR NOT EXISTS (SELECT 1 FROM requests WHERE service_id IS NOT NULL LIMIT 1))",
     ].join(" AND "));
-    expect(serviceScopeSql("svc'one")).toBe("service_id = 'svc''one'");
+    expect(serviceScopeSql("svc'one")).toBe(
+      "(service_id = 'svc''one' OR NOT EXISTS (SELECT 1 FROM requests WHERE service_id IS NOT NULL LIMIT 1))",
+    );
+    expect(serviceScopeSql("svc'one", "client_vitals")).toBe(
+      "(service_id = 'svc''one' OR NOT EXISTS (SELECT 1 FROM client_vitals WHERE service_id IS NOT NULL LIMIT 1))",
+    );
     expect(serviceScopeSql(undefined)).toBe("1=1");
     expect(analyticsFiltersToSql(filters)).toContain("status");
   });

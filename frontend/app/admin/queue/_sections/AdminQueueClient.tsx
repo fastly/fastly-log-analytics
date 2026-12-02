@@ -5,6 +5,7 @@ import dynamic from 'next/dynamic'
 import { RefreshCw } from 'lucide-react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { client, unwrapClient, queryKeys } from '@/lib/api'
+import { isCloudMode } from '@/lib/cloud-engine/mode'
 import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
 import { PageHeader } from '@/components/ui/confirm-dialog'
@@ -36,8 +37,9 @@ export * from './QueueOverviewPanels'
 const INGEST_STATUS_CHANNELS: AdminEventChannel[] = ['ingest-status']
 
 export function QueueClient() {
+  const cloudMode = isCloudMode()
   const queryClient = useQueryClient()
-  const { state: sseConnected } = useAdminEventStream(true, INGEST_STATUS_CHANNELS)
+  const { state: sseConnected } = useAdminEventStream(!cloudMode, INGEST_STATUS_CHANNELS)
   const [ledgerFilter, setLedgerFilter] = React.useState<LedgerStatusFilter>('problem')
   const [actionBusyKey, setActionBusyKey] = React.useState<string | null>(null)
   const [actionNotice, setActionNotice] = React.useState<{
@@ -49,13 +51,14 @@ export function QueueClient() {
     queryKey: queryKeys.admin.ingestStatus(),
     queryFn: async ({ signal }) =>
       unwrapClient(client.GET('/api/admin/ingest/status', { signal })),
+    enabled: !cloudMode,
     refetchInterval: sseConnected === 'open' ? false : 5000,
   })
 
   const deadLetterCount = data?.ledger?.dead_letter ?? 0
   const quarantinedCount = data?.ledger?.quarantined ?? 0
   const problemCount = deadLetterCount + quarantinedCount
-  const shouldInspectLedger = problemCount > 0 || ledgerFilter !== 'problem'
+  const shouldInspectLedger = !cloudMode && (problemCount > 0 || ledgerFilter !== 'problem')
 
   const {
     data: ledgerData,

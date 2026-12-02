@@ -698,7 +698,6 @@ _CORE_FACT_KEYS = frozenset(
         "service_id",
         "domain",
         "raw_json",
-        "waf_req_id",
         "ngwaf_bot_verification_state",
     }
 )

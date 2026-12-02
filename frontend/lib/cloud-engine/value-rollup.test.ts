@@ -540,4 +540,26 @@ describe("valueFromRollup", () => {
     expect(partial!.caching).toEqual(full!.caching);
     expect(partial!.network).toEqual(full!.network);
   });
+
+  it("counts threats_blocked in VALUE_SUMMARY_TAB_RESIDUAL only when waf is true and waf_resp is 406", async () => {
+    const { VALUE_SUMMARY_TAB_RESIDUAL } = await import("./value-residual");
+    const ts = BigInt(T0 + 60_000);
+    const bytes = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(Number(ts)), new Date(Number(ts) + 1000), new Date(Number(ts) + 2000)] },
+        { name: "resp_bytes", type: "INT64", data: [BigInt(100), BigInt(200), BigInt(300)] },
+        { name: "elapsed", type: "INT64", data: [BigInt(10), BigInt(20), BigInt(30)] },
+        { name: "edge", type: "BOOLEAN", data: [true, true, true] },
+        { name: "cache", type: "STRING", data: ["MISS", "MISS", "HIT"] },
+        { name: "proto", type: "STRING", data: ["HTTP/1.1", "HTTP/1.1", "HTTP/1.1"] },
+        { name: "waf", type: "BOOLEAN", data: [true, true, false] },
+        { name: "waf_resp", type: "INT64", data: [BigInt(406), BigInt(200), BigInt(200)] },
+      ],
+    });
+    const acc = VALUE_SUMMARY_TAB_RESIDUAL.accumulate(T0, T1);
+    await acc.add(bytes);
+    const res = acc.finish();
+    expect(res.overview?.requests).toBe(3);
+    expect(res.overview?.threatsBlocked).toBe(1);
+  });
 });

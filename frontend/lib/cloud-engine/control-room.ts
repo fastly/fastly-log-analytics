@@ -157,7 +157,7 @@ export async function cloudControlRoomRecentErrors(
           ${urlExpr} AS url,
           ${popExpr} AS pop,
           ${ipExpr} AS client_ip
-        FROM logs
+        FROM requests
         WHERE epoch_ms("timestamp") >= ${fromMs}
           AND epoch_ms("timestamp") < ${toMs}
           AND status BETWEEN 400 AND 599
@@ -334,7 +334,7 @@ export async function cloudControlRoomCorrelate(
         SELECT
           CAST("${actualCol}" AS VARCHAR) AS value,
           COUNT(*)::DOUBLE AS count
-        FROM logs
+        FROM requests
         WHERE status BETWEEN 400 AND 599
           AND "${actualCol}" IS NOT NULL
           AND TRIM(CAST("${actualCol}" AS VARCHAR)) <> ''

@@ -529,6 +529,12 @@ describe("DuckDB browser assets", () => {
       });
       expect(assetRes).toBeDefined();
 
+      // 2g. control-room.ts executes directly against DuckDB requests (not logs):
+      const crErrRows = await ctx.executeSql<{ status: number; url: string }>(
+        `SELECT CAST("status" AS INTEGER) AS status, COALESCE(CAST("url" AS VARCHAR), '') AS url FROM requests WHERE status BETWEEN 400 AND 599 LIMIT 5`,
+      );
+      expect(Array.isArray(crErrRows)).toBe(true);
+
       const netRes = await queryNetworkQuality({
         start_time: startIso,
         end_time: endIso,

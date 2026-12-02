@@ -14,6 +14,7 @@ import {
 } from 'lucide-react'
 
 import { client, queryKeys, unwrapClient } from '@/lib/api'
+import { isCloudMode } from '@/lib/cloud-engine/mode'
 import { useServiceStore } from '@/stores/filterStore'
 import { useMounted } from '@/hooks/useBootstrap'
 import { keepPreviousWithinService } from '@/hooks/useDashboardCards'
@@ -84,7 +85,7 @@ export function ClickHouseAdminClient({ initialServiceId }: ClickHouseAdminClien
   const statusQuery = useQuery({
     queryKey: statusQueryKey,
     queryFn: ({ signal }) => fetchClickHouseStatus(resolvedServiceId, signal),
-    enabled: mounted && Boolean(resolvedServiceId),
+    enabled: mounted && !isCloudMode() && Boolean(resolvedServiceId),
     placeholderData: keepPreviousWithinService(statusQueryKey, 3),
     staleTime: 15_000,
     retry: false,

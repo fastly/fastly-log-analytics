@@ -167,6 +167,9 @@ pub struct RequestSchema {
     /// The column of each positional-array slot, in the compact log format's order: logged
     /// catalog fields, then custom columns. `None` is a slot with no column.
     wire: Vec<Option<usize>>,
+    /// `(gap_start, gap_len)` when the trailing catalog slots (`sample_prob`, `trace_id`,
+    /// `span_id`) are absent in an older VCL array line of length `wire.len() - gap_len`.
+    legacy_tail_shift: Option<(usize, usize)>,
     arrow: SchemaRef,
     custom: Vec<CustomColumn>,
     hash: String,
@@ -204,13 +207,28 @@ impl RequestSchema {
             kinds.push(column.kind);
             fields.push(Field::new(&column.name, data_type(column.kind), true));
         }
-        let mut wire: Vec<Option<usize>> = crate::catalog::data()["fields"]
+        let logged_catalog: Vec<(&str, Option<usize>)> = crate::catalog::data()["fields"]
             .as_array()
             .into_iter()
             .flatten()
             .filter(|field| crate::catalog::logged_vcl(field).is_some())
-            .map(|field| field["id"].as_str().and_then(|id| index.get(id).copied()))
+            .map(|field| {
+                let id = field["id"].as_str().unwrap_or("");
+                (id, index.get(id).copied())
+            })
             .collect();
+        let legacy_tail_shift = if !custom.is_empty()
+            && logged_catalog.len() >= 3
+            && logged_catalog[logged_catalog.len() - 3..]
+                .iter()
+                .map(|(id, _)| *id)
+                .eq(["sample_prob", "trace_id", "span_id"])
+        {
+            Some((logged_catalog.len() - 3, 3))
+        } else {
+            None
+        };
+        let mut wire: Vec<Option<usize>> = logged_catalog.into_iter().map(|(_, col)| col).collect();
         wire.extend(
             custom
                 .iter()
@@ -241,6 +259,7 @@ impl RequestSchema {
             names,
             index,
             wire,
+            legacy_tail_shift,
             arrow: Arc::new(Schema::new(fields)),
             custom,
             hash,
@@ -503,6 +522,44 @@ impl<'de> Visitor<'de> for RowSeed<'_, 'de> {
         Ok(())
     }
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        if let Some((gap_start, gap_len)) = self.schema.legacy_tail_shift {
+            let mut raw_vals = Vec::with_capacity(self.schema.wire.len());
+            let mut extra = false;
+            while raw_vals.len() < self.schema.wire.len() {
+                let Some(value) = seq.next_element::<Raw<'de>>()? else {
+                    break;
+                };
+                raw_vals.push(value);
+            }
+            while seq.next_element::<IgnoredAny>()?.is_some() {
+                extra = true;
+            }
+            if !extra && raw_vals.len() + gap_len == self.schema.wire.len() {
+                for (val, &col) in raw_vals[..gap_start]
+                    .iter()
+                    .zip(&self.schema.wire[..gap_start])
+                {
+                    if let Some(i) = col {
+                        self.slots[i] = Some(val.clone());
+                    }
+                }
+                for (val, &col) in raw_vals[gap_start..]
+                    .iter()
+                    .zip(&self.schema.wire[gap_start + gap_len..])
+                {
+                    if let Some(i) = col {
+                        self.slots[i] = Some(val.clone());
+                    }
+                }
+            } else {
+                for (val, &col) in raw_vals.into_iter().zip(&self.schema.wire) {
+                    if let Some(i) = col {
+                        self.slots[i] = Some(val);
+                    }
+                }
+            }
+            return Ok(());
+        }
         for &column in &self.schema.wire {
             match column {
                 Some(i) => {
@@ -1469,6 +1526,37 @@ mod tests {
             Some(Raw::Null) => "null".into(),
             Some(Raw::Other) => "other".into(),
         }
+    }
+
+    #[test]
+    fn positional_array_decodes_legacy_96_slot_custom_fields_without_shift() {
+        let log_fields = serde_json::json!({
+            "custom_fields": [
+                {"name": "cmcd_bl", "duckdb_type": "BIGINT", "enabled": true},
+                {"name": "cmcd_ot", "duckdb_type": "VARCHAR", "enabled": true},
+                {"name": "cmcd_sid", "duckdb_type": "VARCHAR", "enabled": true},
+                {"name": "edge_score", "duckdb_type": "INTEGER", "enabled": true}
+            ]
+        });
+        let schema = RequestSchema::for_fields(&log_fields);
+        let (gap_start, gap_len) = schema.legacy_tail_shift.expect("expected 3-slot shift");
+        assert_eq!(gap_len, 3);
+        let legacy_len = schema.wire.len() - gap_len;
+        let mut arr: Vec<Value> = vec![Value::Null; legacy_len];
+        arr[1] = serde_json::json!(1700000000000_i64);
+        arr[gap_start] = serde_json::json!(250);
+        arr[gap_start + 1] = serde_json::json!("v");
+        arr[gap_start + 2] = serde_json::json!("sim-abc");
+        arr[gap_start + 3] = serde_json::json!(75);
+        let line = serde_json::to_vec(&arr).unwrap();
+        let mut slots = vec![None; schema.kinds.len()];
+        assert!(decode_row(&schema, &line, &mut slots));
+        let get = |name: &str| &slots[schema.index[name]];
+        assert_eq!(show(get("sample_prob")), "absent");
+        assert_eq!(show(get("cmcd_bl")), "n:250");
+        assert_eq!(show(get("cmcd_ot")), "s:v");
+        assert_eq!(show(get("cmcd_sid")), "s:sim-abc");
+        assert_eq!(show(get("edge_score")), "n:75");
     }
 
     #[test]
