@@ -23,6 +23,29 @@ interface BubbleUpData {
   dimensions?: BubbleUpDimension[];
 }
 
+export function resolveBubbleUpBounds(
+  startTime: number,
+  endTime: number,
+  baselineStartTime?: number,
+  baselineEndTime?: number,
+) {
+  const safeEnd = Number.isFinite(endTime) ? endTime : Date.now();
+  const safeStart = Number.isFinite(startTime) && startTime < safeEnd ? startTime : safeEnd - 3_600_000;
+  const span = Math.max(1, safeEnd - safeStart);
+  const effBaseEnd = typeof baselineEndTime === "number" && Number.isFinite(baselineEndTime)
+    ? baselineEndTime
+    : safeStart;
+  const effBaseStart = typeof baselineStartTime === "number" && Number.isFinite(baselineStartTime) && baselineStartTime < effBaseEnd
+    ? baselineStartTime
+    : effBaseEnd - span;
+  return {
+    startTime: safeStart,
+    endTime: safeEnd,
+    baselineStartTime: effBaseStart,
+    baselineEndTime: effBaseEnd,
+  };
+}
+
 export function BubbleUpPanel({
   startTime,
   endTime,
@@ -31,9 +54,10 @@ export function BubbleUpPanel({
 }: {
   startTime: number;
   endTime: number;
-  baselineStartTime: number;
-  baselineEndTime: number;
+  baselineStartTime?: number;
+  baselineEndTime?: number;
 }) {
+  const bounds = resolveBubbleUpBounds(startTime, endTime, baselineStartTime, baselineEndTime);
   const [state, setState] = useState<{
     key: string;
     data: BubbleUpData | null;
@@ -45,10 +69,10 @@ export function BubbleUpPanel({
     [filters],
   );
   const requestKey = JSON.stringify({
-    startTime,
-    endTime,
-    baselineStartTime,
-    baselineEndTime,
+    startTime: bounds.startTime,
+    endTime: bounds.endTime,
+    baselineStartTime: bounds.baselineStartTime,
+    baselineEndTime: bounds.baselineEndTime,
     filters: filterPayload,
   });
 
@@ -58,10 +82,10 @@ export function BubbleUpPanel({
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        start_time: new Date(startTime).toISOString(),
-        end_time: new Date(endTime).toISOString(),
-        baseline_start_time: new Date(baselineStartTime).toISOString(),
-        baseline_end_time: new Date(baselineEndTime).toISOString(),
+        start_time: new Date(bounds.startTime).toISOString(),
+        end_time: new Date(bounds.endTime).toISOString(),
+        baseline_start_time: new Date(bounds.baselineStartTime).toISOString(),
+        baseline_end_time: new Date(bounds.baselineEndTime).toISOString(),
         filters: filterPayload,
       }),
       signal: controller.signal,
@@ -85,7 +109,7 @@ export function BubbleUpPanel({
     return () => {
       controller.abort();
     };
-  }, [startTime, endTime, baselineStartTime, baselineEndTime, filterPayload, requestKey]);
+  }, [bounds.startTime, bounds.endTime, bounds.baselineStartTime, bounds.baselineEndTime, filterPayload, requestKey]);
 
   const isLoading = state.key !== requestKey;
   const error = !isLoading ? state.error : null;

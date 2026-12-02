@@ -101,7 +101,7 @@ type NetworkSections = NonNullable<components['schemas']['NetworkHealthRequest']
 type NetworkBundleSections = NonNullable<components['schemas']['NetworkBundleRequest']['sections']>
 const NETWORK_ROLLUP_SECTIONS: NetworkSections = ['summary', 'leaderboard', 'metro_leaderboard', 'heatmap', 'buckets']
 const NETWORK_CORE_SECTIONS: NetworkSections = [...NETWORK_ROLLUP_SECTIONS, 'cities', 'map_buckets']
-const NETWORK_MAP_SECTIONS: NetworkSections = ['buckets', 'cities', 'map_buckets']
+const NETWORK_MAP_SECTIONS: NetworkSections = ['cities', 'map_buckets']
 const NETWORK_SHIELDING_SECTIONS: NetworkSections = ['shielding_analysis']
 const NETWORK_CLOUD_UNFILTERED_BUNDLE_SECTIONS: NetworkBundleSections = [
   ...NETWORK_ROLLUP_SECTIONS, 'pop_health', 'transport',
@@ -158,17 +158,31 @@ function NetworkBody({ startTime, endTime, activeServiceId, filterPayload }: Rep
   const highScaleBundle = !cloudMode
   const qualityFromBundle = cloudFiltered || highScaleBundle
 
+  const bundleScopeKey = React.useMemo(
+    () => JSON.stringify([activeServiceId, relativeRange, isAutoRange, startTime, endTime, filterPayload]),
+    [activeServiceId, relativeRange, isAutoRange, startTime, endTime, filterPayload],
+  )
+  const [bundleDefaults, setBundleDefaults] = useState(() => ({
+    scopeKey: bundleScopeKey,
+    bucketSeconds: animBucketSeconds,
+    regionCountry,
+  }))
   const windowKey = `${relativeRange ?? ''}|${startTime ?? ''}|${endTime ?? ''}`
   if (windowKey !== seenWindowKey) {
     setSeenWindowKey(windowKey)
+    let nextBucket = animBucketSeconds
     const recommended = defaultStepSecondsForWindow(startTime, endTime)
     if (recommended != null && startTime && endTime) {
       const windowSecs = Math.max(1, (Date.parse(endTime) - Date.parse(startTime)) / 1000)
       const estBuckets = windowSecs / animBucketSeconds
       if (estBuckets < 4 || estBuckets > 180) {
+        nextBucket = recommended
         setAnimBucketSeconds(recommended)
       }
     }
+    setBundleDefaults({ scopeKey: bundleScopeKey, bucketSeconds: nextBucket, regionCountry })
+  } else if (bundleDefaults.scopeKey !== bundleScopeKey) {
+    setBundleDefaults({ scopeKey: bundleScopeKey, bucketSeconds: animBucketSeconds, regionCountry })
   }
 
   const postNetworkHealth = (sections: NetworkSections, rangeToken: string | null, signal: AbortSignal | undefined, targetAsn = mapAsn) =>
@@ -185,13 +199,13 @@ function NetworkBody({ startTime, endTime, activeServiceId, filterPayload }: Rep
     serviceId: activeServiceId,
     filterPayload,
     range,
-    keyParts: [animBucketSeconds, regionCountry],
+    keyParts: [bundleDefaults.bucketSeconds, bundleDefaults.regionCountry],
     queryOptions: { enabled: true },
     queryFn: ({ rangeToken, signal }) => unwrapClient(client.POST('/api/network/bundle', {
       signal,
       body: {
         start_time: startTime!, end_time: endTime!, filters: filterPayload ?? {}, metric,
-        bucket_seconds: animBucketSeconds, top_n: 30, map_asn: 'all', region_country: regionCountry,
+        bucket_seconds: bundleDefaults.bucketSeconds, top_n: 30, map_asn: 'all', region_country: bundleDefaults.regionCountry,
         sections: highScaleBundle
           ? NETWORK_HIGH_SCALE_BUNDLE_SECTIONS
           : (rollupFirst ? NETWORK_CLOUD_UNFILTERED_BUNDLE_SECTIONS : NETWORK_CLOUD_FILTERED_BUNDLE_SECTIONS),
@@ -200,10 +214,11 @@ function NetworkBody({ startTime, endTime, activeServiceId, filterPayload }: Rep
     })),
   })
 
+  const mapBucketChanged = animBucketSeconds !== bundleDefaults.bucketSeconds
   const mapQuery = useAnalyticsReportQuery<NetworkHealthResponse>({
     namespace: ['network', 'health', 'map'], serviceId: activeServiceId, filterPayload, range,
     keyParts: [animBucketSeconds, mapAsn],
-    queryOptions: { enabled: rollupFirst || mapAsn !== 'all' },
+    queryOptions: { enabled: rollupFirst || mapAsn !== 'all' || mapBucketChanged },
     queryFn: ({ rangeToken, signal }) => postNetworkHealth(NETWORK_MAP_SECTIONS, rangeToken, signal, mapAsn),
   })
 
@@ -217,10 +232,11 @@ function NetworkBody({ startTime, endTime, activeServiceId, filterPayload }: Rep
     queryFn: ({ rangeToken, signal }) => postNetworkHealth(NETWORK_SHIELDING_SECTIONS, rangeToken, signal, mapAsn),
   })
 
+  const qualityRegionChanged = regionCountry !== bundleDefaults.regionCountry
   const qualityQuery = useAnalyticsReportQuery<NetworkQualityResponse>({
     namespace: ['network', 'quality'], serviceId: activeServiceId, filterPayload, range,
     keyParts: [regionCountry],
-    queryOptions: { enabled: rollupFirst },
+    queryOptions: { enabled: rollupFirst || (qualityFromBundle && qualityRegionChanged) },
     queryFn: ({ rangeToken, signal }) => unwrapClient(client.POST('/api/network-quality', {
       signal,
       body: {
@@ -234,17 +250,21 @@ function NetworkBody({ startTime, endTime, activeServiceId, filterPayload }: Rep
   const coreError = bundleQuery.error
   const coreIsFetching = bundleQuery.isFetching
   const rollup = readRollupMeta(data)
-  const mapFromCore = mapAsn === 'all' && !rollupFirst
-  const mapData = mapFromCore ? data : (mapQuery.data ?? (rollupFirst ? undefined : data))
-  const qualityData = qualityFromBundle ? (bundleQuery.data?.quality ?? undefined) : qualityQuery.data
-  const qualityError = qualityFromBundle ? bundleQuery.error : qualityQuery.error
-  const qualityIsFetching = qualityFromBundle ? bundleQuery.isFetching : qualityQuery.isFetching
+  const mapFromCore = !rollupFirst && mapAsn === 'all' && !mapBucketChanged
+  const rawMapData = mapFromCore ? data : (mapQuery.data ?? (rollupFirst ? undefined : data))
+  const mapData = rawMapData && !rawMapData.buckets?.length && data?.buckets?.length
+    ? { ...rawMapData, buckets: data.buckets }
+    : rawMapData
+  const qualityFromBundleActive = qualityFromBundle && !qualityRegionChanged
+  const qualityData = qualityFromBundleActive ? (bundleQuery.data?.quality ?? undefined) : qualityQuery.data
+  const qualityError = qualityFromBundleActive ? bundleQuery.error : qualityQuery.error
+  const qualityIsFetching = qualityFromBundleActive ? bundleQuery.isFetching : qualityQuery.isFetching
   const isCoreLoadingInitial = bundleQuery.isLoading || (bundleQuery.isFetching && !bundleQuery.data)
   const isMapLoadingInitial = !mapData && (mapFromCore ? isCoreLoadingInitial : mapQuery.isLoading || (mapQuery.isFetching && !mapQuery.data))
   const isShieldingLoadingInitial = highScaleBundle
     ? isCoreLoadingInitial
     : (!shieldingEnabled || shieldingQuery.isLoading || (shieldingQuery.isFetching && !shieldingQuery.data))
-  const isQualityLoadingInitial = qualityFromBundle
+  const isQualityLoadingInitial = qualityFromBundleActive
     ? isCoreLoadingInitial
     : (qualityQuery.isLoading || (qualityQuery.isFetching && !qualityQuery.data))
 

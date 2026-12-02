@@ -106,6 +106,9 @@ class _UrlRequestsBase(BaseModel):
 
 
 class LargeUncompressedAssetRow(_UrlRequestsBase):
+    asset_type: str | None = None
+    content_encoding: str | None = None
+    avg_size_bytes: float | None = None
     avg_bytes: float
     total_bytes: int
     status: int
@@ -113,7 +116,10 @@ class LargeUncompressedAssetRow(_UrlRequestsBase):
 
 class LowTtlAssetRow(_UrlRequestsBase):
     avg_ttl: float
+    avg_ttl_seconds: float | None = None
     asset_type: str
+    cache_status: str = "MISS"
+    hit_ratio_pct: float = 0.0
 
 
 class AssetsAggregatesResponse(AnalyticsCompletenessMixin, BaseResponse):

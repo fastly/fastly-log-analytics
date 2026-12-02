@@ -432,31 +432,87 @@ def _finalize_label_write(request: Request, service_id: str, row: dict) -> dict:
     return _project_label_for_analyst(row) if _is_analyst_request(request) else row
 
 
-def _scoring_time_window(request: Request, since_hours: int) -> tuple[str, str | None]:
+def _resolve_scoring_end_anchor(
+    request: Request,
+    end_time: str | None = None,
+    clamp_end: str | None = None,
+) -> datetime | None:
+    qp = getattr(request, "query_params", None)
+    end_val = end_time if isinstance(end_time, str) else None
+    clamp_val = clamp_end if isinstance(clamp_end, str) else None
+    raw = end_val if end_val is not None else clamp_val
+    if raw is None and qp is not None:
+        raw = qp.get("end_time") or qp.get("clamp_end")
+    if raw is None or not str(raw).strip():
+        return None
+    parsed = parse_iso_utc(str(raw).strip())
+    if parsed is None:
+        raise HTTPException(
+            status_code=400,
+            detail=make_error("invalid_time_range", "Invalid end_time / clamp_end timestamp"),
+        )
+    return parsed
+
+
+def _scoring_time_window(
+    request: Request,
+    since_hours: int,
+    *,
+    end_time: str | None = None,
+    clamp_end: str | None = None,
+) -> tuple[str, str | None]:
     since_hours = int(since_hours)
     session = getattr(request.state, "analyst_session", None)
+    anchor_end = _resolve_scoring_end_anchor(request, end_time=end_time, clamp_end=clamp_end)
+    if anchor_end is not None:
+        start_dt = anchor_end - timedelta(hours=since_hours)
+        start_iso: str | None
+        end_iso: str | None
+        if session is None:
+            start_iso, end_iso = start_dt.isoformat(), anchor_end.isoformat()
+        else:
+            start_iso, end_iso = clamp_or_400(
+                get_analyst_time_bounds(request),
+                start_dt.isoformat(),
+                anchor_end.isoformat(),
+                analyst_session=session,
+            )
+        return (
+            f"timestamp >= parseDateTime64BestEffort('{start_iso}', 3, 'UTC') "
+            f"AND timestamp < parseDateTime64BestEffort('{end_iso}', 3, 'UTC')",
+            f"{start_iso}|{end_iso}",
+        )
     if session is None:
         return f"timestamp >= now() - INTERVAL {since_hours} HOUR", None
     now = datetime.now(UTC)
-    start_iso, end_iso = clamp_or_400(
+    clamped_start, clamped_end = clamp_or_400(
         get_analyst_time_bounds(request),
         (now - timedelta(hours=since_hours)).isoformat(),
         now.isoformat(),
         analyst_session=session,
     )
     return (
-        f"timestamp >= parseDateTime64BestEffort('{start_iso}', 3, 'UTC') "
-        f"AND timestamp < parseDateTime64BestEffort('{end_iso}', 3, 'UTC')",
-        f"{start_iso}|{end_iso}",
+        f"timestamp >= parseDateTime64BestEffort('{clamped_start}', 3, 'UTC') "
+        f"AND timestamp < parseDateTime64BestEffort('{clamped_end}', 3, 'UTC')",
+        f"{clamped_start}|{clamped_end}",
     )
 
 
 def _prepare_scoring_query(
-    request: Request, service_id: str, since_hours: int
+    request: Request,
+    service_id: str,
+    since_hours: int,
+    *,
+    end_time: str | None = None,
+    clamp_end: str | None = None,
 ) -> tuple[str, set[str], str, str | None]:
     _enforce_scoring_service_scope(request, service_id)
     cols = _table_columns(service_id)
-    return _scoring_source(_safe_table_name(service_id), cols), cols, *_scoring_time_window(request, since_hours)
+    return (
+        _scoring_source(_safe_table_name(service_id), cols),
+        cols,
+        *_scoring_time_window(request, since_hours, end_time=end_time, clamp_end=clamp_end),
+    )
 
 
 def _cached_scoring_rows(cache_key: tuple, since_hours: int, fetch_fn, ts_field: str = "hour", **extra: object) -> dict:
@@ -678,23 +734,32 @@ def scoring_analytics_composite(
     request: Request,
     service_id: str = Path(..., description="Logging service ID"),
     since_hours: int = Query(default=24, ge=1, le=168),
+    end_time: str | None = Query(default=None),
+    clamp_end: str | None = Query(default=None),
 ) -> dict:
     """Composite of the analytics endpoints into a single round-trip."""
     _enforce_scoring_service_scope(request, service_id)
     _table_columns(service_id)
     sh = int(since_hours)
+    anchor_kw: dict[str, str] = {}
+    if isinstance(end_time, str):
+        anchor_kw["end_time"] = end_time
+    if isinstance(clamp_end, str):
+        anchor_kw["clamp_end"] = clamp_end
     tasks = {
-        "top_flagged": lambda: scoring_top_flagged(request=request, service_id=service_id, since_hours=sh, limit=200),
+        "top_flagged": lambda: scoring_top_flagged(
+            request=request, service_id=service_id, since_hours=sh, limit=200, **anchor_kw
+        ),
         "score_distribution": lambda: scoring_score_distribution(
-            request=request, service_id=service_id, since_hours=sh
+            request=request, service_id=service_id, since_hours=sh, **anchor_kw
         ),
         "compliance_breakdown": lambda: scoring_compliance_breakdown(
-            request=request, service_id=service_id, since_hours=sh
+            request=request, service_id=service_id, since_hours=sh, **anchor_kw
         ),
         "latency_timeseries": lambda: scoring_latency_timeseries(
-            request=request, service_id=service_id, since_hours=sh
+            request=request, service_id=service_id, since_hours=sh, **anchor_kw
         ),
-        "health": lambda: scoring_health(request=request, service_id=service_id, since_hours=sh),
+        "health": lambda: scoring_health(request=request, service_id=service_id, since_hours=sh, **anchor_kw),
     }
     if not _is_analyst_request(request):
         tasks["evaluation"] = lambda: scoring_evaluation(request=request, service_id=service_id)
@@ -803,9 +868,13 @@ def scoring_top_flagged(
     service_id: str = Path(...),
     since_hours: int = Query(default=24, ge=1, le=168),
     limit: int = Query(default=50, ge=1, le=500),
+    end_time: str | None = Query(default=None),
+    clamp_end: str | None = Query(default=None),
 ) -> dict:
     """Recent rows with non-null edge_score, sorted by score DESC."""
-    src, _cols, ts_pred, win_disc = _prepare_scoring_query(request, service_id, since_hours)
+    src, _cols, ts_pred, win_disc = _prepare_scoring_query(
+        request, service_id, since_hours, end_time=end_time, clamp_end=clamp_end
+    )
     out = _cached_scoring_rows(
         ("top-flagged", service_id, since_hours, limit, win_disc),
         since_hours,
@@ -829,10 +898,16 @@ def scoring_top_flagged(
     response_model_exclude_unset=True,
 )
 def scoring_score_distribution(
-    request: Request, service_id: str = Path(...), since_hours: int = Query(default=24, ge=1, le=168)
+    request: Request,
+    service_id: str = Path(...),
+    since_hours: int = Query(default=24, ge=1, le=168),
+    end_time: str | None = Query(default=None),
+    clamp_end: str | None = Query(default=None),
 ) -> dict:
     """Hourly buckets × score buckets (0, 25, 50, 75, 100)."""
-    src, _cols, ts_pred, win_disc = _prepare_scoring_query(request, service_id, since_hours)
+    src, _cols, ts_pred, win_disc = _prepare_scoring_query(
+        request, service_id, since_hours, end_time=end_time, clamp_end=clamp_end
+    )
     return _cached_scoring_rows(
         ("score-distribution", service_id, since_hours, win_disc),
         since_hours,
@@ -846,10 +921,16 @@ def scoring_score_distribution(
     response_model_exclude_unset=True,
 )
 def scoring_compliance_breakdown(
-    request: Request, service_id: str = Path(...), since_hours: int = Query(default=24, ge=1, le=168)
+    request: Request,
+    service_id: str = Path(...),
+    since_hours: int = Query(default=24, ge=1, le=168),
+    end_time: str | None = Query(default=None),
+    clamp_end: str | None = Query(default=None),
 ) -> dict:
     """Hourly count grouped by edge_cookie_compliance."""
-    src, _cols, ts_pred, win_disc = _prepare_scoring_query(request, service_id, since_hours)
+    src, _cols, ts_pred, win_disc = _prepare_scoring_query(
+        request, service_id, since_hours, end_time=end_time, clamp_end=clamp_end
+    )
     return _cached_scoring_rows(
         ("compliance-breakdown", service_id, since_hours, win_disc),
         since_hours,
@@ -863,10 +944,16 @@ def scoring_compliance_breakdown(
     response_model_exclude_unset=True,
 )
 def scoring_latency_timeseries(
-    request: Request, service_id: str = Path(...), since_hours: int = Query(default=24, ge=1, le=168)
+    request: Request,
+    service_id: str = Path(...),
+    since_hours: int = Query(default=24, ge=1, le=168),
+    end_time: str | None = Query(default=None),
+    clamp_end: str | None = Query(default=None),
 ) -> dict:
     """Time-series of scorer latency + fail-open errors (minute buckets for <=1h, hourly otherwise)."""
-    src, cols, ts_pred, win_disc = _prepare_scoring_query(request, service_id, since_hours)
+    src, cols, ts_pred, win_disc = _prepare_scoring_query(
+        request, service_id, since_hours, end_time=end_time, clamp_end=clamp_end
+    )
     has_rtt, has_exec = "edge_score_rtt_us" in cols, "edge_score_exec_us" in cols
     bucket = "minute" if int(since_hours) <= 1 else "hour"
     return _cached_scoring_rows(
@@ -880,10 +967,16 @@ def scoring_latency_timeseries(
 
 @router.get("/{service_id}/scoring/health", response_model=ScoringHealthResponse, response_model_exclude_unset=True)
 def scoring_health(
-    request: Request, service_id: str = Path(...), since_hours: int = Query(default=24, ge=1, le=168)
+    request: Request,
+    service_id: str = Path(...),
+    since_hours: int = Query(default=24, ge=1, le=168),
+    end_time: str | None = Query(default=None),
+    clamp_end: str | None = Query(default=None),
 ) -> dict:
     """High-level scoring health snapshot for the admin dashboard."""
-    src, cols, ts_pred, win_disc = _prepare_scoring_query(request, service_id, since_hours)
+    src, cols, ts_pred, win_disc = _prepare_scoring_query(
+        request, service_id, since_hours, end_time=end_time, clamp_end=clamp_end
+    )
     has_rtt, has_exec = "edge_score_rtt_us" in cols, "edge_score_exec_us" in cols
 
     def _produce() -> dict:
@@ -1058,11 +1151,15 @@ def scoring_threshold_preview(
     service_id: str = Path(...),
     threshold: int = Query(default=75, ge=0, le=100),
     since_hours: int = Query(default=24, ge=1, le=168),
+    end_time: str | None = Query(default=None),
+    clamp_end: str | None = Query(default=None),
 ) -> dict:
     """Preview flagged vs passed confusion counts at a given enforcement threshold."""
     import backend.scoring as _labels
 
-    src, _cols, ts_pred, win_disc = _prepare_scoring_query(request, service_id, since_hours)
+    src, _cols, ts_pred, win_disc = _prepare_scoring_query(
+        request, service_id, since_hours, end_time=end_time, clamp_end=clamp_end
+    )
     threshold_int = int(threshold)
 
     def _produce() -> dict:
@@ -1108,6 +1205,8 @@ def scoring_session_events(
     service_id: ServiceId,
     sid: str = Path(..., description="Edge session id (12-hex chars)"),
     since_days: int = Query(default=30, ge=1, le=90),
+    end_time: str | None = Query(default=None),
+    clamp_end: str | None = Query(default=None),
 ) -> dict:
     """Return the event timeline for a single session (up to 500 events)."""
     _enforce_scoring_service_scope(request, service_id)
@@ -1126,7 +1225,7 @@ def scoring_session_events(
                 field="sid",
             ),
         )
-    ts_pred, disc = _scoring_time_window(request, int(since_days) * 24)
+    ts_pred, disc = _scoring_time_window(request, int(since_days) * 24, end_time=end_time, clamp_end=clamp_end)
     grouped = _fetch_session_events(
         service_id, [sid], since_days=since_days, ts_predicate=(ts_pred if disc is not None else None)
     )

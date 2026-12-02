@@ -248,7 +248,7 @@ function SessionDetailClient() {
   const serviceId = params.get('service') || activeServiceId
   const bootstrapResolved = useBootstrapResolved()
   const detail = useQuery({
-    queryKey: queryKeys.sessions.detailPage(serviceId, token),
+    queryKey: queryKeys.sessions.detail(serviceId, token),
     queryFn: ({ signal }) => {
       if (!token || !serviceId) {
         throw new Error('Session link unavailable. Reopen Session Details from the Sessions list in this tab.')

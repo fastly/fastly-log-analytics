@@ -146,7 +146,7 @@ export function RumClient({
   const liveRef = useMemo(() => ({ current: liveNode }), [liveNode])
   const liveVisible = useInViewOnce(liveRef, { rootMargin: '400px', enabled: queriesEnabled })
 
-  const { data: analytics, isLoading, isError, refetch } = useAnalyticsReportQuery<RumAnalytics | null>({
+  const { data: analytics, isLoading, isError, isPlaceholderData: isAnalyticsPlaceholder, refetch } = useAnalyticsReportQuery<RumAnalytics | null>({
     namespace: ['rum-analytics'],
     serviceId,
     filterPayload,
@@ -175,8 +175,12 @@ export function RumClient({
   )
 
   const hasRumData = Boolean(analytics && !analytics.no_data && analytics.beacon_count > 0)
+  const analyticsReadyForDetails = hasRumData && !isAnalyticsPlaceholder
+  const analyticsHasResources = Boolean(
+    (analytics?.slowest_urls?.length ?? 0) > 0 || (analytics?.slowest_networks?.length ?? 0) > 0,
+  )
   const { data: resourceTimings, isLoading: isResourceTimingsLoading } = useQuery({
-    queryKey: ['rum-resource-timings', serviceId, liveRangeKey, anchor, filterPayload],
+    queryKey: queryKeys.rumResourceTimings(serviceId, liveRangeKey, anchor, filterPayload),
     queryFn: async ({ signal }) => {
       if (!serviceId) return null
       const params = new URLSearchParams()
@@ -191,7 +195,7 @@ export function RumClient({
       if (!res.ok) throw new Error(res.errorText || `RUM resource timings failed (HTTP ${res.status})`)
       return recordOrNull(res.data)
     },
-    enabled: cloudMode && queriesEnabled && hasRumData && resourcesVisible,
+    enabled: cloudMode && queriesEnabled && analyticsReadyForDetails && !analyticsHasResources && resourcesVisible,
     refetchInterval: false,
   })
 
@@ -266,7 +270,7 @@ export function RumClient({
           <RumClientResourceTablesSection
             slowestUrls={resourceTimings?.slowest_urls ?? analytics.slowest_urls ?? []}
             slowestNetworks={resourceTimings?.slowest_networks ?? analytics.slowest_networks ?? []}
-            isLoading={cloudMode && hasRumData && isResourceTimingsLoading}
+            isLoading={cloudMode && analyticsReadyForDetails && !analyticsHasResources && isResourceTimingsLoading}
           />
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-6" aria-busy="true">

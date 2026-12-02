@@ -271,23 +271,28 @@ function StreamDetailClient() {
   const token = nuqsToken ?? searchParams.get('token')
   const hasSession = Boolean(token)
   const activeServiceId = useEffectiveServiceId() ?? null
+  const serviceId = searchParams.get('service') || activeServiceId
   const bootstrapResolved = useBootstrapResolved()
 
   const { data: detailData, isLoading, isError, error, refetch } = useQuery({
-    queryKey: queryKeys.sessions.streamDetail(activeServiceId, token),
+    queryKey: queryKeys.sessions.detail(serviceId, token),
     queryFn: async ({ signal }) => {
-      if (!token) {
+      if (!token || !serviceId) {
         throw new Error('Stream link unavailable. Reopen Stream Details from the Sessions list in this tab.')
       }
-      return unwrapClient(client.POST('/api/sessions/detail', { signal, body: { session_token: token } }))
+      return unwrapClient(client.POST('/api/sessions/detail', {
+        signal,
+        headers: { 'x-service-id': serviceId },
+        body: { session_token: token },
+      }))
     },
-    enabled: !!activeServiceId && hasSession,
+    enabled: !!serviceId && hasSession,
     retry: false,
   })
 
   const aggregates = useStreamAggregates(detailData?.data)
 
-  if (!activeServiceId && bootstrapResolved) {
+  if (!serviceId && bootstrapResolved) {
     return <NoServiceSelected icon={Film} message="Select a service to view stream details." />
   }
 

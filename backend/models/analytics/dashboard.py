@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 
 from backend.models.analytics._common import (
     AnalyticsCompletenessMixin,
@@ -379,6 +379,17 @@ class AggregatesResponse(AnalyticsCompletenessMixin, BaseResponse, LogExtentsMix
 class BundleResponse(BaseResponse):
     aggregates: AggregatesResponse | None = None
     top_bots: SecurityTopBotsResponse | None = None
+    summary: JsonDict | None = None
+    fields: dict[str, JsonDict] | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_cloud_legacy_fields(self, handler: Any) -> Any:
+        data = handler(self)
+        if "summary" not in self.model_fields_set and self.summary is None:
+            data.pop("summary", None)
+        if "fields" not in self.model_fields_set and self.fields is None:
+            data.pop("fields", None)
+        return data
 
 
 class FieldValuesRequest(FilteredRequest):

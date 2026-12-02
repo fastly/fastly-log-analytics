@@ -109,10 +109,15 @@ def bubbleup(
     eff_where = " AND ".join(vis_clauses + clauses) if clauses else " AND ".join(vis_clauses)
 
     now = datetime.now(UTC)
-    params["sel_start"] = _to_ch_bound(start_time, fallback=now - timedelta(hours=1))
-    params["sel_end"] = _to_ch_bound(end_time, fallback=now)
-    params["base_start"] = _to_ch_bound(req.baseline_start_time, fallback=now - timedelta(hours=25))
-    params["base_end"] = _to_ch_bound(req.baseline_end_time, fallback=now - timedelta(hours=1))
+    sel_start = _to_ch_bound(start_time, fallback=now - timedelta(hours=1))
+    sel_end = _to_ch_bound(end_time, fallback=now)
+    span = sel_end - sel_start if sel_end > sel_start else timedelta(hours=1)
+    default_base_end = sel_start
+    default_base_start = default_base_end - span
+    params["sel_start"] = sel_start
+    params["sel_end"] = sel_end
+    params["base_start"] = _to_ch_bound(req.baseline_start_time, fallback=default_base_start)
+    params["base_end"] = _to_ch_bound(req.baseline_end_time, fallback=default_base_end)
 
     tot_query = f"""
     WITH

@@ -83,7 +83,7 @@ function PerformanceBody({
         signal,
         body: {
           filters: filterPayload,
-          sort_by: sortBy,
+          sort_by: 'p99',
           sections,
           ...rangeBody,
         },
@@ -95,12 +95,18 @@ function PerformanceBody({
     serviceId: activeServiceId,
     filterPayload,
     range,
-    keyParts: [sortBy],
+    keyParts: ['p99'],
     queryFn: ({ rangeBody, signal }) => postPerformance(undefined, rangeBody, signal),
   })
 
   const distData = distQuery.data
   const rollup = readRollupMeta(distData)
+
+  const sortedTopUrls = React.useMemo(() => {
+    const rows = distData?.top_urls
+    if (!rows?.length) return []
+    return [...rows].sort((a, b) => Number(b[sortBy] ?? -Infinity) - Number(a[sortBy] ?? -Infinity))
+  }, [distData?.top_urls, sortBy])
 
   const ttlDist = distData?.ttl_dist
   const ttlDistData = React.useMemo((): PlotlyTrace[] => {
@@ -212,14 +218,14 @@ function PerformanceBody({
           isFetching={distQuery.isFetching}
           loadingMessage="Profiling endpoint latency..."
           error={distQuery.error as AnalyticsCardError | null}
-          isEmpty={(distData?.top_urls?.length ?? 0) === 0}
+          isEmpty={sortedTopUrls.length === 0}
           className="min-h-[560px] [contain-intrinsic-size:560px] [content-visibility:auto]"
           contentClassName="p-0"
           helpContent={<SlowestUrlsHelp />}
         >
           <DataTable
             columns={urlColumns}
-            data={distData?.top_urls || []}
+            data={sortedTopUrls}
             hideToolbar
             columnVisibility={urlVisibility}
             onColumnVisibilityChange={setUrlVisibility}

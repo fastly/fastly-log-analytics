@@ -6,8 +6,8 @@ from backend.models.common import RangeKeyedRequest
 
 
 class BubbleUpRequest(RangeKeyedRequest):
-    baseline_start_time: str | int
-    baseline_end_time: str | int
+    baseline_start_time: str | int | None = None
+    baseline_end_time: str | int | None = None
     dimensions: list[str] | None = None
 
 

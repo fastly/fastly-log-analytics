@@ -73,7 +73,7 @@ function FastlyValueBody({ startTime, endTime, activeServiceId, filterPayload }:
       return [fromRollup, sections.filter((section) => !fromRollup.includes(section))]
     }
     if (filteredRollup && sections.includes('overview')) {
-      return [['overview'] as ValueSection[], sections]
+      return [['overview'] as ValueSection[], sections.filter((section) => section !== 'overview')]
     }
     return [[], sections]
   }, [rollupFirst, filteredRollup, activeTab, sections])

@@ -126,26 +126,61 @@ function OriginReportContent({
   const [urlVisibility, setUrlVisibility, onUrlVisChange] = useColumnVisibility()
   const [popVisibility, setPopVisibility, onPopVisChange] = useColumnVisibility()
   const [ipVisibility, setIpVisibility, onIpVisChange] = useColumnVisibility()
-  const bucketMinutes = INTERVAL_MAP[config.effectiveInterval] || 5
+  const cloudMode = isCloudMode()
+  const rawBucketMinutes = INTERVAL_MAP[config.effectiveInterval] || 5
+  const bucketMinutes = cloudMode ? rawBucketMinutes : Math.max(1, rawBucketMinutes)
+  const unfilteredCloud = cloudMode && !hasFilterValues(filterPayload)
+  const range = { relativeRange, isAutoRange, startTime, endTime, anchor }
+
+  const bundleScopeKey = React.useMemo(
+    () => JSON.stringify([activeServiceId, relativeRange, isAutoRange, startTime, endTime, filterPayload]),
+    [activeServiceId, relativeRange, isAutoRange, startTime, endTime, filterPayload],
+  )
+  const [initialTs, setInitialTs] = React.useState(() => ({
+    scopeKey: bundleScopeKey,
+    bucketMinutes,
+    metric: originMetric,
+    percentile: originPercentile,
+  }))
+  if (initialTs.scopeKey !== bundleScopeKey) {
+    setInitialTs({
+      scopeKey: bundleScopeKey,
+      bucketMinutes,
+      metric: originMetric,
+      percentile: originPercentile,
+    })
+  }
+  const tsParamsChanged =
+    bucketMinutes !== initialTs.bucketMinutes ||
+    originMetric !== initialTs.metric ||
+    originPercentile !== initialTs.percentile
 
   // Cloud answers these sections from summaries only when unfiltered; read them apart so they paint
   // without waiting on the raw scan the remaining sections need.
-  const rollupSections: OriginSection[] = isCloudMode() && !hasFilterValues(filterPayload)
-    ? originRollupSections({ metric: originMetric, bucketMinutes, splitByLeg: false })
+  const rollupSections: OriginSection[] = unfilteredCloud
+    ? originRollupSections({ metric: initialTs.metric, bucketMinutes: initialTs.bucketMinutes, splitByLeg: false })
     : []
   const rawSections = ORIGIN_SECTIONS.filter((section) => !rollupSections.includes(section))
-  const range = { relativeRange, isAutoRange, startTime, endTime, anchor }
 
-  const postOrigin = (sections: OriginSection[], rangeBody: RangeWire['rangeBody'], signal: AbortSignal | undefined) =>
+  const postOrigin = (
+    sections: OriginSection[],
+    rangeBody: RangeWire['rangeBody'],
+    signal: AbortSignal | undefined,
+    tsOpts: { bucketMinutes: number; metric: OriginMetric; percentile: OriginPercentile } = {
+      bucketMinutes: initialTs.bucketMinutes,
+      metric: initialTs.metric,
+      percentile: initialTs.percentile,
+    },
+  ) =>
     unwrapClient(
       client.POST('/api/origin/aggregates', {
         signal,
         body: {
           filters: filterPayload,
-          bucket_minutes: bucketMinutes,
+          bucket_minutes: tsOpts.bucketMinutes,
           split_by_leg: false,
-          timeseries_metric: originMetric,
-          timeseries_percentile: originPercentile,
+          timeseries_metric: tsOpts.metric,
+          timeseries_percentile: tsOpts.percentile,
           slow_urls_limit: 20,
           slow_urls_min_requests: 50,
           pop_latency_limit: 30,
@@ -162,19 +197,37 @@ function OriginReportContent({
     serviceId: activeServiceId,
     filterPayload,
     range,
-    keyParts: [bucketMinutes, originMetric, originPercentile, rawSections],
+    keyParts: [initialTs.bucketMinutes, initialTs.metric, initialTs.percentile, rawSections],
     queryOptions: { enabled: rawSections.length > 0 },
     queryFn: ({ rangeBody, signal }) => postOrigin(rawSections, rangeBody, signal),
   })
 
+  const rollupHasSeries = rollupSections.includes('timeseries')
   const rollupQuery = useAnalyticsReportQuery<OriginAggregates | undefined>({
     namespace: ['origin', 'aggregates', 'rollup'],
     serviceId: activeServiceId,
     filterPayload,
     range,
-    keyParts: [bucketMinutes, originMetric, originPercentile, rollupSections],
+    keyParts: rollupHasSeries
+      ? [initialTs.bucketMinutes, initialTs.metric, initialTs.percentile, rollupSections]
+      : [rollupSections],
     queryOptions: { enabled: rollupSections.length > 0 },
     queryFn: ({ rangeBody, signal }) => postOrigin(rollupSections, rangeBody, signal),
+  })
+
+  const tsOverrideQuery = useAnalyticsReportQuery<OriginAggregates | undefined>({
+    namespace: ['origin', 'aggregates', 'timeseries'],
+    serviceId: activeServiceId,
+    filterPayload,
+    range,
+    keyParts: [bucketMinutes, originMetric, originPercentile],
+    queryOptions: { enabled: tsParamsChanged },
+    queryFn: ({ rangeBody, signal }) =>
+      postOrigin(['timeseries'], rangeBody, signal, {
+        bucketMinutes,
+        metric: originMetric,
+        percentile: originPercentile,
+      }),
   })
   const rollup = rollupSections.length > 0 ? readRollupMeta(rollupQuery.data) : undefined
 
@@ -184,7 +237,7 @@ function OriginReportContent({
     () => ({ data: summarySource.data?.summary, isLoading: summarySource.isLoading, isFetching: summarySource.isFetching, error: summarySource.error }),
     [summarySource.data?.summary, summarySource.isLoading, summarySource.isFetching, summarySource.error],
   )
-  const tsSource = sourceOf('timeseries')
+  const tsSource = tsParamsChanged ? tsOverrideQuery : sourceOf('timeseries')
   const originTs = React.useMemo(
     () => ({ data: tsSource.data?.timeseries, isLoading: tsSource.isLoading, isFetching: tsSource.isFetching, error: tsSource.error }),
     [tsSource.data?.timeseries, tsSource.isLoading, tsSource.isFetching, tsSource.error],

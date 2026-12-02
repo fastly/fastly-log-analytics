@@ -118,7 +118,7 @@ function StreamingBody({
           },
         }),
       ),
-    { enabled: needsExtended && extendedVisible, staleTime: 30_000, refetchInterval: 30_000 },
+    { enabled: needsExtended && extendedVisible, staleTime: 30_000, refetchInterval: false },
   )
   const queryStatus = {
     isLoading: cmcdQuery.isLoading,

@@ -361,18 +361,66 @@ function DashboardBody({
     useFilterStore.setState({ startTime: resolvedAuto.startTime })
   }, [needsStoreClampSync, resolvedAuto])
   const effectiveStartTime = sub24hAutoClamped && resolvedAuto ? resolvedAuto.startTime : startTime
+  const bundleEnabled = isReady && bootstrapSettled && !catalogPending && !extentsWait && !needsStoreClampSync
+  const effectiveIsAutoRange = isAutoRange && !sub24hAutoClamped
+
+  const bundleScopeKey = React.useMemo(
+    () => JSON.stringify([bundleEnabled, activeServiceId, effectiveStartTime, endTime, relativeRange, effectiveIsAutoRange, filterPayload]),
+    [bundleEnabled, activeServiceId, effectiveStartTime, endTime, relativeRange, effectiveIsAutoRange, filterPayload],
+  )
+  const [bundleChart, setBundleChart] = React.useState(() => ({
+    scopeKey: bundleScopeKey,
+    metric,
+    interval: config.effectiveInterval,
+  }))
+  if (bundleChart.scopeKey !== bundleScopeKey) {
+    setBundleChart({ scopeKey: bundleScopeKey, metric, interval: config.effectiveInterval })
+  }
+  const chartParamsChanged = metric !== bundleChart.metric || config.effectiveInterval !== bundleChart.interval
 
   const bundleQuery = useDashboardBundle({
-    startTime: effectiveStartTime, endTime, relativeRange, isAutoRange: isAutoRange && !sub24hAutoClamped, anchor,
-    filterPayload, metric, interval: config.effectiveInterval,
-    enabled: isReady && bootstrapSettled && !catalogPending && !extentsWait && !needsStoreClampSync,
+    startTime: effectiveStartTime, endTime, relativeRange, isAutoRange: effectiveIsAutoRange, anchor,
+    filterPayload, metric: bundleChart.metric, interval: bundleChart.interval,
+    enabled: bundleEnabled,
     fields, sections: DASHBOARD_SECTIONS,
   })
 
+  const chartQuery = useAnalyticsReportQuery({
+    namespace: ['dashboard', 'aggregates', 'chart'], serviceId: activeServiceId, filterPayload,
+    range: { relativeRange, isAutoRange: effectiveIsAutoRange, startTime: effectiveStartTime, endTime, anchor },
+    keyParts: [metric, config.effectiveInterval],
+    queryFn: async ({ rangeBody, signal }) => {
+      const data = await unwrapClient(
+        client.POST('/api/dashboard/aggregates', {
+          signal,
+          body: {
+            filters: filterPayload,
+            chart_metric: metric as ChartMetric,
+            chart_interval: config.effectiveInterval,
+            fields: [],
+            include_time_series: true,
+            include_map_data: false,
+            ...rangeBody,
+          },
+        }),
+      )
+      return throwIfStaleAggregates(data, { startTime: effectiveStartTime, endTime }, Object.keys(filterPayload).length > 0)
+    },
+    queryOptions: {
+      enabled: bundleEnabled && chartParamsChanged,
+      ...STALE_VIEW_RETRY_OPTIONS,
+      refetchIntervalInBackground: false,
+    },
+  })
+
   const aggregates = bundleQuery.data?.aggregates
+  const chartAggregates = chartParamsChanged ? chartQuery.data : aggregates
   const isStalePreparing = bundleQuery.isError && isStaleDashboardViewError(bundleQuery.error)
+  const isChartStalePreparing = chartParamsChanged && chartQuery.isError && isStaleDashboardViewError(chartQuery.error)
   const isLoadingAggs = bundleQuery.isLoading || (isStalePreparing && !aggregates)
   const isFetchingAggs = bundleQuery.isFetching && !isStalePreparing
+  const isLoadingChart = chartParamsChanged ? (chartQuery.isLoading || (isChartStalePreparing && !chartAggregates)) : isLoadingAggs
+  const isFetchingChart = chartParamsChanged ? (chartQuery.isFetching && !isChartStalePreparing) : isFetchingAggs
 
   const { data: compareAggregates, error: compareError, refetch: refetchCompare } = useQuery({
     queryKey: ['dashboard', 'aggregates', 'compare', activeServiceId, compareStartTime, compareEndTime, filterPayload, metric, config.effectiveInterval, fields],
@@ -388,10 +436,10 @@ function DashboardBody({
 
   const trafficParams = React.useMemo(
     () => ({
-      aggregates, compareAggregates, compareMode, compareStartTime, startTime: effectiveStartTime, endTime,
+      aggregates: chartAggregates, compareAggregates, compareMode, compareStartTime, startTime: effectiveStartTime, endTime,
       trend, timezone, metric, effectiveInterval: config.effectiveInterval, hiddenCategories, catalog,
     }),
-    [aggregates, compareAggregates, compareMode, compareStartTime, effectiveStartTime, endTime, trend, timezone, metric, config.effectiveInterval, hiddenCategories, catalog],
+    [chartAggregates, compareAggregates, compareMode, compareStartTime, effectiveStartTime, endTime, trend, timezone, metric, config.effectiveInterval, hiddenCategories, catalog],
   )
 
   const [transformed, setTransformed] = React.useState<{ params: typeof trafficParams; traces: PlotlyTrace[] }>(
@@ -410,8 +458,8 @@ function DashboardBody({
   }, [trafficParams, transformed.params])
 
   const chartLayout = React.useMemo(
-    () => buildChartLayout({ trafficData, aggregates, metric, startTime: effectiveStartTime, endTime, timezone, catalog }),
-    [trafficData, aggregates, metric, effectiveStartTime, endTime, timezone, catalog],
+    () => buildChartLayout({ trafficData, aggregates: chartAggregates, metric, startTime: effectiveStartTime, endTime, timezone, catalog }),
+    [trafficData, chartAggregates, metric, effectiveStartTime, endTime, timezone, catalog],
   )
 
   const handleRowClick = React.useCallback((column: string, value: string | number) => {
@@ -422,18 +470,23 @@ function DashboardBody({
     React.startTransition(() => { addFilter('country', countryName, 'include') })
   }, [addFilter])
 
+  const anyStalePreparing = isStalePreparing || isChartStalePreparing
+  const activeError = bundleQuery.isError && !isStalePreparing
+    ? bundleQuery.error
+    : (chartParamsChanged && chartQuery.isError && !isChartStalePreparing ? chartQuery.error : null)
+
   return (
     <>
-      {isStalePreparing ? (
+      {anyStalePreparing ? (
         <div role="status" className="mb-6 flex items-center gap-2 rounded-md border border-amber-300 bg-amber-50 p-4 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-100">
           <span className="h-2 w-2 animate-pulse rounded-full bg-amber-500" aria-hidden />
           <span>Preparing your data — newly ingested logs are still being indexed. This will refresh automatically.</span>
         </div>
-      ) : bundleQuery.isError ? (
+      ) : activeError ? (
         <div role="alert" className="mb-6 flex flex-col items-start gap-2 rounded-md border border-red-300 bg-red-50 p-4 text-sm text-red-900 dark:border-red-700 dark:bg-red-950 dark:text-red-100">
           <div className="font-semibold">Failed to load dashboard data.</div>
-          <div className="font-mono text-xs opacity-80 break-all">{extractApiError(bundleQuery.error)}</div>
-          <button type="button" onClick={() => { void bundleQuery.refetch() }} className="mt-1 rounded border border-red-400 px-2 py-1 text-xs hover:bg-red-100 dark:hover:bg-red-900">Retry</button>
+          <div className="font-mono text-xs opacity-80 break-all">{extractApiError(activeError)}</div>
+          <button type="button" onClick={() => { void (bundleQuery.isError ? bundleQuery.refetch() : chartQuery.refetch()) }} className="mt-1 rounded border border-red-400 px-2 py-1 text-xs hover:bg-red-100 dark:hover:bg-red-900">Retry</button>
         </div>
       ) : null}
 
@@ -464,8 +517,8 @@ function DashboardBody({
           catalog={catalog} metric={metric} setMetric={setMetric} trend={trend} setTrend={setTrend}
           config={config} intervalButtons={intervalButtons} trafficData={trafficData} chartLayout={chartLayout}
           hiddenCategories={hiddenCategories} toggleCategory={toggleCategory} isReady={isReady}
-          isLoadingAggs={isLoadingAggs} isFetchingAggs={isFetchingAggs} transformPending={transformPending}
-          aggregates={aggregates} onChartRelayout={handleChartRelayout} startTime={effectiveStartTime} endTime={endTime} timezone={timezone}
+          isLoadingAggs={isLoadingChart} isFetchingAggs={isFetchingChart} transformPending={transformPending}
+          aggregates={chartAggregates} onChartRelayout={handleChartRelayout} startTime={effectiveStartTime} endTime={endTime} timezone={timezone}
         />
         <GeoMapComponent isReady={isReady} isFetchingAggs={isFetchingAggs} aggregates={aggregates} catalog={catalog} onCountryClick={handleCountryClick} />
       </div>

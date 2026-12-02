@@ -48,7 +48,7 @@ export function FieldSearchDialog({ field, title }: FieldSearchDialogProps) {
   const filters = useFilterStore(s => s.filters)
   const popGeoMap = usePopGeoStore(s => s.map)
 
-  const { data, isLoading, isFetching, error, refetch } = useFieldValues({ field, search: debouncedSearch, limit: 100, enabled: open })
+  const { data, isLoading, isFetching, error, refetch } = useFieldValues({ field, search: debouncedSearch, limit: 50, enabled: open })
 
   if (data?.values !== syncedValues) {
     setSyncedValues(data?.values)

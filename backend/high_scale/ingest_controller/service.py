@@ -775,7 +775,8 @@ def assets_aggregates(
         }
         enriched_cte = f"""
             WITH grouped_raw AS (
-                SELECT url, if(custom_fields['cache'] != '', custom_fields['cache'], 'MISS') AS cache,
+                SELECT url,
+                       if(trimBoth(custom_fields['cache']) != '', upper(trimBoth(custom_fields['cache'])), 'MISS') AS cache,
                        custom_fields['resp_header_content_encoding'] AS content_encoding,
                        if(custom_fields['status'] != '', toInt32OrZero(custom_fields['status']), 200) AS status,
                        count() AS req_cnt, sum(toInt64OrZero(custom_fields['resp_bytes'])) AS sum_bytes,
@@ -818,7 +819,8 @@ def assets_aggregates(
             SELECT kind, url, requests, metric_float, total_bytes, status, asset_type FROM (
                 SELECT 'large' AS kind, url, toInt64(sum(req_cnt)) AS requests,
                        toFloat64(sum(sum_bytes)) / nullIf(toFloat64(sum(req_cnt)), 0.0) AS metric_float,
-                       toInt64(sum(sum_bytes)) AS total_bytes, toInt32(status) AS status, '' AS asset_type
+                       toInt64(sum(sum_bytes)) AS total_bytes, toInt32(status) AS status,
+                       any(asset_type) AS asset_type
                 FROM assets_enriched
                 WHERE is_compressed = 0 AND is_compressible = 1 AND status NOT IN (304, 204)
                   AND (path_lower LIKE '%.js'
@@ -862,22 +864,30 @@ def assets_aggregates(
         low_ttl_assets: list[dict[str, Any]] = []
         for d in hotspot_dicts:
             if d.get("kind") == "large":
+                avg_bytes_val = round(float(d["metric_float"] or 0.0), 1)
                 large_uncompressed_assets.append(
                     {
                         "url": str(d["url"]),
+                        "asset_type": str(d.get("asset_type") or "API/Dynamic"),
+                        "content_encoding": "uncompressed",
                         "requests": int(d["requests"] or 0),
-                        "avg_bytes": float(d["metric_float"] or 0.0),
+                        "avg_size_bytes": avg_bytes_val,
+                        "avg_bytes": avg_bytes_val,
                         "total_bytes": int(d["total_bytes"] or 0),
                         "status": int(d["status"] or 200),
                     }
                 )
             elif d.get("kind") == "low_ttl":
+                avg_ttl_val = round(float(d["metric_float"] or 0.0), 1)
                 low_ttl_assets.append(
                     {
                         "url": str(d["url"]),
-                        "requests": int(d["requests"] or 0),
-                        "avg_ttl": float(d["metric_float"] or 0.0),
                         "asset_type": str(d["asset_type"]),
+                        "cache_status": "MISS",
+                        "requests": int(d["requests"] or 0),
+                        "avg_ttl_seconds": avg_ttl_val,
+                        "avg_ttl": avg_ttl_val,
+                        "hit_ratio_pct": 0.0,
                     }
                 )
         payload = {

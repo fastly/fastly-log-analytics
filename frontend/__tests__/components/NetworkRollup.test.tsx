@@ -40,7 +40,7 @@ vi.mock('@/components/PlotlyChart', () => ({
 }))
 
 const ROLLUP_SECTIONS = ['summary', 'leaderboard', 'metro_leaderboard', 'heatmap', 'buckets']
-const MAP_SECTIONS = ['buckets', 'cities', 'map_buckets']
+const MAP_SECTIONS = ['cities', 'map_buckets']
 const BUCKET = '2027-01-15T08:00:00.000Z'
 
 const rollup = (lowerBound: string[]) => ({

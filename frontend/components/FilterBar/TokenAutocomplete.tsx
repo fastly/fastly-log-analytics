@@ -73,7 +73,7 @@ export function TokenAutocomplete({
   const { data: suggestions, isLoading: isLoadingSuggestions } = useFieldValues({
     field,
     search: debouncedValue,
-    limit: 10,
+    limit: 50,
     enabled: debouncedValue.length > 0,
   })
 
@@ -133,7 +133,7 @@ export function TokenAutocomplete({
               className={cn('max-h-[160px]', suggestions.values.length > 5 ? 'h-[160px]' : '')}
             >
               <div className="p-1">
-                {suggestions.values.map((v) => (
+                {suggestions.values.slice(0, 10).map((v) => (
                   <button
                     key={String(v.value)}
                     type="button"

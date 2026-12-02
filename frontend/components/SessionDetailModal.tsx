@@ -94,13 +94,19 @@ export function SessionDetail({
   const [detailEdgeOnly, setDetailEdgeOnly] = useQueryState('edge_only', parseAsBoolean.withDefault(false))
 
   const { data: detailData, isLoading: isLoadingDetail, isError: isErrorDetail, error: detailError, refetch: refetchDetail } = useQuery({
-    queryKey: queryKeys.sessions.detail(activeServiceId, selectedSession?.session_token ?? selectedSession?.ip, selectedSession?.ja4, selectedSession?.session_start),
+    queryKey: selectedSession?.session_token
+      ? queryKeys.sessions.detail(activeServiceId, selectedSession.session_token)
+      : queryKeys.sessions.detail(activeServiceId, selectedSession?.ip, selectedSession?.ja4, selectedSession?.session_start),
     queryFn: async ({ signal }) => {
       if (!selectedSession) return undefined
       const body = selectedSession.session_token
         ? { session_token: selectedSession.session_token }
         : { ip: selectedSession.ip, ja4: selectedSession.ja4, start_time: selectedSession.session_start, end_time: selectedSession.session_end }
-      return unwrapClient(client.POST('/api/sessions/detail', { signal, body }))
+      return unwrapClient(client.POST('/api/sessions/detail', {
+        signal,
+        ...(activeServiceId ? { headers: { 'x-service-id': activeServiceId } } : {}),
+        body,
+      }))
     },
     enabled: !!activeServiceId && !!selectedSession,
   })

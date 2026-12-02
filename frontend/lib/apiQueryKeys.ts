@@ -104,6 +104,12 @@ export const queryKeys = {
     anchor: unknown,
     filterPayload: unknown,
   ) => ["rum-live-events", serviceId, rangeKey, anchor, filterPayload] as const,
+  rumResourceTimings: (
+    serviceId: string | null | undefined,
+    rangeKey: string,
+    anchor: unknown,
+    filterPayload: unknown,
+  ) => ["rum-resource-timings", serviceId, rangeKey, anchor, filterPayload] as const,
   rumRequestLog: (
     serviceId: string | null | undefined,
     reqId: string | null | undefined,
@@ -122,13 +128,16 @@ export const queryKeys = {
     detail: (
       serviceId: string | null | undefined,
       idOrIp: unknown,
-      ja4: unknown,
-      sessionStart: unknown,
-    ) => ["sessions", "detail", serviceId, idOrIp, ja4, sessionStart] as const,
+      ja4?: unknown,
+      sessionStart?: unknown,
+    ) =>
+      ja4 !== undefined || sessionStart !== undefined
+        ? (["sessions", "detail", serviceId, idOrIp, ja4, sessionStart] as const)
+        : (["sessions", "detail", serviceId, idOrIp] as const),
     detailPage: (serviceId: string | null | undefined, token: string | null | undefined) =>
-      ["sessions", "detail-page", serviceId, token] as const,
+      ["sessions", "detail", serviceId, token] as const,
     streamDetail: (serviceId: string | null | undefined, token: string | null | undefined) =>
-      ["stream-detail", serviceId, token] as const,
+      ["sessions", "detail", serviceId, token] as const,
   },
 
   insights: {
