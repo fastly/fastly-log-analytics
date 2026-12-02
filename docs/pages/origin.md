@@ -59,7 +59,7 @@ One row per data request the page makes. "Cloud" is the in-browser engine (`fron
 | Latency timeseries | Same request, `timeseries` section | Per bucket: p50, p95, p99, miss count | `_timeseries`: `origin_minute_summary` | `series5` or `series1` rows, when the bucket is a whole number of minutes dividing a day and the metric is TTFB or TTLB; the 1-second interval is read raw | Raw scan (`buildOriginTimeseriesSql`) |
 | Status code pie | Same request, `status_codes` | Status counts | `_status_codes`: `origin_minute_dimensions` | Per-field origin status counts; raw when cut to the top values | Raw scan |
 | Slowest URLs | Same request, `slow_urls` (limit 20, UI sends `slow_urls_min_requests: 50`; backend defaults to `10`) | Per URL: count, p50, p95, p99, ranked by p95 | `_slow_urls`: `origin_minute_dimensions` | `urls/url` histogram; counts are lower bounds when the URL list was cut | Raw scan (`buildOriginSlowUrlsSql`) |
-| Latency by PoP, Origin IP health | Same request, `pop_latency`, `ip_health` (limit 30) | Per PoP and per origin IP: counts, p50, p95, 5xx share | `origin_minute_dimensions` (`ip_health` requires `>= 10` requests; `pop_latency` has no minimum threshold) | `dims` `pop` / `oip` rows; IPs under 10 origin-status rows are dropped | Raw scan |
+| Latency by PoP, Origin IP health | Same request, `pop_latency`, `ip_health` (limit 30) | Per PoP and per origin IP: counts, p50, p95, 5xx share | `origin_minute_dimensions` (`ip_health` requires `>= 10` requests; `pop_latency` has no minimum threshold) | `origin/pop` rows for `pop_latency`; `dims/oip` rows for `ip_health`; IPs under 10 origin-status rows are dropped | Raw scan |
 
 ## Tests
 
