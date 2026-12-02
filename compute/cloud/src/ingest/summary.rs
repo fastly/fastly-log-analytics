@@ -147,6 +147,11 @@ pub const PIVOT_FIELDS: [&str; 1] = ["status"];
 /// and `pivot_totals.truncated` is set.
 pub const PIVOT_K: usize = 64;
 
+const _: () = assert!(
+    PIVOT_FIELDS.len() == 1 && matches!(PIVOT_FIELDS[0].as_bytes(), b"status"),
+    "PIVOT_FIELDS must remain a subset of FILTERED_ROLLUP_FIELDS"
+);
+
 pub fn filtered_rollup_cap(field: &str) -> usize {
     match field {
         "status" => 64,
@@ -681,6 +686,7 @@ fn top<'a, T>(
 
 /// One column resolved and downcast once per batch outside the row loop. All-null columns resolve
 /// to `None` so callers skip scanning the batch entirely.
+#[derive(Clone, Copy)]
 enum FieldCol<'a> {
     WafSig(&'a StringArray),
     S(&'a StringArray),
@@ -848,20 +854,21 @@ struct Pivot<'a> {
 }
 
 impl<'a> Pivot<'a> {
-    fn new(field: &'static str, rows: &[Rows<'a>]) -> Self {
-        let cols: Vec<Option<FieldCol<'a>>> = rows
-            .iter()
-            .map(|r| FieldCol::resolve(r.batch, field))
-            .collect();
+    fn from_cols(
+        field: &'static str,
+        rows: &[Rows<'a>],
+        cols: &[Option<FieldCol<'a>>],
+        cap: usize,
+    ) -> Self {
         let mut counted: FastMap<Key<'a>, i64> = FastMap::default();
-        for (r, col) in rows.iter().zip(&cols) {
+        for (r, col) in rows.iter().zip(cols) {
             let Some(col) = col else { continue };
             for i in r.live() {
                 col.for_each_key(i, false, |key| *counted.entry(key).or_default() += 1);
             }
         }
         let total = counted.values().sum();
-        let truncated = counted.len() > PIVOT_K;
+        let truncated = counted.len() > cap;
         let mut ranked: Vec<(Key<'a>, Cow<'a, str>, i64)> = counted
             .into_iter()
             .map(|(k, n)| (k, k.render(), n))
@@ -869,7 +876,7 @@ impl<'a> Pivot<'a> {
         rank(
             &mut ranked,
             |a, b| b.2.cmp(&a.2).then_with(|| a.1.cmp(&b.1)),
-            PIVOT_K,
+            cap,
         );
         let index: FastMap<Key<'a>, u16> = ranked
             .iter()
@@ -878,7 +885,7 @@ impl<'a> Pivot<'a> {
             .collect();
         let slot = rows
             .iter()
-            .zip(&cols)
+            .zip(cols)
             .map(|(r, col)| {
                 let mut slot = vec![NO_SLICE; r.batch.num_rows()];
                 if let Some(col) = col {
@@ -903,6 +910,48 @@ impl<'a> Pivot<'a> {
             minutes: (0..n).map(|_| BTreeMap::new()).collect(),
             ips: vec![Vec::new(); n],
         }
+    }
+}
+
+/// Unified slice state across all [`FILTERED_ROLLUP_FIELDS`], resolving each column once
+/// and sharing the extracted `PIVOT_FIELDS` slices for backward compatibility.
+struct FilterSlices<'a> {
+    cols: Vec<[Option<FieldCol<'a>>; FILTERED_ROLLUP_FIELDS.len()]>,
+    pivots: Vec<Pivot<'a>>,
+}
+
+impl<'a> FilterSlices<'a> {
+    fn new(rows: &[Rows<'a>]) -> Self {
+        let cols: Vec<[Option<FieldCol<'a>>; FILTERED_ROLLUP_FIELDS.len()]> = rows
+            .iter()
+            .map(|r| {
+                FILTERED_ROLLUP_FIELDS.map(|f| {
+                    if f == "content_type" {
+                        None
+                    } else {
+                        FieldCol::resolve(r.batch, f)
+                    }
+                })
+            })
+            .collect();
+        let pivots = PIVOT_FIELDS
+            .iter()
+            .map(|&field| {
+                let field_idx = FILTERED_ROLLUP_FIELDS
+                    .iter()
+                    .position(|&f| f == field)
+                    .expect("PIVOT_FIELDS entry must be in FILTERED_ROLLUP_FIELDS");
+                let per_batch: Vec<Option<FieldCol<'a>>> =
+                    cols.iter().map(|c| c[field_idx]).collect();
+                Pivot::from_cols(
+                    field,
+                    rows,
+                    &per_batch,
+                    filtered_rollup_cap(field).min(PIVOT_K),
+                )
+            })
+            .collect();
+        Self { cols, pivots }
     }
 }
 
@@ -1085,6 +1134,10 @@ struct NetCols<'a> {
     out_format: Str<'a>,
     io_in: Num<'a>,
     io_out: Num<'a>,
+    c_type: Str<'a>,
+    c_speed: Str<'a>,
+    conn_requests: Num<'a>,
+    edge_sid: Str<'a>,
 }
 
 impl<'a> NetCols<'a> {
@@ -1177,6 +1230,10 @@ impl<'a> NetCols<'a> {
             out_format: Str::new(batch, &["io_output_format"]),
             io_in: Num::new(batch, &[("io_input_bytes", 1.0)]),
             io_out: Num::new(batch, &[("io_output_bytes", 1.0)]),
+            c_type: Str::new(batch, &["c_type"]),
+            c_speed: Str::new(batch, &["c_speed"]),
+            conn_requests: Num::new(batch, &[("conn_requests", 1.0)]),
+            edge_sid: Str::new(batch, &["edge_sid"]),
         }
     }
 }
@@ -2345,6 +2402,7 @@ fn write_v3<'a>(
     rows: &[Rows<'a>],
     bucket: i64,
     out: &mut Out,
+    filter_cols: &[[Option<FieldCol<'a>>; FILTERED_ROLLUP_FIELDS.len()]],
 ) -> (
     Vec<SampleAt>,
     [FastMap<Cow<'a, str>, FilteredAgg>; FILTERED_ROLLUP_FIELDS.len()],
@@ -2388,13 +2446,7 @@ fn write_v3<'a>(
     for (at, r) in rows.iter().enumerate() {
         let c = &r.net;
         let field_cols = FIELD_DIMS.map(|d| FieldCol::resolve(r.batch, d));
-        let filter_cols = FILTERED_ROLLUP_FIELDS.map(|f| {
-            if f == "content_type" {
-                None
-            } else {
-                FieldCol::resolve(r.batch, f)
-            }
-        });
+        let filter_cols = &filter_cols[at];
         let (url_col, asn_col, pop_col) = (
             FieldCol::resolve(r.batch, "url"),
             FieldCol::resolve(r.batch, "asn"),
@@ -3365,6 +3417,56 @@ const AUTH_TOKENS: [&str; 21] = [
     "verify",
 ];
 
+const NEW_PROBE_TOKENS: [&str; 20] = [
+    "admin",
+    ".env",
+    ".git",
+    "wp-",
+    "phpmyadmin",
+    "config",
+    "backup",
+    "shell",
+    "passwd",
+    "xmlrpc",
+    "actuator",
+    "console",
+    "cgi-bin",
+    ".php",
+    ".asp",
+    "../../",
+    "swagger",
+    "api-docs",
+    "graphql",
+    "debug",
+];
+
+fn is_new_probe_url(url: &str) -> bool {
+    !url.is_empty() && NEW_PROBE_TOKENS.iter().any(|tok| contains_ci(url, tok))
+}
+
+fn is_deep_url(url: &str) -> bool {
+    url.starts_with('/') && url.bytes().filter(|&b| b == b'/').count() >= 3 && !url.contains('.')
+}
+
+fn stale_chrome_major(ua: &str) -> Option<u32> {
+    if !contains_ci(ua, "chrome")
+        || contains_ci(ua, "bot")
+        || contains_ci(ua, "crawler")
+        || contains_ci(ua, "spider")
+    {
+        return None;
+    }
+    let idx = ua.find("Chrome/")?;
+    let rest = &ua[idx + "Chrome/".len()..];
+    let dot = rest.find('.')?;
+    let digits = &rest[..dot];
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let major: u32 = digits.parse().ok()?;
+    (major < 131).then_some(major)
+}
+
 #[derive(Default)]
 struct InsUrlAgg {
     requests: i64,
@@ -3390,11 +3492,33 @@ struct InsIpWinAgg {
     not_found_paths: Option<Hll>,
 }
 
+#[derive(Default)]
+struct InsSketchAgg {
+    requests: i64,
+    sketch_a: Option<Hll>,
+    sketch_b: Option<Hll>,
+}
+
+#[derive(Default)]
+struct InsIpHistAgg {
+    requests: i64,
+    sum: f64,
+    sketch: Option<Hll>,
+    hist: Hist,
+}
+
 /// The /insights baseline rows (`ins_url` and `ins_ip`), in [`GROUPS`] order.
 fn write_insights(rows: &[Rows], bucket: i64, out: &mut Out) {
     let mut ins_urls: FastMap<Cow<str>, InsUrlAgg> = FastMap::default();
     let mut ins_ips: FastMap<Cow<str>, InsIpAgg> = FastMap::default();
     let mut ins_ip_win: FastMap<Cow<str>, InsIpWinAgg> = FastMap::default();
+    let mut stale_browsers: FastMap<u32, InsSketchAgg> = FastMap::default();
+    let mut ip_ls: FastMap<Cow<str>, InsIpHistAgg> = FastMap::default();
+    let mut ip_odc: FastMap<Cow<str>, InsSketchAgg> = FastMap::default();
+    let mut ip_ca: FastMap<Cow<str>, InsIpHistAgg> = FastMap::default();
+    let mut ip_sh: FastMap<Cow<str>, InsSketchAgg> = FastMap::default();
+    let mut rfd_ja4: FastMap<Cow<str>, InsSketchAgg> = FastMap::default();
+    let mut rfd_ja3: FastMap<Cow<str>, InsSketchAgg> = FastMap::default();
     for r in rows {
         let url_col = FieldCol::resolve(r.batch, "url");
         for i in r.live() {
@@ -3414,7 +3538,51 @@ fn write_insights(rows: &[Rows], bucket: i64, out: &mut Out) {
                     u.pass += pass;
                 });
             }
-            let Some(ip) = get_s(r.ip, i).filter(|s| !s.is_empty()) else {
+            let ip = get_s(r.ip, i).filter(|s| !s.is_empty());
+            if let Some(ua) = get_s(r.ua, i).filter(|s| !s.is_empty()) {
+                if let Some(major) = stale_chrome_major(ua) {
+                    let sb = stale_browsers.entry(major).or_default();
+                    sb.requests += 1;
+                    if let Some(ip_s) = ip {
+                        sb.sketch_a
+                            .get_or_insert_with(Hll::default)
+                            .add_hash(hll_hash(ip_s));
+                    }
+                }
+            }
+            let p_type = r.net.p_type.get(i, true);
+            if p_type != Some("hosting") {
+                let asn_key = r.net.asn.get(i).map(|v| (v as i64).to_string());
+                if let Some(fp) = get_s(r.ja4, i).filter(|s| !s.is_empty()) {
+                    let agg = rfd_ja4.entry(Cow::Borrowed(fp)).or_default();
+                    agg.requests += 1;
+                    if let Some(ip_s) = ip {
+                        agg.sketch_a
+                            .get_or_insert_with(Hll::default)
+                            .add_hash(hll_hash(ip_s));
+                    }
+                    if let Some(asn_s) = asn_key.as_deref() {
+                        agg.sketch_b
+                            .get_or_insert_with(Hll::default)
+                            .add_hash(hll_hash(asn_s));
+                    }
+                }
+                if let Some(fp) = r.net.ja3.get(i, true) {
+                    let agg = rfd_ja3.entry(Cow::Borrowed(fp)).or_default();
+                    agg.requests += 1;
+                    if let Some(ip_s) = ip {
+                        agg.sketch_a
+                            .get_or_insert_with(Hll::default)
+                            .add_hash(hll_hash(ip_s));
+                    }
+                    if let Some(asn_s) = asn_key.as_deref() {
+                        agg.sketch_b
+                            .get_or_insert_with(Hll::default)
+                            .add_hash(hll_hash(asn_s));
+                    }
+                }
+            }
+            let Some(ip) = ip else {
                 continue;
             };
             let win = ins_ip_win.entry(Cow::Borrowed(ip)).or_default();
@@ -3441,6 +3609,41 @@ fn write_insights(rows: &[Rows], bucket: i64, out: &mut Out) {
                         .get_or_insert_with(Hll::default)
                         .add_hash(hll_hash(u));
                 }
+            }
+            if let Some(u) = raw_url.filter(|u| is_new_probe_url(u)) {
+                let ls = ip_ls.entry(Cow::Borrowed(ip)).or_default();
+                ls.requests += 1;
+                ls.sketch
+                    .get_or_insert_with(Hll::default)
+                    .add_hash(hll_hash(u));
+                ls.hist.add(r.ts.value(i).div_euclid(1000));
+            }
+            if let Some(u) = raw_url.filter(|u| is_deep_url(u)) {
+                let no_ref = r
+                    .net
+                    .referer
+                    .get(i, false)
+                    .is_none_or(|rf| rf.is_empty() || rf == "-");
+                if no_ref {
+                    let odc = ip_odc.entry(Cow::Borrowed(ip)).or_default();
+                    odc.requests += 1;
+                    odc.sketch_a
+                        .get_or_insert_with(Hll::default)
+                        .add_hash(hll_hash(u));
+                }
+            }
+            if let Some(cr) = r.net.conn_requests.get(i).filter(|&v| v > 0.0) {
+                let ca = ip_ca.entry(Cow::Borrowed(ip)).or_default();
+                ca.requests += 1;
+                ca.sum += cr;
+                ca.hist.add(cr.round() as i64);
+            }
+            if let Some(sid) = r.net.edge_sid.get(i, true) {
+                let sh = ip_sh.entry(Cow::Borrowed(ip)).or_default();
+                sh.requests += 1;
+                sh.sketch_a
+                    .get_or_insert_with(Hll::default)
+                    .add_hash(hll_hash(sid));
             }
         }
     }
@@ -3510,6 +3713,65 @@ fn write_insights(rows: &[Rows], bucket: i64, out: &mut Out) {
         }
         out.push(&row);
     }
+
+    let stale_map: FastMap<Cow<str>, InsSketchAgg> = stale_browsers
+        .into_iter()
+        .map(|(major, agg)| (Cow::Owned(format!("Chrome {major}")), agg))
+        .collect();
+    for (field, map) in [
+        ("stale_browser", stale_map),
+        ("ip_odc", ip_odc),
+        ("ip_sh", ip_sh),
+        ("rfd_ja4", rfd_ja4),
+        ("rfd_ja3", rfd_ja3),
+    ] {
+        let (kept, total, truncated) = top_untimed(map, |x| x.requests, INS_IP_K);
+        push_total(out, bucket, "ins_ip", field, total, truncated);
+        for (value, x) in &kept {
+            let blob_a = x.sketch_a.as_ref().map(Hll::to_bytes);
+            let blob_b = x.sketch_b.as_ref().map(Hll::to_bytes);
+            let mut row = vec![
+                (C::Bundle, V::S("ins_ip")),
+                (C::Bucket, V::I(bucket)),
+                (C::FieldName, V::S(field)),
+                (C::Value, V::S(value)),
+                (C::Requests, V::I(x.requests)),
+            ];
+            if let Some(b) = blob_a.as_deref() {
+                row.push((C::AuthPathSketch, V::Bin(b)));
+            }
+            if let Some(b) = blob_b.as_deref() {
+                row.push((C::NotFoundPathSketch, V::Bin(b)));
+            }
+            out.push(&row);
+        }
+    }
+
+    for (field, map) in [("ip_ls", ip_ls), ("ip_ca", ip_ca)] {
+        let (kept, total, truncated) = top_untimed(map, |x| x.requests, INS_IP_K);
+        push_total(out, bucket, "ins_ip", field, total, truncated);
+        for (value, x) in &kept {
+            let blob = x.sketch.as_ref().map(Hll::to_bytes);
+            let h_blob = x.hist.to_bytes();
+            let mut row = vec![
+                (C::Bundle, V::S("ins_ip")),
+                (C::Bucket, V::I(bucket)),
+                (C::FieldName, V::S(field)),
+                (C::Value, V::S(value)),
+                (C::Requests, V::I(x.requests)),
+            ];
+            if field == "ip_ca" {
+                row.push((C::ElapsedSum, V::F(x.sum)));
+            }
+            if let Some(b) = blob.as_deref() {
+                row.push((C::AuthPathSketch, V::Bin(b)));
+            }
+            if let Some(h) = h_blob.as_deref() {
+                row.push((C::ElapsedHist, V::Bin(h)));
+            }
+            out.push(&row);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -3552,7 +3814,10 @@ struct InsAsnAgg {
 fn write_insights_lat_asn(rows: &[Rows], bucket: i64, out: &mut Out) {
     let mut cities: FastMap<(&str, Option<&str>, Option<&str>), InsLatAgg> = FastMap::default();
     let mut pops: FastMap<Cow<str>, InsLatAgg> = FastMap::default();
+    let mut metro_dr: FastMap<i64, InsLatAgg> = FastMap::default();
+    let mut asn_metro: FastMap<(i64, i64), InsLatAgg> = FastMap::default();
     let mut asns: FastMap<Cow<str>, InsAsnAgg> = FastMap::default();
+    let mut c_type_mix: FastMap<(&str, Option<&str>), i64> = FastMap::default();
     for r in rows {
         let asn_col = FieldCol::resolve(r.batch, "asn");
         for i in r.live() {
@@ -3568,6 +3833,26 @@ fn write_insights_lat_asn(rows: &[Rows], bucket: i64, out: &mut Out) {
             if let Some(pop) = r.net.pop.get(i, true) {
                 pops.entry(Cow::Borrowed(pop)).or_default().add(elapsed_lat);
             }
+            let metro = r.net.metro.get(i).and_then(|v| {
+                let n = v.trunc();
+                (n > 0.0 && n == v && n <= i64::MAX as f64).then_some(n as i64)
+            });
+            if let Some(m) = metro {
+                if let Some(dr) = r.net.delivery.get(i).filter(|&v| v > 0.0) {
+                    let dr_i = dr.round() as i64;
+                    if dr_i > 0 {
+                        metro_dr.entry(m).or_default().add(lat(Some(dr_i)));
+                    }
+                }
+                if get_s(r.country, i) == Some("US") {
+                    if let (Some(asn_v), Some(rtt)) = (
+                        get_i(r.asn, i).or_else(|| r.net.asn.get(i).map(|v| v as i64)),
+                        get_i(r.tcp_rtt, i).filter(|&v| v > 0),
+                    ) {
+                        asn_metro.entry((asn_v, m)).or_default().add(lat(Some(rtt)));
+                    }
+                }
+            }
             if let Some(col) = &asn_col {
                 if let Some(p_type) = r.net.p_type.get(i, true) {
                     let hosting = i64::from(p_type == "hosting");
@@ -3577,6 +3862,10 @@ fn write_insights_lat_asn(rows: &[Rows], bucket: i64, out: &mut Out) {
                         a.hosting += hosting;
                     });
                 }
+            }
+            if let Some(c_type) = r.net.c_type.get(i, true) {
+                let c_speed = r.net.c_speed.get(i, true);
+                *c_type_mix.entry((c_type, c_speed)).or_default() += 1;
             }
         }
     }
@@ -3602,6 +3891,31 @@ fn write_insights_lat_asn(rows: &[Rows], bucket: i64, out: &mut Out) {
         x.push(out, bucket, "pop", value);
     }
 
+    let metro_map: FastMap<Cow<str>, InsLatAgg> = metro_dr
+        .into_iter()
+        .map(|(m, v)| (Cow::Owned(m.to_string()), v))
+        .collect();
+    let (kept_metros, total, truncated) = top_untimed(metro_map, |x| x.requests, DIM_K);
+    push_total(out, bucket, "ins_lat", "metro_dr", total, truncated);
+    for (value, x) in &kept_metros {
+        x.push(out, bucket, "metro_dr", value);
+    }
+
+    let asn_metro_map: FastMap<Cow<str>, InsLatAgg> = asn_metro
+        .into_iter()
+        .map(|(k, v)| {
+            (
+                Cow::Owned(serde_json::to_string(&k).expect("ints serialize")),
+                v,
+            )
+        })
+        .collect();
+    let (kept_asn_metro, total, truncated) = top_untimed(asn_metro_map, |x| x.requests, DIM_K);
+    push_total(out, bucket, "ins_lat", "asn_metro", total, truncated);
+    for (value, x) in &kept_asn_metro {
+        x.push(out, bucket, "asn_metro", value);
+    }
+
     let (kept_asns, total, truncated) = top_untimed(asns, |x| x.requests, INS_ASN_K);
     push_total(out, bucket, "ins_asn", "asn", total, truncated);
     for (value, x) in &kept_asns {
@@ -3612,6 +3926,27 @@ fn write_insights_lat_asn(rows: &[Rows], bucket: i64, out: &mut Out) {
             (C::Value, V::S(value)),
             (C::Requests, V::I(x.requests)),
             (C::Count, V::I(x.hosting)),
+        ]);
+    }
+
+    let c_type_map: FastMap<Cow<str>, i64> = c_type_mix
+        .into_iter()
+        .map(|(k, n)| {
+            (
+                Cow::Owned(serde_json::to_string(&k).expect("strings serialize")),
+                n,
+            )
+        })
+        .collect();
+    let (kept_ct, total, truncated) = top_untimed(c_type_map, |n| *n, DIM_K);
+    push_total(out, bucket, "ins_asn", "c_type_mix", total, truncated);
+    for (value, n) in &kept_ct {
+        out.push(&[
+            (C::Bundle, V::S("ins_asn")),
+            (C::Bucket, V::I(bucket)),
+            (C::FieldName, V::S("c_type_mix")),
+            (C::Value, V::S(value)),
+            (C::Requests, V::I(*n)),
         ]);
     }
 }
@@ -3702,7 +4037,8 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
     let mut ov = Overview::default();
     let mut ov_hists: [Hist; 5] = Default::default();
     let mut minutes: BTreeMap<i64, Minute> = BTreeMap::new();
-    let mut pivots: Vec<Pivot> = PIVOT_FIELDS.iter().map(|f| Pivot::new(f, &rows)).collect();
+    let mut slices = FilterSlices::new(&rows);
+    let pivots = &mut slices.pivots;
     for (b, r) in rows.iter().enumerate() {
         for i in r.live() {
             let status = get_i(r.status, i);
@@ -3726,7 +4062,7 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
                 .entry(minute)
                 .or_default()
                 .add(status, cache, bytes, ttfb);
-            for p in &mut pivots {
+            for p in pivots.iter_mut() {
                 let s = p.slot[b][i];
                 if s != NO_SLICE {
                     let s = usize::from(s);
@@ -3828,7 +4164,7 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
         m.push(&mut out, "time_series", *minute, None);
     }
     drop(minutes);
-    for p in &mut pivots {
+    for p in pivots.iter_mut() {
         out.push(&[
             (C::Bundle, V::S("pivot_totals")),
             (C::Bucket, V::I(bucket)),
@@ -4042,7 +4378,7 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
     }
     drop(sessions);
 
-    let (sample, filtered) = write_v3(&rows, bucket, &mut out);
+    let (sample, filtered) = write_v3(&rows, bucket, &mut out, &slices.cols);
     write_ext(&rows, bucket, &mut out);
     write_insights(&rows, bucket, &mut out);
     write_asset_urls(&rows, bucket, &mut out);

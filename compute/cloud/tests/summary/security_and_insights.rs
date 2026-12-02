@@ -883,3 +883,218 @@ fn ins_ip_win_and_ja_sketches_round_trip_and_merge_across_bundles() {
         .expect("merged ja4 row");
     assert_eq!(hll_count(day_fp1, "ip_sketch"), 3);
 }
+
+#[test]
+fn unified_filter_slices_align_status_between_filtered_rollups_and_pivot_slices() {
+    let rows = vec![
+        json!({"timestamp": iso(BASE * 1000), "status": 200, "cache": "HIT", "method": "GET", "edge": true}),
+        json!({"timestamp": iso(BASE * 1000 + 1000), "status": 200, "cache": "HIT", "method": "GET", "edge": true}),
+        json!({"timestamp": iso(BASE * 1000 + 2000), "status": 503, "cache": "MISS", "method": "POST", "edge": false}),
+    ];
+    let out = read(&summary::write_summary(&[&batch(&rows)], BASE).unwrap());
+
+    for status in ["200", "503"] {
+        let fr = out
+            .iter()
+            .find(|r| {
+                r["bundle"] == "filtered_rollups" && r["field"] == "status" && r["value"] == status
+            })
+            .unwrap();
+        let so = out
+            .iter()
+            .find(|r| {
+                r["bundle"] == "slice_overview"
+                    && r["pivot"] == "status"
+                    && r["pivot_value"] == status
+            })
+            .unwrap();
+        assert_eq!(fr["requests"], so["requests"]);
+    }
+    let pt = out
+        .iter()
+        .find(|r| r["bundle"] == "pivot_totals" && r["pivot"] == "status")
+        .unwrap();
+    let dt = out
+        .iter()
+        .find(|r| {
+            r["bundle"] == "dim_totals"
+                && r["field"] == "status"
+                && r["value"] == "filtered_rollups"
+        })
+        .unwrap();
+    assert_eq!(pt["count"], dt["requests"]);
+}
+
+#[test]
+fn p2_5_insights_fields_round_trip_and_merge_across_hour_and_day_bundles() {
+    let hll_count = |row: &Map<String, Value>, col: &str| -> u64 {
+        let raw = hex::decode(row[col].as_str().expect(col)).unwrap();
+        Hll::from_bytes(&raw).expect("valid hll").count()
+    };
+    let rows_a = vec![
+        json!({
+            "timestamp": iso(BASE * 1000),
+            "ip": "1.1.1.1",
+            "url": "/.env",
+            "ua": "Mozilla/5.0 Chrome/120.0.0.0 Safari/537.36",
+            "ja4": "fp_res",
+            "ja3": "j3_res",
+            "asn": 15169,
+            "country": "US",
+            "metro": 501,
+            "tcp_rtt": 45_000,
+            "delivery_rate": 2_000_000,
+            "c_type": "residential",
+            "c_speed": "broadband",
+            "conn_requests": 120,
+            "edge_sid": "s1",
+        }),
+        json!({
+            "timestamp": iso((BASE + 120) * 1000),
+            "ip": "1.1.1.1",
+            "url": "/a/b/c",
+            "referer": "",
+            "ua": "Mozilla/5.0 Chrome/120.0.0.0 Safari/537.36",
+            "ja4": "fp_res",
+            "ja3": "j3_res",
+            "asn": 13335,
+            "country": "US",
+            "metro": 501,
+            "tcp_rtt": 55_000,
+            "delivery_rate": 4_000_000,
+            "c_type": "cellular",
+            "c_speed": "mobile",
+            "conn_requests": 300,
+            "edge_sid": "s2",
+        }),
+    ];
+    let rows_b = vec![json!({
+        "timestamp": iso((BASE + 60) * 1000),
+        "ip": "2.2.2.2",
+        "url": "/wp-login.php",
+        "ua": "Mozilla/5.0 Chrome/120.0.0.0 Safari/537.36",
+        "ja4": "fp_res",
+        "asn": 7018,
+        "p_type": "hosting",
+        "edge_sid": "s3",
+    })];
+    let wa = summary::write_summary(
+        &[&custom_batch(&rows_a, &[("edge_sid", convert::Kind::Utf8)])],
+        BASE,
+    )
+    .unwrap();
+    let wb = summary::write_summary(
+        &[&custom_batch(&rows_b, &[("edge_sid", convert::Kind::Utf8)])],
+        BASE + 60,
+    )
+    .unwrap();
+    let hour = fastly_log_analytics::ingest::bundle::merge(
+        &[wa.as_slice(), wb.as_slice()],
+        BASE,
+        fastly_log_analytics::ingest::bundle::Unit::Hour,
+    )
+    .unwrap();
+    let day = fastly_log_analytics::ingest::bundle::merge(
+        &[hour.as_slice()],
+        BASE,
+        fastly_log_analytics::ingest::bundle::Unit::Day,
+    )
+    .unwrap();
+    let day_rows = read(&day);
+
+    for (group, field) in [
+        ("ins_ip", "stale_browser"),
+        ("ins_ip", "ip_ls"),
+        ("ins_ip", "ip_odc"),
+        ("ins_ip", "ip_ca"),
+        ("ins_ip", "ip_sh"),
+        ("ins_ip", "rfd_ja4"),
+        ("ins_ip", "rfd_ja3"),
+        ("ins_lat", "metro_dr"),
+        ("ins_lat", "asn_metro"),
+        ("ins_asn", "c_type_mix"),
+    ] {
+        assert!(
+            day_rows
+                .iter()
+                .any(|r| r["bundle"] == "dim_totals" && r["field"] == field && r["value"] == group),
+            "missing dim_totals presence mark for {group}/{field}"
+        );
+    }
+
+    let sb = day_rows
+        .iter()
+        .find(|r| {
+            r["bundle"] == "ins_ip" && r["field"] == "stale_browser" && r["value"] == "Chrome 120"
+        })
+        .unwrap();
+    assert_eq!(sb["requests"], 3);
+    assert_eq!(hll_count(sb, "auth_path_sketch"), 2);
+
+    let ls = day_rows
+        .iter()
+        .find(|r| r["bundle"] == "ins_ip" && r["field"] == "ip_ls" && r["value"] == "1.1.1.1")
+        .unwrap();
+    assert_eq!(ls["requests"], 1);
+    assert_eq!(hll_count(ls, "auth_path_sketch"), 1);
+    let ls_hist = hist_cell(ls, "elapsed_hist").unwrap();
+    assert_eq!(ls_hist.min, BASE);
+    assert_eq!(ls_hist.max, BASE);
+
+    let odc = day_rows
+        .iter()
+        .find(|r| r["bundle"] == "ins_ip" && r["field"] == "ip_odc" && r["value"] == "1.1.1.1")
+        .unwrap();
+    assert_eq!(odc["requests"], 1);
+    assert_eq!(hll_count(odc, "auth_path_sketch"), 1);
+
+    let ca = day_rows
+        .iter()
+        .find(|r| r["bundle"] == "ins_ip" && r["field"] == "ip_ca" && r["value"] == "1.1.1.1")
+        .unwrap();
+    assert_eq!(ca["requests"], 2);
+    assert_eq!(ca["elapsed_sum"], 420.0);
+    assert_eq!(hist_cell(ca, "elapsed_hist").unwrap().max, 300);
+
+    let sh = day_rows
+        .iter()
+        .find(|r| r["bundle"] == "ins_ip" && r["field"] == "ip_sh" && r["value"] == "1.1.1.1")
+        .unwrap();
+    assert_eq!(sh["requests"], 2);
+    assert_eq!(hll_count(sh, "auth_path_sketch"), 2);
+
+    // rfd_ja4 excludes p_type == "hosting" (row from 2.2.2.2).
+    let rfd = day_rows
+        .iter()
+        .find(|r| r["bundle"] == "ins_ip" && r["field"] == "rfd_ja4" && r["value"] == "fp_res")
+        .unwrap();
+    assert_eq!(rfd["requests"], 2);
+    assert_eq!(hll_count(rfd, "auth_path_sketch"), 1);
+    assert_eq!(hll_count(rfd, "not_found_path_sketch"), 2);
+
+    let metro = day_rows
+        .iter()
+        .find(|r| r["bundle"] == "ins_lat" && r["field"] == "metro_dr" && r["value"] == "501")
+        .unwrap();
+    assert_eq!(metro["requests"], 2);
+    assert_eq!(metro["elapsed_count"], 2);
+
+    let asn_m = day_rows
+        .iter()
+        .find(|r| {
+            r["bundle"] == "ins_lat" && r["field"] == "asn_metro" && r["value"] == "[15169,501]"
+        })
+        .unwrap();
+    assert_eq!(asn_m["requests"], 1);
+    assert_eq!(hist_cell(asn_m, "elapsed_hist").unwrap().min, 45_000);
+
+    let ct = day_rows
+        .iter()
+        .find(|r| {
+            r["bundle"] == "ins_asn"
+                && r["field"] == "c_type_mix"
+                && r["value"] == r#"["residential","broadband"]"#
+        })
+        .unwrap();
+    assert_eq!(ct["requests"], 1);
+}

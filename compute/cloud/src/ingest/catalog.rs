@@ -80,6 +80,12 @@ pub struct Day {
     pub summary_counts: BTreeMap<i64, u64>,
     #[serde(default)]
     pub hour_statistics: BTreeMap<i64, Statistics>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub day_compacts: Vec<Output>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub day_compact_committed_at: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub empty_raw_hours: BTreeSet<i64>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -146,6 +152,11 @@ pub fn head(watermark: &Value) -> Result<Head, String> {
         return Err("catalog_head_invalid".into());
     }
     Ok(head)
+}
+
+pub fn is_day_compact(key: &str) -> bool {
+    crate::telemetry::compact::parse_compact_name(key).is_some()
+        && !key.split('/').any(|part| part.starts_with("hour="))
 }
 
 pub fn file_hour(key: &str) -> Option<i64> {
@@ -485,6 +496,12 @@ struct Preparing {
     blocks: BTreeMap<i64, Reference>,
     #[serde(default)]
     offsets: BTreeMap<i64, usize>,
+    #[serde(default)]
+    day_proofs_done: bool,
+    #[serde(default)]
+    day_replaced_rows: BTreeMap<i64, u64>,
+    #[serde(default)]
+    empty_raw_hours: BTreeMap<i64, bool>,
 }
 
 const MAX_PROOF_BLOCKS: usize = 16_384;
@@ -544,12 +561,28 @@ pub fn prepare_reserving<R: Runtime>(
         .ok_or("catalog_generation_exhausted")?;
     let hours: BTreeSet<i64> = files
         .iter()
+        .filter(|file| !is_day_compact(&file.key))
         .chain(summaries)
         .map(|file| &file.key)
-        .chain(replaces)
+        .chain(replaces.iter().filter(|key| !is_day_compact(key)))
         .map(|key| file_hour(key).ok_or_else(|| "catalog_file_partition_invalid".to_owned()))
         .collect::<Result<_, _>>()?;
-    let days: BTreeSet<i64> = hours.iter().copied().map(day_start).collect();
+    let mut days: BTreeSet<i64> = hours.iter().copied().map(day_start).collect();
+    for key in files
+        .iter()
+        .filter(|file| is_day_compact(&file.key))
+        .map(|file| file.key.as_str())
+        .chain(
+            replaces
+                .iter()
+                .filter(|key| is_day_compact(key))
+                .map(String::as_str),
+        )
+    {
+        let (start, _) =
+            file_bounds(key).ok_or_else(|| "catalog_file_partition_invalid".to_owned())?;
+        days.insert(day_start(start));
+    }
     let identity = hex::encode(Sha256::digest(
         serde_json::to_vec(&(batch, schema, files, summaries, sources, replaces))
             .map_err(|e| e.to_string())?,
@@ -589,6 +622,9 @@ pub fn prepare_reserving<R: Runtime>(
             proofs: BTreeMap::new(),
             blocks: BTreeMap::new(),
             offsets: BTreeMap::new(),
+            day_proofs_done: false,
+            day_replaced_rows: BTreeMap::new(),
+            empty_raw_hours: BTreeMap::new(),
         });
     let pending = |work: &mut Preparing| -> Result<Value, String> {
         work.touched = runtime.now();
@@ -622,11 +658,32 @@ pub fn prepare_reserving<R: Runtime>(
             });
         work.days.insert(*day, index);
     }
+    if !work.day_proofs_done {
+        for key in replaces.iter().filter(|key| is_day_compact(key)) {
+            let (start, _) =
+                file_bounds(key).ok_or_else(|| "catalog_file_partition_invalid".to_owned())?;
+            let day = day_start(start);
+            let existing = work
+                .days
+                .get(&day)
+                .and_then(|index| index.day_compacts.iter().find(|file| &file.key == key))
+                .ok_or("catalog_replacement_not_active")?;
+            let rows = work
+                .day_replaced_rows
+                .get(&day)
+                .copied()
+                .unwrap_or(0)
+                .checked_add(existing.rows)
+                .ok_or("catalog_rows_overflow")?;
+            work.day_replaced_rows.insert(day, rows);
+        }
+        work.day_proofs_done = true;
+    }
     let committed_at = work.at.clone();
     for hour in &hours {
         let wanted = replaces
             .iter()
-            .filter(|key| file_hour(key) == Some(*hour))
+            .filter(|key| !is_day_compact(key) && file_hour(key) == Some(*hour))
             .cloned()
             .collect::<BTreeSet<_>>();
         if wanted.is_empty() {
@@ -695,6 +752,7 @@ pub fn prepare_reserving<R: Runtime>(
     for hour in &hours {
         let entries = files
             .iter()
+            .filter(|file| !is_day_compact(&file.key))
             .map(|file| (false, file))
             .chain(summaries.iter().map(|file| (true, file)))
             .filter(|(_, file)| file_hour(&file.key) == Some(*hour))
@@ -730,7 +788,7 @@ pub fn prepare_reserving<R: Runtime>(
                 replaces: if offset == 0 {
                     replaces
                         .iter()
-                        .filter(|key| file_hour(key) == Some(*hour))
+                        .filter(|key| !is_day_compact(key) && file_hour(key) == Some(*hour))
                         .cloned()
                         .collect()
                 } else {
@@ -812,6 +870,11 @@ pub fn prepare_reserving<R: Runtime>(
             work.blocks.insert(*hour, Reference { key, generation });
             offset = end.max(1);
             work.offsets.insert(*hour, offset);
+            let has_hourly_files = entries.iter().any(|(summary, _)| !*summary);
+            work.empty_raw_hours.insert(
+                *hour,
+                !has_hourly_files && block.previous.is_none() && block.files.is_empty(),
+            );
         }
     }
     let parents = hours
@@ -850,6 +913,7 @@ pub fn prepare_reserving<R: Runtime>(
     let mut computed_days: BTreeMap<i64, (Day, String, Vec<u8>)> = BTreeMap::new();
     let mut preview_days = head.days.clone();
     let mut preview_stats = head.statistics.clone();
+    let has_day_compact = files.iter().any(|file| is_day_compact(&file.key));
     for day in &days {
         let mut index = work.days[day].clone();
         if !work.published.contains_key(day) {
@@ -858,6 +922,8 @@ pub fn prepare_reserving<R: Runtime>(
                 .iter()
                 .filter(|(hour, _)| day_start(**hour) == *day)
                 .try_fold(0u64, |sum, (_, proof)| sum.checked_add(proof.rows))
+                .ok_or("catalog_rows_overflow")?
+                .checked_add(work.day_replaced_rows.get(day).copied().unwrap_or(0))
                 .ok_or("catalog_rows_overflow")?;
             index.statistics.rows = index
                 .statistics
@@ -898,17 +964,37 @@ pub fn prepare_reserving<R: Runtime>(
                     .checked_add(file.rows)
                     .ok_or("catalog_rows_overflow")?;
             }
+            let replaced_set: BTreeSet<&str> = replaces.iter().map(String::as_str).collect();
+            index
+                .day_compacts
+                .retain(|file| !replaced_set.contains(file.key.as_str()));
+            for file in files.iter().filter(|file| {
+                is_day_compact(&file.key)
+                    && file_bounds(&file.key).map(|(a, _)| day_start(a)) == Some(*day)
+            }) {
+                if !index.day_compacts.iter().any(|f| f.key == file.key) {
+                    index.day_compacts.push(file.clone());
+                }
+                index
+                    .day_compact_committed_at
+                    .insert(file.key.clone(), committed_at.clone());
+            }
+            index.day_compacts.sort_by(|a, b| a.key.cmp(&b.key));
+            index
+                .day_compact_committed_at
+                .retain(|key, _| index.day_compacts.iter().any(|f| &f.key == key));
             for hour in hours.iter().filter(|hour| day_start(**hour) == *day) {
-                if index.hour_statistics.contains_key(hour) || !index.hours.contains_key(hour) {
+                if !has_day_compact
+                    && (index.hour_statistics.contains_key(hour) || !index.hours.contains_key(hour))
+                {
                     let statistics = index.hour_statistics.entry(*hour).or_default();
                     statistics.rows = statistics
                         .rows
                         .checked_sub(work.proofs.get(hour).map_or(0, |p| p.rows))
                         .ok_or("catalog_rows_invalid")?;
-                    for file in files
-                        .iter()
-                        .filter(|file| file_hour(&file.key) == Some(*hour))
-                    {
+                    for file in files.iter().filter(|file| {
+                        !is_day_compact(&file.key) && file_hour(&file.key) == Some(*hour)
+                    }) {
                         let (a, b) =
                             file_bounds(&file.key).ok_or("catalog_file_partition_invalid")?;
                         let (log_a, log_b) = file_log_bounds(file, a, b, now_s);
@@ -936,6 +1022,11 @@ pub fn prepare_reserving<R: Runtime>(
                     *count = count.checked_add(added).ok_or("catalog_rows_overflow")?;
                 } else if !index.hours.contains_key(hour) {
                     index.summary_counts.insert(*hour, added);
+                }
+                if work.empty_raw_hours.get(hour) == Some(&true) {
+                    index.empty_raw_hours.insert(*hour);
+                } else {
+                    index.empty_raw_hours.remove(hour);
                 }
                 index.hours.insert(*hour, work.blocks[hour].clone());
             }
@@ -1044,6 +1135,9 @@ pub(super) fn is_file_published<R: Runtime>(
         return Err("catalog_prepare_pending".into());
     }
     let day = read_day(store, day_key)?;
+    if is_day_compact(key) && day.day_compacts.iter().any(|file| file.key == key) {
+        return Ok(true);
+    }
     let mut current = day.hours.get(&hour).cloned();
     let mut visited = BTreeSet::new();
     while let Some(reference) = current {
@@ -1110,6 +1204,11 @@ pub fn retire_reserving<R: Runtime>(store: &Store<'_, R>, reserve: u32) -> Resul
             day.hours.retain(|hour, _| *hour >= cutoff);
             day.summary_counts.retain(|hour, _| *hour >= cutoff);
             day.hour_statistics.retain(|hour, _| *hour >= cutoff);
+            day.empty_raw_hours.retain(|hour| *hour >= cutoff);
+            day.day_compacts
+                .retain(|file| file_bounds(&file.key).is_some_and(|(_, end)| end > cutoff));
+            day.day_compact_committed_at
+                .retain(|k, _| day.day_compacts.iter().any(|file| &file.key == k));
             if day
                 .hours
                 .keys()

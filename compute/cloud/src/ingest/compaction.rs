@@ -18,7 +18,8 @@
 pub mod checkpoint;
 
 use super::{
-    bump_manifest_gen, hour_dir, parse_processed, plan_id_of, plan_key, processed_prefix,
+    bump_manifest_gen, day_dir, day_start, hour_dir, parse_processed, plan_id_of, plan_key,
+    processed_prefix,
     storage::{Object, Store},
     watermark_key, WATERMARK_KEY,
 };
@@ -51,6 +52,8 @@ pub const MAX_SOURCE_BYTES: u64 = 16 * 1024 * 1024;
 /// Caps live worker compact output so browser whole-file reads stay fast (< 1.5 s in parallel)
 /// while remaining well above 1 MiB.
 pub const MAX_COMPACT_BYTES: u64 = 3 * 1024 * 1024;
+/// Caps closed day-level Parquet compact output to bound single-execution source reads.
+pub const MAX_DAY_COMPACT_BYTES: u64 = MAX_EXECUTION_SOURCE_BYTES;
 /// Keeps a compact's sources within the `/api/file` key limit (`api::MAX_KEY_BYTES`).
 pub const MAX_SOURCES: usize = 32;
 /// A window this recently written may belong to a plan that is later abandoned.
@@ -168,6 +171,11 @@ fn worker_target_bytes(configured: Option<u64>) -> Option<u64> {
     configured.map(|target| target.min(MAX_COMPACT_BYTES))
 }
 
+/// Effective byte target for day-level compaction, capping configured sizes at [`MAX_DAY_COMPACT_BYTES`].
+fn worker_day_target_bytes(configured: Option<u64>) -> Option<u64> {
+    configured.map(|target| target.min(MAX_DAY_COMPACT_BYTES))
+}
+
 pub(super) fn handle_authorized_worker<R: Runtime>(
     runtime: &R,
     request: &crate::http::Request,
@@ -205,9 +213,11 @@ pub(super) fn handle_authorized_worker<R: Runtime>(
     {
         return crate::http::Response::new(400, "Invalid service").private();
     }
-    let Some(target) = worker_target_bytes(service.compaction.target_bytes()) else {
+    let configured = service.compaction.target_bytes();
+    let Some(target) = worker_target_bytes(configured) else {
         return response(serde_json::json!({"status":"ok","report":Report::default()}));
     };
+    let day_target = worker_day_target_bytes(configured).unwrap_or(MAX_DAY_COMPACT_BYTES);
     let Some((access_key, secret_key)) = crate::admin::fos_credentials(runtime, &service) else {
         return response(serde_json::json!({"status":"error","error":"credentials_unavailable"}));
     };
@@ -246,7 +256,7 @@ pub(super) fn handle_authorized_worker<R: Runtime>(
         pass: pass as u32,
         last: body["last"].as_bool().unwrap_or(true),
     });
-    match compact_pass(&store, &cdn_key, target, 1, turn, dataset) {
+    match compact_pass_inner(&store, &cdn_key, target, day_target, 1, turn, dataset) {
         Ok(report) => response(serde_json::json!({"status":"ok","report":report})),
         Err(error) => response(serde_json::json!({"status":"error","error":error})),
     }
@@ -369,6 +379,8 @@ pub struct State {
     pub catalog_carry: Vec<Object>,
     #[serde(default)]
     pub catalog_open_hour: Option<i64>,
+    #[serde(default)]
+    pub catalog_open_day: Option<i64>,
     /// Request compaction: closed days whose every hour is clean at this day-index key.
     #[serde(default)]
     pub clean_days: BTreeMap<i64, String>,
@@ -381,6 +393,9 @@ pub struct State {
     /// Request compaction: hours completed by the current catalog page awaiting processing.
     #[serde(default)]
     pub catalog_completed_hours: BTreeMap<i64, u64>,
+    /// Request compaction: `(day, day_index_key)` visited by the current catalog walk.
+    #[serde(default)]
+    pub catalog_day_keys: BTreeMap<i64, String>,
     #[serde(default)]
     pub group_limit: usize,
     /// The maintenance turn pass the lease was handed on to, as `turn:pass`. That pass takes
@@ -442,6 +457,7 @@ struct Run<'s, 'a, R: Runtime> {
     /// unless it is one of its sources.
     hour_keys: Vec<String>,
     target: u64,
+    day_target: u64,
     tail: u32,
     now: u64,
     state: State,
@@ -546,6 +562,26 @@ pub fn compact_pass<R: Runtime>(
     turn: Option<Turn<'_>>,
     dataset: Dataset,
 ) -> Result<Report, String> {
+    compact_pass_inner(
+        store,
+        cdn_key,
+        target,
+        target.min(MAX_DAY_COMPACT_BYTES),
+        tail,
+        turn,
+        dataset,
+    )
+}
+
+fn compact_pass_inner<R: Runtime>(
+    store: &Store<'_, R>,
+    cdn_key: &str,
+    target: u64,
+    day_target: u64,
+    tail: u32,
+    turn: Option<Turn<'_>>,
+    dataset: Dataset,
+) -> Result<Report, String> {
     let runtime = store.runtime;
     let now = runtime.now();
     let rum = matches!(dataset, Dataset::Rum(_));
@@ -592,6 +628,7 @@ pub fn compact_pass<R: Runtime>(
         root: dataset.root(store.service),
         hour_keys: Vec::new(),
         target,
+        day_target,
         tail,
         now,
         state,
@@ -752,6 +789,9 @@ pub fn compact_pass<R: Runtime>(
                 run.state.catalog_cursor = None;
                 run.state.catalog_to = None;
                 run.state.catalog_completed_hours.clear();
+                run.state.catalog_open_hour = None;
+                run.state.catalog_open_day = None;
+                run.state.catalog_day_keys.clear();
                 run.report.more_pending = true;
                 false
             }
@@ -788,6 +828,9 @@ pub fn compact_pass<R: Runtime>(
             run.state.catalog_cursor = None;
             run.state.catalog_to = None;
             run.state.catalog_completed_hours.clear();
+            run.state.catalog_open_hour = None;
+            run.state.catalog_open_day = None;
+            run.state.catalog_day_keys.clear();
         }
         if committed {
             run.finish_job();
@@ -1389,6 +1432,18 @@ impl<R: Runtime> Run<'_, '_, R> {
             }
             if self.state.catalog_objects.is_empty() {
                 let to = *self.state.catalog_to.get_or_insert(i64::MAX);
+                let skip_hours: BTreeMap<i64, u64> = self
+                    .state
+                    .clean_hours
+                    .iter()
+                    .filter(|(&hour, _)| {
+                        let day = day_start(hour);
+                        let closed = (day + 86_400).saturating_add(REQUEST_CLOSE_AGE_S as i64)
+                            <= self.now as i64;
+                        !closed || self.state.clean_days.contains_key(&day)
+                    })
+                    .map(|(&h, &g)| (h, g))
+                    .collect();
                 let page = match super::catalog::discovery::page_reserving(
                     self.store,
                     0,
@@ -1398,7 +1453,7 @@ impl<R: Runtime> Run<'_, '_, R> {
                     self.state.catalog_cursor.as_deref(),
                     self.tail + COMMIT_RESERVE,
                     &self.state.clean_days,
-                    &self.state.clean_hours,
+                    &skip_hours,
                 ) {
                     Ok(page) => page,
                     Err(error) if error == "catalog_cursor_expired" => {
@@ -1406,7 +1461,9 @@ impl<R: Runtime> Run<'_, '_, R> {
                         self.state.catalog_to = None;
                         self.state.catalog_carry.clear();
                         self.state.catalog_open_hour = None;
+                        self.state.catalog_open_day = None;
                         self.state.catalog_completed_hours.clear();
+                        self.state.catalog_day_keys.clear();
                         self.changed = true;
                         self.report.more_pending = true;
                         break;
@@ -1427,8 +1484,10 @@ impl<R: Runtime> Run<'_, '_, R> {
                 }
                 self.state.catalog_cursor = page.next;
                 self.state.catalog_open_hour = page.open_hour;
+                self.state.catalog_open_day = page.open_day;
                 self.state.catalog_generation = Some(page.generation);
                 self.state.catalog_completed_hours = page.completed_hours;
+                self.state.catalog_day_keys.extend(page.day_keys);
                 self.state.catalog_objects = page
                     .files
                     .into_iter()
@@ -1442,58 +1501,119 @@ impl<R: Runtime> Run<'_, '_, R> {
                     .catalog_objects
                     .append(&mut self.state.catalog_carry);
             }
-            let mut hours: std::collections::BTreeMap<i64, Vec<Object>> = Default::default();
+            let object_day =
+                |key: &str| super::catalog::file_bounds(key).map(|(start, _)| day_start(start));
+            let mut days: BTreeMap<i64, Vec<Object>> = BTreeMap::new();
             for object in &self.state.catalog_objects {
-                if let Some(hour) = file_hour(&object.key) {
-                    hours.entry(hour).or_default().push(object.clone());
+                if let Some(day) = object_day(&object.key) {
+                    days.entry(day).or_default().push(object.clone());
                 }
             }
-            for (hour, objects) in hours {
-                let pending_before = pending.len();
-                if !self.hour(hour, &objects, &mut pending)? {
-                    self.changed = true;
-                    self.report.more_pending = true;
-                    return Ok(pending);
-                }
-                let compacted = pending.len() > pending_before || self.state.job.is_some();
-                if !compacted
-                    && self.state.group_limit == 0
-                    && self.state.catalog_open_hour != Some(hour)
-                {
-                    if let Some(generation) = self.state.catalog_completed_hours.remove(&hour) {
-                        if (hour + 3600).saturating_add(REQUEST_CLOSE_AGE_S as i64)
-                            <= self.now as i64
-                        {
-                            self.state.clean_hours.insert(hour, generation);
+            for (day, day_objects) in days {
+                let closed_day =
+                    (day + 86_400).saturating_add(REQUEST_CLOSE_AGE_S as i64) <= self.now as i64;
+                let mut hours: BTreeMap<i64, Vec<Object>> = BTreeMap::new();
+                for object in &day_objects {
+                    if !super::catalog::is_day_compact(&object.key) {
+                        if let Some(hour) = file_hour(&object.key) {
+                            hours.entry(hour).or_default().push(object.clone());
                         }
                     }
-                } else {
-                    self.state.catalog_completed_hours.remove(&hour);
                 }
-                if self.state.catalog_open_hour == Some(hour) {
-                    let mut carry = objects
-                        .into_iter()
-                        .filter(|object| {
-                            object.size < self.target
-                                && !self.state.skip.contains(&object.key)
-                                && !self
-                                    .state
-                                    .queue
-                                    .iter()
-                                    .any(|queued| queued.keys.contains(&object.key))
-                                && super::catalog::file_bounds(&object.key).is_some()
-                        })
-                        .collect::<Vec<_>>();
-                    carry.sort_by(|a, b| a.size.cmp(&b.size).then_with(|| a.key.cmp(&b.key)));
-                    carry.truncate(MAX_SOURCES);
-                    self.state.catalog_carry = carry;
+                let mut hourly_compacted = false;
+                for (hour, objects) in hours {
+                    let pending_before = pending.len();
+                    if !self.hour(hour, &objects, &mut pending)? {
+                        self.changed = true;
+                        self.report.more_pending = true;
+                        return Ok(pending);
+                    }
+                    let compacted = pending.len() > pending_before || self.state.job.is_some();
+                    hourly_compacted |= compacted;
+                    if !compacted
+                        && self.state.group_limit == 0
+                        && self.state.catalog_open_hour != Some(hour)
+                    {
+                        if let Some(generation) = self.state.catalog_completed_hours.remove(&hour) {
+                            if !closed_day
+                                && (hour + 3600).saturating_add(REQUEST_CLOSE_AGE_S as i64)
+                                    <= self.now as i64
+                            {
+                                self.state.clean_hours.insert(hour, generation);
+                            }
+                        }
+                    } else {
+                        self.state.catalog_completed_hours.remove(&hour);
+                    }
+                    if self.state.catalog_open_hour == Some(hour) {
+                        let mut carry = objects
+                            .into_iter()
+                            .filter(|object| {
+                                object.size < self.target
+                                    && !self.state.skip.contains(&object.key)
+                                    && !self
+                                        .state
+                                        .queue
+                                        .iter()
+                                        .any(|queued| queued.keys.contains(&object.key))
+                                    && super::catalog::file_bounds(&object.key).is_some()
+                            })
+                            .collect::<Vec<_>>();
+                        carry.sort_by(|a, b| a.size.cmp(&b.size).then_with(|| a.key.cmp(&b.key)));
+                        carry.truncate(MAX_SOURCES);
+                        self.state.catalog_carry = carry;
+                    }
+                    if !closed_day {
+                        self.state
+                            .catalog_objects
+                            .retain(|object| file_hour(&object.key) != Some(hour));
+                    }
+                }
+                if closed_day {
+                    if self.state.catalog_open_day == Some(day) {
+                        let mut carry = day_objects
+                            .into_iter()
+                            .filter(|object| {
+                                object.size < self.day_target
+                                    && !self.state.skip.contains(&object.key)
+                                    && !self
+                                        .state
+                                        .queue
+                                        .iter()
+                                        .any(|queued| queued.keys.contains(&object.key))
+                                    && super::catalog::file_bounds(&object.key).is_some()
+                            })
+                            .collect::<Vec<_>>();
+                        carry.sort_by(|a, b| a.key.cmp(&b.key));
+                        carry.truncate(500);
+                        self.state.catalog_carry = carry;
+                    } else if !hourly_compacted {
+                        let pending_before = pending.len();
+                        if !self.day(day, &day_objects, &mut pending)? {
+                            self.changed = true;
+                            self.report.more_pending = true;
+                            return Ok(pending);
+                        }
+                        let day_compacted =
+                            pending.len() > pending_before || self.state.job.is_some();
+                        if !day_compacted && self.state.group_limit == 0 {
+                            if let Some(day_key) = self.state.catalog_day_keys.remove(&day) {
+                                self.state.clean_days.insert(day, day_key);
+                                self.state.clean_hours.retain(|h, _| day_start(*h) != day);
+                            }
+                        }
+                    }
                 }
                 self.state
                     .catalog_objects
-                    .retain(|object| file_hour(&object.key) != Some(hour));
+                    .retain(|object| object_day(&object.key) != Some(day));
             }
             for (hour, generation) in std::mem::take(&mut self.state.catalog_completed_hours) {
-                if self.state.catalog_open_hour != Some(hour)
+                let day = day_start(hour);
+                let closed_day =
+                    (day + 86_400).saturating_add(REQUEST_CLOSE_AGE_S as i64) <= self.now as i64;
+                if !closed_day
+                    && self.state.catalog_open_hour != Some(hour)
                     && (hour + 3600).saturating_add(REQUEST_CLOSE_AGE_S as i64) <= self.now as i64
                 {
                     self.state.clean_hours.insert(hour, generation);
@@ -1505,6 +1625,7 @@ impl<R: Runtime> Run<'_, '_, R> {
             self.changed = true;
             if self.state.catalog_cursor.is_none() {
                 self.state.catalog_to = None;
+                self.state.catalog_day_keys.clear();
                 break;
             }
         }
@@ -1824,6 +1945,91 @@ impl<R: Runtime> Run<'_, '_, R> {
         Ok(true)
     }
 
+    /// Merges closed hourly compacts (and lone closed windows) into bounded day-level Parquet files
+    /// under `day_dir(day)`; false when it stopped before finishing.
+    fn day(
+        &mut self,
+        day: i64,
+        objects: &[Object],
+        pending: &mut Vec<Queued>,
+    ) -> Result<bool, String> {
+        let queued: BTreeSet<String> = self
+            .state
+            .queue
+            .iter()
+            .chain(pending.iter())
+            .flat_map(|q| q.keys.iter())
+            .cloned()
+            .collect();
+        let mut candidates = Vec::new();
+        for object in objects {
+            let Some((start, end)) = super::catalog::file_bounds(&object.key) else {
+                continue;
+            };
+            let rows = parse_processed(&object.key)
+                .and_then(|name| name.rows)
+                .or_else(|| compact::parse_compact_name(&object.key).map(|name| name.rows));
+            let Some(rows) = rows else { continue };
+            if object.size >= self.day_target
+                || self.state.skip.contains(&object.key)
+                || queued.contains(&object.key)
+            {
+                continue;
+            }
+            candidates.push(Candidate {
+                key: object.key.clone(),
+                start,
+                end,
+                rows,
+                size: object.size,
+            });
+        }
+        candidates.sort_by(|a, b| {
+            a.start
+                .cmp(&b.start)
+                .then_with(|| a.end.cmp(&b.end))
+                .then_with(|| a.key.cmp(&b.key))
+        });
+        if candidates.len() < 2 {
+            return Ok(true);
+        }
+        let prefix = format!("{}{}", self.root, day_dir(day));
+        let mut index = 0;
+        while candidates.len() - index >= 2 {
+            if !self.within_limits() {
+                return Ok(false);
+            }
+            let rest = &candidates[index..];
+            let (mut take, mut total, mut weight) = (0, 0, 0);
+            let limit = match self.state.group_limit {
+                0 => usize::MAX,
+                limit => limit,
+            };
+            while take < rest.len() && take < MAX_SOURCES {
+                let next = source_weight(&rest[take].key);
+                let fits = weight + next <= limit || (take == 1 && weight < limit && next < limit);
+                if !fits || total + rest[take].size > self.day_target {
+                    break;
+                }
+                total += rest[take].size;
+                weight += next;
+                take += 1;
+            }
+            if take < 2 {
+                index += 1;
+                continue;
+            }
+            match self.merge(&prefix, &candidates[index..index + take], pending)? {
+                Outcome::Consumed(n) => index += n,
+                Outcome::Stop => return Ok(false),
+            }
+            if self.state.job.is_some() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     fn merge(
         &mut self,
         prefix: &str,
@@ -1835,9 +2041,14 @@ impl<R: Runtime> Run<'_, '_, R> {
         let digest = hex::encode(Sha256::digest(
             serde_json::to_vec(&names).map_err(|e| e.to_string())?,
         ));
+        let is_hour_dir = prefix
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .is_some_and(|segment| segment.starts_with("hour="));
         let output_prefix = match self.dataset {
-            Dataset::Request => format!("{prefix}catalog1/{digest}/"),
-            Dataset::Rum(_) => prefix.to_owned(),
+            Dataset::Request if is_hour_dir => format!("{prefix}catalog1/{digest}/"),
+            Dataset::Request | Dataset::Rum(_) => prefix.to_owned(),
         };
         let key = compact::compact_key(
             &output_prefix,
@@ -2073,6 +2284,8 @@ impl<R: Runtime> Run<'_, '_, R> {
                 self.state.catalog_carry.clear();
                 self.state.catalog_generation = None;
                 self.state.catalog_open_hour = None;
+                self.state.catalog_open_day = None;
+                self.state.catalog_day_keys.clear();
                 self.changed = true;
                 self.report.more_pending = true;
                 Ok(())
@@ -2707,6 +2920,16 @@ mod tests {
             Some(MAX_COMPACT_BYTES)
         );
         assert_eq!(worker_target_bytes(Some(2 << 20)), Some(2 << 20));
+        assert_eq!(worker_day_target_bytes(None), None);
+        assert_eq!(
+            worker_day_target_bytes(Some(128 << 20)),
+            Some(MAX_DAY_COMPACT_BYTES)
+        );
+        assert_eq!(
+            MAX_DAY_COMPACT_BYTES, MAX_EXECUTION_SOURCE_BYTES,
+            "day compact cap matches execution source byte cap (16 MiB)"
+        );
+        assert_eq!(worker_day_target_bytes(Some(8 << 20)), Some(8 << 20));
     }
 
     #[test]

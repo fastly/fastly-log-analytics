@@ -913,16 +913,18 @@ const INS_URL_COLS: &[(C, Op)] = &[
     (C::PassRequests, Sum),
 ];
 
-/// `ins_ip` (`ip` baseline & `ip_win` window-side auth/404/request counts + HLL path sketches):
-/// `Errors` = denied auth (status 401/403 and auth URL), `Count` = 404s, `Requests` = `Errors + Count`.
+/// `ins_ip` (`ip` baseline, `ip_win` window-side auth/404/request counts + HLL path sketches,
+/// plus `stale_browser`, `ip_ls`, `ip_odc`, `ip_ca`, `ip_sh`, `rfd_ja4`, `rfd_ja3`).
 const INS_IP_COLS: &[(C, Op)] = &[
     (C::Requests, Sum),
     (C::Errors, Sum),
     (C::Count, Sum),
     (C::AuthAttempts, Sum),
     (C::IpTotalReqs, Sum),
+    (C::ElapsedSum, Sum),
     (C::AuthPathSketch, MergeHll),
     (C::NotFoundPathSketch, MergeHll),
+    (C::ElapsedHist, Merge),
 ];
 
 /// `ins_lat` (`city` and `pop` fields): /insights latency regression baselines (`ElapsedHist` in µs).
@@ -1111,8 +1113,28 @@ const GROUPS: [Group; 21] = [
         name: "ins_ip",
         cols: INS_IP_COLS,
         timed: false,
-        fields: &["ip", "ip_win"],
-        gated: &["ip", "ip_win"],
+        fields: &[
+            "ip",
+            "ip_win",
+            "stale_browser",
+            "ip_odc",
+            "ip_sh",
+            "rfd_ja4",
+            "rfd_ja3",
+            "ip_ls",
+            "ip_ca",
+        ],
+        gated: &[
+            "ip",
+            "ip_win",
+            "stale_browser",
+            "ip_odc",
+            "ip_sh",
+            "rfd_ja4",
+            "rfd_ja3",
+            "ip_ls",
+            "ip_ca",
+        ],
     },
     Group {
         name: "asset_urls",
@@ -1125,15 +1147,15 @@ const GROUPS: [Group; 21] = [
         name: "ins_lat",
         cols: INS_LAT_COLS,
         timed: false,
-        fields: &["city", "pop"],
-        gated: &["city", "pop"],
+        fields: &["city", "pop", "metro_dr", "asn_metro"],
+        gated: &["city", "pop", "metro_dr", "asn_metro"],
     },
     Group {
         name: "ins_asn",
         cols: INS_ASN_COLS,
         timed: false,
-        fields: &["asn"],
-        gated: &["asn"],
+        fields: &["asn", "c_type_mix"],
+        gated: &["asn", "c_type_mix"],
     },
     Group {
         name: "shield_routes",
@@ -5590,7 +5612,7 @@ mod tests {
         let bundle = acc.write(1_800_000_000, Some(Unit::Hour), "hour").unwrap();
         assert_eq!(
             hex::encode(Sha256::digest(&bundle)),
-            "a12da18f4c602edafb511ce2c9020e568ce5d8b60b22e66e3688f30891d97ec5"
+            "acf4f144bb61df5011cd605acc4cb1e872dcbe0e73a8fa5bf8c5669a6cb8966b"
         );
         let resumed = Acc::decode_partial(&partial, Unit::Hour).unwrap();
         assert_eq!(

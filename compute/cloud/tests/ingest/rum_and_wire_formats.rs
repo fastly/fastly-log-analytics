@@ -3522,7 +3522,7 @@ mod request_compaction {
         assert!(runs <= 100);
         let query = format!("from={}&to={}", iso_url(HOUR - 2 * 86_400), iso_url(HOUR));
         let active = catalog_keys(&fake, &query).1;
-        assert_eq!(active.len(), 3);
+        assert_eq!(active.len(), 1);
         assert!(active.iter().all(|key| key.contains("/compact=")));
         assert_eq!(
             active
@@ -3876,6 +3876,94 @@ mod request_compaction {
         }
         assert_eq!(compacts(&fake).len(), 3);
         assert!(fake.calls.get() <= BUDGET);
+    }
+
+    #[test]
+    fn day_level_compaction_merges_closed_days_and_preserves_open_day() {
+        let day0 = ingest::day_start(HOUR);
+        let day1 = day0 + 86_400;
+        let fake = Fake::new(day1 + 3 * 3600);
+
+        // Closed day (day0): 2 windows in hour 0 and 2 windows in hour 1.
+        let d0_w0 = window(&fake, day0, &["1.1.1.1"]);
+        let d0_w1 = window(&fake, day0 + 60, &["1.1.1.2"]);
+        let d0_w2 = window(&fake, day0 + 3600, &["1.1.1.3"]);
+        let d0_w3 = window(&fake, day0 + 3660, &["1.1.1.4"]);
+
+        // Open day (day1): 2 windows in closed hour 0, kept at hour level.
+        let d1_w0 = window(&fake, day1, &["2.2.2.1"]);
+        let d1_w1 = window(&fake, day1 + 60, &["2.2.2.2"]);
+
+        for _ in 0..12 {
+            let report = run(&fake, TARGET);
+            if !report.more_pending {
+                break;
+            }
+        }
+
+        // Closed day0 must produce a day-level compact under day_dir(day0) (without hour=).
+        let day_compacts: Vec<String> = compacts(&fake)
+            .into_iter()
+            .filter(|k| ingest::catalog::is_day_compact(k))
+            .collect();
+        assert_eq!(
+            day_compacts.len(),
+            1,
+            "expected 1 day compact: {day_compacts:?}"
+        );
+        assert!(
+            day_compacts[0].starts_with(&format!("{ROOT}{}", ingest::day_dir(day0))),
+            "{}",
+            day_compacts[0]
+        );
+
+        // Open day1 must keep its hourly compact under hour=00/catalog1/.
+        let open_day_compacts: Vec<String> = compacts(&fake)
+            .into_iter()
+            .filter(|k| k.contains(&ingest::day_dir(day1)))
+            .collect();
+        assert_eq!(open_day_compacts.len(), 1);
+        assert!(
+            !ingest::catalog::is_day_compact(&open_day_compacts[0]),
+            "open day must not be day-compacted: {}",
+            open_day_compacts[0]
+        );
+
+        // Discovery over [day0, day1 + 3600) lists the 1 day compact for day0 + 1 hour compact for day1.
+        let svc = service();
+        let page = ingest::catalog::discovery::page(
+            &store(&fake, &svc),
+            day0,
+            day1 + 3600,
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        let listed: Vec<&str> = page
+            .files
+            .iter()
+            .map(|f| f["key"].as_str().unwrap())
+            .collect();
+        assert_eq!(listed.len(), 2, "{listed:?}");
+        assert!(listed.contains(&day_compacts[0].as_str()));
+        assert!(listed.contains(&open_day_compacts[0].as_str()));
+
+        // Replaced hourly sources stay readable during DELETE_GRACE_S, then are deleted after grace.
+        assert!(fake.bucket.borrow().contains_key(&d0_w0));
+        assert!(fake.bucket.borrow().contains_key(&d1_w0));
+        assert!(fake.bucket.borrow().contains_key(&d1_w1));
+        fake.now.set(fake.now.get() + DELETE_GRACE_S + 1);
+        let drained = run(&fake, TARGET);
+        assert!(drained.deleted >= 4, "{drained:?}");
+        for old in [&d0_w0, &d0_w1, &d0_w2, &d0_w3, &d1_w0, &d1_w1] {
+            assert!(
+                !fake.bucket.borrow().contains_key(old),
+                "{old} should be deleted"
+            );
+        }
+        assert!(fake.bucket.borrow().contains_key(&day_compacts[0]));
+        assert!(fake.bucket.borrow().contains_key(&open_day_compacts[0]));
     }
 }
 

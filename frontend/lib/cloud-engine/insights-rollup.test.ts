@@ -184,7 +184,6 @@ describe("insights baseline from summaries vs raw DuckDB over the same rows", ()
     const deferred = ids.filter((id) => deferredSet.has(id));
     expect(deferred).toEqual([
       "low_and_slow",
-      "new_probe_urls",
       "connection_abuse",
       "asn_metro_performance",
       "metro_delivery_degradation",
@@ -652,7 +651,6 @@ describe("insights baseline from summaries vs raw DuckDB over the same rows", ()
         "content_discovery",
         "repeated_patterns",
         "repeated_patterns_fp",
-        "new_probe_urls",
         "impossible_distance",
         "connection_abuse",
         "image_optimization_opportunities",
@@ -887,7 +885,7 @@ describe("INSIGHTS_SUMMARY_SPEC column scoping and multi-hour window alignment",
     expect(INSIGHTS_SUMMARY_SPEC.groups.has("series5")).toBe(false);
     expect([...(INSIGHTS_SUMMARY_SPEC.only.get("requests") ?? [])].sort()).toEqual(["dims", "ins_asn", "ins_ip", "ins_url", "shield_routes"]);
     expect([...(INSIGHTS_SUMMARY_SPEC.only.get("errors") ?? [])].sort()).toEqual(["dims", "ins_ip"]);
-    expect([...(INSIGHTS_SUMMARY_SPEC.only.get("elapsed_hist") ?? [])].sort()).toEqual(["ins_lat", "urls"]);
+    expect([...(INSIGHTS_SUMMARY_SPEC.only.get("elapsed_hist") ?? [])].sort()).toEqual(["ins_ip", "ins_lat", "urls"]);
     expect([...(INSIGHTS_SUMMARY_SPEC.only.get("elapsed_count") ?? [])].sort()).toEqual(["ins_lat", "urls"]);
     expect([...(INSIGHTS_SUMMARY_SPEC.only.get("overhead_hist") ?? [])]).toEqual(["shield_routes"]);
     expect([...(INSIGHTS_SUMMARY_SPEC.only.get("ip_sketch") ?? [])]).toEqual(["all_fields_ip"]);
@@ -1721,7 +1719,6 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
         "low_and_slow",
         "repeated_patterns",
         "repeated_patterns_fp",
-        "new_probe_urls",
         "impossible_distance",
         "connection_abuse",
         "image_optimization_opportunities",
@@ -1842,7 +1839,6 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
     expect(res.deferred_detectors).toEqual([
       "low_and_slow",
       "repeated_patterns",
-      "new_probe_urls",
       "impossible_distance",
       "connection_abuse",
       "image_optimization_opportunities",
@@ -1869,7 +1865,6 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
       "low_and_slow",
       "repeated_patterns",
       "repeated_patterns_fp",
-      "new_probe_urls",
       "impossible_distance",
       "connection_abuse",
       "image_optimization_opportunities",
@@ -2169,8 +2164,8 @@ const defaultCtx = {
     expect([...(INSIGHTS_BASELINE_SUMMARY_SPEC.fields?.get("dims") ?? [])].sort()).toEqual(["city", "proto"]);
     expect(INSIGHTS_BASELINE_SUMMARY_SPEC.columns.has("auth_attempts")).toBe(false);
     expect(INSIGHTS_BASELINE_SUMMARY_SPEC.columns.has("ip_total_reqs")).toBe(false);
-    expect(INSIGHTS_BASELINE_SUMMARY_SPEC.columns.has("auth_path_sketch")).toBe(false);
-    expect(INSIGHTS_BASELINE_SUMMARY_SPEC.columns.has("not_found_path_sketch")).toBe(false);
+    expect(INSIGHTS_BASELINE_SUMMARY_SPEC.columns.has("auth_path_sketch")).toBe(true);
+    expect(INSIGHTS_BASELINE_SUMMARY_SPEC.columns.has("not_found_path_sketch")).toBe(true);
 
     const srcFull = fixtureSource([fixturePage(RAW)], BUFFERS, { json: [], files: [] }, [fixturePage(fixtureFiles("window"))]);
     const srcOpt = fixtureSource([fixturePage(RAW)], BUFFERS, { json: [], files: [] }, [fixturePage(fixtureFiles("window"))]);
@@ -2180,6 +2175,218 @@ const defaultCtx = {
       const fullRes = await insightsFromRollup({ ...body, enabled_log_fields: fields }, [], srcFull, signal, null);
       const optRes = await insightsFromRollup({ ...body, enabled_log_fields: fields }, [], srcOpt, signal);
       expect(optRes).toEqual(fullRes);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("P2-5 summary-backed Insights detectors", () => {
+  const END = Date.UTC(2030, 0, 2, 2, 0, 0);
+  const W0 = END - 2 * HOUR;
+  const W1 = END - HOUR;
+  const makeHll = (vals: string[]) => {
+    const h = new Hll();
+    for (const v of vals) h.add(v);
+    return h.toBytes();
+  };
+  const makeHist = (vals: number[]) => {
+    const h = new Histogram();
+    for (const v of vals) h.add(v);
+    return h.toBytes();
+  };
+
+  type SummaryRow = {
+    bundle: string;
+    bucket: number | null;
+    field: string;
+    value: string | null;
+    truncated?: boolean | null;
+    count?: number | null;
+    requests?: number | null;
+    errors?: number | null;
+    elapsed_sum?: number | null;
+    elapsed_count?: number | null;
+    elapsed_hist?: Uint8Array | null;
+    overhead_hist?: Uint8Array | null;
+    auth_path_sketch?: Uint8Array | null;
+    not_found_path_sketch?: Uint8Array | null;
+    ip_sketch?: Uint8Array | null;
+    auth_attempts?: number | null;
+    ip_total_reqs?: number | null;
+    ost_total_count?: number | null;
+    ost_5xx_count?: number | null;
+    status_5xx?: number | null;
+    hit_requests?: number | null;
+    miss_requests?: number | null;
+    pass_requests?: number | null;
+  };
+
+  const writeSummaryParquet = (rows: SummaryRow[]) =>
+    parquetWriteBuffer({
+      kvMetadata: [{ key: "flp_summary", value: "3" }],
+      columnData: [
+        { name: "bundle", type: "STRING", data: rows.map((r) => r.bundle) },
+        { name: "bucket", type: "INT64", data: rows.map((r) => (r.bucket == null ? null : BigInt(r.bucket))) },
+        { name: "field", type: "STRING", data: rows.map((r) => r.field) },
+        { name: "value", type: "STRING", data: rows.map((r) => r.value) },
+        { name: "truncated", type: "BOOLEAN", data: rows.map((r) => r.truncated ?? null) },
+        { name: "count", type: "INT64", data: rows.map((r) => (r.count == null ? null : BigInt(r.count))) },
+        { name: "requests", type: "INT64", data: rows.map((r) => (r.requests == null ? null : BigInt(r.requests))) },
+        { name: "errors", type: "INT64", data: rows.map((r) => (r.errors == null ? null : BigInt(r.errors))) },
+        { name: "elapsed_sum", type: "DOUBLE", data: rows.map((r) => r.elapsed_sum ?? null) },
+        { name: "elapsed_count", type: "INT64", data: rows.map((r) => (r.elapsed_count == null ? null : BigInt(r.elapsed_count))) },
+        { name: "elapsed_hist", type: "BYTE_ARRAY", data: rows.map((r) => r.elapsed_hist ?? null) },
+        { name: "overhead_hist", type: "BYTE_ARRAY", data: rows.map((r) => r.overhead_hist ?? null) },
+        { name: "auth_path_sketch", type: "BYTE_ARRAY", data: rows.map((r) => r.auth_path_sketch ?? null) },
+        { name: "not_found_path_sketch", type: "BYTE_ARRAY", data: rows.map((r) => r.not_found_path_sketch ?? null) },
+        { name: "ip_sketch", type: "BYTE_ARRAY", data: rows.map((r) => r.ip_sketch ?? null) },
+        { name: "auth_attempts", type: "INT64", data: rows.map((r) => (r.auth_attempts == null ? null : BigInt(r.auth_attempts))) },
+        { name: "ip_total_reqs", type: "INT64", data: rows.map((r) => (r.ip_total_reqs == null ? null : BigInt(r.ip_total_reqs))) },
+        { name: "ost_total_count", type: "INT64", data: rows.map((r) => (r.ost_total_count == null ? null : BigInt(r.ost_total_count))) },
+        { name: "ost_5xx_count", type: "INT64", data: rows.map((r) => (r.ost_5xx_count == null ? null : BigInt(r.ost_5xx_count))) },
+        { name: "status_5xx", type: "INT64", data: rows.map((r) => (r.status_5xx == null ? null : BigInt(r.status_5xx))) },
+        { name: "hit_requests", type: "INT64", data: rows.map((r) => (r.hit_requests == null ? null : BigInt(r.hit_requests))) },
+        { name: "miss_requests", type: "INT64", data: rows.map((r) => (r.miss_requests == null ? null : BigInt(r.miss_requests))) },
+        { name: "pass_requests", type: "INT64", data: rows.map((r) => (r.pass_requests == null ? null : BigInt(r.pass_requests))) },
+      ],
+    });
+
+  const basePresenceRows = (totalReqs: number, truncFlags: { insUrl?: boolean; ipSh?: boolean } = {}): SummaryRow[] => [
+    { bundle: "dims", bucket: null, field: "proto", value: "HTTP/2", requests: totalReqs, errors: 0 },
+    { bundle: "dim_totals", bucket: null, field: "proto", value: "dims", truncated: false, requests: totalReqs },
+    { bundle: "dim_totals", bucket: null, field: "city", value: "dims", truncated: false, requests: 0 },
+    { bundle: "dim_totals", bucket: null, field: "oip", value: "dims", truncated: false, requests: 0 },
+    { bundle: "dim_totals", bucket: null, field: "url", value: "ins_url", truncated: Boolean(truncFlags.insUrl), requests: 0 },
+    { bundle: "dim_totals", bucket: null, field: "url", value: "urls", truncated: false, requests: 0 },
+    { bundle: "dim_totals", bucket: null, field: "city", value: "ins_lat", truncated: false, requests: 0 },
+    { bundle: "dim_totals", bucket: null, field: "pop", value: "ins_lat", truncated: false, requests: 0 },
+    { bundle: "dim_totals", bucket: null, field: "asn", value: "ins_asn", truncated: false, requests: 0 },
+    { bundle: "dim_totals", bucket: null, field: "route", value: "shield_routes", truncated: false, requests: 0 },
+    { bundle: "dim_totals", bucket: null, field: "ip", value: "ins_ip", truncated: false, requests: 0 },
+    { bundle: "dim_totals", bucket: null, field: "ip_win", value: "ins_ip", truncated: false, requests: totalReqs },
+    { bundle: "dim_totals", bucket: null, field: "stale_browser", value: "ins_ip", truncated: false, requests: 0 },
+    { bundle: "dim_totals", bucket: null, field: "ip_ls", value: "ins_ip", truncated: false, requests: 0 },
+    { bundle: "dim_totals", bucket: null, field: "ip_odc", value: "ins_ip", truncated: false, requests: 0 },
+    { bundle: "dim_totals", bucket: null, field: "ip_ca", value: "ins_ip", truncated: false, requests: 0 },
+    { bundle: "dim_totals", bucket: null, field: "ip_sh", value: "ins_ip", truncated: Boolean(truncFlags.ipSh), requests: 0 },
+    { bundle: "dim_totals", bucket: null, field: "rfd_ja4", value: "ins_ip", truncated: false, requests: 0 },
+    { bundle: "dim_totals", bucket: null, field: "rfd_ja3", value: "ins_ip", truncated: false, requests: 0 },
+    { bundle: "dim_totals", bucket: null, field: "metro_dr", value: "ins_lat", truncated: false, requests: 0 },
+    { bundle: "dim_totals", bucket: null, field: "asn_metro", value: "ins_lat", truncated: false, requests: 0 },
+    { bundle: "dim_totals", bucket: null, field: "c_type_mix", value: "ins_asn", truncated: false, requests: 0 },
+    { bundle: "field_ip_totals", bucket: null, field: "_ref_stem", value: null, count: 0 },
+    { bundle: "field_ip_totals", bucket: null, field: "ja4", value: null, count: 0 },
+    { bundle: "field_ip_totals", bucket: null, field: "ja3", value: null, count: 0 },
+  ];
+
+  it("evaluates all 11 P2-5 detectors in Tier 1 without deferring when full v3 summaries are present", async () => {
+    const bKey = "processed/summary_bundle/request/year=2030/month=01/day=02/hour_bundle=00-c1-n1000-hp25b.parquet";
+    const wKey = "processed/summary_bundle/request/year=2030/month=01/day=02/hour_bundle=01-c1-n1000-hp25w.parquet";
+    const bBuf = writeSummaryParquet([
+      ...basePresenceRows(1000),
+      // connection_type_mix baseline: mostly broadband
+      { bundle: "ins_asn", bucket: W0, field: "c_type_mix", value: JSON.stringify(["residential", "broadband"]), requests: 90 },
+      { bundle: "ins_asn", bucket: W0, field: "c_type_mix", value: JSON.stringify(["cellular", "mobile"]), requests: 10 },
+      // metro_delivery_degradation baseline: 10 MB/s
+      { bundle: "ins_lat", bucket: W0, field: "metro_dr", value: "501", requests: 60, elapsed_count: 60, elapsed_hist: makeHist(Array(60).fill(10_000_000)) },
+      // asn_metro_performance baseline: 20 ms RTT
+      { bundle: "ins_lat", bucket: W0, field: "asn_metro", value: JSON.stringify([15169, 501]), requests: 60, elapsed_count: 60, elapsed_hist: makeHist(Array(60).fill(20_000)) },
+      // stale_browser_version baseline: 100 reqs
+      { bundle: "ins_ip", bucket: W0, field: "stale_browser", value: "Chrome 118", requests: 100, auth_path_sketch: makeHll(["10.0.0.1"]) },
+      // connection_abuse baseline: p95 = 10
+      { bundle: "ins_ip", bucket: W0, field: "ip_ca", value: "198.51.100.4", requests: 60, elapsed_sum: 600, elapsed_hist: makeHist(Array(60).fill(10)) },
+      // session_harvesting baseline: 2 sessions
+      { bundle: "ins_ip", bucket: W0, field: "ip_sh", value: "198.51.100.5", requests: 10, auth_path_sketch: makeHll(["s0", "s1"]) },
+      // residential_fingerprint_dispersion baseline: 2 IPs, 1 ASN
+      { bundle: "ins_ip", bucket: W0, field: "rfd_ja4", value: "t13_rfd", requests: 20, auth_path_sketch: makeHll(["10.1.0.1", "10.1.0.2"]), not_found_path_sketch: makeHll(["7018"]) },
+      // crawler_disparity baseline stem
+      { bundle: "all_fields", bucket: W0, field: "ua", value: "BadScraper/1.0", count: 10 },
+      { bundle: "all_fields_ip", bucket: W0, field: "_ref_stem", value: "badscraper", count: 1, ip_sketch: makeHll(["10.2.0.1"]) },
+    ]);
+    const wBuf = writeSummaryParquet([
+      ...basePresenceRows(1000),
+      // new_probe_urls
+      { bundle: "ins_url", bucket: W1, field: "url", value: "/.env", requests: 8, errors: 8 },
+      // crawler_disparity
+      { bundle: "all_fields", bucket: W1, field: "ua", value: "BadScraper/1.0", count: 150 },
+      { bundle: "all_fields_ip", bucket: W1, field: "_ref_stem", value: "badscraper", count: 1, ip_sketch: makeHll(["10.2.0.2"]) },
+      // connection_type_mix window: cellular spikes to 50%
+      { bundle: "ins_asn", bucket: W1, field: "c_type_mix", value: JSON.stringify(["residential", "broadband"]), requests: 50 },
+      { bundle: "ins_asn", bucket: W1, field: "c_type_mix", value: JSON.stringify(["cellular", "mobile"]), requests: 50 },
+      // metro_delivery_degradation window: drops to 1 MB/s
+      { bundle: "ins_lat", bucket: W1, field: "metro_dr", value: "501", requests: 30, elapsed_count: 30, elapsed_hist: makeHist(Array(30).fill(1_000_000)) },
+      // asn_metro_performance window: spikes to 80 ms RTT
+      { bundle: "ins_lat", bucket: W1, field: "asn_metro", value: JSON.stringify([15169, 501]), requests: 30, elapsed_count: 30, elapsed_hist: makeHist(Array(30).fill(80_000)) },
+      // stale_browser_version window: 600 reqs across 2 IPs
+      { bundle: "ins_ip", bucket: W1, field: "stale_browser", value: "Chrome 118", requests: 600, auth_path_sketch: makeHll(["10.0.0.1", "10.0.0.2"]) },
+      // low_and_slow: 6 hits across 3 sensitive paths over 1200s
+      { bundle: "ins_ip", bucket: W1, field: "ip_ls", value: "198.51.100.2", requests: 6, auth_path_sketch: makeHll(["/.env", "/.git", "/admin"]), elapsed_hist: makeHist([W1 / 1000, W1 / 1000 + 1200]) },
+      // orphaned_deep_crawl: 60 reqs across 12 deep paths
+      { bundle: "ins_ip", bucket: W1, field: "ip_odc", value: "198.51.100.3", requests: 60, auth_path_sketch: makeHll(Array.from({ length: 12 }, (_, i) => `/a/b/${i}`)) },
+      // connection_abuse: max 120 > 3 * 10
+      { bundle: "ins_ip", bucket: W1, field: "ip_ca", value: "198.51.100.4", requests: 10, elapsed_sum: 800, elapsed_hist: makeHist([20, 40, 60, 80, 120]) },
+      // session_harvesting: 25 sessions > 2 * 2 + 10
+      { bundle: "ins_ip", bucket: W1, field: "ip_sh", value: "198.51.100.5", requests: 30, auth_path_sketch: makeHll(Array.from({ length: 25 }, (_, i) => `s${i}`)) },
+      // residential_fingerprint_dispersion: 35 IPs across 6 ASNs
+      { bundle: "ins_ip", bucket: W1, field: "rfd_ja4", value: "t13_rfd", requests: 50, auth_path_sketch: makeHll(Array.from({ length: 35 }, (_, i) => `192.0.2.${i}`)), not_found_path_sketch: makeHll(["1", "2", "3", "4", "5", "6"]) },
+    ]);
+
+    const bufs = { [bKey]: bBuf, [wKey]: wBuf };
+    const sumFiles = [
+      { key: bKey, start: new Date(W0).toISOString(), end: new Date(W1).toISOString(), size: bBuf.byteLength, rows: 1000, kind: "hour" as const, sources: 1 },
+      { key: wKey, start: new Date(W1).toISOString(), end: new Date(END).toISOString(), size: wBuf.byteLength, rows: 1000, kind: "hour" as const, sources: 1 },
+    ];
+    const src = {
+      ...fixtureSource([], bufs, { json: [], files: [] }, [fixturePage(sumFiles)]),
+      cacheScope: "p2-5-full",
+    };
+    vi.useFakeTimers({ toFake: ["Date"], now: END });
+    try {
+      const res = (await insightsFromRollup(
+        withSettings({ ...body, mask_ips: false, clamp_end: new Date(END).toISOString(), earliest_log_at: new Date(W0).toISOString() }),
+        [],
+        src,
+        signal,
+      ))!;
+      for (const id of [
+        "new_probe_urls",
+        "crawler_disparity",
+        "connection_type_mix",
+        "metro_delivery_degradation",
+        "asn_metro_performance",
+        "stale_browser_version",
+        "low_and_slow",
+        "orphaned_deep_crawl",
+        "connection_abuse",
+        "session_harvesting",
+        "residential_fingerprint_dispersion",
+      ]) {
+        expect(res.deferred_detectors, id).not.toContain(id);
+        const card = res.insights.find((c) => c.id === id)!;
+        expect(card.placeholder, id).toBeFalsy();
+        expect(card.items.length, id).toBeGreaterThan(0);
+      }
+
+      // Truncated baseline ins_ip/ip_sh or ins_url/url falls back to deferred cleanly.
+      const truncBBuf = writeSummaryParquet(basePresenceRows(1000, { insUrl: true, ipSh: true }));
+      const truncBKey = "processed/summary_bundle/request/year=2030/month=01/day=02/hour_bundle=00-c1-n1000-hp25bt.parquet";
+      const truncFiles = [
+        { key: truncBKey, start: new Date(W0).toISOString(), end: new Date(W1).toISOString(), size: truncBBuf.byteLength, rows: 1000, kind: "hour" as const, sources: 1 },
+        sumFiles[1],
+      ];
+      const truncSrc = {
+        ...fixtureSource([], { [truncBKey]: truncBBuf, [wKey]: wBuf }, { json: [], files: [] }, [fixturePage(truncFiles)]),
+        cacheScope: "p2-5-trunc",
+      };
+      const truncRes = (await insightsFromRollup(
+        withSettings({ ...body, mask_ips: false, clamp_end: new Date(END).toISOString(), earliest_log_at: new Date(W0).toISOString() }),
+        [],
+        truncSrc,
+        signal,
+      ))!;
+      expect(truncRes.deferred_detectors).toContain("session_harvesting");
+      expect(truncRes.deferred_detectors).toContain("new_probe_urls");
     } finally {
       vi.useRealTimers();
     }

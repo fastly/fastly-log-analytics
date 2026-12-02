@@ -20,6 +20,7 @@ import {
   type PrefetchedRollupManifest,
   type Rollup,
   type RollupAgg,
+  type RollupResidual,
   type RollupResult,
   type TimeInterval,
 } from "./dashboard/rollup-query";
@@ -40,6 +41,7 @@ import type { NetworkRollupMeta } from "./network-rollup";
 import { defineSummarySpec, type SummarySpec } from "./dashboard/summary-projection";
 import { INSIGHTS_RESIDUAL, INSIGHTS_RESIDUAL_FIELDS } from "./insights-residual";
 import { loadAsnNames } from "./asn-names";
+import { stemsMatch } from "./bots/summarize";
 
 /**
  * How an /insights response whose baseline came from v3 summaries differs from
@@ -107,6 +109,25 @@ export function insightsDeferredDetectors(rollup: Rollup): ReadonlySet<string> {
   const out = new Set(INSIGHTS_DEFERRED);
   if (!rollupGroup(rollup, "ins_url", "url") || !rollupGroup(rollup, "urls", "url")) {
     for (const id of INS_URL_DETECTORS) out.add(id);
+  }
+  if (rollupGroup(rollup, "ins_url", "url") && !rollup.truncated.has("ins_url/url")) {
+    out.delete("new_probe_urls");
+  }
+  if (rollup.present?.has(`all_fields_ip/${REF_STEM}`)) {
+    out.delete("crawler_disparity");
+  }
+  if (rollupGroup(rollup, "ins_asn", "c_type_mix")) out.delete("connection_type_mix");
+  if (rollupGroup(rollup, "ins_lat", "metro_dr")) out.delete("metro_delivery_degradation");
+  if (rollupGroup(rollup, "ins_lat", "asn_metro")) out.delete("asn_metro_performance");
+  if (rollupGroup(rollup, "ins_ip", "stale_browser")) out.delete("stale_browser_version");
+  if (rollupGroup(rollup, "ins_ip", "ip_ls")) out.delete("low_and_slow");
+  if (rollupGroup(rollup, "ins_ip", "ip_odc")) out.delete("orphaned_deep_crawl");
+  if (rollupGroup(rollup, "ins_ip", "ip_ca")) out.delete("connection_abuse");
+  if (rollupGroup(rollup, "ins_ip", "ip_sh") && !rollup.truncated.has("ins_ip/ip_sh")) {
+    out.delete("session_harvesting");
+  }
+  if (rollupGroup(rollup, "ins_ip", "rfd_ja4") || rollupGroup(rollup, "ins_ip", "rfd_ja3")) {
+    out.delete("residential_fingerprint_dispersion");
   }
   if (!rollupGroup(rollup, "ins_ip", "ip")) {
     for (const id of INS_IP_DETECTORS) out.add(id);
@@ -198,16 +219,17 @@ const BASELINE_FIELDS: Record<string, string> = {
   payload_compression_regression: "ins_url/url",
   origin_retries: "ins_url/url",
   cache_ttl_mismatch: "ins_url/url",
-  asn_metro_performance: "all_fields/asn",
-  connection_type_mix: "all_fields/c_type",
-  metro_delivery_degradation: "all_fields/metro",
+  asn_metro_performance: "ins_lat/asn_metro",
+  connection_type_mix: "ins_asn/c_type_mix",
+  metro_delivery_degradation: "ins_lat/metro_dr",
   new_probe_urls: "ins_url/url",
-  stale_browser_version: "all_fields/ua",
-  connection_abuse: "all_fields/ip",
+  stale_browser_version: "ins_ip/stale_browser",
+  connection_abuse: "ins_ip/ip_ca",
   crawler_disparity: "all_fields/ua",
-  orphaned_deep_crawl: "all_fields/ip",
-  residential_fingerprint_dispersion: "all_fields/ja4",
-  session_harvesting: "all_fields/ip",
+  orphaned_deep_crawl: "ins_ip/ip_odc",
+  residential_fingerprint_dispersion: "ins_ip/rfd_ja4",
+  session_harvesting: "ins_ip/ip_sh",
+  low_and_slow: "ins_ip/ip_ls",
   city_surges: "dims/city",
   new_city_traffic: "dims/city",
   city_error_spikes: "dims/city",
@@ -243,7 +265,29 @@ const RATIO_DETECTORS = new Set([
 
 const DIMENSIONS = ["country", "p_type", "method", "referer", "ua"] as const;
 
-const IP_SKETCH_FIELDS = ["tls_ciphers_sha", "ja4", "ja3"] as const;
+const REF_STEM = "_ref_stem";
+const IP_SKETCH_FIELDS = ["tls_ciphers_sha", REF_STEM, "ja4", "ja3"] as const;
+const SUMMARY_ALL_FIELDS = [...INSIGHTS_RESIDUAL_FIELDS, REF_STEM] as const;
+
+const INSIGHTS_ROLLUP_RESIDUAL: RollupResidual = {
+  ...INSIGHTS_RESIDUAL,
+  id: `${INSIGHTS_RESIDUAL.id}-p2-5`,
+  keys: new Set([
+    ...INSIGHTS_RESIDUAL.keys,
+    `all_fields/${REF_STEM}`,
+    `all_fields_ip/${REF_STEM}`,
+    "ins_ip/stale_browser",
+    "ins_ip/ip_ls",
+    "ins_ip/ip_odc",
+    "ins_ip/ip_ca",
+    "ins_ip/ip_sh",
+    "ins_ip/rfd_ja4",
+    "ins_ip/rfd_ja3",
+    "ins_lat/metro_dr",
+    "ins_lat/asn_metro",
+    "ins_asn/c_type_mix",
+  ]),
+};
 
 /** The summary groups and columns the /insights baseline reads. */
 export const INSIGHTS_SUMMARY_SPEC = defineSummarySpec({
@@ -255,7 +299,7 @@ export const INSIGHTS_SUMMARY_SPEC = defineSummarySpec({
     "count", "requests", "errors",
     "status_5xx", "hit_requests", "miss_requests", "pass_requests",
     "ost_5xx_count", "ost_total_count",
-    "elapsed_count", "elapsed_hist", "overhead_hist",
+    "elapsed_sum", "elapsed_count", "elapsed_hist", "overhead_hist",
     "ip_sketch", "auth_attempts", "ip_total_reqs", "auth_path_sketch", "not_found_path_sketch",
   ],
   only: {
@@ -268,8 +312,9 @@ export const INSIGHTS_SUMMARY_SPEC = defineSummarySpec({
     pass_requests: ["ins_url"],
     ost_5xx_count: ["dims"],
     ost_total_count: ["dims"],
+    elapsed_sum: ["ins_ip"],
     elapsed_count: ["urls", "ins_lat"],
-    elapsed_hist: ["urls", "ins_lat"],
+    elapsed_hist: ["urls", "ins_lat", "ins_ip"],
     overhead_hist: ["shield_routes"],
     ip_sketch: ["all_fields_ip"],
     auth_attempts: ["ins_ip"],
@@ -279,13 +324,13 @@ export const INSIGHTS_SUMMARY_SPEC = defineSummarySpec({
   },
   fields: {
     dims: ["city", "proto", "oip"],
-    all_fields: INSIGHTS_RESIDUAL_FIELDS,
+    all_fields: SUMMARY_ALL_FIELDS,
     all_fields_ip: IP_SKETCH_FIELDS,
   },
   wholeBelowBytes: 256 * 1024,
 });
 
-/** Narrower summary projection for /insights baseline (omits window-only oip and IP sketch columns). */
+/** Narrower summary projection for /insights baseline (omits window-only oip and ip_win counters). */
 export const INSIGHTS_BASELINE_SUMMARY_SPEC = defineSummarySpec({
   groups: [
     "dims", "all_fields", "all_fields_ip", "field_totals", "field_ip_totals",
@@ -295,8 +340,8 @@ export const INSIGHTS_BASELINE_SUMMARY_SPEC = defineSummarySpec({
     "count", "requests", "errors",
     "status_5xx", "hit_requests", "miss_requests", "pass_requests",
     "ost_5xx_count", "ost_total_count",
-    "elapsed_count", "elapsed_hist", "overhead_hist",
-    "ip_sketch",
+    "elapsed_sum", "elapsed_count", "elapsed_hist", "overhead_hist",
+    "ip_sketch", "auth_path_sketch", "not_found_path_sketch",
   ],
   only: {
     count: ["all_fields", "ins_ip", "ins_asn"],
@@ -308,14 +353,17 @@ export const INSIGHTS_BASELINE_SUMMARY_SPEC = defineSummarySpec({
     pass_requests: ["ins_url"],
     ost_5xx_count: ["dims"],
     ost_total_count: ["dims"],
+    elapsed_sum: ["ins_ip"],
     elapsed_count: ["urls", "ins_lat"],
-    elapsed_hist: ["urls", "ins_lat"],
+    elapsed_hist: ["urls", "ins_lat", "ins_ip"],
     overhead_hist: ["shield_routes"],
     ip_sketch: ["all_fields_ip"],
+    auth_path_sketch: ["ins_ip"],
+    not_found_path_sketch: ["ins_ip"],
   },
   fields: {
     dims: ["city", "proto"],
-    all_fields: INSIGHTS_RESIDUAL_FIELDS,
+    all_fields: SUMMARY_ALL_FIELDS,
     all_fields_ip: IP_SKETCH_FIELDS,
   },
   wholeBelowBytes: 256 * 1024,
@@ -576,7 +624,7 @@ export async function insightsBaselineFromRollup(
     toMs: windowStart,
     signal,
     spec: spec ?? undefined,
-    residual: INSIGHTS_RESIDUAL,
+    residual: INSIGHTS_ROLLUP_RESIDUAL,
     manifest,
   });
   await writeDerivedBaselineRollup(source, start, windowStart, spec, manifest, result);
@@ -652,25 +700,66 @@ export function insightsBaselineRollup(result: RollupResult): RollupResult {
   if (urls) {
     groups.set("urls", new Map([["url", copyElapsed(urls)]]));
   }
+  const copySketch = (sk: Hll | Uint8Array | undefined): Uint8Array | undefined =>
+    sk instanceof Uint8Array ? sk.slice() : sk?.toBytes();
+  const copyInsIp = (values: Map<string, RollupAgg>, withElapsed = false) =>
+    new Map([...values].map(([k, a]) => {
+      const authBytes = copySketch(a.sketches.authPath ?? undefined);
+      const nfBytes = copySketch(a.sketches.notFoundPath ?? undefined);
+      const elapsedBytes = withElapsed ? (a.hists.elapsed?.toBytes() ?? a.elapsedHist ?? undefined) : undefined;
+      return [k, {
+        ...emptyAgg(),
+        requests: a.requests,
+        ...(withElapsed ? { elapsedSum: a.elapsedSum } : {}),
+        ...(elapsedBytes ? { elapsedHist: elapsedBytes } : {}),
+        ...(authBytes ? { sketches: { authPath: Hll.fromBytes(authBytes), notFoundPath: nfBytes ? Hll.fromBytes(nfBytes) : null } } : nfBytes ? { sketches: { authPath: null, notFoundPath: Hll.fromBytes(nfBytes) } } : {}),
+      }];
+    }));
+  const insIpFields = new Map<string, Map<string, RollupAgg>>();
   if (insIp) {
-    groups.set("ins_ip", new Map([["ip", new Map([...insIp].map(([k, a]) => [k, {
+    insIpFields.set("ip", new Map([...insIp].map(([k, a]) => [k, {
       ...emptyAgg(),
       errors: a.errors,
       count: a.count,
-    }]))]]));
+    }])));
   }
-  if (insLatCity || insLatPop) {
+  for (const f of ["stale_browser", "ip_odc", "ip_sh", "rfd_ja4", "rfd_ja3"] as const) {
+    const m = rollup.groups?.get("ins_ip")?.get(f);
+    if (m) insIpFields.set(f, copyInsIp(m));
+  }
+  for (const f of ["ip_ls", "ip_ca"] as const) {
+    const m = rollup.groups?.get("ins_ip")?.get(f);
+    if (m) insIpFields.set(f, copyInsIp(m, true));
+  }
+  if (insIpFields.size) groups.set("ins_ip", insIpFields);
+
+  const insLatMetroDr = rollup.groups?.get("ins_lat")?.get("metro_dr");
+  const insLatAsnMetro = rollup.groups?.get("ins_lat")?.get("asn_metro");
+  if (insLatCity || insLatPop || insLatMetroDr || insLatAsnMetro) {
     const latFields = new Map<string, Map<string, RollupAgg>>();
     if (insLatCity) latFields.set("city", copyElapsed(insLatCity));
     if (insLatPop) latFields.set("pop", copyElapsed(insLatPop));
+    if (insLatMetroDr) latFields.set("metro_dr", copyElapsed(insLatMetroDr));
+    if (insLatAsnMetro) latFields.set("asn_metro", copyElapsed(insLatAsnMetro));
     groups.set("ins_lat", latFields);
   }
-  if (insAsn) {
-    groups.set("ins_asn", new Map([["asn", new Map([...insAsn].map(([k, a]) => [k, {
-      ...emptyAgg(),
-      requests: a.requests,
-      count: a.count,
-    }]))]]));
+  const insAsnCTypeMix = rollup.groups?.get("ins_asn")?.get("c_type_mix");
+  if (insAsn || insAsnCTypeMix) {
+    const asnFields = new Map<string, Map<string, RollupAgg>>();
+    if (insAsn) {
+      asnFields.set("asn", new Map([...insAsn].map(([k, a]) => [k, {
+        ...emptyAgg(),
+        requests: a.requests,
+        count: a.count,
+      }])));
+    }
+    if (insAsnCTypeMix) {
+      asnFields.set("c_type_mix", new Map([...insAsnCTypeMix].map(([k, a]) => [k, {
+        ...emptyAgg(),
+        requests: a.requests,
+      }])));
+    }
+    groups.set("ins_asn", asnFields);
   }
   if (shieldRoutes) {
     groups.set("shield_routes", new Map([["route", new Map([...shieldRoutes].map(([k, a]) => {
@@ -690,8 +779,13 @@ export function insightsBaselineRollup(result: RollupResult): RollupResult {
   }
   const present = new Set(
     [
-      "ins_url/url", "urls/url", "ins_ip/ip", "ins_lat/city", "ins_lat/pop", "ins_asn/asn",
-      "shield_routes/route", "all_fields_ip/tls_ciphers_sha", "all_fields_ip/ja4", "all_fields_ip/ja3",
+      "ins_url/url", "urls/url", "ins_ip/ip",
+      "ins_ip/stale_browser", "ins_ip/ip_ls", "ins_ip/ip_odc", "ins_ip/ip_ca", "ins_ip/ip_sh",
+      "ins_ip/rfd_ja4", "ins_ip/rfd_ja3",
+      "ins_lat/city", "ins_lat/pop", "ins_lat/metro_dr", "ins_lat/asn_metro",
+      "ins_asn/asn", "ins_asn/c_type_mix",
+      "shield_routes/route",
+      "all_fields_ip/tls_ciphers_sha", `all_fields_ip/${REF_STEM}`, "all_fields_ip/ja4", "all_fields_ip/ja3",
     ].filter((key) => rollup.present?.has(key)),
   );
   const dims = new Map<string, Map<string, RollupAgg>>();
@@ -705,7 +799,7 @@ export function insightsBaselineRollup(result: RollupResult): RollupResult {
       seriesStepMs: rollup.seriesStepMs,
       fields: new Map(
         [...rollup.fields].filter(([k]) =>
-          (INSIGHTS_RESIDUAL_FIELDS as readonly string[]).includes(k),
+          (SUMMARY_ALL_FIELDS as readonly string[]).includes(k),
         ),
       ),
       ...(fieldIpSketchBytes.size ? { fieldIpSketchBytes } : {}),
@@ -775,6 +869,25 @@ export function rollupInsightsBaseline(result: RollupResult, rows: InsightScanRo
     dimension.push({ ...(unnamed ?? { dimension: key, [key]: null, w_cnt: 0 }), b_cnt: Math.max(0, baselineRequests - named) });
   }
 
+  const insAsnCTypeMix = rollupGroup(rollup, "ins_asn", "c_type_mix");
+  if (insAsnCTypeMix) {
+    const seenCT = new Set<string>();
+    const ownCT = rows.dimension.filter((r) => r.dimension === "connection_type");
+    for (const row of ownCT) {
+      if (row.c_type == null || String(row.c_type) === "") continue;
+      const key = JSON.stringify([String(row.c_type), row.c_speed == null || row.c_speed === "" ? null : String(row.c_speed)]);
+      seenCT.add(key);
+      dimension.push({ ...row, b_cnt: insAsnCTypeMix.get(key)?.requests ?? 0 });
+    }
+    for (const [key, agg] of insAsnCTypeMix) {
+      if (seenCT.has(key)) continue;
+      try {
+        const [c_type, c_speed] = JSON.parse(key) as [string, string | null];
+        dimension.push({ dimension: "connection_type", c_type, c_speed, w_cnt: 0, b_cnt: agg.requests });
+      } catch { /* ignore malformed key */ }
+    }
+  }
+
   const asnCounts = fields("asn");
   const insAsn = rollupGroup(rollup, "ins_asn", "asn");
   const asn = rows.asn.map((row) => {
@@ -788,10 +901,24 @@ export function rollupInsightsBaseline(result: RollupResult, rows: InsightScanRo
   });
 
   const insLatPop = rollupGroup(rollup, "ins_lat", "pop");
+  const insLatMetroDr = rollupGroup(rollup, "ins_lat", "metro_dr");
   const geo = rows.geo?.map((row) => {
-    if (!insLatPop || !row.pop) return row;
-    const agg = insLatPop.get(String(row.pop));
-    return { ...row, b_lat_total: agg?.elapsedCount ?? 0, b_p95: p95Ms(agg) };
+    if (insLatPop && row.pop) {
+      const agg = insLatPop.get(String(row.pop));
+      return { ...row, b_lat_total: agg?.elapsedCount ?? 0, b_p95: p95Ms(agg) };
+    }
+    if (insLatMetroDr && row.metro != null && row.pop == null && row.server_region == null) {
+      const agg = insLatMetroDr.get(String(row.metro));
+      const hist = agg && agg.elapsedCount > 0
+        ? (agg.hists.elapsed ?? (agg.elapsedHist ? Histogram.fromBytes(agg.elapsedHist) : null))
+        : null;
+      return {
+        ...row,
+        b_dr_total: agg?.elapsedCount ?? 0,
+        b_med_dr: hist?.quantile(0.5) ?? 0,
+      };
+    }
+    return row;
   });
 
   const sum = (counts: Map<string, number>, pred: (value: string) => boolean) =>
@@ -828,11 +955,26 @@ export function rollupInsightsBaseline(result: RollupResult, rows: InsightScanRo
   });
 
   const insIp = rollupGroup(rollup, "ins_ip", "ip");
+  const insIpLs = rollupGroup(rollup, "ins_ip", "ip_ls");
+  const insIpOdc = rollupGroup(rollup, "ins_ip", "ip_odc");
+  const insIpCa = rollupGroup(rollup, "ins_ip", "ip_ca");
+  const insIpSh = rollupGroup(rollup, "ins_ip", "ip_sh");
   const ip = (rows.ip ?? []).map((row) => {
-    if (!insIp) return row;
     const key = row.ip == null ? null : String(row.ip);
-    const agg = key == null ? undefined : insIp.get(key);
-    return { ...row, ce_b_denied: agg?.errors ?? 0, cd_b_404: agg?.count ?? 0 };
+    const agg = key == null ? undefined : insIp?.get(key);
+    const caAgg = key == null ? undefined : insIpCa?.get(key);
+    const caHist = caAgg ? (caAgg.hists.elapsed ?? (caAgg.elapsedHist ? Histogram.fromBytes(caAgg.elapsedHist) : null)) : null;
+    const shAgg = key == null ? undefined : insIpSh?.get(key);
+    return {
+      ...row,
+      ...(insIp ? { ce_b_denied: agg?.errors ?? 0, cd_b_404: agg?.count ?? 0 } : {}),
+      ...(insIpOdc && key != null ? { odc_b_reqs: insIpOdc.get(key)?.requests ?? 0 } : {}),
+      ...(insIpCa && key != null ? { ca_b_p95: caHist && caHist.count() > 0 ? caHist.quantile(0.95) : null } : {}),
+      ...(insIpSh && !rollup.truncated.has("ins_ip/ip_sh") && key != null
+        ? { sh_b_sessions: hllCount(shAgg?.sketches.authPath ?? undefined) }
+        : {}),
+      ...(insIpLs && key != null ? { ls_b_present: true } : {}),
+    };
   });
 
   const fpSketchMap = (field: string): Map<string, Hll | Uint8Array> | undefined =>
@@ -841,12 +983,22 @@ export function rollupInsightsBaseline(result: RollupResult, rows: InsightScanRo
   const ja4Map = fpSketchMap("ja4");
   const ja3Map = fpSketchMap("ja3");
   const cipherMap = fpSketchMap("tls_ciphers_sha");
+  const rfdJa4 = rollupGroup(rollup, "ins_ip", "rfd_ja4");
+  const rfdJa3 = rollupGroup(rollup, "ins_ip", "rfd_ja3");
   const fp = (rows.fp ?? []).map((row) => {
     if (typeof row.fp === "string" && row.fp) {
       const bIps = ja4Map?.has(row.fp)
         ? hllCount(ja4Map.get(row.fp))
         : hllCount(ja3Map?.get(row.fp));
-      return { ...row, b_ips: bIps };
+      const rfdAgg = rfdJa4?.get(row.fp) ?? rfdJa3?.get(row.fp);
+      return {
+        ...row,
+        b_ips: bIps,
+        ...(rfdJa4 || rfdJa3 ? {
+          rfd_b_ips: hllCount(rfdAgg?.sketches.authPath ?? undefined),
+          rfd_b_asns: hllCount(rfdAgg?.sketches.notFoundPath ?? undefined),
+        } : {}),
+      };
     }
     if (typeof row.cipher === "string" && row.cipher) {
       return { ...row, b_ips: hllCount(cipherMap?.get(row.cipher)) };
@@ -885,11 +1037,22 @@ export function rollupInsightsBaseline(result: RollupResult, rows: InsightScanRo
     return { ...row, b_p50: shieldP50Ms(agg) };
   });
 
-  const deferred = insightsDeferredDetectors(rollup);
+  const deferred = new Set(insightsDeferredDetectors(rollup));
+  // Tier 2 (rollupInsightsBaseline) relies on window DuckDB scans that aren't passed for these three:
+  // keep them deferred unless raw window+baseline follow-up runs, while Tier 1 (insightsFromRollup) computes them directly.
+  if (deferred.has("crawler_disparity") === false) deferred.add("crawler_disparity");
+  if (deferred.has("asn_metro_performance") === false) deferred.add("asn_metro_performance");
+  if (deferred.has("stale_browser_version") === false) deferred.add("stale_browser_version");
+  if (deferred.has("low_and_slow") === false) deferred.add("low_and_slow");
   const notEvaluated = insightsSchemaUnevaluatedDetectors(rollup);
   const skipped = new Set([...deferred, ...notEvaluated]);
   const approximate = new Set(ALWAYS_APPROXIMATE);
-  for (const id of ["latency_regression", "city_latency_regressions", "pop_latency_regression", "cipher_spread", "botnet_grouping", "shield_path_degradation"]) {
+  for (const id of [
+    "latency_regression", "city_latency_regressions", "pop_latency_regression",
+    "cipher_spread", "botnet_grouping", "shield_path_degradation",
+    "metro_delivery_degradation", "orphaned_deep_crawl", "connection_abuse",
+    "session_harvesting", "residential_fingerprint_dispersion",
+  ]) {
     if (!skipped.has(id)) approximate.add(id);
   }
   const lowerBound = new Set<string>();
@@ -1241,7 +1404,7 @@ export async function insightsFromRollup(
         toMs: toEnd,
         signal,
         spec: spec ?? undefined,
-        residual: INSIGHTS_RESIDUAL,
+        residual: INSIGHTS_ROLLUP_RESIDUAL,
         manifest: windowManifest,
       }),
       persistedBaseline
@@ -1251,7 +1414,7 @@ export async function insightsFromRollup(
             toMs: fromWindow,
             signal,
             spec: baselineSpec ?? undefined,
-            residual: INSIGHTS_RESIDUAL,
+            residual: INSIGHTS_ROLLUP_RESIDUAL,
             manifest: baselineManifest,
           }),
     ]);
@@ -1367,6 +1530,23 @@ export async function insightsFromRollup(
     });
   }
 
+  const wInsAsnCTypeMix = rollupGroup(wRollup, "ins_asn", "c_type_mix");
+  const bInsAsnCTypeMix = rollupGroup(bRollup, "ins_asn", "c_type_mix");
+  if (wInsAsnCTypeMix && bInsAsnCTypeMix) {
+    for (const key of new Set([...wInsAsnCTypeMix.keys(), ...bInsAsnCTypeMix.keys()])) {
+      try {
+        const [c_type, c_speed] = JSON.parse(key) as [string, string | null];
+        dimension.push({
+          dimension: "connection_type",
+          c_type,
+          c_speed,
+          w_cnt: wInsAsnCTypeMix.get(key)?.requests ?? 0,
+          b_cnt: bInsAsnCTypeMix.get(key)?.requests ?? 0,
+        });
+      } catch { /* ignore malformed key */ }
+    }
+  }
+
   const wAsn = wRollup.fields.get("asn") ?? new Map<string, number>();
   const bAsn = bRollup.fields.get("asn") ?? new Map<string, number>();
   const wInsAsn = rollupGroup(wRollup, "ins_asn", "asn");
@@ -1390,6 +1570,8 @@ export async function insightsFromRollup(
 
   const wInsLatPop = rollupGroup(wRollup, "ins_lat", "pop");
   const bInsLatPop = rollupGroup(bRollup, "ins_lat", "pop");
+  const wInsLatMetroDr = rollupGroup(wRollup, "ins_lat", "metro_dr");
+  const bInsLatMetroDr = rollupGroup(bRollup, "ins_lat", "metro_dr");
   const geo: Row[] = [];
   if (wInsLatPop && bInsLatPop) {
     for (const [pop, wAgg] of wInsLatPop) {
@@ -1401,6 +1583,55 @@ export async function insightsFromRollup(
         w_p95: p95Ms(wAgg),
         b_p95: p95Ms(bAgg),
       });
+    }
+  }
+  if (wInsLatMetroDr && bInsLatMetroDr) {
+    const medDr = (agg: RollupAgg | undefined) => {
+      const hist = agg && agg.elapsedCount > 0
+        ? (agg.hists.elapsed ?? (agg.elapsedHist ? Histogram.fromBytes(agg.elapsedHist) : null))
+        : null;
+      return hist?.quantile(0.5) ?? 0;
+    };
+    for (const [metroStr, wAgg] of wInsLatMetroDr) {
+      const bAgg = bInsLatMetroDr.get(metroStr);
+      const metro = Number(metroStr);
+      if (!Number.isFinite(metro)) continue;
+      geo.push({
+        pop: null,
+        server_region: null,
+        metro,
+        w_dr_total: wAgg.elapsedCount,
+        b_dr_total: bAgg?.elapsedCount ?? 0,
+        w_med_dr: medDr(wAgg),
+        b_med_dr: medDr(bAgg),
+      });
+    }
+  }
+
+  const wInsLatAsnMetro = rollupGroup(wRollup, "ins_lat", "asn_metro");
+  const bInsLatAsnMetro = rollupGroup(bRollup, "ins_lat", "asn_metro");
+  const asnMetroRows: Row[] = [];
+  if (wInsLatAsnMetro && bInsLatAsnMetro) {
+    const medMs = (agg: RollupAgg | undefined) => {
+      const hist = agg && agg.elapsedCount > 0
+        ? (agg.hists.elapsed ?? (agg.elapsedHist ? Histogram.fromBytes(agg.elapsedHist) : null))
+        : null;
+      const q = hist?.quantile(0.5) ?? null;
+      return q == null ? 0 : q / 1000;
+    };
+    for (const [key, wAgg] of wInsLatAsnMetro) {
+      try {
+        const [asnVal, metro] = JSON.parse(key) as [number, number];
+        const bAgg = bInsLatAsnMetro.get(key);
+        asnMetroRows.push({
+          asn: asnVal,
+          metro,
+          w_total: wAgg.elapsedCount,
+          b_total: bAgg?.elapsedCount ?? 0,
+          w_med: medMs(wAgg),
+          b_med: medMs(bAgg),
+        });
+      } catch { /* ignore malformed key */ }
     }
   }
 
@@ -1426,6 +1657,9 @@ export async function insightsFromRollup(
   const wUrls = rollupGroup(wRollup, "urls", "url");
   const bUrls = rollupGroup(bRollup, "urls", "url");
   const insUrlTruncated = bRollup.truncated.has("ins_url/url");
+  const canNewProbeUrls = Boolean(
+    wInsUrl && bInsUrl && !wRollup.truncated.has("ins_url/url") && !bRollup.truncated.has("ins_url/url"),
+  );
   const url: Row[] = [];
   if (wInsUrl && bInsUrl && wUrls && bUrls) {
     for (const key of new Set([...wInsUrl.keys(), ...wUrls.keys()])) {
@@ -1433,16 +1667,23 @@ export async function insightsFromRollup(
       const bIns = bInsUrl.get(key);
       const wU = wUrls.get(key);
       const bU = bUrls.get(key);
-      if ((wIns?.requests ?? 0) < 3 && (wU?.elapsedCount ?? 0) < 5) continue;
+      const isProbe = NEW_PROBE_RE.test(key);
+      const wTotal = wIns?.requests ?? 0;
+      const bTotal = bIns?.requests ?? 0;
+      if (wTotal < 3 && (wU?.elapsedCount ?? 0) < 5 && !(canNewProbeUrls && isProbe && wTotal > 0 && bTotal === 0)) {
+        continue;
+      }
       const wHist = histOf(wU);
       const wQ99 = wHist && wU && wU.elapsedCount > 0 ? wHist.quantile(0.99) : null;
       const wQ50 = wHist && wU && wU.elapsedCount > 0 ? wHist.quantile(0.5) : null;
       url.push({
         url: key,
-        w_total: wIns?.requests ?? 0,
-        b_total: bIns?.requests ?? 0,
+        w_total: wTotal,
+        b_total: bTotal,
         w_5xx: wIns?.status5xx ?? 0,
         b_5xx: bIns?.status5xx ?? 0,
+        w_4xx: wIns?.errors || wIns?.status5xx || 0,
+        is_probe: isProbe,
         w_hits: wIns?.hitRequests ?? 0,
         b_hits: bIns?.hitRequests ?? 0,
         w_miss: wIns?.missRequests ?? 0,
@@ -1463,23 +1704,81 @@ export async function insightsFromRollup(
 
   const wInsIpWin = rollupGroup(wRollup, "ins_ip", "ip_win");
   const bInsIp = rollupGroup(bRollup, "ins_ip", "ip");
-  const ipSecurityRows: Row[] = [];
+  const wIpLs = rollupGroup(wRollup, "ins_ip", "ip_ls");
+  const bIpLs = rollupGroup(bRollup, "ins_ip", "ip_ls");
+  const wIpOdc = rollupGroup(wRollup, "ins_ip", "ip_odc");
+  const bIpOdc = rollupGroup(bRollup, "ins_ip", "ip_odc");
+  const wIpCa = rollupGroup(wRollup, "ins_ip", "ip_ca");
+  const bIpCa = rollupGroup(bRollup, "ins_ip", "ip_ca");
+  const wIpSh = rollupGroup(wRollup, "ins_ip", "ip_sh");
+  const bIpSh = rollupGroup(bRollup, "ins_ip", "ip_sh");
   const hasTier1IpWin = wInsIpWin !== null && bInsIp !== null;
-  if (hasTier1IpWin) {
-    for (const [ipAddr, wAgg] of wInsIpWin) {
-      const bAgg = bInsIp.get(ipAddr);
-      ipSecurityRows.push({
-        ip: ipAddr,
-        ce_w_denied: wAgg.errors,
+  const hasLs = Boolean(wIpLs && bIpLs);
+  const hasOdc = Boolean(wIpOdc && bIpOdc);
+  const hasCa = Boolean(wIpCa && bIpCa);
+  const hasSh = Boolean(wIpSh && bIpSh && !bRollup.truncated.has("ins_ip/ip_sh"));
+  const ipKeys = new Set<string>([
+    ...(hasTier1IpWin ? wInsIpWin.keys() : []),
+    ...(hasLs ? [...wIpLs!.keys(), ...bIpLs!.keys()] : []),
+    ...(hasOdc ? wIpOdc!.keys() : []),
+    ...(hasCa ? wIpCa!.keys() : []),
+    ...(hasSh ? wIpSh!.keys() : []),
+  ]);
+  const ipSecurityRows: Row[] = [];
+  for (const ipAddr of ipKeys) {
+    const wAgg = hasTier1IpWin ? wInsIpWin.get(ipAddr) : undefined;
+    const bAgg = hasTier1IpWin ? bInsIp.get(ipAddr) : undefined;
+    const wLs = hasLs ? wIpLs!.get(ipAddr) : undefined;
+    const bLs = hasLs ? bIpLs!.get(ipAddr) : undefined;
+    const lsHll = wLs?.sketches.authPath?.clone() ?? bLs?.sketches.authPath?.clone() ?? null;
+    if (lsHll && wLs?.sketches.authPath && bLs?.sketches.authPath) lsHll.merge(bLs.sketches.authPath);
+    const wLsHist = wLs?.hists.elapsed ?? (wLs?.elapsedHist ? Histogram.fromBytes(wLs.elapsedHist) : null);
+    const bLsHist = bLs?.hists.elapsed ?? (bLs?.elapsedHist ? Histogram.fromBytes(bLs.elapsedHist) : null);
+    const lsMinSec = Math.min(wLsHist?.min ?? Infinity, bLsHist?.min ?? Infinity);
+    const lsMaxSec = Math.max(wLsHist?.max ?? -Infinity, bLsHist?.max ?? -Infinity);
+    const wOdc = hasOdc ? wIpOdc!.get(ipAddr) : undefined;
+    const bOdc = hasOdc ? bIpOdc!.get(ipAddr) : undefined;
+    const wCa = hasCa ? wIpCa!.get(ipAddr) : undefined;
+    const bCa = hasCa ? bIpCa!.get(ipAddr) : undefined;
+    const wCaHist = wCa?.hists.elapsed ?? (wCa?.elapsedHist ? Histogram.fromBytes(wCa.elapsedHist) : null);
+    const bCaHist = bCa?.hists.elapsed ?? (bCa?.elapsedHist ? Histogram.fromBytes(bCa.elapsedHist) : null);
+    const wSh = hasSh ? wIpSh!.get(ipAddr) : undefined;
+    const bSh = hasSh ? bIpSh!.get(ipAddr) : undefined;
+    ipSecurityRows.push({
+      ip: ipAddr,
+      ...(hasTier1IpWin ? {
+        ce_w_denied: wAgg?.errors ?? 0,
         ce_b_denied: bAgg?.errors ?? 0,
-        ce_w_attempts: wAgg.authAttempts,
-        ce_w_paths: wAgg.sketches.authPath?.count() ?? 0,
-        w_total: wAgg.ipTotalReqs,
-        cd_w_404: wAgg.count,
+        ce_w_attempts: wAgg?.authAttempts ?? 0,
+        ce_w_paths: wAgg?.sketches.authPath?.count() ?? 0,
+        w_total: wAgg?.ipTotalReqs ?? 0,
+        cd_w_404: wAgg?.count ?? 0,
         cd_b_404: bAgg?.count ?? 0,
-        cd_distinct_404: wAgg.sketches.notFoundPath?.count() ?? 0,
-      });
-    }
+        cd_distinct_404: wAgg?.sketches.notFoundPath?.count() ?? 0,
+      } : {}),
+      ...(hasLs ? {
+        ls_hits: (wLs?.requests ?? 0) + (bLs?.requests ?? 0),
+        ls_distinct: lsHll?.count() ?? 0,
+        ls_min_sec: Number.isFinite(lsMinSec) ? lsMinSec : 0,
+        ls_max_sec: Number.isFinite(lsMaxSec) ? lsMaxSec : 0,
+      } : {}),
+      ...(hasOdc ? {
+        odc_w_reqs: wOdc?.requests ?? 0,
+        odc_w_urls: wOdc?.sketches.authPath?.count() ?? 0,
+        odc_b_reqs: bOdc?.requests ?? 0,
+      } : {}),
+      ...(hasCa ? {
+        ca_w_cnt: wCa?.requests ?? 0,
+        ca_w_max: wCaHist?.max ?? 0,
+        ca_w_avg: wCa && wCa.requests > 0 ? wCa.elapsedSum / wCa.requests : 0,
+        ca_b_p95: bCaHist && bCaHist.count() > 0 ? bCaHist.quantile(0.95) : null,
+      } : {}),
+      ...(hasSh ? {
+        sh_w_sessions: wSh?.sketches.authPath?.count() ?? 0,
+        sh_w_reqs: wSh?.requests ?? 0,
+        sh_b_sessions: bSh?.sketches.authPath?.count() ?? 0,
+      } : {}),
+    });
   }
 
   const enabled = new Set(body.enabled_log_fields ?? []);
@@ -1487,21 +1786,39 @@ export async function insightsFromRollup(
   const canBotnet = (
     Boolean(wRollup.present?.has(`all_fields_ip/${fpCol}`) && bRollup.present?.has(`all_fields_ip/${fpCol}`))
   );
+  const rfdField = fpCol === "ja4" ? "rfd_ja4" : "rfd_ja3";
+  const wRfd = rollupGroup(wRollup, "ins_ip", rfdField);
+  const bRfd = rollupGroup(bRollup, "ins_ip", rfdField);
+  const canRfd = Boolean(wRfd && bRfd);
   const wFpSketches = wRollup.fieldIpSketches?.get(fpCol);
   const bFpSketches = bRollup.fieldIpSketches?.get(fpCol);
   const wFpCounts = wRollup.fields.get(fpCol) ?? new Map<string, number>();
   const fpAggregateRows: Row[] = [];
-  if (canBotnet && wFpSketches) {
-    for (const [fp, wHll] of wFpSketches) {
-      if (!fp) continue;
-      fpAggregateRows.push({
-        fp,
-        cipher: null,
+  const fpValues = new Set<string>([
+    ...(canBotnet && wFpSketches ? wFpSketches.keys() : []),
+    ...(canRfd ? wRfd!.keys() : []),
+  ]);
+  for (const fp of fpValues) {
+    if (!fp) continue;
+    const wHll = canBotnet ? wFpSketches?.get(fp) : undefined;
+    const rfdW = canRfd ? wRfd!.get(fp) : undefined;
+    const rfdB = canRfd ? bRfd!.get(fp) : undefined;
+    fpAggregateRows.push({
+      fp,
+      cipher: null,
+      ...(wHll ? {
         w_ips: wHll.count(),
         w_reqs: wFpCounts.get(fp) ?? 0,
         b_ips: bFpSketches?.get(fp)?.count() ?? 0,
-      });
-    }
+      } : {}),
+      ...(canRfd ? {
+        rfd_w_ips: rfdW?.sketches.authPath?.count() ?? 0,
+        rfd_w_asns: rfdW?.sketches.notFoundPath?.count() ?? 0,
+        rfd_w_reqs: rfdW?.requests ?? 0,
+        rfd_b_ips: rfdB?.sketches.authPath?.count() ?? 0,
+        rfd_b_asns: rfdB?.sketches.notFoundPath?.count() ?? 0,
+      } : {}),
+    });
   }
   const wCipherSketches = wRollup.fieldIpSketches?.get("tls_ciphers_sha");
   const bCipherSketches = bRollup.fieldIpSketches?.get("tls_ciphers_sha");
@@ -1517,6 +1834,104 @@ export async function insightsFromRollup(
         b_ips: bCipherSketches?.get(cipher)?.count() ?? 0,
       });
     }
+  }
+
+  const wStaleBrowser = rollupGroup(wRollup, "ins_ip", "stale_browser");
+  const bStaleBrowser = rollupGroup(bRollup, "ins_ip", "stale_browser");
+  const staleBrowserRows: Row[] = [];
+  if (wStaleBrowser && bStaleBrowser) {
+    for (const [label, wAgg] of wStaleBrowser) {
+      staleBrowserRows.push({
+        label,
+        w_reqs: wAgg.requests,
+        w_ips: wAgg.sketches.authPath?.count() ?? 0,
+        b_reqs: bStaleBrowser.get(label)?.requests ?? 0,
+      });
+    }
+  }
+
+  const canCrawler = Boolean(
+    wRollup.present?.has(`all_fields_ip/${REF_STEM}`) && bRollup.present?.has(`all_fields_ip/${REF_STEM}`),
+  );
+  const crawlerDisparityRows: Row[] = [];
+  if (canCrawler) {
+    const BOT_STEM_STRIP_RE = /(-searchbot|-assistbot|-externalagent|-extended|-user|searchbot|assistbot|externalagent|extended|crawler|spider|slurp|archiver|scraper|preview|other|bot).*$/;
+    const UA_DOM_RE = /http[s]*:\/\/(?:www\.)*([^/.:;\s)]+)/;
+    const wUa = wRollup.fields.get("ua") ?? new Map<string, number>();
+    const bUa = bRollup.fields.get("ua") ?? new Map<string, number>();
+    const wRefSketches = wRollup.fieldIpSketches?.get(REF_STEM) ?? new Map<string, Hll>();
+    const bRefSketches = bRollup.fieldIpSketches?.get(REF_STEM) ?? new Map<string, Hll>();
+    const crawlers = new Map<string, { rawTok: string; sampleUa: string; uaDom: string; wCrawls: number; bCrawls: number }>();
+    for (const uaStr of new Set([...wUa.keys(), ...bUa.keys()])) {
+      if (!uaStr) continue;
+      const low = uaStr.toLowerCase();
+      const m = CRAWLER_UA_RE.exec(low);
+      if (!m) continue;
+      const rawTok = m[1];
+      const botStem = rawTok.replace(BOT_STEM_STRIP_RE, "") || rawTok;
+      const uaDom = UA_DOM_RE.exec(low)?.[1] ?? "";
+      const wCnt = wUa.get(uaStr) ?? 0;
+      const bCnt = bUa.get(uaStr) ?? 0;
+      const prev = crawlers.get(botStem);
+      if (!prev) {
+        crawlers.set(botStem, {
+          rawTok: wCnt > 0 ? rawTok : "",
+          sampleUa: wCnt > 0 ? uaStr : "",
+          uaDom: wCnt > 0 ? uaDom : "",
+          wCrawls: wCnt,
+          bCrawls: bCnt,
+        });
+      } else {
+        prev.wCrawls += wCnt;
+        prev.bCrawls += bCnt;
+        if (wCnt > 0) {
+          if (!prev.rawTok || rawTok < prev.rawTok) prev.rawTok = rawTok;
+          if (!prev.sampleUa) prev.sampleUa = uaStr;
+          if (uaDom > prev.uaDom) prev.uaDom = uaDom;
+        }
+      }
+    }
+    const refStems = new Set([...wRefSketches.keys(), ...bRefSketches.keys()]);
+    for (const [botStem, c] of crawlers) {
+      if (c.wCrawls < 50) continue;
+      let wRefUnion: Hll | null = null;
+      let bRefUnion: Hll | null = null;
+      for (const rs of refStems) {
+        if (!rs) continue;
+        if (stemsMatch(botStem, rs) || (c.uaDom && c.uaDom === rs)) {
+          const wSk = wRefSketches.get(rs);
+          if (wSk) {
+            if (!wRefUnion) wRefUnion = wSk.clone();
+            else wRefUnion.merge(wSk);
+          }
+          const bSk = bRefSketches.get(rs);
+          if (bSk) {
+            if (!bRefUnion) bRefUnion = bSk.clone();
+            else bRefUnion.merge(bSk);
+          }
+        }
+      }
+      const wRefs = wRefUnion?.count() ?? 0;
+      const bRefs = bRefUnion?.count() ?? 0;
+      const cPerR = c.wCrawls / Math.max(wRefs, 1);
+      const bCPerR = c.bCrawls / Math.max(bRefs, 1);
+      if (wRefs === 0 || cPerR >= 100) {
+        crawlerDisparityRows.push({
+          label: c.rawTok,
+          sample_ua: c.sampleUa,
+          w_crawls: c.wCrawls,
+          w_referrals: wRefs,
+          w_bytes: 0,
+          crawls_per_referral: cPerR,
+          baseline_crawls_per_referral: bCPerR,
+          bytes_per_referral: 0,
+          baseline_bytes_per_referral: 0,
+          bandwidth_share_pct: 0,
+        });
+      }
+    }
+    crawlerDisparityRows.sort((a, b) => Number(b.crawls_per_referral) - Number(a.crawls_per_referral));
+    crawlerDisparityRows.splice(10);
   }
 
   const wWaf = wRollup.fields.get("waf_sig_ind") ?? new Map<string, number>();
@@ -1587,6 +2002,8 @@ export async function insightsFromRollup(
   const approximate = new Set(ALWAYS_APPROXIMATE);
   for (const id of [
     "latency_regression", "tail_latency", "city_latency_regressions", "pop_latency_regression", "cipher_spread",
+    "crawler_disparity", "metro_delivery_degradation", "asn_metro_performance", "stale_browser_version",
+    "low_and_slow", "orphaned_deep_crawl", "connection_abuse", "session_harvesting", "residential_fingerprint_dispersion",
   ]) {
     if (!deferred.has(id) && !notEvaluated.has(id)) approximate.add(id);
   }
@@ -1623,9 +2040,9 @@ export async function insightsFromRollup(
     asnAggregateRows: asn,
     geoLatencyRows: geo,
     scalarAggregateRows: scalar,
-    asnMetroRows: [],
-    staleBrowserRows: [],
-    crawlerDisparityRows: [],
+    asnMetroRows,
+    staleBrowserRows,
+    crawlerDisparityRows,
     impossibleDistanceRows: [],
     repeatedPatternsRows: [],
     repeatedPatternsFpRows: [],
