@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import itertools
-import json
 import logging
 import os
 import sys
@@ -20,11 +19,10 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import Response
 
-from backend.utils.bounded_cache import _MISSING
 from backend.utils.date_utils import iso_z
 from backend.utils.module_shim import install_shim_module
 from backend.utils.telemetry import log_flusher as _log_flusher
-from backend.utils.telemetry import proxy_server as _proxy_server
+from backend.utils.telemetry.fos_metering import _BOTO3_CALLER_HINT as _BOTO3_CALLER_HINT
 from backend.utils.telemetry.log_flusher import (
     _IN_FLIGHT_LOCK as _IN_FLIGHT_LOCK,
 )
@@ -73,6 +71,7 @@ from backend.utils.telemetry.log_flusher import (
 from backend.utils.telemetry.log_flusher import (
     _log_flusher_loop as _log_flusher_loop,
 )
+from backend.utils.telemetry.log_flusher import _reset_for_tests as _reset_for_tests
 from backend.utils.telemetry.log_flusher import (
     _submit_log_write as _submit_log_write,
 )
@@ -83,114 +82,6 @@ from backend.utils.telemetry.log_flusher import (
     _sync_redis_lock as _sync_redis_lock,
 )
 from backend.utils.telemetry.logging_config import _log_rate_limited as _log_rate_limited
-from backend.utils.telemetry.proxy_server import (
-    _BOTO3_CALLER_HINT as _BOTO3_CALLER_HINT,
-)
-from backend.utils.telemetry.proxy_server import (
-    _HOP_BY_HOP as _HOP_BY_HOP,
-)
-from backend.utils.telemetry.proxy_server import (
-    _LOOP as _LOOP,
-)
-from backend.utils.telemetry.proxy_server import (
-    _LOOPBACK_HOSTS as _LOOPBACK_HOSTS,
-)
-from backend.utils.telemetry.proxy_server import (
-    _POOL_PER_HOST as _POOL_PER_HOST,
-)
-from backend.utils.telemetry.proxy_server import (
-    _PORT as _PORT,
-)
-from backend.utils.telemetry.proxy_server import (
-    _READY as _READY,
-)
-from backend.utils.telemetry.proxy_server import (
-    _RETRYABLE_CONNECTION_ERRORS as _RETRYABLE_CONNECTION_ERRORS,
-)
-from backend.utils.telemetry.proxy_server import (
-    _RUNNER as _RUNNER,
-)
-from backend.utils.telemetry.proxy_server import (
-    _SERVER_THREAD as _SERVER_THREAD,
-)
-from backend.utils.telemetry.proxy_server import (
-    _SESSION as _SESSION,
-)
-from backend.utils.telemetry.proxy_server import (
-    _START_LOCK as _START_LOCK,
-)
-from backend.utils.telemetry.proxy_server import (
-    _TELEMETRY_HEADERS as _TELEMETRY_HEADERS,
-)
-from backend.utils.telemetry.proxy_server import (
-    _UPSTREAM_KEEPALIVE_S as _UPSTREAM_KEEPALIVE_S,
-)
-from backend.utils.telemetry.proxy_server import (
-    _UPSTREAM_TIMEOUT as _UPSTREAM_TIMEOUT,
-)
-from backend.utils.telemetry.proxy_server import (
-    _UPSTREAM_TIMEOUT_TOTAL_S as _UPSTREAM_TIMEOUT_TOTAL_S,
-)
-from backend.utils.telemetry.proxy_server import (
-    _build_details as _build_details,
-)
-from backend.utils.telemetry.proxy_server import (
-    _build_upstream_headers as _build_upstream_headers,
-)
-from backend.utils.telemetry.proxy_server import (
-    _bust_config_cache as _bust_config_cache,
-)
-from backend.utils.telemetry.proxy_server import (
-    _cdn_host_for as _cdn_host_for,
-)
-from backend.utils.telemetry.proxy_server import (
-    _create_session as _create_session,
-)
-from backend.utils.telemetry.proxy_server import (
-    _handle_request_inner as _handle_request_inner,
-)
-from backend.utils.telemetry.proxy_server import (
-    _is_target_host_allowed as _is_target_host_allowed,
-)
-from backend.utils.telemetry.proxy_server import (
-    _load_config_cached as _load_config_cached,
-)
-from backend.utils.telemetry.proxy_server import (
-    _reset_for_tests as _reset_for_tests,
-)
-from backend.utils.telemetry.proxy_server import (
-    _run_server as _run_server,
-)
-from backend.utils.telemetry.proxy_server import (
-    _scheme_host as _scheme_host,
-)
-from backend.utils.telemetry.proxy_server import (
-    _service_for_target as _service_for_target,
-)
-from backend.utils.telemetry.proxy_server import (
-    _sign_request as _sign_request,
-)
-from backend.utils.telemetry.proxy_server import (
-    _strip_port_for_loopback_check as _strip_port_for_loopback_check,
-)
-from backend.utils.telemetry.proxy_server import (
-    handle_healthz as handle_healthz,
-)
-from backend.utils.telemetry.proxy_server import (
-    handle_request as handle_request,
-)
-from backend.utils.telemetry.proxy_server import (
-    install_boto3_proxy_hook as install_boto3_proxy_hook,
-)
-from backend.utils.telemetry.proxy_server import (
-    proxy_endpoint as proxy_endpoint,
-)
-from backend.utils.telemetry.proxy_server import (
-    start_proxy_server as start_proxy_server,
-)
-from backend.utils.telemetry.proxy_server import (
-    stop_proxy_server as stop_proxy_server,
-)
 from backend.utils.telemetry.system_stats import (
     _reset_active_requests_for_tests as _reset_active_requests_for_tests,
 )
@@ -471,7 +362,7 @@ def record_call(
                 if not code:
                     break
                 fn = code.co_filename
-                if "telemetry.py" in fn or "/telemetry/" in fn or "contextlib.py" in fn or "duckdb.py" in fn:
+                if "telemetry.py" in fn or "/telemetry/" in fn or "contextlib.py" in fn:
                     frame = frame.f_back
                     continue
                 caller = code.co_name
@@ -506,33 +397,6 @@ def record_call(
     if bytes_count is not None:
         attrs["app.call.bytes"] = int(bytes_count)
     _add_span_event("external_call", attrs)
-
-
-class track_query:
-    def __init__(self, con, query: str, params: list, label: str = "query"):
-        self.con = con
-        self.query = query
-        self.params = params
-        self.label = label
-        self.t0 = 0.0
-
-    def __enter__(self):
-        self.t0 = time.time()
-        return self.con.execute(self.query, self.params)
-
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        elapsed = round((time.time() - self.t0) * 1000, 2)
-        sql_stripped = self.query.strip()
-        get_queries().append({"sql": sql_stripped, "time_ms": elapsed, "engine": "DuckDB"})
-        record_telemetry_query(engine="duckdb", sql=sql_stripped, duration_ms=elapsed)
-        _add_span_event(
-            "db.query",
-            {
-                "db.statement": sql_stripped[:4000],
-                "db.elapsed_ms": float(elapsed),
-                "db.label": self.label,
-            },
-        )
 
 
 def is_full_miss(x_cache: str | None) -> bool:
@@ -633,7 +497,7 @@ def flush_usage_log(service_id: str) -> None:
         source = _load_service_source(service_id)
         if not source:
             return
-        from backend.core.duckdb import log_usage_calls
+        from backend.core.fos_client import log_usage_calls
 
         log_usage_calls(source, calls, process_context=get_process_context())
     except Exception as e:
@@ -645,7 +509,7 @@ def run_usage_log_cleanup(service_id: str) -> None:
         source = _load_service_source(service_id)
         if not source:
             return
-        from backend.core.duckdb import purge_usage_log
+        from backend.core.fos_client import purge_usage_log
 
         purge_usage_log(source)
     except Exception as e:
@@ -754,16 +618,6 @@ get_recent_sqlite_queries = get_recent
 get_sqlite_stats = buffer_stats
 
 
-def get_page_telemetry(page_load_id: str | None = None) -> dict[str, Any]:
-    from backend import config as svcconfig
-    from backend.core.metadata import usage_log
-
-    sid = svcconfig.get_active_service_id()
-    if not sid or not page_load_id:
-        return {"queries": [], "sections": [], "calls": []}
-    return usage_log.get_page_telemetry(sid, page_load_id)
-
-
 if "pytest" not in sys.modules:
     logger.info("statement_profiler active — capturing up to %d recent statements", _BUFFER_CAP)
 
@@ -793,67 +647,9 @@ def _is_streaming_content_type(response: Response) -> bool:
 
 class TelemetryResponseBodyMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
-        response = await call_next(request)
-        try:
-            from backend.models.common import _DEBUG_ENVELOPE_KEYS, _debug_responses_enabled
-        except Exception:
-            return response
-        master_enabled = _debug_responses_enabled()
-        is_remote = getattr(request.state, "is_remote", False)
-        analyst_query_enabled = analyst_api_enabled = False
-        if is_remote and master_enabled:
-            from backend.utils.remote_access import analyst_debug_visibility
+        from backend.core.request_telemetry.middleware import _dispatch_telemetry_response
 
-            analyst_query_enabled, analyst_api_enabled = analyst_debug_visibility(request)
-        if _is_streaming_content_type(response) or not _is_json_response(response):
-            return response
-        opt_in = master_enabled and (
-            request.headers.get("x-debug-responses") == "1" or _os.getenv("DEBUG_RESPONSES_FORCE_INCLUDE") == "1"
-        )
-        if is_remote and opt_in and getattr(request.state, "_analyst_envelope_complete", False):
-            return response
-        try:
-            body = b"".join([chunk async for chunk in response.body_iterator])
-        except Exception as e:
-            logger.warning("[telemetry-middleware] failed to read response body: %s", e)
-            return response
-        if not body:
-            return _reconstruct(response, body)
-        try:
-            parsed: Any = json.loads(body)
-        except (ValueError, json.JSONDecodeError) as e:
-            logger.debug("[telemetry-middleware] body not JSON-parseable: %s", e)
-            return _reconstruct(response, body)
-        if not isinstance(parsed, dict):
-            return _reconstruct(response, body)
-        if not opt_in:
-            keys_to_strip = (*_DEBUG_ENVELOPE_KEYS, "_is_cached") if master_enabled else _DEBUG_ENVELOPE_KEYS
-            stripped = [parsed.pop(k, _MISSING) for k in keys_to_strip]
-            if all(v is _MISSING for v in stripped):
-                return _reconstruct(response, body)
-            try:
-                return _reconstruct(response, json.dumps(parsed, default=str).encode("utf-8"))
-            except Exception as e:
-                logger.warning("[telemetry-middleware] failed to strip telemetry: %s", e)
-                return _reconstruct(response, body)
-        if "_debug_queries" in parsed:
-            return _reconstruct(response, body)
-        try:
-            inject_queries = analyst_query_enabled if is_remote else True
-            inject_api_calls = analyst_api_enabled if is_remote else True
-            if inject_queries:
-                parsed["_debug_queries"] = get_queries()
-                pg_queries = list(get_sqlite_queries())
-                parsed["_debug_postgres"] = pg_queries
-                parsed["_debug_sqlite"] = pg_queries
-            if inject_api_calls:
-                parsed["_debug_calls"] = get_tracked_calls()
-            if not is_remote or inject_queries or inject_api_calls:
-                parsed.setdefault("_is_cached", False)
-            return _reconstruct(response, json.dumps(parsed, default=str).encode("utf-8"))
-        except Exception as e:
-            logger.warning("[telemetry-middleware] failed to inject telemetry: %s", e)
-            return _reconstruct(response, body)
+        return await _dispatch_telemetry_response(self, request, call_next)
 
 
 def _reconstruct(original: Response, body: bytes) -> Response:
@@ -872,32 +668,22 @@ def _reconstruct(original: Response, body: bytes) -> Response:
 
 install_shim_module(
     __name__,
-    (_proxy_server, _log_flusher),
+    (_log_flusher,),
     extra_module_names=("backend.utils.telemetry",),
     skip_attrs=(
         "logging_config",
         "metrics",
         "system_stats",
-        "proxy_server",
         "log_flusher",
         "_logging_config",
         "_metrics",
         "_system_stats",
-        "_proxy_server",
         "_log_flusher",
         "_self",
     ),
     delegated_attrs={
         "_sync_redis": _log_flusher,
         "_LOG_FLUSHER_THREAD": _log_flusher,
-        "_IN_FLIGHT_REQUESTS": _proxy_server,
-        "_PORT": _proxy_server,
-        "_SERVER_THREAD": _proxy_server,
-        "_RUNNER": _proxy_server,
-        "_LOOP": _proxy_server,
-        "_SESSION": _proxy_server,
-        "_UPSTREAM_TIMEOUT_TOTAL_S": _proxy_server,
-        "_UPSTREAM_TIMEOUT": _proxy_server,
-        "_UPSTREAM_KEEPALIVE_S": _proxy_server,
+        "_IN_FLIGHT_REQUESTS": _log_flusher,
     },
 )

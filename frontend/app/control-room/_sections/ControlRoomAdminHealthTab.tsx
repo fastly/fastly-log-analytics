@@ -5,7 +5,9 @@ import { ArrowRight } from 'lucide-react'
 import Link from 'next/link'
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
+import { CardHelpButton } from '@/components/ui/confirm-dialog'
 import { useServiceStore } from '@/stores/filterStore'
+import { IS_CLOUD_MODE } from '@/lib/cloud-engine/mode'
 import { buildServiceHref, CHART_COLORS } from '@/lib/utils'
 import {
   type MetricsData,
@@ -74,10 +76,15 @@ export function AdminHealthTab({
         dimmed={rtDown}
         prefix={
           <Card>
-            <CardHeader className="pb-0">
+            <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-0">
               <CardTitle className="text-xs font-medium tracking-wide text-muted-foreground uppercase">
                 RT Stream
               </CardTitle>
+              <CardHelpButton title="About RT Stream" ariaLabel="About RT Stream">
+                <p className="text-sm text-muted-foreground">
+                  Shows real-time SSE connection state to Fastly Real-Time Analytics (rt.fastly.com). Degraded means ticks are stalled or upstream RT API calls are failing.
+                </p>
+              </CardHelpButton>
             </CardHeader>
             <CardContent>
               <div className={`text-3xl font-bold tabular-nums ${!connected ? 'opacity-50' : ''}`}>
@@ -87,11 +94,16 @@ export function AdminHealthTab({
           </Card>
         }
         cards={[
-          { title: 'Active PoPs', rateFn: (d) => d.pop_count ?? 0 },
+          {
+            title: 'Active PoPs',
+            rateFn: (d) => d.pop_count ?? 0,
+            helpText: 'Count of Fastly Edge POPs currently reporting real-time telemetry ticks.',
+          },
           {
             title: 'Degraded PoPs',
             rateFn: (d) => d.degraded_pops?.length ?? 0,
             thresholds: { warn: 1, critical: 3, direction: 'above' },
+            helpText: 'Fastly Edge POPs exceeding elevated real-time error-rate thresholds.',
           },
         ]}
       />
@@ -218,7 +230,7 @@ export function AdminHealthTab({
         />
       </div>
       <div className="flex justify-end">
-        <Link href={buildServiceHref('/admin/trends', activeServiceId)} prefetch={false}>
+        <Link href={buildServiceHref(IS_CLOUD_MODE ? '/admin' : '/admin/trends', activeServiceId)} prefetch={false}>
           <Button variant="outline" size="sm">
             View admin dashboard
             <ArrowRight className="ml-1.5 h-3.5 w-3.5" />

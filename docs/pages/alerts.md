@@ -1,5 +1,7 @@
 # Alerts (`/alerts`)
 
+> **Edition Availability:** **High-Scale only.** `/alerts` is pruned from the Cloud Serverless static build (`frontend/static-export-policy.json`), omitted/redirected in Cloud navigation (`CLOUD_PRUNED_NAV_HREFS`), and reported as `capabilities.alerts: false` by Compute (`compute/cloud/src/shell.rs`). Alerts rely on PostgreSQL `alerts`, ClickHouse `request_facts`, and APScheduler `alerts_evaluation_*`.
+
 Admin page for threshold and anomaly alert rules over a service's request logs, with state tracking and Slack, PagerDuty and webhook notifications.
 
 Source: [`frontend/app/alerts/`](../../frontend/app/alerts/): `page.tsx` is a server wrapper (`force-dynamic`) that prefetches the alert list; `_sections/AlertsClient.tsx`, `AlertsList.tsx`, `CreateAlertForm.tsx`, `CreateAlertFormFields.tsx`, `AlertPreview.tsx`.
@@ -12,8 +14,8 @@ Admin only. `/api/alerts` is in the analyst blocklist (`_ANALYST_BLOCKED_PREFIXE
 
 - KPI cards: Total Rules, Alerting, Healthy (OK), Muted.
 - Configured Alerts card with a status filter (`all`, alerting, ok, muted), per-rule enable/mute toggle, Test, Edit and Delete actions, and an empty state. Header actions: Evaluate Rules, Refresh Now and Create Alert.
-- Rule editor: name, category (reliability, performance, traffic, caching), metric, scope (`all`, `edge`, `origin`), evaluation type (`absolute`, `relative_increase`, `relative_decrease`, `anomaly_zscore`), operator (`>`, `<`, `>=`, `<=`), threshold, window and comparison period (minutes), status codes for the specific-status metrics, z-score threshold and baseline days, and notification channels (Slack, PagerDuty, webhook). A live preview chart (`/api/alerts/preview`) helps tune the threshold.
-- Metrics: `requests`, `5xx`, `5xx_rate`, `4xx`, `4xx_rate`, `specific_status`, `specific_status_rate`, `p95_latency`, `hit_rate`, `bandwidth`, `ttfb`.
+- Rule editor: name, category (`reliability`, `performance`, `traffic`, `caching`), metric, scope (`all`, `edge`, `origin`), evaluation type (`absolute`, `relative_increase`, `relative_decrease`, `anomaly_zscore`, `slo_burn`), operator (`>`, `<`, `>=`, `<=`), threshold, window and comparison period (minutes), status codes for the specific-status metrics, z-score threshold and baseline days, SLO objective (`slo_objective`) and minimum request floor (`slo_min_requests`) for SLO Burn Rate Alerts, and notification channels (Slack, PagerDuty, webhook). A live preview chart (`/api/alerts/preview`) helps tune the threshold.
+- Metrics (UI selector): `requests`, `5xx`, `5xx_rate`, `4xx`, `4xx_rate`, `specific_status`, `specific_status_rate`, `p95_latency`, `hit_rate`, `bandwidth`, `ttfb`, `slo_burn` (backend schema in `alerts.py` also accepts `req_size`, `latency_p95`, and `throughput`).
 
 ## Backend
 
@@ -24,7 +26,7 @@ Routes in [`backend/routers/alerts.py`](../../backend/routers/alerts.py) (prefix
 - `POST /api/alerts/evaluate`: evaluate a service's enabled rules now. `POST /api/alerts/preview`: historical series for a candidate rule.
 - `POST /api/alerts/{alert_id}/test` and `POST /api/alerts/{service_id}/{alert_id}/test`: send (or dry-run) a test notification.
 
-`validate_webhook_url` applies on create and update for the webhook URL and every channel URL: only `http`/`https` with a hostname; loopback, link-local, private, multicast, reserved and unspecified IPs and metadata/internal hostnames (`.internal`, `.local`, ...) are rejected with `400 invalid_webhook_url`.
+`validate_webhook_url` (`backend/utils/webhook_url.py`) applies on create, update, and `_run_test_alert_webhook` test dispatches for the webhook URL and every channel URL: only `http`/`https` with a hostname; loopback, link-local, private, multicast, reserved and unspecified IPs and metadata/internal hostnames (`.internal`, `.local`, ...) are rejected with `400 invalid_webhook_url`.
 
 Alerts are stored in the PostgreSQL `alerts` table ([`backend/core/metadata/alerts_db.py`](../../backend/core/metadata/alerts_db.py)) and are per instance (not synced in `admin_state.json`). Continuous evaluation is the `alerts_evaluation_{service_id}` cron ([spec](../cron/jobs/alerts-evaluation.md)).
 

@@ -1,7 +1,7 @@
 import { cookies, headers } from 'next/headers'
 import { QueryClient, dehydrate } from '@tanstack/react-query'
 import type { DehydratedState, QueryKey } from '@tanstack/react-query'
-import { historyHoursFromExtents, pickInsightsDefault, quantizeAnchor } from "@/lib/utils";
+import { historyHoursFromExtents, pickInsightsDefault, quantizeAnchor, DEBUG_RESPONSES_COOKIE } from "@/lib/utils";
 import type { Schema } from '@/types/api'
 import type { components } from '@/types/api.generated'
 
@@ -56,7 +56,7 @@ export function resolveDefaultSsrRangeKey(
   return { rangeToken: '24h', anchor: quantizeAnchor(now.toISOString(), now) }
 }
 
-export async function fetchSsrRangePost(options: {
+async function fetchSsrRangePost(options: {
   serviceId: string | undefined
   path: string
   logPrefix: string
@@ -64,6 +64,7 @@ export async function fetchSsrRangePost(options: {
   timeoutMs?: number
   body?: Record<string, unknown>
 }): Promise<SsrRangeSeed | null> {
+  if (process.env.STATIC_EXPORT === '1') return null
   const { rangeToken, anchor } = resolveDefaultSsrRangeKey(options.now)
   if (!options.serviceId) return null
 
@@ -100,6 +101,7 @@ export async function fetchAssetsServerSide(
     path: '/api/assets/aggregates',
     logPrefix: 'ssr/assets',
     now,
+    timeoutMs: 280,
   })
 }
 
@@ -116,6 +118,7 @@ export async function fetchPerformanceServerSide(
     path: '/api/performance/aggregates',
     logPrefix: 'ssr/performance',
     now,
+    timeoutMs: 280,
     body: {
       sort_by: PERFORMANCE_SSR_DEFAULTS.sortBy,
       sections: undefined,
@@ -137,7 +140,7 @@ export async function fetchStreamingServerSide(
     path: '/api/cmcd/aggregates',
     logPrefix: 'ssr/streaming',
     now,
-    timeoutMs: 8000,
+    timeoutMs: 280,
     body: {
       bucket_seconds: STREAMING_SSR_DEFAULTS.bucketSeconds,
       top_n: STREAMING_SSR_DEFAULTS.topN,
@@ -164,6 +167,10 @@ export const SECURITY_SSR_DEFAULTS = {
   bucketSeconds: 3600,
 } as const
 
+export const SECURITY_SSR_TIMEOUT_MS = 280
+export const INSIGHTS_SSR_TIMEOUT_MS = 280
+export const ORIGIN_SSR_TIMEOUT_MS = 280
+
 export async function fetchSecurityServerSide(
   serviceId: string | undefined,
   now: Date = new Date(),
@@ -173,7 +180,7 @@ export async function fetchSecurityServerSide(
     path: '/api/security/aggregates',
     logPrefix: 'ssr/security',
     now,
-    timeoutMs: 8000,
+    timeoutMs: SECURITY_SSR_TIMEOUT_MS,
     body: {
       bucket_seconds: SECURITY_SSR_DEFAULTS.bucketSeconds,
       sections: SECURITY_SSR_SECTIONS,
@@ -192,7 +199,7 @@ export const ORIGIN_SSR_SECTIONS = [
 ] as const
 
 export const ORIGIN_SSR_DEFAULTS = {
-  bucketMinutes: 60,
+  bucketMinutes: 1,
   metric: 'ttfb' as const,
   percentile: 'p95' as const,
   slowUrlsLimit: 20,
@@ -210,6 +217,7 @@ export async function fetchOriginServerSide(
     path: '/api/origin/aggregates',
     logPrefix: 'ssr/origin',
     now,
+    timeoutMs: ORIGIN_SSR_TIMEOUT_MS,
     body: {
       bucket_minutes: ORIGIN_SSR_DEFAULTS.bucketMinutes,
       split_by_leg: false,
@@ -274,6 +282,7 @@ export async function fetchInsightsServerSide(
   initialWindow?: string | null,
   initialBaseline?: string | null,
 ): Promise<InsightsSsrSeed | null> {
+  if (process.env.STATIC_EXPORT === '1') return null
   const defaults = resolveInsightsDefault(
     earliestFromLogExtents(logExtents),
   )
@@ -289,6 +298,7 @@ export async function fetchInsightsServerSide(
       path: '/api/insights',
       logPrefix: 'ssr/insights',
       method: 'POST',
+      timeoutMs: INSIGHTS_SSR_TIMEOUT_MS,
       // Mirror InsightsBody's client request body EXACTLY (app/insights/page.tsx):
       // parseFloat(windowHours) / parseFloat(baselineHours), empty filters.
       body: {
@@ -311,40 +321,33 @@ export async function fetchInsightsServerSide(
 
 type BootstrapResponse = components['schemas']['BootstrapResponse']
 
-const _ADMIN_SSR_TTL_MS = 2000
+const _ADMIN_SSR_TTL_MS = 30_000
+const _ADMIN_SSR_STALE_TTL_MS = 600_000
 const _adminInflightMap = new Map<string, Promise<BootstrapResponse | null>>()
 const _adminCachedMap = new Map<string, { at: number; value: BootstrapResponse | null }>()
 
 function _fetchBootstrapUpstream(serviceId?: string | null): Promise<BootstrapResponse | null> {
   const path = serviceId ? `/api/bootstrap?service_id=${encodeURIComponent(serviceId)}` : '/api/bootstrap'
-  return ssrUpstreamGet({ path, logPrefix: 'ssr/bootstrap' }).then((resp) =>
+  return ssrUpstreamGet({ path, logPrefix: 'ssr/bootstrap', timeoutMs: 280 }).then((resp) =>
     parseSsrJson<BootstrapResponse>(resp, 'ssr/bootstrap'),
   )
 }
 
-export async function fetchBootstrapServerSide(): Promise<BootstrapResponse | null> {
-  const [hdrs, cookieJar] = await Promise.all([headers(), cookies()])
-  const { admin: isAdmin } = classifySsrRequest(hdrs)
-  const serviceId = hdrs.get('x-service-id')
-
-  if (!isAdmin || cookieJar.get('analyst_session_id')) {
-    return _fetchBootstrapUpstream(serviceId)
-  }
-
-  const cacheKey = serviceId || '__default__'
-  const now = Date.now()
-  const cached = _adminCachedMap.get(cacheKey)
-  if (cached && now - cached.at < _ADMIN_SSR_TTL_MS) {
-    return cached.value
-  }
-  const inflight = _adminInflightMap.get(cacheKey)
-  if (inflight) return inflight
+function _refreshAdminBootstrap(
+  cacheKey: string,
+  serviceId: string | null,
+  preserveNonNullOnFailure = false,
+): Promise<BootstrapResponse | null> {
+  const existing = _adminInflightMap.get(cacheKey)
+  if (existing) return existing
 
   const promise = (async () => {
     try {
       const value = await _fetchBootstrapUpstream(serviceId)
       if (!value?.settings?.is_remote_analyst) {
-        _adminCachedMap.set(cacheKey, { at: Date.now(), value })
+        if (value !== null || !preserveNonNullOnFailure || _adminCachedMap.get(cacheKey)?.value == null) {
+          _adminCachedMap.set(cacheKey, { at: Date.now(), value })
+        }
       }
       return value
     } finally {
@@ -353,6 +356,33 @@ export async function fetchBootstrapServerSide(): Promise<BootstrapResponse | nu
   })()
   _adminInflightMap.set(cacheKey, promise)
   return promise
+}
+
+export async function fetchBootstrapServerSide(): Promise<BootstrapResponse | null> {
+  if (process.env.STATIC_EXPORT === '1') return null
+  const [hdrs, cookieJar] = await Promise.all([headers(), cookies()])
+  const { admin: isAdmin } = classifySsrRequest(hdrs)
+  const serviceId = hdrs.get('x-service-id')
+
+  if (!isAdmin || cookieJar.get('analyst_session_id')) {
+    return _fetchBootstrapUpstream(serviceId)
+  }
+
+  const debugResponses = cookieJar.get(DEBUG_RESPONSES_COOKIE)?.value === '1'
+  const cacheKey = JSON.stringify([serviceId || null, debugResponses])
+  const cached = _adminCachedMap.get(cacheKey)
+  if (cached) {
+    const age = Date.now() - cached.at
+    if (age < _ADMIN_SSR_TTL_MS) {
+      return cached.value
+    }
+    if (age < _ADMIN_SSR_STALE_TTL_MS) {
+      void _refreshAdminBootstrap(cacheKey, serviceId, true).catch(() => {})
+      return cached.value
+    }
+  }
+
+  return _refreshAdminBootstrap(cacheKey, serviceId)
 }
 
 // ── Seed Helpers ──────────────────────────────────────────────────────────────
@@ -367,7 +397,9 @@ export function seedDehydratedState(key: QueryKey, data: unknown): DehydratedSta
 export const firstParam = (v: string | string[] | undefined): string | undefined =>
   Array.isArray(v) ? v[0] : v
 
-export function resolveServerServiceId(
+const SERVICE_ID_RE = /^[A-Za-z0-9_-]{1,64}$/
+
+function resolveServerServiceId(
   params: { service?: string | string[] },
   bootstrap:
     | {
@@ -379,7 +411,7 @@ export function resolveServerServiceId(
   options?: { fallbackFirstService?: boolean },
 ): string | undefined {
   const urlServiceId = firstParam(params.service)
-  if (urlServiceId) return urlServiceId
+  if (urlServiceId && SERVICE_ID_RE.test(urlServiceId)) return urlServiceId
   if (bootstrap?.active_service_id) return bootstrap.active_service_id
   if (options?.fallbackFirstService) {
     const first = bootstrap?.services?.[0]
@@ -394,18 +426,57 @@ export async function resolvePageServiceId(
   options?: { fallbackFirstService?: boolean },
 ): Promise<string | undefined> {
   const urlServiceId = firstParam(params.service)
-  if (urlServiceId) return urlServiceId
+  if (urlServiceId && SERVICE_ID_RE.test(urlServiceId)) return urlServiceId
   const bootstrap = await fetchBootstrapServerSide()
   return resolveServerServiceId(params, bootstrap, options)
+}
+
+export type ReportSearchParams = {
+  service?: string | string[]
+  start_time?: string | string[]
+  end_time?: string | string[]
+  range?: string | string[]
+  filters?: string | string[]
+  metric?: string | string[]
+  percentile?: string | string[]
+  sort_by?: string | string[]
+  bucket_seconds?: string | string[]
+  top_n?: string | string[]
+  window?: string | string[]
+  baseline?: string | string[]
+}
+
+export async function resolveReportPageParams(
+  searchParams: Promise<ReportSearchParams>,
+): Promise<{ serviceId: string | undefined; isDefaultView: boolean }> {
+  const params: ReportSearchParams = process.env.STATIC_EXPORT === '1' ? {} : await searchParams
+  const isDefaultView =
+    !params.start_time &&
+    !params.end_time &&
+    !params.range &&
+    !params.filters &&
+    !params.metric &&
+    !params.percentile &&
+    !params.sort_by &&
+    !params.bucket_seconds &&
+    !params.top_n &&
+    !params.window &&
+    !params.baseline
+  const urlServiceId = firstParam(params.service)
+  const validUrlServiceId = urlServiceId && SERVICE_ID_RE.test(urlServiceId) ? urlServiceId : undefined
+  const serviceId = isDefaultView ? (validUrlServiceId ?? await resolvePageServiceId(params)) : validUrlServiceId
+  return { serviceId, isDefaultView }
 }
 
 // ── Admin Gateway SSR Fetchers ────────────────────────────────────────────────
 
 export async function fetchMetricHistoryBatchServerSide(): Promise<unknown | null> {
+  if (process.env.STATIC_EXPORT === '1') return null
   return parseSsrJson(
     await ssrUpstreamGet({
       path: '/api/admin/metric-history/batch?since=1h',
       logPrefix: 'ssr/admin-trends',
+      timeoutMs: 280,
     }),
     'ssr/admin-trends',
   )
@@ -416,12 +487,13 @@ type AlertListResponse = components['schemas']['AlertListResponse']
 export async function fetchAlertsServerSide(
   serviceId: string | undefined,
 ): Promise<AlertListResponse | null> {
+  if (process.env.STATIC_EXPORT === '1') return null
   const path = serviceId
     ? `/api/alerts/${encodeURIComponent(serviceId)}`
     : '/api/alerts/'
 
   return parseSsrJson<AlertListResponse>(
-    await ssrUpstreamGet({ path, logPrefix: 'ssr/alerts' }),
+    await ssrUpstreamGet({ path, logPrefix: 'ssr/alerts', timeoutMs: 300 }),
     'ssr/alerts',
   )
 }
@@ -429,12 +501,14 @@ export async function fetchAlertsServerSide(
 export async function fetchCronRunsServerSide(
   serviceId: string | undefined,
 ): Promise<unknown | null> {
+  if (process.env.STATIC_EXPORT === '1') return null
   if (!serviceId) return null
 
   return parseSsrJson(
     await ssrUpstreamGet({
       path: '/api/cron-runs?page=1&per_page=500',
       logPrefix: 'ssr/logs',
+      timeoutMs: 300,
       extraHeaders: { 'X-Fastly-Service-Id': serviceId },
     }),
     'ssr/logs',
@@ -444,12 +518,14 @@ export async function fetchCronRunsServerSide(
 export async function fetchCronScheduleServerSide(
   serviceId: string | undefined,
 ): Promise<unknown | null> {
+  if (process.env.STATIC_EXPORT === '1') return null
   if (!serviceId) return null
 
   return parseSsrJson(
     await ssrUpstreamGet({
       path: '/api/cron-schedule',
       logPrefix: 'ssr/logs-schedule',
+      timeoutMs: 300,
       extraHeaders: { 'X-Fastly-Service-Id': serviceId },
     }),
     'ssr/logs-schedule',
@@ -460,6 +536,7 @@ type TosPayload = components['schemas']['TosDocument']
 type TosResult = TosPayload | 'unauthenticated' | null
 
 export async function fetchTosServerSide(): Promise<TosResult> {
+  if (process.env.STATIC_EXPORT === '1') return null
   const resp = await ssrUpstreamGet({ path: '/api/share/tos', logPrefix: 'ssr/tos' })
   if (resp?.statusCode === 401) return 'unauthenticated'
   return parseSsrJson<TosPayload>(resp, 'ssr/tos')
@@ -476,6 +553,7 @@ interface UsageLogSsrArgs {
 }
 
 export async function fetchUsageLogServerSide(args: UsageLogSsrArgs): Promise<unknown | null> {
+  if (process.env.STATIC_EXPORT === '1') return null
   const query = new URLSearchParams({
     service_id: args.serviceId || '',
     start: args.start,
@@ -490,6 +568,7 @@ export async function fetchUsageLogServerSide(args: UsageLogSsrArgs): Promise<un
     await ssrUpstreamGet({
       path: `/api/admin/usage-log?${query.toString()}`,
       logPrefix: 'ssr/usage_log',
+      timeoutMs: 300,
     }),
     'ssr/usage_log',
   )

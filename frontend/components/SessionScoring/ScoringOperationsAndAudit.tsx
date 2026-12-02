@@ -2,7 +2,7 @@
 
 import React from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { ColumnDef } from '@tanstack/react-table'
+import type { ColumnDef } from '@/lib/table'
 import { Brain, Info, KeyRound, Loader2, ScrollText } from 'lucide-react'
 import { AnalyticsCard, CardErrorState } from '@/components/AnalyticsCard'
 import { DataTableReadonly } from '@/components/DataTable'
@@ -14,7 +14,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { SkeletonGrid } from '@/components/ui/skeleton'
 import { useAutoFlash, useOpenGeneration } from '@/hooks/useSSE'
-import { client, unwrapClient } from '@/lib/api'
+import { client, queryKeys, unwrapClient } from '@/lib/api'
 import { formatCount, formatTimeAgo } from '@/lib/utils'
 import type { components } from '@/types/api'
 import { AuditLogHelp } from './help-content'
@@ -82,7 +82,7 @@ function RetrainDialogBody({ serviceId, onClose }: { serviceId: string; onClose:
   const [sinceDays, setSinceDays] = React.useState(7)
   const [result, setResult] = React.useState<RetrainResult | null>(null)
   const mutation = useMutation({
-    mutationFn: (): Promise<RetrainResult> =>
+    mutationFn: async (): Promise<RetrainResult> =>
       unwrapClient(
         client.POST('/api/services/{service_id}/scoring/retrain', {
           params: { path: { service_id: serviceId }, query: { since_days: sinceDays } },
@@ -102,7 +102,7 @@ function RetrainDialogBody({ serviceId, onClose }: { serviceId: string; onClose:
           Retrain scoring matrix
         </DialogTitle>
         <DialogDescription>
-          Builds a fresh transition matrix from the last N days of DuckDB traffic and evaluates AUC against your
+          Builds a fresh transition matrix from the last N days of ClickHouse traffic and evaluates AUC against your
           labels. Saves matrix.json + publishes to FOS so every backend host sees the new matrix. The Wasm rebuild +
           Compute deploy is a separate step (requires Fastly CLI on your local box).
         </DialogDescription>
@@ -248,9 +248,9 @@ export function RotateKeyButton({ serviceId }: { serviceId: string }) {
     onSuccess: () => {
       flashStatus({ kind: 'success', message: 'Key rotated; previous slot updated' })
       setOpen(false)
-      qc.invalidateQueries({ queryKey: ['scoring-status', serviceId] })
+      qc.invalidateQueries({ queryKey: queryKeys.scoring.status(serviceId) })
       qc.invalidateQueries({ queryKey: scoringConfigCompositeKey(serviceId) })
-      qc.invalidateQueries({ queryKey: ['scoring-audit', serviceId] })
+      qc.invalidateQueries({ queryKey: queryKeys.scoring.auditFor(serviceId) })
     },
     onError: (err: unknown) => {
       setStatus({ kind: 'error', message: err instanceof Error ? err.message : 'Failed to rotate key' })
@@ -380,7 +380,7 @@ const AUDIT_COLUMNS: ColumnDef<AuditRow>[] = [
 
 export function AuditLogTab({ serviceId }: { serviceId: string }) {
   const query = useScoringQuery(
-    ['scoring-audit', serviceId, AUDIT_LIMIT],
+    queryKeys.scoring.audit(serviceId, AUDIT_LIMIT),
     () =>
       client.GET('/api/services/{service_id}/scoring/audit', {
         params: { path: { service_id: serviceId }, query: { limit: AUDIT_LIMIT } },

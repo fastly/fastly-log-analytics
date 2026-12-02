@@ -1,3 +1,7 @@
+"""Pure-Python compressed log stream inspection, ingest field catalog helpers, and quarantine outcome counters."""
+
+from __future__ import annotations
+
 import contextlib
 import gzip
 import io
@@ -8,8 +12,6 @@ from typing import Any
 import orjson
 import zstandard as zstd
 
-from backend.core import log_fields as fc
-from backend.core.duckdb import escape_sql_literal
 from backend.core.log_fields import LOG_FIELD_CATALOG
 
 logger = logging.getLogger("backend.core.ingest")
@@ -17,6 +19,111 @@ logger = logging.getLogger("backend.core.ingest")
 _ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 _GZIP_MAGIC = b"\x1f\x8b"
 _COMPRESSED_STREAM_ERRORS = (gzip.BadGzipFile, zstd.ZstdError, EOFError, OSError)
+MAX_DECOMPRESSED_OBJECT_BYTES = 128 * 1024 * 1024
+MAX_CORRUPT_CONTAINER_CAPTURE_BYTES = 64 * 1024 * 1024
+_DECOMPRESS_CHUNK_BYTES = 256 * 1024
+
+
+class _BoundedStreamReader:
+    """Binary stream wrapper enforcing a hard ceiling on total decompressed bytes read."""
+
+    def __init__(self, stream: Any, max_bytes: int) -> None:
+        if max_bytes <= 0:
+            raise ValueError("max_decompressed_bytes must be positive")
+        self._stream = stream
+        self._max_bytes = max_bytes
+        self._bytes_read = 0
+
+    def _account(self, data: bytes) -> bytes:
+        self._bytes_read += len(data)
+        if self._bytes_read > self._max_bytes:
+            raise ValueError("Decompressed log exceeds maximum allowed size")
+        return data
+
+    def read(self, size: int = -1) -> bytes:
+        if size is None or size < 0:
+            chunks: list[bytes] = []
+            while True:
+                remaining = self._max_bytes - self._bytes_read
+                step = min(_DECOMPRESS_CHUNK_BYTES, remaining + 1)
+                chunk = self._stream.read(step)
+                if not chunk:
+                    break
+                chunks.append(self._account(chunk))
+            return b"".join(chunks)
+        if size == 0:
+            return b""
+        remaining = self._max_bytes - self._bytes_read
+        capped = min(size, remaining + 1)
+        return self._account(self._stream.read(capped))
+
+    def readline(self, size: int = -1) -> bytes:
+        remaining = self._max_bytes - self._bytes_read
+        limit = remaining + 1 if size is None or size < 0 else min(size, remaining + 1)
+        return self._account(self._stream.readline(limit))
+
+    def read1(self, size: int = -1) -> bytes:
+        if size is None or size < 0:
+            size = _DECOMPRESS_CHUNK_BYTES
+        if size == 0:
+            return b""
+        remaining = self._max_bytes - self._bytes_read
+        capped = min(size, remaining + 1)
+        read1_fn = getattr(self._stream, "read1", None)
+        data = read1_fn(capped) if callable(read1_fn) else self._stream.read(capped)
+        return self._account(data)
+
+    def readlines(self, hint: int = -1) -> list[bytes]:
+        lines: list[bytes] = []
+        total = 0
+        while True:
+            line = self.readline()
+            if not line:
+                break
+            lines.append(line)
+            total += len(line)
+            if hint is not None and hint > 0 and total >= hint:
+                break
+        return lines
+
+    def readinto(self, buffer: Any) -> int:
+        mv = memoryview(buffer).cast("B")
+        if len(mv) == 0:
+            return 0
+        data = self.read(len(mv))
+        n = len(data)
+        mv[:n] = data
+        return n
+
+    def readinto1(self, buffer: Any) -> int:
+        mv = memoryview(buffer).cast("B")
+        if len(mv) == 0:
+            return 0
+        data = self.read1(len(mv))
+        n = len(data)
+        mv[:n] = data
+        return n
+
+    def __iter__(self) -> _BoundedStreamReader:
+        return self
+
+    def __next__(self) -> bytes:
+        line = self.readline()
+        if not line:
+            raise StopIteration
+        return line
+
+    def close(self) -> None:
+        self._stream.close()
+
+    def __enter__(self) -> _BoundedStreamReader:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stream, name)
 
 
 def _detect_compression(path: str) -> str:
@@ -37,7 +144,8 @@ def _detect_compression(path: str) -> str:
 
 
 @contextlib.contextmanager
-def _open_compressed_log(path: str):
+def _open_compressed_log(path: str, *, max_decompressed_bytes: int | None = None):
+    limit = MAX_DECOMPRESSED_OBJECT_BYTES if max_decompressed_bytes is None else max_decompressed_bytes
     codec = _detect_compression(path)
     if codec == "zstd":
         with open(path, "rb") as raw_fh:
@@ -45,26 +153,29 @@ def _open_compressed_log(path: str):
                 raise zstd.ZstdError("invalid zstd header")
             raw_fh.seek(0)
             with zstd.ZstdDecompressor().stream_reader(raw_fh) as reader:
-                yield io.BufferedReader(reader)
+                yield _BoundedStreamReader(io.BufferedReader(reader), limit)
     elif codec == "gzip":
         with gzip.open(path, "rb") as fh:
-            yield fh
+            yield _BoundedStreamReader(fh, limit)
     else:
         with open(path, "rb") as fh:
-            yield fh
+            yield _BoundedStreamReader(fh, limit)
 
 
-_INGEST_OUTCOME_COUNTER_KEYS = ( "valid_records", "malformed_records", "corrupt_containers", "quarantine_capture_failures",
-    "source_delete_failures", "cap_evictions", "objects_processed", "objects_successful", "objects_partial", "objects_failed",
-)  # fmt: skip
+_INGEST_OUTCOME_COUNTER_KEYS = (
+    "valid_records",
+    "malformed_records",
+    "corrupt_containers",
+    "quarantine_capture_failures",
+    "source_delete_failures",
+    "cap_evictions",
+    "objects_processed",
+    "objects_successful",
+    "objects_partial",
+    "objects_failed",
+)
 _INGEST_EXCLUDED_GROUPS = ("METRICS", "VIRTUAL", "INTERNAL")
 _EMPTY_VALUE_RE = re.compile(r":(?=[,}])")
-
-_DECODE_EXPRS: dict[str, str] = {
-    "c_speed": fc.duckdb_decode_case("c_speed", fc.CONN_SPEED_ENCODE),
-    "p_type": fc.duckdb_decode_case("p_type", fc.PROXY_TYPE_ENCODE),
-    "p_desc": fc.duckdb_decode_case("p_desc", fc.PROXY_DESC_ENCODE),
-}
 
 
 def _new_object_outcome(*, processed: int = 1) -> dict[str, int]:
@@ -98,10 +209,6 @@ def _sum_evidence_counts(evidence_results: list[dict[str, Any]], extra_failures:
     }
 
 
-def _read_json_auto_sql(paths_expr: str, columns_sql: str, *, filename: bool = False) -> str:
-    return f"read_json_auto({paths_expr}, format='newline_delimited', records='auto'{', filename=true' if filename else ''}, columns={columns_sql}, ignore_errors=true)"
-
-
 def _capture_corrupt_container(
     service_id: str,
     source_type: str,
@@ -110,15 +217,23 @@ def _capture_corrupt_container(
     error: BaseException,
     *,
     full_outcome: bool = True,
+    max_bytes: int = MAX_CORRUPT_CONTAINER_CAPTURE_BYTES,
 ) -> dict[str, int]:
     from backend.core.metadata.ingest_log import capture_evidence
 
     try:
         with open(local_file, "rb") as raw:
-            payload = raw.read()
-        result = capture_evidence( service_id, source_type, object_key, payload,
-            line_ordinal=None, byte_offset=None, error_category="corrupt_container", error_text=str(error)[:2_000],
-        )  # fmt: skip
+            payload = raw.read(max_bytes)
+        result = capture_evidence(
+            service_id,
+            source_type,
+            object_key,
+            payload,
+            line_ordinal=None,
+            byte_offset=None,
+            error_category="corrupt_container",
+            error_text=str(error)[:2_000],
+        )
     except OSError:
         result = {"cap_evictions": 0, "quarantine_capture_failures": 1}
     base = {
@@ -143,14 +258,14 @@ def _corrupt_gzip_error(local_file: str) -> BaseException | None:
 
 def get_ingest_type_hints(log_fields_config: dict | None = None) -> dict[str, str]:
     hints = {
-        f["id"]: ("TIMESTAMPTZ" if f["id"] == "timestamp" else f["duckdb_type"])
+        f["id"]: ("TIMESTAMPTZ" if f["id"] == "timestamp" else ("BIGINT" if f["id"] == "ts_ms" else f["sql_type"]))
         for f in LOG_FIELD_CATALOG
         if f.get("group") not in _INGEST_EXCLUDED_GROUPS and f.get("vcl") is not None
     }
     if log_fields_config:
         for cf in log_fields_config.get("custom_fields", []):
             if cf.get("enabled", True):
-                hints[cf["name"]] = cf.get("duckdb_type", "VARCHAR")
+                hints[cf["name"]] = cf.get("sql_type", "VARCHAR")
     return hints
 
 
@@ -163,29 +278,6 @@ def get_catalog_field_ids(log_fields_config: dict | None = None) -> list[str]:
             if cf.get("enabled", True):
                 ids.append(cf["name"])
     return ids
-
-
-def get_ingest_columns_sql(log_fields_config: dict | None = None) -> str:
-    hints = get_ingest_type_hints(log_fields_config)
-    return "{" + ", ".join(f"'{escape_sql_literal(k)}': '{escape_sql_literal(v)}'" for k, v in hints.items()) + "}"
-
-
-def _build_column_select_exprs(
-    src: dict | None, log_fields_config: dict | None = None, *, source_file_expr: str | None = None
-) -> list[str]:
-    svc_id = (src or {}).get("logging_service_id") or (src or {}).get("name", "")
-    backend_expr = (
-        f"regexp_replace(\"backend\", '^{escape_sql_literal(svc_id)}--', '') AS \"backend\"" if svc_id else '"backend"'
-    )
-    field_selects: list[str] = []
-    for fid in get_catalog_field_ids(log_fields_config):
-        if fid not in ("backend", "_source_file"):
-            safe_fid = fid.replace('"', '""')
-            field_selects.append(f'{_DECODE_EXPRS[fid]} AS "{safe_fid}"' if fid in _DECODE_EXPRS else f'"{safe_fid}"')
-    if source_file_expr is not None:
-        field_selects.append(f"{source_file_expr} AS _source_file")
-    field_selects.append(backend_expr)
-    return field_selects
 
 
 def _scan_invalid_gzip_lines(paths: list[str]) -> list[tuple[str, str]]:
@@ -203,96 +295,6 @@ def _scan_invalid_gzip_lines(paths: list[str]) -> list[tuple[str, str]]:
                 if not is_valid:
                     invalid_rows.append((path, raw_line.decode("utf-8", errors="replace").rstrip("\r\n")))
     return invalid_rows
-
-
-def _quarantine_convert_corrupt_lines(
-    duckdb_con,
-    fos_client,
-    src: dict,
-    read_expr: str,
-    local_file: str,
-    object_key: str,
-) -> dict[str, int]:
-    from backend.core.metadata.ingest_log import capture_evidence
-
-    valid_count, corrupt_count = duckdb_con.execute(
-        f"SELECT count(*) FILTER (timestamp IS NOT NULL), count(*) FILTER (timestamp IS NULL) FROM {read_expr}"
-    ).fetchone()
-    if not corrupt_count:
-        return {
-            "valid_records": int(valid_count or 0),
-            "malformed_records": 0,
-            "cap_evictions": 0,
-            "quarantine_capture_failures": 0,
-        }
-    service_id = src.get("service_id") or src.get("name", "")
-    prefix_path = src.get("prefix", "").strip("/")
-    raw_prefix = f"{prefix_path}/raw/request/" if prefix_path else "raw/request/"
-    if not object_key.startswith(raw_prefix):
-        logger.warning(
-            "[ledger] %s: refusing request quarantine for key outside raw prefix: %s", service_id, object_key
-        )
-        return {
-            "valid_records": int(valid_count or 0),
-            "malformed_records": int(corrupt_count or 0),
-            "cap_evictions": 0,
-            "quarantine_capture_failures": int(corrupt_count or 0),
-        }
-    evidence_results = []
-    offset = 0
-    try:
-        with _open_compressed_log(local_file) as raw:
-            for ordinal, line in enumerate(raw, start=1):
-                current_offset = offset
-                offset += len(line)
-                stripped = line.strip()
-                if not stripped:
-                    continue
-                category = None
-                error_text = ""
-                try:
-                    parsed = orjson.loads(stripped)
-                    if not isinstance(parsed, dict) or not parsed.get("timestamp"):
-                        category, error_text = "missing_timestamp", "record has no timestamp"
-                except (orjson.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
-                    category, error_text = "invalid_json", str(exc)[:2000]
-                if category is not None:
-                    evidence_results.append(
-                        capture_evidence(
-                            service_id,
-                            "request",
-                            object_key,
-                            line,
-                            line_ordinal=ordinal,
-                            byte_offset=current_offset,
-                            error_category=category,
-                            error_text=error_text,
-                        )
-                    )
-    except _COMPRESSED_STREAM_ERRORS as exc:
-        logger.warning("[ledger] %s: malformed request log container %s: %s", service_id, object_key, exc)
-        return _capture_corrupt_container(service_id, "request", object_key, local_file, exc, full_outcome=False)
-    if len(evidence_results) != int(corrupt_count or 0):
-        logger.error(
-            "[ledger] %s: DuckDB/raw-line corruption count mismatch for %s (%d vs %d)",
-            service_id,
-            object_key,
-            corrupt_count,
-            len(evidence_results),
-        )
-        return {
-            "valid_records": int(valid_count or 0),
-            "malformed_records": len(evidence_results),
-            **_sum_evidence_counts(evidence_results, extra_failures=1),
-        }
-    for result in evidence_results:
-        if int(result.get("quarantine_capture_failures", 0)):
-            logger.error("[ledger] %s: request quarantine capture failed for %s", service_id, object_key)
-    return {
-        "valid_records": int(valid_count or 0),
-        "malformed_records": len(evidence_results),
-        **_sum_evidence_counts(evidence_results),
-    }
 
 
 def _finalize_sync_outcome_counters(

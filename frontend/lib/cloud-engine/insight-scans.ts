@@ -1,0 +1,465 @@
+import { compileFiltersToSql, duckSqlString, getDuckDBEngine, type DuckDBReadContext } from "./dashboard/duckdb";
+import type { DashboardFilter } from "./dashboard/filters";
+import {
+  _coalesced_url_aggregates,
+  _coalesced_ip_security_aggregates,
+  _coalesced_fp_aggregates,
+  _coalesced_waf_signal_aggregates,
+  _coalesced_origin_status_aggregates,
+  _coalesced_origin_ip_aggregates,
+  _coalesced_shield_route_aggregates,
+  _coalesced_city_aggregates,
+  _coalesced_dim_aggregates,
+  _coalesced_asn_aggregates,
+  _coalesced_geo_latency_aggregates,
+  _coalesced_scalar_aggregates,
+  _coalesced_asn_metro_aggregates,
+  _coalesced_stale_browser_aggregates,
+  _coalesced_crawler_disparity_aggregates,
+  _coalesced_impossible_distance_aggregates,
+  _coalesced_cadence_aggregates,
+  handleInsights,
+  handleInsightAvailability,
+  handleCacheCollapseDetail,
+  CURRENT_WINDOW_INSIGHT_DETECTORS,
+  INSIGHT_DEFINITIONS,
+  build_insights_envelope,
+  min_Baseline,
+  resolveInsightWindow,
+  type InsightCard,
+  type InsightsRequest,
+  type CacheCollapseDetailRequest,
+} from "./insights";
+import { cloudActiveLogFieldIds } from "./active-log-fields";
+import { formatBudgetAmount, type CloudBudgetDetail } from "./range-loader";
+import type { RollupResult } from "./dashboard/rollup-query";
+import { INSIGHTS_DEFERRED, insightsDeferredDetectors, insightsSchemaUnevaluatedDetectors, rollupInsightsBaseline } from "./insights-rollup";
+
+export { CLOUD_INSIGHT_DETECTORS } from "./insights";
+
+export function weightInsightAggregateSql(sql: string): string {
+  return sql
+    .replace(
+      /(\n\s*)(\(timestamp\s*[<>]=?)/i,
+      "$1_sample_weight,$1$2",
+    )
+    .replace(/\bCOUNT\s*\(\s*\*\s*\)/gi, "SUM(_sample_weight)")
+    .replace(
+      /\bCOUNT\s*\(\s*([A-Za-z_][A-Za-z0-9_.]*)\s*\)/gi,
+      "SUM(CASE WHEN $1 IS NOT NULL THEN _sample_weight ELSE 0 END)",
+    )
+    .replace(
+      /\bSUM\s*\(\s*CASE\s+WHEN\s+([\s\S]*?)\s+THEN\s+1(?:\.0)?\s+ELSE\s+0(?:\.0)?\s+END\s*\)/gi,
+      "SUM(CASE WHEN $1 THEN _sample_weight ELSE 0 END)",
+    );
+}
+
+/** Every request column the Insights and cache-collapse scans read. */
+export const INSIGHT_SCAN_COLUMNS = [
+  "timestamp", "ts_ms", "url", "status", "cache", "elapsed", "resp_bytes", "ip", "city", "region",
+  "country", "p_type", "method", "referer", "ua", "pop", "server_region", "metro", "asn", "transport",
+  "ja4", "ja3", "tls_ciphers_sha", "waf_sig", "ost", "oip", "rid", "prid", "edge", "ottfb",
+  "ttl", "hits", "age", "oretries", "resp_header_content_encoding", "req_header_bytes", "req_bytes",
+  "oconnect_ms", "ploss", "rtt_var", "retrans", "ttfb",
+  "conn_requests", "edge_sid", "delivery_rate", "c_type", "c_speed", "tcp_rtt", "lat", "lon", "is_shield",
+] as const;
+
+/**
+ * What an availability read loads: it needs only the files' schemas, which a
+ * column-projected load keeps whole, so no column beyond the timestamps.
+ */
+export const INSIGHT_AVAILABILITY_COLUMNS: readonly string[] = ["timestamp", "ts_ms"];
+
+/** Each coalesced scan, the columns its SQL reads, and the detectors it serves. */
+const INSIGHT_SCANS = {
+  url: {
+    build: _coalesced_url_aggregates,
+    columns: ["url", "status", "cache", "elapsed", "resp_bytes", "ttl", "hits", "age", "oretries", "resp_header_content_encoding", "ua"],
+    ids: [
+      "error_spikes", "cache_collapse", "cacheability_regression", "latency_regression",
+      "tail_latency", "cache_ttl_mismatch", "origin_retries", "payload_compression_regression",
+      "new_probe_urls", "image_optimization_opportunities",
+    ],
+  },
+  ip: {
+    build: _coalesced_ip_security_aggregates,
+    columns: ["ip", "url", "status", "req_header_bytes", "req_bytes", "referer", "conn_requests", "edge_sid"],
+    ids: [
+      "credential_enumeration", "content_discovery", "request_size_anomaly",
+      "low_and_slow", "orphaned_deep_crawl", "session_harvesting", "connection_abuse",
+    ],
+  },
+  fp: { build: _coalesced_fp_aggregates, columns: ["ja4", "ja3", "tls_ciphers_sha", "ip", "asn", "p_type"],
+    ids: ["botnet_grouping", "cipher_spread", "residential_fingerprint_dispersion"] },
+  waf: { build: _coalesced_waf_signal_aggregates, columns: ["waf_sig"],
+    ids: ["waf_signal_spikes"] },
+  ost: { build: _coalesced_origin_status_aggregates, columns: ["ost"],
+    ids: ["origin_error_rate"] },
+  oip: { build: _coalesced_origin_ip_aggregates, columns: ["oip", "ost"],
+    ids: ["origin_ip_failure"] },
+  shield: { build: _coalesced_shield_route_aggregates, columns: ["rid", "prid", "edge", "pop", "ottfb"],
+    ids: ["shield_path_degradation"] },
+  city: { build: _coalesced_city_aggregates, columns: ["city", "region", "country", "status", "elapsed"],
+    ids: ["city_surges", "city_error_spikes", "city_latency_regressions", "new_city_traffic"] },
+  dimension: { build: _coalesced_dim_aggregates, columns: ["country", "p_type", "method", "referer", "ua", "c_type", "c_speed"],
+    ids: ["new_country_traffic", "ua_monoculture", "referer_monoculture", "method_drift", "proxy_surge", "connection_type_mix"] },
+  asn: {
+    build: _coalesced_asn_aggregates,
+    columns: ["asn", "p_type", "ploss", "rtt_var", "retrans"],
+    ids: ["asn_concentration", "new_asn_traffic", "asn_hosting_shift", "network_asn_health"],
+  },
+  geo: {
+    build: _coalesced_geo_latency_aggregates,
+    columns: ["pop", "server_region", "metro", "elapsed", "ottfb", "ttfb", "delivery_rate"],
+    ids: ["pop_latency_regression", "region_latency", "metro_delivery_degradation"],
+  },
+  scalar: {
+    build: _coalesced_scalar_aggregates,
+    columns: ["transport", "cache", "ottfb", "oconnect_ms"],
+    ids: ["cache_hit_cliff", "http3_fallback", "origin_latency_spike", "timeout_split"],
+  },
+  asnMetro: {
+    build: _coalesced_asn_metro_aggregates,
+    columns: ["asn", "metro", "tcp_rtt", "country"],
+    ids: ["asn_metro_performance"],
+  },
+  staleBrowser: {
+    build: _coalesced_stale_browser_aggregates,
+    columns: ["ua", "ip"],
+    ids: ["stale_browser_version"],
+  },
+  crawlerDisparity: {
+    build: _coalesced_crawler_disparity_aggregates,
+    columns: ["ua", "referer", "ip", "resp_bytes"],
+    ids: ["crawler_disparity"],
+  },
+  impossibleDistance: {
+    build: (t: string, s: string, c?: ReadonlySet<string>) =>
+      _coalesced_impossible_distance_aggregates(t, s, "ja4", c),
+    columns: ["ja4", "ja3", "ip", "pop", "lat", "lon", "tcp_rtt", "country", "city", "is_shield"],
+    ids: ["impossible_distance"],
+  },
+  repeatedPatterns: {
+    build: (t: string, s: string, c?: ReadonlySet<string>) =>
+      _coalesced_cadence_aggregates(t, s, "ip", c),
+    columns: ["ip", "ua"],
+    ids: ["repeated_patterns"],
+  },
+  repeatedPatternsFp: {
+    build: (t: string, s: string, c?: ReadonlySet<string>) =>
+      _coalesced_cadence_aggregates(t, s, "ja4", c),
+    columns: ["ja4", "ja3", "ip", "ua"],
+    ids: ["repeated_patterns_fp"],
+  },
+} as const;
+
+/** Per-detector column sets so follow-ups project only the columns their detectors read. */
+export const DETECTOR_SCAN_COLUMNS: Record<string, readonly string[]> = {
+  error_spikes: ["url", "status"],
+  cache_collapse: ["url", "cache"],
+  cacheability_regression: ["url", "cache"],
+  latency_regression: ["url", "elapsed"],
+  tail_latency: ["url", "elapsed"],
+  cache_ttl_mismatch: ["url", "ttl", "hits", "age"],
+  origin_retries: ["url", "oretries"],
+  payload_compression_regression: ["url", "status", "resp_bytes", "resp_header_content_encoding"],
+  new_probe_urls: ["url", "status"],
+  image_optimization_opportunities: ["url", "status", "resp_bytes", "ua"],
+  credential_enumeration: ["ip", "url", "status"],
+  content_discovery: ["ip", "url", "status"],
+  request_size_anomaly: ["ip", "req_header_bytes"],
+  low_and_slow: ["ip", "url"],
+  orphaned_deep_crawl: ["ip", "url", "referer"],
+  session_harvesting: ["ip", "edge_sid"],
+  connection_abuse: ["ip", "conn_requests"],
+  botnet_grouping: ["ja4", "ja3", "ip"],
+  cipher_spread: ["tls_ciphers_sha", "ip"],
+  residential_fingerprint_dispersion: ["ja4", "ja3", "ip", "asn", "p_type"],
+  waf_signal_spikes: ["waf_sig"],
+  origin_error_rate: ["ost"],
+  origin_ip_failure: ["oip", "ost"],
+  shield_path_degradation: ["rid", "prid", "edge", "pop", "ottfb"],
+  city_surges: ["city", "region", "country", "status", "elapsed"],
+  city_error_spikes: ["city", "region", "country", "status", "elapsed"],
+  city_latency_regressions: ["city", "region", "country", "status", "elapsed"],
+  new_city_traffic: ["city", "region", "country", "status", "elapsed"],
+  new_country_traffic: ["country"],
+  ua_monoculture: ["ua"],
+  referer_monoculture: ["referer"],
+  method_drift: ["method"],
+  proxy_surge: ["p_type"],
+  connection_type_mix: ["c_type", "c_speed"],
+  asn_concentration: ["asn"],
+  new_asn_traffic: ["asn"],
+  asn_hosting_shift: ["asn", "p_type"],
+  network_asn_health: ["asn", "ploss", "rtt_var", "retrans"],
+  pop_latency_regression: ["pop", "elapsed"],
+  region_latency: ["server_region", "elapsed"],
+  metro_delivery_degradation: ["metro", "delivery_rate"],
+  cache_hit_cliff: ["cache"],
+  http3_fallback: ["transport"],
+  origin_latency_spike: ["ottfb"],
+  timeout_split: ["ottfb", "oconnect_ms"],
+  asn_metro_performance: ["asn", "metro", "tcp_rtt", "country"],
+  stale_browser_version: ["ua", "ip"],
+  crawler_disparity: ["ua", "referer", "ip", "resp_bytes"],
+  impossible_distance: ["ja4", "ja3", "ip", "pop", "lat", "lon", "tcp_rtt", "country", "city", "is_shield"],
+  repeated_patterns: ["ip", "ua"],
+  repeated_patterns_fp: ["ja4", "ja3", "ip", "ua"],
+};
+
+/**
+ * The columns a column-projected Insights load needs, including filtered
+ * fields; with `detectors`, only those the requested detectors read.
+ */
+export function insightScanColumns(filters: readonly DashboardFilter[], detectors?: readonly string[]): string[] {
+  const columns = detectors
+    ? ["timestamp", "ts_ms", "sample_prob", ...detectors.flatMap((id) =>
+      DETECTOR_SCAN_COLUMNS[id] ?? Object.values(INSIGHT_SCANS)
+        .filter((scan) => (scan.ids as readonly string[]).includes(id)).flatMap((scan) => scan.columns),
+    )]
+    : INSIGHT_SCAN_COLUMNS;
+  return [...new Set([...columns, "sample_prob", ...filters.map((filter) => filter.field)])];
+}
+
+/**
+ * Evaluates the Cloud detectors over local Parquet. With `baseline` (summaries
+ * of the unfiltered baseline), only the window is scanned raw and the baseline
+ * columns come from the summaries; detectors the summaries can't answer come
+ * back as placeholders listed in `deferred_detectors`, for a follow-up request
+ * with `detectors` to evaluate raw.
+ */
+export async function queryCloudInsights(
+  body: InsightsRequest,
+  options: {
+    signal: AbortSignal;
+    maskIps: boolean;
+    filters: DashboardFilter[];
+    engine?: DuckDBReadContext;
+    baseline?: RollupResult;
+    earliestLogAtMs?: number | null;
+    windowOnly?: boolean;
+  },
+) {
+  const engine = options.engine ?? getDuckDBEngine().readContext();
+  const { end, start, baselineHours, windowStart: windowStartMs } = resolveInsightWindow(body);
+  const windowStart = new Date(windowStartMs).toISOString();
+  const filters = compileFiltersToSql(options.filters, false, [], engine.getCustomColumnTypes());
+  const windowOnly = Boolean(
+    options.windowOnly ||
+    (body.detectors && body.detectors.length > 0 &&
+      body.detectors.every((id) => CURRENT_WINDOW_INSIGHT_DETECTORS.has(id) && id !== "content_discovery")),
+  );
+  const scanFrom = (options.baseline || windowOnly) ? windowStartMs : start;
+  const sampleProb = `CASE
+    WHEN isfinite(try_cast(sample_prob AS DOUBLE))
+      AND try_cast(sample_prob AS DOUBLE) > 0
+      AND try_cast(sample_prob AS DOUBLE) <= 1
+    THEN try_cast(sample_prob AS DOUBLE)
+    ELSE 1.0
+  END`;
+  // The log field settings decide which detectors run; every built-in column exists in the files.
+  const [enabledFields, presentCols] = await Promise.all([
+    cloudActiveLogFieldIds(body.service_id, options.signal ?? new AbortController().signal),
+    typeof engine.getPresentColumns === "function"
+      ? engine.getPresentColumns().catch(() => undefined)
+      : Promise.resolve(undefined),
+  ]);
+  const sampled = enabledFields.has("sample_prob");
+  const scope = `WITH cloud_insight_scope AS (
+    SELECT *${sampled ? `, 1.0 / (${sampleProb}) AS _sample_weight` : ""}
+    FROM requests WHERE ts_ms >= ${scanFrom} AND ts_ms < ${end} AND (${filters || "TRUE"})
+  )`;
+  const weightedSql = (sql: string) => sampled ? weightInsightAggregateSql(sql) : sql;
+  const totals = await engine.executeSql(sampled
+    ? `${scope} SELECT
+      ROUND(SUM(1.0 / (${sampleProb})) FILTER (WHERE ts_ms >= ${windowStartMs})) AS requests,
+      ROUND(SUM(1.0 / (${sampleProb})) FILTER (WHERE ts_ms < ${windowStartMs})) AS baseline_requests,
+      MIN(${sampleProb}) AS min_sample_prob,
+      MIN(ts_ms) FILTER (WHERE ts_ms < ${windowStartMs}) AS first_ms
+      FROM cloud_insight_scope`
+    : `${scope} SELECT COUNT(*) FILTER (WHERE ts_ms >= ${windowStartMs}) AS requests,
+      COUNT(*) FILTER (WHERE ts_ms < ${windowStartMs}) AS baseline_requests,
+      1.0 AS min_sample_prob,
+      MIN(ts_ms) FILTER (WHERE ts_ms < ${windowStartMs}) AS first_ms
+      FROM cloud_insight_scope`, [], options.signal);
+  const requestedCols = body.detectors
+    ? new Set(insightScanColumns([], body.detectors))
+    : null;
+  const colArg = presentCols && presentCols.size > 0
+    ? (requestedCols ? new Set([...presentCols].filter((c) => requestedCols.has(c))) : presentCols)
+    : requestedCols ?? undefined;
+  const availability = handleInsightAvailability(body.service_id, enabledFields);
+  const availableIds = new Set(availability.insights.filter((d) => d.available).map((d) => d.id));
+  const baselineReqs = options.baseline ? null : Number(totals[0]?.baseline_requests ?? 0);
+  const firstMs = options.baseline ? options.baseline.dataFromMs : totals[0]?.first_ms;
+  const hasBaselineEvidence = options.baseline ? firstMs != null : (baselineReqs ?? 0) > 0 && firstMs != null;
+  const effectiveFirstMs = !hasBaselineEvidence
+    ? null
+    : options.earliestLogAtMs != null && Number.isFinite(options.earliestLogAtMs)
+      ? Math.min(Number(firstMs), options.earliestLogAtMs)
+      : Number(firstMs);
+  const historyHours = effectiveFirstMs == null ? 0 : Math.max(0, (end - effectiveFirstMs) / 3_600_000);
+  const deferred = options.baseline ? insightsDeferredDetectors(options.baseline.rollup) : INSIGHTS_DEFERRED;
+  const notEvaluated = options.baseline ? insightsSchemaUnevaluatedDetectors(options.baseline.rollup) : new Set<string>();
+  const wanted = (id: string) => body.detectors ? body.detectors.includes(id)
+    : !(options.baseline && (deferred.has(id) || notEvaluated.has(id)));
+  const hasReqs = Number(totals[0]?.requests ?? 0) > 0;
+  const needsRun = (ids: readonly string[]) =>
+    hasReqs && ids.some((id) => wanted(id) && availableIds.has(id) &&
+      (historyHours >= Math.min(min_Baseline, baselineHours) || CURRENT_WINDOW_INSIGHT_DETECTORS.has(id)));
+  const scan = (
+    entry: { build: (t: string, s: string, c?: ReadonlySet<string>) => string; ids: readonly string[] },
+    useCols = true,
+  ) =>
+    needsRun(entry.ids)
+      ? engine.executeSql(
+        `${scope} SELECT * FROM (${weightedSql(entry.build("cloud_insight_scope", windowStart, useCols ? colArg : undefined))})`,
+        [],
+        options.signal,
+      )
+      : Promise.resolve([]);
+  const fpCol: "ja4" | "ja3" = enabledFields.has("ja4") ? "ja4" : "ja3";
+  const [
+    urlRows, ipRows, fpRows, wafRows, ostRows, oipRows, shieldRows, cityRows, dimensionRows, asnRows, geoRows, scalarRows,
+    asnMetroRows, staleBrowserRows, crawlerDisparityRows, impossibleDistanceRows, repeatedPatternsRows, repeatedPatternsFpRows,
+  ] = await Promise.all([
+    scan(INSIGHT_SCANS.url), scan(INSIGHT_SCANS.ip),
+    needsRun(INSIGHT_SCANS.fp.ids)
+      ? engine.executeSql(`${scope} SELECT * FROM (${weightedSql(_coalesced_fp_aggregates("cloud_insight_scope", windowStart, fpCol, colArg))})`, [], options.signal)
+      : Promise.resolve([]),
+    scan(INSIGHT_SCANS.waf, false), scan(INSIGHT_SCANS.ost, false), scan(INSIGHT_SCANS.oip, false), scan(INSIGHT_SCANS.shield, false),
+    scan(INSIGHT_SCANS.city, false), scan(INSIGHT_SCANS.dimension),
+    scan(INSIGHT_SCANS.asn), scan(INSIGHT_SCANS.geo), scan(INSIGHT_SCANS.scalar),
+    scan(INSIGHT_SCANS.asnMetro),
+    scan(INSIGHT_SCANS.staleBrowser),
+    scan(INSIGHT_SCANS.crawlerDisparity),
+    needsRun(INSIGHT_SCANS.impossibleDistance.ids)
+      ? engine.executeSql(`${scope} SELECT * FROM (${weightedSql(_coalesced_impossible_distance_aggregates("cloud_insight_scope", windowStart, fpCol, colArg))})`, [], options.signal)
+      : Promise.resolve([]),
+    scan(INSIGHT_SCANS.repeatedPatterns),
+    needsRun(INSIGHT_SCANS.repeatedPatternsFp.ids)
+      ? engine.executeSql(`${scope} SELECT * FROM (${weightedSql(_coalesced_cadence_aggregates("cloud_insight_scope", windowStart, fpCol, colArg))})`, [], options.signal)
+      : Promise.resolve([]),
+  ]);
+  const summarized = options.baseline && rollupInsightsBaseline(options.baseline, {
+    url: urlRows, ip: ipRows, fp: fpRows, waf: wafRows, ost: ostRows, oip: oipRows, shield: shieldRows,
+    city: cityRows, dimension: dimensionRows, asn: asnRows, geo: geoRows, scalar: scalarRows,
+  });
+  const envelope = await handleInsights(body, {
+    now: new Date(end),
+    maskIps: options.maskIps,
+    availableColumns: enabledFields,
+    availableHistoryHours: historyHours,
+    urlAggregateRows: summarized?.rows.url ?? urlRows,
+    ipSecurityRows: summarized?.rows.ip ?? ipRows,
+    fpAggregateRows: summarized?.rows.fp ?? fpRows,
+    wafSignalRows: summarized?.rows.waf ?? wafRows,
+    originStatusRows: summarized?.rows.ost ?? ostRows,
+    originIpRows: summarized?.rows.oip ?? oipRows,
+    shieldRouteRows: summarized?.rows.shield ?? shieldRows,
+    cityAggregateRows: summarized?.rows.city ?? cityRows,
+    dimensionAggregateRows: summarized?.rows.dimension ?? dimensionRows,
+    asnAggregateRows: summarized?.rows.asn ?? asnRows,
+    geoLatencyRows: summarized?.rows.geo ?? geoRows,
+    scalarAggregateRows: summarized?.rows.scalar ?? scalarRows,
+    asnMetroRows,
+    staleBrowserRows,
+    crawlerDisparityRows,
+    impossibleDistanceRows,
+    repeatedPatternsRows,
+    repeatedPatternsFpRows,
+    windowTotalRequests: Number(totals[0]?.requests ?? 0),
+    baselineTotalRequests: summarized?.baselineRequests ?? Number(totals[0]?.baseline_requests ?? 0),
+    ...(Number(totals[0]?.min_sample_prob ?? 1) < 1 ? {
+      sampling: {
+        weighted: true,
+        min_sample_prob: Number(totals[0]?.min_sample_prob),
+      },
+    } : {}),
+    baselineSource: summarized?.source,
+  });
+  // A follow-up's projection hides the columns other detectors need; only its own count.
+  const unavailable = availability.unavailable.filter((d) => !body.detectors || body.detectors.includes(d.id));
+  const unevaluated = envelope.insights
+    .filter((card): card is InsightCard & { not_evaluated: NonNullable<InsightCard["not_evaluated"]> } =>
+      card.not_evaluated !== undefined)
+    .map((card) => ({ id: card.id, ...card.not_evaluated }));
+  return {
+    ...envelope,
+    ...(summarized ? {
+      rollup: summarized.meta,
+      deferred_detectors: envelope.insights.filter((card) => card.placeholder).map((card) => card.id),
+      ...(unevaluated.length ? { unevaluated_detectors: unevaluated } : {}),
+    } : {}),
+    unsupported_detectors: unavailable.filter((d) => d.reason === "cloud_detector_unsupported")
+      .map(({ id, reason }) => ({ id, reason })),
+    unavailable_detectors: unavailable,
+  };
+}
+
+/**
+ * The envelope of a detector follow-up whose raw scan, even shortened, exceeds
+ * the browser budget: each requested detector comes back as a finished card
+ * saying it was not evaluated and why, so the rest of the page still renders.
+ */
+export function insightsOverBudget(body: InsightsRequest & { end_time?: string }, detail: CloudBudgetDetail) {
+  const { windowHours, baselineHours, end, windowStart, start } = resolveInsightWindow({
+    ...body, clamp_end: body.clamp_end ?? body.end_time,
+  });
+  const ids = body.detectors ?? [];
+  const summary = `Not evaluated: this range needs ${formatBudgetAmount(detail.unit, detail.needed)
+  } of raw logs but the browser scan budget is ${formatBudgetAmount(detail.unit, detail.limit)
+  }; choose a shorter window or baseline.`;
+  const notEvaluated = { reason: "scan_budget" as const, ...detail };
+  const cards: InsightCard[] = INSIGHT_DEFINITIONS.filter((d) => ids.includes(d.id)).map((d) => ({
+    id: d.id, title: d.title, description: d.description, category: d.category,
+    severity: "info", summary, items: [], placeholder: false, not_evaluated: notEvaluated,
+  }));
+  return {
+    ...build_insights_envelope(cards, new Date(windowStart).toISOString(), new Date(end).toISOString(),
+      new Date(start).toISOString(), new Date(windowStart).toISOString(), windowHours, baselineHours),
+    unevaluated_detectors: cards.map(({ id }) => ({ id, ...notEvaluated })),
+  };
+}
+
+function selectInsightBucketMs(totalHours: number): number {
+  if (totalHours <= 2) return 60_000;
+  if (totalHours <= 12) return 300_000;
+  if (totalHours <= 48) return 900_000;
+  if (totalHours <= 168) return 3_600_000;
+  if (totalHours <= 720) return 14_400_000;
+  return 86_400_000;
+}
+
+export async function queryCloudCacheCollapse(
+  body: CacheCollapseDetailRequest,
+  options: { signal: AbortSignal; maskIps: boolean; engine?: DuckDBReadContext },
+) {
+  const engine = options.engine ?? getDuckDBEngine().readContext();
+  const { end, start, windowStart } = resolveInsightWindow(body);
+  const bucketMs = selectInsightBucketMs((end - start) / 3_600_000);
+  const where = `url = ${duckSqlString(body.url)} AND ts_ms >= ${start} AND ts_ms < ${end}`;
+  const [rates, timelineRows, missRows] = await Promise.all([
+    engine.executeSql(`SELECT
+      COUNT(*) FILTER (WHERE ts_ms >= ${windowStart}) AS w_total,
+      COUNT(*) FILTER (WHERE ts_ms < ${windowStart}) AS b_total,
+      ${["w", "b"].flatMap((side) => ["HIT", "MISS", "PASS"].map((state) =>
+        `COUNT(*) FILTER (WHERE ts_ms ${side === "w" ? ">=" : "<"} ${windowStart} AND starts_with(cache, '${state}')) AS ${side}_${state.toLowerCase() === "hit" ? "hits" : state.toLowerCase()}`,
+      )).join(", ")} FROM requests WHERE ${where}`, [], options.signal),
+    engine.executeSql(`SELECT epoch_ms((ts_ms // ${bucketMs}) * ${bucketMs})::VARCHAR AS bucket,
+      COUNT(*) AS total_requests, COUNT(*) FILTER (WHERE starts_with(cache, 'HIT')) AS real_hits,
+      COUNT(*) FILTER (WHERE starts_with(cache, 'MISS')) AS misses
+      FROM requests WHERE ${where} GROUP BY 1 ORDER BY 1`, [], options.signal),
+    engine.executeSql(`SELECT timestamp::VARCHAR AS timestamp, cache, pop, ip, status FROM requests
+      WHERE ${where} AND ts_ms >= ${windowStart} AND starts_with(cache, 'MISS')
+      ORDER BY ts_ms DESC LIMIT 50`, [], options.signal),
+  ]);
+  type Context = NonNullable<Parameters<typeof handleCacheCollapseDetail>[1]>;
+  return handleCacheCollapseDetail(body, {
+    maskIps: options.maskIps,
+    rates: rates[0] as Context["rates"],
+    timelineRows: timelineRows as Context["timelineRows"],
+    missRows: missRows as Context["missRows"],
+  });
+}

@@ -1,0 +1,2151 @@
+import { parquetMetadata } from "hyparquet";
+import { fetchLanes, rawLaneForBytes } from "../fetch-lanes";
+import type { FileSource } from "./engine";
+import { MissingCloudFileError } from "./file-errors";
+import { Histogram } from "./histogram";
+import { Hll } from "./hll";
+import { fetchManifestWithSummaries, filesOverlapping, type ManifestFile } from "./manifest";
+import { projectedReader } from "./projected-read";
+import {
+  readSummaryColumns, readSummaryProjection, type SummaryProjectionSource, type SummarySpec,
+} from "./summary-projection";
+import {
+  SUMMARY_VERSION,
+  planCoarsestFirst,
+  planCompactsFromWindows,
+  type SummaryUse,
+} from "./summaries";
+
+const FIVE_MINUTES_MS = 300_000;
+const HOUR_MS = 3_600_000;
+const DAY_MS = 86_400_000;
+
+export type TimeInterval = { startMs: number; endMs: number };
+
+export type PrefetchedRollupManifest = {
+  raw: { files: ManifestFile[]; complete: boolean };
+  summaries: { files: ManifestFile[]; complete: boolean };
+  /**
+   * When true, complete day/hour bundles from `summaries` are planned directly
+   * without requiring raw files for bundled intervals; raw files are only
+   * expected for intervals not covered by complete bundles.
+   */
+  summaryFirst?: boolean;
+};
+
+export function mergeTimeIntervals(intervals: readonly TimeInterval[]): TimeInterval[] {
+  const valid = intervals
+    .filter((iv) => iv.endMs > iv.startMs)
+    .sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+  const merged: TimeInterval[] = [];
+  for (const iv of valid) {
+    const prev = merged[merged.length - 1];
+    if (prev && iv.startMs <= prev.endMs) {
+      prev.endMs = Math.max(prev.endMs, iv.endMs);
+    } else {
+      merged.push({ startMs: iv.startMs, endMs: iv.endMs });
+    }
+  }
+  return merged;
+}
+
+function isDayBundle(file: ManifestFile): boolean {
+  return file.kind === "day" || file.key.includes("/day_bundle=");
+}
+
+function isHourBundle(file: ManifestFile): boolean {
+  return (file.kind === "hour" || file.key.includes("/hour_bundle=")) && !file.key.includes("/open_bundle=");
+}
+
+function preferBundle(a: ManifestFile, b: ManifestFile): ManifestFile {
+  const aSources = a.sources ?? 0;
+  const bSources = b.sources ?? 0;
+  if (aSources !== bSources) return aSources > bSources ? a : b;
+  const aRows = a.rows ?? 0;
+  const bRows = b.rows ?? 0;
+  if (aRows !== bRows) return aRows > bRows ? a : b;
+  return a.key >= b.key ? a : b;
+}
+
+/**
+ * Picks non-overlapping complete `day_bundle` and `hour_bundle` summaries
+ * wholly inside `[fromMs, toMs]` and returns the remaining uncovered intervals.
+ */
+export function planBundleCoverage(
+  summaryFiles: readonly ManifestFile[],
+  fromMs: number,
+  toMs: number,
+): { bundles: ManifestFile[]; uncovered: TimeInterval[] } {
+  if (toMs <= fromMs) return { bundles: [], uncovered: [] };
+
+  const daysByStart = new Map<number, ManifestFile>();
+  for (const file of summaryFiles) {
+    if (!isDayBundle(file)) continue;
+    const s = Date.parse(file.start);
+    const e = Date.parse(file.end);
+    if (!Number.isFinite(s) || !Number.isFinite(e) || e <= s) continue;
+    if (s < fromMs || e > toMs) continue;
+    if (s % DAY_MS !== 0 || e - s !== DAY_MS) continue;
+    const prev = daysByStart.get(s);
+    daysByStart.set(s, prev ? preferBundle(prev, file) : file);
+  }
+
+  const hoursByStart = new Map<number, ManifestFile>();
+  for (const file of summaryFiles) {
+    if (!isHourBundle(file)) continue;
+    const s = Date.parse(file.start);
+    const e = Date.parse(file.end);
+    if (!Number.isFinite(s) || !Number.isFinite(e) || e <= s) continue;
+    if (s < fromMs || e > toMs) continue;
+    if (s % HOUR_MS !== 0 || e - s !== HOUR_MS) continue;
+    const dayStart = Math.floor(s / DAY_MS) * DAY_MS;
+    if (daysByStart.has(dayStart)) continue;
+    const prev = hoursByStart.get(s);
+    hoursByStart.set(s, prev ? preferBundle(prev, file) : file);
+  }
+
+  const bundles = [...daysByStart.values(), ...hoursByStart.values()].sort(
+    (a, b) => Date.parse(a.start) - Date.parse(b.start),
+  );
+
+  const uncovered: TimeInterval[] = [];
+  let cursor = fromMs;
+  for (const b of bundles) {
+    const s = Date.parse(b.start);
+    const e = Date.parse(b.end);
+    if (s > cursor) uncovered.push({ startMs: cursor, endMs: s });
+    cursor = Math.max(cursor, e);
+  }
+  if (cursor < toMs) uncovered.push({ startMs: cursor, endMs: toMs });
+
+  return { bundles, uncovered };
+}
+
+  /** Latency histograms per row, in microseconds (summary.rs `HIST_COLS`). */
+export type RollupHists = {
+  ttfb: Histogram | null;
+  elapsed: Histogram | null;
+  rtt: Histogram | null;
+  ottfb: Histogram | null;
+  ottlb: Histogram | null;
+  /** Origin bytes (`origin` rows only), not microseconds. */
+  obytes: Histogram | null;
+  /** `elapsed - ottlb` (`origin` rows only); negative values are underflow. */
+  overhead: Histogram | null;
+};
+
+/** HLL++ path sketches kept per IP in `ins_ip/ip_win` rows. */
+export type RollupSketches = {
+  authPath: Hll | null;
+  notFoundPath: Hll | null;
+};
+
+/**
+ * Exact sums for one dimension value or series bucket, as summary.rs writes
+ * them: `status5xx` is 500-599, `errors` is status >= 400 or 0, `cacheHits`
+ * counts HIT and HIT-STALE, `rtt*` is the coalesced client RTT in µs and
+ * `ploss*` the coalesced packet loss. Series rows carry no `errors`,
+ * `cacheHits`, latency, origin or TCP sums beyond RTT and loss (`city` rows add
+ * coordinates). The `transport`, `origin`, `urls` and `quality` groups carry
+ * their own subsets (see `Rollup.groups`).
+ */
+export type RollupAgg = {
+  requests: number;
+  count: number;
+  errors: number;
+  status5xx: number;
+  cacheHits: number;
+  hitRequests: number;
+  respBytes: number;
+  latUsSum: number;
+  latUsCount: number;
+  ost5xx: number;
+  ostTotal: number;
+  rttSum: number;
+  rttCount: number;
+  plossSum: number;
+  plossCount: number;
+  cwndSum: number;
+  cwndCount: number;
+  rttvarSum: number;
+  rttvarCount: number;
+  retrans: number;
+  latSum: number;
+  lonSum: number;
+  geoCount: number;
+  missRequests: number;
+  passRequests: number;
+  deliverySum: number;
+  deliveryCount: number;
+  elapsedSum: number;
+  elapsedCount: number;
+  /** `quality` rows: response bits per elapsed µs, over rows with an elapsed above 0. */
+  throughputSum: number;
+  throughputCount: number;
+  /** `ins_ip/ip_win` rows: requests on auth paths and total requests from this IP. */
+  authAttempts: number;
+  ipTotalReqs: number;
+  /** AS name for `asn` values (the smallest seen), or DMA metro code string for `series5/city`. */
+  label: string | null;
+  hists: RollupHists;
+  sketches: RollupSketches;
+  /** Clone-safe serialized `hists.elapsed` used when `insightsBaselineRollup` crosses a worker boundary. */
+  elapsedHist?: Uint8Array | null;
+  /** Clone-safe serialized `hists.overhead` used when `insightsBaselineRollup` crosses a worker boundary. */
+  overheadHist?: Uint8Array | null;
+};
+
+export type Rollup = {
+  /** Lowest valid request sampling probability represented by this rollup. */
+  minSampleProb?: number;
+  /** `dims` rows: dimension (pop, oip, edge, backend, country, region, asn, city, proto) → value → sums. */
+  dims: Map<string, Map<string, RollupAgg>>;
+  /**
+   * `series5` rows: field (overall, proto, asn, origin, city) → value → bucket start ms → sums.
+   * `origin` and `city` are newer than some summaries: check `present` before reading them.
+   */
+  series: Map<string, Map<string, Map<number, RollupAgg>>>;
+  /** The coarsest series bucket merged: 5 minutes, or an hour once a day bundle is in. */
+  seriesStepMs: number;
+  /**
+   * `series1` rows, like `series` per minute: `origin` only. Window summaries and hour bundles
+   * carry them, day bundles don't: check `present` (`series1/origin`) before reading them.
+   */
+  series1?: Map<string, Map<string, Map<number, RollupAgg>>>;
+  /** `all_fields` rows: field → value → row count; null values are not counted, '' is. */
+  fields: Map<string, Map<string, number>>;
+  /** `all_fields_ip` rows: field → value → distinct-IP HLL++ sketch. */
+  fieldIpSketches?: Map<string, Map<string, Hll>>;
+  /** Clone-safe serialized `fieldIpSketches` used when `insightsBaselineRollup` crosses a worker boundary. */
+  fieldIpSketchBytes?: Map<string, Map<string, Uint8Array>>;
+  /**
+   * `group/field` (e.g. `dims/asn`, `series5/asn`, `all_fields/ua`) where some source
+   * cut values to its top K: kept counts there are lower bounds and cut values are absent.
+   */
+  truncated: Set<string>;
+  /** `overview` waterfall sums in ms over rows with both TTFB and elapsed (absent before any overview row). */
+  waterfall?: RollupWaterfall;
+  /** `overview` request, byte and exact HIT/MISS elapsed sums (absent before any overview row). */
+  overview?: RollupOverview;
+  /** `assets` rows: JSON `[asset_type, cache, encoding]` → sums (absent before any assets row). */
+  assets?: Map<string, RollupAsset>;
+  /** `transport`, `origin`, `urls` and `quality` rows: group → field → value → sums; read them through `rollupGroup`. */
+  groups?: Map<string, Map<string, Map<string, RollupAgg>>>;
+  /**
+   * `group/field` with a `dim_totals` row in every merged file. Summaries written before a
+   * group or field existed lack the row, so its data is unknown there, not zero.
+   */
+  present?: Set<string>;
+  /** `sample` rows: up to `SAMPLE_K` rows with a TTFB per file, by `sample_key`. */
+  samples?: RollupSample[];
+  /**
+   * The groups decoded, when a spec limited them (every group otherwise).
+   * Outside production, reading any other group throws rather than reading
+   * as "no rows" or "summary predates rows"; columns the spec left out read
+   * as NaN sums, null labels and null histograms.
+   */
+  loaded?: ReadonlySet<string>;
+  /** `value` rows: field → value → UTC day start ms → sums (absent before any value row). */
+  value?: Map<string, Map<string, Map<number, RollupValue>>>;
+  /** `value` `dim_totals` counts: field → requests over every value, kept or cut. */
+  valueTotals?: Map<string, number>;
+  /** `bins` `dim_totals` counts: field → requests (e.g. `verified_bot`). */
+  binsTotals?: Map<string, number>;
+};
+
+/**
+ * One /fastly-value `value` row: requests, plus per field the body bytes over rows with a body
+ * (`cache`, `io`), elapsed µs over rows with one (`cache`), Image Optimizer bytes (`io_both`)
+ * and input/output ratios over rows with output bytes (`io_pair`).
+ */
+export type RollupValue = {
+  requests: number;
+  respBytes: number;
+  bytesCount: number;
+  elapsedSum: number;
+  elapsedCount: number;
+  ioIn: number;
+  ioOut: number;
+  ratioSum: number;
+  ratioCount: number;
+};
+
+const VALUE_COLUMNS = {
+  requests: "requests",
+  respBytes: "resp_bytes_sum",
+  bytesCount: "count",
+  elapsedSum: "elapsed_sum",
+  elapsedCount: "elapsed_count",
+  ioIn: "io_in_sum",
+  ioOut: "io_out_sum",
+  ratioSum: "ratio_sum",
+  ratioCount: "ratio_count",
+} as const;
+const VALUE_KEYS = Object.keys(VALUE_COLUMNS) as (keyof RollupValue)[];
+
+function addValue(
+  into: Map<string, Map<string, Map<number, RollupValue>>>,
+  field: string,
+  value: string,
+  day: number,
+  sums: RollupValue,
+) {
+  const values = into.get(field) ?? new Map<string, Map<number, RollupValue>>();
+  into.set(field, values);
+  const days = values.get(value) ?? new Map<number, RollupValue>();
+  values.set(value, days);
+  days.set(day, addSums(days.get(day), sums, VALUE_KEYS));
+}
+
+/** One `sample` row: a raw row with a TTFB, picked by its hashed `key`. */
+export type RollupSample = {
+  key: bigint;
+  tsMs: number;
+  cache: string | null;
+  ttfbS: number;
+  ottfbUs?: number | null;
+  elapsedUs: number | null;
+  rttUs: number | null;
+};
+
+/** Groups whose rows `decodeRollup` keeps in `Rollup.groups`. */
+const KEYED_GROUPS = new Set(["transport", "origin", "urls", "quality", "ins_url", "ins_ip", "ins_lat", "ins_asn", "shield_routes", "filtered_rollups"]);
+
+/**
+ * One field of a `transport`, `origin`, `urls` or `quality` group, or null when
+ * some merged summary predates it (raw must answer then).
+ */
+export function rollupGroup(rollup: Rollup, group: string, field: string): Map<string, RollupAgg> | null {
+  assertLoaded(rollup.loaded, group);
+  if (!rollup.present?.has(`${group}/${field}`)) return null;
+  return rollup.groups?.get(group)?.get(field) ?? new Map();
+}
+
+/**
+ * `overview` sums: hit elapsed covers cache HIT, HIT-STALE and HIT-CLUSTER exactly
+ * and miss elapsed cache MISS exactly, each over rows with an elapsed (µs).
+ */
+export type RollupOverview = {
+  requests: number;
+  totalBandwidth: number;
+  hitElapsedSum: number;
+  hitElapsedCount: number;
+  missElapsedSum: number;
+  missElapsedCount: number;
+  threatsBlocked: number;
+};
+
+const OVERVIEW_COLUMNS = {
+  requests: "requests",
+  totalBandwidth: "total_bandwidth_bytes",
+  hitElapsedSum: "hit_elapsed_sum",
+  hitElapsedCount: "hit_elapsed_count",
+  missElapsedSum: "miss_elapsed_sum",
+  missElapsedCount: "miss_elapsed_count",
+  threatsBlocked: "threats_blocked",
+} as const;
+const OVERVIEW_KEYS = Object.keys(OVERVIEW_COLUMNS) as (keyof RollupOverview)[];
+
+/** /assets sums for one asset key: body bytes, TTFB ms, and origin ms over rows with origin time. */
+export type RollupAsset = {
+  requests: number;
+  respBytes: number;
+  ttfbSum: number;
+  originWaitSum: number;
+  originRequests: number;
+};
+
+const ASSET_COLUMNS = {
+  requests: "requests",
+  respBytes: "resp_bytes_sum",
+  ttfbSum: "ttfb_sum",
+  originWaitSum: "origin_wait_sum",
+  originRequests: "origin_requests",
+} as const;
+const ASSET_KEYS = Object.keys(ASSET_COLUMNS) as (keyof RollupAsset)[];
+
+function addSums<T extends Record<string, number>>(into: T | undefined, from: T, keys: readonly (keyof T)[]): T {
+  const out = { ...(into ?? from) };
+  if (into) for (const key of keys) (out[key] as number) += from[key];
+  return out;
+}
+
+export type RollupWaterfall = {
+  count: number;
+  edgeProcessing: number;
+  originWait: number;
+  originDownload: number;
+  clientDownload: number;
+};
+
+const WATERFALL_COLUMNS = {
+  count: "waterfall_count",
+  edgeProcessing: "edge_processing_sum",
+  originWait: "origin_wait_sum",
+  originDownload: "origin_download_sum",
+  clientDownload: "client_download_sum",
+} as const;
+const WATERFALL_KEYS = Object.keys(WATERFALL_COLUMNS) as (keyof RollupWaterfall)[];
+
+function addWaterfall(into: RollupWaterfall | undefined, from: RollupWaterfall): RollupWaterfall {
+  const out = { ...(into ?? from) };
+  if (into) for (const key of WATERFALL_KEYS) out[key] += from[key];
+  return out;
+}
+
+function addFieldCounts(
+  into: Map<string, Map<string, number>>,
+  from: Map<string, Map<string, number>>,
+) {
+  for (const [field, values] of from) {
+    const target = into.get(field) ?? new Map<string, number>();
+    into.set(field, target);
+    for (const [value, count] of values) target.set(value, (target.get(value) ?? 0) + count);
+  }
+}
+
+const SUM_COLUMNS = {
+  requests: "requests",
+  count: "count",
+  errors: "errors",
+  status5xx: "status_5xx",
+  cacheHits: "cache_hits",
+  hitRequests: "hit_requests",
+  respBytes: "resp_bytes_sum",
+  latUsSum: "lat_us_sum",
+  latUsCount: "lat_us_count",
+  ost5xx: "ost_5xx_count",
+  ostTotal: "ost_total_count",
+  rttSum: "rtt_sum",
+  rttCount: "rtt_count",
+  plossSum: "ploss_sum",
+  plossCount: "ploss_count",
+  cwndSum: "cwnd_sum",
+  cwndCount: "cwnd_count",
+  rttvarSum: "rttvar_sum",
+  rttvarCount: "rttvar_count",
+  retrans: "retrans_count",
+  latSum: "lat_sum",
+  lonSum: "lon_sum",
+  geoCount: "geo_count",
+  missRequests: "miss_requests",
+  passRequests: "pass_requests",
+  deliverySum: "delivery_rate_sum",
+  deliveryCount: "delivery_rate_count",
+  elapsedSum: "elapsed_sum",
+  elapsedCount: "elapsed_count",
+  throughputSum: "throughput_sum",
+  throughputCount: "throughput_count",
+  authAttempts: "auth_attempts",
+  ipTotalReqs: "ip_total_reqs",
+} as const;
+type SumKey = keyof typeof SUM_COLUMNS;
+const SUM_KEYS = Object.keys(SUM_COLUMNS) as SumKey[];
+
+const HIST_COLUMNS = {
+  ttfb: "ttfb_hist",
+  elapsed: "elapsed_hist",
+  rtt: "rtt_hist",
+  ottfb: "ottfb_hist",
+  ottlb: "ottlb_hist",
+  obytes: "obytes_hist",
+  overhead: "overhead_hist",
+} as const;
+const HIST_KEYS = Object.keys(HIST_COLUMNS) as (keyof RollupHists)[];
+
+const SKETCH_COLUMNS = {
+  authPath: "auth_path_sketch",
+  notFoundPath: "not_found_path_sketch",
+} as const;
+const SKETCH_KEYS = Object.keys(SKETCH_COLUMNS) as (keyof RollupSketches)[];
+
+/** An aggregate of no rows: zero sums, no label, no histograms. */
+export function emptyAgg(): RollupAgg {
+  return {
+    requests: 0,
+    count: 0,
+    errors: 0,
+    status5xx: 0,
+    cacheHits: 0,
+    hitRequests: 0,
+    respBytes: 0,
+    latUsSum: 0,
+    latUsCount: 0,
+    ost5xx: 0,
+    ostTotal: 0,
+    rttSum: 0,
+    rttCount: 0,
+    plossSum: 0,
+    plossCount: 0,
+    cwndSum: 0,
+    cwndCount: 0,
+    rttvarSum: 0,
+    rttvarCount: 0,
+    retrans: 0,
+    latSum: 0,
+    lonSum: 0,
+    geoCount: 0,
+    missRequests: 0,
+    passRequests: 0,
+    deliverySum: 0,
+    deliveryCount: 0,
+    elapsedSum: 0,
+    elapsedCount: 0,
+    throughputSum: 0,
+    throughputCount: 0,
+    authAttempts: 0,
+    ipTotalReqs: 0,
+    label: null,
+    hists: {
+      ttfb: null,
+      elapsed: null,
+      rtt: null,
+      ottfb: null,
+      ottlb: null,
+      obytes: null,
+      overhead: null,
+    },
+    sketches: {
+      authPath: null,
+      notFoundPath: null,
+    },
+  };
+}
+
+/** Adds `from` into `into`; histograms and sketches are copied, never shared. */
+function addAgg(into: RollupAgg, from: RollupAgg) {
+  for (const key of SUM_KEYS) into[key] += from[key];
+  if (from.label !== null && (into.label === null || from.label < into.label)) {
+    into.label = from.label;
+  }
+  for (const key of HIST_KEYS) {
+    const h = from.hists[key];
+    if (!h) continue;
+    const target = (into.hists[key] ??= new Histogram());
+    target.merge(h);
+  }
+  for (const key of SKETCH_KEYS) {
+    const sk = from.sketches?.[key];
+    if (!sk) continue;
+    const target = into.sketches[key];
+    if (target) target.merge(sk);
+    else into.sketches[key] = sk.clone();
+  }
+}
+
+const num = (value: unknown) =>
+  typeof value === "bigint" ? Number(value) : typeof value === "number" ? value : 0;
+
+export function bucketMs(value: unknown): number | null {
+  if (value instanceof Date) return value.getTime();
+  if (typeof value === "bigint") return Number(value);
+  if (typeof value === "number") return value;
+  return null;
+}
+
+const GUARDED = process.env.NODE_ENV !== "production";
+
+function assertLoaded(loaded: ReadonlySet<string> | undefined, group: string) {
+  if (GUARDED && loaded && !loaded.has(group)) throw new Error(`Summary group ${group} was not loaded`);
+}
+
+/** A container of a group the spec did not load: any read throws. */
+class UnloadedMap<K, V> extends Map<K, V> {
+  constructor(private readonly group: string) {
+    super();
+  }
+
+  private fail(): never {
+    throw new Error(`Summary group ${this.group} was not loaded`);
+  }
+
+  override get(): V | undefined {
+    return this.fail();
+  }
+
+  override has(): boolean {
+    return this.fail();
+  }
+
+  override get size(): number {
+    return this.fail();
+  }
+
+  override forEach(): void {
+    this.fail();
+  }
+
+  override entries(): MapIterator<[K, V]> {
+    return this.fail();
+  }
+
+  override keys(): MapIterator<K> {
+    return this.fail();
+  }
+
+  override values(): MapIterator<V> {
+    return this.fail();
+  }
+
+  override [Symbol.iterator](): MapIterator<[K, V]> {
+    return this.fail();
+  }
+}
+
+/** `group/field` keys: membership throws unless both the group and the group recording them were loaded. */
+class GuardedKeys extends Set<string> {
+  constructor(values: Iterable<string>, private readonly check: (key: string) => void) {
+    super(values);
+  }
+
+  override has(key: string): boolean {
+    this.check(key);
+    return super.has(key);
+  }
+}
+
+const groupOf = (key: string) => key.slice(0, key.indexOf("/"));
+
+/**
+ * Applies `loaded` to `rollup` (see `Rollup.loaded`). Guarded containers
+ * structured-clone as plain ones, and the guarded properties are not
+ * enumerable, so a posted rollup clones without throwing.
+ */
+function guard(rollup: Rollup, loaded: ReadonlySet<string> | undefined): Rollup {
+  if (!loaded) return rollup;
+  rollup.loaded = loaded;
+  if (!GUARDED) return rollup;
+  if (!loaded.has("dims")) rollup.dims = new UnloadedMap("dims");
+  if (!loaded.has("series5")) rollup.series = new UnloadedMap("series5");
+  if (!loaded.has("all_fields")) rollup.fields = new UnloadedMap("all_fields");
+  rollup.present = new GuardedKeys(rollup.present ?? [], (key) => {
+    const group = groupOf(key);
+    assertLoaded(loaded, group);
+    assertLoaded(loaded, group === "all_fields_ip" ? "field_ip_totals" : "dim_totals");
+  });
+  rollup.truncated = new GuardedKeys(rollup.truncated, (key) => {
+    const group = groupOf(key);
+    assertLoaded(loaded, group);
+    assertLoaded(loaded, group === "all_fields" ? "field_totals" : "dim_totals");
+  });
+  const unloaded = (property: keyof Rollup, ...needs: string[]) => {
+    if (needs.every((group) => loaded.has(group))) return;
+    Object.defineProperty(rollup, property, {
+      configurable: true,
+      enumerable: false,
+      get: () => needs.forEach((group) => assertLoaded(loaded, group)),
+    });
+  };
+  unloaded("waterfall", "overview");
+  unloaded("overview", "overview");
+  unloaded("assets", "assets");
+  unloaded("samples", "sample");
+  unloaded("series1", "series1");
+  unloaded("value", "value");
+  unloaded("valueTotals", "value", "dim_totals");
+  unloaded("binsTotals", "dim_totals");
+  unloaded("fieldIpSketches", "all_fields_ip");
+  return rollup;
+}
+
+/** A guarded property's value without tripping its guard (undefined when its group was not loaded). */
+const own = <K extends keyof Rollup>(rollup: Rollup, property: K): Rollup[K] | undefined => {
+  const descriptor = Object.getOwnPropertyDescriptor(rollup, property);
+  return descriptor && "value" in descriptor ? descriptor.value : undefined;
+};
+
+/**
+ * Decodes the rollup groups of a v3 window summary or bundle, or returns null
+ * for any other format version so the caller reads raw Parquet instead.
+ * `seriesStepMs` is the file's `series5` bucket: an hour for day bundles.
+ */
+export async function decodeRollup(
+  bytes: ArrayBuffer | readonly ArrayBuffer[],
+  seriesStepMs: number,
+  /** Decode only these groups and columns (`parts` from `readSummaryProjection` may hold more). */
+  spec?: SummarySpec,
+): Promise<Rollup | null> {
+  const parts = Array.isArray(bytes) ? bytes : [bytes as ArrayBuffer];
+  const metas = parts.map((part) => parquetMetadata(part));
+  const version = metas[0].key_value_metadata?.find(
+    (kv) => kv.key === "flp_summary",
+  )?.value;
+  if (version !== SUMMARY_VERSION) return null;
+  const sumNames = Object.values(SUM_COLUMNS);
+  const read = (names: string[]) => (spec ? names.filter((name) => spec.columns.has(name)) : names);
+  const textWanted = read([...new Set([
+    "bundle",
+    "bucket",
+    "field",
+    "value",
+    "truncated",
+    "label",
+    "count",
+    "sample_key",
+    "ttfb_sum",
+    "elapsed_us",
+    ...sumNames,
+    ...Object.values(WATERFALL_COLUMNS),
+    ...Object.values(OVERVIEW_COLUMNS),
+    ...Object.values(ASSET_COLUMNS),
+    ...Object.values(VALUE_COLUMNS),
+  ])]);
+  const binaryWanted = read([...Object.values(HIST_COLUMNS), ...Object.values(SKETCH_COLUMNS), "ip_sketch"]);
+  const [{ rows, columns }, binary] = await Promise.all([
+    readSummaryColumns(parts, textWanted, true, spec, metas),
+    binaryWanted.length
+      ? readSummaryColumns(parts, binaryWanted, false, spec, metas)
+      : Promise.resolve({ rows: 0, columns: new Map<string, ArrayLike<unknown>>() }),
+  ]);
+  // A column the spec left out reads as NaN; one the file lacks (an older summary) as 0.
+  const skipped = (name: string) => spec !== undefined && !spec.columns.has(name);
+  const colNum = (name: string, i: number) => {
+    const values = columns.get(name);
+    if (values) return num(values[i]);
+    return skipped(name) ? NaN : 0;
+  };
+  const emptyCol: ArrayLike<unknown> = [];
+  const group = columns.get("bundle") ?? emptyCol;
+  const bucket = columns.get("bucket") ?? emptyCol;
+  const field = columns.get("field") ?? emptyCol;
+  const value = columns.get("value") ?? emptyCol;
+  const truncated = columns.get("truncated") ?? emptyCol;
+  const labelCol = columns.get("label");
+  const countCol = columns.get("count");
+  const countSkipped = !countCol && skipped("count");
+  const ttfbSumCol = columns.get("ttfb_sum");
+  const sampleKeyCol = columns.get("sample_key");
+  const rttSumCol = columns.get("rtt_sum");
+  const elapsedUsCol = columns.get("elapsed_us");
+  const ottfbUsCol = columns.get("ottfb_us");
+
+  const presentSums: [SumKey, ArrayLike<unknown>][] = [];
+  const skippedSumKeys: SumKey[] = [];
+  for (const key of SUM_KEYS) {
+    const colName = SUM_COLUMNS[key];
+    const values = columns.get(colName);
+    if (values) presentSums.push([key, values]);
+    else if (skipped(colName)) skippedSumKeys.push(key);
+  }
+  const presentHists: [keyof RollupHists, ArrayLike<unknown>][] = [];
+  for (const key of HIST_KEYS) {
+    const values = binary.columns.get(HIST_COLUMNS[key]);
+    if (values) presentHists.push([key, values]);
+  }
+  const presentSketches: [keyof RollupSketches, ArrayLike<unknown>][] = [];
+  for (const key of SKETCH_KEYS) {
+    const values = binary.columns.get(SKETCH_COLUMNS[key]);
+    if (values) presentSketches.push([key, values]);
+  }
+  const ipSketchCol = binary.columns.get("ip_sketch");
+  const rollup: Rollup = {
+    dims: new Map(),
+    series: new Map(),
+    seriesStepMs,
+    fields: new Map(),
+    truncated: new Set(),
+    groups: new Map(),
+    present: new Set(),
+  };
+  if (ottfbUsCol) (rollup.present ??= new Set()).add("sample/ottfb_us");
+  const groups = spec?.groups;
+  const allowedFields = spec?.fields;
+  const readAgg = (i: number) => {
+    const agg = emptyAgg();
+    for (let s = 0; s < skippedSumKeys.length; s++) agg[skippedSumKeys[s]] = NaN;
+    for (let s = 0; s < presentSums.length; s++) {
+      const [key, values] = presentSums[s];
+      agg[key] = num(values[i]);
+    }
+    if (labelCol) {
+      const v = labelCol[i];
+      agg.label = typeof v === "string" ? v : null;
+    }
+    for (let h = 0; h < presentHists.length; h++) {
+      const [key, values] = presentHists[h];
+      const blob = values[i];
+      agg.hists[key] = blob instanceof Uint8Array ? Histogram.fromBytes(blob) : null;
+    }
+    for (let s = 0; s < presentSketches.length; s++) {
+      const [key, values] = presentSketches[s];
+      const blob = values[i];
+      agg.sketches[key] = blob instanceof Uint8Array ? Hll.fromBytes(blob) : null;
+    }
+    return agg;
+  };
+  for (let i = 0; i < rows; i++) {
+    const g = group[i];
+    const gStr = String(g);
+    const name = String(field[i] ?? "");
+    if (groups && (!groups.has(gStr)
+      || g === "dim_totals" && !groups.has(String(value[i])))) continue;
+    if (allowedFields) {
+      const fieldGroup = g === "dim_totals"
+        ? String(value[i])
+        : g === "field_totals"
+          ? "all_fields"
+          : g === "field_ip_totals"
+            ? "all_fields_ip"
+            : gStr;
+      const allowed = allowedFields.get(fieldGroup);
+      if (allowed && !allowed.has(name)) continue;
+    }
+    switch (g) {
+      case "dims": {
+        const values = rollup.dims.get(name) ?? new Map<string, RollupAgg>();
+        rollup.dims.set(name, values);
+        const key = String(value[i] ?? "");
+        const agg = values.get(key);
+        if (agg) addAgg(agg, readAgg(i));
+        else values.set(key, readAgg(i));
+        break;
+      }
+      case "series5":
+      case "series1": {
+        const t = bucketMs(bucket[i]);
+        if (t === null) return null;
+        const series = g === "series5" ? rollup.series : (rollup.series1 ??= new Map());
+        const values = series.get(name) ?? new Map();
+        series.set(name, values);
+        const key = String(value[i] ?? "");
+        const buckets: Map<number, RollupAgg> = values.get(key) ?? new Map();
+        values.set(key, buckets);
+        const agg = buckets.get(t);
+        if (agg) addAgg(agg, readAgg(i));
+        else buckets.set(t, readAgg(i));
+        break;
+      }
+      case "dim_totals":
+        rollup.present!.add(`${String(value[i])}/${name}`);
+        if (truncated[i] === true) rollup.truncated.add(`${String(value[i])}/${name}`);
+        if (value[i] === "value") {
+          const totals = (rollup.valueTotals ??= new Map());
+          totals.set(name, (totals.get(name) ?? 0) + colNum("requests", i));
+        } else if (value[i] === "bins") {
+          const totals = (rollup.binsTotals ??= new Map());
+          totals.set(name, (totals.get(name) ?? 0) + colNum("requests", i));
+        }
+        break;
+      case "value": {
+        const t = bucketMs(bucket[i]);
+        if (t === null) return null;
+        const sums = {} as RollupValue;
+        for (const key of VALUE_KEYS) sums[key] = colNum(VALUE_COLUMNS[key], i);
+        addValue((rollup.value ??= new Map()), name, String(value[i] ?? ""), t, sums);
+        break;
+      }
+      case "overview": {
+        const sums = {} as RollupWaterfall;
+        for (const key of WATERFALL_KEYS) sums[key] = colNum(WATERFALL_COLUMNS[key], i);
+        rollup.waterfall = addWaterfall(rollup.waterfall, sums);
+        const overview = {} as RollupOverview;
+        for (const key of OVERVIEW_KEYS) overview[key] = colNum(OVERVIEW_COLUMNS[key], i);
+        rollup.overview = addSums(rollup.overview, overview, OVERVIEW_KEYS);
+        break;
+      }
+      case "assets": {
+        const asset = {} as RollupAsset;
+        for (const key of ASSET_KEYS) asset[key] = colNum(ASSET_COLUMNS[key], i);
+        const assets = (rollup.assets ??= new Map());
+        const key = String(value[i] ?? "");
+        assets.set(key, addSums(assets.get(key), asset, ASSET_KEYS));
+        break;
+      }
+      case "all_fields": {
+        const values = rollup.fields.get(name) ?? new Map<string, number>();
+        rollup.fields.set(name, values);
+        const key = String(value[i] ?? "");
+        values.set(key, (values.get(key) ?? 0) + (countCol ? num(countCol[i]) : countSkipped ? NaN : 0));
+        break;
+      }
+      case "field_totals":
+        if (truncated[i] === true) rollup.truncated.add(`all_fields/${name}`);
+        break;
+      case "field_ip_totals":
+        rollup.present!.add(`all_fields_ip/${name}`);
+        break;
+      case "all_fields_ip": {
+        const blob = ipSketchCol?.[i];
+        if (!(blob instanceof Uint8Array)) break;
+        const hll = Hll.fromBytes(blob);
+        if (!hll) break;
+        const root = (rollup.fieldIpSketches ??= new Map());
+        const byVal = root.get(name) ?? new Map<string, Hll>();
+        root.set(name, byVal);
+        const key = String(value[i] ?? "");
+        const held = byVal.get(key);
+        if (held) held.merge(hll);
+        else byVal.set(key, hll);
+        break;
+      }
+      case "sample": {
+        const t = bucketMs(bucket[i]);
+        const ttfb = ttfbSumCol ? ttfbSumCol[i] : skipped("ttfb_sum") ? NaN : undefined;
+        const key = sampleKeyCol ? sampleKeyCol[i] : skipped("sample_key") ? NaN : undefined;
+        if (t === null || ttfb == null || key == null) break;
+        const rtt = rttSumCol ? rttSumCol[i] : skipped("rtt_sum") ? NaN : undefined;
+        const elapsed = elapsedUsCol ? elapsedUsCol[i] : skipped("elapsed_us") ? NaN : undefined;
+        const ottfb = ottfbUsCol ? ottfbUsCol[i] : skipped("ottfb_us") ? NaN : undefined;
+        (rollup.samples ??= []).push({
+          key: typeof key === "bigint" ? key : BigInt(Math.trunc(num(key))),
+          tsMs: t,
+          cache: typeof value[i] === "string" ? (value[i] as string) : null,
+          ttfbS: num(ttfb),
+          ottfbUs: ottfb == null ? null : num(ottfb),
+          elapsedUs: elapsed == null ? null : num(elapsed),
+          rttUs: rtt == null ? null : num(rtt),
+        });
+        break;
+      }
+      default:
+        if (KEYED_GROUPS.has(String(g))) {
+          addKeyed(rollup.groups!, String(g), name, String(value[i] ?? ""), readAgg(i), false);
+        }
+    }
+  }
+  return guard(rollup, groups);
+}
+
+function addKeyed(
+  into: Map<string, Map<string, Map<string, RollupAgg>>>,
+  group: string,
+  field: string,
+  value: string,
+  agg: RollupAgg,
+  copy = true,
+) {
+  const fields = into.get(group) ?? new Map<string, Map<string, RollupAgg>>();
+  into.set(group, fields);
+  const values = fields.get(field) ?? new Map<string, RollupAgg>();
+  fields.set(field, values);
+  const target = values.get(value);
+  if (target) addAgg(target, agg);
+  else values.set(value, copy ? sumAggs([agg]) : agg);
+}
+
+/**
+ * Sums rollups into new aggregates; the inputs (often cached) are not changed.
+ * With `keys`, only those `group/field` keys (`dims/city`, `series5/overall`,
+ * `all_fields/ua`, `ins_url/url`...) are kept, and no other rows.
+ */
+export function mergeRollups(rollups: readonly Rollup[], keys?: ReadonlySet<string>): Rollup {
+  const keep = (key: string) => !keys || keys.has(key);
+  const out: Rollup = {
+    dims: new Map(),
+    series: new Map(),
+    seriesStepMs: Math.max(FIVE_MINUTES_MS, ...rollups.map((r) => r.seriesStepMs)),
+    fields: new Map(),
+    truncated: new Set(rollups.flatMap((r) => [...r.truncated]).filter(keep)),
+    groups: new Map(),
+    present: new Set(rollups.length ? [...rollups[0].present ?? []].filter(keep) : []),
+    ...(rollups.some((rollup) => rollup.minSampleProb !== undefined)
+      ? { minSampleProb: Math.min(...rollups.map((rollup) => rollup.minSampleProb ?? 1)) }
+      : {}),
+  };
+  const specced = rollups.flatMap((rollup) => (rollup.loaded ? [rollup.loaded] : []));
+  const loaded = specced.length
+    ? new Set([...specced[0]].filter((group) => specced.every((set) => set.has(group)))) : undefined;
+  const has = (rollup: Rollup, group: string) => !rollup.loaded || rollup.loaded.has(group);
+  for (const rollup of rollups) {
+    for (const key of out.present!) {
+      if (!rollup.present || !Set.prototype.has.call(rollup.present, key)) out.present!.delete(key);
+    }
+    for (const [group, fields] of rollup.groups ?? []) {
+      for (const [field, values] of fields) {
+        if (!keep(`${group}/${field}`)) continue;
+        for (const [value, agg] of values) addKeyed(out.groups!, group, field, value, agg);
+      }
+    }
+    if (keys) {
+      mergeKept(out, rollup, keep, has);
+      continue;
+    }
+    mergeKept(out, rollup, keep, has);
+  }
+  return guard(out, loaded);
+}
+
+function mergeKept(
+  out: Rollup,
+  rollup: Rollup,
+  keep: (key: string) => boolean,
+  has: (rollup: Rollup, group: string) => boolean,
+) {
+  if (has(rollup, "all_fields")) {
+    addFieldCounts(out.fields, new Map([...rollup.fields].filter(([field]) => keep(`all_fields/${field}`))));
+  }
+  for (const [dim, values] of has(rollup, "dims") ? rollup.dims : []) {
+    if (!keep(`dims/${dim}`)) continue;
+    const target = out.dims.get(dim) ?? new Map<string, RollupAgg>();
+    out.dims.set(dim, target);
+    for (const [value, agg] of values) {
+      const into = target.get(value) ?? emptyAgg();
+      target.set(value, into);
+      addAgg(into, agg);
+    }
+  }
+  if (has(rollup, "series5")) addSeries(out.series, rollup.series, (field) => keep(`series5/${field}`));
+  const series1 = own(rollup, "series1");
+  if (series1) addSeries((out.series1 ??= new Map()), series1, (field) => keep(`series1/${field}`));
+  if (keep("overview")) {
+    const overview = own(rollup, "overview");
+    if (overview) out.overview = addSums(out.overview, overview, OVERVIEW_KEYS);
+  }
+  if (keep("assets/asset")) {
+    const assets = own(rollup, "assets");
+    if (assets) {
+      const into = (out.assets ??= new Map());
+      for (const [key, asset] of assets) into.set(key, addSums(into.get(key), asset, ASSET_KEYS));
+    }
+  }
+  for (const [field, values] of own(rollup, "value") ?? []) {
+    if (!keep(`value/${field}`)) continue;
+    for (const [value, days] of values) {
+      for (const [day, sums] of days) addValue((out.value ??= new Map()), field, value, day, sums);
+    }
+  }
+  for (const [field, n] of own(rollup, "valueTotals") ?? []) {
+    if (!keep(`value/${field}`)) continue;
+    const totals = (out.valueTotals ??= new Map());
+    totals.set(field, (totals.get(field) ?? 0) + n);
+  }
+  for (const [field, n] of own(rollup, "binsTotals") ?? []) {
+    if (!keep(`bins/${field}`)) continue;
+    const totals = (out.binsTotals ??= new Map());
+    totals.set(field, (totals.get(field) ?? 0) + n);
+  }
+  if (keep("overview/waterfall")) {
+    const waterfall = own(rollup, "waterfall");
+    if (waterfall) out.waterfall = addWaterfall(out.waterfall, waterfall);
+  }
+  if (keep("sample")) {
+    const samples = own(rollup, "samples");
+    if (samples) (out.samples ??= []).push(...samples);
+  }
+  const fieldIpSketches = own(rollup, "fieldIpSketches");
+  if (fieldIpSketches) {
+    const targetRoot = (out.fieldIpSketches ??= new Map<string, Map<string, Hll>>());
+    for (const [field, values] of fieldIpSketches) {
+      if (!keep(`all_fields_ip/${field}`)) continue;
+      const targetByVal = targetRoot.get(field) ?? new Map<string, Hll>();
+      targetRoot.set(field, targetByVal);
+      for (const [v, hll] of values) {
+        const held = targetByVal.get(v);
+        if (held) held.merge(hll);
+        else targetByVal.set(v, hll.clone());
+      }
+    }
+  }
+}
+
+function addSeries(
+  out: Map<string, Map<string, Map<number, RollupAgg>>>,
+  series: Map<string, Map<string, Map<number, RollupAgg>>>,
+  keep: (field: string) => boolean,
+) {
+  for (const [field, values] of series) {
+    if (!keep(field)) continue;
+    const target = out.get(field) ?? new Map();
+    out.set(field, target);
+    for (const [value, buckets] of values) {
+      const byBucket: Map<number, RollupAgg> = target.get(value) ?? new Map();
+      target.set(value, byBucket);
+      for (const [t, agg] of buckets) {
+        const into = byBucket.get(t) ?? emptyAgg();
+        byBucket.set(t, into);
+        addAgg(into, agg);
+      }
+    }
+  }
+}
+
+/**
+ * Sums one `series5` (or per-minute `series1`) field into `bucketMs` buckets aligned to the
+ * epoch, as the raw queries' `floor(ts_ms / bucketMs)` does, or returns null when `bucketMs`
+ * is not a whole number of the rollup's steps (raw rows must answer then).
+ */
+export function rebucketSeries(
+  rollup: Rollup,
+  field: string,
+  bucketMs: number,
+  group: "series5" | "series1" = "series5",
+): Map<string, Map<number, RollupAgg>> | null {
+  const minutes = group === "series1";
+  if (bucketMs % (minutes ? 60_000 : rollup.seriesStepMs) !== 0) return null;
+  const out = new Map<string, Map<number, RollupAgg>>();
+  for (const [value, buckets] of (minutes ? rollup.series1 : rollup.series)?.get(field) ?? []) {
+    const target = new Map<number, RollupAgg>();
+    out.set(value, target);
+    for (const [t, agg] of buckets) {
+      const at = Math.floor(t / bucketMs) * bucketMs;
+      const into = target.get(at) ?? emptyAgg();
+      target.set(at, into);
+      addAgg(into, agg);
+    }
+  }
+  return out;
+}
+
+/** Sums aggregates into a new one (e.g. a whole series, or several dimension values). */
+export function sumAggs(aggs: Iterable<RollupAgg>): RollupAgg {
+  const out = emptyAgg();
+  for (const agg of aggs) addAgg(out, agg);
+  return out;
+}
+
+export type RollupPlan = {
+  files: SummaryUse[];
+  /** Raw files no summary answers, read whole and clipped to the range (with `residualBytes`). */
+  residual?: ManifestFile[];
+  /** Start of the earliest raw window the summaries (and residual) answer. */
+  dataFromMs: number;
+  /** End of the newest raw window the summaries (and residual) answer; newer data is omitted. */
+  dataThroughMs: number;
+};
+
+/**
+ * Picks the summaries that answer [fromMs, toMs), or null when raw Parquet
+ * must answer instead. A raw window that starts before the range is trimmed
+ * (it is only partly inside). Compacts of the open hour are answered by their
+ * windows' summaries. Plain windows newer than every summary are an open tail
+ * that is omitted only when it spans at most one of those windows (one log
+ * period, a window listed between the raw and summary listings). Any other
+ * file without a summary is a gap, which a rollup would show as zero, so it is
+ * null.
+ *
+ * With `residualBytes`, every raw file no summary answers (one crossing either
+ * edge of the range, an open tail or a gap) is planned as `residual` instead,
+ * for the caller to roll up from raw rows clipped to the range, so the plan is
+ * exact through `toMs`; it is null when their listed sizes sum past the budget.
+ * Summaries only claim raw files they hold every row of (by identity and row
+ * count), so no row is counted by both.
+ */
+export function planRollup(
+  rawFiles: readonly ManifestFile[],
+  summaryFiles: readonly ManifestFile[],
+  fromMs: number,
+  toMs: number,
+  options: { residualBytes?: number } = {},
+): RollupPlan | null {
+  const raw = filesOverlapping([...rawFiles], fromMs, toMs);
+  const coarse = planCoarsestFirst(raw, summaryFiles, fromMs, toMs);
+  const used = new Set(coarse.summaries.map((use) => use.file.key));
+  const compacted = planCompactsFromWindows(
+    coarse.raw,
+    summaryFiles.filter((file) => !used.has(file.key)),
+    fromMs,
+    toMs,
+  );
+  const plan = {
+    summaries: [...coarse.summaries, ...compacted.summaries],
+    raw: compacted.raw,
+  };
+  if (options.residualBytes !== undefined) {
+    const residual = plan.raw;
+    if (!plan.summaries.length && !residual.length) return null;
+    const bytes = residual.reduce((sum, file) => sum + (file.size >= 0 ? file.size : Infinity), 0);
+    if (bytes > options.residualBytes) return null;
+    const spans = [
+      ...plan.summaries.flatMap((use) => use.covers).map((f) => [Date.parse(f.start), Date.parse(f.end)]),
+      ...residual.map((f) => [Math.max(fromMs, Date.parse(f.start)), Math.min(toMs, Date.parse(f.end))]),
+    ];
+    return {
+      files: plan.summaries,
+      residual,
+      dataFromMs: Math.min(...spans.map(([start]) => start)),
+      dataThroughMs: Math.max(...spans.map(([, end]) => end)),
+    };
+  }
+  if (!plan.summaries.length) return null;
+  const covered = plan.summaries.flatMap((use) => use.covers);
+  const dataFromMs = Math.min(...covered.map((f) => Date.parse(f.start)));
+  const dataThroughMs = Math.max(...covered.map((f) => Date.parse(f.end)));
+  let trimmedHeadEndMs = -Infinity;
+  for (const s of summaryFiles) {
+    if (!isHourBundle(s) && !isDayBundle(s)) continue;
+    const sStart = Date.parse(s.start);
+    const sEnd = Date.parse(s.end);
+    if (sStart < fromMs && sEnd > fromMs && sEnd <= dataFromMs) {
+      trimmedHeadEndMs = Math.max(trimmedHeadEndMs, sEnd);
+    }
+  }
+  let tailEndMs = dataThroughMs;
+  let windowMs = 0;
+  for (const file of plan.raw) {
+    const start = Date.parse(file.start);
+    const end = Date.parse(file.end);
+    if (start < fromMs) {
+      if (end > dataFromMs) return null;
+    } else if (end <= trimmedHeadEndMs) {
+      continue;
+    } else if (start < dataThroughMs || !file.key.includes("/window=")) {
+      return null;
+    } else {
+      tailEndMs = Math.max(tailEndMs, Math.min(end, toMs));
+      windowMs = Math.max(windowMs, end - start);
+    }
+  }
+  const maxTailMs = toMs - fromMs >= HOUR_MS ? Math.max(windowMs, FIVE_MINUTES_MS) : windowMs;
+  if (tailEndMs - dataThroughMs > maxTailMs) return null;
+  return { files: plan.summaries, dataFromMs, dataThroughMs };
+}
+
+function planSummaryFirstRollup(
+  rawFiles: ManifestFile[],
+  summaryFiles: ManifestFile[],
+  fromMs: number,
+  toMs: number,
+  options: { residualBytes?: number } = {},
+): RollupPlan | null {
+  const { bundles, uncovered } = planBundleCoverage(summaryFiles, fromMs, toMs);
+  if (!bundles.length) {
+    return planRollup(rawFiles, summaryFiles, fromMs, toMs, options);
+  }
+  const files: SummaryUse[] = bundles.map((file) => ({ file, covers: [file] }));
+  const residual: ManifestFile[] = [];
+  let residualBytesUsed = 0;
+  let dataFromMs = Math.min(...bundles.map((f) => Date.parse(f.start)));
+  let dataThroughMs = Math.max(...bundles.map((f) => Date.parse(f.end)));
+
+  for (const iv of uncovered) {
+    const ivRaw = filesOverlapping(rawFiles, iv.startMs, iv.endMs);
+    if (!ivRaw.length) continue;
+    const ivSummaries = filesOverlapping(summaryFiles, iv.startMs, iv.endMs);
+    const remainingBytes =
+      options.residualBytes !== undefined
+        ? Math.max(0, options.residualBytes - residualBytesUsed)
+        : undefined;
+    const subPlan = planRollup(
+      ivRaw,
+      ivSummaries,
+      iv.startMs,
+      iv.endMs,
+      remainingBytes !== undefined ? { residualBytes: remainingBytes } : {},
+    );
+    if (!subPlan) return null;
+    files.push(...subPlan.files);
+    if (subPlan.residual?.length) {
+      for (const rf of subPlan.residual) {
+        residual.push(rf);
+        residualBytesUsed += rf.size >= 0 ? rf.size : Infinity;
+      }
+      if (options.residualBytes !== undefined && residualBytesUsed > options.residualBytes) {
+        return null;
+      }
+    }
+    dataFromMs = Math.min(dataFromMs, subPlan.dataFromMs);
+    dataThroughMs = Math.max(dataThroughMs, subPlan.dataThroughMs);
+  }
+
+  return {
+    files,
+    ...(residual.length ? { residual } : {}),
+    dataFromMs,
+    dataThroughMs,
+  };
+}
+
+export type RollupResult = {
+  rollup: Rollup;
+  dataFromMs: number;
+  dataThroughMs: number;
+  /** Earliest-start to latest-end ms across files that lacked a `group/field` present in other files. */
+  missingRanges?: Map<string, { startMs: number; endMs: number }>;
+};
+
+type RollupSource = Pick<FileSource, "fetchJson"> & SummaryProjectionSource;
+
+/**
+ * Rolls up the raw rows no summary answers (see `planRollup`), so a range
+ * whose edges cut through bundled hours stays exact. The merged result holds
+ * only `keys`, the `group/field` keys the residual computes exactly.
+ */
+export type RollupResidual = {
+  /** Distinguishes cached results. */
+  id: string;
+  /** The raw columns `accumulate` reads. */
+  columns: readonly string[];
+  /** Largest summed listed size of residual raw files worth reading; more answers null. */
+  maxBytes: number;
+  keys: ReadonlySet<string>;
+  /** Adds decoded raw files' rows with a timestamp in [fromMs, toMs), one file at a time. */
+  accumulate(fromMs: number, toMs: number): {
+    add(file: ArrayBuffer): Promise<void>;
+    finish(): Rollup;
+  };
+};
+
+const DECODED_LIMIT = 1024;
+const MERGED_LIMIT = 32;
+const RESIDUAL_READ_CONCURRENCY = 4;
+let rollupEpoch = 0;
+
+export function rollupCacheEpoch(): number {
+  return rollupEpoch;
+}
+type SharedRollup = {
+  controller: AbortController;
+  waiters: number;
+  settled: boolean;
+  promise: Promise<RollupResult | null>;
+};
+const decoded = new Map<string, Promise<Rollup | null>>();
+const mergedResults = new Map<string, RollupResult>();
+const inflight = new Map<string, SharedRollup>();
+const inflightMerged = new Map<string, Promise<RollupResult | null>>();
+const activeRollupControllers = new Set<AbortController>();
+
+export function clearRollupQueryCache(): void {
+  rollupEpoch += 1;
+  for (const controller of activeRollupControllers) {
+    controller.abort(new DOMException("The operation was aborted.", "AbortError"));
+  }
+  activeRollupControllers.clear();
+  for (const shared of inflight.values()) {
+    shared.controller.abort(
+      new DOMException("The operation was aborted.", "AbortError"),
+    );
+  }
+  inflight.clear();
+  inflightMerged.clear();
+  decoded.clear();
+  mergedResults.clear();
+}
+
+const DECODED_ROLLUP_CACHE_VERSION = "decoded-rollup-v2";
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = "";
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+  return btoa(binary);
+}
+
+function base64ToBytes(encoded: string): Uint8Array {
+  const binary = atob(encoded);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
+  return out;
+}
+
+type EncodedAgg = {
+  s?: Record<string, number | null>;
+  l?: string;
+  h?: Partial<Record<keyof RollupHists, string>>;
+  sk?: Partial<Record<keyof RollupSketches, string>>;
+};
+
+type EncodedRollup = {
+  v: 1 | 2 | 3;
+  step: number;
+  minSampleProb?: number;
+  dims?: [string, [string, EncodedAgg][]][];
+  series?: [string, [string, [number, EncodedAgg][]][]][];
+  series1?: [string, [string, [number, EncodedAgg][]][]][];
+  fields?: [string, [string, number | null][]][];
+  fieldIpSketches?: [string, [string, string][]][];
+  truncated: string[];
+  present?: string[];
+  groups?: [string, [string, [string, EncodedAgg][]][]][];
+  waterfall?: Record<string, number | null>;
+  overview?: Record<string, number | null>;
+  assets?: [string, Record<string, number | null>][];
+  samples?: [string, number, string | null, number | null, number | null, number | null, (number | null)?][];
+  value?: [string, [string, [number, Record<string, number | null>][]][]][];
+  valueTotals?: [string, number | null][];
+  binsTotals?: [string, number | null][];
+};
+
+const encodeNum = (n: number): number | null => (Number.isNaN(n) ? null : n);
+const decodeNum = (n: number | null | undefined): number => (n === null ? NaN : (n ?? 0));
+
+function encodeAgg(agg: RollupAgg): EncodedAgg {
+  const out: EncodedAgg = {};
+  let sums: Record<string, number | null> | undefined;
+  for (let i = 0; i < SUM_KEYS.length; i++) {
+    const key = SUM_KEYS[i];
+    const v = agg[key];
+    if (v !== 0) {
+      sums ??= {};
+      sums[key] = encodeNum(v);
+    }
+  }
+  if (sums) out.s = sums;
+  if (agg.label !== null) out.l = agg.label;
+  let hists: Partial<Record<keyof RollupHists, string>> | undefined;
+  for (let i = 0; i < HIST_KEYS.length; i++) {
+    const key = HIST_KEYS[i];
+    const hist = agg.hists[key];
+    if (hist) {
+      const bytes = hist.toBytes();
+      if (bytes) {
+        hists ??= {};
+        hists[key] = bytesToBase64(bytes);
+      }
+    }
+  }
+  if (hists) out.h = hists;
+  let sketches: Partial<Record<keyof RollupSketches, string>> | undefined;
+  for (let i = 0; i < SKETCH_KEYS.length; i++) {
+    const key = SKETCH_KEYS[i];
+    const sk = agg.sketches?.[key];
+    if (sk) {
+      sketches ??= {};
+      sketches[key] = bytesToBase64(sk.toBytes());
+    }
+  }
+  if (sketches) out.sk = sketches;
+  return out;
+}
+
+function decodeAgg(raw: EncodedAgg): RollupAgg {
+  const agg = emptyAgg();
+  if (raw.s) {
+    for (const key of SUM_KEYS) {
+      if (key in raw.s) agg[key] = decodeNum(raw.s[key]);
+    }
+  }
+  if (typeof raw.l === "string") agg.label = raw.l;
+  if (raw.h) {
+    for (const key of HIST_KEYS) {
+      const encoded = raw.h[key];
+      if (typeof encoded === "string") {
+        agg.hists[key] = Histogram.fromBytes(base64ToBytes(encoded));
+      }
+    }
+  }
+  if (raw.sk) {
+    for (const key of SKETCH_KEYS) {
+      const encoded = raw.sk[key];
+      if (typeof encoded === "string") {
+        agg.sketches[key] = Hll.fromBytes(base64ToBytes(encoded));
+      }
+    }
+  }
+  return agg;
+}
+
+function encodeNumsRecord<K extends string>(
+  record: Record<K, number>,
+  keys: readonly K[],
+): Record<string, number | null> {
+  const out: Record<string, number | null> = {};
+  for (const key of keys) out[key] = encodeNum(record[key]);
+  return out;
+}
+
+function decodeNumsRecord<T extends Record<string, number>>(
+  raw: Record<string, number | null>,
+  keys: readonly (keyof T)[],
+): T {
+  const out = {} as T;
+  for (const key of keys) out[key] = decodeNum(raw[key as string]) as T[keyof T];
+  return out;
+}
+
+function encodeSeriesMap(
+  series: Map<string, Map<string, Map<number, RollupAgg>>>,
+): [string, [string, [number, EncodedAgg][]][]][] {
+  const out: [string, [string, [number, EncodedAgg][]][]][] = [];
+  for (const [field, values] of series) {
+    const valList: [string, [number, EncodedAgg][]][] = [];
+    for (const [value, buckets] of values) {
+      const bucketList: [number, EncodedAgg][] = [];
+      for (const [t, agg] of buckets) bucketList.push([t, encodeAgg(agg)]);
+      valList.push([value, bucketList]);
+    }
+    out.push([field, valList]);
+  }
+  return out;
+}
+
+function decodeSeriesMap(
+  raw: [string, [string, [number, EncodedAgg][]][]][],
+): Map<string, Map<string, Map<number, RollupAgg>>> {
+  const out = new Map<string, Map<string, Map<number, RollupAgg>>>();
+  for (const [field, values] of raw) {
+    const valMap = new Map<string, Map<number, RollupAgg>>();
+    for (const [value, buckets] of values) {
+      const bucketMap = new Map<number, RollupAgg>();
+      for (const [t, agg] of buckets) bucketMap.set(t, decodeAgg(agg));
+      valMap.set(value, bucketMap);
+    }
+    out.set(field, valMap);
+  }
+  return out;
+}
+
+export function serializeDecodedRollup(rollup: Rollup): ArrayBuffer {
+  const has = (group: string) => !rollup.loaded || rollup.loaded.has(group);
+  const payload: EncodedRollup = {
+    v: 3,
+    step: rollup.seriesStepMs,
+    truncated: [...Set.prototype.values.call(rollup.truncated)],
+  };
+  if (rollup.minSampleProb !== undefined) payload.minSampleProb = rollup.minSampleProb;
+  if (rollup.present) {
+    payload.present = [...Set.prototype.values.call(rollup.present)];
+  }
+  if (has("dims") && rollup.dims.size > 0) {
+    payload.dims = [...rollup.dims].map(([dim, values]) => [
+      dim,
+      [...values].map(([v, agg]) => [v, encodeAgg(agg)]),
+    ]);
+  }
+  if (has("series5") && rollup.series.size > 0) {
+    payload.series = encodeSeriesMap(rollup.series);
+  }
+  const series1 = own(rollup, "series1");
+  if (series1 && series1.size > 0) {
+    payload.series1 = encodeSeriesMap(series1);
+  }
+  if (has("all_fields") && rollup.fields.size > 0) {
+    payload.fields = [...rollup.fields].map(([field, values]) => [
+      field,
+      [...values].map(([v, count]) => [v, encodeNum(count)]),
+    ]);
+  }
+  const fieldIpSketches = own(rollup, "fieldIpSketches");
+  if (fieldIpSketches && fieldIpSketches.size > 0) {
+    payload.fieldIpSketches = [...fieldIpSketches].map(([field, values]) => [
+      field,
+      [...values].map(([v, hll]) => [v, bytesToBase64(hll.toBytes())]),
+    ]);
+  }
+  if (rollup.groups && rollup.groups.size > 0) {
+    payload.groups = [...rollup.groups].map(([group, fields]) => [
+      group,
+      [...fields].map(([field, values]) => [
+        field,
+        [...values].map(([v, agg]) => [v, encodeAgg(agg)]),
+      ]),
+    ]);
+  }
+  const waterfall = own(rollup, "waterfall");
+  if (waterfall) payload.waterfall = encodeNumsRecord(waterfall, WATERFALL_KEYS);
+  const overview = own(rollup, "overview");
+  if (overview) payload.overview = encodeNumsRecord(overview, OVERVIEW_KEYS);
+  const assets = own(rollup, "assets");
+  if (assets && assets.size > 0) {
+    payload.assets = [...assets].map(([k, asset]) => [k, encodeNumsRecord(asset, ASSET_KEYS)]);
+  }
+  const samples = own(rollup, "samples");
+  if (samples && samples.length > 0) {
+    payload.samples = samples.map((s) => [
+      s.key.toString(),
+      s.tsMs,
+      s.cache,
+      encodeNum(s.ttfbS),
+      s.elapsedUs === null ? null : encodeNum(s.elapsedUs),
+      s.rttUs === null ? null : encodeNum(s.rttUs),
+      s.ottfbUs == null ? null : encodeNum(s.ottfbUs),
+    ]);
+  }
+  const value = own(rollup, "value");
+  if (value && value.size > 0) {
+    payload.value = [...value].map(([field, values]) => [
+      field,
+      [...values].map(([v, days]) => [
+        v,
+        [...days].map(([day, sums]) => [day, encodeNumsRecord(sums, VALUE_KEYS)]),
+      ]),
+    ]);
+  }
+  const valueTotals = own(rollup, "valueTotals");
+  if (valueTotals && valueTotals.size > 0) {
+    payload.valueTotals = [...valueTotals].map(([k, n]) => [k, encodeNum(n)]);
+  }
+  const binsTotals = own(rollup, "binsTotals");
+  if (binsTotals && binsTotals.size > 0) {
+    payload.binsTotals = [...binsTotals].map(([k, n]) => [k, encodeNum(n)]);
+  }
+  const bytes = new TextEncoder().encode(JSON.stringify(payload));
+  return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+}
+
+export function deserializeDecodedRollup(
+  bytes: ArrayBuffer,
+  spec?: SummarySpec,
+): Rollup | null {
+  let raw: EncodedRollup;
+  try {
+    raw = JSON.parse(new TextDecoder().decode(bytes)) as EncodedRollup;
+  } catch {
+    return null;
+  }
+  if (
+    !raw ||
+    (raw.v !== 1 && raw.v !== 2 && raw.v !== 3) ||
+    typeof raw.step !== "number" ||
+    !Array.isArray(raw.truncated)
+  ) {
+    return null;
+  }
+  const rollup: Rollup = {
+    dims: new Map(),
+    series: new Map(),
+    seriesStepMs: raw.step,
+    fields: new Map(),
+    truncated: new Set(raw.truncated),
+    groups: new Map(),
+    present: new Set(raw.present ?? []),
+    ...(raw.v >= 3 && typeof raw.minSampleProb === "number"
+      ? { minSampleProb: raw.minSampleProb }
+      : {}),
+  };
+  if (raw.dims) {
+    for (const [dim, values] of raw.dims) {
+      const m = new Map<string, RollupAgg>();
+      for (const [v, agg] of values) m.set(v, decodeAgg(agg));
+      rollup.dims.set(dim, m);
+    }
+  }
+  if (raw.series) rollup.series = decodeSeriesMap(raw.series);
+  if (raw.series1) rollup.series1 = decodeSeriesMap(raw.series1);
+  if (raw.fields) {
+    for (const [field, values] of raw.fields) {
+      const m = new Map<string, number>();
+      for (const [v, count] of values) m.set(v, decodeNum(count));
+      rollup.fields.set(field, m);
+    }
+  }
+  if (raw.fieldIpSketches) {
+    const skRoot = new Map<string, Map<string, Hll>>();
+    for (const [field, values] of raw.fieldIpSketches) {
+      const m = new Map<string, Hll>();
+      for (const [v, encoded] of values) {
+        const hll = Hll.fromBytes(base64ToBytes(encoded));
+        if (hll) m.set(v, hll);
+      }
+      skRoot.set(field, m);
+    }
+    rollup.fieldIpSketches = skRoot;
+  }
+  if (raw.groups) {
+    for (const [group, fields] of raw.groups) {
+      const fMap = new Map<string, Map<string, RollupAgg>>();
+      for (const [field, values] of fields) {
+        const vMap = new Map<string, RollupAgg>();
+        for (const [v, agg] of values) vMap.set(v, decodeAgg(agg));
+        fMap.set(field, vMap);
+      }
+      rollup.groups!.set(group, fMap);
+    }
+  }
+  if (raw.waterfall) rollup.waterfall = decodeNumsRecord<RollupWaterfall>(raw.waterfall, WATERFALL_KEYS);
+  if (raw.overview) rollup.overview = decodeNumsRecord<RollupOverview>(raw.overview, OVERVIEW_KEYS);
+  if (raw.assets) {
+    const assets = new Map<string, RollupAsset>();
+    for (const [k, asset] of raw.assets) assets.set(k, decodeNumsRecord<RollupAsset>(asset, ASSET_KEYS));
+    rollup.assets = assets;
+  }
+  if (raw.samples) {
+    rollup.samples = raw.samples.map(([k, tsMs, cache, ttfbS, elapsedUs, rttUs, ottfbUs]) => ({
+      key: BigInt(k),
+      tsMs,
+      cache,
+      ttfbS: decodeNum(ttfbS),
+      ottfbUs: ottfbUs == null ? null : decodeNum(ottfbUs),
+      elapsedUs: elapsedUs === null ? null : elapsedUs,
+      rttUs: rttUs === null ? null : rttUs,
+    }));
+  }
+  if (raw.value) {
+    const valueMap = new Map<string, Map<string, Map<number, RollupValue>>>();
+    for (const [field, values] of raw.value) {
+      const vMap = new Map<string, Map<number, RollupValue>>();
+      for (const [v, days] of values) {
+        const dMap = new Map<number, RollupValue>();
+        for (const [day, sums] of days) dMap.set(day, decodeNumsRecord<RollupValue>(sums, VALUE_KEYS));
+        vMap.set(v, dMap);
+      }
+      valueMap.set(field, vMap);
+    }
+    rollup.value = valueMap;
+  }
+  if (raw.valueTotals) {
+    rollup.valueTotals = new Map(raw.valueTotals.map(([k, n]) => [k, decodeNum(n)]));
+  }
+  if (raw.binsTotals) {
+    rollup.binsTotals = new Map(raw.binsTotals.map(([k, n]) => [k, decodeNum(n)]));
+  }
+  return guard(rollup, spec?.groups);
+}
+
+function decodedRollupIdentity(
+  source: RollupSource,
+  file: ManifestFile,
+  spec: SummarySpec | undefined,
+): string {
+  return JSON.stringify([
+    source.cacheScope ?? "default",
+    file.key,
+    file.size,
+    DECODED_ROLLUP_CACHE_VERSION,
+    spec?.id ?? "whole",
+  ]);
+}
+
+function decodeCached(
+  source: RollupSource,
+  file: ManifestFile,
+  spec: SummarySpec | undefined,
+  signal: AbortSignal | undefined,
+  callRollupEpoch: number,
+): Promise<Rollup | null> {
+  signal?.throwIfAborted();
+  if (callRollupEpoch !== rollupEpoch) {
+    return Promise.reject(
+      new DOMException("The operation was aborted.", "AbortError"),
+    );
+  }
+  const key = `${source.cacheScope ?? "default"}|${file.key}|${spec?.id ?? "whole"}`;
+  const hit = decoded.get(key);
+  if (hit) {
+    decoded.delete(key);
+    decoded.set(key, hit);
+    return hit;
+  }
+  const step = file.key.includes("/day_bundle=") ? HOUR_MS : FIVE_MINUTES_MS;
+  const derivedId =
+    source.readDerivedFile || source.writeDerivedFile
+      ? decodedRollupIdentity(source, file, spec)
+      : null;
+
+  const load = async (): Promise<Rollup | null> => {
+    if (derivedId && source.readDerivedFile) {
+      const stored = await source.readDerivedFile(file.key, derivedId).catch(() => null);
+      signal?.throwIfAborted();
+      if (callRollupEpoch !== rollupEpoch) {
+        throw new DOMException("The operation was aborted.", "AbortError");
+      }
+      if (stored && stored.meta === DECODED_ROLLUP_CACHE_VERSION) {
+        const rawBytes = await stored.bytes().catch(() => null);
+        signal?.throwIfAborted();
+        if (callRollupEpoch !== rollupEpoch) {
+          throw new DOMException("The operation was aborted.", "AbortError");
+        }
+        if (rawBytes) {
+          const cached = deserializeDecodedRollup(rawBytes, spec);
+          if (cached) return cached;
+        }
+      }
+    }
+    let rollup: Rollup | null;
+    if (spec) {
+      const { parts } = await readSummaryProjection(source, file, spec, signal);
+      signal?.throwIfAborted();
+      if (callRollupEpoch !== rollupEpoch) {
+        throw new DOMException("The operation was aborted.", "AbortError");
+      }
+      rollup = await decodeRollup(parts, step, spec);
+    } else {
+      const { bytes } = await fetchLanes.run(
+        "summary",
+        () => source.fetchFile(file.key, signal, { priority: "high" }),
+        signal,
+      );
+      signal?.throwIfAborted();
+      if (callRollupEpoch !== rollupEpoch) {
+        throw new DOMException("The operation was aborted.", "AbortError");
+      }
+      rollup = await decodeRollup(bytes, step);
+    }
+    if (callRollupEpoch !== rollupEpoch || signal?.aborted) {
+      throw (
+        signal?.reason ??
+        new DOMException("The operation was aborted.", "AbortError")
+      );
+    }
+    if (rollup && derivedId && source.writeDerivedFile) {
+      void source
+        .writeDerivedFile(
+          file.key,
+          derivedId,
+          serializeDecodedRollup(rollup),
+          DECODED_ROLLUP_CACHE_VERSION,
+        )
+        .catch(() => {});
+    }
+    return rollup;
+  };
+
+  const pending = load().catch((err) => {
+    if (decoded.get(key) === pending) decoded.delete(key);
+    throw err;
+  });
+  if (callRollupEpoch === rollupEpoch && !signal?.aborted) {
+    decoded.set(key, pending);
+    while (decoded.size > DECODED_LIMIT) {
+      decoded.delete(decoded.keys().next().value!);
+    }
+  }
+  return pending;
+}
+
+/**
+ * Starts `decodeCached` for each summary file in the background so downloads
+ * and Parquet decodes overlap with concurrent raw gap listings.
+ */
+export function prefetchSummaryRollups(
+  source: RollupSource,
+  files: readonly ManifestFile[],
+  spec?: SummarySpec,
+  signal?: AbortSignal,
+): void {
+  if (!files.length || signal?.aborted) return;
+  const callRollupEpoch = rollupEpoch;
+  const seen = new Set<string>();
+  for (const file of files) {
+    if (seen.has(file.key)) continue;
+    seen.add(file.key);
+    decodeCached(source, file, spec, signal, callRollupEpoch).catch(() => {});
+  }
+}
+
+/**
+ * Merges the v3 summaries that answer [fromMs, toMs) for the unfiltered data,
+ * or returns null when raw Parquet must answer (no listing, a gap, a long open
+ * tail or a file that is not v3). Concurrent calls for one range share a read,
+ * and decoded files are kept for later ranges. With `spec`, only its groups
+ * and columns are read and decoded (see `Rollup.loaded`).
+ */
+export function queryRollup(
+  source: RollupSource,
+  range: {
+    fromMs: number;
+    toMs: number;
+    signal?: AbortSignal;
+    spec?: SummarySpec;
+    residual?: RollupResidual;
+    manifest?: PrefetchedRollupManifest;
+  },
+): Promise<RollupResult | null> {
+  const { signal } = range;
+  signal?.throwIfAborted();
+  const key = `${source.cacheScope ?? "default"}|${range.fromMs}|${range.toMs}|${range.spec?.id ?? "whole"}|${range.residual?.id ?? ""}|${range.manifest?.summaryFirst ? "sf" : ""}`;
+  let shared = inflight.get(key);
+  if (!shared || shared.settled || shared.controller.signal.aborted) {
+    const controller = new AbortController();
+    const callRollupEpoch = rollupEpoch;
+    activeRollupControllers.add(controller);
+    const created: SharedRollup = {
+      controller,
+      waiters: 0,
+      settled: false,
+      promise: undefined as unknown as Promise<RollupResult | null>,
+    };
+    created.promise = runRollup(
+      source,
+      range.fromMs,
+      range.toMs,
+      range.spec,
+      range.residual,
+      range.manifest,
+      controller.signal,
+      callRollupEpoch,
+    ).finally(() => {
+      created.settled = true;
+      activeRollupControllers.delete(controller);
+      if (inflight.get(key) === created) inflight.delete(key);
+    });
+    inflight.set(key, created);
+    shared = created;
+  }
+  const active = shared;
+  active.waiters += 1;
+  let left = false;
+  const leave = (abortReason?: unknown) => {
+    if (left) return;
+    left = true;
+    active.waiters -= 1;
+    if (active.waiters === 0 && !active.settled) {
+      active.controller.abort(
+        abortReason ??
+          new DOMException("The operation was aborted.", "AbortError"),
+      );
+    }
+  };
+  if (!signal) {
+    return active.promise.finally(() => leave());
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      leave(signal.reason);
+      reject(signal.reason);
+    };
+    if (signal.aborted) {
+      onAbort();
+      return;
+    }
+    signal.addEventListener("abort", onAbort, { once: true });
+    active.promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        leave();
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        leave();
+        reject(error);
+      },
+    );
+  });
+}
+
+async function runRollup(
+  source: RollupSource,
+  fromMs: number,
+  toMs: number,
+  spec: SummarySpec | undefined,
+  residual: RollupResidual | undefined,
+  manifest: PrefetchedRollupManifest | undefined,
+  signal: AbortSignal,
+  callRollupEpoch: number,
+): Promise<RollupResult | null> {
+  const assertRollupActive = () => {
+    signal.throwIfAborted();
+    if (callRollupEpoch !== rollupEpoch) {
+      throw new DOMException("The operation was aborted.", "AbortError");
+    }
+  };
+  assertRollupActive();
+  const from = new Date(Math.floor(fromMs / 1000) * 1000).toISOString();
+  const to = new Date(Math.ceil(toMs / 1000) * 1000).toISOString();
+  const { raw, summaries } = manifest ?? (await fetchManifestWithSummaries(
+    source.fetchJson,
+    from,
+    to,
+    signal,
+  ));
+  assertRollupActive();
+  if (!raw.complete || !summaries.complete) return null;
+  // A listed summary whose object is gone is planned around like an unlisted
+  // one: its raw files fall to other summaries or the residual, so it stays exact.
+  const missing = new Set<string>();
+  const raceAbort = <T>(promise: Promise<T>): Promise<T> => {
+    signal.throwIfAborted();
+    return new Promise<T>((resolve, reject) => {
+      const onAbort = () => reject(signal.reason);
+      signal.addEventListener("abort", onAbort, { once: true });
+      promise.then(
+        (value) => {
+          signal.removeEventListener("abort", onAbort);
+          resolve(value);
+        },
+        (err: unknown) => {
+          signal.removeEventListener("abort", onAbort);
+          reject(err);
+        },
+      );
+    });
+  };
+  for (;;) {
+    const availableSummaries = missing.size
+      ? summaries.files.filter((file) => !missing.has(file.key))
+      : summaries.files;
+    const planOptions = residual ? { residualBytes: residual.maxBytes } : {};
+    const plan = manifest?.summaryFirst
+      ? planSummaryFirstRollup(raw.files, availableSummaries, fromMs, toMs, planOptions)
+      : planRollup(raw.files, availableSummaries, fromMs, toMs, planOptions);
+    if (!plan) return null;
+    const mergedKey = `${source.cacheScope ?? "default"}|${spec?.id ?? "whole"}|${residual?.id ?? ""}|${plan.dataFromMs}|${plan.dataThroughMs}|${plan.files.map((use) => use.file.key).join(",")}|${(plan.residual ?? []).map((f) => f.key).join(",")}`;
+    const cachedMerged = mergedResults.get(mergedKey);
+    if (cachedMerged) {
+      mergedResults.delete(mergedKey);
+      mergedResults.set(mergedKey, cachedMerged);
+      return cachedMerged;
+    }
+    const inflightKey = `${callRollupEpoch}|${mergedKey}`;
+    const existingMerged = inflightMerged.get(inflightKey);
+    if (existingMerged) {
+      return raceAbort(existingMerged);
+    }
+    const unbundledCount = plan.files.filter(
+      (use) =>
+        !use.file.key.includes("/day_bundle=") &&
+        !use.file.key.includes("/hour_bundle="),
+    ).length;
+    const effectiveSpec =
+      spec && spec.wholeBelowBytes === undefined && unbundledCount > 8
+        ? { ...spec, wholeBelowBytes: 256 * 1024 }
+        : spec;
+    const sharedController = new AbortController();
+    activeRollupControllers.add(sharedController);
+    const sharedSignal = sharedController.signal;
+    const assertSharedActive = () => {
+      sharedSignal.throwIfAborted();
+      if (callRollupEpoch !== rollupEpoch) {
+        throw new DOMException("The operation was aborted.", "AbortError");
+      }
+    };
+    let shouldReplan = false;
+    const missingInPass: string[] = [];
+    const execute = async (): Promise<RollupResult | null> => {
+      const residualPromise =
+        residual && plan.residual?.length
+          ? readResidual(source, residual, plan.residual, fromMs, toMs, sharedSignal, assertSharedActive).then(
+              (value) => ({ ok: true as const, value }),
+              (error: unknown) => ({ ok: false as const, error }),
+            )
+          : Promise.resolve({ ok: true as const, value: null });
+      const [settledParts, settledResidual] = await Promise.all([
+        Promise.allSettled(
+          plan.files.map((use) =>
+            decodeCached(source, use.file, effectiveSpec, sharedSignal, callRollupEpoch),
+          ),
+        ),
+        residualPromise,
+      ]);
+      assertSharedActive();
+      const plannedKeys = new Set(plan.files.map((use) => use.file.key));
+      for (const entry of settledParts) {
+        if (entry.status === "fulfilled") continue;
+        const error = entry.reason;
+        if (
+          !(error instanceof MissingCloudFileError) ||
+          missing.has(error.key) ||
+          !plannedKeys.has(error.key)
+        ) {
+          throw error;
+        }
+        missingInPass.push(error.key);
+      }
+      if (missingInPass.length > 0) {
+        if (manifest?.summaryFirst) {
+          console.warn(`flp: summary ${missingInPass[0]} is listed but missing in summary-first mode; falling back`);
+          return null;
+        }
+        shouldReplan = true;
+        return null;
+      }
+      if (!settledResidual.ok) {
+        throw settledResidual.error;
+      }
+      const decodedParts = settledParts.map((entry) => (entry as PromiseFulfilledResult<Rollup | null>).value);
+      const residualPart = settledResidual.value;
+      assertSharedActive();
+      if (decodedParts.some((part) => part === null)) return null;
+      const parts = [...(decodedParts as Rollup[]), ...(residualPart ? [residualPart] : [])];
+      const spans = [
+        ...plan.files.map((use) => (use.covers.length ? use.covers : [use.file])),
+        ...(residualPart ? [plan.residual!] : []),
+      ];
+      const merged = mergeRollups(parts, residual?.keys);
+      const seenKeys = new Set<string>();
+      for (const part of parts) {
+        for (const key of part.present ?? []) {
+          if (!residual || residual.keys.has(key)) seenKeys.add(key);
+        }
+      }
+      const missingRanges = new Map<string, { startMs: number; endMs: number }>();
+      for (const key of seenKeys) {
+        if (merged.present && Set.prototype.has.call(merged.present, key)) continue;
+        let startMs = Infinity;
+        let endMs = -Infinity;
+        for (let i = 0; i < parts.length; i++) {
+          const present = parts[i].present;
+          if (present && Set.prototype.has.call(present, key)) continue;
+          for (const f of spans[i]) {
+            startMs = Math.min(startMs, Date.parse(f.start));
+            endMs = Math.max(endMs, Date.parse(f.end));
+          }
+        }
+        if (startMs < endMs) missingRanges.set(key, { startMs, endMs });
+      }
+      const result: RollupResult = {
+        rollup: merged,
+        dataFromMs: plan.dataFromMs,
+        dataThroughMs: plan.dataThroughMs,
+        missingRanges,
+      };
+      if (callRollupEpoch === rollupEpoch && !sharedSignal.aborted) {
+        mergedResults.set(mergedKey, result);
+        while (mergedResults.size > MERGED_LIMIT) {
+          mergedResults.delete(mergedResults.keys().next().value!);
+        }
+      }
+      return result;
+    };
+    const pending = execute().finally(() => {
+      activeRollupControllers.delete(sharedController);
+      if (inflightMerged.get(inflightKey) === pending) {
+        inflightMerged.delete(inflightKey);
+      }
+    });
+    if (callRollupEpoch === rollupEpoch && !sharedSignal.aborted) {
+      inflightMerged.set(inflightKey, pending);
+    }
+    const result = await raceAbort(pending);
+    if (shouldReplan) {
+      for (const key of missingInPass) {
+        console.warn(`flp: summary ${key} is listed but missing; planning without it`);
+        missing.add(key);
+      }
+      continue;
+    }
+    return result;
+  }
+}
+
+/**
+ * Reads residual raw files as projections of `residual.columns` (row groups
+ * outside the range left out, the projection kept as a derived file), or
+ * whole without range reads, and rolls up their rows in the range.
+ */
+async function readResidual(
+  source: RollupSource,
+  residual: RollupResidual,
+  files: readonly ManifestFile[],
+  fromMs: number,
+  toMs: number,
+  signal: AbortSignal,
+  assertActive: () => void,
+): Promise<Rollup> {
+  const project = source.fetchRange
+    ? projectedReader(source, residual.columns, signal, { fromMs, toMs })
+    : null;
+  const into = residual.accumulate(fromMs, toMs);
+  let added = Promise.resolve();
+  let next = 0;
+  const worker = async () => {
+    while (next < files.length) {
+      const file = files[next++];
+      assertActive();
+      const bytes = project && file.size > 0
+        ? (await (await project(file)).read()).bytes
+        : (
+            await fetchLanes.run(
+              rawLaneForBytes(file.size),
+              () => {
+                assertActive();
+                const lane = rawLaneForBytes(file.size);
+                return source.fetchFile(
+                  file.key,
+                  signal,
+                  lane === "large" ? { priority: "low" } : undefined,
+                );
+              },
+              signal,
+            )
+          ).bytes;
+      assertActive();
+      // Decoding one file at a time bounds the decoded columns held at once.
+      const add = added.then(() => {
+        assertActive();
+        return into.add(bytes);
+      });
+      added = add;
+      await add;
+      assertActive();
+    }
+  };
+  await Promise.all(
+    Array.from(
+      { length: Math.min(RESIDUAL_READ_CONCURRENCY, files.length) },
+      worker,
+    ),
+  );
+  assertActive();
+  return into.finish();
+}

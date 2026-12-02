@@ -6,7 +6,8 @@ import { spawn, type ChildProcess } from 'node:child_process'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { http, HttpResponse, type JsonBodyType } from 'msw'
+import type { JsonBodyType } from 'msw'
+import { http, HttpResponse } from 'msw/http'
 import { setupServer } from 'msw/node'
 import type { paths } from '@/types/api.generated'
 
@@ -96,30 +97,8 @@ export const handlers = [
   get('/api/services', { services: defaultServiceList }),
   http.get(url('/api/health'), okFor('/api/health', 'get', { status: 'ok', version: 'test' })),
   get('/api/query/schema/:service_id', { source: 'svc-default', table_name: 'logs', schema: [], columns: [] }),
-  get('/api/admin/sync-status', { configured: false, state: 'idle' }),
   get('/api/admin/health', { status: 'ok', load: [0, 0, 0], recent_cron_failures: [] }),
-  get('/api/admin/system-metrics', { load: [0, 0, 0], vcpus: 1, in_flight_runs: [], compaction: {} }),
-  post('/api/admin/commit/:service_id', { type: 'done', message: 'ok' }),
-  http.post(url('/api/admin/rebuild-country-daily-rollup'), okFor('/api/admin/rebuild-country-daily-rollup', 'post', {
-    service_id: 'svc-default',
-    day: '2026-01-01',
-    snapshot_id: 1,
-    raw_requests: 24,
-    hourly_requests: Array.from({ length: 24 }, () => 1),
-    country_counts: { US: 24 },
-    raw_first_event: '2026-01-01T00:00:00+00:00',
-    raw_last_event: '2026-01-01T23:00:00+00:00',
-  })),
-  http.post(url('/api/admin/rebuild-daily-rollup-fields'), okFor('/api/admin/rebuild-daily-rollup-fields', 'post', {
-    service_id: 'svc-default',
-    day: '2026-01-01',
-    snapshot_id: 1,
-    raw_requests: 24,
-    hourly_requests: Array.from({ length: 24 }, () => 1),
-    field_counts: { status: { '200': 24 }, method: { GET: 24 }, pop: { TEST: 24 } },
-    raw_first_event: '2026-01-01T00:00:00+00:00',
-    raw_last_event: '2026-01-01T23:00:00+00:00',
-  })),
+  get('/api/admin/system-metrics', { load: [0, 0, 0], vcpus: 1, in_flight_runs: [] }),
   get('/api/admin/log-accounting/:service_id', {
     configured: true,
     hours: 24,
@@ -127,56 +106,18 @@ export const handlers = [
     totals: { requests: 0, log_lines: 0, log_bytes: 0, ingested_rows: 0, gap: 0, gap_pct: 0 },
     sustained_loss: null,
   }),
-  get('/api/admin/high-scale/retention-recommendation', {
-    service_id: 'svc-default',
-    recommended_hot_days: 1,
-    recommended_warm_days: 30,
-    reasoning: 'default',
-    volume_total_bytes: 1_000_000_000,
-    volume_total_source: 'request',
-    explicit_retention_days: null,
-    effective_retention_days: 30,
-  }),
-  del('/api/admin/slow-queries', { deleted: 0, service_id: 'svc-default' }),
   post('/api/high-scale/services/:service_id/request-facts', { rows: [], metadata: hsMeta('request'), next_cursor: null }),
-  post('/api/high-scale/services/:service_id/rum-facts/:domain', { rows: [], metadata: hsMeta('rum_vitals'), next_cursor: null }),
-  post('/api/high-scale/services/:service_id/cmcd-facts', { rows: [], metadata: hsMeta('cmcd'), next_cursor: null }),
-  post('/api/high-scale/services/:service_id/aggregates', {
+  post('/api/high-scale/restore-from-fos', {
+    status: 'ok',
     service_id: 'svc-default',
-    domain: 'request',
-    dimension: 'url',
-    request_count: 0,
-    top_values: [],
-    coverage: 1,
-    freshness_lag_seconds: 0,
-    exact: true,
-    approximation_error: null,
+    dr_state_restored: true,
+    views_restored: 0,
+    alerts_restored: 0,
+    scoring_labels_restored: 0,
+    audit_logs_restored: 0,
+    manifests_registered: 0,
+    domains_rebuilt: {},
   }),
-  post('/api/high-scale/services/:service_id/queries', {
-    service_id: 'svc-default',
-    domain: 'request',
-    plan: { tier: 'recent_facts', sources: ['clickhouse_facts'], queued: false, bounded: false, max_rows: 500, reason: 'recent raw facts' },
-    rows: [],
-    next_cursor: null,
-    metadata: hsMeta('request'),
-    job_id: null,
-  }),
-  get('/api/high-scale/services/:service_id/queries/:job_id', {
-    job_id: 'job-default',
-    state: 'completed',
-    rows: [],
-    row_count: 0,
-    output_bytes: 0,
-    truncated: false,
-    error: null,
-    created_at: '2026-01-01T00:00:00Z',
-    expires_at: '2026-01-01T00:15:00Z',
-    terminal_at: '2026-01-01T00:00:01Z',
-  }),
-  post('/api/high-scale/services/:service_id/queries/:job_id/cancel', { job_id: 'job-default', cancelled: true }),
-  post('/api/high-scale/services/:service_id/exports', { export_id: 'export-default', service_id: 'svc-default', status: 'queued' }),
-  get('/api/high-scale/services/:service_id/exports/:export_id', { export_id: 'export-default', service_id: 'svc-default', status: 'queued' }),
-  post('/api/high-scale/services/:service_id/exports/:export_id/cancel', { export_id: 'export-default', service_id: 'svc-default', status: 'cancelled', cancelled: true }),
   http.get(url('/api/admin/clickhouse/status'), ({ request }) =>
     HttpResponse.json({
       service_id: new URL(request.url).searchParams.get('service_id') ?? 'svc-default',
@@ -252,6 +193,15 @@ export const handlers = [
     ramp_days: 3,
     readiness_days: 7,
   }),
+  get('/api/services/:service_id/rum/status', {
+    enabled: false,
+    enabled_at: null,
+    vcl_drift: false,
+    log_period: 300,
+    retention_days: 30,
+    deployed_vcl_sha: null,
+    current_vcl_sha: null,
+  }),
   get('/api/services/:service_id/rum/versions', { available: [], current: null, latest: null, update_available: false }),
 
   // ── Dashboard / analytics aggregates ───────────────────────────────
@@ -288,6 +238,7 @@ export const handlers = [
   post('/api/usage/operations', { rows: [], total: 0 }),
   get('/api/usage/prefill', { rows: [], total: 0 }),
   get('/api/usage/prefill/rates', { rows: [], total: 0 }),
+  get('/api/usage/compute', { source: 'not_applicable', data: [] }),
   get('/api/usage/current-storage', {
     live_bytes: 0,
     live_files: 0,
@@ -323,20 +274,90 @@ export const handlers = [
   get('/api/views/:view_id', { view_id: 'view-test', name: 'Test View', state: {} }),
   post('/api/views/', { view_id: 'view-test', ok: true }),
   del('/api/views/:view_id'),
+  get('/api/casebooks', []),
+  post('/api/casebooks', {
+    id: 'cb-test',
+    service_id: 'svc-default',
+    title: 'Test',
+    summary: '',
+    status: 'open',
+    pinned_charts: '',
+    bubbleup_diffs: '',
+    patterns: '',
+    sample_req_ids: '',
+    hypotheses: '',
+    unknowns: '',
+    confidence: 'high',
+    coverage: '',
+    limitation: '',
+    created_by: 'admin',
+    created_at: 0,
+    updated_at: 0,
+  }),
+  get('/api/casebooks/:casebook_id', {
+    id: 'cb-test',
+    service_id: 'svc-default',
+    title: 'Test',
+    summary: '',
+    status: 'open',
+    pinned_charts: '',
+    bubbleup_diffs: '',
+    patterns: '',
+    sample_req_ids: '',
+    hypotheses: '',
+    unknowns: '',
+    confidence: 'high',
+    coverage: '',
+    limitation: '',
+    created_by: 'admin',
+    created_at: 0,
+    updated_at: 0,
+  }),
+  http.patch(url('/api/casebooks/:casebook_id'), () =>
+    HttpResponse.json({
+      id: 'cb-test',
+      service_id: 'svc-default',
+      title: 'Test',
+      summary: '',
+      status: 'open',
+      pinned_charts: '',
+      bubbleup_diffs: '',
+      patterns: '',
+      sample_req_ids: '',
+      hypotheses: '',
+      unknowns: '',
+      confidence: 'high',
+      coverage: '',
+      limitation: '',
+      created_by: 'admin',
+      created_at: 0,
+      updated_at: 0,
+    }),
+  ),
+  del('/api/casebooks/:casebook_id', { ok: true }),
+  post('/api/dashboard/bubbleup', { dimensions: [] }),
+  post('/api/insights/patterns', { clusters: [] }),
+  post('/api/query/pipe', { columns: [], data: [], row_count: 0 }),
+  post('/api/mcp', { jsonrpc: '2.0', result: { tools: [] }, id: 1 }),
+  get('/api/services/:service_id/rum/waterfall', { found: false, waterfall: null }),
   post('/api/provision/validate', { valid: true, errors: [] }),
-  get('/api/provision/check-config', { exists: false, service_id: null }),
   get('/api/provision/check-domain', { available: true }),
-  post('/api/provision/check-fos', { ok: true, bucket: 'test-bucket' }),
-  post('/api/provision/ingest', { ok: true, ingested: 0 }),
   post('/api/provision/execute', { status: 'completed', service_id: 'svc-default' }),
   get('/api/provision/services', []),
   get('/api/provision/ngwaf-workspaces', { workspaces: [] }),
   post('/api/provision/services/:service_id/ngwaf-workspace', { ok: true }),
-  post('/api/provision/terraform/export', { tf: '# generated' }),
-  post('/api/provision/terraform/preview', { tf: '# preview' }),
+  http.post(url('/api/provision/terraform/export'), () =>
+    new HttpResponse(new Uint8Array([0x50, 0x4b, 0x05, 0x06]), { headers: { 'Content-Type': 'application/zip' } }),
+  ),
+  post('/api/provision/terraform/preview', { instructions: '# preview', 'logging_service.tf.json': '{}' }),
+  get('/api/services/:service_id/terraform/preview', { instructions: '# service preview', 'logging_service.tf.json': '{}' }),
+  http.get(url('/api/services/:service_id/terraform/export'), () =>
+    new HttpResponse(new Uint8Array([0x50, 0x4b, 0x05, 0x06]), { headers: { 'Content-Type': 'application/zip' } }),
+  ),
 
   // ── Admin & OpenAPI-checked routes ─────────────────────────────────
   get('/api/admin/bot-sources', { sources: [], rdns: { total: 0, pending: 0 } }),
+  get('/api/bot-sources/classifier', { enabled_ua_source_ids: ['well-known-bots'], generation: null }),
   http.post(url('/api/admin/bot-sources/:source_id/refresh'), okFor('/api/admin/bot-sources/{source_id}/refresh', 'post', { ok: true, source: {} })),
   http.post(url('/api/admin/bot-sources/refresh'), okFor('/api/admin/bot-sources/refresh', 'post', { ok: true, sources: [], updated_count: 0, failed_count: 0 })),
   http.post(url('/api/admin/bots/refresh'), okFor('/api/admin/bots/refresh', 'post', { ok: true, sources: [], updated_count: 0, failed_count: 0 })),
@@ -347,26 +368,24 @@ export const handlers = [
   get('/api/admin/system-jobs', { jobs: [] }),
   get('/api/admin/usage-logging', { enabled: false, retention_days: 30 }),
   http.patch(url('/api/admin/usage-logging'), okFor('/api/admin/usage-logging', 'patch', { ok: true })),
-  http.post(url('/api/admin/commit-storage'), okFor('/api/admin/commit-storage', 'post', { ok: true })),
   http.post(url('/api/admin/ingest-logs'), okFor('/api/admin/ingest-logs', 'post', { ok: true })),
-  get('/api/admin/storage-info', { snapshots: [], current_snapshot_id: null }),
-  get('/api/admin/storage-calendar', { days: [] }),
   get('/api/admin/ingested-files', { files: [], total: 0 }),
   http.post(url('/api/admin/metadata-cleanup'), okFor('/api/admin/metadata-cleanup', 'post', { ok: true, removed: 0 })),
-  get('/api/admin/pop-locations', { pops: [] }),
-  http.post(url('/api/admin/pop-locations/refresh'), okFor('/api/admin/pop-locations/refresh', 'post', { pops: [] })),
+  get('/api/admin/pop-locations', {
+    pops: [], source: 'bundled_fastly_pop_coordinates', version: '2026-11', refresh_supported: true, read_only: false,
+  }),
+  http.post(url('/api/admin/pop-locations/refresh'), okFor('/api/admin/pop-locations/refresh', 'post', {
+    pops: [], source: 'bundled_fastly_pop_coordinates', version: '2026-11', refresh_supported: true, read_only: false,
+  })),
   get('/api/admin/queries', { queries: [] }),
   get('/api/admin/raw-tree', { tree: [], total: 0 }),
   get('/api/audit-logs', { logs: [] }),
   get('/api/cron-runs', { runs: [] }),
   get('/api/cron-schedule', { schedule: [], next_run_at: null }),
-  get('/api/admin/celery/status', { workers: [], schedule: [], queues: [] }),
-  http.get(url('/api/admin/celery/ledger'), okFor('/api/admin/celery/ledger', 'get', { items: [], total: 0 })),
-  http.post(url('/api/admin/celery/ledger/retry'), okFor('/api/admin/celery/ledger/retry', 'post', { ok: true, affected: 0, dispatched: 0 })),
-  http.post(url('/api/admin/celery/ledger/purge'), okFor('/api/admin/celery/ledger/purge', 'post', { ok: true, affected: 0, dispatched: 0 })),
-  http.post(url('/api/admin/duckdb/recycle'), okFor('/api/admin/duckdb/recycle', 'post', { ok: true, status: 'skipped' })),
-  http.get(url('/api/admin/duckdb/status'), okFor('/api/admin/duckdb/status', 'get', { ok: true, memory: {}, barrier: { is_active: false, active_paths: [] }, pools: {}, retired_pools: [] })),
-  http.post(url('/api/admin/optimize/:service_id'), okFor('/api/admin/optimize/{service_id}', 'post', { files_rewritten: 0, files_added: 0, eligible_partitions: 0, partition_errors: [], error: null })),
+  get('/api/admin/ingest/status', { ledger: {}, inprocess_schedules: [], inprocess_active_runs: [] }),
+  http.get(url('/api/admin/ingest/ledger'), okFor('/api/admin/ingest/ledger', 'get', { items: [], total: 0 })),
+  http.post(url('/api/admin/ingest/ledger/retry'), okFor('/api/admin/ingest/ledger/retry', 'post', { ok: true, affected: 0 })),
+  http.post(url('/api/admin/ingest/ledger/purge'), okFor('/api/admin/ingest/ledger/purge', 'post', { ok: true, affected: 0 })),
   http.post(url('/api/admin/ngwaf/sync/:service_id'), okFor('/api/admin/ngwaf/sync/{service_id}', 'post', { ok: true, service_id: 'svc-default', workspace_id: 'ws-default', stats: {} })),
   http.post(url('/api/admin/rum/ledger/sweep/:service_id'), okFor('/api/admin/rum/ledger/sweep/{service_id}', 'post', { ok: true, run_id: 1 })),
   http.get(url('/api/admin/ngwaf/status'), okFor('/api/admin/ngwaf/status', 'get', { ok: true })),
@@ -374,19 +393,17 @@ export const handlers = [
   get('/api/admin/share/banner', { sharing_active: false, public_url: null }),
   http.post(url('/api/share/heartbeat'), noContent()),
   get('/api/services/:service_id/log-fields', { fields: [] }),
-  http.post(url('/api/services/:service_id/log-fields'), okFor('/api/services/{service_id}/log-fields', 'post', { ok: true })),
   http.patch(url('/api/services/:service_id/credentials'), okFor('/api/services/{service_id}/credentials', 'patch', { ok: true })),
   http.post(url('/api/services/:service_id/logging-settings/update'), okFor('/api/services/{service_id}/logging-settings/update', 'post', { ok: true })),
   post('/api/services/:service_id/custom-fields', { ok: true, name: 'test-field' }),
   http.get(url('/api/services/:service_id/custom-fields/export'), () => new HttpResponse('name,type,vcl\n', { headers: { 'content-type': 'text/csv' } })),
   get('/api/services/:service_id/realtime-seed', { ticks: [] }),
-  get('/api/services/:service_id/control-room/baseline', { baselines: {} }),
   post('/api/dashboard/bundle', { rows: [], total: 0 }),
   post('/api/dashboard/field-values', { values: [] }),
   post('/api/origin/aggregates', { rows: [], columns: [], total: 0 }),
   post('/api/query', { rows: [], columns: [] }),
   http.get(url('/api/presets'), okFor('/api/presets', 'get', [])),
-  http.get(url('/api/admin/health-snapshot'), okFor('/api/admin/health-snapshot', 'get', { in_flight_runs: [], compaction: {}, pool_wait: [], recent_cron_failures: [], config_lock_degraded: false })),
+  http.get(url('/api/admin/health-snapshot'), okFor('/api/admin/health-snapshot', 'get', { in_flight_runs: [], recent_cron_failures: [], config_lock_degraded: false })),
   get('/api/admin/debug-settings', { query_debug_visibility: 'disabled', api_call_debug_visibility: 'disabled' }),
   http.patch(url('/api/admin/debug-settings'), async ({ request }) => {
     const b = (await request.json()) as { query_debug_visibility?: string; api_call_debug_visibility?: string }
@@ -396,7 +413,6 @@ export const handlers = [
   http.patch(url('/api/admin/metadata-retention'), okFor('/api/admin/metadata-retention', 'patch', { ok: true })),
   get('/api/admin/log-accounting', { entries: [] }),
   get('/api/admin/metric-history/batch', { series: [] }),
-  http.post(url('/api/admin/rebuild-local-view'), okFor('/api/admin/rebuild-local-view', 'post', { ok: true })),
   http.post(url('/api/admin/reset-logs'), okFor('/api/admin/reset-logs', 'post', { type: 'done', message: 'ok' })),
   get('/api/admin/usage-log', { rows: [] }),
   del('/api/admin/usage-log'),
@@ -406,8 +422,6 @@ export const handlers = [
   get('/api/admin/app-config/query-monitor', { config: {} }),
   get('/api/debug/recent-postgres', { rows: [] }),
   http.post(url('/api/debug/clear-postgres'), okFor('/api/debug/clear-postgres', 'post', { ok: true, buffer_size: 0, buffer_cap: 0, dropped: 0 })),
-  get('/api/debug/recent-sqlite', { rows: [] }),
-  http.post(url('/api/debug/clear-sqlite'), okFor('/api/debug/clear-sqlite', 'post', { ok: true, buffer_size: 0, buffer_cap: 0, dropped: 0 })),
   del('/api/cron-runs'),
 
   // ── Share-admin + Quarantine + Auth ────────────────────────────────
@@ -421,15 +435,11 @@ export const handlers = [
   get('/api/admin/share/invites', { invites: [] }),
   post('/api/admin/share/invites', { invite_id: 'inv-test', passcode: 'TEST' }),
   del('/api/admin/share/invites/:invite_id'),
-  http.post(url('/api/admin/share/invites/:invite_id/revoke'), okFor('/api/admin/share/invites/{invite_id}/revoke', 'post', { ok: true })),
-  post('/api/admin/share/invites/:invite_id/reactivate', { invite_id: 'inv-test', email: 'test@example.com', service_ids: [] }),
-  post('/api/admin/share/invites/:invite_id/regenerate-passcode', { invite_id: 'inv-test', passcode: 'NEW-PASSCODE' }),
   http.patch(url('/api/admin/share/invites/:invite_id/passcode'), okFor('/api/admin/share/invites/{invite_id}/passcode', 'patch', { ok: true })),
   http.patch(url('/api/admin/share/invites/:invite_id/services'), okFor('/api/admin/share/invites/{invite_id}/services', 'patch', { ok: true })),
   http.patch(url('/api/admin/share/invites/:invite_id/pii'), okFor('/api/admin/share/invites/{invite_id}/pii', 'patch', { ok: true })),
   http.patch(url('/api/admin/share/invites/:invite_id/sharing'), okFor('/api/admin/share/invites/{invite_id}/sharing', 'patch', { ok: true })),
   http.post(url('/api/admin/share/sessions/:session_id/boot'), okFor('/api/admin/share/sessions/{session_id}/boot', 'post', { ok: true })),
-  http.post(url('/api/admin/share/sessions/:session_id/revoke'), okFor('/api/admin/share/sessions/{session_id}/revoke', 'post', { ok: true })),
   get('/api/admin/share/settings', { settings: {} }),
   patch('/api/admin/share/settings', { settings: {} }),
   get('/api/admin/share/tos', { version: 1, text: 'Test TOS', published_at: null }),
@@ -453,20 +463,12 @@ export const handlers = [
   get('/api/auth', { authenticated: true, role: 'admin' }),
 
   // ── High-traffic analytics POSTs & Telemetry ───────────────────────
-  http.post(url('/api/dashboard/raw/csv'), () => new HttpResponse('', { status: 200, headers: { 'Content-Type': 'text/csv' } })),
   post('/api/sessions', { sessions: [], total: 0 }),
   post('/api/sessions/detail', { events: [], detail: null }),
   post('/api/network-quality', { buckets: [], pop_breakdown: [] }),
   post('/api/value/summary', {}),
-  post('/api/origin/summary', { stages: [], totals: {} }),
   post('/api/origin/timeseries', { series: [], has_data: false }),
-  post('/api/origin/status-codes', { rows: [] }),
   post('/api/origin/slow-urls', { rows: [] }),
-  post('/api/origin/path-breakdown', { rows: [] }),
-  post('/api/origin/pop-latency', { rows: [] }),
-  post('/api/origin/ip-health', { rows: [] }),
-  post('/api/origin/shielding-analysis', { shielding: [], origin: [] }),
-  post('/api/origin/drilldown', { has_data: false, total: 0, dimension: '', rows: [] }),
   post('/api/performance/origin-ts', { series: [], has_data: false }),
   post('/api/cmcd/aggregates', {
     available: false,
@@ -502,7 +504,7 @@ interface MockOAuth {
   registryPath: string
 }
 
-const DEFAULT_CONTRACT_TEST_POSTGRES_DSN = 'postgresql://fla:fla_test_password@localhost:5432/ducklake_test'
+const DEFAULT_CONTRACT_TEST_POSTGRES_DSN = 'postgresql://fla:fla_test_password@localhost:5432/fla_test'
 
 function assertIsolatedTestPostgresDsn(dsn: string, envName: string): string {
   let parsed: URL
@@ -530,11 +532,6 @@ export function backendTestEnvironment(sandboxDir: string, oauth?: MockOAuth): N
     process.env.TEST_METADATA_DSN ||
     DEFAULT_CONTRACT_TEST_POSTGRES_DSN
   const metaDsn = assertIsolatedTestPostgresDsn(rawMetaDsn, 'FLA_CONTRACT_TEST_METADATA_POSTGRES_DSN')
-  const rawDuckCatalog =
-    process.env.FLA_CONTRACT_TEST_CATALOG_POSTGRES_DSN ||
-    process.env.TEST_DUCKLAKE_CATALOG ||
-    metaDsn
-  const duckCatalog = assertIsolatedTestPostgresDsn(rawDuckCatalog, 'FLA_CONTRACT_TEST_CATALOG_POSTGRES_DSN')
 
   Object.assign(env, {
     UV_NO_CACHE: '1',
@@ -546,14 +543,11 @@ export function backendTestEnvironment(sandboxDir: string, oauth?: MockOAuth): N
     FASTLY_MOCK_MODE: '1',
     FLA_DEV_NO_CRONS: '1',
     FLA_DEV_LOCAL_CRONS: '0',
-    DEPLOYMENT_MODE: 'standard',
     SSE_BACKPLANE: 'local',
     OTEL_EXPORTER: 'none',
-    DUCKDB_POOL_MAX_SIZE: '16',
     CONTRACT_CONFIGS_DIR: join(sandboxDir, 'configs'),
     CONTRACT_DATA_DIR: join(sandboxDir, 'data'),
     METADATA_DSN: metaDsn,
-    DUCKLAKE_CATALOG: duckCatalog,
   })
   if (oauth) {
     Object.assign(env, {

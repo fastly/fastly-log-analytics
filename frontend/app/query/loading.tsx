@@ -1,5 +1,5 @@
-import { EditorSplitSkeleton } from '@/components/ui/skeleton'
+import { QueryInitializingSkeleton } from './_sections/QueryToolbarAndResults'
 
 export default function Loading() {
-  return <EditorSplitSkeleton />
+  return <QueryInitializingSkeleton />
 }

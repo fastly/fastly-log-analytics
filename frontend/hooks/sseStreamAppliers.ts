@@ -2,12 +2,12 @@
 
 import type { QueryClient } from '@tanstack/react-query'
 import { getApiBase, queryKeys } from '@/lib/api'
-import type { components } from '@/types/api.generated'
+import type { Schema } from '@/types/api'
 
 // ── SSE Frame Parsing & Stream Request Builder ───────────────────────────────
 
 export type SSEConnectionState = 'idle' | 'connecting' | 'open' | 'reconnecting'
-export type SyncStatus = components['schemas']['SyncStatusResponse']
+export type SyncStatus = Schema<'SyncStatusResponse'>
 
 export interface EventStreamRequest {
   url: string
@@ -24,6 +24,15 @@ export interface BuildStreamRequestOptions {
   body?: BodyInit
   extraHeaders?: Record<string, string>
   cache?: RequestCache
+}
+
+export function parseSSEJson<T>(raw: string): T | null {
+  try {
+    const value = JSON.parse(raw) as T
+    return value && typeof value === 'object' ? value : null
+  } catch {
+    return null
+  }
 }
 
 export function buildStreamRequest({
@@ -99,6 +108,7 @@ export function applyShare(qc: QueryClient, data: unknown): void {
 }
 
 const INVALIDATION_COALESCE_MS = 100
+const MIN_SSE_REFETCH_AGE_MS = 2_000
 const STORAGE_MUTATING_TASKS = new Set(['commit', 'optimize', 'expire_snapshots', 'metadata_cleanup'])
 const SCHEMA_AFFECTING_TASKS = new Set(['sync', 'log_discovery', 'full_sync', 'commit'])
 
@@ -113,19 +123,31 @@ export function makeCronRunsApplier(qc: QueryClient, serviceId: string | null): 
   const pending = new Set<InvalidationKey>()
   let flushTimer: ReturnType<typeof setTimeout> | null = null
 
+  const notRecentlyFetched = (query: { state: { fetchStatus: string; dataUpdatedAt: number } }) => {
+    if (query.state.fetchStatus === 'fetching') return false
+    const updatedAt = query.state.dataUpdatedAt
+    return updatedAt <= 0 || Date.now() - updatedAt >= MIN_SSE_REFETCH_AGE_MS
+  }
+
   const flush = () => {
     flushTimer = null
     const due = new Set(pending)
     pending.clear()
     const opts = { cancelRefetch: false } as const
-    if (due.has('table')) qc.invalidateQueries({ queryKey: queryKeys.admin.cronLogsFor(serviceId) }, opts)
-    if (due.has('recent')) qc.invalidateQueries({ queryKey: queryKeys.admin.cronLogsRecent(serviceId) }, opts)
-    if (due.has('last-sync')) qc.invalidateQueries({ queryKey: queryKeys.lastSync(serviceId) }, opts)
-    if (due.has('storage')) qc.invalidateQueries({ queryKey: queryKeys.admin.storageAll() }, opts)
-    if (due.has('schedule')) qc.invalidateQueries({ queryKey: queryKeys.admin.cronSchedule(serviceId) }, opts)
-    if (due.has('audit')) qc.invalidateQueries({ queryKey: queryKeys.admin.auditLogsFor(serviceId) }, opts)
-    if (due.has('ingested')) qc.invalidateQueries({ queryKey: queryKeys.admin.ingestedFiles(serviceId) }, opts)
-    if (due.has('schema')) qc.invalidateQueries({ queryKey: queryKeys.admin.schema(serviceId) }, opts)
+    const guarded = (queryKey: readonly unknown[]) => ({ queryKey, predicate: notRecentlyFetched })
+    if (due.has('table')) qc.invalidateQueries(guarded(queryKeys.admin.cronLogsFor(serviceId)), opts)
+    if (due.has('recent')) {
+      qc.invalidateQueries(guarded(queryKeys.admin.cronLogsRecent(serviceId)), opts)
+      if (!due.has('table') && !qc.getQueryCache().find({ queryKey: queryKeys.admin.cronLogsRecent(serviceId) })?.getObserversCount()) {
+        qc.invalidateQueries(guarded(queryKeys.admin.cronLogs(serviceId, 'all', 'all')), opts)
+      }
+    }
+    if (due.has('last-sync')) qc.invalidateQueries(guarded(queryKeys.lastSync(serviceId)), opts)
+    if (due.has('storage')) qc.invalidateQueries(guarded(queryKeys.admin.storageAll()), opts)
+    if (due.has('schedule')) qc.invalidateQueries(guarded(queryKeys.admin.cronSchedule(serviceId)), opts)
+    if (due.has('audit')) qc.invalidateQueries(guarded(queryKeys.admin.auditLogsFor(serviceId)), opts)
+    if (due.has('ingested')) qc.invalidateQueries(guarded(queryKeys.admin.ingestedFiles(serviceId)), opts)
+    if (due.has('schema')) qc.invalidateQueries(guarded(queryKeys.admin.schema(serviceId)), opts)
   }
 
   const schedule = (key: InvalidationKey) => {
@@ -184,6 +206,7 @@ export function cronCacheBust(queryClient: QueryClient, _serviceId?: string | nu
   const keys = [
     queryKeys.admin.cronLogsAll(),
     queryKeys.admin.cronLogsRecentAll(),
+    ['admin', 'cron-schedule'] as const,
     queryKeys.admin.storageAll(),
     queryKeys.admin.schemaAll(),
     queryKeys.lastSyncAll(),

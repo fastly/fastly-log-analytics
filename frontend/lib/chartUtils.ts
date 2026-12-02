@@ -6,7 +6,7 @@ import type { PlotlyTrace } from '@/types/api'
 
 export function parseExtentMs(value: unknown, edge: 'earliest' | 'latest'): number | null {
   if (typeof value !== 'string' || value.length === 0) return null
-  const t = Date.parse(value.length === 10 ? `${value}${edge === 'earliest' ? 'T00:00:00.000Z' : 'T23:59:59.999Z'}` : value)
+  const t = toUTCDate(value.length === 10 ? `${value}${edge === 'earliest' ? 'T00:00:00.000Z' : 'T23:59:59.999Z'}` : value).getTime()
   return Number.isNaN(t) ? null : t
 }
 
@@ -67,7 +67,7 @@ export function useTimeLayout(
 
 const MAX_DENSE_BUCKETS = 5000
 
-function parseUtcMs(t: string | number | null | undefined): number {
+export function parseUtcMs(t: string | number | null | undefined): number {
   if (t == null) return NaN
   if (typeof t === 'number') return Math.round(t / 1000) * 1000
   const parsed = toUTCDate(t).getTime()
@@ -93,7 +93,9 @@ export function denseTimeGrid(
     if (first === undefined || sb < first) first = sb
   }
   if (!Number.isNaN(eMs)) {
-    const eb = eMs - (eMs % stepMs)
+    const rawEb = eMs - (eMs % stepMs)
+    const explicitEnd = timesMs.some((t) => t >= rawEb)
+    const eb = eMs % stepMs === 0 && !explicitEnd && rawEb - stepMs >= (first ?? -Infinity) ? rawEb - stepMs : rawEb
     if (last === undefined || eb > last) last = eb
   }
   if (first === undefined || last === undefined || first > last) return null
@@ -385,6 +387,7 @@ export function buildTrafficData({
       y: data.y,
       type: 'bar',
       width: intervalSeconds ? intervalSeconds * 1000 * 0.9 : undefined,
+      offset: intervalSeconds ? 0 : undefined,
       name: cat,
       showlegend: false,
       visible: hiddenCategories.has(cat) ? 'legendonly' : true,
@@ -400,6 +403,7 @@ export function buildTrafficData({
         y: barSeries.map((d) => d.value),
         type: isBar ? 'bar' : 'scatter',
         width: isBar && intervalSeconds ? intervalSeconds * 1000 * 0.9 : undefined,
+        offset: isBar && intervalSeconds ? 0 : undefined,
         mode: isBar ? undefined : 'lines+markers',
         name: compareMode ? 'Primary Range' : metricField?.label || actualMetric,
         showlegend: compareMode,
@@ -495,7 +499,7 @@ const STATIC_DEFAULT = { window: '24', baseline: '168' } as const
 
 export function historyHoursFromExtents(earliest: string | null | undefined, now: number = Date.now()): number | null {
   if (!earliest) return null
-  const ms = Date.parse(earliest.length === 10 ? earliest + 'T00:00:00.000Z' : earliest)
+  const ms = toUTCDate(earliest.length === 10 ? earliest + 'T00:00:00.000Z' : earliest).getTime()
   return Number.isFinite(ms) ? Math.max(0, (now - ms) / 3_600_000) : null
 }
 

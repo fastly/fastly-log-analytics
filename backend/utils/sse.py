@@ -156,6 +156,14 @@ def stream_sse_from_worker(
     return sse_response(_stream(), ping=ping)
 
 
+def sse_payload(type_: str, message: str | None = None, **extra: object) -> str:
+    payload: dict[str, object] = {"type": type_}
+    if message is not None:
+        payload["message"] = message
+    payload.update(extra)
+    return json.dumps(payload)
+
+
 def sse_response(stream: AsyncIterable[Any] | Iterator[Any], *, ping: int = 5) -> EventSourceResponse:
     """Wrap an SSE ``stream`` in an ``EventSourceResponse``."""
     return EventSourceResponse(stream, ping=ping, headers=SSE_PASSTHROUGH_HEADERS)
@@ -169,17 +177,24 @@ def stream_iac_reconcile(
     done_event: dict[str, Any] | Callable[[], dict[str, Any]],
     after_done: Callable[[], None] | None = None,
     error_event: Callable[[Exception], dict[str, Any]] | None = None,
+    pre_mutate: Callable[[dict[str, Any]], None] | None = None,
     log_label: str = "reconcile_infrastructure",
     logger_obj: Any = None,
 ) -> EventSourceResponse:
     """Stream ``reconcile_infrastructure`` events via ``run_with_events`` as SSE JSON frames."""
     from backend.provision.declarative.reconciler import reconcile_infrastructure
     from backend.provision.orchestrator import run_with_events
+    from backend.utils.telemetry.logging_config import redact_error_text
 
     def _stream() -> Iterator[str]:
         yield json.dumps({"type": "status", "message": start_message})
         try:
-            for event in run_with_events(reconcile_infrastructure, service_id, resolved_token):
+            events = (
+                run_with_events(reconcile_infrastructure, service_id, resolved_token, pre_mutate=pre_mutate)
+                if pre_mutate is not None
+                else run_with_events(reconcile_infrastructure, service_id, resolved_token)
+            )
+            for event in events:
                 yield json.dumps(event)
             done_payload = done_event() if callable(done_event) else done_event
             yield json.dumps(done_payload)
@@ -188,7 +203,9 @@ def stream_iac_reconcile(
         except Exception as e:
             if logger_obj is not None:
                 logger_obj.exception("%s failed for %s", log_label, service_id)
-            err_payload = error_event(e) if error_event is not None else {"type": "error", "message": str(e)}
+            err_payload = (
+                error_event(e) if error_event is not None else {"type": "error", "message": redact_error_text(e)}
+            )
             yield json.dumps(err_payload)
 
     return sse_response(_stream())

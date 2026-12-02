@@ -9,16 +9,6 @@ import httpx
 _DEFAULT_UA = "fastly-log-analysis/1.0"
 
 
-def http_get_text(url: str, *, headers: dict[str, str] | None = None, timeout: float = 30.0) -> str:
-    """Fetch a URL over HTTP(S) and return its decoded text body."""
-    hdrs = {"User-Agent": _DEFAULT_UA}
-    if headers:
-        hdrs.update(headers)
-    resp = httpx.get(url, headers=hdrs, timeout=timeout, follow_redirects=True)
-    resp.raise_for_status()
-    return resp.content.decode()
-
-
 def make_client(
     timeout: float | httpx.Timeout | None = 5.0,
     *,
@@ -36,6 +26,5 @@ def make_client(
 
 __all__ = [
     "_DEFAULT_UA",
-    "http_get_text",
     "make_client",
 ]

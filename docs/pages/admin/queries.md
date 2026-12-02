@@ -1,19 +1,21 @@
 # Live Query Monitor (`/admin/queries`)
 
-Real-time view of executing and recently completed queries across DuckDB, PostgreSQL and ClickHouse, with caller attribution (analyst, admin, cron, system), a persisted slow-query history, and a cancel action.
+> **Edition Availability:** **High-Scale only.** Pruned from Cloud Serverless (`frontend/static-export-policy.json`, `CLOUD_PRUNED_ADMIN_HREFS`, `AppLayout.tsx` redirect to `/admin`). Cloud queries execute client-side in browser DuckDB-WASM rather than server-side ClickHouse/PostgreSQL.
+
+Real-time view of executing and recently completed queries across ClickHouse and PostgreSQL, with caller attribution (analyst, admin, cron, system) and a persisted slow-query history.
 
 Source: [`frontend/app/admin/queries/`](../../../frontend/app/admin/queries/) (`_sections/QueryMonitorClient.tsx`, `QueryMonitorComponents.tsx`, `QueryMonitorSections.tsx`, `QueryMonitorDialogs.tsx`, `useQueryMonitorState.ts`).
 
 ## URL parameters
 
-All are optional and cleared when at their default: `q` (text filter), `kind` (`all`, `analyst`, `admin`, `cron`, `system`), `view` (`all`, `live`, `past`), `slow` (slow-query threshold in ms), `db` (`all`, `DuckDB`, `Postgres`, `ClickHouse`), `nogroup` (disable grouping). The Admin overview's slow-queries card links here with `?view=past&slow=...`.
+All are optional and cleared when at their default: `q` (text filter), `kind` (`all`, `analyst`, `admin`, `cron`, `system`), `view` (`all`, `live`, `past`), `slow` (slow-query threshold in ms), `db` (`all`, `ClickHouse`, `Postgres`), `nogroup` (`nogroup=1` when grouping disabled). The Admin overview's slow-queries card links here with `?view=past&slow=1000`.
 
 ## UI
 
-- Active queries with live durations, attribution and caller; a Cancel action ("Cancelling…" while pending).
-- Recently completed queries (briefly kept as faded rows) and a Notable Slow Queries panel with a selectable history window and threshold, plus a text report export.
+- Active queries with live durations, attribution, caller, `View` (`All`/`Live only`/`Past only`), `DB` (`All DBs`/`ClickHouse`/`Postgres`), and `Cancel` confirmation modal (`cron`/`system` actions).
+- Recently completed queries (briefly kept as faded rows) and a Notable Slow Queries panel with history buttons (`Recent`, `1 h`, `6 h`, `12 h`, `24 h`, `7 d`), threshold chips (`100 ms`, `500 ms` default, `1 s`, `2 s`, `5 s`), and a `"Copy queries"` clipboard button.
 - Row click opens a SQL detail dialog (full SQL via `GET /api/admin/queries/{qid}`, copy to clipboard).
-- Polling can be paused and resumed (keyboard shortcut `.`); it also pauses while the tab is hidden. A keyboard-shortcuts dialog is available.
+- Polling can be paused/resumed (`.`), `/` focuses search, and a keyboard-shortcuts dialog is available; polling pauses while the tab is hidden.
 
 ## Roles
 
@@ -26,13 +28,13 @@ Routes in [`backend/routers/admin/admin_queries.py`](../../../backend/routers/ad
 - `GET /api/admin/queries` (`SnapshotResponse`): active queries plus completed entries (`since_seq`, `include_completed`, `cold_limit`).
 - `GET /api/admin/queries/summary`: counts for badges (active by engine, slow count, latest id).
 - `GET /api/admin/queries/{qid}`: one query with its full SQL.
-- `POST /api/admin/queries/{qid}/cancel` (`CancelResponse`): interrupts a running DuckDB statement; rate limited per admin (429 `cancel_rate_limit_exceeded`) and recorded as a `query_cancelled` audit event for the query's service. ClickHouse entries carry no connection and cannot be interrupted from here.
-- `GET /api/admin/slow-queries` (`since_hours`, `threshold_ms`, `kind`, `db_type`, `sort`, `limit`), `GET /api/admin/slow-queries/count`, `DELETE /api/admin/slow-queries`: persisted history from the PostgreSQL `slow_queries` table.
-- `GET /api/admin/app-config/query-monitor`: slow-query threshold and poll interval.
+- `POST /api/admin/queries/{qid}/cancel` (`CancelResponse`): cancellation endpoint; rate limited per admin (429 `cancel_rate_limit_exceeded`).
+- `GET /api/admin/slow-queries` (`since_hours`, `threshold_ms`, `kind`, `db_type`, `sort`, `limit`) and `GET /api/admin/slow-queries/count`: persisted history from the PostgreSQL `slow_queries` table.
+- `GET /api/admin/app-config/query-monitor`: slow-query threshold and poll interval (stays reachable when `QUERY_MONITOR_ENABLED=0`, returning `{enabled: false}` to render a disabled banner rather than 404).
 
-`QUERY_MONITOR_ENABLED=0` makes these endpoints return 404; `QUERY_REGISTRY_DISABLED=1` bypasses the registry hot path entirely. The registry hooks the PostgreSQL cursor wrapper, the DuckDB connection wrapper and the ClickHouse client; DuckDB queries deregister when their result is fully fetched, not when `execute()` returns.
+All query/slow-query data endpoints return 404 when `QUERY_MONITOR_ENABLED=0` (except `/app-config/query-monitor` which returns `{enabled: false}`); `QUERY_REGISTRY_DISABLED=1` bypasses the registry hot path entirely. The registry hooks the PostgreSQL cursor wrapper and the ClickHouse client.
 
 ## Tests
 
-- E2E: `Admin Live Query Monitor Page Contract` in [`frontend/e2e/pages/admin-overview.spec.ts`](../../../frontend/e2e/pages/admin-overview.spec.ts)
+- E2E: `Admin Live Query Monitor Page Contract (/admin/queries)` in [`frontend/e2e/pages/admin-overview.spec.ts`](../../../frontend/e2e/pages/admin-overview.spec.ts)
 - Backend: [`tests/routers/test_admin_ops_and_storage.py`](../../../tests/routers/test_admin_ops_and_storage.py), [`tests/core/test_metrics_and_telemetry.py`](../../../tests/core/test_metrics_and_telemetry.py)

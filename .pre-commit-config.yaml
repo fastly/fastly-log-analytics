@@ -31,14 +31,14 @@ repos:
         # of the repository templates align CASE WHEN / SELECT columns
         # with intentional trailing spaces. Trimming them desyncs the
         # snapshot from what the source actually emits on next render.
-        exclude: '^tests/.*/__snapshots__/.*\.ambr$'
+        exclude: '^(tests/.*/__snapshots__/.*\.ambr|.*faro-web-sdk-.*\.iife\.js)$'
       - id: end-of-file-fixer
         # openapi-typescript emits openapi.json without a trailing newline;
         # end-of-file-fixer adds one, then the next regen-openapi run
         # strips it. Excluding the generated artifact breaks the cycle.
         # MapLibre assets are byte-for-byte copies from locked maplibre-gl/dist
         # via frontend/package.json postinstall/dev/build, also without EOF newlines.
-        exclude: '^frontend/(openapi\.json|public/maplibre-gl-(shared|worker)\.mjs)$'
+        exclude: '^(frontend/(openapi\.json|public/maplibre-gl-(shared|worker)\.mjs)|.*faro-web-sdk-.*\.iife\.js)$'
       - id: check-yaml
         # Docker Compose Override files use !reset / !override custom YAML
         # tags that PyYAML's default loader doesn't recognize. The compose
@@ -60,13 +60,15 @@ repos:
 
   # Secret scanner. Blocks commits that introduce credentials / API keys /
   # private keys / tokens. Configured via .gitleaks.toml at repo root
-  # (extends gitleaks' default ruleset with this repo's allowlist for
-  # tracked test fixtures and Rust lockfile checksums). Re-run with
+  # (extends gitleaks' default ruleset with exact fixture paths and historical
+  # fingerprints only). Re-run with
   # `make secret-scan` locally; CI runs the same invocation.
   #
-  # If a legitimate placeholder trips the scanner, suppress with:
-  #   - inline `#gitleaks:allow` on the line, OR
-  #   - add the file/path glob to .gitleaks.toml [allowlist] paths
+  # Adjudicate every finding before suppressing it. Use inline
+  # `#gitleaks:allow` for a current fixture line, an exact fixture path only
+  # when repeated full-history findings require it, or an exact fingerprint
+  # in .gitleaksignore for one historical finding. Never allowlist a broad
+  # directory or filename pattern.
   - repo: https://github.com/gitleaks/gitleaks
     rev: v8.30.1
     hooks:
@@ -107,8 +109,8 @@ repos:
       # isn't installed (the Scorer CI job hard-requires it).
       - id: scorer-test
         name: Rust scorer unit tests (cargo test)
-        files: ^compute/scorer/.*\.(rs|toml|lock)$
+        files: ^compute/.*\.(rs|toml|lock)$
         stages: [pre-push]
         language: system
         pass_filenames: false
-        entry: bash -c 'if command -v cargo >/dev/null || [ -x "$HOME/.cargo/bin/cargo" ]; then PATH="$HOME/.cargo/bin:$PATH" cargo test --manifest-path compute/scorer/Cargo.toml --locked; else echo "skipping scorer-test - cargo not on PATH (CI enforces it)"; fi'
+        entry: bash -c 'if command -v cargo >/dev/null || [ -x "$HOME/.cargo/bin/cargo" ]; then PATH="$HOME/.cargo/bin:$PATH" cargo test --manifest-path compute/Cargo.toml -p session-scorer --locked; else echo "skipping scorer-test - cargo not on PATH (CI enforces it)"; fi'

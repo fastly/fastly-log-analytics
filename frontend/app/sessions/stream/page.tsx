@@ -10,185 +10,41 @@ import {
   ArrowUp, ArrowDown, ArrowLeft, Activity, Layers,
 } from 'lucide-react'
 
-import { client, extractApiError, unwrapClient } from '@/lib/api'
+import { client, extractApiError, queryKeys, unwrapClient } from '@/lib/api'
 import { useEffectiveServiceId, useBootstrapResolved } from '@/hooks/useBootstrap'
 import { NoServiceSelected } from '@/components/ReportLayout'
 import { PageHeader, StatCard } from '@/components/ui/confirm-dialog'
+import {
+  StreamBitrateHelp,
+  StreamBufferHelp,
+  StreamContentHelp,
+  StreamNetworkHelp,
+  StreamStarvationHelp,
+  StreamStatHelp,
+  StreamTimelineHelp,
+} from '../_sections/SessionsHelp'
 import { AnalyticsCard } from '@/components/AnalyticsCard'
 import { PlotlyChart } from '@/components/PlotlyChart'
-import { DataTable } from '@/components/DataTable'
+import { DataTable, PopLabel } from '@/components/DataTable'
 import { Badge } from '@/components/ui/badge'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button, buttonVariants } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
 import { OBJECT_TYPE_LABELS } from '@/app/streaming/_sections/StreamingClient'
 import { formatDuration, CHART_COLORS } from '@/lib/utils'
-
-type Row = Record<string, unknown>
-
-const num = (v: unknown): number | null => {
-  if (v == null) return null
-  const n = Number(v)
-  return Number.isFinite(n) ? n : null
-}
-const str = (v: unknown): string | null => (v == null ? null : String(v))
-const bool = (v: unknown): boolean => v === true || v === 1 || v === '1' || v === 'true'
-
-interface StreamSummary {
-  durationSeconds: number | null; avgBitrate: number | null; topBitrate: number | null; utilization: number | null
-  rebufferCount: number; startupTimeMs: number | null; bufferHealthPct: number | null; totalRequests: number; videoRequests: number
-}
-interface TimelinePoint {
-  timestamp: string; bitrate: number | null; buffer: number | null; throughput: number | null; isRebuffer: boolean; isStartup: boolean
-}
-interface BitrateTier { bitrate: number; count: number; pct: number }
-interface BitrateShifts { upshifts: number; downshifts: number }
-interface BufferBucket { label: string; count: number; pct: number }
-interface StarvationEvent { timestamp: string; bitrate: number | null; buffer: number | null; throughput: number | null; url: string | null }
-interface ObjectTypeDist { type: string; label: string; count: number; pct: number }
-interface NetworkPoint { timestamp: string; throughput: number | null; rtt: number | null }
-
-interface StreamAggregates {
-  summary: StreamSummary
-  timeline: TimelinePoint[]
-  bitrateTiers: BitrateTier[]
-  bitrateShifts: BitrateShifts
-  bufferBuckets: BufferBucket[]
-  starvationEvents: StarvationEvent[]
-  objectTypeDist: ObjectTypeDist[]
-  networkTimeline: NetworkPoint[]
-  pops: string[]
-  contentIds: { id: string; count: number }[]
-}
-
-function computeAggregates(rows: Row[]): StreamAggregates {
-  const sorted = [...rows].sort((a, b) => {
-    const ta = str(a.timestamp) ?? ''
-    const tb = str(b.timestamp) ?? ''
-    return ta < tb ? -1 : ta > tb ? 1 : 0
-  })
-
-  const explicitVideo = sorted.filter((r) => {
-    const ot = str(r.cmcd_ot)
-    return ot === 'v' || ot === 'av'
-  })
-  const videoRows = explicitVideo.length > 0
-    ? explicitVideo
-    : sorted.filter((r) => num(r.cmcd_br) !== null || num(r.cmcd_bl) !== null)
-
-  const timestamps = sorted.map((r) => str(r.timestamp)).filter(Boolean) as string[]
-  const durationSeconds = timestamps.length >= 2
-    ? (new Date(timestamps[timestamps.length - 1]).getTime() - new Date(timestamps[0]).getTime()) / 1000
-    : null
-
-  const videoBitrates = videoRows.map((r) => num(r.cmcd_br)).filter((v): v is number => v !== null)
-  const avgBitrate = videoBitrates.length ? videoBitrates.reduce((a, b) => a + b, 0) / videoBitrates.length : null
-
-  const videoTopBitrates = videoRows.map((r) => num(r.cmcd_tb)).filter((v): v is number => v !== null)
-  const topBitrate = videoTopBitrates.length
-    ? Math.max(...videoTopBitrates)
-    : (videoBitrates.length ? Math.max(...videoBitrates) : null)
-
-  const utilization = avgBitrate != null && topBitrate != null && topBitrate > 0 ? avgBitrate / topBitrate : null
-  const rebufferCount = sorted.filter((r) => bool(r.cmcd_bs)).length
-
-  let startupTimeMs: number | null = null
-  if (sorted.length > 0) {
-    const firstTs = new Date(str(sorted[0].timestamp) ?? '').getTime()
-    const firstNonStartup = sorted.find((r) => !bool(r.cmcd_su) && (str(r.cmcd_ot) === 'v' || str(r.cmcd_ot) === 'av' || num(r.cmcd_br) !== null))
-    if (firstNonStartup) startupTimeMs = new Date(str(firstNonStartup.timestamp) ?? '').getTime() - firstTs
-  }
-
-  const videoBuffers = videoRows.map((r) => num(r.cmcd_bl)).filter((v): v is number => v !== null)
-  const bufferHealthPct = videoBuffers.length
-    ? (videoBuffers.filter((b) => b > 0).length / videoBuffers.length) * 100
-    : null
-
-  const summary: StreamSummary = {
-    durationSeconds, avgBitrate, topBitrate, utilization, rebufferCount,
-    startupTimeMs, bufferHealthPct, totalRequests: sorted.length, videoRequests: videoRows.length,
-  }
-
-  const timeline: TimelinePoint[] = videoRows.map((r) => ({
-    timestamp: str(r.timestamp) ?? '',
-    bitrate: num(r.cmcd_br),
-    buffer: num(r.cmcd_bl),
-    throughput: num(r.cmcd_mtp),
-    isRebuffer: bool(r.cmcd_bs),
-    isStartup: bool(r.cmcd_su),
-  }))
-
-  const tierCounts = new Map<number, number>()
-  for (const br of videoBitrates) tierCounts.set(br, (tierCounts.get(br) ?? 0) + 1)
-  const bitrateTiers: BitrateTier[] = [...tierCounts.entries()]
-    .sort((a, b) => b[0] - a[0])
-    .map(([bitrate, count]) => ({
-      bitrate, count, pct: videoBitrates.length ? (count / videoBitrates.length) * 100 : 0,
-    }))
-
-  let upshifts = 0
-  let downshifts = 0
-  for (let i = 1; i < videoBitrates.length; i++) {
-    if (videoBitrates[i] > videoBitrates[i - 1]) upshifts++
-    else if (videoBitrates[i] < videoBitrates[i - 1]) downshifts++
-  }
-
-  const bucketDefs: [string, (v: number) => boolean][] = [
-    ['0 (empty)', (v) => v === 0],
-    ['< 2s', (v) => v > 0 && v < 2000],
-    ['2–10s', (v) => v >= 2000 && v < 10000],
-    ['10–30s', (v) => v >= 10000 && v < 30000],
-    ['30s+', (v) => v >= 30000],
-  ]
-  const bufferBuckets: BufferBucket[] = bucketDefs.map(([label, pred]) => {
-    const count = videoBuffers.filter(pred).length
-    return { label, count, pct: videoBuffers.length ? (count / videoBuffers.length) * 100 : 0 }
-  })
-
-  const starvationEvents: StarvationEvent[] = sorted
-    .filter((r) => bool(r.cmcd_bs))
-    .map((r) => ({
-      timestamp: str(r.timestamp) ?? '',
-      bitrate: num(r.cmcd_br),
-      buffer: num(r.cmcd_bl),
-      throughput: num(r.cmcd_mtp),
-      url: str(r.url),
-    }))
-
-  const otCounts = new Map<string, number>()
-  for (const r of sorted) {
-    const ot = str(r.cmcd_ot) ?? 'unknown'
-    otCounts.set(ot, (otCounts.get(ot) ?? 0) + 1)
-  }
-  const objectTypeDist: ObjectTypeDist[] = [...otCounts.entries()]
-    .sort((a, b) => b[1] - a[1])
-    .map(([type, count]) => ({
-      type, label: OBJECT_TYPE_LABELS[type] ?? type, count, pct: sorted.length ? (count / sorted.length) * 100 : 0,
-    }))
-
-  const networkTimeline: NetworkPoint[] = sorted
-    .filter((r) => num(r.cmcd_mtp) !== null || num(r.tcp_rtt) !== null)
-    .map((r) => ({ timestamp: str(r.timestamp) ?? '', throughput: num(r.cmcd_mtp), rtt: num(r.tcp_rtt) }))
-
-  const popSet = new Set<string>()
-  const cidCounts = new Map<string, number>()
-  for (const r of sorted) {
-    const p = str(r.pop)
-    if (p) popSet.add(p)
-    const cid = str(r.cmcd_cid)
-    if (cid) cidCounts.set(cid, (cidCounts.get(cid) ?? 0) + 1)
-  }
-  const contentIds = [...cidCounts.entries()].sort((a, b) => b[1] - a[1]).map(([id, count]) => ({ id, count }))
-
-  return {
-    summary, timeline, bitrateTiers, bitrateShifts: { upshifts, downshifts },
-    bufferBuckets, starvationEvents, objectTypeDist, networkTimeline, pops: [...popSet], contentIds,
-  }
-}
-
-export function useStreamAggregates(rows: Row[] | undefined): StreamAggregates | null {
-  return useMemo(() => (rows?.length ? computeAggregates(rows) : null), [rows])
-}
+import {
+  useStreamAggregates,
+  type BitrateShifts,
+  type BitrateTier,
+  type BufferBucket,
+  type NetworkPoint,
+  type ObjectTypeDist,
+  type StarvationEvent,
+  type StreamAggregates,
+  type StreamRow as Row,
+  type StreamSummary,
+  type TimelinePoint,
+} from './_components/streamAggregates'
 
 const TIMELINE_LAYOUT = {
   yaxis: { title: { text: 'kbps' } },
@@ -234,6 +90,7 @@ function StreamTimeline({ timeline, isLoading }: { timeline: TimelinePoint[]; is
       title="Session Timeline" icon={<Activity className="h-4 w-4" />} isLoading={isLoading} isEmpty={!timeline.length}
       className="h-[400px] mb-6" contentClassName="p-2"
       description="Bitrate and throughput (left axis) with buffer depth (right axis). Red dashed lines mark rebuffer events."
+      helpContent={<StreamTimelineHelp />}
     >
       <PlotlyChart data={traces} layout={layout} height="100%" />
     </AnalyticsCard>
@@ -242,7 +99,13 @@ function StreamTimeline({ timeline, isLoading }: { timeline: TimelinePoint[]; is
 
 function SummaryCards({ aggregates }: { aggregates: StreamAggregates }) {
   const { summary: s } = aggregates
-  const cards = [
+  const cards: Array<{
+    title: 'Duration' | 'Avg Bitrate' | 'Top Bitrate' | 'Utilization' | 'Rebuffers' | 'Startup Time' | 'Buffer Health'
+    value: string | number
+    sub: string
+    icon: typeof Clock
+    iconClassName?: string
+  }> = [
     { title: 'Duration', value: s.durationSeconds != null ? formatDuration(s.durationSeconds) : '—', sub: `${s.totalRequests} requests`, icon: Clock },
     { title: 'Avg Bitrate', value: s.avgBitrate != null ? `${Math.round(s.avgBitrate)} kbps` : '—', sub: `${s.videoRequests} video segments`, icon: Gauge },
     { title: 'Top Bitrate', value: s.topBitrate != null ? `${Math.round(s.topBitrate)} kbps` : '—', sub: 'highest available tier', icon: ArrowUp },
@@ -253,7 +116,7 @@ function SummaryCards({ aggregates }: { aggregates: StreamAggregates }) {
   ]
   return (
     <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-4">
-      {cards.map((c) => <StatCard key={c.title} {...c} />)}
+      {cards.map((c) => <StatCard key={c.title} {...c} helpContent={<StreamStatHelp metric={c.title} />} />)}
     </div>
   )
 }
@@ -274,6 +137,7 @@ function BitrateAnalysis({ aggregates, isLoading }: { aggregates: StreamAggregat
     <AnalyticsCard
       title="Bitrate Distribution" icon={<Gauge className="h-4 w-4" />} isLoading={isLoading}
       isEmpty={!aggregates.bitrateTiers.length} className="h-[360px]" contentClassName="p-2"
+      helpContent={<StreamBitrateHelp />}
       headerAction={
         <div className="flex items-center gap-3 text-xs text-muted-foreground">
           <span className="flex items-center gap-1"><ArrowUp className="h-3 w-3 text-green-500" />{aggregates.bitrateShifts.upshifts} up</span>
@@ -306,6 +170,7 @@ function BufferAnalysis({ aggregates, isLoading }: { aggregates: StreamAggregate
     <AnalyticsCard
       title="Buffer Depth Distribution" icon={<BarChart3 className="h-4 w-4" />} isLoading={isLoading}
       isEmpty={!aggregates.bufferBuckets.length} className="h-[360px]" contentClassName="p-2"
+      helpContent={<StreamBufferHelp />}
     >
       <PlotlyChart data={chartData} layout={SEGMENT_BAR_LAYOUT} height="100%" />
     </AnalyticsCard>
@@ -330,11 +195,12 @@ function NetworkAnalysis({ aggregates, isLoading }: { aggregates: StreamAggregat
     <AnalyticsCard
       title="Network Conditions" icon={<Wifi className="h-4 w-4" />} isLoading={isLoading}
       isEmpty={!aggregates.networkTimeline.length} className="h-[360px]" contentClassName="p-2"
+      helpContent={<StreamNetworkHelp />}
       headerAction={
         aggregates.pops.length > 0 ? (
           <div className="flex items-center gap-1 text-xs text-muted-foreground">
             <span>POPs:</span>
-            {aggregates.pops.map((pop) => <Badge key={pop} variant="secondary" className="text-[10px] px-1.5 py-0">{pop}</Badge>)}
+            {aggregates.pops.map((pop) => <Badge key={pop} variant="secondary" className="text-[10px] px-1.5 py-0"><PopLabel code={pop} /></Badge>)}
           </div>
         ) : undefined
       }
@@ -364,6 +230,7 @@ function ContentBreakdown({ aggregates, isLoading }: { aggregates: StreamAggrega
       title="Content Breakdown" icon={<Layers className="h-4 w-4" />} isLoading={isLoading}
       isEmpty={!aggregates.objectTypeDist.length && !aggregates.contentIds.length}
       className="min-h-[360px]" contentClassName="p-2"
+      helpContent={<StreamContentHelp />}
     >
       <div className="flex flex-col gap-4 h-full">
         {aggregates.objectTypeDist.length > 0 && (
@@ -394,6 +261,7 @@ function StarvationTable({ events }: { events: StarvationEvent[] }) {
     <AnalyticsCard
       title="Buffer Starvation Events" icon={<AlertTriangle className="h-4 w-4" />} isEmpty={!events.length}
       description="Requests where the player reported buffer starvation (cmcd_bs=true)."
+      helpContent={<StreamStarvationHelp />}
     >
       <DataTable columns={STARVATION_COLUMNS} data={events} />
     </AnalyticsCard>
@@ -409,13 +277,20 @@ function StreamDetailClient() {
     // Fallback when NuqsAdapter is not mounted in unit tests
   }
   const token = nuqsToken ?? searchParams.get('token')
+  const hasSession = Boolean(token)
   const activeServiceId = useEffectiveServiceId() ?? null
   const bootstrapResolved = useBootstrapResolved()
 
   const { data: detailData, isLoading, isError, error, refetch } = useQuery({
-    queryKey: ['stream-detail', activeServiceId, token],
-    queryFn: async ({ signal }) => unwrapClient(client.POST('/api/sessions/detail', { signal, body: { session_token: token! } })),
-    enabled: !!activeServiceId && !!token,
+    queryKey: queryKeys.sessions.streamDetail(activeServiceId, token),
+    queryFn: async ({ signal }) => {
+      if (!token) {
+        throw new Error('Stream link unavailable. Reopen Stream Details from the Sessions list in this tab.')
+      }
+      return unwrapClient(client.POST('/api/sessions/detail', { signal, body: { session_token: token } }))
+    },
+    enabled: !!activeServiceId && hasSession,
+    retry: false,
   })
 
   const aggregates = useStreamAggregates(detailData?.data)
@@ -424,11 +299,11 @@ function StreamDetailClient() {
     return <NoServiceSelected icon={Film} message="Select a service to view stream details." />
   }
 
-  if (!token) {
+  if (!hasSession) {
     return (
       <div className="space-y-6">
         <PageHeader title="Stream Details" icon={Film} />
-        <Alert>
+        <Alert role="status" data-testid="stream-detail-parameter-required">
           <AlertTriangle className="h-4 w-4" />
           <AlertTitle>No session token</AlertTitle>
           <AlertDescription>
@@ -474,6 +349,12 @@ function StreamDetailClient() {
         </>
       ) : aggregates ? (
         <SummaryCards aggregates={aggregates} />
+      ) : !isError && detailData ? (
+        <Alert role="status">
+          <Film className="h-4 w-4" />
+          <AlertTitle>No requests found</AlertTitle>
+          <AlertDescription>No streaming records are available for this session in your accessible time window.</AlertDescription>
+        </Alert>
       ) : null}
 
       {isError && (
@@ -496,7 +377,7 @@ function StreamDetailClient() {
       )}
 
       {aggregates && aggregates.summary.videoRequests === 0 && (
-        <Alert>
+        <Alert role="status">
           <Film className="h-4 w-4" />
           <AlertTitle>No video segment requests</AlertTitle>
           <AlertDescription>

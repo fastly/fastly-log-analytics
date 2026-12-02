@@ -1,0 +1,1303 @@
+// @vitest-environment node
+import { parquetWriteBuffer } from "hyparquet-writer";
+import { describe, expect, it } from "vitest";
+import { Histogram } from "./histogram";
+import { Hll } from "./hll";
+import type { ManifestFile } from "./manifest";
+import { readColumns } from "./parquet";
+import { fnv1a32 } from "../parquet-key";
+import {
+  decodeRollup,
+  deserializeDecodedRollup,
+  mergeRollups,
+  planRollup,
+  queryRollup,
+  rebucketSeries,
+  rollupGroup,
+  serializeDecodedRollup,
+  type Rollup,
+  type RollupAgg,
+} from "./rollup-query";
+import { defineSummarySpec } from "./summary-projection";
+import {
+  FIXTURE_START,
+  SUMMARY_FIXTURE_BUFFERS as BUFFERS,
+  fixtureFiles,
+  fixturePage,
+} from "./summary-fixtures";
+import { fixtureSource, projectingSource, rangedReadsOnly } from "./test-fixtures";
+import { INSIGHTS_RESIDUAL } from "../insights-residual";
+import { MissingCloudFileError } from "./file-errors";
+
+const HOUR = 3_600_000;
+const T0 = FIXTURE_START * 1000;
+const RAW = fixtureFiles("raw");
+const WINDOWS = fixtureFiles("window");
+const HOURS = fixtureFiles("hour", (e) => e.sources === 4);
+const DAY = fixtureFiles("day");
+const at = (file: ManifestFile) => Date.parse(file.start);
+
+async function decodeAll(files: ManifestFile[], stepMs = 300_000) {
+  const decoded = await Promise.all(
+    files.map((file) => decodeRollup(BUFFERS[file.key], stepMs)),
+  );
+  return mergeRollups(decoded.map((d) => d!));
+}
+
+const dimCounts = (rollup: Rollup, dim: string) =>
+  Object.fromEntries(
+    [...(rollup.dims.get(dim) ?? new Map())].map(([value, agg]) => [
+      value,
+      [agg.requests, agg.status5xx, agg.respBytes, agg.rttSum, agg.rttCount],
+    ]),
+  );
+
+const overall = (rollup: Rollup) =>
+  [...(rollup.series.get("overall")?.get("")?.values() ?? [])].reduce(
+    (sum, agg) => sum + agg.requests,
+    0,
+  );
+
+const dimTotal = (rollup: Rollup, dim: string) =>
+  [...(rollup.dims.get(dim)?.values() ?? [])].reduce((sum, agg) => sum + agg.requests, 0);
+
+describe("decodeRollup and mergeRollups", () => {
+  it("adds up to the timed raw rows and agrees across windows, hour and day bundles", async () => {
+    const raw = await Promise.all(
+      RAW.map((file) => readColumns(BUFFERS[file.key], ["pop", "timestamp"])),
+    );
+    const byPop = new Map<string, number>();
+    let rows = 0;
+    for (const { rows: n, columns } of raw) {
+      const pops = columns.get("pop")!;
+      const ts = columns.get("timestamp")!;
+      for (let i = 0; i < n; i++) {
+        // Summaries, like the raw queries' time bounds, skip untimed rows.
+        if (ts[i] == null) continue;
+        const pop = pops[i] as string | null;
+        if (pop) byPop.set(pop, (byPop.get(pop) ?? 0) + 1);
+        rows++;
+      }
+    }
+
+    const windows = await decodeAll(WINDOWS);
+    const hours = await decodeAll(HOURS);
+    const day = await decodeAll(DAY, HOUR);
+
+    expect(overall(windows)).toBe(rows);
+    expect(
+      Object.fromEntries(
+        [...windows.dims.get("pop")!].map(([pop, agg]) => [pop, agg.requests]),
+      ),
+    ).toEqual(Object.fromEntries(byPop));
+    for (const dim of ["pop", "country", "proto"]) {
+      expect(dimCounts(hours, dim), dim).toEqual(dimCounts(windows, dim));
+      expect(dimCounts(day, dim), dim).toEqual(dimCounts(windows, dim));
+    }
+    expect(overall(hours)).toBe(rows);
+    expect(overall(day)).toBe(rows);
+    expect(windows.seriesStepMs).toBe(300_000);
+    expect(day.seriesStepMs).toBe(HOUR);
+    const rtt = (r: Rollup) =>
+      r.series.get("overall")!.get("")!.values().reduce(
+        (h, agg) => (agg.hists.rtt ? (h.merge(agg.hists.rtt), h) : h),
+        new Histogram(),
+      );
+    expect(rtt(day).count()).toBe(rtt(windows).count());
+    expect(rtt(day).quantile(0.5)).toBe(rtt(windows).quantile(0.5));
+  });
+
+  it("keeps the all_fields value counts of the timed raw rows, merged across windows and bundles", async () => {
+    const raw = await Promise.all(
+      RAW.map((file) => readColumns(BUFFERS[file.key], ["cache", "asn", "timestamp"])),
+    );
+    const expected = { cache: new Map<string, number>(), asn: new Map<string, number>() };
+    for (const { rows: n, columns } of raw) {
+      const ts = columns.get("timestamp")!;
+      for (let i = 0; i < n; i++) {
+        if (ts[i] == null) continue;
+        for (const field of ["cache", "asn"] as const) {
+          const value = columns.get(field)![i];
+          if (value == null) continue;
+          const counts = expected[field];
+          counts.set(String(value), (counts.get(String(value)) ?? 0) + 1);
+        }
+      }
+    }
+    const counts = (rollup: Rollup, field: string) => Object.fromEntries(rollup.fields.get(field) ?? []);
+    for (const rollup of [await decodeAll(WINDOWS), await decodeAll(HOURS), await decodeAll(DAY, HOUR)]) {
+      expect(counts(rollup, "cache")).toEqual(Object.fromEntries(expected.cache));
+      expect(counts(rollup, "asn")).toEqual(Object.fromEntries(expected.asn));
+      expect([...rollup.truncated].filter((key) => key.startsWith("all_fields/"))).toEqual([]);
+    }
+  });
+
+  it("returns null for a file that is not summary v3", async () => {
+    expect(await decodeRollup(BUFFERS[RAW[0].key], 300_000)).toBeNull();
+  });
+
+  it("merges into fresh aggregates, leaving its inputs untouched", async () => {
+    const a = (await decodeRollup(BUFFERS[WINDOWS[0].key], 300_000))!;
+    const before = a.dims.get("pop")!.values().next().value!.requests;
+    const rttHist = () =>
+      [...a.series.get("overall")!.get("")!.values()].find((agg) => agg.hists.rtt)!
+        .hists.rtt!;
+    const histBefore = rttHist().count();
+    mergeRollups([a, a]);
+    expect(a.dims.get("pop")!.values().next().value!.requests).toBe(before);
+    expect(rttHist().count()).toBe(histBefore);
+  });
+});
+
+describe("rebucketSeries", () => {
+  it("sums steps into coarser buckets and refuses buckets finer than or misaligned with the step", async () => {
+    const windows = await decodeAll(WINDOWS);
+    const hourly = rebucketSeries(windows, "asn", HOUR)!;
+    for (const [asn, buckets] of windows.series.get("asn")!) {
+      const byHour = new Map<number, number>();
+      for (const [t, agg] of buckets) {
+        const h = Math.floor(t / HOUR) * HOUR;
+        byHour.set(h, (byHour.get(h) ?? 0) + agg.requests);
+      }
+      expect(
+        Object.fromEntries([...hourly.get(asn)!].map(([t, agg]) => [t, agg.requests])),
+        asn,
+      ).toEqual(Object.fromEntries(byHour));
+    }
+    const rttCount = (series: Map<string, Map<number, RollupAgg>>) =>
+      [...series.values()].flatMap((b) => [...b.values()]).reduce((n, agg) => n + (agg.hists.rtt?.count() ?? 0), 0);
+    expect(rttCount(hourly)).toBe(rttCount(windows.series.get("asn")!));
+    expect(rebucketSeries(windows, "asn", 60_000)).toBeNull();
+    expect(rebucketSeries(windows, "asn", 450_000)).toBeNull();
+    expect(rebucketSeries(await decodeAll(DAY, HOUR), "asn", 900_000)).toBeNull();
+    expect(rebucketSeries(windows, "missing", HOUR)).toEqual(new Map());
+  });
+});
+
+describe("planRollup", () => {
+  const all = [...WINDOWS, ...HOURS, ...DAY];
+
+  it("answers a fully covered range from the coarsest summaries", () => {
+    const plan = planRollup(RAW, all, T0, T0 + 2 * HOUR)!;
+    expect(plan.files.map((use) => use.file.key)).toEqual(DAY.map((f) => f.key));
+    expect(plan.dataFromMs).toBe(T0);
+    expect(plan.dataThroughMs).toBe(T0 + 2 * HOUR);
+  });
+
+  it("omits an open tail of windows without summaries and reports data through", () => {
+    const summaries = [
+      ...HOURS.filter((f) => at(f) === T0),
+      ...WINDOWS.filter((f) => at(f) < T0 + HOUR + 45 * 60_000),
+    ];
+    const plan = planRollup(RAW, summaries, T0, T0 + 2 * HOUR)!;
+    expect(plan.dataThroughMs).toBe(T0 + HOUR + 45 * 60_000);
+    expect(plan.files).toHaveLength(4);
+  });
+
+  it("trims a head window that starts before the range", () => {
+    const plan = planRollup(RAW, all, T0 + 5 * 60_000, T0 + 2 * HOUR)!;
+    expect(plan.dataFromMs).toBe(T0 + 15 * 60_000);
+    expect(plan.dataThroughMs).toBe(T0 + 2 * HOUR);
+    expect(
+      plan.files.flatMap((use) => use.covers).map((f) => f.key).toSorted(),
+    ).toEqual(RAW.slice(1).map((f) => f.key).toSorted());
+  });
+
+  it("falls back to raw for a gap before the newest summary", () => {
+    const summaries = WINDOWS.filter(
+      (f) => at(f) !== T0 + HOUR + 15 * 60_000,
+    );
+    expect(planRollup(RAW, summaries, T0, T0 + 2 * HOUR)).toBeNull();
+  });
+
+  describe("with a residual budget", () => {
+    const keys = (files: readonly ManifestFile[] | undefined) => (files ?? []).map((f) => f.key);
+    const cutAt = (file: ManifestFile) => RAW.find((r) => r.start === file.start)!;
+
+    it("plans a window crossing the range start as residual, data from the range start", () => {
+      const fromMs = T0 + 5 * 60_000;
+      const plan = planRollup(RAW, all, fromMs, T0 + 2 * HOUR, { residualBytes: Infinity })!;
+      expect(keys(plan.residual)).toEqual([RAW[0].key]);
+      expect(plan.dataFromMs).toBe(fromMs);
+      expect(plan.dataThroughMs).toBe(T0 + 2 * HOUR);
+      expect(plan.files.flatMap((use) => use.covers).map((f) => f.key)).not.toContain(RAW[0].key);
+    });
+
+    it("plans a gap and a long open tail as residual instead of null", () => {
+      const gap = WINDOWS.find((f) => at(f) === T0 + 15 * 60_000)!;
+      const summaries = WINDOWS.filter((f) => f !== gap && at(f) < T0 + HOUR);
+      expect(planRollup(RAW, summaries, T0, T0 + 2 * HOUR)).toBeNull();
+      const plan = planRollup(RAW, summaries, T0, T0 + 2 * HOUR, { residualBytes: Infinity })!;
+      expect(keys(plan.residual).toSorted()).toEqual(
+        [cutAt(gap), ...RAW.filter((f) => at(f) >= T0 + HOUR)].map((f) => f.key).toSorted(),
+      );
+      expect(plan.dataThroughMs).toBe(T0 + 2 * HOUR);
+    });
+
+    it("clips a residual window crossing the range end", () => {
+      const toMs = T0 + 2 * HOUR - 5 * 60_000;
+      const plan = planRollup(RAW, all, T0, toMs, { residualBytes: Infinity })!;
+      expect(keys(plan.residual)).toEqual([RAW.at(-1)!.key]);
+      expect(plan.dataThroughMs).toBe(toMs);
+    });
+
+    it("is null when the residual's listed bytes pass the budget", () => {
+      const fromMs = T0 + 5 * 60_000;
+      expect(planRollup(RAW, all, fromMs, T0 + 2 * HOUR, { residualBytes: RAW[0].size })).not.toBeNull();
+      expect(planRollup(RAW, all, fromMs, T0 + 2 * HOUR, { residualBytes: RAW[0].size - 1 })).toBeNull();
+    });
+
+    it("admits an accumulated Insights residual above the old 160 MiB cap", () => {
+      const accumulated = RAW.map((file, i) =>
+        i === 0 ? { ...file, size: 200 * 1024 * 1024 } : file,
+      );
+      const plan = planRollup(
+        accumulated,
+        all,
+        T0 + 5 * 60_000,
+        T0 + 2 * HOUR,
+        { residualBytes: INSIGHTS_RESIDUAL.maxBytes },
+      );
+      expect(plan?.residual).toHaveLength(1);
+      expect(plan?.residual?.[0].key).toBe(accumulated[0].key);
+    });
+  });
+
+  it("falls back to raw when the omitted tail is longer than one raw window", () => {
+    const summaries = WINDOWS.filter((f) => at(f) < T0 + HOUR + 30 * 60_000);
+    expect(planRollup(RAW, summaries, T0, T0 + 2 * HOUR)).toBeNull();
+  });
+
+  it("falls back to raw when nothing is covered", () => {
+    expect(planRollup(RAW, [], T0, T0 + 2 * HOUR)).toBeNull();
+  });
+
+  // `compact={a}-{b}-c{n}-n{rows}-{tags}` names its sources by the sorted
+  // FNV-1a hashes of their file names (`telemetry/compact.rs` `compact_key`).
+  const fileName = (f: ManifestFile) => f.key.slice(f.key.lastIndexOf("/") + 1);
+  const compactOf = (sources: ManifestFile[]): ManifestFile => {
+    const dir = sources[0].key.replace(/(hour=\d{2}\/).*$/, "$1");
+    const tags = [...new Set(sources.map((f) => fnv1a32(fileName(f))))]
+      .sort((x, y) => x - y)
+      .map((t) => t.toString(16).padStart(8, "0"))
+      .join("");
+    const a = Math.min(...sources.map((f) => Date.parse(f.start) / 1000));
+    const b = Math.max(...sources.map((f) => Date.parse(f.end) / 1000));
+    const rows = sources.reduce((sum, f) => sum + (f.rows ?? 0), 0);
+    return {
+      key: `${dir}catalog1/${"0".repeat(64)}/compact=${a}-${b}-c${sources.length}-n${rows}-${tags}.parquet`,
+      start: new Date(a * 1000).toISOString(),
+      end: new Date(b * 1000).toISOString(),
+      rows,
+      size: 1,
+    };
+  };
+  const hour1Raw = RAW.filter((f) => at(f) >= T0 + HOUR);
+  const openHour = [...HOURS.filter((f) => at(f) === T0), ...WINDOWS];
+
+  it("answers a compacted open hour from the summaries of the windows the compact names", () => {
+    const compact = compactOf(hour1Raw.slice(0, 3));
+    const raw = [...RAW.filter((f) => at(f) < T0 + HOUR), compact, hour1Raw[3]];
+    const plan = planRollup(raw, openHour, T0, T0 + 2 * HOUR)!;
+    expect(plan).not.toBeNull();
+    expect(plan.dataThroughMs).toBe(T0 + 2 * HOUR);
+    const answering = plan.files
+      .filter((use) => use.covers.includes(compact))
+      .map((use) => use.file.key);
+    expect(answering.toSorted()).toEqual(
+      WINDOWS.filter(
+        (f) => at(f) >= T0 + HOUR && at(f) < T0 + HOUR + 45 * 60_000,
+      )
+        .map((f) => f.key)
+        .toSorted(),
+    );
+  });
+
+  it("answers compacts merged from compacts only when the hour's window summaries add up", () => {
+    const merged = compactOf([
+      compactOf(hour1Raw.slice(0, 2)),
+      compactOf(hour1Raw.slice(2, 4)),
+    ]);
+    const raw = [...RAW.filter((f) => at(f) < T0 + HOUR), merged];
+    const plan = planRollup(raw, openHour, T0, T0 + 2 * HOUR)!;
+    expect(plan).not.toBeNull();
+    expect(plan.dataThroughMs).toBe(T0 + 2 * HOUR);
+    expect(
+      plan.files.filter((use) => use.covers.includes(merged)),
+    ).toHaveLength(4);
+
+    const missing = openHour.filter(
+      (f) => at(f) !== T0 + HOUR + 15 * 60_000 || !WINDOWS.includes(f),
+    );
+    expect(planRollup(raw, missing, T0, T0 + 2 * HOUR)).toBeNull();
+  });
+
+  it("reads a compact raw when a window it names has no summary", () => {
+    const compact = compactOf(hour1Raw.slice(0, 3));
+    const raw = [...RAW.filter((f) => at(f) < T0 + HOUR), compact, hour1Raw[3]];
+    const missing = openHour.filter(
+      (f) => at(f) !== T0 + HOUR + 15 * 60_000 || !WINDOWS.includes(f),
+    );
+    expect(planRollup(raw, missing, T0, T0 + 2 * HOUR)).toBeNull();
+  });
+
+  it("answers a compacted open hour from its open_bundle plus trailing window summaries", () => {
+    const compact = compactOf(hour1Raw);
+    const raw = [...RAW.filter((f) => at(f) < T0 + HOUR), compact];
+    const openRows = hour1Raw
+      .slice(0, 3)
+      .reduce((sum, f) => sum + (f.rows ?? 0), 0);
+    const openEndMs = Date.parse(hour1Raw[2].end);
+    const openBundle: ManifestFile = {
+      key: `processed/summary_bundle/request/sha256=${"a".repeat(64)}/year=2027/month=01/day=15/open_bundle=09-${openEndMs}-c3-n${openRows}-h0123456789abcdef.parquet`,
+      start: hour1Raw[0].start,
+      end: hour1Raw[2].end,
+      rows: openRows,
+      size: 1,
+    };
+    const trailingSummary = WINDOWS.find(
+      (f) => at(f) === Date.parse(hour1Raw[3].start),
+    )!;
+    const summaries = [
+      ...HOURS.filter((f) => at(f) === T0),
+      openBundle,
+      trailingSummary,
+    ];
+
+    const plan = planRollup(raw, summaries, T0, T0 + 2 * HOUR)!;
+    expect(plan).not.toBeNull();
+    expect(plan.dataThroughMs).toBe(T0 + 2 * HOUR);
+    const answering = plan.files
+      .filter((use) => use.covers.includes(compact))
+      .map((use) => use.file.key);
+    expect(answering.toSorted()).toEqual(
+      [openBundle.key, trailingSummary.key].toSorted(),
+    );
+
+    // If the trailing summary is missing, rows no longer add up -> must fall back to raw.
+    expect(
+      planRollup(
+        raw,
+        [...HOURS.filter((f) => at(f) === T0), openBundle],
+        T0,
+        T0 + 2 * HOUR,
+      ),
+    ).toBeNull();
+
+    // If the requested range starts mid-hour, the open hour is partial -> must fall back to raw.
+    expect(
+      planRollup(raw, summaries, T0 + HOUR + 5 * 60_000, T0 + 2 * HOUR),
+    ).toBeNull();
+  });
+
+  it("uses a compacted open hour's open_bundle when the live tail window crosses the range end", () => {
+    // Live shape: a compact and a still-live window both inside the open bundle,
+    // and the newest window (with its summary) ending after `toMs`.
+    const compact = compactOf(hour1Raw.slice(0, 2));
+    const raw = [...RAW.filter((f) => at(f) < T0 + HOUR), compact, hour1Raw[2], hour1Raw[3]];
+    const openRows = hour1Raw.slice(0, 3).reduce((sum, f) => sum + (f.rows ?? 0), 0);
+    const openEndMs = Date.parse(hour1Raw[2].end);
+    const openBundle: ManifestFile = {
+      key: `processed/summary_bundle/request/sha256=${"a".repeat(64)}/year=2027/month=01/day=15/open_bundle=09-${openEndMs}-c3-n${openRows}-h0123456789abcdef.parquet`,
+      start: hour1Raw[0].start,
+      end: hour1Raw[2].end,
+      rows: openRows,
+      size: 1,
+    };
+    const tailSummary = WINDOWS.find((f) => at(f) === at(hour1Raw[3]))!;
+    const summaries = [...HOURS.filter((f) => at(f) === T0), openBundle, tailSummary];
+    const toMs = at(hour1Raw[3]) + 5 * 60_000;
+
+    const plan = planRollup(raw, summaries, T0, toMs)!;
+    expect(plan).not.toBeNull();
+    expect(plan.dataThroughMs).toBe(openEndMs);
+    const open = plan.files.find((use) => use.file.key === openBundle.key)!;
+    expect(open.covers.toSorted((a, b) => a.key.localeCompare(b.key))).toEqual(
+      [compact, hour1Raw[2]].toSorted((a, b) => a.key.localeCompare(b.key)),
+    );
+
+    // A bundle reaching past the range end could hold rows after it.
+    const late = Date.parse(hour1Raw[3].end);
+    const longBundle = {
+      ...openBundle,
+      key: openBundle.key.replace(`open_bundle=09-${openEndMs}-`, `open_bundle=09-${late}-`),
+      end: hour1Raw[3].end,
+    };
+    expect(planRollup(raw, [...HOURS.filter((f) => at(f) === T0), longBundle], T0, toMs)).toBeNull();
+    // A raw file of the hour that starts before the range still makes the hour partial.
+    expect(planRollup(raw, summaries, T0 + HOUR + 5 * 60_000, toMs)).toBeNull();
+  });
+
+  it("plans a mid-hour boundary hour with straddling, tier-1, and tier-2 compacts instead of returning null", () => {
+    const fromMs = Date.parse("2026-11-25T17:12:26Z");
+    const toMs = Date.parse("2026-11-25T18:00:00Z");
+    const hourDir = "processed/request/year=2026/month=11/day=25/hour=17/";
+    const sumDir = "processed/summary/request/year=2026/month=11/day=25/hour=17/";
+    const mkTime = (mm: number) => `2026-11-25T17:${String(mm).padStart(2, "0")}:00Z`;
+    const mkEpoch = (mm: number) => Date.parse(mkTime(mm)) / 1000;
+
+    const straddling: ManifestFile = {
+      key: `${hourDir}compact=${mkEpoch(8)}-${mkEpoch(14)}-c21-n1000-deadbeef.parquet`,
+      start: mkTime(8),
+      end: mkTime(14),
+      rows: 1000,
+      size: 10_000,
+      sources: 21,
+    };
+    const tier1WinNames = [
+      `${mkEpoch(14)}-${mkEpoch(16)}-w1-n100`,
+      `${mkEpoch(16)}-${mkEpoch(18)}-w2-n150`,
+    ];
+    const tier1Tags = tier1WinNames
+      .map((n) => fnv1a32(`window=${n}.parquet`).toString(16).padStart(8, "0"))
+      .join("");
+    const tier1: ManifestFile = {
+      key: `${hourDir}compact=${mkEpoch(14)}-${mkEpoch(18)}-c2-n250-${tier1Tags}.parquet`,
+      start: mkTime(14),
+      end: mkTime(18),
+      rows: 250,
+      size: 4_000,
+      sources: 2,
+    };
+    const tier2: ManifestFile = {
+      key: `${hourDir}compact=${mkEpoch(18)}-${mkEpoch(42)}-c2-n30244-1c067e82b4005d63.parquet`,
+      start: mkTime(18),
+      end: mkTime(42),
+      rows: 30244,
+      size: 50_000,
+      sources: 2,
+    };
+    const tier1Summaries: ManifestFile[] = [
+      {
+        key: `${sumDir}summary=${tier1WinNames[0]}.parquet`,
+        start: mkTime(14),
+        end: mkTime(16),
+        rows: 100,
+        size: 1_000,
+        kind: "window",
+      },
+      {
+        key: `${sumDir}summary=${tier1WinNames[1]}.parquet`,
+        start: mkTime(16),
+        end: mkTime(18),
+        rows: 150,
+        size: 1_000,
+        kind: "window",
+      },
+    ];
+    const tier2Summaries: ManifestFile[] = Array.from({ length: 12 }, (_, i) => {
+      const startMin = 18 + i * 2;
+      const endMin = startMin + 2;
+      const rows = i === 11 ? 30244 - 11 * 2500 : 2500;
+      return {
+        key: `${sumDir}summary=${mkEpoch(startMin)}-${mkEpoch(endMin)}-t${i}-n${rows}.parquet`,
+        start: mkTime(startMin),
+        end: mkTime(endMin),
+        rows,
+        size: 1_000,
+        kind: "window",
+      };
+    });
+
+    const plan = planRollup(
+      [straddling, tier1, tier2],
+      [...tier1Summaries, ...tier2Summaries],
+      fromMs,
+      toMs,
+    );
+    expect(plan).not.toBeNull();
+    expect(plan!.dataFromMs).toBe(Date.parse("2026-11-25T17:14:00Z"));
+    expect(plan!.dataThroughMs).toBe(Date.parse("2026-11-25T17:42:00Z"));
+    expect(plan!.files.map((use) => use.file.key).sort()).toEqual(
+      [...tier1Summaries, ...tier2Summaries].map((s) => s.key).sort(),
+    );
+  });
+
+  it("ignores open_bundle files marked kind hour in planBundleCoverage", async () => {
+    const { planBundleCoverage } = await import("./rollup-query");
+    const openMarkedHour: ManifestFile = {
+      key: `processed/summary_bundle/request/sha256=${"b".repeat(64)}/year=2027/month=01/day=15/open_bundle=09-${T0 + HOUR}-c4-n10-h0123.parquet`,
+      start: new Date(T0).toISOString(),
+      end: new Date(T0 + HOUR).toISOString(),
+      rows: 10,
+      size: 1024,
+      kind: "hour",
+    };
+    const cov = planBundleCoverage([openMarkedHour], T0, T0 + HOUR);
+    expect(cov.bundles).toEqual([]);
+    expect(cov.uncovered).toEqual([{ startMs: T0, endMs: T0 + HOUR }]);
+  });
+
+  it("trims multi-compact leading partial hour when a sealed hour_bundle covers that hour", () => {
+    const h0Start = T0;
+    const h0Mid = T0 + 35 * 60_000;
+    const h1Start = T0 + HOUR;
+    const h2Start = T0 + 2 * HOUR;
+    const fromMs = T0 + 31 * 60_000;
+
+    const c1: ManifestFile = {
+      key: `processed/request/year=2027/month=01/day=15/hour=08/compact=${h0Start / 1000}-${h0Mid / 1000}-c2-n50-deadbeefcafe0001.parquet`,
+      start: new Date(h0Start).toISOString(),
+      end: new Date(h0Mid).toISOString(),
+      rows: 50,
+      size: 1000,
+    };
+    const c2: ManifestFile = {
+      key: `processed/request/year=2027/month=01/day=15/hour=08/compact=${h0Mid / 1000}-${h1Start / 1000}-c2-n50-deadbeefcafe0002.parquet`,
+      start: new Date(h0Mid).toISOString(),
+      end: new Date(h1Start).toISOString(),
+      rows: 50,
+      size: 1000,
+    };
+    const hour1Bundle = HOURS.find((f) => at(f) === h1Start)!;
+    const hour0Bundle = HOURS.find((f) => at(f) === h0Start)!;
+    const h1Raw = RAW.filter((f) => at(f) >= h1Start);
+
+    // With hour0Bundle straddling [h0Start, h1Start), c2 (inside hour=08, after fromMs) is trimmed rather than triggering null.
+    const plan = planRollup([c1, c2, ...h1Raw], [hour0Bundle, hour1Bundle], fromMs, h2Start)!;
+    expect(plan).not.toBeNull();
+    expect(plan.dataFromMs).toBe(h1Start);
+    expect(plan.dataThroughMs).toBe(h2Start);
+    expect(plan.files.map((u) => u.file.key)).toEqual([hour1Bundle.key]);
+
+    // Without hour0Bundle covering hour=08, c2 is a true gap and must still return null.
+    expect(planRollup([c1, c2, ...h1Raw], [hour1Bundle], fromMs, h2Start)).toBeNull();
+  });
+
+  it("permits up to 5 minutes of omitted 60s tail windows on >= 1h ranges", () => {
+    const h0Bundle = HOURS.find((f) => at(f) === T0)!;
+    const h1Start = T0 + HOUR;
+    const mkWin = (minOffset: number): { raw: ManifestFile; sum: ManifestFile } => {
+      const s = h1Start + minOffset * 60_000;
+      const e = s + 60_000;
+      const tag = `${s / 1000}-${e / 1000}-w${minOffset}-n10`;
+      return {
+        raw: {
+          key: `processed/request/year=2027/month=01/day=15/hour=09/window=${tag}.parquet`,
+          start: new Date(s).toISOString(),
+          end: new Date(e).toISOString(),
+          rows: 10,
+          size: 500,
+        },
+        sum: {
+          key: `processed/summary/request/year=2027/month=01/day=15/hour=09/summary=${tag}.parquet`,
+          start: new Date(s).toISOString(),
+          end: new Date(e).toISOString(),
+          rows: 10,
+          size: 200,
+        },
+      };
+    };
+    const w0 = mkWin(0);
+    const w1 = mkWin(1);
+    const w2 = mkWin(2);
+    const w3 = mkWin(3);
+    const w4 = mkWin(4);
+    const w5 = mkWin(5);
+    const w6 = mkWin(6);
+
+    // 3 minutes of omitted 60s windows at end of a >= 1h range succeeds.
+    const plan3m = planRollup(
+      [...RAW.filter((f) => at(f) < h1Start), w0.raw, w1.raw, w2.raw, w3.raw],
+      [h0Bundle, w0.sum],
+      T0,
+      h1Start + 4 * 60_000,
+    )!;
+    expect(plan3m).not.toBeNull();
+    expect(plan3m.dataThroughMs).toBe(h1Start + 60_000);
+
+    // 6 minutes (> 5 minutes) still returns null.
+    expect(
+      planRollup(
+        [...RAW.filter((f) => at(f) < h1Start), w0.raw, w1.raw, w2.raw, w3.raw, w4.raw, w5.raw, w6.raw],
+        [h0Bundle, w0.sum],
+        T0,
+        h1Start + 7 * 60_000,
+      ),
+    ).toBeNull();
+  });
+});
+
+describe("queryRollup", () => {
+  const source = (
+    summaries: ManifestFile[],
+    buffers: Record<string, ArrayBuffer> = BUFFERS,
+  ) =>
+    fixtureSource(
+      [fixturePage(RAW)],
+      buffers,
+      { json: [], files: [] },
+      [fixturePage(summaries)],
+    );
+
+  it("reads, decodes and merges the planned summaries once for concurrent callers", async () => {
+    const s = source([...WINDOWS, ...HOURS]);
+    const range = { fromMs: T0, toMs: T0 + 2 * HOUR };
+    const [a, b] = await Promise.all([
+      queryRollup(s, range),
+      queryRollup(s, range),
+    ]);
+    expect(a).toBe(b);
+    expect(a!.dataFromMs).toBe(T0);
+    expect(a!.dataThroughMs).toBe(T0 + 2 * HOUR);
+    expect(overall(a!.rollup)).toBe(overall(await decodeAll(WINDOWS)));
+    expect(s.log.files.toSorted()).toEqual(HOURS.map((f) => f.key).toSorted());
+  });
+
+  it("lists raw files and their summaries in one request", async () => {
+    const s = source([...WINDOWS, ...HOURS]);
+    const result = await queryRollup(s, { fromMs: T0, toMs: T0 + 2 * HOUR });
+    expect(result!.dataThroughMs).toBe(T0 + 2 * HOUR);
+    expect(s.log.summary).toBeUndefined();
+    expect(s.log.json).toHaveLength(1);
+    expect(new URL(s.log.json[0], "http://x").searchParams.get("summaries")).toBe("1");
+  });
+
+  it("lists summaries separately when the raw listing omits them", async () => {
+    const s = source([...WINDOWS, ...HOURS]);
+    const fetchJson = s.fetchJson;
+    s.fetchJson = async (url, signal) => {
+      const { summary_files: _omitted, ...page } = (await fetchJson(url, signal)) as Record<string, unknown>;
+      return page;
+    };
+    const result = await queryRollup(s, { fromMs: T0, toMs: T0 + 2 * HOUR });
+    expect(overall(result!.rollup)).toBe(overall(await decodeAll(WINDOWS)));
+    expect(s.log.summary).toHaveLength(1);
+  });
+
+  it("rolls up the raw rows no summary answers, exactly through the range end", async () => {
+    rangedReadsOnly();
+    const fromMs = T0 + 5 * 60_000;
+    const toMs = T0 + 2 * HOUR - 7 * 60_000;
+    const gap = WINDOWS.find((f) => at(f) === T0 + HOUR)!;
+    const s = projectingSource(source(WINDOWS.filter((f) => f !== gap)), BUFFERS);
+    expect(await queryRollup(s, { fromMs, toMs })).toBeNull();
+    const result = (await queryRollup(s, { fromMs, toMs, residual: INSIGHTS_RESIDUAL }))!;
+    let rows = 0;
+    for (const file of RAW) {
+      const { rows: n, columns } = await readColumns(BUFFERS[file.key], ["timestamp"]);
+      const ts = columns.get("timestamp")!;
+      for (let i = 0; i < n; i++) {
+        const t = ts[i] instanceof Date ? (ts[i] as Date).getTime() : Number(ts[i]);
+        if (ts[i] != null && t >= fromMs && t < toMs) rows++;
+      }
+    }
+    expect(dimTotal(result.rollup, "proto")).toBe(rows);
+    expect([result.dataFromMs, result.dataThroughMs]).toEqual([fromMs, toMs]);
+    expect(s.ranges.toSorted()).toEqual(
+      [RAW[0], RAW.find((f) => at(f) === T0 + HOUR)!, RAW.at(-1)!].map((f) => f.key).toSorted(),
+    );
+    expect([...result.rollup.dims.keys()].toSorted()).toEqual(["city", "proto"]);
+    expect(result.rollup.present!.has("ins_url/url")).toBe(true);
+    expect([...result.missingRanges!.keys()].filter((k) => !k.startsWith("all_fields_ip/") && k !== "ins_ip/ip_win")).toEqual([]);
+  });
+
+  it("plans around a listed summary whose object is gone, exactly", async () => {
+    rangedReadsOnly();
+    const gone = HOURS.find((f) => at(f) === T0)!;
+    const s = projectingSource(source([...WINDOWS, ...HOURS]), BUFFERS);
+    const fetchFile = s.fetchFile;
+    let goneReads = 0;
+    s.fetchFile = async (key, signal) => {
+      if (key === gone.key && ++goneReads) throw new MissingCloudFileError(key);
+      return fetchFile(key, signal);
+    };
+    const result = await queryRollup(s, { fromMs: T0, toMs: T0 + 2 * HOUR, residual: INSIGHTS_RESIDUAL });
+    expect(dimTotal(result!.rollup, "proto")).toBe(overall(await decodeAll(WINDOWS)));
+    expect([result!.dataFromMs, result!.dataThroughMs]).toEqual([T0, T0 + 2 * HOUR]);
+    expect(goneReads).toBe(1);
+    expect(s.ranges).toEqual([]);
+  });
+
+  it("returns null, never zero, when a planned summary is not v3", async () => {
+    const stale = WINDOWS[0];
+    const s = source(WINDOWS, { ...BUFFERS, [stale.key]: BUFFERS[RAW[0].key] });
+    expect(await queryRollup(s, { fromMs: T0, toMs: T0 + 2 * HOUR })).toBeNull();
+  });
+
+  it("aborts in-flight queryRollup and readSummaryProjection across clearRollupQueryCache without writing derived CacheStorage or retaining decoded Rollups in RAM", async () => {
+    const rollupMod = await import("./rollup-query");
+    const { defineSummarySpec, summaryProjectionLimits } = await import("./summary-projection");
+
+    const spec = defineSummarySpec({ groups: ["dims"], columns: ["requests", "status5xx", "resp_bytes"] });
+    const prevLimit = summaryProjectionLimits.wholeBelowBytes;
+    summaryProjectionLimits.wholeBelowBytes = 128;
+
+    try {
+      let releaseDerivedRead: () => void = () => {};
+      let notifyDerivedPaused: () => void = () => {};
+      let pauseFirstDerivedRead = true;
+      let derivedWrites = 0;
+      let rangeReads = 0;
+      let wholeFetches = 0;
+
+      const paused = new Promise<void>((r) => {
+        notifyDerivedPaused = r;
+      });
+      const base = source(HOURS);
+      const trackedSource = {
+        ...base,
+        cacheScope: "alice-scope:svc-alice",
+        fetchFile: async (key: string, sig?: AbortSignal) => {
+          wholeFetches++;
+          sig?.throwIfAborted();
+          return base.fetchFile(key, sig);
+        },
+        fetchRange: async (file: ManifestFile, start: number, end: number, sig?: AbortSignal) => {
+          rangeReads++;
+          sig?.throwIfAborted();
+          return BUFFERS[file.key].slice(start, end);
+        },
+        readDerivedFile: async () => {
+          if (pauseFirstDerivedRead) {
+            pauseFirstDerivedRead = false;
+            notifyDerivedPaused?.();
+            await new Promise<void>((r) => {
+              releaseDerivedRead = r;
+            });
+          }
+          return null;
+        },
+        writeDerivedFile: async () => {
+          derivedWrites++;
+        },
+      };
+
+      const caller = new AbortController();
+      const pending = queryRollup(trackedSource, {
+        fromMs: T0,
+        toMs: T0 + 2 * HOUR,
+        spec,
+        signal: caller.signal,
+      }).then(
+        () => "RESOLVED",
+        () => "REJECTED",
+      );
+
+      await paused;
+      caller.abort(new DOMException("Unmounted on logout", "AbortError"));
+      const clearFn = (rollupMod as { clearRollupQueryCache?: () => void }).clearRollupQueryCache;
+      clearFn?.();
+      releaseDerivedRead?.();
+
+      expect(await pending).toBe("REJECTED");
+      await new Promise((r) => setTimeout(r, 10));
+
+      expect(rangeReads).toBe(0);
+      expect(derivedWrites).toBe(0);
+      expect(wholeFetches).toBe(0);
+      expect(typeof (rollupMod as Record<string, unknown>).clearRollupQueryCache).toBe("function");
+
+      // Subsequent post-clear replay must NOT hit stale decoded RAM from before logout:
+      const replay = await queryRollup(trackedSource, {
+        fromMs: T0,
+        toMs: T0 + 2 * HOUR,
+        spec,
+      });
+      expect(replay).not.toBeNull();
+      expect(rangeReads + wholeFetches).toBeGreaterThan(0);
+
+      // Auditor Challenge 1: un-signaled queryRollup must ALSO abort and evict decoded solely via clearRollupQueryCache():
+      clearFn?.();
+      rangeReads = 0;
+      wholeFetches = 0;
+      derivedWrites = 0;
+      pauseFirstDerivedRead = true;
+      const pausedUnsignaled = new Promise<void>((r) => {
+        notifyDerivedPaused = r;
+      });
+      const unsignaledPending = queryRollup(trackedSource, {
+        fromMs: T0,
+        toMs: T0 + 2 * HOUR,
+        spec,
+      }).then(
+        () => "RESOLVED",
+        () => "REJECTED",
+      );
+      await pausedUnsignaled;
+      clearFn?.();
+      releaseDerivedRead?.();
+      expect(await unsignaledPending).toBe("REJECTED");
+      expect(rangeReads).toBe(0);
+      expect(derivedWrites).toBe(0);
+    } finally {
+      summaryProjectionLimits.wholeBelowBytes = prevLimit;
+    }
+  });
+
+  it("reuses the merged RollupResult across sequential calls and handles >64 files without thrashing", async () => {
+    const { clearRollupQueryCache } = await import("./rollup-query");
+    const { defineSummarySpec } = await import("./summary-projection");
+    const spec = defineSummarySpec({ groups: ["dims", "series5", "dim_totals"], columns: ["requests"] });
+    const count = 70;
+    const baseSum = WINDOWS[0];
+    const baseRaw = RAW.find((r) => r.start === baseSum.start && r.end === baseSum.end) ?? RAW[0];
+    const rawMany: ManifestFile[] = [];
+    const sumMany: ManifestFile[] = [];
+    const buffersMany: Record<string, ArrayBuffer> = {};
+    for (let i = 0; i < count; i++) {
+      const start = new Date(T0 + i * 30_000).toISOString();
+      const end = new Date(T0 + (i + 1) * 30_000).toISOString();
+      const sumKey = baseSum.key.replace(/(-n\d+\.parquet)$/, `-s${i}$1`);
+      const rawKey = sumKey
+        .replace("processed/summary/request/", "processed/request/")
+        .replace("/summary=", "/window=");
+      rawMany.push({ ...baseRaw, key: rawKey, start, end, rows: baseSum.rows });
+      sumMany.push({ ...baseSum, key: sumKey, start, end, rows: baseSum.rows });
+      buffersMany[sumKey] = BUFFERS[baseSum.key];
+    }
+    let fetchCount = 0;
+    const manySource = {
+      cacheScope: "merged-cache-test",
+      fetchJson: async () => ({
+        files: rawMany,
+        summary_files: sumMany,
+        next_cursor: null,
+        complete: true,
+        catalog_generation: 1,
+      }),
+      fetchFile: async (key: string) => {
+        fetchCount++;
+        return { bytes: buffersMany[key], cached: true };
+      },
+    };
+
+    const first = await queryRollup(manySource, { fromMs: T0, toMs: T0 + count * 30_000, spec });
+    expect(first !== null).toBe(true);
+    expect(fetchCount).toBe(count);
+
+    // Sequential second call (after inflight has settled) must hit the merged rollup cache with 0 fetches.
+    const second = await queryRollup(manySource, { fromMs: T0, toMs: T0 + count * 30_000, spec });
+    expect(second === first).toBe(true);
+    expect(fetchCount).toBe(count);
+
+    // clearRollupQueryCache must evict the merged cache too.
+    clearRollupQueryCache();
+    const third = await queryRollup(manySource, { fromMs: T0, toMs: T0 + count * 30_000, spec });
+    expect(third !== null && third !== first).toBe(true);
+    expect(fetchCount).toBe(count * 2);
+  });
+
+  it("answers summary-first prefetched manifests from complete hour bundles without raw files", async () => {
+    let fetchJsonCalls = 0;
+    const s = {
+      cacheScope: "summary-first-bundles-only",
+      fetchJson: async () => {
+        fetchJsonCalls++;
+        throw new Error("should not call fetchJson when manifest is prefetched");
+      },
+      fetchFile: async (key: string) => ({ bytes: BUFFERS[key], cached: false }),
+    };
+    const result = await queryRollup(s, {
+      fromMs: T0,
+      toMs: T0 + 2 * HOUR,
+      manifest: {
+        summaries: { files: HOURS, complete: true },
+        raw: { files: [], complete: true },
+        summaryFirst: true,
+      },
+    });
+    expect(result).not.toBeNull();
+    expect(fetchJsonCalls).toBe(0);
+    expect(overall(result!.rollup)).toBe(overall(await decodeAll(HOURS)));
+    expect([result!.dataFromMs, result!.dataThroughMs]).toEqual([T0, T0 + 2 * HOUR]);
+  });
+
+  it("persists decoded rollups via writeDerivedFile and serves post-clear loads from readDerivedFile without refetching Parquet", async () => {
+    const {
+      clearRollupQueryCache,
+      deserializeDecodedRollup,
+      serializeDecodedRollup,
+    } = await import("./rollup-query");
+    const { defineSummarySpec } = await import("./summary-projection");
+    const spec = defineSummarySpec({
+      groups: ["dims", "all_fields", "field_totals", "dim_totals", "urls", "ins_url", "ins_lat"],
+      columns: ["count", "requests", "errors", "elapsed_count", "elapsed_hist"],
+    });
+
+    const derived = new Map<string, { bytes: ArrayBuffer; meta: string }>();
+    let fetchFileCalls = 0;
+    let writeCalls = 0;
+    const base = source(HOURS);
+    const persistentSource = {
+      ...base,
+      cacheScope: "decoded-rollup-persist-test",
+      fetchFile: async (key: string, sig?: AbortSignal) => {
+        fetchFileCalls++;
+        return base.fetchFile(key, sig);
+      },
+      readDerivedFile: async (key: string, identity: string) => {
+        const hit = derived.get(`${key}\0${identity}`);
+        if (!hit) return null;
+        return {
+          bytes: async () => hit.bytes.slice(0),
+          meta: hit.meta,
+          byteLength: hit.bytes.byteLength,
+        };
+      },
+      writeDerivedFile: async (key: string, identity: string, bytes: ArrayBuffer, meta: string) => {
+        writeCalls++;
+        derived.set(`${key}\0${identity}`, { bytes: bytes.slice(0), meta });
+      },
+    };
+
+    const first = await queryRollup(persistentSource, {
+      fromMs: T0,
+      toMs: T0 + 2 * HOUR,
+      spec,
+    });
+    expect(first).not.toBeNull();
+    expect(fetchFileCalls).toBe(HOURS.length);
+    expect(writeCalls).toBe(HOURS.length);
+
+    // Direct serialize/deserialize round-trip check including NaN for skipped columns
+    const roundTripped = deserializeDecodedRollup(serializeDecodedRollup(first!.rollup), spec);
+    expect(roundTripped).not.toBeNull();
+    expect(roundTripped!.seriesStepMs).toBe(first!.rollup.seriesStepMs);
+    first!.rollup.minSampleProb = 0.25;
+    expect(
+      deserializeDecodedRollup(serializeDecodedRollup(first!.rollup), spec)?.minSampleProb,
+    ).toBe(0.25);
+
+    // Simulate fresh worker navigation: wipe in-memory decoded/merged caches, keep derived CacheStorage.
+    clearRollupQueryCache();
+    fetchFileCalls = 0;
+
+    const second = await queryRollup(persistentSource, {
+      fromMs: T0,
+      toMs: T0 + 2 * HOUR,
+      spec,
+    });
+    expect(second).not.toBeNull();
+    expect(fetchFileCalls).toBe(0);
+    expect(second!.rollup.dims.get("city")).toEqual(first!.rollup.dims.get("city"));
+    expect(second!.rollup.fields).toEqual(first!.rollup.fields);
+  });
+
+  it("returns null instead of fabricating zero traffic if a summary-first bundle is missing (404)", async () => {
+    const s = {
+      cacheScope: "summary-first-missing-bundle",
+      fetchJson: async () => {
+        throw new Error("should not call fetchJson");
+      },
+      fetchFile: async (key: string) => {
+        if (key === HOURS[0].key) throw new MissingCloudFileError(key);
+        return { bytes: BUFFERS[key], cached: false };
+      },
+    };
+    const result = await queryRollup(s, {
+      fromMs: T0,
+      toMs: T0 + 2 * HOUR,
+      manifest: {
+        summaries: { files: HOURS, complete: true },
+        raw: { files: [], complete: true },
+        summaryFirst: true,
+      },
+    });
+    expect(result).toBeNull();
+  });
+
+  it("collects all simultaneous MissingCloudFileError keys in one pass and replans once", async () => {
+    rangedReadsOnly();
+    const firstHourWindows = WINDOWS.filter((f) => at(f) >= T0 && at(f) < T0 + HOUR);
+    const missingKeys = new Set(firstHourWindows.map((f) => f.key));
+    const s = projectingSource(source(WINDOWS), BUFFERS);
+    const fetchFile = s.fetchFile;
+    const readsByKey = new Map<string, number>();
+    s.fetchFile = async (key, signal) => {
+      readsByKey.set(key, (readsByKey.get(key) ?? 0) + 1);
+      if (missingKeys.has(key)) throw new MissingCloudFileError(key);
+      return fetchFile(key, signal);
+    };
+    const result = await queryRollup(s, {
+      fromMs: T0,
+      toMs: T0 + 2 * HOUR,
+      residual: INSIGHTS_RESIDUAL,
+    });
+    expect(dimTotal(result!.rollup, "proto")).toBe(overall(await decodeAll(WINDOWS)));
+    for (const key of missingKeys) {
+      expect(readsByKey.get(key)).toBe(1);
+    }
+  });
+
+  it("decodes, merges, and persists ins_ip/ip_win, all_fields_ip sketches, and field_ip_totals gating", async () => {
+    const auth1 = new Hll();
+    auth1.add("/login");
+    auth1.add("/oauth/token");
+    const nf1 = new Hll();
+    for (let i = 0; i < 16; i++) nf1.add(`/miss/${i}`);
+    const auth2 = new Hll();
+    auth2.add("/oauth/token");
+    auth2.add("/signin");
+
+    const ja4Hll1 = new Hll();
+    ja4Hll1.add("1.1.1.1");
+    ja4Hll1.add("2.2.2.2");
+    const ja4Hll2 = new Hll();
+    ja4Hll2.add("2.2.2.2");
+    ja4Hll2.add("3.3.3.3");
+
+    const mkSummary = (opts: { includeFieldIpTotals: boolean; ip: string; auth: Hll; nf: Hll; ja4: Hll }) => {
+      const rows = [
+        {
+          bundle: "dim_totals",
+          bucket: null,
+          field: "ip_win",
+          value: "ins_ip",
+          truncated: false,
+          count: null,
+          requests: 30,
+          errors: null,
+          auth_attempts: null,
+          ip_total_reqs: null,
+          auth_path_sketch: null,
+          not_found_path_sketch: null,
+          ip_sketch: null,
+        },
+        {
+          bundle: "ins_ip",
+          bucket: 1_800_000_000_000,
+          field: "ip_win",
+          value: opts.ip,
+          truncated: null,
+          count: 10,
+          requests: 15,
+          errors: 5,
+          auth_attempts: 8,
+          ip_total_reqs: 30,
+          auth_path_sketch: opts.auth.toBytes(),
+          not_found_path_sketch: opts.nf.toBytes(),
+          ip_sketch: null,
+        },
+        ...(opts.includeFieldIpTotals
+          ? [{
+              bundle: "field_ip_totals",
+              bucket: 1_800_000_000_000,
+              field: "ja4",
+              value: null,
+              truncated: null,
+              count: 2,
+              requests: null,
+              errors: null,
+              auth_attempts: null,
+              ip_total_reqs: null,
+              auth_path_sketch: null,
+              not_found_path_sketch: null,
+              ip_sketch: null,
+            }]
+          : []),
+        {
+          bundle: "all_fields_ip",
+          bucket: 1_800_000_000_000,
+          field: "ja4",
+          value: "t13d_fp_1",
+          truncated: null,
+          count: 2,
+          requests: null,
+          errors: null,
+          auth_attempts: null,
+          ip_total_reqs: null,
+          auth_path_sketch: null,
+          not_found_path_sketch: null,
+          ip_sketch: opts.ja4.toBytes(),
+        },
+      ];
+      return parquetWriteBuffer({
+        kvMetadata: [{ key: "flp_summary", value: "3" }],
+        columnData: [
+          { name: "bundle", type: "STRING", data: rows.map((r) => r.bundle) },
+          { name: "bucket", type: "INT64", data: rows.map((r) => (r.bucket == null ? null : BigInt(r.bucket))) },
+          { name: "field", type: "STRING", data: rows.map((r) => r.field) },
+          { name: "value", type: "STRING", data: rows.map((r) => r.value) },
+          { name: "truncated", type: "BOOLEAN", data: rows.map((r) => r.truncated) },
+          { name: "count", type: "INT64", data: rows.map((r) => (r.count == null ? null : BigInt(r.count))) },
+          { name: "requests", type: "INT64", data: rows.map((r) => (r.requests == null ? null : BigInt(r.requests))) },
+          { name: "errors", type: "INT64", data: rows.map((r) => (r.errors == null ? null : BigInt(r.errors))) },
+          { name: "auth_attempts", type: "INT64", data: rows.map((r) => (r.auth_attempts == null ? null : BigInt(r.auth_attempts))) },
+          { name: "ip_total_reqs", type: "INT64", data: rows.map((r) => (r.ip_total_reqs == null ? null : BigInt(r.ip_total_reqs))) },
+          { name: "auth_path_sketch", type: "BYTE_ARRAY", data: rows.map((r) => r.auth_path_sketch) },
+          { name: "not_found_path_sketch", type: "BYTE_ARRAY", data: rows.map((r) => r.not_found_path_sketch) },
+          { name: "ip_sketch", type: "BYTE_ARRAY", data: rows.map((r) => r.ip_sketch) },
+        ],
+      });
+    };
+
+    const s1Buf = mkSummary({ includeFieldIpTotals: true, ip: "9.9.9.9", auth: auth1, nf: nf1, ja4: ja4Hll1 });
+    const s2Buf = mkSummary({ includeFieldIpTotals: true, ip: "9.9.9.9", auth: auth2, nf: new Hll(), ja4: ja4Hll2 });
+    const legacyBuf = mkSummary({ includeFieldIpTotals: false, ip: "9.9.9.9", auth: auth2, nf: new Hll(), ja4: ja4Hll2 });
+
+    const spec = defineSummarySpec({
+      groups: ["ins_ip", "dim_totals", "all_fields_ip", "field_ip_totals"],
+      columns: ["count", "requests", "errors", "auth_attempts", "ip_total_reqs", "auth_path_sketch", "not_found_path_sketch", "ip_sketch"],
+    });
+    const r1 = (await decodeRollup(s1Buf, 300_000, spec))!;
+    const r2 = (await decodeRollup(s2Buf, 300_000, spec))!;
+    const legacy = (await decodeRollup(legacyBuf, 300_000, spec))!;
+
+    expect(r1.present?.has("all_fields_ip/ja4")).toBe(true);
+    const merged = mergeRollups([r1, r2]);
+    expect(merged.present?.has("all_fields_ip/ja4")).toBe(true);
+    const ipAgg = rollupGroup(merged, "ins_ip", "ip_win")!.get("9.9.9.9")!;
+    expect(ipAgg.authAttempts).toBe(16);
+    expect(ipAgg.ipTotalReqs).toBe(60);
+    expect(ipAgg.sketches.authPath?.count()).toBe(3);
+    expect(ipAgg.sketches.notFoundPath?.count()).toBe(16);
+    expect(merged.fieldIpSketches?.get("ja4")?.get("t13d_fp_1")?.count()).toBe(3);
+
+    const roundTripped = deserializeDecodedRollup(serializeDecodedRollup(merged), spec)!;
+    const rtAgg = rollupGroup(roundTripped, "ins_ip", "ip_win")!.get("9.9.9.9")!;
+    expect(rtAgg.authAttempts).toBe(16);
+    expect(rtAgg.ipTotalReqs).toBe(60);
+    expect(rtAgg.sketches.authPath?.count()).toBe(3);
+    expect(roundTripped.fieldIpSketches?.get("ja4")?.get("t13d_fp_1")?.count()).toBe(3);
+
+    const mixedMerged = mergeRollups([r1, legacy]);
+    expect(mixedMerged.present?.has("all_fields_ip/ja4")).toBe(false);
+  });
+
+  it("deduplicates concurrent queryRollup calls that resolve to the same mergedKey even with distinct timestamps", async () => {
+    const rollupMod = await import("./rollup-query");
+    const { clearRollupQueryCache } = rollupMod as { clearRollupQueryCache: () => void };
+    clearRollupQueryCache();
+
+    let wholeFetches = 0;
+    const base = source(HOURS);
+    const trackedSource = {
+      ...base,
+      cacheScope: "dedup-merged-scope:svc-1",
+      fetchFile: async (key: string, sig?: AbortSignal) => {
+        wholeFetches += 1;
+        await new Promise((r) => setTimeout(r, 10));
+        return base.fetchFile(key, sig);
+      },
+    };
+
+    const callerA = new AbortController();
+    const callerB = new AbortController();
+    const reqA = queryRollup(trackedSource, {
+      fromMs: T0,
+      toMs: T0 + 2 * HOUR + 100,
+      signal: callerA.signal,
+    }).catch(() => null);
+    const reqB = queryRollup(trackedSource, {
+      fromMs: T0,
+      toMs: T0 + 2 * HOUR + 350,
+      signal: callerB.signal,
+    });
+
+    callerA.abort(new DOMException("Aborted caller A", "AbortError"));
+    const [resA, resB] = await Promise.all([reqA, reqB]);
+    expect(resA).toBeNull();
+    expect(resB).not.toBeNull();
+    expect(wholeFetches).toBe(HOURS.length);
+  });
+
+  it("lowers effective wholeBelowBytes to 256 KiB when planning > 8 unbundled summary files without explicit wholeBelowBytes", async () => {
+    const rollupMod = await import("./rollup-query");
+    const { clearRollupQueryCache } = rollupMod as { clearRollupQueryCache: () => void };
+    const { LAYOUT_B, withSummaryLayout } = await import("./summary-layout-fixture");
+    clearRollupQueryCache();
+
+    const spec = defineSummarySpec({ groups: ["dims"], columns: ["requests", "status5xx", "resp_bytes"] });
+    const rest = LAYOUT_B.filter((_, idx) => idx !== 4).flat();
+    const mid = Math.ceil(rest.length / 4);
+    const compactLayout = [
+      ["dims"],
+      rest.slice(0, mid),
+      rest.slice(mid, mid * 2),
+      rest.slice(mid * 2, mid * 3),
+      rest.slice(mid * 3),
+    ];
+    const mediumBuf = await withSummaryLayout(
+      WINDOWS.map((f) => BUFFERS[f.key]),
+      compactLayout,
+    );
+    expect(mediumBuf.byteLength).toBeGreaterThan(64 * 1024);
+    expect(mediumBuf.byteLength).toBeLessThan(256 * 1024);
+
+    const largeBuf = await withSummaryLayout(
+      Array.from({ length: 4 }, () => WINDOWS.map((f) => BUFFERS[f.key])).flat(),
+      compactLayout,
+    );
+    expect(largeBuf.byteLength).toBeGreaterThan(256 * 1024);
+    expect(largeBuf.byteLength).toBeLessThan(1024 * 1024);
+
+    const rows = WINDOWS[0].rows ?? 1;
+    const makeSeries = (count: number, buf: ArrayBuffer, prefix: string) => {
+      const rawList: ManifestFile[] = Array.from({ length: count }, (_, i) => {
+        const sSec = FIXTURE_START + i * 900;
+        const eSec = FIXTURE_START + (i + 1) * 900;
+        return {
+          ...RAW[0],
+          key: `processed/request/year=2027/month=01/day=15/hour=08/window=${sSec}-${eSec}-${prefix}${i}-n${rows}.parquet`,
+          start: new Date(T0 + i * 900_000).toISOString(),
+          end: new Date(T0 + (i + 1) * 900_000).toISOString(),
+          rows,
+        };
+      });
+      const sumList: ManifestFile[] = Array.from({ length: count }, (_, i) => {
+        const sSec = FIXTURE_START + i * 900;
+        const eSec = FIXTURE_START + (i + 1) * 900;
+        return {
+          ...WINDOWS[0],
+          key: `processed/summary/request/year=2027/month=01/day=15/hour=08/summary=${sSec}-${eSec}-${prefix}${i}-n${rows}.parquet`,
+          start: new Date(T0 + i * 900_000).toISOString(),
+          end: new Date(T0 + (i + 1) * 900_000).toISOString(),
+          size: buf.byteLength,
+          rows,
+        };
+      });
+      const buffers: Record<string, ArrayBuffer> = {
+        ...Object.fromEntries(rawList.map((f) => [f.key, BUFFERS[RAW[0].key]])),
+        ...Object.fromEntries(sumList.map((f) => [f.key, buf])),
+      };
+      return { rawList, sumList, buffers };
+    };
+
+    const large9 = makeSeries(9, largeBuf, "p0l");
+    const s9 = projectingSource(fixtureSource([], large9.buffers), large9.buffers);
+    s9.cacheScope = "many-unbundled-9:svc-1";
+    await queryRollup(s9, {
+      fromMs: T0,
+      toMs: T0 + 9 * 900_000,
+      spec,
+      manifest: {
+        raw: { files: large9.rawList, complete: true },
+        summaries: { files: large9.sumList, complete: true },
+      },
+    });
+    expect(s9.ranges.length).toBeGreaterThan(0);
+    expect(s9.log.files).toEqual([]);
+
+    clearRollupQueryCache();
+    const med9 = makeSeries(9, mediumBuf, "p0m");
+    const sm9 = projectingSource(fixtureSource([], med9.buffers), med9.buffers);
+    sm9.cacheScope = "many-unbundled-9-med:svc-1";
+    await queryRollup(sm9, {
+      fromMs: T0,
+      toMs: T0 + 9 * 900_000,
+      spec,
+      manifest: {
+        raw: { files: med9.rawList, complete: true },
+        summaries: { files: med9.sumList, complete: true },
+      },
+    });
+    expect(sm9.log.files).toHaveLength(9);
+    expect(sm9.ranges).toEqual([]);
+
+    clearRollupQueryCache();
+    const s8 = projectingSource(fixtureSource([], large9.buffers), large9.buffers);
+    s8.cacheScope = "many-unbundled-8:svc-1";
+    await queryRollup(s8, {
+      fromMs: T0,
+      toMs: T0 + 8 * 900_000,
+      spec,
+      manifest: {
+        raw: { files: large9.rawList.slice(0, 8), complete: true },
+        summaries: { files: large9.sumList.slice(0, 8), complete: true },
+      },
+    });
+    expect(s8.log.files).toHaveLength(8);
+    expect(s8.ranges).toEqual([]);
+  }, 60_000);
+});

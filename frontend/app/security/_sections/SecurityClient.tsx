@@ -1,28 +1,40 @@
 'use client'
 
 import React from 'react'
+import dynamic from 'next/dynamic'
 import { parseAsStringLiteral, useQueryState } from 'nuqs'
 import { useTimezone, useColumnVisibility } from '@/hooks/useSSE'
 import { useFieldLabel } from '@/hooks/useBootstrap'
-import { useTimeLayout } from '@/lib/utils'
+import { useTimeLayout, type RangeWire } from '@/lib/utils'
 import { useAnalyticsReportQuery, useReportRangeAnchor } from '@/hooks/useDashboardCards'
 import { ReportLayout } from '@/components/ReportLayout'
 import { client, extractApiError } from '@/lib/api'
 import { Shield } from 'lucide-react'
+import { Skeleton } from '@/components/ui/skeleton'
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs'
-import type { components } from '@/types/api.generated'
-import { BotsSection, type SecurityData } from './BotsSection'
-import { ProxyWatchdogSection } from './ProxyWatchdogSection'
-import { ThreatIntelPanel, HeaderAnomaliesSection, NetworkSection } from './ThreatIntelSection'
+import { mergeRollupMeta, RawWindowNote, readRawWindow, readRollupMeta, RollupDataThroughSlot } from '@/components/network/rollupLabels'
+import { isCloudMode } from '@/lib/cloud-engine/mode'
+import { hasFilterValues } from '@/lib/cloud-engine/rollup-sections'
+import type { components, operations } from '@/types/api.generated'
+import { BotsSection, type SecurityData, type SummaryQueryState } from './BotsSection'
+import { HeaderAnomaliesSection, NetworkSection } from './ThreatIntelSection'
 
-export { BotsSection } from './BotsSection'
-export { ProxyWatchdogSection } from './ProxyWatchdogSection'
-export { ThreatIntelPanel, HeaderAnomaliesSection, NetworkSection } from './ThreatIntelSection'
+const ThreatIntelPanel = dynamic(
+  () => import('./ThreatIntelSection').then((m) => m.ThreatIntelPanel),
+  { ssr: false, loading: () => <Skeleton className="w-full h-[360px] rounded-xl" /> },
+)
+
+const ProxyWatchdogSection = dynamic(
+  () => import('./ProxyWatchdogSection').then((m) => m.ProxyWatchdogSection),
+  { ssr: false, loading: () => <Skeleton className="w-full h-[420px] rounded-xl" /> },
+)
+
+export { ThreatIntelPanel, HeaderAnomaliesSection, NetworkSection }
 
 const SECURITY_TABS = ['waf-activity', 'threat-intel', 'proxy-watchdog'] as const
 const securityTabParser = parseAsStringLiteral(SECURITY_TABS).withDefault('waf-activity')
 
-// MUST stay in lockstep with SECURITY_SSR_SECTIONS in lib/ssr/security.ts
+// MUST stay in lockstep with SECURITY_SSR_SECTIONS in lib/ssr/upstream.ts
 type SecuritySections = NonNullable<components['schemas']['SecurityAggregatesRequest']['sections']>
 const SECURITY_SECTIONS: SecuritySections = [
   'ngwaf_verified_bots',
@@ -38,6 +50,13 @@ const SECURITY_SECTIONS: SecuritySections = [
   'conn_reuse_dist',
   'proxies',
 ]
+// Row-level sections, read apart so the distributions paint first: Cloud answers them from the
+// bot, header-IP and proxy summary rows when unfiltered, or from raw Parquet when summaries predate them.
+const RAW_SECTIONS: SecuritySections = ['wellknown_bots', 'bot_efficiency', 'top_ips_header', 'proxies']
+const SUMMARY_SECTIONS = SECURITY_SECTIONS.filter((s) => !RAW_SECTIONS.includes(s))
+const WAF_ACTIVITY_SECTIONS: SecuritySections = SECURITY_SECTIONS.filter((s) => s !== 'proxies')
+const WAF_ACTIVITY_RAW_SECTIONS: SecuritySections = ['wellknown_bots', 'bot_efficiency', 'top_ips_header']
+const PROXIES_SECTIONS: SecuritySections = ['proxies']
 
 type SecurityFilters = components['schemas']['SecurityAggregatesRequest']['filters']
 
@@ -76,27 +95,90 @@ function SecurityBody({
   const [botEfficiencyVisibility, setBotEfficiencyVisibility, onBotEfficiencyVisChange] = useColumnVisibility()
   const [ngwafBotVisibility, setNgwafBotVisibility] = useColumnVisibility()
 
+  const cloudMode = isCloudMode()
+  const unfiltered = !hasFilterValues(filterPayload)
+  const rollupFirst = cloudMode && unfiltered
+  const range = { relativeRange, isAutoRange, startTime, endTime, anchor }
+  const fetchSecurity = async (sections: SecuritySections, rangeBody: RangeWire['rangeBody'], signal: AbortSignal | undefined) => {
+    if (!cloudMode && unfiltered) {
+      type BundleQuery = NonNullable<
+        operations['security_bundle_get_api_security_bundle_get']['parameters']['query']
+      > & { sections?: SecuritySections }
+      const query: BundleQuery = {
+        bucket_seconds: bucketSeconds,
+        sections,
+        ...rangeBody,
+      }
+      const { data, error } = await client.GET('/api/security/bundle', {
+        signal,
+        params: { query },
+      })
+      if (error) throw new Error(extractApiError(error))
+      return data
+    }
+    const { data, error } = await client.POST('/api/security/aggregates', {
+      signal,
+      body: { filters: filterPayload, bucket_seconds: bucketSeconds, sections, ...rangeBody },
+    })
+    if (error) throw new Error(extractApiError(error))
+    return data
+  }
+
+  // Defer the `proxies` section (geo/RTT columns) until the Proxy Watchdog tab is active.
+  const mainSections = rollupFirst ? WAF_ACTIVITY_RAW_SECTIONS : WAF_ACTIVITY_SECTIONS
+
   const securityQuery = useAnalyticsReportQuery<SecurityData | undefined>({
     namespace: ['security', 'aggregates'],
     serviceId: activeServiceId,
     filterPayload,
-    range: { relativeRange, isAutoRange, startTime, endTime, anchor },
-    keyParts: [bucketSeconds],
-    queryFn: async ({ rangeBody, signal }) => {
-      const { data, error } = await client.POST('/api/security/aggregates', {
-        signal,
-        body: { filters: filterPayload, bucket_seconds: bucketSeconds, sections: SECURITY_SECTIONS, ...rangeBody },
-      })
-      if (error) throw new Error(extractApiError(error))
-      return data
-    },
+    range,
+    keyParts: cloudMode ? [bucketSeconds, mainSections] : [bucketSeconds],
+    queryFn: ({ rangeBody, signal }) => fetchSecurity(mainSections, rangeBody, signal),
   })
 
+  const proxiesQuery = useAnalyticsReportQuery<SecurityData | undefined>({
+    namespace: ['security', 'aggregates', 'proxies'],
+    serviceId: activeServiceId,
+    filterPayload,
+    range,
+    keyParts: [bucketSeconds],
+    queryOptions: { enabled: activeTab === 'proxy-watchdog' },
+    queryFn: ({ rangeBody, signal }) => fetchSecurity(PROXIES_SECTIONS, rangeBody, signal),
+  })
+
+  const rollupQuery = useAnalyticsReportQuery<SecurityData | undefined>({
+    namespace: ['security', 'aggregates', 'rollup'],
+    serviceId: activeServiceId,
+    filterPayload,
+    range,
+    keyParts: [bucketSeconds],
+    queryOptions: { enabled: rollupFirst },
+    queryFn: ({ rangeBody, signal }) => fetchSecurity(SUMMARY_SECTIONS, rangeBody, signal),
+  })
+
+  const rawData = securityQuery.data
+  const rollupData = rollupFirst ? rollupQuery.data : undefined
+  const data = React.useMemo(
+    () => (rollupData ? ({ ...rawData, ...rollupData } as SecurityData) : rawData),
+    [rawData, rollupData],
+  )
+  const rowRollup = rollupFirst ? readRollupMeta(rawData) : undefined
+  const rollup = mergeRollupMeta(readRollupMeta(rollupData), rowRollup)
+  const summary: SummaryQueryState | undefined = rollupFirst
+    ? {
+        isLoading: rollupQuery.isLoading,
+        isFetching: rollupQuery.isFetching,
+        error: rollupQuery.error ?? null,
+        rollup,
+      }
+    : undefined
+
   const qCommon = {
-    data: securityQuery.data,
+    data,
     isLoading: securityQuery.isLoading,
     isFetching: securityQuery.isFetching,
     error: securityQuery.error ?? null,
+    summary,
   }
 
   return (
@@ -112,6 +194,11 @@ function SecurityBody({
       </TabsList>
 
       <TabsContent value="waf-activity" className="space-y-6">
+        <RollupDataThroughSlot
+          reserve={rollupFirst}
+          meta={rollup}
+          rawWindow={rollup ? undefined : readRawWindow(rawData)}
+        />
         <BotsSection
           {...qCommon}
           intervalButtons={intervalButtons}
@@ -140,6 +227,7 @@ function SecurityBody({
           onTopIpVisChange={onTopIpVisChange}
         />
         <NetworkSection {...qCommon} timezone={timezone} commonTimeLayout={commonTimeLayout} />
+        {rollup && readRawWindow(rawData) ? <RawWindowNote window={readRawWindow(rawData)} /> : null}
       </TabsContent>
 
       <TabsContent value="threat-intel">
@@ -147,10 +235,16 @@ function SecurityBody({
       </TabsContent>
 
       <TabsContent value="proxy-watchdog">
+        <RollupDataThroughSlot
+          reserve={rollupFirst}
+          meta={readRollupMeta(proxiesQuery.data)}
+          className="mb-6"
+        />
         <ProxyWatchdogSection
-          data={securityQuery.data}
-          isLoading={securityQuery.isLoading}
-          error={securityQuery.error ?? null}
+          data={proxiesQuery.data}
+          rollup={readRollupMeta(proxiesQuery.data)}
+          isLoading={proxiesQuery.isLoading}
+          error={proxiesQuery.error ?? null}
           startTime={startTime}
           endTime={endTime}
           activeServiceId={activeServiceId}
@@ -168,7 +262,7 @@ export default function SecurityClient({ nowServerStr }: { nowServerStr?: string
   return (
     <ReportLayout
       title="Security"
-      description="Monitor TLS health, identify bot fingerprints, and detect request anomalies."
+      description="Monitor TLS cipher and protocol health, verify well-known bot and AI crawler identities, analyze request anomalies, inspect proxy exposure, and track client fingerprint coverage."
       icon={Shield}
     >
       {(props) => (

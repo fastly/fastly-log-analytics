@@ -5,8 +5,8 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useForm, useWatch } from 'react-hook-form'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { Loader2 } from 'lucide-react'
-import { client, extractApiError, unwrapClient } from '@/lib/api'
-import { useIsAnalyst } from '@/hooks/useBootstrap'
+import { client, extractApiError, queryKeys, unwrapClient } from '@/lib/api'
+import { useActiveLogFields, useIsAnalyst } from '@/hooks/useBootstrap'
 import { useDebounce } from '@/hooks/useDashboardCards'
 import { useServiceStore } from '@/stores/filterStore'
 import { Button } from '@/components/ui/button'
@@ -49,6 +49,7 @@ export function CreateAlertForm({
 }) {
   const activeServiceId = useServiceStore((s) => s.activeServiceId)
   const isAnalyst = useIsAnalyst()
+  const { ready: activeFieldsReady, isFieldActive } = useActiveLogFields(activeServiceId)
   const queryClient = useQueryClient()
 
   const {
@@ -74,6 +75,16 @@ export function CreateAlertForm({
       webhookUrl: initialAlert?.webhook_url || '',
       zscoreThreshold: initialAlert?.zscore_threshold?.toString() || '3.0',
       baselinePeriodDays: initialAlert?.baseline_period_days?.toString() || '7',
+      alertType:
+        (initialAlert as { alert_type?: string } | undefined)?.alert_type || 'standard',
+      sloObjective:
+        (
+          initialAlert as { config?: { slo_objective?: number } } | undefined
+        )?.config?.slo_objective?.toString() || '0.999',
+      sloMinRequests:
+        (
+          initialAlert as { config?: { min_requests?: number } } | undefined
+        )?.config?.min_requests?.toString() || '100',
     },
   })
 
@@ -91,7 +102,23 @@ export function CreateAlertForm({
     webhookUrl,
     zscoreThreshold,
     baselinePeriodDays,
+    alertType,
+    sloObjective,
+    sloMinRequests,
   } = useWatch({ control }) as AlertFormValues
+
+  const missingFields = React.useMemo(() => {
+    if (!activeFieldsReady) return []
+    const metricReqs: Record<string, string[]> = {
+      p95_latency: ['elapsed'],
+      hit_rate: ['cache'],
+      bandwidth: ['resp_bytes'],
+      ttfb: ['ottfb'],
+    }
+    const reqs = [...(metricReqs[metric] ?? [])]
+    if (evalScope === 'edge' || evalScope === 'origin') reqs.push('edge')
+    return reqs.filter((f) => !isFieldActive(f))
+  }, [activeFieldsReady, metric, evalScope, isFieldActive])
 
   const [channels, setChannels] = React.useState<AlertChannel[]>(initialAlert?.channels || [])
   const [newChannelType, setNewChannelType] = React.useState<ChannelType>('slack')
@@ -124,6 +151,9 @@ export function CreateAlertForm({
       zscoreThreshold,
       baselinePeriodDays,
       lookbackHours,
+      alertType,
+      sloObjective,
+      sloMinRequests,
     }),
     [
       activeServiceId,
@@ -139,40 +169,66 @@ export function CreateAlertForm({
       zscoreThreshold,
       baselinePeriodDays,
       lookbackHours,
+      alertType,
+      sloObjective,
+      sloMinRequests,
     ],
   )
   const debouncedPreviewParams = useDebounce(previewParams, 500)
 
+  const parsedSloObj = parseFloat(debouncedPreviewParams.sloObjective || '')
+  const parsedSloMinReq = parseInt(debouncedPreviewParams.sloMinRequests || '', 10)
+  const sloPreviewInputsValid =
+    debouncedPreviewParams.alertType !== 'slo_burn' ||
+    (!Number.isNaN(parsedSloObj) &&
+      parsedSloObj > 0 &&
+      parsedSloObj < 1 &&
+      !Number.isNaN(parsedSloMinReq) &&
+      parsedSloMinReq >= 1)
+
   const previewQuery = useQuery<AlertPreviewData | null>({
-    queryKey: ['alert-preview', debouncedPreviewParams],
-    enabled: Boolean(debouncedPreviewParams.activeServiceId) && !isAnalyst,
+    queryKey: queryKeys.alertPreview(debouncedPreviewParams),
+    enabled: Boolean(debouncedPreviewParams.activeServiceId) && !isAnalyst && sloPreviewInputsValid,
     retry: false,
     queryFn: async () => {
       const p = debouncedPreviewParams
       if (!p.activeServiceId) return null
       const isZ = p.evalType === 'anomaly_zscore'
+      const isSlo = p.alertType === 'slo_burn'
+      const previewBody = {
+        service_id: p.activeServiceId,
+        name: 'Preview',
+        category: isSlo ? 'reliability' : p.category,
+        metric: isSlo ? '5xx_rate' : p.metric,
+        evaluation_type: isSlo ? 'absolute' : p.evalType,
+        evaluation_scope: isSlo ? 'all' : p.evalScope,
+        operator: isZ || isSlo ? '>' : p.operator,
+        threshold: isSlo
+          ? 0
+          : isZ
+            ? parseFloat(p.zscoreThreshold) || 3.0
+            : parseFloat(p.threshold) || 0,
+        window_min: isSlo ? 5 : parseFloat(p.windowMin) || 5,
+        comparison_period_min:
+          !isSlo && p.evalType !== 'absolute' && !isZ ? parseFloat(p.compPeriodMin) : undefined,
+        status_codes: isSlo ? undefined : parseStatusCodes(p.metric, p.statusCodesStr),
+        enabled: true,
+        zscore_threshold: !isSlo && isZ ? parseFloat(p.zscoreThreshold) || 3.0 : undefined,
+        baseline_period_days: !isSlo && isZ ? parseInt(p.baselinePeriodDays) || 7 : undefined,
+        ...(isSlo
+          ? {
+              alert_type: 'slo_burn',
+              config: {
+                slo_objective: parseFloat(p.sloObjective || ''),
+                min_requests: parseInt(p.sloMinRequests || '', 10),
+              },
+            }
+          : {}),
+      } as Alert
       const data = await unwrapClient(
         client.POST('/api/alerts/preview', {
           params: { query: { lookback_hours: p.lookbackHours } },
-          body: {
-            service_id: p.activeServiceId,
-            name: 'Preview',
-            category: p.category,
-            metric: p.metric,
-            evaluation_type: p.evalType,
-            evaluation_scope: p.evalScope,
-            operator: isZ ? '>' : p.operator,
-            threshold: isZ
-              ? parseFloat(p.zscoreThreshold) || 3.0
-              : parseFloat(p.threshold) || 0,
-            window_min: parseFloat(p.windowMin),
-            comparison_period_min:
-              p.evalType !== 'absolute' && !isZ ? parseFloat(p.compPeriodMin) : undefined,
-            status_codes: parseStatusCodes(p.metric, p.statusCodesStr),
-            enabled: true,
-            zscore_threshold: isZ ? parseFloat(p.zscoreThreshold) || 3.0 : undefined,
-            baseline_period_days: isZ ? parseInt(p.baselinePeriodDays) || 7 : undefined,
-          },
+          body: previewBody,
         }),
       )
       return data?.data ?? null
@@ -207,7 +263,7 @@ export function CreateAlertForm({
       }
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['alerts'] })
+      queryClient.invalidateQueries({ queryKey: queryKeys.alertsAll() })
       onSuccess()
     },
     onError: (error) => {
@@ -219,26 +275,34 @@ export function CreateAlertForm({
 
   const handleSave = handleSubmit(async () => {
     if (!activeServiceId) return
+    const isSlo = alertType === 'slo_burn'
     const isZ = evalType === 'anomaly_zscore'
-    const payload: Alert = {
+    const payload: Alert & { alert_type?: string; config?: Record<string, unknown> } = {
       id: initialAlert?.id,
       service_id: activeServiceId,
       name,
-      category,
-      metric,
-      evaluation_type: evalType,
-      evaluation_scope: evalScope,
-      operator: isZ ? '>' : operator,
-      threshold: isZ ? parseFloat(zscoreThreshold) : parseFloat(threshold),
-      window_min: parseFloat(windowMin),
+      category: isSlo ? 'reliability' : category,
+      metric: isSlo ? '5xx_rate' : metric,
+      evaluation_type: isSlo ? 'absolute' : evalType,
+      evaluation_scope: isSlo ? 'all' : evalScope,
+      operator: isZ || isSlo ? '>' : operator,
+      threshold: isSlo ? 0 : isZ ? parseFloat(zscoreThreshold) : parseFloat(threshold),
+      window_min: isSlo ? 5 : parseFloat(windowMin) || 5,
       comparison_period_min:
-        evalType !== 'absolute' && !isZ ? parseFloat(compPeriodMin) : undefined,
-      status_codes: parseStatusCodes(metric, statusCodesStr),
+        !isSlo && evalType !== 'absolute' && !isZ ? parseFloat(compPeriodMin) : undefined,
+      status_codes: isSlo ? undefined : parseStatusCodes(metric, statusCodesStr),
       webhook_url: webhookUrl || undefined,
       channels,
-      zscore_threshold: isZ ? parseFloat(zscoreThreshold) : undefined,
-      baseline_period_days: isZ ? parseInt(baselinePeriodDays) : undefined,
+      zscore_threshold: !isSlo && isZ ? parseFloat(zscoreThreshold) : undefined,
+      baseline_period_days: !isSlo && isZ ? parseInt(baselinePeriodDays) : undefined,
       enabled: initialAlert ? initialAlert.enabled : true,
+      alert_type: isSlo ? 'slo_burn' : 'standard',
+      config: isSlo
+        ? {
+            slo_objective: parseFloat(sloObjective || '0.999'),
+            min_requests: parseInt(sloMinRequests || '100', 10),
+          }
+        : undefined,
     }
     await saveMutation.mutateAsync(payload).catch(() => {})
   })
@@ -268,9 +332,43 @@ export function CreateAlertForm({
             )}
           </div>
 
-          <div className="grid grid-cols-2 gap-4">
-            <LabeledSelect
-              label="Category"
+          <LabeledSelect
+            label="Alert Type"
+            info="Choose Standard or SLO Burn Rate Alert."
+            value={alertType || 'standard'}
+            onValueChange={(v) => setValue('alertType', v || 'standard', { shouldValidate: true })}
+            options={[
+              { value: 'standard', label: 'Standard Alert' },
+              { value: 'slo_burn', label: 'SLO Burn Rate Alert' },
+            ]}
+          />
+
+          {alertType === 'slo_burn' ? (
+            <div className="grid grid-cols-2 gap-4">
+              <div className="space-y-1">
+                <LabelWithInfo label="SLO Objective" info="e.g. 0.999 for 99.9%." />
+                <Input {...register('sloObjective')} type="number" step="0.0001" min="0" max="1" />
+                {errors.sloObjective?.message && (
+                  <p role="alert" className="text-[11px] text-destructive">
+                    {errors.sloObjective.message}
+                  </p>
+                )}
+              </div>
+              <div className="space-y-1">
+                <LabelWithInfo label="Min Requests" info="Minimum requests in the window." />
+                <Input {...register('sloMinRequests')} type="number" min="1" />
+                {errors.sloMinRequests?.message && (
+                  <p role="alert" className="text-[11px] text-destructive">
+                    {errors.sloMinRequests.message}
+                  </p>
+                )}
+              </div>
+            </div>
+          ) : (
+            <>
+              <div className="grid grid-cols-2 gap-4">
+                <LabeledSelect
+                  label="Category"
               info="Groups alerts logically. Does not affect evaluation logic."
               value={category}
               onValueChange={handleCategoryChange}
@@ -287,6 +385,13 @@ export function CreateAlertForm({
               options={METRICS_BY_CATEGORY[category]}
             />
           </div>
+
+          {missingFields.length > 0 && (
+            <p className="text-[11px] text-amber-600 dark:text-amber-400">
+              Disabled log field{missingFields.length > 1 ? 's' : ''}: {missingFields.join(', ')}. Enable{' '}
+              {missingFields.length > 1 ? 'them' : 'it'} in Log Settings so this alert can evaluate.
+            </p>
+          )}
 
           {(metric === 'specific_status' || metric === 'specific_status_rate') && (
             <div className="grid gap-2 p-3 bg-muted/30 rounded-md border border-border/50">
@@ -423,6 +528,8 @@ export function CreateAlertForm({
             onValueChange={(v) => v && setValue('windowMin', v)}
             options={WINDOW_OPTIONS}
           />
+          </>
+          )}
 
           <AlertChannelsSection
             channels={channels}
@@ -457,9 +564,15 @@ export function CreateAlertForm({
           isPreviewLoading={previewQuery.isFetching}
           lookbackHours={lookbackHours}
           setLookbackHours={setLookbackHours}
-          metric={metric}
-          evalType={evalType}
-          threshold={evalType === 'anomaly_zscore' ? zscoreThreshold : threshold}
+          metric={alertType === 'slo_burn' ? '5xx_rate' : metric}
+          evalType={alertType === 'slo_burn' ? 'absolute' : evalType}
+          threshold={
+            alertType === 'slo_burn'
+              ? String(14.4 * (1 - (parseFloat(sloObjective || '0.999') || 0.999)) * 100)
+              : evalType === 'anomaly_zscore'
+                ? zscoreThreshold
+                : threshold
+          }
         />
       </div>
 

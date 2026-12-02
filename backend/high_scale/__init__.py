@@ -19,11 +19,7 @@ from backend.high_scale import sessions as sessions  # noqa: E402
 from backend.high_scale.archive import (  # noqa: E402
     ARCHIVE_STATES,
     ArchiveState,
-    RetentionRecommendation,
-    ServiceProfile,
-    StorageProfile,
     install_clickhouse_schema,
-    recommend_retention,
     validate_archive_transition,
 )
 from backend.high_scale.ingest_controller import (  # noqa: E402
@@ -46,9 +42,6 @@ __all__ = [
     "HighScaleServiceRegistryProtocol",
     "HighScaleWorkerCoordinator",
     "PageRun",
-    "RetentionRecommendation",
-    "ServiceProfile",
-    "StorageProfile",
     "_common",
     "aggregate_query",
     "archive",
@@ -64,7 +57,6 @@ __all__ = [
     "performance",
     "query",
     "query_service",
-    "recommend_retention",
     "recovery",
     "rum",
     "security",

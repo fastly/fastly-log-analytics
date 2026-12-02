@@ -1,8 +1,10 @@
 'use client'
 
 import React from 'react'
+import { QueryClientContext } from '@tanstack/react-query'
+import { useActiveLogFields } from '@/hooks/useBootstrap'
 import { ImageIcon, TrendingDown, Zap, Activity, DollarSign, Sparkles, ArrowRight } from 'lucide-react'
-import type { ColumnDef } from '@tanstack/react-table'
+import type { ColumnDef } from '@/lib/table'
 import { DataTableReadonly, FilterValueCell } from '@/components/DataTable'
 import { StatCard } from '@/components/ui/confirm-dialog'
 import { AnalyticsCard } from '@/components/AnalyticsCard'
@@ -10,6 +12,15 @@ import { PlotlyChart } from '@/components/PlotlyChart'
 import { Skeleton, SkeletonGrid } from '@/components/ui/skeleton'
 import { formatBytes, formatCompactCount, formatCurrency, CHART_COLORS } from '@/lib/utils'
 import type { components } from '@/types/api.generated'
+import { boundMark, type NetworkRollupMeta } from '@/components/network/rollupLabels'
+import {
+  IoActiveMetricHelp,
+  IoFormatConversionsHelp,
+  IoFormatDistributionHelp,
+  IoTrendHelp,
+  IoUpsellMetricHelp,
+  TopImageUrlsHelp,
+} from './FastlyValueHelp'
 
 export type IOData = components['schemas']['IOMetrics']
 export type IOOpportunity = components['schemas']['IOOpportunityRow']
@@ -148,6 +159,7 @@ function OpportunitiesTable({ opps }: { opps: IOOpportunity[] }) {
     <AnalyticsCard
       title="Top Image URLs"
       description="Highest-bandwidth image URLs that could benefit from IO optimization"
+      helpContent={<TopImageUrlsHelp />}
     >
       <DataTableReadonly
         columns={OPPORTUNITY_COLUMNS}
@@ -160,41 +172,75 @@ function OpportunitiesTable({ opps }: { opps: IOOpportunity[] }) {
   )
 }
 
-function IOUpsellView({ data }: { data: IOData }) {
+function IOUpsellView({
+  data,
+  ioNotEnabled,
+  contentTypeLogged = false,
+}: {
+  data: IOData
+  ioNotEnabled: boolean
+  contentTypeLogged?: boolean
+}) {
   const opps = data.optimization_opportunities ?? []
   return (
     <div className="space-y-6 pt-4">
-      <div className="rounded-lg border border-purple-500/20 bg-purple-500/5 p-4">
-        <p className="text-sm text-muted-foreground">
-          <strong className="text-foreground">Image Optimizer is not enabled on this service.</strong> Fastly IO
-          automatically converts images to modern formats (WebP, AVIF) and resizes on the fly, reducing bandwidth by up
-          to 40%.
-        </p>
-      </div>
+      {ioNotEnabled ? (
+        <div className="rounded-lg border border-purple-500/20 bg-purple-500/5 p-4">
+          <p className="text-sm text-muted-foreground">
+            <strong className="text-foreground">Image Optimizer is not enabled on this service.</strong> Fastly IO
+            automatically converts images to modern formats (WebP, AVIF) and resizes on the fly, reducing bandwidth by up
+            to 40%.
+          </p>
+        </div>
+      ) : (
+        <div className="rounded-lg border bg-muted/30 p-4">
+          <p className="text-sm text-muted-foreground">
+            Image Optimizer fields are enabled in Fastly logging, with no IO transforms observed in this window.
+          </p>
+        </div>
+      )}
       <div className="grid gap-4 grid-cols-2 lg:grid-cols-4">
         <StatCard
           title="Image Requests"
           icon={ImageIcon}
           value={data.image_request_count != null ? formatCompactCount(data.image_request_count) : '—'}
-          sub="detected via URL pattern"
+          sub={contentTypeLogged ? 'detected via Content-Type or URL pattern' : 'detected via URL pattern'}
+          helpContent={<IoUpsellMetricHelp title="Image Requests" />}
         />
         <StatCard
           title="Image Bandwidth"
           icon={Activity}
           value={data.image_bandwidth_bytes != null ? formatBytes(data.image_bandwidth_bytes) : '—'}
           sub="serving unoptimized images"
+          helpContent={<IoUpsellMetricHelp title="Image Bandwidth" />}
         />
-        <StatCard
-          title="Potential Savings"
-          icon={TrendingDown}
-          value={data.estimated_savings_bytes != null ? formatBytes(data.estimated_savings_bytes) : '—'}
-          sub="estimated at ~40% compression"
-        />
+        {data.estimated_savings_bytes != null ? (
+          <StatCard
+            title="Potential Savings"
+            icon={TrendingDown}
+            value={formatBytes(data.estimated_savings_bytes)}
+            sub="estimated at ~40% compression"
+            helpContent={<IoUpsellMetricHelp title="Potential Savings" />}
+          />
+        ) : (
+          <StatCard
+            title="Avg Image Size"
+            icon={TrendingDown}
+            value={
+              data.image_request_count && data.image_bandwidth_bytes != null
+                ? formatBytes(Math.round(data.image_bandwidth_bytes / data.image_request_count))
+                : '—'
+            }
+            sub="mean unoptimized payload"
+            helpContent={<IoUpsellMetricHelp title="Avg Image Size" />}
+          />
+        )}
         <StatCard
           title="Optimization Candidates"
           icon={Zap}
           value={opps.length > 0 ? String(opps.length) : '—'}
           sub="high-bandwidth image URLs"
+          helpContent={<IoUpsellMetricHelp title="Optimization Candidates" />}
         />
       </div>
       <OpportunitiesTable opps={opps} />
@@ -213,7 +259,7 @@ function padSinglePoint(points: { time: string; value: number }[]): { time: stri
   return [{ time: fmt(prev), value: 0 }, points[0], { time: fmt(next), value: 0 }]
 }
 
-function IOEnabledView({ data }: { data: IOData }) {
+function IOEnabledView({ data, rollup }: { data: IOData; rollup?: NetworkRollupMeta }) {
   const trendData = React.useMemo(() => {
     const hasTransforms = data.io_time_series?.some((p) => p.value > 0)
     if (hasTransforms) {
@@ -310,30 +356,35 @@ function IOEnabledView({ data }: { data: IOData }) {
           icon={ImageIcon}
           value={data.io_transforms != null ? formatCompactCount(data.io_transforms) : '—'}
           sub={data.io_pct_of_traffic != null ? `${data.io_pct_of_traffic}% of traffic` : ''}
+          helpContent={<IoActiveMetricHelp title="IO Transforms" />}
         />
         <StatCard
           title="IO Bandwidth"
           icon={Activity}
           value={data.io_bandwidth_bytes != null ? formatBytes(data.io_bandwidth_bytes) : '—'}
           sub="optimized image delivery"
+          helpContent={<IoActiveMetricHelp title="IO Bandwidth" />}
         />
         <StatCard
           title="Estimated IO Cost"
           icon={DollarSign}
           value={data.io_estimated_cost_usd != null ? formatCurrency(data.io_estimated_cost_usd) : '—'}
           sub="Fastly list price, tiered per month"
+          helpContent={<IoActiveMetricHelp title="Estimated IO Cost" />}
         />
         <StatCard
           title="Modern Format Adoption"
           icon={Sparkles}
           value={data.modern_format_pct != null ? `${data.modern_format_pct}%` : '—'}
           sub="WebP + AVIF + JPEGXL"
+          helpContent={<IoActiveMetricHelp title="Modern Format Adoption" />}
         />
       </div>
       <div className="grid gap-4 grid-cols-1 lg:grid-cols-2">
         <AnalyticsCard
           title={data.io_time_series?.some((p) => p.value > 0) ? 'IO Volume Trend' : 'IO Savings Trend'}
           isEmpty={!trendData.length}
+          helpContent={<IoTrendHelp isSavings={!data.io_time_series?.some((p) => p.value > 0)} />}
         >
           <PlotlyChart
             data={trendData}
@@ -342,13 +393,13 @@ function IOEnabledView({ data }: { data: IOData }) {
           />
         </AnalyticsCard>
         {donutData.length ? (
-          <AnalyticsCard title="Format Distribution">
+          <AnalyticsCard title="Format Distribution" helpContent={<IoFormatDistributionHelp />}>
             <PlotlyChart data={donutData} layout={DONUT_LAYOUT} a11yTitle="Image format distribution" />
           </AnalyticsCard>
         ) : (
-          <AnalyticsCard title="Format Distribution">
+          <AnalyticsCard title="Format Distribution" helpContent={<IoFormatDistributionHelp />}>
             <div className="flex items-center justify-center h-48 text-sm text-muted-foreground">
-              Per-format breakdown not available from the Stats API
+              Per-format breakdown not available from Platform Metrics
             </div>
           </AnalyticsCard>
         )}
@@ -360,11 +411,17 @@ function IOEnabledView({ data }: { data: IOData }) {
             icon={TrendingDown}
             value={formatBytes(data.io_actual_bandwidth_saved_bytes)}
             sub={data.io_actual_compression_ratio != null ? `${data.io_actual_compression_ratio}x compression ratio` : ''}
+            helpContent={<IoActiveMetricHelp title="Actual Bandwidth Saved" />}
           />
         </div>
       )}
       {data.io_format_conversion_pairs?.length ? (
-        <AnalyticsCard title="Format Conversions" description="Input → output format pairs by volume">
+        <AnalyticsCard
+          title={`Format Conversions${boundMark(rollup, 'io.io_format_conversion_pairs') ? ' (≥ counts)' : ''}`}
+          description="Input → output format pairs by volume"
+          helpTitle="About Format Conversions"
+          helpContent={<IoFormatConversionsHelp />}
+        >
           <DataTableReadonly
             columns={CONVERSION_COLUMNS}
             data={data.io_format_conversion_pairs ?? []}
@@ -375,7 +432,11 @@ function IOEnabledView({ data }: { data: IOData }) {
         </AnalyticsCard>
       ) : null}
       {savingsData.length > 0 && (
-        <AnalyticsCard title="Compression Savings Trend" isEmpty={false}>
+        <AnalyticsCard
+          title="Compression Savings Trend"
+          isEmpty={false}
+          helpContent={<IoTrendHelp isSavings />}
+        >
           <PlotlyChart data={savingsData} layout={SAVINGS_LAYOUT} a11yTitle="IO bandwidth savings over time" />
         </AnalyticsCard>
       )}
@@ -384,7 +445,40 @@ function IOEnabledView({ data }: { data: IOData }) {
   )
 }
 
-export function IOValueTab({ data, loading }: { data?: IOData | null; loading?: boolean }) {
+function IOValueTabWithActiveFields({
+  data,
+  rollup,
+  contentTypeLogged: contentTypeLoggedProp,
+}: {
+  data: IOData
+  rollup?: NetworkRollupMeta
+  contentTypeLogged?: boolean
+}) {
+  const { ready, isFieldActive } = useActiveLogFields()
+  const ioActive = isFieldActive('io_input_format') || isFieldActive('io_output_format')
+  const ioNotEnabled = ready ? !ioActive : true
+  const contentTypeLogged =
+    contentTypeLoggedProp ?? (ready ? isFieldActive('content_type') || isFieldActive('resp_header_content_type') : false)
+  if (data.io_transforms != null) {
+    return <IOEnabledView data={data} rollup={rollup} />
+  }
+  return <IOUpsellView data={data} ioNotEnabled={ioNotEnabled} contentTypeLogged={contentTypeLogged} />
+}
+
+export function IOValueTab({
+  data,
+  loading,
+  rollup,
+  ioFieldsEnabled,
+  contentTypeLogged,
+}: {
+  data?: IOData | null
+  loading?: boolean
+  rollup?: NetworkRollupMeta
+  ioFieldsEnabled?: boolean
+  contentTypeLogged?: boolean
+}) {
+  const queryClient = React.useContext(QueryClientContext)
   if (loading) {
     return (
       <div className="space-y-6 pt-4">
@@ -402,7 +496,13 @@ export function IOValueTab({ data, loading }: { data?: IOData | null; loading?: 
     return <p className="text-muted-foreground py-8 text-center">No image traffic detected for this service.</p>
   }
   if (data.io_transforms != null) {
-    return <IOEnabledView data={data} />
+    return <IOEnabledView data={data} rollup={rollup} />
   }
-  return <IOUpsellView data={data} />
+  if (ioFieldsEnabled !== undefined) {
+    return <IOUpsellView data={data} ioNotEnabled={!ioFieldsEnabled} contentTypeLogged={Boolean(contentTypeLogged)} />
+  }
+  if (queryClient) {
+    return <IOValueTabWithActiveFields data={data} rollup={rollup} contentTypeLogged={contentTypeLogged} />
+  }
+  return <IOUpsellView data={data} ioNotEnabled={true} contentTypeLogged={Boolean(contentTypeLogged)} />
 }

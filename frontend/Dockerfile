@@ -1,12 +1,12 @@
 # --- Build Stage ---
-# node:24-slim
-FROM node:24-slim@sha256:c86ecead9e55a5210ac1727de38a4ca840bf03dcaf34dc9749addbf383b1920c AS builder
+# node:26-slim (Debian 13 trixie)
+FROM node:26-slim@sha256:e4db4c914bf8ad241bd24804fc25d272d89bad97e68cdc8a1414862790a02c39 AS builder
 
-RUN apt-get update && apt-get install -y --no-install-recommends 'ca-certificates=20250419~deb12u2' \
-    && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' ca-certificates)" ge '20250419~deb12u2' \
+RUN apt-get update && apt-get install -y --no-install-recommends 'ca-certificates=20250419+deb13u1' \
+    && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' ca-certificates)" ge '20250419+deb13u1' \
     && rm -rf /var/lib/apt/lists/*
 
-WORKDIR /app
+WORKDIR /workspace/frontend
 
 # No build deps required: every package in package-lock.json with an install
 # script ships prebuilt linux binaries (sharp via @img/sharp-libvips-linux-*,
@@ -22,6 +22,8 @@ COPY frontend/package.json frontend/package-lock.json ./
 # still rebuilt from scratch by `npm ci`.
 RUN --mount=type=cache,target=/root/.npm npm ci
 
+# Copy shared catalogs alongside the workspace root (next.config.ts sets turbopack.root one level up)
+COPY catalog_data/ /workspace/catalog_data/
 # Copy frontend source including pre-generated openapi.json and types/api.generated.ts
 # (kept in sync and drift-checked by pre-commit and CI).
 COPY frontend/ .
@@ -42,14 +44,14 @@ ENV NEXT_TELEMETRY_DISABLED=1
 # .next/static are copied to the runner stage). If a build ever
 # produces unexpected output, nuking the cache is the first diagnostic:
 # `docker buildx prune --filter type=exec.cachemount`.
-RUN --mount=type=cache,target=/app/.next/cache npx next build
+RUN --mount=type=cache,target=/workspace/frontend/.next/cache npx next build
 
 # --- Production Stage ---
-# node:24-slim
-FROM node:24-slim@sha256:c86ecead9e55a5210ac1727de38a4ca840bf03dcaf34dc9749addbf383b1920c AS runner
+# node:26-slim (Debian 13 trixie)
+FROM node:26-slim@sha256:e4db4c914bf8ad241bd24804fc25d272d89bad97e68cdc8a1414862790a02c39 AS runner
 
-RUN apt-get update && apt-get install -y --no-install-recommends 'ca-certificates=20250419~deb12u2' \
-    && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' ca-certificates)" ge '20250419~deb12u2' \
+RUN apt-get update && apt-get install -y --no-install-recommends 'ca-certificates=20250419+deb13u1' \
+    && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' ca-certificates)" ge '20250419+deb13u1' \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
@@ -62,13 +64,13 @@ ENV HOSTNAME="0.0.0.0"
 RUN groupadd --gid 1001 nodejs && \
     useradd --uid 1001 --gid nodejs nextjs
 
-COPY --from=builder /app/public ./public
-COPY --from=builder --chown=nextjs:nodejs /app/.next/standalone ./
-COPY --from=builder --chown=nextjs:nodejs /app/.next/static ./.next/static
+COPY --from=builder /workspace/frontend/public ./public
+COPY --from=builder --chown=nextjs:nodejs /workspace/frontend/.next/standalone ./
+COPY --from=builder --chown=nextjs:nodejs /workspace/frontend/.next/static ./.next/static
 
-RUN if [ -d "app" ]; then \
-      cp -r app/. . && \
-      rm -rf app && \
+RUN if [ -d "frontend" ]; then \
+      cp -r frontend/. . && \
+      rm -rf frontend && \
       chown -R nextjs:nodejs . ; \
     fi
 

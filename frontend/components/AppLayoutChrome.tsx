@@ -6,21 +6,23 @@ import { usePathname, useRouter, useSearchParams } from 'next/navigation'
 import { Dialog as DialogPrimitive } from '@base-ui/react/dialog'
 import {
   LayoutDashboard, Network, Users, Settings, Database, Search, Activity, Sparkles,
-  Timer, Shield, Bell, Server, Loader2, Radio, Play, TrendingUp, X, Eye, Moon, Sun, Monitor,
+  Timer, Shield, Bell, Server, Loader2, Radio, Play, TrendingUp, X, Eye, Moon, Sun, Monitor, BookOpen, HardDrive, ClipboardList,
 } from 'lucide-react'
 import { useTheme } from 'next-themes'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { QueryClientContext, useQuery, useQueryClient } from '@tanstack/react-query'
 
-import { cn, buildServiceHref, getTimezoneAbbr } from '@/lib/utils'
+import { cn, buildServiceHref, buildFilterNavigationHref, getTimezoneAbbr, isNavItemActive, normalizeNavPathname, syncUnfilteredDashboardNavigation } from '@/lib/utils'
 import { client, unwrapClient, queryKeys } from '@/lib/api'
 import { buttonVariants } from '@/components/ui/button'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { Select, SelectContent, SelectItem, SelectSeparator, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { ScrollArea } from '@/components/ui/scroll-area'
-import { useTimezoneStore, useSessionRoleStore, useServiceStore } from '@/stores/filterStore'
-import { useMounted, useUrlServiceSync, useIsAnalyst } from '@/hooks/useBootstrap'
+import { useFilterStore, useTimezoneStore, useServiceStore } from '@/stores/filterStore'
+import { useMounted, useUrlServiceToStore, useServiceUrlWriteback } from '@/hooks/useBootstrap'
+import { IS_CLOUD_MODE } from '@/lib/cloud-engine/mode'
 import type { BootstrapResponse, ShareBanner } from '@/types/api'
+import { productRoleFromBootstrap, productRoleIsAnalyst } from '@/types/product-role'
 
 export function SrLiveRegion({ children }: { children: React.ReactNode }) {
   return <div role="status" aria-live="polite" aria-atomic="true" className="sr-only">{children}</div>
@@ -120,8 +122,6 @@ export function useShareStatusBanner({ enabled }: { enabled: boolean }) {
   const router = useRouter()
   const queryClient = useQueryClient()
   const activeServiceId = useServiceStore((s) => s.activeServiceId)
-  const isRemoteAnalyst = useSessionRoleStore((s) => s.isRemoteAnalyst)
-  const isAnalyst = useIsAnalyst()
   const hidden = React.useSyncExternalStore(subscribeVisibility, () => document.hidden, () => false)
 
   const readBootstrapBanner = () =>
@@ -133,7 +133,9 @@ export function useShareStatusBanner({ enabled }: { enabled: boolean }) {
   const { data: status } = useQuery<ShareBanner | null>({
     queryKey: queryKeys.shareBanner(),
     queryFn: async ({ signal }) => {
-      if (queryClient.getQueryData<BootstrapResponse>(queryKeys.bootstrap())?.settings?.is_remote_analyst) return null
+      if (productRoleIsAnalyst(productRoleFromBootstrap(
+        queryClient.getQueryData<BootstrapResponse>(queryKeys.bootstrap()),
+      ))) return null
       if (!seededAtRenderRef.current) {
         seededAtRenderRef.current = true
         const late = readBootstrapBanner()
@@ -147,7 +149,7 @@ export function useShareStatusBanner({ enabled }: { enabled: boolean }) {
     refetchInterval: SHARE_POLL_MS,
     refetchIntervalInBackground: false,
     retry: false,
-    enabled: enabled && !hidden && !isRemoteAnalyst && !isAnalyst,
+    enabled: enabled && !hidden,
   })
 
   const openDashboard = () => router.push(buildServiceHref('/admin/share', activeServiceId))
@@ -184,25 +186,53 @@ export const SERVICE_NAVIGATION: ServiceNavItem[] = [
   { name: 'Streaming', href: '/streaming', icon: Play, analystVisible: true, requiresCmcd: true },
   { name: 'RUM', href: '/rum', icon: Eye, analystVisible: true, requiresRum: true },
   { name: 'Sessions', href: '/sessions', icon: Users, analystVisible: true },
-  { name: 'Usage & Cost', href: '/usage', icon: Activity, analystVisible: false },
+  { name: 'Usage & Cost', href: '/usage', icon: Activity, analystVisible: false, shareAnalystVisible: IS_CLOUD_MODE },
   { name: 'Query', href: '/query', icon: Search, analystVisible: true },
+  { name: 'Casebooks', href: '/casebooks', icon: ClipboardList, analystVisible: true, shareAnalystVisible: true },
   { name: 'Alerts', href: '/alerts', icon: Bell, analystVisible: false },
   { name: 'Data Management', href: '/logs', icon: Database, analystVisible: true, shareAnalystVisible: false },
 ]
 
-export const SYSTEM_NAVIGATION = [{ name: 'Admin', href: '/admin', icon: Settings }]
+export function getSystemNavigation(cloudMode: boolean) {
+  return [
+    ...(cloudMode ? [{ name: 'Browser Cache', href: '/cache', icon: HardDrive }] : []),
+    { name: 'Admin', href: '/admin', icon: Settings },
+    { name: 'How it works', href: '/how-it-works', icon: BookOpen },
+  ]
+}
+
+export const SYSTEM_NAVIGATION = getSystemNavigation(IS_CLOUD_MODE)
+
+export const CLOUD_PRUNED_NAV_HREFS = new Set<string>([
+  '/high-scale/request-facts',
+  '/alerts',
+])
+
+export const CLOUD_PRUNED_ADMIN_HREFS = new Set<string>([
+  '/admin/clickhouse',
+  '/admin/queue',
+  '/admin/queries',
+  '/admin/trends',
+])
 
 export function UrlServiceSync() {
-  useUrlServiceSync()
+  useUrlServiceToStore()
+  return null
+}
+
+export function ServiceUrlWriteback() {
+  useServiceUrlWriteback()
   return null
 }
 
 const ROUTE_FRIENDLY_NAMES: Record<string, string> = {
   '/dashboard': 'Dashboard', '/control-room': 'Control Room', '/fastly-value': 'Service Summary',
-  '/security': 'Security', '/network': 'Network', '/streaming': 'Streaming', '/origin': 'Origin',
-  '/performance': 'Performance', '/sessions': 'Sessions', '/insights': 'Insights', '/query': 'Query',
-  '/charts': 'Charts', '/alerts': 'Alerts', '/logs': 'Data Management', '/usage': 'Usage and Cost',
-  '/admin': 'Admin', '/share-login': 'Sign in',
+  '/assets-shield': 'Assets & Shield', '/security': 'Security', '/network': 'Network',
+  '/streaming': 'Streaming', '/origin': 'Origin', '/performance': 'Performance', '/rum': 'RUM',
+  '/sessions': 'Sessions', '/sessions/detail': 'Session Details', '/sessions/stream': 'Stream Details',
+  '/insights': 'Insights', '/query': 'Query', '/casebooks': 'Casebooks', '/alerts': 'Alerts',
+  '/logs': 'Data Management', '/usage': 'Usage and Cost', '/cache': 'Browser Cache', '/admin': 'Admin',
+  '/share-login': 'Sign in', '/how-it-works': 'How it works',
 }
 
 function friendlyPageName(pathname: string): string {
@@ -239,22 +269,54 @@ export function RawQueryModeProbe({ onChange }: { onChange: (isRaw: boolean) => 
 }
 
 interface NavLinkProps {
-  href: string; icon: React.ElementType; name: string; isActive: boolean
-  disabled?: boolean; collapsed?: boolean; onClick?: () => void; className?: string
+  href: string; icon: React.ElementType; name: string; isActive: boolean; isCommittedRoute?: boolean
+  disabled?: boolean; collapsed?: boolean; onClick?: (event: React.MouseEvent<HTMLAnchorElement>) => void; className?: string
   activeServiceId?: string | null; router: ReturnType<typeof useRouter>
 }
 
-function NavLink({ href, icon: Icon, name, isActive, disabled, collapsed, onClick, className, activeServiceId, router }: NavLinkProps) {
-  const finalHref = activeServiceId ? `${href}?service=${activeServiceId}` : href
+function isUnmodifiedPrimaryClick(event: React.MouseEvent<HTMLAnchorElement>): boolean {
+  return !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey && event.button === 0
+}
+
+function NavLink(props: NavLinkProps) {
+  return (
+    <React.Suspense fallback={<NavLinkWithParams {...props} />}>
+      <NavLinkFromUrl {...props} />
+    </React.Suspense>
+  )
+}
+
+function NavLinkFromUrl(props: NavLinkProps) {
+  const mounted = useMounted()
+  const searchParams = useSearchParams()
+  // Defer URL search-param augmentation until after mount so static Cloud HTML hydrates with matching attributes.
+  return <NavLinkWithParams {...props} searchParams={mounted ? searchParams : null} />
+}
+
+function NavLinkWithParams({
+  href, icon: Icon, name, isActive, isCommittedRoute, disabled, collapsed, onClick, className, activeServiceId, router, searchParams,
+}: NavLinkProps & { searchParams?: Pick<URLSearchParams, 'get'> | null }) {
+  const hasActiveFilters = useFilterStore((s) => s.filters.length > 0 || s.edgeOnly)
+  const queryClient = React.useContext(QueryClientContext)
+  const finalHref = buildFilterNavigationHref(href, activeServiceId, searchParams ?? new URLSearchParams(), {
+    hasActiveFilters,
+  })
   const handlePointerHint = React.useCallback(() => {
     if (!disabled) router.prefetch(finalHref)
   }, [disabled, finalHref, router])
+  const committedActive = isCommittedRoute ?? isActive
+  const handleClick = React.useCallback((event: React.MouseEvent<HTMLAnchorElement>) => {
+    if (!disabled && committedActive && !hasActiveFilters && normalizeNavPathname(new URL(href, 'http://localhost').pathname) === '/dashboard') {
+      syncUnfilteredDashboardNavigation(activeServiceId, queryClient)
+    }
+    onClick?.(event)
+  }, [disabled, committedActive, hasActiveFilters, href, activeServiceId, queryClient, onClick])
 
   const link = (
     <Link
       href={finalHref}
       prefetch={false}
-      onClick={onClick}
+      onClick={handleClick}
       onMouseEnter={handlePointerHint}
       onTouchStart={handlePointerHint}
       aria-disabled={disabled || undefined}
@@ -287,22 +349,47 @@ function NavLink({ href, icon: Icon, name, isActive, disabled, collapsed, onClic
 }
 
 export function SidebarNavList({
-  items, ariaLabel, pathname, disabled, collapsed, activeServiceId, router, onItemClick, itemClassName, className,
+  items, ariaLabel, pathname, committedPathname, disabled, collapsed, activeServiceId, router, onItemClick, onNavigateHref, itemClassName, className,
 }: {
   items: { name: string; href: string; icon: React.ElementType }[]
-  ariaLabel: string; pathname: string; disabled?: boolean; collapsed?: boolean
+  ariaLabel: string; pathname: string; committedPathname?: string; disabled?: boolean; collapsed?: boolean
   activeServiceId?: string | null; router: ReturnType<typeof useRouter>
-  onItemClick?: () => void; itemClassName?: string; className?: string
+  onItemClick?: () => void; onNavigateHref?: (href: string) => void; itemClassName?: string; className?: string
 }) {
+  const normCommitted = normalizeNavPathname(committedPathname ?? pathname)
+  const [prevCommitted, setPrevCommitted] = React.useState(normCommitted)
+  const [pendingTarget, setPendingTarget] = React.useState<string | null>(null)
+  if (prevCommitted !== normCommitted) {
+    setPrevCommitted(normCommitted)
+    setPendingTarget(null)
+  }
+  const effectiveDisplay = pendingTarget ?? pathname
+
   return (
     <nav className={cn("grid gap-1", className)} aria-label={ariaLabel}>
-      {items.map((item) => (
-        <NavLink
-          key={item.href} {...item} isActive={pathname === item.href} disabled={disabled}
-          collapsed={collapsed} activeServiceId={activeServiceId} router={router}
-          onClick={onItemClick} className={itemClassName}
-        />
-      ))}
+      {items.map((item) => {
+        const committedMatch = isNavItemActive(normCommitted, item.href)
+        return (
+          <NavLink
+            key={item.href}
+            {...item}
+            isActive={isNavItemActive(effectiveDisplay, item.href)}
+            isCommittedRoute={committedMatch}
+            disabled={disabled}
+            collapsed={collapsed}
+            activeServiceId={activeServiceId}
+            router={router}
+            onClick={(event) => {
+              if (!disabled && isUnmodifiedPrimaryClick(event) && !committedMatch) {
+                setPendingTarget(item.href)
+                onNavigateHref?.(item.href)
+              }
+              onItemClick?.()
+            }}
+            className={itemClassName}
+          />
+        )
+      })}
     </nav>
   )
 }
@@ -314,6 +401,8 @@ export function MobileNavDrawer({
   visibleNav,
   visibleSystemNav,
   pathname,
+  committedPathname,
+  onNavigateHref,
   hasServices,
   navActiveServiceId,
   router,
@@ -330,6 +419,8 @@ export function MobileNavDrawer({
   visibleNav: { name: string; href: string; icon: React.ElementType }[]
   visibleSystemNav: { name: string; href: string; icon: React.ElementType }[]
   pathname: string
+  committedPathname?: string
+  onNavigateHref?: (href: string) => void
   hasServices: boolean
   navActiveServiceId: string | null
   router: ReturnType<typeof useRouter>
@@ -358,11 +449,11 @@ export function MobileNavDrawer({
             </DialogPrimitive.Close>
           </div>
           <ScrollArea className="flex-1">
-            <SidebarNavList items={visibleNav} ariaLabel="Primary" pathname={pathname} disabled={!hasServices} activeServiceId={navActiveServiceId} router={router} onItemClick={closeMobileNav} itemClassName="py-3 min-h-11" className="p-2" />
+            <SidebarNavList items={visibleNav} ariaLabel="Primary" pathname={pathname} committedPathname={committedPathname} onNavigateHref={onNavigateHref} disabled={!hasServices} activeServiceId={navActiveServiceId} router={router} onItemClick={closeMobileNav} itemClassName="py-3 min-h-11" className="p-2" />
           </ScrollArea>
           {visibleSystemNav.length > 0 && (
             <div className="border-t p-2 bg-muted/20 shrink-0">
-              <SidebarNavList items={visibleSystemNav} ariaLabel="System" pathname={pathname} activeServiceId={navActiveServiceId} router={router} onItemClick={closeMobileNav} itemClassName="py-3 min-h-11" />
+              <SidebarNavList items={visibleSystemNav} ariaLabel="System" pathname={pathname} committedPathname={committedPathname} onNavigateHref={onNavigateHref} activeServiceId={navActiveServiceId} router={router} onItemClick={closeMobileNav} itemClassName="py-3 min-h-11" />
             </div>
           )}
           {isAnalyst && (

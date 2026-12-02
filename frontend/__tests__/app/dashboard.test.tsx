@@ -3,7 +3,7 @@ import { act, render, renderHook, screen, waitFor, within } from '@testing-libra
 import userEvent from '@testing-library/user-event'
 import { axe } from 'vitest-axe'
 import { useQuery } from '@tanstack/react-query'
-import { http, HttpResponse } from 'msw'
+import { http, HttpResponse } from 'msw/http'
 import childProcess, { ChildProcess, spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import { syncBuiltinESMExports } from 'node:module'
@@ -11,7 +11,9 @@ import { EventEmitter } from 'node:events'
 import { join } from 'node:path'
 import { Activity, Star } from 'lucide-react'
 import { describe, expect, it, test, vi, beforeAll, beforeEach, afterEach } from 'vitest'
-import DashboardClient, { buildChartLayout } from '@/app/dashboard/_sections/DashboardClient'
+import DashboardPageClient from '@/app/dashboard/_sections/DashboardPageClient'
+import { buildChartLayout } from '@/app/dashboard/_sections/DashboardCore'
+import { CardGrid } from '@/app/dashboard/_sections/DashboardWidgets'
 import AssetsClient, { AssetsReportContent } from '@/app/assets-shield/_sections/AssetsClient'
 import NetworkPage from '@/app/network/page'
 import QueryPage from '@/app/query/page'
@@ -167,7 +169,7 @@ function resetDefaultStores() {
   useInteractiveDataTableMock = false
   useMockActiveLogFields = false
   useSecurityActiveFields = false
-  mockIsDataReady = null
+  mockIsDataReady = true
   useMockHighScaleBootstrap = false
   mockPathname = '/dashboard'
   useServiceStore.setState({ activeServiceId: 'test-svc', isInitialized: true, services: [{ id: 'test-svc', name: 'Test' }] })
@@ -265,6 +267,10 @@ describe('Dashboard page & chart helpers', () => {
     mockPost.mockReset()
   })
 
+  test('uses one production dashboard implementation', () => {
+    expect(fs.existsSync(join(process.cwd(), 'app/dashboard/_sections/DashboardClient.tsx'))).toBe(false)
+  })
+
   test('renders dashboard and fetches data', async () => {
     mockGet.mockImplementation(async (url: string) =>
       url.includes('/api/log-fields/catalog')
@@ -273,9 +279,84 @@ describe('Dashboard page & chart helpers', () => {
     )
     mockPost.mockResolvedValue(postOk({ summary: { total: 1234 }, time_series: [] }))
     const NuqsWrapper = withNuqsTestingAdapter()
-    renderWithQuery(<NuqsWrapper><DashboardClient /></NuqsWrapper>, { queryClient })
+    renderWithQuery(<NuqsWrapper><DashboardPageClient /></NuqsWrapper>, { queryClient })
     expect(screen.getByText('Dashboard')).toBeInTheDocument()
     await waitFor(() => expect(screen.getByText('Traffic over Time')).toBeInTheDocument())
+  })
+
+  test('renders help buttons and opens card explanation modal on Dashboard', async () => {
+    mockIsDataReady = true
+    mockGet.mockImplementation(async (url: string) =>
+      url.includes('/api/log-fields/catalog')
+        ? getOk({ fields: [{ id: 'status', label: 'HTTP Status' }], groups: [], presets: {} })
+        : getOk({ active_service_id: 'test-svc', services: [{ service_id: 'test-svc', name: 'Test' }] }),
+    )
+    mockPost.mockResolvedValue(postOk({ aggregates: { data: {}, time_series: [] }, data: {}, time_series: [] }))
+    const user = userEvent.setup()
+    const NuqsWrapper = withNuqsTestingAdapter()
+    renderWithQuery(<NuqsWrapper><DashboardPageClient /></NuqsWrapper>, { queryClient })
+    const btn = await screen.findByRole('button', { name: 'Traffic over Time help' })
+    expect(screen.getByRole('button', { name: 'Raw Request Log Inspector help' })).toBeInTheDocument()
+    await user.click(btn)
+    expect(await screen.findByText(/Compare & Anomaly Highlights/i)).toBeInTheDocument()
+  })
+
+  test('an unknown ?metric= deep link falls back to requests instead of sending an invalid chart_metric', async () => {
+    mockIsDataReady = true
+    mockGet.mockImplementation(async (url: string) => getOk(url.includes('/api/log-fields/catalog')
+      ? { fields: [{ id: 'status', label: 'HTTP Status' }], groups: [], presets: {} }
+      : { active_service_id: 'test-svc', services: [{ service_id: 'test-svc', name: 'Test' }] }))
+    mockPost.mockResolvedValue(postOk({ aggregates: { data: {}, time_series: [] }, data: {}, time_series: [] }))
+    const NuqsWrapper = withNuqsTestingAdapter({ searchParams: '?metric=bandwidth' })
+    renderWithQuery(<NuqsWrapper><DashboardPageClient /></NuqsWrapper>, { queryClient })
+    const chartMetrics = () => mockPost.mock.calls
+      .filter(([url]) => url === '/api/dashboard/bundle').map(([, options]) => options.body.chart_metric)
+    await waitFor(() => expect(chartMetrics().length).toBeGreaterThan(0))
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 50)) })
+    expect(new Set(chartMetrics())).toEqual(new Set(['requests']))
+  })
+
+  test('clamps default auto-range to [earliest_log_at, now] in a single bundle call when service has <24h of data', async () => {
+    mockIsDataReady = true
+    useFilterStore.setState({
+      startTime: '2026-11-28T20:00:00.000Z',
+      endTime: '2026-11-29T20:00:00.000Z',
+      isAutoRange: true,
+      relativeRange: null,
+      filters: [],
+      edgeOnly: false,
+    })
+    mockGet.mockImplementation(async (url: string) => {
+      if (url.includes('/api/log-fields/catalog')) {
+        return getOk({ fields: [{ id: 'status', label: 'HTTP Status' }], groups: [], presets: {} })
+      }
+      if (url.includes('/api/log-extents')) {
+        return getOk({
+          earliest_log_at: '2026-11-29T18:00:00.000Z',
+          latest_log_at: '2026-11-29T19:59:00.000Z',
+        })
+      }
+      return getOk({ active_service_id: 'test-svc', services: [{ service_id: 'test-svc', name: 'Test' }] })
+    })
+    mockPost.mockResolvedValue(postOk({ aggregates: { data: {}, time_series: [] }, top_bots: { bots: [] } }))
+    const NuqsWrapper = withNuqsTestingAdapter()
+    renderWithQuery(<NuqsWrapper><DashboardPageClient nowServerStr="2026-11-29T20:00:00.000Z" /></NuqsWrapper>, { queryClient })
+
+    const bundleCalls = () => mockPost.mock.calls.filter(([url]) => url === '/api/dashboard/bundle')
+    await waitFor(() => expect(bundleCalls()).toHaveLength(1))
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 50)) })
+    expect(bundleCalls()).toHaveLength(1)
+    expect(bundleCalls()[0][1].body).toMatchObject({
+      start_time: '2026-11-29T18:00:00.000Z',
+      end_time: '2026-11-29T20:00:00.000Z',
+      chart_interval: '1 minute',
+    })
+    expect(bundleCalls()[0][1].body.range_token).toBeUndefined()
+    expect(useFilterStore.getState()).toMatchObject({
+      startTime: '2026-11-29T18:00:00.000Z',
+      endTime: '2026-11-29T20:00:00.000Z',
+      isAutoRange: true,
+    })
   })
 
   test.each([
@@ -293,7 +374,7 @@ describe('Dashboard page & chart helpers', () => {
     mockPost.mockResolvedValue(postOk({ aggregates: { data: {}, time_series: [] }, data: {}, time_series: [] }))
     const NuqsWrapper = withNuqsTestingAdapter()
     try {
-      renderWithQuery(<NuqsWrapper><DashboardClient /></NuqsWrapper>, { queryClient })
+      renderWithQuery(<NuqsWrapper><DashboardPageClient /></NuqsWrapper>, { queryClient })
       const requestedFields = (endpoint: string) => mockPost.mock.calls
         .filter(([url]) => url === endpoint).map(([, options]) => options.body.fields)
       await waitFor(() => {
@@ -311,6 +392,38 @@ describe('Dashboard page & chart helpers', () => {
         .every(([, options]) => options.body.fields !== undefined)).toBe(true)
     } finally {
       localStorage.removeItem('dashboard_cards')
+    }
+  })
+
+  test('CardGrid mounts TopTenTable panels directly without sequential IntersectionObserver observers', () => {
+    const observedOptions: Array<IntersectionObserverInit | undefined> = []
+    vi.stubGlobal('IntersectionObserver', class {
+      constructor(_cb: IntersectionObserverCallback, options?: IntersectionObserverInit) {
+        observedOptions.push(options)
+      }
+      observe() {}
+      disconnect() {}
+    })
+    try {
+      renderWithQuery(
+        <CardGrid
+          visibleCardList={[{ id: 'status', label: 'HTTP Status', inActiveFormat: true }]}
+          isReady={true}
+          isFetchingAggs={false}
+          aggregates={{ data: { status: { total: 10, top: [{ value: '200', count: 10 }] } } }}
+          compareAggregates={undefined}
+          compareMode={false}
+          topBotsData={undefined}
+          collapsedSections={new Set()}
+          toggleSectionCollapsed={() => {}}
+          onRowClick={() => {}}
+        />,
+        { queryClient },
+      )
+      expect(screen.getByText('HTTP Status')).toBeInTheDocument()
+      expect(observedOptions).toEqual([])
+    } finally {
+      vi.unstubAllGlobals()
     }
   })
 
@@ -436,15 +549,20 @@ describe('Assets & Shield page', () => {
     mockPost.mockReturnValue(new Promise(() => {}))
     const { unmount } = renderWithQuery(<AssetsClient />, { queryClient })
     expect(screen.getByText('Assets & Shield')).toBeInTheDocument()
-    expect(screen.getByTestId('assets-overview-grid').className).toContain('[contain-intrinsic-size:160px]')
-    expect(screen.getByTestId('assets-cache-efficiency-card').className).toContain('[contain-intrinsic-size:420px]')
-    expect(screen.getByTestId('assets-compression-card').className).toContain('[contain-intrinsic-size:420px]')
+    const overviewClass = screen.getByTestId('assets-overview-grid').className
+    expect(overviewClass).toContain('min-h-[160px]')
+    expect(overviewClass).not.toContain('[content-visibility:auto]')
+    expect(screen.getByTestId('assets-cache-efficiency-card').className).toContain('[contain-intrinsic-size:540px]')
+    expect(screen.getByTestId('assets-compression-card').className).toContain('[contain-intrinsic-size:540px]')
     expect(screen.getByText('Evaluating cache absorption efficiency...')).toBeInTheDocument()
     expect(screen.getByText('Evaluating payload compression efficiency...')).toBeInTheDocument()
     unmount()
 
     queryClient.clear()
-    mockPost.mockResolvedValue({ data: { ...MOCK_ASSETS_DATA, missing_fields: ['resp_header_content_encoding', 'ttl'] } })
+    useSecurityActiveFields = true
+    securityActiveFields.clear()
+    securityActiveFields.add('url')
+    mockPost.mockResolvedValue({ data: MOCK_ASSETS_DATA })
     const { unmount: unmount2 } = renderWithQuery(<AssetsClient />, { queryClient })
     expect(await screen.findByText('/static/bundle-huge.js')).toBeInTheDocument()
     expect(screen.getByText('/feed.json')).toBeInTheDocument()
@@ -455,7 +573,7 @@ describe('Assets & Shield page', () => {
     }
     expect(screen.getByText('60.0s')).toBeInTheDocument()
     const banner = await screen.findByTestId('missing-asset-fields-banner')
-    expect(within(banner).getByText(/resp_header_content_encoding, ttl/i)).toBeInTheDocument()
+    expect(within(banner).getByText(/ttl, resp_header_content_encoding/i)).toBeInTheDocument()
     expect(within(banner).getByRole('link', { name: /Configure Service Log Fields/i }).getAttribute('href')).toContain('/admin')
     unmount2()
 
@@ -523,7 +641,7 @@ describe('Network & ASN Health page', () => {
 
   afterEach(() => { errorSpy.mockRestore() })
 
-  test('renders unavailable state and preserves range-wire key shape + request body', async () => {
+  test('renders unavailable state via single /api/network/bundle call and preserves range-wire key shape + request body', async () => {
     mockPost.mockResolvedValue({ data: { available: false, reason: 'Network fields not enabled' } })
     mockGet.mockResolvedValue({ data: { data: [] } })
     const { resolveRangeWire, quantizeAnchor } = await import('@/lib/utils')
@@ -539,24 +657,55 @@ describe('Network & ASN Health page', () => {
     })
     const keys = queryClient.getQueryCache().getAll().map((q) => q.queryKey)
     const prefix = ['test-svc', rangeKey, anchor, {}]
-    expect(keys).toContainEqual(['network', 'health', 'core', ...prefix, 3600])
-    expect(keys).toContainEqual(['network', 'health', 'map', ...prefix, 3600, 'all'])
-    expect(keys).toContainEqual(['network', 'health', 'shielding', ...prefix])
+    expect(keys).toContainEqual(['network', 'bundle', 'high-scale', ...prefix, 3600, 'US'])
+    expect(mockPost).toHaveBeenCalledTimes(1)
+    expect(mockGet).not.toHaveBeenCalledWith('/api/network/pop-health', expect.anything())
 
-    const coreCall = mockPost.mock.calls.find(
-      ([url, opts]) => url === '/api/network-health' && (opts as { body: { sections: string[] } }).body.sections.length > 0,
-    )
-    expect(coreCall?.[1]).toMatchObject({
-      body: { start_time: '2026-01-01T00:00:00Z', end_time: '2026-01-01T01:00:00Z', range_token: null, anchor },
+    const bundleCall = mockPost.mock.calls.find(([url]) => url === '/api/network/bundle')
+    expect(bundleCall?.[1]).toMatchObject({
+      body: {
+        start_time: '2026-01-01T00:00:00Z', end_time: '2026-01-01T01:00:00Z', range_token: null, anchor,
+        sections: [
+          'summary', 'leaderboard', 'metro_leaderboard', 'heatmap', 'buckets',
+          'cities', 'map_buckets', 'pop_health', 'quality', 'transport', 'shielding_analysis',
+        ],
+      },
     })
     expect(errorSpy).not.toHaveBeenCalled()
   })
 
-  test('renders full dashboard with transport metrics, leaderboards, PoP heatmap, missing fields banner, and error surface', async () => {
+  test('renders full High-Scale dashboard from one /api/network/bundle request without separate health/quality/pop-health calls', async () => {
     mockPost.mockImplementation(async (url: string) => {
       if (url.includes('/api/network/bundle')) {
         return {
           data: {
+            available: true,
+            health: {
+              available: true,
+              summary: {
+                global_health_score: 94.2, avg_rtt_ms: 28.4,
+                worst_asn: { label: 'Comcast (7922)', score: 78.5 },
+                worst_country: { label: 'Australia (AU)', score: 81.2 },
+              },
+              leaderboard: [{
+                asn: 7922, label: 'Comcast (7922)', total_reqs: 50000,
+                health_score_now: 88.5, health_score_1h_ago: 87.0, p95_rtt_us: 45000, p99_rtt_us: 75000, trend: 'improving',
+              }],
+              has_metro: true,
+              metro_leaderboard: [{ city: 'San Jose', raw_city: 'San Jose', region: 'CA', country: 'US', total_reqs: 25000, health_score: 95.0 }],
+              shielding_analysis: { has_data: true, rows: [{ shield_pop: 'IAD', origin_pop: 'SJC', requests: 1000, hit_rate: 90 }] },
+            },
+            pop_health: [
+              { pop: 'SJC', requests: 50000, errors: 10, error_rate: 0.02, p50_rtt_us: 15000, p95_ttfb_ms: 45.0, cache_hit_rate: 92.5, bandwidth_bytes: 104857600 },
+            ],
+            quality: {
+              available: true,
+              by_country: [{ label: 'United States', rtt_ms: 22.1, reqs: 10000 }],
+              by_asn: [{ label: 'Comcast (7922)', rtt_ms: 24.5, reqs: 5000 }],
+              by_region: [{ label: 'California', rtt_ms: 18.2, reqs: 4000 }],
+              by_pop: [{ label: 'SJC', rtt_ms: 15.1, reqs: 8000 }],
+              countries: ['US'], scatter: [{ rtt_ms: 20, ttfb_ms: 45 }],
+            },
             transport: {
               tcp_rtt_p50_ms: 24.5, tcp_rtt_p90_ms: 45.2, tcp_rtt_p95_ms: 62.1, tcp_rtt_p99_ms: 98.4,
               retrans_rate_pct: 0.15, packet_loss_pct: 0.05, delivery_rate_mbps: 42.8,
@@ -570,40 +719,11 @@ describe('Network & ASN Health page', () => {
           },
         }
       }
-      if (url.includes('/api/network-health')) {
-        return {
-          data: {
-            available: true,
-            summary: {
-              global_health_score: 94.2, avg_rtt_ms: 28.4,
-              worst_asn: { label: 'Comcast (7922)', score: 78.5 },
-              worst_country: { label: 'Australia (AU)', score: 81.2 },
-            },
-            leaderboard: [{
-              asn: 7922, label: 'Comcast (7922)', total_reqs: 50000,
-              health_score_now: 88.5, health_score_1h_ago: 87.0, p95_rtt_us: 45000, p99_rtt_us: 75000, trend: 'improving',
-            }],
-            has_metro: true,
-            metro_leaderboard: [{ city: 'San Jose', raw_city: 'San Jose', region: 'CA', country: 'US', total_reqs: 25000, health_score: 95.0 }],
-          },
-        }
-      }
-      if (url.includes('/api/network-quality')) {
-        return {
-          data: {
-            available: true,
-            by_country: [{ label: 'United States', rtt_ms: 22.1, reqs: 10000 }],
-            by_asn: [{ label: 'Comcast (7922)', rtt_ms: 24.5, reqs: 5000 }],
-            by_region: [{ label: 'California', rtt_ms: 18.2, reqs: 4000 }],
-            by_pop: [{ label: 'SJC', rtt_ms: 15.1, reqs: 8000 }],
-            countries: ['US'], scatter: [{ rtt_ms: 20, ttfb_ms: 45 }],
-          },
-        }
-      }
-      return { data: {} }
+      throw new Error(`unexpected High-Scale network request: ${url}`)
     })
-    mockGet.mockResolvedValue({
-      data: { data: [{ pop: 'SJC', requests: 50000, errors: 10, error_rate: 0.02, p50_rtt_us: 15000, p95_ttfb_ms: 45.0, cache_hit_rate: 92.5, bandwidth_bytes: 104857600 }] },
+    mockGet.mockImplementation(async (url: string) => {
+      if (url === '/api/bootstrap') return { data: {} }
+      throw new Error(`unexpected GET ${url}`)
     })
 
     const { unmount } = renderWithQuery(<NetworkPage />, { queryClient })
@@ -611,12 +731,14 @@ describe('Network & ASN Health page', () => {
       expect(await screen.findByText(txt)).toBeInTheDocument()
     }
     expect(await screen.findByTestId('missing-transport-fields-banner')).toBeInTheDocument()
+    expect(mockPost.mock.calls.map(([url]) => url)).toEqual(['/api/network/bundle'])
+    expect(mockGet).not.toHaveBeenCalledWith('/api/network/pop-health', expect.anything())
     unmount()
   })
 
-  test('UX-4: Network Quality section stays mounted with an error surface on a /network-quality 5xx', async () => {
+  test('UX-4: Network Quality section stays mounted with an error surface on a /network/bundle 5xx', async () => {
     mockPost.mockImplementation(async (path: string) => {
-      if (path === '/api/network-quality') throw new Error('quality boom')
+      if (path === '/api/network/bundle') throw new Error('quality boom')
       return { data: { available: true } }
     })
     renderWithQuery(<NetworkPage />, { queryClient })
@@ -878,7 +1000,7 @@ describe('UI primitives & a11y', () => {
     expect(screen.queryByTestId('help-body')).not.toBeInTheDocument()
 
     rerender(<AnalyticsCard title="Loading Card" isLoading isFetching><p>placeholder</p></AnalyticsCard>)
-    expect(screen.getByText(/loading data/i)).toBeInTheDocument()
+    expect(screen.getByText('Loading Loading Card...')).toBeInTheDocument()
     expect(container.querySelector('svg.animate-spin')).toBeInTheDocument()
     expect(await axe(container)).toHaveNoViolations()
 
@@ -931,10 +1053,11 @@ describe('extractApiError & openapi-fetch error paths', () => {
 })
 
 const rejected: Record<string, string> = {
-  METADATA_DSN: 'postgresql://example.invalid/operator', DUCKLAKE_CATALOG: 'postgres:example.invalid/operator',
-  DUCKLAKE_DATA_PATH: 's3://operator-placeholder/', CELERY_BROKER_URL: 'redis://example.invalid/0',
+  METADATA_DSN: 'postgresql://example.invalid/operator',
+  CELERY_BROKER_URL: 'redis://example.invalid/0',
+  VALKEY_URL: 'redis://example.invalid/0',
   CELERY_RESULT_BACKEND: 'redis://example.invalid/1', CLICKHOUSE_PASSWORD: 'operator-placeholder',
-  HOT_S3_SECRET: 'operator-placeholder', FASTLY_API_KEY: 'operator-placeholder',
+  FASTLY_API_KEY: 'operator-placeholder',
   AWS_SECRET_ACCESS_KEY: 'operator-placeholder', REMOTE_SHARE_DB_DIR: '/operator-placeholder',
   OAUTH_PROVIDERS_CONFIG_PATH: '/operator-placeholder/oauth.json', OAUTH_FLOW_STATE_SECRET: 'operator-placeholder',
   OAUTH_GOOGLE_CLIENT_SECRET: 'operator-placeholder', UV_ENV_FILE: '/operator-placeholder/.env',
@@ -953,7 +1076,6 @@ describe('backend harness child isolation', () => {
     vi.clearAllMocks()
     for (const [key, value] of Object.entries(rejected)) vi.stubEnv(key, value)
     for (const key of ['FLA_DEV_NO_CRONS', 'FASTLY_MOCK_MODE']) vi.stubEnv(key, '0')
-    vi.stubEnv('DEPLOYMENT_MODE', 'high_scale')
     vi.stubEnv('SSE_BACKPLANE', 'valkey')
     vi.stubEnv('OTEL_EXPORTER', 'otlp')
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true }))
@@ -993,7 +1115,7 @@ describe('backend harness child isolation', () => {
       for (const [key, value] of Object.entries(rejected)) expect(env[key], key).not.toBe(value)
       expect(env).toMatchObject({
         PATH: process.env.PATH, DEBUG_RESPONSES: 'true', FASTLY_MOCK_MODE: '1', FLA_DEV_NO_CRONS: '1',
-        DEPLOYMENT_MODE: 'standard', SSE_BACKPLANE: 'local', OTEL_EXPORTER: 'none',
+        SSE_BACKPLANE: 'local', OTEL_EXPORTER: 'none',
         UV_NO_ENV_FILE: '1', UV_NO_CONFIG: '1', PYTHON_DOTENV_DISABLED: '1',
       })
       expect(env.CONTRACT_CONFIGS_DIR).toBe(join(env.CONTRACT_DATA_DIR!, '..', 'configs'))
@@ -1020,13 +1142,8 @@ describe('backend harness child isolation', () => {
     expect(() => contract.backendTestEnvironment('/tmp/data')).toThrow(/isolated test database/i)
 
     vi.stubEnv('FLA_CONTRACT_TEST_METADATA_POSTGRES_DSN', 'postgresql://fla:pw@localhost:5432/test_fla_contract')
-    vi.stubEnv('FLA_CONTRACT_TEST_CATALOG_POSTGRES_DSN', 'postgresql://fla:pw@localhost:5432/ducklake_live')
-    expect(() => contract.backendTestEnvironment('/tmp/data')).toThrow(/isolated test database/i)
-
-    vi.stubEnv('FLA_CONTRACT_TEST_CATALOG_POSTGRES_DSN', 'postgresql://fla:pw@localhost:5432/ducklake_contract_test')
     const validEnv = contract.backendTestEnvironment('/tmp/data')
     expect(validEnv.METADATA_DSN).toBe('postgresql://fla:pw@localhost:5432/test_fla_contract')
-    expect(validEnv.DUCKLAKE_CATALOG).toBe('postgresql://fla:pw@localhost:5432/ducklake_contract_test')
   })
 })
 
@@ -1167,6 +1284,34 @@ describe('Performance, Fastly-Value & Origin smoke tests', () => {
       }
       for (const txt of ['png', 'webp', '3.2x']) expect(screen.getByText(txt)).toBeTruthy()
     })
+
+    it('suppresses the not-enabled banner when ioFieldsEnabled is true even with zero IO transforms', () => {
+      render(<IOValueTab data={baseIOData} ioFieldsEnabled={true} />)
+      expect(screen.queryByText(/Image Optimizer is not enabled on this service/i)).toBeNull()
+      expect(screen.getByText(/Image Optimizer fields are enabled/i)).toBeTruthy()
+    })
+
+    it('renders Avg Image Size fallback when estimated_savings_bytes is null and updates subtitle from contentTypeLogged', () => {
+      const upsellData = {
+        ...baseIOData,
+        image_request_count: 4,
+        image_bandwidth_bytes: 4096,
+        estimated_savings_bytes: null,
+      } as unknown as IOData
+      const { rerender } = render(<IOValueTab data={upsellData} ioFieldsEnabled={false} contentTypeLogged={false} />)
+      expect(screen.getByText('Avg Image Size')).toBeInTheDocument()
+      expect(screen.queryByText('Potential Savings')).toBeNull()
+      expect(screen.getByText('1 KB')).toBeInTheDocument()
+      expect(screen.getByText('mean unoptimized payload')).toBeInTheDocument()
+      expect(screen.getByText('detected via URL pattern')).toBeInTheDocument()
+
+      rerender(<IOValueTab data={upsellData} ioFieldsEnabled={false} contentTypeLogged={true} />)
+      expect(screen.getByText('detected via Content-Type or URL pattern')).toBeInTheDocument()
+
+      rerender(<IOValueTab data={{ ...upsellData, estimated_savings_bytes: 2048 } as unknown as IOData} ioFieldsEnabled={false} />)
+      expect(screen.getByText('Potential Savings')).toBeInTheDocument()
+      expect(screen.queryByText('Avg Image Size')).toBeNull()
+    })
   })
 
   const MOCK_ORIGIN_DATA = {
@@ -1192,12 +1337,22 @@ describe('Performance, Fastly-Value & Origin smoke tests', () => {
       'Origin TTFB (P95)', 'Origin Error Rate', 'Fetch Volume', 'Origin Latency', 'Status Code Distribution',
       'Slowest URLs at Origin', 'Origin Performance by POP', 'Origin IP Health', 'Origin Payload Size',
     ]) {
-      expect(screen.getByText(title)).toBeInTheDocument()
+      expect(await screen.findByText(title)).toBeInTheDocument()
     }
+    for (const title of ['Slowest URLs at Origin', 'Origin Performance by POP', 'Origin IP Health']) {
+      const card = screen.getByText(title).closest('.min-h-\\[480px\\]')
+      expect(card).not.toBeNull()
+      expect(card?.className).not.toContain('[content-visibility:auto]')
+      expect(card?.className).not.toContain('[contain-intrinsic-size:480px]')
+    }
+    const payloadCard = screen.getByText('Origin Payload Size').closest('.min-h-\\[220px\\]')
+    expect(payloadCard).not.toBeNull()
+    expect(payloadCard?.className).not.toContain('[content-visibility:auto]')
+    expect(payloadCard?.className).not.toContain('[contain-intrinsic-size:220px]')
     expect(errorSpy).not.toHaveBeenCalled()
   })
 
-  test('origin page displays contextual loading messages while query is pending', () => {
+  test('origin page displays contextual loading messages while query is pending', async () => {
     mockPost.mockReturnValue(new Promise(() => {}))
     renderWithQuery(<OriginClient />, { queryClient })
     for (const msg of [
@@ -1206,7 +1361,7 @@ describe('Performance, Fastly-Value & Origin smoke tests', () => {
       'Loading slowest URLs at origin...', 'Loading origin performance by POP...', 'Loading origin IP health...',
       'Loading origin payload size...',
     ]) {
-      expect(screen.getByText(msg)).toBeInTheDocument()
+      expect(await screen.findByText(msg)).toBeInTheDocument()
     }
   })
 

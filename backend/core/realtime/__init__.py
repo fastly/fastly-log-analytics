@@ -51,7 +51,6 @@ def transform_rt_response(rt_json: dict) -> dict:
     total_synth = 0
     total_bandwidth = 0
     total_shield = 0
-    total_shield_resp_bytes = 0
     total_waf_blocked = 0
     total_waf_logged = 0
     total_waf_passed = 0
@@ -159,9 +158,6 @@ def transform_rt_response(rt_json: dict) -> dict:
         total_synth += int(agg.get("synth", 0))
         total_bandwidth += int(agg.get("resp_body_bytes", 0)) + int(agg.get("resp_header_bytes", 0))
         total_shield += int(agg.get("shield", 0))
-        total_shield_resp_bytes += int(agg.get("shield_resp_body_bytes", 0)) + int(
-            agg.get("shield_resp_header_bytes", 0)
-        )
         total_waf_blocked += int(agg.get("waf_blocked", 0))
         total_waf_logged += int(agg.get("waf_logged", 0))
         total_waf_passed += int(agg.get("waf_passed", 0))
@@ -434,10 +430,8 @@ def error_tick_payload(last_good: dict | None = None) -> dict:
 # Realtime metrics polling coordinator (folded from backend.core.realtime.poller)
 # ---------------------------------------------------------------------------
 
-import types
-
-from backend.celery_app import _InProcessPublisher
 from backend.config import SSE_BACKPLANE
+from backend.ingest_status import _InProcessPublisher
 
 BUFFER_SIZE = 120
 
@@ -467,16 +461,6 @@ else:
     publisher = RealtimeMetricsPublisher()
 
 
-class _PublisherShimModule(types.ModuleType):
-    def __getattr__(self, name: str):
-        if name == "publisher":
-            override = publisher.__dict__.get("publisher")
-            return override if override is not None else publisher
-        return getattr(sys.modules[__name__], name)
-
-
-sys.modules[f"{__name__}.publisher"] = _PublisherShimModule(f"{__name__}.publisher")
-
 RT_BASE = "https://rt.fastly.com"
 POLL_INTERVAL = 1
 
@@ -505,7 +489,6 @@ class _ServiceState:
     thread: threading.Thread | None = None
     last_error: str | None = None
     last_good: dict[str, Any] | None = None
-    last_good_at: datetime | None = None
     stop_event: threading.Event = field(default_factory=threading.Event)
 
 
@@ -543,12 +526,13 @@ class RealtimePoller:
         from backend.config import SSE_BACKPLANE
 
         if SSE_BACKPLANE == "valkey":
-            import os
             import uuid
 
             from redis import Redis
 
-            broker_url = os.environ.get("CELERY_BROKER_URL", "redis://localhost:6379/0")
+            from backend.config import valkey_url
+
+            broker_url = valkey_url("redis://localhost:6379/0")
             redis_client = Redis.from_url(broker_url, decode_responses=True)
             pod_id = str(uuid.uuid4())
 
@@ -595,11 +579,9 @@ class RealtimePoller:
                                     tick = transform_single_second(point, ts)
                                     publisher.publish(service_id, tick)
                                 state.last_good = tick
-                                state.last_good_at = datetime.now(UTC)
                             else:
                                 tick = transform_rt_response(rt_json)
                                 state.last_good = tick
-                                state.last_good_at = datetime.now(UTC)
                                 if not is_backfill:
                                     publisher.publish(service_id, tick)
                             state.last_error = None
@@ -678,4 +660,3 @@ poller = RealtimePoller()
 poller.__dict__.update({k: v for k, v in sys.modules[__name__].__dict__.items() if not k.startswith("__")})
 poller.__dict__["poller"] = poller
 poller.__dict__["RealtimePoller"] = RealtimePoller
-setattr(sys.modules[__name__], "manager", sys.modules[__name__])

@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
+
+_HOUR_KEY_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9]{2}\Z")
+_DAY_KEY_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}\Z")
 
 
 def parse_iso_utc(s: str | None) -> datetime | None:
@@ -31,6 +35,8 @@ def parse_window(start: str | None, end: str | None) -> tuple[datetime, datetime
 
 def parse_hour_key_strict(s: str) -> datetime:
     """Parse a ``YYYY-MM-DD-HH`` hour partition key into a UTC datetime or raise ``ValueError``."""
+    if _HOUR_KEY_RE.fullmatch(s) is None:
+        raise ValueError(f"Invalid hour key: {s!r}")
     return datetime.strptime(s, "%Y-%m-%d-%H").replace(tzinfo=UTC)
 
 
@@ -44,12 +50,30 @@ def parse_hour_key(s: str) -> datetime | None:
 
 def parse_day_key_strict(s: str) -> datetime:
     """Parse a ``YYYY-MM-DD`` day partition key into a UTC datetime or raise ``ValueError``."""
+    if _DAY_KEY_RE.fullmatch(s) is None:
+        raise ValueError(f"Invalid day key: {s!r}")
     return datetime.strptime(s, "%Y-%m-%d").replace(tzinfo=UTC)
 
 
 def ensure_utc(dt: datetime) -> datetime:
     """Return ``dt`` as a timezone-aware UTC datetime."""
     return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+
+
+def to_utc_epoch_s(dt: datetime) -> int:
+    """Return integer UTC epoch seconds for ``dt``."""
+    return int(ensure_utc(dt).timestamp())
+
+
+def floor_utc_hour(dt: datetime) -> datetime:
+    """Truncate ``dt`` down to the start of its UTC hour."""
+    return ensure_utc(dt).replace(minute=0, second=0, microsecond=0)
+
+
+def ceil_utc_hour(dt: datetime) -> datetime:
+    """Round ``dt`` up to the next whole UTC hour if not already on an hour boundary."""
+    floored = floor_utc_hour(dt)
+    return floored if floored == ensure_utc(dt) else floored + timedelta(hours=1)
 
 
 def iso_z(dt: datetime) -> str:
@@ -137,7 +161,9 @@ def parse_relative_time_window(since: str, max_lookback_days: int = 30) -> datet
 
 __all__ = [
     "_parse_dt",
+    "ceil_utc_hour",
     "ensure_utc",
+    "floor_utc_hour",
     "iso_z",
     "iso_z_now",
     "parse_date_window",
@@ -149,5 +175,6 @@ __all__ = [
     "parse_window",
     "parse_window_str_to_dt",
     "safe_iso",
+    "to_utc_epoch_s",
     "window_to_epoch",
 ]

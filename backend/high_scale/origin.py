@@ -34,10 +34,20 @@ from backend.high_scale._common import (
     RELATIVE_ERROR,
     build_clickhouse_filters,
     build_published_facts_where,
+    is_real_clickhouse_client,
 )
 from backend.high_scale._common import build_published_projection_where as _where
+from backend.high_scale._common import (
+    cache_minute_bound as _cache_minute_bound,
+)
 from backend.high_scale._common import optional_int as _integer
 from backend.high_scale._common import sketch as _sketch
+from backend.repositories.utils.response_cache import (
+    ResponseMemo,
+    client_cache_token,
+    digest_cache_key,
+    serialize_filters_for_key,
+)
 from backend.repositories.utils.response_shaping import (
     empty_origin_aggregates,
     empty_origin_summary,
@@ -54,7 +64,12 @@ from backend.repositories.utils.response_shaping import (
     shape_status_code_rows,
     us_to_ms,
 )
+from backend.utils.bounded_cache import CacheRegistry
 from backend.utils.date_utils import safe_iso
+
+_origin_memo = ResponseMemo(ttl=60.0, maxsize=256, prewarmer=False, invalidate_on_ingest=False)
+CacheRegistry.register("high_scale.origin", _origin_memo.cache)
+
 
 _EMPTY = empty_origin_aggregates(include_has_data=False)
 
@@ -67,7 +82,9 @@ _NOT_APPROX: dict[str, Any] = {"_approx": False}
 
 _BASE_COLUMNS = (
     "event_timestamp, url, "
-    "coalesce(toFloat64OrNull(custom_fields['ottfb']), toFloat64OrNull(custom_fields['ttfb']) * 1000000.0) "
+    "multiIf(toFloat64OrNull(custom_fields['ottfb']) IS NOT NULL, toFloat64OrNull(custom_fields['ottfb']), "
+    "NOT (startsWith(upper(custom_fields['cache']), 'HIT') OR startsWith(upper(custom_fields['cache']), 'SYNTH')), "
+    "toFloat64OrNull(custom_fields['ttfb']) * 1000000.0, CAST(NULL, 'Nullable(Float64)')) "
     "AS latency_us, "
     "toInt32OrNull(custom_fields['ost']) AS status, "
     "upper(custom_fields['cache']) AS cache_u, "
@@ -96,7 +113,9 @@ class FactsScope:
 def _facts_scope(
     service: HighScaleService, start_time: str | None, end_time: str | None, filters: Mapping[str, Any] | None
 ) -> FactsScope:
-    where_sql, params = build_published_facts_where(service.service_id, start_time, end_time, filters)
+    where_sql, params = build_published_facts_where(
+        service.service_id, start_time, end_time, filters, end_inclusive=False
+    )
     return FactsScope(f"(SELECT {_BASE_COLUMNS} FROM request_facts WHERE {where_sql})", params)
 
 
@@ -347,6 +366,62 @@ def _dimension_rows(
     )
 
 
+def _dimensions_batch_rows(
+    service: HighScaleService,
+    *,
+    dimensions: list[str],
+    start_time: str | None,
+    end_time: str | None,
+    min_requests: int,
+    per_dim_limit: int,
+) -> dict[str, list[dict[str, Any]]]:
+    if not dimensions:
+        return {}
+    where, params = _where(service.service_id, "origin_dimensions", start_time, end_time)
+    dim_placeholders = ", ".join(f"{{dim_{i}:String}}" for i in range(len(dimensions)))
+    for i, dim in enumerate(dimensions):
+        params[f"dim_{i}"] = dim
+    params["min_requests"] = int(min_requests)
+    limit_val = max(1, int(per_dim_limit))
+    rows = service.client.execute(
+        "/* origin:dimensions_batch */ "
+        "SELECT dimension, value, "
+        "sum(origin_minute_dimensions.requests) AS requests, "
+        "sum(origin_5xx) AS origin_5xx, "
+        f"{_sketch_select('latency', 'latency', (0.5, 0.95, 0.99))} "
+        f"FROM origin_minute_dimensions WHERE {where} AND dimension IN ({dim_placeholders}) "
+        "GROUP BY dimension, value "
+        "HAVING (dimension != 'url' OR sum(origin_minute_dimensions.requests) >= {min_requests:UInt64}) "
+        "AND (dimension != 'oip' OR sum(origin_minute_dimensions.requests) >= 10) "
+        "ORDER BY dimension ASC, "
+        "if(dimension = 'status', toFloat64(requests), toFloat64(ifNotFinite(latency_q[2], -1.0))) DESC "
+        f"LIMIT {limit_val} BY dimension",
+        params,
+    )
+    grouped: dict[str, list[dict[str, Any]]] = {dim: [] for dim in dimensions}
+    for row in rows:
+        dim = str(row.get("dimension") or "")
+        if dim in grouped:
+            grouped[dim].append(row)
+    return grouped
+
+
+def _shape_slow_urls(rows: list[dict[str, Any]], *, approx: dict[str, Any]) -> dict[str, Any]:
+    return shape_origin_slow_urls_response(
+        [
+            shape_origin_slow_url_row(
+                row["value"],
+                row["requests"],
+                _milliseconds(_quantile(row, "latency", 0)),
+                _milliseconds(_quantile(row, "latency", 1)),
+                _milliseconds(_quantile(row, "latency", 2)),
+            )
+            for row in rows
+        ],
+        **approx,
+    )
+
+
 def _slow_urls(service: HighScaleService, req: Any, start_time: str | None, end_time: str | None) -> dict[str, Any]:
     min_requests = int(getattr(req, "slow_urls_min_requests", None) or getattr(req, "min_requests", 10) or 10)
     limit = int(getattr(req, "slow_urls_limit", None) or getattr(req, "limit", 20) or 20)
@@ -365,19 +440,7 @@ def _slow_urls(service: HighScaleService, req: Any, start_time: str | None, end_
         limit=limit,
         extra_params={"min_requests": min_requests},
     )
-    return shape_origin_slow_urls_response(
-        [
-            shape_origin_slow_url_row(
-                row["value"],
-                row["requests"],
-                _milliseconds(_quantile(row, "latency", 0)),
-                _milliseconds(_quantile(row, "latency", 1)),
-                _milliseconds(_quantile(row, "latency", 2)),
-            )
-            for row in rows
-        ],
-        **_APPROX,
-    )
+    return _shape_slow_urls(rows, approx=_APPROX)
 
 
 def _status_codes(service: HighScaleService, start_time: str | None, end_time: str | None) -> dict[str, Any]:
@@ -434,129 +497,254 @@ def _float_or_none(value: object) -> float | None:
 def origin_aggregates(
     service: HighScaleService, req: Any, start_time: str | None, end_time: str | None, *, sections: set[str] | None
 ) -> dict[str, Any]:
-    filter_sql, _ = build_clickhouse_filters(req.filters)
-    facts = _facts_scope(service, start_time, end_time, req.filters) if filter_sql != "1=1" else None
-    approx = _APPROX if facts is None else _NOT_APPROX
-
-    def latency_rows(marker: str, dimension: str, limit: int | None = None, having: str | None = None):
-        if facts is not None:
-            return _facts_latency_dimension(service, facts, marker=marker, dimension=dimension, limit=limit)
-        return _latency_dimension(
-            service,
-            marker=marker,
-            dimension=dimension,
-            start_time=start_time,
-            end_time=end_time,
-            limit=limit,
-            having=having,
-        )
-
     sections = sections or set(_EMPTY)
-
-    def _build_path_breakdown() -> dict[str, Any]:
-        rows = latency_rows("path_breakdown", "edge")
-        return shape_origin_path_breakdown(
-            [
-                shape_origin_path_row(
-                    row["value"] == "true",
-                    row["requests"],
-                    _milliseconds(_quantile(row, "latency", 0)),
-                    _milliseconds(_quantile(row, "latency", 1)),
-                )
-                for row in rows
-            ],
-            shielding_detected=any(row["value"] == "false" for row in rows),
-            **approx,
-        )
-
-    def _build_pop_latency() -> dict[str, Any]:
-        pop_limit = getattr(req, "pop_latency_limit", None) or getattr(req, "limit", 30)
-        rows = latency_rows("pop_latency", "pop", limit=pop_limit)
-        shaped_inputs = [
+    is_real_ch = is_real_clickhouse_client(service.client)
+    memo_key: str | None = None
+    if is_real_ch and start_time is not None and end_time is not None:
+        memo_key = digest_cache_key(
             {
-                "pop": row["value"],
-                "requests": int(row["requests"]),
-                "p50_ms": _milliseconds(_quantile(row, "latency", 0)),
-                "p95_ms": _milliseconds(_quantile(row, "latency", 1)),
-            }
-            for row in rows
-        ]
-        return shape_pop_latency_rows(shaped_inputs, include_median_when_empty=True, **approx)
+                "ep": "hs_origin_aggregates",
+                "cid": client_cache_token(service.client),
+                "s": _cache_minute_bound(start_time),
+                "e": _cache_minute_bound(end_time),
+                "f": serialize_filters_for_key(getattr(req, "filters", None) or {}),
+                "sec": sorted(sections),
+                "bm": getattr(req, "bucket_minutes", None),
+                "tm": getattr(req, "timeseries_metric", None) or getattr(req, "metric", None),
+                "tp": getattr(req, "timeseries_percentile", None) or getattr(req, "percentile", None),
+                "sl": getattr(req, "slow_urls_limit", None) or getattr(req, "limit", None),
+                "sm": getattr(req, "slow_urls_min_requests", None) or getattr(req, "min_requests", None),
+            },
+            {"name": service.service_id, "service_id": service.service_id},
+        )
+        if (cached := _origin_memo.get_with_telemetry(memo_key)) is not None:
+            return cached
 
-    def _build_ip_health() -> dict[str, Any]:
-        ip_limit = getattr(req, "ip_health_limit", None) or getattr(req, "limit", 30)
-        rows = latency_rows("ip_health", "oip", limit=ip_limit, having="sum(origin_minute_dimensions.requests) >= 10")
-        return shape_origin_ip_health_response(
-            [
-                shape_origin_ip_health_row(
-                    row["value"],
-                    row["requests"],
-                    _milliseconds(_quantile(row, "latency", 0)),
-                    _milliseconds(_quantile(row, "latency", 1)),
-                    int(row.get("origin_5xx") or 0) * 100.0 / int(row["requests"]),
-                )
+    def _compute() -> dict[str, Any]:
+        if memo_key is not None and (cached_inner := _origin_memo.get_with_telemetry(memo_key)) is not None:
+            return cached_inner
+        filter_sql, _ = build_clickhouse_filters(req.filters)
+        facts = _facts_scope(service, start_time, end_time, req.filters) if filter_sql != "1=1" else None
+        approx = _APPROX if facts is None else _NOT_APPROX
+
+        def latency_rows(marker: str, dimension: str, limit: int | None = None, having: str | None = None):
+            if facts is not None:
+                return _facts_latency_dimension(service, facts, marker=marker, dimension=dimension, limit=limit)
+            return _latency_dimension(
+                service,
+                marker=marker,
+                dimension=dimension,
+                start_time=start_time,
+                end_time=end_time,
+                limit=limit,
+                having=having,
+            )
+
+        def _build_path_breakdown() -> dict[str, Any]:
+            rows = latency_rows("path_breakdown", "edge")
+            return shape_origin_path_breakdown(
+                [
+                    shape_origin_path_row(
+                        row["value"] == "true",
+                        row["requests"],
+                        _milliseconds(_quantile(row, "latency", 0)),
+                        _milliseconds(_quantile(row, "latency", 1)),
+                    )
+                    for row in rows
+                ],
+                shielding_detected=any(row["value"] == "false" for row in rows),
+                **approx,
+            )
+
+        def _build_pop_latency() -> dict[str, Any]:
+            pop_limit = getattr(req, "pop_latency_limit", None) or getattr(req, "limit", 30)
+            rows = latency_rows("pop_latency", "pop", limit=pop_limit)
+            shaped_inputs = [
+                {
+                    "pop": row["value"],
+                    "requests": int(row["requests"]),
+                    "p50_ms": _milliseconds(_quantile(row, "latency", 0)),
+                    "p95_ms": _milliseconds(_quantile(row, "latency", 1)),
+                }
                 for row in rows
-                if int(row["requests"]) > 0
-            ],
-            has_data=bool(rows),
-            **approx,
-        )
+            ]
+            return shape_pop_latency_rows(shaped_inputs, include_median_when_empty=True, **approx)
 
-    tasks: list[tuple[str, Any]] = []
-    if "summary" in sections:
-        tasks.append(
-            (
-                "summary",
-                lambda: (
-                    _origin_summary(service, start_time, end_time) if facts is None else _facts_summary(service, facts)
-                ),
+        def _build_ip_health() -> dict[str, Any]:
+            ip_limit = getattr(req, "ip_health_limit", None) or getattr(req, "limit", 30)
+            rows = latency_rows(
+                "ip_health", "oip", limit=ip_limit, having="sum(origin_minute_dimensions.requests) >= 10"
             )
-        )
-    if "timeseries" in sections:
-        tasks.append(
-            (
-                "timeseries",
-                lambda: (
-                    _timeseries(service, req, start_time, end_time)
-                    if facts is None
-                    else _facts_timeseries(service, facts, req)
-                ),
+            return shape_origin_ip_health_response(
+                [
+                    shape_origin_ip_health_row(
+                        row["value"],
+                        row["requests"],
+                        _milliseconds(_quantile(row, "latency", 0)),
+                        _milliseconds(_quantile(row, "latency", 1)),
+                        round(int(row.get("origin_5xx") or 0) * 100.0 / int(row["requests"]), 1),
+                    )
+                    for row in rows
+                    if int(row["requests"]) > 0
+                ],
+                has_data=bool(rows),
+                **approx,
             )
-        )
-    if "slow_urls" in sections:
-        tasks.append(
-            (
-                "slow_urls",
-                lambda: (
-                    _slow_urls(service, req, start_time, end_time)
-                    if facts is None
-                    else _facts_slow_urls(service, facts, req)
-                ),
-            )
-        )
-    if "status_codes" in sections:
-        tasks.append(
-            (
-                "status_codes",
-                lambda: (
-                    _status_codes(service, start_time, end_time)
-                    if facts is None
-                    else _facts_status_codes(service, facts)
-                ),
-            )
-        )
-    if "path_breakdown" in sections:
-        tasks.append(("path_breakdown", _build_path_breakdown))
-    if "pop_latency" in sections:
-        tasks.append(("pop_latency", _build_pop_latency))
-    if "ip_health" in sections:
-        tasks.append(("ip_health", _build_ip_health))
 
-    trace = HighScaleSections(service.service_id, "origin")
-    result = trace.run_parallel(tasks, source="projection" if facts is None else "fact")
+        tasks: list[tuple[str, Any]] = []
+        if "summary" in sections:
+            tasks.append(
+                (
+                    "summary",
+                    lambda: (
+                        _origin_summary(service, start_time, end_time)
+                        if facts is None
+                        else _facts_summary(service, facts)
+                    ),
+                )
+            )
+        if "timeseries" in sections:
+            tasks.append(
+                (
+                    "timeseries",
+                    lambda: (
+                        _timeseries(service, req, start_time, end_time)
+                        if facts is None
+                        else _facts_timeseries(service, facts, req)
+                    ),
+                )
+            )
+        _DIM_SECTION_MAP = (
+            ("slow_urls", "url"),
+            ("status_codes", "status"),
+            ("path_breakdown", "edge"),
+            ("pop_latency", "pop"),
+            ("ip_health", "oip"),
+        )
+        batched_dims = (
+            [dim for sec, dim in _DIM_SECTION_MAP if sec in sections] if (is_real_ch and facts is None) else []
+        )
+        use_dim_batch = len(batched_dims) >= 2
 
-    summary = result.get("summary", _EMPTY["summary"])
-    return {"has_data": bool(summary.get("has_data")), **result, "section_timings": trace.timings()}
+        if use_dim_batch:
+            min_requests = int(getattr(req, "slow_urls_min_requests", None) or getattr(req, "min_requests", 10) or 10)
+            slow_limit = int(getattr(req, "slow_urls_limit", None) or getattr(req, "limit", 20) or 20)
+            pop_limit = int(getattr(req, "pop_latency_limit", None) or getattr(req, "limit", 30) or 30)
+            ip_limit = int(getattr(req, "ip_health_limit", None) or getattr(req, "limit", 30) or 30)
+            per_dim_limit = max(slow_limit, pop_limit, ip_limit, 100)
+            tasks.append(
+                (
+                    "dimensions_batch",
+                    lambda: _dimensions_batch_rows(
+                        service,
+                        dimensions=batched_dims,
+                        start_time=start_time,
+                        end_time=end_time,
+                        min_requests=min_requests,
+                        per_dim_limit=per_dim_limit,
+                    ),
+                )
+            )
+        else:
+            if "slow_urls" in sections:
+                tasks.append(
+                    (
+                        "slow_urls",
+                        lambda: (
+                            _slow_urls(service, req, start_time, end_time)
+                            if facts is None
+                            else _facts_slow_urls(service, facts, req)
+                        ),
+                    )
+                )
+            if "status_codes" in sections:
+                tasks.append(
+                    (
+                        "status_codes",
+                        lambda: (
+                            _status_codes(service, start_time, end_time)
+                            if facts is None
+                            else _facts_status_codes(service, facts)
+                        ),
+                    )
+                )
+            if "path_breakdown" in sections:
+                tasks.append(("path_breakdown", _build_path_breakdown))
+            if "pop_latency" in sections:
+                tasks.append(("pop_latency", _build_pop_latency))
+            if "ip_health" in sections:
+                tasks.append(("ip_health", _build_ip_health))
+
+        trace = HighScaleSections(service.service_id, "origin")
+        result = trace.run_parallel(tasks, source="projection" if facts is None else "fact")
+
+        if use_dim_batch:
+            grouped = result.pop("dimensions_batch", {})
+            if "slow_urls" in sections:
+                result["slow_urls"] = _shape_slow_urls(grouped.get("url", [])[:slow_limit], approx=approx)
+            if "status_codes" in sections:
+                st_rows = grouped.get("status", [])
+                st_total = sum(int(r["requests"]) for r in st_rows)
+                result["status_codes"] = shape_status_code_rows(
+                    [{**r, "total_requests": st_total} for r in st_rows], round_pct=False
+                )
+            if "path_breakdown" in sections:
+                edge_rows = grouped.get("edge", [])
+                result["path_breakdown"] = shape_origin_path_breakdown(
+                    [
+                        shape_origin_path_row(
+                            row["value"] == "true",
+                            row["requests"],
+                            _milliseconds(_quantile(row, "latency", 0)),
+                            _milliseconds(_quantile(row, "latency", 1)),
+                        )
+                        for row in edge_rows
+                    ],
+                    shielding_detected=any(row["value"] == "false" for row in edge_rows),
+                    **approx,
+                )
+            if "pop_latency" in sections:
+                pop_rows = grouped.get("pop", [])[:pop_limit]
+                result["pop_latency"] = shape_pop_latency_rows(
+                    [
+                        {
+                            "pop": row["value"],
+                            "requests": int(row["requests"]),
+                            "p50_ms": _milliseconds(_quantile(row, "latency", 0)),
+                            "p95_ms": _milliseconds(_quantile(row, "latency", 1)),
+                        }
+                        for row in pop_rows
+                    ],
+                    include_median_when_empty=True,
+                    **approx,
+                )
+            if "ip_health" in sections:
+                ip_rows = grouped.get("oip", [])[:ip_limit]
+                result["ip_health"] = shape_origin_ip_health_response(
+                    [
+                        shape_origin_ip_health_row(
+                            row["value"],
+                            row["requests"],
+                            _milliseconds(_quantile(row, "latency", 0)),
+                            _milliseconds(_quantile(row, "latency", 1)),
+                            round(int(row.get("origin_5xx") or 0) * 100.0 / int(row["requests"]), 1),
+                        )
+                        for row in ip_rows
+                        if int(row["requests"]) > 0
+                    ],
+                    has_data=bool(ip_rows),
+                    **approx,
+                )
+
+        summary = result.get("summary", _EMPTY["summary"])
+        out = {"has_data": bool(summary.get("has_data")), **result, "section_timings": trace.timings()}
+        if memo_key is not None:
+            _origin_memo.put(memo_key, dict(out))
+        return out
+
+    if memo_key is not None:
+        return _origin_memo.coalesce(f"hs_origin_agg:{memo_key}", _compute)
+    return _compute()
 
 
 def origin_section(
@@ -564,7 +752,12 @@ def origin_section(
 ) -> dict[str, Any]:
     agg = origin_aggregates(service, req, start_time, end_time, sections={section})
     sec = {k: v for k, v in agg[section].items() if k not in ("_approx", "_approx_note")}
-    return {**sec, "section_timings": agg.get("section_timings", [])}
+    out: dict[str, Any] = {**sec, "section_timings": agg.get("section_timings", [])}
+    if "_is_cached" in agg:
+        out["_is_cached"] = agg["_is_cached"]
+    if "_response_cache" in agg:
+        out["_response_cache"] = agg["_response_cache"]
+    return out
 
 
 def _is_elevated(value_us: object, median_p95_ms: float) -> bool:
@@ -743,6 +936,9 @@ def _origin_latency_us(row: Mapping[str, Any]) -> float | None:
     ottfb = _finite_float(row.get("ottfb"))
     if ottfb is not None:
         return ottfb
+    cache_u = str(row.get("cache") or "").strip().upper()
+    if cache_u.startswith(("HIT", "SYNTH")):
+        return None
     ttfb = _finite_float(row.get("ttfb"))
     return ttfb * 1_000_000.0 if ttfb is not None else None
 
@@ -752,7 +948,4 @@ def _non_negative_integer(value: object) -> int | None:
     return parsed if parsed is not None and parsed >= 0 else None
 
 
-from backend.high_scale.network import origin_shielding_analysis  # noqa: E402
-
 aggregates = origin_aggregates
-shielding_analysis = origin_shielding_analysis

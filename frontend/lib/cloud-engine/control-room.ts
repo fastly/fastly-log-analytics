@@ -1,0 +1,428 @@
+import { getRealtimeCursor, resetRealtimeCursors, setRealtimeCursor } from "./control-room-cursors";
+import { fetchCloudMetadata } from "./metadata-cache";
+import { maskIp } from "./pii-mask";
+import { scrubIpText } from "./query";
+import { CloudBudgetError, ensureCloudRange } from "./range-loader";
+
+export const CONTROL_ROOM_SCAN_BYTES = 16 * 1024 * 1024;
+export const CONTROL_ROOM_SCAN_FILES = 64;
+const DEFAULT_RECENT_ERROR_WINDOW_SECONDS = 3600;
+const WIDENED_RECENT_ERROR_WINDOW_SECONDS = 86_400;
+const RECENT_ERROR_LIMIT = 20;
+
+const CORRELATE_COLUMN_MAP: Record<string, string> = {
+  waf_sig: "waf_sig",
+  waf_sig_ind: "waf_sig",
+  ngwaf_signals: "ngwaf_signals",
+  path: "url",
+  url: "url",
+  ja4: "ja4",
+  asn: "asn",
+  country: "country_code",
+  country_code: "country_code",
+  user_agent: "ua",
+  ua: "ua",
+  client_ip: "ip",
+  ip: "ip",
+  pop: "pop",
+  status: "status",
+};
+
+const WAF_MULTI_VALUE_COLS = new Set(["waf_sig", "ngwaf_signals"]);
+const IP_DIMENSIONS = new Set(["client_ip", "ip"]);
+
+export { getRealtimeCursor, resetRealtimeCursors, setRealtimeCursor };
+
+export interface ControlRoomPrivacyOptions {
+  maskIps: boolean;
+  isNoPiiRole: boolean;
+}
+
+function isForbiddenError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const status = (error as { status?: unknown }).status;
+  if (status === 403) return true;
+  const message = error instanceof Error ? error.message : String(error);
+  return /\b403\b|forbidden/i.test(message);
+}
+
+function computeLagSeconds(latestLogAt: string): number {
+  const parsed = Date.parse(latestLogAt);
+  if (!Number.isFinite(parsed)) return 0;
+  return Math.max(0, Math.floor((Date.now() - parsed) / 1000));
+}
+
+function rowTimestampIso(value: unknown, fallbackIso: string): string {
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return new Date(value).toISOString();
+  }
+  if (typeof value === "string" && value.length > 0) {
+    const ms = Date.parse(value);
+    if (Number.isFinite(ms)) return new Date(ms).toISOString();
+  }
+  return fallbackIso;
+}
+
+async function readLatestLogAt(signal: AbortSignal): Promise<{ latestLogAt: string | null; response?: Response }> {
+  const res = await fetchCloudMetadata("/api/log-extents", signal);
+  if (!res.ok) return { latestLogAt: null, response: res };
+  const payload = (await res.json().catch(() => null)) as { latest_log_at?: string | null } | null;
+  const raw = payload?.latest_log_at;
+  if (typeof raw !== "string" || !raw || !Number.isFinite(Date.parse(raw))) {
+    return { latestLogAt: null };
+  }
+  return { latestLogAt: raw };
+}
+
+export async function cloudRealtimeSeed(request: Request, serviceId: string): Promise<Response> {
+  const upstream = await fetch(`/api/realtime/seed?service_id=${encodeURIComponent(serviceId)}`, {
+    method: "GET",
+    credentials: "include",
+    cache: "no-store",
+    signal: request.signal,
+  });
+  if (!upstream.ok) return upstream;
+  const body = (await upstream.json().catch(() => null)) as {
+    ticks?: unknown[];
+    cursor?: unknown;
+  } | null;
+  const cursor = typeof body?.cursor === "number" ? body.cursor : Number(body?.cursor ?? 0);
+  if (Number.isFinite(cursor) && cursor > getRealtimeCursor(serviceId)) {
+    setRealtimeCursor(serviceId, cursor);
+  }
+  const ticks = Array.isArray(body?.ticks) ? body.ticks : [];
+  return Response.json({ ticks });
+}
+
+export async function cloudControlRoomRecentErrors(
+  request: Request,
+  serviceId: string,
+  opts: ControlRoomPrivacyOptions,
+): Promise<Response> {
+  if (opts.isNoPiiRole) {
+    return Response.json({
+      errors: [],
+      window_seconds: 0,
+      latest_log_at: null,
+      lag_seconds: null,
+      pii_restricted: true,
+    });
+  }
+
+  const { latestLogAt, response } = await readLatestLogAt(request.signal);
+  if (response) return response;
+  if (!latestLogAt) {
+    return Response.json({
+      errors: [],
+      window_seconds: 0,
+      latest_log_at: null,
+      lag_seconds: null,
+    });
+  }
+
+  const latestMs = Date.parse(latestLogAt);
+  const lagSeconds = computeLagSeconds(latestLogAt);
+  const toIso = new Date(latestMs + 1000).toISOString();
+
+  const runWindow = async (windowSeconds: number) => {
+    const fromIso = new Date(latestMs - windowSeconds * 1000).toISOString();
+    const read = await ensureCloudRange(fromIso, toIso, request.signal, ["request"], {
+      serviceId,
+      projection: {
+        columns: ["timestamp", "status", "url", "pop", "ip"],
+        maxBytes: CONTROL_ROOM_SCAN_BYTES,
+        maxFiles: CONTROL_ROOM_SCAN_FILES,
+      },
+    });
+    try {
+      const present = await read.getPresentColumns(["timestamp", "status", "url", "pop", "ip"]);
+      if (!present.has("timestamp") || !present.has("status")) {
+        return [] as Array<{
+          event_id: string;
+          timestamp: string;
+          status: number;
+          url: string;
+          pop: string;
+          client_ip: string;
+        }>;
+      }
+      const urlExpr = present.has("url") ? 'COALESCE(CAST("url" AS VARCHAR), \'\')' : "''";
+      const popExpr = present.has("pop") ? 'COALESCE(CAST("pop" AS VARCHAR), \'\')' : "''";
+      const ipExpr = present.has("ip") ? 'COALESCE(CAST("ip" AS VARCHAR), \'\')' : "''";
+      const fromMs = Date.parse(fromIso);
+      const toMs = Date.parse(toIso);
+      const sql = `
+        SELECT
+          epoch_ms("timestamp")::DOUBLE AS ts_ms,
+          CAST("status" AS INTEGER) AS status,
+          ${urlExpr} AS url,
+          ${popExpr} AS pop,
+          ${ipExpr} AS client_ip
+        FROM logs
+        WHERE epoch_ms("timestamp") >= ${fromMs}
+          AND epoch_ms("timestamp") < ${toMs}
+          AND status BETWEEN 400 AND 599
+        ORDER BY timestamp DESC
+        LIMIT ${RECENT_ERROR_LIMIT}
+      `;
+      const rows = await read.executeSql<Record<string, unknown>>(sql, [], request.signal);
+      return rows.map((row, idx) => {
+        const ts = rowTimestampIso(row.ts_ms ?? row.timestamp, latestLogAt);
+        const rawIp = String(row.client_ip ?? "");
+        const rawUrl = String(row.url ?? "");
+        return {
+          event_id: `${ts}-${idx}-${String(row.status ?? "")}`,
+          timestamp: ts,
+          status: Number(row.status ?? 0),
+          url: opts.maskIps && rawUrl ? scrubIpText(rawUrl) : rawUrl,
+          pop: String(row.pop ?? ""),
+          client_ip: opts.maskIps && rawIp ? maskIp(rawIp) : rawIp,
+        };
+      });
+    } finally {
+      read.release?.();
+    }
+  };
+
+  try {
+    let windowSeconds = DEFAULT_RECENT_ERROR_WINDOW_SECONDS;
+    let errors = await runWindow(windowSeconds);
+    if (errors.length === 0) {
+      try {
+        const widened = await runWindow(WIDENED_RECENT_ERROR_WINDOW_SECONDS);
+        windowSeconds = WIDENED_RECENT_ERROR_WINDOW_SECONDS;
+        errors = widened;
+      } catch (widenErr) {
+        if (isForbiddenError(widenErr)) {
+          return Response.json({
+            errors: [],
+            window_seconds: 0,
+            latest_log_at: latestLogAt,
+            lag_seconds: lagSeconds,
+            pii_restricted: true,
+          });
+        }
+        if (!(widenErr instanceof CloudBudgetError)) throw widenErr;
+      }
+    }
+    return Response.json({
+      errors,
+      window_seconds: windowSeconds,
+      latest_log_at: latestLogAt,
+      lag_seconds: lagSeconds,
+    });
+  } catch (error) {
+    if (isForbiddenError(error)) {
+      return Response.json({
+        errors: [],
+        window_seconds: 0,
+        latest_log_at: latestLogAt,
+        lag_seconds: lagSeconds,
+        pii_restricted: true,
+      });
+    }
+    if (error instanceof CloudBudgetError) {
+      return Response.json({
+        errors: [],
+        window_seconds: 0,
+        latest_log_at: latestLogAt,
+        lag_seconds: lagSeconds,
+        budget_exceeded: true,
+      });
+    }
+    throw error;
+  }
+}
+
+export async function cloudControlRoomCorrelate(
+  request: Request,
+  serviceId: string,
+  opts: ControlRoomPrivacyOptions,
+): Promise<Response> {
+  let body: {
+    dimension?: unknown;
+    window_minutes?: unknown;
+    window_seconds?: unknown;
+    limit?: unknown;
+  };
+  try {
+    body = (await request.clone().json()) as typeof body;
+  } catch {
+    return Response.json(
+      { detail: { error: "invalid_json", message: "Invalid JSON request body." } },
+      { status: 400 },
+    );
+  }
+
+  const rawDimension = typeof body?.dimension === "string" ? body.dimension.trim() : "";
+  const dimKey = rawDimension.toLowerCase();
+  const targetCol = CORRELATE_COLUMN_MAP[dimKey];
+  if (!targetCol) {
+    return Response.json(
+      { detail: { error: "unknown_dimension", dimension: rawDimension } },
+      { status: 400 },
+    );
+  }
+
+  const rawWindowSeconds =
+    body?.window_seconds !== undefined
+      ? Number(body.window_seconds)
+      : Number(body?.window_minutes ?? 5) * 60;
+  if (!Number.isFinite(rawWindowSeconds) || rawWindowSeconds < 60 || rawWindowSeconds > 86_400) {
+    return Response.json(
+      {
+        detail: {
+          error: "invalid_window",
+          message: "Correlation window must be between 60 and 86400 seconds.",
+        },
+      },
+      { status: 400 },
+    );
+  }
+  const windowSeconds = Math.trunc(rawWindowSeconds);
+
+  const rawLimit = body?.limit === undefined ? 10 : Number(body.limit);
+  const limit = Number.isFinite(rawLimit) ? Math.min(50, Math.max(1, Math.trunc(rawLimit))) : 10;
+
+  if (IP_DIMENSIONS.has(dimKey) && (opts.maskIps || opts.isNoPiiRole)) {
+    return Response.json(
+      {
+        detail: {
+          error: "pii_policy_violation",
+          message: `Correlating by '${rawDimension}' is disabled when IP masking is active.`,
+        },
+      },
+      { status: 403 },
+    );
+  }
+
+  if (opts.isNoPiiRole) {
+    return Response.json({
+      dimension: rawDimension,
+      top: [],
+      freshness: { latest_log_at: null, lag_seconds: 0 },
+      pii_restricted: true,
+    });
+  }
+
+  const { latestLogAt, response } = await readLatestLogAt(request.signal);
+  if (response) return response;
+  if (!latestLogAt) {
+    return Response.json({
+      dimension: rawDimension,
+      top: [],
+      freshness: { latest_log_at: null, lag_seconds: 0 },
+    });
+  }
+
+  const latestMs = Date.parse(latestLogAt);
+  const lagSeconds = computeLagSeconds(latestLogAt);
+  const freshness = { latest_log_at: latestLogAt, lag_seconds: lagSeconds };
+  const fromIso = new Date(latestMs - windowSeconds * 1000).toISOString();
+  const toIso = new Date(latestMs + 1000).toISOString();
+  const candidateCols =
+    targetCol === "waf_sig" ? ["timestamp", "status", "waf_sig", "ngwaf_signals"] : ["timestamp", "status", targetCol];
+
+  try {
+    const read = await ensureCloudRange(fromIso, toIso, request.signal, ["request"], {
+      serviceId,
+      projection: {
+        columns: candidateCols,
+        maxBytes: CONTROL_ROOM_SCAN_BYTES,
+        maxFiles: CONTROL_ROOM_SCAN_FILES,
+      },
+    });
+    try {
+      const present = await read.getPresentColumns(candidateCols);
+      const actualCol =
+        targetCol === "waf_sig"
+          ? present.has("waf_sig")
+            ? "waf_sig"
+            : present.has("ngwaf_signals")
+              ? "ngwaf_signals"
+              : null
+          : present.has(targetCol)
+            ? targetCol
+            : null;
+      if (!actualCol || !present.has("status")) {
+        return Response.json({ dimension: rawDimension, top: [], freshness });
+      }
+
+      const sqlLimit = WAF_MULTI_VALUE_COLS.has(actualCol) ? Math.max(limit * 4, 40) : limit;
+      const sql = `
+        SELECT
+          CAST("${actualCol}" AS VARCHAR) AS value,
+          COUNT(*)::DOUBLE AS count
+        FROM logs
+        WHERE status BETWEEN 400 AND 599
+          AND "${actualCol}" IS NOT NULL
+          AND TRIM(CAST("${actualCol}" AS VARCHAR)) <> ''
+        GROUP BY 1
+        ORDER BY count DESC, value ASC
+        LIMIT ${sqlLimit}
+      `;
+      const rows = await read.executeSql<Record<string, unknown>>(sql, [], request.signal);
+      let top: Array<{ value: string; count: number }>;
+      if (WAF_MULTI_VALUE_COLS.has(actualCol)) {
+        const counts = new Map<string, number>();
+        for (const row of rows) {
+          const rawVal = String(row.value ?? "");
+          const count = Math.max(0, Math.trunc(Number(row.count ?? 0)));
+          if (count <= 0) continue;
+          for (const part of rawVal.split(",")) {
+            const token = part.trim();
+            if (!token) continue;
+            counts.set(token, (counts.get(token) ?? 0) + count);
+          }
+        }
+        top = [...counts.entries()]
+          .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+          .slice(0, limit)
+          .map(([value, count]) => ({ value, count }));
+      } else if (opts.maskIps) {
+        const counts = new Map<string, number>();
+        for (const row of rows) {
+          const rawVal = String(row.value ?? "").trim();
+          const count = Math.max(0, Math.trunc(Number(row.count ?? 0)));
+          if (!rawVal || count <= 0) continue;
+          const scrubbed = scrubIpText(rawVal);
+          counts.set(scrubbed, (counts.get(scrubbed) ?? 0) + count);
+        }
+        top = [...counts.entries()]
+          .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+          .slice(0, limit)
+          .map(([value, count]) => ({ value, count }));
+      } else {
+        top = rows
+          .map((row) => ({
+            value: String(row.value ?? "").trim(),
+            count: Math.max(0, Math.trunc(Number(row.count ?? 0))),
+          }))
+          .filter((row) => row.value.length > 0 && row.count > 0)
+          .slice(0, limit);
+      }
+
+      return Response.json({ dimension: rawDimension, top, freshness });
+    } finally {
+      read.release?.();
+    }
+  } catch (error) {
+    if (isForbiddenError(error)) {
+      return Response.json({
+        dimension: rawDimension,
+        top: [],
+        freshness,
+        pii_restricted: true,
+      });
+    }
+    if (error instanceof CloudBudgetError) {
+      return Response.json({
+        dimension: rawDimension,
+        top: [],
+        freshness,
+        budget_exceeded: true,
+      });
+    }
+    throw error;
+  }
+}

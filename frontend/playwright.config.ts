@@ -23,35 +23,52 @@ export const E2E_BACKEND_PORT = BACKEND_PORT
 export const E2E_FRONTEND_PORT = FRONTEND_PORT
 
 const isCI = !!process.env.CI
-const externalBaseURL = process.env.PLAYWRIGHT_BASE_URL?.trim()
+const IS_CLOUD_NATIVE = process.env.FLP_E2E_NATIVE === '1'
 
 export default defineConfig({
   testDir: './e2e',
+  // These contracts require the Rust Cloud runtime + HTTPS proxy, not the
+  // Standard Next.js/FastAPI fixture.
+  ...(IS_CLOUD_NATIVE
+    ? { testMatch: '**/cloud/**/*.spec.ts' }
+    : { testIgnore: '**/cloud/**' }),
   timeout: 90_000,
   expect: { timeout: 10_000 },
   fullyParallel: false,
   forbidOnly: isCI,
   // Retries are opt-in so CI surfaces backend failures instead of masking them
   // or doubling suite time. The E2E workflow sets workers=1 because every
-  // browser worker shares one backend and DuckLake serializes catalog attaches.
+  // browser worker shares one contract backend instance.
   retries: process.env.PLAYWRIGHT_RETRIES ? parseInt(process.env.PLAYWRIGHT_RETRIES, 10) : 0,
-  workers: process.env.PLAYWRIGHT_WORKERS ? parseInt(process.env.PLAYWRIGHT_WORKERS, 10) : 2,
+  workers: process.env.PLAYWRIGHT_WORKERS
+    ? parseInt(process.env.PLAYWRIGHT_WORKERS, 10)
+    : IS_CLOUD_NATIVE
+      ? 1
+      : 2,
   reporter: isCI ? [['list'], ['html', { open: 'never' }]] : 'list',
   use: {
-    baseURL: externalBaseURL || `http://127.0.0.1:${FRONTEND_PORT}`,
+    baseURL: IS_CLOUD_NATIVE ? 'https://localhost:8443' : `http://127.0.0.1:${FRONTEND_PORT}`,
     ignoreHTTPSErrors: true,
+    ...(IS_CLOUD_NATIVE
+      ? { launchOptions: { args: ['--allow-insecure-localhost'] } }
+      : {}),
     trace: 'retain-on-failure',
     screenshot: 'only-on-failure',
     video: 'retain-on-failure',
   },
-  // Spawn the frontend pointed at the mocked backend unless PLAYWRIGHT_BASE_URL
-  // targets an already-running external live tier.
   // NEXT_DIST_DIR points next dev at a separate build tree so its
   // lockfile doesn't collide with the dev shell running out of `.next/`
   // on port 13002 (next dev refuses to start a second instance against
   // the same lock dir).
-  webServer: externalBaseURL
-    ? undefined
+  webServer: IS_CLOUD_NATIVE
+    ? {
+        command: 'node e2e/cloud/native-servers.mjs',
+        url: 'https://localhost:8443/share-login',
+        ignoreHTTPSErrors: true,
+        reuseExistingServer: !isCI,
+        timeout: 240_000,
+        cwd: join(__dirname),
+      }
     : {
         command: `npm run build && npx next start -H 127.0.0.1 -p ${FRONTEND_PORT}`,
         env: {
@@ -74,8 +91,10 @@ export default defineConfig({
         timeout: 180_000,
         cwd: join(__dirname),
       },
-  globalSetup: externalBaseURL ? undefined : require.resolve('./e2e/global-setup'),
-  globalTeardown: externalBaseURL ? undefined : require.resolve('./e2e/global-teardown'),
+  globalSetup: IS_CLOUD_NATIVE ? undefined : require.resolve('./e2e/global-setup'),
+  globalTeardown: IS_CLOUD_NATIVE
+    ? require.resolve('./e2e/cloud/csp-teardown')
+    : require.resolve('./e2e/global-teardown'),
 
   projects:
     process.env.PROJECTS === 'all'

@@ -48,7 +48,7 @@ The AES rotation endpoint (backend/routers/session_scoring_admin.py:857-925) imp
 
 **Step 1 — Decide blast radius (5 min).** Which secret? Where could it have leaked from (commit, log, browser history, Slack)? What's signed/encrypted with it that someone could now forge?
 
-**Step 2 — Revoke at the source if possible (15 min).** Fastly API keys: revoke in Fastly UI. FOS access keys: revoke at the IAM source. CDN secret / AES key: rotate per §2.2. Passcodes: revoke the invite via `/api/admin/share/invites/{id}/revoke`.
+**Step 2 — Revoke at the source if possible (15 min).** Fastly API keys: revoke in Fastly UI. FOS access keys: revoke at the IAM source. CDN secret / AES key: rotate per §2.2. Passcodes: rotate via `PATCH /api/admin/share/invites/{id}/passcode` or remove the invite via `DELETE /api/admin/share/invites/{id}`.
 
 **Step 3 — Audit what touched the secret (rolling).** Backend has `share_audit` table for analyst session events ([backend/utils/remote_access.py:721-727](../../backend/utils/remote_access.py)). Check `audit_log` and `cron_runs` for the relevant time window. There is no per-secret access log today; if the leak surface is unknown, treat all of the secret's usage window as potentially compromised.
 

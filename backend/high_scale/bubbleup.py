@@ -1,0 +1,199 @@
+from __future__ import annotations
+
+from collections.abc import Mapping
+from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING, Any
+
+from fastapi import HTTPException
+
+from backend.core.request_context import RequestContext
+from backend.core.share_db import (
+    CMCD_SESSION_ALIAS_KEYS,
+    EXTRA_IP_PII_KEYS,
+    SAVED_VIEW_PII_FILTER_KEYS,
+    _canon_pii_key,
+    is_saved_view_pii_key,
+    scrub_ip_text,
+)
+from backend.high_scale._common import _column, request_filter_clauses, visible_fact_clauses
+from backend.models.analytics.bubbleup import (
+    BubbleUpDimension,
+    BubbleUpDimensionValue,
+    BubbleUpRequest,
+    BubbleUpResponse,
+)
+from backend.repositories.utils.filters import normalize_filter_key
+from backend.utils.auth import mask_ips_for
+from backend.utils.error_utils import make_error
+
+if TYPE_CHECKING:
+    from backend.high_scale.ingest_controller import HighScaleService
+
+_BASE_DIMS: tuple[str, ...] = (
+    "status",
+    "cache",
+    "pop",
+    "country",
+    "asn",
+    "method",
+    "proto",
+    "host",
+    "resp_header_content_type",
+    "url",
+)
+_PII_DIMS: tuple[str, ...] = ("client_ip", "edge_sid")
+_PII_FILTER_KEYS: frozenset[str] = (
+    SAVED_VIEW_PII_FILTER_KEYS | CMCD_SESSION_ALIAS_KEYS | EXTRA_IP_PII_KEYS | frozenset({"origin_ip"})
+)
+
+
+def _to_ch_bound(value: str | int | None, *, fallback: datetime) -> datetime:
+    if value is None:
+        return fallback
+    if isinstance(value, int):
+        ts_s = value / 1000.0 if abs(value) > 10_000_000_000 else float(value)
+        return datetime.fromtimestamp(ts_s, tz=UTC)
+    text = str(value).strip()
+    if not text:
+        return fallback
+    if text.isdigit():
+        num = int(text)
+        ts_s = num / 1000.0 if num > 10_000_000_000 else float(num)
+        return datetime.fromtimestamp(ts_s, tz=UTC)
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    parsed = datetime.fromisoformat(text)
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+
+
+def _ensure_no_pii_filters(filters: Mapping[str, Any] | None) -> None:
+    if not isinstance(filters, Mapping):
+        return
+    for raw_key in filters:
+        if raw_key == "filter_mode":
+            continue
+        key_str = str(raw_key)
+        col = normalize_filter_key(key_str)
+        canon = _canon_pii_key(key_str)
+        if col in _PII_FILTER_KEYS or canon in _PII_FILTER_KEYS or is_saved_view_pii_key(key_str):
+            raise HTTPException(
+                status_code=403,
+                detail=make_error(
+                    "pii_policy_violation",
+                    "PII filter key not permitted when IP masking is active",
+                    field=col,
+                ),
+            )
+
+
+def bubbleup(
+    service: HighScaleService,
+    req: BubbleUpRequest,
+    ctx: RequestContext,
+    start_time: str | int | None,
+    end_time: str | int | None,
+) -> BubbleUpResponse:
+    mask_ips = mask_ips_for(ctx.analyst_session)
+    if mask_ips:
+        _ensure_no_pii_filters(req.filters)
+
+    dims = list(req.dimensions) if req.dimensions else [*_BASE_DIMS, *(() if mask_ips else _PII_DIMS)]
+    allowed_dims = set(_BASE_DIMS) if mask_ips else set(_BASE_DIMS) | set(_PII_DIMS)
+    dims = [d for d in dims if d in allowed_dims]
+    if not dims:
+        return BubbleUpResponse(dimensions=[])
+
+    clauses, params = request_filter_clauses(req.filters)
+    params["service_id"] = service.service_id
+    vis_clauses = visible_fact_clauses("request", service_id=service.service_id)
+    eff_where = " AND ".join(vis_clauses + clauses) if clauses else " AND ".join(vis_clauses)
+
+    now = datetime.now(UTC)
+    params["sel_start"] = _to_ch_bound(start_time, fallback=now - timedelta(hours=1))
+    params["sel_end"] = _to_ch_bound(end_time, fallback=now)
+    params["base_start"] = _to_ch_bound(req.baseline_start_time, fallback=now - timedelta(hours=25))
+    params["base_end"] = _to_ch_bound(req.baseline_end_time, fallback=now - timedelta(hours=1))
+
+    tot_query = f"""
+    WITH
+        (event_timestamp >= {{sel_start:DateTime64(3)}} AND event_timestamp < {{sel_end:DateTime64(3)}}) AS is_sel,
+        (event_timestamp >= {{base_start:DateTime64(3)}} AND event_timestamp < {{base_end:DateTime64(3)}}) AS is_base
+    SELECT
+        sum(is_sel) AS sel_total,
+        sum(is_base) AS base_total
+    FROM request_facts
+    WHERE {eff_where} AND (is_sel OR is_base)
+    """
+    tot_rows = service.client.execute(tot_query, params)
+    sel_total = int(tot_rows[0]["sel_total"]) if tot_rows else 0
+    base_total = int(tot_rows[0]["base_total"]) if tot_rows else 0
+
+    if sel_total == 0 and base_total == 0:
+        return BubbleUpResponse(dimensions=[])
+
+    pairs = []
+    for d in dims:
+        if d == "url":
+            col_expr = "splitByChar('?', url)[1]"
+        else:
+            col_expr = _column(d, params, f"dim_{d}")
+        pairs.append(f"('{d}', toString({col_expr}))")
+
+    pairs_sql = ", ".join(pairs)
+
+    query = f"""
+    WITH
+        (event_timestamp >= {{sel_start:DateTime64(3)}} AND event_timestamp < {{sel_end:DateTime64(3)}}) AS is_sel,
+        (event_timestamp >= {{base_start:DateTime64(3)}} AND event_timestamp < {{base_end:DateTime64(3)}}) AS is_base
+    SELECT
+        pair.1 AS dim,
+        pair.2 AS val,
+        sum(is_sel) AS c_sel,
+        sum(is_base) AS c_base
+    FROM request_facts ARRAY JOIN [{pairs_sql}] AS pair
+    WHERE {eff_where} AND (is_sel OR is_base) AND pair.2 != ''
+    GROUP BY dim, val
+    HAVING c_sel >= 5 OR c_base >= 5
+    """
+
+    rows = service.client.execute(query, params)
+
+    dim_counts: dict[str, dict[str, list[int]]] = {}
+    for r in rows:
+        d = str(r["dim"])
+        raw_val = str(r["val"])
+        val = scrub_ip_text(raw_val) if mask_ips else raw_val
+        counts = dim_counts.setdefault(d, {}).setdefault(val, [0, 0])
+        counts[0] += int(r["c_sel"])
+        counts[1] += int(r["c_base"])
+
+    res_dims = []
+    for d, counts_by_val in dim_counts.items():
+        sel_vals = sum(1 for c_sel, _ in counts_by_val.values() if c_sel > 0)
+        unique_ratio = sel_vals / sel_total if sel_total > 0 else 0.0
+
+        parsed_vals = []
+        divergence = 0.0
+
+        for val, (c_sel, c_base) in counts_by_val.items():
+            sel_share = c_sel / sel_total if sel_total > 0 else 0.0
+            base_share = c_base / base_total if base_total > 0 else 0.0
+            delta = abs(sel_share - base_share)
+            lift = sel_share / max(base_share, 0.001)
+
+            divergence += 0.5 * delta
+
+            parsed_vals.append(
+                BubbleUpDimensionValue(value=val, sel_share=sel_share, base_share=base_share, delta=delta, lift=lift)
+            )
+
+        if not parsed_vals:
+            continue
+
+        parsed_vals.sort(key=lambda x: x.delta, reverse=True)
+        res_dims.append(
+            BubbleUpDimension(dimension=d, divergence=divergence, unique_ratio=unique_ratio, values=parsed_vals[:50])
+        )
+
+    res_dims.sort(key=lambda x: (x.unique_ratio <= 0.90, x.divergence), reverse=True)
+    return BubbleUpResponse(dimensions=res_dims)

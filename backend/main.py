@@ -15,17 +15,16 @@ import os
 mimetypes.add_type("application/javascript", ".mjs")
 
 # Mitigate macOS malloc/free C++ heap corruption (Abort trap 6)
-# DuckDB and PyArrow both use jemalloc internally which causes fatal crashes
-# when passing memory back and forth. Forcing PyArrow to use system malloc segregates them.
+# Force PyArrow to use the system allocator on macOS.
 os.environ["ARROW_DEFAULT_MEMORY_POOL"] = "system"
 
 import resource  # noqa: E402
 
 try:
-    # Increase file descriptor limit for DuckDB and DuckLake operations
+    # Increase file descriptor limit for high-parallelism ingest and query operations
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     # Target 65k or the hard limit, whichever is lower.
-    # 256/1024 is often too low for high-parallelism DuckDB/DuckLake scans.
+    # 256/1024 is often too low for high-parallelism ingest and query workloads.
     target = min(hard, 65536)
     if soft < target:
         resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
@@ -84,11 +83,12 @@ from backend.core.lifespan import lifespan  # noqa: E402
 from backend.routers import (  # noqa: E402
     admin,
     alerts,
-    audit,
     bootstrap,
+    casebooks,
     control_room,
     dashboard,
     insights,
+    mcp,
     network,
     origin,
     performance,
@@ -111,7 +111,7 @@ from backend.utils.module_shim import install_shim_module  # noqa: E402
 
 app = FastAPI(
     title="Fastly Log Analytics API",
-    version="3.0.0-rc1",
+    version="3.0.0-beta1",
     description=(
         "FastAPI backend for the Fastly Log Analytics tool. "
         "Serves the Next.js frontend and exposes an OpenAPI spec at /openapi.json."
@@ -134,9 +134,10 @@ app.include_router(high_scale.router)
 app.include_router(insights.router)
 app.include_router(session_scoring.sessions_router)
 app.include_router(alerts.views_router)
+app.include_router(casebooks.router)
 app.include_router(alerts.alerts_router)
-app.include_router(audit.router)
 app.include_router(control_room.router)
+app.include_router(mcp.router)
 
 app.include_router(services.router)
 app.include_router(provision.router)

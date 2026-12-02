@@ -18,8 +18,6 @@ from pathlib import Path
 
 import pytest
 
-from scripts.lib import admin_tls
-
 ROOT = Path(__file__).resolve().parents[1]
 CLI = ROOT / "scripts/admin_certificates.py"
 CONFIG = ROOT / "deploy/chart/admin-gateway/files/Caddyfile"
@@ -208,7 +206,7 @@ def run_gateway(pki, host: str, bundle: Path, name: str):
     if not shutil.which("caddy"):
         if os.getenv("ADMIN_MTLS_TEST_REQUIRED") == "1":
             pytest.fail("Missing validation tool: caddy >=2.8 (install explicitly)")
-        pytest.skip("Optional Caddy runtime not installed; scripts/perf_gate.sh --validate-admin-gateway requires it")
+        pytest.skip("Optional Caddy runtime not installed; set ADMIN_MTLS_TEST_REQUIRED=1 to require it")
     upstream = ThreadingHTTPServer(("127.0.0.1", 0), Echo)
     thread = threading.Thread(target=upstream.serve_forever, daemon=True)
     thread.start()
@@ -450,55 +448,6 @@ def test_upstream_error_logs_do_not_contain_gateway_credential(pki, gateway):
     assert gateway[1]["ADMIN_GATEWAY_SECRET"].encode() not in response
 
 
-def test_stdlib_diagnostic_transport_verifies_real_server_and_client_tls(pki, monkeypatch):
-    server_dir = pki["temp"] / "diagnostic-server"
-    cli(
-        "server",
-        "--out",
-        server_dir,
-        "--state",
-        pki["state"],
-        "--password-file",
-        pki["password"],
-        "--host",
-        "127.0.0.1",
-    )
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Echo)
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    context.load_cert_chain(server_dir / "server.crt", server_dir / "server.key")
-    context.load_verify_locations(pki["state"] / "client-ca.crt")
-    context.verify_mode = ssl.CERT_REQUIRED
-    server.socket = context.wrap_socket(server.socket, server_side=True)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    origin = f"https://127.0.0.1:{server.server_port}"
-    for name in (
-        "ADMIN_GATEWAY_CLIENT_ORIGIN",
-        "ADMIN_GATEWAY_CLIENT_CERT",
-        "ADMIN_GATEWAY_CLIENT_KEY",
-        "ADMIN_GATEWAY_SERVER_CA",
-    ):
-        monkeypatch.delenv(name, raising=False)
-    config = {
-        "origin": origin,
-        "cert": str(pki["client"] / "client.crt"),
-        "key": str(pki["client"] / "operator.key"),
-        "ca": str(pki["state"] / "server-ca.crt"),
-    }
-    try:
-        monkeypatch.setenv("ADMIN_GATEWAY_ENDPOINTS", json.dumps({"remote-high-scale": config}))
-        admin_tls.validate_admin_tls_config()
-        with admin_tls.admin_urlopen(f"{origin}/api/bootstrap") as response:
-            assert response.status == 200
-        monkeypatch.setenv("ADMIN_GATEWAY_ENDPOINTS", "{}")
-        with pytest.raises(OSError):
-            admin_tls.admin_urlopen(f"{origin}/api/bootstrap")
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5)
-
-
 IMAGE_CONTEXT = ROOT / "deploy/admin-gateway"
 # Mirrors docker-compose.admin-mtls.yml and the chart's container securityContext.
 HARDENING = ("--user", "1000:1000", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true")
@@ -515,7 +464,7 @@ def gateway_image():
     if not shutil.which("docker") or _docker("info", check=False).returncode != 0:
         if os.getenv("ADMIN_MTLS_TEST_REQUIRED") == "1":
             pytest.fail("Missing validation tool: running docker daemon (start it explicitly)")
-        pytest.skip("Docker daemon unavailable; scripts/perf_gate.sh --validate-admin-gateway requires it")
+        pytest.skip("Docker daemon unavailable; set ADMIN_MTLS_TEST_REQUIRED=1 to require it")
     tag = f"fla-admin-gateway-test:{os.getpid()}"
     _docker("build", "-q", "-t", tag, str(IMAGE_CONTEXT))
     try:
@@ -524,14 +473,16 @@ def gateway_image():
         _docker("rmi", "-f", tag, check=False)
 
 
+@pytest.mark.timeout(300)
 def test_upstream_caddy_filecap_cannot_exec_with_all_capabilities_dropped(gateway_image):
-    # Root-cause pin: the official binary's cap_net_bind_service file capability
-    # is outside the empty bounding set, so the kernel refuses exec outright.
-    upstream = _docker("run", "--rm", *HARDENING, "caddy:2.11.7-alpine", "caddy", "version", check=False)
-    assert upstream.returncode != 0
-    assert b"operation not permitted" in upstream.stderr + upstream.stdout
+    # Upstream caddy:2.11.9-alpine ships cap_net_bind_service=p on /usr/bin/caddy;
+    # gateway_image strips all file capabilities and execs under HARDENING.
+    upstream_cap = _docker("run", "--rm", "--user", "0:0", "caddy:2.11.9-alpine", "getcap", "/usr/bin/caddy")
+    assert b"cap_net_bind_service" in upstream_cap.stdout
+    stripped_cap = _docker("run", "--rm", "--user", "0:0", gateway_image, "getcap", "/usr/bin/caddy")
+    assert stripped_cap.stdout.strip() == b""
     stripped = _docker("run", "--rm", *HARDENING, gateway_image, "caddy", "version")
-    assert stripped.stdout.startswith(b"v2.11.7")
+    assert stripped.stdout.startswith(b"v2.11.9")
 
 
 @pytest.fixture(scope="module")
@@ -611,6 +562,7 @@ def container_gateway(pki, gateway_image):
         assert env["ADMIN_GATEWAY_SECRET"].encode() not in logs.stdout + logs.stderr
 
 
+@pytest.mark.timeout(300)
 def test_hardened_container_enforces_client_mtls(pki, container_gateway):
     with pytest.raises((ssl.SSLError, ConnectionResetError)):
         tls_request(pki, container_gateway)
@@ -980,14 +932,14 @@ def test_compose_prod_backend_has_memory_cap():
 
 
 @pytest.mark.security_regression
-def test_compose_prod_bounds_duckdb_connections_below_container_limit():
-    """The single-host deployment must survive dashboard and cron overlap."""
+def test_compose_prod_bounds_worker_and_backend_memory_below_container_limit():
+    """The single-host deployment must bound backend RSS and worker batch memory."""
     compose = _read("docker-compose.prod.yml")
-    assert "DUCKDB_POOL_WARM_AT_BOOT=true" in compose
-    assert "DUCKDB_POOL_MAX_SIZE=4" in compose
-    assert "DUCKDB_POOL_CONN_MEMORY_LIMIT=${DUCKDB_POOL_CONN_MEMORY_LIMIT:-6GB}" in compose
-    assert "DUCKDB_MEMORY_LIMIT=6GB" in compose
-    assert "PARTIAL_HOUR_MERGE_ENABLED=${PARTIAL_HOUR_MERGE_ENABLED:-true}" in compose
+    assert "BACKEND_GRACEFUL_RESTART_RSS_MB=9000" in compose
+    assert "HIGH_SCALE_WORKER_THREADS=1" in compose
+    assert "HIGH_SCALE_MAX_BATCH_BYTES=6291456" in compose
+    assert "HIGH_SCALE_MAX_BATCH_OBJECTS=10" in compose
+    assert "CLICKHOUSE_URL" in compose
 
 
 # ── 3. backend/main.py middleware order (ADR-04) ─────────────────────────────

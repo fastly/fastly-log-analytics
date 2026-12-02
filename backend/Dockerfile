@@ -3,8 +3,12 @@
 # Reuse the gateway's pinned Go 1.27.3 toolchain rather than an older release binary.
 FROM caddy:2.11.9-builder@sha256:3fddbec729442a56b942d4c9eaef1df80893dbf2cf5b86701bfae6aad1408eeb AS falco-builder
 ARG FALCO_VERSION=2.3.0
+ARG FALCO_SHA256=9a92e85dea65f1eebec5134f8921c21c98618e24966925a01c20dc6206b09519
 RUN apk add --no-cache --upgrade 'ca-certificates>=20261020-r0' 'ca-certificates-bundle>=20261020-r0'
-RUN wget -qO- "https://github.com/ysugimoto/falco/archive/refs/tags/v${FALCO_VERSION}.tar.gz" | tar -xz -C /tmp \
+RUN wget -qO /tmp/falco.tar.gz "https://github.com/ysugimoto/falco/archive/refs/tags/v${FALCO_VERSION}.tar.gz" \
+    && echo "${FALCO_SHA256}  /tmp/falco.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/falco.tar.gz -C /tmp \
+    && rm -f /tmp/falco.tar.gz \
     && CGO_ENABLED=0 go build -C "/tmp/falco-${FALCO_VERSION}" -mod=readonly \
     -ldflags "-X main.version=${FALCO_VERSION}" -o /usr/local/bin/falco ./cmd/falco \
     && rm -rf "/tmp/falco-${FALCO_VERSION}" \
@@ -24,8 +28,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 RUN python -m pip install --no-cache-dir --upgrade pip==26.2.2
 
-# Install uv
-COPY --from=ghcr.io/astral-sh/uv:0.6.14 /uv /uvx /bin/
+# Install uv (pinned by OCI index digest)
+COPY --from=ghcr.io/astral-sh/uv:0.6.14@sha256:3362a526af7eca2fcd8604e6a07e873fb6e4286d8837cb753503558ce1213664 /uv /uvx /bin/
 
 WORKDIR /app
 
@@ -50,19 +54,13 @@ COPY pyproject.toml uv.lock ./
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --no-dev --frozen --no-install-project
 
-# Pre-install DuckDB's platform-specific extensions while the build
-# environment has network access. Runtime pods may not be able to reach
-# extensions.duckdb.org, especially on local ARM64 Kubernetes clusters.
-RUN /app/.venv/bin/python -c \
-    "import duckdb; con = duckdb.connect(); [con.execute(f'INSTALL {name}') for name in ('ducklake', 'httpfs', 'parquet')]; con.close()"
-
 # --- Session scorer (Fastly Compute Wasm) ---
 # Built from source here so every image carries a package matching its own
 # commit; compute/scorer/pkg/ is gitignored and a hand-built tarball goes stale
 # or goes missing on any host that only does a git checkout. Local non-Docker
 # dev builds the same artifact with `make scorer-package`.
-# rust:1.90-slim-bookworm (matches compute/scorer/rust-toolchain.toml)
-FROM rust:1.90-slim-bookworm@sha256:64232e656c058f4468e8d024e990acff04f0fd5a5c0a88a574dc37773d7325c9 AS scorer-builder
+# rust:1.100-slim-bookworm (rustup installs compute/rust-toolchain.toml 1.96.0)
+FROM rust:1.100-slim-bookworm@sha256:7c7d4eb4d05b7781187a327809466cfddf29753f6defdc3d19a0e291951b7a37 AS scorer-builder
 
 ARG TARGETARCH
 ARG FASTLY_CLI_VERSION=16.1.0
@@ -85,15 +83,23 @@ RUN set -eu; \
     tar -xzf /tmp/fastly.tgz -C /usr/local/bin fastly; \
     rm /tmp/fastly.tgz
 
-WORKDIR /src/compute/scorer
-COPY compute/scorer/rust-toolchain.toml compute/scorer/Cargo.toml compute/scorer/Cargo.lock compute/scorer/fastly.toml ./
-COPY compute/scorer/src ./src
-COPY compute/scorer/fixtures ./fixtures
+WORKDIR /src/compute
+COPY compute/rust-toolchain.toml ./rust-toolchain.toml
+RUN rustup target add wasm32-wasip1
 
+COPY compute/Cargo.toml compute/Cargo.lock ./
+COPY compute/cloud/Cargo.toml ./cloud/Cargo.toml
+RUN mkdir -p cloud/src && touch cloud/src/lib.rs && printf 'fn main() {}\n' > cloud/src/main.rs && printf 'fn main() {}\n' > cloud/src/test_server.rs
+COPY compute/common ./common
+COPY compute/scorer/Cargo.toml compute/scorer/fastly.toml ./scorer/
+COPY compute/scorer/src ./scorer/src
+COPY compute/scorer/fixtures ./scorer/fixtures
+
+WORKDIR /src/compute/scorer
 # Cache mounts keep the cargo registry and incremental target dir across
 # builds; the final tarball is copied out of the mount before it ends.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/compute/scorer/target \
+    --mount=type=cache,target=/src/compute/target \
     fastly compute build --auto-yes \
     && cp pkg/session-scorer.tar.gz /session-scorer.tar.gz
 
@@ -106,7 +112,6 @@ ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     FLA_PRODUCTION=1 \
     PATH="/app/.venv/bin:$PATH" \
-    DUCKDB_MEMORY_LIMIT=4GB \
     ARROW_DEFAULT_MEMORY_POOL=system
 
 WORKDIR /app
@@ -119,7 +124,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' ca-certificates)" ge '20250419~deb12u2' \
     && rm -rf /var/lib/apt/lists/*
 
-RUN python -m pip install --no-cache-dir --upgrade pip==26.2.2
+RUN python -m pip uninstall -y pip
 
 # Verify the jemalloc preload resolves at build time, so a broken setup fails
 # the BUILD instead of warning on every process at container start (LD_PRELOAD
@@ -135,21 +140,10 @@ COPY --from=falco-builder /usr/local/bin/falco /usr/local/bin/falco
 
 # Create a non-root runtime user so a foothold in the FastAPI process
 # can't write outside its mounts. UID/GID 1000 matches the host owner
-# of `/mnt/app-data/{configs,data,cache}` on the GCE VM — bumping
+# of `/mnt/app-data/{configs,data}` on the GCE VM — bumping
 # these requires `chown -R 1000:1000 /mnt/app-data/*` on the host
-# OR the container hits "Permission denied" on every write
-# (ingest_log, parquet write, scorer matrix sync, etc.). The
-# `addgroup --system` flag tags the group to suppress useradd's "no
-# matching entries" warnings on Debian.
-#
-# DuckDB's `INSTALL httpfs;` (called from _load_httpfs on every
-# pool-acquire) writes the extension cache into $HOME. Without a home
-# dir it crashes at first request with
-# `IO Error: Can't find the home directory at '/home/app'` and every
-# analytics endpoint 500s — the 2026-06-13 deploy hit this when the
-# original useradd used --no-create-home. Keep --create-home (or
-# carry an explicit `mkdir -p /home/app && chown app:app /home/app`)
-# any time this directive is touched.
+# OR the container hits "Permission denied" on every write.
+# Keep --create-home so tools expecting $HOME (/home/app) work cleanly.
 RUN groupadd --gid 1000 app \
  && useradd  --uid 1000 --gid 1000 --create-home --shell /sbin/nologin app
 
@@ -157,12 +151,11 @@ RUN groupadd --gid 1000 app \
 # Without this, the first request fails with PermissionError because
 # docker creates the bind-mount directories owned by root before the
 # mount is applied, and our entrypoint can't write under them.
-RUN mkdir -p /app/configs /app/data /app/cache /app/compute/scorer \
+RUN mkdir -p /app/configs /app/data /app/compute/scorer \
  && chown -R app:app /app
 
 # Copy the virtual environment from the builder
 COPY --from=builder --chown=app:app /app/.venv /app/.venv
-COPY --from=builder --chown=app:app /root/.duckdb /home/app/.duckdb
 
 # Copy static assets, configuration, and helper scripts first.
 # Placing these before backend/ preserves Docker layer caching across application code changes.
@@ -174,19 +167,14 @@ COPY --chown=app:app scripts/dev/verify_observability.py scripts/dev/
 COPY --chown=app:app compute/scorer/matrix.default.json ./compute/scorer/matrix.default.json
 COPY --from=scorer-builder --chown=app:app /session-scorer.tar.gz ./compute/scorer/pkg/session-scorer.tar.gz
 
-# Copy backend application source
+# Copy shared catalogs and backend application source
+COPY --chown=app:app catalog_data/ ./catalog_data/
 COPY --chown=app:app backend/ ./backend/
 
-# Route allocations through jemalloc so memory freed when a DuckDB instance is
-# recycled (backend.cron.jobs.duckdb_recycle) is actually returned to the OS. Under
-# stock glibc malloc the freed object-cache pages stay in per-arena free lists
-# and RSS never drops, so the 12g container still OOMed even after the recycle
-# reached zero live connections (verified prod 2026-06-21: recycle logged
-# live_after=0 yet freed ~0MB and RSS climbed to the cap). jemalloc's background
-# purge returns dirty/muzzy pages to the OS on a short decay. See the
-# backend-oom-restart-loop runbook. Set LD_PRELOAD here (late) so the build
-# steps above don't run under a not-yet-installed preload.
-# Bare soname (arch-portable via ldconfig — see the build-time check above).
+# Route allocations through jemalloc so freed memory pages are returned to the OS
+# on a short decay rather than held in glibc per-arena free lists.
+# Set LD_PRELOAD here (late) so the build steps above don't run under a
+# not-yet-installed preload. Bare soname (arch-portable via ldconfig).
 ENV LD_PRELOAD=libjemalloc.so.2 \
     MALLOC_CONF=background_thread:true,dirty_decay_ms:5000,muzzy_decay_ms:5000
 

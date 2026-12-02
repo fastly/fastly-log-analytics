@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import importlib
 import json
 import sys
 from dataclasses import asdict
@@ -24,34 +23,7 @@ from backend.core.clickhouse import (
 )
 from backend.core.request_telemetry import force_flush
 from backend.utils.telemetry import flush_usage_log
-
-
-def _restore_standalone_cli_modules() -> None:
-    scripts_pkg = sys.modules.get("scripts")
-    if scripts_pkg is None:
-        return
-    aliases = getattr(scripts_pkg, "_MODULE_ALIASES", None)
-    if isinstance(aliases, dict):
-        aliases.pop("scripts.backfill_high_scale", None)
-    backfill_mod = importlib.import_module("scripts.backfill_high_scale")
-    setattr(scripts_pkg, "backfill_high_scale", backfill_mod)
-
-    alias_loader = getattr(scripts_pkg, "_AliasLoader", None)
-    if alias_loader is not None and not getattr(alias_loader, "_standalone_hooked", False):
-        orig_exec = alias_loader.exec_module
-
-        def _exec_module(module) -> None:
-            orig_exec(module)
-            sys.modules["scripts.backfill_high_scale"] = backfill_mod
-            setattr(scripts_pkg, "backfill_high_scale", backfill_mod)
-
-        alias_loader.exec_module = staticmethod(_exec_module)
-        alias_loader._standalone_hooked = True
-
-
-_restore_standalone_cli_modules()
-
-from scripts.backfill_high_scale import (  # noqa: E402
+from scripts.backfill_high_scale import (
     AggregateBatchAdapter,
     ClickHouseBatchAdapter,
     ClickHousePublication,

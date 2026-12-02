@@ -293,6 +293,8 @@ export function PageHeader({
 
 export {
   HelpDialog,
+  HelpSection,
+  CardHelpButton,
   RetentionSelect,
   LabelWithInfo,
   ReviewCard,
@@ -301,4 +303,5 @@ export {
   ReviewItem,
   CopyButton,
   StatCard,
+  type HelpItem,
 } from "./confirm-dialog-widgets"

@@ -187,7 +187,7 @@ The chart explicitly sets `ADMIN_GATEWAY_PORT=8443`. Without this override,
 Kubernetes service links for a Service named `admin-gateway` inject that variable
 as a `tcp://...` URL, not a numeric listener port.
 
-## Standard Compose
+## Single-host Compose
 
 Set these in the **operator-local `.env`**, not in tracked configuration:
 
@@ -206,14 +206,14 @@ Set these in the **operator-local `.env`**, not in tracked configuration:
   certificate files (default 1000:1000). On a laptop use your actual `id -u` /
   `id -g` values in the local `.env`; do not make the private key world-readable.
 
-Local standard topology (base Compose shares the backend's network namespace):
+Local Compose topology (base Compose shares the backend's network namespace):
 
 ```sh
 docker compose -f docker-compose.yml -f docker-compose.admin-mtls.yml config --quiet
 docker compose -f docker-compose.yml -f docker-compose.admin-mtls.yml up -d --build
 ```
 
-For a separate Local Standard analyst HTTPS endpoint, append
+For a separate local analyst HTTPS endpoint, append
 `-f docker-compose.public-https.yml`. The default quickstart remains HTTP-only.
 Keep admin mTLS enforced (`ADMIN_GATEWAY_REQUIRED=1`) and set these in the
 operator-local `.env`:
@@ -301,8 +301,8 @@ docker run --rm --cap-drop ALL --security-opt no-new-privileges --user 1000:1000
 
 Build and publish it to a registry the cluster admits, then pass a tag or,
 preferably, a digest, e.g.
-`--set-string image=REGISTRY/PATH/fla-admin-gateway:TAG@sha256:DIGEST`
-(adapter: `--image`). Do not request a policy exception or add capabilities
+`--set-string image=REGISTRY/PATH/fla-admin-gateway:TAG@sha256:DIGEST`.
+Do not request a policy exception or add capabilities
 to work around either admission rule.
 
 Default exposure is **ClusterIP, TCP 8443 only**:
@@ -337,38 +337,6 @@ on the platform's reachable internal ingress Service. These are **GKE-specific**
 not generic Kubernetes defaults. Other providers retain ClusterIP until an
 equivalent internal-only adapter is reviewed; no external LB is supported.
 
-### Native GKE internal allocation before certificate issuance
-
-The adapter has three explicit phases so IP allocation does not enable
-required mode prematurely:
-
-```sh
-# Render a Service-only reservation. No certs or app environment changes.
-python3 scripts/deploy_admin_gateway.py --phase provision --internal-gke \
-  --namespace "$NAMESPACE" --release admin-gateway --dry-run
-```
-
-After approval, the canonical workflow can run the same command without
-`--dry-run`. It creates a **new companion release only**, with
-`gateway.enabled=false`; no pods select the reserved Service. It waits up to
-300 seconds for a private IPv4 address and prints it. Existing releases cannot
-be downgraded to this reservation phase. Optionally supply an operator-reserved
-`--load-balancer-ip`.
-
-Set `ADMIN_HOST` to the returned private IPv4 address and issue the server
-certificate using `server --host "$ADMIN_HOST"` into a fresh output directory.
-Build the bundle, then render/deploy `--phase gateway --internal-gke` with the
-application arguments shown below. This installs the gateway and sanitizes
-public ingress, **without patching backend/frontend or enabling required
-mode**. Verify direct server TLS/client-mTLS at
-`https://ADMIN_HOST:8443`, browser server trust, and migrate every canonical
-admin caller to that direct URL.
-
-Only then use `--phase activate --internal-gke --callers-ready` with the same
-application arguments. This installs app credentials, exact Host allowlisting
-and required mode. The separate flag is an operator assertion, not an automatic
-claim that diagnostics or browser validation have succeeded.
-
 The chart includes a gateway NetworkPolicy: inbound TCP 8443 only, DNS egress,
 and same-namespace upstream egress on 3000/8000. Restrict
 `networkPolicy.ingressFrom` and `upstreamTo` to your actual topology.
@@ -376,151 +344,6 @@ NetworkPolicies require an enforcing CNI. The policy does not replace app
 ingress isolation: ensure app Services cannot be reached through alternate
 public paths. Kubernetes administrators who can read the Secret or exec into
 app/gateway pods remain inside the administrative trust boundary.
-
-## External gateway adapter
-
-`scripts/deploy_admin_gateway.py` supports an existing externally managed NGINX VirtualServer
-and app Deployments without taking over their Helm ownership. It validates
-certificate expiry, server hostname/key match, bundle permissions, app
-container names and supported public routes before changing anything:
-
-```sh
-python3 scripts/deploy_admin_gateway.py \
-  --phase gateway --internal-gke \
-  --namespace "$NAMESPACE" --host "$ADMIN_HOST" --cert-dir "$ADMIN_BUNDLE" \
-  --frontend-upstream frontend-svc:3000 --backend-upstream backend-svc:8000 \
-  --frontend-deployment frontend --backend-deployment backend \
-  --public-virtualserver frontend-vs --dry-run
-```
-
-After reviewing the dry run, omit `--dry-run` **only through your approved
-canonical deployment harness**. The adapter:
-
-1. Applies only the gateway Secret.
-2. Converts direct `pass` routes to equivalent `proxy` routes, setting an empty
-   `X-Admin-Gateway-Token` upstream header (NGINX suppresses
-   empty header values), and sets `X-Proxied-By-Caddy=true`. Other headers,
-   including the analyst marker, are preserved.
-3. Installs/upgrades only the companion release.
-4. In `activate` phase only, patches existing app Deployment environments,
-   preserving unrelated env settings, then waits for their rollouts.
-   Gateway-only phase leaves application authorization unchanged.
-
-`--image` sets the companion image (validated reference with a mandatory tag
-or digest; required for `gateway` and `activate`). Helm and rollout failures report the last 20 lines
-of output with registered credentials, PEM blocks and long token-like runs
-redacted; commands that send Secret or patch payloads never echo output.
-
-Unsupported split/redirect routes fail before modification. `LOCAL_HOSTS`
-backed by `valueFrom` must be updated explicitly at its source instead.
-Existing Helm releases still own their Deployments: a future upgrade of the
-application release must preserve these env entries and public route changes.
-
-The local ignored canonical harness has an opt-in
-`REMOTE_HS_ADMIN_MTLS=1` branch with externally configured gateway bundle,
-hostname and client paths. It preserves the established image/Deployment patch
-rollout and uses a **direct internal LoadBalancer URL**, never a gateway
-port-forward. It refuses activation unless `ADMIN_GATEWAY_CALLERS_READY=1`.
-It requires the operator's
-server CA trust setup before Playwright, and the frontend verifier gives the
-client certificate **only to the exact configured admin HTTPS origin**.
-It never sets `ignoreHTTPSErrors`.
-
-The canonical harness (`scripts/dev/deploy_test_all.sh`, a local-only script, gitignored and not in the public repo; a fresh clone will not have it)
-exposes gateway-only staged operations **after its pushed-HEAD check**:
-
-```sh
-scripts/dev/deploy_test_all.sh --admin-gateway-phase provision
-# Issue the server IP SAN/bundle explicitly on the operator machine.
-scripts/dev/deploy_test_all.sh --admin-gateway-phase gateway
-# After direct TLS/browser/server trust and all diagnostic callers are ready:
-ADMIN_GATEWAY_CALLERS_READY=1 scripts/dev/deploy_test_all.sh --admin-gateway-phase activate
-```
-
-Gateway and activation phases consume operator-local
-`REMOTE_HS_ADMIN_GATEWAY_HOST` and `REMOTE_HS_ADMIN_GATEWAY_CERT_DIR`.
-Phase-only operations do not claim complete canonical live acceptance; follow
-with the full approved canonical rollout/verification. Do not run ad-hoc
-cluster mutations in place of this harness for the canonical deployment.
-
-Canonical standard deployment opts in through
-`LOCAL_STANDARD_ADMIN_MTLS=1` (local Compose overlays) or `GCE_ADMIN_MTLS=1`
-(base + production + both mTLS overlays on the VM). Local values live in the
-local environment/`.env`; GCE values and bundle paths must already be in the
-**VM-local `.env`**, never transmitted as SSH secret arguments. Configure
-the respective `local-standard`/`remote-standard` diagnostic identity before
-activation. Host-management `restart.sh`/SSH remain intact. Remote production
-gateway binding must be an actual private reachable interface rather than
-the safe loopback default; firewall routing is a separately verified operator
-step. No broad GCE ingress rule is created by this implementation.
-
-For Node-based diagnostics using a private server CA, configure
-`NODE_EXTRA_CA_CERTS="$ADMIN_GATEWAY_SERVER_CA"` **before starting Node**.
-Node does not necessarily inherit macOS login-keychain server trust, and this
-variable adds only the public server CA PEM to Node's server-verification
-roots; it does not install a client identity. Playwright Chromium still needs
-its own browser/OS server trust plus `clientCertificates` for the admin
-origin. Importing the client PKCS#12 is separate from trusting the server CA.
-Never replace either trust step with production `ignoreHTTPSErrors`, `-k`,
-`NODE_TLS_REJECT_UNAUTHORIZED=0`, or a global Chromium certificate bypass.
-
-**Current inspection evidence:** this operator can create Services and patch
-the public F5 VirtualServer, but cannot list/create TransportServers or list
-IngressClasses. Direct application ClusterIP access is unreachable; however
-the documented internal ingress DNS resolves to an existing private GKE
-LoadBalancer and TCP 443 is reachable from the workstation. Its observed
-internal-only annotations are used by the explicit GKE adapter. A new
-gateway's allocation and direct TLS reachability still require approved live
-provisioning and verification; neither has been performed.
-
-**Migration boundary:** canonical report-server/bootstrap and scale/metrics
-callers must use the direct origin. Audit, scale/checkpoint, freshness and
-canonical shell health/readiness now use the shared exact-origin stdlib client;
-the report-server owner must integrate its bootstrap proxy separately.
-The opt-in is not a claim of completed live verification. Do not remove the
-legacy dashboard tunnel until admin SSR/API, public analyst access, and
-canonical diagnostics pass. Keep host-management SSH.
-
-### Per-environment diagnostic identities
-
-`scripts.lib.admin_mtls` reads `ADMIN_GATEWAY_ENDPOINTS`, an operator-local JSON
-mapping from `local-standard`, `remote-standard` or
-`remote-high-scale` to objects with exactly `origin`, `cert`, `key`, and `ca`.
-Each `origin` is an explicit HTTPS origin; paths point at operator-owned files.
-Configure different identities for Compose/GCE and Kubernetes as needed.
-Short aliases `local-std`, `remote-std`, and `remote-hs` are accepted.
-Never commit this JSON or keys.
-
-The single-target `ADMIN_GATEWAY_CLIENT_ORIGIN`, `ADMIN_GATEWAY_CLIENT_CERT`,
-`ADMIN_GATEWAY_CLIENT_KEY` and `ADMIN_GATEWAY_SERVER_CA` variables remain a
-convenience for one target; `ADMIN_GATEWAY_ENVIRONMENT` selects its environment
-(default `remote-high-scale`). Conflicting identities for one origin fail.
-
-Only an exact configured HTTPS origin receives its client certificate.
-Cross-origin redirects from authenticated requests are rejected; edge traffic
-and CDN probes continue using ordinary TLS without an admin identity.
-Invalid/incomplete configuration fails before canonical diagnostics begin.
-The client uses `ssl.create_default_context`, loads the explicit server CA,
-and never disables hostname/server verification or sends the server gateway
-credential. Owner-only client files are required.
-
-Invoke standalone diagnostics from the repository root as modules:
-
-```sh
-python3 -m scripts.dev.audit_environments --env remote-high-scale
-python3 -m scripts.dev.scale_harness --help
-python3 -m scripts.dev.measure_e2e_freshness --env remote-hs
-```
-
-Existing direct-path invocations such as
-`uv run python scripts/dev/scale_harness.py --help` remain supported; each
-standalone dev script explicitly bootstraps the repository root for imports.
-
-The canonical harness now passes direct configured origins throughout commit
-checks, readiness, browser verification, report links, seeding checkpoints and
-health audits. Native remote High-Scale mode does not launch the old forwarding/healer
-branch. Disabled legacy modes remain available pending live replacement
-verification; GCE SSH has not been removed.
 
 ## Expiry, renewal and emergency revocation
 
@@ -557,14 +380,13 @@ Keep CA backups encrypted and outside the cluster.
 ## Validation
 
 ```sh
-uv run pytest tests/test_admin_certificates.py tests/deploy/test_gateway_deployment.py
-node --test tests/deploy/admin_gateway_client.test.cjs
+uv run pytest tests/test_admin_certificates.py tests/chart/test_compose_and_gateway_chart.py
 ```
 
 The explicit validation fails on missing tools and runs real Caddy/OpenSSL TLS
 missing/untrusted/expired/wrong-purpose/success cases, credential overwrite and
-analyst-marker removal on SSR and API paths, Helm renders, and verifier
-client-identity isolation. Normal pytest runs skip only Caddy runtime cases
+analyst-marker removal on SSR and API paths, and Helm renders.
+Normal pytest runs skip only Caddy runtime cases
 when Caddy is absent; they do not prove the mTLS runtime contract. No test PKI
 or Caddy process persists after validation.
 

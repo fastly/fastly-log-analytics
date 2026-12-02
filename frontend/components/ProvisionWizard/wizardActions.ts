@@ -1,17 +1,17 @@
 import type { QueryClient } from '@tanstack/react-query'
 import { client, unwrapClient, queryKeys, adminFetch } from '@/lib/api'
+import { isCloudMode } from '@/lib/cloud-engine/mode'
 import { downloadBlob } from '@/lib/utils'
-import type { Service } from '@/stores/filterStore'
-import type { components } from '@/types/api.generated'
+import { buildZipBlob } from '@/lib/zip'
+import { SERVICE_DEFAULTS, effectiveLogPeriod } from '@/lib/serviceDefaults'
+import { generateOpaqueBucketName, generateOpaqueSubdomainPrefix } from '@/lib/opaqueNames'
 import { WizardDraftHeaderSchema } from './wizardSchemas'
 import {
   INITIAL_CONFIG,
   WIZARD_DRAFT_VERSION,
-  type FosStatus,
   type PersistedConfig,
   type ProvisionConfig,
   type ProvisionService,
-  type SetupPhase,
   type Step,
   type ValidateResponse,
   type WizardDraft,
@@ -30,12 +30,20 @@ function buildTerraformPayload(token: string, selectedService: ProvisionService,
     sample_rate: String(config.sample_rate),
     edge_only: config.edge_only,
     custom_condition: config.custom_condition,
-    log_period: String(config.log_period),
-    rum_log_period: String(config.rum_log_period || 300),
+    log_period: String(effectiveLogPeriod(config.log_period)),
+    rum_log_period: String(effectiveLogPeriod(config.rum_log_period || SERVICE_DEFAULTS.rumLogPeriodSeconds)),
     cdn_service_name: config.cdn_service_name,
     cdn_prefix: config.cdn_prefix,
     cdn_shield: config.cdn_shield,
     log_fields: config.log_fields,
+    logging_enabled: config.logging_enabled,
+    rum_enabled: config.rum_enabled,
+    rum_custom_condition: config.rum_custom_condition,
+    faro_version: config.faro_version,
+    cmcd_enabled: config.cmcd_enabled,
+    cmcd_mode: config.cmcd_mode,
+    cmcd_version: config.cmcd_version,
+    service_only: true,
   }
 }
 
@@ -78,10 +86,24 @@ export async function runExportTerraform(args: {
   token: string
   selectedService: ProvisionService | null
   config: ProvisionConfig
+  terraformFiles?: Record<string, string>
 }) {
-  const { token, selectedService, config } = args
+  const { token, selectedService, config, terraformFiles } = args
   if (!selectedService) return
   try {
+    if (isCloudMode()) {
+      const files =
+        terraformFiles && Object.keys(terraformFiles).length > 0
+          ? terraformFiles
+          : await unwrapClient(
+              client.POST("/api/provision/terraform/preview", {
+                body: buildTerraformPayload(token, selectedService, config),
+              }),
+            )
+      if (!files) throw new Error("Export failed")
+      downloadBlob(buildZipBlob(files), "fastly-log-analysis-terraform.zip")
+      return
+    }
     const response = await adminFetch("/api/provision/terraform/export", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -106,9 +128,6 @@ export interface ModalCloseDeps {
   setSearch: (s: string) => void
   setSelectedService: (s: ProvisionService | null) => void
   setIsDeploying: (b: boolean) => void
-  setFosStatus: (s: FosStatus) => void
-  setFosError: (s: string) => void
-  setSetupPhase: (p: SetupPhase) => void
   reset: () => void
   resetConfig: () => void
   setNgwafWorkspaces: (w: { id: string; name: string }[]) => void
@@ -121,7 +140,7 @@ export function buildHandleModalClose(deps: ModalCloseDeps) {
     if (deps.status === "streaming") return
     deps.onOpenChange(isOpen)
     if (!isOpen) {
-      if (deps.status === "done" || deps.isDone) {
+      if (deps.status === "done") {
         if (deps.selectedService?.id) deps.setActiveServiceId(deps.selectedService.id)
         deps.queryClient.invalidateQueries({ queryKey: queryKeys.bootstrap() })
         clearDraft()
@@ -133,9 +152,6 @@ export function buildHandleModalClose(deps: ModalCloseDeps) {
           deps.setSearch("")
           deps.setSelectedService(null)
           deps.setIsDeploying(false)
-          deps.setFosStatus("idle")
-          deps.setFosError("")
-          deps.setSetupPhase("form")
           deps.reset()
           deps.resetConfig()
           deps.setNgwafWorkspaces([])
@@ -169,14 +185,13 @@ export function runDeploy({ token, selectedService, config, setIsDeploying, star
     sample_rate: String(config.sample_rate),
     edge_only: config.edge_only,
     custom_condition: config.custom_condition,
-    log_period: String(config.log_period),
-    rum_log_period: String(config.rum_log_period || 300),
+    log_period: String(effectiveLogPeriod(config.log_period)),
+    rum_log_period: String(effectiveLogPeriod(config.rum_log_period || SERVICE_DEFAULTS.rumLogPeriodSeconds)),
     cdn_service_name: config.cdn_service_name,
     cdn_shield: config.cdn_shield,
     enable_cron_sync: config.enable_cron_sync,
     delete_after: config.delete_after,
-    commit_interval_mins: Number(config.commit_interval_mins),
-    enable_cron_compact: config.enable_cron_compact,
+    snapshot_interval_minutes: Number(config.snapshot_interval_minutes),
     log_retention_days: Number(config.log_retention_days),
     rum_retention_days: Number(config.rum_retention_days),
     log_fields: config.log_fields ? JSON.stringify(config.log_fields) : null,
@@ -187,107 +202,14 @@ export function runDeploy({ token, selectedService, config, setIsDeploying, star
     rum_enabled: config.rum_enabled,
     rum_custom_condition: config.rum_custom_condition,
     faro_version: config.faro_version || null,
+    bucket_generated: true,
+    cdn_domain_generated: Boolean(config.cdn_domain_generated),
+    terraform_managed: Boolean(config.terraform_managed),
   }
   if (config.cdn_prefix) body.cdn_url = `https://${config.cdn_prefix}.global.ssl.fastly.net`
+  if (config.capture === "attached") body.capture = "attached"
+  else if (config.terraform_managed || config.capture === "terraform") body.capture = "terraform"
   start("/api/provision/execute", body)
-}
-
-export function registerServiceAndInvalidate<T extends { id: string; name: string }>(
-  id: string,
-  name: string,
-  services: T[],
-  setServices: (s: T[]) => void,
-  setActiveServiceId: (id: string) => void,
-  queryClient: Pick<QueryClient, "invalidateQueries">,
-) {
-  if (id) {
-    setActiveServiceId(id)
-    if (!services.some((s) => s.id === id)) {
-      setServices([...services, { id, name } as T])
-    }
-  }
-  queryClient.invalidateQueries({ queryKey: queryKeys.bootstrap() })
-}
-
-export interface AdminIngestArgs {
-  token: string
-  selectedService: ProvisionService | null
-  selectedCdnService: ProvisionService | null
-  config: ProvisionConfig
-  services: Service[]
-  setIsDeploying: (b: boolean) => void
-  setActiveServiceId: (id: string) => void
-  setServices: (services: Service[]) => void
-  queryClient: Pick<QueryClient, "invalidateQueries">
-  setSetupPhase: (p: SetupPhase) => void
-  setStep: (s: Step) => void
-}
-
-export async function runAdminIngest(args: AdminIngestArgs) {
-  const {
-    token,
-    selectedService,
-    selectedCdnService,
-    config,
-    services,
-    setIsDeploying,
-    setActiveServiceId,
-    setServices,
-    queryClient,
-    setSetupPhase,
-    setStep,
-  } = args
-  if (!selectedService) return
-  setIsDeploying(true)
-  try {
-    const data = await unwrapClient(
-      client.POST("/api/provision/ingest", {
-        body: {
-          token,
-          service_id: selectedService.id,
-          service_name: selectedService.name,
-          endpoint_name: config.endpoint_name,
-          fos_region: config.fos_region,
-          fos_bucket_name: config.fos_bucket_name,
-          fos_prefix: config.fos_prefix,
-          sample_rate: String(config.sample_rate),
-          edge_only: config.edge_only,
-          custom_condition: config.custom_condition,
-          log_period: String(config.log_period),
-          cdn_service_id: selectedCdnService?.id || config.cdn_service_name,
-          cdn_service_name: selectedCdnService?.name || config.cdn_service_name,
-          cdn_url: config.cdn_url || (config.cdn_prefix ? `https://${config.cdn_prefix}.global.ssl.fastly.net` : ""),
-          cdn_shield: config.cdn_shield,
-          enable_cron_sync: config.enable_cron_sync,
-          delete_after: config.delete_after,
-          commit_interval_mins: config.commit_interval_mins,
-          enable_cron_compact: config.enable_cron_compact,
-          log_retention_days: config.log_retention_days,
-          rum_retention_days: config.rum_retention_days,
-          log_fields: config.log_fields,
-          rum_custom_condition: config.rum_custom_condition,
-          fos_access_key: config.fos_access_key,
-          fos_secret_key: config.fos_secret_key,
-        },
-      }),
-    )
-    if (data?.ok) {
-      registerServiceAndInvalidate(
-        selectedService.id,
-        selectedService.name,
-        services,
-        setServices,
-        setActiveServiceId,
-        queryClient,
-      )
-      setSetupPhase("done")
-      setStep("connect")
-    }
-  } catch (e) {
-    console.error("Ingest failed", e)
-  } finally {
-    setIsDeploying(false)
-  }
 }
 
 export interface ValidateMutationDeps {
@@ -309,85 +231,30 @@ export function buildValidateOnSuccess(deps: ValidateMutationDeps) {
     }
     const defaults = data?.defaults
     if (defaults) {
-      deps.setConfig((prev) => ({
-        ...prev,
-        endpoint_name: defaults.endpoint_name || "Fastly Object Storage Logs",
-        fos_region: defaults.fos_region || "us-east-1",
-        fos_bucket_name: defaults.fos_bucket_name?.toLowerCase() || "",
-        fos_prefix: defaults.fos_prefix || "",
-        cdn_service_name: defaults.cdn_service_name || `${data.service_name} (CDN)`,
-        cdn_prefix: (
-          defaults.cdn_prefix ||
-          (defaults.fos_bucket_name ? `fos-${defaults.fos_bucket_name.split("-").slice(0, 2).join("-")}` : "")
-        ).toLowerCase(),
-      }))
+      deps.setConfig((prev) => {
+        const defaultBucket = defaults.fos_bucket_name?.trim().toLowerCase() || ""
+        const defaultCdnPrefix = defaults.cdn_prefix?.trim().toLowerCase() || ""
+        const nextBucket = defaultBucket || prev.fos_bucket_name || generateOpaqueBucketName()
+        const nextCdnPrefix = defaultCdnPrefix || prev.cdn_prefix || generateOpaqueSubdomainPrefix()
+        const cdnDomainGenerated = defaultCdnPrefix
+          ? true
+          : prev.cdn_prefix
+            ? Boolean(prev.cdn_domain_generated)
+            : true
+        return {
+          ...prev,
+          endpoint_name: defaults.endpoint_name || "Fastly Object Storage Logs",
+          fos_region: defaults.fos_region || "us-east-1",
+          fos_bucket_name: nextBucket,
+          fos_bucket_generated: true,
+          fos_prefix: defaults.fos_prefix || "",
+          cdn_service_name: defaults.cdn_service_name || `${data.service_name} (CDN)`,
+          cdn_prefix: nextCdnPrefix,
+          cdn_domain_generated: cdnDomainGenerated,
+        }
+      })
     }
-    deps.setStep(deps.mode === "ingest" ? "connect" : "features")
-  }
-}
-
-export interface CheckConfigArgs {
-  token: string
-  selectedService: ProvisionService | null
-  selectedCdnService: ProvisionService | null
-  config: ProvisionConfig
-  setIsCheckingConfig: (b: boolean) => void
-  setConfigStatus: (s: components["schemas"]["ProvisionCheckConfigResponse"] | null) => void
-}
-
-export async function runCheckConfig(args: CheckConfigArgs) {
-  const { token, selectedService, selectedCdnService, config, setIsCheckingConfig, setConfigStatus } = args
-  if (!selectedService || !selectedCdnService || !config.fos_bucket_name) return
-  setIsCheckingConfig(true)
-  try {
-    const data = await unwrapClient(
-      client.GET("/api/provision/check-config", {
-        params: {
-          query: {
-            token,
-            service_id: selectedService.id,
-            cdn_service_id: selectedCdnService.id,
-            bucket: config.fos_bucket_name,
-          },
-        },
-      }),
-    )
-    if (data) setConfigStatus(data)
-  } catch (e) {
-    console.error("Failed to check config", e)
-  } finally {
-    setIsCheckingConfig(false)
-  }
-}
-
-export interface CheckFosArgs {
-  vals?: { bucket?: string; region?: string; access_key?: string; secret_key?: string }
-  config: ProvisionConfig
-  setFosStatus: (s: FosStatus) => void
-  setFosError: (s: string) => void
-}
-
-export async function runCheckFos({ vals, config, setFosStatus, setFosError }: CheckFosArgs) {
-  const bucket = vals?.bucket ?? config.fos_bucket_name
-  const region = vals?.region ?? config.fos_region
-  const access_key = vals?.access_key ?? config.fos_access_key
-  const secret_key = vals?.secret_key ?? config.fos_secret_key
-  if (!bucket || !region || !access_key || !secret_key) return
-  setFosStatus("checking")
-  setFosError("")
-  try {
-    const data = await unwrapClient(
-      client.POST("/api/provision/check-fos", { body: { bucket, region, access_key, secret_key } }),
-    )
-    if (data?.ok) {
-      setFosStatus("success")
-    } else {
-      setFosStatus("error")
-      setFosError(data?.error || "Failed to connect.")
-    }
-  } catch (err) {
-    setFosStatus("error")
-    setFosError(err instanceof Error && err.message ? err.message : "An error occurred.")
+    deps.setStep("features")
   }
 }
 
@@ -416,8 +283,8 @@ export async function runCheckDomain({
   }
 }
 
-export const WIZARD_DRAFT_KEY = "provision-wizard-draft-v2"
-const SECRET_KEYS = ["fos_access_key", "fos_secret_key", "cdn_secret"] as const
+export const WIZARD_DRAFT_KEY = "provision-wizard-draft-v3"
+const SECRET_KEYS = ["cdn_secret"] as const
 
 export function stripSecretsFromConfig(config: ProvisionConfig): PersistedConfig {
   const out: Partial<ProvisionConfig> = { ...config }
@@ -426,7 +293,7 @@ export function stripSecretsFromConfig(config: ProvisionConfig): PersistedConfig
 }
 
 export function mergePersistedConfig(persisted: PersistedConfig): ProvisionConfig {
-  return { ...INITIAL_CONFIG, ...persisted, fos_access_key: "", fos_secret_key: "", cdn_secret: "" }
+  return { ...INITIAL_CONFIG, ...persisted, cdn_secret: "" }
 }
 
 function safeLocalStorage(): Storage | null {
@@ -436,8 +303,6 @@ function safeLocalStorage(): Storage | null {
     return null
   }
 }
-
-export { WizardDraftHeaderSchema }
 
 export function loadDraft(): WizardDraft | null {
   const ls = safeLocalStorage()

@@ -1,40 +1,42 @@
-# Live Share Admin (`/admin/share`)
+# Sharing & Passkey Users Admin (`/admin/share`)
 
-Admin page for sharing the running dashboard with remote analysts ("Remote Dashboard Sharing"): start and stop sharing, manage invites, watch and boot sessions, review the audit trail. The analyst side is [share-login.md](../share-login.md).
+Admin console for user access in both editions (see [share-login.md](../share-login.md) for the login/claim side):
+- **High-Scale ("Remote Dashboard Sharing"):** Start and stop sharing on an HTTPS `public_endpoint`, mint passcode/OIDC analyst invites, watch and boot active analyst sessions, optionally deploy/teardown a remote frontend proxy, and review `remote_share_audit_logs`.
+- **Cloud Serverless ("Users & Passkey Invitations", `isPasskeyMode`):** Manage WebAuthn Passkey invitations and registered users (`admin`, `analyst`, `analyst_masked`), revoke invites or passkey users/credentials, and inspect `admin_audit` operational events.
 
-Source: [`frontend/app/admin/share/`](../../../frontend/app/admin/share/) (`page.tsx`, `SharingControlPanel.tsx`, `InvitationsPanel.tsx`, `ShareSessionsAndAuditPanels.tsx`, `CreateInviteDialog.tsx`). The remote-frontend deploy dialog lives in [`frontend/components/DeployRemoteFrontendDialog/`](../../../frontend/components/DeployRemoteFrontendDialog/).
+Source: [`frontend/app/admin/share/`](../../../frontend/app/admin/share/) (`page.tsx`, `SharingControlPanel.tsx`, `InvitationsPanel.tsx`, `ShareSessionsAndAuditPanels.tsx`, `CreateInviteDialog.tsx`). High-Scale's remote-frontend deploy dialog lives in [`frontend/components/DeployRemoteFrontendDialog/`](../../../frontend/components/DeployRemoteFrontendDialog/).
 
 ## URL parameters
 
-`tab`: `invites` (default), `sessions`, `audit`. Invalid values fall back to `invites`; the parameter is written back as the tab changes.
+`tab`: `invites` (default), `sessions` ("Sessions" on High-Scale; "Users & Passkeys" on Cloud), `audit`. Invalid values fall back to `invites`; the parameter is written back as the tab changes.
 
-## UI
+## UI & Edition Differences
 
-- Sharing control panel: ACTIVE/OFF status, active versus maximum concurrent sessions, public HTTPS endpoint, Start, Stop and Panic (stops sharing and boots every session), plus deploy/teardown of a remote frontend service.
-- Invitations: create (name, email, service selection, expiry duration, optional IP whitelist, PII policy, optional query-window limits, passcode or SSO provider), copy the one-shot claim link, change passcode, edit service scope, PII policy and sharing options, revoke, reactivate, delete.
-- Sessions: live analyst sessions with service scope, IP attribution and per-session activity, and a Boot action.
-- Audit: filterable `remote_share_audit_logs`.
-- Live updates arrive on the `share` channel of the multiplexed admin stream (`GET /api/admin/events/stream`).
-
-Sharing works only in direct mode against an HTTPS `public_endpoint` (an admin-provided hostname or IP); the old SSH-tunnel option no longer exists. Analysts never receive storage credentials; middleware blocks admin paths for remote requests and applies response hardening (CSP, `X-Frame-Options: DENY`, no-store, no-referrer).
+- **Control panel & remote frontend:** **High-Scale only** — `SharingControlPanel` (ACTIVE/OFF status, active vs max concurrent sessions, Start/Stop/Panic, rate-limit lockouts, HTTPS `public_endpoint`; old SSH-tunnel mode no longer exists) and `DeployRemoteFrontendDialog`. Both are hidden when `isPasskeyMode` on **Cloud**.
+- **Invitations:**
+  - **High-Scale:** Create passcode or OIDC SSO invites with name, email, service scope, expiry, IP CIDR whitelist, PII policy, and optional query-window limits. UI actions in `InvitationsPanel.tsx`: Copy Share Card, QR code, Edit services/PII/sharing, Edit passcode, Delete. (Backend route `claim-token` exists in `invites.py` without a dedicated UI button.)
+  - **Cloud:** Create one-time WebAuthn passkey registration links (`/share-login?token=...`) via `POST /api/admin/invites` taking only `Display Name` and role (`analyst`, `analyst_masked`, `admin`) — no email, service scoping, passcode, OIDC, IP whitelist, or edit popovers. Invites can be revoked via `POST /api/admin/invites/{id}/revoke`.
+- **Sessions / Users & Passkeys:** **High-Scale** shows live analyst sessions with service scope, IP attribution, activity, and **Boot** (`POST /api/admin/share/sessions/{id}/boot`). **Cloud** renders `"Users & Passkeys"` (`role` shown in the email column, `ip_address: "—"`), supporting user/credential revocation via `POST /api/admin/users/{id}/revoke`.
+- **Audit:** **High-Scale** reads PostgreSQL `remote_share_audit_logs`. **Cloud** reads the `admin_audit` ops log via [`frontend/lib/cloud-engine/share-audit.ts`](../../../frontend/lib/cloud-engine/share-audit.ts), filtering to auth events (`INVITE_CREATE`, `INVITE_REVOKE`, `INVITE_CLAIMED`, `LOGIN_SUCCESS`, `LOGIN_FAIL`, `ROLE_CHANGED`, `USER_REVOKED`, `CREDENTIAL_REVOKED`, `OWNER_SETUP`) and showing the actor/role accordingly.
+- Live updates on High-Scale arrive on the `share` channel of `GET /api/admin/events/stream`.
 
 ## Roles
 
-Admin only. Every route below is under `require_admin`, `/api/admin/` is analyst-blocked, and the page is not reachable over the share tunnel.
+Admin only in both editions (`require_admin` / `_ANALYST_BLOCKED_PREFIXES` on High-Scale; `Role::Admin` on `/admin/share` and `/api/admin/*` in Compute `shell.rs`).
 
 ## Backend
 
-Routers in [`backend/routers/share_admin/`](../../../backend/routers/share_admin/) (`tunnel_routes.py`, `invites.py`, `sessions_and_tos.py`), mounted at `/api/admin/share`; models in [`backend/models/admin/sharing.py`](../../../backend/models/admin/sharing.py).
+- **Cloud Compute routes (`compute/cloud/src/auth/`, `shell.rs`, bridged via `adapter.ts`):** `GET`/`POST /api/admin/invites`, `POST /api/admin/invites/{id}/revoke`, `GET /api/admin/users`, `POST /api/admin/users/{id}/revoke` (plus credential revoke and role PATCH natively).
+- **High-Scale routers** in [`backend/routers/share_admin/`](../../../backend/routers/share_admin/) (`tunnel_routes.py`, `invites.py`, `sessions_and_tos.py`), mounted at `/api/admin/share`; models in [`backend/models/admin/sharing.py`](../../../backend/models/admin/sharing.py):
 
-| Group | Endpoints (under `/api/admin/share`) |
+| Group | Endpoints (High-Scale `/api/admin/share`) |
 |---|---|
 | State | `GET /status`, `GET /live`, `GET /banner`, `GET /audit-logs` |
 | Lifecycle | `POST /start` (`public_endpoint`, `forward_port`), `POST /stop`, `POST /panic` |
-| Invites | `GET`/`POST /invites`; `PATCH /invites/{invite_id}/services`, `/pii`, `/sharing`, `/passcode`; `POST /invites/{invite_id}/regenerate-passcode`, `/revoke`, `/reactivate`, `/claim-token`; `DELETE /invites/{invite_id}` |
-| Sessions | `POST /sessions/{session_id}/boot`, `/revoke` |
-| Settings and terms | `GET`/`PATCH /settings` (maximum concurrent sessions), `GET`/`POST`/`PUT /tos`, `GET /wordphrase`, `GET /oauth-providers` |
-| Data handling | `POST /backup/export`, `POST /backup/import`, `POST /gdpr/erase`, `POST /purge` |
-| Remote frontend | `POST /api/sharing/deploy-frontend`, `POST /api/sharing/teardown-frontend` (admin only, same router file) |
+| Invites | `GET`/`POST /invites`; `PATCH /invites/{invite_id}/services`, `/pii`, `/sharing`, `/passcode`; `POST /invites/{invite_id}/claim-token`; `DELETE /invites/{invite_id}` |
+| Sessions | `POST /sessions/{session_id}/boot` |
+| Settings, terms & data | `GET`/`PATCH /settings`, `GET`/`POST`/`PUT /tos`, `GET /wordphrase`, `GET /oauth-providers`, `POST /backup/export`, `/backup/import`, `/gdpr/erase`, `/purge` (backend/API-only; no UI panel on `/admin/share`) |
+| Remote frontend | `POST /api/sharing/deploy-frontend`, `POST /api/sharing/teardown-frontend` |
 
 Share state (`remote_invites`, `invite_services`, `remote_sessions`, `remote_share_audit_logs`, `share_settings`, `share_tos_versions`, `remote_invite_claim_tokens`) is in PostgreSQL via [`backend/core/share_db/`](../../../backend/core/share_db/) (passcodes hashed with argon2id, rehashed on login when cost parameters change; per-IP and per-email lockout); the runtime (`TunnelManager` singleton via `get_tunnel_manager()`, `AnalystSession`, `_LoginRateLimiter`, `tunnel_state.json` persistence, session fingerprint hash, sever-all panic, and `reset_for_tests()` for pytest) lives in [`backend/utils/tunnel/`](../../../backend/utils/tunnel/).
 

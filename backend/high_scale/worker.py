@@ -8,13 +8,14 @@ import random
 import time
 from argparse import ArgumentParser
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from threading import Event, Thread
 from typing import TYPE_CHECKING, Any
 
 from backend import config as app_config
 from backend.core.clickhouse import ClickHouseClient
+from backend.core.metadata.base import closing_pg_pool
 from backend.high_scale.archive import (
     ArchivePublication,
     ClickHouseBatchAdapter,
@@ -30,6 +31,8 @@ from backend.high_scale.postgres_control import (
     PostgresControlPlane,
     PostgresDeletionLedger,
 )
+from backend.high_scale.publication_reaper import reaper_from_environment
+from backend.utils.telemetry import process_context_scope
 
 if TYPE_CHECKING:
     from backend.high_scale.ingest_controller import (
@@ -131,15 +134,31 @@ class HighScaleWorkerLoop:
         coordinator: HighScaleWorkerCoordinator | None = None,
         coordinators: tuple[tuple[str, HighScaleWorkerCoordinator], ...] | None = None,
         service_ids: tuple[str, ...] = (),
-        domains: tuple[str, ...] = ("request", "rum", "cmcd"),
+        domains: tuple[str, ...] = ("request", "rum_vitals", "rum_errors"),
         interval_seconds: float = 5.0,
         stop_event: Event | None = None,
         sleeper: Any = time.sleep,
         deletion_sweeper: HighScaleDeletionSweeper | None = None,
         deletion_sweepers: tuple[tuple[str, HighScaleDeletionSweeper | None], ...] | None = None,
         deletion_sweep_limit: int = 100,
+        publication_reaper: Any | None = None,
+        control_plane: Any | None = None,
         pages_per_tick: int | None = None,
         service_weights: Mapping[str, int] | None = None,
+        publication_retry_interval_seconds: float = 30.0,
+        publication_retry_limit: int = 4,
+        snapshot_interval_loader: Callable[[str], int] | None = None,
+        archive_flush_check_interval_seconds: float = 10.0,
+        refresh_fn: Callable[
+            [],
+            tuple[
+                tuple[tuple[str, HighScaleWorkerCoordinator], ...],
+                tuple[tuple[str, HighScaleDeletionSweeper | None], ...],
+            ]
+            | None,
+        ]
+        | None = None,
+        refresh_interval_seconds: float = 30.0,
     ) -> None:
         if coordinators is not None:
             resolved_coordinators = coordinators
@@ -157,6 +176,8 @@ class HighScaleWorkerLoop:
             raise ValueError("at least one high-scale domain is required")
         if interval_seconds < 0:
             raise ValueError("worker interval must be non-negative")
+        if publication_retry_interval_seconds < 0 or publication_retry_limit <= 0:
+            raise ValueError("publication retry interval must be non-negative and its limit positive")
         self._coordinator = coordinator
         self._coordinators = resolved_coordinators
         self._service_ids = resolved_service_ids
@@ -164,14 +185,27 @@ class HighScaleWorkerLoop:
         self._interval_seconds = interval_seconds
         self._stop_event = stop_event or Event()
         self._sleeper = sleeper
-        self._deletion_sweeper = deletion_sweeper
         if deletion_sweepers is not None:
             self._deletion_sweepers = deletion_sweepers
         else:
             self._deletion_sweepers = tuple((service_id, deletion_sweeper) for service_id in resolved_service_ids)
         self._deletion_sweep_limit = deletion_sweep_limit
+        self._publication_reaper = publication_reaper
+        self._control_plane = control_plane
         self._deletion_thread: Thread | None = None
+        self._last_deletion_sweep = 0.0
         self._last_system_cleanup = 0.0
+        self._publication_retry_interval_seconds = publication_retry_interval_seconds
+        self._publication_retry_limit = publication_retry_limit
+        self._last_publication_retry: float | None = None
+        self._snapshot_interval_loader = snapshot_interval_loader or self._default_snapshot_interval_minutes
+        self._archive_flush_check_interval_seconds = max(0.0, float(archive_flush_check_interval_seconds))
+        self._last_archive_flush_check: float | None = None
+        self._pages_per_tick = pages_per_tick
+        self._service_weights = service_weights
+        self._refresh_fn = refresh_fn
+        self._refresh_interval_seconds = max(0.0, float(refresh_interval_seconds))
+        self._last_refresh = time.monotonic()
         pair_list = tuple((service_id, domain) for service_id in resolved_service_ids for domain in domains)
         self._selector = FairPageSelector(
             pair_list,
@@ -179,12 +213,60 @@ class HighScaleWorkerLoop:
             weights=service_weights,
         )
 
+    @staticmethod
+    def _load_service_config(service_id: str) -> dict[str, Any] | None:
+        try:
+            return app_config.load_config(service_id)
+        except Exception:
+            return None
+
+    def _maybe_refresh(self) -> None:
+        if self._refresh_fn is None:
+            return
+        now = time.monotonic()
+        if now - self._last_refresh < self._refresh_interval_seconds:
+            return
+        self._last_refresh = now
+        try:
+            updated = self._refresh_fn()
+        except Exception:
+            _worker_logger.exception("high-scale worker config refresh failed")
+            return
+        if updated is None:
+            return
+        new_coordinators, new_sweepers = updated
+        if not new_coordinators:
+            return
+        new_service_ids = tuple(service_id for service_id, _ in new_coordinators)
+        self._coordinators = new_coordinators
+        self._deletion_sweepers = new_sweepers
+        if new_service_ids != self._service_ids:
+            self._service_ids = new_service_ids
+            pair_list = tuple((service_id, domain) for service_id in new_service_ids for domain in self._domains)
+            capacity = max(self._pages_per_tick, len(new_service_ids)) if self._pages_per_tick is not None else None
+            self._selector = FairPageSelector(
+                pair_list,
+                capacity=capacity,
+                weights=self._service_weights,
+            )
+
     def run_once(self) -> tuple[WorkerPageResult, ...]:
+        self._maybe_refresh()
         results: list[WorkerPageResult] = []
         coordinators = dict(self._coordinators)
+        cfg_cache: dict[str, dict[str, Any] | None] = {}
         for service_id, domain in self._selector.select():
+            if service_id not in cfg_cache:
+                cfg_cache[service_id] = self._load_service_config(service_id)
+            cfg = cfg_cache[service_id]
+            if cfg is not None:
+                if domain == "request" and not app_config.is_logging_enabled(cfg):
+                    continue
+                if domain in ("rum_vitals", "rum_errors", "rum") and not app_config.is_rum_enabled(cfg):
+                    continue
             try:
-                page = coordinators[service_id].run_page(service_id=service_id, domain=domain)
+                with process_context_scope(f"worker:ingest:{domain}"):
+                    page = coordinators[service_id].run_page(service_id=service_id, domain=domain)
             except Exception as exc:
                 _worker_logger.exception(
                     "high-scale worker page failed", extra={"service_id": service_id, "domain": domain}
@@ -192,9 +274,65 @@ class HighScaleWorkerLoop:
                 results.append(WorkerPageResult(service_id, domain, None, exc))
             else:
                 results.append(WorkerPageResult(service_id, domain, page))
+        self._run_archive_flushes()
+        self._run_publication_retries()
         self._run_deletion_sweeps()
+        self._run_publication_reaper()
         self._run_system_cleanups()
         return tuple(results)
+
+    @staticmethod
+    def _default_snapshot_interval_minutes(service_id: str) -> int:
+        try:
+            cfg = app_config.load_config(service_id)
+        except Exception:
+            cfg = None
+        return app_config.resolve_snapshot_interval_minutes(cfg)
+
+    def _run_archive_flushes(self) -> None:
+        now = time.monotonic()
+        if (
+            self._last_archive_flush_check is not None
+            and now - self._last_archive_flush_check < self._archive_flush_check_interval_seconds
+        ):
+            return
+        self._last_archive_flush_check = now
+        for service_id, coordinator in self._coordinators:
+            flush_fn = getattr(coordinator, "flush_archive_snapshot", None)
+            if flush_fn is None:
+                continue
+            interval_mins = self._snapshot_interval_loader(service_id)
+            for domain in self._domains:
+                try:
+                    with process_context_scope(f"worker:archive_flush:{domain}"):
+                        flush_fn(
+                            service_id=service_id,
+                            domain=domain,
+                            snapshot_interval_minutes=interval_mins,
+                        )
+                except Exception:
+                    _worker_logger.exception(
+                        "high-scale archive snapshot flush failed",
+                        extra={"service_id": service_id, "domain": domain},
+                    )
+
+    def _run_publication_retries(self) -> None:
+        now = time.monotonic()
+        if (
+            self._last_publication_retry is not None
+            and now - self._last_publication_retry < self._publication_retry_interval_seconds
+        ):
+            return
+        self._last_publication_retry = now
+        for service_id, coordinator in self._coordinators:
+            retry = getattr(coordinator, "retry_archived_publications", None)
+            if retry is None:
+                continue
+            try:
+                with process_context_scope("worker:publication_retry"):
+                    retry(service_id=service_id, limit=self._publication_retry_limit)
+            except Exception:
+                _worker_logger.exception("high-scale publication retry failed", extra={"service_id": service_id})
 
     def _deletion_targets(self) -> tuple[tuple[str, HighScaleDeletionSweeper], ...]:
         return tuple((service_id, sweeper) for service_id, sweeper in self._deletion_sweepers if sweeper is not None)
@@ -203,42 +341,81 @@ class HighScaleWorkerLoop:
         targets = self._deletion_targets()
         if not targets or (self._deletion_thread is not None and self._deletion_thread.is_alive()):
             return
+        now = time.time()
+        min_interval = min(30.0, self._interval_seconds * 15.0)
+        if self._last_deletion_sweep > 0.0 and now - self._last_deletion_sweep < min_interval:
+            return
+        self._last_deletion_sweep = now
         self._deletion_thread = Thread(
             target=self._sweep_targets, args=(targets,), name="high-scale-deletion-sweep", daemon=True
         )
         self._deletion_thread.start()
 
     def _sweep_targets(self, targets: tuple[tuple[str, HighScaleDeletionSweeper], ...]) -> None:
-        for service_id, sweeper in targets:
-            try:
-                sweeper.sweep(service_id=service_id, limit=self._deletion_sweep_limit)
-            except Exception:
-                _worker_logger.exception("high-scale deletion sweep failed", extra={"service_id": service_id})
+        with process_context_scope("worker:deletion_sweep"):
+            for service_id, sweeper in targets:
+                try:
+                    sweeper.sweep(service_id=service_id, limit=self._deletion_sweep_limit)
+                except Exception:
+                    _worker_logger.exception("high-scale deletion sweep failed", extra={"service_id": service_id})
 
     def wait_for_deletion_sweep(self, timeout: float | None = None) -> None:
         if self._deletion_thread is not None:
             self._deletion_thread.join(timeout)
+        self._last_deletion_sweep = 0.0
+
+    def _run_publication_reaper(self) -> None:
+        if self._publication_reaper is None:
+            return
+        sweeper_map = dict(self._deletion_sweepers)
+        for service_id, _ in self._coordinators:
+            sweeper = sweeper_map.get(service_id)
+            if sweeper is not None and getattr(sweeper, "_publication_reaper", None) is not None:
+                continue
+            try:
+                with process_context_scope("worker:publication_reaper"):
+                    self._publication_reaper.maybe_reap(service_id)
+            except Exception:
+                _worker_logger.exception("high-scale publication reaper failed", extra={"service_id": service_id})
 
     def _run_system_cleanups(self) -> None:
         now = time.time()
         if now - self._last_system_cleanup < 300:
             return
         self._last_system_cleanup = now
-        for service_id, _ in self._coordinators:
+        control = self._control_plane
+        has_slot_gate = control is not None and (
+            getattr(type(control), "try_acquire_discovery_slot", None) is not None
+            or "try_acquire_discovery_slot" in vars(control)
+        )
+        ran_any_cleanup = not has_slot_gate
+        with process_context_scope("worker:system_cleanup"):
+            for service_id, _ in self._coordinators:
+                if (
+                    control is not None
+                    and has_slot_gate
+                    and not control.try_acquire_discovery_slot(
+                        service_id, "__system_cleanup__", min_interval_seconds=300.0
+                    )
+                ):
+                    continue
+                ran_any_cleanup = True
+                try:
+                    from backend.utils.telemetry import run_usage_log_cleanup
+
+                    run_usage_log_cleanup(service_id)
+                except Exception:
+                    _worker_logger.debug("periodic usage log cleanup failed", extra={"service_id": service_id})
+            if not ran_any_cleanup:
+                return
             try:
-                from backend.utils.telemetry import run_usage_log_cleanup
+                from backend.core.clickhouse import get_clickhouse_client, maintain_clickhouse_system_tables
 
-                run_usage_log_cleanup(service_id)
+                client = get_clickhouse_client()
+                if client is not None:
+                    maintain_clickhouse_system_tables(client)
             except Exception:
-                _worker_logger.debug("periodic usage log cleanup failed", extra={"service_id": service_id})
-        try:
-            from backend.core.clickhouse import get_clickhouse_client, maintain_clickhouse_system_tables
-
-            client = get_clickhouse_client()
-            if client is not None:
-                maintain_clickhouse_system_tables(client)
-        except Exception:
-            _worker_logger.debug("periodic clickhouse system tables maintenance failed")
+                _worker_logger.debug("periodic clickhouse system tables maintenance failed")
 
     def _has_full_page(self, results: tuple[WorkerPageResult, ...]) -> bool:
         if not self._coordinators:
@@ -268,9 +445,25 @@ class HighScaleWorkerLoop:
         self._stop_event.set()
 
 
-def build_worker_from_environment() -> HighScaleWorkerLoop:
+def _credential_signature(cfg: Mapping[str, Any] | None) -> tuple[str, str, str, str, str]:
+    if not isinstance(cfg, Mapping):
+        return ("", "", "", "", "")
+    prefix_val = cfg.get("fos_prefix")
+    if prefix_val is None:
+        prefix_val = cfg.get("prefix")
+    return (
+        str(cfg.get("fos_access_key_id") or ""),
+        str(cfg.get("fos_secret_access_key") or ""),
+        str(cfg.get("fos_bucket") or ""),
+        str(prefix_val or ""),
+        str(cfg.get("fos_region") or ""),
+    )
+
+
+def build_worker_from_environment(worker_suffix: str = "") -> HighScaleWorkerLoop:
     """Build the durable FOS → archive → ClickHouse worker from process config."""
-    from backend.core.duckdb import _get_fos_client, get_source_for_service
+    from backend.core.fos_client import _get_fos_client, clear_fos_client, get_source_for_service
+    from backend.core.metadata.base import ensure_pg_schema
     from backend.high_scale.ingest_controller import (
         AggregateBatchAdapter,
         HighScaleIngestController,
@@ -282,8 +475,6 @@ def build_worker_from_environment() -> HighScaleWorkerLoop:
 
     validate_mock_modes()
     high_scale_config = from_environment()
-    if not high_scale_config.enabled:
-        raise RuntimeError("high-scale worker requires HIGH_SCALE_ENABLED=1")
     topology = high_scale_config.topology_profile()
     _worker_logger.info(
         "high_scale.topology_profile",
@@ -295,22 +486,26 @@ def build_worker_from_environment() -> HighScaleWorkerLoop:
             "shard_count": topology.shard_count,
         },
     )
-    service_ids = _csv_env("HIGH_SCALE_SERVICE_IDS")
+    ensure_pg_schema()
+    explicit_service_ids = _csv_env("HIGH_SCALE_SERVICE_IDS")
+    service_ids = explicit_service_ids
     if not service_ids:
         service_ids = tuple(
             cfg["service_id"] for cfg in app_config.list_configs() if isinstance(cfg, dict) and cfg.get("service_id")
         )
     if not service_ids:
         raise ValueError("HIGH_SCALE_SERVICE_IDS is required (none found in configs/)")
-    worker_id = (
+    base_worker_id = (
         os.getenv("HIGH_SCALE_WORKER_ID", "").strip()
         or os.getenv("POD_NAME", "").strip()
         or f"high-scale-{os.getpid()}"
     )
+    worker_id = f"{base_worker_id}{worker_suffix}"
     page_size = int(os.getenv("HIGH_SCALE_PAGE_SIZE", "100"))
     lease_seconds = float(os.getenv("HIGH_SCALE_LEASE_SECONDS", "300"))
     object_concurrency = int(os.getenv("HIGH_SCALE_OBJECT_CONCURRENCY", "4"))
     interval_seconds = float(os.getenv("HIGH_SCALE_WORKER_INTERVAL_SECONDS", "2"))
+    discovery_interval_seconds = float(os.getenv("HIGH_SCALE_DISCOVERY_INTERVAL_SECONDS", "2.0"))
     domains = tuple(_csv_env("HIGH_SCALE_DOMAINS") or ("request", "rum_vitals", "rum_errors"))
     control = PostgresControlPlane()
     control.create_schema()
@@ -329,15 +524,21 @@ def build_worker_from_environment() -> HighScaleWorkerLoop:
         aggregates = None
     deletion_enabled = os.getenv("HIGH_SCALE_DELETION_ENABLED", "1").strip().lower() in {"1", "true", "yes", "on"}
     deletion_sweep_limit = int(os.getenv("HIGH_SCALE_DELETION_SWEEP_LIMIT", "100"))
+    deletion_sweep_interval = float(os.getenv("HIGH_SCALE_DELETION_SWEEP_INTERVAL_SECONDS", "15.0"))
     deletion_grace = int(os.getenv("HIGH_SCALE_DELETION_GRACE_SECONDS", "900"))
+    defer_archive_flush = os.getenv("HIGH_SCALE_DEFER_ARCHIVE_FLUSH", "1").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
     archive_prefix = os.getenv("HIGH_SCALE_ARCHIVE_PREFIX", "high-scale/archive")
-    coordinators: list[HighScaleWorkerCoordinator] = []
-    sweepers: list[HighScaleDeletionSweeper | None] = []
-    for service_id in service_ids:
-        source = get_source_for_service(service_id)
-        if source is None:
-            raise ValueError(f"no configured FOS source for high-scale service {service_id}")
-        fos_client = _get_fos_client(source)
+    publication_reaper = reaper_from_environment(control, clickhouse)
+
+    def _build_service_bindings(
+        service_id: str, source: Mapping[str, Any]
+    ) -> tuple[HighScaleWorkerCoordinator, HighScaleDeletionSweeper | None]:
+        fos_client = _get_fos_client(dict(source))
         bucket = source.get("bucket")
         if not isinstance(bucket, str) or not bucket:
             raise ValueError(f"FOS bucket is missing for high-scale service {service_id}")
@@ -352,44 +553,123 @@ def build_worker_from_environment() -> HighScaleWorkerLoop:
             worker_id=worker_id,
             lease_seconds=lease_seconds,
             deletion_grace_seconds=deletion_grace,
+            defer_archive_flush=defer_archive_flush,
         )
-        coordinators.append(
-            HighScaleWorkerCoordinator(
-                lister=S3SourceObjectLister(fos_client, bucket=bucket, prefix=str(source.get("prefix") or "")),
-                reader=S3SourceObjectReader(fos_client, bucket=bucket),
-                controller=controller,
-                ownership=control,
-                ledger=control,
-                worker_id=worker_id,
-                control_plane=control,
-                page_size=page_size,
-                lease_seconds=lease_seconds,
-                object_concurrency=object_concurrency,
-            )
+        coordinator_obj = HighScaleWorkerCoordinator(
+            lister=S3SourceObjectLister(fos_client, bucket=bucket, prefix=str(source.get("prefix") or "")),
+            reader=S3SourceObjectReader(fos_client, bucket=bucket),
+            controller=controller,
+            ownership=control,
+            ledger=control,
+            worker_id=worker_id,
+            control_plane=control,
+            page_size=page_size,
+            lease_seconds=lease_seconds,
+            object_concurrency=object_concurrency,
+            min_discovery_interval_seconds=discovery_interval_seconds,
         )
+        sweeper_obj: HighScaleDeletionSweeper | None = None
         if deletion_enabled:
             deletion_ledger = PostgresDeletionLedger(control)
             deletion_controller = DeletionController(
                 S3ObjectStore(fos_client, bucket=bucket), archive, deletion_ledger, ownership=deletion_ledger
             )
-            sweepers.append(
-                HighScaleDeletionSweeper(
-                    control=control,
-                    controller=deletion_controller,
-                    archive_expirer=HighScaleArchiveExpirer(control=control, archive=archive),
-                )
+            sweeper_obj = HighScaleDeletionSweeper(
+                control=control,
+                controller=deletion_controller,
+                archive_expirer=HighScaleArchiveExpirer(control=control, archive=archive),
+                publication_reaper=publication_reaper,
+                min_sweep_interval_seconds=deletion_sweep_interval,
             )
+        return coordinator_obj, sweeper_obj
+
+    bindings_by_service: dict[
+        str, tuple[tuple[str, str, str, str, str], HighScaleWorkerCoordinator, HighScaleDeletionSweeper | None]
+    ] = {}
+    coordinators: list[HighScaleWorkerCoordinator] = []
+    sweepers: list[HighScaleDeletionSweeper | None] = []
+    for service_id in service_ids:
+        source = get_source_for_service(service_id)
+        if source is None:
+            raise ValueError(f"no configured FOS source for high-scale service {service_id}")
+        try:
+            cfg = app_config.load_config(service_id)
+        except Exception:
+            cfg = None
+        coord_obj, sweeper_obj = _build_service_bindings(service_id, source)
+        bindings_by_service[service_id] = (_credential_signature(cfg), coord_obj, sweeper_obj)
+        coordinators.append(coord_obj)
+        sweepers.append(sweeper_obj)
+
+    def _refresh_bindings() -> (
+        tuple[
+            tuple[tuple[str, HighScaleWorkerCoordinator], ...],
+            tuple[tuple[str, HighScaleDeletionSweeper | None], ...],
+        ]
+        | None
+    ):
+        if explicit_service_ids:
+            target_cfgs: dict[str, dict[str, Any] | None] = {
+                sid: app_config.load_config(sid) for sid in explicit_service_ids
+            }
+            target_ids = explicit_service_ids
         else:
-            sweepers.append(None)
+            all_cfgs = [cfg for cfg in app_config.list_configs() if isinstance(cfg, dict) and cfg.get("service_id")]
+            target_cfgs = {str(cfg["service_id"]): cfg for cfg in all_cfgs}
+            target_ids = tuple(target_cfgs.keys())
+        if not target_ids:
+            return None
+
+        changed = set(target_ids) != set(bindings_by_service)
+        new_bindings: dict[
+            str, tuple[tuple[str, str, str, str, str], HighScaleWorkerCoordinator, HighScaleDeletionSweeper | None]
+        ] = {}
+        for sid in target_ids:
+            cfg = target_cfgs.get(sid)
+            sig = _credential_signature(cfg)
+            existing = bindings_by_service.get(sid)
+            if existing is not None and existing[0] == sig:
+                new_bindings[sid] = existing
+                continue
+            clear_fos_client(sid)
+            source = app_config.config_to_source(cfg) if cfg is not None else get_source_for_service(sid)
+            if source is None or not source.get("bucket"):
+                if existing is not None:
+                    new_bindings[sid] = existing
+                continue
+            if existing is None:
+                control.initialize_owner(sid, owner="high_scale", source_cursor=initial_cursor)
+            coord_obj, sweeper_obj = _build_service_bindings(sid, source)
+            new_bindings[sid] = (sig, coord_obj, sweeper_obj)
+            changed = True
+
+        if not changed:
+            return None
+        bindings_by_service.clear()
+        bindings_by_service.update(new_bindings)
+        return (
+            tuple((sid, bindings_by_service[sid][1]) for sid in bindings_by_service),
+            tuple((sid, bindings_by_service[sid][2]) for sid in bindings_by_service),
+        )
+
     pages_per_tick = int(os.getenv("HIGH_SCALE_PAGES_PER_TICK", "0") or "0") or None
+    publication_retry_interval = float(os.getenv("HIGH_SCALE_PUBLICATION_RETRY_INTERVAL_SECONDS", "30"))
+    publication_retry_limit = int(os.getenv("HIGH_SCALE_PUBLICATION_RETRY_LIMIT", "4"))
+    refresh_interval_seconds = float(os.getenv("HIGH_SCALE_CONFIG_REFRESH_SECONDS", "30"))
     return _MultiServiceWorkerLoop(
         coordinators=tuple(zip(service_ids, coordinators, strict=True)),
         deletion_sweepers=tuple(zip(service_ids, sweepers, strict=True)),
         deletion_sweep_limit=deletion_sweep_limit,
+        publication_reaper=publication_reaper,
+        control_plane=control,
         domains=domains,
         interval_seconds=interval_seconds,
         pages_per_tick=pages_per_tick,
         service_weights=_weights_from_env(),
+        publication_retry_interval_seconds=publication_retry_interval,
+        publication_retry_limit=publication_retry_limit,
+        refresh_fn=_refresh_bindings,
+        refresh_interval_seconds=refresh_interval_seconds,
     )
 
 
@@ -401,6 +681,12 @@ def _csv_env(name: str) -> tuple[str, ...]:
 
 
 def main() -> int:
+    with closing_pg_pool():
+        return _main()
+
+
+def _main() -> int:
+    os.environ.setdefault("METADATA_PG_POOL_MAX", "8")
     if os.environ.get("OTEL_EXPORTER") == "prometheus":
         try:
             from prometheus_client import start_http_server
@@ -413,6 +699,16 @@ def main() -> int:
     parser.add_argument("--once", action="store_true", help="process one bounded page per service and domain")
     parser.add_argument("--iterations", type=int, default=None)
     args = parser.parse_args()
+    worker_threads = max(1, int(os.getenv("HIGH_SCALE_WORKER_THREADS", "1") or "1"))
+    if worker_threads > 1 and not args.once and args.iterations is None:
+        bg_threads: list[Thread] = []
+        for idx in range(1, worker_threads):
+            loop_worker = build_worker_from_environment(worker_suffix=f"-t{idx}")
+            t = Thread(target=loop_worker.run, name=f"hs-worker-{idx}", daemon=True)
+            t.start()
+            bg_threads.append(t)
+        build_worker_from_environment(worker_suffix="-t0").run()
+        return 0
     build_worker_from_environment().run(max_iterations=1 if args.once else args.iterations)
     return 0
 

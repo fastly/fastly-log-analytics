@@ -161,13 +161,28 @@ class DeletionController:
                     eligible_keys.append(key)
         if not eligible_keys:
             return []
-        authorized_keys: list[str] = []
-        for key in eligible_keys:
-            with contextlib.suppress(ValueError):
-                self._ledger.authorize_source_delete(
-                    service_id, key, manifest.manifest_id, current_owner_epoch=current_owner_epoch
+        authorize_batch = getattr(type(self._ledger), "authorize_source_deletes_batch", None)
+        if callable(authorize_batch):
+            try:
+                authorized_keys = list(
+                    self._ledger.authorize_source_deletes_batch(  # type: ignore[attr-defined]
+                        service_id,
+                        eligible_keys,
+                        manifest.manifest_id,
+                        current_owner_epoch=current_owner_epoch,
+                        now=observed,
+                    )
                 )
-                authorized_keys.append(key)
+            except ValueError:
+                authorized_keys = []
+        else:
+            authorized_keys = []
+            for key in eligible_keys:
+                with contextlib.suppress(ValueError):
+                    self._ledger.authorize_source_delete(
+                        service_id, key, manifest.manifest_id, current_owner_epoch=current_owner_epoch
+                    )
+                    authorized_keys.append(key)
         if not authorized_keys:
             return []
 
@@ -185,10 +200,22 @@ class DeletionController:
                 results = list(executor.map(_delete_from_store, authorized_keys))
         store_deleted = [k for k, ok in results if ok]
         deleted: list[str] = []
-        for key in store_deleted:
+        mark_batch = getattr(type(self._ledger), "mark_sources_deleted_batch", None)
+        if store_deleted and callable(mark_batch):
             with contextlib.suppress(Exception):
-                self._mark_ledger_deleted(service_id, key, manifest.manifest_id, current_owner_epoch)
-                deleted.append(key)
+                deleted = list(
+                    self._ledger.mark_sources_deleted_batch(  # type: ignore[attr-defined]
+                        service_id,
+                        store_deleted,
+                        manifest.manifest_id,
+                        current_owner_epoch=current_owner_epoch,
+                    )
+                )
+        else:
+            for key in store_deleted:
+                with contextlib.suppress(Exception):
+                    self._mark_ledger_deleted(service_id, key, manifest.manifest_id, current_owner_epoch)
+                    deleted.append(key)
         if source_keys is None and len(deleted) >= len(target_keys):
             self._verified_manifests.discard(manifest.manifest_id)
         return deleted
@@ -204,22 +231,46 @@ class PostgresDeletionLedger:
     def get(self, service_id: str) -> Any:
         return self._control.owner(service_id)
 
+    def _promote_manifest(self, archive_manifest_id: str, current_owner_epoch: int) -> None:
+        if archive_manifest_id in self._promoted_manifests:
+            return
+        with contextlib.suppress(ValueError):
+            self._control.transition_archive_manifest(
+                archive_manifest_id,
+                expected_state=ArchiveState.MANIFEST_COMMITTED,
+                next_state=ArchiveState.DELETION_ELIGIBLE,
+                expected_owner_epoch=current_owner_epoch,
+            )
+        if len(self._promoted_manifests) >= 4096:
+            self._promoted_manifests.clear()
+        self._promoted_manifests.add(archive_manifest_id)
+
     def authorize_source_delete(
         self, service_id: str, object_key: str, archive_manifest_id: str, *, current_owner_epoch: int
     ) -> Any:
-        if archive_manifest_id not in self._promoted_manifests:
-            with contextlib.suppress(ValueError):
-                self._control.transition_archive_manifest(
-                    archive_manifest_id,
-                    expected_state=ArchiveState.MANIFEST_COMMITTED,
-                    next_state=ArchiveState.DELETION_ELIGIBLE,
-                    expected_owner_epoch=current_owner_epoch,
-                )
-            if len(self._promoted_manifests) >= 4096:
-                self._promoted_manifests.clear()
-            self._promoted_manifests.add(archive_manifest_id)
+        self._promote_manifest(archive_manifest_id, current_owner_epoch)
         return self._control.authorize_source_delete(
             service_id, object_key, manifest_id=archive_manifest_id, expected_owner_epoch=current_owner_epoch
+        )
+
+    def authorize_source_deletes_batch(
+        self,
+        service_id: str,
+        object_keys: list[str],
+        archive_manifest_id: str,
+        *,
+        current_owner_epoch: int,
+        now: datetime | None = None,
+    ) -> list[str]:
+        self._promote_manifest(archive_manifest_id, current_owner_epoch)
+        return list(
+            self._control.authorize_source_deletes_batch(
+                service_id,
+                object_keys,
+                manifest_id=archive_manifest_id,
+                expected_owner_epoch=current_owner_epoch,
+                now=now,
+            )
         )
 
     def mark_source_deleted(
@@ -230,6 +281,26 @@ class PostgresDeletionLedger:
         )
         self._control.mark_source_deleted(
             service_id, object_key, manifest_id=archive_manifest_id, expected_owner_epoch=owner_epoch
+        )
+
+    def mark_sources_deleted_batch(
+        self,
+        service_id: str,
+        object_keys: list[str],
+        archive_manifest_id: str,
+        *,
+        current_owner_epoch: int | None = None,
+    ) -> list[str]:
+        owner_epoch = (
+            current_owner_epoch if current_owner_epoch is not None else self._control.owner(service_id).owner_epoch
+        )
+        return list(
+            self._control.mark_sources_deleted_batch(
+                service_id,
+                object_keys,
+                manifest_id=archive_manifest_id,
+                expected_owner_epoch=owner_epoch,
+            )
         )
 
 
@@ -265,8 +336,18 @@ class HighScaleArchiveExpirer:
         retention = {
             d: (days + self.MARGIN_DAYS if days > 0 else 0) for d, days in self._retention_loader(service_id).items()
         }
+        try:
+            svc_cfg = config.load_config(service_id)
+        except Exception:
+            svc_cfg = None
+        include_retained_sources = not config.resolve_raw_delete_after(svc_cfg)
+        manifests = (
+            self._control.expirable_archive_manifests(service_id, retention, limit=limit, include_retained_sources=True)
+            if include_retained_sources
+            else self._control.expirable_archive_manifests(service_id, retention, limit=limit)
+        )
         expired = 0
-        for manifest in self._control.expirable_archive_manifests(service_id, retention, limit=limit):
+        for manifest in manifests:
             try:
                 self._archive.expire(manifest)
                 self._control.mark_archive_expired(manifest.manifest_id)
@@ -292,19 +373,48 @@ class HighScaleDeletionSweeper:
     """Periodically deletes raw source objects whose archive is durably verified and whose grace period has elapsed."""
 
     def __init__(
-        self, *, control: Any, controller: DeletionController, archive_expirer: HighScaleArchiveExpirer | None = None
+        self,
+        *,
+        control: Any,
+        controller: DeletionController,
+        archive_expirer: HighScaleArchiveExpirer | None = None,
+        publication_reaper: Any | None = None,
+        min_sweep_interval_seconds: float = 0.0,
     ) -> None:
         self._control = control
         self._controller = controller
         self._archive_expirer = archive_expirer
+        self._publication_reaper = publication_reaper
+        self._min_sweep_interval_seconds = float(min_sweep_interval_seconds)
 
     def sweep(self, *, service_id: str, limit: int = 100, now: datetime | None = None) -> DeletionSweepResult:
+        if self._min_sweep_interval_seconds > 0 and (
+            getattr(type(self._control), "try_acquire_discovery_slot", None) is not None
+            or "try_acquire_discovery_slot" in vars(self._control)
+        ):
+            if not self._control.try_acquire_discovery_slot(
+                service_id,
+                "__deletion_sweep__",
+                min_interval_seconds=self._min_sweep_interval_seconds,
+            ):
+                return DeletionSweepResult(0, 0)
         result = self._sweep_sources(service_id=service_id, limit=limit, now=now)
         if self._archive_expirer is not None:
             self._archive_expirer.expire(service_id, limit=limit)
+        if self._publication_reaper is not None:
+            try:
+                self._publication_reaper.maybe_reap(service_id)
+            except Exception:
+                logger.warning("high-scale publication reaper failed; retrying next sweep", exc_info=True)
         return result
 
     def _sweep_sources(self, *, service_id: str, limit: int = 100, now: datetime | None = None) -> DeletionSweepResult:
+        try:
+            svc_cfg = config.load_config(service_id)
+        except Exception:
+            svc_cfg = None
+        if not config.resolve_raw_delete_after(svc_cfg):
+            return DeletionSweepResult(0, 0)
         manifest_to_keys: dict[str, list[str]] = {}
         for source in self._control.deletable_sources(service_id, limit=limit):
             manifest_id = getattr(source, "archive_manifest_id", None)

@@ -6,21 +6,13 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, RootModel
 
+from backend.core.service_defaults import (
+    DEFAULT_SNAPSHOT_INTERVAL_MINUTES,
+    SnapshotIntervalMinutes,
+)
 from backend.models.common.base import PassthroughModel, WireSafeModel
 
 # ── Control Room Models (folded from control_room.py) ─────────────────────────
-
-
-class MutationStub(BaseModel):
-    """Generic request body for Phase 0 mutation stubs."""
-
-    action: str = ""
-    payload: dict[str, Any] = {}
-
-
-class ControlRoomActionResponse(WireSafeModel):
-    status: str | None = None
-    message: str | None = None
 
 
 class CorrelateRequest(BaseModel):
@@ -29,35 +21,8 @@ class CorrelateRequest(BaseModel):
     limit: int = Field(default=10, ge=1, le=100)
 
 
-class WizardStepRequest(BaseModel):
-    """Request body for recording a wizard step completion."""
-
-    step: str
-    details: dict[str, Any] = {}
-
-
-class ControlRoomTabResponse(WireSafeModel):
-    """Canned per-tab payload (``TAB_STUBS``); the metric keys differ per tab."""
-
-    tab: str
-    status: str | None = None
-
-
 class RealtimeSeedResponse(WireSafeModel):
     ticks: list[dict[str, Any]]
-
-
-class LogFieldAuditFeature(WireSafeModel):
-    name: str
-    required_fields: list[str]
-    status: str
-    missing_fields: list[str]
-
-
-class LogFieldAuditResponse(WireSafeModel):
-    service_id: str
-    enabled_fields: list[str]
-    features: list[LogFieldAuditFeature]
 
 
 class CorrelatorTopRow(WireSafeModel):
@@ -76,27 +41,7 @@ class CorrelateResponse(WireSafeModel):
     freshness: CorrelatorFreshness
 
 
-class WizardStateResponse(WireSafeModel):
-    service_id: str
-    completed_steps: list[str]
-    is_complete: bool
-
-
-class WizardStepResponse(WireSafeModel):
-    recorded: bool
-    step: str
-
-
 # ── Provisioning Models (folded from provision.py) ────────────────────────────
-
-
-class CheckFosRequest(BaseModel):
-    """Body for ``POST /api/provision/check-fos``."""
-
-    bucket: str
-    region: str
-    access_key: str
-    secret_key: str
 
 
 class ProvisionExecuteRequest(BaseModel):
@@ -107,7 +52,7 @@ class ProvisionExecuteRequest(BaseModel):
     service_name: str | None = None
     endpoint_name: str = "Fastly Object Storage Logs"
     fos_region: str = "us-east-1"
-    fos_bucket_name: str
+    fos_bucket_name: str = ""
     fos_prefix: str = ""
     sample_rate: str = "100"
     edge_only: bool = True
@@ -118,10 +63,9 @@ class ProvisionExecuteRequest(BaseModel):
     cdn_shield: str = "none"
     enable_cron_sync: bool = True
     delete_after: bool = True
-    commit_interval_mins: int = 5
-    enable_cron_compact: bool = True
     log_retention_days: int = 30
     rum_retention_days: int = 30
+    snapshot_interval_minutes: SnapshotIntervalMinutes = DEFAULT_SNAPSHOT_INTERVAL_MINUTES
     log_fields: str | None = None
     cmcd_enabled: bool = False
     cmcd_mode: str | None = None
@@ -131,6 +75,10 @@ class ProvisionExecuteRequest(BaseModel):
     rum_log_period: str | None = None
     faro_version: str | None = None
     rum_custom_condition: str | None = None
+    bucket_generated: bool = True
+    cdn_domain_generated: bool = False
+    ngwaf_workspace_id: str | None = None
+    terraform_managed: bool = False
 
 
 class ProvisionValidateRequest(BaseModel):
@@ -194,13 +142,19 @@ class RumSettingsUpdateRequest(BaseModel):
     capture_performance: bool = True
     capture_errors: bool = True
     capture_events: bool = True
+    capture_resources: bool = True
+    sample_rate: float = Field(default=1.0, ge=0.01, le=1.0)
+    error_sample_rate: float = Field(default=1.0, ge=0.01, le=1.0)
+    resource_sample_rate: float = Field(default=0.1, ge=0.01, le=1.0)
     custom_condition: str = ""
+    faro_version: str | None = None
+    log_period: int | None = Field(default=None, ge=1, le=3600)
+    retention_days: int | None = Field(default=None, ge=0, le=3650)
     token: str = ""
 
 
 class ProvisionConfigRequest(PassthroughModel):
-    """Body shape shared by ``/provision/terraform/preview``,
-    ``/provision/terraform/export``, and ``/provision/ingest``."""
+    """Body shape shared by ``/provision/terraform/preview`` and ``/provision/terraform/export``."""
 
     token: str | None = None
     service_id: str | None = None
@@ -210,12 +164,11 @@ class ProvisionConfigRequest(PassthroughModel):
     fos_region: str | None = None
     fos_bucket_name: str | None = None
     fos_prefix: str | None = None
-    fos_access_key: str | None = None
-    fos_secret_key: str | None = None
     sample_rate: str | int | None = None
     edge_only: bool | None = None
     custom_condition: str | None = None
     log_period: str | int | None = None
+    rum_log_period: str | int | None = None
     cdn_service_name: str | None = None
     cdn_prefix: str | None = None
     cdn_url: str | None = None
@@ -223,12 +176,17 @@ class ProvisionConfigRequest(PassthroughModel):
     cdn_secret: str | None = None
     enable_cron_sync: bool | None = None
     delete_after: bool | None = None
-    commit_interval_mins: int | None = None
-    enable_cron_compact: bool | None = None
     log_retention_days: int | None = None
+    snapshot_interval_minutes: SnapshotIntervalMinutes | None = None
     log_fields: str | dict[str, Any] | None = None
     logging_enabled: bool | None = None
     rum_enabled: bool | None = None
+    rum_custom_condition: str | None = None
+    faro_version: str | None = None
+    cmcd_enabled: bool | None = None
+    cmcd_mode: str | None = None
+    cmcd_version: int | None = None
+    service_only: bool = True
 
 
 class ProvisionTokenInfo(PassthroughModel):
@@ -260,26 +218,6 @@ class ProvisionCheckDomainResponse(PassthroughModel):
     available: bool | None = None
     reason: str | None = None
     note: str | None = None
-
-
-class ProvisionCheckFosResponse(PassthroughModel):
-    ok: bool | None = None
-    error: str | None = None
-
-
-class ProvisionIngestResponse(PassthroughModel):
-    ok: bool | None = None
-    service_id: str | None = None
-
-
-class ProvisionCheckConfigItem(PassthroughModel):
-    ok: bool
-    details: str
-
-
-class ProvisionCheckConfigResponse(PassthroughModel):
-    logging_service: ProvisionCheckConfigItem
-    cdn_service: ProvisionCheckConfigItem
 
 
 class NgwafWorkspace(PassthroughModel):

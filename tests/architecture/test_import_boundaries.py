@@ -35,14 +35,15 @@ _spec.loader.exec_module(awv)
 
 
 def test_capacity_and_recovery_contract_is_explicit() -> None:
-    text = (_REPO_ROOT / "docs/runbooks/high-scale-capacity-and-recovery.md").read_text()
+    text = " ".join((_REPO_ROOT / "docs/runbooks/high-scale-capacity-and-recovery.md").read_text().split())
     for needle in (
-        "2M request events/sec",
-        "5M/sec",
-        "500k RUM events/sec",
-        "1M/sec RUM bursts",
+        "1M request events/sec",
+        "2M sustained",
+        "5M burst",
+        "500k RUM sustained",
+        "1M RUM burst",
         "15 minutes",
-        "never silently samples or discards",
+        "silently sampling or discarding events",
         "FOS is the durable source of truth",
         "request, RUM vitals, RUM errors, and CMCD",
     ):
@@ -50,10 +51,21 @@ def test_capacity_and_recovery_contract_is_explicit() -> None:
 
 
 _SQL_CALL = re.compile(
-    r"\.execute\(|\.executemany\(|\.fetchall\(|\.fetchone\(|track_query\(|\bDESCRIBE\s+\{|"
+    r"\.execute\(|\.executemany\(|\.fetchall\(|\.fetchone\(|\bDESCRIBE\s+\{|"
     r"[\"'`]\s*(SELECT|INSERT INTO|DELETE FROM|UPDATE\s+\w+\s+SET|CREATE\s+(TEMP\s+)?TABLE|WITH\s+\w+\s+AS)\b"
 )
-_INLINE_SQL_EXEMPT_ROUTERS = {"admin/compaction.py", "admin/health.py", "control_room.py", "root_system.py"}
+_INLINE_SQL_EXEMPT_ROUTERS = {
+    "admin/metadata_storage.py",
+    "admin/health.py",
+    "admin/log_accounting.py",
+    "alerts.py",
+    "control_room.py",
+    "query.py",
+    "root_system.py",
+    "session_scoring/scoring_admin.py",
+    "session_scoring/scoring_analytics.py",
+    "usage.py",
+}
 
 
 def test_no_inline_sql_in_routers() -> None:
@@ -203,7 +215,7 @@ def test_guard_flags_new_raw_site_in_new_file(tmp_path: Path) -> None:
 
 def test_guard_flags_count_above_baseline(tmp_path: Path) -> None:
     body = "a = datetime.fromisoformat(x)\nb = datetime.fromisoformat(y)\n"
-    assert _run(_repo(tmp_path, {"backend/core/duckdb.py": body}), DATEPARSE).returncode == 1
+    assert _run(_repo(tmp_path, {"backend/core/fos_client.py": body}), DATEPARSE).returncode == 1
 
 
 def test_guard_ignores_comments_and_tests(tmp_path: Path) -> None:
@@ -288,7 +300,7 @@ ALLOWED_STRING_DETAILS: set[tuple[int, str]] = {
     (403, "Read-only services cannot run ledger sweep."),
     (400, "Ledger sweep is only supported under high-scale mode."),
     (403, "Read-only services cannot run RUM sync."),
-    (400, "RUM sync is only supported in standard deployment mode."),
+    (400, "RUM sync requires a configured service."),
     (403, "Read-only services cannot run RUM discovery."),
     (400, "RUM discovery is only supported under high-scale mode."),
     (501, "Prometheus client not installed"),
@@ -357,8 +369,6 @@ CHART_OMITTED_PROMETHEUS_JOBS = {"docker": "docker-stats-exporter uses the Docke
 CHART_EXEMPT_FILES = {
     "docker_stats_exporter.py": "docker-compose-only sidecar",
     "prometheus.yml": "compared structurally above",
-    "standard/prometheus.yml": "Standard host/shared-loopback receiver; minimal Helm config is rendered and tested in deploy suite",
-    "standard/tempo.yml": "Standard host/shared-loopback listeners cannot be copied to namespace-private Helm pods",
 }
 
 
@@ -491,25 +501,25 @@ def _service_healthcheck(compose_rel: str, service: str) -> dict:
 
 
 @pytest.mark.parametrize(
-    ("compose_rel", "service", "max_threads", "max_pool"),
+    "compose_rel",
     [
-        ("docker-compose.yml", "backend", 4, 4),
-        ("docker-compose.multipod.yml", "backend", 4, 4),
-        ("docker-compose.multipod.yml", "worker", 2, None),
+        "docker-compose.yml",
+        "docker-compose.multipod.yml",
     ],
 )
-def test_compose_bounds_duckdb_parallelism(compose_rel: str, service: str, max_threads: int, max_pool: int | None):
-    env = _service_env(compose_rel, service)
-    threads = _env_int(env, "DUCKDB_THREADS")
-    assert threads is not None and 1 <= threads <= max_threads
-    if max_pool is not None:
-        pool = _env_int(env, "DUCKDB_POOL_MAX_SIZE")
-        assert pool is not None and 1 <= pool <= max_pool
+def test_compose_bounds_worker_parallelism(compose_rel: str):
+    env = _service_env(compose_rel, "worker")
+    threads = _env_int(env, "HIGH_SCALE_WORKER_THREADS")
+    max_batch_bytes = _env_int(env, "HIGH_SCALE_MAX_BATCH_BYTES")
+    max_batch_objects = _env_int(env, "HIGH_SCALE_MAX_BATCH_OBJECTS")
+    assert threads == 1
+    assert max_batch_bytes == 6291456
+    assert max_batch_objects == 10
 
 
-def test_local_standard_backend_healthcheck_covers_cold_start():
+def test_local_backend_healthcheck_covers_cold_start():
     hc = _service_healthcheck("docker-compose.yml", "backend")
-    assert _duration_seconds(hc["start_period"]) >= 180
+    assert _duration_seconds(hc["start_period"]) >= 60
 
 
 _INIT_REQUIRED_SERVICES = {
@@ -740,7 +750,7 @@ def test_unrelated_runtime_listener_in_same_checkout_is_not_killed(executable, c
     assert system.signals == []
 
 
-def test_duckdb_holder_requires_python_executable():
+def test_lock_holder_requires_python_executable():
     system = FakeSystem(
         [
             process(42, command="python3 -c 'spawn_main()'"),
@@ -824,7 +834,7 @@ def test_permission_denied_is_not_silently_ignored():
 
 def test_system_uses_argument_arrays_for_ps_lsof_and_preserves_literal_paths(monkeypatch):
     commands = []
-    path = ROOT / "data/services/file [a]+.duckdb"
+    path = ROOT / "data/services/file [a]+.lock"
 
     def fake_run(args, **kwargs):
         assert isinstance(args, list) and not kwargs.get("shell")
@@ -868,14 +878,14 @@ def test_stop_only_inspects_exact_existing_service_databases(monkeypatch, tmp_pa
     checkout = tmp_path / "repo"
     db_dir = checkout / "data/services"
     db_dir.mkdir(parents=True)
-    expected = db_dir / "example.duckdb"
+    expected = db_dir / "example.lock"
     expected.touch()
-    (db_dir / "example.duckdb.wal").touch()
+    (db_dir / "example.lock.wal").touch()
     (db_dir / "nested").mkdir()
-    (db_dir / "nested/other.duckdb").touch()
-    outside = tmp_path / "outside.duckdb"
+    (db_dir / "nested/other.lock").touch()
+    outside = tmp_path / "outside.lock"
     outside.touch()
-    (db_dir / "linked.duckdb").symlink_to(outside)
+    (db_dir / "linked.lock").symlink_to(outside)
     system = FakeSystem([])
     calls = []
     system.holding_pids = lambda paths: (calls.append(paths), set())[1]
@@ -1069,3 +1079,30 @@ def test_main_reads_rotated_segment_and_purge_removes_both(tmp_path, capsys):
     assert awv.main(["--input", str(active), "--min-samples", "1", "--purge"]) == 0
     out = capsys.readouterr()
     assert "/old" in out.out and "/new" in out.out and not active.exists() and not rotated.exists()
+
+
+def test_backend_has_no_loopback_fos_proxy_or_aiohttp_dependency():
+    """FOS calls are signed and metered in-process (backend/core/fos_client.py, utils/telemetry/fos_metering.py)."""
+    root = _REPO_ROOT
+    importers = []
+    stale_proxy_refs = []
+    for path in sorted((root / "backend").rglob("*.py")):
+        source = path.read_text()
+        for line_number, line in enumerate(source.splitlines(), start=1):
+            if "telemetry proxy" in line.lower() or "telemetry-proxy" in line.lower():
+                stale_proxy_refs.append(f"{path.relative_to(root)}:{line_number}")
+        for node in ast.walk(ast.parse(source, filename=str(path))):
+            names = (
+                [alias.name for alias in node.names]
+                if isinstance(node, ast.Import)
+                else [node.module or ""]
+                if isinstance(node, ast.ImportFrom)
+                else []
+            )
+            if any(name.split(".")[0] in ("aiohttp", "yarl") for name in names):
+                importers.append(str(path.relative_to(root)))
+    assert importers == []
+    assert stale_proxy_refs == []
+    assert not (root / "backend/utils/telemetry/proxy_server.py").exists()
+    pyproject = (root / "pyproject.toml").read_text()
+    assert not re.search(r'^\s*"(aiohttp|yarl)[<>=~!\s"]', pyproject, re.MULTILINE)

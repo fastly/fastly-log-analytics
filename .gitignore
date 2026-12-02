@@ -1,8 +1,5 @@
 .env
-.env.deploy.local
 setup-state.json
-*.duckdb
-*.duckdb.wal
 /configs/*
 # Keep the configs/ directory present on a fresh clone so "drop a JSON
 # config here" works without a manual mkdir; the dir's real contents stay
@@ -14,6 +11,7 @@ setup-state.json
 __pycache__/
 *.pyc
 .venv/
+/build/
 dist/
 *.egg-info/
 .DS_Store
@@ -26,7 +24,6 @@ dist/
 .trail/
 gemini.md
 SYSTEM.md
-DEPLOYMENT.md
 local-docs/*
 pending-docs/*
 .superpowers/
@@ -85,17 +82,20 @@ compute/scorer/matrix.json
 compute/scorer/matrix_*.json
 
 # Rust build artifacts.
+compute/target/
 compute/scorer/target/
 compute/scorer/bin/
 compute/scorer/pkg/
+compute/cloud/target/
+compute/cloud/bin/
+compute/cloud/pkg/
+target/release-cache/
+/target/
+frontend/public/duckdb/
+frontend/out/
+/.worktrees/
 
-# Per-deployment secrets: AES cookie keys, deploy-time IDs the service files
-# might reference. NEVER commit.
-.scoring/
 .aider*
-
-# Local operator script snapshots (never committed).
-/scripts/restart.sh.deployed
 
 # Local profiling and performance-audit working directories.
 /scratch/
@@ -123,9 +123,6 @@ frontend/tsconfig.tsbuildinfo
 
 # graft's local graph cache — regenerable, not committed (run `graft build`).
 /graft/
-configs-hs/
-/scripts/dev/deploy_test_all.sh
-/reports/
 
 # Per-developer agent tooling (untracked; see AGENTS.md / CLAUDE.md for shared instructions)
 /.mcp.json
@@ -138,9 +135,6 @@ configs-hs/
 /artifacts/
 .tmp/
 .playwright-cli/
-/.streaming-test-artifacts
 
 # pytest-benchmark default output dir
 .benchmarks/
-# stray DuckLake test artifact dir
-catalog_test.db.files/

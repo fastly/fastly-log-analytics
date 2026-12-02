@@ -6,7 +6,7 @@
 //! `tests/scoring/test_scorer_parity_and_vectors.py` has a paired Rust test here so behavioural
 //! drift between the two impls is caught at build time.
 
-use crate::cookie::{quantize_score, SessionState};
+use crate::cookie::{quantize_score, SessionState, DWELL_WINDOW_SIZE};
 use crate::matrix::TransitionMatrix;
 use crate::normalize::Route;
 
@@ -15,6 +15,7 @@ use crate::normalize::Route;
 pub const L1_TIMING_WARMUP_SEQ: u16 = 3;
 pub const L1_FAST_DWELL_THRESHOLD_S: f64 = 0.20;
 pub const L1_ROBOTIC_VARIANCE_THRESHOLD: f64 = 0.05;
+pub const L1_TRIMMED_WINDOW_MIN_SAMPLES: usize = 8;
 // Security #037: was 0.5 — there was a "robotic safe zone" between
 // L1_FAST_DWELL_THRESHOLD_S (0.20) and L1_ROBOTIC_DWELL_LOW_S (0.50)
 // where a low-variance bot averaging 0.30s/page scored zero. The
@@ -54,7 +55,7 @@ pub fn l2_score_from_trans_prob(p: f64) -> u8 {
     // diverge by one point, breaking the Python/Rust parity this function
     // is pinned to mirror. Match Python with `round_ties_even` (same fix
     // as cookie.rs's bucket rounding).
-    clamped.round_ties_even() as u8
+    compute_common::num::round_ties_even(clamped) as u8
 }
 
 // ── Combined output ─────────────────────────────────────────────────────────
@@ -87,70 +88,67 @@ impl ScoreResult {
 
 // ── Layer 1 ─────────────────────────────────────────────────────────────────
 
-fn running_mean_variance(state: &SessionState) -> (f64, f64) {
-    if state.seq == 0 {
+fn mean_variance_slice(dwells: &[u16]) -> (f64, f64) {
+    if dwells.is_empty() {
         return (0.0, 0.0);
     }
-    // Mean/variance over the WHOLE session via the algebraic identity
-    // Var(X) = E[X²] − E[X]². Divide by the full `seq` — see the #038
-    // note below for why a naive `min(seq, 20)` divisor cap was tried
-    // and reverted (it inflates the mean instead of windowing it).
-    let mean = state.sum_dt as f64 / state.seq as f64;
-    let second_moment = state.sum_dt_sq as f64 / state.seq as f64;
+    let mut sum_dt: u64 = 0;
+    let mut sum_dt_sq: u64 = 0;
+    for &dt in dwells {
+        let d = u64::from(dt);
+        sum_dt += d;
+        sum_dt_sq += d * d;
+    }
+    let n = dwells.len() as f64;
+    let mean = sum_dt as f64 / n;
+    let second_moment = sum_dt_sq as f64 / n;
     let var = (second_moment - mean * mean).max(0.0);
     (mean, var)
 }
 
-// FOLLOW-UP for security #038 (Unwindowed mean allows amortized delays).
-//
-// The current implementation accumulates sum_dt + sum_dt_sq over the
-// entire session. An attacker who's fast at the start of a session
-// (triggering impossibly-fast → robotic-consistency) can deliberately
-// slow down later to drag the mean back into "normal" territory,
-// effectively rolling the L1 score off. The audit confirmed this is
-// exploitable in principle.
-//
-// A naive shortcut — dividing the still-cumulative `sum_dt` by a capped
-// `min(seq, 20)` — does NOT work and was reverted: once seq > 20 the
-// denominator freezes at 20 while the numerator keeps growing, so the
-// mean INFLATES over a long session, pushing it further above
-// L1_FAST_DWELL_THRESHOLD_S and making "impossibly-fast" detection
-// fire LESS, not more. A real fix must window the SUM, not just the
-// divisor — replace the cumulative sum with a sliding window of the
-// last N (~20) dwells. That requires:
-//   1. Cookie schema v3: add a fixed-size ring buffer of u16 dwells
-//      (40 bytes for 20 entries) to SessionState.
-//   2. Backward-compat: v2 cookies treated as "missing" (rotate).
-//   3. Both Rust + Python implementations + cross-language fixture tests.
-//   4. update_state pushes the new dwell into the buffer (eviction = FIFO).
-//   5. score_layer1 computes mean/variance over the buffer only.
-//
-// Partial mitigation already in place:
-//   - 30min idle expire (cookie::SESSION_IDLE_EXPIRE_S) rotates the
-//     session and clears the timing accumulator, bounding the
-//     amortization window.
-//   - 24h hard cap (cookie::SESSION_HARD_CAP_S) caps total session
-//     lifetime.
-//   - The threshold-matrix admin UI applies the highest score the
-//     session has ever held when blocking decisions are made, so
-//     dragging the mean down can't UN-block a session that was
-//     previously flagged.
-//
-// Tracking: see security_remediation_final_v6.md §5/#038 for the
-// audit re-scoping requirement.
+fn running_mean_variance(state: &SessionState) -> (f64, f64) {
+    // Mean and variance over the last `DWELL_WINDOW_SIZE` (20) dwell intervals
+    // using Var(X) = E[X²] − E[X]². Bounding the window prevents an attacker
+    // from banking an in-session idle pause to amortize away subsequent fast
+    // bursts or robotic request loops.
+    mean_variance_slice(state.active_dwells())
+}
+
+/// Upper-trimmed `(mean, variance)` dropping the largest 10% (`(len / 10).max(1)`)
+/// intervals once at least [`L1_TRIMMED_WINDOW_MIN_SAMPLES`] dwell intervals
+/// have accumulated, stopping periodic single/double-pause outliers from masking
+/// otherwise fast bursts or uniform robotic request loops.
+fn trimmed_upper_mean_variance(state: &SessionState) -> Option<(f64, f64)> {
+    let dwells = state.active_dwells();
+    let len = dwells.len();
+    if len < L1_TRIMMED_WINDOW_MIN_SAMPLES {
+        return None;
+    }
+    let mut sorted = [0u16; DWELL_WINDOW_SIZE];
+    sorted[..len].copy_from_slice(dwells);
+    sorted[..len].sort_unstable();
+    let trim = (len / 10).max(1);
+    Some(mean_variance_slice(&sorted[..len - trim]))
+}
+
 pub fn score_layer1(state: &SessionState) -> (u8, Vec<String>, f64, f64) {
     let (mean, var) = running_mean_variance(state);
     let mut score: u8 = 0;
     let mut reasons: Vec<String> = vec![];
 
-    if state.seq > L1_TIMING_WARMUP_SEQ {
-        if mean < L1_FAST_DWELL_THRESHOLD_S {
+    if state.seq > L1_TIMING_WARMUP_SEQ && !state.active_dwells().is_empty() {
+        let trimmed = trimmed_upper_mean_variance(state);
+        if mean < L1_FAST_DWELL_THRESHOLD_S
+            || trimmed.is_some_and(|(tm, _)| tm < L1_FAST_DWELL_THRESHOLD_S)
+        {
             score = score.saturating_add(L1_SCORE_FAST);
             reasons.push("impossibly-fast".into());
         }
-        if var < L1_ROBOTIC_VARIANCE_THRESHOLD
-            && (L1_ROBOTIC_DWELL_LOW_S..=L1_ROBOTIC_DWELL_HIGH_S).contains(&mean)
-        {
+        let robotic = |m: f64, v: f64| {
+            v < L1_ROBOTIC_VARIANCE_THRESHOLD
+                && (L1_ROBOTIC_DWELL_LOW_S..=L1_ROBOTIC_DWELL_HIGH_S).contains(&m)
+        };
+        if robotic(mean, var) || trimmed.is_some_and(|(tm, tv)| robotic(tm, tv)) {
             score = score.saturating_add(L1_SCORE_ROBOTIC);
             reasons.push("robotic-consistency".into());
         }
@@ -275,7 +273,10 @@ pub struct ScoreInputs<'a> {
 pub fn score_combined(inp: ScoreInputs<'_>) -> ScoreResult {
     let mut result = ScoreResult {
         cookie_compliance: inp.cookie_compliance.to_string(),
-        matrix_version: inp.matrix.map(|m| m.version().to_string()).unwrap_or_default(),
+        matrix_version: inp
+            .matrix
+            .map(|m| m.version().to_string())
+            .unwrap_or_default(),
         ..Default::default()
     };
 
@@ -346,18 +347,19 @@ mod tests {
     use super::*;
     use crate::matrix::TransitionMatrix;
 
-    fn state(seq: u16, sum_dt: u32, sum_dt_sq: u64) -> SessionState {
+    fn state(seq: u16, samples: &[u16]) -> SessionState {
         SessionState {
             v: crate::cookie::SCHEMA_VERSION,
             sid: [0, 1, 2, 3, 4, 5],
             seq,
-            sum_dt,
-            sum_dt_sq,
+            dwell_len: 0,
+            dwells: [0; crate::cookie::DWELL_WINDOW_SIZE],
             last_ts: 1_700_000_000,
             score: 0,
             issued_at: 1_699_990_000,
             prev_route_path: String::new(),
         }
+        .with_dwells(samples)
     }
 
     fn r(path: &str, category: &'static str) -> Route {
@@ -378,7 +380,7 @@ mod tests {
 
     #[test]
     fn running_seq_zero_returns_zeros() {
-        let (m, v) = running_mean_variance(&state(0, 0, 0));
+        let (m, v) = running_mean_variance(&state(0, &[]));
         assert_eq!(m, 0.0);
         assert_eq!(v, 0.0);
     }
@@ -386,7 +388,7 @@ mod tests {
     #[test]
     fn running_uniform_dwells() {
         // 5 identical 2s dwells → mean=2, var=0
-        let (m, v) = running_mean_variance(&state(5, 10, 20));
+        let (m, v) = running_mean_variance(&state(6, &[2, 2, 2, 2, 2]));
         assert_eq!(m, 2.0);
         assert_eq!(v, 0.0);
     }
@@ -394,34 +396,39 @@ mod tests {
     #[test]
     fn running_mixed() {
         // Dwells [1,2,3,4] → mean=2.5, var=1.25
-        let (m, v) = running_mean_variance(&state(4, 10, 30));
+        let (m, v) = running_mean_variance(&state(5, &[1, 2, 3, 4]));
         assert!((m - 2.5).abs() < 1e-9);
         assert!((v - 1.25).abs() < 1e-9);
     }
 
     #[test]
-    fn running_long_session_divides_by_full_seq_not_capped() {
-        // #038: the mean must divide by the full session length, NOT a
-        // capped min(seq, 20). 40 dwells summing to 80 → mean 2.0. A
-        // min(20) divisor would (wrongly) give 80/20 = 4.0. Pinning 2.0
-        // guards against re-introducing the inflating divisor cap.
-        let (m, v) = running_mean_variance(&state(40, 80, 200));
-        assert!((m - 2.0).abs() < 1e-9);
-        assert!((v - 1.0).abs() < 1e-9); // 200/40 - 2² = 5 - 4 = 1
+    fn running_window_evicts_older_intervals_fifo() {
+        // 25 dwells: an initial [60, 60, 60, 60, 60] pause followed by 20 dwells of 1s.
+        // Only the last 20 intervals remain in the window, so mean=1.0 and var=0.0.
+        let mut s = state(26, &[]);
+        for _ in 0..5 {
+            s.push_dwell(60);
+        }
+        for _ in 0..20 {
+            s.push_dwell(1);
+        }
+        let (m, v) = running_mean_variance(&s);
+        assert!((m - 1.0).abs() < 1e-9);
+        assert!(v.abs() < 1e-9);
     }
 
     // ── Layer 1 warmup gate ──────────────────────────────────────────────────
 
     #[test]
     fn l1_below_warmup_no_rules_fire() {
-        let (score, reasons, _, _) = score_layer1(&state(L1_TIMING_WARMUP_SEQ, 0, 0));
+        let (score, reasons, _, _) = score_layer1(&state(L1_TIMING_WARMUP_SEQ, &[0, 0, 0]));
         assert_eq!(score, 0);
         assert!(reasons.is_empty());
     }
 
     #[test]
     fn l1_impossibly_fast_fires() {
-        let (score, reasons, mean, _) = score_layer1(&state(5, 0, 0));
+        let (score, reasons, mean, _) = score_layer1(&state(5, &[0, 0, 0, 0]));
         assert!(reasons.contains(&"impossibly-fast".to_string()));
         assert!(score >= L1_SCORE_FAST);
         assert_eq!(mean, 0.0);
@@ -430,7 +437,7 @@ mod tests {
     #[test]
     fn l1_robotic_consistency_fires_uniform_1s_loops() {
         // 10 dwells of 1s → mean=1, var=0
-        let (score, reasons, _, var) = score_layer1(&state(10, 10, 10));
+        let (score, reasons, _, var) = score_layer1(&state(11, &[1; 10]));
         assert!(reasons.contains(&"robotic-consistency".to_string()));
         assert!(score >= L1_SCORE_ROBOTIC);
         assert!(var < L1_ROBOTIC_VARIANCE_THRESHOLD);
@@ -439,8 +446,64 @@ mod tests {
     #[test]
     fn l1_robotic_does_not_fire_outside_band() {
         // 10s mean — outside the bot-suspicious band.
-        let (_, reasons, _, _) = score_layer1(&state(10, 100, 1000));
+        let (_, reasons, _, _) = score_layer1(&state(11, &[10; 10]));
         assert!(!reasons.contains(&"robotic-consistency".to_string()));
+    }
+
+    #[test]
+    fn l1_trimmed_window_catches_periodic_pause_burst_evasion() {
+        let mut s_four = state(21, &[]);
+        s_four.push_dwell(4);
+        for _ in 0..19 {
+            s_four.push_dwell(0);
+        }
+        let (score_four, reasons_four, mean_four, _) = score_layer1(&s_four);
+        assert!(
+            score_four >= L1_SCORE_FAST,
+            "expected impossibly-fast on [4, 0x19], got score={score_four}, mean={mean_four}"
+        );
+        assert!(reasons_four.contains(&"impossibly-fast".to_string()));
+        assert!((mean_four - 0.20).abs() < 1e-9);
+
+        let mut s_double_pause = state(21, &[]);
+        s_double_pause.push_dwell(10);
+        s_double_pause.push_dwell(10);
+        for _ in 0..18 {
+            s_double_pause.push_dwell(0);
+        }
+        let (score_dp, reasons_dp, _, _) = score_layer1(&s_double_pause);
+        assert!(
+            score_dp >= L1_SCORE_FAST,
+            "expected impossibly-fast on [10, 10, 0x18], got score={score_dp}"
+        );
+        assert!(reasons_dp.contains(&"impossibly-fast".to_string()));
+    }
+
+    #[test]
+    fn l1_trimmed_window_catches_single_outlier_robotic_loop() {
+        let mut s = state(21, &[]);
+        for _ in 0..19 {
+            s.push_dwell(1);
+        }
+        s.push_dwell(3);
+        let (score, reasons, _, _) = score_layer1(&s);
+        assert!(
+            score >= L1_SCORE_ROBOTIC,
+            "expected robotic-consistency on [1x19, 3], got score={score}, reasons={reasons:?}"
+        );
+        assert!(reasons.contains(&"robotic-consistency".to_string()));
+    }
+
+    #[test]
+    fn l1_trimmed_window_preserves_varied_human_browsing() {
+        let (score_a, reasons_a, _, _) = score_layer1(&state(11, &[1, 2, 1, 3, 2, 4, 1, 5, 2, 6]));
+        assert_eq!(score_a, 0);
+        assert!(reasons_a.is_empty());
+
+        let (score_b, reasons_b, _, _) =
+            score_layer1(&state(11, &[0, 0, 0, 5, 8, 9, 12, 15, 6, 10]));
+        assert_eq!(score_b, 0);
+        assert!(reasons_b.is_empty());
     }
 
     // ── Layer 2 ──────────────────────────────────────────────────────────────
@@ -542,7 +605,11 @@ mod tests {
         // /products is only ever a destination, so its row_total is 0; using it as
         // prev must map to the max L2 score, not the lenient uniform prior.
         let m = matrix(&[("/home", &[("/products", 100)])], 10);
-        assert_eq!(m.row_total(m.route_id("/products").unwrap()), 0, "fixture: /products is curr-only");
+        assert_eq!(
+            m.row_total(m.route_id("/products").unwrap()),
+            0,
+            "fixture: /products is curr-only"
+        );
         let (score, reasons, p) = score_layer2(
             Some(&m),
             Some(&r("/products", "product")), // present in matrix, row_total 0
@@ -591,7 +658,7 @@ mod tests {
 
     #[test]
     fn combined_clean_session_zero() {
-        let s = state(10, 50, 300);
+        let s = state(10, &[5; 9]);
         let m = matrix(&[("/home", &[("/products", 100)])], 10);
         let r1 = r("/home", "home");
         let r2 = r("/products", "product");
@@ -632,7 +699,7 @@ mod tests {
 
     #[test]
     fn combined_caps_at_100() {
-        let s = state(10, 0, 0); // fast
+        let s = state(10, &[0; 9]); // fast
         let mut m = matrix(&[("/a", &[("/b", 1)])], 1000);
         m.set_row_total("/a", 1_000_000);
         let r1 = r("/a", "other");
@@ -657,7 +724,7 @@ mod tests {
         // no matter how stale the opt-in anchor is. A maximally-anomalous
         // transition (unseen prev in a populated matrix → L2 100) must leave the
         // combined score at quantize(L1) for every age.
-        let s = state(10, 50, 300); // clean L1: mean 5s, var 5 → no timing flags
+        let s = state(10, &[5; 9]); // clean L1: mean 5s → no timing flags
         let m = matrix(&[("/home", &[("/products", 100)])], 10);
         let prev = r("/never-seen-prev", "other"); // unseen prev → fail-closed → L2 100
         let cur = r("/products", "product");
@@ -672,8 +739,14 @@ mod tests {
                 l2_enforce_enabled: false,
                 l2_days_since_optin: days,
             });
-            assert_eq!(result.l2_score, 100, "days {days}: L2 sub-score still computed");
-            assert_eq!(result.l1_score, 0, "L1 must be clean so L2 is the only mover");
+            assert_eq!(
+                result.l2_score, 100,
+                "days {days}: L2 sub-score still computed"
+            );
+            assert_eq!(
+                result.l1_score, 0,
+                "L1 must be clean so L2 is the only mover"
+            );
             assert_eq!(
                 result.score,
                 quantize_score(result.l1_score as f64),
@@ -688,7 +761,7 @@ mod tests {
         // the combined score still equals quantize(L1); once the fade-in
         // completes (days ≥ L2_RAMP_DAYS) L2 lifts the enforced combined score.
         // The L2 sub-score itself is age-independent (always computed).
-        let s = state(10, 50, 300); // clean L1: mean 5s, var 5 → no timing flags
+        let s = state(10, &[5; 9]); // clean L1: mean 5s → no timing flags
         let m = matrix(&[("/home", &[("/products", 100)])], 10);
         let prev = r("/never-seen-prev", "other"); // unseen prev → fail-closed → L2 100
         let cur = r("/products", "product");
@@ -724,7 +797,7 @@ mod tests {
         // score==100 hard-block bar — the admin enforcement UI keys hard blocks
         // on 100, and the ramp opens at 0 the moment you opt in. Guards against
         // a step-change block the instant the operator flips the switch.
-        let s = state(10, 50, 300); // clean L1
+        let s = state(10, &[5; 9]); // clean L1
         let m = matrix(&[("/home", &[("/products", 100)])], 10);
         let prev = r("/never-seen-prev", "other");
         let cur = r("/products", "product");
@@ -752,7 +825,7 @@ mod tests {
 
     #[test]
     fn combined_score_quantized_to_nearest_5() {
-        let s = state(10, 0, 0);
+        let s = state(10, &[0; 9]);
         let r1 = r("/a", "other");
         let r2 = r("/b", "other");
         let result = score_combined(ScoreInputs {

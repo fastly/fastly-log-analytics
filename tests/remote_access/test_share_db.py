@@ -42,6 +42,30 @@ def test_init_creates_all_tables_and_seeds_settings(fresh_share_con):
     assert tos and tos["version"] == "v1"
 
 
+def test_role_migration_is_nullable_and_idempotent(fresh_share_con):
+    columns = {
+        (row["table_name"], row["column_name"], row["is_nullable"])
+        for row in fresh_share_con.execute(
+            "SELECT table_name, column_name, is_nullable FROM information_schema.columns "
+            "WHERE table_schema=current_schema() AND table_name IN ('remote_invites', 'remote_sessions') "
+            "AND column_name='role'"
+        ).fetchall()
+    }
+    assert columns == {
+        ("remote_invites", "role", "YES"),
+        ("remote_sessions", "role", "YES"),
+    }
+
+    role_migrations = [
+        statement for statement in share_db._PG_MIGRATIONS if "ADD COLUMN IF NOT EXISTS role" in statement
+    ]
+    assert len(role_migrations) == 2
+    for statement in role_migrations:
+        fresh_share_con.execute(statement)
+        fresh_share_con.execute(statement)
+    fresh_share_con.commit()
+
+
 def test_publish_tos_version_appends_and_is_idempotent(fresh_share_con):
     share_db.publish_tos_version("v2", "Updated terms.", con=fresh_share_con)
     tos = share_db.get_latest_tos(con=fresh_share_con)
@@ -345,6 +369,61 @@ def test_create_invite_round_trips():
     # Passcode is hashed, not stored plaintext. Invites use argon2id.
     assert fetched["passcode"].startswith("$argon2")
     assert "ocean-breeze-cabin-42" not in fetched["passcode"]
+
+
+@pytest.mark.parametrize(
+    ("mask_ips", "expected_role"),
+    [(False, "analyst"), (True, "analyst_masked")],
+)
+def test_legacy_invite_rows_dual_read_to_canonical_role(fresh_share_con, mask_ips, expected_role):
+    invite_id = f"legacy-{expected_role}"
+    fresh_share_con.execute(
+        """INSERT INTO remote_invites
+           (id, name, email, passcode, pii_policy, created_at, role)
+           VALUES (?, ?, ?, ?, ?, ?, NULL)""",
+        (
+            invite_id,
+            "Legacy Analyst",
+            f"{expected_role}@example.com",
+            share_db.hash_passcode("ocean-breeze-cabin-42"),
+            json.dumps({"mask_ips": mask_ips}),
+            share_db.iso_z_now(),
+        ),
+    )
+    fresh_share_con.commit()
+
+    invite = share_db.get_remote_invite(invite_id, con=fresh_share_con)
+    assert invite["role"] == expected_role
+    assert invite["pii_policy"] == {"mask_ips": mask_ips}
+
+
+@pytest.mark.parametrize("role", ["admin", "owner", ""])
+def test_create_invite_rejects_non_analyst_roles(role):
+    with pytest.raises(ValueError, match="role"):
+        share_db.create_remote_invite(
+            name="Drew",
+            email="drew@example.com",
+            passcode="ocean-breeze-cabin-42",
+            expires_at_utc=None,
+            ip_whitelist=None,
+            service_ids=["svcA"],
+            role=role,
+        )
+
+
+def test_create_invite_serializes_canonical_role_and_compatibility_projection():
+    invite = share_db.create_remote_invite(
+        name="Drew",
+        email="drew@example.com",
+        passcode="ocean-breeze-cabin-42",
+        expires_at_utc=None,
+        ip_whitelist=None,
+        service_ids=["svcA"],
+        role="analyst_masked",
+        pii_policy={"mask_ips": False},
+    )
+    assert invite["role"] == "analyst_masked"
+    assert invite["pii_policy"] == {"mask_ips": True}
 
 
 def test_create_invite_defaults_allow_concurrent_sessions_false():
@@ -678,7 +757,7 @@ def test_backup_round_trip_preserves_allow_concurrent_sessions(monkeypatch, tmp_
     """Regression: the hardcoded import_backup column list historically dropped
     allow_concurrent_sessions, silently flipping shared invites back to
     single-seat on restore."""
-    inv = share_db.create_remote_invite(
+    share_db.create_remote_invite(
         name="Drew",
         email="shared@corp.com",
         passcode="ocean-breeze-cabin-42",
@@ -866,7 +945,7 @@ def test_import_truncated_blob_raises():
 
 
 def test_import_skips_collisions_by_default():
-    inv = share_db.create_remote_invite(
+    share_db.create_remote_invite(
         name="Drew",
         email="drew@example.com",
         passcode="ocean-breeze-cabin-42",
@@ -1163,7 +1242,7 @@ def test_rate_limiter_per_ip_isolation():
 # ── Session lifecycle ──────────────────────────────────────────────────────
 
 
-def _seed_invite(service_ids=None, *, allow_concurrent_sessions=False) -> dict:
+def _seed_invite(service_ids=None, *, allow_concurrent_sessions=False, pii_policy=None) -> dict:
     return share_db.create_remote_invite(
         name="Drew",
         email="drew@example.com",
@@ -1171,6 +1250,7 @@ def _seed_invite(service_ids=None, *, allow_concurrent_sessions=False) -> dict:
         expires_at_utc=None,
         ip_whitelist=None,
         service_ids=service_ids or ["svcA"],
+        pii_policy=pii_policy,
         allow_concurrent_sessions=allow_concurrent_sessions,
     )
 
@@ -1429,7 +1509,7 @@ def test_boot_sessions_for_invite_counts_correctly():
 
 def test_rehydrate_after_restart_keeps_fresh_sessions():
     mgr = tunnel.get_tunnel_manager()
-    invite = _seed_invite()
+    invite = _seed_invite(pii_policy={"mask_ips": True})
     s = mgr.create_session(
         invite=invite,
         ip_address="1.2.3.4",
@@ -1441,9 +1521,11 @@ def test_rehydrate_after_restart_keeps_fresh_sessions():
     mgr2 = tunnel.get_tunnel_manager()
     kept = mgr2.rehydrate_sessions()
     assert kept == 1
-    assert mgr2.get_session(s.session_id) is not None
-    # And the service scope was re-attached.
-    assert mgr2.get_session(s.session_id).service_ids == ["svcA"]
+    restored = mgr2.get_session(s.session_id)
+    assert restored is not None
+    assert restored.role == "analyst_masked"
+    assert restored.pii_policy == {"mask_ips": True}
+    assert restored.service_ids == ["svcA"]
 
 
 def test_rehydrate_prunes_expired_sessions():
@@ -1694,50 +1776,42 @@ def test_rate_limiter_lru_eviction(monkeypatch):
     # Order of lockouts should be: "3.3.3.3", "1.1.1.1", "4.4.4.4"
     assert list(rl._locks.keys()) == ["3.3.3.3", "1.1.1.1", "4.4.4.4"]
 
-    # Trigger a lockout for "5.5.5.5". "3.3.3.3" (oldest lockout) should be evicted.
+    # Trigger a lockout for "5.5.5.5". Active lockouts must stay pinned; surge lockout engages.
     for _ in range(rate_limiter.LOGIN_FAILURE_THRESHOLD):
         rl.record_failure("5.5.5.5")
 
-    assert list(rl._locks.keys()) == ["1.1.1.1", "4.4.4.4", "5.5.5.5"]
-    assert "3.3.3.3" not in rl._locks
+    assert len(rl._locks) <= 3
+    assert rl.is_locked("3.3.3.3")[0] is True
+    assert rl.is_locked("5.5.5.5")[0] is True
 
 
 # ── F014: mid-session permission revocation propagation ──────────────────
 
 
-def test_validate_session_propagates_explicit_pii_policy_null_revocation(monkeypatch):
-    """An admin who clears ``pii_policy`` (sets it to None on the invite)
-    must immediately downgrade an active session's pii_policy on the next
-    validate_session() call.
-
-    Regression for F014 (audit run 7ba15352): the prior
-    ``if new_pii_policy is not None: session.pii_policy = ...`` silently
-    dropped the revocation. The session kept its cached permissive
-    pii_policy until the 2h-idle / 24h-absolute timeout, which defeats
-    the entire point of mid-session re-sync.
-    """
+def test_validate_session_refreshes_role_downgrade_and_compatibility_projection(monkeypatch):
     mgr = tunnel.get_tunnel_manager()
-    invite = _seed_invite()
+    invite = _seed_invite(pii_policy={"mask_ips": False})
     session = mgr.create_session(
         invite=invite,
         ip_address="1.2.3.4",
         user_agent="Chrome/126",
         headers={"user-agent": "Chrome/126 Mac OS X"},
     )
-    # Pretend the session started with a permissive policy.
-    session.pii_policy = {"mode": "passthrough"}
+    assert session.role == "analyst"
+    assert session.pii_policy == {"mask_ips": False}
 
-    # Admin explicitly clears the policy on the invite (None means
-    # "no policy", not "leave alone").
-    fake_invite = {**invite, "pii_policy": None, "service_ids": ["svcA"]}
+    fake_invite = {
+        **invite,
+        "role": "analyst_masked",
+        "pii_policy": {"mask_ips": False},
+        "service_ids": ["svcA"],
+    }
     monkeypatch.setattr(share_db, "get_remote_invite", lambda _: fake_invite)
 
     out = mgr.validate_session(session.session_id)
     assert out is not None, "session should still be valid; only permissions downgrade"
-    assert out.pii_policy is None, (
-        f"explicit pii_policy=None on the invite must propagate to the session; "
-        f"got {out.pii_policy!r} (F014 regression)"
-    )
+    assert out.role == "analyst_masked"
+    assert out.pii_policy == {"mask_ips": True}
 
 
 def test_validate_session_propagates_explicit_service_ids_null_revocation(monkeypatch):
@@ -1862,6 +1936,23 @@ def test_restore_returns_false_when_no_file(state_file: Path):
     assert restore_direct_state(s) is False
     # State unchanged.
     assert s.public_endpoint is None
+
+
+@pytest.mark.no_postgres
+def test_explicit_stop_tombstone_blocks_config_fallback_across_restart(monkeypatch, state_file: Path):
+    mgr = tunnel.get_tunnel_manager()
+    mgr.start_sharing(public_endpoint="https://share.example.com")
+    mgr.stop_sharing()
+
+    monkeypatch.setattr(
+        "backend.config.list_configs",
+        lambda: [{"remote_frontend": {"domain_name": "stale.example.com"}}],
+    )
+    tunnel.reset_for_tests()
+
+    assert tunnel.get_tunnel_manager().public_url() is None
+    persisted = json.loads(state_file.read_text())
+    assert persisted["stopped"] is True
 
 
 def test_restore_returns_false_when_endpoint_empty(state_file: Path):

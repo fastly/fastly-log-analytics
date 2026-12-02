@@ -11,6 +11,8 @@ import {
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import { CardHelpButton } from '@/components/ui/confirm-dialog'
+import { ClickHouseGenerationHelp, ClickHouseVitalsHelp } from '../../_sections/AdminHelp'
 import { formatElapsed } from '@/lib/utils'
 import type { components } from '@/types/api.generated'
 
@@ -95,14 +97,19 @@ export function ClickHouseVitalsCard({
         isDimmed ? 'opacity-40 pointer-events-none' : ''
       }`}
     >
-      <CardHeader className="pb-3">
-        <CardTitle className="text-base flex items-center gap-2">
-          <Activity className="h-4 w-4 text-primary" />
-          Cluster &amp; Publication Vitals
-        </CardTitle>
-        <CardDescription>
-          ClickHouse serving schema readiness and PostgreSQL manifest publication counters.
-        </CardDescription>
+      <CardHeader className="pb-3 flex flex-row items-start justify-between gap-2">
+        <div>
+          <CardTitle className="text-base flex items-center gap-2">
+            <Activity className="h-4 w-4 text-primary" />
+            Cluster &amp; Publication Vitals
+          </CardTitle>
+          <CardDescription>
+            ClickHouse serving schema readiness and PostgreSQL manifest publication counters.
+          </CardDescription>
+        </div>
+        <CardHelpButton title="Cluster & Publication Vitals" label="Cluster & Publication Vitals help">
+          <ClickHouseVitalsHelp />
+        </CardHelpButton>
       </CardHeader>
       <CardContent className="space-y-4">
         <ClickHouseStatusNotice enabled={status?.enabled} health={status?.health} />
@@ -198,17 +205,22 @@ export function ClickHouseActiveGenerationCard({
             this service.
           </CardDescription>
         </div>
-        {activeGen && (
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            data-testid="admin-clickhouse-prefill-btn"
-            onClick={onPrefillFromActiveGen}
-          >
-            Use in Replay
-          </Button>
-        )}
+        <div className="flex items-center gap-2">
+          {activeGen && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              data-testid="admin-clickhouse-prefill-btn"
+              onClick={onPrefillFromActiveGen}
+            >
+              Use in Replay
+            </Button>
+          )}
+          <CardHelpButton title="Active Generation" label="Active Generation help">
+            <ClickHouseGenerationHelp />
+          </CardHelpButton>
+        </div>
       </CardHeader>
       <CardContent>
         {activeGen ? (

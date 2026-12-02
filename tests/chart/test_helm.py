@@ -3,48 +3,37 @@
 Two invariants live here.
 
 **The backend replica invariant.** The chart keeps the backend at one replica
-until all pod-local accelerators are shared. Sync/file serving still relies on
-DuckDB's process-exclusive per-service file lock; durable Celery serving uses
-ephemeral read-only connections but does not yet make rollups and other
-accelerators fleet-wide (see docs/adr/18-serving-tier-single-pod.md). The chart
+while the stateless ingest workers scale independently via KEDA. The chart
 used to gate a backend HPA on the same `autoscaling.enabled` flag as the
 worker KEDA ScaledObject, so turning on worker autoscaling — the tier that
 DOES scale — also scaled the backend to maxReplicas: 10.
 
-**The installable-defaults invariant.** `values.yaml` used to ship
-`config.deploymentMode: high_throughput` with both required Postgres DSNs
-empty, so a `helm install` with no `--set` flags deployed a backend, worker
-and beat that `config.validate_deployment_mode()` correctly refused to start — three
-CrashLoopBackOffs whose cause was only visible in pod logs. The chart now
-defaults to the single-node `sync` topology, which needs no external
-datastores, and celery mode is an opt-in that fails at TEMPLATE time naming
-each missing value. These tests pin both directions: defaults render a
-self-contained install, and every incoherent celery configuration is a
-`helm template` error.
+**The installable-defaults invariant.** `values.yaml` requires a valid
+PostgreSQL 16 `secrets.metadataDsn` and fails at TEMPLATE time if required
+connection values are missing or invalid (such as a non-Postgres DSN or
+Valkey SSE backplane without `secrets.valkeyUrl`). These tests pin both
+directions: valid defaults render a unified ClickHouse + stateless worker
+install, and every incoherent configuration is a `helm template` error.
 """
 
 import subprocess
 
+import pytest
 import yaml
 
 CHART = "./deploy/chart/fastly-log-analytics/"
 
-_PG = "postgresql://fla:pw@postgres:5432/ducklake"
+_PG = "postgresql://fla:pw@postgres:5432/fla"
 
-STANDARD = (
-    f"config.ducklakeCatalog={_PG}",
-    f"secrets.metadataDsn={_PG}",
-)
+_CURSOR = "secrets.cursorSecret=helm-test-cursor-secret"
+STANDARD = (f"secrets.metadataDsn={_PG}", _CURSOR)
 
-# The minimum an operator must supply to select the scaled topology. Kept as
-# one constant so a new requirement shows up as one edit here rather than as
-# a scatter of --set flags.
-CELERY = (
-    "config.deploymentMode=high_scale",
+# The minimum an operator must supply to select the scaled Valkey SSE backplane topology.
+VALKEY = (
     "config.sseBackplane=valkey",
-    f"config.ducklakeCatalog={_PG}",
     f"secrets.metadataDsn={_PG}",
-    "secrets.celeryBrokerUrl=redis://valkey-master:6379/0",
+    "secrets.valkeyUrl=redis://valkey-master:6379/0",
+    _CURSOR,
 )
 
 
@@ -93,6 +82,32 @@ def _autoscaler_targets(docs: list[dict]) -> set[str]:
     }
 
 
+@pytest.mark.no_postgres
+def test_backend_wires_bounded_insights_v2_migration_and_explicit_retirement_policy() -> None:
+    docs = _render(
+        *STANDARD,
+        "config.insightsV2MigrationMaxHours=6",
+        "config.insightsV2RetireV1Mv=true",
+        "config.insightsV2RollbackHours=336",
+    )
+    env = _env(_deployment(docs, "backend"))
+    assert env["INSIGHTS_V2_MIGRATION_MAX_HOURS"]["value"] == "6"
+    assert env["INSIGHTS_V2_MIGRATION_INTERVAL_SECONDS"]["value"] == "60"
+    assert env["INSIGHTS_V2_IMMUTABLE_DELAY_HOURS"]["value"] == "2"
+    assert env["INSIGHTS_V2_FULL_AUDIT_INTERVAL_SECONDS"]["value"] == "86400"
+    assert env["INSIGHTS_V2_RETIRE_V1_MV"]["value"] == "true"
+    assert env["INSIGHTS_V2_ROLLBACK_HOURS"]["value"] == "336"
+    assert env["INSIGHTS_V2_DROP_V1_TABLE"]["value"] == "false"
+    assert env["INSIGHTS_V2_V1_TABLE_RETENTION_HOURS"]["value"] == "720"
+
+
+@pytest.mark.no_postgres
+def test_cursor_secret_is_required_for_high_scale_backends() -> None:
+    error = _render_error(f"secrets.metadataDsn={_PG}")
+
+    assert "HIGH_SCALE_CURSOR_SECRET" in error
+
+
 # ── Installable defaults ──────────────────────────────────────────────────────
 
 
@@ -113,169 +128,129 @@ def test_helm_template():
 
 
 def test_default_values_render_a_self_contained_install():
-    """Standard mode with Postgres DSNs renders single-node ingest, no broker,
-    and no Celery worker pods."""
+    """Default values with Postgres metadata DSN render unified ClickHouse backend and stateless ingest worker."""
     docs = _render(*STANDARD)
     env = _env(_deployment(docs, "backend"))
 
-    assert env["DEPLOYMENT_MODE"]["value"] == "standard"
-    assert "INGEST_MODE" not in env
-    assert "SERVING_MODE" not in env
+    assert env["CLICKHOUSE_ENABLED"]["value"] == "true"
     assert env["SSE_BACKPLANE"]["value"] == "local"
 
-    assert env["DUCKLAKE_CATALOG"]["value"] == _PG
-    assert "CELERY_BROKER_URL" in env
+    assert env["VALKEY_URL"]["valueFrom"]["secretKeyRef"] == {
+        "name": "test-release-fastly-log-analytics-secrets",
+        "key": "VALKEY_URL",
+        "optional": True,
+    }
     assert env["METADATA_DSN"]["valueFrom"]["secretKeyRef"]["optional"] is False
     secret = next(doc for doc in docs if doc["kind"] == "Secret")
     assert secret["stringData"]["METADATA_DSN"] == _PG
+    assert "VALKEY_URL" not in secret["stringData"]
     assert "CELERY_BROKER_URL" not in secret["stringData"]
 
-    # No worker pods to sit in CrashLoopBackOff against a broker that
-    # the default install does not have.
     names = _deployments(docs)
-    assert not [name for name in names if "worker" in name], names
-
-
-def test_standard_without_postgres_dsns_fails_at_template_time():
-    """ADR-22 requires Postgres DSNs in standard mode too."""
-    stderr = _render_error()
-    assert "config.ducklakeCatalog" in stderr
-    assert "postgresql://" in stderr
-
-    stderr = _render_error(f"config.ducklakeCatalog={_PG}")
-    assert "secrets.metadataDsn" in stderr
-    assert "secrets.existingSecret" in stderr
+    assert "test-release-fastly-log-analytics-worker" in names, names
+    worker = _deployment(docs, "worker")
+    assert worker["spec"]["template"]["spec"]["containers"][0]["command"] == [
+        "python",
+        "-m",
+        "backend.high_scale.worker",
+    ]
 
 
 def _assert_boot_gate_would_pass(docs: list[dict]) -> None:
-    """Mirror of backend/config.py::validate_deployment_mode() over the rendered
-    pod specs. The real gate runs in the backend lifespan AND in
-    worker_process_init, so every pod carrying DEPLOYMENT_MODE=standard or
-    high_scale has to satisfy it or it CrashLoops."""
+    """Every backend/worker pod must have ClickHouse enabled and METADATA_DSN wired."""
     for doc in docs:
         if doc["kind"] != "Deployment":
             continue
-        env = _env(doc)
-        mode = env.get("DEPLOYMENT_MODE", {}).get("value")
-        if mode not in ("standard", "high_scale"):
-            continue
         name = doc["metadata"]["name"]
-        assert "INGEST_MODE" not in env, name
-        assert "SERVING_MODE" not in env, name
-        assert env["DUCKLAKE_CATALOG"]["value"].startswith(("postgres://", "postgresql://")), name
+        if not name.endswith(("-backend", "-worker")):
+            continue
+        env = _env(doc)
+        assert env["CLICKHOUSE_ENABLED"]["value"] == "true", name
         assert "METADATA_DSN" in env, name
-        if mode == "high_scale":
-            assert "CELERY_BROKER_URL" in env, name
 
 
 def test_no_rendered_pod_would_fail_the_app_boot_gate():
     _assert_boot_gate_would_pass(_render(*STANDARD))
-    _assert_boot_gate_would_pass(_render(*CELERY))
+    _assert_boot_gate_would_pass(_render(*VALKEY))
 
 
-# ── Celery mode is a validated opt-in ────────────────────────────────────────
+# ── Template validation gates ────────────────────────────────────────────────
 
 
-def test_high_throughput_fails_at_template_time():
-    stderr = _render_error("config.deploymentMode=high_throughput")
-    assert 'config.deploymentMode=high_throughput has been removed; use "standard" or "high_scale"' in stderr
-
-
-def test_celery_without_ducklake_catalog_fails_at_template_time():
-    stderr = _render_error("config.deploymentMode=high_scale")
-
-    assert "config.ducklakeCatalog" in stderr
-    assert "postgresql://" in stderr
-
-
-def test_celery_without_metadata_dsn_fails_at_template_time():
+def test_valkey_backplane_with_a_dsn_but_no_broker_fails_at_template_time():
     stderr = _render_error(
-        "config.deploymentMode=high_scale",
-        f"config.ducklakeCatalog={_PG}",
-    )
-
-    assert "secrets.metadataDsn" in stderr
-    assert "secrets.existingSecret" in stderr
-
-
-def test_celery_without_broker_fails_at_template_time():
-    stderr = _render_error(
-        "config.deploymentMode=high_scale",
         "config.sseBackplane=valkey",
-        f"config.ducklakeCatalog={_PG}",
         f"secrets.metadataDsn={_PG}",
     )
 
-    assert "secrets.celeryBrokerUrl" in stderr
+    assert "secrets.valkeyUrl" in stderr
 
 
-def test_celery_rejects_a_file_ducklake_catalog():
-    """A file catalog is single-process; the boot gate rejects it, so the
-    template must too rather than deferring to a CrashLoop."""
+def test_rejects_a_non_postgres_metadata_dsn():
     stderr = _render_error(
-        "config.deploymentMode=high_scale",
-        "config.ducklakeCatalog=/app/data/catalog.ducklake",
-    )
-
-    assert "config.ducklakeCatalog" in stderr
-    assert "/app/data/catalog.ducklake" in stderr
-
-
-def test_celery_rejects_a_non_postgres_metadata_dsn():
-    stderr = _render_error(
-        "config.deploymentMode=high_scale",
-        f"config.ducklakeCatalog={_PG}",
         "secrets.metadataDsn=sqlite:///app/data/metadata.db",
     )
 
     assert "secrets.metadataDsn" in stderr
 
 
-def test_unrecognised_deployment_mode_fails_at_template_time():
-    """A typo in the deployment mode must fail at template time rather than
-    silently disable the whole ingest fleet."""
-    stderr = _render_error("config.deploymentMode=Celery")
-
-    assert "config.deploymentMode" in stderr
-    assert "Celery" in stderr
-
-
 def test_valkey_backplane_without_a_broker_fails_at_template_time():
     stderr = _render_error("config.sseBackplane=valkey")
 
-    assert "secrets.celeryBrokerUrl" in stderr
+    assert "secrets.valkeyUrl" in stderr
 
 
-def test_celery_mode_renders_the_full_ingest_fleet():
-    docs = _render(*CELERY)
+def test_valkey_backplane_renders_the_full_ingest_fleet():
+    docs = _render(*VALKEY)
     names = _deployments(docs)
 
     assert [name for name in names if "worker" in name], names
 
     for component in ("backend", "worker"):
         env = _env(_deployment(docs, component))
-        assert env["DEPLOYMENT_MODE"]["value"] == "high_scale"
-        assert "INGEST_MODE" not in env
-        assert "SERVING_MODE" not in env
-        assert env["DUCKLAKE_CATALOG"]["value"] == _PG
-        # Non-optional: a Secret missing the key must stop the pod with
-        # "couldn't find key" rather than boot it into the config gate.
+        assert env["CLICKHOUSE_ENABLED"]["value"] == "true"
         assert env["METADATA_DSN"]["valueFrom"]["secretKeyRef"]["optional"] is False
-        assert "CELERY_BROKER_URL" in env
-        assert env["DUCKDB_EXTENSION_DIRECTORY"]["value"] == "/tmp/duckdb-extensions"
+        assert env["VALKEY_URL"]["valueFrom"]["secretKeyRef"]["key"] == "VALKEY_URL"
+
+    worker_env = _env(_deployment(docs, "worker"))
+    assert worker_env["HIGH_SCALE_WORKER_THREADS"]["value"] == "1"
+    assert worker_env["HIGH_SCALE_MAX_BATCH_BYTES"]["value"] == "6291456"
+    assert worker_env["HIGH_SCALE_MAX_BATCH_OBJECTS"]["value"] == "10"
 
     secret = next(doc for doc in docs if doc["kind"] == "Secret")
     assert secret["stringData"]["METADATA_DSN"] == _PG
-    assert secret["stringData"]["CELERY_BROKER_URL"] == "redis://valkey-master:6379/0"
+    assert secret["stringData"]["VALKEY_URL"] == "redis://valkey-master:6379/0"
+    assert "CELERY_BROKER_URL" not in secret["stringData"]
 
 
-def test_backend_and_worker_share_duckdb_and_otel_env():
+def test_deprecated_celery_broker_url_value_still_wires_the_valkey_url():
+    docs = _render(
+        "config.sseBackplane=valkey",
+        f"secrets.metadataDsn={_PG}",
+        "secrets.celeryBrokerUrl=redis://legacy-valkey:6379/0",
+        _CURSOR,
+    )
+    secret = next(doc for doc in docs if doc["kind"] == "Secret")
+    assert secret["stringData"]["VALKEY_URL"] == "redis://legacy-valkey:6379/0"
+
+
+def test_an_existing_secret_with_the_old_key_still_reaches_the_app():
+    docs = _render(
+        "config.sseBackplane=valkey",
+        "secrets.existingSecret=operator-secrets",
+        _CURSOR,
+    )
+    env = _env(_deployment(docs, "backend"))
+    for name in ("VALKEY_URL", "CELERY_BROKER_URL"):
+        assert env[name]["valueFrom"]["secretKeyRef"] == {"name": "operator-secrets", "key": name, "optional": True}
+
+
+def test_backend_and_worker_share_clickhouse_and_otel_env():
     for observability, exporter in (("false", "prometheus"), ("true", "otlp")):
-        docs = _render(*CELERY, f"observability.enabled={observability}", "config.duckdbThreads=3")
+        docs = _render(*VALKEY, f"observability.enabled={observability}")
         for component in ("backend", "worker"):
             env = _env(_deployment(docs, component))
-            assert env["DUCKDB_MEMORY_LIMIT"]["value"] == "4GB"
-            assert env["DUCKDB_THREADS"]["value"] == "3"
+            assert env["CLICKHOUSE_ENABLED"]["value"] == "true"
             assert env["OTEL_EXPORTER"]["value"] == exporter
             assert ("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT" in env) == (exporter == "otlp")
             assert ("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT" in env) == (exporter == "otlp")
@@ -289,17 +264,12 @@ def test_backend_and_worker_share_duckdb_and_otel_env():
             service_names = {doc["metadata"]["name"] for doc in docs if doc["kind"] == "Service"}
             assert {"prometheus", "tempo"} <= service_names
 
-    backend = _env(_deployment(_render(*CELERY), "backend"))
-    worker = _env(_deployment(_render(*CELERY), "worker"))
-    assert "DUCKDB_POOL_MAX_SIZE" in backend
-    assert "DUCKDB_POOL_MAX_SIZE" not in worker
-
 
 def test_operator_otlp_endpoints_render_for_high_scale_backend_and_worker():
     metrics = "metrics-endpoint-from-operator"
     traces = "traces-endpoint-from-operator"
     docs = _render(
-        *CELERY,
+        *VALKEY,
         "otel.exporter=otlp",
         f"otel.metricsEndpoint={metrics}",
         f"otel.tracesEndpoint={traces}",
@@ -312,11 +282,11 @@ def test_operator_otlp_endpoints_render_for_high_scale_backend_and_worker():
 
 
 def test_otlp_exporter_requires_both_operator_destinations():
-    error = _render_error(*CELERY, "otel.exporter=otlp")
+    error = _render_error(*VALKEY, "otel.exporter=otlp")
     assert "requires an operator-provided otel.metricsEndpoint" in error
 
     error = _render_error(
-        *CELERY,
+        *VALKEY,
         "otel.exporter=otlp",
         "otel.metricsEndpoint=metrics-endpoint-from-operator",
     )
@@ -334,8 +304,6 @@ def test_existing_secret_satisfies_the_dsn_requirement():
     """The production path: connection strings pre-created out of band, so
     the chart templates no Secret and cannot inspect the keys."""
     docs = _render(
-        "config.deploymentMode=high_scale",
-        f"config.ducklakeCatalog={_PG}",
         "secrets.existingSecret=fla-connections",
     )
 
@@ -367,10 +335,10 @@ def test_backend_stays_single_pod_when_autoscaling_and_replicacount_are_raised()
     assert backend["metadata"]["name"] not in _autoscaler_targets(docs)
 
 
-def test_backend_stays_single_pod_in_celery_mode_too():
-    """Celery mode is the topology an operator reaches for to scale out, so
+def test_backend_stays_single_pod_with_the_valkey_backplane_too():
+    """Scaled mode is the topology an operator reaches for to scale out, so
     the replica pin has to hold there, not only under the defaults."""
-    docs = _render(*CELERY, "autoscaling.enabled=true", "replicaCount=5", "workers.replicaCount=4")
+    docs = _render(*VALKEY, "autoscaling.enabled=true", "replicaCount=5", "workers.replicaCount=4")
     backend = _deployment(docs, "backend")
 
     assert backend["spec"]["replicas"] == 1
@@ -382,134 +350,80 @@ def test_backend_stays_single_pod_in_celery_mode_too():
 def test_worker_autoscaling_still_works():
     """The flip side — pinning the backend must not disarm the tier that DOES
     scale horizontally (ADR-15/ADR-16 ingest fleet)."""
-    docs = _render(*CELERY, "autoscaling.enabled=true")
+    docs = _render(*VALKEY, "autoscaling.enabled=true")
     targets = _autoscaler_targets(docs)
 
     assert any("worker" in name for name in targets), targets
     assert [doc for doc in docs if doc["kind"] == "ScaledObject"]
 
 
+def _worker_scaler(docs: list[dict]) -> tuple[dict, dict]:
+    scaled = next(doc for doc in docs if doc["kind"] == "ScaledObject")
+    (trigger,) = scaled["spec"]["triggers"]
+    auth = next(
+        doc
+        for doc in docs
+        if doc["kind"] == "TriggerAuthentication" and doc["metadata"]["name"] == trigger["authenticationRef"]["name"]
+    )
+    return trigger, auth
+
+
+def test_worker_autoscaling_reads_the_source_backlog_the_worker_drains():
+    """The ingest worker claims `discovered` rows from the Postgres control plane; it
+    never reads a Redis list, so a list trigger pins it at minReplicas forever."""
+    from backend.high_scale.ingest_controller.coordinator import SourceObjectDescriptor
+    from backend.high_scale.postgres_control import PostgresControlPlane
+
+    trigger, auth = _worker_scaler(_render(*STANDARD, "autoscaling.enabled=true"))
+    assert trigger["type"] == "postgresql"
+    assert auth["spec"]["secretTargetRef"] == [
+        {"parameter": "connection", "name": "test-release-fastly-log-analytics-secrets", "key": "METADATA_DSN"}
+    ]
+
+    control = PostgresControlPlane()
+    control.create_schema()
+    services = ("svc-keda-a", "svc-keda-b")
+    try:
+        with control.transaction(read_only=True) as connection:
+            (initial_backlog,) = connection.execute(trigger["metadata"]["query"]).fetchone()
+        for sid, count in zip(services, (3, 2), strict=True):
+            owner = control.initialize_owner(sid, owner="high_scale", source_cursor="__initial__")
+            control.discover_sources_batch(
+                sid,
+                "request",
+                [SourceObjectDescriptor(f"raw/request/{sid}/{i}.gz", f"c{i}", 1) for i in range(count)],
+                expected_owner=owner.current_owner,
+                expected_owner_epoch=owner.owner_epoch,
+            )
+        with control.transaction() as connection:
+            connection.execute(
+                "UPDATE high_scale_source_objects SET status='acknowledged' WHERE object_key = %s",
+                ("raw/request/svc-keda-a/0.gz",),
+            )
+            (backlog,) = connection.execute(trigger["metadata"]["query"]).fetchone()
+        assert backlog == initial_backlog + 4
+    finally:
+        with control.transaction() as connection:
+            connection.execute("DELETE FROM high_scale_source_objects WHERE service_id = ANY(%s)", (list(services),))
+            connection.execute("DELETE FROM high_scale_ownership WHERE service_id = ANY(%s)", (list(services),))
+
+
+def test_worker_autoscaling_follows_an_existing_secret():
+    trigger, auth = _worker_scaler(_render("secrets.existingSecret=fla-connections", "autoscaling.enabled=true"))
+    assert auth["spec"]["secretTargetRef"][0]["name"] == "fla-connections"
+
+
+def test_worker_autoscaling_without_a_metadata_dsn_fails_at_template_time():
+    assert "secrets.metadataDsn" in _render_error(_CURSOR, "autoscaling.enabled=true")
+
+
 def test_no_worker_scaledobject_without_a_worker_fleet():
-    """In sync mode there is no worker Deployment, so a ScaledObject would
+    """When workers.enabled=false there is no worker Deployment, so a ScaledObject would
     target a workload that does not exist."""
-    docs = _render(*STANDARD, "autoscaling.enabled=true")
+    docs = _render(*STANDARD, "workers.enabled=false", "autoscaling.enabled=true")
 
     assert not [doc for doc in docs if doc["kind"] == "ScaledObject"]
     assert all("worker" not in name for name in _autoscaler_targets(docs))
-
-
-# ── Optional high-scale application packaging ───────────────────────────────
-
-
-def _high_scale_docs(*extra: str) -> list[dict]:
-    return _render(
-        f"config.ducklakeCatalog={_PG}",
-        "secrets.existingSecret=fla-connections",
-        "highScale.enabled=true",
-        "highScale.sharedState.existingClaim=shared-app-state",
-        *extra,
-    )
-
-
-def test_high_scale_is_disabled_without_opt_in():
-    docs = _render(*STANDARD)
-    assert not [doc for doc in docs if "high-scale" in doc["metadata"]["name"]]
-    assert {doc["metadata"]["name"] for doc in docs if doc["kind"] == "Deployment"} == {
-        "test-release-fastly-log-analytics-backend",
-        "test-release-fastly-log-analytics-frontend",
-    }
-
-
-def test_high_scale_rejects_missing_shared_storage():
-    error = _render_error(*STANDARD, "highScale.enabled=true")
-    assert "require sharedState.existingClaim" in error
-
-
-def test_high_scale_renders_only_application_workloads_and_invariants():
-    docs = _high_scale_docs(
-        "highScale.image.repository=example.invalid/fla-high-scale",
-        "highScale.image.tag=test",
-        "highScale.secret.existingName=fla-high-scale-connections",
-    )
-    deployments = {
-        doc["metadata"]["name"]: doc
-        for doc in docs
-        if doc["kind"] == "Deployment" and "-high-scale-" in doc["metadata"]["name"]
-    }
-    assert {doc["metadata"]["labels"]["app.kubernetes.io/component"] for doc in deployments.values()} == {"ingest"}
-    assert len([doc for doc in docs if doc["kind"] == "PodDisruptionBudget"]) == 1
-    assert len([doc for doc in docs if doc["kind"] == "NetworkPolicy"]) == 1
-    assert not [doc for doc in docs if doc["kind"] in {"ClickHouseCluster", "KeeperCluster"}]
-    assert not [doc for doc in docs if doc["kind"] == "Secret"]
-
-    for deployment in deployments.values():
-        pod = deployment["spec"]["template"]["spec"]
-        assert pod["serviceAccountName"].endswith("-high-scale")
-        assert pod["containers"][0]["image"] == "example.invalid/fla-high-scale:test"
-        assert pod["containers"][0]["resources"]["requests"]["cpu"] == "250m"
-        assert pod["containers"][0]["securityContext"]["readOnlyRootFilesystem"] is True
-        # Packaging must not silently select an application runtime mode.
-        assert not any(entry["name"] == "DEPLOYMENT_MODE" for entry in pod["containers"][0].get("env", []))
-        assert pod["containers"][0]["envFrom"][0]["secretRef"]["name"] == "fla-high-scale-connections"
-        assert {
-            "name": "shared-state",
-            "mountPath": "/app/data",
-            "subPath": "data",
-        } in pod["containers"][0]["volumeMounts"]
-        assert pod["volumes"] == [
-            {"name": "tmp", "emptyDir": {}},
-            {
-                "name": "shared-state",
-                "persistentVolumeClaim": {"claimName": "shared-app-state"},
-            },
-        ]
-
-
-def test_high_scale_ingest_runs_continuous_worker_without_placeholder_workloads():
-    docs = _high_scale_docs(
-        "highScale.secret.existingName=fla-high-scale-connections",
-    )
-    deployments = {
-        doc["metadata"]["name"]: doc
-        for doc in docs
-        if doc["kind"] == "Deployment" and "-high-scale-" in doc["metadata"]["name"]
-    }
-
-    assert {doc["metadata"]["labels"]["app.kubernetes.io/component"] for doc in deployments.values()} == {"ingest"}
-    ingest = next(iter(deployments.values()))
-    assert ingest["spec"]["template"]["spec"]["containers"][0]["command"] == [
-        "python",
-        "-m",
-        "backend.high_scale.worker",
-    ]
-    worker_env = {entry["name"]: entry for entry in ingest["spec"]["template"]["spec"]["containers"][0]["env"]}
-    assert worker_env["HIGH_SCALE_WORKER_ID"] == {
-        "name": "HIGH_SCALE_WORKER_ID",
-        "valueFrom": {"fieldRef": {"fieldPath": "metadata.name"}},
-    }
-    assert {"name": "tmp", "mountPath": "/tmp"} in ingest["spec"]["template"]["spec"]["containers"][0]["volumeMounts"]
-    assert {"name": "tmp", "emptyDir": {}} in ingest["spec"]["template"]["spec"]["volumes"]
-
-
-def test_high_scale_rejects_unimplemented_workload_without_command():
-    error = _render_error(
-        *STANDARD,
-        "highScale.enabled=true",
-        "highScale.workloads.archive.enabled=true",
-        "highScale.secret.existingName=fla-high-scale-connections",
-    )
-    assert "high-scale workload archive requires an explicit command" in error
-
-
-def test_high_scale_can_disable_a_workload_and_secret_creation_is_explicit():
-    docs = _high_scale_docs(
-        "highScale.workloads.replay.enabled=false",
-        "highScale.secret.create=true",
-        "highScale.secret.stringData.CLICKHOUSE_URL=external-service",
-    )
-    assert len([doc for doc in docs if doc["kind"] == "Deployment" and "-high-scale-" in doc["metadata"]["name"]]) == 1
-    secret = next(doc for doc in docs if doc["kind"] == "Secret")
-    assert secret["stringData"]["CLICKHOUSE_URL"] == "external-service"
 
 
 # ── ClickHouse Helm Chart Gates ───────────────────────────────────────────────
@@ -764,6 +678,49 @@ def test_app_default_is_unchanged_and_mtls_wires_both_containers():
     assert "-X-Remote-Analyst" not in public["data"]["Caddyfile"]
 
 
+@pytest.mark.no_postgres
+def test_gateways_preserve_static_cache_and_enable_compression():
+    admin_docs = render(GATEWAY, GATEWAY_VALUES)
+    admin_cm = next(doc for doc in admin_docs if doc["kind"] == "ConfigMap")
+    admin_caddy = admin_cm["data"]["Caddyfile"]
+
+    # Cache-Control "no-store" must be scoped to @non_static, never unconditional in the global header block.
+    assert "@non_static" in admin_caddy
+    assert "not path /_next/static/* /_next/image* /geo/* /favicon.ico" in admin_caddy
+    assert 'header @non_static Cache-Control "no-store"' in admin_caddy
+    global_header_block = admin_caddy.split("\theader {\n", 1)[1].split("\n\t}", 1)[0]
+    assert "Cache-Control" not in global_header_block
+    for sec_directive in (
+        "-Server",
+        "X-Content-Type-Options nosniff",
+        "X-Frame-Options DENY",
+        "Referrer-Policy no-referrer",
+    ):
+        assert sec_directive in global_header_block
+
+    admin_host_block = admin_caddy.split("handle @admin_host {", 1)[1]
+    assert "@compressible" in admin_host_block
+    assert "not path_regexp sse_stream /(sse|[^/]*-?stream)$" in admin_host_block
+    assert "encode @compressible zstd gzip" in admin_host_block
+    assert "header_up -Accept-Encoding" in admin_caddy
+
+    app_docs = _render(
+        *STANDARD,
+        "adminGateway.enabled=true",
+        "adminGateway.existingSecret=operator-gateway",
+        "adminGateway.host=admin.example.com",
+        "adminGateway.image=registry.example.com/fla-admin-gateway:test",
+    )
+    public_cm = next(
+        doc for doc in app_docs if doc["kind"] == "ConfigMap" and doc["metadata"]["name"].endswith("-public-gateway")
+    )
+    public_caddy = public_cm["data"]["Caddyfile"]
+    assert "@compressible" in public_caddy
+    assert "not path_regexp sse_stream /(sse|[^/]*-?stream)$" in public_caddy
+    assert "encode @compressible zstd gzip" in public_caddy
+    assert "header_up -Accept-Encoding" in public_caddy
+
+
 def _empty_dirs(docs):
     return [
         volume["emptyDir"]
@@ -841,3 +798,196 @@ def test_gateway_dockerfile_rewrites_caddy_binary_unconditionally():
     assert "mv -f /tmp/caddy /usr/bin/caddy" in run
     assert run.index("cp /usr/bin/caddy") < run.index("mv -f /tmp/caddy")
     assert 'test -z "$(getcap /usr/bin/caddy)"' in run
+
+
+@pytest.mark.no_postgres
+def test_caddy_builds_and_local_references_share_the_reviewed_version():
+    version = "2.11.9"
+    for path in ("caddy/Dockerfile", "deploy/admin-gateway/Dockerfile"):
+        dockerfile = (ROOT / path).read_text()
+        # Upstream caddy:* images set ENV CADDY_VERSION=v<ver>; in Kaniko,
+        # base-image ENV shadows same-named ARG in RUN shells ("vv2.11.9").
+        assert "CADDY_VERSION" not in dockerfile
+        assert "CADDY_IMAGE" not in dockerfile
+        assert f"FROM caddy:{version}-builder@" in dockerfile
+        assert f"FROM caddy:{version}-alpine@" in dockerfile
+        assert not any(line.startswith("FROM ") and "$" in line for line in dockerfile.splitlines())
+        assert f"xcaddy build v{version}" in dockerfile
+        assert f"caddy version | grep -F v{version}" in dockerfile
+
+    chart = yaml.safe_load((ROOT / "deploy/chart/admin-gateway/Chart.yaml").read_text())
+    assert chart["appVersion"] == version
+    assert f"image: caddy:{version}-alpine" in (ROOT / "docker-compose.common.yml").read_text()
+    assert f"image: caddy-ratelimit:{version}-alpine" in (ROOT / "docker-compose.prod.yml").read_text()
+    assert f"image: fla-admin-gateway:{version}" in (ROOT / "docker-compose.admin-mtls.yml").read_text()
+
+
+# ── App NetworkPolicies & Grafana hardening ──────────────────────────────────
+
+
+@pytest.mark.no_postgres
+def test_app_network_policies_render_by_default_and_are_opt_outable():
+    docs = _render(*STANDARD)
+    netpols = {doc["metadata"]["name"]: doc for doc in docs if doc["kind"] == "NetworkPolicy"}
+    assert set(netpols) == {
+        "test-release-fastly-log-analytics-backend",
+        "test-release-fastly-log-analytics-frontend",
+        "test-release-fastly-log-analytics-worker",
+    }
+    assert not any("-telemetry-" in name for name in netpols)
+
+    backend_np = netpols["test-release-fastly-log-analytics-backend"]["spec"]
+    assert backend_np["podSelector"]["matchLabels"] == {
+        "app.kubernetes.io/name": "fastly-log-analytics-backend",
+        "app.kubernetes.io/instance": "test-release",
+    }
+    assert backend_np["policyTypes"] == ["Ingress"]
+    assert backend_np["ingress"] == [
+        {
+            "from": [{"podSelector": {}}],
+            "ports": [{"protocol": "TCP", "port": 8000}],
+        }
+    ]
+
+    frontend_np = netpols["test-release-fastly-log-analytics-frontend"]["spec"]
+    assert frontend_np["podSelector"]["matchLabels"] == {
+        "app.kubernetes.io/name": "fastly-log-analytics-frontend",
+        "app.kubernetes.io/instance": "test-release",
+    }
+    assert frontend_np["policyTypes"] == ["Ingress"]
+    assert frontend_np["ingress"] == [
+        {
+            "from": [{"podSelector": {}}],
+            "ports": [{"protocol": "TCP", "port": 3000}],
+        }
+    ]
+
+    worker_np = netpols["test-release-fastly-log-analytics-worker"]["spec"]
+    assert worker_np["podSelector"]["matchLabels"] == {
+        "app.kubernetes.io/name": "fastly-log-analytics-worker",
+        "app.kubernetes.io/instance": "test-release",
+    }
+    assert worker_np["policyTypes"] == ["Ingress"]
+    assert worker_np["ingress"] == []
+
+    disabled_docs = _render(*STANDARD, "networkPolicy.enabled=false")
+    assert not [doc for doc in disabled_docs if doc["kind"] == "NetworkPolicy"]
+
+    no_worker_docs = _render(*STANDARD, "workers.enabled=false")
+    assert not [
+        doc for doc in no_worker_docs if doc["kind"] == "NetworkPolicy" and doc["metadata"]["name"].endswith("-worker")
+    ]
+
+
+@pytest.mark.no_postgres
+def test_app_network_policies_support_ingress_from_only_without_public_gateway():
+    ingress_peer = (
+        "networkPolicy.ingressFrom[0].namespaceSelector.matchLabels.kubernetes\\.io/metadata\\.name=ingress-nginx"
+    )
+    direct_docs = _render(*STANDARD, ingress_peer)
+    direct_nps = {doc["metadata"]["name"]: doc["spec"] for doc in direct_docs if doc["kind"] == "NetworkPolicy"}
+    for suffix in ("backend", "frontend"):
+        peers = direct_nps[f"test-release-fastly-log-analytics-{suffix}"]["ingress"][0]["from"]
+        assert peers == [
+            {"podSelector": {}},
+            {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "ingress-nginx"}}},
+        ]
+
+    gateway_docs = _render(
+        *STANDARD,
+        ingress_peer,
+        "adminGateway.enabled=true",
+        "adminGateway.existingSecret=operator-gateway",
+        "adminGateway.host=admin.example.com",
+        "adminGateway.image=registry.example.com/fla-admin-gateway:test",
+    )
+    gateway_nps = {doc["metadata"]["name"]: doc["spec"] for doc in gateway_docs if doc["kind"] == "NetworkPolicy"}
+    for suffix in ("backend", "frontend"):
+        peers = gateway_nps[f"test-release-fastly-log-analytics-{suffix}"]["ingress"][0]["from"]
+        assert peers == [{"podSelector": {}}]
+
+
+@pytest.mark.no_postgres
+def test_observability_grafana_network_policy_and_security_context():
+    docs = _render(*STANDARD, "observability.enabled=true")
+    grafana_np = next(
+        doc for doc in docs if doc["kind"] == "NetworkPolicy" and doc["metadata"]["name"].endswith("-grafana")
+    )
+    assert "-telemetry-" not in grafana_np["metadata"]["name"]
+    spec = grafana_np["spec"]
+    assert spec["podSelector"]["matchLabels"] == {
+        "app.kubernetes.io/name": "fastly-log-analytics-grafana",
+        "app.kubernetes.io/instance": "test-release",
+    }
+    assert spec["policyTypes"] == ["Ingress", "Egress"]
+    assert spec["ingress"] == []
+    assert spec["egress"] == [
+        {
+            "to": [
+                {
+                    "podSelector": {
+                        "matchLabels": {
+                            "app.kubernetes.io/name": "fastly-log-analytics-prometheus",
+                            "app.kubernetes.io/instance": "test-release",
+                        }
+                    }
+                }
+            ],
+            "ports": [{"protocol": "TCP", "port": 9090}],
+        },
+        {
+            "to": [
+                {
+                    "podSelector": {
+                        "matchLabels": {
+                            "app.kubernetes.io/name": "fastly-log-analytics-tempo",
+                            "app.kubernetes.io/instance": "test-release",
+                        }
+                    }
+                }
+            ],
+            "ports": [{"protocol": "TCP", "port": 3200}],
+        },
+        {
+            "ports": [
+                {"protocol": "UDP", "port": 53},
+                {"protocol": "TCP", "port": 53},
+            ]
+        },
+    ]
+
+    grafana = _deployment(docs, "grafana")
+    pod_spec = grafana["spec"]["template"]["spec"]
+    assert pod_spec["automountServiceAccountToken"] is False
+    assert pod_spec["securityContext"]["runAsNonRoot"] is True
+    assert pod_spec["securityContext"]["runAsUser"] == 472
+    assert pod_spec["securityContext"]["runAsGroup"] == 472
+    assert pod_spec["securityContext"]["fsGroup"] == 472
+
+    grafana_env = _env(grafana)
+    assert grafana_env["GF_AUTH_ANONYMOUS_ENABLED"]["value"] == "false"
+    assert "GF_AUTH_ANONYMOUS_ORG_ROLE" not in grafana_env
+
+    anon_docs = _render(*STANDARD, "observability.enabled=true", "observability.grafana.anonymousAdmin=true")
+    anon_env = _env(_deployment(anon_docs, "grafana"))
+    assert anon_env["GF_AUTH_ANONYMOUS_ENABLED"]["value"] == "true"
+    assert anon_env["GF_AUTH_ANONYMOUS_ORG_ROLE"]["value"] == "Admin"
+
+    container = pod_spec["containers"][0]
+    assert container["securityContext"]["allowPrivilegeEscalation"] is False
+    assert container["securityContext"]["capabilities"] == {"drop": ["ALL"]}
+    assert container["securityContext"]["readOnlyRootFilesystem"] is True
+
+    mounts = {m["mountPath"] for m in container["volumeMounts"]}
+    assert {"/var/lib/grafana", "/var/lib/grafana/dashboards", "/tmp"}.issubset(mounts)
+    empty_dirs = [v["emptyDir"] for v in pod_spec["volumes"] if "emptyDir" in v]
+    assert empty_dirs
+    assert all(ed.get("sizeLimit") for ed in empty_dirs)
+
+    override_docs = _render(
+        *STANDARD,
+        "observability.enabled=true",
+        "observability.grafana.securityContext.readOnlyRootFilesystem=false",
+    )
+    override_container = _deployment(override_docs, "grafana")["spec"]["template"]["spec"]["containers"][0]
+    assert override_container["securityContext"]["readOnlyRootFilesystem"] is False

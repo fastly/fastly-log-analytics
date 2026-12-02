@@ -7,11 +7,10 @@ platform; only the host-provisioning steps differ.
 ## 1. Host provisioning
 
 - **Image**: `Canonical:0001-com-ubuntu-server-jammy:22_04-lts-gen2:latest`.
-- **VM size**: `Standard_D2s_v5` (2 vCPU / 8 GB RAM) is the minimum. DuckDB
-  and pyarrow load the active session's parquet shards into memory, and the
-  OS plus the Next.js frontend eat ~1 GB before the backend starts.
-  `Standard_D4s_v5` (16 GB) is the comfortable size for a busy single-tenant
-  deploy.
+- **VM size**: `Standard_D2s_v5` (2 vCPU / 8 GB RAM) is the minimum for running
+  ClickHouse 24.8, PostgreSQL 16, the stateless ingest worker, the FastAPI
+  backend, and the Next.js frontend together. `Standard_D4s_v5` (16 GB) is the
+  comfortable size for a busy single-tenant deploy.
 - **OS disk**: 64 GB Premium SSD (P10) is sufficient for the OS plus
   container images.
 - **Data disk**: attach a separate managed disk (128-512 GB Premium SSD)
@@ -62,11 +61,11 @@ echo "UUID=$(sudo blkid -s UUID -o value /dev/sdc) /mnt/app-data ext4 defaults,n
   | sudo tee -a /etc/fstab
 
 sudo chown -R $USER:$USER /mnt/app-data
-mkdir -p /mnt/app-data/{data,cache,configs,postgres}
+mkdir -p /mnt/app-data/{data,configs,postgres,clickhouse}
 ```
 
-`docker-compose.prod.yml` bind-mounts `/mnt/app-data/{configs,data,cache,postgres}`
-directly into the `backend` and `postgres` containers (overriding the relative
+`docker-compose.prod.yml` bind-mounts `/mnt/app-data/{configs,data,postgres,clickhouse}`
+directly into the `backend`, `worker`, `postgres`, and `clickhouse` containers (overriding the relative
 paths in `docker-compose.yml`), so `/mnt/app-data` must exist at that path.
 
 ## 4. Caddy / SSL
@@ -92,35 +91,25 @@ HTTP on `:80` either way.
 cd /mnt/app-data
 git clone https://github.com/fastly/fastly-log-analytics.git
 cd fastly-log-analytics
-# Create .env from .env.example and set DUCKLAKE_PG_PASSWORD.
-# Copy configs from your local dev box or restore from blob storage backup.
-# The backend runs as UID/GID 1000: make data/, cache/, and configs/ writable
-# by that user (sudo chown -R 1000:1000 /mnt/app-data/{data,cache,configs}).
+# Create .env from .env.example and set POSTGRES_PASSWORD and CLICKHOUSE_PASSWORD.
+# Restore PostgreSQL and ClickHouse from their backups (or recover cold-start
+# service config and archives from FOS via scripts/restore_from_fos.py).
+# The backend and worker run as UID/GID 1000: make data/ writable by that user
+# (sudo chown -R 1000:1000 /mnt/app-data/data).
 docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
 ```
 
-The repeat-deploy flow is the platform-agnostic `restart.sh` pattern:
+Use the low-downtime `restart.sh` sequence in [gce.md](gce.md), including its
+force-push handling and Caddy safeguards. When using the Key Vault wrapper
+below, define its Compose array as:
 
 ```sh
-#!/usr/bin/env bash
-# ~/restart.sh on the VM
-set -euo pipefail
-cd /mnt/app-data/fastly-log-analytics
-git pull
-docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
-for i in $(seq 1 100); do
-  if curl -fsS 'http://localhost:8000/api/health?deep=1' 2>/dev/null | grep -q '^{"status":"ok"'; then
-    echo "backend warm after $((i * 15))s"
-    exit 0
-  fi
-  sleep 15
-done
-echo "backend did not report ready within 25 min" >&2
-exit 1
+COMPOSE=(/usr/local/sbin/fla-with-azure-secrets docker compose \
+  -f docker-compose.yml -f docker-compose.prod.yml)
 ```
 
-After a force-push to the deploy branch, pre-flight with
-`git fetch && git reset --hard origin/<branch>` before running `restart.sh`.
+Do not replace the reference sequence with one broad `up -d --build`; that
+unnecessarily recreates dependencies and can take Caddy offline.
 
 ### Optional systemd unit
 
@@ -138,6 +127,7 @@ RemainAfterExit=yes
 WorkingDirectory=/mnt/app-data/fastly-log-analytics
 ExecStart=/usr/bin/docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
 ExecStop=/usr/bin/docker compose -f docker-compose.yml -f docker-compose.prod.yml down
+User=<deploy-user>
 
 [Install]
 WantedBy=multi-user.target
@@ -148,37 +138,75 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now fastly-log-analytics
 ```
 
+Replace `<deploy-user>` before installing the unit. If the deployment uses
+Key Vault, also replace both lifecycle commands with:
+
+```ini
+ExecStart=/usr/local/sbin/fla-with-azure-secrets /usr/bin/docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
+ExecStop=/usr/local/sbin/fla-with-azure-secrets /usr/bin/docker compose -f docker-compose.yml -f docker-compose.prod.yml down
+```
+
+The ID file contains only vault and secret names, not secret values, and
+should be root-owned mode `0644` or stricter.
+
 ## 6. Secrets management
 
-The stack reads database and auth secrets (`DUCKLAKE_PG_PASSWORD`, `METADATA_DSN`,
-`DUCKLAKE_CATALOG`, `ADMIN_SHARED_SECRET`, `OAUTH_*`) from environment variables,
-while per-service Fastly Object Storage credentials live in `configs/{service_id}.json`
-(and the PostgreSQL metadata store).
-Three options for managing VM environment secrets, in order of preference:
+The stack reads database and auth secrets (`POSTGRES_PASSWORD`, `METADATA_DSN`,
+`CLICKHOUSE_PASSWORD`, `ADMIN_SHARED_SECRET`, `OAUTH_*`) from environment
+variables. Service configuration, including FOS credentials, is stored in
+PostgreSQL (`service_configs` table).
+Two options for managing VM environment secrets, in order of preference:
 
 1. **Azure Key Vault + system-assigned managed identity**. Enable a managed
    identity on the VM, grant it `get` on the specific Key Vault secret
-   (`get` only — not `list`), and use a wrapper script that calls
-   `az keyvault secret show` (or `curl` against IMDS for the access token,
-   then the Key Vault REST API) to export the secret before
-   `docker compose up`. **This is the preferred option on Azure** — no
-   long-lived credentials touch the VM disk, and rotating the secret in
-   Key Vault means the next `restart.sh` picks up the new value with no
-   redeploy.
-2. **Service principal client secret in a `.env` file**. Less preferred —
-   you now have a long-lived credential on disk that itself unlocks the
-   Key Vault. Use this only if the VM cannot use managed identity (some
-   subscription policies forbid it).
-3. **`.env` file with the Fastly credentials directly**,
-   `chmod 600`. Simplest; acceptable for solo-dev deploys. Not acceptable
-   if multiple operators share the VM.
+   (`get` only — not `list`). Install Azure CLI from Microsoft's current
+   package repository, then create
+   `/etc/fastly-log-analytics/azure-secret-ids`:
 
-**When to prefer managed identity over baked-in service account creds**:
-always, unless something blocks it. Managed identity removes the
-credential-rotation problem entirely — the IMDS-provided token is short-lived
-(rotated every hour) and never lands on disk. Baked-in creds (option 3) only
-make sense for a solo-dev environment where the operational simplicity wins
-over the marginal security delta.
+   ```sh
+   AZURE_KEY_VAULT=<vault-name>
+   AZURE_POSTGRES_PASSWORD_SECRET=<secret-name>
+   AZURE_CLICKHOUSE_PASSWORD_SECRET=<secret-name>
+   ```
+
+   Create `/usr/local/sbin/fla-with-azure-secrets` as root, mode `0755`:
+
+   ```sh
+   #!/usr/bin/env bash
+   set -euo pipefail
+
+   set -a
+   . /etc/fastly-log-analytics/azure-secret-ids
+   set +a
+
+   : "${AZURE_KEY_VAULT:?missing AZURE_KEY_VAULT}"
+   : "${AZURE_POSTGRES_PASSWORD_SECRET:?missing AZURE_POSTGRES_PASSWORD_SECRET}"
+   : "${AZURE_CLICKHOUSE_PASSWORD_SECRET:?missing AZURE_CLICKHOUSE_PASSWORD_SECRET}"
+
+   az login --identity --allow-no-subscriptions >/dev/null
+   export POSTGRES_PASSWORD="$(
+     az keyvault secret show --vault-name "$AZURE_KEY_VAULT" \
+       --name "$AZURE_POSTGRES_PASSWORD_SECRET" --query value --output tsv
+   )"
+   export CLICKHOUSE_PASSWORD="$(
+     az keyvault secret show --vault-name "$AZURE_KEY_VAULT" \
+       --name "$AZURE_CLICKHOUSE_PASSWORD_SECRET" --query value --output tsv
+   )"
+   exec "$@"
+   ```
+
+   Add equivalent secret-name variables and exports for optional auth secrets
+   the install enables. Use the wrapper for manual restarts and systemd.
+   Rotated values are loaded on the next invocation; no long-lived cloud
+   credential is stored on the VM.
+2. **`.env` file with the application secrets directly**, mode `0600` and
+   owned by the deploy user. This is simpler but leaves long-lived values on
+   the managed disk. Use it only when managed identity is unavailable and the
+   operational tradeoff is acceptable.
+
+Prefer managed identity whenever the subscription permits it. The wrapper
+obtains a short-lived access token and never stores a long-lived Azure
+credential on the VM.
 
 Do **not** bake credentials into the docker image — the image is built from a
 public repo.

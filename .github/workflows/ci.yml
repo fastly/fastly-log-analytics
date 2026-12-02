@@ -32,34 +32,31 @@ jobs:
         env:
           POSTGRES_USER: fla
           POSTGRES_PASSWORD: fla_test_password
-          POSTGRES_DB: ducklake_test
+          POSTGRES_DB: fla_test
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U fla -d ducklake_test"
+          --health-cmd "pg_isready -U fla -d fla_test"
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
 
     env:
-      # Metadata storage (cron/ingest bookkeeping) and DuckLake's commit-path
-      # catalog both point at the postgres service container above — see
-      # docs/adr/15-multi-writer-topology.md. tests/conftest.py's
-      # _pg_worker_schema fixture layers a per-xdist-worker schema on top of
-      # this DSN via `options=-c search_path=...` for parallel-safe isolation.
-      # DUCKLAKE_CATALOG must be the bare DSN (no `postgres:` prefix) —
-      # backend/core/storage/_core.py::_ducklake_attach adds that prefix
-      # itself before the ATTACH statement.
-      METADATA_DSN: postgresql://fla:fla_test_password@localhost:5432/ducklake_test
-      DUCKLAKE_CATALOG: postgresql://fla:fla_test_password@localhost:5432/ducklake_test
+      # Metadata storage (cron/ingest bookkeeping) points at the postgres
+      # service container above. tests/conftest.py's _pg_worker_schema fixture
+      # layers a per-xdist-worker schema on top of this DSN via
+      # `options=-c search_path=...` for parallel-safe isolation.
+      METADATA_DSN: postgresql://fla:fla_test_password@localhost:5432/fla_test
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
 
       - name: Setup Node
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
-          node-version: 24
+          node-version: 26
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
@@ -109,17 +106,25 @@ jobs:
           # Resolve the release arch from the runner so this works on both
           # x86_64 and arm64 runners (e.g. ubuntu-22.04 vs ubuntu-22.04-arm).
           case "$(uname -m)" in
-            x86_64)  ARCH=amd64 ;;
-            aarch64) ARCH=arm64 ;;
+            x86_64)
+              ARCH=amd64
+              FALCO_SHA256=9888d04cd63a6b1058ecf228997f7ee6a18480394bfa9e5e00c8d8f46d03d19f
+              ;;
+            aarch64)
+              ARCH=arm64
+              FALCO_SHA256=b559fb0772fc280337b03c7b9d9221a0bd89c274c7d917f4c0832e1578d05dfa
+              ;;
             *) echo "unsupported arch: $(uname -m)" >&2; exit 1 ;;
           esac
           # Extract the whole archive (no member arg) — it contains only the
           # binary, stored as "./falco". GNU tar (the runner's tar) won't match
           # a bare "falco" against the "./"-prefixed name, so naming the member
-          # fails with "falco: Not found in archive". This mirrors how
-          # backend/Dockerfile installs falco, keeping CI and prod identical.
-          sudo curl -sSfL "https://github.com/ysugimoto/falco/releases/download/v${FALCO_VERSION}/falco-linux-${ARCH}.tar.gz" \
-            | sudo tar -xz -C /usr/local/bin
+          # fails with "falco: Not found in archive".
+          curl -sSfL "https://github.com/ysugimoto/falco/releases/download/v${FALCO_VERSION}/falco-linux-${ARCH}.tar.gz" \
+            -o /tmp/falco.tar.gz
+          echo "${FALCO_SHA256}  /tmp/falco.tar.gz" | sha256sum -c -
+          sudo tar -xz -f /tmp/falco.tar.gz -C /usr/local/bin
+          rm -f /tmp/falco.tar.gz
           sudo chmod +x /usr/local/bin/falco
           falco --version
 
@@ -131,21 +136,32 @@ jobs:
           GITLEAKS_VERSION=8.30.1
           # gitleaks names x86_64 assets "x64" (not "amd64"); arm64 matches.
           case "$(uname -m)" in
-            x86_64)  ARCH=x64 ;;
-            aarch64) ARCH=arm64 ;;
+            x86_64)
+              ARCH=x64
+              GITLEAKS_SHA256=551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+              ;;
+            aarch64)
+              ARCH=arm64
+              GITLEAKS_SHA256=e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080
+              ;;
             *) echo "unsupported arch: $(uname -m)" >&2; exit 1 ;;
           esac
-          sudo curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_${ARCH}.tar.gz" \
-            | sudo tar -xz -C /usr/local/bin gitleaks
+          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_${ARCH}.tar.gz" \
+            -o /tmp/gitleaks.tar.gz
+          echo "${GITLEAKS_SHA256}  /tmp/gitleaks.tar.gz" | sha256sum -c -
+          sudo tar -xz -f /tmp/gitleaks.tar.gz -C /usr/local/bin gitleaks
+          rm -f /tmp/gitleaks.tar.gz
           sudo chmod +x /usr/local/bin/gitleaks
           gitleaks version
 
       - name: Secret scan (gitleaks)
-        # Scans full git history against the .gitleaks.toml allowlist.
+        # Scans full git history against exact fixture-path and historical
+        # fingerprint suppressions only.
         # `--exit-code 1` is the default; explicit for clarity. Anything
         # the allowlist doesn't cover fails the build with a redacted
-        # diagnostic — see CONTRIBUTING.md / AGENTS.md for the
-        # suppression playbook.
+        # diagnostic. Adjudicate the finding, then use a line-scoped inline
+        # allow for a current fixture or an exact .gitleaksignore fingerprint
+        # for one historical finding; never add a broad path pattern.
         run: gitleaks detect --no-banner --redact --config .gitleaks.toml --exit-code 1
 
       - name: Install osv-scanner
@@ -155,13 +171,21 @@ jobs:
         run: |
           OSV_VERSION=2.2.4
           case "$(uname -m)" in
-            x86_64)  ARCH=amd64 ;;
-            aarch64) ARCH=arm64 ;;
+            x86_64)
+              ARCH=amd64
+              OSV_SHA256=7702cd1e5d9f5059dd9570f4ad967f27d3c5f5391b371ec937b384c238177f55
+              ;;
+            aarch64)
+              ARCH=arm64
+              OSV_SHA256=94d1c520b30a7e28b0189b2a1dd24c7b08f41887186e8ae3f811067ec9ed7043
+              ;;
             *) echo "unsupported arch: $(uname -m)" >&2; exit 1 ;;
           esac
-          sudo curl -sSfL "https://github.com/google/osv-scanner/releases/download/v${OSV_VERSION}/osv-scanner_linux_${ARCH}" \
-            -o /usr/local/bin/osv-scanner
-          sudo chmod +x /usr/local/bin/osv-scanner
+          curl -sSfL "https://github.com/google/osv-scanner/releases/download/v${OSV_VERSION}/osv-scanner_linux_${ARCH}" \
+            -o /tmp/osv-scanner
+          echo "${OSV_SHA256}  /tmp/osv-scanner" | sha256sum -c -
+          sudo install -m 0755 /tmp/osv-scanner /usr/local/bin/osv-scanner
+          rm -f /tmp/osv-scanner
           osv-scanner --version
 
       - name: Dependency vulnerability scan (osv-scanner, CRITICAL gate)
@@ -191,13 +215,21 @@ jobs:
         run: |
           TFLINT_VERSION=0.55.0
           case "$(uname -m)" in
-            x86_64)  ARCH=amd64 ;;
-            aarch64) ARCH=arm64 ;;
+            x86_64)
+              ARCH=amd64
+              TFLINT_SHA256=a2baead74dfcbcb4fade8ba6e1a7dd29b090edec2b8c6594c1e047d6a6487363
+              ;;
+            aarch64)
+              ARCH=arm64
+              TFLINT_SHA256=0d3111c2cf84261595de1e90143dbd6fb2243a5406bc1573d04fbc66241ce06d
+              ;;
             *) echo "unsupported arch: $(uname -m)" >&2; exit 1 ;;
           esac
-          sudo curl -sSfL "https://github.com/terraform-linters/tflint/releases/download/v${TFLINT_VERSION}/tflint_linux_${ARCH}.zip" \
+          curl -sSfL "https://github.com/terraform-linters/tflint/releases/download/v${TFLINT_VERSION}/tflint_linux_${ARCH}.zip" \
             -o /tmp/tflint.zip
-          sudo unzip /tmp/tflint.zip -d /usr/local/bin tflint
+          echo "${TFLINT_SHA256}  /tmp/tflint.zip" | sha256sum -c -
+          sudo unzip -q /tmp/tflint.zip -d /usr/local/bin tflint
+          rm -f /tmp/tflint.zip
           sudo chmod +x /usr/local/bin/tflint
           tflint --version
 
@@ -229,9 +261,9 @@ jobs:
         # raise it as backend coverage clears the next floor. `make ratchet` prints actual.
         #
         # `-n auto` parallelizes via pytest-xdist (TESTING_PLAN_3 item 21).
-        # Verified safe: per-service SQLite (`{id}.metadata.db`) + per-test
-        # tmp_path give file isolation; autouse `_reset_module_caches` resets
-        # the 8 module-level caches between tests; moto fixtures are per-test.
+        # Verified safe: PostgreSQL per-worker test DBs (`fla_test_slot<N>`) + per-test
+        # tmp_path give isolation; autouse `_reset_module_caches` resets
+        # the module-level caches between tests; moto fixtures are per-test.
         # Local run: 2268 passed in 58s under `-n auto` vs ~3min serial.
         #
         # Two runs (mirrors Makefile `test-ci`; the only divergence is `nice`,
@@ -244,8 +276,19 @@ jobs:
         #   Run 2: terraform tests serial, --cov-append so the single
         #          --cov-fail-under=85 gate sees the COMBINED coverage.
         run: |
-          uv run pytest -n auto -m "not terraform_cli and not flaky_quarantine" --cov=backend --cov-report=
+          uv run pytest -n auto -m "not terraform_cli and not flaky_quarantine" --ignore=tests/e2e_security --cov=backend --cov-report=
           uv run pytest -n 0 -m terraform_cli --cov=backend --cov-append --cov-report=term --cov-fail-under=85
+
+      - name: High-Scale disposable database integration proofs
+        env:
+          RUN_DISPOSABLE_POSTGRES_INTEGRATION: "1"
+          RUN_HS_READERS_CLICKHOUSE_INTEGRATION: "1"
+          RUN_DISPOSABLE_P1_JOURNEY: "1"
+        run: |
+          uv run pytest -n 0 \
+            tests/high_scale/test_postgres_control_integration.py \
+            tests/high_scale/test_insights_rollup.py::test_real_clickhouse_receipt_predicates_fence_serving_and_legacy_hourly_rows
+          uv run pytest -n 0 "tests/high_scale/test_p1_disposable_journey.py::test_p1_disposable_real_store_journey[high_scale]"
 
       - name: Worker-crash diagnostics (memory and kernel log)
         # pytest-xdist reports a killed worker only as "node down: Not properly terminated";
@@ -297,23 +340,10 @@ jobs:
         run: bash scripts/check_no_inline_metric_coalesce.sh
 
       - name: Deploy config validation (compose + helm chart)
-        # Mirrors `make deploy-validate`. All compose configurations are
-        # parsed without a daemon; helm lint +
-        # template validate deploy/chart/fastly-log-analytics (ubuntu runners
-        # ship both docker and helm).
-        run: |
-          docker compose -f docker-compose.yml -f docker-compose.prod.yml config -q
-          docker compose -f docker-compose.yml -f docker-compose.observability.standard.yml config -q
-          docker compose -f docker-compose.yml -f docker-compose.prod.yml -f docker-compose.observability.standard.yml -f docker-compose.observability.standard.prod.yml config -q
-          docker compose -f docker-compose.multipod.yml config -q
-          docker compose -f docker-compose.multipod.yml -f docker-compose.observability.yml config -q
-          if command -v helm >/dev/null 2>&1; then
-            helm lint deploy/chart/fastly-log-analytics --set config.ducklakeCatalog=postgresql://fla:pw@postgres:5432/ducklake --set secrets.metadataDsn=postgresql://fla:pw@postgres:5432/ducklake
-            helm template ci-validate deploy/chart/fastly-log-analytics --set config.ducklakeCatalog=postgresql://fla:pw@postgres:5432/ducklake --set secrets.metadataDsn=postgresql://fla:pw@postgres:5432/ducklake >/dev/null
-            helm template ci-validate deploy/chart/fastly-log-analytics --set global.privateObservability.enabled=true --set config.ducklakeCatalog=postgresql://fla:pw@postgres:5432/ducklake --set secrets.metadataDsn=postgresql://fla:pw@postgres:5432/ducklake >/dev/null
-          else
-            echo "helm not installed; skipping chart lint/template"
-          fi
+        # Keep local and CI deployment-surface validation identical.
+        env:
+          REQUIRE_HELM: "1"
+        run: bash scripts/validate_deploy_config.sh
 
       - name: Stray file gate (*.bak, root openapi.json)
         # Mirrors `make stray-file-gate`. Fails if any *.bak file or a
@@ -336,18 +366,15 @@ jobs:
         run: bash scripts/check_security_regression_count.sh
 
       - name: Emit perf samples (CI-scale synthetic load)
-        # Produces tests/perf/latest.json from a 100K-row in-memory
-        # DuckDB dataset (~2 s wall). The gate below compares to
+        # Produces tests/perf/latest.json from a 100K-row synthetic dataset.
+        # The gate below compares to
         # tests/perf/baseline.json and fails on >regression_pct_threshold%
         # over baseline (50 % default; tuned for GH Actions runner
         # variance at CI scale).
         run: uv run python scripts/emit_perf_latest.py
 
-      - name: Perf gate (load-harness baseline)
+      - name: Perf gate (synthetic benchmark baseline)
         # Compares the just-emitted latest.json against baseline.json.
-        # Production targets (≤2800 / ≤1900 ms) are documented in
-        # baseline.json's production_targets_comment for traceability
-        # but enforced by the manual loadtest probe, not this CI gate.
         run: bash scripts/perf_gate.sh
 
   frontend:
@@ -364,18 +391,17 @@ jobs:
         env:
           POSTGRES_USER: fla
           POSTGRES_PASSWORD: fla_test_password
-          POSTGRES_DB: ducklake_test
+          POSTGRES_DB: fla_test
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U fla -d ducklake_test"
+          --health-cmd "pg_isready -U fla -d fla_test"
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
 
     env:
-      METADATA_DSN: postgresql://fla:fla_test_password@localhost:5432/ducklake_test
-      DUCKLAKE_CATALOG: postgresql://fla:fla_test_password@localhost:5432/ducklake_test
+      METADATA_DSN: postgresql://fla:fla_test_password@localhost:5432/fla_test
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -383,7 +409,7 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
-          node-version: 24
+          node-version: 26
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
@@ -451,27 +477,28 @@ jobs:
     timeout-minutes: 30
     defaults:
       run:
-        working-directory: compute/scorer
+        working-directory: compute
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install Rust toolchain
-        # compute/scorer/rust-toolchain.toml pins the channel (1.90). We install
+        # compute/rust-toolchain.toml pins the channel (1.96.0). We install
         # that toolchain explicitly so `rustc`/`cargo` exist for the cache step
         # below; rustup then honours the toml override when cargo runs here.
         # Install rustup itself only if the runner image doesn't ship it.
         run: |
           if ! command -v cargo >/dev/null && [ ! -x "$HOME/.cargo/bin/cargo" ]; then
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-              | sh -s -- -y --default-toolchain 1.90 --profile minimal
+              | sh -s -- -y --default-toolchain 1.96.0 --profile minimal
           fi
+          rustup toolchain install 1.96.0 --profile minimal
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       - name: Cache cargo registry + build
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: compute/scorer
+          workspaces: compute
 
       - name: Run scorer unit tests
         # Native (host-target) tests: Python↔Rust normalize/cookie/matrix
@@ -481,7 +508,7 @@ jobs:
         # also fails if Cargo.lock drifted. No Fastly CLI needed: the dev
         # profile builds for the host; Wasm is only built for deploy
         # (`make scorer-package`).
-        run: cargo test --locked
+        run: cargo test -p session-scorer -p compute-common --locked
 
       - name: Audit dependencies for RustSec advisories
         # The scorer verifies AES-GCM cookie integrity at the edge, so a future
@@ -494,3 +521,129 @@ jobs:
           cargo audit --version 2>/dev/null | grep -q ' 0.22.2$' \
             || cargo install cargo-audit --version 0.22.2 --locked --force
           cargo audit
+
+  cloud-ci:
+    name: Cloud Compute & Browser Engine
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    # make vcl-test includes backend VCL semantics tests whose shared fixtures
+    # bootstrap metadata, even though the Cloud runtime itself has no database.
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: fla
+          POSTGRES_PASSWORD: fla_test_password
+          POSTGRES_DB: fla_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U fla -d fla_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      METADATA_DSN: postgresql://fla:fla_test_password@localhost:5432/fla_test
+      TEST_METADATA_DSN: postgresql://fla:fla_test_password@localhost:5432/fla_test
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Install pinned Rust 1.96.0 toolchain
+        run: |
+          rustup toolchain install 1.96.0 --component rustfmt,clippy,llvm-tools --target wasm32-wasip1
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          host=$(rustc +1.96.0 -vV | sed -n 's/^host: //p')
+          echo "AR_wasm32_wasip1=$(rustc +1.96.0 --print sysroot)/lib/rustlib/$host/bin/llvm-ar" >> "$GITHUB_ENV"
+
+      - name: Cache cargo registry + build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: compute
+
+      - name: Setup Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 26
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          enable-cache: true
+          python-version: "3.13"
+
+      - name: Install dependencies
+        run: |
+          uv sync
+          cd frontend && npm ci
+
+      - name: Install falco
+        run: |
+          FALCO_VERSION=2.3.0
+          case "$(uname -m)" in
+            x86_64)
+              ARCH=amd64
+              FALCO_SHA256=9888d04cd63a6b1058ecf228997f7ee6a18480394bfa9e5e00c8d8f46d03d19f
+              ;;
+            aarch64)
+              ARCH=arm64
+              FALCO_SHA256=b559fb0772fc280337b03c7b9d9221a0bd89c274c7d917f4c0832e1578d05dfa
+              ;;
+            *) echo "unsupported arch: $(uname -m)" >&2; exit 1 ;;
+          esac
+          curl -sSfL "https://github.com/ysugimoto/falco/releases/download/v${FALCO_VERSION}/falco-linux-${ARCH}.tar.gz" \
+            -o /tmp/falco.tar.gz
+          echo "${FALCO_SHA256}  /tmp/falco.tar.gz" | sha256sum -c -
+          sudo tar -xz -f /tmp/falco.tar.gz -C /usr/local/bin
+          rm -f /tmp/falco.tar.gz
+          sudo chmod +x /usr/local/bin/falco
+          falco --version
+
+      - name: Verify catalog & VCL fixture sync
+        run: |
+          make cloud-sync-catalog
+          git diff --exit-code compute/cloud/src/logging/catalog.json compute/cloud/vcl/capture/templates.json
+
+      - name: Detect OpenAPI drift
+        run: make openapi-drift
+
+      - name: Compute workspace lint, tests, and VCL tests
+        run: |
+          make compute-lint
+          make compute-test
+          make compute-wasm-check
+          make vcl-test
+
+      - name: Offline 4-tier E2E security suite
+        run: uv run pytest -n 0 --timeout=300 tests/e2e_security
+
+      - name: Disposable Cloud P1 provisioning, ingest & access journey
+        env:
+          RUN_DISPOSABLE_P1_JOURNEY: "1"
+        run: uv run pytest -n 0 --timeout=300 "tests/high_scale/test_p1_disposable_journey.py::test_p1_disposable_real_store_journey[cloud]"
+
+      - name: Cloud Python infra/tools tests & secret value scan
+        run: make cloud-infra-test
+
+      - name: Cloud browser engine tests & STATIC_EXPORT verification
+        run: make cloud-browser-test
+
+      - name: Install Cloud acceptance browser
+        run: cd frontend && npx playwright install --with-deps chromium
+
+      - name: Cloud native browser acceptance (CSP, engine, runtime)
+        run: make cloud-e2e
+
+      - name: Upload Cloud Playwright diagnostics
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: cloud-playwright-diagnostics
+          path: |
+            frontend/test-results/cloud
+            frontend/playwright-report
+          retention-days: 7

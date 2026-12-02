@@ -6,6 +6,7 @@ import asyncio
 import copy
 import json
 import re
+from types import SimpleNamespace
 from unittest.mock import MagicMock, PropertyMock, patch
 
 import pytest
@@ -56,7 +57,7 @@ def _build_test_app() -> FastAPI:
     app.include_router(share_admin.router)
     for path in (
         "/api/dashboard /api/cron/stream /api/log-extents/stream /api/usage/summary /api/download "
-        "/api/download-all /api/download-folder /api/download-foo /api/cron-schedule"
+        "/api/download-folder /api/download-foo /api/cron-schedule"
     ).split():
         app.add_api_route(path, lambda: {"ok": True}, methods=["GET"])
     for path in "/api/views /api/dashboard/aggregates /api/web-vitals /api/ux-events".split():
@@ -66,7 +67,7 @@ def _build_test_app() -> FastAPI:
     def _svc_handler(service_id: str):
         return {"ok": True, "service_id": service_id}
 
-    rum_sub = "status versions beacon-health analytics live-events".split()
+    rum_sub = "status versions beacon-health analytics live-events request-log".split()
     score_sub = (
         "status config audit threshold exclude-regex enforce-status-code labels top-flagged threshold-preview".split()
     )
@@ -101,10 +102,11 @@ def client(app):
         yield c
 
 
-def _seed_invite(service_ids=None, ip_whitelist=None, pii_policy=None) -> dict:
+def _seed_invite(service_ids=None, ip_whitelist=None, pii_policy=None, role=None) -> dict:
     invite = share_db.create_remote_invite(
         name="Drew", email="drew@example.com", passcode="ocean-breeze-cabin-42",
-        expires_at_utc=None, ip_whitelist=ip_whitelist, service_ids=service_ids or ["svcA", "svcB"], pii_policy=pii_policy,
+        expires_at_utc=None, ip_whitelist=ip_whitelist, service_ids=service_ids or ["svcA", "svcB"],
+        pii_policy=pii_policy, role=role,
     )  # fmt: skip
     if tos := share_db.get_latest_tos():
         share_db.mark_tos_accepted(invite["id"], tos["version"])
@@ -133,9 +135,9 @@ def _login_analyst(client, invite, *, host="testserver") -> str:
     return sid
 
 
-def _as_analyst(client, service_ids=None, pii_policy=None) -> str:
+def _as_analyst(client, service_ids=None, pii_policy=None, role=None) -> str:
     _start_share()
-    return _login_analyst(client, _seed_invite(service_ids=service_ids, pii_policy=pii_policy))
+    return _login_analyst(client, _seed_invite(service_ids=service_ids, pii_policy=pii_policy, role=role))
 
 
 def test_host_header_and_local_passthrough_rules(client, monkeypatch):
@@ -196,7 +198,6 @@ def test_analyst_without_session_blocked(client):
         ("/api/alerts/svcB", 403, "admin_only"),
         ("/api/usage/summary", 403, "admin_only"),
         ("/api/download", 403, "admin_only"),
-        ("/api/download-all", 403, "admin_only"),
         ("/api/download-folder", 403, "admin_only"),
         ("/api/download-foo", 403, "service_not_authorized"),
         ("/api/cron-schedule", 403, "admin_only"),
@@ -217,6 +218,72 @@ def test_analyst_read_only_blocks_writes_and_mutating_verbs(client):
     for method in ("put", "patch", "delete"):
         r2 = getattr(client, method)("/api/dashboard/some-mutating-endpoint?service=svcA", headers=_WRITE_HEADERS)
         assert r2.status_code == 403 and r2.json()["error"] == "read_only"
+
+
+@pytest.mark.security_regression
+def test_admin_attachment_analyst_scope_and_revocation_lifecycle(client, monkeypatch):
+    class _Manager:
+        state = SimpleNamespace(public_endpoint="https://testserver")
+
+        def __init__(self):
+            self.session = None
+
+        def attach(self, service_ids):
+            self.session = AnalystSession(
+                session_id="session-1",
+                invite_id="invite-1",
+                name="Scoped Analyst",
+                email="scoped@example.com",
+                ip_address="testclient",
+                user_agent="pytest",
+                fingerprint_signature="fixture",
+                pii_policy={},
+                query_window_hours=None,
+                query_start_time=None,
+                query_end_time=None,
+                login_time="2026-01-01T00:00:00Z",
+                last_active_time="2026-01-01T00:00:00Z",
+                service_ids=service_ids,
+            )
+
+        def validate_session(self, session_id):
+            return self.session if session_id == "session-1" else None
+
+        def is_sharing_active(self):
+            return True
+
+        def touch_session(self, *args, **kwargs):
+            pass
+
+        def revoke(self):
+            self.session = None
+
+    manager = _Manager()
+    monkeypatch.setattr("backend.utils.remote_access.get_tunnel_manager", lambda: manager)
+    monkeypatch.setattr("backend.utils.remote_access.compute_fingerprint", lambda headers: "fixture")
+    monkeypatch.setattr("backend.core.share_db.set_setting", lambda *args, **kwargs: None)
+    monkeypatch.setattr("backend.core.share_db.get_remote_invite", lambda *args, **kwargs: None)
+    client.cookies.set("analyst_session_id", "session-1")
+
+    assert client.post("/api/views").status_code == 200
+    unattached = client.get("/api/dashboard?service=svcA", headers=_HEADERS)
+    assert unattached.status_code == 401 and unattached.json()["error"] == "unauthenticated"
+
+    manager.attach(["svcA"])
+    assert client.get("/api/dashboard?service=svcA", headers=_HEADERS).status_code == 200
+    leaked = client.get("/api/dashboard?service=svcB", headers=_HEADERS)
+    assert leaked.status_code == 403 and leaked.json()["error"] == "service_not_authorized"
+    write = client.post("/api/views", headers=_WRITE_HEADERS)
+    assert write.status_code == 403 and write.json()["error"] == "read_only"
+
+    manager.attach(["svcB"])
+    old_scope = client.get("/api/dashboard?service=svcA", headers=_HEADERS)
+    assert old_scope.status_code == 403 and old_scope.json()["error"] == "service_not_authorized"
+    assert client.get("/api/dashboard?service=svcB", headers=_HEADERS).status_code == 200
+
+    manager.revoke()
+    blocked = client.get("/api/dashboard?service=svcB", headers=_HEADERS)
+    assert blocked.status_code == 401 and blocked.json()["error"] == "unauthenticated"
 
 
 def test_analyst_service_scope_enforcement(client):
@@ -328,15 +395,30 @@ def test_analyst_masking_blocks_cookie_session_filter(client, key):
 
 
 @pytest.mark.security_regression
+@pytest.mark.parametrize("key", ["client_ip", "cookie_session"])
+def test_analyst_masked_role_blocks_ip_and_stable_session_identifier_filters(client, key):
+    _as_analyst(
+        client,
+        service_ids=["svcA"],
+        role="analyst_masked",
+        pii_policy={"mask_ips": False},
+    )
+    r = _post_filter(client, filters={key: {"mode": "include", "values": ["sensitive-value"]}})
+    assert r.status_code == 403
+    assert r.json()["error"] == "pii_policy_violation"
+
+
+@pytest.mark.security_regression
 def test_analyst_masking_allows_non_ip_filter(client):
     _as_analyst(client, service_ids=["svcA"], pii_policy=_MASK)
     assert _post_filter(client, filters={"country": {"mode": "include", "values": ["US"]}}).status_code == 200
 
 
 @pytest.mark.security_regression
-def test_analyst_masking_allows_oip_filter(client):
+def test_analyst_masking_blocks_oip_filter(client):
     _as_analyst(client, service_ids=["svcA"], pii_policy=_MASK)
-    assert _post_filter(client, filters={"oip": {"mode": "include", "values": ["151.101.1.51"]}}).status_code == 200
+    r = _post_filter(client, filters={"oip": {"mode": "include", "values": ["151.101.1.51"]}})
+    assert r.status_code == 403 and r.json()["error"] == "pii_policy_violation"
 
 
 @pytest.mark.security_regression
@@ -447,7 +529,7 @@ def test_dispatch_analyst_post_to_non_allowlisted_path_returns_403(client):
 
 
 @pytest.mark.security_regression
-def test_unauthenticated_telemetry_beacon_allowed_without_session(client):
+def test_unauthenticated_telemetry_beacon_rejected_without_session(client):
     _start_share()
     client.cookies.clear()
     for path, payload in (
@@ -455,7 +537,7 @@ def test_unauthenticated_telemetry_beacon_allowed_without_session(client):
         ("/api/ux-events?service=svcA", {"event": "some_ui_action", "pathname": "/share-login", "details": {}}),
     ):
         r = client.post(path, json=payload, headers=_WRITE_HEADERS)
-        assert r.status_code == 200 and r.json().get("ok") is True
+        assert r.status_code == 401 and r.json().get("error") == "unauthenticated"
 
 
 @pytest.mark.security_regression
@@ -503,10 +585,10 @@ def test_normalize_filter_key_resolves_junk_pii_keys_into_forbidden_set(key):
 
 
 @pytest.mark.security_regression
-@pytest.mark.parametrize("key", "url status country oip waf_sig_ind _bot_name".split())
+@pytest.mark.parametrize("key", "url status country waf_sig_ind _bot_name".split())
 def test_normalize_filter_key_leaves_non_pii_keys_allowed(key):
     assert normalize_filter_key(key) not in _PII_FORBIDDEN_FILTER_COLS, key
-    assert _PII_FORBIDDEN_FILTER_COLS == IP_FAMILY_KEYS | SESSION_ID_KEYS
+    assert IP_FAMILY_KEYS | SESSION_ID_KEYS | {"oip", "origin_ip"} <= _PII_FORBIDDEN_FILTER_COLS
 
 
 @pytest.mark.security_regression
@@ -660,7 +742,7 @@ _PATH_PARAM_SUBSTITUTIONS = dict(
     for kv in (
         "service_id=svc1 domain=rum_vitals export_id=export1 job_id=job1 alert_id=alert1 invite_id=invite1 "
         "session_id=sess1 quarantine_id=quar1 source_id=src1 qid=q1 log_id=1 run_id=run1 field_name=field1 "
-        "label_id=label1 item_id=1 version=v1 sid=sid1 view_id=view1 tab=overview token=tok1"
+        "label_id=label1 item_id=1 version=v1 sid=sid1 view_id=view1 casebook_id=cb1 tab=overview token=tok1"
     ).split()
 )
 _PARAM_RE = re.compile(r"\{([^}]+)\}")
@@ -681,36 +763,36 @@ def _real_routes() -> list[tuple[str, str]]:
 
 
 _SCORING_READS = (
-    "analytics compliance-breakdown curves evaluation health labels latency-timeseries "
+    "analytics compliance-breakdown health labels latency-timeseries "
     "score-distribution sessions/{sid}/events threshold-preview top-flagged"
 ).split()
 _READ_PATHS = (
     "/api/health /api/bootstrap /api/share/auth-config /api/share/heartbeat /api/share/tos "
     "/api/share/oauth/authorize /api/share/oauth/callback /js/rum.js /js/faro-sdk.js "
     "/api/log-fields/catalog /api/presets /api/schema /api/services /api/insight-availability "
-    "/api/views/{service_id} /api/log-extents /api/log-extents/stream "
+    "/api/views/{service_id} /api/casebooks /api/casebooks/{casebook_id} /api/log-extents /api/log-extents/stream "
     "/api/services/{service_id}/realtime-stream /api/services/{service_id}/control-room/error-stream "
     "/api/security/proxies/export /api/assets/aggregates /api/network/bundle /api/network/pop-health "
     "/api/security/bundle /api/security/threat-intel /api/query/schema/{service_id} "
-    "/api/high-scale/request-facts /api/high-scale/services/{service_id}/exports/{export_id} "
-    "/api/high-scale/services/{service_id}/queries/{job_id} /api/services/{service_id}/cmcd/status "
-    "/api/services/{service_id}/control-room/wizard/state /api/services/{service_id}/control-room/{tab} "
     "/api/services/{service_id}/realtime-seed"
 ).split() + [
     *(f"/api/services/{{service_id}}/scoring/{s}" for s in _SCORING_READS),
-    *(f"/api/services/{{service_id}}/rum/{s}" for s in "status beacon-health analytics live-events".split()),
+    *(
+        f"/api/services/{{service_id}}/rum/{s}"
+        for s in "status beacon-health analytics live-events request-log waterfall".split()
+    ),
 ]
 _READ_ALLOWLIST: set[tuple[str, str]] = {("GET", p) for p in _READ_PATHS}
 
-_ORIGIN_WRITES = "aggregates ip-health path-breakdown pop-latency shielding-analysis slow-urls status-codes summary timeseries drilldown".split()
-_HS_WRITES = "request-facts rum-facts/{domain} cmcd-facts aggregates queries queries/{job_id}/cancel exports exports/{export_id}/cancel".split()
+_ORIGIN_WRITES = "aggregates slow-urls timeseries".split()
+_HS_WRITES = "request-facts".split()
 _WRITE_PATHS = (
     "/api/share/acknowledge /api/share/claim/{token} /api/share/login /api/share/logout "
-    "/api/assets/aggregates /api/dashboard/aggregates /api/dashboard/bundle /api/dashboard/field-values "
-    "/api/dashboard/raw/csv /api/security/aggregates /api/performance/aggregates /api/insights "
-    "/api/insights/cache-collapse-detail /api/network-health /api/network-quality /api/network/bundle "
-    "/api/query /api/security/bundle /api/sessions /api/sessions/detail /api/cmcd/aggregates "
-    "/api/value/summary /api/web-vitals /api/ux-events /api/high-scale/request-facts"
+    "/api/assets/aggregates /api/dashboard/aggregates /api/dashboard/bubbleup /api/dashboard/bundle /api/dashboard/field-values "
+    "/api/security/aggregates /api/performance/aggregates /api/insights "
+    "/api/insights/cache-collapse-detail /api/insights/patterns /api/network-health /api/network-quality /api/network/bundle "
+    "/api/query /api/query/pipe /api/security/bundle /api/sessions /api/sessions/detail /api/cmcd/aggregates "
+    "/api/value/summary /api/web-vitals /api/ux-events /api/mcp"
 ).split() + [
     *(f"/api/origin/{s}" for s in _ORIGIN_WRITES),
     *(f"/api/high-scale/services/{{service_id}}/{s}" for s in _HS_WRITES),
@@ -828,33 +910,32 @@ def _beacon_health_disabled(client):
 
 
 def _beacon_health_check_failed(client):
-    with (
-        patch("backend.routers.rum.svcconfig.load_config", return_value={"rum": {"enabled": True}}),
-        patch("backend.routers.rum.rum_source_for", side_effect=RuntimeError("boom")),
-    ):
+    with patch("backend.routers.rum.analytics.svcconfig.load_config", return_value={"rum": {"enabled": True}}):
         return client.get(f"/api/services/{_SVC}/rum/beacon-health", headers=_HEADERS)
 
 
 def _analytics_no_data(client):
     with (
-        patch("backend.routers.rum.rum_source_for", return_value={"name": f"{_SVC}_rum"}),
-        patch("backend.routers.rum._ConnectionHolder", _Holder),
-        patch("backend.routers.rum.execute_with_stale_view_retry", return_value={"no_data": True}),
+        patch(
+            "backend.core.request_context.RequestContext.high_scale", new_callable=PropertyMock, return_value=object()
+        ),
+        patch(
+            "backend.high_scale.rum.rum_analytics",
+            return_value={**dict(_HS_ANALYTICS), "no_data": True, "beacon_count": 0},
+        ),
     ):
         return client.get(f"/api/services/{_SVC}/rum/analytics", headers=_HEADERS)
 
 
 def _analytics_success(client):
-    db_res = {
-        "no_data": False, "total_beacons": 7, "pageviews": 5, "interactions": 1, "errors_count": 1,
-        "vitals_rows": [("LCP", 2100.0, 10, 8, 1, 1)], "worst_pages_rows": [("/p", 4, 120.0, 2100.0, 0.05, 0.1)],
-        "errors_rows": [("boom", "app.js", 3, 4, 2)], "trends_rows": [],
-        "browsers": {"Firefox": 7}, "os": {"macOS": 7}, "devices": {"desktop": 7},
-    }  # fmt: skip
     with (
-        patch("backend.routers.rum.rum_source_for", return_value={"name": f"{_SVC}_rum"}),
-        patch("backend.routers.rum._ConnectionHolder", _Holder),
-        patch("backend.routers.rum.execute_with_stale_view_retry", return_value=db_res),
+        patch(
+            "backend.core.request_context.RequestContext.high_scale", new_callable=PropertyMock, return_value=object()
+        ),
+        patch(
+            "backend.high_scale.rum.rum_analytics",
+            return_value={**dict(_HS_ANALYTICS), "beacon_count": 7, "pageview_count": 5},
+        ),
     ):
         return client.get(f"/api/services/{_SVC}/rum/analytics", headers=_HEADERS)
 
@@ -1096,7 +1177,7 @@ def admin_analyst_client():
 _ADMIN_SITES = [
     ("POST", "/api/provision/validate", {"token": "t", "service_id": _SVC}),
     ("GET", "/api/provision/check-domain?prefix=abc", None),
-    ("POST", "/api/provision/check-fos", {"bucket": "b", "region": "us-east-1", "access_key": "a", "secret_key": "s"}),
+    ("POST", "/api/provision/terraform/preview", {"service_id": _SVC}),
     ("GET", "/api/audit-logs", None),
     ("GET", "/api/admin/storage-calendar", None),
     ("GET", f"/api/services/{_SVC}/log-fields", None),
@@ -1283,14 +1364,22 @@ def test_start_stop_and_panic(share_routes_client):
 
 
 def test_create_invite_happy_path_and_concurrent_session_flags(share_routes_client):
-    body = _create_invite_via_api(share_routes_client, duration_hours=24)
+    body = _create_invite_via_api(share_routes_client, duration_hours=24, role="analyst")
     assert body["email"] == "drew@example.com"
     assert "id" in body
+    assert body["role"] == "analyst"
+    assert body["pii_policy"] == {"mask_ips": False}
     assert body["allow_concurrent_sessions"] is False
 
     body_concurrent = _create_invite_via_api(
-        share_routes_client, email="drew2@example.com", allow_concurrent_sessions=True
+        share_routes_client,
+        email="drew2@example.com",
+        role="analyst_masked",
+        pii_policy={"mask_ips": False},
+        allow_concurrent_sessions=True,
     )
+    assert body_concurrent["role"] == "analyst_masked"
+    assert body_concurrent["pii_policy"] == {"mask_ips": True}
     assert body_concurrent["allow_concurrent_sessions"] is True
 
 
@@ -1300,6 +1389,9 @@ def test_create_invite_happy_path_and_concurrent_session_flags(share_routes_clie
         ({"passcode": "shrt"}, "weak_passcode"),
         ({"name": "<script>"}, "invalid_input"),
         ({"service_ids": []}, "invalid_request"),
+        ({"role": "admin"}, "invalid_request"),
+        ({"role": "owner"}, "invalid_request"),
+        ({"role": None}, "invalid_request"),
     ],
 )
 def test_create_invite_validation_errors(share_routes_client, overrides, expected_error):
@@ -1336,6 +1428,7 @@ def test_update_invite_pii_and_sharing_toggles(share_routes_client):
 
     r_pii = share_routes_client.patch(f"/api/admin/share/invites/{invite_id}/pii", json={"mask_ips": True})
     assert r_pii.status_code == 200, r_pii.text
+    assert r_pii.json()["role"] == "analyst_masked"
     assert r_pii.json()["pii_policy"]["mask_ips"] is True
 
     r_sh1 = share_routes_client.patch(
@@ -1346,6 +1439,26 @@ def test_update_invite_pii_and_sharing_toggles(share_routes_client):
         f"/api/admin/share/invites/{invite_id}/sharing", json={"allow_concurrent_sessions": False}
     )
     assert r_sh2.status_code == 200 and r_sh2.json()["allow_concurrent_sessions"] is False
+
+
+def test_login_response_and_session_status_expose_canonical_role(share_routes_client):
+    _activate_share()
+    invite = _create_invite_via_api(
+        share_routes_client,
+        email="masked@example.com",
+        role="analyst_masked",
+    )
+    response = share_routes_client.post(
+        "/api/share/login",
+        json={"email": invite["email"], "passcode": _DEFAULT_PASSCODE},
+        headers=_ANALYST_HEADERS,
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["role"] == "analyst_masked"
+
+    status = share_routes_client.get("/api/admin/share/status")
+    assert status.status_code == 200
+    assert status.json()["sessions"][0]["role"] == "analyst_masked"
 
 
 def test_update_invite_passcode_happy_and_weak_rejected(share_routes_client):
@@ -1365,13 +1478,10 @@ def test_update_invite_passcode_happy_and_weak_rejected(share_routes_client):
     assert share_db.verify_passcode("river-stone-mountain-99", refreshed["passcode"])
 
 
-def test_revoke_delete_and_issue_claim_token_happy_paths(share_routes_client):
+def test_delete_and_issue_claim_token_happy_paths(share_routes_client):
     inv1 = _seed_invite_from_share_routes(email="drew@example.com")
     r_claim = share_routes_client.post(f"/api/admin/share/invites/{inv1['id']}/claim-token")
     assert r_claim.status_code == 200 and len(r_claim.json()["token"]) >= 16
-
-    r_rev = share_routes_client.post(f"/api/admin/share/invites/{inv1['id']}/revoke")
-    assert r_rev.status_code == 200 and r_rev.json()["ok"] is True
 
     inv2 = _seed_invite_from_share_routes(email="drew-delete@example.com")
     r_del = share_routes_client.delete(f"/api/admin/share/invites/{inv2['id']}")
@@ -1386,7 +1496,6 @@ def test_revoke_delete_and_issue_claim_token_happy_paths(share_routes_client):
         ("PATCH", "/api/admin/share/invites/no-such-invite/pii", {"mask_ips": True}),
         ("PATCH", "/api/admin/share/invites/no-such-invite/sharing", {"allow_concurrent_sessions": True}),
         ("PATCH", "/api/admin/share/invites/no-such-invite/passcode", {"passcode": _DEFAULT_PASSCODE}),
-        ("POST", "/api/admin/share/invites/missing/revoke", None),
         ("DELETE", "/api/admin/share/invites/missing", None),
         ("POST", "/api/admin/share/invites/missing/claim-token", None),
     ],
@@ -1568,8 +1677,8 @@ def test_login_success_sets_cookie_and_logout_clears_session(share_routes_client
             {"ip_whitelist": "10.0.0.0/8"},
             {"email": "drew@example.com", "passcode": _DEFAULT_PASSCODE},
             {"X-Forwarded-For": "203.0.113.5"},
-            403,
-            "ip_not_whitelisted",
+            401,
+            "invalid_credentials",
         ),
     ],
 )

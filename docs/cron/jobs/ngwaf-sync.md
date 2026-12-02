@@ -1,5 +1,7 @@
 # Background Job Specification: `ngwaf_sync_{service_id}`
 
+> **Edition Availability:** **High-Scale** (`APScheduler` + PostgreSQL `ngwaf_bots`). **Cloud Serverless** runs its own bounded NGWAF verified-bot polling stage inside the `flp-worker` maintenance rotation ([`docs/cloud/crons/ngwaf-bots.md`](../../cloud/crons/ngwaf-bots.md)), writing per-day summaries to FOS (`processed/ngwaf_bots/day=YYYY-MM-DD.json`) and serving `GET /api/security/ngwaf-bots`.
+
 ## 1. Overview & Objectives
 - **Job Identifier:** `ngwaf_sync_{service_id}`
 - **Category:** Fastly Next-Gen WAF (Signal Sciences) Intelligence Sync
@@ -12,8 +14,8 @@
 - **Trigger Type:** Interval timer (`interval`)
 - **Default Schedule:** Every 5 minutes (`minutes=5`), with **Adaptive Load Rescheduling**:
   - Under normal volume (< 500 records/sync): maintains baseline configured interval (default 5m).
-  - Under high bot volume or backlog (>= 500 records or 4-minute runtime budget reached): dynamically tightens interval to **2 minutes** (`minutes=2`) to rapidly drain backlogs without falling behind.
-  - Automatically relaxes back to baseline (5m) once the backlog clears.
+  - Under high bot volume or backlog (>= 500 records or 4-minute runtime budget reached): dynamically tightens the interval to `max(1, min(2, baseline_minutes))`. A 1-minute baseline therefore stays at 1 minute; baselines of 2 minutes or more use 2 minutes.
+  - Automatically restores the configured baseline once the backlog clears.
 - **Configurable Overrides:** `provisioning.cron_ngwaf.interval_mins` (default: 5).
 - **Registration Gate:** Registered **ONLY** if `get_ngwaf_workspace_id(service_id)` resolves to an active NGWAF workspace.
 - **Executor Pool:** Assigned explicitly to the `"maintenance"` executor pool to ensure heavy outbound API syncs do not starve streaming log ingestion threads.
@@ -24,10 +26,9 @@
 ---
 
 ## 3. Architecture Execution Matrix
-| Architecture / Mode | Execution Engine | Data Path | Concurrency & Locks |
+| Component | Execution Engine | Data Path | Concurrency & Locks |
 |---|---|---|---|
-| **Standard Mode (`DEPLOYMENT_MODE=standard`)** | APScheduler (In-Process Web Pod, `executor="maintenance"`) | Calls Fastly NGWAF API, enriches with known bot signatures, upserts into PostgreSQL `ngwaf_bots` and `ngwaf_sync_state`. | PostgreSQL connection pool (`get_pg_thread_connection()`). Gated by `FLA_DEV_NO_CRONS=1` (outbound API suppressed). |
-| **High-Scale Mode (`DEPLOYMENT_MODE=high_scale`)** | Pod APScheduler (Web Pod Only, `executor="maintenance"`) | Calls NGWAF API and populates shared PostgreSQL `ngwaf_bots` and `ngwaf_sync_state` tables. | Dedicated serving pod; decorated with `@cron_task("sync_ngwaf_bots", job_name="ngwaf_sync")`. |
+| **Unified ClickHouse Architecture** | APScheduler (Backend Pod, `executor="maintenance"`) | Calls Fastly NGWAF API, enriches with known bot signatures, upserts into shared PostgreSQL `ngwaf_bots` and `ngwaf_sync_state`. | PostgreSQL connection pool (`get_pg_thread_connection()`). Gated by `FLA_DEV_NO_CRONS=1` (outbound API suppressed). |
 
 ---
 
@@ -56,24 +57,22 @@
 5. **Retention Cleanup:**
    - Calls `cleanup_old_bots(retention_days)` (default: 30 days) to purge stale cache records.
 6. **Adaptive Rescheduling:**
-   - If `budget_exceeded` is True or `total_records >= 500`, reschedules the APScheduler job to 2 minutes.
-   - Otherwise, restores the baseline interval (5 minutes).
-7. **Telemetry, Progress & Log Recording:**
-   - Registers progress via `start_progress` and updates live status with `_log_and_add_progress`.
-   - Logs execution outcome into `cron_runs` table via `log_cron_run`.
+   - If `budget_exceeded` is True or `total_records >= 500`, reschedules the APScheduler job to `max(1, min(2, baseline_minutes))`.
+   - Otherwise, restores the configured baseline interval.
+7. **Telemetry, Progress & Log Recording (`cron_run`):**
+   - Wraps execution in `cron_run` (`start_progress` / `end_progress`, `cron_runs` outcome, and guaranteed `finalize_cron_duration`).
    - Distinguishes authentication errors (HTTP 401/403) with explicit guidance for Fastly API key or workspace permissions.
-   - Unconditional `finally:` block executes `end_progress(run_id)` and `finalize_cron_duration(src, run_id, start_time_exec)` across normal completions, early exits, and error states.
 
 ---
 
 ## 6. Telemetry, Timing & Query Audit Contract
-- **100% Query & API Call Capture:**
+- **Instrumentation to verify:**
   - **Fastly NGWAF API Calls:** Outbound HTTP request status and exceptions logged with service display name.
   - **PostgreSQL Operations:** Every batch upsert, watermark update, and cleanup flows through `get_pg_thread_connection()`.
   - **Zero FOS Calls:** Strictly external NGWAF API and PostgreSQL metadata; zero cloud FOS calls.
-- **Timing & Resource Budgets:**
+- **Execution bounds and verification targets:**
   - Max per-tick runtime: 240 seconds budget ceiling.
-  - Normal tick runtime: < 2.0s when caught up.
+  - Measure caught-up tick latency in the target deployment.
 - **Audit Checklist:**
   - Confirm partial batch commits persist so crashes/interruptions do not lose data.
   - Verify expired records (> retention_days) are regularly purged without table locks.
@@ -93,9 +92,9 @@
 ---
 
 ## 8. Manual Trigger Endpoints & Admin Controls
-- **Trigger NGWAF Sync:** `POST /api/admin/ngwaf/sync/{service_id}`.
+- **Trigger NGWAF Sync:** `POST /api/admin/ngwaf/sync/{service_id}` and SSE stream trigger `POST /api/services/{service_id}/ngwaf-sync`.
 - **Inspect WAF Cache Status:** `GET /api/admin/ngwaf/status?service_id={service_id}`.
-- **Inspect Service Cron History:** `GET /api/admin/sync-status?service_id={service_id}`.
+- **Inspect Service Cron History:** `GET /api/sync-status?service_id={service_id}`.
 
 ---
 
@@ -103,7 +102,7 @@
 - 1. Unit tests verify `_run_ngwaf_bot_sync` skips when `FLA_DEV_NO_CRONS=1` is active.
 - 2. Unit tests verify first-time sync watermark initialization.
 - 3. Unit tests verify paged bot fetch, enrichment, upsert, and cleanup.
-- 4. Unit tests verify adaptive rescheduling to 2 minutes under heavy bot volume (>= 500 records).
+- 4. Unit tests verify adaptive rescheduling under heavy bot volume, including the configured-baseline clamp.
 - 5. Unit tests verify authentication error (401/403) classification.
 - 6. Unit tests verify manual `POST /api/admin/ngwaf/sync/{service_id}` and `GET /api/admin/ngwaf/status` endpoints.
 - 7. Unit tests verify adaptive rescheduling when 240s runtime budget is exceeded.

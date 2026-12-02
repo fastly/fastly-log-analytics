@@ -15,53 +15,14 @@ from typing import Any
 
 from backend.utils.bounded_cache import BoundedTTLCache
 from backend.utils.bounded_cache import CacheRegistry as _CacheRegistry
+from catalog_data.bot_sources_generated import BOT_SOURCES as _CANONICAL_BOT_SOURCES
 
 logger = logging.getLogger(__name__)
 
 _BotBoundedTTLCache = BoundedTTLCache
 
 
-BOT_SOURCES: list[dict] = [
-    {
-        "id": "well-known-bots",
-        "name": "Well-Known Bots (arcjet)",
-        "url": "https://raw.githubusercontent.com/arcjet/well-known-bots/main/well-known-bots.json",
-        "enabled": True,
-        "type": "ua",
-    },
-    {
-        "id": "tor-exit-nodes",
-        "name": "Tor Exit Nodes (Official)",
-        "url": "https://check.torproject.org/torbulkexitlist",
-        "enabled": True,
-        "type": "ip",
-        "category": "anonymizer",
-    },
-    {
-        "id": "ipsum-blocklist",
-        "name": "IPsum Malicious IP List",
-        "url": "https://raw.githubusercontent.com/stamparm/ipsum/master/ipsum.txt",
-        "enabled": True,
-        "type": "ip",
-        "category": "malicious_ip",
-    },
-    {
-        "id": "aws-ip-ranges",
-        "name": "AWS IP Ranges",
-        "url": "https://ip-ranges.amazonaws.com/ip-ranges.json",
-        "enabled": True,
-        "type": "ip",
-        "category": "cloud_infra",
-    },
-    {
-        "id": "gcp-ip-ranges",
-        "name": "GCP IP Ranges",
-        "url": "https://www.gstatic.com/ipranges/cloud.json",
-        "enabled": True,
-        "type": "ip",
-        "category": "cloud_infra",
-    },
-]
+BOT_SOURCES: list[dict] = [dict(source) for source in _CANONICAL_BOT_SOURCES]
 
 CATEGORY_LABELS: dict[str, str] = {
     "search_engine": "Search Engine",
@@ -197,6 +158,8 @@ def get_all_sources_meta() -> list[dict]:
             "name": src["name"],
             "url": src["url"],
             "enabled": src["enabled"],
+            "type": src["type"],
+            "category": src.get("category"),
             "last_updated": None,
             "entry_count": None,
         }
@@ -478,7 +441,7 @@ def get_ilike_prefilter_literals() -> list[str]:
 def get_bot_regex_pattern(limit: int = 500) -> str | None:
     """Return a case-insensitive regex pattern matching known bot literals.
 
-    Used for high-performance DuckDB filtering via regexp_matches().
+    Used for high-performance SQL regex filtering.
     Alternation in RE2 is significantly faster than long OR chains of ILIKE.
     """
     literals = get_ilike_prefilter_literals()

@@ -5,8 +5,6 @@ from __future__ import annotations
 import contextlib
 import logging
 import re
-from dataclasses import dataclass
-from dataclasses import field as _dc_field
 from typing import TYPE_CHECKING, Any
 
 from backend.core.sql_validator import escape_sql_literal
@@ -16,39 +14,6 @@ if TYPE_CHECKING:
     from backend.models.common import FiltersDict
 
 _logger = logging.getLogger(__name__)
-
-
-@dataclass(frozen=True, slots=True)
-class SqlFragment:
-    sql: str
-    params: dict[str, Any] = _dc_field(default_factory=dict)
-
-    def __str__(self) -> str:
-        return self.sql
-
-
-@dataclass(frozen=True, slots=True)
-class FilterClause:
-    sql: str
-    params: list[Any] = _dc_field(default_factory=list)
-
-    def as_tuple(self) -> tuple[str, list[Any]]:
-        return self.sql, list(self.params)
-
-
-class FilterBuilder:
-    def __init__(self, clauses: list[str] | None = None, params: list[Any] | None = None) -> None:
-        self.clauses: list[str] = list(clauses or [])
-        self.params: list[Any] = list(params or [])
-
-    def add(self, clause: str, *values: Any) -> FilterBuilder:
-        if clause:
-            self.clauses.append(clause)
-            self.params.extend(values)
-        return self
-
-    def build(self, default: str = "1=1") -> tuple[str, list[Any]]:
-        return (" AND ".join(self.clauses) if self.clauses else default), list(self.params)
 
 
 _SAFE_COL_RE = re.compile(r"[^\w]")
@@ -238,7 +203,7 @@ def build_where_clause(
                 from backend.core import log_fields as field_registry
 
                 field = field_registry.try_get(clean_col)
-                is_varchar = field is not None and field.duck_type == field_registry.DuckType.VARCHAR
+                is_varchar = field is not None and field.sql_type == field_registry.SqlType.VARCHAR
                 col_varchar = clean_col if is_varchar else f"CAST({clean_col} AS VARCHAR)"
                 if exact_vals:
                     placeholders = ", ".join(_add_param(str(v)) for v in exact_vals)
@@ -261,22 +226,3 @@ def build_where_clause(
             joiner = " AND " if (is_signals_individual or mode == "exclude") else " OR "
             conditions.append(f"({joiner.join(parts)})")
     return params, (" AND ".join(conditions) if conditions else "1=1")
-
-
-def build_geo_select_clause(actual_cols: list[str]) -> tuple[str, str, str, str]:
-    loc_cols, label_expr, country_sel, region_sel, sel_cols = '"city"', '"city"', "NULL", "NULL", ['"city"']
-    if actual_cols:
-        if "region" in actual_cols:
-            sel_cols.append('"region"')
-            region_sel = '"region"'
-        if "country" in actual_cols:
-            sel_cols.append('"country"')
-            country_sel = '"country"'
-    if len(sel_cols) > 1:
-        loc_cols = ", ".join(sel_cols)
-        label_expr = f"concat({", ', ', ".join(sel_cols)})"
-    return loc_cols, label_expr, country_sel, region_sel
-
-
-def calc_offset(page: int, limit: int) -> int:
-    return (max(1, page) - 1) * limit

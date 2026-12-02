@@ -22,15 +22,10 @@ import {
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { ScrollArea } from '@/components/ui/scroll-area'
+import { PinToCasebookButton } from '@/components/Casebooks/PinToCasebookButton'
 import { cn, formatCount, formatCountMaybe, keyByOccurrence } from '@/lib/utils'
 import { useServiceStore } from '@/stores/filterStore'
 import type { InsightCardData } from '@/types/api'
-import {
-  BotFindingModal,
-  CacheCollapseModal,
-  ImpossibleDistanceModal,
-  ScriptedTrafficModal,
-} from './InsightDetailModal'
 import {
   buildInvestigateHref,
   DeltaIndicator,
@@ -49,15 +44,28 @@ import type {
   ScriptedTrafficData,
 } from './types'
 
+const BotFindingModal = dynamic(
+  () => import('./InsightDetailModal').then((m) => m.BotFindingModal),
+  { ssr: false },
+)
+const CacheCollapseModal = dynamic(
+  () => import('./InsightDetailModal').then((m) => m.CacheCollapseModal),
+  { ssr: false },
+)
+const ImpossibleDistanceModal = dynamic(
+  () => import('./InsightDetailModal').then((m) => m.ImpossibleDistanceModal),
+  { ssr: false },
+)
+const ScriptedTrafficModal = dynamic(
+  () => import('./InsightDetailModal').then((m) => m.ScriptedTrafficModal),
+  { ssr: false },
+)
+
 export {
-  BotFindingModal,
   buildInvestigateHref,
-  CacheCollapseModal,
   DeltaIndicator,
-  ImpossibleDistanceModal,
   InsightCardSkeleton,
   InsightStatCard,
-  ScriptedTrafficModal,
   SEVERITY_BADGE_CLASS,
   SEVERITY_ICON,
   SEVERITY_ICON_COLOR,
@@ -362,9 +370,10 @@ export interface InsightCardProps {
   insight: InsightCardData
   windowHours: string
   baselineHours: string
+  limitationHint?: string
 }
 
-export function InsightCard({ insight, windowHours, baselineHours }: InsightCardProps) {
+export function InsightCard({ insight, windowHours, baselineHours, limitationHint }: InsightCardProps) {
   const [isHelpOpen, setIsHelpOpen] = useState(false)
   // Latches true on first help-button click so the lazy InsightHelpModal
   // mounts once and stays mounted (close animation), loading its chunk only
@@ -406,6 +415,22 @@ export function InsightCard({ insight, windowHours, baselineHours }: InsightCard
               >
                 {insight.severity}
               </Badge>
+              <PinToCasebookButton
+                size="icon"
+                variant="ghost"
+                className="h-6 w-6 text-muted-foreground hover:text-foreground"
+                evidence={{
+                  id: `insight-${insight.id}`,
+                  kind: 'insight',
+                  title: insight.title,
+                  subtitle: `${insight.severity.toUpperCase()} · ${windowHours}h vs ${baselineHours}h baseline`,
+                  summary: insight.summary,
+                  href: `/insights?window=${encodeURIComponent(windowHours)}&baseline=${encodeURIComponent(baselineHours)}`,
+                }}
+                defaultConfidence={insight.severity === 'critical' || insight.severity === 'error' ? 'high' : 'medium'}
+                defaultCoverage={`Window ${windowHours}h vs ${baselineHours}h baseline`}
+                defaultLimitation={limitationHint ?? ''}
+              />
               <Button
                 variant="ghost"
                 size="icon"
@@ -425,7 +450,13 @@ export function InsightCard({ insight, windowHours, baselineHours }: InsightCard
         </CardHeader>
 
         <CardContent className="flex-1 flex flex-col pt-0">
-          <p className="text-sm font-medium my-2 leading-snug">{insight.summary}</p>
+          <p
+            role={insight.severity === 'error' ? 'alert' : undefined}
+            data-variant={insight.severity === 'error' ? 'destructive' : undefined}
+            className="text-sm font-medium my-2 leading-snug"
+          >
+            {insight.summary}
+          </p>
 
           {insight.items && insight.items.length > 0 && (
             <div className="space-y-1.5 mt-1">
@@ -465,41 +496,51 @@ export function InsightCard({ insight, windowHours, baselineHours }: InsightCard
         />
       )}
 
-      <InsightDataModal
-        insight={insight}
-        isOpen={isDataModalOpen}
-        onOpenChange={setIsDataModalOpen}
-        onMapClick={(data) => setSelectedMapItem(data)}
-        onCacheCollapseClick={(url) => setSelectedCollapseUrl(url)}
-        onScriptedTrafficClick={(data) => setSelectedScriptedItem(data)}
-        onBotFindingClick={(data) => setSelectedBotFindingItem(data)}
-      />
+      {isDataModalOpen && (
+        <InsightDataModal
+          insight={insight}
+          isOpen={isDataModalOpen}
+          onOpenChange={setIsDataModalOpen}
+          onMapClick={(data) => setSelectedMapItem(data)}
+          onCacheCollapseClick={(url) => setSelectedCollapseUrl(url)}
+          onScriptedTrafficClick={(data) => setSelectedScriptedItem(data)}
+          onBotFindingClick={(data) => setSelectedBotFindingItem(data)}
+        />
+      )}
 
-      <ImpossibleDistanceModal
-        isOpen={!!selectedMapItem}
-        onOpenChange={(open) => !open && setSelectedMapItem(null)}
-        data={selectedMapItem}
-      />
+      {selectedMapItem && (
+        <ImpossibleDistanceModal
+          isOpen={!!selectedMapItem}
+          onOpenChange={(open) => !open && setSelectedMapItem(null)}
+          data={selectedMapItem}
+        />
+      )}
 
-      <CacheCollapseModal
-        isOpen={!!selectedCollapseUrl}
-        onOpenChange={(open) => !open && setSelectedCollapseUrl(null)}
-        url={selectedCollapseUrl}
-        windowHours={windowHours}
-        baselineHours={baselineHours}
-      />
+      {selectedCollapseUrl && (
+        <CacheCollapseModal
+          isOpen={!!selectedCollapseUrl}
+          onOpenChange={(open) => !open && setSelectedCollapseUrl(null)}
+          url={selectedCollapseUrl}
+          windowHours={windowHours}
+          baselineHours={baselineHours}
+        />
+      )}
 
-      <ScriptedTrafficModal
-        isOpen={!!selectedScriptedItem}
-        onOpenChange={(open) => !open && setSelectedScriptedItem(null)}
-        data={selectedScriptedItem}
-      />
+      {selectedScriptedItem && (
+        <ScriptedTrafficModal
+          isOpen={!!selectedScriptedItem}
+          onOpenChange={(open) => !open && setSelectedScriptedItem(null)}
+          data={selectedScriptedItem}
+        />
+      )}
 
-      <BotFindingModal
-        isOpen={!!selectedBotFindingItem}
-        onOpenChange={(open) => !open && setSelectedBotFindingItem(null)}
-        data={selectedBotFindingItem}
-      />
+      {selectedBotFindingItem && (
+        <BotFindingModal
+          isOpen={!!selectedBotFindingItem}
+          onOpenChange={(open) => !open && setSelectedBotFindingItem(null)}
+          data={selectedBotFindingItem}
+        />
+      )}
     </>
   )
 }

@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 import queue
 import random
 import sys
@@ -28,7 +27,9 @@ def _get_sync_redis() -> Any:
         if _sync_redis is None:
             from redis import Redis as SyncRedis
 
-            broker_url = os.environ.get("CELERY_BROKER_URL", "redis://localhost:6379/0")
+            from backend.config import valkey_url
+
+            broker_url = valkey_url("redis://localhost:6379/0")
             _sync_redis = SyncRedis.from_url(
                 broker_url, socket_connect_timeout=1.0, socket_timeout=2.0, decode_responses=True
             )
@@ -49,10 +50,10 @@ class ValkeyPublisher:
     def bind_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         from redis.asyncio import Redis
 
+        from backend.config import valkey_url
+
         self._loop = loop
-        self._redis = Redis.from_url(
-            os.environ.get("CELERY_BROKER_URL", "redis://localhost:6379/0"), decode_responses=True
-        )
+        self._redis = Redis.from_url(valkey_url("redis://localhost:6379/0"), decode_responses=True)
 
     def publish(self, service_id: str, payload: dict[str, Any]) -> None:
         payload_json = json.dumps(payload)
@@ -156,7 +157,7 @@ class ValkeyPublisher:
 
 
 _LOG_BATCH_MAX_ROWS = 50
-_LOG_BATCH_MAX_INTERVAL_S = 0.1
+_LOG_BATCH_MAX_INTERVAL_S = 0.5
 _LOG_QUEUE: queue.Queue = queue.Queue()
 _LOG_FLUSHER_STOP = threading.Event()
 _LOG_FLUSHER_THREAD: threading.Thread | None = None
@@ -189,7 +190,36 @@ def _flush_batch(items: list[tuple[str, dict, str | None]]) -> None:
             metadata_db.log_usage_calls(service_id, rows, process_context=ctx)
         except Exception as e:
             # Telemetry must NEVER break the request path it's tracking.
-            logger.debug("[telemetry-proxy] batched usage log failed (%d rows): %s", len(rows), e)
+            logger.debug("[usage-log] batched usage log failed (%d rows): %s", len(rows), e)
+
+
+def _reset_for_tests() -> None:
+    """Drain and stop the usage-log flusher so each test starts with an empty queue."""
+    global _LOG_FLUSHER_THREAD
+    from backend.utils.telemetry.system_stats import _reset_active_requests_for_tests
+
+    _reset_active_requests_for_tests()
+    try:
+        _flush_log_writes_for_tests(timeout=1.0)
+    except Exception:
+        logger.debug("_reset_for_tests: _flush_log_writes_for_tests failed (ignored)", exc_info=True)
+    while True:
+        try:
+            _LOG_QUEUE.get_nowait()
+        except queue.Empty:
+            break
+    flusher = _LOG_FLUSHER_THREAD
+    if flusher is not None and flusher.is_alive():
+        _LOG_FLUSHER_STOP.set()
+        barrier = _FlushBarrier()
+        _LOG_QUEUE.put(barrier)
+        if not barrier.event.wait(timeout=1.0):
+            raise RuntimeError("telemetry log flusher did not drain during test reset")
+        flusher.join(timeout=1.0)
+        if flusher.is_alive():
+            raise RuntimeError("telemetry log flusher did not stop during test reset")
+    _LOG_FLUSHER_THREAD = None
+    _LOG_FLUSHER_STOP.clear()
 
 
 def _log_flusher_loop(log_queue: queue.Queue, stop_event: threading.Event) -> None:
@@ -269,3 +299,23 @@ def _flush_log_writes_for_tests(timeout: float = 15.0) -> None:
         barrier = _FlushBarrier()
         _LOG_QUEUE.put(barrier)
         barrier.event.wait(timeout=timeout)
+
+
+def stop_log_flusher(timeout: float = 5.0) -> None:
+    """Drain queued usage rows and stop the background flusher."""
+    global _LOG_FLUSHER_THREAD
+    thread = _LOG_FLUSHER_THREAD
+    if thread is None or not thread.is_alive():
+        _LOG_FLUSHER_THREAD = None
+        return
+    _LOG_FLUSHER_STOP.set()
+    barrier = _FlushBarrier()
+    _LOG_QUEUE.put(barrier)
+    if not barrier.event.wait(timeout=timeout):
+        logger.warning("telemetry log flusher did not drain within %.1fs", timeout)
+    thread.join(timeout=timeout)
+    if thread.is_alive():
+        logger.warning("telemetry log flusher did not stop within %.1fs", timeout)
+        return
+    _LOG_FLUSHER_THREAD = None
+    _LOG_FLUSHER_STOP.clear()

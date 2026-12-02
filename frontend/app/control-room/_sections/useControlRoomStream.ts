@@ -1,9 +1,11 @@
 'use client'
 
-import { useEffect, useMemo, useCallback } from 'react'
+import { useState, useEffect, useMemo, useCallback } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { useSSE, type SSELine } from '@/hooks/useSSE'
-import { adminJsonResult, getPageLoadId } from '@/lib/api'
+import { adminFetch, adminJsonResult, getPageLoadId, queryKeys } from '@/lib/api'
+import { getRealtimeCursor, setRealtimeCursor } from '@/lib/cloud-engine/control-room-cursors'
+import { IS_CLOUD_MODE } from '@/lib/cloud-engine/mode'
 import { useServiceStore } from '@/stores/filterStore'
 
 export interface MetricsData {
@@ -175,7 +177,30 @@ function parseErrorEvent(line: SSELine): ErrorEvent | null {
   }
 }
 
-export function useErrorStream(): { connected: boolean; events: ErrorEvent[] } {
+export interface ErrorStreamState {
+  connected: boolean
+  events: ErrorEvent[]
+  lagSeconds?: number | null
+  latestLogAt?: string | null
+  piiRestricted?: boolean
+}
+
+export function cloudErrorsConnected(state: {
+  isError: boolean
+  isSuccess: boolean
+  isFetching: boolean
+}): boolean {
+  return !state.isError && (state.isSuccess || state.isFetching)
+}
+
+interface CloudRecentErrorsPayload {
+  errors?: ErrorEvent[]
+  latest_log_at?: string | null
+  lag_seconds?: number | null
+  pii_restricted?: boolean
+}
+
+export function useErrorStream(): ErrorStreamState {
   const { lines, status, start, reset } = useSSE<ErrorEvent>({
     maxLines: 500,
     transform: parseErrorEvent,
@@ -183,7 +208,7 @@ export function useErrorStream(): { connected: boolean; events: ErrorEvent[] } {
   const activeServiceId = useServiceStore((s) => s.activeServiceId)
 
   useEffect(() => {
-    if (!activeServiceId) return
+    if (IS_CLOUD_MODE || !activeServiceId) return
     const pageLoadId = getPageLoadId()
     start(
       `/api/services/${activeServiceId}/control-room/error-stream`,
@@ -193,12 +218,58 @@ export function useErrorStream(): { connected: boolean; events: ErrorEvent[] } {
     return () => reset()
   }, [activeServiceId, start, reset])
 
+  const cloudErrorsQuery = useQuery<CloudRecentErrorsPayload | null>({
+    queryKey: ['control-room', 'recent-errors', activeServiceId],
+    queryFn: async ({ signal }) => {
+      const res = await adminFetch(
+        `/api/services/${activeServiceId}/control-room/recent-errors`,
+        { signal },
+      )
+      if (!res.ok) {
+        throw new Error(`Recent errors request failed with HTTP ${res.status}`)
+      }
+      return (await res.json()) as CloudRecentErrorsPayload
+    },
+    enabled: IS_CLOUD_MODE && !!activeServiceId,
+    refetchInterval: 60_000,
+    refetchIntervalInBackground: false,
+    retry: false,
+  })
+
+  const { refetch } = cloudErrorsQuery
+  useEffect(() => {
+    if (!IS_CLOUD_MODE || !activeServiceId) return
+    let cancelled = false
+    let unsubscribe: (() => void) | undefined
+    void import('@/lib/cloud-engine/dashboard/client').then(({ subscribeCatalogCommit }) => {
+      if (cancelled) return
+      unsubscribe = subscribeCatalogCommit(() => {
+        void refetch()
+      })
+    })
+    return () => {
+      cancelled = true
+      unsubscribe?.()
+    }
+  }, [activeServiceId, refetch])
+
   const events = useMemo(() => {
+    if (IS_CLOUD_MODE) return cloudErrorsQuery.data?.errors ?? []
     const seen = new Set<string>()
     return lines
       .filter((e) => !seen.has(e.event_id) && !!seen.add(e.event_id))
       .slice(-20)
-  }, [lines])
+  }, [lines, cloudErrorsQuery.data])
+
+  if (IS_CLOUD_MODE) {
+    return {
+      connected: cloudErrorsConnected(cloudErrorsQuery),
+      events,
+      lagSeconds: cloudErrorsQuery.data?.lag_seconds ?? null,
+      latestLogAt: cloudErrorsQuery.data?.latest_log_at ?? null,
+      piiRestricted: Boolean(cloudErrorsQuery.data?.pii_restricted),
+    }
+  }
 
   return { connected: status === 'streaming', events }
 }
@@ -232,9 +303,16 @@ export function useRealtimeStream(): RealtimeStreamState {
     transform: parseMetricsTick,
   })
   const activeServiceId = useServiceStore((s) => s.activeServiceId)
+  const [cloudStream, setCloudStream] = useState<{
+    serviceId: string | null
+    ticks: MetricsTick[]
+    connected: boolean
+  }>({ serviceId: null, ticks: [], connected: false })
+  const cloudTicks = cloudStream.serviceId === activeServiceId ? cloudStream.ticks : []
+  const cloudConnected = cloudStream.serviceId === activeServiceId ? cloudStream.connected : false
 
   const { data: seed } = useQuery({
-    queryKey: ['realtime-seed', activeServiceId],
+    queryKey: queryKeys.realtimeSeed(activeServiceId),
     queryFn: async ({ signal }) => {
       let seedTicks: MetricsTick[] = []
       try {
@@ -257,7 +335,7 @@ export function useRealtimeStream(): RealtimeStreamState {
   })
 
   useEffect(() => {
-    if (!activeServiceId) return
+    if (IS_CLOUD_MODE || !activeServiceId) return
     const pageLoadId = getPageLoadId()
     start(
       `/api/services/${activeServiceId}/realtime-stream`,
@@ -267,17 +345,94 @@ export function useRealtimeStream(): RealtimeStreamState {
     return () => reset()
   }, [activeServiceId, start, reset])
 
+  useEffect(() => {
+    if (!IS_CLOUD_MODE || !activeServiceId) return
+    const controller = new AbortController()
+    let timer: ReturnType<typeof setTimeout> | null = null
+    let delayMs = 1_000
+
+    const pollTick = async () => {
+      if (controller.signal.aborted) return
+      try {
+        const cursor = getRealtimeCursor(activeServiceId)
+        const res = await globalThis.fetch(
+          `/api/realtime/tick?service_id=${encodeURIComponent(activeServiceId)}&cursor=${encodeURIComponent(String(cursor))}`,
+          {
+            method: 'GET',
+            credentials: 'include',
+            cache: 'no-store',
+            signal: controller.signal,
+          },
+        )
+        if (controller.signal.aborted) return
+        if (res.ok) {
+          const payload = (await res.json()) as { tick?: unknown; cursor?: unknown }
+          if (typeof payload.cursor === 'number' && Number.isFinite(payload.cursor)) {
+            setRealtimeCursor(activeServiceId, payload.cursor)
+          }
+          delayMs = 1_000
+          const validTick = isTick(payload.tick) ? payload.tick : null
+          setCloudStream((prev) => {
+            const prevTicks = prev.serviceId === activeServiceId ? prev.ticks : []
+            if (!validTick) {
+              return { serviceId: activeServiceId, ticks: prevTicks, connected: true }
+            }
+            if (prevTicks.length > 0 && prevTicks[prevTicks.length - 1]?.timestamp === validTick.timestamp) {
+              return { serviceId: activeServiceId, ticks: prevTicks, connected: true }
+            }
+            const nextTicks = [...prevTicks, validTick]
+            return {
+              serviceId: activeServiceId,
+              ticks: nextTicks.length > 120 ? nextTicks.slice(-120) : nextTicks,
+              connected: true,
+            }
+          })
+        } else {
+          setCloudStream((prev) => ({
+            serviceId: activeServiceId,
+            ticks: prev.serviceId === activeServiceId ? prev.ticks : [],
+            connected: false,
+          }))
+          delayMs = Math.min(5_000, delayMs * 2)
+        }
+      } catch {
+        if (controller.signal.aborted) return
+        setCloudStream((prev) => ({
+          serviceId: activeServiceId,
+          ticks: prev.serviceId === activeServiceId ? prev.ticks : [],
+          connected: false,
+        }))
+        delayMs = Math.min(5_000, delayMs * 2)
+      }
+      if (!controller.signal.aborted) {
+        timer = setTimeout(() => {
+          void pollTick()
+        }, delayMs)
+      }
+    }
+
+    timer = setTimeout(() => {
+      void pollTick()
+    }, delayMs)
+
+    return () => {
+      controller.abort()
+      if (timer !== null) clearTimeout(timer)
+    }
+  }, [activeServiceId])
+
+  const liveLines = IS_CLOUD_MODE ? cloudTicks : lines
   const allTicks = useMemo(() => {
     const seedTicks = seed?.ticks ?? []
     const seedTimestamps = seed?.timestamps
     if (!seedTimestamps || seedTimestamps.size === 0) {
-      return seedTicks.length === 0 ? lines : [...seedTicks, ...lines]
+      return seedTicks.length === 0 ? liveLines : [...seedTicks, ...liveLines]
     }
-    return [...seedTicks, ...lines.filter((t) => !seedTimestamps.has(t.timestamp))]
-  }, [lines, seed])
+    return [...seedTicks, ...liveLines.filter((t) => !seedTimestamps.has(t.timestamp))]
+  }, [liveLines, seed])
   const latestTick = allTicks.length > 0 ? allTicks[allTicks.length - 1] : null
   return {
-    connected: status === 'streaming',
+    connected: IS_CLOUD_MODE ? cloudConnected : status === 'streaming',
     lastTickTime: latestTick ? new Date(latestTick.timestamp) : null,
     latestTick,
     allTicks,

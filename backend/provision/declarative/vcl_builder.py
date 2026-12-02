@@ -10,9 +10,11 @@ from backend.core.fastly.client import (
     RUM_ASSET_FETCH_NAME,
     RUM_FARO_FETCH_NAME,
     generate_rum_asset_fetch_vcl,
+    generate_rum_log_format,
     generate_rum_recv_parts,
     generate_rum_vcl,
 )
+from backend.core.service_defaults import DEFAULT_RUM_LOG_PERIOD_SECONDS
 from backend.provision import cli as log_paths
 from backend.provision.cli import VclBuilder
 from backend.provision.declarative.models import (
@@ -51,11 +53,15 @@ def build_rum_log_condition(desired_state: FeatureState | None) -> str:
 
 
 def _state_log_fields_dict(state: FeatureState) -> dict[str, Any]:
-    return {
+    d: dict[str, Any] = {
         "groups": state.log_fields.groups,
         "custom_fields": state.log_fields.custom_fields,
         "field_overrides": state.log_fields.field_overrides,
+        "field_limits": state.log_fields.field_limits,
     }
+    if state.log_fields.preset is not None:
+        d["preset"] = state.log_fields.preset
+    return d
 
 
 def logging_service_snippets(state: FeatureState) -> list[VCLSnippet]:
@@ -92,8 +98,20 @@ def logging_service_snippets(state: FeatureState) -> list[VCLSnippet]:
     ]
 
 
+_RESET_CLIENT_IP_SNIPPET_NAME = "Fastly Log Analysis Reset Client IP"
+_RESET_CLIENT_IP_SNIPPET_BODY = (
+    "# [security] Drop a client-supplied Fastly-Client-IP at the true edge so a\n"
+    "# spoofed value cannot poison the captured client IP. Operator VCL running\n"
+    "# after this (priority above -100, before the priority-10 capture) may set\n"
+    "# the real source IP; the ip capture falls back to client.ip otherwise.\n"
+    "if (req.restarts == 0 && fastly.ff.visits_this_service == 0) {\n"
+    "  unset req.http.Fastly-Client-IP;\n"
+    "}"
+)
+
+
 def desired_snippets(state: FeatureState) -> list[VCLSnippet]:
-    """Return the 5 consolidated snippets (vcl_recv, vcl_miss, vcl_fetch, vcl_deliver, vcl_error)."""
+    """Return the consolidated snippets plus the priority -100 Fastly-Client-IP reset snippet."""
     snippets: list[VCLSnippet] = []
     for subroutine in ("vcl_recv", "vcl_miss", "vcl_pass", "vcl_fetch", "vcl_deliver", "vcl_error"):
         body = generate_consolidated_snippet(state, subroutine)
@@ -104,6 +122,15 @@ def desired_snippets(state: FeatureState) -> list[VCLSnippet]:
         duplicates = [v for v in set(declared_vars) if declared_vars.count(v) > 1]
         if duplicates:
             raise RuntimeError(f"{subroutine}: duplicate var declarations {duplicates}")
+    if state.logging_enabled:
+        snippets.append(
+            VCLSnippet(
+                name=_RESET_CLIENT_IP_SNIPPET_NAME,
+                priority=-100,
+                body=_RESET_CLIENT_IP_SNIPPET_BODY,
+                subroutine="vcl_recv",
+            )
+        )
     return snippets
 
 
@@ -124,7 +151,31 @@ def generate_consolidated_snippet(state: FeatureState, subroutine: str) -> str:
                 *(f"  {scrub}" for scrub in get_scrub_vcl_statements(log_fields_dict)),
             ]
         )
+    if not state.logging_enabled and state.scoring.enabled:
+        edge_first_hop_statements.extend(
+            [
+                "  # [security] strip client-supplied scoring & NGWAF headers when full log scrub is disabled",
+                "  unset req.http.X-Edge-Scoring-Pass;",
+                "  unset req.http.x-edge-score;",
+                "  unset req.http.X-Edge-Score;",
+                "  unset req.http.X-Edge-Score-Reason;",
+                "  unset req.http.X-Edge-Score-Enforce;",
+                "  unset req.http.X-Edge-Sid;",
+                "  unset req.http.X-Edge-Score-Set-Cookie;",
+                "  unset req.http.X-Edge-Prev-Anchor;",
+                "  unset req.http.x-sigsci-skip-inspection-once;",
+            ]
+        )
     if state.rum_enabled:
+        if not state.logging_enabled:
+            edge_first_hop_statements.extend(
+                [
+                    "  # [security] strip client-supplied request-id and FOS signing headers when full log scrub is disabled",
+                    "  unset req.http.x-req-id;",
+                    "  unset req.http.x-skip-rum-logging;",
+                    "  unset req.http.X-FOS-Request;",
+                ]
+            )
         edge_first_hop_statements.extend(
             [
                 "  # Mint a per-request ID for RUM beacons on fresh requests",
@@ -142,9 +193,14 @@ def generate_consolidated_snippet(state: FeatureState, subroutine: str) -> str:
             ]
         )
     if state.logging_enabled:
+        from backend.core.log_fields import resolve_enabled_fields
+        from backend.core.vcl_generator import generate_traceparent_vcl
         from backend.provision.fastly_api import get_capture_vcl_statements
 
         edge_first_hop_statements.append("")
+        if {"trace_id", "span_id"} & resolve_enabled_fields(log_fields_dict):
+            tp_recv = generate_traceparent_vcl()["recv"]
+            edge_first_hop_statements.extend(tp_recv.splitlines())
         if state.cmcd.enabled:
             from backend.provision.cmcd_fields import generate_cmcd_vcl
 
@@ -164,9 +220,17 @@ def generate_consolidated_snippet(state: FeatureState, subroutine: str) -> str:
             ]
         )
     if state.scoring.enabled:
-        from backend.provision.session_scoring_orchestrator import SCORING_BACKEND_VCL_NAME, resolve_exclude_url_regex
+        from backend.core.vcl_generator import validate_url_exclusion_regex
+        from backend.provision.session_scoring_orchestrator import (
+            SCORING_BACKEND_VCL_NAME,
+            _assert_vcl_string_safe,
+            resolve_exclude_url_regex,
+        )
 
+        if state.scoring.exclude_url_regex is not None:
+            validate_url_exclusion_regex(state.scoring.exclude_url_regex)
         effective_regex = resolve_exclude_url_regex(state.scoring.exclude_url_regex)
+        _assert_vcl_string_safe(effective_regex, field="exclude_url_regex", allow_backslash=True)
         rum_asset_guard = (
             ' && req.url.path != "/js/rum.js" && req.url.path != "/js/faro-sdk.js"' if state.rum_enabled else ""
         )
@@ -267,7 +331,9 @@ def _generate_rum_section_vcl(state: FeatureState, subroutine: str) -> str:
         return ""
     from backend.core.fastly.client import SHIELD_MAP
 
-    rum_vcl_dict = generate_rum_vcl(state.service_id, state.faro_version)
+    rum_vcl_dict = generate_rum_vcl(
+        state.service_id, state.faro_version, timing_allow_origins=state.rum_timing_allow_origins
+    )
     shield_pop = state.cdn_shield or SHIELD_MAP.get(state.fos_region, "iad-va-us")
     asset_fetch_dict = generate_rum_asset_fetch_vcl(shield_pop, state.faro_version)
     if subroutine == "vcl_recv":
@@ -276,7 +342,11 @@ def _generate_rum_section_vcl(state: FeatureState, subroutine: str) -> str:
         ]
         return f"# Section 5: RUM ({subroutine})\n" + "\n\n".join(sections)
     if subroutine == "vcl_deliver":
-        return f"# Section 5: RUM ({subroutine})\n{rum_vcl_dict['RUM - Set cookies']}" if state.scoring.enabled else ""
+        # The cookie reads the session scorer's ID; the request-timing header stands alone.
+        parts = [rum_vcl_dict["RUM - Request timing"]]
+        if state.scoring.enabled:
+            parts.insert(0, rum_vcl_dict["RUM - Set cookies"])
+        return f"# Section 5: RUM ({subroutine})\n" + "\n\n".join(parts)
     if subroutine == "vcl_miss":
         return f"# Section 5: RUM ({subroutine})\n{asset_fetch_dict['RUM - Asset fetch SigV4 signing']}"
     if subroutine == "vcl_error":
@@ -286,7 +356,7 @@ def _generate_rum_section_vcl(state: FeatureState, subroutine: str) -> str:
     if subroutine == "vcl_fetch":
         body = """# Cache RUM tracker JS at the edge; browsers get a short TTL so a
 # Surrogate-Key purge of "rum-js" becomes visible to clients quickly.
-if (req.url.path == "/js/rum.js") {
+if (req.url.path == "/js/rum.js" && req.http.X-FOS-Request == "1") {
     if (beresp.status == 200) {
         set beresp.ttl = 86400s;
         set beresp.cacheable = true;
@@ -310,23 +380,25 @@ def generate_log_format(state: FeatureState) -> str:
     from backend.provision.rum_orchestrator import _RUM_FIELD_NAMES
 
     custom_fields = [cf for cf in state.log_fields.custom_fields if cf.get("name") not in _RUM_FIELD_NAMES]
-    return load_log_format(
-        {
-            "groups": state.log_fields.groups,
-            "custom_fields": custom_fields,
-            "field_overrides": state.log_fields.field_overrides,
-        }
-    )
+    d: dict[str, Any] = {
+        "groups": state.log_fields.groups,
+        "custom_fields": custom_fields,
+        "field_overrides": state.log_fields.field_overrides,
+        "field_limits": state.log_fields.field_limits,
+    }
+    if state.log_fields.preset is not None:
+        d["preset"] = state.log_fields.preset
+    return load_log_format(d)
 
 
 def desired_logging_endpoints(state: FeatureState) -> list[LoggingEndpoint]:
-    """Return desired logging endpoints (main S3 + secondary RUM if enabled)."""
+    """Return desired logging endpoints (main + secondary RUM if enabled) as native FOS endpoints."""
     endpoints: list[LoggingEndpoint] = []
     if state.logging_enabled:
         endpoints.append(
             LoggingEndpoint(
                 name=state.logging_endpoint_name,
-                endpoint_type="s3",
+                endpoint_type="fos",
                 path=log_paths.analytics_log_path(),
                 period=state.log_period,
                 response_condition="log_analytics_condition",
@@ -336,23 +408,14 @@ def desired_logging_endpoints(state: FeatureState) -> list[LoggingEndpoint]:
             )
         )
     if state.rum_enabled:
-        from backend.provision.fastly_api import load_log_format
-        from backend.provision.rum_orchestrator import _RUM_CUSTOM_FIELDS, _RUM_FIELD_NAMES
-
-        existing_rum = {
-            f["name"]: f
-            for f in state.log_fields.custom_fields
-            if isinstance(f, dict) and f.get("name") in _RUM_FIELD_NAMES
-        }
-        rum_fields = [existing_rum.get(df["name"], df) for df in _RUM_CUSTOM_FIELDS]
         endpoints.append(
             LoggingEndpoint(
                 name=state.rum_endpoint_name,
-                endpoint_type="s3",
+                endpoint_type="fos",
                 path=log_paths.rum_log_path(),
-                period=state.rum_log_period if state.rum_log_period is not None else state.log_period,
+                period=(state.rum_log_period if state.rum_log_period is not None else DEFAULT_RUM_LOG_PERIOD_SECONDS),
                 response_condition="rum_log_condition",
-                format_string=load_log_format({"custom_fields": rum_fields}),
+                format_string=generate_rum_log_format(),
                 placement=None,
                 response_object_name="",
             )
@@ -369,13 +432,17 @@ def desired_backends(state: FeatureState) -> list[Backend]:
                 name=SCORING_BACKEND_API_NAME,
                 address=state.scoring.domain,
                 port=443,
-                ssl_check_cert=False,
+                ssl_check_cert=True,
                 ssl_hostname=state.scoring.domain,
                 connect_timeout=100,
                 first_byte_timeout=100,
                 between_bytes_timeout=200,
                 auto_loadbalance=False,
+                use_ssl=True,
+                override_host=state.scoring.domain,
                 request_condition="fastly_log_analytics_false",
+                ssl_cert_hostname=state.scoring.domain,
+                ssl_sni_hostname=state.scoring.domain,
             )
         )
     if state.rum_enabled:
@@ -394,6 +461,8 @@ def desired_backends(state: FeatureState) -> list[Backend]:
                 auto_loadbalance=False,
                 shield=shield_pop if shield_pop.lower() != "none" else "",
                 request_condition="fastly_log_analytics_false",
+                ssl_cert_hostname=state.fos_endpoint,
+                ssl_sni_hostname=state.fos_endpoint,
             )
         )
     return backends
@@ -416,6 +485,18 @@ def desired_dictionaries(state: FeatureState) -> list[ServiceDictionary]:
     return [ServiceDictionary(name="fos_credentials", write_only=True, items=items)]
 
 
+_LEGACY_ENDPOINT_NAMES = frozenset(
+    {"Fastly Log Analytics", "Fastly Object Storage Logs", "Fastly RUM Logs", "Fastly RUM Object Storage Logs"}
+)
+
+
+def _is_managed_endpoint(name: str, state: FeatureState | None) -> bool:
+    # Exact names only: a customer's own endpoint or another install's endpoint on the same service must survive reconcile.
+    if name in _LEGACY_ENDPOINT_NAMES:
+        return True
+    return state is not None and name in (state.logging_endpoint_name, state.rum_endpoint_name)
+
+
 def _is_managed_snippet(name: str) -> bool:
     from backend.core.fastly.client import RUM_SNIPPET_NAMES
     from backend.provision.cmcd_fields import cmcd_snippet_names
@@ -423,6 +504,7 @@ def _is_managed_snippet(name: str) -> bool:
 
     return (
         name.startswith("Fastly Log Analytics - ")
+        or name == _RESET_CLIENT_IP_SNIPPET_NAME
         or name in RUM_SNIPPET_NAMES
         or name in scoring_snippet_names()
         or name in cmcd_snippet_names()

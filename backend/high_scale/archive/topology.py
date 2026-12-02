@@ -16,13 +16,6 @@ import structlog
 logger = structlog.get_logger("backend.high_scale.archive")
 
 
-_BASELINE_HOT_DAYS = 1.0
-_BASELINE_WARM_DAYS = 30.0
-_PROTECTED_RESERVE_FRACTION = 0.20
-_WARM_COMPACTION_RATIO = 0.3
-_SECONDS_PER_DAY = 86_400
-
-
 class ArchiveState(StrEnum):
     ARTIFACT_UPLOADING = "artifact_uploading"
     ARTIFACT_VERIFIED = "artifact_verified"
@@ -46,52 +39,6 @@ def validate_archive_transition(current: ArchiveState, next_state: ArchiveState)
 
 
 @dataclass(frozen=True)
-class ServiceProfile:
-    events_per_second: float
-    average_row_bytes: float = 500.0
-
-    def __post_init__(self) -> None:
-        if self.events_per_second <= 0:
-            raise ValueError("events_per_second must be positive")
-        if self.average_row_bytes <= 0:
-            raise ValueError("average_row_bytes must be positive")
-
-
-@dataclass(frozen=True)
-class StorageProfile:
-    total_bytes: int
-    protected_reserve_fraction: float = _PROTECTED_RESERVE_FRACTION
-
-    def __post_init__(self) -> None:
-        if self.total_bytes <= 0:
-            raise ValueError("total_bytes must be positive")
-        if not 0.0 <= self.protected_reserve_fraction < 1.0:
-            raise ValueError("protected_reserve_fraction must be in [0, 1)")
-
-
-@dataclass(frozen=True)
-class RetentionRecommendation:
-    hot_days: float
-    warm_days: float
-    reasoning: str
-
-
-def recommend_retention(service_profile: ServiceProfile, storage_profile: StorageProfile) -> RetentionRecommendation:
-    usable_bytes = storage_profile.total_bytes * (1.0 - storage_profile.protected_reserve_fraction)
-    bytes_per_day = service_profile.events_per_second * service_profile.average_row_bytes * _SECONDS_PER_DAY
-    hot_days = min(_BASELINE_HOT_DAYS, usable_bytes / bytes_per_day)
-    remaining_bytes = max(0.0, usable_bytes - hot_days * bytes_per_day)
-    warm_bytes_per_day = bytes_per_day * _WARM_COMPACTION_RATIO
-    max_warm_days = remaining_bytes / warm_bytes_per_day if warm_bytes_per_day > 0 else 0.0
-    warm_days = min(_BASELINE_WARM_DAYS, hot_days + max_warm_days)
-    reasoning = (
-        f"{service_profile.events_per_second:.0f} events/s at {service_profile.average_row_bytes:.0f} "
-        f"bytes/row against {usable_bytes:.0f} usable bytes ({storage_profile.protected_reserve_fraction:.0%} reserved)"
-    )
-    return RetentionRecommendation(hot_days=hot_days, warm_days=warm_days, reasoning=reasoning)
-
-
-@dataclass(frozen=True)
 class TopologyProfile:
     name: str
     clickhouse_replicas_per_shard: int
@@ -111,7 +58,6 @@ def build_topology_profile(profile_name: str) -> TopologyProfile:
 
 @dataclass(frozen=True)
 class HighScaleConfig:
-    enabled: bool
     clickhouse_url: str | None
     fos_bucket: str | None
     archive_manifest_dsn: str | None
@@ -123,8 +69,6 @@ class HighScaleConfig:
         return _resolve_topology_profile(self.profile)
 
     def validate(self) -> None:
-        if not self.enabled:
-            return
         for value, message in (
             (self.clickhouse_url, "high-scale mode requires a ClickHouse URL"),
             (self.fos_bucket, "high-scale mode requires an FOS archive bucket"),
@@ -145,14 +89,31 @@ def _resolve_topology_profile(profile_name: str) -> TopologyProfile:
         raise ValueError("high-scale profile must be local or portable-production") from None
 
 
+def _worker_queue_url(source: Mapping[str, str], metadata_dsn: str | None) -> str | None:
+    return (
+        source.get("HIGH_SCALE_WORKER_QUEUE_URL")
+        or source.get("VALKEY_URL")
+        or source.get("CELERY_BROKER_URL")
+        or metadata_dsn
+    )
+
+
 def from_environment(env: Mapping[str, str] | None = None) -> HighScaleConfig:
     source = os.environ if env is None else env
+    fos_bucket = source.get("HIGH_SCALE_FOS_BUCKET")
+    if not fos_bucket and env is None:
+        from backend import config as app_config
+
+        fos_bucket = next(
+            (str(cfg["bucket"]) for cfg in app_config.list_configs() if isinstance(cfg, dict) and cfg.get("bucket")),
+            "fos-archive",
+        )
+    metadata_dsn = source.get("METADATA_DSN")
     config = HighScaleConfig(
-        enabled=source.get("HIGH_SCALE_ENABLED", "").lower() in {"1", "true", "yes"},
-        clickhouse_url=source.get("HIGH_SCALE_CLICKHOUSE_URL"),
-        fos_bucket=source.get("HIGH_SCALE_FOS_BUCKET"),
-        archive_manifest_dsn=source.get("HIGH_SCALE_ARCHIVE_MANIFEST_DSN"),
-        worker_queue_url=source.get("HIGH_SCALE_WORKER_QUEUE_URL"),
+        clickhouse_url=source.get("CLICKHOUSE_URL"),
+        fos_bucket=fos_bucket,
+        archive_manifest_dsn=source.get("HIGH_SCALE_ARCHIVE_MANIFEST_DSN") or metadata_dsn,
+        worker_queue_url=_worker_queue_url(source, metadata_dsn),
         persistent_storage=source.get("HIGH_SCALE_PERSISTENT_STORAGE", "true").lower() not in {"0", "false", "no"},
         profile=source.get("HIGH_SCALE_PROFILE", "local"),
     )

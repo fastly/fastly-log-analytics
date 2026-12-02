@@ -1,5 +1,6 @@
 import type { components } from '@/types/api.generated'
 import type { Service } from '@/stores/filterStore'
+import type { ProductRole } from '@/types/product-role'
 
 export type Schema<K extends keyof components['schemas']> = components['schemas'][K]
 
@@ -10,7 +11,6 @@ export function toService(s: components['schemas']['BootstrapService']): Service
     name: s.name || s.service_id,
     cmcdEnabled: s.cmcd_enabled ?? undefined,
     rum_enabled: s.rum_enabled ?? undefined,
-    is_high_scale: s.is_high_scale ?? undefined,
   }
 }
 
@@ -18,6 +18,14 @@ export function toService(s: components['schemas']['BootstrapService']): Service
  * Valid chart metric keys. Mirrors the ChartMetric Literal in backend/models/analytics/dashboard.py.
  */
 export type ChartMetric = components['schemas']['AggregatesRequest']['chart_metric']
+
+// Typed as a Record so a change to the generated union fails tsc until this list matches it.
+const CHART_METRICS: Record<ChartMetric, true> = {
+  requests: true, '5xx': true, '4xx': true, hit_rate: true, p50_latency: true, p95_latency: true,
+  p99_latency: true, throughput: true, req_size: true, ttfb: true, ttfb_ms: true,
+}
+
+export const isChartMetric = (value: string): value is ChartMetric => Object.hasOwn(CHART_METRICS, value)
 
 // ── Wire-parity guards ────────────────────────────────────────────────────────
 //
@@ -89,7 +97,19 @@ export type ServiceConfig = components['schemas']['ServiceConfig']
 
 export type LogFieldsConfig = components['schemas']['LogFieldsConfig']
 
-export type BootstrapResponse = components['schemas']['BootstrapResponse']
+export type BootstrapResponse = components['schemas']['BootstrapResponse'] & {
+  build_sha?: string
+  user?: {
+    id?: string | null
+    role?: ProductRole | 'analyst-no-pii' | null
+  } | null
+  settings?: components['schemas']['BootstrapSettings'] & {
+    role?: ProductRole | 'analyst-no-pii' | null
+  }
+  capabilities?: components['schemas']['BootstrapCapabilities'] & {
+    invitable_roles?: ProductRole[] | null
+  }
+}
 
 export type DashboardTableData = components['schemas']['FieldAggregate']
 
@@ -112,7 +132,7 @@ export type SessionDetailResponse = components['schemas']['SessionDetailResponse
 // ── Filter Types & Payload Builder (folded from filters.ts) ──────────────────
 
 type FilterSpec = components["schemas"]["FilterSpec"]
-export type FilterMode = FilterSpec["mode"]
+export type FilterMode = FilterSpec["mode"] | "~" | "!~" | ">" | "<" | ">=" | "<="
 export type FiltersPayload = Record<string, FilterSpec>
 
 export interface FilterPill {
@@ -154,7 +174,7 @@ export function buildFiltersPayload(filters: FilterPill[]): FiltersPayload {
     }
 
     if (!payload[targetKey]) {
-      payload[targetKey] = { mode: f.mode, values: [] };
+      payload[targetKey] = { mode: f.mode as any, values: [] };
     }
     payload[targetKey].values.push(f.value);
   })
@@ -258,6 +278,7 @@ export interface PlotlyTrace {
   stackgroup?: string
   hovertemplate?: string
   width?: number | readonly number[]
+  offset?: number | readonly number[]
   marker?: Record<string, unknown>
   line?: Record<string, unknown>
   [key: string]: unknown

@@ -439,19 +439,14 @@ class ScoringStatusResponse(PassthroughModel):
     drift_detail: str | None = None
     drift_known: bool | None = None
     preflight_pragmas_ready: bool | None = None
+    capture: str | None = None
+    scoring_fields_enabled: bool | None = None
 
 
 class _ScoringConfigBase(PassthroughModel):
     status: ScoringStatusResponse | None = None
     exclude_regex: ScoringExcludeRegexState | None = None
     enforce_status_code: ScoringEnforceStatusCodeState | None = None
-
-
-class ScoringDashboardResponse(_ScoringSinceHoursBase, _ScoringCorePanelsBase, _ScoringConfigBase):
-    threshold: int | None = None
-    curves: ScoringCurvesResponse | None = None
-    threshold_preview: ScoringThresholdPreviewResponse | None = None
-    config_threshold: ScoringThresholdState | None = None
 
 
 class ScoringConfigCompositeResponse(_ScoringConfigBase):

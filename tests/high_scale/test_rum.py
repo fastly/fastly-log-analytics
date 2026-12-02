@@ -7,7 +7,7 @@ import json
 import os
 import re
 import subprocess
-from collections.abc import Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from email.parser import BytesParser
 from email.policy import default
@@ -45,7 +45,7 @@ from backend.high_scale.ingest_controller import (
     SourceObjectPage,
 )
 from backend.high_scale.postgres_control import PostgresControlPlane
-from backend.high_scale.rum import parse_rum_filters, rum_analytics, rum_live_events
+from backend.high_scale.rum import parse_rum_filters, rum_analytics, rum_beacons_by_date, rum_live_events
 from backend.routers import rum as rum_router
 from tests.conftest import override_request_context
 
@@ -121,9 +121,9 @@ def test_default_and_one_sided_bounds_are_always_applied(monkeypatch, start: str
     monkeypatch.setattr("backend.high_scale.rum.datetime", FrozenDatetime)
     client = ChartClient()
     result = rum_analytics(service_for(client), start, end)
-    assert len(result["trends"]["timestamps"]) == 25
+    assert len(result["trends"]["timestamps"]) == 24
     for sql, params in client.calls:
-        assert "event_timestamp >=" in sql and "event_timestamp <=" in sql
+        assert "event_timestamp >=" in sql and "event_timestamp <" in sql
         assert params["start"] == datetime(2026, 9, 1, tzinfo=UTC)
         assert params["end"] == datetime(2026, 9, 2, tzinfo=UTC)
 
@@ -147,8 +147,8 @@ def test_empty_range_distinguishes_no_data_from_older_history(has_history: bool)
     assert res["no_data"] is not has_history
     assert res["beacon_count"] == res["pageview_count"] == res["interaction_count"] == res["error_count"] == 0
     tr = res["trends"]
-    assert tr["lcp"] == tr["cls"] == tr["error_rate"] == ([None] * 3 if has_history else [])
-    assert tr["pageviews"] == ([0] * 3 if has_history else [])
+    assert tr["lcp"] == tr["cls"] == tr["error_rate"] == ([None] * 2 if has_history else [])
+    assert tr["pageviews"] == ([0] * 2 if has_history else [])
     assert res["vitals"]["lcp"]["p75"] is None and res["errors"] == res["worst_pages"] == []
 
 
@@ -165,15 +165,18 @@ def test_errors_only_and_null_metric_rows_remain_honest() -> None:
 
     result = rum_analytics(service_for(ErrorsOnlyClient()), "2026-09-01T00:00:00Z", "2026-09-01T02:00:00Z")
     assert result["no_data"] is False and result["vitals"]["lcp"]["p75"] is None
-    assert result["trends"]["lcp"] == result["trends"]["cls"] == [None, None, None]
-    assert result["trends"]["error_rate"] == [None, 100.0, None]
+    assert result["trends"]["lcp"] == result["trends"]["cls"] == [None, None]
+    assert result["trends"]["error_rate"] == [None, 100.0]
 
 
 # ── RUM field extraction ──
 def test_flat_beacon_keys_and_edge_aliases_are_extracted() -> None:
     keys = ("browser", "os", "device", "country", "city", "region", "pop", "tls", "ttfb")
     flat = dict(zip(keys, ("Firefox", "Linux", "Desktop", "DE", "Berlin", "BE", "FRA", "1.3", 0.042), strict=True))
-    assert rum_environment(flat) == flat
+    assert rum_environment(flat) == {**flat, "resource_url": "", "asn": "", "sample_rate": 1.0}
+    resource = rum_environment({"resource_url": "/img/hero.jpg", "asn": 7922, "sample_rate": 0.5})
+    assert (resource["resource_url"], resource["asn"], resource["sample_rate"]) == ("/img/hero.jpg", "7922", 0.5)
+    assert rum_environment({"sample_rate": 7})["sample_rate"] == 1.0
 
     alias_keys = ("geo_country_code", "geo_city", "geo_region", "server_pop", "tls_version", "time_to_first_byte")
     aliased = rum_environment(dict(zip(alias_keys, ("FR", "Paris", "IDF", "CDG", "1.2", "88"), strict=True)))
@@ -226,6 +229,236 @@ def high_scale():
         yield hs
 
 
+def test_page_level_queries_exclude_resource_timings_and_avg_load_is_real_page_load() -> None:
+    """A resource timing measures one request, not a page view, so it never counts as one."""
+
+    class PagesClient(ChartClient):
+        def execute(self, sql: str, params: dict | None = None) -> list[dict]:
+            if "rum_analytics_pages" in sql:
+                self.calls.append((sql, params or {}))
+                page = {"views": 4, "lcp": 2500.0, "cls": 0.1, "error_rate": 0.0}
+                return [{"path": "/timed", "avg_load": 1503.0, **page}, {"path": "/untimed", "avg_load": None, **page}]
+            return super().execute(sql, params)
+
+    client = PagesClient()
+    window = ("2026-09-01T00:00:00Z", "2026-09-01T02:00:00Z")
+    result = rum_analytics(service_for(client), *window)
+    rum_beacons_by_date(service_for(client), *window)
+    rum_live_events(service_for(client), *window, 10)
+    vitals_queries = [sql for sql, _ in client.calls if "FROM rum_vitals_facts" in sql]
+    assert len(vitals_queries) == 8
+    page_queries = [sql for sql in vitals_queries if "metric_name != 'ttlb'" in sql]
+    resource_queries = [
+        sql for sql in vitals_queries if "rum_analytics_slowest" in sql and "metric_name = 'ttlb'" in sql
+    ]
+    live_queries = [sql for sql in vitals_queries if "rum_live_events" in sql]
+    assert len(page_queries) == 6
+    assert len(resource_queries) == 1
+    assert len(live_queries) == 1
+    assert "metric_name != 'ttlb'" not in live_queries[0]
+
+    pages_sql = next(sql for sql, _ in client.calls if "rum_analytics_pages" in sql)
+    assert "avgOrNullIf(metric_value, metric_name = 'page_load') AS avg_load" in pages_sql
+    assert "'ttfb'" not in pages_sql and "'duration'" not in pages_sql
+    # A page with no load timing reports none; it is not shown as a zero-second load.
+    assert [(p["path"], p["avg_load_time"]) for p in result["worst_pages"]] == [("/timed", 1.5), ("/untimed", None)]
+
+
+def test_slowest_urls_and_networks_weight_sample_rate_and_join_edge_latency() -> None:
+    class ResourceClient(ChartClient):
+        def execute(self, sql: str, params: dict | None = None) -> list[dict]:
+            if "rum_analytics_counts" in sql:
+                self.calls.append((sql, params or {}))
+                return [{"beacons": 10, "pageviews": 10, "interactions": 0, "errors": 0, "sampled": 1}]
+            if "rum_analytics_slowest" in sql:
+                self.calls.append((sql, params or {}))
+                return [
+                    {
+                        "kind": "url",
+                        "k": "/api/slow",
+                        "requests": 20,
+                        "avg_ms": 810.0,
+                        "p50_ms": 750.0,
+                        "p95_ms": 1400.0,
+                        "p99_ms": 1800.0,
+                        "matched_requests": 10,
+                        "edge_avg_ms": 400.0,
+                        "edge_p50_ms": 380.0,
+                        "edge_p95_ms": 700.0,
+                        "edge_p99_ms": 950.0,
+                    },
+                    {
+                        "kind": "asn",
+                        "k": "15169",
+                        "requests": 20,
+                        "avg_ms": 810.0,
+                        "p50_ms": 750.0,
+                        "p95_ms": 1400.0,
+                        "p99_ms": 1800.0,
+                        "matched_requests": 10,
+                        "edge_avg_ms": 400.0,
+                        "edge_p50_ms": 380.0,
+                        "edge_p95_ms": 700.0,
+                        "edge_p99_ms": 950.0,
+                    },
+                ]
+            return super().execute(sql, params)
+
+    client = ResourceClient()
+    with patch("backend.repositories.utils.response_shaping.asn.resolve_asn_names_map", return_value={15169: "GOOGLE"}):
+        res = rum_analytics(service_for(client), "2026-09-01T00:00:00Z", "2026-09-01T02:00:00Z")
+
+    assert res["estimated"] is True
+    assert res["beacon_count"] == 10 and res["pageview_count"] == 10
+    assert res["slowest_urls"] == [
+        {
+            "url": "/api/slow",
+            "requests": 20,
+            "avg": 810.0,
+            "p50": 750.0,
+            "p95": 1400.0,
+            "p99": 1800.0,
+            "matched_requests": 10,
+            "edge_avg": 400.0,
+            "edge_p50": 380.0,
+            "edge_p95": 700.0,
+            "edge_p99": 950.0,
+        }
+    ]
+    assert res["slowest_networks"] == [
+        {
+            "asn": "AS15169",
+            "label": "GOOGLE (15169)",
+            "requests": 20,
+            "avg": 810.0,
+            "p50": 750.0,
+            "p95": 1400.0,
+            "p99": 1800.0,
+            "matched_requests": 10,
+            "edge_avg": 400.0,
+            "edge_p50": 380.0,
+            "edge_p95": 700.0,
+            "edge_p99": 950.0,
+        }
+    ]
+
+
+def test_compact_beacon_extracts_browser_os_device_and_unknown_default() -> None:
+    from backend.core.rum_ingest import _parse_rum_line
+
+    with_env = _parse_rum_line(
+        {
+            "service_id": _SVC,
+            "method": "GET",
+            "timestamp": "2026-09-01T00:00:00Z",
+            "url": "/rum-beacon?v=1&p=%2Fhome&m=LCP:1200:good&b=Edge&o=Windows&d=Desktop",
+        },
+        _SVC,
+    )
+    without_env = _parse_rum_line(
+        {
+            "service_id": _SVC,
+            "method": "GET",
+            "timestamp": "2026-09-01T00:00:01Z",
+            "url": "/rum-beacon?v=1&p=%2Fhome&m=LCP:1200:good",
+        },
+        _SVC,
+    )
+    assert with_env is not None and without_env is not None
+    v1, _ = with_env
+    v0, _ = without_env
+    assert (v1[0]["browser"], v1[0]["os"], v1[0]["device"]) == ("Edge", "Windows", "Desktop")
+    assert (v0[0]["browser"], v0[0]["os"], v0[0]["device"]) == ("Unknown", "Unknown", "Unknown")
+
+
+def test_rum_live_events_returns_resource_events_with_req_id() -> None:
+    class LiveResourceClient:
+        def execute(self, sql: str, params: dict | None = None) -> list[dict]:
+            if "rum_live_events" in sql:
+                return [
+                    {
+                        "timestamp": datetime(2026, 9, 1, 0, 5, 0, tzinfo=UTC),
+                        "type": "resource",
+                        "pathname": "/product/1",
+                        "metric_name": "ttlb",
+                        "metric_value": 642.4,
+                        "metric_rating": "poor",
+                        "req_id": "rid-abc-123",
+                        "resource_url": "/api/price",
+                        "browser": "Chrome",
+                        "os": "macOS",
+                        "device": "Desktop",
+                        "cid": "cid1",
+                        "error_message": "",
+                        "city": "Austin",
+                        "region": "TX",
+                        "country": "US",
+                        "pop": "DFW",
+                        "tls": "1.3",
+                        "ttfb": 22.0,
+                    }
+                ]
+            return []
+
+    events = rum_live_events(service_for(LiveResourceClient()), "2026-09-01T00:00:00Z", "2026-09-01T01:00:00Z", 10)
+    assert len(events) == 1
+    assert events[0]["type"] == "resource"
+    assert events[0]["req_id"] == "rid-abc-123"
+    assert events[0]["resource_url"] == "/api/price"
+    assert events[0]["metric_name"] == "ttlb"
+    assert events[0]["desc"] == "Resource TTLB: 642ms"
+
+
+@pytest.mark.security_regression
+def test_sec_rum_request_log_masks_ips_for_analyst_and_preserves_for_admin() -> None:
+    class ReqClient:
+        def execute(self, sql: str, params: dict | None = None) -> list[dict]:
+            assert params is not None and params["req_id"] == "rid-sec-1"
+            return [
+                {
+                    "timestamp": "2026-09-01T00:05:00Z",
+                    "req_id": "rid-sec-1",
+                    "method": "GET",
+                    "url": "https://shop.example.com/users/203.0.113.45/profile",
+                    "status": 200,
+                    "pop": "DFW",
+                    "client_ip": "203.0.113.45",
+                    "asn": "15169",
+                    "total_elapsed_ms": 145.2,
+                }
+            ]
+
+    hs = service_for(ReqClient())
+
+    def _app(session: Any) -> FastAPI:
+        sub = FastAPI()
+        sub.include_router(rum_router.router)
+        sub.dependency_overrides[build_request_context] = override_request_context(
+            source={"name": _SVC, "service_id": _SVC, "_high_scale_service": hs},
+            session=session,
+        )
+        return sub
+
+    admin_client = TestClient(_app(None))
+    bad = admin_client.get(f"/api/services/{_SVC}/rum/request-log", params={"req_id": "bad rid\n"})
+    assert bad.status_code == 400
+
+    with patch("backend.core.request_context.RequestContext.high_scale", new_callable=PropertyMock, return_value=hs):
+        r_admin = admin_client.get(f"/api/services/{_SVC}/rum/request-log", params={"req_id": "rid-sec-1"})
+        assert r_admin.status_code == 200, r_admin.text
+        assert r_admin.json()["found"] is True
+        assert r_admin.json()["request"]["client_ip"] == "203.0.113.45"
+        assert "203.0.113.45" in r_admin.text
+
+        analyst_sess = SimpleNamespace(session_id="s1", pii_policy={"mask_ips": True})
+        analyst_client = TestClient(_app(analyst_sess))
+        r_analyst = analyst_client.get(f"/api/services/{_SVC}/rum/request-log", params={"req_id": "rid-sec-1"})
+        assert r_analyst.status_code == 200, r_analyst.text
+        assert r_analyst.json()["request"]["client_ip"] == "[redacted]"
+        assert "203.0.113.45" not in r_analyst.text
+        assert "203.0.113.xxx" in r_analyst.json()["request"]["url"]
+
+
 def test_parse_rum_filters_accepts_objects_and_rejects_everything_else() -> None:
     assert parse_rum_filters(None) == {} and parse_rum_filters("") == {}
     assert parse_rum_filters(json.dumps(_FILTERS)) == _FILTERS
@@ -254,7 +487,7 @@ def test_routes_pass_parsed_filters_through(client, high_scale) -> None:
 
 
 @pytest.mark.parametrize("path", ["rum/analytics", "rum/live-events"])
-@pytest.mark.parametrize("filters", ['{"metric_name": {"mode": "include", "values": ["LCP"]}}', "{broken"])
+@pytest.mark.parametrize("filters", ['{"unknown_field": {"mode": "include", "values": ["LCP"]}}', "{broken"])
 def test_unsupported_or_malformed_filters_are_a_client_error_not_a_server_error(
     client, high_scale, path, filters
 ) -> None:
@@ -265,6 +498,88 @@ def test_unsupported_or_malformed_filters_are_a_client_error_not_a_server_error(
     _Service.client = _Client()
     response = client.get(f"/api/services/{_SVC}/{path}", params={"filters": filters})
     assert response.status_code == 400 and response.json()["detail"]["error"] == "rum_filters_unsupported"
+
+
+@pytest.mark.no_postgres
+def test_high_scale_ingest_and_live_events_replace_hex_beacon_req_id_with_nav_ttlb() -> None:
+    from backend.core.rum_ingest import _parse_rum_line
+
+    beacon_hex = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+    parsed = _parse_rum_line(
+        {
+            "service_id": _SVC,
+            "method": "POST",
+            "timestamp": "2026-09-01T00:05:00Z",
+            "fastly_req_id": beacon_hex,
+            "url": "/rum-beacon?cid=cid1&p=%2Fhome&sr=1&esr=1&rsr=1&m=LCP:1200:good&r=navrid01:%2Fhome:175&e=Boom|app.js|1|2",
+        },
+        _SVC,
+    )
+    assert parsed is not None
+    vitals, errors = parsed
+    assert [row["req_id"] for row in vitals] == ["navrid01", "navrid01"]
+    assert [row["req_id"] for row in errors] == ["navrid01"]
+
+    class NavBackfillClient:
+        def execute(self, sql: str, params: dict | None = None) -> list[dict]:
+            if "/* rum_live_events */" in sql:
+                return [
+                    {
+                        "timestamp": datetime(2026, 9, 1, 0, 5, 0, tzinfo=UTC),
+                        "type": "pageview",
+                        "pathname": "/home",
+                        "metric_name": "LCP",
+                        "metric_value": 1200.0,
+                        "metric_rating": "good",
+                        "req_id": beacon_hex,
+                        "resource_url": "",
+                        "browser": "Chrome",
+                        "os": "macOS",
+                        "device": "Desktop",
+                        "cid": "cid1",
+                        "error_message": "",
+                        "city": "Austin",
+                        "region": "TX",
+                        "country": "US",
+                        "pop": "DFW",
+                        "tls": "1.3",
+                        "ttfb": None,
+                    },
+                    {
+                        "timestamp": datetime(2026, 9, 1, 0, 5, 0, tzinfo=UTC),
+                        "type": "error",
+                        "pathname": "/home",
+                        "metric_name": "",
+                        "metric_value": None,
+                        "metric_rating": "",
+                        "req_id": beacon_hex,
+                        "resource_url": "",
+                        "browser": "Chrome",
+                        "os": "macOS",
+                        "device": "Desktop",
+                        "cid": "cid1",
+                        "error_message": "Boom",
+                        "city": "Austin",
+                        "region": "TX",
+                        "country": "US",
+                        "pop": "DFW",
+                        "tls": "1.3",
+                        "ttfb": None,
+                    },
+                ]
+            if "metric_name = 'ttlb'" in sql:
+                return [
+                    {
+                        "timestamp": datetime(2026, 9, 1, 0, 5, 0, tzinfo=UTC),
+                        "cid": "cid1",
+                        "pathname": "/home",
+                        "req_id": "navrid01",
+                    }
+                ]
+            return []
+
+    events = rum_live_events(service_for(NavBackfillClient()), "2026-09-01T00:00:00Z", "2026-09-01T01:00:00Z", 10)
+    assert [ev["req_id"] for ev in events] == ["navrid01", "navrid01"]
 
 
 # ── Environments & Live Events ──
@@ -313,7 +628,9 @@ def test_environments_are_counted_per_distinct_beacon_from_the_vitals_facts() ->
         "devices": {"Desktop": 6},
     }
     sql, _ = client.sql("rum_analytics_environments")
-    assert "FROM rum_vitals_facts" in sql and "GROUPING SETS" in sql and "uniqExact(" in sql
+    # Each distinct beacon counts once, scaled by the sample rate it was collected at.
+    assert "FROM rum_vitals_facts" in sql and "GROUPING SETS" in sql and "maxMapIf(map(" in sql
+    assert "1 / sample_rate" in sql
     assert "if(browser = '', 'Unknown', browser)" in sql
 
 
@@ -349,15 +666,15 @@ def test_filters_apply_to_every_analytics_query() -> None:
     data_queries = [(sql, params) for sql, params in client.calls if "rum_" in sql and "any_data" not in sql]
     assert len(data_queries) >= 5
     for sql, params in data_queries:
-        assert "browser IN ({flt_0_0:String}, {flt_0_1:String})" in sql
-        assert "country NOT IN ({flt_1_0:String})" in sql
-        assert (params["flt_0_0"], params["flt_0_1"], params["flt_1_0"]) == ("Chrome", "Firefox", "RU")
+        assert "lower(browser) IN ({flt_0_0:String}, {flt_0_1:String})" in sql
+        assert "lower(country) NOT IN ({flt_1_0:String})" in sql
+        assert (params["flt_0_0"], params["flt_0_1"], params["flt_1_0"]) == ("chrome", "firefox", "ru")
 
 
 def test_filters_rum_facts_cannot_express_and_blank_filters() -> None:
     with pytest.raises(ValueError, match="cannot filter on"):
         rum_analytics(
-            service_for(_EnvClient()), START, END, filters={"metric_name": {"mode": "include", "values": ["LCP"]}}
+            service_for(_EnvClient()), START, END, filters={"unknown_field": {"mode": "include", "values": ["LCP"]}}
         )
     client = _EnvClient()
     rum_analytics(service_for(client), START, END, filters={"browser": {"mode": "include", "values": []}})
@@ -522,7 +839,7 @@ def test_live_events_query_is_bounded_visible_and_parameterised() -> None:
     assert "SELECT * FROM (" in sql and sql.index("SELECT * FROM (") < sql.index("UNION ALL")
     assert sql.index("UNION ALL") < sql.index(")\n    ORDER BY timestamp DESC")
     assert "LIMIT {limit:UInt32}" in sql and params["limit"] == 25
-    assert sql.count("os IN ({flt_0_0:String})") == 2 and params["flt_0_0"] == "Linux"
+    assert sql.count("lower(os) IN ({flt_0_0:String})") == 2 and params["flt_0_0"] == "linux"
 
 
 def test_live_event_query_failures_propagate() -> None:
@@ -560,6 +877,14 @@ def _ch_fact(ts: str, **fields: Any) -> dict[str, Any]:
     }
 
 
+@pytest.mark.no_postgres
+def test_anonymous_beacon_identity_falls_back_to_row_event_id() -> None:
+    from backend.high_scale.rum import _BEACON_IDENTITY
+
+    assert "nullIf(client_id, '')" in _BEACON_IDENTITY
+    assert "toString(event_id)" in _BEACON_IDENTITY
+
+
 def _ch_vital(ts: str, metric: str, value: float, **kwargs: Any) -> dict[str, Any]:
     return _ch_fact(ts, metric_name=metric, metric_value=value, metric_rating="good", **kwargs)
 
@@ -588,6 +913,7 @@ def run_analytics() -> Iterator[Callable[..., dict[str, Any]]]:
         end: str | None = "2026-09-01T02:00:00Z",
         filters: dict[str, Any] | None = None,
         live: bool = False,
+        beacons_by_date: bool = False,
     ) -> Any:
         raw_rum = Path("backend/high_scale/sql/rum_schema.sql").read_text()
         schema = re.sub(r"\nTTL [^;]*;", ";", re.sub(r"ReplicatedMergeTree\([^;]*?\)", "MergeTree()", raw_rum))
@@ -654,11 +980,34 @@ def run_analytics() -> Iterator[Callable[..., dict[str, Any]]]:
         ch_client = ClickHouseClient(cfg, transport=httpx.MockTransport(transport))
         clients.append(ch_client)
         svc = service_for(ch_client)
+        if beacons_by_date:
+            return rum_beacons_by_date(svc, start, end)
         return rum_live_events(svc, start, end, 50, filters) if live else rum_analytics(svc, start, end, filters)
 
     yield run
     for c in clients:
         c.close()
+
+
+@_skip_unless_real_ch
+def test_real_sql_beacons_by_date_count_distinct_visible_beacons_per_utc_day(run_analytics) -> None:
+    shared_id = str(uuid4())
+    day1, day2 = "2026-09-01T23:59:59Z", "2026-09-02T00:00:01Z"
+    result = run_analytics(
+        [
+            _ch_vital(day1, "LCP", 1000, request_id=shared_id),
+            _ch_vital(day1, "CLS", 0.1, request_id=shared_id),
+            _ch_vital(day2, "LCP", 2000, client_id="second"),
+            _ch_vital(day2, "LCP", 2000, state="pending", client_id="hidden"),
+            _ch_vital(day2, "LCP", 2000, service_id="TestOther", client_id="other"),
+            _ch_vital("2026-09-02T00:00:03Z", "LCP", 2000, client_id="after-end"),
+        ],
+        [_ch_error(day1, request_id=shared_id), _ch_error(day2, client_id="third")],
+        start="2026-09-01T12:00:00Z",
+        end="2026-09-02T00:00:02Z",
+        beacons_by_date=True,
+    )
+    assert result == {"2026-09-01": 1, "2026-09-02": 2}
 
 
 @_skip_unless_real_ch
@@ -689,6 +1038,39 @@ def test_real_sql_distinct_counts_inclusive_bounds_and_missing_buckets(run_analy
     assert result["worst_pages"][0]["error_rate"] == 25.0
     assert result["errors"] == [{"message": "fixture exception", "file": "fixture.js", "line": 0, "col": 0, "count": 2}]
     assert result["environments"] == {"browsers": {"Unknown": 3}, "os": {"Unknown": 3}, "devices": {"Unknown": 3}}
+
+
+@_skip_unless_real_ch
+def test_real_sql_counts_are_scaled_up_by_each_beacons_sample_rate(run_analytics) -> None:
+    """A beacon collected from a 50% sample stands for two; counts estimate the real totals."""
+    ts = "2026-09-01T00:10:00Z"
+    half = {"client_id": "sampled", "sample_rate": 0.5, "browser": "Firefox"}
+    vitals = [
+        _ch_vital(ts, "LCP", 1000, **half),
+        _ch_vital(ts, "CLS", 0.1, **half),
+        _ch_vital(ts, "event_click", 1, **half),
+        _ch_vital(ts, "LCP", 3000, client_id="unsampled", browser="Chrome"),
+    ]
+    # The sampled session's error was kept at a 25% error rate: it stands for four.
+    errors = [
+        _ch_error(ts, client_id="sampled", sample_rate=0.25),
+        _ch_error(ts, client_id="sampled", sample_rate=0.25),
+    ]
+    result = run_analytics(vitals, errors)
+    assert result["estimated"] is True
+    assert (result["pageview_count"], result["interaction_count"], result["error_count"]) == (3, 2, 4)
+    # One beacon carried both; it counts once, at its largest weight, beside the unsampled one.
+    assert result["beacon_count"] == 5
+    assert result["trends"]["pageviews"][0] == 3 and result["trends"]["errors"][0] == 4
+    assert result["trends"]["error_rate"][0] == 57.14
+    assert result["worst_pages"][0]["views"] == 3 and result["worst_pages"][0]["error_rate"] == 57.14
+    assert result["environments"]["browsers"] == {"Firefox": 2, "Chrome": 1}
+    assert result["errors"][0]["count"] == 8
+    assert result["vitals"]["lcp"]["distribution"]["good"] == 100.0
+
+    unsampled = run_analytics([_ch_vital(ts, "LCP", 1000)], [_ch_error(ts, client_id="other")])
+    assert unsampled["estimated"] is False
+    assert (unsampled["beacon_count"], unsampled["pageview_count"], unsampled["error_count"]) == (2, 1, 1)
 
 
 @_skip_unless_real_ch
@@ -782,8 +1164,8 @@ def test_real_sql_errors_only_is_not_onboarding(run_analytics) -> None:
     result = run_analytics([], [_ch_error("2026-09-01T01:00:00Z")])
     assert result["no_data"] is False and result["beacon_count"] == result["error_count"] == 1
     assert result["pageview_count"] == result["interaction_count"] == 0
-    assert result["trends"]["lcp"] == result["trends"]["cls"] == [None, None, None]
-    assert result["trends"]["error_rate"] == [None, 100.0, None]
+    assert result["trends"]["lcp"] == result["trends"]["cls"] == [None, None]
+    assert result["trends"]["error_rate"] == [None, 100.0]
     assert result["errors"] and result["worst_pages"] == []
 
 
@@ -810,6 +1192,31 @@ def test_real_sql_utc_offsets_and_partial_hour_edges(run_analytics) -> None:
     assert result["trends"]["lcp"] == [2.0, 3.0] and result["beacon_count"] == 2
 
 
+def test_rum_analytics_and_live_events_memoize_real_ch_calls() -> None:
+    from types import SimpleNamespace
+
+    from backend.high_scale import rum as hs_rum
+
+    hs_rum._rum_memo.cache.clear()
+    client = _EnvClient(live_rows=LIVE_ROWS)
+    client._http = SimpleNamespace(_transport=SimpleNamespace())  # type: ignore[attr-defined]
+    svc = service_for(client)
+
+    first = rum_analytics(svc, START, END)
+    calls_after_first = len(client.calls)
+    assert calls_after_first > 0
+    second = rum_analytics(svc, START, END)
+    assert len(client.calls) == calls_after_first
+    assert second["beacon_count"] == first["beacon_count"]
+
+    live1 = rum_live_events(svc, START, END, 25)
+    calls_after_live1 = len(client.calls)
+    assert calls_after_live1 == calls_after_first + 1
+    live2 = rum_live_events(svc, START, END, 25)
+    assert len(client.calls) == calls_after_live1
+    assert len(live2) == len(live1)
+
+
 @_skip_unless_real_ch
 def test_real_sql_metric_formats_zero_and_case_normalization(run_analytics) -> None:
     ts = "2026-09-01T00:00:00Z"
@@ -820,6 +1227,10 @@ def test_real_sql_metric_formats_zero_and_case_normalization(run_analytics) -> N
     assert vitals["lcp"]["p75"] == result["trends"]["lcp"][0] == 4.0
     assert vitals["cls"]["p75"] == result["trends"]["cls"][0] == 0.0
     assert vitals["inp"]["p75"] == 123 and vitals["fid"] == {"p75": 12.3, "fcp": 1.5, "ttfb": 0.5}
+    assert vitals["fcp"]["p75"] == result["trends"]["fcp"][0] == 1.5
+    assert vitals["ttfb"]["p75"] == result["trends"]["ttfb"][0] == 0.5
+    assert vitals["fcp"]["distribution"] == {"good": 100, "needs_improvement": 0, "poor": 0}
+    assert vitals["ttfb"]["distribution"] == {"good": 100, "needs_improvement": 0, "poor": 0}
     assert vitals["lcp"]["distribution"] == {"good": 100, "needs_improvement": 0, "poor": 0}
     assert result["beacon_count"] == result["pageview_count"] == 1
 
@@ -1086,7 +1497,14 @@ def test_reinspection_failure_and_missing_object_cursor_handling(stage: str) -> 
         forward_cursor, (INITIAL_SOURCE_CURSOR, RUM_REINSPECTION_INTERVAL), page, epoch=5
     )
     control.discover_source.return_value = SimpleNamespace(status="discovered")
-    control.claim_sources_batch.return_value = (SimpleNamespace(object_key=descriptor.object_key),)
+    control.claim_sources_batch.return_value = (
+        SimpleNamespace(
+            object_key=descriptor.object_key,
+            claim_token=SimpleNamespace(
+                object_key=descriptor.object_key, owner="worker", owner_epoch=5, lease_generation=1
+            ),
+        ),
+    )
     reader, controller = MagicMock(), MagicMock()
     if stage == "read":
         reader.read_source_object.side_effect = RuntimeError("temporary FOS read failure")
@@ -1182,26 +1600,13 @@ def test_postgres_rum_reinspection_state_is_schema_scoped_and_owner_fenced() -> 
 import gzip
 import io
 import shutil
-import sqlite3
-import time
-from contextlib import contextmanager
 
-import duckdb
 import pytest
-from tests._helpers.ledger import (
-    DuckLakeLedgerEnv,
-    attacher,
-    clear_ledger,
-    download_stub,
-    lake_reader,
-    seed_discovered,
-)
 
-import backend.core.metadata.ingest_log as quarantine
-from backend.core import ingest as ingest_mod
 from backend.core.fastly.client import (
     RUM_ASSET_FETCH_NAME,
     RUM_DELIVER_SET_COOKIE_NAME,
+    RUM_DELIVER_TIMING_NAME,
     RUM_FARO_FETCH_NAME,
     RUM_RECV_NAME,
     RUM_SIGV4_SIGN_NAME,
@@ -1210,18 +1615,12 @@ from backend.core.fastly.client import (
     generate_rum_vcl,
     validate_rum_custom_condition,
 )
-from backend.core.ingest import (
-    LEDGER_RECLAIM_AFTER_S,
+from backend.core.log_fields import lint_vcl
+from backend.core.rum_ingest import (
     _parse_rum_beacon_file,
     _parse_rum_line,
     _quarantine_rum_corrupt_lines,
-    convert_batch_rum_objects,
-    discover_rum_prefix,
-    sweep_rum_ledger_once,
 )
-from backend.core.log_fields import lint_vcl
-from backend.core.metadata.ingest_log import list_quarantine_evidence, read_evidence
-from backend.core.rum_ingest import ingest_rum_logs
 
 SERVICE_ID = "test-rum-ledger-edges"
 BUCKET = "test-bucket"
@@ -1235,898 +1634,6 @@ def _write_gz(path, lines: list[str]) -> None:
     with gzip.open(path, "wt", encoding="utf-8") as f:
         for line in lines:
             f.write(line + "\n")
-
-
-def _seed_discovered(con, object_key: str, service_id: str = SERVICE_ID) -> None:
-    seed_discovered(con, con.cursor(), service_id, [object_key])
-
-
-def _ledger_row(con, object_key: str, service_id: str = SERVICE_ID):
-    return (
-        con.cursor()
-        .execute(
-            "SELECT * FROM ingest_ledger WHERE service_id = ? AND object_key = ?",
-            (service_id, object_key),
-        )
-        .fetchone()
-    )
-
-
-@contextmanager
-def _rum_env(tmp_path, download, fos=None, attach=None, service_id: str = SERVICE_ID):
-    with DuckLakeLedgerEnv(
-        service_id, tmp_path, download, bucket=BUCKET, fos=fos, attach=attach, table_name=None
-    ) as real_attach:
-        yield real_attach
-
-
-def _lake_counts(attach) -> tuple[int, int]:
-    con = lake_reader(attach)
-    try:
-        v = (
-            con.execute("SELECT count(*) FROM lake.client_vitals").fetchone()[0]
-            if _table_exists(con, "client_vitals")
-            else 0
-        )
-        e = (
-            con.execute("SELECT count(*) FROM lake.client_errors").fetchone()[0]
-            if _table_exists(con, "client_errors")
-            else 0
-        )
-        return v, e
-    finally:
-        con.close()
-
-
-def _table_exists(con, name: str) -> bool:
-    return bool(
-        con.execute(
-            "SELECT 1 FROM duckdb_tables() WHERE database_name='lake' AND table_name=? LIMIT 1", (name,)
-        ).fetchone()
-    )
-
-
-def _empty_list_fos(*args, **kwargs):
-    yield {"type": "status", "message": "Discovering"}
-    return {"new_files": [], "file_sizes": {}, "skipped_already": 0, "stranded_already": []}
-
-
-_DEFAULT = object()
-
-
-@contextmanager
-def _discover_or_sweep_env(
-    service_id: str = SERVICE_ID,
-    source: dict | None | object = _DEFAULT,
-    list_fn=_empty_list_fos,
-    queue_depths=({"q.ingest": 0}, True),
-    config: dict | None | object = _DEFAULT,
-):
-    cfg = {"service_id": service_id} if config is _DEFAULT else config
-    src = {"name": "test", "bucket": BUCKET} if source is _DEFAULT else source
-    q_patch = (
-        patch("backend.celery_app.celery_queue_depths", side_effect=queue_depths)
-        if isinstance(queue_depths, Exception)
-        else patch("backend.celery_app.celery_queue_depths", return_value=queue_depths)
-    )
-    with (
-        patch("backend.config.load_config", return_value=cfg),
-        patch("backend.core.duckdb.get_source_for_service", return_value=src),
-        patch("backend.core.ingest.list_fos_files", side_effect=list_fn) as mock_list,
-        q_patch,
-        patch("backend.core.ingest.convert_batch_rum_files.delay") as mock_rum_delay,
-        patch("backend.core.ingest.convert_batch_files.delay") as mock_batch_delay,
-    ):
-        yield SimpleNamespace(list_fos=mock_list, rum_delay=mock_rum_delay, batch_delay=mock_batch_delay)
-
-
-# ── Section 1: RUM Ingest (standard mode) ──
-
-
-@pytest.fixture
-def mock_metadata_db(tmp_path):
-    con = sqlite3.connect(str(tmp_path / "test_service.metadata.db"))
-    con.row_factory = sqlite3.Row
-    con.executescript("""
-        CREATE TABLE IF NOT EXISTS ingested_files (
-            file_name TEXT, source_name TEXT, ingested_at TEXT DEFAULT (datetime('now')),
-            row_count INTEGER, file_size_bytes INTEGER, error_count INTEGER DEFAULT 0,
-            file_date DATE, table_name TEXT NOT NULL DEFAULT 'logs',
-            PRIMARY KEY (file_name, source_name, table_name)
-        );
-        CREATE TABLE IF NOT EXISTS ingest_in_flight (
-            buffer_filename TEXT NOT NULL, source_name TEXT NOT NULL, files_json TEXT NOT NULL,
-            started_at TEXT DEFAULT (datetime('now')), table_name TEXT NOT NULL DEFAULT 'logs',
-            PRIMARY KEY (buffer_filename, table_name)
-        );
-        CREATE TABLE IF NOT EXISTS ingested_files_summary (
-            source_name TEXT PRIMARY KEY, file_count INTEGER NOT NULL DEFAULT 0,
-            total_rows INTEGER NOT NULL DEFAULT 0, total_bytes INTEGER NOT NULL DEFAULT 0,
-            count_with_bytes INTEGER NOT NULL DEFAULT 0, latest_file_name TEXT, last_ingested TEXT
-        );
-        CREATE TABLE IF NOT EXISTS cron_runs (
-            id INTEGER PRIMARY KEY, service_id TEXT, job_name TEXT, duration_seconds REAL,
-            status TEXT, rows_ingested INTEGER, error_message TEXT, started_at TEXT
-        );
-        CREATE TABLE IF NOT EXISTS quarantine_evidence (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            service_id TEXT NOT NULL, source_type TEXT NOT NULL, original_key TEXT NOT NULL,
-            line_ordinal INTEGER, byte_offset INTEGER, byte_length INTEGER NOT NULL,
-            error_category TEXT NOT NULL, error_text TEXT NOT NULL, sha256 TEXT NOT NULL,
-            file_path TEXT NOT NULL DEFAULT '', quarantined_at TEXT DEFAULT (datetime('now'))
-        );
-    """)
-    yield con
-    con.close()
-
-
-@pytest.fixture
-def rum_ingest_env(mock_metadata_db):
-    with (
-        patch("backend.core.rum_ingest.get_source_for_service") as mock_get_source,
-        patch("backend.core.rum_ingest._get_fos_client") as mock_get_fos,
-        patch("backend.core.metadata.get_con", return_value=mock_metadata_db),
-        patch("backend.core.metadata.ingest_log.get_con", return_value=mock_metadata_db),
-        patch("backend.core.rum_ingest.start_cron_run", return_value=123) as mock_start,
-        patch("backend.core.rum_ingest.log_cron_run") as mock_log,
-        patch("backend.core.rum_ingest.finalize_cron_run_if_running") as mock_finalize,
-        patch("backend.core.storage.write_to_buffer") as mock_write_buffer,
-    ):
-        mock_s3 = MagicMock()
-        mock_get_fos.return_value = mock_s3
-        mock_get_source.return_value = {"name": "test_service", "service_id": "test_service", "bucket": BUCKET}
-
-        def stage_single_object(key: str, content: bytes) -> None:
-            mock_s3.get_paginator.return_value.paginate.return_value = [
-                {"Contents": [{"Key": key, "Size": len(content)}]}
-            ]
-            mock_s3.get_object.return_value = {"Body": io.BytesIO(content)}
-
-        yield SimpleNamespace(
-            db=mock_metadata_db,
-            s3=mock_s3,
-            get_source=mock_get_source,
-            get_fos=mock_get_fos,
-            start=mock_start,
-            log=mock_log,
-            finalize=mock_finalize,
-            write_buffer=mock_write_buffer,
-            stage_single_object=stage_single_object,
-        )
-
-
-def test_ingest_rum_logs_empty_bucket(rum_ingest_env):
-    rum_ingest_env.get_source.return_value["prefix"] = "test-prefix"
-    rum_ingest_env.s3.get_paginator.return_value.paginate.return_value = [{}]
-    events = list(ingest_rum_logs("test_service"))
-    assert events == [("started", 123), ("done", 0)]
-    assert rum_ingest_env.log.call_args[0][3] == "success"
-    assert rum_ingest_env.log.call_args[1]["rows_ingested"] == 0
-    rum_ingest_env.finalize.assert_called_once_with("test_service", "rum_sync", 123)
-
-
-@pytest.mark.parametrize(
-    "source",
-    [None, {"name": "test_service_missing_bucket", "service_id": "test_service_missing_bucket", "bucket": ""}],
-)
-def test_ingest_rum_logs_skips_when_source_or_bucket_is_missing(source):
-    with (
-        patch("backend.core.rum_ingest.get_source_for_service", return_value=source),
-        patch("backend.core.rum_ingest.start_cron_run", return_value=123),
-        patch("backend.core.rum_ingest.log_cron_run") as log_run,
-        patch("backend.core.rum_ingest._get_fos_client") as get_fos,
-    ):
-        events = list(ingest_rum_logs("test_service_missing_bucket"))
-    assert events == [("started", 123), ("done", 0)]
-    assert log_run.call_args.args[3] == "success"
-    assert log_run.call_args.kwargs["rows_ingested"] == 0
-    get_fos.assert_not_called()
-
-
-def test_ingest_rum_logs_records_discovery_failure_and_finalizes_run():
-    service_id = "test_service_list_failure"
-    with (
-        patch(
-            "backend.core.rum_ingest.get_source_for_service",
-            return_value={"name": service_id, "service_id": service_id, "bucket": BUCKET},
-        ),
-        patch("backend.core.rum_ingest._get_fos_client", return_value=MagicMock()),
-        patch("backend.core.ingest._recover_in_flight"),
-        patch("backend.core.metadata.get_ingested_filenames", return_value=set()),
-        patch("backend.core.ingest.list_fos_files", side_effect=RuntimeError("listing unavailable")),
-        patch("backend.core.rum_ingest.start_cron_run", return_value=123),
-        patch("backend.core.rum_ingest.log_cron_run") as log_run,
-        patch("backend.core.rum_ingest.finalize_cron_run_if_running") as finalize,
-    ):
-        events = list(ingest_rum_logs(service_id))
-    assert events == [("started", 123), ("error", "sync", "listing unavailable")]
-    assert log_run.call_args.args[3] == "error"
-    assert log_run.call_args.kwargs["error_message"] == "listing unavailable"
-    finalize.assert_called_once_with(service_id, "rum_sync", 123)
-
-
-@pytest.mark.parametrize("capture_failure", [False, True])
-def test_ingest_rum_logs_success(rum_ingest_env, capture_failure):
-    raw_log = {
-        "rum_cid": "sess_123",
-        "fastly_req_id": "req_vital_0",
-        "rum_metric_name": "LCP",
-        "rum_metric_value": 1800.0,
-        "rum_metric_rating": "good",
-        "rum_pathname": "/about",
-        "timestamp": "2026-08-07T03:07:47+00:00",
-    }
-    malformed_line = b'{"timestamp":\n'
-    rum_ingest_env.stage_single_object(
-        "raw/rum/rum_log_0.json.gz",
-        gzip.compress(json.dumps(raw_log).encode("utf-8") + b"\n" + malformed_line),
-    )
-
-    if capture_failure:
-        with patch("backend.core.ingest._quarantine_rum_corrupt_lines", side_effect=OSError("evidence unavailable")):
-            events = list(ingest_rum_logs("test_service"))
-        capture = None
-    else:
-        with patch(
-            "backend.core.metadata.ingest_log.capture_evidence", return_value={"id": 1, "cap_evictions": 0}
-        ) as capture:
-            events = list(ingest_rum_logs("test_service"))
-
-    assert events == [("started", 123), ("file_done", "rum_log_0.json.gz", 1), ("done", 1)]
-    assert rum_ingest_env.write_buffer.call_args[1]["table_name"] == "client_vitals"
-    ingested = {r["table_name"]: r["row_count"] for r in rum_ingest_env.db.execute("SELECT * FROM ingested_files")}
-    assert ingested == {"client_vitals": 1, "client_errors": 0}
-    assert rum_ingest_env.log.call_args.kwargs["outcome_counters"] == {
-        "valid_records": 1,
-        "malformed_records": 1,
-        "corrupt_containers": 0,
-        "quarantine_capture_failures": int(capture_failure),
-        "source_delete_failures": 0,
-        "cap_evictions": 0,
-        "objects_processed": 1,
-        "objects_successful": 0,
-        "objects_partial": int(not capture_failure),
-        "objects_failed": int(capture_failure),
-    }
-    assert rum_ingest_env.log.call_args.args[3] == "error"
-    if not capture_failure:
-        assert capture.call_args.args[3] == malformed_line
-
-
-def test_ingest_rum_logs_preserves_query_metrics_and_exception_context(rum_ingest_env):
-    rows = [
-        {
-            "timestamp": "2026-08-07T03:07:47+00:00",
-            "url": "https://example.com/rum?rum_metric_name=LCP&rum_metric_value=1234.5"
-            "&rum_metric_rating=good&cid=client-1&rum_pathname=%2Fcheckout",
-            "fastly_req_id": "request-vital",
-        },
-        {
-            "timestamp": "2026-08-07T03:07:48+00:00",
-            "referer": "https://example.com/deep/path?ignored=1",
-            "rum_error_message": "Uncaught ReferenceError",
-            "rum_error_file": "checkout.js",
-            "rum_error_line": "7",
-            "fastly_req_id": "request-error",
-        },
-    ]
-    rum_ingest_env.stage_single_object(
-        "raw/rum/query-and-error.json.gz",
-        gzip.compress(b"\n".join(json.dumps(row).encode() for row in rows) + b"\n"),
-    )
-    events = list(ingest_rum_logs("test_service"))
-    assert events == [("started", 123), ("file_done", "query-and-error.json.gz", 2), ("done", 2)]
-    written = {c.kwargs["table_name"]: c.args[1].to_pylist() for c in rum_ingest_env.write_buffer.call_args_list}
-    vital, error = written["client_vitals"][0], written["client_errors"][0]
-    assert (vital["metric_name"], vital["metric_value"], vital["cid"], vital["pathname"]) == (
-        "LCP",
-        1234.5,
-        "client-1",
-        "/checkout",
-    )
-    assert (error["error_message"], error["error_file"], error["error_line"], error["pathname"]) == (
-        "Uncaught ReferenceError",
-        "checkout.js",
-        7,
-        "/deep/path",
-    )
-
-
-def test_ingest_rum_logs_retains_whole_corrupt_container_and_fails_its_run(rum_ingest_env, monkeypatch, tmp_path):
-    service_id = "rum-corrupt-gzip"
-    broken_gzip = b"\x1f\x8bnot a valid gzip stream"
-    monkeypatch.setattr("backend.config.SERVICES_DATA_DIR", tmp_path)
-    rum_ingest_env.start.return_value = 124
-    rum_ingest_env.get_source.return_value = {"name": service_id, "service_id": service_id, "bucket": BUCKET}
-    rum_ingest_env.stage_single_object("raw/rum/corrupt.json.gz", broken_gzip)
-
-    events = list(ingest_rum_logs(service_id))
-    assert (
-        events[0] == ("started", 124)
-        and events[1][:2] == ("error", "s3://test-bucket/raw/rum/corrupt.json.gz")
-        and events[-1] == ("done", 0)
-    )
-    assert rum_ingest_env.log.call_args.args[3] == "error"
-    assert rum_ingest_env.log.call_args.kwargs["outcome_counters"]["corrupt_containers"] == 1
-    evidence = list_quarantine_evidence(service_id)
-    item, evidence_file = quarantine.read_evidence(service_id, evidence[0]["id"])
-    with evidence_file:
-        assert evidence_file.read() == broken_gzip
-    assert item["original_key"] == "raw/rum/corrupt.json.gz"
-
-
-def test_ingest_rum_logs_faro_dual_fan_out(rum_ingest_env):
-    faro_payload = {
-        "measurements": [{"type": "web-vitals", "values": {"FID": 45.0}, "meta": {"rating": "good"}}],
-        "exceptions": [
-            {
-                "value": "Uncaught ReferenceError: x is not defined",
-                "stacktrace": {"frames": [{"filename": "bundle.js", "lineno": 100, "colno": 2}]},
-            }
-        ],
-    }
-    raw_log = {
-        "rum_body": json.dumps(faro_payload),
-        "fastly_req_id": "req_faro_dual",
-        "rum_cid": "faro_sess",
-        "timestamp": "2026-08-07T03:07:47+00:00",
-    }
-    rum_ingest_env.stage_single_object("raw/rum/rum_log_1.json.gz", gzip.compress(json.dumps(raw_log).encode("utf-8")))
-    events = list(ingest_rum_logs("test_service"))
-    assert events == [("started", 123), ("file_done", "rum_log_1.json.gz", 2), ("done", 2)]
-    ingested = {r["table_name"]: r["row_count"] for r in rum_ingest_env.db.execute("SELECT * FROM ingested_files")}
-    assert ingested == {"client_vitals": 1, "client_errors": 1}
-
-
-def test_ingest_rum_logs_list_fos_files_error_marks_run_error(rum_ingest_env):
-    rum_ingest_env.get_source.return_value["prefix"] = "test-prefix"
-
-    def fake_list_gen(**kwargs):
-        yield {"type": "error", "message": "FOS list failed: Access Denied"}
-        return {"new_files": [], "file_sizes": {}, "skipped_already": 0, "stranded_already": []}
-
-    with patch("backend.core.ingest.list_fos_files", side_effect=fake_list_gen):
-        events = list(ingest_rum_logs("test_service"))
-    assert any(evt[0] == "error" for evt in events)
-    assert rum_ingest_env.log.call_args[0][3] == "error"
-
-
-def test_ingest_rum_logs_incremental_idle_tick_bounds_list_calls(rum_ingest_env):
-    for table_name in ("client_vitals", "client_errors"):
-        rum_ingest_env.db.execute(
-            "INSERT INTO ingested_files (file_name, source_name, row_count, file_size_bytes, table_name) VALUES (?, ?, 10, 100, ?)",
-            (
-                "s3://test-bucket/raw/rum/year=2026/month=10/day=07/hour=14/minute=50/file1.json.gz",
-                "test_service",
-                table_name,
-            ),
-        )
-    rum_ingest_env.db.commit()
-    list_calls = []
-
-    def fake_paginate(**kwargs):
-        list_calls.append(kwargs)
-        if kwargs.get("Prefix") == "raw/rum/":
-            return [
-                {
-                    "Contents": [
-                        {
-                            "Key": f"raw/rum/year=2026/month=10/day=07/hour=10/minute={i:02d}/old_{j}.json.gz",
-                            "Size": 100,
-                        }
-                        for j in range(100)
-                    ]
-                }
-                for i in range(10)
-            ]
-        return [{"Contents": []}]
-
-    rum_ingest_env.s3.get_paginator.return_value.paginate.side_effect = fake_paginate
-    assert list(ingest_rum_logs("test_service")) == [("started", 123), ("done", 0)]
-    assert len(list_calls) <= 5 and all("minute=" in c.get("Prefix", "") for c in list_calls)
-
-
-def test_ingest_rum_logs_time_budget_allows_first_chunk_trap_41(rum_ingest_env, monkeypatch):
-    fake_files = [
-        f"s3://test-bucket/raw/rum/year=2026/month=10/day=07/hour=14/minute=50/f_{i}.json.gz" for i in range(100)
-    ]
-    gz_content = gzip.compress(VITALS_LINE.encode("utf-8"))
-    rum_ingest_env.s3.get_object.return_value = {"Body": io.BytesIO(gz_content)}
-
-    def fake_list_gen(**kwargs):
-        if False:
-            yield {}
-        return {
-            "new_files": fake_files,
-            "file_sizes": {f: len(gz_content) for f in fake_files},
-            "skipped_already": 0,
-            "stranded_already": [],
-        }
-
-    monkeypatch.setattr("backend.core.ingest.list_fos_files", fake_list_gen)
-    current_time, download_count = 1000.0, 0
-    monkeypatch.setattr(time, "time", lambda: current_time)
-    orig_download = ingest_mod._download_chunk_to_local
-
-    def counting_download(s3_client, chunk, tmpdir):
-        nonlocal current_time, download_count
-        download_count += 1
-        res = orig_download(s3_client, chunk, tmpdir)
-        current_time += 100.0
-        return res
-
-    monkeypatch.setattr(ingest_mod, "_download_chunk_to_local", counting_download)
-    list(ingest_rum_logs("test_service", max_seconds=20))
-    assert download_count == 1
-
-
-def test_ingest_rum_logs_deletes_raw_objects_inline_and_excludes_failures(rum_ingest_env, monkeypatch):
-    file_good = "s3://test-bucket/raw/rum/year=2026/month=10/day=07/hour=14/minute=50/good.json.gz"
-    file_bad = "s3://test-bucket/raw/rum/year=2026/month=10/day=07/hour=14/minute=50/bad.json.gz"
-    content_good = gzip.compress(VITALS_LINE.encode() + b"\n")
-    content_bad = gzip.compress(b'{"timestamp":\n')
-    deleted_batches = []
-
-    monkeypatch.setattr(
-        "backend.core.ingest._delete_objects_robust_with_failures",
-        lambda _f, _b, keys: (deleted_batches.append(list(keys)) or len(keys), set()),
-    )
-
-    def fake_list_gen(**kwargs):
-        if False:
-            yield {}
-        return {
-            "new_files": [file_good, file_bad],
-            "file_sizes": {file_good: len(content_good), file_bad: len(content_bad)},
-            "skipped_already": 0,
-            "stranded_already": [],
-        }
-
-    monkeypatch.setattr("backend.core.ingest.list_fos_files", fake_list_gen)
-    rum_ingest_env.s3.get_object.side_effect = lambda **kw: {
-        "Body": io.BytesIO(content_good if "good.json.gz" in kw.get("Key", "") else content_bad)
-    }
-    with patch("backend.core.ingest._quarantine_rum_corrupt_lines", side_effect=OSError("quarantine unavailable")):
-        list(ingest_rum_logs("test_service"))
-
-    all_deleted = [k for batch in deleted_batches for k in batch]
-    assert "raw/rum/year=2026/month=10/day=07/hour=14/minute=50/good.json.gz" in all_deleted
-    assert "raw/rum/year=2026/month=10/day=07/hour=14/minute=50/bad.json.gz" not in all_deleted
-
-
-# ── Section 2: RUM Ledger Discovery, Sweep, and Convert ──
-
-
-def test_discover_rum_prefix_defaults_to_rum_raw_and_inserts_ledger_rows():
-    service_id = "test-celery-rum-svc"
-    object_key = "raw/rum/year=2026/month=08/day=27/hour=10/minute=05/beacons.json.gz"
-    _, cur = clear_ledger(service_id)
-    captured_kwargs = {}
-
-    def mock_list(*args, **kwargs):
-        captured_kwargs.update(kwargs)
-        yield {"type": "status", "message": "Discovering"}
-        return {
-            "new_files": [f"s3://{BUCKET}/{object_key}"],
-            "file_sizes": {f"s3://{BUCKET}/{object_key}": 999},
-            "skipped_already": 0,
-            "stranded_already": [],
-        }
-
-    with _discover_or_sweep_env(service_id, list_fn=mock_list) as env:
-        assert discover_rum_prefix(service_id, run_id=813) == 1
-        env.rum_delay.assert_called_once_with(service_id, [object_key])
-
-    assert captured_kwargs["prefix_subpath"] == "raw/rum/"
-    row = cur.execute(
-        "SELECT status, size_bytes, originating_task, originating_run_id FROM ingest_ledger WHERE service_id=? AND object_key=?",
-        (service_id, object_key),
-    ).fetchone()
-    assert (row["status"], row["size_bytes"], row["originating_task"], row["originating_run_id"]) == (
-        "discovered",
-        999,
-        "rum_discovery",
-        813,
-    )
-
-
-def test_discover_rum_prefix_honors_explicit_minute_subpath():
-    service_id = "test-celery-rum-svc"
-    clear_ledger(service_id)
-    captured_kwargs = {}
-
-    def mock_list(*args, **kwargs):
-        captured_kwargs.update(kwargs)
-        yield from _empty_list_fos()
-        return {"new_files": [], "file_sizes": {}, "skipped_already": 0, "stranded_already": []}
-
-    minute_prefix = "raw/rum/year=2026/month=08/day=27/hour=10/minute=05/"
-    with _discover_or_sweep_env(service_id, list_fn=mock_list):
-        discover_rum_prefix(service_id, prefix_subpath=minute_prefix)
-    assert captured_kwargs["prefix_subpath"] == minute_prefix
-
-
-def test_discover_rum_prefix_noops_and_deduplicates():
-    con, _ = clear_ledger(SERVICE_ID)
-    with _discover_or_sweep_env(config=None) as env:
-        assert discover_rum_prefix(SERVICE_ID) == 0
-        env.list_fos.assert_not_called()
-
-    with (
-        patch("backend.config.load_config", return_value={"service_id": SERVICE_ID}),
-        patch("backend.core.duckdb.get_source_for_service", return_value=None),
-        patch("backend.core.ingest.list_fos_files", side_effect=_empty_list_fos) as mock_list,
-    ):
-        assert discover_rum_prefix(SERVICE_ID) == 0
-        mock_list.assert_not_called()
-
-    def _null_list(*args, **kwargs):
-        yield {"type": "status", "message": "Discovering"}
-        return None
-
-    with _discover_or_sweep_env(list_fn=_null_list) as env:
-        assert discover_rum_prefix(SERVICE_ID) == 0
-        env.rum_delay.assert_not_called()
-
-    object_key = "raw/rum/2026/08/27/11/10/known.json.gz"
-    _seed_discovered(con, object_key)
-
-    def _list_one(*args, **kwargs):
-        yield {"type": "status", "message": "Discovering"}
-        p = f"s3://{BUCKET}/{object_key}"
-        return {"new_files": [p], "file_sizes": {p: 10}, "skipped_already": 0, "stranded_already": []}
-
-    with _discover_or_sweep_env(list_fn=_list_one) as env:
-        assert discover_rum_prefix(SERVICE_ID) == 0
-        env.rum_delay.assert_not_called()
-
-
-def test_rum_ledger_sweep_persists_its_originating_run():
-    service_id = "test-celery-rum-sweep-origin"
-    object_key = "raw/rum/year=2026/month=08/day=27/hour=10/minute=06/beacons.json.gz"
-    con, _ = clear_ledger(service_id)
-
-    def list_one(*args, **kwargs):
-        yield {"type": "status", "message": "Discovering"}
-        return {
-            "new_files": [f"s3://{BUCKET}/{object_key}"],
-            "file_sizes": {f"s3://{BUCKET}/{object_key}": 777},
-            "skipped_already": 0,
-            "stranded_already": [],
-        }
-
-    with _discover_or_sweep_env(service_id, list_fn=list_one):
-        result = sweep_rum_ledger_once(service_id, run_id=91)
-    assert result["discovered"] == 1
-    row = _ledger_row(con, object_key, service_id)
-    assert (row["originating_task"], row["originating_run_id"]) == ("ledger_rum_sweep", 91)
-
-
-def test_sweep_rum_ledger_reclaim_and_scoping():
-    service_id = "test-celery-rum-svc"
-    con, cur = clear_ledger(service_id)
-    stale = time.time() - LEDGER_RECLAIM_AFTER_S - 60
-    rum_key = "raw/rum/year=2026/month=08/day=27/hour=10/minute=10/stuck.json.gz"
-    regular_key = "raw/request/year=2026/month=08/day=27/hour=10/minute=10/stuck.json.gz"
-    for k in (rum_key, regular_key):
-        cur.execute(
-            "INSERT INTO ingest_ledger (service_id, object_key, status, claimed_by, claimed_at, discovered_at) VALUES (?, ?, 'claimed', 'w1', ?, ?)",
-            (service_id, k, stale, stale - 30),
-        )
-    con.commit()
-
-    with _discover_or_sweep_env(service_id) as env:
-        summary = sweep_rum_ledger_once(service_id)
-        env.rum_delay.assert_called_once_with(service_id, [rum_key])
-        env.batch_delay.assert_not_called()
-
-    assert summary["reclaimed"] == 1
-    assert _ledger_row(con, rum_key, service_id)["status"] == "discovered"
-    assert _ledger_row(con, regular_key, service_id)["status"] == "claimed"
-
-
-def test_sweep_rum_ledger_scopes_to_source_prefix():
-    con, cur = clear_ledger(SERVICE_ID)
-    stale = time.time() - LEDGER_RECLAIM_AFTER_S - 60
-    prefixed = "tenant-a/raw/rum/2026/08/27/11/12/mine.json.gz"
-    unprefixed = "raw/rum/2026/08/27/11/12/not-mine.json.gz"
-    for key in (prefixed, unprefixed):
-        cur.execute(
-            "INSERT INTO ingest_ledger (service_id, object_key, status, claimed_by, claimed_at, discovered_at) VALUES (?, ?, 'claimed', 'dead-worker', ?, ?)",
-            (SERVICE_ID, key, stale, stale - 30),
-        )
-    con.commit()
-
-    with _discover_or_sweep_env(source={"name": "t", "bucket": BUCKET, "prefix": "/tenant-a/"}) as env:
-        summary = sweep_rum_ledger_once(SERVICE_ID)
-    assert summary["reclaimed"] == 1
-    env.rum_delay.assert_called_once_with(SERVICE_ID, [prefixed])
-    assert _ledger_row(con, unprefixed)["status"] == "claimed"
-
-
-@pytest.mark.parametrize(
-    "case,queue_depths,next_attempt_offset",
-    [
-        ("queue_backlog", ({"q.ingest": 50}, True), 0),
-        ("retry_not_due", ({"q.ingest": 0}, True), 3600),
-        ("broker_down", Exception("broker unreachable"), 0),
-    ],
-)
-def test_sweep_rum_ledger_skips_redispatch_conditions(case, queue_depths, next_attempt_offset):
-    con, cur = clear_ledger(SERVICE_ID)
-    now = time.time()
-    cur.execute(
-        "INSERT INTO ingest_ledger (service_id, object_key, status, discovered_at, next_attempt_at) VALUES (?, ?, 'discovered', ?, ?)",
-        (SERVICE_ID, f"raw/rum/{case}.gz", now - 3600, now + next_attempt_offset if next_attempt_offset else None),
-    )
-    con.commit()
-
-    with _discover_or_sweep_env(queue_depths=queue_depths) as env:
-        summary = sweep_rum_ledger_once(SERVICE_ID)
-    assert summary["redispatched"] == 0
-    env.rum_delay.assert_not_called()
-    if case == "broker_down":
-        assert summary["broker_ok"] is False
-
-
-@pytest.mark.parametrize("status", ["committed", "quarantined", "dead_letter"])
-def test_sweep_rum_ledger_leaves_terminal_rows_alone(status):
-    con, cur = clear_ledger(SERVICE_ID)
-    key = f"raw/rum/2026/08/27/11/13/{status}.json.gz"
-    cur.execute(
-        "INSERT INTO ingest_ledger (service_id, object_key, status, claimed_at, discovered_at) VALUES (?, ?, ?, ?, ?)",
-        (SERVICE_ID, key, status, time.time() - 999999, time.time() - 999999),
-    )
-    con.commit()
-
-    with _discover_or_sweep_env(queue_depths=({}, False)) as env:
-        summary = sweep_rum_ledger_once(SERVICE_ID)
-    assert (summary["reclaimed"], summary["redispatched"], summary["discovered"]) == (0, 0, 0)
-    env.rum_delay.assert_not_called()
-    assert _ledger_row(con, key)["status"] == status
-
-
-def test_convert_rum_object_splits_and_idempotent_redelivery(tmp_path):
-    object_key = "raw/rum/year=2026/month=08/day=27/hour=10/minute=05/beacons.json.gz"
-    con, _ = clear_ledger(SERVICE_ID)
-    raw_file = tmp_path / "beacons.json"
-    _write_gz(raw_file, [VITALS_LINE, ERROR_LINE])
-
-    for _ in range(2):
-        con.execute(
-            "INSERT INTO ingest_ledger (service_id, object_key, status, discovered_at) VALUES (?, ?, 'discovered', ?) "
-            "ON CONFLICT (service_id, object_key) DO UPDATE SET status='discovered'",
-            (SERVICE_ID, object_key, time.time()),
-        )
-        con.commit()
-        with _rum_env(tmp_path, download_stub({f"s3://{BUCKET}/{object_key}": str(raw_file)})) as attach:
-            summary = convert_batch_rum_objects(SERVICE_ID, [object_key], "test-worker")
-        assert summary["committed"] == 1
-
-    assert _lake_counts(attach) == (1, 1)
-    row = _ledger_row(con, object_key)
-    assert row["status"] == "committed" and row["committed_at"] is not None
-
-
-def test_convert_rum_object_quarantines_malformed_line_and_commits_valid_rows(tmp_path):
-    object_key = "raw/rum/year=2026/month=08/day=27/hour=10/minute=07/mixed.json.gz"
-    con, _ = clear_ledger(SERVICE_ID)
-    _seed_discovered(con, object_key)
-    bad_line = '{"timestamp": "2026-08-27T10:07:01Z", "rum_metric_name": "broken"'
-    raw_file = tmp_path / "mixed.json"
-    _write_gz(raw_file, [VITALS_LINE, bad_line])
-    fos_mock = MagicMock()
-
-    with (
-        _rum_env(tmp_path, download_stub({f"s3://{BUCKET}/{object_key}": str(raw_file)}), fos=fos_mock) as attach,
-        patch(
-            "backend.core.metadata.ingest_log.capture_evidence",
-            return_value={"id": 1, "cap_evictions": 0, "quarantine_capture_failures": 0},
-        ) as capture,
-    ):
-        summary = convert_batch_rum_objects(SERVICE_ID, [object_key], "test-worker")
-
-    assert summary["committed"] == 1
-    assert _lake_counts(attach) == (1, 0)
-    fos_mock.put_object.assert_not_called()
-    capture.assert_called_once()
-    assert capture.call_args.args == (SERVICE_ID, "rum", object_key, (bad_line + "\n").encode())
-    assert capture.call_args.kwargs["line_ordinal"] == 2
-
-
-def test_convert_rum_object_partial_write_failure_does_not_mark_committed(tmp_path):
-    object_key = "raw/rum/year=2026/month=08/day=27/hour=10/minute=08/partial.json.gz"
-    con, _ = clear_ledger(SERVICE_ID)
-    _seed_discovered(con, object_key)
-    broken_error = json.dumps(
-        {"timestamp": "2026-08-27T10:08:01Z", "rum_error_message": "boom", "rum_error_line": "99999999999999"}
-    )
-    raw_file = tmp_path / "partial.json"
-    _write_gz(raw_file, [VITALS_LINE, broken_error])
-
-    with _rum_env(tmp_path, download_stub({f"s3://{BUCKET}/{object_key}": str(raw_file)})) as attach:
-        summary = convert_batch_rum_objects(SERVICE_ID, [object_key], "test-worker")
-    assert summary["failed"] == 1
-    row = _ledger_row(con, object_key)
-    assert (row["status"], row["committed_at"], row["attempts"]) == ("discovered", None, 1)
-    assert _lake_counts(attach) == (1, 0)
-
-    _write_gz(raw_file, [VITALS_LINE, ERROR_LINE])
-    with _rum_env(tmp_path, download_stub({f"s3://{BUCKET}/{object_key}": str(raw_file)})) as attach:
-        summary2 = convert_batch_rum_objects(SERVICE_ID, [object_key], "test-worker")
-    assert summary2["committed"] == 1
-    assert _lake_counts(attach) == (1, 1)
-
-
-def test_convert_rum_object_returns_not_claimed_when_already_committed(tmp_path):
-    object_key = "raw/rum/2026/08/27/11/00/gone.json.gz"
-    con, _ = clear_ledger(SERVICE_ID)
-    con.execute(
-        "INSERT INTO ingest_ledger (service_id, object_key, status, discovered_at, committed_at) VALUES (?, ?, 'committed', ?, ?)",
-        (SERVICE_ID, object_key, time.time(), time.time()),
-    )
-    con.commit()
-    raw = tmp_path / "gone.json"
-    _write_gz(raw, [VITALS_LINE])
-    with _rum_env(tmp_path, download_stub({f"s3://{BUCKET}/{object_key}": str(raw)})) as attach:
-        summary = convert_batch_rum_objects(SERVICE_ID, [object_key], "w1")
-    assert (summary["not_claimed"], summary["committed"]) == (1, 0)
-    assert _lake_counts(attach) == (0, 0)
-
-
-def test_convert_rum_object_uses_ducklake_detach_in_finally(tmp_path):
-    object_key = "raw/rum/2026/08/27/11/02/detach_test.json.gz"
-    con, _ = clear_ledger(SERVICE_ID)
-    _seed_discovered(con, object_key)
-    raw = tmp_path / "detach_test.json"
-    _write_gz(raw, [VITALS_LINE])
-    with (
-        _rum_env(tmp_path, download_stub({f"s3://{BUCKET}/{object_key}": str(raw)})),
-        patch("backend.core.storage._core._ducklake_detach") as mock_detach,
-    ):
-        assert convert_batch_rum_objects(SERVICE_ID, [object_key], "w1")["committed"] == 1
-        assert mock_detach.called
-
-
-def test_convert_batch_rum_objects_separates_deleted_and_transient_downloads(tmp_path):
-    object_keys = [
-        "raw/rum/2026/08/27/11/03/already-deleted.json.gz",
-        "raw/rum/2026/08/27/11/04/still-live.json.gz",
-    ]
-    con, _ = clear_ledger(SERVICE_ID)
-    for k in object_keys:
-        _seed_discovered(con, k)
-
-    def _head_object_404_first(*, Bucket, Key):
-        if Key == object_keys[0]:
-            raise RuntimeError("404 Not Found")
-        return {"ContentLength": 123}
-
-    fos = MagicMock()
-    fos.head_object.side_effect = _head_object_404_first
-    with _rum_env(tmp_path, download_stub({}), fos=fos):
-        summary = convert_batch_rum_objects(SERVICE_ID, object_keys, "w1")
-
-    assert (summary["dead_letter"], summary["failed"]) == (1, 1)
-    dead = _ledger_row(con, object_keys[0])
-    assert dead["status"] == "dead_letter" and dead["attempts"] == 0 and "missing from FOS" in dead["last_error"]
-    transient = _ledger_row(con, object_keys[1])
-    assert transient["status"] == "discovered" and transient["attempts"] == 1 and "transient" in transient["last_error"]
-
-
-@pytest.mark.parametrize("failure_mode", ["quarantine_return_fail", "quarantine_raises", "bookkeeping_raises"])
-def test_convert_rum_object_commits_valid_rows_despite_side_effect_failures(tmp_path, failure_mode):
-    object_key = f"raw/rum/2026/08/27/11/05/{failure_mode}.json.gz"
-    con, _ = clear_ledger(SERVICE_ID)
-    _seed_discovered(con, object_key)
-    raw = tmp_path / f"{failure_mode}.json"
-    _write_gz(raw, [VITALS_LINE, ERROR_LINE, '{"timestamp": "2026-08-27T11:05:00Z", "rum_metric_name": "trunc'])
-
-    ctx = (
-        patch(
-            "backend.core.metadata.ingest_log.capture_evidence",
-            return_value={"id": 0, "cap_evictions": 0, "quarantine_capture_failures": 1},
-        )
-        if failure_mode == "quarantine_return_fail"
-        else patch("backend.core.ingest._quarantine_rum_corrupt_lines", side_effect=OSError("evidence disk full"))
-        if failure_mode == "quarantine_raises"
-        else patch("backend.core.ingest.metadata_db.insert_ingested_files", side_effect=Exception("db locked"))
-    )
-    with _rum_env(tmp_path, download_stub({f"s3://{BUCKET}/{object_key}": str(raw)})) as attach, ctx:
-        summary = convert_batch_rum_objects(SERVICE_ID, [object_key], "w1")
-    assert summary["committed"] == 1
-    assert _ledger_row(con, object_key)["status"] == "committed"
-    assert _lake_counts(attach) == (1, 1)
-
-
-def test_convert_rum_object_backfills_source_file_column_on_v2_table(tmp_path):
-    object_key = "raw/rum/2026/08/27/11/07/widen.json.gz"
-    con, _ = clear_ledger(SERVICE_ID)
-    _seed_discovered(con, object_key)
-    attach = attacher(str(tmp_path / "cat.ducklake"), str(tmp_path / "lakedata"))
-    setup = duckdb.connect()
-    attach(setup, None)
-    setup.execute(
-        "CREATE TABLE lake.client_vitals ("
-        "timestamp TIMESTAMPTZ, metric_name VARCHAR, metric_value DOUBLE, metric_rating VARCHAR, "
-        "pathname VARCHAR, browser VARCHAR, os VARCHAR, device VARCHAR, cid VARCHAR, req_id VARCHAR, "
-        "city VARCHAR, region VARCHAR, country VARCHAR, pop VARCHAR, tls VARCHAR, ttfb DOUBLE)"
-    )
-    setup.execute(
-        "INSERT INTO lake.client_vitals (timestamp, metric_name, metric_value) VALUES ('2026-08-01T00:00:00Z', 'v2-legacy-row', 1.0)"
-    )
-    setup.close()
-
-    raw = tmp_path / "widen.json"
-    _write_gz(raw, [VITALS_LINE])
-    with _rum_env(tmp_path, download_stub({f"s3://{BUCKET}/{object_key}": str(raw)}), attach=attach):
-        assert convert_batch_rum_objects(SERVICE_ID, [object_key], "w1")["committed"] == 1
-
-    reader = lake_reader(attach)
-    rows = reader.execute("SELECT metric_name, _source_file FROM lake.client_vitals ORDER BY metric_name").fetchall()
-    reader.close()
-    assert rows == [("LCP", f"s3://{BUCKET}/{object_key}"), ("v2-legacy-row", None)]
-
-
-def test_convert_rum_object_rolls_back_on_schema_drifted_table_or_failed_attach(tmp_path):
-    object_key = "raw/rum/2026/08/27/11/08/drift.json.gz"
-    con, _ = clear_ledger(SERVICE_ID)
-    _seed_discovered(con, object_key)
-    attach = attacher(str(tmp_path / "cat.ducklake"), str(tmp_path / "lakedata"))
-    setup = duckdb.connect()
-    attach(setup, None)
-    setup.execute("CREATE TABLE lake.client_vitals (timestamp TIMESTAMPTZ, metric_name VARCHAR, _source_file VARCHAR)")
-    setup.close()
-
-    raw = tmp_path / "drift.json"
-    _write_gz(raw, [VITALS_LINE, ERROR_LINE])
-    with _rum_env(tmp_path, download_stub({f"s3://{BUCKET}/{object_key}": str(raw)}), attach=attach):
-        assert convert_batch_rum_objects(SERVICE_ID, [object_key], "w1")["failed"] == 1
-    row = _ledger_row(con, object_key)
-    assert (row["status"], row["committed_at"], row["attempts"]) == ("discovered", None, 1)
-
-    attach_key = "raw/rum/2026/08/27/11/05/attach-failed.json.gz"
-    _seed_discovered(con, attach_key)
-    with _rum_env(
-        tmp_path,
-        download_stub({f"s3://{BUCKET}/{attach_key}": str(raw)}),
-        attach=lambda *_a, **_kw: False,
-    ):
-        assert convert_batch_rum_objects(SERVICE_ID, [attach_key], "w1")["failed"] == 1
-    assert "attach failed" in _ledger_row(con, attach_key)["last_error"]
-
-
-def test_convert_batch_rum_objects_multi_file_and_edge_cases(tmp_path):
-    con, _ = clear_ledger(SERVICE_ID, quarantine=True)
-    with patch("backend.core.duckdb.get_source_for_service", return_value=None):
-        assert convert_batch_rum_objects(SERVICE_ID, [], "w")["requested"] == 0
-        assert convert_batch_rum_objects(SERVICE_ID, ["raw/rum/unknown.json.gz"], "w")["not_claimed"] == 1
-        no_src_key = "raw/rum/2026/08/27/11/02/no-source.json.gz"
-        _seed_discovered(con, no_src_key)
-        assert convert_batch_rum_objects(SERVICE_ID, [no_src_key], "w")["failed"] == 1
-        assert "no source registered" in _ledger_row(con, no_src_key)["last_error"]
-
-    clear_ledger(SERVICE_ID, quarantine=True)
-    object_keys = ["raw/rum/2026/08/27/11/00/batch-a.json.gz", "raw/rum/2026/08/27/11/01/batch-b.json.gz"]
-    local_files = {}
-    for idx, key in enumerate(object_keys):
-        _seed_discovered(con, key)
-        lf = tmp_path / f"batch-{idx}.json.gz"
-        _write_gz(lf, [VITALS_LINE, ERROR_LINE])
-        if idx == 0:
-            with gzip.open(lf, "ab") as raw:
-                raw.write(b'{"invalid":\x00}\n')
-        local_files[f"s3://{BUCKET}/{key}"] = str(lf)
-
-    with _rum_env(tmp_path, download_stub(local_files)) as attach:
-        summary = convert_batch_rum_objects(SERVICE_ID, object_keys, "worker-batch-rum")
-    assert summary["committed"] == 2
-    assert _lake_counts(attach) == (2, 2)
-    evidence_rows = list_quarantine_evidence(SERVICE_ID)
-    assert len(evidence_rows) == 1 and evidence_rows[0]["original_key"] == object_keys[0]
-    _, ev_file = read_evidence(SERVICE_ID, int(evidence_rows[0]["id"]))
-    with ev_file:
-        assert ev_file.read() == b'{"invalid":\x00}\n'
 
 
 def test_quarantine_rum_corrupt_lines_captures_and_validates_prefix(tmp_path):
@@ -2229,9 +1736,9 @@ def test_parse_rum_line_extracts_faro_body(double_encoded):
                 "metric_name": "pageview",
                 "metric_value": 1.0,
                 "pathname": "/blog/post-1",
-                "device": "Desktop",
-                "browser": "Chrome",
-                "os": "macOS",
+                "device": "Unknown",
+                "browser": "Unknown",
+                "os": "Unknown",
             },
         ),
         (
@@ -2432,27 +1939,56 @@ def test_parse_and_convert_zstd_rum_beacon_file(tmp_path):
     assert len(vitals) == 1 and len(errors) == 1 and len(corrupt) == 1
     assert corrupt[0][1] == "invalid_json"
 
-    con, _ = clear_ledger(SERVICE_ID, quarantine=True)
-    object_key = "raw/rum/year=2026/month=08/day=27/hour=11/minute=00/2026-08-27T11:00:00.000-rum.log.zst"
-    _seed_discovered(con, object_key)
-    with _rum_env(tmp_path, download_stub({f"s3://{BUCKET}/{object_key}": str(f_zst)})) as attach:
-        summary = convert_batch_rum_objects(SERVICE_ID, [object_key], "worker-zst-rum")
-    assert summary["committed"] == 1
-    assert _lake_counts(attach) == (1, 1)
-    evidence_rows = list_quarantine_evidence(SERVICE_ID)
-    assert len(evidence_rows) == 1 and evidence_rows[0]["original_key"] == object_key
-    _, ev_file = read_evidence(SERVICE_ID, int(evidence_rows[0]["id"]))
-    with ev_file:
-        assert ev_file.read() == (bad_line + "\n").encode("utf-8")
-
 
 # ── Section 4: RUM VCL Provisioning & Falco Validation ──
+
+
+def test_rum_log_format_and_beacon_extraction_match_the_cloud_generators() -> None:
+    """Both editions log beacons identically; the Cloud generators are pinned to these same files."""
+    from backend.core.fastly.client import generate_rum_log_format, generate_rum_recv_parts
+
+    fixtures = Path(__file__).resolve().parents[2] / "compute/cloud/tests"
+    assert generate_rum_log_format() == (fixtures / "rum_log_format_parity.txt").read_text(encoding="utf-8").rstrip()
+    extraction, _response = generate_rum_recv_parts()
+    assert extraction == (fixtures / "rum_beacon_extraction_parity.vcl").read_text(encoding="utf-8").rstrip()
+    assert "req.body" not in extraction and "rum_raw_query" not in extraction
+
+
+def test_rum_deliver_hands_the_browser_its_request_id_and_scopes_timing_access() -> None:
+    deliver = generate_rum_vcl("srv_test")[RUM_DELIVER_TIMING_NAME]
+    # Only an ID this POP generated is echoed, never a client-supplied header, and never on a beacon.
+    assert (
+        'if (fastly.ff.visits_this_service == 0 && req.url.path != "/rum-beacon" '
+        '&& req.http.x-req-id ~ "^[A-Za-z0-9_-]{8}$") {'
+    ) in deliver
+    assert 'add resp.http.Server-Timing = "rid;desc=" + req.http.x-req-id;' in deliver
+    assert "Timing-Allow-Origin" not in deliver
+
+    scoped = generate_rum_vcl(
+        "srv_test", timing_allow_origins=["https://www.example.com", "https://shop.example.com:8443"]
+    )[RUM_DELIVER_TIMING_NAME]
+    # An origin that already sets its own policy is left alone.
+    assert "&& !resp.http.Timing-Allow-Origin) {" in scoped
+    assert ('set resp.http.Timing-Allow-Origin = "https://www.example.com, https://shop.example.com:8443";') in scoped
+    for unsafe in ("*", "www.example.com", "https://a.example/path", 'https://a.example"; set resp.status = 500; #'):
+        with pytest.raises(ValueError, match="timing_allow_origins"):
+            generate_rum_vcl("srv_test", timing_allow_origins=[unsafe])
+
+
+def test_request_id_is_generated_for_the_rid_field_without_the_rest_of_group_l() -> None:
+    from backend.provision.fastly_api import get_capture_vcl_statements, load_log_format
+
+    rid_only = {"groups": [], "field_overrides": {"rid": True}}
+    assert "set req.http.x-req-id = randomstr(8);" in get_capture_vcl_statements(rid_only)
+    assert '"rid":"%{req.http.x-req-id}V"' in load_log_format(rid_only)
+    assert '"prid"' not in load_log_format(rid_only)
+    assert "set req.http.x-req-id = randomstr(8);" not in get_capture_vcl_statements({"groups": []})
 
 
 def test_generate_rum_vcl_and_asset_fetch_without_faro():
     v_default = generate_rum_vcl("srv_test")
     assert v_default == generate_rum_vcl("srv_test", faro_version=None)
-    assert set(v_default.keys()) == {RUM_RECV_NAME, RUM_DELIVER_SET_COOKIE_NAME}
+    assert set(v_default.keys()) == {RUM_RECV_NAME, RUM_DELIVER_SET_COOKIE_NAME, RUM_DELIVER_TIMING_NAME}
     assert "faro" not in "\n".join(v_default.values()).lower()
     assert "faro" not in "\n".join(generate_rum_vcl("srv_test", faro_version="2.9.0").values()).lower()
 
@@ -2670,6 +2206,17 @@ def _route_by_url(*, registry: httpx.Response | None = None, responses: dict[str
 _REAL_ASYNC_CLIENT = httpx.AsyncClient
 
 
+class _TrackingAsyncByteStream(httpx.AsyncByteStream):
+    def __init__(self, chunks: list[bytes]) -> None:
+        self.chunks = chunks
+        self.yielded = 0
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for chunk in self.chunks:
+            self.yielded += 1
+            yield chunk
+
+
 def _mock_transport(handler):
     def factory(*args, **kwargs):
         kwargs["transport"] = httpx.MockTransport(handler)
@@ -2741,6 +2288,7 @@ async def test_fetch_available_faro_versions_errors(mock_http, handler, match):
         await fetch_available_faro_versions()
 
 
+@pytest.mark.no_postgres
 async def test_fetch_faro_bundle_returns_extracted_bundle_bytes(mock_http):
     registry_payload = _registry_payload_with_dist(
         {"2.9.0": {"integrity": _sri_integrity(SAMPLE_TARBALL), "tarball": TARBALL_URL}}
@@ -2779,6 +2327,7 @@ async def test_fetch_faro_bundle_verifies_against_shasum_fallback(mock_http):
     assert await fetch_faro_bundle("2.9.0") == SAMPLE_BUNDLE
 
 
+@pytest.mark.no_postgres
 async def test_fetch_faro_bundle_raises_on_tarball_hash_mismatch(mock_http):
     mutated_tarball = _build_fixture_tarball(bundle_content=b"!function(e){/* poisoned */}(window);")
     registry_payload = _registry_payload_with_dist(
@@ -2794,6 +2343,7 @@ async def test_fetch_faro_bundle_raises_on_tarball_hash_mismatch(mock_http):
         await fetch_faro_bundle("2.9.0")
 
 
+@pytest.mark.no_postgres
 async def test_fetch_faro_bundle_raises_when_member_missing_from_verified_archive(mock_http):
     tarball_without_bundle = _build_fixture_tarball(include_bundle=False)
     registry_payload = _registry_payload_with_dist(
@@ -2842,6 +2392,7 @@ async def test_fetch_faro_bundle_raises_when_registry_has_no_dist_for_version(mo
         await fetch_faro_bundle("2.9.0")
 
 
+@pytest.mark.no_postgres
 async def test_fetch_faro_bundle_raises_when_tarball_url_untrusted_host(mock_http):
     registry_payload = _registry_payload_with_dist(
         {
@@ -2919,6 +2470,50 @@ async def test_fetch_faro_bundle_raises_when_tarball_exceeds_size_ceiling(mock_h
     )
     with pytest.raises(ValueError, match="exceeds size ceiling"):
         await fetch_faro_bundle("2.9.0")
+
+
+@pytest.mark.no_postgres
+async def test_fetch_faro_bundle_rejects_oversized_content_length_before_reading(mock_http, monkeypatch):
+    monkeypatch.setattr(faro_versions, "_TARBALL_MAX_BYTES", 5)
+    stream = _TrackingAsyncByteStream([b"x"])
+    registry_payload = _registry_payload_with_dist(
+        {"2.9.0": {"integrity": _sri_integrity(b"x"), "tarball": TARBALL_URL}}
+    )
+    mock_http(
+        _route_by_url(
+            registry=httpx.Response(200, content=json.dumps(registry_payload).encode()),
+            responses={
+                TARBALL_URL: httpx.Response(
+                    200,
+                    headers={"Content-Length": "6"},
+                    stream=stream,
+                )
+            },
+        )
+    )
+
+    with pytest.raises(ValueError, match="Content-Length 6 bytes exceeds size ceiling"):
+        await fetch_faro_bundle("2.9.0")
+    assert stream.yielded == 0
+
+
+@pytest.mark.no_postgres
+async def test_fetch_faro_bundle_stops_after_first_chunk_beyond_size_ceiling(mock_http, monkeypatch):
+    monkeypatch.setattr(faro_versions, "_TARBALL_MAX_BYTES", 5)
+    stream = _TrackingAsyncByteStream([b"1234", b"56", b"must-not-be-read"])
+    registry_payload = _registry_payload_with_dist(
+        {"2.9.0": {"integrity": _sri_integrity(b"123456"), "tarball": TARBALL_URL}}
+    )
+    mock_http(
+        _route_by_url(
+            registry=httpx.Response(200, content=json.dumps(registry_payload).encode()),
+            responses={TARBALL_URL: httpx.Response(200, stream=stream)},
+        )
+    )
+
+    with pytest.raises(ValueError, match="exceeds size ceiling \\(6 bytes\\)"):
+        await fetch_faro_bundle("2.9.0")
+    assert stream.yielded == 2
 
 
 @pytest.mark.slow
@@ -3015,3 +2610,250 @@ def test_rum_beacon_health_enforces_15m_recency_and_counts_error_only_beacons() 
     assert "rum_vitals_facts" in facts_sql and "rum_error_facts" in facts_sql
     assert "domain='rum_vitals'" in facts_sql and "domain='rum_errors'" in facts_sql
     assert facts_params["cutoff"] == expected_cutoff
+
+
+def test_truncated_rum_body_falls_back_to_query_or_top_level_vcl_fields() -> None:
+    from backend.high_scale.archive import ArchiveSourceObject
+    from backend.high_scale.query import decode_source_object
+
+    src = ArchiveSourceObject(
+        service_id="TestRum",
+        domain="rum_vitals",
+        object_key="2026-09-01/truncated.log",
+        checksum="sha256:truncated",
+        size_bytes=256,
+        version="v1",
+    )
+    line_qparam = json.dumps(
+        {
+            "timestamp": "2026-09-01T12:00:00Z",
+            "url": "/_fos/b?rum_metric_name=TTFB&rum_metric_value=110&cid=c-qparam",
+            "rum_body": '{"meta":{"sdk":',
+        }
+    )
+    line_top_level = json.dumps(
+        {
+            "timestamp": "2026-09-01T12:00:01Z",
+            "url": "/_fos/b",
+            "rum_cid": "c-top",
+            "rum_metric_name": "TTFB",
+            "rum_metric_value": 110,
+            "rum_body": '{"meta":{"sdk":',
+        }
+    )
+    decoded_ok = decode_source_object(
+        src,
+        f"{line_qparam}\n{line_top_level}\n".encode(),
+        transform_version="v1",
+        domain="rum_vitals",
+    )
+    assert decoded_ok.accepted_rows == 2
+    assert decoded_ok.quarantined_rows == 0
+    assert [e["metric_name"] for e in decoded_ok.events] == ["TTFB", "TTFB"]
+    assert [e["metric_value"] for e in decoded_ok.events] == [110.0, 110.0]
+
+    line_no_fallback = json.dumps(
+        {
+            "timestamp": "2026-09-01T12:00:02Z",
+            "rum_body": "{not json",
+        }
+    )
+    decoded_dead = decode_source_object(
+        src,
+        f"{line_no_fallback}\n".encode(),
+        transform_version="v1",
+        domain="rum_vitals",
+    )
+    assert decoded_dead.accepted_rows == 0
+    assert decoded_dead.quarantined_rows == 1
+    assert decoded_dead.dead_letters[0].reason == "invalid Faro RUM body"
+
+
+def test_rum_cwv_distribution_accepts_fractional_percentages() -> None:
+    from backend.models.analytics.rum import RumCwvDistribution
+
+    dist = RumCwvDistribution.model_validate({"good": 36.12, "needs_improvement": 32.14, "poor": 31.74})
+    assert dist.good == pytest.approx(36.12)
+    assert dist.needs_improvement == pytest.approx(32.14)
+    assert dist.poor == pytest.approx(31.74)
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize(
+    ("raw_key", "expected_col", "case_insensitive", "low_card"),
+    [
+        ("path", "pathname", False, False),
+        ("page_url", "pathname", False, False),
+        ("url", "pathname", False, False),
+        ("browser_name", "browser", True, True),
+        ("os_name", "os", True, True),
+        ("device_type", "device", True, True),
+        ("rating", "metric_rating", True, True),
+        ("metric_rating", "metric_rating", True, True),
+        ("metric_name", "metric_name", True, True),
+        ("session_id", "client_id", False, False),
+        ("cid", "client_id", False, False),
+        ("client_id", "client_id", False, False),
+        ("req_id", "req_id", False, False),
+        ("resource_url", "resource_url", False, False),
+        ("asn", "asn", False, True),
+        ("message", "error_message", False, False),
+        ("error_message", "error_message", False, False),
+        ("error_type", "error_message", False, False),
+        ("filename", "error_file", False, False),
+        ("error_file", "error_file", False, False),
+        ("source", "error_file", False, False),
+    ],
+)
+def test_rum_filter_aliases_and_supported_columns(
+    raw_key: str,
+    expected_col: str,
+    case_insensitive: bool,
+    low_card: bool,
+) -> None:
+    from backend.high_scale.rum import _filter_clauses_split
+
+    prewhere, where, params = _filter_clauses_split({raw_key: {"mode": "include", "values": ["ValOne"]}})
+    expected_param = "valone" if case_insensitive else "ValOne"
+    expected_expr = f"lower({expected_col})" if case_insensitive else expected_col
+    assert params == {"flt_0_0": expected_param}
+    if low_card:
+        assert prewhere == [f"{expected_expr} IN ({{flt_0_0:String}})"]
+        assert where == []
+    else:
+        assert prewhere == []
+        assert where == [f"{expected_expr} IN ({{flt_0_0:String}})"]
+
+
+@pytest.mark.no_postgres
+def test_rum_filter_metric_value_and_cross_dataset_scoping() -> None:
+    from backend.high_scale.rum import _filter_clauses_split
+
+    pre, where, params = _filter_clauses_split(
+        {"metric_value": {"mode": "include", "values": ["125.5", 42]}},
+        dataset="vitals",
+    )
+    assert pre == []
+    assert where == ["metric_value IN ({flt_0_0:Float64}, {flt_0_1:Float64})"]
+    assert params == {"flt_0_0": 125.5, "flt_0_1": 42.0}
+
+    with pytest.raises(ValueError, match="invalid numeric value"):
+        _filter_clauses_split({"metric_value": {"mode": "include", "values": ["not-a-float"]}}, dataset="vitals")
+
+    with pytest.raises(ValueError, match="invalid numeric value"):
+        _filter_clauses_split({"metric_value": {"mode": "include", "values": ["nan"]}}, dataset="vitals")
+
+    # Vitals-only filters exclude error dataset on include mode; error-only filters exclude vitals dataset
+    _, err_where, err_params = _filter_clauses_split(
+        {"metric_name": {"mode": "include", "values": ["LCP"]}},
+        dataset="errors",
+    )
+    assert err_where == ["0"] and err_params == {}
+
+    _, vitals_where, vitals_params = _filter_clauses_split(
+        {"error_type": {"mode": "include", "values": ["TypeError"]}},
+        dataset="vitals",
+    )
+    assert vitals_where == ["0"] and vitals_params == {}
+
+    # Alias filtering compiles cleanly into rum_analytics and rum_live_events SQL
+    analytics_client = ChartClient()
+    rum_analytics(
+        service_for(analytics_client),
+        "2026-09-01T00:15:00Z",
+        "2026-09-01T02:15:00Z",
+        filters={
+            "browser_name": {"mode": "include", "values": ["Firefox"]},
+            "session_id": {"mode": "include", "values": ["sess-1"]},
+            "source": {"mode": "include", "values": ["app.js"]},
+        },
+    )
+    assert any("lower(browser) IN" in sql and "client_id IN" in sql for sql, _ in analytics_client.calls)
+
+    live_client = _EnvClient(live_rows=LIVE_ROWS)
+    rum_live_events(
+        service_for(live_client),
+        START,
+        END,
+        20,
+        filters={"rating": {"mode": "include", "values": ["good"]}, "asn": {"mode": "include", "values": ["13335"]}},
+    )
+    assert any("lower(metric_rating) IN" in sql and "asn IN" in sql for sql, _ in live_client.calls)
+
+
+@pytest.mark.no_postgres
+def test_rum_status_and_settings_persist_log_period_and_retention_days(monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend import config as svcconfig
+    from backend.provision import rum_assets
+    from backend.provision.declarative import reconciler
+    from backend.routers.rum import provisioning as rum_prov_mod
+
+    state: dict[str, Any] = {
+        "service_id": "SvcRumPeriod",
+        "storage_mode": "terraform",
+        "rum": {"enabled": True, "custom_condition": ""},
+        "provisioning": {"storage_mode": "terraform"},
+    }
+
+    monkeypatch.setattr(svcconfig, "load_config", lambda sid: state if sid == "SvcRumPeriod" else None)
+    monkeypatch.setattr(svcconfig, "snapshot_config", lambda _sid: json.dumps(state))
+    monkeypatch.setattr(
+        svcconfig,
+        "mutate_config",
+        lambda _sid, fn: (fn(state), state)[1],
+    )
+    monkeypatch.setattr(svcconfig, "record_deployed_config", lambda *_a, **_kw: None)
+    monkeypatch.setattr(svcconfig, "restore_config_snapshot", lambda *_a, **_kw: None)
+    monkeypatch.setattr(rum_prov_mod, "load_service_config", lambda _sid: state)
+    monkeypatch.setattr(rum_prov_mod, "require_fastly_token", lambda _sid, tok: tok or "tok")
+    monkeypatch.setattr(rum_prov_mod, "validate_destructive_token", lambda *_a, **_kw: None)
+    monkeypatch.setattr(rum_prov_mod, "rum_vcl_fingerprint", lambda *_a, **_kw: "fp-1")
+    monkeypatch.setattr(rum_prov_mod, "DEFAULT_RUM_LOG_PERIOD_SECONDS", 120)
+    monkeypatch.setattr(rum_assets, "upload_rum_tracker_js", lambda *_a, **_kw: {"ok": True, "skipped": False})
+    monkeypatch.setattr(
+        reconciler,
+        "reconcile_vcl_state",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("terraform mode must not reconcile VCL")),
+    )
+    monkeypatch.setattr(
+        reconciler,
+        "_purge_rum_surrogate_key",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("terraform mode must not purge surrogate key")),
+    )
+
+    app = FastAPI()
+    app.include_router(rum_prov_mod.rum_provisioning_router, prefix="/api/services")
+    client = TestClient(app)
+
+    default_status = client.get("/api/services/SvcRumPeriod/rum/status")
+    assert default_status.status_code == 200
+    assert default_status.json()["log_period"] == 120
+    assert default_status.json()["retention_days"] == 30
+
+    update_resp = client.post(
+        "/api/services/SvcRumPeriod/rum/settings",
+        json={
+            "capture_vitals": True,
+            "capture_performance": True,
+            "capture_errors": True,
+            "capture_events": True,
+            "capture_resources": True,
+            "sample_rate": 1.0,
+            "error_sample_rate": 1.0,
+            "resource_sample_rate": 0.25,
+            "custom_condition": "",
+            "log_period": 60,
+            "retention_days": 14,
+            "token": "tok",
+        },
+    )
+    assert update_resp.status_code == 200
+    assert state["rum"]["log_period"] == 60
+    assert state["rum_log_period"] == 60
+    assert state["rum_retention_days"] == 14
+    assert state["provisioning"]["cron_sync"]["rum_retention_days"] == 14
+
+    updated_status = client.get("/api/services/SvcRumPeriod/rum/status")
+    assert updated_status.status_code == 200
+    assert updated_status.json()["log_period"] == 60
+    assert updated_status.json()["retention_days"] == 14

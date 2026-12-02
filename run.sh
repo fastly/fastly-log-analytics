@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 
 # run.sh - Starts the FastAPI backend and Next.js frontend.
-# Usage: ./run.sh [--dev] [--no-reload] [--kill] [--stop] [--refresh] [--no-refresh]
+# Usage: ./run.sh [--dev] [--no-reload] [--kill] [--stop]
 #                 [--frontend-port PORT] [--backend-port PORT]
 #   --kill  kill any stale stack, THEN start a fresh one.
 #   --stop  kill the stale stack and return to the shell (do NOT start).
@@ -27,8 +27,6 @@ DEV_MODE=false
 NO_RELOAD=false
 KILL_EXISTING=false
 STOP_ONLY=false
-FORCE_REFRESH=false
-SKIP_REFRESH=false
 # Track whether each port was explicitly chosen (env var now, or a CLI flag
 # in the arg loop below) vs left at the built-in default. The reserved-port
 # guard further down only trips on an explicit choice, so a bare `./run.sh`
@@ -37,11 +35,10 @@ FRONTEND_PORT_EXPLICIT=false; [ -n "${FRONTEND_PORT:-}" ] && FRONTEND_PORT_EXPLI
 BACKEND_PORT_EXPLICIT=false; [ -n "${BACKEND_PORT:-}" ] && BACKEND_PORT_EXPLICIT=true
 FRONTEND_PORT=${FRONTEND_PORT:-3000}
 BACKEND_PORT=${BACKEND_PORT:-8000}
-LOCAL_REFRESH_MAX_AGE_HOURS=${LOCAL_REFRESH_MAX_AGE_HOURS:-24}
-: "${DUCKLAKE_PG_PASSWORD:=fla_local_dev}"
-: "${METADATA_DSN:=postgresql://fla:${DUCKLAKE_PG_PASSWORD}@127.0.0.1:5432/ducklake}"
-: "${DUCKLAKE_CATALOG:=postgresql://fla:${DUCKLAKE_PG_PASSWORD}@127.0.0.1:5432/ducklake}"
-export DUCKLAKE_PG_PASSWORD METADATA_DSN DUCKLAKE_CATALOG
+: "${POSTGRES_PASSWORD:=fla_local_dev}"
+: "${METADATA_DSN:=postgresql://fla:${POSTGRES_PASSWORD}@127.0.0.1:5432/fla}"
+: "${CLICKHOUSE_URL:=http://127.0.0.1:8123}"
+export POSTGRES_PASSWORD METADATA_DSN CLICKHOUSE_URL
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -49,8 +46,6 @@ while [ $# -gt 0 ]; do
         --no-reload) NO_RELOAD=true ;;
         --kill) KILL_EXISTING=true ;;
         --stop) STOP_ONLY=true; KILL_EXISTING=true ;;
-        --refresh) FORCE_REFRESH=true ;;
-        --no-refresh) SKIP_REFRESH=true ;;
         --frontend-port) FRONTEND_PORT="$2"; FRONTEND_PORT_EXPLICIT=true; shift ;;
         --backend-port) BACKEND_PORT="$2"; BACKEND_PORT_EXPLICIT=true; shift ;;
     esac
@@ -137,13 +132,12 @@ if [ "$DEV_MODE" = true ]; then
     fi
     # Local dev runs against the same FOS bucket as prod — any
     # background ingestion would race the prod cron and double-write
-    # rows into the shared DuckLake snapshot. The kill switch in
+    # rows into the shared ClickHouse analytical store. The kill switch in
     # backend/cron/scheduler/runner.py reads this env var and refuses to
     # register OR execute any scheduled cron job (including the
     # ingest-class jobs that gap_heal / manual /admin/ingest-logs
-    # would otherwise trigger). HTTP API calls remain functional
-    # so /api/admin/rebuild-local-view (metadata refresh from cloud)
-    # still works. Override with FLA_DEV_NO_CRONS=0 if you need to
+    # would otherwise trigger). HTTP API calls remain functional.
+    # Override with FLA_DEV_NO_CRONS=0 if you need to
     # exercise the cron path locally (rare).
     : "${FLA_DEV_NO_CRONS:=1}"
     export FLA_DEV_NO_CRONS
@@ -162,13 +156,11 @@ if [ "$DEV_MODE" = true ] && [ "$NO_RELOAD" = false ]; then
     # In dev mode with reload, we explicitly exclude large directories to
     # prevent the watcher from hanging or causing reload loops.
     uv run uvicorn backend.main:app --host 127.0.0.1 --port $BACKEND_PORT --reload \
-        --reload-exclude "cache" \
         --reload-exclude "data" \
         --reload-exclude "frontend" \
         --reload-exclude "node_modules" \
         --reload-exclude ".venv" \
         --reload-exclude ".git" \
-        --reload-exclude "*.duckdb*" \
         --reload-exclude "*.db-wal" \
         --reload-exclude "*.db-shm" \
         --reload-exclude "*.sqlite*" \

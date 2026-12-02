@@ -1,26 +1,29 @@
 'use client'
 
 import React, { useRef } from 'react'
+import dynamic from 'next/dynamic'
 import { useRouter } from 'next/navigation'
 import { useQuery } from '@tanstack/react-query'
 import { Activity as ActivityIcon } from 'lucide-react'
 import { useTheme } from 'next-themes'
 import { AnalyticsCard, useInViewOnce } from '@/components/AnalyticsCard'
-import { CostCalculator } from '@/components/CostCalculator/CostCalculator'
+import { IS_CLOUD_MODE, isCloudMode } from '@/lib/cloud-engine/mode'
+import type { EstimateRates } from '@/lib/cloud-engine/usage/estimate'
+import type { ComputeUsageResponse } from '@/lib/cloud-engine/usage/computeSeries'
+import type { MeasuredEstimate } from '@/lib/cloud-engine/usage/estimatePrefill'
 import { ReportLayout } from '@/components/ReportLayout'
-import { SkeletonGrid } from '@/components/ui/skeleton'
+import { Skeleton, SkeletonGrid } from '@/components/ui/skeleton'
 import { useIsDataReady } from '@/hooks/useBootstrap'
 import type { ReportConfiguration } from '@/hooks/useDashboardCards'
-import { client, unwrapClient } from '@/lib/api'
+import { adminFetch, client, queryKeys, unwrapClient } from '@/lib/api'
 import type { ChartInterval } from '@/lib/utils'
-import { useServiceStore } from '@/stores/filterStore'
-import {
-  FosOperationsHelp,
-  UsageChartsGrid,
-  type BandwidthUsageData,
-  type LogActivityData,
-  type OperationsUsageData,
-  type RumBreakdownData,
+import type { components } from '@/types/api.generated'
+import { useFilterStore, useServiceStore } from '@/stores/filterStore'
+import type {
+  BandwidthUsageData,
+  LogActivityData,
+  OperationsUsageData,
+  RumBreakdownData,
 } from './UsageChartsGrid'
 import {
   BreakdownTable,
@@ -28,10 +31,48 @@ import {
   type BreakdownRow,
   type StorageUsageData,
 } from './UsageStatCards'
+import { CostEstimatorHelp } from './UsageHelp'
+
+const UsageChartsGrid = dynamic(
+  () => import('./UsageChartsGrid').then((m) => m.UsageChartsGrid),
+  {
+    ssr: false,
+    loading: () => (
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 min-h-[744px] [contain-intrinsic-size:744px]">
+        <Skeleton className="h-[360px] w-full rounded-xl" />
+        <Skeleton className="h-[360px] w-full rounded-xl" />
+        <Skeleton className="h-[360px] w-full rounded-xl" />
+        <Skeleton className="h-[360px] w-full rounded-xl" />
+      </div>
+    ),
+  },
+)
+
+const CostCalculator = dynamic(
+  () => import('@/components/CostCalculator/CostCalculator').then((m) => m.CostCalculator),
+  {
+    ssr: false,
+    loading: () => (
+      <div className="space-y-3 min-h-[580px]">
+        <SkeletonGrid count={4} height="36px" className="rounded-md" />
+      </div>
+    ),
+  },
+)
+
+const CloudCostCalculator = dynamic(
+  () => import('@/components/CostCalculator/CloudCostCalculator').then((m) => m.CloudCostCalculator),
+  {
+    ssr: false,
+    loading: () => (
+      <div className="space-y-3 min-h-[820px]">
+        <SkeletonGrid count={4} height="36px" className="rounded-md" />
+      </div>
+    ),
+  },
+)
 
 export {
-  FosOperationsHelp,
-  UsageChartsGrid,
   BreakdownTable,
   UsageStatCards,
   type BreakdownRow,
@@ -46,13 +87,20 @@ export function UsagePage() {
   return (
     <ReportLayout
       title="System Usage"
-      description="Estimate Fastly Object Storage and CDN logging costs."
+      description="Measure Fastly Object Storage impact, Class A/B operations, CDN egress bandwidth, and log ingestion activity across your active service, and estimate monthly costs."
       icon={ActivityIcon}
       defaultInterval="1 day"
     >
       {(props) => <UsagePageContent {...props} />}
     </ReportLayout>
   )
+}
+
+function quantizeUsageTime(value: string | null, shouldQuantize: boolean): string | null {
+  if (!value || !shouldQuantize) return value
+  const ms = Date.parse(value)
+  if (!Number.isFinite(ms) || ms % 60_000 === 0) return value
+  return new Date(Math.floor(ms / 60_000) * 60_000).toISOString()
 }
 
 export function UsagePageContent({
@@ -72,10 +120,29 @@ export function UsagePageContent({
   const isDark = theme === 'dark'
   const router = useRouter()
   const services = useServiceStore((s) => s.services)
+  const shouldQuantizeWindow = useFilterStore((s) => s.relativeRange !== null || s.isAutoRange)
+  const queryStartTime = quantizeUsageTime(startTime, shouldQuantizeWindow)
+  const queryEndTime = quantizeUsageTime(endTime, shouldQuantizeWindow)
   const activeSvc = services.find((s) => s.id === activeServiceId)
   const isRumEnabled = activeSvc?.rum_enabled ?? false
   const isReady = useIsDataReady()
   const activityBy = config.effectiveInterval.split(' ')[1] || 'hour'
+  const estimatorRef = useRef<HTMLDivElement>(null)
+  const estimatorVisible = useInViewOnce(estimatorRef, { rootMargin: '100px' })
+  const [rumVisible, setRumVisible] = React.useState(false)
+  const handleRumVisible = React.useCallback(() => setRumVisible(true), [])
+
+  // The Cost Estimator lives below the fold; defer /api/usage/prefill until it nears
+  // the viewport so initial /usage loads avoid a second compute-billing call and a 7-day
+  // cron_runs scan.
+  const { data: prefillFull, isLoading: loadingPrefillFull, isError: prefillFullFailed } = useQuery({
+    queryKey: queryKeys.usage.prefillFull(activeServiceId),
+    queryFn: async ({ signal }) => {
+      return unwrapClient(client.GET('/api/usage/prefill', { signal }))
+    },
+    enabled: isReady && estimatorVisible,
+    staleTime: 5 * 60_000,
+  })
 
   const {
     data: storage,
@@ -83,12 +150,17 @@ export function UsagePageContent({
     isFetching: fetchingStorage,
     error: errorStorage,
   } = useQuery({
-    queryKey: ['usage', 'storage', activeServiceId, startTime, endTime],
+    queryKey: queryKeys.usage.storage(activeServiceId, queryStartTime, queryEndTime),
     queryFn: async ({ signal }) => {
       return unwrapClient(
         client.GET('/api/usage/current-storage', {
           signal,
-          params: { query: { start: startTime ?? undefined, end: endTime ?? undefined } },
+          params: {
+            query: {
+              start: queryStartTime ?? undefined,
+              end: queryEndTime ?? undefined,
+            },
+          },
         }),
       )
     },
@@ -102,15 +174,15 @@ export function UsagePageContent({
     isFetching: fetchingOps,
     error: errorOps,
   } = useQuery({
-    queryKey: ['usage', 'operations', activeServiceId, startTime, endTime, activityBy],
+    queryKey: queryKeys.usage.operations(activeServiceId, queryStartTime, queryEndTime, activityBy),
     queryFn: async ({ signal }) => {
       return unwrapClient(
         client.GET('/api/usage/operations', {
           signal,
           params: {
             query: {
-              start: startTime ?? undefined,
-              end: endTime ?? undefined,
+              start: queryStartTime ?? undefined,
+              end: queryEndTime ?? undefined,
               by: activityBy,
             },
           },
@@ -127,15 +199,15 @@ export function UsagePageContent({
     isFetching: fetchingBw,
     error: errorBw,
   } = useQuery({
-    queryKey: ['usage', 'bandwidth', activeServiceId, startTime, endTime, activityBy],
+    queryKey: queryKeys.usage.bandwidth(activeServiceId, queryStartTime, queryEndTime, activityBy),
     queryFn: async ({ signal }) => {
       return unwrapClient(
         client.GET('/api/usage/bandwidth', {
           signal,
           params: {
             query: {
-              start: startTime ?? undefined,
-              end: endTime ?? undefined,
+              start: queryStartTime ?? undefined,
+              end: queryEndTime ?? undefined,
               by: activityBy,
             },
           },
@@ -152,15 +224,15 @@ export function UsagePageContent({
     isFetching: fetchingActivity,
     error: errorActivity,
   } = useQuery({
-    queryKey: ['usage', 'log-activity', activeServiceId, startTime, endTime, activityBy],
+    queryKey: queryKeys.usage.logActivity(activeServiceId, queryStartTime, queryEndTime, activityBy),
     queryFn: async ({ signal }) => {
       return unwrapClient(
         client.GET('/api/usage/log-activity', {
           signal,
           params: {
             query: {
-              start: startTime ?? undefined,
-              end: endTime ?? undefined,
+              start: queryStartTime ?? undefined,
+              end: queryEndTime ?? undefined,
               by: activityBy,
             },
           },
@@ -171,24 +243,27 @@ export function UsagePageContent({
     staleTime: 60_000,
   })
 
+  // RUM Operations sits at the bottom of the charts grid (below the fold); defer
+  // /api/usage/rum-breakdown until it nears the viewport so initial Cloud /usage loads
+  // avoid booting DuckDB-WASM and fetching raw RUM Parquet files.
   const {
     data: rumBreakdown,
     isLoading: loadingRumBreakdown,
     isFetching: fetchingRumBreakdown,
     error: errorRumBreakdown,
   } = useQuery({
-    queryKey: ['usage', 'rum-breakdown', activeServiceId, startTime, endTime],
+    queryKey: queryKeys.usage.rumBreakdown(activeServiceId, queryStartTime, queryEndTime),
     queryFn: async ({ signal }) => {
       return unwrapClient(
         client.GET('/api/usage/rum-breakdown', {
           signal,
           params: {
-            query: { start: startTime ?? undefined, end: endTime ?? undefined, by: 'day' },
+            query: { start: queryStartTime ?? undefined, end: queryEndTime ?? undefined, by: 'day' },
           },
         }),
       )
     },
-    enabled: isReady,
+    enabled: isReady && isRumEnabled && rumVisible,
     staleTime: 60_000,
   })
 
@@ -197,7 +272,7 @@ export function UsagePageContent({
   // immediately. The Cost Estimator needs the full payload but lives below
   // the fold — defer the slow call until it scrolls into view.
   const { data: prefillRates } = useQuery({
-    queryKey: ['usage', 'prefill-rates', activeServiceId],
+    queryKey: queryKeys.usage.prefillRates(activeServiceId),
     queryFn: async ({ signal }) => {
       return unwrapClient(client.GET('/api/usage/prefill/rates', { signal }))
     },
@@ -205,20 +280,81 @@ export function UsagePageContent({
     staleTime: 5 * 60_000,
   })
 
-  const estimatorRef = useRef<HTMLDivElement>(null)
-  const estimatorVisible = useInViewOnce(estimatorRef, { rootMargin: '600px' })
+  const storageWithMeta = storage as StorageUsageData | undefined
+  const opsWithMeta = ops as (typeof ops & {
+    source?: string
+    complete?: boolean
+    provenance?: string[]
+  }) | undefined
+  const localStorageGbHours = storageWithMeta?.total_billed_gb_hours ?? null
 
-  const { data: prefillFull, isLoading: loadingPrefillFull } = useQuery({
-    queryKey: ['usage', 'prefill-full', activeServiceId],
-    queryFn: async ({ signal }) => {
-      return unwrapClient(client.GET('/api/usage/prefill', { signal }))
+  // One Platform Metrics read per range, shared by the cost card and both Compute charts.
+  const {
+    data: compute,
+    isLoading: loadingCompute,
+    isFetching: fetchingCompute,
+    error: errorCompute,
+  } = useQuery({
+    queryKey: queryKeys.usage.compute(activeServiceId, queryStartTime, queryEndTime),
+    queryFn: async ({ signal }): Promise<ComputeUsageResponse> => {
+      const params = new URLSearchParams()
+      if (queryStartTime) params.set('start_time', queryStartTime)
+      if (queryEndTime) params.set('end_time', queryEndTime)
+      const response = await adminFetch(`/api/usage/compute?${params}`, { signal })
+      if (!response.ok) throw new Error(`Compute usage failed (${response.status})`)
+      return response.json()
     },
-    enabled: isReady && estimatorVisible,
-    staleTime: 5 * 60_000,
+    enabled: isReady,
+    staleTime: 60_000,
   })
 
+  type PrefillWire = components['schemas']['PrefillResponse'] & {
+    cloud_measured?: Partial<MeasuredEstimate>
+    inputs?: Partial<MeasuredEstimate['inputs']>
+    units?: Partial<MeasuredEstimate['units']>
+    measuredInputs?: MeasuredEstimate['measuredInputs']
+    measuredUnits?: MeasuredEstimate['measuredUnits']
+    rates?: Partial<Record<keyof EstimateRates, number | null>>
+    window?: MeasuredEstimate['window']
+    compaction?: MeasuredEstimate['compaction']
+    serviceCompaction?: MeasuredEstimate['serviceCompaction']
+    rumEnabled?: boolean
+    relay?: number
+    usageLogging?: boolean
+    fosRegion?: string
+  }
+  type PrefillRatesWire = components['schemas']['PrefillRatesResponse'] & {
+    compute_request_rate_per_million?: number | null
+  }
+
   const prefill = prefillFull ?? prefillRates
+  const prefillFullWire = prefillFull as PrefillWire | undefined
+  const prefillRatesWire = prefillRates as PrefillRatesWire | undefined
+  const cloudPrefill: Partial<MeasuredEstimate> | undefined = prefillFullWire?.cloud_measured ?? (
+    prefillFullWire?.inputs
+      ? {
+          inputs: prefillFullWire.inputs as MeasuredEstimate['inputs'],
+          units: prefillFullWire.units as MeasuredEstimate['units'],
+          measuredInputs: prefillFullWire.measuredInputs,
+          measuredUnits: prefillFullWire.measuredUnits,
+          rates: prefillFullWire.rates as MeasuredEstimate['rates'],
+          window: prefillFullWire.window,
+          compaction: prefillFullWire.compaction,
+          serviceCompaction: prefillFullWire.serviceCompaction,
+          rumEnabled: prefillFullWire.rumEnabled,
+          relay: prefillFullWire.relay,
+          usageLogging: prefillFullWire.usageLogging,
+          fosRegion: prefillFullWire.fosRegion,
+        }
+      : undefined
+  )
+  const showCompute = Boolean(compute && compute.source !== 'not_applicable')
+  // Edition decides the estimator: High-Scale now also reports Compute (its session scorer), Compute
+  // rates and null Cloud-only storage keys, so none of those can signal Cloud.
+  const useCloudEstimator = Boolean(IS_CLOUD_MODE || isCloudMode() || cloudPrefill)
+  const rateSettings = cloudPrefill?.rates ?? prefill
   const loadingPrefill = !prefillRates && !prefillFull
+  const estimatedBytesPerLine = prefillFullWire?.estimated_bytes_per_line ?? prefillRatesWire?.estimated_bytes_per_line ?? null
 
   const isFetchingAny =
     fetchingStorage || fetchingOps || fetchingBw || fetchingActivity || fetchingRumBreakdown
@@ -227,38 +363,60 @@ export function UsagePageContent({
   const totalClassA = ops?.total_class_a ?? 0
   const totalClassB = ops?.total_class_b ?? 0
   const totalBwGB = (bw?.total_bytes ?? 0) / 1e9
+  const totalCdnRequests = bw?.total_requests ?? 0
+  const coveredDays =
+    bw?.covered_from != null && bw.covered_to != null
+      ? Math.max(1 / 24, (bw.covered_to - bw.covered_from) / (24 * 60 * 60))
+      : 1
 
-  const rateA = prefill?.class_a_rate_per_1k ?? 0.005
-  const rateBPer10k = prefill?.class_b_rate_per_10k ?? 0.01
+  const rateA = rateSettings?.class_a_rate_per_1k ?? 0.0025
+  const rateBPer10k = rateSettings?.class_b_rate_per_10k ?? 0.004
   const rateB = rateBPer10k / 10
-  const rateEgress = prefill?.cdn_egress_rate_per_gb ?? 0.12
-  const rateStorage = prefill?.storage_rate_per_gb_month ?? 0.02
+  const rateEgress = rateSettings?.cdn_egress_rate_per_gb ?? 0.12
+  const rateCdnRequests = rateSettings?.cdn_request_rate_per_10k ?? 0.01
+  const rateStorage = rateSettings?.storage_rate_per_gb_month ?? 0.02
 
   const prefillNote =
-    prefill && !loadingPrefill
-      ? 'Calculator pre-filled from your current service configuration.'
+    prefill && !loadingPrefill && (prefillFull || prefillFullFailed)
+      ? prefillFull?.requests_per_day == null || (prefill.edge_only && prefillFull?.edge_requests_per_day == null)
+        ? 'Traffic measurements are unavailable; reference traffic assumptions are shown. Service configuration and rates are pre-filled where available.'
+        : 'Calculator pre-filled from your current service configuration.'
       : undefined
 
   return (
     <>
       <UsageStatCards
-        storage={storage}
+        storage={storageWithMeta}
         loadingStorage={loadingStorage}
         errorStorage={errorStorage}
         loadingOps={loadingOps}
+        errorOps={errorOps}
         loadingBw={loadingBw}
+        errorBw={errorBw}
         isFetchingAny={isFetchingAny}
         isLoadingInitial={isLoadingInitial}
         totalClassA={totalClassA}
         totalClassB={totalClassB}
         totalBwGB={totalBwGB}
+        totalCdnRequests={totalCdnRequests}
+        coveredDays={coveredDays}
+        bandwidthComplete={bw?.complete === true}
         rateA={rateA}
         rateB={rateB}
         rateBPer10k={rateBPer10k}
         rateEgress={rateEgress}
+        rateCdnRequests={rateCdnRequests}
         rateStorage={rateStorage}
         activeServiceId={activeServiceId}
         onNavigateToAdmin={(href) => router.push(href)}
+        compute={compute}
+        localStorageGbHours={localStorageGbHours}
+        storageBillingComplete={storageWithMeta?.storage_billing_complete}
+        storageBillingProvenance={storageWithMeta?.storage_billing_provenance}
+        operationsSource={opsWithMeta?.source}
+        operationsComplete={opsWithMeta?.complete}
+        highScale={!useCloudEstimator}
+        scorerRates={prefillRatesWire}
       />
 
       <UsageChartsGrid
@@ -278,6 +436,8 @@ export function UsagePageContent({
         loadingRumBreakdown={loadingRumBreakdown}
         fetchingRumBreakdown={fetchingRumBreakdown}
         errorRumBreakdown={errorRumBreakdown}
+        rumVisible={rumVisible}
+        onRumVisible={handleRumVisible}
         isRumEnabled={isRumEnabled}
         isFetchingAny={isFetchingAny}
         isLoadingInitial={isLoadingInitial}
@@ -287,22 +447,45 @@ export function UsagePageContent({
         rateEgress={rateEgress}
         effectiveInterval={config.effectiveInterval}
         setChartInterval={setChartInterval}
+        showCompute={showCompute}
+        compute={compute}
+        loadingCompute={loadingCompute}
+        fetchingCompute={fetchingCompute}
+        errorCompute={errorCompute}
       />
 
       <div
         ref={estimatorRef}
-        className="min-h-[420px] [contain-intrinsic-size:420px] [content-visibility:auto]"
+        className={
+          useCloudEstimator
+            ? 'min-h-[920px] [contain-intrinsic-size:920px] [content-visibility:auto]'
+            : 'min-h-[680px] [contain-intrinsic-size:680px] [content-visibility:auto]'
+        }
       >
         <AnalyticsCard
           title="Cost Estimator"
-          description="Estimate your monthly FOS cost based on your configuration and contract rates. Pre-filled from your active service and rate settings."
+          description={useCloudEstimator
+            ? 'Estimate monthly Cloud Compute, storage, CDN and store costs from your service and contract rates.'
+            : 'Estimate your monthly FOS cost based on your configuration and contract rates. Pre-filled from your active service and rate settings.'}
+          helpContent={<CostEstimatorHelp />}
         >
           {loadingPrefill || (estimatorVisible && loadingPrefillFull) ? (
-            <div className="space-y-3">
+            <div className={useCloudEstimator ? 'space-y-3 min-h-[820px]' : 'space-y-3 min-h-[580px]'}>
               <SkeletonGrid count={4} height="36px" className="rounded-md" />
             </div>
+          ) : useCloudEstimator ? (
+            <CloudCostCalculator
+              key={activeServiceId}
+              prefillData={cloudPrefill}
+              rates={prefillRates}
+              estimatedBytesPerLine={estimatedBytesPerLine}
+            />
           ) : (
-            <CostCalculator prefillData={prefill ?? undefined} prefillNote={prefillNote} />
+            <CostCalculator
+              prefillData={prefill ?? undefined}
+              prefillNote={prefillNote}
+              scorerUsage={compute}
+            />
           )}
         </AnalyticsCard>
       </div>

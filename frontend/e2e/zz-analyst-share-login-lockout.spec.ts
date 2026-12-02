@@ -35,9 +35,14 @@ const SHARE_LOGIN_PATH = '/api/share/login'
 const MOCK_IDP = `http://127.0.0.1:${E2E_BACKEND_PORT}/mock-idp`
 const E2E_EMAIL = 'e2e-analyst@example.com'
 
+test.beforeEach(async ({ request }) => {
+  await request.post('/api/admin/share/start', {
+    data: { public_endpoint: 'https://share-e2e.example.com', forward_port: 13004 },
+  })
+})
+
 test.describe('analyst share-login', () => {
   test('brute-force lockout: 30 invalid passcodes return 429 + rate_limited shape', async ({ request }) => {
-    test.skip(!!process.env.PLAYWRIGHT_BASE_URL, 'Lockout fault injection is isolated-backend only')
     const clientIp = `127.${randomInt(1, 255)}.${randomInt(1, 255)}.${randomInt(1, 255)}`
     let firstLockoutBody: { error?: string; retry_after_s?: number } | null = null
     const statusCounts = { '401': 0, '429': 0, other: 0 }
@@ -90,23 +95,16 @@ test.describe('analyst share-login', () => {
 // Folded from e2e/pages/share-login.spec.ts
 // ═══════════════════════════════════════════════════════════════════════════
 
-function isLocalPlaywrightTarget(baseURL?: string): boolean {
-  const raw = baseURL || process.env.PLAYWRIGHT_BASE_URL || 'http://127.0.0.1:3002'
-  try {
-    const { hostname } = new URL(raw)
-    return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1' || hostname === '[::1]'
-  } catch {
-    return false
-  }
-}
-
 test.describe('Analyst Share Login Page Contract (/share-login)', () => {
   test.beforeEach(async ({ request, baseURL }) => {
-    test.skip(
-      !isLocalPlaywrightTarget(baseURL),
-      'Skipping destructive share state reset against non-local PLAYWRIGHT_BASE_URL',
-    )
     await request.post('/api/admin/share/stop').catch(() => {})
+    const target = new URL(baseURL || 'http://127.0.0.1:13004')
+    await request.post('/api/admin/share/start', {
+      data: {
+        public_endpoint: `https://${target.host}`,
+        forward_port: Number(target.port) || 13004,
+      },
+    })
   })
 
   test('1. Route accessibility, card layout mounting & footer environment indicator', async ({ page }) => {

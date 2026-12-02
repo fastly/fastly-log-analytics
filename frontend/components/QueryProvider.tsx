@@ -8,13 +8,14 @@ import dynamic from 'next/dynamic'
 import { usePathname } from 'next/navigation'
 import { useReportWebVitals } from 'next/web-vitals'
 import { NuqsAdapter } from 'nuqs/adapters/next/app'
-import { hydrateFilterStoreFromUrl } from '@/lib/utils'
+import { getInitialDocumentSearch, hydrateFilterStoreFromUrl } from '@/lib/utils'
 import { getApiBase } from '@/lib/api'
 import { useBootstrap } from '@/hooks/useBootstrap'
 import { useServiceStore } from '@/stores/filterStore'
 import { useTimezoneStore } from '@/stores/filterStore'
 import { useDebugStore } from '@/stores/filterStore'
 import { setActiveServiceCookie } from '@/lib/utils'
+import { publishCloudService } from '@/lib/cloud-engine/readiness'
 
 // Reload-loop breaker (defense-in-depth).
 //
@@ -64,13 +65,18 @@ function clearHistory() {
   }
 }
 
+function currentLoadKey(): string {
+  const pathname = window.location.pathname
+  return pathname + (getInitialDocumentSearch(pathname) ?? window.location.search)
+}
+
 // Record one document load. Called from subscribe() (once per mount); the
 // snapshot below re-reads sessionStorage after subscription, so the freshly
 // recorded load is reflected without a manual notification.
 function recordLoad() {
   try {
     const now = Date.now()
-    const path = window.location.pathname
+    const path = currentLoadKey()
     const recent = readHistory().filter((e) => now - e.t < WINDOW_MS)
     recent.push({ t: now, path })
     sessionStorage.setItem(STORAGE_KEY, JSON.stringify(recent))
@@ -88,7 +94,7 @@ function subscribe() {
 function getClientSnapshot(): boolean {
   try {
     const now = Date.now()
-    const path = window.location.pathname
+    const path = currentLoadKey()
     const recent = readHistory().filter((e) => now - e.t < WINDOW_MS)
     return recent.filter((e) => e.path === path).length >= THRESHOLD
   } catch {
@@ -195,6 +201,11 @@ export function StoreHydrator() {
       }
     }
 
+    publishCloudService(useServiceStore.getState().activeServiceId)
+    const unsubscribeService = useServiceStore.subscribe((state, previous) => {
+      if (state.activeServiceId !== previous.activeServiceId) publishCloudService(state.activeServiceId)
+    })
+
     // Timezone: rehydrate the persisted mode/zone, then re-resolve the
     // live system zone on every mount while mode is 'system'. Doing this
     // post-mount means it never contradicts the server's deterministic
@@ -210,6 +221,7 @@ export function StoreHydrator() {
         /* keep whatever's already in state */
       }
     }
+    return unsubscribeService
   }, [])
 
   return null
@@ -356,7 +368,7 @@ export default function QueryProvider({ children, dehydratedState }: QueryProvid
         // CORS preflight failure used to fan one user click into 4
         // identical /api/sessions POSTs visible in HAR.
         //
-        // E-5 (audit): 503 with err.busy = true (DuckDB pool saturation)
+        // E-5 (audit): 503 with err.busy = true (query pool saturation)
         // gets one extra retry (3 total) because the failure mode is
         // explicitly transient — the backend is telling us "try again
         // shortly" rather than "this is broken". Exponential backoff

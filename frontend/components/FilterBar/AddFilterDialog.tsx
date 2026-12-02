@@ -20,7 +20,7 @@ import { TokenAutocomplete, useCommonFilterFields } from './TokenAutocomplete'
 export const addFilterSchema = z.object({
   field: z.string().min(1),
   value: z.string().min(1),
-  mode: z.enum(['include', 'exclude']),
+  mode: z.enum(['include', 'exclude', '~', '!~', '>', '<', '>=', '<=']),
 })
 
 export type AddFilterValues = z.infer<typeof addFilterSchema>

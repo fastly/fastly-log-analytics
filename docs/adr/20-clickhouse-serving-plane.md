@@ -6,7 +6,7 @@
 > [!NOTE]
 > **Architectural Context & Evolution (v3.0):**
 > - **Prototype Rejection vs. Final High-Scale Architecture:** This ADR documents the rejection of an early experimental *runtime hybrid dispatcher* that attempted to run ClickHouse alongside DuckLake in standard workloads.
-> - **Evolution into ADR-21 ([ADR-21](21-high-scale-serving-architecture.md)):** The lessons learned from this prototype led directly to the formal separation of two explicit deployment modes: `DEPLOYMENT_MODE=standard` (DuckDB + DuckLake) and `DEPLOYMENT_MODE=high_scale` (dedicated ClickHouse ingest and serving tier micro-batching directly to ClickHouse and FOS archive Parquet).
+> - **Evolution into ADR-21 ([ADR-21](21-high-scale-serving-architecture.md)):** The lessons learned from this prototype informed the unified High-Scale architecture: ClickHouse serving, PostgreSQL metadata and ingest control, and FOS archive Parquet across Docker Compose and Kubernetes deployments. The former `standard` / `high_scale` mode split was retired.
 
 ## Measured decision
 
@@ -203,7 +203,8 @@ Capture at least 30 requests after warm-up, with dataset size, fixed query
 corpus, concurrency, achieved throughput, p50/p95/p99, errors, ingest lag, and
 freshness. Compare the same data watermark and report caching behavior.
 
-ADR-18's single-backend deployment constraint remains in force. This proposal
+ADR-18's single-backend deployment constraint remains in force for this rejected prototype. This proposal
 does not establish horizontal serving scalability, ClickHouse replication,
 or million-request-per-second capacity. The failed measured latency gate
 requires rejection rather than promotion; the terminal decision above records it.
+The former `DEPLOYMENT_MODE=standard` path and DuckLake were retired. [ADR-21](21-high-scale-serving-architecture.md) defines the unified High-Scale serving and ingest architecture used by Docker Compose and Kubernetes deployments; the separate Cloud edition uses Fastly Compute, Fastly Stores, FOS, and browser analytics.

@@ -2,14 +2,12 @@ from __future__ import annotations
 
 import gzip
 import json
-import logging
 import math
 import os
 import pathlib
 import random
 import re
 import subprocess
-import time
 import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
@@ -18,19 +16,16 @@ from email.policy import default
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
+from urllib.parse import urlencode
 
 import httpx
 import pytest
-import structlog
-from structlog.testing import capture_logs
 
 import backend.high_scale.archive as disk_sampler
 from backend.config import ClickHouseConfig
 from backend.core.clickhouse import ClickHouseClient
 from backend.core.rum_ingest import extract_metrics_from_faro_payload
-from backend.cron.jobs import metric_snapshots
-from backend.cron.jobs.metric_snapshots import _run_metric_snapshot, _sample_high_scale_disk
 from backend.high_scale import cmcd as hs_cmcd
 from backend.high_scale import sessions as hs_sessions
 from backend.high_scale.archive import (
@@ -40,16 +35,12 @@ from backend.high_scale.archive import (
     ArchiveSourceObject,
     ArchiveState,
     ClickHousePublication,
-    ExportManager,
-    ExportState,
     HighScaleBatch,
     HighScaleConfig,
     InMemoryBatchManifestStore,
     PartialInsert,
     PublicationStatus,
-    ServiceProfile,
     ServingWatermark,
-    StorageProfile,
     VolumeStats,
     _rows_for_domain,
     build_batch_id_from_manifest_id,
@@ -58,7 +49,6 @@ from backend.high_scale.archive import (
     build_rum_event_id,
     build_topology_profile,
     evaluate_disk_state,
-    recommend_retention,
     row_matches_serving_domain,
     validate_archive_transition,
     write_batch_archive_checkpoint,
@@ -89,7 +79,6 @@ from backend.models.analytics import (
 from backend.models.common import FilterSpec
 from backend.repositories.insights import registry
 from backend.repositories.query import MAX_QUERY_ROWS
-from backend.utils.remote_access import _is_blocked_path
 
 
 def identity(ordinal: int = 0, **overrides: Any) -> dict[str, Any]:
@@ -228,6 +217,7 @@ def test_origin_projection_schema_is_bounded_and_mergeable() -> None:
         assert f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS latency_sk_v Array(Float64)" in sql
 
 
+@pytest.mark.no_postgres
 def test_performance_projection_schema_covers_waterfall_and_scatter() -> None:
     sql = (Path(__file__).parents[2] / "backend/high_scale/sql/performance_schema.sql").read_text()
     for required in (
@@ -242,11 +232,17 @@ def test_performance_projection_schema_covers_waterfall_and_scatter() -> None:
         "sample_key UInt64",
         "origin_ms Float64",
         "edge_ms Float64",
+        "semantic_version UInt8 DEFAULT 1",
+        "latency_sk_v",
+        "latency_sk_w",
         "publication_state",
         "TTL bucket_start",
         "ReplicatedMergeTree",
     ):
         assert required in sql
+    assert "ALTER TABLE performance_minute_dimensions ADD COLUMN IF NOT EXISTS latency_sk_v Array(Float64)" in sql
+    assert "ALTER TABLE performance_minute_dimensions ADD COLUMN IF NOT EXISTS latency_sk_w Array(UInt32)" in sql
+    assert "ALTER TABLE performance_scatter_samples ADD COLUMN IF NOT EXISTS semantic_version UInt8 DEFAULT 1" in sql
     assert sql.count("CREATE TABLE IF NOT EXISTS") == 3
 
 
@@ -561,7 +557,190 @@ def test_decode_normalizes_rum_fields_and_querystring_fallback(
         assert res.events[0][k] == v
 
 
-def test_decode_expands_faro_rum_body_matching_standard_mode_parity() -> None:
+@pytest.mark.no_postgres
+def test_compact_beacon_decodes_page_vitals_resource_timings_and_errors() -> None:
+    """The tracker both editions ship batches a page view into `m=`, `r=` and `e=` lists."""
+    from backend.high_scale.archive.clickhouse_batch import _DOMAIN_COLUMNS
+
+    record = {
+        "ts_ms": 1794052800123,
+        "service_id": "svc",
+        "fastly_req_id": "beaconid",
+        "url": (
+            "/rum-beacon?cid=c%2C1&p=%2Fshop%2Fa%3Ab&sr=1&esr=0.5&rsr=0.5"
+            "&m=lcp:1234.5:needs-improvement,page_load:1503:,broken::"
+            "&r=rid00001:%2Fimg%2Fhero.jpg:850,rid00002:%2Fvideo%2Fseg1.ts:2000,:%2Fno-id.js:5"
+            "&e=Boom%3A%20x%7Cy|app.js|10|5"
+        ),
+        "asn": 7922,
+        "pop": "CDG",
+        "country": "FR",
+    }
+    payload = gzip.compress(json.dumps(record, separators=(",", ":")).encode())
+
+    def rows_for(domain: str) -> list[dict[str, Any]]:
+        result = decode_source_object(_source(domain, "raw/rum/compact.gz"), payload, transform_version="normalize.v1")
+        assert result.quarantined_rows == 0
+        batch = HighScaleBatch("compact", "svc", domain, "1", result.events)
+        return [
+            dict(zip(_DOMAIN_COLUMNS[domain], row, strict=True))
+            for row in _rows_for_domain(batch, "00000000-0000-0000-0000-000000000001")
+        ]
+
+    vitals = rows_for("rum_vitals")
+    assert [row["metric_name"] for row in vitals] == ["lcp", "page_load", "ttlb", "ttlb"]
+    assert [row["metric_value"] for row in vitals] == [1234.5, 1503.0, 850.0, 2000.0]
+    assert [row["metric_rating"] for row in vitals] == ["needs-improvement", "", "", ""]
+    # A resource timing carries the edge request ID of the request it measured, not the beacon's.
+    assert [row["req_id"] for row in vitals] == ["beaconid", "beaconid", "rid00001", "rid00002"]
+    assert [row["resource_url"] for row in vitals] == ["", "", "/img/hero.jpg", "/video/seg1.ts"]
+    assert [row["sample_rate"] for row in vitals] == [1.0, 1.0, 0.5, 0.5]
+    assert all(row["pathname"] == "/shop/a:b" and row["client_id"] == "c,1" for row in vitals)
+    assert all(row["asn"] == "7922" and row["pop"] == "CDG" and row["country"] == "FR" for row in vitals)
+    assert all(row["event_timestamp"] == datetime(2026, 11, 7, 12, 0, 0, 123000, tzinfo=UTC) for row in vitals)
+    assert len({row["event_id"] for row in vitals}) == 4
+
+    errors = rows_for("rum_errors")
+    assert [(row["error_message"], row["error_file"], row["error_line"], row["error_col"]) for row in errors] == [
+        ("Boom: x|y", "app.js", 10, 5)
+    ]
+    assert errors[0]["sample_rate"] == 0.5 and errors[0]["req_id"] == "beaconid"
+
+
+@pytest.mark.parametrize("domain", ["rum_vitals", "rum_errors"])
+@pytest.mark.parametrize(
+    ("encoding", "identity_source"),
+    [
+        ("flat", "fastly_req_id"),
+        ("flat", "req_id"),
+        ("flat", "req"),
+        ("query", "req"),
+        ("url", "req"),
+        ("batch", "req"),
+        ("body", "fastly_req_id"),
+        ("body", "req"),
+        ("body_object", "fastly_req_id"),
+        ("encoded_body", "fastly_req_id"),
+        ("fallback_body", "req"),
+    ],
+)
+def test_rum_receipt_identity_survives_decode_and_http_insert(domain: str, encoding: str, identity_source: str) -> None:
+    from backend.high_scale.archive.clickhouse_batch import _DOMAIN_COLUMNS
+
+    req_id = "run-20261106-seq-000042/é+final"
+    record: dict[str, Any] = {"timestamp": "2026-11-06T12:00:00Z", "rum_cid": "session-not-request"}
+    params = [("cid", "session-not-request")]
+    if domain == "rum_vitals":
+        fields = {"rum_metric_name": "LCP", "rum_metric_value": "123.5"}
+        body = {"measurements": [{"type": "web-vitals", "values": {"lcp": 123.5, "cls": 0.02}}]}
+    else:
+        fields = {"rum_error_message": "boom", "rum_error_file": "app.js"}
+        body = {"exceptions": [{"value": "boom"}, {"value": "another error"}]}
+    if encoding == "flat":
+        record.update(fields)
+    elif encoding in {"query", "url", "batch", "fallback_body"}:
+        params.extend(fields.items())
+        if encoding == "batch":
+            params.extend(fields.items())
+        if encoding == "fallback_body":
+            record["rum_body"] = "{truncated"
+    else:
+        record["rum_body"] = body if encoding == "body_object" else json.dumps(body)
+        if encoding == "encoded_body":
+            record["rum_body"] = json.dumps(record["rum_body"])
+    if identity_source == "req":
+        params.append(("req", req_id))
+    else:
+        record[identity_source] = req_id
+        params.append(("req", "different-query-identity"))
+        if identity_source == "req_id":
+            record["fastly_req_id"] = "different-logged-identity"
+    record["url" if encoding == "url" else "rum_raw_query"] = "/beacon?" + urlencode(params)
+    payload = gzip.compress(json.dumps(record, separators=(",", ":")).encode())
+    source = _source(domain, "raw/rum/receipt.gz")
+    result = decode_source_object(source, payload, transform_version="normalize.v1")
+    replay = decode_source_object(source, payload, transform_version="normalize.v1")
+    expected_count = 2 if encoding in {"batch", "body", "body_object", "encoded_body"} else 1
+    assert result.quarantined_rows == 0 and result.accepted_rows == expected_count
+    assert [event["req_id"] for event in result.events] == [req_id] * expected_count
+    assert [event["event_id"] for event in result.events] == [event["event_id"] for event in replay.events]
+    assert len({event["event_id"] for event in result.events}) == expected_count
+    assert all(event["client_id"] == "session-not-request" for event in result.events)
+    assert all(json.loads(event["raw_json"]) == record for event in result.events)
+    batch = HighScaleBatch("receipt", "svc", domain, "1", result.events)
+    rows = [
+        dict(zip(_DOMAIN_COLUMNS[domain], row, strict=True))
+        for row in _rows_for_domain(batch, "00000000-0000-0000-0000-000000000001")
+    ]
+    assert [row["req_id"] for row in rows] == [req_id] * expected_count
+    assert all(row["request_event_id"] is None for row in rows)
+    sent: list[tuple[str, list[list[Any]]]] = []
+
+    def transport(request: httpx.Request) -> httpx.Response:
+        sent.append((request.url.params["query"], [json.loads(line) for line in request.content.splitlines()]))
+        return httpx.Response(200)
+
+    client = ClickHouseClient(
+        ClickHouseConfig(host="localhost", port=8123, database="default", user="default", password=""),
+        transport=httpx.MockTransport(transport),
+    )
+    table = "rum_vitals_facts" if domain == "rum_vitals" else "rum_error_facts"
+    try:
+        client.insert_rows(
+            table,
+            list(_DOMAIN_COLUMNS[domain]),
+            _rows_for_domain(batch, "00000000-0000-0000-0000-000000000001"),
+        )
+    finally:
+        client.close()
+    assert len(sent) == 1
+    sql, wire_rows = sent[0]
+    wire_columns = re.findall(r"`([^`]+)`", sql)[1:]
+    wire_records = [dict(zip(wire_columns, row, strict=True)) for row in wire_rows]
+    assert [row["req_id"] for row in wire_records] == [req_id] * expected_count
+    assert all(row["client_id"] == "session-not-request" and row["request_event_id"] is None for row in wire_records)
+
+
+@pytest.mark.parametrize("domain", ["rum_vitals", "rum_errors"])
+@pytest.mark.parametrize("identity_fields", [{}, {"fastly_req_id": None}, {"req_id": None}, {"req_id": ""}])
+def test_legacy_rum_receipt_identity_stays_empty_in_decode_and_projection(
+    domain: str, identity_fields: dict[str, Any]
+) -> None:
+    from backend.high_scale.archive.clickhouse_batch import _DOMAIN_COLUMNS
+
+    record = {
+        "timestamp": "2026-11-06T12:00:00Z",
+        "rum_cid": "not-a-receipt",
+        **(
+            {"rum_metric_name": "LCP", "rum_metric_value": 1.0}
+            if domain == "rum_vitals"
+            else {"rum_error_message": "boom"}
+        ),
+        **identity_fields,
+    }
+    result = decode_source_object(
+        _source(domain, "raw/rum/legacy.gz"),
+        gzip.compress(json.dumps(record).encode()),
+        transform_version="normalize.v1",
+    )
+    assert result.accepted_rows == 1 and result.events[0]["req_id"] == ""
+    for event in (
+        result.events[0],
+        {k: v for k, v in result.events[0].items() if k != "req_id"},
+        {**result.events[0], "req_id": None},
+    ):
+        batch = HighScaleBatch("legacy", "svc", domain, "1", (event,))
+        row = dict(
+            zip(
+                _DOMAIN_COLUMNS[domain],
+                _rows_for_domain(batch, "00000000-0000-0000-0000-000000000001")[0],
+                strict=True,
+            )
+        )
+        assert row["req_id"] == "" and row["request_event_id"] is None
+
+
+def test_decode_expands_faro_rum_body_matching_canonical_parity() -> None:
     faro_payload = {
         "meta": {
             "browser": {"name": "Firefox", "mobile": True},
@@ -651,7 +830,7 @@ def test_decode_expands_faro_rum_body_matching_standard_mode_parity() -> None:
         assert len(ch_tuples) == expected_len and len({row[1] for row in ch_tuples}) == expected_len
 
 
-def test_decode_expands_batched_querystring_matching_standard_mode_parity() -> None:
+def test_decode_expands_batched_querystring_matching_canonical_parity() -> None:
     batched_url = (
         "/rum-beacon?service_id=svc"
         "&rum_metric_name=FCP&rum_metric_value=450&rum_metric_rating=good"
@@ -718,6 +897,103 @@ def test_decode_expands_batched_querystring_matching_standard_mode_parity() -> N
         and row_matches_serving_domain("rum_errors", ev)
         for ev in errors_result.events
     )
+
+
+@pytest.mark.no_postgres
+def test_decode_skips_truncated_trailing_querystring_metric_and_preserves_top_level_error() -> None:
+    truncated_url_no_val = (
+        "/rum-beacon?service_id=svc"
+        "&rum_metric_name=event_faro_rum_demo_view&rum_metric_value=1&rum_metric_rating="
+        "&rum_metric_name=ttfb&rum_metric_value=126.3&rum_metric_rating=good"
+        "&rum_metric_name=connection_duration&rum_metric_value=25.7&rum_metric_rating=good"
+        "&rum_metric_name=request_duration&"
+    )
+    truncated_url_mid_key_with_err = (
+        "/rum-beacon?service_id=svc"
+        "&rum_metric_name=inp&rum_metric_value=16&rum_metric_rating=good"
+        "&rum_metric_name=interaction_time&rum_metric_value=1268.4&rum_metric_rating=good"
+        "&rum_metric_name=presentation_delay&rum_metric_value=14.7&rum_metric_rating=good"
+        "&rum_metric_name=input_delay&rum_metric"
+    )
+    truncated_url_empty_val = (
+        "/rum-beacon?service_id=svc"
+        "&rum_metric_name=lcp&rum_metric_value=208&rum_metric_rating=good"
+        "&rum_metric_name=cls&rum_metric_value="
+    )
+
+    rec1 = {
+        "timestamp": "2026-11-24T15:38:10+0000",
+        "url": truncated_url_no_val,
+        "rum_cid": "194f5955",
+        "rum_pathname": "/rum-demo/page3",
+        "rum_error_message": "",
+    }
+    res1 = decode_source_object(
+        _source("rum_vitals", "raw/rum/trunc1.zst"),
+        (json.dumps(rec1) + "\n").encode(),
+        transform_version="normalize.v1",
+    )
+    assert (res1.decoded_rows, res1.accepted_rows, res1.quarantined_rows) == (1, 3, 0)
+    assert [(e["metric_name"], e["metric_value"]) for e in res1.events] == [
+        ("event_faro_rum_demo_view", 1.0),
+        ("ttfb", 126.3),
+        ("connection_duration", 25.7),
+    ]
+
+    rec2 = {
+        "timestamp": "2026-11-24T15:36:52+0000",
+        "url": truncated_url_mid_key_with_err,
+        "rum_cid": "06d97818",
+        "rum_pathname": "/rum-demo/",
+        "rum_error_message": "Uncaught RangeError: Maximum call stack size exceeded",
+        "rum_error_file": "app.js",
+        "rum_error_line": "12",
+        "rum_error_col": "4",
+    }
+    res2_vitals = decode_source_object(
+        _source("rum_vitals", "raw/rum/trunc2.zst"),
+        (json.dumps(rec2) + "\n").encode(),
+        transform_version="normalize.v1",
+    )
+    assert (res2_vitals.decoded_rows, res2_vitals.accepted_rows, res2_vitals.quarantined_rows) == (1, 3, 0)
+    assert [(e["metric_name"], e["metric_value"]) for e in res2_vitals.events] == [
+        ("inp", 16.0),
+        ("interaction_time", 1268.4),
+        ("presentation_delay", 14.7),
+    ]
+    res2_errors = decode_source_object(
+        _source("rum_errors", "raw/rum/trunc2.zst"),
+        (json.dumps(rec2) + "\n").encode(),
+        transform_version="normalize.v1",
+    )
+    assert (res2_errors.decoded_rows, res2_errors.accepted_rows, res2_errors.quarantined_rows) == (1, 1, 0)
+    assert res2_errors.events[0]["error_message"] == "Uncaught RangeError: Maximum call stack size exceeded"
+
+    rec3 = {
+        "timestamp": "2026-11-24T15:37:00+0000",
+        "url": truncated_url_empty_val,
+        "rum_cid": "cid-3",
+    }
+    res3 = decode_source_object(
+        _source("rum_vitals", "raw/rum/trunc3.zst"),
+        (json.dumps(rec3) + "\n").encode(),
+        transform_version="normalize.v1",
+    )
+    assert (res3.decoded_rows, res3.accepted_rows, res3.quarantined_rows) == (1, 1, 0)
+    assert [(e["metric_name"], e["metric_value"]) for e in res3.events] == [("lcp", 208.0)]
+
+    # Non-trailing corrupted metric value must still be quarantined (fail-closed)
+    rec_bad = {
+        "timestamp": "2026-11-24T15:37:00+0000",
+        "url": "/rum-beacon?service_id=svc&rum_metric_name=lcp&rum_metric_value=broken&rum_metric_name=cls&rum_metric_value=0.05",
+        "rum_cid": "cid-bad",
+    }
+    res_bad = decode_source_object(
+        _source("rum_vitals", "raw/rum/bad.zst"),
+        (json.dumps(rec_bad) + "\n").encode(),
+        transform_version="normalize.v1",
+    )
+    assert (res_bad.accepted_rows, res_bad.quarantined_rows) == (0, 1)
 
 
 def test_decode_source_object_supports_zstd_frames_and_rejects_corrupt_zstd() -> None:
@@ -811,6 +1087,7 @@ def _schema() -> str:
             r"ReplicatedReplacingMergeTree\(([^)]+)\)\s*\('[^']+',\s*'[^']+'\)", r"ReplacingMergeTree(\1)", text
         )
         text = re.sub(r"ReplicatedMergeTree\([^;]*?\)", "MergeTree()", text)
+        text = re.sub(r"ReplicatedSummingMergeTree\([^;]*?\)", "SummingMergeTree()", text)
         parts.append(re.sub(r"\nTTL [^;]*;", ";", text))
     return "\n".join(parts)
 
@@ -911,6 +1188,46 @@ def _make_client(seed: str) -> ClickHouseClient:
     )
 
 
+@_CH_SKIP
+def test_rum_receipt_identity_schema_upgrade_preserves_legacy_rows_and_is_idempotent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from backend.high_scale.archive import clickhouse_batch
+
+    installed: list[str] = []
+    monkeypatch.setattr(clickhouse_batch, "get_clickhouse_client", lambda: SimpleNamespace(execute=installed.append))
+    clickhouse_batch.install_clickhouse_schema()
+    clickhouse_batch.install_clickhouse_schema()
+    rum_statements = [
+        sql
+        for sql in installed
+        if re.match(r"(?:CREATE TABLE IF NOT EXISTS|ALTER TABLE) rum_(?:vitals|error)_facts\b", sql)
+    ]
+    creates = [sql for sql in rum_statements if sql.startswith("CREATE TABLE")]
+    legacy_schema = [re.sub(r"\s+req_id String,", "", sql) for sql in creates[:2]]
+    legacy_schema = [re.sub(r"\nTTL .*", "", sql) for sql in legacy_schema]
+    seed = ";\n".join(legacy_schema) + ";\n"
+    for table in ("rum_vitals_facts", "rum_error_facts"):
+        seed += f"INSERT INTO {table} (client_id) VALUES ('legacy-session');\n"
+    seed += ";\n".join(rum_statements) + ";\n"
+    for table in ("rum_vitals_facts", "rum_error_facts"):
+        seed += f"INSERT INTO {table} (client_id, req_id) VALUES ('new-session', 'run-seq-42-not-a-uuid');\n"
+    client = _make_client(seed)
+    try:
+        rows = client.execute(
+            "SELECT * FROM (SELECT 'vitals' AS domain, client_id, req_id, request_event_id FROM rum_vitals_facts "
+            "UNION ALL SELECT 'errors', client_id, req_id, request_event_id FROM rum_error_facts "
+            ") ORDER BY domain, client_id"
+        )
+    finally:
+        client.close()
+    assert rows == [
+        {"domain": domain, "client_id": cid, "req_id": req_id, "request_event_id": None}
+        for domain in ("errors", "vitals")
+        for cid, req_id in (("legacy-session", ""), ("new-session", "run-seq-42-not-a-uuid"))
+    ]
+
+
 @pytest.fixture
 def fixture() -> Iterator[_Fixture]:
     yield _Fixture()
@@ -1002,7 +1319,7 @@ def traffic(fixture: _Fixture) -> _Fixture:
                 window[0] + timedelta(minutes=index),
                 "/login",
                 ip="198.51.100.8",
-                cookie_session=f"s{index}",
+                edge_sid=f"s{index}",
                 status=200,
             )
         )
@@ -1052,7 +1369,7 @@ def traffic(fixture: _Fixture) -> _Fixture:
         status=200, ost=200, cache="HIT", elapsed=120000, ottfb=60000, oconnect_ms=30, oretries=1, oip="192.0.2.99",
         ua="Mozilla/5.0", referer="https://example.com/", method="GET", p_type="residential", c_type="broadband",
         c_speed="fast", transport="quic", pop="SJC", server_region="us-west", ja3="j3", ja4="j4", tls_ciphers_sha="abc",
-        cookie_session="cs", asn=64510, metro=807, city="San Jose", region="CA", delivery_rate=1000000, resp_bytes=2048,
+        edge_sid="cs", asn=64510, metro=807, city="San Jose", region="CA", delivery_rate=1000000, resp_bytes=2048,
         req_header_bytes=400, conn_requests=3, tcp_rtt=20000, lat=37.3, lon=-121.9, ploss=0.0, rtt_var=1000, retrans=0,
         ttl=3600, hits=1, age=10, edge="1", rid="r1", prid="", resp_header_content_encoding="gzip", waf_sig="XSS",
     )  # fmt: skip
@@ -1141,6 +1458,22 @@ def test_sessions_group_stitch_count_and_flag_availability(
     assert result["has_rtt"] is True and result["has_ja4"] is True and result["has_cmcd"] is False
     past_the_end = sessions_endpoint(service, SessionsRequest(limit=2, page=99), start, end)  # type: ignore[arg-type]
     assert past_the_end["sessions"] == [] and past_the_end["total"] == result["total"]
+
+
+@pytest.mark.no_postgres
+def test_sessions_page_sql_uses_deterministic_tie_ordering() -> None:
+    client = MagicMock()
+    client.execute.return_value = []
+    service = SimpleNamespace(service_id="svc", client=client)
+    result = sessions_endpoint(
+        service,  # type: ignore[arg-type]
+        SessionsRequest(limit=2, sort_by="req_count", sort_dir="desc"),
+        (NOW - timedelta(hours=1)).isoformat(),
+        NOW.isoformat(),
+    )
+    assert result["sessions"] == []
+    page_sql = next(call.args[0] for call in client.execute.call_args_list if "sessions:page" in call.args[0])
+    assert "ORDER BY req_count DESC, ip ASC, ja4 ASC, session_start ASC, session_end ASC" in page_sql
 
 
 @_CH_SKIP
@@ -1450,6 +1783,129 @@ def test_publication_attempt_with_mismatched_row_count_rejected() -> None:
     assert manifest is not None and manifest.status is PublicationStatus.PENDING and manifest.visible_rows == 0
 
 
+@pytest.mark.no_postgres
+def test_clickhouse_batch_accepts_ttl_evicted_expired_rows_and_still_rejects_fresh_partial_insert() -> None:
+    from backend.high_scale.archive.clickhouse_batch import ClickHouseBatchAdapter
+
+    now = datetime.now(UTC)
+    ttl_cutoff = now - timedelta(days=30)
+
+    class TtlEnforcingFakeHttpClient:
+        def __init__(self, *, drop_extra_fresh: int = 0) -> None:
+            self.drop_extra_fresh = drop_extra_fresh
+            self.publications: dict[str, dict[str, Any]] = {}
+            self.rows_by_batch: dict[str, list[tuple[Any, ...]]] = {}
+            self.deleted_batches: list[str] = []
+
+        def insert_rows(self, table: str, columns: list[str], rows: list[tuple[Any, ...]]) -> None:
+            if table == "high_scale_batch_publications":
+                for r in rows:
+                    rec = dict(zip(columns, r, strict=True))
+                    self.publications[str(rec["batch_id"])] = rec
+                return
+            ts_idx = columns.index("event_timestamp")
+            bid_idx = columns.index("batch_id")
+            kept: list[tuple[Any, ...]] = []
+            for r in rows:
+                ts = r[ts_idx]
+                if isinstance(ts, datetime) and ts <= ttl_cutoff:
+                    continue
+                kept.append(r)
+            if self.drop_extra_fresh > 0:
+                kept = kept[: max(0, len(kept) - self.drop_extra_fresh)]
+            for r in kept:
+                self.rows_by_batch.setdefault(str(r[bid_idx]), []).append(r)
+
+        def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            params = params or {}
+            if "FROM high_scale_batch_publications" in sql:
+                rec = self.publications.get(str(params.get("batch_id")))
+                return [rec] if rec is not None else []
+            if "SELECT count() AS row_count" in sql:
+                bid = str(params.get("batch_id"))
+                return [{"row_count": len(self.rows_by_batch.get(bid, []))}]
+            return []
+
+        def delete_batch_rows(self, table: str, batch_id: str) -> None:
+            self.deleted_batches.append(batch_id)
+            self.rows_by_batch.pop(batch_id, None)
+
+    def _vital_row(idx: int, ts: datetime) -> dict[str, Any]:
+        return {
+            "event_id": f"00000000-0000-4000-8000-{idx:012d}",
+            "timestamp": ts.isoformat(),
+            "source_object_key": f"raw/rum/old-{idx}.log.gz",
+            "source_object_version": "v1",
+            "line_ordinal": idx,
+            "transform_version": "normalize.v1",
+            "client_id": "cid-1",
+            "metric_name": "lcp",
+            "metric_value": 100.0 + idx,
+            "metric_rating": "good",
+            "pathname": "/",
+        }
+
+    # Case A: All rows older than 30d TTL -> ClickHouse evicts all rows -> marks VISIBLE with 0 visible_rows
+    fake_a = TtlEnforcingFakeHttpClient()
+    pub_a = ClickHousePublication(InMemoryBatchManifestStore(), ClickHouseBatchAdapter(fake_a))  # type: ignore[arg-type]
+    expired_batch = HighScaleBatch(
+        batch_id="batch-all-expired",
+        service_id="svc-ttl",
+        domain="rum_vitals",
+        generation="1",
+        rows=tuple(_vital_row(i, now - timedelta(days=60)) for i in range(3)),
+    )
+    res_a = pub_a.publish(expired_batch)
+    assert res_a.status is PublicationStatus.VISIBLE and res_a.rows_visible == 0 and res_a.duplicate is False
+    assert fake_a.deleted_batches == []
+    # Replay must remain idempotent
+    res_a2 = pub_a.publish(expired_batch)
+    assert res_a2.status is PublicationStatus.VISIBLE and res_a2.rows_visible == 0 and res_a2.duplicate is True
+
+    # Case B: Mixed 30d boundary batch (2 expired + 3 fresh) -> 3 survive -> VISIBLE with 3 rows_visible
+    fake_b = TtlEnforcingFakeHttpClient()
+    pub_b = ClickHousePublication(InMemoryBatchManifestStore(), ClickHouseBatchAdapter(fake_b))  # type: ignore[arg-type]
+    mixed_batch = HighScaleBatch(
+        batch_id="batch-mixed-ttl",
+        service_id="svc-ttl",
+        domain="rum_vitals",
+        generation="1",
+        rows=(
+            _vital_row(1, now - timedelta(days=35)),
+            _vital_row(2, now - timedelta(days=35)),
+            _vital_row(3, now - timedelta(hours=1)),
+            _vital_row(4, now - timedelta(hours=1)),
+            _vital_row(5, now - timedelta(hours=1)),
+        ),
+    )
+    res_b = pub_b.publish(mixed_batch)
+    assert res_b.status is PublicationStatus.VISIBLE and res_b.rows_visible == 3
+    assert fake_b.deleted_batches == []
+
+    # Case C: Mixed batch where a fresh row ALSO goes missing -> fail-closed PartialInsert!
+    fake_c = TtlEnforcingFakeHttpClient(drop_extra_fresh=1)
+    pub_c = ClickHousePublication(InMemoryBatchManifestStore(), ClickHouseBatchAdapter(fake_c))  # type: ignore[arg-type]
+    with pytest.raises(PartialInsert) as exc_c:
+        pub_c.publish(mixed_batch)
+    assert exc_c.value.rows_inserted == 2
+    assert len(fake_c.deleted_batches) == 1
+
+    # Case D: All fresh rows where ClickHouse drops everything -> fail-closed PartialInsert(0)!
+    fake_d = TtlEnforcingFakeHttpClient(drop_extra_fresh=3)
+    pub_d = ClickHousePublication(InMemoryBatchManifestStore(), ClickHouseBatchAdapter(fake_d))  # type: ignore[arg-type]
+    fresh_batch = HighScaleBatch(
+        batch_id="batch-fresh-dropped",
+        service_id="svc-ttl",
+        domain="rum_vitals",
+        generation="1",
+        rows=tuple(_vital_row(i, now - timedelta(hours=1)) for i in range(3)),
+    )
+    with pytest.raises(PartialInsert) as exc_d:
+        pub_d.publish(fresh_batch)
+    assert exc_d.value.rows_inserted == 0
+    assert len(fake_d.deleted_batches) == 1
+
+
 def test_query_filters_visible_state_and_ignores_pending_rows() -> None:
     client = MagicMock()
     client.execute.return_value = [
@@ -1529,51 +1985,9 @@ def test_topology_profiles() -> None:
         build_topology_profile("unknown-production")
 
 
-def test_export_is_bounded_and_completes() -> None:
-    manager = ExportManager(max_workers=1, max_rows=2, max_bytes=100)
-    try:
-        job_id = manager.submit("job-1", [{"id": 1}, {"id": 2}], lambda row: str(row["id"]).encode())
-        job = manager.wait(job_id)
-        assert job.state is ExportState.COMPLETED and job.rows_written == 2 and job.payload == b"1\n2\n"
-    finally:
-        manager.shutdown()
-
-
-def test_export_rejects_row_limit_and_duplicate_job() -> None:
-    manager = ExportManager(max_workers=1, max_rows=1, max_bytes=100)
-    try:
-        manager.submit("job-1", [{"id": 1}], lambda row: b"1")
-        with pytest.raises(ValueError, match="already exists"):
-            manager.submit("job-1", [{"id": 1}], lambda row: b"1")
-        job_id = manager.submit("job-2", [{"id": 1}, {"id": 2}], lambda row: b"x")
-        assert manager.wait(job_id).state is ExportState.FAILED
-    finally:
-        manager.shutdown()
-
-
-def test_export_can_be_cancelled() -> None:
-    manager = ExportManager(max_workers=1, max_rows=1000, max_bytes=100_000)
-    try:
-        job_id = manager.submit("job-1", range(1000), lambda row: (time.sleep(0.001), b"x")[1])
-        time.sleep(0.01)
-        assert manager.cancel(job_id) is True and manager.wait(job_id).state is ExportState.CANCELLED
-    finally:
-        manager.shutdown()
-
-
 def test_high_scale_config_validation() -> None:
     with pytest.raises(ValueError, match="ClickHouse"):
-        HighScaleConfig(True, None, None, None).validate()
-    HighScaleConfig(False, None, None, None).validate()
-
-
-def test_retention_recommendation_preserves_disk_reserve_and_accounts_for_fields() -> None:
-    rec = recommend_retention(ServiceProfile(100_000, 900), StorageProfile(10 * 1024**4))
-    assert rec.hot_days == 1.0 and rec.warm_days >= rec.hot_days
-
-    narrow = recommend_retention(ServiceProfile(100_000, 100), StorageProfile(10**11))
-    wide = recommend_retention(ServiceProfile(200_000, 600), StorageProfile(10**11))
-    assert wide.hot_days < narrow.hot_days
+        HighScaleConfig(None, None, None).validate()
 
 
 # ── Merged from test_registry_bootstrap.py ──
@@ -1659,9 +2073,18 @@ def test_register_high_scale_services_rejects_empty_secret_and_missing_env_servi
     with pytest.raises(ValueError, match="high-scale cursor secret is required"):
         _reg_svc(cursor_secret=b"")
 
-    monkeypatch.setenv("HIGH_SCALE_ENABLED", "1")
     monkeypatch.delenv("HIGH_SCALE_SERVICE_IDS", raising=False)
+    monkeypatch.delenv("HIGH_SCALE_CURSOR_SECRET", raising=False)
     with pytest.raises(ValueError, match="HIGH_SCALE_SERVICE_IDS"):
+        register_high_scale_services_from_environment(HighScaleServiceRegistry(), client=FakeClickHouse())
+
+
+@pytest.mark.no_postgres
+def test_environment_registration_requires_cursor_secret(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HIGH_SCALE_SERVICE_IDS", "svc")
+    monkeypatch.delenv("HIGH_SCALE_CURSOR_SECRET", raising=False)
+
+    with pytest.raises(ValueError, match="HIGH_SCALE_CURSOR_SECRET"):
         register_high_scale_services_from_environment(HighScaleServiceRegistry(), client=FakeClickHouse())
 
 
@@ -1678,7 +2101,6 @@ def test_register_high_scale_services_cold_tier_wiring() -> None:
 
 
 def test_environment_registration_wires_and_degrades_cold_tier(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("HIGH_SCALE_ENABLED", "1")
     monkeypatch.setenv("HIGH_SCALE_SERVICE_IDS", "svc")
     monkeypatch.setenv("HIGH_SCALE_CURSOR_SECRET", "local-test-secret")
 
@@ -1723,10 +2145,6 @@ def _reset_sampler() -> Iterator[None]:
     disk_sampler.reset_for_tests()
 
 
-def _history(metric: str) -> list[dict[str, Any]]:
-    return metric_snapshots.get_batch(since=datetime.now(UTC) - timedelta(hours=1)).get(metric, [])
-
-
 def test_sampler_reads_real_volume_stats_and_one_batch_floor(monkeypatch: pytest.MonkeyPatch) -> None:
     probe = _FakeClickHouse(free_fraction=0.12)
     snapshot = disk_sampler.sample_disk_state(probe)
@@ -1758,55 +2176,12 @@ def test_mode_transitions_are_logged_once_each(monkeypatch: pytest.MonkeyPatch) 
     assert changes[-1][0] == "warning"
 
 
-def test_metric_snapshot_tick_high_scale_vs_standard_and_probe_failure() -> None:
-    probe = _FakeClickHouse(free_fraction=0.12)
-    with (
-        patch("backend.config.is_high_scale_mode", return_value=True),
-        patch("backend.core.clickhouse.get_clickhouse_client", return_value=probe),
-    ):
-        _run_metric_snapshot()
-    assert probe.calls == 1
-    assert _history("high_scale_disk_mode_level")[-1]["value"] == 2.0
-    assert _history("high_scale_disk_free_fraction")[-1]["value"] == pytest.approx(0.12, abs=1e-3)
-
-    disk_sampler.reset_for_tests()
-    with (
-        patch("backend.config.is_high_scale_mode", return_value=False),
-        patch("backend.core.clickhouse.get_clickhouse_client") as get_client,
-    ):
-        assert _sample_high_scale_disk() == 0
-        _run_metric_snapshot()
-    get_client.assert_not_called()
-    assert disk_sampler.latest_disk_snapshot() is None
-
-    class _Down:
-        def storage_health(self) -> dict:
-            raise RuntimeError("clickhouse unavailable")
-
-    with (
-        capture_logs() as logs,
-        patch("backend.config.is_high_scale_mode", return_value=True),
-        patch("backend.core.clickhouse.get_clickhouse_client", return_value=_Down()),
-    ):
-        assert _sample_high_scale_disk() == 0
-    assert any(e["event"] == "high_scale.disk_sample_failed" and e["error_kind"] == "RuntimeError" for e in logs)
-    assert disk_sampler.latest_disk_snapshot() is None
-
-
 def test_health_snapshot_disk_states(client: Any) -> None:
-    with patch("backend.config.is_high_scale_mode", return_value=False):
-        assert "high_scale" not in client.get("/api/admin/health-snapshot").json()
-
-    with patch("backend.config.is_high_scale_mode", return_value=True):
-        assert client.get("/api/admin/health-snapshot").json()["high_scale"]["disk"] is None
+    assert client.get("/api/admin/health-snapshot").json()["high_scale"]["disk"] is None
 
     probe = _FakeClickHouse(free_fraction=0.09)
-    with (
-        patch("backend.config.is_high_scale_mode", return_value=True),
-        patch("backend.core.clickhouse.get_clickhouse_client", return_value=probe),
-    ):
-        _run_metric_snapshot()
-        resp = client.get("/api/admin/health-snapshot")
+    disk_sampler.sample_disk_state(probe)
+    resp = client.get("/api/admin/health-snapshot")
     assert resp.status_code == 200
     disk = resp.json()["high_scale"]["disk"]
     assert disk["mode"] == "emergency" and disk["free_fraction"] == pytest.approx(0.09, abs=1e-3)
@@ -1840,116 +2215,95 @@ def test_disk_guard_rejects_free_bytes_above_total() -> None:
         VolumeStats(total_bytes=100, free_bytes=200, one_batch_bytes=0)
 
 
-def test_retention_recommendation_bounds_and_validation() -> None:
-    low = recommend_retention(ServiceProfile(1_000, 500.0), StorageProfile(1 << 40))
-    high = recommend_retention(ServiceProfile(1_000_000, 500.0), StorageProfile(1 << 40))
-    assert low.hot_days > high.hot_days
-    assert recommend_retention(ServiceProfile(1, 500.0), StorageProfile(1 << 40)).hot_days == 1.0
-    assert recommend_retention(ServiceProfile(1, 500.0), StorageProfile(1 << 50)).warm_days == 30.0
-    constrained = recommend_retention(ServiceProfile(1_000_000, 500.0), StorageProfile(1 << 30))
-    assert constrained.hot_days >= 0.0 and constrained.warm_days >= constrained.hot_days
-    with pytest.raises(ValueError, match="events_per_second"):
-        recommend_retention(ServiceProfile(0, 500.0), StorageProfile(1 << 40))
+@pytest.mark.no_postgres
+def test_request_schema_defines_dimension_projection_and_hourly_rollup_mv() -> None:
+    request_sql = (SQL_ROOT / "request_schema.sql").read_text()
+    assert "ALTER TABLE request_aggregates ADD PROJECTION IF NOT EXISTS proj_by_dimension" in request_sql
+    assert "CREATE TABLE IF NOT EXISTS request_aggregates_1h" in request_sql
+    assert "ReplicatedSummingMergeTree" in request_sql
+    assert "ORDER BY (service_id, dimension, bucket_start, value, batch_id)" in request_sql
+    assert "CREATE MATERIALIZED VIEW IF NOT EXISTS request_aggregates_1h_mv" in request_sql
+    assert "CREATE TABLE IF NOT EXISTS request_insight_hourly_v2_repair" in request_sql
+    assert "ReplicatedReplacingMergeTree(repair_generation)" in request_sql
+    assert "CREATE TABLE IF NOT EXISTS request_insight_hourly_v2_repair_marker" in request_sql
+    assert "CREATE VIEW IF NOT EXISTS request_insight_hourly_v2_effective" in request_sql
+    assert "r.repair_generation = m.repair_generation" in request_sql
+    assert "batch_id UUID DEFAULT toUUID('00000000-0000-0000-0000-000000000000')" in request_sql
+    assert (
+        "ADD COLUMN IF NOT EXISTS batch_id UUID DEFAULT toUUID('00000000-0000-0000-0000-000000000000')" in request_sql
+    )
+    assert "sum(request_count) AS request_count" in request_sql
+    assert (
+        "ADD COLUMN IF NOT EXISTS `_cf_cache` LowCardinality(String) MATERIALIZED custom_fields['cache']" in request_sql
+    )
+    rewritten = _schema()
+    assert "SummingMergeTree()" in rewritten and "ReplicatedSummingMergeTree" not in rewritten
 
 
-_PATH = "/api/admin/high-scale/retention-recommendation"
+@pytest.mark.no_postgres
+def test_high_scale_control_schema_has_no_trailing_comma_before_closing_parenthesis() -> None:
+    from backend.high_scale.postgres_control import SCHEMA_DDL
+
+    assert not re.search(r",\s*\);", SCHEMA_DDL)
 
 
-def _cfg(retention_days: int | None = None) -> dict[str, Any]:
-    cfg: dict[str, Any] = {"service_id": "svc-hs", "provisioning": {"cron_sync": {}}}
-    if retention_days is not None:
-        cfg["provisioning"]["cron_sync"]["data_retention_days"] = retention_days
-    return cfg
+@pytest.mark.no_postgres
+def test_high_scale_schema_owns_membership_and_frontier_invalidation() -> None:
+    from backend.core.metadata.pg_schema import pg_schema_statements
+    from backend.high_scale.postgres_control import SCHEMA_DDL
+
+    assert "high_scale_sync_migration_membership" in SCHEMA_DDL
+    assert "SELECT high_scale_sync_migration_membership()" not in SCHEMA_DDL
+    assert any("SELECT high_scale_sync_migration_membership()" in sql for sql in pg_schema_statements())
+    assert "high_scale_invalidate_request_frontier" in SCHEMA_DDL
+    assert "high_scale_source_objects_frontier_trigger" in SCHEMA_DDL
+    assert "high_scale_publication_manifests_frontier_trigger" in SCHEMA_DDL
 
 
-def _get(client: Any, cfg: dict[str, Any] | None, **params: Any) -> Any:
-    query = {"service_id": "svc-hs", "events_per_second": 1000, **params}
-    with (
-        patch("backend.config.is_high_scale_mode", return_value=True),
-        patch("backend.config.load_config", return_value=cfg),
+@pytest.mark.no_postgres
+def test_every_service_config_revision_path_uses_membership_transaction() -> None:
+    source = (Path(__file__).parents[2] / "backend" / "config.py").read_text()
+    for function_name in (
+        "_upsert_config_json",
+        "delete_config",
+        "record_deployed_config",
+        "rollback_deployed_config",
     ):
-        return client.get(_PATH, params=query)
+        start = source.index(f"def {function_name}(")
+        next_function = source.find("\ndef ", start + 1)
+        body = source[start:] if next_function < 0 else source[start:next_function]
+        assert "_membership_revision_transaction" in body
 
 
-def test_recommendation_endpoint_matches_pure_function_and_overrides(client: Any) -> None:
-    resp = _get(client, _cfg(), total_bytes=_TB, average_row_bytes=800)
-    assert resp.status_code == 200
-    body = resp.json()
-    expected = recommend_retention(ServiceProfile(1000, 800), StorageProfile(_TB))
-    assert body["recommended_hot_days"] == pytest.approx(expected.hot_days)
-    assert body["recommended_warm_days"] == pytest.approx(expected.warm_days)
-    assert body["reasoning"] == expected.reasoning and body["volume_total_source"] == "request"
-    assert body["source"] == "recommendation" and body["effective_retention_days"] == pytest.approx(expected.warm_days)
+def test_clickhouse_client_rewrites_materialized_custom_fields_in_select_and_where() -> None:
+    def _handler(request: httpx.Request) -> httpx.Response:
+        body = request.content.decode("utf-8", errors="ignore")
+        if "FROM system.columns" in body:
+            return httpx.Response(200, json={"data": [{"cnt": 77}]})
+        if "FROM system.mutations" in body:
+            return httpx.Response(200, json={"data": [{"cnt": 0}]})
+        return httpx.Response(200, json={"data": []})
 
-    over7 = _get(client, _cfg(retention_days=7), total_bytes=_TB).json()
-    assert (over7["source"], over7["explicit_retention_days"], over7["effective_retention_days"]) == (
-        "override",
-        7,
-        7.0,
+    ch = ClickHouseClient(
+        ClickHouseConfig(host="localhost", port=8123, database="fastly_log_analytics", user="default", password=""),
+        transport=httpx.MockTransport(_handler),
     )
-    assert over7["recommended_warm_days"] > 0
+    ch._enable_cf_rewrite_in_tests = True
+    ch._mat_cf_ready_override = True
 
-    over0 = _get(client, _cfg(retention_days=0), total_bytes=_TB).json()
-    assert (over0["source"], over0["explicit_retention_days"], over0["effective_retention_days"]) == (
-        "override",
-        0,
-        None,
+    rewritten_q = ch.rewrite_publication_fence(
+        "SELECT custom_fields['ua'] AS ua, count() FROM request_facts "
+        "WHERE service_id={service_id:String} AND custom_fields[{f0_k:String}] IN {f0_v:Array(String)} GROUP BY ua",
+        {"service_id": "svc", "f0_k": "cache", "f0_v": ["MISS"]},
     )
+    assert "`_cf_ua` AS ua" in rewritten_q
+    assert "`_cf_cache` IN {f0_v:Array(String)}" in rewritten_q
 
-
-def test_recommendation_endpoint_sampled_volume_and_error_cases(client: Any) -> None:
-    assert _get(client, _cfg()).status_code == 409
-    assert _get(client, _cfg()).json()["detail"]["error"] == "high_scale_volume_unknown"
-
-    class _Probe:
-        def storage_health(self) -> dict:
-            return {"disk_total": 2 * _TB, "disk_free": _TB}
-
-    disk_sampler.sample_disk_state(_Probe())
-    sampled = _get(client, _cfg()).json()
-    assert sampled["volume_total_bytes"] == 2 * _TB and sampled["volume_total_source"] == "sampled"
-
-    with patch("backend.config.is_high_scale_mode", return_value=False):
-        r_disabled = client.get(_PATH, params={"service_id": "svc-hs", "events_per_second": 1000, "total_bytes": _TB})
-    assert r_disabled.status_code == 404 and r_disabled.json()["detail"]["error"] == "high_scale_not_enabled"
-
-    r_missing = _get(client, None, service_id="nope", events_per_second=1, total_bytes=_TB)
-    assert r_missing.status_code == 404 and r_missing.json()["detail"]["error"] == "service_not_found"
-
-    assert _get(client, _cfg(), total_bytes=_TB, events_per_second=0).status_code == 422
-
-
-def test_recommendation_is_logged_and_never_writes_config(client: Any, caplog: pytest.LogCaptureFixture) -> None:
-    assert _is_blocked_path(_PATH) is True
-    with (
-        patch("backend.config.is_high_scale_mode", return_value=True),
-        patch("backend.config.load_config", return_value=_cfg()),
-        patch("backend.config.save_config") as save,
-    ):
-        resp = client.get(_PATH, params={"service_id": "svc-hs", "events_per_second": 1000, "total_bytes": _TB})
-    assert resp.status_code == 200
-    save.assert_not_called()
-
-    processors = structlog.get_config()["processors"]
-    caplog.clear()
-    try:
-        structlog.configure(processors=list(processors))
-        with caplog.at_level(logging.INFO):
-            assert _get(client, _cfg(retention_days=14), total_bytes=_TB).status_code == 200
-    finally:
-        structlog.configure(processors=processors)
-
-    events = [
-        record.msg
-        for record in caplog.records
-        if isinstance(record.msg, dict) and record.msg.get("event") == "high_scale.retention_recommended"
-    ]
-    assert len(events) == 1
-    ev = events[0]
-    assert (ev["service_id"], ev["source"], ev["explicit_retention_days"]) == ("svc-hs", "override", 14)
-    assert (ev["events_per_second"], ev["average_row_bytes"], ev["volume_total_bytes"], ev["volume_total_source"]) == (
-        1000,
-        500,
-        _TB,
-        "request",
+    rewritten_where = ch.rewrite_publication_fence(
+        "service_id = {service_id:String} AND custom_fields[{f0_k:String}] IN {f0_v:Array(String)}",
+        {"service_id": "svc", "f0_k": "status", "f0_v": ["500", "502"]},
     )
+    assert "`_cf_status` IN {f0_v:Array(String)}" in rewritten_where
+
+    raw_map_select = "SELECT custom_fields FROM request_facts WHERE service_id={service_id:String}"
+    assert ch.rewrite_publication_fence(raw_map_select, {"service_id": "svc"}) == raw_map_select

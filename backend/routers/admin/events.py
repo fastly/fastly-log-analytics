@@ -12,11 +12,11 @@ from typing import Any, cast
 from fastapi import Depends, HTTPException, Query, Request
 from sse_starlette.sse import EventSourceResponse
 
-import backend.celery_app as celery_status_sampler
-from backend.celery_app import publisher as sync_status_publisher
+import backend.ingest_status as ingest_status_sampler
 from backend.core.request_context import get_service_id
 from backend.cron.scheduler import compute_sync_status_cached
 from backend.cron.scheduler import publisher as cron_runs_publisher
+from backend.ingest_status import publisher as sync_status_publisher
 from backend.utils.router_utils import make_error
 from backend.utils.sse import iter_with_disconnect_ping, sse_response
 
@@ -28,11 +28,12 @@ logger = logging.getLogger(__name__)
 _ORIG_COMPUTE_SYNC_STATUS_CACHED = compute_sync_status_cached
 _ORIG_SAMPLE_SYSTEM_METRICS_CACHED = sample_system_metrics_cached
 
-_ADMIN_EVENT_CHANNELS = frozenset({"sync-status", "cron-runs", "system-metrics", "share", "celery-status"})
+_ADMIN_EVENT_CHANNELS = frozenset({"sync-status", "cron-runs", "system-metrics", "share", "ingest-status"})
 
 _METRICS_SAMPLE_INTERVAL_SECONDS = 10.0
 _SHARE_SAMPLE_INTERVAL_SECONDS = 10.0
-_CELERY_SAMPLE_INTERVAL_SECONDS = 5.0
+_INGEST_STATUS_SAMPLE_INTERVAL_SECONDS = 5.0
+_SYNC_STATUS_SAMPLE_INTERVAL_SECONDS = 5.0
 
 _FANIN_MAXSIZE = 16
 
@@ -73,13 +74,40 @@ def _resolve_metrics_sampler() -> Any:
     return sample_system_metrics_cached
 
 
+async def _safe_sample_sync_status(service_id: str) -> dict[str, Any] | None:
+    try:
+        res: dict[str, Any] | None = await asyncio.to_thread(_resolve_sync_status_fn(), service_id)
+        return res
+    except Exception:
+        logger.exception("sync-status sample failed; will retry next tick")
+        return None
+
+
 async def _sync_status_feeder(q: asyncio.Queue[dict[str, Any]], service_id: str) -> None:
     fn = _resolve_sync_status_fn()
     initial = await asyncio.to_thread(fn, service_id)
     if initial is not None:
         _offer(q, {"channel": "sync-status", "data": initial})
-    async for payload in sync_status_publisher.subscribe(service_id):
-        _offer(q, {"channel": "sync-status", "data": payload})
+    last_payload = initial
+
+    async def _poll_loop() -> None:
+        nonlocal last_payload
+        while True:
+            await asyncio.sleep(_SYNC_STATUS_SAMPLE_INTERVAL_SECONDS)
+            payload = await _safe_sample_sync_status(service_id)
+            if payload is not None and payload != last_payload:
+                _offer(q, {"channel": "sync-status", "data": payload})
+                last_payload = payload
+
+    poll_task = asyncio.ensure_future(_poll_loop())
+    try:
+        async for payload in sync_status_publisher.subscribe(service_id):
+            if payload != last_payload:
+                _offer(q, {"channel": "sync-status", "data": payload})
+                last_payload = payload
+    finally:
+        poll_task.cancel()
+        await asyncio.gather(poll_task, return_exceptions=True)
 
 
 async def _cron_runs_feeder(q: asyncio.Queue[dict[str, Any]], service_id: str) -> None:
@@ -103,22 +131,22 @@ async def _system_metrics_feeder(q: asyncio.Queue[dict[str, Any]], service_id: s
             last_payload = payload
 
 
-async def _celery_status_feeder(q: asyncio.Queue[dict[str, Any]]) -> None:
+async def _ingest_status_feeder(q: asyncio.Queue[dict[str, Any]]) -> None:
     last_payload = None
     try:
-        last_payload = await celery_status_sampler.sample_celery_status_cached()
-        _offer(q, {"channel": "celery-status", "data": last_payload})
+        last_payload = await ingest_status_sampler.sample_ingest_status_cached()
+        _offer(q, {"channel": "ingest-status", "data": last_payload})
     except Exception:
-        logger.exception("celery-status initial sample failed; will retry next tick")
+        logger.exception("ingest-status initial sample failed; will retry next tick")
     while True:
-        await asyncio.sleep(_CELERY_SAMPLE_INTERVAL_SECONDS)
+        await asyncio.sleep(_INGEST_STATUS_SAMPLE_INTERVAL_SECONDS)
         try:
-            payload = await celery_status_sampler.sample_celery_status_cached()
+            payload = await ingest_status_sampler.sample_ingest_status_cached()
         except Exception:
-            logger.exception("celery-status sample failed; will retry next tick")
+            logger.exception("ingest-status sample failed; will retry next tick")
             continue
         if payload != last_payload:
-            _offer(q, {"channel": "celery-status", "data": payload})
+            _offer(q, {"channel": "ingest-status", "data": payload})
             last_payload = payload
 
 
@@ -165,8 +193,8 @@ async def admin_events_stream(
             feeders.append(asyncio.ensure_future(_system_metrics_feeder(out_q, service_id)))
         if "share" in wanted:
             feeders.append(asyncio.ensure_future(_share_feeder(out_q)))
-        if "celery-status" in wanted:
-            feeders.append(asyncio.ensure_future(_celery_status_feeder(out_q)))
+        if "ingest-status" in wanted:
+            feeders.append(asyncio.ensure_future(_ingest_status_feeder(out_q)))
         if service_id:
             if "sync-status" in wanted:
                 feeders.append(asyncio.ensure_future(_sync_status_feeder(out_q, service_id)))

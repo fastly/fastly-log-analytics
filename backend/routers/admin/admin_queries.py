@@ -14,6 +14,7 @@ from typing import Any
 from fastapi import Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 
+from backend.config import SCORER_RATE_FIELDS
 from backend.core import metadata as _meta_mod
 from backend.core.request_context import get_service_id, get_source, require_admin
 from backend.core.request_telemetry import query_registry
@@ -29,7 +30,6 @@ from backend.models.analytics import (
     ActiveQueryRow,
     CancelResponse,
     QueryMonitorConfigResponse,
-    SlowQueriesClearResponse,
     SlowQueriesCountResponse,
     SlowQueriesResponse,
     SnapshotResponse,
@@ -38,6 +38,7 @@ from backend.models.analytics import (
 from backend.models.common import OkResponse
 from backend.utils.bounded_cache import BoundedTTLCache
 from backend.utils.bounded_cache import CacheRegistry as _CacheRegistry
+from backend.utils.csv_sanitization import sanitize_csv_cell as _sanitize_csv_cell
 from backend.utils.rate_limit import SlidingWindowLimiter
 from backend.utils.router_utils import (
     make_error,
@@ -83,6 +84,9 @@ class _CancelHistoryCache(BoundedTTLCache[str, deque[float]]):
         with _cancel_limiter._lock:
             _cancel_limiter._events.clear()
             _cancel_limiter._locks.clear()
+            _cancel_limiter._saturated.clear()
+            _cancel_limiter._single_hit_keys.clear()
+            _cancel_limiter._overflow_locked_until = 0.0
 
 
 _cancel_history: BoundedTTLCache = _CancelHistoryCache(maxsize=1024, ttl_seconds=60.0)
@@ -178,7 +182,7 @@ def list_persisted_slow_queries(
     since_hours: int = Query(24, ge=1, le=24 * 30),
     threshold_ms: float = Query(100.0, ge=0.0),
     kind: str | None = Query(None, pattern="^(analyst|admin|cron|system)$"),
-    db_type: str | None = Query(None, pattern="^(DuckDB|Postgres|ClickHouse)$"),
+    db_type: str | None = Query(None, pattern="^(Postgres|ClickHouse)$"),
     sort: str = Query("recent", pattern="^(recent|duration)$"),
     limit: int = Query(200, ge=1, le=2000),
 ) -> SlowQueriesResponse:
@@ -236,34 +240,6 @@ def list_persisted_slow_queries(
     if use_cache:
         _SLOW_QUERIES_CACHE.set(cache_key, resp)
     return resp
-
-
-@router.delete(
-    "/admin/slow-queries",
-    response_model=SlowQueriesClearResponse,
-    tags=["admin", "query-monitor"],
-    dependencies=[Depends(require_admin)],
-)
-def clear_persisted_slow_queries(
-    request: Request,
-    service_id: str = Depends(get_service_id),
-) -> SlowQueriesClearResponse:
-    """Clear persisted slow-SQL history for *service_id* and record an audit entry."""
-    _ensure_enabled()
-    service_id = require_service_id(service_id)
-    _SLOW_QUERIES_CACHE.clear()
-    deleted = _meta_mod.clear_slow_queries(service_id)
-    admin_id = _admin_id_from_request(request)
-    try:
-        _meta_mod.record_audit(
-            service_id,
-            "slow_queries_cleared",
-            {"deleted": deleted, "admin_id": admin_id},
-            actor=admin_id,
-        )
-    except Exception:
-        logger.warning("slow_queries_cleared audit write failed", exc_info=True)
-    return SlowQueriesClearResponse(deleted=deleted, service_id=service_id)
 
 
 @router.get(
@@ -362,9 +338,26 @@ def update_usage_logging_settings(body: UsageLoggingUpdateBody) -> UsageLoggingC
         "class_a_rate_per_1k",
         "class_b_rate_per_10k",
         "cdn_egress_rate_per_gb",
+        "cdn_request_rate_per_10k",
         "storage_rate_per_gb_month",
         "min_billed_days",
     )
+    # Session-scoring Compute and KV rates; zero is valid (e.g. no vCPU rounding or a contract with no KV charge).
+    for fld in SCORER_RATE_FIELDS:
+        if fld not in updates:
+            continue
+        try:
+            n = float(updates[fld])
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(
+                status_code=400,
+                detail={"error": f"{fld} must be a non-negative number", "field": fld},
+            ) from exc
+        if not (n >= 0):
+            raise HTTPException(
+                status_code=400,
+                detail={"error": f"{fld} must be a non-negative number", "field": fld},
+            )
     for fld in numeric_fields:
         if fld not in updates:
             continue
@@ -573,18 +566,13 @@ def usage_log_export(
                     row["status"],
                     row["count"] if "count" in row.keys() else 1,
                 ]
-                writer.writerow(
-                    [
-                        f"'{v}" if isinstance(v, str) and v.lstrip().startswith(("=", "+", "-", "@")) else v
-                        for v in row_data
-                    ]
-                )
+                writer.writerow([_sanitize_csv_cell(v) for v in row_data])
             buf.seek(0)
             yield buf.read()
             buf.seek(0)
             buf.truncate(0)
 
-    headers = {"Content-Disposition": "attachment; filename=usage_log.csv"}
+    headers = {"Content-Disposition": 'attachment; filename="usage_log.csv"'}
     return StreamingResponse(generate(), media_type="text/csv", headers=headers)
 
 
@@ -608,36 +596,9 @@ def purge_usage_log_endpoint(source: dict[str, Any] = Depends(get_source)) -> Ok
 )
 def get_system_jobs_endpoint() -> Any:
     """Return status and schedule info for global background jobs."""
-    from backend.cron.scheduler import get_scheduler, get_system_job_status
+    from backend.cron.scheduler import get_system_jobs_snapshot
 
-    statuses = get_system_job_status()
-    result = []
-    job_labels = {
-        "bot_data_refresh": "Bot Data Refresh",
-        "rdns_enrichment": "rDNS Enrichment",
-        "share_audit_purge": "Share Audit Purge",
-    }
-    sched = get_scheduler()
-    for job_id, label in job_labels.items():
-        entry = {
-            "id": job_id,
-            "name": label,
-            "next_run_at": None,
-            **statuses.get(job_id, {"last_run_at": None, "status": None, "duration_s": None, "detail": ""}),
-        }
-        if sched is not None:
-            try:
-                job = sched.get_job(job_id)
-            except Exception:
-                job = None
-            next_run = getattr(job, "next_run_time", None) if job else None
-            if next_run:
-                from backend.utils.date_utils import iso_z
-
-                entry["next_run_at"] = iso_z(next_run)
-        result.append(entry)
-
-    return SystemJobsResponse.with_telemetry(jobs=result)
+    return SystemJobsResponse.with_telemetry(jobs=get_system_jobs_snapshot())
 
 
 _CacheRegistry.register("routers.admin_queries._cancel_history", _cancel_history)

@@ -218,22 +218,3 @@ def count_slow_queries(
         (service_id, since_utc, threshold_ms),
     ).fetchone()
     return int(row["n"] or 0)
-
-
-def clear_slow_queries(service_id: str) -> int:
-    """Delete all persisted slow-query rows for *service_id*."""
-    global _flush_timer
-    _flush_all(only_service=service_id)
-    con = get_con(service_id)
-    cur = con.execute(
-        "DELETE FROM slow_queries WHERE service_id = ?",
-        (service_id,),
-    )
-    con.commit()
-    with _buffer_lock:
-        _buffer.pop(service_id, None)
-        if not _buffer and _flush_timer is not None:
-            _flush_timer.cancel()
-            _flush_timer = None
-            setattr(sys.modules[__name__], "_flush_timer", None)
-    return int(cur.rowcount or 0)

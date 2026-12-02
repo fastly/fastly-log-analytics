@@ -19,7 +19,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import MagicMock, patch
 from uuid import UUID, uuid4
 
-import duckdb
 import httpx
 import pytest
 from psycopg_pool import ConnectionPool
@@ -259,6 +258,7 @@ def response(rows=None):
     )
 
 
+@pytest.mark.no_postgres
 def test_allowlisted_tables_and_columns():
     for table in (
         "origin_minute_summary",
@@ -299,6 +299,7 @@ def test_allowlisted_tables_and_columns():
         "origin_ms",
         "edge_ms",
         "cache",
+        "semantic_version",
     ):
         assert column in ch.CLICKHOUSE_HIGH_SCALE_COLUMNS
     assert {"country", "asn", "cmcd"} <= ch.CLICKHOUSE_TABLE_COLUMNS["cmcd_projection_facts"]
@@ -349,6 +350,7 @@ def test_parameters_are_bound_not_interpolated_or_in_url(clients):
     assert seen[0].url.params["query_id"] != seen[1].url.params["query_id"]
 
 
+@pytest.mark.no_postgres
 def test_internal_ddl_and_insert_and_delete(clients, settings):
     sql = f"CREATE TABLE IF NOT EXISTS {ch.CLICKHOUSE_FACT_TABLE} (service_id String) ENGINE = Memory"
     assert (
@@ -395,14 +397,36 @@ def test_internal_ddl_and_insert_and_delete(clients, settings):
     assert clients(handler).insert_rows(ch.CLICKHOUSE_FACT_TABLE, columns, [r]) is None
     clients(lambda _: pytest.fail("HTTP called for empty batch")).insert_rows(ch.CLICKHOUSE_FACT_TABLE, ["country"], [])
 
-    seen = {}
-    clients(lambda req: seen.update(query_form(req)) or httpx.Response(200, content=b"")).delete_batch_rows(
-        "request_facts", "123e4567-e89b-12d3-a456-426614174000"
-    )
-    assert seen["query"] == [
-        "ALTER TABLE `request_facts` DELETE WHERE batch_id={batch_id:UUID} SETTINGS mutations_sync=2"
+    seen: list[dict] = []
+    rollup_installed = [True]
+
+    def delete_handler(req):
+        form = query_form(req)
+        if "system.tables" in form["query"][0]:
+            return httpx.Response(200, json={"data": [{"n": int(rollup_installed[0])}]})
+        seen.append(form)
+        return httpx.Response(200, content=b"")
+
+    client = clients(delete_handler)
+    client.delete_batch_rows("request_facts", "123e4567-e89b-12d3-a456-426614174000")
+    assert [form["query"] for form in seen] == [
+        ["ALTER TABLE `request_facts` DELETE WHERE batch_id={batch_id:UUID} SETTINGS mutations_sync=2"],
+        ["ALTER TABLE `request_insight_hourly` DELETE WHERE batch_id={batch_id:UUID} SETTINGS mutations_sync=2"],
+        ["ALTER TABLE `request_insight_hourly_v2` DELETE WHERE batch_id={batch_id:UUID} SETTINGS mutations_sync=2"],
     ]
-    assert seen["param_batch_id"] == ["123e4567-e89b-12d3-a456-426614174000"]
+    assert all(form["param_batch_id"] == ["123e4567-e89b-12d3-a456-426614174000"] for form in seen)
+    seen.clear()
+    # Before the rollup schema is installed, retry cleanup must still succeed on request_facts alone.
+    rollup_installed[0] = False
+    client.delete_batch_rows("request_facts", "123e4567-e89b-12d3-a456-426614174000")
+    assert [form["query"] for form in seen] == [
+        ["ALTER TABLE `request_facts` DELETE WHERE batch_id={batch_id:UUID} SETTINGS mutations_sync=2"]
+    ]
+    seen.clear()
+    client.delete_batch_rows("rum_vitals_facts", "123e4567-e89b-12d3-a456-426614174000")
+    assert [form["query"] for form in seen] == [
+        ["ALTER TABLE `rum_vitals_facts` DELETE WHERE batch_id={batch_id:UUID} SETTINGS mutations_sync=2"]
+    ]
 
 
 @pytest.mark.parametrize("table", ["arbitrary_table", "system.users", "logs; DROP TABLE logs", "`logs`", ""])
@@ -517,6 +541,7 @@ def test_active_query_monitor_pool_acquisition_and_close(clients):
         c.execute("SELECT 1")
 
 
+@pytest.mark.no_postgres
 def test_statistics_and_client_phases_and_section_identity(clients, monkeypatch):
     events = []
     monkeypatch.setattr(ch.logger, "info", lambda event, **kw: events.append((event, kw)))
@@ -689,11 +714,13 @@ def test_app_lifecycle_initializes_probes_and_always_closes(monkeypatch, failure
         patch("backend.main._enforce_data_dir_mounted"),
         patch("backend.main._enforce_proxy_headers_configured"),
         patch("backend.core.metadata.base.ensure_pg_schema"),
-        patch("backend.config.validate_deployment_mode"),
-        patch("backend.utils.telemetry.start_proxy_server"),
+        patch(
+            "backend.main.register_high_scale_services_from_environment",
+            side_effect=RuntimeError("startup") if failure == "startup" else None,
+            return_value=(),
+        ),
         patch("backend.utils.tunnel.get_tunnel_manager"),
         patch("backend.main._bounded_scheduler_shutdown"),
-        patch("backend.core.duckdb.close_all_connections"),
         patch("backend.core.clickhouse.get_clickhouse_client", return_value=c) as initialize,
         patch("backend.core.clickhouse.close_clickhouse_client") as close,
     ):
@@ -705,10 +732,6 @@ def test_app_lifecycle_initializes_probes_and_always_closes(monkeypatch, failure
                 if failure == "serving":
                     raise RuntimeError("serving failure")
 
-        if failure == "startup":
-            monkeypatch.setattr(
-                main, "register_high_scale_services_from_environment", MagicMock(side_effect=RuntimeError("startup"))
-            )
         if failure:
             with pytest.raises((RuntimeError, ch.ClickHouseError)):
                 asyncio.run(run_lifespan())
@@ -820,15 +843,22 @@ def test_summary_headers_and_settings_and_credential_redaction(clients, monkeypa
         assert recorded[-1]["rows_read"] == 10 and recorded[-1]["bytes_read"] == 100
 
 
+@pytest.mark.no_postgres
 def test_query_settings_and_credential_redaction(clients):
     filters = "{'request_facts': 'service_id = \\'svc\\''}"
     seen = []
     clients(lambda req: (seen.append(req), response([{"n": 1}]))[1]).execute(
         "SELECT 1 AS n",
-        settings={"additional_table_filters": filters, "max_result_rows": "11", "result_overflow_mode": "break"},
+        settings={
+            "additional_table_filters": filters,
+            "max_result_rows": "11",
+            "result_overflow_mode": "break",
+            "insert_deduplication_token": "repair-token",
+        },
     )
     params = seen[0].url.params
     assert params["additional_table_filters"] == filters and params["max_result_rows"] == "11"
+    assert params["insert_deduplication_token"] == "repair-token"
 
     for name in ("readonly", "max_memory_usage", "max_execution_time", "query_id", "database", "not_a_setting"):
         with pytest.raises(ValueError, match="setting"):
@@ -843,6 +873,62 @@ def test_query_settings_and_credential_redaction(clients):
     finally:
         telemetry._QUERIES.reset(token)
     assert "hunter2-super-secret" not in recorded and "BY '[REDACTED]'" in recorded
+
+
+@pytest.mark.no_postgres
+def test_query_registry_receives_normalized_redacted_sql_without_query_id(clients, monkeypatch):
+    registered: list[tuple[str, str, str | None]] = []
+    monkeypatch.setattr(
+        ch.query_registry,
+        "register",
+        lambda db_type, sql, *, service_id=None, con=None, pool_slot=None: (
+            registered.append((db_type, sql, service_id)) or 1
+        ),
+    )
+    monkeypatch.setattr(ch.query_registry, "deregister", lambda qid, **kw: None)
+
+    c = clients(lambda _req: response([{"ok": 1}]))
+    c.execute("  SELECT count() FROM request_facts WHERE service_id = {service_id:String}  ", {"service_id": "svc-1"})
+    c.execute("ALTER USER `u` IDENTIFIED WITH sha256_password BY 'top-secret-pw' DEFAULT DATABASE `d`")
+    c.insert_rows(ch.CLICKHOUSE_FACT_TABLE, ["country"], [("US",)])
+
+    assert len(registered) == 3
+    assert registered[0][0] == "ClickHouse"
+    assert registered[0][1] == "SELECT count() FROM request_facts WHERE service_id = {service_id:String}"
+    assert "query_id=" not in registered[0][1]
+    assert "top-secret-pw" not in registered[1][1] and "BY '[REDACTED]'" in registered[1][1]
+    assert "query_id=" not in registered[1][1]
+    assert registered[2][1].startswith("INSERT INTO `log_facts`") and "query_id=" not in registered[2][1]
+
+    analyzer_seen: list[httpx.Request] = []
+
+    class AnalyzerTransport(httpx.BaseTransport):
+        def handle_request(self, req: httpx.Request) -> httpx.Response:
+            analyzer_seen.append(req)
+            if "enable_analyzer" in req.url.params:
+                return httpx.Response(
+                    500,
+                    headers={"X-ClickHouse-Exception-Code": "452"},
+                    text="Code: 452. DB::Exception: Setting 'enable_analyzer' cannot be disabled",
+                )
+            return response([{"n": 1}])
+
+    subquery_filter = "{'request_facts': 'batch_id IN (SELECT batch_id FROM pub)'}"
+    ch_client = ch.ClickHouseClient(
+        ch.config.ClickHouseConfig(
+            host="localhost", port=8123, database="analytics", user="default", password="", secure=False
+        ),
+        transport=AnalyzerTransport(),
+    )
+    try:
+        assert ch_client.execute("SELECT 1 AS n", settings={"additional_table_filters": subquery_filter}) == [{"n": 1}]
+        assert ch_client.execute("SELECT 1 AS n", settings={"additional_table_filters": subquery_filter}) == [{"n": 1}]
+    finally:
+        ch_client.close()
+    assert len(analyzer_seen) == 3
+    assert "enable_analyzer" in analyzer_seen[0].url.params
+    assert "enable_analyzer" not in analyzer_seen[1].url.params
+    assert "enable_analyzer" not in analyzer_seen[2].url.params
 
 
 @pytest.fixture
@@ -943,11 +1029,12 @@ def test_observer_gauges_errors_and_stop(monkeypatch):
     make.assert_not_called()
 
 
-def _rows_from_fixture(con) -> list[tuple]:
+def _rows_from_fixture(rows_data: list[dict]) -> list[tuple]:
     out = []
-    for idx, r in enumerate(con.execute("SELECT * FROM fixture").fetch_arrow_table().to_pylist()):
-        r["row_ordinal"] = idx
-        out.append(canonical_row(r))
+    for idx, r in enumerate(rows_data):
+        row_copy = dict(r)
+        row_copy["row_ordinal"] = idx
+        out.append(canonical_row(row_copy))
     return out
 
 
@@ -968,19 +1055,23 @@ def fixture():
         0,
         digest_rows(()),
     )
-    con = duckdb.connect()
-    con.execute(
-        "CREATE TABLE fixture AS SELECT 'source' AS source_identity, "
-        "'2026-09-01 00:00:00'::TIMESTAMP AS timestamp, NULL::VARCHAR AS country, "
-        "'192.0.2.1' AS ip, '/' AS url, 1::BIGINT AS conn_requests FROM range(5)"
-    )
-    yield dataset, objects, fos, con
-    con.close()
+    rows_data = [
+        {
+            "source_identity": "source",
+            "timestamp": datetime(2026, 9, 1, 0, 0, 0),
+            "country": None,
+            "ip": "192.0.2.1",
+            "url": "/",
+            "conn_requests": 1,
+        }
+        for _ in range(5)
+    ]
+    yield dataset, objects, fos, rows_data
 
 
 def test_fos_artifacts_roundtrip_corrupt_and_head_mismatch(fixture):
-    dataset, objects, fos, con = fixture
-    all_rows = _rows_from_fixture(con)
+    dataset, objects, fos, rows_data = fixture
+    all_rows = _rows_from_fixture(rows_data)
     artifacts = [objects.put(dataset, tuple(all_rows[i : i + 2])) for i in range(0, len(all_rows), 2)]
     rows = tuple(r for a in artifacts for r in objects.load(a).rows)
     assert [r[1] for r in rows] == list(range(5)) and digest_rows(rows) == digest_rows(tuple(all_rows))
@@ -1378,15 +1469,20 @@ def _archive_row(
 def test_schema_and_operational_snapshot_and_db_errors() -> None:
     store, pool, connection = _fake_store()
     store.create_schema()
-    pool.connection.assert_called_once_with()
+    # The schema transaction commits first; the reaper index then builds on its own autocommit connection.
+    assert pool.connection.call_count == 2
     connection.transaction.assert_called_once_with()
-    ddl = connection.execute.call_args.args[0]
+    statements = [c.args[0] for c in connection.execute.call_args_list]
+    ddl = next(s for s in statements if "CREATE TABLE IF NOT EXISTS" in s)
+    assert statements.index(ddl) < statements.index("SELECT pg_try_advisory_lock(%s)")
     for tbl in (
         "high_scale_ownership",
         "high_scale_source_objects",
         "high_scale_archive_manifests",
         "high_scale_batch_claims",
         "high_scale_deletion_authorizations",
+        "high_scale_migration_state",
+        "high_scale_migration_desired_membership",
     ):
         assert f"CREATE TABLE IF NOT EXISTS {tbl}" in ddl
 
@@ -1645,7 +1741,11 @@ def test_postgres_control_plane_end_to_end() -> None:
                 expected_owner_epoch=owner.owner_epoch,
             )
         store.acknowledge_sources_batch(
-            service_id, [source.object_key], manifest_id=manifest.manifest_id, expected_owner_epoch=owner.owner_epoch
+            service_id,
+            [source.object_key],
+            manifest_id=manifest.manifest_id,
+            expected_owner_epoch=owner.owner_epoch,
+            claim_tokens=(store.source(service_id, source.object_key).claim_token,),
         )
         store.transition_archive_manifest(
             manifest.manifest_id,
@@ -1757,3 +1857,79 @@ def test_sections_propagation_queue_wait_persistence_and_nesting(monkeypatch) ->
     assert [r["service_id"] for r in scopes] == ["service-parent", "service-child", "service-parent"]
     assert scopes[1]["parent_section_id"] == scopes[0]["section_id"] and child.timings()[0]["outcome"] == "error"
     assert "private-value" not in str(child.timings()) and current_clickhouse_scope()["section_id"] is None
+
+
+@pytest.mark.no_postgres
+def test_rewrite_publication_fence_skips_cf_literal_rewrite_on_console_wrapper_and_star_subqueries(
+    settings, monkeypatch
+) -> None:
+    """BUG-T5-ITER26-01: Do not rewrite custom_fields[...] to `_cf_*` on SQL Console wrapper or SELECT * CTEs/subqueries."""
+    c = ch.ClickHouseClient(settings, transport=httpx.MockTransport(lambda _r: response([])))
+    try:
+        c._enable_cf_rewrite_in_tests = True
+        monkeypatch.setattr(c, "_get_pending_batches", lambda _sid: {"request": ("bid-pending-1",)})
+
+        # Direct internal single-table fact query still rewrites custom_fields['pop'] -> `_cf_pop`:
+        direct_sql = "SELECT custom_fields['pop'] FROM request_facts WHERE service_id = {service_id:String}"
+        assert "`_cf_pop`" in c.rewrite_publication_fence(direct_sql, {"service_id": "svc_alpha"})
+
+        # SQL Console wrapper and SELECT * / t.* CTEs/subqueries never rewrite custom_fields[...] to `_cf_*`:
+        for console_or_star_sql in (
+            "SELECT * FROM (\nSELECT url, custom_fields['pop'], custom_fields['status'] FROM request_facts\n) LIMIT 51",
+            "WITH q AS (SELECT * FROM request_facts) SELECT q.url, q.custom_fields['pop'] FROM q WHERE q.custom_fields['status'] = '200'",
+            "SELECT sub.url, sub.custom_fields['pop'] FROM (SELECT a.* FROM request_facts AS a) AS sub WHERE sub.custom_fields['status'] = '200'",
+        ):
+            out = c.rewrite_publication_fence(console_or_star_sql, {"service_id": "svc_alpha"})
+            assert "`_cf_" not in out, f"Unexpected _cf_ rewrite in: {out}"
+            assert "custom_fields['pop']" in out
+
+        # Explicit rewrite_cf=False skips `_cf_*` while preserving publication fence:
+        fenced_sql = (
+            "SELECT custom_fields['pop'] FROM request_facts WHERE service_id = {service_id:String} "
+            "AND batch_id IN (SELECT batch_id FROM high_scale_batch_publications FINAL "
+            "WHERE domain = 'request' AND service_id = {service_id:String})"
+        )
+        out_no_cf = c.rewrite_publication_fence(fenced_sql, {"service_id": "svc_alpha"}, rewrite_cf=False)
+        assert "`_cf_pop`" not in out_no_cf
+        assert "custom_fields['pop']" in out_no_cf
+        assert "batch_id NOT IN ('bid-pending-1')" in out_no_cf
+
+        # Regex string literals containing '.*' must not trip star-subquery guard and block _cf_* rewrite:
+        regex_literal_sql = (
+            "SELECT 'impossible_distance' AS _q, formatRow('JSONEachRow', *) AS _r FROM ("
+            "WITH base AS (SELECT custom_fields['ja4'] AS ja4 FROM request_facts WHERE service_id = {service_id:String}) "
+            "SELECT ja4 FROM base"
+            ") UNION ALL "
+            "SELECT 'crawler_disparity' AS _q, formatRow('JSONEachRow', *) AS _r FROM ("
+            "WITH base AS (SELECT custom_fields['ua'] AS ua FROM request_facts WHERE service_id = {service_id:String}) "
+            "SELECT replaceRegexpOne(ua, '(bot).*$', '') FROM base"
+            ")"
+        )
+        out_regex = c.rewrite_publication_fence(regex_literal_sql, {"service_id": "svc_alpha"})
+        assert "custom_fields[" not in out_regex
+        assert "`_cf_ja4`" in out_regex
+        assert "`_cf_ua`" in out_regex
+    finally:
+        c.close()
+
+
+@pytest.mark.no_postgres
+def test_filter_empty_stale_batches_chunks_large_uuid_sets(settings, monkeypatch) -> None:
+    calls: list[tuple[str, dict]] = []
+    stale_bids = [str(UUID(int=i + 1)) for i in range(2500)]
+    non_empty_bids = {stale_bids[0], stale_bids[1500], stale_bids[2499]}
+
+    def _fake_request(_op: str, *, data=None, settings=None):  # noqa: ARG001
+        calls.append((data["query"], dict(data)))
+        return [{"batch_id": bid} for bid in non_empty_bids if f"'{bid}'" in data["query"]]
+
+    c = ch.ClickHouseClient(settings, transport=httpx.MockTransport(lambda _r: response([])))
+    try:
+        monkeypatch.setattr(c, "_request", _fake_request)
+        empty = c._filter_empty_stale_batches("svc_alpha", "request", [*stale_bids, "not-a-uuid"])
+        assert len(calls) == 3
+        assert all(len(sql.encode("utf-8")) < 65536 for sql, _ in calls)
+        assert all("not-a-uuid" not in sql for sql, _ in calls)
+        assert empty == set(stale_bids) - non_empty_bids
+    finally:
+        c.close()

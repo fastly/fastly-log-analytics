@@ -1,18 +1,20 @@
 'use client'
 
 import React from 'react'
-import { ColumnDef } from '@tanstack/react-table'
+import type { ColumnDef } from '@/lib/table'
 import { AlertTriangle, Clock, ExternalLink, Film } from 'lucide-react'
 
-import { type LabelRow, type LabelValue } from '@/components/SessionScoring/ScoringAdminPanels'
-import { FlagSessionPopover } from '@/components/SessionScoring/TopFlaggedTable'
+import { type LabelValue } from '@/components/SessionScoring/scoringHooks'
+import { FlagSessionPopover } from '@/components/SessionScoring/SessionFlagAndEvents'
+import { RelativeTimeTooltip } from '@/components/SessionDetailModal'
 import { useDateFormat } from '@/hooks/useSSE'
 import { DataTable } from '@/components/DataTable'
 import { Button } from '@/components/ui/button'
+import { CardHelpButton } from '@/components/ui/confirm-dialog'
 import { Switch } from '@/components/ui/switch'
+import { SessionsScoringControlsHelp, SessionsTableHelp } from './SessionsHelp'
 import { Label } from '@/components/ui/label'
 import { Input } from '@/components/ui/input'
-import { RelativeTimeTooltip } from '@/components/SessionDetailModal'
 import { cn, formatCountMaybe } from '@/lib/utils'
 import type { components } from '@/types/api.generated'
 import type { Session, SessionsResponse } from '@/types/api'
@@ -22,7 +24,6 @@ export interface SessionsTableProps {
   activeServiceId: string | null
   isLoadingInitial: boolean
   isFetching: boolean
-  labels: LabelRow[]
   labelBySid: Map<string, LabelValue>
   idBySid: Map<string, string>
   onFlagged: () => void
@@ -30,7 +31,7 @@ export interface SessionsTableProps {
 }
 
 export function SessionsTable({
-  data, activeServiceId, isLoadingInitial, isFetching, labels, labelBySid, idBySid, onFlagged, onRowClick,
+  data, activeServiceId, isLoadingInitial, isFetching, labelBySid, idBySid, onFlagged, onRowClick,
 }: SessionsTableProps) {
   const { full, relative, abbr } = useDateFormat()
 
@@ -161,6 +162,12 @@ export function SessionsTable({
         isFetching && !isLoadingInitial && 'opacity-40 pointer-events-none',
       )}
     >
+      <div className="flex items-center justify-between px-4 py-2 border-b bg-muted/20">
+        <span className="text-sm font-medium">Sessions</span>
+        <CardHelpButton title="Sessions" label="Sessions table help">
+          <SessionsTableHelp />
+        </CardHelpButton>
+      </div>
       <DataTable columns={columns} data={data?.sessions || []} isLoading={isLoadingInitial} searchKey="ip" onRowClick={onRowClick} />
     </div>
   )
@@ -237,9 +244,14 @@ export function ScoringControls({
         </Button>
       )}
 
-      <Button variant="outline" size="sm" className="h-8 ml-auto" onClick={() => refetch()} disabled={isFetching}>
-        <Clock className={cn('h-3.5 w-3.5 mr-2', isFetching && 'animate-spin')} />Refresh
-      </Button>
+      <div className="flex items-center gap-1.5 ml-auto">
+        <Button variant="outline" size="sm" className="h-8" onClick={() => refetch()} disabled={isFetching}>
+          <Clock className={cn('h-3.5 w-3.5 mr-2', isFetching && 'animate-spin')} />Refresh
+        </Button>
+        <CardHelpButton title="Session Scoring & Threshold Filters" label="Session scoring controls help">
+          <SessionsScoringControlsHelp />
+        </CardHelpButton>
+      </div>
     </div>
   )
 }

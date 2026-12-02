@@ -1,26 +1,28 @@
 'use client'
 
 import React, { useState } from 'react'
+import botSourceCatalog from '../../../../catalog_data/bot_sources.json'
 import {
   Download,
   Bot,
   RefreshCw,
   Wifi,
   ExternalLink,
-  CloudDownload,
 } from 'lucide-react'
-import type { ColumnDef } from '@tanstack/react-table'
+import type { ColumnDef } from '@/lib/table'
 import { useQuery } from '@tanstack/react-query'
 import type { components } from '@/types/api'
 import { Button } from '@/components/ui/button'
+import { CardHelpButton } from '@/components/ui/confirm-dialog'
 import { Label } from '@/components/ui/label'
+import { BotSourcesHelp } from '@/app/admin/_sections/AdminHelp'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
-import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { NextRunCountdown } from '@/components/SyncStatusBadge/SyncStatusBadge'
 import { DataTableReadonly } from '@/components/DataTable'
 import { useDateFormat } from '@/hooks/useSSE'
 import { adminFetch, client, extractApiError, unwrapClient, queryKeys } from '@/lib/api'
 import { useMounted } from '@/hooks/useBootstrap'
+import { isCloudMode } from '@/lib/cloud-engine/mode'
 import {
   ELAPSED_RELATIVE_AGO_JUST_NOW,
   formatCount,
@@ -28,8 +30,17 @@ import {
   downloadBlob,
 } from '@/lib/utils'
 
-type BotSourceList = components['schemas']['BotSourcesResponse']
-type BotSource = components['schemas']['BotSourceMeta']
+type BotSourceList = components['schemas']['BotSourcesResponse'] & {
+  refresh_supported?: boolean
+  refresh_status?: string
+  generation?: string | null
+}
+type BotSource = components['schemas']['BotSourceMeta'] & {
+  status?: string
+  status_message?: string
+}
+
+const CLOUD_BOT_SOURCE_CATALOG = botSourceCatalog.sources
 
 function JobTip({
   className,
@@ -111,50 +122,6 @@ export function SystemJobsStrip() {
   )
 }
 
-function RebuildLocalViewButton() {
-  const [busy, setBusy] = useState(false)
-  const [confirmOpen, setConfirmOpen] = useState(false)
-  const [error, setError] = useState<string | null>(null)
-
-  async function rebuild() {
-    setBusy(true)
-    setError(null)
-    try {
-      const { error: apiError } = await client.POST('/api/admin/rebuild-local-view', {})
-      if (apiError) throw new Error(extractApiError(apiError))
-      setConfirmOpen(false)
-    } catch (e: unknown) {
-      setError(e instanceof Error ? e.message : 'rebuild failed')
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  return (
-    <>
-      <Button variant="outline" size="sm" onClick={() => setConfirmOpen(true)}>
-        <CloudDownload className="h-3 w-3 mr-1.5" />
-        Rebuild Local View
-      </Button>
-      <ConfirmDialog
-        open={confirmOpen}
-        onOpenChange={setConfirmOpen}
-        title="Rebuild local view?"
-        description={
-          <>
-            Clears the local view caches and rebuilds the DuckDB view over the DuckLake table. Un-committed buffer data
-            is preserved. This can take a minute on large tables.
-            {error && <span className="block mt-2 text-xs text-red-500">{error}</span>}
-          </>
-        }
-        confirmLabel="Rebuild"
-        isPending={busy}
-        onConfirm={rebuild}
-      />
-    </>
-  )
-}
-
 function fmtRelative(iso: string | null | undefined): string {
   return iso
     ? formatElapsed(Math.floor((Date.now() - new Date(iso).getTime()) / 1000), ELAPSED_RELATIVE_AGO_JUST_NOW)
@@ -162,16 +129,20 @@ function fmtRelative(iso: string | null | undefined): string {
 }
 
 export function BotSourcesPanel() {
+  const cloudMode = isCloudMode()
   const mounted = useMounted()
   const [refreshingSource, setRefreshingSource] = useState<string | null>(null)
   const [enriching, setEnriching] = useState(false)
   const [enrichError, setEnrichError] = useState<string | null>(null)
+  const [selectedSourceId, setSelectedSourceId] = useState('tor-exit-nodes')
+  const [sourceMutationError, setSourceMutationError] = useState<string | null>(null)
   const { data: queryBotSourcesData, refetch: refetchBotSources } = useQuery({
-    queryKey: ['bot-sources'],
+    queryKey: queryKeys.botSources(),
     queryFn: async ({ signal }) => (await unwrapClient(client.GET('/api/admin/bot-sources', { signal }))) as BotSourceList,
     staleTime: 60_000,
   })
   const botSourcesData = mounted ? queryBotSourcesData : undefined
+  const cloudSourceMode = cloudMode || botSourcesData?.refresh_supported === false
 
   async function handleRefreshBotSource(sourceId: string) {
     setRefreshingSource(sourceId)
@@ -197,6 +168,27 @@ export function BotSourcesPanel() {
     }
   }
 
+  async function mutateCloudSource(method: 'POST' | 'PATCH' | 'DELETE', path: string, body?: unknown) {
+    setSourceMutationError(null)
+    const response = await adminFetch(path, {
+      method,
+      headers: {
+        'Content-Type': 'application/json',
+        ...(botSourcesData?.generation ? { 'If-Match': botSourcesData.generation } : {}),
+      },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    })
+    if (!response.ok) {
+      setSourceMutationError(`Bot source update failed (${response.status}).`)
+      return
+    }
+    await refetchBotSources()
+  }
+
+  const configuredIds = new Set<string>((botSourcesData?.sources ?? []).map((source) => source.id))
+  const availableSources = CLOUD_BOT_SOURCE_CATALOG.filter((source) => !configuredIds.has(source.id))
+  const selectedSource = availableSources.find((source) => source.id === selectedSourceId) ?? availableSources[0]
+
   const sourceColumns: ColumnDef<BotSource>[] = [
     {
       id: 'source',
@@ -221,6 +213,9 @@ export function BotSourcesPanel() {
             )}
           </div>
           {!src.last_updated && <span className="text-xs text-amber-500 block mt-0.5">not cached</span>}
+          {src.status === 'unavailable' && (
+            <span className="text-xs text-amber-500 block mt-0.5">{src.status_message ?? 'refresh unavailable'}</span>
+          )}
         </div>
       ),
     },
@@ -252,16 +247,45 @@ export function BotSourcesPanel() {
       size: 130,
       enableSorting: false,
       cell: ({ row }) => (
-        <div className="text-right">
-          <Button
-            variant="outline"
-            size="sm"
-            disabled={refreshingSource === row.original.id}
-            onClick={() => handleRefreshBotSource(row.original.id)}
-          >
-            <RefreshCw className={`h-3 w-3 mr-1.5 ${refreshingSource === row.original.id ? 'animate-spin' : ''}`} />
-            Refresh
-          </Button>
+        <div className="flex justify-end gap-1">
+          {cloudSourceMode ? (
+            <>
+              <Button
+                variant="outline"
+                size="sm"
+                aria-label={`${row.original.enabled === false ? 'Enable' : 'Disable'} ${row.original.name}`}
+                onClick={() => void mutateCloudSource(
+                  'PATCH',
+                  `/api/admin/bot-sources/${encodeURIComponent(row.original.id)}`,
+                  { enabled: row.original.enabled === false },
+                )}
+              >
+                {row.original.enabled === false ? 'Enable' : 'Disable'}
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                aria-label={`Delete ${row.original.name}`}
+                onClick={() => void mutateCloudSource(
+                  'DELETE',
+                  `/api/admin/bot-sources/${encodeURIComponent(row.original.id)}`,
+                )}
+              >
+                Delete
+              </Button>
+            </>
+          ) : (
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={refreshingSource === row.original.id || botSourcesData?.refresh_supported === false}
+              title={botSourcesData?.refresh_supported === false ? 'External source fetching is unavailable in this Compute deployment.' : undefined}
+              onClick={() => handleRefreshBotSource(row.original.id)}
+            >
+              <RefreshCw className={`h-3 w-3 mr-1.5 ${refreshingSource === row.original.id ? 'animate-spin' : ''}`} />
+              Refresh
+            </Button>
+          )}
         </div>
       ),
     },
@@ -269,13 +293,48 @@ export function BotSourcesPanel() {
 
   return (
     <div className="p-4 border rounded-lg space-y-4">
-      <div className="flex items-center gap-2">
-        <Bot className="h-4 w-4 text-muted-foreground" />
-        <Label className="text-sm font-medium">Bot Intelligence Sources</Label>
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <Bot className="h-4 w-4 text-muted-foreground" />
+          <Label className="text-sm font-medium">Bot Intelligence Sources</Label>
+        </div>
+        <CardHelpButton title="Bot Intelligence Sources" label="Bot Intelligence Sources help">
+          <BotSourcesHelp />
+        </CardHelpButton>
       </div>
       <p className="text-xs text-muted-foreground -mt-2">
         Known bot registries used to identify and verify bots in log traffic via UA matching and FCrDNS validation.
       </p>
+      {cloudSourceMode && botSourcesData?.refresh_supported === false && (
+        <div className="text-xs text-amber-500" role="status">
+          Source configuration is durable and used by Cloud classification. External feed fetching is unavailable in this Compute deployment.
+        </div>
+      )}
+      {cloudSourceMode && availableSources.length > 0 && (
+        <div className="flex items-end gap-2">
+          <div className="space-y-1">
+            <Label htmlFor="available-bot-source" className="text-xs">Available bot source</Label>
+            <select
+              id="available-bot-source"
+              className="h-8 rounded-md border bg-background px-2 text-sm"
+              value={selectedSource?.id ?? ''}
+              onChange={(event) => setSelectedSourceId(event.target.value)}
+            >
+              {availableSources.map((source) => (
+                <option key={source.id} value={source.id}>{source.name}</option>
+              ))}
+            </select>
+          </div>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={!selectedSource}
+            onClick={() => selectedSource && void mutateCloudSource('POST', '/api/admin/bot-sources', selectedSource)}
+          >
+            Add source
+          </Button>
+        </div>
+      )}
       <DataTableReadonly
         columns={sourceColumns}
         data={botSourcesData?.sources ?? []}
@@ -289,7 +348,8 @@ export function BotSourcesPanel() {
           {enrichError}
         </div>
       )}
-      <div className="flex items-center justify-between text-sm">
+      {sourceMutationError && <div className="text-xs text-red-500" role="alert">{sourceMutationError}</div>}
+      {!cloudMode && <div className="flex items-center justify-between text-sm">
         <div className="flex items-center gap-4 text-muted-foreground text-xs">
           <span className="flex items-center gap-1.5">
             <Wifi className="h-3.5 w-3.5" />
@@ -332,17 +392,8 @@ export function BotSourcesPanel() {
             {enriching ? 'Enriching…' : 'Enrich Now'}
           </Button>
         </div>
-      </div>
-      <div className="space-y-3 pt-2">
-        <Label className="text-xs font-medium text-muted-foreground uppercase tracking-wider">Maintenance</Label>
-        <div className="flex flex-wrap gap-2">
-          <RebuildLocalViewButton />
-        </div>
-        <p className="text-[11px] text-muted-foreground">
-          Clears the local view caches and rebuilds the DuckDB view. The local buffer (un-committed data) is left alone.
-        </p>
-      </div>
-      <SystemJobsStrip />
+      </div>}
+      {!cloudMode && <SystemJobsStrip />}
     </div>
   )
 }

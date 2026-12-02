@@ -1,0 +1,782 @@
+/**
+ * Feature F19 — Page 9 `/performance` (Performance & Latency Waterfalls) Cloud-Engine Module.
+ *
+ * Parity with `backend/routers/performance.py`, `backend/high_scale/performance.py`,
+ * and `backend/repositories/utils/response_shaping/domains.py` + `asn.py`:
+ * - POST `/api/performance/aggregates` (and `/api/performance`)
+ *   - `top_urls`: latency percentiles (avg, p50, p95, p99) per URL (`req_count > 5`, top 20)
+ *   - `top_asns`: latency percentiles (avg, p50, p95, p99) per ASN (`req_count > 10`, top 20) with ASN label resolution
+ *   - `ttl_dist`: TTL distribution across `< 60s`, `1m - 1h`, `1h - 1d`, `> 1d`
+ *   - `waterfall`: 4-stage timing decomposition (`edge_processing`, `origin_wait`, `origin_download`, `client_download`)
+ *   - `scatter`: deterministic sample up to `300` points (`origin_ms`, `edge_ms`, `cache`)
+ */
+
+import { sqlEscape } from "@/lib/sqlBuilder";
+import { compileFiltersToSql, getDuckDBEngine, type DuckDBReadContext, type DuckDBColumnType } from "./dashboard/duckdb";
+import type { DashboardFilter } from "./dashboard/filters";
+import { readJsonObjectBody, roundTo, toNum } from "./engine-utils";
+import { QueryConsolidator } from "./dashboard/consolidator";
+import { formatAsnDisplayLabel, getCachedAsnName, loadAsnNames } from "./asn-names";
+import type { components, Expect } from "@/types/api";
+
+export type PerformanceSectionName = NonNullable<
+  components["schemas"]["PerformanceRequest"]["sections"]
+>[number];
+
+export type PerformanceSortBy = "avg" | "p50" | "p95" | "p99";
+
+export const ALL_PERFORMANCE_SECTIONS = [
+  "top_urls",
+  "top_asns",
+  "ttl_dist",
+  "waterfall",
+  "scatter",
+] as const satisfies readonly PerformanceSectionName[];
+
+type _AllPerformanceSectionsComplete = Expect<
+  Exclude<PerformanceSectionName, (typeof ALL_PERFORMANCE_SECTIONS)[number]> extends never
+    ? true
+    : false
+>;
+
+export const SCATTER_SAMPLE_SIZE = 300;
+export const MIN_URL_REQUESTS = 5;
+export const MIN_ASN_REQUESTS = 10;
+export const PERF_TOP_N = 20;
+
+export const SORT_COLUMNS: Record<PerformanceSortBy, string> = {
+  avg: "avg_ms",
+  p50: "p50_ms",
+  p95: "p95_ms",
+  p99: "p99_ms",
+};
+
+export const PERFORMANCE_ROLLUPS = {
+  perf_top_urls: "perf_top_urls",
+  perf_top_asns: "perf_top_asns",
+  perf_ttl_dist: "perf_ttl_dist",
+} as const;
+
+const KNOWN_ASN_LABELS: Readonly<Record<string, string>> = {
+  "15169": "Google LLC (15169)",
+  "13335": "Cloudflare, Inc. (13335)",
+  "16509": "Amazon.com, Inc. (16509)",
+  "14618": "Amazon.com, Inc. (14618)",
+  "8075": "Microsoft Corporation (8075)",
+  "7922": "Comcast Cable Communications (7922)",
+  "7018": "AT&T Services, Inc. (7018)",
+  "701": "Verizon Business (701)",
+  "20940": "Akamai International B.V. (20940)",
+  "54113": "Fastly, Inc. (54113)",
+};
+
+export function formatAsnLabel(asn: string | number): string {
+  const clean = String(asn ?? "").replace(/^AS/i, "").trim();
+  if (!clean) return "Unknown ASN";
+  const cached = getCachedAsnName(clean);
+  if (cached) return formatAsnDisplayLabel(clean, cached);
+  return KNOWN_ASN_LABELS[clean] ?? `AS${clean}`;
+}
+
+export type FilterSpec = Record<
+  string,
+  string[] | { mode?: string; values?: string[] } | string | undefined
+>;
+
+export interface PerformanceRequest {
+  customColumnTypes?: ReadonlyMap<string, DuckDBColumnType>;
+  start_time?: string | null;
+  end_time?: string | null;
+  range_token?: string | null;
+  anchor?: string | null;
+  service_id?: string | null;
+  filters?: FilterSpec | null;
+  sort_by?: PerformanceSortBy | string | null;
+  sections?: PerformanceSectionName[] | null;
+}
+
+export interface PerfTopUrlItem {
+  url: string;
+  requests: number;
+  avg: number;
+  p50: number;
+  p95: number;
+  p99: number;
+}
+
+export interface PerfTopAsnItem {
+  asn: number | string;
+  label: string;
+  requests: number;
+  avg: number;
+  p50: number;
+  p95: number;
+  p99: number;
+}
+
+export interface PerfTtlDistItem {
+  bucket: string;
+  count: number;
+}
+
+export interface PerfWaterfallAvg {
+  edge_processing: number;
+  origin_wait: number;
+  origin_download: number;
+  client_download: number;
+}
+
+export interface PerfScatterItem {
+  origin: number;
+  edge: number;
+  cache: string;
+}
+
+export interface PerformanceAggregatesResponse {
+  top_urls?: PerfTopUrlItem[];
+  top_asns?: PerfTopAsnItem[];
+  ttl_dist?: PerfTtlDistItem[];
+  waterfall?: { avg: PerfWaterfallAvg | null };
+  scatter?: PerfScatterItem[];
+  _approx?: boolean;
+}
+
+export interface PerformanceEngineClient {
+  getAvailableColumns: () => Promise<ReadonlySet<string>>;
+  tryRollup?: (
+    name: string,
+    opts: { startTime: string; endTime: string; serviceId: string },
+  ) => Promise<Record<string, unknown>[] | null>;
+  query: (sql: string, params?: unknown[], signal?: AbortSignal) => Promise<Record<string, unknown>[]>;
+}
+
+let customPerformanceClient: PerformanceEngineClient | null = null;
+
+export function setPerformanceEngineClient(client: PerformanceEngineClient | null): void {
+  customPerformanceClient = client;
+}
+
+export async function getPerformanceEngineClient(context?: DuckDBReadContext): Promise<PerformanceEngineClient> {
+  if (customPerformanceClient) return customPerformanceClient;
+  const read = context ?? getDuckDBEngine().readContext();
+  const engine = read as unknown as {
+    querySql?: (sql: string, params?: unknown[], signal?: AbortSignal) => Promise<Record<string, unknown>[]>;
+    executeSql?: (sql: string, params?: unknown[], signal?: AbortSignal) => Promise<Record<string, unknown>[]>;
+    queryRollup?: (
+      name: string,
+      opts: { startTime: string; endTime: string; serviceId: string },
+    ) => Promise<Record<string, unknown>[] | null>;
+  };
+  return {
+    async getAvailableColumns(): Promise<ReadonlySet<string>> {
+      if (typeof engine.querySql === "function") {
+        const rows = await engine.querySql("DESCRIBE SELECT * FROM requests").catch(() => {
+          read.assertCurrent();
+          return [];
+        });
+        return new Set(rows.map((r) => String(r.column_name ?? "")).filter(Boolean));
+      }
+      return new Set(["timestamp", "elapsed", "ttfb", "ottfb", "ottlb", "cache", "ttl", "url", "asn"]);
+    },
+    tryRollup: engine.queryRollup ? (name, opts) => engine.queryRollup!(name, opts) : undefined,
+    async query(sql: string, params?: unknown[], signal?: AbortSignal): Promise<Record<string, unknown>[]> {
+      const rewritten = sql.replace(/\bFROM\s+logs\b/gi, "FROM requests");
+      if (typeof engine.querySql === "function") return engine.querySql(rewritten, params, signal);
+      if (typeof engine.executeSql === "function") return engine.executeSql(rewritten, params, signal);
+      return [];
+    },
+  };
+}
+
+function hasActiveFilters(filters: FilterSpec | null | undefined): boolean {
+  if (!filters || typeof filters !== "object") return false;
+  for (const [key, val] of Object.entries(filters)) {
+    if (key === "filter_mode" || val == null) continue;
+    if (Array.isArray(val) && val.length > 0) return true;
+    if (typeof val === "object" && "values" in val && Array.isArray(val.values) && val.values.length > 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function expandPerformanceSections(
+  sections?: readonly string[] | null,
+): Set<PerformanceSectionName> {
+  if (!sections || sections.length === 0) {
+    return new Set(ALL_PERFORMANCE_SECTIONS);
+  }
+  const out = new Set<PerformanceSectionName>();
+  for (const s of sections) {
+    if ((ALL_PERFORMANCE_SECTIONS as readonly string[]).includes(s)) {
+      out.add(s as PerformanceSectionName);
+    }
+  }
+  if (out.has("top_urls") || out.has("top_asns")) {
+    out.add("top_urls");
+    out.add("top_asns");
+  }
+  if (out.has("waterfall") || out.has("scatter")) {
+    out.add("waterfall");
+    out.add("scatter");
+  }
+  return out.size > 0 ? out : new Set(ALL_PERFORMANCE_SECTIONS);
+}
+
+export function resolveSortColumn(sortBy?: string | null): string {
+  const key = (sortBy ?? "p99") as PerformanceSortBy;
+  return SORT_COLUMNS[key] ?? SORT_COLUMNS.p99;
+}
+
+export function buildBaseWhere(
+  req: Pick<PerformanceRequest, "start_time" | "end_time" | "filters" | "customColumnTypes">,
+  availableColumns?: ReadonlySet<string>,
+): { whereSql: string; params: unknown[] } {
+  const clauses: string[] = [];
+  const params: unknown[] = [];
+
+  if (req.start_time) {
+    const ms = Date.parse(req.start_time);
+    if (Number.isFinite(ms)) {
+      if (availableColumns?.has("ts_ms")) {
+        clauses.push(`"ts_ms" >= ${Math.floor(ms)}`);
+      } else {
+        clauses.push(`timestamp >= CAST('${sqlEscape(new Date(ms).toISOString())}' AS TIMESTAMPTZ)`);
+      }
+    }
+  }
+  if (req.end_time) {
+    const ms = Date.parse(req.end_time);
+    if (Number.isFinite(ms)) {
+      if (availableColumns?.has("ts_ms")) {
+        clauses.push(`"ts_ms" < ${Math.ceil(ms)}`);
+      } else {
+        clauses.push(`timestamp < CAST('${sqlEscape(new Date(ms).toISOString())}' AS TIMESTAMPTZ)`);
+      }
+    }
+  }
+  if (req.filters && typeof req.filters === "object") {
+    const dFilters: DashboardFilter[] = [];
+    for (const [rawKey, entry] of Object.entries(req.filters)) {
+      if (rawKey === "filter_mode" || !entry) continue;
+      const field = rawKey.replace(/_\d+$/, "");
+      if (Array.isArray(entry)) {
+        for (const v of entry) {
+          if (v) dFilters.push({ field, value: String(v), mode: "include" });
+        }
+      } else if (typeof entry === "object" && Array.isArray(entry.values)) {
+        const mode = entry.mode === "exclude" ? "exclude" : "include";
+        for (const v of entry.values) {
+          if (v) dFilters.push({ field, value: String(v), mode });
+        }
+      }
+    }
+    if (dFilters.length > 0) {
+      clauses.push(`(${compileFiltersToSql(dFilters, false, [], req.customColumnTypes)})`);
+    }
+  }
+
+  return {
+    whereSql: clauses.length > 0 ? clauses.join(" AND ") : "1=1",
+    params,
+  };
+}
+
+export function buildTtlBucketCaseSql(colExpr = "ttl_val"): string {
+  return `CASE
+    WHEN ${colExpr} < 60 THEN '< 60s'
+    WHEN ${colExpr} < 3600 THEN '1m - 1h'
+    WHEN ${colExpr} < 86400 THEN '1h - 1d'
+    ELSE '> 1d'
+  END`;
+}
+
+// Exact percentiles hold each group's values (8 bytes a row); approx_quantile's per-group digest took ~50 KB
+// of WASM heap outside DuckDB's memory limit, so a day of distinct URLs exhausted the page.
+function buildPerfLatencyRankingSql(
+  req: PerformanceRequest,
+  availableColumns: ReadonlySet<string> | undefined,
+  key: "url" | "asn",
+  minRequests: number,
+): { sql: string; params: unknown[] } {
+  const { whereSql, params } = buildBaseWhere(req, availableColumns);
+  const sortColumn = resolveSortColumn(req.sort_by);
+  const sql = `
+    SELECT ${key}, req_count, avg_ms, q[1] AS p50_ms, q[2] AS p95_ms, q[3] AS p99_ms
+    FROM (
+      SELECT
+        CAST(${key} AS VARCHAR) AS ${key},
+        COUNT(*) AS req_count,
+        AVG(elapsed_ms) AS avg_ms,
+        QUANTILE_CONT(elapsed_ms, [0.5, 0.95, 0.99]) AS q
+      FROM (
+        SELECT ${key}, TRY_CAST(elapsed AS DOUBLE) / 1000.0 AS elapsed_ms
+        FROM logs
+        WHERE (${whereSql})
+          AND ${key} IS NOT NULL
+          AND CAST(${key} AS VARCHAR) != ''
+      )
+      WHERE elapsed_ms IS NOT NULL
+      GROUP BY ${key}
+      HAVING COUNT(*) > ${minRequests}
+    )
+    ORDER BY ${sortColumn} DESC NULLS LAST, ${key} ASC
+    LIMIT ${PERF_TOP_N}
+  `.trim();
+  return { sql, params };
+}
+
+export function buildPerfTopUrlsSql(
+  req: PerformanceRequest,
+  availableColumns?: ReadonlySet<string>,
+): { sql: string; params: unknown[] } {
+  return buildPerfLatencyRankingSql(req, availableColumns, "url", MIN_URL_REQUESTS);
+}
+
+export function buildPerfTopAsnsSql(
+  req: PerformanceRequest,
+  availableColumns?: ReadonlySet<string>,
+): { sql: string; params: unknown[] } {
+  return buildPerfLatencyRankingSql(req, availableColumns, "asn", MIN_ASN_REQUESTS);
+}
+
+export function buildPerfTtlDistSql(
+  req: PerformanceRequest,
+  availableColumns?: ReadonlySet<string>,
+): { sql: string; params: unknown[] } {
+  const { whereSql, params } = buildBaseWhere(req, availableColumns);
+  const bucketCase = buildTtlBucketCaseSql("ttl_val");
+  const sql = `
+    SELECT
+      ${bucketCase} AS bucket,
+      COUNT(*) AS count,
+      MIN(ttl_val) AS min_ttl
+    FROM (
+      SELECT TRY_CAST(ttl AS DOUBLE) AS ttl_val
+      FROM logs
+      WHERE (${whereSql})
+    )
+    WHERE ttl_val IS NOT NULL
+    GROUP BY bucket
+    ORDER BY min_ttl ASC
+  `.trim();
+  return { sql, params };
+}
+
+export function buildPerfWaterfallSql(
+  req: PerformanceRequest,
+  availableColumns?: ReadonlySet<string>,
+): { sql: string; params: unknown[] } {
+  const { whereSql, params } = buildBaseWhere(req, availableColumns);
+  const hasOttfb = !availableColumns || availableColumns.has("ottfb");
+  const hasOttlb = !availableColumns || availableColumns.has("ottlb");
+  const ottfbExpr = hasOttfb
+    ? "CASE WHEN TRY_CAST(ottfb AS DOUBLE) > 0 THEN TRY_CAST(ottfb AS DOUBLE) / 1000.0 ELSE 0.0 END"
+    : "0.0";
+  const ottlbExpr =
+    hasOttfb && hasOttlb
+      ? "CASE WHEN TRY_CAST(ottfb AS DOUBLE) > 0 AND TRY_CAST(ottlb AS DOUBLE) > 0 THEN TRY_CAST(ottlb AS DOUBLE) / 1000.0 ELSE 0.0 END"
+      : "0.0";
+
+  const sql = `
+    SELECT
+      COUNT(*) AS component_count,
+      SUM(GREATEST(0.0, ttfb_ms - ottfb_ms)) / NULLIF(COUNT(*), 0) AS edge_processing,
+      SUM(ottfb_ms) / NULLIF(COUNT(*), 0) AS origin_wait,
+      SUM(GREATEST(0.0, ottlb_ms - ottfb_ms)) / NULLIF(COUNT(*), 0) AS origin_download,
+      SUM(GREATEST(0.0, elapsed_ms - GREATEST(ottlb_ms, ttfb_ms))) / NULLIF(COUNT(*), 0) AS client_download
+    FROM (
+      SELECT
+        TRY_CAST(elapsed AS DOUBLE) / 1000.0 AS elapsed_ms,
+        TRY_CAST(ttfb AS DOUBLE) * 1000.0 AS ttfb_ms,
+        ${ottfbExpr} AS ottfb_ms,
+        ${ottlbExpr} AS ottlb_ms
+      FROM logs
+      WHERE (${whereSql})
+    )
+    WHERE elapsed_ms IS NOT NULL AND ttfb_ms IS NOT NULL
+  `.trim();
+  return { sql, params };
+}
+
+export function buildPerfScatterSql(
+  req: PerformanceRequest,
+  availableColumns?: ReadonlySet<string>,
+): { sql: string; params: unknown[] } {
+  const { whereSql, params } = buildBaseWhere(req, availableColumns);
+  const cacheExpr = !availableColumns || availableColumns.has("cache") ? "COALESCE(CAST(cache AS VARCHAR), '')" : "''";
+  const ottfbExpr = !availableColumns || availableColumns.has("ottfb")
+    ? "TRY_CAST(ottfb AS DOUBLE) / 1000.0"
+    : "NULL";
+  const sql = `
+    SELECT
+      ottfb_ms AS origin_ms,
+      ttfb_ms - ottfb_ms AS edge_ms,
+      cache
+    FROM (
+      SELECT
+        TRY_CAST(ttfb AS DOUBLE) * 1000.0 AS ttfb_ms,
+        ${ottfbExpr} AS ottfb_ms,
+        ${cacheExpr} AS cache,
+        hash(COALESCE(CAST(timestamp AS VARCHAR), '') || '|' || COALESCE(CAST(url AS VARCHAR), '')) AS sample_key
+      FROM logs
+      WHERE (${whereSql})
+    )
+    WHERE ottfb_ms > 0
+      AND ttfb_ms > 0
+      AND (ttfb_ms - ottfb_ms) >= 0
+    ORDER BY sample_key ASC
+    LIMIT ${SCATTER_SAMPLE_SIZE}
+  `.trim();
+  return { sql, params };
+}
+
+export function shapePerfTopUrlRow(row: Record<string, unknown>): PerfTopUrlItem {
+  const url = String(row.url ?? row.value ?? "");
+  return {
+    url,
+    requests: Math.trunc(toNum(row.req_count ?? row.requests)),
+    avg: roundTo(toNum(row.avg_ms ?? row.avg), 2),
+    p50: roundTo(toNum(row.p50_ms ?? row.p50), 2),
+    p95: roundTo(toNum(row.p95_ms ?? row.p95), 2),
+    p99: roundTo(toNum(row.p99_ms ?? row.p99), 2),
+  };
+}
+
+export function shapePerfTopUrlRows(rows: Record<string, unknown>[]): PerfTopUrlItem[] {
+  return rows.map(shapePerfTopUrlRow);
+}
+
+export function shapePerformanceAsnRows(rows: Record<string, unknown>[]): PerfTopAsnItem[] {
+  return rows.map((row) => {
+    const rawAsn = row.asn ?? row.value ?? "";
+    const asnStr = typeof rawAsn === "number" ? String(Math.trunc(rawAsn)) : String(rawAsn ?? "").trim();
+    const asnVal: number | string = /^\d+$/.test(asnStr) ? Number(asnStr) : asnStr;
+    const existingLabel = typeof row.label === "string" && row.label.trim() !== "" ? row.label.trim() : null;
+    const cachedName = getCachedAsnName(asnStr);
+    const label = existingLabel
+      ? formatAsnDisplayLabel(asnStr, existingLabel)
+      : cachedName
+        ? formatAsnDisplayLabel(asnStr, cachedName)
+        : formatAsnLabel(asnStr);
+    return {
+      asn: asnVal,
+      label,
+      requests: Math.trunc(toNum(row.req_count ?? row.requests)),
+      avg: roundTo(toNum(row.avg_ms ?? row.avg), 2),
+      p50: roundTo(toNum(row.p50_ms ?? row.p50), 2),
+      p95: roundTo(toNum(row.p95_ms ?? row.p95), 2),
+      p99: roundTo(toNum(row.p99_ms ?? row.p99), 2),
+    };
+  });
+}
+
+export function shapePerfTtlDistRows(rows: Record<string, unknown>[]): PerfTtlDistItem[] {
+  return rows.map((row) => ({
+    bucket: String(row.bucket ?? ""),
+    count: Math.trunc(toNum(row.count)),
+  }));
+}
+
+export function shapeWaterfallAvg(row: Record<string, unknown> | null | undefined): PerfWaterfallAvg {
+  if (!row) {
+    return {
+      edge_processing: 0.0,
+      origin_wait: 0.0,
+      origin_download: 0.0,
+      client_download: 0.0,
+    };
+  }
+  return {
+    edge_processing: Math.max(0.0, roundTo(toNum(row.edge_processing), 2)),
+    origin_wait: Math.max(0.0, roundTo(toNum(row.origin_wait), 2)),
+    origin_download: Math.max(0.0, roundTo(toNum(row.origin_download), 2)),
+    client_download: Math.max(0.0, roundTo(toNum(row.client_download), 2)),
+  };
+}
+
+export function shapePerfScatterRows(rows: Record<string, unknown>[]): PerfScatterItem[] {
+  return rows.slice(0, SCATTER_SAMPLE_SIZE).map((row) => ({
+    origin: roundTo(toNum(row.origin_ms ?? row.origin), 2),
+    edge: roundTo(toNum(row.edge_ms ?? row.edge), 2),
+    cache: String(row.cache ?? ""),
+  }));
+}
+
+export const PERFORMANCE_SCAN_COLUMNS = [
+  "timestamp", "ts_ms", "url", "asn", "elapsed", "ttfb", "ottfb", "ottlb", "ttl", "cache",
+] as const;
+
+/** The columns a projected /performance load needs, or null when the filters can't name theirs. */
+export function performanceScanColumns(filters: unknown): string[] | null {
+  if (filters == null || filters === "") return [...PERFORMANCE_SCAN_COLUMNS];
+  if (typeof filters !== "object" || Array.isArray(filters)) return null;
+  return [...new Set([...PERFORMANCE_SCAN_COLUMNS, ...Object.keys(filters)
+    .filter((key) => key !== "filter_mode").map((key) => key.replace(/_\d+$/, ""))])];
+}
+
+export async function executePerformanceAggregates(
+  req: PerformanceRequest,
+  context?: DuckDBReadContext,
+): Promise<PerformanceAggregatesResponse> {
+  const read = context ?? getDuckDBEngine().readContext();
+  req = { ...req, customColumnTypes: read.getCustomColumnTypes() };
+  const client = await getPerformanceEngineClient(read);
+  const availableColumns = await client.getAvailableColumns();
+  const sections = expandPerformanceSections(req.sections);
+  const filtered = hasActiveFilters(req.filters);
+  const window = {
+    startTime: req.start_time ?? "1970-01-01T00:00:00Z",
+    endTime: req.end_time ?? new Date().toISOString(),
+    serviceId: req.service_id ?? "default",
+  };
+
+  const response: PerformanceAggregatesResponse = {
+    _approx: false,
+  };
+
+  const asnNamesReady = sections.has("top_asns") ? loadAsnNames() : null;
+  const [rollupTopUrls, rollupTopAsns, rollupTtlDist] = await Promise.all([
+    sections.has("top_urls") && !filtered && typeof client.tryRollup === "function"
+      ? client.tryRollup(PERFORMANCE_ROLLUPS.perf_top_urls, window)
+      : Promise.resolve(null),
+    sections.has("top_asns") && !filtered && typeof client.tryRollup === "function"
+      ? client.tryRollup(PERFORMANCE_ROLLUPS.perf_top_asns, window)
+      : Promise.resolve(null),
+    sections.has("ttl_dist") && !filtered && typeof client.tryRollup === "function"
+      ? client.tryRollup(PERFORMANCE_ROLLUPS.perf_ttl_dist, window)
+      : Promise.resolve(null),
+  ]);
+
+  const needSql: ("top_urls" | "top_asns" | "ttl_dist" | "waterfall")[] = [];
+  if (sections.has("top_urls")) {
+    if (rollupTopUrls) {
+      response._approx = true;
+      response.top_urls = shapePerfTopUrlRows(rollupTopUrls);
+    } else {
+      needSql.push("top_urls");
+    }
+  }
+  if (sections.has("top_asns")) {
+    if (rollupTopAsns) {
+      await asnNamesReady;
+      response._approx = true;
+      response.top_asns = shapePerformanceAsnRows(rollupTopAsns);
+    } else {
+      needSql.push("top_asns");
+    }
+  }
+  if (sections.has("ttl_dist")) {
+    if (rollupTtlDist) {
+      response._approx = true;
+      response.ttl_dist = shapePerfTtlDistRows(rollupTtlDist);
+    } else {
+      needSql.push("ttl_dist");
+    }
+  }
+  if (sections.has("waterfall")) {
+    needSql.push("waterfall");
+  }
+
+  const tasks: Promise<void>[] = [];
+
+  if (needSql.length === 1) {
+    const only = needSql[0];
+    tasks.push(
+      (async () => {
+        if (only === "top_urls") {
+          const { sql, params } = buildPerfTopUrlsSql(req, availableColumns);
+          response.top_urls = shapePerfTopUrlRows(await client.query(sql, params));
+        } else if (only === "top_asns") {
+          const { sql, params } = buildPerfTopAsnsSql(req, availableColumns);
+          const [rows] = await Promise.all([client.query(sql, params), asnNamesReady]);
+          response.top_asns = shapePerformanceAsnRows(rows);
+        } else if (only === "ttl_dist") {
+          const { sql, params } = buildPerfTtlDistSql(req, availableColumns);
+          response.ttl_dist = shapePerfTtlDistRows(await client.query(sql, params));
+        } else {
+          const { sql, params } = buildPerfWaterfallSql(req, availableColumns);
+          const rows = await client.query(sql, params);
+          const row = rows[0];
+          response.waterfall = {
+            avg: row && row.component_count !== 0 ? shapeWaterfallAvg(row) : null,
+          };
+        }
+      })(),
+    );
+  } else if (needSql.length >= 2) {
+    tasks.push(
+      (async () => {
+        const { whereSql, params } = buildBaseWhere(req, availableColumns);
+        const sortColumn = resolveSortColumn(req.sort_by);
+        const hasOttfb = !availableColumns || availableColumns.has("ottfb");
+        const hasOttlb = !availableColumns || availableColumns.has("ottlb");
+        const ottfbExpr = hasOttfb
+          ? "CASE WHEN TRY_CAST(ottfb AS DOUBLE) > 0 THEN TRY_CAST(ottfb AS DOUBLE) / 1000.0 ELSE 0.0 END"
+          : "0.0";
+        const ottlbExpr =
+          hasOttfb && hasOttlb
+            ? "CASE WHEN TRY_CAST(ottfb AS DOUBLE) > 0 AND TRY_CAST(ottlb AS DOUBLE) > 0 THEN TRY_CAST(ottlb AS DOUBLE) / 1000.0 ELSE 0.0 END"
+            : "0.0";
+
+        const consolidator = new QueryConsolidator(client);
+        const selectCols = ["TRY_CAST(elapsed AS DOUBLE) / 1000.0 AS elapsed_ms"];
+
+        if (needSql.includes("top_urls")) {
+          selectCols.push(
+            "CASE WHEN url IS NOT NULL AND CAST(url AS VARCHAR) != '' AND TRY_CAST(elapsed AS DOUBLE) IS NOT NULL THEN CAST(url AS VARCHAR) END AS url_key",
+          );
+          consolidator.add({
+            key: "top_urls",
+            dimensions: ["url_key"],
+            metrics: {
+              url: "ANY_VALUE(url_key)",
+              req_count: "COUNT(*) FILTER (WHERE url_key IS NOT NULL)",
+              avg_ms: "AVG(elapsed_ms) FILTER (WHERE url_key IS NOT NULL)",
+              p50_ms: "(QUANTILE_CONT(elapsed_ms, [0.5, 0.95, 0.99]) FILTER (WHERE url_key IS NOT NULL))[1]",
+              p95_ms: "(QUANTILE_CONT(elapsed_ms, [0.5, 0.95, 0.99]) FILTER (WHERE url_key IS NOT NULL))[2]",
+              p99_ms: "(QUANTILE_CONT(elapsed_ms, [0.5, 0.95, 0.99]) FILTER (WHERE url_key IS NOT NULL))[3]",
+            },
+            having: `url_key IS NOT NULL AND req_count > ${MIN_URL_REQUESTS}`,
+            orderBy: `${sortColumn} DESC NULLS LAST`,
+            limit: PERF_TOP_N,
+          });
+        }
+
+        if (needSql.includes("top_asns")) {
+          selectCols.push(
+            "CASE WHEN asn IS NOT NULL AND CAST(asn AS VARCHAR) != '' AND TRY_CAST(elapsed AS DOUBLE) IS NOT NULL THEN CAST(asn AS VARCHAR) END AS asn_key",
+          );
+          consolidator.add({
+            key: "top_asns",
+            dimensions: ["asn_key"],
+            metrics: {
+              asn: "ANY_VALUE(asn_key)",
+              req_count: "COUNT(*) FILTER (WHERE asn_key IS NOT NULL)",
+              avg_ms: "AVG(elapsed_ms) FILTER (WHERE asn_key IS NOT NULL)",
+              p50_ms: "(QUANTILE_CONT(elapsed_ms, [0.5, 0.95, 0.99]) FILTER (WHERE asn_key IS NOT NULL))[1]",
+              p95_ms: "(QUANTILE_CONT(elapsed_ms, [0.5, 0.95, 0.99]) FILTER (WHERE asn_key IS NOT NULL))[2]",
+              p99_ms: "(QUANTILE_CONT(elapsed_ms, [0.5, 0.95, 0.99]) FILTER (WHERE asn_key IS NOT NULL))[3]",
+            },
+            having: `asn_key IS NOT NULL AND req_count > ${MIN_ASN_REQUESTS}`,
+            orderBy: `${sortColumn} DESC NULLS LAST`,
+            limit: PERF_TOP_N,
+          });
+        }
+
+        if (needSql.includes("ttl_dist")) {
+          selectCols.push(
+            "TRY_CAST(ttl AS DOUBLE) AS ttl_val",
+            `CASE WHEN TRY_CAST(ttl AS DOUBLE) IS NOT NULL THEN ${buildTtlBucketCaseSql("TRY_CAST(ttl AS DOUBLE)")} END AS ttl_bucket`,
+          );
+          consolidator.add({
+            key: "ttl_dist",
+            dimensions: ["ttl_bucket"],
+            metrics: {
+              bucket: "ANY_VALUE(ttl_bucket)",
+              count: "COUNT(*) FILTER (WHERE ttl_bucket IS NOT NULL)",
+              min_ttl: "MIN(ttl_val) FILTER (WHERE ttl_bucket IS NOT NULL)",
+            },
+            having: "ttl_bucket IS NOT NULL",
+            orderBy: "min_ttl ASC",
+          });
+        }
+
+        if (needSql.includes("waterfall")) {
+          selectCols.push(
+            "TRY_CAST(ttfb AS DOUBLE) * 1000.0 AS ttfb_ms",
+            `${ottfbExpr} AS ottfb_ms`,
+            `${ottlbExpr} AS ottlb_ms`,
+            "(TRY_CAST(elapsed AS DOUBLE) IS NOT NULL AND TRY_CAST(ttfb AS DOUBLE) IS NOT NULL) AS wf_ok",
+          );
+          consolidator.add({
+            key: "waterfall",
+            dimensions: [],
+            metrics: {
+              component_count: "COUNT(*) FILTER (WHERE wf_ok)",
+              edge_processing:
+                "SUM(GREATEST(0.0, ttfb_ms - ottfb_ms)) FILTER (WHERE wf_ok) / NULLIF(COUNT(*) FILTER (WHERE wf_ok), 0)",
+              origin_wait:
+                "SUM(ottfb_ms) FILTER (WHERE wf_ok) / NULLIF(COUNT(*) FILTER (WHERE wf_ok), 0)",
+              origin_download:
+                "SUM(GREATEST(0.0, ottlb_ms - ottfb_ms)) FILTER (WHERE wf_ok) / NULLIF(COUNT(*) FILTER (WHERE wf_ok), 0)",
+              client_download:
+                "SUM(GREATEST(0.0, elapsed_ms - GREATEST(ottlb_ms, ttfb_ms))) FILTER (WHERE wf_ok) / NULLIF(COUNT(*) FILTER (WHERE wf_ok), 0)",
+            },
+          });
+        }
+
+        const fromWhere = `FROM (SELECT ${selectCols.join(", ")} FROM logs WHERE (${whereSql})) perf_base`;
+        const [grouped] = await Promise.all([
+          consolidator.execute(fromWhere, params),
+          asnNamesReady ?? Promise.resolve(),
+        ]);
+
+        if (needSql.includes("top_urls")) {
+          response.top_urls = shapePerfTopUrlRows(grouped.top_urls ?? []);
+        }
+        if (needSql.includes("top_asns")) {
+          response.top_asns = shapePerformanceAsnRows(grouped.top_asns ?? []);
+        }
+        if (needSql.includes("ttl_dist")) {
+          response.ttl_dist = shapePerfTtlDistRows(grouped.ttl_dist ?? []);
+        }
+        if (needSql.includes("waterfall")) {
+          const row = grouped.waterfall?.[0];
+          response.waterfall = {
+            avg: row && Number(row.component_count ?? 0) !== 0 ? shapeWaterfallAvg(row) : null,
+          };
+        }
+      })(),
+    );
+  }
+
+  if (sections.has("scatter")) {
+    tasks.push(
+      (async () => {
+        const { sql, params } = buildPerfScatterSql(req, availableColumns);
+        const rows = await client.query(sql, params);
+        response.scatter = shapePerfScatterRows(rows);
+      })(),
+    );
+  }
+
+  await Promise.all(tasks);
+  return response;
+}
+
+async function parsePerformanceRequest(req: Request, url: URL): Promise<PerformanceRequest> {
+  const body = await readJsonObjectBody(req);
+  return {
+    start_time: (body.start_time as string | undefined) ?? url.searchParams.get("start_time"),
+    end_time: (body.end_time as string | undefined) ?? url.searchParams.get("end_time"),
+    range_token: (body.range_token as string | undefined) ?? url.searchParams.get("range_token"),
+    anchor: (body.anchor as string | undefined) ?? url.searchParams.get("anchor"),
+    service_id: (body.service_id as string | undefined) ?? url.searchParams.get("service_id"),
+    filters: (body.filters as FilterSpec | undefined) ?? null,
+    sort_by: (body.sort_by as string | undefined) ?? url.searchParams.get("sort_by") ?? "p99",
+    sections: Array.isArray(body.sections) ? (body.sections as PerformanceSectionName[]) : null,
+  };
+}
+
+/**
+ * Route dispatcher for `/api/performance/aggregates` and `/api/performance`.
+ */
+export async function handlePerformanceRequest(
+  req: Request,
+  path?: string,
+  url?: URL,
+  context?: DuckDBReadContext,
+): Promise<Response | null> {
+  const parsedUrl = url ?? new URL(req.url, "http://localhost");
+  const pathname = (path ?? parsedUrl.pathname).replace(/\/+$/, "");
+
+  if (pathname === "/api/performance/aggregates" || pathname === "/api/performance") {
+    const read = context ?? getDuckDBEngine().readContext();
+    const perfReq = await parsePerformanceRequest(req, parsedUrl);
+    const data = await executePerformanceAggregates(perfReq, read);
+    return Response.json(data, { status: 200 });
+  }
+
+  return null;
+}

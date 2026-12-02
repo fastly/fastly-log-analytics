@@ -1,14 +1,13 @@
 # ADR-13 — Backup, Disaster Recovery, and Data Replay
 
-**Status:** Partially superseded by [ADR-14](14-ducklake-replacement.md), [ADR-21](21-high-scale-serving-architecture.md), & [ADR-22](22-postgres-only-metadata.md)
+**Status:** Partially superseded by [ADR-21](21-high-scale-serving-architecture.md) & [ADR-22](22-postgres-only-metadata.md)
 **Decided by:** Engineering retrospective
 
 > [!NOTE]
 > **Architectural Amendments (v3.0):**
-> - **Unified PostgreSQL 16 Metadata ([ADR-22](22-postgres-only-metadata.md)):** Per-service SQLite `metadata.db` files and local `iceberg_catalog.db` have been completely eliminated. All operational metadata (`ingested_files`, `cron_runs`, `usage_log`, `audit_logs`) and the DuckLake catalog reside in PostgreSQL 16 (`METADATA_DSN` and `DUCKLAKE_CATALOG`).
-> - **DuckLake Commit Catalog ([ADR-14](14-ducklake-replacement.md)):** Long-term storage uses DuckLake tables rather than PyIceberg `metadata.json` pointer chains.
-> - **High-Scale Mode ([ADR-21](21-high-scale-serving-architecture.md)):** ClickHouse data is reconstructed from immutable FOS archive Parquet.
-> - **Core Invariant Preserved:** **FOS remains the ultimate source of truth** for raw logs and durable storage; database tier state is fully regenerable from FOS via ingest replay and PostgreSQL backups.
+> - **Unified PostgreSQL 16 Metadata ([ADR-22](22-postgres-only-metadata.md)):** Per-service SQLite `metadata.db` files and local catalog files have been completely eliminated. All operational metadata (`ingested_files`, `cron_runs`, `usage_log`, `audit_logs`) and the ingest control plane reside in PostgreSQL 16 (`METADATA_DSN`).
+> - **Unified ClickHouse & FOS Batch Archive ([ADR-21](21-high-scale-serving-architecture.md)):** ClickHouse tables (`request_facts`, `rum_*_facts`, `cmcd_projection_facts`, and minute projections) serve all queries and are reconstructed from immutable FOS archive Parquet (`high-scale/archive/`).
+> - **Core Invariant Preserved:** **FOS remains the ultimate source of truth** for raw logs and durable archive artifacts; database tier state is regenerable from FOS via archive replay (`scripts/backfill_high_scale.py`) and PostgreSQL backups.
 
 ## 1. Context & Motivation
 
@@ -39,7 +38,7 @@ This means:
 - **No backups of the Iceberg catalog SQLite.** Reading FOS's `metadata.json` rebuilds it.
 - **Soft-backup of metadata.db is desirable but not yet implemented.** It contains `ingested_files` (the dedup ledger that makes ingest idempotent), `cron_runs` (operational history), `usage_log` (cost attribution), and `audit_log` (analyst session events). Losing it means: (a) ingest re-discovers all files (correct, but expensive); (b) cron history starts fresh (low impact); (c) usage_log resets to zero (cost attribution gap until rebuilt); (d) audit log resets (security/compliance gap — if compliance becomes a real requirement, this needs to change).
 - **FOS bucket is backed by the FOS provider's SLA.** We do not maintain a separate copy. If we ever want one, it's a `gsutil rsync` / equivalent cron and a budget conversation.
-- **Service config JSON** in `/mnt/app-data/configs/{service_id}.json` IS lost-on-VM-loss and IS load-bearing. It contains FOS credentials, CDN secrets, log-field config, ingest schedule. **This is the one piece of VM-disk state that genuinely needs an off-VM backup.** Today there's no automation; recovery requires re-provisioning from the operator's notes.
+- **Service config** (originally JSON on VM disk, now PostgreSQL `service_configs` in v3 — [ADR-22](22-postgres-only-metadata.md)) IS load-bearing on host loss. It contains FOS credentials, CDN secrets, log-field config, ingest schedule. In v3, `meta/dr_state.json` + `scripts/restore_from_fos.py` (with `FASTLY_API_KEY`) restores service configs and mints fresh bucket-scoped FOS keys.
 
 ### 2.2 RTO / RPO targets
 
@@ -66,7 +65,7 @@ Each failure mode has a named procedure. Operators consult these instead of impr
 3. `~/restart.sh` to pull repo, rebuild containers, start backend healthy on the new instance.
 4. First request per service triggers iceberg_catalog auto-rebuild from FOS metadata.json.
 5. First sync cron tick repopulates metadata.db ingested_files via re-LIST of FOS.
-6. Rollup backfill runs via the [`POST /api/admin/backfill-bundle-rollups`](../../backend/routers/admin/compaction.py) endpoint (or the recompute cron); takes minutes-to-hours depending on per-service data volume.
+6. Rollup backfill runs via the `POST /api/admin/backfill-bundle-rollups` (removed) endpoint (or the recompute cron); takes minutes-to-hours depending on per-service data volume.
 7. Dashboard queries return data once first query rebuilds the DuckDB view.
 
 #### B. Service config corruption — restore from backup or re-provision
@@ -83,7 +82,7 @@ Each failure mode has a named procedure. Operators consult these instead of impr
 6. `audit_log` starts empty; compliance gap depending on retention policy.
 
 #### D. iceberg_catalog.db corruption — let it auto-rebuild
-1. Stop backend, delete `cache/{fos_bucket}/iceberg_catalog.db` (the cache dir is keyed by FOS bucket name, not service_id — map service_id → bucket via `configs/{service_id}.json` `bucket`), restart.
+1. Stop backend, delete `cache/{fos_bucket}/iceberg_catalog.db` (the cache dir is keyed by FOS bucket name, not service_id — map service_id → bucket via the service's config `fos_bucket` field), restart.
 2. First query triggers `_get_catalog()` to refresh from FOS metadata.json.
 3. No data loss; this is a pure cache.
 
@@ -102,7 +101,7 @@ Each failure mode has a named procedure. Operators consult these instead of impr
 
 The ADR's job is to make the current state explicit, not to commit to new infrastructure. These are the deferred decisions:
 
-- ~~**Service config off-VM backup.**~~ **Done 2026-06-10.** Operator-workstation script at [scripts/backup_service_configs.sh](../../scripts/backup_service_configs.sh) tars `/mnt/app-data/configs/` via `gcloud compute ssh + sudo tar` and uploads a timestamped tarball to a GCS bucket. Bucket has a 30-day delete lifecycle. Configuration (bucket, instance, zone, configs path) lives in env vars — no infra-specific values in the repo. Automation source (scheduling) is still operator's choice — operator-laptop cron, GH Actions workload-identity, or VM-side cron after SA attachment; the script itself works from any of the three. **Freshness is now observable (SRE-11):** when `BACKUP_MARKER_VM_PATH` is set, the script writes a VM-local marker on success that the admin System Health card reads (`config_backup` in `/api/admin/health-snapshot`) — so a never-run or stale backup is visible at a glance instead of silently rotting. The marker doesn't replace scheduling; it makes the absence of scheduling loud.
+- ~~**Service config off-VM backup.**~~ **Done 2026-06-10 (workstation helper retired).** An operator workstation helper previously tared `/mnt/app-data/configs/` via SSH and uploaded a timestamped tarball to a GCS bucket with a 30-day delete lifecycle; configuration lived in operator env vars with no infra-specific values in the repo. **Freshness is now observable (SRE-11):** when a freshness marker is written, the admin System Health card reads (`config_backup` in `/api/admin/health-snapshot`) — so a never-run or stale backup is visible at a glance instead of silently rotting. The marker doesn't replace scheduling; it makes the absence of scheduling loud.
 - **metadata.db nightly snapshot.** Single-file SQLite; cheap to snapshot. Decision: would shorten recovery time for usage_log + cron history. Not yet a real requirement.
 - **FOS bucket cross-region replication.** Cost-significant; only matters if FOS itself fails (which the provider's SLA covers). Defer until that's a measured risk.
 - **Compliance-grade audit log retention.** When/if compliance becomes a real requirement, audit_log needs a real backup strategy. Today it doesn't.

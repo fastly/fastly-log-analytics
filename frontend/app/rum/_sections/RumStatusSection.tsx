@@ -1,20 +1,35 @@
 'use client'
 
 import React, { useState, useEffect } from 'react'
+import dynamic from 'next/dynamic'
 import { useSearchParams } from 'next/navigation'
 import { parseAsString, useQueryState } from 'nuqs'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Activity, AlertTriangle, RefreshCw, TriangleAlert } from 'lucide-react'
 import { AnalyticsCard } from '@/components/AnalyticsCard'
-import { DisableRumDialog, EnableRumDialog, RumSettingsDialog } from '@/components/Rum/RumSettingsDialog'
 import { Badge } from '@/components/ui/badge'
+import { RumStatusHelp } from './RumHelp'
+
+const RumSettingsDialog = dynamic(
+  () => import('@/components/Rum/RumSettingsDialog').then((m) => m.RumSettingsDialog),
+  { ssr: false },
+)
+const EnableRumDialog = dynamic(
+  () => import('@/components/Rum/RumLifecycleDialogs').then((m) => m.EnableRumDialog),
+  { ssr: false },
+)
+const DisableRumDialog = dynamic(
+  () => import('@/components/Rum/RumLifecycleDialogs').then((m) => m.DisableRumDialog),
+  { ssr: false },
+)
 import { Button } from '@/components/ui/button'
 import { CopyButton } from '@/components/ui/confirm-dialog'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Skeleton } from '@/components/ui/skeleton'
 import { useIsAnalyst } from '@/hooks/useBootstrap'
 import { useRumStatus } from '@/hooks/useDashboardCards'
-import { adminJsonResult, client, unwrapClient, queryKeys } from '@/lib/api'
+import { adminFetch, adminJsonResult, client, unwrapClient, queryKeys } from '@/lib/api'
+import { isCloudMode } from '@/lib/cloud-engine/mode'
 import { formatLocalDateTime, cn } from '@/lib/utils'
 import { useServiceStore } from '@/stores/filterStore'
 import type { WithRequired, components } from '@/types/api'
@@ -79,10 +94,12 @@ export function RumFaroVersionCard({ serviceId }: RumFaroVersionCardProps) {
           RUM Settings
         </Button>
       </div>
-      <RumSettingsDialog
-        serviceId={serviceId} open={isUpgradeOpen} onOpenChange={setIsUpgradeOpen}
-        availableVersions={available} currentVersion={current} latestVersion={latest} onComplete={handleComplete}
-      />
+      {isUpgradeOpen && (
+        <RumSettingsDialog
+          serviceId={serviceId} open={isUpgradeOpen} onOpenChange={setIsUpgradeOpen}
+          availableVersions={available} currentVersion={current} latestVersion={latest} onComplete={handleComplete}
+        />
+      )}
     </>
   )
 }
@@ -118,6 +135,8 @@ export function RumStatusPanel() {
   const isAnalyst = useIsAnalyst()
   const [isEnableOpen, setIsEnableOpen] = useState(false)
   const [isDisableOpen, setIsDisableOpen] = useState(false)
+  const [isReapplying, setIsReapplying] = useState(false)
+  const [reapplyError, setReapplyError] = useState<string | null>(null)
 
   const { data: status, isLoading: isStatusLoading, isFetching: isStatusFetching, refetch: refetchStatus } =
     useRumStatus(serviceId, { refetchInterval: 30_000 })
@@ -130,14 +149,54 @@ export function RumStatusPanel() {
     await Promise.all([
       refetchStatus(),
       refetchServices(),
-      serviceId ? queryClient.invalidateQueries({ queryKey: ['rum-versions', serviceId] }) : Promise.resolve(),
+      serviceId ? queryClient.invalidateQueries({ queryKey: queryKeys.rumVersions(serviceId) }) : Promise.resolve(),
     ])
+  }
+
+  const handleReapplyVcl = async () => {
+    if (!serviceId || !status || isReapplying) return
+    setIsReapplying(true)
+    setReapplyError(null)
+    try {
+      const payload = {
+        capture_vitals: status.capture_vitals ?? true,
+        capture_performance: status.capture_performance ?? true,
+        capture_errors: status.capture_errors ?? true,
+        capture_events: status.capture_events ?? true,
+        capture_resources: status.capture_resources ?? true,
+        sample_rate: status.sample_rate ?? 1.0,
+        error_sample_rate: status.error_sample_rate ?? 1.0,
+        resource_sample_rate: status.resource_sample_rate ?? 0.1,
+        custom_condition: status.custom_condition ?? '',
+        ...(typeof status.log_period === 'number' ? { log_period: status.log_period } : {}),
+        ...(typeof status.retention_days === 'number' ? { retention_days: status.retention_days } : {}),
+      }
+      const res = await adminFetch(`/api/services/${encodeURIComponent(serviceId)}/rum/settings`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      })
+      if (!res.ok) {
+        const errJson = await res.json().catch(() => ({}))
+        const msg =
+          (typeof errJson.detail === 'object' && errJson.detail?.error) ||
+          (typeof errJson.detail === 'string' && errJson.detail) ||
+          errJson.error ||
+          'Failed to re-apply RUM VCL'
+        throw new Error(msg)
+      }
+      await handleManualRefresh()
+    } catch (err) {
+      setReapplyError(err instanceof Error ? err.message : 'Failed to re-apply RUM VCL')
+    } finally {
+      setIsReapplying(false)
+    }
   }
 
   if (isAnalyst && (status?.unauthorized || (!isInitialLoading && !status?.enabled))) {
     const denied = !!status?.unauthorized
     return (
-      <AnalyticsCard title="RUM Status">
+      <AnalyticsCard title="RUM Status" helpContent={<RumStatusHelp />}>
         <div className="flex flex-col items-center justify-center gap-4 py-16 text-center">
           <AlertTriangle className={cn('h-12 w-12', denied ? 'text-destructive' : 'text-muted-foreground')} />
           <div>
@@ -164,6 +223,12 @@ export function RumStatusPanel() {
 
   return (
     <div className="space-y-4" data-testid="admin-rum-panel">
+      {isCloudMode() && (
+        <p role="status" className="rounded-lg border bg-muted/30 p-3 text-sm text-muted-foreground">
+          Cloud RUM changes use native service reconcile jobs. Enable, disable, settings and SDK upgrades
+          are reported as successful only after the job completes. Disabling RUM preserves retained data.
+        </p>
+      )}
       <div
         className="flex items-center justify-between gap-3 rounded-lg border bg-card px-4 py-3 h-[56px] min-h-[56px]"
         data-testid="admin-rum-toolbar"
@@ -190,7 +255,11 @@ export function RumStatusPanel() {
       </div>
 
       <div className="min-h-[260px]" data-testid="admin-rum-status-reservation">
-        <AnalyticsCard title="RUM Status" className={cn('space-y-4 min-h-[260px]', isRefreshing && 'opacity-40 pointer-events-none transition-opacity')}>
+        <AnalyticsCard
+          title="RUM Status"
+          helpContent={<RumStatusHelp />}
+          className={cn('space-y-4 min-h-[260px]', isRefreshing && 'opacity-40 pointer-events-none transition-opacity')}
+        >
           <div data-testid="admin-rum-status-card" className="space-y-4">
             {isInitialLoading ? (
               <div className="space-y-4" data-testid="admin-rum-status-skeleton">
@@ -211,9 +280,27 @@ export function RumStatusPanel() {
                       <p className="text-sm" data-testid="admin-rum-enabled-at">
                         <strong>Enabled at:</strong> {status.enabled_at ? formatLocalDateTime(status.enabled_at) : 'Unknown'}
                       </p>
-                      <p className="text-sm" data-testid="admin-rum-vcl-drift">
-                        <strong>VCL Drift:</strong> {status.vcl_drift ? '⚠️ Yes' : '✅ No'}
+                      <p className="text-sm flex items-center gap-2 flex-wrap" data-testid="admin-rum-vcl-drift">
+                        <span><strong>VCL Drift:</strong> {status.vcl_drift ? '⚠️ Yes' : '✅ No'}</span>
+                        {status.vcl_drift && !isAnalyst && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            className="h-6 px-2 text-xs"
+                            disabled={isReapplying}
+                            onClick={handleReapplyVcl}
+                            data-testid="admin-rum-reapply-btn"
+                          >
+                            {isReapplying ? 'Re-applying…' : 'Re-apply'}
+                          </Button>
+                        )}
                       </p>
+                      {reapplyError && (
+                        <p className="text-xs text-destructive" role="alert">
+                          {reapplyError}
+                        </p>
+                      )}
                       {!isAnalyst && (
                         <p className="text-sm" data-testid="admin-rum-capture-summary">
                           <strong>Collectors:</strong> {enabledCollectors.length > 0 ? enabledCollectors.join(', ') : 'None'}
@@ -238,8 +325,12 @@ export function RumStatusPanel() {
         </AnalyticsCard>
       </div>
 
-      <EnableRumDialog service={currentService} open={isEnableOpen} onOpenChange={setIsEnableOpen} onComplete={async () => { await refetchStatus() }} />
-      <DisableRumDialog service={currentService} open={isDisableOpen} onOpenChange={setIsDisableOpen} onComplete={async () => { await refetchStatus() }} />
+      {isEnableOpen && (
+        <EnableRumDialog service={currentService} open={isEnableOpen} onOpenChange={setIsEnableOpen} onComplete={async () => { await refetchStatus() }} />
+      )}
+      {isDisableOpen && (
+        <DisableRumDialog service={currentService} open={isDisableOpen} onOpenChange={setIsDisableOpen} onComplete={async () => { await refetchStatus() }} />
+      )}
     </div>
   )
 }

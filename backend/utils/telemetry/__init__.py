@@ -28,10 +28,7 @@ from pathlib import Path as Path
 from types import FrameType as FrameType
 from typing import Any as Any
 
-import aiohttp as aiohttp
 import structlog as structlog
-import yarl as yarl
-from aiohttp import web as web
 from botocore.auth import S3SigV4Auth as S3SigV4Auth
 from botocore.awsrequest import AWSRequest as AWSRequest
 from botocore.credentials import Credentials as Credentials
@@ -144,9 +141,6 @@ from backend.utils.http import (
     _DEFAULT_UA as _DEFAULT_UA,
 )
 from backend.utils.http import (
-    http_get_text as http_get_text,
-)
-from backend.utils.http import (
     make_client as make_client,
 )
 from backend.utils.module_shim import install_shim_module
@@ -160,21 +154,20 @@ from backend.utils.telemetry import (
     metrics as _metrics,
 )
 from backend.utils.telemetry import (
-    proxy_server as _proxy_server,
-)
-from backend.utils.telemetry import (
     system_stats as _system_stats,
 )
 
 if getattr(sys.modules.get(__name__), "_SHIM_INITIALIZED", False):
-    for _m in (sys.modules[__name__], _logging_config, _system_stats, _log_flusher, _proxy_server, _metrics):
+    for _m in (sys.modules[__name__], _logging_config, _system_stats, _log_flusher, _metrics):
         _m.__dict__.pop("__shim_rules__", None)
     _importlib.reload(_logging_config)
     _importlib.reload(_system_stats)
     _importlib.reload(_log_flusher)
-    _importlib.reload(_proxy_server)
     _importlib.reload(_metrics)
 
+from backend.utils.telemetry.fos_metering import (  # noqa: E402
+    _BOTO3_CALLER_HINT as _BOTO3_CALLER_HINT,
+)
 from backend.utils.telemetry.log_flusher import (  # noqa: E402
     _IN_FLIGHT_LOCK as _IN_FLIGHT_LOCK,
 )
@@ -222,6 +215,9 @@ from backend.utils.telemetry.log_flusher import (  # noqa: E402
 )
 from backend.utils.telemetry.log_flusher import (  # noqa: E402
     _log_flusher_loop as _log_flusher_loop,
+)
+from backend.utils.telemetry.log_flusher import (  # noqa: E402
+    _reset_for_tests as _reset_for_tests,
 )
 from backend.utils.telemetry.log_flusher import (  # noqa: E402
     _submit_log_write as _submit_log_write,
@@ -425,9 +421,6 @@ from backend.utils.telemetry.metrics import (  # noqa: E402
     get_page_load_id as get_page_load_id,
 )
 from backend.utils.telemetry.metrics import (  # noqa: E402
-    get_page_telemetry as get_page_telemetry,
-)
-from backend.utils.telemetry.metrics import (  # noqa: E402
     get_process_context as get_process_context,
 )
 from backend.utils.telemetry.metrics import (  # noqa: E402
@@ -482,118 +475,7 @@ from backend.utils.telemetry.metrics import (  # noqa: E402
     start_call_tracking as start_call_tracking,
 )
 from backend.utils.telemetry.metrics import (  # noqa: E402
-    track_query as track_query,
-)
-from backend.utils.telemetry.metrics import (  # noqa: E402
     tracked_call as tracked_call,
-)
-from backend.utils.telemetry.proxy_server import (  # noqa: E402
-    _BOTO3_CALLER_HINT as _BOTO3_CALLER_HINT,
-)
-from backend.utils.telemetry.proxy_server import (  # noqa: E402
-    _HOP_BY_HOP as _HOP_BY_HOP,
-)
-from backend.utils.telemetry.proxy_server import (  # noqa: E402
-    _LOOP as _LOOP,
-)
-from backend.utils.telemetry.proxy_server import (  # noqa: E402
-    _LOOPBACK_HOSTS as _LOOPBACK_HOSTS,
-)
-from backend.utils.telemetry.proxy_server import (  # noqa: E402
-    _POOL_PER_HOST as _POOL_PER_HOST,
-)
-from backend.utils.telemetry.proxy_server import (  # noqa: E402
-    _PORT as _PORT,
-)
-from backend.utils.telemetry.proxy_server import (  # noqa: E402
-    _READY as _READY,
-)
-from backend.utils.telemetry.proxy_server import (  # noqa: E402
-    _RETRYABLE_CONNECTION_ERRORS as _RETRYABLE_CONNECTION_ERRORS,
-)
-from backend.utils.telemetry.proxy_server import (  # noqa: E402
-    _RUNNER as _RUNNER,
-)
-from backend.utils.telemetry.proxy_server import (  # noqa: E402
-    _SERVER_THREAD as _SERVER_THREAD,
-)
-from backend.utils.telemetry.proxy_server import (  # noqa: E402
-    _SESSION as _SESSION,
-)
-from backend.utils.telemetry.proxy_server import (  # noqa: E402
-    _START_LOCK as _START_LOCK,
-)
-from backend.utils.telemetry.proxy_server import (  # noqa: E402
-    _TELEMETRY_HEADERS as _TELEMETRY_HEADERS,
-)
-from backend.utils.telemetry.proxy_server import (  # noqa: E402
-    _UPSTREAM_KEEPALIVE_S as _UPSTREAM_KEEPALIVE_S,
-)
-from backend.utils.telemetry.proxy_server import (  # noqa: E402
-    _UPSTREAM_TIMEOUT as _UPSTREAM_TIMEOUT,
-)
-from backend.utils.telemetry.proxy_server import (  # noqa: E402
-    _UPSTREAM_TIMEOUT_TOTAL_S as _UPSTREAM_TIMEOUT_TOTAL_S,
-)
-from backend.utils.telemetry.proxy_server import (  # noqa: E402
-    _build_details as _build_details,
-)
-from backend.utils.telemetry.proxy_server import (  # noqa: E402
-    _build_upstream_headers as _build_upstream_headers,
-)
-from backend.utils.telemetry.proxy_server import (  # noqa: E402
-    _bust_config_cache as _bust_config_cache,
-)
-from backend.utils.telemetry.proxy_server import (  # noqa: E402
-    _cdn_host_for as _cdn_host_for,
-)
-from backend.utils.telemetry.proxy_server import (  # noqa: E402
-    _create_session as _create_session,
-)
-from backend.utils.telemetry.proxy_server import (  # noqa: E402
-    _handle_request_inner as _handle_request_inner,
-)
-from backend.utils.telemetry.proxy_server import (  # noqa: E402
-    _is_target_host_allowed as _is_target_host_allowed,
-)
-from backend.utils.telemetry.proxy_server import (  # noqa: E402
-    _load_config_cached as _load_config_cached,
-)
-from backend.utils.telemetry.proxy_server import (  # noqa: E402
-    _reset_for_tests as _reset_for_tests,
-)
-from backend.utils.telemetry.proxy_server import (  # noqa: E402
-    _run_server as _run_server,
-)
-from backend.utils.telemetry.proxy_server import (  # noqa: E402
-    _scheme_host as _scheme_host,
-)
-from backend.utils.telemetry.proxy_server import (  # noqa: E402
-    _service_for_target as _service_for_target,
-)
-from backend.utils.telemetry.proxy_server import (  # noqa: E402
-    _sign_request as _sign_request,
-)
-from backend.utils.telemetry.proxy_server import (  # noqa: E402
-    _strip_port_for_loopback_check as _strip_port_for_loopback_check,
-)
-from backend.utils.telemetry.proxy_server import (  # noqa: E402
-    handle_healthz as handle_healthz,
-)
-from backend.utils.telemetry.proxy_server import (  # noqa: E402
-    handle_request as handle_request,
-)
-from backend.utils.telemetry.proxy_server import (  # noqa: E402
-    install_boto3_proxy_hook as install_boto3_proxy_hook,
-)
-from backend.utils.telemetry.proxy_server import (  # noqa: E402
-    proxy_endpoint as proxy_endpoint,
-)
-from backend.utils.telemetry.proxy_server import (  # noqa: E402
-    start_proxy_server as start_proxy_server,
-)
-from backend.utils.telemetry.proxy_server import (  # noqa: E402
-    stop_proxy_server as stop_proxy_server,
 )
 from backend.utils.telemetry.system_stats import (  # noqa: E402
     _active_count as _active_count,
@@ -680,7 +562,7 @@ from backend.utils.time_window import (  # noqa: E402
     resolve_window as resolve_window,
 )
 
-_SUBMODULES = (_logging_config, _metrics, _proxy_server, _log_flusher, _system_stats)
+_SUBMODULES = (_logging_config, _metrics, _log_flusher, _system_stats)
 _self = sys.modules[__name__]
 
 _ShimModule = install_shim_module(
@@ -690,12 +572,10 @@ _ShimModule = install_shim_module(
         "logging_config",
         "metrics",
         "system_stats",
-        "proxy_server",
         "log_flusher",
         "_logging_config",
         "_metrics",
         "_system_stats",
-        "_proxy_server",
         "_log_flusher",
         "_self",
     ),
@@ -704,15 +584,7 @@ _ShimModule = install_shim_module(
         "_dropped": _metrics,
         "_sync_redis": _log_flusher,
         "_LOG_FLUSHER_THREAD": _log_flusher,
-        "_IN_FLIGHT_REQUESTS": _proxy_server,
-        "_PORT": _proxy_server,
-        "_SERVER_THREAD": _proxy_server,
-        "_RUNNER": _proxy_server,
-        "_LOOP": _proxy_server,
-        "_SESSION": _proxy_server,
-        "_UPSTREAM_TIMEOUT_TOTAL_S": _proxy_server,
-        "_UPSTREAM_TIMEOUT": _proxy_server,
-        "_UPSTREAM_KEEPALIVE_S": _proxy_server,
+        "_IN_FLIGHT_REQUESTS": _log_flusher,
         "_active_count": _system_stats,
     },
 )

@@ -8,19 +8,16 @@ from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
 from unittest.mock import patch
 
-import botocore.exceptions
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 import backend.core.metadata as metadata_db
 from backend import config
-from backend.core import log_fields as lf_module
 from backend.core.metadata.usage_log import CronLeaseHeldError
 from backend.main import app
 from backend.models.common import CronSettingsPartial
 from backend.provision import fastly_api
-from backend.provision.cmcd_fields import _CMCD_FIELD_NAMES
 from backend.routers.services import core as services_core
 from tests._helpers.config_fakes import mutate_via_save
 from tests._helpers.wire import parse_sse_events as _parse_sse_events
@@ -35,7 +32,6 @@ _BASE_CFG = {
     "log_period": 60,
     "provisioning": {
         "cron_sync": {"enabled": True, "interval_mins": 1},
-        "cron_compact": {"enabled": True, "commit_interval_mins": 60},
     },
 }
 
@@ -46,7 +42,7 @@ _FIELD_CREATE_BODY = {
     "label": "Environment",
     "vcl_log_expression": "req.http.X-Env",
     "collection_stage": "edge",
-    "duckdb_type": "VARCHAR",
+    "sql_type": "VARCHAR",
     "value_type": "string",
     "bytes_estimate": 10,
     "enabled": True,
@@ -111,41 +107,54 @@ def _mutate_cfg_ctx(initial_cfg: dict | None = None, *extra_patches):
 
 
 # ── Credentials & Cron Settings ──
-def test_credentials_access_key_saves_to_config():
-    with _mutate_cfg_ctx(_cfg()) as saved, patch("backend.core.duckdb._get_fos_client") as mock_fos:
-        mock_fos.return_value.list_objects_v2.return_value = {"Contents": []}
+def test_credentials_missing_api_token_returns_400():
+    with patch("backend.config.load_config", return_value=_cfg()):
         response = _client().patch("/api/services/svc1/credentials", json={"access_key": "AKID", "secret_key": "SEC"})
-
-    assert response.status_code == 200 and response.json()["ok"] is True
-    assert saved["fos_access_key_id"] == "AKID" and saved["fos_secret_access_key"] == "SEC"
+    assert response.status_code == 400
+    assert response.json()["detail"]["error"] == "fos_credentials_missing"
 
 
 def test_credentials_missing_service_returns_404():
     with patch("backend.config.load_config", return_value=None):
-        response = _client().patch("/api/services/missing/credentials", json={"access_key": "A", "secret_key": "B"})
+        response = _client().patch("/api/services/missing/credentials", json={"api_token": "tok"})
     assert response.status_code == 404
 
 
-def test_credentials_missing_both_keys_returns_400():
+def test_credentials_blank_api_token_returns_400():
     with patch("backend.config.load_config", return_value=_cfg()):
-        response = _client().patch("/api/services/svc1/credentials", json={"access_key": "AKID"})
+        response = _client().patch("/api/services/svc1/credentials", json={"api_token": "   "})
     assert response.status_code == 400
+    assert response.json()["detail"]["error"] == "fos_credentials_missing"
 
 
-def test_credentials_fos_validation_failure_returns_400():
-    error_response = {"Error": {"Code": "AccessDenied", "Message": "Forbidden"}}
+def test_credentials_terraform_mode_rotates_fos_and_cdn_without_vcl_reconcile():
+    starting_cfg = _cfg(
+        storage_mode="terraform",
+        rum_enabled=True,
+        cdn_url="https://fla-0123456789abcdef01234567.global.ssl.fastly.net",
+        cdn_service_id="cdn-svc-1",
+    )
+    starting_cfg["provisioning"]["fos_key_id"] = "OLD_KEY"
+
+    def fake_fastly(method, path, body=None, token=None, **kw):
+        if method == "POST":
+            return {"access_key": "NEW_AK", "secret_key": "NEW_SK"}
+        if method == "DELETE":
+            return None
+        raise AssertionError(f"unexpected fastly call: {method} {path}")
+
     with (
-        patch("backend.config.load_config", return_value=_cfg()),
-        patch("backend.core.duckdb._get_fos_client") as mock_fos,
+        _mutate_cfg_ctx(starting_cfg, patch("backend.core.fastly.client.fastly", side_effect=fake_fastly)) as saved,
+        patch("backend.provision.declarative.reconciler.reconcile_cdn_service_state") as mock_cdn,
+        patch("backend.provision.declarative.reconciler.transactional_vcl_reconcile") as mock_vcl,
     ):
-        mock_fos.return_value.list_objects_v2.side_effect = botocore.exceptions.ClientError(
-            error_response, "ListObjectsV2"
-        )
-        response = _client().patch("/api/services/svc1/credentials", json={"access_key": "BAD", "secret_key": "BAD"})
+        response = _client().patch("/api/services/svc1/credentials", json={"api_token": "tok_tf"})
 
-    assert response.status_code == 400
-    detail = response.json()["detail"]
-    assert detail["error"] == "fos_credentials_invalid" and "Validation failed" in detail["message"]
+    assert response.status_code == 200
+    assert response.json()["access_key_id"] == "NEW_AK"
+    assert saved["fos_access_key_id"] == "NEW_AK" and saved["fos_secret_access_key"] == "NEW_SK"
+    mock_cdn.assert_called_once_with("svc1", "tok_tf", activate=True)
+    mock_vcl.assert_not_called()
 
 
 def test_cron_settings_saves_enabled_flag():
@@ -175,102 +184,6 @@ def test_cron_settings_only_saves_allowed_keys():
     with _mutate_cfg_ctx(_cfg()) as saved:
         _client().post("/api/services/svc1/cron-settings", json={"cron_sync": {"enabled": True, "rogue_key": "evil"}})
     assert "rogue_key" not in saved.get("provisioning", {}).get("cron_sync", {})
-
-
-# ── Log Fields & Time Range ──
-def test_log_fields_saves_to_config():
-    with _mutate_cfg_ctx(_cfg(log_fields=_BASE_LF)) as saved:
-        new_lf = {"preset": "standard", "groups": ["A", "B", "C"], "schema_version": 2}
-        response = _client().post("/api/services/svc1/log-fields", json={"log_fields": new_lf})
-    assert response.status_code == 200 and response.json()["ok"] is True
-    assert "C" in saved["log_fields"]["groups"]
-
-
-def test_log_fields_set_reinjects_cmcd_fields_when_cmcd_enabled():
-    initial = _cfg(log_fields=_BASE_LF, cmcd={"enabled": True, "mode": "query_string", "version": 1})
-    with _mutate_cfg_ctx(initial) as saved:
-        response = _client().post(
-            "/api/services/svc1/log-fields",
-            json={
-                "log_fields": {
-                    "preset": "standard",
-                    "groups": ["A", "B", "C"],
-                    "schema_version": 2,
-                    "custom_fields": [{"name": "my_custom", "duckdb_type": "VARCHAR", "enabled": True}],
-                }
-            },
-        )
-
-    assert response.status_code == 200
-    saved_names = {cf["name"] for cf in saved["log_fields"]["custom_fields"]}
-    for name in _CMCD_FIELD_NAMES:
-        assert name in saved_names, f"CMCD field {name!r} was stripped by a log-fields write"
-    assert "my_custom" in saved_names
-
-
-def test_log_fields_set_strips_cmcd_fields_when_cmcd_disabled():
-    with _mutate_cfg_ctx(_cfg(log_fields=_BASE_LF)) as saved:
-        response = _client().post(
-            "/api/services/svc1/log-fields",
-            json={
-                "log_fields": {
-                    "preset": "standard",
-                    "groups": ["A", "B", "C"],
-                    "schema_version": 2,
-                    "custom_fields": [
-                        {"name": "my_custom", "duckdb_type": "VARCHAR", "enabled": True},
-                        {"name": "cmcd_sid", "duckdb_type": "VARCHAR", "enabled": True},
-                    ],
-                }
-            },
-        )
-
-    assert response.status_code == 200
-    assert {cf["name"] for cf in saved["log_fields"]["custom_fields"]} == {"my_custom"}
-
-
-def test_log_fields_no_changes_detected():
-    stored_lf = {**_BASE_LF, "format_hash": lf_module.format_hash(_BASE_LF)}
-    with _mutate_cfg_ctx(_cfg(log_fields=stored_lf)) as saved:
-        response = _client().post("/api/services/svc1/log-fields", json={"log_fields": _BASE_LF})
-
-    assert response.status_code == 200
-    data = response.json()
-    assert data["ok"] is True and "No changes" in data["message"]
-    assert saved == {}
-
-
-def test_log_fields_missing_log_fields_key_returns_422():
-    with patch("backend.config.load_config", return_value=_cfg()):
-        response = _client().post("/api/services/svc1/log-fields", json={})
-    assert response.status_code == 422
-
-
-def test_log_fields_missing_service_returns_404():
-    with patch("backend.config.load_config", return_value=None):
-        response = _client().post("/api/services/missing/log-fields", json={"log_fields": _BASE_LF})
-    assert response.status_code == 404
-
-
-def test_time_range_delete_clears_provisioning_entry():
-    cfg = _cfg()
-    cfg["provisioning"]["time_range"] = {"start": "2026-01-01", "end": "2026-02-01"}
-    with _mutate_cfg_ctx(cfg) as saved:
-        response = _client().delete("/api/services/svc1/time-range")
-    assert response.status_code == 200 and response.json()["ok"] is True
-    assert "time_range" not in saved.get("provisioning", {})
-
-
-def test_time_range_delete_no_op_when_not_set():
-    with patch("backend.config.load_config", return_value=_cfg()):
-        response = _client().delete("/api/services/svc1/time-range")
-    assert response.status_code == 200 and "No time_range" in response.json()["message"]
-
-
-def test_time_range_delete_missing_service_returns_404():
-    with patch("backend.config.load_config", return_value=None):
-        response = _client().delete("/api/services/missing/time-range")
-    assert response.status_code == 404
 
 
 # ── Custom Fields CRUD & Type Evolution ──
@@ -333,17 +246,17 @@ def test_custom_field_patch_rejects_type_change_when_field_in_storage():
     with _mutate_cfg_ctx(
         _cfg_with_field(),
         patch("backend.provision.validate_log_format", return_value=[]),
-        patch("backend.core.duckdb.get_source_for_service", return_value={"name": "svc1", "bucket": "b"}),
-        patch("backend.routers.services.core._committed_duckdb_field_types", return_value={"cf_env": "VARCHAR"}),
+        patch("backend.core.fos_client.get_source_for_service", return_value={"name": "svc1", "bucket": "b"}),
+        patch("backend.routers.services.core._committed_field_types", return_value={"cf_env": "VARCHAR"}),
     ) as saved:
         response = _client().patch(
             "/api/services/svc1/custom-fields/cf_env",
-            json={"duckdb_type": "BIGINT", "value_type": "numeric"},
+            json={"sql_type": "BIGINT", "value_type": "numeric"},
         )
 
     assert response.status_code == 422
     errors = response.json().get("detail", {}).get("errors", [])
-    assert any("duckdb_type" in e.lower() or "data type" in e.lower() for e in errors)
+    assert any("sql_type" in e.lower() or "data type" in e.lower() for e in errors)
     assert saved == {}
 
 
@@ -351,18 +264,49 @@ def test_custom_field_patch_allows_type_change_before_storage_write():
     with _mutate_cfg_ctx(
         _cfg_with_field(),
         patch("backend.provision.validate_log_format", return_value=[]),
-        patch("backend.core.duckdb.get_source_for_service", return_value={"name": "svc1", "bucket": "b"}),
-        patch("backend.routers.services.core._committed_duckdb_field_types", return_value={}),
+        patch("backend.core.fos_client.get_source_for_service", return_value={"name": "svc1", "bucket": "b"}),
+        patch("backend.routers.services.core._committed_field_types", return_value={}),
     ) as saved:
         response = _client().patch(
             "/api/services/svc1/custom-fields/cf_env",
-            json={"duckdb_type": "BIGINT", "value_type": "numeric"},
+            json={"sql_type": "BIGINT", "value_type": "numeric"},
         )
 
     assert response.status_code == 200
     updated = response.json()["field"]
-    assert updated["duckdb_type"] == "BIGINT" and updated["value_type"] == "numeric"
+    assert updated["sql_type"] == "BIGINT" and updated["value_type"] == "numeric"
     assert saved
+
+
+def test_custom_field_lifecycle_validates_changes_rejects_unsupported_values_and_removes():
+    cfg = _cfg(log_fields={"preset": "standard", "groups": ["A"], "schema_version": 2, "custom_fields": []})
+    with _mutate_cfg_ctx(
+        cfg,
+        patch("backend.provision.validate_log_format", return_value=[]),
+        patch("backend.core.fos_client.get_source_for_service", return_value={"name": "svc1", "bucket": "b"}),
+        patch("backend.routers.services.core._committed_field_types", return_value={}),
+    ) as saved:
+        created = _client().post("/api/services/svc1/custom-fields", json=_FIELD_CREATE_BODY)
+        assert created.status_code == 200
+
+        changed = _client().patch(
+            "/api/services/svc1/custom-fields/cf_env",
+            json={"label": "Changed", "sql_type": "BIGINT", "value_type": "numeric"},
+        )
+        assert changed.status_code == 200
+        assert changed.json()["field"]["sql_type"] == "BIGINT"
+
+        before_rejection = copy.deepcopy(saved)
+        rejected = _client().patch(
+            "/api/services/svc1/custom-fields/cf_env",
+            json={"sql_type": "BOOLEAN", "value_type": "numeric"},
+        )
+        assert rejected.status_code == 422
+        assert saved == before_rejection
+
+        removed = _client().delete("/api/services/svc1/custom-fields/cf_env")
+        assert removed.status_code == 200
+        assert saved["log_fields"]["custom_fields"] == []
 
 
 # ── API Token Rotation ──
@@ -450,7 +394,7 @@ def test_ngwaf_sync_source_missing_yields_error_event():
     with (
         patch("backend.config.load_config", return_value=_cfg(fastly_api_key="key")),
         patch("backend.config.get_ngwaf_workspace_id", return_value="ws-1"),
-        patch("backend.core.duckdb.get_source_for_service", return_value=None),
+        patch("backend.core.fos_client.get_source_for_service", return_value=None),
     ):
         resp = _client().post("/api/services/svc1/ngwaf-sync")
     events = _parse_sse_events(resp.text)
@@ -461,8 +405,8 @@ def test_ngwaf_sync_start_cron_run_raises_yields_error_event():
     with (
         patch("backend.config.load_config", return_value=_cfg(fastly_api_key="key")),
         patch("backend.config.get_ngwaf_workspace_id", return_value="ws-1"),
-        patch("backend.core.duckdb.get_source_for_service", return_value={"name": "svc1", "service_id": "svc1"}),
-        patch("backend.core.duckdb.start_cron_run", side_effect=CronLeaseHeldError("already running")),
+        patch("backend.core.fos_client.get_source_for_service", return_value={"name": "svc1", "service_id": "svc1"}),
+        patch("backend.core.fos_client.start_cron_run", side_effect=CronLeaseHeldError("already running")),
     ):
         resp = _client().post("/api/services/svc1/ngwaf-sync")
     events = _parse_sse_events(resp.text)
@@ -482,29 +426,25 @@ def _ngwaf_sync_ctx(
         stack.enter_context(patch("backend.config.load_config", return_value=_cfg(fastly_api_key="key")))
         stack.enter_context(patch("backend.config.get_ngwaf_workspace_id", return_value="ws-1"))
         stack.enter_context(
-            patch("backend.core.duckdb.get_source_for_service", return_value={"name": "svc1", "service_id": "svc1"})
+            patch("backend.core.fos_client.get_source_for_service", return_value={"name": "svc1", "service_id": "svc1"})
         )
-        stack.enter_context(patch("backend.core.duckdb.start_cron_run", return_value=42))
+        stack.enter_context(patch("backend.core.fos_client.start_cron_run", return_value=42))
         stack.enter_context(
-            patch("backend.core.duckdb.log_cron_run", side_effect=lambda *a, **kw: log_calls.append((a, kw)))
+            patch("backend.core.fos_client.log_cron_run", side_effect=lambda *a, **kw: log_calls.append((a, kw)))
         )
         stack.enter_context(patch("backend.utils.bot_sources.build_matcher", return_value=matcher or (lambda ua: ())))
-        stack.enter_context(
-            patch("backend.core.rollups.security_dims.oldest_unenriched_timestamp", return_value=oldest_ts)
-        )
+        stack.enter_context(patch("backend.cron.jobs.metadata.oldest_unenriched_timestamp", return_value=oldest_ts))
         mock_fetch = stack.enter_context(
-            fetch_patch
-            if fetch_patch is not None
-            else patch("backend.core.rollups.security_dims.fetch_verified_bots_paged")
+            fetch_patch if fetch_patch is not None else patch("backend.cron.jobs.metadata.fetch_verified_bots_paged")
         )
         if upsert_calls is not None:
             stack.enter_context(
                 patch(
-                    "backend.core.rollups.security_dims.upsert_bots",
+                    "backend.cron.jobs.metadata.upsert_bots",
                     side_effect=lambda rows, ws, ts: upsert_calls.append((list(rows), ws, ts)),
                 )
             )
-            stack.enter_context(patch("backend.core.rollups.security_dims.cleanup_old_bots", return_value=0))
+            stack.enter_context(patch("backend.cron.jobs.metadata.cleanup_old_bots", return_value=0))
         yield log_calls, mock_fetch
 
 
@@ -524,7 +464,7 @@ def test_ngwaf_sync_happy_path_streams_page_status_then_done():
 
     with _ngwaf_sync_ctx(
         matcher=lambda ua: ({"id": "googlebot", "name": "Google Bot"},) if "Google" in (ua or "") else (),
-        fetch_patch=patch("backend.core.rollups.security_dims.fetch_verified_bots_paged", return_value=iter(pages)),
+        fetch_patch=patch("backend.cron.jobs.metadata.fetch_verified_bots_paged", return_value=iter(pages)),
         upsert_calls=upsert_calls,
     ):
         resp = _client().post("/api/services/svc1/ngwaf-sync")
@@ -540,9 +480,7 @@ def test_ngwaf_sync_happy_path_streams_page_status_then_done():
 
 def test_ngwaf_sync_fetcher_exception_yields_error_event_and_logs():
     with _ngwaf_sync_ctx(
-        fetch_patch=patch(
-            "backend.core.rollups.security_dims.fetch_verified_bots_paged", side_effect=RuntimeError("NGWAF 503")
-        )
+        fetch_patch=patch("backend.cron.jobs.metadata.fetch_verified_bots_paged", side_effect=RuntimeError("NGWAF 503"))
     ) as (log_calls, _):
         resp = _client().post("/api/services/svc1/ngwaf-sync")
 
@@ -559,7 +497,7 @@ def _post(body: dict, stored_cron_sync: dict) -> dict:
         "service_id": "svc1",
         "name": "Test Service",
         "log_period": 60,
-        "provisioning": {"cron_sync": dict(stored_cron_sync), "cron_compact": {"enabled": True}},
+        "provisioning": {"cron_sync": dict(stored_cron_sync)},
     }
     with _mutate_cfg_ctx(cfg) as saved:
         resp = TestClient(app).post("/api/services/svc1/cron-settings", json=body)
@@ -614,6 +552,150 @@ def test_expiry_tuning_fields_round_trip():
     assert out["keep_snapshot_days"] == 3 and out["expire_interval_mins"] == 30
 
 
+@pytest.mark.no_postgres
+@pytest.mark.parametrize("interval", [5, 15, 30, 60, 360, 1440])
+def test_snapshot_interval_minutes_accepts_all_valid_values(interval: int):
+    model = CronSettingsPartial(snapshot_interval_minutes=interval)  # type: ignore[arg-type]
+    assert model.snapshot_interval_minutes == interval
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize("bad_interval", [0, 1, 10, -5, 1441])
+def test_snapshot_interval_minutes_rejects_invalid_values(bad_interval: int):
+    with pytest.raises(ValidationError, match="snapshot_interval_minutes"):
+        CronSettingsPartial(snapshot_interval_minutes=bad_interval)  # type: ignore[arg-type]
+
+
+@pytest.mark.no_postgres
+def test_service_cron_sync_defaults_snapshot_interval_minutes_to_5():
+    from backend.models.common.services import ServiceCronSync
+
+    sync = ServiceCronSync(enabled=True)
+    assert sync.snapshot_interval_minutes == 5
+
+
+def test_cron_settings_endpoint_persists_and_validates_snapshot_interval_minutes():
+    out = _post(
+        {"cron_sync": {"snapshot_interval_minutes": 60}},
+        {"enabled": True, "interval_seconds": 30, "delete_after": True},
+    )
+    assert out["snapshot_interval_minutes"] == 60
+    assert out["delete_after"] is True and out["enabled"] is True
+
+    # Partial update to unrelated field preserves snapshot_interval_minutes
+    out2 = _post(
+        {"cron_sync": {"enabled": False}},
+        {"enabled": True, "snapshot_interval_minutes": 360},
+    )
+    assert out2["enabled"] is False and out2["snapshot_interval_minutes"] == 360
+
+    # Invalid interval returns HTTP 422
+    cfg = {"service_id": "svc1", "name": "Test", "provisioning": {"cron_sync": {"enabled": True}}}
+    with _mutate_cfg_ctx(cfg):
+        resp = TestClient(app).post(
+            "/api/services/svc1/cron-settings",
+            json={"cron_sync": {"snapshot_interval_minutes": 10}},
+        )
+    assert resp.status_code == 422
+
+
+@pytest.mark.no_postgres
+def test_get_enriched_services_normalizes_legacy_and_custom_snapshot_interval():
+    from backend.services.service_manager import get_enriched_services
+
+    legacy_cfg = {
+        "service_id": "svc_legacy",
+        "name": "Legacy",
+        "provisioning": {"cron_sync": {"enabled": True, "delete_after": True}},
+    }
+    custom_cfg = {
+        "service_id": "svc_custom",
+        "name": "Custom",
+        "provisioning": {"cron_sync": {"enabled": True, "snapshot_interval_minutes": 60}},
+    }
+    with (
+        patch("backend.services.service_manager.svcconfig.list_configs", return_value=[legacy_cfg, custom_cfg]),
+        patch(
+            "backend.services.service_manager.svcconfig.refresh_all_service_names",
+            return_value={"svc_legacy": "Legacy", "svc_custom": "Custom"},
+        ),
+        patch("backend.services.service_manager.svcconfig.get_status", return_value={}),
+        patch("backend.services.service_manager._get_dir_stats", return_value=(0, 0)),
+    ):
+        services = get_enriched_services()
+    by_id = {s["service_id"]: s for s in services}
+    assert by_id["svc_legacy"]["cron_sync"]["snapshot_interval_minutes"] == 5
+    assert by_id["svc_custom"]["cron_sync"]["snapshot_interval_minutes"] == 60
+
+
+def test_write_service_config_persists_and_preserves_snapshot_interval_minutes():
+    from backend import config as svcconfig
+    from backend.provision.orchestrator import write_service_config
+
+    write_service_config(
+        {
+            "logging_service_id": "svc_snap_1",
+            "name": "SnapSvc",
+            "fos_region": "us-east-1",
+            "fos_bucket_name": "bucket",
+            "snapshot_interval_minutes": 60,
+        }
+    )
+    cfg = svcconfig.load_config("svc_snap_1")
+    assert cfg is not None
+    assert cfg["provisioning"]["cron_sync"]["snapshot_interval_minutes"] == 60
+
+    # Re-writing without snapshot_interval_minutes preserves 60
+    write_service_config(
+        {
+            "logging_service_id": "svc_snap_1",
+            "name": "SnapSvc",
+            "fos_region": "us-east-1",
+            "fos_bucket_name": "bucket",
+        }
+    )
+    cfg2 = svcconfig.load_config("svc_snap_1")
+    assert cfg2 is not None
+    assert cfg2["provisioning"]["cron_sync"]["snapshot_interval_minutes"] == 60
+
+    # New service without snapshot_interval_minutes defaults to 5
+    write_service_config(
+        {
+            "logging_service_id": "svc_snap_2",
+            "name": "SnapSvc2",
+            "fos_region": "us-east-1",
+            "fos_bucket_name": "bucket",
+        }
+    )
+    cfg3 = svcconfig.load_config("svc_snap_2")
+    assert cfg3 is not None
+    assert cfg3["provisioning"]["cron_sync"]["snapshot_interval_minutes"] == 5
+
+
+@pytest.mark.no_postgres
+def test_provision_models_validate_snapshot_interval_minutes():
+    from backend.models.common.provision import ProvisionConfigRequest, ProvisionExecuteRequest
+
+    req = ProvisionExecuteRequest(token="tok", service_id="svc1", fos_bucket_name="bkt")
+    assert req.snapshot_interval_minutes == 5
+    req_custom = ProvisionExecuteRequest(
+        token="tok", service_id="svc1", fos_bucket_name="bkt", snapshot_interval_minutes=360
+    )
+    assert req_custom.snapshot_interval_minutes == 360
+    with pytest.raises(ValidationError, match="snapshot_interval_minutes"):
+        ProvisionExecuteRequest(
+            token="tok",
+            service_id="svc1",
+            fos_bucket_name="bkt",
+            snapshot_interval_minutes=12,  # type: ignore[arg-type]
+        )
+
+    cfg_req = ProvisionConfigRequest(snapshot_interval_minutes=1440)
+    assert cfg_req.snapshot_interval_minutes == 1440
+    with pytest.raises(ValidationError, match="snapshot_interval_minutes"):
+        ProvisionConfigRequest(snapshot_interval_minutes=99)  # type: ignore[arg-type]
+
+
 # ── Viewer Key Generation ──
 _FAKE_CFG = {
     "service_id": "svc123",
@@ -652,25 +734,17 @@ def _seed_cache(service_id: str, **overrides) -> dict:
 
 
 @patch("backend.config.load_config")
-@patch("backend.core.fastly.client.get_active_version")
-@patch("backend.core.fastly.client.fastly")
-@patch("backend.core.fastly.client.find_condition")
-def test_logging_settings_extracts_custom_condition(
-    mock_find_condition, mock_fastly, mock_get_active_version, mock_load_config
-):
+def test_logging_settings_extracts_custom_condition(mock_load_config):
     mock_load_config.return_value = {
         "fastly_api_key": "test_token",
-        "provisioning": {"endpoint_name": "Test Endpoint"},
-    }
-    mock_get_active_version.return_value = 1
-    mock_fastly.return_value = {
-        "name": "Test Endpoint",
-        "period": 120,
-        "path": "/logs/raw/%Y-%m-%d/",
-        "response_condition": "Log Sampling",
-    }
-    mock_find_condition.return_value = {
-        "statement": '!segmented_caching.is_inner_req && (req.restarts == 0 && fastly.ff.visits_this_service == 0) && randombool(50, 100) && (std.tolower(req.url) !~ "\\.(jpg|png)$")'
+        "log_period": 120,
+        "last_activated_version": 1,
+        "provisioning": {
+            "endpoint_name": "Test Endpoint",
+            "sample_rate": 50,
+            "edge_only": True,
+            "custom_condition": 'std.tolower(req.url) !~ "\\.(jpg|png)$"',
+        },
     }
 
     response = client.get("/api/services/test-service/logging-settings")
@@ -681,24 +755,12 @@ def test_logging_settings_extracts_custom_condition(
 
 
 @patch("backend.config.load_config")
-@patch("backend.core.fastly.client.get_active_version")
-@patch("backend.core.fastly.client.fastly")
-@patch("backend.core.fastly.client.find_condition")
-def test_logging_settings_custom_condition_fallback(
-    mock_find_condition, mock_fastly, mock_get_active_version, mock_load_config
-):
+def test_logging_settings_custom_condition_fallback(mock_load_config):
     mock_load_config.return_value = {
         "fastly_api_key": "test_token",
+        "log_period": 60,
         "provisioning": {"endpoint_name": "Test Endpoint", "custom_condition": 'req.http.host == "example.com"'},
     }
-    mock_get_active_version.return_value = 1
-    mock_fastly.return_value = {
-        "name": "Test Endpoint",
-        "period": 60,
-        "path": "/logs/raw/",
-        "response_condition": "Log Sampling",
-    }
-    mock_find_condition.return_value = {"statement": "!segmented_caching.is_inner_req && randombool(100, 100)"}
 
     response = client.get("/api/services/test-service/logging-settings")
     assert response.status_code == 200
@@ -713,6 +775,7 @@ def _run_logging_settings_update(
     events: list[dict],
     initial_state: dict | None = None,
     mid_stream_hook=None,
+    use_real_endpoint: bool = False,
 ) -> tuple[dict, dict]:
     disk_state = copy.deepcopy(
         initial_state
@@ -738,12 +801,30 @@ def _run_logging_settings_update(
             if idx == 0 and mid_stream_hook is not None:
                 mid_stream_hook(disk_state)
 
+    from backend.provision.fastly_api import update_logging_endpoint as _real_update_logging_endpoint
+
+    def _real_spy(cfg, tok):
+        captured_cfg.update(cfg)
+        yield from _real_update_logging_endpoint(cfg, tok)
+
+    def _fake_reconcile(sid, _token, mutator=None, **_kwargs):
+        if mutator is not None:
+            config.mutate_config(sid, mutator)
+        if mid_stream_hook is not None:
+            mid_stream_hook(disk_state)
+        return MagicMock(error=None, activated_version=99, changes_applied=["mock"])
+
+    endpoint_side_effect = _real_spy if use_real_endpoint else _gen
+
     with (
         patch("backend.config.load_config", side_effect=_load),
         patch("backend.config.save_config", side_effect=_save) as mock_save,
         patch("backend.config.mutate_config", side_effect=mutate_via_save(mock_save)),
-        patch("backend.provision.update_logging_endpoint", side_effect=_gen),
-        patch("backend.core.duckdb.get_source_for_service", return_value=None),
+        patch("backend.provision.update_logging_endpoint", side_effect=endpoint_side_effect),
+        patch("backend.provision.declarative.reconciler.transactional_vcl_reconcile", side_effect=_fake_reconcile),
+        patch("backend.provision.fastly_api.account_has_rate_limiting", return_value=False),
+        patch("backend.provision._sync_crontab"),
+        patch("backend.core.fos_client.get_source_for_service", return_value=None),
     ):
         response = client.post(f"/api/services/{service_id}/logging-settings/update", params=params)
 
@@ -756,6 +837,7 @@ def test_update_logging_settings_passes_custom_condition():
         "test-service",
         {"period": 120, "sample_rate": 25, "edge_only": True, "custom_condition": 'req.http.x-test == "1"'},
         events=[{"type": "status", "message": "starting"}, {"type": "done", "changed": True}],
+        use_real_endpoint=True,
     )
     assert captured_cfg["log_period"] == 120 and captured_cfg["sample_rate"] == 25 and captured_cfg["edge_only"] is True
     assert captured_cfg["custom_condition"] == 'req.http.x-test == "1"'
@@ -820,6 +902,7 @@ def test_long_running_endpoint_preserves_background_changes():
             "provisioning": {"sample_rate": 100, "edge_only": False},
         },
         mid_stream_hook=lambda state: state.__setitem__("name", "Updated Background Name"),
+        use_real_endpoint=True,
     )
     assert disk_state["log_period"] == 3600
     assert disk_state["provisioning"]["sample_rate"] == 50 and disk_state["provisioning"]["edge_only"] is True
@@ -880,40 +963,13 @@ def test_api_create_custom_field_validation_errors(tmp_path, monkeypatch):
     assert any("already exists" in e for e in resp.json()["detail"]["errors"])
 
 
-@patch("backend.config.load_config")
-@patch("backend.config.save_config")
-@patch("backend.core.duckdb.get_source_for_service")
-def test_custom_fields_persist_on_log_fields_update(mock_get_source, mock_save_config, mock_load_config):
-    mock_get_source.return_value = None
-    mock_load_config.return_value = {
-        "log_fields": {
-            "groups": ["A", "B"],
-            "custom_fields": [
-                {"name": "my_custom_field", "label": "My Custom Field", "collection_stage": "edge", "enabled": True}
-            ],
-        }
-    }
-
-    with patch("backend.config.mutate_config", side_effect=mutate_via_save(mock_save_config)):
-        response = client.post(
-            "/api/services/test-service/log-fields",
-            json={"log_fields": {"groups": ["A", "B", "C"], "field_overrides": {}}},
-        )
-
-    assert response.status_code == 200
-    mock_save_config.assert_called_once()
-    saved_lf = mock_save_config.call_args[0][1]["log_fields"]
-    assert [cf["name"] for cf in saved_lf["custom_fields"]] == ["my_custom_field"]
-    assert saved_lf.get("schema_version") == 2
-
-
 # ── Custom Field Count Limits, Audit Logs & VCL Validation ──
 _BASE_PAYLOAD = {
     "label": "L",
     "description": "",
     "vcl_log_expression": "req.http.Host",
     "collection_stage": "edge",
-    "duckdb_type": "VARCHAR",
+    "sql_type": "VARCHAR",
     "value_type": "string",
     "bytes_estimate": 20,
     "nullable": True,
@@ -1206,56 +1262,39 @@ def test_logging_settings_errors(client, tmp_path, monkeypatch):
     _cfg_dir(tmp_path, monkeypatch)
     assert client.get(f"/api/services/{MOCK_SERVICE_ID}/logging-settings", headers=_SVC_HEADERS).status_code == 404
 
-    _cfg_dir(tmp_path, monkeypatch, {"fastly_api_key": "tok"})
-    with patch("backend.core.fastly.client.get_active_version", return_value=None):
-        assert client.get(f"/api/services/{MOCK_SERVICE_ID}/logging-settings", headers=_SVC_HEADERS).status_code == 400
-
-    with patch("backend.core.fastly.client.get_active_version", side_effect=RuntimeError("network")):
+    with patch("backend.routers.services.vcl.load_service_config", side_effect=RuntimeError("db down")):
         assert client.get(f"/api/services/{MOCK_SERVICE_ID}/logging-settings", headers=_SVC_HEADERS).status_code == 500
 
 
 @pytest.mark.usefixtures("_clear_cron_schedule_ttl_cache")
 @pytest.mark.parametrize(
-    ("cfg_extra", "resp_cond", "cond_stmt", "expected"),
+    ("cfg_extra", "expected"),
     [
         (
-            {},
-            "Log Sampling",
-            "randombool(25, 100) && req.restarts == 0",
+            {
+                "log_period": 60,
+                "last_activated_version": 42,
+                "provisioning": {"sample_rate": 25, "edge_only": True},
+            },
             {"sample_rate": 25, "edge_only": True, "version": 42, "period": 60},
         ),
         (
-            {},
-            "Log Sampling",
-            'randombool(100, 100) && (req.url ~ "^/api/")',
+            {"provisioning": {"custom_condition": 'req.url ~ "^/api/"'}},
             {"custom_condition": 'req.url ~ "^/api/"'},
         ),
         (
             {},
-            None,
-            None,
             {"sample_rate": 100, "edge_only": False},
         ),
         (
             {"provisioning": {"custom_condition": "saved_predicate"}},
-            None,
-            None,
             {"custom_condition": "saved_predicate"},
         ),
     ],
 )
-def test_logging_settings_parsing_and_defaults(
-    client, tmp_path, monkeypatch, cfg_extra, resp_cond, cond_stmt, expected
-):
+def test_logging_settings_parsing_and_defaults(client, tmp_path, monkeypatch, cfg_extra, expected):
     _cfg_dir(tmp_path, monkeypatch, {"fastly_api_key": "tok", **cfg_extra})
-    fake_ep = {"format": "x", "period": 60, "path": "/raw/", "response_condition": resp_cond}
-    fake_cond = {"statement": cond_stmt} if cond_stmt else None
-    with (
-        patch("backend.core.fastly.client.get_active_version", return_value=42),
-        patch("backend.core.fastly.client.fastly", return_value=fake_ep),
-        patch("backend.core.fastly.client.find_condition", return_value=fake_cond),
-    ):
-        resp = client.get(f"/api/services/{MOCK_SERVICE_ID}/logging-settings", headers=_SVC_HEADERS)
+    resp = client.get(f"/api/services/{MOCK_SERVICE_ID}/logging-settings", headers=_SVC_HEADERS)
     assert resp.status_code == 200
     body = resp.json()
     for k, v in expected.items():
@@ -1371,9 +1410,14 @@ def test_update_logging_settings_validation_and_sse(client, tmp_path, monkeypatc
         == 400
     )
 
-    fake_events = [{"type": "status", "message": "ok"}, {"type": "done", "changed": True, "version": 99}]
+    def _apply_reconcile(sid, _token, mutator=None, **_kwargs):
+        if mutator is not None:
+            config.mutate_config(sid, mutator)
+        return MagicMock(error=None, activated_version=99, changes_applied=["mock"])
+
     with (
-        patch("backend.provision.update_logging_endpoint", return_value=iter(fake_events)),
+        patch("backend.provision.declarative.reconciler.transactional_vcl_reconcile", side_effect=_apply_reconcile),
+        patch("backend.provision.fastly_api.account_has_rate_limiting", return_value=False),
         patch("backend.provision._sync_crontab"),
     ):
         resp = client.post(
@@ -1386,7 +1430,8 @@ def test_update_logging_settings_validation_and_sse(client, tmp_path, monkeypatc
     assert (fresh["provisioning"]["sample_rate"], fresh["provisioning"]["edge_only"]) == (50, True)
 
     with (
-        patch("backend.provision.update_logging_endpoint", return_value=iter([{"type": "done", "changed": True}])),
+        patch("backend.provision.declarative.reconciler.transactional_vcl_reconcile", side_effect=_apply_reconcile),
+        patch("backend.provision.fastly_api.account_has_rate_limiting", return_value=False),
         patch("backend.provision._sync_crontab"),
     ):
         client.post(f"/api/services/{MOCK_SERVICE_ID}/logging-settings/update", params={"period": 30})
@@ -1483,7 +1528,7 @@ def test_export_and_import_custom_fields(client, tmp_path, monkeypatch):
                         "label": "Existing",
                         "enabled": True,
                         "vcl_log_expression": "req.http.x-keep-me",
-                        "duckdb_type": "VARCHAR",
+                        "sql_type": "VARCHAR",
                         "value_type": "string",
                         "bytes_estimate": 20,
                     }
@@ -1506,7 +1551,7 @@ def test_export_and_import_custom_fields(client, tmp_path, monkeypatch):
     assert any(e.get("loc", [])[-1] == "custom_fields" for e in bad_list.json()["detail"])
 
     with (
-        patch("backend.core.duckdb.get_source_for_service", return_value=None),
+        patch("backend.core.fos_client.get_source_for_service", return_value=None),
         patch("backend.provision.validate_log_format", return_value=[]),
     ):
         imp = client.post(
@@ -1518,7 +1563,7 @@ def test_export_and_import_custom_fields(client, tmp_path, monkeypatch):
                         "name": "new_one",
                         "label": "New",
                         "enabled": True,
-                        "duckdb_type": "VARCHAR",
+                        "sql_type": "VARCHAR",
                         "value_type": "string",
                         "vcl_log_expression": "req.http.x-new-one",
                         "bytes_estimate": 20,
@@ -1532,19 +1577,19 @@ def test_export_and_import_custom_fields(client, tmp_path, monkeypatch):
 
     # Locked type change on import & PATCH
     with (
-        patch("backend.core.duckdb.get_source_for_service", return_value={"name": "svc"}),
-        patch("backend.routers.services.core._committed_duckdb_field_types", return_value={"keep_me": "VARCHAR"}),
+        patch("backend.core.fos_client.get_source_for_service", return_value={"name": "svc"}),
+        patch("backend.routers.services.core._committed_field_types", return_value={"keep_me": "VARCHAR"}),
         patch("backend.provision.validate_log_format", return_value=[]),
     ):
         imp_locked = client.post(
             f"/api/services/{MOCK_SERVICE_ID}/custom-fields/import",
             headers=_SVC_HEADERS,
-            json={"custom_fields": [{"name": "keep_me", "label": "x", "duckdb_type": "INTEGER"}]},
+            json={"custom_fields": [{"name": "keep_me", "label": "x", "sql_type": "INTEGER"}]},
         )
         patch_locked = client.patch(
             f"/api/services/{MOCK_SERVICE_ID}/custom-fields/keep_me",
             headers=_SVC_HEADERS,
-            json={"duckdb_type": "INTEGER"},
+            json={"sql_type": "INTEGER"},
         )
     assert imp_locked.status_code == 422 and any("keep_me" in e for e in imp_locked.json()["detail"]["errors"])
     assert patch_locked.status_code == 422 and any(
@@ -1553,7 +1598,7 @@ def test_export_and_import_custom_fields(client, tmp_path, monkeypatch):
 
     # Format exceeds limit
     with (
-        patch("backend.core.duckdb.get_source_for_service", return_value=None),
+        patch("backend.core.fos_client.get_source_for_service", return_value=None),
         patch("backend.provision.validate_log_format", return_value=["LOG_FORMAT_TOO_LONG: would be 12000 chars"]),
     ):
         imp_long = client.post(
@@ -1565,7 +1610,7 @@ def test_export_and_import_custom_fields(client, tmp_path, monkeypatch):
                         "name": "x",
                         "label": "x",
                         "vcl_log_expression": "req.http.x",
-                        "duckdb_type": "VARCHAR",
+                        "sql_type": "VARCHAR",
                         "value_type": "string",
                         "bytes_estimate": 20,
                     }
@@ -1621,29 +1666,24 @@ def test_validate_custom_vcl(client, tmp_path, monkeypatch):
 
 
 @pytest.mark.usefixtures("_clear_cron_schedule_ttl_cache")
-def test_cron_settings_sse_and_clear_time_range(client, tmp_path, monkeypatch):
+def test_cron_settings_sse(client, tmp_path, monkeypatch):
     _cfg_dir(tmp_path, monkeypatch)
     r_missing = client.post(f"/api/services/{MOCK_SERVICE_ID}/cron-settings", json={"cron_sync": {"enabled": False}})
     assert r_missing.status_code == 200 and "Service not found" in r_missing.text
-    assert client.delete(f"/api/services/{MOCK_SERVICE_ID}/time-range").status_code == 404
 
     _cfg_dir(tmp_path, monkeypatch, {})
-    r_noop = client.delete(f"/api/services/{MOCK_SERVICE_ID}/time-range")
-    assert r_noop.status_code == 200 and "No time_range" in r_noop.json()["message"]
-
     with patch("backend.provision._sync_crontab"), patch("backend.core.metadata.record_audit"):
         resp = client.post(
             f"/api/services/{MOCK_SERVICE_ID}/cron-settings",
             json={
                 "cron_sync": {"enabled": True, "interval_mins": 5, "evil_arbitrary_key": "should-be-dropped"},
-                "cron_compact": {"enabled": True, "log_retention_days": 30},
                 "cron_ngwaf": {"enabled": False, "interval_mins": 10},
             },
         )
     assert resp.status_code == 200 and "done" in resp.text
     prov = config.load_config(MOCK_SERVICE_ID)["provisioning"]
     assert prov["cron_sync"] == {"enabled": True, "interval_mins": 5}
-    assert prov["cron_compact"]["log_retention_days"] == 30 and prov["cron_ngwaf"]["enabled"] is False
+    assert prov["cron_ngwaf"]["enabled"] is False
 
     with (
         patch("backend.provision._sync_crontab", side_effect=CronLeaseHeldError("scheduler busy")),
@@ -1652,11 +1692,6 @@ def test_cron_settings_sse_and_clear_time_range(client, tmp_path, monkeypatch):
         r_warn = client.post(f"/api/services/{MOCK_SERVICE_ID}/cron-settings", json={"cron_sync": {"enabled": False}})
     assert r_warn.status_code == 200 and "done" in r_warn.text
     assert "Cron sync failed" in r_warn.text or "scheduler busy" in r_warn.text
-
-    _cfg_dir(tmp_path, monkeypatch, {"provisioning": {"time_range": {"start": "2026-01-01", "end": "2026-01-31"}}})
-    with patch("backend.core.metadata.record_audit"):
-        assert client.delete(f"/api/services/{MOCK_SERVICE_ID}/time-range").status_code == 200
-    assert "time_range" not in config.load_config(MOCK_SERVICE_ID)["provisioning"]
 
 
 @pytest.mark.usefixtures("_clear_cron_schedule_ttl_cache")
@@ -1712,7 +1747,7 @@ def test_cron_logs_list_filters_pagination_and_since_id(client, test_service_sou
         [
             {"task": "sync", "status": "success"},
             {"task": "sync", "status": "running"},
-            {"task": "commit", "status": "error"},
+            {"task": "maintenance", "status": "error"},
         ],
     )
     r_all = client.get("/api/cron-runs", headers=_SVC_HEADERS).json()
@@ -1738,7 +1773,7 @@ def test_cron_logs_list_filters_pagination_and_since_id(client, test_service_sou
 @pytest.mark.usefixtures("_clear_cron_schedule_ttl_cache")
 def test_cron_logs_delete_and_purge(client, test_service_source):
     svc = test_service_source["name"]
-    [keep, kill, c1] = _seed_cron_runs(svc, [{"task": "sync"}, {"task": "sync"}, {"task": "commit"}])
+    [keep, kill, c1] = _seed_cron_runs(svc, [{"task": "sync"}, {"task": "sync"}, {"task": "maintenance"}])
 
     r_del = client.delete(f"/api/cron-runs/{kill}", headers=_SVC_HEADERS)
     assert r_del.status_code == 204 and r_del.content == b""
@@ -1749,7 +1784,7 @@ def test_cron_logs_delete_and_purge(client, test_service_source):
     assert kill not in remaining and keep in remaining and c1 in remaining
 
     assert client.delete("/api/cron-runs", params={"task": "sync"}, headers=_SVC_HEADERS).status_code == 204
-    assert [row[0] for row in con.execute("SELECT task FROM cron_runs").fetchall()] == ["commit"]
+    assert [row[0] for row in con.execute("SELECT task FROM cron_runs").fetchall()] == ["maintenance"]
 
     assert client.delete("/api/cron-runs", headers=_SVC_HEADERS).status_code == 204
     assert con.execute("SELECT count(*) FROM cron_runs").fetchone()[0] == 0
@@ -1852,3 +1887,37 @@ def test_completed_run_streams_from_db_and_cross_tenant_isolation(isolate_metada
 
     for event in _parse_sse_events(iso_body):
         assert "tenant-b" not in (event.get("message") or "")
+
+
+@pytest.mark.usefixtures("_clear_cron_schedule_ttl_cache")
+def test_custom_fields_null_description_coalesced_across_patch_and_delete():
+    legacy_null_cfg = _cfg_with_field()
+    legacy_null_cfg["log_fields"]["custom_fields"][0]["description"] = None
+    with _mutate_cfg_ctx(
+        copy.deepcopy(legacy_null_cfg), patch("backend.provision.validate_log_format", return_value=[])
+    ):
+        resp_patch = _client().patch("/api/services/svc1/custom-fields/cf_env", json={"label": "Env Updated"})
+    assert resp_patch.status_code == 200
+    assert resp_patch.json()["field"]["description"] == ""
+    assert resp_patch.json()["field"]["label"] == "Env Updated"
+
+    with _mutate_cfg_ctx(copy.deepcopy(legacy_null_cfg)):
+        resp_del = _client().delete("/api/services/svc1/custom-fields/cf_env")
+    assert resp_del.status_code == 200
+    assert resp_del.json()["field"]["description"] == ""
+
+
+def test_load_config_with_page_load_telemetry_does_not_deadlock():
+    from backend.utils.telemetry.metrics import get_page_load_id, set_page_load_id
+
+    sid = "svc-telemetry-reentrancy"
+    config.save_config(sid, {"service_id": sid, "name": "Reentrancy Svc"})
+    config.invalidate_config_cache()
+    prev_page = get_page_load_id()
+    set_page_load_id("plid-reentrancy-test")
+    try:
+        loaded = config.load_config(sid)
+        assert loaded is not None and loaded["service_id"] == sid
+        assert config.get_active_service_id() is not None
+    finally:
+        set_page_load_id(prev_page)

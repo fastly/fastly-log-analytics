@@ -7,9 +7,10 @@ import { client, unwrapClient, queryKeys } from '@/lib/api'
 import { cn } from '@/lib/utils'
 import { AnalyticsCard, type AnalyticsCardError } from '@/components/AnalyticsCard'
 import { BackToAdminLink } from '@/components/ReportLayout'
-import { Sparkline } from '@/app/dashboard/_sections/DashboardClient'
+import { Sparkline } from '@/components/Sparkline'
 import { Button } from '@/components/ui/button'
 import { PageHeader } from '@/components/ui/confirm-dialog'
+import { OperationalTrendHelp } from './AdminHelp'
 
 export type TrendWindow = '1h' | '6h' | '24h' | '7d'
 export const WINDOWS: { label: string; value: TrendWindow }[] = [
@@ -20,8 +21,7 @@ export const SERIES_LAYOUT: { title: string; description: string; metric: string
   { title: 'Memory used', description: 'Physical memory consumption.', metric: 'mem_used_pct', unit: '%', yDomain: [0, 100] },
   { title: 'Data disk used', description: 'Disk consumption on the data mount.', metric: 'disk_used_pct', unit: '%', yDomain: [0, 100] },
   { title: 'Boot disk used', description: 'Disk consumption on the root mount.', metric: 'disk_used_pct_root', unit: '%', yDomain: [0, 100] },
-  { title: 'Active DuckDB queries', description: 'Concurrent in-flight query count from the registry.', metric: 'active_query_count', unit: '' },
-  { title: 'Pool wait p95', description: 'Worst-case DuckDB pool checkout wait (ms) — max across services per timestamp.', metric: 'pool_wait_p95_ms', unit: 'ms', aggregateBy: 'max-per-ts' },
+  { title: 'Active ClickHouse queries', description: 'Concurrent in-flight query count from the registry.', metric: 'active_query_count', unit: '' },
   { title: 'Ingest lag', description: 'Seconds since the most recent ingest per service — max across services per timestamp.', metric: 'ingest_lag_s', unit: 's', aggregateBy: 'max-per-ts' },
 ]
 
@@ -72,7 +72,7 @@ export function AdminTrendsClient() {
           const latest = points.length ? points[points.length - 1].value : null
           return (
             <div key={cfg.metric} data-testid={`admin-trends-card-${cfg.metric}`}>
-              <AnalyticsCard title={cfg.title} description={cfg.description} isLoading={isLoading} isFetching={isFetching} loadingMessage="Loading system vital trends..." error={error as AnalyticsCardError | null} isEmpty={!isLoading && !error && points.length === 0}>
+              <AnalyticsCard title={cfg.title} description={cfg.description} helpContent={<OperationalTrendHelp title={cfg.title} />} isLoading={isLoading} isFetching={isFetching} loadingMessage="Loading system vital trends..." error={error as AnalyticsCardError | null} isEmpty={!isLoading && !error && points.length === 0}>
                 <div className="flex items-baseline justify-between mb-2">
                   <div data-testid={`admin-trends-latest-${cfg.metric}`} className="text-2xl font-semibold tabular-nums">{latest === null ? '–' : formatTrendValue(latest, cfg.unit)}</div>
                   <div className="text-xs text-muted-foreground">{points.length > 0 ? `${points.length} samples` : isLoading ? 'loading…' : 'no samples yet'}</div>

@@ -6,6 +6,7 @@ import json
 import uuid
 from typing import Annotated, Any
 
+from fastapi import HTTPException
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
 
 from backend.core.metadata.admin_state import _JsonList, _JsonOptList
@@ -14,8 +15,21 @@ from backend.core.metadata.pg_pool import get_con
 _ALERT_COLUMNS = (
     "id, service_id, name, category, metric, evaluation_type, operator, threshold, "
     "window_min, comparison_period_min, status_codes, webhook_url, enabled, "
-    "last_triggered_at, created_at, evaluation_scope, channels_json, zscore_threshold, baseline_period_days"
+    "last_triggered_at, created_at, evaluation_scope, channels_json, zscore_threshold, "
+    "baseline_period_days, alert_type, config_json"
 )
+
+
+def _coerce_json_opt_dict(v: Any) -> dict[str, Any] | None:
+    if v is None or v == "":
+        return None
+    if isinstance(v, (str, bytes)):
+        parsed = json.loads(v)
+        return parsed if isinstance(parsed, dict) else None
+    return dict(v) if isinstance(v, dict) else None
+
+
+_JsonOptDict = Annotated[dict[str, Any] | None, BeforeValidator(_coerce_json_opt_dict)]
 
 
 class _AlertRowModel(BaseModel):
@@ -40,21 +54,25 @@ class _AlertRowModel(BaseModel):
     channels: _JsonList = Field(default_factory=list, validation_alias="channels_json")
     zscore_threshold: Any = None
     baseline_period_days: Any = None
+    alert_type: Annotated[str, BeforeValidator(lambda v: str(v) if v else "standard")] = "standard"
+    config: _JsonOptDict = Field(default=None, validation_alias="config_json")
 
 
 def _row_to_alert(r: Any) -> dict:
     return _AlertRowModel.model_validate(dict(r)).model_dump()
 
 
+def _select_alerts_query(where: str = "", *, limit: bool = False) -> str:
+    suffix = " LIMIT ?" if limit else ""
+    return f"SELECT {_ALERT_COLUMNS} FROM alerts{where} ORDER BY created_at DESC{suffix}"
+
+
 def list_alerts(service_id: str, filter_service_id: str | None = None) -> list[dict]:
     """Return all alerts, optionally filtered by service_id."""
     con = get_con(service_id)
-    where = "WHERE service_id = ? " if filter_service_id else ""
+    where = " WHERE service_id = ?" if filter_service_id else ""
     params: list = [filter_service_id] if filter_service_id else []
-    rows = con.execute(
-        f"SELECT {_ALERT_COLUMNS} FROM alerts {where}ORDER BY created_at DESC",
-        params,
-    ).fetchall()
+    rows = con.execute(_select_alerts_query(where), params).fetchall()
     return [_row_to_alert(r) for r in rows]
 
 
@@ -67,10 +85,8 @@ def list_alerts_cross_service(service_ids: list[str], limit: int = 500) -> list[
 
     con = get_con(service_ids[0])
     placeholders = ", ".join("?" for _ in service_ids)
-    rows = con.execute(
-        f"SELECT {_ALERT_COLUMNS} FROM alerts WHERE service_id IN ({placeholders}) ORDER BY created_at DESC LIMIT ?",
-        [*service_ids, limit],
-    ).fetchall()
+    query = _select_alerts_query(f" WHERE service_id IN ({placeholders})", limit=True)
+    rows = con.execute(query, [*service_ids, limit]).fetchall()
     return [_row_to_alert(r) for r in rows]
 
 
@@ -85,14 +101,27 @@ def save_alert(service_id: str, alert) -> dict:
     """Insert or update an alert. Returns {id, status}."""
     con = get_con(service_id)
     alert_id = alert.id or str(uuid.uuid4())
+    existing = con.execute("SELECT service_id FROM alerts WHERE id = ?", (alert_id,)).fetchone()
+    if existing is not None and str(existing["service_id"]) != str(service_id):
+        raise HTTPException(
+            status_code=409,
+            detail={"error": "conflict", "message": "Alert ID belongs to another service."},
+        )
+    alert_type = getattr(alert, "alert_type", None) or "standard"
+    config = getattr(alert, "config", None)
+    config_json = json.dumps(config) if isinstance(config, dict) else None
+    metric = alert.metric or ("5xx_rate" if alert_type == "slo_burn" else "requests")
+    operator = alert.operator or ">"
+    threshold = float(alert.threshold) if alert.threshold is not None else 0.0
+    window_min = float(alert.window_min) if alert.window_min is not None else 5.0
     con.execute(
         """
         INSERT INTO alerts (id, service_id, name, category, metric, evaluation_type,
             operator, threshold, window_min, comparison_period_min, status_codes,
-            webhook_url, enabled, evaluation_scope, channels_json, zscore_threshold, baseline_period_days)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            webhook_url, enabled, evaluation_scope, channels_json, zscore_threshold,
+            baseline_period_days, alert_type, config_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
-            service_id = excluded.service_id,
             name = excluded.name,
             category = excluded.category,
             metric = excluded.metric,
@@ -107,18 +136,20 @@ def save_alert(service_id: str, alert) -> dict:
             evaluation_scope = excluded.evaluation_scope,
             channels_json = excluded.channels_json,
             zscore_threshold = excluded.zscore_threshold,
-            baseline_period_days = excluded.baseline_period_days
+            baseline_period_days = excluded.baseline_period_days,
+            alert_type = excluded.alert_type,
+            config_json = excluded.config_json
         """,
         (
             alert_id,
             service_id,
             alert.name,
             alert.category,
-            alert.metric,
+            metric,
             alert.evaluation_type,
-            alert.operator,
-            alert.threshold,
-            alert.window_min,
+            operator,
+            threshold,
+            window_min,
             alert.comparison_period_min,
             json.dumps(alert.status_codes) if alert.status_codes else None,
             alert.webhook_url,
@@ -129,6 +160,8 @@ def save_alert(service_id: str, alert) -> dict:
             else "[]",
             alert.zscore_threshold,
             alert.baseline_period_days,
+            alert_type,
+            config_json,
         ),
     )
     con.commit()

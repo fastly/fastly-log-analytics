@@ -9,6 +9,8 @@
  * - useShareStatusBanner
  * - useHighScaleRequestFacts
  */
+import React from 'react'
+import { renderToString } from 'react-dom/server'
 import { renderHook, waitFor, act } from '@testing-library/react'
 import { hashKey, QueryClient } from '@tanstack/react-query'
 import {
@@ -18,16 +20,18 @@ import {
   makeStreamResponse,
   postOk,
 } from '../helpers/page-smoke'
-import { http, HttpResponse } from 'msw'
+import { http, HttpResponse } from 'msw/http'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { server } from '@/__tests__/helpers/msw/handlers'
 import { queryKeys, client } from "@/lib/api";
+import { isCloudMode, setCloudModeRuntime } from '@/lib/cloud-engine/mode'
 import { __resetForTests } from '@/lib/utils'
 import {
   useActiveLogFields,
   useAnalystHeartbeat,
   useBootstrap,
+  useCapabilities,
   useEnforceMaskedFilters,
   useIsAnalyst,
   useIsDataReady,
@@ -43,6 +47,7 @@ import {
   useFilterUrlWriteback,
   useInsightsDefaults,
   useReportConfig,
+  useServiceQuery,
   useTimeRange,
 } from '@/hooks/useDashboardCards'
 import {
@@ -59,17 +64,18 @@ import {
   type EventStreamRequest,
 } from '@/hooks/useSSE'
 import { useShareStatusBanner } from '@/components/AppLayout'
-import { useHighScaleRequestFacts } from '@/components/high-scale/HighScaleRequestFactsPanel'
+import { useHighScaleRequestFacts } from '@/app/high-scale/request-facts/page'
 import { useFilterStore } from '@/stores/filterStore'
 import type { FiltersPayload } from '@/types/api'
 
 const push = vi.fn()
 const replace = vi.fn()
 let currentPathname = '/dashboard'
+let mockSearchParams = new URLSearchParams()
 vi.mock('next/navigation', () => ({
   useRouter: () => ({ push, replace }),
   usePathname: () => currentPathname,
-  useSearchParams: () => new URLSearchParams(),
+  useSearchParams: () => mockSearchParams,
 }))
 
 let mockUrlService: string | null = null
@@ -142,15 +148,6 @@ vi.mock('@/hooks/useBootstrap', async (importOriginal) => {
   }
 })
 
-vi.mock('@/app/dashboard/_sections/DashboardClient', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('@/app/dashboard/_sections/DashboardClient')>()),
-  CATEGORIZED_CARD_IDS: new Set([
-    'status', 'method', '_bot_name', '_ngwaf_bot_name', 'waf_sig_ind',
-    'rid', 'prid', 'waf_sig', 'waf_req_id', 'ottfb', 'tcp_rtt',
-  ]),
-  CARD_CATEGORIES: [],
-}))
-
 const API_BASE = 'http://127.0.0.1:8000'
 
 afterEach(() => {
@@ -177,6 +174,7 @@ describe('useBootstrap (MSW)', () => {
     mockServiceState.activeServiceId = null
     mockServiceState.services = []
     mockServiceState.isInitialized = false
+    setCloudModeRuntime(false)
   })
 
   it('calls setServices with mapped shape, sets active_service_id, and marks initialized', async () => {
@@ -202,6 +200,98 @@ describe('useBootstrap (MSW)', () => {
     expect(mapped[1].service_id).toBeUndefined()
     expect(mockSetActiveServiceId).toHaveBeenCalledWith('svc-1')
     expect(mockSetInitialized).toHaveBeenCalledWith(true)
+  })
+
+  it('syncs activeServiceId and services synchronously before bootstrap success is observable', async () => {
+    server.use(
+      http.get(`${API_BASE}/api/bootstrap`, () =>
+        HttpResponse.json({
+          runtime_mode: 'high_scale',
+          services: [{ service_id: 'svc-1', name: 'My CDN' }],
+          active_service_id: 'svc-1',
+        }),
+      ),
+    )
+    const queryClient = createTestQueryClient({ queries: { gcTime: 0 } })
+    let serviceCallsAtSuccess = -1
+    const unsubscribe = queryClient.getQueryCache().subscribe((event) => {
+      if (event.query.queryKey[0] === 'bootstrap' && event.query.state.status === 'success') {
+        serviceCallsAtSuccess = mockSetActiveServiceId.mock.calls.length
+      }
+    })
+    try {
+      const { result } = renderHook(() => useBootstrap(), {
+        wrapper: makeQueryWrapper(queryClient),
+      })
+      await waitFor(() => expect(result.current.isSuccess).toBe(true))
+      expect(serviceCallsAtSuccess).toBeGreaterThan(0)
+      expect(mockSetActiveServiceId).toHaveBeenCalledWith('svc-1')
+    } finally {
+      unsubscribe()
+    }
+  })
+
+  it('sets Cloud runtime mode before bootstrap success is observable', async () => {
+    server.use(
+      http.get(`${API_BASE}/api/bootstrap`, () =>
+        HttpResponse.json({
+          runtime_mode: 'cloud',
+          services: [{ service_id: 'svc-1', name: 'My CDN' }],
+          active_service_id: 'svc-1',
+        }),
+      ),
+    )
+    const queryClient = createTestQueryClient({ queries: { gcTime: 0 } })
+    let modeAtBootstrapSuccess: boolean | undefined
+    const unsubscribe = queryClient.getQueryCache().subscribe((event) => {
+      if (event.query.state.status === 'success') {
+        modeAtBootstrapSuccess = isCloudMode()
+      }
+    })
+
+    try {
+      const { result } = renderHook(() => useBootstrap(), {
+        wrapper: makeQueryWrapper(queryClient),
+      })
+      await waitFor(() => expect(result.current.isSuccess).toBe(true))
+      expect(modeAtBootstrapSuccess).toBe(true)
+      expect(isCloudMode()).toBe(true)
+    } finally {
+      unsubscribe()
+      setCloudModeRuntime(false)
+    }
+  })
+
+  it('hydrates Cloud dashboardCacheIdentity before syncOpsCacheForSession so activeOpsUser stays populated', async () => {
+    const { activeOpsUser, clearOpsCaches } = await import('@/lib/cloud-engine/telemetry/sources')
+    const { clearDashboardData } = await import('@/lib/cloud-engine/dashboard/client')
+    const { dashboardCacheIdentity } = await import('@/lib/cloud-engine/dashboard/sources')
+    await clearDashboardData()
+    await clearOpsCaches()
+
+    server.use(
+      http.get(`${API_BASE}/api/bootstrap`, () =>
+        HttpResponse.json({
+          runtime_mode: 'cloud',
+          user: { id: 'alice', role: 'admin' },
+          settings: { needs_login: false, is_remote_analyst: false },
+          services: [{ service_id: 'svc-1', name: 'My CDN' }],
+          active_service_id: 'svc-1',
+        }),
+      ),
+    )
+
+    try {
+      const { result } = renderHook(() => useBootstrap(), { wrapper: wrapper() })
+      await waitFor(() => expect(result.current.isSuccess).toBe(true))
+      await waitFor(() => expect(dashboardCacheIdentity()).toBe('alice:admin'))
+      await new Promise((r) => setTimeout(r, 30))
+      expect(activeOpsUser()).toBe('alice')
+    } finally {
+      await clearDashboardData()
+      await clearOpsCaches()
+      setCloudModeRuntime(false)
+    }
   })
 
   it('handles empty services array gracefully and surfaces 500 fetch errors', async () => {
@@ -301,7 +391,7 @@ describe('useLogFieldsCatalog & useActiveLogFields', () => {
         observedSid = new URL(request.url).searchParams.get('service_id')
         return HttpResponse.json({
           fields: [{ id: 'status', label: 'HTTP Status' }],
-          custom_fields: [{ name: 'x-edge-ts', duckdb_type: 'VARCHAR' }],
+          custom_fields: [{ name: 'x-edge-ts', sql_type: 'VARCHAR' }],
           groups: [],
           presets: { default: { columns: ['status'] } },
         })
@@ -312,7 +402,7 @@ describe('useLogFieldsCatalog & useActiveLogFields', () => {
     expect(observedSid).toBe('svc-1')
     expect(result.current.data?.fields).toEqual([{ id: 'status', label: 'HTTP Status' }])
     expect((result.current.data as { custom_fields?: unknown } | undefined)?.custom_fields).toEqual([
-      { name: 'x-edge-ts', duckdb_type: 'VARCHAR' },
+      { name: 'x-edge-ts', sql_type: 'VARCHAR' },
     ])
     unmount()
 
@@ -331,8 +421,8 @@ describe('useLogFieldsCatalog & useActiveLogFields', () => {
     const { result: empty } = renderHook(() => useActiveLogFields(), {
       wrapper: catalogWrapper(CATALOG, { services: [], active_service_id: 'svc-1', active_log_field_ids: [] }),
     })
-    expect(empty.current.ready).toBe(false)
-    expect(empty.current.isFieldActive('ottfb')).toBe(true)
+    expect(empty.current.ready).toBe(true)
+    expect(empty.current.isFieldActive('ottfb')).toBe(false)
 
     const { result: populated } = renderHook(() => useActiveLogFields(), {
       wrapper: catalogWrapper(CATALOG, { services: [], active_service_id: 'svc-1', active_log_field_ids: ['ottfb', 'country'] }),
@@ -350,17 +440,66 @@ describe('useLogFieldsCatalog & useActiveLogFields', () => {
     expect(noCat.current.isFieldActive('ottfb')).toBe(true)
     expect(noCat.current.isGroupActive('L')).toBe(false)
   })
+
+  it('resolves per-service active_log_field_ids from bootstrap.services with zero extra fetches and invalidates status caches', async () => {
+    let bootstrapCalls = 0
+    server.use(
+      http.get(`${API_BASE}/api/bootstrap`, () => {
+        bootstrapCalls += 1
+        return HttpResponse.json({
+          services: [
+            { service_id: 'svc-1', name: 'Primary', active_log_field_ids: ['elapsed', 'status'] },
+            { service_id: 'svc-2', name: 'Secondary', active_log_field_ids: ['edge', 'cache'] },
+          ],
+          active_service_id: 'svc-1',
+          active_log_field_ids: ['elapsed', 'status'],
+        })
+      }),
+      http.get(`${API_BASE}/api/log-fields/catalog`, () =>
+        HttpResponse.json({ fields: [], groups: [] }),
+      ),
+    )
+
+    const qc = createTestQueryClient({ queries: { gcTime: 60_000 } })
+    const wrapperWithQc = makeQueryWrapper(qc)
+    const { result: svc1Result } = renderHook(() => useActiveLogFields('svc-1'), { wrapper: wrapperWithQc })
+    await waitFor(() => expect(svc1Result.current.ready).toBe(true))
+    expect(svc1Result.current.isFieldActive('elapsed')).toBe(true)
+    expect(svc1Result.current.isFieldActive('edge')).toBe(false)
+
+    const { result: svc2Result } = renderHook(() => useActiveLogFields('svc-2'), { wrapper: wrapperWithQc })
+    await waitFor(() => expect(svc2Result.current.ready).toBe(true))
+    expect(svc2Result.current.isFieldActive('edge')).toBe(true)
+    expect(svc2Result.current.isFieldActive('elapsed')).toBe(false)
+    expect(bootstrapCalls).toBe(1)
+
+    const { invalidateCloudConfigMetadata } = await import('@/lib/cloud-engine/metadata-cache')
+    const invSpy = vi.spyOn(qc, 'invalidateQueries')
+    act(() => {
+      invalidateCloudConfigMetadata()
+    })
+    expect(invSpy).toHaveBeenCalledWith({ queryKey: ['rum-status'] })
+    expect(invSpy).toHaveBeenCalledWith({ queryKey: ['scoring-status'] })
+    invSpy.mockRestore()
+  })
 })
 
 // ── useIsAnalyst, useMaskIps, useEnforceMaskedFilters & useIsDataReady ──────
 
-function settingsWrapper(opts: { isRemoteAnalyst?: boolean; maskIps?: boolean; bootstrapExtra?: Record<string, unknown> } = {}) {
+function settingsWrapper(opts: {
+  role?: string | null
+  isRemoteAnalyst?: boolean
+  maskIps?: boolean
+  bootstrapExtra?: Record<string, unknown>
+} = {}) {
   const qc = createTestQueryClient()
   const settings: Record<string, unknown> = {}
   if (opts.isRemoteAnalyst !== undefined) settings.is_remote_analyst = opts.isRemoteAnalyst
   if (opts.maskIps !== undefined) settings.mask_ips = opts.maskIps
-  if (Object.keys(settings).length > 0 || opts.isRemoteAnalyst !== undefined || opts.bootstrapExtra) {
-    qc.setQueryData(queryKeys.bootstrap(), { settings, ...opts.bootstrapExtra })
+  const role = opts.role === undefined ? 'admin' : opts.role
+  const user = role === null ? undefined : { role }
+  if (role !== undefined || Object.keys(settings).length > 0 || opts.isRemoteAnalyst !== undefined || opts.bootstrapExtra) {
+    qc.setQueryData(queryKeys.bootstrap(), { settings, user, ...opts.bootstrapExtra })
   }
   return makeQueryWrapper(qc)
 }
@@ -370,33 +509,39 @@ describe('useIsAnalyst, useMaskIps, useEnforceMaskedFilters & useIsDataReady', (
     mockServiceState.activeServiceId = null
     mockServiceState.services = []
     mockServiceState.isInitialized = false
+    mockSearchParams = new URLSearchParams()
+    setCloudModeRuntime(false)
     useFilterStore.getState().clearFilters()
   })
 
   it.each([
-    ['admin (flag absent)', 'svc-1', [{ id: 'svc-1', name: 'Test' }], undefined, false],
-    ['admin (flag false)', 'svc-1', [{ id: 'svc-1', name: 'Test' }], false, false],
-    ['remote analyst flag', 'svc-1', [{ id: 'svc-1', name: 'Test' }], true, true],
-    ['remote analyst, service not in store', 'svc-missing', [{ id: 'svc-1', name: 'Test' }], true, true],
-  ])('useIsAnalyst (%s) → %s', (_label, activeId, services, isRemoteAnalyst, expected) => {
+    ['missing role fails closed', 'svc-1', [{ id: 'svc-1', name: 'Test' }], null, undefined, true],
+    ['admin role', 'svc-1', [{ id: 'svc-1', name: 'Test' }], 'admin', undefined, false],
+    ['ordinary analyst', 'svc-1', [{ id: 'svc-1', name: 'Test' }], 'analyst', undefined, true],
+    ['masked analyst', 'svc-1', [{ id: 'svc-1', name: 'Test' }], 'analyst_masked', undefined, true],
+    ['legacy analyst flag', 'svc-missing', [{ id: 'svc-1', name: 'Test' }], null, true, true],
+  ])('useIsAnalyst (%s) → %s', (_label, activeId, services, role, isRemoteAnalyst, expected) => {
     mockServiceState.activeServiceId = activeId
     mockServiceState.services = services
-    const { result } = renderHook(() => useIsAnalyst(), { wrapper: settingsWrapper({ isRemoteAnalyst }) })
+    const { result } = renderHook(() => useIsAnalyst(), {
+      wrapper: settingsWrapper({ role, isRemoteAnalyst }),
+    })
     expect(result.current).toBe(expected)
   })
 
-  it('useMaskIps and useEnforceMaskedFilters strip IP filters only when masking', async () => {
-    expect(renderHook(() => useMaskIps(), { wrapper: settingsWrapper({ maskIps: true }) }).result.current).toBe(true)
-    expect(renderHook(() => useMaskIps(), { wrapper: settingsWrapper({ maskIps: false }) }).result.current).toBe(false)
-    expect(renderHook(() => useMaskIps(), { wrapper: settingsWrapper() }).result.current).toBe(false)
+  it('useMaskIps and useEnforceMaskedFilters strip IP filters only for analyst_masked', async () => {
+    expect(renderHook(() => useMaskIps(), { wrapper: settingsWrapper({ role: 'analyst_masked' }) }).result.current).toBe(true)
+    expect(renderHook(() => useMaskIps(), { wrapper: settingsWrapper({ role: 'analyst' }) }).result.current).toBe(false)
+    expect(renderHook(() => useMaskIps(), { wrapper: settingsWrapper({ role: 'admin' }) }).result.current).toBe(false)
+    expect(renderHook(() => useMaskIps(), { wrapper: settingsWrapper({ role: null }) }).result.current).toBe(true)
 
     useFilterStore.getState().addFilter('ip', '73.217.41.5', 'include')
     useFilterStore.getState().addFilter('country', 'US', 'include')
-    renderHook(() => useEnforceMaskedFilters(), { wrapper: settingsWrapper({ maskIps: false }) })
+    renderHook(() => useEnforceMaskedFilters(), { wrapper: settingsWrapper({ role: 'analyst' }) })
     await new Promise((r) => setTimeout(r, 0))
     expect(useFilterStore.getState().filters.map((f) => f.column)).toContain('ip')
 
-    renderHook(() => useEnforceMaskedFilters(), { wrapper: settingsWrapper({ maskIps: true }) })
+    renderHook(() => useEnforceMaskedFilters(), { wrapper: settingsWrapper({ role: 'analyst_masked' }) })
     await waitFor(() => {
       const cols = useFilterStore.getState().filters.map((f) => f.column)
       expect(cols).not.toContain('ip')
@@ -404,15 +549,154 @@ describe('useIsAnalyst, useMaskIps, useEnforceMaskedFilters & useIsDataReady', (
     })
   })
 
-  it('useIsDataReady checks store activeServiceId and falls back to bootstrap.active_service_id', () => {
+  it('useIsDataReady waits for bootstrap after resolving a store service', async () => {
+    mockServiceState.activeServiceId = 'svc-from-store'
+    const qc = createTestQueryClient()
+    const { result } = renderHook(() => useIsDataReady(), {
+      wrapper: makeQueryWrapper(qc),
+    })
+
+    expect(result.current).toBe(false)
+    act(() => qc.setQueryData(queryKeys.bootstrap(), { services: [] }))
+    await waitFor(() => expect(result.current).toBe(true))
+  })
+
+  it('useIsDataReady waits for bootstrap after resolving a URL service', async () => {
+    mockSearchParams = new URLSearchParams('service=svc-from-url')
+    const qc = createTestQueryClient()
+    const { result } = renderHook(() => useIsDataReady(), {
+      wrapper: makeQueryWrapper(qc),
+    })
+
+    expect(result.current).toBe(false)
+    act(() => qc.setQueryData(queryKeys.bootstrap(), { services: [] }))
+    await waitFor(() => expect(result.current).toBe(true))
+  })
+
+  it('useIsDataReady falls back to bootstrap.active_service_id after bootstrap resolves', () => {
     expect(renderHook(() => useIsDataReady(), { wrapper: settingsWrapper() }).result.current).toBe(false)
     expect(
       renderHook(() => useIsDataReady(), {
         wrapper: settingsWrapper({ bootstrapExtra: { active_service_id: 'svc-from-bootstrap' } }),
       }).result.current,
     ).toBe(true)
-    mockServiceState.activeServiceId = 'svc-from-store'
-    expect(renderHook(() => useIsDataReady(), { wrapper: settingsWrapper() }).result.current).toBe(true)
+  })
+
+  it.each([
+    ['URL', 'svc-from-url', false],
+    ['persisted store', 'svc-from-store', true],
+  ])('applies hydrated Cloud mode before a %s service query starts', async (_label, serviceId, persisted) => {
+    if (persisted) {
+      mockServiceState.activeServiceId = serviceId
+    } else {
+      mockSearchParams = new URLSearchParams(`service=${serviceId}`)
+    }
+    const qc = createTestQueryClient()
+    qc.setQueryData(queryKeys.bootstrap(), {
+      runtime_mode: 'cloud',
+      services: [{ service_id: serviceId, name: 'Test' }],
+      active_service_id: serviceId,
+    })
+    let modeAtQueryStart: boolean | undefined
+
+    const { result } = renderHook(
+      () => useServiceQuery(
+        ['hydrated-bootstrap', 'report', serviceId],
+        async () => {
+          modeAtQueryStart = isCloudMode()
+          return 'ready'
+        },
+      ),
+      { wrapper: makeQueryWrapper(qc) },
+    )
+
+    await waitFor(() => expect(result.current.data).toBe('ready'))
+    expect(modeAtQueryStart).toBe(true)
+  })
+
+  it('keeps High-Scale queries ready when hydrated bootstrap resolves', async () => {
+    mockServiceState.activeServiceId = 'svc-high-scale'
+    const qc = createTestQueryClient()
+    qc.setQueryData(queryKeys.bootstrap(), {
+      runtime_mode: 'high_scale',
+      services: [{ service_id: 'svc-high-scale', name: 'High Scale' }],
+      active_service_id: 'svc-high-scale',
+    })
+    let modeAtQueryStart: boolean | undefined
+
+    const { result } = renderHook(
+      () => useServiceQuery(
+        ['hydrated-bootstrap', 'report', 'svc-high-scale'],
+        async () => {
+          modeAtQueryStart = isCloudMode()
+          return 'ready'
+        },
+      ),
+      { wrapper: makeQueryWrapper(qc) },
+    )
+
+    await waitFor(() => expect(result.current.data).toBe('ready'))
+    expect(modeAtQueryStart).toBe(false)
+  })
+
+  it('does not clear an already-enabled Cloud mode when bootstrap cache resolves', async () => {
+    setCloudModeRuntime(true)
+    mockServiceState.activeServiceId = 'svc-cloud'
+    const qc = createTestQueryClient()
+    qc.setQueryData(queryKeys.bootstrap(), {
+      runtime_mode: 'high_scale',
+      services: [{ service_id: 'svc-cloud', name: 'Cloud' }],
+      active_service_id: 'svc-cloud',
+    })
+    let modeAtQueryStart: boolean | undefined
+
+    try {
+      const { result } = renderHook(
+        () => useServiceQuery(
+          ['hydrated-bootstrap', 'report', 'svc-cloud'],
+          async () => {
+            modeAtQueryStart = isCloudMode()
+            return 'ready'
+          },
+        ),
+        { wrapper: makeQueryWrapper(qc) },
+      )
+
+      await waitFor(() => expect(result.current.data).toBe('ready'))
+      expect(modeAtQueryStart).toBe(true)
+    } finally {
+      setCloudModeRuntime(false)
+    }
+  })
+
+  it('useIsDataReady reads SSR-hydrated bootstrap on the server without forcing a skeleton fallback', () => {
+    const Probe = () => React.createElement('span', null, String(useIsDataReady()))
+    const unseeded = createTestQueryClient()
+    const UnseededWrapper = makeQueryWrapper(unseeded)
+    expect(renderToString(React.createElement(UnseededWrapper, null, React.createElement(Probe)))).toContain('false')
+
+    const seeded = createTestQueryClient()
+    seeded.setQueryData(queryKeys.bootstrap(), {
+      runtime_mode: 'high_scale',
+      active_service_id: 'svc-ssr',
+      services: [{ service_id: 'svc-ssr', name: 'SSR Service' }],
+    })
+    const SeededWrapper = makeQueryWrapper(seeded)
+    expect(renderToString(React.createElement(SeededWrapper, null, React.createElement(Probe)))).toContain('true')
+  })
+
+  it('useIsAnalyst reads SSR-hydrated admin bootstrap on the server without flashing analyst fallback', () => {
+    const Probe = () => React.createElement('span', null, String(useIsAnalyst()))
+    const unseeded = createTestQueryClient()
+    const UnseededWrapper = makeQueryWrapper(unseeded)
+    expect(renderToString(React.createElement(UnseededWrapper, null, React.createElement(Probe)))).toContain('true')
+
+    const seeded = createTestQueryClient()
+    seeded.setQueryData(queryKeys.bootstrap(), {
+      settings: { role: 'admin', is_remote_analyst: false, mask_ips: false },
+    })
+    const SeededWrapper = makeQueryWrapper(seeded)
+    expect(renderToString(React.createElement(SeededWrapper, null, React.createElement(Probe)))).toContain('false')
   })
 })
 
@@ -476,6 +760,33 @@ describe('useInsightsDefaults & useAnalyticsReportQuery', () => {
     mockServiceState.activeServiceId = 'svc-1'
   })
 
+  it('publishes Cloud readiness only after the actual report query passes its validation', async () => {
+    const { setCloudModeRuntime } = await import('@/lib/cloud-engine/mode')
+    setCloudModeRuntime(true)
+    const events: Array<Record<string, unknown>> = []
+    const listener = (event: Event) => events.push((event as CustomEvent).detail)
+    window.addEventListener('fla:cloud-query', listener)
+    const qc = createTestQueryClient({ queries: { gcTime: 0 } })
+    qc.setQueryData(queryKeys.bootstrap(), { services: [] })
+    try {
+      const { result } = renderHook(() => useAnalyticsReportQuery({
+        namespace: ['dashboard', 'bundle'], serviceId: 'svc-1', filterPayload: {},
+        range: { relativeRange: '1h', isAutoRange: true, startTime: null, endTime: null, anchor: 'now' },
+        queryFn: async () => { throw new Error('stale-view sentinel-private-body') },
+        queryOptions: { retry: false },
+      }), { wrapper: makeQueryWrapper(qc) })
+      await waitFor(() => expect(result.current.isError).toBe(true))
+      expect(events).toMatchObject([
+        { state: 'pending', section: 'dashboard.bundle', search: 'range=1h' },
+        { state: 'error', totalRows: null },
+      ])
+      expect(JSON.stringify(events)).not.toContain('sentinel')
+    } finally {
+      window.removeEventListener('fla:cloud-query', listener)
+      setCloudModeRuntime(false)
+    }
+  })
+
   it('useInsightsDefaults adapts to extents, falls back when null, preserves user override, and resets on service switch', () => {
     const qc = createTestQueryClient({ queries: { gcTime: 0 } })
     const hoursAgo = (h: number) => new Date(Date.now() - h * 3_600_000).toISOString()
@@ -498,10 +809,44 @@ describe('useInsightsDefaults & useAnalyticsReportQuery', () => {
     expect(result.current).toMatchObject({ windowHours: '24', baselineHours: '168' })
   })
 
+  it('does not reuse a long-namespace placeholder after the service changes', async () => {
+    let resolveSecond!: (value: { service: string }) => void
+    const second = new Promise<{ service: string }>((resolve) => { resolveSecond = resolve })
+    const qc = createTestQueryClient({ queries: { gcTime: 5_000 } })
+    qc.setQueryData(queryKeys.bootstrap(), { services: [] })
+    const { result, rerender } = renderHook(
+      ({ serviceId }) => useAnalyticsReportQuery<{ service: string }>({
+        namespace: ['network', 'health', 'shielding'],
+        serviceId,
+        filterPayload: {},
+        range: {
+          relativeRange: '24h',
+          isAutoRange: true,
+          startTime: null,
+          endTime: null,
+          anchor: '2026-06-29T12:00:00Z',
+        },
+        queryFn: () => serviceId === 'svc-a'
+          ? Promise.resolve({ service: 'svc-a' })
+          : second,
+      }),
+      {
+        wrapper: makeQueryWrapper(qc),
+        initialProps: { serviceId: 'svc-a' },
+      },
+    )
+    await waitFor(() => expect(result.current.data).toEqual({ service: 'svc-a' }))
+    rerender({ serviceId: 'svc-b' })
+    expect(result.current.data).toBeUndefined()
+    resolveSecond({ service: 'svc-b' })
+    await waitFor(() => expect(result.current.data).toEqual({ service: 'svc-b' }))
+  })
+
   it('useAnalyticsReportQuery matches SSR seed key in token mode, keys on abs: in custom mode, and forwards AbortSignal', async () => {
     const captured: Array<Record<string, unknown>> = []
     let seenSignal: AbortSignal | undefined
     const qc1 = createTestQueryClient({ queries: { gcTime: 5_000, staleTime: 0 } })
+    qc1.setQueryData(queryKeys.bootstrap(), { services: [] })
     const { result: r1 } = renderHook(
       () =>
         useAnalyticsReportQuery<{ ok: true }>({
@@ -524,12 +869,15 @@ describe('useInsightsDefaults & useAnalyticsReportQuery', () => {
     await waitFor(() => expect(r1.current.data).toEqual({ ok: true }))
     expect(captured[0]).toMatchObject({ rangeToken: '24h', rangeBody: { range_token: '24h', anchor: '2026-06-29T12:00:00Z' } })
     expect(seenSignal).toBeInstanceOf(AbortSignal)
-    const key1 = qc1.getQueryCache().getAll()[0].queryKey
+    const key1 = qc1.getQueryCache().getAll().find(
+      query => Array.isArray(query.queryKey) && query.queryKey[0] === 'origin',
+    )!.queryKey
     const ssrSeedKey = ['origin', 'aggregates', 'svc-1', '24h', '2026-06-29T12:00:00Z', {}, 60, 'ttfb', 'p95']
     expect(key1).toEqual(ssrSeedKey)
     expect(hashKey(key1)).toBe(hashKey(ssrSeedKey))
 
     const qc2 = createTestQueryClient({ queries: { gcTime: 5_000, staleTime: 0 } })
+    qc2.setQueryData(queryKeys.bootstrap(), { services: [] })
     const { result: r2 } = renderHook(
       () =>
         useAnalyticsReportQuery<{ ok: true }>({
@@ -553,7 +901,9 @@ describe('useInsightsDefaults & useAnalyticsReportQuery', () => {
       rangeToken: null,
       rangeBody: { start_time: '2026-06-01T00:00:00Z', end_time: '2026-06-02T00:00:00Z' },
     })
-    expect(qc2.getQueryCache().getAll()[0].queryKey).toEqual([
+    expect(qc2.getQueryCache().getAll().find(
+      query => Array.isArray(query.queryKey) && query.queryKey[0] === 'performance',
+    )?.queryKey).toEqual([
       'performance', 'aggregates', 'svc-1', 'abs:2026-06-01T00:00:00Z|2026-06-02T00:00:00Z',
       '2026-06-02T00:00:00Z', {}, 'p99',
     ])
@@ -611,7 +961,12 @@ describe('useCardVisibility', () => {
 
 function syncWrapper(opts: { staleSeed?: boolean; staleLastSyncSeed?: boolean; remoteAnalyst?: boolean } = {}) {
   const qc = createTestQueryClient({ queries: { gcTime: Infinity, staleTime: 0 } })
-  if (opts.remoteAnalyst) qc.setQueryData(queryKeys.bootstrap(), { settings: { is_remote_analyst: true } })
+  qc.setQueryData(
+    queryKeys.bootstrap(),
+    opts.remoteAnalyst
+      ? { user: { role: 'analyst' } }
+      : { user: { role: 'admin' } },
+  )
   if (opts.staleSeed) qc.setQueryData(queryKeys.syncStatus('svc-1'), null, { updatedAt: 0 })
   if (opts.staleLastSyncSeed) qc.setQueryData(queryKeys.lastSync('svc-1'), null, { updatedAt: 0 })
   return makeQueryWrapper(qc)
@@ -640,7 +995,7 @@ describe('useSyncStatus, useLastSync & useHeaderBadgeStream', () => {
         })
       }),
     )
-    const { result, unmount } = renderHook(() => useSyncStatus(), { wrapper: syncWrapper({ staleSeed: true }) })
+    const { result, unmount } = renderHook(() => useSyncStatus(), { wrapper: syncWrapper() })
     await waitFor(() => expect(result.current.data?.local_rows).toBe(12345))
     expect(result.current.data?.latest_log_at).toBe('2026-06-14T00:00:00Z')
     expect(observedSkipFos).toBe('true')
@@ -648,9 +1003,50 @@ describe('useSyncStatus, useLastSync & useHeaderBadgeStream', () => {
 
     calls = 0
     const { result: analystRes } = renderHook(() => useSyncStatus(), { wrapper: syncWrapper({ staleSeed: true, remoteAnalyst: true }) })
-    await new Promise((r) => setTimeout(r, 30))
+    await act(async () => { await new Promise((r) => setTimeout(r, 30)) })
     expect(calls).toBe(0)
     expect(analystRes.current.data).toBeNull()
+  })
+
+  it('useSyncStatus in Cloud mode waits while bootstrap is pending so it does not fetch before activeServiceId resolves', async () => {
+    setCloudModeRuntime(true)
+    mockServiceState.activeServiceId = null
+    mockServiceState.services = []
+    mockServiceState.isInitialized = false
+    const seenKeys: Array<string | null> = []
+    server.use(
+      http.get(`${API_BASE}/api/sync-status`, ({ request }) => {
+        seenKeys.push(request.headers.get('x-service-id'))
+        return HttpResponse.json({
+          latest_log_at: '2026-06-14T00:00:00Z', local_rows: 10, fos_rows: null, last_sync_at: '2026-06-14T00:01:00Z',
+        })
+      }),
+    )
+    const qc = createTestQueryClient({ queries: { gcTime: Infinity, staleTime: 0 } })
+    let resolveBootstrap!: (v: unknown) => void
+    void qc.prefetchQuery({
+      queryKey: queryKeys.bootstrap(),
+      queryFn: () => new Promise((resolve) => { resolveBootstrap = resolve }),
+    })
+
+    try {
+      const { rerender } = renderHook(() => useSyncStatus(), { wrapper: makeQueryWrapper(qc) })
+      await act(async () => { await new Promise((r) => setTimeout(r, 30)) })
+      expect(seenKeys).toHaveLength(0)
+
+      mockServiceState.activeServiceId = 'svc-1'
+      mockServiceState.isInitialized = true
+      resolveBootstrap({
+        runtime_mode: 'cloud',
+        user: { role: 'admin' },
+        services: [{ service_id: 'svc-1', name: 'My CDN' }],
+        active_service_id: 'svc-1',
+      })
+      rerender()
+      await waitFor(() => expect(seenKeys.length).toBe(1))
+    } finally {
+      setCloudModeRuntime(false)
+    }
   })
 
   it('useLastSync returns latest log_discovery run, handles empty entries, and skips for analysts', async () => {
@@ -666,7 +1062,7 @@ describe('useSyncStatus, useLastSync & useHeaderBadgeStream', () => {
         })
       }),
     )
-    const { result, unmount } = renderHook(() => useLastSync(), { wrapper: syncWrapper({ staleLastSyncSeed: true }) })
+    const { result, unmount } = renderHook(() => useLastSync(), { wrapper: syncWrapper() })
     await waitFor(() => expect(result.current.data?.started_at).toBe('2026-06-15T23:37:41Z'))
     expect(result.current.data).toMatchObject({ started_at: '2026-06-15T23:37:41Z', status: 'success', duration_s: 7.2 })
     expect(params!.get('task')).toBe('log_discovery')
@@ -681,9 +1077,24 @@ describe('useSyncStatus, useLastSync & useHeaderBadgeStream', () => {
 
     calls = 0
     const { result: analystRes } = renderHook(() => useLastSync(), { wrapper: syncWrapper({ staleLastSyncSeed: true, remoteAnalyst: true }) })
-    await new Promise((r) => setTimeout(r, 30))
+    await act(async () => { await new Promise((r) => setTimeout(r, 30)) })
     expect(calls).toBe(0)
     expect(analystRes.current.data).toBeNull()
+  })
+
+  it('useLastSync skips /api/cron-runs in Cloud mode because /api/sync-status already provides last_sync_at', async () => {
+    const { client } = await import('@/lib/api')
+    const getSpy = vi.spyOn(client, 'GET')
+    setCloudModeRuntime(true)
+    try {
+      const { result } = renderHook(() => useLastSync(), { wrapper: syncWrapper({ staleLastSyncSeed: true }) })
+      await act(async () => { await new Promise((r) => setTimeout(r, 30)) })
+      expect(getSpy).not.toHaveBeenCalled()
+      expect(result.current.data).toBeNull()
+    } finally {
+      getSpy.mockRestore()
+      setCloudModeRuntime(false)
+    }
   })
 
   it.each([
@@ -757,8 +1168,11 @@ describe('useSyncStatus, useLastSync & useHeaderBadgeStream', () => {
 // ── useShareStatusBanner, useAnalystHeartbeat & useHighScaleRequestFacts ────
 
 function bannerWrapper(seedBootstrap?: unknown) {
-  const qc = createTestQueryClient({ queries: { gcTime: 0 } })
-  if (seedBootstrap) qc.setQueryData(['bootstrap'], seedBootstrap)
+  const qc = createTestQueryClient({ queries: { gcTime: Infinity } })
+  qc.setQueryData(['bootstrap'], {
+    user: { role: 'admin' },
+    ...(seedBootstrap as Record<string, unknown> | undefined),
+  })
   return makeQueryWrapper(qc)
 }
 
@@ -952,6 +1366,7 @@ describe('useDashboardBundle, useSSE, useUrlServiceSync, useDashboardCards, useF
   }
 
   function wrapperFor(qc: QueryClient) {
+    qc.setQueryData(queryKeys.bootstrap(), { services: [] })
     return makeQueryWrapper(qc)
   }
 
@@ -990,7 +1405,7 @@ describe('useDashboardBundle, useSSE, useUrlServiceSync, useDashboardCards, useF
     it('does not fire the POST while enabled=false', async () => {
       let hits = 0
       server.use(http.post(`${API_BASE}/api/dashboard/bundle`, () => { hits++; return HttpResponse.json({}) }))
-      const { useDashboardBundle } = await import('@/app/dashboard/_sections/DashboardClient')
+      const { useDashboardBundle } = await import('@/app/dashboard/_sections/DashboardCore')
       renderHook(() => useDashboardBundle({ ...baseArgs, enabled: false }), { wrapper: wrapperFor(makeClient()) })
       await new Promise(r => setTimeout(r, 30))
       expect(hits).toBe(0)
@@ -1008,7 +1423,7 @@ describe('useDashboardBundle, useSSE, useUrlServiceSync, useDashboardCards, useF
         }),
       )
       const qc = makeClient()
-      const { useDashboardBundle } = await import('@/app/dashboard/_sections/DashboardClient')
+      const { useDashboardBundle } = await import('@/app/dashboard/_sections/DashboardCore')
       const { result } = renderHook(() => useDashboardBundle({ ...baseArgs, enabled: true }), { wrapper: wrapperFor(qc) })
       await waitFor(() => expect(result.current.data).toBeDefined())
       expect(hits).toBe(1)
@@ -1026,7 +1441,7 @@ describe('useDashboardBundle, useSSE, useUrlServiceSync, useDashboardCards, useF
       try {
         let hits = 0
         server.use(http.post(`${API_BASE}/api/dashboard/bundle`, () => { hits++; return HttpResponse.json({ aggregates: { data: {} }, top_bots: [] }) }))
-        const { useDashboardBundle } = await import('@/app/dashboard/_sections/DashboardClient')
+        const { useDashboardBundle } = await import('@/app/dashboard/_sections/DashboardCore')
         renderHook(() => useDashboardBundle({ ...baseArgs, enabled: true }), { wrapper: wrapperFor(makeClient()) })
         await waitFor(() => expect(hits).toBe(1))
         await vi.advanceTimersByTimeAsync(5_100)
@@ -1039,7 +1454,7 @@ describe('useDashboardBundle, useSSE, useUrlServiceSync, useDashboardCards, useF
     it('queryKey for the bundle is keyed on rangeKey + anchor (+ metric/interval/fields/sections)', async () => {
       server.use(http.post(`${API_BASE}/api/dashboard/bundle`, () => HttpResponse.json({ aggregates: { data: {} }, top_bots: [] })))
       const qc = makeClient()
-      const { useDashboardBundle } = await import('@/app/dashboard/_sections/DashboardClient')
+      const { useDashboardBundle } = await import('@/app/dashboard/_sections/DashboardCore')
       const { result } = renderHook(() => useDashboardBundle({ ...baseArgs, enabled: true }), { wrapper: wrapperFor(qc) })
       await waitFor(() => expect(result.current.data).toBeDefined())
       expect(findBundleQuery(qc)?.queryKey).toEqual([
@@ -1057,7 +1472,7 @@ describe('useDashboardBundle, useSSE, useUrlServiceSync, useDashboardCards, useF
         }),
       )
       const qc = makeClient()
-      const { useDashboardBundle } = await import('@/app/dashboard/_sections/DashboardClient')
+      const { useDashboardBundle } = await import('@/app/dashboard/_sections/DashboardCore')
       const { result } = renderHook(() => useDashboardBundle({ ...baseArgs, isAutoRange: false, enabled: true }), { wrapper: wrapperFor(qc) })
       await waitFor(() => expect(result.current.data).toBeDefined())
       expect(capturedBody.start_time).toBe(baseArgs.startTime)
@@ -1075,7 +1490,7 @@ describe('useDashboardBundle, useSSE, useUrlServiceSync, useDashboardCards, useF
         }),
       )
       const qc = makeClient()
-      const { useDashboardBundle } = await import('@/app/dashboard/_sections/DashboardClient')
+      const { useDashboardBundle } = await import('@/app/dashboard/_sections/DashboardCore')
       const { result } = renderHook(
         () => useDashboardBundle({ ...baseArgs, enabled: true, sections: ['core', 'topten', 'bots'] }),
         { wrapper: wrapperFor(qc) },
@@ -1096,7 +1511,7 @@ describe('useDashboardBundle, useSSE, useUrlServiceSync, useDashboardCards, useF
         }),
       )
       const qc = makeClient()
-      const { useDashboardBundle } = await import('@/app/dashboard/_sections/DashboardClient')
+      const { useDashboardBundle } = await import('@/app/dashboard/_sections/DashboardCore')
       const { result } = renderHook(() => useDashboardBundle({ ...baseArgs, enabled: true }), { wrapper: wrapperFor(qc) })
       await waitFor(() => expect(result.current.data).toBeDefined(), { timeout: 5_000 })
       expect(attempts).toBeGreaterThanOrEqual(2)
@@ -1388,6 +1803,7 @@ describe('useDashboardBundle, useSSE, useUrlServiceSync, useDashboardCards, useF
           active_log_field_ids: [],
           custom_dashboard_cards: [
             { id: 'cf-1', label: 'Custom 1' },
+            { id: 'lt_request_id', label: 'LT Request' },
             { id: 'status', label: 'dup-of-standard' },
           ],
         },
@@ -1406,6 +1822,7 @@ describe('useDashboardBundle, useSSE, useUrlServiceSync, useDashboardCards, useF
           { id: 'cmcd_version', label: 'CMCD Version', group: 'custom', is_custom: true },
           { id: 'rum_cid', label: 'RUM Session ID', group: 'custom', is_custom: true },
           { id: 'fastly_req_id', label: 'Fastly Req ID', group: 'custom', is_custom: true },
+          { id: 'lt_run_id', label: 'LT Run', group: 'custom', is_custom: true, show_in_dashboard: true },
           { id: 'user_cf_1', label: 'My Custom Field', group: 'custom', is_custom: true, show_in_dashboard: true },
           { id: 'user_cf_2', label: 'Other Custom Field', group: 'custom', is_custom: true, show_in_dashboard: false },
         ],
@@ -1418,7 +1835,7 @@ describe('useDashboardBundle, useSSE, useUrlServiceSync, useDashboardCards, useF
       expect(result.current.map(c => c.id)).toEqual(expectedIds)
     })
 
-    it('marks all standard cards inActiveFormat=true when active_log_field_ids is empty and honours non-empty list + virtuals', () => {
+    it('marks standard cards inActiveFormat=true when active_log_field_ids is unset, inactive on empty [], and honours non-empty list + virtuals', () => {
       const fields = [
         { id: 'status', label: 'S', group: 'EDGE' },
         { id: 'method', label: 'M', group: 'EDGE' },
@@ -1427,9 +1844,19 @@ describe('useDashboardBundle, useSSE, useUrlServiceSync, useDashboardCards, useF
         { id: 'waf_sig_ind', label: 'Sig', group: 'EDGE' },
       ]
       useLogFieldsCatalogMock.mockReturnValue({ data: { fields } })
-      useBootstrapMock.mockReturnValue({ data: { active_log_field_ids: [], ngwaf_configured: true } })
+      useBootstrapMock.mockReturnValue({ data: { ngwaf_configured: true } })
       const { result, rerender } = renderHook(() => useDashboardCards())
       expect(result.current.every(c => c.inActiveFormat)).toBe(true)
+
+      useBootstrapMock.mockReturnValue({ data: { active_log_field_ids: [], ngwaf_configured: true } })
+      rerender()
+      expect(Object.fromEntries(result.current.map(c => [c.id, c.inActiveFormat]))).toEqual({
+        status: false,
+        method: false,
+        _bot_name: true,
+        _ngwaf_bot_name: true,
+        waf_sig_ind: true,
+      })
 
       useBootstrapMock.mockReturnValue({ data: { active_log_field_ids: ['status'], ngwaf_configured: true } })
       rerender()
@@ -1470,6 +1897,37 @@ describe('useDashboardBundle, useSSE, useUrlServiceSync, useDashboardCards, useF
       useBootstrapMock.mockReturnValue({ data: { ngwaf_configured: false, active_log_field_ids: [] } })
       rerender()
       expect(result.current.map(c => c.id)).toEqual(['_bot_name'])
+    })
+
+    it('defaults to the logged cards, and leaves out Fastly Bots only where bot classification is unavailable', () => {
+      useLogFieldsCatalogMock.mockReturnValue({
+        data: {
+          fields: [
+            { id: 'host', label: 'Host', group: 'A' },
+            { id: 'pop', label: 'POP', group: 'C' },
+            { id: 'ja3', label: 'JA3', group: 'H' },
+            { id: 'c_type', label: 'Connection Type', group: 'G' },
+            { id: 'edge_score_reason_ind', label: 'Score Reasons', group: 'VIRTUAL' },
+            { id: '_bot_name', label: 'Fastly Bots', group: 'VIRTUAL' },
+          ],
+        },
+      })
+      const logged = { active_log_field_ids: ['host', 'pop', 'status'], ngwaf_configured: false }
+      useBootstrapMock.mockReturnValue({ data: { ...logged, fastly_bots_available: false } })
+      const { result, rerender } = renderHook(() => useDashboardCards())
+      expect(Object.fromEntries(result.current.map(c => [c.id, c.inActiveFormat]))).toEqual({
+        host: true,
+        pop: true,
+        ja3: false,
+        c_type: false,
+        edge_score_reason_ind: false,
+      })
+
+      for (const highScale of [logged, { ...logged, fastly_bots_available: true }]) {
+        useBootstrapMock.mockReturnValue({ data: highScale })
+        rerender()
+        expect(result.current.find(c => c.id === '_bot_name')).toEqual({ id: '_bot_name', label: 'Fastly Bots', inActiveFormat: true })
+      }
     })
   })
 
@@ -1512,6 +1970,120 @@ describe('useDashboardBundle, useSSE, useUrlServiceSync, useDashboardCards, useF
       expect(params.has('start_time')).toBe(false)
       expect(params.has('end_time')).toBe(false)
       expect(params.has('filters')).toBe(false)
+    })
+
+    it('resets stale auto range and prior unfiltered preset/custom ranges to fresh last 24h when navigating back to /dashboard, while preserving filtered ranges', () => {
+      const staleEnd = new Date(Date.now() - 2 * 3600_000)
+      const staleStart = new Date(staleEnd.getTime() - 24 * 3600_000)
+      useFilterStore.setState({
+        startTime: staleStart.toISOString(),
+        endTime: staleEnd.toISOString(),
+        isAutoRange: true,
+        relativeRange: null,
+        filters: [],
+        edgeOnly: false,
+      })
+
+      const { rerender } = renderHook(() => useFilterUrlWriteback())
+      currentPathname = '/admin'
+      window.history.replaceState({}, '', '/admin')
+      act(() => { rerender() })
+
+      currentPathname = '/dashboard'
+      window.history.replaceState({}, '', '/dashboard')
+      const beforeReturnMs = Date.now()
+      act(() => { rerender() })
+      const afterReturn = useFilterStore.getState()
+      expect(afterReturn.isAutoRange).toBe(true)
+      expect(afterReturn.relativeRange).toBeNull()
+      expect(Date.parse(afterReturn.endTime)).toBeGreaterThanOrEqual(beforeReturnMs - 1000)
+
+      currentPathname = '/network'
+      window.history.replaceState({}, '', '/network')
+      act(() => {
+        useFilterStore.getState().setRelativeRange(
+          '1h',
+          new Date(Date.now() - 3600_000).toISOString(),
+          new Date().toISOString(),
+        )
+        rerender()
+      })
+
+      currentPathname = '/dashboard'
+      window.history.replaceState({}, '', '/dashboard')
+      act(() => { rerender() })
+      const resetFromPreset = useFilterStore.getState()
+      expect(resetFromPreset.relativeRange).toBeNull()
+      expect(resetFromPreset.isAutoRange).toBe(true)
+      expect(Date.parse(resetFromPreset.endTime) - Date.parse(resetFromPreset.startTime)).toBe(24 * 3600_000)
+
+      currentPathname = '/network'
+      window.history.replaceState({}, '', '/network')
+      act(() => {
+        useFilterStore.getState().setRange('2026-06-09T10:00:00.000Z', '2026-06-09T11:00:00.000Z')
+        useFilterStore.getState().addFilter('country', 'US', 'include')
+        rerender()
+      })
+
+      currentPathname = '/dashboard'
+      window.history.replaceState({}, '', '/dashboard')
+      act(() => { rerender() })
+      const preserved = useFilterStore.getState()
+      expect(preserved.isAutoRange).toBe(false)
+      expect(preserved.startTime).toBe('2026-06-09T10:00:00.000Z')
+      expect(preserved.endTime).toBe('2026-06-09T11:00:00.000Z')
+    })
+
+    it('skips redundant window.history.replaceState calls when the serialized URL is unchanged', () => {
+      currentPathname = '/usage'
+      window.history.replaceState({}, '', '/usage?service=svc-1')
+      renderHook(() => useFilterUrlWriteback())
+      const replaceSpy = vi.spyOn(window.history, 'replaceState')
+      try {
+        replaceSpy.mockClear()
+        act(() => {
+          useFilterStore.setState({
+            startTime: '2026-11-29T16:00:00.000Z',
+            endTime: '2026-11-30T16:00:00.000Z',
+            isAutoRange: true,
+            relativeRange: null,
+          })
+        })
+        expect(replaceSpy).not.toHaveBeenCalled()
+
+        act(() => {
+          useFilterStore.getState().setRelativeRange('6h', '2026-11-30T10:00:00.000Z', '2026-11-30T16:00:00.000Z')
+        })
+        expect(replaceSpy).toHaveBeenCalledTimes(1)
+        expect(new URLSearchParams(window.location.search).get('range')).toBe('6h')
+      } finally {
+        replaceSpy.mockRestore()
+      }
+    })
+
+    it('does not emit transient window.history.replaceState ping-pong when navigating from a ?range=1h route to /dashboard', () => {
+      currentPathname = '/usage'
+      window.history.replaceState({}, '', '/usage?service=svc-1&range=1h')
+      act(() => {
+        useFilterStore.getState().setRelativeRange('1h', '2026-11-30T15:00:00.000Z', '2026-11-30T16:00:00.000Z')
+      })
+      const { rerender } = renderHook(() => useFilterUrlWriteback())
+
+      window.history.pushState({}, '', '/dashboard?service=svc-1')
+      currentPathname = '/dashboard'
+      const replaceSpy = vi.spyOn(window.history, 'replaceState')
+      try {
+        replaceSpy.mockClear()
+        act(() => {
+          rerender()
+        })
+        expect(replaceSpy).not.toHaveBeenCalled()
+        expect(window.location.search).toBe('?service=svc-1')
+        expect(useFilterStore.getState().relativeRange).toBeNull()
+        expect(useFilterStore.getState().isAutoRange).toBe(true)
+      } finally {
+        replaceSpy.mockRestore()
+      }
     })
 
     it('useFilterPayload formats filter pills, handles includeEdgeOnly, and memoizes across renders', () => {
@@ -1574,6 +2146,37 @@ describe('useDashboardBundle, useSSE, useUrlServiceSync, useDashboardCards, useF
         compareMode: true,
         compareStartTime: '2026-05-01T00:00:00Z',
       })
+    })
+  })
+
+  describe('AbortSignal propagation in shared hooks', () => {
+    it('propagates AbortSignal from useLogFieldsCatalog, useInsightsDefaults, and useRumStatus', async () => {
+      const getSpy = vi.spyOn(client, 'GET').mockResolvedValue({
+        data: { fields: [], groups: [], earliest_log_at: null } as never,
+        response: new Response(null, { status: 200 }),
+      })
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+        Response.json({ enabled: true }),
+      )
+
+      const { useRumStatus } = await import('@/hooks/useDashboardCards')
+      const qc = createTestQueryClient()
+      const wrapper = makeQueryWrapper(qc)
+
+      const { result: catalog } = renderHook(() => useLogFieldsCatalog('svc-sig'), { wrapper })
+      const { result: insights } = renderHook(() => useInsightsDefaults('svc-sig'), { wrapper })
+      const { result: rum } = renderHook(() => useRumStatus('svc-sig'), { wrapper })
+
+      await waitFor(() => {
+        expect(catalog.current.isSuccess).toBe(true)
+        expect(insights.current.windowHours).toBeTruthy()
+        expect(rum.current.data).toEqual({ enabled: true })
+      })
+
+      const getCalls = getSpy.mock.calls as Array<Array<unknown>>
+      expect(getCalls.some(([p, o]) => p === '/api/log-fields/catalog' && (o as { signal?: AbortSignal })?.signal instanceof AbortSignal)).toBe(true)
+      expect(getCalls.some(([p, o]) => p === '/api/log-extents' && (o as { signal?: AbortSignal })?.signal instanceof AbortSignal)).toBe(true)
+      expect(fetchSpy.mock.calls.some(([req]) => req instanceof Request && req.url.includes('/rum/status') && req.signal instanceof AbortSignal)).toBe(true)
     })
   })
 })
@@ -1655,6 +2258,26 @@ describe('runEventStream, useEventStream, useServiceStream & useAdminEventStream
       expect(new EventStreamHttpError(500).message).toBe('HTTP error! status: 500')
     })
 
+    it('includes API error detail in EventStreamHttpError when present in a non-2xx body', async () => {
+      const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(
+        new Response(JSON.stringify({ detail: { error: 'attach_endpoint_name_reserved' } }), {
+          status: 400,
+          headers: { 'content-type': 'application/json' },
+        }),
+      )
+      await expect(
+        runEventStream({
+          url: 'http://test/stream',
+          signal: new AbortController().signal,
+          onFrame: () => {},
+          fetchImpl: fetchImpl,
+        }),
+      ).rejects.toMatchObject({
+        status: 400,
+        message: 'HTTP error! status: 400: attach_endpoint_name_reserved',
+      })
+    })
+
     it('stops dispatching frames once isActive() goes false', async () => {
       const frames: string[] = []
       let live = true
@@ -1721,6 +2344,41 @@ describe('runEventStream, useEventStream, useServiceStream & useAdminEventStream
       renderHook(() => useEventStream(true, req, () => {}))
       await new Promise((r) => setTimeout(r, 50))
       expect(f).toHaveBeenCalledTimes(1)
+    })
+
+    it('resets to idle after a terminal auth failure', async () => {
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(null, { status: 401 })))
+      const { result } = renderHook(() => useEventStream(true, req, () => {}))
+      await waitFor(() => expect(result.current.state).toBe('idle'))
+    })
+
+    it('cancels and ignores an older request after the latest request starts', async () => {
+      let resolveFirst!: (response: Response) => void
+      const first = new Promise<Response>((resolve) => { resolveFirst = resolve })
+      vi.stubGlobal('fetch', vi.fn()
+        .mockImplementationOnce(() => first)
+        .mockImplementationOnce(() => Promise.resolve(
+          makeNeverClosingStreamResponse(['data: latest\r\n\r\n']),
+        )))
+      const events: string[] = []
+      const { rerender } = renderHook(
+        ({ url }) => useEventStream(true, { url }, raw => events.push(raw)),
+        { initialProps: { url: 'http://test/first' } },
+      )
+      await waitFor(() => expect(fetch).toHaveBeenCalledTimes(1))
+      rerender({ url: 'http://test/second' })
+      await waitFor(() => expect(events).toEqual(['latest']))
+
+      const staleCancel = vi.fn()
+      resolveFirst(new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('data: stale\r\n\r\n'))
+        },
+        cancel: staleCancel,
+      })))
+      await act(async () => { await Promise.resolve(); await Promise.resolve() })
+      expect(events).toEqual(['latest'])
+      expect(staleCancel).toHaveBeenCalled()
     })
 
     it('reconnects with exponential backoff after a dropped connection', async () => {
@@ -2058,6 +2716,163 @@ describe('runEventStream, useEventStream, useServiceStream & useAdminEventStream
       expect(adminStreamHooks.applySyncStatus).not.toHaveBeenCalled()
       expect(adminStreamHooks.applySystemMetrics).not.toHaveBeenCalled()
       expect(cronApply).not.toHaveBeenCalled()
+    })
+
+    it('omits service header for global-only channels so activeServiceId hydration does not reconnect SSE', () => {
+      renderHook(() => useAdminEventStream(true, ['ingest-status']), { wrapper: makeQueryWrapper(makeQc()) })
+      expect(adminStreamHooks.useServiceStream).toHaveBeenCalledWith(
+        true,
+        '/api/admin/events/stream?channels=ingest-status',
+        expect.any(Function),
+        { cache: 'no-store', optionalService: true, omitService: true },
+      )
+    })
+
+    it('sets optionalService=false for service-scoped channels when bootstrap lists services', () => {
+      const qc = makeQc()
+      qc.setQueryData(queryKeys.bootstrap(), {
+        services: [{ service_id: 'svc-1', name: 'One' }],
+        active_service_id: 'svc-1',
+      })
+      renderHook(() => useAdminEventStream(true, ['cron-runs', 'sync-status']), {
+        wrapper: makeQueryWrapper(qc),
+      })
+      expect(lastOpts).toMatchObject({ optionalService: false, cache: 'no-store' })
+    })
+  })
+
+  describe('useAnalystLogout', () => {
+    it('wipes Cloud dashboard and ops caches both immediately AND after /api/auth/logout settles', async () => {
+      const { useAnalystLogout } = await import('@/hooks/useAnalystAndServiceHooks')
+      const clientMod = await import('@/lib/cloud-engine/dashboard/client')
+      const opsMod = await import('@/lib/cloud-engine/telemetry/sources')
+
+      const events: string[] = []
+      let releaseServerLogout!: () => void
+      const serverLogoutStarted = new Promise<void>((resolve) => {
+        vi.mocked(globalThis.fetch).mockImplementation(async (input, init) => {
+          const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+          expect(url).toBe('/api/auth/logout')
+          expect(init?.method).toBe('POST')
+          events.push('logout:request')
+          resolve()
+          await new Promise<void>((r) => {
+            releaseServerLogout = r
+          })
+          events.push('logout:response')
+          return Response.json({ ok: true })
+        })
+      })
+
+      const clearDashSpy = vi.spyOn(clientMod, 'clearDashboardData').mockImplementation(async () => {
+        events.push('clearDashboardData')
+      })
+      const clearOpsSpy = vi.spyOn(opsMod, 'clearOpsCaches').mockImplementation(async () => {
+        events.push('clearOpsCaches')
+      })
+      const origLocation = window.location
+      Object.defineProperty(window, 'location', {
+        configurable: true,
+        value: { ...origLocation, assign: vi.fn() },
+      })
+
+      setCloudModeRuntime(true)
+      try {
+        const { result } = renderHook(() => useAnalystLogout())
+        let logoutDone = false
+        let logoutPromise!: Promise<void>
+        act(() => {
+          logoutPromise = result.current.logout().then(() => {
+            logoutDone = true
+          })
+        })
+
+        await Promise.race([
+          serverLogoutStarted,
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error('Expected /api/auth/logout to start')), 1000),
+          ),
+        ])
+        await new Promise((r) => setTimeout(r, 15))
+        // Immediate wipe ran while server logout is still in flight:
+        expect(clearDashSpy).toHaveBeenCalledTimes(1)
+        expect(clearOpsSpy).toHaveBeenCalledTimes(1)
+        expect(logoutDone).toBe(false)
+
+        releaseServerLogout()
+        await act(async () => {
+          await logoutPromise
+        })
+
+        // Post-logout final wipe MUST run AFTER server session revocation settles!
+        expect(clearDashSpy).toHaveBeenCalledTimes(2)
+        expect(clearOpsSpy).toHaveBeenCalledTimes(2)
+        const respIdx = events.indexOf('logout:response')
+        expect(respIdx).toBeGreaterThanOrEqual(0)
+        expect(events.lastIndexOf('clearDashboardData')).toBeGreaterThan(respIdx)
+        expect(events.lastIndexOf('clearOpsCaches')).toBeGreaterThan(respIdx)
+      } finally {
+        setCloudModeRuntime(false)
+        clearDashSpy.mockRestore()
+        clearOpsSpy.mockRestore()
+        Object.defineProperty(window, 'location', {
+          configurable: true,
+          value: origLocation,
+        })
+      }
+    })
+  })
+
+  describe('useCapabilities', () => {
+    it('returns bootstrapData.capabilities when present and falls back to isCloudMode defaults before bootstrap settles', () => {
+      setCloudModeRuntime(false)
+      const qc1 = createTestQueryClient({ queries: { gcTime: Infinity } })
+      const { result: hsDefault } = renderHook(() => useCapabilities(), {
+        wrapper: makeQueryWrapper(qc1),
+      })
+      expect(hsDefault.current).toMatchObject({
+        edition: 'high_scale',
+        auth_mode: 'share_passcode_oauth',
+        heartbeat_required: true,
+        alerts: true,
+      })
+
+      setCloudModeRuntime(true)
+      const qc2 = createTestQueryClient({ queries: { gcTime: Infinity } })
+      const { result: cloudDefault } = renderHook(() => useCapabilities(), {
+        wrapper: makeQueryWrapper(qc2),
+      })
+      expect(cloudDefault.current).toMatchObject({
+        edition: 'cloud',
+        auth_mode: 'passkey',
+        heartbeat_required: false,
+        alerts: false,
+        ngwaf_workspaces: true,
+      })
+
+      setCloudModeRuntime(false)
+      const qc3 = createTestQueryClient({ queries: { gcTime: Infinity } })
+      qc3.setQueryData(queryKeys.bootstrap(), {
+        capabilities: {
+          edition: 'cloud',
+          auth_mode: 'passkey',
+          alerts: false,
+          operational_logs: false,
+          postgres_metadata_storage: false,
+          ngwaf_workspaces: true,
+          sqlite_debug_profiler: false,
+          fos_multi_service_restore: false,
+          heartbeat_required: false,
+        },
+      })
+      const { result: fromBootstrap } = renderHook(() => useCapabilities(), {
+        wrapper: makeQueryWrapper(qc3),
+      })
+      expect(fromBootstrap.current).toMatchObject({
+        edition: 'cloud',
+        auth_mode: 'passkey',
+        heartbeat_required: false,
+      })
     })
   })
 })

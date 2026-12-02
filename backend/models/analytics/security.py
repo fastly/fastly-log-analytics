@@ -9,6 +9,7 @@ from backend.models.analytics._common import (
 from backend.models.common import (
     BaseResponse,
     RangeKeyedRequest,
+    Seconds14400,
     WireSafeModel,
 )
 
@@ -151,6 +152,7 @@ class SecurityAggregatesResponse(_SecurityBotsPairMixin):
     ngwaf_verified_bots_ts: list[NgwafVerifiedBotsTsRow] = []
     wellknown_bots: list[WellknownBotRow] = []
     bot_efficiency: list[BotEfficiencyRow] = []
+    rdns_verification_available: bool = True
 
 
 class SecurityTopBotsResponse(_SecurityBotsPairMixin):
@@ -176,7 +178,7 @@ SecuritySectionName = Literal[
 
 
 class SecurityAggregatesRequest(RangeKeyedRequest):
-    bucket_seconds: int = 300
+    bucket_seconds: Seconds14400 = 300
     sections: list[SecuritySectionName] | None = None
 
 

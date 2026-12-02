@@ -2,7 +2,7 @@
 
 import React from 'react'
 import { useQueryClient } from '@tanstack/react-query'
-import { ColumnDef } from '@tanstack/react-table'
+import type { ColumnDef } from '@/lib/table'
 import { AnalyticsCard } from '@/components/AnalyticsCard'
 import {
   ColumnVisibilityDropdown,
@@ -13,9 +13,10 @@ import {
 import { Badge } from '@/components/ui/badge'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { client, queryKeys } from '@/lib/api'
+import { normalizeCookieCompliance } from '@/lib/utils'
 import type { components } from '@/types/api'
 import { TopFlaggedHelp } from './help-content'
-import { useScoringLabels } from './LabelsTab'
+import { invalidateLabelEvaluationCaches, useScoringLabels } from './LabelsTab'
 import { useScoringQuery } from './ScoringAdminPanels'
 import {
   FlagSessionPopover,
@@ -90,21 +91,15 @@ export function TopFlaggedTable({ serviceId, sinceHours = 24 }: TopFlaggedTableP
   const [minScore, setMinScore] = React.useState<string>('0')
   const [visibility, setVisibility] = React.useState<Record<string, boolean>>(DEFAULT_HIDDEN)
 
-  const flagged = useScoringQuery(['scoring-top-flagged', serviceId, sinceHours], () =>
+  const flagged = useScoringQuery(queryKeys.scoring.topFlagged(serviceId, sinceHours), () =>
     client.GET('/api/services/{service_id}/scoring/top-flagged', {
       params: { path: { service_id: serviceId }, query: { since_hours: sinceHours, limit: 200 } },
     }),
   )
   const { labelBySid } = useScoringLabels(serviceId)
   const onFlagged = React.useCallback(() => {
-    qc.invalidateQueries({ queryKey: queryKeys.scoringLabels(serviceId) })
-    qc.invalidateQueries({ queryKey: ['scoring-top-flagged', serviceId] })
-    qc.invalidateQueries({ queryKey: ['scoring-evaluation', serviceId] })
-    qc.invalidateQueries({ queryKey: ['scoring-curves', serviceId] })
-    qc.invalidateQueries({ queryKey: ['scoring-evaluation-per-reason', serviceId] })
-    qc.invalidateQueries({ queryKey: ['scoring-per-reason-auc', serviceId] })
-    qc.invalidateQueries({ queryKey: ['scoring-analytics-composite', serviceId] })
-    qc.invalidateQueries({ queryKey: ['scoring-threshold-preview', serviceId] })
+    invalidateLabelEvaluationCaches(qc, serviceId)
+    qc.invalidateQueries({ queryKey: queryKeys.scoring.topFlaggedFor(serviceId) })
   }, [qc, serviceId])
 
   // Distinct compliance values present in the result — populates the
@@ -113,7 +108,8 @@ export function TopFlaggedTable({ serviceId, sinceHours = 24 }: TopFlaggedTableP
   const complianceValues = React.useMemo(() => {
     const s = new Set<string>()
     for (const r of flagged.data?.rows ?? []) {
-      if (r.edge_cookie_compliance) s.add(r.edge_cookie_compliance)
+      const c = normalizeCookieCompliance(r.edge_cookie_compliance)
+      if (c) s.add(c)
     }
     return Array.from(s).sort()
   }, [flagged.data])
@@ -123,7 +119,7 @@ export function TopFlaggedTable({ serviceId, sinceHours = 24 }: TopFlaggedTableP
     return (flagged.data?.rows ?? []).filter(
       (r) =>
         r.edge_score >= min &&
-        (complianceFilter === 'all' || r.edge_cookie_compliance === complianceFilter),
+        (complianceFilter === 'all' || normalizeCookieCompliance(r.edge_cookie_compliance) === complianceFilter),
     )
   }, [flagged.data, complianceFilter, minScore])
 
@@ -161,6 +157,7 @@ export function TopFlaggedTable({ serviceId, sinceHours = 24 }: TopFlaggedTableP
       },
       {
         accessorKey: 'edge_cookie_compliance',
+        accessorFn: (row) => normalizeCookieCompliance(row.edge_cookie_compliance),
         header: COLUMN_LABELS.edge_cookie_compliance,
         enableSorting: true,
         cell: ({ row }) => complianceBadge(row.getValue<string>('edge_cookie_compliance')),

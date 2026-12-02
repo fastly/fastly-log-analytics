@@ -27,7 +27,8 @@ import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { Label } from '@/components/ui/label'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Textarea } from '@/components/ui/textarea'
-import { client, extractApiError, unwrapClient } from '@/lib/api'
+import { client, extractApiError, queryKeys, unwrapClient } from '@/lib/api'
+import { ExcludeRegexHelp } from './help-content'
 import { formatCount, keyByOccurrence } from '@/lib/utils'
 import type { components } from '@/types/api'
 import { ScorerFailOpenHelp, ScoringHealthHelp } from './help-content'
@@ -75,7 +76,7 @@ function HealthMetric({
 }
 
 function useScoringHealth(serviceId: string, sinceHours: number) {
-  return useScoringQuery(['scoring-health', serviceId, sinceHours], () =>
+  return useScoringQuery(queryKeys.scoring.health(serviceId, sinceHours), () =>
     client.GET('/api/services/{service_id}/scoring/health', {
       params: { path: { service_id: serviceId }, query: { since_hours: sinceHours } },
     }),
@@ -359,7 +360,7 @@ export function ExcludeRegexCard({ serviceId }: { serviceId: string }) {
   const [lintPending, setLintPending] = React.useState(false)
 
   const { data, isLoading, error } = useScoringQuery(
-    ['scoring-exclude-regex', serviceId],
+    queryKeys.scoring.excludeRegex(serviceId),
     () =>
       client.GET('/api/services/{service_id}/scoring/exclude-regex', {
         params: { path: { service_id: serviceId } },
@@ -390,9 +391,9 @@ export function ExcludeRegexCard({ serviceId }: { serviceId: string }) {
       )
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['scoring-exclude-regex', serviceId] })
+      queryClient.invalidateQueries({ queryKey: queryKeys.scoring.excludeRegex(serviceId) })
       queryClient.invalidateQueries({ queryKey: scoringConfigCompositeKey(serviceId) })
-      queryClient.invalidateQueries({ queryKey: ['scoring-audit', serviceId] })
+      queryClient.invalidateQueries({ queryKey: queryKeys.scoring.auditFor(serviceId) })
       setConfirmOpen(false)
     },
   })
@@ -453,6 +454,8 @@ export function ExcludeRegexCard({ serviceId }: { serviceId: string }) {
         title="URL exclusion regex"
         icon={<Filter className="h-4 w-4" />}
         description={EXCLUDE_REGEX_DESCRIPTION}
+        helpContent={<ExcludeRegexHelp />}
+        helpTitle="About URL Exclusion Regex"
         error={!isLoading ? (error as (Error & { status?: number }) | null) : undefined}
       >
         {isLoading ? (
@@ -474,6 +477,8 @@ export function ExcludeRegexCard({ serviceId }: { serviceId: string }) {
       title="URL exclusion regex"
       icon={<Filter className="h-4 w-4" />}
       description={EXCLUDE_REGEX_DESCRIPTION}
+      helpContent={<ExcludeRegexHelp />}
+      helpTitle="About URL Exclusion Regex"
       error={error as (Error & { status?: number }) | null}
     >
       <div className="space-y-4">

@@ -1,17 +1,19 @@
 # Background Job Specification: `ledger_sweep_{service_id}`
 
+> **Edition Availability:** **High-Scale only.** Cloud Serverless recovers stalled ingest plans via KV `lease_until` (90 s) in [`request_ingest`](../../cloud/crons/request-ingest.md) and retries failed raw deletions via `ingest:deleteq:*` in [`raw_delete`](../../cloud/crons/raw-delete.md).
+
 ## 1. Overview & Objectives
 - **Job Identifier:** `ledger_sweep_{service_id}`
-- **Category:** Distributed State Machine Crash Recovery & Dead-Letter Management
-- **Purpose:** Acts as the automated crash-net for High-Scale (`DEPLOYMENT_MODE=high_scale`) distributed ingestion. It scans PostgreSQL `ingest_ledger` to reclaim stuck worker claims, re-dispatches stranded tasks with queue-depth guards, records permanently failing objects as `dead_letter`/`quarantined`, and diffs FOS to catch up on unrecorded keys. Per-line evidence follows the shared local quarantine contract and is captured by the worker at conversion time.
-- **Why It Runs:** Distributed Celery workers can crash, lose network connectivity, or be killed by Kubernetes OOMKilled events mid-conversion. Without an autonomous ledger sweeper, claimed log batches would remain permanently stuck in `claimed` status, creating silent data holes in the lakehouse.
+- **Category:** Distributed State Machine Crash Recovery & Missing-Source Visibility
+- **Purpose:** Acts as the automated crash-net for distributed ingestion against PostgreSQL `high_scale_source_objects` (`PostgresControlPlane`): reclaims expired worker claims, checks `operational_snapshot` for `source_missing` request objects, and lists one bounded page from the start of `raw/request/` to enqueue unrecorded keys. Per-line evidence is captured by the worker at conversion time.
+- **Why It Runs:** Ingest workers can restart, lose network connectivity, or be evicted mid-batch. Without an autonomous control-plane sweeper, claimed objects would stay stuck in `claimed` status, creating silent data holes.
 
 ---
 
 ## 2. Scheduling & Cadence
 - **Trigger Type:** Interval timer (`interval`)
 - **Default Schedule:** Every 15 minutes (`minutes=15`, `misfire_grace_time=300s`).
-- **Timing Rationale:** Replaced the legacy `now.minute % 15 == 0` inline tick check with a dedicated standalone job to guarantee predictable execution regardless of discovery frequency.
+- **Registration Gate:** Registered when `request_sync_enabled` is true (`runner.py`).
 - **Configurable Overrides:**
   - `provisioning.cron_ledger_sweep.enabled` (default: `true`).
   - `provisioning.cron_ledger_sweep.interval_minutes` (default: `15`).
@@ -21,10 +23,9 @@
 ---
 
 ## 3. Architecture Execution Matrix
-| Architecture / Mode | Execution Engine | Data Path | Concurrency & Locks |
+| Component | Execution Engine | Data Path | Concurrency & Locks |
 |---|---|---|---|
-| **Standard Mode (`DEPLOYMENT_MODE=standard`)** | Disabled | Not applicable in Standard (synchronous) mode. | N/A |
-| **High-Scale Mode (`DEPLOYMENT_MODE=high_scale`)** | APScheduler + Celery Worker | Connects to PostgreSQL `METADATA_DSN`; queries and mutates `ingest_ledger` state machine. | PostgreSQL row-level locks (`UPDATE ... WHERE status='claimed'`). |
+| **Unified ClickHouse Architecture** | APScheduler + Stateless Worker / Control Plane | Connects to PostgreSQL `METADATA_DSN`; queries and mutates `high_scale_source_objects`, then reads `PostgresControlPlane.operational_snapshot()`. | PostgreSQL row-level locking in control-plane claim transitions. |
 
 ---
 
@@ -38,54 +39,33 @@
 
 ## 5. Execution Lifecycle & Step-by-Step Logic
 1. **Prerequisite Check:**
-   - Loads config and verifies `is_high_scale_mode(src)`. Exits immediately if standard mode.
+   - Loads config and verifies `read_write` service mode and `FLA_DEV_NO_CRONS=1` gate.
 2. **Progress & Telemetry Initialization:**
-   - Calls `start_cron_run(src, "ledger_sweep")`.
-   - Initializes live tracking via `cleanup_progress_and_reap()` and `start_progress(run_id, service_id=service_id, task="ledger_sweep")`.
-   - Emits initial status event to `cron_progress`.
-3. **Reclaim Stuck Claims:**
-   - In `sweep_ledger_once(service_id)`:
-     - Identifies rows in `ingest_ledger` where `status = 'claimed'` and `claimed_at < NOW() - LEDGER_RECLAIM_AFTER_S`.
-     - Resets `status='discovered'`, `claimed_by=NULL`, `claimed_at=NULL`, and updates `next_attempt_at`.
-     - Excludes `raw/rum/%` object keys (handled separately by `ledger_rum_sweep`).
-4. **Queue-Depth Guarded Re-Dispatch:**
-   - Queries `celery_queue_depths()` for `q.ingest`.
-   - If broker is reachable and `queue_depth < pending_batches`: dispatches pending batches via `convert_batch_files.delay(...)`.
-   - If queue is already full, skips re-dispatch to avoid message multiplication during drain.
-5. **Lookback FOS Diff Sweep:**
-   - Calls `discover_prefix(service_id, start_time=st)` for lookback window (default: 4 hours) to catch any objects missed by real-time discovery.
-6. **Dead-Letter & Health Check:**
-   - Queries count of rows in `quarantined` or `dead_letter` status in `ingest_ledger`.
-   - If broker probe failed or `dead_letter > 0`: sets cron run status to `"warning"`; the
-     worker conversion run itself is `"error"` when any log line, quarantine capture, or FOS
-     deletion fails.
-7. **Telemetry & Log Recording:**
-   - Logs `run_status` (`"success"` or `"warning"`) in `cron_runs` with summary string.
-   - In guaranteed `finally:` block: calls `end_progress(run_id)` and `finalize_cron_duration(src, run_id, started)`.
+   - Enters `cron_run(service_id, "ledger_sweep", ...)` and emits an initial status event.
+3. **Reclaim Stuck Claims & Bounded LIST:**
+   - Calls `PostgresControlPlane.expired_claims(...)` against `high_scale_source_objects` to reclaim expired worker claims back to eligible discovery state.
+   - Calls `S3SourceObjectLister` with `cursor=None` and the default 500-object page size. The legacy `lookback_hours` argument is ignored; this sweep does not persist or advance a LIST cursor.
+   - Reads `operational_snapshot` and counts request-domain rows in `source_missing` state rather than querying a legacy `ingest_ledger` dead-letter table.
+4. **Status & Telemetry Recording:**
+   - Wraps execution in `cron_run(src, "ledger_sweep", ...)` (recording `"warning"` when persistent failures exist, otherwise `"success"`, and finalizing duration in `finally`).
 
 ---
 
 ## 6. Telemetry, Timing & Query Audit Contract
-- **100% Query & API Call Capture:**
-  - **PostgreSQL DML:** All `UPDATE ingest_ledger` statements must complete within transaction boundaries.
-  - **Valkey Queue Probes:** Queue length checks against Valkey must be timed.
-  - **FOS S3 Calls:** Lookback LIST calls must be tracked in PostgreSQL's `usage_log` table.
-- **Timing & Resource Budgets:**
-  - Reclaim query duration: < 100ms.
-  - Redis queue probe: < 10ms.
-  - Overall sweep duration: < 15 seconds.
+- **Instrumentation to verify:**
+  - **PostgreSQL DML:** Inspect `high_scale_source_objects` claim reclamation and discovery inserts.
+  - **FOS S3 Calls:** Confirm the bounded prefix LIST is represented in PostgreSQL `usage_log`.
+- **Verification targets:**
+  - Measure reclaim and total sweep latency in the target deployment; no fixed runtime is enforced by this function.
 - **Audit Checklist:**
   - Verify PostgreSQL index on `(service_id, status, claimed_at)` is utilized.
-  - Verify that queue-depth guards prevent duplicate message storms during worker outages.
-  - Verify warning status appears in UI when dead-letter items exist and that worker
-    conversion exposes the separate quarantine outcome counters.
+  - Verify warning status appears when request-domain `source_missing` items exist.
 
 ---
 
 ## 7. Failure Modes & Recovery Runbooks
 - **PostgreSQL Database Connection Failure:** Caught in try/except; logs error in `cron_runs`.
-- **Celery Broker Unreachable:** Flagged as warning in summary; skips re-dispatch until broker recovers.
-- **Dead-Letter Accumulation:** Surface in System Jobs UI as warning; operator can inspect via `GET /api/admin/ledger/quarantine`.
+- **Missing-Source Accumulation:** Surfaces as a warning when `operational_snapshot` reports request objects in `source_missing`.
 
 ---
 
@@ -98,10 +78,8 @@
 ## 9. Verification Checklist
 - 1. Live progress initialization and completion.
 - 2. Duration finalization in `finally` block.
-- 3. Status warning on broker issue or dead-letter rows.
+- 3. Status warning on request-domain `source_missing` rows.
 - 4. Dynamic rescheduling on `cron_ledger_sweep.interval_minutes` change.
 - 5. Job disabled when `cron_ledger_sweep.enabled = False`.
 - 6. Stale worker claim reclamation.
-- 7. Queue depth lost-message guard.
-- 8. Deployment mode gating (clean exit in standard mode).
-- 10. Manual trigger endpoint `POST /api/admin/ledger/sweep/{service_id}` and quarantine inspection `GET /api/admin/ledger/quarantine`.
+- 7. Manual trigger endpoint `POST /api/admin/ledger/sweep/{service_id}` and quarantine inspection `GET /api/admin/ledger/quarantine`.

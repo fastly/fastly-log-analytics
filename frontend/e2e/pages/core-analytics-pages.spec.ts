@@ -13,7 +13,6 @@ import {
   assertRouteAndFooter,
   assertTimePresetsNo500,
   assertWarmPerfBudget,
-  configureExternalAdminOrigin,
   getFirstServiceId,
   gotoHeading,
 } from '../helpers'
@@ -24,14 +23,12 @@ type SessionsDebugResponse = {
   total?: number
 }
 
-configureExternalAdminOrigin()
-
 test.describe('Data Management Page Contract (/logs)', () => {
   test('1. Route accessibility, Admin RBAC contract & ServerFooter environment indicator', async ({ page }) => {
     const res = await page.goto('/logs')
     expect(res?.status()).toBe(200)
     await expect(page.getByRole('heading', { name: 'Data Management', exact: true })).toBeVisible({ timeout: 30_000 })
-    for (const btnName of [/Import Logs/i, /Backfill Logs/i, /Commit Buffer/i]) {
+    for (const btnName of [/Import Logs/i, /Backfill Logs/i, /View Recent Logs/i]) {
       await expect(page.getByRole('button', { name: btnName })).toBeVisible({ timeout: 15_000 })
     }
     await assertFooterVisible(page)
@@ -62,13 +59,13 @@ test.describe('Data Management Page Contract (/logs)', () => {
 
   test('4. 7-tab workspace navigation & lazy-mounted tab panels', async ({ page }) => {
     await gotoHeading(page, '/logs', 'Data Management')
-    for (const name of [/Cron Runs/i, /Service History/i, /Ingestion History/i, /DuckLake Storage/i, /Metadata Storage/i, /Available Logs/i, /DuckDB Schema/i]) {
+    for (const name of [/Cron Runs/i, /Service History/i, /Ingestion History/i, /Archive Storage/i, /Metadata Storage/i, /Available Logs/i, /ClickHouse Schema/i]) {
       await expect(page.getByRole('tab', { name })).toBeVisible()
     }
     for (const [tabRe, heading] of [
       [/Service History/i, 'Service History'],
       [/Ingestion History/i, 'Log Ingestion History'],
-      [/DuckDB Schema/i, 'DuckDB Table Schema & Statistics'],
+      [/ClickHouse Schema/i, 'ClickHouse Table Schema & Statistics'],
     ] as const) {
       await page.getByRole('tab', { name: tabRe }).click()
       await expect(page.getByRole('heading', { name: heading, exact: true })).toBeVisible({ timeout: 15_000 })
@@ -179,7 +176,7 @@ test.describe('SQL Query Pad Page Contract (/query)', () => {
     await page.goto('/query?q=' + encodeURIComponent('DROP TABLE logs'))
     await expect(page.locator('[data-testid="query-page-root"]')).toBeVisible({ timeout: 30_000 })
     await page.locator('[data-testid="query-run-btn"]').click()
-    await expect(page.locator('[data-testid="query-error-alert"]')).toContainText(/only SELECT|sql_not_permitted|Query Execution Failed/i, { timeout: 15_000 })
+    await expect(page.locator('[data-testid="query-error-alert"]')).toContainText(/only SELECT|sql_not_permitted|Query Execution Failed|not allowed/i, { timeout: 15_000 })
   })
 
   test('6. Client-side CSV export trigger', async ({ page }) => {
@@ -369,7 +366,7 @@ test.describe('User Sessions Explorer Page Contract (/sessions)', () => {
       const token = ((await postRes.json()) as SessionsDebugResponse).sessions?.[0]?.session_token
       if (token) {
         await page.goto(`/sessions/stream?token=${encodeURIComponent(token)}`)
-        await expect(page.locator('[data-testid="stream-detail-client"]')).toBeVisible({ timeout: 30_000 })
+        await expect(page.locator('[data-testid="stream-detail-client"]:visible')).toBeVisible({ timeout: 30_000 })
         await expect(page.getByRole('heading', { name: /Stream Session Details/i })).toBeVisible({ timeout: 10_000 })
       }
     }

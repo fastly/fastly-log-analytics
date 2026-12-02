@@ -1,17 +1,15 @@
 """Core provisioning orchestrator and state management."""
 
+import copy
 import json
 import logging
 import os
 import shutil
-import threading
-import time
-from typing import Any
 
 from backend.core import log_fields as lf
-from backend.core.duckdb import rum_duckdb_path
 from backend.core.faro_versions import DEFAULT_FARO_VERSION
-from backend.core.fastly.client import is_mock_mode, region_endpoint
+from backend.core.fastly.client import is_mock_mode, logging_endpoint_role_error, region_endpoint
+from backend.core.service_defaults import DEFAULT_LOG_PERIOD_SECONDS
 from backend.provision.cli import ok, run_with_events, step, warn
 from backend.provision.cmcd_fields import (
     _CMCD_CUSTOM_FIELDS as _CMCD_CUSTOM_FIELDS,
@@ -138,6 +136,7 @@ from backend.provision.rum_assets import (
 from backend.provision.rum_assets import (
     upload_rum_tracker_js as upload_rum_tracker_js,
 )
+from backend.utils.telemetry.logging_config import redact_error_text
 
 logger = logging.getLogger(__name__)
 _ORIG_DELETE_FOS_TOKENS = delete_fos_tokens_for_service
@@ -220,129 +219,207 @@ def _reject_unsafe_fos_component(field: str, value: str, *, allow_slash: bool) -
 
 
 def write_service_config(state: dict):
-    """Write a service config JSON file to configs/{service_id}.json."""
+    """Write or merge a service config in PostgreSQL (``service_configs`` table)."""
     from backend import config as svcconfig
 
     service_id = state.get("logging_service_id") or state.get("service_id")
     if not service_id:
         raise ValueError("ingest state missing logging_service_id / service_id")
-    db_path = svcconfig.duckdb_path(service_id)
 
     def _build_cfg(existing_cfg: dict) -> dict:
-        fos_key = state.get("fos_access_key_id") or state.get("fos_access_key", "")
-        fos_secret = state.get("fos_secret_access_key") or state.get("fos_secret_key", "")
-        bucket = state.get("fos_bucket") or state.get("fos_bucket_name", "")
-        fos_prefix = ""
-        _reject_unsafe_fos_component("fos_bucket", bucket, allow_slash=False)
-        region = state.get("fos_region", "us-east-1")
-        cdn_url = state.get("cdn_url", "")
-        incoming_lf = dict(state.get("log_fields") or {})
-        incoming_custom = incoming_lf.get("custom_fields")
-        existing_custom = list((existing_cfg.get("log_fields") or {}).get("custom_fields") or [])
-        if not incoming_custom and existing_custom:
-            incoming_lf["custom_fields"] = lf._filter_user_custom_fields(existing_custom)
-        else:
-            incoming_lf["custom_fields"] = lf._filter_user_custom_fields(incoming_lf.get("custom_fields", []))
         import datetime as _dt
 
+        cfg = copy.deepcopy(existing_cfg)
+        fos_key = (
+            state.get("fos_access_key_id") or state.get("fos_access_key") or existing_cfg.get("fos_access_key_id", "")
+        )
+        fos_secret = (
+            state.get("fos_secret_access_key")
+            or state.get("fos_secret_key")
+            or existing_cfg.get("fos_secret_access_key", "")
+        )
+        bucket = state.get("fos_bucket") or state.get("fos_bucket_name") or existing_cfg.get("fos_bucket", "")
+        fos_prefix = ""
+        _reject_unsafe_fos_component("fos_bucket", bucket, allow_slash=False)
+        region = state.get("fos_region") or existing_cfg.get("fos_region", "us-east-1")
+        cdn_url = state.get("cdn_url") or existing_cfg.get("cdn_url", "")
+        if state.get("log_fields"):
+            incoming_lf = dict(state["log_fields"])
+            incoming_custom = incoming_lf.get("custom_fields")
+            existing_custom = list((existing_cfg.get("log_fields") or {}).get("custom_fields") or [])
+            if not incoming_custom and existing_custom:
+                incoming_lf["custom_fields"] = lf._filter_user_custom_fields(existing_custom)
+            else:
+                incoming_lf["custom_fields"] = lf._filter_user_custom_fields(incoming_lf.get("custom_fields", []))
+        else:
+            incoming_lf = dict(existing_cfg.get("log_fields") or {})
+            if "custom_fields" in incoming_lf:
+                incoming_lf["custom_fields"] = lf._filter_user_custom_fields(list(incoming_lf["custom_fields"] or []))
+            else:
+                incoming_lf["custom_fields"] = []
+
         created_at = existing_cfg.get("created_at") or _dt.datetime.now(_dt.UTC).isoformat()
-        cfg = {
-            "service_id": service_id,
-            "name": state.get("name") or state.get("service_name") or service_id,
-            "created_at": created_at,
-            "storage_mode": state.get("storage_mode", "cloud"),
-            "fos_endpoint": region_endpoint(region),
-            "fos_access_key_id": fos_key,
-            "fos_secret_access_key": fos_secret,
-            "fos_bucket": bucket,
-            "fos_prefix": fos_prefix,
-            "raw_layout_version": 3,
-            "fos_region": region,
-            "cdn_url": cdn_url,
-            "cdn_secret": state.get("cdn_secret", ""),
-            "cdn_service_id": state.get("cdn_service_id", ""),
-            "fastly_api_key": state.get("fastly_api_key") or state.get("admin_token", ""),
-            "log_retention_days": int(state.get("log_retention_days", 30)),
-            "duckdb_path": db_path,
-            "log_fields": incoming_lf,
-        }
-        for preserved_key in ("scoring", "cmcd", "ngwaf_workspace_id", "rum"):
-            if preserved_key not in state and preserved_key in existing_cfg:
-                cfg[preserved_key] = existing_cfg[preserved_key]
-            elif preserved_key in state:
-                cfg[preserved_key] = state[preserved_key]
+        cfg.update(
+            {
+                "service_id": service_id,
+                "name": state.get("name") or state.get("service_name") or existing_cfg.get("name") or service_id,
+                "created_at": created_at,
+                "storage_mode": (
+                    "terraform"
+                    if state.get("terraform_managed")
+                    else (state.get("storage_mode") or existing_cfg.get("storage_mode", "cloud"))
+                ),
+                "terraform_managed": bool(
+                    state.get("terraform_managed")
+                    or state.get("storage_mode") == "terraform"
+                    or existing_cfg.get("storage_mode") == "terraform"
+                ),
+                "fos_endpoint": region_endpoint(region),
+                "fos_access_key_id": fos_key,
+                "fos_secret_access_key": fos_secret,
+                "fos_bucket": bucket,
+                "fos_prefix": fos_prefix,
+                "raw_layout_version": 3,
+                "fos_region": region,
+                "cdn_url": cdn_url,
+                "cdn_secret": state.get("cdn_secret") or existing_cfg.get("cdn_secret", ""),
+                "cdn_service_id": state.get("cdn_service_id") or existing_cfg.get("cdn_service_id", ""),
+                "fastly_api_key": (
+                    state.get("fastly_api_key") or state.get("admin_token") or existing_cfg.get("fastly_api_key", "")
+                ),
+                "log_retention_days": int(state.get("log_retention_days", existing_cfg.get("log_retention_days", 30))),
+                "log_fields": incoming_lf,
+            }
+        )
+        for preserved_key in (
+            "scoring",
+            "cmcd",
+            "fos_proxy",
+            "feature_enabled_fields",
+            "metadata_retention",
+            "remote_frontend",
+        ):
+            if preserved_key in state:
+                if isinstance(state[preserved_key], dict) and isinstance(existing_cfg.get(preserved_key), dict):
+                    merged_sub = dict(existing_cfg[preserved_key])
+                    merged_sub.update(state[preserved_key])
+                    cfg[preserved_key] = merged_sub
+                else:
+                    cfg[preserved_key] = state[preserved_key]
+        if existing_cfg.get("ngwaf_workspace_id"):
+            cfg["ngwaf_workspace_id"] = existing_cfg["ngwaf_workspace_id"]
+        elif state.get("ngwaf_workspace_id"):
+            cfg["ngwaf_workspace_id"] = state["ngwaf_workspace_id"]
+
+        if isinstance(state.get("rum"), dict):
+            merged_rum = dict(existing_cfg.get("rum") or {})
+            merged_rum.update(state["rum"])
+            cfg["rum"] = merged_rum
+
         logging_enabled = state.get("logging_enabled")
         if logging_enabled is None:
-            logging_enabled = existing_cfg.get("logging_enabled", True)
-        rum_enabled = state.get("rum_enabled")
-        if rum_enabled is None:
-            rum_enabled = existing_cfg.get("rum_enabled", False)
+            logging_enabled = svcconfig.is_logging_enabled(existing_cfg)
         cfg["logging_enabled"] = bool(logging_enabled)
-        cfg["rum_enabled"] = bool(rum_enabled)
-        if cfg["rum_enabled"] and not cfg.get("rum"):
-            import datetime as _dt
 
-            cfg["rum"] = {"enabled": True, "enabled_at": _dt.datetime.now(_dt.UTC).isoformat(timespec="seconds")}
+        rum_enabled = state.get("rum_enabled")
+        if rum_enabled is None and isinstance(state.get("rum"), dict) and state["rum"].get("enabled") is not None:
+            rum_enabled = bool(state["rum"]["enabled"])
+        if rum_enabled is None:
+            rum_enabled = svcconfig.is_rum_enabled(existing_cfg)
+        if (
+            bool(rum_enabled)
+            or "rum_enabled" in state
+            or "rum" in state
+            or "rum" in cfg
+            or "rum_enabled" in existing_cfg
+        ):
+            svcconfig.set_rum_enabled(cfg, bool(rum_enabled))
+            if bool(rum_enabled) and not (cfg.get("rum") or {}).get("enabled_at"):
+                cfg.setdefault("rum", {})["enabled_at"] = _dt.datetime.now(_dt.UTC).isoformat(timespec="seconds")
+        else:
+            cfg["rum_enabled"] = False
+
         if "log_period" in state:
             cfg["log_period"] = state["log_period"]
         elif "log_period" in state.get("provisioning", {}):
             cfg["log_period"] = state["provisioning"]["log_period"]
-        log_period_secs = int(cfg.get("log_period", 120))
+        log_period_secs = int(cfg.get("log_period", DEFAULT_LOG_PERIOD_SECONDS))
         sync_interval_seconds = max(5, log_period_secs)
-        commit_interval_mins = max(max(1, sync_interval_seconds // 60), int(state.get("commit_interval_mins", 5)))
         _rate_limiting = state.get("rate_limiting")
         if _rate_limiting is None:
             _rate_limiting = state.get("provisioning", {}).get("rate_limiting")
         if _rate_limiting is None:
             _rate_limiting = (existing_cfg.get("provisioning") or {}).get("rate_limiting")
         rate_limiting_val = True if _rate_limiting is None else bool(_rate_limiting)
+        existing_prov = dict(existing_cfg.get("provisioning") or {})
+        existing_cron_sync = dict(existing_prov.get("cron_sync") or {})
         prov_in = state.get("provisioning", {})
         cron_sync_in = prov_in.get("cron_sync", {})
-        cron_compact_in = prov_in.get("cron_compact", {})
 
-        def _int_opt(key: str, default: int, *, sub: dict = cron_sync_in) -> int:
-            return int(state.get(key, sub.get(key, default)))
+        def _int_opt(key: str, default: int, *, sub: dict = cron_sync_in, ex: dict = existing_cron_sync) -> int:
+            return int(state.get(key, sub.get(key, ex.get(key, default))))
 
-        cfg["provisioning"] = {
-            "endpoint_name": prov_in.get("endpoint_name", "Fastly Object Storage Logs"),
-            "cdn_service_id": state.get("cdn_service_id", prov_in.get("cdn_service_id", "")),
-            "cdn_url": cdn_url,
-            "cdn_shield": state.get("cdn_shield", prov_in.get("cdn_shield", "")),
-            "sample_rate": state.get("sample_rate", prov_in.get("sample_rate", "100")),
-            "edge_only": state.get("edge_only", prov_in.get("edge_only", True)),
-            "custom_condition": state.get("custom_condition", prov_in.get("custom_condition", "")),
-            "rate_limiting": rate_limiting_val,
-            "cron_sync": {
-                "enabled": state.get("enable_cron_sync", cron_sync_in.get("enabled", True)),
-                "delete_after": state.get("delete_after", cron_sync_in.get("delete_after", True)),
+        raw_snap = state.get("snapshot_interval_minutes", cron_sync_in.get("snapshot_interval_minutes"))
+        if raw_snap is None:
+            raw_snap = existing_cron_sync.get("snapshot_interval_minutes")
+        snap_interval = svcconfig.resolve_snapshot_interval_minutes(None, raw_snap)
+
+        existing_cron_sync.update(
+            {
+                "enabled": state.get(
+                    "enable_cron_sync", cron_sync_in.get("enabled", existing_cron_sync.get("enabled", True))
+                ),
+                "delete_after": state.get(
+                    "delete_after", cron_sync_in.get("delete_after", existing_cron_sync.get("delete_after", True))
+                ),
                 "interval_seconds": sync_interval_seconds,
-                "commit_interval_mins": commit_interval_mins,
                 "log_enabled": True,
-                "log_retention_days": int(state.get("log_retention_days", 30)),
+                "log_retention_days": _int_opt("log_retention_days", 30),
                 "data_retention_days": _int_opt("data_retention_days", 30),
                 "rum_retention_days": _int_opt("rum_retention_days", 30),
                 "cache_retention_days": _int_opt("cache_retention_days", 90),
-                "rollup_retention_months": _int_opt("rollup_retention_months", 12),
-            },
-            "cron_compact": {
-                "enabled": state.get("enable_cron_compact", cron_compact_in.get("enabled", True)),
-                "interval_mins": 1440,
-                "log_enabled": True,
-                "log_retention_days": int(state.get("log_retention_days", 30)),
-            },
-            "temp_admin_key_id": state.get("temp_admin_key_id", prov_in.get("temp_admin_key_id")),
-        }
+                "snapshot_interval_minutes": snap_interval,
+            }
+        )
+        existing_prov.update(
+            {
+                "endpoint_name": prov_in.get(
+                    "endpoint_name", existing_prov.get("endpoint_name", "Fastly Object Storage Logs")
+                ),
+                "cdn_service_id": state.get(
+                    "cdn_service_id", prov_in.get("cdn_service_id", existing_prov.get("cdn_service_id", ""))
+                )
+                or existing_prov.get("cdn_service_id", ""),
+                "cdn_url": cdn_url,
+                "cdn_shield": state.get("cdn_shield", prov_in.get("cdn_shield", existing_prov.get("cdn_shield", ""))),
+                "sample_rate": state.get(
+                    "sample_rate", prov_in.get("sample_rate", existing_prov.get("sample_rate", "100"))
+                ),
+                "edge_only": state.get("edge_only", prov_in.get("edge_only", existing_prov.get("edge_only", True))),
+                "custom_condition": state.get(
+                    "custom_condition", prov_in.get("custom_condition", existing_prov.get("custom_condition", ""))
+                ),
+                "rate_limiting": rate_limiting_val,
+                "cron_sync": existing_cron_sync,
+                "temp_admin_key_id": state.get(
+                    "temp_admin_key_id", prov_in.get("temp_admin_key_id", existing_prov.get("temp_admin_key_id"))
+                ),
+            }
+        )
+        cfg["provisioning"] = existing_prov
         return cfg
 
     def _apply(target: dict) -> None:
-        target.update(_build_cfg(target))
+        merged = _build_cfg(target)
+        target.clear()
+        target.update(merged)
 
     with svcconfig.config_lock(service_id):
         if svcconfig.mutate_config(service_id, _apply) is None:
             first_cfg: dict = {}
             _apply(first_cfg)
             svcconfig.save_config(service_id, first_cfg)
-    ok(f"Service config written → configs/{service_id}.json")
+    ok(f"Service config written → PostgreSQL service_configs ({service_id})")
 
 
 class _PreflightError(Exception):
@@ -357,10 +434,43 @@ def _state_file_path() -> str:
     return str(svcconfig.SYSTEM_DATA_DIR / "setup-state.json")
 
 
+_RESUME_CREDENTIAL_KEYS = {
+    "admin_token",
+    "fastly_api_key",
+    "access_key",
+    "secret_key",
+    "fos_access_key",
+    "fos_secret_key",
+    "fos_access_key_id",
+    "fos_secret_access_key",
+    "temp_admin_access_key",
+    "temp_admin_secret_key",
+    "request_secret",
+    "aes_key_hex",
+    "cdn_secret",
+    "token",
+}
+
+
+def _without_resume_credentials(value):
+    if isinstance(value, dict):
+        return {
+            key: _without_resume_credentials(item)
+            for key, item in value.items()
+            if key not in _RESUME_CREDENTIAL_KEYS
+            and "secret_key" not in key.lower()
+            and "access_key" not in key.lower()
+            and "token" not in key.lower()
+        }
+    if isinstance(value, list):
+        return [_without_resume_credentials(item) for item in value]
+    return value
+
+
 def save_state(state: dict):
     try:
         with open(_state_file_path(), "w") as f:
-            json.dump(state, f, indent=2)
+            json.dump(_without_resume_credentials(state), f, indent=2)
     except Exception as e:
         logger.debug("Failed to save provisioning state: %s", e)
 
@@ -370,7 +480,13 @@ def load_state() -> dict:
         path = _state_file_path()
         if os.path.exists(path):
             with open(path) as f:
-                return json.load(f)
+                state = _without_resume_credentials(json.load(f))
+                try:
+                    with open(path, "w") as fw:
+                        json.dump(state, fw, indent=2)
+                except OSError:
+                    pass
+                return state
     except Exception as e:
         logger.debug("Failed to load provisioning state: %s", e)
     return {}
@@ -384,6 +500,7 @@ def ensure_logging_via_reconciler(state: dict, token: str, status_cb=None) -> in
     service_id = state.get("logging_service_id")
     if not service_id:
         raise ValueError("state missing logging_service_id")
+    state["previous_logging_version"] = get_active_version(service_id, token)
     info("Reconciling VCL state via declarative model…")
     if status_cb:
         status_cb(f"🔄 Reconciling VCL state for {service_id}...")
@@ -413,19 +530,18 @@ def ensure_logging_via_reconciler(state: dict, token: str, status_cb=None) -> in
 
 
 def provision(cfg: dict, _resume_from_state: bool = False):
+    from backend import config as svcconfig
+    from backend.core.fastly.client import fastly
+
     token = cfg["admin_token"]
     state = load_state() if _resume_from_state else {}
     state.update(cfg)
-    config_existed = False
+    if cfg.get("terraform_managed"):
+        state["storage_mode"] = "terraform"
+        state["terraform_managed"] = True
+    state.setdefault("_created_resources", {"fos_key_ids": []})
     _check_service_id = cfg.get("logging_service_id")
-    if _check_service_id:
-        try:
-            from backend import config as svcconfig
-
-            if os.path.exists(svcconfig.config_path(_check_service_id)):
-                config_existed = True
-        except Exception:
-            pass
+    original_config = svcconfig.snapshot_config(_check_service_id) if _check_service_id else None
     if cfg.get("fos_access_key_id") and cfg.get("fos_secret_access_key"):
         state.setdefault("fos_access_key", cfg["fos_access_key_id"])
         state.setdefault("fos_secret_key", cfg["fos_secret_access_key"])
@@ -443,6 +559,10 @@ def provision(cfg: dict, _resume_from_state: bool = False):
                 yield {"type": "status", "message": f"  ERROR: {err}"}
             raise _PreflightError(f"Log format validation failed ({len(fmt_errors)} error(s)).")
         yield {"type": "status", "message": "✅ Pre-flight: Log format OK."}
+        role_error = logging_endpoint_role_error(token)
+        if role_error:
+            raise _PreflightError(role_error)
+        yield {"type": "status", "message": "✅ Pre-flight: Token role OK."}
         yield {"type": "progress", "current": 1, "total": total}
         yield {"type": "status", "message": "🔑 Step 2/8: Creating temporary Admin Fastly Object Storage key..."}
         step(2, total, "Creating temporary Admin Fastly Object Storage key")
@@ -453,17 +573,46 @@ def provision(cfg: dict, _resume_from_state: bool = False):
         state["temp_admin_access_key"] = temp_key["access_key"]
         state["temp_admin_secret_key"] = temp_key["secret_key"]
         state["temp_admin_key_id"] = temp_key["id"]
+        state["_created_resources"]["fos_key_ids"].append(temp_key["id"])
         save_state(state)
         yield {"type": "progress", "current": 2, "total": total}
         yield {"type": "status", "message": "🪣 Step 3/8: Creating Fastly Object Storage bucket..."}
         step(3, total, "Creating Fastly Object Storage bucket")
+
+        from backend.provision.opaque_names import generate_opaque_bucket_name, generate_opaque_cdn_prefix
+
+        if not (cfg.get("fos_bucket_name") or "").strip():
+            cfg["fos_bucket_name"] = generate_opaque_bucket_name()
+            cfg["_system_generated_bucket"] = True
+            state["fos_bucket_name"] = cfg["fos_bucket_name"]
+            save_state(state)
+
+        def _record_bucket_selected(selected_name: str) -> None:
+            cfg["fos_bucket_name"] = selected_name
+            state["fos_bucket_name"] = selected_name
+            save_state(state)
+
+        def _record_bucket_created():
+            state["_created_resources"]["fos_bucket"] = cfg["fos_bucket_name"]
+            save_state(state)
+
+        import inspect
+
+        bucket_sig = inspect.signature(ensure_fos_bucket).parameters
+        bucket_kwargs: dict = {"service_id": cfg["logging_service_id"]}
+        if "on_created" in bucket_sig:
+            bucket_kwargs["on_created"] = _record_bucket_created
+        if "system_generated" in bucket_sig and cfg.get("_system_generated_bucket"):
+            bucket_kwargs["system_generated"] = True
+        if "on_name_selected" in bucket_sig:
+            bucket_kwargs["on_name_selected"] = _record_bucket_selected
         yield from run_with_events(
             ensure_fos_bucket,
             cfg["fos_bucket_name"],
             cfg["fos_region"],
             state["temp_admin_access_key"],
             state["temp_admin_secret_key"],
-            service_id=cfg["logging_service_id"],
+            **bucket_kwargs,
         )
         save_state(state)
         yield {"type": "progress", "current": 3, "total": total}
@@ -482,19 +631,21 @@ def provision(cfg: dict, _resume_from_state: bool = False):
         state["fos_secret_key"] = key["secret_key"]
         state["fos_key_id"] = key["id"]
         state["fos_key_description"] = key_desc
+        state["_created_resources"]["fos_key_ids"].append(key["id"])
         save_state(state)
-        try:
-            write_service_config(state)
-            ok("Service config persisted early (FOS ready) — survives stream interruption")
-        except Exception as early_cfg_exc:  # noqa: BLE001
-            warn(f"Early service-config write failed (non-fatal, retried at finalize): {early_cfg_exc}")
+        write_service_config(state)
+        ok("Service config persisted early (FOS ready) — survives stream interruption")
         yield {"type": "progress", "current": 4, "total": total}
         yield {"type": "status", "message": "🧹 Step 5/8: Cleaning up temporary admin key..."}
         step(5, total, "Cleaning up temporary admin key")
         if state.get("temp_admin_key_id"):
-            yield from run_with_events(delete_fos_access_key, state["temp_admin_key_id"], token)
+            temp_admin_key_id = state["temp_admin_key_id"]
+            yield from run_with_events(delete_fos_access_key, temp_admin_key_id, token)
             for k in ["temp_admin_access_key", "temp_admin_secret_key", "temp_admin_key_id"]:
                 state.pop(k, None)
+            state["_created_resources"]["fos_key_ids"] = [
+                key_id for key_id in state["_created_resources"]["fos_key_ids"] if key_id != temp_admin_key_id
+            ]
             save_state(state)
         else:
             ok("Temporary key already removed")
@@ -505,8 +656,15 @@ def provision(cfg: dict, _resume_from_state: bool = False):
         }
         step(6, total, "Creating Fastly CDN service to front Fastly Object Storage")
 
+        if not (cfg.get("cdn_url") or "").strip():
+            cfg["cdn_url"] = f"https://{generate_opaque_cdn_prefix()}.global.ssl.fastly.net"
+            cfg["_system_generated_cdn_domain"] = True
+            state["cdn_url"] = cfg["cdn_url"]
+            save_state(state)
+
         def _record_cdn_service_id(svc_id):
             state["cdn_service_id"] = svc_id
+            state["_created_resources"]["cdn_service_id"] = svc_id
             save_state(state)
 
         cdn_svc = yield from run_with_events(
@@ -518,6 +676,9 @@ def provision(cfg: dict, _resume_from_state: bool = False):
             on_created=_record_cdn_service_id,
         )
         state["cdn_service_id"] = cdn_svc["id"]
+        if cdn_svc.get("cdn_url"):
+            cfg["cdn_url"] = cdn_svc["cdn_url"]
+            state["cdn_url"] = cdn_svc["cdn_url"]
         if cdn_svc.get("rate_limiting") is not None:
             state["rate_limiting"] = cdn_svc["rate_limiting"]
         save_state(state)
@@ -526,7 +687,7 @@ def provision(cfg: dict, _resume_from_state: bool = False):
         step(7, total, "Reconciling logging configuration")
         write_service_config(state)
         ok("Service config written (for reconciler)")
-        if state.get("rum_enabled"):
+        if svcconfig.is_rum_enabled(state):
             rum_state_raw = state.get("rum")
             rum_state_cfg = rum_state_raw if isinstance(rum_state_raw, dict) else {}
             resolved_faro_version = rum_state_cfg.get("faro_version") or DEFAULT_FARO_VERSION
@@ -547,7 +708,7 @@ def provision(cfg: dict, _resume_from_state: bool = False):
                 yield {
                     "type": "status",
                     "message": (
-                        f"⚠ Faro Web SDK upload failed (non-fatal): {faro_exc}. "
+                        f"⚠ Faro Web SDK upload failed (non-fatal): {redact_error_text(faro_exc)}. "
                         "The RUM sync cron will restore the bundle automatically."
                     ),
                 }
@@ -564,74 +725,62 @@ def provision(cfg: dict, _resume_from_state: bool = False):
                     state["rum"] = rum_state_cfg
                 write_service_config(state)
                 ok(f"Faro Web SDK v{resolved_faro_version} uploaded (for reconciler)")
-        new_ver = yield from run_with_events(ensure_logging_via_reconciler, state, token)
+        if state.get("terraform_managed"):
+            state_for_feature = dict(state)
+            state_for_feature["service_id"] = state["logging_service_id"]
+            FeatureState.from_config(state_for_feature)
+            yield {
+                "type": "status",
+                "message": "⏭ Step 7/8: Skipping Fastly VCL changes (service is managed by Terraform)...",
+            }
+            new_ver = None
+        else:
+            new_ver = yield from run_with_events(ensure_logging_via_reconciler, state, token)
         state["activated_logging_version"] = new_ver
         save_state(state)
         yield {"type": "progress", "current": 7, "total": total}
         yield {"type": "status", "message": "⚙️ Step 8/8: Finalizing service configuration..."}
         step(8, total, "Finalizing configuration")
         write_service_config(state)
+        svc_id_done = state.get("logging_service_id")
+        if svc_id_done and svcconfig.load_config(svc_id_done) is not None:
+            svcconfig.record_deployed_config(
+                svc_id_done,
+                state.get("activated_logging_version"),
+                previous_version=state.get("previous_logging_version"),
+            )
         if is_mock_mode():
-            yield {"type": "status", "message": "⚠ Skipping DuckLake initialization in mock mode."}
             yield {"type": "progress", "current": 8, "total": total}
-            yield {"type": "done", "message": "🎉 Provisioning complete!"}
+            yield {
+                "type": "done",
+                "message": "🎉 Provisioning complete!",
+                "activated_version": new_ver,
+                "fos_bucket_name": state.get("fos_bucket_name", ""),
+                "terraform_managed": bool(state.get("terraform_managed")),
+            }
             return
         try:
-            from backend.core import duckdb as db
-            from backend.core import storage as db_storage
+            from backend.core import metadata as metadata_db
+            from backend.core.fos_client import get_source_for_service
+            from backend.high_scale.ingest_controller import (
+                HighScaleServiceRegistration,
+                get_high_scale_service_registry,
+            )
 
-            src = db.get_source_for_service(state["logging_service_id"])
-            if not src:
-                logger.warning(
-                    "[provision] %s: no source resolved after config write — "
-                    "DuckLake table will be created lazily on the first commit",
-                    state.get("logging_service_id"),
-                )
-                warn("DuckLake table not initialized yet (no source resolved) — created on first commit")
-                yield {
-                    "type": "status",
-                    "message": "⚠ DuckLake table not initialized yet (no source resolved) — "
-                    "it will be created on the first commit.",
-                }
-            else:
-                yield {"type": "status", "message": "🧊 Initializing DuckLake table..."}
-                from tenacity import Retrying, retry_if_exception_type, stop_after_attempt, wait_incrementing
-
-                _ICE_INIT_ATTEMPTS = 3
-                ice_exc: Exception | None = None
+            svc_id = state["logging_service_id"]
+            src = get_source_for_service(svc_id)
+            if src:
                 try:
-                    for attempt in Retrying(
-                        stop=stop_after_attempt(_ICE_INIT_ATTEMPTS),
-                        wait=wait_incrementing(start=1.5, increment=1.5),
-                        retry=retry_if_exception_type(OSError),
-                        sleep=lambda s: time.sleep(s),
-                        reraise=True,
-                    ):
-                        with attempt:
-                            idx = attempt.retry_state.attempt_number
-                            if idx > 1:
-                                yield {
-                                    "type": "status",
-                                    "message": (
-                                        f"… Object Storage not ready yet "
-                                        f"(attempt {idx - 1}/{_ICE_INIT_ATTEMPTS}); retrying…"
-                                    ),
-                                }
-                            db_storage.init_storage_table(src)
-                except Exception as e:
-                    ice_exc = e
-                if ice_exc is None:
-                    ok("DuckLake table ready")
-                    yield {"type": "status", "message": "✓ DuckLake table ready."}
-                else:
-                    logger.error(
-                        "[provision] DuckLake table init failed after %d attempt(s) (deferred to first commit)",
-                        _ICE_INIT_ATTEMPTS,
-                        exc_info=ice_exc,
+                    get_high_scale_service_registry().register(
+                        HighScaleServiceRegistration(
+                            service_id=svc_id,
+                            source_bucket=src.get("bucket") or state.get("fos_bucket_name") or "",
+                            source_prefix=src.get("prefix") or "",
+                            delete_raw_after_commit=bool(state.get("delete_after", True)),
+                        )
                     )
-                    warn(f"DuckLake table init deferred to first commit: {ice_exc}")
-                    yield {"type": "status", "message": f"⚠ DuckLake table init deferred to first commit: {ice_exc}"}
-                c = db.get_connection(source=src)
+                except Exception:
+                    logger.debug("[provision] high-scale registry registration skipped/failed", exc_info=True)
                 initial_lf = state.get("log_fields", {})
                 if initial_lf:
                     details = {
@@ -642,29 +791,87 @@ def provision(cfg: dict, _resume_from_state: bool = False):
                         "fields_removed": [],
                         "format_hash": lf.format_hash(initial_lf),
                     }
-                    from backend.core import metadata as metadata_db
-
                     metadata_db.record_audit(src["name"], "log_format_change", details, actor="provisioning")
-                c.close()
         except Exception:
-            logger.exception("[provision] post-provision DuckLake/audit step failed (non-fatal)")
+            logger.exception("[provision] post-provision audit step failed (non-fatal)")
         yield {"type": "progress", "current": 8, "total": total}
-        yield {"type": "done", "message": "🎉 Provisioning complete!"}
+        yield {
+            "type": "done",
+            "message": "🎉 Provisioning complete!",
+            "activated_version": new_ver,
+            "fos_bucket_name": state.get("fos_bucket_name", ""),
+            "terraform_managed": bool(state.get("terraform_managed")),
+        }
+        try:
+            os.remove(_state_file_path())
+        except FileNotFoundError:
+            pass
     except _PreflightError as e:
-        yield {"type": "error", "message": str(e)}
+        yield {"type": "error", "message": redact_error_text(e)}
         return
     except Exception as e:
-        yield {"type": "status", "message": f"Provisioning failed: {str(e)}. Starting full cleanup rollback..."}
-        yield from perform_teardown(state, token)
+        yield {
+            "type": "status",
+            "message": f"Provisioning failed: {redact_error_text(e)}. Starting full cleanup rollback...",
+        }
         service_id = state.get("logging_service_id")
-        if service_id and not config_existed:
-            from backend import config as svcconfig
-
-            cfg_path = svcconfig.config_path(service_id)
-            if os.path.exists(cfg_path):
-                os.remove(cfg_path)
-        yield {"type": "error", "message": str(e)}
-        raise e
+        rollback_failed = False
+        previous_version = state.get("previous_logging_version")
+        if previous_version is not None or state.get("activated_logging_version") is not None:
+            if previous_version is None:
+                rollback_failed = True
+                yield {
+                    "type": "status",
+                    "message": "Rollback aborted: no previous logging version was recorded; created resources were left in place.",
+                }
+            else:
+                try:
+                    fastly(
+                        "PUT",
+                        f"/service/{service_id}/version/{previous_version}/activate",
+                        token=token,
+                    )
+                    yield {
+                        "type": "status",
+                        "message": f"Restored logging service active version {previous_version}.",
+                    }
+                except Exception as rollback_exc:
+                    rollback_failed = True
+                    yield {
+                        "type": "status",
+                        "message": f"Rollback aborted: could not restore logging version {previous_version}: {redact_error_text(rollback_exc)}",
+                    }
+        if not rollback_failed:
+            try:
+                if original_config is None:
+                    if service_id:
+                        svcconfig.delete_config(service_id)
+                elif service_id:
+                    svcconfig.restore_config_snapshot(service_id, original_config)
+                else:
+                    raise RuntimeError("service id missing while restoring config")
+            except Exception as rollback_exc:
+                rollback_failed = True
+                yield {
+                    "type": "status",
+                    "message": f"Rollback aborted: could not restore service config: {redact_error_text(rollback_exc)}",
+                }
+        created = state.get("_created_resources") or {}
+        opts = {
+            "remove_logging": False,
+            "remove_rum": False,
+            "remove_cdn": bool(created.get("cdn_service_id")),
+            "remove_bucket": bool(created.get("fos_bucket")),
+            "remove_scoring": False,
+            "remove_fos_tokens": False,
+            "fos_key_ids": list(created.get("fos_key_ids") or []),
+        }
+        if not rollback_failed:
+            yield from perform_teardown(state, token, opts)
+        yield {"type": "error", "message": redact_error_text(e)}
+        if rollback_failed:
+            raise RuntimeError(f"{e}; provisioning rollback failed, created resources retained") from e
+        raise
 
 
 def perform_teardown(state: dict, token: str, opts: dict | None = None):
@@ -700,7 +907,7 @@ def perform_teardown(state: dict, token: str, opts: dict | None = None):
             yield {
                 "type": "status",
                 "message": (
-                    f"❌ Scoring teardown ABORTED (Compute service left in place on purpose): {exc} "
+                    f"❌ Scoring teardown ABORTED (Compute service left in place on purpose): {redact_error_text(exc)} "
                     "Re-run teardown after resolving; continuing with the remaining steps."
                 ),
             }
@@ -711,7 +918,9 @@ def perform_teardown(state: dict, token: str, opts: dict | None = None):
         "Removing logging endpoint" if opts.get("remove_logging") else "Skipping logging endpoint removal",
     )
     endpoint_name = state.get("provisioning", {}).get("endpoint_name") or state.get("endpoint_name", "")
-    if (opts.get("remove_logging") or opts.get("remove_rum")) and state.get("logging_service_id") and endpoint_name:
+    if bool(state.get("terraform_managed")) or state.get("storage_mode") == "terraform":
+        yield {"type": "status", "message": "Skipping logging endpoint removal (Terraform-managed service)"}
+    elif (opts.get("remove_logging") or opts.get("remove_rum")) and state.get("logging_service_id") and endpoint_name:
         try:
             yield from run_with_events(
                 remove_logging_endpoint,
@@ -722,14 +931,23 @@ def perform_teardown(state: dict, token: str, opts: dict | None = None):
                 remove_rum=opts.get("remove_rum", True),
             )
         except Exception as exc:
-            yield {"type": "status", "message": f"Warning: {exc}"}
+            yield {"type": "status", "message": f"Warning: {redact_error_text(exc)}"}
     yield {"type": "progress", "current": 3, "total": total_steps}
     step(
         3,
         total_steps,
         "Deleting FOS access keys" if opts.get("remove_fos_tokens") else "Skipping FOS access keys deletion",
     )
-    if opts.get("remove_fos_tokens"):
+    if opts.get("fos_key_ids"):
+        for key_id in opts["fos_key_ids"]:
+            try:
+                yield from run_with_events(delete_fos_access_key, key_id, token)
+            except Exception as exc:
+                yield {
+                    "type": "status",
+                    "message": f"Warning: failed to delete created FOS key {key_id}: {redact_error_text(exc)}",
+                }
+    elif opts.get("remove_fos_tokens"):
         try:
             from backend.provision import fos_setup as _fos_setup_mod
 
@@ -776,7 +994,7 @@ def perform_teardown(state: dict, token: str, opts: dict | None = None):
                 yield from run_with_events(delete_fos_access_key, temp_key["id"], token)
         except Exception as exc:
             if remove_cloud_files:
-                yield {"type": "status", "message": f"Warning: failed to delete cloud files: {exc}"}
+                yield {"type": "status", "message": f"Warning: failed to delete cloud files: {redact_error_text(exc)}"}
     yield {"type": "progress", "current": 5, "total": total_steps}
     step(5, total_steps, "Deleting CDN service" if opts.get("remove_cdn") else "Skipping CDN service deletion")
     if (
@@ -802,58 +1020,14 @@ def perform_teardown(state: dict, token: str, opts: dict | None = None):
         }
 
 
-_DUCKLAKE_DROP_TIMEOUT_S = 60.0
-
-
-def _drop_ducklake_state_bounded(service_id: str) -> None:
-    """Drop the service's DuckLake tables and local data, never blocking teardown on a hung catalog."""
-    from backend.core.duckdb import drop_service_ducklake_state
-
-    outcome: dict[str, Any] = {}
-
-    def _run() -> None:
-        try:
-            outcome["result"] = drop_service_ducklake_state(service_id)
-        except Exception as exc:
-            outcome["error"] = exc
-
-    worker = threading.Thread(target=_run, name=f"teardown-ducklake-{service_id}", daemon=True)
-    worker.start()
-    worker.join(_DUCKLAKE_DROP_TIMEOUT_S)
-    if worker.is_alive():
-        warn(f"DuckLake cleanup for {service_id} timed out after {_DUCKLAKE_DROP_TIMEOUT_S:.0f}s; local data kept")
-    elif "error" in outcome:
-        warn(f"DuckLake cleanup for {service_id} failed: {outcome['error']}")
-    else:
-        result = outcome["result"]
-        ok(f"Dropped {result['tables_dropped']} DuckLake table(s) and removed local DuckLake data")
-
-
 def cleanup_local_data(service_id: str, bucket: str = None, remove_data: bool = False):
-    """Remove local config files, database, and cache associated with a service."""
+    """Remove local config files, metadata, and cache associated with a service."""
     from backend import config as svcconfig
 
-    if service_id and remove_data:
-        _drop_ducklake_state_bounded(service_id)
     if service_id:
-        cfg_path = svcconfig.config_path(service_id)
-        if os.path.exists(cfg_path):
-            os.remove(cfg_path)
-            ok(f"Removed service config: {cfg_path}")
+        if svcconfig.delete_config(service_id):
+            ok(f"Removed service config for {service_id}")
     if remove_data:
-        db_path = (
-            svcconfig.duckdb_path(service_id)
-            if service_id
-            else os.path.join(os.path.dirname(__file__), "..", "data", "logs.duckdb")
-        )
-        rum_db_path = rum_duckdb_path(db_path)
-        for target_db, label in ((db_path, "local database"), (rum_db_path, "local RUM database")):
-            if os.path.exists(target_db):
-                os.remove(target_db)
-                wal = target_db + ".wal"
-                if os.path.exists(wal):
-                    os.remove(wal)
-                ok(f"Removed {label}: {target_db}")
         if service_id:
             try:
                 from backend.core import metadata as metadata_db

@@ -129,9 +129,6 @@ export function WizardFooter({ s }: { s: WizardState }) {
     config,
     fetchTerraformPreview,
     handleDeploy,
-    handleAdminIngest,
-    fosStatus,
-    setupPhase,
     stop,
   } = s
 
@@ -144,7 +141,9 @@ export function WizardFooter({ s }: { s: WizardState }) {
 
   return (
     <DialogFooter className={panelDialogFooter}>
-      {!isDeploying && step !== "mode" && step !== "terraform" && !(step === "connect" && setupPhase === "done") && (
+      {!isDeploying &&
+        step !== "mode" &&
+        step !== "terraform" && (
         <Button variant="ghost" className="mr-auto h-9 text-xs" onClick={handleBack}>
           <ChevronLeft className="h-4 w-4 mr-1" /> Back
         </Button>
@@ -158,7 +157,7 @@ export function WizardFooter({ s }: { s: WizardState }) {
         <>
           {step === "mode" && (
             <Button disabled className="h-9 text-xs">
-              Select a Role
+              Select a Mode
             </Button>
           )}
           {step === "token" && (
@@ -188,7 +187,13 @@ export function WizardFooter({ s }: { s: WizardState }) {
           )}
           {step === "storage" && (
             <Button
-              onClick={() => setStep(config.logging_enabled ? "ngwaf" : "execute")}
+              onClick={() =>
+                setStep(
+                  config.capture === "attached" || !config.logging_enabled
+                    ? "execute"
+                    : "ngwaf",
+                )
+              }
               disabled={domainStatus === "taken" || domainStatus === "checking"}
               className="h-9 text-xs"
             >
@@ -217,40 +222,19 @@ export function WizardFooter({ s }: { s: WizardState }) {
               >
                 View & Export Terraform
               </Button>
-              {mode !== "ingest" ? (
-                <Button
-                  size="lg"
-                  disabled={domainStatus === "taken" || !config.fos_bucket_name}
-                  className="h-9 px-6 font-bold"
-                  onClick={handleDeploy}
-                >
-                  Deploy to Fastly
-                </Button>
-              ) : (
-                <Button
-                  size="lg"
-                  disabled={!config.fos_bucket_name}
-                  className="h-9 px-6 font-bold"
-                  onClick={handleAdminIngest}
-                >
-                  Complete Setup
-                </Button>
-              )}
+              <Button
+                size="lg"
+                disabled={domainStatus === "taken" || !config.fos_bucket_name}
+                className="h-9 px-6 font-bold"
+                onClick={handleDeploy}
+              >
+                {config.terraform_managed ? "Provision Storage & Generate Terraform" : "Deploy to Fastly"}
+              </Button>
             </div>
           )}
-          {step === "terraform" && (
+          {step === "terraform" && !isDone && (
             <Button size="lg" className="h-9 px-6 font-bold" onClick={() => setStep("execute")}>
               Back to Review
-            </Button>
-          )}
-          {step === "connect" && setupPhase === "form" && (
-            <Button
-              size="lg"
-              disabled={!config.endpoint_name || !config.cdn_service_name || fosStatus !== "success"}
-              className="h-9 px-6 font-bold"
-              onClick={() => setStep("features")}
-            >
-              Continue
             </Button>
           )}
         </>

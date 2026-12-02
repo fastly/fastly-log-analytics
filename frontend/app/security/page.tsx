@@ -1,11 +1,17 @@
+import { Suspense } from 'react'
 import { HydrationBoundary } from '@tanstack/react-query'
 
 import {
   fetchSecurityServerSide,
   SECURITY_SSR_DEFAULTS,
+  resolveReportPageParams,
+  seedDehydratedState,
+  type ReportSearchParams,
 } from '@/lib/ssr/upstream'
-import { resolvePageServiceId, seedDehydratedState } from '@/lib/ssr/upstream'
+import SecurityLoading from './loading'
 import SecurityClient from './_sections/SecurityClient'
+import { isCloudMode } from '@/lib/cloud-engine/mode'
+import { analyticsReportQueryKey } from '@/lib/report-query-key'
 
 // Per-request RSC shell for /security. Pre-fetches the DEFAULT security
 // aggregates selection server-side and dehydrates it so the cards render from
@@ -44,38 +50,43 @@ import SecurityClient from './_sections/SecurityClient'
 // fetch unchanged.
 export const dynamic = 'force-dynamic'
 
-export default async function SecurityPage({
+export default function SecurityPage({
   searchParams,
 }: {
-  searchParams: Promise<{
-    service?: string | string[]
-    start_time?: string | string[]
-    end_time?: string | string[]
-    range?: string | string[]
-    filters?: string | string[]
-  }>
+  searchParams: Promise<ReportSearchParams>
 }) {
-  const params = await searchParams
-  const serviceId = await resolvePageServiceId(params)
-  const isDefaultView =
-    !params.start_time && !params.end_time && !params.range && !params.filters
+  return (
+    <Suspense fallback={<SecurityLoading />}>
+      <SecurityPageContent searchParams={searchParams} />
+    </Suspense>
+  )
+}
+
+async function SecurityPageContent({
+  searchParams,
+}: {
+  searchParams: Promise<ReportSearchParams>
+}) {
+  const { serviceId, isDefaultView } = await resolveReportPageParams(searchParams)
 
   // Pin a single render instant so the seed body anchor and the seed KEY anchor
   // agree (resolveSecurityDefaultKey + fetchSecurityServerSide both floor it).
   const now = new Date()
-  const seed = isDefaultView ? await fetchSecurityServerSide(serviceId, now) : null
+  const seed =
+    isDefaultView && !isCloudMode()
+      ? await fetchSecurityServerSide(serviceId, now)
+      : null
 
   const dehydratedState = seed
     ? seedDehydratedState(
-        [
-          'security',
-          'aggregates',
+        analyticsReportQueryKey({
+          namespace: ['security', 'aggregates'],
           serviceId,
-          seed.rangeToken,
-          seed.anchor,
-          {},
-          SECURITY_SSR_DEFAULTS.bucketSeconds,
-        ],
+          rangeToken: seed.rangeToken,
+          anchor: seed.anchor,
+          filterPayload: {},
+          keyParts: [SECURITY_SSR_DEFAULTS.bucketSeconds],
+        }),
         seed.data,
       )
     : null

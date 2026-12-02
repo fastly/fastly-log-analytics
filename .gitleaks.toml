@@ -1,6 +1,5 @@
-# gitleaks configuration — extends the built-in detector set with this
-# repo's allowlist for tracked test fixtures, Rust lockfile checksums,
-# and the public SSH host key.
+# gitleaks configuration — extends the built-in detector set with narrowly
+# scoped allowlists for tracked test fixtures and generated local artifacts.
 #
 # Run locally:           make secret-scan
 # Pre-commit:            installed via .pre-commit-config.yaml
@@ -8,8 +7,8 @@
 #
 # Suppression mechanisms in increasing scope:
 #   - inline `#gitleaks:allow` on the offending line
-#   - .gitleaksignore — fingerprint list for one-off historical findings
-#   - this file's [allowlist] paths — for whole files / directories
+#   - .gitleaksignore — exact fingerprint for an adjudicated historical finding
+#   - this file's [allowlist] paths — exact fixture files with repeated findings
 
 [extend]
 # Inherit gitleaks' built-in ruleset (~100 detectors: AWS, GCP, Azure,
@@ -20,45 +19,30 @@
 useDefault = true
 
 [allowlist]
-description = "fastly-log-analytics — tracked test fixtures, Rust lockfile, public keys"
+description = "fastly-log-analytics — exact test fixtures and generated local artifacts"
 
 # Path-based allowlist. Regex matched against the file's path relative
 # to the repo root. Only entries for TRACKED files matter for the
-# default git-history scan; the .next/configs/data entries below also
-# keep ad-hoc `gitleaks detect --no-git` working-tree runs clean.
+# default git-history scan; the .next/data entries below also keep ad-hoc
+# `gitleaks detect --no-git` working-tree runs clean.
 paths = [
-    # Rust dependency lockfile — sha256 checksums look like generic
-    # API keys to gitleaks. Not covered by the built-in lockfile allowlist.
-    '''^compute/scorer/Cargo\.lock$''',
-
-    # Tracked, intentional test fixtures
-    '''^compute/scorer/fixtures/local-dictionary\.json$''',      # placeholder AES key = 0x00..0x1f
-    '''^compute/scorer/src/cookie\.rs$''',                       # test-mode constants
-    '''^tests/scoring/.*\.py$''',                                # cookie/scoring test fixtures
-    '''^tests/repositories/test_alerts\.py$''',                  # zeros Slack webhook fixture (historical commits)
-    '''^tests/repositories/test_sessions\.py$''',                # zeros Slack webhook fixture (folded from test_alerts.py)
-    '''^tests/utils/test_sql_validator\.py$''',                  # blocked-function NAMES (historical commits)
-    '''^tests/utils/test_router_utils\.py$''',                   # blocked-function NAMES (folded from test_sql_validator.py)
-    '''^tests/remote_access/test_oauth(_.*)?\.py$''',            # OAuth tests — fake flow-state/client secrets
-    '''^tests/remote_access/oauth_helpers\.py$''',               # OAuth test harness — fake client id/secret
-
-    # Documentation: release notes and runbooks may reference example
-    # tokens / credentials in prose.
-    '''^docs/''',
-    '''^CHANGELOG\.md$''',
-    '''^AGENTS\.md$''',
+    # Exact tracked fixture paths required by a full-history Gitleaks 8.30.1
+    # scan. Do not widen these to a directory or filename pattern.
+    '''^tests/remote_access/test_oauth\.py$''',
+    '''^tests/remote_access/test_oauth_flow_state\.py$''',
+    '''^tests/remote_access/test_oauth_pkce_state\.py$''',
+    '''^tests/remote_access/test_oauth_routes\.py$''',
+    '''^tests/repositories/test_alerts\.py$''',
+    '''^tests/scoring/test_cookie\.py$''',
 
     # Working-tree-only artifacts (all gitignored; matter only for
-    # ad-hoc `--no-git` runs). We list the per-service config filename
-    # pattern explicitly.
+    # ad-hoc `--no-git` runs).
     '''^frontend/\.next/''',                                  # Next.js build cache
     '''^frontend/\.next-e2e/''',                              # Next.js e2e build output (ephemeral preview-mode keys)
-    '''^configs/.*\.json(\.bak.*)?$''',                       # real per-service Fastly configs (gitignored)
     # data/ is fully gitignored, so these only affect ad-hoc `--no-git`
     # runs. Scope to the actual runtime artifact types rather than the whole
     # tree, so a stray plaintext secret accidentally dropped under data/ (a
     # NEW file type) is still scanned instead of blanket-allowlisted.
-    '''^data/.*\.duckdb(-wal|-shm)?$''',                      # DuckDB runtime stores (binary blobs)
     '''^data/.*\.tmp$''',                                     # transient store files
     '''^data/system/usage_logging\.json$''',                  # runtime state blobs
     '''.*/__pycache__/''',                                    # Python bytecode

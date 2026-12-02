@@ -1,226 +1,16 @@
 'use client'
 
-import React, { useMemo } from 'react'
-import CodeMirror, { type ReactCodeMirrorRef } from '@uiw/react-codemirror'
-import { sql } from '@codemirror/lang-sql'
-import { keymap, EditorView } from '@codemirror/view'
-import { indentWithTab } from '@codemirror/commands'
-import { useTheme } from 'next-themes'
-import { flexRender, getCoreRowModel, useReactTable, type ColumnDef } from '@tanstack/react-table'
+import React from 'react'
 import { useMounted } from '@/hooks/useBootstrap'
-import { Table, TableBody, TableCell, TableRow } from '@/components/ui/table'
-import { Terminal, Activity, Bug, Filter, Code2, ChevronRight, Columns3 } from 'lucide-react'
+import { Terminal, Activity, Bug, Filter, Code2, Play } from 'lucide-react'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
-import { cn } from '@/lib/utils'
-import type { Schema } from '@/types/api'
-
-export interface CodeEditorHandle {
-  insertAtCursor: (text: string) => void
-}
-
-interface CodeEditorProps {
-  value: string
-  onChange: (value: string) => void
-  schema?: { name: string; type: string }[]
-  tableName?: string
-  className?: string
-  height?: string
-  ariaLabel?: string
-}
-
-export const CodeEditor = React.forwardRef<CodeEditorHandle, CodeEditorProps>(function CodeEditor(
-  { value, onChange, schema, tableName = 'logs', className, height = '300px', ariaLabel = 'SQL query editor' },
-  ref,
-) {
-  const { theme } = useTheme()
-  const cmRef = React.useRef<ReactCodeMirrorRef | null>(null)
-
-  React.useImperativeHandle(
-    ref,
-    () => ({
-      insertAtCursor: (text: string) => {
-        const view = cmRef.current?.view
-        if (!view) return
-        const { from, to } = view.state.selection.main
-        view.dispatch({
-          changes: { from, to, insert: text },
-          selection: { anchor: from + text.length },
-          scrollIntoView: true,
-        })
-        view.focus()
-      },
-    }),
-    [],
-  )
-
-  const a11yExtensions = React.useMemo(
-    () => [
-      keymap.of([
-        indentWithTab,
-        {
-          key: 'Escape',
-          run: (view) => {
-            view.contentDOM.blur()
-            return true
-          },
-        },
-      ]),
-      EditorView.contentAttributes.of({ 'aria-label': ariaLabel }),
-    ],
-    [ariaLabel],
-  )
-
-  const sqlExtension = React.useMemo(() => {
-    const schemaObj: Record<string, string[]> = {}
-    if (schema) {
-      const cols = schema.map((s) => s.name)
-      schemaObj[tableName] = cols
-      if (tableName !== 'logs') schemaObj['logs'] = cols
-    }
-    return sql({ schema: schemaObj, defaultTable: tableName })
-  }, [schema, tableName])
-
-  return (
-    <div className={className}>
-      <CodeMirror
-        ref={cmRef}
-        value={value}
-        height={height}
-        theme={theme === 'dark' ? 'dark' : 'light'}
-        extensions={[sqlExtension, ...a11yExtensions]}
-        onChange={onChange}
-        className="border rounded-md overflow-hidden"
-      />
-      <p className="sr-only" id="code-editor-keyboard-hint">
-        Press Escape, then Tab, to move focus out of the editor. Press Control-Space to trigger column autocomplete.
-      </p>
-    </div>
-  )
-})
+import { Textarea } from '@/components/ui/textarea'
+import { Button } from '@/components/ui/button'
+import { useFilterStore } from '@/stores/filterStore'
+import { compilePipeToDuckDBSql } from '@/lib/pipe-compiler'
+import { formatCount } from '@/lib/format'
 
 export type QueryMode = 'structured' | 'raw'
-
-type SchemaColumn = { name?: Schema<'SchemaColumn'>['name']; column?: string; type: Schema<'SchemaColumn'>['type'] }
-
-interface RawSqlModeProps {
-  rawSql: string
-  onRawSqlChange: (sql: string) => void
-  schema?: SchemaColumn[]
-  tableName?: string
-}
-
-export function RawSqlMode({ rawSql, onRawSqlChange, schema, tableName }: RawSqlModeProps) {
-  const editorRef = React.useRef<CodeEditorHandle>(null)
-  const [browserOpen, setBrowserOpen] = React.useState(true)
-  const resolvedTable = tableName || 'logs'
-
-  const normalizedSchema = React.useMemo(
-    () =>
-      (schema ?? [])
-        .map((col) => ({ name: col.name || col.column || '', type: col.type }))
-        .filter((col) => Boolean(col.name)),
-    [schema],
-  )
-
-  const handleInsert = React.useCallback((col: string) => {
-    editorRef.current?.insertAtCursor(col)
-  }, [])
-
-  return (
-    <div className="grid gap-3 p-3 md:grid-cols-[1fr_240px]">
-      <CodeEditor
-        ref={editorRef}
-        value={rawSql}
-        onChange={onRawSqlChange}
-        schema={normalizedSchema}
-        tableName={tableName}
-        height="400px"
-      />
-      <SchemaBrowser
-        tableName={resolvedTable}
-        schema={normalizedSchema}
-        open={browserOpen}
-        onOpenChange={setBrowserOpen}
-        onInsert={handleInsert}
-      />
-    </div>
-  )
-}
-
-type SchemaCol = { name: string; type: string }
-
-interface SchemaBrowserProps {
-  tableName: string
-  schema?: SchemaCol[]
-  open: boolean
-  onOpenChange: (next: boolean) => void
-  onInsert: (col: string) => void
-}
-
-function SchemaBrowser({ tableName, schema, open, onOpenChange, onInsert }: SchemaBrowserProps) {
-  const rows = useMemo(() => schema ?? [], [schema])
-  const columns = useMemo<ColumnDef<SchemaCol>[]>(
-    () => [
-      {
-        id: 'column',
-        cell: ({ row: { original: col } }) => (
-          <button
-            type="button"
-            onClick={() => onInsert(col.name)}
-            title={`Insert ${col.name} at cursor`}
-            className="flex w-full items-baseline justify-between gap-2 px-3 py-1 text-left font-mono text-[11px] hover:bg-muted/60 focus:bg-muted/60 focus:outline-none"
-          >
-            <span className="truncate">{col.name}</span>
-            <span className="shrink-0 text-[10px] uppercase tracking-wide text-muted-foreground">{col.type}</span>
-          </button>
-        ),
-      },
-    ],
-    [onInsert],
-  )
-  const table = useReactTable({ data: rows, columns, getCoreRowModel: getCoreRowModel() })
-
-  return (
-    <aside
-      className="rounded-md border bg-muted/20 text-xs flex flex-col min-h-0"
-      aria-label="Schema browser"
-      data-testid="query-schema-sidebar"
-    >
-      <button
-        type="button"
-        onClick={() => onOpenChange(!open)}
-        aria-expanded={open}
-        className="flex items-center gap-2 w-full px-3 py-2 border-b text-left font-medium hover:bg-muted/40 transition-colors"
-      >
-        <ChevronRight className={cn('h-3.5 w-3.5 text-muted-foreground transition-transform', open && 'rotate-90')} />
-        <Columns3 className="h-3.5 w-3.5 text-muted-foreground" />
-        <span className="flex-1 truncate">{tableName}</span>
-        <span className="text-[10px] text-muted-foreground tabular-nums">{schema?.length ?? 0}</span>
-      </button>
-      {open && (
-        <div className="overflow-y-auto" style={{ maxHeight: '360px' }}>
-          {rows.length > 0 ? (
-            <Table className="py-1">
-              <TableBody>
-                {table.getRowModel().rows.map((row) => (
-                  <TableRow key={row.original.name} className="border-0 hover:bg-transparent">
-                    {row.getVisibleCells().map((cell) => (
-                      <TableCell key={cell.id} className="p-0">
-                        {flexRender(cell.column.columnDef.cell, cell.getContext())}
-                      </TableCell>
-                    ))}
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          ) : (
-            <p className="p-3 italic text-muted-foreground">No columns available.</p>
-          )}
-        </div>
-      )}
-    </aside>
-  )
-}
 
 export function ModeToggle({ mode, onModeChange }: { mode: QueryMode; onModeChange: (next: QueryMode) => void }) {
   return (
@@ -228,7 +18,7 @@ export function ModeToggle({ mode, onModeChange }: { mode: QueryMode; onModeChan
       <TabsList>
         <TabsTrigger value="structured">
           <Filter className="h-3.5 w-3.5" />
-          Structured
+          Structured Explore
         </TabsTrigger>
         <TabsTrigger value="raw">
           <Code2 className="h-3.5 w-3.5" />
@@ -239,21 +29,205 @@ export function ModeToggle({ mode, onModeChange }: { mode: QueryMode; onModeChan
   )
 }
 
-export function StructuredMode({ structuredSql }: { structuredSql: string }) {
+const FACET_FIELDS = ['status', 'method', 'cache', 'pop', 'country'] as const
+
+export function StructuredMode({
+  structuredSql,
+  patternsSlot,
+  rows = [],
+  schemaColumns = [],
+  tableName = 'logs',
+  pipeValue = '',
+  onPipeChange,
+  onRunPipe,
+}: {
+  structuredSql: string
+  patternsSlot?: React.ReactNode
+  rows?: Record<string, unknown>[]
+  schemaColumns?: { name: string; type: string }[]
+  tableName?: string
+  pipeValue?: string
+  onPipeChange?: (next: string) => void
+  onRunPipe?: (pipe: string) => void
+}) {
   const mounted = useMounted()
+  const [activeTab, setActiveTab] = React.useState('logs')
+  const [localPipe, setLocalPipe] = React.useState(pipeValue)
+  const [inspectSql, setInspectSql] = React.useState(false)
+  const addFilter = useFilterStore((s) => s.addFilter)
+
+  const currentPipe = onPipeChange ? pipeValue : localPipe
+  const handlePipeEdit = (next: string) => {
+    setLocalPipe(next)
+    onPipeChange?.(next)
+  }
+
+  const facetGroups = React.useMemo(() => {
+    if (!rows.length) return []
+    const total = rows.length
+    return FACET_FIELDS.map((field) => {
+      const counts = new Map<string, number>()
+      for (const row of rows) {
+        const raw = row[field]
+        if (raw === null || raw === undefined || raw === '') continue
+        const key = String(raw)
+        counts.set(key, (counts.get(key) ?? 0) + 1)
+      }
+      if (counts.size === 0) return null
+      const top = [...counts.entries()]
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 5)
+        .map(([value, count]) => ({ value, count, pct: Math.round((count / total) * 100) }))
+      return { field, items: top }
+    }).filter((g): g is { field: (typeof FACET_FIELDS)[number]; items: { value: string; count: number; pct: number }[] } => g !== null)
+  }, [rows])
+
+  const fieldStats = React.useMemo(() => {
+    const names = schemaColumns.length
+      ? schemaColumns
+      : rows[0]
+        ? Object.keys(rows[0]).map((name) => ({ name, type: 'VARCHAR' }))
+        : []
+    return names.map((col) => {
+      let present = 0
+      const distinct = new Set<string>()
+      for (const row of rows) {
+        const v = row[col.name]
+        if (v !== null && v !== undefined && v !== '') {
+          present++
+          distinct.add(String(v))
+        }
+      }
+      return { ...col, present, distinctCount: distinct.size }
+    })
+  }, [schemaColumns, rows])
+
+  const inspectedSqlText = React.useMemo(() => {
+    if (!mounted) return 'SELECT *\nFROM logs'
+    if (currentPipe.trim()) {
+      try {
+        return compilePipeToDuckDBSql(currentPipe, tableName)
+      } catch (err) {
+        return `-- Pipe syntax error: ${err instanceof Error ? err.message : String(err)}`
+      }
+    }
+    return structuredSql
+  }, [mounted, currentPipe, tableName, structuredSql])
+
   return (
-    <div className="p-4 bg-muted/10">
-      <div className="text-[10px] uppercase tracking-wider text-muted-foreground mb-2 font-semibold">
-        Generated SQL (sync&apos;d with filter bar)
+    <div className="flex flex-col">
+      <div className="flex items-center gap-2 px-4 py-2 border-b bg-muted/5">
+        <Tabs value={activeTab} onValueChange={setActiveTab} className="flex-1">
+          <TabsList>
+            <TabsTrigger value="logs">Logs</TabsTrigger>
+            <TabsTrigger value="fields">Fields ({fieldStats.length})</TabsTrigger>
+            <TabsTrigger value="patterns">Patterns</TabsTrigger>
+          </TabsList>
+        </Tabs>
+        <Button variant="outline" size="sm" onClick={() => setInspectSql(!inspectSql)}>
+          {inspectSql ? 'Hide SQL' : 'Inspect SQL'}
+        </Button>
       </div>
-      <pre className="text-xs font-mono whitespace-pre-wrap break-words text-foreground/90 bg-background border rounded p-3 overflow-x-auto min-h-[106px]">
-        {mounted
-          ? structuredSql
-          : 'SELECT *\nFROM logs\nWHERE -- building query preview…\nORDER BY timestamp DESC\nLIMIT 100'}
-      </pre>
-      <div className="text-[10px] text-muted-foreground mt-2">
-        Edit the date range or filters in the header bar above to refine. Click column headers below to change sort
-        order — the query re-runs server-side.
+
+      <div className="flex flex-col md:flex-row">
+        <div className="w-full md:w-64 border-b md:border-b-0 md:border-r bg-muted/5 p-4 flex flex-col gap-3 max-h-[420px] overflow-y-auto">
+          <div className="text-xs font-semibold text-muted-foreground uppercase">Facets</div>
+          {facetGroups.length === 0 ? (
+            <div className="text-xs text-muted-foreground">
+              Run a query to inspect top values by status, method, cache, pop, and country.
+            </div>
+          ) : (
+            facetGroups.map((group) => (
+              <div key={group.field} className="space-y-1 text-xs">
+                <div className="font-mono font-semibold text-foreground">{group.field}</div>
+                {group.items.map((item) => (
+                  <button
+                    key={item.value}
+                    type="button"
+                    onClick={() => addFilter(group.field, item.value, 'include')}
+                    className="w-full flex items-center justify-between text-left px-1.5 py-0.5 rounded hover:bg-muted text-muted-foreground hover:text-foreground transition-colors"
+                    title={`Filter ${group.field} = ${item.value}`}
+                  >
+                    <span className="truncate font-mono">{item.value}</span>
+                    <span className="shrink-0 ml-2 font-mono">{item.pct}%</span>
+                  </button>
+                ))}
+              </div>
+            ))
+          )}
+        </div>
+
+        <div className="flex-1 flex flex-col relative min-w-0">
+          <div className="p-4 border-b flex gap-2 items-start">
+            <div className="relative flex-1">
+              <span className="absolute left-3 top-2.5 text-muted-foreground font-mono text-sm">|</span>
+              <Textarea
+                value={currentPipe}
+                onChange={(e) => handlePipeEdit(e.target.value)}
+                onKeyDown={(e) => {
+                  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && currentPipe.trim()) {
+                    e.preventDefault()
+                    onRunPipe?.(currentPipe)
+                  }
+                }}
+                placeholder="Optional pipe transform: where status >= 400 | stats count() by pop | sort count() desc"
+                className="pl-8 font-mono min-h-[40px] resize-y"
+              />
+            </div>
+            {currentPipe.trim() && onRunPipe && (
+              <Button size="sm" variant="secondary" onClick={() => onRunPipe(currentPipe)}>
+                <Play className="h-3.5 w-3.5 mr-1" />
+                Run Pipe
+              </Button>
+            )}
+          </div>
+
+          <div className="p-4 space-y-4">
+            {inspectSql && (
+              <div>
+                <div className="text-[10px] uppercase tracking-wider text-muted-foreground mb-2 font-semibold">
+                  Generated SQL
+                </div>
+                <pre className="text-xs font-mono whitespace-pre-wrap break-words text-foreground/90 bg-background border rounded p-3 overflow-x-auto">
+                  {inspectedSqlText}
+                </pre>
+              </div>
+            )}
+
+            {activeTab === 'logs' && (
+              <div className="text-xs text-muted-foreground">
+                Showing {formatCount(rows.length)} row{rows.length === 1 ? '' : 's'} below. Use the filter bar or facet sidebar to refine your query.
+              </div>
+            )}
+            {activeTab === 'fields' && (
+              <div className="max-h-[300px] overflow-y-auto border rounded-md divide-y">
+                {fieldStats.map((f) => (
+                  <div key={f.name} className="flex items-center justify-between px-3 py-1.5 text-xs">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="font-mono font-medium truncate">{f.name}</span>
+                      <span className="text-[10px] uppercase text-muted-foreground">{f.type}</span>
+                    </div>
+                    <div className="text-muted-foreground font-mono shrink-0">
+                      {rows.length > 0 ? `${f.present}/${rows.length} present · ${f.distinctCount} distinct` : 'ready'}
+                    </div>
+                  </div>
+                ))}
+                {fieldStats.length === 0 && (
+                  <div className="p-4 text-center text-xs text-muted-foreground">No schema columns loaded.</div>
+                )}
+              </div>
+            )}
+            {activeTab === 'patterns' && (
+              <div>
+                {patternsSlot ?? (
+                  <div className="text-xs text-muted-foreground">
+                    Select a service to analyze request URL patterns.
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
       </div>
     </div>
   )

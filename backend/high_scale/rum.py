@@ -4,32 +4,159 @@ from __future__ import annotations
 
 import contextvars
 import json
+import os
+import re as _re
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import TypeAdapter, ValidationError
 
 from backend.high_scale._common import (
     _row_timestamp,
+    decode_pct,
     format_iso_utc_or_empty,
+    is_opt27_ch,
+    is_real_clickhouse_client,
+    normalize_cache_bound,
     parse_time_window,
+    pk_range_or_expr,
     range_value,
     visible_fact_clauses,
     visible_publication_fence_sql,
 )
 from backend.repositories.utils.filters import filter_spec_attr, normalize_filter_key
+from backend.repositories.utils.response_cache import (
+    ResponseMemo,
+    client_cache_token,
+    digest_cache_key,
+)
+from backend.utils.bounded_cache import CacheRegistry
 
 if TYPE_CHECKING:
     from backend.high_scale.ingest_controller import HighScaleService
 
+_HS_RUM_CACHE_TTL = float(os.getenv("HIGH_SCALE_RUM_CACHE_TTL_SECONDS", "30"))
+_rum_memo = ResponseMemo(ttl=max(_HS_RUM_CACHE_TTL, 1.0), maxsize=128, prewarmer=False)
+CacheRegistry.register("high_scale.rum._rum_memo", _rum_memo.cache)
+
 _iso = format_iso_utc_or_empty
-_FILTER_COLUMNS = frozenset({"browser", "os", "device", "country", "pathname", "city", "region", "pop", "tls"})
+_FILTER_ALIASES: dict[str, str] = {
+    "path": "pathname",
+    "page_url": "pathname",
+    "url": "pathname",
+    "browser_name": "browser",
+    "os_name": "os",
+    "device_type": "device",
+    "rating": "metric_rating",
+    "session_id": "client_id",
+    "cid": "client_id",
+    "message": "error_message",
+    "error_type": "error_message",
+    "filename": "error_file",
+    "source": "error_file",
+}
+_SHARED_FILTER_COLUMNS = frozenset(
+    {
+        "browser",
+        "os",
+        "device",
+        "country",
+        "pathname",
+        "city",
+        "region",
+        "pop",
+        "tls",
+        "req_id",
+        "resource_url",
+        "asn",
+        "client_id",
+    }
+)
+_VITALS_ONLY_FILTER_COLUMNS = frozenset({"metric_name", "metric_rating", "metric_value"})
+_ERRORS_ONLY_FILTER_COLUMNS = frozenset({"error_message", "error_file"})
+_FILTER_COLUMNS = _SHARED_FILTER_COLUMNS | _VITALS_ONLY_FILTER_COLUMNS | _ERRORS_ONLY_FILTER_COLUMNS
+_LOW_CARD_FILTER_COLUMNS = frozenset(
+    {"browser", "os", "device", "country", "region", "pop", "tls", "asn", "metric_name", "metric_rating"}
+)
+_CASE_INSENSITIVE_FILTER_COLUMNS = frozenset(
+    {"browser", "os", "device", "country", "pop", "tls", "metric_name", "metric_rating"}
+)
+
+
+_is_opt27_ch = is_opt27_ch
+
+
+def _rum_sample_stride(span_s: float) -> int:
+    if span_s >= 1_728_000:
+        return 16
+    if span_s >= 1_209_600:
+        return 8
+    if span_s >= 604_800:
+        return 4
+    return 1
+
+
+def _rum_pk_sample_clauses(
+    stride: int,
+    *,
+    start: datetime,
+    end: datetime,
+    req_margin_s: int = 600,
+) -> tuple[str, str]:
+    if stride <= 1 or end <= start:
+        return "1", "1"
+    s_utc = start.astimezone(UTC)
+    e_utc = end.astimezone(UTC)
+    rum_windows: list[tuple[int, int]] = []
+    req_raw: list[tuple[int, int]] = []
+    day_cur = s_utc.replace(hour=0, minute=0, second=0, microsecond=0)
+    while day_cur < e_utc:
+        seg_start = max(s_utc, day_cur)
+        seg_end = min(e_utc, day_cur + timedelta(days=1))
+        seg_s = (seg_end - seg_start).total_seconds()
+        if seg_s > 0:
+            win_s = min(int(seg_s), max(60, round(seg_s / stride)))
+            w_start = int(seg_start.timestamp())
+            w_end = w_start + win_s
+            if w_end > w_start:
+                rum_windows.append((w_start, w_end))
+                req_raw.append((w_start - req_margin_s, w_end + req_margin_s))
+        day_cur += timedelta(days=1)
+    if not rum_windows:
+        return "1", "1"
+    req_merged: list[tuple[int, int]] = []
+    for rs, re in req_raw:
+        if req_merged and rs <= req_merged[-1][1]:
+            req_merged[-1] = (req_merged[-1][0], max(req_merged[-1][1], re))
+        else:
+            req_merged.append((rs, re))
+
+    return pk_range_or_expr(rum_windows), pk_range_or_expr(req_merged)
+
+
+_decode_pct = decode_pct
+
+
 _BEACON_IDENTITY = (
     "coalesce(nullIf(toString(request_event_id), ''), "
-    "concat(client_id, '_', toString(toInt64(round(toUnixTimestamp64Milli(event_timestamp) / 1000.0)))))"
+    "ifNull(concat(nullIf(client_id, ''), '_', "
+    "toString(toInt64(round(toUnixTimestamp64Milli(event_timestamp) / 1000.0)))), toString(event_id)))"
 )
+# A resource timing (`ttlb`) measures one request, not a page view: page-level readers skip it.
+_PAGE_VITALS = "metric_name != 'ttlb'"
+# The tracker reports only a sample of sessions when an admin lowers the sample rate. Each
+# stored row keeps the rate it was collected at, so a row stands for 1 / rate real ones
+# (inverse-probability weighting). Rows written before sampling existed have rate 1.
+_ROW_WEIGHT = "if(sample_rate > 0 AND sample_rate < 1, 1 / sample_rate, 1)"
+
+
+def _weighted_beacons(condition: str = "1", *, identity: str = "beacon_id", weight: str = "w") -> str:
+    """Estimated real beacons: each distinct beacon counted once, at its largest matching weight."""
+    return f"toUInt64(round(arraySum(mapValues(maxMapIf(map({identity}, {weight}), {condition})))))"
+
+
 _RUM_FILTERS_ADAPTER: TypeAdapter[dict[str, Any]] = TypeAdapter(dict[str, Any])
 
 
@@ -47,8 +174,13 @@ def parse_rum_filters(raw: str | None) -> dict[str, Any]:
         raise ValueError("filters must be a JSON object") from exc
 
 
-def _filter_clauses(filters: Mapping[str, Any] | None) -> tuple[list[str], dict[str, Any]]:
-    clauses: list[str] = []
+def _filter_clauses_split(
+    filters: Mapping[str, Any] | None,
+    *,
+    dataset: Literal["both", "vitals", "errors"] = "both",
+) -> tuple[list[str], list[str], dict[str, Any]]:
+    prewhere_clauses: list[str] = []
+    where_clauses: list[str] = []
     params: dict[str, Any] = {}
     unsupported: list[str] = []
     for i, (raw_key, spec) in enumerate((filters or {}).items()):
@@ -56,21 +188,54 @@ def _filter_clauses(filters: Mapping[str, Any] | None) -> tuple[list[str], dict[
         values = [v for v in raw_values if v is not None and not (isinstance(v, str) and v.strip() == "")]
         if not values:
             continue
-        column = normalize_filter_key(raw_key)
+        raw_norm = normalize_filter_key(raw_key)
+        column = _FILTER_ALIASES.get(raw_norm, raw_norm)
         if column not in _FILTER_COLUMNS:
             unsupported.append(raw_key)
             continue
+        mode = str(filter_spec_attr(spec, "mode") or "include")
+        if (dataset == "errors" and column in _VITALS_ONLY_FILTER_COLUMNS) or (
+            dataset == "vitals" and column in _ERRORS_ONLY_FILTER_COLUMNS
+        ):
+            if mode != "exclude":
+                where_clauses.append("0")
+            continue
+        case_insensitive = column in _CASE_INSENSITIVE_FILTER_COLUMNS
+        is_float = column == "metric_value"
         names: list[str] = []
         for j, value in enumerate(values):
             name = f"flt_{i}_{j}"
-            params[name] = str(value)
-            names.append(f"{{{name}:String}}")
-        mode = str(filter_spec_attr(spec, "mode") or "include")
+            if is_float:
+                try:
+                    fval = float(value)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"invalid numeric value for {raw_key}") from exc
+                if not (fval == fval) or fval in (float("inf"), float("-inf")):
+                    raise ValueError(f"invalid numeric value for {raw_key}")
+                params[name] = fval
+                names.append(f"{{{name}:Float64}}")
+            else:
+                params[name] = str(value).lower() if case_insensitive else str(value)
+                names.append(f"{{{name}:String}}")
         operator = "NOT IN" if mode == "exclude" else "IN"
-        clauses.append(f"{column} {operator} ({', '.join(names)})")
+        col_expr = f"lower({column})" if case_insensitive else column
+        clause = f"{col_expr} {operator} ({', '.join(names)})"
+        if column in _LOW_CARD_FILTER_COLUMNS:
+            prewhere_clauses.append(clause)
+        else:
+            where_clauses.append(clause)
     if unsupported:
         raise ValueError(f"high-scale RUM cannot filter on: {', '.join(sorted(unsupported))}")
-    return clauses, params
+    return prewhere_clauses, where_clauses, params
+
+
+def _filter_clauses(
+    filters: Mapping[str, Any] | None,
+    *,
+    dataset: Literal["both", "vitals", "errors"] = "both",
+) -> tuple[list[str], dict[str, Any]]:
+    prewhere_clauses, where_clauses, params = _filter_clauses_split(filters, dataset=dataset)
+    return [*prewhere_clauses, *where_clauses], params
 
 
 def rum_beacon_health(
@@ -79,10 +244,9 @@ def rum_beacon_health(
     source: dict[str, Any] | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    if isinstance(source, dict) and (
-        (isinstance(source.get("rum"), dict) and source["rum"].get("enabled") is False)
-        or source.get("rum_enabled") is False
-    ):
+    from backend import config as svcconfig
+
+    if isinstance(source, dict) and not svcconfig.is_rum_enabled(source):
         return {
             "enabled": False,
             "has_data": False,
@@ -160,89 +324,369 @@ def rum_analytics(
     start, end = parse_time_window(start_time, end_time, utc=True, now=datetime.now(UTC))
     if end < start:
         raise ValueError("RUM end time precedes start time")
-    filter_clauses, filter_params = _filter_clauses(filters)
-    params = {"service_id": service.service_id, "start": start, "end": end, **filter_params}
+    prewhere_filters, where_filters, vitals_params = _filter_clauses_split(filters, dataset="vitals")
+    errors_prewhere, errors_where, errors_params = _filter_clauses_split(filters, dataset="errors")
+    filter_params = {**vitals_params, **errors_params}
+    filter_clauses = [*prewhere_filters, *where_filters]
+    is_real_ch = is_real_clickhouse_client(service.client)
+    memo_key: str | None = None
+    if _HS_RUM_CACHE_TTL > 0 and is_real_ch and start_time is not None and end_time is not None:
+        digest = digest_cache_key(
+            {
+                "ep": "hs_rum_analytics",
+                "cid": client_cache_token(service.client),
+                "s": normalize_cache_bound(start_time),
+                "e": normalize_cache_bound(end_time),
+                "f": sorted((str(k), v) for k, v in (filters or {}).items()),
+            },
+            {"name": service.service_id, "service_id": service.service_id},
+        )
+        memo_key = f"{service.service_id}:{digest}"
+        if (cached := _rum_memo.get_with_telemetry(memo_key)) is not None:
+            return dict(cached)
 
-    def scope(domain: str) -> str:
+    def _compute() -> dict[str, Any]:
+        if memo_key is not None and (cached_inner := _rum_memo.get_with_telemetry(memo_key)) is not None:
+            return dict(cached_inner)
+        payload = _rum_analytics_compute(
+            service,
+            start,
+            end,
+            filter_clauses,
+            filter_params,
+            prewhere_filters=prewhere_filters,
+            where_filters=where_filters,
+            errors_prewhere_filters=errors_prewhere,
+            errors_where_filters=errors_where,
+        )
+        if memo_key is not None:
+            _rum_memo.put(memo_key, payload)
+        return payload
+
+    if memo_key is not None:
+        return _rum_memo.coalesce(f"hs_rum_analytics:{memo_key}", _compute)
+    return _compute()
+
+
+def _shape_rum_resource_latency_fields(row: Mapping[str, Any]) -> dict[str, Any]:
+    def _opt_ms(key: str) -> float | None:
+        val = row.get(key)
+        if val is None:
+            return None
+        try:
+            num = float(val)
+        except (TypeError, ValueError):
+            return None
+        return round(num, 2) if num == num else None
+
+    return {
+        "requests": int(row.get("requests") or 0),
+        "avg": _opt_ms("avg_ms") or 0.0,
+        "p50": _opt_ms("p50_ms") or 0.0,
+        "p95": _opt_ms("p95_ms") or 0.0,
+        "p99": _opt_ms("p99_ms") or 0.0,
+        "matched_requests": int(row.get("matched_requests") or 0),
+        "edge_avg": _opt_ms("edge_avg_ms"),
+        "edge_p50": _opt_ms("edge_p50_ms"),
+        "edge_p95": _opt_ms("edge_p95_ms"),
+        "edge_p99": _opt_ms("edge_p99_ms"),
+    }
+
+
+def _rum_analytics_compute(
+    service: HighScaleService,
+    start: datetime,
+    end: datetime,
+    filter_clauses: list[str],
+    filter_params: dict[str, Any],
+    *,
+    prewhere_filters: list[str] | None = None,
+    where_filters: list[str] | None = None,
+    errors_prewhere_filters: list[str] | None = None,
+    errors_where_filters: list[str] | None = None,
+    allow_sampling: bool = True,
+) -> dict[str, Any]:
+    params = {"service_id": service.service_id, "start": start, "end": end, **filter_params}
+    opt27 = _is_opt27_ch(service.client)
+    span_s = max(0.0, (end - start).total_seconds())
+    rum_stride = _rum_sample_stride(span_s) if (opt27 and allow_sampling) else 1
+    rum_pk_clause, req_pk_clause = _rum_pk_sample_clauses(rum_stride, start=start, end=end)
+    row_weight_expr = f"(({_ROW_WEIGHT}) * {rum_stride})" if rum_stride > 1 else _ROW_WEIGHT
+    q_exact = "quantileTDigest" if rum_stride > 1 else "quantileExactInclusive"
+
+    def prewhere_scope(domain: str, *extra: str) -> str:
         return " AND ".join(
             [
                 *visible_fact_clauses(domain),
                 "event_timestamp >= {start:DateTime64(3, 'UTC')}",
-                "event_timestamp <= {end:DateTime64(3, 'UTC')}",
-                *filter_clauses,
+                "event_timestamp < {end:DateTime64(3, 'UTC')}",
+                *extra,
             ]
         )
 
-    where_vitals, where_errors = scope("rum_vitals"), scope("rum_errors")
-    identity = _BEACON_IDENTITY
-    events = (
-        f"WITH events AS ("
-        f"SELECT event_timestamp, {identity} AS beacon_id, 'vitals' AS src, metric_name, metric_value, pathname "
-        f"FROM rum_vitals_facts WHERE {where_vitals} UNION ALL "
-        f"SELECT event_timestamp, {identity} AS beacon_id, 'errors' AS src, '' AS metric_name, "
-        f"CAST(NULL AS Nullable(Float64)) AS metric_value, pathname FROM rum_error_facts WHERE {where_errors}) "
-    )
-    counts_sql = (
-        events + "/* rum_analytics_counts */ SELECT uniqExact(beacon_id) AS beacons, "
-        "uniqExactIf(beacon_id, src = 'vitals' AND metric_name NOT LIKE 'event_%') AS pageviews, "
-        "uniqExactIf(beacon_id, src = 'vitals' AND metric_name LIKE 'event_%') AS interactions, "
-        "uniqExactIf(beacon_id, src = 'errors') AS errors FROM events"
-    )
+    pre_flt = list(prewhere_filters) if prewhere_filters is not None else []
+    rem_flt = list(where_filters) if where_filters is not None else list(filter_clauses)
+    err_pre_flt = list(errors_prewhere_filters) if errors_prewhere_filters is not None else pre_flt
+    err_rem_flt = list(errors_where_filters) if errors_where_filters is not None else rem_flt
+    err_filter_clauses = [*err_pre_flt, *err_rem_flt]
+    filter_sql = " AND ".join(filter_clauses)
+    err_filter_sql = " AND ".join(err_filter_clauses)
+    rem_sql = " AND ".join(rem_flt)
+    err_rem_sql = " AND ".join(err_rem_flt)
 
+    if opt27:
+        pk_extra = [rum_pk_clause] if rum_pk_clause != "1" else []
+        vitals_prewhere = prewhere_scope("rum_vitals", _PAGE_VITALS, *pk_extra, *pre_flt)
+        ttlb_prewhere = prewhere_scope("rum_vitals", "metric_name = 'ttlb'", *pk_extra, *pre_flt)
+        errors_prewhere = prewhere_scope("rum_errors", *pk_extra, *err_pre_flt)
+        vitals_where_clause = f" WHERE {rem_sql}" if rem_sql else ""
+        errors_where_clause = f" WHERE {err_rem_sql}" if err_rem_sql else ""
+        ttlb_req_where_clause = f" WHERE {rem_sql} AND req_id != ''" if rem_sql else " WHERE req_id != ''"
+    else:
+        vitals_prewhere = prewhere_scope("rum_vitals")
+        ttlb_prewhere = prewhere_scope("rum_vitals")
+        errors_prewhere = prewhere_scope("rum_errors")
+        vitals_where = f"{_PAGE_VITALS} AND {filter_sql}" if filter_sql else _PAGE_VITALS
+        ttlb_where = f"metric_name = 'ttlb' AND {filter_sql}" if filter_sql else "metric_name = 'ttlb'"
+        vitals_where_clause = f" WHERE {vitals_where}"
+        errors_where_clause = f" WHERE {err_filter_sql}" if err_filter_sql else ""
+        ttlb_req_where_clause = f" WHERE {ttlb_where} AND req_id != ''"
+
+    req_edge_scope = " AND ".join(visible_fact_clauses("request"))
+    req_edge_pk = f"AND {req_pk_clause} " if (opt27 and req_pk_clause != "1") else ""
+    req_edge_cte = (
+        f"req_edge AS (SELECT _cf_rid AS rid, any(toFloat64OrNull(nullIf(_cf_elapsed, ''))) / 1000.0 AS edge_ms, "
+        f"any(_cf_asn) AS req_asn FROM request_facts PREWHERE {req_edge_scope} "
+        "AND event_timestamp >= ({start:DateTime64(3, 'UTC')} - INTERVAL 10 MINUTE) "
+        "AND event_timestamp < ({end:DateTime64(3, 'UTC')} + INTERVAL 10 MINUTE) "
+        f"{req_edge_pk}"
+        "AND _cf_rid != '' "
+        f"AND _cf_rid IN (SELECT req_id FROM rum_vitals_facts PREWHERE {ttlb_prewhere}"
+        f"{ttlb_req_where_clause}) "
+        "GROUP BY _cf_rid)"
+    )
+    slowest_agg_select = (
+        "toUInt64(round(sum(w))) AS requests, "
+        "avg(metric_value) AS avg_ms, "
+        f"{q_exact}(0.5)(metric_value) AS p50_ms, "
+        f"{q_exact}(0.95)(metric_value) AS p95_ms, "
+        f"{q_exact}(0.99)(metric_value) AS p99_ms, "
+        "toUInt64(round(sumIf(w, edge_ms IS NOT NULL))) AS matched_requests, "
+        "avgOrNullIf(edge_ms, edge_ms IS NOT NULL) AS edge_avg_ms, "
+        f"{q_exact}OrNullIf(0.5)(edge_ms, edge_ms IS NOT NULL) AS edge_p50_ms, "
+        f"{q_exact}OrNullIf(0.95)(edge_ms, edge_ms IS NOT NULL) AS edge_p95_ms, "
+        f"{q_exact}OrNullIf(0.99)(edge_ms, edge_ms IS NOT NULL) AS edge_p99_ms"
+    )
+    identity = _BEACON_IDENTITY
+    beacon_expr = f"cityHash64({identity})" if opt27 else identity
+    beacon_col = "beacon_h" if opt27 else "beacon_id"
     hourly = end - start <= timedelta(hours=48)
     bucket_sql = "toStartOfHour(event_timestamp, 'UTC')" if hourly else "toStartOfDay(event_timestamp, 'UTC')"
+    pageview = "src = 'vitals' AND metric_name NOT LIKE 'event_%'"
+    interaction = "src = 'vitals' AND metric_name LIKE 'event_%'"
+    is_vital, is_error = "src = 'vitals'", "src = 'errors'"
+
+    vitals_good = (
+        "metric_rating = 'good' OR (metric_rating = '' AND multiIf("
+        "lower(metric_name) = 'lcp', metric_value <= 2500, "
+        "lower(metric_name) = 'cls', metric_value <= 0.1, "
+        "lower(metric_name) = 'inp', metric_value <= 200, "
+        "lower(metric_name) = 'fcp', metric_value <= 1800, "
+        "lower(metric_name) = 'ttfb', metric_value <= 800, 0))"
+    )
+    vitals_ni = (
+        "metric_rating IN ('needs-improvement', 'needs_improvement') OR ("
+        "metric_rating = '' AND multiIf("
+        "lower(metric_name) = 'lcp', metric_value > 2500 AND metric_value <= 4000, "
+        "lower(metric_name) = 'cls', metric_value > 0.1 AND metric_value <= 0.25, "
+        "lower(metric_name) = 'inp', metric_value > 200 AND metric_value <= 500, "
+        "lower(metric_name) = 'fcp', metric_value > 1800 AND metric_value <= 3000, "
+        "lower(metric_name) = 'ttfb', metric_value > 800 AND metric_value <= 1800, 0))"
+    )
+    vitals_poor = (
+        "metric_rating = 'poor' OR (metric_rating = '' AND multiIf("
+        "lower(metric_name) = 'lcp', metric_value > 4000, "
+        "lower(metric_name) = 'cls', metric_value > 0.25, "
+        "lower(metric_name) = 'inp', metric_value > 500, "
+        "lower(metric_name) = 'fcp', metric_value > 3000, "
+        "lower(metric_name) = 'ttfb', metric_value > 1800, 0))"
+    )
     vitals_sql = (
         f"/* rum_analytics_vitals */ SELECT lower(metric_name) AS metric_name, "
-        f"quantileExactInclusiveOrNull(0.75)(metric_value) as p75, count() as total, "
-        f"countIf(metric_rating = 'good') as good, "
-        f"countIf(metric_rating IN ('needs-improvement', 'needs_improvement')) as ni, "
-        f"countIf(metric_rating = 'poor') as poor FROM rum_vitals_facts WHERE {where_vitals} GROUP BY metric_name"
+        f"{q_exact}OrNull(0.75)(metric_value) as p75, sum({row_weight_expr}) as total, "
+        f"sumIf({row_weight_expr}, {vitals_good}) as good, "
+        f"sumIf({row_weight_expr}, {vitals_ni}) as ni, "
+        f"sumIf({row_weight_expr}, {vitals_poor}) as poor "
+        f"FROM rum_vitals_facts PREWHERE {vitals_prewhere}{vitals_where_clause} GROUP BY metric_name"
     )
+    env_identity = f"cityHash64({identity})" if opt27 else identity
     environments_sql = (
         f"/* rum_analytics_environments */ SELECT if(browser = '', 'Unknown', browser) AS env_browser, "
         f"if(os = '', 'Unknown', os) AS env_os, if(device = '', 'Unknown', device) AS env_device, "
-        f"uniqExact({identity}) AS beacons, grouping(browser) AS g_browser, grouping(os) AS g_os, "
-        f"grouping(device) AS g_device FROM rum_vitals_facts WHERE {where_vitals} "
-        f"GROUP BY GROUPING SETS ((browser), (os), (device))"
-    )
-    trends_sql = (
-        events + f"/* rum_analytics_trends */ SELECT {bucket_sql} AS bucket, "
-        "quantileExactInclusiveOrNullIf(0.75)(metric_value, lower(metric_name) = 'lcp') AS lcp, "
-        "quantileExactInclusiveOrNullIf(0.75)(metric_value, lower(metric_name) = 'cls') AS cls, "
-        "uniqExactIf(beacon_id, src = 'vitals') AS views, "
-        "uniqExactIf(beacon_id, src = 'vitals' AND metric_name NOT LIKE 'event_%') AS pageviews, "
-        "uniqExactIf(beacon_id, src = 'vitals' AND metric_name LIKE 'event_%') AS interactions, "
-        "uniqExactIf(beacon_id, src = 'errors') AS errors FROM events GROUP BY bucket ORDER BY bucket"
-    )
-    pages_sql = (
-        events + "/* rum_analytics_pages */ SELECT pathname AS path, "
-        "uniqExactIf(beacon_id, src = 'vitals') AS views, "
-        "avgOrNullIf(metric_value, metric_name IN "
-        "('duration', 'pageLoadTime', 'load_time', 'pageLoad', 'LCP', 'lcp', 'ttfb', 'TTFB', 'fcp', 'FCP')) AS avg_load, "
-        "quantileExactInclusiveOrNullIf(0.75)(metric_value, lower(metric_name) = 'lcp') AS lcp, "
-        "quantileExactInclusiveOrNullIf(0.75)(metric_value, lower(metric_name) = 'cls') AS cls, "
-        "uniqExactIf(beacon_id, src = 'errors') * 100.0 / nullIf(views + uniqExactIf(beacon_id, src = 'errors'), 0) AS error_rate "
-        "FROM events GROUP BY pathname HAVING views > 0 ORDER BY error_rate DESC, avg_load DESC, path LIMIT 5"
+        f"{_weighted_beacons(identity=env_identity, weight=row_weight_expr)} AS beacons, "
+        f"grouping(browser) AS g_browser, grouping(os) AS g_os, "
+        f"grouping(device) AS g_device FROM rum_vitals_facts PREWHERE {vitals_prewhere}"
+        f"{vitals_where_clause} GROUP BY GROUPING SETS ((browser), (os), (device))"
     )
     exceptions_sql = (
-        f"/* rum_analytics_exceptions */ SELECT error_message, error_file, error_line, error_col, count() AS count "
-        f"FROM rum_error_facts WHERE {where_errors} GROUP BY error_message, error_file, error_line, error_col "
+        f"/* rum_analytics_exceptions */ SELECT error_message, error_file, error_line, error_col, "
+        f"toUInt64(round(sum({row_weight_expr}))) AS count "
+        f"FROM rum_error_facts PREWHERE {errors_prewhere}{errors_where_clause} "
+        f"GROUP BY error_message, error_file, error_line, error_col "
         f"ORDER BY count DESC, error_message, error_file, error_line, error_col LIMIT 3"
     )
+    ttlb_where_clause = f" WHERE {rem_sql}" if opt27 and rem_sql else ("" if opt27 else f" WHERE {ttlb_where}")
+    slowest_sql = (
+        f"/* rum_analytics_slowest */ WITH ttlb_rows AS ("
+        f"SELECT req_id, resource_url, asn, metric_value, {row_weight_expr} AS w "
+        f"FROM rum_vitals_facts PREWHERE {ttlb_prewhere}{ttlb_where_clause}), "
+        f"{req_edge_cte}, "
+        f"ttlb_joined AS ("
+        f"SELECT v.resource_url AS resource_url, "
+        f"replaceRegexpOne(coalesce(nullIf(v.asn, ''), r.req_asn), '^AS', '') AS asn_key, "
+        f"v.metric_value AS metric_value, v.w AS w, r.edge_ms AS edge_ms "
+        f"FROM ttlb_rows AS v LEFT JOIN req_edge AS r ON v.req_id != '' AND r.rid = v.req_id) "
+        f"SELECT kind_k.1 AS kind, kind_k.2 AS k, {slowest_agg_select} "
+        f"FROM ttlb_joined "
+        f"ARRAY JOIN [('url', if(resource_url != '', resource_url, '')), "
+        f"('asn', if(asn_key != '' AND asn_key != '0', asn_key, ''))] AS kind_k "
+        f"WHERE kind_k.2 != '' "
+        f"GROUP BY kind_k.1, kind_k.2 "
+        f"ORDER BY kind ASC, p99_ms DESC, p95_ms DESC, requests DESC "
+        f"LIMIT 20 BY kind"
+    )
 
-    queries = (counts_sql, vitals_sql, environments_sql, trends_sql, pages_sql, exceptions_sql)
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        futs = [pool.submit(contextvars.copy_context().run, service.client.execute, q, params) for q in queries]
-        count_rows, rows, environment_rows, trend_rows, page_rows, error_rows = (f.result() for f in futs)
-    counts = count_rows[0]
+    if opt27:
+        events_folded = (
+            f"WITH events AS ("
+            f"SELECT {bucket_sql} AS bucket_col, {beacon_expr} AS {beacon_col}, 'vitals' AS src, "
+            f"metric_name, metric_value, pathname, {row_weight_expr} AS w "
+            f"FROM rum_vitals_facts PREWHERE {vitals_prewhere}{vitals_where_clause} "
+            f"UNION ALL "
+            f"SELECT {bucket_sql} AS bucket_col, {beacon_expr} AS {beacon_col}, 'errors' AS src, "
+            f"'' AS metric_name, CAST(NULL AS Nullable(Float64)) AS metric_value, pathname, {row_weight_expr} AS w "
+            f"FROM rum_error_facts PREWHERE {errors_prewhere}{errors_where_clause}) "
+        )
+        counts_trends_pages_sql = (
+            events_folded + "/* rum_analytics_counts_trends_pages */ "
+            "SELECT kind, bucket, path, beacons, views, pageviews, interactions, errors, "
+            "sampled, avg_load, lcp, cls, fcp, ttfb, error_rate, page_rn FROM ("
+            "SELECT multiIf(g_b = 0, 'trend', g_p = 0, 'page', 'count') AS kind, "
+            "bucket, path, beacons, views, pageviews, interactions, errors, "
+            "sampled, avg_load, lcp, cls, fcp, ttfb, "
+            "errors * 100.0 / nullIf(views + errors, 0) AS error_rate, "
+            "row_number() OVER (PARTITION BY g_p "
+            "ORDER BY errors * 100.0 / nullIf(views + errors, 0) DESC, avg_load DESC, path ASC) AS page_rn "
+            "FROM ("
+            "SELECT grouping(bucket_col) AS g_b, grouping(pathname) AS g_p, "
+            "bucket_col AS bucket, pathname AS path, "
+            f"{_weighted_beacons(identity=beacon_col)} AS beacons, "
+            f"{_weighted_beacons(is_vital, identity=beacon_col)} AS views, "
+            f"{_weighted_beacons(pageview, identity=beacon_col)} AS pageviews, "
+            f"{_weighted_beacons(interaction, identity=beacon_col)} AS interactions, "
+            f"{_weighted_beacons(is_error, identity=beacon_col)} AS errors, "
+            "countIf(w > 1) > 0 AS sampled, "
+            "avgOrNullIf(metric_value, metric_name = 'page_load') AS avg_load, "
+            f"{q_exact}OrNullIf(0.75)(metric_value, lower(metric_name) = 'lcp') AS lcp, "
+            f"{q_exact}OrNullIf(0.75)(metric_value, lower(metric_name) = 'cls') AS cls, "
+            f"{q_exact}OrNullIf(0.75)(metric_value, lower(metric_name) = 'fcp') AS fcp, "
+            f"{q_exact}OrNullIf(0.75)(metric_value, lower(metric_name) = 'ttfb') AS ttfb "
+            "FROM events GROUP BY GROUPING SETS ((bucket_col), (pathname), ())) "
+            "WHERE g_p = 1 OR views > 0) "
+            "WHERE kind != 'page' OR page_rn <= 5 "
+            "ORDER BY kind ASC, bucket ASC, page_rn ASC"
+        )
+        queries: tuple[str, ...] = (
+            counts_trends_pages_sql,
+            vitals_sql,
+            environments_sql,
+            exceptions_sql,
+            slowest_sql,
+        )
+        with ThreadPoolExecutor(max_workers=len(queries)) as pool:
+            futs = [pool.submit(contextvars.copy_context().run, service.client.execute, q, params) for q in queries]
+            events_rows, rows, environment_rows, error_rows, slowest_rows = (f.result() for f in futs)
+        count_rows = [r for r in events_rows if r.get("kind") == "count"]
+        trend_rows = [r for r in events_rows if r.get("kind") == "trend"]
+        page_rows = sorted(
+            ({**r, "page_errors": r.get("errors", 0)} for r in events_rows if r.get("kind") == "page"),
+            key=lambda r: int(r.get("page_rn") or 0),
+        )
+        counts = (
+            count_rows[0]
+            if count_rows
+            else {"beacons": 0, "pageviews": 0, "interactions": 0, "errors": 0, "sampled": 0}
+        )
+        if rum_stride > 1 and not counts["beacons"]:
+            return _rum_analytics_compute(
+                service,
+                start,
+                end,
+                filter_clauses,
+                filter_params,
+                prewhere_filters=prewhere_filters,
+                where_filters=where_filters,
+                errors_prewhere_filters=errors_prewhere_filters,
+                errors_where_filters=errors_where_filters,
+                allow_sampling=False,
+            )
+    else:
+        events = (
+            f"WITH events AS ("
+            f"SELECT event_timestamp, {identity} AS beacon_id, 'vitals' AS src, metric_name, metric_value, pathname, "
+            f"{_ROW_WEIGHT} AS w FROM rum_vitals_facts PREWHERE {vitals_prewhere}{vitals_where_clause} "
+            f"UNION ALL "
+            f"SELECT event_timestamp, {identity} AS beacon_id, 'errors' AS src, '' AS metric_name, "
+            f"CAST(NULL AS Nullable(Float64)) AS metric_value, pathname, {_ROW_WEIGHT} AS w "
+            f"FROM rum_error_facts PREWHERE {errors_prewhere}{errors_where_clause}) "
+        )
+        counts_sql = (
+            events + f"/* rum_analytics_counts */ SELECT {_weighted_beacons()} AS beacons, "
+            f"{_weighted_beacons(pageview)} AS pageviews, {_weighted_beacons(interaction)} AS interactions, "
+            f"{_weighted_beacons(is_error)} AS errors, countIf(w > 1) > 0 AS sampled FROM events"
+        )
+        trends_sql = (
+            events + f"/* rum_analytics_trends */ SELECT {bucket_sql} AS bucket, "
+            "quantileExactInclusiveOrNullIf(0.75)(metric_value, lower(metric_name) = 'lcp') AS lcp, "
+            "quantileExactInclusiveOrNullIf(0.75)(metric_value, lower(metric_name) = 'cls') AS cls, "
+            "quantileExactInclusiveOrNullIf(0.75)(metric_value, lower(metric_name) = 'fcp') AS fcp, "
+            "quantileExactInclusiveOrNullIf(0.75)(metric_value, lower(metric_name) = 'ttfb') AS ttfb, "
+            f"{_weighted_beacons(is_vital)} AS views, {_weighted_beacons(pageview)} AS pageviews, "
+            f"{_weighted_beacons(interaction)} AS interactions, {_weighted_beacons(is_error)} AS errors "
+            "FROM events GROUP BY bucket ORDER BY bucket"
+        )
+        pages_sql = (
+            events + "/* rum_analytics_pages */ SELECT pathname AS path, "
+            f"{_weighted_beacons(is_vital)} AS views, {_weighted_beacons(is_error)} AS page_errors, "
+            "avgOrNullIf(metric_value, metric_name = 'page_load') AS avg_load, "
+            "quantileExactInclusiveOrNullIf(0.75)(metric_value, lower(metric_name) = 'lcp') AS lcp, "
+            "quantileExactInclusiveOrNullIf(0.75)(metric_value, lower(metric_name) = 'cls') AS cls, "
+            "page_errors * 100.0 / nullIf(views + page_errors, 0) AS error_rate "
+            "FROM events GROUP BY pathname HAVING views > 0 ORDER BY error_rate DESC, avg_load DESC, path LIMIT 5"
+        )
+        queries = (
+            counts_sql,
+            vitals_sql,
+            environments_sql,
+            trends_sql,
+            pages_sql,
+            exceptions_sql,
+            slowest_sql,
+        )
+        with ThreadPoolExecutor(max_workers=7) as pool:
+            futs = [pool.submit(contextvars.copy_context().run, service.client.execute, q, params) for q in queries]
+            count_rows, rows, environment_rows, trend_rows, page_rows, error_rows, slowest_rows = (
+                f.result() for f in futs
+            )
+        counts = count_rows[0]
     no_data = False
     if not counts["beacons"]:
         any_vitals = " AND ".join(visible_fact_clauses("rum_vitals"))
         any_errors = " AND ".join(visible_fact_clauses("rum_errors"))
         any_data = service.client.execute(
             f"/* rum_analytics_any_data */ SELECT count() AS has_data FROM ("
-            f"(SELECT event_id FROM rum_vitals_facts WHERE {any_vitals} LIMIT 1) UNION ALL "
-            f"(SELECT event_id FROM rum_error_facts WHERE {any_errors} LIMIT 1))",
+            f"(SELECT event_id FROM rum_vitals_facts PREWHERE {any_vitals} LIMIT 1) UNION ALL "
+            f"(SELECT event_id FROM rum_error_facts PREWHERE {any_errors} LIMIT 1))",
             {"service_id": service.service_id},
         )
         no_data = not any_data[0]["has_data"]
@@ -259,7 +703,8 @@ def rum_analytics(
             devices[row["env_device"]] = int(row["beacons"])
 
     vitals: dict[str, Any] = {
-        m: {"p75": None, "distribution": {"good": 0, "needs_improvement": 0, "poor": 0}} for m in ("lcp", "cls", "inp")
+        m: {"p75": None, "distribution": {"good": 0, "needs_improvement": 0, "poor": 0}}
+        for m in ("lcp", "cls", "inp", "fcp", "ttfb")
     }
     vitals["fid"] = {"p75": None, "fcp": None, "ttfb": None}
 
@@ -271,19 +716,24 @@ def rum_analytics(
 
     for r in rows:
         m, p75 = r["metric_name"].lower(), r["p75"]
-        if m in ("lcp", "cls", "inp"):
+        if m in ("lcp", "cls", "inp", "fcp", "ttfb"):
             if p75 is None:
                 vitals[m]["p75"] = None
-            elif m == "lcp":
+            elif m in ("lcp", "fcp", "ttfb"):
                 vitals[m]["p75"] = seconds(p75)
             elif m == "cls":
                 vitals[m]["p75"] = round(p75, 3)
             else:
                 vitals[m]["p75"] = int(p75)
             if t := r["total"]:
-                good, poor = int(r["good"] * 100 / t), int(r["poor"] * 100 / t)
-                vitals[m]["distribution"] = {"good": good, "poor": poor, "needs_improvement": max(0, 100 - good - poor)}
-        elif m == "fid":
+                good = round(r["good"] * 100 / t, 2)
+                poor = round(r["poor"] * 100 / t, 2)
+                vitals[m]["distribution"] = {
+                    "good": good,
+                    "poor": poor,
+                    "needs_improvement": round(max(0.0, 100.0 - good - poor), 2),
+                }
+        if m == "fid":
             vitals["fid"]["p75"] = round(p75, 1) if p75 is not None else None
         elif m in ("fcp", "ttfb"):
             vitals["fid"][m] = seconds(p75)
@@ -296,10 +746,11 @@ def rum_analytics(
         trend_by_bucket[norm_dt] = row
 
     trends: dict[str, list[Any]] = {
-        k: [] for k in ("timestamps", "lcp", "cls", "error_rate", "pageviews", "interactions", "errors")
+        k: [] for k in ("timestamps", "lcp", "cls", "fcp", "ttfb", "error_rate", "pageviews", "interactions", "errors")
     }
     curr = start.replace(minute=0, second=0, microsecond=0)
-    target = end.replace(minute=0, second=0, microsecond=0)
+    end_incl = end - timedelta(microseconds=1) if end > start else end
+    target = end_incl.replace(minute=0, second=0, microsecond=0)
     step = timedelta(hours=1) if hourly else timedelta(days=1)
     if not hourly:
         curr, target = curr.replace(hour=0), target.replace(hour=0)
@@ -308,6 +759,8 @@ def rum_analytics(
         trends["timestamps"].append(curr.isoformat())
         trends["lcp"].append(seconds(bucket_row["lcp"]) if bucket_row else None)
         trends["cls"].append(round(bucket_row["cls"], 3) if bucket_row and bucket_row["cls"] is not None else None)
+        trends["fcp"].append(seconds(bucket_row.get("fcp")) if bucket_row else None)
+        trends["ttfb"].append(seconds(bucket_row.get("ttfb")) if bucket_row else None)
         denom = bucket_row["views"] + bucket_row["errors"] if bucket_row else 0
         trends["error_rate"].append(round(bucket_row["errors"] * 100.0 / denom, 2) if bucket_row and denom else None)
         for metric_key in ("pageviews", "interactions", "errors"):
@@ -316,28 +769,67 @@ def rum_analytics(
 
     worst_pages = [
         {
-            "path": row["path"],
+            "path": _decode_pct(row["path"]),
             "views": row["views"],
-            "avg_load_time": seconds(row["avg_load"] or 0.0),
+            "avg_load_time": seconds(row["avg_load"]),
             "lcp_p75": seconds(row["lcp"]),
             "cls_p75": round(row["cls"], 3) if row["cls"] is not None else None,
             "error_rate": round(row["error_rate"], 2) if row["error_rate"] is not None else 0.0,
         }
         for row in page_rows
     ]
+    slowest_urls = [
+        {"url": _decode_pct(row["k"]), **_shape_rum_resource_latency_fields(row)}
+        for row in slowest_rows
+        if row.get("kind") == "url" and row.get("k")
+    ]
+    from backend.repositories.utils.response_shaping.asn import (
+        format_asn_display_label,
+        parse_asn_int,
+        resolve_asn_names_map,
+    )
+
+    slowest_net_rows = [row for row in slowest_rows if row.get("kind") == "asn"]
+    raw_asns = [row.get("k") for row in slowest_net_rows if row.get("k")]
+    try:
+        asn_names = resolve_asn_names_map(service.service_id, raw_asns) if raw_asns else {}
+    except Exception:
+        asn_names = {}
+    slowest_networks = []
+    for row in slowest_net_rows:
+        raw_key = str(row.get("k") or "").strip()
+        if not raw_key:
+            continue
+        asn_int = parse_asn_int(raw_key)
+        asn_str = f"AS{asn_int}" if asn_int is not None else raw_key
+        label = format_asn_display_label(asn_int, asn_names) if asn_int is not None else asn_str
+        slowest_networks.append({"asn": asn_str, "label": label, **_shape_rum_resource_latency_fields(row)})
+    estimated = bool(counts.get("sampled"))
     result = {
         "is_mock": False,
         "no_data": no_data,
+        # True when any beacon in the window came from a sampled session: counts are estimates.
+        "estimated": estimated,
+        **(
+            {
+                "_approx": True,
+                "_approx_note": "Counts are inverse-probability estimates from sampled RUM sessions.",
+            }
+            if estimated
+            else {}
+        ),
         "beacon_count": int(counts["beacons"]),
         "pageview_count": int(counts["pageviews"]),
         "interaction_count": int(counts["interactions"]),
         "error_count": int(counts["errors"]),
         "vitals": vitals,
         "worst_pages": worst_pages,
+        "slowest_urls": slowest_urls,
+        "slowest_networks": slowest_networks,
         "errors": [
             {
-                "message": row["error_message"],
-                "file": row["error_file"] or "unknown.js",
+                "message": _decode_pct(row["error_message"]),
+                "file": _decode_pct(row["error_file"] or "unknown.js") or "unknown.js",
                 "line": int(row.get("error_line") or 0),
                 "col": int(row.get("error_col") or 0),
                 "count": row["count"],
@@ -354,6 +846,25 @@ def rum_analytics(
     return result
 
 
+def rum_beacons_by_date(service: HighScaleService, start_time: str | None, end_time: str | None) -> dict[str, int]:
+    """``{UTC date: distinct visible beacons}`` across vitals and errors in the inclusive window."""
+    start, end = parse_time_window(start_time, end_time, utc=True, now=datetime.now(UTC))
+    if end < start:
+        raise ValueError("RUM end time precedes start time")
+    window = ["event_timestamp >= {start:DateTime64(3, 'UTC')}", "event_timestamp <= {end:DateTime64(3, 'UTC')}"]
+    where_vitals = " AND ".join([*visible_fact_clauses("rum_vitals"), *window, _PAGE_VITALS])
+    where_errors = " AND ".join([*visible_fact_clauses("rum_errors"), *window])
+    rows = service.client.execute(
+        f"WITH events AS (SELECT event_timestamp, {_BEACON_IDENTITY} AS beacon_id FROM rum_vitals_facts "
+        f"WHERE {where_vitals} UNION ALL SELECT event_timestamp, {_BEACON_IDENTITY} AS beacon_id "
+        f"FROM rum_error_facts WHERE {where_errors}) "
+        "/* rum_beacons_by_date */ SELECT toString(toDate(event_timestamp, 'UTC')) AS date, "
+        "uniqExact(beacon_id) AS beacons FROM events GROUP BY date ORDER BY date",
+        {"service_id": service.service_id, "start": start, "end": end},
+    )
+    return {str(row["date"]): int(row["beacons"]) for row in rows}
+
+
 def _ttfb_ms(value: Any) -> int | None:
     """Beacons report TTFB in seconds or milliseconds; the live feed always shows whole milliseconds."""
     if value is None:
@@ -367,6 +878,42 @@ def _ttfb_ms(value: Any) -> int | None:
     return int(number * 1000) if number < 15 else int(number)
 
 
+_HEX_REQ_ID_RE = _re.compile(r"^[0-9a-fA-F]{24,}$")
+
+
+def _needs_nav_rid_backfill(raw_req_id: Any) -> bool:
+    val = str(raw_req_id or "").strip()
+    return not val or bool(_HEX_REQ_ID_RE.fullmatch(val))
+
+
+def _ts_diff_seconds(a: Any, b: Any) -> float:
+    if isinstance(a, datetime) and isinstance(b, datetime):
+        da = a if a.tzinfo is not None else a.replace(tzinfo=UTC)
+        db = b if b.tzinfo is not None else b.replace(tzinfo=UTC)
+        return abs((da - db).total_seconds())
+    return float("inf")
+
+
+def _match_nav_req_id(row: Mapping[str, Any], nav_candidates: list[dict[str, Any]]) -> str | None:
+    path = _decode_pct(row.get("pathname") or "/") or "/"
+    cid = str(row.get("cid") or "")
+    ts = row.get("timestamp")
+    best_rid: str | None = None
+    best_diff = float("inf")
+    for nav in nav_candidates:
+        if nav["path"] != path:
+            continue
+        if cid and nav["cid"] and cid != nav["cid"]:
+            continue
+        diff = _ts_diff_seconds(nav["ts"], ts)
+        if not cid and diff > 0:
+            continue
+        if diff < best_diff:
+            best_diff = diff
+            best_rid = nav["req_id"]
+    return best_rid
+
+
 def rum_live_events(
     service: HighScaleService,
     start_time: str | None,
@@ -375,21 +922,83 @@ def rum_live_events(
     filters: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     start_dt, end_dt = parse_time_window(start_time, end_time, now=datetime.now(UTC))
-    filter_clauses, filter_params = _filter_clauses(filters)
-    window = ["event_timestamp >= {start_time:DateTime64(3)}", "event_timestamp <= {end_time:DateTime64(3)}"]
+    vitals_clauses, vitals_params = _filter_clauses(filters, dataset="vitals")
+    errors_clauses, errors_params = _filter_clauses(filters, dataset="errors")
+    filter_params = {**vitals_params, **errors_params}
+    is_real_ch = is_real_clickhouse_client(service.client)
+    memo_key: str | None = None
+    if _HS_RUM_CACHE_TTL > 0 and is_real_ch and start_time is not None and end_time is not None:
+        digest = digest_cache_key(
+            {
+                "ep": "hs_rum_live_events",
+                "cid": client_cache_token(service.client),
+                "s": normalize_cache_bound(start_time),
+                "e": normalize_cache_bound(end_time),
+                "l": int(limit),
+                "f": sorted((str(k), v) for k, v in (filters or {}).items()),
+            },
+            {"name": service.service_id, "service_id": service.service_id},
+        )
+        memo_key = f"{service.service_id}:{digest}"
+        if (cached := _rum_memo.get_with_telemetry(memo_key)) is not None:
+            return list(cached.get("events", []))
+
+    def _compute() -> dict[str, Any]:
+        if memo_key is not None and (cached_inner := _rum_memo.get_with_telemetry(memo_key)) is not None:
+            return cached_inner
+        events = _rum_live_events_compute(
+            service,
+            start_dt,
+            end_dt,
+            limit,
+            vitals_clauses,
+            filter_params,
+            errors_filter_clauses=errors_clauses,
+        )
+        payload = {"events": events}
+        if memo_key is not None:
+            _rum_memo.put(memo_key, payload)
+        return payload
+
+    if memo_key is not None:
+        return list(_rum_memo.coalesce(f"hs_rum_live:{memo_key}", _compute).get("events", []))
+    return _compute()["events"]
+
+
+def _rum_live_events_compute(
+    service: HighScaleService,
+    start_dt: datetime,
+    end_dt: datetime,
+    limit: int,
+    filter_clauses: list[str],
+    filter_params: dict[str, Any],
+    *,
+    errors_filter_clauses: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    window = ["event_timestamp >= {start_time:DateTime64(3)}", "event_timestamp < {end_time:DateTime64(3)}"]
 
     def scope(domain: str) -> str:
-        return " AND ".join([*visible_fact_clauses(domain), *window, *filter_clauses])
+        clauses = (
+            errors_filter_clauses if (domain == "rum_errors" and errors_filter_clauses is not None) else filter_clauses
+        )
+        return " AND ".join([*visible_fact_clauses(domain), *window, *clauses])
 
     query = (
         f"/* rum_live_events */ SELECT * FROM ("
-        f"SELECT * FROM (SELECT event_timestamp AS timestamp, 'pageview' AS type, pathname, metric_name, "
-        f"metric_value, metric_rating, browser, os, device, client_id AS cid, toString(request_event_id) AS req_id, "
-        f"'' AS error_message, city, region, country, pop, tls, ttfb FROM rum_vitals_facts WHERE {scope('rum_vitals')} "
+        f"SELECT * FROM (SELECT event_timestamp AS timestamp, "
+        f"if(metric_name = 'ttlb', 'resource', 'pageview') AS type, "
+        f"if(metric_name = 'ttlb' AND resource_url != '', resource_url, pathname) AS pathname, "
+        f"metric_name, metric_value, metric_rating, browser, os, device, client_id AS cid, "
+        f"coalesce(nullIf(req_id, ''), coalesce(toString(request_event_id), '')) AS req_id, "
+        f"resource_url, "
+        f"'' AS error_message, city, region, country, pop, tls, ttfb FROM rum_vitals_facts "
+        f"WHERE {scope('rum_vitals')} "
         f"ORDER BY event_timestamp DESC LIMIT {{limit:UInt32}}) UNION ALL "
         f"SELECT * FROM (SELECT event_timestamp AS timestamp, 'error' AS type, pathname, '' AS metric_name, "
         f"CAST(NULL AS Nullable(Float64)) AS metric_value, '' AS metric_rating, browser, os, device, "
-        f"client_id AS cid, toString(request_event_id) AS req_id, error_message, city, region, country, pop, tls, ttfb "
+        f"client_id AS cid, coalesce(nullIf(req_id, ''), coalesce(toString(request_event_id), '')) AS req_id, "
+        f"'' AS resource_url, "
+        f"error_message, city, region, country, pop, tls, ttfb "
         f"FROM rum_error_facts WHERE {scope('rum_errors')} ORDER BY event_timestamp DESC LIMIT {{limit:UInt32}})"
         f")\n    ORDER BY timestamp DESC LIMIT {{limit:UInt32}}"
     )
@@ -399,6 +1008,62 @@ def rum_live_events(
     )
 
     from backend.utils.pop_utils import clean_edge_meta_str, resolve_pop_geo_fallback
+
+    nav_candidates: list[dict[str, Any]] = []
+    for d in res:
+        if d.get("type") == "resource":
+            cand_rid = str(d.get("req_id") or "").strip()
+            res_url = _decode_pct(d.get("resource_url") or "")
+            path = _decode_pct(d.get("pathname") or "/") or "/"
+            if cand_rid and res_url and res_url == path:
+                nav_candidates.append(
+                    {"ts": d.get("timestamp"), "cid": str(d.get("cid") or ""), "path": path, "req_id": cand_rid}
+                )
+    unresolved: list[dict[str, Any]] = []
+    for d in res:
+        if d.get("type", "pageview") != "resource" and _needs_nav_rid_backfill(d.get("req_id")):
+            matched = _match_nav_req_id(d, nav_candidates)
+            if matched:
+                d["req_id"] = matched
+            else:
+                unresolved.append(d)
+    if unresolved:
+        timestamps = [
+            ts if ts.tzinfo is not None else ts.replace(tzinfo=UTC)
+            for d in unresolved
+            if isinstance((ts := d.get("timestamp")), datetime)
+        ]
+        if timestamps:
+            min_ts = min(timestamps)
+            max_ts = max(timestamps)
+            fetched_nav = service.client.execute(
+                f"/* rum_live_events_nav_rid */ SELECT event_timestamp AS timestamp, client_id AS cid, "
+                f"pathname, req_id FROM rum_vitals_facts PREWHERE {' AND '.join(visible_fact_clauses('rum_vitals'))} "
+                f"AND event_timestamp >= {{nav_start:DateTime64(3, 'UTC')}} "
+                f"AND event_timestamp <= {{nav_end:DateTime64(3, 'UTC')}} "
+                f"AND metric_name = 'ttlb' AND req_id != '' AND resource_url = pathname "
+                f"ORDER BY event_timestamp DESC LIMIT 500",
+                {
+                    "service_id": service.service_id,
+                    "nav_start": min_ts - timedelta(minutes=5),
+                    "nav_end": max_ts + timedelta(minutes=1),
+                },
+            )
+            extra_candidates = [
+                {
+                    "ts": nav.get("timestamp"),
+                    "cid": str(nav.get("cid") or ""),
+                    "path": _decode_pct(nav.get("pathname") or "/") or "/",
+                    "req_id": str(nav.get("req_id") or "").strip(),
+                }
+                for nav in fetched_nav
+                if str(nav.get("req_id") or "").strip()
+            ]
+            if extra_candidates:
+                for d in unresolved:
+                    matched = _match_nav_req_id(d, extra_candidates)
+                    if matched:
+                        d["req_id"] = matched
 
     cid_ttfb: dict[str, int] = {}
     for d in res:
@@ -414,7 +1079,7 @@ def rum_live_events(
     for d in res:
         etype = d.get("type", "pageview")
         mname, mrating, mval = d.get("metric_name"), d.get("metric_rating"), d.get("metric_value")
-        path = d.get("pathname") or "/"
+        path = _decode_pct(d.get("pathname") or "/") or "/"
         browser = clean_edge_meta_str(d.get("browser")) or "Unknown"
         os_name = clean_edge_meta_str(d.get("os")) or "Unknown"
         device_name = clean_edge_meta_str(d.get("device")) or "Unknown"
@@ -428,6 +1093,8 @@ def rum_live_events(
             ttfb_ms = _ttfb_ms(mval)
         if ttfb_ms is None and d.get("cid") and str(d.get("cid")) in cid_ttfb:
             ttfb_ms = cid_ttfb[str(d.get("cid"))]
+        res_url = _decode_pct(d.get("resource_url") or "")
+        req_id = str(d.get("req_id") or "")
         meta = {
             "browser": {"name": browser},
             "os": {"name": os_name},
@@ -436,7 +1103,8 @@ def rum_live_events(
         }
         context = {
             "cid": d.get("cid"),
-            "req_id": d.get("req_id"),
+            "req_id": req_id,
+            "resource_url": res_url,
             "city": city_c or "Unknown",
             "region": region_c or "Unknown",
             "country": country_c or "Unknown",
@@ -445,11 +1113,20 @@ def rum_live_events(
             "ttfb": ttfb_ms,
         }
         if etype == "error":
-            desc = d.get("error_message") or "JS Error"
+            desc = _decode_pct(d.get("error_message") or "JS Error") or "JS Error"
             raw_log: dict[str, Any] = {
                 "meta": meta,
                 "measurements": [],
                 "exceptions": [{"type": "Error", "value": desc}],
+                **context,
+            }
+        elif etype == "resource":
+            ms_label = f"{round(float(mval))}ms" if mval is not None else "—"
+            desc = f"Resource TTLB: {ms_label}"
+            raw_log = {
+                "meta": meta,
+                "measurements": [{"type": "resource-timing", "values": {"ttlb": mval}, "url": res_url or path}],
+                "exceptions": [],
                 **context,
             }
         else:
@@ -471,10 +1148,258 @@ def rum_live_events(
                 "desc": desc,
                 "browser": browser,
                 "os": os_name,
+                "req_id": req_id or None,
+                "resource_url": res_url or None,
+                "metric_name": mname or None,
+                "metric_value": float(mval) if mval is not None else None,
                 "raw_log": raw_log,
             }
         )
     return events
+
+
+def rum_request_log(
+    service: HighScaleService,
+    req_id: str,
+    timestamp: str | None = None,
+) -> dict[str, Any]:
+    """Look up the matching edge request log row by ``_cf_rid`` for a RUM event."""
+    clean_rid = req_id.strip()
+    if not clean_rid or len(clean_rid) > 128 or any(ch.isspace() or ord(ch) < 32 for ch in clean_rid):
+        raise ValueError("Invalid request ID")
+
+    params: dict[str, Any] = {"service_id": service.service_id, "req_id": clean_rid}
+    clauses = [*visible_fact_clauses("request"), "_cf_rid = {req_id:String}"]
+    if timestamp:
+        start_dt, end_dt = parse_time_window(timestamp, timestamp, utc=True, now=datetime.now(UTC))
+        params["start"] = start_dt - timedelta(hours=2)
+        params["end"] = end_dt + timedelta(hours=2)
+    else:
+        now = datetime.now(UTC)
+        params["start"] = now - timedelta(days=7)
+        params["end"] = now + timedelta(hours=1)
+    clauses.append("event_timestamp >= {start:DateTime64(3, 'UTC')}")
+    clauses.append("event_timestamp < {end:DateTime64(3, 'UTC')}")
+
+    sql = (
+        "/* rum_request_log */ SELECT "
+        "event_timestamp AS timestamp, _cf_rid AS rid, _cf_method AS method, url, _cf_host AS host, "
+        "toInt64OrNull(nullIf(_cf_status, '')) AS status, _cf_cache AS cache, _cf_pop AS pop, "
+        "country, _cf_city AS city, _cf_region AS region, _cf_asn AS asn, "
+        "toFloat64OrNull(nullIf(_cf_elapsed, '')) / 1000.0 AS elapsed_ms, "
+        "toFloat64OrNull(nullIf(_cf_ttfb, '')) * 1000.0 AS ttfb_ms, "
+        "toInt64OrNull(nullIf(_cf_resp_bytes, '')) AS resp_bytes, "
+        "client_ip, _cf_ua AS ua, _cf_proto AS proto, _cf_tls AS tls "
+        f"FROM request_facts WHERE {' AND '.join(clauses)} "
+        "ORDER BY event_timestamp DESC LIMIT 1"
+    )
+    rows = service.client.execute(sql, params)
+    if not rows:
+        return {"found": False, "req_id": clean_rid, "request": None}
+    row = dict(rows[0])
+    row["timestamp"] = _iso(row.get("timestamp"))
+    if row.get("elapsed_ms") is not None:
+        row["elapsed_ms"] = round(float(row["elapsed_ms"]), 2)
+    if row.get("ttfb_ms") is not None:
+        row["ttfb_ms"] = round(float(row["ttfb_ms"]), 2)
+    return {"found": True, "req_id": clean_rid, "request": row}
+
+
+def _safe_float(val: Any) -> float | None:
+    if val is None or val == "":
+        return None
+    try:
+        num = float(val)
+        return num if num == num else None
+    except (TypeError, ValueError):
+        return None
+
+
+def hs_rum_waterfall(
+    service: HighScaleService,
+    rid: str | None = None,
+    trace_id: str | None = None,
+    edge_sid: str | None = None,
+    url: str | None = None,
+    timestamp: str | None = None,
+) -> dict[str, Any]:
+    """Fetch interleaved span timeline and related data for a RUM waterfall."""
+    if not (rid or trace_id or edge_sid or (url and timestamp)):
+        raise ValueError("Must provide rid, trace_id, edge_sid, or url+timestamp")
+
+    params: dict[str, Any] = {"service_id": service.service_id}
+    if timestamp:
+        start_dt, end_dt = parse_time_window(timestamp, timestamp, utc=True, now=datetime.now(UTC))
+        params["start"] = start_dt - timedelta(minutes=5)
+        params["end"] = end_dt + timedelta(minutes=5)
+    else:
+        now = datetime.now(UTC)
+        params["start"] = now - timedelta(hours=24)
+        params["end"] = now + timedelta(minutes=5)
+
+    req_filters: list[str] = [
+        *visible_fact_clauses("request"),
+        "event_timestamp >= {start:DateTime64(3, 'UTC')}",
+        "event_timestamp < {end:DateTime64(3, 'UTC')}",
+    ]
+    rum_v_filters: list[str] = [
+        *visible_fact_clauses("rum_vitals"),
+        "event_timestamp >= {start:DateTime64(3, 'UTC')}",
+        "event_timestamp < {end:DateTime64(3, 'UTC')}",
+    ]
+    rum_e_filters: list[str] = [
+        *visible_fact_clauses("rum_errors"),
+        "event_timestamp >= {start:DateTime64(3, 'UTC')}",
+        "event_timestamp < {end:DateTime64(3, 'UTC')}",
+    ]
+
+    if rid:
+        params["rid"] = rid.strip()
+        req_filters.append("_cf_rid = {rid:String}")
+        rum_v_filters.append("req_id = {rid:String}")
+        rum_e_filters.append("req_id = {rid:String}")
+    if trace_id:
+        params["trace_id"] = trace_id.strip()
+        req_filters.append("_cf_trace_id = {trace_id:String}")
+        rum_v_filters.append("trace_id = {trace_id:String}")
+        rum_e_filters.append("trace_id = {trace_id:String}")
+    if edge_sid:
+        params["edge_sid"] = edge_sid.strip()
+        req_filters.append("_cf_edge_sid = {edge_sid:String}")
+        rum_v_filters.append("edge_sid = {edge_sid:String}")
+        rum_e_filters.append("edge_sid = {edge_sid:String}")
+    if url and not (rid or trace_id or edge_sid):
+        params["url_val"] = url
+        req_filters.append("url = {url_val:String}")
+        rum_v_filters.append("pathname = {url_val:String}")
+        rum_e_filters.append("pathname = {url_val:String}")
+
+    req_sql = (
+        "/* rum_waterfall_req */ SELECT "
+        "event_timestamp AS timestamp, _cf_rid AS rid, _cf_trace_id AS trace_id, "
+        "_cf_edge_sid AS edge_sid, _cf_method AS method, url, _cf_host AS host, "
+        "toInt64OrNull(nullIf(_cf_status, '')) AS status, _cf_cache AS cache, _cf_pop AS pop, "
+        "toFloat64OrNull(nullIf(_cf_elapsed, '')) / 1000.0 AS elapsed_ms, "
+        "toFloat64OrNull(nullIf(_cf_ttfb, '')) * 1000.0 AS ttfb_ms, "
+        "toFloat64OrNull(nullIf(custom_fields['ottfb'], '')) / 1000.0 AS origin_ttfb_ms, "
+        "toFloat64OrNull(nullIf(custom_fields['ottlb'], '')) / 1000.0 AS origin_ttlb_ms, "
+        "client_ip, custom_fields['cmcd_bl'] AS cmcd_bl, custom_fields['cmcd_br'] AS cmcd_br, "
+        "custom_fields['cmcd_ot'] AS cmcd_ot, custom_fields['cmcd_sf'] AS cmcd_sf "
+        f"FROM request_facts PREWHERE {' AND '.join(req_filters)} "
+        "ORDER BY event_timestamp ASC LIMIT 10"
+    )
+    vitals_sql = (
+        "/* rum_waterfall_vitals */ SELECT event_timestamp AS timestamp, req_id, trace_id, edge_sid, "
+        "pathname, metric_name, metric_value, metric_rating, ttfb "
+        f"FROM rum_vitals_facts PREWHERE {' AND '.join(rum_v_filters)} "
+        "ORDER BY event_timestamp ASC LIMIT 100"
+    )
+    errors_sql = (
+        "/* rum_waterfall_errors */ SELECT event_timestamp AS timestamp, req_id, trace_id, edge_sid, "
+        "pathname, error_message, error_file, error_line, error_col "
+        f"FROM rum_error_facts PREWHERE {' AND '.join(rum_e_filters)} "
+        "ORDER BY event_timestamp ASC LIMIT 50"
+    )
+
+    req_rows = service.client.execute(req_sql, params) or []
+    vital_rows = service.client.execute(vitals_sql, params) or []
+    error_rows = service.client.execute(errors_sql, params) or []
+
+    if not req_rows and not vital_rows and not error_rows:
+        return {"found": False, "waterfall": None}
+
+    first_req = dict(req_rows[0]) if req_rows else {}
+    spans: list[dict[str, Any]] = []
+    for row in req_rows:
+        elapsed_ms = _safe_float(row.get("elapsed_ms")) or 0.0
+        ttfb_ms = _safe_float(row.get("ttfb_ms"))
+        origin_ttlb_ms = _safe_float(row.get("origin_ttlb_ms"))
+        pop = str(row.get("pop") or "edge")
+        cache = str(row.get("cache") or "")
+        spans.append(
+            {
+                "name": f"Edge {row.get('method') or 'GET'} ({pop}) [{cache or 'UNKNOWN'}]",
+                "category": "edge",
+                "start_ms": 0.0,
+                "duration_ms": round(elapsed_ms, 2),
+                "status": row.get("status"),
+                "url": row.get("url"),
+                "client_ip": row.get("client_ip"),
+            }
+        )
+        if ttfb_ms is not None and ttfb_ms > 0:
+            spans.append(
+                {
+                    "name": "Edge TTFB",
+                    "category": "ttfb",
+                    "start_ms": 0.0,
+                    "duration_ms": round(ttfb_ms, 2),
+                }
+            )
+        if origin_ttlb_ms is not None and origin_ttlb_ms > 0:
+            spans.append(
+                {
+                    "name": "Origin Fetch",
+                    "category": "origin",
+                    "start_ms": round(ttfb_ms or 0.0, 2),
+                    "duration_ms": round(origin_ttlb_ms, 2),
+                }
+            )
+
+    vitals: dict[str, Any] = {}
+    for v in vital_rows:
+        mname = str(v.get("metric_name") or "").strip()
+        mval = _safe_float(v.get("metric_value"))
+        if not mname or mval is None:
+            continue
+        vitals[mname.lower()] = {
+            "value": round(mval, 2),
+            "rating": v.get("metric_rating"),
+            "timestamp": _iso(v.get("timestamp")),
+        }
+        if mname.lower() in ("page_load", "ttfb", "fcp", "lcp", "inp"):
+            spans.append(
+                {
+                    "name": f"RUM {mname.upper()}",
+                    "category": "rum",
+                    "start_ms": 0.0,
+                    "duration_ms": round(mval, 2),
+                }
+            )
+
+    errors = [
+        {
+            "timestamp": _iso(e.get("timestamp")),
+            "message": str(e.get("error_message") or ""),
+            "file": str(e.get("error_file") or ""),
+            "line": e.get("error_line"),
+            "col": e.get("error_col"),
+        }
+        for e in error_rows
+    ]
+
+    cmcd = {
+        k.removeprefix("cmcd_"): first_req[k]
+        for k in ("cmcd_bl", "cmcd_br", "cmcd_ot", "cmcd_sf")
+        if first_req.get(k) not in (None, "")
+    }
+
+    resolved_rid = rid or first_req.get("rid") or (vital_rows[0].get("req_id") if vital_rows else None)
+    resolved_trace = trace_id or first_req.get("trace_id") or (vital_rows[0].get("trace_id") if vital_rows else None)
+    resolved_sid = edge_sid or first_req.get("edge_sid") or (vital_rows[0].get("edge_sid") if vital_rows else None)
+
+    return {
+        "found": True,
+        "waterfall": {
+            "rid": resolved_rid or None,
+            "trace_id": resolved_trace or None,
+            "edge_sid": resolved_sid or None,
+            "spans": spans,
+            "errors": errors,
+            "vitals": vitals,
+            "cmcd": cmcd,
+        },
+    }
 
 
 rum_events = rum_live_events

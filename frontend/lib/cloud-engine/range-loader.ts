@@ -1,0 +1,832 @@
+import { ALL_TABLE_FIELDS, getDuckDBEngine, type DuckDBReadContext } from "./dashboard/duckdb";
+import type { CustomField } from "./dashboard/summaries";
+import { fetchManifest, type ManifestFile } from "./dashboard/manifest";
+import { IncompleteManifestError, ManifestRequestError } from "./dashboard/catalog-manifest";
+import {
+  browserSource,
+  dashboardCacheScope,
+  dashboardManifestCacheScope,
+  type DerivedFile,
+} from "./dashboard/sources";
+import {
+  assembleProjectedParquet, fetchProjectedRanges, filterRowGroupFilter, planParquetProjection, readParquetFooter,
+  readsWholeFirst, readWholeParquetFooter, requireAnyColumnsRowGroupFilter, shouldFallbackToWhole, timestampRowGroupFilter,
+  type ParquetFooter, type ParquetProjection, type RowGroupFilterPredicate,
+} from "./dashboard/parquet-projection";
+import { effectiveProjectedColumnCount, prefersWholeForWideProjection, wholeFileIdentity } from "./dashboard/projected-read";
+import { beginCloudLoading } from "./loading-progress";
+import { fetchLanes, rawLaneForBytes } from "./fetch-lanes";
+import { O2BFDecoder } from "./bloom-sidecar";
+import { CloudBudgetError, MAX_REGISTERED_BYTES, type CloudBudgetDetail } from "./dashboard/budget";
+
+const MAX_RANGE_FILES = 256;
+// RUM window files are a few KiB each and the open hour's stay loose until they age into a
+// compact, so a day lists more of them than the request table does; the byte budget, not the file
+// count, bounds that scan.
+const MAX_RUM_RANGE_FILES = 2048;
+const MAX_RANGE_BYTES = MAX_REGISTERED_BYTES;
+const PREFETCH_CONCURRENCY = 6;
+// Projected ranges are mostly a few KiB, so their round trips, not bandwidth, bound a cold load.
+const RANGE_CONCURRENCY = 16;
+const source = browserSource("");
+const requestReads = new WeakMap<Request, DuckDBReadContext>();
+const activeRangeDownloads = new Set<AbortController>();
+
+type ProjectedBuild = {
+  bytes: ArrayBuffer;
+  cached: boolean;
+  downloaded?: number;
+  presentColumns?: string[];
+};
+
+type SharedFlight<T> = {
+  controller: AbortController;
+  waiters: number;
+  settled: boolean;
+  activeCanPersist: Set<() => boolean>;
+  promise: Promise<T>;
+};
+
+let rangeLoaderEpoch = 0;
+let rangeSlots = RANGE_CONCURRENCY;
+const rangeWaiting: (() => void)[] = [];
+const activeFlightControllers = new Set<AbortController>();
+const inflightFooters = new Map<string, SharedFlight<ParquetFooter>>();
+const inflightProjections = new Map<string, SharedFlight<ProjectedBuild>>();
+
+async function inRangeSlot<T>(
+  flightSignal: AbortSignal,
+  read: () => Promise<T>,
+  lane: "raw" | "large" = "raw",
+): Promise<T> {
+  flightSignal.throwIfAborted();
+  if (rangeSlots === 0) {
+    await new Promise<void>((resolve, reject) => {
+      const wake = () => {
+        flightSignal.removeEventListener("abort", onAbort);
+        resolve();
+      };
+      const onAbort = () => {
+        const idx = rangeWaiting.indexOf(wake);
+        if (idx !== -1) rangeWaiting.splice(idx, 1);
+        reject(flightSignal.reason);
+      };
+      flightSignal.addEventListener("abort", onAbort, { once: true });
+      rangeWaiting.push(wake);
+    });
+  } else {
+    rangeSlots--;
+  }
+  try {
+    return await fetchLanes.run(lane, () => {
+      flightSignal.throwIfAborted();
+      return read();
+    }, flightSignal);
+  } finally {
+    const next = rangeWaiting.shift();
+    if (next) next();
+    else rangeSlots++;
+  }
+}
+
+function runSharedFlight<T>(
+  flights: Map<string, SharedFlight<T>>,
+  key: string,
+  signal: AbortSignal,
+  canPersistWaiter: () => boolean,
+  start: (sharedSignal: AbortSignal, canPersist: () => boolean) => Promise<T>,
+): Promise<T> {
+  signal.throwIfAborted();
+  let shared = flights.get(key);
+  if (!shared || shared.settled || shared.controller.signal.aborted) {
+    const controller = new AbortController();
+    const startEpoch = rangeLoaderEpoch;
+    const activeCanPersist = new Set<() => boolean>();
+    activeFlightControllers.add(controller);
+    const created: SharedFlight<T> = {
+      controller,
+      waiters: 0,
+      settled: false,
+      activeCanPersist,
+      promise: undefined as unknown as Promise<T>,
+    };
+    const canPersist = () =>
+      !controller.signal.aborted
+      && startEpoch === rangeLoaderEpoch
+      && [...activeCanPersist].some((fn) => fn());
+    created.promise = start(controller.signal, canPersist).finally(() => {
+      created.settled = true;
+      activeFlightControllers.delete(controller);
+      if (flights.get(key) === created) flights.delete(key);
+    });
+    created.promise.catch(() => {});
+    flights.set(key, created);
+    shared = created;
+  }
+  const active = shared;
+  active.waiters += 1;
+  active.activeCanPersist.add(canPersistWaiter);
+  let left = false;
+  const leave = (abortReason?: unknown) => {
+    if (left) return;
+    left = true;
+    active.waiters -= 1;
+    active.activeCanPersist.delete(canPersistWaiter);
+    if (active.waiters === 0 && !active.settled) {
+      active.controller.abort(
+        abortReason ?? new DOMException("The operation was aborted.", "AbortError"),
+      );
+    }
+  };
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      leave(signal.reason);
+      reject(signal.reason);
+    };
+    if (signal.aborted) {
+      onAbort();
+      return;
+    }
+    signal.addEventListener("abort", onAbort, { once: true });
+    active.promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        leave();
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        leave();
+        reject(error);
+      },
+    );
+  });
+}
+
+export { CloudBudgetError, type CloudBudgetDetail };
+
+export function formatBudgetAmount(unit: CloudBudgetDetail["unit"], amount: number): string {
+  return unit === "files" ? `${amount} files` : `${(amount / (1024 * 1024)).toFixed(1)} MiB`;
+}
+
+function overBudget(detail: CloudBudgetDetail): CloudBudgetError {
+  return new CloudBudgetError(`Cloud query range needs ${formatBudgetAmount(detail.unit, detail.needed)} but the browser scan budget is ${
+    formatBudgetAmount(detail.unit, detail.limit)}; choose a shorter time range`, detail);
+}
+
+/**
+ * The Cloud file source the range loader reads through, scoped to a service
+ * when one is named; its cache scope follows the signed-in identity.
+ */
+export function cloudFileSource(serviceId?: string) {
+  const scoped = serviceId ? source.withOptions({ serviceId }) : source;
+  return { ...scoped, cacheScope: `${dashboardCacheScope()}:${serviceId ?? ""}` };
+}
+
+export function resetRangeLoaderCache(): void {
+  rangeLoaderEpoch += 1;
+  for (const downloads of activeRangeDownloads) {
+    downloads.abort(new DOMException("The operation was aborted.", "AbortError"));
+  }
+  activeRangeDownloads.clear();
+  for (const controller of activeFlightControllers) {
+    controller.abort(new DOMException("The operation was aborted.", "AbortError"));
+  }
+  activeFlightControllers.clear();
+  inflightFooters.clear();
+  inflightProjections.clear();
+  source.clearMemoryCache?.();
+}
+
+export function scopedFetchJson(serviceId?: string) {
+  if (!serviceId) return source.fetchJson;
+  return Object.assign(
+    (path: string, signal?: AbortSignal) => {
+      const url = new URL(path, globalThis.location?.origin ?? "http://localhost");
+      url.searchParams.set("service_id", serviceId);
+      return source.fetchJson(`${url.pathname}${url.search}`, signal);
+    },
+    { manifestCacheScope: () => dashboardManifestCacheScope("", serviceId) },
+  );
+}
+
+const fileIdentity = (scope: string, serviceId: string | undefined, dataset: string, file: ManifestFile) =>
+  [scope, serviceId ?? "", dataset, file.key, file.etag ?? "", file.size, file.schema_version ?? ""];
+
+type FileSource = ReturnType<typeof source.withOptions>;
+
+/**
+ * A file's Parquet footer. Footers persist under the file's own identity, so
+ * any projection of it, and a schema-only read, reuse them. `check` runs after
+ * every await; `canPersist` gates writing a freshly read footer.
+ */
+async function readPersistedFooter(
+  fileSource: FileSource,
+  file: { key: string; size: number; footerKey: string },
+  fetchRange: (start: number, end: number) => Promise<ArrayBuffer>,
+  check: () => void,
+  canPersist: () => boolean,
+) {
+  check();
+  const cached = await fileSource.readDerivedFile(file.key, file.footerKey);
+  check();
+  const tailStart = cached ? Number(cached.meta) : NaN;
+  const tail = cached && Number.isSafeInteger(tailStart) && tailStart >= 0
+    ? { start: tailStart, bytes: await cached.bytes() } : null;
+  check();
+  const footer = await readParquetFooter(file.size, (start, end) =>
+    tail && start >= tail.start && end <= tail.start + tail.bytes.byteLength
+      ? Promise.resolve(tail.bytes.slice(start - tail.start, end - tail.start)) : fetchRange(start, end));
+  check();
+  if (!tail && footer.tail && canPersist()) {
+    void fileSource.writeDerivedFile(file.key, file.footerKey, footer.tail.bytes, String(footer.tail.start));
+  }
+  return footer;
+}
+
+export function bindCloudReadContext(request: Request, context: DuckDBReadContext): Request {
+  requestReads.set(request, context);
+  return request;
+}
+
+export function cloudReadContext(request: Request): DuckDBReadContext {
+  const context = requestReads.get(request) ?? getDuckDBEngine().readContext();
+  context.assertCurrent();
+  return context;
+}
+
+export async function ensureCloudRange(
+  from: string,
+  to: string,
+  signal: AbortSignal,
+  datasets: readonly string[] = ["request"],
+  options: {
+    serviceId?: string;
+    customFields?: readonly CustomField[];
+    rumTables?: readonly ("vitals" | "errors")[];
+    /**
+     * Loads only these request columns, read as byte ranges, and budgets the
+     * range on their footer-measured bytes (at most `maxBytes`, capped at and
+     * defaulting to what DuckDB can register) instead of whole-file sizes. Files a listing from
+     * `wider.from` to the range end would include also load `wider.columns`,
+     * so they share the cache entries of an earlier load of that range.
+     */
+    projection?: {
+      columns: readonly string[];
+      /** Skip files whose schema has none of these columns without downloading their data ranges. */
+      requireAnyColumns?: readonly string[];
+      /** Exact-value include/exclude filters used to prune non-matching Parquet row groups via footer statistics. */
+      filters?: readonly RowGroupFilterPredicate[];
+      /** Fetch files up to this size whole-first when total candidates fit `byteLimit`, avoiding footer probes and range fan-out across multi-pass scans (e.g. /sessions). */
+      preferWholeUpToBytes?: number;
+      maxBytes?: number;
+      maxFiles?: number;
+      wider?: { from: string; columns: readonly string[] };
+    };
+  } = {},
+): Promise<DuckDBReadContext> {
+  const projection = options.projection;
+  if (projection && datasets.some((dataset) => dataset !== "request"))
+    throw new Error("Cloud column projection applies to request files only");
+  const projectedColumns = projection ? new Set(projection.columns) : null;
+  const requiredAnyColumns = projection?.requireAnyColumns?.length ? new Set(projection.requireAnyColumns) : null;
+  const wider = projection?.wider;
+  const widerColumns = wider ? new Set([...projection.columns, ...wider.columns]) : null;
+  // The same second-floored bound as the listing below.
+  const widerFromMs = wider ? Math.floor(Date.parse(wider.from) / 1000) * 1000 : NaN;
+  if (wider && !Number.isFinite(widerFromMs)) throw new Error("Invalid Cloud projection range");
+  // DuckDB registers at most MAX_REGISTERED_BYTES, so a larger projection budget could only fail later.
+  const byteLimit = Math.min(projection?.maxBytes ?? MAX_RANGE_BYTES, MAX_REGISTERED_BYTES);
+  const fileLimit = datasets.every((dataset) => dataset === "rum")
+    ? MAX_RUM_RANGE_FILES
+    : Math.min(projection?.maxFiles ?? MAX_RANGE_FILES, MAX_RANGE_FILES);
+  const rumTableSet = options.rumTables ? new Set(options.rumTables) : null;
+  const rumTableForKey = (key: string): "vitals" | "errors" | null =>
+    key.includes("/client_vitals/") ? "vitals"
+      : key.includes("/client_errors/") ? "errors" : null;
+  const filterManifestFiles = (dataset: string, manifestFiles: readonly ManifestFile[]): readonly ManifestFile[] => {
+    if (dataset !== "rum" || !rumTableSet) return manifestFiles;
+    return manifestFiles.filter((file) => {
+      const table = rumTableForKey(file.key);
+      if (table !== null && !rumTableSet.has(table)) return false;
+      return file.rows !== 0;
+    });
+  };
+  const fetchJson = scopedFetchJson(options.serviceId);
+  // Native discovery has second precision; SQL retains the original bounds.
+  const listFrom = new Date(Math.floor(Date.parse(from) / 1000) * 1000).toISOString();
+  const listTo = new Date(Math.ceil(Date.parse(to) / 1000) * 1000).toISOString();
+  const rangeSpanMs = Date.parse(listTo) - Date.parse(listFrom);
+  const fetchManifests = async () => {
+    let manifests: Awaited<ReturnType<typeof fetchManifest>>[];
+    try {
+      manifests = await Promise.all(datasets.map((dataset) =>
+        fetchManifest(fetchJson, listFrom, listTo, signal, dataset, "raw"),
+      ));
+    } catch (error) {
+      if (
+        error instanceof IncompleteManifestError ||
+        (error instanceof ManifestRequestError && (
+          error.status === 413 ||
+          (error.status === 503 && rangeSpanMs > 6 * 3_600_000)
+        ))
+      ) {
+        throw overBudget({ unit: "files", needed: fileLimit + 1, limit: fileLimit });
+      }
+      throw error;
+    }
+    signal.throwIfAborted();
+    if (manifests.some((manifest) => !manifest.complete)) {
+      throw overBudget({ unit: "files", needed: fileLimit + 1, limit: fileLimit });
+    }
+    return manifests;
+  };
+
+  let preListedManifests: Awaited<ReturnType<typeof fetchManifests>> | null = null;
+  if (rumTableSet) {
+    signal.throwIfAborted();
+    preListedManifests = await fetchManifests();
+    const hasMatchingFiles = preListedManifests.some(
+      (manifest, index) => filterManifestFiles(datasets[index], manifest.files).length > 0,
+    );
+    if (!hasMatchingFiles) {
+      return {
+        assertCurrent: () => { signal.throwIfAborted(); },
+        release: () => {},
+        getPresentColumns: async () => new Set<string>(),
+        getCustomColumnTypes: () => new Map(),
+        getFileMeta: () => undefined,
+        querySql: async () => [],
+        executeSql: async () => [],
+      };
+    }
+  }
+
+  const engine = getDuckDBEngine();
+  const generation = await engine.beginRequest();
+  generation.assertCurrent();
+  signal.throwIfAborted();
+  const loading = beginCloudLoading("listing");
+  // WASM instantiation needs nothing from the listing, so it overlaps it. A
+  // failure here surfaces from the first DuckDB operation below.
+  engine.prewarm().catch(() => {});
+  let success = false;
+  try {
+    const manifests = preListedManifests ?? await fetchManifests();
+    generation.assertCurrent();
+    const fileSource = options.serviceId ? source.withOptions({ serviceId: options.serviceId }) : source;
+    const scope = dashboardCacheScope();
+    const wholeScope = options.serviceId ? `${scope}:${options.serviceId}` : scope;
+    const files = manifests.flatMap((manifest, index) =>
+      filterManifestFiles(datasets[index], manifest.files).map((file) => {
+        const identity = fileIdentity(scope, options.serviceId, datasets[index], file);
+        const isWider = Boolean(widerColumns && Date.parse(file.end) > widerFromMs);
+        const columns = isWider ? widerColumns : projectedColumns;
+        return { ...file, dataset: datasets[index], identity, isWider, columns,
+          wholeKey: wholeFileIdentity(wholeScope, file, datasets[index]),
+          footerKey: JSON.stringify([...identity, "footer"]),
+          scopedKey: JSON.stringify([...identity,
+            ...columns ? ["projection", ...[...columns].sort()] : []]),
+        };
+      }),
+    );
+    const rangeFromMs = Date.parse(from);
+    const rangeToMs = Date.parse(to);
+    const rowGroupFilters = projection?.filters?.length ? projection.filters : null;
+    const planForFile = (file: typeof files[number], footer: ParquetFooter, bfBitmask: Uint8Array | null = null): ParquetProjection => {
+      const winFrom = file.isWider && Number.isFinite(widerFromMs)
+        ? Math.min(rangeFromMs, widerFromMs) : rangeFromMs;
+      const byTime = Number.isFinite(winFrom) && Number.isFinite(rangeToMs)
+        ? timestampRowGroupFilter(footer.metadata, winFrom, rangeToMs) : null;
+      const byFilters = rowGroupFilters ? filterRowGroupFilter(footer.metadata, rowGroupFilters) : null;
+      const byRequiredAny = requiredAnyColumns
+        ? requireAnyColumnsRowGroupFilter(footer.metadata, requiredAnyColumns) : null;
+      const predicates = [byTime, byFilters, byRequiredAny].filter(
+        (fn): fn is (rowGroup: number) => boolean => fn !== null,
+      );
+      const keep = (predicates.length || bfBitmask)
+        ? (rg: number) => {
+            if (bfBitmask && (bfBitmask[Math.floor(rg / 8)] & (1 << (rg % 8))) === 0) return false;
+            return predicates.every((fn) => fn(rg));
+          }
+        : undefined;
+      return planParquetProjection(footer, file.columns!, keep);
+    };
+    if (files.length > fileLimit) throw overBudget({ unit: "files", needed: files.length, limit: fileLimit });
+    const wholeBytes = files.reduce((total, file) => total + file.size, 0);
+    if (!projection && wholeBytes > MAX_RANGE_BYTES) {
+      throw overBudget({ unit: "bytes", needed: wholeBytes, limit: MAX_RANGE_BYTES });
+    }
+    const downloads = new AbortController();
+    activeRangeDownloads.add(downloads);
+    const abortDownloads = () => downloads.abort(signal.reason);
+    signal.addEventListener("abort", abortDownloads, { once: true });
+    if (signal.aborted) abortDownloads();
+    const fetchRangeWithSignal = (file: typeof files[number], start: number, end: number, flightSignal: AbortSignal) =>
+      inRangeSlot(flightSignal, () => fileSource.fetchRange(file, start, end, flightSignal, "low"));
+    const canPersistDerived = () => {
+      if (downloads.signal.aborted) return false;
+      try {
+        generation.assertCurrent();
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const readFooterWithSignal = (file: typeof files[number], flightSignal: AbortSignal, canPersist: () => boolean) =>
+      runSharedFlight(
+        inflightFooters,
+        `${wholeScope}|${file.footerKey}`,
+        flightSignal,
+        canPersist,
+        (sharedSignal, canPersistShared) => readPersistedFooter(
+          fileSource,
+          file,
+          (start, end) => fetchRangeWithSignal(file, start, end, sharedSignal),
+          () => { sharedSignal.throwIfAborted(); },
+          canPersistShared,
+        ),
+      );
+    const readFooter = async (file: typeof files[number]) => {
+      const footer = await readFooterWithSignal(file, downloads.signal, canPersistDerived);
+      generation.assertCurrent();
+      downloads.signal.throwIfAborted();
+      return footer;
+    };
+    const fetchWholeWithSignal = async (file: typeof files[number], flightSignal: AbortSignal) => {
+      const lane = rawLaneForBytes(file.size);
+      const fetched = await inRangeSlot(
+        flightSignal,
+        () => fileSource.fetchFile(file.key, flightSignal, {
+          identity: file.wholeKey,
+          ...(lane === "large" ? { priority: "low" as const } : {}),
+        }),
+        lane,
+      );
+      if (fetched.bytes.byteLength !== file.size) {
+        throw new Error(`Whole-file read of ${file.key} returned ${fetched.bytes.byteLength} bytes, not ${file.size}`);
+      }
+      return fetched;
+    };
+    const fetchWhole = (file: typeof files[number]) => fetchWholeWithSignal(file, downloads.signal);
+
+    try {
+      const plans = new Map<string, ParquetProjection>();
+      const persisted = new Map<string, DerivedFile>();
+      // Files read whole skip their footer reads. They download before the budget check, so they
+      // are read whole only when together they fit the budget.
+      const wholeFirst = new Set<string>();
+      const wholes = new Map<string, Awaited<ReturnType<typeof fetchWhole>>>();
+      const skippedKeys = new Set<string>();
+      const preferWholeUpToBytes = projection?.preferWholeUpToBytes ?? 0;
+      const rangeWindow = { fromMs: Date.parse(from), toMs: Date.parse(to) };
+      const effectiveColumnCount = projectedColumns !== null ? effectiveProjectedColumnCount(projectedColumns) : 0;
+      const shouldReadWholeFirst = (file: typeof files[number], nowMs: number) =>
+        readsWholeFirst(file, nowMs)
+        || (projectedColumns !== null && prefersWholeForWideProjection(file, effectiveColumnCount, rangeWindow))
+        || (preferWholeUpToBytes > 0 && file.size > 0 && file.size <= preferWholeUpToBytes);
+      if (projectedColumns) {
+        loading.update({ stage: "files" });
+        const unknown = files.filter((file) => !engine.getFileMeta(file.scopedKey));
+        if (unknown.some((file) => !(file.size > 0))) throw new Error("Cloud file listing has no file size to project");
+        const residentPriorBytes = files.reduce(
+          (sum, file) => sum + (engine.getFileMeta(file.scopedKey)?.byteLength ?? 0),
+          0,
+        );
+        const now = Date.now();
+        // When `requireAnyColumns` is set, read the footer first so files lacking all required
+        // columns are skipped without downloading them whole.
+        const candidates = requiredAnyColumns ? [] : unknown.filter((file) => shouldReadWholeFirst(file, now));
+        const hasWideProjectionFile =
+          !requiredAnyColumns &&
+          files.some((file) => prefersWholeForWideProjection(file, effectiveColumnCount, rangeWindow));
+        const candidateBytes = candidates.reduce((total, file) => total + file.size, 0);
+        if (residentPriorBytes + candidateBytes <= byteLimit) {
+          for (const file of candidates) wholeFirst.add(file.scopedKey);
+        } else if (hasWideProjectionFile) {
+          throw overBudget({ unit: "bytes", needed: residentPriorBytes + candidateBytes, limit: byteLimit });
+        } else {
+          // Greedily pack newest-first whole-file candidates up to a bounded share of availableBudget
+          // while reserving column-aware projected headroom for remaining files, avoiding both
+          // excessive whole-file transfer (>20 MiB) and all-or-nothing range fan-out.
+          const MAX_OVER_BUDGET_WHOLE_PACK_BYTES = 20 * 1024 * 1024;
+          const availableBudget = Math.max(0, byteLimit - residentPriorBytes);
+          const wholeCap = Math.min(Math.floor(availableBudget * 0.85), MAX_OVER_BUDGET_WHOLE_PACK_BYTES);
+          const reserveOf = (file: typeof unknown[number]) =>
+            effectiveColumnCount <= 4
+              ? Math.min(Math.ceil(file.size * 0.25), 256 * 1024)
+              : Math.min(
+                  file.size,
+                  Math.max(256 * 1024, Math.ceil(file.size * Math.min(0.5, effectiveColumnCount / 32))),
+                );
+          let remainingReserve = unknown.reduce((sum, file) => sum + reserveOf(file), 0);
+          let packedBytes = 0;
+          const sortedCandidates = [...candidates].sort(
+            (a, b) => (Date.parse(b.end) || 0) - (Date.parse(a.end) || 0),
+          );
+          for (const file of sortedCandidates) {
+            const nextPacked = packedBytes + file.size;
+            const nextReserve = remainingReserve - reserveOf(file);
+            if (nextPacked <= wholeCap && nextPacked + nextReserve <= availableBudget) {
+              wholeFirst.add(file.scopedKey);
+              packedBytes = nextPacked;
+              remainingReserve = nextReserve;
+            }
+          }
+        }
+        await Promise.all(unknown.map(async (file) => {
+          generation.assertCurrent();
+          downloads.signal.throwIfAborted();
+          const stored = await fileSource.readDerivedFile(file.key, file.scopedKey);
+          generation.assertCurrent();
+          downloads.signal.throwIfAborted();
+          if (stored) {
+            persisted.set(file.scopedKey, stored);
+            return;
+          }
+          let whole: Awaited<ReturnType<typeof fetchWhole>> | undefined;
+          let footer: ParquetFooter;
+
+          const isCompact = file.key.includes("/compact=") || file.key.startsWith("compact=");
+          let bfBitmask: Uint8Array | null = null;
+          const pointFilters = rowGroupFilters?.filter(f => f.mode === "include" && ["ip", "fastly_req_id", "req_id", "ja4", "url"].includes(f.field));
+          if (isCompact && pointFilters && pointFilters.length > 0 && file.key.includes("processed/") && file.key.endsWith(".parquet")) {
+            try {
+              const bfKey = file.key.replace("processed/", "processed/bloom/").replace(/\.parquet$/, ".bf");
+              const bfResponse = await fileSource.fetchFile(bfKey, downloads.signal);
+              const decoder = new O2BFDecoder(bfResponse.bytes);
+              const anyMatchRg = new Uint8Array(Math.ceil(decoder.numRowGroups / 8));
+              anyMatchRg.fill(0xff);
+              for (const pf of pointFilters) {
+                const fieldMatchRg = new Uint8Array(anyMatchRg.length);
+                let fieldMatched = false;
+                for (const val of pf.values) {
+                  const checkVec = decoder.check(pf.field, val);
+                  if (checkVec) {
+                    fieldMatched = true;
+                    for (let i = 0; i < fieldMatchRg.length; i++) fieldMatchRg[i] |= checkVec[i];
+                  }
+                }
+                if (fieldMatched) {
+                  for (let i = 0; i < anyMatchRg.length; i++) anyMatchRg[i] &= fieldMatchRg[i];
+                }
+              }
+              let allMiss = true;
+              for (let i = 0; i < anyMatchRg.length; i++) {
+                if (anyMatchRg[i] !== 0) {
+                  allMiss = false;
+                  break;
+                }
+              }
+              if (allMiss) {
+                skippedKeys.add(file.scopedKey);
+                return;
+              }
+              bfBitmask = anyMatchRg;
+            } catch (_e) {
+              // Gracefully handle missing legacy files
+            }
+          }
+
+          const hasCachedWhole = wholeFirst.has(file.scopedKey)
+            || Boolean(await fileSource.hasFile?.(file.key, { identity: file.wholeKey }));
+          if (hasCachedWhole) {
+            whole = await fetchWhole(file);
+            generation.assertCurrent();
+            downloads.signal.throwIfAborted();
+            footer = await readWholeParquetFooter(whole.bytes);
+          } else {
+            footer = await readFooter(file);
+          }
+          const plan = planForFile(file, footer, bfBitmask);
+          if (plan.rowGroups.length === 0) {
+            skippedKeys.add(file.scopedKey);
+            return;
+          }
+          if (plan.rowGroups.length < footer.metadata.row_groups.length) {
+            file.scopedKey = JSON.stringify([
+              ...file.identity, "projection", ...[...file.columns!].sort(), { rowGroups: plan.rowGroups },
+            ]);
+            if (engine.getFileMeta(file.scopedKey)) return;
+            const prunedStored = await fileSource.readDerivedFile(file.key, file.scopedKey);
+            generation.assertCurrent();
+            downloads.signal.throwIfAborted();
+            if (prunedStored) {
+              persisted.set(file.scopedKey, prunedStored);
+              return;
+            }
+          }
+          if (whole) wholes.set(file.scopedKey, whole);
+          plans.set(file.scopedKey, plan);
+        }));
+        generation.assertCurrent();
+        signal.throwIfAborted();
+        if (requiredAnyColumns) {
+          for (const file of files) {
+            const plan = plans.get(file.scopedKey);
+            if (plan && !plan.presentColumns.some((col) => requiredAnyColumns.has(col))) {
+              skippedKeys.add(file.scopedKey);
+              continue;
+            }
+            const stored = persisted.get(file.scopedKey);
+            if (stored) {
+              try {
+                const cols: unknown = JSON.parse(stored.meta);
+                if (Array.isArray(cols) && !cols.some((col) => typeof col === "string" && requiredAnyColumns.has(col))) {
+                  skippedKeys.add(file.scopedKey);
+                }
+              } catch {
+                // Malformed cached metadata will be rejected when read below.
+              }
+            }
+          }
+        }
+      }
+      const activeFiles = skippedKeys.size ? files.filter((file) => !skippedKeys.has(file.scopedKey)) : files;
+      if (projectedColumns) {
+        const needed = activeFiles.reduce((total, file) => total + (plans.get(file.scopedKey)?.projectedBytes
+          ?? persisted.get(file.scopedKey)?.byteLength ?? engine.getFileMeta(file.scopedKey)?.byteLength ?? 0), 0);
+        if (needed > byteLimit) throw overBudget({ unit: "bytes", needed, limit: byteLimit });
+        const wireNeeded = activeFiles.reduce((total, file) => {
+          const plan = plans.get(file.scopedKey);
+          if (!plan) return total;
+          const held = wholes.get(file.scopedKey);
+          if (held?.cached) return total;
+          const plannedRangeBytes = plan.ranges.reduce((sum, r) => sum + (r.end - r.start), 0);
+          const willFetchWhole = Boolean(held) || shouldFallbackToWhole(plan, file.size, plannedRangeBytes);
+          return total + (willFetchWhole ? file.size : plannedRangeBytes);
+        }, 0);
+        if (wireNeeded > byteLimit) throw overBudget({ unit: "bytes", needed: wireNeeded, limit: byteLimit });
+      }
+      const progress = { phase: "files" as const, cached: 0, toFetch: activeFiles.length,
+        toDecode: 0, done: 0, downloadedBytes: 0, cachedBytes: 0 };
+      loading.update({ stage: "files", progress: { ...progress } });
+      const kind = (file: typeof files[number]) => file.dataset !== "rum" ? "request"
+        : file.key.includes("/client_vitals/") ? "vitals"
+          : file.key.includes("/client_errors/") ? "errors" : null;
+      if (activeFiles.some((file) => kind(file) === null)) throw new Error("Unrecognized Cloud RUM file kind");
+      await engine.retainFiles({
+        request: activeFiles.filter((file) => kind(file) === "request").map((file) => file.scopedKey),
+        vitals: activeFiles.filter((file) => kind(file) === "vitals").map((file) => file.scopedKey),
+        errors: activeFiles.filter((file) => kind(file) === "errors").map((file) => file.scopedKey),
+      }, signal);
+      generation.assertCurrent();
+      const customFields = options.customFields?.filter((field) => !ALL_TABLE_FIELDS.includes(field.id)) ?? [];
+      const lease = engine.lease(customFields);
+      const residentBytesByKey = new Map<string, number>();
+      for (const file of activeFiles) {
+        const fileKind = kind(file);
+        if (!fileKind) throw new Error("Unrecognized Cloud RUM file kind");
+        const meta = lease.getFileMeta(file.scopedKey, fileKind);
+        if (meta) residentBytesByKey.set(file.scopedKey, meta.byteLength);
+      }
+      let bytes = 0;
+      let handedOff = false;
+      const pending = activeFiles.filter((file) => !residentBytesByKey.has(file.scopedKey));
+      const fetchProjected = async (file: typeof files[number]) => {
+        const stored = persisted.get(file.scopedKey);
+        if (stored) {
+          const presentColumns: unknown = JSON.parse(stored.meta);
+          if (!Array.isArray(presentColumns) || !presentColumns.every((name) => typeof name === "string")) {
+            throw new Error(`Cached projection of ${file.key} has no column list`);
+          }
+          return { bytes: await stored.bytes(), cached: true, presentColumns };
+        }
+        let held = wholes.get(file.scopedKey);
+        wholes.delete(file.scopedKey);
+        let plan = plans.get(file.scopedKey);
+        const built = await runSharedFlight(
+          inflightProjections,
+          `${wholeScope}|${file.scopedKey}`,
+          downloads.signal,
+          canPersistDerived,
+          async (sharedSignal, canPersist) => {
+            const latestStored = await fileSource.readDerivedFile(file.key, file.scopedKey);
+            sharedSignal.throwIfAborted();
+            if (latestStored) {
+              const presentColumns: unknown = JSON.parse(latestStored.meta);
+              if (!Array.isArray(presentColumns) || !presentColumns.every((name) => typeof name === "string")) {
+                throw new Error(`Cached projection of ${file.key} has no column list`);
+              }
+              return { bytes: await latestStored.bytes(), cached: true, presentColumns };
+            }
+
+
+            // Resident at the budget check but evicted since.
+            if (!plan && shouldReadWholeFirst(file, Date.now())) {
+              held = await fetchWholeWithSignal(file, sharedSignal);
+              plan = planForFile(file, await readWholeParquetFooter(held.bytes));
+            }
+            plan ??= planForFile(file, await readFooterWithSignal(file, sharedSignal, canPersist));
+            const plannedRangeBytes = plan.ranges.reduce((sum, r) => sum + (r.end - r.start), 0);
+            // When coalesced ranges already cover most of a file (e.g. heavily compacted multi-row-group
+            // files), fetch the file once via `fileSource.fetchFile` so concurrent page sections share a
+            // single in-flight/cached download instead of each pulling the file separately via ranges.
+            if (held || shouldFallbackToWhole(plan, file.size, plannedRangeBytes)) {
+              const fetched = held ?? await fetchWholeWithSignal(file, sharedSignal);
+              const parts = await fetchProjectedRanges(plan, async (start, end) => fetched.bytes.slice(start, end));
+              const bytes = assembleProjectedParquet(plan, parts);
+              if (canPersist()) {
+                void fileSource.writeDerivedFile(file.key, file.scopedKey, bytes, JSON.stringify(plan.presentColumns));
+              }
+              return {
+                bytes,
+                cached: fetched.cached,
+                downloaded: fetched.cached ? 0 : fetched.bytes.byteLength,
+                presentColumns: plan.presentColumns,
+              };
+            }
+            let downloaded = 0;
+            const parts = await fetchProjectedRanges(plan, async (start, end) => {
+              const part = await fetchRangeWithSignal(file, start, end, sharedSignal);
+              downloaded += part.byteLength;
+              return part;
+            });
+            const bytes = assembleProjectedParquet(plan, parts);
+            if (canPersist()) {
+              void fileSource.writeDerivedFile(file.key, file.scopedKey, bytes, JSON.stringify(plan.presentColumns));
+            }
+            return { bytes, cached: false, downloaded, presentColumns: plan.presentColumns };
+          },
+        );
+        generation.assertCurrent();
+        downloads.signal.throwIfAborted();
+        return { ...built, bytes: built.bytes.slice(0) };
+      };
+      const fetchOne = (file: typeof files[number]): Promise<ProjectedBuild> => {
+        if (projectedColumns) return fetchProjected(file);
+        const lane = rawLaneForBytes(file.size);
+        return inRangeSlot(
+          downloads.signal,
+          () => fileSource.fetchFile(file.key, downloads.signal, {
+            identity: file.scopedKey,
+            ...(lane === "large" ? { priority: "low" as const } : {}),
+          }),
+          lane,
+        );
+      };
+      const fetches = new Map<string, ReturnType<typeof fetchOne>>();
+      let nextFetch = 0;
+      const prefetch = () => {
+        while (nextFetch < pending.length && fetches.size < PREFETCH_CONCURRENCY && !downloads.signal.aborted) {
+          const file = pending[nextFetch++];
+          const fetched = fetchOne(file);
+          fetched.catch(() => {});
+          fetches.set(file.scopedKey, fetched);
+        }
+      };
+      try {
+        prefetch();
+        for (const file of activeFiles) {
+          signal.throwIfAborted();
+          const fileKind = kind(file);
+          if (!fileKind) throw new Error("Unrecognized Cloud RUM file kind");
+          const residentBytes = residentBytesByKey.get(file.scopedKey);
+          if (residentBytes !== undefined) {
+            bytes += residentBytes;
+            if (bytes > byteLimit) throw new CloudBudgetError("Cloud query scan exceeded the browser byte budget");
+            progress.cached++;
+            progress.cachedBytes += residentBytes;
+            progress.done++;
+            loading.update({ progress: { ...progress } });
+            continue;
+          }
+          const fetched = await (fetches.get(file.scopedKey) ?? fetchOne(file));
+          fetches.delete(file.scopedKey);
+          prefetch();
+          generation.assertCurrent();
+          signal.throwIfAborted();
+          bytes += fetched.bytes.byteLength;
+          if (bytes > byteLimit) throw new CloudBudgetError("Cloud query scan exceeded the browser byte budget");
+          if (fetched.cached) {
+            progress.cached++;
+            progress.cachedBytes += fetched.bytes.byteLength;
+          } else {
+            progress.downloadedBytes += fetched.downloaded ?? fetched.bytes.byteLength;
+          }
+          const item = { key: file.key, scopedKey: file.scopedKey, bytes: fetched.bytes };
+          await lease.ingestFile(item.scopedKey, item.key, item.bytes, undefined, signal, fileKind,
+            fetched.presentColumns ? { deferView: true, presentColumns: fetched.presentColumns } : { deferView: true });
+          generation.assertCurrent();
+          signal.throwIfAborted();
+          progress.done++;
+          loading.update({ progress: { ...progress } });
+        }
+        await lease.publishView(signal);
+        generation.assertCurrent();
+        const read = lease.readContext();
+        handedOff = true;
+        success = true;
+        return read;
+      } finally {
+        if (!handedOff) lease.release();
+      }
+    } finally {
+      activeRangeDownloads.delete(downloads);
+      signal.removeEventListener("abort", abortDownloads);
+      downloads.abort();
+    }
+  } finally {
+    loading.finish(success);
+  }
+}

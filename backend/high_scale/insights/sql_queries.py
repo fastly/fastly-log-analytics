@@ -3,12 +3,20 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
+from datetime import datetime
+from typing import Any
 
-from backend.high_scale._common import visible_fact_clauses
+from backend.core.clickhouse.client import rewrite_materialized_cf_sql
+from backend.high_scale._common import clickhouse_string_literal, pk_range_or_expr, visible_fact_clauses
+from backend.high_scale.sampling import clickhouse_sample_weight_sql, weight_clickhouse_counts
+from backend.repositories.insights.shaping import NEW_PROBES
 from backend.repositories.insights.shaping import fingerprint_column as _fingerprint_column
+from backend.utils.date_utils import to_utc_epoch_s
 
-# DuckDB column name -> ClickHouse expression over request_facts.
+# Logical column name -> ClickHouse expression over request_facts.
 COLUMNS: dict[str, str] = {
     "timestamp": "event_timestamp",
     "url": "url",
@@ -34,7 +42,7 @@ COLUMNS: dict[str, str] = {
     "ja3": "custom_fields['ja3']",
     "ja4": "custom_fields['ja4']",
     "tls_ciphers_sha": "custom_fields['tls_ciphers_sha']",
-    "cookie_session": "custom_fields['cookie_session']",
+    "edge_sid": "custom_fields['edge_sid']",
     "resp_header_content_encoding": "custom_fields['resp_header_content_encoding']",
     "asn": "toInt64OrNull(custom_fields['asn'])",
     "metro": "custom_fields['metro']",
@@ -59,7 +67,11 @@ COLUMNS: dict[str, str] = {
     "tcp_rtt": "toFloat64OrNull(custom_fields['tcp_rtt'])",
     "chrome_version": r"extract(custom_fields['ua'], 'Chrome/([0-9]+)\\.')",
     "signal": (
-        "arrayJoin(arrayFilter(s -> s != '' AND s != 'BOT-ANALYSIS', "
+        "arrayJoin(arrayFilter(s -> s != '' AND upper(s) != 'BOT-ANALYSIS' "
+        "AND NOT startsWith(upper(s), 'VERIFIED-BOT') "
+        "AND NOT startsWith(upper(s), 'SUSPECTED-') "
+        "AND NOT startsWith(upper(s), 'SITE.') "
+        "AND upper(s) NOT IN ('DATACENTER', 'SITE-FLAGGED-IP', 'TOR-EXIT', 'CORPORATE-PROXY', 'RESIDENTIAL-PROXY', 'PUBLIC-PROXY', 'VPN'), "
         "arrayMap(s -> trim(BOTH ' ' FROM s), splitByChar(',', custom_fields['waf_sig']))))"
     ),
 }
@@ -77,7 +89,143 @@ class Detection:
     sql: str
     row_filter: str = ""
     window_only: bool = False
+    # Must name only real request_facts columns and never the moving time bounds: ClickHouse's
+    # query condition cache keys on this exact text, so later evaluations skip non-matching granules.
+    prewhere: str = ""
     needs_baseline: bool = True
+    baseline_sampled: bool = False
+    window_sampled: bool = False
+
+
+def baseline_sample_stride(baseline_hours: float) -> int:
+    """Granule-skipping 5-minute time-block stride for raw-fact baseline portions (>= 24h)."""
+    if baseline_hours >= 480:
+        return 48
+    if baseline_hours >= 336:
+        return 24
+    if baseline_hours >= 168:
+        return 8
+    if baseline_hours >= 48:
+        return 6
+    if baseline_hours >= 24:
+        return 4
+    return 1
+
+
+def window_sample_stride(window_hours: float) -> int:
+    """Granule-skipping 5-minute time-block stride for raw-fact window portions (>= 24h)."""
+    if window_hours >= 480:
+        return 40
+    if window_hours >= 336:
+        return 24
+    if window_hours >= 168:
+        return 12
+    if window_hours >= 48:
+        return 6
+    if window_hours >= 24:
+        return 4
+    return 1
+
+
+_to_utc_epoch_s = to_utc_epoch_s
+
+
+def _pk_range_windows(start_ts: int, end_ts: int, stride: int) -> list[tuple[int, int]]:
+    """Split ``[start_ts, end_ts)`` into monotonic PK range slices covering ``~1 / stride`` of the span."""
+    span_s = end_ts - start_ts
+    if stride <= 1 or span_s <= 0:
+        return []
+    if span_s <= stride:
+        return [(start_ts, min(end_ts, start_ts + 1))]
+    target_sampled_s = max(1, span_s // stride)
+    n_windows = min(16, max(1, span_s // 14400), max(1, target_sampled_s // 120)) if target_sampled_s >= 120 else 1
+    step_s = span_s // n_windows
+    win_s = max(1, target_sampled_s // n_windows)
+    windows: list[tuple[int, int]] = []
+    for i in range(n_windows):
+        slot_lo = start_ts + i * step_s
+        slot_hi = end_ts if i == n_windows - 1 else start_ts + (i + 1) * step_s
+        slot_dur = slot_hi - slot_lo
+        w_dur = min(win_s, slot_dur)
+        if w_dur <= 0:
+            continue
+        slack = slot_dur - w_dur
+        offset = ((i * 13) % 24) * slack // 24 if slack > 0 else 0
+        windows.append((slot_lo + offset, slot_lo + offset + w_dur))
+    return windows
+
+
+_pk_range_or_expr = pk_range_or_expr
+
+
+def build_pk_time_sample_clause(
+    *,
+    b_stride: int = 1,
+    w_stride: int = 1,
+    window_only: bool = False,
+    baseline_start: datetime | None = None,
+    window_start: datetime | None = None,
+    window_end: datetime | None = None,
+    rollup_span: tuple[datetime, datetime] | None = None,
+) -> str:
+    """Build a granule-skipping PK time-sample PREWHERE suffix (falling back to modulo when bounds are omitted)."""
+    b_eff = 1 if window_only else b_stride
+    if b_eff <= 1 and w_stride <= 1:
+        return ""
+    have_bounds = window_start is not None and window_end is not None and (b_eff <= 1 or baseline_start is not None)
+    if not have_bounds:
+        if w_stride > 1 and b_eff > 1:
+            return (
+                f" AND ((event_timestamp >= {{window_start:DateTime64(3)}} AND intDiv(toUnixTimestamp(event_timestamp), 300) % {w_stride} = 0)"
+                f" OR (event_timestamp < {{window_start:DateTime64(3)}} AND intDiv(toUnixTimestamp(event_timestamp), 300) % {b_eff} = 0))"
+            )
+        if w_stride > 1 and window_only:
+            return f" AND intDiv(toUnixTimestamp(event_timestamp), 300) % {w_stride} = 0"
+        if w_stride > 1:
+            return f" AND (event_timestamp < {{window_start:DateTime64(3)}} OR intDiv(toUnixTimestamp(event_timestamp), 300) % {w_stride} = 0)"
+        return f" AND (event_timestamp >= {{window_start:DateTime64(3)}} OR intDiv(toUnixTimestamp(event_timestamp), 300) % {b_eff} = 0)"
+
+    if window_start is None or window_end is None:
+        raise ValueError("window_start and window_end are required when bounds are present")
+    w_ts = _to_utc_epoch_s(window_start)
+    e_ts = _to_utc_epoch_s(window_end)
+    w_windows = _pk_range_windows(w_ts, e_ts, w_stride) if w_stride > 1 else []
+
+    b_windows: list[tuple[int, int]] = []
+    if b_eff > 1:
+        if baseline_start is None:
+            raise ValueError("baseline_start is required when baseline sampling is active")
+        b_ts = _to_utc_epoch_s(baseline_start)
+        if rollup_span is not None and _to_utc_epoch_s(rollup_span[0]) < _to_utc_epoch_s(rollup_span[1]):
+            r_s_ts = _to_utc_epoch_s(rollup_span[0])
+            r_e_ts = _to_utc_epoch_s(rollup_span[1])
+            uncovered_hi = min(w_ts, r_s_ts)
+            uncovered_lo = max(b_ts, r_e_ts)
+            if b_ts < uncovered_hi:
+                b_windows.extend(_pk_range_windows(b_ts, uncovered_hi, b_eff))
+            if uncovered_lo < w_ts:
+                b_windows.extend(_pk_range_windows(uncovered_lo, w_ts, b_eff))
+        else:
+            b_windows = _pk_range_windows(b_ts, w_ts, b_eff)
+
+    if w_stride > 1 and b_eff > 1:
+        combined = b_windows + w_windows
+        return f" AND {_pk_range_or_expr(combined)}" if combined else ""
+    if w_stride > 1 and window_only:
+        return f" AND {_pk_range_or_expr(w_windows)}" if w_windows else ""
+    if w_stride > 1:
+        return (
+            f" AND (event_timestamp < {{window_start:DateTime64(3)}} OR {_pk_range_or_expr(w_windows)})"
+            if w_windows
+            else ""
+        )
+    if b_windows:
+        return f" AND (event_timestamp >= {{window_start:DateTime64(3)}} OR {_pk_range_or_expr(b_windows)})"
+    return " AND event_timestamp >= {window_start:DateTime64(3)}" if rollup_span is not None else ""
+
+
+_PROBE_SUBSTRINGS_SQL = "[" + ", ".join(clickhouse_string_literal(p) for p in NEW_PROBES) + "]"
+_PROBE_PREWHERE = f"multiSearchAnyCaseInsensitive(url, {_PROBE_SUBSTRINGS_SQL})"
 
 
 @dataclass(frozen=True)
@@ -130,13 +278,14 @@ def _share_spike(
 ) -> str:
     """Window traffic share of one value that spiked versus its baseline share."""
     sel_cols = ", ".join(f"g.{c.strip()}" for c in column.split(","))
-    totals_cols = "t.w_total, t.b_total" if w_first else "t.b_total, t.w_total"
+    totals_cols = "g.w_total, g.b_total" if w_first else "g.b_total, g.w_total"
     cnt_clause = f" AND g.w_cnt >= {min_w_cnt}" if min_w_cnt else ""
-    return f""" , totals AS (SELECT countIf(is_w) AS w_total, countIf(is_b) AS b_total FROM base),
-    grp AS (SELECT {column}, countIf(is_w) AS w_cnt, countIf(is_b) AS b_cnt FROM base {extra_row} GROUP BY {column})
-    SELECT {sel_cols}, g.w_cnt, g.b_cnt, {totals_cols} FROM grp g CROSS JOIN totals t
-    WHERE t.w_total > 0{cnt_clause} AND g.w_cnt * 1.0 / t.w_total >= {share_floor}
-      AND (t.b_total = 0 OR g.w_cnt * 1.0 / t.w_total >= g.b_cnt * 1.0 / nullIf(t.b_total, 0) * {multiplier} + {delta})
+    extra_pred = f" AND ({extra_row.removeprefix('WHERE ').strip()})" if extra_row.strip() else ""
+    return f""" , grp AS (SELECT {column}, countIf(is_w) AS w_cnt, countIf(is_b) AS b_cnt,
+        sum(countIf(is_w)) OVER () AS w_total, sum(countIf(is_b)) OVER () AS b_total FROM base GROUP BY {column})
+    SELECT {sel_cols}, g.w_cnt, g.b_cnt, {totals_cols} FROM grp g
+    WHERE g.w_total > 0{extra_pred}{cnt_clause} AND g.w_cnt * 1.0 / g.w_total >= {share_floor}
+      AND (g.b_total = 0 OR g.w_cnt * 1.0 / g.w_total >= g.b_cnt * 1.0 / nullIf(g.b_total, 0) * {multiplier} + {delta})
     ORDER BY g.w_cnt DESC LIMIT {limit} """
 
 
@@ -150,10 +299,13 @@ def _p95_regression(
     min_delta_ms: int = 100,
     extra_select: str = "",
 ) -> str:
+    grp = group_by or select_col
+    key_expr = f"({grp})" if "," in grp else grp
     return _base_group_sql(
         f"{select_col}, {_P95}(elapsed, is_w) / 1000.0 AS w_p95, {_P95}(elapsed, is_b) / 1000.0 AS b_p95, "
         f"countIf(is_w) AS w_total, countIf(is_b) AS b_total{extra_select}",
-        group_by or select_col,
+        grp,
+        where=f"{key_expr} IN (SELECT {grp} FROM base WHERE is_w GROUP BY {grp} HAVING count() >= {min_w})",
         having=f"w_total >= {min_w} AND b_total >= {min_b} AND w_p95 >= b_p95 * {ratio} AND w_p95 - b_p95 >= {min_delta_ms}",
         order_by="(w_p95 / nullIf(b_p95, 0)) DESC",
         limit=15,
@@ -180,12 +332,24 @@ def _error_spike(
     min_rate: str = "0.05",
     min_b: int = 10,
     multiplier: int = 2,
+    pre_filtered: bool = False,
 ) -> str:
+    grp = group_by or select_col
+    key_expr = f"({grp})" if "," in grp else grp
+    where = (
+        ""
+        if pre_filtered
+        else (
+            f"{key_expr} IN (SELECT {grp} FROM base WHERE is_w "
+            f"GROUP BY {grp} HAVING count() >= {min_w} AND countIf(status >= {status_min}) >= 1)"
+        )
+    )
     return _base_group_sql(
         f"{select_col}, countIf(is_w AND status >= {status_min}) * 1.0 / nullIf(countIf(is_w), 0) AS w_rate, "
         f"countIf(is_b AND status >= {status_min}) * 1.0 / nullIf(countIf(is_b), 0) AS b_rate, "
         f"countIf(is_w AND status >= {status_min}) AS w_errors, countIf(is_w) AS w_total, countIf(is_b) AS b_total",
-        group_by or select_col,
+        grp,
+        where=where,
         having=f"w_total >= {min_w} AND w_rate >= {min_rate} AND (b_total < {min_b} OR w_rate >= b_rate * {multiplier} + 0.05)",
         order_by="(w_rate - coalesce(b_rate, 0)) DESC",
         limit=15,
@@ -207,6 +371,9 @@ def _rate_regression(
         f"countIf(is_b AND {cond}) * 1.0 / nullIf(countIf({b_denom}), 0) AS b_rate, "
         f"countIf({w_denom}) AS w_total, countIf({b_denom}) AS b_total",
         "url",
+        where="url IN (SELECT url FROM base WHERE is_w GROUP BY url HAVING count() >= 5)"
+        if from_table == "base"
+        else "",
         having=having,
         order_by=order_by,
         limit=15,
@@ -222,7 +389,8 @@ def _fingerprint_spread(column: str, *, with_ratio: bool) -> str:
         else ""
     )
     return f""" , win AS (SELECT {column}, uniqExactIf(ip, is_w) AS w_ips, countIf(is_w) AS w_reqs, uniqExactIf(ip, is_b) AS b_ips
-        FROM base WHERE {column} != '' GROUP BY {column} HAVING w_ips >= 5)
+        FROM base WHERE {column} != '' AND {column} IN (SELECT {column} FROM base WHERE is_w AND {column} != '' GROUP BY {column} HAVING uniqExact(ip) >= 5)
+        GROUP BY {column} HAVING w_ips >= 5)
     SELECT {column}, w_ips, w_reqs, b_ips{ratio} FROM win
     WHERE w_ips > b_ips / greatest({{baseline_hours:Float64}}, 1.0) * {{window_hours:Float64}} * 3
     ORDER BY w_ips * 1.0 / greatest(b_ips / greatest({{baseline_hours:Float64}}, 1.0) * {{window_hours:Float64}}, 1) DESC LIMIT 10 """
@@ -231,11 +399,12 @@ def _fingerprint_spread(column: str, *, with_ratio: bool) -> str:
 def _per_ip_outlier(column: str, window_floor: int, extra_having: str, order: str, aliases: tuple[str, str]) -> str:
     """Per-IP window maximum against that IP's own baseline p95 (request size, connection reuse)."""
     peak, mean = aliases
-    return f""" , win AS (SELECT ip, max({column}) AS {peak}, avg({column}) AS {mean}, count() AS w_total
-        FROM base WHERE is_w GROUP BY ip HAVING w_total >= {window_floor}{extra_having}),
-    base_b AS (SELECT ip, quantileExactInclusive(0.95)({column}) AS b_p95 FROM base WHERE is_b AND ip IN (SELECT ip FROM win) GROUP BY ip)
-    SELECT w.ip, w.{peak}, w.{mean}, w.w_total, b.b_p95 FROM win w INNER JOIN base_b b ON w.ip = b.ip
-    WHERE w.w_total >= {window_floor} AND w.{peak} > b.b_p95 * 3{order} """
+    return f""" , agg AS (SELECT ip, maxIf({column}, is_w) AS {peak}, avgIf({column}, is_w) AS {mean}, countIf(is_w) AS w_total,
+            quantileTDigestIf(0.95)({column}, is_b) AS b_p95, countIf(is_b) AS b_total
+        FROM base WHERE ip IN (SELECT ip FROM base WHERE is_w GROUP BY ip HAVING count() >= {window_floor})
+        GROUP BY ip HAVING w_total >= {window_floor} AND b_total > 0{extra_having})
+    SELECT w.ip, w.{peak}, w.{mean}, w.w_total, w.b_p95 FROM agg w
+    WHERE w.w_total >= {window_floor} AND w.{peak} > w.b_p95 * 3{order} """
 
 
 _CITY_LABEL = "concat(city, ', ', region, ', ', country) AS label, city, region, country"
@@ -243,22 +412,21 @@ _CITY_LABEL = "concat(city, ', ', region, ', ', country) AS label, city, region,
 
 def _beaconing(entity: str, diversity: str) -> str:
     """Regular-cadence (beaconing) detection per ``entity``: gap statistics over distinct active seconds."""
-    return f""" , meta AS (SELECT {entity}, {diversity} AS diversity, count() AS n_events, (max(sec) - min(sec)) AS span_s
-        FROM base GROUP BY {entity} HAVING n_events >= 13 AND (n_events * 1.0 / nullIf(span_s, 0)) < 2.0),
-    secs AS (SELECT {entity}, sec FROM base WHERE {entity} IN (SELECT {entity} FROM meta) GROUP BY {entity}, sec),
-    gaps AS (SELECT {entity}, sec - lagInFrame(sec) OVER (PARTITION BY {entity} ORDER BY sec ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS gap,
-               row_number() OVER (PARTITION BY {entity} ORDER BY sec) AS position FROM secs),
-    g AS (SELECT {entity}, gap FROM gaps WHERE position > 1),
-    gap_counts AS (SELECT {entity}, gap, count() AS occurrences FROM g GROUP BY {entity}, gap),
-    modes AS (SELECT {entity}, argMax(gap, tuple(occurrences, -gap)) AS mode_gap FROM gap_counts GROUP BY {entity}),
-    agg AS (SELECT g.{entity} AS {entity}, count() AS n_gaps, avg(g.gap) AS mean_gap, varSamp(g.gap) AS var_gap,
-               stddevSamp(g.gap) AS sd_gap, any(m.mode_gap) AS mode_gap, avg(if(abs(g.gap - m.mode_gap) <= 1, 1.0, 0.0)) AS modal_frac
-        FROM g INNER JOIN modes m ON g.{entity} = m.{entity} GROUP BY g.{entity} HAVING n_gaps >= 12)
-    SELECT a.{entity}, a.n_gaps, d.n_events, round(a.mean_gap, 2) AS avg_interval, round(a.sd_gap, 2) AS stddev_interval,
+    return f""" , meta AS (SELECT {entity}, {diversity} AS diversity, count() AS n_events, (max(sec) - min(sec)) AS span_s,
+            arraySlice(arrayDifference(arraySort(groupUniqArray(sec))), 2) AS gaps_arr
+        FROM base GROUP BY {entity} HAVING n_events >= 13 AND length(gaps_arr) >= 12 AND (n_events * 1.0 / nullIf(span_s, 0)) < 2.0),
+    agg AS (SELECT {entity}, diversity, n_events, span_s,
+            length(gaps_arr) AS n_gaps, arrayAvg(gaps_arr) AS mean_gap,
+            arrayReduce('varSamp', gaps_arr) AS var_gap, arrayReduce('stddevSamp', gaps_arr) AS sd_gap,
+            arrayDistinct(gaps_arr) AS u_gaps,
+            arrayReduce('argMax', u_gaps, arrayMap(x -> tuple(countEqual(gaps_arr, x), -x), u_gaps)) AS mode_gap,
+            arrayAvg(x -> if(abs(x - mode_gap) <= 1, 1.0, 0.0), gaps_arr) AS modal_frac
+        FROM meta)
+    SELECT a.{entity}, a.n_gaps, a.n_events, round(a.mean_gap, 2) AS avg_interval, round(a.sd_gap, 2) AS stddev_interval,
            round(sqrt(greatest(a.var_gap - 1.0 / 12.0, 0)) / nullIf(a.mean_gap, 0), 3) AS cv_corr,
-           round(a.modal_frac, 3) AS modal_frac, d.diversity, d.span_s, a.mode_gap
-    FROM agg a INNER JOIN meta d ON a.{entity} = d.{entity}
-    WHERE a.n_gaps >= 12 AND (d.n_events * 1.0 / nullIf(d.span_s, 0)) < 2.0
+           round(a.modal_frac, 3) AS modal_frac, a.diversity, a.span_s, a.mode_gap
+    FROM agg a
+    WHERE a.n_gaps >= 12 AND (a.n_events * 1.0 / nullIf(a.span_s, 0)) < 2.0
       AND ((a.mean_gap >= 5 AND sqrt(greatest(a.var_gap - 1.0 / 12.0, 0)) / nullIf(a.mean_gap, 0) < 0.3 AND a.modal_frac >= 0.6)
         OR (a.mean_gap >= 1 AND a.mean_gap < 5 AND a.modal_frac >= 0.85))
     ORDER BY a.modal_frac DESC, a.n_gaps DESC LIMIT 15 """
@@ -285,22 +453,51 @@ def impossible_distance(
     """Fingerprints whose client sits farther from the serving POP than the measured RTT physically allows."""
     if fingerprint_column not in ("ja4", "ja3"):
         raise ValueError("fingerprint column must be ja4 or ja3")
-    pops = []
-    for code, (lat, lon) in pop_coordinates.items():
+    codes: list[str] = []
+    lats: list[str] = []
+    lons: list[str] = []
+    for code, (lat, lon) in sorted(pop_coordinates.items()):
         if not POP_CODE.fullmatch(code):
             raise ValueError("invalid POP code")
-        pops.append(f"('{code}', {float(lat)!r}, {float(lon)!r})")
-    edge = " AND lower(edge) IN ('1', 'true')" if edge_only else ""
+        codes.append(f"'{code}'")
+        lats.append(repr(float(lat)))
+        lons.append(repr(float(lon)))
+    keys_sql = ", ".join(codes)
+    lats_sql = ", ".join(lats)
+    lons_sql = ", ".join(lons)
+    edge = " AND edge IN ('1', 'true', 'True', 'TRUE')" if edge_only else ""
+    prewhere_parts: list[str] = []
+    if edge_only:
+        prewhere_parts.append("custom_fields['edge'] IN ('1', 'true', 'True', 'TRUE')")
+    prewhere_parts.extend(
+        [
+            f"custom_fields['{fingerprint_column}'] != ''",
+            "custom_fields['pop'] != ''",
+            "custom_fields['tcp_rtt'] != ''",
+            "custom_fields['lat'] != ''",
+            "custom_fields['lon'] != ''",
+            "toFloat64OrNull(custom_fields['tcp_rtt']) > 0",
+            "toFloat64OrNull(custom_fields['tcp_rtt']) <= 100100",
+        ]
+    )
     columns: tuple[str, ...] = ("ip", "pop", "lat", "lon", "tcp_rtt", "country", "city", fingerprint_column)
     if edge_only:
         columns += ("edge",)
-    sql = f""" , pop_coords AS (SELECT t.1 AS pop_code, t.2 AS pop_lat, t.3 AS pop_lon FROM (SELECT arrayJoin([{", ".join(pops)}]) AS t)),
-    flagged AS (SELECT {fingerprint_column} AS fp, b.ip AS ip, b.pop AS pop, round(b.lat, 3) AS client_lat, round(b.lon, 3) AS client_lon,
-               c.pop_lat AS pop_lat, c.pop_lon AS pop_lon, b.tcp_rtt AS tcp_rtt, b.country AS country, b.city AS city,
-               round(2 * 6371 * asin(sqrt(pow(sin(radians(b.lat - c.pop_lat) / 2), 2)
-                   + cos(radians(b.lat)) * cos(radians(c.pop_lat)) * pow(sin(radians(b.lon - c.pop_lon) / 2), 2))), 1) AS distance_km,
-               round((b.tcp_rtt / 2.0 / 1e6) * 200000 * 2, 1) AS max_km
-        FROM base b INNER JOIN pop_coords c ON b.pop = c.pop_code)
+    sql = f""" , with_pops AS (SELECT {fingerprint_column} AS fp, ip, pop, lat, lon,
+               transform(pop, [{keys_sql}], [{lats_sql}], 999.0) AS pop_lat,
+               transform(pop, [{keys_sql}], [{lons_sql}], 999.0) AS pop_lon,
+               tcp_rtt, country, city,
+               round((tcp_rtt / 2.0 / 1e6) * 200000 * 2, 1) AS max_km,
+               _sample_weight
+        FROM base
+        WHERE transform(pop, [{keys_sql}], [{lats_sql}], 999.0) <= 90.0),
+    flagged AS (SELECT fp, ip, pop, round(lat, 3) AS client_lat, round(lon, 3) AS client_lon,
+               pop_lat, pop_lon, tcp_rtt, country, city,
+               round(2 * 6371 * asin(sqrt(pow(sin(radians(lat - pop_lat) / 2), 2)
+                   + cos(radians(lat)) * cos(radians(pop_lat)) * pow(sin(radians(lon - pop_lon) / 2), 2))), 1) AS distance_km,
+               max_km,
+               _sample_weight
+        FROM with_pops)
     SELECT fp, count() AS hits, max(distance_km - max_km) AS worst_excess_km, max(distance_km) AS max_dist_km,
            min(max_km) AS min_allowed_km, any(pop) AS pop, any(ip) AS sample_ip, any(client_lat), any(client_lon),
            any(pop_lat), any(pop_lon), any(tcp_rtt), any(country), any(city)
@@ -308,14 +505,65 @@ def impossible_distance(
     return Detection(
         columns,
         sql,
-        row_filter=f"lat IS NOT NULL AND lon IS NOT NULL AND tcp_rtt IS NOT NULL AND tcp_rtt > 0 AND {fingerprint_column} != ''{edge}",
+        row_filter=(
+            "lat IS NOT NULL AND lon IS NOT NULL "
+            "AND lat BETWEEN -90 AND 90 AND lon BETWEEN -180 AND 180 "
+            f"AND tcp_rtt IS NOT NULL AND tcp_rtt > 0 AND tcp_rtt <= 100100 AND {fingerprint_column} != ''{edge}"
+        ),
         window_only=True,
+        prewhere=" AND ".join(prewhere_parts),
         needs_baseline=False,
     )
 
 
+_CRAWLER_TOKEN = "'([a-z0-9_.-]*(?:bot|crawler|spider|slurp|archiver|scraper|externalagent|extended|other|preview)[a-z0-9_.-]*|headless[a-z0-9_.-]*|python-[a-z0-9_.-]+|go-http-client|curl|wget|scrapy|aiohttp|httpx|okhttp|axios)'"
+_BOT_STEM_SUFFIX = "'(-searchbot|-assistbot|-externalagent|-extended|-user|searchbot|assistbot|externalagent|extended|crawler|spider|slurp|archiver|scraper|preview|other|bot).*$'"
+_BOT_STEM = f"coalesce(nullIf(replaceRegexpOne(raw_tok, {_BOT_STEM_SUFFIX}, ''), ''), raw_tok)"
+_CRAWLER_UA_NEEDLES = (
+    "['bot', 'crawler', 'spider', 'slurp', 'archiver', 'scraper', 'externalagent', 'extended', "
+    "'other', 'preview', 'headless', 'python-', 'go-http-client', 'curl', 'wget', 'scrapy', "
+    "'aiohttp', 'httpx', 'okhttp', 'axios']"
+)
+_CRAWLER_WINDOW_SAMPLE_STRIDE = 4
+_INLINE_SAMPLE_WEIGHT = clickhouse_sample_weight_sql()
+# crawler_traffic is non-empty exactly when a bot stem has 50+ window requests; deciding that
+# from sampled window blocks avoids re-running a full-range scan for the guard.
+_CRAWLER_WIN_SCOPE = " AND ".join(visible_fact_clauses("request"))
+_CRAWLER_IN_WINDOW = (
+    f"(SELECT count() FROM (SELECT {_BOT_STEM} AS bot_stem FROM ("
+    f"SELECT extract(lower(ua), {_CRAWLER_TOKEN}) AS raw_tok, cnt * {_CRAWLER_WINDOW_SAMPLE_STRIDE} AS cnt FROM ("
+    f"SELECT custom_fields['ua'] AS ua, sum({_INLINE_SAMPLE_WEIGHT}) AS cnt FROM request_facts "
+    f"PREWHERE {_CRAWLER_WIN_SCOPE} AND event_timestamp >= {{window_start:DateTime64(3)}} "
+    "AND event_timestamp < {window_end:DateTime64(3)} "
+    f"AND intDiv(toUnixTimestamp(event_timestamp), 300) % {_CRAWLER_WINDOW_SAMPLE_STRIDE} = 0 "
+    f"WHERE custom_fields['ua'] != '' AND multiSearchAnyCaseInsensitive(custom_fields['ua'], {_CRAWLER_UA_NEEDLES}) GROUP BY ua"
+    ")) WHERE raw_tok != '' AND bot_stem != '' GROUP BY bot_stem HAVING sum(cnt) >= 50)) > 0"
+)
+_STALE_CHROME_WIN_FILTER = (
+    "custom_fields['ua'] != '' AND positionCaseInsensitive(custom_fields['ua'], 'chrome') > 0 "
+    "AND NOT multiSearchAnyCaseInsensitive(custom_fields['ua'], ['bot', 'crawler', 'spider']) "
+    r"AND extract(custom_fields['ua'], 'Chrome/([0-9]+)\.') != '' "
+    r"AND toInt32OrZero(extract(custom_fields['ua'], 'Chrome/([0-9]+)\.')) < 131"
+)
+_STALE_CHROME_IN_WINDOW = (
+    r"chrome_version IN (SELECT extract(custom_fields['ua'], 'Chrome/([0-9]+)\.') FROM request_facts "
+    f"PREWHERE {_CRAWLER_WIN_SCOPE} AND event_timestamp >= {{window_start:DateTime64(3)}} "
+    f"AND event_timestamp < {{window_end:DateTime64(3)}}__W_SAMPLE__ WHERE {_STALE_CHROME_WIN_FILTER} "
+    f"GROUP BY 1 HAVING sum({_INLINE_SAMPLE_WEIGHT})__W_SCALE__ >= 500)"
+)
+_SHIELD_IN_WINDOW = (
+    "(SELECT count() FROM (SELECT 1 FROM request_facts "
+    f"PREWHERE {_CRAWLER_WIN_SCOPE} AND event_timestamp >= {{window_start:DateTime64(3)}} "
+    "AND event_timestamp < {window_end:DateTime64(3)} "
+    "WHERE custom_fields['edge'] IN ('1', 'true', 'True', 'TRUE') "
+    "AND custom_fields['rid'] != '' AND custom_fields['ottfb'] != '' "
+    "AND toFloat64OrNull(custom_fields['ottfb']) IS NOT NULL "
+    f"GROUP BY custom_fields['pop'] HAVING sum({_INLINE_SAMPLE_WEIGHT}) >= 5 LIMIT 1)) > 0"
+)
+
+
 DETECTIONS: dict[str, Detection] = {
-    "error_spikes": Detection(("url", "status"), _error_spike("url")),
+    "error_spikes": Detection(("url", "status"), _error_spike("url", pre_filtered=True)),
     "new_country_traffic": Detection(("country",), _new_traffic("country", 3, where="country != ''")),
     "ua_monoculture": Detection(("ua",), _share_spike("ua", "0.25")),
     "new_probe_urls": Detection(
@@ -323,20 +571,24 @@ DETECTIONS: dict[str, Detection] = {
         _base_group_sql(
             "url, countIf(is_w) AS w_cnt, countIf(is_b) AS b_cnt, avgIf(if(status >= 400, 1.0, 0.0), is_w) * 100 AS w_error_pct",
             "url",
-            where="url != '' AND match(url, {probe_regex:String})",
+            where="url != ''",
             having="w_cnt > 0 AND b_cnt = 0",
             order_by="w_cnt DESC",
             limit=25,
         ),
+        row_filter="match(url, {probe_regex:String})",
+        prewhere=_PROBE_PREWHERE,
     ),
     "proxy_surge": Detection(
         ("p_type",),
-        """ , agg AS (SELECT p_type, countIf(is_w) AS w_cnt, countIf(is_b) AS b_cnt FROM base WHERE p_type != '' GROUP BY p_type),
-    totals AS (SELECT sum(w_cnt) AS w_proxy_total, sum(b_cnt) AS b_proxy_total FROM agg),
-    all_rows AS (SELECT countIf(is_w) AS w_total_all, countIf(is_b) AS b_total_all FROM base)
-    SELECT a.p_type, a.w_cnt, a.b_cnt, r.w_total_all, r.b_total_all FROM agg a CROSS JOIN totals t CROSS JOIN all_rows r
-    WHERE (t.w_proxy_total * 100.0 / nullIf(r.w_total_all, 0)) >= 5
-      AND (t.w_proxy_total * 100.0 / nullIf(r.w_total_all, 0)) >= (t.b_proxy_total * 100.0 / nullIf(r.b_total_all, 0)) * 2 + 5 """,
+        """ , agg AS (SELECT p_type, countIf(is_w) AS w_cnt, countIf(is_b) AS b_cnt,
+            sumIf(countIf(is_w), p_type != '') OVER () AS w_proxy_total,
+            sumIf(countIf(is_b), p_type != '') OVER () AS b_proxy_total,
+            sum(countIf(is_w)) OVER () AS w_total_all,
+            sum(countIf(is_b)) OVER () AS b_total_all FROM base GROUP BY p_type)
+    SELECT a.p_type, a.w_cnt, a.b_cnt, a.w_total_all, a.b_total_all FROM agg a
+    WHERE a.p_type != '' AND (a.w_proxy_total * 100.0 / nullIf(a.w_total_all, 0)) >= 5
+      AND (a.w_proxy_total * 100.0 / nullIf(a.w_total_all, 0)) >= (a.b_proxy_total * 100.0 / nullIf(a.b_total_all, 0)) * 2 + 5 """,
     ),
     "asn_concentration": Detection(("asn",), _share_spike("asn", "0.20", extra_row="WHERE asn IS NOT NULL")),
     "cache_collapse": Detection(
@@ -401,10 +653,13 @@ DETECTIONS: dict[str, Detection] = {
     ),
     "origin_error_rate": Detection(
         ("ost",),
-        """ , totals AS (SELECT countIf(is_w) AS w_total, countIf(is_b) AS b_total, countIf(is_w AND ost >= 500) AS w_5xx, countIf(is_b AND ost >= 500) AS b_5xx FROM base),
-    by_status AS (SELECT ost AS status, count() AS w_cnt FROM base WHERE is_w AND ost >= 500 GROUP BY ost)
-    SELECT s.status, s.w_cnt, t.w_total, t.b_total, t.w_5xx, t.b_5xx FROM by_status s CROSS JOIN totals t
-    WHERE (t.w_5xx * 100.0 / nullIf(t.w_total, 0)) >= 1.0 AND (t.w_5xx * 100.0 / nullIf(t.w_total, 0)) > (t.b_5xx * 100.0 / nullIf(t.b_total, 0)) * 2 """,
+        """ , by_status AS (SELECT ost AS status, countIf(is_w) AS w_cnt, countIf(is_b) AS b_cnt,
+            sum(countIf(is_w)) OVER () AS w_total, sum(countIf(is_b)) OVER () AS b_total,
+            sumIf(countIf(is_w), ost >= 500) OVER () AS w_5xx, sumIf(countIf(is_b), ost >= 500) OVER () AS b_5xx
+            FROM base GROUP BY ost)
+    SELECT s.status, s.w_cnt, s.w_total, s.b_total, s.w_5xx, s.b_5xx FROM by_status s
+    WHERE s.status >= 500 AND s.w_cnt > 0
+      AND (s.w_5xx * 100.0 / nullIf(s.w_total, 0)) >= 1.0 AND (s.w_5xx * 100.0 / nullIf(s.w_total, 0)) > (s.b_5xx * 100.0 / nullIf(s.b_total, 0)) * 2 """,
         row_filter="ost IS NOT NULL",
     ),
     "origin_retries": Detection(
@@ -421,9 +676,10 @@ DETECTIONS: dict[str, Detection] = {
     ),
     "origin_ip_failure": Detection(
         ("oip", "ost"),
-        """ , stats AS (SELECT oip, count() AS requests, round(countIf(ost >= 500) * 100.0 / nullIf(count(), 0), 1) AS error_pct FROM base GROUP BY oip HAVING requests >= 10),
-    med AS (SELECT quantileExactInclusive(0.5)(error_pct) AS median_rate FROM stats)
-    SELECT s.oip, s.requests, s.error_pct, m.median_rate FROM stats s CROSS JOIN med m WHERE s.error_pct > m.median_rate * 3 AND s.error_pct > 5 ORDER BY s.error_pct DESC """,
+        """ , stats AS (SELECT oip, count() AS requests, round(countIf(ost >= 500) * 100.0 / nullIf(count(), 0), 1) AS error_pct,
+            quantileExactInclusive(0.5)(round(countIf(ost >= 500) * 100.0 / nullIf(count(), 0), 1)) OVER () AS median_rate
+            FROM base GROUP BY oip HAVING requests >= 10)
+    SELECT s.oip, s.requests, s.error_pct, s.median_rate FROM stats s WHERE s.error_pct > s.median_rate * 3 AND s.error_pct > 5 ORDER BY s.error_pct DESC """,
         row_filter="oip != '' AND ost IS NOT NULL",
         window_only=True,
     ),
@@ -432,6 +688,7 @@ DETECTIONS: dict[str, Detection] = {
         _base_group_sql(
             "ip, countIf(is_w AND status = 404) AS w_404, countIf(is_w) AS w_total, uniqExactIf(url, is_w AND status = 404) AS w_distinct_404, countIf(is_b AND status = 404) AS b_404",
             "ip",
+            where="ip IN (SELECT ip FROM base WHERE is_w AND status = 404 GROUP BY ip HAVING count() >= 20)",
             having="w_404 >= 20 AND w_404 * 1.0 / nullIf(w_total, 0) >= 0.7 AND w_distinct_404 >= 15",
             order_by="w_404 DESC",
             limit=15,
@@ -457,6 +714,7 @@ DETECTIONS: dict[str, Detection] = {
         _base_group_sql(
             "asn, countIf(is_w AND p_type = 'hosting') AS w_hosting, countIf(is_w) AS w_total, countIf(is_b AND p_type = 'hosting') AS b_hosting, countIf(is_b) AS b_total",
             "asn",
+            where="asn IN (SELECT asn FROM base WHERE is_w GROUP BY asn HAVING count() >= 50)",
             having="w_total >= 50 AND (w_hosting * 1.0 / w_total) >= 0.3 AND (b_total = 0 OR (w_hosting * 1.0 / w_total) >= (b_hosting * 1.0 / nullIf(b_total, 0)) * 3 + 0.10)",
             order_by="w_hosting DESC",
             limit=15,
@@ -468,6 +726,7 @@ DETECTIONS: dict[str, Detection] = {
         _base_group_sql(
             "metro, quantileTDigestIf(0.5)(delivery_rate, is_w) AS w_med, quantileTDigestIf(0.5)(delivery_rate, is_b) AS b_med, countIf(is_w) AS w_total, countIf(is_b) AS b_total",
             "metro",
+            where="metro IN (SELECT metro FROM base WHERE is_w GROUP BY metro HAVING count() >= 20)",
             having="w_total >= 20 AND b_total >= 50 AND w_med > 0 AND b_med > 0 AND w_med <= b_med * 0.5",
             order_by="(b_med - w_med) DESC",
             limit=15,
@@ -502,20 +761,19 @@ DETECTIONS: dict[str, Detection] = {
     "payload_compression_regression": Detection(
         ("url", "status", "resp_bytes", "resp_header_content_encoding"),
         _rate_regression(
-            "uncompressed",
-            from_table="(SELECT url, is_w, is_b, NOT match(lower(resp_header_content_encoding), 'gzip|br|zstd|deflate') AS uncompressed FROM base)",
+            "NOT match(lower(resp_header_content_encoding), 'gzip|br|zstd|deflate')",
         ),
         row_filter="status = 200 AND resp_bytes >= 1024 AND url != '' AND match(url, {compress_regex:String})",
     ),
     "session_harvesting": Detection(
-        ("ip", "cookie_session"),
-        """ , win AS (SELECT ip, uniqExactIf(cookie_session, is_w) AS w_sessions, countIf(is_w) AS w_reqs, uniqExactIf(cookie_session, is_b) AS b_sessions FROM base GROUP BY ip HAVING w_sessions >= 20)
+        ("ip", "edge_sid"),
+        """ , win AS (SELECT ip, uniqExactIf(edge_sid, is_w) AS w_sessions, countIf(is_w) AS w_reqs, uniqExactIf(edge_sid, is_b) AS b_sessions FROM base WHERE ip IN (SELECT ip FROM base WHERE is_w GROUP BY ip HAVING uniqExact(edge_sid) >= 20) GROUP BY ip HAVING w_sessions >= 20)
     SELECT ip, w_sessions, w_reqs, b_sessions FROM win WHERE w_sessions > b_sessions * 2 + 10 ORDER BY w_sessions DESC LIMIT 15 """,
-        row_filter="ip != '' AND cookie_session != ''",
+        row_filter="ip != '' AND edge_sid != ''",
     ),
     "timeout_split": Detection(
         ("oconnect_ms", "ottfb"),
-        f""" , prepared AS (SELECT oconnect_ms, greatest(ottfb / 1000.0 - oconnect_ms, 0) AS read_ms, is_w, is_b FROM base),
+        f""" , prepared AS (SELECT oconnect_ms, greatest(ottfb / 1000.0 - oconnect_ms, 0) AS read_ms, _sample_weight, is_w, is_b FROM base),
     agg AS (SELECT {_P95}(oconnect_ms, is_w) AS w_conn, {_P95}(oconnect_ms, is_b) AS b_conn,
                {_P95}(read_ms, is_w) AS w_read, {_P95}(read_ms, is_b) AS b_read, countIf(is_w) AS w_total, countIf(is_b) AS b_total FROM prepared)
     SELECT w_conn, b_conn, w_read, b_read, w_total, b_total FROM agg
@@ -536,19 +794,22 @@ DETECTIONS: dict[str, Detection] = {
     "low_and_slow": Detection(
         ("ip", "url", "sec"),
         _base_group_sql(
-            "ip, count() AS hits, uniqExact(url) AS distinct_paths, (max(sec) - min(sec)) AS span_s, round(count() * 1.0 / nullIf(max(sec) - min(sec), 0), 5) AS rps",
+            "ip, count() AS hits, uniqCombined(url) AS distinct_paths, (max(sec) - min(sec)) AS span_s, round(count() * 1.0 / nullIf(max(sec) - min(sec), 0), 5) AS rps",
             "ip",
             having="hits >= 5 AND distinct_paths >= 3 AND span_s >= 600 AND count() * 1.0 / nullIf(max(sec) - min(sec), 0) < 0.2",
             order_by="distinct_paths DESC, span_s DESC",
             limit=15,
         ),
         row_filter="ip != '' AND url != '' AND match(url, {probe_regex:String})",
+        prewhere=_PROBE_PREWHERE,
+        baseline_sampled=True,
     ),
     "credential_enumeration": Detection(
         ("ip", "url", "status"),
         _base_group_sql(
             "ip, countIf(is_w AND status IN (401, 403)) AS w_denied, countIf(is_w) AS w_attempts, uniqExactIf(url, is_w) AS w_paths, countIf(is_b AND status IN (401, 403)) AS b_denied",
             "ip",
+            where="ip IN (SELECT ip FROM base WHERE is_w AND status IN (401, 403) GROUP BY ip HAVING count() >= 20)",
             having="w_denied >= 20 AND w_denied * 1.0 / nullIf(w_attempts, 0) >= 0.5 AND w_denied > b_denied / greatest({baseline_hours:Float64}, 1.0) * {window_hours:Float64} * 3 + 5",
             order_by="w_denied DESC",
             limit=15,
@@ -559,7 +820,7 @@ DETECTIONS: dict[str, Detection] = {
         ("asn", "ploss", "rtt_var", "retrans"),
         f""" , health AS (SELECT asn, avgIf(ploss, is_w) AS w_ploss, avgIf(ploss, is_b) AS b_ploss, {_P95}(rtt_var, is_w) AS w_jitter, {_P95}(rtt_var, is_b) AS b_jitter,
             avgIf(retrans, is_w) AS w_retrans, avgIf(retrans, is_b) AS b_retrans, countIf(is_w) AS w_total, countIf(is_b) AS b_total
-        FROM base GROUP BY asn HAVING w_total >= 50 AND b_total >= 100)
+        FROM base WHERE asn IN (SELECT asn FROM base WHERE is_w GROUP BY asn HAVING count() >= 50) GROUP BY asn HAVING w_total >= 50 AND b_total >= 100)
     SELECT asn, w_ploss, b_ploss, w_jitter, b_jitter, w_retrans, b_retrans, w_total, b_total FROM health
     WHERE ((coalesce(w_ploss, 0) >= 0.02 AND coalesce(w_ploss, 0) >= coalesce(b_ploss, 0) * 2 + 0.005)
         OR (w_jitter >= b_jitter * 2 AND w_jitter - b_jitter >= 20000) OR (coalesce(w_retrans, 0) >= coalesce(b_retrans, 0) * 2 + 0.5))
@@ -571,6 +832,7 @@ DETECTIONS: dict[str, Detection] = {
         _base_group_sql(
             f"{_CITY_LABEL}, countIf(is_w) AS w_cnt, countIf(is_b) AS b_cnt, w_cnt * 1.0 / greatest(b_cnt * 1.0 / greatest({{baseline_hours:Float64}}, 1.0) * {{window_hours:Float64}}, 1.0) AS spike_ratio",
             "city, region, country",
+            where="(city, region, country) IN (SELECT city, region, country FROM base WHERE is_w GROUP BY city, region, country HAVING count() >= 20)",
             having="w_cnt >= 20 AND w_cnt > b_cnt / greatest({baseline_hours:Float64}, 1.0) * {window_hours:Float64} * 3",
             order_by="spike_ratio DESC",
             limit=15,
@@ -605,6 +867,7 @@ DETECTIONS: dict[str, Detection] = {
         _base_group_sql(
             "asn, metro, quantileTDigestIf(0.50)(tcp_rtt, is_w) / 1000.0 AS w_med, quantileTDigestIf(0.50)(tcp_rtt, is_b) / 1000.0 AS b_med, countIf(is_w) AS w_total, countIf(is_b) AS b_total",
             "asn, metro",
+            where="(asn, metro) IN (SELECT asn, metro FROM base WHERE is_w GROUP BY asn, metro HAVING count() >= 20)",
             having="w_total >= 20 AND b_total >= 50 AND w_med >= b_med * 1.5 AND w_med - b_med >= 20",
             order_by="(w_med - b_med) DESC",
             limit=15,
@@ -640,14 +903,16 @@ DETECTIONS: dict[str, Detection] = {
     ),
     "shield_path_degradation": Detection(
         ("rid", "prid", "pop", "ottfb", "edge"),
-        """ , edge_logs AS (SELECT rid, pop, ottfb, is_w, is_b FROM base WHERE lower(edge) IN ('1', 'true')),
-    shield_logs AS (SELECT prid, pop, ottfb FROM base WHERE lower(edge) IN ('0', 'false') AND prid != ''),
+        """ , edge_logs AS (SELECT rid, pop, ottfb, _sample_weight, is_w, is_b FROM base WHERE edge IN ('1', 'true', 'True', 'TRUE') AND rid != ''),
+    shield_logs AS (SELECT prid, pop, ottfb FROM base WHERE edge IN ('0', 'false', 'False', 'FALSE') AND prid != ''),
     joined AS (SELECT e.pop AS edge_pop, if(ifNull(s.prid, '') = '', 'Direct to Origin', s.pop) AS shield_pop,
-               (e.ottfb - ifNull(s.ottfb, 0)) / 1000.0 AS transit_ms, e.is_w AS is_w, e.is_b AS is_b
+               (e.ottfb - ifNull(s.ottfb, 0)) / 1000.0 AS transit_ms, e._sample_weight AS _sample_weight, e.is_w AS is_w, e.is_b AS is_b
         FROM edge_logs e LEFT JOIN shield_logs s ON s.prid = e.rid)
-    SELECT edge_pop, shield_pop, quantileTDigestIf(0.50)(transit_ms, is_w) AS w_p50, quantileTDigestIf(0.50)(transit_ms, is_b) AS b_p50, countIf(is_w) AS w_cnt
+    SELECT edge_pop, shield_pop, quantileTDigestIf(0.50)(transit_ms, is_w) AS w_p50, quantileTDigestIf(0.50)(transit_ms, is_b) AS b_p50, countIf(is_w)__W_SCALE__ AS w_cnt
     FROM joined GROUP BY edge_pop, shield_pop HAVING w_cnt >= 5 AND w_p50 > b_p50 * 1.5 ORDER BY (w_p50 / nullIf(b_p50, 0)) DESC LIMIT 20 """,
-        row_filter="ottfb IS NOT NULL",
+        row_filter=f"custom_fields['ottfb'] != '' AND ottfb IS NOT NULL AND (rid != '' OR prid != '') AND {_SHIELD_IN_WINDOW}",
+        baseline_sampled=True,
+        window_sampled=True,
     ),
     "repeated_patterns": Detection(
         ("sec", "ip", "ua"),
@@ -657,18 +922,22 @@ DETECTIONS: dict[str, Detection] = {
     ),
     "stale_browser_version": Detection(
         ("ip", "ua", "chrome_version"),
-        """ , win AS (SELECT chrome_version, countIf(is_w) AS w_reqs, uniqExactIf(ip, is_w) AS w_ips, countIf(is_b) AS b_reqs FROM base GROUP BY chrome_version HAVING w_reqs >= 500)
+        """ , win AS (SELECT chrome_version, countIf(is_w)__W_SCALE__ AS w_reqs, uniqCombinedIf(ip, is_w) AS w_ips, countIf(is_b)__B_SCALE__ AS b_reqs FROM base GROUP BY chrome_version HAVING w_reqs >= 500)
     SELECT concat('Chrome ', chrome_version) AS label, w_reqs, w_ips,
         w_reqs * 1.0 / greatest(b_reqs / greatest({baseline_hours:Float64}, 1.0) * {window_hours:Float64}, 1.0) AS surge_ratio
     FROM win WHERE w_reqs > b_reqs / greatest({baseline_hours:Float64}, 1.0) * {window_hours:Float64} * 2.5 ORDER BY surge_ratio DESC LIMIT 10 """,
         row_filter=(
-            "positionCaseInsensitive(ua, 'chrome') > 0 AND positionCaseInsensitive(ua, 'bot') = 0 "
-            "AND positionCaseInsensitive(ua, 'crawler') = 0 AND positionCaseInsensitive(ua, 'spider') = 0 AND chrome_version != '' AND toInt32OrZero(chrome_version) < 131"
+            "positionCaseInsensitive(ua, 'chrome') > 0 "
+            "AND NOT multiSearchAnyCaseInsensitive(ua, ['bot', 'crawler', 'spider']) "
+            "AND chrome_version != '' AND toInt32OrZero(chrome_version) < 131 "
+            f"AND {_STALE_CHROME_IN_WINDOW}"
         ),
+        baseline_sampled=True,
+        window_sampled=True,
     ),
     "orphaned_deep_crawl": Detection(
         ("ip", "url", "referer"),
-        """ , win AS (SELECT ip, countIf(is_w) AS w_reqs, uniqExactIf(url, is_w) AS w_distinct_urls, countIf(is_b) AS b_reqs FROM base GROUP BY ip HAVING w_reqs >= 50 AND w_distinct_urls >= 10)
+        """ , win AS (SELECT ip, countIf(is_w) AS w_reqs, uniqExactIf(url, is_w) AS w_distinct_urls, countIf(is_b) AS b_reqs FROM base WHERE ip IN (SELECT ip FROM base WHERE is_w GROUP BY ip HAVING count() >= 50) GROUP BY ip HAVING w_reqs >= 50 AND w_distinct_urls >= 10)
     SELECT ip AS label, w_reqs, w_distinct_urls, b_reqs, w_reqs * 1.0 / greatest(toFloat64(w_distinct_urls), 1.0) AS requests_per_url,
         w_reqs * 1.0 / greatest(b_reqs / greatest({baseline_hours:Float64}, 1.0) * {window_hours:Float64}, 1.0) AS surge_ratio
     FROM win ORDER BY w_reqs DESC LIMIT 15 """,
@@ -679,6 +948,7 @@ DETECTIONS: dict[str, Detection] = {
         _base_group_sql(
             "ja4 AS label, uniqExactIf(ip, is_w) AS w_ips, uniqExactIf(asn, is_w) AS w_asns, countIf(is_w) AS w_requests, uniqExactIf(ip, is_b) AS b_ips, w_asns * 1.0 / greatest(toFloat64(uniqExactIf(asn, is_b)), 1.0) AS asn_expansion_ratio",
             "ja4",
+            where="ja4 IN (SELECT ja4 FROM base WHERE is_w GROUP BY ja4 HAVING uniqExact(ip) >= 30 AND uniqExact(asn) >= 5)",
             having="w_ips >= 30 AND w_asns >= 5",
             order_by="asn_expansion_ratio DESC",
             limit=10,
@@ -687,34 +957,64 @@ DETECTIONS: dict[str, Detection] = {
     ),
     "crawler_disparity": Detection(
         ("ua", "referer", "ip", "resp_bytes"),
-        """ , tagged AS (SELECT ip, is_w, is_b, coalesce(resp_bytes, 0) AS r_bytes,
-            extract(lower(ua), '([a-z0-9_.-]*(?:bot|crawler|spider|slurp|archiver|scraper|externalagent|extended|other|preview)[a-z0-9_.-]*|headless[a-z0-9_.-]*|python-[a-z0-9_.-]+|go-http-client|curl|wget|scrapy|aiohttp|httpx|okhttp|axios)') AS raw_tok,
-            extract(lower(ua), 'https?://(?:www\\.)?([^/.:;\\s)]+)') AS ua_dom,
-            extract(lower(ua), '([a-z0-9]+)-(?:user|externalfetcher)') AS user_fetcher_stem,
-            extract(lower(referer), 'https?://(?:www\\.)?([^/.:;\\s]+)') AS ref_dom FROM base),
-    classified AS (SELECT ip, is_w, is_b, r_bytes, raw_tok, ua_dom, (raw_tok != '') AS is_crawler, (raw_tok = '') AS is_human,
-            if(replaceRegexpOne(raw_tok, '(-searchbot|-assistbot|-externalagent|-extended|-user|searchbot|assistbot|externalagent|extended|crawler|spider|slurp|archiver|scraper|preview|other|bot).*$', '') != '',
-               replaceRegexpOne(raw_tok, '(-searchbot|-assistbot|-externalagent|-extended|-user|searchbot|assistbot|externalagent|extended|crawler|spider|slurp|archiver|scraper|preview|other|bot).*$', ''), raw_tok) AS bot_stem,
-            if(user_fetcher_stem != '', user_fetcher_stem, ref_dom) AS ref_stem FROM tagged),
-    site_win AS (SELECT greatest(sumIf(r_bytes, is_w), 1) AS total_site_bytes FROM classified),
-    crawler_traffic AS (SELECT bot_stem, min(raw_tok) AS raw_tok, max(ua_dom) AS ua_dom, countIf(is_w) AS w_crawls, countIf(is_b) AS b_crawls,
-               sumIf(r_bytes, is_w) AS w_bytes, sumIf(r_bytes, is_b) AS b_bytes FROM classified WHERE is_crawler AND bot_stem != '' GROUP BY bot_stem HAVING w_crawls >= 50),
-    human_refs AS (SELECT ip, is_w, is_b, ref_stem FROM classified WHERE is_human AND ip != '' AND ref_stem != ''),
-    referred AS (SELECT c.bot_stem AS bot_stem, uniqExactIf(h.ip, h.is_w) AS w_referrals, uniqExactIf(h.ip, h.is_b) AS b_referrals
-        FROM crawler_traffic c CROSS JOIN human_refs h
-        WHERE c.bot_stem = h.ref_stem OR (length(replaceRegexpAll(c.bot_stem, '[aeiou]', '')) >= 3 AND replaceRegexpAll(c.bot_stem, '[aeiou]', '') = replaceRegexpAll(h.ref_stem, '[aeiou]', ''))
-           OR (length(c.bot_stem) >= 3 AND length(h.ref_stem) >= 3 AND (position(h.ref_stem, c.bot_stem) > 0 OR position(c.bot_stem, h.ref_stem) > 0))
-           OR (c.ua_dom != '' AND c.ua_dom = h.ref_stem) GROUP BY c.bot_stem)
-    SELECT c.raw_tok AS label, c.w_crawls, ifNull(r.w_referrals, 0) AS w_referrals, c.w_bytes,
-        c.w_crawls * 1.0 / greatest(ifNull(r.w_referrals, 0), 1) AS crawls_per_referral,
-        c.b_crawls * 1.0 / greatest(ifNull(r.b_referrals, 0), 1) AS baseline_crawls_per_referral,
-        c.w_bytes * 1.0 / greatest(ifNull(r.w_referrals, 0), 1) AS bytes_per_referral,
-        c.b_bytes * 1.0 / greatest(ifNull(r.b_referrals, 0), 1) AS baseline_bytes_per_referral,
-        round(c.w_bytes * 100.0 / s.total_site_bytes, 2) AS bandwidth_share_pct
-    FROM crawler_traffic c CROSS JOIN site_win s LEFT JOIN referred r ON c.bot_stem = r.bot_stem
-    WHERE c.w_crawls >= 50 AND (ifNull(r.w_referrals, 0) = 0 OR c.w_crawls * 1.0 / greatest(ifNull(r.w_referrals, 0), 1) >= 100.0 OR c.w_bytes * 1.0 / greatest(ifNull(r.w_referrals, 0), 1) >= 1048576.0)
+        f""" , pre AS (SELECT ua, referer, ip, resp_bytes, _sample_weight, is_w, is_b,
+            multiSearchAnyCaseInsensitive(ua, {_CRAWLER_UA_NEEDLES}) AS is_bot_ua,
+            (positionCaseInsensitive(ua, '-user') > 0 OR positionCaseInsensitive(ua, '-externalfetcher') > 0) AS is_ref_ua
+        FROM base),
+    site_totals AS (SELECT greatest((SELECT sum(toInt64OrZero(custom_fields['resp_bytes'])) FROM request_facts PREWHERE {_CRAWLER_WIN_SCOPE} AND event_timestamp >= {{window_start:DateTime64(3)}} AND event_timestamp < {{window_end:DateTime64(3)}}__W_SAMPLE__)__W_SCALE__, 1) AS site_resp_total),
+    tagged AS (SELECT ip, referer, resp_bytes, _sample_weight, is_w, is_b, is_bot_ua,
+            if(is_bot_ua, extract(lower(ua), {_CRAWLER_TOKEN}), '') AS raw_tok,
+            if(is_bot_ua, extract(lower(ua), 'https?://(?:www\\.)?([^/.:;[:space:])]+)'), '') AS ua_dom,
+            if(NOT is_bot_ua AND ip != '' AND is_ref_ua,
+                lower(extract(ua, '(?i)([a-z0-9]+)-(?:user|externalfetcher)')), '') AS ua_ref_tok
+        FROM pre),
+    classified AS (SELECT ip, resp_bytes, _sample_weight, is_w, is_b, raw_tok, ua_dom,
+            if(is_bot_ua AND raw_tok != '', {_BOT_STEM}, '') AS bot_stem,
+            if(ua_ref_tok != '', ua_ref_tok,
+                if(NOT is_bot_ua AND ip != '' AND referer != '' AND referer != '-',
+                    splitByChar('.', lower(cutWWW(domain(referer))))[1], '')) AS ref_stem
+        FROM tagged),
+    gs AS (SELECT grouping(bot_stem) AS g_bot, grouping(ref_stem) AS g_ref,
+            bot_stem, ref_stem, is_w, is_b,
+            minIf(raw_tok, raw_tok != '') AS raw_tok, max(ua_dom) AS ua_dom,
+            countIf(is_w)__W_SCALE__ AS w_cnt, countIf(is_b)__B_SCALE__ AS b_cnt,
+            sumIf(coalesce(resp_bytes, 0), is_w)__W_SCALE__ AS w_b, sumIf(coalesce(resp_bytes, 0), is_b)__B_SCALE__ AS b_b,
+            uniqCombinedStateIf(ip, ref_stem != '') AS ip_state
+        FROM classified
+        GROUP BY GROUPING SETS ((bot_stem), (ref_stem, is_w, is_b))
+        HAVING (g_bot = 0 AND bot_stem != '' AND w_cnt >= 50) OR (g_ref = 0 AND ref_stem != '')),
+    with_bots AS (SELECT g_ref, ref_stem, replaceRegexpAll(ref_stem, '[aeiou]', '') AS ref_cons,
+            is_w, is_b, ip_state,
+            groupArrayIf((bot_stem, replaceRegexpAll(bot_stem, '[aeiou]', ''), raw_tok, ua_dom, w_cnt, b_cnt, w_b, b_b), g_bot = 0 AND bot_stem != '' AND w_cnt >= 50) OVER () AS bots,
+            site_resp_total
+        FROM gs CROSS JOIN site_totals),
+    expanded AS (SELECT g_ref, ref_stem, ref_cons, is_w, is_b, ip_state, site_resp_total,
+            b.1 AS bot_stem, b.2 AS bot_cons, b.3 AS raw_tok, b.4 AS ua_dom,
+            b.5 AS w_crawls, b.6 AS b_crawls, b.7 AS w_bytes, b.8 AS b_bytes
+        FROM with_bots ARRAY JOIN bots AS b),
+    combined AS (SELECT bot_stem, any(raw_tok) AS raw_tok, any(w_crawls) AS w_crawls, any(b_crawls) AS b_crawls,
+            any(w_bytes) AS w_bytes, any(b_bytes) AS b_bytes, any(site_resp_total) AS site_resp_total,
+            uniqCombinedMergeIf(ip_state, g_ref = 0 AND ref_stem != '' AND toBool(is_w) AND (bot_stem = ref_stem OR (length(bot_cons) >= 3 AND bot_cons = ref_cons) OR (length(bot_stem) >= 3 AND length(ref_stem) >= 3 AND (position(ref_stem, bot_stem) > 0 OR position(bot_stem, ref_stem) > 0)) OR (ua_dom != '' AND ua_dom = ref_stem))) AS w_referrals,
+            uniqCombinedMergeIf(ip_state, g_ref = 0 AND ref_stem != '' AND toBool(is_b) AND (bot_stem = ref_stem OR (length(bot_cons) >= 3 AND bot_cons = ref_cons) OR (length(bot_stem) >= 3 AND length(ref_stem) >= 3 AND (position(ref_stem, bot_stem) > 0 OR position(bot_stem, ref_stem) > 0)) OR (ua_dom != '' AND ua_dom = ref_stem))) AS b_referrals
+        FROM expanded GROUP BY bot_stem)
+    SELECT c.raw_tok AS label, c.w_crawls, c.w_referrals, c.w_bytes,
+        c.w_crawls * 1.0 / greatest(c.w_referrals, 1) AS crawls_per_referral,
+        c.b_crawls * 1.0 / greatest(c.b_referrals, 1) AS baseline_crawls_per_referral,
+        c.w_bytes * 1.0 / greatest(c.w_referrals, 1) AS bytes_per_referral,
+        c.b_bytes * 1.0 / greatest(c.b_referrals, 1) AS baseline_bytes_per_referral,
+        round(c.w_bytes * 100.0 / c.site_resp_total, 2) AS bandwidth_share_pct
+    FROM combined c
+    WHERE c.w_crawls >= 50 AND (c.w_referrals = 0 OR c.w_crawls * 1.0 / greatest(c.w_referrals, 1) >= 100.0 OR c.w_bytes * 1.0 / greatest(c.w_referrals, 1) >= 1048576.0)
     ORDER BY crawls_per_referral DESC, c.w_bytes DESC LIMIT 10 """,
-        row_filter="ua != ''",
+        row_filter=(
+            f"ua != '' AND {_CRAWLER_IN_WINDOW} "
+            "AND ((referer != '' AND referer != '-') "
+            f"OR multiSearchAnyCaseInsensitive(ua, {_CRAWLER_UA_NEEDLES}) "
+            "OR positionCaseInsensitive(ua, '-user') > 0 OR positionCaseInsensitive(ua, '-externalfetcher') > 0)"
+        ),
+        prewhere=f"{COLUMNS['ua']} != '' AND (({COLUMNS['referer']} != '' AND {COLUMNS['referer']} != '-') OR multiSearchAnyCaseInsensitive({COLUMNS['ua']}, {_CRAWLER_UA_NEEDLES}) OR positionCaseInsensitive({COLUMNS['ua']}, '-user') > 0 OR positionCaseInsensitive({COLUMNS['ua']}, '-externalfetcher') > 0)",
+        baseline_sampled=True,
+        window_sampled=True,
     ),
 }
 
@@ -726,23 +1026,121 @@ def botnet_grouping(fingerprint_column: str) -> Detection:
     return Detection(("ip", fingerprint_column), _fingerprint_spread(fingerprint_column, with_ratio=True))
 
 
-def _base_sql(detection: Detection, insight_id: str) -> str:
+def rewrite_materialized_cf(sql: str, params: Mapping[str, Any] | None = None, *, use_cf: bool = False) -> str:
+    """Rewrite known ``custom_fields[...]`` references to materialized ``_cf_*`` columns when enabled."""
+    return rewrite_materialized_cf_sql(sql, params) if use_cf else sql
+
+
+def _base_sql(
+    detection: Detection,
+    insight_id: str,
+    *,
+    use_cf: bool = False,
+    params: Mapping[str, Any] | None = None,
+    baseline_hours: float = 0.0,
+    window_hours: float = 0.0,
+    baseline_start: datetime | None = None,
+    window_start: datetime | None = None,
+    window_end: datetime | None = None,
+    weight_counts: bool = False,
+) -> str:
     projection = ", ".join(f"{COLUMNS[column]} AS {column}" for column in detection.columns)
     lower = "{window_start:DateTime64(3)}" if detection.window_only else "{baseline_start:DateTime64(3)}"
-    row_filter = f" AND ({detection.row_filter})" if detection.row_filter else ""
     scope = " AND ".join(visible_fact_clauses("request"))
-    return (
-        f"/* insight:{insight_id} */ WITH base AS (SELECT {projection}, "
+    b_stride = (
+        baseline_sample_stride(baseline_hours) if (detection.baseline_sampled and not detection.window_only) else 1
+    )
+    b_scale = f" * {b_stride}" if b_stride > 1 else ""
+    w_stride = window_sample_stride(window_hours) if detection.window_sampled else 1
+    w_scale = f" * {w_stride}" if w_stride > 1 else ""
+    w_only_sample = (
+        build_pk_time_sample_clause(
+            w_stride=w_stride,
+            window_only=True,
+            window_start=window_start,
+            window_end=window_end,
+        )
+        if w_stride > 1
+        else ""
+    )
+    time_sample = build_pk_time_sample_clause(
+        b_stride=b_stride,
+        w_stride=w_stride,
+        window_only=detection.window_only,
+        baseline_start=baseline_start,
+        window_start=window_start,
+        window_end=window_end,
+    )
+    lead_cte = ""
+    if insight_id == "new_probe_urls":
+        projection = (
+            f"url AS url, if(event_timestamp >= {{window_start:DateTime64(3)}}, {COLUMNS['status']}, "
+            "CAST(NULL, 'Nullable(Int32)')) AS status"
+        )
+        row_filter = f" AND ({detection.row_filter})" if detection.row_filter else ""
+        lead_cte = (
+            f"probe_w_urls AS (SELECT DISTINCT url FROM request_facts PREWHERE {detection.prewhere} "
+            f"WHERE {scope} AND event_timestamp >= {lower} "
+            "AND event_timestamp >= ({window_start:DateTime64(3)} - INTERVAL 2 HOUR) "
+            f"AND event_timestamp < {{window_end:DateTime64(3)}} AND url != ''{row_filter} "
+            "GROUP BY url HAVING sumIf(toUInt64(1), event_timestamp >= {window_start:DateTime64(3)}) > 0 "
+            "AND sumIf(toUInt64(1), event_timestamp < {window_start:DateTime64(3)}) = 0), "
+        )
+        from_clause = (
+            f"FROM request_facts PREWHERE url IN (SELECT url FROM probe_w_urls) WHERE {scope} "
+            f"AND event_timestamp >= {lower} AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample}"
+        )
+    elif insight_id == "error_spikes":
+        lead_cte = (
+            f"err_w_urls AS (SELECT DISTINCT url FROM request_facts PREWHERE {COLUMNS['status']} >= 500 "
+            f"WHERE {scope} AND event_timestamp >= {{window_start:DateTime64(3)}} "
+            f"AND event_timestamp < {{window_end:DateTime64(3)}}{w_only_sample}), "
+        )
+        where_clause = (
+            f" WHERE ({detection.row_filter}) AND url IN (SELECT url FROM err_w_urls)"
+            if detection.row_filter
+            else " WHERE url IN (SELECT url FROM err_w_urls)"
+        )
+        from_clause = (
+            f"FROM request_facts PREWHERE {scope} AND event_timestamp >= {lower} "
+            f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample}{where_clause}"
+        )
+    elif detection.prewhere:
+        row_filter = f" AND ({detection.row_filter})" if detection.row_filter else ""
+        from_clause = (
+            f"FROM request_facts PREWHERE {detection.prewhere} WHERE {scope} AND event_timestamp >= {lower} "
+            f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample}{row_filter}"
+        )
+    else:
+        where_clause = f" WHERE ({detection.row_filter})" if detection.row_filter else ""
+        from_clause = (
+            f"FROM request_facts PREWHERE {scope} AND event_timestamp >= {lower} "
+            f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample}{where_clause}"
+        )
+    body_sql = weight_clickhouse_counts(detection.sql) if weight_counts else detection.sql
+    sql = (
+        f"/* insight:{insight_id} */ WITH {lead_cte}base AS (SELECT {projection}, "
+        f"{clickhouse_sample_weight_sql()} AS _sample_weight, "
         "event_timestamp < {window_start:DateTime64(3)} AS is_b, "
         "event_timestamp >= {window_start:DateTime64(3)} AS is_w "
-        f"FROM request_facts WHERE {scope} AND event_timestamp >= {lower} "
-        f"AND event_timestamp <= {{window_end:DateTime64(3)}}{row_filter}) {detection.sql}"
+        f"{from_clause}) {body_sql}"
     )
+    sql = sql.replace("__B_SCALE__", b_scale).replace("__W_SCALE__", w_scale).replace("__W_SAMPLE__", w_only_sample)
+    crawler_mod = f" AND intDiv(toUnixTimestamp(event_timestamp), 300) % {_CRAWLER_WINDOW_SAMPLE_STRIDE} = 0"
+    if window_start is not None and window_end is not None and crawler_mod in sql:
+        cw_sample = build_pk_time_sample_clause(
+            w_stride=_CRAWLER_WINDOW_SAMPLE_STRIDE,
+            window_only=True,
+            window_start=window_start,
+            window_end=window_end,
+        )
+        sql = sql.replace(crawler_mod, cw_sample)
+    return rewrite_materialized_cf(sql, params, use_cf=use_cf)
 
 
-def _detection_for(insight_id: str, present: set[str]) -> Detection | None:
+def _detection_for(insight_id: str, enabled_fields: AbstractSet[str]) -> Detection | None:
     """The ClickHouse query for ``insight_id``, or None when this service cannot compute it."""
-    fingerprint = _fingerprint_column(present)
+    fingerprint = _fingerprint_column(enabled_fields)
     if insight_id == "botnet_grouping":
         return botnet_grouping(fingerprint) if fingerprint else None
     if insight_id == "repeated_patterns_fp":
@@ -757,5 +1155,5 @@ def _detection_for(insight_id: str, present: set[str]) -> Detection | None:
         }
         if not pops or not fingerprint:
             return None
-        return impossible_distance(pops, fingerprint, edge_only="edge" in present)
+        return impossible_distance(pops, fingerprint, edge_only="edge" in enabled_fields)
     return DETECTIONS.get(insight_id)

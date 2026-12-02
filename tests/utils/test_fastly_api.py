@@ -190,7 +190,7 @@ def test_generate_capture_vcl_custom_edge_and_origin_fields():
                     "name": "my_custom",
                     "enabled": True,
                     "collection_stage": "edge",
-                    "duckdb_type": "VARCHAR",
+                    "sql_type": "VARCHAR",
                     "value_type": "string",
                     "vcl_log_expression": "req.url",
                     "bytes_estimate": 20,
@@ -209,7 +209,7 @@ def test_generate_capture_vcl_custom_edge_and_origin_fields():
                     "name": "my_origin_field",
                     "enabled": True,
                     "collection_stage": "origin",
-                    "duckdb_type": "VARCHAR",
+                    "sql_type": "VARCHAR",
                     "value_type": "string",
                     "vcl_log_expression": "beresp.status",
                     "bytes_estimate": 20,
@@ -236,7 +236,7 @@ def _miss_pass_cfg(frequency: str) -> dict:
                 "name": "origin_cache_state",
                 "enabled": True,
                 "collection_stage": "origin",
-                "duckdb_type": "VARCHAR",
+                "sql_type": "VARCHAR",
                 "value_type": "string",
                 "vcl_log_expression": "beresp.http.X-Cache",
                 "origin_log_frequency": frequency,
@@ -366,7 +366,7 @@ def test_remove_logging_endpoint_no_op_when_no_active_version():
 
 
 def _run_remove_endpoint_scenario(
-    endpoints: list[str],
+    endpoints: dict[str, str],
     *,
     snippets: list[dict] | None = None,
     snippet_delete_404: bool = False,
@@ -388,7 +388,7 @@ def _run_remove_endpoint_scenario(
 
     with (
         patch("backend.provision.fastly_api.get_active_version", return_value=5),
-        patch("backend.provision.fastly_api.list_s3_endpoints", return_value=endpoints),
+        patch("backend.provision.fastly_api.list_log_endpoints", return_value=endpoints),
         patch("backend.provision.fastly_api.fastly", side_effect=fake_fastly),
     ):
         fastly_api.remove_logging_endpoint("svc-id", "MyEndpoint", "tok")
@@ -398,20 +398,41 @@ def _run_remove_endpoint_scenario(
 @pytest.mark.usefixtures("_isolate_configs_dir")
 def test_remove_logging_endpoint_absent_vs_present_and_404_tolerance():
     """Absent endpoint skips endpoint DELETE; present endpoint deletes endpoint+snippets; 404 on snippet is swallowed."""
-    absent_calls = _run_remove_endpoint_scenario(["OtherEndpoint"])
+    absent_calls = _run_remove_endpoint_scenario({"OtherEndpoint": "fos"})
     assert any("clone" in p for _, p in absent_calls)
-    assert not any("logging/s3/MyEndpoint" in p for m, p in absent_calls if m == "DELETE")
+    assert not any("logging/fos/MyEndpoint" in p for m, p in absent_calls if m == "DELETE")
+    assert not any("logging/s3" in p for _, p in absent_calls)
     assert any("validate" in p for _, p in absent_calls)
 
     present_calls = _run_remove_endpoint_scenario(
-        ["MyEndpoint"],
+        {"MyEndpoint": "fos"},
         snippets=[{"name": "Fastly Log Analytics - vcl_recv"}, {"name": "Fastly Log Analytics - vcl_deliver"}],
     )
-    assert any("logging/s3/MyEndpoint" in p for m, p in present_calls if m == "DELETE")
+    assert any("logging/fos/MyEndpoint" in p for m, p in present_calls if m == "DELETE")
+    assert not any("logging/s3" in p for _, p in present_calls)
     assert any("snippet/" in p for m, p in present_calls if m == "DELETE")
     assert any("activate" in p for m, p in present_calls if m == "PUT")
 
-    _run_remove_endpoint_scenario(["MyEndpoint"], snippet_delete_404=True)
+    _run_remove_endpoint_scenario({"MyEndpoint": "fos"}, snippet_delete_404=True)
+
+
+@pytest.mark.usefixtures("_isolate_configs_dir")
+def test_remove_logging_endpoint_deletes_each_managed_fos_endpoint():
+    calls = _run_remove_endpoint_scenario(
+        {
+            "MyEndpoint": "fos",
+            "Fastly RUM Logs": "fos",
+            "Fastly Object Storage Logs": "fos",
+            "MyEndpoint (copy)": "fos",
+            "Customer Archive": "fos",
+        }
+    )
+    deleted = sorted(p.split("/version/6/", 1)[1] for m, p in calls if m == "DELETE" and "/logging/" in p)
+    assert deleted == [
+        "logging/fos/Fastly%20Object%20Storage%20Logs",
+        "logging/fos/Fastly%20RUM%20Logs",
+        "logging/fos/MyEndpoint",
+    ]
 
 
 @pytest.mark.usefixtures("_isolate_configs_dir")
@@ -430,7 +451,7 @@ def test_remove_logging_endpoint_rolls_back_on_validation_failure():
 
     with (
         patch("backend.provision.fastly_api.get_active_version", return_value=5),
-        patch("backend.provision.fastly_api.list_s3_endpoints", return_value=["MyEndpoint"]),
+        patch("backend.provision.fastly_api.list_log_endpoints", return_value={"MyEndpoint": "fos"}),
         patch("backend.provision.fastly_api.fastly", side_effect=fake_fastly),
     ):
         with pytest.raises(RuntimeError, match="Validation failed"):
@@ -442,14 +463,18 @@ def test_remove_logging_endpoint_rolls_back_on_validation_failure():
 # ── ensure_cdn_service & redeploy_cdn_vcl ─────────────────────────────────
 
 
-def _reconciler_writing_cdn_id(cdn_id: str, *, then_raise: Exception | None = None, version: int = 1) -> MagicMock:
+def _reconciler_writing_cdn_id(
+    cdn_id: str, *, then_raise: Exception | None = None, version: int = 1, created: bool = True
+) -> MagicMock:
     """Stand-in for ``reconcile_cdn_service_state`` that persists the CDN id the way the real one does."""
 
-    def _reconcile(logging_service_id, token, status_cb=None, activate=True):
+    def _reconcile(logging_service_id, token, status_cb=None, activate=True, on_created=None):
         svcconfig.mutate_config(logging_service_id, lambda c: c.setdefault("fos_proxy", {}).update(service_id=cdn_id))
+        if created and on_created is not None:
+            on_created(cdn_id)
         if then_raise is not None:
             raise then_raise
-        return ReconciliationResult(service_id=cdn_id, activated_version=version)
+        return ReconciliationResult(service_id=cdn_id, activated_version=version, created=created)
 
     return MagicMock(side_effect=_reconcile)
 
@@ -508,12 +533,18 @@ def test_ensure_cdn_service_success():
         patch("backend.provision.fastly_api.account_has_rate_limiting", return_value=True) as mock_detect,
     ):
         result = fastly_api.ensure_cdn_service(input_cfg, "AK", "SK", "tok", status_cb=statuses.append)
-        assert result == {"id": "cdn-new-123", "name": "MyCDN", "rate_limiting": True}
+        assert result == {
+            "id": "cdn-new-123",
+            "name": "MyCDN",
+            "cdn_url": "https://mycdn.example.com",
+            "rate_limiting": True,
+            "created": True,
+        }
         written_json = svcconfig.load_config("log-svc-123")
         assert written_json["fos_access_key_id"] == "AK" and written_json["fos_secret_access_key"] == "SK"
         assert written_json["cdn_service_name"] == "MyCDN"
         mock_reconcile.assert_called_with(
-            logging_service_id="log-svc-123", token="tok", status_cb=statuses.append, activate=True
+            logging_service_id="log-svc-123", token="tok", status_cb=statuses.append, activate=True, on_created=None
         )
         mock_detect.assert_called_with("tok", "log-svc-123")
 
@@ -533,13 +564,21 @@ def test_ensure_cdn_service_rate_limiting_scenarios(detection_val):
 
 
 @pytest.mark.usefixtures("_isolate_configs_dir")
-@pytest.mark.parametrize("then_raise", [None, RuntimeError("Validation failed")], ids=["success", "after_failure"])
-def test_ensure_cdn_service_on_created_callback(then_raise):
+@pytest.mark.parametrize(
+    ("then_raise", "created", "expected_ids"),
+    [
+        (None, True, ["cdn-new-123"]),
+        (RuntimeError("Validation failed"), True, ["cdn-new-123"]),
+        (None, False, []),
+    ],
+    ids=["success", "after_failure", "existing_reused"],
+)
+def test_ensure_cdn_service_on_created_callback(then_raise, created, expected_ids):
     created_ids = []
     with (
         patch(
             "backend.provision.declarative.reconciler.reconcile_cdn_service_state",
-            _reconciler_writing_cdn_id("cdn-new-123", then_raise=then_raise),
+            _reconciler_writing_cdn_id("cdn-new-123", then_raise=then_raise, created=created),
         ),
         patch("backend.provision.fastly_api.account_has_rate_limiting", return_value=None),
     ):
@@ -552,7 +591,7 @@ def test_ensure_cdn_service_on_created_callback(then_raise):
             fastly_api.ensure_cdn_service(
                 {"logging_service_id": "log-svc-123"}, "AK", "SK", "tok", on_created=created_ids.append
             )
-    assert created_ids == ["cdn-new-123"]
+    assert created_ids == expected_ids
 
 
 # ── update_logging_endpoint (SSE generator) ──────────────────────────────
@@ -576,11 +615,13 @@ def _run_reconciled_endpoint_update(
     active_version: int | None = 10,
     stored_cfg: dict | None = None,
 ):
+    sid = cfg_in["logging_service_id"]
     if stored_cfg is None:
-        stored_cfg = {"logging_enabled": True, "log_fields": {}}
+        stored_cfg = {"service_id": sid, "logging_enabled": True, "log_fields": {}}
+    else:
+        stored_cfg = {"service_id": sid, **stored_cfg}
+    svcconfig.save_config(sid, stored_cfg)
     with (
-        patch("backend.config.load_config", return_value=stored_cfg),
-        patch("backend.config.save_config"),
         patch("backend.provision.fastly_api.account_has_rate_limiting", return_value=None),
         patch("backend.core.fastly.client.get_active_version", return_value=active_version),
         patch("backend.provision.declarative.reconciler.reconcile_vcl_state", return_value=reconcile_result),
@@ -685,7 +726,9 @@ def _run_update_logging_endpoint(cfg_in, stored_cfg):
     ):
         events, exc = _drain(fastly_api.update_logging_endpoint(cfg_in, "tok"))
     assert exc is None, f"generator raised: {exc}"
-    return json.loads(svcconfig.config_path("svc-id").read_text()), events
+    cfg = svcconfig._read_config_fresh("svc-id")
+    assert cfg is not None
+    return cfg, events
 
 
 @pytest.mark.usefixtures("_isolate_configs_dir")
@@ -698,8 +741,8 @@ def test_update_logging_endpoint_cmcd_and_custom_fields_convergence():
             "schema_version": 2,
             "groups": ["A", "B"],
             "custom_fields": [
-                {"name": "my_custom", "duckdb_type": "VARCHAR", "enabled": True},
-                {"name": "cmcd_sid", "duckdb_type": "VARCHAR", "enabled": True},
+                {"name": "my_custom", "sql_type": "VARCHAR", "enabled": True},
+                {"name": "cmcd_sid", "sql_type": "VARCHAR", "enabled": True},
             ],
         },
     }
@@ -740,18 +783,23 @@ def test_update_logging_endpoint_cmcd_and_custom_fields_convergence():
 
 @pytest.mark.usefixtures("_isolate_configs_dir")
 def test_update_logging_endpoint_rate_limiting_flag_refresh_and_skip():
-    """Refreshes rate_limiting flag when service config exists; skips probe when load_config returns None."""
+    """Refreshes rate_limiting flag (rolled back if VCL reconcile fails); skips probe when load_config returns None."""
     svcconfig.save_config("svc", {"provisioning": {"rate_limiting": True}, "log_fields": {"groups": ["A"]}})
     with (
         patch("backend.provision.fastly_api.account_has_rate_limiting", return_value=False),
-        patch("backend.provision.fastly_api.get_active_version", return_value=None),
+        patch(
+            "backend.provision.declarative.reconciler.transactional_vcl_reconcile",
+            side_effect=RuntimeError("no active version"),
+        ),
     ):
         events, exc = _drain(
             fastly_api.update_logging_endpoint(
                 {"logging_service_id": "svc", "endpoint_name": "ep", "log_period": 60}, "tok"
             )
         )
-    assert json.loads(svcconfig.config_path("svc").read_text())["provisioning"]["rate_limiting"] is False
+    # Transactional rollback restores prior rate_limiting flag on failed VCL reconcile.
+    cfg_after = svcconfig._read_config_fresh("svc")
+    assert cfg_after is not None and cfg_after["provisioning"]["rate_limiting"] is True
     assert any(e.get("type") == "status" and "rate limiting" in e.get("message", "").lower() for e in events)
     assert isinstance(exc, RuntimeError)
 
@@ -901,7 +949,7 @@ def _run_remove(snippet_names, deleted_sink):
     with (
         patch.object(fastly_api, "fastly", side_effect=fake_fastly),
         patch.object(fastly_api, "get_active_version", return_value=98),
-        patch.object(fastly_api, "list_s3_endpoints", return_value=["Fastly Object Storage Logs"]),
+        patch.object(fastly_api, "list_log_endpoints", return_value={"Fastly Object Storage Logs": "fos"}),
     ):
         fastly_api.remove_logging_endpoint("svc-td", "Fastly Object Storage Logs", "tok")
 
@@ -1124,7 +1172,7 @@ def test_load_vcl_with_rate_limiting_false_strips_ratelimit_blocks():
 # ── Merged from test_fastly_mock_mode.py ──────────────────────────────────────────────
 
 from backend.core.fastly.client import fastly, is_mock_mode, mock_response
-from backend.core.rollups.security_dims import fetch_verified_bots_paged
+from backend.cron.jobs.metadata import fetch_verified_bots_paged
 
 
 def test_is_mock_mode_reads_env(monkeypatch):
@@ -1327,7 +1375,11 @@ from backend.utils import pop_utils
 @pytest.fixture
 def isolated_cache(tmp_path, monkeypatch):
     cache = tmp_path / "pop_locations.json"
-    monkeypatch.setattr(pop_utils, "CACHE_FILE", str(cache))
+    cache.write_text("{}")
+    monkeypatch.setattr(pop_utils, "_BUNDLED_FILE", cache)
+    monkeypatch.setattr("backend.config.list_configs", lambda: [])
+    pop_utils._lat_lon_cache.clear()
+    pop_utils._loc_cache.clear()
     return cache
 
 
@@ -1337,26 +1389,32 @@ def isolated_cache(tmp_path, monkeypatch):
 def test_fetch_returns_false_for_empty_api_key(isolated_cache):
     assert pop_utils.fetch_pop_locations("") is False
     assert pop_utils.fetch_pop_locations(None) is False  # type: ignore[arg-type]
-    # Nothing was written
-    assert not isolated_cache.exists()
+    assert isolated_cache.read_text() == "{}"
 
 
 def test_fetch_writes_cache_on_success(isolated_cache):
     sample = [{"code": "JFK", "coordinates": {"latitude": 40.6, "longitude": -73.8}}]
+    saved: dict = {}
 
-    with patch("backend.core.fastly.client.fastly", return_value=sample):
-        ok = pop_utils.fetch_pop_locations("api-key")
+    def _mutate(_service_id, updater):
+        updater(saved)
+        return saved
+
+    with (
+        patch("backend.core.fastly.client.fastly", return_value=sample),
+        patch("backend.utils.router_utils.mutate_service_config", side_effect=_mutate),
+    ):
+        ok = pop_utils.fetch_pop_locations("api-key", "svc")
 
     assert ok is True
-    assert isolated_cache.exists()
-    assert json.loads(isolated_cache.read_text()) == sample
+    assert saved["pop_locations_overlay"]["source"] == "fastly_datacenters_api"
+    assert saved["pop_locations_overlay"]["pops"] == sample
 
 
 def test_fetch_returns_false_on_network_error(isolated_cache):
     with patch("backend.core.fastly.client.fastly", side_effect=RuntimeError("boom")):
-        ok = pop_utils.fetch_pop_locations("api-key")
+        ok = pop_utils.fetch_pop_locations("api-key", "svc")
     assert ok is False
-    assert not isolated_cache.exists()
 
 
 def test_fetch_passes_api_key_to_fastly_client(isolated_cache):
@@ -1365,8 +1423,11 @@ def test_fetch_passes_api_key_to_fastly_client(isolated_cache):
     a missing/wrong token returns the API's public dataset (different
     shape) and silently breaks the cache.
     """
-    with patch("backend.core.fastly.client.fastly", return_value=[]) as mock_fastly:
-        pop_utils.fetch_pop_locations("my-secret-token")
+    with (
+        patch("backend.core.fastly.client.fastly", return_value=[]) as mock_fastly,
+        patch("backend.utils.router_utils.mutate_service_config"),
+    ):
+        pop_utils.fetch_pop_locations("my-secret-token", "svc")
 
     mock_fastly.assert_called_once_with("GET", "/datacenters", token="my-secret-token")
 
@@ -1379,14 +1440,15 @@ def test_get_returns_empty_when_cache_missing(isolated_cache):
 
 
 def test_get_returns_cached_data(isolated_cache):
-    data = [{"code": "LHR", "coordinates": {"latitude": 51.5, "longitude": -0.1}}]
+    data = {"LHR": [51.5, -0.1]}
     isolated_cache.write_text(json.dumps(data))
-    assert pop_utils.get_pop_locations() == data
+    assert pop_utils.get_pop_locations() == [
+        {"code": "LHR", "name": "LHR", "coordinates": {"latitude": 51.5, "longitude": -0.1}}
+    ]
 
 
-def test_get_returns_empty_for_corrupt_cache(isolated_cache):
-    """A truncated or non-JSON file must not raise — just return empty."""
-    isolated_cache.write_text("{ not valid json")
+def test_get_ignores_malformed_bundled_entries(isolated_cache):
+    isolated_cache.write_text(json.dumps({"BAD": [1.0], "ALSO_BAD": "not-coordinates"}))
     assert pop_utils.get_pop_locations() == []
 
 
@@ -1394,10 +1456,7 @@ def test_get_returns_empty_for_corrupt_cache(isolated_cache):
 
 
 def test_lat_lon_map_extracts_coords_per_code(isolated_cache):
-    data = [
-        {"code": "JFK", "coordinates": {"latitude": 40.6, "longitude": -73.8}},
-        {"code": "LHR", "coordinates": {"latitude": 51.5, "longitude": -0.1}},
-    ]
+    data = {"JFK": [40.6, -73.8], "LHR": [51.5, -0.1]}
     isolated_cache.write_text(json.dumps(data))
     got = pop_utils.get_pop_lat_lon_map()
     assert got == {"JFK": (40.6, -73.8), "LHR": (51.5, -0.1)}
@@ -1406,20 +1465,13 @@ def test_lat_lon_map_extracts_coords_per_code(isolated_cache):
 def test_lat_lon_map_skips_entries_missing_required_fields(isolated_cache):
     """A POP without coordinates (or with missing latitude/longitude) must
     be silently skipped — the alternative is a crash in the consumer."""
-    data = [
-        {"code": "GOOD", "coordinates": {"latitude": 1.0, "longitude": 2.0}},
-        {"code": "NO_COORDS"},  # no coordinates key
-        {"code": "PARTIAL", "coordinates": {"latitude": 3.0}},  # missing longitude
-        {"coordinates": {"latitude": 4.0, "longitude": 5.0}},  # no code
-    ]
+    data = {"GOOD": [1.0, 2.0], "NO_COORDS": None, "PARTIAL": [3.0]}
     isolated_cache.write_text(json.dumps(data))
     got = pop_utils.get_pop_lat_lon_map()
     assert got == {"GOOD": (1.0, 2.0)}
 
 
-def test_lat_lon_map_returns_empty_for_non_list_cache(isolated_cache):
-    """Defensive: if the cache ever contains a dict instead of a list
-    (legacy format, manual edit, etc.), don't crash."""
+def test_lat_lon_map_returns_empty_for_malformed_bundled_coordinates(isolated_cache):
     isolated_cache.write_text(json.dumps({"some": "object"}))
     assert pop_utils.get_pop_lat_lon_map() == {}
 
@@ -1675,7 +1727,6 @@ import backend.utils.telemetry as sqlite_profiler
 import backend.utils.telemetry as structlog_config
 import backend.utils.tunnel as _session_mod
 from backend.core.metadata import base
-from backend.core.rollups._common import parse_hour_token
 from backend.utils import remote_access, tunnel
 from backend.utils.bounded_cache import BoundedLRUCache, BoundedTTLCache, CacheRegistry
 from backend.utils.date_utils import (
@@ -1728,9 +1779,19 @@ ROOT = Path(__file__).resolve().parents[2]
 _NOW = datetime(2026, 6, 29, 12, 30, 45, tzinfo=UTC)
 _INSIGHTS_NOW = datetime(2026, 7, 7, 12, 0, 0, tzinfo=UTC)
 _TS_SOURCE = ROOT / "frontend" / "lib" / "chartUtils.ts"
-_HOUR_KEYS = ["2026-10-19-00", "2026-10-19-23", "2026-02-28-23", "2024-02-29-12", "2026-1-5-3"]
-_BAD_KEYS = ["", "2026-10-19", "2026-10-19-24", "2026-13-01-00", "garbage", "2026-10-19T05", "2026-10-19-05-00"]
-_DROP_TABLE_FILES = sorted([*(ROOT / "backend" / "repositories").glob("*.py"), ROOT / "backend" / "core" / "duckdb.py"])
+_HOUR_KEYS = ["2026-10-19-00", "2026-10-19-23", "2026-02-28-23", "2024-02-29-12"]
+_BAD_KEYS = [
+    "",
+    "2026-10-19",
+    "2026-10-19-24",
+    "2026-13-01-00",
+    "garbage",
+    "2026-10-19T05",
+    "2026-10-19-05-00",
+    "2026-1-5-3",
+    "2026-01-05-3",
+]
+_DROP_TABLE_FILES = sorted((ROOT / "backend" / "repositories").glob("*.py"))
 
 
 @pytest.fixture(autouse=True)
@@ -1910,19 +1971,14 @@ def test_cache_registry_register_and_clear():
 
 
 def test_storage_caches_are_registered_at_import():
-    import backend.core.duckdb  # noqa: F401
-    import backend.core.storage  # noqa: F401
-    import backend.repositories.dashboard  # noqa: F401
-    import backend.repositories.network  # noqa: F401
+    import backend.config  # noqa: F401
+    import backend.core.fos_client  # noqa: F401
 
     names = set(CacheRegistry.names())
     for required in (
-        "storage._view_cache",
-        "dashboard._dashboard_cache",
-        "network._response_cache",
-        "duckdb._fos_client_cache",
-        "duckdb._initialized_paths",
-        "core._duckdb_status._schema_cache",
+        "config._config_cache",
+        "config._name_cache",
+        "fos_client._fos_client_cache",
     ):
         assert required in names, f"missing registration: {required}"
 
@@ -1994,10 +2050,8 @@ def _unthrottled(path: str, only_funcs: set[str] | None, only_msg: str | None) -
 @pytest.mark.parametrize(
     ("path", "funcs", "msg"),
     [
-        ("backend/core/duckdb_pool.py", None, None),
         ("backend/core/ingest/parser.py", None, "_parse_rum_line"),
         ("backend/core/ingest/parser.py", {"extract_metrics_from_faro_payload"}, None),
-        ("backend/repositories/dashboard.py", None, "analyst"),
         *[(p.relative_to(ROOT).as_posix(), None, "DROP TABLE") for p in _DROP_TABLE_FILES],
     ],
 )
@@ -2283,17 +2337,18 @@ def test_parse_window_valid_and_invalid():
         assert parse_window(start, end) is None
 
 
+@pytest.mark.no_postgres
 def test_hour_and_day_key_parsers_and_ensure_utc():
     for key in _HOUR_KEYS:
         raw = datetime.strptime(key, "%Y-%m-%d-%H").replace(tzinfo=UTC)
         assert parse_hour_key(key) == raw == parse_hour_key_strict(key) and parse_hour_key(key).tzinfo is UTC
     for key in _BAD_KEYS:
-        assert parse_hour_key(key) is None and parse_hour_token(key) is None
+        assert parse_hour_key(key) is None
         with pytest.raises(ValueError):
             parse_hour_key_strict(key)
-    for key in ("2026-10-19", "2024-02-29", "2026-1-5"):
+    for key in ("2026-10-19", "2024-02-29"):
         assert parse_day_key_strict(key) == datetime.strptime(key, "%Y-%m-%d").replace(tzinfo=UTC)
-    for key in ("", "2026-02-30", "2026-10-19-05", "x"):
+    for key in ("", "2026-02-30", "2026-10-19-05", "x", "2026-1-5", "2026-01-5"):
         with pytest.raises(ValueError):
             parse_day_key_strict(key)
 
@@ -2809,17 +2864,16 @@ def test_get_fos_s3_client_uses_region_endpoint():
 # ── ensure_fos_bucket ──────────────────────────────────────────────────────
 
 
-def test_ensure_fos_bucket_returns_true_when_bucket_exists():
-    """``head_bucket`` succeeds → bucket exists → no create call.
-    Pinned because re-creating would fail with BucketAlreadyExists
-    and break the provisioning wizard on re-runs."""
+def test_ensure_fos_bucket_rejects_existing_bucket_by_default():
+    """``head_bucket`` succeeds → existing bucket cannot be adopted when
+    ``system_generated=False``, and ``system_generated=True`` retries until exhausted."""
     fake_s3 = MagicMock()
     fake_s3.head_bucket.return_value = {}  # 200 OK
 
     with patch("backend.provision.fos_setup._get_fos_s3_client", return_value=fake_s3):
-        out = fos_setup.ensure_fos_bucket("my-bucket", "us-east-1", "k", "s")
+        with pytest.raises(RuntimeError, match="already exists and cannot be adopted"):
+            fos_setup.ensure_fos_bucket("my-bucket", "us-east-1", "k", "s", max_attempts=2)
 
-    assert out is True
     fake_s3.create_bucket.assert_not_called()
 
 
@@ -3092,7 +3146,7 @@ def test_delete_fos_access_key_calls_delete_endpoint():
     with patch("backend.provision.fos_setup.fastly") as mock_fastly:
         fos_setup.delete_fos_access_key("AK123", token="tkn")
 
-    args, kwargs = mock_fastly.call_args[0], mock_fastly.call_args[1]
+    args = mock_fastly.call_args[0]
     assert args[0] == "DELETE"
     assert "AK123" in args[1]
 
@@ -3271,7 +3325,7 @@ def test_provisioning_tracker_skips_logging_when_no_service_id():
     must not be called. Pinned because a NameError trying to flush
     to a missing service file would crash the CLI."""
     fake_s3 = MagicMock()
-    fake_s3.head_bucket.return_value = {}
+    fake_s3.head_bucket.side_effect = ClientError({"Error": {"Code": "404", "Message": "x"}}, "HeadBucket")
 
     with (
         patch("boto3.client", return_value=fake_s3),
@@ -3317,19 +3371,20 @@ def test_provisioning_tracker_records_delete_objects_pagination():
     assert "DELETE_BUCKET" in methods
 
 
-def test_ensure_fos_bucket_calls_status_callback_on_already_exists():
-    """When the bucket already exists (head_bucket succeeds), the
-    status_cb receives an "already exists" message. Pinned because
-    the wizard's idempotent re-run UX depends on this distinction
-    vs the "creating..." message admins see on first run."""
+def test_ensure_fos_bucket_retries_on_already_exists_with_status_callback():
+    """When the first candidate exists (head_bucket succeeds) and the retry
+    succeeds (404 -> create_bucket), status_cb receives the creating message."""
     fake_s3 = MagicMock()
-    fake_s3.head_bucket.return_value = {}  # success
+    fake_s3.head_bucket.side_effect = [
+        {},
+        ClientError({"Error": {"Code": "404", "Message": "Not Found"}}, "HeadBucket"),
+    ]
 
     statuses = []
 
     with patch("backend.provision.fos_setup._get_fos_s3_client", return_value=fake_s3):
         result = fos_setup.ensure_fos_bucket(
-            "my-bucket",
+            "fla-111111111111111111111111",
             "us-east-1",
             "AK",
             "SK",
@@ -3337,10 +3392,8 @@ def test_ensure_fos_bucket_calls_status_callback_on_already_exists():
         )
 
     assert result is True
-    # create_bucket was NOT called (idempotency)
-    fake_s3.create_bucket.assert_not_called()
-    # Status callback got the "already exists" signal
-    assert any("already exists" in s.lower() for s in statuses)
+    assert fake_s3.create_bucket.call_count == 1
+    assert any("creating bucket" in s.lower() for s in statuses)
 
 
 def test_delete_fos_prefix_happy_path():

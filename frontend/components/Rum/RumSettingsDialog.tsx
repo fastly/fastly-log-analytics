@@ -1,22 +1,25 @@
 'use client'
 
 import React, { useState, useEffect, useRef, useMemo } from 'react'
-import { useForm } from 'react-hook-form'
+import { Controller, useForm, useWatch } from 'react-hook-form'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { z } from 'zod'
 import { useQueryClient } from '@tanstack/react-query'
-import { formatBytes } from "@/lib/utils";
+import { formatBytes, PERIOD_LABELS } from "@/lib/utils";
+import { allowedLogPeriods, effectiveLogPeriod, RUM_PERIOD_OPTIONS } from '@/lib/serviceDefaults'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { Label } from '@/components/ui/label'
+import { LabelWithInfo, RetentionSelect } from '@/components/ui/confirm-dialog'
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
 import { Input } from '@/components/ui/input'
 import { ArrowRight, Settings2, Sparkles } from 'lucide-react'
 import { RumVersionPicker } from '@/components/ProvisionWizard/ProvisionWizard'
-import { useSSE, type SSELine } from '@/hooks/useSSE'
-import { useDerivedState, useOpenGeneration } from '@/hooks/useSSE'
+import { useOpenGeneration, type SSELine } from '@/hooks/useSSE'
 import { SSEActionDialogShell, SSEExecutionSection } from '@/components/SSEModal'
 import { adminFetch, queryKeys } from "@/lib/api";
+import { invalidateCloudConfigMetadata } from '@/lib/cloud-engine/metadata-cache'
 import { useRumStatus } from '@/hooks/useDashboardCards'
 
 export {
@@ -66,12 +69,29 @@ export function RumSettingsDialog(props: RumSettingsDialogProps) {
   return <RumSettingsDialogBody key={generation} {...props} />
 }
 
+/** A stored sample rate (0.01–1) as a whole percentage, or the default when unset. */
+const ratePercent = (rate: number | null | undefined, fallback: number) =>
+  rate == null ? fallback : Math.min(100, Math.max(1, Math.round(rate * 100)))
+
+const SAMPLE_RATE_FIELDS = [
+  ['sample_percent', 'rum-sample-percent', 'Sessions', 'Share of browser sessions that report vitals, performance and events.'],
+  ['error_sample_percent', 'rum-error-sample-percent', 'Errors', 'Share of browser sessions that report JavaScript errors.'],
+  ['resource_sample_percent', 'rum-resource-sample-percent', 'Resource timing', 'Share of page views that report per-request timings.'],
+] as const
+
 const rumSettingsSchema = z.object({
   capture_vitals: z.boolean(),
   capture_performance: z.boolean(),
   capture_errors: z.boolean(),
   capture_events: z.boolean(),
+  capture_resources: z.boolean(),
+  sample_percent: z.number().min(1).max(100),
+  error_sample_percent: z.number().min(1).max(100),
+  resource_sample_percent: z.number().min(1).max(100),
   custom_condition: z.string(),
+  log_period: z.number().int().min(1).max(3600),
+  retention_days: z.number().int().min(0).max(3650),
+  selected_version: z.string(),
 })
 
 function RumSettingsDialogBody({
@@ -85,9 +105,6 @@ function RumSettingsDialogBody({
 }: RumSettingsDialogProps) {
   const queryClient = useQueryClient()
   const [isExecuting, setIsExecuting] = useState(false)
-  const [selectedVersion, setSelectedVersion] = useDerivedState<string>(
-    currentVersion ?? latestVersion ?? availableVersions[0] ?? ''
-  )
   const form = useForm<z.infer<typeof rumSettingsSchema>>({
     resolver: zodResolver(rumSettingsSchema),
     defaultValues: {
@@ -95,21 +112,28 @@ function RumSettingsDialogBody({
       capture_performance: true,
       capture_errors: true,
       capture_events: true,
+      capture_resources: true,
+      sample_percent: 100,
+      error_sample_percent: 100,
+      resource_sample_percent: 10,
       custom_condition: '',
+      log_period: effectiveLogPeriod(300),
+      retention_days: 30,
+      selected_version: currentVersion ?? latestVersion ?? availableVersions[0] ?? '',
     },
   })
-
-  // Local settings toggles
-  const [captureVitals, setCaptureVitalsState] = useState(true)
-  const [capturePerformance, setCapturePerformanceState] = useState(true)
-  const [captureErrors, setCaptureErrorsState] = useState(true)
-  const [captureEvents, setCaptureEventsState] = useState(true)
-  const [customCondition, setCustomConditionState] = useState('')
-  const setCaptureVitals = (v: boolean) => { setCaptureVitalsState(v); form.setValue('capture_vitals', v) }
-  const setCapturePerformance = (v: boolean) => { setCapturePerformanceState(v); form.setValue('capture_performance', v) }
-  const setCaptureErrors = (v: boolean) => { setCaptureErrorsState(v); form.setValue('capture_errors', v) }
-  const setCaptureEvents = (v: boolean) => { setCaptureEventsState(v); form.setValue('capture_events', v) }
-  const setCustomCondition = (v: string) => { setCustomConditionState(v); form.setValue('custom_condition', v) }
+  const {
+    capture_vitals: captureVitals,
+    capture_performance: capturePerformance,
+    capture_errors: captureErrors,
+    capture_events: captureEvents,
+    capture_resources: captureResources,
+    sample_percent: samplePercent,
+    error_sample_percent: errorSamplePercent,
+    resource_sample_percent: resourceSamplePercent,
+    custom_condition: customCondition,
+    selected_version: selectedVersion,
+  } = useWatch({ control: form.control }) as z.infer<typeof rumSettingsSchema>
 
   // Local log lines to show during synchronous settings saving
   const [localLogs, setLocalLogs] = useState<string[]>([])
@@ -144,52 +168,77 @@ function RumSettingsDialogBody({
   // Fetch full status which includes capture toggles
   const { data: statusData, isLoading: isStatusLoading } = useRumStatus(serviceId, { enabled: open })
 
-  const [initializedServiceId, setInitializedServiceId] = useState<string | null>(null)
-  if (statusData && !statusData.unauthorized && serviceId && initializedServiceId !== serviceId) {
-    setInitializedServiceId(serviceId)
-    setCaptureVitals(statusData.capture_vitals ?? true)
-    setCapturePerformance(statusData.capture_performance ?? true)
-    setCaptureErrors(statusData.capture_errors ?? true)
-    setCaptureEvents(statusData.capture_events ?? true)
-    setCustomCondition(statusData.custom_condition ?? '')
-  }
-
-  const { lines: sseLines, status: sseStatus, error: sseError, start: sseStart, stop: sseStop } = useSSE()
-
-  // Invalidate queries when done
   useEffect(() => {
-    const isDone = sseStatus === 'done' || syncStatus === 'done'
-    if (isDone && !completedRef.current) {
-      completedRef.current = true
-      onComplete?.()
-      queryClient.invalidateQueries({ queryKey: queryKeys.rumStatus(serviceId) })
-      queryClient.invalidateQueries({ queryKey: queryKeys.rumVersions(serviceId) })
+    if (statusData && !statusData.unauthorized && serviceId) {
+      form.reset({
+        capture_vitals: statusData.capture_vitals ?? true,
+        capture_performance: statusData.capture_performance ?? true,
+        capture_errors: statusData.capture_errors ?? true,
+        capture_events: statusData.capture_events ?? true,
+        capture_resources: statusData.capture_resources ?? true,
+        sample_percent: ratePercent(statusData.sample_rate, 100),
+        error_sample_percent: ratePercent(statusData.error_sample_rate, 100),
+        resource_sample_percent: ratePercent(statusData.resource_sample_rate, 10),
+        custom_condition: statusData.custom_condition ?? '',
+        log_period: effectiveLogPeriod(statusData.log_period ?? 300),
+        retention_days: statusData.retention_days ?? 30,
+        selected_version: currentVersion ?? latestVersion ?? availableVersions[0] ?? '',
+      })
     }
-    if (!isDone) {
+  }, [availableVersions, currentVersion, form, latestVersion, serviceId, statusData])
+
+  const invalidateRumCaches = React.useCallback((sid: string) => {
+    void queryClient.invalidateQueries({ queryKey: queryKeys.bootstrap() })
+    void queryClient.invalidateQueries({ queryKey: queryKeys.services() })
+    void queryClient.invalidateQueries({ queryKey: queryKeys.rumStatus(sid) })
+    void queryClient.invalidateQueries({ queryKey: queryKeys.rumVersions(sid) })
+    invalidateCloudConfigMetadata()
+  }, [queryClient])
+
+  useEffect(() => {
+    const terminalDone = syncStatus === 'done'
+    const terminalError = syncStatus === 'error'
+    if ((terminalDone || terminalError) && !completedRef.current) {
+      completedRef.current = true
+      if (terminalDone) onComplete?.()
+      if (serviceId) invalidateRumCaches(serviceId)
+    }
+    if (!terminalDone && !terminalError) {
       completedRef.current = false
     }
-  }, [sseStatus, syncStatus, onComplete, serviceId, queryClient])
+  }, [syncStatus, onComplete, serviceId, invalidateRumCaches])
 
   if (!serviceId) return null
 
   const noVersions = availableVersions.length === 0
+  const sampleRatesValid = [samplePercent, errorSamplePercent, resourceSamplePercent].every(
+    (percent) => Number.isFinite(percent) && percent >= 1 && percent <= 100,
+  )
   const isNoOp = !selectedVersion
+  const versionChanged = selectedVersion !== currentVersion
 
   const handleExecute = async () => {
     if (noVersions || isNoOp || isExecuting) return
 
     setIsExecuting(true)
-    setLocalLogs(['⚙️  Updating client-side RUM settings...'])
+    setLocalLogs([])
+    setSyncError(null)
     setSyncStatus('streaming')
 
     try {
-      // 1. Save settings toggles synchronously first
-      const payload = {
+      const payload: Record<string, unknown> = {
         capture_vitals: captureVitals,
         capture_performance: capturePerformance,
         capture_errors: captureErrors,
         capture_events: captureEvents,
+        capture_resources: captureResources,
+        sample_rate: samplePercent / 100,
+        error_sample_rate: errorSamplePercent / 100,
+        resource_sample_rate: resourceSamplePercent / 100,
         custom_condition: customCondition,
+        ...(form.formState.dirtyFields.log_period ? { log_period: form.getValues('log_period') } : {}),
+        ...(form.formState.dirtyFields.retention_days ? { retention_days: form.getValues('retention_days') } : {}),
+        ...(versionChanged ? { faro_version: selectedVersion } : {}),
       }
       const settingsRes = await adminFetch(`/api/services/${serviceId}/rum/settings`, {
         method: 'POST',
@@ -207,53 +256,32 @@ function RumSettingsDialogBody({
         throw new Error(errorMsg)
       }
 
-      setLocalLogs((prev) => [
-        ...prev,
-        '✅ RUM capture settings saved successfully!',
-        '✅ Client-side rum-tracker.js wrapper compiled and deployed to FOS.',
-        '✅ Fastly Edge VCL reconciled and deployed successfully.',
-      ])
-
-      // 2. Check if version needs to be upgraded/changed too
-      if (selectedVersion !== currentVersion) {
-        setLocalLogs((prev) => [...prev, `⏳ Version change detected (${currentVersion || 'unpinned'} ➔ ${selectedVersion}). Starting streamed bundle upgrade...`])
-        // Trigger the SSE streamed version upgrade
-        sseStart(`/api/services/${serviceId}/rum/upgrade`, {
-          version: selectedVersion,
-          activate: true,
-        })
-      } else {
-        // No version change, we are done!
-        setSyncStatus('done')
+      const body = (await settingsRes.json().catch(() => ({}))) as { message?: string }
+      if (body.message) {
+        setLocalLogs([body.message])
       }
+      setSyncStatus('done')
     } catch (err) {
       setSyncStatus('error')
       const errorMsg = err instanceof Error ? err.message : String(err)
       setSyncError(errorMsg || 'An error occurred while updating settings')
-      setLocalLogs((prev) => [...prev, `❌ Error: ${errorMsg || 'An error occurred'}`])
+      setLocalLogs([errorMsg || 'An error occurred'])
     }
   }
 
-  // Combine local sync logs with SSE upgrade log streams
-  const displayedLines: SSELine[] = [
-    ...localLogs.map((log, index) => ({
-      _id: -1000 - index,
-      message: log,
-      type: log.startsWith('❌') ? 'error' : log.startsWith('⏳') ? 'info' : 'log'
-    })),
-    ...sseLines
-  ]
-  const currentStatus = selectedVersion !== currentVersion ? (sseStatus === 'idle' ? syncStatus : sseStatus) : syncStatus
-  const currentError = selectedVersion !== currentVersion ? (sseError || syncError) : syncError
+  const displayedLines: SSELine[] = localLogs.map((log, index) => ({
+    _id: -1000 - index,
+    message: log,
+    type: syncStatus === 'error' ? 'error' : 'log',
+  }))
 
   return (
     <SSEActionDialogShell
       open={open}
       onOpenChange={onOpenChange}
       reloadOnDone={false}
-      status={currentStatus}
-      onStop={selectedVersion !== currentVersion ? sseStop : undefined}
-      stopDisabled={selectedVersion === currentVersion}
+      status={syncStatus}
+      stopDisabled
       isExecuting={isExecuting}
       titleClassName="text-primary"
       title={
@@ -274,8 +302,8 @@ function RumSettingsDialogBody({
           title="Applying RUM Settings"
           subtitle="Configuring capture options and publishing the revised tracking wrapper to Object Storage..."
           lines={displayedLines}
-          status={currentStatus}
-          error={currentError}
+          status={syncStatus}
+          error={syncError}
           heightClassName="h-[300px]"
           progressLabel="Task Log"
           doneMessage={
@@ -290,7 +318,7 @@ function RumSettingsDialogBody({
           variant="default"
           className="h-10 px-8 font-bold bg-primary hover:bg-primary/90"
           onClick={handleExecute}
-          disabled={noVersions || isNoOp || isStatusLoading}
+          disabled={noVersions || isNoOp || isStatusLoading || !sampleRatesValid}
         >
           Apply Settings
         </Button>
@@ -320,12 +348,9 @@ function RumSettingsDialogBody({
                   <Label htmlFor="toggle-vitals" className="text-sm font-semibold leading-none cursor-pointer">Core Web Vitals</Label>
                   <p className="text-xs text-muted-foreground">Track page paint, shift, and response metrics (LCP, CLS, INP, FCP).</p>
                 </div>
-                <Switch
-                  id="toggle-vitals"
-                  checked={captureVitals}
-                  onCheckedChange={setCaptureVitals}
-                  size="default"
-                />
+                <Controller control={form.control} name="capture_vitals" render={({ field }) => (
+                  <Switch id="toggle-vitals" checked={field.value} onCheckedChange={field.onChange} size="default" />
+                )} />
               </div>
 
               <div className="flex items-start justify-between gap-4 border-t pt-4">
@@ -333,12 +358,9 @@ function RumSettingsDialogBody({
                   <Label htmlFor="toggle-perf" className="text-sm font-semibold leading-none cursor-pointer">Performance Timings</Label>
                   <p className="text-xs text-muted-foreground">Record navigation timelines and page load/rendering budgets.</p>
                 </div>
-                <Switch
-                  id="toggle-perf"
-                  checked={capturePerformance}
-                  onCheckedChange={setCapturePerformance}
-                  size="default"
-                />
+                <Controller control={form.control} name="capture_performance" render={({ field }) => (
+                  <Switch id="toggle-perf" checked={field.value} onCheckedChange={field.onChange} size="default" />
+                )} />
               </div>
 
               <div className="flex items-start justify-between gap-4 border-t pt-4">
@@ -346,12 +368,9 @@ function RumSettingsDialogBody({
                   <Label htmlFor="toggle-errors" className="text-sm font-semibold leading-none cursor-pointer">JavaScript Errors</Label>
                   <p className="text-xs text-muted-foreground">Capture uncaught script exceptions and runtime crash details.</p>
                 </div>
-                <Switch
-                  id="toggle-errors"
-                  checked={captureErrors}
-                  onCheckedChange={setCaptureErrors}
-                  size="default"
-                />
+                <Controller control={form.control} name="capture_errors" render={({ field }) => (
+                  <Switch id="toggle-errors" checked={field.value} onCheckedChange={field.onChange} size="default" />
+                )} />
               </div>
 
               <div className="flex items-start justify-between gap-4 border-t pt-4">
@@ -359,12 +378,43 @@ function RumSettingsDialogBody({
                   <Label htmlFor="toggle-events" className="text-sm font-semibold leading-none cursor-pointer">Custom Events</Label>
                   <p className="text-xs text-muted-foreground">Record standard button clicks, user sessions, and custom events.</p>
                 </div>
-                <Switch
-                  id="toggle-events"
-                  checked={captureEvents}
-                  onCheckedChange={setCaptureEvents}
-                  size="default"
-                />
+                <Controller control={form.control} name="capture_events" render={({ field }) => (
+                  <Switch id="toggle-events" checked={field.value} onCheckedChange={field.onChange} size="default" />
+                )} />
+              </div>
+
+              <div className="flex items-start justify-between gap-4 border-t pt-4">
+                <div className="space-y-1">
+                  <Label htmlFor="toggle-resources" className="text-sm font-semibold leading-none cursor-pointer">Resource Timing</Label>
+                  <p className="text-xs text-muted-foreground">
+                    Report how long each request served by this service took to reach the browser, matched to its
+                    request log line. Sampled per page view below, because every page loads many files.
+                  </p>
+                </div>
+                <Controller control={form.control} name="capture_resources" render={({ field }) => (
+                  <Switch id="toggle-resources" checked={field.value} onCheckedChange={field.onChange} size="default" />
+                )} />
+              </div>
+
+              <div className="grid gap-4 border-t pt-4 sm:grid-cols-3">
+                {SAMPLE_RATE_FIELDS.map(([name, id, label, help]) => (
+                  <div key={name} className="space-y-1">
+                    <Label htmlFor={id} className="text-sm font-semibold leading-none">{label} sampled (%)</Label>
+                    <Controller control={form.control} name={name} render={({ field }) => (
+                      <Input
+                        id={id}
+                        type="number"
+                        min={1}
+                        max={100}
+                        step={1}
+                        className="h-9 text-xs"
+                        value={field.value}
+                        onChange={(event) => field.onChange(event.target.valueAsNumber)}
+                      />
+                    )} />
+                    <p className="text-xs text-muted-foreground">{help}</p>
+                  </div>
+                ))}
               </div>
             </div>
           )}
@@ -389,26 +439,74 @@ function RumSettingsDialogBody({
                 <code>client.geo.country_code != &quot;US&quot;</code>. Strings must use double quotes.
               </p>
             </div>
-            <Input
-              id="rum-custom-condition"
-              placeholder='e.g. req.http.User-Agent !~ "(bot|crawler)"'
-              value={customCondition}
-              onChange={(e) => setCustomCondition(e.target.value)}
-              className="h-9 font-mono text-xs mt-2"
-            />
+            <Controller control={form.control} name="custom_condition" render={({ field }) => (
+              <Input
+                id="rum-custom-condition"
+                placeholder='e.g. req.http.User-Agent !~ "(bot|crawler)"'
+                className="h-9 font-mono text-xs mt-2"
+                {...field}
+              />
+            )} />
+          </div>
+          <div className="grid gap-4 border-t pt-4 sm:grid-cols-2">
+            <div className="space-y-1.5">
+              <LabelWithInfo
+                htmlFor="rum-log-period"
+                label="RUM Log Period"
+                info="How often Fastly flushes RUM beacon logs to Object Storage."
+              />
+              <Controller control={form.control} name="log_period" render={({ field }) => (
+                <Select
+                  value={String(effectiveLogPeriod(field.value || 300))}
+                  onValueChange={(v) => v && field.onChange(Number(v) || 300)}
+                >
+                  <SelectTrigger id="rum-log-period" className="h-8 text-xs">
+                    <SelectValue>{(val) => PERIOD_LABELS[String(val)] || val}</SelectValue>
+                  </SelectTrigger>
+                  <SelectContent>
+                    {allowedLogPeriods(RUM_PERIOD_OPTIONS.map(([val]) => val)).map((val) => {
+                      const opt = RUM_PERIOD_OPTIONS.find(([k]) => k === val)
+                      return (
+                        <SelectItem key={val} value={val} className="text-xs">
+                          {opt ? opt[1] : val}
+                        </SelectItem>
+                      )
+                    })}
+                  </SelectContent>
+                </Select>
+              )} />
+            </div>
+            <div className="space-y-1.5">
+              <LabelWithInfo
+                htmlFor="rum-retention-days"
+                label="RUM Telemetry Retention"
+                info="How long RUM telemetry is retained before automatic cleanup."
+              />
+              <Controller control={form.control} name="retention_days" render={({ field }) => (
+                <RetentionSelect
+                  id="rum-retention-days"
+                  value={String(field.value ?? 30)}
+                  onValueChange={(v) => field.onChange(Number(v))}
+                  triggerClassName="h-8 text-xs"
+                  itemClassName="text-xs"
+                />
+              )} />
+            </div>
           </div>
         </div>
 
         {/* Version picker section */}
         <div className="space-y-4 border-t pt-5">
-          <RumVersionPicker
-            serviceId={serviceId}
-            value={selectedVersion || null}
-            onChange={(v) => setSelectedVersion(v ?? '')}
-            availableVersions={availableVersions}
-            currentVersion={currentVersion}
-            latestVersion={latestVersion}
-          />
+          <Controller control={form.control} name="selected_version" render={({ field }) => (
+            <RumVersionPicker
+              serviceId={serviceId}
+              value={field.value || null}
+              onChange={(value) => field.onChange(value ?? '')}
+              availableVersions={availableVersions}
+              currentVersion={currentVersion}
+              latestVersion={latestVersion}
+            />
+          )} />
 
           {selectedVersion !== currentVersion && (
             <div className="flex items-center justify-center gap-3 rounded-md bg-muted/40 border p-4 text-sm font-mono animate-in fade-in duration-300">

@@ -11,10 +11,10 @@ import {
   ShieldAlert,
 } from 'lucide-react'
 import { useQuery } from '@tanstack/react-query'
-import type { ColumnDef } from '@tanstack/react-table'
+import type { ColumnDef } from '@/lib/table'
 import { TimeSeriesChart } from '@/components/AnalyticsCard'
 import { DataTableReadonly } from '@/components/DataTable'
-import { client, extractApiError, unwrapClient } from '@/lib/api'
+import { client, extractApiError, queryKeys, unwrapClient } from '@/lib/api'
 import { CHART_COLORS, cn, formatCount, statusBadgeClass } from '@/lib/utils'
 import { useDateFormat } from '@/hooks/useSSE'
 import { useServiceStore } from '@/stores/filterStore'
@@ -43,14 +43,12 @@ export function CacheCollapseModal({
   const { full, abbr } = useDateFormat()
 
   const { data, isLoading, error } = useQuery({
-    queryKey: [
-      'insights',
-      'cache-collapse-detail',
+    queryKey: queryKeys.insights.cacheCollapseDetail(
       activeServiceId,
       url,
       windowHours,
       baselineHours,
-    ],
+    ),
     queryFn: async ({ signal }) =>
       unwrapClient(
         client.POST('/api/insights/cache-collapse-detail', {

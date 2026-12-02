@@ -2,7 +2,7 @@
 
 Per-session video QoE inspector for a session that carries CMCD data. It is reached from the Sessions table through an opaque token; the fleet-level view is [streaming.md](streaming.md).
 
-Source: [`frontend/app/sessions/stream/page.tsx`](../../frontend/app/sessions/stream/page.tsx) (client page with a `loading.tsx`). Aggregation happens client-side in `computeAggregates` over the returned request rows.
+Source: [`frontend/app/sessions/stream/page.tsx`](../../frontend/app/sessions/stream/page.tsx) (client page with `loading.tsx`), [`streamAggregates.ts`](../../frontend/app/sessions/stream/_components/streamAggregates.ts), and help dialogs in [`frontend/app/sessions/_sections/SessionsHelp.tsx`](../../frontend/app/sessions/_sections/SessionsHelp.tsx). Aggregation happens client-side in `computeAggregates` over the returned request rows.
 
 ## URL parameters
 
@@ -19,10 +19,12 @@ Source: [`frontend/app/sessions/stream/page.tsx`](../../frontend/app/sessions/st
 
 Admin and analyst both load the page. An analyst's IPs are masked per invite; the sealed token is what lets a masking analyst open the detail. `POST /api/sessions/detail` is the only data call.
 
-## Backend
+## Backend & Cloud Differences
 
-`POST /api/sessions/detail` with `{session_token}` returns `SessionDetailResponse` (`columns`, `data`) from [`backend/routers/session_scoring/scoring_analytics.py`](../../backend/routers/session_scoring/scoring_analytics.py). Standard mode reads the request view for the unsealed session extent; high-scale mode reads `request_facts` for it.
+`POST /api/sessions/detail` with `{session_token}` returns `SessionDetailResponse` (`columns`, `data`) capped at 500 rows:
+- **High-Scale:** Served by [`backend/routers/session_scoring/scoring_analytics.py`](../../backend/routers/session_scoring/scoring_analytics.py) against ClickHouse `request_facts`, unsealing the AES-GCM `session_token` and masking IPs for share analysts.
+- **Cloud Serverless:** Handled in the browser by `handleSessionsDetail` ([`frontend/lib/cloud-engine/sessions.ts`](../../frontend/lib/cloud-engine/sessions.ts)) over DuckDB-WASM Parquet files using client-sealed `fls_...` tokens and applying `redactQueryRowsForPii` for `analyst_masked`.
 
 ## Tests
 
-Covered by [`frontend/__tests__/app/usage-sessions-streaming.test.tsx`](../../frontend/__tests__/app/usage-sessions-streaming.test.tsx), [`tests/core/test_session_token.py`](../../tests/core/test_session_token.py), and [`tests/repositories/test_sessions.py`](../../tests/repositories/test_sessions.py).
+Covered by [`frontend/__tests__/app/usage-sessions-streaming.test.tsx`](../../frontend/__tests__/app/usage-sessions-streaming.test.tsx), [`frontend/__tests__/app/stream-detail-state.test.tsx`](../../frontend/__tests__/app/stream-detail-state.test.tsx), [`frontend/__tests__/app/sessions-stream-aggregates.test.ts`](../../frontend/__tests__/app/sessions-stream-aggregates.test.ts), [`frontend/lib/cloud-engine/sessions.test.ts`](../../frontend/lib/cloud-engine/sessions.test.ts), and [`tests/core/test_session_token.py`](../../tests/core/test_session_token.py).

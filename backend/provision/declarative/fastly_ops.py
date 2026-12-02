@@ -3,10 +3,10 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 import sys
+import threading
 import time
 import urllib.parse
 from collections.abc import Callable
@@ -27,10 +27,12 @@ from backend.provision.declarative.models import (
     VCLSnippet,
 )
 from backend.provision.declarative.vcl_builder import (
+    _is_managed_endpoint,
     _is_managed_snippet,
     build_rum_log_condition,
     desired_backends,
 )
+from backend.utils.telemetry.logging_config import redact_error_text
 
 fastly_integration: Any = sys.modules[__name__]
 logger = logging.getLogger(__name__)
@@ -42,12 +44,94 @@ def upload_rum_tracker_js(*args: Any, **kwargs: Any) -> dict[str, Any]:
     return _orch_mod.upload_rum_tracker_js(*args, **kwargs)
 
 
+_vcl_lock_state = threading.local()
+
+
+class _VclLockBusy(Exception):
+    """Internal retry signal when another worker holds the VCL lock."""
+
+
+class _ReentrantVclLock:
+    """No-op inner lock handle for re-entrant acquisitions on the same thread."""
+
+    def __init__(self, service_id: str) -> None:
+        self._service_id = service_id
+
+    def __enter__(self) -> _ReentrantVclLock:
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        held: dict[str, int] = getattr(_vcl_lock_state, "held", {})
+        depth = held.get(self._service_id, 1)
+        if depth <= 1:
+            held.pop(self._service_id, None)
+        else:
+            held[self._service_id] = depth - 1
+
+
+class PgAdvisoryLock:
+    """PostgreSQL session advisory lock for cross-pod VCL reconciliation."""
+
+    def __init__(self, service_id: str, conn: Any) -> None:
+        self._service_id = service_id
+        self._conn = conn
+
+    def __enter__(self) -> PgAdvisoryLock:
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        from contextlib import suppress
+
+        held: dict[str, int] = getattr(_vcl_lock_state, "held", {})
+        depth = held.get(self._service_id, 1)
+        if depth <= 1:
+            held.pop(self._service_id, None)
+        else:
+            held[self._service_id] = depth - 1
+            return
+        with suppress(Exception):
+            self._conn.execute(
+                "SELECT pg_advisory_unlock(hashtextextended('vcl_lock:' || ?, 0))",
+                (self._service_id,),
+            )
+        with suppress(Exception):
+            self._conn.close()
+
+
 class FileLock:
     """File-based lock for concurrency control backed by ``filelock.SoftFileLock``."""
 
-    def __init__(self, lock_path: Path, _lock: Any | None = None) -> None:
+    def __init__(
+        self,
+        lock_path: Path,
+        _lock: Any | None = None,
+        *,
+        heartbeat_interval: float | None = None,
+        owner: str | None = None,
+        service_id: str | None = None,
+    ) -> None:
         self.lock_path = lock_path
         self._lock = _lock
+        self._heartbeat_stop = threading.Event()
+        self._heartbeat: threading.Thread | None = None
+        self._heartbeat_interval = heartbeat_interval
+        self._owner = owner
+        self._service_id = service_id
+
+    def start_heartbeat(self) -> None:
+        if self._heartbeat_interval is None or self._owner is None:
+            return
+
+        def _beat() -> None:
+            while not self._heartbeat_stop.wait(self._heartbeat_interval):
+                try:
+                    if self.lock_path.read_text() == self._owner:
+                        self.lock_path.touch()
+                except OSError:
+                    return
+
+        self._heartbeat = threading.Thread(target=_beat, name="fla-vcl-lock-heartbeat", daemon=True)
+        self._heartbeat.start()
 
     def __enter__(self) -> FileLock:
         return self
@@ -55,24 +139,71 @@ class FileLock:
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         from contextlib import suppress
 
+        if self._service_id:
+            held: dict[str, int] = getattr(_vcl_lock_state, "held", {})
+            depth = held.get(self._service_id, 1)
+            if depth <= 1:
+                held.pop(self._service_id, None)
+            else:
+                held[self._service_id] = depth - 1
+                return
+        self._heartbeat_stop.set()
+        if self._heartbeat is not None:
+            self._heartbeat.join(timeout=1)
         if self._lock is not None:
             with suppress(OSError):
                 self._lock.release()
 
 
-def acquire_vcl_lock(service_id: str, timeout_sec: int = 300) -> FileLock:
-    """Acquire a file-based lock for reconciliation."""
+def acquire_vcl_lock(service_id: str, timeout_sec: int = 300) -> FileLock | PgAdvisoryLock | _ReentrantVclLock:
+    """Acquire a distributed (PostgreSQL advisory) or local file lock for reconciliation."""
     from contextlib import suppress
 
     from filelock import SoftFileLock
     from filelock import Timeout as _FileLockTimeout
     from tenacity import Retrying, retry_if_exception_type, wait_exponential
 
+    from backend.core.metadata import pg_pool
+
+    held: dict[str, int] = _vcl_lock_state.__dict__.setdefault("held", {})
+    if held.get(service_id, 0) > 0:
+        held[service_id] += 1
+        return _ReentrantVclLock(service_id)
+
+    start = time.time()
+    if pg_pool.is_postgres():
+        conn = pg_pool.get_pg_readonly_connection()
+        if isinstance(conn, pg_pool.PgConnectionWrapper):
+            try:
+                for attempt in Retrying(
+                    wait=wait_exponential(multiplier=0.1, exp_base=1.5, min=0.1, max=1.0),
+                    retry=retry_if_exception_type(_VclLockBusy),
+                    sleep=lambda s: time.sleep(s),
+                    reraise=True,
+                ):
+                    with attempt:
+                        row = conn.execute(
+                            "SELECT pg_try_advisory_lock(hashtextextended('vcl_lock:' || ?, 0))",
+                            (service_id,),
+                        ).fetchone()
+                        if row and bool(row[0]):
+                            held[service_id] = 1
+                            return PgAdvisoryLock(service_id, conn)
+                        if (elapsed := time.time() - start) > timeout_sec:
+                            raise LockAcquisitionTimeout(service_id, elapsed)
+                        raise _VclLockBusy()
+            except BaseException:
+                with suppress(Exception):
+                    conn.close()
+                raise
+        else:
+            with suppress(Exception):
+                conn.close()
+
     lock_path = Path(f"data/services/{service_id}.vcl.lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     stale_seconds = float(os.getenv("FASTLY_VCL_LOCK_STALE_SECONDS", "300"))
     flock = SoftFileLock(str(lock_path), thread_local=False)
-    start = time.time()
     for attempt in Retrying(
         wait=wait_exponential(multiplier=0.1, exp_base=1.5, min=0.1, max=1.0),
         retry=retry_if_exception_type(_FileLockTimeout),
@@ -85,9 +216,19 @@ def acquire_vcl_lock(service_id: str, timeout_sec: int = 300) -> FileLock:
                     lock_path.unlink(missing_ok=True)
             try:
                 flock.acquire(timeout=0)
+                owner = f"{os.getpid()} {time.time_ns()}"
                 with suppress(OSError):
-                    lock_path.write_text(f"{os.getpid()} {int(time.time())}")
-                return FileLock(lock_path, _lock=flock)
+                    lock_path.write_text(owner)
+                held[service_id] = 1
+                held_lock = FileLock(
+                    lock_path,
+                    _lock=flock,
+                    heartbeat_interval=max(0.01, min(30.0, stale_seconds / 3)),
+                    owner=owner,
+                    service_id=service_id,
+                )
+                held_lock.start_heartbeat()
+                return held_lock
             except _FileLockTimeout:
                 if (elapsed := time.time() - start) > timeout_sec:
                     raise LockAcquisitionTimeout(service_id, elapsed) from None
@@ -104,17 +245,15 @@ def _upload_rum_tracker_best_effort(service_id: str, token: str, status_cb: Call
     except Exception as e:
         logger.warning(f"Failed to upload RUM tracker JS: {e}")
         if status_cb:
-            status_cb(f"⚠️  RUM JS upload warning: {e}")
+            status_cb(f"⚠️  RUM JS upload warning: {redact_error_text(e)}")
 
 
 def _update_local_config(service_id: str, mutate: Callable[[dict[str, Any]], None]) -> None:
-    """Best-effort locked edit of the local config cache."""
+    """Apply a required locked edit of the persisted local configuration."""
     from backend.config import mutate_config
 
-    try:
-        mutate_config(service_id, mutate)
-    except OSError as e:
-        logger.info("Skipped updating read-only config cache: %s", e)
+    if mutate_config(service_id, mutate) is None:
+        raise RuntimeError(f"No config found for service {service_id}")
 
 
 def fetch_active_version(service_id: str, token: str) -> int | None:
@@ -162,7 +301,7 @@ def _upsert_version_resource(
     except RuntimeError:
         return fastly("POST", collection_url, body, token=token)
     if (
-        resource_path == "logging/s3"
+        resource_path == "logging/fos"
         and body.get("compression_codec")
         and isinstance(existing, dict)
         and int(existing.get("gzip_level") or 0) > 0
@@ -188,10 +327,16 @@ def fetch_snippets(service_id: str, version: int, token: str) -> list[VCLSnippet
         return []
 
 
+def fetch_domains(service_id: str, version: int, token: str) -> list[str]:
+    """Fetch the hostnames attached to a service version. Raises on an API failure."""
+    resp = fastly("GET", f"/service/{service_id}/version/{version}/domain", token=token)
+    return [str(item["name"]) for item in _unwrap_fastly_list(resp) if item.get("name")]
+
+
 def fetch_logging_endpoints(service_id: str, version: int, token: str) -> list[LoggingEndpoint]:
-    """Fetch all S3 logging endpoints for a service version."""
+    """Fetch the native FOS logging endpoints for a service version."""
     try:
-        resp = fastly("GET", f"/service/{service_id}/version/{version}/logging/s3", token=token)
+        resp = fastly("GET", f"/service/{service_id}/version/{version}/logging/fos", token=token)
         endpoints: list[LoggingEndpoint] = []
         for item in _unwrap_fastly_list(resp):
             raw_codec = item.get("compression_codec")
@@ -204,7 +349,7 @@ def fetch_logging_endpoints(service_id: str, version: int, token: str) -> list[L
             endpoints.append(
                 LoggingEndpoint(
                     name=item.get("name", ""),
-                    endpoint_type="s3",
+                    endpoint_type="fos",
                     path=item.get("path", ""),
                     period=int(item.get("period", 3600)),
                     response_condition=item.get("response_condition", "true"),
@@ -223,24 +368,30 @@ def fetch_backends(service_id: str, version: int, token: str) -> list[Backend]:
     """Fetch all backends for a service version."""
     try:
         resp = fastly("GET", f"/service/{service_id}/version/{version}/backend", token=token)
-        return [
-            Backend(
-                name=item.get("name", ""),
-                address=item.get("address", ""),
-                port=int(item.get("port", 443)),
-                ssl_check_cert=item.get("ssl_check_cert", True),
-                ssl_hostname=item.get("ssl_hostname", ""),
-                connect_timeout=int(item.get("connect_timeout", 1000)),
-                first_byte_timeout=int(item.get("first_byte_timeout", 15000)),
-                between_bytes_timeout=int(item.get("between_bytes_timeout", 10000)),
-                auto_loadbalance=item.get("auto_loadbalance", True),
-                use_ssl=item.get("use_ssl", True),
-                override_host=item.get("override_host", ""),
-                shield=item.get("shield") or "",
-                request_condition=item.get("request_condition") or "",
+        backends: list[Backend] = []
+        for item in _unwrap_fastly_list(resp):
+            cert_host = item.get("ssl_cert_hostname") or item.get("ssl_hostname") or ""
+            sni_host = item.get("ssl_sni_hostname") or item.get("ssl_hostname") or ""
+            backends.append(
+                Backend(
+                    name=item.get("name", ""),
+                    address=item.get("address", ""),
+                    port=int(item.get("port", 443)),
+                    ssl_check_cert=item.get("ssl_check_cert", True),
+                    ssl_hostname=cert_host or sni_host,
+                    connect_timeout=int(item.get("connect_timeout", 1000)),
+                    first_byte_timeout=int(item.get("first_byte_timeout", 15000)),
+                    between_bytes_timeout=int(item.get("between_bytes_timeout", 10000)),
+                    auto_loadbalance=item.get("auto_loadbalance", True),
+                    use_ssl=item.get("use_ssl", True),
+                    override_host=item.get("override_host") or "",
+                    shield=item.get("shield") or "",
+                    request_condition=item.get("request_condition") or "",
+                    ssl_cert_hostname=cert_host,
+                    ssl_sni_hostname=sni_host,
+                )
             )
-            for item in _unwrap_fastly_list(resp)
-        ]
+        return backends
     except Exception:
         return []
 
@@ -302,7 +453,7 @@ def create_or_update_snippet(service_id: str, version: int, snippet: VCLSnippet,
 
 
 def delete_logging_endpoint(service_id: str, version: int, endpoint_name: str, token: str) -> None:
-    _delete_version_resource(service_id, version, "logging/s3", endpoint_name, token)
+    _delete_version_resource(service_id, version, "logging/fos", endpoint_name, token)
 
 
 def create_or_update_logging_endpoint(
@@ -311,31 +462,26 @@ def create_or_update_logging_endpoint(
     endpoint: LoggingEndpoint,
     token: str,
     bucket_name: str | None = None,
-    domain: str | None = None,
-    access_key: str | None = None,
-    secret_key: str | None = None,
+    region: str | None = None,
 ) -> None:
-    """Create or update an S3 logging endpoint."""
+    """Create or update a native FOS logging endpoint."""
     body: dict[str, Any] = {
         "name": endpoint.name,
         "path": endpoint.path,
         "period": endpoint.period,
         "format": endpoint.format_string,
         "placement": endpoint.placement,
-        "response_object_name": endpoint.response_object_name,
         "format_version": 2,
         "compression_codec": endpoint.compression_codec,
     }
     for k, v in (
         ("response_condition", endpoint.response_condition),
         ("bucket_name", bucket_name),
-        ("domain", domain),
-        ("access_key", access_key),
-        ("secret_key", secret_key),
+        ("region", region),
     ):
         if v:
             body[k] = v
-    _upsert_version_resource(service_id, version, "logging/s3", endpoint.name, body, token)
+    _upsert_version_resource(service_id, version, "logging/fos", endpoint.name, body, token)
 
 
 def delete_backend(service_id: str, version: int, backend_name: str, token: str) -> None:
@@ -344,12 +490,15 @@ def delete_backend(service_id: str, version: int, backend_name: str, token: str)
 
 def create_or_update_backend(service_id: str, version: int, backend: Backend, token: str) -> None:
     """Create or update a backend."""
+    cert_host = backend.ssl_cert_hostname or backend.ssl_hostname
+    sni_host = backend.ssl_sni_hostname or backend.ssl_hostname
     body: dict[str, Any] = {
         "name": backend.name,
         "address": backend.address,
         "port": backend.port,
         "ssl_check_cert": backend.ssl_check_cert,
-        "ssl_hostname": backend.ssl_hostname,
+        "ssl_cert_hostname": cert_host or None,
+        "ssl_sni_hostname": sni_host or None,
         "connect_timeout": backend.connect_timeout,
         "first_byte_timeout": backend.first_byte_timeout,
         "between_bytes_timeout": backend.between_bytes_timeout,
@@ -368,15 +517,27 @@ def delete_dictionary(service_id: str, version: int, dict_name: str, token: str)
 
 
 def create_or_update_dictionary(service_id: str, version: int, dictionary: ServiceDictionary, token: str) -> None:
-    """Create or update a service dictionary and its items."""
-    resp = _upsert_version_resource(
-        service_id,
-        version,
-        "dictionary",
-        dictionary.name,
-        {"name": dictionary.name, "write_only": dictionary.write_only},
-        token,
-    )
+    """Create or update a service dictionary and its items without mutating immutable write_only."""
+    encoded_name = urllib.parse.quote(dictionary.name, safe="")
+    item_url = f"/service/{service_id}/version/{version}/dictionary/{encoded_name}"
+    collection_url = f"/service/{service_id}/version/{version}/dictionary"
+    try:
+        existing = fastly("GET", item_url, token=token)
+    except RuntimeError as exc:
+        err_text = str(exc)
+        if "404" not in err_text and "not found" not in err_text.lower():
+            raise
+        resp = fastly(
+            "POST",
+            collection_url,
+            {"name": dictionary.name, "write_only": dictionary.write_only},
+            token=token,
+        )
+    else:
+        if isinstance(existing, dict) and existing.get("id"):
+            resp = existing
+        else:
+            resp = fastly("PUT", item_url, {"name": dictionary.name}, token=token)
     if not (dict_id := resp.get("id", "")):
         raise RuntimeError(f"Failed to get dictionary ID for {dictionary.name}")
     if dictionary.items:
@@ -440,6 +601,10 @@ def _fetch_from_active(service_id: str, token: str, fetcher: Callable[[str, int,
 
 def _fetch_snippets(service_id: str, token: str) -> list[VCLSnippet]:
     return _fetch_from_active(service_id, token, fastly_integration.fetch_snippets)
+
+
+def _fetch_domains(service_id: str, token: str) -> list[str]:
+    return _fetch_from_active(service_id, token, fastly_integration.fetch_domains)
 
 
 def _fetch_logging_endpoints(service_id: str, token: str) -> list[LoggingEndpoint]:
@@ -527,10 +692,11 @@ def _apply_diff(
     desired_state: FeatureState | None = None,
     status_cb: Callable[[str], None] | None = None,
     current_snippets: list[VCLSnippet] | None = None,
+    current_endpoints: list[LoggingEndpoint] | None = None,
 ) -> None:
     """Apply diff mutations on the draft version (Step 6)."""
-    from backend.config import config_path as _config_path
-    from backend.core.fastly.client import ensure_condition, region_endpoint
+    from backend import config as svcconfig
+    from backend.core.fastly.client import ensure_condition
 
     desired_endpoints = desired_endpoints or []
     unmanaged_snippets = [s for s in (current_snippets or []) if not _is_managed_snippet(s.name)]
@@ -564,17 +730,14 @@ def _apply_diff(
                     f"# declare local var.{var_name} STRING; (omitted to prevent collision with unmanaged snippet)",
                 )
         snippet.body = body
-    bucket_name = domain = access_key = secret_key = None
-    config_path = _config_path(service_id)
-    if config_path.exists():
-        try:
-            cfg = json.loads(config_path.read_text())
-            bucket_name = cfg.get("fos_bucket") or cfg.get("fos_bucket_name")
-            domain = region_endpoint(cfg.get("fos_region") or "us-east-1")
-            access_key = cfg.get("fos_access_key_id") or cfg.get("fos_access_key")
-            secret_key = cfg.get("fos_secret_access_key") or cfg.get("fos_secret_key")
-        except Exception:
-            pass
+    bucket_name = region = None
+    try:
+        cfg = svcconfig.load_config(service_id)
+    except Exception:
+        cfg = None
+    if cfg:
+        bucket_name = cfg.get("fos_bucket") or cfg.get("fos_bucket_name")
+        region = cfg.get("fos_region") or "us-east-1"
 
     def _purge_outdated(
         names: list[str],
@@ -596,8 +759,10 @@ def _apply_diff(
                 status_cb(f"🧹 Removing outdated {label} '{name}'...")
             try:
                 deleter(service_id, draft_version, name, token)
-            except Exception:
-                pass
+            except RuntimeError as exc:
+                err_text = str(exc)
+                if "404" not in err_text and "not found" not in err_text.lower():
+                    raise
 
     _purge_outdated(
         diff.snippets_to_remove,
@@ -605,7 +770,12 @@ def _apply_diff(
         fastly_integration.delete_snippet,
         skip_fn=lambda n: not _is_managed_snippet(n),
     )
-    _purge_outdated(diff.endpoints_to_remove, "logging endpoint", fastly_integration.delete_logging_endpoint)
+    _purge_outdated(
+        diff.endpoints_to_remove,
+        "logging endpoint",
+        fastly_integration.delete_logging_endpoint,
+        skip_fn=lambda n: not _is_managed_endpoint(n, desired_state),
+    )
     _purge_outdated(
         diff.backends_to_remove,
         "backend",
@@ -647,7 +817,13 @@ def _apply_diff(
 
                 cond_parts.append(_log_sampling_edge_clause(desired_state.scoring.enabled))
             if desired_state.sample_rate < 100:
-                cond_parts.append(f"randombool({desired_state.sample_rate}, 100)")
+                if getattr(desired_state, "ipw_sampling", False):
+                    bps = desired_state.sample_rate * 100
+                    cond_parts.append(
+                        f'(resp.status >= 400 || (req.http.X-SigSci-Tags && req.http.X-SigSci-Tags != "") || time.elapsed.msec >= 1000 || randombool_seeded({bps}, 10000, std.strtol(substr(digest.hash_xxh64(client.ip), 0, 8), 16)))'
+                    )
+                else:
+                    cond_parts.append(f"randombool({desired_state.sample_rate}, 100)")
             if desired_state.custom_condition and desired_state.custom_condition.strip():
                 cond_parts.append(f"({desired_state.custom_condition.strip()})")
         _ensure_cond_safe("log_analytics_condition", " && ".join(cond_parts))
@@ -677,31 +853,27 @@ def _apply_diff(
             fastly_integration.create_or_update_dictionary(service_id, draft_version, dictionary, token)
         except Exception as e:
             logger.warning("Failed to install/update edge dictionary '%s': %s", dictionary.name, e)
+            raise
     for snippet in diff.snippets_to_add + diff.snippets_to_update:
         if status_cb:
             status_cb(f"➕ Installing VCL snippet '{snippet.name}'...")
         try:
             fastly_integration.create_or_update_snippet(service_id, draft_version, snippet, token)
-        except Exception:
-            pass
+        except Exception as e:
+            logger.warning("Failed to install/update VCL snippet '%s': %s", snippet.name, e)
+            raise
     for endpoint in diff.endpoints_to_add + diff.endpoints_to_update:
         if status_cb:
             status_cb(f"➕ Installing logging endpoint '{endpoint.name}'...")
         try:
             fastly_integration.create_or_update_logging_endpoint(
-                service_id,
-                draft_version,
-                endpoint,
-                token,
-                bucket_name=bucket_name,
-                domain=domain,
-                access_key=access_key,
-                secret_key=secret_key,
+                service_id, draft_version, endpoint, token, bucket_name=bucket_name, region=region
             )
         except Exception as e:
             logger.exception(f"Failed to install/update logging endpoint '{endpoint.name}': {e}")
             if status_cb:
-                status_cb(f"❌ Failed to install logging endpoint '{endpoint.name}': {e}")
+                status_cb(f"❌ Failed to install logging endpoint '{endpoint.name}': {redact_error_text(e)}")
+            raise
 
 
 def _validate_draft(service_id: str, token: str, draft_version: int) -> str:

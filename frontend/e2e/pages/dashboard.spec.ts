@@ -4,7 +4,6 @@
  * Insights, and High-Scale Request Facts.
  */
 import { expect, test, type Page } from '@playwright/test'
-import type { DebugQuery } from '../../types/api'
 import type { components } from '../../types/api.generated'
 import {
   assertIntrinsicCount, assertNoWcagViolations, assertPostTelemetry, assertRouteAndFooter,
@@ -72,9 +71,10 @@ test.describe('Dashboard Page Contract (/dashboard)', () => {
     )
     await gotoHeading(page, '/dashboard', 'Dashboard')
     await expect(page.locator('text=Traffic over Time').or(page.locator('[data-empty-placeholder="true"]')).first()).toBeVisible({ timeout: 10_000 })
-    const placeholders = page.locator('main [data-empty-placeholder="true"]')
-    if ((await placeholders.count()) > 0) {
-      expect((await placeholders.allTextContents()).some((t) => /Crunching logs|Loading|Initializing|Mapping|No data available/i.test(t))).toBeTruthy()
+    // One read: placeholders can vanish between a count and a second read once the bundle lands.
+    const placeholderTexts = await page.locator('main [data-empty-placeholder="true"]').allTextContents()
+    if (placeholderTexts.length > 0) {
+      expect(placeholderTexts.some((t) => /Crunching logs|Loading|Initializing|Mapping|No data available/i.test(t))).toBeTruthy()
     }
     const bundleResponseData = await (await bundleResponsePromise).json()
     expect(bundleCalls).toBe(1)
@@ -206,7 +206,7 @@ test.describe('Dashboard Page Contract (/dashboard)', () => {
       const queries = json._debug_queries ?? []
       expect(queries.length).toBeGreaterThan(0)
       expect(queries.reduce((acc, q) => acc + (q.time_ms || 0), 0)).toBeLessThan(2500)
-      const analyticalQueries = queries.filter((q) => !q.sql?.startsWith('-- DuckDB Storage View Resolution'))
+      const analyticalQueries = queries
       const sqlStatements = analyticalQueries.map((q) => JSON.stringify({ sql: q.sql?.trim?.() ?? '', params: q.params ?? null }))
       expect(new Set(sqlStatements).size).toBe(sqlStatements.length)
     }
@@ -275,7 +275,7 @@ test.describe('Alerts & Notifications Page Contract (/alerts)', () => {
     const statusFilter = page.locator('[data-testid="alerts-status-filter"]:visible')
     await expect(statusFilter).toHaveCount(1, { timeout: 15_000 })
     for (const status of ['all', 'alerting', 'ok', 'muted']) await expect(statusFilter.getByTestId(`alerts-filter-${status}`)).toBeVisible({ timeout: 5_000 })
-    if (/Admin View/i.test(await page.locator('footer').innerText())) await expect(page.locator('[data-testid="alerts-create-btn"]')).toBeVisible({ timeout: 10_000 })
+    if (/Admin View/i.test(await page.locator('footer').innerText())) await expect(page.locator('[data-testid="alerts-create-btn"]:visible')).toBeVisible({ timeout: 10_000 })
   })
 
   test('4. Admin rule lifecycle (Create, Update, Toggle, Test Webhook, Evaluate & Delete) and telemetry attribution', async ({ page }) => {
@@ -340,7 +340,7 @@ test.describe('Usage & Cost Estimator Page Contract (/usage)', () => {
   test('4. Core stat cards, charts, Cost Estimator, and Billing Zone switching', async ({ page }) => {
     await gotoHeading(page, '/usage', 'System Usage')
     for (const label of ['Storage Impact (Period)', 'Class A Ops (period)', 'Class B Ops (period)', 'Estimated Incurred Cost', 'FOS Operations', 'CDN Bandwidth', 'Estimated Cost', 'Log Activity (Processed)', 'Cost Estimator']) {
-      await expect(page.getByRole('main').getByText(label)).toBeVisible({ timeout: 15_000 })
+      await expect(page.getByRole('main').getByText(label, { exact: true })).toBeVisible({ timeout: 15_000 })
     }
     await page.getByText('Cost Estimator').scrollIntoViewIfNeeded()
     for (const [zone, rate] of [['MBZ100', '$0.08 / GB'], ['Global', '$0.18 / GB'], ['MBZ200', '$0.12 / GB']] as const) {
@@ -370,6 +370,10 @@ function populatedPayload() {
     object_type_dist: [{ object_type: 'v', request_count: 900 }],
     streaming_format_dist: [{ streaming_format: 'h', session_count: 700 }],
     session_duration_dist: [{ duration_bucket: '1-5 min', session_count: 300 }],
+    bitrate_ladder: [
+      { bitrate_kbps: 3200, request_count: 600, session_count: 77, share_pct: 66.7, avg_throughput_kbps: 28000, avg_buffer_ms: 14500 },
+    ],
+    stream_type_dist: [{ stream_type: 'v', session_count: 700, request_count: 900 }],
   }
 }
 
@@ -430,8 +434,8 @@ test.describe('Streaming (CMCD) Page Contract (/streaming)', () => {
   })
 })
 
-const CLEAN_ROUTES = ['/origin', '/performance', '/security', '/query', '/insights', '/sessions', '/network', '/control-room', '/fastly-value', '/streaming', '/admin', '/admin/queries', '/admin/session-scoring', '/admin/share', '/admin/trends', '/admin/usage-log', '/alerts', '/logs', '/usage']
-const HYDRATION_ROUTES = ['/admin', '/admin/share', '/admin/session-scoring', '/admin/trends', '/admin/usage-log', '/admin/queries', '/dashboard', '/sessions', '/security', '/network', '/origin', '/performance', '/rum', '/usage', '/alerts', '/logs', '/query', '/insights', '/control-room']
+const CLEAN_ROUTES = ['/origin', '/performance', '/security', '/query', '/casebooks', '/insights', '/sessions', '/network', '/control-room', '/fastly-value', '/streaming', '/admin', '/admin/queries', '/admin/session-scoring', '/admin/share', '/admin/trends', '/admin/usage-log', '/alerts', '/logs', '/usage']
+const HYDRATION_ROUTES = ['/admin', '/admin/share', '/admin/session-scoring', '/admin/trends', '/admin/usage-log', '/admin/queries', '/dashboard', '/sessions', '/security', '/network', '/origin', '/performance', '/rum', '/usage', '/alerts', '/logs', '/query', '/casebooks', '/insights', '/control-room']
 const SERVICE_ID = 'svc-playwright-e2e'
 const HYDRATION_PATTERNS = [/hydrat/i, /did not match/i, /cannot be a descendant/i, /text content does not match/i, /minified react error #(418|423|425)/i]
 const isHydrationError = (text: string) => HYDRATION_PATTERNS.some((re) => re.test(text))
@@ -459,12 +463,12 @@ for (const route of CLEAN_ROUTES) {
         await request.fulfill({ json: {
           last_seq: 2,
           active: [{
-            query_id: 1, db_type: 'DuckDB', sql_preview: 'SELECT 1', sql_len: 8,
+            query_id: 1, db_type: 'ClickHouse', sql_preview: 'SELECT 1', sql_len: 8,
             service_id: null, started_at_utc: now - 1, duration_ms: 24,
             cancellable: true, cancelled_at: now, attribution,
           }],
           completed: [{
-            query_id: 2, db_type: 'DuckDB', sql_preview: 'SELECT 2', sql_len: 8,
+            query_id: 2, db_type: 'ClickHouse', sql_preview: 'SELECT 2', sql_len: 8,
             service_id: null, started_at_utc: now - 1, ended_at_utc: now,
             duration_ms: 24, outcome: 'ok', error_type: null, error_message: null,
             peak_memory_mb: null, attribution,
@@ -551,7 +555,7 @@ test.describe('Network Page Contract (/network)', () => {
 
 test.describe('Assets & Shield Page Contract (/assets-shield)', () => {
   registerStandardContracts('/assets-shield', 'Assets & Shield', {
-    intrinsicCount: 5, shellTitle: '2. Instant shell, pre-allocated layout, zero CLS containers & core headings',
+    intrinsicCount: 4, shellTitle: '2. Instant shell, pre-allocated layout, zero CLS containers & core headings',
     shellCheck: async (page) => {
       for (const id of ['assets-overview-grid', 'assets-cache-efficiency-card', 'assets-compression-card', 'assets-uncompressed-card', 'assets-low-ttl-card']) {
         await expect(page.locator(`[data-testid="${id}"]:visible`)).toBeVisible({ timeout: 15_000 })
@@ -625,11 +629,6 @@ test.describe('Origin Page Contract (/origin)', () => {
   })
 })
 
-type RequestFactsDebugResponse = {
-  _debug_queries?: DebugQuery[]; rows?: Array<Record<string, unknown>>; next_cursor?: string | null
-  metadata?: { status?: string; exact?: boolean; coverage?: number; freshness_lag_seconds?: number; mode?: string; watermark?: Record<string, unknown> }
-}
-
 test.describe('Insights Page Contract (/insights)', () => {
   registerStandardContracts('/insights', 'Anomaly Detection', {
     intrinsicCount: 1,
@@ -645,6 +644,7 @@ test.describe('Insights Page Contract (/insights)', () => {
         const [availData, data] = await Promise.all([availRes.json(), apiRes.json()])
         expect(Array.isArray(availData.insights) && Array.isArray(data.insights)).toBeTruthy()
         if (availData.insights.length > 0) expect(availData.insights[0]).toMatchObject({ id: expect.anything(), available: expect.anything() })
+        expect(data.insights.filter((c: { severity?: string }) => c.severity === 'error')).toEqual([])
         expect(data).toHaveProperty('computed_at')
       },
     },
@@ -695,50 +695,46 @@ test.describe('Insights Page Contract (/insights)', () => {
   })
 })
 
-test.describe('High-Scale Request Facts Page Contract (/high-scale/request-facts)', () => {
-  registerStandardContracts('/high-scale/request-facts', 'High-scale request facts', {
-    intrinsicCount: 2, perfTitle: '6. Performance budget: FCP < 400ms / LCP < 1500ms and CLS <= 0.05 on warm load',
-    dataContract: {
-      title: '3. Data contract & schema validation (/api/high-scale/request-facts)',
-      check: async (page) => {
-        const serviceId = await getFirstServiceId(page)
-        expect(serviceId).toBeTruthy()
-        const now = new Date(), oneHourAgo = new Date(now.getTime() - 3600 * 1000)
-        const [getRes, postRes] = await Promise.all([
-          page.request.get(`/api/high-scale/request-facts?service_id=${encodeURIComponent(serviceId!)}&start_time=${encodeURIComponent(oneHourAgo.toISOString())}&end_time=${encodeURIComponent(now.toISOString())}&limit=10`),
-          page.request.post(`/api/high-scale/services/${encodeURIComponent(serviceId!)}/request-facts`, { data: { start_time: oneHourAgo.toISOString(), end_time: now.toISOString(), limit: 10, emulate_standard: true } }),
-        ])
-        expect(getRes.ok() && postRes.ok()).toBeTruthy()
-        const [getData, postData] = (await Promise.all([getRes.json(), postRes.json()])) as [RequestFactsDebugResponse, RequestFactsDebugResponse]
-        expect(Array.isArray(getData.rows) && Array.isArray(postData.rows)).toBeTruthy()
-        expect(['complete', 'partial', 'unavailable']).toContain(getData.metadata?.status)
-        expect(['clickhouse', 'duckdb_emulation']).toContain(getData.metadata?.mode)
-        expect(postData.metadata?.watermark?.service_id).toBe(serviceId)
-      },
-    },
-  })
-
-  test('4. Metadata bar, mode badge, filter bar, table & interactive filter controls', async ({ page }) => {
-    const consoleErrors: string[] = []
-    page.on('console', (msg) => { if (msg.type() === 'error') consoleErrors.push(msg.text()) })
-    await gotoHeading(page, '/high-scale/request-facts', 'High-scale request facts')
-    await expect(page.getByTestId('high-scale-facts-card')).toBeVisible({ timeout: 20_000 })
-    for (const id of ['high-scale-metadata', 'high-scale-mode-badge', 'high-scale-filters', 'high-scale-table-wrapper']) await expect(page.getByTestId(id)).toBeVisible({ timeout: 15_000 })
-    expect(await page.getByTestId('high-scale-mode-badge').innerText()).toMatch(/DuckDB Standard Mode Emulation|ClickHouse Distributed Cluster/)
-    await expect(page.locator('[role="alert"].border-destructive')).toHaveCount(0)
-    await page.getByTestId('filter-status').fill('200')
-    await page.getByTestId('filter-pop').fill('IAD')
-    await expect(page.getByTestId('filter-clear')).toBeVisible()
-    await page.getByTestId('filter-clear').click()
-    await expect(page.getByTestId('filter-status')).toHaveValue('')
-    await expect(page.getByTestId('filter-pop')).toHaveValue('')
-    expect(consoleErrors.filter((e) => e.includes('500') || e.includes('Internal Server Error'))).toHaveLength(0)
-  })
-
-  test('7. Telemetry instrumentation & query attribution audit', async ({ page }) => {
+test.describe('High-Scale Request Facts API Contract', () => {
+  test('1. POST /api/high-scale/services/{service_id}/request-facts contract', async ({ page }) => {
     const serviceId = await getFirstServiceId(page)
     expect(serviceId).toBeTruthy()
     const now = new Date(), oneHourAgo = new Date(now.getTime() - 3600 * 1000)
-    await assertPostTelemetry(page, `/api/high-scale/services/${encodeURIComponent(serviceId!)}/request-facts`, { start_time: oneHourAgo.toISOString(), end_time: now.toISOString(), limit: 10, emulate_standard: true }, { 'X-Page-Load-ID': `e2e-hs-facts-${Date.now()}` })
+    const postRes = await page.request.post(`/api/high-scale/services/${encodeURIComponent(serviceId!)}/request-facts`, {
+      data: { start_time: oneHourAgo.toISOString(), end_time: now.toISOString(), limit: 10 },
+    })
+    expect(postRes.ok()).toBeTruthy()
+    const postData = (await postRes.json()) as { rows?: unknown[]; metadata?: { status?: string; mode?: string; watermark?: { service_id?: string } } }
+    expect(Array.isArray(postData.rows)).toBeTruthy()
+    expect(['complete', 'partial', 'unavailable']).toContain(postData.metadata?.status)
+    expect(postData.metadata?.mode).toBe('clickhouse')
+    expect(postData.metadata?.watermark?.service_id).toBe(serviceId)
+  })
+
+  test('2. Telemetry instrumentation & query attribution audit', async ({ page }) => {
+    const serviceId = await getFirstServiceId(page)
+    expect(serviceId).toBeTruthy()
+    const now = new Date(), oneHourAgo = new Date(now.getTime() - 3600 * 1000)
+    await assertPostTelemetry(page, `/api/high-scale/services/${encodeURIComponent(serviceId!)}/request-facts`, { start_time: oneHourAgo.toISOString(), end_time: now.toISOString(), limit: 10 }, { 'X-Page-Load-ID': `e2e-hs-facts-${Date.now()}` })
+  })
+})
+
+test.describe('Casebooks Page Contract (/casebooks)', () => {
+  test('1. Admin CRUD lifecycle and detail navigation', async ({ page }) => {
+    const serviceId = (await getFirstServiceId(page)) ?? 'default'
+    await gotoHeading(page, `/casebooks?service=${encodeURIComponent(serviceId)}`, 'Casebooks')
+    await expect(page.getByTestId('new-casebook-btn')).toBeVisible({ timeout: 15_000 })
+    const uniqueTitle = `E2E Casebook ${Date.now()}`
+    await page.getByTestId('new-casebook-btn').click()
+    await page.getByLabel('Title').fill(uniqueTitle)
+    await page.getByLabel('Summary').fill('Automated E2E verification')
+    await page.getByTestId('casebook-form-submit').click()
+    const cardLink = page.getByRole('link', { name: uniqueTitle })
+    await expect(cardLink).toBeVisible({ timeout: 15_000 })
+    await cardLink.click()
+    await expect(page.getByTestId('casebook-detail-panel')).toBeVisible({ timeout: 15_000 })
+    await page.getByTestId('casebook-delete-btn').click()
+    await page.getByRole('alertdialog').getByRole('button', { name: 'Delete Casebook' }).click()
+    await expect(page.getByRole('link', { name: uniqueTitle })).toHaveCount(0, { timeout: 15_000 })
   })
 })

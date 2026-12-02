@@ -21,8 +21,107 @@ import { E2E_BACKEND_PORT, E2E_FRONTEND_PORT } from '../playwright.config'
 import { backendTestEnvironment } from '../__tests__/helpers/msw/handlers'
 
 const HOST = '127.0.0.1'
+const DEFAULT_E2E_METADATA_POSTGRES_DSN =
+  'postgresql://fla:fla_test_password@localhost:5432/fla_e2e_test'
 
-function _seedSyntheticLogs(sandbox: string, configsDir: string, repoRoot: string): void {
+function _resolveE2eMetadataDsn(): string {
+  const dsn =
+    process.env.FLA_E2E_METADATA_POSTGRES_DSN ||
+    process.env.TEST_METADATA_DSN ||
+    DEFAULT_E2E_METADATA_POSTGRES_DSN
+  let parsed: URL
+  try {
+    parsed = new URL(dsn)
+  } catch {
+    throw new Error(`E2E metadata DSN must be a valid PostgreSQL URL, got: ${dsn}`)
+  }
+  const dbName = parsed.pathname.replace(/^\/+/, '')
+  if (!dbName || !/^(test_.+|.+_test)$/i.test(dbName)) {
+    throw new Error(
+      `E2E metadata DSN must target an isolated test database (test_* or *_test), got "${dbName || '<empty>'}" in ${dsn}`,
+    )
+  }
+  return dsn
+}
+
+function _seedPostgresServiceConfigs(
+  sandbox: string,
+  configsDir: string,
+  repoRoot: string,
+  metaDsn: string,
+): void {
+  const script = `
+import json, os
+from pathlib import Path
+from urllib.parse import urlparse, urlunparse
+import psycopg
+
+dsn = os.environ["METADATA_DSN"]
+parsed = urlparse(dsn)
+db_name = parsed.path.lstrip("/")
+maint_dsn = urlunparse(parsed._replace(path="/postgres"))
+with psycopg.connect(maint_dsn, autocommit=True) as admin_conn:
+    if not admin_conn.execute("SELECT 1 FROM pg_database WHERE datname = %s", (db_name,)).fetchone():
+        try:
+            admin_conn.execute(f'CREATE DATABASE "{db_name}"')
+        except psycopg.errors.DuplicateDatabase:
+            pass
+
+from backend.core.metadata.pg_schema import ensure_pg_schema
+ensure_pg_schema()
+
+configs_dir = Path(os.environ["CONTRACT_CONFIGS_DIR"])
+with psycopg.connect(dsn, autocommit=True) as conn:
+    conn.execute("DELETE FROM service_configs")
+    for p in sorted(configs_dir.glob("*.json")):
+        data = json.loads(p.read_text(encoding="utf-8"))
+        sid = data.get("service_id") or p.stem
+        conn.execute(
+            """
+            INSERT INTO service_configs (service_id, config_json, revision, updated_at)
+            VALUES (%s, %s, 1, NOW()::text)
+            ON CONFLICT (service_id) DO UPDATE SET
+                config_json = EXCLUDED.config_json,
+                revision = service_configs.revision + 1,
+                updated_at = NOW()::text
+            """,
+            (sid, json.dumps(data)),
+        )
+`
+  execFileSync(
+    'uv',
+    ['run', '--project', repoRoot, 'python', '-c', script],
+    {
+      cwd: repoRoot,
+      env: {
+        ...backendTestEnvironment(sandbox),
+        METADATA_DSN: metaDsn,
+        CONTRACT_CONFIGS_DIR: configsDir,
+      },
+      stdio: 'pipe',
+    },
+  )
+}
+
+function _clickhouseEnv(): Record<string, string> {
+  return {
+    CLICKHOUSE_ENABLED: 'true',
+    CLICKHOUSE_HOST: process.env.FLA_E2E_CLICKHOUSE_HOST || HOST,
+    CLICKHOUSE_PORT: process.env.FLA_E2E_CLICKHOUSE_PORT || '8123',
+    CLICKHOUSE_DATABASE: process.env.FLA_E2E_CLICKHOUSE_DATABASE || 'fla',
+    CLICKHOUSE_USER: process.env.FLA_E2E_CLICKHOUSE_USER || 'fla',
+    CLICKHOUSE_PASSWORD: process.env.FLA_E2E_CLICKHOUSE_PASSWORD ?? 'fla_local_dev',
+    CLICKHOUSE_SECURE: 'false',
+    HIGH_SCALE_CURSOR_SECRET: 'e2e-cursor-secret-0123456789', // gitleaks:allow
+  }
+}
+
+function _seedSyntheticLogs(
+  sandbox: string,
+  configsDir: string,
+  repoRoot: string,
+  metaDsn: string,
+): void {
   try {
     const cfgPath = join(configsDir, 'svc-playwright-e2e.json')
     execFileSync(
@@ -32,9 +131,9 @@ function _seedSyntheticLogs(sandbox: string, configsDir: string, repoRoot: strin
         '--project',
         repoRoot,
         'python',
-        join(repoRoot, 'scripts', 'load_test', 'generate_synthetic_traffic.py'),
-        '--target',
-        'local',
+        join(repoRoot, 'tests', '_helpers', 'e2e_synthetic_logs.py'),
+        '--with-clickhouse',
+        '--clean',
         '--rows',
         '750',
         // 36h of history: Insights detectors need a full 24h baseline plus the
@@ -43,16 +142,20 @@ function _seedSyntheticLogs(sandbox: string, configsDir: string, repoRoot: strin
         '36',
         '--scenario',
         'diurnal',
-        '--no-commit',
         '--config',
         cfgPath,
       ],
       {
         cwd: sandbox,
+        env: {
+          ...backendTestEnvironment(sandbox),
+          METADATA_DSN: metaDsn,
+          ..._clickhouseEnv(),
+        },
         stdio: 'pipe',
       },
     )
-    console.log('[e2e] seeded 750 rows (36h span) of synthetic traffic into sandbox buffer')
+    console.log('[e2e] seeded 750 rows (36h span) of synthetic traffic into sandbox buffer + ClickHouse')
   } catch (err: unknown) {
     const e = err as { stdout?: Buffer | string; stderr?: Buffer | string; message?: string }
     const out = e.stdout ? e.stdout.toString() : ''
@@ -63,8 +166,8 @@ function _seedSyntheticLogs(sandbox: string, configsDir: string, repoRoot: strin
 
 async function poll(url: string, timeoutMs = 180_000): Promise<void> {
   // Default 180s: the playwright config webServer timeout is 120s for the
-  // FRONTEND, but the BACKEND boot cost (DuckDB init + httpfs load + DuckLake
-  // catalog open + every router import) is the lion's share of cold-start.
+  // FRONTEND, but the BACKEND boot cost (Postgres + ClickHouse initialization
+  // + schema bootstrap + every router import) is the lion's share of cold-start.
   // The prior 60s default failed on slow CI runners with the misleading
   // 'backend never returned 200' before the frontend even got a chance to
   // start. 180s clears realistic CI variance with margin.
@@ -122,7 +225,7 @@ function _seedDefaultServiceConfig(configsDir: string): void {
     // writes them here). With both present, GET /api/usage/current-storage
     // uses them instead of falling back to a live FOS ListObjectsV2 scan
     // against the mock bucket, which only logged `FOS Scan failed ... 400`
-    // on every /usage page load. The sandbox has no committed DuckLake data.
+    // on every /usage page load. The sandbox has no committed archive data.
     status: { storage_bytes: 0, storage_files: 0 },
     log_fields: {
       schema_version: 2,
@@ -131,45 +234,6 @@ function _seedDefaultServiceConfig(configsDir: string): void {
     },
   }
   writeFileSync(join(configsDir, `${sid}.json`), JSON.stringify(config, null, 2))
-}
-
-/**
- * Optional second service config that points Control Room's RT poller at a
- * REAL Fastly service instead of synthesizing fake tick data. Opt-in only,
- * via env vars the operator exports locally before `make e2e` — never
- * committed, never a CI secret (E2E does not run in GitHub Actions).
- *
- * `get_fastly_api_key` / `get_fastly_logging_service_id` (backend/config.py)
- * read the config's own `service_id` field as the Fastly service ID sent to
- * rt.fastly.com, so this seeds a config file whose `service_id` IS the real
- * Fastly service ID — separate from the shared `svc-playwright-e2e` fixture
- * used by every other spec, so this stays purely additive and opt-in.
- *
- * When unset, `control-room.spec.ts` falls back to `svc-playwright-e2e`,
- * whose fake credentials are absent from the poller's config lookup path —
- * see `_fetch_realtime`'s `if not api_key or not fastly_service_id: return
- * None` short-circuit — so it never calls rt.fastly.com with garbage
- * credentials (the prior 403-retry-storm bug) and never fabricates data.
- */
-function _seedRealRtServiceConfig(configsDir: string): void {
-  const apiKey = process.env.E2E_REAL_RT_FASTLY_API_KEY
-  const serviceId = process.env.E2E_REAL_RT_FASTLY_SERVICE_ID
-  if (!apiKey || !serviceId) return
-
-  const config = {
-    service_id: serviceId,
-    service_name: 'Playwright E2E Control Room (real RT)',
-    fos_bucket: 'mock-bucket',
-    fos_region: 'us-east-1',
-    fos_access_key_id: 'AKIA_MOCK',
-    fos_secret_access_key: 'SECRET_MOCK',
-    fastly_api_key: apiKey,
-    cdn_service_id: serviceId,
-    cdn_secret: 'mock-cdn-secret',
-    provisioning: { endpoint_name: 'Mock Logger' },
-  }
-  writeFileSync(join(configsDir, `${serviceId}.json`), JSON.stringify(config, null, 2))
-  console.log(`[e2e] seeded real-RT service config for ${serviceId} (E2E_REAL_RT_FASTLY_* set)`)
 }
 
 async function globalSetup() {
@@ -183,9 +247,10 @@ async function globalSetup() {
   // first via mkdir(parents=True), so we mirror that here.
   mkdirSync(configsDir, { recursive: true })
   mkdirSync(dataDir, { recursive: true })
+  const e2eMetaDsn = _resolveE2eMetadataDsn()
   _seedDefaultServiceConfig(configsDir)
-  _seedRealRtServiceConfig(configsDir)
-  _seedSyntheticLogs(sandbox, configsDir, repoRoot)
+  _seedPostgresServiceConfigs(sandbox, configsDir, repoRoot, e2eMetaDsn)
+  _seedSyntheticLogs(sandbox, configsDir, repoRoot, e2eMetaDsn)
 
   // Wire the analyst-OAuth feature against the in-process mock IdP (all on
   // 127.0.0.1, no network). The registry points discovery at the backend's own
@@ -225,6 +290,8 @@ async function globalSetup() {
           frontendPort: E2E_FRONTEND_PORT,
           registryPath: oauthRegistryPath,
         }),
+        METADATA_DSN: e2eMetaDsn,
+        ..._clickhouseEnv(),
       },
       stdio: ['ignore', 'pipe', 'pipe'],
       // Detach so the child doesn't share our TTY signal group.

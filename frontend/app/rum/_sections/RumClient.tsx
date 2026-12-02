@@ -1,29 +1,49 @@
 'use client'
 
-import React, { useState, useEffect } from 'react'
+import React, { useState, useEffect, useMemo } from 'react'
+import dynamic from 'next/dynamic'
 import { useQuery } from '@tanstack/react-query'
 import { BookOpen, Radio } from 'lucide-react'
-import { DashboardSkeleton, ReportLayout } from '@/components/ReportLayout'
+import { CardErrorState, useInViewOnce } from '@/components/AnalyticsCard'
+import { ReportLayout } from '@/components/ReportLayout'
+import { RawWindowNote, readRawWindow } from '@/components/network/rollupLabels'
 import { Button } from '@/components/ui/button'
-import { useIsAnalyst } from '@/hooks/useBootstrap'
+import { Skeleton } from '@/components/ui/skeleton'
+import { useIsAnalyst, useMounted } from '@/hooks/useBootstrap'
 import { useRumStatus } from '@/hooks/useDashboardCards'
 import { useAnalyticsReportQuery, useReportRangeAnchor } from '@/hooks/useReportPageState'
 import { useTimezone } from '@/hooks/useSSE'
-import { adminJsonResult } from '@/lib/api'
-import { arrayOrEmpty, recordOrNull, type RangeWireArgs } from '@/lib/utils'
+import { adminJsonResult, queryKeys } from '@/lib/api'
+import { isCloudMode } from '@/lib/cloud-engine/mode'
+import { arrayOrEmpty, recordOrNull, resolveRangeWire, type RangeWireArgs } from '@/lib/utils'
 import type { FiltersPayload } from '@/types/api'
 import {
   RumEmptyWindowCard,
   RumFaroVersionCard,
-  RumInstallationDialog,
   RumNoDataBanner,
   RumStatusPanel,
   type RumAnalytics,
+} from './RumStatusSection'
+import { RumEnvironmentAndBeaconsSection, RumVitalsTopSection } from './RumVitalsSection'
+import {
+  RumClientResourceTablesSection,
+  RumLiveActivitySection,
+  RumWorstPagesAndErrorsSection,
+  type RumLiveEvent,
+} from './RumTablesSection'
+
+export {
+  RumFaroVersionCard,
+  RumStatusPanel,
+  RumNoDataBanner,
+  RumEmptyWindowCard,
+  RumInstallationDialog,
   type RumFaroVersionCardProps,
   type RumVersionsResponse,
   type RumWire,
+  type RumAnalytics,
 } from './RumStatusSection'
-import {
+export {
   buildEnvPieData,
   DONUT_CHART_LAYOUT,
   getThresholdColors,
@@ -34,44 +54,61 @@ import {
   type CwvColors,
   type RumCwvDistribution,
 } from './RumVitalsSection'
-import {
+export {
   envName,
+  RumClientResourceTablesSection,
   RumLiveActivitySection,
   RumWorstPagesAndErrorsSection,
   WORST_PAGE_COLUMNS,
   type RumJsError,
   type RumLiveEvent,
   type RumRawLog,
+  type RumSlowestNetworkItem,
+  type RumSlowestUrlItem,
   type RumWorstPage,
 } from './RumTablesSection'
 
-export {
-  RumFaroVersionCard,
-  RumStatusPanel,
-  RumNoDataBanner,
-  RumEmptyWindowCard,
-  RumInstallationDialog,
-  RumVitalsTopSection,
-  RumEnvironmentAndBeaconsSection,
-  RumWorstPagesAndErrorsSection,
-  RumLiveActivitySection,
-  WORST_PAGE_COLUMNS,
-  envName,
-  getThresholdColors,
-  buildEnvPieData,
-  TREND_CHART_LAYOUT,
-  STACKED_BAR_LAYOUT,
-  DONUT_CHART_LAYOUT,
-  type RumFaroVersionCardProps,
-  type RumVersionsResponse,
-  type RumWire,
-  type RumAnalytics,
-  type RumCwvDistribution,
-  type CwvColors,
-  type RumWorstPage,
-  type RumJsError,
-  type RumRawLog,
-  type RumLiveEvent,
+const LazyRumInstallationDialog = dynamic(
+  () => import('./RumStatusSection').then((m) => m.RumInstallationDialog),
+  { ssr: false },
+)
+
+function RumContentSkeleton() {
+  return (
+    <div className="space-y-6" data-testid="skeleton" aria-busy="true">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        {Array.from({ length: 4 }, (_, i) => (
+          <Skeleton key={`kpi-${i}`} className="h-[86px] w-full rounded-xl" />
+        ))}
+      </div>
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
+        {Array.from({ length: 5 }, (_, i) => (
+          <Skeleton key={`cwv-${i}`} className="h-[198px] w-full rounded-xl" />
+        ))}
+      </div>
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+        {Array.from({ length: 2 }, (_, i) => (
+          <Skeleton key={`trend-${i}`} className="h-[338px] w-full rounded-xl" />
+        ))}
+      </div>
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+        {Array.from({ length: 2 }, (_, i) => (
+          <Skeleton key={`table-${i}`} className="h-[340px] w-full rounded-xl" />
+        ))}
+      </div>
+    </div>
+  )
+}
+
+// Columns the RUM analytics API accepts (backend/high_scale/rum.py _FILTER_COLUMNS). The shared
+// FilterBar carries request-log fields such as status across pages; both backends answer 400 for
+// those on RUM, so they are dropped here instead of failing the whole report.
+const RUM_FILTER_COLUMNS = new Set(['browser', 'os', 'device', 'country', 'pathname', 'city', 'region', 'pop', 'tls'])
+
+export function rumSupportedFilters(filterPayload: FiltersPayload): FiltersPayload {
+  return Object.fromEntries(
+    Object.entries(filterPayload ?? {}).filter(([key]) => RUM_FILTER_COLUMNS.has(key.replace(/_\d+$/, ''))),
+  )
 }
 
 export interface RumClientProps extends Pick<RangeWireArgs, 'relativeRange' | 'isAutoRange' | 'anchor'> {
@@ -85,58 +122,105 @@ export function RumClient({
   serviceId,
   startTime,
   endTime,
-  filterPayload,
+  filterPayload: rawFilterPayload,
   relativeRange,
   isAutoRange,
   anchor,
 }: RumClientProps) {
   const timezone = useTimezone()
+  const filterPayload = useMemo(() => rumSupportedFilters(rawFilterPayload), [rawFilterPayload])
   const { data: status, isLoading: isStatusLoading } = useRumStatus(serviceId)
+  // Zustand serves its initial (default 24h) range while hydrating, so fetching before mount runs the
+  // heavy RUM queries for a window the URL-selected range immediately replaces (Trap #46).
+  const mounted = useMounted()
+  const cloudMode = isCloudMode()
+  const queriesEnabled = mounted && !!serviceId && status?.enabled !== false
+  const [resourcesNode, setResourcesNode] = useState<HTMLDivElement | null>(null)
+  const resourcesRef = useMemo(() => ({ current: resourcesNode }), [resourcesNode])
+  const resourcesVisible = useInViewOnce(resourcesRef, { rootMargin: '400px', enabled: queriesEnabled })
+  const [liveNode, setLiveNode] = useState<HTMLDivElement | null>(null)
+  const liveRef = useMemo(() => ({ current: liveNode }), [liveNode])
+  const liveVisible = useInViewOnce(liveRef, { rootMargin: '400px', enabled: queriesEnabled })
 
-  const { data: analytics, isLoading } = useAnalyticsReportQuery<RumAnalytics | null>({
+  const { data: analytics, isLoading, isError, refetch } = useAnalyticsReportQuery<RumAnalytics | null>({
     namespace: ['rum-analytics'],
     serviceId,
     filterPayload,
     range: { relativeRange, isAutoRange, startTime, endTime, anchor },
-    queryFn: async ({ rangeBody }) => {
+    queryFn: async ({ rangeBody, signal }) => {
       if (!serviceId) return null
       const params = new URLSearchParams()
       for (const [k, v] of Object.entries(rangeBody)) if (v) params.append(k, v)
       if (filterPayload && Object.keys(filterPayload).length > 0) params.append('filters', JSON.stringify(filterPayload))
+      if (cloudMode) params.append('defer_resources', '1')
       const qs = params.toString()
       const res = await adminJsonResult<'/api/services/{service_id}/rum/analytics', RumAnalytics>(
         '/api/services/{service_id}/rum/analytics',
         `/api/services/${serviceId}/rum/analytics${qs ? `?${qs}` : ''}`,
+        { signal },
       )
       if (!res.ok) throw new Error(res.errorText || `RUM analytics failed (HTTP ${res.status})`)
       return recordOrNull(res.data)
     },
-    queryOptions: { enabled: !!serviceId && status?.enabled !== false, refetchInterval: false },
+    queryOptions: { enabled: queriesEnabled, refetchInterval: false },
   })
 
-  const { data: liveEvents, isLoading: isLiveEventsLoading } = useQuery({
-    queryKey: ['rum-live-events', serviceId, startTime, endTime, filterPayload],
-    queryFn: async () => {
+  const { rangeKey: liveRangeKey, rangeBody: liveRangeBody } = useMemo(
+    () => resolveRangeWire({ relativeRange, isAutoRange, startTime, endTime, anchor }),
+    [relativeRange, isAutoRange, startTime, endTime, anchor],
+  )
+
+  const hasRumData = Boolean(analytics && !analytics.no_data && analytics.beacon_count > 0)
+  const { data: resourceTimings, isLoading: isResourceTimingsLoading } = useQuery({
+    queryKey: ['rum-resource-timings', serviceId, liveRangeKey, anchor, filterPayload],
+    queryFn: async ({ signal }) => {
+      if (!serviceId) return null
+      const params = new URLSearchParams()
+      for (const [k, v] of Object.entries(liveRangeBody)) if (v) params.append(k, v)
+      if (filterPayload && Object.keys(filterPayload).length > 0) params.append('filters', JSON.stringify(filterPayload))
+      params.append('resources_only', '1')
+      const res = await adminJsonResult<'/api/services/{service_id}/rum/analytics', Pick<RumAnalytics, 'slowest_urls' | 'slowest_networks'>>(
+        '/api/services/{service_id}/rum/analytics',
+        `/api/services/${serviceId}/rum/analytics?${params.toString()}`,
+        { signal },
+      )
+      if (!res.ok) throw new Error(res.errorText || `RUM resource timings failed (HTTP ${res.status})`)
+      return recordOrNull(res.data)
+    },
+    enabled: cloudMode && queriesEnabled && hasRumData && resourcesVisible,
+    refetchInterval: false,
+  })
+
+  const { data: liveEvents, isLoading: isLiveEventsLoading, isError: isLiveEventsError, refetch: refetchLiveEvents } = useQuery({
+    queryKey: queryKeys.rumLiveEvents(serviceId, liveRangeKey, anchor, filterPayload),
+    queryFn: async ({ signal }) => {
       if (!serviceId) return []
       const params = new URLSearchParams()
-      if (startTime) params.append('start_time', startTime)
-      if (endTime) params.append('end_time', endTime)
+      for (const [k, v] of Object.entries(liveRangeBody)) if (v) params.append(k, v)
       if (filterPayload && Object.keys(filterPayload).length > 0) params.append('filters', JSON.stringify(filterPayload))
       const qs = params.toString()
       const res = await adminJsonResult<'/api/services/{service_id}/rum/live-events', RumLiveEvent[]>(
         '/api/services/{service_id}/rum/live-events',
         qs ? `/api/services/${serviceId}/rum/live-events?${qs}` : `/api/services/${serviceId}/rum/live-events`,
+        { signal },
       )
       if (!res.ok) throw new Error(res.errorText || `RUM live events failed (HTTP ${res.status})`)
       return arrayOrEmpty(res.data)
     },
-    enabled: !!serviceId && status?.enabled !== false,
+    enabled: queriesEnabled && liveVisible,
     refetchInterval: false,
   })
 
-  if (isStatusLoading) return <DashboardSkeleton />
+  if (isStatusLoading) return <RumContentSkeleton />
   if (!status?.enabled) return <RumStatusPanel />
-  if (isLoading || !analytics) return <DashboardSkeleton />
+  if (isError) return (
+    <CardErrorState
+      title="RUM analytics unavailable"
+      message="Could not load analytics for this time window."
+      onRetry={() => void refetch()}
+    />
+  )
+  if (isLoading || !analytics) return <RumContentSkeleton />
 
   if (analytics.no_data) {
     return <RumNoDataBanner message={analytics.message} beaconCount={analytics.beacon_count} />
@@ -148,6 +232,7 @@ export function RumClient({
 
   return (
     <div className="space-y-6">
+      <RawWindowNote window={readRawWindow(analytics)} />
       <RumVitalsTopSection
         analytics={analytics}
         startTime={startTime}
@@ -160,6 +245,25 @@ export function RumClient({
         errors={analytics.errors}
       />
 
+      <div
+        ref={setResourcesNode}
+        data-lazy-panel={!cloudMode || resourcesVisible ? 'ready' : 'pending'}
+        className="min-h-[393px]"
+      >
+        {!cloudMode || resourcesVisible ? (
+          <RumClientResourceTablesSection
+            slowestUrls={resourceTimings?.slowest_urls ?? analytics.slowest_urls ?? []}
+            slowestNetworks={resourceTimings?.slowest_networks ?? analytics.slowest_networks ?? []}
+            isLoading={cloudMode && hasRumData && isResourceTimingsLoading}
+          />
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-6" aria-busy="true">
+            <Skeleton className="h-[393px] w-full rounded-xl" />
+            <Skeleton className="h-[393px] w-full rounded-xl" />
+          </div>
+        )}
+      </div>
+
       <RumEnvironmentAndBeaconsSection
         analytics={analytics}
         startTime={startTime}
@@ -167,11 +271,28 @@ export function RumClient({
         timezone={timezone}
       />
 
-      <RumLiveActivitySection
-        liveEvents={liveEvents}
-        isLiveEventsLoading={isLiveEventsLoading}
-        timezone={timezone}
-      />
+      <div
+        ref={setLiveNode}
+        data-lazy-panel={liveVisible ? 'ready' : 'pending'}
+        className="min-h-[460px]"
+      >
+        {!liveVisible ? (
+          <Skeleton className="h-[460px] w-full rounded-xl" aria-busy="true" />
+        ) : isLiveEventsError ? (
+          <CardErrorState
+            title="Live activity unavailable"
+            message="Could not load RUM live events for this time window."
+            onRetry={() => void refetchLiveEvents()}
+          />
+        ) : (
+          <RumLiveActivitySection
+            liveEvents={liveEvents}
+            isLiveEventsLoading={isLiveEventsLoading}
+            timezone={timezone}
+            serviceId={serviceId}
+          />
+        )}
+      </div>
     </div>
   )
 }
@@ -226,8 +347,8 @@ export function RumPageClient({ initialServiceId }: RumPageClientProps) {
         )}
       </ReportLayout>
 
-      {!isAnalyst && (
-        <RumInstallationDialog open={showInstructions} onOpenChange={setShowInstructions} />
+      {!isAnalyst && showInstructions && (
+        <LazyRumInstallationDialog open={showInstructions} onOpenChange={setShowInstructions} />
       )}
     </>
   )

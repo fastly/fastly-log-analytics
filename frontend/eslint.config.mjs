@@ -46,6 +46,15 @@ const eslintConfig = defineConfig([
       ],
     },
   },
+  // Mirror backend Ruff T201: forbid console.log/console.debug/console.info/etc.
+  // in production frontend runtime code while allowing structured warnings/errors.
+  {
+    files: ["app/**", "components/**", "hooks/**", "lib/**", "stores/**", "proxy.ts"],
+    ignores: ["**/*.test.*", "**/*.spec.*", "**/*.bench.*"],
+    rules: {
+      "no-console": ["error", { allow: ["warn", "error"] }],
+    },
+  },
   // Override default ignores of eslint-config-next.
   globalIgnores([
     // Default ignores of eslint-config-next:

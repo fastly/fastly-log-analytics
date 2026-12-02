@@ -1,11 +1,13 @@
-"""Admin maintenance, compaction/rollup operations, metadata retention, debug settings, and usage/billing models."""
+"""Admin maintenance, metadata retention, debug settings, and usage/billing models."""
 
 from __future__ import annotations
 
-from typing import Annotated, Literal
+from typing import Any, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field
 
+from backend.core.service_defaults import DEFAULT_SNAPSHOT_INTERVAL_MINUTES
+from backend.core.storage_billing import StorageBillingInterval
 from backend.models.common.base import BaseResponse, PassthroughModel
 
 # ── POP locations admin ────────────────────────────────────────────────────
@@ -41,7 +43,15 @@ class _BillingRatesMixin(BaseModel):
     class_a_rate_per_1k: float | None = None
     class_b_rate_per_10k: float | None = None
     cdn_egress_rate_per_gb: float | None = None
+    cdn_request_rate_per_10k: float | None = None
     storage_rate_per_gb_month: float | None = None
+    compute_request_rate_per_million: float | None = None
+    compute_vcpu_rate_per_million_ms: float | None = None
+    compute_vcpu_free_ms_per_request: float | None = None
+    compute_vcpu_excess_rate_per_second: float | None = None
+    compute_vcpu_rounding_ms: float | None = None
+    kv_class_a_rate_per_million: float | None = None
+    kv_class_b_rate_per_million: float | None = None
     min_billed_days: int | float | None = None
     billing_zone: str | None = None
 
@@ -64,7 +74,7 @@ class UsageLoggingUpdateBody(_BillingRatesMixin):
 # ``extra="allow"`` so undeclared/future producer keys pass through verbatim,
 # all-Optional fields so validation can never 500, and
 # ``response_model_exclude_unset=True`` at the decorator so branch-dependent
-# key sets (e.g. optimize-now's error branch) stay byte-identical on the wire.
+# key sets stay byte-identical on the wire.
 # Field lists derive from the producers, not from any frontend consumer.
 
 
@@ -79,31 +89,8 @@ class UsageLoggingConfigResponse(_BillingRatesMixin, PassthroughModel):
     class_a_rate_per_1k: int | float | None = None
     class_b_rate_per_10k: int | float | None = None
     cdn_egress_rate_per_gb: int | float | None = None
+    cdn_request_rate_per_10k: int | float | None = None
     storage_rate_per_gb_month: int | float | None = None
-    track_duckdb_httpfs: bool | None = None
-
-
-class OptimizeNowResponse(PassthroughModel):
-    """``optimize_table`` result — success carries the rewrite counters,
-    the error branches carry ``error`` (+ ``files_rewritten: 0``)."""
-
-    files_rewritten: int | None = None
-    files_added: int | None = None
-    eligible_partitions: int | None = None
-    partition_errors: list[str] | None = None
-    error: str | None = None
-
-
-class ExpireSnapshotsResponse(PassthroughModel):
-    """Outcome and counters from ``POST /admin/expire-snapshots/{service_id}``."""
-
-    status: str | None = None
-    service_id: str | None = None
-    summary: str | None = None
-    retention_deleted_rows: int | None = None
-    snapshots_expired: int | None = None
-    files_unlinked: int | None = None
-    error: str | None = None
 
 
 class SyncStartResponse(PassthroughModel):
@@ -112,219 +99,6 @@ class SyncStartResponse(PassthroughModel):
     ok: bool = True
     message: str | None = None
     run_id: int | str | None = None
-
-
-class BackfillBundleRollupsResponse(PassthroughModel):
-    """Per-kind bundle counts from ``POST /admin/backfill-bundle-rollups``."""
-
-    time_series: int | None = None
-    sessions: int | None = None
-    slow_urls: int | None = None
-    origin_summary: int | None = None
-    origin_summary_days: int | None = None
-    origin_dims: int | None = None
-    origin_dims_days: int | None = None
-    origin_latency_ts: int | None = None
-    origin_latency_ts_days: int | None = None
-    network_rtt: int | None = None
-    network_rtt_days: int | None = None
-    network_speed: int | None = None
-    network_speed_days: int | None = None
-    verified_bots_ts: int | None = None
-    verified_bots_ts_days: int | None = None
-    perf_latency: int | None = None
-    perf_latency_days: int | None = None
-    security_dims: int | None = None
-    security_dims_days: int | None = None
-    security_proxies: int | None = None
-    security_proxies_days: int | None = None
-    perf_ttl_dist: int | None = None
-    perf_ttl_dist_days: int | None = None
-    ngwaf_bots: int | None = None
-    ngwaf_bots_days: int | None = None
-    ngwaf_bots_ts: int | None = None
-    ngwaf_bots_ts_days: int | None = None
-    wellknown_bots: int | None = None
-    overview: int | None = None
-    overview_days: int | None = None
-    network_heatmap: int | None = None
-    network_geo: int | None = None
-    network_quality: int | None = None
-    pop_health: int | None = None
-    rum: int | None = None
-
-
-class RebuildTimeSeriesRollupsRequest(BaseModel):
-    """Explicit closed UTC hours/days whose time-series bundles need repair."""
-
-    hours: list[str] = Field(default_factory=list, max_length=24)
-    days: list[str] = Field(default_factory=list, max_length=7)
-
-    @model_validator(mode="after")
-    def require_scope(self) -> RebuildTimeSeriesRollupsRequest:
-        if not self.hours and not self.days:
-            raise ValueError("at least one rollup hour or day is required")
-        return self
-
-
-class RebuildTimeSeriesRollupsResponse(PassthroughModel):
-    """Result from ``POST /admin/rebuild-time-series-rollups``."""
-
-    service_id: str
-    requested_hours: list[str]
-    rebuilt: int
-    requested_days: list[str] = Field(default_factory=list)
-    rebuilt_days: int | None = None
-
-
-class RebuildCountryDailyRollupRequest(BaseModel):
-    """One closed UTC day and the independent retained-raw count oracle."""
-
-    day: str
-    expected_requests: int = Field(gt=0)
-    expected_countries: dict[str, int] = Field(min_length=1, max_length=500)
-
-    @model_validator(mode="after")
-    def valid_country_oracle(self) -> RebuildCountryDailyRollupRequest:
-        if any(not country or count < 0 for country, count in self.expected_countries.items()):
-            raise ValueError("country oracle requires nonempty values and nonnegative counts")
-        return self
-
-
-class RebuildCountryDailyRollupResponse(PassthroughModel):
-    service_id: str
-    day: str
-    snapshot_id: int
-    raw_requests: int
-    hourly_requests: list[int]
-    country_counts: dict[str, int]
-    raw_first_event: str | None
-    raw_last_event: str | None
-
-
-class RebuildDailyRollupFieldsRequest(BaseModel):
-    day: str
-    expected_requests: int = Field(gt=0)
-    expected_fields: dict[
-        Literal["country", "status", "method", "pop"],
-        Annotated[dict[str, int], Field(max_length=500)],
-    ] = Field(min_length=1, max_length=4)
-
-    @model_validator(mode="after")
-    def valid_field_oracles(self) -> RebuildDailyRollupFieldsRequest:
-        for counts in self.expected_fields.values():
-            if (
-                any(not value or count < 0 for value, count in counts.items())
-                or sum(counts.values()) > self.expected_requests
-            ):
-                raise ValueError("field oracle requires nonempty values and counts within retained requests")
-        return self
-
-
-class RebuildDailyRollupFieldsResponse(PassthroughModel):
-    service_id: str
-    day: str
-    snapshot_id: int
-    raw_requests: int
-    hourly_requests: list[int]
-    field_counts: dict[str, dict[str, int]]
-    raw_first_event: str | None
-    raw_last_event: str | None
-
-
-class ConsolidateRollupsResponse(PassthroughModel):
-    """Result from POST /admin/consolidate-rollups."""
-
-    service_id: str | None = None
-    files_before: int | None = None
-    files_after: int | None = None
-    files_deleted: int | None = None
-    hours_ip_bundled: int | None = None
-    days_compacted: int | None = None
-    days_bundled: int | None = None
-    cleaned_entries: int | None = None
-    duration_s: float | None = None
-
-
-class RollupCompactResponse(PassthroughModel):
-    """Result from POST /admin/rollups/compact/{service_id}."""
-
-    status: str | None = None
-    service_id: str | None = None
-    rebuilt: int | None = None
-    bundled: int | None = None
-    retired_files: int | None = None
-    retired_bytes: int | None = None
-    duration_s: float | None = None
-    summary: str | None = None
-    errors: list[str] | None = None
-
-
-class RollupHealResponse(PassthroughModel):
-    """Result from POST /admin/rollup-heal/{service_id}."""
-
-    status: str | None = None
-    service_id: str | None = None
-    missing: int | None = None
-    rebuilt_fields: int | None = None
-    bundled: int | None = None
-    stamped_empty: int | None = None
-    coverage_verified: bool | None = None
-    duration_s: float | None = None
-    summary: str | None = None
-    run_id: int | None = None
-    error_message: str | None = None
-
-
-class RollupStatusResponse(PassthroughModel):
-    """Rollup status from GET /admin/rollups/status."""
-
-    service_id: str | None = None
-    days_bundled: int | None = None
-    hour_bundles: int | None = None
-    latest_day_bundle: str | None = None
-    earliest_day_bundle: str | None = None
-
-
-class LocalCompactNowResponse(PassthroughModel):
-    """``compact_local_partitions`` result dict."""
-
-    partitions_scanned: int | None = None
-    partitions_compacted: int | None = None
-    files_merged: int | None = None
-    files_removed: int | None = None
-    bytes_before: int | None = None
-    bytes_after: int | None = None
-    daily_rollups: int | None = None
-    weekly_rollups: int | None = None
-    active_hour_skipped: bool | None = None
-    stale_tmp_removed: int | None = None
-    errors: list[str] | None = None
-    duration_ms: int | None = None
-    dry_run: bool | None = None
-
-
-class PartialHourMergeResponse(PassthroughModel):
-    """``merge_partial_hour`` result dict from ``POST /admin/partial-hour-merge``."""
-
-    service_id: str | None = None
-    hour: str | None = None
-    new_files: int | None = None
-    duration_ms: float | None = None
-    gc_hours_removed: int | None = None
-    status: str | None = None
-    error: str | None = None
-
-
-class PartialHourStatusResponse(PassthroughModel):
-    """Partial-hour rollup status from ``GET /admin/partial-hour-status``."""
-
-    service_id: str | None = None
-    hour: str | None = None
-    watermark: float | None = None
-    watermark_iso: str | None = None
-    file_exists: bool | None = None
-    total_rows: int | None = None
 
 
 class MetadataRetentionValues(PassthroughModel):
@@ -340,8 +114,7 @@ class MetadataRetentionResponse(PassthroughModel):
 
 
 class MetadataTableStat(PassthroughModel):
-    """Per-table row count + estimated bytes (``None`` when SQLite lacks
-    the ``dbstat`` vtable)."""
+    """Per-table row count + estimated bytes."""
 
     rows: int | None = None
     bytes: int | None = None
@@ -354,7 +127,6 @@ class MetadataStorageResponse(PassthroughModel):
     db_bytes: int | None = None
     db_path: str | None = None
     retention: MetadataRetentionValues | None = None
-    ingested_files_locked: bool | None = None
 
 
 class MetadataRetentionUpdate(PassthroughModel):
@@ -385,24 +157,40 @@ class _PrefillRatesBase(_BillingRatesMixin, BaseResponse):
 
     Holds the fields the cost-page stat cards need on first paint
     (rates, local config, byte estimates). The full PrefillResponse
-    adds the Fastly-stats + DuckDB-derived fields on top.
+    adds the Fastly-stats + ClickHouse-derived fields on top.
     """
 
     avg_log_file_size_kb: float | None = None
     estimated_bytes_per_line: int | None = None
     data_days: int = 0
     log_period_seconds: int | None = None
-    commit_interval_mins: int = 5
     sample_rate: int = 100
     edge_only: bool = False
-    compaction_enabled: bool = True
     delete_after: bool = True
     log_retention_days: int = 30
     rum_retention_days: int = 30
-    deployment_mode: str = "standard"
+    snapshot_interval_minutes: int = DEFAULT_SNAPSHOT_INTERVAL_MINUTES
     avg_nodes_per_flush: int | None = None
     min_billed_days: int | None = None
     billing_zone: str | None = "MBZ200"
+    fos_region: str | None = None
+
+
+class CloudMeasuredEstimate(PassthroughModel):
+    """Optional Cloud steady-state measured inputs/units attached to prefill."""
+
+    inputs: dict[str, Any] | None = None
+    units: dict[str, Any] | None = None
+    measuredInputs: dict[str, Any] | None = None
+    measuredUnits: dict[str, Any] | None = None
+    window: dict[str, Any] | None = None
+    compaction: dict[str, Any] | None = None
+    serviceCompaction: dict[str, Any] | None = None
+    rumEnabled: bool | None = None
+    relay: int | None = None
+    rates: dict[str, Any] | None = None
+    usageLogging: bool | None = None
+    fosRegion: str | None = None
 
 
 class PrefillResponse(_PrefillRatesBase):
@@ -410,22 +198,52 @@ class PrefillResponse(_PrefillRatesBase):
     edge_requests_per_day: int | None = None
     edge_ratio: float | None = None
     rum_beacons_per_day: int | None = None
+    cloud_measured: CloudMeasuredEstimate | None = None
 
 
 class PrefillRatesResponse(_PrefillRatesBase):
     """Fast-path subset of PrefillResponse for /api/usage/prefill/rates.
     Omits ``requests_per_day`` / ``edge_requests_per_day`` (Fastly stats)
-    and ``edge_ratio`` (DuckDB) since those gate on the lazy /prefill call.
+    and ``edge_ratio`` (ClickHouse) since those gate on the lazy /prefill call.
     """
+
+
+class IncurredCostPart(BaseModel):
+    label: str
+    usd: float
+
+
+class IncurredCostLine(BaseModel):
+    id: str
+    label: str
+    usd: float | None = None
+    detail: str
+    source: Literal["fastly", "logged", "none"]
+    parts: list[IncurredCostPart] | None = None
+
+
+class IncurredCostSummary(BaseModel):
+    total: float
+    lines: list[IncurredCostLine]
+    telemetryUsd: float | None = None
 
 
 class CurrentStorageResponse(BaseResponse):
     live_bytes: int
     live_files: int
     deleted_bytes: int
+    deleted_bytes_complete: bool = False
+    deleted_bytes_provenance: str = "unknown"
     quarantine_bytes: int = 0
     total_billed_bytes: int
-    total_billed_gb_hours: float
+    total_billed_gb_hours: float = 0.0
+    storage_billing_complete: bool = False
+    storage_billing_provenance: list[str] = Field(default_factory=list)
+    live_billed_gb_hours: float = 0.0
+    deleted_billed_gb_hours: float = 0.0
+    minimum_billed_gb_hours: float = 0.0
+    storage_intervals: list[StorageBillingInterval] = Field(default_factory=list)
+    observed_at: str | None = None
     archive_bytes: int = 0
     archive_objects: int = 0
     archive_expired_bytes: int = 0
@@ -436,6 +254,48 @@ class CurrentStorageResponse(BaseResponse):
     end: str
     rum_bytes: int = 0
     regular_log_bytes: int = 0
+    # Data kept after processing (High-Scale archive, Cloud Parquet), split by domain.
+    processed_request_bytes: int = 0
+    processed_rum_bytes: int = 0
+    processed_objects: int = 0
+    # True when raw logs are deleted after ingest, so rum_bytes / regular_log_bytes are deleted-but-billed.
+    raw_logs_deleted: bool = True
+    compute_requests: int | None = None
+    compute_vcpu_ms: float | None = None
+    compute_billed_vcpu_ms: float | None = None
+    kv_ops: int | None = None
+    incurred: IncurredCostSummary | None = None
+
+
+class UsageComputePoint(BaseModel):
+    time: str
+    app_requests: int = 0
+    worker_requests: int = 0
+    app_vcpu_ms: float = 0
+    worker_vcpu_ms: float = 0
+    billed_ms: float = 0
+
+
+class UsageComputeResponse(BaseResponse):
+    # "logged": High-Scale counted the scorer's requests from its own logs (Platform Metrics unread).
+    source: Literal["fastly", "logged", "unavailable", "not_applicable"]
+    reason: str | None = None
+    # "scorer": High-Scale's session-scoring Compute service; Cloud's app + worker report no scope.
+    scope: Literal["scorer"] | None = None
+    # Logging sample rate (percent) the logged count was scaled by.
+    sample_rate: int | None = None
+    requests: int = 0
+    vcpu_ms: float = 0
+    billed_ms: float = 0
+    kv_class_a: int = 0
+    kv_class_b: int = 0
+    app_requests: int = 0
+    worker_requests: int = 0
+    app_vcpu_ms: float = 0
+    worker_vcpu_ms: float = 0
+    covered_from: str | None = None
+    covered_to: str | None = None
+    data: list[UsageComputePoint] = Field(default_factory=list)
 
 
 class UsageOperationsPoint(BaseModel):
@@ -451,6 +311,9 @@ class UsageOperationsResponse(BaseResponse):
     granularity: str
     note: str
     fos_fields_found: list[str]
+    source: Literal["local", "fastly"] = "local"
+    complete: bool = True
+    provenance: list[str] = Field(default_factory=list)
 
 
 class UsageBandwidthPoint(BaseModel):
@@ -462,8 +325,12 @@ class UsageBandwidthPoint(BaseModel):
 class UsageBandwidthResponse(BaseResponse):
     data: list[UsageBandwidthPoint]
     total_bytes: int
+    total_requests: int = 0
     total_log_bytes: int
     granularity: str
+    complete: bool = False
+    covered_from: int | None = None
+    covered_to: int | None = None
 
 
 class UsageLogActivityPoint(BaseModel):

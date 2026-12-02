@@ -32,50 +32,9 @@ export interface paths {
         put?: never;
         /**
          * Dashboard Bundle
-         * @description Composite endpoint returning the two queries the dashboard page
-         *     fires on every mount: /api/dashboard/aggregates + /api/security/top-bots.
-         *
-         *     Saves one RTT per cold load — the frontend's useDashboardBundle
-         *     hook fetches this once and seeds the existing
-         *     ``['dashboard', 'aggregates', ...]`` and ``['dashboard',
-         *     'top-bots', ...]`` React Query caches so the dedicated hooks
-         *     return cached data without firing their own POSTs.
-         *
-         *     Concurrent execution when a second pool connection is free:
-         *     aggregates runs on ctx.con, top_bots runs on a separately-acquired
-         *     pool connection, both wrapped in ``asyncio.to_thread`` and awaited
-         *     via ``asyncio.gather``. The 2nd-connection acquire uses a short
-         *     ``max_wait`` (200 ms) so that under pool saturation we bail with
-         *     ``_PoolBusy`` and fall back to sequential execution on ctx.con —
-         *     no latency regression on the saturated case. Pool size is 8 per
-         *     service (DUCKDB_POOL_MAX_SIZE), so 4 concurrent bundle requests
-         *     fit before fallback kicks in for the 5th.
-         *
-         *     Response is BundleResponse (finding 013) — Pydantic re-engages
-         *     the BaseResponse._strip_debug_when_disabled serializer so internal
-         *     SQL queries and execution timings are redacted when DEBUG_RESPONSES
-         *     is unset. The composite previously emitted an untyped dict that
-         *     bypassed this filter, leaking sub-response debug telemetry into
-         *     every prod response.
+         * @description Composite endpoint returning /api/dashboard/aggregates + /api/security/top-bots.
          */
         post: operations["dashboard_bundle_api_dashboard_bundle_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/dashboard/raw/csv": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Dashboard Raw Csv */
-        post: operations["dashboard_raw_csv_api_dashboard_raw_csv_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -99,6 +58,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/dashboard/bubbleup": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Dashboard Bubbleup */
+        post: operations["dashboard_bubbleup_api_dashboard_bubbleup_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/origin/aggregates": {
         parameters: {
             query?: never;
@@ -113,23 +89,6 @@ export interface paths {
          * @description Composite of the seven origin cards.
          */
         post: operations["origin_aggregates_api_origin_aggregates_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/origin/summary": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Origin Summary */
-        post: operations["origin_summary_api_origin_summary_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -164,108 +123,6 @@ export interface paths {
         put?: never;
         /** Origin Slow Urls */
         post: operations["origin_slow_urls_api_origin_slow_urls_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/origin/status-codes": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Origin Status Codes */
-        post: operations["origin_status_codes_api_origin_status_codes_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/origin/path-breakdown": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Origin Path Breakdown */
-        post: operations["origin_path_breakdown_api_origin_path_breakdown_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/origin/pop-latency": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Origin Pop Latency */
-        post: operations["origin_pop_latency_api_origin_pop_latency_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/origin/ip-health": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Origin Ip Health */
-        post: operations["origin_ip_health_api_origin_ip_health_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/origin/shielding-analysis": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Origin Shielding Analysis */
-        post: operations["origin_shielding_analysis_api_origin_shielding_analysis_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/origin/drilldown": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Origin Drilldown */
-        post: operations["origin_drilldown_api_origin_drilldown_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -565,7 +422,7 @@ export interface paths {
         };
         /**
          * Rum Analytics
-         * @description Retrieve parsed RUM analytics from DuckDB views.
+         * @description Retrieve parsed RUM analytics from ClickHouse.
          */
         get: operations["rum_analytics_api_services__service_id__rum_analytics_get"];
         put?: never;
@@ -588,6 +445,46 @@ export interface paths {
          * @description Fetch recent live beacons stream to feed frontend ticker.
          */
         get: operations["rum_live_events_api_services__service_id__rum_live_events_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/services/{service_id}/rum/waterfall": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Rum Waterfall
+         * @description Fetch the interleaved span timeline and related data for a RUM waterfall.
+         */
+        get: operations["rum_waterfall_api_services__service_id__rum_waterfall_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/services/{service_id}/rum/request-log": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Rum Request Log
+         * @description Fetch the edge request log row matching a RUM event or resource timing `req_id`.
+         */
+        get: operations["rum_request_log_api_services__service_id__rum_request_log_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -641,6 +538,23 @@ export interface paths {
         put?: never;
         /** Query Endpoint */
         post: operations["query_endpoint_api_query_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/query/pipe": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Query Pipe Endpoint */
+        post: operations["query_pipe_endpoint_api_query_pipe_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -753,126 +667,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/services/{service_id}/cmcd/status": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Cmcd Status */
-        get: operations["cmcd_status_api_services__service_id__cmcd_status_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/services/{service_id}/cmcd/enable": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Cmcd Enable */
-        post: operations["cmcd_enable_api_services__service_id__cmcd_enable_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/services/{service_id}/cmcd/disable": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Cmcd Disable */
-        post: operations["cmcd_disable_api_services__service_id__cmcd_disable_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/high-scale/services/{service_id}/exports": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Request Export */
-        post: operations["request_export_api_high_scale_services__service_id__exports_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/high-scale/services/{service_id}/exports/{export_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Export Status */
-        get: operations["export_status_api_high_scale_services__service_id__exports__export_id__get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/high-scale/services/{service_id}/exports/{export_id}/cancel": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Cancel Export */
-        post: operations["cancel_export_api_high_scale_services__service_id__exports__export_id__cancel_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/high-scale/request-facts": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Get Request Facts Root */
-        get: operations["get_request_facts_root_api_high_scale_request_facts_get"];
-        put?: never;
-        /** Post Request Facts Root */
-        post: operations["post_request_facts_root_api_high_scale_request_facts_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/high-scale/services/{service_id}/request-facts": {
         parameters: {
             query?: never;
@@ -890,7 +684,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/high-scale/services/{service_id}/rum-facts/{domain}": {
+    "/api/high-scale/restore-from-fos": {
         parameters: {
             query?: never;
             header?: never;
@@ -899,93 +693,8 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Rum Facts */
-        post: operations["rum_facts_api_high_scale_services__service_id__rum_facts__domain__post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/high-scale/services/{service_id}/cmcd-facts": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Cmcd Facts */
-        post: operations["cmcd_facts_api_high_scale_services__service_id__cmcd_facts_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/high-scale/services/{service_id}/aggregates": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Aggregates */
-        post: operations["aggregates_api_high_scale_services__service_id__aggregates_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/high-scale/services/{service_id}/queries": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Submit Query */
-        post: operations["submit_query_api_high_scale_services__service_id__queries_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/high-scale/services/{service_id}/queries/{job_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Query Job Status */
-        get: operations["query_job_status_api_high_scale_services__service_id__queries__job_id__get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/high-scale/services/{service_id}/queries/{job_id}/cancel": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Cancel Query Job */
-        post: operations["cancel_query_job_api_high_scale_services__service_id__queries__job_id__cancel_post"];
+        /** Restore From Fos Endpoint */
+        post: operations["restore_from_fos_endpoint_api_high_scale_restore_from_fos_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1020,6 +729,23 @@ export interface paths {
         put?: never;
         /** Cache Collapse Detail Endpoint */
         post: operations["cache_collapse_detail_endpoint_api_insights_cache_collapse_detail_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/insights/patterns": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Patterns Endpoint */
+        post: operations["patterns_endpoint_api_insights_patterns_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1115,6 +841,43 @@ export interface paths {
         options?: never;
         head?: never;
         patch?: never;
+        trace?: never;
+    };
+    "/api/casebooks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Casebooks */
+        get: operations["list_casebooks_api_casebooks_get"];
+        put?: never;
+        /** Create Casebook */
+        post: operations["create_casebook_api_casebooks_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/casebooks/{casebook_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Casebook */
+        get: operations["get_casebook_api_casebooks__casebook_id__get"];
+        put?: never;
+        post?: never;
+        /** Delete Casebook */
+        delete: operations["delete_casebook_api_casebooks__casebook_id__delete"];
+        options?: never;
+        head?: never;
+        /** Update Casebook */
+        patch: operations["update_casebook_api_casebooks__casebook_id__patch"];
         trace?: never;
     };
     "/api/alerts/": {
@@ -1267,166 +1030,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/services/{service_id}/log-field-audit": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Log Field Audit
-         * @description Check which log fields are enabled and which features they support.
-         */
-        get: operations["log_field_audit_api_services__service_id__log_field_audit_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/services/{service_id}/control-room/wizard/state": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Wizard State
-         * @description Return current wizard state from audit log.
-         */
-        get: operations["wizard_state_api_services__service_id__control_room_wizard_state_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/services/{service_id}/control-room/wizard/step": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Wizard Step
-         * @description Record a wizard step completion via audit log.
-         */
-        post: operations["wizard_step_api_services__service_id__control_room_wizard_step_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/services/{service_id}/control-room/mitigations": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Control Room Mitigations
-         * @description Block/tarpit mitigation actions (Phase 0 stub).
-         */
-        post: operations["control_room_mitigations_api_services__service_id__control_room_mitigations_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/services/{service_id}/control-room/rules": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Control Room Rules
-         * @description Create rules (Phase 0 stub).
-         */
-        post: operations["control_room_rules_api_services__service_id__control_room_rules_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/services/{service_id}/control-room/allowlist": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Control Room Allowlist
-         * @description Manage allowlist (Phase 0 stub).
-         */
-        post: operations["control_room_allowlist_api_services__service_id__control_room_allowlist_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/services/{service_id}/control-room/big-red-button": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Control Room Big Red Button
-         * @description Emergency disable (Phase 0 stub).
-         */
-        post: operations["control_room_big_red_button_api_services__service_id__control_room_big_red_button_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/services/{service_id}/control-room/cost-governor": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Control Room Cost Governor
-         * @description Cost kill switch (Phase 0 stub).
-         */
-        post: operations["control_room_cost_governor_api_services__service_id__control_room_cost_governor_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/services/{service_id}/realtime-seed": {
         parameters: {
             query?: never;
@@ -1507,20 +1110,17 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/services/{service_id}/control-room/{tab}": {
+    "/api/mcp": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        /**
-         * Control Room Tab
-         * @description Return data for a control-room tab.
-         */
-        get: operations["control_room_tab_api_services__service_id__control_room__tab__get"];
+        get?: never;
         put?: never;
-        post?: never;
+        /** Mcp Endpoint */
+        post: operations["mcp_endpoint_api_mcp_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1556,26 +1156,6 @@ export interface paths {
         /** Api Service Cron Settings */
         post: operations["api_service_cron_settings_api_services__service_id__cron_settings_post"];
         delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/services/{service_id}/time-range": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post?: never;
-        /**
-         * Api Service Clear Time Range
-         * @description Remove the persisted time_range filter from a service config.
-         */
-        delete: operations["api_service_clear_time_range_api_services__service_id__time_range_delete"];
         options?: never;
         head?: never;
         patch?: never;
@@ -1630,7 +1210,7 @@ export interface paths {
         head?: never;
         /**
          * Api Service Update Credentials
-         * @description Rotate or validate and update FOS credentials for a service.
+         * @description Rotate FOS credentials via Fastly API token for a service.
          */
         patch: operations["api_service_update_credentials_api_services__service_id__credentials_patch"];
         trace?: never;
@@ -1682,8 +1262,7 @@ export interface paths {
         /** Api Service Log Fields Get */
         get: operations["api_service_log_fields_get_api_services__service_id__log_fields_get"];
         put?: never;
-        /** Api Service Log Fields Set */
-        post: operations["api_service_log_fields_set_api_services__service_id__log_fields_post"];
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1701,6 +1280,46 @@ export interface paths {
         put?: never;
         /** Api Service Update Logging Settings */
         post: operations["api_service_update_logging_settings_api_services__service_id__logging_settings_update_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/services/{service_id}/terraform/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Api Service Terraform Preview
+         * @description Render service-only Terraform resources referencing this service's provisioned bucket.
+         */
+        get: operations["api_service_terraform_preview_api_services__service_id__terraform_preview_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/services/{service_id}/terraform/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Api Service Terraform Export
+         * @description Export service-only Terraform resources as a ZIP archive.
+         */
+        get: operations["api_service_terraform_export_api_services__service_id__terraform_export_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1897,26 +1516,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/provision/check-fos": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Provision Check Fos
-         * @description Validate FOS credentials against the same raw prefixes ingest reads.
-         */
-        post: operations["provision_check_fos_api_provision_check_fos_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/provision/teardown": {
         parameters: {
             query?: never;
@@ -2002,43 +1601,6 @@ export interface paths {
         put?: never;
         /** Provision Terraform Export */
         post: operations["provision_terraform_export_api_provision_terraform_export_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/provision/ingest": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Provision Ingest */
-        post: operations["provision_ingest_api_provision_ingest_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/provision/check-config": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Provision Check Config
-         * @description Verify that both services are correctly configured for log analysis.
-         */
-        get: operations["provision_check_config_api_provision_check_config_get"];
-        put?: never;
-        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -2286,6 +1848,29 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/usage/compute": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Usage Compute
+         * @description Report the session-scoring Compute service's usage, the only Compute High-Scale runs.
+         *
+         *     Fastly Platform Metrics give the billed requests, vCPU and KV operations. Without them, every
+         *     logged request the scorer preflighted counts as one Compute request (vCPU and KV aren't logged).
+         */
+        get: operations["usage_compute_api_usage_compute_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/queries": {
         parameters: {
             query?: never;
@@ -2354,11 +1939,7 @@ export interface paths {
         get: operations["list_persisted_slow_queries_api_admin_slow_queries_get"];
         put?: never;
         post?: never;
-        /**
-         * Clear Persisted Slow Queries
-         * @description Clear persisted slow-SQL history for *service_id* and record an audit entry.
-         */
-        delete: operations["clear_persisted_slow_queries_api_admin_slow_queries_delete"];
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -2744,753 +2325,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/admin/high-scale/retention-recommendation": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Api High Scale Retention Recommendation
-         * @description Recommend hot/warm retention for sizing; an explicit per-service setting always wins.
-         */
-        get: operations["api_high_scale_retention_recommendation_api_admin_high_scale_retention_recommendation_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/admin/rebuild-country-daily-rollup": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Rebuild Country Daily Rollup
-         * @description Admin-only, raw-backed country repair; never rebuild from retired hourly Top-N inputs.
-         */
-        post: operations["rebuild_country_daily_rollup_api_admin_rebuild_country_daily_rollup_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/admin/rebuild-daily-rollup-fields": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Rebuild Daily Rollup Fields
-         * @description Admin-only repair of selected low-cardinality fields from independently verified retained raw.
-         */
-        post: operations["rebuild_daily_rollup_fields_api_admin_rebuild_daily_rollup_fields_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/admin/optimize-now": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Optimize Now
-         * @description Trigger an immediate DuckLake table optimize (compaction) pass.
-         *     Bypasses the nightly cron schedule for ad-hoc cleanup. Returns the
-         *     optimize_table result dict (files_rewritten / files_added / etc).
-         *     Writes through to FOS — use ``/admin/local-compact-now`` for the
-         *     free local-only equivalent.
-         */
-        post: operations["optimize_now_api_admin_optimize_now_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/admin/optimize/{service_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Optimize Service
-         * @description Trigger an immediate cloud lakehouse optimization pass for service_id.
-         *     Executes DuckLake durability flush, small-file merge, and data file compaction.
-         *     Logs execution in cron_runs and returns execution outcome.
-         */
-        post: operations["optimize_service_api_admin_optimize__service_id__post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/admin/expire-snapshots/{service_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Expire Snapshots Service
-         * @description Trigger an immediate DuckLake retention and snapshot-expiry pass.
-         */
-        post: operations["expire_snapshots_service_api_admin_expire_snapshots__service_id__post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/admin/backfill-bundle-rollups": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Backfill Bundle Rollups
-         * @description One-shot self-heal for the slow_urls + origin_summary per-hour
-         *     bundle rollups AND the origin_summary per-day compaction.
-         */
-        post: operations["backfill_bundle_rollups_api_admin_backfill_bundle_rollups_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/admin/rebuild-time-series-rollups": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Rebuild Time Series Rollups
-         * @description Rebuild selected closed UTC hours and raw-backed, complete daily bundles.
-         */
-        post: operations["rebuild_time_series_rollups_api_admin_rebuild_time_series_rollups_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/admin/consolidate-rollups": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Consolidate Rollups
-         * @description Consolidate historical fragmented rollup files into daily bundles and prune obsolete files.
-         */
-        post: operations["consolidate_rollups_api_admin_consolidate_rollups_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/admin/rollups/compact/{service_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Rollup Compact Now
-         * @description Manually trigger daily rollup compaction for closed days over a 30-day window.
-         */
-        post: operations["rollup_compact_now_api_admin_rollups_compact__service_id__post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/admin/rollups/compact": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Rollup Compact Now
-         * @description Manually trigger daily rollup compaction for closed days over a 30-day window.
-         */
-        post: operations["rollup_compact_now_api_admin_rollups_compact_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/admin/rollups/heal/{service_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Rollup Heal Now
-         * @description Manually trigger hourly rollup healing for missing closed-hour bundles over 48h.
-         */
-        post: operations["rollup_heal_now_api_admin_rollups_heal__service_id__post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/admin/rollups/heal": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Rollup Heal Now
-         * @description Manually trigger hourly rollup healing for missing closed-hour bundles over 48h.
-         */
-        post: operations["rollup_heal_now_api_admin_rollups_heal_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/admin/rollup-heal/{service_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Rollup Heal Now
-         * @description Manually trigger hourly rollup healing for missing closed-hour bundles over 48h.
-         */
-        post: operations["rollup_heal_now_api_admin_rollup_heal__service_id__post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/admin/rollup-heal": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Rollup Heal Now
-         * @description Manually trigger hourly rollup healing for missing closed-hour bundles over 48h.
-         */
-        post: operations["rollup_heal_now_api_admin_rollup_heal_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/admin/rollups/status/{service_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Rollup Status
-         * @description Inspect the status of day and hour rollup bundles.
-         */
-        get: operations["rollup_status_api_admin_rollups_status__service_id__get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/admin/rollups/status": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Rollup Status
-         * @description Inspect the status of day and hour rollup bundles.
-         */
-        get: operations["rollup_status_api_admin_rollups_status_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/admin/compact/{service_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Local Compact Now
-         * @description Trigger an immediate local-only parquet compaction pass.
-         */
-        post: operations["local_compact_now_api_admin_compact__service_id__post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/admin/local-compact-now": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Local Compact Now
-         * @description Trigger an immediate local-only parquet compaction pass.
-         */
-        post: operations["local_compact_now_api_admin_local_compact_now_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/admin/compaction-status/{service_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Compaction Stats
-         * @description Snapshot of file-count distribution across local cache partitions.
-         */
-        get: operations["compaction_stats_api_admin_compaction_status__service_id__get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/admin/compaction-status": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Compaction Stats
-         * @description Snapshot of file-count distribution across local cache partitions.
-         */
-        get: operations["compaction_stats_api_admin_compaction_status_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/admin/compaction-stats": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Compaction Stats
-         * @description Snapshot of file-count distribution across local cache partitions.
-         */
-        get: operations["compaction_stats_api_admin_compaction_stats_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/admin/partial-hour-merge/{service_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Partial Hour Merge Now
-         * @description Trigger an immediate partial-hour merge tick for the active UTC hour.
-         */
-        post: operations["partial_hour_merge_now_api_admin_partial_hour_merge__service_id__post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/admin/partial-hour-merge": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Partial Hour Merge Now
-         * @description Trigger an immediate partial-hour merge tick for the active UTC hour.
-         */
-        post: operations["partial_hour_merge_now_api_admin_partial_hour_merge_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/admin/partial-hour-status/{service_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Partial Hour Status
-         * @description Inspect the status of the current active hour's partial rollup.
-         */
-        get: operations["partial_hour_status_api_admin_partial_hour_status__service_id__get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/admin/partial-hour-status": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Partial Hour Status
-         * @description Inspect the status of the current active hour's partial rollup.
-         */
-        get: operations["partial_hour_status_api_admin_partial_hour_status_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/admin/metadata-retention": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        /**
-         * Update Metadata Retention
-         * @description Update the per-service ``metadata_retention`` config block.
-         */
-        patch: operations["update_metadata_retention_api_admin_metadata_retention_patch"];
-        trace?: never;
-    };
-    "/api/admin/metadata-storage": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Metadata Storage
-         * @description Per-table row count + estimated bytes for this service's metadata.db.
-         */
-        get: operations["metadata_storage_api_admin_metadata_storage_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/admin/metadata-cleanup/{service_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Metadata Cleanup Now
-         * @description Trigger an immediate metadata cleanup, streaming progress as SSE.
-         */
-        post: operations["metadata_cleanup_now_api_admin_metadata_cleanup__service_id__post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/admin/metadata-cleanup": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Metadata Cleanup Now
-         * @description Trigger an immediate metadata cleanup, streaming progress as SSE.
-         */
-        post: operations["metadata_cleanup_now_api_admin_metadata_cleanup_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/admin/storage-info": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Storage Info Endpoint
-         * @description Return DuckLake table metadata: snapshots, data files, size, buffer status.
-         */
-        get: operations["storage_info_endpoint_api_admin_storage_info_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/admin/storage-calendar": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Storage Calendar Endpoint
-         * @description Return per-date data file counts from DuckLake file metadata.
-         */
-        get: operations["storage_calendar_endpoint_api_admin_storage_calendar_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/admin/commit/{service_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Storage Commit Endpoint
-         * @description Manually flush the local buffer to the DuckLake table.
-         */
-        post: operations["storage_commit_endpoint_api_admin_commit__service_id__post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/admin/commit-storage": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Storage Commit Endpoint
-         * @description Manually flush the local buffer to the DuckLake table.
-         */
-        post: operations["storage_commit_endpoint_api_admin_commit_storage_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/admin/rebuild-local-view": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Rebuild Local View Endpoint
-         * @description One-button "fix it" for a stuck or stale local DuckDB view.
-         */
-        post: operations["rebuild_local_view_endpoint_api_admin_rebuild_local_view_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/admin/reset-logs": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Reset Logs Endpoint
-         * @description Permanently delete this service's log data (cloud + local) over SSE.
-         */
-        post: operations["reset_logs_endpoint_api_admin_reset_logs_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/admin/reset-rum": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Reset Rum Endpoint
-         * @description Permanently delete this service's RUM telemetry data (cloud + local) over SSE.
-         */
-        post: operations["reset_rum_endpoint_api_admin_reset_rum_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/admin/raw-tree": {
         parameters: {
             query?: never;
@@ -3551,23 +2385,6 @@ export interface paths {
         };
         /** Download File */
         get: operations["download_file_api_download_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/download-all": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Download All Files */
-        get: operations["download_all_files_api_download_all_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -3680,27 +2497,7 @@ export interface paths {
         patch: operations["update_debug_settings_api_admin_debug_settings_patch"];
         trace?: never;
     };
-    "/api/admin/duckdb/recycle": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Trigger Duckdb Recycle Endpoint
-         * @description Trigger on-demand recycle of DuckDB instances to free parquet metadata cache.
-         */
-        post: operations["trigger_duckdb_recycle_endpoint_api_admin_duckdb_recycle_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/admin/duckdb/status": {
+    "/api/admin/ingest/status": {
         parameters: {
             query?: never;
             header?: never;
@@ -3708,31 +2505,11 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Get Duckdb Status Endpoint
-         * @description Return memory metrics, recycle configuration, and active connection pool states.
-         */
-        get: operations["get_duckdb_status_endpoint_api_admin_duckdb_status_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/admin/celery/status": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Api Celery Status
-         * @description Expose Celery queue depths, worker status, APScheduler schedule, and
+         * Api Ingest Status
+         * @description Expose the APScheduler schedule, active in-process runs, and the
          *     ingest-ledger summary.
          */
-        get: operations["api_celery_status_api_admin_celery_status_get"];
+        get: operations["api_ingest_status_api_admin_ingest_status_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -3741,7 +2518,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/admin/celery/ledger": {
+    "/api/admin/ingest/ledger": {
         parameters: {
             query?: never;
             header?: never;
@@ -3749,10 +2526,10 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Api Celery Ledger List
+         * Api Ingest Ledger List
          * @description List entries in ``ingest_ledger`` across services (defaults to dead_letter + quarantined).
          */
-        get: operations["api_celery_ledger_list_api_admin_celery_ledger_get"];
+        get: operations["api_ingest_ledger_list_api_admin_ingest_ledger_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -3761,7 +2538,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/admin/celery/ledger/retry": {
+    "/api/admin/ingest/ledger/retry": {
         parameters: {
             query?: never;
             header?: never;
@@ -3771,18 +2548,17 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Api Celery Ledger Retry
-         * @description Reset ``dead_letter`` / ``quarantined`` ledger entries back to ``discovered`` and
-         *     best-effort dispatch Celery convert batches.
+         * Api Ingest Ledger Retry
+         * @description Reset ``dead_letter`` / ``quarantined`` ledger entries back to ``discovered``.
          */
-        post: operations["api_celery_ledger_retry_api_admin_celery_ledger_retry_post"];
+        post: operations["api_ingest_ledger_retry_api_admin_ingest_ledger_retry_post"];
         delete?: never;
         options?: never;
         head?: never;
         patch?: never;
         trace?: never;
     };
-    "/api/admin/celery/ledger/purge": {
+    "/api/admin/ingest/ledger/purge": {
         parameters: {
             query?: never;
             header?: never;
@@ -3792,10 +2568,10 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Api Celery Ledger Purge
+         * Api Ingest Ledger Purge
          * @description Delete ``dead_letter`` / ``quarantined`` entries from ``ingest_ledger``.
          */
-        post: operations["api_celery_ledger_purge_api_admin_celery_ledger_purge_post"];
+        post: operations["api_ingest_ledger_purge_api_admin_ingest_ledger_purge_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3884,23 +2660,6 @@ export interface paths {
         put?: never;
         /** Ledger Sweep Service */
         post: operations["ledger_sweep_service_api_admin_ledger_sweep__service_id__post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/admin/rum/sync/{service_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Rum Sync Service */
-        post: operations["rum_sync_service_api_admin_rum_sync__service_id__post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4002,6 +2761,126 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/metadata-retention": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Update Metadata Retention
+         * @description Update the per-service ``metadata_retention`` config block.
+         */
+        patch: operations["update_metadata_retention_api_admin_metadata_retention_patch"];
+        trace?: never;
+    };
+    "/api/admin/metadata-storage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Metadata Storage
+         * @description Per-table row count + estimated bytes for this service's metadata.
+         */
+        get: operations["metadata_storage_api_admin_metadata_storage_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/metadata-cleanup/{service_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Metadata Cleanup Now
+         * @description Trigger an immediate metadata cleanup, streaming progress as SSE.
+         */
+        post: operations["metadata_cleanup_now_api_admin_metadata_cleanup__service_id__post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/metadata-cleanup": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Metadata Cleanup Now
+         * @description Trigger an immediate metadata cleanup, streaming progress as SSE.
+         */
+        post: operations["metadata_cleanup_now_api_admin_metadata_cleanup_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/reset-logs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Reset Logs Endpoint
+         * @description Permanently delete this service's log data (cloud + local) over SSE.
+         */
+        post: operations["reset_logs_endpoint_api_admin_reset_logs_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/reset-rum": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Reset Rum Endpoint
+         * @description Permanently delete this service's RUM telemetry data (cloud + local) over SSE.
+         */
+        post: operations["reset_rum_endpoint_api_admin_reset_rum_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/quarantine": {
         parameters: {
             query?: never;
@@ -4070,23 +2949,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/admin/quarantine/purge": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Purge Quarantine Evidence */
-        post: operations["purge_quarantine_evidence_api_admin_quarantine_purge_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/sync-status": {
         parameters: {
             query?: never;
@@ -4104,17 +2966,17 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/admin/sync-status": {
+    "/api/admin/quarantine/purge": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        /** Sync Status */
-        get: operations["sync_status_api_admin_sync_status_get"];
+        get?: never;
         put?: never;
-        post?: never;
+        /** Purge Quarantine Evidence */
+        post: operations["purge_quarantine_evidence_api_admin_quarantine_purge_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4605,26 +3467,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/services/{service_id}/scoring/dashboard": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Scoring Dashboard
-         * @description One-shot composite dashboard payload across status, evaluation, health, charts, and config.
-         */
-        get: operations["scoring_dashboard_api_services__service_id__scoring_dashboard_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/services/{service_id}/scoring/config": {
         parameters: {
             query?: never;
@@ -4656,7 +3498,7 @@ export interface paths {
         put?: never;
         /**
          * Scoring Retrain
-         * @description Build a transition matrix from DuckDB traffic, publish to FOS + KV, and evaluate AUC.
+         * @description Build a transition matrix from ClickHouse traffic, publish to FOS + KV, and evaluate AUC.
          */
         post: operations["scoring_retrain_api_services__service_id__scoring_retrain_post"];
         delete?: never;
@@ -4674,12 +3516,12 @@ export interface paths {
         };
         /**
          * Scoring Enforce Threshold Get
-         * @description Read the live enforce_threshold value from the scoring_config ConfigStore (None = disabled).
+         * @description Read the enforce_threshold value from service config, falling back to Fastly ConfigStore.
          */
         get: operations["scoring_enforce_threshold_get_api_services__service_id__scoring_enforce_threshold_get"];
         /**
          * Scoring Enforce Threshold Put
-         * @description Write the live enforce_threshold to the scoring_config ConfigStore (null disables enforcement).
+         * @description Write the live enforce_threshold to service config and scoring_config ConfigStore.
          */
         put: operations["scoring_enforce_threshold_put_api_services__service_id__scoring_enforce_threshold_put"];
         post?: never;
@@ -4698,12 +3540,12 @@ export interface paths {
         };
         /**
          * Scoring L2 Enforce Get
-         * @description Read the live L2-enforcement opt-in + fade-in state from the scoring_config ConfigStore.
+         * @description Read the live L2-enforcement opt-in + fade-in state from service config or ConfigStore.
          */
         get: operations["scoring_l2_enforce_get_api_services__service_id__scoring_l2_enforce_get"];
         /**
          * Scoring L2 Enforce Put
-         * @description Opt edge Layer-2 in/out of the enforced combined score via scoring_config ConfigStore.
+         * @description Opt edge Layer-2 in/out of the enforced combined score via service config + ConfigStore.
          */
         put: operations["scoring_l2_enforce_put_api_services__service_id__scoring_l2_enforce_put"];
         post?: never;
@@ -4817,27 +3659,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/debug/recent-sqlite": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Recent Sqlite
-         * @description Return up to ``limit`` most-recent Postgres statements captured since
-         *     ``since_seq``. The Debug Panel polls this every 5s when SQL debug is on.
-         */
-        get: operations["recent_sqlite_api_debug_recent_sqlite_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/debug/recent-postgres": {
         parameters: {
             query?: never;
@@ -4859,26 +3680,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/debug/clear-sqlite": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Clear Sqlite
-         * @description Drain the Postgres ring buffer. Manual reset for the Debug Panel.
-         */
-        post: operations["clear_sqlite_api_debug_clear_sqlite_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/debug/clear-postgres": {
         parameters: {
             query?: never;
@@ -4893,55 +3694,6 @@ export interface paths {
          * @description Drain the Postgres ring buffer. Manual reset for the Debug Panel.
          */
         post: operations["clear_sqlite_api_debug_clear_postgres_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/debug/state": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Debug State
-         * @description Report whether the backend will include ``_debug_queries`` /
-         *     ``_debug_calls`` arrays in API responses.
-         *
-         *     Controlled by the process-level ``DEBUG_RESPONSES`` env var (defaults
-         *     OFF in production for security; ON in local-dev ``.env``). The admin
-         *     page calls this to dim the "Query debugging panel" + "API call panel"
-         *     toggles when the backend won't populate them — so the operator gets
-         *     a clear tooltip explaining why their toggle has no effect, instead of
-         *     silently flipping a switch that does nothing.
-         */
-        get: operations["debug_state_api_debug_state_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/debug/page-telemetry": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Get Page Telemetry Endpoint
-         * @description Retrieve all unified SQLite queries, DuckDB queries, FOS calls, and section timings
-         *     matching the page_load_id.
-         */
-        get: operations["get_page_telemetry_endpoint_api_debug_page_telemetry_get"];
-        put?: never;
-        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -5201,57 +3953,6 @@ export interface paths {
         patch: operations["update_invite_passcode_api_admin_share_invites__invite_id__passcode_patch"];
         trace?: never;
     };
-    "/api/admin/share/invites/{invite_id}/regenerate-passcode": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Regenerate Invite Passcode */
-        post: operations["regenerate_invite_passcode_api_admin_share_invites__invite_id__regenerate_passcode_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/admin/share/invites/{invite_id}/revoke": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Revoke Invite */
-        post: operations["revoke_invite_api_admin_share_invites__invite_id__revoke_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/admin/share/invites/{invite_id}/reactivate": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Reactivate Invite */
-        post: operations["reactivate_invite_api_admin_share_invites__invite_id__reactivate_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/admin/share/invites/{invite_id}": {
         parameters: {
             query?: never;
@@ -5297,23 +3998,6 @@ export interface paths {
         put?: never;
         /** Boot Session */
         post: operations["boot_session_api_admin_share_sessions__session_id__boot_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/admin/share/sessions/{session_id}/revoke": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Revoke Session */
-        post: operations["revoke_session_api_admin_share_sessions__session_id__revoke_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -5624,27 +4308,25 @@ export interface paths {
          * @description Liveness/readiness probe.
          *
          *     Default (``?deep=0``) is a cheap liveness response — 200 as soon as the
-         *     HTTP server is answering. Pass ``?deep=1`` to also verify ingest
-         *     freshness per configured service. A service is reported ``degraded``
-         *     when ANY of:
-         *       - its newest ``ingested_files.ingested_at`` is older than
-         *         ``stale_minutes`` (default 30) — SRE-22: before degrading on this
-         *         check, the cutoff is widened to the service's own historical p95
-         *         gap between non-empty ingests (never narrower than
-         *         ``stale_minutes``), so a low-traffic service's organic quiet
-         *         periods don't false-positive;
-         *       - the last terminal ``sync`` cron run ended in ``error``;
-         *       - a ``sync`` row is stuck in ``running`` past ``_STUCK_SYNC_RUNNING_MINS``
-         *         (SRE-04 — the orphan-stall / OOM-leak the success-only filter hides);
-         *       - the latest terminal run of a critical non-sync ingest task
-         *         (``commit``) ended in ``error`` (SRE-05).
-         *     The endpoint returns HTTP 503 when ANY service is degraded; otherwise 200.
+         *     HTTP server is answering. Pass ``?deep=1`` to also verify ClickHouse
+         *     connectivity (``get_clickhouse_client().health()``) and per-service ingest
+         *     freshness in PostgreSQL. A service is reported ``degraded`` when ANY of:
+         *       - the last terminal ``log_discovery`` cron run ended in ``error``;
+         *       - a ``log_discovery`` row is stuck in ``running`` past
+         *         ``_STUCK_SYNC_RUNNING_MINS`` (SRE-04);
+         *       - the latest terminal run of the critical ingest task ``ledger_sweep``
+         *         in the last 24h ended in ``error`` (SRE-05).
+         *     A service is reported ``stale`` when its newest
+         *     ``ingested_files.ingested_at`` is older than ``stale_minutes`` (default 30),
+         *     widened to the service's historical p95 gap between non-empty ingests
+         *     (SRE-22). The endpoint returns HTTP 503 when ClickHouse is unhealthy or ANY
+         *     service is ``degraded``; otherwise 200.
          *
-         *     Cost: hits PostgreSQL metadata only — no FOS, no CDN, no Fastly API. Safe to wire
-         *     into a load-balancer health check.
+         *     Cost: hits PostgreSQL metadata and ClickHouse health only — no FOS, no CDN,
+         *     no Fastly API. Safe to wire into a load-balancer health check.
          *
          *     Security (finding 003): the deep variant enumerates every configured
-         *     service_id and reports per-service sync errors / staleness, which is
+         *     service_id and reports per-service discovery errors / staleness, which is
          *     operational metadata an analyst should not see. Force ``deep`` to
          *     False for remote (live-share) callers so analysts only ever get the
          *     shallow ok/degraded liveness signal.
@@ -5751,7 +4433,7 @@ export interface components {
              * @default requests
              * @enum {string}
              */
-            chart_metric: "requests" | "5xx" | "4xx" | "hit_rate" | "p50_latency" | "p95_latency" | "p99_latency" | "throughput" | "req_size" | "ttfb";
+            chart_metric: "requests" | "5xx" | "4xx" | "hit_rate" | "p50_latency" | "p95_latency" | "p99_latency" | "throughput" | "req_size" | "ttfb" | "ttfb_ms";
             /** Fields */
             fields?: string[] | null;
             /** Include Time Series */
@@ -5789,6 +4471,18 @@ export interface components {
             _response_cache?: components["schemas"]["ResponseCacheObservation"] | null;
             /** Section Timings */
             _section_timings?: components["schemas"]["SectionTimingEntry"][];
+            /** Rollup */
+            rollup?: {
+                [key: string]: unknown;
+            } | null;
+            /** Raw Window */
+            raw_window?: {
+                [key: string]: string;
+            } | null;
+            /** Approx */
+            _approx?: boolean | null;
+            /** Approx Note */
+            _approx_note?: string | null;
             _history?: components["schemas"]["HistoryObservation"] | null;
             /** Reader Coverage */
             _reader_coverage?: components["schemas"]["ReaderCoverage"][] | null;
@@ -5819,6 +4513,12 @@ export interface components {
             service_id: string;
             /** Name */
             name: string;
+            /** Alert Type */
+            alert_type?: string | null;
+            /** Config */
+            config?: {
+                [key: string]: unknown;
+            } | null;
             /**
              * Category
              * @default reliability
@@ -5827,6 +4527,7 @@ export interface components {
             category: "reliability" | "performance" | "traffic" | "caching";
             /**
              * Metric
+             * @default 5xx_rate
              * @enum {string}
              */
             metric: "requests" | "5xx" | "5xx_rate" | "4xx" | "4xx_rate" | "specific_status" | "specific_status_rate" | "p95_latency" | "hit_rate" | "bandwidth" | "ttfb";
@@ -5844,12 +4545,19 @@ export interface components {
             evaluation_scope: "all" | "edge" | "origin";
             /**
              * Operator
+             * @default >
              * @enum {string}
              */
             operator: ">" | "<" | ">=" | "<=";
-            /** Threshold */
+            /**
+             * Threshold
+             * @default 0
+             */
             threshold: number;
-            /** Window Min */
+            /**
+             * Window Min
+             * @default 5
+             */
             window_min: number;
             /** Comparison Period Min */
             comparison_period_min?: number | null;
@@ -6135,6 +4843,8 @@ export interface components {
             items: components["schemas"]["InsightItem_AsnConcentrationMeta_"][];
             /** Category */
             category?: string | null;
+            /** Placeholder */
+            placeholder?: boolean | null;
         };
         /** AsnConcentrationMeta */
         AsnConcentrationMeta: {
@@ -6168,6 +4878,8 @@ export interface components {
             items: components["schemas"]["InsightItem_AsnHostingShiftMeta_"][];
             /** Category */
             category?: string | null;
+            /** Placeholder */
+            placeholder?: boolean | null;
         };
         /** AsnHostingShiftMeta */
         AsnHostingShiftMeta: {
@@ -6203,6 +4915,8 @@ export interface components {
             items: components["schemas"]["InsightItem_AsnMetroPerformanceMeta_"][];
             /** Category */
             category?: string | null;
+            /** Placeholder */
+            placeholder?: boolean | null;
         };
         /** AsnMetroPerformanceMeta */
         AsnMetroPerformanceMeta: {
@@ -6252,6 +4966,18 @@ export interface components {
             _response_cache?: components["schemas"]["ResponseCacheObservation"] | null;
             /** Section Timings */
             _section_timings?: components["schemas"]["SectionTimingEntry"][];
+            /** Rollup */
+            rollup?: {
+                [key: string]: unknown;
+            } | null;
+            /** Raw Window */
+            raw_window?: {
+                [key: string]: string;
+            } | null;
+            /** Approx */
+            _approx?: boolean | null;
+            /** Approx Note */
+            _approx_note?: string | null;
             /**
              * Asset Type Breakdown
              * @default []
@@ -6297,6 +5023,8 @@ export interface components {
             range_token?: string | null;
             /** Anchor */
             anchor?: string | null;
+            /** Sections */
+            sections?: string[] | null;
         };
         /**
          * AuditLogEntry
@@ -6364,84 +5092,6 @@ export interface components {
             providers: components["schemas"]["AuthConfigProvider"][];
         };
         /**
-         * BackfillBundleRollupsResponse
-         * @description Per-kind bundle counts from ``POST /admin/backfill-bundle-rollups``.
-         */
-        BackfillBundleRollupsResponse: {
-            /** Time Series */
-            time_series?: number | null;
-            /** Sessions */
-            sessions?: number | null;
-            /** Slow Urls */
-            slow_urls?: number | null;
-            /** Origin Summary */
-            origin_summary?: number | null;
-            /** Origin Summary Days */
-            origin_summary_days?: number | null;
-            /** Origin Dims */
-            origin_dims?: number | null;
-            /** Origin Dims Days */
-            origin_dims_days?: number | null;
-            /** Origin Latency Ts */
-            origin_latency_ts?: number | null;
-            /** Origin Latency Ts Days */
-            origin_latency_ts_days?: number | null;
-            /** Network Rtt */
-            network_rtt?: number | null;
-            /** Network Rtt Days */
-            network_rtt_days?: number | null;
-            /** Network Speed */
-            network_speed?: number | null;
-            /** Network Speed Days */
-            network_speed_days?: number | null;
-            /** Verified Bots Ts */
-            verified_bots_ts?: number | null;
-            /** Verified Bots Ts Days */
-            verified_bots_ts_days?: number | null;
-            /** Perf Latency */
-            perf_latency?: number | null;
-            /** Perf Latency Days */
-            perf_latency_days?: number | null;
-            /** Security Dims */
-            security_dims?: number | null;
-            /** Security Dims Days */
-            security_dims_days?: number | null;
-            /** Security Proxies */
-            security_proxies?: number | null;
-            /** Security Proxies Days */
-            security_proxies_days?: number | null;
-            /** Perf Ttl Dist */
-            perf_ttl_dist?: number | null;
-            /** Perf Ttl Dist Days */
-            perf_ttl_dist_days?: number | null;
-            /** Ngwaf Bots */
-            ngwaf_bots?: number | null;
-            /** Ngwaf Bots Days */
-            ngwaf_bots_days?: number | null;
-            /** Ngwaf Bots Ts */
-            ngwaf_bots_ts?: number | null;
-            /** Ngwaf Bots Ts Days */
-            ngwaf_bots_ts_days?: number | null;
-            /** Wellknown Bots */
-            wellknown_bots?: number | null;
-            /** Overview */
-            overview?: number | null;
-            /** Overview Days */
-            overview_days?: number | null;
-            /** Network Heatmap */
-            network_heatmap?: number | null;
-            /** Network Geo */
-            network_geo?: number | null;
-            /** Network Quality */
-            network_quality?: number | null;
-            /** Pop Health */
-            pop_health?: number | null;
-            /** Rum */
-            rum?: number | null;
-        } & {
-            [key: string]: unknown;
-        };
-        /**
          * BackupExportPayload
          * @description Body for ``POST /api/share-admin/backup/export`` — passphrase used
          *     to encrypt the share-db backup blob (minimum 12 characters).
@@ -6498,6 +5148,33 @@ export interface components {
              * @default skip-collisions
              */
             mode: string;
+        };
+        /** BootstrapCapabilities */
+        BootstrapCapabilities: {
+            /**
+             * Edition
+             * @enum {string}
+             */
+            edition: "high_scale" | "cloud";
+            /**
+             * Auth Mode
+             * @enum {string}
+             */
+            auth_mode: "share_passcode_oauth" | "passkey";
+            /** Alerts */
+            alerts: boolean;
+            /** Operational Logs */
+            operational_logs: boolean;
+            /** Postgres Metadata Storage */
+            postgres_metadata_storage: boolean;
+            /** Ngwaf Workspaces */
+            ngwaf_workspaces: boolean;
+            /** Sqlite Debug Profiler */
+            sqlite_debug_profiler: boolean;
+            /** Fos Multi Service Restore */
+            fos_multi_service_restore: boolean;
+            /** Heartbeat Required */
+            heartbeat_required: boolean;
         };
         /**
          * BootstrapDebugState
@@ -6583,6 +5260,11 @@ export interface components {
              * @default false
              */
             ngwaf_configured: boolean;
+            /**
+             * Fastly Bots Available
+             * @default true
+             */
+            fastly_bots_available: boolean;
             /** Views */
             views?: components["schemas"]["SavedView"][];
             log_fields_catalog?: components["schemas"]["LogFieldsCatalogResponse"] | null;
@@ -6595,6 +5277,7 @@ export interface components {
             cron_runs_first_page?: components["schemas"]["CronRunsResponse"] | null;
             last_sync?: components["schemas"]["LastSyncInfo"] | null;
             scoring_labels?: components["schemas"]["ScoringLabelsListResponse"] | null;
+            capabilities?: components["schemas"]["BootstrapCapabilities"] | null;
         };
         /** BootstrapService */
         BootstrapService: {
@@ -6604,12 +5287,16 @@ export interface components {
             name?: string | null;
             /** Cmcd Enabled */
             cmcd_enabled?: boolean | null;
+            /** Scoring Enabled */
+            scoring_enabled?: boolean | null;
             /** Rum Enabled */
             rum_enabled?: boolean | null;
+            /** Logging Enabled */
+            logging_enabled?: boolean | null;
             /** Rum Log Period */
             rum_log_period?: number | null;
-            /** Is High Scale */
-            is_high_scale?: boolean | null;
+            /** Active Log Field Ids */
+            active_log_field_ids?: string[] | null;
         } & {
             [key: string]: unknown;
         };
@@ -6630,6 +5317,7 @@ export interface components {
             analyst_email?: string | null;
             /** Analyst Name */
             analyst_name?: string | null;
+            role?: components["schemas"]["ProductRole"] | null;
             /** Mask Ips */
             mask_ips?: boolean | null;
             /** Web Vitals Enabled */
@@ -6687,19 +5375,29 @@ export interface components {
              */
             top_bots: components["schemas"]["TopBotRow"][];
         };
+        /** @enum {string} */
+        BotSourceCategory: "anonymizer" | "cloud_infra" | "malicious_ip";
+        /** @enum {string} */
+        BotSourceId: "well-known-bots" | "tor-exit-nodes" | "ipsum-blocklist" | "aws-ip-ranges" | "gcp-ip-ranges";
         /** BotSourceMeta */
         BotSourceMeta: {
-            /** Id */
-            id: string;
-            /** Name */
-            name: string;
-            /** Url */
-            url?: string | null;
+            id: components["schemas"]["BotSourceId"];
+            name: components["schemas"]["BotSourceName"];
+            url?: components["schemas"]["BotSourceUrl"] | null;
+            /**
+             * Enabled
+             * @default true
+             */
+            enabled: boolean;
+            type: components["schemas"]["BotSourceType"];
+            category?: components["schemas"]["BotSourceCategory"] | null;
             /** Last Updated */
             last_updated?: string | null;
             /** Entry Count */
             entry_count?: number | null;
         };
+        /** @enum {string} */
+        BotSourceName: "Well-Known Bots (arcjet)" | "Tor Exit Nodes (Official)" | "IPsum Malicious IP List" | "AWS IP Ranges" | "GCP IP Ranges";
         /** BotSourceRefreshResponse */
         BotSourceRefreshResponse: {
             /** Ok */
@@ -6711,6 +5409,10 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        /** @enum {string} */
+        BotSourceType: "ip" | "ua";
+        /** @enum {string} */
+        BotSourceUrl: "https://raw.githubusercontent.com/arcjet/well-known-bots/main/well-known-bots.json" | "https://check.torproject.org/torbulkexitlist" | "https://raw.githubusercontent.com/stamparm/ipsum/master/ipsum.txt" | "https://ip-ranges.amazonaws.com/ip-ranges.json" | "https://www.gstatic.com/ipranges/cloud.json";
         /** BotSourcesRefreshResponse */
         BotSourcesRefreshResponse: {
             /** Ok */
@@ -6771,6 +5473,8 @@ export interface components {
             items: components["schemas"]["InsightItem_BotnetGroupingMeta_"][];
             /** Category */
             category?: string | null;
+            /** Placeholder */
+            placeholder?: boolean | null;
         };
         /** BotnetGroupingMeta */
         BotnetGroupingMeta: {
@@ -6784,6 +5488,59 @@ export interface components {
             };
         } & {
             [key: string]: unknown;
+        };
+        /** BubbleUpDimension */
+        BubbleUpDimension: {
+            /** Dimension */
+            dimension: string;
+            /** Divergence */
+            divergence: number;
+            /** Unique Ratio */
+            unique_ratio: number;
+            /** Values */
+            values: components["schemas"]["BubbleUpDimensionValue"][];
+        };
+        /** BubbleUpDimensionValue */
+        BubbleUpDimensionValue: {
+            /** Value */
+            value: string;
+            /** Sel Share */
+            sel_share: number;
+            /** Base Share */
+            base_share: number;
+            /** Delta */
+            delta: number;
+            /** Lift */
+            lift: number;
+        };
+        /** BubbleUpRequest */
+        BubbleUpRequest: {
+            /** Start Time */
+            start_time?: string | null;
+            /** End Time */
+            end_time?: string | null;
+            /**
+             * Filters
+             * @default {}
+             */
+            filters: {
+                [key: string]: components["schemas"]["FilterSpec"];
+            };
+            /** Range Token */
+            range_token?: string | null;
+            /** Anchor */
+            anchor?: string | null;
+            /** Baseline Start Time */
+            baseline_start_time: string | number;
+            /** Baseline End Time */
+            baseline_end_time: string | number;
+            /** Dimensions */
+            dimensions?: string[] | null;
+        };
+        /** BubbleUpResponse */
+        BubbleUpResponse: {
+            /** Dimensions */
+            dimensions: components["schemas"]["BubbleUpDimension"][];
         };
         /** BucketCountRow */
         BucketCountRow: {
@@ -6938,6 +5695,8 @@ export interface components {
             items: components["schemas"]["InsightItem_CacheCollapseMeta_"][];
             /** Category */
             category?: string | null;
+            /** Placeholder */
+            placeholder?: boolean | null;
         };
         /** CacheCollapseMeta */
         CacheCollapseMeta: {
@@ -6986,6 +5745,8 @@ export interface components {
             items: components["schemas"]["InsightItem_CacheHitCliffMeta_"][];
             /** Category */
             category?: string | null;
+            /** Placeholder */
+            placeholder?: boolean | null;
         };
         /** CacheHitCliffMeta */
         CacheHitCliffMeta: {
@@ -7041,6 +5802,8 @@ export interface components {
             items: components["schemas"]["InsightItem_CacheTtlMismatchMeta_"][];
             /** Category */
             category?: string | null;
+            /** Placeholder */
+            placeholder?: boolean | null;
         };
         /** CacheTtlMismatchMeta */
         CacheTtlMismatchMeta: {
@@ -7078,6 +5841,8 @@ export interface components {
             items: components["schemas"]["InsightItem_CacheabilityRegressionMeta_"][];
             /** Category */
             category?: string | null;
+            /** Placeholder */
+            placeholder?: boolean | null;
         };
         /** CacheabilityRegressionMeta */
         CacheabilityRegressionMeta: {
@@ -7131,95 +5896,110 @@ export interface components {
             /** Query Id */
             query_id: number;
         };
-        /**
-         * CeleryActiveTask
-         * @description One entry of Celery ``inspect().active()``; other inspect keys ride as extras.
-         */
-        CeleryActiveTask: {
+        /** Casebook */
+        Casebook: {
             /** Id */
             id: string;
-            /** Name */
-            name: string;
-            /** Args */
-            args: unknown[];
-            /** Time Start */
-            time_start: number;
-        } & {
-            [key: string]: unknown;
-        };
-        /**
-         * CeleryStatusResponse
-         * @description ``queues`` is ``{queue: depth}``; ``ledger`` is ``{ingest_ledger.status: count}``
-         *     summed across services, so both keep open string keys.
-         */
-        CeleryStatusResponse: {
+            /** Service Id */
+            service_id: string;
+            /** Title */
+            title: string;
+            /** Summary */
+            summary: string;
             /**
-             * Deployment Mode
-             * @default standard
+             * Status
              * @enum {string}
              */
-            deployment_mode: "standard" | "high_scale";
-            /** Broker Reachable */
-            broker_reachable?: boolean | null;
-            workers?: components["schemas"]["CeleryWorkers"] | null;
-            /** Queues */
-            queues?: {
-                [key: string]: number;
-            } | null;
-            /** Ledger */
-            ledger?: {
-                [key: string]: number;
-            } | null;
-            /** Inprocess Schedules */
-            inprocess_schedules?: components["schemas"]["InProcessScheduleEntry"][] | null;
-            /** Inprocess Active Runs */
-            inprocess_active_runs?: components["schemas"]["InProcessActiveRun"][] | null;
-            standard_ingest?: components["schemas"]["StandardIngestSummary"] | null;
-        } & {
-            [key: string]: unknown;
+            status: "open" | "mitigated" | "resolved";
+            /** Pinned Charts */
+            pinned_charts: string;
+            /** Bubbleup Diffs */
+            bubbleup_diffs: string;
+            /** Patterns */
+            patterns: string;
+            /** Sample Req Ids */
+            sample_req_ids: string;
+            /** Hypotheses */
+            hypotheses: string;
+            /** Unknowns */
+            unknowns: string;
+            /**
+             * Confidence
+             * @enum {string}
+             */
+            confidence: "high" | "medium" | "low";
+            /** Coverage */
+            coverage: string;
+            /** Limitation */
+            limitation: string;
+            /** Created By */
+            created_by: string;
+            /** Created At */
+            created_at: number;
+            /** Updated At */
+            updated_at: number;
         };
-        /**
-         * CeleryWorkers
-         * @description ``workers`` block of ``get_celery_status``. ``count`` is ``len(stats)``;
-         *     ``error`` is present only when the inspect call failed.
-         */
-        CeleryWorkers: {
-            /** Active Tasks */
-            active_tasks: {
-                [key: string]: components["schemas"]["CeleryActiveTask"][];
-            };
-            /** Stats */
-            stats: {
-                [key: string]: unknown;
-            };
-            /** Registered */
-            registered: {
-                [key: string]: string[];
-            };
-            /** Scheduled */
-            scheduled: {
-                [key: string]: unknown;
-            };
-            /** Count */
-            count: number;
-            /** Error */
-            error?: string | null;
-        } & {
-            [key: string]: unknown;
+        /** CasebookCreate */
+        CasebookCreate: {
+            /** Service Id */
+            service_id: string;
+            /** Title */
+            title: string;
+            /** Summary */
+            summary: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "open" | "mitigated" | "resolved";
+            /** Pinned Charts */
+            pinned_charts: string;
+            /** Bubbleup Diffs */
+            bubbleup_diffs: string;
+            /** Patterns */
+            patterns: string;
+            /** Sample Req Ids */
+            sample_req_ids: string;
+            /** Hypotheses */
+            hypotheses: string;
+            /** Unknowns */
+            unknowns: string;
+            /**
+             * Confidence
+             * @enum {string}
+             */
+            confidence: "high" | "medium" | "low";
+            /** Coverage */
+            coverage: string;
+            /** Limitation */
+            limitation: string;
         };
-        /**
-         * CheckFosRequest
-         * @description Body for ``POST /api/provision/check-fos``.
-         */
-        CheckFosRequest: {
-            /** Bucket */
-            bucket: string;
-            /** Region */
-            region: string;
-            /** Access Key */
-            access_key: string;
-            /** Secret Key */
-            secret_key: string;
+        /** CasebookUpdate */
+        CasebookUpdate: {
+            /** Title */
+            title?: string | null;
+            /** Summary */
+            summary?: string | null;
+            /** Status */
+            status?: ("open" | "mitigated" | "resolved") | null;
+            /** Pinned Charts */
+            pinned_charts?: string | null;
+            /** Bubbleup Diffs */
+            bubbleup_diffs?: string | null;
+            /** Patterns */
+            patterns?: string | null;
+            /** Sample Req Ids */
+            sample_req_ids?: string | null;
+            /** Hypotheses */
+            hypotheses?: string | null;
+            /** Unknowns */
+            unknowns?: string | null;
+            /** Confidence */
+            confidence?: ("high" | "medium" | "low") | null;
+            /** Coverage */
+            coverage?: string | null;
+            /** Limitation */
+            limitation?: string | null;
         };
         /** CipherSpreadInsightCard */
         CipherSpreadInsightCard: {
@@ -7240,6 +6020,8 @@ export interface components {
             items: components["schemas"]["InsightItem_CipherSpreadMeta_"][];
             /** Category */
             category?: string | null;
+            /** Placeholder */
+            placeholder?: boolean | null;
         };
         /** CipherSpreadMeta */
         CipherSpreadMeta: {
@@ -7275,6 +6057,8 @@ export interface components {
             items: components["schemas"]["InsightItem_CityErrorSpikesMeta_"][];
             /** Category */
             category?: string | null;
+            /** Placeholder */
+            placeholder?: boolean | null;
         };
         /** CityErrorSpikesMeta */
         CityErrorSpikesMeta: {
@@ -7308,6 +6092,8 @@ export interface components {
             items: components["schemas"]["InsightItem_CityLatencyRegressionsMeta_"][];
             /** Category */
             category?: string | null;
+            /** Placeholder */
+            placeholder?: boolean | null;
         };
         /** CityLatencyRegressionsMeta */
         CityLatencyRegressionsMeta: {
@@ -7341,6 +6127,8 @@ export interface components {
             items: components["schemas"]["InsightItem_CitySurgesMeta_"][];
             /** Category */
             category?: string | null;
+            /** Placeholder */
+            placeholder?: boolean | null;
         };
         /** CitySurgesMeta */
         CitySurgesMeta: {
@@ -7587,6 +6375,55 @@ export interface components {
             active_generation?: components["schemas"]["ClickHouseActiveGeneration"] | null;
             /** Expired Dataset Count */
             expired_dataset_count?: number | null;
+            insights_rollup_migration?: components["schemas"]["InsightsRollupMigrationStatus"] | null;
+        };
+        /**
+         * CloudMeasuredEstimate
+         * @description Optional Cloud steady-state measured inputs/units attached to prefill.
+         */
+        CloudMeasuredEstimate: {
+            /** Inputs */
+            inputs?: {
+                [key: string]: unknown;
+            } | null;
+            /** Units */
+            units?: {
+                [key: string]: unknown;
+            } | null;
+            /** Measuredinputs */
+            measuredInputs?: {
+                [key: string]: unknown;
+            } | null;
+            /** Measuredunits */
+            measuredUnits?: {
+                [key: string]: unknown;
+            } | null;
+            /** Window */
+            window?: {
+                [key: string]: unknown;
+            } | null;
+            /** Compaction */
+            compaction?: {
+                [key: string]: unknown;
+            } | null;
+            /** Servicecompaction */
+            serviceCompaction?: {
+                [key: string]: unknown;
+            } | null;
+            /** Rumenabled */
+            rumEnabled?: boolean | null;
+            /** Relay */
+            relay?: number | null;
+            /** Rates */
+            rates?: {
+                [key: string]: unknown;
+            } | null;
+            /** Usagelogging */
+            usageLogging?: boolean | null;
+            /** Fosregion */
+            fosRegion?: string | null;
+        } & {
+            [key: string]: unknown;
         };
         /** CmcdAggregatesResponse */
         CmcdAggregatesResponse: {
@@ -7610,6 +6447,16 @@ export interface components {
             _response_cache?: components["schemas"]["ResponseCacheObservation"] | null;
             /** Section Timings */
             _section_timings?: components["schemas"]["SectionTimingEntry"][];
+            /**
+             * Approx
+             * @default true
+             */
+            _approx: boolean;
+            /**
+             * Approx Note
+             * @default Throughput percentiles use approximate quantiles.
+             */
+            _approx_note: string;
             /** Available */
             available: boolean;
             /**
@@ -7673,6 +6520,36 @@ export interface components {
              * @default []
              */
             session_duration_dist: components["schemas"]["CmcdSessionDurationRow"][];
+            /**
+             * Bitrate Ladder
+             * @default []
+             */
+            bitrate_ladder: components["schemas"]["CmcdBitrateLadderRow"][];
+            /**
+             * Stream Type Dist
+             * @default []
+             */
+            stream_type_dist: components["schemas"]["CmcdStreamTypeRow"][];
+            /**
+             * Partial Sections
+             * @default []
+             */
+            partial_sections: string[];
+        };
+        /** CmcdBitrateLadderRow */
+        CmcdBitrateLadderRow: {
+            /** Tier */
+            tier: string;
+            /** Request Count */
+            request_count: number;
+            /** Session Count */
+            session_count: number;
+            /** Avg Bitrate */
+            avg_bitrate?: number | null;
+            /** Rebuffer Rate */
+            rebuffer_rate?: number | null;
+        } & {
+            [key: string]: unknown;
         };
         /** CmcdBitratePoint */
         CmcdBitratePoint: {
@@ -7697,33 +6574,6 @@ export interface components {
             starvation_rate?: number | null;
         } & {
             [key: string]: unknown;
-        };
-        /** CmcdDisableBody */
-        CmcdDisableBody: {
-            /**
-             * Token
-             * @default
-             */
-            token: string;
-        };
-        /** CmcdEnableBody */
-        CmcdEnableBody: {
-            /**
-             * Token
-             * @default
-             */
-            token: string;
-            /**
-             * Mode
-             * @default query_string
-             * @enum {string}
-             */
-            mode: "query_string" | "headers";
-            /**
-             * Version
-             * @default 1
-             */
-            version: number;
         };
         /** CmcdObjectTypeRow */
         CmcdObjectTypeRow: {
@@ -7811,7 +6661,7 @@ export interface components {
              */
             top_n: number;
             /** Sections */
-            sections?: ("overview" | "sessions_ts" | "buffer_health_ts" | "bitrate_ts" | "throughput_ts" | "top_content" | "rebuffer_by_country" | "rebuffer_by_asn" | "object_type_dist" | "streaming_format_dist" | "startup_ts" | "session_duration_dist")[] | null;
+            sections?: ("overview" | "sessions_ts" | "buffer_health_ts" | "bitrate_ts" | "throughput_ts" | "top_content" | "rebuffer_by_country" | "rebuffer_by_asn" | "object_type_dist" | "streaming_format_dist" | "startup_ts" | "session_duration_dist" | "bitrate_ladder" | "stream_type_dist")[] | null;
         };
         /** CmcdSessionDurationRow */
         CmcdSessionDurationRow: {
@@ -7859,19 +6709,14 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
-        /**
-         * CmcdStatusResponse
-         * @description ``GET /api/services/{id}/cmcd/status``; only ``enabled`` is set when CMCD is off.
-         */
-        CmcdStatusResponse: {
-            /** Enabled */
-            enabled: boolean;
-            /** Mode */
-            mode?: string | null;
-            /** Version */
-            version?: number | null;
-            /** Enabled At */
-            enabled_at?: string | null;
+        /** CmcdStreamTypeRow */
+        CmcdStreamTypeRow: {
+            /** Stream Type */
+            stream_type: string;
+            /** Session Count */
+            session_count: number;
+            /** Request Count */
+            request_count: number;
         } & {
             [key: string]: unknown;
         };
@@ -7911,50 +6756,6 @@ export interface components {
             avg_buffer_length?: number | null;
         } & {
             [key: string]: unknown;
-        };
-        /**
-         * CompactionStatsResponse
-         * @description File-count distribution across local cache partitions.
-         *
-         *     Returned by ``GET /api/admin/compaction-stats`` and consumed by the
-         *     admin System Health card.
-         */
-        CompactionStatsResponse: {
-            /**
-             * Total Files
-             * @default 0
-             */
-            total_files: number;
-            /**
-             * Partitions
-             * @default 0
-             */
-            partitions: number;
-            /**
-             * Partitions Above 3
-             * @default 0
-             */
-            partitions_above_3: number;
-            /**
-             * Partitions Above 10
-             * @default 0
-             */
-            partitions_above_10: number;
-            /**
-             * Daily Files
-             * @default 0
-             */
-            daily_files: number;
-            /**
-             * Weekly Files
-             * @default 0
-             */
-            weekly_files: number;
-            /**
-             * Avg Files Per Partition
-             * @default 0
-             */
-            avg_files_per_partition: number;
         };
         /** CompletedQueryRow */
         CompletedQueryRow: {
@@ -8018,6 +6819,8 @@ export interface components {
             items: components["schemas"]["InsightItem_ConnectionAbuseMeta_"][];
             /** Category */
             category?: string | null;
+            /** Placeholder */
+            placeholder?: boolean | null;
         };
         /** ConnectionAbuseMeta */
         ConnectionAbuseMeta: {
@@ -8055,6 +6858,8 @@ export interface components {
             items: components["schemas"]["InsightItem_ConnectionTypeMixMeta_"][];
             /** Category */
             category?: string | null;
+            /** Placeholder */
+            placeholder?: boolean | null;
         };
         /** ConnectionTypeMixMeta */
         ConnectionTypeMixMeta: {
@@ -8068,32 +6873,6 @@ export interface components {
             filters: {
                 [key: string]: string | number | null;
             };
-        } & {
-            [key: string]: unknown;
-        };
-        /**
-         * ConsolidateRollupsResponse
-         * @description Result from POST /admin/consolidate-rollups.
-         */
-        ConsolidateRollupsResponse: {
-            /** Service Id */
-            service_id?: string | null;
-            /** Files Before */
-            files_before?: number | null;
-            /** Files After */
-            files_after?: number | null;
-            /** Files Deleted */
-            files_deleted?: number | null;
-            /** Hours Ip Bundled */
-            hours_ip_bundled?: number | null;
-            /** Days Compacted */
-            days_compacted?: number | null;
-            /** Days Bundled */
-            days_bundled?: number | null;
-            /** Cleaned Entries */
-            cleaned_entries?: number | null;
-            /** Duration S */
-            duration_s?: number | null;
         } & {
             [key: string]: unknown;
         };
@@ -8116,6 +6895,8 @@ export interface components {
             items: components["schemas"]["InsightItem_ContentDiscoveryMeta_"][];
             /** Category */
             category?: string | null;
+            /** Placeholder */
+            placeholder?: boolean | null;
         };
         /** ContentDiscoveryMeta */
         ContentDiscoveryMeta: {
@@ -8131,27 +6912,6 @@ export interface components {
             filters: {
                 [key: string]: string | number | null;
             };
-        } & {
-            [key: string]: unknown;
-        };
-        /** ControlRoomActionResponse */
-        ControlRoomActionResponse: {
-            /** Status */
-            status?: string | null;
-            /** Message */
-            message?: string | null;
-        } & {
-            [key: string]: unknown;
-        };
-        /**
-         * ControlRoomTabResponse
-         * @description Canned per-tab payload (``TAB_STUBS``); the metric keys differ per tab.
-         */
-        ControlRoomTabResponse: {
-            /** Tab */
-            tab: string;
-            /** Status */
-            status?: string | null;
         } & {
             [key: string]: unknown;
         };
@@ -8217,6 +6977,8 @@ export interface components {
             items: components["schemas"]["InsightItem_CrawlerDisparityMeta_"][];
             /** Category */
             category?: string | null;
+            /** Placeholder */
+            placeholder?: boolean | null;
         };
         /** CrawlerDisparityMeta */
         CrawlerDisparityMeta: {
@@ -8270,6 +7032,8 @@ export interface components {
             items: components["schemas"]["InsightItem_CredentialEnumerationMeta_"][];
             /** Category */
             category?: string | null;
+            /** Placeholder */
+            placeholder?: boolean | null;
         };
         /** CredentialEnumerationMeta */
         CredentialEnumerationMeta: {
@@ -8337,8 +7101,6 @@ export interface components {
             corrupt_rows?: number | null;
             /** Parquet Files Created */
             parquet_files_created?: number | null;
-            /** Parquet Files Optimized */
-            parquet_files_optimized?: number | null;
             /**
              * Parquet Keys
              * @default []
@@ -8401,7 +7163,7 @@ export interface components {
         };
         /**
          * CronSettingsPartial
-         * @description Partial-update slice of a single cron block (sync / compact / ngwaf).
+         * @description Partial-update slice of a single cron block (sync / ngwaf).
          *
          *     Distinct from ``ServiceCronSync`` etc. below which model the full
          *     persisted config (``enabled`` required). Here every field is
@@ -8418,8 +7180,6 @@ export interface components {
             interval_mins?: number | null;
             /** Interval Seconds */
             interval_seconds?: number | null;
-            /** Commit Interval Mins */
-            commit_interval_mins?: number | null;
             /** Log Enabled */
             log_enabled?: boolean | null;
             /** Log Retention Days */
@@ -8438,8 +7198,8 @@ export interface components {
             expire_interval_mins?: number | null;
             /** Delete After */
             delete_after?: boolean | null;
-            /** High Scale Shared Source */
-            high_scale_shared_source?: boolean | null;
+            /** Snapshot Interval Minutes */
+            snapshot_interval_minutes?: (5 | 15 | 30 | 60 | 360 | 1440) | null;
         };
         /** CurrentStorageResponse */
         CurrentStorageResponse: {
@@ -8470,14 +7230,53 @@ export interface components {
             /** Deleted Bytes */
             deleted_bytes: number;
             /**
+             * Deleted Bytes Complete
+             * @default false
+             */
+            deleted_bytes_complete: boolean;
+            /**
+             * Deleted Bytes Provenance
+             * @default unknown
+             */
+            deleted_bytes_provenance: string;
+            /**
              * Quarantine Bytes
              * @default 0
              */
             quarantine_bytes: number;
             /** Total Billed Bytes */
             total_billed_bytes: number;
-            /** Total Billed Gb Hours */
+            /**
+             * Total Billed Gb Hours
+             * @default 0
+             */
             total_billed_gb_hours: number;
+            /**
+             * Storage Billing Complete
+             * @default false
+             */
+            storage_billing_complete: boolean;
+            /** Storage Billing Provenance */
+            storage_billing_provenance?: string[];
+            /**
+             * Live Billed Gb Hours
+             * @default 0
+             */
+            live_billed_gb_hours: number;
+            /**
+             * Deleted Billed Gb Hours
+             * @default 0
+             */
+            deleted_billed_gb_hours: number;
+            /**
+             * Minimum Billed Gb Hours
+             * @default 0
+             */
+            minimum_billed_gb_hours: number;
+            /** Storage Intervals */
+            storage_intervals?: components["schemas"]["StorageBillingInterval"][];
+            /** Observed At */
+            observed_at?: string | null;
             /**
              * Archive Bytes
              * @default 0
@@ -8516,6 +7315,35 @@ export interface components {
              * @default 0
              */
             regular_log_bytes: number;
+            /**
+             * Processed Request Bytes
+             * @default 0
+             */
+            processed_request_bytes: number;
+            /**
+             * Processed Rum Bytes
+             * @default 0
+             */
+            processed_rum_bytes: number;
+            /**
+             * Processed Objects
+             * @default 0
+             */
+            processed_objects: number;
+            /**
+             * Raw Logs Deleted
+             * @default true
+             */
+            raw_logs_deleted: boolean;
+            /** Compute Requests */
+            compute_requests?: number | null;
+            /** Compute Vcpu Ms */
+            compute_vcpu_ms?: number | null;
+            /** Compute Billed Vcpu Ms */
+            compute_billed_vcpu_ms?: number | null;
+            /** Kv Ops */
+            kv_ops?: number | null;
+            incurred?: components["schemas"]["IncurredCostSummary"] | null;
         };
         /**
          * CustomCard
@@ -8555,11 +7383,11 @@ export interface components {
              */
             origin_log_frequency: "all" | "miss_pass";
             /**
-             * Duckdb Type
+             * Sql Type
              * @default VARCHAR
              * @enum {string}
              */
-            duckdb_type: "VARCHAR" | "INTEGER" | "BIGINT" | "DOUBLE" | "BOOLEAN";
+            sql_type: "VARCHAR" | "INTEGER" | "BIGINT" | "DOUBLE" | "BOOLEAN";
             /**
              * Value Type
              * @default string
@@ -8623,11 +7451,11 @@ export interface components {
              */
             origin_log_frequency: "all" | "miss_pass";
             /**
-             * Duckdb Type
+             * Sql Type
              * @default VARCHAR
              * @enum {string}
              */
-            duckdb_type: "VARCHAR" | "INTEGER" | "BIGINT" | "DOUBLE" | "BOOLEAN";
+            sql_type: "VARCHAR" | "INTEGER" | "BIGINT" | "DOUBLE" | "BOOLEAN";
             /**
              * Value Type
              * @default string
@@ -8709,8 +7537,8 @@ export interface components {
             collection_stage?: ("edge" | "origin" | "deliver") | null;
             /** Origin Log Frequency */
             origin_log_frequency?: ("all" | "miss_pass") | null;
-            /** Duckdb Type */
-            duckdb_type?: ("VARCHAR" | "INTEGER" | "BIGINT" | "DOUBLE" | "BOOLEAN") | null;
+            /** Sql Type */
+            sql_type?: ("VARCHAR" | "INTEGER" | "BIGINT" | "DOUBLE" | "BOOLEAN") | null;
             /** Value Type */
             value_type?: ("string" | "numeric" | "boolean" | "ip" | "url") | null;
             /** Bytes Estimate */
@@ -8837,58 +7665,6 @@ export interface components {
             api_call_debug_visibility?: string | null;
         };
         /**
-         * DebugStateResponse
-         * @description ``GET /api/debug/state``.
-         */
-        DebugStateResponse: {
-            /** Debug Responses Enabled */
-            debug_responses_enabled: boolean;
-        } & {
-            [key: string]: unknown;
-        };
-        /** DuckdbRecycleResponse */
-        DuckdbRecycleResponse: {
-            /** Ok */
-            ok: boolean;
-            /** Status */
-            status: string;
-            /** Reason */
-            reason?: string | null;
-            /** Rss Mb */
-            rss_mb?: number | null;
-            /** Threshold Mb */
-            threshold_mb?: number | null;
-            /** Detail */
-            detail?: string | null;
-            /** Rss Before Mb */
-            rss_before_mb?: number | null;
-            /** Rss After Mb */
-            rss_after_mb?: number | null;
-            /** Freed Mb */
-            freed_mb?: number | null;
-        } & {
-            [key: string]: unknown;
-        };
-        /** DuckdbStatusResponse */
-        DuckdbStatusResponse: {
-            /** Ok */
-            ok: boolean;
-            /** Memory */
-            memory?: {
-                [key: string]: unknown;
-            } | null;
-            /** Barrier */
-            barrier?: {
-                [key: string]: unknown;
-            } | null;
-            /** Pools */
-            pools?: unknown;
-            /** Retired Pools */
-            retired_pools?: unknown;
-        } & {
-            [key: string]: unknown;
-        };
-        /**
          * ErrorDetail
          * @description Inner detail object for the canonical error envelope.
          *
@@ -8935,6 +7711,8 @@ export interface components {
             items: components["schemas"]["InsightItem_ErrorSpikesMeta_"][];
             /** Category */
             category?: string | null;
+            /** Placeholder */
+            placeholder?: boolean | null;
         };
         /** ErrorSpikesMeta */
         ErrorSpikesMeta: {
@@ -8950,24 +7728,36 @@ export interface components {
             [key: string]: unknown;
         };
         /**
-         * ExpireSnapshotsResponse
-         * @description Outcome and counters from ``POST /admin/expire-snapshots/{service_id}``.
+         * FastlyReportedMetrics
+         * @description Fastly Platform Metrics totals beside logs for the same closed UTC hours.
          */
-        ExpireSnapshotsResponse: {
-            /** Status */
-            status?: string | null;
-            /** Service Id */
-            service_id?: string | null;
-            /** Summary */
-            summary?: string | null;
-            /** Retention Deleted Rows */
-            retention_deleted_rows?: number | null;
-            /** Snapshots Expired */
-            snapshots_expired?: number | null;
-            /** Files Unlinked */
-            files_unlinked?: number | null;
-            /** Error */
-            error?: string | null;
+        FastlyReportedMetrics: {
+            /** Window Start */
+            window_start: string;
+            /** Window End */
+            window_end: string;
+            /** Requests */
+            requests: number;
+            /** Bandwidth Bytes */
+            bandwidth_bytes: number;
+            /** Hit Requests */
+            hit_requests: number;
+            /** Origin Offload Pct */
+            origin_offload_pct?: number | null;
+            /**
+             * Sample Rate
+             * @default 100
+             */
+            sample_rate: number;
+            /**
+             * Edge Only
+             * @default false
+             */
+            edge_only: boolean;
+            /** Logged Requests */
+            logged_requests: number;
+            /** Logged Bandwidth Bytes */
+            logged_bandwidth_bytes: number;
         } & {
             [key: string]: unknown;
         };
@@ -9053,7 +7843,7 @@ export interface components {
              * @default include
              * @enum {string}
              */
-            mode: "include" | "exclude";
+            mode: "include" | "exclude" | "~" | "!~" | ">" | "<" | ">=" | "<=";
             /**
              * Values
              * @default []
@@ -9086,15 +7876,6 @@ export interface components {
         HTTPValidationError: {
             /** Detail */
             detail?: components["schemas"]["ValidationError"][];
-        };
-        /** HealthCeleryStats */
-        HealthCeleryStats: {
-            /** Queue Depth */
-            queue_depth: number;
-            /** Active Workers */
-            active_workers: number;
-            /** Broker Reachable */
-            broker_reachable: boolean;
         };
         /**
          * HealthConfigBackup
@@ -9157,7 +7938,7 @@ export interface components {
         };
         /**
          * HealthHighScale
-         * @description High-scale-only health block; absent from the payload in standard mode.
+         * @description High-scale health block (disk guard and topology profile).
          */
         HealthHighScale: {
             disk?: components["schemas"]["HealthHighScaleDisk"] | null;
@@ -9283,11 +8064,10 @@ export interface components {
          * @description One-shot health snapshot served by ``GET /api/admin/health-snapshot``.
          *
          *     The endpoint synthesises independent sub-system probes (load / memory /
-         *     per-mount disk / in-flight runs / per-service compaction / DuckDB pool
-         *     waits / scheduler-liveness / recent cron failures). Any individual probe
-         *     that fails returns the null sentinel of its slot rather than failing the
-         *     whole response, so the UI can render partial data when one subsystem is
-         *     sick.
+         *     per-mount disk / in-flight runs / scheduler-liveness / recent cron
+         *     failures). Any individual probe that fails returns the null sentinel of its
+         *     slot rather than failing the whole response, so the UI can render partial
+         *     data when one subsystem is sick.
          */
         HealthSnapshotResponse: {
             load?: components["schemas"]["HealthLoadAverages"] | null;
@@ -9298,14 +8078,6 @@ export interface components {
             root_disk?: components["schemas"]["HealthDiskStats"] | null;
             /** In Flight Runs */
             in_flight_runs?: components["schemas"]["HealthInFlightRun"][];
-            /** Compaction */
-            compaction?: {
-                [key: string]: components["schemas"]["CompactionStatsResponse"] | null;
-            };
-            /** Pool Wait */
-            pool_wait?: {
-                [key: string]: unknown;
-            }[];
             /** Scheduler Last Tick Age S */
             scheduler_last_tick_age_s?: number | null;
             /** Recent Cron Failures */
@@ -9321,7 +8093,6 @@ export interface components {
             fos?: {
                 [key: string]: components["schemas"]["HealthFosProbe"];
             } | null;
-            celery?: components["schemas"]["HealthCeleryStats"] | null;
             high_scale?: components["schemas"]["HealthHighScale"] | null;
         };
         /** HighScale5xxInsightCard */
@@ -9343,337 +8114,12 @@ export interface components {
             items: components["schemas"]["InsightItem_HighScale5xxMeta_"][];
             /** Category */
             category?: string | null;
+            /** Placeholder */
+            placeholder?: boolean | null;
         };
         /** HighScale5xxMeta */
         HighScale5xxMeta: {
             [key: string]: unknown;
-        };
-        /** HighScaleAggregateRequest */
-        HighScaleAggregateRequest: {
-            /**
-             * Domain
-             * @default request
-             * @enum {string}
-             */
-            domain: "request" | "rum_vitals" | "rum_errors" | "cmcd";
-            /** Dimension */
-            dimension?: string | null;
-            /** Start Time */
-            start_time?: string | null;
-            /** End Time */
-            end_time?: string | null;
-        };
-        /** HighScaleAggregateResponse */
-        HighScaleAggregateResponse: {
-            /** Debug Queries */
-            _debug_queries?: components["schemas"]["DebugQuery"][];
-            /** Debug Calls */
-            _debug_calls?: components["schemas"]["DebugCall"][];
-            /** Debug Sqlite */
-            _debug_sqlite?: {
-                [key: string]: unknown;
-            }[];
-            /** Debug Postgres */
-            _debug_postgres?: {
-                [key: string]: unknown;
-            }[];
-            /**
-             * Is Cached
-             * @default false
-             */
-            _is_cached: boolean;
-            _response_cache?: components["schemas"]["ResponseCacheObservation"] | null;
-            /** Section Timings */
-            _section_timings?: components["schemas"]["SectionTimingEntry"][];
-            /** Service Id */
-            service_id: string;
-            /** Domain */
-            domain: string;
-            /** Dimension */
-            dimension: string;
-            /** Request Count */
-            request_count: number;
-            /** Top Values */
-            top_values: components["schemas"]["HighScaleAggregateValue"][];
-            /** Coverage */
-            coverage: number;
-            /** Freshness Lag Seconds */
-            freshness_lag_seconds: number;
-            /** Exact */
-            exact: boolean;
-            /** Approximation Error */
-            approximation_error: number | null;
-        };
-        /** HighScaleAggregateValue */
-        HighScaleAggregateValue: {
-            /** Value */
-            value: string;
-            /** Count */
-            count: number;
-        };
-        /** HighScaleExportCancelResponse */
-        HighScaleExportCancelResponse: {
-            /** Debug Queries */
-            _debug_queries?: components["schemas"]["DebugQuery"][];
-            /** Debug Calls */
-            _debug_calls?: components["schemas"]["DebugCall"][];
-            /** Debug Sqlite */
-            _debug_sqlite?: {
-                [key: string]: unknown;
-            }[];
-            /** Debug Postgres */
-            _debug_postgres?: {
-                [key: string]: unknown;
-            }[];
-            /**
-             * Is Cached
-             * @default false
-             */
-            _is_cached: boolean;
-            _response_cache?: components["schemas"]["ResponseCacheObservation"] | null;
-            /** Section Timings */
-            _section_timings?: components["schemas"]["SectionTimingEntry"][];
-            /** Export Id */
-            export_id: string;
-            /** Service Id */
-            service_id: string;
-            /**
-             * State
-             * @enum {string}
-             */
-            state: "queued" | "running" | "completed" | "cancelled" | "failed" | "expired";
-            /** Rows Written */
-            rows_written: number;
-            /** Bytes Written */
-            bytes_written: number;
-            /** Error */
-            error: string | null;
-            /** Cancelled */
-            cancelled: boolean;
-        };
-        /** HighScaleExportRequest */
-        HighScaleExportRequest: {
-            /** Start Time */
-            start_time?: string | null;
-            /** End Time */
-            end_time?: string | null;
-            /**
-             * Limit
-             * @default 500
-             */
-            limit: number;
-            /** Cursor */
-            cursor?: string | null;
-            /** Status */
-            status?: string | number | null;
-            /**
-             * Domain
-             * @default request
-             * @enum {string}
-             */
-            domain: "request" | "rum_vitals" | "rum_errors" | "cmcd";
-            /** Pop */
-            pop?: string | null;
-            /** Country */
-            country?: string | null;
-            /** Batch Id */
-            batch_id?: string | null;
-            /**
-             * Emulate Standard
-             * @default false
-             */
-            emulate_standard: boolean;
-        };
-        /** HighScaleExportResponse */
-        HighScaleExportResponse: {
-            /** Debug Queries */
-            _debug_queries?: components["schemas"]["DebugQuery"][];
-            /** Debug Calls */
-            _debug_calls?: components["schemas"]["DebugCall"][];
-            /** Debug Sqlite */
-            _debug_sqlite?: {
-                [key: string]: unknown;
-            }[];
-            /** Debug Postgres */
-            _debug_postgres?: {
-                [key: string]: unknown;
-            }[];
-            /**
-             * Is Cached
-             * @default false
-             */
-            _is_cached: boolean;
-            _response_cache?: components["schemas"]["ResponseCacheObservation"] | null;
-            /** Section Timings */
-            _section_timings?: components["schemas"]["SectionTimingEntry"][];
-            /** Export Id */
-            export_id: string;
-            /** Service Id */
-            service_id: string;
-            /**
-             * State
-             * @enum {string}
-             */
-            state: "queued" | "running" | "completed" | "cancelled" | "failed" | "expired";
-            /** Rows Written */
-            rows_written: number;
-            /** Bytes Written */
-            bytes_written: number;
-            /** Error */
-            error: string | null;
-        };
-        /** HighScaleHistoricalJobCancelResponse */
-        HighScaleHistoricalJobCancelResponse: {
-            /** Debug Queries */
-            _debug_queries?: components["schemas"]["DebugQuery"][];
-            /** Debug Calls */
-            _debug_calls?: components["schemas"]["DebugCall"][];
-            /** Debug Sqlite */
-            _debug_sqlite?: {
-                [key: string]: unknown;
-            }[];
-            /** Debug Postgres */
-            _debug_postgres?: {
-                [key: string]: unknown;
-            }[];
-            /**
-             * Is Cached
-             * @default false
-             */
-            _is_cached: boolean;
-            _response_cache?: components["schemas"]["ResponseCacheObservation"] | null;
-            /** Section Timings */
-            _section_timings?: components["schemas"]["SectionTimingEntry"][];
-            /** Job Id */
-            job_id: string;
-            /** Cancelled */
-            cancelled: boolean;
-        };
-        /** HighScaleHistoricalJobResponse */
-        HighScaleHistoricalJobResponse: {
-            /** Debug Queries */
-            _debug_queries?: components["schemas"]["DebugQuery"][];
-            /** Debug Calls */
-            _debug_calls?: components["schemas"]["DebugCall"][];
-            /** Debug Sqlite */
-            _debug_sqlite?: {
-                [key: string]: unknown;
-            }[];
-            /** Debug Postgres */
-            _debug_postgres?: {
-                [key: string]: unknown;
-            }[];
-            /**
-             * Is Cached
-             * @default false
-             */
-            _is_cached: boolean;
-            _response_cache?: components["schemas"]["ResponseCacheObservation"] | null;
-            /** Section Timings */
-            _section_timings?: components["schemas"]["SectionTimingEntry"][];
-            /** Job Id */
-            job_id: string;
-            /**
-             * State
-             * @enum {string}
-             */
-            state: "queued" | "running" | "completed" | "cancelled" | "failed" | "expired";
-            /** Rows */
-            rows: {
-                [key: string]: unknown;
-            }[];
-            /** Row Count */
-            row_count: number;
-            /** Output Bytes */
-            output_bytes: number;
-            /** Truncated */
-            truncated: boolean;
-            /** Error */
-            error: string | null;
-            /**
-             * Created At
-             * Format: date-time
-             */
-            created_at: string;
-            /**
-             * Expires At
-             * Format: date-time
-             */
-            expires_at: string;
-            /** Terminal At */
-            terminal_at: string | null;
-        };
-        /** HighScaleQueryPlanResponse */
-        HighScaleQueryPlanResponse: {
-            /** Tier */
-            tier: string;
-            /** Sources */
-            sources: string[];
-            /** Queued */
-            queued: boolean;
-            /** Bounded */
-            bounded: boolean;
-            /** Max Rows */
-            max_rows: number;
-            /** Reason */
-            reason: string;
-        };
-        /** HighScaleQueryRequest */
-        HighScaleQueryRequest: {
-            /**
-             * Domain
-             * @default request
-             * @enum {string}
-             */
-            domain: "request" | "rum_vitals" | "rum_errors" | "cmcd";
-            /** Start Time */
-            start_time?: string | null;
-            /** End Time */
-            end_time?: string | null;
-            /**
-             * Limit
-             * @default 500
-             */
-            limit: number;
-            /** Cursor */
-            cursor?: string | null;
-        };
-        /** HighScaleQueryResponse */
-        HighScaleQueryResponse: {
-            /** Debug Queries */
-            _debug_queries?: components["schemas"]["DebugQuery"][];
-            /** Debug Calls */
-            _debug_calls?: components["schemas"]["DebugCall"][];
-            /** Debug Sqlite */
-            _debug_sqlite?: {
-                [key: string]: unknown;
-            }[];
-            /** Debug Postgres */
-            _debug_postgres?: {
-                [key: string]: unknown;
-            }[];
-            /**
-             * Is Cached
-             * @default false
-             */
-            _is_cached: boolean;
-            _response_cache?: components["schemas"]["ResponseCacheObservation"] | null;
-            /** Section Timings */
-            _section_timings?: components["schemas"]["SectionTimingEntry"][];
-            /** Service Id */
-            service_id: string;
-            /** Domain */
-            domain: string;
-            plan: components["schemas"]["HighScaleQueryPlanResponse"];
-            /** Rows */
-            rows: {
-                [key: string]: unknown;
-            }[] | null;
-            /** Next Cursor */
-            next_cursor: string | null;
-            metadata: components["schemas"]["QueryResponseMetadataResponse"] | null;
-            /** Job Id */
-            job_id: string | null;
         };
         /** HighScaleRequestFactRequest */
         HighScaleRequestFactRequest: {
@@ -9734,90 +8180,60 @@ export interface components {
             /** Next Cursor */
             next_cursor: string | null;
         };
-        /**
-         * HighScaleRetentionRecommendationResponse
-         * @description Advisory hot/warm retention for one service (never applied automatically).
-         *
-         *     ``effective_retention_days`` is the explicit per-service
-         *     ``provisioning.cron_sync.data_retention_days`` whenever one is set
-         *     (``source="override"``; ``null`` when it is ``0``, meaning keep forever),
-         *     otherwise the recommended warm window (``source="recommendation"``).
-         */
-        HighScaleRetentionRecommendationResponse: {
-            /** Debug Queries */
-            _debug_queries?: components["schemas"]["DebugQuery"][];
-            /** Debug Calls */
-            _debug_calls?: components["schemas"]["DebugCall"][];
-            /** Debug Sqlite */
-            _debug_sqlite?: {
-                [key: string]: unknown;
-            }[];
-            /** Debug Postgres */
-            _debug_postgres?: {
-                [key: string]: unknown;
-            }[];
-            /**
-             * Is Cached
-             * @default false
-             */
-            _is_cached: boolean;
-            _response_cache?: components["schemas"]["ResponseCacheObservation"] | null;
-            /** Section Timings */
-            _section_timings?: components["schemas"]["SectionTimingEntry"][];
+        /** HighScaleRestoreFromFosRequest */
+        HighScaleRestoreFromFosRequest: {
             /** Service Id */
             service_id: string;
-            /** Recommended Hot Days */
-            recommended_hot_days: number;
-            /** Recommended Warm Days */
-            recommended_warm_days: number;
-            /** Reasoning */
-            reasoning: string;
-            /** Volume Total Bytes */
-            volume_total_bytes: number;
+            /** Bucket */
+            bucket: string;
+            /** Region */
+            region: string;
             /**
-             * Volume Total Source
-             * @enum {string}
+             * Prefix
+             * @default
              */
-            volume_total_source: "request" | "sampled";
-            /** Explicit Retention Days */
-            explicit_retention_days?: number | null;
-            /** Effective Retention Days */
-            effective_retention_days?: number | null;
+            prefix: string;
             /**
-             * Source
-             * @enum {string}
+             * Archive Prefix
+             * @default high-scale/archive
              */
-            source: "override" | "recommendation";
+            archive_prefix: string;
+            /** Fastly Api Key */
+            fastly_api_key: string;
+            /**
+             * Restore Serving State
+             * @default true
+             */
+            restore_serving_state: boolean;
         };
-        /** HighScaleRumFactResponse */
-        HighScaleRumFactResponse: {
-            /** Debug Queries */
-            _debug_queries?: components["schemas"]["DebugQuery"][];
-            /** Debug Calls */
-            _debug_calls?: components["schemas"]["DebugCall"][];
-            /** Debug Sqlite */
-            _debug_sqlite?: {
-                [key: string]: unknown;
-            }[];
-            /** Debug Postgres */
-            _debug_postgres?: {
-                [key: string]: unknown;
-            }[];
+        /** HighScaleRestoreFromFosResponse */
+        HighScaleRestoreFromFosResponse: {
             /**
-             * Is Cached
-             * @default false
+             * Status
+             * @default ok
+             * @constant
              */
-            _is_cached: boolean;
-            _response_cache?: components["schemas"]["ResponseCacheObservation"] | null;
-            /** Section Timings */
-            _section_timings?: components["schemas"]["SectionTimingEntry"][];
-            /** Rows */
-            rows: {
-                [key: string]: unknown;
-            }[];
-            metadata: components["schemas"]["QueryResponseMetadataResponse"];
-            /** Next Cursor */
-            next_cursor: string | null;
+            status: "ok";
+            /** Service Id */
+            service_id: string;
+            /** Dr State Restored */
+            dr_state_restored: boolean;
+            /** Views Restored */
+            views_restored: number;
+            /** Alerts Restored */
+            alerts_restored: number;
+            /** Scoring Labels Restored */
+            scoring_labels_restored: number;
+            /** Audit Logs Restored */
+            audit_logs_restored: number;
+            /** Manifests Registered */
+            manifests_registered: number;
+            /** Domains Rebuilt */
+            domains_rebuilt: {
+                [key: string]: {
+                    [key: string]: unknown;
+                };
+            };
         };
         /** HistoryObservation */
         HistoryObservation: {
@@ -9898,6 +8314,8 @@ export interface components {
             items: components["schemas"]["InsightItem_Http3FallbackMeta_"][];
             /** Category */
             category?: string | null;
+            /** Placeholder */
+            placeholder?: boolean | null;
         };
         /** Http3FallbackMeta */
         Http3FallbackMeta: {
@@ -10025,6 +8443,8 @@ export interface components {
             items: components["schemas"]["InsightItem_ImageOptimizationOpportunitiesMeta_"][];
             /** Category */
             category?: string | null;
+            /** Placeholder */
+            placeholder?: boolean | null;
         };
         /** ImageOptimizationOpportunitiesMeta */
         ImageOptimizationOpportunitiesMeta: {
@@ -10060,6 +8480,8 @@ export interface components {
             items: components["schemas"]["InsightItem_ImpossibleDistanceMeta_"][];
             /** Category */
             category?: string | null;
+            /** Placeholder */
+            placeholder?: boolean | null;
         };
         /** ImpossibleDistanceMeta */
         ImpossibleDistanceMeta: {
@@ -10116,6 +8538,40 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        /** IncurredCostLine */
+        IncurredCostLine: {
+            /** Id */
+            id: string;
+            /** Label */
+            label: string;
+            /** Usd */
+            usd?: number | null;
+            /** Detail */
+            detail: string;
+            /**
+             * Source
+             * @enum {string}
+             */
+            source: "fastly" | "logged" | "none";
+            /** Parts */
+            parts?: components["schemas"]["IncurredCostPart"][] | null;
+        };
+        /** IncurredCostPart */
+        IncurredCostPart: {
+            /** Label */
+            label: string;
+            /** Usd */
+            usd: number;
+        };
+        /** IncurredCostSummary */
+        IncurredCostSummary: {
+            /** Total */
+            total: number;
+            /** Lines */
+            lines: components["schemas"]["IncurredCostLine"][];
+            /** Telemetryusd */
+            telemetryUsd?: number | null;
+        };
         /**
          * IngestCatchupStatus
          * @description How far behind ingest is from the wallclock — derived from the
@@ -10161,17 +8617,12 @@ export interface components {
              * @default 0
              */
             affected: number;
-            /**
-             * Dispatched
-             * @default 0
-             */
-            dispatched: number;
         } & {
             [key: string]: unknown;
         };
         /**
          * IngestLedgerEntry
-         * @description Single row from ``ingest_ledger`` exposed on ``/api/admin/celery/ledger``.
+         * @description Single row from ``ingest_ledger`` exposed on ``/api/admin/ingest/ledger``.
          */
         IngestLedgerEntry: {
             /** Service Id */
@@ -10228,6 +8679,23 @@ export interface components {
             items: components["schemas"]["IngestLedgerEntry"][];
             /** Total */
             total: number;
+        } & {
+            [key: string]: unknown;
+        };
+        /**
+         * IngestStatusResponse
+         * @description ``ledger`` is ``{ingest_ledger.status: count}`` summed across services,
+         *     so it keeps open string keys.
+         */
+        IngestStatusResponse: {
+            /** Ledger */
+            ledger?: {
+                [key: string]: number;
+            } | null;
+            /** Inprocess Schedules */
+            inprocess_schedules?: components["schemas"]["InProcessScheduleEntry"][] | null;
+            /** Inprocess Active Runs */
+            inprocess_active_runs?: components["schemas"]["InProcessActiveRun"][] | null;
         } & {
             [key: string]: unknown;
         };
@@ -11675,6 +10143,8 @@ export interface components {
              * @default false
              */
             force_refresh: boolean;
+            /** Clamp End */
+            clamp_end?: string | null;
         };
         /** InsightsResponse */
         InsightsResponse: {
@@ -11714,6 +10184,109 @@ export interface components {
             window_hours: number;
             /** Baseline Hours */
             baseline_hours: number;
+            /**
+             * Window Total Requests
+             * @default 0
+             */
+            window_total_requests: number;
+            /**
+             * Approx
+             * @default false
+             */
+            _approx: boolean;
+            /** Approx Note */
+            _approx_note?: string | null;
+            /** Sampling */
+            sampling?: {
+                [key: string]: unknown;
+            } | null;
+            /** Estimates */
+            estimates?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Pending
+             * @default false
+             */
+            pending: boolean;
+            /**
+             * Refreshing
+             * @default false
+             */
+            refreshing: boolean;
+            /** Refresh Error */
+            refresh_error?: string | null;
+        };
+        /** InsightsRollupMigrationStatus */
+        InsightsRollupMigrationStatus: {
+            /** Service Id */
+            service_id: string;
+            /** Migration Id */
+            migration_id: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "pending" | "running" | "monitoring" | "failed";
+            /**
+             * Cursor Hour
+             * Format: date-time
+             */
+            cursor_hour: string;
+            /**
+             * Audit Hour
+             * Format: date-time
+             */
+            audit_hour: string;
+            /**
+             * Next Run At
+             * Format: date-time
+             */
+            next_run_at: string;
+            /** Initial Completed At */
+            initial_completed_at?: string | null;
+            /** Audit Completed At */
+            audit_completed_at?: string | null;
+            /** Rollback Until */
+            rollback_until?: string | null;
+            /** Next Full Audit At */
+            next_full_audit_at?: string | null;
+            /** Membership Version */
+            membership_version?: string | null;
+            /** Frontier Generation */
+            frontier_generation?: number | null;
+            /** Settled Through */
+            settled_through?: string | null;
+            /** Settled Watermark Generation */
+            settled_watermark_generation?: number | null;
+            /** Source Frontier Through */
+            source_frontier_through?: string | null;
+            /** Source Frontier Generation */
+            source_frontier_generation?: number | null;
+            /** V1 Mv Retired At */
+            v1_mv_retired_at?: string | null;
+            /** V1 Table Retired At */
+            v1_table_retired_at?: string | null;
+            /** Retirement Status */
+            retirement_status?: ("pending" | "running" | "monitoring" | "failed") | null;
+            /** Retirement Last Error */
+            retirement_last_error?: string | null;
+            /** Lease Owner */
+            lease_owner?: string | null;
+            /** Lease Until */
+            lease_until?: string | null;
+            /** Lease Generation */
+            lease_generation: number;
+            /** Hours Scanned */
+            hours_scanned: number;
+            /** Hours Changed */
+            hours_changed: number;
+            /** Last Error */
+            last_error?: string | null;
+            /** Run Hours Scanned */
+            run_hours_scanned: number;
+            /** Run Hours Changed */
+            run_hours_changed: number;
         };
         /**
          * InviteMutationAck
@@ -11755,6 +10328,8 @@ export interface components {
             ip_whitelist?: string | null;
             /** Service Ids */
             service_ids?: string[];
+            /** Role */
+            role?: string | null;
             pii_policy?: components["schemas"]["PiiPolicyPayload"] | null;
             /** Query Window Hours */
             query_window_hours?: number | null;
@@ -11795,6 +10370,7 @@ export interface components {
             expires_at?: string | null;
             /** Ip Whitelist */
             ip_whitelist?: string | null;
+            role?: components["schemas"]["ProductRole"] | null;
             pii_policy?: components["schemas"]["PiiPolicyPayload"] | null;
             /** Query Window Hours */
             query_window_hours?: number | null;
@@ -11885,6 +10461,8 @@ export interface components {
             items: components["schemas"]["InsightItem_LatencyRegressionMeta_"][];
             /** Category */
             category?: string | null;
+            /** Placeholder */
+            placeholder?: boolean | null;
         };
         /** LatencyRegressionMeta */
         LatencyRegressionMeta: {
@@ -11912,40 +10490,6 @@ export interface components {
             limit?: number | null;
             /** Message */
             message?: string | null;
-        } & {
-            [key: string]: unknown;
-        };
-        /**
-         * LocalCompactNowResponse
-         * @description ``compact_local_partitions`` result dict.
-         */
-        LocalCompactNowResponse: {
-            /** Partitions Scanned */
-            partitions_scanned?: number | null;
-            /** Partitions Compacted */
-            partitions_compacted?: number | null;
-            /** Files Merged */
-            files_merged?: number | null;
-            /** Files Removed */
-            files_removed?: number | null;
-            /** Bytes Before */
-            bytes_before?: number | null;
-            /** Bytes After */
-            bytes_after?: number | null;
-            /** Daily Rollups */
-            daily_rollups?: number | null;
-            /** Weekly Rollups */
-            weekly_rollups?: number | null;
-            /** Active Hour Skipped */
-            active_hour_skipped?: boolean | null;
-            /** Stale Tmp Removed */
-            stale_tmp_removed?: number | null;
-            /** Errors */
-            errors?: string[] | null;
-            /** Duration Ms */
-            duration_ms?: number | null;
-            /** Dry Run */
-            dry_run?: boolean | null;
         } & {
             [key: string]: unknown;
         };
@@ -12023,9 +10567,9 @@ export interface components {
          *     Sibling of ``SyncStatusResponse`` but strips every field that the
          *     middleware blocks ``/api/sync-status`` for an analyst over: no
          *     ``ngwaf_workspace_id``, no ``active_run``, no cron task state, no
-         *     DuckDB size, no storage mode. Just the two timestamps the
-         *     FilterBar needs to snap its range, plus a ``configured`` flag so
-         *     the frontend can short-circuit when a service has no source.
+         *     storage mode. Just the two timestamps the FilterBar needs to snap
+         *     its range, plus a ``configured`` flag so the frontend can
+         *     short-circuit when a service has no source.
          */
         LogExtentsResponse: {
             /** Earliest Log At */
@@ -12058,30 +10602,6 @@ export interface components {
              */
             configured: boolean;
         };
-        /** LogFieldAuditFeature */
-        LogFieldAuditFeature: {
-            /** Name */
-            name: string;
-            /** Required Fields */
-            required_fields: string[];
-            /** Status */
-            status: string;
-            /** Missing Fields */
-            missing_fields: string[];
-        } & {
-            [key: string]: unknown;
-        };
-        /** LogFieldAuditResponse */
-        LogFieldAuditResponse: {
-            /** Service Id */
-            service_id: string;
-            /** Enabled Fields */
-            enabled_fields: string[];
-            /** Features */
-            features: components["schemas"]["LogFieldAuditFeature"][];
-        } & {
-            [key: string]: unknown;
-        };
         /** LogFieldCatalogEntry */
         LogFieldCatalogEntry: {
             /** Id */
@@ -12092,8 +10612,8 @@ export interface components {
             label: string;
             /** Description */
             description: string;
-            /** Duckdb Type */
-            duckdb_type: string;
+            /** Sql Type */
+            sql_type: string;
             /** Typical Bytes */
             typical_bytes?: number | null;
             /** Required By */
@@ -12195,6 +10715,8 @@ export interface components {
         };
         /** LogFieldsConfig */
         LogFieldsConfig: {
+            /** Preset */
+            preset?: string | null;
             /** Groups */
             groups?: string[];
             /** Field Overrides */
@@ -12240,27 +10762,6 @@ export interface components {
             /** Estimate */
             estimate: number;
             line_budget_warning?: components["schemas"]["LineBudgetWarning"] | null;
-        };
-        /** LogFieldsUpdateRequest */
-        LogFieldsUpdateRequest: {
-            log_fields: components["schemas"]["LogFieldsConfig"];
-        };
-        /**
-         * LogFieldsUpdateResponse
-         * @description POST /services/{id}/log-fields — no-change branch carries
-         *     ``message``; the applied branch carries ``estimate`` +
-         *     ``line_budget_warning`` (the ``waf_warning``-shaped dict, or null).
-         */
-        LogFieldsUpdateResponse: {
-            /** Ok */
-            ok?: boolean | null;
-            /** Message */
-            message?: string | null;
-            /** Estimate */
-            estimate?: number | null;
-            line_budget_warning?: components["schemas"]["LineBudgetWarning"] | null;
-        } & {
-            [key: string]: unknown;
         };
         /**
          * LogFormatHistoryEntry
@@ -12340,6 +10841,13 @@ export interface components {
             version?: number | string | null;
             cmcd?: components["schemas"]["CmcdSettingsResponse"] | null;
         };
+        /**
+         * LoggingSettingsUpdateBody
+         * @description Optional JSON body for ``POST /api/services/{service_id}/logging-settings/update``.
+         */
+        LoggingSettingsUpdateBody: {
+            log_fields?: components["schemas"]["LogFieldsConfig"] | null;
+        };
         /** LowAndSlowInsightCard */
         LowAndSlowInsightCard: {
             /**
@@ -12359,6 +10867,8 @@ export interface components {
             items: components["schemas"]["InsightItem_LowAndSlowMeta_"][];
             /** Category */
             category?: string | null;
+            /** Placeholder */
+            placeholder?: boolean | null;
         };
         /** LowAndSlowMeta */
         LowAndSlowMeta: {
@@ -12394,6 +10904,46 @@ export interface components {
             country: string;
             /** Count */
             count: number;
+        };
+        /** McpError */
+        McpError: {
+            /** Code */
+            code: number;
+            /** Message */
+            message: string;
+            /** Data */
+            data?: unknown | null;
+        };
+        /** McpJsonRpcRequest */
+        McpJsonRpcRequest: {
+            /**
+             * Jsonrpc
+             * @default 2.0
+             * @constant
+             */
+            jsonrpc: "2.0";
+            /** Method */
+            method: string;
+            /** Params */
+            params?: {
+                [key: string]: unknown;
+            } | null;
+            /** Id */
+            id?: string | number | null;
+        };
+        /** McpJsonRpcResponse */
+        McpJsonRpcResponse: {
+            /**
+             * Jsonrpc
+             * @default 2.0
+             * @constant
+             */
+            jsonrpc: "2.0";
+            /** Result */
+            result?: unknown | null;
+            error?: components["schemas"]["McpError"] | null;
+            /** Id */
+            id?: string | number | null;
         };
         /** MetadataRetentionResponse */
         MetadataRetentionResponse: {
@@ -12440,15 +10990,12 @@ export interface components {
             /** Db Path */
             db_path?: string | null;
             retention?: components["schemas"]["MetadataRetentionValues"] | null;
-            /** Ingested Files Locked */
-            ingested_files_locked?: boolean | null;
         } & {
             [key: string]: unknown;
         };
         /**
          * MetadataTableStat
-         * @description Per-table row count + estimated bytes (``None`` when SQLite lacks
-         *     the ``dbstat`` vtable).
+         * @description Per-table row count + estimated bytes.
          */
         MetadataTableStat: {
             /** Rows */
@@ -12477,6 +11024,8 @@ export interface components {
             items: components["schemas"]["InsightItem_MethodDriftMeta_"][];
             /** Category */
             category?: string | null;
+            /** Placeholder */
+            placeholder?: boolean | null;
         };
         /** MethodDriftMeta */
         MethodDriftMeta: {
@@ -12533,6 +11082,8 @@ export interface components {
             items: components["schemas"]["InsightItem_MetroDeliveryDegradationMeta_"][];
             /** Category */
             category?: string | null;
+            /** Placeholder */
+            placeholder?: boolean | null;
         };
         /** MetroDeliveryDegradationMeta */
         MetroDeliveryDegradationMeta: {
@@ -12548,24 +11099,6 @@ export interface components {
             };
         } & {
             [key: string]: unknown;
-        };
-        /**
-         * MutationStub
-         * @description Generic request body for Phase 0 mutation stubs.
-         */
-        MutationStub: {
-            /**
-             * Action
-             * @default
-             */
-            action: string;
-            /**
-             * Payload
-             * @default {}
-             */
-            payload: {
-                [key: string]: unknown;
-            };
         };
         /** NetworkAsnHealthInsightCard */
         NetworkAsnHealthInsightCard: {
@@ -12586,6 +11119,8 @@ export interface components {
             items: components["schemas"]["InsightItem_NetworkAsnHealthMeta_"][];
             /** Category */
             category?: string | null;
+            /** Placeholder */
+            placeholder?: boolean | null;
         };
         /** NetworkAsnHealthMeta */
         NetworkAsnHealthMeta: {
@@ -12679,6 +11214,18 @@ export interface components {
             _response_cache?: components["schemas"]["ResponseCacheObservation"] | null;
             /** Section Timings */
             _section_timings?: components["schemas"]["SectionTimingEntry"][];
+            /** Rollup */
+            rollup?: {
+                [key: string]: unknown;
+            } | null;
+            /** Raw Window */
+            raw_window?: {
+                [key: string]: string;
+            } | null;
+            /** Approx */
+            _approx?: boolean | null;
+            /** Approx Note */
+            _approx_note?: string | null;
             /** Component Observations */
             _component_observations?: {
                 [key: string]: components["schemas"]["BaseResponse"];
@@ -12767,6 +11314,18 @@ export interface components {
             _response_cache?: components["schemas"]["ResponseCacheObservation"] | null;
             /** Section Timings */
             _section_timings?: components["schemas"]["SectionTimingEntry"][];
+            /** Rollup */
+            rollup?: {
+                [key: string]: unknown;
+            } | null;
+            /** Raw Window */
+            raw_window?: {
+                [key: string]: string;
+            } | null;
+            /** Approx */
+            _approx?: boolean | null;
+            /** Approx Note */
+            _approx_note?: string | null;
             /**
              * Has Data
              * @default true
@@ -13038,6 +11597,18 @@ export interface components {
             _response_cache?: components["schemas"]["ResponseCacheObservation"] | null;
             /** Section Timings */
             _section_timings?: components["schemas"]["SectionTimingEntry"][];
+            /** Rollup */
+            rollup?: {
+                [key: string]: unknown;
+            } | null;
+            /** Raw Window */
+            raw_window?: {
+                [key: string]: string;
+            } | null;
+            /** Approx */
+            _approx?: boolean | null;
+            /** Approx Note */
+            _approx_note?: string | null;
             /** Available */
             available: boolean;
             /**
@@ -13110,6 +11681,8 @@ export interface components {
             items: components["schemas"]["InsightItem_NewAsnTrafficMeta_"][];
             /** Category */
             category?: string | null;
+            /** Placeholder */
+            placeholder?: boolean | null;
         };
         /** NewAsnTrafficMeta */
         NewAsnTrafficMeta: {
@@ -13143,6 +11716,8 @@ export interface components {
             items: components["schemas"]["InsightItem_NewCityTrafficMeta_"][];
             /** Category */
             category?: string | null;
+            /** Placeholder */
+            placeholder?: boolean | null;
         };
         /** NewCityTrafficMeta */
         NewCityTrafficMeta: {
@@ -13172,6 +11747,8 @@ export interface components {
             items: components["schemas"]["InsightItem_NewCountryTrafficMeta_"][];
             /** Category */
             category?: string | null;
+            /** Placeholder */
+            placeholder?: boolean | null;
         };
         /** NewCountryTrafficMeta */
         NewCountryTrafficMeta: {
@@ -13201,6 +11778,8 @@ export interface components {
             items: components["schemas"]["InsightItem_NewProbeUrlsMeta_"][];
             /** Category */
             category?: string | null;
+            /** Placeholder */
+            placeholder?: boolean | null;
         };
         /** NewProbeUrlsMeta */
         NewProbeUrlsMeta: {
@@ -13378,25 +11957,6 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
-        /**
-         * OptimizeNowResponse
-         * @description ``optimize_table`` result — success carries the rewrite counters,
-         *     the error branches carry ``error`` (+ ``files_rewritten: 0``).
-         */
-        OptimizeNowResponse: {
-            /** Files Rewritten */
-            files_rewritten?: number | null;
-            /** Files Added */
-            files_added?: number | null;
-            /** Eligible Partitions */
-            eligible_partitions?: number | null;
-            /** Partition Errors */
-            partition_errors?: string[] | null;
-            /** Error */
-            error?: string | null;
-        } & {
-            [key: string]: unknown;
-        };
         /** OriginAggregatesRequest */
         OriginAggregatesRequest: {
             /** Start Time */
@@ -13491,6 +12051,18 @@ export interface components {
              * @default 0
              */
             total: number;
+            /** Rollup */
+            rollup?: {
+                [key: string]: unknown;
+            } | null;
+            /** Raw Window */
+            raw_window?: {
+                [key: string]: string;
+            } | null;
+            /** Approx */
+            _approx?: boolean | null;
+            /** Approx Note */
+            _approx_note?: string | null;
             summary?: components["schemas"]["OriginSummarySection"];
             timeseries?: components["schemas"]["OriginTimeseriesSection"];
             slow_urls?: components["schemas"]["OriginSlowUrlsSection"];
@@ -13498,93 +12070,6 @@ export interface components {
             path_breakdown?: components["schemas"]["OriginPathBreakdownSection"];
             pop_latency?: components["schemas"]["OriginPopLatencySection"];
             ip_health?: components["schemas"]["OriginIpHealthSection"];
-        };
-        /** OriginDrilldownRequest */
-        OriginDrilldownRequest: {
-            /** Start Time */
-            start_time?: string | null;
-            /** End Time */
-            end_time?: string | null;
-            /**
-             * Filters
-             * @default {}
-             */
-            filters: {
-                [key: string]: components["schemas"]["FilterSpec"];
-            };
-            /**
-             * Dimension
-             * @default host
-             * @enum {string}
-             */
-            dimension: "host" | "shield_pop" | "datacenter" | "protocol" | "pop" | "oip";
-            /**
-             * Limit
-             * @default 30
-             */
-            limit: number;
-        };
-        /** OriginDrilldownResponse */
-        OriginDrilldownResponse: {
-            /** Debug Queries */
-            _debug_queries?: components["schemas"]["DebugQuery"][];
-            /** Debug Calls */
-            _debug_calls?: components["schemas"]["DebugCall"][];
-            /** Debug Sqlite */
-            _debug_sqlite?: {
-                [key: string]: unknown;
-            }[];
-            /** Debug Postgres */
-            _debug_postgres?: {
-                [key: string]: unknown;
-            }[];
-            /**
-             * Is Cached
-             * @default false
-             */
-            _is_cached: boolean;
-            _response_cache?: components["schemas"]["ResponseCacheObservation"] | null;
-            /** Section Timings */
-            _section_timings?: components["schemas"]["SectionTimingEntry"][];
-            /**
-             * Has Data
-             * @default false
-             */
-            has_data: boolean;
-            /**
-             * Total
-             * @default 0
-             */
-            total: number;
-            /**
-             * Dimension
-             * @default host
-             */
-            dimension: string;
-            /**
-             * Rows
-             * @default []
-             */
-            rows: components["schemas"]["OriginDrilldownRow"][];
-        };
-        /** OriginDrilldownRow */
-        OriginDrilldownRow: {
-            /** Key */
-            key: string;
-            /** Requests */
-            requests: number;
-            /** P50 Ms */
-            p50_ms?: number | null;
-            /** P95 Ms */
-            p95_ms?: number | null;
-            /** P99 Ms */
-            p99_ms?: number | null;
-            /** Error Rate */
-            error_rate: number;
-            /** Bytes */
-            bytes?: number | null;
-        } & {
-            [key: string]: unknown;
         };
         /** OriginErrorRateInsightCard */
         OriginErrorRateInsightCard: {
@@ -13605,6 +12090,8 @@ export interface components {
             items: components["schemas"]["InsightItem_OriginErrorRateMeta_"][];
             /** Category */
             category?: string | null;
+            /** Placeholder */
+            placeholder?: boolean | null;
         };
         /** OriginErrorRateMeta */
         OriginErrorRateMeta: {
@@ -13634,6 +12121,8 @@ export interface components {
             items: components["schemas"]["InsightItem_OriginIpFailureMeta_"][];
             /** Category */
             category?: string | null;
+            /** Placeholder */
+            placeholder?: boolean | null;
         };
         /** OriginIpFailureMeta */
         OriginIpFailureMeta: {
@@ -13645,63 +12134,6 @@ export interface components {
             };
         } & {
             [key: string]: unknown;
-        };
-        /** OriginIpHealthRequest */
-        OriginIpHealthRequest: {
-            /** Start Time */
-            start_time?: string | null;
-            /** End Time */
-            end_time?: string | null;
-            /**
-             * Filters
-             * @default {}
-             */
-            filters: {
-                [key: string]: components["schemas"]["FilterSpec"];
-            };
-            /**
-             * Limit
-             * @default 30
-             */
-            limit: number;
-        };
-        /** OriginIpHealthResponse */
-        OriginIpHealthResponse: {
-            /** Debug Queries */
-            _debug_queries?: components["schemas"]["DebugQuery"][];
-            /** Debug Calls */
-            _debug_calls?: components["schemas"]["DebugCall"][];
-            /** Debug Sqlite */
-            _debug_sqlite?: {
-                [key: string]: unknown;
-            }[];
-            /** Debug Postgres */
-            _debug_postgres?: {
-                [key: string]: unknown;
-            }[];
-            /**
-             * Is Cached
-             * @default false
-             */
-            _is_cached: boolean;
-            _response_cache?: components["schemas"]["ResponseCacheObservation"] | null;
-            /** Section Timings */
-            _section_timings?: components["schemas"]["SectionTimingEntry"][];
-            /**
-             * Has Data
-             * @default false
-             */
-            has_data: boolean;
-            /**
-             * Total
-             * @default 0
-             */
-            total: number;
-            /**
-             * Rows
-             * @default []
-             */
-            rows: components["schemas"]["OriginIpHealthRow"][];
         };
         /** OriginIpHealthRow */
         OriginIpHealthRow: {
@@ -13756,6 +12188,8 @@ export interface components {
             items: components["schemas"]["InsightItem_OriginLatencySpikeMeta_"][];
             /** Category */
             category?: string | null;
+            /** Placeholder */
+            placeholder?: boolean | null;
         };
         /** OriginLatencySpikeMeta */
         OriginLatencySpikeMeta: {
@@ -13767,49 +12201,6 @@ export interface components {
             };
         } & {
             [key: string]: unknown;
-        };
-        /** OriginPathBreakdownResponse */
-        OriginPathBreakdownResponse: {
-            /** Debug Queries */
-            _debug_queries?: components["schemas"]["DebugQuery"][];
-            /** Debug Calls */
-            _debug_calls?: components["schemas"]["DebugCall"][];
-            /** Debug Sqlite */
-            _debug_sqlite?: {
-                [key: string]: unknown;
-            }[];
-            /** Debug Postgres */
-            _debug_postgres?: {
-                [key: string]: unknown;
-            }[];
-            /**
-             * Is Cached
-             * @default false
-             */
-            _is_cached: boolean;
-            _response_cache?: components["schemas"]["ResponseCacheObservation"] | null;
-            /** Section Timings */
-            _section_timings?: components["schemas"]["SectionTimingEntry"][];
-            /**
-             * Has Data
-             * @default false
-             */
-            has_data: boolean;
-            /**
-             * Total
-             * @default 0
-             */
-            total: number;
-            /**
-             * Shielding Detected
-             * @default false
-             */
-            shielding_detected: boolean;
-            /**
-             * Rows
-             * @default []
-             */
-            rows: components["schemas"]["OriginPathRow"][];
         };
         /** OriginPathBreakdownSection */
         OriginPathBreakdownSection: {
@@ -13847,70 +12238,6 @@ export interface components {
             p95_ms?: number | null;
         } & {
             [key: string]: unknown;
-        };
-        /** OriginPopLatencyRequest */
-        OriginPopLatencyRequest: {
-            /** Start Time */
-            start_time?: string | null;
-            /** End Time */
-            end_time?: string | null;
-            /**
-             * Filters
-             * @default {}
-             */
-            filters: {
-                [key: string]: components["schemas"]["FilterSpec"];
-            };
-            /**
-             * Limit
-             * @default 30
-             */
-            limit: number;
-        };
-        /** OriginPopLatencyResponse */
-        OriginPopLatencyResponse: {
-            /** Debug Queries */
-            _debug_queries?: components["schemas"]["DebugQuery"][];
-            /** Debug Calls */
-            _debug_calls?: components["schemas"]["DebugCall"][];
-            /** Debug Sqlite */
-            _debug_sqlite?: {
-                [key: string]: unknown;
-            }[];
-            /** Debug Postgres */
-            _debug_postgres?: {
-                [key: string]: unknown;
-            }[];
-            /**
-             * Is Cached
-             * @default false
-             */
-            _is_cached: boolean;
-            _response_cache?: components["schemas"]["ResponseCacheObservation"] | null;
-            /** Section Timings */
-            _section_timings?: components["schemas"]["SectionTimingEntry"][];
-            /**
-             * Has Data
-             * @default false
-             */
-            has_data: boolean;
-            /**
-             * Total
-             * @default 0
-             */
-            total: number;
-            /**
-             * Requires Group C
-             * @default false
-             */
-            requires_group_c: boolean;
-            /** Median P95 Ms */
-            median_p95_ms?: number | null;
-            /**
-             * Rows
-             * @default []
-             */
-            rows: components["schemas"]["OriginPopLatencyRow"][];
         };
         /** OriginPopLatencyRow */
         OriginPopLatencyRow: {
@@ -13953,20 +12280,6 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
-        /** OriginRequest */
-        OriginRequest: {
-            /** Start Time */
-            start_time?: string | null;
-            /** End Time */
-            end_time?: string | null;
-            /**
-             * Filters
-             * @default {}
-             */
-            filters: {
-                [key: string]: components["schemas"]["FilterSpec"];
-            };
-        };
         /** OriginRetriesInsightCard */
         OriginRetriesInsightCard: {
             /**
@@ -13986,6 +12299,8 @@ export interface components {
             items: components["schemas"]["InsightItem_OriginRetriesMeta_"][];
             /** Category */
             category?: string | null;
+            /** Placeholder */
+            placeholder?: boolean | null;
         };
         /** OriginRetriesMeta */
         OriginRetriesMeta: {
@@ -13997,82 +12312,6 @@ export interface components {
             };
         } & {
             [key: string]: unknown;
-        };
-        /** OriginShieldingAnalysisRequest */
-        OriginShieldingAnalysisRequest: {
-            /** Start Time */
-            start_time?: string | null;
-            /** End Time */
-            end_time?: string | null;
-            /**
-             * Filters
-             * @default {}
-             */
-            filters: {
-                [key: string]: components["schemas"]["FilterSpec"];
-            };
-            /**
-             * Limit
-             * @default 50
-             */
-            limit: number;
-        };
-        /** OriginShieldingAnalysisResponse */
-        OriginShieldingAnalysisResponse: {
-            /** Debug Queries */
-            _debug_queries?: components["schemas"]["DebugQuery"][];
-            /** Debug Calls */
-            _debug_calls?: components["schemas"]["DebugCall"][];
-            /** Debug Sqlite */
-            _debug_sqlite?: {
-                [key: string]: unknown;
-            }[];
-            /** Debug Postgres */
-            _debug_postgres?: {
-                [key: string]: unknown;
-            }[];
-            /**
-             * Is Cached
-             * @default false
-             */
-            _is_cached: boolean;
-            _response_cache?: components["schemas"]["ResponseCacheObservation"] | null;
-            /** Section Timings */
-            _section_timings?: components["schemas"]["SectionTimingEntry"][];
-            /**
-             * Has Data
-             * @default false
-             */
-            has_data: boolean;
-            /**
-             * Total
-             * @default 0
-             */
-            total: number;
-            /**
-             * Requires Fields
-             * @default []
-             */
-            requires_fields: string[];
-            /**
-             * Edge Only
-             * @default false
-             */
-            edge_only: boolean;
-            /**
-             * Rows
-             * @default []
-             */
-            rows: components["schemas"]["ShieldingRow"][];
-            /** Total Routes */
-            total_routes?: number | null;
-            /** Truncated */
-            truncated?: boolean | null;
-            /**
-             * Error
-             * @default false
-             */
-            error: boolean;
         };
         /** OriginSlowUrlRow */
         OriginSlowUrlRow: {
@@ -14150,6 +12389,18 @@ export interface components {
              * @default []
              */
             rows: components["schemas"]["OriginSlowUrlRow"][];
+            /** Rollup */
+            rollup?: {
+                [key: string]: unknown;
+            } | null;
+            /** Raw Window */
+            raw_window?: {
+                [key: string]: string;
+            } | null;
+            /** Approx */
+            _approx?: boolean | null;
+            /** Approx Note */
+            _approx_note?: string | null;
         };
         /** OriginSlowUrlsSection */
         OriginSlowUrlsSection: {
@@ -14181,44 +12432,6 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
-        /** OriginStatusCodesResponse */
-        OriginStatusCodesResponse: {
-            /** Debug Queries */
-            _debug_queries?: components["schemas"]["DebugQuery"][];
-            /** Debug Calls */
-            _debug_calls?: components["schemas"]["DebugCall"][];
-            /** Debug Sqlite */
-            _debug_sqlite?: {
-                [key: string]: unknown;
-            }[];
-            /** Debug Postgres */
-            _debug_postgres?: {
-                [key: string]: unknown;
-            }[];
-            /**
-             * Is Cached
-             * @default false
-             */
-            _is_cached: boolean;
-            _response_cache?: components["schemas"]["ResponseCacheObservation"] | null;
-            /** Section Timings */
-            _section_timings?: components["schemas"]["SectionTimingEntry"][];
-            /**
-             * Has Data
-             * @default false
-             */
-            has_data: boolean;
-            /**
-             * Total
-             * @default 0
-             */
-            total: number;
-            /**
-             * Rows
-             * @default []
-             */
-            rows: components["schemas"]["OriginStatusCodeRow"][];
-        };
         /** OriginStatusCodesSection */
         OriginStatusCodesSection: {
             /**
@@ -14237,61 +12450,6 @@ export interface components {
             _approx_note?: string | null;
         } & {
             [key: string]: unknown;
-        };
-        /** OriginSummaryResponse */
-        OriginSummaryResponse: {
-            /** Debug Queries */
-            _debug_queries?: components["schemas"]["DebugQuery"][];
-            /** Debug Calls */
-            _debug_calls?: components["schemas"]["DebugCall"][];
-            /** Debug Sqlite */
-            _debug_sqlite?: {
-                [key: string]: unknown;
-            }[];
-            /** Debug Postgres */
-            _debug_postgres?: {
-                [key: string]: unknown;
-            }[];
-            /**
-             * Is Cached
-             * @default false
-             */
-            _is_cached: boolean;
-            _response_cache?: components["schemas"]["ResponseCacheObservation"] | null;
-            /** Section Timings */
-            _section_timings?: components["schemas"]["SectionTimingEntry"][];
-            /**
-             * Has Data
-             * @default false
-             */
-            has_data: boolean;
-            /**
-             * Total
-             * @default 0
-             */
-            total: number;
-            /** Total Misses */
-            total_misses?: number | null;
-            /** Total Passes */
-            total_passes?: number | null;
-            /** Ottfb P50 Ms */
-            ottfb_p50_ms?: number | null;
-            /** Ottfb P75 Ms */
-            ottfb_p75_ms?: number | null;
-            /** Ottfb P95 Ms */
-            ottfb_p95_ms?: number | null;
-            /** Ottfb P99 Ms */
-            ottfb_p99_ms?: number | null;
-            /** Ottlb P50 Ms */
-            ottlb_p50_ms?: number | null;
-            /** Ottlb P95 Ms */
-            ottlb_p95_ms?: number | null;
-            /** Cdn Overhead P50 Ms */
-            cdn_overhead_p50_ms?: number | null;
-            /** Origin Error Rate */
-            origin_error_rate?: number | null;
-            /** Obytes P50 */
-            obytes_p50?: number | null;
         };
         /** OriginSummarySection */
         OriginSummarySection: {
@@ -14415,6 +12573,18 @@ export interface components {
              * @default []
              */
             series: components["schemas"]["OriginTimeseriesPoint"][];
+            /** Rollup */
+            rollup?: {
+                [key: string]: unknown;
+            } | null;
+            /** Raw Window */
+            raw_window?: {
+                [key: string]: string;
+            } | null;
+            /** Approx */
+            _approx?: boolean | null;
+            /** Approx Note */
+            _approx_note?: string | null;
         };
         /** OriginTimeseriesSection */
         OriginTimeseriesSection: {
@@ -14454,6 +12624,8 @@ export interface components {
             items: components["schemas"]["InsightItem_OrphanedDeepCrawlMeta_"][];
             /** Category */
             category?: string | null;
+            /** Placeholder */
+            placeholder?: boolean | null;
         };
         /** OrphanedDeepCrawlMeta */
         OrphanedDeepCrawlMeta: {
@@ -14489,98 +12661,6 @@ export interface components {
             /** Origin Requests */
             origin_requests?: number | null;
         };
-        /** PageTelemetryCall */
-        PageTelemetryCall: {
-            /** Service */
-            service: string;
-            /** Method */
-            method?: string | null;
-            /** Path */
-            path?: string | null;
-            /** Status */
-            status?: string | number | null;
-            /** Time Ms */
-            time_ms?: number | null;
-            /** Caller */
-            caller?: string | null;
-            /** Bytes */
-            bytes?: number | null;
-        } & {
-            [key: string]: unknown;
-        };
-        /** PageTelemetryQuery */
-        PageTelemetryQuery: {
-            /** Engine */
-            engine?: string | null;
-            /** Sql Query */
-            sql_query?: string | null;
-            /** Duration Ms */
-            duration_ms?: number | null;
-        } & {
-            [key: string]: unknown;
-        };
-        /** PageTelemetryResponse */
-        PageTelemetryResponse: {
-            /** Queries */
-            queries: components["schemas"]["PageTelemetryQuery"][];
-            /** Sections */
-            sections: components["schemas"]["PageTelemetrySection"][];
-            /** Calls */
-            calls: components["schemas"]["PageTelemetryCall"][];
-        } & {
-            [key: string]: unknown;
-        };
-        /** PageTelemetrySection */
-        PageTelemetrySection: {
-            /** Section Name */
-            section_name?: string | null;
-            /** Duration Ms */
-            duration_ms?: number | null;
-        } & {
-            [key: string]: unknown;
-        };
-        /**
-         * PartialHourMergeResponse
-         * @description ``merge_partial_hour`` result dict from ``POST /admin/partial-hour-merge``.
-         */
-        PartialHourMergeResponse: {
-            /** Service Id */
-            service_id?: string | null;
-            /** Hour */
-            hour?: string | null;
-            /** New Files */
-            new_files?: number | null;
-            /** Duration Ms */
-            duration_ms?: number | null;
-            /** Gc Hours Removed */
-            gc_hours_removed?: number | null;
-            /** Status */
-            status?: string | null;
-            /** Error */
-            error?: string | null;
-        } & {
-            [key: string]: unknown;
-        };
-        /**
-         * PartialHourStatusResponse
-         * @description Partial-hour rollup status from ``GET /admin/partial-hour-status``.
-         */
-        PartialHourStatusResponse: {
-            /** Service Id */
-            service_id?: string | null;
-            /** Hour */
-            hour?: string | null;
-            /** Watermark */
-            watermark?: number | null;
-            /** Watermark Iso */
-            watermark_iso?: string | null;
-            /** File Exists */
-            file_exists?: boolean | null;
-            /** Total Rows */
-            total_rows?: number | null;
-        } & {
-            [key: string]: unknown;
-        };
         /**
          * PasscodePayload
          * @description Body for ``PATCH /api/share-admin/invites/{id}/passcode`` — rotate
@@ -14590,16 +12670,42 @@ export interface components {
             /** Passcode */
             passcode: string;
         };
-        /** PasscodeRegenerateResponse */
-        PasscodeRegenerateResponse: {
-            /** Ok */
-            ok?: boolean | null;
-            /** Invite Id */
-            invite_id?: string | null;
-            /** Passcode */
-            passcode?: string | null;
-        } & {
-            [key: string]: unknown;
+        /** PatternCluster */
+        PatternCluster: {
+            /** Template */
+            template: string;
+            /** Count */
+            count: number;
+            /** Wildcard Count */
+            wildcard_count: number;
+            /** New In Window */
+            new_in_window: boolean;
+            /** Share */
+            share: number;
+            /** Sparkline */
+            sparkline: number[];
+            /** Sample Urls */
+            sample_urls: string[];
+            /** Sample Req Ids */
+            sample_req_ids: string[];
+        };
+        /** PatternsRequest */
+        PatternsRequest: {
+            /** Window Size Hrs */
+            window_size_hrs: number;
+            /** Baseline Hours */
+            baseline_hours: number;
+            /** Clamp End */
+            clamp_end?: string | null;
+            /** Filters */
+            filters?: {
+                [key: string]: unknown;
+            } | null;
+        };
+        /** PatternsResponse */
+        PatternsResponse: {
+            /** Clusters */
+            clusters: components["schemas"]["PatternCluster"][];
         };
         /** PayloadCompressionRegressionInsightCard */
         PayloadCompressionRegressionInsightCard: {
@@ -14620,6 +12726,8 @@ export interface components {
             items: components["schemas"]["InsightItem_PayloadCompressionRegressionMeta_"][];
             /** Category */
             category?: string | null;
+            /** Placeholder */
+            placeholder?: boolean | null;
         };
         /** PayloadCompressionRegressionMeta */
         PayloadCompressionRegressionMeta: {
@@ -14656,6 +12764,21 @@ export interface components {
             _response_cache?: components["schemas"]["ResponseCacheObservation"] | null;
             /** Section Timings */
             _section_timings?: components["schemas"]["SectionTimingEntry"][];
+            /** Rollup */
+            rollup?: {
+                [key: string]: unknown;
+            } | null;
+            /** Raw Window */
+            raw_window?: {
+                [key: string]: string;
+            } | null;
+            /**
+             * Approx
+             * @default false
+             */
+            _approx: boolean;
+            /** Approx Note */
+            _approx_note?: string | null;
             /**
              * Top Urls
              * @default []
@@ -14677,11 +12800,6 @@ export interface components {
              */
             scatter: components["schemas"]["PerformanceScatterPoint"][];
             waterfall?: components["schemas"]["PerformanceWaterfall"];
-            /**
-             * Approx
-             * @default false
-             */
-            _approx: boolean;
         };
         /** PerformanceAsnRow */
         PerformanceAsnRow: {
@@ -14816,6 +12934,27 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        /** PipeQueryRequest */
+        PipeQueryRequest: {
+            /** Pipe */
+            pipe: string;
+            /**
+             * Dataset
+             * @default logs
+             * @enum {string}
+             */
+            dataset: "logs" | "client_vitals" | "client_errors";
+            /**
+             * Max Rows
+             * @default 500
+             */
+            max_rows: number;
+            /**
+             * Explain
+             * @default false
+             */
+            explain: boolean;
+        };
         /** PopHealthItem */
         PopHealthItem: {
             /** Pop */
@@ -14857,6 +12996,18 @@ export interface components {
             _response_cache?: components["schemas"]["ResponseCacheObservation"] | null;
             /** Section Timings */
             _section_timings?: components["schemas"]["SectionTimingEntry"][];
+            /** Rollup */
+            rollup?: {
+                [key: string]: unknown;
+            } | null;
+            /** Raw Window */
+            raw_window?: {
+                [key: string]: string;
+            } | null;
+            /** Approx */
+            _approx?: boolean | null;
+            /** Approx Note */
+            _approx_note?: string | null;
             /** Data */
             data: components["schemas"]["PopHealthItem"][];
         };
@@ -14879,6 +13030,8 @@ export interface components {
             items: components["schemas"]["InsightItem_PopLatencyRegressionMeta_"][];
             /** Category */
             category?: string | null;
+            /** Placeholder */
+            placeholder?: boolean | null;
         };
         /** PopLatencyRegressionMeta */
         PopLatencyRegressionMeta: {
@@ -14936,12 +13089,32 @@ export interface components {
             _section_timings?: components["schemas"]["SectionTimingEntry"][];
             /** Pops */
             pops: components["schemas"]["PopLocation"][];
+            /**
+             * Source
+             * @default bundled_fastly_pop_coordinates
+             */
+            source: string;
+            /**
+             * Version
+             * @default 2026-11
+             */
+            version: string;
+            /**
+             * Refresh Supported
+             * @default true
+             */
+            refresh_supported: boolean;
+            /**
+             * Read Only
+             * @default false
+             */
+            read_only: boolean;
         };
         /**
          * PrefillRatesResponse
          * @description Fast-path subset of PrefillResponse for /api/usage/prefill/rates.
          *     Omits ``requests_per_day`` / ``edge_requests_per_day`` (Fastly stats)
-         *     and ``edge_ratio`` (DuckDB) since those gate on the lazy /prefill call.
+         *     and ``edge_ratio`` (ClickHouse) since those gate on the lazy /prefill call.
          */
         PrefillRatesResponse: {
             /** Debug Queries */
@@ -14970,8 +13143,24 @@ export interface components {
             class_b_rate_per_10k?: number | null;
             /** Cdn Egress Rate Per Gb */
             cdn_egress_rate_per_gb?: number | null;
+            /** Cdn Request Rate Per 10K */
+            cdn_request_rate_per_10k?: number | null;
             /** Storage Rate Per Gb Month */
             storage_rate_per_gb_month?: number | null;
+            /** Compute Request Rate Per Million */
+            compute_request_rate_per_million?: number | null;
+            /** Compute Vcpu Rate Per Million Ms */
+            compute_vcpu_rate_per_million_ms?: number | null;
+            /** Compute Vcpu Free Ms Per Request */
+            compute_vcpu_free_ms_per_request?: number | null;
+            /** Compute Vcpu Excess Rate Per Second */
+            compute_vcpu_excess_rate_per_second?: number | null;
+            /** Compute Vcpu Rounding Ms */
+            compute_vcpu_rounding_ms?: number | null;
+            /** Kv Class A Rate Per Million */
+            kv_class_a_rate_per_million?: number | null;
+            /** Kv Class B Rate Per Million */
+            kv_class_b_rate_per_million?: number | null;
             /** Min Billed Days */
             min_billed_days?: number | null;
             /**
@@ -14991,11 +13180,6 @@ export interface components {
             /** Log Period Seconds */
             log_period_seconds?: number | null;
             /**
-             * Commit Interval Mins
-             * @default 5
-             */
-            commit_interval_mins: number;
-            /**
              * Sample Rate
              * @default 100
              */
@@ -15005,11 +13189,6 @@ export interface components {
              * @default false
              */
             edge_only: boolean;
-            /**
-             * Compaction Enabled
-             * @default true
-             */
-            compaction_enabled: boolean;
             /**
              * Delete After
              * @default true
@@ -15026,12 +13205,14 @@ export interface components {
              */
             rum_retention_days: number;
             /**
-             * Deployment Mode
-             * @default standard
+             * Snapshot Interval Minutes
+             * @default 5
              */
-            deployment_mode: string;
+            snapshot_interval_minutes: number;
             /** Avg Nodes Per Flush */
             avg_nodes_per_flush?: number | null;
+            /** Fos Region */
+            fos_region?: string | null;
         };
         /** PrefillResponse */
         PrefillResponse: {
@@ -15061,8 +13242,24 @@ export interface components {
             class_b_rate_per_10k?: number | null;
             /** Cdn Egress Rate Per Gb */
             cdn_egress_rate_per_gb?: number | null;
+            /** Cdn Request Rate Per 10K */
+            cdn_request_rate_per_10k?: number | null;
             /** Storage Rate Per Gb Month */
             storage_rate_per_gb_month?: number | null;
+            /** Compute Request Rate Per Million */
+            compute_request_rate_per_million?: number | null;
+            /** Compute Vcpu Rate Per Million Ms */
+            compute_vcpu_rate_per_million_ms?: number | null;
+            /** Compute Vcpu Free Ms Per Request */
+            compute_vcpu_free_ms_per_request?: number | null;
+            /** Compute Vcpu Excess Rate Per Second */
+            compute_vcpu_excess_rate_per_second?: number | null;
+            /** Compute Vcpu Rounding Ms */
+            compute_vcpu_rounding_ms?: number | null;
+            /** Kv Class A Rate Per Million */
+            kv_class_a_rate_per_million?: number | null;
+            /** Kv Class B Rate Per Million */
+            kv_class_b_rate_per_million?: number | null;
             /** Min Billed Days */
             min_billed_days?: number | null;
             /**
@@ -15082,11 +13279,6 @@ export interface components {
             /** Log Period Seconds */
             log_period_seconds?: number | null;
             /**
-             * Commit Interval Mins
-             * @default 5
-             */
-            commit_interval_mins: number;
-            /**
              * Sample Rate
              * @default 100
              */
@@ -15096,11 +13288,6 @@ export interface components {
              * @default false
              */
             edge_only: boolean;
-            /**
-             * Compaction Enabled
-             * @default true
-             */
-            compaction_enabled: boolean;
             /**
              * Delete After
              * @default true
@@ -15117,12 +13304,14 @@ export interface components {
              */
             rum_retention_days: number;
             /**
-             * Deployment Mode
-             * @default standard
+             * Snapshot Interval Minutes
+             * @default 5
              */
-            deployment_mode: string;
+            snapshot_interval_minutes: number;
             /** Avg Nodes Per Flush */
             avg_nodes_per_flush?: number | null;
+            /** Fos Region */
+            fos_region?: string | null;
             /** Requests Per Day */
             requests_per_day?: number | null;
             /** Edge Requests Per Day */
@@ -15131,6 +13320,7 @@ export interface components {
             edge_ratio?: number | null;
             /** Rum Beacons Per Day */
             rum_beacons_per_day?: number | null;
+            cloud_measured?: components["schemas"]["CloudMeasuredEstimate"] | null;
         };
         /** PresetQuery */
         PresetQuery: {
@@ -15140,25 +13330,16 @@ export interface components {
             description: string;
             /** Sql */
             sql: string;
+            /** Category */
+            category?: string | null;
         } & {
             [key: string]: unknown;
         };
-        /** ProvisionCheckConfigItem */
-        ProvisionCheckConfigItem: {
-            /** Ok */
-            ok: boolean;
-            /** Details */
-            details: string;
-        } & {
-            [key: string]: unknown;
-        };
-        /** ProvisionCheckConfigResponse */
-        ProvisionCheckConfigResponse: {
-            logging_service: components["schemas"]["ProvisionCheckConfigItem"];
-            cdn_service: components["schemas"]["ProvisionCheckConfigItem"];
-        } & {
-            [key: string]: unknown;
-        };
+        /**
+         * ProductRole
+         * @enum {string}
+         */
+        ProductRole: "admin" | "analyst" | "analyst_masked";
         /** ProvisionCheckDomainResponse */
         ProvisionCheckDomainResponse: {
             /** Available */
@@ -15170,19 +13351,9 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
-        /** ProvisionCheckFosResponse */
-        ProvisionCheckFosResponse: {
-            /** Ok */
-            ok?: boolean | null;
-            /** Error */
-            error?: string | null;
-        } & {
-            [key: string]: unknown;
-        };
         /**
          * ProvisionConfigRequest
-         * @description Body shape shared by ``/provision/terraform/preview``,
-         *     ``/provision/terraform/export``, and ``/provision/ingest``.
+         * @description Body shape shared by ``/provision/terraform/preview`` and ``/provision/terraform/export``.
          */
         ProvisionConfigRequest: {
             /** Token */
@@ -15201,10 +13372,6 @@ export interface components {
             fos_bucket_name?: string | null;
             /** Fos Prefix */
             fos_prefix?: string | null;
-            /** Fos Access Key */
-            fos_access_key?: string | null;
-            /** Fos Secret Key */
-            fos_secret_key?: string | null;
             /** Sample Rate */
             sample_rate?: string | number | null;
             /** Edge Only */
@@ -15213,6 +13380,8 @@ export interface components {
             custom_condition?: string | null;
             /** Log Period */
             log_period?: string | number | null;
+            /** Rum Log Period */
+            rum_log_period?: string | number | null;
             /** Cdn Service Name */
             cdn_service_name?: string | null;
             /** Cdn Prefix */
@@ -15227,12 +13396,10 @@ export interface components {
             enable_cron_sync?: boolean | null;
             /** Delete After */
             delete_after?: boolean | null;
-            /** Commit Interval Mins */
-            commit_interval_mins?: number | null;
-            /** Enable Cron Compact */
-            enable_cron_compact?: boolean | null;
             /** Log Retention Days */
             log_retention_days?: number | null;
+            /** Snapshot Interval Minutes */
+            snapshot_interval_minutes?: (5 | 15 | 30 | 60 | 360 | 1440) | null;
             /** Log Fields */
             log_fields?: string | {
                 [key: string]: unknown;
@@ -15241,6 +13408,21 @@ export interface components {
             logging_enabled?: boolean | null;
             /** Rum Enabled */
             rum_enabled?: boolean | null;
+            /** Rum Custom Condition */
+            rum_custom_condition?: string | null;
+            /** Faro Version */
+            faro_version?: string | null;
+            /** Cmcd Enabled */
+            cmcd_enabled?: boolean | null;
+            /** Cmcd Mode */
+            cmcd_mode?: string | null;
+            /** Cmcd Version */
+            cmcd_version?: number | null;
+            /**
+             * Service Only
+             * @default true
+             */
+            service_only: boolean;
         } & {
             [key: string]: unknown;
         };
@@ -15288,7 +13470,10 @@ export interface components {
              * @default us-east-1
              */
             fos_region: string;
-            /** Fos Bucket Name */
+            /**
+             * Fos Bucket Name
+             * @default
+             */
             fos_bucket_name: string;
             /**
              * Fos Prefix
@@ -15332,16 +13517,6 @@ export interface components {
              */
             delete_after: boolean;
             /**
-             * Commit Interval Mins
-             * @default 5
-             */
-            commit_interval_mins: number;
-            /**
-             * Enable Cron Compact
-             * @default true
-             */
-            enable_cron_compact: boolean;
-            /**
              * Log Retention Days
              * @default 30
              */
@@ -15351,6 +13526,12 @@ export interface components {
              * @default 30
              */
             rum_retention_days: number;
+            /**
+             * Snapshot Interval Minutes
+             * @default 5
+             * @enum {integer}
+             */
+            snapshot_interval_minutes: 5 | 15 | 30 | 60 | 360 | 1440;
             /** Log Fields */
             log_fields?: string | null;
             /**
@@ -15378,15 +13559,23 @@ export interface components {
             faro_version?: string | null;
             /** Rum Custom Condition */
             rum_custom_condition?: string | null;
-        };
-        /** ProvisionIngestResponse */
-        ProvisionIngestResponse: {
-            /** Ok */
-            ok?: boolean | null;
-            /** Service Id */
-            service_id?: string | null;
-        } & {
-            [key: string]: unknown;
+            /**
+             * Bucket Generated
+             * @default true
+             */
+            bucket_generated: boolean;
+            /**
+             * Cdn Domain Generated
+             * @default false
+             */
+            cdn_domain_generated: boolean;
+            /** Ngwaf Workspace Id */
+            ngwaf_workspace_id?: string | null;
+            /**
+             * Terraform Managed
+             * @default false
+             */
+            terraform_managed: boolean;
         };
         /**
          * ProvisionReconcileRequest
@@ -15537,6 +13726,8 @@ export interface components {
             items: components["schemas"]["InsightItem_ProxySurgeMeta_"][];
             /** Category */
             category?: string | null;
+            /** Placeholder */
+            placeholder?: boolean | null;
         };
         /** ProxySurgeMeta */
         ProxySurgeMeta: {
@@ -15712,6 +13903,13 @@ export interface components {
             elapsed_ms: number;
             /** Explain Plan */
             explain_plan?: string | null;
+            /**
+             * Accelerated
+             * @default false
+             */
+            accelerated: boolean;
+            /** Acceleration Source */
+            acceleration_source?: string | null;
         } & {
             [key: string]: unknown;
         };
@@ -15736,9 +13934,9 @@ export interface components {
             /**
              * Mode
              * @default clickhouse
-             * @enum {string}
+             * @constant
              */
-            mode: "clickhouse" | "duckdb_emulation";
+            mode: "clickhouse";
         };
         /** QuerySchemaResponse */
         QuerySchemaResponse: {
@@ -15775,42 +13973,10 @@ export interface components {
             schema?: components["schemas"]["SchemaColumn"][];
             /** Columns */
             columns?: components["schemas"]["SchemaColumn"][];
-        };
-        /** RawRequest */
-        RawRequest: {
-            /**
-             * Page
-             * @default 1
-             */
-            page: number;
-            /**
-             * Sort Dir
-             * @default desc
-             */
-            sort_dir: string;
-            /** Start Time */
-            start_time?: string | null;
-            /** End Time */
-            end_time?: string | null;
-            /**
-             * Filters
-             * @default {}
-             */
-            filters: {
-                [key: string]: components["schemas"]["FilterSpec"];
-            };
-            /**
-             * Limit
-             * @default 50
-             */
-            limit: number;
-            /** Sort Col */
-            sort_col?: string | null;
-            /**
-             * Columns
-             * @default []
-             */
-            columns: string[];
+            /** Auxiliary Tables */
+            auxiliary_tables?: {
+                [key: string]: components["schemas"]["SchemaColumn"][];
+            } | null;
         };
         /** RdnsEnrichResponse */
         RdnsEnrichResponse: {
@@ -15915,109 +14081,6 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
-        /**
-         * RebuildCountryDailyRollupRequest
-         * @description One closed UTC day and the independent retained-raw count oracle.
-         */
-        RebuildCountryDailyRollupRequest: {
-            /** Day */
-            day: string;
-            /** Expected Requests */
-            expected_requests: number;
-            /** Expected Countries */
-            expected_countries: {
-                [key: string]: number;
-            };
-        };
-        /** RebuildCountryDailyRollupResponse */
-        RebuildCountryDailyRollupResponse: {
-            /** Service Id */
-            service_id: string;
-            /** Day */
-            day: string;
-            /** Snapshot Id */
-            snapshot_id: number;
-            /** Raw Requests */
-            raw_requests: number;
-            /** Hourly Requests */
-            hourly_requests: number[];
-            /** Country Counts */
-            country_counts: {
-                [key: string]: number;
-            };
-            /** Raw First Event */
-            raw_first_event: string | null;
-            /** Raw Last Event */
-            raw_last_event: string | null;
-        } & {
-            [key: string]: unknown;
-        };
-        /** RebuildDailyRollupFieldsRequest */
-        RebuildDailyRollupFieldsRequest: {
-            /** Day */
-            day: string;
-            /** Expected Requests */
-            expected_requests: number;
-            /** Expected Fields */
-            expected_fields: {
-                [key: string]: {
-                    [key: string]: number;
-                };
-            };
-        };
-        /** RebuildDailyRollupFieldsResponse */
-        RebuildDailyRollupFieldsResponse: {
-            /** Service Id */
-            service_id: string;
-            /** Day */
-            day: string;
-            /** Snapshot Id */
-            snapshot_id: number;
-            /** Raw Requests */
-            raw_requests: number;
-            /** Hourly Requests */
-            hourly_requests: number[];
-            /** Field Counts */
-            field_counts: {
-                [key: string]: {
-                    [key: string]: number;
-                };
-            };
-            /** Raw First Event */
-            raw_first_event: string | null;
-            /** Raw Last Event */
-            raw_last_event: string | null;
-        } & {
-            [key: string]: unknown;
-        };
-        /**
-         * RebuildTimeSeriesRollupsRequest
-         * @description Explicit closed UTC hours/days whose time-series bundles need repair.
-         */
-        RebuildTimeSeriesRollupsRequest: {
-            /** Hours */
-            hours?: string[];
-            /** Days */
-            days?: string[];
-        };
-        /**
-         * RebuildTimeSeriesRollupsResponse
-         * @description Result from ``POST /admin/rebuild-time-series-rollups``.
-         */
-        RebuildTimeSeriesRollupsResponse: {
-            /** Service Id */
-            service_id: string;
-            /** Requested Hours */
-            requested_hours: string[];
-            /** Rebuilt */
-            rebuilt: number;
-            /** Requested Days */
-            requested_days?: string[];
-            /** Rebuilt Days */
-            rebuilt_days?: number | null;
-        } & {
-            [key: string]: unknown;
-        };
         /** RecentSqliteResponse */
         RecentSqliteResponse: {
             /** Queries */
@@ -16050,6 +14113,8 @@ export interface components {
             items: components["schemas"]["InsightItem_RefererMonocultureMeta_"][];
             /** Category */
             category?: string | null;
+            /** Placeholder */
+            placeholder?: boolean | null;
         };
         /** RefererMonocultureMeta */
         RefererMonocultureMeta: {
@@ -16093,6 +14158,8 @@ export interface components {
             items: components["schemas"]["InsightItem_RegionLatencyMeta_"][];
             /** Category */
             category?: string | null;
+            /** Placeholder */
+            placeholder?: boolean | null;
         };
         /** RegionLatencyMeta */
         RegionLatencyMeta: {
@@ -16128,6 +14195,8 @@ export interface components {
             items: components["schemas"]["InsightItem_RepeatedPatternsFpMeta_"][];
             /** Category */
             category?: string | null;
+            /** Placeholder */
+            placeholder?: boolean | null;
         };
         /** RepeatedPatternsFpMeta */
         RepeatedPatternsFpMeta: {
@@ -16179,6 +14248,8 @@ export interface components {
             items: components["schemas"]["InsightItem_RepeatedPatternsMeta_"][];
             /** Category */
             category?: string | null;
+            /** Placeholder */
+            placeholder?: boolean | null;
         };
         /** RepeatedPatternsMeta */
         RepeatedPatternsMeta: {
@@ -16230,6 +14301,8 @@ export interface components {
             items: components["schemas"]["InsightItem_RequestSizeAnomalyMeta_"][];
             /** Category */
             category?: string | null;
+            /** Placeholder */
+            placeholder?: boolean | null;
         };
         /** RequestSizeAnomalyMeta */
         RequestSizeAnomalyMeta: {
@@ -16294,6 +14367,8 @@ export interface components {
             items: components["schemas"]["InsightItem_ResidentialFingerprintDispersionMeta_"][];
             /** Category */
             category?: string | null;
+            /** Placeholder */
+            placeholder?: boolean | null;
         };
         /** ResidentialFingerprintDispersionMeta */
         ResidentialFingerprintDispersionMeta: {
@@ -16327,62 +14402,6 @@ export interface components {
             scope?: ("self" | "subtree") | null;
             /** Wait Ms */
             wait_ms?: number | null;
-        };
-        /**
-         * RollupCompactResponse
-         * @description Result from POST /admin/rollups/compact/{service_id}.
-         */
-        RollupCompactResponse: {
-            /** Status */
-            status?: string | null;
-            /** Service Id */
-            service_id?: string | null;
-            /** Rebuilt */
-            rebuilt?: number | null;
-            /** Bundled */
-            bundled?: number | null;
-            /** Retired Files */
-            retired_files?: number | null;
-            /** Retired Bytes */
-            retired_bytes?: number | null;
-            /** Duration S */
-            duration_s?: number | null;
-            /** Summary */
-            summary?: string | null;
-            /** Errors */
-            errors?: string[] | null;
-        } & {
-            [key: string]: unknown;
-        };
-        /**
-         * RollupHealResponse
-         * @description Result from POST /admin/rollup-heal/{service_id}.
-         */
-        RollupHealResponse: {
-            /** Status */
-            status?: string | null;
-            /** Service Id */
-            service_id?: string | null;
-            /** Missing */
-            missing?: number | null;
-            /** Rebuilt Fields */
-            rebuilt_fields?: number | null;
-            /** Bundled */
-            bundled?: number | null;
-            /** Stamped Empty */
-            stamped_empty?: number | null;
-            /** Coverage Verified */
-            coverage_verified?: boolean | null;
-            /** Duration S */
-            duration_s?: number | null;
-            /** Summary */
-            summary?: string | null;
-            /** Run Id */
-            run_id?: number | null;
-            /** Error Message */
-            error_message?: string | null;
-        } & {
-            [key: string]: unknown;
         };
         /** RollupPathCoverage */
         RollupPathCoverage: {
@@ -16419,30 +14438,18 @@ export interface components {
             /** Done Markers */
             done_markers?: number | null;
         };
-        /**
-         * RollupStatusResponse
-         * @description Rollup status from GET /admin/rollups/status.
-         */
-        RollupStatusResponse: {
-            /** Service Id */
-            service_id?: string | null;
-            /** Days Bundled */
-            days_bundled?: number | null;
-            /** Hour Bundles */
-            hour_bundles?: number | null;
-            /** Latest Day Bundle */
-            latest_day_bundle?: string | null;
-            /** Earliest Day Bundle */
-            earliest_day_bundle?: string | null;
-        } & {
-            [key: string]: unknown;
-        };
         /** RumAnalyticsResponse */
         RumAnalyticsResponse: {
             /** Is Mock */
             is_mock?: boolean | null;
             /** No Data */
             no_data?: boolean | null;
+            /** Estimated */
+            estimated?: boolean | null;
+            /** Approx */
+            _approx?: boolean | null;
+            /** Approx Note */
+            _approx_note?: string | null;
             /** Beacon Count */
             beacon_count?: number | null;
             /** Pageview Count */
@@ -16458,6 +14465,10 @@ export interface components {
             vitals?: components["schemas"]["RumVitals"] | null;
             /** Worst Pages */
             worst_pages?: components["schemas"]["RumWorstPage"][] | null;
+            /** Slowest Urls */
+            slowest_urls?: components["schemas"]["RumSlowestUrlItem"][] | null;
+            /** Slowest Networks */
+            slowest_networks?: components["schemas"]["RumSlowestNetworkItem"][] | null;
             /** Errors */
             errors?: components["schemas"]["RumJsError"][] | null;
             trends?: components["schemas"]["RumTrends"] | null;
@@ -16504,8 +14515,6 @@ export interface components {
             log_period?: number | null;
             /** Sync Interval Seconds */
             sync_interval_seconds?: number | null;
-            /** Commit Interval Mins */
-            commit_interval_mins?: number | null;
             /** Delete After */
             delete_after?: boolean | null;
         } & {
@@ -16629,6 +14638,14 @@ export interface components {
             browser: string;
             /** Os */
             os: string;
+            /** Req Id */
+            req_id?: string | null;
+            /** Resource Url */
+            resource_url?: string | null;
+            /** Metric Name */
+            metric_name?: string | null;
+            /** Metric Value */
+            metric_value?: number | null;
             /**
              * Raw Log
              * @default {}
@@ -16636,6 +14653,19 @@ export interface components {
             raw_log: {
                 [key: string]: unknown;
             };
+        } & {
+            [key: string]: unknown;
+        };
+        /** RumRequestLogResponse */
+        RumRequestLogResponse: {
+            /** Found */
+            found: boolean;
+            /** Req Id */
+            req_id: string;
+            /** Request */
+            request?: {
+                [key: string]: unknown;
+            } | null;
         } & {
             [key: string]: unknown;
         };
@@ -16650,8 +14680,6 @@ export interface components {
             log_period?: number | null;
             /** Sync Interval Seconds */
             sync_interval_seconds?: number | null;
-            /** Commit Interval Mins */
-            commit_interval_mins?: number | null;
             /** Delete After */
             delete_after?: boolean | null;
         };
@@ -16681,10 +14709,36 @@ export interface components {
              */
             capture_events: boolean;
             /**
+             * Capture Resources
+             * @default true
+             */
+            capture_resources: boolean;
+            /**
+             * Sample Rate
+             * @default 1
+             */
+            sample_rate: number;
+            /**
+             * Error Sample Rate
+             * @default 1
+             */
+            error_sample_rate: number;
+            /**
+             * Resource Sample Rate
+             * @default 0.1
+             */
+            resource_sample_rate: number;
+            /**
              * Custom Condition
              * @default
              */
             custom_condition: string;
+            /** Faro Version */
+            faro_version?: string | null;
+            /** Log Period */
+            log_period?: number | null;
+            /** Retention Days */
+            retention_days?: number | null;
             /**
              * Token
              * @default
@@ -16699,6 +14753,68 @@ export interface components {
             message?: string | null;
             /** Skipped */
             skipped?: boolean | null;
+        } & {
+            [key: string]: unknown;
+        };
+        /** RumSlowestNetworkItem */
+        RumSlowestNetworkItem: {
+            /** Asn */
+            asn: string;
+            /** Label */
+            label: string;
+            /** Requests */
+            requests: number;
+            /** Avg */
+            avg: number;
+            /** P50 */
+            p50: number;
+            /** P95 */
+            p95: number;
+            /** P99 */
+            p99: number;
+            /**
+             * Matched Requests
+             * @default 0
+             */
+            matched_requests: number;
+            /** Edge Avg */
+            edge_avg?: number | null;
+            /** Edge P50 */
+            edge_p50?: number | null;
+            /** Edge P95 */
+            edge_p95?: number | null;
+            /** Edge P99 */
+            edge_p99?: number | null;
+        } & {
+            [key: string]: unknown;
+        };
+        /** RumSlowestUrlItem */
+        RumSlowestUrlItem: {
+            /** Url */
+            url: string;
+            /** Requests */
+            requests: number;
+            /** Avg */
+            avg: number;
+            /** P50 */
+            p50: number;
+            /** P95 */
+            p95: number;
+            /** P99 */
+            p99: number;
+            /**
+             * Matched Requests
+             * @default 0
+             */
+            matched_requests: number;
+            /** Edge Avg */
+            edge_avg?: number | null;
+            /** Edge P50 */
+            edge_p50?: number | null;
+            /** Edge P95 */
+            edge_p95?: number | null;
+            /** Edge P99 */
+            edge_p99?: number | null;
         } & {
             [key: string]: unknown;
         };
@@ -16722,8 +14838,25 @@ export interface components {
             capture_errors?: boolean | null;
             /** Capture Events */
             capture_events?: boolean | null;
+            /** Capture Resources */
+            capture_resources?: boolean | null;
+            /** Sample Rate */
+            sample_rate?: number | null;
+            /** Error Sample Rate */
+            error_sample_rate?: number | null;
+            /** Resource Sample Rate */
+            resource_sample_rate?: number | null;
             /** Custom Condition */
             custom_condition?: string | null;
+            /** Log Period */
+            log_period?: number | null;
+            /** Retention Days */
+            retention_days?: number | null;
+            /**
+             * Supports Storage Purge
+             * @default true
+             */
+            supports_storage_purge: boolean;
         } & {
             [key: string]: unknown;
         };
@@ -16743,6 +14876,10 @@ export interface components {
             interactions?: number[] | null;
             /** Errors */
             errors?: number[] | null;
+            /** Fcp */
+            fcp?: (number | null)[] | null;
+            /** Ttfb */
+            ttfb?: (number | null)[] | null;
         } & {
             [key: string]: unknown;
         };
@@ -16789,6 +14926,19 @@ export interface components {
             cls: components["schemas"]["RumCwvVital"];
             inp: components["schemas"]["RumCwvVital"];
             fid: components["schemas"]["RumFidVital"];
+            fcp?: components["schemas"]["RumCwvVital"] | null;
+            ttfb?: components["schemas"]["RumCwvVital"] | null;
+        } & {
+            [key: string]: unknown;
+        };
+        /** RumWaterfallResponse */
+        RumWaterfallResponse: {
+            /** Found */
+            found: boolean;
+            /** Waterfall */
+            waterfall?: {
+                [key: string]: unknown;
+            } | null;
         } & {
             [key: string]: unknown;
         };
@@ -16799,7 +14949,7 @@ export interface components {
             /** Views */
             views: number;
             /** Avg Load Time */
-            avg_load_time: number;
+            avg_load_time: number | null;
             /** Lcp P75 */
             lcp_p75: number | null;
             /** Cls P75 */
@@ -16912,6 +15062,12 @@ export interface components {
             name: string;
             /** Type */
             type: string;
+            /** Nullable */
+            nullable?: boolean | null;
+            /** Aliases */
+            aliases?: string[];
+            /** Edition */
+            edition?: string | null;
             /** Min */
             min?: string | null;
             /** Max */
@@ -16934,6 +15090,10 @@ export interface components {
             schema: components["schemas"]["SchemaColumn"][];
             /** Table Name */
             table_name: string;
+            /** Auxiliary Tables */
+            auxiliary_tables?: {
+                [key: string]: components["schemas"]["SchemaColumn"][];
+            } | null;
         } & {
             [key: string]: unknown;
         };
@@ -17060,27 +15220,6 @@ export interface components {
             roc?: components["schemas"]["ScoringCurvePoint"][] | null;
             /** Pr */
             pr?: components["schemas"]["ScoringCurvePoint"][] | null;
-        } & {
-            [key: string]: unknown;
-        };
-        /** ScoringDashboardResponse */
-        ScoringDashboardResponse: {
-            status?: components["schemas"]["ScoringStatusResponse"] | null;
-            exclude_regex?: components["schemas"]["ScoringExcludeRegexState"] | null;
-            enforce_status_code?: components["schemas"]["ScoringEnforceStatusCodeState"] | null;
-            top_flagged?: components["schemas"]["ScoringTopFlaggedResponse"] | null;
-            score_distribution?: components["schemas"]["ScoringScoreDistributionResponse"] | null;
-            compliance_breakdown?: components["schemas"]["ScoringComplianceBreakdownResponse"] | null;
-            health?: components["schemas"]["ScoringHealthResponse"] | null;
-            evaluation?: components["schemas"]["ScoringEvaluationResponse"] | null;
-            evaluation_per_reason?: components["schemas"]["ScoringPerReasonResponse"] | null;
-            /** Since Hours */
-            since_hours?: number | null;
-            /** Threshold */
-            threshold?: number | null;
-            curves?: components["schemas"]["ScoringCurvesResponse"] | null;
-            threshold_preview?: components["schemas"]["ScoringThresholdPreviewResponse"] | null;
-            config_threshold?: components["schemas"]["ScoringThresholdState"] | null;
         } & {
             [key: string]: unknown;
         };
@@ -17730,6 +15869,10 @@ export interface components {
             drift_known?: boolean | null;
             /** Preflight Pragmas Ready */
             preflight_pragmas_ready?: boolean | null;
+            /** Capture */
+            capture?: string | null;
+            /** Scoring Fields Enabled */
+            scoring_fields_enabled?: boolean | null;
         } & {
             [key: string]: unknown;
         };
@@ -18002,6 +16145,11 @@ export interface components {
              * @default []
              */
             bot_efficiency: components["schemas"]["BotEfficiencyRow"][];
+            /**
+             * Rdns Verification Available
+             * @default true
+             */
+            rdns_verification_available: boolean;
         };
         /** SecurityBotRow */
         SecurityBotRow: {
@@ -18094,8 +16242,6 @@ export interface components {
             log_period?: number | null;
             /** Storage Mode */
             storage_mode?: string | null;
-            /** Duckdb Size Bytes */
-            duckdb_size_bytes?: number | null;
             /** Cache File Count */
             cache_file_count?: number | null;
             /** Log Row Count */
@@ -18103,7 +16249,6 @@ export interface components {
             /** Is Active */
             is_active?: boolean | null;
             cron_sync?: components["schemas"]["ServiceCronSync"] | null;
-            cron_compact?: components["schemas"]["ServiceCronCompact"] | null;
             cron_ngwaf?: components["schemas"]["ServiceCronNgwaf"] | null;
             /** Ngwaf Workspace Id */
             ngwaf_workspace_id?: string | null;
@@ -18114,21 +16259,19 @@ export interface components {
             rum?: components["schemas"]["RumConfigSection"] | null;
             /** Rum Log Period */
             rum_log_period?: number | null;
-            /** Is High Scale */
-            is_high_scale?: boolean | null;
+            /** Cmcd Enabled */
+            cmcd_enabled?: boolean | null;
+            /** Scoring Enabled */
+            scoring_enabled?: boolean | null;
+            /** Active Log Field Ids */
+            active_log_field_ids?: string[] | null;
         };
         /**
          * ServiceCredentialsBody
          * @description Body for ``PATCH /api/services/{service_id}/credentials``.
          *
-         *     Two modes the handler picks between:
-         *       - ``api_token`` set → admin-only path that mints a fresh FOS key
-         *         via the Fastly API and replaces the old one.
-         *       - ``access_key`` + ``secret_key`` set → validate-and-save mode for
-         *         operator-provided credentials.
-         *
-         *     Cross-field validation (one mode or the other, never both empty)
-         *     stays in the handler so the existing 400 envelopes are preserved.
+         *     Mints a fresh ``read-write-objects`` FOS access key via the Fastly API
+         *     using the operator-supplied ``api_token`` and rotates the stored key.
          */
         ServiceCredentialsBody: {
             /**
@@ -18136,27 +16279,6 @@ export interface components {
              * @default
              */
             api_token: string;
-            /**
-             * Access Key
-             * @default
-             */
-            access_key: string;
-            /**
-             * Secret Key
-             * @default
-             */
-            secret_key: string;
-        };
-        /** ServiceCronCompact */
-        ServiceCronCompact: {
-            /** Enabled */
-            enabled: boolean;
-            /** Interval Mins */
-            interval_mins?: number | null;
-            /** Log Enabled */
-            log_enabled?: boolean | null;
-            /** Log Retention Days */
-            log_retention_days?: number | null;
         };
         /** ServiceCronNgwaf */
         ServiceCronNgwaf: {
@@ -18171,13 +16293,12 @@ export interface components {
          * ServiceCronSettingsBody
          * @description Body for ``POST /api/services/{service_id}/cron-settings``.
          *
-         *     Every cron block is optional — operators can update one or all
-         *     three without re-sending the others. Fields inside each block are
+         *     Every cron block is optional — operators can update one or both
+         *     without re-sending the others. Fields inside each block are
          *     also optional (see :class:`CronSettingsPartial`).
          */
         ServiceCronSettingsBody: {
             cron_sync?: components["schemas"]["CronSettingsPartial"] | null;
-            cron_compact?: components["schemas"]["CronSettingsPartial"] | null;
             cron_ngwaf?: components["schemas"]["CronSettingsPartial"] | null;
             rum?: components["schemas"]["RumSettingsPartial"] | null;
         };
@@ -18195,8 +16316,6 @@ export interface components {
             interval_mins?: number | null;
             /** Interval Seconds */
             interval_seconds?: number | null;
-            /** Commit Interval Mins */
-            commit_interval_mins?: number | null;
             /** Log Enabled */
             log_enabled?: boolean | null;
             /** Log Retention Days */
@@ -18215,8 +16334,12 @@ export interface components {
             expire_interval_mins?: number | null;
             /** Delete After */
             delete_after?: boolean | null;
-            /** High Scale Shared Source */
-            high_scale_shared_source?: boolean | null;
+            /**
+             * Snapshot Interval Minutes
+             * @default 5
+             * @enum {integer}
+             */
+            snapshot_interval_minutes: 5 | 15 | 30 | 60 | 360 | 1440;
         };
         /**
          * ServiceScopePayload
@@ -18375,6 +16498,8 @@ export interface components {
             items: components["schemas"]["InsightItem_SessionHarvestingMeta_"][];
             /** Category */
             category?: string | null;
+            /** Placeholder */
+            placeholder?: boolean | null;
         };
         /** SessionHarvestingMeta */
         SessionHarvestingMeta: {
@@ -18638,6 +16763,7 @@ export interface components {
             name: string;
             /** Email */
             email: string;
+            role: components["schemas"]["ProductRole"];
             /** Tos Pending */
             tos_pending: boolean;
             tos?: components["schemas"]["TosDocument"] | null;
@@ -18761,6 +16887,7 @@ export interface components {
             login_time: string;
             /** Last Active Time */
             last_active_time: string;
+            role: components["schemas"]["ProductRole"];
             /** Last Activity */
             last_activity: string | null;
             /** Tos Pending */
@@ -18958,6 +17085,8 @@ export interface components {
             items: components["schemas"]["InsightItem_ShieldPathDegradationMeta_"][];
             /** Category */
             category?: string | null;
+            /** Placeholder */
+            placeholder?: boolean | null;
         };
         /** ShieldPathDegradationMeta */
         ShieldPathDegradationMeta: {
@@ -19038,13 +17167,6 @@ export interface components {
             /** Shield Lon */
             shield_lon?: number | null;
         };
-        /** SlowQueriesClearResponse */
-        SlowQueriesClearResponse: {
-            /** Deleted */
-            deleted: number;
-            /** Service Id */
-            service_id: string;
-        };
         /** SlowQueriesCountResponse */
         SlowQueriesCountResponse: {
             /** Count */
@@ -19111,6 +17233,8 @@ export interface components {
             items: components["schemas"]["InsightItem_StaleBrowserVersionMeta_"][];
             /** Category */
             category?: string | null;
+            /** Placeholder */
+            placeholder?: boolean | null;
         };
         /** StaleBrowserVersionMeta */
         StaleBrowserVersionMeta: {
@@ -19123,80 +17247,34 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
-        /** StandardIngestSummary */
-        StandardIngestSummary: {
+        /**
+         * StorageBillingInterval
+         * @description One billable object interval in epoch milliseconds.
+         */
+        StorageBillingInterval: {
+            /** Id */
+            id: string;
+            /** Dataset */
+            dataset: string;
             /**
-             * Ingested Files
-             * @default 0
+             * Kind
+             * @enum {string}
              */
-            ingested_files: number;
-            /**
-             * Quarantined Items
-             * @default 0
-             */
-            quarantined_items: number;
-        } & {
-            [key: string]: unknown;
-        };
-        /** StorageCalendarDay */
-        StorageCalendarDay: {
-            /** Data Files */
-            data_files: number;
-            /** Size Bytes */
-            size_bytes: number;
-        } & {
-            [key: string]: unknown;
-        };
-        /** StorageCalendarResponse */
-        StorageCalendarResponse: {
-            [key: string]: components["schemas"]["StorageCalendarDay"] | unknown[];
-        };
-        /** StorageTableInfoResponse */
-        StorageTableInfoResponse: {
-            /** Table Name */
-            table_name: string;
-            /** Table Location */
-            table_location?: string | null;
-            /** Snapshots */
-            snapshots: number;
-            /** Data Files */
-            data_files: number;
-            /** Size Bytes */
-            size_bytes: number;
-            /** Latest Snapshot At */
-            latest_snapshot_at?: string | null;
-            /**
-             * Buffer Files
-             * @default 0
-             */
-            buffer_files: number;
-            /**
-             * Buffer Size Bytes
-             * @default 0
-             */
-            buffer_size_bytes: number;
-            /** Region */
-            region?: string | null;
-            /** Debug Queries */
-            _debug_queries?: components["schemas"]["DebugQuery"][];
-            /** Debug Calls */
-            _debug_calls?: components["schemas"]["DebugCall"][];
-            /** Debug Sqlite */
-            _debug_sqlite?: {
-                [key: string]: unknown;
-            }[];
-            /** Debug Postgres */
-            _debug_postgres?: {
-                [key: string]: unknown;
-            }[];
-            /**
-             * Is Cached
-             * @default false
-             */
-            _is_cached: boolean;
-            _response_cache?: components["schemas"]["ResponseCacheObservation"] | null;
-            /** Section Timings */
-            _section_timings?: components["schemas"]["SectionTimingEntry"][];
+            kind: "live" | "deleted" | "minimum_billed";
+            /** Bytes */
+            bytes: number;
+            /** Created At */
+            created_at?: number | null;
+            /** Deleted At */
+            deleted_at?: number | null;
+            /** Billed From */
+            billed_from: number;
+            /** Billed Until */
+            billed_until: number;
+            /** Complete */
+            complete: boolean;
+            /** Provenance */
+            provenance: string;
         };
         /** StreamMetrics */
         StreamMetrics: {
@@ -19285,10 +17363,6 @@ export interface components {
             latest_ingested_file_at?: string | null;
             /** Latest Available File At */
             latest_available_file_at?: string | null;
-            /** Duckdb Size Bytes */
-            duckdb_size_bytes?: number | null;
-            /** Duckdb Exists */
-            duckdb_exists?: boolean | null;
             /** Active Run */
             active_run?: {
                 [key: string]: unknown;
@@ -19379,6 +17453,8 @@ export interface components {
             items: components["schemas"]["InsightItem_TailLatencyMeta_"][];
             /** Category */
             category?: string | null;
+            /** Placeholder */
+            placeholder?: boolean | null;
         };
         /** TailLatencyMeta */
         TailLatencyMeta: {
@@ -19473,6 +17549,8 @@ export interface components {
             items: components["schemas"]["InsightItem_TimeoutSplitMeta_"][];
             /** Category */
             category?: string | null;
+            /** Placeholder */
+            placeholder?: boolean | null;
         };
         /** TimeoutSplitMeta */
         TimeoutSplitMeta: {
@@ -19653,6 +17731,13 @@ export interface components {
              * @default []
              */
             missing_fields: string[];
+            /**
+             * Approx
+             * @default false
+             */
+            _approx: boolean;
+            /** Approx Note */
+            _approx_note?: string | null;
         };
         /** TransportProtocolShare */
         TransportProtocolShare: {
@@ -19735,6 +17820,8 @@ export interface components {
             items: components["schemas"]["InsightItem_UaMonocultureMeta_"][];
             /** Category */
             category?: string | null;
+            /** Placeholder */
+            placeholder?: boolean | null;
         };
         /** UaMonocultureMeta */
         UaMonocultureMeta: {
@@ -19782,10 +17869,139 @@ export interface components {
             data: components["schemas"]["UsageBandwidthPoint"][];
             /** Total Bytes */
             total_bytes: number;
+            /**
+             * Total Requests
+             * @default 0
+             */
+            total_requests: number;
             /** Total Log Bytes */
             total_log_bytes: number;
             /** Granularity */
             granularity: string;
+            /**
+             * Complete
+             * @default false
+             */
+            complete: boolean;
+            /** Covered From */
+            covered_from?: number | null;
+            /** Covered To */
+            covered_to?: number | null;
+        };
+        /** UsageComputePoint */
+        UsageComputePoint: {
+            /** Time */
+            time: string;
+            /**
+             * App Requests
+             * @default 0
+             */
+            app_requests: number;
+            /**
+             * Worker Requests
+             * @default 0
+             */
+            worker_requests: number;
+            /**
+             * App Vcpu Ms
+             * @default 0
+             */
+            app_vcpu_ms: number;
+            /**
+             * Worker Vcpu Ms
+             * @default 0
+             */
+            worker_vcpu_ms: number;
+            /**
+             * Billed Ms
+             * @default 0
+             */
+            billed_ms: number;
+        };
+        /** UsageComputeResponse */
+        UsageComputeResponse: {
+            /** Debug Queries */
+            _debug_queries?: components["schemas"]["DebugQuery"][];
+            /** Debug Calls */
+            _debug_calls?: components["schemas"]["DebugCall"][];
+            /** Debug Sqlite */
+            _debug_sqlite?: {
+                [key: string]: unknown;
+            }[];
+            /** Debug Postgres */
+            _debug_postgres?: {
+                [key: string]: unknown;
+            }[];
+            /**
+             * Is Cached
+             * @default false
+             */
+            _is_cached: boolean;
+            _response_cache?: components["schemas"]["ResponseCacheObservation"] | null;
+            /** Section Timings */
+            _section_timings?: components["schemas"]["SectionTimingEntry"][];
+            /**
+             * Source
+             * @enum {string}
+             */
+            source: "fastly" | "logged" | "unavailable" | "not_applicable";
+            /** Reason */
+            reason?: string | null;
+            /** Scope */
+            scope?: "scorer" | null;
+            /** Sample Rate */
+            sample_rate?: number | null;
+            /**
+             * Requests
+             * @default 0
+             */
+            requests: number;
+            /**
+             * Vcpu Ms
+             * @default 0
+             */
+            vcpu_ms: number;
+            /**
+             * Billed Ms
+             * @default 0
+             */
+            billed_ms: number;
+            /**
+             * Kv Class A
+             * @default 0
+             */
+            kv_class_a: number;
+            /**
+             * Kv Class B
+             * @default 0
+             */
+            kv_class_b: number;
+            /**
+             * App Requests
+             * @default 0
+             */
+            app_requests: number;
+            /**
+             * Worker Requests
+             * @default 0
+             */
+            worker_requests: number;
+            /**
+             * App Vcpu Ms
+             * @default 0
+             */
+            app_vcpu_ms: number;
+            /**
+             * Worker Vcpu Ms
+             * @default 0
+             */
+            worker_vcpu_ms: number;
+            /** Covered From */
+            covered_from?: string | null;
+            /** Covered To */
+            covered_to?: string | null;
+            /** Data */
+            data?: components["schemas"]["UsageComputePoint"][];
         };
         /** UsageLogActivityPoint */
         UsageLogActivityPoint: {
@@ -19971,8 +18187,24 @@ export interface components {
             class_b_rate_per_10k?: number | null;
             /** Cdn Egress Rate Per Gb */
             cdn_egress_rate_per_gb?: number | null;
+            /** Cdn Request Rate Per 10K */
+            cdn_request_rate_per_10k?: number | null;
             /** Storage Rate Per Gb Month */
             storage_rate_per_gb_month?: number | null;
+            /** Compute Request Rate Per Million */
+            compute_request_rate_per_million?: number | null;
+            /** Compute Vcpu Rate Per Million Ms */
+            compute_vcpu_rate_per_million_ms?: number | null;
+            /** Compute Vcpu Free Ms Per Request */
+            compute_vcpu_free_ms_per_request?: number | null;
+            /** Compute Vcpu Excess Rate Per Second */
+            compute_vcpu_excess_rate_per_second?: number | null;
+            /** Compute Vcpu Rounding Ms */
+            compute_vcpu_rounding_ms?: number | null;
+            /** Kv Class A Rate Per Million */
+            kv_class_a_rate_per_million?: number | null;
+            /** Kv Class B Rate Per Million */
+            kv_class_b_rate_per_million?: number | null;
             /** Min Billed Days */
             min_billed_days?: number | null;
             /** Billing Zone */
@@ -19981,8 +18213,6 @@ export interface components {
             enabled?: boolean | null;
             /** Retention Days */
             retention_days?: number | null;
-            /** Track Duckdb Httpfs */
-            track_duckdb_httpfs?: boolean | null;
         } & {
             [key: string]: unknown;
         };
@@ -20002,8 +18232,24 @@ export interface components {
             class_b_rate_per_10k?: number | null;
             /** Cdn Egress Rate Per Gb */
             cdn_egress_rate_per_gb?: number | null;
+            /** Cdn Request Rate Per 10K */
+            cdn_request_rate_per_10k?: number | null;
             /** Storage Rate Per Gb Month */
             storage_rate_per_gb_month?: number | null;
+            /** Compute Request Rate Per Million */
+            compute_request_rate_per_million?: number | null;
+            /** Compute Vcpu Rate Per Million Ms */
+            compute_vcpu_rate_per_million_ms?: number | null;
+            /** Compute Vcpu Free Ms Per Request */
+            compute_vcpu_free_ms_per_request?: number | null;
+            /** Compute Vcpu Excess Rate Per Second */
+            compute_vcpu_excess_rate_per_second?: number | null;
+            /** Compute Vcpu Rounding Ms */
+            compute_vcpu_rounding_ms?: number | null;
+            /** Kv Class A Rate Per Million */
+            kv_class_a_rate_per_million?: number | null;
+            /** Kv Class B Rate Per Million */
+            kv_class_b_rate_per_million?: number | null;
             /** Min Billed Days */
             min_billed_days?: number | null;
             /** Billing Zone */
@@ -20056,6 +18302,19 @@ export interface components {
             note: string;
             /** Fos Fields Found */
             fos_fields_found: string[];
+            /**
+             * Source
+             * @default local
+             * @enum {string}
+             */
+            source: "local" | "fastly";
+            /**
+             * Complete
+             * @default true
+             */
+            complete: boolean;
+            /** Provenance */
+            provenance?: string[];
         };
         /** UsageRumBreakdownResponse */
         UsageRumBreakdownResponse: {
@@ -20172,6 +18431,18 @@ export interface components {
             _response_cache?: components["schemas"]["ResponseCacheObservation"] | null;
             /** Section Timings */
             _section_timings?: components["schemas"]["SectionTimingEntry"][];
+            /** Rollup */
+            rollup?: {
+                [key: string]: unknown;
+            } | null;
+            /** Raw Window */
+            raw_window?: {
+                [key: string]: string;
+            } | null;
+            /** Approx */
+            _approx?: boolean | null;
+            /** Approx Note */
+            _approx_note?: string | null;
             overview?: components["schemas"]["OverviewMetrics"] | null;
             caching?: components["schemas"]["CachingMetrics"] | null;
             security?: components["schemas"]["SecurityMetrics"] | null;
@@ -20179,6 +18450,7 @@ export interface components {
             performance?: components["schemas"]["PerformanceMetrics"] | null;
             network?: components["schemas"]["NetworkMetrics"] | null;
             io?: components["schemas"]["IOMetrics"] | null;
+            fastly_reported?: components["schemas"]["FastlyReportedMetrics"] | null;
         };
         /** ValueTimeSeriesPoint */
         ValueTimeSeriesPoint: {
@@ -20269,6 +18541,8 @@ export interface components {
             items: components["schemas"]["InsightItem_WafSignalSpikesMeta_"][];
             /** Category */
             category?: string | null;
+            /** Placeholder */
+            placeholder?: boolean | null;
         };
         /** WafSignalSpikesMeta */
         WafSignalSpikesMeta: {
@@ -20327,41 +18601,6 @@ export interface components {
             pending_count: number;
             /** Verification Coverage */
             verification_coverage: number;
-        } & {
-            [key: string]: unknown;
-        };
-        /** WizardStateResponse */
-        WizardStateResponse: {
-            /** Service Id */
-            service_id: string;
-            /** Completed Steps */
-            completed_steps: string[];
-            /** Is Complete */
-            is_complete: boolean;
-        } & {
-            [key: string]: unknown;
-        };
-        /**
-         * WizardStepRequest
-         * @description Request body for recording a wizard step completion.
-         */
-        WizardStepRequest: {
-            /** Step */
-            step: string;
-            /**
-             * Details
-             * @default {}
-             */
-            details: {
-                [key: string]: unknown;
-            };
-        };
-        /** WizardStepResponse */
-        WizardStepResponse: {
-            /** Recorded */
-            recorded: boolean;
-            /** Step */
-            step: string;
         } & {
             [key: string]: unknown;
         };
@@ -20608,117 +18847,6 @@ export interface operations {
             };
         };
     };
-    dashboard_raw_csv_api_dashboard_raw_csv_post: {
-        parameters: {
-            query?: {
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["RawRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
     dashboard_field_values_api_dashboard_field_values_post: {
         parameters: {
             query?: {
@@ -20830,7 +18958,7 @@ export interface operations {
             };
         };
     };
-    origin_aggregates_api_origin_aggregates_post: {
+    dashboard_bubbleup_api_dashboard_bubbleup_post: {
         parameters: {
             query?: {
                 service?: string | null;
@@ -20845,7 +18973,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["OriginAggregatesRequest"];
+                "application/json": components["schemas"]["BubbleUpRequest"];
             };
         };
         responses: {
@@ -20855,7 +18983,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["OriginAggregatesResponse"];
+                    "application/json": components["schemas"]["BubbleUpResponse"];
                 };
             };
             /** @description Bad request */
@@ -20941,7 +19069,7 @@ export interface operations {
             };
         };
     };
-    origin_summary_api_origin_summary_post: {
+    origin_aggregates_api_origin_aggregates_post: {
         parameters: {
             query?: {
                 service?: string | null;
@@ -20956,7 +19084,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["OriginRequest"];
+                "application/json": components["schemas"]["OriginAggregatesRequest"];
             };
         };
         responses: {
@@ -20966,7 +19094,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["OriginSummaryResponse"];
+                    "application/json": components["schemas"]["OriginAggregatesResponse"];
                 };
             };
             /** @description Bad request */
@@ -21189,672 +19317,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["OriginSlowUrlsResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    origin_status_codes_api_origin_status_codes_post: {
-        parameters: {
-            query?: {
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["OriginRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["OriginStatusCodesResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    origin_path_breakdown_api_origin_path_breakdown_post: {
-        parameters: {
-            query?: {
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["OriginRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["OriginPathBreakdownResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    origin_pop_latency_api_origin_pop_latency_post: {
-        parameters: {
-            query?: {
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["OriginPopLatencyRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["OriginPopLatencyResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    origin_ip_health_api_origin_ip_health_post: {
-        parameters: {
-            query?: {
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["OriginIpHealthRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["OriginIpHealthResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    origin_shielding_analysis_api_origin_shielding_analysis_post: {
-        parameters: {
-            query?: {
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["OriginShieldingAnalysisRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["OriginShieldingAnalysisResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    origin_drilldown_api_origin_drilldown_post: {
-        parameters: {
-            query?: {
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["OriginDrilldownRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["OriginDrilldownResponse"];
                 };
             };
             /** @description Bad request */
@@ -22167,6 +19629,7 @@ export interface operations {
             query?: {
                 start_time?: string | null;
                 end_time?: string | null;
+                filters?: string | null;
                 service?: string | null;
                 service_id?: string | null;
             };
@@ -22507,6 +19970,7 @@ export interface operations {
                 range_token?: string | null;
                 anchor?: string | null;
                 bucket_seconds?: number;
+                sections?: ("verified_bots_ts" | "ngwaf_verified_bots" | "ngwaf_verified_bots_ts" | "wellknown_bots" | "bot_efficiency" | "tls_fingerprints" | "fingerprint_coverage" | "req_size_dist" | "top_ips_header" | "ipv6_adoption" | "proxy_dist" | "conn_reuse_dist" | "proxies" | "top_bots")[] | null;
                 service?: string | null;
                 service_id?: string | null;
             };
@@ -24024,6 +21488,227 @@ export interface operations {
             };
         };
     };
+    rum_waterfall_api_services__service_id__rum_waterfall_get: {
+        parameters: {
+            query?: {
+                rid?: string | null;
+                trace_id?: string | null;
+                edge_sid?: string | null;
+                url?: string | null;
+                timestamp?: string | null;
+                service?: string | null;
+                service_id?: string | null;
+            };
+            header?: {
+                "x-fastly-service-id"?: string | null;
+                "x-service-id"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RumWaterfallResponse"];
+                };
+            };
+            /** @description Bad request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Unauthenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Rate limited */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Upstream error */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Service unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    rum_request_log_api_services__service_id__rum_request_log_get: {
+        parameters: {
+            query: {
+                req_id: string;
+                timestamp?: string | null;
+                service?: string | null;
+                service_id?: string | null;
+            };
+            header?: {
+                "x-fastly-service-id"?: string | null;
+                "x-service-id"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RumRequestLogResponse"];
+                };
+            };
+            /** @description Bad request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Unauthenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Rate limited */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Upstream error */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Service unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     get_rum_tracker_js_rum_js_get: {
         parameters: {
             query?: {
@@ -24246,6 +21931,117 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": components["schemas"]["QueryRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["QueryResponse"];
+                };
+            };
+            /** @description Bad request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Unauthenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Rate limited */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Upstream error */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Service unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    query_pipe_endpoint_api_query_pipe_post: {
+        parameters: {
+            query?: {
+                service?: string | null;
+                service_id?: string | null;
+            };
+            header?: {
+                "x-fastly-service-id"?: string | null;
+                "x-service-id"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PipeQueryRequest"];
             };
         };
         responses: {
@@ -25112,905 +22908,6 @@ export interface operations {
             };
         };
     };
-    cmcd_status_api_services__service_id__cmcd_status_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Logging service ID */
-                service_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CmcdStatusResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    cmcd_enable_api_services__service_id__cmcd_enable_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Logging service ID */
-                service_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: {
-            content: {
-                "application/json": components["schemas"]["CmcdEnableBody"] | null;
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    cmcd_disable_api_services__service_id__cmcd_disable_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Logging service ID */
-                service_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: {
-            content: {
-                "application/json": components["schemas"]["CmcdDisableBody"] | null;
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    request_export_api_high_scale_services__service_id__exports_post: {
-        parameters: {
-            query?: {
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path: {
-                service_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["HighScaleExportRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HighScaleExportResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    export_status_api_high_scale_services__service_id__exports__export_id__get: {
-        parameters: {
-            query?: {
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path: {
-                service_id: string;
-                export_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HighScaleExportResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    cancel_export_api_high_scale_services__service_id__exports__export_id__cancel_post: {
-        parameters: {
-            query?: {
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path: {
-                service_id: string;
-                export_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HighScaleExportCancelResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    get_request_facts_root_api_high_scale_request_facts_get: {
-        parameters: {
-            query?: {
-                start_time?: string | null;
-                end_time?: string | null;
-                limit?: number;
-                cursor?: string | null;
-                status?: string | null;
-                domain?: string | null;
-                pop?: string | null;
-                country?: string | null;
-                batch_id?: string | null;
-                emulate_standard?: boolean;
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HighScaleRequestFactResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service binding conflict */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    post_request_facts_root_api_high_scale_request_facts_post: {
-        parameters: {
-            query?: {
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["HighScaleRequestFactRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HighScaleRequestFactResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service binding conflict */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
     request_facts_api_high_scale_services__service_id__request_facts_post: {
         parameters: {
             query?: {
@@ -26133,25 +23030,16 @@ export interface operations {
             };
         };
     };
-    rum_facts_api_high_scale_services__service_id__rum_facts__domain__post: {
+    restore_from_fos_endpoint_api_high_scale_restore_from_fos_post: {
         parameters: {
-            query?: {
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path: {
-                service_id: string;
-                domain: string;
-            };
+            query?: never;
+            header?: never;
+            path?: never;
             cookie?: never;
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["HighScaleRequestFactRequest"];
+                "application/json": components["schemas"]["HighScaleRestoreFromFosRequest"];
             };
         };
         responses: {
@@ -26161,584 +23049,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HighScaleRumFactResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    cmcd_facts_api_high_scale_services__service_id__cmcd_facts_post: {
-        parameters: {
-            query?: {
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path: {
-                service_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["HighScaleRequestFactRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HighScaleRequestFactResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    aggregates_api_high_scale_services__service_id__aggregates_post: {
-        parameters: {
-            query?: {
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path: {
-                service_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["HighScaleAggregateRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HighScaleAggregateResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service binding conflict */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    submit_query_api_high_scale_services__service_id__queries_post: {
-        parameters: {
-            query?: {
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path: {
-                service_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["HighScaleQueryRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HighScaleQueryResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service binding conflict */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    query_job_status_api_high_scale_services__service_id__queries__job_id__get: {
-        parameters: {
-            query?: {
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path: {
-                service_id: string;
-                job_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HighScaleHistoricalJobResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    cancel_query_job_api_high_scale_services__service_id__queries__job_id__cancel_post: {
-        parameters: {
-            query?: {
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path: {
-                service_id: string;
-                job_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HighScaleHistoricalJobCancelResponse"];
+                    "application/json": components["schemas"]["HighScaleRestoreFromFosResponse"];
                 };
             };
             /** @description Bad request */
@@ -26961,6 +23272,117 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CacheCollapseDetailResponse"];
+                };
+            };
+            /** @description Bad request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Unauthenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Rate limited */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Upstream error */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Service unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    patterns_endpoint_api_insights_patterns_post: {
+        parameters: {
+            query?: {
+                service?: string | null;
+                service_id?: string | null;
+            };
+            header?: {
+                "x-fastly-service-id"?: string | null;
+                "x-service-id"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PatternsRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PatternsResponse"];
                 };
             };
             /** @description Bad request */
@@ -27502,6 +23924,555 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Bad request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Unauthenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Rate limited */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Upstream error */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Service unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    list_casebooks_api_casebooks_get: {
+        parameters: {
+            query?: {
+                service?: string | null;
+                service_id?: string | null;
+            };
+            header?: {
+                "x-fastly-service-id"?: string | null;
+                "x-service-id"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Casebook"][];
+                };
+            };
+            /** @description Bad request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Unauthenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Rate limited */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Upstream error */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Service unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    create_casebook_api_casebooks_post: {
+        parameters: {
+            query?: {
+                service?: string | null;
+                service_id?: string | null;
+            };
+            header?: {
+                "x-fastly-service-id"?: string | null;
+                "x-service-id"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CasebookCreate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Casebook"];
+                };
+            };
+            /** @description Bad request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Unauthenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Rate limited */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Upstream error */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Service unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_casebook_api_casebooks__casebook_id__get: {
+        parameters: {
+            query?: {
+                service?: string | null;
+                service_id?: string | null;
+            };
+            header?: {
+                "x-fastly-service-id"?: string | null;
+                "x-service-id"?: string | null;
+            };
+            path: {
+                casebook_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Casebook"];
+                };
+            };
+            /** @description Bad request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Unauthenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Rate limited */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Upstream error */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Service unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    delete_casebook_api_casebooks__casebook_id__delete: {
+        parameters: {
+            query?: {
+                service?: string | null;
+                service_id?: string | null;
+            };
+            header?: {
+                "x-fastly-service-id"?: string | null;
+                "x-service-id"?: string | null;
+            };
+            path: {
+                casebook_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OkResponse"];
+                };
+            };
+            /** @description Bad request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Unauthenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Rate limited */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Upstream error */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Service unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    update_casebook_api_casebooks__casebook_id__patch: {
+        parameters: {
+            query?: {
+                service?: string | null;
+                service_id?: string | null;
+            };
+            header?: {
+                "x-fastly-service-id"?: string | null;
+                "x-service-id"?: string | null;
+            };
+            path: {
+                casebook_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CasebookUpdate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Casebook"];
+                };
             };
             /** @description Bad request */
             400: {
@@ -28677,902 +25648,6 @@ export interface operations {
             };
         };
     };
-    log_field_audit_api_services__service_id__log_field_audit_get: {
-        parameters: {
-            query?: {
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path: {
-                service_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["LogFieldAuditResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    wizard_state_api_services__service_id__control_room_wizard_state_get: {
-        parameters: {
-            query?: {
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path: {
-                service_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["WizardStateResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    wizard_step_api_services__service_id__control_room_wizard_step_post: {
-        parameters: {
-            query?: {
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path: {
-                service_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["WizardStepRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["WizardStepResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    control_room_mitigations_api_services__service_id__control_room_mitigations_post: {
-        parameters: {
-            query?: {
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path: {
-                service_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["MutationStub"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ControlRoomActionResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    control_room_rules_api_services__service_id__control_room_rules_post: {
-        parameters: {
-            query?: {
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path: {
-                service_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["MutationStub"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ControlRoomActionResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    control_room_allowlist_api_services__service_id__control_room_allowlist_post: {
-        parameters: {
-            query?: {
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path: {
-                service_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["MutationStub"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ControlRoomActionResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    control_room_big_red_button_api_services__service_id__control_room_big_red_button_post: {
-        parameters: {
-            query?: {
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path: {
-                service_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["MutationStub"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ControlRoomActionResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    control_room_cost_governor_api_services__service_id__control_room_cost_governor_post: {
-        parameters: {
-            query?: {
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path: {
-                service_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["MutationStub"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ControlRoomActionResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
     realtime_seed_api_services__service_id__realtime_seed_get: {
         parameters: {
             query?: {
@@ -30013,23 +26088,18 @@ export interface operations {
             };
         };
     };
-    control_room_tab_api_services__service_id__control_room__tab__get: {
+    mcp_endpoint_api_mcp_post: {
         parameters: {
-            query?: {
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path: {
-                tab: string;
-                service_id: string;
-            };
+            query?: never;
+            header?: never;
+            path?: never;
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["McpJsonRpcRequest"];
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {
@@ -30037,7 +26107,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ControlRoomTabResponse"];
+                    "application/json": components["schemas"]["McpJsonRpcResponse"];
                 };
             };
             /** @description Bad request */
@@ -30252,109 +26322,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    api_service_clear_time_range_api_services__service_id__time_range_delete: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                service_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["OkMessageResponse"];
                 };
             };
             /** @description Bad request */
@@ -31072,18 +27039,28 @@ export interface operations {
             };
         };
     };
-    api_service_log_fields_set_api_services__service_id__log_fields_post: {
+    api_service_update_logging_settings_api_services__service_id__logging_settings_update_post: {
         parameters: {
-            query?: never;
+            query?: {
+                period?: number | null;
+                sample_rate?: number | null;
+                prefix?: string | null;
+                edge_only?: boolean | null;
+                custom_condition?: string | null;
+                update_format?: boolean;
+                cmcd_enabled?: boolean | null;
+                cmcd_mode?: string | null;
+                cmcd_version?: number | null;
+            };
             header?: never;
             path: {
                 service_id: string;
             };
             cookie?: never;
         };
-        requestBody: {
+        requestBody?: {
             content: {
-                "application/json": components["schemas"]["LogFieldsUpdateRequest"];
+                "application/json": components["schemas"]["LoggingSettingsUpdateBody"] | null;
             };
         };
         responses: {
@@ -31093,7 +27070,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["LogFieldsUpdateResponse"];
+                    "application/json": unknown;
                 };
             };
             /** @description Bad request */
@@ -31179,19 +27156,9 @@ export interface operations {
             };
         };
     };
-    api_service_update_logging_settings_api_services__service_id__logging_settings_update_post: {
+    api_service_terraform_preview_api_services__service_id__terraform_preview_get: {
         parameters: {
-            query?: {
-                period?: number | null;
-                sample_rate?: number | null;
-                prefix?: string | null;
-                edge_only?: boolean | null;
-                custom_condition?: string | null;
-                update_format?: boolean;
-                cmcd_enabled?: boolean | null;
-                cmcd_mode?: string | null;
-                cmcd_version?: number | null;
-            };
+            query?: never;
             header?: never;
             path: {
                 service_id: string;
@@ -31206,7 +27173,110 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["TerraformPreviewResponse"];
+                };
+            };
+            /** @description Bad request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Unauthenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Rate limited */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Upstream error */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Service unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    api_service_terraform_export_api_services__service_id__terraform_export_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                service_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description ZIP archive of service-only Terraform files (Content-Disposition: attachment). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/zip": string;
                 };
             };
             /** @description Bad request */
@@ -32474,10 +28544,10 @@ export interface operations {
     };
     provision_list_services_api_provision_services_get: {
         parameters: {
-            query: {
-                token: string;
+            query?: never;
+            header?: {
+                authorization?: string | null;
             };
-            header?: never;
             path?: never;
             cookie?: never;
         };
@@ -32699,111 +28769,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ProvisionCheckDomainResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    provision_check_fos_api_provision_check_fos_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["CheckFosRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ProvisionCheckFosResponse"];
                 };
             };
             /** @description Bad request */
@@ -33414,222 +29379,10 @@ export interface operations {
             };
         };
     };
-    provision_ingest_api_provision_ingest_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["ProvisionConfigRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ProvisionIngestResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    provision_check_config_api_provision_check_config_get: {
-        parameters: {
-            query: {
-                token: string;
-                service_id?: string | null;
-                cdn_service_id: string;
-                bucket: string;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ProvisionCheckConfigResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
     provision_ngwaf_workspaces_api_provision_ngwaf_workspaces_get: {
         parameters: {
             query?: {
                 service_id?: string | null;
-                token?: string;
             };
             header?: {
                 authorization?: string | null;
@@ -33733,9 +29486,7 @@ export interface operations {
     };
     provision_set_ngwaf_workspace_api_provision_services__service_id__ngwaf_workspace_patch: {
         parameters: {
-            query?: {
-                token?: string;
-            };
+            query?: never;
             header?: {
                 authorization?: string | null;
             };
@@ -35033,6 +30784,115 @@ export interface operations {
             };
         };
     };
+    usage_compute_api_usage_compute_get: {
+        parameters: {
+            query?: {
+                start_time?: string;
+                end_time?: string;
+                service?: string | null;
+                service_id?: string | null;
+            };
+            header?: {
+                "x-fastly-service-id"?: string | null;
+                "x-service-id"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UsageComputeResponse"];
+                };
+            };
+            /** @description Bad request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Unauthenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Rate limited */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Upstream error */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Service unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     list_queries_api_admin_queries_get: {
         parameters: {
             query?: {
@@ -35376,113 +31236,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SlowQueriesResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    clear_persisted_slow_queries_api_admin_slow_queries_delete: {
-        parameters: {
-            query?: {
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["SlowQueriesClearResponse"];
                 };
             };
             /** @description Bad request */
@@ -36620,9 +32373,13 @@ export interface operations {
     refresh_pop_locations_api_admin_pop_locations_refresh_post: {
         parameters: {
             query?: {
-                token?: string | null;
+                service?: string | null;
+                service_id?: string | null;
             };
-            header?: never;
+            header?: {
+                "x-fastly-service-id"?: string | null;
+                "x-service-id"?: string | null;
+            };
             path?: never;
             cookie?: never;
         };
@@ -37750,4026 +33507,6 @@ export interface operations {
             };
         };
     };
-    api_high_scale_retention_recommendation_api_admin_high_scale_retention_recommendation_get: {
-        parameters: {
-            query: {
-                service_id?: string | null;
-                /** @description Observed or estimated request events per second */
-                events_per_second: number;
-                average_row_bytes?: number;
-                /** @description Serving volume size; defaults to the sampled volume */
-                total_bytes?: number | null;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HighScaleRetentionRecommendationResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    rebuild_country_daily_rollup_api_admin_rebuild_country_daily_rollup_post: {
-        parameters: {
-            query?: {
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["RebuildCountryDailyRollupRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["RebuildCountryDailyRollupResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    rebuild_daily_rollup_fields_api_admin_rebuild_daily_rollup_fields_post: {
-        parameters: {
-            query?: {
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["RebuildDailyRollupFieldsRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["RebuildDailyRollupFieldsResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    optimize_now_api_admin_optimize_now_post: {
-        parameters: {
-            query?: {
-                /** @description Override auto-derived threshold. Pass 1 for max-aggressive cleanup. */
-                min_files?: number | null;
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["OptimizeNowResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    optimize_service_api_admin_optimize__service_id__post: {
-        parameters: {
-            query?: {
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path: {
-                service_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["OptimizeNowResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    expire_snapshots_service_api_admin_expire_snapshots__service_id__post: {
-        parameters: {
-            query?: {
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path: {
-                service_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ExpireSnapshotsResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    backfill_bundle_rollups_api_admin_backfill_bundle_rollups_post: {
-        parameters: {
-            query?: {
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["BackfillBundleRollupsResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    rebuild_time_series_rollups_api_admin_rebuild_time_series_rollups_post: {
-        parameters: {
-            query?: {
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["RebuildTimeSeriesRollupsRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["RebuildTimeSeriesRollupsResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    consolidate_rollups_api_admin_consolidate_rollups_post: {
-        parameters: {
-            query?: {
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ConsolidateRollupsResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    rollup_compact_now_api_admin_rollups_compact__service_id__post: {
-        parameters: {
-            query?: {
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path: {
-                service_id: string | null;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["RollupCompactResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    rollup_compact_now_api_admin_rollups_compact_post: {
-        parameters: {
-            query?: {
-                service_id?: string | null;
-                service?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["RollupCompactResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    rollup_heal_now_api_admin_rollups_heal__service_id__post: {
-        parameters: {
-            query?: {
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path: {
-                service_id: string | null;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["RollupHealResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    rollup_heal_now_api_admin_rollups_heal_post: {
-        parameters: {
-            query?: {
-                service_id?: string | null;
-                service?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["RollupHealResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    rollup_heal_now_api_admin_rollup_heal__service_id__post: {
-        parameters: {
-            query?: {
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path: {
-                service_id: string | null;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["RollupHealResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    rollup_heal_now_api_admin_rollup_heal_post: {
-        parameters: {
-            query?: {
-                service_id?: string | null;
-                service?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["RollupHealResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    rollup_status_api_admin_rollups_status__service_id__get: {
-        parameters: {
-            query?: {
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path: {
-                service_id: string | null;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["RollupStatusResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    rollup_status_api_admin_rollups_status_get: {
-        parameters: {
-            query?: {
-                service_id?: string | null;
-                service?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["RollupStatusResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    local_compact_now_api_admin_compact__service_id__post: {
-        parameters: {
-            query?: {
-                /** @description Compact partitions with strictly more files than this. Default 3 = normal cron behaviour. Pass 1 to dedupe the 2-3-file orphan pattern. Pass 0 to force-rewrite every partition through the dedup pipeline (one-shot historical cleanup of intra-file dups in single-parquet partitions). */
-                min_files?: number;
-                /** @description Report what would happen without writing. */
-                dry_run?: boolean;
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path: {
-                service_id: string | null;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["LocalCompactNowResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    local_compact_now_api_admin_local_compact_now_post: {
-        parameters: {
-            query?: {
-                service_id?: string | null;
-                /** @description Compact partitions with strictly more files than this. Default 3 = normal cron behaviour. Pass 1 to dedupe the 2-3-file orphan pattern. Pass 0 to force-rewrite every partition through the dedup pipeline (one-shot historical cleanup of intra-file dups in single-parquet partitions). */
-                min_files?: number;
-                /** @description Report what would happen without writing. */
-                dry_run?: boolean;
-                service?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["LocalCompactNowResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    compaction_stats_api_admin_compaction_status__service_id__get: {
-        parameters: {
-            query?: {
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path: {
-                service_id: string | null;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CompactionStatsResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    compaction_stats_api_admin_compaction_status_get: {
-        parameters: {
-            query?: {
-                service_id?: string | null;
-                service?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CompactionStatsResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    compaction_stats_api_admin_compaction_stats_get: {
-        parameters: {
-            query?: {
-                service_id?: string | null;
-                service?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CompactionStatsResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    partial_hour_merge_now_api_admin_partial_hour_merge__service_id__post: {
-        parameters: {
-            query?: {
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path: {
-                service_id: string | null;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["PartialHourMergeResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    partial_hour_merge_now_api_admin_partial_hour_merge_post: {
-        parameters: {
-            query?: {
-                service_id?: string | null;
-                service?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["PartialHourMergeResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    partial_hour_status_api_admin_partial_hour_status__service_id__get: {
-        parameters: {
-            query?: {
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path: {
-                service_id: string | null;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["PartialHourStatusResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    partial_hour_status_api_admin_partial_hour_status_get: {
-        parameters: {
-            query?: {
-                service_id?: string | null;
-                service?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["PartialHourStatusResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    update_metadata_retention_api_admin_metadata_retention_patch: {
-        parameters: {
-            query?: {
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["MetadataRetentionUpdate"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["MetadataRetentionResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    metadata_storage_api_admin_metadata_storage_get: {
-        parameters: {
-            query?: {
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["MetadataStorageResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    metadata_cleanup_now_api_admin_metadata_cleanup__service_id__post: {
-        parameters: {
-            query?: {
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path: {
-                service_id: string | null;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    metadata_cleanup_now_api_admin_metadata_cleanup_post: {
-        parameters: {
-            query?: {
-                service_id?: string | null;
-                service?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    storage_info_endpoint_api_admin_storage_info_get: {
-        parameters: {
-            query?: {
-                table_name?: "logs" | "client_vitals" | "client_errors";
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["StorageTableInfoResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    storage_calendar_endpoint_api_admin_storage_calendar_get: {
-        parameters: {
-            query?: {
-                table_name?: "logs" | "client_vitals" | "client_errors";
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["StorageCalendarResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    storage_commit_endpoint_api_admin_commit__service_id__post: {
-        parameters: {
-            query?: {
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path: {
-                service_id: string | null;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            202: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["SyncStartResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    storage_commit_endpoint_api_admin_commit_storage_post: {
-        parameters: {
-            query?: {
-                service_id?: string | null;
-                service?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            202: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["SyncStartResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    rebuild_local_view_endpoint_api_admin_rebuild_local_view_post: {
-        parameters: {
-            query?: {
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            202: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["SyncStartResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    reset_logs_endpoint_api_admin_reset_logs_post: {
-        parameters: {
-            query?: {
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["ResetLogsRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    reset_rum_endpoint_api_admin_reset_rum_post: {
-        parameters: {
-            query?: {
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["ResetLogsRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
     raw_tree_endpoint_api_admin_raw_tree_get: {
         parameters: {
             query?: {
@@ -42099,114 +33836,6 @@ export interface operations {
         parameters: {
             query?: {
                 key?: string;
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    download_all_files_api_download_all_get: {
-        parameters: {
-            query?: {
-                include?: string;
                 service?: string | null;
                 service_id?: string | null;
             };
@@ -42930,111 +34559,7 @@ export interface operations {
             };
         };
     };
-    trigger_duckdb_recycle_endpoint_api_admin_duckdb_recycle_post: {
-        parameters: {
-            query?: {
-                /** @description Bypass RSS threshold check and force recycle */
-                force?: boolean;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["DuckdbRecycleResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    get_duckdb_status_endpoint_api_admin_duckdb_status_get: {
+    api_ingest_status_api_admin_ingest_status_get: {
         parameters: {
             query?: never;
             header?: never;
@@ -43049,7 +34574,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["DuckdbStatusResponse"];
+                    "application/json": components["schemas"]["IngestStatusResponse"];
                 };
             };
             /** @description Bad request */
@@ -43135,108 +34660,7 @@ export interface operations {
             };
         };
     };
-    api_celery_status_api_admin_celery_status_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CeleryStatusResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    api_celery_ledger_list_api_admin_celery_ledger_get: {
+    api_ingest_ledger_list_api_admin_ingest_ledger_get: {
         parameters: {
             query?: {
                 /** @description Filter by ledger status ('problem', 'all', 'dead_letter', 'quarantined', 'discovered', 'claimed', 'committed') */
@@ -43344,7 +34768,7 @@ export interface operations {
             };
         };
     };
-    api_celery_ledger_retry_api_admin_celery_ledger_retry_post: {
+    api_ingest_ledger_retry_api_admin_ingest_ledger_retry_post: {
         parameters: {
             query?: never;
             header?: never;
@@ -43449,7 +34873,7 @@ export interface operations {
             };
         };
     };
-    api_celery_ledger_purge_api_admin_celery_ledger_purge_post: {
+    api_ingest_ledger_purge_api_admin_ingest_ledger_purge_post: {
         parameters: {
             query?: never;
             header?: never;
@@ -44107,115 +35531,6 @@ export interface operations {
             };
         };
     };
-    rum_sync_service_api_admin_rum_sync__service_id__post: {
-        parameters: {
-            query?: {
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path: {
-                service_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["SyncStartResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
     rum_discovery_service_api_admin_rum_discovery__service_id__post: {
         parameters: {
             query?: {
@@ -44763,6 +36078,662 @@ export interface operations {
             };
         };
     };
+    update_metadata_retention_api_admin_metadata_retention_patch: {
+        parameters: {
+            query?: {
+                service?: string | null;
+                service_id?: string | null;
+            };
+            header?: {
+                "x-fastly-service-id"?: string | null;
+                "x-service-id"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MetadataRetentionUpdate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MetadataRetentionResponse"];
+                };
+            };
+            /** @description Bad request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Unauthenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Rate limited */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Upstream error */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Service unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    metadata_storage_api_admin_metadata_storage_get: {
+        parameters: {
+            query?: {
+                service?: string | null;
+                service_id?: string | null;
+            };
+            header?: {
+                "x-fastly-service-id"?: string | null;
+                "x-service-id"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MetadataStorageResponse"];
+                };
+            };
+            /** @description Bad request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Unauthenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Rate limited */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Upstream error */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Service unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    metadata_cleanup_now_api_admin_metadata_cleanup__service_id__post: {
+        parameters: {
+            query?: {
+                service?: string | null;
+                service_id?: string | null;
+            };
+            header?: {
+                "x-fastly-service-id"?: string | null;
+                "x-service-id"?: string | null;
+            };
+            path: {
+                service_id: string | null;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Bad request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Unauthenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Rate limited */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Upstream error */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Service unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    metadata_cleanup_now_api_admin_metadata_cleanup_post: {
+        parameters: {
+            query?: {
+                service_id?: string | null;
+                service?: string | null;
+            };
+            header?: {
+                "x-fastly-service-id"?: string | null;
+                "x-service-id"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Bad request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Unauthenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Rate limited */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Upstream error */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Service unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    reset_logs_endpoint_api_admin_reset_logs_post: {
+        parameters: {
+            query?: {
+                service?: string | null;
+                service_id?: string | null;
+            };
+            header?: {
+                "x-fastly-service-id"?: string | null;
+                "x-service-id"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ResetLogsRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Bad request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Unauthenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Rate limited */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Upstream error */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Service unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    reset_rum_endpoint_api_admin_reset_rum_post: {
+        parameters: {
+            query?: {
+                service?: string | null;
+                service_id?: string | null;
+            };
+            header?: {
+                "x-fastly-service-id"?: string | null;
+                "x-service-id"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ResetLogsRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Bad request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Unauthenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation failed */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Rate limited */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Upstream error */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Service unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     list_quarantine_api_admin_quarantine_get: {
         parameters: {
             query?: {
@@ -45198,114 +37169,6 @@ export interface operations {
             };
         };
     };
-    purge_quarantine_evidence_api_admin_quarantine_purge_post: {
-        parameters: {
-            query?: {
-                item_id?: number | null;
-                service?: string | null;
-                service_id?: string | null;
-            };
-            header?: {
-                "x-fastly-service-id"?: string | null;
-                "x-service-id"?: string | null;
-            };
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["QuarantineDeleteResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
     sync_status_api_sync_status_get: {
         parameters: {
             query?: {
@@ -45415,11 +37278,10 @@ export interface operations {
             };
         };
     };
-    sync_status_api_admin_sync_status_get: {
+    purge_quarantine_evidence_api_admin_quarantine_purge_post: {
         parameters: {
             query?: {
-                skip_fos?: boolean;
-                force?: boolean;
+                item_id?: number | null;
                 service?: string | null;
                 service_id?: string | null;
             };
@@ -45438,7 +37300,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["SyncStatusResponse"];
+                    "application/json": components["schemas"]["QuarantineDeleteResponse"];
                 };
             };
             /** @description Bad request */
@@ -48492,113 +40354,6 @@ export interface operations {
             };
         };
     };
-    scoring_dashboard_api_services__service_id__scoring_dashboard_get: {
-        parameters: {
-            query?: {
-                since_hours?: number;
-                /** @description Preview cutoff for threshold-preview block */
-                threshold?: number;
-            };
-            header?: never;
-            path: {
-                service_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ScoringDashboardResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
     scoring_config_composite_api_services__service_id__scoring_config_get: {
         parameters: {
             query?: never;
@@ -48706,7 +40461,7 @@ export interface operations {
     scoring_retrain_api_services__service_id__scoring_retrain_post: {
         parameters: {
             query?: {
-                /** @description Window of DuckDB traffic to train on */
+                /** @description Window of ClickHouse traffic to train on */
                 since_days?: number;
                 /** @description Override matrix version label; defaults to today's date */
                 version?: string | null;
@@ -49878,110 +41633,6 @@ export interface operations {
             };
         };
     };
-    recent_sqlite_api_debug_recent_sqlite_get: {
-        parameters: {
-            query?: {
-                limit?: number;
-                since_seq?: number;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["RecentSqliteResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
     recent_sqlite_api_debug_recent_postgres_get: {
         parameters: {
             query?: {
@@ -50086,107 +41737,6 @@ export interface operations {
             };
         };
     };
-    clear_sqlite_api_debug_clear_sqlite_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ClearSqliteResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
     clear_sqlite_api_debug_clear_postgres_post: {
         parameters: {
             query?: never;
@@ -50203,211 +41753,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ClearSqliteResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    debug_state_api_debug_state_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["DebugStateResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    get_page_telemetry_endpoint_api_debug_page_telemetry_get: {
-        parameters: {
-            query: {
-                /** @description Unique page-load ID generated by the frontend */
-                page_load_id: string;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["PageTelemetryResponse"];
                 };
             };
             /** @description Bad request */
@@ -52054,315 +43399,6 @@ export interface operations {
             };
         };
     };
-    regenerate_invite_passcode_api_admin_share_invites__invite_id__regenerate_passcode_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                invite_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["PasscodeRegenerateResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    revoke_invite_api_admin_share_invites__invite_id__revoke_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                invite_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["InviteMutationAck"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    reactivate_invite_api_admin_share_invites__invite_id__reactivate_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                invite_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["InviteRecord"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
     delete_invite_api_admin_share_invites__invite_id__delete: {
         parameters: {
             query?: never;
@@ -52570,109 +43606,6 @@ export interface operations {
         };
     };
     boot_session_api_admin_share_sessions__session_id__boot_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                session_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["OkResponse"];
-                };
-            };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Unauthenticated */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Validation failed */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Rate limited */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Internal error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Upstream error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-            /** @description Service unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorEnvelope"];
-                };
-            };
-        };
-    };
-    revoke_session_api_admin_share_sessions__session_id__revoke_post: {
         parameters: {
             query?: never;
             header?: never;

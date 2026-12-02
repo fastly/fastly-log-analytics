@@ -44,20 +44,6 @@ def collapse_network_objects(
     )
 
 
-@functools.lru_cache(maxsize=512)
-def collapse_cidr_ranges(cidrs_key: tuple[str, ...]) -> CidrIntervals:
-    """Collapse CIDR strings into sorted disjoint ``(starts, ends)`` integer intervals per IP version."""
-    nets: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
-    for raw in cidrs_key:
-        if not raw:
-            continue
-        try:
-            nets.append(ipaddress.ip_network(raw, strict=False))
-        except ValueError:
-            continue
-    return collapse_network_objects(nets)
-
-
 @functools.lru_cache(maxsize=16384)
 def parse_ip_int_version(ip: str) -> tuple[int, int] | None:
     """Parse an IP literal into ``(int(ip_obj), ip_obj.version)``, cached across lookups."""

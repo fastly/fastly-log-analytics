@@ -269,7 +269,6 @@ If `MATRIX_LOAD_FAIL_COUNT` is non-zero, the scorer can't read the matrix from t
   | GET / PUT | `/api/services/{svc}/scoring/threshold` | Commit-style threshold |
   | GET | `/api/services/{svc}/scoring/threshold-preview` | Counterfactual preview |
   | POST | `/api/services/{svc}/scoring/retrain` | Recompute matrix from recent traffic |
-  | GET | `/api/services/{svc}/scoring/dashboard` | Aggregated dashboard payload |
   | GET | `/api/services/{svc}/scoring/evaluation/per-reason` | Per-rule AUC |
   | GET | `/api/services/{svc}/scoring/audit` | Audit log |
   | POST | `/api/services/{svc}/scoring/rotate-key` | Rotate AES cookie key |

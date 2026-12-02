@@ -181,15 +181,3 @@ export function PragmaMissingDialog({
     </Dialog>
   )
 }
-
-export function ScoringVclTab({ serviceId }: { serviceId: string }) {
-  return (
-    <div className="space-y-4">
-      <StepListDescription
-        intro="VCL & Compute deployment lifecycle for"
-        serviceId={serviceId}
-        steps={ENABLE_STEPS}
-      />
-    </div>
-  )
-}

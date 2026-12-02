@@ -195,14 +195,15 @@ export function selectMockFactory() {
 export const API_BASE = 'http://127.0.0.1:8000'
 
 export const FULL_CONFIG: ProvisionConfig = {
-  endpoint_name: 'My EP', fos_region: 'us-east-1', fos_endpoint: '', fos_bucket_name: 'my-bucket',
-  fos_prefix: 'logs/', fos_access_key: 'AK', fos_secret_key: 'SK', sample_rate: 1, edge_only: true,
+  capture: 'managed', terraform_managed: false, endpoint_name: 'My EP', fos_region: 'us-east-1', fos_endpoint: '', fos_bucket_name: 'fla-000000000000000000000001',
+  fos_bucket_generated: true,
+  fos_prefix: 'logs/', sample_rate: 1, edge_only: true,
   custom_condition: '', log_period: 60, rum_log_period: 300, cdn_service_name: 'My CDN',
-  cdn_prefix: 'mycdn', cdn_shield: 'iad-va-us', cdn_url: '', cdn_secret: '', enable_cron_sync: true,
-  delete_after: false, commit_interval_mins: 5, enable_cron_compact: true,
+  cdn_prefix: 'mycdn', cdn_domain_generated: false, cdn_shield: 'iad-va-us', cdn_url: '', cdn_secret: '', enable_cron_sync: true,
+  delete_after: false, snapshot_interval_minutes: 5,
   log_fields: { groups: [], field_overrides: {} }, ngwaf_workspace_id: '', cmcd_enabled: false,
   cmcd_mode: 'query_string', cmcd_version: 1, logging_enabled: true, rum_enabled: false,
-  log_retention_days: 30, rum_retention_days: 30, cache_retention_days: 14, rollup_retention_months: 12,
+  log_retention_days: 30, rum_retention_days: 30,
   rum_custom_condition: '', faro_version: null,
 }
 
@@ -210,7 +211,7 @@ export function serviceStoreMockFactory() {
   return {
     useServiceStore: zustandMock({ activeServiceId: 'svc-test' as string | null }) as unknown,
     useDebugStore: zustandMock({ enabled: false, apiCallsEnabled: false }) as unknown,
-    useSessionRoleStore: zustandMock({ isRemoteAnalyst: false, setIsRemoteAnalyst: vi.fn() }) as unknown,
+    useSessionRoleStore: zustandMock({ role: 'admin', setRole: vi.fn() }) as unknown,
   }
 }
 
@@ -233,8 +234,10 @@ export const invalidInput = (value: unknown): never => value as never
 type GetResult = Awaited<ReturnType<typeof client.GET>>
 type PostResult = Awaited<ReturnType<typeof client.POST>>
 
-export const getOk = (data: NonNullable<GetResult['data']>): GetResult => partial<GetResult>({ data, error: undefined })
-export const postOk = (data: NonNullable<PostResult['data']>): PostResult => partial<PostResult>({ data, error: undefined })
+export const getOk = (data: DeepPartial<NonNullable<GetResult['data']>> | Record<string, unknown>): GetResult =>
+  ({ data, error: undefined } as unknown as GetResult)
+export const postOk = (data: DeepPartial<NonNullable<PostResult['data']>> | Record<string, unknown>): PostResult =>
+  ({ data, error: undefined } as unknown as PostResult)
 
 // ── SSE Mock Helpers ─────────────────────────────────────────────────────────
 

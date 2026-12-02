@@ -10,11 +10,11 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { Slider } from '@/components/ui/slider'
 import { useDebounce } from '@/hooks/useDashboardCards'
 import { useDerivedState } from '@/hooks/useSSE'
-import { client, unwrapClient } from '@/lib/api'
+import { client, queryKeys, unwrapClient } from '@/lib/api'
 import { formatCount, formatPercent } from '@/lib/utils'
 import type { Expect, Simplify, WireParity, WithRequired, WithRequiredNullable, components } from '@/types/api'
 import { ThresholdSliderHelp } from './help-content'
-import { scoringConfigCompositeKey, useScoringQuery } from './ScoringAdminPanels'
+import { scoringConfigCompositeKey, useScoringQuery, useScoringStatus } from './ScoringAdminPanels'
 
 type StatusCodeMeta = components['schemas']['ScoringEnforceStatusCodeState']
 type CommittedThreshold = components['schemas']['ScoringThresholdState']
@@ -335,7 +335,23 @@ export interface ThresholdSliderProps {
 
 export function ThresholdSlider({ serviceId, sinceHours = 24 }: ThresholdSliderProps) {
   const queryClient = useQueryClient()
-  const [thresholdRaw, setThresholdRaw] = React.useState(75)
+  const { data: committed, isPending: committedPending } = useScoringQuery(
+    queryKeys.scoring.thresholdCommitted(serviceId),
+    () =>
+      client.GET('/api/services/{service_id}/scoring/threshold', {
+        params: { path: { service_id: serviceId } },
+      }),
+    { staleTime: 30_000 },
+  )
+
+  const [syncedServiceId, setSyncedServiceId] = React.useState<string | null>(
+    () => (committed?.threshold != null ? serviceId : null),
+  )
+  const [thresholdRaw, setThresholdRaw] = React.useState(() => committed?.threshold ?? 75)
+  if (syncedServiceId !== serviceId && committed?.threshold != null) {
+    setSyncedServiceId(serviceId)
+    setThresholdRaw(committed.threshold)
+  }
   const threshold = useDebounce(thresholdRaw, 150)
   const [pendingAction, setPendingAction] = React.useState<
     | { action: 'commit' | 'enforce' | 'disable'; threshold: number }
@@ -344,36 +360,21 @@ export function ThresholdSlider({ serviceId, sinceHours = 24 }: ThresholdSliderP
   >(null)
 
   const { data: rawPreviewData, isLoading, error } = useScoringQuery(
-    ['scoring-threshold-preview', serviceId, threshold, sinceHours],
+    queryKeys.scoring.thresholdPreview(serviceId, threshold, sinceHours),
     () =>
       client.GET('/api/services/{service_id}/scoring/threshold-preview', {
         params: { path: { service_id: serviceId }, query: { threshold, since_hours: sinceHours } },
       }),
-    { staleTime: 30_000 },
+    { staleTime: 30_000, enabled: !committedPending && threshold === thresholdRaw },
   )
   const data = rawPreviewData as ThresholdPreviewResponse | undefined
 
-  const { data: committed } = useScoringQuery(
-    ['scoring-threshold-committed', serviceId],
-    () =>
-      client.GET('/api/services/{service_id}/scoring/threshold', {
-        params: { path: { service_id: serviceId } },
-      }),
-    { staleTime: 30_000 },
-  )
-
-  const [syncedServiceId, setSyncedServiceId] = React.useState<string | null>(null)
-  if (syncedServiceId !== serviceId && committed?.threshold != null) {
-    setSyncedServiceId(serviceId)
-    setThresholdRaw(committed.threshold)
-  }
-
   const invalidateThresholdKeys = (firstKey: string) => {
     for (const key of [
-      [firstKey, serviceId],
-      ['scoring-status', serviceId],
+      queryKeys.scoring.byPrefix(firstKey, serviceId),
+      queryKeys.scoring.status(serviceId),
       scoringConfigCompositeKey(serviceId),
-      ['scoring-audit', serviceId],
+      queryKeys.scoring.auditFor(serviceId),
     ]) {
       queryClient.invalidateQueries({ queryKey: key })
     }
@@ -391,16 +392,15 @@ export function ThresholdSlider({ serviceId, sinceHours = 24 }: ThresholdSliderP
   })
   const isAlreadyCommitted = committed?.threshold === thresholdRaw
 
-  const cachedStatus = queryClient.getQueryData<{ enabled?: boolean }>(['scoring-status', serviceId])
-  const scoringExplicitlyDisabled = cachedStatus?.enabled === false
+  const { data: scoringStatus } = useScoringStatus(serviceId)
 
   const { data: enforce } = useScoringQuery(
-    ['scoring-enforce-threshold', serviceId],
+    queryKeys.scoring.enforceThreshold(serviceId),
     () =>
       client.GET('/api/services/{service_id}/scoring/enforce-threshold', {
         params: { path: { service_id: serviceId } },
       }),
-    { staleTime: 30_000, enabled: !scoringExplicitlyDisabled },
+    { staleTime: 30_000, enabled: scoringStatus?.enabled === true },
   )
 
   const enforceMutation = useMutation({
@@ -416,7 +416,7 @@ export function ThresholdSlider({ serviceId, sinceHours = 24 }: ThresholdSliderP
   const isEnforcingThis = enforce?.threshold === thresholdRaw
 
   const { data: statusCode } = useScoringQuery(
-    ['scoring-enforce-status-code', serviceId],
+    queryKeys.scoring.enforceStatusCode(serviceId),
     () =>
       client.GET('/api/services/{service_id}/scoring/enforce-status-code', {
         params: { path: { service_id: serviceId } },
@@ -433,9 +433,9 @@ export function ThresholdSlider({ serviceId, sinceHours = 24 }: ThresholdSliderP
         }),
       ),
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['scoring-enforce-status-code', serviceId] })
+      queryClient.invalidateQueries({ queryKey: queryKeys.scoring.enforceStatusCode(serviceId) })
       queryClient.invalidateQueries({ queryKey: scoringConfigCompositeKey(serviceId) })
-      queryClient.invalidateQueries({ queryKey: ['scoring-audit', serviceId] })
+      queryClient.invalidateQueries({ queryKey: queryKeys.scoring.auditFor(serviceId) })
     },
   })
 
@@ -496,6 +496,10 @@ export function ThresholdSlider({ serviceId, sinceHours = 24 }: ThresholdSliderP
             <Skeleton className="h-20 w-full" />
             <Skeleton className="h-20 w-full" />
           </div>
+        ) : !data.flagged || !data.passed ? (
+          <p className="text-xs text-muted-foreground py-3">
+            Threshold preview unavailable until scored sessions are recorded.
+          </p>
         ) : (
           <>
             <ThresholdMatrix flagged={data.flagged} passed={data.passed} />

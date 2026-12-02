@@ -1,0 +1,805 @@
+//! Per-request aggregation of Fastly Object Storage operations into `fos_usage` rows.
+
+use crate::{auth::settings::UsageLogging, shell::Runtime};
+use serde_json::{json, Value};
+use std::{
+    cell::{Cell, RefCell},
+    collections::{BTreeMap, BTreeSet},
+};
+
+const MAX_SIZES: usize = 4096;
+#[cfg(target_arch = "wasm32")]
+const MAX_PLATFORM_METRICS_PAGES: u32 = 4;
+
+#[cfg(target_arch = "wasm32")]
+fn platform_metrics_time(timestamp: u64) -> Result<String, String> {
+    let timestamp = i64::try_from(timestamp).map_err(|_| "platform_metrics_time_invalid")?;
+    time::OffsetDateTime::from_unix_timestamp(timestamp)
+        .map_err(|_| "platform_metrics_time_invalid")?
+        .format(&time::format_description::well_known::Rfc3339)
+        .map_err(|_| "platform_metrics_time_invalid".into())
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn fetch_platform_metrics(
+    service_id: &str,
+    from: u64,
+    to: u64,
+    metrics: &[&str],
+    group_by: Option<&str>,
+    fetch: impl FnMut(&str, &str) -> Result<crate::admin::ApiResponse, String>,
+) -> Result<Value, String> {
+    fetch_platform_entity_metrics(service_id, "hourly", from, to, metrics, group_by, fetch)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn fetch_platform_entity_metrics(
+    entity_id: &str,
+    granularity: &str,
+    from: u64,
+    to: u64,
+    metrics: &[&str],
+    group_by: Option<&str>,
+    fetch: impl FnMut(&str, &str) -> Result<crate::admin::ApiResponse, String>,
+) -> Result<Value, String> {
+    fetch_platform_metrics_inner(
+        Some(entity_id),
+        granularity,
+        from,
+        to,
+        metrics,
+        group_by,
+        fetch,
+    )
+}
+
+#[cfg(target_arch = "wasm32")]
+fn fetch_platform_metrics_inner(
+    entity_id: Option<&str>,
+    granularity: &str,
+    from: u64,
+    to: u64,
+    metrics: &[&str],
+    group_by: Option<&str>,
+    mut fetch: impl FnMut(&str, &str) -> Result<crate::admin::ApiResponse, String>,
+) -> Result<Value, String> {
+    if metrics.is_empty() {
+        return Err("platform_metrics_fields_empty".into());
+    }
+    if from >= to {
+        return Err("platform_metrics_range_invalid".into());
+    }
+    let bucket_seconds = match granularity {
+        "hourly" => 3_600,
+        "daily" => 86_400,
+        _ => return Err("platform_metrics_granularity_invalid".into()),
+    };
+    if group_by.is_some_and(|group_by| !matches!(group_by, "region" | "datacenter")) {
+        return Err("platform_metrics_group_invalid".into());
+    }
+    let path = entity_id.map_or_else(
+        || format!("/metrics/v2/platform/aggregate/{granularity}"),
+        |entity_id| {
+            format!(
+                "/metrics/v2/platform/entities/{}/{granularity}",
+                crate::admin::transport::encode(entity_id)
+            )
+        },
+    );
+    let mut base_query = format!(
+        "from={}&to={}&metric={}",
+        platform_metrics_time(from)?,
+        platform_metrics_time(to)?,
+        metrics.join(",")
+    );
+    if let Some(group_by) = group_by {
+        base_query.push_str("&group_by=");
+        base_query.push_str(group_by);
+    }
+    base_query.push_str("&limit=10000");
+    let mut cursor = None::<String>;
+    let mut cursors = BTreeSet::new();
+    let mut row_keys = BTreeSet::new();
+    let mut rows = Vec::new();
+    let first_bucket = from - from % bucket_seconds;
+    let last_bucket = (to - 1) - (to - 1) % bucket_seconds;
+    let mut pages = 0;
+    loop {
+        let query = cursor.as_ref().map_or_else(
+            || base_query.clone(),
+            |next| {
+                format!(
+                    "{base_query}&cursor={}",
+                    crate::admin::transport::encode(next)
+                )
+            },
+        );
+        let response = fetch(&path, &query)?;
+        pages += 1;
+        if response.status != 200 {
+            return Err(format!("platform_metrics_status_{}", response.status));
+        }
+        let page = response.body["data"]
+            .as_array()
+            .ok_or("platform_metrics_shape")?;
+        for row in page {
+            let timestamp = row["timestamp"]
+                .as_str()
+                .ok_or("platform_metrics_timestamp_invalid")?;
+            let parsed = time::OffsetDateTime::parse(
+                timestamp,
+                &time::format_description::well_known::Rfc3339,
+            )
+            .map_err(|_| "platform_metrics_timestamp_invalid")?;
+            let start = u64::try_from(parsed.unix_timestamp())
+                .map_err(|_| "platform_metrics_timestamp_invalid")?;
+            if start % bucket_seconds != 0 || start < first_bucket || start > last_bucket {
+                return Err("platform_metrics_timestamp_out_of_window".into());
+            }
+            let group = match group_by {
+                Some(group_by) => Some(
+                    row.get(group_by)
+                        .and_then(Value::as_str)
+                        .filter(|group| !group.trim().is_empty())
+                        .ok_or("platform_metrics_group_missing")?
+                        .to_owned(),
+                ),
+                None => None,
+            };
+            if !row_keys.insert((start, group)) {
+                return Err("platform_metrics_duplicate_timestamp".into());
+            }
+            rows.push(row.clone());
+        }
+        cursor = match response.body.get("next_cursor") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(next)) if !next.is_empty() && cursors.insert(next.clone()) => {
+                Some(next.clone())
+            }
+            Some(Value::String(_)) => {
+                return Err("platform_metrics_pagination_loop".into());
+            }
+            Some(_) => return Err("platform_metrics_pagination_invalid".into()),
+        };
+        if cursor.is_none() {
+            break;
+        }
+        if pages >= MAX_PLATFORM_METRICS_PAGES {
+            return Err("platform_metrics_page_limit".into());
+        }
+    }
+    Ok(json!({"data": rows}))
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Key {
+    op: &'static str,
+    dataset: &'static str,
+    caller: &'static str,
+    status: u16,
+    cdn_cache: &'static str,
+}
+
+#[derive(Default)]
+struct Row {
+    count: u64,
+    sample_key: String,
+    duration_ms: u64,
+    bytes_in: u64,
+    bytes_out: u64,
+    bytes_deleted: u64,
+    bytes_deleted_complete: bool,
+}
+
+pub struct UsageAgg {
+    caller: Cell<&'static str>,
+    harness: RefCell<Option<String>>,
+    rows: RefCell<BTreeMap<Key, Row>>,
+    sizes: RefCell<BTreeMap<String, u64>>,
+}
+
+impl Default for UsageAgg {
+    fn default() -> Self {
+        Self {
+            caller: Cell::new("unattributed"),
+            harness: RefCell::default(),
+            rows: RefCell::default(),
+            sizes: RefCell::default(),
+        }
+    }
+}
+
+fn dataset_of(path: &str) -> &'static str {
+    if path.contains("processed/ops/") || path.contains("meta/") {
+        "pq_ops"
+    } else if path.contains("processed/rum/") {
+        "pq_rum"
+    } else if path.contains("processed/") {
+        "pq_request"
+    } else if path.contains("raw/rum/") {
+        "raw_rum"
+    } else {
+        "raw_request"
+    }
+}
+
+/// Maps a storage op to its billed class per Fastly Object Storage's S3-compatible API pricing.
+///
+/// Fastly bills only `GetObject` and `HeadObject` as Class B; every other S3 operation
+/// (`PutObject`, `CopyObject`, `DeleteObject`, `DeleteObjects`, all `List*`, all multipart,
+/// bucket and lifecycle operations) is Class A. A read served from the CDN cache is a hit, not an
+/// origin op. See Fastly's Object Storage docs:
+/// https://www.fastly.com/documentation/guides/platform/object-storage/working-with-object-storage/#using-the-s3-compatible-api
+fn op_class(op: &str, cdn_cache: &str) -> &'static str {
+    match (op, cdn_cache) {
+        (_, "HIT") => "CDN_HIT",
+        ("GET" | "HEAD", _) => "B",
+        _ => "A",
+    }
+}
+
+impl UsageAgg {
+    pub fn set_caller(&self, caller: &'static str) {
+        self.caller.set(caller);
+    }
+
+    /// Labels every drained row with `label` and prefixes its caller with `harness:` so load-test
+    /// usage can be subtracted.
+    pub fn mark_harness(&self, label: &str) {
+        *self.harness.borrow_mut() = Some(label.to_owned());
+    }
+
+    /// Remembers object sizes from a LIST so a later delete can record `bytes_deleted`.
+    pub fn note_sizes<'a>(&self, objects: impl IntoIterator<Item = (&'a str, u64)>) {
+        let mut sizes = self.sizes.borrow_mut();
+        for (key, size) in objects {
+            if sizes.len() >= MAX_SIZES {
+                break;
+            }
+            sizes.insert(key.to_owned(), size);
+        }
+    }
+
+    pub fn forget_sizes(&self, keys: &[String]) {
+        let mut sizes = self.sizes.borrow_mut();
+        for key in keys {
+            sizes.remove(key);
+        }
+    }
+
+    /// Credits the remembered sizes of confirmed `DeleteObjects` keys to `bytes_deleted`.
+    pub fn record_deleted(&self, keys: &[String]) {
+        let mut sizes = self.sizes.borrow_mut();
+        let (known, bytes) = keys.iter().fold((0, 0), |(known, bytes), key| {
+            sizes
+                .remove(key)
+                .map_or((known, bytes), |size| (known + 1, bytes + size))
+        });
+        drop(sizes);
+        if let Some(first) = keys.first() {
+            self.add_deleted(first, bytes, known == keys.len());
+        }
+    }
+
+    pub fn record_deleted_bytes(&self, first: &str, bytes: u64) {
+        self.add_deleted_accounting(first, bytes, true, true);
+    }
+
+    fn add_deleted(&self, first: &str, bytes: u64, complete: bool) {
+        self.add_deleted_accounting(first, bytes, complete, false);
+    }
+
+    fn add_deleted_accounting(&self, first: &str, bytes: u64, complete: bool, authoritative: bool) {
+        let key = Key {
+            op: "DELETE_OBJECTS",
+            dataset: dataset_of(first),
+            caller: self.caller.get(),
+            status: 200,
+            cdn_cache: "DIRECT",
+        };
+        let mut rows = self.rows.borrow_mut();
+        if let Some(row) = rows.get_mut(&key) {
+            row.bytes_deleted += bytes;
+            row.bytes_deleted_complete = if authoritative {
+                complete
+            } else {
+                row.bytes_deleted_complete && complete
+            };
+            return;
+        }
+        drop(rows);
+        self.add(
+            "DELETE_OBJECTS",
+            first,
+            Some(200),
+            "DIRECT",
+            0,
+            0,
+            0,
+            bytes,
+            complete,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add(
+        &self,
+        op: &'static str,
+        path: &str,
+        status: Option<u16>,
+        cdn_cache: &'static str,
+        duration_ms: u64,
+        bytes_in: u64,
+        bytes_out: u64,
+        bytes_deleted: u64,
+        bytes_deleted_complete: bool,
+    ) {
+        let key = Key {
+            op,
+            dataset: dataset_of(path),
+            caller: self.caller.get(),
+            status: status.unwrap_or(0),
+            cdn_cache,
+        };
+        let mut rows = self.rows.borrow_mut();
+        let row = rows.entry(key).or_insert_with(|| Row {
+            bytes_deleted_complete: true,
+            ..Default::default()
+        });
+        if row.count == 0 {
+            row.sample_key = path.to_owned();
+        }
+        row.count += 1;
+        row.duration_ms += duration_ms;
+        row.bytes_in += bytes_in;
+        row.bytes_out += bytes_out;
+        row.bytes_deleted += bytes_deleted;
+        row.bytes_deleted_complete &= bytes_deleted_complete;
+    }
+
+    /// A direct S3 call. A GET with no key is a LIST; its `prefix` query decides the dataset.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_fos(
+        &self,
+        method: &str,
+        key: &str,
+        query: &str,
+        status: Option<u16>,
+        duration_ms: u64,
+        bytes_in: u64,
+        bytes_out: u64,
+    ) {
+        let mut path = key.to_owned();
+        let op = match method {
+            "PUT" => "PUT",
+            "HEAD" => "HEAD",
+            "DELETE" => "DELETE",
+            "POST" if query.contains("delete") => "DELETE_OBJECTS",
+            "GET" if key.is_empty() => {
+                path = url::form_urlencoded::parse(query.as_bytes())
+                    .find(|(name, _)| name == "prefix")
+                    .map(|(_, value)| value.into_owned())
+                    .unwrap_or_default();
+                "LIST"
+            }
+            "GET" => "GET",
+            _ => return,
+        };
+        let deleted = if op == "DELETE" && status.is_some_and(|s| (200..300).contains(&s)) {
+            self.sizes.borrow_mut().remove(key)
+        } else {
+            None
+        };
+        let deleted_complete = match op {
+            "DELETE" => deleted.is_some(),
+            "DELETE_OBJECTS" => true,
+            _ => true,
+        };
+        self.add(
+            op,
+            &path,
+            status,
+            "DIRECT",
+            duration_ms,
+            bytes_in,
+            bytes_out,
+            deleted.unwrap_or(0),
+            deleted_complete,
+        );
+    }
+
+    /// A read through `/fos` on the front service; a MISS (or unknown) costs one Class B.
+    pub fn record_cdn(
+        &self,
+        key: &str,
+        status: Option<u16>,
+        cdn_cache: Option<&str>,
+        duration_ms: u64,
+        bytes_out: u64,
+    ) {
+        let cache = if cdn_cache == Some("HIT") {
+            "HIT"
+        } else {
+            "MISS"
+        };
+        self.add(
+            "GET",
+            key,
+            status,
+            cache,
+            duration_ms,
+            0,
+            bytes_out,
+            0,
+            true,
+        );
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.borrow().is_empty()
+    }
+
+    /// Takes the accumulated rows, priced with the configured rates.
+    pub fn drain_rows(&self, rates: &UsageLogging) -> Vec<Value> {
+        let harness = self.harness.borrow().clone();
+        std::mem::take(&mut *self.rows.borrow_mut())
+            .into_iter()
+            .map(|(key, row)| {
+                let class = op_class(key.op, key.cdn_cache);
+                let unit = match class {
+                    "A" => rates.class_a_rate_per_1k / 1000.0,
+                    "B" => rates.class_b_rate_per_10k / 10_000.0,
+                    _ => 0.0,
+                };
+                let caller = if harness.is_some() {
+                    format!("harness:{}", key.caller)
+                } else {
+                    key.caller.to_owned()
+                };
+                let mut out = json!({
+                    "op": key.op, "op_class": class, "op_count": row.count,
+                    "dataset": key.dataset, "sample_key": row.sample_key,
+                    "caller": caller, "status_code": key.status,
+                    "duration_ms": row.duration_ms, "bytes_in": row.bytes_in,
+                    "bytes_out": row.bytes_out, "bytes_deleted": row.bytes_deleted,
+                    "bytes_deleted_complete": row.bytes_deleted_complete,
+                    "cdn_cache": key.cdn_cache, "est_cost_usd": unit * row.count as f64,
+                });
+                if let Some(label) = &harness {
+                    out["harness"] = json!(label);
+                }
+                out
+            })
+            .collect()
+    }
+}
+
+/// Fastly Stats API fields billed on the app and worker Compute services.
+pub const BILLING_FIELDS: [&str; 6] = [
+    "compute_requests",
+    "compute_execution_time_ms",
+    "compute_request_time_billed_ms",
+    "bandwidth",
+    "kv_store_class_a_operations",
+    "kv_store_class_b_operations",
+];
+
+/// Stats API fields read from the logged service to size the cost estimate.
+pub const TRAFFIC_FIELDS: [&str; 2] = ["requests", "edge_requests"];
+
+/// Sums hourly `{start_time, <field>}` buckets into `(utc_day_start, total)` pairs, oldest first.
+pub fn daily_totals(buckets: &[Value], field: &str) -> Vec<(u64, f64)> {
+    let mut days = std::collections::BTreeMap::<u64, f64>::new();
+    for bucket in buckets {
+        if let Some(start) = bucket["start_time"].as_u64() {
+            *days.entry(start - start % 86_400).or_default() +=
+                bucket[field].as_f64().unwrap_or(0.0);
+        }
+    }
+    days.into_iter().collect()
+}
+
+/// Billed Stats API fields on the front VCL service, besides its hourly `bandwidth`.
+pub const FRONT_BILLING_FIELDS: [&str; 3] = [
+    "requests",
+    "kv_store_class_a_operations",
+    "kv_store_class_b_operations",
+];
+
+pub fn compute_billing(runtime: &impl Runtime, from: u64, to: u64) -> Value {
+    match runtime.compute_billing(from, to) {
+        Ok(mut billing) => {
+            if billing.get("status").is_none() {
+                billing["status"] = json!("ok");
+            }
+            billing
+        }
+        Err(reason) => json!({
+            "status": "unavailable",
+            "reason": reason,
+            "from": from,
+            "to": to,
+            "services": [],
+        }),
+    }
+}
+
+/// Sums one Platform Metrics response, returning the total and the first and last bucket start
+/// times (unix s) it covered.
+pub fn sum_stats_field(
+    body: &Value,
+    field: &str,
+) -> Result<(f64, Option<u64>, Option<u64>), String> {
+    let (total, first, last, _) = stats_field_buckets(body, field)?;
+    Ok((total, first, last))
+}
+
+pub type StatsBuckets = (f64, Option<u64>, Option<u64>, Vec<Value>);
+
+/// Writes one app or worker service's Stats API `field` onto `service`: its total, the hours
+/// covered and, for the fields the cost page charts, the hourly buckets.
+/// The session-scoring Compute service of the installed service, when scoring is enabled. It is a
+/// separate Fastly service, so its requests, vCPU and matrix KV reads are billed on their own.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn scorer_service_id(runtime: &impl Runtime) -> Option<String> {
+    crate::admin::active_service(runtime)
+        .ok()
+        .flatten()
+        .and_then(|service| service.scoring)
+        .filter(|scoring| scoring.enabled && !scoring.scoring_service_id.is_empty())
+        .map(|scoring| scoring.scoring_service_id)
+}
+
+/// The scorer's billing record (`role: "scorer"`) from its Platform Metrics response.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn scorer_billing_service(scorer_id: &str, body: &Value) -> Result<Value, String> {
+    let mut service = json!({"role": "scorer", "service_id": scorer_id});
+    for field in BILLING_FIELDS {
+        record_billing_field(&mut service, field, body)?;
+    }
+    Ok(service)
+}
+
+pub fn record_billing_field(service: &mut Value, field: &str, body: &Value) -> Result<(), String> {
+    let (total, first, last, buckets) = stats_field_buckets(body, field)?;
+    let bucket_key = match field {
+        "kv_store_class_a_operations" => Some("kv_class_a_buckets".to_string()),
+        "kv_store_class_b_operations" => Some("kv_class_b_buckets".to_string()),
+        "compute_requests" | "compute_execution_time_ms" | "compute_request_time_billed_ms" => {
+            Some(format!("{field}_buckets"))
+        }
+        _ => None,
+    };
+    service[field] = total.into();
+    if let Some(key) = bucket_key {
+        service[key] = buckets.into();
+    }
+    service["covered_from"] = first.into();
+    service["covered_to"] = last.map(|start| start + 3600).into();
+    Ok(())
+}
+
+/// Sums one Platform Metrics response and returns `(total, first, last, buckets)` where each bucket
+/// has `{"start_time": u64, "<field>": f64}`.
+pub fn stats_field_buckets(body: &Value, field: &str) -> Result<StatsBuckets, String> {
+    let rows = body["data"].as_array().ok_or("platform_metrics_shape")?;
+    let mut total = 0.0;
+    let (mut first, mut last) = (None::<u64>, None::<u64>);
+    let mut starts = BTreeSet::new();
+    let mut buckets = Vec::with_capacity(rows.len());
+    for row in rows {
+        let timestamp = row["timestamp"]
+            .as_str()
+            .ok_or("platform_metrics_timestamp_invalid")?;
+        let timestamp =
+            time::OffsetDateTime::parse(timestamp, &time::format_description::well_known::Rfc3339)
+                .map_err(|_| "platform_metrics_timestamp_invalid")?;
+        let start = u64::try_from(timestamp.unix_timestamp())
+            .map_err(|_| "platform_metrics_timestamp_invalid")?;
+        if !starts.insert(start) {
+            return Err("platform_metrics_duplicate_timestamp".into());
+        }
+        let value = row[field].as_f64().unwrap_or(0.0);
+        total += value;
+        first = Some(first.map_or(start, |f| f.min(start)));
+        last = Some(last.map_or(start, |l| l.max(start)));
+        buckets.push(json!({"start_time": start, field: value}));
+    }
+    Ok((total, first, last, buckets))
+}
+
+#[cfg(test)]
+mod billing_tests {
+    use super::{
+        daily_totals, dataset_of, record_billing_field, sum_stats_field, UsageAgg, BILLING_FIELDS,
+    };
+    use crate::auth::settings::UsageLogging;
+    use serde_json::json;
+
+    #[test]
+    fn dataset_of_classifies_meta_as_pq_ops() {
+        assert_eq!(dataset_of("meta/cloud_dr_state.json"), "pq_ops");
+        assert_eq!(dataset_of("tenant/meta/cloud_dr_state.json"), "pq_ops");
+        assert_eq!(dataset_of("processed/ops/usage.parquet"), "pq_ops");
+        assert_eq!(dataset_of("processed/rum/a.parquet"), "pq_rum");
+        assert_eq!(dataset_of("processed/request/a.parquet"), "pq_request");
+        assert_eq!(dataset_of("raw/rum/a.zst"), "raw_rum");
+        assert_eq!(dataset_of("raw/request/a.zst"), "raw_request");
+
+        let agg = UsageAgg::default();
+        agg.set_caller("admin:dr_state");
+        agg.record_fos("PUT", "meta/cloud_dr_state.json", "", Some(200), 1, 512, 0);
+        let rows = agg.drain_rows(&UsageLogging::default());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["dataset"], "pq_ops");
+        assert_eq!(rows[0]["op_class"], "A");
+    }
+
+    #[test]
+    fn op_class_matches_fastly_object_storage_classification() {
+        use super::op_class;
+        // Only GetObject/HeadObject are Class B; everything else is Class A.
+        for op in ["GET", "HEAD"] {
+            assert_eq!(op_class(op, "MISS"), "B", "{op} should be Class B");
+        }
+        for op in [
+            "PUT",
+            "LIST",
+            "POST",
+            "DELETE",
+            "DELETE_OBJECTS",
+            "COPY",
+            "CREATE_MULTIPART",
+            "UPLOAD_PART",
+            "COMPLETE_MULTIPART",
+            "HEAD_BUCKET",
+        ] {
+            assert_eq!(op_class(op, "MISS"), "A", "{op} should be Class A");
+        }
+        // A cached read is a CDN hit regardless of the op.
+        assert_eq!(op_class("GET", "HIT"), "CDN_HIT");
+
+        let agg = UsageAgg::default();
+        agg.set_caller("admin:test");
+        agg.record_fos("DELETE", "processed/ops/a.parquet", "", Some(204), 1, 0, 0);
+        agg.record_fos("POST", "", "delete", Some(200), 1, 0, 0);
+        let rates = UsageLogging::default();
+        let rows = agg.drain_rows(&rates);
+        let unit_a = rates.class_a_rate_per_1k / 1000.0;
+        for op in ["DELETE", "DELETE_OBJECTS"] {
+            let row = rows
+                .iter()
+                .find(|r| r["op"] == op)
+                .unwrap_or_else(|| panic!("missing op {op}"));
+            assert_eq!(row["op_class"], "A");
+            assert_eq!(row["est_cost_usd"], unit_a);
+        }
+    }
+
+    #[test]
+    fn keeps_the_hourly_buckets_of_every_compute_and_kv_billing_field() {
+        let hour = 1_793_469_600u64;
+        let mut service = json!({"role": "app", "service_id": "svc"});
+        for field in BILLING_FIELDS {
+            let body = json!({"data": [
+                {"timestamp": "2026-10-31T18:00:00Z", field: 2.0},
+                {"timestamp": "2026-10-31T19:00:00Z", field: 3.0},
+            ], "next_cursor": null});
+            record_billing_field(&mut service, field, &body).unwrap();
+        }
+        for field in BILLING_FIELDS {
+            assert_eq!(service[field], 5.0, "{field}");
+        }
+        for (key, field) in [
+            ("compute_requests_buckets", "compute_requests"),
+            (
+                "compute_execution_time_ms_buckets",
+                "compute_execution_time_ms",
+            ),
+            (
+                "compute_request_time_billed_ms_buckets",
+                "compute_request_time_billed_ms",
+            ),
+            ("kv_class_a_buckets", "kv_store_class_a_operations"),
+            ("kv_class_b_buckets", "kv_store_class_b_operations"),
+        ] {
+            assert_eq!(
+                service[key],
+                json!([
+                    {"start_time": hour, field: 2.0},
+                    {"start_time": hour + 3_600, field: 3.0},
+                ]),
+                "{key}"
+            );
+        }
+        assert!(service.get("bandwidth_buckets").is_none());
+        assert_eq!(service["covered_from"], hour);
+        assert_eq!(service["covered_to"], hour + 7_200);
+    }
+
+    #[test]
+    fn harness_mark_labels_and_prefixes_every_drained_row() {
+        let usage = UsageAgg::default();
+        usage.set_caller("api:file");
+        usage.record_fos(
+            "GET",
+            "processed/request/a.parquet",
+            "",
+            Some(200),
+            1,
+            0,
+            10,
+        );
+        let plain = usage.drain_rows(&UsageLogging::default());
+        assert_eq!(plain[0]["caller"], "api:file");
+        assert!(plain[0].get("harness").is_none());
+
+        usage.mark_harness("camp-p10-s1");
+        usage.record_fos(
+            "GET",
+            "processed/request/a.parquet",
+            "",
+            Some(200),
+            1,
+            0,
+            10,
+        );
+        let rows = usage.drain_rows(&UsageLogging::default());
+        assert_eq!(rows[0]["caller"], "harness:api:file");
+        assert_eq!(rows[0]["harness"], "camp-p10-s1");
+    }
+
+    #[test]
+    fn sums_a_stats_field_and_reports_the_covered_buckets() {
+        let body = json!({"data": [
+            {"compute_requests": 35, "timestamp": "2026-10-31T18:00:00Z"},
+            {"compute_requests": 30, "timestamp": "2026-10-31T19:00:00Z"},
+            {"timestamp": "2026-10-31T20:00:00Z"},
+        ]});
+        assert_eq!(
+            sum_stats_field(&body, "compute_requests").unwrap(),
+            (65.0, Some(1_793_469_600), Some(1_793_476_800))
+        );
+        let ms = json!({"data": [{"compute_execution_time_ms": 1.25, "timestamp": "1970-01-01T00:00:01Z"}]});
+        assert_eq!(
+            sum_stats_field(&ms, "compute_execution_time_ms").unwrap().0,
+            1.25
+        );
+    }
+
+    #[test]
+    fn groups_hourly_buckets_into_utc_days() {
+        let day = 1_793_404_800u64;
+        let buckets = [
+            json!({"start_time": day + 82_800, "requests": 5.0}),
+            json!({"start_time": day, "requests": 2.0}),
+            json!({"start_time": day + 86_400, "requests": 7.0}),
+            json!({"start_time": day + 3_600}),
+        ];
+        assert_eq!(
+            daily_totals(&buckets, "requests"),
+            vec![(day, 7.0), (day + 86_400, 7.0)]
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_platform_rows() {
+        assert!(sum_stats_field(
+            &json!({"data": [
+                {"timestamp": "not-a-time", "compute_requests": 1}
+            ]}),
+            "compute_requests"
+        )
+        .is_err());
+        assert!(sum_stats_field(&json!({"next_cursor": null}), "compute_requests").is_err());
+    }
+
+    #[test]
+    fn rejects_duplicate_platform_timestamps() {
+        let body = json!({"data": [
+            {"timestamp": "2026-10-31T18:00:00Z", "compute_requests": 1},
+            {"timestamp": "2026-10-31T18:00:00+00:00", "compute_requests": 2},
+        ]});
+        assert!(sum_stats_field(&body, "compute_requests").is_err());
+    }
+}

@@ -2,33 +2,38 @@
 
 from __future__ import annotations
 
+import io
 import json
 import logging
-import re
 import time
-import urllib.parse
+import zipfile
 from datetime import UTC, datetime
+from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
+from fastapi.responses import StreamingResponse
 
-from backend.core import duckdb as _db
 from backend.core import log_fields as lf_module
 from backend.core import metadata as metadata_db
+from backend.core.request_context import require_admin
+from backend.core.service_defaults import DEFAULT_LOG_PERIOD_SECONDS
 from backend.models.common import (
     CmcdSettingsResponse,
     LogFieldsResponse,
-    LogFieldsUpdateRequest,
-    LogFieldsUpdateResponse,
     LoggingSettingsResponse,
+    LoggingSettingsUpdateBody,
+    TerraformPreviewResponse,
 )
-from backend.repositories import assets as service_stats_repo
-from backend.repositories._base import SectionTimer
+from backend.repositories.utils.response_shaping import SectionTimer
 from backend.utils.auth import require_service_in_scope
 from backend.utils.bounded_cache import BoundedTTLCache
+from backend.utils.bounded_cache import CacheRegistry as _CacheRegistry
 from backend.utils.router_utils import (
     load_service_config,
+    make_error,
     mutate_service_config,
     query_errors,
+    redact_error_text,
     stored_fastly_token,
 )
 from backend.utils.sse import sse_response
@@ -37,10 +42,11 @@ from .crud import _record_audit_best_effort, _sse
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(require_admin)])
 
 _LOGGING_SETTINGS_CACHE_TTL = 300.0
 _logging_settings_cache: BoundedTTLCache = BoundedTTLCache(maxsize=256, ttl_seconds=_LOGGING_SETTINGS_CACHE_TTL)
+_CacheRegistry.register("services.vcl._logging_settings_cache", _logging_settings_cache)
 
 
 def _cmcd_settings_response(
@@ -87,52 +93,18 @@ def api_service_logging_settings(request: Request, service_id: str):
     if cached_fields is not None:
         return LoggingSettingsResponse.with_telemetry(ok=True, section_timings=[], is_cached=True, **cached_fields)
 
+    _t = time.perf_counter()
     cfg = load_service_config(service_id)
-    token = stored_fastly_token(cfg)
-    endpoint_name = cfg.get("provisioning", {}).get("endpoint_name", "Fastly Object Storage Logs")
-    from backend.core.fastly.client import fastly, find_condition, get_active_version
-
-    _t = time.perf_counter()
-    active_ver = get_active_version(service_id, token)
-    timer.mark("get_active_version", _t)
-    if not active_ver:
-        raise HTTPException(status_code=400, detail={"error": "No active version found"})
-    encoded_name = urllib.parse.quote(endpoint_name, safe="")
-    _t = time.perf_counter()
-    ep = fastly("GET", f"/service/{service_id}/version/{active_ver}/logging/s3/{encoded_name}", token=token)
-    timer.mark("get_logging_endpoint", _t)
-    sample_rate, edge_only, custom_condition = 100, False, ""
-    cond_name = ep.get("response_condition")
-    if cond_name:
-        _t = time.perf_counter()
-        cond = find_condition(cond_name, service_id, active_ver, token)
-        timer.mark("find_condition", _t)
-        stmt = cond.get("statement", "") if cond else ""
-        if m := re.search(r"randombool\((\d+),", stmt):
-            sample_rate = int(m.group(1))
-        edge_only = "req.restarts == 0" in stmt
-        if mc := re.search(r" && \((?!req\.restarts == 0)(.+)\)$", stmt):
-            custom_condition = mc.group(1)
-    if not custom_condition:
-        custom_condition = cfg.get("provisioning", {}).get("custom_condition", "")
-    m_pref = re.search(r"\A/?(.*?)/raw/", ep.get("path", ""))
-    prefix = m_pref.group(1).strip("/") if m_pref else ""
-    format_match = True
-    try:
-        from backend.provision import load_log_format
-
-        format_match = (ep.get("format") or "").strip() == load_log_format(cfg.get("log_fields"))
-    except Exception:
-        logger.debug("api_service_logging_settings: step failed (ignored)", exc_info=True)
-
+    timer.mark("load_service_config", _t)
+    prov = cfg.get("provisioning") or {}
     cacheable = {
-        "prefix": prefix,
-        "period": ep.get("period", 60),
-        "sample_rate": sample_rate,
-        "edge_only": edge_only,
-        "custom_condition": custom_condition,
-        "format_match": format_match,
-        "version": active_ver,
+        "prefix": "",
+        "period": int(cfg.get("log_period", DEFAULT_LOG_PERIOD_SECONDS)),
+        "sample_rate": int(prov.get("sample_rate", 100)),
+        "edge_only": bool(prov.get("edge_only", False)),
+        "custom_condition": str(prov.get("custom_condition") or ""),
+        "format_match": True,
+        "version": cfg.get("last_activated_version"),
         "cmcd": _cmcd_settings_response(cfg),
     }
     _logging_settings_cache[service_id] = cacheable
@@ -147,21 +119,6 @@ def api_service_log_fields_get(request: Request, service_id: str):
     if not log_fields_config.get("groups"):
         log_fields_config = {"groups": lf_module.PRESETS["standard"]["groups"], "field_overrides": {}}
     waf_warning = False
-    if "J" in log_fields_config.get("groups", []):
-        try:
-            src = _db.get_source_for_service(service_id)
-            if src:
-                c = _db.get_connection(source=src, read_only=True, max_wait=5.0, skip_view_update=True)
-                try:
-                    actual_cols = {col["name"] for col in _db.get_schema(c, src, stats=False)}
-                    if "waf" in actual_cols:
-                        res = service_stats_repo.get_waf_flag_counts_7d(c, _db._safe_table_name(src["name"]))
-                        if res and res[1] and (res[1] >= 10000) and ((res[0] or 0) == 0):
-                            waf_warning = True
-                finally:
-                    c.close()
-        except Exception:
-            logger.debug("api_service_log_fields_get: step failed (ignored)", exc_info=True)
     history = []
     try:
         _, history_rows = metadata_db.get_audit_logs(service_id, event_type="log_format_change", page=1, per_page=20)
@@ -190,22 +147,38 @@ def api_service_log_fields_get(request: Request, service_id: str):
     )
 
 
-@router.post(
-    "/services/{service_id}/log-fields",
-    response_model=LogFieldsUpdateResponse,
-    response_model_exclude_unset=True,
-)
-def api_service_log_fields_set(request: Request, service_id: str, body: LogFieldsUpdateRequest):
-    from backend.provision.cmcd_fields import reconcile_system_custom_fields
+def _normalize_log_fields_payload(raw_lf: Any, cfg: dict) -> dict:
+    from backend.config import is_rum_enabled
+    from backend.core.catalog import validate_custom_field_entry
+    from backend.provision.cmcd_fields import _CMCD_FIELD_NAMES, reconcile_system_custom_fields
+    from backend.provision.rum_orchestrator import _RUM_CUSTOM_FIELDS, _RUM_FIELD_NAMES
+    from backend.provision.session_scoring.orchestrate import _SCORING_FIELD_NAMES
 
-    require_service_in_scope(request, service_id)
-    cfg = load_service_config(service_id)
-    raw_lf = body.log_fields
     new_lf: dict = (
         raw_lf.model_dump(exclude_none=True) if hasattr(raw_lf, "model_dump") else (dict(raw_lf) if raw_lf else {})
     )
     if not new_lf:
         raise HTTPException(status_code=400, detail={"error": "log_fields is required"})
+    caller_cfs = (
+        raw_lf.custom_fields
+        if hasattr(raw_lf, "custom_fields")
+        else (raw_lf.get("custom_fields") if isinstance(raw_lf, dict) else None)
+    )
+    if caller_cfs:
+        system_names = set(_CMCD_FIELD_NAMES) | set(_RUM_FIELD_NAMES) | set(_SCORING_FIELD_NAMES)
+        seen_cf_names: list[str] = []
+        all_hard_errors: list[str] = []
+        for cf in caller_cfs:
+            cf_dict = cf.model_dump(exclude_none=True) if hasattr(cf, "model_dump") else cf
+            if not isinstance(cf_dict, dict):
+                all_hard_errors.append("Custom field entry must be an object")
+                continue
+            all_hard_errors.extend(validate_custom_field_entry(cf_dict, seen_cf_names, system_names=system_names))
+            cf_name = cf_dict.get("name")
+            if isinstance(cf_name, str):
+                seen_cf_names.append(cf_name)
+        if all_hard_errors:
+            raise HTTPException(status_code=422, detail={"errors": all_hard_errors})
     old_lf = cfg.get("log_fields", {})
     # Merge guard: preserve existing custom_fields unless caller explicitly sent a non-empty list,
     # then re-assert system custom fields (scoring + CMCD) keyed on current service state.
@@ -216,29 +189,34 @@ def api_service_log_fields_set(request: Request, service_id: str, body: LogField
         scoring_enabled=bool(cfg.get("scoring", {}).get("enabled")),
         cmcd_enabled=bool(cfg.get("cmcd", {}).get("enabled")),
     )
+    if any(isinstance(cf, dict) and cf.get("name") in _RUM_FIELD_NAMES for cf in new_lf["custom_fields"]):
+        if not is_rum_enabled(cfg):
+            new_lf["custom_fields"] = [
+                cf
+                for cf in new_lf["custom_fields"]
+                if not (isinstance(cf, dict) and cf.get("name") in _RUM_FIELD_NAMES)
+            ]
+        else:
+            rum_by_name = {cf["name"]: cf for cf in _RUM_CUSTOM_FIELDS}
+            canonicalized_cfs: list[dict] = []
+            for cf in new_lf["custom_fields"]:
+                if isinstance(cf, dict) and cf.get("name") in rum_by_name:
+                    canon_rum = dict(rum_by_name[cf["name"]])
+                    if "enabled" in cf and isinstance(cf["enabled"], bool):
+                        canon_rum["enabled"] = cf["enabled"]
+                    canonicalized_cfs.append(canon_rum)
+                else:
+                    canonicalized_cfs.append(cf)
+            new_lf["custom_fields"] = canonicalized_cfs
+    if isinstance(new_lf.get("custom_fields"), list):
+        new_lf["custom_fields"] = [
+            {**cf, "description": ""}
+            if isinstance(cf, dict) and "description" in cf and cf["description"] is None
+            else cf
+            for cf in new_lf["custom_fields"]
+        ]
     new_lf["schema_version"] = 2
-    old_hash = old_lf.get("format_hash")
-    new_hash = lf_module.format_hash(new_lf)
-    if old_hash == new_hash:
-        return {"ok": True, "message": "No changes detected"}
-    new_lf["format_hash"] = new_hash
-    new_lf["format_updated_at"] = datetime.now(UTC).isoformat()
-    cfg["log_fields"] = new_lf
-    mutate_service_config(service_id, lambda c: c.__setitem__("log_fields", new_lf))
-    from backend.repositories.query import invalidate_presets_cache
-
-    invalidate_presets_cache(service_id, old_hash)
-    try:
-        from backend.core.metadata.base import export_admin_state
-
-        export_admin_state(service_id)
-    except Exception:
-        logger.warning("api_service_log_fields_set: export_admin_state failed (ignored)", exc_info=True)
-    return {
-        "ok": True,
-        "estimate": lf_module.estimate_log_line_bytes(new_lf),
-        "line_budget_warning": lf_module.check_log_line_budget(new_lf),
-    }
+    return new_lf
 
 
 @router.post("/services/{service_id}/logging-settings/update")
@@ -254,6 +232,7 @@ def api_service_update_logging_settings(
     cmcd_enabled: bool | None = Query(default=None),
     cmcd_mode: str | None = Query(default=None),
     cmcd_version: int | None = Query(default=None),
+    body: LoggingSettingsUpdateBody | None = Body(default=None),
 ):
     from backend import config as svcconfig
     from backend.provision.cli import analytics_log_path
@@ -261,7 +240,7 @@ def api_service_update_logging_settings(
     require_service_in_scope(request, service_id)
     cfg = load_service_config(service_id)
     prov = cfg.setdefault("provisioning", {})
-    old_period = int(cfg.get("log_period", 60))
+    old_period = int(cfg.get("log_period", DEFAULT_LOG_PERIOD_SECONDS))
     old_sample_rate = int(prov.get("sample_rate", 100))
     old_prefix = ""
     old_edge_only = prov.get("edge_only", False)
@@ -274,10 +253,73 @@ def api_service_update_logging_settings(
     prefix = ""
     edge_only = old_edge_only if edge_only is None else edge_only
     custom_condition = old_custom_condition if custom_condition is None else custom_condition
-    if not 1 <= period <= 86400:
-        raise HTTPException(status_code=400, detail={"error": "Rotation period must be between 1 and 86400 seconds"})
+    if custom_condition is not None:
+        from backend.core.catalog import validate_vcl_custom_condition
+
+        cond_msg = validate_vcl_custom_condition(custom_condition)
+        if cond_msg:
+            raise HTTPException(status_code=400, detail=make_error("invalid_custom_condition", cond_msg))
+        custom_condition = custom_condition.strip()
+    if not 1 <= period <= 3600:
+        raise HTTPException(status_code=400, detail={"error": "Rotation period must be between 1 and 3600 seconds"})
     if not 1 <= sample_rate <= 100:
         raise HTTPException(status_code=400, detail={"error": "Sample rate must be between 1 and 100"})
+
+    body_log_fields: dict | None = None
+    raw_body_log_fields = getattr(body, "log_fields", None)
+    if raw_body_log_fields is not None:
+        body_log_fields = _normalize_log_fields_payload(raw_body_log_fields, cfg)
+        body_log_fields["format_hash"] = lf_module.format_hash(body_log_fields)
+        body_log_fields["format_updated_at"] = datetime.now(UTC).isoformat()
+
+    effective_update_format = bool(update_format or body_log_fields is not None)
+    if cfg.get("storage_mode") == "terraform":
+
+        def tf_stream():
+            try:
+
+                def _apply_tf_settings(c: dict) -> None:
+                    p = c.setdefault("provisioning", {})
+                    c["log_period"] = period
+                    p["sample_rate"] = sample_rate
+                    p["edge_only"] = edge_only
+                    p["custom_condition"] = custom_condition
+                    if body_log_fields is not None:
+                        c["log_fields"] = body_log_fields
+                    if cmcd_enabled is not None or cmcd_mode is not None or cmcd_version is not None:
+                        cmcd_cfg = c.setdefault("cmcd", {})
+                        if cmcd_enabled is not None:
+                            cmcd_cfg["enabled"] = cmcd_enabled
+                        if cmcd_mode is not None:
+                            cmcd_cfg["mode"] = cmcd_mode
+                        if cmcd_version is not None:
+                            cmcd_cfg["version"] = cmcd_version
+
+                mutate_service_config(service_id, _apply_tf_settings)
+                _logging_settings_cache.pop(service_id, None)
+                try:
+                    from backend.provision import _sync_crontab
+
+                    _sync_crontab()
+                except Exception:
+                    logger.warning("tf_stream: _sync_crontab failed (ignored)", exc_info=True)
+                _record_audit_best_effort(
+                    service_id,
+                    "logging_settings_update",
+                    {"period": period, "sample_rate": sample_rate, "edge_only": edge_only, "terraform_managed": True},
+                    "tf_stream",
+                )
+                yield _sse(
+                    "status",
+                    "Saved logging settings (Terraform-managed service — skipped Fastly VCL edits). Open View Terraform to apply updated VCL.",
+                )
+                yield json.dumps({"type": "done", "changed": True, "version": 0, "terraform_managed": True})
+            except Exception as e:
+                _logging_settings_cache.pop(service_id, None)
+                yield _sse("error", redact_error_text(e))
+
+        return sse_response(tf_stream())
+
     token = stored_fastly_token(cfg)
     endpoint_name = prov.get("endpoint_name", "Fastly Object Storage Logs")
     path = analytics_log_path()
@@ -286,7 +328,7 @@ def api_service_update_logging_settings(
         try:
             from backend.provision import update_logging_endpoint
 
-            update_cfg = {
+            update_cfg: dict[str, Any] = {
                 "logging_service_id": service_id,
                 "endpoint_name": endpoint_name,
                 "log_period": period,
@@ -294,45 +336,31 @@ def api_service_update_logging_settings(
                 "sample_rate": sample_rate,
                 "edge_only": edge_only,
                 "custom_condition": custom_condition,
-                "update_format": update_format,
+                "update_format": effective_update_format,
                 "cmcd_enabled": cmcd_enabled,
                 "cmcd_mode": cmcd_mode,
                 "cmcd_version": cmcd_version,
             }
+            if body_log_fields is not None:
+                update_cfg["log_fields"] = body_log_fields
+
             for event in update_logging_endpoint(update_cfg, token):
                 if event.get("type") == "done":
                     new_ver = int(event.get("version") or 0)
                     if event.get("changed", False):
-                        if update_format and new_ver:
-                            _logging_settings_cache[service_id] = {
-                                "prefix": "",
-                                "period": period,
-                                "sample_rate": sample_rate,
-                                "edge_only": edge_only,
-                                "custom_condition": custom_condition,
-                                "format_match": True,
-                                "version": new_ver,
-                                "cmcd": _cmcd_settings_response(cfg, cmcd_enabled, cmcd_mode, cmcd_version),
-                            }
-                        else:
-                            _logging_settings_cache.pop(service_id, None)
-
-                    def _apply_logging_settings(fresh_cfg: dict) -> None:
-                        fresh_prov = fresh_cfg.setdefault("provisioning", {})
-                        fresh_prov["sample_rate"] = sample_rate
-                        fresh_prov["edge_only"] = edge_only
-                        fresh_prov["custom_condition"] = custom_condition
-                        fresh_cfg["log_period"] = period
-                        fresh_cfg["fos_prefix"] = ""
-                        if "cron_sync" in fresh_prov:
-                            if period < 60:
-                                fresh_prov["cron_sync"]["interval_seconds"] = period
-                                fresh_prov["cron_sync"].pop("interval_mins", None)
-                            else:
-                                fresh_prov["cron_sync"]["interval_mins"] = max(1, period // 60)
-                                fresh_prov["cron_sync"].pop("interval_seconds", None)
-
-                    svcconfig.mutate_config(service_id, _apply_logging_settings)
+                        _logging_settings_cache.pop(service_id, None)
+                    if event.get("changed", False) and effective_update_format and new_ver:
+                        cfg_after = svcconfig.load_config(service_id) or cfg
+                        _logging_settings_cache[service_id] = {
+                            "prefix": "",
+                            "period": period,
+                            "sample_rate": sample_rate,
+                            "edge_only": edge_only,
+                            "custom_condition": custom_condition,
+                            "format_match": True,
+                            "version": new_ver,
+                            "cmcd": _cmcd_settings_response(cfg_after, cmcd_enabled, cmcd_mode, cmcd_version),
+                        }
                     if event.get("changed", False):
                         _details: dict = {
                             k: {"from": old_v, "to": new_v}
@@ -352,7 +380,7 @@ def api_service_update_logging_settings(
                         ):
                             if v is not None:
                                 _details[k] = v
-                        if update_format:
+                        if effective_update_format:
                             _details["log_fields_deployed"] = True
                         _record_audit_best_effort(service_id, "logging_settings_update", _details, "stream")
                     try:
@@ -363,6 +391,63 @@ def api_service_update_logging_settings(
                         logger.warning("stream: _sync_crontab failed (ignored)", exc_info=True)
                 yield json.dumps(event)
         except Exception as e:
-            yield _sse("error", str(e))
+            _logging_settings_cache.pop(service_id, None)
+            yield _sse("error", redact_error_text(e))
 
     return sse_response(stream())
+
+
+def _render_service_terraform(service_id: str) -> dict[str, str]:
+    from backend.utils.terraform_gen import generate_terraform
+
+    cfg = load_service_config(service_id)
+    render_cfg = {
+        **cfg,
+        "logging_service_id": service_id,
+        "service_name": cfg.get("name") or service_id,
+        "fos_bucket_name": cfg.get("fos_bucket") or cfg.get("fos_bucket_name") or "",
+    }
+    return generate_terraform(
+        render_cfg,
+        "YOUR_FOS_ACCESS_KEY",
+        "YOUR_FOS_SECRET_KEY",
+        service_only=True,
+    )
+
+
+@router.get(
+    "/services/{service_id}/terraform/preview",
+    response_model=TerraformPreviewResponse,
+    dependencies=[Depends(require_admin)],
+)
+def api_service_terraform_preview(request: Request, service_id: str):
+    """Render service-only Terraform resources referencing this service's provisioned bucket."""
+    require_service_in_scope(request, service_id)
+    return _render_service_terraform(service_id)
+
+
+@router.get(
+    "/services/{service_id}/terraform/export",
+    response_class=StreamingResponse,
+    dependencies=[Depends(require_admin)],
+    responses={
+        200: {
+            "description": "ZIP archive of service-only Terraform files (Content-Disposition: attachment).",
+            "content": {"application/zip": {"schema": {"type": "string", "format": "binary"}}},
+        }
+    },
+)
+def api_service_terraform_export(request: Request, service_id: str):
+    """Export service-only Terraform resources as a ZIP archive."""
+    require_service_in_scope(request, service_id)
+    tf_files = _render_service_terraform(service_id)
+    zip_buffer = io.BytesIO()
+    with zipfile.ZipFile(zip_buffer, "a", zipfile.ZIP_DEFLATED, False) as zip_file:
+        for file_name, file_content in tf_files.items():
+            zip_file.writestr("README.md" if file_name == "instructions" else file_name, file_content)
+    zip_buffer.seek(0)
+    return StreamingResponse(
+        zip_buffer,
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="fastly-log-analysis-{service_id}-terraform.zip"'},
+    )

@@ -10,7 +10,6 @@ import logging
 import os
 import re
 import secrets
-import sys
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
@@ -30,6 +29,7 @@ from pydantic import (
 )
 
 from backend.core.metadata.base import close_all_pg_connections, get_pg_thread_connection
+from backend.core.product_role import ProductRole, compatibility_pii_policy, parse_invitable_role
 from backend.utils.bounded_cache import _MISSING, BoundedTTLCache, CacheRegistry
 from backend.utils.date_utils import iso_z, iso_z_now
 
@@ -65,6 +65,7 @@ _SCHEMA = [
     """CREATE TABLE IF NOT EXISTS remote_invites (
         id TEXT PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL, passcode TEXT NOT NULL,
         expires_at TEXT, ip_whitelist TEXT, pii_policy TEXT NOT NULL DEFAULT '{"mask_ips": false}',
+        role TEXT,
         query_window_hours INTEGER, query_start_time TEXT, query_end_time TEXT,
         created_at TEXT NOT NULL, revoked INTEGER NOT NULL DEFAULT 0,
         tos_accepted_at TEXT, tos_version TEXT, allow_concurrent_sessions INTEGER NOT NULL DEFAULT 0,
@@ -86,7 +87,7 @@ _SCHEMA = [
     """CREATE TABLE IF NOT EXISTS remote_sessions (
         session_id TEXT PRIMARY KEY, invite_id TEXT NOT NULL, name TEXT NOT NULL, email TEXT NOT NULL,
         ip_address TEXT NOT NULL, user_agent TEXT NOT NULL, fingerprint_signature TEXT NOT NULL,
-        pii_policy TEXT NOT NULL, query_window_hours INTEGER, query_start_time TEXT, query_end_time TEXT,
+        pii_policy TEXT NOT NULL, role TEXT, query_window_hours INTEGER, query_start_time TEXT, query_end_time TEXT,
         login_time TEXT NOT NULL, last_active_time TEXT NOT NULL, last_activity TEXT,
         FOREIGN KEY (invite_id) REFERENCES remote_invites(id) ON DELETE CASCADE
     )""",
@@ -97,7 +98,11 @@ _SCHEMA = [
     )""",
     "CREATE TABLE IF NOT EXISTS share_tos_versions (version TEXT PRIMARY KEY, text TEXT NOT NULL, published_at TEXT NOT NULL)",
 ]
-LATEST_VERSION = 4
+_PG_MIGRATIONS = (
+    "ALTER TABLE remote_invites ADD COLUMN IF NOT EXISTS role TEXT",
+    "ALTER TABLE remote_sessions ADD COLUMN IF NOT EXISTS role TEXT",
+)
+LATEST_VERSION = 5
 
 
 # ── Terms-of-service & share_settings KV accessors ──────────────────────────
@@ -130,6 +135,8 @@ def publish_tos_version(version: str, text: str, *, con: Any = None) -> None:
 
 MAX_CONCURRENT_ANALYST_SESSIONS_KEY = "max_concurrent_analyst_sessions"
 SHARE_AUDIT_RETENTION_DAYS_KEY = "share_audit_retention_days"
+SHARING_ENABLED_KEY = "sharing_enabled"
+SHARING_PUBLIC_ENDPOINT_KEY = "sharing_public_endpoint"
 
 
 def get_setting(key: str, default: str | None = None, *, con: Any = None) -> str | None:
@@ -164,17 +171,56 @@ def get_max_concurrent_sessions(*, con: Any = None) -> int:
         return 10
 
 
+def _read_setting_uncached(key: str, *, con: Any = None) -> str | None:
+    c = con or get_global_share_con()
+    row = c.execute("SELECT value FROM share_settings WHERE key=?", (key,)).fetchone()
+    val = row["value"] if row else None
+    if con is None:
+        _SETTINGS_CACHE[key] = val
+    return val
+
+
+def get_sharing_enabled(*, bypass_cache: bool = False, con: Any = None) -> bool | None:
+    raw = (
+        _read_setting_uncached(SHARING_ENABLED_KEY, con=con)
+        if bypass_cache
+        else get_setting(SHARING_ENABLED_KEY, None, con=con)
+    )
+    if raw is None:
+        return None
+    return str(raw).strip().lower() in ("1", "true", "yes", "on")
+
+
+def get_sharing_public_endpoint(*, bypass_cache: bool = False, con: Any = None) -> str | None:
+    raw = (
+        _read_setting_uncached(SHARING_PUBLIC_ENDPOINT_KEY, con=con)
+        if bypass_cache
+        else get_setting(SHARING_PUBLIC_ENDPOINT_KEY, None, con=con)
+    )
+    cleaned = (raw or "").strip()
+    return cleaned or None
+
+
+def set_sharing_enabled(enabled: bool, *, public_endpoint: str | None = None, con: Any = None) -> None:
+    set_setting(SHARING_ENABLED_KEY, "1" if enabled else "0", con=con)
+    if public_endpoint and public_endpoint.strip():
+        set_setting(SHARING_PUBLIC_ENDPOINT_KEY, public_endpoint.strip(), con=con)
+
+
 # ── Persisted analyst session CRUD ──────────────────────────────────────────
 def upsert_session(session: dict, *, con: Any = None) -> None:
     con = con or get_global_share_con()
     con.execute(
         """INSERT INTO remote_sessions(
             session_id, invite_id, name, email, ip_address, user_agent,
-            fingerprint_signature, pii_policy, query_window_hours,
+            fingerprint_signature, pii_policy, role, query_window_hours,
             query_start_time, query_end_time, login_time, last_active_time, last_activity)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
            ON CONFLICT(session_id) DO UPDATE SET
             ip_address=excluded.ip_address, user_agent=excluded.user_agent,
+            role=excluded.role, pii_policy=excluded.pii_policy,
+            query_window_hours=excluded.query_window_hours,
+            query_start_time=excluded.query_start_time, query_end_time=excluded.query_end_time,
             last_active_time=excluded.last_active_time, last_activity=excluded.last_activity""",
         (
             session["session_id"],
@@ -185,6 +231,7 @@ def upsert_session(session: dict, *, con: Any = None) -> None:
             session["user_agent"],
             session["fingerprint_signature"],
             json.dumps(session.get("pii_policy") or {}, separators=(",", ":")),
+            session.get("role"),
             session.get("query_window_hours"),
             session.get("query_start_time"),
             session.get("query_end_time"),
@@ -200,6 +247,42 @@ def delete_session(session_id: str, *, con: Any = None) -> None:
     _exec_rowcount("DELETE FROM remote_sessions WHERE session_id=?", (session_id,), con=con)
 
 
+def update_session_activity(
+    session_id: str,
+    *,
+    ip_address: str,
+    user_agent: str,
+    last_active_time: str,
+    last_activity: str | None,
+    con: Any = None,
+) -> bool:
+    """Update mutable activity fields on an EXISTING session row without ever resurrecting deleted rows."""
+    return _exec_rowcount(
+        """UPDATE remote_sessions
+              SET ip_address = ?,
+                  user_agent = ?,
+                  last_active_time = ?,
+                  last_activity = ?
+            WHERE session_id = ?""",
+        (ip_address, user_agent, last_active_time, last_activity, session_id),
+        con=con,
+    )
+
+
+def delete_sessions_for_invite(invite_id: str, *, con: Any = None) -> int:
+    c = con or get_global_share_con()
+    cur = c.execute("DELETE FROM remote_sessions WHERE invite_id=?", (invite_id,))
+    c.commit()
+    return int(cur.rowcount or 0)
+
+
+def delete_all_sessions(*, con: Any = None) -> int:
+    c = con or get_global_share_con()
+    cur = c.execute("DELETE FROM remote_sessions")
+    c.commit()
+    return int(cur.rowcount or 0)
+
+
 _JSON_DICT_ADAPTER: TypeAdapter[dict[str, Any]] = TypeAdapter(dict[str, Any])
 
 
@@ -213,9 +296,15 @@ def _parse_json_dict(v: Any, default: dict[str, Any]) -> dict[str, Any]:
 
 class _SessionRowModel(BaseModel):
     model_config = ConfigDict(extra="allow")
+    role: str | None = None
     pii_policy: Annotated[dict[str, Any], BeforeValidator(lambda v: _parse_json_dict(v, {}))] = Field(
         default_factory=dict
     )
+
+    def model_post_init(self, __context: Any) -> None:
+        role = parse_invitable_role(self.role, pii_policy=self.pii_policy)
+        self.role = role.value
+        self.pii_policy = compatibility_pii_policy(role)
 
 
 def get_session(session_id: str, *, con: Any = None) -> dict | None:
@@ -337,9 +426,352 @@ def purge_all_share_records(
 _NAME_RE = re.compile(r"^[\w .,'\-]{1,80}$", re.UNICODE)
 _EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$")
 IP_FAMILY_KEYS = frozenset({"ip", "client_ip", "ip_address", "remote_addr"})
-SESSION_ID_KEYS = frozenset({"cookie_session", "cid"})
+EXTRA_IP_PII_KEYS = frozenset(
+    {
+        "c_ip",
+        "x-forwarded-for",
+        "x_forwarded_for",
+        "true-client-ip",
+        "true_client_ip",
+        "fastly-client-ip",
+        "fastly_client_ip",
+    }
+)
+SESSION_ID_KEYS = frozenset({"cookie_session", "cid", "client_id", "edge_sid", "sid", "session_id"})
+CMCD_SESSION_ALIAS_KEYS = frozenset({"cmcd_session", "cmcd_sid", "cmcd_cid"})
+PII_IP_KEYS = IP_FAMILY_KEYS | EXTRA_IP_PII_KEYS | frozenset({"oip"})
+PII_SESSION_KEYS = SESSION_ID_KEYS
+SAVED_VIEW_PII_FILTER_KEYS = PII_IP_KEYS | PII_SESSION_KEYS
+SHARED_PII_KEYS = SAVED_VIEW_PII_FILTER_KEYS
 _NONWORD_RE = re.compile(r"[^\w]")
+_NONWORD_UNDERSCORE_RE = re.compile(r"[^\w]+")
+_FILTER_NUM_SUFFIX_RE = re.compile(r"_\d+$")
+_PII_IP_NONWORD_KEYS = frozenset(_NONWORD_RE.sub("", k) for k in PII_IP_KEYS)
+_PII_SESSION_NONWORD_KEYS = frozenset(_NONWORD_RE.sub("", k) for k in PII_SESSION_KEYS)
+_CMCD_SESSION_ALIAS_NONWORD_KEYS = frozenset(_NONWORD_RE.sub("", k) for k in CMCD_SESSION_ALIAS_KEYS)
 _MAYBE_IP_RE = re.compile(r"[0-9A-Fa-f:.]+")
+_BRACKET_PII_KEY_RE = re.compile(r"\[['\"`]?([^'\"`\]]+)['\"`]?\]")
+_IDENT_TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_\-]*")
+_UA_PROD_VER_RE = re.compile(
+    r"(?<![/\w.?#&=-])(?:Mozilla|Chrome|Chromium|CriOS|Firefox|FxiOS|Safari|Version|Edg|EdgA|EdgiOS|OPR|AppleWebKit|Gecko|Mobile)"
+    r"/\d+(?:\.\d+){1,3}\b",
+    re.IGNORECASE,
+)
+_PCT_DELIM_HEX = r"(?:0[9AaDd]|2[0-9A-Fa-f]|3[AaBbCcDdEeFf]|40|5[BbCcDdEeFf]|60|7[BbCcDdEe])"
+_PCT_DELIM_LB = (
+    rf"(?:(?<=%{_PCT_DELIM_HEX})|(?<=%25{_PCT_DELIM_HEX})"
+    rf"|(?<=%2525{_PCT_DELIM_HEX})|(?<=%252525{_PCT_DELIM_HEX}))"
+)
+_PCT_SAFE_GUARD = rf"(?:(?<!%)(?<!%25)(?<!%2525)(?<!%252525)|(?!{_PCT_DELIM_HEX}))"
+_EMBEDDED_IPV4_RE = re.compile(
+    rf"(?:(?<!\d)|{_PCT_DELIM_LB}){_PCT_SAFE_GUARD}(?:\d{{1,3}}\.){{3}}\d{{1,3}}(?![\d]|\.\d)"
+)
+_PCT_COLON_RE = re.compile(r"%(?:25){0,3}3[Aa]")
+_PCT_IPV6_TS_PREFIX_RE = re.compile(r"^((?:\d{2}%(?:25){0,3}3[Aa]){3})(.+)$")
+_PCT_IPV6_TOKEN_RE = re.compile(
+    rf"(?:(?<![A-Za-z0-9])|{_PCT_DELIM_LB}){_PCT_SAFE_GUARD}"
+    r"(?:[0-9A-Fa-f]{1,4})?"
+    r"(?:%(?:25){0,3}3[Aa](?:[0-9A-Fa-f]{0,4}|(?:\d{1,3}\.){3}\d{1,3})){2,10}"
+    r"(?![A-Za-z0-9]|\.\d)"
+)
+_EMBEDDED_IPV6_RE = re.compile(
+    rf"(?:(?<![A-Za-z0-9])|{_PCT_DELIM_LB}){_PCT_SAFE_GUARD}(?:"
+    r"(?:"
+    r"(?:[A-Fa-f0-9]{1,4}:){6}(?:\d{1,3}\.){3}\d{1,3}"
+    r"|(?:[A-Fa-f0-9]{1,4}:){1,5}:(?:[A-Fa-f0-9]{1,4}:){0,4}(?:\d{1,3}\.){3}\d{1,3}"
+    r"|::(?:[A-Fa-f0-9]{1,4}:){0,5}(?:\d{1,3}\.){3}\d{1,3}"
+    r")(?![A-Za-z0-9]|\.\d)"
+    r"|(?:"
+    r"[A-Fa-f0-9]{1,4}(?::[A-Fa-f0-9]{1,4}){2,7}"
+    r"|(?:[A-Fa-f0-9]{1,4}:){1,7}:(?:[A-Fa-f0-9]{1,4}(?::[A-Fa-f0-9]{1,4}){0,5})?"
+    r"|::(?:[A-Fa-f0-9]{1,4}(?::[A-Fa-f0-9]{1,4}){0,6})"
+    r")(?![A-Za-z0-9]|\.\d|:(?!(?:[1-9]\d{1,4})(?![A-Za-z0-9]|\.\d|:(?:[A-Fa-f0-9]{1,4}(?![A-Za-z0-9])|:)))(?:[A-Fa-f0-9]{1,4}(?![A-Za-z0-9])|:))"
+    r")"
+)
+_SAVED_VIEW_STRUCTURAL_KEYS = frozenset(
+    {
+        "logic",
+        "operator",
+        "op",
+        "value",
+        "values",
+        "filters",
+        "clauses",
+        "conditions",
+        "where",
+        "rules",
+        "timerange",
+        "time_range",
+        "start",
+        "end",
+        "service_id",
+        "serviceid",
+        "sort",
+        "order",
+        "limit",
+    }
+)
+
+
+def _canon_pii_key(val: str) -> str:
+    return _NONWORD_UNDERSCORE_RE.sub("_", val.strip()).strip("_").lower()
+
+
+def _strip_filter_affixes(val: str) -> str:
+    col = val
+    for prefix in ("xfilter_", "filter_"):
+        if col.startswith(prefix):
+            col = col[len(prefix) :]
+            break
+    if col.startswith("_cf_"):
+        col = col[4:]
+    return _FILTER_NUM_SUFFIX_RE.sub("", col)
+
+
+def _pii_candidate_forms(cand: str) -> tuple[str, ...]:
+    c = cand.strip().lower()
+    if not c:
+        return ()
+    canon = _canon_pii_key(c)
+    stripped_c = _strip_filter_affixes(c)
+    stripped_canon = _strip_filter_affixes(canon)
+    nw_c = _NONWORD_RE.sub("", stripped_c)
+    nw_canon = _NONWORD_RE.sub("", stripped_canon)
+    nw_first = _strip_filter_affixes(_NONWORD_RE.sub("", c))
+    return (c, canon, stripped_c, stripped_canon, nw_c, nw_canon, nw_first)
+
+
+def _classify_saved_view_pii_key(key: str) -> str | None:
+    if not isinstance(key, str) or not key.strip():
+        return None
+    raw = key.strip().lower()
+    candidates = [raw]
+    for match in _BRACKET_PII_KEY_RE.finditer(raw):
+        inner = match.group(1).strip().lower()
+        if inner:
+            candidates.append(inner)
+    unbracketed = _BRACKET_PII_KEY_RE.sub("", raw)
+    if "." in unbracketed:
+        candidates.extend(seg.strip() for seg in unbracketed.split(".") if seg.strip())
+    matched_ip = False
+    for cand in candidates:
+        for form in _pii_candidate_forms(cand):
+            if not form:
+                continue
+            if (
+                form in PII_SESSION_KEYS
+                or form in _PII_SESSION_NONWORD_KEYS
+                or form in CMCD_SESSION_ALIAS_KEYS
+                or form in _CMCD_SESSION_ALIAS_NONWORD_KEYS
+            ):
+                return "session"
+            if form in PII_IP_KEYS or form in _PII_IP_NONWORD_KEYS:
+                matched_ip = True
+    return "ip" if matched_ip else None
+
+
+_SAVED_VIEW_RECURSE_CONTAINERS = frozenset(
+    {
+        "filters",
+        "clauses",
+        "conditions",
+        "where",
+        "rules",
+        "and",
+        "or",
+        "not",
+        "query",
+        "query_filters",
+        "filters_json",
+        "_view_extras",
+        "extras",
+    }
+)
+_CLAUSE_FIELD_ATTRS: tuple[str, ...] = ("field", "field_name", "column", "col", "key", "dimension")
+_CLAUSE_OP_SIBLINGS = frozenset(
+    {
+        "op",
+        "operator",
+        "value",
+        "values",
+        "val",
+        "vals",
+        "pattern",
+        "match",
+        "eq",
+        "equals",
+        "ne",
+        "neq",
+        "not_equals",
+        "in",
+        "nin",
+        "not_in",
+        "contains",
+        "not_contains",
+        "starts_with",
+        "startswith",
+        "ends_with",
+        "endswith",
+        "like",
+        "ilike",
+        "regex",
+        "wildcard",
+        "glob",
+        "search",
+        "gt",
+        "gte",
+        "lt",
+        "lte",
+        "between",
+        "is_null",
+        "not_null",
+        "exists",
+        "not_exists",
+        "rhs",
+        "right",
+        "case_sensitive",
+        "negate",
+        "mode",
+        "include",
+        "exclude",
+    }
+)
+_SAVED_VIEW_INSPECT_ATTRS: tuple[str, ...] = (
+    "filters_json",
+    "filters",
+    "query_filters",
+    "query",
+    "_view_extras",
+    "extras",
+)
+
+
+def is_saved_view_pii_key(key: str) -> bool:
+    return _classify_saved_view_pii_key(key) is not None
+
+
+def _extract_saved_view_filter_keys(filters_raw: Any) -> tuple[set[str], bool]:
+    keys: set[str] = set()
+    malformed = False
+
+    def _collect_string(raw_str: str, *, structural: bool) -> None:
+        nonlocal malformed
+        stripped = raw_str.strip()
+        if not stripped:
+            return
+        if stripped[0] in ("{", "["):
+            try:
+                parsed = json.loads(stripped)
+            except (ValueError, TypeError):
+                if structural:
+                    for match in _BRACKET_PII_KEY_RE.finditer(stripped):
+                        keys.add(match.group(1))
+                    for tok in _IDENT_TOKEN_RE.findall(stripped):
+                        keys.add(tok)
+                    malformed = True
+                return
+            _collect(parsed, structural=structural)
+            return
+        if structural:
+            try:
+                parsed = json.loads(stripped)
+            except (ValueError, TypeError):
+                for match in _BRACKET_PII_KEY_RE.finditer(stripped):
+                    keys.add(match.group(1))
+                for tok in _IDENT_TOKEN_RE.findall(stripped):
+                    keys.add(tok)
+                malformed = True
+                return
+            _collect(parsed, structural=True)
+
+    def _collect(node: Any, *, structural: bool = False) -> None:
+        nonlocal malformed
+        if node is None or node == "" or node == [] or node == {}:
+            return
+        if isinstance(node, str):
+            _collect_string(node, structural=structural)
+            return
+        if isinstance(node, list):
+            for item in node:
+                _collect(item, structural=structural)
+            return
+        if isinstance(node, dict):
+            has_clause_field = False
+            has_op_sibling = any(isinstance(nk, str) and nk.strip().lower() in _CLAUSE_OP_SIBLINGS for nk in node)
+            for nk, nv in node.items():
+                if not isinstance(nk, str):
+                    continue
+                nkl = nk.strip().lower()
+                if nkl in _CLAUSE_FIELD_ATTRS and isinstance(nv, str) and nv.strip():
+                    keys.add(nv.strip())
+                    has_clause_field = True
+                elif nkl == "name" and has_op_sibling and isinstance(nv, str) and nv.strip():
+                    keys.add(nv.strip())
+                    has_clause_field = True
+
+            for k, v in node.items():
+                if not isinstance(k, str):
+                    continue
+                kl = k.strip().lower()
+                if kl in _SAVED_VIEW_RECURSE_CONTAINERS:
+                    _collect(v, structural=True)
+                    continue
+                if kl in _SAVED_VIEW_STRUCTURAL_KEYS:
+                    if isinstance(v, (dict, list)):
+                        _collect(v, structural=False)
+                    elif isinstance(v, str) and v.strip().startswith(("{", "[")):
+                        _collect_string(v, structural=False)
+                    continue
+                if not (has_clause_field and kl in (*_CLAUSE_FIELD_ATTRS, "name", *_CLAUSE_OP_SIBLINGS)):
+                    if v not in (None, "", [], {}):
+                        keys.add(k)
+                if isinstance(v, (dict, list)):
+                    _collect(v, structural=False)
+                elif isinstance(v, str) and v.strip().startswith(("{", "[")):
+                    _collect_string(v, structural=False)
+            return
+        if structural and not isinstance(node, (int, float, bool)):
+            malformed = True
+
+    _collect(filters_raw, structural=True)
+    return keys, malformed
+
+
+def saved_view_contains_pii(view: Any) -> bool:
+    sources: list[Any] = []
+    if isinstance(view, dict):
+        for attr in _SAVED_VIEW_INSPECT_ATTRS:
+            if attr in view and view.get(attr) is not None:
+                sources.append(view.get(attr))
+    else:
+        for attr in _SAVED_VIEW_INSPECT_ATTRS:
+            raw_val = getattr(view, attr, None)
+            if raw_val is not None:
+                sources.append(raw_val)
+        model_extra = getattr(view, "model_extra", None)
+        if isinstance(model_extra, dict):
+            for attr in _SAVED_VIEW_INSPECT_ATTRS:
+                if attr in model_extra and model_extra.get(attr) is not None:
+                    sources.append(model_extra.get(attr))
+    for src in sources:
+        ek, em = _extract_saved_view_filter_keys(src)
+        if em or any(is_saved_view_pii_key(k) for k in ek):
+            return True
+    return False
+
+
+def filter_saved_views_for_pii(
+    views: list[Any] | None,
+    pii_policy: dict[str, Any] | None = None,
+    *,
+    mask_ips: bool | None = None,
+) -> list[Any]:
+    if not views:
+        return []
+    should_mask = mask_ips if mask_ips is not None else bool(pii_policy and pii_policy.get("mask_ips"))
+    if not should_mask:
+        return list(views)
+    return [view for view in views if not saved_view_contains_pii(view)]
 
 
 class InvalidNameError(ValueError):
@@ -479,44 +911,254 @@ def mask_ip(ip: str) -> str:
     return str(ipaddress.IPv6Address(bytes(packed)))
 
 
+def mask_ip_or_chain(val: str) -> str:
+    if not val:
+        return val
+    if "," in val:
+        parts = [p.strip() for p in val.split(",")]
+        if len(parts) > 1 and all(parts):
+            if all(p != "[redacted]" and mask_ip(p) == p for p in parts):
+                return ", ".join(parts)
+            masked_parts: list[str] = []
+            for p in parts:
+                try:
+                    ipaddress.ip_address(p)
+                except ValueError:
+                    return mask_ip(val)
+                masked_parts.append(mask_ip(p))
+            return ", ".join(masked_parts)
+    return mask_ip(val)
+
+
+def scrub_ip_text(val: str) -> str:
+    """Mask IPv4/IPv6 literals embedded in URLs or free text while preserving UA version tokens."""
+    if not isinstance(val, str) or not val:
+        return val
+    has_pct_colon = "%" in val and "3a" in val.lower()
+    if "." not in val and ":" not in val and not has_pct_colon:
+        return val
+    ua_spans: list[tuple[int, int]] = []
+    ua_idx = 0
+
+    def _in_ua(start: int, end: int) -> bool:
+        nonlocal ua_idx
+        while ua_idx < len(ua_spans) and ua_spans[ua_idx][1] < start:
+            ua_idx += 1
+        return ua_idx < len(ua_spans) and ua_spans[ua_idx][0] <= start and end <= ua_spans[ua_idx][1]
+
+    def _sub_v4(match: re.Match[str]) -> str:
+        if _in_ua(match.start(), match.end()):
+            return match.group(0)
+        cand = match.group(0)
+        start = match.start()
+        if start > 0 and out[start - 1] == ".":
+            j = start - 1
+            while j > 0 and (out[j - 1].isalnum() or out[j - 1] in "_-"):
+                j -= 1
+            prev_label = out[j : start - 1]
+            if prev_label and prev_label.isdigit():
+                return cand
+        try:
+            ipaddress.IPv4Address(cand)
+        except ValueError:
+            return cand
+        return mask_ip(cand)
+
+    def _mask_pct_v6_tok(tok: str) -> str | None:
+        decoded = _PCT_COLON_RE.sub(":", tok)
+        try:
+            ipaddress.IPv6Address(decoded)
+            return mask_ip(decoded)
+        except ValueError:
+            m_ts = _PCT_IPV6_TS_PREFIX_RE.fullmatch(tok)
+            if m_ts:
+                decoded_tail = _PCT_COLON_RE.sub(":", m_ts.group(2))
+                try:
+                    ipaddress.IPv6Address(decoded_tail)
+                except ValueError:
+                    return None
+                return m_ts.group(1) + mask_ip(decoded_tail)
+            return None
+
+    def _sub_pct_v6(match: re.Match[str]) -> str:
+        raw = match.group(0)
+        direct = _mask_pct_v6_tok(raw)
+        if direct is not None:
+            return direct
+        decoded = _PCT_COLON_RE.sub(":", raw)
+        if decoded.endswith(":") and not decoded.endswith("::"):
+            m_trail = re.search(r"(%(?:25){0,3}3[Aa])$", raw)
+            if m_trail:
+                masked_prefix = _mask_pct_v6_tok(raw[: -len(m_trail.group(1))])
+                if masked_prefix is not None:
+                    return masked_prefix + m_trail.group(1)
+        return raw
+
+    def _sub_v6(match: re.Match[str]) -> str:
+        cand = match.group(0)
+        start = match.start()
+        if start > 0 and out[start - 1] == ":":
+            j = start - 1
+            while j > 0 and (out[j - 1].isalnum() or out[j - 1] in "_-"):
+                j -= 1
+            prefix_tok = out[j : start - 1]
+            if not prefix_tok:
+                if start >= 2 and out[start - 2] == ":":
+                    k = start - 2
+                    while k > 0 and (out[k - 1].isalnum() or out[k - 1] in "_-"):
+                        k -= 1
+                    before_dcolon = out[k : start - 2]
+                    if (not before_dcolon and "::" not in cand) or (
+                        1 <= len(before_dcolon) <= 4
+                        and not before_dcolon.isalpha()
+                        and all(ch in "0123456789abcdefABCDEF" for ch in before_dcolon)
+                    ):
+                        return cand
+            elif (
+                1 <= len(prefix_tok) <= 4
+                and not prefix_tok.isalpha()
+                and not (len(prefix_tok) <= 2 and prefix_tok[0].isalpha())
+                and not (j > 0 and out[j - 1] == ":" and len(prefix_tok) == 2 and prefix_tok.isdigit())
+                and all(ch in "0123456789abcdefABCDEF" for ch in prefix_tok)
+            ):
+                return cand
+        try:
+            ipaddress.IPv6Address(cand)
+        except ValueError:
+            return cand
+        return mask_ip(cand)
+
+    out = val
+    if has_pct_colon:
+        out = _PCT_IPV6_TOKEN_RE.sub(_sub_pct_v6, out)
+    if ":" in out:
+        out = _EMBEDDED_IPV6_RE.sub(_sub_v6, out)
+    if "." in out:
+        ua_spans = [(m.start(), m.end()) for m in _UA_PROD_VER_RE.finditer(out)]
+        out = _EMBEDDED_IPV4_RE.sub(_sub_v4, out)
+    return out
+
+
+_NON_PII_ENVELOPE_KEYS = frozenset(
+    {
+        "debug_calls",
+        "debug_postgres",
+        "debug_queries",
+        "debug_sqlite",
+        "freshness",
+        "history",
+        "metadata",
+        "plan",
+        "reader_coverage",
+        "response_cache",
+        "section_timings",
+    }
+)
+_PII_LIST_VALUE_CONTAINERS = frozenset(
+    {
+        "buckets",
+        "data",
+        "entries",
+        "items",
+        "results",
+        "rows",
+        "top",
+        "top_values",
+        "values",
+    }
+)
+
+
 def apply_pii_policy(obj: Any, policy: dict) -> Any:
     if not policy or not policy.get("mask_ips"):
         return obj
-    masked_keys = IP_FAMILY_KEYS
 
-    def _walk(node: Any, parent_key: Any = None, field_ctx: Any = None) -> Any:
+    def _pii_ctx_kind(raw_key: Any) -> str | None:
+        if not isinstance(raw_key, str) or not raw_key.strip():
+            return None
+        classified = _classify_saved_view_pii_key(raw_key)
+        if classified is not None:
+            return classified
+        canon = _canon_pii_key(raw_key)
+        if canon == "origin_ip" or _strip_filter_affixes(canon) == "origin_ip":
+            return "ip"
+        for match in _BRACKET_PII_KEY_RE.finditer(raw_key):
+            if _strip_filter_affixes(_canon_pii_key(match.group(1))) == "origin_ip":
+                return "ip"
+        unbracketed = _BRACKET_PII_KEY_RE.sub("", raw_key)
+        if "." in unbracketed:
+            for seg in unbracketed.split("."):
+                if seg.strip() and _strip_filter_affixes(_canon_pii_key(seg)) == "origin_ip":
+                    return "ip"
+        return None
+
+    def _resolve_declared_ctx(node: dict[str, Any], inherited_ctx: str | None) -> str | None:
+        saw_declared = False
+        saw_ip = False
+        for dk, dv in node.items():
+            if isinstance(dk, str) and dk.strip().lower() in ("field", "dimension"):
+                if isinstance(dv, str) and dv.strip():
+                    saw_declared = True
+                    kind = _pii_ctx_kind(dv)
+                    if kind == "session":
+                        return "session"
+                    if kind == "ip":
+                        saw_ip = True
+        if saw_ip:
+            return "ip"
+        if saw_declared:
+            return None
+        return inherited_ctx
+
+    def _walk(node: Any, parent_key: Any = None, field_ctx: str | None = None) -> Any:
         if isinstance(node, dict):
             out: dict[str, Any] = {}
-            declared_field = node.get("field")
-            canon_field = _NONWORD_RE.sub("", declared_field).lower() if isinstance(declared_field, str) else None
-            eff_ctx = (
-                canon_field
-                if canon_field is not None and (canon_field in SESSION_ID_KEYS or canon_field in masked_keys)
-                else field_ctx
+            eff_ctx = _resolve_declared_ctx(node, field_ctx)
+            schema_col_kind = (
+                _pii_ctx_kind(node.get("column")) or _pii_ctx_kind(node.get("name"))
+                if ("min" in node or "max" in node)
+                else None
             )
             for k, v in node.items():
-                if isinstance(v, str) and k in SESSION_ID_KEYS:
+                canon_k = _canon_pii_key(k) if isinstance(k, str) else k
+                key_kind = _pii_ctx_kind(k)
+                if canon_k == "top_ips" and isinstance(v, list):
+                    out[k] = []
+                elif isinstance(v, str) and key_kind == "session":
                     out[k] = "[redacted]" if v else v
-                elif isinstance(v, str) and k in masked_keys:
-                    out[k] = mask_ip(v)
+                elif isinstance(v, str) and key_kind == "ip":
+                    out[k] = mask_ip_or_chain(v)
                 elif k in ("min", "max") and isinstance(v, str):
-                    out[k] = _mask_ip_scalar(v)
-                elif k == "value" and isinstance(v, str) and eff_ctx in masked_keys:
-                    out[k] = _mask_ip_scalar(v)
-                elif k == "value" and isinstance(v, str) and eff_ctx in SESSION_ID_KEYS:
+                    out[k] = ("[redacted]" if v else v) if schema_col_kind == "session" else _mask_ip_scalar(v)
+                elif canon_k in ("value", "key") and isinstance(v, str) and eff_ctx == "ip":
+                    out[k] = mask_ip_or_chain(v)
+                elif canon_k in ("value", "key") and isinstance(v, str) and eff_ctx == "session":
                     out[k] = "[redacted]" if v else v
                 else:
-                    canon_k = _NONWORD_RE.sub("", k).lower() if isinstance(k, str) else k
-                    next_ctx = canon_k if (canon_k in masked_keys or canon_k in SESSION_ID_KEYS) else eff_ctx
+                    if key_kind in ("ip", "session"):
+                        next_ctx: str | None = key_kind
+                    elif isinstance(canon_k, str) and canon_k in _NON_PII_ENVELOPE_KEYS:
+                        next_ctx = None
+                    else:
+                        next_ctx = eff_ctx
                     out[k] = _walk(v, parent_key=k, field_ctx=next_ctx)
             return out
         if isinstance(node, list):
+            parent_kind = _pii_ctx_kind(parent_key)
+            canon_parent = _canon_pii_key(parent_key) if isinstance(parent_key, str) else None
+            list_elem_kind = (
+                parent_kind
+                if parent_kind is not None
+                else field_ctx
+                if canon_parent in _PII_LIST_VALUE_CONTAINERS
+                else None
+            )
             return [
                 (
                     ("[redacted]" if x else x)
-                    if isinstance(x, str) and parent_key in SESSION_ID_KEYS
-                    else mask_ip(x)
-                    if isinstance(x, str) and parent_key in masked_keys
+                    if isinstance(x, str) and list_elem_kind == "session"
+                    else mask_ip_or_chain(x)
+                    if isinstance(x, str) and list_elem_kind == "ip"
                     else _walk(x, parent_key=parent_key, field_ctx=field_ctx)
                 )
                 for x in node
@@ -629,11 +1271,17 @@ def _equalize_passcode_timing(passcode: str) -> None:
 
 class _InviteRowModel(BaseModel):
     model_config = ConfigDict(extra="allow")
+    role: str | None = None
     pii_policy: Annotated[dict[str, Any], BeforeValidator(lambda v: _parse_json_dict(v, {"mask_ips": False}))] = Field(
         default_factory=lambda: {"mask_ips": False}
     )
     allow_concurrent_sessions: bool = False
     service_ids: list[str] = Field(default_factory=list)
+
+    def model_post_init(self, __context: Any) -> None:
+        role = parse_invitable_role(self.role, pii_policy=self.pii_policy)
+        self.role = role.value
+        self.pii_policy = compatibility_pii_policy(role)
 
 
 def _row_to_invite_dict(row: Any, service_ids: list[str]) -> dict:
@@ -648,6 +1296,7 @@ def create_remote_invite(
     expires_at_utc: str | None,
     ip_whitelist: str | None,
     service_ids: list[str],
+    role: str | ProductRole | None = None,
     pii_policy: dict | None = None,
     query_window_hours: int | None = None,
     query_start_time: str | None = None,
@@ -673,17 +1322,18 @@ def create_remote_invite(
         validate_passcode_strength(passcode)
         passcode_to_hash = passcode
         oauth_provider = None
-    policy = validate_pii_policy(pii_policy)
+    parsed_role = parse_invitable_role(role, pii_policy=pii_policy)
+    policy = validate_pii_policy(compatibility_pii_policy(parsed_role))
     parse_ip_whitelist(ip_whitelist)
     invite_id = str(uuid.uuid4())
     con = con or get_global_share_con()
     with con:
         con.execute(
             """INSERT INTO remote_invites
-                (id, name, email, passcode, expires_at, ip_whitelist, pii_policy,
+                (id, name, email, passcode, expires_at, ip_whitelist, pii_policy, role,
                  query_window_hours, query_start_time, query_end_time, created_at,
                  revoked, allow_concurrent_sessions, auth_method, oauth_provider)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)""",
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)""",
             (
                 invite_id,
                 name,
@@ -692,6 +1342,7 @@ def create_remote_invite(
                 expires_at_utc,
                 ip_whitelist or None,
                 json.dumps(policy, separators=(",", ":")),
+                parsed_role.value,
                 query_window_hours,
                 query_start_time,
                 query_end_time,
@@ -823,9 +1474,10 @@ def update_remote_invite_passcode(invite_id: str, passcode: str, *, con: Any = N
 
 def update_remote_invite_pii(invite_id: str, pii_policy: dict | None, *, con: Any = None) -> bool:
     policy = validate_pii_policy(pii_policy)
+    role = parse_invitable_role(None, pii_policy=policy)
     return _exec_rowcount(
-        "UPDATE remote_invites SET pii_policy=? WHERE id=?",
-        (json.dumps(policy, separators=(",", ":")), invite_id),
+        "UPDATE remote_invites SET pii_policy=?, role=? WHERE id=?",
+        (json.dumps(compatibility_pii_policy(role), separators=(",", ":")), role.value, invite_id),
         con=con,
     )
 
@@ -868,10 +1520,40 @@ def create_claim_token(invite_id: str, *, ttl_hours: int = 24, con: Any = None) 
     return token
 
 
-def claim_token(token: str, ip: str, *, con: Any = None) -> dict | None:
+class ClaimTokenIpNotWhitelistedError(PermissionError):
+    """Raised when a claim token's invite has an IP whitelist that rejects the caller IP."""
+
+    def __init__(self, invite: dict[str, Any]) -> None:
+        super().__init__("IP not in invite whitelist")
+        self.invite = invite
+
+
+def claim_token(
+    token: str,
+    ip: str,
+    *,
+    check_ip_whitelist: bool = False,
+    con: Any = None,
+) -> dict | None:
     con = con or get_global_share_con()
     now = iso_z_now()
     with con:
+        if check_ip_whitelist:
+            pending = con.execute(
+                """SELECT t.invite_id, i.email, i.ip_whitelist, i.revoked
+                     FROM remote_invite_claim_tokens t
+                     LEFT JOIN remote_invites i ON i.id = t.invite_id
+                    WHERE t.token = ? AND t.claimed_at IS NULL AND t.expires_at >= ?""",
+                (token, now),
+            ).fetchone()
+            if pending is None:
+                return None
+            if (
+                pending["email"] is not None
+                and not pending["revoked"]
+                and not ip_in_whitelist(ip, pending["ip_whitelist"])
+            ):
+                raise ClaimTokenIpNotWhitelistedError(dict(pending))
         cur = con.execute(
             """UPDATE remote_invite_claim_tokens
                SET claimed_at = ?, claimed_from_ip = ?
@@ -920,6 +1602,7 @@ class _BackupInviteModel(BaseModel):
     passcode: str | None = None
     expires_at: str | None = None
     ip_whitelist: str | None = None
+    role: str | None = None
     pii_policy: Annotated[str, BeforeValidator(lambda v: v or '{"mask_ips": false}')] = '{"mask_ips": false}'
     query_window_hours: int | None = None
     query_start_time: str | None = None
@@ -946,6 +1629,20 @@ class _BackupPayloadModel(BaseModel):
     share_settings: list[dict[str, Any]] = Field(default_factory=list)
 
 
+_IMPORTABLE_SHARE_SETTINGS_KEYS = frozenset(
+    {
+        MAX_CONCURRENT_ANALYST_SESSIONS_KEY,
+        SHARE_AUDIT_RETENTION_DAYS_KEY,
+        SHARING_ENABLED_KEY,
+        SHARING_PUBLIC_ENDPOINT_KEY,
+        "idle_timeout_minutes",
+        "max_session_hours",
+        "query_debug_visibility",
+        "api_call_debug_visibility",
+    }
+)
+
+
 def import_backup(blob: bytes, passphrase: str, *, mode: str = "skip-collisions", con: Any = None) -> dict:
     if not blob.startswith(b"FOSBACKUP\x01"):
         raise ValueError("not a recognised backup envelope")
@@ -961,18 +1658,19 @@ def import_backup(blob: bytes, passphrase: str, *, mode: str = "skip-collisions"
     if payload.schema_version > LATEST_VERSION:
         raise ValueError(f"backup schema_version {payload.schema_version} is newer than this build's {LATEST_VERSION}")
     con = con or get_global_share_con()
-    existing_by_email = {
-        r["email"].lower(): r["id"]
-        for r in con.execute("SELECT id, email FROM remote_invites WHERE revoked=0").fetchall()
-    }
+    all_existing = con.execute("SELECT id, email, revoked FROM remote_invites").fetchall()
+    existing_ids = {r["id"]: r["email"] for r in all_existing}
+    existing_by_email = {r["email"].lower(): r["id"] for r in all_existing if not r["revoked"]}
     inserted = skipped = merged = 0
     with con:
         for inv in payload.invites:
+            if not inv.id or not inv.id.strip():
+                raise ValueError("invite id is required in backup payload")
             email_lc = inv.email.lower()
-            collision_id = existing_by_email.get(email_lc)
+            collision_id = existing_by_email.get(email_lc) or (inv.id if inv.id in existing_ids else None)
             if collision_id is not None:
                 if mode == "abort":
-                    raise ValueError(f"email collision on import: {email_lc}")
+                    raise ValueError(f"email collision on import: {email_lc or inv.id}")
                 if mode == "merge-services-on-collision":
                     for r in payload.invite_services:
                         if r["invite_id"] == inv.id:
@@ -990,15 +1688,30 @@ def import_backup(blob: bytes, passphrase: str, *, mode: str = "skip-collisions"
             except (InvalidNameError, InvalidEmailError):
                 skipped += 1
                 continue
+            parse_ip_whitelist(inv.ip_whitelist)
+            try:
+                raw_policy = json.loads(inv.pii_policy)
+            except (ValueError, TypeError) as exc:
+                raise ValueError("invalid pii_policy JSON in backup") from exc
+            if not isinstance(raw_policy, dict) or not isinstance(raw_policy.get("mask_ips", False), bool):
+                raise ValueError("pii_policy.mask_ips must be a boolean")
+            canon_policy = validate_pii_policy(raw_policy)
+            canon_role = parse_invitable_role(inv.role, pii_policy=canon_policy)
+            row_dict = inv.model_dump()
+            row_dict["role"] = canon_role.value
+            row_dict["pii_policy"] = json.dumps(compatibility_pii_policy(canon_role), separators=(",", ":"))
             con.execute(
                 """INSERT INTO remote_invites
-                    (id, name, email, passcode, expires_at, ip_whitelist, pii_policy,
+                    (id, name, email, passcode, expires_at, ip_whitelist, role, pii_policy,
                      query_window_hours, query_start_time, query_end_time, created_at,
                      revoked, tos_accepted_at, tos_version, allow_concurrent_sessions,
                      auth_method, oauth_provider, oauth_subject)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                tuple(inv.model_dump().values()),
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                tuple(row_dict.values()),
             )
+            existing_ids[inv.id] = inv.email
+            if not inv.revoked:
+                existing_by_email[email_lc] = inv.id
             for r in payload.invite_services:
                 if r["invite_id"] == inv.id:
                     con.execute(
@@ -1007,10 +1720,14 @@ def import_backup(blob: bytes, passphrase: str, *, mode: str = "skip-collisions"
                     )
             inserted += 1
         for s in payload.share_settings:
-            con.execute(
-                "INSERT INTO share_settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                (s["key"], s["value"]),
-            )
+            s_key = s.get("key") if isinstance(s, dict) else None
+            s_val = s.get("value") if isinstance(s, dict) else None
+            if isinstance(s_key, str) and s_key in _IMPORTABLE_SHARE_SETTINGS_KEYS and isinstance(s_val, str):
+                con.execute(
+                    "INSERT INTO share_settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (s_key, s_val),
+                )
+    _SETTINGS_CACHE.clear()
     return {"inserted": inserted, "skipped": skipped, "merged": merged}
 
 
@@ -1037,7 +1754,7 @@ def gdpr_erase(email: str, reason: str, *, admin_actor: str = "admin", con: Any 
         details = json.dumps(
             {
                 "admin_actor": admin_actor,
-                "erased_email": email_lc,
+                "erased_email_hash": hashlib.sha256(email_lc.encode("utf-8")).hexdigest()[:16],
                 "reason": reason,
                 "deleted_invites": deleted,
                 "redacted_log_rows": redacted,
@@ -1050,9 +1767,3 @@ def gdpr_erase(email: str, reason: str, *, admin_actor: str = "admin", con: Any 
             (iso_z_now(), "GDPR_ERASURE", None, "127.0.0.1", details),
         )
     return {"deleted_invites": deleted, "redacted_log_rows": redacted, "retained_recent_rows": retained}
-
-
-_self = sys.modules[__name__]
-for _sub in ("connection", "schema", "tos", "settings", "sessions", "audit", "passcode", "invites", "validation"):
-    setattr(_self, _sub, _self)
-    sys.modules[f"{__name__}.{_sub}"] = _self

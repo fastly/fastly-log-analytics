@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from collections import Counter
 from dataclasses import dataclass, field
 from threading import Event
@@ -9,6 +10,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from backend.core.clickhouse import maintain_clickhouse_system_tables
+from backend.core.metadata import pg_pool
 from backend.high_scale import worker
 from backend.high_scale.archive import HighScaleConfig, TopologyProfile, from_environment
 from backend.high_scale.ingest_controller import PageRun
@@ -18,6 +20,7 @@ from backend.high_scale.worker import (
     _MultiServiceWorkerLoop,
     _weights_from_env,
 )
+from tests._helpers.pg_pool_fakes import install_fake_pg_pool
 
 
 @dataclass
@@ -66,6 +69,36 @@ def test_worker_loop_stops_after_requested_iterations() -> None:
     loop.run(max_iterations=2)
 
     assert coordinator.calls == [("svc", "request"), ("svc", "request")]
+
+
+@dataclass
+class _RetryingCoordinator(_Coordinator):
+    retries: list[tuple[str, int]] = field(default_factory=list)
+    fail: bool = False
+
+    def retry_archived_publications(self, *, service_id: str, limit: int) -> None:
+        self.retries.append((service_id, limit))
+        if self.fail:
+            raise RuntimeError("archive unavailable")
+
+
+def test_publication_retries_run_for_every_service_at_most_once_per_interval(caplog: pytest.LogCaptureFixture) -> None:
+    failing, healthy = _RetryingCoordinator([], fail=True), _RetryingCoordinator([])
+    loop = HighScaleWorkerLoop(
+        coordinators=(("svc-a", failing), ("svc-b", healthy)),  # type: ignore[arg-type]
+        domains=("request",),
+        interval_seconds=0,
+        publication_retry_interval_seconds=60,
+        publication_retry_limit=3,
+    )
+
+    with caplog.at_level(logging.ERROR):
+        loop.run_once()
+        loop.run_once()
+
+    assert (failing.retries, healthy.retries) == ([("svc-a", 3)], [("svc-b", 3)])
+    assert healthy.calls == [("svc-b", "request")] * 2
+    assert "high-scale publication retry failed" in caplog.text
 
 
 class _BlockingSweeper:
@@ -144,7 +177,6 @@ def test_multi_service_worker_loop_with_interval_sleeps_and_stops() -> None:
 
 def _config(profile: str) -> HighScaleConfig:
     return HighScaleConfig(
-        enabled=True,
         clickhouse_url="http://clickhouse",
         fos_bucket="archive",
         archive_manifest_dsn="postgresql://manifest",
@@ -183,8 +215,7 @@ def test_validation_follows_the_topology_module_not_a_duplicated_name_list() -> 
 
 def test_from_environment_applies_the_profile_validation(monkeypatch: pytest.MonkeyPatch) -> None:
     for name, value in {
-        "HIGH_SCALE_ENABLED": "1",
-        "HIGH_SCALE_CLICKHOUSE_URL": "http://clickhouse",
+        "CLICKHOUSE_URL": "http://clickhouse",
         "HIGH_SCALE_FOS_BUCKET": "archive",
         "HIGH_SCALE_ARCHIVE_MANIFEST_DSN": "postgresql://manifest",
         "HIGH_SCALE_WORKER_QUEUE_URL": "redis://queue",
@@ -222,8 +253,7 @@ def test_worker_startup_rejects_an_unknown_profile_before_any_work(monkeypatch: 
 
 def test_health_snapshot_reports_the_configured_topology(client, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HIGH_SCALE_PROFILE", "portable-production")
-    with patch("backend.config.is_high_scale_mode", return_value=True):
-        body = client.get("/api/admin/health-snapshot").json()
+    body = client.get("/api/admin/health-snapshot").json()
 
     assert body["high_scale"]["topology"] == {
         "name": "portable-production",
@@ -239,8 +269,7 @@ def test_health_snapshot_degrades_to_no_topology_for_an_unknown_profile(
     client, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("HIGH_SCALE_PROFILE", "bogus")
-    with patch("backend.config.is_high_scale_mode", return_value=True):
-        resp = client.get("/api/admin/health-snapshot")
+    resp = client.get("/api/admin/health-snapshot")
 
     assert resp.status_code == 200
     assert resp.json()["high_scale"]["topology"] is None
@@ -421,3 +450,135 @@ def test_weights_environment_parsing(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.delenv("HIGH_SCALE_SERVICE_WEIGHTS")
     assert _weights_from_env() == {}
+
+
+@pytest.mark.parametrize("run_fails", [False, True])
+def test_bounded_worker_run_closes_the_metadata_pool_it_opened(
+    monkeypatch: pytest.MonkeyPatch, run_fails: bool
+) -> None:
+    opened = install_fake_pg_pool(monkeypatch)
+
+    class _Loop:
+        def run(self, max_iterations: int | None = None) -> None:
+            pg_pool.get_pg_pool()
+            if run_fails:
+                raise RuntimeError("pg down")
+
+    monkeypatch.setattr(worker, "build_worker_from_environment", lambda **_: _Loop())
+    monkeypatch.setattr("sys.argv", ["worker", "--once"])
+
+    prev_pool_max = os.environ.get("METADATA_PG_POOL_MAX")
+    try:
+        if run_fails:
+            with pytest.raises(RuntimeError, match="pg down"):
+                worker.main()
+        else:
+            assert worker.main() == 0
+    finally:
+        if prev_pool_max is None:
+            os.environ.pop("METADATA_PG_POOL_MAX", None)
+        else:
+            os.environ["METADATA_PG_POOL_MAX"] = prev_pool_max
+    assert os.environ.get("METADATA_PG_POOL_MAX") == prev_pool_max
+    assert len(opened) == 1 and opened[0].closed
+    assert pg_pool._pool is None
+
+
+@pytest.mark.no_postgres
+def test_worker_loop_runs_archive_flushes_with_configured_interval_and_isolates_errors() -> None:
+    flush_calls: list[tuple[str, str, int]] = []
+
+    class _FlushingCoordinator:
+        def run_page(self, *, service_id: str, domain: str):
+            return MagicMock()
+
+        def flush_archive_snapshot(self, *, service_id: str, domain: str, snapshot_interval_minutes: int = 5):
+            flush_calls.append((service_id, domain, snapshot_interval_minutes))
+            if domain == "rum_vitals":
+                raise RuntimeError("transient flush failure")
+
+    loop = HighScaleWorkerLoop(
+        coordinator=_FlushingCoordinator(),  # type: ignore[arg-type]
+        service_ids=("svc-a",),
+        domains=("request", "rum_vitals", "rum_errors"),
+        interval_seconds=0.0,
+        snapshot_interval_loader=lambda sid: 60 if sid == "svc-a" else 5,
+        archive_flush_check_interval_seconds=0.0,
+    )
+    results = loop.run_once()
+    assert len(results) == 3
+    # All 3 domains attempted with configured interval=60 despite rum_vitals error
+    assert flush_calls == [
+        ("svc-a", "request", 60),
+        ("svc-a", "rum_vitals", 60),
+        ("svc-a", "rum_errors", 60),
+    ]
+
+
+@pytest.mark.no_postgres
+def test_worker_loop_runs_publication_reaper_without_deletion_sweeper_and_avoids_double_run(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    reaper = MagicMock()
+    reaper.maybe_reap.side_effect = [RuntimeError("reaper boom"), None]
+
+    loop = HighScaleWorkerLoop(
+        coordinators=(("svc-a", _Coordinator([])), ("svc-b", _Coordinator([]))),  # type: ignore[arg-type]
+        domains=("request",),
+        interval_seconds=0,
+        deletion_sweepers=(("svc-a", None), ("svc-b", None)),
+        publication_reaper=reaper,
+    )
+    with caplog.at_level(logging.ERROR):
+        results = loop.run_once()
+
+    assert len(results) == 2
+    assert reaper.maybe_reap.call_args_list == [(("svc-a",),), (("svc-b",),)]
+    assert "high-scale publication reaper failed" in caplog.text
+
+    # When a service's deletion sweeper already owns a publication_reaper, run_once must not invoke it a second time.
+    reaper_shared = MagicMock()
+    sweeper_with_reaper = MagicMock(_publication_reaper=reaper_shared)
+    loop_with_sweeper = HighScaleWorkerLoop(
+        coordinators=(("svc-a", _Coordinator([])),),  # type: ignore[arg-type]
+        domains=("request",),
+        interval_seconds=0,
+        deletion_sweepers=(("svc-a", sweeper_with_reaper),),
+        publication_reaper=reaper_shared,
+    )
+    loop_with_sweeper.run_once()
+    loop_with_sweeper.wait_for_deletion_sweep(timeout=2)
+    reaper_shared.maybe_reap.assert_not_called()
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize("deletion_enabled", ["0", "1"])
+def test_build_worker_from_environment_always_wires_publication_reaper(
+    monkeypatch: pytest.MonkeyPatch, deletion_enabled: str
+) -> None:
+    monkeypatch.setenv("HIGH_SCALE_SERVICE_IDS", "svc-test")
+    monkeypatch.setenv("HIGH_SCALE_DELETION_ENABLED", deletion_enabled)
+    monkeypatch.setattr(worker, "from_environment", lambda: _config("local"))
+    monkeypatch.setattr(worker, "ClickHouseClient", lambda _s: MagicMock())
+    monkeypatch.setattr(worker.app_config, "load_clickhouse_config", lambda: MagicMock())
+    monkeypatch.setattr(worker.app_config, "load_config", lambda _sid: {})
+    monkeypatch.setattr("backend.core.metadata.base.ensure_pg_schema", lambda: None)
+    monkeypatch.setattr("backend.utils.runtime_modes.validate_mock_modes", lambda: None)
+    monkeypatch.setattr(
+        "backend.core.fos_client.get_source_for_service",
+        lambda _sid: {"bucket": "bkt", "prefix": "raw/"},
+    )
+    monkeypatch.setattr("backend.core.fos_client._get_fos_client", lambda _src: MagicMock())
+    ctrl_mock = MagicMock()
+    monkeypatch.setattr(worker, "PostgresControlPlane", lambda: ctrl_mock)
+    sentinel_reaper = MagicMock()
+    monkeypatch.setattr(worker, "reaper_from_environment", lambda _c, _ch: sentinel_reaper)
+
+    built = worker.build_worker_from_environment()
+    assert built._publication_reaper is sentinel_reaper
+    if deletion_enabled == "0":
+        assert built._deletion_sweepers == (("svc-test", None),)
+    else:
+        sweeper = dict(built._deletion_sweepers)["svc-test"]
+        assert sweeper is not None
+        assert sweeper._publication_reaper is sentinel_reaper

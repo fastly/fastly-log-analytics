@@ -4,21 +4,31 @@ import * as React from 'react'
 import dynamic from 'next/dynamic'
 import Link from 'next/link'
 import { usePathname, useRouter } from 'next/navigation'
+import { QueryClientContext } from '@tanstack/react-query'
 import { Menu, Server, PanelLeftClose, PanelLeftOpen, Loader2, LogOut } from 'lucide-react'
 
-import { cn, SIDEBAR_COLLAPSED_COOKIE } from "@/lib/utils";
+import { cn, SIDEBAR_COLLAPSED_COOKIE, normalizeNavPathname, syncUnfilteredDashboardNavigation } from "@/lib/utils";
 import { rotatePageLoadId } from "@/lib/api";
 import { Button } from '@/components/ui/button'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import { useFilterUrlWriteback } from '@/hooks/useDashboardCards'
 import { ScrollArea } from '@/components/ui/scroll-area'
+import { FilterBar } from '@/components/FilterBar/FilterBar'
 import { ServiceSwitcher, SyncStatusBadge } from '@/components/SyncStatusBadge/SyncStatusBadge'
-import { useDebugStore, useServiceStore } from '@/stores/filterStore'
+import { useDebugStore, useFilterStore, useServiceStore } from '@/stores/filterStore'
 import {
-  useBootstrap, useBootstrapSyncEffects, useIsAnalyst,
+  cloudCacheIdentity, useBootstrap, useBootstrapSyncEffects, useCapabilities, useIsAnalyst,
   useEnforceMaskedFilters, useAnalystHeartbeat, useAnalystLogout,
 } from '@/hooks/useBootstrap'
 import { PlotlyPrewarm, MapPrewarm } from '@/components/PlotlyChart'
+import { isCloudMode } from '@/lib/cloud-engine/mode'
+import {
+  CLOUD_RAW_SCAN_PREFIXES,
+  CLOUD_ROLLUP_WORKER_PREFIXES,
+  matchesCloudRoute,
+} from '@/lib/cloud-engine/boot-routes'
+import { CloudLoadingProgress } from '@/components/LoadingProgress'
+import { CommandPalette } from '@/components/CommandPalette'
 import packageJson from '../package.json'
 import {
   SrLiveRegion,
@@ -27,8 +37,11 @@ import {
   TimezoneSwitcher,
   useShareStatusBanner,
   SERVICE_NAVIGATION,
-  SYSTEM_NAVIGATION,
+  getSystemNavigation,
+  CLOUD_PRUNED_NAV_HREFS,
+  CLOUD_PRUNED_ADMIN_HREFS,
   UrlServiceSync,
+  ServiceUrlWriteback,
   RouteFocus,
   RawQueryModeProbe,
   SidebarNavList,
@@ -37,7 +50,29 @@ import {
 
 export { ThemeToggle, TimezoneSwitcher, useShareStatusBanner }
 
-const FilterBar = dynamic(() => import('@/components/FilterBar/FilterBar').then(m => ({ default: m.FilterBar })))
+function FilterBarPlaceholder({
+  compact = false,
+  sidebarCollapsed = false,
+}: {
+  compact?: boolean
+  sidebarCollapsed?: boolean
+}) {
+  return (
+    <div
+      data-testid="filter-bar-placeholder"
+      aria-hidden="true"
+      className={cn(
+        'border-b bg-background shrink-0',
+        compact
+          ? 'min-h-[89px] min-[1400px]:min-h-[49px]'
+          : sidebarCollapsed
+            ? 'min-h-[89px]'
+            : 'min-h-[127px] min-[1480px]:min-h-[89px]',
+      )}
+    />
+  )
+}
+
 const ActiveFiltersBanner = dynamic(() => import('@/components/FilterBar/FilterBar').then(m => ({ default: m.ActiveFiltersBanner })), { ssr: false })
 const DebugPanel = dynamic(() => import('@/components/DebugPanel').then(m => ({ default: m.DebugPanel })), { ssr: false })
 
@@ -45,21 +80,42 @@ const matchesPrefix = (pathname: string, prefixes: readonly string[]) =>
   prefixes.some((p) => pathname.startsWith(p))
 
 const PLOTLY_PREWARM_PREFIXES = [
-  '/dashboard', '/network', '/origin', '/performance', '/security', '/charts',
+  '/dashboard', '/network', '/origin', '/performance', '/security',
   '/insights', '/fastly-value', '/usage', '/streaming', '/control-room', '/sessions/stream',
 ] as const
 
+// Layout re-renders (bootstrap, service store, sidebar) must not reach a page
+// boundary that is still hydrating: React would discard the server HTML and
+// client-render the page behind the null fallback. The server-provided
+// children reference is stable, so memoizing bails those re-renders out.
+const PageBoundary = React.memo(function PageBoundary({ children }: { children: React.ReactNode }) {
+  return (
+    <React.Suspense fallback={null}>
+      {children}
+      <ServiceUrlWriteback />
+    </React.Suspense>
+  )
+})
+
 export function AppLayout({
-  children, initialCollapsed = false, ssrActiveServiceId, ssrIsRumEnabled, serverFooter,
+  children,
+  initialCollapsed = false,
+  ssrActiveServiceId,
+  ssrIsRumEnabled,
+  ssrIsCmcdEnabled,
+  serverFooter,
 }: {
   children: React.ReactNode
   initialCollapsed?: boolean
   ssrActiveServiceId?: string | null
   ssrIsRumEnabled?: boolean
+  ssrIsCmcdEnabled?: boolean
   serverFooter?: React.ReactNode
 }) {
   const pathname = usePathname()
   const router = useRouter()
+  const queryClient = React.useContext(QueryClientContext)
+  const hasActiveFilters = useFilterStore((state) => state.filters.length > 0 || state.edgeOnly)
   const bootstrapQuery = useBootstrap()
   const { data: bootstrapData, isSuccess, isLoading, isError, refetch: refetchBootstrap } = bootstrapQuery
   useBootstrapSyncEffects(bootstrapQuery)
@@ -77,11 +133,22 @@ export function AppLayout({
   const [mobileNavOpen, setMobileNavOpen] = React.useState(false)
   const closeMobileNav = React.useCallback(() => setMobileNavOpen(false), [])
   const [navPathname, setNavPathname] = React.useState(pathname)
+  const [pendingNav, setPendingNav] = React.useState<{ fromPath: string; targetHref: string } | null>(null)
   if (pathname !== navPathname) {
     setNavPathname(pathname)
     setMobileNavOpen(false)
+    setPendingNav(null)
     rotatePageLoadId()
   }
+  const normPathname = normalizeNavPathname(pathname)
+  const effectivePathname =
+    pendingNav && pendingNav.fromPath === normPathname ? pendingNav.targetHref : pathname
+  const handleNavigateHref = React.useCallback(
+    (targetHref: string) => {
+      setPendingNav({ fromPath: normPathname, targetHref })
+    },
+    [normPathname],
+  )
 
   React.useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -112,39 +179,49 @@ export function AppLayout({
   const analystEmail = (bootstrapSettings?.analyst_email as string | undefined) || undefined
   const analystName = (bootstrapSettings?.analyst_name as string | undefined) || undefined
 
+  const capabilities = useCapabilities(bootstrapData)
+  const cloudMode = capabilities.edition === 'cloud' || isCloudMode()
+
   const shareBanner = useShareStatusBanner({ enabled: isSuccess && !isAnalyst })
-  const { disconnected } = useAnalystHeartbeat({ enabled: isAnalyst && !pathname.startsWith('/share-login') })
+  const { disconnected } = useAnalystHeartbeat({
+    enabled: isAnalyst && capabilities.heartbeat_required && !pathname.startsWith('/share-login'),
+  })
   const { logout, isLoggingOut } = useAnalystLogout()
 
   const currentServiceId = activeServiceId || ssrActiveServiceId || bootstrapData?.active_service_id
   const activeSvc = bootstrapData?.services?.find(s => s.service_id === currentServiceId)
-  const activeSvcStatus = (activeSvc as Record<string, unknown> | undefined)?.status as { schema?: { name: string }[] } | undefined
-  const hasCmcd = activeSvcStatus?.schema?.some(col => col.name === 'cmcd_sid') ?? false
-  const hasRum = activeServiceId ? (activeSvc?.rum_enabled ?? false) : (ssrIsRumEnabled ?? activeSvc?.rum_enabled ?? false)
+  const hasCmcd = activeSvc ? activeSvc.cmcd_enabled === true : ssrIsCmcdEnabled === true
+  const hasRum = activeSvc ? activeSvc.rum_enabled === true : ssrIsRumEnabled === true
 
   const navActiveServiceId = activeServiceId || ssrActiveServiceId || null
 
   const visibleNav = SERVICE_NAVIGATION.filter(item => {
+    if (cloudMode && CLOUD_PRUNED_NAV_HREFS.has(item.href)) return false
     if (item.requiresCmcd && !hasCmcd) return false
     if (item.requiresRum && !hasRum) return false
-    if (isShareAnalyst) return item.shareAnalystVisible ?? item.analystVisible ?? false
+    if (isShareAnalyst) {
+      if (item.href === '/usage') return cloudMode
+      return item.shareAnalystVisible ?? item.analystVisible ?? false
+    }
     if (isAnalyst) return item.analystVisible
     return true
   })
-  const visibleSystemNav = isAnalyst ? [] : SYSTEM_NAVIGATION
+  const systemNavigation = getSystemNavigation(cloudMode)
+  const visibleSystemNav = isAnalyst ? systemNavigation.filter(item => item.href !== '/admin') : systemNavigation
 
   const hasServices = isSuccess
     ? !!(bootstrapData?.services?.length)
     : services.length > 0 || !!activeServiceId || !!ssrActiveServiceId
 
   const needsLogin = bootstrapSettings?.needs_login === true
+  const isPublicPage = pathname.startsWith('/how-it-works')
   const analystBlocked =
-    (isAnalyst && matchesPrefix(pathname, ['/admin', '/usage', '/alerts', '/high-scale'])) ||
+    (isAnalyst && matchesPrefix(pathname, cloudMode ? ['/admin', '/alerts', '/high-scale'] : ['/admin', '/usage', '/alerts', '/high-scale'])) ||
     ((isAnalyst || isShareAnalyst) && pathname.startsWith('/logs'))
-  const needsSignIn = needsLogin && !pathname.startsWith('/share-login')
-  const needsWizard = !needsLogin && !isAnalyst && !hasServices && !pathname.startsWith('/admin')
+  const needsSignIn = needsLogin && !isPublicPage && !pathname.startsWith('/share-login')
+  const needsWizard = !needsLogin && !isAnalyst && !hasServices && !isPublicPage && !pathname.startsWith('/admin') && !pathname.startsWith('/cache') && !pathname.startsWith('/share-login')
 
-  const redirectAnnouncement = isLoading
+  const redirectAnnouncement = isLoading || !isSuccess
     ? ''
     : needsSignIn
       ? 'Sign in required. Redirecting to the sign-in page.'
@@ -155,10 +232,14 @@ export function AppLayout({
           : ''
 
   React.useEffect(() => {
-    if (isLoading) return
+    if (isLoading || !isSuccess) return
     if (needsSignIn) {
-      if (typeof window !== 'undefined') window.location.replace('/share-login')
-      else React.startTransition(() => router.replace('/share-login'))
+      if (typeof window !== 'undefined') {
+        const target = pathname === '/sessions/detail'
+          ? `/share-login?${new URLSearchParams({ return: pathname + window.location.search })}`
+          : '/share-login'
+        window.location.replace(target)
+      } else React.startTransition(() => router.replace('/share-login'))
       return
     }
     if (analystBlocked) {
@@ -169,8 +250,36 @@ export function AppLayout({
     }
     if (needsWizard) {
       React.startTransition(() => router.replace('/admin'))
+      return
     }
-  }, [isLoading, needsSignIn, analystBlocked, needsWizard, router, activeServiceId])
+    if (cloudMode) {
+      if (CLOUD_PRUNED_ADMIN_HREFS.has(pathname)) {
+        React.startTransition(() => router.replace('/admin'))
+        return
+      }
+      if (CLOUD_PRUNED_NAV_HREFS.has(pathname)) {
+        const target = activeServiceId ? `/dashboard?service=${activeServiceId}` : '/dashboard'
+        React.startTransition(() => router.replace(target))
+      }
+    }
+  }, [isLoading, isSuccess, needsSignIn, analystBlocked, needsWizard, router, activeServiceId, pathname, cloudMode])
+
+  const needsPlotlyPrewarm = matchesPrefix(pathname, PLOTLY_PREWARM_PREFIXES)
+  const needsCloudBoot =
+    needsPlotlyPrewarm ||
+    matchesCloudRoute(pathname, CLOUD_RAW_SCAN_PREFIXES) ||
+    matchesCloudRoute(pathname, CLOUD_ROLLUP_WORKER_PREFIXES)
+  const cloudIdentity = isSuccess && bootstrapData ? cloudCacheIdentity(bootstrapData) : null
+  React.useEffect(() => {
+    if (!cloudMode || !needsCloudBoot || needsLogin || cloudIdentity === null) return
+    // Setting a new session identity terminates the engine worker, so a worker
+    // prewarmed before it would be killed mid-download.
+    void import('@/lib/cloud-engine/dashboard/client').then(async ({ setDashboardCacheIdentity }) => {
+      await setDashboardCacheIdentity(cloudIdentity)
+      const { bootCloudEngine } = await import('@/lib/cloud-engine/boot')
+      bootCloudEngine(pathname)
+    })
+  }, [cloudMode, needsCloudBoot, needsLogin, cloudIdentity, pathname])
 
   const isLoginPage = pathname.startsWith('/share-login')
   if (isLoginPage || needsLogin) {
@@ -182,20 +291,23 @@ export function AppLayout({
             <main id="main" tabIndex={0} className="flex-1 outline-none">{children}</main>
             {serverFooter && !isAnalyst && serverFooter}
           </div>
+        ) : isPublicPage ? (
+          <div className="h-screen flex flex-col bg-background">
+            <main id="main" tabIndex={0} className="flex-1 overflow-auto p-4 md:p-6 outline-none">{children}</main>
+          </div>
         ) : null}
       </>
     )
   }
 
-  const needsGeoPreload = matchesPrefix(pathname, ['/dashboard', '/network'])
-  const needsPlotlyPrewarm = matchesPrefix(pathname, PLOTLY_PREWARM_PREFIXES)
   const needsMapPrewarm = matchesPrefix(pathname, ['/dashboard', '/network', '/security'])
 
   const isQueryRawMode = pathname.startsWith('/query') && isRawQueryMode
-  const hideFilterBar =
-    matchesPrefix(pathname, ['/admin', '/insights', '/alerts', '/control-room']) ||
-    isQueryRawMode ||
-    !hasServices
+  const routeHidesFilterBar =
+    matchesPrefix(pathname, ['/admin', '/cache', '/casebooks', '/insights', '/alerts', '/control-room', '/how-it-works', '/sessions/detail', '/sessions/stream']) ||
+    isQueryRawMode
+  const hideFilterBar = routeHidesFilterBar || !hasServices
+  const reserveFilterBar = !routeHidesFilterBar && !hasServices && isLoading
 
   if (isInitializing) {
     return (
@@ -257,7 +369,6 @@ export function AppLayout({
 
   return (
     <div className="flex flex-col h-screen overflow-hidden bg-background">
-      {needsGeoPreload && <link rel="prefetch" href="/geo/world.topo.json" as="fetch" />}
       {shareBanner.node}
       <div className="flex flex-1 overflow-hidden min-h-0">
         {isAnalyst && disconnected && (
@@ -288,6 +399,14 @@ export function AppLayout({
               <Link
                 href={hasServices ? (navActiveServiceId ? `/dashboard?service=${navActiveServiceId}` : "/dashboard") : "/admin"}
                 prefetch={false}
+                onClick={(event) => {
+                  const targetHref = hasServices ? '/dashboard' : '/admin'
+                  if (!event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey && event.button === 0 && normPathname !== targetHref) {
+                    setPendingNav({ fromPath: normPathname, targetHref })
+                  }
+                  if (!hasServices || hasActiveFilters || normPathname !== '/dashboard') return
+                  syncUnfilteredDashboardNavigation(navActiveServiceId, queryClient)
+                }}
                 className="flex flex-col items-center justify-center hover:opacity-80 transition-opacity mt-1"
                 aria-label="Fastly Log Analytics — home"
               >
@@ -296,10 +415,10 @@ export function AppLayout({
               </Link>
             </div>
             <ScrollArea className="flex-1">
-              <SidebarNavList items={visibleNav} ariaLabel="Primary" pathname={pathname} disabled={!hasServices} collapsed={sidebarCollapsed} activeServiceId={navActiveServiceId} router={router} className="p-2" />
+              <SidebarNavList items={visibleNav} ariaLabel="Primary" pathname={effectivePathname} committedPathname={pathname} onNavigateHref={handleNavigateHref} disabled={!hasServices} collapsed={sidebarCollapsed} activeServiceId={navActiveServiceId} router={router} className="p-2" />
             </ScrollArea>
             <div className="mt-auto p-2 border-t bg-muted/20">
-              <SidebarNavList items={visibleSystemNav} ariaLabel="System" pathname={pathname} collapsed={sidebarCollapsed} activeServiceId={activeServiceId} router={router} />
+              <SidebarNavList items={visibleSystemNav} ariaLabel="System" pathname={effectivePathname} committedPathname={pathname} onNavigateHref={handleNavigateHref} collapsed={sidebarCollapsed} activeServiceId={navActiveServiceId} router={router} />
               {!sidebarCollapsed && (
                 <div data-axe-ignore="true" className="mt-4 mb-1 text-[10px] text-muted-foreground text-center font-mono select-all">
                   v{packageJson.version}
@@ -370,14 +489,20 @@ export function AppLayout({
               </div>
             </header>
             {!hideFilterBar && <FilterBar />}
-            {hideFilterBar && <ActiveFiltersBanner />}
+            {reserveFilterBar && <FilterBarPlaceholder compact={pathname.startsWith('/usage')} sidebarCollapsed={sidebarCollapsed} />}
+            {hideFilterBar && !reserveFilterBar && <ActiveFiltersBanner />}
 
-            <main id="main" tabIndex={0} className="flex-1 overflow-auto p-4 md:p-6 outline-none">
+                <main id="main" tabIndex={0} className="flex-1 overflow-auto p-4 md:p-6 outline-none">
               {isLoading && !bootstrapData ? (
                 <CenteredSpinner label="Loading app configuration…" />
-              ) : !hasServices && !matchesPrefix(pathname, ['/admin', '/share-login']) ? (
-                <CenteredSpinner label="Setting up your workspace…" />
-              ) : children}
+              ) : !hasServices && !matchesPrefix(pathname, ['/admin', '/cache', '/share-login', '/how-it-works']) ? (
+                <>
+                  <CenteredSpinner label="Setting up your workspace…" />
+                  <ServiceUrlWriteback />
+                </>
+              ) : (
+                <PageBoundary>{children}</PageBoundary>
+              )}
               {debugEnabled && <DebugPanel />}
               {serverFooter && !isAnalyst && serverFooter}
             </main>
@@ -385,13 +510,16 @@ export function AppLayout({
         </TooltipProvider>
       </div>
 
+      {cloudMode && <CloudLoadingProgress />}
       <MobileNavDrawer
         open={mobileNavOpen}
         onOpenChange={setMobileNavOpen}
         closeMobileNav={closeMobileNav}
         visibleNav={visibleNav}
         visibleSystemNav={visibleSystemNav}
-        pathname={pathname}
+        pathname={effectivePathname}
+        committedPathname={pathname}
+        onNavigateHref={handleNavigateHref}
         hasServices={hasServices}
         navActiveServiceId={navActiveServiceId}
         router={router}
@@ -402,6 +530,7 @@ export function AppLayout({
         isLoggingOut={isLoggingOut}
         signoutIcon={signoutIcon}
       />
+      <CommandPalette />
     </div>
   )
 }

@@ -5,7 +5,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 from backend.models.analytics._common import (
-    ShieldingRow,
+    AnalyticsCompletenessMixin,
     _move_fields,
     _UrlRequestsWireBase,
 )
@@ -14,9 +14,7 @@ from backend.models.common import (
     FilteredRequest,
     HasDataMixin,
     Limit100,
-    Limit200,
     Limit1440,
-    LimitedRequest,
     RangeKeyedRequest,
     WireSafeModel,
 )
@@ -63,23 +61,11 @@ class OriginIpHealthRow(_OriginLatencyTailMixin):
     error_pct: float | None = None
 
 
-class OriginDrilldownRow(_OriginLatencyP99TailMixin):
-    key: str
-    requests: int
-    error_rate: float
-    bytes: int | None = None
-
-
 class OriginTimeseriesPoint(WireSafeModel):
     time: str
     miss_count: int
     value: float | None = None
     edge: bool | None = None
-
-
-class OriginDrilldownResponse(HasDataMixin, BaseResponse):
-    dimension: str = "host"
-    rows: list[OriginDrilldownRow] = []
 
 
 class _HasDataOnlyMixin(BaseModel):
@@ -98,10 +84,6 @@ class _OriginSummaryMetricsMixin(BaseModel):
     cdn_overhead_p50_ms: float | None = None
     origin_error_rate: float | None = None
     obytes_p50: float | None = None
-
-
-class OriginSummaryResponse(_OriginSummaryMetricsMixin, HasDataMixin, BaseResponse):
-    pass
 
 
 class _OriginTimeseriesMixin(BaseModel):
@@ -131,37 +113,12 @@ class _OriginIpHealthMixin(BaseModel):
     rows: list[OriginIpHealthRow] = []
 
 
-class OriginTimeseriesResponse(_OriginTimeseriesMixin, HasDataMixin, BaseResponse):
+class OriginTimeseriesResponse(AnalyticsCompletenessMixin, _OriginTimeseriesMixin, HasDataMixin, BaseResponse):
     pass
 
 
-class OriginSlowUrlsResponse(_OriginSlowUrlsMixin, HasDataMixin, BaseResponse):
+class OriginSlowUrlsResponse(AnalyticsCompletenessMixin, _OriginSlowUrlsMixin, HasDataMixin, BaseResponse):
     pass
-
-
-class OriginStatusCodesResponse(_OriginStatusCodesMixin, HasDataMixin, BaseResponse):
-    pass
-
-
-class OriginPathBreakdownResponse(_OriginPathBreakdownMixin, HasDataMixin, BaseResponse):
-    pass
-
-
-class OriginPopLatencyResponse(_OriginPopLatencyMixin, HasDataMixin, BaseResponse):
-    pass
-
-
-class OriginIpHealthResponse(_OriginIpHealthMixin, HasDataMixin, BaseResponse):
-    pass
-
-
-class OriginShieldingAnalysisResponse(HasDataMixin, BaseResponse):
-    requires_fields: list[str] = []
-    edge_only: bool = False
-    rows: list[ShieldingRow] = []
-    total_routes: int | None = None
-    truncated: bool | None = None
-    error: bool = False
 
 
 class _OriginSectionApproxMixin(BaseModel):
@@ -199,7 +156,7 @@ class OriginIpHealthSection(_OriginSectionApproxMixin, _OriginIpHealthMixin, _Ha
     pass
 
 
-class OriginAggregatesResponse(HasDataMixin, BaseResponse):
+class OriginAggregatesResponse(AnalyticsCompletenessMixin, HasDataMixin, BaseResponse):
     summary: OriginSummarySection = Field(default_factory=OriginSummarySection)
     timeseries: OriginTimeseriesSection = Field(default_factory=OriginTimeseriesSection)
     slow_urls: OriginSlowUrlsSection = Field(default_factory=OriginSlowUrlsSection)
@@ -212,10 +169,6 @@ class OriginAggregatesResponse(HasDataMixin, BaseResponse):
 SectionName = Literal[
     "summary", "timeseries", "slow_urls", "status_codes", "path_breakdown", "pop_latency", "ip_health"
 ]
-
-
-class OriginRequest(FilteredRequest):
-    pass
 
 
 class _OriginBucketLegMixin(BaseModel):
@@ -231,23 +184,6 @@ class OriginTimeseriesRequest(_OriginBucketLegMixin, FilteredRequest):
 class OriginSlowUrlsRequest(FilteredRequest):
     limit: Limit100 = 20
     min_requests: int = 10
-
-
-class OriginPopLatencyRequest(LimitedRequest):
-    pass
-
-
-class OriginIpHealthRequest(LimitedRequest):
-    pass
-
-
-class OriginShieldingAnalysisRequest(FilteredRequest):
-    limit: Limit200 = 50
-
-
-class OriginDrilldownRequest(FilteredRequest):
-    dimension: Literal["host", "shield_pop", "datacenter", "protocol", "pop", "oip"] = "host"
-    limit: Limit100 = 30
 
 
 class OriginAggregatesRequest(_OriginBucketLegMixin, RangeKeyedRequest):

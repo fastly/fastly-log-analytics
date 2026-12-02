@@ -9,7 +9,7 @@ function getNumberFormat(locale?: string, options?: Intl.NumberFormatOptions): I
   return fmt
 }
 
-function formatDecimal(n: number, minDigits: number, maxDigits = minDigits): string {
+export function formatDecimal(n: number, minDigits: number, maxDigits = minDigits): string {
   return getNumberFormat('en-US', {
     minimumFractionDigits: minDigits,
     maximumFractionDigits: maxDigits,
@@ -36,7 +36,7 @@ export function formatBytes(bytes: number): string {
   if (bytes === 0) return '0 B'
   let value = bytes
   let i = 0
-  while (value >= 1000 && i < BYTE_UNITS.length - 1) {
+  while (value >= 1024 && i < BYTE_UNITS.length - 1) {
     value /= 1024
     i++
   }
@@ -133,7 +133,17 @@ export function formatCountMaybe(n: number | null | undefined, options?: Intl.Nu
 
 export function formatValue(field: string | undefined, value: string | number | null | undefined): string {
   if (value === null || value === undefined) return 'null'
-  if (typeof value === 'number') return field?.includes('bytes') ? formatBytes(value) : formatCount(value)
+  if (field === 'metro') return String(value).trim()
+  if (field === 'asn' || field === 'client_asn') {
+    const str = String(value).trim()
+    if (!str) return ''
+    return /^AS/i.test(str) ? `AS${str.slice(2)}` : `AS${str}`
+  }
+  if (typeof value === 'number') {
+    if (field?.includes('bytes')) return formatBytes(value)
+    if (field === 'ttl' || field === 'age') return formatCount(Math.round(value))
+    return formatCount(value)
+  }
   const str = String(value)
   if (field === 'country' && str.length === 2) return resolveCountryName(str)
   if (field === 'pop' || field === 'region') return str.toUpperCase()
@@ -172,6 +182,19 @@ export function formatPercent(ratio: number, options?: { decimals?: number }): s
     maximumFractionDigits: digits,
     useGrouping: false,
   }).format(ratio)
+}
+
+const COMPLIANCE_TRUNCATED_MAP: Record<string, string> = {
+  missin: 'missing',
+  unknow: 'unknown',
+  tamper: 'tampered',
+  expire: 'expired',
+}
+
+export function normalizeCookieCompliance(value: string | null | undefined): string {
+  const cleaned = (value ?? '').trim()
+  if (!cleaned) return ''
+  return COMPLIANCE_TRUNCATED_MAP[cleaned.toLowerCase()] ?? cleaned
 }
 
 export function formatPctValue(v: number | null | undefined, decimals?: number): string {
@@ -245,7 +268,7 @@ export function getTimezoneAbbr(date: Date, tz: string) {
 }
 
 export function formatLocalDateTime(value: string | number | Date, options?: Intl.DateTimeFormatOptions): string {
-  const d = value instanceof Date ? value : new Date(value)
+  const d = value instanceof Date || typeof value === 'number' ? value instanceof Date ? value : new Date(value) : toUTCDate(value)
   if (isNaN(d.getTime())) return d.toLocaleString(undefined, options)
   return options ? getDateTimeFormat(undefined, options).format(d) : d.toLocaleString()
 }
@@ -272,7 +295,7 @@ export function formatDuration(seconds: number | null | undefined, options?: { r
 export function formatDeterministicUTC(iso: string | null | undefined): string {
   if (!iso) return '—'
   try {
-    const d = new Date(iso)
+    const d = toUTCDate(iso)
     if (isNaN(d.getTime())) return iso
     const formatted = getDateTimeFormat('en-US', {
       timeZone: 'UTC',

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import subprocess
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -13,6 +15,13 @@ from unittest.mock import MagicMock, patch
 import httpx
 import pytest
 import vcr
+
+
+def _read_svc_cfg(service_id: str) -> dict:
+    cfg = svcconfig._read_config_fresh(service_id)
+    assert cfg is not None
+    return cfg
+
 
 from backend import config as svcconfig
 from backend.core.fastly.client import fastly as real_fastly
@@ -62,18 +71,12 @@ def _make_state(**overrides) -> dict:
 
 
 def _write_cfg(tmp_path: Path, state: dict, *, existing_cfg: object = ...):
-    saved_cfgs: list[tuple[str, dict]] = []
-    patches = [
-        patch("backend.config.save_config", side_effect=lambda sid, cfg: saved_cfgs.append((sid, cfg))),
-        patch("backend.config.duckdb_path", return_value=str(tmp_path / "db.duckdb")),
-    ]
-    if existing_cfg is not ...:
-        patches.append(patch("backend.config.load_config", return_value=existing_cfg))
-    with contextlib.ExitStack() as stack:
-        for p in patches:
-            stack.enter_context(p)
-        orchestrator.write_service_config(state)
-    return saved_cfgs[0][1]
+    sid = state.get("logging_service_id") or state.get("service_id") or "svc-test"
+    svcconfig.delete_config(sid)
+    if existing_cfg is not ... and isinstance(existing_cfg, dict):
+        svcconfig.save_config(sid, existing_cfg)
+    orchestrator.write_service_config(state)
+    return svcconfig.load_config(sid) or {}
 
 
 def _provision_cfg(**overrides) -> dict:
@@ -128,7 +131,6 @@ def _mocked_provision_steps(
     write_side_effect=...,
     upload_faro_side_effect=...,
     source_return=None,
-    storage_side_effect=None,
     teardown_side_effect=None,
 ):
     reconcile_kw = (
@@ -136,6 +138,7 @@ def _mocked_provision_steps(
     )
     with contextlib.ExitStack() as stack:
         stack.enter_context(patch("backend.provision.orchestrator.validate_log_format", return_value=[]))
+        stack.enter_context(patch("backend.provision.orchestrator.logging_endpoint_role_error", return_value=None))
         stack.enter_context(
             patch("backend.provision.orchestrator.ensure_fos_access_key", side_effect=[_fos_key("T"), _fos_key("P")])
         )
@@ -158,13 +161,8 @@ def _mocked_provision_steps(
             stack.enter_context(
                 patch("backend.provision.orchestrator.perform_teardown", side_effect=teardown_side_effect)
             )
-        stack.enter_context(patch("backend.core.duckdb.get_source_for_service", return_value=source_return))
-        if source_return is not None:
-            stack.enter_context(patch("backend.core.duckdb.get_connection"))
-        mock_storage = stack.enter_context(
-            patch("backend.core.storage.init_storage_table", side_effect=storage_side_effect)
-        )
-        yield {"upload": mock_upload, "storage": mock_storage}
+        stack.enter_context(patch("backend.core.fos_client.get_source_for_service", return_value=source_return))
+        yield {"upload": mock_upload}
 
 
 def _teardown_state(**overrides) -> dict:
@@ -228,7 +226,7 @@ def test_build_log_fields_config_variants():
 
     optin_cfg = orchestrator._build_log_fields_config(_ns(preset="security", enable_field=["cookie_session"]))
     assert optin_cfg["field_overrides"].get("cookie_session") is True
-    assert "cookie_session" in resolve_enabled_fields(optin_cfg)
+    assert "cookie_session" not in resolve_enabled_fields(optin_cfg)
 
 
 # ── write_service_config tests ──
@@ -238,9 +236,6 @@ def test_write_service_config_options_and_defaults(tmp_path):
     assert _write_cfg(tmp_path, _make_state(log_period=10))["provisioning"]["cron_sync"]["interval_seconds"] == 10
     assert _write_cfg(tmp_path, _make_state(log_period=120))["provisioning"]["cron_sync"]["interval_seconds"] == 120
     assert _write_cfg(tmp_path, _make_state(log_period=2))["provisioning"]["cron_sync"]["interval_seconds"] == 5
-
-    cfg = _write_cfg(tmp_path, _make_state(log_period=60, commit_interval_mins=15))
-    assert cfg["provisioning"]["cron_sync"]["commit_interval_mins"] == 15
 
     state = _make_state()
     state.pop("log_period", None)
@@ -255,15 +250,13 @@ def test_write_service_config_options_and_defaults(tmp_path):
     state_noname.pop("name", None)
     assert _write_cfg(tmp_path, state_noname)["name"] == "svc-test"
 
-    cfg_cron = _write_cfg(tmp_path, _make_state(enable_cron_sync=False, enable_cron_compact=False, delete_after=False))
+    cfg_cron = _write_cfg(tmp_path, _make_state(enable_cron_sync=False, delete_after=False))
     assert cfg_cron["provisioning"]["cron_sync"]["enabled"] is False
-    assert cfg_cron["provisioning"]["cron_compact"]["enabled"] is False
     assert cfg_cron["provisioning"]["cron_sync"]["delete_after"] is False
 
     cfg_ret = _write_cfg(tmp_path, _make_state(log_retention_days=90))
     assert cfg_ret["log_retention_days"] == 90
     assert cfg_ret["provisioning"]["cron_sync"]["log_retention_days"] == 90
-    assert cfg_ret["provisioning"]["cron_compact"]["log_retention_days"] == 90
 
     assert _write_cfg(tmp_path, _make_state(rate_limiting=False))["provisioning"]["rate_limiting"] is False
     assert _write_cfg(tmp_path, _make_state())["provisioning"]["rate_limiting"] is True
@@ -315,71 +308,67 @@ def test_run_with_events_and_state_persistence():
         orchestrator.save_state({"k": "v"})
 
 
+@pytest.mark.no_postgres
+def test_resume_state_is_persisted_without_credentials(tmp_path, monkeypatch):
+    monkeypatch.setattr(orchestrator, "_state_file_path", lambda: str(tmp_path / "setup-state.json"))
+    orchestrator.save_state(
+        {
+            "logging_service_id": "svc",
+            "admin_token": "fastly-token",
+            "fos_access_key": "access",
+            "fos_secret_key": "secret",
+            "nested": {"request_secret": "request", "keep": 1},
+            "step": 4,
+        }
+    )
+
+    persisted = json.loads((tmp_path / "setup-state.json").read_text())
+    assert persisted == {"logging_service_id": "svc", "nested": {"keep": 1}, "step": 4}
+    assert orchestrator.load_state() == persisted
+
+
+@pytest.mark.no_postgres
+def test_vcl_lock_heartbeats_while_held(tmp_path, monkeypatch):
+    from backend.core.metadata import pg_pool
+    from backend.provision.declarative.fastly_ops import acquire_vcl_lock
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("FASTLY_VCL_LOCK_STALE_SECONDS", "0.05")
+    monkeypatch.setattr(pg_pool, "is_postgres", lambda: False)
+
+    with acquire_vcl_lock("svc", timeout_sec=1) as lock:
+        first_mtime = lock.lock_path.stat().st_mtime
+        time.sleep(0.08)
+        assert lock.lock_path.stat().st_mtime > first_mtime
+
+
 # ── cleanup_local_data tests ──
 
 
 def test_cleanup_local_data_variants(tmp_path, monkeypatch):
-    cfg_file = tmp_path / "svc.json"
-    cfg_file.write_text("{}")
-    with (
-        patch("backend.config.config_path", return_value=str(cfg_file)),
-        patch("backend.provision.orchestrator._sync_crontab"),
-    ):
+    svcconfig.save_config("svc", {"service_id": "svc"})
+    with patch("backend.provision.orchestrator._sync_crontab"):
         orchestrator.cleanup_local_data("svc", remove_data=False)
-    assert not cfg_file.exists()
+    assert svcconfig.load_config("svc") is None
 
-    db, wal = tmp_path / "x.duckdb", tmp_path / "x.duckdb.wal"
-    db.write_text("")
-    wal.write_text("")
     with (
-        patch("backend.config.config_path", return_value=str(tmp_path / "no.json")),
-        patch("backend.config.duckdb_path", return_value=str(db)),
+        patch("backend.config.delete_config", return_value=False),
         patch("backend.core.metadata.teardown", side_effect=RuntimeError("locked")),
         patch("backend.provision.orchestrator._sync_crontab"),
     ):
         orchestrator.cleanup_local_data("svc", remove_data=True)
-    assert not db.exists() and not wal.exists()
 
     monkeypatch.chdir(tmp_path)
     cache_dir = tmp_path / "cache" / "test-bucket"
     cache_dir.mkdir(parents=True)
     (cache_dir / "stale.parquet").write_text("data")
     with (
-        patch("backend.config.config_path", return_value=str(tmp_path / "no.json")),
-        patch("backend.config.duckdb_path", return_value=str(tmp_path / "no.duckdb")),
+        patch("backend.config.delete_config", return_value=False),
         patch("backend.core.metadata.teardown"),
         patch("backend.provision.orchestrator._sync_crontab"),
     ):
         orchestrator.cleanup_local_data("svc", bucket="test-bucket", remove_data=True)
     assert not cache_dir.exists()
-
-
-def test_cleanup_local_data_drops_ducklake_state_only_with_remove_data(tmp_path):
-    with (
-        patch("backend.config.config_path", return_value=str(tmp_path / "no.json")),
-        patch("backend.config.duckdb_path", return_value=str(tmp_path / "no.duckdb")),
-        patch("backend.core.metadata.teardown"),
-        patch("backend.core.duckdb.drop_service_ducklake_state", return_value={"tables_dropped": 3}) as drop,
-        patch("backend.provision.orchestrator._sync_crontab"),
-    ):
-        orchestrator.cleanup_local_data("svc", remove_data=False)
-        drop.assert_not_called()
-        orchestrator.cleanup_local_data("svc", remove_data=True)
-    drop.assert_called_once_with("svc")
-
-
-def test_cleanup_local_data_continues_when_ducklake_cleanup_fails(tmp_path):
-    db = tmp_path / "x.duckdb"
-    db.write_text("")
-    with (
-        patch("backend.config.config_path", return_value=str(tmp_path / "no.json")),
-        patch("backend.config.duckdb_path", return_value=str(db)),
-        patch("backend.core.metadata.teardown"),
-        patch("backend.core.duckdb.drop_service_ducklake_state", side_effect=RuntimeError("catalog down")),
-        patch("backend.provision.orchestrator._sync_crontab"),
-    ):
-        orchestrator.cleanup_local_data("svc", remove_data=True)
-    assert not db.exists()
 
 
 def test_sync_crontab_tolerates_missing_scheduler_and_busy_lease():
@@ -404,6 +393,18 @@ def test_provision_preflight_and_happy_path(tmp_path, monkeypatch):
     ):
         events, exc = _consume(orchestrator.provision(_provision_cfg()))
     assert exc is None and events[-1]["type"] == "error" and "Log format" in events[-1]["message"]
+    mock_create_key.assert_not_called()
+
+    with (
+        patch("backend.provision.orchestrator.validate_log_format", return_value=[]),
+        patch(
+            "backend.provision.orchestrator.logging_endpoint_role_error",
+            return_value="Token role 'user' can't add the logging endpoint",
+        ),
+        patch("backend.provision.orchestrator.ensure_fos_access_key") as mock_create_key,
+    ):
+        events, exc = _consume(orchestrator.provision(_provision_cfg()))
+    assert exc is None and events[-1]["type"] == "error" and "Token role 'user'" in events[-1]["message"]
     mock_create_key.assert_not_called()
 
     monkeypatch.chdir(tmp_path)
@@ -454,7 +455,6 @@ def test_provision_satisfies_faro_route_and_object_invariant_end_to_end(tmp_path
     config_dir = tmp_path / "configs"
     config_dir.mkdir(exist_ok=True)
     monkeypatch.setattr(svcconfig, "CONFIGS_DIR", config_dir)
-    monkeypatch.setattr(svcconfig, "duckdb_path", lambda service_id: str(tmp_path / "db.duckdb"))
 
     chosen_version = "2.8.5"
     sample_bundle = (
@@ -487,7 +487,7 @@ def test_provision_satisfies_faro_route_and_object_invariant_end_to_end(tmp_path
         )
 
     assert exc is None and events[-1]["type"] == "done" and uploaded["bundle"] == sample_bundle
-    written_cfg = json.loads((config_dir / "svc-prov-test.json").read_text())
+    written_cfg = svcconfig.load_config("svc-prov-test") or {}
     assert written_cfg["rum"]["faro_version"] == chosen_version
     assert '"/js/faro-sdk.js"' in generate_consolidated_snippet(FeatureState.from_config(written_cfg), "vcl_recv")
 
@@ -497,7 +497,6 @@ def test_provision_faro_upload_failure_and_hash_persistence(tmp_path, monkeypatc
     config_dir = tmp_path / "configs"
     config_dir.mkdir(exist_ok=True)
     monkeypatch.setattr(svcconfig, "CONFIGS_DIR", config_dir)
-    monkeypatch.setattr(svcconfig, "duckdb_path", lambda service_id: str(tmp_path / "db.duckdb"))
 
     teardown_called: list[bool] = []
 
@@ -515,7 +514,7 @@ def test_provision_faro_upload_failure_and_hash_persistence(tmp_path, monkeypatc
 
     assert exc is None and teardown_called == [] and events[-1]["type"] == "done"
     assert any("Faro Web SDK upload failed" in e["message"] for e in events if e["type"] == "status")
-    assert json.loads((config_dir / "svc-prov-test.json").read_text())["rum"]["faro_version"] == "1.2.3"
+    assert (svcconfig.load_config("svc-prov-test") or {})["rum"]["faro_version"] == "1.2.3"
 
     def fake_upload(service_id, version, token, *, status_cb=None):
         cfg = svcconfig.load_config(service_id) or {}
@@ -533,7 +532,7 @@ def test_provision_faro_upload_failure_and_hash_persistence(tmp_path, monkeypatc
             orchestrator.provision(_provision_cfg(rum_enabled=True, rum={"enabled": True, "faro_version": "1.2.3"}))
         )
     assert exc is None and events[-1]["type"] == "done"
-    written_cfg = json.loads((config_dir / "svc-prov-test.json").read_text())
+    written_cfg = svcconfig.load_config("svc-prov-test") or {}
     assert (
         written_cfg["rum"]["faro_version"],
         written_cfg["rum"]["faro_content_hash"],
@@ -546,17 +545,29 @@ def test_provision_rollback_resume_and_storage_warnings(tmp_path, monkeypatch):
     teardown_called = []
 
     def fake_teardown(state, token, opts=None):
-        teardown_called.append(True)
+        teardown_called.append(opts)
         yield {"type": "status", "message": "rollback step"}
 
     with (
         _mocked_provision_steps(
             bucket_side_effect=RuntimeError("BucketAlreadyExists"), teardown_side_effect=fake_teardown
         ),
-        patch("backend.config.config_path", return_value=str(tmp_path / "no.json")),
+        patch("backend.config.snapshot_config", return_value=None),
+        patch("backend.config.delete_config", return_value=False),
     ):
         events, exc = _consume(orchestrator.provision(_provision_cfg()))
-    assert isinstance(exc, RuntimeError) and "BucketAlreadyExists" in str(exc) and teardown_called == [True]
+    assert isinstance(exc, RuntimeError) and "BucketAlreadyExists" in str(exc)
+    assert teardown_called == [
+        {
+            "remove_logging": False,
+            "remove_rum": False,
+            "remove_cdn": False,
+            "remove_bucket": False,
+            "remove_scoring": False,
+            "remove_fos_tokens": False,
+            "fos_key_ids": ["ID_T"],
+        }
+    ]
     assert any("BucketAlreadyExists" in e["message"] for e in events if e["type"] == "error")
 
     orchestrator.save_state(
@@ -565,6 +576,7 @@ def test_provision_rollback_resume_and_storage_warnings(tmp_path, monkeypatch):
     captured_state = {}
     with (
         patch("backend.provision.orchestrator.validate_log_format", return_value=[]),
+        patch("backend.provision.orchestrator.logging_endpoint_role_error", return_value=None),
         patch(
             "backend.provision.orchestrator.ensure_fos_access_key",
             side_effect=lambda desc, state, token, **kw: (
@@ -574,25 +586,32 @@ def test_provision_rollback_resume_and_storage_warnings(tmp_path, monkeypatch):
         ),
         patch("backend.provision.orchestrator.ensure_fos_bucket", side_effect=RuntimeError("abort early")),
         patch("backend.provision.orchestrator.perform_teardown", return_value=iter([])),
-        patch("backend.config.config_path", return_value=str(tmp_path / "no.json")),
+        patch("backend.config.snapshot_config", return_value=None),
+        patch("backend.config.delete_config", return_value=False),
     ):
         _consume(orchestrator.provision(_provision_cfg(), _resume_from_state=True))
     assert captured_state["state"]["temp_admin_key_id"] == "PREV_ID"
 
-    with _mocked_provision_steps(write_side_effect=None, source_return=None) as env:
-        events, exc = _consume(orchestrator.provision(_provision_cfg()))
-    assert exc is None and events[-1]["type"] == "done" and not env["storage"].called
-    assert any(e["type"] == "status" and "not initialized" in e["message"].lower() for e in events)
-
-    with _mocked_provision_steps(
-        write_side_effect=None,
-        source_return={"name": "svc", "service_id": "sid", "logging_service_id": "lsid"},
-        storage_side_effect=RuntimeError("FOS not ready"),
-    ) as env:
+    with _mocked_provision_steps(write_side_effect=None, source_return=None):
         events, exc = _consume(orchestrator.provision(_provision_cfg()))
     assert exc is None and events[-1]["type"] == "done"
-    env["storage"].assert_called_once()
-    assert any(e["type"] == "status" and "deferred to first commit" in e["message"].lower() for e in events)
+
+    with (
+        _mocked_provision_steps(
+            write_side_effect=None,
+            source_return={"name": "svc", "service_id": "sid", "logging_service_id": "lsid", "bucket": "b"},
+        ),
+        patch.multiple(
+            "backend.high_scale.ingest_controller",
+            create=True,
+            HighScaleServiceRegistration=MagicMock(),
+            get_high_scale_service_registry=MagicMock(),
+        ),
+        patch("backend.core.metadata.record_audit") as mock_audit,
+    ):
+        events, exc = _consume(orchestrator.provision(_provision_cfg()))
+    assert exc is None and events[-1]["type"] == "done"
+    mock_audit.assert_called_once()
 
 
 # ── perform_teardown() tests ──
@@ -662,7 +681,6 @@ def test_perform_teardown_variants(caplog):
 
 
 def test_write_service_config_preserves_scoring_and_ngwaf(tmp_path, monkeypatch):
-    saved_cfgs = []
     existing_cfg = {
         "service_id": "svc-test",
         "scoring": {
@@ -675,21 +693,15 @@ def test_write_service_config_preserves_scoring_and_ngwaf(tmp_path, monkeypatch)
         "log_fields": {
             "groups": ["A"],
             "custom_fields": [
-                {"name": "edge_score", "duckdb_type": "INTEGER", "enabled": True},
-                {"name": "my_field", "duckdb_type": "VARCHAR", "enabled": True},
+                {"name": "edge_score", "sql_type": "INTEGER", "enabled": True},
+                {"name": "my_field", "sql_type": "VARCHAR", "enabled": True},
             ],
         },
     }
-    with (
-        patch("backend.config.load_config", return_value=existing_cfg),
-        patch(
-            "backend.config._save_config_unlocked", side_effect=lambda sid, cfg, **_kw: saved_cfgs.append((sid, cfg))
-        ),
-        patch("backend.config.duckdb_path", return_value=str(tmp_path / "db.duckdb")),
-    ):
-        orchestrator.write_service_config(_make_state())
+    svcconfig.save_config("svc-test", existing_cfg)
+    orchestrator.write_service_config(_make_state())
 
-    _, cfg = saved_cfgs[0]
+    cfg = svcconfig.load_config("svc-test") or {}
     assert cfg.get("scoring", {}).get("enabled") is True and cfg["scoring"]["scoring_service_id"] == "scorer-svc"
     assert cfg.get("ngwaf_workspace_id") == "ngwaf-abc"
     custom_names = {cf["name"] for cf in cfg["log_fields"]["custom_fields"]}
@@ -784,11 +796,8 @@ def test_fos_path_safety_and_reconciler_edge_cases(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="state missing logging_service_id"):
         next(orchestrator.ensure_logging_via_reconciler({}, "tok"))
 
-    with (
-        patch(
-            "backend.provision.declarative.reconciler.FeatureState.from_config", side_effect=KeyError("missing_field")
-        ),
-        patch("backend.config.duckdb_path", return_value=str(tmp_path / "db.duckdb")),
+    with patch(
+        "backend.provision.declarative.reconciler.FeatureState.from_config", side_effect=KeyError("missing_field")
     ):
         with pytest.raises(RuntimeError, match="Invalid feature state configuration"):
             next(orchestrator.ensure_logging_via_reconciler({"logging_service_id": "svc-test"}, "tok"))
@@ -822,22 +831,17 @@ def test_fos_path_safety_and_reconciler_edge_cases(tmp_path, monkeypatch):
         assert orchestrator.ensure_logging_via_reconciler({"logging_service_id": "svc-test"}, "tok") == 42
 
     monkeypatch.chdir(tmp_path)
-    cfg_file = tmp_path / "svc.json"
-    cfg_file.write_text("{}")
+    svcconfig.save_config("svc", {"service_id": "svc"})
     cache_dir, external_dir = tmp_path / "cache", tmp_path / "external"
     cache_dir.mkdir()
     external_dir.mkdir()
     symlink = cache_dir / "bucket_symlink"
     symlink.symlink_to(external_dir)
-    with (
-        patch("backend.config.config_path", return_value=str(cfg_file)),
-        patch("backend.config.duckdb_path", return_value=str(tmp_path / "noexist.duckdb")),
-        patch("backend.provision.orchestrator._sync_crontab"),
-    ):
+    with patch("backend.provision.orchestrator._sync_crontab"):
         orchestrator.cleanup_local_data("svc", bucket="../../../tmp", remove_data=True)
         orchestrator.cleanup_local_data("svc", bucket="a/b", remove_data=True)
         orchestrator.cleanup_local_data("svc", bucket="bucket_symlink", remove_data=True)
-    assert not cfg_file.exists() and symlink.exists()
+    assert svcconfig.load_config("svc") is None and symlink.exists()
 
 
 # ── Fastly failure & retry cassette tests ──
@@ -892,8 +896,16 @@ def test_provision_partial_failure_at_step_7_and_early_config_persist(tmp_path, 
             raise RuntimeError("config write failed mid-flow")
 
     with (
-        _mocked_provision_steps(logging_return=99, write_side_effect=raising_write, teardown_side_effect=fake_teardown),
-        patch("backend.config.config_path", return_value=str(tmp_path / "no.json")),
+        _mocked_provision_steps(
+            logging_side_effect=lambda state, _token, **_kwargs: (state.__setitem__("previous_logging_version", 5), 99)[
+                1
+            ],
+            write_side_effect=raising_write,
+            teardown_side_effect=fake_teardown,
+        ),
+        patch("backend.config.snapshot_config", return_value=None),
+        patch("backend.config.delete_config", return_value=False),
+        patch("backend.core.fastly.client.fastly", return_value={}),
     ):
         events, exc = _consume(orchestrator.provision(_provision_cfg_provision_fastly_failures()))
 
@@ -919,6 +931,116 @@ def test_provision_partial_failure_at_step_7_and_early_config_persist(tmp_path, 
         finally:
             gen.close()
     assert calls_before_cdn is not None and calls_before_cdn >= 1
+
+
+def test_provision_failure_after_activation_restores_vcl_and_config_before_cleanup(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    service_id = "SU3xxxxxxxxxxxxxx0000"
+    original = {"service_id": service_id, "rum_enabled": True, "marker": "preexisting"}
+    svcconfig.save_config(service_id, dict(original))
+    original_saved = _read_svc_cfg(service_id)
+    calls: list[str] = []
+    writes = 0
+
+    def activate_side_effect(state, _token, **_kwargs):
+        state["previous_logging_version"] = 5
+        return 99
+
+    def write_and_fail(_state):
+        nonlocal writes
+        writes += 1
+        if writes >= 3:
+            raise RuntimeError("finalize failed")
+        svcconfig.save_config(service_id, {"service_id": service_id, "marker": "new"})
+
+    def fastly_call(method, path, **_kwargs):
+        calls.append(f"{method} {path}")
+        return {}
+
+    def fake_teardown(state, _token, opts=None):
+        calls.append("teardown")
+        assert _read_svc_cfg(service_id)["marker"] == original_saved["marker"]
+        yield {"type": "status", "message": "cleanup"}
+
+    with (
+        _mocked_provision_steps(
+            logging_side_effect=activate_side_effect,
+            write_side_effect=write_and_fail,
+            teardown_side_effect=fake_teardown,
+        ),
+        patch("backend.core.fastly.client.fastly", side_effect=fastly_call),
+    ):
+        _, exc = _consume(orchestrator.provision(_provision_cfg_provision_fastly_failures()))
+
+    assert isinstance(exc, RuntimeError) and "finalize failed" in str(exc)
+    assert calls == [f"PUT /service/{service_id}/version/5/activate", "teardown"]
+    assert _read_svc_cfg(service_id)["marker"] == original_saved["marker"]
+
+
+def test_provision_reconciler_failure_after_activation_still_restores_vcl(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    service_id = "SU3xxxxxxxxxxxxxx0000"
+    original = {"service_id": service_id, "marker": "preexisting"}
+    svcconfig.save_config(service_id, dict(original))
+    original_saved = _read_svc_cfg(service_id)
+    calls: list[str] = []
+
+    def activate_then_fail(state, _token, **_kwargs):
+        state["previous_logging_version"] = 5
+        raise RuntimeError("reconciler finalization failed")
+
+    def fastly_call(method, path, **_kwargs):
+        calls.append(f"{method} {path}")
+        return {}
+
+    def fake_teardown(state, _token, opts=None):
+        calls.append("teardown")
+        assert _read_svc_cfg(service_id)["marker"] == original_saved["marker"]
+        yield {"type": "status", "message": "cleanup"}
+
+    with (
+        _mocked_provision_steps(
+            logging_side_effect=activate_then_fail,
+            teardown_side_effect=fake_teardown,
+        ),
+        patch("backend.core.fastly.client.fastly", side_effect=fastly_call),
+    ):
+        _, exc = _consume(orchestrator.provision(_provision_cfg_provision_fastly_failures()))
+
+    assert isinstance(exc, RuntimeError) and "reconciler finalization failed" in str(exc)
+    assert calls == [f"PUT /service/{service_id}/version/5/activate", "teardown"]
+    assert _read_svc_cfg(service_id)["marker"] == original_saved["marker"]
+
+
+def test_provision_keeps_created_resources_when_active_vcl_rollback_fails(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    service_id = "SU3xxxxxxxxxxxxxx0000"
+    svcconfig.save_config(service_id, {"service_id": service_id, "marker": "preexisting"})
+    teardown = MagicMock(return_value=iter([]))
+    writes = 0
+
+    def activate_side_effect(state, _token, **_kwargs):
+        state["previous_logging_version"] = 5
+        return 99
+
+    def fail_finalize(_state):
+        nonlocal writes
+        writes += 1
+        if writes >= 3:
+            raise RuntimeError("finalize failed")
+
+    with (
+        _mocked_provision_steps(
+            logging_side_effect=activate_side_effect,
+            write_side_effect=fail_finalize,
+            teardown_side_effect=teardown,
+        ),
+        patch("backend.core.fastly.client.fastly", side_effect=RuntimeError("activation denied")),
+    ):
+        _, exc = _consume(orchestrator.provision(_provision_cfg_provision_fastly_failures()))
+
+    assert isinstance(exc, RuntimeError) and "created resources retained" in str(exc)
+    teardown.assert_not_called()
 
 
 # ── Merged from tests/provision/test_vcl_builder.py ──
@@ -1119,6 +1241,7 @@ def test_deploy_and_delete_remote_frontend_flows():
         {"number": 1, "service_id": "service123"},
         {"name": domain_name},
         {"name": "gce_vm_origin"},
+        {"id": "snippet1"},
         {"number": 1, "active": True},
     ]
     calls: list[tuple] = []
@@ -1135,10 +1258,17 @@ def test_deploy_and_delete_remote_frontend_flows():
             token="fake-token",
         )
     assert res == {"service_id": "service123", "version": 1, "domain_name": domain_name, "origin_host": origin_host}
-    assert len(calls) == 5 and calls[0] == ("POST", "/service", {"name": service_name, "type": "vcl"})
+    assert len(calls) == 6 and calls[0] == ("POST", "/service", {"name": service_name, "type": "vcl"})
 
     # With override_host + SSL
-    resp_ssl = [{"id": "service123"}, {"number": 1}, {"name": domain_name}, {"name": "gce_vm_origin"}, {"active": True}]
+    resp_ssl = [
+        {"id": "service123"},
+        {"number": 1},
+        {"name": domain_name},
+        {"name": "gce_vm_origin"},
+        {"id": "snippet1"},
+        {"active": True},
+    ]
     calls_ssl: list[tuple] = []
     with patch(
         "backend.provision.fastly_api.fastly",
@@ -1154,6 +1284,7 @@ def test_deploy_and_delete_remote_frontend_flows():
             override_host="my-override.example.com",
         )
     backend_payload = next(c[2] for c in calls_ssl if c[1] == "/service/service123/version/1/backend")
+    assert backend_payload["ssl_check_cert"] is True
     assert (
         backend_payload["override_host"]
         == backend_payload["ssl_sni_hostname"]
@@ -1208,11 +1339,16 @@ def test_deploy_and_delete_remote_frontend_flows():
         (1, "HTTP 400 POST /service/service123/version\n    Failed to create version", "Verify Draft Version"),
         (2, "HTTP 422 POST /service/service123/version/1/domain\n    Invalid domain name", "Attach Domain"),
         (3, "HTTP 400 POST /service/service123/version/1/backend\n    Invalid backend config", "Attach Backend Origin"),
-        (4, "HTTP 500 PUT /service/service123/version/1/activate\n    Could not activate", "Activate Version"),
+        (
+            4,
+            "HTTP 400 POST /service/service123/version/1/snippet\n    Invalid snippet",
+            "Attach Security Snippet",
+        ),
+        (5, "HTTP 500 PUT /service/service123/version/1/activate\n    Could not activate", "Activate Version"),
     ],
 )
 def test_deploy_remote_frontend_failures(step_fail, client_err, expected_step):
-    ok_responses = [{"id": "service123"}, {"number": 1}, {}, {}, {"active": True}]
+    ok_responses = [{"id": "service123"}, {"number": 1}, {}, {}, {}, {"active": True}]
     state = {"i": 0}
 
     def fake_fastly(method, path, body=None, *, token, **kwargs):
@@ -1231,7 +1367,6 @@ def test_deploy_remote_frontend_failures(step_fail, client_err, expected_step):
 # ── Merged from tests/provision/test_rum_orchestrator.py ──
 
 import copy
-import hashlib
 import logging
 import re
 from unittest.mock import AsyncMock
@@ -1319,7 +1454,9 @@ def _seed(cfg: dict) -> None:
 
 
 def _disk(service_id: str = "srv_test") -> dict:
-    return json.loads(svcconfig.config_path(service_id).read_text())
+    cfg = svcconfig._read_config_fresh(service_id)
+    assert cfg is not None
+    return cfg
 
 
 async def test_download_and_upload_faro_flows(monkeypatch, mock_fos, mock_fetch_bundle):
@@ -1465,149 +1602,156 @@ def test_generate_rum_tracker_js_invariants():
     assert "Faro.ErrorsInstrumentation" in js and "if (Faro.ErrorInstrumentation)" not in js
     assert "new Faro.ErrorInstrumentation()" not in js and "no error instrumentation export found" in js
     assert "script.src = '/js/faro-sdk.js';" in js and not re.search(r"https?://", js)
+    assert "var SERVICE_ID" not in js and "svc_test" not in js and "service_id=" not in js
 
 
-@pytest.mark.parametrize("transport", ["fetch", "xhr"])
-def test_generated_rum_flush_keeps_fetches_alive(monkeypatch, transport: str) -> None:
+def test_generate_rum_tracker_js_matches_cloud_generator(monkeypatch) -> None:
+    """Both editions ship one tracker: the Cloud generator is pinned to this same fixture."""
     monkeypatch.setattr(svcconfig, "load_config", lambda _sid: {})
-    program = r"""
+    fixture = Path(__file__).resolve().parents[2] / "compute/cloud/tests/rum_tracker_parity.js"
+    assert generate_rum_tracker_js("svc1") == fixture.read_text(encoding="utf-8")
+
+
+_RUM_TRACKER_HARNESS = r"""
 const fs = require('node:fs');
 const vm = require('node:vm');
-const calls = [];
+const fetchCalls = [];
+const beaconCalls = [];
+const timers = [];
+const winListeners = {};
+const docListeners = {};
+const perfObservers = {};
 let config;
-function XMLHttpRequest() {}
-XMLHttpRequest.prototype.open = function() {};
-XMLHttpRequest.prototype.send = function() { throw new Error('Unexpected Faro transport'); };
+function PerformanceObserver(callback) { this.callback = callback; }
+PerformanceObserver.prototype.observe = function(options) {
+  (perfObservers[options.type] = perfObservers[options.type] || []).push(this.callback);
+};
+function perf(type, entries) {
+  (perfObservers[type] || []).forEach(callback => callback({ getEntries: () => entries }));
+}
+function runTimers() { timers.splice(0).forEach(fn => fn()); }
+const document = {
+  cookie: 'rum_cid=fixture-client',
+  visibilityState: 'visible',
+  addEventListener: (evt, fn) => { docListeners[evt] = fn; },
+};
 const window = {
-  location: { pathname: '/dashboard' },
-  addEventListener: function() {},
-  fetch: async (url, options) => { calls.push({ url, options }); },
+  location: { pathname: '/dashboard', href: 'https://shop.example/dashboard' },
+  addEventListener: (evt, fn) => { winListeners[evt] = fn; },
+  fetch: (url, options) => { fetchCalls.push({ url, options }); return Promise.resolve({}); },
   Faro: {
+    WebVitalsInstrumentation: class {},
     ErrorsInstrumentation: class {},
     initializeFaro: value => { config = value; },
   },
 };
 const sandbox = {
-  window, XMLHttpRequest, console, Response, setTimeout,
-  document: { cookie: 'rum_cid=fixture-client', addEventListener: function() {} },
-  navigator: { sendBeacon() { throw new Error('Unexpected beacon transport'); } },
+  window, document, console, Response, URL, PerformanceObserver,
+  Math: Object.assign(Object.create(Math), { random: () => RESOURCE_DRAW }),
+  setTimeout: fn => { timers.push(fn); return timers.length; },
+  clearTimeout: () => { timers.length = 0; },
+  navigator: { sendBeacon(url, data) { beaconCalls.push({ url, data }); return true; } },
 };
 vm.runInNewContext(fs.readFileSync(0, 'utf8'), sandbox);
+"""
+
+
+def _run_rum_tracker(js: str, scenario: str, *, resource_draw: float = 0.99) -> dict:
+    program = f"const RESOURCE_DRAW = {resource_draw};\n{_RUM_TRACKER_HARNESS}\n{scenario}\n"
+    program += "process.stdout.write(JSON.stringify({ batching: config.batching, fetchCalls, beaconCalls }));"
+    result = subprocess.run(["node", "-e", program], input=js, capture_output=True, text=True, check=True, timeout=10)
+    return json.loads(result.stdout)
+
+
+def test_generated_rum_tracker_batches_a_pageview_into_one_compact_beacon(monkeypatch) -> None:
+    monkeypatch.setattr(svcconfig, "load_config", lambda _sid: {})
+    out = _run_rum_tracker(
+        generate_rum_tracker_js("svc_test"),
+        r"""
 config.beforeSend({
   type: 'measurement',
-  payload: { type: 'web-vitals', values: { LCP: 1200, FCP: 800, CLS: 0.1, INP: 50, TTFB: 25 }, context: { rating: 'good' } },
-});
-config.beforeSend({
-  type: 'event',
-  payload: { name: 'faro.performance.navigation', attributes: { domComplete: 950 } },
+  payload: { type: 'web-vitals', values: { LCP: 1200, CLS: 0.1 }, context: { rating: 'good' } },
 });
 config.beforeSend({
   type: 'exception',
-  payload: {
-    value: 'ReferenceError: boom',
-    stacktrace: { frames: [{ filename: 'app.js', lineno: 12, colno: 4 }] },
-  },
+  payload: { value: 'ReferenceError: boom', stacktrace: { frames: [{ filename: 'app.js', lineno: 12, colno: 4 }] } },
 });
-if (process.argv[1] === 'fetch') {
-  window.fetch('/rum-beacon', { method: 'POST' });
-} else {
-  const xhr = new XMLHttpRequest();
-  xhr.open('POST', '/rum-beacon');
-  xhr.send('');
-}
-process.stdout.write(JSON.stringify({ batching: config.batching, calls }));
-"""
-    result = subprocess.run(
-        ["node", "-e", program, transport],
-        input=generate_rum_tracker_js("svc_test"),
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=10,
+// Faro's own transport is swallowed: only the batched beacon goes out.
+window.fetch('/rum-beacon?service_id=svc_test', { method: 'POST' });
+if (fetchCalls.length !== 0) throw new Error('sent before the debounce');
+runTimers();
+""",
     )
-    out = json.loads(result.stdout)
-    assert out["batching"] == {"enabled": True, "sendTimeout": 1000, "itemLimit": 25}
-    calls = out["calls"]
-    assert len(calls) == 1
-    assert calls[0]["options"]["method"] == "POST" and calls[0]["options"]["body"] == ""
-    assert calls[0]["options"].get("keepalive") is True
-    from urllib.parse import parse_qs, urlparse
-
-    qparams = parse_qs(urlparse(calls[0]["url"]).query, keep_blank_values=True)
-    assert qparams["service_id"] == ["svc_test"]
-    assert qparams["rum_metric_name"] == ["LCP", "FCP", "CLS", "INP", "TTFB", "domComplete"]
-    assert qparams["rum_metric_value"] == ["1200", "800", "0.1", "50", "25", "950"]
-    assert qparams["rum_metric_rating"] == ["good", "good", "good", "good", "good", ""]
-    assert qparams["rum_error_message"] == ["ReferenceError: boom"]
-    assert qparams["rum_error_file"] == ["app.js"]
-    assert qparams["rum_error_line"] == ["12"]
-    assert qparams["rum_error_col"] == ["4"]
-    assert qparams["cid"] == ["fixture-client"]
-    assert qparams["rum_pathname"] == ["/dashboard"]
+    assert out["batching"] == {"enabled": True, "sendTimeout": 10, "itemLimit": 1}
+    assert out["beaconCalls"] == []
+    assert len(out["fetchCalls"]) == 1
+    call = out["fetchCalls"][0]
+    assert call["options"] == {"method": "POST", "body": "", "keepalive": True}
+    assert call["url"] == (
+        "/rum-beacon?cid=fixture-client&p=%2Fdashboard&sr=1&esr=1"
+        "&m=LCP:1200:good,CLS:0.1:good&e=ReferenceError%3A%20boom|app.js|12|4"
+    )
 
 
 @pytest.mark.parametrize("lifecycle_event", ["visibilitychange", "pagehide"])
 def test_generated_rum_flushes_single_beacon_on_unload(monkeypatch, lifecycle_event: str) -> None:
     monkeypatch.setattr(svcconfig, "load_config", lambda _sid: {})
-    program = r"""
-const fs = require('node:fs');
-const vm = require('node:vm');
-const beaconCalls = [];
-const fetchCalls = [];
-const winListeners = {};
-const docListeners = {};
-let config;
-const document = {
-  cookie: 'rum_cid=unload-client',
-  visibilityState: 'visible',
-  addEventListener: (evt, fn) => { docListeners[evt] = fn; },
-};
-const window = {
-  location: { pathname: '/checkout' },
-  addEventListener: (evt, fn) => { winListeners[evt] = fn; },
-  fetch: async (url, options) => { fetchCalls.push({ url, options }); },
-  Faro: {
-    ErrorsInstrumentation: class {},
-    initializeFaro: value => { config = value; },
-  },
-};
-const sandbox = {
-  window, document, console, Response, setTimeout,
-  navigator: { sendBeacon(url, data) { beaconCalls.push({ url, data }); return true; } },
-};
-vm.runInNewContext(fs.readFileSync(0, 'utf8'), sandbox);
+    trigger = (
+        "document.visibilityState = 'hidden'; docListeners.visibilitychange();"
+        if lifecycle_event == "visibilitychange"
+        else "winListeners.pagehide();"
+    )
+    out = _run_rum_tracker(
+        generate_rum_tracker_js("svc_test"),
+        "config.beforeSend({ type: 'measurement', payload: { type: 'web-vitals', values: { LCP: 1500, CLS: 0.04 } } });\n"
+        + trigger
+        + "\nrunTimers();",
+    )
+    assert out["fetchCalls"] == []
+    assert [call["url"].split("&m=")[1] for call in out["beaconCalls"]] == ["LCP:1500:,CLS:0.04:"]
+
+
+def test_generated_rum_tracker_reports_client_ttlb_only_for_requests_that_reached_the_edge(monkeypatch) -> None:
+    monkeypatch.setattr(svcconfig, "load_config", lambda _sid: {"rum": {"resource_sample_rate": 0.5}})
+    scenario = r"""
+const entry = (name, rid, timing) => Object.assign(
+  { name, serverTiming: rid ? [{ name: 'rid', description: rid }] : [] }, timing);
+perf('resource', [
+  entry('https://cdn.shop.example/video/seg1.ts', 'rid00002', { requestStart: 200, responseEnd: 2200, transferSize: 900000 }),
+  entry('https://shop.example/app.js', 'ridstale', { requestStart: 10, responseEnd: 11, transferSize: 0 }),
+  entry('https://other.example/pixel.gif', null, { requestStart: 10, responseEnd: 40, transferSize: 300 }),
+  entry('https://shop.example/rum-beacon?service_id=svc_test', 'ridbeacn', { requestStart: 10, responseEnd: 40, transferSize: 300 }),
+]);
+runTimers();
+"""
+    js = generate_rum_tracker_js("svc_test")
+    sampled = _run_rum_tracker(js, scenario, resource_draw=0.2)
+    # Browser-cache hits (zero transfer size), files without this service's request ID and the
+    # beacon itself never reached the edge as a loggable request, so they are not reported.
+    assert [call["url"].split("&p=%2Fdashboard")[1] for call in sampled["fetchCalls"]] == [
+        "&sr=1&esr=1&rsr=0.5&r=rid00002:%2Fvideo%2Fseg1.ts:2000"
+    ]
+    unsampled = _run_rum_tracker(js, scenario, resource_draw=0.9)
+    assert unsampled["fetchCalls"] == [] and unsampled["beaconCalls"] == []
+
+
+@pytest.mark.no_postgres
+def test_generated_rum_tracker_passes_navigation_rid_when_resources_unsampled(monkeypatch) -> None:
+    monkeypatch.setattr(svcconfig, "load_config", lambda _sid: {"rum": {"resource_sample_rate": 0.0}})
+    scenario = r"""
+perf('navigation', [
+  { name: 'https://shop.example/dashboard', serverTiming: [{ name: 'rid', description: 'navrid00' }],
+    requestStart: 5, responseEnd: 180, transferSize: 1000, startTime: 0, loadEventEnd: 1200 },
+]);
 config.beforeSend({
   type: 'measurement',
-  payload: { type: 'web-vitals', values: { LCP: 1500, CLS: 0.04 } },
+  payload: { type: 'web-vitals', values: { LCP: 1200 }, context: { rating: 'good' } },
 });
-if (process.argv[1] === 'visibilitychange') {
-  document.visibilityState = 'hidden';
-  docListeners.visibilitychange();
-} else {
-  winListeners.pagehide();
-}
-// Subsequent Faro flush should be a no-op because pendingBeacons was already drained
-window.fetch('/rum-beacon', { method: 'POST' });
-process.stdout.write(JSON.stringify({ beaconCalls, fetchCalls }));
+runTimers();
 """
-    result = subprocess.run(
-        ["node", "-e", program, lifecycle_event],
-        input=generate_rum_tracker_js("svc_test"),
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=10,
-    )
-    out = json.loads(result.stdout)
-    assert len(out["beaconCalls"]) == 1
-    assert out["fetchCalls"] == []
-    from urllib.parse import parse_qs, urlparse
-
-    qparams = parse_qs(urlparse(out["beaconCalls"][0]["url"]).query, keep_blank_values=True)
-    assert qparams["rum_metric_name"] == ["LCP", "CLS"]
-    assert qparams["rum_metric_value"] == ["1500", "0.04"]
-    assert qparams["cid"] == ["unload-client"]
-    assert qparams["rum_pathname"] == ["/checkout"]
+    out = _run_rum_tracker(generate_rum_tracker_js("svc_test"), scenario, resource_draw=0.99)
+    assert len(out["fetchCalls"]) == 1
+    assert out["fetchCalls"][0]["url"].startswith("/rum-beacon?req=navrid00&")
 
 
 def test_faro_tracker_readiness_and_upload_gates(monkeypatch, mock_fos, caplog):
@@ -1670,17 +1814,15 @@ def temp_config_dir(tmp_path, monkeypatch):
 
 def test_faro_self_hosting_end_to_end_flows(monkeypatch, temp_config_dir, mock_fos, mock_fetch_bundle):
     service_id = "test_service_id"
-    config_path = temp_config_dir / f"{service_id}.json"
-    config_path.write_text(
-        json.dumps(
-            {
-                "service_id": service_id,
-                "service_name": "Test Service",
-                "rum_enabled": False,
-                "last_activated_version": 1,
-                **_FOS_CFG,
-            }
-        )
+    svcconfig.save_config(
+        service_id,
+        {
+            "service_id": service_id,
+            "service_name": "Test Service",
+            "rum_enabled": False,
+            "last_activated_version": 1,
+            **_FOS_CFG,
+        },
     )
     chosen_version = "2.8.5"
     mock_fetch_bundle(SAMPLE_BUNDLE)
@@ -1709,7 +1851,7 @@ def test_faro_self_hosting_end_to_end_flows(monkeypatch, temp_config_dir, mock_f
     ) as mock_reconcile:
         result = enable_rum(service_id, "test_token", status_cb=status_messages.append, faro_version=chosen_version)
 
-    cfg = json.loads(config_path.read_text())
+    cfg = _read_svc_cfg(service_id)
     assert cfg["rum_enabled"] is True and "rum_enabled_at" in cfg and cfg["rum"]["faro_version"] == chosen_version
     assert uploads["bundle"] == SAMPLE_BUNDLE
     tracker_js = uploads["tracker"].decode()
@@ -1730,7 +1872,7 @@ def test_faro_self_hosting_end_to_end_flows(monkeypatch, temp_config_dir, mock_f
     ):
         up_res = upgrade_faro_version(service_id, "2.9.0", "test_token")
     assert up_res["previous_version"] == chosen_version and up_res["version"] == "2.9.0"
-    assert json.loads(config_path.read_text())["rum"]["faro_version"] == "2.9.0"
+    assert _read_svc_cfg(service_id)["rum"]["faro_version"] == "2.9.0"
     mock_clean.assert_called_once_with(service_id, keep_current=True)
 
     with (
@@ -1742,7 +1884,7 @@ def test_faro_self_hosting_end_to_end_flows(monkeypatch, temp_config_dir, mock_f
     ):
         dis_res = disable_rum(service_id, "test_token")
     assert dis_res["deactivated"] is True and dis_res["logging_service_active_version"] == 6
-    assert json.loads(config_path.read_text())["rum_enabled"] is False
+    assert _read_svc_cfg(service_id)["rum_enabled"] is False
     mock_del.assert_called_once()
 
 
@@ -1750,20 +1892,18 @@ def test_reconcile_cron_self_heals_unpinned_service_without_thrashing(
     monkeypatch, temp_config_dir, mock_fos, mock_fetch_bundle
 ):
     service_id = "self_heal_service"
-    config_path = temp_config_dir / f"{service_id}.json"
-    config_path.write_text(
-        json.dumps(
-            {
-                "service_id": service_id,
-                "service_name": "Self Heal Service",
-                "rum_enabled": True,
-                "log_period": 60,
-                "fastly_api_key": "test_token",
-                "last_activated_version": 2,
-                "rum": {},
-                **_FOS_CFG,
-            }
-        )
+    svcconfig.save_config(
+        service_id,
+        {
+            "service_id": service_id,
+            "service_name": "Self Heal Service",
+            "rum_enabled": True,
+            "log_period": 60,
+            "fastly_api_key": "test_token",
+            "last_activated_version": 2,
+            "rum": {},
+            **_FOS_CFG,
+        },
     )
     mock_fetch_bundle(SAMPLE_BUNDLE)
     expected_etag = hashlib.md5(SAMPLE_BUNDLE, usedforsecurity=False).hexdigest()
@@ -1795,7 +1935,7 @@ def test_reconcile_cron_self_heals_unpinned_service_without_thrashing(
     )
 
     rum_sync_mod._reconcile_faro_bundle(service_id, None)
-    cfg = json.loads(config_path.read_text())
+    cfg = _read_svc_cfg(service_id)
     assert cfg["rum"]["faro_version"] == DEFAULT_FARO_VERSION and counts == {"put": 1, "head": 1}
     assert reconcile_calls == [(service_id, "test_token")]
     assert purge_calls == [("POST", f"/service/{service_id}/purge/rum-faro-sdk", "test_token")]
@@ -1803,6 +1943,89 @@ def test_reconcile_cron_self_heals_unpinned_service_without_thrashing(
 
     rum_sync_mod._reconcile_faro_bundle(service_id, None)
     assert counts["put"] == 1 and reconcile_calls == [(service_id, "test_token")]
+
+
+def test_enable_and_disable_rum_wire_claim_and_release_feature_fields(mock_fos, mock_fetch_bundle):
+    service_id = "svc_rum_fields"
+    svcconfig.save_config(
+        service_id,
+        {
+            "service_id": service_id,
+            "rum_enabled": False,
+            "last_activated_version": 1,
+            "log_fields": {"groups": ["A"], "field_overrides": {}},
+            **_FOS_CFG,
+        },
+    )
+    mock_fetch_bundle(SAMPLE_BUNDLE)
+    mock_fos(lambda req: httpx.Response(200, headers={"ETag": '"etag"'}))
+
+    with patch(
+        "backend.provision.rum_orchestrator.reconcile_vcl_state",
+        return_value=MagicMock(activated_version=2, draft_version=None, changes_applied={}),
+    ):
+        enable_rum(service_id, "tok", faro_version="2.8.5")
+
+    enabled_cfg = _read_svc_cfg(service_id)
+    assert enabled_cfg["log_fields"]["field_overrides"].get("rid") is True
+    assert "rid" in enabled_cfg.get("feature_enabled_fields", {}).get("rum", [])
+    assert "rid" in enabled_cfg.get("active_log_field_ids", [])
+
+    with (
+        patch("backend.provision.rum_assets.delete_rum_tracker_js"),
+        patch(
+            "backend.provision.rum_orchestrator.reconcile_vcl_state",
+            return_value=MagicMock(activated_version=3, draft_version=None, changes_applied={}),
+        ),
+    ):
+        disable_rum(service_id, "tok")
+
+    disabled_cfg = _read_svc_cfg(service_id)
+    assert "rid" not in disabled_cfg["log_fields"]["field_overrides"]
+    assert "rid" not in disabled_cfg.get("feature_enabled_fields", {}).get("rum", [])
+    assert "rid" not in disabled_cfg.get("active_log_field_ids", [])
+
+
+def test_enable_and_disable_rum_preserve_pre_enabled_rid_and_rollback_on_failure(mock_fos, mock_fetch_bundle):
+    service_id = "svc_rum_pre_rid"
+    svcconfig.save_config(
+        service_id,
+        {
+            "service_id": service_id,
+            "rum_enabled": False,
+            "last_activated_version": 1,
+            "log_fields": {"groups": ["A"], "field_overrides": {"rid": True}},
+            **_FOS_CFG,
+        },
+    )
+    mock_fetch_bundle(SAMPLE_BUNDLE)
+    mock_fos(lambda req: httpx.Response(200, headers={"ETag": '"etag"'}))
+
+    # Failure during reconcile must not leave rum_enabled=True or claim rid ownership.
+    with patch("backend.provision.rum_orchestrator.reconcile_vcl_state", side_effect=RuntimeError("boom")):
+        with pytest.raises(RuntimeError, match="boom"):
+            enable_rum(service_id, "tok", faro_version="2.8.5")
+    rolled_back = _read_svc_cfg(service_id)
+    assert rolled_back["rum_enabled"] is False
+    assert rolled_back.get("feature_enabled_fields", {}).get("rum", []) == []
+
+    # When rid was already enabled before RUM, disable_rum must keep rid active.
+    with patch(
+        "backend.provision.rum_orchestrator.reconcile_vcl_state",
+        return_value=MagicMock(activated_version=2, draft_version=None, changes_applied={}),
+    ):
+        enable_rum(service_id, "tok", faro_version="2.8.5")
+    with (
+        patch("backend.provision.rum_assets.delete_rum_tracker_js"),
+        patch(
+            "backend.provision.rum_orchestrator.reconcile_vcl_state",
+            return_value=MagicMock(activated_version=3, draft_version=None, changes_applied={}),
+        ),
+    ):
+        disable_rum(service_id, "tok")
+    after_disable = _read_svc_cfg(service_id)
+    assert after_disable["log_fields"]["field_overrides"].get("rid") is True
+    assert "rid" in after_disable.get("active_log_field_ids", [])
 
 
 def test_enable_and_disable_rum_early_return_and_missing_config():
@@ -1885,7 +2108,7 @@ def test_enable_rum_ordering_and_non_blocking_tracker_upload():
     assert result["activated"] is True and _disk(service_id)["rum_enabled"] is True
 
 
-def test_enable_and_disable_rum_activate_false_and_non_blocking_delete():
+def test_enable_and_disable_rum_activate_false_and_preserves_live_state():
     service_id = "srv_test"
     _seed({"service_id": service_id, "rum_enabled": False, "last_activated_version": 1, **_FOS_CFG})
     with (
@@ -1904,19 +2127,30 @@ def test_enable_and_disable_rum_activate_false_and_non_blocking_delete():
 
     _seed({"service_id": service_id, "rum_enabled": True, "last_activated_version": 5, **_FOS_CFG})
     with (
-        patch("backend.provision.rum_assets.delete_rum_tracker_js", side_effect=RuntimeError("FOS unreachable")),
+        patch("backend.provision.rum_assets.delete_rum_tracker_js") as delete_js,
+        patch("backend.provision.fos_setup.delete_fos_prefix") as delete_prefix,
+        patch("backend.provision.fos_setup.delete_fos_bucket") as delete_bucket,
         patch(
             "backend.provision.rum_orchestrator.reconcile_vcl_state",
             return_value=MagicMock(activated_version=None, draft_version=6),
         ) as mock_rec_dis,
     ):
-        res_dis = disable_rum(service_id, "test_token", activate=False)
+        res_dis = disable_rum(
+            service_id,
+            "test_token",
+            activate=False,
+            remove_cloud_files=True,
+            remove_bucket=True,
+        )
         mock_rec_dis.assert_called_once_with(service_id, "test_token", dry_run=False, status_cb=None, activate=False)
         assert (
             res_dis["deactivated"] is False
             and res_dis["logging_service_active_version"] == 6
-            and _disk(service_id)["rum_enabled"] is False
+            and _disk(service_id)["rum_enabled"] is True
         )
+        delete_js.assert_not_called()
+        delete_prefix.assert_not_called()
+        delete_bucket.assert_not_called()
 
 
 def test_upgrade_faro_version_orchestration():
@@ -1942,9 +2176,8 @@ def test_upgrade_faro_version_orchestration():
         **_FOS_CFG,
     }
     call_order: list[str] = []
+    svcconfig.save_config("srv_test", dict(base_cfg))
     with (
-        patch("backend.config.load_config", return_value=dict(base_cfg)),
-        patch("backend.config.save_config"),
         patch(
             "backend.provision.rum_orchestrator.download_and_upload_faro",
             side_effect=AsyncMock(side_effect=lambda *a, **k: (call_order.append("upload"), {"version": "2.0.0"})[1]),
@@ -1967,9 +2200,8 @@ def test_upgrade_faro_version_orchestration():
     assert call_order == ["upload", "reconcile", "cleanup"] and not mock_tracker.called
     assert res["previous_version"] == "1.0.0" and res["version"] == "2.0.0" and res["activated"] is True
 
+    svcconfig.save_config("srv_test", dict(base_cfg))
     with (
-        patch("backend.config.load_config", return_value=dict(base_cfg)),
-        patch("backend.config.save_config") as mock_save,
         patch("backend.provision.rum_orchestrator.download_and_upload_faro", new_callable=AsyncMock),
         patch(
             "backend.provision.rum_orchestrator.reconcile_vcl_state",
@@ -1979,7 +2211,11 @@ def test_upgrade_faro_version_orchestration():
         patch("backend.provision.rum_orchestrator.cleanup_old_faro_versions", new_callable=AsyncMock) as mock_clean,
     ):
         res_draft = upgrade_faro_version("srv_test", "2.0.0", "tok", activate=False)
-    assert not mock_clean.called and mock_purge.call_count == 1 and not mock_save.called
+    assert (
+        not mock_clean.called
+        and mock_purge.call_count == 1
+        and "rum_vcl_sha" not in (svcconfig.load_config("srv_test") or {})
+    )
     assert res_draft["activated"] is False and res_draft["logging_service_active_version"] == 8
 
 
@@ -2065,7 +2301,16 @@ def stubs():
 def test_enable_and_disable_persist_owned_keys_without_holding_lock(disabled_cfg, stubs):
     salt = disabled_cfg["rum"]["cid_salt"]
     held: list[bool] = []
-    stubs.upload.side_effect = AsyncMock(side_effect=lambda *_a, **_kw: held.append(_lock_held()))
+
+    def assert_upload_precedes_enable() -> None:
+        assert _persisted()["rum_enabled"] is False
+
+    stubs.upload.side_effect = AsyncMock(
+        side_effect=lambda *_a, **_kw: (
+            assert_upload_precedes_enable(),
+            held.append(_lock_held()),
+        )
+    )
     stubs.reconcile.side_effect = lambda *_a, **_kw: (
         held.append(_lock_held()),
         MagicMock(activated_version=7, draft_version=None),
@@ -2175,22 +2420,232 @@ def test_upgrade_and_disable_concurrent_write_preservation(enabled_cfg, stubs):
     )
 
 
-def test_cli_restore_data_runs_the_cloud_restore_for_the_service():
-    from typer.testing import CliRunner
+@pytest.mark.no_postgres
+def test_write_only_dictionary_parity():
+    from backend.provision.declarative.vcl_builder import desired_dictionaries
 
-    from backend.provision.cli import app
-
-    src = {"service_id": "svc-r", "name": "svc-r", "bucket": "bkt"}
-    result = {"remote_files": 4, "downloaded": 3, "registered": 4, "reindexed": 7}
-    with (
-        patch("backend.core.duckdb.get_source_for_service", return_value=src),
-        patch("backend.core.storage.backup.restore_from_cloud", return_value=result) as restore,
-    ):
-        out = CliRunner().invoke(app, ["restore-data", "--service-id", "svc-r"])
-    assert (
-        out.exit_code == 0 and "4 cloud file(s): 3 downloaded, 4 registered, 7 raw object(s) re-indexed" in out.output
+    root = Path(__file__).resolve().parents[2]
+    rum_state = FeatureState(
+        service_id="svc_dict",
+        log_period=60,
+        sample_rate=100,
+        edge_only=True,
+        custom_condition="",
+        fos_prefix="",
+        fos_endpoint="us-east-1.object.fastlystorage.app",
+        fos_access_key_id="AK",
+        fos_secret_access_key="SK",
+        fos_bucket="bkt",
+        logging_enabled=True,
+        rum_enabled=True,
     )
-    assert restore.call_args.args[0] == src
+    py_dicts = desired_dictionaries(rum_state)
+    assert [(d.name, d.write_only) for d in py_dicts] == [("fos_credentials", True)]
 
-    with patch("backend.core.duckdb.get_source_for_service", return_value=None):
-        assert CliRunner().invoke(app, ["restore-data", "--service-id", "nope"]).exit_code != 0
+    orchestrate_src = (root / "backend" / "provision" / "declarative" / "orchestrate.py").read_text()
+    assert re.search(r'ServiceDictionary\(\s*name="fos_credentials",\s*write_only=True', orchestrate_src)
+    assert re.search(r'ServiceDictionary\(\s*name="cdn_auth",\s*write_only=True', orchestrate_src)
+
+    reconcile_rs = (root / "compute" / "cloud" / "src" / "admin" / "reconcile.rs").read_text()
+    assert '"name": "fos_credentials",' in reconcile_rs
+    assert '"write_only": true,' in reconcile_rs
+    assert '"write_only":boolean(&value["write_only"],true)' in reconcile_rs
+
+
+@pytest.mark.security_regression
+@pytest.mark.no_postgres
+def test_sec14_rum_tracker_js_escapes_script_and_string_breakout(monkeypatch) -> None:
+    monkeypatch.setattr(svcconfig, "load_config", lambda _sid: {})
+    injected_sid = "svc'; globalThis.pwned = 1; //</script><script>alert(1)</script>&x=1"
+    injected_beacon = "/rum-beacon'); globalThis.pwned = 2; //</script><script>alert(1)</script>"
+    js = generate_rum_tracker_js(injected_sid, beacon_endpoint=injected_beacon)
+    assert "</script>" not in js.lower()
+    assert "var SERVICE_ID" not in js
+    assert injected_sid not in js
+    assert "globalThis.pwned = 2;" in js  # inside JSON string literal only, never executed!
+
+    program = r"""
+const fs = require('node:fs');
+const vm = require('node:vm');
+let calls = [];
+const timers = [];
+let config;
+const window = {
+  location: { pathname: '/home' },
+  addEventListener: function() {},
+  fetch: async (url, options) => { calls.push({ url, options }); },
+  Faro: {
+    ErrorsInstrumentation: class {},
+    initializeFaro: value => { config = value; },
+  },
+};
+const sandbox = {
+  pwned: 0,
+  alert: () => { throw new Error('XSS executed'); },
+  window,
+  console,
+  Response,
+  setTimeout: fn => { timers.push(fn); return timers.length; },
+  clearTimeout: () => { timers.length = 0; },
+  encodeURIComponent,
+  document: { cookie: 'rum_cid=c1', addEventListener: function() {} },
+  navigator: {},
+};
+vm.runInNewContext(fs.readFileSync(0, 'utf8'), sandbox);
+config.beforeSend({
+  type: 'measurement',
+  payload: { type: 'web-vitals', values: { LCP: 100 } },
+});
+timers.splice(0).forEach(fn => fn());
+process.stdout.write(JSON.stringify({ pwned: sandbox.pwned, calls }));
+"""
+    result = subprocess.run(
+        ["node", "-e", program],
+        input=js,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=10,
+    )
+    out = json.loads(result.stdout)
+    assert out["pwned"] == 0
+    assert len(out["calls"]) == 1
+    from urllib.parse import parse_qs, urlparse
+
+    qparams = parse_qs(urlparse(out["calls"][0]["url"]).query, keep_blank_values=True)
+    assert "service_id" not in qparams
+    assert qparams["cid"] == ["c1"]
+
+
+@pytest.mark.security_regression
+@pytest.mark.no_postgres
+def test_sec14_rum_tracker_js_blocks_capture_flag_injection_none_and_format_leak(monkeypatch) -> None:
+    monkeypatch.setattr(
+        svcconfig,
+        "load_config",
+        lambda _sid: {
+            "rum": {
+                "capture_vitals": "false; globalThis.pwned = 1; //",
+                "capture_errors": "</script><script>alert(1)</script>",
+                "capture_performance": None,
+                "capture_events": "off",
+            }
+        },
+    )
+    sid_with_ls_ps = "svc_ls\u2028ps\u2029x"
+    beacon_fmt_trap = "/rum/{service_id.__class__.__name__}/{unmatched}/{service_id}"
+    js = generate_rum_tracker_js(sid_with_ls_ps, beacon_endpoint=beacon_fmt_trap)
+
+    assert "</script>" not in js.lower()
+    assert "globalThis.pwned" not in js
+    assert "str" not in js.split("BEACON_ENDPOINT = ", 1)[1].splitlines()[0]
+    assert "\u2028" not in js.splitlines()[0] and "\u2029" not in js.splitlines()[0]
+    assert "var CAPTURE_VITALS = true;" in js
+    assert "var CAPTURE_ERRORS = true;" in js
+    assert "var CAPTURE_PERFORMANCE = true;" in js
+    assert "var CAPTURE_EVENTS = false;" in js
+
+    program = r"""
+const fs = require('node:fs');
+const vm = require('node:vm');
+let config;
+const window = {
+  location: { pathname: '/home' },
+  addEventListener: function() {},
+  fetch: async () => {},
+  Faro: {
+    ErrorsInstrumentation: class {},
+    initializeFaro: value => { config = value; },
+  },
+};
+const sandbox = {
+  pwned: 0,
+  alert: () => { throw new Error('XSS executed'); },
+  window,
+  console,
+  Response,
+  setTimeout,
+  encodeURIComponent,
+  document: { cookie: '', addEventListener: function() {} },
+  navigator: {},
+};
+vm.runInNewContext(fs.readFileSync(0, 'utf8'), sandbox);
+process.stdout.write(JSON.stringify({ pwned: sandbox.pwned, url: config.url }));
+"""
+    result = subprocess.run(
+        ["node", "-e", program],
+        input=js,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=10,
+    )
+    out = json.loads(result.stdout)
+    assert out["pwned"] == 0
+    assert "{service_id.__class__.__name__}/{unmatched}/" in out["url"]
+
+
+def test_terraform_mode_enable_upgrade_and_disable_rum_manage_fos_assets_and_skip_vcl(
+    temp_config_dir, mock_fos, mock_fetch_bundle
+):
+    service_id = "svc_tf_rum"
+    svcconfig.save_config(
+        service_id,
+        {
+            "service_id": service_id,
+            "service_name": "TF RUM Service",
+            "storage_mode": "terraform",
+            "rum_enabled": False,
+            "last_activated_version": 4,
+            "log_fields": {"groups": ["A"], "field_overrides": {}},
+            **_FOS_CFG,
+        },
+    )
+    mock_fetch_bundle(SAMPLE_BUNDLE)
+    uploads: dict[str, bytes] = {}
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        if req.method == "PUT":
+            uploads[req.url.path] = req.content
+            return httpx.Response(200)
+        if req.method == "HEAD":
+            if req.url.path in uploads:
+                etag = hashlib.md5(uploads[req.url.path]).hexdigest()
+                return httpx.Response(200, headers={"ETag": f'"{etag}"'})
+            return httpx.Response(404)
+        raise AssertionError(f"unexpected {req.method} {req.url}")
+
+    mock_fos(_handler)
+    with (
+        patch("backend.provision.rum_orchestrator.reconcile_vcl_state") as mock_rec,
+        patch("backend.provision.rum_orchestrator._purge_faro_surrogate_key") as mock_purge,
+    ):
+        en_res = enable_rum(service_id, "tok", faro_version="2.8.5")
+    assert en_res["activated"] is True
+    assert en_res["logging_service_active_version"] == 4
+    mock_rec.assert_not_called()
+    mock_purge.assert_not_called()
+    assert any("faro-web-sdk-v2.8.5" in p for p in uploads)
+    assert any("rum-tracker.js" in p for p in uploads)
+    assert _read_svc_cfg(service_id)["rum_enabled"] is True
+
+    mock_fetch_bundle(OTHER_BUNDLE)
+    with (
+        patch("backend.provision.rum_orchestrator.reconcile_vcl_state") as mock_rec_up,
+        patch("backend.provision.rum_orchestrator._purge_faro_surrogate_key") as mock_purge_up,
+    ):
+        up_res = upgrade_faro_version(service_id, "2.9.0", "tok")
+    assert up_res["version"] == "2.9.0" and up_res["activated"] is True
+    mock_rec_up.assert_not_called()
+    mock_purge_up.assert_not_called()
+    assert _read_svc_cfg(service_id)["rum"]["faro_version"] == "2.9.0"
+
+    with (
+        patch("backend.provision.rum_orchestrator.reconcile_vcl_state") as mock_rec_dis,
+        patch("backend.provision.rum_assets.delete_rum_tracker_js") as mock_del_js,
+    ):
+        dis_res = disable_rum(service_id, "tok")
+    assert dis_res["deactivated"] is True
+    mock_rec_dis.assert_not_called()
+    mock_del_js.assert_not_called()
+    assert _read_svc_cfg(service_id)["rum_enabled"] is False

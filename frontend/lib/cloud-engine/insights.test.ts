@@ -1,0 +1,633 @@
+import { describe, expect, it } from "vitest";
+import {
+  COALESCED_SCAN_NAMES,
+  CLOUD_INSIGHT_DETECTORS,
+  INSIGHTS_ROLLUP_MIN_COVERAGE,
+  INSIGHT_CARDS,
+  INSIGHT_DEFINITIONS,
+  _coalesced_asn_aggregates,
+  _coalesced_city_aggregates,
+  _coalesced_dim_aggregates,
+  _coalesced_fp_aggregates,
+  _coalesced_geo_latency_aggregates,
+  _coalesced_ip_security_aggregates,
+  _coalesced_scalar_aggregates,
+  _coalesced_url_aggregates,
+  build_insights_envelope,
+  canUseInsightsRollupFastpath,
+  handleCacheCollapseDetail,
+  handleInsightAvailability,
+  handleInsights,
+  threshold_checks,
+  zscore,
+} from "./insights";
+
+describe("cloud-engine insights module", () => {
+  it("exports all 51 insight detector definitions and 8 coalesced scans", () => {
+    expect(INSIGHT_DEFINITIONS).toHaveLength(51);
+    expect(INSIGHT_CARDS).toHaveLength(51);
+    expect(COALESCED_SCAN_NAMES).toHaveLength(8);
+    expect(INSIGHTS_ROLLUP_MIN_COVERAGE).toBe(0.8);
+
+    expect(_coalesced_city_aggregates()).toContain("GROUP BY");
+    expect(_coalesced_url_aggregates()).toContain("w_hits");
+    expect(_coalesced_ip_security_aggregates()).toContain("ce_w_denied");
+    expect(_coalesced_fp_aggregates()).toContain("GROUPING SETS");
+    expect(_coalesced_dim_aggregates()).toContain("GROUPING SETS");
+    expect(_coalesced_geo_latency_aggregates()).toContain("GROUPING SETS");
+    expect(_coalesced_asn_aggregates()).toContain("w_hosting");
+    expect(_coalesced_scalar_aggregates()).toContain("w_quic");
+  });
+
+  it("enforces 80% (0.8) rollup coverage and empty-filters fastpath gate", () => {
+    expect(canUseInsightsRollupFastpath(undefined, 0.8)).toBe(true);
+    expect(canUseInsightsRollupFastpath(undefined, 0.95)).toBe(true);
+    expect(canUseInsightsRollupFastpath(undefined, 0.79)).toBe(false);
+    expect(
+      canUseInsightsRollupFastpath({ country: ["US"] }, 1.0),
+    ).toBe(false);
+  });
+
+  it("computes insight availability based on active service columns", () => {
+    const partial = handleInsightAvailability("svc-1", ["status", "url"]);
+    const errorSpikes = partial.insights.find((i) => i.id === "error_spikes");
+    const botnet = partial.insights.find((i) => i.id === "botnet_grouping");
+    expect(errorSpikes?.available).toBe(true);
+    expect(errorSpikes?.missing_fields).toBeNull();
+    expect(botnet?.available).toBe(false);
+    expect(botnet?.missing_fields).toEqual(["ja3", "ja4"]);
+    expect(botnet?.reason).toBe("missing_fields");
+    const allFields = INSIGHT_DEFINITIONS.flatMap((d) => d.required_fields);
+    const complete = handleInsightAvailability("svc-1", allFields);
+    expect(complete.insights.filter((d) => d.available).map((d) => d.id).sort())
+      .toEqual([...CLOUD_INSIGHT_DETECTORS].sort());
+    expect(CLOUD_INSIGHT_DETECTORS.size).toBe(51);
+    expect(complete.unavailable).toHaveLength(0);
+    expect(handleInsightAvailability("svc-1").available).toBe(false);
+    const edgeSidAvail = handleInsightAvailability("svc-1", ["ip", "edge_sid"]);
+    expect(edgeSidAvail.insights.find((d) => d.id === "session_harvesting")).toMatchObject({
+      available: true,
+      missing_fields: null,
+    });
+    const noSidAvail = handleInsightAvailability("svc-1", ["ip"]);
+    expect(noSidAvail.insights.find((d) => d.id === "session_harvesting")).toMatchObject({
+      available: false,
+      missing_fields: ["edge_sid"],
+      reason: "missing_fields",
+    });
+  });
+
+  it("detects cache_collapse and masks IPs in credential_enumeration when maskIps is true", async () => {
+    const env = await handleInsights(
+      { service_id: "svc-1", window_size_hrs: 24, baseline_hours: 168 },
+      {
+        role: "analyst_masked",
+        availableColumns: new Set(["url", "cache", "ip", "status"]),
+        availableHistoryHours: 168,
+        urlAggregateRows: [
+          {
+            url: "/assets/app.js",
+            w_hits: 10,
+            w_miss: 90,
+            b_hits: 95,
+            b_miss: 5,
+          },
+        ],
+        ipSecurityRows: [
+          {
+            ip: "198.51.100.77",
+            ce_w_denied: 120,
+            ce_b_denied: 2,
+            ce_w_attempts: 120,
+            ce_w_paths: 1,
+          },
+        ],
+        scalarAggregateRows: [{ w_hits: 10, w_cacheable: 100, b_hits: 95, b_cacheable: 100 }],
+        repeatedPatternsRows: [],
+        repeatedPatternsFpRows: [],
+        windowTotalRequests: 5000,
+      },
+    );
+
+    expect(env.window_hours).toBe(24);
+    expect(env.baseline_hours).toBe(168);
+    expect(env.window_total_requests).toBe(5000);
+
+    const ccCard = env.insights.find((c) => c.id === "cache_collapse");
+    expect(ccCard?.severity).toBe("critical");
+    expect(ccCard?.items[0].label).toBe("/assets/app.js");
+
+    const ceCard = env.insights.find((c) => c.id === "credential_enumeration");
+    expect(ceCard?.severity).toBe("critical");
+    expect(ceCard?.items[0].label).toBe("198.51.100.xxx");
+    expect(JSON.stringify(env)).not.toContain("198.51.100.77");
+  });
+
+  it("does not claim clean results when history or detector inputs are missing", async () => {
+    const body = { window_size_hrs: 1, baseline_hours: 48 };
+    const context = { availableColumns: new Set(["url", "cache"]) };
+    const result = await handleInsights(body, context);
+    expect(result.insights.map((card) => card.severity)).toEqual(["info", "info", "info"]);
+    expect(result.insights.every((card) => card.summary.includes("Not evaluated"))).toBe(true);
+    await expect(handleInsights(body, { ...context, availableHistoryHours: 48 }))
+      .rejects.toThrow("Missing local aggregate input");
+  });
+
+  it("shapes /api/insights/cache-collapse-detail and masks recent_misses IPs", async () => {
+    const detail = await handleCacheCollapseDetail(
+      { url: "/assets/app.js" },
+      {
+        maskIps: true,
+        rates: {
+          w_hits: 20,
+          w_miss: 80,
+          w_pass: 10,
+          w_total: 110,
+          b_hits: 90,
+          b_miss: 10,
+          b_pass: 5,
+          b_total: 105,
+        },
+        timelineRows: [
+          {
+            bucket: "2026-11-05T00:00:00Z",
+            total_requests: 55,
+            real_hits: 10,
+            misses: 40,
+          },
+        ],
+        missRows: [
+          {
+            timestamp: "2026-11-05T00:10:00Z",
+            cache: "MISS",
+            pop: "IAD",
+            ip: "203.0.113.88",
+            status: 200,
+          },
+        ],
+      },
+    );
+
+    expect(detail.window_hit_rate).toBeCloseTo(20);
+    expect(detail.baseline_hit_rate).toBeCloseTo(90);
+    expect(detail.breakdown).toEqual({
+      hits: 20,
+      misses: 80,
+      passes: 10,
+      other: 0,
+    });
+    expect(detail.timeline[0].expected_hits).toBe(45);
+    expect(detail.timeline[0].hit_rate).toBeCloseTo(0.2);
+    expect(detail.clusters).toEqual([]);
+    expect(detail.recent_misses[0].ip).toBe("203.0.113.xxx");
+  });
+
+  it("computes zscore, threshold_checks, and build_insights_envelope", () => {
+    expect(zscore(30, 10, 5)).toBe(4);
+    expect(zscore(10, 10, 0)).toBe(0);
+    expect(
+      threshold_checks({ windowValue: 0.5, baselineValue: 0.1, windowCount: 25 }),
+    ).toBe(true);
+    const env = build_insights_envelope(
+      [],
+      "2026-11-04T00:00:00Z",
+      "2026-11-05T00:00:00Z",
+      "2026-10-28T00:00:00Z",
+      "2026-11-04T00:00:00Z",
+      24,
+      168,
+    );
+    expect(env).toMatchObject({
+      insights: [],
+      pending: false,
+      refreshing: false,
+    });
+
+    const estimated = build_insights_envelope(
+      [],
+      "2026-11-04T00:00:00Z",
+      "2026-11-05T00:00:00Z",
+      "2026-10-28T00:00:00Z",
+      "2026-11-04T00:00:00Z",
+      24,
+      168,
+      100,
+      {
+        sampling: { weighted: true, min_sample_prob: 0.25 },
+        estimates: {
+          approximate: ["latency_regression"],
+          lower_bound: ["new_url_spike"],
+          deferred: ["botnet_grouping"],
+        },
+      },
+    );
+    expect(estimated).toMatchObject({
+      _approx: true,
+      _approx_note: "Request counts are inverse-probability estimates from sample_prob.",
+      sampling: { weighted: true, min_sample_prob: 0.25 },
+      estimates: {
+        approximate: ["latency_regression"],
+        lower_bound: ["new_url_spike"],
+        deferred: ["botnet_grouping"],
+      },
+      pending: false,
+    });
+  });
+
+  it("excludes empty-string URLs from coalesced url and ip_security aggregates", () => {
+    const urlSql = _coalesced_url_aggregates();
+    expect(urlSql).toMatch(/NULLIF\("url", ''\) IS NOT NULL|"url" IS NOT NULL AND "url" != ''/);
+
+    const ipSql = _coalesced_ip_security_aggregates();
+    expect(ipSql).toContain(`COUNT(DISTINCT NULLIF("url", '')) FILTER (WHERE is_w AND is_auth) AS ce_w_paths`);
+    expect(ipSql).toContain(`COUNT(DISTINCT NULLIF("url", '')) FILTER (WHERE is_w AND status = 404) AS cd_distinct_404`);
+  });
+
+  it("matches High-Scale severity thresholds and unrounded tail_latency ratio and honors end_time", async () => {
+    const env = await handleInsights(
+      {
+        service_id: "svc-1",
+        window_size_hrs: 6,
+        baseline_hours: 24,
+        end_time: "2026-11-24T18:00:00Z",
+      },
+      {
+        now: new Date("2026-11-24T20:00:00Z"),
+        availableColumns: new Set(["url", "elapsed", "city", "country", "status", "ua", "asn", "p_type", "method", "referer"]),
+        availableHistoryHours: 48,
+        windowTotalRequests: 10000,
+        baselineTotalRequests: 40000,
+        urlAggregateRows: [
+          {
+            url: "/wp-content/precious.gif",
+            w_total: 35,
+            b_total: 75,
+            w_lat_total: 35,
+            b_lat_total: 75,
+            w_p99: 242,
+            w_p50: 3,
+            w_p99_raw: 242.1,
+            w_p50_raw: 2.63,
+          },
+        ],
+        ipSecurityRows: [],
+        cityAggregateRows: [
+          { city: "davis", region: "CA", country: "US", w_cnt: 1888, b_cnt: 3119, w_errors_4xx: 1088, b_errors_4xx: 168 },
+          { city: "council bluffs", region: "IA", country: "US", w_cnt: 17180, b_cnt: 0, w_errors_4xx: 0, b_errors_4xx: 0 },
+          { city: "smallville", region: "KS", country: "US", w_cnt: 12, b_cnt: 0, w_errors_4xx: 0, b_errors_4xx: 0 },
+          { city: "wrexham", region: "WRX", country: "GB", w_cnt: 100, b_cnt: 80, w_errors_4xx: 0, b_errors_4xx: 0 },
+        ],
+        dimensionAggregateRows: [
+          { dimension: "ua", ua: "Bot/1", w_cnt: 6000, b_cnt: 10 },
+          { dimension: "ua", ua: "Human/1", w_cnt: 4000, b_cnt: 39990 },
+          { dimension: "country", country: "NZ", w_cnt: 25, b_cnt: 0 },
+          { dimension: "method", method: "POST", w_cnt: 3000, b_cnt: 100 },
+          { dimension: "method", method: "GET", w_cnt: 7000, b_cnt: 39900 },
+        ],
+        asnAggregateRows: [
+          { asn: 64512, w_cnt: 150, b_cnt: 0, w_proxy_total: 0, b_proxy_total: 0, w_hosting: 0, b_hosting: 0 },
+          { asn: 64513, w_cnt: 6000, b_cnt: 100, w_proxy_total: 100, b_proxy_total: 100, w_hosting: 80, b_hosting: 5 },
+        ],
+        geoLatencyRows: [],
+        scalarAggregateRows: [],
+        repeatedPatternsRows: [],
+        repeatedPatternsFpRows: [],
+      },
+    );
+
+    expect(env.window_end).toBe("2026-11-24T18:00:00.000Z");
+
+    const cityErr = env.insights.find((c) => c.id === "city_error_spikes");
+    expect(cityErr?.severity).toBe("critical");
+    expect(cityErr?.items[0].severity).toBe("critical");
+
+    const newCity = env.insights.find((c) => c.id === "new_city_traffic");
+    expect(newCity?.severity).toBe("warning");
+    expect(newCity?.items.find((i) => i.label.includes("council bluffs"))?.severity).toBe("warning");
+    expect(newCity?.items.find((i) => i.label.includes("smallville"))?.severity).toBe("info");
+
+    const tail = env.insights.find((c) => c.id === "tail_latency");
+    expect(tail?.severity).toBe("critical");
+    expect(tail?.items[0].severity).toBe("critical");
+    expect(tail?.items[0].meta.ratio).toBeCloseTo(92.1, 1);
+
+    const citySurges = env.insights.find((c) => c.id === "city_surges");
+    expect(citySurges?.items.find((i) => i.label.includes("wrexham"))?.severity).toBe("info");
+    expect(citySurges?.items.find((i) => i.label.includes("council bluffs"))?.severity).toBe("warning");
+
+    expect(env.insights.find((c) => c.id === "new_country_traffic")?.severity).toBe("warning");
+    expect(env.insights.find((c) => c.id === "new_asn_traffic")?.severity).toBe("warning");
+    expect(env.insights.find((c) => c.id === "ua_monoculture")?.severity).toBe("critical");
+    expect(env.insights.find((c) => c.id === "method_drift")?.severity).toBe("critical");
+    expect(env.insights.find((c) => c.id === "asn_concentration")?.severity).toBe("critical");
+    expect(env.insights.find((c) => c.id === "asn_hosting_shift")?.severity).toBe("critical");
+  });
+
+  it("matches High-Scale meta keys, 15-item cap, and envelope pending/refreshing fields", async () => {
+    const urls = Array.from({ length: 20 }, (_, i) => ({
+      url: `/err/${i}`,
+      w_total: 20 + i,
+      b_total: 100,
+      w_5xx: 10 + i,
+      b_5xx: 0,
+      w_lat_total: 20,
+      b_lat_total: 50,
+      w_p95: 1000,
+      b_p95: 100,
+      w_p99: 2000,
+      w_p50: 100,
+    }));
+    const env = await handleInsights(
+      { service_id: "svc-meta", window_size_hrs: 1, baseline_hours: 24 },
+      {
+        availableColumns: new Set(["url", "status", "elapsed", "ip", "city", "country", "ua", "referer", "method", "p_type", "asn", "pop", "cache", "transport"]),
+        availableHistoryHours: 24,
+        windowTotalRequests: 5000,
+        baselineTotalRequests: 50000,
+        urlAggregateRows: urls,
+        ipSecurityRows: [{ ip: "198.51.100.5", cd_w_404: 50, w_total: 60, cd_distinct_404: 20, cd_b_404: 0 }],
+        cityAggregateRows: [{ city: "austin", region: "TX", country: "US", w_cnt: 50, b_cnt: 100, w_errors_4xx: 30, b_errors_4xx: 1, w_lat_total: 20, b_lat_total: 60, w_p95: 2000, b_p95: 100 }],
+        dimensionAggregateRows: [
+          { dimension: "ua", ua: "Bot/1", w_cnt: 3000, b_cnt: 10 },
+          { dimension: "ua", ua: "Human/1", w_cnt: 2000, b_cnt: 49990 },
+          { dimension: "method", method: "POST", w_cnt: 1500, b_cnt: 50 },
+          { dimension: "method", method: "GET", w_cnt: 3500, b_cnt: 49950 },
+          { dimension: "p_type", p_type: "hosting", w_cnt: 1000, b_cnt: 10 },
+          { dimension: "p_type", p_type: "", w_cnt: 4000, b_cnt: 49990 },
+        ],
+        asnAggregateRows: [{ asn: 64513, w_cnt: 3000, b_cnt: 100, w_proxy_total: 100, b_proxy_total: 100, w_hosting: 80, b_hosting: 5 }],
+        geoLatencyRows: [{ pop: "IAD", w_lat_total: 50, b_lat_total: 100, w_p95: 500, b_p95: 100 }],
+        scalarAggregateRows: [{ w_hits: 10, w_cacheable: 200, b_hits: 300, b_cacheable: 300, w_quic: 10, w_tr_total: 200, b_quic: 150, b_tr_total: 200 }],
+        repeatedPatternsRows: [],
+        repeatedPatternsFpRows: [],
+      },
+    );
+
+    expect(env.pending).toBe(false);
+    expect(env.refreshing).toBe(false);
+    expect(env.insights.find((c) => c.id === "error_spikes")?.items).toHaveLength(15);
+    expect(env.insights.find((c) => c.id === "error_spikes")?.items[0].meta).toMatchObject({
+      requests: expect.any(Number),
+      errors: expect.any(Number),
+    });
+    expect(env.insights.find((c) => c.id === "error_spikes")?.items[0].meta).not.toHaveProperty("window_errors");
+    expect(env.insights.find((c) => c.id === "latency_regression")?.items[0].meta).toMatchObject({
+      regression_ratio: 10,
+      window_requests: 20,
+    });
+    expect(env.insights.find((c) => c.id === "tail_latency")?.items[0].meta).toMatchObject({
+      p99_ms: 2000,
+      p50_ms: 100,
+      ratio: 20,
+      requests: 20,
+    });
+    expect(env.insights.find((c) => c.id === "content_discovery")?.items[0].meta).toMatchObject({
+      requests: 60,
+      not_found: 50,
+      distinct_404_urls: 20,
+    });
+    expect(env.insights.find((c) => c.id === "city_surges")?.items[0].meta).toHaveProperty("spike_ratio");
+    expect(env.insights.find((c) => c.id === "city_error_spikes")?.items[0].meta).toMatchObject({ requests: 50, errors: 30 });
+    expect(env.insights.find((c) => c.id === "city_latency_regressions")?.items[0].meta).toMatchObject({ regression_ratio: 20, requests: 20 });
+    expect(env.insights.find((c) => c.id === "method_drift")?.items[0].meta).toMatchObject({ requests: 1500, method: "POST" });
+    expect(env.insights.find((c) => c.id === "proxy_surge")?.items[0].meta).toMatchObject({ requests: 1000 });
+    expect(env.insights.find((c) => c.id === "asn_hosting_shift")?.items[0].meta).toMatchObject({ window_hosting: 80, window_total: 100, asn: 64513 });
+    expect(env.insights.find((c) => c.id === "pop_latency_regression")?.items[0].meta).toMatchObject({ regression_ratio: 5, window_requests: 50 });
+    expect(env.insights.find((c) => c.id === "cache_hit_cliff")?.items[0].meta).toMatchObject({ window_cacheable: 200, baseline_cacheable: 300 });
+    expect(env.insights.find((c) => c.id === "http3_fallback")?.items[0].meta).toMatchObject({ window_quic: 10, window_total: 200, filters: { transport: "tcp" } });
+  });
+
+  it("evaluates botnet_grouping, cipher_spread, origin_error_rate, origin_ip_failure, waf_signal_spikes, and shield_path_degradation", async () => {
+    const env = await handleInsights(
+      { service_id: "svc-6", window_size_hrs: 1, baseline_hours: 24 },
+      {
+        availableColumns: new Set(["ja3", "ja4", "tls_ciphers_sha", "ost", "oip", "waf", "waf_sig", "waf_resp", "status", "rid", "prid", "edge", "pop", "ottfb"]),
+        availableHistoryHours: 48,
+        windowTotalRequests: 2000,
+        baselineTotalRequests: 48000,
+        fpAggregateRows: [
+          { fp: "t13d_bot_1", cipher: null, w_ips: 60, w_reqs: 300, b_ips: 24 },
+          { fp: null, cipher: "abcdef0123456789", w_ips: 25, w_reqs: 100, b_ips: 24 },
+        ],
+        wafSignalRows: [
+          { signal: "SQLI", w_cnt: 30, b_cnt: 24 },
+          { signal: "BOT-ANALYSIS", w_cnt: 500, b_cnt: 0 },
+        ],
+        originStatusRows: [
+          { status: 502, w_cnt: 120, b_cnt: 100 },
+          { status: 200, w_cnt: 880, b_cnt: 9900 },
+        ],
+        originIpRows: [
+          { oip: "10.0.0.1", requests: 100, ost_5xx: 1 },
+          { oip: "10.0.0.2", requests: 100, ost_5xx: 2 },
+          { oip: "10.0.0.3", requests: 50, ost_5xx: 15 },
+        ],
+        shieldRouteRows: [
+          { edge_pop: "IAD", shield_pop: "DCA", w_cnt: 40, w_p50: 90, b_p50: 25 },
+        ],
+        scalarAggregateRows: [],
+      } as never,
+    );
+
+    const botnet = env.insights.find((c) => c.id === "botnet_grouping")!;
+    expect(botnet.severity).toBe("critical");
+    expect(botnet.items[0]).toMatchObject({ label: "t13d_bot_1", current_val: 60, baseline_val: 24, unit: "distinct IPs", meta: { requests: 300, filters: { ja4: "t13d_bot_1" } } });
+
+    const cipher = env.insights.find((c) => c.id === "cipher_spread")!;
+    expect(cipher.severity).toBe("warning");
+    expect(cipher.items[0]).toMatchObject({ label: "abcdef012345…", current_val: 25, unit: "distinct IPs", meta: { sha: "abcdef0123456789", filters: { tls_ciphers_sha: "abcdef0123456789" } } });
+
+    const waf = env.insights.find((c) => c.id === "waf_signal_spikes")!;
+    expect(waf.severity).toBe("critical");
+    expect(waf.items).toHaveLength(1);
+    expect(waf.items[0]).toMatchObject({ label: "SQLI", current_val: 30, unit: "hits", meta: { filters: { waf_sig_ind: "SQLI" } } });
+
+    const oer = env.insights.find((c) => c.id === "origin_error_rate")!;
+    expect(oer.severity).toBe("critical");
+    expect(oer.items[0]).toMatchObject({ label: "HTTP 502", current_val: 12, unit: "%", meta: { filters: { ost: 502 } } });
+
+    const oip = env.insights.find((c) => c.id === "origin_ip_failure")!;
+    expect(oip.severity).toBe("critical");
+    expect(oip.items[0]).toMatchObject({ label: "10.0.0.3", current_val: 30, baseline_val: 2, unit: "% errors", meta: { requests: 50, filters: { oip: "10.0.0.3" } } });
+
+    const shield = env.insights.find((c) => c.id === "shield_path_degradation")!;
+    expect(shield.severity).toBe("critical");
+    expect(shield.items[0]).toMatchObject({ label: "IAD → DCA", current_val: 90, baseline_val: 25, unit: "ms P50", meta: { requests: 40 } });
+  });
+
+  it("evaluates all 15 newly enabled detectors with High-Scale modal meta shapes and IP PII masking", async () => {
+    const allFields = new Set([...INSIGHT_DEFINITIONS.flatMap((d) => d.required_fields), "edge_sid", "ja3"]);
+    const env = await handleInsights(
+      { service_id: "svc-51", window_size_hrs: 24, baseline_hours: 168 },
+      {
+        maskIps: true,
+        availableColumns: allFields,
+        availableHistoryHours: 168,
+        windowTotalRequests: 10000,
+        baselineTotalRequests: 50000,
+        urlAggregateRows: [
+          {
+            url: "/.env",
+            is_probe: true,
+            w_total: 12,
+            b_total: 0,
+            w_4xx: 12,
+          },
+          {
+            url: "/hero.png",
+            is_img: true,
+            w_total: 4,
+            b_total: 0,
+            img_w_cnt: 4,
+            img_w_bytes: 6 * 1024 * 1024,
+            img_w_avg_bytes: 1.5 * 1024 * 1024,
+            img_w_mobile: 3,
+          },
+          {
+            url: "/ok.png",
+            is_img: true,
+            w_total: 2,
+            b_total: 0,
+            img_w_cnt: 2,
+            img_w_bytes: 200 * 1024,
+            img_w_avg_bytes: 100 * 1024,
+            img_w_mobile: 0,
+          },
+        ],
+        ipSecurityRows: [
+          {
+            ip: "198.51.100.88",
+            w_total: 80,
+            ls_hits: 12,
+            ls_distinct: 10,
+            ls_min_sec: 1000,
+            ls_max_sec: 2200,
+            odc_w_reqs: 60,
+            odc_w_urls: 12,
+            odc_b_reqs: 2,
+            sh_w_sessions: 35,
+            sh_w_reqs: 40,
+            sh_b_sessions: 2,
+            ca_w_cnt: 10,
+            ca_w_max: 600,
+            ca_w_avg: 120,
+            ca_b_p95: 40,
+          },
+        ],
+        fpAggregateRows: [
+          {
+            fp: "t13d_res_proxy",
+            cipher: null,
+            w_ips: 0,
+            w_reqs: 0,
+            b_ips: 0,
+            rfd_w_ips: 45,
+            rfd_w_asns: 12,
+            rfd_w_reqs: 90,
+            rfd_b_ips: 4,
+            rfd_b_asns: 2,
+          },
+        ],
+        wafSignalRows: [],
+        originStatusRows: [],
+        originIpRows: [],
+        shieldRouteRows: [],
+        cityAggregateRows: [],
+        dimensionAggregateRows: [
+          { dimension: "connection_type", c_type: "cellular", c_speed: "4g", w_cnt: 200, b_cnt: 10 },
+          { dimension: "connection_type", c_type: "broadband", c_speed: "100m", w_cnt: 300, b_cnt: 990 },
+        ],
+        asnAggregateRows: [],
+        geoLatencyRows: [
+          { pop: null, server_region: null, metro: 501, w_dr_total: 30, b_dr_total: 80, w_med_dr: 500_000, b_med_dr: 2_500_000 },
+        ],
+        scalarAggregateRows: [],
+        asnMetroRows: [
+          { asn: 7922, metro: 501, w_med: 180, b_med: 40, w_total: 30, b_total: 80 },
+        ],
+        staleBrowserRows: [
+          { label: "Chrome 114", w_reqs: 800, w_ips: 40, b_reqs: 50 },
+        ],
+        crawlerDisparityRows: [
+          {
+            label: "gptbot",
+            sample_ua: "Mozilla/5.0 AppleWebKit/537.36 (compatible; GPTBot/1.0; +https://openai.com/gptbot)",
+            w_crawls: 400,
+            w_referrals: 2,
+            w_bytes: 20_000_000,
+            crawls_per_referral: 200,
+            baseline_crawls_per_referral: 50,
+            bytes_per_referral: 10_000_000,
+            baseline_bytes_per_referral: 1_000_000,
+            bandwidth_share_pct: 12.5,
+          },
+        ],
+        impossibleDistanceRows: [
+          {
+            fp: "t13d_spoof",
+            hits: 5,
+            worst_excess_km: 6200,
+            max_dist_km: 7000,
+            min_allowed_km: 800,
+            pop: "IAD",
+            sample_ip: "203.0.113.55",
+            client_lat: 48.85,
+            client_lon: 2.35,
+            pop_lat: 39.04,
+            pop_lon: -77.49,
+            tcp_rtt: 4000,
+            country: "FR",
+            city: "Paris",
+          },
+        ],
+        repeatedPatternsRows: [
+          {
+            entity: "198.51.100.88",
+            n_gaps: 20,
+            n_events: 21,
+            avg_interval: 30,
+            stddev_interval: 0.2,
+            cv_corr: 0.01,
+            modal_frac: 0.95,
+            distinct_ua: 1,
+            span_s: 600,
+            mode_gap: 30,
+          },
+        ],
+        repeatedPatternsFpRows: [
+          {
+            entity: "t13d_cron",
+            n_gaps: 30,
+            n_events: 31,
+            avg_interval: 10,
+            stddev_interval: 0.1,
+            cv_corr: 0.01,
+            modal_frac: 1.0,
+            distinct_ip: 4,
+            span_s: 300,
+            mode_gap: 10,
+          },
+        ],
+      },
+    );
+
+    const serialized = JSON.stringify(env);
+    expect(serialized).not.toContain("198.51.100.88");
+    expect(serialized).not.toContain("203.0.113.55");
+    expect(env.insights.find((c) => c.id === "new_probe_urls")?.items[0]).toMatchObject({ label: "/.env", severity: "critical" });
+    expect(env.insights.find((c) => c.id === "image_optimization_opportunities")?.items).toHaveLength(1);
+    expect(env.insights.find((c) => c.id === "low_and_slow")?.items[0]).toMatchObject({ label: "198.51.100.xxx", severity: "critical", meta: { distinct_paths: 10 } });
+    expect(env.insights.find((c) => c.id === "orphaned_deep_crawl")?.items[0]).toMatchObject({ label: "198.51.100.xxx", meta: { distinct_urls: 12, requests_per_url: 5, surge_ratio: expect.any(Number) } });
+    expect(env.insights.find((c) => c.id === "session_harvesting")?.items[0]).toMatchObject({ label: "198.51.100.xxx", baseline_label: "baseline sessions", meta: { distinct_sessions: 35, baseline_distinct_sessions: 2 } });
+    expect(env.insights.find((c) => c.id === "connection_abuse")?.items[0]).toMatchObject({ label: "198.51.100.xxx", severity: "critical", meta: { max_conn_reqs: 600 } });
+    expect(env.insights.find((c) => c.id === "residential_fingerprint_dispersion")?.items[0]).toMatchObject({ label: "t13d_res_proxy", severity: "critical", meta: { ja4: "t13d_res_proxy", asns: 12, ips: 45, asn_expansion_ratio: 6 } });
+    expect(env.insights.find((c) => c.id === "connection_type_mix")?.items[0]).toMatchObject({ label: "cellular / 4g", meta: { c_type: "cellular", c_speed: "4g", requests: 200 } });
+    expect(env.insights.find((c) => c.id === "metro_delivery_degradation")?.items[0]).toMatchObject({ label: "DMA 501", severity: "critical", meta: { window_mbps: 4, baseline_mbps: 20 } });
+    expect(env.insights.find((c) => c.id === "asn_metro_performance")?.items[0]).toMatchObject({ label: "AS7922 in DMA 501", severity: "critical", meta: { regression_ratio: 4.5, filters: { asn: 7922, country: "US" } } });
+    expect(env.insights.find((c) => c.id === "stale_browser_version")?.items[0]).toMatchObject({ label: "Chrome 114", severity: "critical", baseline_label: "distinct IPs", meta: { requests: 800, ips: 40, surge_ratio: expect.any(Number) } });
+    expect(env.insights.find((c) => c.id === "crawler_disparity")?.items[0]).toMatchObject({ label: "Openai Crawler", meta: { crawls: 400, referrals: 2, w_bytes: 20_000_000, crawls_per_referral: 200, bandwidth_share_pct: 12.5 } });
+    expect(env.insights.find((c) => c.id === "impossible_distance")?.items[0]).toMatchObject({ label: "t13d_spoof", baseline_label: "max allowed", unit: "km", severity: "critical", meta: { hits: 5, excess_km: 6200, pop: "IAD", sample_ip: "203.0.113.xxx", client_lat: 48.85, pop_lat: 39.04, tcp_rtt: 4000, country: "FR", city: "Paris" } });
+    expect(env.insights.find((c) => c.id === "repeated_patterns")?.items[0]).toMatchObject({ label: "198.51.100.xxx", baseline_label: "jitter (σ)", unit: "s interval", meta: { score: expect.any(Number), cv: 0.01, modal_frac: 0.95, mean_interval_s: 30, stddev_s: 0.2, mode_gap_s: 30, n_gaps: 20, n_events: 21, span_s: 600, distinct_ua: 1 } });
+    expect(env.insights.find((c) => c.id === "repeated_patterns_fp")?.items[0]).toMatchObject({ label: "t13d_cron", baseline_label: "jitter (σ)", unit: "s interval", severity: "critical", meta: { distinct_ip: 4, filters: { ja4: "t13d_cron" } } });
+  });
+});

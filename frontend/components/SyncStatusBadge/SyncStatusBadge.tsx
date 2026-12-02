@@ -26,7 +26,8 @@ import {
   PopoverTrigger,
 } from '@/components/ui/popover'
 import { useServiceStore, useTimezoneStore } from '@/stores/filterStore'
-import { useIsAnalyst, useBootstrap, useMounted } from '@/hooks/useBootstrap'
+import { useIsAnalyst, useBootstrap, useCapabilities, useMounted } from '@/hooks/useBootstrap'
+import { isCloudMode } from '@/lib/cloud-engine/mode'
 import {
   useAdminEventStream,
   useElapsedTime,
@@ -350,10 +351,19 @@ export function SyncStatusBadge() {
 function SyncStatusBadgeInner() {
   const activeServiceId = useServiceStore(s => s.activeServiceId)
   const pathname = usePathname()
+
+  // Bootstrap runs before header queries/streams so `['bootstrap']` is always registered in
+  // QueryClient before `useSyncStatus` inspects its pending/settled state, and provides the
+  // analyst-safe `header_badge` fallback (/api/sync-status is admin-only -> 403 for analysts).
+  const { data: bootstrap } = useBootstrap()
+  const headerBadge = bootstrap?.header_badge
+
   const { data: status } = useSyncStatus()
   const { data: lastSync } = useLastSync()
 
   const isAnalyst = useIsAnalyst()
+  const capabilities = useCapabilities()
+  const cloudMode = capabilities.edition === 'cloud' || isCloudMode()
 
   // /share-login is the anonymous landing for unauthenticated remote
   // visitors. The header still mounts during the redirect window, but
@@ -376,7 +386,7 @@ function SyncStatusBadgeInner() {
   // Mounted in the always-present header so the channels stay open across
   // navigation; /logs + /admin read from the warm cache for free.
   // The analyst path keeps its own single projected stream (log-extents).
-  useHeaderBadgeStream(streamsEnabled && isAnalyst)
+  useHeaderBadgeStream(streamsEnabled && (isAnalyst || cloudMode))
 
   // system-metrics only feeds the admin-overview cards (SystemHealthCard,
   // OperationsOverview teasers, MetadataStorageCard, SystemStatus) — add it
@@ -395,16 +405,6 @@ function SyncStatusBadgeInner() {
     return ch
   }, [adminPageMounted, sharePageMounted])
   useAdminEventStream(streamsEnabled && !isAnalyst, adminChannels)
-
-  // Bootstrap fallback for analyst sessions — /api/sync-status is
-  // admin-only (RemoteAccessMiddleware blocks analysts → 403), so
-  // useSyncStatus returns no data for them. Bootstrap exposes an
-  // analyst-safe `header_badge` with the two fields this badge
-  // renders so analysts see Latest Log / Total Logs the same way
-  // admins do. Refreshes at bootstrap's 5-min staleTime — fine for an
-  // at-a-glance header.
-  const { data: bootstrap } = useBootstrap()
-  const headerBadge = bootstrap?.header_badge
 
   // a11y (WCAG 4.1.2): announce sync state transitions to screen readers
   // via an sr-only role="status" live region. We only fire on actual
@@ -448,7 +448,12 @@ function SyncStatusBadgeInner() {
   const requestLatestLogAt = snapshot?.request !== undefined
     ? requestMetrics?.latest_log_at ?? null
     : snapshot?.latest_log_at ?? null
-  const requestLastSyncAt = lastSync?.started_at ?? requestMetrics?.last_sync_at ?? null
+  const requestLastSyncAt =
+    lastSync?.started_at && requestMetrics?.last_sync_at
+      ? (toUTCDate(requestMetrics.last_sync_at).getTime() >= toUTCDate(lastSync.started_at).getTime()
+          ? requestMetrics.last_sync_at
+          : lastSync.started_at)
+      : (requestMetrics?.last_sync_at ?? lastSync?.started_at ?? null)
 
   const renderStreamRow = (
     label: string,
@@ -503,6 +508,9 @@ function SyncStatusBadgeInner() {
     )
   }
 
+  const lastTickAt = (snapshot as { last_tick_at?: string | null } | undefined)?.last_tick_at ?? null
+  const clockIntervalS = (snapshot as { clock_interval_s?: number | null } | undefined)?.clock_interval_s ?? null
+
   return (
     <div className="hidden md:flex flex-col gap-0.5 min-w-[409px] mr-2 animate-in fade-in zoom-in-95">
       <div className="flex flex-col gap-0.5">
@@ -511,7 +519,7 @@ function SyncStatusBadgeInner() {
           'REQUEST',
           requestLatestLogAt,
           requestTotal,
-          requestLastSyncAt,
+          requestLastSyncAt ?? lastTickAt,
           lastSync?.status === 'running',
           lastSync?.started_at,
         )}
@@ -521,9 +529,14 @@ function SyncStatusBadgeInner() {
           'RUM',
           rumMetrics?.latest_log_at,
           rumMetrics?.total_rows,
-          rumMetrics?.last_sync_at,
+          rumMetrics?.last_sync_at ?? lastTickAt,
         )}
       </div>
+      {clockIntervalS != null && (
+        <span className="sr-only" data-clock-interval={clockIntervalS}>
+          Autonomous clock interval: {clockIntervalS}s
+        </span>
+      )}
 
       {/* a11y: sr-only live region for screen readers */}
       <span role="status" aria-live="polite" className="sr-only">

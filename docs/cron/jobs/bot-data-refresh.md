@@ -1,5 +1,7 @@
 # Background Job Specification: `bot_data_refresh`
 
+> **Edition Availability:** **High-Scale only** (runtime HTTP feed sync + `data/cache/bot_sources/`). Cloud Serverless ships a build-time generated bot seed (`frontend/lib/cloud-engine/bots/well-known-bots.generated.ts` built from `backend/utils/well_known_bots_seed.json`) for in-browser UA classification (`docs/pages/security.md`).
+
 ## 1. Overview & Objectives
 - **Job Identifier:** `bot_data_refresh`
 - **Category:** Threat Intelligence & Verified Bot Registry Synchronization
@@ -11,17 +13,16 @@
 ## 2. Scheduling & Cadence
 - **Trigger Type:** Cron trigger (`cron`)
 - **Default Schedule:** Daily at 02:00 UTC (`hour=2, minute=0`).
-- **Scope:** Process-global singleton job registered on the Scheduler (`system_jobs`).
+- **Scope:** Process-global singleton job registered on the Scheduler (`maintenance` executor pool; tracked in in-memory `lifecycle._status`, not PostgreSQL `cron_runs`).
 - **Jitter & Misfire Policy:**
   - `max_instances=1`, `coalesce=True`, `misfire_grace_time=3600s`.
 
 ---
 
 ## 3. Architecture Execution Matrix
-| Architecture / Mode | Execution Engine | Data Path | Concurrency & Locks |
+| Component | Execution Engine | Data Path | Concurrency & Locks |
 |---|---|---|---|
-| **Standard Mode (`DEPLOYMENT_MODE=standard`)** | APScheduler (In-Process Web Pod) | Fetches public HTTP/JSON feeds, normalizes format, writes to `data/cache/bot_sources/{source_id}.json`. | Local in-process locks (`_matcher_lock`, `_source_cache_lock`). Gated by `FLA_DEV_NO_CRONS=1` (outbound HTTP suppressed). |
-| **High-Scale Mode (`DEPLOYMENT_MODE=high_scale`)** | Pod APScheduler (Web Pod Only) | Fetches feeds and populates local bot cache on web serving pods. | Process-global singleton; never scheduled to Celery workers. |
+| **Unified ClickHouse Architecture** | APScheduler (Backend Pod) | Fetches public HTTP/JSON feeds, normalizes format, writes to `data/cache/bot_sources/{source_id}.json`. | Local in-process locks (`_matcher_lock`, `_source_cache_lock`). Gated by `FLA_DEV_NO_CRONS=1` (outbound HTTP suppressed). |
 
 ---
 
@@ -66,11 +67,11 @@
 ---
 
 ## 6. Telemetry, Timing & Query Audit Contract
-- **100% Query & API Call Capture:**
+- **Instrumentation to verify:**
   - **HTTP Feed Calls:** Outbound HTTP request status and exceptions logged with source ID.
   - **Zero FOS Calls:** Strictly external HTTP feeds and local JSON cache; zero cloud FOS calls.
-- **Timing & Resource Budgets:**
-  - Full refresh runtime: < 10.0s total across all enabled feeds.
+- **Verification targets:**
+  - Measure full-refresh runtime in the target deployment; enabled feed count and upstream latency determine wall-clock time.
   - Wall-clock runtime captured in `system_jobs._status["bot_data_refresh"]["duration_s"]`.
 - **Audit Checklist:**
   - Verify failed individual feeds do not corrupt or delete existing cache files on disk.
@@ -102,5 +103,4 @@
 - 3. Unit tests verify `_run_bot_data_refresh` records `error` on total feed failures.
 - 4. Unit tests verify `_run_bot_data_refresh` skips when `FLA_DEV_NO_CRONS=1` is active (`status="skipped"`).
 - 5. Unit tests verify manual `POST /api/admin/bot-sources/refresh` and alias `/api/admin/bots/refresh` endpoints.
-- 7. Unit tests verify atomic file writes, tempfile cleanup on error, and 4-cache invalidation (`_matcher_cache`, `_source_cache`, `_compiled_ip_feeds`, `_version_cache`).
-- 8. Regression suite verifies backward compatibility with existing scheduler tests.
+- 6. Unit tests verify atomic file writes, tempfile cleanup on error, and 4-cache invalidation (`_matcher_cache`, `_source_cache`, `_compiled_ip_feeds`, `_version_cache`).

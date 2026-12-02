@@ -1,23 +1,33 @@
 'use client'
 import React, { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import dynamic from 'next/dynamic'
 import { useRouter } from 'next/navigation'
-import { AlertCircle, Bot, ChevronDown, CloudDownload, Eraser, ExternalLink, Eye, KeyRound, Play, Plus, Settings, Settings2, Trash2 } from 'lucide-react'
-import type { ColumnDef } from '@tanstack/react-table'
+import { AlertCircle, Bot, ChevronDown, Eraser, ExternalLink, Eye, FileJson, KeyRound, Play, Plus, RotateCcw, Settings, Settings2, Trash2 } from 'lucide-react'
+import type { ColumnDef } from '@/lib/table'
 import type { ServiceConfig } from '@/types/api'
-import { adminFetch, client, extractApiError, unwrapClient, queryKeys } from '@/lib/api'
-import { cn, downloadBlob, formatBytes, formatCount, panelDialogContent, panelDialogFooter, panelDialogHeaderSolid } from '@/lib/utils'
-import { useMounted } from '@/hooks/useBootstrap'
+import { client, extractApiError, unwrapClient, queryKeys } from '@/lib/api'
+import { isCloudMode } from '@/lib/cloud-engine/mode'
+import { cn, formatCount, panelDialogContent, panelDialogFooter, panelDialogHeaderSolid } from '@/lib/utils'
+import { formatDuration } from '@/lib/format'
+import { SERVICE_DEFAULTS } from '@/lib/serviceDefaults'
+import { useCapabilities, useMounted } from '@/hooks/useBootstrap'
 import { cronCacheBust } from '@/hooks/useSSE'
 import { useServiceStore } from '@/stores/filterStore'
 import { DataTableReadonly as DataTable } from '@/components/DataTable'
-import { ProvisionWizard } from '@/components/ProvisionWizard/ProvisionWizard'
-import { DeleteDataDialog, TeardownDialog } from '@/components/TeardownDialog'
-import { CronSettingsModal } from '@/components/CronSettingsModal/CronSettingsModal'
-import { LogSettingsModal } from '@/components/LogSettingsModal/LogSettingsModal'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
+
+const ProvisionWizard = dynamic(() => import('@/components/ProvisionWizard/ProvisionWizard').then((m) => m.ProvisionWizard), { ssr: false })
+const RestoreFromFosDialog = dynamic(() => import('@/components/RestoreFromFosDialog').then((m) => m.RestoreFromFosDialog), { ssr: false })
+const DeleteDataDialog = dynamic(() => import('@/components/TeardownDialog').then((m) => m.DeleteDataDialog), { ssr: false })
+const TeardownDialog = dynamic(() => import('@/components/TeardownDialog').then((m) => m.TeardownDialog), { ssr: false })
+const CronSettingsModal = dynamic(() => import('@/components/CronSettingsModal/CronSettingsModal').then((m) => m.CronSettingsModal), { ssr: false })
+const LogSettingsModal = dynamic(() => import('@/components/LogSettingsModal/LogSettingsModal').then((m) => m.LogSettingsModal), { ssr: false })
+const ServiceTerraformDialog = dynamic(() => import('@/components/ServiceTerraformDialog').then((m) => m.ServiceTerraformDialog), { ssr: false })
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { CardHelpButton } from '@/components/ui/confirm-dialog'
+import { AdminServicesTableHelp } from './AdminHelp'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { Input } from '@/components/ui/input'
@@ -26,8 +36,10 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 
 interface ServiceColumnDeps {
   activeServiceId: string | null; switchToService: (id: string) => void; servicesLength: number
+  cloudMode: boolean; ngwafWorkspacesEnabled: boolean
   setCronService: (s: ServiceConfig) => void; setSettingsService: (s: ServiceConfig) => void
   setDeleteDataService: (s: ServiceConfig) => void; setTeardownService: (s: ServiceConfig) => void
+  setTerraformService: (s: ServiceConfig) => void
   openNgwaf: (s: ServiceConfig) => void
   openRum?: (s: ServiceConfig) => void; openCredentials: (s: ServiceConfig) => void
 }
@@ -44,7 +56,7 @@ function MonoExternalCell({ text, href, title }: { text: string; href: string; t
 }
 
 function buildServiceColumns(deps: ServiceColumnDeps): ColumnDef<ServiceConfig>[] {
-  const { activeServiceId, switchToService, servicesLength, setCronService, setSettingsService, setDeleteDataService, setTeardownService, openNgwaf, openRum, openCredentials } = deps
+  const { activeServiceId, switchToService, servicesLength, cloudMode, ngwafWorkspacesEnabled, setCronService, setSettingsService, setDeleteDataService, setTeardownService, setTerraformService, openNgwaf, openRum, openCredentials } = deps
   return [
     {
       accessorKey: 'name', header: 'Service Name', size: 200,
@@ -64,35 +76,31 @@ function buildServiceColumns(deps: ServiceColumnDeps): ColumnDef<ServiceConfig>[
       cell: ({ row }) => <MonoExternalCell text={row.getValue('fos_bucket') as string} href="https://manage.fastly.com/resources/object-storage/buckets" title="View Object Storage in Fastly" />,
     },
     {
-      id: 'local_cache', accessorFn: (row) => row.duckdb_size_bytes, header: 'Local Cache', size: 180,
+      id: 'storage', accessorFn: (row) => row.log_row_count ?? 0, header: 'Storage', size: 180,
       cell: ({ row }) => {
-        const size = row.original.duckdb_size_bytes, files = row.original.cache_file_count || 0, rows = row.original.log_row_count || 0
-        if (!size) return <span className="text-xs text-muted-foreground italic">No cache</span>
+        const rows = row.original.log_row_count || 0
         return (
           <div className="flex flex-col gap-0.5">
-            <span className="font-mono text-xs tabular-nums text-muted-foreground">{formatBytes(size)}</span>
-            <div className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
-              <span className="flex items-center gap-1">
-                {formatCount(files)} file{files === 1 ? '' : 's'}
-                {files > 0 && (
-                  <Button variant="ghost" size="icon" aria-label="Download local cache as ZIP" className="h-4 w-4 p-0 ml-0.5 hover:bg-transparent text-muted-foreground hover:text-primary transition-colors" title="Download local cache as ZIP" onClick={(e) => {
-                    e.stopPropagation(); const sid = row.original.service_id
-                    void adminFetch(`/api/download-all?service_id=${encodeURIComponent(sid)}&include=local`).then(async (res) => { if (res.ok) downloadBlob(await res.blob(), `${sid}_local_cache.zip`) }).catch(() => {})
-                  }}><CloudDownload className="h-3 w-3" /></Button>
-                )}
-              </span>
-              <span>•</span><span>{formatCount(rows)} rows</span>
-            </div>
+            <span className="text-xs font-medium text-foreground">{cloudMode ? 'FOS Parquet' : 'ClickHouse'}</span>
+            {!cloudMode && <span className="text-[10px] text-muted-foreground tabular-nums">{formatCount(rows)} rows</span>}
           </div>
         )
       },
     },
     {
-      id: 'status', accessorFn: (row) => (row.cron_sync?.enabled ? 1 : 0), header: 'Cron Sync', size: 140,
+      id: 'status', accessorFn: (row) => (row.cron_sync?.enabled ? 1 : 0), header: cloudMode ? 'Edge Clock' : 'Cron Sync', size: 140,
       cell: ({ row: { original: service } }) => (
         <div className="flex items-center gap-2">
-          {service.cron_sync?.enabled ? <Badge variant="success" className="shadow-none px-1.5 py-0 uppercase text-[10px] font-bold">Enabled</Badge> : <Badge variant="secondary" className="px-1.5 py-0 shadow-none uppercase text-[10px] font-bold">Disabled</Badge>}
-          <Button variant="ghost" size="icon" aria-label="Cron sync settings" className="h-6 w-6 hover:bg-muted cursor-pointer" onClick={() => setCronService(service)} title="Cron Sync Settings"><Settings className="h-3 w-3 text-muted-foreground" /></Button>
+          {cloudMode ? (
+            <Badge variant="success" className="shadow-none px-1.5 py-0 uppercase text-[10px] font-bold" title="Ingest runs once per log period">
+              {formatDuration(Number(service.log_period) || SERVICE_DEFAULTS.logPeriodSeconds)} Tick
+            </Badge>
+          ) : (
+            <>
+              {service.cron_sync?.enabled ? <Badge variant="success" className="shadow-none px-1.5 py-0 uppercase text-[10px] font-bold">Enabled</Badge> : <Badge variant="secondary" className="px-1.5 py-0 shadow-none uppercase text-[10px] font-bold">Disabled</Badge>}
+              <Button variant="ghost" size="icon" aria-label="Cron sync settings" className="h-6 w-6 hover:bg-muted cursor-pointer" onClick={() => setCronService(service)} title="Cron Sync Settings"><Settings className="h-3 w-3 text-muted-foreground" /></Button>
+            </>
+          )}
         </div>
       ),
     },
@@ -107,9 +115,10 @@ function buildServiceColumns(deps: ServiceColumnDeps): ColumnDef<ServiceConfig>[
               <DropdownMenuContent align="end" className="w-52">
                 {isActive && <DropdownMenuItem disabled><Play className="mr-2 h-4 w-4" /> Active Service</DropdownMenuItem>}
                 <DropdownMenuItem onClick={() => setSettingsService(service)}><Settings2 className="mr-2 h-4 w-4" /> Log Settings</DropdownMenuItem>
+                <DropdownMenuItem onClick={() => setTerraformService(service)}><FileJson className="mr-2 h-4 w-4" /> View Terraform</DropdownMenuItem>
                 {openRum && <DropdownMenuItem onClick={() => openRum(service)}><Eye className="mr-2 h-4 w-4" /> RUM Configuration</DropdownMenuItem>}
-                <DropdownMenuItem onClick={() => openNgwaf(service)}><Bot className="mr-2 h-4 w-4" /> NGWAF Config</DropdownMenuItem>
-                <DropdownMenuItem onClick={() => openCredentials(service)}><KeyRound className="mr-2 h-4 w-4" /> Rotate Key</DropdownMenuItem>
+                {ngwafWorkspacesEnabled && <DropdownMenuItem onClick={() => openNgwaf(service)}><Bot className="mr-2 h-4 w-4" /> NGWAF Config</DropdownMenuItem>}
+                {!cloudMode && <DropdownMenuItem onClick={() => openCredentials(service)}><KeyRound className="mr-2 h-4 w-4" /> Rotate Key</DropdownMenuItem>}
                 <DropdownMenuSeparator />
                 <DropdownMenuItem className="text-destructive focus:text-destructive focus:bg-destructive/10" onClick={() => setDeleteDataService(service)}><Eraser className="mr-2 h-4 w-4" /> Delete Data</DropdownMenuItem>
                 <DropdownMenuItem className="text-destructive focus:text-destructive focus:bg-destructive/10" onClick={() => setTeardownService(service)}><Trash2 className="mr-2 h-4 w-4" /> Teardown Service</DropdownMenuItem>
@@ -128,13 +137,10 @@ function CredentialsDialog(props: CredentialsDialogProps) {
   return <CredentialsDialogBody key={props.service?.service_id ?? ''} {...props} />
 }
 function CredentialsDialogBody({ service, onClose }: CredentialsDialogProps) {
-  const [credMode, setCredMode] = useState<'token' | 'manual'>('token')
   const [credApiToken, setCredApiToken] = useState('')
-  const [credAccessKey, setCredAccessKey] = useState('')
-  const [credSecretKey, setCredSecretKey] = useState('')
   const credentialsMutation = useMutation({
-    mutationFn: async ({ service_id, payload }: { service_id: string; payload: { api_token: string } | { access_key: string; secret_key: string } }) =>
-      unwrapClient(client.PATCH('/api/services/{service_id}/credentials', { params: { path: { service_id } }, body: { api_token: '', access_key: '', secret_key: '', ...payload } })),
+    mutationFn: async ({ service_id, payload }: { service_id: string; payload: { api_token: string } }) =>
+      unwrapClient(client.PATCH('/api/services/{service_id}/credentials', { params: { path: { service_id } }, body: payload })),
     onSuccess: () => onClose(),
   })
   const handleClose = () => { onClose(); credentialsMutation.reset() }
@@ -144,52 +150,27 @@ function CredentialsDialogBody({ service, onClose }: CredentialsDialogProps) {
         <DialogHeader className={panelDialogHeaderSolid}>
           <DialogTitle>Rotate FOS Credentials</DialogTitle>
           <DialogDescription>
-            Replace the Fastly Object Storage access key for <strong>{service?.name}</strong>.
-            {' Use your Fastly API token to auto-generate a new key, or enter one manually.'}
+            Replace the Fastly Object Storage access key for <strong>{service?.name}</strong> using your Fastly API token.
           </DialogDescription>
         </DialogHeader>
         <div className="px-6 py-4 space-y-4 overflow-y-auto flex-1">
-          {(
-            <div className="flex rounded-md border overflow-hidden text-xs font-semibold">
-              {(['token', 'manual'] as const).map((m) => (
-                <button key={m} type="button" className={`flex-1 py-1.5 transition-colors ${credMode === m ? 'bg-primary text-primary-foreground' : 'hover:bg-muted text-muted-foreground'}`} onClick={() => { setCredMode(m); credentialsMutation.reset() }}>
-                  {m === 'token' ? 'Auto (API Token)' : 'Manual'}
-                </button>
-              ))}
-            </div>
-          )}
-          {credMode === 'token' && (
-            <div className="space-y-1.5">
-              <Label htmlFor="cred-api-token" className="text-sm">Fastly API Token</Label>
-              <p className="text-xs text-muted-foreground">A new <code>read-write-objects</code> FOS key will be created for this bucket. The old key will be deleted automatically.</p>
-              <Input id="cred-api-token" type="password" placeholder="Fastly API token" value={credApiToken} onChange={(e) => setCredApiToken(e.target.value)} className="font-mono text-sm" />
-            </div>
-          )}
-          {credMode === 'manual' && (
-            <>
-              <div className="space-y-1.5">
-                <Label htmlFor="cred-access-key" className="text-sm">Access Key ID</Label>
-                <Input id="cred-access-key" placeholder="FOS access key ID" value={credAccessKey} onChange={(e) => setCredAccessKey(e.target.value)} className="font-mono text-sm" />
-              </div>
-              <div className="space-y-1.5">
-                <Label htmlFor="cred-secret-key" className="text-sm">Secret Access Key</Label>
-                <Input id="cred-secret-key" type="password" placeholder="FOS secret access key" value={credSecretKey} onChange={(e) => setCredSecretKey(e.target.value)} className="font-mono text-sm" />
-              </div>
-            </>
-          )}
+          <div className="space-y-1.5">
+            <Label htmlFor="cred-api-token" className="text-sm">Fastly API Token</Label>
+            <p className="text-xs text-muted-foreground">A new <code>read-write-objects</code> FOS key will be created for this bucket. The old key will be deleted automatically.</p>
+            <Input id="cred-api-token" type="password" placeholder="Fastly API token" value={credApiToken} onChange={(e) => setCredApiToken(e.target.value)} className="font-mono text-sm" />
+          </div>
           {credentialsMutation.isError && <p className="text-sm text-destructive">{credentialsMutation.error?.message ?? 'Failed to update credentials.'}</p>}
         </div>
         <DialogFooter className={panelDialogFooter}>
           <Button variant="outline" onClick={handleClose}>Cancel</Button>
           <Button
-            disabled={credentialsMutation.isPending || (credMode === 'token' ? !credApiToken : !credAccessKey || !credSecretKey)}
+            disabled={credentialsMutation.isPending || !credApiToken}
             onClick={() => {
               if (!service) return
-              const payload = credMode === 'token' ? { api_token: credApiToken } : { access_key: credAccessKey, secret_key: credSecretKey }
-              credentialsMutation.mutate({ service_id: service.service_id, payload })
+              credentialsMutation.mutate({ service_id: service.service_id, payload: { api_token: credApiToken } })
             }}
           >
-            {credentialsMutation.isPending ? (credMode === 'token' ? 'Creating key…' : 'Validating…') : (credMode === 'token' ? 'Rotate Key' : 'Save Credentials')}
+            {credentialsMutation.isPending ? 'Creating key…' : 'Rotate Key'}
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -220,7 +201,11 @@ function NgwafDialogBody({ service, onClose }: NgwafDialogProps) {
   const saveWorkspaceMutation = useMutation({
     mutationFn: async ({ serviceId, token, workspaceId }: { serviceId: string; token: string; workspaceId: string | null }) =>
       unwrapClient(client.PATCH('/api/provision/services/{service_id}/ngwaf-workspace', { params: { path: { service_id: serviceId } }, headers: { Authorization: `Bearer ${token}` }, body: { ngwaf_workspace_id: workspaceId } })),
-    onSuccess: () => { setNgwafSaved(true); queryClient.invalidateQueries({ queryKey: queryKeys.services() }) },
+    onSuccess: () => {
+      setNgwafSaved(true)
+      queryClient.invalidateQueries({ queryKey: queryKeys.services() })
+      queryClient.invalidateQueries({ queryKey: queryKeys.bootstrap() })
+    },
     onError: (e) => setNgwafFetchError(extractApiError(e) || 'Failed to save'),
   })
   const ngwafFetching = fetchWorkspacesMutation.isPending, ngwafSaving = saveWorkspaceMutation.isPending
@@ -283,8 +268,12 @@ export function ServicesTable() {
   const [teardownService, setTeardownService] = useState<ServiceConfig | null>(null)
   const [deleteDataService, setDeleteDataService] = useState<ServiceConfig | null>(null)
   const [credentialsService, setCredentialsService] = useState<ServiceConfig | null>(null)
+  const [terraformService, setTerraformService] = useState<ServiceConfig | null>(null)
   const [wizardOpen, setWizardOpen] = useState(false)
+  const [restoreOpen, setRestoreOpen] = useState(false)
   const [ngwafService, setNgwafService] = useState<ServiceConfig | null>(null)
+  const capabilities = useCapabilities()
+  const cloudMode = capabilities.edition === 'cloud' || isCloudMode()
 
   const openCredentials = React.useCallback((service: ServiceConfig) => setCredentialsService(service), [])
   const switchToService = React.useCallback((id: string) => {
@@ -307,16 +296,29 @@ export function ServicesTable() {
 
   const columns = React.useMemo(() => buildServiceColumns({
     activeServiceId, switchToService, servicesLength: services?.services?.length || 0,
-    setCronService, setSettingsService, setDeleteDataService, setTeardownService, openNgwaf: setNgwafService, openRum, openCredentials,
-  }), [activeServiceId, switchToService, services?.services?.length, openRum, openCredentials])
+    cloudMode, ngwafWorkspacesEnabled: capabilities.ngwaf_workspaces,
+    setCronService, setSettingsService, setDeleteDataService, setTeardownService, setTerraformService, openNgwaf: setNgwafService, openRum, openCredentials,
+  }), [activeServiceId, switchToService, services?.services?.length, cloudMode, capabilities.ngwaf_workspaces, openRum, openCredentials])
 
   return (
     <>
       <div className="space-y-4" data-testid="admin-services-section">
         <div className="flex items-center justify-between gap-4">
           <div className="flex items-center gap-4">
-            <h2 className="text-xl font-semibold tracking-tight">Service Management</h2>
-            <Button size="sm" onClick={() => setWizardOpen(true)}><Plus className="h-4 w-4 mr-1" /> Add Service</Button>
+            <div className="flex items-center gap-1.5">
+              <h2 className="text-xl font-semibold tracking-tight">Service Management</h2>
+              <CardHelpButton title="Service Management" label="About services">
+                <AdminServicesTableHelp />
+              </CardHelpButton>
+            </div>
+            {(!cloudMode || (services?.services?.length ?? 0) === 0) && (
+              <div className="flex items-center gap-2">
+                <Button size="sm" onClick={() => setWizardOpen(true)}><Plus className="h-4 w-4 mr-1" /> Add Service</Button>
+                <Button size="sm" variant="outline" data-testid="restore-from-fos-btn" onClick={() => setRestoreOpen(true)}>
+                  <RotateCcw className="h-4 w-4 mr-1" /> {cloudMode ? 'Recover from FOS' : 'Restore from FOS'}
+                </Button>
+              </div>
+            )}
           </div>
           <Button size="sm" variant="outline" data-testid="admin-overview-refresh-btn" onClick={handleRefreshAll} disabled={isFetching}>Refresh Status</Button>
         </div>
@@ -329,18 +331,33 @@ export function ServicesTable() {
           </Alert>
         )}
         <div data-testid="services-table-container" className={`border rounded-lg bg-card shadow-sm overflow-hidden min-h-[244px] transition-opacity ${isRefreshing ? 'opacity-40 pointer-events-none' : ''}`}>
-          <DataTable columns={columns} data={services?.services || []} isLoading={isLoading} searchKey="name" emptyMessage="No services yet" emptyHint="Add a service to get started." />
+          <DataTable columns={columns} data={services?.services || []} isLoading={isLoading} searchKey="name" emptyMessage="No services yet" emptyHint="Add a service or restore one from Fastly Object Storage." />
         </div>
       </div>
-      <ProvisionWizard open={wizardOpen} onOpenChange={setWizardOpen} />
+      {wizardOpen && <ProvisionWizard open={wizardOpen} onOpenChange={setWizardOpen} />}
+      {restoreOpen && (
+        <RestoreFromFosDialog
+          open={restoreOpen}
+          onOpenChange={setRestoreOpen}
+          onRestored={(id) => {
+            setRestoreOpen(false)
+            switchToService(id)
+          }}
+        />
+      )}
       {cronService && <CronSettingsModal service={cronService} open={!!cronService} onOpenChange={(open) => !open && setCronService(null)} />}
       {settingsService && <LogSettingsModal service={settingsService} open={!!settingsService} onOpenChange={(open) => !open && setSettingsService(null)} />}
-      <TeardownDialog service={teardownService} open={!!teardownService} onOpenChange={(open) => !open && setTeardownService(null)} onComplete={() => {
-        queryClient.invalidateQueries({ queryKey: queryKeys.services() }); queryClient.invalidateQueries({ queryKey: queryKeys.bootstrap() }); setTeardownService(null)
-      }} />
-      <DeleteDataDialog service={deleteDataService} open={!!deleteDataService} onOpenChange={(open) => !open && setDeleteDataService(null)} onComplete={() => {
-        cronCacheBust(queryClient, deleteDataService?.service_id); queryClient.invalidateQueries({ queryKey: queryKeys.services() }); setDeleteDataService(null)
-      }} />
+      {terraformService && <ServiceTerraformDialog service={terraformService} open={!!terraformService} onOpenChange={(open) => !open && setTerraformService(null)} />}
+      {teardownService && (
+        <TeardownDialog service={teardownService} open={!!teardownService} onOpenChange={(open) => !open && setTeardownService(null)} onComplete={() => {
+          queryClient.invalidateQueries({ queryKey: queryKeys.services() }); queryClient.invalidateQueries({ queryKey: queryKeys.bootstrap() }); setTeardownService(null)
+        }} />
+      )}
+      {deleteDataService && (
+        <DeleteDataDialog service={deleteDataService} open={!!deleteDataService} onOpenChange={(open) => !open && setDeleteDataService(null)} onComplete={() => {
+          cronCacheBust(queryClient, deleteDataService?.service_id); queryClient.invalidateQueries({ queryKey: queryKeys.services() }); setDeleteDataService(null)
+        }} />
+      )}
       <CredentialsDialog service={credentialsService} onClose={() => setCredentialsService(null)} />
       <NgwafDialog service={ngwafService} onClose={() => setNgwafService(null)} />
     </>

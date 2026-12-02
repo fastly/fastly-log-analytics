@@ -1,8 +1,8 @@
 'use client'
 
-import { useState, useCallback, useEffect, useMemo } from 'react'
+import { useState, useCallback, useContext, useEffect, useMemo } from 'react'
 import { usePathname } from 'next/navigation'
-import { useQuery, type UseQueryOptions, type QueryFunctionContext, type QueryKey } from '@tanstack/react-query'
+import { QueryClientContext, useQuery, type UseQueryOptions, type QueryFunctionContext, type QueryKey } from '@tanstack/react-query'
 import { useShallow } from 'zustand/react/shallow'
 import {
   useDebounce,
@@ -12,9 +12,12 @@ import {
   useMounted,
 } from '@/hooks/useBootstrap'
 import { adminJsonResult, client, unwrapClient, queryKeys } from "@/lib/api";
-import { INTERVAL_SECONDS, INTERVALS, historyHoursFromExtents, pickInsightsDefault, quantizeAnchor, resolveRangeWire, _resetUrlHydrationFlag, hydrateFilterStoreFromUrl, rangeLabelToHours, type ChartInterval, type RangeWire, type RangeWireArgs } from "@/lib/utils";
-import { useFilterStore } from '@/stores/filterStore'
+import { buildFiltersPayload } from "@/types/api";
+import { INTERVAL_SECONDS, INTERVALS, historyHoursFromExtents, pickInsightsDefault, quantizeAnchor, resolveRangeWire, _resetUrlHydrationFlag, hydrateFilterStoreFromUrl, normalizeNavPathname, rangeLabelToHours, syncUnfilteredDashboardNavigation, type ChartInterval, type RangeWire, type RangeWireArgs } from "@/lib/utils";
+import { useFilterStore, useServiceStore } from '@/stores/filterStore'
 import type { Simplify, WithRequired, components } from '@/types/api'
+import { measureCloudQuery } from '@/lib/cloud-engine/readiness'
+import { analyticsReportQueryKey } from '@/lib/report-query-key'
 
 export { useDebounce, useFilterPayload, useDebouncedFilterPayload }
 export * from './useDashboardCardDefinitions'
@@ -24,6 +27,7 @@ export * from './useDashboardCardDefinitions'
  */
 export function useFilterUrlWriteback(): void {
   const pathname = usePathname()
+  const queryClient = useContext(QueryClientContext)
   const { startTime, endTime, isAutoRange, relativeRange } = useFilterStore(
     useShallow(state => ({
       startTime: state.startTime,
@@ -39,55 +43,74 @@ export function useFilterUrlWriteback(): void {
     const params = new URLSearchParams(window.location.search)
     const hasUrlRange = Boolean(
       (params.get('range') && rangeLabelToHours(params.get('range')!) !== null) ||
-        (params.get('start_time') && params.get('end_time')),
+        ((params.get('start_time') ?? params.get('start')) && (params.get('end_time') ?? params.get('end'))),
+    )
+    const hasUrlFilters = Boolean(
+      params.get('filters') ||
+        params.get('view') ||
+        Array.from(params.keys()).some((key) => key.startsWith('filter_')),
     )
 
     _resetUrlHydrationFlag()
-    hydrateFilterStoreFromUrl()
+    hydrateFilterStoreFromUrl({ stripCanonicalParams: false })
 
     if (!hasUrlRange) {
       const store = useFilterStore.getState()
       const now = new Date()
       const activeRange = store.relativeRange
+      const hasActiveFilters = hasUrlFilters || store.filters.length > 0 || store.edgeOnly
 
-      if (activeRange) {
+      if (normalizeNavPathname(pathname) === '/dashboard' && !hasActiveFilters) {
+        const activeSid = params.get('service') ?? useServiceStore.getState().activeServiceId
+        syncUnfilteredDashboardNavigation(activeSid, queryClient, { skipIfFreshMs: 2_000, now })
+      } else if (activeRange) {
         const hours = rangeLabelToHours(activeRange)
         if (hours !== null) {
           const start = new Date(now.getTime() - hours * 3600 * 1000).toISOString()
           store.setRelativeRange(activeRange, start, now.toISOString())
         }
-      } else if (store.isAutoRange && (!store.startTime || !store.endTime)) {
-        useFilterStore.setState({
-          startTime: new Date(now.getTime() - 24 * 3600 * 1000).toISOString(),
-          endTime: now.toISOString(),
-        })
+      } else if (store.isAutoRange) {
+        const parsedEnd = Date.parse(store.endTime)
+        if (!store.startTime || !store.endTime || !Number.isFinite(parsedEnd) || Math.abs(now.getTime() - parsedEnd) >= 2_000) {
+          useFilterStore.setState({
+            startTime: new Date(now.getTime() - 24 * 3600 * 1000).toISOString(),
+            endTime: now.toISOString(),
+          })
+        }
       }
     }
-  }, [pathname])
+  }, [pathname, queryClient])
 
   useEffect(() => {
     if (typeof window === 'undefined') return
 
+    // Read the latest filterStore state so a synchronous reset/hydration in the effect above
+    // doesn't trigger a transient replaceState with the outgoing route's stale values.
+    const current = useFilterStore.getState()
+    const liveFilterPayload = buildFiltersPayload(current.filters)
     const url = new URL(window.location.href)
-    if (Object.keys(filterPayload).length > 0) {
-      url.searchParams.set('filters', JSON.stringify(filterPayload))
+    if (Object.keys(liveFilterPayload).length > 0) {
+      url.searchParams.set('filters', JSON.stringify(liveFilterPayload))
     } else {
       url.searchParams.delete('filters')
     }
-    if (relativeRange) {
-      url.searchParams.set('range', relativeRange)
+    if (current.relativeRange) {
+      url.searchParams.set('range', current.relativeRange)
       url.searchParams.delete('start_time')
       url.searchParams.delete('end_time')
-    } else if (!isAutoRange && startTime && endTime) {
-      url.searchParams.set('start_time', startTime)
-      url.searchParams.set('end_time', endTime)
+    } else if (!current.isAutoRange && current.startTime && current.endTime) {
+      url.searchParams.set('start_time', current.startTime)
+      url.searchParams.set('end_time', current.endTime)
       url.searchParams.delete('range')
     } else {
       url.searchParams.delete('start_time')
       url.searchParams.delete('end_time')
       url.searchParams.delete('range')
     }
-    window.history.replaceState({}, '', url.toString())
+    const nextUrl = url.toString()
+    if (nextUrl !== window.location.href) {
+      window.history.replaceState({}, '', nextUrl)
+    }
   }, [filterPayload, startTime, endTime, isAutoRange, relativeRange, pathname])
 }
 
@@ -153,16 +176,25 @@ export function keepPreviousWithinService(currentKey: QueryKey, serviceIdIndex =
 export function useServiceQuery<T>(
   queryKey: unknown[],
   queryFn: (context: QueryFunctionContext) => Promise<T>,
-  options?: Omit<UseQueryOptions<T, Error, T, readonly unknown[]>, 'queryKey' | 'queryFn' | 'placeholderData'>
+  options?: Omit<UseQueryOptions<T, Error, T, readonly unknown[]>, 'queryKey' | 'queryFn' | 'placeholderData'>,
+  serviceIdIndex = 2,
 ) {
   const isReady = useIsDataReady()
-  return useQuery<T, Error, T>({
+  const query = useQuery<T, Error, T>({
     ...options,
     queryKey,
     queryFn,
     enabled: isReady && (options?.enabled ?? true),
-    placeholderData: keepPreviousWithinService(queryKey),
+    placeholderData: keepPreviousWithinService(queryKey, serviceIdIndex),
   })
+  const waitingForDataReady =
+    !isReady &&
+    (options?.enabled === undefined || options.enabled === true) &&
+    query.isPending &&
+    query.data === undefined &&
+    !query.isError
+
+  return waitingForDataReady ? { ...query, isLoading: true } : query
 }
 
 type RumStatusWire = WithRequired<components['schemas']['RumStatusResponse'], 'enabled'>
@@ -182,16 +214,18 @@ export function useRumStatus(
 ) {
   return useQuery<RumStatus | null>({
     queryKey: queryKeys.rumStatus(serviceId),
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       if (!serviceId) return null
       const res = await adminJsonResult<'/api/services/{service_id}/rum/status', RumStatusWire>(
         '/api/services/{service_id}/rum/status',
         `/api/services/${serviceId}/rum/status`,
+        { signal },
       )
-      if (res.status === 403) return { enabled: false, unauthorized: true }
+      if (res.status === 403) return { enabled: false, unauthorized: true, supports_storage_purge: false }
       return res.ok ? res.data : null
     },
     enabled: !!serviceId && enabled,
+    staleTime: refetchInterval ? 0 : 60_000,
     refetchInterval,
   })
 }
@@ -228,18 +262,24 @@ export function useAnalyticsReportQuery<TData>({
   queryOptions,
 }: AnalyticsReportQueryArgs<TData>) {
   const { rangeKey, rangeBody, rangeToken } = resolveRangeWire(range)
-  const queryKey: unknown[] = [
-    ...namespace,
+  const queryKey = analyticsReportQueryKey({
+    namespace,
     serviceId,
-    rangeKey,
-    range.anchor,
+    rangeToken: rangeKey,
+    anchor: range.anchor,
     filterPayload,
-    ...(keyParts ?? []),
-  ]
+    keyParts,
+  })
   return useServiceQuery<TData>(
     queryKey,
-    ({ signal }) => queryFn({ rangeBody, rangeToken, signal }),
+    ({ signal }) => measureCloudQuery(
+      namespace.join('.'),
+      () => queryFn({ rangeBody, rangeToken, signal }),
+      { range: rangeToken, filters: filterPayload, start: range.startTime, end: range.endTime },
+      serviceId,
+    ),
     queryOptions,
+    namespace.length,
   )
 }
 
@@ -345,8 +385,8 @@ export function useInsightsDefaults(
 ): InsightsDefaults {
   const { data } = useQuery({
     queryKey: queryKeys.logExtents(activeServiceId),
-    queryFn: async () => {
-      return await unwrapClient(client.GET('/api/log-extents'))
+    queryFn: async ({ signal }) => {
+      return await unwrapClient(client.GET('/api/log-extents', { signal }))
     },
     enabled: !!activeServiceId,
     staleTime: 60_000,

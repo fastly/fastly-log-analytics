@@ -1,0 +1,97 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="720" viewBox="0 0 1200 720" role="img" aria-labelledby="title description">
+  <title id="title">Collaboration by Fastly Log Analytics edition</title>
+  <desc id="description">High-Scale shares a live HTTPS deployment using passcode or OAuth access. Cloud shares one Fastly Compute install using WebAuthn passkeys and role-scoped browser queries.</desc>
+  <defs>
+    <linearGradient id="background" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0b1424"/>
+      <stop offset="1" stop-color="#18233a"/>
+    </linearGradient>
+    <linearGradient id="highScale" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#28c6d1"/>
+      <stop offset="1" stop-color="#67e8f9"/>
+    </linearGradient>
+    <linearGradient id="cloud" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#a78bfa"/>
+      <stop offset="1" stop-color="#e879f9"/>
+    </linearGradient>
+    <filter id="glow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="7" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <rect width="1200" height="720" rx="28" fill="url(#background)"/>
+  <text x="600" y="72" fill="#f8fafc" font-family="Inter, Arial, sans-serif" font-size="46" font-weight="700" text-anchor="middle">
+    Collaborate by Edition
+  </text>
+  <text x="600" y="108" fill="#a9b5c8" font-family="Inter, Arial, sans-serif" font-size="20" text-anchor="middle">
+    Both paths share the live product. Analysts never receive Fastly Object Storage credentials.
+  </text>
+
+  <rect x="48" y="142" width="536" height="530" rx="24" fill="#101c2f" stroke="#2dd4bf" stroke-width="2"/>
+  <rect x="616" y="142" width="536" height="530" rx="24" fill="#17182f" stroke="#c084fc" stroke-width="2"/>
+
+  <text x="316" y="194" fill="url(#highScale)" font-family="Inter, Arial, sans-serif" font-size="30" font-weight="700" text-anchor="middle">
+    High-Scale: Remote Live Share
+  </text>
+  <text x="884" y="194" fill="url(#cloud)" font-family="Inter, Arial, sans-serif" font-size="30" font-weight="700" text-anchor="middle">
+    Cloud: Shared Compute Install
+  </text>
+
+  <g font-family="Inter, Arial, sans-serif">
+    <rect x="88" y="242" width="160" height="96" rx="16" fill="#17283c" stroke="#67e8f9"/>
+    <text x="168" y="282" fill="#f8fafc" font-size="21" font-weight="700" text-anchor="middle">Admin</text>
+    <text x="168" y="312" fill="#b9c7d8" font-size="16" text-anchor="middle">High-Scale app</text>
+
+    <path d="M258 290 H370" stroke="url(#highScale)" stroke-width="6" stroke-linecap="round" filter="url(#glow)"/>
+    <path d="M358 278 L374 290 L358 302" fill="none" stroke="#67e8f9" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="316" y="267" fill="#9fe7ec" font-size="15" text-anchor="middle">HTTPS</text>
+
+    <rect x="384" y="242" width="160" height="96" rx="16" fill="#17283c" stroke="#67e8f9"/>
+    <text x="464" y="282" fill="#f8fafc" font-size="21" font-weight="700" text-anchor="middle">Analyst</text>
+    <text x="464" y="312" fill="#b9c7d8" font-size="16" text-anchor="middle">Live dashboard</text>
+
+    <circle cx="112" cy="403" r="7" fill="#2dd4bf"/>
+    <text x="132" y="410" fill="#dbe7f3" font-size="18">Passcode or OAuth/OIDC invite</text>
+    <circle cx="112" cy="449" r="7" fill="#2dd4bf"/>
+    <text x="132" y="456" fill="#dbe7f3" font-size="17">Optional IP allowlist, Terms of Service, and IP masking</text>
+    <circle cx="112" cy="495" r="7" fill="#2dd4bf"/>
+    <text x="132" y="502" fill="#dbe7f3" font-size="18">Server-side ClickHouse queries</text>
+    <circle cx="112" cy="541" r="7" fill="#2dd4bf"/>
+    <text x="132" y="548" fill="#dbe7f3" font-size="18">Revoke sessions or sever all access</text>
+
+    <rect x="88" y="590" width="456" height="48" rx="12" fill="#132b34"/>
+    <text x="316" y="621" fill="#a7f3d0" font-size="17" font-weight="700" text-anchor="middle">
+      One live High-Scale deployment behind your HTTPS endpoint
+    </text>
+
+    <rect x="656" y="242" width="160" height="96" rx="16" fill="#24203c" stroke="#d8b4fe"/>
+    <text x="736" y="282" fill="#f8fafc" font-size="21" font-weight="700" text-anchor="middle">Admin</text>
+    <text x="736" y="312" fill="#cfc8df" font-size="16" text-anchor="middle">Passkey invite</text>
+
+    <path d="M826 290 H938" stroke="url(#cloud)" stroke-width="6" stroke-linecap="round" filter="url(#glow)"/>
+    <path d="M926 278 L942 290 L926 302" fill="none" stroke="#e879f9" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="884" y="267" fill="#e9b5f5" font-size="15" text-anchor="middle">WebAuthn</text>
+
+    <rect x="952" y="242" width="160" height="96" rx="16" fill="#24203c" stroke="#d8b4fe"/>
+    <text x="1032" y="282" fill="#f8fafc" font-size="21" font-weight="700" text-anchor="middle">Analyst</text>
+    <text x="1032" y="312" fill="#cfc8df" font-size="16" text-anchor="middle">Cloud dashboard</text>
+
+    <circle cx="680" cy="403" r="7" fill="#c084fc"/>
+    <text x="700" y="410" fill="#e8e1f3" font-size="18">Admin, analyst, or analyst_masked role</text>
+    <circle cx="680" cy="449" r="7" fill="#c084fc"/>
+    <text x="700" y="456" fill="#e8e1f3" font-size="18">WebAuthn passkey sign-in</text>
+    <circle cx="680" cy="495" r="7" fill="#c084fc"/>
+    <text x="700" y="502" fill="#e8e1f3" font-size="18">DuckDB-WASM queries in the browser</text>
+    <circle cx="680" cy="541" r="7" fill="#c084fc"/>
+    <text x="700" y="548" fill="#e8e1f3" font-size="18">Short-lived signed CDN access cookies</text>
+
+    <rect x="656" y="590" width="456" height="48" rx="12" fill="#2c1f3a"/>
+    <text x="884" y="621" fill="#f0c4fc" font-size="17" font-weight="700" text-anchor="middle">
+      One Cloud install shared through role-scoped passkeys
+    </text>
+  </g>
+</svg>

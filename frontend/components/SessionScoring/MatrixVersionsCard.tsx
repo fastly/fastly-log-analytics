@@ -2,7 +2,7 @@
 
 import React from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { ColumnDef } from '@tanstack/react-table'
+import type { ColumnDef } from '@/lib/table'
 import { History, Info, RotateCcw } from 'lucide-react'
 import { AnalyticsCard, CardErrorState } from '@/components/AnalyticsCard'
 import { DataTableReadonly } from '@/components/DataTable'
@@ -10,7 +10,7 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { SkeletonGrid } from '@/components/ui/skeleton'
-import { client, unwrapClient } from '@/lib/api'
+import { client, queryKeys, unwrapClient } from '@/lib/api'
 import { formatBytes, formatDeterministicUTC } from '@/lib/utils'
 import type { components } from '@/types/api'
 import { MatrixHistoryHelp } from './help-content'
@@ -33,7 +33,7 @@ export function MatrixVersionsCard({ serviceId }: { serviceId: string }) {
   const [restoreResult, setRestoreResult] = React.useState<RestoreResponse | null>(null)
 
   const { data, isLoading, isFetching, isError, error } = useScoringQuery(
-    ['scoring-matrix-versions', serviceId],
+    queryKeys.scoring.matrixVersions(serviceId),
     () =>
       client.GET('/api/services/{service_id}/scoring/matrix-versions', {
         params: { path: { service_id: serviceId } },

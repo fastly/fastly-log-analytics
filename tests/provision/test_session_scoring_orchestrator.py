@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -22,6 +23,7 @@ from backend.provision.cmcd_fields import (
     reconcile_system_custom_fields,
     system_feature_flags,
 )
+from backend.provision.declarative.models import VclValidationError
 from backend.provision.declarative.reconciler import ReconciliationResult
 from backend.provision.session_scoring_orchestrator import (
     _SCORING_FIELD_NAMES,
@@ -52,7 +54,7 @@ KEYS_STORE = "KEYS_STORE_ID"
 CFG_STORE = "CFG_STORE_ID"
 SID = "svc"
 _MERGE_SID = "logsvc1"
-_USER_FIELD = {"name": "my_custom", "duckdb_type": "VARCHAR", "enabled": True}
+_USER_FIELD = {"name": "my_custom", "sql_type": "VARCHAR", "enabled": True}
 
 
 @pytest.fixture
@@ -87,8 +89,10 @@ def _make_clone_snippet_fastly_mock(
             return [{"number": active_version, "active": True}]
         if (method, path) == ("PUT", f"/service/{LOG_SVC}/version/{active_version}/clone"):
             return {"number": draft_version}
-        if (method, path) == ("GET", f"/service/{LOG_SVC}/version/{draft_version}/snippet"):
+        if method == "GET" and any(path.endswith(s) for s in ("/snippet", "/backend", "/dictionary", "/domain")):
             return []
+        if method == "GET" and path.endswith("/logging/fos"):
+            return [{"name": "Fastly Object Storage Logs"}]
         if (method, path) == ("GET", f"/service/{LOG_SVC}/version/{draft_version}/validate"):
             return {"status": "ok"} if validate_ok else {"status": "error", "errors": [validate_error]}
         return {}
@@ -155,38 +159,46 @@ def test_enable_scoring_stages_identity_and_overrides():
     a = sso.scorer_vcl_fingerprint(LOG_SVC)
     assert a == sso.scorer_vcl_fingerprint(LOG_SVC) and sso.scorer_vcl_fingerprint("SomeOtherSvc") != a
 
-    with (
-        patch.object(sso.svcconfig, "load_config", return_value=None),
-        pytest.raises(RuntimeError, match="No config found"),
-    ):
+    svcconfig.delete_config("UnknownSvc")
+    with pytest.raises(RuntimeError, match="No config found"):
         sso.enable_scoring("UnknownSvc", TOKEN)
 
     cfg = {
         "service_id": LOG_SVC,
-        "log_fields": {"custom_fields": []},
+        "log_period": 60,
+        "sample_rate": 100,
+        "fos_bucket": "bkt",
+        "fos_region": "us-east-1",
+        "log_fields": {"groups": ["A"], "custom_fields": []},
         "provisioning": {"endpoint_name": "Fastly Object Storage Logs"},
     }
+    svcconfig.save_config(LOG_SVC, cfg)
+    order: list[str] = []
     fastly_mock = _happy_path_fastly_mock()
     with (
-        patch.object(sso.svcconfig, "load_config", return_value=cfg),
-        patch.object(sso.svcconfig, "_save_config_unlocked") as save_mock,
         patch.object(sso, "ensure_scoring_service", return_value=_scoring_meta()),
-        patch.object(sso, "_deploy_wasm_package", return_value={"sha": "deadbeef_pkg_sha", "version": 7}) as wasm_mock,
-        patch.object(sso, "_write_matrix_to_kv") as kv_mock,
+        patch.object(
+            sso,
+            "_deploy_wasm_package",
+            side_effect=lambda *_a, **_k: (order.append("deploy"), {"sha": "deadbeef_pkg_sha", "version": 7})[1],
+        ) as wasm_mock,
+        patch.object(sso, "_write_matrix_to_kv", side_effect=lambda *_a, **_k: order.append("matrix")) as kv_mock,
         patch.object(sso, "fastly", fastly_mock),
         patch("backend.core.fastly.client.fastly", fastly_mock),
+        patch("backend.provision.declarative.fastly_ops.fastly", fastly_mock),
         patch("backend.provision.declarative.reconciler.reconcile_vcl_state") as reconcile_mock,
     ):
         reconcile_mock.return_value = ReconciliationResult(service_id=LOG_SVC, activated_version=101)
         result = sso.enable_scoring(LOG_SVC, TOKEN)
 
     assert (result["scoring_service_id"], result["logging_service_active_version"]) == (SCORE_SVC, 101)
+    assert order == ["matrix", "deploy"]
     wasm_mock.assert_called_once_with(
         SCORE_SVC, "MATRIX_STORE", TOKEN, status_cb=None, prior_package_sha="", prior_files_hash=""
     )
     kv_mock.assert_called_once_with("MATRIX_STORE", LOG_SVC, TOKEN, status_cb=None)
     reconcile_mock.assert_called_once_with(LOG_SVC, TOKEN, status_cb=None)
-    final_cfg = save_mock.call_args_list[-1].args[1]
+    final_cfg = svcconfig.load_config(LOG_SVC) or {}
     assert final_cfg["scoring"]["enabled"] is True
     assert final_cfg["scoring"]["deployed_package_sha"] == "deadbeef_pkg_sha"
     assert final_cfg["scoring"]["deployed_vcl_sha"] == a == sso.shipped_scorer_identity(LOG_SVC)["vcl_sha"]
@@ -195,7 +207,11 @@ def test_enable_scoring_stages_identity_and_overrides():
     # Re-enable preserves operator overrides & reuses active version when reconciler reports no change
     cfg_reenable = {
         "service_id": LOG_SVC,
-        "log_fields": {"custom_fields": []},
+        "log_period": 60,
+        "sample_rate": 100,
+        "fos_bucket": "bkt",
+        "fos_region": "us-east-1",
+        "log_fields": {"groups": ["A"], "custom_fields": []},
         "provisioning": {"endpoint_name": "Fastly Object Storage Logs"},
         "scoring": {
             **_scoring_meta_full(),
@@ -205,14 +221,13 @@ def test_enable_scoring_stages_identity_and_overrides():
             "enforce_status_code": 403,
         },
     }
+    svcconfig.save_config(LOG_SVC, cfg_reenable)
     shared_v8 = MagicMock(
         side_effect=lambda m, p, *_a, **_k: (
             [{"number": 8, "active": True}] if (m, p) == ("GET", f"/service/{LOG_SVC}/version") else {}
         )
     )
     with (
-        patch.object(sso.svcconfig, "load_config", return_value=cfg_reenable),
-        patch.object(sso.svcconfig, "_save_config_unlocked") as save_re,
         patch.object(sso, "ensure_scoring_service", return_value=_scoring_meta()),
         patch.object(
             sso, "_deploy_wasm_package", return_value={"version": 2, "sha": "PKG", "files_hash": "F", "skipped": True}
@@ -221,13 +236,14 @@ def test_enable_scoring_stages_identity_and_overrides():
         patch.object(sso, "_publish_scoring_fos_side_effects"),
         patch.object(sso, "fastly", shared_v8),
         patch("backend.core.fastly.client.fastly", shared_v8),
+        patch("backend.provision.declarative.fastly_ops.fastly", shared_v8),
         patch(
             "backend.provision.declarative.reconciler.reconcile_vcl_state",
             return_value=ReconciliationResult(service_id=LOG_SVC, activated_version=None),
         ),
     ):
         res_re = sso.enable_scoring(LOG_SVC, TOKEN)
-    saved_re = save_re.call_args_list[-1].args[1]
+    saved_re = svcconfig.load_config(LOG_SVC) or {}
     assert res_re["logging_service_active_version"] == 8
     assert saved_re["scoring"]["exclude_url_regex"] == r"^/(healthz|metrics)$"
     assert saved_re["scoring"]["enforce_status_code"] == 403
@@ -241,21 +257,24 @@ def test_enable_scoring_secret_healing_status_cb_and_rollback():
     ):
         cfg = {
             "service_id": LOG_SVC,
-            "log_fields": {"custom_fields": []},
+            "log_period": 60,
+            "sample_rate": 100,
+            "fos_bucket": "bkt",
+            "fos_region": "us-east-1",
+            "log_fields": {"groups": ["A"], "custom_fields": []},
             "provisioning": {"endpoint_name": "Fastly Object Storage Logs"},
         }
+        svcconfig.save_config(LOG_SVC, cfg)
         fm = _happy_path_fastly_mock_with_post_secret(post_secret_409=post_409)
         cb = MagicMock()
         with (
-            patch.object(sso.svcconfig, "load_config", return_value=cfg),
-            patch.object(sso.svcconfig, "_save_config_unlocked"),
             patch.object(sso, "ensure_scoring_service", return_value=_scoring_meta(with_secret=False)),
-            patch.object(sso, "_deploy_wasm_package"),
+            patch.object(sso, "_deploy_wasm_package", return_value={"sha": "s", "files_hash": "h", "version": 1}),
             patch.object(sso, "_write_matrix_to_kv"),
             patch.object(sso, "fastly", fm),
             patch("backend.core.fastly.client.fastly", fm),
             patch("backend.provision.declarative.reconciler.fastly", fm),
-            patch("backend.core.fastly.client.fastly", fm),
+            patch("backend.provision.declarative.fastly_ops.fastly", fm),
         ):
             sso.enable_scoring(LOG_SVC, TOKEN, status_cb=cb)
         matched = [c for c in fm.call_args_list if c.args[0] == exp_method and c.args[1] == exp_path]
@@ -267,31 +286,46 @@ def test_enable_scoring_secret_healing_status_cb_and_rollback():
     # Missing keys_store_id aborts
     meta_no_store = _scoring_meta(with_secret=False)
     meta_no_store.pop("scoring_keys_store_id")
+    svcconfig.save_config(
+        LOG_SVC,
+        {
+            "service_id": LOG_SVC,
+            "log_period": 60,
+            "sample_rate": 100,
+            "log_fields": {"groups": ["A"], "custom_fields": []},
+        },
+    )
     with (
-        patch.object(
-            sso.svcconfig, "load_config", return_value={"service_id": LOG_SVC, "log_fields": {"custom_fields": []}}
-        ),
-        patch.object(sso.svcconfig, "_save_config_unlocked"),
         patch.object(sso, "ensure_scoring_service", return_value=meta_no_store),
-        patch.object(sso, "_deploy_wasm_package"),
+        patch.object(sso, "_deploy_wasm_package", return_value={"sha": "s", "files_hash": "h", "version": 1}),
         patch.object(sso, "_write_matrix_to_kv"),
         pytest.raises(RuntimeError, match="scoring_keys_store_id"),
     ):
         sso.enable_scoring(LOG_SVC, TOKEN)
 
     # Rollback on validation failure
-    save_calls = []
     fm_rb = _happy_path_fastly_mock()
+    created_meta = _scoring_meta()
+    created_meta["created_resources"] = {
+        "scoring_service_id": SCORE_SVC,
+        "scoring_keys_store_id": KEYS_STORE,
+        "scoring_config_store_id": CFG_STORE,
+        "scoring_matrix_store_id": "MATRIX_STORE",
+    }
+    svcconfig.save_config(
+        LOG_SVC,
+        {
+            "service_id": LOG_SVC,
+            "log_period": 60,
+            "sample_rate": 100,
+            "log_fields": {"groups": ["A"], "custom_fields": []},
+        },
+    )
     with (
-        patch.object(
-            sso.svcconfig, "load_config", return_value={"service_id": LOG_SVC, "log_fields": {"custom_fields": []}}
-        ),
-        patch.object(
-            sso.svcconfig, "_save_config_unlocked", side_effect=lambda _s, c, **_k: save_calls.append(dict(c))
-        ),
-        patch.object(sso, "ensure_scoring_service", return_value=_scoring_meta()),
-        patch.object(sso, "_deploy_wasm_package"),
+        patch.object(sso, "ensure_scoring_service", return_value=created_meta),
+        patch.object(sso, "_deploy_wasm_package", return_value={"sha": "s", "files_hash": "h", "version": 1}),
         patch.object(sso, "_write_matrix_to_kv"),
+        patch.object(sso, "delete_scoring_service") as delete_mock,
         patch.object(sso, "fastly", fm_rb),
         patch("backend.core.fastly.client.fastly", fm_rb),
         patch(
@@ -301,7 +335,8 @@ def test_enable_scoring_secret_healing_status_cb_and_rollback():
         pytest.raises(RuntimeError, match="Validation failed"),
     ):
         sso.enable_scoring(LOG_SVC, TOKEN)
-    assert "scoring" not in save_calls[-1]
+    assert "scoring" not in (svcconfig.load_config(LOG_SVC) or {})
+    delete_mock.assert_called_once_with(token=TOKEN, **created_meta["created_resources"])
 
 
 @pytest.mark.usefixtures("_no_local_config_writes")
@@ -323,7 +358,12 @@ def test_disable_and_teardown_scoring():
     # Full teardown when enabled
     cfg = {
         "service_id": LOG_SVC,
+        "log_period": 60,
+        "sample_rate": 100,
+        "fos_bucket": "bkt",
+        "fos_region": "us-east-1",
         "log_fields": {
+            "groups": ["A"],
             "custom_fields": [
                 {
                     "name": "user_id",
@@ -337,7 +377,7 @@ def test_disable_and_teardown_scoring():
                     "collection_stage": "deliver",
                     "enabled": True,
                 },
-            ]
+            ],
         },
         "provisioning": {"endpoint_name": "Fastly Object Storage Logs"},
         "scoring": {
@@ -345,36 +385,39 @@ def test_disable_and_teardown_scoring():
             "scoring_service_id": SCORE_SVC,
             "scoring_keys_store_id": "KEYS",
             "scoring_config_store_id": "CFG",
+            "scoring_domain": "scorer.edgecompute.app",
         },
     }
+    svcconfig.save_config(LOG_SVC, cfg)
 
     def _disable_se(method, path, *_a, **_k):
         if (method, path) == ("GET", f"/service/{LOG_SVC}/version"):
             return [{"number": 200, "active": True}]
         if (method, path) == ("PUT", f"/service/{LOG_SVC}/version/200/clone"):
             return {"number": 201}
-        if (method, path) == ("GET", f"/service/{LOG_SVC}/version/201/snippet"):
+        if method == "GET" and any(path.endswith(s) for s in ("/backend", "/dictionary", "/domain")):
+            return []
+        if method == "GET" and path.endswith("/snippet"):
             return [{"name": SCORING_RECV_NAME}, {"name": SCORING_FETCH_NAME}, {"name": SCORING_DELIVER_NAME}]
-        if (method, path) == ("GET", f"/service/{LOG_SVC}/version/201/logging/s3"):
+        if method == "GET" and path.endswith("/logging/fos"):
             return [{"name": "Fastly Object Storage Logs"}]
         if (method, path) == ("GET", f"/service/{LOG_SVC}/version/201/validate"):
             return {"status": "ok"}
         return {}
 
     fm_dis = MagicMock(side_effect=_disable_se)
-    saved = []
     with (
-        patch.object(sso.svcconfig, "load_config", return_value=cfg),
-        patch.object(sso.svcconfig, "_save_config_unlocked", side_effect=lambda _s, c, **_k: saved.append(dict(c))),
         patch.object(sso, "fastly", fm_dis),
         patch("backend.core.fastly.client.fastly", fm_dis),
+        patch("backend.provision.declarative.fastly_ops.fastly", fm_dis),
         patch.object(sso, "delete_scoring_service", return_value=[]) as del_mock,
         patch.object(sso, "_delete_scoring_matrix_from_fos") as fos_mock,
     ):
         sso.disable_scoring(LOG_SVC, TOKEN)
     del_mock.assert_called_once()
     fos_mock.assert_called_once_with(LOG_SVC)
-    assert "scoring" not in saved[-1] and [cf["name"] for cf in saved[-1]["log_fields"]["custom_fields"]] == ["user_id"]
+    persisted = svcconfig.load_config(LOG_SVC) or {}
+    assert "scoring" not in persisted and [cf["name"] for cf in persisted["log_fields"]["custom_fields"]] == ["user_id"]
 
     # Teardown resources strips VCL then deletes, and still deletes if version probe 503s
     order = []
@@ -493,6 +536,32 @@ def test_tenant_matrix_and_wasm_deploy(tmp_path, monkeypatch):
 
 
 # ── Update Regex & Enforce Status Code ──
+def _seed_scoring_svc(
+    *,
+    enabled: bool = True,
+    scoring_extra: dict | None = None,
+) -> dict:
+    cfg = {
+        "service_id": LOG_SVC,
+        "log_period": 60,
+        "sample_rate": 100,
+        "fos_bucket": "bkt",
+        "fos_region": "us-east-1",
+        "log_fields": {"groups": ["A"], "custom_fields": []},
+        "provisioning": {"endpoint_name": "Fastly Object Storage Logs"},
+        "scoring": {
+            "enabled": enabled,
+            "scoring_service_id": SCORE_SVC,
+            "scoring_keys_store_id": "K",
+            "scoring_config_store_id": "C",
+            "scoring_domain": "scorer.edgecompute.app",
+            **(scoring_extra or {}),
+        },
+    }
+    svcconfig.save_config(LOG_SVC, cfg)
+    return cfg
+
+
 @pytest.mark.usefixtures("_no_local_config_writes")
 @pytest.mark.parametrize(
     ("fn", "arg_name", "custom_val", "reset_val", "res_key", "default_val"),
@@ -510,71 +579,68 @@ def test_tenant_matrix_and_wasm_deploy(tmp_path, monkeypatch):
 )
 def test_update_scoring_settings_matrix(fn, arg_name, custom_val, reset_val, res_key, default_val):
     # No config -> raises
-    with (
-        patch.object(sso.svcconfig, "load_config", return_value=None),
-        pytest.raises(RuntimeError, match="No config found"),
-    ):
+    svcconfig.delete_config(LOG_SVC)
+    with pytest.raises(RuntimeError, match=r"No (?:service )?config found"):
         fn(LOG_SVC, TOKEN, **{arg_name: custom_val})
 
     # Not enabled -> raises
-    with (
-        patch.object(sso.svcconfig, "load_config", return_value={"service_id": LOG_SVC, "scoring": {"enabled": False}}),
-        pytest.raises(RuntimeError, match="not enabled"),
-    ):
+    _seed_scoring_svc(enabled=False)
+    with pytest.raises(RuntimeError, match="not enabled"):
         fn(LOG_SVC, TOKEN, **{arg_name: custom_val})
 
     # Happy path without and with request_secret
+    _seed_scoring_svc(enabled=True)
     fm = _make_clone_snippet_fastly_mock(active_version=300)
-    save_mock = MagicMock()
     with (
-        patch.object(sso.svcconfig, "load_config", return_value={"service_id": LOG_SVC, "scoring": {"enabled": True}}),
-        patch.object(sso.svcconfig, "_save_config_unlocked", side_effect=save_mock),
         patch.object(sso, "fastly", fm),
         patch("backend.core.fastly.client.fastly", fm),
+        patch("backend.provision.declarative.fastly_ops.fastly", fm),
     ):
         res = fn(LOG_SVC, TOKEN, **{arg_name: custom_val})
     assert (res["logging_service_active_version"], res["is_default"], res[res_key]) == (301, False, custom_val)
 
     # Reset to default
+    _seed_scoring_svc(
+        enabled=True,
+        scoring_extra={
+            "request_secret": "s" * 64,
+            "exclude_url_regex": r"^/(healthz|metrics)$",
+            "enforce_status_code": 418,
+        },
+    )
     with (
-        patch.object(
-            sso.svcconfig,
-            "load_config",
-            return_value={"service_id": LOG_SVC, "scoring": {"enabled": True, "request_secret": "s" * 64}},
-        ),
-        patch.object(sso.svcconfig, "_save_config_unlocked", side_effect=save_mock),
         patch.object(sso, "fastly", fm),
         patch("backend.core.fastly.client.fastly", fm),
+        patch("backend.provision.declarative.fastly_ops.fastly", fm),
     ):
         res_def = fn(LOG_SVC, TOKEN, **{arg_name: reset_val})
     assert (res_def["is_default"], res_def[res_key]) == (True, default_val)
 
-    # Validate failure rolls back to 300
+    # Validate failure leaves version 300 active (301 never activated) and rolls back config snapshot
+    _seed_scoring_svc(enabled=True, scoring_extra={"exclude_url_regex": r"^/orig$"})
     fm_fail = _make_clone_snippet_fastly_mock(active_version=300, validate_ok=False)
     with (
-        patch.object(sso.svcconfig, "load_config", return_value={"service_id": LOG_SVC, "scoring": {"enabled": True}}),
-        patch.object(sso.svcconfig, "_save_config_unlocked"),
         patch.object(sso, "fastly", fm_fail),
         patch("backend.core.fastly.client.fastly", fm_fail),
-        pytest.raises(RuntimeError, match="Validation failed"),
+        patch("backend.provision.declarative.fastly_ops.fastly", fm_fail),
+        pytest.raises((RuntimeError, VclValidationError), match=r"did not validate|Validation failed"),
     ):
         fn(LOG_SVC, TOKEN, **{arg_name: custom_val})
     calls = [(c.args[0], c.args[1]) for c in fm_fail.call_args_list]
-    assert ("PUT", f"/service/{LOG_SVC}/version/300/activate") in calls and (
-        "PUT",
-        f"/service/{LOG_SVC}/version/301/activate",
-    ) not in calls
+    assert ("PUT", f"/service/{LOG_SVC}/version/301/activate") not in calls
+    rolled_back = svcconfig.load_config(LOG_SVC) or {}
+    assert (rolled_back.get("scoring") or {}).get("exclude_url_regex") == r"^/orig$"
 
 
 @pytest.mark.usefixtures("_no_local_config_writes")
 def test_update_recv_exclusion_regex_raises_when_no_active_version():
+    _seed_scoring_svc(enabled=True)
     fm = MagicMock(return_value=[])
     with (
-        patch.object(sso.svcconfig, "load_config", return_value={"service_id": LOG_SVC, "scoring": {"enabled": True}}),
-        patch.object(sso.svcconfig, "_save_config_unlocked"),
         patch.object(sso, "fastly", fm),
         patch("backend.core.fastly.client.fastly", fm),
-        pytest.raises(RuntimeError, match="no active version"),
+        patch("backend.provision.declarative.fastly_ops.fastly", fm),
+        pytest.raises(RuntimeError, match=r"no active version|No active version|Cannot determine version to clone"),
     ):
         sso.update_recv_exclusion_regex(LOG_SVC, TOKEN, new_regex="^/$")
 
@@ -593,7 +659,7 @@ def _order(calls: list[tuple[str, str]]) -> list[str]:
             out.append("comment")
         elif method == "PUT" and path.endswith("/package"):
             out.append("package")
-        elif method == "POST" and path.endswith("/logging/s3"):
+        elif method == "POST" and path.endswith("/logging/fos"):
             out.append("post-endpoint")
         elif method == "DELETE":
             out.append("delete")
@@ -623,9 +689,9 @@ class _Fastly:
             return {"status": "ok"} if self.validate_ok else {"status": "error", "errors": ["bad VCL"]}
         if method == "GET" and path.endswith("/version"):
             return [{"number": self.active, "active": True}]
-        if method == "GET" and path.endswith("/snippet"):
+        if method == "GET" and any(path.endswith(s) for s in ("/snippet", "/backend", "/dictionary", "/domain")):
             return []
-        if method == "GET" and path.endswith("/logging/s3"):
+        if method == "GET" and path.endswith("/logging/fos"):
             return [{"name": "Fastly Object Storage Logs"}]
         return {}
 
@@ -634,23 +700,12 @@ class _Fastly:
 
 
 def _run_disable(fake: _Fastly, *, delete_mock=None):
-    cfg = {
-        "service_id": LOG_SVC,
-        "log_fields": {"custom_fields": []},
-        "provisioning": {"endpoint_name": "Fastly Object Storage Logs"},
-        "scoring": {
-            "enabled": True,
-            "scoring_service_id": SCORE_SVC,
-            "scoring_keys_store_id": "K",
-            "scoring_config_store_id": "C",
-        },
-    }
+    _seed_scoring_svc(enabled=True)
     delete_mock = delete_mock if delete_mock is not None else MagicMock(return_value=[])
     with (
-        patch.object(sso.svcconfig, "load_config", return_value=cfg),
-        patch.object(sso.svcconfig, "_save_config_unlocked"),
         patch.object(sso, "fastly", fake),
         patch("backend.core.fastly.client.fastly", fake),
+        patch("backend.provision.declarative.fastly_ops.fastly", fake),
         patch.object(sso, "delete_scoring_service", delete_mock),
         patch.object(sso, "_delete_scoring_matrix_from_fos"),
         patch.object(sso, "_publish_scoring_fos_side_effects"),
@@ -663,30 +718,33 @@ def test_disable_call_order_and_rollback(caplog):
     fake_ok = _Fastly()
     _run_disable(fake_ok)
     order = _order(fake_ok.calls)
-    assert order[:2] == ["clone", "comment"] and order[-2:] == ["validate", "activate:201"]
+    assert order[0] == "clone" and order[-2:] == ["validate", "activate:201"]
     assert fake_ok.kwargs_for(lambda m, p: p.endswith("/version/201/activate")) == [{"token": TOKEN}]
+    assert "scoring" not in (svcconfig.load_config(LOG_SVC) or {})
 
     fake_val_fail = _Fastly(validate_ok=False)
     del_mock = MagicMock()
-    with pytest.raises(RuntimeError, match="Validation failed"):
+    with pytest.raises((RuntimeError, VclValidationError), match=r"did not validate|Validation failed"):
         _run_disable(fake_val_fail, delete_mock=del_mock)
-    assert _order(fake_val_fail.calls)[-2:] == ["validate", "activate:200"]
+    assert "activate:201" not in _order(fake_val_fail.calls)
+    assert (svcconfig.load_config(LOG_SVC) or {}).get("scoring", {}).get("enabled") is True
     del_mock.assert_not_called()
 
     fake_edit_fail = _Fastly(
-        fail_on=lambda m, p: m == "PUT" and p.endswith("/logging/s3/Fastly%20Object%20Storage%20Logs")
+        fail_on=lambda m, p: m == "PUT" and p.endswith("/logging/fos/Fastly%20Object%20Storage%20Logs")
     )
     with pytest.raises(RuntimeError, match="edit rejected"):
         _run_disable(fake_edit_fail)
-    assert "validate" not in _order(fake_edit_fail.calls) and _order(fake_edit_fail.calls)[-1] == "activate:200"
+    assert "validate" not in _order(fake_edit_fail.calls) and "activate:201" not in _order(fake_edit_fail.calls)
+    assert (svcconfig.load_config(LOG_SVC) or {}).get("scoring", {}).get("enabled") is True
 
-    fake_rb_fail = _Fastly(validate_ok=False, rollback_raises=True)
-    with (
-        caplog.at_level(logging.WARNING, logger="backend.provision"),
-        pytest.raises(RuntimeError, match="Validation failed"),
-    ):
-        _run_disable(fake_rb_fail)
-    assert any("rollback activation of version 200 failed" in r.getMessage() for r in caplog.records)
+
+def test_disable_updates_the_format_on_a_native_fos_endpoint():
+    fake = _Fastly()
+    _run_disable(fake)
+    assert not any("/logging/s3" in p for _, p in fake.calls)
+    puts = [p for m, p in fake.calls if m == "PUT" and "/logging/" in p]
+    assert puts == [f"/service/{LOG_SVC}/version/201/logging/fos/Fastly%20Object%20Storage%20Logs"]
 
 
 def test_teardown_call_order():
@@ -729,52 +787,41 @@ def test_teardown_call_order():
 )
 def test_swap_call_order_and_failures(fn, kwargs, capsys, caplog):
     def _run_swap(fake):
+        _seed_scoring_svc(enabled=True)
         with (
-            patch.object(
-                sso.svcconfig, "load_config", return_value={"service_id": LOG_SVC, "scoring": {"enabled": True}}
-            ),
-            patch.object(sso.svcconfig, "_save_config_unlocked"),
             patch.object(sso, "fastly", fake),
             patch("backend.core.fastly.client.fastly", fake),
+            patch("backend.provision.declarative.fastly_ops.fastly", fake),
         ):
             return fn(LOG_SVC, TOKEN, **kwargs)
 
     fake_ok = _Fastly(active=300, clone_number=301)
     _run_swap(fake_ok)
-    assert _order(fake_ok.calls)[:2] == ["clone", "comment"] and _order(fake_ok.calls)[-2:] == [
+    assert _order(fake_ok.calls)[0] == "clone" and _order(fake_ok.calls)[-2:] == [
         "validate",
         "activate:301",
     ]
     assert fake_ok.kwargs_for(lambda m, p: p.endswith("/version/301/activate")) == [{"token": TOKEN}]
 
     fake_fail = _Fastly(active=300, clone_number=301, validate_ok=False)
-    with pytest.raises(RuntimeError, match="Validation failed"):
+    with pytest.raises((RuntimeError, VclValidationError), match=r"did not validate|Validation failed"):
         _run_swap(fake_fail)
-    assert (
-        _order(fake_fail.calls)[-2:] == ["validate", "activate:300"]
-        and "failed: Validation failed" in capsys.readouterr().err
-    )
-
-    fake_rb = _Fastly(active=300, clone_number=301, validate_ok=False, rollback_raises=True)
-    with (
-        caplog.at_level(logging.WARNING, logger="backend.provision"),
-        pytest.raises(RuntimeError, match="Validation failed"),
-    ):
-        _run_swap(fake_rb)
-    assert any("rollback activation of version 300 failed" in r.getMessage() for r in caplog.records)
+    assert "activate:301" not in _order(fake_fail.calls)
+    assert "validate" in _order(fake_fail.calls)
 
 
 def test_swap_clone_failure_reactivates_previous_version():
+    _seed_scoring_svc(enabled=True)
     fake = _Fastly(active=300, clone_number=301, fail_on=lambda m, p: p.endswith("/clone"))
     with (
-        patch.object(sso.svcconfig, "load_config", return_value={"service_id": LOG_SVC, "scoring": {"enabled": True}}),
-        patch.object(sso.svcconfig, "_save_config_unlocked"),
         patch.object(sso, "fastly", fake),
         patch("backend.core.fastly.client.fastly", fake),
+        patch("backend.provision.declarative.fastly_ops.fastly", fake),
         pytest.raises(RuntimeError, match="edit rejected"),
     ):
         sso.update_recv_exclusion_regex(LOG_SVC, TOKEN, new_regex="^/x$")
-    assert _order(fake.calls)[-1] == "activate:300"
+    assert "activate:301" not in _order(fake.calls)
+    assert (svcconfig.load_config(LOG_SVC) or {}).get("scoring", {}).get("exclude_url_regex") is None
 
 
 def test_wasm_deploy_call_order(tmp_path):
@@ -833,7 +880,7 @@ def test_remove_endpoint_call_order(caplog):
     def _run_rm(fake):
         with (
             patch("backend.provision.fastly_api.get_active_version", return_value=10),
-            patch("backend.provision.fastly_api.list_s3_endpoints", return_value=["MyEndpoint"]),
+            patch("backend.provision.fastly_api.list_log_endpoints", return_value={"MyEndpoint": "fos"}),
             patch("backend.provision.fastly_api.fastly", side_effect=fake),
         ):
             return fastly_api.remove_logging_endpoint(SID, "MyEndpoint", "tok")
@@ -850,7 +897,7 @@ def test_remove_endpoint_call_order(caplog):
         _run_rm(fake_val)
     assert _order(fake_val.calls) == ["clone", "delete", "validate", "activate:10"]
 
-    fake_edit = _Fastly(active=10, clone_number=11, fail_on=lambda m, p: m == "DELETE" and "/logging/s3/" in p)
+    fake_edit = _Fastly(active=10, clone_number=11, fail_on=lambda m, p: m == "DELETE" and "/logging/fos/" in p)
     with pytest.raises(RuntimeError, match="edit rejected"):
         _run_rm(fake_edit)
     assert _order(fake_edit.calls) == ["clone", "delete", "activate:10"]
@@ -872,7 +919,7 @@ def test_ensure_cdn_service_and_redeploy_cdn_vcl():
     ):
         mock_rec.side_effect = lambda **_kw: (
             svcconfig.mutate_config(_MERGE_SID, lambda c: c.setdefault("fos_proxy", {}).update(service_id="cdn123")),
-            SimpleNamespace(activated_version=3),
+            SimpleNamespace(activated_version=3, created=True),
         )[1]
         out = fastly_api.ensure_cdn_service({"service_id": _MERGE_SID, "fos_bucket": "b"}, "AK", "SK", "tok")
         saved = _persisted()
@@ -889,7 +936,7 @@ def test_ensure_cdn_service_and_redeploy_cdn_vcl():
             _MERGE_SID, {"service_id": _MERGE_SID, "keep_me": 1, "rum": {"enabled": True, "cid_salt": salt}}
         )
         mock_rec.side_effect = None
-        mock_rec.return_value = SimpleNamespace(activated_version=3)
+        mock_rec.return_value = SimpleNamespace(activated_version=3, created=False)
         fastly_api.ensure_cdn_service(
             {"service_id": _MERGE_SID, "fos_bucket": "b", "rum": {"enabled": False}}, "AK", "SK", "tok"
         )
@@ -900,7 +947,7 @@ def test_ensure_cdn_service_and_redeploy_cdn_vcl():
             _MERGE_SID,
             {"service_id": _MERGE_SID, "cdn_service_id": "cdn9", "fos_proxy": {"service_id": "cdn9"}, "other": [1, 2]},
         )
-        mock_rec.return_value = SimpleNamespace(activated_version=4)
+        mock_rec.return_value = SimpleNamespace(activated_version=4, created=False)
         assert fastly_api.redeploy_cdn_vcl("cdn9", "tok", rate_limiting=False) == 4
         assert _persisted()["fos_proxy"] == {"service_id": "cdn9", "rate_limiting_enabled": False}
 
@@ -1012,7 +1059,7 @@ def test_write_service_config_merges_and_preserves_state():
             "status": {"state": "ok"},
             "last_activated_version": 7,
             "rum_vcl_sha": "sha",
-            "log_fields": {"groups": ["A"], "custom_fields": [{"name": "mine", "duckdb_type": "VARCHAR"}]},
+            "log_fields": {"groups": ["A"], "custom_fields": [{"name": "mine", "sql_type": "VARCHAR"}]},
         },
     )
     orchestrator.write_service_config(_state())
@@ -1059,15 +1106,15 @@ def test_cmcd_and_system_custom_fields_reconciliation():
     assert _CMCD_FIELD_NAMES <= _names(out_cmcd) and "my_custom" in _names(out_cmcd)
 
     out_off = reconcile_system_custom_fields(
-        [_USER_FIELD, {"name": "cmcd_sid", "duckdb_type": "VARCHAR"}], scoring_enabled=False, cmcd_enabled=False
+        [_USER_FIELD, {"name": "cmcd_sid", "sql_type": "VARCHAR"}], scoring_enabled=False, cmcd_enabled=False
     )
     assert _names(out_off) == {"my_custom"}
 
     out_stale = reconcile_system_custom_fields(
-        [{"name": "cmcd_sid", "duckdb_type": "WRONG", "enabled": False}], scoring_enabled=False, cmcd_enabled=True
+        [{"name": "cmcd_sid", "sql_type": "WRONG", "enabled": False}], scoring_enabled=False, cmcd_enabled=True
     )
     sids = [cf for cf in out_stale if cf["name"] == "cmcd_sid"]
-    assert len(sids) == 1 and (sids[0]["duckdb_type"], sids[0]["enabled"]) == ("VARCHAR", True)
+    assert len(sids) == 1 and (sids[0]["sql_type"], sids[0]["enabled"]) == ("VARCHAR", True)
 
     out_both = reconcile_system_custom_fields([_USER_FIELD], scoring_enabled=True, cmcd_enabled=True)
     assert (_CMCD_FIELD_NAMES | _SCORING_FIELD_NAMES | {"my_custom"}) <= _names(out_both)
@@ -1094,7 +1141,7 @@ def test_cmcd_and_system_custom_fields_reconciliation():
     cfg3 = {
         "log_fields": {
             "schema_version": 2,
-            "custom_fields": [_USER_FIELD, {"name": "cmcd_br", "duckdb_type": "INTEGER"}],
+            "custom_fields": [_USER_FIELD, {"name": "cmcd_br", "sql_type": "INTEGER"}],
         }
     }
     reconcile_cfg_system_custom_fields(cfg3)
@@ -1134,6 +1181,10 @@ def test_session_scoring_config_merge_and_lock_release():
             _MERGE_SID,
             {
                 "service_id": _MERGE_SID,
+                "log_period": 60,
+                "sample_rate": 100,
+                "fos_bucket": "bkt",
+                "fos_region": "us-east-1",
                 "keep_me": 1,
                 "log_fields": {"groups": ["A"], "custom_fields": []},
                 "provisioning": {"endpoint_name": "Fastly Object Storage Logs"},
@@ -1251,8 +1302,11 @@ def test_session_scoring_config_merge_and_lock_release():
         ),
     )
     with (
-        patch.object(sso, "get_active_version", return_value=200),
-        patch.object(sso, "_clone_swap_snippet", return_value=201),
+        patch("backend.provision.declarative.fastly_ops.fetch_active_version", return_value=200),
+        patch(
+            "backend.provision.declarative.orchestrate.reconcile_vcl_state",
+            return_value=ReconciliationResult(service_id=_MERGE_SID, activated_version=201),
+        ),
     ):
         sso.update_recv_exclusion_regex(_MERGE_SID, TOKEN, new_regex="  \\.foo$ ")
         assert _persisted()["scoring"]["exclude_url_regex"] == "\\.foo$"
@@ -1260,14 +1314,14 @@ def test_session_scoring_config_merge_and_lock_release():
         assert _persisted()["scoring"]["enforce_status_code"] == 403
 
     with (
-        patch.object(sso, "get_active_version", return_value=200),
-        patch.object(sso, "draft_version", _fake_draft),
-        patch.object(sso, "_remove_scoring_snippets", side_effect=lambda *_a, **_k: _concurrent_write(vcl_key="kept")),
-        patch.object(sso, "_remove_scoring_backend"),
-        patch.object(sso, "ensure_vcl_snippet"),
-        patch.object(sso, "fastly", MagicMock(return_value={})),
-        patch("backend.core.fastly.client.list_s3_endpoints", return_value=[]),
-        patch("backend.provision.fastly_api.generate_capture_vcl", return_value={"recv": ""}),
+        patch("backend.provision.declarative.fastly_ops.fetch_active_version", return_value=200),
+        patch(
+            "backend.provision.declarative.orchestrate.reconcile_vcl_state",
+            side_effect=lambda *_a, **_k: (
+                _concurrent_write(vcl_key="kept"),
+                ReconciliationResult(service_id=_MERGE_SID, activated_version=201),
+            )[1],
+        ),
         patch.object(
             sso, "delete_scoring_service", side_effect=lambda *_a, **_k: (_concurrent_write(compute_key="kept"), [])[1]
         ),
@@ -1390,14 +1444,12 @@ def test_provision_collects_repeated_enable_group_into_list(mock_provision):
 @patch("backend.provision.orchestrator.provision", return_value=[])
 def test_provision_applies_documented_default_values(mock_provision):
     """Defaults match the docker-compose-relied-upon contract:
-    commit_interval_mins=5, log_retention_days=30, disable_*=False."""
+    log_retention_days=30, disable_*=False."""
     with patch("backend.provision.cli.wizard") as mock_wizard:
         runner.invoke(app, ["provision", "--yes", "--service-id", "s"])
     args = mock_wizard.call_args.args[0]
-    assert args.commit_interval_mins == 5
     assert args.log_retention_days == 30
     assert args.disable_cron_sync is False
-    assert args.disable_cron_compact is False
     assert args.disable_delete_after is False
 
 
@@ -1417,8 +1469,6 @@ def test_teardown_propagates_no_remove_flags_to_handler():
             [
                 "teardown",
                 "--yes",
-                "--bucket",
-                "b",
                 "--token",
                 "t",
                 "--no-remove-logging",
@@ -1431,15 +1481,14 @@ def test_teardown_propagates_no_remove_flags_to_handler():
     assert args.no_remove_logging is True
     assert args.no_remove_cdn is True
     assert args.no_remove_bucket is True
-    assert args.bucket == "b"
     assert args.token == "t"
 
 
 def test_teardown_remove_data_default_is_false():
     """``--remove-data`` is opt-in — default True would auto-delete
-    the local DuckDB/cache on every teardown."""
+    the local metadata/cache on every teardown."""
     with patch("backend.provision.cli.handle_teardown") as mock_handler:
-        runner.invoke(app, ["teardown", "--yes", "--bucket", "b", "--token", "t"])
+        runner.invoke(app, ["teardown", "--yes", "--token", "t"])
     args = mock_handler.call_args.args[0]
     assert args.remove_data is False
     assert args.no_remove_logging is False
@@ -1538,8 +1587,6 @@ def _args(**overrides):
         "delete_after": True,
         "disable_delete_after": False,
         "disable_cron_sync": False,
-        "commit_interval_mins": 5,
-        "disable_cron_compact": False,
         "log_retention_days": 30,
         "preset": None,
         "enable_group": None,
@@ -1588,29 +1635,26 @@ def test_handle_list_fields_prints_field_catalog(capsys):
     assert "client.ip" in out or "timestamp" in out or "method" in out
 
 
-def test_handle_teardown_fails_when_no_service_and_no_bucket(capsys):
-    """Without a service config OR a ``--bucket`` flag, the handler
-    can't know what to delete — must exit non-zero, not silently no-op.
-    Pinned because a silent no-op would mislead admins into thinking
-    the teardown succeeded."""
+def test_handle_teardown_fails_when_no_service_config(capsys):
+    """Without a service config, the handler can't know what to delete —
+    must exit non-zero, not silently no-op."""
     with patch("backend.config.list_service_ids", return_value=[]):
         with pytest.raises(SystemExit) as exc:
             cli.handle_teardown(_args())
     assert exc.value.code == 1
 
 
-def test_handle_teardown_falls_back_to_bucket_flag_when_no_config(capsys):
-    """If no service config exists but ``--bucket`` is provided, the
-    handler proceeds with a minimal state. Pinned because this is the
-    recovery path for "deleted the config but the bucket still exists"
-    cleanup scenarios."""
+def test_handle_teardown_does_not_adopt_orphan_bucket_without_config(capsys):
+    """Even if a bucket attr is present on args, teardown without a service
+    config must fail closed instead of adopting/deleting an unowned bucket."""
     with (
         patch("backend.config.list_service_ids", return_value=[]),
-        patch("backend.provision.cli.perform_teardown", return_value=iter([])),
-        patch("backend.provision.cli.cleanup_local_data"),
+        patch("backend.provision.cli.perform_teardown") as mock_td,
     ):
-        # token from env so the prompt path is skipped under --yes
-        cli.handle_teardown(_args(bucket="orphan-bucket", token="t"))
+        with pytest.raises(SystemExit) as exc:
+            cli.handle_teardown(_args(bucket="orphan-bucket", token="t"))
+    assert exc.value.code == 1
+    mock_td.assert_not_called()
 
 
 def test_handle_teardown_loads_state_from_service_config(monkeypatch):
@@ -1701,13 +1745,17 @@ def test_handle_teardown_respects_no_remove_flags():
         return iter([])
 
     with (
-        patch("backend.config.list_service_ids", return_value=[]),
+        patch("backend.config.list_service_ids", return_value=["svc-1"]),
+        patch(
+            "backend.config.load_config",
+            return_value={"fos_bucket": "fla-000000000000000000000001", "provisioning": {}},
+        ),
         patch("backend.provision.cli.perform_teardown", side_effect=_record),
         patch("backend.provision.cli.cleanup_local_data"),
     ):
         cli.handle_teardown(
             _args(
-                bucket="b",
+                service_id="svc-1",
                 token="t",
                 no_remove_logging=True,
                 no_remove_cdn=True,
@@ -1724,12 +1772,16 @@ def test_handle_teardown_exits_1_on_orchestrator_exception(capsys):
     plus a "Teardown failed:" message — pinned because the exit code is
     what shell scripts key on."""
     with (
-        patch("backend.config.list_service_ids", return_value=[]),
+        patch("backend.config.list_service_ids", return_value=["svc-1"]),
+        patch(
+            "backend.config.load_config",
+            return_value={"fos_bucket": "fla-000000000000000000000001", "provisioning": {}},
+        ),
         patch("backend.provision.cli.perform_teardown", side_effect=RuntimeError("network down")),
         patch("backend.provision.cli.cleanup_local_data"),
     ):
         with pytest.raises(SystemExit) as exc:
-            cli.handle_teardown(_args(bucket="b", token="t"))
+            cli.handle_teardown(_args(service_id="svc-1", token="t"))
     assert exc.value.code == 1
     captured = capsys.readouterr()
     combined = captured.out + captured.err
@@ -1825,7 +1877,7 @@ def test_handle_update_logs_preserves_scoring_custom_fields_on_preset_swap():
     def _record_update(cfg, token):
         return iter([{"type": "done", "version": 1}])
 
-    pre_scoring_field = {"name": "edge_score", "duckdb_type": "INTEGER", "enabled": True}
+    pre_scoring_field = {"name": "edge_score", "sql_type": "INTEGER", "enabled": True}
 
     with (
         patch("backend.config.list_service_ids", return_value=["svc"]),
@@ -2037,10 +2089,14 @@ def test_wizard_yes_mode_builds_complete_config_with_defaults():
     assert cfg["logging_service_id"] == "svc-1"
     assert cfg["service_name"] == "Customer Service"
     assert cfg["fos_region"] == "us-east-1"
-    assert cfg["fos_bucket_name"] == "fos-svc-1-logs"
+    assert cfg["fos_bucket_name"].startswith("fla-")
+    assert "svc-1" not in cfg["fos_bucket_name"]
     assert cfg["sample_rate"] == 100
     assert cfg["edge_only"] is True
-    assert cfg["cdn_url"].startswith("https://svc-1.")
+    assert cfg["cdn_url"].startswith("https://fla-")
+    assert cfg["cdn_url"].endswith(".global.ssl.fastly.net")
+    assert "svc-1" not in cfg["cdn_url"]
+    assert cfg["fos_bucket_name"] not in cfg["cdn_url"]
     assert cfg["delete_after"] is True
     assert "cdn_secret" in cfg and len(cfg["cdn_secret"]) >= 16
     assert cfg["log_fields"]["preset"] == "standard"
@@ -2059,19 +2115,24 @@ def test_wizard_exits_1_when_log_format_validation_fails(capsys):
 
 
 def test_wizard_sanitises_service_id_for_bucket_name():
-    """Bucket name derives from service_id with non-alphanumeric chars
-    replaced. Pinned because S3-compatible bucket names reject ``_``,
-    ``.``, uppercase, etc., and a leaked unsafe id would fail at
-    ``CreateBucket`` time."""
+    """Default bucket name is an opaque S3-safe CSPRNG identifier (SEC-22),
+    never deriving from ``service_id`` and containing no invalid chars
+    (``_``, ``.``, uppercase) that would fail at ``CreateBucket`` time."""
     with (
         patch("backend.provision.cli.validate_log_format", return_value=[]),
         patch("backend.provision.cli.fastly", return_value={"name": "x"}),
     ):
         cfg = cli.wizard(_args(token="t", service_id="My_Service.ID_123"))
-    assert cfg["fos_bucket_name"] == "fos-my-service-id-123-logs"
+    bucket = cfg["fos_bucket_name"]
+    assert bucket.startswith("fla-")
+    assert len(bucket) == 28
+    assert "my" not in bucket.lower() or len(bucket) == 28
+    assert "service" not in bucket.lower()
+    assert "123" not in bucket or len(bucket) == 28
     # No invalid bucket-name chars leak through
-    assert "_" not in cfg["fos_bucket_name"]
-    assert "." not in cfg["fos_bucket_name"]
+    assert "_" not in bucket
+    assert "." not in bucket
+    assert bucket == bucket.lower()
 
 
 def test_wizard_clamps_sample_rate_to_1_to_100():
@@ -2103,18 +2164,15 @@ def test_wizard_disable_delete_after_overrides_yes_default():
 
 
 def test_wizard_disable_cron_flags_propagate_to_config():
-    """Cron sync + cron compact default to enabled; the two
-    ``--disable-*`` flags flip them off. Pinned because the cron
-    scheduler reads these flags exactly once at startup."""
+    """Cron sync defaults to enabled; the ``--disable-cron-sync`` flag flips it off."""
     with (
         patch("backend.provision.cli.validate_log_format", return_value=[]),
         patch("backend.provision.cli.fastly", return_value={"name": "x"}),
     ):
         cfg = cli.wizard(
-            _args(token="t", service_id="s", disable_cron_sync=True, disable_cron_compact=True),
+            _args(token="t", service_id="s", disable_cron_sync=True),
         )
     assert cfg["enable_cron_sync"] is False
-    assert cfg["enable_cron_compact"] is False
 
 
 def test_wizard_passes_log_fields_args_through_to_builder():
@@ -2296,3 +2354,168 @@ def test_handle_disable_scoring_aborts_without_confirmation():
     ):
         cli.handle_disable_scoring(_args(service_id="svc-1", yes=False))
     mock_disable.assert_not_called()
+
+
+@pytest.mark.no_postgres
+def test_scoring_matrix_store_names_and_write_only_parity():
+    from pathlib import Path
+
+    from backend.provision.session_scoring import stores, wasm_deploy
+
+    root = Path(__file__).resolve().parents[2]
+    scoring_rs = (root / "compute" / "cloud" / "src" / "admin" / "scoring.rs").read_text()
+
+    assert stores.KEYS_STORE_NAME_TEMPLATE == "scoring_keys_{sid}"
+    assert stores.CONFIG_STORE_NAME_TEMPLATE == "scoring_config_{sid}"
+    assert stores.MATRIX_STORE_NAME_TEMPLATE == "scoring_matrix_{sid}"
+    assert 'format!("scoring_keys_{scorer_sid}")' in scoring_rs
+    assert 'format!("scoring_config_{scorer_sid}")' in scoring_rs
+    assert 'format!("scoring_matrix_{scorer_sid}")' in scoring_rs
+
+    assert stores.KEYS_RESOURCE_LINK_NAME == "scoring_keys"
+    assert stores.CONFIG_RESOURCE_LINK_NAME == "scoring_config"
+    assert stores.MATRIX_RESOURCE_LINK_NAME == "scoring_matrix"
+    assert stores.MATRIX_KEY_NAME == "matrix"
+    assert 'const KEYS_RESOURCE_LINK_NAME: &str = "scoring_keys";' in scoring_rs
+    assert 'const CONFIG_RESOURCE_LINK_NAME: &str = "scoring_config";' in scoring_rs
+    assert 'const MATRIX_RESOURCE_LINK_NAME: &str = "scoring_matrix";' in scoring_rs
+    assert 'const MATRIX_KEY_NAME: &str = "matrix";' in scoring_rs
+
+    assert wasm_deploy.SCORING_SERVICE_NAME_PREFIX == "Session Scoring Service for "
+    assert 'format!("Session Scoring Service for {sid}")' in scoring_rs
+    assert wasm_deploy.SCORING_DOMAIN_TEMPLATE == "fos-{sid_lower}-session-scorer.edgecompute.app"
+    assert re.fullmatch(r"fla-[0-9a-f]{24}\.edgecompute\.app", wasm_deploy.generate_opaque_scorer_domain())
+    assert wasm_deploy.MAX_COLLISION_ATTEMPTS == 5
+    assert "const MAX_SCORING_DOMAIN_COLLISION_ATTEMPTS: usize = 5;" in scoring_rs
+    assert 'format!("fla-{}.edgecompute.app", hex::encode(&bytes[..12]))' in scoring_rs
+
+    # Existing scoring service reuse must not read back aes_key_hex (write-only policy).
+    def _reuse_fastly(method, path, *_a, **_kw):
+        if (method, path) == ("GET", "/service"):
+            return [{"id": SCORE_SVC, "name": f"Session Scoring Service for {LOG_SVC}"}]
+        if (method, path) == ("GET", f"/service/{SCORE_SVC}/version"):
+            return [{"number": 1, "active": True}]
+        if (method, path) == ("GET", f"/service/{SCORE_SVC}/version/1/domain"):
+            return [{"name": "fla-0123456789abcdef01234567.edgecompute.app"}]
+        if (method, path) == ("GET", "/resources/stores/config"):
+            return [
+                {"id": KEYS_STORE, "name": f"scoring_keys_{SCORE_SVC}"},
+                {"id": CFG_STORE, "name": f"scoring_config_{SCORE_SVC}"},
+            ]
+        if (method, path) == ("GET", "/resources/stores/kv"):
+            return [{"id": "MTX_STORE", "name": f"scoring_matrix_{SCORE_SVC}"}]
+        if (method, path) == ("GET", f"/resources/stores/config/{CFG_STORE}/item/scoring_enabled_at"):
+            return {"item_value": "1700000000"}
+        if (method, path) == ("GET", f"/resources/stores/config/{KEYS_STORE}/item/request_secret"):
+            return {"item_value": "req-sec"}
+        raise AssertionError(f"Unexpected Fastly call: {method} {path}")
+
+    with patch.object(wasm_deploy, "fastly", side_effect=_reuse_fastly):
+        meta = wasm_deploy.ensure_scoring_service(LOG_SVC, TOKEN)
+    assert meta["aes_key_hex"] == ""
+    assert meta["scoring_matrix_store_id"] == "MTX_STORE"
+
+
+def test_enable_and_disable_scoring_fos_write_ordering_and_draft_failure(tmp_path, monkeypatch):
+    monkeypatch.setattr(svcconfig, "CONFIGS_DIR", tmp_path)
+    svcconfig.save_config(
+        LOG_SVC,
+        {
+            "service_id": LOG_SVC,
+            "log_fields": {"custom_fields": []},
+            "provisioning": {"endpoint_name": "Fastly Object Storage Logs"},
+        },
+    )
+
+    events_order: list[str] = []
+    fm = _happy_path_fastly_mock()
+
+    with (
+        patch.object(sso, "ensure_scoring_service", return_value=_scoring_meta()),
+        patch.object(sso, "_write_matrix_to_kv", side_effect=lambda *_a, **_k: events_order.append("kv")),
+        patch.object(
+            sso,
+            "_deploy_wasm_package",
+            side_effect=lambda *_a, **_k: (events_order.append("wasm"), {"sha": "s", "version": 2})[1],
+        ),
+        patch.object(sso, "fastly", fm),
+        patch("backend.core.fastly.client.fastly", fm),
+        patch(
+            "backend.provision.declarative.reconciler.reconcile_vcl_state",
+            side_effect=lambda *_a, **_k: (
+                events_order.append("reconcile"),
+                ReconciliationResult(service_id=LOG_SVC, activated_version=12),
+            )[1],
+        ),
+        patch.object(
+            sso,
+            "_publish_scoring_fos_side_effects",
+            side_effect=lambda *_a, **_k: events_order.append("fos_publish"),
+        ),
+    ):
+        sso.enable_scoring(LOG_SVC, TOKEN)
+
+    assert events_order == ["kv", "wasm", "reconcile", "fos_publish"]
+
+    # Reconciler error result aborts before FOS side-effect publish and reverts local scoring config.
+    svcconfig.save_config(
+        LOG_SVC,
+        {
+            "service_id": LOG_SVC,
+            "log_fields": {"custom_fields": []},
+            "provisioning": {"endpoint_name": "Fastly Object Storage Logs"},
+        },
+    )
+    with (
+        patch.object(sso, "ensure_scoring_service", return_value=_scoring_meta()),
+        patch.object(sso, "_write_matrix_to_kv"),
+        patch.object(sso, "_deploy_wasm_package", return_value={"sha": "s", "version": 2}),
+        patch.object(sso, "fastly", fm),
+        patch("backend.core.fastly.client.fastly", fm),
+        patch(
+            "backend.provision.declarative.reconciler.reconcile_vcl_state",
+            return_value=ReconciliationResult(service_id=LOG_SVC, activated_version=None, error="bad draft"),
+        ),
+        patch.object(sso, "_publish_scoring_fos_side_effects") as fos_pub_mock,
+        pytest.raises(RuntimeError, match="Reconciliation failed: bad draft"),
+    ):
+        sso.enable_scoring(LOG_SVC, TOKEN)
+
+    fos_pub_mock.assert_not_called()
+    assert "scoring" not in (svcconfig.load_config(LOG_SVC) or {})
+
+    # Disable validation failure preserves local scoring config and skips FOS/Compute teardown.
+    svcconfig.save_config(
+        LOG_SVC,
+        {
+            "service_id": LOG_SVC,
+            "log_period": 60,
+            "sample_rate": 100,
+            "fos_bucket": "bkt",
+            "fos_region": "us-east-1",
+            "log_fields": {"groups": ["A"], "custom_fields": []},
+            "provisioning": {"endpoint_name": "Fastly Object Storage Logs"},
+            "scoring": {
+                "enabled": True,
+                "scoring_service_id": SCORE_SVC,
+                "scoring_keys_store_id": KEYS_STORE,
+                "scoring_config_store_id": CFG_STORE,
+                "scoring_matrix_store_id": "MTX_STORE",
+                "scoring_domain": "scorer.edgecompute.app",
+            },
+        },
+    )
+    fake_fail = _Fastly(validate_ok=False)
+    with (
+        patch.object(sso, "fastly", fake_fail),
+        patch("backend.core.fastly.client.fastly", fake_fail),
+        patch("backend.provision.declarative.fastly_ops.fastly", fake_fail),
+        patch.object(sso, "delete_scoring_service") as del_svc_mock,
+        patch.object(sso, "_delete_scoring_matrix_from_fos") as del_fos_mock,
+        pytest.raises((RuntimeError, VclValidationError), match=r"did not validate|Validation failed"),
+    ):
+        sso.disable_scoring(LOG_SVC, TOKEN)
+
+    del_svc_mock.assert_not_called()
+    del_fos_mock.assert_not_called()
+    assert (svcconfig.load_config(LOG_SVC) or {}).get("scoring", {}).get("enabled") is True

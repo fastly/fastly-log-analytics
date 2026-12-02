@@ -2,17 +2,22 @@
 
 import * as React from "react"
 import { z } from "zod"
-import { flexRender, getCoreRowModel, useReactTable, type ColumnDef } from "@tanstack/react-table"
+import { flexRender, useTable } from "@tanstack/react-table"
+import { basicTableFeatures, type BasicColumnDef } from "@/lib/table"
 import { QRCodeCanvas } from "qrcode.react"
 import { Check, Copy, Eye, EyeOff, KeyRound, Loader2, Pencil, Plus, QrCode, Trash2 } from "lucide-react"
 
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
+import { CardHelpButton } from "@/components/ui/confirm-dialog"
+import { ShareInvitesHelp } from "../_sections/AdminHelp"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { useAutoFlash, useCopyToClipboard } from "@/hooks/useSSE"
+import { useCapabilities } from "@/hooks/useBootstrap"
 import { client, extractApiError, unwrapClient } from "@/lib/api"
+import { isCloudMode } from "@/lib/cloud-engine/mode"
 import { formatDeterministicUTC } from "@/lib/utils"
 import { CreateInviteDialog } from "./CreateInviteDialog"
 import { SortableHead } from "./SharingControlPanel"
@@ -38,7 +43,8 @@ const PasscodeDraftSchema = z.string().min(1)
 export function buildShareCard(
   invite: Invite,
   publicUrl: string | null,
-  allServices: Array<{ service_id: string; name?: string }> = []
+  allServices: Array<{ service_id: string; name?: string }> = [],
+  authMode?: 'share_passcode_oauth' | 'passkey',
 ): string {
   const url = publicUrl || '(sharing not active)'
   const nameById = new Map(allServices.map((s) => [s.service_id, s.name || '']))
@@ -47,10 +53,13 @@ export function buildShareCard(
     return name ? `${name} (${id})` : id
   })
   const services = formatted.length ? formatted.join(', ') : 'all assigned services'
+  const isPasskey = (invite.auth_method as string | undefined) === 'passkey' || authMode === 'passkey'
   const credLines =
-    invite.auth_method === 'oauth'
-      ? `Sign-in:      ${invite.oauth_provider ? `${invite.oauth_provider} (SSO)` : 'SSO'}\n              Sign in at the link with the account for ${invite.email}.`
-      : `Passcode:     (delivered separately — never paste here)`
+    isPasskey
+      ? `Sign-in:      Passkey (WebAuthn)\n              Register or sign in with your passkey at the link above.`
+      : invite.auth_method === 'oauth'
+        ? `Sign-in:      ${invite.oauth_provider ? `${invite.oauth_provider} (SSO)` : 'SSO'}\n              Sign in at the link with the account for ${invite.email}.`
+        : `Passcode:     (delivered separately — never paste here)`
   return `==================================================
 FASTLY LOG ANALYSIS - SHARE DASHBOARD INVITATION
 ==================================================
@@ -67,6 +76,8 @@ Note: You will be required to review and agree to the Terms of Access upon signi
 }
 
 export function InvitationsPanel({ status, onRefresh, onError, onViewAuditLogs }: InvitationsPanelProps) {
+  const capabilities = useCapabilities()
+  const isPasskeyMode = capabilities.auth_mode === 'passkey' || isCloudMode()
   const [createOpen, setCreateOpen] = React.useState(false)
   const { busy, run } = useShareMutation(onError, onRefresh)
   const [lastCopiedInviteId, setLastCopiedInviteId] = React.useState<string | null>(null)
@@ -173,10 +184,10 @@ export function InvitationsPanel({ status, onRefresh, onError, onViewAuditLogs }
 
   const handleCopyShareCard = (invite: Invite) => {
     setLastCopiedInviteId(invite.id)
-    void copy(buildShareCard(invite, status?.public_url ?? null, services))
+    void copy(buildShareCard(invite, status?.public_url ?? null, services, isPasskeyMode ? 'passkey' : 'share_passcode_oauth'))
   }
 
-  const inviteColumns: ColumnDef<Invite>[] = [
+  const inviteColumns: BasicColumnDef<Invite>[] = [
     {
       id: 'name',
       cell: ({ row }) => {
@@ -197,13 +208,21 @@ export function InvitationsPanel({ status, onRefresh, onError, onViewAuditLogs }
               <Badge
                 variant="outline"
                 className="text-[10px] font-normal"
-                title={invite.auth_method === 'oauth' ? 'Signs in via SSO / OIDC' : 'Signs in with a passcode'}
+                title={
+                  isPasskeyMode
+                    ? 'Signs in via WebAuthn Passkey'
+                    : invite.auth_method === 'oauth'
+                      ? 'Signs in via SSO / OIDC'
+                      : 'Signs in with a passcode'
+                }
               >
-                {invite.auth_method === 'oauth'
-                  ? `SSO${invite.oauth_provider ? ` · ${invite.oauth_provider}` : ''}`
-                  : 'Passcode'}
+                {isPasskeyMode
+                  ? 'Passkey'
+                  : invite.auth_method === 'oauth'
+                    ? `SSO${invite.oauth_provider ? ` · ${invite.oauth_provider}` : ''}`
+                    : 'Passcode'}
               </Badge>
-              {invite.allow_concurrent_sessions && (
+              {!isPasskeyMode && invite.allow_concurrent_sessions && (
                 <Badge variant="outline" className="text-[10px] font-normal" title="Multiple people can use this link at the same time">
                   Shared
                 </Badge>
@@ -290,55 +309,57 @@ export function InvitationsPanel({ status, onRefresh, onError, onViewAuditLogs }
                 )}
               </PopoverContent>
             </Popover>
-            <Popover open={editingServicesFor === invite.id} onOpenChange={(o) => (o ? openEditServices(invite) : setEditingServicesFor(null))}>
-              <PopoverTrigger
-                render={(props: React.ComponentPropsWithRef<'button'>) => (
-                  <Button {...props} size="sm" variant="ghost" title="Edit invite (services, privacy, shared logins)">
-                    <Pencil className="h-3 w-3" />
-                  </Button>
-                )}
-              />
-              <PopoverContent className="w-72">
-                <div className="text-xs font-semibold mb-1">Authorized services</div>
-                <div className="space-y-1 max-h-48 overflow-y-auto">
-                  {services.map((svc) => {
-                    const checked = editingServicesDraft.includes(svc.service_id)
-                    return (
-                      <label key={svc.service_id} className="flex items-center gap-2 text-sm cursor-pointer">
-                        <Checkbox
-                          checked={checked}
-                          onCheckedChange={(v) =>
-                            setEditingServicesDraft((prev) =>
-                              v ? [...prev, svc.service_id] : prev.filter((id) => id !== svc.service_id),
-                            )
-                          }
-                        />
-                        <span className="truncate">{svc.name}</span>
-                      </label>
-                    )
-                  })}
-                  {!services.length && <p className="text-xs text-muted-foreground">No services available.</p>}
-                </div>
-                <label className="flex items-center gap-2 text-sm cursor-pointer pt-2 mt-2 border-t">
-                  <Checkbox checked={editingMaskIps} onCheckedChange={(v) => setEditingMaskIps(!!v)} />
-                  <span>Anonymize client IPs (mask PII)</span>
-                </label>
-                <label className="flex items-center gap-2 text-sm cursor-pointer pt-2 mt-2 border-t">
-                  <Checkbox checked={editingAllowConcurrent} onCheckedChange={(v) => setEditingAllowConcurrent(!!v)} />
-                  <span>Allow shared logins (multiple people at once)</span>
-                </label>
-                <div className="flex justify-end gap-1 pt-2 border-t">
-                  <Button size="sm" variant="ghost" onClick={() => setEditingServicesFor(null)} disabled={savingServices}>
-                    Cancel
-                  </Button>
-                  <Button size="sm" onClick={() => handleSaveServices(invite.id)} disabled={savingServices}>
-                    {savingServices && <Loader2 className="h-3 w-3 mr-1 animate-spin" />}
-                    Save
-                  </Button>
-                </div>
-              </PopoverContent>
-            </Popover>
-            {invite.auth_method !== 'oauth' && (
+            {!isPasskeyMode && (
+              <Popover open={editingServicesFor === invite.id} onOpenChange={(o) => (o ? openEditServices(invite) : setEditingServicesFor(null))}>
+                <PopoverTrigger
+                  render={(props: React.ComponentPropsWithRef<'button'>) => (
+                    <Button {...props} size="sm" variant="ghost" title="Edit invite (services, privacy, shared logins)">
+                      <Pencil className="h-3 w-3" />
+                    </Button>
+                  )}
+                />
+                <PopoverContent className="w-72">
+                  <div className="text-xs font-semibold mb-1">Authorized services</div>
+                  <div className="space-y-1 max-h-48 overflow-y-auto">
+                    {services.map((svc) => {
+                      const checked = editingServicesDraft.includes(svc.service_id)
+                      return (
+                        <label key={svc.service_id} className="flex items-center gap-2 text-sm cursor-pointer">
+                          <Checkbox
+                            checked={checked}
+                            onCheckedChange={(v) =>
+                              setEditingServicesDraft((prev) =>
+                                v ? [...prev, svc.service_id] : prev.filter((id) => id !== svc.service_id),
+                              )
+                            }
+                          />
+                          <span className="truncate">{svc.name}</span>
+                        </label>
+                      )
+                    })}
+                    {!services.length && <p className="text-xs text-muted-foreground">No services available.</p>}
+                  </div>
+                  <label className="flex items-center gap-2 text-sm cursor-pointer pt-2 mt-2 border-t">
+                    <Checkbox checked={editingMaskIps} onCheckedChange={(v) => setEditingMaskIps(!!v)} />
+                    <span>Anonymize client IPs (mask PII)</span>
+                  </label>
+                  <label className="flex items-center gap-2 text-sm cursor-pointer pt-2 mt-2 border-t">
+                    <Checkbox checked={editingAllowConcurrent} onCheckedChange={(v) => setEditingAllowConcurrent(!!v)} />
+                    <span>Allow shared logins (multiple people at once)</span>
+                  </label>
+                  <div className="flex justify-end gap-1 pt-2 border-t">
+                    <Button size="sm" variant="ghost" onClick={() => setEditingServicesFor(null)} disabled={savingServices}>
+                      Cancel
+                    </Button>
+                    <Button size="sm" onClick={() => handleSaveServices(invite.id)} disabled={savingServices}>
+                      {savingServices && <Loader2 className="h-3 w-3 mr-1 animate-spin" />}
+                      Save
+                    </Button>
+                  </div>
+                </PopoverContent>
+              </Popover>
+            )}
+            {!isPasskeyMode && invite.auth_method !== 'oauth' && (
               <Popover open={editingPasscodeFor === invite.id} onOpenChange={(o) => (o ? openEditPasscode(invite) : setEditingPasscodeFor(null))}>
                 <PopoverTrigger
                   render={(props: React.ComponentPropsWithRef<'button'>) => (
@@ -392,12 +413,17 @@ export function InvitationsPanel({ status, onRefresh, onError, onViewAuditLogs }
       },
     },
   ]
-  const inviteTable = useReactTable({ data: sorted, columns: inviteColumns, getCoreRowModel: getCoreRowModel() })
+  const inviteTable = useTable({ features: basicTableFeatures, data: sorted, columns: inviteColumns })
 
   return (
     <section className="rounded-lg border bg-card p-4 space-y-3" data-testid="admin-share-invites-panel">
       <div className="flex items-center justify-between gap-2">
-        <h4 className="text-sm font-semibold">Active invitations</h4>
+        <div className="flex items-center gap-1.5">
+          <h4 className="text-sm font-semibold">Active invitations</h4>
+          <CardHelpButton title="Active invitations" label="Active invitations help">
+            <ShareInvitesHelp />
+          </CardHelpButton>
+        </div>
         <Button size="sm" onClick={() => setCreateOpen(true)} data-testid="admin-share-new-invite-btn">
           <Plus className="h-4 w-4 mr-1" />
           New invitation

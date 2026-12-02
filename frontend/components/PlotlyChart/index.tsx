@@ -5,6 +5,7 @@ import dynamic from 'next/dynamic'
 import { useTheme } from 'next-themes'
 import type { Map as MapLibreMap } from 'maplibre-gl'
 
+import { findScrollContainer } from '@/components/AnalyticsCard'
 import { keyByOccurrence } from '@/lib/utils'
 import type {
   PlotlyConfig,
@@ -72,7 +73,48 @@ export function tracesToTable(data: unknown, fallbackTitle = 'Chart data'): Tabl
 
   const traces = data as PlotlyTrace[]
 
-  // ── Heatmap / surface / contour / any z-matrix trace ───────────
+  // ── 2D Heatmap ─────────────────────────────────────────────────
+  if (
+    traces.length === 1 &&
+    traces[0].type === 'heatmap' &&
+    Array.isArray(traces[0].x) &&
+    Array.isArray(traces[0].y) &&
+    Array.isArray(traces[0].z)
+  ) {
+    const xCols = (traces[0].x as Array<string | number>).slice(0, 60)
+    const yLabels = traces[0].y as Array<string | number>
+    const zMatrix = traces[0].z as Array<Array<string | number | null | undefined>>
+    const rows: (string | number)[][] = []
+    let hasValue = false
+    const n = Math.min(yLabels.length, zMatrix.length)
+    for (let r = 0; r < n; r++) {
+      const zRow = Array.isArray(zMatrix[r]) ? zMatrix[r] : []
+      const cells: (string | number)[] = [yLabels[r]]
+      for (let c = 0; c < xCols.length; c++) {
+        const v = zRow[c]
+        if (v !== null && v !== undefined && v !== '') {
+          hasValue = true
+          cells.push(v)
+        } else {
+          cells.push('')
+        }
+      }
+      rows.push(cells)
+    }
+    if (!hasValue || xCols.length === 0) {
+      return { title: fallbackTitle, columns: [], rows: [], empty: true }
+    }
+    const capped = capRows(rows)
+    return {
+      title: traces[0].name || fallbackTitle,
+      columns: ['Series', ...xCols.map((c) => String(c))],
+      rows: capped.rows,
+      empty: false,
+      truncatedFrom: capped.truncatedFrom,
+    }
+  }
+
+  // ── Surface / contour / other z-matrix trace ───────────────────
   if (
     traces.some(
       (t) =>
@@ -250,10 +292,6 @@ export function preloadPlotlyChunk(): Promise<unknown> {
   return plotlyPreloadPromise
 }
 
-export function resetPrewarmState(): void {
-  plotlyPreloadPromise = null
-}
-
 interface PlotlyChartProps {
   data: PlotlyTrace[]
   layout?: PlotlyLayout
@@ -269,18 +307,6 @@ interface PlotlyChartProps {
    * tech announces useful context before reading the data.
    */
   a11yTitle?: string
-}
-
-function findScrollContainer(node: HTMLElement): HTMLElement | null {
-  let parent = node.parentElement
-  while (parent) {
-    const style = window.getComputedStyle(parent)
-    if (/(auto|scroll|overlay)/.test(`${style.overflow}${style.overflowX}${style.overflowY}`)) {
-      return parent
-    }
-    parent = parent.parentElement
-  }
-  return null
 }
 
 const subscribeToObserverAvailability = () => () => {}
@@ -456,10 +482,63 @@ const PREWARM_LAYOUT: PlotlyLayout = {
   yaxis: { visible: false },
 }
 
-function PlotlyPrewarmImpl() {
+function useIdleAfterFirstPaint(): boolean {
+  const [idleReady, setIdleReady] = React.useState(false)
+
   React.useEffect(() => {
-    void preloadPlotlyChunk()
+    let rafId: number | null = null
+    let idleId: number | null = null
+    let timeoutId: number | null = null
+    let cancelled = false
+
+    const scheduleIdle = () => {
+      if (cancelled) return
+      if (typeof window.requestIdleCallback === 'function') {
+        idleId = window.requestIdleCallback(
+          () => {
+            if (!cancelled) setIdleReady(true)
+          },
+          { timeout: 1500 },
+        )
+      } else {
+        timeoutId = window.setTimeout(() => {
+          if (!cancelled) setIdleReady(true)
+        }, 250)
+      }
+    }
+
+    if (typeof window.requestAnimationFrame === 'function') {
+      rafId = window.requestAnimationFrame(scheduleIdle)
+    } else {
+      scheduleIdle()
+    }
+
+    return () => {
+      cancelled = true
+      if (rafId !== null && typeof window.cancelAnimationFrame === 'function') {
+        window.cancelAnimationFrame(rafId)
+      }
+      if (idleId !== null && typeof window.cancelIdleCallback === 'function') {
+        window.cancelIdleCallback(idleId)
+      }
+      if (timeoutId !== null) {
+        window.clearTimeout(timeoutId)
+      }
+    }
   }, [])
+
+  return idleReady
+}
+
+function PlotlyPrewarmImpl() {
+  const idleReady = useIdleAfterFirstPaint()
+
+  React.useEffect(() => {
+    if (!idleReady) return
+    void preloadPlotlyChunk()
+  }, [idleReady])
+
+  if (!idleReady) return null
 
   return (
     <div
@@ -517,6 +596,9 @@ const PrewarmMap = dynamic(
 )
 
 function MapPrewarmImpl() {
+  const idleReady = useIdleAfterFirstPaint()
+  if (!idleReady) return null
+
   return (
     <div
       aria-hidden="true"

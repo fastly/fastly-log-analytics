@@ -5,22 +5,23 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import os
+import secrets
+import socket
 import stat
-import sys
+import string
 import threading
 import time
+import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
+import httpcore
 import httpx
-from authlib.common.security import generate_token
-from authlib.integrations.base_client.errors import OAuthError
-from authlib.integrations.httpx_client import OAuth2Client
-from authlib.oauth2.rfc7636 import create_s256_code_challenge
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from joserfc import jwt
@@ -30,6 +31,7 @@ from joserfc.jwk import KeySet
 from backend.config import SYSTEM_DATA_DIR
 from backend.utils.bounded_cache import BoundedLRUCache
 from backend.utils.bounded_cache import CacheRegistry as _CacheRegistry
+from backend.utils.runtime_modes import mock_mode_enabled
 
 logger = logging.getLogger(__name__)
 # ── Provider Registry ────────────────────────────────────────────────────────
@@ -215,11 +217,12 @@ def _key() -> bytes:
     return hashlib.sha256(f"{raw}|{_AAD.decode()}".encode()).digest()
 
 
-def seal_flow_state(payload: dict[str, Any]) -> str:
-    """Encrypt + authenticate ``payload`` into a URL-safe cookie value."""
+def seal_flow_state(payload: dict[str, Any], *, max_age_s: int = COOKIE_MAX_AGE_S) -> str:
+    """Encrypt + authenticate ``payload`` into a URL-safe cookie value with a server-side expiry."""
     key = _key()
     nonce = os.urandom(12)
-    pt = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    envelope = {**payload, "_exp": int(time.time()) + int(max_age_s)}
+    pt = json.dumps(envelope, separators=(",", ":"), sort_keys=True).encode("utf-8")
     ct = AESGCM(key).encrypt(nonce, pt, _AAD)
     return base64.urlsafe_b64encode(nonce + ct).rstrip(b"=").decode("ascii")
 
@@ -244,6 +247,9 @@ def open_flow_state(cookie_value: str) -> dict[str, Any]:
         raise FlowStateError("flow-state authentication failed") from exc
     if not isinstance(obj, dict):
         raise FlowStateError("flow-state payload is not an object")
+    exp = obj.pop("_exp", None)
+    if not isinstance(exp, int) or isinstance(exp, bool) or time.time() > exp:
+        raise FlowStateError("flow-state cookie expired")
     return obj
 
 
@@ -304,8 +310,100 @@ def reset_caches_for_tests() -> None:
         _jwks_locks.clear()
 
 
+_INTERNAL_OIDC_SUFFIXES = (".localhost", ".local", ".internal", ".cluster.local", ".svc")
+
+
+def _is_public_oidc_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return bool(
+        ip.is_global
+        and not (
+            ip.is_loopback
+            or ip.is_private
+            or ip.is_link_local
+            or ip.is_reserved
+            or ip.is_multicast
+            or ip.is_unspecified
+        )
+    )
+
+
+class _PublicOnlySyncBackend(httpcore.SyncBackend):
+    """Resolve OIDC hostnames once, reject non-public IPs, and connect to the validated IP."""
+
+    def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Any = None,
+    ) -> httpcore.NetworkStream:
+        clean_host = host.split("%", 1)[0].strip()
+        try:
+            infos = socket.getaddrinfo(clean_host, port, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            raise httpcore.ConnectError(f"OIDC DNS resolution failed for {clean_host}: {exc}") from exc
+        if not infos:
+            raise httpcore.ConnectError(f"OIDC DNS resolution returned no addresses for {clean_host}")
+        pinned_ips: list[str] = []
+        for info in infos:
+            addr = str(info[4][0]).split("%", 1)[0]
+            try:
+                ip = ipaddress.ip_address(addr)
+            except ValueError as exc:
+                raise httpcore.ConnectError(f"OIDC target {clean_host} returned unparseable address") from exc
+            if not _is_public_oidc_ip(ip):
+                raise httpcore.ConnectError(f"OIDC target {clean_host} resolved to non-public IP")
+            if addr not in pinned_ips:
+                pinned_ips.append(addr)
+        last_exc: Exception | None = None
+        for pinned_ip in pinned_ips:
+            try:
+                return super().connect_tcp(
+                    pinned_ip,
+                    port,
+                    timeout=timeout,
+                    local_address=local_address,
+                    socket_options=socket_options,
+                )
+            except (httpcore.ConnectError, httpcore.ConnectTimeout) as exc:
+                last_exc = exc
+        if last_exc is not None:
+            raise last_exc
+        raise httpcore.ConnectError(f"OIDC TCP connection failed for {clean_host}")
+
+
 def _http_client() -> httpx.Client:
-    return httpx.Client(timeout=HTTP_TIMEOUT_S, follow_redirects=False, transport=_test_transport)
+    if _is_oidc_url_validation_exempt():
+        return httpx.Client(timeout=HTTP_TIMEOUT_S, follow_redirects=False, transport=_test_transport)
+    transport = httpx.HTTPTransport()
+    transport._pool._network_backend = _PublicOnlySyncBackend()  # type: ignore[attr-defined]
+    return httpx.Client(timeout=HTTP_TIMEOUT_S, follow_redirects=False, transport=transport, trust_env=False)
+
+
+def _is_oidc_url_validation_exempt() -> bool:
+    return mock_mode_enabled("OAUTH_MOCK_IDP") or _test_transport is not None
+
+
+def _validate_oidc_url(url: str, *, field: str) -> None:
+    if _is_oidc_url_validation_exempt():
+        return
+    parsed = urllib.parse.urlsplit(url.strip())
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        raise OIDCError("idp_unavailable", f"{field} must be a valid https:// URL")
+    host = parsed.hostname.split("%", 1)[0].rstrip(".").lower()
+    if host in {"localhost", "localhost.localdomain"} or host.endswith(_INTERNAL_OIDC_SUFFIXES):
+        raise OIDCError("idp_unavailable", f"{field} must not target localhost or internal hostnames")
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        if "." not in host:
+            raise OIDCError("idp_unavailable", f"{field} must be a fully-qualified public hostname") from None
+        return
+    if not _is_public_oidc_ip(ip):
+        raise OIDCError("idp_unavailable", f"{field} must not target a non-public IP literal")
 
 
 def _fetch_json(url: str) -> dict[str, Any]:
@@ -329,10 +427,12 @@ def get_metadata(provider: OAuthProvider) -> dict[str, Any]:
         entry = _metadata_cache.get(provider.id)
         if entry is not None and (now - entry.fetched_at) < DISCOVERY_TTL_S:
             return entry.data
+    _validate_oidc_url(provider.discovery_url, field="discovery_url")
     data = _fetch_json(provider.discovery_url)
     for req in ("issuer", "authorization_endpoint", "token_endpoint", "jwks_uri"):
         if not isinstance(data.get(req), str) or not data[req].strip():
             raise OIDCError("idp_unavailable", f"discovery missing {req}")
+        _validate_oidc_url(data[req], field=req)
     with _cache_lock:
         _metadata_cache[provider.id] = _MetadataCacheEntry(data=data, fetched_at=time.monotonic())
     return data
@@ -348,6 +448,7 @@ def _load_key_set(raw: dict[str, Any]) -> KeySet:
 def get_jwks(provider: OAuthProvider, metadata: dict[str, Any], *, force_refetch: bool = False) -> KeySet:
     """Return the provider's ``KeySet`` (1h TTL; single-flight refetch on unknown ``kid``)."""
     jwks_uri = metadata["jwks_uri"]
+    _validate_oidc_url(jwks_uri, field="jwks_uri")
     now = time.monotonic()
     with _cache_lock:
         entry = _jwks_cache.get(provider.id)
@@ -373,71 +474,92 @@ def get_jwks(provider: OAuthProvider, metadata: dict[str, Any], *, force_refetch
         return ks
 
 
+_TOKEN_ALPHABET = string.ascii_letters + string.digits
+
+
+def _generate_token(length: int) -> str:
+    return "".join(secrets.choice(_TOKEN_ALPHABET) for _ in range(length))
+
+
 def make_pkce_verifier() -> str:
     """RFC 7636 §4.1 code_verifier (64 characters in [A-Za-z0-9-._~])."""
-    return generate_token(64)
+    return _generate_token(64)
 
 
 def pkce_challenge(verifier: str) -> str:
     """RFC 7636 §4.2 S256 code_challenge = BASE64URL-NOPAD(SHA256(ASCII(verifier)))."""
-    return create_s256_code_challenge(verifier)
+    digest = hashlib.sha256(verifier.encode("ascii")).digest()
+    return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
 
 
 def make_state_token() -> str:
     """256-bit CSRF state / OIDC nonce token."""
-    return generate_token(43)
+    return _generate_token(43)
 
 
 def build_authorize_url(
     provider: OAuthProvider, metadata: dict[str, Any], *, redirect_uri: str, state: str, nonce: str, code_challenge: str
 ) -> str:
     """Construct the IdP authorization URL with PKCE S256 + state + nonce."""
-    oauth = OAuth2Client(
-        client_id=provider.client_id,
-        client_secret=provider.client_secret,
-        scope=provider.scopes,
-        redirect_uri=redirect_uri,
-        code_challenge_method="S256",
-    )
-    url, _ = oauth.create_authorization_url(
-        metadata["authorization_endpoint"],
-        state=state,
-        nonce=nonce,
-        code_challenge=code_challenge,
-        code_challenge_method="S256",
-        prompt="select_account",
-    )
-    return url
+    params = {
+        "response_type": "code",
+        "client_id": provider.client_id,
+        "redirect_uri": redirect_uri,
+        "scope": provider.scopes,
+        "state": state,
+        "nonce": nonce,
+        "code_challenge": code_challenge,
+        "code_challenge_method": "S256",
+        "prompt": "select_account",
+    }
+    sep = "&" if "?" in metadata["authorization_endpoint"] else "?"
+    return f"{metadata['authorization_endpoint']}{sep}{urllib.parse.urlencode(params)}"
 
 
 def exchange_code(
     provider: OAuthProvider, metadata: dict[str, Any], *, code: str, code_verifier: str, redirect_uri: str
 ) -> dict[str, Any]:
     """POST the authorization code + PKCE ``code_verifier`` to ``token_endpoint``."""
+    _validate_oidc_url(metadata["token_endpoint"], field="token_endpoint")
+    form = {
+        "grant_type": "authorization_code",
+        "code": code,
+        "redirect_uri": redirect_uri,
+        "code_verifier": code_verifier,
+        "client_id": provider.client_id,
+        "client_secret": provider.client_secret,
+    }
     try:
-        with OAuth2Client(
-            client_id=provider.client_id,
-            client_secret=provider.client_secret,
-            token_endpoint_auth_method="client_secret_post",
-            timeout=HTTP_TIMEOUT_S,
-            follow_redirects=False,
-            transport=_test_transport,
-        ) as oauth:
-            token = oauth.fetch_token(
+        with _http_client() as client:
+            resp = client.post(
                 metadata["token_endpoint"],
-                grant_type="authorization_code",
-                code=code,
-                redirect_uri=redirect_uri,
-                code_verifier=code_verifier,
+                data=form,
+                headers={"Accept": "application/json"},
             )
-    except OAuthError as exc:
-        raise OIDCError("pkce_failed", f"token endpoint rejected exchange ({exc.error})") from exc
+            if resp.status_code >= 400:
+                err_code: str | None = None
+                try:
+                    err_body = resp.json()
+                    if isinstance(err_body, dict) and isinstance(err_body.get("error"), str):
+                        err_code = err_body["error"]
+                except Exception:
+                    err_code = None
+                if err_code:
+                    raise OIDCError("pkce_failed", f"token endpoint rejected exchange ({err_code})")
+                raise OIDCError("pkce_failed", f"token endpoint HTTP {resp.status_code}")
+            token = resp.json()
+    except OIDCError:
+        raise
     except httpx.HTTPStatusError as exc:
         raise OIDCError("pkce_failed", f"token endpoint HTTP {exc.response.status_code}") from exc
     except Exception as exc:
         logger.warning("[oauth.client] token exchange transport error for %s: %s", provider.id, type(exc).__name__)
         raise OIDCError("idp_unavailable", "token endpoint unreachable") from exc
-    if not isinstance(token, dict) or not isinstance(token.get("id_token"), str) or not token["id_token"]:
+    if not isinstance(token, dict):
+        raise OIDCError("pkce_failed", "token response missing id_token")
+    if isinstance(token.get("error"), str) and token["error"]:
+        raise OIDCError("pkce_failed", f"token endpoint rejected exchange ({token['error']})")
+    if not isinstance(token.get("id_token"), str) or not token["id_token"]:
         raise OIDCError("pkce_failed", "token response missing id_token")
     return dict(token)
 
@@ -545,12 +667,3 @@ def verify_id_token(
     if not isinstance(sub, str) or not sub.strip():
         raise OIDCError("bad_claim", "empty sub")
     return dict(claims)
-
-
-_self_mod = sys.modules[__name__]
-registry: Any = _self_mod
-client: Any = _self_mod
-flow_state: Any = _self_mod
-for _sub in ("registry", "client", "flow_state"):
-    setattr(_self_mod, _sub, _self_mod)
-    sys.modules[f"{__name__}.{_sub}"] = _self_mod

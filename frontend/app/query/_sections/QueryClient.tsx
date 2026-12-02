@@ -1,11 +1,13 @@
 'use client'
 
 import React, { Suspense, useState, useEffect, useEffectEvent, useMemo, useCallback } from 'react'
+import dynamic from 'next/dynamic'
 import { parseAsString, parseAsStringLiteral, useQueryStates } from 'nuqs'
 import { useQuery, useMutation } from '@tanstack/react-query'
 import { useShallow } from 'zustand/react/shallow'
-import type { ColumnDef, SortingState } from '@tanstack/react-table'
-import { client, unwrapClient, queryKeys } from '@/lib/api'
+import type { SortingState } from '@tanstack/react-table'
+import type { ColumnDef } from '@/lib/table'
+import { adminFetch, client, unwrapClient, queryKeys } from '@/lib/api'
 import { useFilterStore } from '@/stores/filterStore'
 import {
   useEffectiveServiceId,
@@ -19,40 +21,46 @@ import { Button } from '@/components/ui/button'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Play, Search, AlertCircle, Database, Terminal } from 'lucide-react'
 import { NoServiceSelected } from '@/components/ReportLayout'
-import { PageHeader } from '@/components/ui/confirm-dialog'
+import { CardHelpButton, PageHeader } from '@/components/ui/confirm-dialog'
+import { PinToCasebookButton } from '@/components/Casebooks/PinToCasebookButton'
+import { QueryEditorHelp, QueryResultsHelp } from './QueryHelp'
+import { QueryAccelerationBadge } from '@/components/QueryAccelerationBadge'
 import { applyUrlFiltersJsonToStore, downloadAsCsv } from '@/lib/utils'
 import { Skeleton } from '@/components/ui/skeleton'
-import { buildStructuredSql } from '@/lib/sqlBuilder'
+import { buildQueryRequest, buildStructuredSql } from '@/lib/sqlBuilder'
 import { parseJsonAsync } from '@/lib/workers/parseJson'
 import type { components } from '@/types/api.generated'
 import {
-  CodeEditor,
-  RawSqlMode,
   ModeToggle,
   StructuredMode,
   DatasetToggle,
   RUM_SCHEMAS,
   DEFAULT_LOG_SCHEMA,
-  type CodeEditorHandle,
   type QueryMode,
 } from './QueryEditorSection'
+import { PatternsTab } from '@/components/Insights/PatternsTab'
+import { compilePipeToDuckDBSql } from '@/lib/pipe-compiler'
 import {
   QueryToolbar,
-  ResultsTable,
   QueryInitializingSkeleton,
   SKELETON_ROWS,
   type QueryResponse,
 } from './QueryToolbarAndResults'
 
+const RawSqlMode = dynamic(
+  () => import('./RawSqlEditor').then((m) => m.RawSqlMode),
+  { ssr: false, loading: () => <Skeleton className="h-[424px] w-full rounded-none" /> },
+)
+const ResultsTable = dynamic(
+  () => import('./QueryResultsTable').then((m) => m.ResultsTable),
+  { ssr: false, loading: () => <Skeleton className="h-[380px] w-full rounded-lg" /> },
+)
+
 export {
   buildStructuredSql,
-  CodeEditor,
-  RawSqlMode,
   QueryToolbar,
   ModeToggle,
   StructuredMode,
-  ResultsTable,
-  type CodeEditorHandle,
   type QueryMode,
 }
 
@@ -134,6 +142,7 @@ function QueryPageInner() {
   }, [])
 
   const [maxRows, setMaxRows] = useState<number>(100)
+  const [pipeExpr, setPipeExpr] = useState<string>('')
   const [explain, setExplain] = useState<boolean>(false)
   const [historyRaw, writeHistoryRaw] = useLocalStorageString(HISTORY_KEY)
   const history = useMemo(() => parseHistory(historyRaw), [historyRaw])
@@ -150,7 +159,7 @@ function QueryPageInner() {
   const activeFieldTypes = useMemo<Record<string, string>>(() => {
     const out: Record<string, string> = {}
     if (dataset === 'logs') {
-      for (const f of catalog?.fields ?? []) if (f.id && f.duckdb_type) out[f.id] = f.duckdb_type
+      for (const f of catalog?.fields ?? []) if (f.id && f.sql_type) out[f.id] = f.sql_type
     } else {
       for (const f of RUM_SCHEMAS[dataset] || []) out[f.name] = f.type
     }
@@ -168,7 +177,7 @@ function QueryPageInner() {
     if (catalog?.fields?.length) {
       return catalog.fields
         .filter((f) => Boolean(f.id))
-        .map((f) => ({ name: f.id, type: f.duckdb_type || 'VARCHAR' }))
+        .map((f) => ({ name: f.id, type: f.sql_type || 'VARCHAR' }))
     }
     return DEFAULT_LOG_SCHEMA
   }, [dataset, schemaData, catalog])
@@ -194,18 +203,29 @@ function QueryPageInner() {
     [filterPayload, startTime, endTime, structuredSorting, maxRows, activeFieldTypes, structuredTableName],
   )
 
-  const effectiveSql = mode === 'structured' ? structuredSql : rawSql
+  const effectiveSql = useMemo(() => {
+    if (mode !== 'structured') return rawSql
+    if (pipeExpr.trim()) {
+      try {
+        return compilePipeToDuckDBSql(pipeExpr, structuredTableName)
+      } catch {
+        return structuredSql
+      }
+    }
+    return structuredSql
+  }, [mode, rawSql, pipeExpr, structuredTableName, structuredSql])
 
   const { data: presets } = useQuery({
-    queryKey: ['query', 'presets', activeServiceId],
+    queryKey: queryKeys.presets(activeServiceId),
     queryFn: async ({ signal }) => (await unwrapClient(client.GET('/api/presets', { signal }))) ?? [],
     enabled: !!activeServiceId,
     staleTime: 5 * 60_000,
   })
 
   const queryMutation = useMutation({
-    mutationFn: async (params: { sql: string; max_rows: number; explain: boolean; dataset?: Dataset }) => {
-      const { data, error } = await client.POST('/api/query', { body: { dataset: 'logs', ...params }, parseAs: 'text' })
+    mutationFn: async (params: Parameters<typeof buildQueryRequest>[0]) => {
+      const body = buildQueryRequest(params, activeServiceId, startTime, endTime)
+      const { data, error } = await client.POST('/api/query', { body, parseAs: 'text' })
       if (error) {
         if (typeof error === 'string') {
           let parsed: ErrorBody | null = null
@@ -224,6 +244,43 @@ function QueryPageInner() {
     },
   })
 
+  const pipeMutation = useMutation({
+    mutationFn: async (pipe: string) => {
+      const res = await adminFetch('/api/query/pipe', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(activeServiceId ? { 'x-fastly-service-id': activeServiceId } : {}),
+        },
+        body: JSON.stringify({
+          service_id: activeServiceId ?? undefined,
+          pipe,
+          dataset,
+          max_rows: maxRows,
+          explain,
+          ...(startTime ? { start_time: startTime } : {}),
+          ...(endTime ? { end_time: endTime } : {}),
+        }),
+      })
+      const text = await res.text()
+      if (!res.ok) {
+        let parsed: ErrorBody | null = null
+        try {
+          parsed = JSON.parse(text) as ErrorBody
+        } catch {
+          throw new Error(text || `HTTP ${res.status}`)
+        }
+        throw new Error(errorBodyMessage(parsed) || `HTTP ${res.status}`)
+      }
+      return await parseJsonAsync<QueryResponse>(text)
+    },
+  })
+
+  const [lastQueryKind, setLastQueryKind] = useState<'sql' | 'pipe'>('sql')
+  const activeResult = lastQueryKind === 'pipe' && pipeMutation.data ? pipeMutation.data : queryMutation.data
+  const activeError = lastQueryKind === 'pipe' && pipeMutation.error ? pipeMutation.error : queryMutation.error
+  const activePending = lastQueryKind === 'pipe' ? pipeMutation.isPending : queryMutation.isPending
+
   const pushHistory = useCallback(
     (sqlToRun: string) => {
       const updated = [{ sql: sqlToRun, ts: Date.now() }, ...history.filter((h) => h.sql !== sqlToRun)].slice(0, 20)
@@ -232,27 +289,56 @@ function QueryPageInner() {
     [history, writeHistoryRaw],
   )
 
+  const handleRunPipe = useCallback(
+    (pipe: string) => {
+      const trimmed = pipe.trim()
+      if (!trimmed) return
+      setLastQueryKind('pipe')
+      setHasUserRun(true)
+      pushHistory(trimmed)
+      pipeMutation.mutate(trimmed)
+    },
+    [pushHistory, pipeMutation],
+  )
+
   const handleRun = useCallback(() => {
+    const trimmedPipe = mode === 'structured' ? pipeExpr.trim() : ''
+    if (trimmedPipe) {
+      handleRunPipe(trimmedPipe)
+      return
+    }
     const sqlToRun = effectiveSql.trim()
     if (!sqlToRun) return
+    setLastQueryKind('sql')
     setHasUserRun(true)
     pushHistory(sqlToRun)
     queryMutation.mutate({ sql: sqlToRun, max_rows: maxRows, explain, dataset })
-  }, [effectiveSql, maxRows, explain, dataset, pushHistory, queryMutation])
+  }, [mode, pipeExpr, handleRunPipe, effectiveSql, maxRows, explain, dataset, pushHistory, queryMutation])
 
   const runStructured = useEffectEvent(() => {
+    const trimmedPipe = pipeExpr.trim()
+    if (trimmedPipe) {
+      setLastQueryKind('pipe')
+      pushHistory(trimmedPipe)
+      pipeMutation.mutate(trimmedPipe)
+      return
+    }
+    setLastQueryKind('sql')
     pushHistory(structuredSql)
     queryMutation.mutate({ sql: structuredSql, max_rows: maxRows, explain, dataset })
   })
   useEffect(() => {
     if (mode !== 'structured' || !activeServiceId || !hasUserRun) return
-    runStructured()
+    const timer = setTimeout(() => {
+      runStructured()
+    }, 0)
+    return () => clearTimeout(timer)
   }, [structuredSql, mode, activeServiceId, hasUserRun, maxRows, explain, dataset])
 
   const handleExportCSV = useCallback(() => {
-    if (!queryMutation.data?.data?.length) return
-    downloadAsCsv(queryMutation.data.data, queryMutation.data.columns || [], 'query_results.csv')
-  }, [queryMutation.data])
+    if (!activeResult?.data?.length) return
+    downloadAsCsv(activeResult.data, activeResult.columns || [], 'query_results.csv')
+  }, [activeResult])
 
   const removeHistoryItem = useCallback(
     (e: React.MouseEvent, index: number) => {
@@ -273,7 +359,7 @@ function QueryPageInner() {
     [setUrlParams, structuredSql, setMode],
   )
 
-  const resultColumns = queryMutation.data?.columns
+  const resultColumns = activeResult?.columns
   const columns: ColumnDef<Record<string, unknown>>[] = useMemo(() => {
     if (!resultColumns) return []
     return resultColumns.map((col: string) => ({
@@ -283,20 +369,24 @@ function QueryPageInner() {
       header: () => <span className="font-mono text-xs">{getFieldLabel(col)}</span>,
       cell: ({ row }: { row: { original: Record<string, unknown> } }) => {
         const value = row.original[col]
-        if (
-          (col === 'timestamp' || col.endsWith('_at')) &&
-          value &&
-          typeof value === 'string' &&
-          value.includes('T')
-        ) {
-          try {
-            return (
-              <span className="text-xs font-mono">
-                {full(value)} {abbr()}
-              </span>
-            )
-          } catch {
-            /* fallback */
+        if ((col === 'timestamp' || col.endsWith('_at')) && value !== null && value !== undefined && value !== '') {
+          let tsArg: string | null = null
+          if (typeof value === 'number' && Number.isFinite(value) && value > 1e11) {
+            tsArg = new Date(value).toISOString()
+          } else if (typeof value === 'string') {
+            if (/^\d{11,14}$/.test(value)) tsArg = new Date(Number(value)).toISOString()
+            else if (value.includes('T') || /^\d{4}-\d{2}-\d{2} /.test(value)) tsArg = value
+          }
+          if (tsArg !== null) {
+            try {
+              return (
+                <span className="text-xs font-mono">
+                  {full(tsArg)} {abbr()}
+                </span>
+              )
+            } catch {
+              /* fallback */
+            }
           }
         }
         return <span className="text-xs font-mono">{value !== null && value !== undefined ? String(value) : 'null'}</span>
@@ -332,16 +422,16 @@ function QueryPageInner() {
         description={
           isStructured
             ? 'Browse raw request logs using the global filter bar — column headers sort server-side.'
-            : 'Write custom SQL against your local DuckDB log cache. Header sorting is client-side only.'
+            : 'Write custom SQL against tables logs, client_vitals, and client_errors. Header sorting is client-side only.'
         }
       >
         <Button
           onClick={handleRun}
-          disabled={queryMutation.isPending || !effectiveSql.trim()}
+          disabled={activePending || !effectiveSql.trim()}
           size="lg"
           data-testid="query-run-btn"
         >
-          {queryMutation.isPending ? (
+          {activePending ? (
             <Database className="h-4 w-4 mr-2 animate-spin" />
           ) : (
             <Play className="h-4 w-4 mr-2" />
@@ -359,6 +449,12 @@ function QueryPageInner() {
         className="border rounded-lg bg-card shadow-sm [contain-intrinsic-size:auto_420px] [content-visibility:auto]"
         data-testid="query-editor-container"
       >
+        <div className="flex items-center justify-between border-b px-4 py-2 bg-muted/20">
+          <span className="text-xs font-medium text-muted-foreground">Query Editor</span>
+          <CardHelpButton title="Query Editor" label="Query Editor help">
+            <QueryEditorHelp />
+          </CardHelpButton>
+        </div>
         <QueryToolbar
           presets={presets}
           history={history}
@@ -370,48 +466,68 @@ function QueryPageInner() {
           onExplainChange={setExplain}
           maxRows={maxRows}
           onMaxRowsChange={setMaxRows}
-          canExport={!!(queryMutation.data?.data && queryMutation.data.data.length > 0)}
+          canExport={!!(activeResult?.data && activeResult.data.length > 0)}
           onExportCsv={handleExportCSV}
         />
 
         {isStructured ? (
-          <StructuredMode structuredSql={structuredSql} />
+          <StructuredMode
+            structuredSql={structuredSql}
+            rows={(activeResult?.data as Record<string, unknown>[]) ?? []}
+            schemaColumns={activeSchema}
+            tableName={structuredTableName}
+            pipeValue={pipeExpr}
+            onPipeChange={setPipeExpr}
+            onRunPipe={handleRunPipe}
+            patternsSlot={<PatternsTab windowHours="1" baselineHours="24" />}
+          />
         ) : (
-          <RawSqlMode rawSql={rawSql} onRawSqlChange={setRawSql} schema={activeSchema} tableName={activeTableName} />
+          <RawSqlMode
+            rawSql={rawSql}
+            onRawSqlChange={setRawSql}
+            schema={activeSchema}
+            tableName={activeTableName}
+            auxiliaryTables={schemaData?.auxiliary_tables ?? undefined}
+          />
         )}
       </div>
 
-      {queryMutation.error && (
+      {activeError && (
         <Alert variant="destructive" data-testid="query-error-alert">
           <AlertCircle className="h-4 w-4" />
           <AlertTitle>Query Error</AlertTitle>
           <AlertDescription className="font-mono text-xs whitespace-pre-wrap break-words mt-2">
-            {queryMutation.error instanceof Error ? queryMutation.error.message : 'An unknown error occurred'}
+            {activeError instanceof Error ? activeError.message : 'An unknown error occurred'}
           </AlertDescription>
         </Alert>
       )}
 
-      {queryMutation.data?.explain_plan && (
+      {activeResult?.explain_plan && (
         <Alert>
           <AlertTitle className="text-xs font-bold uppercase tracking-wider text-muted-foreground mb-2">
             Query Plan
           </AlertTitle>
           <AlertDescription>
             <pre className="text-xs font-mono bg-muted/50 p-4 rounded-md overflow-x-auto">
-              {queryMutation.data.explain_plan}
+              {activeResult.explain_plan}
             </pre>
           </AlertDescription>
         </Alert>
       )}
 
-      {!queryMutation.data && !queryMutation.isPending && (
+      {!activeResult && !activePending && (
         <div
           className="flex flex-col items-center justify-center rounded-lg border border-dashed p-8 text-center min-h-[380px] bg-muted/10 [contain-intrinsic-size:auto_380px] [content-visibility:auto]"
           data-testid="query-results-placeholder"
         >
           <div className="mx-auto flex max-w-[420px] flex-col items-center justify-center text-center">
             <Terminal className="h-10 w-10 text-muted-foreground/60 mb-4" />
-            <h3 className="text-lg font-semibold">No query results yet</h3>
+            <div className="flex items-center gap-1.5">
+              <h3 className="text-lg font-semibold">No query results yet</h3>
+              <CardHelpButton title="Query Results" label="Query Results help">
+                <QueryResultsHelp />
+              </CardHelpButton>
+            </div>
             <p className="mb-4 mt-2 text-sm text-muted-foreground">
               Configure filters or write custom SQL above and click &quot;Run Query&quot; to fetch logs.
             </p>
@@ -419,7 +535,7 @@ function QueryPageInner() {
         </div>
       )}
 
-      {queryMutation.isPending && !queryMutation.data && (
+      {activePending && !activeResult && (
         <div
           className="space-y-3 min-h-[380px] [contain-intrinsic-size:auto_380px] [content-visibility:auto]"
           data-testid="query-results-loading"
@@ -435,12 +551,12 @@ function QueryPageInner() {
         </div>
       )}
 
-      {queryMutation.data && (
+      {activeResult && (
         <div
           className="relative min-h-[380px] [contain-intrinsic-size:auto_380px] [content-visibility:auto]"
           data-testid="query-results-container"
         >
-          {queryMutation.isPending && (
+          {activePending && (
             <div className="pointer-events-none absolute inset-0 z-10 flex items-start justify-end p-3">
               <div className="flex items-center gap-2 rounded-md border bg-background/90 px-3 py-1.5 text-xs text-muted-foreground shadow-sm backdrop-blur">
                 <Database className="h-3 w-3 animate-spin" />
@@ -448,9 +564,51 @@ function QueryPageInner() {
               </div>
             </div>
           )}
+          <div className="flex items-center justify-between px-3 py-2 border border-b-0 rounded-t-lg bg-muted/20">
+            <span className="text-xs font-medium text-muted-foreground flex items-center gap-2">
+              Query Results
+              {activeResult && (
+                <QueryAccelerationBadge
+                  accelerated={(activeResult as { accelerated?: unknown }).accelerated === true}
+                  source={
+                    typeof (activeResult as { acceleration_source?: unknown }).acceleration_source === 'string'
+                      ? (activeResult as { acceleration_source?: string }).acceleration_source
+                      : null
+                  }
+                />
+              )}
+            </span>
+            <div className="flex items-center gap-2">
+              <PinToCasebookButton
+                size="xs"
+                variant="outline"
+                evidence={{
+                  id: `query-${dataset}-${lastQueryKind}`,
+                  kind: 'query',
+                  title:
+                    lastQueryKind === 'pipe' && pipeExpr.trim()
+                      ? `Pipe query (${dataset})`
+                      : `SQL query (${dataset})`,
+                  subtitle: `${activeResult.data?.length ?? 0} rows returned`,
+                  summary:
+                    lastQueryKind === 'pipe' && pipeExpr.trim()
+                      ? pipeExpr.trim()
+                      : effectiveSql.trim(),
+                  href:
+                    lastQueryKind === 'pipe' && pipeExpr.trim()
+                      ? '/query'
+                      : `/query?mode=raw&q=${encodeURIComponent(effectiveSql.trim())}`,
+                }}
+                defaultCoverage={startTime && endTime ? `${startTime} to ${endTime}` : ''}
+              />
+              <CardHelpButton title="Query Results" label="Query Results help">
+                <QueryResultsHelp />
+              </CardHelpButton>
+            </div>
+          </div>
           <ResultsTable
-            data={queryMutation.data}
-            isPending={queryMutation.isPending}
+            data={activeResult}
+            isPending={activePending}
             isStructured={isStructured}
             columns={columns}
             structuredSorting={structuredSorting}

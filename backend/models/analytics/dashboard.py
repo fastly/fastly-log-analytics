@@ -5,6 +5,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from backend.models.analytics._common import (
+    AnalyticsCompletenessMixin,
     HistoryObservation,
     ReaderCoverage,
     TimeSeriesPoint,
@@ -22,7 +23,6 @@ from backend.models.common import (
     JsonRows,
     Limit500,
     LogExtentsMixin,
-    PaginationMixin,
     PassthroughModel,
     RangeKeyedRequest,
     SchemaColumn,
@@ -128,17 +128,6 @@ class RdnsEnrichResponse(_OkWireSafeBase):
     summary: RdnsEnrichSummary
 
 
-class DuckdbRecycleResponse(_OkWireSafeBase):
-    status: str
-    reason: str | None = None
-    rss_mb: float | None = None
-    threshold_mb: float | None = None
-    detail: str | None = None
-    rss_before_mb: float | None = None
-    rss_after_mb: float | None = None
-    freed_mb: float | None = None
-
-
 class NgwafSyncResponse(_OkWireSafeBase):
     service_id: str
     workspace_id: str
@@ -152,15 +141,6 @@ class SharePurgeResponse(_OkWireSafeBase):
     deleted_claim_tokens: int | None = None
     audit_retention_days: int | None = None
     max_idle_session_days: int | None = None
-
-
-class StorageCalendarDay(WireSafeModel):
-    data_files: int
-    size_bytes: int
-
-
-class StorageCalendarResponse(WireSafeModel):
-    __pydantic_extra__: dict[str, StorageCalendarDay | list]  # type: ignore[assignment]
 
 
 class PageTelemetryQuery(WireSafeModel):
@@ -315,7 +295,22 @@ class IOMetrics(_TotalRequestsMetricsBase):
     estimated_savings_bytes: int | None = None
 
 
-class ValueSummaryResponse(BaseResponse):
+class FastlyReportedMetrics(WireSafeModel):
+    """Fastly Platform Metrics totals beside logs for the same closed UTC hours."""
+
+    window_start: str
+    window_end: str
+    requests: int
+    bandwidth_bytes: int
+    hit_requests: int
+    origin_offload_pct: float | None = None
+    sample_rate: int = 100
+    edge_only: bool = False
+    logged_requests: int
+    logged_bandwidth_bytes: int
+
+
+class ValueSummaryResponse(AnalyticsCompletenessMixin, BaseResponse):
     overview: OverviewMetrics | None = None
     caching: CachingMetrics | None = None
     security: SecurityMetrics | None = None
@@ -323,10 +318,21 @@ class ValueSummaryResponse(BaseResponse):
     performance: PerformanceMetrics | None = None
     network: NetworkMetrics | None = None
     io: IOMetrics | None = None
+    fastly_reported: FastlyReportedMetrics | None = None
 
 
 ChartMetric = Literal[
-    "requests", "5xx", "4xx", "hit_rate", "p50_latency", "p95_latency", "p99_latency", "throughput", "req_size", "ttfb"
+    "requests",
+    "5xx",
+    "4xx",
+    "hit_rate",
+    "p50_latency",
+    "p95_latency",
+    "p99_latency",
+    "throughput",
+    "req_size",
+    "ttfb",
+    "ttfb_ms",
 ]
 DashboardSectionName = Literal["core", "topten", "bots"]
 
@@ -357,7 +363,7 @@ class MapPoint(BaseModel):
     count: int
 
 
-class AggregatesResponse(BaseResponse, LogExtentsMixin):
+class AggregatesResponse(AnalyticsCompletenessMixin, BaseResponse, LogExtentsMixin):
     history: HistoryObservation | None = _aliased_optional_field("history")
     reader_coverage: list[ReaderCoverage] | None = _aliased_optional_field("reader_coverage")
     data: dict[str, FieldAggregate]
@@ -373,12 +379,6 @@ class AggregatesResponse(BaseResponse, LogExtentsMixin):
 class BundleResponse(BaseResponse):
     aggregates: AggregatesResponse | None = None
     top_bots: SecurityTopBotsResponse | None = None
-
-
-class RawRequest(FilteredRequest, PaginationMixin):
-    limit: Limit500 = 50
-    sort_col: str | None = None
-    columns: list[str] = []
 
 
 class FieldValuesRequest(FilteredRequest):
@@ -410,12 +410,15 @@ class QueryResponse(WireSafeModel):
     truncated: bool
     elapsed_ms: int
     explain_plan: str | None = None
+    accelerated: bool = False
+    acceleration_source: str | None = None
 
 
 class PresetQuery(WireSafeModel):
     name: str
     description: str
     sql: str
+    category: str | None = None
 
 
 class QuerySchemaResponse(BaseResponse):
@@ -426,6 +429,7 @@ class QuerySchemaResponse(BaseResponse):
     service_id: str | None = None
     schema_: list[SchemaColumn] = Field(default_factory=list, alias="schema", serialization_alias="schema")
     columns: list[SchemaColumn] = Field(default_factory=list)
+    auxiliary_tables: dict[str, list[SchemaColumn]] | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -446,3 +450,10 @@ class QuerySchemaResponse(BaseResponse):
             for c in (raw_cols or [])
         ]
         return {**data, "schema": cols, "columns": data.get("columns") if "columns" in data else cols}
+
+
+class PipeQueryRequest(BaseModel):
+    pipe: str
+    dataset: QueryDataset = "logs"
+    max_rows: int = Field(default=500, ge=1, le=10_000)
+    explain: bool = False

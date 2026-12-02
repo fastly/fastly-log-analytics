@@ -94,11 +94,13 @@ export function PerformanceTab({ tick, rtDown, historicalHref, series, rollingAv
         <RealtimeChart
           title="Cache Hit Ratio"
           yAxisSuffix="%"
+          helpText="Percentage of cacheable edge responses served directly from Fastly cache over time. Drops immediately highlight purge events, cache key fragmentation, or origin bypass rules."
           traces={seriesTraces(series, [['Hit Ratio %', '#22c55e', (d) => d.cache_hit_ratio * 100]])}
         />
         <RealtimeChart
           title="Origin Latency Breakdown"
           yAxisSuffix=" req/s"
+          helpText="Compares live origin request rate against uncacheable PASS traffic so you can see whether origin pressure comes from dynamic passes or cache misses."
           traces={seriesTraces(series, [
             ['Origin req/s', CHART_COLORS.info, (d) => d.origin_requests_per_second ?? 0],
             ['Pass', '#f97316', (d) => d.pass_requests ?? 0],
@@ -238,6 +240,7 @@ export function OriginTab({ tick, rtDown, historicalHref, series, rollingAvg }: 
         dualYAxis
         yAxisSuffix=" req/s"
         y2AxisSuffix="%"
+        helpText="Plots live requests sent forward to origin (left axis) against Shield POP hit percentage (right axis). Healthy origin shielding keeps Origin req/s flat during global cache misses."
         traces={seriesTraces(series, [
           ['Origin req/s', CHART_COLORS.info, (d) => d.origin_requests_per_second ?? 0],
           ['Shield Hit %', '#22c55e', (d) => (d.shield_hit_ratio ?? 0) * 100, 'y2'],

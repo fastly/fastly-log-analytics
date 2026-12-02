@@ -1,8 +1,10 @@
 # Frontend route topology
 
-Status of every route under `app/` — rendering mode (CSR / RSC / hybrid), data-fetch boundary, prefetch policy, and the URL state model. Encodes the parts of ADR-05 + Phase 9a (cleanup_plan) that have actually shipped and calls out the remaining work.
+Status of every route under `app/` — rendering mode (CSR / RSC / hybrid), data-fetch boundary, prefetch policy, and the URL state model. Encodes the parts of ADR-05 and Phase 9a that have actually shipped and calls out the remaining work.
 
 ## Route table
+
+Cloud's static export builds use [`static-export-policy.json`](../static-export-policy.json). `prunePaths` defines which frontend files the release and E2E export builders remove; the release builder reads it from the frozen frontend snapshot, so policy changes invalidate the frontend export cache. All supported non-root `page.tsx` routes remain in the export while unsupported server/admin-action routes are pruned.
 
 | Route | Render mode | Cold-load data path | URL state model | Notes |
 |---|---|---|---|---|
@@ -14,10 +16,10 @@ Status of every route under `app/` — rendering mode (CSR / RSC / hybrid), data
 | `/security` | Hybrid RSC + CSR client page | SSR'd bootstrap + `apiSsrFetch` security bundle (`<HydrationBoundary>`) → client `SecurityClient` | `?service=`, `?start_time=`, `?end_time=`, `?filters=` | |
 | `/sessions` | CSR client page | SSR'd bootstrap → client `useServiceQuery('sessions')` | `?service=`, `?start_time=`, `?end_time=` | |
 | `/insights` | CSR client page | SSR'd bootstrap → client `InsightsClient` (`/api/insight-availability` + `/api/insights`) | `?service=`, `?tab=`, `?window=`, `?baseline=`, `?status=` | |
+| `/casebooks` | CSR client page | SSR'd bootstrap → client `CasebooksClient` (`/api/casebooks`) | `?service=`, `?id=` | Admin CRUD; read-only (PII-scrubbed for masked sessions) for Analysts |
 | `/assets-shield` | Hybrid RSC + CSR client page | SSR'd bootstrap + `apiSsrFetch` assets-shield (`<HydrationBoundary>`) → client `AssetsShieldClient` | `?service=`, `?start_time=`, `?end_time=`, `?filters=` | |
 | `/streaming` | Hybrid RSC + CSR client page | SSR'd bootstrap + `apiSsrFetch` streaming (`<HydrationBoundary>`) → client `StreamingClient` | `?service=`, `?start_time=`, `?end_time=`, `?filters=` | |
 | `/query` | CSR client page | SSR'd bootstrap → client SQL editor + per-run query | `?service=`, `?mode=raw\|structured`, `?start_time=`, `?end_time=`, `?range=`, `?filters=`, `?q=` (raw mode) | Raw mode owns `?mode`/`?q` via direct `router.replace` (not nuqs yet); structured-mode filter/range params now mirror the other ReportLayout pages via `useFilterUrlWriteback` so URLs are shareable |
-| `/charts` | CSR client page | SSR'd bootstrap → client `useReportConfig` | `?service=`, `?start_time=`, `?end_time=`, `?metric=`, `?compare=` | |
 | `/alerts` | Hybrid RSC + CSR client page | SSR'd bootstrap + `apiSsrFetch` alerts (`<HydrationBoundary>`) → client `AlertsClient` | `?service=` | |
 | `/logs` | Hybrid RSC + CSR client page (admin) | SSR'd bootstrap + `apiSsrFetch` logs state (`<HydrationBoundary>`) → client `LogsClient` | `?service=`, `?tab=` | Admin-only — blocked at `/api/services/{id}/logging-settings` etc. via `_ANALYST_BLOCKED_SUBPATH_REGEX` and `/api/admin/storage-*` via `_ANALYST_BLOCKED_PREFIXES` |
 | `/usage` | CSR client page (admin) | SSR'd bootstrap → client `usePrefill` | n/a (no service scope) | Admin-only |
@@ -52,7 +54,7 @@ The serviceStore migration is intentionally scoped tight: `useUrlServiceSync` is
 
 ## Prefetch policy
 
-- **Sidebar nav links** ([`components/AppLayout.tsx`](../components/AppLayout.tsx) `NavLink`): hover-prefetch via Next.js default `<Link prefetch>`. Click-to-render feels instant on warm cache.
+- **Sidebar nav links** ([`components/AppLayoutChrome.tsx`](../components/AppLayoutChrome.tsx) `NavLink`): hover-prefetch uses the same URL as navigation. Same-route and cross-route links retain only the canonical `service`, `range`, `start_time`, `end_time`, and `filters` parameters, with the selected service taking precedence. Source-page detail tokens, auth/share parameters, SQL, and other route-specific options are not carried over.
 - **`world.geojson`** prefetched via `<link rel="prefetch">` ONLY on `/dashboard` + `/network` (the routes that mount maps). Other pages don't waste the 251 KB raw / 102 KB gzip.
 - **`/api/bootstrap`** SSR'd in root layout (every page). The dehydrated state inflates HTML by ~15 KB gzip but eliminates the cold-load client fetch RTT (~300-600 ms on prod-tunnel) for every page navigation.
 
@@ -80,11 +82,12 @@ Implemented across [`app/layout.tsx`](../app/layout.tsx), [`lib/api.ts`](../lib/
 6. **Async buttons:** `<Loader2 className="h-3 w-3 mr-1 animate-spin" />` plus a pending label (`Saving…`).
 7. **Prefetch:** `<Link prefetch>` is the default; `prefetch={false}` is used in dense lists. Links whose target needs an API call use `onMouseEnter` → `queryClient.prefetchQuery(...)` (see `AdminPrefetchLinks`).
 8. **`router.replace()` inside effects** is wrapped in `startTransition`.
-9. **React Query defaults** (`QueryProvider`): `staleTime: 30s`, `gcTime: 5min`, `refetchOnWindowFocus: false`.
+9. **React Query defaults** (`QueryProvider`): `staleTime: 5min`, `gcTime: 5min`, `refetchOnWindowFocus: false`.
+10. **Cloud analysis progress:** `AppLayout` mounts `CloudLoadingProgress` only in Cloud mode. The floating panel follows Account → Log range → File list → Analysis and reports processed files plus downloaded/cached bytes. Use `beginCloudLoading(stage)` from `lib/cloud-engine/loading-progress.ts`, update its handle with `{ stage, progress, refreshing }`, and call `finish(success)` in `finally`. Each handle owns one operation, so completing or cancelling it never hides another active run. Dashboard and telemetry clients already track their own runs; do not wrap those calls in a second Analysis handle.
 
 ## Deferred (NOT in this Phase 9a chunk)
 
-- **Drop `PlotlyPrewarm` + `MapPrewarm`** (cleanup_plan Phase 9a.2). These render a 1×1px hidden chart on app mount to force the ~500-1000 ms plotly/maplibre init to happen during page load instead of when real chart data arrives. They look like hacks but they're load-bearing — saves a visible cold-load gap. Dropping requires a paired modulepreload-execution mechanism (preload + on-load handler that calls into the factory). Tracked as a separate workstream.
+- **Drop `PlotlyPrewarm` + `MapPrewarm`** (Phase 9a.2). These render a 1×1px hidden chart on app mount to force the ~500-1000 ms plotly/maplibre init to happen during page load instead of when real chart data arrives. They look like hacks but they're load-bearing — saves a visible cold-load gap. Dropping requires a paired modulepreload-execution mechanism (preload + on-load handler that calls into the factory). Tracked as a separate workstream.
 - **`useViewMetricUrlSync` → nuqs migration** (Phase 9a.6 full scope). Touches the filter URL codec + 16 `useFilterStore` consumers + every analytics page that uses URL filters. The `useUrlServiceSync` migration in THIS chunk demonstrates the pattern; the filter migration is its own session.
 - **A11Y screen-reader tables for maps** (NetworkMap, ChoroplethMap, ShieldingMap). Geographic data needs alt-text summary + region list, not the table shape the `PlotlyChart` companion uses. Separate design pass.
 - **Web Worker for non-dashboard charts**. `chartDataWorker` infrastructure shipped, currently only routed by the dashboard's `trafficData` path. Extending to origin / performance / security / sessions is a one-liner per page once their per-page data-build helpers go through `buildTrafficDataAsync`-style wrappers.

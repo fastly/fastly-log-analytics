@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import sqlite3
+from collections.abc import Iterator
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
-from threading import Event
+from threading import Event, Lock, current_thread
 from time import monotonic, sleep
 from types import SimpleNamespace
 from typing import Any
@@ -25,7 +27,7 @@ from backend.high_scale.aggregate_query import (
     query_clickhouse_aggregate,
     query_clickhouse_aggregates_batch,
 )
-from backend.high_scale.archive import HistoricalJob, HistoricalJobManager, HistoricalJobState, ServingWatermark
+from backend.high_scale.archive import ServingWatermark
 from backend.high_scale.dashboard import aggregates, bundle, header_metrics
 from backend.high_scale.ingest_controller import HighScaleService
 from backend.high_scale.insights import (
@@ -35,6 +37,7 @@ from backend.high_scale.insights import (
     cache_collapse_detail_endpoint,
     insights_endpoint,
 )
+from backend.high_scale.insights.rollup import ROLLUP_DETECTIONS, ROLLUP_SHAPES
 from backend.high_scale.network import (
     get_pop_health,
     get_transport_metrics,
@@ -45,19 +48,12 @@ from backend.high_scale.network import (
 from backend.high_scale.origin import aggregates as origin_aggregates
 from backend.high_scale.query_service import (
     SCATTER_SAMPLE_SIZE,
-    QueryIntent,
-    QueryPlan,
-    QueryRequest,
-    QueryRouter,
-    QueryRouterConfig,
-    QueryTier,
     build_origin_projection_rows,
     build_performance_projection_rows,
-    query_cmcd_facts,
     query_request_facts,
-    query_rum_facts,
 )
 from backend.high_scale.recovery import RecoveryReport
+from backend.high_scale.sampling import clickhouse_sample_weight_sql
 from backend.high_scale.sessions import sessions_detail, sessions_endpoint
 from backend.models.analytics import (
     AggregatesRequest,
@@ -68,7 +64,6 @@ from backend.models.analytics import (
     NetworkHealthRequest,
     NetworkQualityRequest,
     PerformanceAggregatesResponse,
-    RawRequest,
     SecurityTopBotsResponse,
     SessionDetailRequest,
     SessionsRequest,
@@ -126,60 +121,8 @@ def test_request_rum_and_cmcd_facts_queries() -> None:
                 cursor_secret=b"secret", watermark=_watermark(), limit=limit,
             )  # fmt: skip
 
-    rum_client = _Client([_row(1, "event-1")])
-    query_rum_facts(
-        rum_client, service_id="svc", domain="rum_vitals", start=t0, end=t1,
-        cursor_secret=b"secret", watermark=_watermark("rum_vitals"),
-    )  # fmt: skip
-    assert "FROM rum_vitals_facts" in rum_client.sql
-
-    cmcd_client = _Client([_row(1, "projection-1")])
-    query_cmcd_facts(
-        cmcd_client, service_id="svc", start=t0, end=t1, cursor_secret=b"secret", watermark=_watermark("cmcd")
-    )
-    assert "FROM cmcd_projection_facts" in cmcd_client.sql and "projection_key AS event_id" in cmcd_client.sql
-
 
 NOW = datetime(2026, 9, 11, 12, 0, tzinfo=UTC)
-
-
-def request(*, hours_old: int, hours: int = 1, intent: QueryIntent = QueryIntent.RAW) -> QueryRequest:
-    end = NOW - timedelta(hours=hours_old)
-    return QueryRequest("svc", "request", end - timedelta(hours=hours), end, intent)
-
-
-@pytest.mark.parametrize(
-    ("hours_old", "hours", "intent", "tier", "sources", "queued", "bounded", "max_rows"),
-    [
-        (2, 1, QueryIntent.TRIAGE, QueryTier.TRIAGE_AGGREGATE, ("aggregates",), False, False, None),
-        (2, 1, QueryIntent.RAW, QueryTier.RECENT_FACTS, ("clickhouse_facts",), False, False, None),
-        (24 * 10, 1, QueryIntent.RAW, QueryTier.WARM_FACTS_ARCHIVE, ("clickhouse_facts", "fos_archive"), False, False, None),
-        (24 * 45, 2, QueryIntent.RAW, QueryTier.COLD_JOB, ("queued_query_job",), True, True, 500),
-    ],
-)  # fmt: skip
-def test_query_router_tier_selection(hours_old, hours, intent, tier, sources, queued, bounded, max_rows) -> None:
-    plan = QueryRouter().plan(request(hours_old=hours_old, hours=hours, intent=intent), now=NOW)
-    assert plan.tier is tier and plan.sources == sources and plan.queued is queued and plan.bounded is bounded
-    if max_rows is not None:
-        assert plan.max_rows == max_rows
-
-
-@pytest.mark.parametrize(
-    ("request_value", "message"),
-    [
-        (request(hours_old=24 * 45, hours=24 * 8), "cold query range"),
-        (QueryRequest("", "request", NOW - timedelta(hours=1), NOW), "service id"),
-        (QueryRequest("svc", "unknown", NOW - timedelta(hours=1), NOW), "domain"),
-        (QueryRequest("svc", "request", NOW, NOW - timedelta(hours=1)), "query end"),
-        (QueryRequest("svc", "request", datetime(2026, 9, 11, 11), NOW), "timezone"),
-        (QueryRequest("svc", "request", NOW - timedelta(minutes=1), NOW + timedelta(minutes=1)), "future"),
-    ],
-)
-def test_query_range_and_identity_validation(request_value: QueryRequest, message: str) -> None:
-    with pytest.raises(ValueError, match=message):
-        QueryRouter().plan(request_value, now=NOW)
-    with pytest.raises(ValueError, match="warm retention"):
-        QueryRouter(QueryRouterConfig(warm_retention=timedelta(hours=1)))
 
 
 def test_request_filter_clauses_translation_and_safety() -> None:
@@ -209,10 +152,22 @@ def test_request_filter_clauses_translation_and_safety() -> None:
     assert f_params["flt_k0"] == "ttl"
 
 
-@pytest.mark.parametrize("key", ["_bot_name", "_ngwaf_bot_name", "_tunnel_requests", "waf_sig_ind"])
+@pytest.mark.parametrize("key", ["_bot_name", "_ngwaf_bot_name", "_tunnel_requests"])
 def test_filters_the_fact_table_cannot_express_raise(key: str) -> None:
     with pytest.raises(ValueError, match="do not support filtering"):
         request_filter_clauses({key: {"mode": "include", "values": ["x"]}})
+
+
+@pytest.mark.parametrize(
+    ("key", "backing"),
+    [("waf_sig_ind", "waf_sig"), ("edge_score_reason_ind", "edge_score_reason")],
+)
+def test_virtual_csv_filters_expand_via_array_exists(key: str, backing: str) -> None:
+    clauses, params = request_filter_clauses({key: {"mode": "include", "values": ["SQLI", "XSS"]}})
+    assert len(clauses) == 1
+    assert "arrayExists(x -> trimBoth(x) IN (" in clauses[0]
+    assert params["flt_k0"] == backing
+    assert params["flt_0_0"] == "SQLI" and params["flt_0_1"] == "XSS"
 
 
 def test_high_scale_cache_observations_do_not_execute_the_repeat() -> None:
@@ -309,7 +264,6 @@ def test_dashboard_cache_keeps_empty_and_default_field_selections_distinct(empty
         assert repeat.data == response.data
 
 
-@pytest.mark.parametrize("reader", ["field_values", "raw_df"])
 @pytest.mark.parametrize(
     ("start", "end"),
     [
@@ -319,12 +273,9 @@ def test_dashboard_cache_keeps_empty_and_default_field_selections_distinct(empty
         ("2026-01-01T01:00:00Z", None),
     ],
 )
-def test_dashboard_fact_readers_preserve_exact_bounds(reader: str, start: str | None, end: str | None) -> None:
+def test_dashboard_fact_readers_preserve_exact_bounds(start: str | None, end: str | None) -> None:
     service, client = _net_service()
-    if reader == "field_values":
-        dashboard.field_values(service, FieldValuesRequest(field="country", search="US"), start, end)
-    else:
-        dashboard.raw_df(service, RawRequest(), start, end)
+    dashboard.field_values(service, FieldValuesRequest(field="country", search="US"), start, end)
     ((sql, params),) = client.calls
     assert params["service_id"] == service.service_id
     assert "high_scale_batch_publications FINAL" in sql
@@ -332,7 +283,7 @@ def test_dashboard_fact_readers_preserve_exact_bounds(reader: str, start: str | 
         assert "event_timestamp >= {start:DateTime64(3)}" in sql
         assert params["start"] == datetime.fromisoformat(start)
     if end is not None:
-        assert "event_timestamp <= {end_upper:DateTime64(3)}" in sql
+        assert "event_timestamp < {end_upper:DateTime64(3)}" in sql
         assert params["end_upper"] == datetime.fromisoformat(end)
 
 
@@ -381,92 +332,11 @@ def test_network_queries_have_named_fact_sections(reader: str, expected_queries:
 def test_bot_component_and_network_bundle_section_attribution() -> None:
     client, net_client = _ScopeClient(), _ScopeClient()
     bot_resp = security.top_bots(SimpleNamespace(service_id="service-test", client=client), SimpleNamespace(filters={}), "2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z")  # fmt: skip
-    assert bot_resp.section_timings[0]["source"] == "mixed" and [s["source"] for s in client.scopes] == ["fact", "projection"]  # fmt: skip
+    assert bot_resp.section_timings[0]["source"] == "projection" and [s["source"] for s in client.scopes] == ["projection", "projection"]  # fmt: skip
     assert len({s["section_id"] for s in client.scopes}) == 1
     net_resp = network.network_bundle(SimpleNamespace(service_id="service-test", client=net_client), NetworkBundleRequest(sections=["pop_health"]), "2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z")  # fmt: skip
     assert net_resp.pop_health == [] and len(net_client.scopes) == 1 and len(net_resp.section_timings) == 1
     assert net_resp.section_timings[0]["section_id"] == net_client.scopes[0]["section_id"] and net_resp.section_timings[0]["section"] == "network.pop_health"  # fmt: skip
-
-
-def cold_plan(*, max_rows: int = 3, tier: QueryTier = QueryTier.COLD_JOB, queued: bool = True) -> QueryPlan:
-    return QueryPlan(
-        service_id="svc", domain="request", intent=QueryIntent.RAW, tier=tier,
-        start=NOW - timedelta(days=2), end=NOW - timedelta(days=1),
-        sources=("queued_query_job",) if queued else ("clickhouse_facts",),
-        queued=queued, bounded=queued, max_rows=max_rows, reason="test",
-    )  # fmt: skip
-
-
-def wait_for(manager: HistoricalJobManager, job_id: str, state: HistoricalJobState) -> HistoricalJob:
-    deadline = monotonic() + 2
-    while monotonic() < deadline:
-        job = manager.get(job_id)
-        if job is not None and job.state is state:
-            return job
-        sleep(0.005)
-    raise AssertionError(f"job did not reach {state}")
-
-
-def test_job_completes_and_stops_at_max_rows() -> None:
-    manager = HistoricalJobManager(max_output_bytes=100, terminal_grace_ttl=timedelta(seconds=60))
-    job = wait_for(manager, manager.submit(cold_plan(), lambda: [{"id": 1}, {"id": 2}]), HistoricalJobState.COMPLETED)
-    assert job.rows == ({"id": 1}, {"id": 2}) and job.row_count == 2 and job.output_bytes <= 100
-    manager.shutdown()
-
-    manager2 = HistoricalJobManager(max_output_bytes=10_000)
-    consumed: list[int] = []
-
-    def bounded_rows():
-        for idx in range(10):
-            consumed.append(idx)
-            yield {"id": idx}
-
-    job2 = wait_for(manager2, manager2.submit(cold_plan(max_rows=2), bounded_rows), HistoricalJobState.COMPLETED)
-    assert job2.rows == ({"id": 0}, {"id": 1}) and job2.row_count == 2 and len(consumed) <= 3
-    manager2.shutdown()
-
-
-@pytest.mark.parametrize("mode", ["cancel", "expire"])
-def test_cancellation_and_expiry_are_observed_during_iteration(mode: str) -> None:
-    clock = [NOW]
-    manager = HistoricalJobManager(ttl=timedelta(seconds=1), max_output_bytes=10_000, clock=lambda: clock[0])
-    started, release = Event(), Event()
-
-    def rows():
-        started.set()
-        yield {"id": 1}
-        release.wait(2)
-        yield {"id": 2}
-
-    job_id = manager.submit(cold_plan(max_rows=10), rows, now=clock[0])
-    assert started.wait(1)
-    if mode == "cancel":
-        assert manager.cancel(job_id) is True
-        expected_state = HistoricalJobState.CANCELLED
-    else:
-        clock[0] += timedelta(seconds=2)
-        expected_state = HistoricalJobState.EXPIRED
-    release.set()
-    assert wait_for(manager, job_id, expected_state).rows == ({"id": 1},)
-    manager.shutdown()
-
-
-def test_output_byte_limit_purging_and_plan_validation() -> None:
-    manager = HistoricalJobManager(max_output_bytes=20)
-    job = wait_for(manager, manager.submit(cold_plan(max_rows=10), lambda: [{"value": "x" * 100}]), HistoricalJobState.FAILED)  # fmt: skip
-    assert job.rows == () and job.error == "historical job output exceeds byte limit"
-    manager.shutdown()
-
-    manager2 = HistoricalJobManager(terminal_grace_ttl=timedelta(seconds=1))
-    job_id = manager2.submit(cold_plan(), lambda: [])
-    completed = wait_for(manager2, job_id, HistoricalJobState.COMPLETED)
-    assert completed.terminal_at is not None and manager2.get(job_id, now=completed.terminal_at + timedelta(seconds=2)) is None  # fmt: skip
-    manager2.shutdown()
-
-    manager3 = HistoricalJobManager()
-    with pytest.raises(ValueError, match="cold"):
-        manager3.submit(cold_plan(max_rows=1, tier=QueryTier.RECENT_FACTS, queued=False), lambda: [])
-    manager3.shutdown()
 
 
 # ── Merged from tests/high_scale/test_sessions.py ──
@@ -528,7 +398,10 @@ def test_session_filters_fencing_sorting_paging_and_flags() -> None:
     assert params["flt_0_0"] == "US" and params["flt_k1"] == "pop" and params["flt_1_0"] == "SJC" and params["service_id"] == "svc"  # fmt: skip
     assert "publication_state='visible'" in sql and "high_scale_batch_publications FINAL" in sql
     assert "domain='request'" in sql and "event_timestamp >= {start_time:DateTime64(3)}" in sql
-    assert "lower(edge) IN ('1', 'true')" in sql and "lower(edge) IN ('0', 'false')" in sql
+    assert (
+        "lower(custom_fields['edge']) IN ('1', 'true')" in sql
+        and "lower(custom_fields['edge']) IN ('0', 'false')" in sql
+    )
 
     c_sort, c_bad_sort, c_page, c_flags, c_stream = _SessClient(), _SessClient(), _SessClient(), _SessClient(), _SessClient()  # fmt: skip
     _run_sess(c_sort, sort_by="req_count", sort_dir="asc")
@@ -549,6 +422,38 @@ def test_session_filters_fencing_sorting_paging_and_flags() -> None:
     _run_sess(c_stream, streaming_only=True)
     stream_sql, stream_params = c_stream.sql("sessions:page")
     assert "cmcd['sid']" in stream_sql and "custom_fields['cmcd_sid']" not in stream_sql and stream_params.get("streaming_only") == 1  # fmt: skip
+
+
+@pytest.mark.no_postgres
+def test_session_ctes_avoid_sibling_select_aliases_for_clickhouse_24_8() -> None:
+    """ClickHouse 24.8 rejects GROUP BY SELECT lists referencing sibling aliases and untyped/mixed if() branches."""
+    import re
+
+    expected_aliases = {
+        "_SESSIONS_INDEX_FAST_CTE": ("p_min_ms", "p_max_ms", "raw_ts"),
+        "_SESSIONS_SLIM_INDEX_FAST_CTE": ("p_min_ms", "p_max_ms", "raw_ts"),
+        "_SESSIONS_FAST_CTE": ("p_min_ms", "p_max_ms", "raw_ev", "raw_bytes"),
+    }
+    for cte_name, aliases in expected_aliases.items():
+        cte = getattr(hs_sessions, cte_name)
+        m = re.search(r"pair_grouped AS \(\s*SELECT(.*?)FROM raw_events\s+GROUP BY", cte, re.DOTALL)
+        assert m is not None, cte_name
+        pair_grouped_select = m.group(1)
+        for alias in aliases:
+            assert f"AS {alias}" in pair_grouped_select, (cte_name, alias)
+            without_decl = pair_grouped_select.replace(f"AS {alias}", "")
+            assert not re.search(rf"\b{alias}\b", without_decl), (
+                f"{cte_name} references sibling alias {alias} in pair_grouped SELECT"
+            )
+        raw_m = re.search(r"WITH raw_events AS \(\s*SELECT(.*?)FROM request_facts", cte, re.DOTALL)
+        assert raw_m is not None, cte_name
+        assert "AS edge," not in raw_m.group(1) and "AS status," not in raw_m.group(1), cte_name
+        assert ", []" not in cte and ",\n                []" not in cte, (
+            f"{cte_name} contains untyped [] literal inside if()"
+        )
+        assert "starts[sess_idx + 1] - 1, length(" not in cte
+        assert "starts[sess_idx + 1] - starts[sess_idx], length(" not in cte
+        assert "pair_sorted AS (" in cte and "pair_sessions AS (" in cte
 
 
 def test_session_totals_empty_pages_availability_and_cleaning() -> None:
@@ -604,7 +509,8 @@ def test_detail_and_two_phase_session_enrichment() -> None:
     page_sql, _ = calls[0]
     enrich_sql, enrich_params = calls[1]
     assert "uniqState" not in page_sql and "medianState" not in page_sql
-    assert "sessions:enrich" in enrich_sql and enrich_params["en_ip_0"] == "203.0.113.7"
+    assert "sessions:enrich" in enrich_sql and "JSONExtract({en_uips:String}, 'Array(String)')" in enrich_sql
+    assert json.loads(enrich_params["en_ips"]) == ["203.0.113.7"]
     assert "min(country) AS en_country" in enrich_sql and "min(country) AS country" not in enrich_sql
     s0 = res["sessions"][0]
     assert (s0["asn"], s0["country"], s0["unique_urls"], s0["ua"], s0["median_rtt_ms"], s0["edge_sid"]) == (15169, "DE", 77, "Mozilla/5.0", 8.25, "es-fast")  # fmt: skip
@@ -620,6 +526,7 @@ def test_detail_and_two_phase_session_enrichment() -> None:
 class PredicateClient:
     def __init__(self, timestamps: list[datetime]) -> None:
         self.calls: list[str] = []
+        self._lock = Lock()
         self.db = sqlite3.connect(":memory:", check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.create_function("toStartOfMinute", 1, lambda value: value[:16] + ":00.000000")
@@ -649,13 +556,18 @@ class PredicateClient:
         return value.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S.%f")
 
     def execute(self, sql: str, params: dict | None = None) -> list[dict]:
-        self.calls.append(sql)
-        sql = re.sub(r"\{(\w+):[^}]+\}", r":\1", sql).replace(" FINAL", "")
-        sql = sql.replace(
-            "toStartOfInterval(bucket_start, INTERVAL :bucket_seconds SECOND)", "toStartOfMinute(bucket_start)"
-        ).replace("LIMIT 10 BY dimension", "")
-        bindings = {k: self.stamp(v) if isinstance(v, datetime) else v for k, v in (params or {}).items()}
-        return [dict(row) for row in self.db.execute(sql, bindings).fetchall()]
+        with self._lock:
+            self.calls.append(sql)
+            if " AS min_sample_prob FROM request_facts " in sql:
+                return [{"min_sample_prob": None}]
+            sql = re.sub(r"\{(\w+):[^}]+\}", r":\1", sql).replace(" FINAL", "")
+            sql = sql.replace(clickhouse_sample_weight_sql(), "1.0")
+            sql = sql.replace(dashboard._SAMPLE_PROB, "1.0")
+            sql = sql.replace(
+                "toStartOfInterval(bucket_start, INTERVAL :bucket_seconds SECOND)", "toStartOfMinute(bucket_start)"
+            ).replace("LIMIT 10 BY dimension", "")
+            bindings = {k: self.stamp(v) if isinstance(v, datetime) else v for k, v in (params or {}).items()}
+            return [dict(row) for row in self.db.execute(sql, bindings).fetchall()]
 
 
 _WINDOWS = [
@@ -695,7 +607,7 @@ def test_dashboard_matches_exact_half_open_facts(event_window, entrypoint) -> No
     client = service.client
     expected = client.db.execute(
         "SELECT count(*) FROM request_facts WHERE service_id = 'svc' AND publication_state = 'visible' "
-        "AND batch_id = 'facts' AND event_timestamp >= ? AND event_timestamp <= ?",
+        "AND batch_id = 'facts' AND event_timestamp >= ? AND event_timestamp < ?",
         (client.stamp(start), client.stamp(end)),
     ).fetchone()[0]
 
@@ -782,6 +694,7 @@ def _run_perf(client: _PerfClient, req=None, sections=None, start=_PERF_START, e
     return hs_performance.performance_aggregates(_perf_service(client), req or _perf_req(), start, end, sections=sections)  # fmt: skip
 
 
+@pytest.mark.no_postgres
 def test_waterfall_scatter_and_top_asn_labels(monkeypatch) -> None:
     wf_row = {"component_count": 4, "edge_processing": 12.5, "origin_wait": 40.0, "origin_download": 5.0, "client_download": 9.25}  # fmt: skip
     client = _PerfClient({"waterfall": [wf_row]})
@@ -793,19 +706,62 @@ def test_waterfall_scatter_and_top_asn_labels(monkeypatch) -> None:
 
     zero_row = {"component_count": 0, "edge_processing": None, "origin_wait": None, "origin_download": None, "client_download": None}  # fmt: skip
     res_zero = _run_perf(_PerfClient({"waterfall": [zero_row]}), sections={"waterfall"})
-    assert res_zero.waterfall.avg is not None and res_zero.waterfall.avg.model_dump() == dict.fromkeys(("edge_processing", "origin_wait", "origin_download", "client_download"), 0.0)  # fmt: skip
+    assert res_zero.waterfall.avg is None
+    res_empty = _run_perf(_PerfClient({"waterfall": []}), sections={"waterfall"})
+    assert res_empty.waterfall.avg is None
 
     sc_client = _PerfClient({"scatter": [{"origin_ms": 100.0, "edge_ms": 150.0, "cache": "MISS"}, {"origin_ms": 20.0, "edge_ms": 100.0, "cache": "HIT"}, {"origin_ms": 5.0, "edge_ms": 1.0, "cache": ""}]})  # fmt: skip
     sc_res = _run_perf(sc_client, sections={"scatter", "waterfall"})
     assert [(p.origin, p.edge, p.cache) for p in sc_res.scatter] == [(100.0, 150.0, "MISS"), (20.0, 100.0, "HIT"), (5.0, 1.0, None)]  # fmt: skip
     sc_sql, sc_params = sc_client.sql_for("scatter")
-    assert "FROM performance_scatter_samples" in sc_sql and "ORDER BY sample_key" in sc_sql and sc_params["scatter_limit"] == 300  # fmt: skip
+    assert "FROM performance_scatter_samples" in sc_sql and "semantic_version = {scatter_semantic_version:UInt8}" in sc_sql  # fmt: skip
+    assert "ORDER BY sample_key" in sc_sql and sc_params["scatter_limit"] == 300 and sc_params["scatter_semantic_version"] == 2  # fmt: skip
 
-    monkeypatch.setattr("backend.core.duckdb.get_asn_names", lambda service_id, asns: {7922: "Comcast Cable"} if asns else {})  # fmt: skip
+    fallback_client = _PerfClient(
+        {
+            "scatter": [],
+            "scatter_fallback": [{"origin_ms": 7.0, "edge_ms": 3.0, "cache": "MISS"}],
+        }
+    )
+    fallback_res = _run_perf(fallback_client, sections={"scatter"})
+    assert [(p.origin, p.edge, p.cache) for p in fallback_res.scatter] == [(7.0, 3.0, "MISS")]
+    fallback_sql, fallback_params = fallback_client.sql_for("scatter_fallback")
+    assert "FROM request_facts" in fallback_sql and "ORDER BY cityHash64(event_id)" in fallback_sql
+    assert fallback_params["scatter_limit"] == 300
+
+    monkeypatch.setattr("backend.core.fos_client.get_asn_names", lambda service_id, asns: {7922: "Comcast Cable"} if asns else {})  # fmt: skip
     row = {**_PERCENTILE_ROW, "value": "7922", "req_count": 40}
     res_asn = _run_perf(_PerfClient({"top_asns": [row, {**row, "value": "64512"}]}), sections={"top_asns", "top_urls"})
     assert [a.asn for a in res_asn.top_asns] == [7922, 64512]
     assert res_asn.top_asns[0].label == "Comcast Cable (7922)" and res_asn.top_asns[1].label == "AS64512"
+
+
+@pytest.mark.no_postgres
+def test_scatter_mixed_legacy_and_v2_range_falls_back_to_full_range_facts() -> None:
+    client = _PerfClient(
+        {
+            "scatter_versions": [{"legacy_rows": 4, "v2_rows": 3}],
+            "scatter": [{"origin_ms": 99.0, "edge_ms": 1.0, "cache": "HIT"}],
+            "scatter_fallback": [
+                {"origin_ms": 7.0, "edge_ms": 3.0, "cache": "MISS"},
+                {"origin_ms": 11.0, "edge_ms": 5.0, "cache": "HIT"},
+            ],
+        }
+    )
+
+    response = _run_perf(client, sections={"scatter"})
+
+    assert [(point.origin, point.edge, point.cache) for point in response.scatter] == [
+        (7.0, 3.0, "MISS"),
+        (11.0, 5.0, "HIT"),
+    ]
+    assert client.markers == {"scatter_versions", "scatter_fallback"}
+    version_sql, version_params = client.sql_for("scatter_versions")
+    assert "countIf(semantic_version != {scatter_semantic_version:UInt8}) AS legacy_rows" in version_sql
+    assert version_params["scatter_semantic_version"] == 2
+    _, fallback_params = client.sql_for("scatter_fallback")
+    assert fallback_params["start"] == version_params["start"]
+    assert fallback_params["end"] == version_params["end"]
 
 
 @pytest.mark.parametrize("filtered", [False, True])
@@ -825,7 +781,7 @@ def test_asn_enrichment_is_disjoint_overhead_and_cache_reuse_is_historical(monke
         clock[0] += 0.04
         return {7922: "Comcast Cable"}
 
-    monkeypatch.setattr("backend.core.duckdb.get_asn_names", labels)
+    monkeypatch.setattr("backend.core.fos_client.get_asn_names", labels)
     client = Client({"top_asns": [{**_PERCENTILE_ROW, "value": "7922", "req_count": 40}]})
     req = _perf_req(filters={"country": FilterSpec(mode="include", values=["US"])} if filtered else {})
     token = current_attribution.set(Attribution(kind="admin", request_id="request-perf"))
@@ -858,6 +814,7 @@ def test_sort_by_orders_the_top_tables(sort_by, column):
         assert f"ORDER BY {column} DESC NULLS LAST" in client.sql_for(marker)[0]
 
 
+@pytest.mark.no_postgres
 def test_perf_latencies_thresholds_sections_ttl_and_unfiltered_projections() -> None:
     client = _PerfClient({"top_urls": [_PERCENTILE_ROW]})
     res = _run_perf(client, sections={"top_urls", "top_asns"})
@@ -865,17 +822,22 @@ def test_perf_latencies_thresholds_sections_ttl_and_unfiltered_projections() -> 
     assert (url.avg, url.p50, url.p95, url.p99) == (12.5, 10.0, 20.0, 30.0) and client.sql_for("top_urls")[0].count("/ 1000.0") == 4  # fmt: skip
     assert "HAVING req_count > 5" in client.sql_for("top_urls")[0] and "HAVING req_count > 10" in client.sql_for("top_asns")[0]  # fmt: skip
 
-    c_ttl = _PerfClient({"ttl_dist": [{"bucket": "0s", "count": 3, "min_ttl": 0}, {"bucket": "<30m", "count": 7, "min_ttl": 1201}]})  # fmt: skip
+    c_ttl = _PerfClient({"ttl_dist": [{"bucket": "< 60s", "count": 3, "min_ttl": 0}, {"bucket": "1m - 1h", "count": 7, "min_ttl": 1201}]})  # fmt: skip
     res_ttl = _run_perf(c_ttl, sections={"ttl_dist"})
     assert c_ttl.markers == {"ttl_dist"} and res_ttl.top_urls == [] and res_ttl.top_asns == [] and res_ttl.scatter == [] and res_ttl.waterfall.avg is None  # fmt: skip
-    assert [(b.bucket, b.count) for b in res_ttl.ttl_dist] == [("0s", 3), ("<30m", 7)]
+    assert [(b.bucket, b.count) for b in res_ttl.ttl_dist] == [("< 60s", 3), ("1m - 1h", 7)]
     ttl_sql, _ = c_ttl.sql_for("ttl_dist")
-    assert "FROM request_aggregates" in ttl_sql and "LIMIT" not in ttl_sql and all(edge in ttl_sql for edge in ("'<30m'", "'<3h'", "'<1w'", "'<1y'", "'>1y'"))  # fmt: skip
+    assert "FROM request_aggregates" in ttl_sql and "LIMIT" not in ttl_sql and all(edge in ttl_sql for edge in ("'< 60s'", "'1m - 1h'", "'1h - 1d'", "'> 1d'"))  # fmt: skip
 
-    c_all = _PerfClient({"top_urls": [_PERCENTILE_ROW]})
+    c_all = _PerfClient(
+        {
+            "top_urls": [_PERCENTILE_ROW],
+            "scatter": [{"origin_ms": 1.0, "edge_ms": 2.0, "cache": "HIT"}],
+        }
+    )
     res_all = _run_perf(c_all, sections=None)
     assert isinstance(res_all, PerformanceAggregatesResponse) and res_all.approx is True
-    assert c_all.markers == {"top_urls", "top_asns", "ttl_dist", "waterfall", "scatter"} and not any("request_facts" in sql for sql, _ in c_all.calls)  # fmt: skip
+    assert c_all.markers == {"top_urls", "top_asns", "ttl_dist", "waterfall", "scatter_versions", "scatter"} and not any("request_facts" in sql for sql, _ in c_all.calls)  # fmt: skip
     for sql, params in c_all.calls:
         assert "high_scale_batch_publications" in sql and params["start"].isoformat().startswith("2026-09-16T14:00:00")
 
@@ -913,6 +875,7 @@ def _perf_event(**overrides):
     return event
 
 
+@pytest.mark.no_postgres
 def test_build_performance_projection_rows() -> None:
     events = (
         _perf_event(),
@@ -936,24 +899,34 @@ def test_build_performance_projection_rows() -> None:
     ) == (0.0, 0.0, 0.0, 40.0)  # fmt: skip
 
     empty_proj = build_performance_projection_rows(
-        (_perf_event(ttfb=None), _perf_event(event_id="e2", elapsed=""), _perf_event(event_id="e3", ttfb="nan"))
+        (
+            _perf_event(ttfb=None),
+            _perf_event(event_id="e2", elapsed="", ottfb=None),
+            _perf_event(event_id="e3", ttfb="nan"),
+        )
     )
     assert empty_proj.summary_rows == () and empty_proj.scatter_rows == ()
 
     sc_proj = build_performance_projection_rows(
         (
             _perf_event(),
-            _perf_event(event_id="evt-hit", cache="HIT", elapsed=120_000, ttfb=0.02),
-            _perf_event(event_id="evt-neg", elapsed=1_000, ttfb=0.5),
+            _perf_event(event_id="evt-hit", cache="HIT", elapsed=120_000, ttfb=0.02, ottfb=10_000),
+            _perf_event(event_id="evt-neg", elapsed=1_000, ttfb=0.02),
             _perf_event(event_id="evt-nocache", cache=None),
+            _perf_event(event_id="evt-no-elapsed", elapsed=None, ttfb=0.08, ottfb=30_000),
         )
     )
     assert {(r["cache"], r["origin_ms"], r["edge_ms"]) for r in sc_proj.scatter_rows} == {
-        ("MISS", 100.0, 150.0), ("HIT", 20.0, 100.0), ("", 100.0, 150.0),
+        ("MISS", 40.0, 60.0),
+        ("HIT", 10.0, 10.0),
+        ("", 40.0, 60.0),
+        ("MISS", 30.0, 50.0),
     }  # fmt: skip
     assert all(
-        0 <= r["sample_key"] < 2**64 and r["bucket_start"] == "2026-09-16T14:00:00+00:00" for r in sc_proj.scatter_rows
+        0 <= r["sample_key"] < 2**64 and r["bucket_start"] == "2026-09-16T14:00:00+00:00" and r["semantic_version"] == 2
+        for r in sc_proj.scatter_rows
     )
+    assert sum(row["component_count"] for row in sc_proj.summary_rows) == 4
 
     sample_events = tuple(_perf_event(event_id=f"evt-{i}") for i in range(SCATTER_SAMPLE_SIZE * 2))
     sample_proj = build_performance_projection_rows(sample_events)
@@ -969,6 +942,78 @@ def test_build_performance_projection_rows() -> None:
     assert {(r["dimension"], r["value"]) for r in dim_proj.dimension_rows} == {
         ("url", "/a"), ("url", "/b"), ("asn", "7922"), ("asn", "15169"),
     }  # fmt: skip
+
+
+def test_performance_dimension_sketches_merge_across_minutes_and_preserve_legacy_fallback() -> None:
+    from backend.high_scale._common import percentiles as _exact_percentiles
+    from backend.high_scale.ingest_controller.service import _ORIGIN_COLUMNS
+
+    # Minute 1: 100 fast requests (10 ms = 10_000 us). Minute 2: 100 slow requests (1000 ms = 1_000_000 us).
+    # True combined p50 is ~10-1000 ms midpoint (~505 ms or 10/1000 boundary), p95 and p99 are 1000 ms.
+    # Weighted average of per-minute p99s would wrongly collapse to (10 + 1000) / 2 = 505 ms!
+    fast_us = [10_000.0 + i * 10.0 for i in range(100)]
+    slow_us = [1_000_000.0 + i * 100.0 for i in range(100)]
+    events = tuple(
+        _perf_event(event_id=f"f-{i}", timestamp="2026-09-16T14:00:05Z", url="/skew", asn=64500, elapsed=v)
+        for i, v in enumerate(fast_us)
+    ) + tuple(
+        _perf_event(event_id=f"s-{i}", timestamp="2026-09-16T14:01:05Z", url="/skew", asn=64500, elapsed=v)
+        for i, v in enumerate(slow_us)
+    )
+    proj = build_performance_projection_rows(events)
+    url_rows = [r for r in proj.dimension_rows if r["dimension"] == "url" and r["value"] == "/skew"]
+    assert len(url_rows) == 2
+    assert all(r["latency_sk_v"] and r["latency_sk_w"] for r in url_rows)
+
+    # Simulate ClickHouse quantilesExactWeightedArray(0.5, 0.95, 0.99)(latency_sk_v, latency_sk_w) / 1000.0
+    expanded_us: list[float] = []
+    for row in url_rows:
+        for centroid, weight in zip(row["latency_sk_v"], row["latency_sk_w"], strict=True):
+            expanded_us.extend([centroid] * weight)
+    merged_p50, merged_p95, merged_p99 = (v / 1000.0 for v in _exact_percentiles(expanded_us, (0.5, 0.95, 0.99)))
+    exact_p50, exact_p95, exact_p99 = (v / 1000.0 for v in _exact_percentiles(fast_us + slow_us, (0.5, 0.95, 0.99)))
+    legacy_weighted_p99 = (
+        sum(r["latency_p99_ms"] * r["latency_count"] for r in url_rows)
+        / sum(r["latency_count"] for r in url_rows)
+        / 1000.0
+    )
+    assert merged_p95 == pytest.approx(exact_p95, rel=0.02)
+    assert merged_p99 == pytest.approx(exact_p99, rel=0.02)
+    assert merged_p99 > 980.0 and legacy_weighted_p99 < 550.0  # proves sketch avoids weighted-avg collapse
+    assert merged_p50 <= exact_p50 * 1.05 or abs(merged_p50 - exact_p50) < 500.0
+
+    # Verify ingest_controller writes latency_sk_v / latency_sk_w for performance_dimensions
+    table_name, columns = _ORIGIN_COLUMNS["performance_dimensions"]
+    assert table_name == "performance_minute_dimensions"
+    assert {"latency_sk_v", "latency_sk_w"} <= set(columns)
+
+    # Verify _projection_percentile_rows uses merged sketches with legacy fallback when sumArray(latency_sk_w) == 0
+    executed_sql: list[str] = []
+
+    class _CaptureClient:
+        def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            executed_sql.append(sql)
+            return [
+                {
+                    "value": "/skew",
+                    "req_count": 200,
+                    "avg_ms": 505.0,
+                    "p50_ms": merged_p50,
+                    "p95_ms": merged_p95,
+                    "p99_ms": merged_p99,
+                }
+            ]
+
+    out = _run_perf(_CaptureClient(), sections={"top_urls"})
+    assert len(executed_sql) == 1
+    sql = executed_sql[0]
+    assert "quantilesExactWeightedArray(0.5, 0.95, 0.99)(latency_sk_v, latency_sk_w)[1]" in sql
+    assert "quantilesExactWeightedArray(0.5, 0.95, 0.99)(latency_sk_v, latency_sk_w)[2]" in sql
+    assert "quantilesExactWeightedArray(0.5, 0.95, 0.99)(latency_sk_v, latency_sk_w)[3]" in sql
+    assert "if(sumArray(latency_sk_w) > 0," in sql
+    assert "sum(latency_p99_ms * latency_count)" in sql
+    assert "/ 1000.0 AS p99_ms" in sql
+    assert out.top_urls[0].p99 == pytest.approx(merged_p99, abs=0.1)
 
 
 @pytest.fixture
@@ -1064,7 +1109,8 @@ def _net_service(responder=lambda sql, params: []) -> tuple[HighScaleService, Re
 @pytest.fixture(autouse=True)
 def _no_asn_network_lookup():
     with patch(
-        "backend.core.duckdb.get_asn_names", side_effect=lambda _s, asns: {a: _ASN_NAMES.get(a, f"AS{a}") for a in asns}
+        "backend.core.fos_client.get_asn_names",
+        side_effect=lambda _s, asns: {a: _ASN_NAMES.get(a, f"AS{a}") for a in asns},
     ):
         yield
 
@@ -1123,8 +1169,12 @@ def test_pop_health_aggregates_and_default_bounds():
     assert (sjc.p50_rtt_us, sjc.p95_ttfb_ms, sjc.cache_hit_rate, sjc.bandwidth_bytes) == (18000.0, 320.5, 75.0, 4096)
     assert (lhr.p50_rtt_us, lhr.p95_ttfb_ms, lhr.cache_hit_rate, lhr.bandwidth_bytes) == (None, None, 0.0, 0)
     ((sql, params),) = client.calls
-    assert "countIf(toInt32OrZero(custom_fields['status']) >= 400 OR toInt32OrZero(custom_fields['status']) = 0)" in sql
-    assert "'HIT', 'HIT-STALE'" in sql and params["start"] == _NET_START and params["end"] == _NET_END
+    assert "countIf(toInt32OrZero(custom_fields['status']) >= 500)" in sql
+    assert (
+        "startsWith(upper(custom_fields['cache']), 'HIT')" in sql
+        and params["start"] == _NET_START
+        and params["end"] == _NET_END
+    )
 
     s_def, c_def = _net_service()
     get_pop_health(s_def, None, None)
@@ -1207,10 +1257,12 @@ def test_transport_and_bundle_queries():
     t_row = {
         "total_reqs": 100, "total_bytes": 10, "rtt_p50": 10.0, "rtt_p90": 20.0, "rtt_p95": 30.0, "rtt_p99": 40.0,
         "avg_retrans": None, "avg_ploss_pct": 0.5, "avg_del_rate_mbps": None,
-        "seen_tcp_rtt": 100, "seen_retrans": 0, "seen_ploss": 80, "seen_delivery_rate": 0,
     }  # fmt: skip
-    service, client = _net_service(lambda sql, p: [t_row] if "seen_tcp_rtt" in sql else [])
-    resp = get_transport_metrics(service, _NET_START_S, _NET_END_S, {"pop": FilterSpec(mode="include", values=["SJC"])})
+    service, client = _net_service(lambda sql, p: [t_row] if "avg_del_rate_mbps" in sql else [])
+    with patch("backend.config.active_log_field_ids", return_value=["status", "tcp_rtt", "ploss"]):
+        resp = get_transport_metrics(
+            service, _NET_START_S, _NET_END_S, {"pop": FilterSpec(mode="include", values=["SJC"])}
+        )
     assert (
         resp.missing_fields == ["retrans", "delivery_rate"]
         and resp.has_transport_data is True
@@ -1220,10 +1272,10 @@ def test_transport_and_bundle_queries():
         assert "custom_fields[{filter_k0:String}] IN ({filter_0_0:String})" in sql
         assert params["filter_k0"] == "pop" and params["filter_0_0"] == "SJC"
 
-    empty_t = {"total_reqs": 5, "seen_tcp_rtt": 0, "seen_retrans": 0, "seen_ploss": 0, "seen_delivery_rate": 0}
-    resp_empty = get_transport_metrics(
-        _net_service(lambda sql, p: [empty_t] if "seen_tcp_rtt" in sql else [])[0], _NET_START_S, _NET_END_S
-    )
+    with patch("backend.config.active_log_field_ids", return_value=["status"]):
+        resp_empty = get_transport_metrics(
+            _net_service(lambda sql, p: [t_row] if "avg_del_rate_mbps" in sql else [])[0], _NET_START_S, _NET_END_S
+        )
     assert resp_empty.has_transport_data is False and resp_empty.missing_fields == [
         "tcp_rtt",
         "retrans",
@@ -1249,7 +1301,7 @@ def test_transport_and_bundle_queries():
     )
     assert b_resp.pop_health and b_resp.pop_health[0].pop == "SJC" and b_resp.quality.scatter[0].cache == "MISS"
     assert b_resp.transport is not None and b_resp.health is not None
-    for _, params in b_client.matching("AS cache_state") + b_client.matching("seen_tcp_rtt"):
+    for _, params in b_client.matching("AS cache_state") + b_client.matching("avg_del_rate_mbps"):
         assert params["filter_0_0"] == "US"
     assert "filter_0_0" not in b_client.matching("AS bandwidth_bytes")[0][1]
 
@@ -1367,7 +1419,7 @@ def _health_service() -> HighScaleService:
 def test_network_health_and_quality_full_clickhouse_payload():
     svc = _health_service()
     resp = network_health(svc, _Req(), _Req.start_time, _Req.end_time)
-    assert resp.buckets and len(resp.buckets) == 13 and resp.heatmap
+    assert resp.buckets and len(resp.buckets) == 12 and resp.heatmap
     assert resp.heatmap[0].buckets and resp.heatmap[0].asn == 7922 and resp.leaderboard
     lead = {row.asn: row for row in resp.leaderboard}
     assert lead[7922].health_score_now is not None and lead[15169].health_score_now < lead[7922].health_score_now
@@ -1378,6 +1430,167 @@ def test_network_health_and_quality_full_clickhouse_payload():
 
     q_resp = network_quality(svc, _Req(), _Req.start_time, _Req.end_time)
     assert q_resp.by_region and q_resp.by_country and q_resp.by_region[0].rtt_ms > 0
+
+
+def _real_ch_net_service(service_id: str, responder) -> tuple[HighScaleService, RecordingClient]:
+    client = RecordingClient(responder)
+    client._http = SimpleNamespace(_transport=SimpleNamespace())
+    return HighScaleService(
+        service_id=service_id, client=client, cursor_secret=b"secret", request_watermark=None
+    ), client
+
+
+def test_network_health_real_ch_uses_rollups_subminute_sampling_and_fast_shielding(monkeypatch):
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    start_s, end_s = "2026-09-14T00:00:00Z", "2026-09-15T00:00:00Z"
+
+    def responder(sql, params):
+        if "FROM request_aggregates" in sql:
+            return [{"asn": 7922, "cnt": 3000}]
+        if "FROM network_minute_dimensions" in sql:
+            return [
+                {
+                    "asn": 7922,
+                    "c_speed": "fast",
+                    "cnt": 2500,
+                    "p95_sum": 40000.0 * 2500,
+                    "p95_w": 2500,
+                    "p99_sum": 60000.0 * 2500,
+                    "p99_w": 2500,
+                },
+                {
+                    "asn": 7922,
+                    "c_speed": "medium",
+                    "cnt": 500,
+                    "p95_sum": 44000.0 * 500,
+                    "p95_w": 500,
+                    "p99_sum": 66000.0 * 500,
+                    "p99_w": 500,
+                },
+            ]
+        if "AS throughput_bps" in sql:
+            return [
+                {
+                    "asn": 7922,
+                    "bucket_ts": int(datetime(2026, 9, 14, 0, 0, tzinfo=UTC).timestamp()),
+                    "reqs": 100,
+                    "throughput_bps": 1_500_000.0,
+                    "rtt_med_us": 20000.0,
+                    "rtt_p95_us": (40000.0 * 2500 + 44000.0 * 500) / 3000,
+                    "rtt_p99_us": (60000.0 * 2500 + 66000.0 * 500) / 3000,
+                    "rtt_baseline_us": 18000.0,
+                    "rtt_congestion_us": 2000.0,
+                    "avg_ploss": 0.0,
+                    "rtt_jitter_us": 1000.0,
+                    "error_pct": 0.0,
+                    "speed_map": {"fast": 250, "medium": 50},
+                }
+            ]
+        if "AS lat" in sql:
+            return [
+                {
+                    "country": "US",
+                    "city": "san jose",
+                    "region": "California",
+                    "metro": "807",
+                    "bucket_ts": int(datetime(2026, 9, 14, 0, 0, tzinfo=UTC).timestamp()),
+                    "lat": "37.33",
+                    "lon": "-121.89",
+                    "rtt_med_us": 20000.0,
+                    "avg_ploss": 0.0,
+                    "error_pct": 0.0,
+                    "reqs": 100,
+                }
+            ]
+        if "SELECT count() AS n" in sql:
+            return [{"n": 1}]
+        if "INNER JOIN" in sql:
+            return [
+                {
+                    "edge_pop": "DEN",
+                    "shield_pop": "IAD",
+                    "requests": 50,
+                    "p50_ms": 40.0,
+                    "p95_ms": 90.0,
+                    "p99_ms": 120.0,
+                }
+            ]
+        return []
+
+    svc, client = _real_ch_net_service("svc-realch-24h", responder)
+    req = NetworkHealthRequest(start_time=start_s, end_time=end_s, bucket_seconds=300, top_n=30)
+    resp = network_health(svc, req, start_s, end_s)
+
+    # Uniform 20x deterministic line_ordinal sampling across 24h without periodic minute/sub-minute strides.
+    assert resp.summary is not None and resp.summary.total_reqs == 2000
+    assert resp.heatmap[0].buckets[0].reqs == 2000
+    assert resp.cities[0].lat == 37.33 and resp.cities[0].lon == -121.89
+    assert resp.leaderboard[0].c_speed_mix == {"fast": 0.833, "medium": 0.167}
+    assert resp.leaderboard[0].p95_rtt_us == pytest.approx((40000.0 * 2500 + 44000.0 * 500) / 3000)
+    assert resp.leaderboard[0].p99_rtt_us == pytest.approx((60000.0 * 2500 + 66000.0 * 500) / 3000)
+
+    # Percentiles/c_speed came inline from the heatmap query, not a separate network_minute_dimensions scan.
+    assert not client.matching("FROM network_minute_dimensions")
+    assert client.matching("sumMap(")
+
+    # Heatmap uses single-pass WITH + quantileTDigest + position(..., 'HIT'), and single-modulo line_ordinal sampling for >24 buckets.
+    ((heatmap_sql, _),) = client.matching("AS throughput_bps")
+    assert "line_ordinal % 20 = 0" in heatmap_sql
+    assert "event_timestamp >= toDateTime(" not in heatmap_sql
+    assert ") % 20 = 0" not in heatmap_sql
+    assert "toMinute" not in heatmap_sql and "toSecond" not in heatmap_sql
+    assert "quantileTDigest(0.5)" in heatmap_sql
+    assert "position(custom_fields['cache'], 'HIT') > 0" in heatmap_sql
+
+    # Map avoids per-row Float64 parsing on lat/lon.
+    ((map_sql, _),) = client.matching("AS lat")
+    assert "anyIf(custom_fields['lat'], custom_fields['lat'] != '') AS lat" in map_sql
+
+    # Shielding uses PREWHERE + deterministic join-key hash sampling + single-pass quantilesTDigest.
+    ((shield_sql, _),) = client.matching("INNER JOIN")
+    assert "PREWHERE" in shield_sql
+    assert "cityHash64(custom_fields['rid']) % 20 = 0" in shield_sql
+    assert "cityHash64(custom_fields['prid']) % 20 = 0" in shield_sql
+    assert "count() * 20 AS requests" in shield_sql
+    assert "quantilesTDigest(0.50, 0.95, 0.99)" in shield_sql
+    assert resp.shielding_analysis is not None and resp.shielding_analysis.rows[0].requests == 50
+
+
+def test_network_health_real_ch_falls_back_when_network_rollup_empty(monkeypatch):
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    start_s, end_s = "2026-09-14T23:00:00Z", "2026-09-15T00:00:00Z"
+
+    def responder(sql, params):
+        if "FROM request_aggregates" in sql:
+            return [{"asn": 7922, "cnt": 1000}]
+        if "AS throughput_bps" in sql:
+            return [
+                {
+                    "asn": 7922,
+                    "bucket_ts": int(datetime(2026, 9, 14, 23, 0, tzinfo=UTC).timestamp()),
+                    "reqs": 200,
+                    "throughput_bps": 1_000_000.0,
+                    "rtt_med_us": 20000.0,
+                    "rtt_p95_us": 45000.0,
+                    "rtt_p99_us": 70000.0,
+                    "rtt_baseline_us": 18000.0,
+                    "rtt_congestion_us": 2000.0,
+                    "avg_ploss": 0.0,
+                    "rtt_jitter_us": 1000.0,
+                    "error_pct": 0.0,
+                    "speed_map": {"fast": 100},
+                }
+            ]
+        return []
+
+    svc, client = _real_ch_net_service("svc-realch-fallback", responder)
+    req = NetworkHealthRequest(start_time=start_s, end_time=end_s, bucket_seconds=300, top_n=30)
+    resp = network_health(svc, req, start_s, end_s)
+
+    assert not client.matching("FROM network_minute_dimensions")
+    assert client.matching("sumMap(")
+    assert resp.leaderboard[0].p95_rtt_us == 45000.0
+    assert resp.leaderboard[0].c_speed_mix == {"fast": 1.0}
 
 
 # ── Merged from tests/high_scale/test_dashboard.py ──
@@ -1395,6 +1608,17 @@ class FakeClient:
             return [{"v": "/synthetic", "c": 12}]
         if "count() AS c FROM request_facts" in sql:
             return [{"c": 12}]
+        if "hs_dashboard:header_metrics:all" in sql:
+            rows_map = {"request": (12, 0), "rum_vitals": (8, 1), "rum_errors": (2, 2)}
+            return [
+                {
+                    "domain": domain,
+                    "total_rows": total,
+                    "earliest_log_at": datetime(2026, 9, 15, 18, min_off, tzinfo=UTC),
+                    "latest_log_at": datetime(2026, 9, 15, 19, min_off, tzinfo=UTC),
+                }
+                for domain, (total, min_off) in rows_map.items()
+            ]
         if "max(event_timestamp)" in sql:
             domain = (params or {}).get("domain")
             rows_map = {"request": (12, 0), "rum_vitals": (8, 1), "rum_errors": (2, 2)}
@@ -1508,10 +1732,12 @@ def test_high_scale_header_metrics_and_clickhouse_failure_propagation():
         def execute(self, sql, params=None):
             return [
                 {
-                    "total_rows": 5,
+                    "domain": domain,
+                    "total_rows": total,
                     "earliest_log_at": "2026-09-15 18:00:00.000",
                     "latest_log_at": "2026-09-15 19:00:00.000",
                 }
+                for domain, total in (("request", 5), ("rum_vitals", 0), ("rum_errors", 1))
             ]
 
     str_metrics = header_metrics(
@@ -1552,10 +1778,18 @@ def test_high_scale_time_series_intervals_and_end_minute_fence():
     assert ts_queries and any("bucket_start < {end:DateTime64(3)}" in q for q in ts_queries)
 
     client.calls.clear()
-    resp_1s = aggregates(service, AggregatesRequest(fields=["url"], chart_interval="1 second"), *_WINDOW)
+    resp_1s = aggregates(
+        service,
+        AggregatesRequest(fields=["url"], chart_interval="1 second"),
+        "2026-09-15T00:00:00Z",
+        "2026-09-15T01:00:00Z",
+    )
     assert any("toStartOfSecond(event_timestamp)" in s for s, _ in client.calls)
     assert not any("FROM request_aggregates" in s for s, _ in client.calls)
     assert resp_1s.interval == "1 second"
+
+    resp_1s_24h = aggregates(service, AggregatesRequest(fields=["url"], chart_interval="1 second"), *_WINDOW)
+    assert resp_1s_24h.interval == "1 hour"
 
 
 @pytest.mark.parametrize(
@@ -1564,7 +1798,9 @@ def test_high_scale_time_series_intervals_and_end_minute_fence():
 def test_high_scale_time_series_groups_by_returned_interval(interval: str, seconds: int) -> None:
     service, client = _recording_service()
     response = aggregates(service, AggregatesRequest(fields=["url"], chart_interval=interval), *_WINDOW)
-    query, params = next((sql, p) for sql, p in client.calls if "FROM request_aggregates" in sql and "AS value" in sql)
+    query, params = next(
+        (sql, p) for sql, p in client.calls if "FROM request_aggregates" in sql and "AS chart_bucket" in sql
+    )
     assert "toStartOfInterval(bucket_start, INTERVAL {bucket_seconds:UInt32} SECOND)" in query
     assert "GROUP BY chart_bucket ORDER BY chart_bucket" in query
     assert params["bucket_seconds"] == seconds and response.interval == interval and response.time_series[0].value == 12
@@ -1611,7 +1847,7 @@ def test_unfiltered_subminute_windows_use_scoped_facts(start_time: str, end_time
     for sql, params in client.calls:
         assert "FROM request_facts" in sql and "high_scale_batch_publications FINAL" in sql
         assert (
-            "event_timestamp >= {start:DateTime64(3)}" in sql and "event_timestamp <= {end_upper:DateTime64(3)}" in sql
+            "event_timestamp >= {start:DateTime64(3)}" in sql and "event_timestamp < {end_upper:DateTime64(3)}" in sql
         )
         assert params["service_id"] == "svc" and params["start"] == start and params["end_upper"] == end
     assert all(row["source"] == "fact" for row in response.section_timings if row["activity"] != "overhead")
@@ -1849,7 +2085,7 @@ def test_shapes_all_origin_sections_from_bounded_projection_queries() -> None:
     assert (
         result["path_breakdown"]["shielding_detected"] is True and result["pop_latency"]["rows"][2]["elevated"] is True
     )
-    assert result["ip_health"]["rows"][0]["error_pct"] == pytest.approx(14.285714)
+    assert result["ip_health"]["rows"][0]["error_pct"] == 14.3
     assert all(
         "high_scale_batch_publications FINAL" in sql and params["service_id"] == "svc" for sql, params in client.calls
     )
@@ -1872,6 +2108,22 @@ def test_shapes_all_origin_sections_from_bounded_projection_queries() -> None:
     for sql in percentile_queries:
         assert "quantilesExactWeightedArray" in sql and "_sk_v" in sql and "_sk_w" in sql
         assert "latency_p50_us" not in sql and "latency_p95_us" not in sql and "* latency_count" not in sql
+
+
+def test_origin_ip_health_rounds_error_pct_to_one_decimal_on_single_section_and_shaper() -> None:
+    from backend.repositories.utils.response_shaping import shape_origin_ip_health_row
+
+    client = _OriginClient()
+    service = SimpleNamespace(service_id="svc", client=client)
+    result = origin_aggregates(
+        service, _origin_request(), "2026-09-14T10:00:00Z", "2026-09-14T11:00:00Z", sections={"ip_health"}
+    )
+    assert result["ip_health"]["rows"][0]["error_pct"] == 14.3
+    assert shape_origin_ip_health_row("146.75.77.51", 19599, 77.5, 129.7, 1 * 100.0 / 19599)["error_pct"] == 0.0
+    assert (
+        shape_origin_ip_health_row("146.75.77.51", 19599, 77.5, 129.7, 1 * 100.0 / 19599, ndigits=2)["error_pct"]
+        == 0.01
+    )
 
 
 def test_filtered_requests_read_request_facts_exactly_instead_of_failing() -> None:
@@ -2073,6 +2325,15 @@ def _pop_coordinates(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
+@pytest.fixture(autouse=True)
+def _every_log_field_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.core.catalog import LOG_FIELD_CATALOG
+
+    monkeypatch.setattr(
+        "backend.config.active_log_field_ids", lambda _cfg: [*(f["id"] for f in LOG_FIELD_CATALOG), "edge_sid"]
+    )
+
+
 class _InsightsClient:
     def __init__(
         self,
@@ -2100,10 +2361,59 @@ class _InsightsClient:
             return [{"earliest": params["window_end"] - timedelta(hours=self._history_hours), "window_total": 1234}]
         if name == "fields":
             return [{"fields": self._fields}]
+        if name.endswith("_candidates"):
+            base = name.removesuffix("_candidates")
+            if base in self._fail:
+                raise RuntimeError("clickhouse unavailable")
+            base_rows = self._rows.get(base, [])
+            if base == "batch_fingerprint_spread":
+                out: list[dict[str, Any]] = []
+                for row in base_rows:
+                    if row.get("fp_val"):
+                        out.append({"kind": "fp", "k": row["fp_val"]})
+                    if row.get("tls_ciphers_sha"):
+                        out.append({"kind": "cipher", "k": row["tls_ciphers_sha"]})
+                return out
+            if base == "batch_network_asn":
+                out_nasn: list[dict[str, Any]] = []
+                for row in base_rows:
+                    if row.get("asn_str"):
+                        out_nasn.append({"kind": "asn", "k": str(row["asn_str"])})
+                    if row.get("metro"):
+                        out_nasn.append({"kind": "metro", "k": str(row["metro"])})
+                return out_nasn
+            if base == "batch_origin_perf":
+                return [{"ok": 1}] if base_rows else []
+            return [{"k": row.get("ip") or row.get("url") or "cand"} for row in base_rows]
+        if name.startswith("group_"):
+            tags = re.findall(r"SELECT '(\w+)' AS _q, formatRow\('JSONEachRow', \*\) AS _r", sql)
+            if any(tag in self._fail for tag in tags):
+                raise RuntimeError("clickhouse unavailable")
+            return [{"_q": tag, "_r": json.dumps(row)} for tag in tags for row in self._rows.get(tag, [])]
         return self._rows.get(name, [])
 
     def queries(self) -> dict[str, tuple[str, dict]]:
-        return {re.search(r"/\* insight:(\w+) \*/", sql).group(1): (sql, params) for sql, params in self.calls}  # type: ignore[union-attr]
+        out: dict[str, tuple[str, dict]] = {}
+        for sql, params in self.calls:
+            name = re.search(r"/\* insight:(\w+) \*/", sql).group(1)  # type: ignore[union-attr]
+            out[name] = (sql, params)
+            if name.startswith("group_"):
+                body = sql.split("*/", 1)[1].strip()
+                parts = re.split(
+                    r"(?:^|\bUNION ALL\s+)SELECT '(\w+)' AS _q, formatRow\('JSONEachRow', \*\) AS _r FROM \(", body
+                )
+                for idx in range(1, len(parts), 2):
+                    tag = parts[idx]
+                    branch = parts[idx + 1].strip()
+                    if branch.endswith(")"):
+                        branch = branch[:-1]
+                    branch_params = dict(params)
+                    for m in re.finditer(r"\{(rollup_(?:start|end))_(\d+):", branch):
+                        orig_name, alias_name = m.group(1), f"{m.group(1)}_{m.group(2)}"
+                        if alias_name in params:
+                            branch_params[orig_name] = params[alias_name]
+                    out[tag] = (branch, branch_params)
+        return out
 
 
 def _run_insights(
@@ -2116,6 +2426,27 @@ def _run_insights(
 
 def _insight_cards(response) -> dict[str, dict]:
     return {card["id"]: card for card in json.loads(response.model_dump_json(by_alias=True))["insights"]}
+
+
+def test_insights_run_only_when_the_log_field_settings_enable_their_fields(monkeypatch) -> None:
+    from backend.core.catalog import LOG_FIELD_CATALOG
+
+    definition = next(d for d in registry.get_all() if d.id == "error_spikes")
+    left_off = definition.required_fields[-1]
+    monkeypatch.setattr(
+        "backend.config.active_log_field_ids",
+        lambda _cfg: [*(f["id"] for f in LOG_FIELD_CATALOG if f["id"] != left_off), "edge_sid"],
+    )
+    client = _InsightsClient()
+    _run_insights(client)
+    assert "error_spikes" not in client.queries()
+
+    every = _InsightsClient()
+    monkeypatch.setattr(
+        "backend.config.active_log_field_ids", lambda _cfg: [*(f["id"] for f in LOG_FIELD_CATALOG), "edge_sid"]
+    )
+    _run_insights(every)
+    assert "error_spikes" in every.queries()
 
 
 def test_detections_registry_and_investigate_cards() -> None:
@@ -2167,21 +2498,33 @@ def test_every_detection_runs_and_query_is_visible_scoped_and_parameterized() ->
 
     queries = client.queries()
     for insight_id in EVERY_CARD:
-        sql, params = queries[insight_id]
+        qkey = _query_key_for(insight_id, queries)
+        sql, params = queries[qkey]
         assert (
             "FROM request_facts" in sql
             and "service_id={service_id:String}" in sql
             and "publication_state='visible'" in sql
         )
         assert "high_scale_batch_publications FINAL" in sql and "domain='request'" in sql
-        assert "event_timestamp <= {window_end:DateTime64(3)}" in sql
-        window_only = (insight_id in DETECTIONS and DETECTIONS[insight_id].window_only) or insight_id in {
-            "repeated_patterns_fp",
-            "impossible_distance",
-        }
+        assert "event_timestamp < {window_end:DateTime64(3)}" in sql
+        window_only = (
+            qkey in {"batch_window_url", "batch_beaconing"}
+            or qkey.endswith("_candidates")
+            or (qkey in DETECTIONS and DETECTIONS[qkey].window_only)
+            or qkey in {"repeated_patterns_fp", "impossible_distance"}
+        )
         lower = "{window_start:DateTime64(3)}" if window_only else "{baseline_start:DateTime64(3)}"
-        if insight_id != "botnet_grouping":
-            assert f"event_timestamp >= {lower}" in sql, insight_id
+        # Every raw fact scan is visible-scoped and time-bounded (base scan + optional window-only IN pre-filters).
+        fact_scans = sql.split("FROM request_facts")[1:]
+        assert fact_scans, (insight_id, qkey)
+        for scan in fact_scans:
+            assert "service_id={service_id:String}" in scan, (insight_id, qkey)
+            assert "publication_state='visible'" in scan, (insight_id, qkey)
+            assert "event_timestamp >= {" in scan and "event_timestamp < {window_end:DateTime64(3)}" in scan, (
+                insight_id,
+                qkey,
+            )
+        assert f"event_timestamp >= {lower}" in sql, (insight_id, qkey)
         assert (
             params["service_id"] == "svc" and params["baseline_start"] < params["window_start"] < params["window_end"]
         )
@@ -2189,6 +2532,498 @@ def test_every_detection_runs_and_query_is_visible_scoped_and_parameterized() ->
     for sql, params in client.calls:
         assert "svc" not in sql
         assert re.findall(r"\{(\w+):", sql) and all(name in params for name in re.findall(r"\{(\w+):", sql))
+
+
+@pytest.mark.parametrize("insight_id", ["low_and_slow", "new_probe_urls"])
+def test_probe_detections_filter_in_a_time_free_prewhere(insight_id: str) -> None:
+    from backend.high_scale.insights.sql_queries import _PROBE_PREWHERE
+
+    # ClickHouse's query condition cache keys on the exact filter; a PREWHERE free of the
+    # moving time bounds lets later evaluations skip granules that never matched the regex.
+    client = _InsightsClient()
+    _run_insights(client)
+    sql, _ = client.queries()[insight_id]
+    prewhere = re.search(r"FROM request_facts PREWHERE (.*?) WHERE ", sql)
+    assert prewhere, sql
+    assert prewhere.group(1) == _PROBE_PREWHERE
+    assert sql.count("{probe_regex:String}") == 1
+
+
+def test_crawler_disparity_guard_reads_only_window_rows() -> None:
+    client = _InsightsClient()
+    _run_insights(client)
+    sql, _ = client.queries()["crawler_disparity"]
+    # Single scan of base via GROUPING SETS, plus sampled window-only pre-filter guard.
+    assert sql.count("FROM base") == 1
+    assert "GROUP BY GROUPING SETS" in sql
+    assert (
+        f"SELECT custom_fields['ua'] AS ua, sum({clickhouse_sample_weight_sql()}) AS cnt FROM request_facts PREWHERE "
+    ) in sql
+    assert "event_timestamp >= {window_start:DateTime64(3)}" in sql
+    assert "intDiv(toUnixTimestamp(event_timestamp), 300) % 4 = 0" not in sql
+    assert "toDateTime(" in sql
+    assert "HAVING sum(cnt) >= 50" in sql
+
+
+class _RollupInsightsClient(_InsightsClient):
+    """History reports per-hour totals; the rollup matches them except for the ``mismatch``-th baseline hour."""
+
+    def __init__(self, *, mismatch: int | None = None, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.mismatch = mismatch
+
+    @staticmethod
+    def _hours(start: datetime, end: datetime) -> list[int]:
+        hour = int(start.timestamp()) // 3600 * 3600
+        return list(range(hour, int(end.timestamp()) + 1, 3600))
+
+    def execute(self, sql: str, params: dict | None = None) -> list[dict]:
+        rows = super().execute(sql, params)
+        params = params or {}
+        if "/* insight:history */" in sql and "groupArray(hour)" in sql:
+            hours = self._hours(params["baseline_start"], params["window_end"])
+            rows[0] |= {"hours": hours, "hour_rows": [7] * len(hours), "hour_checksums": [str(h * 3) for h in hours]}
+        if "/* insight:rollup_coverage */" in sql:
+            hours = self._hours(params["coverage_start"], params["coverage_end"] - timedelta(seconds=1))
+            assert params["coverage_start"] == datetime.fromtimestamp(hours[0], UTC)
+            bad = hours[self.mismatch] if self.mismatch is not None else None
+            return [
+                {"shape": shape, "hour": str(h), "row_count": "7", "batch_checksum": str(h * 3 + (h == bad))}
+                for shape in ROLLUP_SHAPES
+                for h in hours
+            ]
+        return rows
+
+
+def _floor_hour(value: datetime) -> datetime:
+    return value.replace(minute=0, second=0, microsecond=0)
+
+
+def _ceil_hour(value: datetime) -> datetime:
+    floor = _floor_hour(value)
+    return floor if floor == value else floor + timedelta(hours=1)
+
+
+def _query_key_for(insight_id: str, queries: dict[str, tuple[str, dict[str, Any]]]) -> str:
+    from backend.high_scale.insights.batches import BATCH_BY_DETECTION
+
+    batch = BATCH_BY_DETECTION.get(insight_id)
+    if batch is not None:
+        if f"batch_{batch.name}" in queries:
+            return f"batch_{batch.name}"
+        if f"batch_{batch.name}_candidates" in queries:
+            return f"batch_{batch.name}_candidates"
+    return insight_id
+
+
+def test_insights_read_fully_matched_baseline_hours_from_the_rollup() -> None:
+    client = _RollupInsightsClient()
+    cards = _insight_cards(_run_insights(client))
+    assert all(card["severity"] == "clean" for card in cards.values())
+    queries = client.queries()
+    history_sql, params = queries["history"]
+    assert "sum(cityHash64(batch_id)) AS batch_checksum" in history_sql and "GROUP BY hour" in history_sql
+    expected = (_ceil_hour(params["baseline_start"]), _floor_hour(params["window_start"]))
+    coverage_sql, coverage_params = queries["rollup_coverage"]
+    assert (coverage_params["coverage_start"], coverage_params["coverage_end"]) == expected
+    assert "high_scale_batch_publications FINAL" in coverage_sql and "FROM request_insight_hourly" in coverage_sql
+    for insight_id in EVERY_CARD:
+        sql, detection_params = queries[_query_key_for(insight_id, queries)]
+        if insight_id in ROLLUP_DETECTIONS:
+            assert f"shape = '{ROLLUP_DETECTIONS[insight_id]}'" in sql, insight_id
+            assert (detection_params["rollup_start"], detection_params["rollup_end"]) == expected
+        else:
+            assert "request_insight_hourly" not in sql and "rollup_start" not in detection_params, insight_id
+    for sql, call_params in client.calls:
+        assert "svc" not in sql and all(name in call_params for name in re.findall(r"\{(\w+):", sql))
+
+
+def test_insights_rollup_skips_hours_whose_totals_disagree() -> None:
+    # Baseline hour 100 of ~168 disagrees: the hours before it form the longest matching run.
+    client = _RollupInsightsClient(mismatch=100)
+    _run_insights(client)
+    first = client.queries()["rollup_coverage"][1]["coverage_start"]
+    _, detection_params = client.queries()["error_spikes"]
+    assert (detection_params["rollup_start"], detection_params["rollup_end"]) == (first, first + timedelta(hours=100))
+
+
+@pytest.mark.parametrize("case", ["filtered", "coverage_fails", "no_hours"])
+def test_insights_fall_back_to_raw_facts_when_the_rollup_cannot_be_trusted(case: str) -> None:
+    if case == "no_hours":
+        client: _InsightsClient = _InsightsClient()
+    else:
+        client = _RollupInsightsClient(fail={"rollup_coverage"} if case == "coverage_fails" else None)
+    if case == "filtered":
+        req = InsightsRequest(filters={"url": FilterSpec(mode="include", values=["/a"])})
+        response = insights_endpoint(SimpleNamespace(service_id="svc", client=client), req, None, None, False)  # type: ignore[arg-type]
+    else:
+        response = _run_insights(client)
+    cards = _insight_cards(response)
+    assert all(card["severity"] == "clean" for card in cards.values())
+    queries = client.queries()
+    assert ("rollup_coverage" in queries) == (case == "coverage_fails")
+    if case == "filtered":
+        assert "groupArray" not in queries["history"][0]
+    for insight_id in ROLLUP_DETECTIONS:
+        sql, params = queries[_query_key_for(insight_id, queries)]
+        assert "request_insight_hourly" not in sql and "rollup_start" not in params, (case, insight_id)
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_insights_detector_telemetry_survives_async_and_worker_boundaries(
+    fails: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import structlog
+    from structlog.testing import capture_logs
+
+    from backend.core.request_telemetry import tracker
+
+    # backend.main caches loggers on first use, so a tracker logger an earlier test used would bypass capture_logs.
+    monkeypatch.setattr(tracker, "_logger", structlog.get_logger(tracker.__name__))
+
+    class Client(_InsightsClient):
+        def __init__(self) -> None:
+            super().__init__(fail={"error_spikes"} if fails else set())
+            self.scopes: dict[str, tuple[dict[str, Any], str]] = {}
+
+        def execute(self, sql: str, params: dict | None = None) -> list[dict]:
+            marker = re.search(r"/\* insight:(\w+) \*/", sql)
+            assert marker is not None
+            self.scopes[marker.group(1)] = (current_clickhouse_scope(), current_thread().name)
+            return super().execute(sql, params)
+
+    client = Client()
+    secret = "sentinel-insight-private-filter"
+    req = InsightsRequest(filters={"url": FilterSpec(mode="include", values=[secret])})
+    service = SimpleNamespace(service_id="svc", client=client)
+    token = current_attribution.set(Attribution(kind="admin", request_id="request-insights"))
+    previous_page = get_page_load_id()
+    set_page_load_id("page-insights")
+
+    async def invoke() -> Any:
+        return await asyncio.to_thread(insights_endpoint, service, req, None, None)
+
+    try:
+        with capture_logs() as logs:
+            response = asyncio.run(invoke())
+    finally:
+        set_page_load_id(previous_page)
+        current_attribution.reset(token)
+
+    expected_detector = "error_spikes"
+    assert {"history", "fields", expected_detector} <= client.scopes.keys()
+    for detector, (scope, thread) in client.scopes.items():
+        assert scope["component"] == "insights" and scope["section"] == f"insights.{detector}"
+        assert scope["source"] == "fact" and scope["service_id"] == "svc"
+        assert scope["request_id"] == "request-insights" and scope["page_load_id"] == "page-insights"
+        assert scope["section_id"] is not None and thread.startswith("hs-insights")
+    sections = {entry["section"]: entry for entry in logs if entry["event"] == "high_scale.section"}
+    assert set(sections) == {f"insights.{detector}" for detector in client.scopes}
+    assert sections[f"insights.{expected_detector}"]["outcome"] == ("error" if fails else "success")
+    assert _insight_cards(response)["error_spikes"]["severity"] == ("error" if fails else "clean")
+    assert secret not in json.dumps(logs, default=str)
+    assert current_clickhouse_scope()["section_id"] is None
+
+
+class _GatedInsightsClient(_InsightsClient):
+    """Detector reads (and optionally the metadata reads) wait for ``gate`` so a scan can be held in flight."""
+
+    def __init__(self, *args: Any, gate_meta: bool = False, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.gate = Event()
+        self.gate.set()
+        self._gate_meta = gate_meta
+
+    def execute(self, sql: str, params: dict | None = None) -> list[dict]:
+        meta = "insight:history" in sql or "insight:fields" in sql
+        if self._gate_meta or not meta:
+            assert self.gate.wait(10)
+        return super().execute(sql, params)
+
+    def scans(self) -> int:
+        return sum("insight:history" in sql for sql, _ in self.calls)
+
+
+def _drain_insights_refreshes() -> None:
+    from backend.high_scale.insights import evaluator
+
+    for job in list(evaluator._INSIGHTS_JOBS.values()):
+        job.future.exception(timeout=10)
+
+
+def _insights_body(response) -> dict[str, Any]:
+    return json.loads(response.model_dump_json(by_alias=True))
+
+
+@pytest.fixture
+def _insights_clock(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[float]]:
+    import time
+
+    real_monotonic = time.monotonic
+    skew = [0.0]
+    monkeypatch.setattr(time, "monotonic", lambda: real_monotonic() + skew[0])
+    from backend.high_scale.insights import evaluator
+
+    for cache in (
+        evaluator._INSIGHTS_CACHE,
+        evaluator._INSIGHTS_TELEMETRY_CACHE,
+        evaluator._INSIGHTS_PARTIAL_CACHE,
+        evaluator._INSIGHTS_LAST_RESULT,
+        evaluator._INSIGHTS_REFRESH_FAILURES,
+    ):
+        cache.clear()
+    yield skew
+    _drain_insights_refreshes()
+
+
+def test_partial_insights_results_keep_card_errors_and_refresh_in_background(_insights_clock: list[float]) -> None:
+    skew = _insights_clock
+    spike = {"error_spikes": [{"url": "/x", "w_rate": 0.9, "b_rate": 0.0, "w_errors": 9, "w_total": 10, "b_total": 99}]}
+    client = _InsightsClient(spike, fail={"batch_url_perf"})
+    service = HighScaleService(service_id="svc", client=client, cursor_secret=b"s", request_watermark=None)
+    req = InsightsRequest(window_size_hrs=24, baseline_hours=168)
+
+    first = insights_endpoint(service, req, None, None)
+    assert not first.is_cached and _insight_cards(first)["latency_regression"]["severity"] == "error"
+    computed_calls = len(client.calls)
+    client._fail = set()
+
+    retry = insights_endpoint(service, req, None, None)
+    retry_cards = _insight_cards(retry)
+    assert retry.is_cached and len(client.calls) == computed_calls
+    assert retry_cards["latency_regression"]["severity"] == "error"
+    assert retry_cards["latency_regression"]["summary"] == "Query failed: RuntimeError"
+    assert retry_cards["error_spikes"]["severity"] == "critical"
+
+    client._fail = {"batch_url_perf"}
+    forced = insights_endpoint(service, req, None, None, force_refresh=True)
+    assert not forced.is_cached and len(client.calls) == 2 * computed_calls
+
+    # Past the partial-result freshness, the error cards are still served at once while one refresh runs.
+    skew[0] += 61.0
+    client._fail = set()
+    expired = insights_endpoint(service, req, None, None)
+    body = _insights_body(expired)
+    assert (
+        expired.is_cached
+        and body["refreshing"] is True
+        and body["computed_at"] == _insights_body(forced)["computed_at"]
+    )
+    assert _insight_cards(expired)["latency_regression"]["severity"] == "error"
+    _drain_insights_refreshes()
+    # Clean refresh succeeds via one evaluation pass without per-detector fallback.
+    expected_total = 3 * computed_calls
+    assert len(client.calls) == expected_total
+
+    skew[0] += 200.0
+    clean = insights_endpoint(service, req, None, None)
+    assert clean.is_cached and len(client.calls) == expected_total
+    assert _insight_cards(clean)["latency_regression"]["severity"] == "clean"
+    assert _insights_body(clean)["refreshing"] is False
+
+
+def test_stale_insights_are_served_immediately_while_a_single_refresh_runs(_insights_clock: list[float]) -> None:
+    skew = _insights_clock
+    spike = {"error_spikes": [{"url": "/x", "w_rate": 0.9, "b_rate": 0.0, "w_errors": 9, "w_total": 10, "b_total": 99}]}
+    client = _GatedInsightsClient(spike)
+    service = HighScaleService(service_id="svc", client=client, cursor_secret=b"s", request_watermark=None)
+    req = InsightsRequest(window_size_hrs=24, baseline_hours=168)
+
+    first = _insights_body(insights_endpoint(service, req, None, None))
+    assert first["pending"] is False and first["refreshing"] is False and client.scans() == 1
+
+    skew[0] += 301.0
+    client.gate.clear()
+    started = monotonic()
+    stale = [insights_endpoint(service, req, None, None) for _ in range(3)]
+    assert monotonic() - started < 2.0
+    for response in stale:
+        body = _insights_body(response)
+        assert response.is_cached and body["refreshing"] is True and body["pending"] is False
+        assert body["computed_at"] == first["computed_at"] and body["insights"] == first["insights"]
+
+    client.gate.set()
+    _drain_insights_refreshes()
+    assert client.scans() == 2
+    refreshed = insights_endpoint(service, req, None, None)
+    body = _insights_body(refreshed)
+    assert refreshed.is_cached and body["refreshing"] is False and client.scans() == 2
+    assert body["computed_at"] > first["computed_at"]
+    assert _insight_cards(refreshed)["error_spikes"]["severity"] == "critical"
+
+
+def test_cold_insights_answer_with_pending_cards_instead_of_holding_the_request(
+    _insights_clock: list[float], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from backend.high_scale.insights import evaluator
+
+    monkeypatch.setattr(evaluator, "_COLD_WAIT_SECONDS", 0.05)
+    spike = {"error_spikes": [{"url": "/x", "w_rate": 0.9, "b_rate": 0.0, "w_errors": 9, "w_total": 10, "b_total": 99}]}
+    client = _GatedInsightsClient(spike)
+    client.gate.clear()
+    service = HighScaleService(service_id="svc", client=client, cursor_secret=b"s", request_watermark=None)
+    req = InsightsRequest(window_size_hrs=24, baseline_hours=168)
+
+    started = monotonic()
+    pending = [insights_endpoint(service, req, None, None) for _ in range(2)]
+    assert monotonic() - started < 2.0 and client.scans() == 1
+    for response in pending:
+        body = _insights_body(response)
+        cards = _insight_cards(response)
+        assert body["pending"] is True and body["computed_at"] == "" and not response.is_cached
+        assert set(cards) == EVERY_CARD
+        assert all(
+            card["severity"] == "info" and card["summary"].startswith("Evaluating") and card["placeholder"] is True
+            for card in cards.values()
+        )
+
+    client.gate.set()
+    _drain_insights_refreshes()
+    done = insights_endpoint(service, req, None, None)
+    body = _insights_body(done)
+    assert done.is_cached and body["pending"] is False and body["computed_at"]
+    assert _insight_cards(done)["error_spikes"]["severity"] == "critical" and client.scans() == 1
+    assert not any(card.get("placeholder") for card in _insight_cards(done).values())
+
+
+def test_background_insights_failures_stay_visible(
+    _insights_clock: list[float], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from backend.high_scale.insights import evaluator
+
+    skew = _insights_clock
+    monkeypatch.setattr(evaluator, "_COLD_WAIT_SECONDS", 0.05)
+    monkeypatch.setattr(evaluator, "_META_WAIT_SECONDS", 0.05)
+    client = _GatedInsightsClient(gate_meta=True)
+    service = HighScaleService(service_id="svc", client=client, cursor_secret=b"s", request_watermark=None)
+    req = InsightsRequest(window_size_hrs=24, baseline_hours=168)
+
+    # A scan that fails after the request stopped waiting is raised to the next request, not hidden behind pending.
+    client.gate.clear()
+    client._fail = {"history"}
+    assert _insights_body(insights_endpoint(service, req, None, None))["pending"] is True
+    client.gate.set()
+    _drain_insights_refreshes()
+    with pytest.raises(RuntimeError, match="unavailable"):
+        insights_endpoint(service, req, None, None)
+
+    client._fail = set()
+    monkeypatch.setattr(evaluator, "_COLD_WAIT_SECONDS", 5.0)
+    good = _insights_body(insights_endpoint(service, req, None, None))
+    assert good["pending"] is False and good["refresh_error"] is None
+
+    # A failing refresh keeps serving the last result and says the refresh failed.
+    skew[0] += 301.0
+    client._fail = {"history"}
+    insights_endpoint(service, req, None, None)
+    _drain_insights_refreshes()
+    stale = _insights_body(insights_endpoint(service, req, None, None))
+    assert stale["computed_at"] == good["computed_at"] and stale["insights"] == good["insights"]
+    assert stale["refresh_error"] == "RuntimeError"
+
+
+def _hs_service(client: _InsightsClient) -> HighScaleService:
+    return HighScaleService(service_id="svc", client=client, cursor_secret=b"s", request_watermark=None)
+
+
+def test_queued_cold_insights_answer_pending_and_start_their_wait_when_the_scan_begins(
+    _insights_clock: list[float], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from backend.high_scale.insights import evaluator
+
+    monkeypatch.setattr(evaluator, "_COLD_POOL", ThreadPoolExecutor(max_workers=1))
+    monkeypatch.setattr(evaluator, "_COLD_WAIT_SECONDS", 0.05)
+    monkeypatch.setattr(evaluator, "_META_WAIT_SECONDS", 0.05)
+    busy = _GatedInsightsClient(gate_meta=True)
+    busy.gate.clear()
+    req = InsightsRequest(window_size_hrs=24, baseline_hours=168)
+    blocker = insights_endpoint(_hs_service(busy), req, None, None)
+    assert _insights_body(blocker)["pending"] is True and blocker.insights == []
+
+    # Queued behind the busy scan: every poll answers "pending" at once instead of raising.
+    client = _InsightsClient()
+    for _ in range(3):
+        started = monotonic()
+        body = _insights_body(insights_endpoint(_hs_service(client), req, None, None))
+        assert monotonic() - started < 2.0
+        assert body["pending"] is True and body["insights"] == [] and body["computed_at"] == ""
+        assert body["window_hours"] == 24 and body["baseline_hours"] == 168
+    assert client.calls == []
+
+    busy.gate.set()
+    _drain_insights_refreshes()
+    done = insights_endpoint(_hs_service(client), req, None, None)
+    assert done.is_cached and set(_insight_cards(done)) == EVERY_CARD
+
+
+def test_cold_insights_are_not_starved_by_prewarms_or_stale_refreshes(
+    _insights_clock: list[float], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from backend.high_scale.insights import evaluator
+
+    monkeypatch.setattr(evaluator, "_REFRESH_POOL", ThreadPoolExecutor(max_workers=1))
+    busy = _GatedInsightsClient(gate_meta=True)
+    busy.gate.clear()
+    req = InsightsRequest(window_size_hrs=24, baseline_hours=168)
+    forced: dict[str, Any] = {}
+
+    def prewarm(name: str, client: _InsightsClient) -> None:
+        forced[name] = insights_endpoint(_hs_service(client), req, None, None, force_refresh=True)
+
+    threads = [threading.Thread(target=prewarm, args=("busy", busy))]
+    threads[0].start()
+    while not evaluator._INSIGHTS_JOBS:
+        sleep(0.01)
+    queued = _InsightsClient()
+    threads.append(threading.Thread(target=prewarm, args=("queued", queued)))
+    threads[1].start()
+    while len(evaluator._INSIGHTS_JOBS) < 2:
+        sleep(0.01)
+
+    # A page request for a shape nobody has evaluated runs on its own pool, even when its shape's
+    # prewarm is queued behind another prewarm.
+    for client in (_InsightsClient(), queued):
+        response = insights_endpoint(_hs_service(client), req, None, None)
+        assert _insights_body(response)["pending"] is False and set(_insight_cards(response)) == EVERY_CARD
+    assert sum("insight:history" in sql for sql, _ in queued.calls) == 1
+
+    busy.gate.set()
+    for thread in threads:
+        thread.join(10)
+    assert set(_insight_cards(forced["queued"])) == EVERY_CARD
+    assert sum("insight:history" in sql for sql, _ in queued.calls) == 1
+
+
+def test_insights_failures_are_retried_after_a_forced_refresh_or_once_old(
+    _insights_clock: list[float], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from backend.high_scale.insights import evaluator
+
+    skew = _insights_clock
+    req = InsightsRequest(window_size_hrs=24, baseline_hours=168)
+    client = _InsightsClient(fail={"history"})
+    service = _hs_service(client)
+    with pytest.raises(RuntimeError):
+        insights_endpoint(service, req, None, None, force_refresh=True)
+    client._fail = set()
+    assert _insights_body(insights_endpoint(service, req, None, None))["pending"] is False
+
+    other = _GatedInsightsClient(fail={"history"}, gate_meta=True)
+    other.gate.clear()
+    monkeypatch.setattr(evaluator, "_COLD_WAIT_SECONDS", 0.0)
+    monkeypatch.setattr(evaluator, "_META_WAIT_SECONDS", 0.0)
+    assert _insights_body(insights_endpoint(_hs_service(other), req, None, None))["pending"] is True
+    other.gate.set()
+    _drain_insights_refreshes()
+    other._fail = set()
+    skew[0] += 61.0
+    monkeypatch.setattr(evaluator, "_COLD_WAIT_SECONDS", 5.0)
+    assert _insights_body(insights_endpoint(_hs_service(other), req, None, None))["pending"] is False
 
 
 def test_insufficient_history_and_missing_fields_or_pop_coords(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2210,20 +3045,37 @@ def test_insufficient_history_and_missing_fields_or_pop_coords(monkeypatch: pyte
         "impossible_distance",
     }  # type: ignore[union-attr]
 
-    # Omitted latency fields
-    client_no_lat = _InsightsClient(fields=[n for n in ALL_FIELDS if n not in {"elapsed", "ottfb"}])
+    # Latency fields left off in the log field settings
+    from backend.core.catalog import LOG_FIELD_CATALOG
+
+    monkeypatch.setattr(
+        "backend.config.active_log_field_ids",
+        lambda _cfg: [f["id"] for f in LOG_FIELD_CATALOG if f["id"] not in {"elapsed", "ottfb"}],
+    )
+    client_no_lat = _InsightsClient()
     cards_no_lat = _insight_cards(_run_insights(client_no_lat))
     for omitted in ("latency_regression", "tail_latency", "pop_latency_regression", "origin_latency_spike"):
         assert omitted not in cards_no_lat and omitted not in client_no_lat.queries()
     assert "error_spikes" in cards_no_lat
 
-    # Omitted TLS fingerprint vs JA3 fallback
-    client_no_fp = _InsightsClient(fields=[n for n in ALL_FIELDS if n != "ja4"])
-    assert not (FINGERPRINT_DETECTIONS & set(_insight_cards(_run_insights(client_no_fp))))
-    assert "ja4 != ''" in client_no_lat.queries()["botnet_grouping"][0]
-    client_ja3 = _InsightsClient(fields=[n for n in ALL_FIELDS if n != "ja4"] + ["ja3"])
-    _run_insights(client_ja3)
-    assert "ja3 != ''" in client_ja3.queries()["botnet_grouping"][0]
+    # Omitted TLS fingerprint vs JA3 fallback (SSOT via active_log_field_ids)
+    with monkeypatch.context() as m:
+        m.setattr(
+            "backend.config.active_log_field_ids",
+            lambda _cfg: [f["id"] for f in LOG_FIELD_CATALOG if f["id"] not in {"ja4", "ja3"}],
+        )
+        assert not (FINGERPRINT_DETECTIONS & set(_insight_cards(_run_insights(_InsightsClient()))))
+    no_lat_queries = client_no_lat.queries()
+    assert "custom_fields['ja4'] != ''" in no_lat_queries[_query_key_for("botnet_grouping", no_lat_queries)][0]
+    with monkeypatch.context() as m:
+        m.setattr(
+            "backend.config.active_log_field_ids",
+            lambda _cfg: [f["id"] for f in LOG_FIELD_CATALOG if f["id"] != "ja4"],
+        )
+        client_ja3 = _InsightsClient()
+        _run_insights(client_ja3)
+    ja3_queries = client_ja3.queries()
+    assert "custom_fields['ja3'] != ''" in ja3_queries[_query_key_for("botnet_grouping", ja3_queries)][0]
 
     # Impossible distance POP code sanitization and empty POP map
     monkeypatch.setattr(
@@ -2242,7 +3094,7 @@ def test_insufficient_history_and_missing_fields_or_pop_coords(monkeypatch: pyte
 def test_insights_failures_masking_asn_and_window_clamping(monkeypatch: pytest.MonkeyPatch) -> None:
     client_fail = _InsightsClient(
         {"error_spikes": [{"url": "/x", "w_rate": 0.9, "b_rate": 0.0, "w_errors": 9, "w_total": 10, "b_total": 99}]},
-        fail={"latency_regression"},
+        fail={"batch_url_perf"},
     )
     cards = _insight_cards(_run_insights(client_fail))
     assert (
@@ -2256,8 +3108,20 @@ def test_insights_failures_masking_asn_and_window_clamping(monkeypatch: pytest.M
 
     # Analyst IP masking
     rows = {
-        "request_size_anomaly": [
-            {"ip": "203.0.113.77", "max_bytes": 9000, "avg_bytes": 4000.0, "w_total": 8, "b_p95": 1000.0}
+        "batch_ip_outlier": [
+            {
+                "ip": "203.0.113.77",
+                "max_bytes": 9000,
+                "avg_bytes": 4000.0,
+                "rs_w_total": 8,
+                "rs_b_p95": 1000.0,
+                "rs_b_total": 50,
+                "max_reqs": 0,
+                "avg_reqs": 0.0,
+                "ca_w_total": 0,
+                "ca_b_p95": 0.0,
+                "ca_b_total": 0,
+            }
         ]
     }
     plain = _insight_cards(_run_insights(_InsightsClient(rows)))["request_size_anomaly"]["items"][0]
@@ -2267,10 +3131,23 @@ def test_insights_failures_masking_asn_and_window_clamping(monkeypatch: pytest.M
     # ASN ISP resolution
     seen: list[tuple[str, list]] = []
     monkeypatch.setattr(
-        "backend.core.duckdb.get_asn_names", lambda sid, asns: (seen.append((sid, list(asns))), {7922: "Comcast"})[1]
+        "backend.core.fos_client.get_asn_names",
+        lambda sid, asns: (seen.append((sid, list(asns))), {7922: "Comcast"})[1],
     )
-    asn_rows = [{"asn": 7922, "w_cnt": 90, "b_cnt": 5, "b_total": 1000, "w_total": 120}]
-    asn_card = _insight_cards(_run_insights(_InsightsClient({"asn_concentration": asn_rows})))["asn_concentration"]
+    asn_rows = [
+        {
+            "asn": 7922,
+            "w_cnt": 90,
+            "b_cnt": 5,
+            "w_total_all": 120,
+            "b_total_all": 1000,
+            "w_hosting": 0,
+            "w_p_total": 0,
+            "b_hosting": 0,
+            "b_p_total": 0,
+        }
+    ]
+    asn_card = _insight_cards(_run_insights(_InsightsClient({"batch_asn": asn_rows})))["asn_concentration"]
     assert (
         seen == [("svc", [7922])]
         and asn_card["items"][0]["label"] == "AS7922 (Comcast)"
@@ -2426,81 +3303,6 @@ def test_cache_collapse_detail_bucket_size_follows_the_lookback(window: float, b
     assert interval in next(sql for sql, _ in client.calls if "cache_collapse_timeline" in sql)
 
 
-def test_request_facts_emulation_caches_schema_extents_and_response(monkeypatch: pytest.MonkeyPatch) -> None:
-    import duckdb
-
-    from backend.routers.admin import compaction, high_scale
-    from backend.routers.admin.high_scale import HighScaleRequestFactRequest
-
-    compaction._EMULATION_SCHEMA_CACHE.clear()
-    compaction._EMULATION_EXTENTS_CACHE.clear()
-    high_scale._REQUEST_FACTS_CACHE.clear()
-    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
-    monkeypatch.setattr("backend.config.get_status", lambda sid: {})
-
-    con = duckdb.connect(":memory:")
-    con.execute(
-        "CREATE TABLE logs ("
-        "timestamp TIMESTAMPTZ, year VARCHAR, month VARCHAR, day VARCHAR, hour VARCHAR, "
-        "country VARCHAR, client_ip VARCHAR, url VARCHAR, status INTEGER, pop VARCHAR, host VARCHAR)"
-    )
-    con.execute(
-        "INSERT INTO logs VALUES "
-        "('2026-10-20T10:00:00Z', '2026', '10', '20', '10', 'US', '203.0.113.5', '/a', 200, 'IAD', 'ex.com'), "
-        "('2026-10-25T12:00:00Z', '2026', '10', '25', '12', 'US', '203.0.113.6', '/b', 200, 'SJC', 'ex.com')"
-    )
-
-    req = HighScaleRequestFactRequest(
-        start_time="2026-10-01T00:00:00Z",
-        end_time="2026-10-28T00:00:00Z",
-        limit=10,
-        emulate_standard=True,
-    )
-    t0 = datetime(2026, 10, 1, tzinfo=UTC)
-    t1 = datetime(2026, 10, 28, tzinfo=UTC)
-    cursor_ts = datetime(2026, 10, 24, tzinfo=UTC)
-
-    rows, cov_start, cov_end = compaction.fetch_request_facts_emulation(
-        con,
-        ["logs"],
-        req,
-        start=t0,
-        end=t1,
-        cursor_ts=cursor_ts,
-        service_id="svc-emul",
-    )
-    assert len(rows) == 1 and rows[0][3] == "/b"
-    assert cov_start is not None and cov_end is not None
-    assert ("svc-emul", ("logs",)) in compaction._EMULATION_SCHEMA_CACHE
-    assert ("svc-emul", "logs") in compaction._EMULATION_EXTENTS_CACHE
-
-    ctx = SimpleNamespace(
-        service_id="svc-emul",
-        source={"name": "logs"},
-        con=con,
-        analyst_session=None,
-    )
-    registry = SimpleNamespace(resolve=lambda _sid: None)
-    with patch("backend.routers.admin.high_scale._clamp_and_parse_window", return_value=(t0, t1)):
-        first = high_scale._execute_request_facts_query(
-            ctx,  # type: ignore[arg-type]
-            req,
-            registry,  # type: ignore[arg-type]
-            allow_standard_emulation=True,
-            default_window_if_missing=False,
-        )
-        second = high_scale._execute_request_facts_query(
-            ctx,  # type: ignore[arg-type]
-            req,
-            registry,  # type: ignore[arg-type]
-            allow_standard_emulation=True,
-            default_window_if_missing=False,
-        )
-    assert len(first.rows) == 2
-    assert second.is_cached is True
-    con.close()
-
-
 def test_high_scale_readers_subminute_windows_do_not_collide_in_memo_cache() -> None:
     from backend.high_scale import cmcd as hs_cmcd
     from backend.high_scale.ingest_controller import service as hs_service
@@ -2557,7 +3359,7 @@ def test_high_scale_readers_subminute_windows_do_not_collide_in_memo_cache() -> 
     assert calls_after_w2 > calls_after_w1
 
 
-def test_dashboard_includes_exact_end_time_without_overcounting_later_minute_events() -> None:
+def test_dashboard_uses_half_open_window_excluding_exact_end_time() -> None:
     start = datetime(2026, 10, 23, 0, 20, 0, tzinfo=UTC)
     end = datetime(2026, 10, 23, 0, 21, 0, tzinfo=UTC)
     client = PredicateClient(
@@ -2586,10 +3388,10 @@ def test_dashboard_includes_exact_end_time_without_overcounting_later_minute_eve
             start.isoformat(),
             end.isoformat(),
         )
-        assert res.total_rows == res.total_rows_total == 3
-        assert res.data["url"].total == 3 and sum(r.count for r in res.data["url"].top) == 3
-        assert sum(r.count for r in res.map_data) == 3
-        assert sum(r.value for r in res.time_series) == 3
+        assert res.total_rows == res.total_rows_total == 2
+        assert res.data["url"].total == 2 and sum(r.count for r in res.data["url"].top) == 2
+        assert sum(r.count for r in res.map_data) == 2
+        assert sum(r.value for r in res.time_series) == 2
 
         fv = dashboard.field_values(
             service,
@@ -2597,70 +3399,570 @@ def test_dashboard_includes_exact_end_time_without_overcounting_later_minute_eve
             start.isoformat(),
             end.isoformat(),
         )
-        assert sum(v.count for v in fv.values) == 3
+        assert sum(v.count for v in fv.values) == 2
     finally:
         client.db.close()
 
 
-def test_request_facts_emulation_paginates_tied_timestamps_without_skipping_rows(
+def test_top_bots_unfiltered_reads_request_aggregates_and_filtered_reads_facts() -> None:
+    class _RecordingClient:
+        def __init__(self) -> None:
+            self.queries: list[str] = []
+
+        def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            self.queries.append(sql)
+            return []
+
+    unfiltered_client = _RecordingClient()
+    security.top_bots(
+        SimpleNamespace(service_id="svc-bot", client=unfiltered_client),
+        SimpleNamespace(filters={}),
+        "2026-01-01T00:00:00Z",
+        "2026-01-02T00:00:00Z",
+    )
+    ua_queries = [q for q in unfiltered_client.queries if "hs_security:top_bots_ua" in q]
+    assert len(ua_queries) == 1
+    assert "FROM request_aggregates" in ua_queries[0]
+    assert "dimension='ua'" in ua_queries[0]
+    assert "FROM request_facts" not in ua_queries[0]
+
+    filtered_client = _RecordingClient()
+    security.top_bots(
+        SimpleNamespace(service_id="svc-bot", client=filtered_client),
+        SimpleNamespace(filters={"country": {"mode": "include", "values": ["US"]}}),
+        "2026-01-01T00:00:00Z",
+        "2026-01-02T00:00:00Z",
+    )
+    filtered_ua_queries = [q for q in filtered_client.queries if "hs_security:top_bots_ua" in q]
+    assert len(filtered_ua_queries) == 1
+    assert "FROM request_facts" in filtered_ua_queries[0]
+
+
+def test_watermark_and_header_metrics_ttl_caches_reuse_results() -> None:
+    from backend.high_scale.ingest_controller.service import _watermark
+    from backend.utils.bounded_cache import CacheRegistry
+
+    CacheRegistry.clear_all()
+    calls: list[str] = []
+
+    class _CountingClient:
+        def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            calls.append(sql)
+            if "coverage_start" in sql:
+                return [{"coverage_start": "2026-01-01T00:00:00Z", "coverage_end": "2026-01-02T00:00:00Z"}]
+            if "last_visible_event_id" in sql:
+                return [{"last_visible_event_id": "evt-1"}]
+            return [
+                {
+                    "domain": domain,
+                    "total_rows": 100,
+                    "earliest_log_at": "2026-01-01T00:00:00Z",
+                    "latest_log_at": "2026-01-02T00:00:00Z",
+                }
+                for domain in ("request", "rum_vitals", "rum_errors")
+            ]
+
+    client = _CountingClient()
+    wm1 = _watermark(client, "svc-cache", "request", owner_epoch=1)
+    wm2 = _watermark(client, "svc-cache", "request", owner_epoch=1)
+    assert wm1 == wm2
+    assert len(calls) == 2
+
+    calls.clear()
+    svc = SimpleNamespace(service_id="svc-cache", client=client)
+    hm1 = header_metrics(svc)  # type: ignore[arg-type]
+    hm2 = header_metrics(svc)  # type: ignore[arg-type]
+    assert hm1 == hm2
+    assert len(calls) == 1
+    assert "UNION ALL" in calls[0]
+
+
+@pytest.mark.no_postgres
+def test_header_metrics_default_ttl_and_swr_avoids_foreground_queries(monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.high_scale import dashboard as hs_dashboard
+    from backend.utils.bounded_cache import CacheRegistry
+    from backend.utils.telemetry.metrics import clear_queries, get_queries
+
+    CacheRegistry.clear_all()
+    assert hs_dashboard._HS_HEADER_METRICS_CACHE_TTL == 15.0
+
+    calls = {"count": 0}
+    refresh_done = Event()
+
+    class _SwrClient:
+        def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            calls["count"] += 1
+            get_queries().append({"sql": sql, "time_ms": 1.0, "engine": "ClickHouse"})
+            if calls["count"] > 1:
+                refresh_done.set()
+            total = 100 if calls["count"] <= 1 else 250
+            return [
+                {
+                    "domain": domain,
+                    "total_rows": total,
+                    "earliest_log_at": "2026-01-01T00:00:00Z",
+                    "latest_log_at": "2026-01-02T00:00:00Z",
+                }
+                for domain in ("request", "rum_vitals", "rum_errors")
+            ]
+
+    svc = SimpleNamespace(service_id="svc-swr", client=_SwrClient())
+    hm_cold = header_metrics(svc)  # type: ignore[arg-type]
+    assert hm_cold["request"]["total_rows"] == 100
+    assert calls["count"] == 1
+
+    # Expire only the primary fresh TTL cache while leaving stale cache intact
+    monkeypatch.setattr(hs_dashboard, "_FORCE_SWR_IN_TESTS", True)
+    hs_dashboard._header_metrics_cache._cache.clear()
+
+    clear_queries()
+    hm_swr = header_metrics(svc)  # type: ignore[arg-type]
+    fg_queries = list(get_queries())
+
+    assert hm_swr["request"]["total_rows"] == 100
+    assert len(fg_queries) == 0
+    assert refresh_done.wait(timeout=2.0)
+    sleep(0.05)
+    hm_fresh = header_metrics(svc)  # type: ignore[arg-type]
+    assert hm_fresh["request"]["total_rows"] == 250
+
+
+def test_resolve_window_only_fetches_status_for_auto_range() -> None:
+    from backend.core.request_context import RequestContext
+
+    dummy_ctx = SimpleNamespace(
+        source={"name": "svc-test", "service_id": "svc-test"},
+        clamp=lambda s, e: (s, e),
+    )
+    with patch("backend.config.get_status") as mock_status:
+        mock_status.return_value = {"earliest_log_at": "2026-01-01T00:00:00Z"}
+        RequestContext.resolve_window(
+            dummy_ctx,  # type: ignore[arg-type]
+            SimpleNamespace(
+                range_token="24h",
+                anchor="2026-01-02T00:00:00Z",
+                start_time=None,
+                end_time=None,
+            ),
+        )
+        assert mock_status.call_count == 0
+        RequestContext.resolve_window(
+            dummy_ctx,  # type: ignore[arg-type]
+            SimpleNamespace(
+                range_token="auto",
+                anchor="2026-01-02T00:00:00Z",
+                start_time=None,
+                end_time=None,
+            ),
+        )
+        assert mock_status.call_count == 1
+
+
+def test_filtered_request_normalizes_list_shorthand_and_range_alias() -> None:
+    from backend.models.analytics import AggregatesRequest
+
+    req = AggregatesRequest.model_validate(
+        {
+            "range": "24h",
+            "filters": {
+                "country": ["US"],
+                "cache": ["HIT"],
+                "filter_mode": "exclude",
+            },
+        }
+    )
+    assert req.range_token == "24h"
+    assert req.filters["country"].mode == "exclude"
+    assert req.filters["country"].values == ["US"]
+    assert req.filters["cache"].mode == "exclude"
+    assert req.filters["cache"].values == ["HIT"]
+    assert "filter_mode" not in req.filters
+
+
+@pytest.mark.no_postgres
+def test_hourly_rollup_stitching_and_fallback() -> None:
+    from datetime import UTC, datetime
+
+    from backend.high_scale.aggregate_query import (
+        can_use_hourly_rollup,
+        query_clickhouse_aggregates_batch,
+    )
+
+    queries: list[str] = []
+
+    class _HourlyClient:
+        enable_hourly_rollups = True
+
+        def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            queries.append(sql)
+            if "AS aggregate_count" in sql:
+                return [{"dimension": "country", "value": "US", "aggregate_count": 42}]
+            return [{"dimension": "country", "total_count": 42}]
+
+    client = _HourlyClient()
+    st = datetime(2026, 1, 1, 0, 15, tzinfo=UTC)
+    et = datetime(2026, 1, 2, 0, 45, tzinfo=UTC)
+    wm = ServingWatermark(
+        "svc-1h",
+        "request",
+        1,
+        datetime(2025, 12, 31, 0, 0, tzinfo=UTC),
+        datetime(2026, 1, 3, 0, 0, tzinfo=UTC),
+        "cursor",
+        "evt-1",
+        "evt-1",
+        True,
+    )
+    assert can_use_hourly_rollup(client, "request", st, et) is not None
+    assert can_use_hourly_rollup(client, "request", st, datetime(2026, 1, 1, 6, 0, tzinfo=UTC)) is None
+
+    res = query_clickhouse_aggregates_batch(
+        client,
+        service_id="svc-1h",
+        domain="request",
+        dimensions=["country", "client_ip"],
+        start=st,
+        end=et,
+        watermark=wm,
+    )
+    assert res["country"].request_count == 42
+    assert len(queries) == 2
+    assert any("FROM request_aggregates_1h" in q and "UNION ALL" in q for q in queries)
+    rollup_queries = [q for q in queries if "FROM request_aggregates_1h" in q]
+    assert rollup_queries
+    assert all(
+        "batch_id = toUUID('00000000-0000-0000-0000-000000000000')" in q
+        and "batch_id IN" in q
+        and "high_scale_batch_publications FINAL" in q
+        for q in rollup_queries
+    )
+
+
+@pytest.mark.no_postgres
+def test_legacy_hourly_rollup_fence_only_exempts_nil_batch_marker() -> None:
+    from backend.high_scale._common import visible_rollup_publication_fence_sql
+
+    fence = visible_rollup_publication_fence_sql("request_aggregate")
+
+    assert fence.startswith("(batch_id = toUUID('00000000-0000-0000-0000-000000000000') OR ")
+    assert fence.count("publication_state='visible'") == 1
+    assert "domain='request_aggregate'" in fence
+
+
+@pytest.mark.no_postgres
+def test_legacy_range_shorthand() -> None:
+    from backend.models.admin.high_scale import HighScaleRequestFactRequest
+    from backend.models.analytics.origin import OriginAggregatesRequest, OriginTimeseriesRequest
+
+    req_ts = OriginTimeseriesRequest.model_validate({"service_id": "svc-1", "range": "24h"})
+    assert req_ts.start_time is not None and req_ts.end_time is not None
+
+    req_agg = OriginAggregatesRequest.model_validate({"service_id": "svc-1", "range": "24h"})
+    assert req_agg.range_token == "24h"
+
+    req_facts = HighScaleRequestFactRequest.model_validate({"service_id": "svc-1", "range": "30d"})
+    assert req_facts.start_time is not None and req_facts.end_time is not None
+
+
+@pytest.mark.no_postgres
+def test_fast_publication_fence_sessions_index_fast_and_filtered_bundle_optimizations(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import duckdb
+    from backend.high_scale import _common as hs_common
+    from backend.high_scale import dashboard as hs_dashboard
+    from backend.models.analytics import AggregatesRequest
 
-    from backend.routers.admin import compaction, high_scale
-    from backend.routers.admin.high_scale import HighScaleRequestFactRequest
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
 
-    compaction._EMULATION_SCHEMA_CACHE.clear()
-    compaction._EMULATION_EXTENTS_CACHE.clear()
-    compaction._EMULATION_CURSOR_TIE_CACHE.clear()
-    high_scale._REQUEST_FACTS_CACHE.clear()
-    monkeypatch.setattr("backend.config.get_status", lambda sid: {})
+    class _RealTransport:
+        pass
 
-    con = duckdb.connect(":memory:")
-    try:
-        con.execute(
-            "CREATE TABLE logs ("
-            "timestamp TIMESTAMPTZ, year VARCHAR, month VARCHAR, day VARCHAR, hour VARCHAR, "
-            "country VARCHAR, client_ip VARCHAR, url VARCHAR, status INTEGER, pop VARCHAR, host VARCHAR)"
-        )
-        con.execute(
-            "INSERT INTO logs VALUES "
-            "('2026-10-25T12:00:00Z', '2026', '10', '25', '12', 'US', '203.0.113.1', '/u1', 200, 'IAD', 'ex.com'), "
-            "('2026-10-25T12:00:00Z', '2026', '10', '25', '12', 'US', '203.0.113.2', '/u2', 200, 'IAD', 'ex.com'), "
-            "('2026-10-25T12:00:00Z', '2026', '10', '25', '12', 'US', '203.0.113.3', '/u3', 200, 'IAD', 'ex.com'), "
-            "('2026-10-25T12:00:00Z', '2026', '10', '25', '12', 'US', '203.0.113.4', '/u4', 200, 'IAD', 'ex.com')"
-        )
-        t0 = datetime(2026, 10, 1, tzinfo=UTC)
-        t1 = datetime(2026, 10, 28, tzinfo=UTC)
-        ctx = SimpleNamespace(
-            service_id="svc-tied",
-            source={"name": "logs"},
-            con=con,
-            analyst_session=None,
-        )
-        registry = SimpleNamespace(resolve=lambda _sid: None)
-        collected_urls: list[str] = []
-        cursor: str | None = None
-        with patch("backend.routers.admin.high_scale._clamp_and_parse_window", return_value=(t0, t1)):
-            for _ in range(3):
-                req = HighScaleRequestFactRequest(
-                    start_time="2026-10-01T00:00:00Z",
-                    end_time="2026-10-28T00:00:00Z",
-                    limit=2,
-                    cursor=cursor,
-                    emulate_standard=True,
-                )
-                page = high_scale._execute_request_facts_query(
-                    ctx,  # type: ignore[arg-type]
-                    req,
-                    registry,  # type: ignore[arg-type]
-                    allow_standard_emulation=True,
-                    default_window_if_missing=False,
-                )
-                collected_urls.extend(r["url"] for r in page.rows)
-                cursor = page.next_cursor
-                if not cursor:
-                    break
-        assert sorted(collected_urls) == ["/u1", "/u2", "/u3", "/u4"]
-    finally:
-        con.close()
+    class _RealHttp:
+        _transport = _RealTransport()
+
+    queries: list[str] = []
+
+    class _RealClient:
+        _http = _RealHttp()
+
+        def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            queries.append(sql)
+            if "countIf(publication_state != 'visible')" in sql:
+                return [{"non_vis": 0, "tot": 100}]
+            if "approx_top_kIf" in sql:
+                return [
+                    {
+                        "__total_count__": 50,
+                        "_f_url": [{"item": "/home", "count": 50}],
+                        "_f_country": [{"item": "US", "count": 50}],
+                        "_f_ua": [{"item": "Googlebot/2.1", "count": 20}],
+                        "__ngwaf_bot__": [{"item": "googlebot\x1fsearch", "count": 20}],
+                        "__ts_buckets__": [{"item": datetime(2026, 1, 1, 12, 0, tzinfo=UTC), "count": 50}],
+                    }
+                ]
+            if "SELECT pair.1 AS field_name" in sql:
+                return [
+                    {"field_name": "url", "v": "/home", "c": 50},
+                    {"field_name": "country", "v": "US", "c": 50},
+                    {"field_name": "ua", "v": "Googlebot/2.1", "c": 20},
+                    {"field_name": "__ngwaf_bot__", "v": "googlebot\x1fsearch", "c": 20},
+                ]
+            if "_bucket_cnt" in sql:
+                return [{"bucket_start": datetime(2026, 1, 1, 12, 0, tzinfo=UTC), "value": 50, "_bucket_cnt": 50}]
+            if "sessions:page" in sql:
+                return [
+                    {
+                        "ip": "203.0.113.7",
+                        "ja4": "t13d",
+                        "session_start": datetime(2026, 1, 1, 10, 0, tzinfo=UTC),
+                        "session_end": datetime(2026, 1, 1, 10, 5, tzinfo=UTC),
+                        "req_count": 10,
+                        "reqs_4xx": 0,
+                        "reqs_5xx": 0,
+                        "total_bytes": 0,
+                        "edge_count": 1,
+                        "shield_count": 0,
+                        "has_rtt_row": 1,
+                        "has_edge_sid_row": 1,
+                        "streaming_reqs": 1,
+                        "sid": 1,
+                        "flagged": False,
+                        "is_streaming": True,
+                        "total_sessions": 1,
+                        "any_rtt": 1,
+                        "any_ja4": 1,
+                        "any_edge": 1,
+                        "any_edge_sid": 1,
+                        "any_cmcd": 1,
+                    }
+                ]
+            if "sessions:enrich" in sql:
+                return [
+                    {
+                        "row_idx": 0,
+                        "en_asn": 15169,
+                        "en_country": "US",
+                        "en_unique_urls": 5,
+                        "en_ua": "Mozilla/5.0",
+                        "en_median_rtt_ms": 12.5,
+                        "en_edge_sid": "es-1",
+                        "en_reqs_4xx": 5,
+                        "en_reqs_5xx": 1,
+                        "en_total_bytes": 4096,
+                        "en_edge_count": 8,
+                        "en_shield_count": 2,
+                        "en_streaming_reqs": 3,
+                    }
+                ]
+            return []
+
+    client = _RealClient()
+    clauses = hs_common.visible_fact_clauses("request", client=client, service_id="svc-fast")
+    assert clauses == [
+        "service_id={service_id:String}",
+        "publication_state='visible'",
+        "batch_id IN (SELECT batch_id FROM high_scale_batch_publications FINAL "
+        "WHERE service_id={service_id:String} AND domain='request' AND publication_state='visible')",
+    ]
+    assert (
+        hs_common.visible_publication_fence_sql("request", client=client, service_id="svc-fast")
+        == "publication_state='visible' AND batch_id IN (SELECT batch_id FROM "
+        "high_scale_batch_publications FINAL WHERE service_id={service_id:String} "
+        "AND domain='request' AND publication_state='visible')"
+    )
+
+    wm = SimpleNamespace(
+        coverage_start=datetime(2026, 1, 1, 0, 0, tzinfo=UTC),
+        coverage_end=datetime(2026, 1, 2, 0, 0, tzinfo=UTC),
+        last_visible_event_id="evt-1",
+    )
+    svc = SimpleNamespace(service_id="svc-fast", client=client, watermark_for=lambda _d: wm)
+    queries.clear()
+    bundle_res = hs_dashboard.bundle(
+        svc,  # type: ignore[arg-type]
+        AggregatesRequest(filters={"country": ["US"]}, fields=["url", "country", "ua"]),
+        "2026-01-01T00:00:00Z",
+        "2026-01-02T00:00:00Z",
+    )
+    assert bundle_res["aggregates"].total_rows == 50
+    assert all(
+        "high_scale_batch_publications FINAL" in q
+        for q in queries
+        if "FROM request_facts" in q or "FROM request_aggregates" in q
+    )
+    assert not any("/* hs_security:top_bots_ua */" in q for q in queries)
+
+    wm.last_visible_event_id = "evt-2"
+    queries.clear()
+    bundle_res_warm = hs_dashboard.bundle(
+        svc,  # type: ignore[arg-type]
+        AggregatesRequest(filters={"country": ["US"]}, fields=["url", "country", "ua"]),
+        "2026-01-01T00:00:00Z",
+        "2026-01-02T00:00:00Z",
+    )
+    assert bundle_res_warm["aggregates"].total_rows == 50
+    assert len(queries) == 0
+
+    queries.clear()
+    sess_res = sessions_endpoint(
+        svc,  # type: ignore[arg-type]
+        SessionsRequest(sort_by="req_count", sort_dir="desc", min_reqs_flag=100, min_4xx_pct_flag=20.0),
+        "2026-01-01T00:00:00Z",
+        "2026-01-02T00:00:00Z",
+    )
+    s0 = sess_res["sessions"][0]
+    assert s0["reqs_4xx"] == 5 and s0["total_bytes"] == 4096 and s0["flagged"] is True and s0["is_streaming"] is True
+
+
+@pytest.mark.no_postgres
+def test_sessions_long_window_avoids_minute_stride_sampling_and_decoder_expands_vcl_codes() -> None:
+    from backend.high_scale.archive import ArchiveSourceObject
+    from backend.high_scale.query import decode_source_object
+
+    decoded = decode_source_object(
+        ArchiveSourceObject(
+            service_id="svc",
+            domain="request",
+            object_key="raw/request/sample.jsonl",
+            checksum="abc",
+            size_bytes=100,
+        ),
+        b'{"timestamp":"2026-10-18T12:00:00Z","url":"/a","ip":"1.2.3.4","p_type":"H","c_speed":"B","p_desc":"v"}\n',
+        transform_version="v1",
+    )
+    assert len(decoded.events) == 1
+    ev = decoded.events[0]
+    assert ev["p_type"] == "hosting"
+    assert ev["c_speed"] == "broadband"
+    assert ev["p_desc"] == "vpn"
+
+    class _RealChSessClient(_SessClient):
+        def __init__(self):
+            super().__init__(
+                rows=[
+                    {
+                        "ip": "203.0.113.7",
+                        "ja4": "ja4-a",
+                        "session_start": "2026-10-18T00:00:00Z",
+                        "session_end": "2026-10-18T00:05:00Z",
+                        "req_count": 7,
+                        "total_sessions": 1,
+                    }
+                ]
+            )
+            self._http = SimpleNamespace(_transport=object())
+
+        def execute(self, sql: str, params: dict | None = None) -> list[dict]:
+            self.calls.append((sql, params or {}))
+            if "sessions:page" in sql:
+                return self._rows
+            if "sessions:enrich" in sql:
+                return [
+                    {
+                        "row_idx": 0,
+                        "en_req_count": 7,
+                        "en_session_start": "2026-10-18T00:00:00Z",
+                        "en_session_end": "2026-10-18T00:05:00Z",
+                        "en_asn": 15169,
+                        "en_country": "US",
+                        "en_unique_urls": 3,
+                        "en_ua": "Mozilla/5.0",
+                        "en_median_rtt_ms": 5.0,
+                        "en_edge_sid": "",
+                        "en_reqs_4xx": 1,
+                        "en_reqs_5xx": 0,
+                        "en_total_bytes": 1000,
+                        "en_edge_count": 7,
+                        "en_shield_count": 0,
+                        "en_streaming_reqs": 0,
+                    }
+                ]
+            raise AssertionError(sql)
+
+    client = _RealChSessClient()
+    res = sessions_endpoint(
+        SimpleNamespace(service_id="svc-exact", client=client),  # type: ignore[arg-type]
+        SessionsRequest(sort_by="req_count", sort_dir="desc"),
+        "2026-10-18T00:00:00Z",
+        "2026-10-18T12:00:00Z",
+    )
+    for sql, _ in client.calls:
+        assert "toMinute(event_timestamp) %" not in sql
+        assert "toStartOfMinute(event_timestamp) IN" not in sql
+    assert res["sessions"][0]["req_count"] == 7
+    assert res["sessions"][0]["reqs_4xx"] == 1
+
+
+@pytest.mark.no_postgres
+def test_enrich_paginated_sessions_bounds_clickhouse_http_form_fields_at_limit_500() -> None:
+    rows = [
+        {
+            "ip": f"198.51.{i // 250}.{(i % 250) + 1}",
+            "ja4": f"t13d_{i:04d}",
+            "session_start": "2026-10-18T00:00:00Z",
+            "session_end": "2026-10-18T00:05:00Z",
+            "req_count": 1000 - i,
+            "total_sessions": 500,
+        }
+        for i in range(500)
+    ]
+
+    class _Limit500Client(_SessClient):
+        def __init__(self) -> None:
+            super().__init__(rows=rows)
+            self._http = SimpleNamespace(_transport=object())
+
+        def execute(self, sql: str, params: dict | None = None) -> list[dict]:
+            self.calls.append((sql, params or {}))
+            if "sessions:page" in sql:
+                return self._rows
+            if "sessions:enrich" in sql:
+                return []
+            raise AssertionError(sql)
+
+    client = _Limit500Client()
+    sessions_endpoint(
+        SimpleNamespace(service_id="svc-500", client=client),  # type: ignore[arg-type]
+        SessionsRequest(sort_by="req_count", sort_dir="desc", limit=500),
+        "2026-10-18T00:00:00Z",
+        "2026-10-18T12:00:00Z",
+    )
+    enrich_sql, enrich_params = client.sql("sessions:enrich")
+    assert len(enrich_params) < 30
+    assert all(len(str(v).encode("utf-8")) < 65536 for v in enrich_params.values())
+    assert len(enrich_sql.encode("utf-8")) < 65536
+
+
+@pytest.mark.no_postgres
+def test_insights_weighted_fact_sql_scopes_sample_weight_and_propagates_ctes(monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.high_scale.insights.sql_queries import _base_sql
+
+    monkeypatch.setattr("backend.config.load_config", lambda _sid: {})
+    client = _InsightsClient()
+    _run_insights(client)
+    queries = client.queries()
+    timeout_sql = _base_sql(DETECTIONS["timeout_split"], "timeout_split", weight_counts=True)
+
+    for insight_id, sql in (
+        ("impossible_distance", queries["impossible_distance"][0]),
+        ("crawler_disparity", queries["crawler_disparity"][0]),
+        ("stale_browser_version", queries["stale_browser_version"][0]),
+        ("shield_path_degradation", queries["shield_path_degradation"][0]),
+        ("timeout_split", timeout_sql),
+    ):
+        base_idx = sql.index("base AS (")
+        body_idx = sql.index(")  , ", base_idx)
+        base_cte = sql[base_idx:body_idx]
+        body = sql[body_idx:]
+        for guard_part in base_cte.split("FROM request_facts")[1:]:
+            assert "_sample_weight" not in guard_part, insight_id
+        assert "sum(_sample_weight)" in body or "sumIf(_sample_weight" in body, insight_id
+
+    for cte_prefix in ("with_pops AS (", "flagged AS ("):
+        segment = queries["impossible_distance"][0].split(cte_prefix, 1)[1].split(" FROM ", 1)[0]
+        assert "_sample_weight" in segment
+    for cte_prefix in ("pre AS (", "tagged AS (", "classified AS ("):
+        segment = queries["crawler_disparity"][0].split(cte_prefix, 1)[1].split(" FROM ", 1)[0]
+        assert "_sample_weight" in segment
+    assert "e._sample_weight AS _sample_weight" in queries["shield_path_degradation"][0]
+    assert "_sample_weight" in timeout_sql.split("prepared AS (", 1)[1].split(" FROM ", 1)[0]

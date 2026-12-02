@@ -10,11 +10,10 @@ the same as every other platform; only the host-provisioning steps differ.
   that has a current `docker-ce` package. Alpine works but requires the
   community Docker package and a couple of glibc workarounds — stick with
   glibc distros for the production VM.
-- **Sizing**: 2 vCPU / 8 GB RAM is the minimum. DuckDB and pyarrow load the
-  active session's parquet shards into memory, and the OS plus the Next.js
-  frontend eat ~1 GB before the backend starts. 4 vCPU / 16 GB RAM is the
-  comfortable size for a busy single-tenant deploy. Provider-specific
-  starting points:
+- **Sizing**: 2 vCPU / 8 GB RAM is the minimum for running ClickHouse 24.8,
+  PostgreSQL 16, the stateless ingest worker, the FastAPI backend, and the
+  Next.js frontend together. 4 vCPU / 16 GB RAM is the comfortable size for a
+  busy single-tenant deploy. Provider-specific starting points:
   - Linode: `g6-standard-2` (4 GB) is too small; use `g6-standard-4` (8 GB)
     or `g6-standard-6` (16 GB).
   - DigitalOcean: `s-2vcpu-8gb` (Basic) or `g-2vcpu-8gb` (General Purpose).
@@ -33,24 +32,38 @@ the same as every other platform; only the host-provisioning steps differ.
   configuration, never credentials. The application never reads from the metadata service.
 - **Firewall**: use `ufw` (Debian/Ubuntu) or the provider's network
   firewall. Required rules:
-  - `tcp/443` from Fastly's published v4 CIDR ranges (see `Caddyfile`)
-  - `tcp/80` from Fastly's published v4 CIDR ranges (origin pulls)
+  - `tcp/443` from Fastly's complete published IPv4 and IPv6 CIDR lists
+  - `tcp/80` from Fastly's complete published IPv4 and IPv6 CIDR lists
+    (origin pulls)
   - `tcp/22` from your home or bastion IP only — operators reach `/admin`
     via SSH tunnel
   - egress: all (backend pulls from Fastly Object Storage over HTTPS)
 
-  Example `ufw` setup:
+  `ufw` must allow the complete current Fastly IPv4 **and IPv6** list. Do not
+  copy one example range and assume it is representative. Confirm IPv6 is
+  enabled in `/etc/default/ufw`, then fetch the authoritative list at install
+  time. Install `curl` and `python3` first if the host image does not include
+  them:
 
   ```sh
   sudo ufw default deny incoming
   sudo ufw default allow outgoing
   sudo ufw allow from <your-admin-ip> to any port 22
-  # Repeat per Fastly CIDR; or front the box with a cloud LB that does it.
-  sudo ufw allow from 199.232.0.0/16 to any port 80
-  sudo ufw allow from 199.232.0.0/16 to any port 443
-  # ... etc for the rest of the Fastly ranges
+  for cidr in $(
+    curl -fsS https://api.fastly.com/public-ip-list |
+      python3 -c 'import json,sys; d=json.load(sys.stdin); print(*d["addresses"], *d["ipv6_addresses"])'
+  ); do
+    sudo ufw allow from "$cidr" to any port 80 proto tcp
+    sudo ufw allow from "$cidr" to any port 443 proto tcp
+  done
   sudo ufw enable
   ```
+
+  Reconcile these rules when Fastly changes the published list. The Caddy
+  allowlist is a second, separate copy. The current
+  `scripts/refresh_fastly_cidrs.py` helper refreshes only
+  `@from_fastly_v4`; also compare the API's `ipv6_addresses` with
+  `@from_fastly_v6`, update both matchers as needed, and reload Caddy.
 
 ## 2. Docker install
 
@@ -97,7 +110,7 @@ Either way:
 
 ```sh
 sudo chown -R $USER:$USER /mnt/app-data
-mkdir -p /mnt/app-data/{data,cache,configs,postgres}
+mkdir -p /mnt/app-data/{data,configs,postgres,clickhouse}
 ```
 
 ## 4. Caddy / SSL
@@ -121,35 +134,19 @@ DNS-01 is the recommended path on bare metal — you do not have to open port
 cd /mnt/app-data
 git clone https://github.com/fastly/fastly-log-analytics.git
 cd fastly-log-analytics
-# Create .env from .env.example and set DUCKLAKE_PG_PASSWORD.
-# Copy configs from your local dev box or restore from a backup bucket.
-# The backend runs as UID/GID 1000: make data/, cache/, and configs/ writable
-# by that user (sudo chown -R 1000:1000 /mnt/app-data/{data,cache,configs}).
+# Create .env from .env.example and set POSTGRES_PASSWORD and CLICKHOUSE_PASSWORD.
+# Restore PostgreSQL and ClickHouse from their backups (or recover cold-start
+# service config and archives from FOS via scripts/restore_from_fos.py).
+# The backend and worker run as UID/GID 1000: make data/ writable by that user
+# (sudo chown -R 1000:1000 /mnt/app-data/data).
 docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
 ```
 
-The repeat-deploy flow is the platform-agnostic `restart.sh` pattern:
-
-```sh
-#!/usr/bin/env bash
-# ~/restart.sh on the VM
-set -euo pipefail
-cd /mnt/app-data/fastly-log-analytics
-git pull
-docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
-for i in $(seq 1 100); do
-  if curl -fsS 'http://localhost:8000/api/health?deep=1' 2>/dev/null | grep -q '^{"status":"ok"'; then
-    echo "backend warm after $((i * 15))s"
-    exit 0
-  fi
-  sleep 15
-done
-echo "backend did not report ready within 25 min" >&2
-exit 1
-```
-
-After a force-push to the deploy branch, pre-flight with
-`git fetch && git reset --hard origin/<branch>` before running `restart.sh`.
+Use the low-downtime `restart.sh` sequence in [gce.md](gce.md), including its
+force-push handling, selective container replacement, Caddy safeguards, and
+deep-readiness polling. Do not replace it with one broad
+`up -d --build`, which unnecessarily recreates dependencies and can take
+Caddy offline.
 
 ### Optional systemd unit
 

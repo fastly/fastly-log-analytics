@@ -10,7 +10,9 @@ import { Button, buttonVariants } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog'
 import { DataTableReadonly, ColumnVisibilityDropdown, DateTimeCell } from '@/components/DataTable'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
-import type { ColumnDef } from '@tanstack/react-table'
+import { CardHelpButton } from '@/components/ui/confirm-dialog'
+import { ServiceHistoryHelp } from './LogsHelp'
+import type { ColumnDef } from '@/lib/table'
 import type { components } from '@/types/api.generated'
 import type { CatalogMaps } from './useLogsPageState'
 
@@ -429,7 +431,12 @@ export function ServiceHistoryTab({
         renderToolbar={(table) => (
           <div className="flex flex-col sm:flex-row sm:items-center justify-between p-4 border-b gap-4">
             <div className="flex items-center gap-4">
-              <h3 className="text-sm font-medium whitespace-nowrap">Service History</h3>
+              <div className="flex items-center gap-1.5">
+                <h3 className="text-sm font-medium whitespace-nowrap">Service History</h3>
+                <CardHelpButton title="About Service History" ariaLabel="About Service History">
+                  <ServiceHistoryHelp />
+                </CardHelpButton>
+              </div>
               <Select value={eventFilter} onValueChange={(v) => setEventFilter(v || 'all')}>
                 <SelectTrigger className="h-8 w-[200px] text-xs">
                   <SelectValue placeholder="All events" />

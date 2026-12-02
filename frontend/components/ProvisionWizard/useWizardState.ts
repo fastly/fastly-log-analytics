@@ -1,9 +1,12 @@
 "use client"
 
 import React, { useState, useEffect, useEffectEvent, useRef } from 'react'
+import { isCloudMode } from '@/lib/cloud-engine/mode'
 import { useMutation, useQueryClient, useQuery } from '@tanstack/react-query'
 import {
+  adminFetch,
   client,
+  getApiBase,
   unwrapClient,
   queryKeys,
   extractApiError,
@@ -17,16 +20,13 @@ import {
 import { SHIELD_MAP, showToast } from '@/lib/utils'
 import { useServiceStore, useTimezoneStore } from '@/stores/filterStore'
 import { useSSE } from '@/hooks/useSSE'
-import type { Schema } from '@/types/api'
 import {
   INITIAL_CONFIG,
   WIZARD_DRAFT_VERSION,
   getStepsForMode,
   type DomainStatus,
-  type FosStatus,
   type ProvisionConfig,
   type ProvisionService,
-  type SetupPhase,
   type Step,
   type TokenInfo,
   type WizardDraft,
@@ -40,10 +40,7 @@ import {
   loadDraft,
   makeDraftId,
   mergePersistedConfig,
-  runAdminIngest,
-  runCheckConfig,
   runCheckDomain,
-  runCheckFos,
   runDeploy,
   runExportTerraform,
   runFetchTerraformPreview,
@@ -52,6 +49,7 @@ import {
   subscribeDraft,
   validateMutationFn,
 } from './wizardActions'
+import { applyAttach, clearAttach, resolveAttachOffer, type AttachOffer } from './attach'
 
 export * from './types'
 export * from './wizardActions'
@@ -61,9 +59,6 @@ export interface WizardEffectsArgs {
   step: Step
   config: ProvisionConfig
   setConfig: React.Dispatch<React.SetStateAction<ProvisionConfig>>
-  fosStatus: FosStatus
-  setFosStatus: (s: FosStatus) => void
-  setFosError: (s: string) => void
   setStep: (s: Step) => void
   setMode: (m: WizardMode) => void
   setSearch: (s: string) => void
@@ -88,9 +83,6 @@ export function useWizardEffects(args: WizardEffectsArgs) {
     step,
     config,
     setConfig,
-    fosStatus,
-    setFosStatus,
-    setFosError,
     setStep,
     setMode,
     setSearch,
@@ -123,26 +115,17 @@ export function useWizardEffects(args: WizardEffectsArgs) {
       setSearch("")
       setSelectedService(null)
       setIsDeploying(false)
-      setFosStatus("idle")
-      setFosError("")
       reset()
       resetConfig()
     }
   }, [open, reset, pendingDraft])
 
   useEffect(() => {
-    if (step === "storage" && config.cdn_prefix) {
+    if (step === "storage" && config.cdn_prefix && !isCloudMode()) {
       const timer = setTimeout(() => checkDomain(config.cdn_prefix), 500)
       return () => clearTimeout(timer)
     }
   }, [config.cdn_prefix, step])
-
-  useEffect(() => {
-    if (fosStatus !== "idle" && fosStatus !== "checking") {
-      setFosStatus("idle")
-      setFosError("")
-    }
-  }, [config.fos_bucket_name, config.fos_region, config.fos_access_key, config.fos_secret_key])
 
   useEffect(() => {
     if (step !== "ngwaf" || !selectedService?.id) return
@@ -209,21 +192,18 @@ export function useWizardState(open: boolean, onOpenChange: (open: boolean) => v
   const [tokenInfo, setTokenInfo] = useState<TokenInfo | null>(null)
   const [search, setSearch] = useState("")
   const [selectedService, setSelectedService] = useState<ProvisionService | null>(null)
+  const [attachOffer, setAttachOffer] = useState<AttachOffer | null>(null)
+  const [isCheckingAttach, setIsCheckingAttach] = useState(false)
   const [isDeploying, setIsDeploying] = useState(false)
-  const [fosStatus, setFosStatus] = useState<FosStatus>("idle")
-  const [fosError, setFosError] = useState("")
   const [terraformFiles, setTerraformFiles] = useState<Record<string, string>>({})
-  const [selectedTfFile, setSelectedTfFile] = useState<string>("logging_service.tf")
+  const [selectedTfFile, setSelectedTfFile] = useState<string>("logging_service.tf.json")
   const [isFetchingTerraform, setIsFetchingTerraform] = useState(false)
   const [selectedCdnService, setSelectedCdnService] = useState<ProvisionService | null>(null)
-  const [configStatus, setConfigStatus] = useState<Schema<"ProvisionCheckConfigResponse"> | null>(null)
-  const [isCheckingConfig, setIsCheckingConfig] = useState(false)
   const [config, setConfig] = useState<ProvisionConfig>(INITIAL_CONFIG)
   const [ngwafWorkspaces, setNgwafWorkspaces] = useState<{ id: string; name: string }[]>([])
   const [ngwafFetching, setNgwafFetching] = useState(false)
   const [ngwafFetchError, setNgwafFetchError] = useState("")
   const [ngwafDebugRaw, setNgwafDebugRaw] = useState("")
-  const [setupPhase, setSetupPhase] = useState<SetupPhase>("form")
 
   const [pendingDraft, setPendingDraft] = useState<WizardDraft | null>(() => (open ? loadDraft() : null))
   const draftIdRef = useRef<string | null>(null)
@@ -242,9 +222,6 @@ export function useWizardState(open: boolean, onOpenChange: (open: boolean) => v
     setSearch,
     setSelectedService,
     setIsDeploying,
-    setFosStatus,
-    setFosError,
-    setSetupPhase,
     reset,
     resetConfig: () => setConfig({ ...INITIAL_CONFIG }),
     setNgwafWorkspaces,
@@ -260,11 +237,29 @@ export function useWizardState(open: boolean, onOpenChange: (open: boolean) => v
     error: servicesError,
     isLoading: isLoadingServices,
   } = useQuery({
-    queryKey: ["provision-services", submittedToken],
+    queryKey: queryKeys.provisionServices(submittedToken, isCloudMode()),
     queryFn: async () => {
       if (!submittedToken) return []
+      if (isCloudMode()) {
+        const response = await adminFetch(`${getApiBase()}/api/provision/services`, {
+          method: "POST",
+          credentials: "include",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ token: submittedToken }),
+        })
+        if (!response.ok) {
+          const errorBody = await response.json().catch(() => null)
+          const err = new Error(extractApiError(errorBody ?? response.statusText)) as Error & { code?: string }
+          err.code =
+            (errorBody as { detail?: { error?: string }; error?: string } | null)?.detail?.error ??
+            (errorBody as { error?: string } | null)?.error
+          throw err
+        }
+        const payload = (await response.json()) as { services?: ProvisionService[] }
+        return payload.services ?? []
+      }
       const { data, error } = await client.GET("/api/provision/services", {
-        params: { query: { token: submittedToken } },
+        headers: { Authorization: `Bearer ${submittedToken}` },
       })
       if (error) {
         const err = new Error(extractApiError(error)) as Error & { code?: string }
@@ -286,9 +281,9 @@ export function useWizardState(open: boolean, onOpenChange: (open: boolean) => v
   }
 
   const { data: catalog, isLoading: isLoadingCatalog } = useQuery({
-    queryKey: ["services", "catalog"],
+    queryKey: queryKeys.servicesCatalog(),
     queryFn: async () => unwrapClient(client.GET("/api/log-fields/catalog")),
-    enabled: step === "fields",
+    enabled: open && config.logging_enabled !== false,
   })
 
   const updateLogFields = (fn: (lf: ProvisionConfig["log_fields"]) => ProvisionConfig["log_fields"]) =>
@@ -311,21 +306,38 @@ export function useWizardState(open: boolean, onOpenChange: (open: boolean) => v
     if (token) setSubmittedToken(token)
   }
 
+  const validateOnSuccess = buildValidateOnSuccess({ token, setTokenInfo, setConfig, setStep, mode })
   const validateMutation = useMutation({
     mutationFn: validateMutationFn(token),
-    onSuccess: buildValidateOnSuccess({ token, setTokenInfo, setConfig, setStep, mode }),
+    onSuccess: (data) => {
+      setConfig(clearAttach)
+      validateOnSuccess(data)
+    },
+    onError: async (error, serviceId) => {
+      setIsCheckingAttach(true)
+      try {
+        setAttachOffer(await resolveAttachOffer(error, token, serviceId, config.log_fields))
+      } finally {
+        setIsCheckingAttach(false)
+      }
+    },
   })
 
   const handleServiceSelect = (service: ProvisionService) => {
     if (service.provisioned) return
     setSelectedService(service)
+    setAttachOffer(null)
     validateMutation.mutate(service.id)
   }
 
-  const handleCheckConfig = () =>
-    runCheckConfig({ token, selectedService, selectedCdnService, config, setIsCheckingConfig, setConfigStatus })
-  const handleCheckFos = (vals?: { bucket?: string; region?: string; access_key?: string; secret_key?: string }) =>
-    runCheckFos({ vals, config, setFosStatus, setFosError })
+  const acceptAttach = () => {
+    if (!attachOffer?.available || attachOffer.serviceId !== selectedService?.id) return
+    validateOnSuccess(attachOffer.data)
+    setConfig((prev) => applyAttach(prev, attachOffer))
+    setStep("storage")
+    setAttachOffer(null)
+  }
+
   const checkDomain = (prefix: string) => runCheckDomain({ prefix, setDomainStatus, setDomainMessage })
 
   const resumeDraft = () => {
@@ -337,7 +349,7 @@ export function useWizardState(open: boolean, onOpenChange: (open: boolean) => v
     setSelectedService(toSvc(pendingDraft.selectedServiceId, pendingDraft.selectedServiceName))
     setSelectedCdnService(toSvc(pendingDraft.selectedCdnServiceId, pendingDraft.selectedCdnServiceName))
     let next: Step = pendingDraft.currentStep === "execute" ? "fields" : pendingDraft.currentStep
-    if ((["service", "connect", "storage", "ngwaf", "fields", "execute"] as Step[]).includes(next)) {
+    if ((["service", "storage", "ngwaf", "fields", "execute", "terraform"] as Step[]).includes(next)) {
       next = "token"
     }
     setStep(next)
@@ -360,9 +372,6 @@ export function useWizardState(open: boolean, onOpenChange: (open: boolean) => v
     step,
     config,
     setConfig,
-    fosStatus,
-    setFosStatus,
-    setFosError,
     setStep,
     setMode,
     setSearch,
@@ -391,21 +400,7 @@ export function useWizardState(open: boolean, onOpenChange: (open: boolean) => v
       setTerraformFiles,
       setSelectedTfFile,
     })
-  const handleExportTerraform = () => runExportTerraform({ token, selectedService, config })
-  const handleAdminIngest = () =>
-    runAdminIngest({
-      token,
-      selectedService,
-      selectedCdnService,
-      config,
-      services,
-      setIsDeploying,
-      setActiveServiceId,
-      setServices,
-      queryClient,
-      setSetupPhase,
-      setStep,
-    })
+  const handleExportTerraform = () => runExportTerraform({ token, selectedService, config, terraformFiles })
 
   const [draftOpen, setDraftOpen] = useState(false)
   if (open !== draftOpen) {
@@ -458,13 +453,21 @@ export function useWizardState(open: boolean, onOpenChange: (open: boolean) => v
   }, [open])
 
   useEffect(() => {
-    if (status === "done" || isDone) {
+    if (status === "done") {
       clearDraft()
       draftIdRef.current = null
       draftCreatedAtRef.current = null
       queryClient.invalidateQueries({ queryKey: queryKeys.services() })
+      queryClient.invalidateQueries({ queryKey: queryKeys.bootstrap() })
+      if (config.terraform_managed && step === "execute") {
+        queueMicrotask(() => {
+          setIsDeploying(false)
+          void fetchTerraformPreview()
+          setStep("terraform")
+        })
+      }
     }
-  }, [status, isDone, queryClient])
+  }, [status, queryClient])
 
   const filteredServices = Array.isArray(servicesData)
     ? servicesData.filter(
@@ -494,15 +497,10 @@ export function useWizardState(open: boolean, onOpenChange: (open: boolean) => v
     selectedCdnService,
     setSelectedCdnService,
     isDeploying,
-    fosStatus,
-    fosError,
     terraformFiles,
     selectedTfFile,
     setSelectedTfFile,
     isFetchingTerraform,
-    configStatus,
-    isCheckingConfig,
-    handleCheckConfig,
     ngwafWorkspaces,
     ngwafFetching,
     ngwafFetchError,
@@ -531,15 +529,15 @@ export function useWizardState(open: boolean, onOpenChange: (open: boolean) => v
     handleTokenSubmit,
     validateMutation,
     handleServiceSelect,
-    handleCheckFos,
+    attachOffer,
+    isCheckingAttach,
+    acceptAttach,
     checkDomain,
     domainStatus,
     domainMessage,
-    setupPhase,
     handleDeploy,
     fetchTerraformPreview,
     handleExportTerraform,
-    handleAdminIngest,
     STEPS,
     pendingDraft,
     resumeDraft,

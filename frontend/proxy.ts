@@ -1,4 +1,11 @@
 import { NextResponse, NextRequest } from 'next/server'
+import {
+  hasExternalForwardedFor,
+  hasNonEmptyHeader,
+  isGatewayAuthenticatedRequest,
+  isPublicRequest,
+  timingSafeStringEqual,
+} from './lib/networkTrust'
 import { ACTIVE_SERVICE_COOKIE } from './lib/utils'
 
 // Two responsibilities live here:
@@ -26,8 +33,39 @@ import { ACTIVE_SERVICE_COOKIE } from './lib/utils'
 //     understand nonces — modern browsers honouring CSP3 ignore it in
 //     the presence of a nonce.
 
-const ANALYST_BLOCKED_PREFIXES = ['/admin', '/alerts', '/usage', '/high-scale']
-const PROXIED_BY_CADDY_HEADER = 'x-proxied-by-caddy'
+const ANALYST_BLOCKED_PREFIXES = ['/admin', '/alerts', '/usage', '/high-scale', '/logs']
+const FRONTEND_PROXY_HEADER = 'x-fla-frontend-proxy'
+const RAW_SOCKET_UNTRUSTED_HEADER = 'x-fla-raw-untrusted'
+const RAW_SOCKET_SECRET_SYM = Symbol.for('fla.rawSocketProxySecret')
+const ANALYST_SESSION_COOKIE = 'analyst_session_id'
+const SERVICE_ID_RE = /^[A-Za-z0-9_-]{1,64}$/
+const PLAUSIBLE_SESSION_RE = /^[A-Za-z0-9_-]{16,128}$/
+function readCookieValue(request: NextRequest, name: string): string | null {
+  if (request.cookies?.get) {
+    const entry = request.cookies.get(name)
+    if (entry !== undefined) return entry.value
+  }
+  const rawCookie = request.headers.get('cookie')
+  if (!rawCookie) return null
+  for (const part of rawCookie.split(';')) {
+    const eq = part.indexOf('=')
+    if (eq === -1) continue
+    const k = part.slice(0, eq).trim()
+    if (k === name) return part.slice(eq + 1).trim()
+  }
+  return null
+}
+
+function isRawSocketUntrustedRequest(headers: Headers): boolean {
+  const secret = (globalThis as Record<symbol, unknown>)[RAW_SOCKET_SECRET_SYM]
+  if (typeof secret !== 'string' || secret.length < 32) return false
+  const val = headers.get(RAW_SOCKET_UNTRUSTED_HEADER)
+  return Boolean(val && timingSafeStringEqual(val.trim(), secret))
+}
+
+function requestHost(request: NextRequest): string {
+  return request.nextUrl?.host || (request.url ? new URL(request.url).host : '')
+}
 
 // Same-origin /api/*, /js/* proxying for the production/
 // standalone build (dev mode fetches the backend directly cross-origin,
@@ -42,6 +80,48 @@ const PROXIED_BY_CADDY_HEADER = 'x-proxied-by-caddy'
 // API_PROXY_URL was correct. Proxy functions run fresh per request in the
 // Node.js runtime, so moving it here reads the real env on every call.
 const API_PROXY_PREFIXES = ['/api/', '/js/']
+
+function decodePercentSafely(input: string): string {
+  let current = input
+  for (let pass = 0; pass < 3; pass++) {
+    const decoded = current.replace(/%[0-9a-fA-F]{2}/g, (match) => {
+      const code = Number.parseInt(match.slice(1), 16)
+      return String.fromCharCode(code)
+    })
+    if (decoded === current) break
+    current = decoded
+  }
+  return current
+}
+
+function normalizePathnameForGating(raw: string): string {
+  const decoded = decodePercentSafely(raw).replace(/\\/g, '/')
+  const segments: string[] = []
+  for (const seg of decoded.split('/')) {
+    if (!seg || seg === '.') continue
+    if (seg === '..') {
+      segments.pop()
+    } else {
+      segments.push(seg)
+    }
+  }
+  return `/${segments.join('/')}`.toLowerCase()
+}
+
+function isBlockedPagePath(normalizedPath: string): boolean {
+  return ANALYST_BLOCKED_PREFIXES.some(
+    p => normalizedPath === p || normalizedPath.startsWith(`${p}/`),
+  )
+}
+
+function isBlockedDataPath(normalizedPath: string): boolean {
+  return (
+    normalizedPath.startsWith('/_next/data/') &&
+    ANALYST_BLOCKED_PREFIXES.some(
+      p => normalizedPath.endsWith(`${p}.json`) || normalizedPath.includes(`${p}/`),
+    )
+  )
+}
 
 // Skip CSP rebuild on static-asset paths — they don't render HTML and
 // a stray Content-Security-Policy header on every chunk download is
@@ -70,8 +150,8 @@ const DEV_BACKEND_ORIGIN = (() => {
 
 function buildCsp(nonce: string): string {
   const scriptSrc = IS_DEV
-    ? `script-src 'self' 'nonce-${nonce}' 'strict-dynamic' 'unsafe-inline' 'unsafe-eval' blob:`
-    : `script-src 'self' 'nonce-${nonce}' 'strict-dynamic' 'unsafe-inline' blob:`
+    ? `script-src 'self' 'nonce-${nonce}' 'strict-dynamic' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob:`
+    : `script-src 'self' 'nonce-${nonce}' 'strict-dynamic' 'unsafe-inline' 'wasm-unsafe-eval' blob:`
   // Same-origin everywhere in prod: lib/api.ts:getApiBase() returns ""
   // for the browser path so admin SSH-tunnel and public deploys both
   // route via Caddy. Dev keeps its escape hatch for ws:// HMR and the
@@ -90,6 +170,7 @@ function buildCsp(nonce: string): string {
     `frame-ancestors 'none'`,
     `base-uri 'self'`,
     `form-action 'self'`,
+    `object-src 'none'`,
   ].join('; ')
 }
 
@@ -103,24 +184,74 @@ export function proxy(request: NextRequest) {
     return new NextResponse(null, { status: 204 })
   }
 
+  const rawSocketUntrusted = isRawSocketUntrustedRequest(request.headers)
+  const gatewayAuthenticated = isGatewayAuthenticatedRequest(request.headers, {
+    fallbackHost: requestHost(request),
+    rawSocketUntrusted,
+  })
+  const stampWireForwardedProxy =
+    !gatewayAuthenticated &&
+    (rawSocketUntrusted ||
+      hasNonEmptyHeader(request.headers, FRONTEND_PROXY_HEADER) ||
+      hasExternalForwardedFor(request.headers))
+
+  let rawPathname = pathname
+  if (request.url) {
+    try {
+      rawPathname = new URL(request.url).pathname
+    } catch {
+      rawPathname = pathname
+    }
+  }
+  const normalizedPathname = normalizePathnameForGating(pathname)
+  const normalizedRawPathname = normalizePathnameForGating(rawPathname)
+
   // Bypass CSP/gating entirely -- those exist for HTML page renders, not
   // proxied API responses. Route Handlers under app/api/[...path]/route.ts
   // and app/js/[...path]/route.ts proxy to API_PROXY_URL with agent:false
   // and graceful SSE/disconnect handling (avoiding Next's internal httpxy
   // rewrite proxy which logs unhandled ECONNRESET on socket close).
-  if (API_PROXY_PREFIXES.some(p => pathname.startsWith(p))) {
+  // Only bypass when BOTH normalized paths remain inside /api/ or /js/ so
+  // traversal sequences like /api/%2e%2e/admin cannot slip past admin gating.
+  const isApiProxyPath =
+    API_PROXY_PREFIXES.some(p => normalizedPathname.startsWith(p)) &&
+    API_PROXY_PREFIXES.some(p => normalizedRawPathname.startsWith(p))
+  if (isApiProxyPath) {
+    if (
+      stampWireForwardedProxy ||
+      request.headers.has(RAW_SOCKET_UNTRUSTED_HEADER) ||
+      request.headers.has(FRONTEND_PROXY_HEADER)
+    ) {
+      const requestHeaders = new Headers(request.headers)
+      requestHeaders.delete(RAW_SOCKET_UNTRUSTED_HEADER)
+      requestHeaders.delete(FRONTEND_PROXY_HEADER)
+      if (stampWireForwardedProxy) {
+        requestHeaders.set(FRONTEND_PROXY_HEADER, '1')
+      }
+      return NextResponse.next({ request: { headers: requestHeaders } })
+    }
     return NextResponse.next()
   }
 
   const contentType = request.headers.get('content-type') || ''
   const isServerAction = request.headers.has('next-action') || (request.method === 'POST' && contentType.toLowerCase().includes('multipart/form-data'))
-  const isDataRequest = pathname.startsWith('/_next/data/') && ANALYST_BLOCKED_PREFIXES.some(p => pathname.endsWith(`${p}.json`) || pathname.includes(`${p}/`))
+  const isDataRequest =
+    isBlockedDataPath(normalizedPathname) ||
+    isBlockedDataPath(normalizedRawPathname)
 
-  const isGatedPath = ANALYST_BLOCKED_PREFIXES.some(p => pathname === p || pathname.startsWith(`${p}/`)) || isServerAction || isDataRequest
+  const isGatedPath =
+    isBlockedPagePath(normalizedPathname) ||
+    isBlockedPagePath(normalizedRawPathname) ||
+    isServerAction ||
+    isDataRequest
 
   if (isGatedPath) {
-    const proxiedByCaddy = request.headers.get(PROXIED_BY_CADDY_HEADER)
-    if (proxiedByCaddy === 'true') {
+    if (
+      isPublicRequest(request.headers, {
+        fallbackHost: requestHost(request),
+        rawSocketUntrusted,
+      })
+    ) {
       if (isServerAction || isDataRequest) {
         // Empty 403 body — no CSP needed.
         return new NextResponse(null, { status: 403 })
@@ -135,15 +266,29 @@ export function proxy(request: NextRequest) {
   // Static assets are skipped (no scripts to nonce on a font / chunk
   // download).
   if (STATIC_PATH_RE.test(pathname)) {
+    if (request.headers.has(RAW_SOCKET_UNTRUSTED_HEADER)) {
+      const requestHeaders = new Headers(request.headers)
+      requestHeaders.delete(RAW_SOCKET_UNTRUSTED_HEADER)
+      return NextResponse.next({ request: { headers: requestHeaders } })
+    }
     return NextResponse.next()
   }
 
-  const nonce = btoa(crypto.randomUUID())
+  const nonceBytes = new Uint8Array(16)
+  crypto.getRandomValues(nonceBytes)
+  const nonce = btoa(String.fromCharCode(...nonceBytes))
   const requestHeaders = new Headers(request.headers)
+  requestHeaders.delete(RAW_SOCKET_UNTRUSTED_HEADER)
+  requestHeaders.delete(FRONTEND_PROXY_HEADER)
   requestHeaders.set('x-nonce', nonce)
+  if (stampWireForwardedProxy) {
+    requestHeaders.set(FRONTEND_PROXY_HEADER, '1')
+  }
 
-  const serviceParam = request.nextUrl?.searchParams?.get('service') || (request.url ? new URL(request.url).searchParams.get('service') : null)
-  const serviceCookie = request.cookies?.get ? (request.cookies.get(ACTIVE_SERVICE_COOKIE)?.value || null) : null
+  const rawServiceParam = request.nextUrl?.searchParams?.get('service') || (request.url ? new URL(request.url).searchParams.get('service') : null)
+  const rawServiceCookie = readCookieValue(request, ACTIVE_SERVICE_COOKIE)
+  const serviceParam = rawServiceParam && SERVICE_ID_RE.test(rawServiceParam) ? rawServiceParam : null
+  const serviceCookie = rawServiceCookie && SERVICE_ID_RE.test(rawServiceCookie) ? rawServiceCookie : null
   const serviceId = serviceParam || serviceCookie
 
   if (serviceId) {
@@ -157,11 +302,22 @@ export function proxy(request: NextRequest) {
       path: '/',
       maxAge: 31536000,
       sameSite: 'lax',
+      secure: !IS_DEV,
+    })
+  }
+
+  const analystSessionVal = readCookieValue(request, ANALYST_SESSION_COOKIE)
+  if (analystSessionVal !== null && !PLAUSIBLE_SESSION_RE.test(analystSessionVal) && response.cookies) {
+    response.cookies.set(ANALYST_SESSION_COOKIE, '', {
+      path: '/',
+      maxAge: 0,
+      httpOnly: true,
+      sameSite: 'strict',
+      secure: !IS_DEV,
     })
   }
 
   response.headers.set('Content-Security-Policy', buildCsp(nonce))
-  response.headers.set('x-nonce', nonce)
   return response
 }
 
@@ -175,7 +331,7 @@ export function proxy(request: NextRequest) {
 export const config = {
   matcher: [
     {
-      source: '/((?!_next/static|_next/image|favicon.ico|geo/|public/|maplibre-gl-worker\\.mjs|maplibre-gl-shared\\.mjs).*)',
+      source: '/((?!_next/static|_next/image|favicon\\.ico|geo/|public/|maplibre-gl-worker\\.mjs|maplibre-gl-shared\\.mjs).*)',
     },
     {
       source: '/:path*',

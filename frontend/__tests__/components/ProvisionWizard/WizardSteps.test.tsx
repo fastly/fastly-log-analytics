@@ -2,7 +2,7 @@
  * @vitest-environment jsdom
  *
  * Consolidated ProvisionWizard component tests: TerraformStep,
- * ModeStep / step ordering / ConnectStep, WizardFooter, RumVersionPicker, and ResumeBanner.
+ * ModeStep / step ordering, WizardFooter, RumVersionPicker, and ResumeBanner.
  */
 import * as React from 'react'
 import {
@@ -14,7 +14,7 @@ import { toggleLogFieldGroup, toggleLogFieldOverride, toggleLogFieldPreset, upda
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, test, vi } from 'vitest'
-import { http, HttpResponse } from 'msw'
+import { http, HttpResponse } from 'msw/http'
 import { axe } from 'vitest-axe'
 import { DeleteDataDialog, TeardownDialog } from '@/components/TeardownDialog'
 import { LogSettingsModal } from '@/components/LogSettingsModal/LogSettingsModal'
@@ -25,16 +25,17 @@ import {
   ProvisionWizard, TerraformStep, ModeStep, ResumeBanner, WizardFooter,
   INITIAL_CONFIG, WIZARD_DRAFT_VERSION, getStepsForMode,
   type LogFieldsCatalog, type WizardDraft, type WizardState,
-  ConnectStep,
 } from '@/components/ProvisionWizard/ProvisionWizard'
-import { RumVersionPicker } from '@/components/ProvisionWizard/steps/StorageStep'
+import { RumVersionPicker, StorageStep } from '@/components/ProvisionWizard/steps/StorageStep'
+import { TokenStep } from '@/components/ProvisionWizard/steps/CredentialsStep'
 import {
   WIZARD_DRAFT_KEY, buildHandleModalClose, buildValidateOnSuccess, clearDraft, loadDraft,
-  mergePersistedConfig, runAdminIngest, runCheckConfig, runCheckDomain,
-  runCheckFos, runDeploy, runFetchTerraformPreview, saveDraft, stripSecretsFromConfig,
+  mergePersistedConfig, runCheckDomain,
+  runDeploy, runExportTerraform, runFetchTerraformPreview, saveDraft, stripSecretsFromConfig,
   validateMutationFn,
 } from '@/components/ProvisionWizard/useWizardState'
 import { useServiceStore } from '@/stores/filterStore'
+import { setCloudModeRuntime } from '@/lib/cloud-engine/mode'
 import { server } from '@/__tests__/helpers/msw/handlers'
 
 vi.mock('@tanstack/react-virtual', async () => (await import('../../helpers/page-smoke')).reactVirtualModuleMock())
@@ -78,8 +79,13 @@ afterEach(() => {
 
 describe('TerraformStep', () => {
   const tfState = {
-    terraformFiles: { 'main.tf': 'resource "x" "y" {}' }, selectedTfFile: 'main.tf',
-    setSelectedTfFile: vi.fn(), isFetchingTerraform: false, handleExportTerraform: vi.fn(),
+    terraformFiles: { instructions: '# Apply', 'main.tf': 'resource "x" "y" {}' },
+    selectedTfFile: 'main.tf',
+    setSelectedTfFile: vi.fn(),
+    isFetchingTerraform: false,
+    handleExportTerraform: vi.fn(),
+    config: { ...INITIAL_CONFIG, fos_bucket_name: 'fla-0123456789abcdef01234567', terraform_managed: false },
+    isDone: false,
   } as unknown as WizardState
 
   test('copy button writes the selected file to the clipboard', async () => {
@@ -98,109 +104,106 @@ describe('TerraformStep', () => {
     await new Promise((r) => setTimeout(r, 0))
     expect(writeText).toHaveBeenCalledTimes(1)
   })
+
+  test('renders provisioned banner when terraform_managed deploy completes and wires Export as ZIP', async () => {
+    const handleExportTerraform = vi.fn()
+    render(
+      <TerraformStep
+        s={{
+          ...tfState,
+          handleExportTerraform,
+          isDone: true,
+          config: { ...INITIAL_CONFIG, terraform_managed: true, fos_bucket_name: 'fla-abcdef0123456789abcdef01' },
+        } as unknown as WizardState}
+      />,
+    )
+    expect(screen.getByTestId('terraform-provisioned-banner')).toHaveTextContent('fla-abcdef0123456789abcdef01')
+    await userEvent.click(screen.getByRole('button', { name: /Export as ZIP/i }))
+    expect(handleExportTerraform).toHaveBeenCalledOnce()
+  })
 })
 
-function makeConnectState(overrides: Partial<WizardState> = {}): WizardState {
+function makeModeState(overrides: Partial<WizardState> = {}): WizardState {
   return {
-    step: 'connect', setStep: vi.fn(), setMode: vi.fn(), mode: 'ingest', setupPhase: 'form',
+    step: 'mode', setStep: vi.fn(), setMode: vi.fn(), mode: null,
     config: INITIAL_CONFIG, setConfig: vi.fn(),
     lines: [], status: 'idle', sseError: null,
-    handleCheckFos: vi.fn(), fosStatus: 'idle', fosError: '', selectedService: null, selectedCdnService: null,
+    selectedService: null, selectedCdnService: null,
     setSelectedService: vi.fn(), setSelectedCdnService: vi.fn(),
-    servicesData: [], configStatus: null, isCheckingConfig: false, handleCheckConfig: vi.fn(),
+    servicesData: [],
     ...overrides,
   } as WizardState
 }
 
-describe('ProvisionWizard modes and ingest connect step', () => {
-  it('offers exactly the two admin modes and no analyst join', () => {
-    render(<ModeStep s={makeConnectState({ step: 'mode', mode: null })} />)
+describe('ProvisionWizard 2-card ModeStep (High-Scale and Cloud)', () => {
+  afterEach(() => setCloudModeRuntime(false))
+
+  it('offers both Automatic and Terraform Managed cards in High-Scale mode', () => {
+    setCloudModeRuntime(false)
+    render(<ModeStep s={makeModeState()} />)
     expect(screen.getAllByRole('button')).toHaveLength(2)
-    expect(screen.getByRole('button', { name: /admin: provision/i })).toBeEnabled()
-    expect(screen.getByRole('button', { name: /admin: connect terraform/i })).toBeEnabled()
+    expect(screen.getByRole('button', { name: /Configure Fastly Service Automatically/i })).toBeEnabled()
+    expect(screen.getByRole('button', { name: /My Fastly Service is Managed by Terraform/i })).toBeEnabled()
+    expect(screen.getAllByText(/CDN proxy/i).length).toBe(2)
     expect(screen.queryByRole('button', { name: /analyst/i })).not.toBeInTheDocument()
   })
 
+  it('offers both Automatic and Terraform Managed cards in Cloud mode without CDN proxy copy', () => {
+    setCloudModeRuntime(true)
+    render(<ModeStep s={makeModeState()} />)
+    expect(screen.getAllByRole('button')).toHaveLength(2)
+    expect(screen.getByRole('button', { name: /Configure Fastly Service Automatically/i })).toBeEnabled()
+    expect(screen.getByRole('button', { name: /My Fastly Service is Managed by Terraform/i })).toBeEnabled()
+    expect(screen.queryByText(/CDN proxy/i)).not.toBeInTheDocument()
+  })
+
   it.each([
-    ['provision', 'Admin: Provision'],
-    ['ingest', 'Admin: Connect Terraform'],
-  ] as const)('selecting %s starts at the token step', async (mode, label) => {
-    const s = makeConnectState({ step: 'mode', mode: null })
+    ['provision', false, 'managed', /Configure Fastly Service Automatically/i],
+    ['terraform', true, 'terraform', /My Fastly Service is Managed by Terraform/i],
+  ] as const)('selecting %s sets terraform_managed=%s and advances to token', async (mode, terraformManaged, capture, labelRe) => {
+    let nextCfg = { ...INITIAL_CONFIG }
+    const setConfig = vi.fn((updater: ((prev: typeof INITIAL_CONFIG) => typeof INITIAL_CONFIG) | typeof INITIAL_CONFIG) => {
+      nextCfg = typeof updater === 'function' ? updater(nextCfg) : updater
+    })
+    const s = makeModeState({ setConfig: setConfig as WizardState['setConfig'] })
     render(<ModeStep s={s} />)
-    await userEvent.click(screen.getByRole('button', { name: new RegExp(label, 'i') }))
+    await userEvent.click(screen.getByRole('button', { name: labelRe }))
     expect(s.setMode).toHaveBeenCalledWith(mode)
+    expect(nextCfg.terraform_managed).toBe(terraformManaged)
+    expect(nextCfg.capture).toBe(capture)
     expect(s.setStep).toHaveBeenCalledWith('token')
-  })
-
-  it('renders the ingest connect form without DuckLake or analyst-invite inputs', () => {
-    render(<ConnectStep s={makeConnectState()} />)
-    expect(screen.getByText(/connect to existing storage/i)).toBeVisible()
-    expect(screen.getByText('Logging Service', { selector: 'label, span, div' })).toBeVisible()
-    expect(screen.queryByText(/metadata location/i)).not.toBeInTheDocument()
-    expect(screen.queryByText(/import config from admin/i)).not.toBeInTheDocument()
-    expect(screen.queryByText(/read-only mode/i)).not.toBeInTheDocument()
-  })
-
-  it('shows the completion panel once setup is done', () => {
-    render(<ConnectStep s={makeConnectState({ setupPhase: 'done' })} />)
-    expect(screen.getByText(/setup complete/i)).toBeVisible()
-    expect(screen.queryByText(/connect to existing storage/i)).not.toBeInTheDocument()
   })
 })
 
 describe('getStepsForMode', () => {
-  const ids = (mode: Parameters<typeof getStepsForMode>[0], cfg?: { logging_enabled?: boolean }) =>
+  const ids = (mode: Parameters<typeof getStepsForMode>[0], cfg?: { logging_enabled?: boolean; capture?: 'managed' | 'attached' | 'terraform' }) =>
     getStepsForMode(mode, cfg).map((x) => x.id)
 
-  it('provision mode skips the connect step', () => {
+  it('returns the full step list for provision and terraform modes', () => {
     expect(ids('provision')).toEqual(['mode', 'token', 'service', 'features', 'storage', 'ngwaf', 'fields', 'execute'])
-  })
-
-  it('ingest mode inserts connect between service and features', () => {
-    expect(ids('ingest')).toEqual(['mode', 'token', 'service', 'connect', 'features', 'storage', 'ngwaf', 'fields', 'execute'])
+    expect(ids('terraform')).toEqual(['mode', 'token', 'service', 'features', 'storage', 'ngwaf', 'fields', 'execute'])
   })
 
   it('drops the NGWAF and log-field steps when logging is disabled', () => {
-    expect(ids('ingest', { logging_enabled: false })).toEqual(['mode', 'token', 'service', 'connect', 'features', 'storage', 'execute'])
+    expect(ids('terraform', { logging_enabled: false })).toEqual(['mode', 'token', 'service', 'features', 'storage', 'execute'])
     expect(ids('provision', { logging_enabled: false })).toEqual(['mode', 'token', 'service', 'features', 'storage', 'execute'])
   })
 
-  it('never contains the removed analyst-join steps', () => {
-    for (const mode of ['provision', 'ingest', null] as const) {
-      for (const removed of ['join', 'analyze', 'settings', 'confirm']) expect(ids(mode)).not.toContain(removed)
+  it('keeps the mode step in Cloud mode as well', () => {
+    setCloudModeRuntime(true)
+    try {
+      expect(ids('provision')).toEqual(['mode', 'token', 'service', 'features', 'storage', 'ngwaf', 'fields', 'execute'])
+      expect(ids('terraform')).toEqual(['mode', 'token', 'service', 'features', 'storage', 'ngwaf', 'fields', 'execute'])
+      expect(ids('provision', { logging_enabled: false })).toEqual(['mode', 'token', 'service', 'features', 'storage', 'execute'])
+    } finally {
+      setCloudModeRuntime(false)
     }
   })
-})
 
-describe('WizardFooter — ingest connect step', () => {
-  it('Continue stays disabled until storage access is verified and both services are chosen', async () => {
-    const setStep = vi.fn()
-    const { rerender } = render(<WizardFooter s={makeFooterState({ step: 'connect', mode: 'ingest', setStep, setupPhase: 'form', fosStatus: 'idle', config: { endpoint_name: 'EP', cdn_service_name: 'cdn' } as never })} />)
-    expect(screen.getByRole('button', { name: /^continue$/i })).toBeDisabled()
-    rerender(<WizardFooter s={makeFooterState({ step: 'connect', mode: 'ingest', setStep, setupPhase: 'form', fosStatus: 'success', config: { endpoint_name: 'EP', cdn_service_name: '' } as never })} />)
-    expect(screen.getByRole('button', { name: /^continue$/i })).toBeDisabled()
-    rerender(<WizardFooter s={makeFooterState({ step: 'connect', mode: 'ingest', setStep, setupPhase: 'form', fosStatus: 'success', config: { endpoint_name: 'EP', cdn_service_name: 'cdn' } as never })} />)
-    await userEvent.click(screen.getByRole('button', { name: /^continue$/i }))
-    expect(setStep).toHaveBeenCalledWith('features')
-  })
-
-  it('Back from connect returns to the service step; Back from features (ingest) returns to connect', async () => {
-    const setStep = vi.fn()
-    const { unmount } = render(<WizardFooter s={makeFooterState({ step: 'connect', mode: 'ingest', setStep, setupPhase: 'form' })} />)
-    await userEvent.click(screen.getByRole('button', { name: /back/i }))
-    expect(setStep).toHaveBeenCalledWith('service')
-    unmount()
-    const setStep2 = vi.fn()
-    render(<WizardFooter s={makeFooterState({ step: 'features', mode: 'ingest', setStep: setStep2, setupPhase: 'form' })} />)
-    await userEvent.click(screen.getByRole('button', { name: /back/i }))
-    expect(setStep2).toHaveBeenCalledWith('connect')
-  })
-
-  it('execute step in ingest mode finishes with Complete Setup (handleAdminIngest)', async () => {
-    const handleAdminIngest = vi.fn()
-    render(<WizardFooter s={makeFooterState({ step: 'execute', mode: 'ingest', handleAdminIngest })} />)
-    await userEvent.click(screen.getByRole('button', { name: /complete setup/i }))
-    expect(handleAdminIngest).toHaveBeenCalled()
+  it('never contains removed connect or analyst-join steps', () => {
+    for (const mode of ['provision', 'terraform', null] as const) {
+      for (const removed of ['connect', 'join', 'analyze', 'settings', 'confirm']) expect(ids(mode)).not.toContain(removed)
+    }
   })
 })
 
@@ -209,23 +212,158 @@ function makeFooterState(overrides: Partial<WizardState> = {}): WizardState {
     step: 'terraform', setStep: vi.fn(), mode: 'provision', isDeploying: false, status: 'idle', isDone: false,
     handleModalClose: vi.fn(), token: 'tok', isLoadingServices: false, handleTokenSubmit: vi.fn(),
     selectedService: { id: 'svc', name: 'Svc' }, validateMutation: { isPending: false }, domainStatus: 'available',
-    config: { fos_bucket_name: 'bucket', ngwaf_workspace_id: '' }, fetchTerraformPreview: vi.fn(),
-    handleDeploy: vi.fn(), handleAdminIngest: vi.fn(), fosStatus: 'idle', setupPhase: 'form', stop: vi.fn(),
+    config: { ...INITIAL_CONFIG, fos_bucket_name: 'fla-0123456789abcdef01234567', ngwaf_workspace_id: '' }, fetchTerraformPreview: vi.fn(),
+    handleDeploy: vi.fn(), stop: vi.fn(),
     ...overrides,
   } as WizardState
 }
 
+describe('WizardFooter — execute & Cloud mode navigation', () => {
+  afterEach(() => setCloudModeRuntime(false))
+
+  it('storage Continue goes to NGWAF in both self-hosted and Cloud modes', async () => {
+    const selfHosted = vi.fn()
+    const { unmount } = render(<WizardFooter s={makeFooterState({ step: 'storage', setStep: selfHosted, config: { ...INITIAL_CONFIG, logging_enabled: true } })} />)
+    await userEvent.click(screen.getByRole('button', { name: /^continue$/i }))
+    expect(selfHosted).toHaveBeenCalledWith('ngwaf')
+    unmount()
+    setCloudModeRuntime(true)
+    const cloud = vi.fn()
+    render(<WizardFooter s={makeFooterState({ step: 'storage', setStep: cloud, config: { ...INITIAL_CONFIG, logging_enabled: true } })} />)
+    await userEvent.click(screen.getByRole('button', { name: /^continue$/i }))
+    expect(cloud).toHaveBeenCalledWith('ngwaf')
+  })
+
+  it('Back from log fields returns to NGWAF, Back from NGWAF returns to storage, and Back from token returns to mode', async () => {
+    setCloudModeRuntime(true)
+    const setStep = vi.fn()
+    const { unmount } = render(<WizardFooter s={makeFooterState({ step: 'fields', setStep, config: { ...INITIAL_CONFIG, logging_enabled: true } })} />)
+    await userEvent.click(screen.getByRole('button', { name: /back/i }))
+    expect(setStep).toHaveBeenCalledWith('ngwaf')
+    unmount()
+
+    const setStep2 = vi.fn()
+    const { unmount: unmount2 } = render(<WizardFooter s={makeFooterState({ step: 'ngwaf', setStep: setStep2, config: { ...INITIAL_CONFIG, logging_enabled: true } })} />)
+    await userEvent.click(screen.getByRole('button', { name: /back/i }))
+    expect(setStep2).toHaveBeenCalledWith('storage')
+    unmount2()
+
+    const setStep3 = vi.fn()
+    render(<WizardFooter s={makeFooterState({ step: 'token', setStep: setStep3 })} />)
+    await userEvent.click(screen.getByRole('button', { name: /back/i }))
+    expect(setStep3).toHaveBeenCalledWith('mode')
+  })
+
+  it('execute step labels primary CTA for terraform_managed vs automatic deploy', async () => {
+    const handleDeploy = vi.fn()
+    const { rerender } = render(
+      <WizardFooter s={makeFooterState({ step: 'execute', handleDeploy, config: { ...INITIAL_CONFIG, fos_bucket_name: 'fla-0123456789abcdef01234567', terraform_managed: true } })} />,
+    )
+    const tfBtn = screen.getByRole('button', { name: /Provision Storage & Generate Terraform/i })
+    await userEvent.click(tfBtn)
+    expect(handleDeploy).toHaveBeenCalledOnce()
+
+    rerender(
+      <WizardFooter s={makeFooterState({ step: 'execute', handleDeploy, config: { ...INITIAL_CONFIG, fos_bucket_name: 'fla-0123456789abcdef01234567', terraform_managed: false } })} />,
+    )
+    expect(screen.getByRole('button', { name: /Deploy to Fastly/i })).toBeEnabled()
+  })
+})
+
+describe('StorageStep — bucket read-only, Cloud visibility, and RUM automation controls', () => {
+  afterEach(() => setCloudModeRuntime(false))
+
+  const storageState = (cfgOverrides: Partial<typeof INITIAL_CONFIG> = {}, setConfig = vi.fn()) => makeFooterState({
+    step: 'storage', checkDomain: vi.fn(), setConfig, domainMessage: '',
+    config: {
+      ...INITIAL_CONFIG,
+      logging_enabled: true,
+      fos_bucket_name: 'fla-0123456789abcdef01234567',
+      cdn_prefix: 'demo',
+      ...cfgOverrides,
+    },
+  } as Partial<WizardState>)
+
+  it('displays read-only opaque fla-<24hex> bucket name without an editable bucket input', () => {
+    renderWithQuery(<StorageStep s={storageState()} />)
+    const bucketDisplay = screen.getByTestId('provision-bucket-readonly')
+    expect(bucketDisplay).toHaveTextContent('fla-0123456789abcdef01234567')
+    expect(screen.queryByDisplayValue('fla-0123456789abcdef01234567')).not.toBeInTheDocument()
+  })
+
+  it('self-hosted shows the CDN front, Background Sync, and Cloud Snapshot Interval controls', () => {
+    renderWithQuery(<StorageStep s={storageState()} />)
+    expect(screen.getByText(/CDN Performance Front/i)).toBeInTheDocument()
+    expect(screen.getByLabelText('Background Sync')).toBeInTheDocument()
+    expect(screen.getByRole('combobox', { name: 'Cloud Snapshot Interval' })).toBeInTheDocument()
+  })
+
+  it('Cloud hides them: the Cloud server has no CDN prefix, domain check, cron sync, or snapshot interval', () => {
+    setCloudModeRuntime(true)
+    renderWithQuery(<StorageStep s={storageState()} />)
+    expect(screen.queryByText(/CDN Performance Front/i)).not.toBeInTheDocument()
+    expect(screen.queryByLabelText('Background Sync')).not.toBeInTheDocument()
+    expect(screen.queryByRole('combobox', { name: 'Cloud Snapshot Interval' })).not.toBeInTheDocument()
+  })
+
+  it('AutomationSection exposes rum_log_period and rum_retention_days when RUM is enabled', async () => {
+    const user = userEvent.setup()
+    let currentCfg = { ...INITIAL_CONFIG, logging_enabled: true, rum_enabled: true, fos_bucket_name: 'fla-0123456789abcdef01234567' }
+    const setConfig = vi.fn((next: typeof INITIAL_CONFIG) => { currentCfg = next })
+
+    const { rerender } = renderWithQuery(<StorageStep s={storageState({ rum_enabled: true }, setConfig)} />)
+    expect(screen.getByText('RUM Telemetry Retention')).toBeInTheDocument()
+    expect(screen.getByText('RUM Log Period')).toBeInTheDocument()
+
+    // Change RUM Log Period and RUM Telemetry Retention via comboboxes
+    const combos = screen.getAllByRole('combobox')
+    const rumPeriodTrigger = combos.find((el) => el.textContent?.includes('5 minutes'))
+    expect(rumPeriodTrigger).toBeDefined()
+    await user.click(rumPeriodTrigger!)
+    await user.click(await screen.findByRole('option', { name: '10 minutes' }))
+    expect(currentCfg.rum_log_period).toBe(600)
+
+    rerender(<StorageStep s={storageState({ rum_enabled: true, rum_log_period: 600 }, setConfig)} />)
+    const retentionCombos = screen.getAllByRole('combobox').filter((el) => el.textContent?.includes('30 days'))
+    expect(retentionCombos).toHaveLength(2)
+    await user.click(retentionCombos[1]!)
+    await user.click(await screen.findByRole('option', { name: '90 days' }))
+    expect(currentCfg.rum_retention_days).toBe(90)
+  })
+})
+
+describe('TokenStep — role copy matches the server role check', () => {
+  afterEach(() => setCloudModeRuntime(false))
+
+  const tokenState = () => makeFooterState({ step: 'token', token: '', setToken: vi.fn() } as Partial<WizardState>)
+  const roleCopy = () =>
+    screen.getByText((_, el) => el?.tagName === 'P' && (el.textContent ?? '').includes('engineer'))
+
+  it('self-hosted accepts an engineer token with access to all services, or a superuser token', () => {
+    render(<TokenStep s={tokenState()} />)
+    const copy = roleCopy()
+    expect(copy).toHaveTextContent(/engineer token with access to all services, or a superuser token/)
+    expect(copy).not.toHaveTextContent(/cannot create new services/)
+  })
+
+  it('Cloud accepts an engineer token with access to all services, or a superuser token', () => {
+    setCloudModeRuntime(true)
+    render(<TokenStep s={tokenState()} />)
+    const copy = roleCopy()
+    expect(copy).toHaveTextContent(/engineer token with access to all services, or a superuser token/)
+    expect(copy).not.toHaveTextContent(/cannot create new services/)
+  })
+})
+
 describe('WizardFooter — terraform (Terraform & VCL preview) step', () => {
-  it("provision and ingest modes: 'Back to Review' returns to Review without deploying or ingesting", async () => {
-    for (const mode of ['provision', 'ingest'] as const) {
-      const setStep = vi.fn(), handleDeploy = vi.fn(), handleAdminIngest = vi.fn()
-      const { unmount } = render(<WizardFooter s={makeFooterState({ mode, setStep, handleDeploy, handleAdminIngest })} />)
+  it("provision and terraform modes: 'Back to Review' returns to Review without deploying", async () => {
+    for (const mode of ['provision', 'terraform'] as const) {
+      const setStep = vi.fn(), handleDeploy = vi.fn()
+      const { unmount } = render(<WizardFooter s={makeFooterState({ mode, setStep, handleDeploy })} />)
       expect(screen.queryByRole('button', { name: /deploy to fastly/i })).not.toBeInTheDocument()
-      expect(screen.queryByRole('button', { name: /complete setup/i })).not.toBeInTheDocument()
       await userEvent.click(screen.getByRole('button', { name: /back to review/i }))
       expect(setStep).toHaveBeenCalledWith('execute')
       expect(handleDeploy).not.toHaveBeenCalled()
-      expect(handleAdminIngest).not.toHaveBeenCalled()
       unmount()
     }
   })
@@ -312,8 +450,7 @@ function makeDraft(overrides: Partial<WizardDraft> = {}): WizardDraft {
     selectedServiceId: 'svc-1', selectedServiceName: 'My Service', selectedCdnServiceId: null, selectedCdnServiceName: null,
     tokenInfo: { id: 'tok-1', name: 'tok', type: 'user' },
     config: stripSecretsFromConfig({
-      ...INITIAL_CONFIG, endpoint_name: 'My EP', fos_bucket_name: 'b',
-      fos_access_key: 'AK-LEAK', fos_secret_key: 'SK-LEAK', cdn_secret: 'CDN-LEAK',
+      ...INITIAL_CONFIG, endpoint_name: 'My EP', fos_bucket_name: 'b', cdn_secret: 'CDN-LEAK',
     }),
     updatedAt: new Date().toISOString(), createdAt: new Date().toISOString(),
     ...overrides,
@@ -340,6 +477,169 @@ describe('ResumeBanner', () => {
     saveDraft(makeDraft({ currentStep: 'fields' }))
     renderWithQuery(<ProvisionWizard open={true} onOpenChange={vi.fn()} />, { queryClient: draftQueryClient })
     expect(screen.getByText(/Resume previous wizard/i)).toBeInTheDocument()
+  })
+})
+
+describe('ProvisionWizard — opens on 2-card mode step in both High-Scale and Cloud modes and handles terraform_managed flow', () => {
+  afterEach(() => {
+    setCloudModeRuntime(false)
+    window.localStorage.removeItem(WIZARD_DRAFT_KEY)
+    resetState()
+  })
+
+  it('opens on the 2-card mode step in Cloud mode with Step 1 of 8', () => {
+    setCloudModeRuntime(true)
+    renderWithQuery(<ProvisionWizard open={true} onOpenChange={vi.fn()} />, { queryClient: draftQueryClient })
+    expect(screen.getByText(/Select Setup Mode/i)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /Configure Fastly Service Automatically/i })).toBeEnabled()
+    expect(screen.getByRole('button', { name: /My Fastly Service is Managed by Terraform/i })).toBeEnabled()
+    expect(screen.getByText((_, el) => el?.textContent === 'Step 1 of 8')).toBeInTheDocument()
+  })
+
+  it('shows ResumeBanner when pendingDraft exists in Cloud mode, and Start fresh resets to mode', async () => {
+    setCloudModeRuntime(true)
+    const user = userEvent.setup()
+    saveDraft(makeDraft({ currentStep: 'fields' }))
+    renderWithQuery(<ProvisionWizard open={true} onOpenChange={vi.fn()} />, { queryClient: draftQueryClient })
+    expect(screen.getByText(/Resume previous wizard/i)).toBeInTheDocument()
+    await user.click(screen.getByTestId('resume-banner-start-fresh'))
+    expect(screen.queryByText(/Resume previous wizard/i)).not.toBeInTheDocument()
+    expect(screen.getByText(/Select Setup Mode/i)).toBeInTheDocument()
+  })
+
+  it('starts on the mode step in non-Cloud mode', () => {
+    setCloudModeRuntime(false)
+    renderWithQuery(<ProvisionWizard open={true} onOpenChange={vi.fn()} />, { queryClient: draftQueryClient })
+    expect(screen.getByText(/Select Setup Mode/i)).toBeInTheDocument()
+    expect(screen.queryByText(/Enter Fastly API Token/i)).not.toBeInTheDocument()
+  })
+
+  it('terraform_managed deploy auto-advances to TerraformStep, fetches service-only Terraform, and renders export', async () => {
+    resetState()
+    const user = userEvent.setup()
+    let previewPayload: Record<string, unknown> | null = null
+    server.use(
+      http.get(`${API_BASE}/api/provision/services`, () =>
+        HttpResponse.json([{ id: 'svc-tf', name: 'TF Svc', provisioned: false }]),
+      ),
+      http.post(`${API_BASE}/api/provision/validate`, () =>
+        HttpResponse.json({
+          token_info: { id: 'tok-1', name: 'me', type: 'user' },
+          service_name: 'TF Svc',
+          defaults: { fos_bucket_name: 'fla-0123456789abcdef01234567', fos_region: 'us-east-1' },
+        }),
+      ),
+      http.get(`${API_BASE}/api/log-fields/catalog`, () =>
+        HttpResponse.json({ groups: [], fields: [], insights: [], presets: {} }),
+      ),
+      http.get(`${API_BASE}/api/provision/ngwaf-workspaces`, () =>
+        HttpResponse.json({ workspaces: [] }),
+      ),
+      http.post(`${API_BASE}/api/provision/terraform/preview`, async ({ request }) => {
+        previewPayload = (await request.json()) as Record<string, unknown>
+        return HttpResponse.json({
+          instructions: '# Service-only instructions',
+          'logging_service.tf.json': '{"resource":{"fastly_service_logging_s3":{}}}',
+        })
+      }),
+    )
+
+    const { rerender } = renderWithQuery(
+      <ProvisionWizard open={true} onOpenChange={vi.fn()} />,
+      { queryClient: createTestQueryClient() },
+    )
+    await user.click(screen.getByRole('button', { name: /My Fastly Service is Managed by Terraform/i }))
+    await user.type(screen.getByLabelText(/api token/i), 'tok-tf-123')
+    await user.click(screen.getByRole('button', { name: /fetch services/i }))
+    await user.click(await screen.findByRole('button', { name: /Select service TF Svc, id svc-tf/i }))
+
+    await screen.findByText(/Select features to deploy/i)
+    await user.click(screen.getByRole('button', { name: /^continue$/i }))
+    await screen.findByTestId('provision-bucket-readonly')
+    await user.click(screen.getByRole('button', { name: /^continue$/i }))
+    await user.click(await screen.findByRole('button', { name: /^skip$/i }))
+    await user.click(await screen.findByRole('button', { name: /Review Settings/i }))
+
+    await user.click(await screen.findByRole('button', { name: /Provision Storage & Generate Terraform/i }))
+    expect(mockStart).toHaveBeenCalledWith(
+      '/api/provision/execute',
+      expect.objectContaining({
+        terraform_managed: true,
+        capture: 'terraform',
+        service_id: 'svc-tf',
+      }),
+    )
+
+    sseState.status = 'done'
+    sseState.isDone = true
+    rerender(<ProvisionWizard open={true} onOpenChange={vi.fn()} />)
+
+    expect(await screen.findByTestId('terraform-provisioned-banner')).toHaveTextContent('fla-0123456789abcdef01234567')
+    await waitFor(() => expect(previewPayload?.service_only).toBe(true))
+    expect(await screen.findByText(/# Service-only instructions/)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /Export as ZIP/i })).toBeEnabled()
+  })
+})
+
+describe('ProvisionWizard — token submission (/api/provision/services)', () => {
+  afterEach(() => {
+    setCloudModeRuntime(false)
+    window.localStorage.removeItem(WIZARD_DRAFT_KEY)
+  })
+
+  it('calls POST /api/provision/services with JSON { token } in Cloud mode and advances to service step', async () => {
+    setCloudModeRuntime(true)
+    const user = userEvent.setup()
+    let receivedPost: unknown = null
+    let getCalled = false
+    server.use(
+      http.post(`${API_BASE}/api/provision/services`, async ({ request }) => {
+        receivedPost = await request.json()
+        return HttpResponse.json({
+          customer_id: 'cust-1',
+          services: [{ id: 'svc-1', name: 'Cloud Svc', type: 'vcl', customer_id: 'cust-1' }],
+        })
+      }),
+      http.get(`${API_BASE}/api/provision/services`, () => {
+        getCalled = true
+        return HttpResponse.json({ error: 'cloud_endpoint_unsupported' }, { status: 501 })
+      }),
+    )
+
+    renderWithQuery(<ProvisionWizard open={true} onOpenChange={vi.fn()} />, { queryClient: createTestQueryClient() })
+    await user.click(screen.getByRole('button', { name: /Configure Fastly Service Automatically/i }))
+    await user.type(screen.getByLabelText(/api token/i), 'tok-cloud-123')
+    await user.click(screen.getByRole('button', { name: /fetch services/i }))
+
+    expect(await screen.findByText('Cloud Svc')).toBeInTheDocument()
+    expect(receivedPost).toEqual({ token: 'tok-cloud-123' })
+    expect(getCalled).toBe(false)
+  })
+
+  it('sends the Fastly token in Authorization in non-Cloud mode', async () => {
+    setCloudModeRuntime(false)
+    const user = userEvent.setup()
+    let receivedAuthorization: string | null = null
+    let postCalled = false
+    server.use(
+      http.get(`${API_BASE}/api/provision/services`, ({ request }) => {
+        receivedAuthorization = request.headers.get('Authorization')
+        return HttpResponse.json([{ id: 'svc-2', name: 'Local Svc', provisioned: false }])
+      }),
+      http.post(`${API_BASE}/api/provision/services`, () => {
+        postCalled = true
+        return HttpResponse.json({}, { status: 405 })
+      }),
+    )
+
+    renderWithQuery(<ProvisionWizard open={true} onOpenChange={vi.fn()} />, { queryClient: createTestQueryClient() })
+    await user.click(screen.getByRole('button', { name: /Configure Fastly Service Automatically/i }))
+    await user.type(screen.getByLabelText(/api token/i), 'tok-local-456')
+    await user.click(screen.getByRole('button', { name: /fetch services/i }))
+
+    expect(await screen.findByText('Local Svc')).toBeInTheDocument()
+    expect(receivedAuthorization).toBe('Bearer tok-local-456')
+    expect(postCalled).toBe(false)
   })
 })
 
@@ -464,17 +764,15 @@ describe('wizard-draft persistence', () => {
   it('strips secrets and mergePersistedConfig always returns blank secret fields', () => {
     const stripped = stripSecretsFromConfig({
       ...INITIAL_CONFIG, endpoint_name: 'My EP', sample_rate: 50,
-      fos_access_key: 'AK', fos_secret_key: 'SK', cdn_secret: 'CDN',
+      cdn_secret: 'CDN',
     })
-    for (const k of ['fos_access_key', 'fos_secret_key', 'cdn_secret']) expect(stripped).not.toHaveProperty(k)
+    expect(stripped).not.toHaveProperty('cdn_secret')
     expect(stripped).toMatchObject({ endpoint_name: 'My EP', sample_rate: 50 })
 
     const leaked = {
-      ...stripSecretsFromConfig(INITIAL_CONFIG), fos_access_key: 'LEAK', fos_secret_key: 'LEAK', cdn_secret: 'LEAK',
+      ...stripSecretsFromConfig(INITIAL_CONFIG), cdn_secret: 'LEAK',
     } as unknown as Parameters<typeof mergePersistedConfig>[0]
     const merged = mergePersistedConfig(leaked)
-    expect(merged.fos_access_key).toBe('')
-    expect(merged.fos_secret_key).toBe('')
     expect(merged.cdn_secret).toBe('')
   })
 
@@ -485,14 +783,16 @@ describe('wizard-draft persistence', () => {
     expect(loaded!.draftId).toBe('draft-1')
     expect(loaded!.config.endpoint_name).toBe('My EP')
     const raw = window.localStorage.getItem(WIZARD_DRAFT_KEY)!
-    for (const s of ['AK-LEAK', 'SK-LEAK', 'CDN-LEAK']) expect(raw).not.toContain(s)
+    expect(raw).not.toContain('CDN-LEAK')
   })
 
-  it('discards a v1 draft', () => {
-    expect(WIZARD_DRAFT_VERSION).toBe(2)
+  it('discards a v1 or v2 draft', () => {
+    expect(WIZARD_DRAFT_VERSION).toBe(3)
     window.localStorage.setItem(WIZARD_DRAFT_KEY, JSON.stringify({ ...makeDraft(), version: 1 }))
     expect(loadDraft()).toBeNull()
     expect(window.localStorage.getItem(WIZARD_DRAFT_KEY)).toBeNull()
+    window.localStorage.setItem(WIZARD_DRAFT_KEY, JSON.stringify({ ...makeDraft(), version: 2 }))
+    expect(loadDraft()).toBeNull()
   })
 
   it('rejects a draft whose mode is the removed analyst join mode', () => {
@@ -561,7 +861,7 @@ describe('validateMutationFn', () => {
 })
 
 describe('buildValidateOnSuccess', () => {
-  const makeDeps = (mode: 'provision' | 'ingest' = 'provision') => ({
+  const makeDeps = (mode: 'provision' | 'terraform' = 'provision') => ({
     token: 'TOK', mode, setTokenInfo: vi.fn(), setConfig: vi.fn(), setStep: vi.fn(),
   })
 
@@ -576,96 +876,57 @@ describe('buildValidateOnSuccess', () => {
     expect(emptyDeps.setStep).toHaveBeenCalled()
   })
 
-  it('applies defaults via setConfig and honours fallback vs explicit values', () => {
+  it('applies defaults via setConfig with independent opaque names and never derives cdn_prefix from fos_bucket_name', () => {
+    const opaqueRe = /^fla-[0-9a-f]{24}$/
     const deps = makeDeps()
     buildValidateOnSuccess(deps)({ service_name: 'my-svc', defaults: { fos_bucket_name: 'MyBucket-Logs-Prod', fos_prefix: 'logs/' } })
-    expect(deps.setConfig.mock.calls[0][0](INITIAL_CONFIG)).toMatchObject({
-      endpoint_name: 'Fastly Object Storage Logs', fos_region: 'us-east-1',
-      fos_bucket_name: 'mybucket-logs-prod', cdn_service_name: 'my-svc (CDN)', cdn_prefix: 'fos-mybucket-logs',
+    const cfgFromBucket = deps.setConfig.mock.calls[0][0](INITIAL_CONFIG)
+    expect(cfgFromBucket).toMatchObject({
+      endpoint_name: 'Fastly Object Storage Logs',
+      fos_region: 'us-east-1',
+      fos_bucket_name: 'mybucket-logs-prod',
+      cdn_service_name: 'my-svc (CDN)',
     })
+    expect(cfgFromBucket.cdn_prefix).toMatch(opaqueRe)
+    expect(cfgFromBucket.cdn_prefix).not.toContain('mybucket')
+    expect(cfgFromBucket.cdn_prefix).not.toContain('my-svc')
+    expect(cfgFromBucket.cdn_prefix.startsWith('fos-')).toBe(false)
 
+    // When both bucket and cdn_prefix are omitted, both get independent opaque names
+    for (const m of ['provision', 'terraform'] as const) {
+      const blankDeps = makeDeps(m)
+      buildValidateOnSuccess(blankDeps)({ service_name: 'acme-edge-svc', defaults: { fos_prefix: 'logs/' } })
+      const cfgBlank = blankDeps.setConfig.mock.calls[0][0](INITIAL_CONFIG)
+      expect(cfgBlank.fos_bucket_name).toMatch(opaqueRe)
+      expect(cfgBlank.cdn_prefix).toMatch(opaqueRe)
+      expect(cfgBlank.fos_bucket_name).not.toBe(cfgBlank.cdn_prefix)
+      expect(cfgBlank.fos_bucket_name).not.toContain('acme')
+      expect(cfgBlank.cdn_prefix).not.toContain('acme')
+
+      // Re-running validate against already-generated state preserves stability across retries
+      const cfgRetry = blankDeps.setConfig.mock.calls[0][0](cfgBlank)
+      expect(cfgRetry.fos_bucket_name).toBe(cfgBlank.fos_bucket_name)
+      expect(cfgRetry.cdn_prefix).toBe(cfgBlank.cdn_prefix)
+    }
+
+    // Explicit overrides are preserved intact
     const explicitDeps = makeDeps()
     buildValidateOnSuccess(explicitDeps)({
       service_name: 'svc',
       defaults: { endpoint_name: 'Custom EP', fos_region: 'us-west-2', fos_bucket_name: 'override', cdn_service_name: 'explicit cdn', cdn_prefix: 'EXPLICIT' },
     })
     expect(explicitDeps.setConfig.mock.calls[0][0](INITIAL_CONFIG)).toMatchObject({
-      endpoint_name: 'Custom EP', fos_region: 'us-west-2', cdn_service_name: 'explicit cdn', cdn_prefix: 'explicit',
+      endpoint_name: 'Custom EP', fos_region: 'us-west-2', fos_bucket_name: 'override', cdn_service_name: 'explicit cdn', cdn_prefix: 'explicit',
     })
   })
 
   it.each([
-    ['ingest' as const, 'connect'],
+    ['terraform' as const, 'features'],
     ['provision' as const, 'features'],
   ])('routes %s mode to the %s step', (mode, expectedStep) => {
     const deps = makeDeps(mode)
     buildValidateOnSuccess(deps)({})
     expect(deps.setStep).toHaveBeenCalledWith(expectedStep)
-  })
-})
-
-describe('runCheckConfig', () => {
-  const makeArgs = (overrides: Partial<Parameters<typeof runCheckConfig>[0]> = {}): Parameters<typeof runCheckConfig>[0] => ({
-    token: 'TOK', selectedService: { id: 's1', name: 'svc', provisioned: false },
-    selectedCdnService: { id: 'c1', name: 'cdn', provisioned: false }, config: { ...INITIAL_CONFIG, fos_bucket_name: 'b' },
-    setIsCheckingConfig: vi.fn(), setConfigStatus: vi.fn(), ...overrides,
-  })
-
-  it('returns early when prerequisites are missing, and updates status when present', async () => {
-    const missing = makeArgs({ selectedService: null })
-    await runCheckConfig(missing)
-    expect(missing.setIsCheckingConfig).not.toHaveBeenCalled()
-
-    const body = { logging_service: { ok: true, details: 'fine' }, cdn_service: { ok: true, details: 'fine' } }
-    server.use(http.get(`${API_BASE}/api/provision/check-config`, () => HttpResponse.json(body)))
-    const args = makeArgs()
-    await runCheckConfig(args)
-    expect(args.setIsCheckingConfig).toHaveBeenNthCalledWith(1, true)
-    expect(args.setConfigStatus).toHaveBeenCalledWith(body)
-    expect(args.setIsCheckingConfig).toHaveBeenLastCalledWith(false)
-  })
-})
-
-describe('runCheckFos', () => {
-  const makeArgs = (overrides: Partial<Parameters<typeof runCheckFos>[0]> = {}): Parameters<typeof runCheckFos>[0] => ({
-    vals: { bucket: 'b', region: 'us-east-1', access_key: 'a', secret_key: 's' },
-    config: INITIAL_CONFIG, setFosStatus: vi.fn(), setFosError: vi.fn(), ...overrides,
-  })
-
-  it('does nothing when any credential is missing', async () => {
-    const args = makeArgs({ vals: { bucket: 'b' } })
-    await runCheckFos(args)
-    expect(args.setFosStatus).not.toHaveBeenCalled()
-  })
-
-  it.each([
-    ['ok:true', () => HttpResponse.json({ ok: true }), 'success', ''],
-    ['ok:false', () => HttpResponse.json({ ok: false, error: 'no creds' }), 'error', 'no creds'],
-    ['network error', () => HttpResponse.error(), 'error', null],
-  ])('sets status on %s', async (_label, respFn, expectedStatus, expectedErr) => {
-    server.use(http.post(`${API_BASE}/api/provision/check-fos`, respFn))
-    const args = makeArgs()
-    await runCheckFos(args)
-    expect(args.setFosStatus).toHaveBeenCalledWith('checking')
-    expect(args.setFosStatus).toHaveBeenLastCalledWith(expectedStatus)
-    if (expectedErr !== null) expect(args.setFosError).toHaveBeenCalledWith(expectedErr)
-    else expect(args.setFosError).toHaveBeenCalled()
-  })
-
-  it('falls back to config values when vals is not supplied', async () => {
-    let received: unknown = null
-    server.use(
-      http.post(`${API_BASE}/api/provision/check-fos`, async ({ request }) => {
-        received = await request.json()
-        return HttpResponse.json({ ok: true })
-      }),
-    )
-    const args = makeArgs({
-      vals: undefined,
-      config: { ...INITIAL_CONFIG, fos_bucket_name: 'cfg-bucket', fos_region: 'cfg-region', fos_access_key: 'cfg-ak', fos_secret_key: 'cfg-sk' },
-    })
-    await runCheckFos(args)
-    expect(received).toMatchObject({ bucket: 'cfg-bucket', region: 'cfg-region', access_key: 'cfg-ak', secret_key: 'cfg-sk' })
   })
 })
 
@@ -694,7 +955,7 @@ describe('runCheckDomain', () => {
   })
 })
 
-describe('runFetchTerraformPreview', () => {
+describe('runFetchTerraformPreview & runExportTerraform', () => {
   const makeArgs = (overrides: Partial<Parameters<typeof runFetchTerraformPreview>[0]> = {}): Parameters<typeof runFetchTerraformPreview>[0] => ({
     token: 'TOK', selectedService: { id: 'svc-1', name: 'svc', provisioned: false }, config: FULL_CONFIG,
     setIsFetchingTerraform: vi.fn(), setTerraformFiles: vi.fn(), setSelectedTfFile: vi.fn(), ...overrides,
@@ -707,12 +968,18 @@ describe('runFetchTerraformPreview', () => {
   })
 
   it.each([
-    ['selects main.tf when present', { 'main.tf': 'resource "..." {}', 'variables.tf': 'variable "..." {}' }, 'main.tf'],
-    ['falls back to first file when main.tf is absent', { 'logging.tf': '...', 'cdn.tf': '...' }, 'logging.tf'],
-  ])('%s', async (_label, files, expectedFile) => {
-    server.use(http.post(`${API_BASE}/api/provision/terraform/preview`, () => HttpResponse.json(files)))
+    ['selects instructions when present', { instructions: '# Guide', 'main.tf': 'resource "..." {}' }, 'instructions'],
+    ['selects main.tf when instructions is absent', { 'main.tf': 'resource "..." {}', 'variables.tf': 'variable "..." {}' }, 'main.tf'],
+    ['falls back to first file when instructions and main.tf are absent', { 'logging_service.tf.json': '{}' }, 'logging_service.tf.json'],
+  ])('%s and sends service_only: true', async (_label, files, expectedFile) => {
+    const captured: { body: Record<string, unknown> | null } = { body: null }
+    server.use(http.post(`${API_BASE}/api/provision/terraform/preview`, async ({ request }) => {
+      captured.body = (await request.json()) as Record<string, unknown>
+      return HttpResponse.json(files)
+    }))
     const args = makeArgs()
     await runFetchTerraformPreview(args)
+    expect(captured.body?.service_only).toBe(true)
     expect(args.setIsFetchingTerraform).toHaveBeenNthCalledWith(1, true)
     expect(args.setTerraformFiles).toHaveBeenCalledWith(files)
     expect(args.setSelectedTfFile).toHaveBeenCalledWith(expectedFile)
@@ -729,14 +996,44 @@ describe('runFetchTerraformPreview', () => {
     expect(errSpy).toHaveBeenCalled()
     errSpy.mockRestore()
   })
+
+  it('runExportTerraform posts service_only payload to /api/provision/terraform/export', async () => {
+    const captured: { body: Record<string, unknown> | null } = { body: null }
+    const origCreateObjectURL = URL.createObjectURL
+    const origRevokeObjectURL = URL.revokeObjectURL
+    const createObjectURL = vi.fn(() => 'blob:tf-zip')
+    Object.defineProperty(URL, 'createObjectURL', { value: createObjectURL, configurable: true, writable: true })
+    Object.defineProperty(URL, 'revokeObjectURL', { value: vi.fn(), configurable: true, writable: true })
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+    server.use(
+      http.post('*/api/provision/terraform/export', async ({ request }) => {
+        captured.body = (await request.json()) as Record<string, unknown>
+        return new HttpResponse(new Uint8Array([0x50, 0x4b, 0x05, 0x06]), {
+          headers: { 'Content-Type': 'application/zip' },
+        })
+      }),
+    )
+    try {
+      await runExportTerraform({
+        token: 'TOK',
+        selectedService: { id: 'svc-1', name: 'svc', provisioned: false },
+        config: FULL_CONFIG,
+      })
+      expect(captured.body?.service_only).toBe(true)
+      expect(captured.body?.logging_service_id).toBe('svc-1')
+      expect(createObjectURL).toHaveBeenCalledOnce()
+    } finally {
+      Object.defineProperty(URL, 'createObjectURL', { value: origCreateObjectURL, configurable: true, writable: true })
+      Object.defineProperty(URL, 'revokeObjectURL', { value: origRevokeObjectURL, configurable: true, writable: true })
+    }
+  })
 })
 
 describe('buildHandleModalClose', () => {
   const makeDeps = (overrides: Partial<Parameters<typeof buildHandleModalClose>[0]> = {}) => ({
     status: 'idle', isDone: false, onOpenChange: vi.fn(), selectedService: null, setActiveServiceId: vi.fn(),
     queryClient: { invalidateQueries: vi.fn() }, setStep: vi.fn(), setMode: vi.fn(), setSearch: vi.fn(),
-    setSelectedService: vi.fn(), setIsDeploying: vi.fn(), setFosStatus: vi.fn(), setFosError: vi.fn(),
-    setSetupPhase: vi.fn(),
+    setSelectedService: vi.fn(), setIsDeploying: vi.fn(),
     reset: vi.fn(), resetConfig: vi.fn(), setNgwafWorkspaces: vi.fn(), setNgwafFetching: vi.fn(), setNgwafFetchError: vi.fn(),
     ...overrides,
   })
@@ -762,6 +1059,18 @@ describe('buildHandleModalClose', () => {
     expect(reload).toHaveBeenCalled()
   })
 
+  it('on close after error even when isDone is true: does not reload or select failed service', () => {
+    vi.useFakeTimers()
+    const reload = vi.fn()
+    Object.defineProperty(window, 'location', { configurable: true, value: { reload } })
+    const deps = makeDeps({ status: 'error', isDone: true, selectedService: { id: 'svc-fail', name: 'fail', provisioned: false } })
+    buildHandleModalClose(deps)(false)
+    expect(deps.setActiveServiceId).not.toHaveBeenCalled()
+    expect(reload).not.toHaveBeenCalled()
+    vi.advanceTimersByTime(300)
+    expect(deps.reset).toHaveBeenCalled()
+  })
+
   it('on close mid-flight: defers a reset chain via setTimeout(300)', () => {
     vi.useFakeTimers()
     const deps = makeDeps({ status: 'idle' })
@@ -770,8 +1079,6 @@ describe('buildHandleModalClose', () => {
     vi.advanceTimersByTime(300)
     expect(deps.setStep).toHaveBeenCalledWith('mode')
     expect(deps.setMode).toHaveBeenCalledWith(null)
-    expect(deps.setFosStatus).toHaveBeenCalledWith('idle')
-    expect(deps.setSetupPhase).toHaveBeenCalledWith('form')
     expect(deps.reset).toHaveBeenCalled()
     expect(deps.resetConfig).toHaveBeenCalled()
   })
@@ -798,14 +1105,16 @@ describe('runDeploy', () => {
     expect(path).toBe('/api/provision/execute')
     expect(body).toMatchObject({
       token: 'TOK', service_id: 'svc-1', service_name: 'svc', endpoint_name: 'My EP',
-      fos_bucket_name: 'my-bucket', sample_rate: '1', log_period: '60', commit_interval_mins: 5,
+      fos_bucket_name: 'fla-000000000000000000000001', sample_rate: '1', log_period: '60',
+      snapshot_interval_minutes: 5,
       cdn_url: 'https://mycdn.global.ssl.fastly.net',
     })
 
-    const noCdn = makeArgs({ config: { ...FULL_CONFIG, cdn_prefix: '', faro_version: '1.9.0', log_fields: { groups: ['core', 'http'] } } })
+    const noCdn = makeArgs({ config: { ...FULL_CONFIG, cdn_prefix: '', snapshot_interval_minutes: 60, faro_version: '1.9.0', log_fields: { groups: ['core', 'http'] } } })
     runDeploy(noCdn)
     const [, bodyNoCdn] = (noCdn.start as ReturnType<typeof vi.fn>).mock.calls[0]
     expect(bodyNoCdn).not.toHaveProperty('cdn_url')
+    expect(bodyNoCdn.snapshot_interval_minutes).toBe(60)
     expect(bodyNoCdn.faro_version).toBe('1.9.0')
     expect(bodyNoCdn.log_fields).toBe('{"groups":["core","http"]}')
 
@@ -814,59 +1123,6 @@ describe('runDeploy', () => {
     const [, bodyNull] = (nullFields.start as ReturnType<typeof vi.fn>).mock.calls[0]
     expect(bodyNull.faro_version).toBeNull()
     expect(bodyNull.log_fields).toBeNull()
-  })
-})
-
-describe('runAdminIngest', () => {
-  const makeArgs = (overrides: Partial<Parameters<typeof runAdminIngest>[0]> = {}) => ({
-    token: 'TOK', selectedService: { id: 'svc-1', name: 'svc', provisioned: false },
-    selectedCdnService: { id: 'cdn-1', name: 'cdn', provisioned: false }, config: FULL_CONFIG,
-    services: [{ id: 'svc-other', name: 'other' }],
-    setIsDeploying: vi.fn(), setActiveServiceId: vi.fn(),
-    setServices: vi.fn(), queryClient: { invalidateQueries: vi.fn() },
-    setSetupPhase: vi.fn(), setStep: vi.fn(), ...overrides,
-  })
-
-  it('skips when no service is selected', async () => {
-    const args = makeArgs({ selectedService: null })
-    await runAdminIngest(args)
-    expect(args.setIsDeploying).not.toHaveBeenCalled()
-  })
-
-  it('on success registers the ingested service (deduping existing) and marks setup done', async () => {
-    server.use(http.post(`${API_BASE}/api/provision/ingest`, () => HttpResponse.json({ ok: true })))
-    const args = makeArgs()
-    await runAdminIngest(args)
-    expect(args.setIsDeploying).toHaveBeenNthCalledWith(1, true)
-    expect(args.setActiveServiceId).toHaveBeenCalledWith('svc-1')
-    expect(args.setServices).toHaveBeenCalledOnce()
-    const newServices = (args.setServices as ReturnType<typeof vi.fn>).mock.calls[0][0]
-    expect(newServices).toHaveLength(2)
-    expect(newServices[1]).toEqual({ id: 'svc-1', name: 'svc' })
-    expect(args.queryClient.invalidateQueries).toHaveBeenCalledWith({ queryKey: ['bootstrap'] })
-    expect(args.setSetupPhase).toHaveBeenCalledWith('done')
-    expect(args.setStep).toHaveBeenCalledWith('connect')
-    expect(args.setIsDeploying).toHaveBeenLastCalledWith(false)
-
-    const existingArgs = makeArgs({ services: [{ id: 'svc-1', name: 'svc' }] })
-    await runAdminIngest(existingArgs)
-    expect(existingArgs.setServices).not.toHaveBeenCalled()
-    expect(existingArgs.setSetupPhase).toHaveBeenCalledWith('done')
-  })
-
-  it.each([
-    ['ok:false', () => HttpResponse.json({ ok: false, error: 'nope' }), false],
-    ['network error', () => HttpResponse.error(), true],
-  ])('does not advance phase on %s and still flips loading off', async (_label, respFn, logsErr) => {
-    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
-    server.use(http.post(`${API_BASE}/api/provision/ingest`, respFn))
-    const args = makeArgs()
-    await runAdminIngest(args)
-    expect(args.setSetupPhase).not.toHaveBeenCalled()
-    expect(args.setStep).not.toHaveBeenCalled()
-    expect(args.setIsDeploying).toHaveBeenLastCalledWith(false)
-    if (logsErr) expect(errSpy).toHaveBeenCalled()
-    errSpy.mockRestore()
   })
 })
 
@@ -925,6 +1181,33 @@ test('LogSettingsModal navigates through wizard steps', async () => {
   await waitFor(() => expect(screen.getByText('Define Custom Log Fields')).toBeDefined())
 })
 
+test('LogSettingsModal hides computed Aggregate Metrics from field selection', async () => {
+  vi.spyOn(apiLib.client, 'GET').mockImplementation(async (url: string) => {
+    if (url.includes('/api/log-fields/catalog')) {
+      return getOk({
+        groups: [
+          { id: 'core', label: 'Core', fields: [] },
+          { id: 'METRICS', label: 'Aggregate Metrics', fields: [], locked: true, total_bytes: 0 },
+        ],
+        fields: [],
+        presets: {},
+      })
+    }
+    return getOk({ log_fields: { groups: ['core'] } })
+  })
+
+  renderWithQuery(
+    <LogSettingsModal
+      service={{ service_id: 'test-svc', name: 'Test Service' } as ServiceConfig}
+      open
+      onOpenChange={vi.fn()}
+    />,
+  )
+
+  await waitFor(() => expect(screen.getByText('Core')).toBeInTheDocument())
+  expect(screen.queryByText('Aggregate Metrics')).not.toBeInTheDocument()
+})
+
 test('LogSettingsModal shows custom fields in review step', async () => {
   const user = userEvent.setup()
   const onOpenChange = vi.fn()
@@ -968,6 +1251,7 @@ test('LogSettingsModal shows custom fields in review step', async () => {
 test('LogSettingsModal Deploy POSTs body wrapped in { log_fields }', async () => {
   const user = userEvent.setup()
   const onOpenChange = vi.fn()
+  sseState.start.mockClear()
 
   vi.spyOn(apiLib.client, 'GET').mockImplementation(async (url: string) => {
     if (url.includes('/api/log-fields/catalog')) {
@@ -977,12 +1261,10 @@ test('LogSettingsModal Deploy POSTs body wrapped in { log_fields }', async () =>
           presets: {},
       })
     }
-    return getOk({ log_fields: { groups: ['core'], field_overrides: {} } })
+    return getOk({ log_fields: { groups: ['core'], field_overrides: {}, custom_fields: [] } })
   })
 
-  const postSpy = vi.fn<(url: unknown, opts: { body: { log_fields: object } }) => Promise<{ data: { ok: boolean } }>>(
-    async () => ({ data: { ok: true } }),
-  )
+  const postSpy = vi.fn(async (_url?: string) => ({ data: { ok: true } }))
   vi.spyOn(apiLib.client, 'POST').mockImplementation(postSpy)
 
   renderWithQuery(
@@ -1001,20 +1283,67 @@ test('LogSettingsModal Deploy POSTs body wrapped in { log_fields }', async () =>
   await user.click(screen.getAllByRole('button', { name: /Deploy to Fastly/i })[0])
 
   await waitFor(() => {
-    const logFieldsCall = postSpy.mock.calls.find(([u]) =>
-      typeof u === 'string' && u.includes('/log-fields')
-    )
-    expect(logFieldsCall).toBeDefined()
+    expect(sseState.start).toHaveBeenCalledTimes(1)
   })
 
+  const [url, body] = sseState.start.mock.calls[0]
+  expect(url).toMatch(/^\/api\/services\/test-svc\/logging-settings\/update\?/)
+  expect(body).toHaveProperty('log_fields')
+  expect(body.log_fields).toHaveProperty('groups')
+  expect(body.log_fields).toHaveProperty('field_overrides')
+  expect(body.log_fields).toHaveProperty('custom_fields')
   const logFieldsCall = postSpy.mock.calls.find(([u]) =>
     typeof u === 'string' && u.includes('/log-fields')
-  )!
-  const [url, opts] = logFieldsCall
-  expect(url).toBe('/api/services/{service_id}/log-fields')
-  expect(opts).toHaveProperty('body.log_fields')
-  expect(opts.body.log_fields).toHaveProperty('groups')
-  expect(opts.body.log_fields).toHaveProperty('field_overrides')
+  )
+  expect(logFieldsCall).toBeUndefined()
+})
+
+test('LogSettingsModal shows and preserves Session Scoring Fields (edge_*) when present', async () => {
+  const user = userEvent.setup()
+  sseState.start.mockClear()
+
+  vi.spyOn(apiLib.client, 'GET').mockImplementation(async (url: string) => {
+    if (url.includes('/api/log-fields/catalog')) {
+      return getOk({
+        groups: [{ id: 'core', label: 'Core', fields: ['ip'] }],
+        fields: [{ id: 'ip', label: 'IP Address', group: 'core', is_custom: false }],
+        presets: {},
+      })
+    }
+    if (url.includes('/logging-settings')) {
+      return getOk({ period: 60, sample_rate: 100, edge_only: true, custom_condition: '' })
+    }
+    return getOk({
+      log_fields: {
+        groups: ['core'],
+        field_overrides: {},
+        custom_fields: [
+          { name: 'edge_score', label: 'Edge Score', description: 'Combined score', bytes_estimate: 4, enabled: true },
+        ],
+      },
+    })
+  })
+
+  renderWithQuery(
+    <LogSettingsModal
+      service={{ service_id: 'test-svc', name: 'Test Service', capture: 'attached' } as ServiceConfig}
+      open={true}
+      onOpenChange={vi.fn()}
+    />,
+  )
+
+  await waitFor(() => expect(screen.getByText('Session Scoring Fields')).toBeInTheDocument())
+  await user.click(screen.getAllByRole('button', { name: /Next Step/i })[0])
+  await waitFor(() => expect(screen.getAllByText('Define Custom Log Fields').length).toBeGreaterThan(0))
+  await user.click(screen.getAllByRole('button', { name: /Next Step/i })[0])
+  await waitFor(() => expect(screen.getAllByText('Review Log Configuration Changes').length).toBeGreaterThan(0))
+  await user.click(screen.getAllByRole('button', { name: /Deploy to Fastly/i })[0])
+
+  await waitFor(() => expect(sseState.start).toHaveBeenCalledTimes(1))
+  const [, body] = sseState.start.mock.calls[0]
+  expect(body.log_fields.custom_fields).toEqual([
+    expect.objectContaining({ name: 'edge_score', enabled: true }),
+  ])
 })
 
 test('LogSettingsModal has no axe-detectable a11y violations', async () => {
@@ -1131,7 +1460,7 @@ test('submits valid custom field and displays validation errors when invalid', a
         vcl_log_expression: 'req.http.Host',
         collection_stage: 'edge',
         origin_log_frequency: 'all',
-        duckdb_type: 'VARCHAR',
+        sql_type: 'VARCHAR',
         value_type: 'string',
         bytes_estimate: 32,
         nullable: true,
@@ -1194,7 +1523,7 @@ test('renders custom fields and handles deletion', async () => {
         vcl_log_expression: 'req.http.Host',
         collection_stage: 'edge',
         origin_log_frequency: 'all',
-        duckdb_type: 'VARCHAR',
+        sql_type: 'VARCHAR',
         value_type: 'string',
         bytes_estimate: 20,
         nullable: true,
@@ -1237,8 +1566,6 @@ describe('DeleteDataDialog & TeardownDialog', () => {
         service={{
           service_id: 'test-svc',
           name: 'Test Service',
-          duckdb_size_bytes: 5_000_000,
-          cache_file_count: 12,
         } as ServiceConfig}
         open={true}
         onOpenChange={vi.fn()}
@@ -1248,26 +1575,12 @@ describe('DeleteDataDialog & TeardownDialog', () => {
     )
   }
 
-  test('DeleteDataDialog shows local + cloud file counts and sizes before confirming', async () => {
+  test('DeleteDataDialog shows ClickHouse and Fastly Object Storage Archive scope before confirming', async () => {
     sseState.status = 'idle'
-    server.use(
-      http.get(`${API_BASE}/api/admin/storage-info`, ({ request }) => {
-        const url = new URL(request.url)
-        if (url.searchParams.get('service_id') !== 'test-svc') {
-          return HttpResponse.json({ error: 'wrong service targeted' }, { status: 400 })
-        }
-        return HttpResponse.json({ data_files: 42, size_bytes: 123_456_789, snapshots: 3 })
-      }),
-    )
-
     renderDialog()
 
     expect(screen.getByText('Delete Data: Test Service')).toBeDefined()
-    expect(await screen.findByText('12 files')).toBeInTheDocument()
-
-    await waitFor(() => {
-      expect(screen.getByText('42 files')).toBeInTheDocument()
-    })
+    expect(screen.getByText(/ClickHouse and canonical Archive Parquet in Fastly Object Storage/i)).toBeInTheDocument()
   })
 
   test('DeleteDataDialog keeps Delete Data disabled on a near-miss confirmation', async () => {
@@ -1299,7 +1612,7 @@ describe('DeleteDataDialog & TeardownDialog', () => {
     renderDialog({ onOpenChange, onComplete })
 
     expect(screen.getByText('Delete Data: Test Service')).toBeDefined()
-    expect(screen.getByText(/local.*and cloud-stored/i)).toBeDefined()
+    expect(screen.getByText(/ClickHouse and canonical Archive Parquet in Fastly Object Storage/i)).toBeDefined()
     expect(screen.getByText(/preserved:/i)).toBeDefined()
 
     const deleteBtn = screen.getByRole('button', { name: /^delete data$/i })
@@ -1390,4 +1703,180 @@ describe('DeleteDataDialog & TeardownDialog', () => {
     })
   })
 
+  test('TeardownDialog blocks whitespace tokens and a zero-action selection', async () => {
+    const user = userEvent.setup()
+    render(
+      <TeardownDialog
+        service={{ service_id: 'test-svc', name: 'Test Service', rum_enabled: true } as ServiceConfig}
+        open={true}
+        onOpenChange={vi.fn()}
+      />,
+    )
+
+    const execute = screen.getByRole('button', { name: /execute teardown/i })
+    const token = screen.getByLabelText(/fastly token with the/i)
+    await user.type(token, '   ')
+    expect(execute).toBeDisabled()
+
+    await user.click(screen.getByRole('switch', { name: /remove request logging/i }))
+    await user.click(screen.getByRole('switch', { name: /remove real user monitoring/i }))
+    await user.click(screen.getByRole('switch', { name: /purge local database and cache/i }))
+    expect(execute).toBeDisabled()
+  })
+
+  test('TeardownDialog hides the CDN proxy and local-cache rows in Cloud, which has neither', () => {
+    setCloudModeRuntime(true)
+    try {
+      render(
+        <TeardownDialog
+          service={{ service_id: 'test-svc', name: 'Test Service', rum_enabled: true } as ServiceConfig}
+          open={true}
+          onOpenChange={vi.fn()}
+        />,
+      )
+      expect(screen.queryByText(/Delete CDN VCL proxy service/i)).toBeNull()
+      expect(screen.queryByText(/Purge local database and cache/i)).toBeNull()
+      expect(screen.getByText(/Delete Fastly logging endpoint/i)).toBeDefined()
+    } finally {
+      setCloudModeRuntime(false)
+    }
+  })
+
+})
+
+describe('SEC-22 Item #6 — ProvisionWizard generated flags & collision-retry signaling', () => {
+  it('marks fos_bucket_generated and cdn_domain_generated true on validate defaults and sends them in runDeploy', () => {
+    let current = { ...INITIAL_CONFIG }
+    const setConfig = vi.fn((updater: (prev: typeof INITIAL_CONFIG) => typeof INITIAL_CONFIG) => {
+      current = updater(current)
+    })
+    const onSuccess = buildValidateOnSuccess({
+      token: 'tok',
+      setTokenInfo: vi.fn(),
+      setConfig,
+      setStep: vi.fn(),
+      mode: 'provision',
+    })
+    onSuccess({
+      service_name: 'Acme Store',
+      defaults: {
+        endpoint_name: 'Fastly Object Storage Logs',
+        fos_region: 'us-east-1',
+        fos_bucket_name: 'fla-0123456789abcdef01234567',
+        cdn_prefix: 'fla-fedcba9876543210fedcba98',
+      },
+    } as never)
+
+    expect(current.fos_bucket_generated).toBe(true)
+    expect(current.cdn_domain_generated).toBe(true)
+
+    const start = vi.fn()
+    runDeploy({
+      token: 'tok',
+      selectedService: { id: 'svc-1', name: 'Acme Store' } as never,
+      config: current,
+      setIsDeploying: vi.fn(),
+      start,
+    })
+    expect(start).toHaveBeenCalledWith(
+      '/api/provision/execute',
+      expect.objectContaining({
+        bucket_generated: true,
+        cdn_domain_generated: true,
+      }),
+    )
+  })
+
+  it('keeps fos_bucket_name read-only and clears cdn_domain_generated to false when user edits CDN prefix in StorageStep', () => {
+    let latestConfig = {
+      ...INITIAL_CONFIG,
+      logging_enabled: true,
+      fos_bucket_name: 'fla-0123456789abcdef01234567',
+      fos_bucket_generated: true,
+      cdn_prefix: 'fla-fedcba9876543210fedcba98',
+      cdn_domain_generated: true,
+    }
+    const setConfig = vi.fn((next: typeof latestConfig) => {
+      latestConfig = next
+    })
+    const makeState = () =>
+      makeFooterState({
+        step: 'storage',
+        checkDomain: vi.fn(),
+        setConfig,
+        domainMessage: '',
+        config: latestConfig,
+      } as Partial<WizardState>)
+
+    renderWithQuery(<StorageStep s={makeState()} />)
+    expect(screen.getByTestId('provision-bucket-readonly')).toHaveTextContent('fla-0123456789abcdef01234567')
+    expect(screen.queryByDisplayValue('fla-0123456789abcdef01234567')).not.toBeInTheDocument()
+
+    const cdnInput = screen.getByDisplayValue('fla-fedcba9876543210fedcba98')
+    fireEvent.change(cdnInput, { target: { value: 'my-custom-cdn' } })
+    expect(latestConfig.cdn_prefix).toBe('my-custom-cdn')
+    expect(latestConfig.cdn_domain_generated).toBe(false)
+
+    const start = vi.fn()
+    runDeploy({
+      token: 'tok',
+      selectedService: { id: 'svc-1', name: 'Acme Store' } as never,
+      config: latestConfig,
+      setIsDeploying: vi.fn(),
+      start,
+    })
+    expect(start).toHaveBeenCalledWith(
+      '/api/provision/execute',
+      expect.objectContaining({
+        bucket_generated: true,
+        cdn_domain_generated: false,
+      }),
+    )
+  })
+})
+
+test('LogSettingsModal shows Save & View Terraform for terraform storage_mode and opens ServiceTerraformDialog on done', async () => {
+  const user = userEvent.setup()
+  resetState()
+  sseState.status = 'idle'
+  mockStart.mockClear()
+
+  vi.spyOn(apiLib.client, 'GET').mockImplementation(async (url: string) => {
+    if (url.includes('/api/log-fields/catalog')) {
+      return getOk({ groups: [{ id: 'core', label: 'Core', fields: ['ip'] }], fields: [{ id: 'ip', label: 'IP', group: 'core', is_custom: false }], presets: {} })
+    }
+    return getOk({ log_fields: { groups: ['core'], field_overrides: {}, custom_fields: [] }, period: 60, sample_rate: 100, edge_only: true, custom_condition: '' })
+  })
+  server.use(
+    http.get(`${API_BASE}/api/services/:service_id/terraform/preview`, () =>
+      HttpResponse.json({ instructions: '# Service TF guide', 'logging_service.tf.json': '{"resource":{}}' }),
+    ),
+  )
+
+  const tfService = { service_id: 'svc-tf-modal', name: 'TF Modal Service', storage_mode: 'terraform', fos_bucket: 'fla-0123456789abcdef01234567' } as unknown as ServiceConfig
+  const qc = createTestQueryClient()
+  const { rerender } = renderWithQuery(
+    <LogSettingsModal service={tfService} open={true} onOpenChange={vi.fn()} />,
+    { queryClient: qc },
+  )
+
+  await waitFor(() => expect(screen.getByText('1. Standard Fields')).toBeInTheDocument())
+  await user.click(screen.getByRole('button', { name: /Next Step/i }))
+  await waitFor(() => expect(screen.getByText('Define Custom Log Fields')).toBeInTheDocument())
+  await user.click(screen.getByRole('button', { name: /Next Step/i }))
+  await waitFor(() => expect(screen.getByText('Review Log Configuration Changes')).toBeInTheDocument())
+
+  const saveTfBtn = screen.getByRole('button', { name: /Save & View Terraform/i })
+  expect(saveTfBtn).toBeEnabled()
+  await user.click(saveTfBtn)
+  await waitFor(() => expect(mockStart).toHaveBeenCalledTimes(1))
+
+  sseState.status = 'done'
+  sseState.isDone = true
+  rerender(<LogSettingsModal service={tfService} open={true} onOpenChange={vi.fn()} />)
+
+  const viewTfBtn = await screen.findByRole('button', { name: /^View Terraform$/i })
+  await user.click(viewTfBtn)
+  expect(await screen.findByText(/Terraform Configuration — TF Modal Service/i)).toBeInTheDocument()
+  expect(await screen.findByText(/# Service TF guide/)).toBeInTheDocument()
 })

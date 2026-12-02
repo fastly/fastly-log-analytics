@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import re
 import threading
 from collections.abc import Callable
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from backend.utils.bounded_cache import BoundedTTLCache
@@ -16,6 +17,9 @@ from backend.utils.bounded_cache import CacheRegistry as _CacheRegistry
 logger = logging.getLogger(__name__)
 
 CACHE_FILE = "cache/pop_locations.json"
+_BUNDLED_FILE = Path(__file__).resolve().parents[2] / "catalog_data" / "pop_locations.json"
+POP_DATA_SOURCE = "bundled_fastly_pop_coordinates"
+POP_DATA_VERSION = "2026-11"
 
 _DEFAULT_POP_COORDS: dict[str, tuple[float, float]] = {
     "SJC": (37.3382, -121.8863),
@@ -35,7 +39,7 @@ _CacheRegistry.register("utils.pop_utils._lat_lon_cache", _lat_lon_cache)
 _CacheRegistry.register("utils.pop_utils._loc_cache", _loc_cache)
 
 
-def fetch_pop_locations(api_key: str) -> bool:
+def fetch_pop_locations(api_key: str, service_id: str | None = None) -> bool:
     """Fetch Fastly POP locations using the provided token and cache them.
     Returns True if successful.
     """
@@ -46,9 +50,23 @@ def fetch_pop_locations(api_key: str) -> bool:
         from backend.core.fastly.client import fastly
 
         pops = fastly("GET", "/datacenters", token=api_key)
-        os.makedirs(os.path.dirname(CACHE_FILE), exist_ok=True)
-        with open(CACHE_FILE, "w") as f:
-            json.dump(pops, f)
+        if service_id:
+            from backend.utils.router_utils import mutate_service_config
+
+            mutate_service_config(
+                service_id,
+                lambda config: config.update(
+                    {
+                        "pop_locations_overlay": {
+                            "source": "fastly_datacenters_api",
+                            "version": datetime.now(UTC).isoformat(),
+                            "pops": pops,
+                        }
+                    }
+                ),
+            )
+        else:
+            return False
         return True
     except Exception:
         logger.warning("POP fetch failed", exc_info=True)
@@ -56,21 +74,37 @@ def fetch_pop_locations(api_key: str) -> bool:
 
 
 def get_pop_locations():
-    """Return cached POP locations if available, else empty list."""
-    if os.path.exists(CACHE_FILE):
-        try:
-            with open(CACHE_FILE) as f:
-                return json.load(f)
-        except Exception:
-            logger.debug("get_pop_locations: step failed (ignored)", exc_info=True)
-    return []
+    """Return the canonical bundled POP rows with an optional refreshed overlay."""
+    bundled = json.loads(_BUNDLED_FILE.read_text())
+    by_code = {
+        str(code).upper(): {
+            "code": str(code).upper(),
+            "name": str(code).upper(),
+            "coordinates": {"latitude": coords[0], "longitude": coords[1]},
+        }
+        for code, coords in bundled.items()
+        if isinstance(coords, list) and len(coords) == 2
+    }
+    try:
+        from backend import config as svcconfig
+
+        overlays = [
+            config.get("pop_locations_overlay")
+            for config in svcconfig.list_configs()
+            if isinstance(config.get("pop_locations_overlay"), dict)
+        ]
+        latest = max(overlays, key=lambda overlay: str(overlay.get("version") or ""), default=None)
+        refreshed = latest.get("pops") if latest else []
+        for pop in refreshed if isinstance(refreshed, list) else []:
+            if isinstance(pop, dict) and pop.get("code"):
+                by_code[str(pop["code"]).upper()] = pop
+    except Exception:
+        logger.debug("get_pop_locations: durable overlay unavailable", exc_info=True)
+    return [by_code[code] for code in sorted(by_code)]
 
 
 def _load_mtime_cached(slot: str, lock: threading.Lock, builder: Callable[[list[Any]], dict]) -> dict:
-    try:
-        mtime_ns = os.stat(CACHE_FILE).st_mtime_ns
-    except FileNotFoundError:
-        return {}
+    mtime_ns = _BUNDLED_FILE.stat().st_mtime_ns
 
     cache_obj = globals()[slot]
     if isinstance(cache_obj, (BoundedTTLCache, dict)):
@@ -266,3 +300,6 @@ def resolve_pop_geo_fallback(
             clean_edge_meta_str(loc.get("country")).upper(),
         )
     return "", "", ""
+
+
+from backend.core.fos_client import _get_dma_map as _get_dma_map  # noqa: E402, F401

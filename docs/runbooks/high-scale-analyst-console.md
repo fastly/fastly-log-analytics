@@ -1,6 +1,6 @@
-# High-scale analyst SQL console: least-privilege ClickHouse identities
+# Analyst SQL console: least-privilege ClickHouse identities
 
-On a high-scale deployment the free-form SQL console (`POST /api/query`) runs on ClickHouse. Analysts are an
+The free-form SQL console (`POST /api/query`) runs on ClickHouse. Analysts are an
 adversary in this repo's trust model, so their SQL never runs as the application's ClickHouse user.
 
 ## How the boundary is enforced
@@ -12,7 +12,7 @@ ClickHouse users, `masked` (for invites with `mask_ips`) and `raw`, and each use
 
 | Control | What it does |
 |---|---|
-| Reads only its own three **views** (`request_facts`, `rum_vitals_facts`, `rum_error_facts`) | The users have `GRANT SELECT` on those views and nothing else: no base table, no publication table, no other identity's views, no `system.query_log` / `system.users`, no `remote()` / `url()` / `file()` / `s3()` sources, no inserts, no DDL. |
+| Reads only its own three **views** (`request_facts`, `rum_vitals_facts`, `rum_error_facts`) | The users have `GRANT SELECT` on those views and nothing else: no base table, no publication table, no other identity's views, no `system.query_log` / `system.users`, no direct `remote()` / `url()` / `file()` / user-supplied `s3()` table functions, no inserts, no DDL. Auxiliary views (`slo_burn_5m`, `slo_burn_hourly`) run on `high_scale_service.client` with server-injected `additional_table_filters`; unmasked sessions (`mask_ips = false`) may also query server-scoped `archive_logs` (`archive_view.sql`, reading up to 100 live PostgreSQL `high_scale_archive_manifests` stems with explicit Parquet types), whereas masked sessions are blocked from `archive_logs` (`ConsoleUnavailableError`). |
 | Views fix the service and the publication fence | Each view is `WHERE service_id = '<svc>'` plus the visible-batch fence and runs with `SQL SECURITY DEFINER`, so the identity never needs access to the base tables. No query text and no `SETTINGS` clause can reach another service. |
 | Masked views redact in the data | In the `masked` views `client_ip` and every `custom_fields` / `cmcd` key in `ip`, `client_ip`, `ip_address`, `remote_addr`, `cookie_session`, `cid`, `client_id` read `'[redacted]'` (empty stays empty). The data never leaves ClickHouse unmasked, so `replaceAll(client_ip, ...)`, `substring`, `reverse`, `extract`, `mapValues(custom_fields)` and every other string trick return only redacted text. The masked user has no grant on the raw view. |
 | Settings profile `fla_console_ro` | `readonly = 1`; memory, threads and timeout are capped with `MAX`; per-user memory (2 GiB) and result size (64 MiB) ceilings cannot be changed. Only the settings the client sends are `CHANGEABLE_IN_READONLY`. |

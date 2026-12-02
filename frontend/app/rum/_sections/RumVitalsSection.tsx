@@ -1,12 +1,78 @@
 'use client'
 
 import React from 'react'
-import { Activity, Cpu, Eye, Monitor, PieChart, ShieldAlert, TrendingUp } from 'lucide-react'
+import { Activity, Clock, Cpu, Eye, Gauge, HelpCircle, Monitor, PieChart, ShieldAlert, TrendingUp } from 'lucide-react'
 import { AnalyticsCard, TimeSeriesChart } from '@/components/AnalyticsCard'
 import { PlotlyChart } from '@/components/PlotlyChart'
+import { Button } from '@/components/ui/button'
+import { HelpDialog } from '@/components/ui/confirm-dialog'
 import { CHART_COLORS, formatCount, formatDate } from '@/lib/utils'
 import type { components } from '@/types/api'
 import type { RumAnalytics } from './RumStatusSection'
+import {
+  BeaconsOverTimeHelp,
+  BrowserDistributionHelp,
+  ClsHelp,
+  DeviceDistributionHelp,
+  FcpHelp,
+  InpHelp,
+  InteractionsHelp,
+  JsErrorRateTrendHelp,
+  JsErrorsKpiHelp,
+  LcpHelp,
+  OsDistributionHelp,
+  PageviewsHelp,
+  TotalBeaconsHelp,
+  TtfbVitalHelp,
+  WebVitalsTrendHelp,
+} from './RumHelp'
+
+function RumKpiTile({
+  label,
+  value,
+  textClass,
+  bgClass,
+  Icon,
+  helpContent,
+}: {
+  label: string
+  value: number
+  textClass: string
+  bgClass: string
+  Icon: React.ComponentType<{ className?: string }>
+  helpContent: React.ReactNode
+}) {
+  const [isHelpOpen, setIsHelpOpen] = React.useState(false)
+  return (
+    <div className="bg-background/40 backdrop-blur-md border border-muted/50 rounded-xl p-4 flex items-center justify-between shadow-sm">
+      <div className="space-y-1">
+        <div className="flex items-center gap-1">
+          <p className="text-xs text-muted-foreground font-semibold uppercase tracking-wider">{label}</p>
+          <Button
+            variant="ghost"
+            size="icon"
+            aria-label={`About ${label}`}
+            className="h-6 w-6 text-muted-foreground hover:text-foreground"
+            onClick={() => setIsHelpOpen(true)}
+          >
+            <HelpCircle className="h-3.5 w-3.5" />
+          </Button>
+        </div>
+        <p className={`text-2xl font-extrabold ${textClass}`}>{formatCount(value)}</p>
+      </div>
+      <div className={`p-2.5 ${bgClass} rounded-lg`}><Icon className={`h-5 w-5 ${textClass}`} /></div>
+      <HelpDialog
+        open={isHelpOpen}
+        onOpenChange={setIsHelpOpen}
+        title={label}
+        icon={<Icon className={`h-5 w-5 ${textClass}`} />}
+        size="xl"
+      >
+        {helpContent}
+      </HelpDialog>
+    </div>
+  )
+}
 
 export type RumCwvDistribution = components['schemas']['RumCwvDistribution']
 
@@ -75,8 +141,14 @@ export function RumVitalsTopSection({
     () => [
       { x: formattedTimestamps, y: analytics.trends?.lcp || [], name: 'LCP (s)', type: 'scatter' as const, mode: 'lines+markers' as const, line: { color: CHART_COLORS.success } },
       { x: formattedTimestamps, y: analytics.trends?.cls || [], name: 'CLS', type: 'scatter' as const, mode: 'lines+markers' as const, line: { color: CHART_COLORS.info } },
+      ...((analytics.trends?.fcp || []).some((v) => v != null)
+        ? [{ x: formattedTimestamps, y: analytics.trends?.fcp || [], name: 'FCP (s)', type: 'scatter' as const, mode: 'lines+markers' as const, line: { color: CHART_COLORS.warning } }]
+        : []),
+      ...((analytics.trends?.ttfb || []).some((v) => v != null)
+        ? [{ x: formattedTimestamps, y: analytics.trends?.ttfb || [], name: 'TTFB (s)', type: 'scatter' as const, mode: 'lines+markers' as const, line: { color: '#8b5cf6' } }]
+        : []),
     ],
-    [formattedTimestamps, analytics.trends?.lcp, analytics.trends?.cls],
+    [formattedTimestamps, analytics.trends?.lcp, analytics.trends?.cls, analytics.trends?.fcp, analytics.trends?.ttfb],
   )
 
   const errorRateTrendData = React.useMemo(
@@ -91,32 +163,61 @@ export function RumVitalsTopSection({
     <>
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         {[
-          { label: 'Total Beacons', value: analytics.beacon_count ?? 0, textClass: 'text-blue-500', bgClass: 'bg-blue-500/10', Icon: Activity },
-          { label: 'Pageviews', value: analytics.pageview_count ?? 0, textClass: 'text-emerald-500', bgClass: 'bg-emerald-500/10', Icon: Eye },
-          { label: 'Interactions', value: analytics.interaction_count ?? 0, textClass: 'text-amber-500', bgClass: 'bg-amber-500/10', Icon: Cpu },
-          { label: 'JavaScript Errors', value: analytics.error_count ?? 0, textClass: 'text-rose-500', bgClass: 'bg-rose-500/10', Icon: ShieldAlert },
-        ].map(({ label, value, textClass, bgClass, Icon }) => (
-          <div key={label} className="bg-background/40 backdrop-blur-md border border-muted/50 rounded-xl p-4 flex items-center justify-between shadow-sm">
-            <div className="space-y-1">
-              <p className="text-xs text-muted-foreground font-semibold uppercase tracking-wider">{label}</p>
-              <p className={`text-2xl font-extrabold ${textClass}`}>{formatCount(value)}</p>
-            </div>
-            <div className={`p-2.5 ${bgClass} rounded-lg`}><Icon className={`h-5 w-5 ${textClass}`} /></div>
-          </div>
+          { label: 'Total Beacons', value: analytics.beacon_count ?? 0, textClass: 'text-blue-500', bgClass: 'bg-blue-500/10', Icon: Activity, helpContent: <TotalBeaconsHelp /> },
+          { label: 'Pageviews', value: analytics.pageview_count ?? 0, textClass: 'text-emerald-500', bgClass: 'bg-emerald-500/10', Icon: Eye, helpContent: <PageviewsHelp /> },
+          { label: 'Interactions', value: analytics.interaction_count ?? 0, textClass: 'text-amber-500', bgClass: 'bg-amber-500/10', Icon: Cpu, helpContent: <InteractionsHelp /> },
+          { label: 'JavaScript Errors', value: analytics.error_count ?? 0, textClass: 'text-rose-500', bgClass: 'bg-rose-500/10', Icon: ShieldAlert, helpContent: <JsErrorsKpiHelp /> },
+        ].map(({ label, value, textClass, bgClass, Icon, helpContent }) => (
+          <RumKpiTile
+            key={label}
+            label={label}
+            value={value}
+            textClass={textClass}
+            bgClass={bgClass}
+            Icon={Icon}
+            helpContent={helpContent}
+          />
         ))}
       </div>
+      {analytics.estimated === true && (
+        <p className="text-xs text-muted-foreground">
+          Counts are estimates: this window includes sampled sessions, so each beacon is scaled up by its sample rate.
+        </p>
+      )}
 
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
         {[
-          { title: 'Largest Contentful Paint (LCP)', Icon: Activity, vital: analytics.vitals.lcp, good: 2.5, poor: 4.0, unit: 's' },
-          { title: 'Cumulative Layout Shift (CLS)', Icon: Cpu, vital: analytics.vitals.cls, good: 0.1, poor: 0.25, unit: '' },
-          { title: 'Interaction to Next Paint (INP)', Icon: Monitor, vital: analytics.vitals.inp, good: 200, poor: 500, unit: 'ms' },
-        ].map(({ title, Icon, vital, good, poor, unit }) => {
+          { title: 'Largest Contentful Paint (LCP)', Icon: Activity, vital: analytics.vitals.lcp, good: 2.5, poor: 4.0, unit: 's', helpContent: <LcpHelp /> },
+          { title: 'Cumulative Layout Shift (CLS)', Icon: Cpu, vital: analytics.vitals.cls, good: 0.1, poor: 0.25, unit: '', helpContent: <ClsHelp /> },
+          { title: 'Interaction to Next Paint (INP)', Icon: Monitor, vital: analytics.vitals.inp, good: 200, poor: 500, unit: 'ms', helpContent: <InpHelp /> },
+          {
+            title: 'First Contentful Paint (FCP)',
+            Icon: Clock,
+            vital: analytics.vitals.fcp ?? { p75: analytics.vitals.fid?.fcp ?? null, distribution: { good: 0, needs_improvement: 0, poor: 0 } },
+            good: 1.8,
+            poor: 3.0,
+            unit: 's',
+            helpContent: <FcpHelp />,
+          },
+          {
+            title: 'Time to First Byte (TTFB)',
+            Icon: Gauge,
+            vital: analytics.vitals.ttfb ?? { p75: analytics.vitals.fid?.ttfb ?? null, distribution: { good: 0, needs_improvement: 0, poor: 0 } },
+            good: 0.8,
+            poor: 1.8,
+            unit: 's',
+            helpContent: <TtfbVitalHelp />,
+          },
+        ].map(({ title, Icon, vital, good, poor, unit, helpContent }) => {
           const colors = getThresholdColors(vital.p75, good, poor)
           const formatted = vital.p75 != null ? `${vital.p75.toFixed(2)}${unit}` : '—'
           return (
             <AnalyticsCard
-              key={title} title={<span className={colors.text}>{title}</span>} icon={<Icon className={colors.text} />}
+              key={title}
+              title={<span className={colors.text}>{title}</span>}
+              helpTitle={title}
+              helpContent={helpContent}
+              icon={<Icon className={colors.text} />}
               headerAction={<span className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider ${colors.bg} ${colors.text}`}>{colors.label}</span>}
             >
               <div className="space-y-2">
@@ -130,10 +231,10 @@ export function RumVitalsTopSection({
       </div>
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-        <AnalyticsCard title="Web Vitals Trend" icon={<TrendingUp />}>
+        <AnalyticsCard title="Web Vitals Trend" icon={<TrendingUp />} helpContent={<WebVitalsTrendHelp />}>
           <TimeSeriesChart data={webVitalsTrendData} layout={TREND_CHART_LAYOUT} startTime={startTime} endTime={endTime} timezone={timezone} height={250} />
         </AnalyticsCard>
-        <AnalyticsCard title="JS Error Rate Trend" icon={<TrendingUp className="text-rose-500" />}>
+        <AnalyticsCard title="JS Error Rate Trend" icon={<TrendingUp className="text-rose-500" />} helpContent={<JsErrorRateTrendHelp />}>
           <TimeSeriesChart data={errorRateTrendData} layout={TREND_CHART_LAYOUT} startTime={startTime} endTime={endTime} timezone={timezone} height={250} />
         </AnalyticsCard>
       </div>
@@ -174,18 +275,18 @@ export function RumEnvironmentAndBeaconsSection({
     <>
       <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
         {[
-          { title: 'Browser Distribution', data: browserPieData, a11yTitle: 'Browser Distribution Donut Chart' },
-          { title: 'OS Distribution', data: osPieData, a11yTitle: 'OS Distribution Donut Chart' },
-          { title: 'Device Distribution', data: devicePieData, a11yTitle: 'Device Distribution Donut Chart' },
-        ].map(({ title, data, a11yTitle }) => (
-          <AnalyticsCard key={title} title={title} icon={<PieChart />}>
+          { title: 'Browser Distribution', data: browserPieData, a11yTitle: 'Browser Distribution Donut Chart', helpContent: <BrowserDistributionHelp /> },
+          { title: 'OS Distribution', data: osPieData, a11yTitle: 'OS Distribution Donut Chart', helpContent: <OsDistributionHelp /> },
+          { title: 'Device Distribution', data: devicePieData, a11yTitle: 'Device Distribution Donut Chart', helpContent: <DeviceDistributionHelp /> },
+        ].map(({ title, data, a11yTitle, helpContent }) => (
+          <AnalyticsCard key={title} title={title} icon={<PieChart />} helpContent={helpContent}>
             <PlotlyChart data={data} layout={DONUT_CHART_LAYOUT} a11yTitle={a11yTitle} />
           </AnalyticsCard>
         ))}
       </div>
 
       <div className="mb-6">
-        <AnalyticsCard title="Beacons Over Time" icon={<Activity className="text-primary" />}>
+        <AnalyticsCard title="Beacons Over Time" icon={<Activity className="text-primary" />} helpContent={<BeaconsOverTimeHelp />}>
           <TimeSeriesChart data={beaconsOverTimeData} layout={STACKED_BAR_LAYOUT} startTime={startTime} endTime={endTime} timezone={timezone} height={250} />
         </AnalyticsCard>
       </div>

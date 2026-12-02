@@ -2,10 +2,11 @@
 
 **Qualification status:** the current initial sustained qualification goal is **1M request events/sec**, with 30 days of full request-level history, two active dashboard users and a five-user stress case. Higher burst rates remain qualification proposals. The 2M/5M rates and topology/replay figures below are earlier design objectives and mixed measurement/model inputs, not demonstrated production capacity. Small stage tests and passing correctness tests do not qualify target-scale ingest, query latency, availability or recovery. No target-scale traffic run or infrastructure change is authorized by these goals.
 
-The high-scale data plane must sustain 2M request events/sec, absorb 5M/sec
-bursts for five and thirty minutes, sustain 500k RUM events/sec, and absorb
-1M/sec RUM bursts without dropping data. Overload increases lag and backlog;
-it never silently samples or discards events.
+The current qualification goal is for the High-Scale data plane to sustain 1M
+request events/sec without dropping data. Earlier 2M sustained, 5M burst, 500k
+RUM sustained, and 1M RUM burst figures remain modelled design objectives, not
+qualified production capacity. Overload must increase lag and backlog rather
+than silently sampling or discarding events.
 
 The replacement-instance target is ingest acceptance within two minutes and
 usable triage for the latest 24 hours within 15 minutes. The 15-minute target
@@ -83,6 +84,28 @@ payload and publishes the rows that pass `row_matches_serving_domain` under a
 distinct batch id (`{manifest_id}:{sibling}`), before acknowledging the source.
 Retained archive `raw_json` preserves the original beacon; repair, if ever needed, must be scoped and duplicate-checked, never a cursor reset.
 
+### Publication failures after the archive commit
+
+When a ClickHouse fact, sibling or derived publication fails after the archive
+manifest reached `manifest_committed`, the sources are bound to that manifest
+(`status='archived'`, `archive_manifest_id` set, no owner or lease) instead of
+returning to `discovered`. Discovery treats them as already handled, and raw
+deletion waits for `acknowledged`. Each worker loop then retries bound manifests
+every `HIGH_SCALE_PUBLICATION_RETRY_INTERVAL_SECONDS` (default 30), at most
+`HIGH_SCALE_PUBLICATION_RETRY_LIMIT` (default 4) per service. A retry leases the
+manifest's sources and reads the checksum-verified artifact. It re-decodes each
+archived line at its original ordinal, so the rows still match the manifest's
+canonical digest. Then it publishes under the original batch ids and generation
+(`{manifest_id}`, `{manifest_id}:cmcd`, `{manifest_id}:{domain}_aggregate`, the
+sibling id and so on) and acknowledges the sources. The raw object does not need
+to exist. The NGWAF bot lookup made at ingest is stored in each request row's
+`_ngwaf_enrichment` archive column and replayed, so a retried batch matches its
+pending digest even after `ngwaf_bots` changes. A failed retry keeps the binding
+and backs off exponentially, up to an hour per manifest. An artifact that cannot
+be read or re-decoded returns the sources to `discovered` with `last_error`
+naming the manifest, and the worker logs `archive publication retry cannot read
+archive`.
+
 ### Diagnose mixed RUM archives before repairing them
 
 The claimed domain describes source ownership, not every archived row's kind.
@@ -118,8 +141,8 @@ vitals.
 The portable production profile uses two ClickHouse replicas per shard and
 three Keeper members. Development profiles may use one replica and a reduced
 Keeper topology, but must not claim production availability. Per-service
-fairness guarantees minimum progress while allowing idle capacity to be
-borrowed by active services.
+fairness is intended to guarantee minimum progress while allowing idle capacity
+to be borrowed by active services.
 
 ## Stage Breakdown & Ingest Capacity (illustrative)
 
@@ -150,7 +173,7 @@ The figures in this section are illustrative inputs from small test runs plus mo
 - **Contention Factor:** 6 replicas achieved only ~3x scaling of a single replica (4.5–6.25 obj/s vs 10.6 obj/s theoretical), losing ~40–55% of capacity to claim contention on unpartitioned cursors.
 - **Direction:** per-partition cursors under a single owner epoch are intended to reduce claim collisions; the cursor tables are `high_scale_source_cursors` and `high_scale_partition_cursors` (see `backend/high_scale/postgres_control/`).
 
-### 4. Sizing for 2M Events/sec Target
+### 4. Earlier 2M Events/sec Design Objective
 
 - At 10s log period and ~100 rows/object: 20,000 objects/sec across edge POPs = 400 pages/sec (at 50 objects/page).
 - Worker fleet: ~150–200 worker cores running independent key-range partitioned loops.
@@ -169,28 +192,28 @@ Model projections across worker fleet sizes with partitioned key-range cursors u
 | **100** | 100 Partitions | 10,000–12,000 obj/s | 1.0M–1.2M rows/s | <1.5% | Half-scale production tier; amortized archive overhead |
 | **200** | 200 Partitions | 20,000–24,000 obj/s | **2.0M–2.4M rows/s** | <3.0% | Modeled 2M RPS target (not demonstrated) |
 
-### 6. ClickHouse Node Topology Sweep Table
+### 6. Modelled ClickHouse Node Topology Table
 
 Topology scaling and block ingestion behavior using the `deploy/chart/clickhouse/` Helm chart:
 
-| Topology | Shards x Replicas | Ingest Capacity (blocks/s) | Max Sustained RPS | Dedup Engine & Window | Active Parts per Day Partition |
+| Topology | Shards x Replicas | Modelled Ingest Capacity (blocks/s) | Modelled Max Sustained RPS | Dedup Engine & Window | Active Parts per Day Partition |
 |---|---|---|---|---|---|
 | **Single Node** | 1 x 1 (Dev) | ~100 blocks/s | ~100k–250k RPS | `MergeTree` local dedup (1,000 blocks) | 20–45 (compaction delay risk under load) |
 | **Small HA** | 1 x 2 | ~250 blocks/s | ~500k RPS | `ReplicatedMergeTree` + 3 Keeper | 10–25 |
 | **Standard Production** | **2 x 2** | **400–800 blocks/s** | **2.0M–2.5M RPS** | `ReplicatedMergeTree` + 3 Keeper (`10,000` blocks, `86,400s`) | **5–12** (optimal merge speed, 0 throttle) |
 | **Peak Burst** | 4 x 2 | 1,600–2,500 blocks/s | 5.0M+ RPS | `ReplicatedMergeTree` + 3 Keeper (`20,000` blocks, `86,400s`) | 4–8 |
 
-### 7. Replay Qualification Arithmetic (256M Events/sec Target)
+### 7. Replay Qualification Arithmetic (128M Events/sec Goal)
 
 Per ADR-21 §Recovery Capacity:
 
 1. **Recovery Target:** Usable triage for the latest 24 hours within 15 minutes (900 seconds) after volume loss.
 2. **Event Math:**
-   - At 2,000,000 RPS sustained, a 24-hour window holds $2{,}000{,}000 \times 86{,}400 = 172.8\text{ Billion events}$.
-   - Minimum raw replay rate required before live reservation: $\frac{172.8\text{B}}{900\text{s}} = 192{,}000{,}000\text{ events/sec}$.
-   - Reserving **25% live-ingest capacity** during recovery: $\frac{192{,}000{,}000}{0.75} = \mathbf{256{,}000{,}000\text{ events/sec}}$ qualification target.
+   - At the 1,000,000 RPS sustained qualification goal, a 24-hour window holds $1{,}000{,}000 \times 86{,}400 = 86.4\text{ Billion events}$.
+   - Minimum raw replay rate required before live reservation: $\frac{86.4\text{B}}{900\text{s}} = 96{,}000{,}000\text{ events/sec}$.
+   - Reserving **25% live-ingest capacity** during recovery: $\frac{96{,}000{,}000}{0.75} = \mathbf{128{,}000{,}000\text{ events/sec}}$ qualification goal.
 3. **Stage-by-Stage Qualification:**
-   - **Archive Read:** Batch manifest Parquet files (50–100 sources per manifest, 5k–100k events per artifact) require reading ~2,560 to 51,200 artifacts/sec. At ~50 bytes/event compressed Parquet, aggregate FOS read bandwidth required across the replay worker pool is $\approx 12.8\text{ GB/s}$, distributed over parallel HTTP/S3 GET connections.
+   - **Archive Read:** Batch manifest Parquet files (50–100 sources per manifest, 5k–100k events per artifact) require reading ~1,280 to 25,600 artifacts/sec. At ~50 bytes/event compressed Parquet, aggregate FOS read bandwidth required across the replay worker pool is $\approx 6.4\text{ GB/s}$, distributed over parallel HTTP/S3 GET connections.
    - **Decode & Streaming:** Arrow IPC streaming directly converts Parquet columnar chunks into ClickHouse native block protocol without intermediate row-by-row Python dictionary instantiation.
-   - **ClickHouse Bulk Ingestion:** Distributed across a 2-shard ClickHouse cluster with `max_insert_block_size=1048576`, achieving up to 150M–300M rows/sec bulk ingest during dedicated replay mode.
-   - **Live Ingest Protection:** 25% CPU core and database connection pool reservation guarantees that ongoing real-time edge log ingestion experiences zero dropped packets or added lag during full 24h replay sweeps.
+   - **ClickHouse Bulk Ingestion:** The model assumes a 2-shard ClickHouse cluster with `max_insert_block_size=1048576` can reach 150M–300M rows/sec during dedicated replay mode. Qualification must measure this stage.
+   - **Live Ingest Protection:** The model reserves 25% of CPU cores and database connections for live ingest. Qualification must verify that replay causes no dropped events or added ingest lag.

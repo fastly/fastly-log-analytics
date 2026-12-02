@@ -9,7 +9,7 @@ import { client, queryKeys, unwrapClient } from '@/lib/api'
 import { useBootstrapPending } from '@/hooks/useBootstrap'
 import { useDeferredDeleteWithUndo } from '@/hooks/useSSE'
 import { useFilterStore, useServiceStore } from '@/stores/filterStore'
-import type { FilterPill } from '@/types/api'
+import type { FilterMode, FilterPill } from '@/types/api'
 import type { components } from '@/types/api.generated'
 import { Button } from '@/components/ui/button'
 import {
@@ -43,7 +43,7 @@ export type SavedView = components['schemas']['SavedViewRecord']
 export interface SavedViewStoreSnapshot {
   edgeOnly: boolean
   compareMode: boolean
-  addFilter: (column: string, value: string, mode: 'include' | 'exclude') => void
+  addFilter: (column: string, value: string, mode: FilterMode) => void
   clearFilters: () => void
   setRange: (start: string, end: string) => void
   setRelativeRange: (label: string, start: string, end: string) => void

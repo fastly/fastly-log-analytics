@@ -6,6 +6,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from backend.core.product_role import ProductRole
 from backend.models.common.base import OkResponse, PassthroughModel, WireSafeModel
 
 # ── Share-Admin Models (folded from share_admin.py) ───────────────────────────
@@ -42,6 +43,7 @@ class ShareLoginResponse(OkResponse):
     # frontend never reads it — auth rides entirely on the cookie.
     name: str
     email: str
+    role: ProductRole
     tos_pending: bool
     tos: TosDocument | None = None
     service_ids: list[str] = []
@@ -117,6 +119,7 @@ class InvitePayload(BaseModel):
     duration_hours: int | None = Field(default=24)
     ip_whitelist: str | None = None
     service_ids: list[str] = Field(default_factory=list)
+    role: str | None = None
     pii_policy: PiiPolicyPayload | None = None
     query_window_hours: int | None = None
     query_start_time: str | None = None
@@ -201,6 +204,7 @@ class InviteRecord(PassthroughModel):
     email: str | None = None
     expires_at: str | None = None
     ip_whitelist: str | None = None
+    role: ProductRole | None = None
     pii_policy: PiiPolicyPayload | None = None
     query_window_hours: int | None = None
     query_start_time: str | None = None
@@ -244,6 +248,7 @@ class ShareSessionRecord(PassthroughModel):
     query_end_time: str | None
     login_time: str
     last_active_time: str
+    role: ProductRole
     last_activity: str | None
     tos_pending: bool
     service_ids: list[str]
@@ -368,12 +373,6 @@ class WordphraseResponse(PassthroughModel):
 
 class ShareInvitesResponse(PassthroughModel):
     invites: list[InviteRecord] | None = None
-
-
-class PasscodeRegenerateResponse(PassthroughModel):
-    ok: bool | None = None
-    invite_id: str | None = None
-    passcode: str | None = None
 
 
 class ShareTosPayload(BaseModel):

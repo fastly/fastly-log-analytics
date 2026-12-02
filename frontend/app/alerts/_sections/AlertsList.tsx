@@ -3,7 +3,7 @@
 import React from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { Activity, AlertTriangle, Pencil, Send, Trash2 } from 'lucide-react'
-import { client, extractApiError, unwrapClient } from '@/lib/api'
+import { client, extractApiError, queryKeys, unwrapClient } from '@/lib/api'
 import { useDateFormat } from '@/hooks/useSSE'
 import { useServiceStore } from '@/stores/filterStore'
 import { Button } from '@/components/ui/button'
@@ -17,7 +17,8 @@ import {
 } from '@/components/ui/tooltip'
 import { showToast } from '@/lib/utils'
 import { DataTable } from '@/components/DataTable'
-import type { ColumnDef, VisibilityState } from '@tanstack/react-table'
+import type { ColumnVisibilityState } from '@tanstack/react-table'
+import type { ColumnDef } from '@/lib/table'
 import type { components } from '@/types/api.generated'
 
 type Alert = components['schemas']['Alert']
@@ -41,8 +42,8 @@ const METRIC_TO_DASHBOARD: Record<string, string> = {
 
 export interface AlertsListProps {
   alerts: Alert[]
-  columnVisibility: VisibilityState
-  setColumnVisibility: React.Dispatch<React.SetStateAction<VisibilityState>>
+  columnVisibility: ColumnVisibilityState
+  setColumnVisibility: React.Dispatch<React.SetStateAction<ColumnVisibilityState>>
   onEdit: (alert: Alert) => void
   onDelete: (alertId: string) => void
   isAnalyst?: boolean
@@ -70,7 +71,7 @@ export function AlertsList({
       )
     },
     onMutate: async ({ alert, newEnabled }) => {
-      const queryKey = ['alerts', activeServiceId]
+      const queryKey = queryKeys.alerts(activeServiceId)
       await queryClient.cancelQueries({ queryKey })
       const previous = queryClient.getQueryData(queryKey)
       queryClient.setQueryData(
@@ -90,7 +91,7 @@ export function AlertsList({
         queryClient.setQueryData(context.queryKey, context.previous)
       }
     },
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['alerts'] }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: queryKeys.alertsAll() }),
   })
   const togglingId = toggleMutation.isPending ? (toggleMutation.variables?.alert.id ?? null) : null
   const toggleEnabled = React.useCallback(
@@ -153,6 +154,14 @@ export function AlertsList({
         accessorKey: 'metric',
         header: 'Metric',
         cell: (info) => {
+          const row = info.row.original as Alert & { alert_type?: string }
+          if (row.alert_type === 'slo_burn') {
+            return (
+              <div className="flex items-center">
+                <span className="text-sm font-medium">SLO Burn Rate</span>
+              </div>
+            )
+          }
           const {
             metric: val,
             status_codes: codes,
@@ -191,7 +200,23 @@ export function AlertsList({
         id: 'condition',
         header: 'Condition',
         cell: (info) => {
-          const a = info.row.original
+          const a = info.row.original as Alert & {
+            alert_type?: string
+            config?: { slo_objective?: number; min_requests?: number }
+          }
+          if (a.alert_type === 'slo_burn') {
+            const obj = Number(a.config?.slo_objective ?? 0.999)
+            const minReq = Number(a.config?.min_requests ?? 100)
+            return (
+              <span className="text-sm font-mono flex items-center gap-1">
+                <span className="text-amber-600 dark:text-amber-400 font-semibold">SLO</span>{' '}
+                {Number((obj * 100).toFixed(4))}%
+                <span className="text-muted-foreground text-[10px]">
+                  (min {minReq} reqs)
+                </span>
+              </span>
+            )
+          }
           const windowStr =
             a.window_min < 1 ? `${Math.round(a.window_min * 60)}s` : `${a.window_min}m`
           const evalType = a.evaluation_type || 'absolute'

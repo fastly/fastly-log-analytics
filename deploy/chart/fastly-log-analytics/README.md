@@ -1,10 +1,6 @@
 # fastly-log-analytics (Helm chart)
 
-**EXPERIMENTAL.** This chart is not the supported deployment path — that is the
-single-VM `docker-compose.prod.yml` at the repo root. The chart exists to
-exercise the multi-pod Celery/valkey ingest split on Kubernetes.
-
-## Two topologies
+## Architecture
 
 Optional admin client-mTLS is configured through `adminGateway.enabled`,
 `adminGateway.existingSecret`, `adminGateway.host` and the required
@@ -14,132 +10,78 @@ release and certificate lifecycle are documented in
 [admin-gateway/README.md](../admin-gateway/README.md).
 The public Ingress uses a credential-stripping proxy when this option is on.
 
-The chart renders one of two shapes, selected by `config.deploymentMode`.
-
-| | `standard` (default) | `high_scale` |
-|---|---|---|
-| Ingest | in-process APScheduler on the backend pod | High-scale worker micro-batching |
-| Pods | backend, frontend | backend, frontend, high-scale-worker |
-| Postgres | **required** at runtime (`DUCKLAKE_CATALOG` + `METADATA_DSN`, per [ADR-22](../../../docs/adr/22-postgres-only-metadata.md)) | **required** (DuckLake catalog + metadata + control plane) |
-| valkey/redis | not used | optional (broker, SSE backplane) |
-| Scales ingest | no | yes (`highScale.workloads.ingest.replicas`) |
-
-Neither mode scales the **serving** tier. The backend Deployment is pinned to
-one replica in the template and has no HPA in either mode, because the
-per-service `.duckdb` file in `standard` mode is process-exclusive — see
-[ADR-18](../../../docs/adr/18-serving-tier-single-pod.md). `replicaCount`
-applies to the stateless frontend only.
+The chart deploys the unified Fastly Log Analytics stack on Kubernetes:
+- **Backend** (`replicas: 1`) — FastAPI serving tier reading analytical queries from ClickHouse and operational metadata from PostgreSQL 16.
+- **Worker** (`workers.replicaCount`, default `1`) — Stateless ingest worker (`python -m backend.high_scale.worker`) configured with the lightweight pod profile (`1 vCPU / 2 GiB`, `HIGH_SCALE_WORKER_THREADS=1`, `HIGH_SCALE_MAX_BATCH_BYTES=6291456`, `HIGH_SCALE_MAX_BATCH_OBJECTS=10`).
+- **Frontend** (`replicaCount`, default `1`) — Next.js App Router dashboard.
 
 ## Prerequisites
 
-`standard` mode renders at `helm template` time with default values and a ReadWriteOnce StorageClass (`persistence.storageClassName`, default empty, i.e. the cluster default):
+The chart uses a ReadWriteOnce StorageClass
+(`persistence.storageClassName`, default empty, i.e. the cluster default).
+Rendering requires either a pre-created Secret name or
+`secrets.cursorSecret`; this example selects the production-style
+pre-created Secret:
 
 ```sh
-helm template fla ./deploy/chart/fastly-log-analytics
-```
-
-At runtime, both `standard` and `high_scale` require PostgreSQL 16 DSNs (`config.ducklakeCatalog` and `secrets.metadataDsn` or `secrets.existingSecret`) per [ADR-22](../../../docs/adr/22-postgres-only-metadata.md).
-
-`high_scale` mode needs **Postgres and ClickHouse**.
-Bring your own — then:
-
-```sh
-helm install fla ./deploy/chart/fastly-log-analytics \
-  --set config.deploymentMode=high_scale \
-  --set config.ducklakeCatalog=postgresql://fla:PASSWORD@postgres:5432/ducklake \
+helm template fla ./deploy/chart/fastly-log-analytics \
   --set secrets.existingSecret=fla-connections
 ```
 
-where `fla-connections` is a Secret you created first:
-
-```sh
-kubectl create secret generic fla-connections \
-  --from-literal=CELERY_BROKER_URL=redis://valkey-master:6379/0 \
-  --from-literal=METADATA_DSN=postgresql://fla:PASSWORD@postgres:5432/ducklake
-```
-
-`secrets.celeryBrokerUrl` / `secrets.metadataDsn` are the convenience
-alternative for a test cluster — they land in the release manifest, readable
-to anyone with helm access, so prefer `existingSecret` for anything real.
-
-The two DSNs may point at the same Postgres database; every DuckLake table is
-`ducklake_`-prefixed and does not collide with the metadata schema
-([ADR-15](../../../docs/adr/15-multi-writer-topology.md)). Run
-`scripts/setup_pg_schema.py` against the metadata database before first boot.
-
-High-scale mode serves analytical queries from ClickHouse (backed by FOS archive
-Parquet and the Postgres control plane), while any DuckLake queries use durable
-serving (ephemeral read-only DuckDB connections over the shared Postgres
-DuckLake catalog without opening a native per-service `.duckdb` file).
-
-## Optional high-scale application plane
-
-The chart also contains an opt-in `highScale` application subchart. The
-currently executable workload is the continuous FOS-to-archive-to-ClickHouse
-`ingest` worker. Archive, query, replay, and control-plane workload stanzas
-remain available for later standalone entrypoints but are disabled until those
-processes exist. The subchart adds
-Deployment, PodDisruptionBudget, NetworkPolicy, ServiceAccount, optional
-Secret, resource, and workload-fairness configuration:
+At runtime, the deployment requires **PostgreSQL 16**
+(`secrets.metadataDsn` or `secrets.existingSecret`, per
+[ADR-22](../../../docs/adr/22-postgres-only-metadata.md)), **ClickHouse**
+(`config.clickhouseUrl` / `config.clickhouseHost`), and a stable
+`HIGH_SCALE_CURSOR_SECRET` (`secrets.cursorSecret` or the same key in
+`secrets.existingSecret`).
 
 ```sh
 helm install fla ./deploy/chart/fastly-log-analytics \
-  --set highScale.enabled=true \
-  --set highScale.secret.existingName=fla-high-scale-connections
+  --set config.clickhouseUrl=http://clickhouse:8123 \
+  --set secrets.existingSecret=fla-connections
 ```
 
-The subchart is deliberately disabled by default, and enabling it does not
-change `config.deploymentMode`, existing startup commands, or the standard /
-`high_scale` workload set. The enabled ingest workload runs
-`python -m backend.high_scale.worker` continuously. Supply the application
-image and override workload arguments through `highScale.image` /
-`highScale.workloads` when needed. For a service registry shared with the
-existing application deployment, set
-`highScale.sharedState.existingClaim` to the application PVC; the worker then
-mounts its `configs`, `data`, and `cache` subdirectories without replacing its
-Python environment. Additional runtime variables belong in
-`highScale.env`, and credentials should come from
-`highScale.secret.existingName`. The chart assigns a deterministic
-`HIGH_SCALE_WORKER_ID` (override with `highScale.workerId`) so replacement pods
-can recover expired leases left by an interrupted worker. A writable `emptyDir`
-is mounted at `/tmp` because archive publication uses temporary files while the
-container root filesystem remains read-only.
+For production, pre-create `fla-connections`. Keep each value in a
+root/operator-readable file containing only that value; this keeps passwords
+and keys out of shell history, process arguments, and Helm release values:
 
-ClickHouse and Keeper are **not** installed by this chart. Select and operate
-one external ClickHouse/Keeper operator or chart, then grant the workloads
-access through an operator-managed Secret and the `highScale.networkPolicy`
-egress rules. No operator-specific values or CRDs are included.
+```sh
+install -d -m 0700 /secure/path/fla-secret-values
+# Populate these files through your secret manager, not with command-line literals:
+#   METADATA_DSN
+#   CLICKHOUSE_PASSWORD
+#   HIGH_SCALE_CURSOR_SECRET
+# VALKEY_URL is required only when the selected backplane/KEDA setup uses it.
 
-## Misconfiguration is a template-time error
+kubectl create secret generic fla-connections \
+  --from-file=METADATA_DSN=/secure/path/fla-secret-values/METADATA_DSN \
+  --from-file=CLICKHOUSE_PASSWORD=/secure/path/fla-secret-values/CLICKHOUSE_PASSWORD \
+  --from-file=HIGH_SCALE_CURSOR_SECRET=/secure/path/fla-secret-values/HIGH_SCALE_CURSOR_SECRET
+```
 
-`backend/config.py::validate_deployment_mode()` refuses to boot a backend or
-worker whose `DEPLOYMENT_MODE=high_scale` lacks a Postgres `DUCKLAKE_CATALOG` or
-`METADATA_DSN`. `templates/validate.yaml` reproduces those conditions at
-render time, so `helm install`/`helm template` fails with a message naming the
-value to set instead of deploying backend and worker pods that all
-CrashLoop. It also rejects combinations that fail *silently* at runtime:
-an unrecognised `deploymentMode` or `sseBackplane=valkey` with no broker URL.
+Add `--from-file=VALKEY_URL=...` when needed. A Secrets Store CSI
+driver or external-secrets controller may create the same Kubernetes Secret
+instead. The required keys are `METADATA_DSN` and
+`HIGH_SCALE_CURSOR_SECRET`; add `CLICKHOUSE_PASSWORD` and
+`VALKEY_URL` when those connections require them. A Secret that still uses the
+pre-rename `CELERY_BROKER_URL` key keeps working for now; rename the key to
+`VALKEY_URL`.
 
-The one case it cannot check is an `existingSecret` missing a key — the chart
-cannot read a Secret it did not create. In celery mode both `secretKeyRef`s
-are non-optional, so that surfaces as the pod failing to start with
-`couldn't find key CELERY_BROKER_URL in Secret`, not as a boot-gate
-CrashLoop.
+`secrets.metadataDsn`, `secrets.clickhousePassword`,
+`secrets.valkeyUrl` (formerly `secrets.celeryBrokerUrl`, still honoured), and
+`secrets.cursorSecret` are convenience values
+for a test cluster. They land in the Helm release manifest, readable to anyone
+with Helm access, so prefer `secrets.existingSecret` for production.
 
-The invariants above are pinned by `tests/chart/test_helm.py` (in the pytest
-suite); `make deploy-validate` additionally runs `helm lint` and a
-default-values `helm template`.
+Run `scripts/setup_pg_schema.py` against the metadata database before first boot.
 
 ## Persistence
 
-`persistence.enabled: false` swaps the PVC for an `emptyDir`, which loses
-`/app/configs` — the service registry — on every pod restart, so the install
-forgets every configured service. Only use it for a throwaway install.
-
-The PVC is ReadWriteOnce, so every pod mounting it is pinned to one node. That
-includes the worker pods in celery mode: scaling workers across nodes needs
-shared storage for `/app/cache` (and is subject to the pod-local-output
-caveats in ADR-18).
+`persistence.enabled: false` swaps the PVC for an `emptyDir`, so `/app/data`
+is lost when the pod is replaced. All service configuration (including FOS
+credentials) lives in PostgreSQL (`service_configs` table). Use `emptyDir`
+only for a throwaway install; it is not a substitute for PostgreSQL,
+ClickHouse, or FOS cold-start recovery (`scripts/restore_from_fos.py`).
 
 ## Admin access
 
@@ -159,11 +101,25 @@ guarantee re-established two different ways depending on how you connect:
   way, but the frontend's own SSR then calls the backend over the *real*
   in-cluster pod network (frontend pod -> backend Service), which is not
   loopback. Without `config.localAdminCidrs` set to the cluster's actual pod
-  CIDR (`kubectl get nodes -o jsonpath='{.items[0].spec.podCIDR}'`), that hop
+  CIDRs, that hop
   is classified remote/analyst — PII-masked, blocked from admin endpoints —
-  even though nothing is publicly exposed. Set it and the UI gets full admin
-  access through the same port-forward.
+  even though nothing is publicly exposed. Collect every CIDR used by frontend
+  pods, not only the first node:
+
+  ```sh
+  kubectl get nodes -o json |
+    jq -r '.items[].spec | (.podCIDRs // ([.podCIDR] | map(select(. != null))))[]' |
+    sort -u | paste -sd, -
+  ```
+
+  The chart has no default node selector, so this collects every node that a
+  frontend pod could use. If scheduling is constrained, filter the node list
+  to every eligible node instead. Set the resulting comma-separated list as
+  `config.localAdminCidrs` and the UI gets full admin access through the same
+  port-forward.
 
 `config.localAdminCidrs` is refused outright if it's wider than a `/16` or
-not a private range (see the guard in `remote_access.py`) — scope it to the
-cluster's actual pod CIDR, never something broader.
+not a private range (see the guard in `remote_access.py`) — every listed CIDR
+must pass that check. If a cluster assigns a broader range, do not trust the
+whole range; use a narrower isolated range for the relevant pods or
+port-forward directly to the backend instead.

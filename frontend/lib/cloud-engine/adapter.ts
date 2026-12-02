@@ -1,0 +1,4634 @@
+import { z } from "zod";
+import {
+  aggregateMicrocubeToNetworkQuality,
+  isEligibleMicrocubeFilter,
+  queryEdgeMicrocube,
+} from "./microcube";
+import { scopedFetchJson } from "./range-loader";
+import {
+  answerRollupInWorker,
+  prewarmRollupWorker,
+  runInWorker,
+  searchFieldSummariesInWorker,
+  searchFieldValuesInWorker,
+  setDashboardCacheIdentity,
+} from "./dashboard/client";
+import { cloudCacheIdentity } from "./cache-identity";
+import { isCloudConfigMutation } from "./mode";
+import popLocations from "../../../catalog_data/pop_locations.json";
+
+z.config({ jitless: true });
+import { assetsScanColumns, handleAssetsRequest, type AssetsQueryParams } from "./assets";
+import { assetsRollupEligible } from "./assets-rollup";
+import { BOT_UA_CLASSIFY_LIMIT, classifyUserAgentCounts } from "./bots/classify";
+import { CMCD_REQUIRED_ANY_COLUMNS, cmcdScanColumns, handleCmcdRequest, type CmcdQueryParams } from "./cmcd";
+import { cmcdRollupEligible } from "./cmcd-rollup";
+import {
+  formatAsnDisplayLabel,
+  getCachedAsnName,
+  loadAsnNames,
+  matchesAsnSearch,
+  matchesCountrySearch,
+  matchesPopSearch,
+} from "./asn-names";
+import { fetchManifest, type Manifest } from "./dashboard/manifest";
+import type { MinuteBucket } from "./dashboard/engine";
+import { currentStoreMetaEpoch } from "./dashboard/file-store";
+import { WHOLE_FALLBACK_HIGH_FANOUT_MAX_BYTES } from "./dashboard/parquet-projection";
+import { dashboardCacheIdentity, parseVcpuMsHeader } from "./dashboard/sources";
+import { customCards, type CardField, type CustomField } from "./dashboard/summaries";
+import {
+  build_insights_envelope,
+  CURRENT_WINDOW_INSIGHT_DETECTORS,
+  handleInsightAvailability,
+  INSIGHT_DEFINITIONS,
+  type CacheCollapseDetailRequest,
+  type InsightCard,
+  type InsightsRequest,
+} from "./insights";
+import { insightScanColumns, insightsOverBudget, queryCloudInsights, queryCloudCacheCollapse } from "./insight-scans";
+import { INSIGHTS_DEFERRED, insightsDeferredDetectors, insightsSchemaUnevaluatedDetectors } from "./insights-rollup";
+import {
+  CLOUD_SCORING_SCAN_ROUTES,
+  cloudScoringPreflight,
+  cloudScoringRead,
+  scoringRequiredAnyColumns,
+  scoringScanColumns,
+  type ScoringRangeLoader,
+} from "./scoring-reads";
+import { handleNetworkRequest, networkScanColumns, networkScans, type NetworkQueryParams } from "./network";
+import { isNetworkPartial, mergeNetworkPartial, networkRollupEligible } from "./network-rollup";
+import type { RollupResult } from "./dashboard/rollup-query";
+import { answerFromRollup } from "./rollup-answer";
+import { handleOriginRequest, originScanColumns } from "./origin";
+import { originRollupEligible } from "./origin-rollup";
+import { handlePerformanceRequest, performanceScanColumns } from "./performance";
+import { performanceRollupEligible } from "./performance-rollup";
+import { securityRollupEligible } from "./security-rollup";
+import {
+  executeCloudQuery,
+  getQueryPresets,
+  getQuerySchema,
+  IP_PII_COLUMNS,
+  planCloudQueryScan,
+  redactQueryRowsForPii,
+  SESSION_PII_COLUMNS,
+  type CloudQueryScanPlan,
+  type QueryRequest,
+} from "./query";
+import { handleRumRequest, UnsupportedRumFilterError, type RumQueryParams } from "./rum";
+import { rumRollupEligible } from "./rum-rollup";
+import {
+  cloudRumAnalytics,
+  cloudRumLiveEvents,
+  cloudRumRequestLog,
+  cloudRumUsage,
+  cloudRumWaterfall,
+  queryRumResourceTimings,
+} from "./rum-wire";
+import { handlePatternsRequest } from "./drain";
+import { compilePipeToDuckDBSql } from "../pipe-compiler";
+import { cloudLogFieldsCatalog, cloudSchema } from "./log-fields";
+import { parseEpochMs } from "./engine-utils";
+import { parquetColumns, sampleStats } from "./schema";
+import { isNativeCloudRoute } from "./native-routes";
+import { valueStatsDecorator } from "./value-stats";
+import { adminRequest } from "./telemetry/admin";
+import { migrateLegacySavedViews } from "./saved-views";
+import { cloudServiceStatus } from "./service-bridges";
+import {
+  cloudControlRoomCorrelate,
+  cloudControlRoomRecentErrors,
+  cloudRealtimeSeed,
+} from "./control-room";
+import {
+  fetchCloudMetadata,
+  invalidateCloudConfigMetadata,
+  invalidateCloudMetadataCache,
+  resetCloudMetadataCache,
+  seedCloudMetadata,
+} from "./metadata-cache";
+import { cloudRumMutation } from "./rum-management";
+import { cloudLoggingSettings } from "./logging-settings";
+import { cloudCustomFields } from "./custom-fields";
+import { cloudDeleteData } from "./delete-data";
+import { cloudTeardown } from "./teardown";
+import { cloudProvisionExecute } from "./provision";
+import { cloudLogAccounting, cloudQuarantine } from "./admin-reads";
+import { cloudAdminWire, resetCronWireCache } from "./admin-wire";
+import { cloudActiveLogFieldIds } from "./active-log-fields";
+import { beginCloudLoading, type LoadingStage } from "./loading-progress";
+import {
+  bindCloudReadContext, CloudBudgetError, cloudFileSource, cloudReadContext, ensureCloudRange,
+  formatBudgetAmount,
+} from "./range-loader";
+import {
+  filtersPayloadToPredicates,
+  queryRange,
+  readRequestParams,
+} from "./query-params";
+import { sseResponse, type SseEmit } from "./sse-response";
+import { captureCloudQueryContext, measureCloudQuery, publishCloudWorkerTelemetry, type CloudQueryContext } from "./readiness";
+import { compileFiltersToSql, duckSqlString, FIELD_DUCKDB_TYPES, getDuckDBEngine, type DuckDBColumnType, type DuckDBReadContext } from "./dashboard/duckdb";
+import type { RowGroupFilterPredicate } from "./dashboard/parquet-projection";
+import type { components } from "@/types/api.generated";
+import { handleSecurityRequest, securityMaskIps, securityScanColumns, threatIntelScanColumns } from "./security";
+import { cloudScoringControlBridge } from "./scoring-bridge";
+import { buildCloudShareStatusPayload, shareAuditRows } from "./share-audit";
+import {
+  clearCloudSessionKeys,
+  handleSessionsDetail,
+  handleSessionsList,
+  openSessionToken,
+  sessionsListColumns,
+  type SessionDetailRequest,
+  type SessionsListRequest,
+} from "./sessions";
+import { sessionsLoadFrom, type SessionsRangeLoader } from "./sessions-window";
+import {
+  deleteLogHistory,
+  purgeQuarantine,
+  reconcileStorage,
+  startBackfill,
+  sweepRetention,
+} from "./telemetry/admin";
+import { queryOpsLogs, resetOpsReadCache } from "./telemetry/client";
+import type { OpsKind } from "./telemetry/kinds";
+import {
+  activeOpsUser,
+  assertOpsEpoch,
+  currentOpsCacheEpoch,
+  currentOpsIdentity,
+  syncOpsCacheForSession,
+} from "./telemetry/sources";
+import { evaluateCapacity } from "./usage/capacity";
+import {
+  computeUsage,
+  currentBillingCacheEpoch,
+  usageComputeBilling,
+} from "./usage/computeUsage";
+import { estimateMonthlyUsage } from "./usage/estimate";
+import { fetchEstimatePrefill } from "./usage/estimatePrefill";
+import { LIST_RATES } from "./usage/rates";
+import * as usageEndpoints from "./usage/endpoints";
+import {
+  calculateStorageBilling,
+  type StorageBillingInterval,
+  type StorageBillingSummary,
+} from "./usage/storageBilling";
+import {
+  liveSinceSnapshot,
+  storageImpactBreakdown,
+  type StorageImpactBreakdown,
+} from "./usage/storageImpact";
+import {
+  DEFAULT_SETTINGS,
+  deletedBytesAccountingSince,
+  fetchCloudStorageInventory,
+  fetchIngestDeletedIntervals,
+  fetchUsageKindWithCoverage,
+  fetchUsageSettings,
+  resetUsageSettingsCache,
+  fetchUsageSummary,
+  reconcileSnapshot,
+} from "./usage/summary";
+import { handleValueRequest, valueScanColumns, type ValueQueryParams } from "./value";
+import { valueRollupEligible } from "./value-rollup";
+import {
+  useDebugStore,
+  useFilterStore,
+  usePopGeoStore,
+  useSessionRoleStore,
+} from "@/stores/filterStore";
+import {
+  normalizeProductRole,
+  productRoleIsAnalyst,
+  productRoleMasksPii,
+  type ProductRole,
+} from "@/types/product-role";
+
+export { parseVcpuMsHeader };
+export { IS_CLOUD_MODE, isCloudMode, setCloudModeRuntime } from "./mode";
+
+type BucketInterval = "1s" | "1m" | "5m" | "1h" | "1d";
+
+const DASHBOARD_PATH = /^\/api\/(?:dashboard\/(?:bundle|aggregates)|aggregates|timeseries)$/;
+let _lastBootstrapSessionKey: string | null = null;
+let _lastBootstrapRole: string | null = null;
+let _lastBootstrapMaskIps = false;
+
+type CachedUsageEndpoints = {
+  input: unknown;
+  summary: unknown;
+  storageBilling: unknown;
+  billing: unknown;
+  endpoints: ReturnType<typeof usageEndpoints.buildCloudUsageEndpoints>;
+};
+const USAGE_ENDPOINTS_CACHE_MAX = 8;
+const usageEndpointsCache = new Map<string, CachedUsageEndpoints>();
+
+export function resetCloudPlatformBundleCache(): void {
+  usageEndpointsCache.clear();
+  _lastBootstrapSessionKey = null;
+  _lastBootstrapRole = null;
+  _lastBootstrapMaskIps = false;
+}
+
+function controlRoomPrivacy(request: Request): { maskIps: boolean; isNoPiiRole: boolean } {
+  const headerRole = request.headers.get("x-session-role") ?? request.headers.get("x-analyst-role");
+  const storeMasksPii = (() => {
+    try {
+      return productRoleMasksPii(useSessionRoleStore.getState().role);
+    } catch {
+      return false;
+    }
+  })();
+  const isNoPiiRole =
+    (headerRole !== null && productRoleMasksPii(normalizeProductRole(headerRole))) ||
+    (_lastBootstrapRole !== null && productRoleMasksPii(normalizeProductRole(_lastBootstrapRole)));
+  const maskIps =
+    isNoPiiRole ||
+    request.headers.get("x-mask-ips") === "1" ||
+    storeMasksPii ||
+    _lastBootstrapMaskIps;
+  return { maskIps, isNoPiiRole };
+}
+
+type CloudStorageBillingResult = {
+  intervals: StorageBillingInterval[];
+  summary: StorageBillingSummary;
+  observedAt: number | null;
+  deletedBytes: number;
+  deletedBytesComplete: boolean;
+  deletedBytesProvenance: string;
+  impact: StorageImpactBreakdown;
+};
+
+/**
+ * Combines Cloud's latest complete live inventory snapshot with exact `ingest_files`
+ * deletion intervals (and conservative incomplete `fos_usage` fallback for non-raw or
+ * aggregate deletions) and integrates them once over `[fromMs, toMs)`.
+ */
+async function storageBillingIntervals(
+  now: number,
+  fromMs: number,
+  toMs: number,
+  getSummaryRead: () => ReturnType<typeof fetchUsageSummary>,
+  signal: AbortSignal,
+  checkUsageEpoch: () => void,
+): Promise<CloudStorageBillingResult> {
+  const identity = currentOpsIdentity();
+  const inventoryRead = fetchCloudStorageInventory({
+    now: toMs,
+    identity,
+    signal,
+  });
+  inventoryRead.catch(() => {});
+
+  const defaultMinDays = LIST_RATES.min_billed_days;
+  const defaultMinWindowMs = defaultMinDays * 86_400_000;
+  const defaultWindow =
+    toMs < now
+      ? { from: fromMs - defaultMinWindowMs, to: toMs }
+      : { from: Math.min(fromMs, now - defaultMinWindowMs), to: now };
+  const defaultCovers =
+    fromMs <= defaultWindow.from && toMs >= defaultWindow.to;
+
+  // Start settingsRead and speculative fos_usage immediately alongside inventoryRead,
+  // then await inventoryRead first so inventory.observedAt is settled before dispatching
+  // the speculative 30-day ingest_files scan (still in parallel with fetchUsageSettings).
+  const settingsRead = fetchUsageSettings(signal);
+  settingsRead.catch(() => {});
+  const speculativeController = new AbortController();
+  const onParentAbort = () => speculativeController.abort(signal.reason);
+  if (signal.aborted) {
+    speculativeController.abort(signal.reason);
+  } else {
+    signal.addEventListener("abort", onParentAbort, { once: true });
+  }
+  const speculativeFosRead = defaultCovers
+    ? null
+    : fetchUsageKindWithCoverage(
+        "fos_usage",
+        defaultWindow,
+        identity,
+        undefined,
+        speculativeController.signal,
+        { deletionsOnly: true },
+      );
+  speculativeFosRead?.catch(() => {});
+
+  let settings: Awaited<ReturnType<typeof fetchUsageSettings>>;
+  let minWindowMs: number;
+  let deletionWindow: { from: number; to: number };
+  let inventory: Awaited<typeof inventoryRead>;
+  let ingest: Awaited<ReturnType<typeof fetchIngestDeletedIntervals>>;
+  let fosSource: Awaited<NonNullable<typeof speculativeFosRead>>;
+  try {
+    inventory = await inventoryRead;
+    checkUsageEpoch();
+    const outputsFromMs = inventory.observedAt ?? undefined;
+    const speculativeIngestRead = fetchIngestDeletedIntervals(
+      defaultWindow,
+      identity,
+      undefined,
+      {
+        minimumBilledDays: defaultMinDays,
+        outputsFromMs,
+        signal: speculativeController.signal,
+      },
+    );
+    speculativeIngestRead.catch(() => {});
+
+    settings = await settingsRead;
+    checkUsageEpoch();
+    const minBilledDays = settings.min_billed_days;
+    minWindowMs = minBilledDays * 86_400_000;
+    deletionWindow =
+      toMs < now
+        ? { from: fromMs - minWindowMs, to: toMs }
+        : { from: Math.min(fromMs, now - minWindowMs), to: now };
+    const matchesDefault = minBilledDays === defaultMinDays;
+    if (!matchesDefault) {
+      speculativeController.abort();
+    }
+    const ingestRead = matchesDefault
+      ? speculativeIngestRead
+      : fetchIngestDeletedIntervals(deletionWindow, identity, undefined, {
+          minimumBilledDays: minBilledDays,
+          outputsFromMs,
+          signal,
+        });
+    ingestRead.catch(() => {});
+    const coversBillingWindow =
+      fromMs <= deletionWindow.from && toMs >= deletionWindow.to;
+    const fosSourceRead = coversBillingWindow
+      ? getSummaryRead().then(({ input }) => ({
+          rows: input.rows.fos_usage,
+          complete: input.telemetryCoverage?.fos_usage === true,
+        }))
+      : matchesDefault && speculativeFosRead
+        ? speculativeFosRead
+        : fetchUsageKindWithCoverage(
+            "fos_usage",
+            deletionWindow,
+            identity,
+            undefined,
+            signal,
+            { deletionsOnly: true },
+          );
+    fosSourceRead.catch(() => {});
+
+    [ingest, fosSource] = await Promise.all([ingestRead, fosSourceRead]);
+    checkUsageEpoch();
+  } catch (err) {
+    speculativeController.abort();
+    throw err;
+  } finally {
+    signal.removeEventListener("abort", onParentAbort);
+  }
+
+  const deletedIds = new Set(ingest.intervals.map((interval) => interval.id));
+  const deletedParquetKeys = ingest.deletedParquetKeys ?? new Set<string>();
+  const snapshotLive = inventory.intervals.filter((interval) => {
+    if (deletedIds.has(interval.id)) return false;
+    if (deletedParquetKeys.size === 0) return true;
+    const prefix = `${interval.dataset}:`;
+    const key = interval.id.startsWith(prefix)
+      ? interval.id.slice(prefix.length)
+      : interval.id;
+    return !deletedParquetKeys.has(key);
+  });
+  // Between 6-hourly snapshots, Parquet that ingest or compaction wrote since the last one is live too.
+  const liveIntervals = [
+    ...snapshotLive,
+    ...liveSinceSnapshot(
+      ingest.outputs,
+      snapshotLive,
+      inventory.observedAt,
+      toMs,
+      deletedParquetKeys,
+    ),
+  ];
+
+  const fosAccounting = deletedBytesAccountingSince(
+    fosSource.rows,
+    deletionWindow.from,
+    settings.enabled && fosSource.complete,
+  );
+  const fosDeletionIntervals: StorageBillingInterval[] = [];
+  let fosExtraBytes = 0;
+  fosSource.rows.forEach((row, index) => {
+    if (
+      row.timestamp < deletionWindow.from ||
+      row.timestamp > deletionWindow.to ||
+      (row.op !== "DELETE_OBJECTS" && row.op !== "DELETE")
+    ) {
+      return;
+    }
+    const bytesDeleted = Number(row.bytes_deleted ?? 0);
+    if (!Number.isFinite(bytesDeleted) || bytesDeleted <= 0) return;
+    if (ingest.intervals.length > 0 && row.dataset === "raw_request") return;
+    fosExtraBytes += bytesDeleted;
+    fosDeletionIntervals.push({
+      id: `fos_usage:${row.dataset || "unknown"}:${row.timestamp}:${index}`,
+      dataset: row.dataset || "unknown",
+      kind: "deleted",
+      bytes: bytesDeleted,
+      createdAt: null,
+      deletedAt: row.timestamp,
+      billedFrom: row.timestamp,
+      billedUntil: row.timestamp + minWindowMs,
+      complete: false,
+      provenance: "cloud:fos_usage",
+    });
+  });
+
+  const intervals = [
+    ...liveIntervals,
+    ...ingest.intervals,
+    ...fosDeletionIntervals,
+  ];
+  const calculated = calculateStorageBilling(intervals, fromMs, toMs);
+  const provenanceSet = new Set(calculated.provenance);
+  if (!inventory.complete) provenanceSet.add("cloud:inventory_incomplete");
+  if (!ingest.complete) provenanceSet.add("cloud:ingest_files_incomplete");
+  if (fosDeletionIntervals.length > 0) provenanceSet.add("cloud:fos_usage");
+
+  const complete =
+    calculated.complete &&
+    inventory.complete &&
+    ingest.complete &&
+    fosDeletionIntervals.length === 0;
+
+  const hasExactIngest = ingest.intervals.length > 0 && ingest.complete;
+  const deletedBytes = hasExactIngest
+    ? ingest.bytes + fosExtraBytes
+    : fosAccounting.complete
+      ? fosAccounting.bytes
+      : ingest.intervals.length > 0
+        ? ingest.bytes + fosExtraBytes
+        : fosAccounting.bytes;
+  const deletedBytesComplete =
+    fosExtraBytes === 0 && (hasExactIngest || fosAccounting.complete);
+  const deletedBytesProvenance =
+    hasExactIngest && fosExtraBytes === 0
+      ? "ingest_files_exact"
+      : fosAccounting.complete && ingest.intervals.length === 0
+        ? "fos_usage_exact"
+        : ingest.intervals.length > 0
+          ? "ingest_files_incomplete"
+          : fosAccounting.provenance;
+
+  return {
+    intervals,
+    summary: {
+      ...calculated,
+      complete,
+      provenance: Array.from(provenanceSet).sort(),
+    },
+    observedAt: inventory.observedAt,
+    deletedBytes,
+    deletedBytesComplete,
+    deletedBytesProvenance,
+    impact: storageImpactBreakdown({
+      live: liveIntervals,
+      ingestDeleted: ingest.intervals,
+      fosRows: fosSource.rows,
+      window: deletionWindow,
+    }),
+  };
+}
+
+const ROLLUP_CHART_METRICS = new Map([
+  ["requests", "COUNT(*)"],
+  ["5xx", "COUNT(*) FILTER (WHERE status >= 500 AND status < 600)"],
+  ["4xx", "COUNT(*) FILTER (WHERE status >= 400 AND status < 500)"],
+  ["hit_rate", "ROUND(100.0 * COUNT(*) FILTER (WHERE cache ILIKE 'HIT%') / NULLIF(COUNT(*), 0), 2)"],
+  ["bandwidth", "SUM(COALESCE(resp_bytes, 0))"],
+  ["error_rate", "100.0 * COUNT(*) FILTER (WHERE status >= 400 AND status < 600) / NULLIF(COUNT(*), 0)"],
+]);
+const RAW_CHART_METRICS = new Map([
+  ["p50_latency", "QUANTILE_CONT(elapsed, 0.5) / 1000.0"],
+  ["p95_latency", "QUANTILE_CONT(elapsed, 0.95) / 1000.0"],
+  ["p99_latency", "QUANTILE_CONT(elapsed, 0.99) / 1000.0"],
+  ["ttfb", "QUANTILE_CONT(COALESCE(ottfb / 1000.0, ttfb * 1000.0), 0.95)"],
+  ["ttfb_ms", "MEDIAN(ttfb) * 1000.0"],
+  ["req_size", "MEDIAN(CASE WHEN req_bytes IS NULL AND req_header_bytes IS NULL THEN NULL ELSE COALESCE(req_bytes, 0) + COALESCE(req_header_bytes, 0) END)"],
+  ["throughput", "SUM(CASE WHEN cache ILIKE 'HIT%' THEN COALESCE(resp_bytes, 0) ELSE 0 END)"],
+]);
+
+export interface CloudQueryTelemetryPayload {
+  files_listed?: number;
+  files_fetched?: number;
+  files_cached?: number;
+  cdn_hits?: number;
+  cdn_misses?: number;
+  compute_requests?: number;
+  vcpu_ms?: number | null;
+  bytes_scanned?: number;
+  rows_scanned?: number;
+  duration_ms?: number;
+  surface?: string;
+  outcome?: string;
+  sql?: string;
+  engine?: string;
+  endpoint?: string;
+}
+
+export async function postCloudQueryTelemetry(
+  payload: CloudQueryTelemetryPayload,
+  serviceId: string | null = null,
+  origin?: CloudQueryContext,
+): Promise<void> {
+  publishCloudWorkerTelemetry(payload, serviceId, origin);
+  try {
+    const debugState = useDebugStore.getState();
+    if (debugState.enabled && payload.sql) {
+      debugState.addQueries([
+        {
+          engine: payload.engine ?? "DuckDB-Wasm",
+          sql: payload.sql,
+          duration_ms: payload.duration_ms ?? 0,
+          vcpu_ms: payload.vcpu_ms ?? null,
+          rows_scanned: payload.rows_scanned,
+          bytes_scanned: payload.bytes_scanned,
+          endpoint: payload.endpoint ?? "/api/dashboard/bundle",
+          timestamp: new Date().toISOString(),
+        },
+      ]);
+    }
+    if (typeof fetch !== "function") return;
+    await fetch("/api/telemetry/query", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        files_listed: payload.files_listed ?? 0,
+        files_fetched: payload.files_fetched ?? 0,
+        files_cached: payload.files_cached ?? 0,
+        cdn_hits: payload.cdn_hits ?? 0,
+        cdn_misses: payload.cdn_misses ?? 0,
+        compute_requests: payload.compute_requests ?? 0,
+        vcpu_ms: payload.vcpu_ms ?? 0,
+        bytes_scanned: payload.bytes_scanned ?? 0,
+        rows_scanned: payload.rows_scanned ?? 0,
+        duration_ms: payload.duration_ms ?? 0,
+        surface: payload.surface ?? "dashboard",
+        outcome: payload.outcome ?? "ok",
+      }),
+      keepalive: true,
+    });
+  } catch {
+    /* telemetry is best-effort */
+  }
+}
+
+function jsonResponse(
+  body: unknown,
+  request: Request,
+  debugQuery?: {
+    sql: string;
+    duration_ms: number;
+    engine?: string;
+    vcpu_ms?: number | null;
+    rows?: number;
+  },
+  status = 200,
+): Response {
+  const wantsDebug =
+    request.headers.get("x-debug-responses") === "1" ||
+    request.headers.get("X-Debug-Responses") === "1" ||
+    request.headers.get("X-Debug-SQL") === "1";
+  let payload = body;
+  if (
+    wantsDebug &&
+    payload &&
+    typeof payload === "object" &&
+    !Array.isArray(payload) &&
+    debugQuery
+  ) {
+    payload = {
+      ...(payload as Record<string, unknown>),
+      _debug_queries: [
+        {
+          label: debugQuery.engine ?? "DuckDB-Wasm",
+          sql: debugQuery.sql,
+          time_ms: debugQuery.duration_ms,
+          duration_ms: debugQuery.duration_ms,
+          rows: debugQuery.rows ?? 0,
+          engine: debugQuery.engine ?? "DuckDB-Wasm",
+          vcpu_ms: debugQuery.vcpu_ms ?? null,
+        },
+      ],
+    };
+  }
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+function toBucketInterval(
+  raw: string | undefined,
+  fromMs: number,
+  toMs: number,
+): BucketInterval {
+  const aliases: Record<string, BucketInterval> = {
+    "1 second": "1s",
+    "1 minute": "1m",
+    "5 minutes": "5m",
+    "1 hour": "1h",
+    "1 day": "1d",
+  };
+  if (raw && aliases[raw]) return aliases[raw];
+  if (raw === "1s" || raw === "1m" || raw === "5m" || raw === "1h" || raw === "1d") {
+    return raw;
+  }
+  const spanHours = (toMs - fromMs) / 3_600_000;
+  if (spanHours <= 2) return "1m";
+  if (spanHours <= 12) return "5m";
+  if (spanHours <= 72) return "1h";
+  return "1d";
+}
+
+function unsupportedCloudEndpoint(request: Request): Response {
+  return jsonResponse({
+    detail: { error: "cloud_endpoint_unsupported", method: request.method,
+      path: new URL(request.url).pathname },
+  }, request, undefined, 501);
+}
+
+async function withLoading<T>(stage: LoadingStage, work: () => Promise<T>): Promise<T> {
+  const loading = beginCloudLoading(stage);
+  let success = false;
+  try {
+    const result = await work();
+    success = true;
+    return result;
+  } finally {
+    loading.finish(success);
+  }
+}
+
+async function processNativeCloudBootstrap(response: Response): Promise<Response> {
+  if (!response.ok) return response;
+  const payload = await response.clone().json() as Record<string, unknown>;
+  const user = payload.user;
+  const settings = payload.settings;
+  const debugState = payload.debug_state;
+  if (
+    payload.runtime_mode !== "cloud" ||
+    !(
+      user === null ||
+      (
+        typeof user === "object" &&
+        typeof (user as Record<string, unknown>).id === "string" &&
+        typeof (user as Record<string, unknown>).role === "string"
+      )
+    ) ||
+    !Array.isArray(payload.services) ||
+    !(payload.active_service_id === null || typeof payload.active_service_id === "string") ||
+    !Array.isArray(payload.active_log_field_ids) ||
+    !("log_fields_catalog" in payload) ||
+    !Array.isArray(payload.views) ||
+    typeof payload.build_sha !== "string" ||
+    payload.build_sha.length === 0 ||
+    typeof payload.ngwaf_configured !== "boolean" ||
+    typeof payload.fastly_bots_available !== "boolean" ||
+    !settings ||
+    typeof settings !== "object" ||
+    typeof (settings as Record<string, unknown>).needs_login !== "boolean" ||
+    !debugState ||
+    typeof debugState !== "object"
+  ) {
+    throw new Error("Invalid Cloud bootstrap response");
+  }
+  const userObj =
+    user && typeof user === "object"
+      ? (user as { id?: string | null; role?: string | null })
+      : null;
+  const needsLogin = Boolean((settings as Record<string, unknown>).needs_login);
+  const maskIps = Boolean((settings as Record<string, unknown>).mask_ips);
+  const nextSessionKey = needsLogin
+    ? null
+    : `${userObj?.id ?? ""}|${userObj?.role ?? ""}|${maskIps ? "1" : "0"}`;
+  if (
+    needsLogin ||
+    (_lastBootstrapSessionKey !== null && _lastBootstrapSessionKey !== nextSessionKey)
+  ) {
+    clearCloudSessionKeys();
+  }
+  _lastBootstrapSessionKey = nextSessionKey;
+  _lastBootstrapRole = needsLogin ? null : (userObj?.role ?? null);
+  _lastBootstrapMaskIps = needsLogin ? false : maskIps;
+  await setDashboardCacheIdentity(cloudCacheIdentity(payload));
+  if (!needsLogin) {
+    seedCloudMetadata("/api/services", JSON.stringify({ services: payload.services }));
+  }
+  await syncOpsCacheForSession({
+    userId: needsLogin ? null : (userObj?.id ?? null),
+    role: needsLogin ? null : (userObj?.role ?? null),
+    maskIps,
+    needsLogin,
+  });
+  return response;
+}
+
+function crc32Bytes(data: Uint8Array): number {
+  let crc = 0xffffffff;
+  for (let i = 0; i < data.length; i += 1) {
+    crc ^= data[i];
+    for (let j = 0; j < 8; j += 1) {
+      crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
+    }
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function buildStoredZipArchive(files: Record<string, string>): Uint8Array<ArrayBuffer> {
+  const encoder = new TextEncoder();
+  const entries = Object.entries(files).map(([rawName, content]) => ({
+    nameBytes: encoder.encode(rawName === "instructions" ? "README.md" : rawName),
+    data: encoder.encode(content),
+  }));
+  const localChunks: Uint8Array[] = [];
+  const centralChunks: Uint8Array[] = [];
+  let offset = 0;
+
+  for (const { nameBytes, data } of entries) {
+    const crc = crc32Bytes(data);
+    const localHeader = new ArrayBuffer(30 + nameBytes.length);
+    const lv = new DataView(localHeader);
+    lv.setUint32(0, 0x04034b50, true);
+    lv.setUint16(4, 20, true);
+    lv.setUint16(6, 0x0800, true);
+    lv.setUint16(8, 0, true);
+    lv.setUint16(10, 0, true);
+    lv.setUint16(12, 0, true);
+    lv.setUint32(14, crc, true);
+    lv.setUint32(18, data.length, true);
+    lv.setUint32(22, data.length, true);
+    lv.setUint16(26, nameBytes.length, true);
+    lv.setUint16(28, 0, true);
+    new Uint8Array(localHeader, 30).set(nameBytes);
+    localChunks.push(new Uint8Array(localHeader), data);
+
+    const centralHeader = new ArrayBuffer(46 + nameBytes.length);
+    const cv = new DataView(centralHeader);
+    cv.setUint32(0, 0x02014b50, true);
+    cv.setUint16(4, 20, true);
+    cv.setUint16(6, 20, true);
+    cv.setUint16(8, 0x0800, true);
+    cv.setUint16(10, 0, true);
+    cv.setUint16(12, 0, true);
+    cv.setUint16(14, 0, true);
+    cv.setUint32(16, crc, true);
+    cv.setUint32(20, data.length, true);
+    cv.setUint32(24, data.length, true);
+    cv.setUint16(28, nameBytes.length, true);
+    cv.setUint16(30, 0, true);
+    cv.setUint16(32, 0, true);
+    cv.setUint16(34, 0, true);
+    cv.setUint16(36, 0, true);
+    cv.setUint32(38, 0, true);
+    cv.setUint32(42, offset, true);
+    new Uint8Array(centralHeader, 46).set(nameBytes);
+    centralChunks.push(new Uint8Array(centralHeader));
+
+    offset += 30 + nameBytes.length + data.length;
+  }
+
+  const centralSize = centralChunks.reduce((sum, c) => sum + c.length, 0);
+  const eocd = new ArrayBuffer(22);
+  const ev = new DataView(eocd);
+  ev.setUint32(0, 0x06054b50, true);
+  ev.setUint16(4, 0, true);
+  ev.setUint16(6, 0, true);
+  ev.setUint16(8, entries.length, true);
+  ev.setUint16(10, entries.length, true);
+  ev.setUint32(12, centralSize, true);
+  ev.setUint32(16, offset, true);
+  ev.setUint16(20, 0, true);
+
+  const total = offset + centralSize + 22;
+  const out = new Uint8Array(new ArrayBuffer(total));
+  let pos = 0;
+  for (const chunk of [...localChunks, ...centralChunks, new Uint8Array(eocd)]) {
+    out.set(chunk, pos);
+    pos += chunk.length;
+  }
+  return out;
+}
+
+function isAdapterAbortError(error: unknown): boolean {
+  return (error instanceof DOMException && error.name === "AbortError") ||
+    (error instanceof Error && error.name === "AbortError");
+}
+
+class InvalidUriEncodingError extends Error {
+  constructor() {
+    super("Malformed percent-encoded parameter");
+    this.name = "InvalidUriEncodingError";
+  }
+}
+
+function decodeUriStrict(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    throw new InvalidUriEncodingError();
+  }
+}
+
+function decodeUriOrRaw(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+function assertAdapterEpoch(request: Request, entryMetaEpoch: number): void {
+  request.signal.throwIfAborted();
+  if (entryMetaEpoch !== currentStoreMetaEpoch()) {
+    throw new DOMException("The operation was aborted.", "AbortError");
+  }
+}
+
+async function loadCloudCatalog(
+  request: Request,
+  entryMetaEpoch: number = currentStoreMetaEpoch(),
+) {
+  assertAdapterEpoch(request, entryMetaEpoch);
+  const response = await fetchCloudMetadata("/api/log-fields/catalog", request.signal);
+  assertAdapterEpoch(request, entryMetaEpoch);
+  if (!response.ok) return response;
+  const catalog = await response.json() as components["schemas"]["LogFieldsCatalogResponse"];
+  assertAdapterEpoch(request, entryMetaEpoch);
+  const serviceId = new URL(request.url).searchParams.get("service_id") ??
+    request.headers.get("x-service-id");
+  if (!serviceId) return cloudLogFieldsCatalog(catalog);
+  const services = await fetchCloudMetadata("/api/services", request.signal);
+  assertAdapterEpoch(request, entryMetaEpoch);
+  if (!services.ok) return services;
+  const payload = await services.json() as {
+    services?: Array<{ service_id: string; log_fields?: { custom_fields?: Array<Record<string, unknown>> } }>;
+  };
+  assertAdapterEpoch(request, entryMetaEpoch);
+  const service = payload.services?.find((item) => item.service_id === serviceId);
+  if (!service) return jsonResponse({ detail: { error: "service_not_found" } }, request, undefined, 404);
+  return cloudLogFieldsCatalog(catalog, service.log_fields);
+}
+
+/** Catalog types of the custom fields `ids` names; a 400 when one isn't in the catalog. */
+async function catalogCustomFields(
+  request: Request,
+  ids: ReadonlySet<string>,
+  unknownDetail: string,
+  entryMetaEpoch: number = currentStoreMetaEpoch(),
+): Promise<CustomField[] | Response> {
+  assertAdapterEpoch(request, entryMetaEpoch);
+  if (!ids.size) return [];
+  const catalog = await loadCloudCatalog(request, entryMetaEpoch);
+  assertAdapterEpoch(request, entryMetaEpoch);
+  if (catalog instanceof Response) return catalog;
+  const fields: CustomField[] = (catalog.fields ?? [])
+    .filter((field) => field.is_custom && ids.has(field.id))
+    .map((field) => ({
+      id: field.id,
+      type: /BOOL/i.test(String(field.sql_type)) ? "boolean"
+        : /INT|FLOAT|DOUBLE|DECIMAL|REAL/i.test(String(field.sql_type)) ? "number" : "string",
+    }));
+  if ([...ids].some((id) => !fields.some((field) => field.id === id))) {
+    return jsonResponse(
+      { detail: { error: "unknown_filter_field", message: unknownDetail, messages: [unknownDetail] } },
+      request,
+      undefined,
+      400,
+    );
+  }
+  return fields;
+}
+
+let analyticalQueue = Promise.resolve();
+/** Needed-column bytes a speculative Insights prefetch may load. */
+const PREFETCH_PROJECTION_BYTES = 32 * 1024 * 1024;
+/** Bounded raw scan budget for /insights deferred-detector UI follow-ups. */
+const FOLLOWUP_PROJECTION_BYTES = 16 * 1024 * 1024;
+const FOLLOWUP_MAX_FILES = 64;
+
+function isReadOnlyCloudPost(path: string): boolean {
+  return (
+    DASHBOARD_PATH.test(path) ||
+    path === "/api/dashboard/bubbleup" ||
+    path === "/api/dashboard/field-values" ||
+    path === "/api/field-values" ||
+    path === "/api/web-vitals" ||
+    path === "/api/ux-events" ||
+    path === "/api/telemetry/query" ||
+    path === "/api/provision/validate" ||
+    path === "/api/admin/log-fields/preview" ||
+    path === "/api/admin/log-fields/custom/validate" ||
+    path === "/api/insights/patterns" ||
+    path === "/api/query/pipe" ||
+    path === "/api/mcp" ||
+    /^\/api\/services\/[^/]+\/control-room\/correlate$/.test(path) ||
+    /^\/api\/services\/[^/]+\/scoring\/exclude-regex\/validate$/.test(path) ||
+    /^\/api\/services\/[^/]+\/custom-fields\/validate-vcl$/.test(path) ||
+    /^\/api\/services\/[^/]+\/control-room\/correlate$/.test(path)
+  );
+}
+
+function isLocalScan(path: string, method: string): boolean {
+  if (!["GET", "POST"].includes(method)) return false;
+  if (method === "GET" && /^\/api\/(?:services\/[^/]+\/)?rum\/(?:request-log|waterfall)$/.test(path)) return true;
+  if (method === "POST" && path === "/api/dashboard/bubbleup") return true;
+  const scoring = path.match(/^\/api\/services\/[^/]+\/scoring\/(.+)$/);
+  if (scoring) return method === "GET" && (CLOUD_SCORING_SCAN_ROUTES.has(scoring[1]) || /^sessions\/[^/]+\/events$/.test(scoring[1]));
+  if (path === "/api/insight-availability") return method === "GET";
+  return /^\/api\/(?:origin\/(?:aggregates|timeseries|slow-urls)|performance(?:\/aggregates)?|security\/(?:aggregates|bundle|top-bots|proxies(?:\/export)?|threat-intel)|network(?:\/(?:bundle|pop-health)|-health|-quality)|value\/summary|assets\/aggregates|cmcd\/aggregates|sessions(?:\/detail)?|query(?:\/pipe)?|insights(?:\/(?:cache-collapse-detail|patterns))?|usage\/rum-breakdown|rum\/(?:analytics|live-events|beacon-health))$/.test(path) ||
+    /^\/api\/services\/[^/]+\/rum\/(?:analytics|live-events|beacon-health|waterfall)$/.test(path);
+}
+
+/** Baselines the Insights page offers, longest first. */
+const INSIGHT_BASELINE_LADDER_HOURS = [720, 168, 24, 1];
+
+/**
+ * An Insights scan covers the window plus its baseline, so a week of busy
+ * traffic can outgrow the browser budget. Rather than fail the page, give up
+ * baseline one step at a time; the envelope's `baseline_hours` reports what
+ * was applied. Speculative prefetches keep failing fast within their own budget.
+ */
+async function prepareInsightsScan(
+  request: Request,
+  entryMetaEpoch: number = currentStoreMetaEpoch(),
+): Promise<Request> {
+  assertAdapterEpoch(request, entryMetaEpoch);
+  if (request.method !== "POST" || new URL(request.url).pathname !== "/api/insights") {
+    return prepareCloudScan(request, undefined, entryMetaEpoch);
+  }
+  const baseline = await cloudInsightsBaseline(request, entryMetaEpoch);
+  assertAdapterEpoch(request, entryMetaEpoch);
+  if (baseline) return prepareCloudScan(request, baseline, entryMetaEpoch);
+  if (request.headers.get("x-flp-cloud-prefetch") === "1") {
+    return prepareCloudScan(request, undefined, entryMetaEpoch);
+  }
+  let current = request;
+  if (request.headers.get("x-flp-insights-followup") === "1") {
+    const body = await current.clone().json() as Record<string, unknown>;
+    assertAdapterEpoch(current, entryMetaEpoch);
+    const detectors = Array.isArray(body.detectors) ? body.detectors.map(String) : undefined;
+    const isWindowOnly = Boolean(
+      request.headers.get("x-flp-insights-window-only") === "1" ||
+      (detectors?.length && detectors.every((id) => CURRENT_WINDOW_INSIGHT_DETECTORS.has(id) && id !== "content_discovery")),
+    );
+    const baselineHours = Number(body.baseline_hours ?? 168);
+    if (!isWindowOnly && Number.isFinite(baselineHours) && baselineHours > 24) {
+      current = new Request(current.url, {
+        method: current.method,
+        headers: current.headers,
+        signal: current.signal,
+        body: JSON.stringify({ ...body, baseline_hours: 24 }),
+      });
+    }
+  }
+  for (;;) {
+    try {
+      return await prepareCloudScan(current, undefined, entryMetaEpoch);
+    } catch (error) {
+      if (!(error instanceof CloudBudgetError)) throw error;
+      assertAdapterEpoch(current, entryMetaEpoch);
+      const body = await current.clone().json() as Record<string, unknown>;
+      const shorter = INSIGHT_BASELINE_LADDER_HOURS.find((hours) => hours < Number(body.baseline_hours ?? 168));
+      if (shorter === undefined) throw error;
+      current = new Request(current.url, {
+        method: current.method, headers: current.headers, signal: current.signal,
+        body: JSON.stringify({ ...body, baseline_hours: shorter }),
+      });
+    }
+  }
+}
+
+async function loadServiceRollupFlags(
+  serviceId: string | undefined,
+  signal: AbortSignal,
+): Promise<{
+  active_log_field_ids?: string[];
+  edge_only?: boolean;
+  cmcd_available?: boolean;
+}> {
+  try {
+    const response = await fetchCloudMetadata("/api/services", signal);
+    if (!response.ok) return {};
+    const payload = (await response.json()) as {
+      services?: Array<{
+        service_id?: string;
+        active_log_field_ids?: string[];
+        edge_only?: boolean;
+        cmcd?: { enabled?: boolean };
+      }>;
+    };
+    const services = payload.services;
+    if (!Array.isArray(services) || services.length === 0) return {};
+    const service =
+      serviceId === undefined
+        ? services[0]
+        : services.find((item) => item.service_id === serviceId);
+    if (!service) return {};
+    const activeIds = Array.isArray(service.active_log_field_ids)
+      ? service.active_log_field_ids
+      : undefined;
+    return {
+      ...(activeIds ? { active_log_field_ids: activeIds } : {}),
+      ...(typeof service.edge_only === "boolean" ? { edge_only: service.edge_only } : {}),
+      cmcd_available:
+        Boolean(service.cmcd?.enabled) ||
+        Boolean(activeIds?.includes("cmcd_sid")),
+    };
+  } catch (error) {
+    if (signal.aborted) throw error;
+    return {};
+  }
+}
+
+/**
+ * Answers a summary read (`answerFromRollup`) in the dashboard engine worker, so
+ * decoding and merging summaries stays off the main thread, or in-thread over
+ * the same range-loader source where there is no Worker (tests, SSR).
+ */
+function rollupAnswer(
+  path: string,
+  params: Record<string, unknown>,
+  serviceId: string | undefined,
+  signal: AbortSignal,
+  options?: { rawManifest?: Manifest },
+): Promise<unknown> {
+  return answerRollupInWorker(path, params, serviceId, signal, options)
+    ?? answerFromRollup(path, params, cloudFileSource(serviceId), signal, options);
+}
+
+/**
+ * Serves an unfiltered /network read from v3 summaries over the range and
+ * service the raw scan would use, so it neither waits for queued scans nor
+ * loads DuckDB. Null (or a summary failure) leaves the read to the raw scan. A
+ * partial answer has only its missing parts read raw, over the summaries' range.
+ */
+async function cloudNetworkRollup(
+  request: Request,
+  path: string,
+  origin: CloudQueryContext | undefined,
+  entryMetaEpoch: number,
+): Promise<Response | null> {
+  assertAdapterEpoch(request, entryMetaEpoch);
+  const params = await readRequestParams(request) as NetworkQueryParams & Record<string, unknown>;
+  assertAdapterEpoch(request, entryMetaEpoch);
+  if (!networkRollupEligible(path, params)) return null;
+  prewarmRollupWorker();
+  let end = String(params.end_time ?? params.end ?? "");
+  if (!end) {
+    const response = await withLoading("range", () => fetchCloudMetadata("/api/log-extents", request.signal));
+    assertAdapterEpoch(request, entryMetaEpoch);
+    if (!response.ok) return null;
+    end = (await response.json() as { latest_log_at?: string | null }).latest_log_at ?? new Date().toISOString();
+    assertAdapterEpoch(request, entryMetaEpoch);
+  }
+  const { start } = queryRange({ ...params, end }, 24);
+  const rawServiceId = params.service_id ?? request.headers.get("x-service-id");
+  const serviceId = rawServiceId ? decodeUriStrict(String(rawServiceId)) : undefined;
+  const serviceFlags = await loadServiceRollupFlags(serviceId, request.signal);
+  assertAdapterEpoch(request, entryMetaEpoch);
+  let answer: unknown;
+  try {
+    answer = await rollupAnswer(path, {
+      ...params,
+      start_time: start,
+      end_time: end,
+      ...serviceId ? { service_id: serviceId } : {},
+      ...(serviceFlags.active_log_field_ids ? { active_log_field_ids: serviceFlags.active_log_field_ids } : {}),
+      ...(typeof serviceFlags.edge_only === "boolean" ? { edge_only: serviceFlags.edge_only } : {}),
+    }, serviceId, request.signal);
+    assertAdapterEpoch(request, entryMetaEpoch);
+  } catch (error) {
+    if (request.signal.aborted || entryMetaEpoch !== currentStoreMetaEpoch() || isAdapterAbortError(error) || error instanceof InvalidUriEncodingError) {
+      throw error;
+    }
+    console.warn("flp: /network summaries failed; reading raw Parquet", error);
+    return null;
+  }
+  if (!isNetworkPartial(answer)) return answer ? jsonResponse(answer, request) : null;
+  const residual = await handleCloudRequest(new Request(request.url, {
+    method: "POST", headers: request.headers, signal: request.signal,
+    body: JSON.stringify({ ...params, ...answer.residual, network_residual: true }),
+  }), origin, entryMetaEpoch);
+  assertAdapterEpoch(request, entryMetaEpoch);
+  if (!residual?.ok) return residual;
+  return jsonResponse(mergeNetworkPartial(answer, await residual.json()), request);
+}
+
+type SectionRollup = {
+  label: string;
+  eligible: (path: string, params: Record<string, unknown>) => boolean;
+  /** Starts side reads alongside the summaries and returns how to finish their answer. */
+  decorate?: (start: string, end: string, params: Record<string, unknown>) => (answer: unknown) => Promise<unknown>;
+};
+
+type NgwafBotsEdgePayload = {
+  ngwaf_configured?: boolean;
+  ngwaf_verified_bots?: Array<{
+    bot_name: string;
+    wellknown_bot_name: string | null;
+    category: string | null;
+    request_count: number;
+  }>;
+  ngwaf_verified_bots_ts?: Array<{
+    time: string;
+    bot_name: string;
+    count: number;
+  }>;
+  ngwaf_bots?: Array<{
+    bot_name: string;
+    category: string | null;
+    request_count: number;
+  }>;
+};
+
+function securityNgwafBotsDecorator(
+  start: string,
+  end: string,
+  params: Record<string, unknown>,
+): (answer: unknown) => Promise<unknown> {
+  const sections = Array.isArray(params.sections)
+    ? params.sections.map(String)
+    : typeof params.sections === "string"
+      ? params.sections.split(",").map((s) => s.trim()).filter(Boolean)
+      : null;
+  const wantsNgwaf =
+    sections === null ||
+    sections.includes("ngwaf_verified_bots") ||
+    sections.includes("ngwaf_verified_bots_ts") ||
+    sections.includes("top_bots");
+  if (!wantsNgwaf) return async (answer) => answer;
+
+  const serviceId = typeof params.service_id === "string" ? params.service_id : undefined;
+  const bucketSeconds = Math.max(60, Math.trunc(Number(params.bucket_seconds) || 60));
+  const pending: Promise<NgwafBotsEdgePayload | null> = (async () => {
+    try {
+      const svcRes = await fetchCloudMetadata("/api/services", new AbortController().signal);
+      if (!svcRes.ok) return null;
+      const payload = (await svcRes.json()) as {
+        services?: Array<{ service_id?: string; ngwaf_workspace_id?: string | null; ngwaf_configured?: boolean }>;
+      };
+      const services = payload.services ?? [];
+      const svc = serviceId ? services.find((s) => s.service_id === serviceId) : services[0];
+      if (!svc?.ngwaf_workspace_id && svc?.ngwaf_configured !== true) return null;
+      const qs = new URLSearchParams({
+        from: start,
+        to: end,
+        bucket_seconds: String(bucketSeconds),
+      });
+      return await adminRequest<NgwafBotsEdgePayload>(`/api/security/ngwaf-bots?${qs.toString()}`);
+    } catch {
+      return null;
+    }
+  })();
+
+  return async (answer: unknown) => {
+    if (!answer || typeof answer !== "object") return answer;
+    const ngwaf = await pending;
+    if (!ngwaf || !ngwaf.ngwaf_configured) return answer;
+    const record = answer as Record<string, unknown>;
+    return {
+      ...record,
+      ngwaf_configured: true,
+      ...(sections === null || sections.includes("ngwaf_verified_bots")
+        ? { ngwaf_verified_bots: ngwaf.ngwaf_verified_bots ?? [] }
+        : {}),
+      ...(sections === null || sections.includes("ngwaf_verified_bots_ts")
+        ? { ngwaf_verified_bots_ts: ngwaf.ngwaf_verified_bots_ts ?? [] }
+        : {}),
+      ...(sections === null || sections.includes("top_bots")
+        ? { ngwaf_bots: ngwaf.ngwaf_bots ?? [] }
+        : {}),
+    };
+  };
+}
+
+const SECTION_ROLLUPS: Record<string, SectionRollup> = {
+  "/api/origin/aggregates": { label: "/origin", eligible: originRollupEligible },
+  "/api/performance": { label: "/performance", eligible: performanceRollupEligible },
+  "/api/performance/aggregates": { label: "/performance", eligible: performanceRollupEligible },
+  "/api/security/aggregates": { label: "/security", eligible: securityRollupEligible, decorate: securityNgwafBotsDecorator },
+  "/api/security/bundle": { label: "/security", eligible: securityRollupEligible, decorate: securityNgwafBotsDecorator },
+  "/api/security/threat-intel": { label: "/security", eligible: securityRollupEligible },
+  "/api/assets/aggregates": { label: "/assets", eligible: assetsRollupEligible },
+  "/api/cmcd/aggregates": { label: "/cmcd", eligible: (_path, params) => cmcdRollupEligible(params as CmcdQueryParams) },
+  "/api/rum/analytics": { label: "/rum", eligible: (_path, params) => rumRollupEligible(params as RumQueryParams) },
+  "/api/value/summary": { label: "/fastly-value", eligible: valueRollupEligible, decorate: valueStatsDecorator },
+};
+
+/**
+ * Serves the summary-backed sections of an /origin, /performance, /security,
+ * /assets, /cmcd, /rum or /fastly-value read like `cloudNetworkRollup`: over
+ * the raw scan's range and service, with null (or a summary failure) leaving
+ * the read to the raw scan.
+ */
+const RUM_REQUEST_EDGE_COLUMNS = ["timestamp", "ts_ms", "service_id", "rid", "elapsed", "asn"] as const;
+const RUM_REQUEST_EDGE_WINDOW_WIDTHS_MS = [4 * 3_600_000, 3_600_000, 15 * 60_000, 5 * 60_000, 60_000] as const;
+const RUM_ROLLUP_WINDOW_WIDTHS_MS = [12 * 3_600_000, 4 * 3_600_000, 3_600_000, 15 * 60_000, 5 * 60_000, 60_000] as const;
+
+function assertEpochSignal(signal: AbortSignal, entryMetaEpoch: number): void {
+  signal.throwIfAborted();
+  if (entryMetaEpoch !== currentStoreMetaEpoch()) {
+    throw new DOMException("The operation was aborted.", "AbortError");
+  }
+}
+
+async function loadRumRequestEdges(
+  fromMs: number,
+  toMs: number,
+  rids: readonly string[],
+  serviceId: string | undefined,
+  signal: AbortSignal,
+  entryMetaEpoch: number,
+): Promise<Map<string, { edgeMs: number | null; asn: number | null }>> {
+  const result = new Map<string, { edgeMs: number | null; asn: number | null }>();
+  if (!rids.length || !(toMs > fromMs)) return result;
+  assertEpochSignal(signal, entryMetaEpoch);
+
+  const loadEdgeRange = (candidateFromMs: number) => ensureCloudRange(
+    new Date(candidateFromMs).toISOString(),
+    new Date(toMs).toISOString(),
+    signal,
+    ["request"],
+    {
+      serviceId,
+      projection: {
+        columns: [...RUM_REQUEST_EDGE_COLUMNS],
+        requireAnyColumns: ["rid"],
+      },
+    },
+  );
+
+  let effectiveFromMs = fromMs;
+  let loaded: DuckDBReadContext;
+  try {
+    loaded = await loadEdgeRange(fromMs);
+  } catch (error) {
+    if (!(error instanceof CloudBudgetError)) throw error;
+    let narrowed: DuckDBReadContext | null = null;
+    for (const widthMs of RUM_REQUEST_EDGE_WINDOW_WIDTHS_MS) {
+      const candidateFrom = Math.max(fromMs, toMs - widthMs);
+      if (!(candidateFrom > effectiveFromMs && candidateFrom < toMs)) continue;
+      assertEpochSignal(signal, entryMetaEpoch);
+      try {
+        narrowed = await loadEdgeRange(candidateFrom);
+        effectiveFromMs = candidateFrom;
+        break;
+      } catch (narrowError) {
+        if (!(narrowError instanceof CloudBudgetError)) throw narrowError;
+      }
+    }
+    if (!narrowed) throw error;
+    loaded = narrowed;
+  }
+
+  try {
+    loaded.assertCurrent();
+    assertEpochSignal(signal, entryMetaEpoch);
+    const uniqueRids = [...new Set(rids.map((r) => String(r).trim()).filter(Boolean))];
+    if (!uniqueRids.length) return result;
+    const clauses = [
+      serviceId && serviceId !== "default"
+        ? `service_id = ${duckSqlString(serviceId)}`
+        : "1=1",
+      "rid IS NOT NULL",
+      "rid != ''",
+      `ts_ms >= ${Math.floor(effectiveFromMs)}`,
+      `ts_ms < ${Math.ceil(toMs)}`,
+    ];
+    if (uniqueRids.length <= 5000) {
+      clauses.push(`rid IN (${uniqueRids.map(duckSqlString).join(", ")})`);
+    }
+    const rows = await loaded.executeSql<{ rid: string; edge_ms: number | null; req_asn: number | null }>(
+      `SELECT rid, AVG(TRY_CAST(elapsed AS DOUBLE) / 1000.0) AS edge_ms, ANY_VALUE(asn) AS req_asn
+       FROM requests
+       WHERE ${clauses.join(" AND ")}
+       GROUP BY rid`,
+      [],
+      signal,
+    );
+    for (const row of rows) {
+      const rid = typeof row.rid === "string" ? row.rid : "";
+      if (!rid) continue;
+      const rawEdge = row.edge_ms != null ? Number(row.edge_ms) : NaN;
+      const rawAsn = row.req_asn != null ? Number(row.req_asn) : NaN;
+      result.set(rid, {
+        edgeMs: Number.isFinite(rawEdge) ? rawEdge : null,
+        asn: Number.isFinite(rawAsn) && rawAsn > 0 ? Math.trunc(rawAsn) : null,
+      });
+    }
+    return result;
+  } finally {
+    loaded.release?.();
+  }
+}
+
+async function enrichRumRollupResourceTimings(
+  start: string,
+  end: string,
+  params: Record<string, unknown>,
+  serviceId: string | undefined,
+  signal: AbortSignal,
+  entryMetaEpoch: number,
+) {
+  const previous = analyticalQueue;
+  let releaseQueue!: () => void;
+  analyticalQueue = new Promise<void>((resolve) => { releaseQueue = resolve; });
+  const loading = beginCloudLoading("files");
+  let success = false;
+  let rumRead: DuckDBReadContext | undefined;
+  try {
+    await previous;
+    assertEpochSignal(signal, entryMetaEpoch);
+    const loadRumWindow = (fromIso: string) => ensureCloudRange(
+      fromIso,
+      end,
+      signal,
+      ["rum"],
+      { serviceId, rumTables: ["vitals"] },
+    );
+    const startMs = Date.parse(start);
+    const endMs = Date.parse(end);
+    let actualFrom = start;
+    try {
+      rumRead = await loadRumWindow(start);
+    } catch (error) {
+      if (!(error instanceof CloudBudgetError) || !Number.isFinite(startMs) || !Number.isFinite(endMs)) {
+        throw error;
+      }
+      let narrowed: DuckDBReadContext | null = null;
+      for (const widthMs of RUM_ROLLUP_WINDOW_WIDTHS_MS) {
+        const candidateMs = Math.max(startMs, endMs - widthMs);
+        if (!(candidateMs > startMs && candidateMs < endMs)) continue;
+        assertEpochSignal(signal, entryMetaEpoch);
+        const candidateIso = new Date(candidateMs).toISOString();
+        try {
+          narrowed = await loadRumWindow(candidateIso);
+          actualFrom = candidateIso;
+          break;
+        } catch (narrowError) {
+          if (!(narrowError instanceof CloudBudgetError)) throw narrowError;
+        }
+      }
+      if (!narrowed) throw error;
+      rumRead = narrowed;
+    }
+    rumRead.assertCurrent();
+    assertEpochSignal(signal, entryMetaEpoch);
+    const timings = await queryRumResourceTimings({
+      ...(params as RumQueryParams),
+      start_time: actualFrom,
+      end_time: end,
+      ...(serviceId ? { service_id: serviceId } : {}),
+      signal,
+      engine: rumRead,
+      loadRequestEdges: (fromMs, toMs, rids) =>
+        loadRumRequestEdges(fromMs, toMs, rids, serviceId, signal, entryMetaEpoch),
+    });
+    assertEpochSignal(signal, entryMetaEpoch);
+    success = true;
+    return timings;
+  } finally {
+    rumRead?.release?.();
+    loading.finish(success);
+    releaseQueue();
+  }
+}
+
+async function cloudSectionRollup(
+  request: Request,
+  path: string,
+  route: SectionRollup,
+  entryMetaEpoch: number,
+  pathServiceId?: string,
+): Promise<Response | null> {
+  assertAdapterEpoch(request, entryMetaEpoch);
+  const url = new URL(request.url);
+  const params = await readRequestParams(request);
+  assertAdapterEpoch(request, entryMetaEpoch);
+  const body = request.method === "POST" ? params : {};
+  if (route.label === "/security") params.mask_ips = securityMaskIps(request, url, body);
+  const truthyFlag = (v: unknown) => v === "1" || v === "true" || v === true || v === 1;
+  const deferResources = path === "/api/rum/analytics" && truthyFlag(params.defer_resources);
+  const resourcesOnly = path === "/api/rum/analytics" && truthyFlag(params.resources_only);
+  if (!resourcesOnly && !route.eligible(path, params)) return null;
+  if (!resourcesOnly) prewarmRollupWorker();
+  let end = String(params.end_time ?? params.end ?? "");
+  if (!end) {
+    const response = await withLoading("range", () => fetchCloudMetadata("/api/log-extents", request.signal));
+    assertAdapterEpoch(request, entryMetaEpoch);
+    if (!response.ok) return null;
+    end = (await response.json() as { latest_log_at?: string | null }).latest_log_at ?? new Date().toISOString();
+    assertAdapterEpoch(request, entryMetaEpoch);
+  }
+  const { start } = queryRange({ ...params, end }, 24);
+  const rawServiceId = params.service_id ?? request.headers.get("x-service-id");
+  const serviceId = pathServiceId ?? (rawServiceId ? decodeUriStrict(String(rawServiceId)) : undefined);
+  const serviceFlags =
+    path === "/api/assets/aggregates" ||
+    path === "/api/origin/aggregates" ||
+    path === "/api/cmcd/aggregates"
+      ? await loadServiceRollupFlags(serviceId, request.signal)
+      : {};
+  assertAdapterEpoch(request, entryMetaEpoch);
+  const finish = route.decorate?.(start, end, { ...params, ...serviceId ? { service_id: serviceId } : {} });
+  try {
+    // Share the main-thread catalog-manifest + fetchJson cache with concurrent
+    // rum/live-events scans so the rollup worker does not issue a duplicate
+    // GET /api/files?dataset=rum&view=raw request across threads.
+    let rawManifest: Manifest | undefined;
+    if (path === "/api/rum/analytics") {
+      const startMs = Date.parse(start);
+      const endMs = Date.parse(end);
+      if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs > startMs) {
+        const listFrom = new Date(Math.floor(startMs / 1000) * 1000).toISOString();
+        const listTo = new Date(Math.ceil(endMs / 1000) * 1000).toISOString();
+        rawManifest = await fetchManifest(
+          cloudFileSource(serviceId).fetchJson,
+          listFrom,
+          listTo,
+          request.signal,
+          "rum",
+          "raw",
+        );
+        assertAdapterEpoch(request, entryMetaEpoch);
+      }
+    }
+    const hasVitalsFiles = rawManifest
+      ? rawManifest.files.some(
+          (file) =>
+            file.key.includes("/client_vitals/") &&
+            (file.rows === undefined || file.rows > 0),
+        )
+      : true;
+    if (resourcesOnly) {
+      if (!hasVitalsFiles) {
+        return jsonResponse({ slowest_urls: [], slowest_networks: [] }, request);
+      }
+      try {
+        const timings = await enrichRumRollupResourceTimings(
+          start,
+          end,
+          params,
+          serviceId,
+          request.signal,
+          entryMetaEpoch,
+        );
+        return jsonResponse(
+          {
+            slowest_urls: timings?.slowest_urls ?? [],
+            slowest_networks: timings?.slowest_networks ?? [],
+          },
+          request,
+        );
+      } catch (enrichError) {
+        if (enrichError instanceof UnsupportedRumFilterError) {
+          return jsonResponse(
+            { detail: { error: "rum_filters_unsupported", message: enrichError.message } },
+            request,
+            undefined,
+            400,
+          );
+        }
+        if (
+          request.signal.aborted ||
+          entryMetaEpoch !== currentStoreMetaEpoch() ||
+          isAdapterAbortError(enrichError)
+        ) {
+          throw enrichError;
+        }
+        console.warn("flp: /rum resource timings failed; returning empty slowest tables", enrichError);
+        return jsonResponse({ slowest_urls: [], slowest_networks: [] }, request);
+      }
+    }
+    const answer = await rollupAnswer(path, {
+      ...params,
+      start_time: start,
+      end_time: end,
+      ...serviceId ? { service_id: serviceId } : {},
+      ...(serviceFlags.active_log_field_ids ? { active_log_field_ids: serviceFlags.active_log_field_ids } : {}),
+      ...(typeof serviceFlags.edge_only === "boolean" ? { edge_only: serviceFlags.edge_only } : {}),
+      ...(path === "/api/cmcd/aggregates" && typeof serviceFlags.cmcd_available === "boolean"
+        ? { available: serviceFlags.cmcd_available }
+        : {}),
+    }, serviceId, request.signal, rawManifest ? { rawManifest } : undefined);
+    assertAdapterEpoch(request, entryMetaEpoch);
+    if (!answer) return null;
+    let enriched = answer;
+    if (
+      !deferResources &&
+      path === "/api/rum/analytics" &&
+      typeof answer === "object" &&
+      !(answer as { no_data?: boolean }).no_data
+    ) {
+      if (hasVitalsFiles) {
+        try {
+          const timings = await enrichRumRollupResourceTimings(
+            start,
+            end,
+            params,
+            serviceId,
+            request.signal,
+            entryMetaEpoch,
+          );
+          if (timings) {
+            enriched = { ...(answer as Record<string, unknown>), ...timings };
+          }
+        } catch (enrichError) {
+          if (
+            request.signal.aborted ||
+            entryMetaEpoch !== currentStoreMetaEpoch() ||
+            isAdapterAbortError(enrichError)
+          ) {
+            throw enrichError;
+          }
+          console.warn("flp: /rum resource timings failed; returning summary without slowest tables", enrichError);
+        }
+      }
+    }
+    const decorated = finish ? await finish(enriched) : enriched;
+    assertAdapterEpoch(request, entryMetaEpoch);
+    return jsonResponse(decorated, request);
+  } catch (error) {
+    if (request.signal.aborted || entryMetaEpoch !== currentStoreMetaEpoch() || isAdapterAbortError(error) || error instanceof InvalidUriEncodingError) {
+      throw error;
+    }
+    console.warn(`flp: ${route.label} summaries failed; reading raw Parquet`, error);
+    return null;
+  }
+}
+
+/** /insights baselines served from v3 summaries, by the prepared request. */
+const insightBaselines = new WeakMap<Request, RollupResult>();
+
+const QUERY_TABLES = ["logs", "requests", "client_vitals", "client_errors"];
+const QUERY_CUSTOM_TYPES = { string: "VARCHAR", number: "DOUBLE", boolean: "BOOLEAN" } as const;
+const QUERY_FIRST_WINDOW_MS = 3_600_000;
+const SUB_HOUR_FILE_WINDOWS_MS = [15 * 60_000, 5 * 60_000, 60_000] as const;
+
+/**
+ * A `/api/query` scan by the prepared request: its plan, the newest-window
+ * start its read covers (null for the whole range), and how to load the next
+ * wider window.
+ */
+type QueryScan = {
+  plan: CloudQueryScanPlan;
+  windowFrom: number | null;
+  widen(): Promise<{ read: DuckDBReadContext; windowFrom: number | null }>;
+};
+const queryScans = new WeakMap<Request, QueryScan>();
+/** A prepared /api/sessions list: where its first read begins, and how to load more. */
+const sessionScans = new WeakMap<Request, { loadedFromMs: number; loadRange: SessionsRangeLoader }>();
+const scoringScans = new WeakMap<Request, ScoringRangeLoader>();
+const rumRequestEdgesScans = new WeakMap<Request, NonNullable<RumQueryParams["loadRequestEdges"]>>();
+const rumLiveEventsScans = new WeakMap<
+  Request,
+  { windowFrom: number | null; widen: () => Promise<{ read: DuckDBReadContext; windowFrom: number | null }> }
+>();
+/**
+ * The newest window a prepared raw scan narrowed to because its whole range
+ * was over the browser budget; the answer is exact over this window.
+ */
+const rawWindows = new WeakMap<Request, { data_from: string; data_through: string }>();
+/**
+ * Raw scans whose answer over the newest part of a range is still meaningful,
+ * so an over-budget range narrows (see `prepareCloudScan`) rather than 413s.
+ * /query and /insights shorten their own ways; session detail, session events
+ * and exports must cover exactly what they were asked for.
+ */
+const RAW_WINDOW_ROUTES = new RegExp(
+  "^/api/(?:dashboard/bubbleup|origin/.+|performance(?:/aggregates)?|security/(?:aggregates|bundle|top-bots|proxies|threat-intel)" +
+  "|network(?:/(?:bundle|pop-health)|-health|-quality)|value/summary|assets/aggregates|cmcd/aggregates|sessions" +
+  "|insights/patterns|usage/rum-breakdown|rum/(?:analytics|live-events|beacon-health))$" +
+  "|^/api/services/[^/]+/(?:rum/(?:analytics|live-events|beacon-health)|scoring/(?!sessions/).+)$",
+);
+
+/** Adds the window a narrowed scan's answer covers to its JSON response. */
+async function withRawWindow(prepared: Request, response: Response | null): Promise<Response | null> {
+  const rawWindow = rawWindows.get(prepared);
+  if (!rawWindow || response?.status !== 200 || !response.headers.get("content-type")?.includes("json")) return response;
+  const body = await response.json() as unknown;
+  return jsonResponse(body && typeof body === "object" && !Array.isArray(body)
+    ? { ...body, raw_window: rawWindow } : body, prepared);
+}
+
+function queryBudgetError(error: CloudBudgetError, columns: readonly string[] | null): CloudBudgetError {
+  const { detail } = error;
+  if (!detail) return error;
+  const reads = detail.unit === "files" ? `${formatBudgetAmount(detail.unit, detail.needed)} of log data`
+    : `${formatBudgetAmount(detail.unit, detail.needed)} of log data (${columns ? `columns: ${columns.join(", ")}` : "every column"})`;
+  return new CloudBudgetError(`Cloud query over this time range needs ${reads} but the browser scan budget is ${
+    formatBudgetAmount(detail.unit, detail.limit)}; choose a shorter time range${detail.unit === "bytes" ? " or select fewer columns" : ""}`, detail);
+}
+
+function networkBudgetError(error: CloudBudgetError, scans: readonly string[] | null, columns: readonly string[] | null) {
+  const { detail } = error;
+  if (!detail) return error;
+  const reads = detail.unit === "files" ? `${formatBudgetAmount(detail.unit, detail.needed)} of log data`
+    : `${formatBudgetAmount(detail.unit, detail.needed)} of log data (${columns ? `columns: ${columns.join(", ")}` : "every column"})`;
+  return new CloudBudgetError(`Cloud /network ${scans?.join(", ").replaceAll("_", " ") ?? "scan"} over this time range needs ${
+    reads} but the browser scan budget is ${formatBudgetAmount(detail.unit, detail.limit)}; choose a shorter time range`, detail);
+}
+
+/**
+ * Windows (service and end) whose /insights answer came from summaries, so no
+ * raw pass loaded them with every insight column for a follow-up to reuse.
+ */
+const insightsSummaryWindows: string[] = [];
+const insightsWindowKey = (serviceId: unknown, end: unknown) =>
+  `${currentStoreMetaEpoch()}|${serviceId == null ? "" : decodeUriOrRaw(String(serviceId))}|${Date.parse(String(end))}`;
+
+/**
+ * Serves an unfiltered /api/insights read (without explicit `detectors`) from
+ * v3 summaries for both window and baseline, deferring only IP detectors to
+ * the raw follow-up. Null (or a summary failure) falls back to the raw path.
+ */
+async function cloudInsightsRollup(
+  request: Request,
+  entryMetaEpoch: number,
+): Promise<Response | null> {
+  assertAdapterEpoch(request, entryMetaEpoch);
+  const body = await request.clone().json() as Record<string, unknown>;
+  assertAdapterEpoch(request, entryMetaEpoch);
+  if (Array.isArray(body.detectors)) return null;
+  const filters = filtersPayloadToPredicates(body.filters as Parameters<typeof filtersPayloadToPredicates>[0], undefined);
+  if (filters.length) return null;
+  let end = String(body.end_time ?? body.end ?? body.clamp_end ?? "");
+  let earliestLogAt: string | null =
+    typeof body.earliest_log_at === "string" && body.earliest_log_at
+      ? body.earliest_log_at
+      : null;
+  const hasEarliestBound = Object.hasOwn(body, "earliest_log_at");
+  const rawServiceId = body.service_id ?? request.headers.get("x-service-id");
+  const serviceId = rawServiceId ? decodeUriStrict(String(rawServiceId)) : undefined;
+  prewarmRollupWorker();
+  const activeFieldsPromise = cloudActiveLogFieldIds(serviceId, request.signal);
+  activeFieldsPromise.catch(() => {});
+  if (!end || !hasEarliestBound) {
+    const extentsRes = await withLoading("range", () =>
+      fetchCloudMetadata("/api/log-extents", request.signal),
+    ).catch((error: unknown) => {
+      if (request.signal.aborted || entryMetaEpoch !== currentStoreMetaEpoch() || isAdapterAbortError(error)) {
+        throw error;
+      }
+      return null;
+    });
+    assertAdapterEpoch(request, entryMetaEpoch);
+    if (extentsRes?.ok) {
+      const extents = (await extentsRes.json().catch(() => null)) as {
+        earliest_log_at?: string | null;
+        latest_log_at?: string | null;
+      } | null;
+      assertAdapterEpoch(request, entryMetaEpoch);
+      if (!hasEarliestBound) earliestLogAt = extents?.earliest_log_at ?? null;
+      if (!end) end = extents?.latest_log_at ?? new Date().toISOString();
+    } else if (!end) {
+      return null;
+    }
+  }
+  const maskIps = Boolean(body.mask_ips) || request.headers.get("x-mask-ips") === "1" ||
+    productRoleMasksPii(useSessionRoleStore.getState().role);
+  try {
+    const enabledLogFields = [...await activeFieldsPromise];
+    assertAdapterEpoch(request, entryMetaEpoch);
+    const answer = await rollupAnswer("/api/insights/rollup", {
+      ...body,
+      clamp_end: end,
+      ...(earliestLogAt ? { earliest_log_at: earliestLogAt } : {}),
+      ...(serviceId ? { service_id: serviceId } : {}),
+      mask_ips: maskIps,
+      enabled_log_fields: enabledLogFields,
+    }, serviceId, request.signal);
+    assertAdapterEpoch(request, entryMetaEpoch);
+    if (!answer) return null;
+    const windowEnd = (answer as { window_end?: string }).window_end;
+    if (windowEnd) {
+      insightsSummaryWindows.push(insightsWindowKey(serviceId, windowEnd));
+      if (insightsSummaryWindows.length > 8) insightsSummaryWindows.shift();
+    }
+    return jsonResponse(answer, request);
+  } catch (error) {
+    if (request.signal.aborted || entryMetaEpoch !== currentStoreMetaEpoch() || isAdapterAbortError(error) || error instanceof InvalidUriEncodingError) {
+      throw error;
+    }
+    console.warn("flp: /insights summaries failed; reading raw Parquet", error);
+    return null;
+  }
+}
+
+/**
+ * Merges the v3 summaries for an /insights baseline over the range the raw
+ * scan would use, so only the window needs raw Parquet. A detector follow-up
+ * uses it only when the summaries keep every requested detector's baseline
+ * (the IP detectors' `ins_ip`), since their window still needs raw rows. Null
+ * (or a summary failure) leaves the baseline to the raw scan.
+ */
+async function cloudInsightsBaseline(
+  request: Request,
+  entryMetaEpoch: number,
+): Promise<RollupResult | null> {
+  assertAdapterEpoch(request, entryMetaEpoch);
+  const body = await request.clone().json() as Record<string, unknown>;
+  assertAdapterEpoch(request, entryMetaEpoch);
+  const detectors = Array.isArray(body.detectors) ? body.detectors as string[] : null;
+  if (detectors && detectors.length > 0 && (
+    detectors.every((id) => CURRENT_WINDOW_INSIGHT_DETECTORS.has(id) && id !== "content_discovery") ||
+    detectors.some((id) => INSIGHTS_DEFERRED.has(id))
+  )) {
+    return null;
+  }
+  const filters = filtersPayloadToPredicates(body.filters as Parameters<typeof filtersPayloadToPredicates>[0], undefined);
+  if (filters.length) return null;
+  let end = String(body.end_time ?? body.end ?? body.clamp_end ?? "");
+  if (!end) {
+    const response = await withLoading("range", () => fetchCloudMetadata("/api/log-extents", request.signal));
+    assertAdapterEpoch(request, entryMetaEpoch);
+    if (!response.ok) return null;
+    end = (await response.json() as { latest_log_at?: string | null }).latest_log_at ?? new Date().toISOString();
+    assertAdapterEpoch(request, entryMetaEpoch);
+  }
+  const rawServiceId = body.service_id ?? request.headers.get("x-service-id");
+  const serviceId = rawServiceId ? decodeUriStrict(String(rawServiceId)) : undefined;
+  try {
+    const baseline = await rollupAnswer("/api/insights", { ...body, clamp_end: end }, serviceId,
+      request.signal) as RollupResult | null;
+    assertAdapterEpoch(request, entryMetaEpoch);
+    if (baseline && detectors) {
+      const deferred = insightsDeferredDetectors(baseline.rollup);
+      const schemaUnevaluated = insightsSchemaUnevaluatedDetectors(baseline.rollup);
+      if (detectors.some((id) => deferred.has(id) || schemaUnevaluated.has(id))) return null;
+    }
+    return baseline;
+  } catch (error) {
+    if (request.signal.aborted || entryMetaEpoch !== currentStoreMetaEpoch() || isAdapterAbortError(error) || error instanceof InvalidUriEncodingError) {
+      throw error;
+    }
+    console.warn("flp: /insights baseline summaries failed; reading raw Parquet", error);
+    return null;
+  }
+}
+
+/** Insights availability from the service's log field settings; no raw file is read. */
+async function cloudInsightAvailability(request: Request, entryMetaEpoch: number): Promise<Response> {
+  const params = await readRequestParams(request);
+  assertAdapterEpoch(request, entryMetaEpoch);
+  const serviceId = params.service_id ?? request.headers.get("x-service-id") ?? undefined;
+  const enabled = await cloudActiveLogFieldIds(serviceId ? decodeUriStrict(String(serviceId)) : undefined, request.signal);
+  assertAdapterEpoch(request, entryMetaEpoch);
+  return jsonResponse(handleInsightAvailability(serviceId ? String(serviceId) : undefined, enabled), request);
+}
+
+function extractRowGroupFilters(params: Record<string, unknown>): RowGroupFilterPredicate[] {
+  for (const raw of [params.filters, params.custom_filters]) {
+    let obj: unknown = raw;
+    if (typeof obj === "string" && obj.trim()) {
+      try { obj = JSON.parse(obj); } catch { obj = null; }
+    }
+    if (obj && typeof obj === "object" && !Array.isArray(obj) && (obj as { filter_mode?: unknown }).filter_mode === "or") {
+      return [];
+    }
+  }
+  const grouped = new Map<string, { field: string; mode: "include" | "exclude"; values: string[] }>();
+  const add = (field: string, mode: "include" | "exclude", value: string) => {
+    if (!value) return;
+    const key = `${field}\0${mode}`;
+    const entry = grouped.get(key) ?? { field, mode, values: [] };
+    if (!entry.values.includes(value)) entry.values.push(value);
+    grouped.set(key, entry);
+  };
+  for (const pred of filtersPayloadToPredicates(
+    params.filters as Parameters<typeof filtersPayloadToPredicates>[0],
+    params.custom_filters as Parameters<typeof filtersPayloadToPredicates>[1],
+  )) {
+    add(pred.field, pred.mode, pred.value);
+  }
+  const scalarMap: readonly [string, string][] = [
+    ["filter_country", "country"],
+    ["filter_pop", "pop"],
+    ["filter_asn", "asn"],
+    ["filter_sf", "cmcd_sf"],
+    ["filter_ot", "cmcd_ot"],
+    ["filter_st", "cmcd_st"],
+    ["filter_cid", "cmcd_cid"],
+  ];
+  for (const [paramKey, col] of scalarMap) {
+    const val = params[paramKey];
+    if (val !== undefined && val !== null && String(val) !== "") {
+      add(col, "include", String(val));
+    }
+  }
+  return [...grouped.values()];
+}
+
+const BUBBLEUP_SCAN_COLUMNS = [
+  "ts_ms",
+  "status",
+  "cache",
+  "pop",
+  "country",
+  "asn",
+  "method",
+  "proto",
+  "host",
+  "resp_header_content_type",
+  "url",
+  "ip",
+  "edge_sid",
+] as const;
+
+const BUBBLEUP_PII_COLUMNS = new Set(["ip", "edge_sid"]);
+
+function resolveRequestMaskIpsAndRole(
+  request: Request,
+  params: Record<string, unknown>,
+): {
+  maskIps: boolean;
+  role: ProductRole;
+} {
+  const role = useSessionRoleStore.getState().role;
+  const isNoPii =
+    Boolean(params.mask_ips) ||
+    request.headers.get("x-mask-ips") === "1" ||
+    productRoleMasksPii(role);
+  return {
+    maskIps: isNoPii,
+    role,
+  };
+}
+
+function isPiiFilterColumn(field: string): boolean {
+  const lower = field.trim().toLowerCase();
+  const stripped = lower.replace(/^(?:xfilter_|filter_|_cf_)/, "").replace(/_\d+$/, "");
+  return (
+    IP_PII_COLUMNS.has(lower) ||
+    IP_PII_COLUMNS.has(stripped) ||
+    SESSION_PII_COLUMNS.has(lower) ||
+    SESSION_PII_COLUMNS.has(stripped)
+  );
+}
+
+function bubbleupScanColumns(
+  filters: unknown,
+  customFilters?: unknown,
+  maskIps = false,
+): string[] | null {
+  if (
+    filters !== undefined &&
+    filters !== null &&
+    filters !== "" &&
+    ((typeof filters !== "object" && typeof filters !== "string") || Array.isArray(filters))
+  ) {
+    return null;
+  }
+  const baseCols = maskIps
+    ? BUBBLEUP_SCAN_COLUMNS.filter((col) => !BUBBLEUP_PII_COLUMNS.has(col))
+    : BUBBLEUP_SCAN_COLUMNS;
+  const filterCols = filtersPayloadToPredicates(
+    filters as Parameters<typeof filtersPayloadToPredicates>[0],
+    customFilters as Parameters<typeof filtersPayloadToPredicates>[1],
+  )
+    .map((pred) => pred.field)
+    .filter((field) => !maskIps || !isPiiFilterColumn(field));
+  return [...new Set([...baseCols, ...filterCols])];
+}
+
+async function prepareCloudScan(
+  request: Request,
+  insightBaseline?: RollupResult,
+  entryMetaEpoch: number = currentStoreMetaEpoch(),
+): Promise<Request> {
+  assertAdapterEpoch(request, entryMetaEpoch);
+  const engine = getDuckDBEngine();
+  const generation = await engine.beginRequest();
+  generation.assertCurrent();
+  assertAdapterEpoch(request, entryMetaEpoch);
+  const url = new URL(request.url);
+  const params = await readRequestParams(request);
+  generation.assertCurrent();
+  assertAdapterEpoch(request, entryMetaEpoch);
+  const token = typeof params.session_token === "string" ? openSessionToken(params.session_token) : null;
+  const dataset = params.dataset;
+  if (url.pathname === "/api/query/pipe" && typeof params.pipe === "string") {
+    params.sql = compilePipeToDuckDBSql(
+      params.pipe,
+      dataset === "client_vitals" || dataset === "client_errors" ? dataset : "logs",
+    );
+  }
+  const rumRequestLog = url.pathname.endsWith("/rum/request-log");
+  const rumWaterfall = /^\/api\/services\/[^/]+\/rum\/waterfall$/.test(url.pathname);
+  const rum = !rumRequestLog && !rumWaterfall && (
+    /\/rum\//.test(url.pathname) || url.pathname === "/api/usage/rum-breakdown" ||
+    dataset === "client_vitals" || dataset === "client_errors"
+  );
+  const rawServiceId = url.pathname.match(/^\/api\/services\/([^/]+)\//)?.[1] ??
+    params.service_id ?? request.headers.get("x-service-id") ?? token?.svc ?? undefined;
+  const decodedServiceId = rawServiceId ? decodeUriStrict(String(rawServiceId)) : undefined;
+  // The field catalog doesn't depend on the range, so it loads alongside the range lookup.
+  let catalogLoad: ReturnType<typeof loadCloudCatalog> | null = null;
+  if (!rum && !rumRequestLog && decodedServiceId) {
+    const catalogUrl = new URL("/api/log-fields/catalog", request.url);
+    catalogUrl.searchParams.set("service_id", decodedServiceId);
+    catalogLoad = loadCloudCatalog(new Request(catalogUrl, request), entryMetaEpoch);
+    catalogLoad.catch(() => {});
+  }
+  const bubbleup = url.pathname === "/api/dashboard/bubbleup";
+  const finiteEpochMs = (value: unknown): number | null =>
+    typeof value === "string" || typeof value === "number" ? parseEpochMs(value) : null;
+  const bubbleupStarts = bubbleup
+    ? [params.start_time, params.start, params.baseline_start_time]
+        .map(finiteEpochMs)
+        .filter((ms): ms is number => ms !== null && Number.isFinite(ms))
+    : [];
+  const bubbleupEnds = bubbleup
+    ? [params.end_time, params.end, params.clamp_end, params.baseline_end_time]
+        .map(finiteEpochMs)
+        .filter((ms): ms is number => ms !== null && Number.isFinite(ms))
+    : [];
+  const tsAnchorMs = (rumRequestLog || rumWaterfall) && typeof params.timestamp === "string" ? Date.parse(params.timestamp) : NaN;
+  let end = Number.isFinite(tsAnchorMs)
+    ? new Date(tsAnchorMs + 7_200_000).toISOString()
+    : bubbleupEnds.length > 0
+      ? new Date(Math.max(...bubbleupEnds)).toISOString()
+      : String(params.end_time ?? params.end ?? params.clamp_end ?? token?.e ?? "");
+  if (!end) {
+    const response = await withLoading("range", () =>
+      fetchCloudMetadata("/api/log-extents", request.signal));
+    assertAdapterEpoch(request, entryMetaEpoch);
+    if (!response.ok) throw new Error(`Cloud range discovery failed (${response.status})`);
+    const extents = await response.json() as { latest_log_at?: string | null };
+    generation.assertCurrent();
+    assertAdapterEpoch(request, entryMetaEpoch);
+    end = extents.latest_log_at ?? new Date().toISOString();
+  }
+  const detectorsList = Array.isArray(params.detectors) ? params.detectors.map(String) : undefined;
+  const strictWindowOnly = url.pathname === "/api/insights" && (
+    request.headers.get("x-flp-insights-window-only") === "1" ||
+    Boolean(detectorsList?.length && detectorsList.every((id) => CURRENT_WINDOW_INSIGHT_DETECTORS.has(id) && id !== "content_discovery"))
+  );
+  const scoring = /\/scoring\//.test(url.pathname);
+  const historyHours = url.pathname.startsWith("/api/insights")
+    ? Number(params.window_size_hrs ?? 24) + (insightBaseline || strictWindowOnly ? 0 : Number(params.baseline_hours ?? 168))
+    : scoring ? Number(params.since_hours ?? (url.pathname.includes("/sessions/") ? Number(params.since_days ?? 30) * 24 : 24)) : 24;
+  const start = Number.isFinite(tsAnchorMs)
+    ? new Date(tsAnchorMs - 7_200_000).toISOString()
+    : bubbleupStarts.length > 0
+      ? new Date(Math.min(...bubbleupStarts)).toISOString()
+      : String((!bubbleup ? params.start_time ?? params.start : undefined) ?? token?.s ??
+        new Date(Date.parse(end) - historyHours * 3_600_000).toISOString());
+  if (!Number.isFinite(Date.parse(start)) || !Number.isFinite(Date.parse(end)) ||
+      Date.parse(start) > Date.parse(end) || !token && Date.parse(start) === Date.parse(end)) {
+    throw new Error("Invalid Cloud query time range");
+  }
+  const scanStart = url.pathname.startsWith("/api/insights")
+    ? new Date(Math.min(Date.parse(start), Date.parse(end) - historyHours * 3_600_000)).toISOString() : start;
+  let customFields: CustomField[] = [];
+  if (catalogLoad) {
+    const catalog = await catalogLoad;
+    generation.assertCurrent();
+    assertAdapterEpoch(request, entryMetaEpoch);
+    if (catalog instanceof Response) throw new Error(`Cloud field discovery failed (${catalog.status})`);
+    customFields = (catalog.fields ?? []).filter((field) => field.is_custom).map((field) => ({
+      id: field.id,
+      type: /BOOL/i.test(String(field.sql_type)) ? "boolean"
+        : /INT|FLOAT|DOUBLE|DECIMAL|REAL/i.test(String(field.sql_type)) ? "number" : "string",
+    }));
+  }
+  // Detail and arbitrary SQL may explicitly include their upper endpoint.
+  const scanEnd = token || url.pathname === "/api/query" || url.pathname === "/api/query/pipe" ? new Date(Date.parse(end) + 1).toISOString() : end;
+  const insights = url.pathname === "/api/insights" || url.pathname === "/api/insights/cache-collapse-detail";
+  const filters = url.pathname === "/api/insights"
+    ? filtersPayloadToPredicates(params.filters as Parameters<typeof filtersPayloadToPredicates>[0], undefined) : [];
+  const network = /^\/api\/network(?:\/(?:bundle|pop-health)|-health|-quality)$/.test(url.pathname);
+  const originScan = url.pathname.startsWith("/api/origin/");
+  const scoringRoute = url.pathname.match(/^\/api\/services\/[^/]+\/scoring\/(.+)$/)?.[1];
+  const scanColumns = url.pathname === "/api/insights/patterns" ? ["url", "rid", "ts_ms", "service_id"]
+    : bubbleup ? bubbleupScanColumns(params.filters, params.custom_filters, resolveRequestMaskIpsAndRole(request, params).maskIps)
+    : network ? networkScanColumns(url.pathname, params)
+    : originScan ? originScanColumns(url.pathname, params)
+    : url.pathname === "/api/value/summary" ? valueScanColumns(params)
+    : url.pathname === "/api/assets/aggregates" ? assetsScanColumns(params.filters, params.sections)
+    : /^\/api\/performance(?:\/aggregates)?$/.test(url.pathname) ? performanceScanColumns(params.filters)
+    : url.pathname === "/api/sessions" ? sessionsListColumns(params.filters, params.sort_by)
+    : /^\/api\/security\/(?:aggregates|bundle|top-bots|proxies(?:\/export)?)$/.test(url.pathname)
+      ? securityScanColumns(
+          params.filters,
+          url.pathname === "/api/security/top-bots"
+            ? ["top_bots"]
+            : url.pathname.startsWith("/api/security/proxies")
+              ? ["proxies"]
+              : Array.isArray(params.sections)
+                ? params.sections.filter((s): s is string => typeof s === "string")
+                : undefined,
+        )
+    : url.pathname === "/api/security/threat-intel" ? threatIntelScanColumns(params.filters)
+    : url.pathname === "/api/cmcd/aggregates"
+      ? cmcdScanColumns(params.filters, params.sections, {
+          filter_sf: typeof params.filter_sf === "string" ? params.filter_sf : undefined,
+          filter_ot: typeof params.filter_ot === "string" ? params.filter_ot : undefined,
+          filter_st: typeof params.filter_st === "string" ? params.filter_st : undefined,
+          filter_cid: typeof params.filter_cid === "string" ? params.filter_cid : undefined,
+        })
+    : rumRequestLog ? [
+        "timestamp", "ts_ms", "service_id", "rid", "method", "url", "host", "status", "cache",
+        "pop", "country", "city", "region", "asn", "elapsed", "ttfb", "resp_bytes", "ip", "ua", "proto", "tls",
+      ]
+    : scoringRoute ? scoringScanColumns(scoringRoute) : null;
+  const detectors = Array.isArray(params.detectors) ? params.detectors as string[] : undefined;
+  const queryPlan = (url.pathname === "/api/query" || url.pathname === "/api/query/pipe") ? await planCloudQueryScan(params as unknown as QueryRequest, {
+    tableName: rum ? String(dataset) : "requests",
+    allowedTables: QUERY_TABLES,
+    customColumns: Object.fromEntries(customFields.map((field) => [field.id, QUERY_CUSTOM_TYPES[field.type]])),
+    runSql: (sql) => generation.executeSql(sql, [], request.signal),
+    signal: request.signal,
+  }) : null;
+  generation.assertCurrent();
+  assertAdapterEpoch(request, entryMetaEpoch);
+  // Newest-first windows end at the range end: 1h, then 4x wider until the whole range.
+  const endMs = Date.parse(end);
+  const windowFromIso = (windowMs: number, minFromMs: number): string | null => {
+    const from = Math.floor((endMs - windowMs) / 1000) * 1000;
+    return from > minFromMs ? new Date(from).toISOString() : null;
+  };
+  const queryWindow = (step: number): string | null =>
+    windowFromIso(QUERY_FIRST_WINDOW_MS * 4 ** step, Date.parse(scanStart));
+  const loadQuery = async (from: string) => {
+    assertAdapterEpoch(request, entryMetaEpoch);
+    return ensureCloudRange(from, scanEnd, request.signal, rum ? ["rum"] : ["request"], {
+      serviceId: decodedServiceId, customFields,
+      ...queryPlan?.columns && !rum ? { projection: { columns: queryPlan.columns } } : {},
+    }).catch((error: unknown) => {
+      throw error instanceof CloudBudgetError ? queryBudgetError(error, rum ? null : queryPlan?.columns ?? null) : error;
+    });
+  };
+  const firstQueryWindow = queryPlan?.newestFirst ? queryWindow(0) : null;
+  const rowGroupFilters = !insights && scanColumns ? extractRowGroupFilters(params) : [];
+  const loadSessions = async (fromMs: number, toMs: number, columns: readonly string[] | null) => {
+    assertAdapterEpoch(request, entryMetaEpoch);
+    return ensureCloudRange(
+      new Date(fromMs).toISOString(), new Date(toMs).toISOString(), request.signal, ["request"], {
+        serviceId: decodedServiceId, customFields,
+        ...columns ? { projection: {
+          columns: [...columns],
+          preferWholeUpToBytes: WHOLE_FALLBACK_HIGH_FANOUT_MAX_BYTES,
+          ...rowGroupFilters.length ? { filters: rowGroupFilters } : {},
+        } } : {},
+      });
+  };
+  const sessionsFrom = url.pathname === "/api/sessions"
+    ? sessionsLoadFrom(params, Date.parse(scanStart), Date.parse(end)) : Date.parse(scanStart);
+  const followUp = Boolean(detectors) && url.pathname === "/api/insights";
+  const widenFollowUp = followUp && !insightsSummaryWindows.includes(insightsWindowKey(decodedServiceId, end));
+  const scoringRequireAny = scoringRoute ? scoringRequiredAnyColumns(scoringRoute) : [];
+  const rumLiveEvents = url.pathname.endsWith("/rum/live-events");
+  const firstRumLiveWindow = rumLiveEvents && !params.since ? queryWindow(0) : null;
+  const firstFrom =
+    firstRumLiveWindow ??
+    (sessionsFrom > Date.parse(scanStart) ? new Date(sessionsFrom).toISOString() : scanStart);
+  const isBoundedFollowUp = insights && (
+    request.headers.get("x-flp-insights-followup") === "1" ||
+    request.headers.get("x-flp-insights-window-only") === "1"
+  );
+  const loadRange = (wider: boolean, from = firstFrom) => ensureCloudRange(
+    from, scanEnd, request.signal, rumWaterfall ? ["request", "rum"] : rum ? ["rum"] : ["request"], {
+    serviceId: decodedServiceId, customFields,
+    ...insights ? { projection: {
+      columns: insightScanColumns(filters, detectors),
+      ...request.headers.get("x-flp-cloud-prefetch") === "1" ? { maxBytes: PREFETCH_PROJECTION_BYTES } : {},
+      ...isBoundedFollowUp ? { maxBytes: FOLLOWUP_PROJECTION_BYTES, maxFiles: FOLLOWUP_MAX_FILES } : {},
+      // A detector follow-up reuses the window its summary pass already loaded with every insight column.
+      ...wider ? { wider: {
+        from: new Date(Date.parse(end) - Number(params.window_size_hrs ?? 24) * 3_600_000).toISOString(),
+        columns: insightScanColumns(filters),
+      } } : {},
+    } } : scanColumns ? { projection: {
+      columns: scanColumns,
+      ...url.pathname === "/api/sessions" ? { preferWholeUpToBytes: WHOLE_FALLBACK_HIGH_FANOUT_MAX_BYTES } : {},
+      ...url.pathname === "/api/cmcd/aggregates"
+        ? { requireAnyColumns: CMCD_REQUIRED_ANY_COLUMNS }
+        : rumRequestLog
+          ? { requireAnyColumns: ["rid"] }
+          : scoringRequireAny.length > 0
+            ? { requireAnyColumns: scoringRequireAny }
+            : {},
+      ...rowGroupFilters.length ? { filters: rowGroupFilters } : {},
+    } } : {},
+  });
+  // A range over budget is answered exactly over the widest newest window that fits
+  // (1h, then 4x wider, as /api/query widens), rather than refused.
+  const narrowable = !insights && !queryPlan && !token && RAW_WINDOW_ROUTES.test(url.pathname) && !params.network_residual;
+  let rawWindowFrom: string | null = null;
+  const loadNewestWindow = async (error: unknown): Promise<DuckDBReadContext> => {
+    if (!narrowable || !(error instanceof CloudBudgetError)) throw error;
+    const firstFromMs = Date.parse(firstFrom);
+    const froms: string[] = [];
+    for (let step = 0; ; step++) {
+      const from = queryWindow(step);
+      if (from === null || Date.parse(from) <= firstFromMs) break;
+      froms.unshift(from);
+    }
+    let lastBudgetError: CloudBudgetError = error;
+    const tryWindows = async (candidates: readonly string[]): Promise<DuckDBReadContext | null> => {
+      for (const from of candidates) {
+        assertAdapterEpoch(request, entryMetaEpoch);
+        try {
+          const narrowed = await loadRange(false, from);
+          rawWindowFrom = from;
+          return narrowed;
+        } catch (narrowError) {
+          if (!(narrowError instanceof CloudBudgetError)) throw narrowError;
+          lastBudgetError = narrowError;
+        }
+      }
+      return null;
+    };
+    const hourOrWider = await tryWindows(froms);
+    if (hourOrWider) return hourOrWider;
+    if (lastBudgetError.detail?.unit === "files" && sessionsFrom <= Date.parse(scanStart)) {
+      const subHourFroms = SUB_HOUR_FILE_WINDOWS_MS
+        .map((windowMs) => windowFromIso(windowMs, firstFromMs))
+        .filter((from): from is string => from !== null);
+    const subHour = await tryWindows(subHourFroms);
+      if (subHour) return subHour;
+    }
+    throw lastBudgetError;
+  };
+  const loadRequestLogRadius = async (error: unknown): Promise<DuckDBReadContext> => {
+    if (!rumRequestLog || !Number.isFinite(tsAnchorMs) || !(error instanceof CloudBudgetError)) {
+      throw error;
+    }
+    let lastBudgetError: CloudBudgetError = error;
+    for (const radiusMs of [30 * 60_000, 10 * 60_000, 2 * 60_000]) {
+      assertAdapterEpoch(request, entryMetaEpoch);
+      try {
+        return await ensureCloudRange(
+          new Date(tsAnchorMs - radiusMs).toISOString(),
+          new Date(tsAnchorMs + radiusMs).toISOString(),
+          request.signal,
+          ["request"],
+          {
+            serviceId: decodedServiceId,
+            customFields,
+            ...scanColumns ? { projection: { columns: scanColumns, requireAnyColumns: ["rid"] } } : {},
+          },
+        );
+      } catch (narrowError) {
+        if (!(narrowError instanceof CloudBudgetError)) throw narrowError;
+        lastBudgetError = narrowError;
+      }
+    }
+    throw lastBudgetError;
+  };
+  const read = queryPlan ? await loadQuery(firstQueryWindow ?? scanStart) : await loadRange(widenFollowUp).catch((error: unknown) => {
+    // When no earlier pass loaded the window wide, its every-column read can outgrow the budget alone.
+    if (widenFollowUp && error instanceof CloudBudgetError) return loadRange(false);
+    throw error;
+  }).catch(loadRequestLogRadius).catch(loadNewestWindow).catch((error: unknown) => {
+    throw network && error instanceof CloudBudgetError
+      ? networkBudgetError(error, networkScans(url.pathname, params.sections), scanColumns) : error;
+  });
+  try {
+    generation.assertCurrent();
+    assertAdapterEpoch(request, entryMetaEpoch);
+    const rawWindow = rawWindowFrom === null ? null
+      : { data_from: rawWindowFrom, data_through: new Date(Date.parse(end)).toISOString() };
+    let rumStep = 0;
+    const attachRumScans = (prepared: Request) => {
+      if (url.pathname.endsWith("/rum/analytics")) {
+        rumRequestEdgesScans.set(prepared, (fromMs, toMs, rids) =>
+          loadRumRequestEdges(fromMs, toMs, rids, decodedServiceId, request.signal, entryMetaEpoch));
+      }
+      if (rumLiveEvents && firstRumLiveWindow !== null && rawWindowFrom === null) {
+        rumLiveEventsScans.set(prepared, {
+          windowFrom: Date.parse(firstRumLiveWindow),
+          widen: async () => {
+            const nextFrom = queryWindow(++rumStep);
+            assertAdapterEpoch(request, entryMetaEpoch);
+            return {
+              read: await loadRange(false, nextFrom ?? scanStart),
+              windowFrom: nextFrom === null ? null : Date.parse(nextFrom),
+            };
+          },
+        });
+      }
+    };
+    if (request.method === "POST") {
+      const prepared = bindCloudReadContext(new Request(request, { body: JSON.stringify({ ...params,
+        start_time: rawWindowFrom ?? params.start_time ?? start, end_time: params.end_time ?? end,
+        ...(decodedServiceId ? { service_id: decodedServiceId } : {}),
+        ...(url.pathname.startsWith("/api/insights") ? { clamp_end: end } : {}),
+      }) }), read);
+      if (insightBaseline) insightBaselines.set(prepared, insightBaseline);
+      if (rawWindow) rawWindows.set(prepared, rawWindow);
+      attachRumScans(prepared);
+      if (url.pathname === "/api/sessions") {
+        sessionScans.set(prepared, { loadedFromMs: rawWindowFrom === null ? sessionsFrom : Date.parse(rawWindowFrom),
+          loadRange: async (fromMs, toMs, columns) => {
+            const loaded = await loadSessions(fromMs, toMs, columns);
+            return { runSql: (sql) => loaded.executeSql<Record<string, unknown>>(sql, [], request.signal),
+              release: () => loaded.release?.(), presentColumns: () => loaded.getPresentColumns() };
+          } });
+      }
+      if (queryPlan) {
+        let step = 0;
+        queryScans.set(prepared, {
+          plan: queryPlan,
+          windowFrom: firstQueryWindow === null ? null : Date.parse(firstQueryWindow),
+          widen: async () => {
+            const from = queryWindow(++step);
+            return { read: await loadQuery(from ?? scanStart), windowFrom: from === null ? null : Date.parse(from) };
+          },
+        });
+      }
+      return prepared;
+    }
+    if (rawWindowFrom !== null) url.searchParams.set("start_time", rawWindowFrom);
+    else if (!url.searchParams.has("start_time")) url.searchParams.set("start_time", start);
+    if (!url.searchParams.has("end_time")) url.searchParams.set("end_time", end);
+    if (decodedServiceId && !url.searchParams.has("service_id")) url.searchParams.set("service_id", decodedServiceId);
+    const prepared = bindCloudReadContext(new Request(url, request), read);
+    if (rawWindow) rawWindows.set(prepared, rawWindow);
+    attachRumScans(prepared);
+    if (/^\/api\/services\/[^/]+\/scoring\/(?:analytics|top-flagged)$/.test(url.pathname)) {
+      scoringScans.set(prepared, async (fromMs, toMs, columns) => {
+        assertAdapterEpoch(request, entryMetaEpoch);
+        const loaded = await ensureCloudRange(
+          new Date(fromMs).toISOString(), new Date(toMs).toISOString(), request.signal, ["request"], {
+            serviceId: decodedServiceId, customFields,
+            ...columns ? { projection: {
+              columns: [...columns],
+              ...scoringRequireAny.length > 0 ? { requireAnyColumns: scoringRequireAny } : {},
+              ...rowGroupFilters.length ? { filters: rowGroupFilters } : {},
+            } } : {},
+          });
+        return {
+          runSql: (sql) => loaded.executeSql<Record<string, unknown>>(sql, [], request.signal),
+          release: () => loaded.release?.(),
+          presentColumns: () => loaded.getPresentColumns(),
+        };
+      });
+    }
+    return prepared;
+  } catch (error) {
+    read.release?.();
+    throw error;
+  }
+}
+
+export async function handleCloudAnalyticalRequest(
+  request: Request,
+): Promise<Response | null> {
+  const entryMetaEpoch = currentStoreMetaEpoch();
+  const url = new URL(request.url);
+  const serviceId = url.searchParams.get("service_id") ?? request.headers.get("x-service-id");
+  const origin = captureCloudQueryContext();
+  const handle = () => handleCloudRequest(request, origin, entryMetaEpoch).catch((error: unknown) => {
+    if (error instanceof InvalidUriEncodingError) {
+      return Response.json(
+        { detail: { error: "invalid_uri_encoding", message: error.message } },
+        { status: 400 },
+      );
+    }
+    if (!(error instanceof CloudBudgetError)) throw error;
+    return Response.json(
+      { detail: { error: "cloud_scan_budget_exceeded", message: error.message, messages: [error.message] } },
+      { status: 413 },
+    );
+  });
+  // A speculative prefetch is not part of the page's selected result; its budget miss is expected.
+  if (request.headers.get("x-flp-cloud-prefetch") === "1") return handle();
+  return measureCloudQuery(`api.${url.pathname}`, handle, undefined, serviceId);
+}
+
+async function handleCloudRequest(
+  request: Request,
+  origin?: CloudQueryContext,
+  entryMetaEpoch: number = currentStoreMetaEpoch(),
+): Promise<Response | null> {
+  const url = new URL(request.url);
+  const path = url.pathname;
+  const configMutation = isCloudConfigMutation(request.method, path);
+  if (
+    !configMutation &&
+    !["GET", "HEAD"].includes(request.method) &&
+    !isLocalScan(path, request.method) &&
+    !(request.method === "POST" && isReadOnlyCloudPost(path))
+  ) {
+    invalidateCloudMetadataCache();
+    resetUsageSettingsCache({ abortActive: false });
+  }
+  const response = await handleCloudRequestInner(request, origin, entryMetaEpoch);
+  const isEventStream =
+    response?.headers.get("content-type")?.includes("text/event-stream") === true;
+  if (configMutation && response?.ok && !isEventStream) {
+    invalidateCloudConfigMetadata();
+  }
+  return response;
+}
+
+export { isCloudConfigMutation };
+
+async function handleCloudRequestInner(
+  request: Request,
+  origin?: CloudQueryContext,
+  entryMetaEpoch: number = currentStoreMetaEpoch(),
+): Promise<Response | null> {
+  const url = new URL(request.url);
+  const path = url.pathname;
+  const runJobStream = (jobId: string, signal: AbortSignal) => {
+    return sseResponse((emit) => {
+      let invalidated = false;
+      const emitAndInvalidate: SseEmit = (payload) => {
+        emit(payload);
+        if (
+          !invalidated &&
+          (payload.type === "done" || payload.type === "error")
+        ) {
+          invalidated = true;
+          invalidateCloudConfigMetadata();
+        }
+      };
+      return stepJobToCompletion(jobId, emitAndInvalidate, signal);
+    }, signal);
+  };
+  if (request.method === "POST" && /^\/api\/services\/[^/]+\/rum\/(?:enable|disable|upgrade|settings)$/.test(path)) {
+    return cloudRumMutation(request, runJobStream);
+  }
+  if (/^\/api\/services\/[^/]+\/(?:logging-settings(?:\/update)?|log-fields)$/.test(path)) {
+    const bridged = await cloudLoggingSettings(request, runJobStream);
+    if (bridged) return bridged;
+  }
+  if (/^\/api\/services\/[^/]+\/custom-fields(?:\/|$)/.test(path)) {
+    const bridged = await cloudCustomFields(request);
+    if (bridged) return bridged;
+  }
+  if (path === "/api/admin/reset-logs") {
+    const bridged = await cloudDeleteData(request);
+    if (bridged) return bridged;
+  }
+  if (path === "/api/provision/teardown") {
+    const bridged = await cloudTeardown(request, runJobStream);
+    if (bridged) return bridged;
+  }
+  if (path === "/api/provision/execute") {
+    const bridged = await cloudProvisionExecute(request, runJobStream);
+    if (bridged) return bridged;
+  }
+  if (path === "/api/provision/terraform/export" && request.method === "POST") {
+    const res = await fetch("/api/provision/terraform/preview", {
+      method: "POST",
+      credentials: "include",
+      headers: { "content-type": "application/json" },
+      body: await request.text(),
+      signal: request.signal,
+    });
+    if (!res.ok) return res;
+    const files = (await res.json()) as Record<string, string>;
+    const zipBytes = buildStoredZipArchive(files);
+    return new Response(zipBytes, {
+      status: 200,
+      headers: {
+        "content-type": "application/zip",
+        "content-disposition": 'attachment; filename="fastly-log-analysis-terraform.zip"',
+      },
+    });
+  }
+  const svcTfExportMatch = path.match(/^\/api\/services\/([^/]+)\/terraform\/export$/);
+  if (svcTfExportMatch && request.method === "GET") {
+    const sid = decodeUriStrict(svcTfExportMatch[1]);
+    const res = await fetch(`/api/services/${encodeURIComponent(sid)}/terraform/preview`, {
+      credentials: "include",
+      signal: request.signal,
+    });
+    if (!res.ok) return res;
+    const files = (await res.json()) as Record<string, string>;
+    const zipBytes = buildStoredZipArchive(files);
+    return new Response(zipBytes, {
+      status: 200,
+      headers: {
+        "content-type": "application/zip",
+        "content-disposition": `attachment; filename="fastly-log-analysis-${sid}-terraform.zip"`,
+      },
+    });
+  }
+  if (/^\/api\/(?:cron-runs|cron-schedule|audit-logs|admin\/(?:usage-log(?:\/export)?|raw-tree|storage-tree|ingested-files|quarantine\/purge))$/.test(path)) {
+    assertAdapterEpoch(request, entryMetaEpoch);
+    const startOpsEpoch = currentOpsCacheEpoch();
+    const administrative = await withLoading("listing", () =>
+      cloudAdminWire(request, entryMetaEpoch, startOpsEpoch),
+    );
+    if (administrative) {
+      assertAdapterEpoch(request, entryMetaEpoch);
+      assertOpsEpoch(startOpsEpoch, request.signal);
+      return administrative;
+    }
+  }
+  if (request.method === "GET" && path === "/api/admin/log-accounting") {
+    assertAdapterEpoch(request, entryMetaEpoch);
+    const startOpsEpoch = currentOpsCacheEpoch();
+    const response = await cloudLogAccounting(request);
+    assertAdapterEpoch(request, entryMetaEpoch);
+    assertOpsEpoch(startOpsEpoch, request.signal);
+    return response;
+  }
+  if (request.method === "GET" && ["/api/admin/quarantine", "/api/admin/quarantine/summary"].includes(path)) {
+    assertAdapterEpoch(request, entryMetaEpoch);
+    const startOpsEpoch = currentOpsCacheEpoch();
+    const response = await withLoading("listing", () => cloudQuarantine(request));
+    assertAdapterEpoch(request, entryMetaEpoch);
+    assertOpsEpoch(startOpsEpoch, request.signal);
+    return response;
+  }
+  const matrixVersionsMatch = path.match(/^\/api\/services\/([^/]+)\/scoring\/matrix-versions$/);
+  if (matrixVersionsMatch && request.method === "GET") {
+    const sid = decodeUriStrict(matrixVersionsMatch[1]);
+    const res = await fetch(`/api/services/${encodeURIComponent(sid)}/scoring/matrix/versions`, {
+      credentials: "include",
+      signal: request.signal,
+    });
+    if (!res.ok) return res;
+    const data = (await res.json()) as {
+      versions?: Array<string | Record<string, unknown>>;
+      active_version?: string | null;
+      current_version?: string | null;
+    };
+    const versions = (data.versions ?? []).map((entry) =>
+      typeof entry === "string" ? { version: entry } : entry,
+    );
+    return jsonResponse(
+      {
+        versions,
+        current_version: data.current_version ?? data.active_version ?? null,
+      },
+      request,
+    );
+  }
+  const matrixRestoreMatch = path.match(/^\/api\/services\/([^/]+)\/scoring\/matrix-versions\/([^/]+)\/restore$/);
+  if (matrixRestoreMatch && request.method === "POST") {
+    const sid = decodeUriStrict(matrixRestoreMatch[1]);
+    const version = decodeUriStrict(matrixRestoreMatch[2]);
+    const res = await fetch(
+      `/api/services/${encodeURIComponent(sid)}/scoring/matrix/versions/restore?confirm=true`,
+      {
+        method: "POST",
+        credentials: "include",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ version }),
+        signal: request.signal,
+      },
+    );
+    if (!res.ok) return res;
+    const data = (await res.json()) as {
+      ok?: boolean;
+      version?: string;
+      restored_version?: string;
+      generation?: string;
+      deploy_hint?: string | null;
+    };
+    const restoredVersion = data.restored_version ?? data.version ?? version;
+    return jsonResponse(
+      {
+        ok: data.ok !== false,
+        restored_version: restoredVersion,
+        current_version: restoredVersion,
+        generation: data.generation,
+        deploy_hint: data.deploy_hint ?? null,
+      },
+      request,
+    );
+  }
+  if (/^\/api\/services\/[^/]+\/scoring\//.test(path) && !isLocalScan(path, request.method)) {
+    const control = await cloudScoringControlBridge(request);
+    assertAdapterEpoch(request, entryMetaEpoch);
+    if (control) return control;
+    if (isNativeCloudRoute(request.method, path)) return null;
+    assertAdapterEpoch(request, entryMetaEpoch);
+    const response = await cloudScoringRead(request);
+    assertAdapterEpoch(request, entryMetaEpoch);
+    return response ?? unsupportedCloudEndpoint(request);
+  }
+  if (/^\/api\/services\/[^/]+\/(?:rum|cmcd)\/(?:status|versions)$/.test(path)) {
+    assertAdapterEpoch(request, entryMetaEpoch);
+    const role = useSessionRoleStore.getState().role;
+    const response = await withLoading("session", () =>
+      cloudServiceStatus(request, { role, isAnalyst: productRoleIsAnalyst(role) }),
+    );
+    assertAdapterEpoch(request, entryMetaEpoch);
+    return response ?? unsupportedCloudEndpoint(request);
+  }
+  if (/^\/api\/(?:origin|performance|security|network|value|assets|cmcd|rum)(?:\/|-)/.test(path) &&
+      !isLocalScan(path, request.method) && !isNativeCloudRoute(request.method, path)) {
+    return unsupportedCloudEndpoint(request);
+  }
+  if (request.method === "GET" && path === "/api/admin/pop-locations") {
+    return Response.json({
+      pops: Object.entries(popLocations).map(([code, coordinates]) => ({
+        code,
+        name: code,
+        coordinates: { latitude: coordinates[0], longitude: coordinates[1] },
+      })),
+      source: "bundled_fastly_pop_coordinates",
+      version: "2026-11",
+      refresh_supported: false,
+      read_only: true,
+    });
+  }
+  if (/^\/api\/admin\/(?:health-snapshot|metric-history(?:\/batch)?|system-jobs|pop-locations)$/.test(path) && !isNativeCloudRoute(request.method, path)) {
+    return unsupportedCloudEndpoint(request);
+  }
+  const listedViews = request.method === "GET" && path.match(/^\/api\/views\/([^/]+)\/?$/);
+  if (listedViews) {
+    await migrateLegacySavedViews(decodeUriStrict(listedViews[1]));
+    return null;
+  }
+  if (request.method === "GET" && ["/api/log-fields/catalog", "/api/schema"].includes(path)) {
+    const catalog = await withLoading("listing", () => loadCloudCatalog(request, entryMetaEpoch));
+    assertAdapterEpoch(request, entryMetaEpoch);
+    if (catalog instanceof Response) return catalog;
+    if (path === "/api/schema") {
+      const schemaServiceId = url.searchParams.get("service_id") ?? request.headers.get("x-service-id") ?? undefined;
+      let activeIds: ReadonlySet<string> | undefined;
+      const servicesRes = await fetchCloudMetadata("/api/services", request.signal).catch(() => null);
+      if (servicesRes?.ok) {
+        const servicesPayload = (await servicesRes.json().catch(() => null)) as {
+          services?: Array<{ service_id?: string; active_log_field_ids?: string[] }>;
+        } | null;
+        const service = schemaServiceId
+          ? servicesPayload?.services?.find((item) => item.service_id === schemaServiceId)
+          : servicesPayload?.services?.[0];
+        if (Array.isArray(service?.active_log_field_ids)) {
+          activeIds = new Set(service.active_log_field_ids);
+        }
+      }
+      const isNoPii =
+        url.searchParams.get("mask_ips") === "1" ||
+        request.headers.get("x-mask-ips") === "1" ||
+        productRoleMasksPii(useSessionRoleStore.getState().role);
+      return jsonResponse(cloudSchema(catalog, activeIds, isNoPii), request);
+    }
+    return jsonResponse(catalog, request);
+  }
+  const stage = path === "/api/bootstrap" || path === "/api/auth/session" || path === "/api/services"
+    ? "session" : path === "/api/log-extents" ? "range" : path === "/api/files" ? "listing" : null;
+  if (stage && isNativeCloudRoute(request.method, path)) {
+    if (path === "/api/bootstrap") {
+      return withLoading(stage, async () => {
+        request.signal.throwIfAborted();
+        const response = await fetch(`${url.pathname}${url.search}`, {
+          headers: request.headers,
+          credentials: "include",
+          signal: request.signal,
+        });
+        try {
+          return await processNativeCloudBootstrap(response);
+        } catch (error) {
+          resetCloudMetadataCache();
+          throw error;
+        }
+      });
+    }
+    // The server answers extents for its one active service, so the page's
+    // own read can share the lookup its scans make.
+    if (path === "/api/log-extents" && !url.search) {
+      return withLoading(stage, async () => {
+        assertAdapterEpoch(request, entryMetaEpoch);
+        const res = await fetchCloudMetadata(path, request.signal);
+        assertAdapterEpoch(request, entryMetaEpoch);
+        return res;
+      });
+    }
+    return withLoading(stage, () => fetch(request));
+  }
+  if ((request.method !== "GET" && (
+    /^\/api\/services\/[^/]+\/(?:rum|cmcd)\//.test(path) && !isLocalScan(path, request.method)
+  )) || /^\/api\/services\/[^/]+\/(?:rum|cmcd)\/(?:enable|disable|upgrade|settings)$/.test(path)) {
+    return unsupportedCloudEndpoint(request);
+  }
+
+  const work = async () => {
+    assertAdapterEpoch(request, entryMetaEpoch);
+    let localScan = isLocalScan(path, request.method);
+    if (request.method === "POST" && DASHBOARD_PATH.test(path)) {
+      const body = await request.clone().json() as {
+        chart_metric?: string; metric?: string; chart_interval?: string; interval?: string;
+      };
+      assertAdapterEpoch(request, entryMetaEpoch);
+      const chartInterval = body.chart_interval ?? body.interval;
+      localScan ||= RAW_CHART_METRICS.has(body.chart_metric ?? body.metric ?? "requests") ||
+        chartInterval === "1 second" || chartInterval === "1s";
+    }
+    if (localScan && /^\/api\/network(?:-health|-quality|\/pop-health|\/bundle)$/.test(path)) {
+      const answer = await cloudNetworkRollup(request, path, origin, entryMetaEpoch);
+      if (answer) return answer;
+    }
+    const rumServiceAnalyticsMatch = path.match(/^\/api\/services\/([^/]+)\/rum\/analytics$/);
+    const sectionRollupPath = rumServiceAnalyticsMatch ? "/api/rum/analytics" : path;
+    const sectionRollup = localScan ? SECTION_ROLLUPS[sectionRollupPath] : undefined;
+    if (sectionRollup) {
+      const answer = await cloudSectionRollup(
+        request,
+        sectionRollupPath,
+        sectionRollup,
+        entryMetaEpoch,
+        rumServiceAnalyticsMatch ? decodeUriStrict(rumServiceAnalyticsMatch[1]) : undefined,
+      );
+      if (answer) return answer;
+    }
+    if (localScan && path === "/api/sessions/detail") {
+      const params = await readRequestParams(request);
+      assertAdapterEpoch(request, entryMetaEpoch);
+      const explicitSid =
+        typeof params.service_id === "string" && params.service_id.length > 0
+          ? params.service_id
+          : (request.headers.get("x-service-id") ?? undefined);
+      if (typeof params.session_token === "string" && params.session_token.length > 0 && !openSessionToken(params.session_token, explicitSid)) {
+        return jsonResponse(
+          { detail: { error: "session_token_invalid", message: "Invalid or malformed session token." } },
+          request,
+          undefined,
+          400,
+        );
+      }
+    }
+    if (localScan && path === "/api/insight-availability") {
+      return cloudInsightAvailability(request, entryMetaEpoch);
+    }
+    if (localScan && path === "/api/insights" && request.method === "POST") {
+      const answer = await cloudInsightsRollup(request, entryMetaEpoch);
+      if (answer) return answer;
+    }
+    if (localScan && /\/scoring\//.test(path)) {
+      const shortCircuit = await cloudScoringPreflight(request);
+      assertAdapterEpoch(request, entryMetaEpoch);
+      if (shortCircuit) return shortCircuit;
+    }
+    if (localScan) {
+      const previous = analyticalQueue;
+      let release!: () => void;
+      analyticalQueue = new Promise<void>((resolve) => { release = resolve; });
+      // Registered before waiting so the panel stays mounted across back-to-back scans.
+      const loading = beginCloudLoading("files");
+      let success = false;
+      let read: DuckDBReadContext | undefined;
+      try {
+        await previous;
+        assertAdapterEpoch(request, entryMetaEpoch);
+        let prepared: Request;
+        try {
+          prepared = await prepareInsightsScan(request, entryMetaEpoch);
+        } catch (error) {
+          const skipped = error instanceof CloudBudgetError
+            ? await insightsFollowUpOverBudget(request, error, origin, entryMetaEpoch)
+            : null;
+          if (!skipped) throw error;
+          success = true;
+          return skipped;
+        }
+        assertAdapterEpoch(request, entryMetaEpoch);
+        read = cloudReadContext(prepared);
+        const response = await withRawWindow(prepared, /\/scoring\//.test(path)
+          ? await cloudScoringRead(prepared, { loadRange: scoringScans.get(prepared) })
+          : await dispatchCloudRequest(prepared, origin, cloudReadContext(prepared), entryMetaEpoch));
+        cloudReadContext(prepared).assertCurrent();
+        assertAdapterEpoch(prepared, entryMetaEpoch);
+        success = Boolean(response?.ok);
+        return response ?? unsupportedCloudEndpoint(request);
+      } finally {
+        read?.release?.();
+        loading.finish(success);
+        release();
+      }
+    }
+    if (
+      (request.method === "GET" &&
+        /^\/api\/services\/[^/]+\/control-room\/recent-errors$/.test(path)) ||
+      (request.method === "POST" &&
+        /^\/api\/services\/[^/]+\/control-room\/correlate$/.test(path))
+    ) {
+      const previous = analyticalQueue;
+      let release!: () => void;
+      analyticalQueue = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const loading = beginCloudLoading("files");
+      let success = false;
+      try {
+        await previous;
+        assertAdapterEpoch(request, entryMetaEpoch);
+        const response = await dispatchCloudRequest(request, origin, undefined, entryMetaEpoch);
+        assertAdapterEpoch(request, entryMetaEpoch);
+        success = Boolean(response?.ok);
+        return response ?? unsupportedCloudEndpoint(request);
+      } finally {
+        loading.finish(success);
+        release();
+      }
+    }
+    assertAdapterEpoch(request, entryMetaEpoch);
+    const response = await dispatchCloudRequest(request, origin, undefined, entryMetaEpoch);
+    assertAdapterEpoch(request, entryMetaEpoch);
+    if (response) return response;
+    return !path.startsWith("/api/") || isNativeCloudRoute(request.method, path)
+      ? null : unsupportedCloudEndpoint(request);
+  };
+  return stage ? withLoading(stage, work) : work();
+}
+
+/**
+ * A detector follow-up is one section of an /insights page already rendered
+ * from summaries: when its raw scan stays over budget after the baseline
+ * ladder, its detectors come back marked not evaluated instead of failing.
+ */
+async function insightsFollowUpOverBudget(
+  request: Request,
+  error: CloudBudgetError,
+  origin?: CloudQueryContext,
+  entryMetaEpoch: number = currentStoreMetaEpoch(),
+): Promise<Response | null> {
+  if (request.method !== "POST" || new URL(request.url).pathname !== "/api/insights" || !error.detail) return null;
+  const body = await request.clone().json() as Record<string, unknown>;
+  if (!Array.isArray(body.detectors) || body.detectors.length === 0) return null;
+  const detectors = body.detectors.map(String);
+  const winIds = detectors.filter((id) => CURRENT_WINDOW_INSIGHT_DETECTORS.has(id));
+  const baseIds = detectors.filter((id) => !CURRENT_WINDOW_INSIGHT_DETECTORS.has(id));
+  if (winIds.length > 0 && baseIds.length > 0) {
+    let winRead: DuckDBReadContext | undefined;
+    try {
+      const headers = new Headers(request.headers);
+      headers.set("x-flp-insights-window-only", "1");
+      const winRequest = new Request(request.url, {
+        method: request.method,
+        headers,
+        signal: request.signal,
+        body: JSON.stringify({ ...body, detectors: winIds }),
+      });
+      const preparedWin = await prepareCloudScan(winRequest, undefined, entryMetaEpoch);
+      assertAdapterEpoch(preparedWin, entryMetaEpoch);
+      winRead = cloudReadContext(preparedWin);
+      const winRes = await withRawWindow(
+        preparedWin,
+        await dispatchCloudRequest(preparedWin, origin, winRead, entryMetaEpoch),
+      );
+      winRead.assertCurrent();
+      assertAdapterEpoch(preparedWin, entryMetaEpoch);
+      if (winRes?.ok) {
+        const winEnvelope = (await winRes.json()) as {
+          window_start: string;
+          window_end: string;
+          baseline_start: string;
+          baseline_end: string;
+          window_hours: number;
+          baseline_hours: number;
+          window_total_requests?: number;
+          insights: InsightCard[];
+          unevaluated_detectors?: Array<{ id: string } & Record<string, unknown>>;
+          unsupported_detectors?: Array<{ id: string; reason: string }>;
+          unavailable_detectors?: unknown[];
+        };
+        const over = insightsOverBudget({ ...body, detectors: baseIds } as Parameters<typeof insightsOverBudget>[0], error.detail);
+        const byId = new Map<string, InsightCard>();
+        for (const card of [...winEnvelope.insights, ...over.insights]) byId.set(card.id, card);
+        const ordered = INSIGHT_DEFINITIONS.map((d) => byId.get(d.id)).filter((c): c is InsightCard => Boolean(c));
+        const merged = {
+          ...build_insights_envelope(
+            ordered,
+            winEnvelope.window_start,
+            winEnvelope.window_end,
+            winEnvelope.baseline_start,
+            winEnvelope.baseline_end,
+            winEnvelope.window_hours,
+            winEnvelope.baseline_hours,
+            winEnvelope.window_total_requests ?? 0,
+          ),
+          unevaluated_detectors: [
+            ...(winEnvelope.unevaluated_detectors ?? []),
+            ...over.unevaluated_detectors,
+          ],
+          ...(winEnvelope.unsupported_detectors ? { unsupported_detectors: winEnvelope.unsupported_detectors } : {}),
+          ...(winEnvelope.unavailable_detectors ? { unavailable_detectors: winEnvelope.unavailable_detectors } : {}),
+        };
+        console.warn(`flp: /insights ${baseIds.join(", ")} not evaluated (evaluated window-only ${winIds.join(", ")}): ${error.message}`);
+        return jsonResponse(merged, request);
+      }
+    } catch (winError) {
+      if (!(winError instanceof CloudBudgetError)) throw winError;
+    } finally {
+      winRead?.release?.();
+    }
+  }
+  console.warn(`flp: /insights ${body.detectors.join(", ")} not evaluated: ${error.message}`);
+  return jsonResponse(insightsOverBudget(body as Parameters<typeof insightsOverBudget>[0], error.detail), request);
+}
+
+async function dispatchCloudRequest(
+  request: Request,
+  origin?: CloudQueryContext,
+  read?: DuckDBReadContext,
+  entryMetaEpoch: number = currentStoreMetaEpoch(),
+): Promise<Response | null> {
+  const executeSql = (sql: string, params: readonly unknown[] = [], signal?: AbortSignal) =>
+    (read ?? cloudReadContext(request)).executeSql<Record<string, unknown>>(sql, params, signal);
+  const getPresentColumns = (keys?: readonly string[], signal?: AbortSignal) => {
+    signal?.throwIfAborted();
+    return (read ?? cloudReadContext(request)).getPresentColumns(keys);
+  };
+  const url = new URL(request.url, "http://localhost");
+  const { pathname, searchParams } = url;
+  const method = (request.method || "GET").toUpperCase();
+
+  // Fold per-file Compute telemetry into the query beacon
+  if (pathname === "/api/file" || pathname === "/api/files") {
+    try {
+      request.headers.set("x-flp-fold-telemetry", "1");
+    } catch {
+      /* immutable headers in synthetic test requests */
+    }
+    return null;
+  }
+
+  // Acknowledge browser telemetry beacons cleanly on Cloud Compute
+  if (pathname === "/api/web-vitals" || pathname === "/api/ux-events") {
+    return jsonResponse({ ok: true }, request);
+  }
+
+  const controlRoomSeedMatch = pathname.match(/^\/api\/services\/([^/]+)\/realtime-seed$/);
+  if (controlRoomSeedMatch && method === "GET") {
+    return cloudRealtimeSeed(request, decodeUriStrict(controlRoomSeedMatch[1]));
+  }
+  const controlRoomErrorsMatch = pathname.match(
+    /^\/api\/services\/([^/]+)\/control-room\/recent-errors$/,
+  );
+  if (controlRoomErrorsMatch && method === "GET") {
+    return cloudControlRoomRecentErrors(
+      request,
+      decodeUriStrict(controlRoomErrorsMatch[1]),
+      controlRoomPrivacy(request),
+    );
+  }
+  const controlRoomCorrelateMatch = pathname.match(
+    /^\/api\/services\/([^/]+)\/control-room\/correlate$/,
+  );
+  if (controlRoomCorrelateMatch && method === "POST") {
+    return cloudControlRoomCorrelate(
+      request,
+      decodeUriStrict(controlRoomCorrelateMatch[1]),
+      controlRoomPrivacy(request),
+    );
+  }
+
+  if (pathname === "/api/admin/debug-settings" && method === "GET") {
+    const res = await fetch("/api/auth/session", {
+      credentials: "include",
+      signal: request.signal,
+    }).catch(() => null);
+    const session = res?.ok
+      ? ((await res.json().catch(() => null)) as Record<string, unknown> | null)
+      : null;
+    return jsonResponse(
+      {
+        query_debug_visibility:
+          typeof session?.query_debug_visibility === "string"
+            ? session.query_debug_visibility
+            : "disabled",
+        api_call_debug_visibility:
+          typeof session?.api_call_debug_visibility === "string"
+            ? session.api_call_debug_visibility
+            : "disabled",
+      },
+      request,
+    );
+  }
+  if (pathname === "/api/admin/debug-settings" && method === "PATCH") {
+    const body = (await request.clone().json().catch(() => ({}))) as Record<
+      string,
+      unknown
+    >;
+    const res = await fetch("/api/admin/usage-logging", {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      credentials: "include",
+      body: JSON.stringify(body),
+      signal: request.signal,
+    });
+    if (!res.ok) return res;
+    const updated = res.ok
+      ? ((await res.json().catch(() => ({}))) as Record<string, unknown>)
+      : {};
+    return jsonResponse(
+      {
+        query_debug_visibility:
+          (body.query_debug_visibility as string | undefined) ?? "disabled",
+        api_call_debug_visibility:
+          (body.api_call_debug_visibility as string | undefined) ?? "disabled",
+        ...updated,
+      },
+      request,
+    );
+  }
+  if (pathname === "/api/admin/ingest-logs" && method === "POST") {
+    const startTime = searchParams.get("start_time");
+    const endTime = searchParams.get("end_time");
+    if (startTime || endTime) {
+      await startBackfill();
+    } else {
+      const triggered = await fetch("/api/cron-runs/trigger", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}",
+        credentials: "include",
+        signal: request.signal,
+      });
+      if (!triggered.ok) return triggered;
+    }
+    resetCronWireCache();
+    resetOpsReadCache();
+    return jsonResponse({ run_id: "cloud-tick", status: "started" }, request);
+  }
+  if (pathname === "/api/admin/share/banner" && method === "GET") {
+    return jsonResponse({ sharing_active: false, public_url: null }, request);
+  }
+  if (pathname === "/api/admin/share/oauth-providers" && method === "GET") {
+    return jsonResponse({ providers: [] }, request);
+  }
+  if (
+    (pathname === "/api/admin/share/status" ||
+      pathname === "/api/admin/share/live") &&
+    method === "GET"
+  ) {
+    const [invitesRes, usersRes, servicesRes] = await Promise.all([
+      fetch("/api/admin/invites", {
+        credentials: "include",
+        signal: request.signal,
+      }).catch(() => null),
+      fetch("/api/admin/users", {
+        credentials: "include",
+        signal: request.signal,
+      }).catch(() => null),
+      fetch("/api/services", {
+        credentials: "include",
+        signal: request.signal,
+      }).catch(() => null),
+    ]);
+    const invitesJson = invitesRes?.ok
+      ? ((await invitesRes.json().catch(() => ({ invites: [] }))) as Parameters<
+          typeof buildCloudShareStatusPayload
+        >[0])
+      : { invites: [] };
+    const usersJson = usersRes?.ok
+      ? ((await usersRes.json().catch(() => ({ users: [] }))) as Parameters<
+          typeof buildCloudShareStatusPayload
+        >[1])
+      : { users: [] };
+    const servicesJson = servicesRes?.ok
+      ? ((await servicesRes.json().catch(() => ({ services: [] }))) as Parameters<
+          typeof buildCloudShareStatusPayload
+        >[2])
+      : { services: [] };
+    const originUrl =
+      typeof window !== "undefined" ? window.location.origin : null;
+    return jsonResponse(
+      buildCloudShareStatusPayload(invitesJson, usersJson, servicesJson, originUrl),
+      request,
+    );
+  }
+  if (pathname === "/api/admin/share/invites" && method === "POST") {
+    const body = (await request.clone().json().catch(() => ({}))) as {
+      name?: string;
+      role?: string;
+      pii_policy?: { mask_ips?: boolean };
+    };
+    const role = normalizeProductRole(
+      body.role ?? (body.pii_policy?.mask_ips ? "analyst_masked" : "analyst"),
+    );
+    const res = await fetch("/api/admin/invites", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      credentials: "include",
+      body: JSON.stringify({
+        display_name: body.name || "Analyst",
+        role,
+      }),
+      signal: request.signal,
+    });
+    const data = await res.json().catch(() => ({}));
+    return jsonResponse(data, request, undefined, res.status);
+  }
+  const revokeInviteMatch = pathname.match(
+    /^\/api\/admin\/share\/invites\/([^/]+)$/,
+  );
+  if (revokeInviteMatch && method === "DELETE") {
+    const inviteId = decodeUriStrict(revokeInviteMatch[1]);
+    const res = await fetch(
+      `/api/admin/invites/${encodeURIComponent(inviteId)}/revoke`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        credentials: "include",
+        body: "{}",
+        signal: request.signal,
+      },
+    );
+    const data = await res.json().catch(() => ({ ok: res.ok }));
+    return jsonResponse(data, request, undefined, res.status);
+  }
+  const bootSessionMatch = pathname.match(
+    /^\/api\/admin\/share\/sessions\/([^/]+)\/boot$/,
+  );
+  if (bootSessionMatch && method === "POST") {
+    const userId = decodeUriStrict(bootSessionMatch[1]);
+    const res = await fetch(
+      `/api/admin/users/${encodeURIComponent(userId)}/revoke`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        credentials: "include",
+        body: "{}",
+        signal: request.signal,
+      },
+    );
+    const data = await res.json().catch(() => ({ ok: res.ok }));
+    return jsonResponse(data, request, undefined, res.status);
+  }
+  if (pathname === "/api/admin/share/audit-logs" && method === "GET") {
+    const until = url.searchParams.get("until");
+    const since = url.searchParams.get("since");
+    const to = until ? Date.parse(until) : Date.now();
+    const from = since ? Date.parse(since) : to - 30 * 86_400_000;
+    const limit = Number(url.searchParams.get("limit") ?? 200);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 2000) {
+      return jsonResponse(
+        { detail: { error: "invalid_audit_limit" } }, request, undefined, 422,
+      );
+    }
+    if (!Number.isFinite(from) || !Number.isFinite(to) || from > to) {
+      return jsonResponse(
+        { detail: { error: "invalid_time_range" } }, request, undefined, 400,
+      );
+    }
+    const eventType = url.searchParams.get("event_type");
+    const email = url.searchParams.get("email");
+    const startOpsEpoch = currentOpsCacheEpoch();
+    assertAdapterEpoch(request, entryMetaEpoch);
+    assertOpsEpoch(startOpsEpoch, request.signal);
+    const res = await queryOpsLogs(
+      "admin_audit",
+      {
+        from: new Date(from).toISOString(),
+        to: new Date(to + 1).toISOString(),
+      },
+      { signal: request.signal },
+    );
+    assertAdapterEpoch(request, entryMetaEpoch);
+    assertOpsEpoch(startOpsEpoch, request.signal);
+    const audit_logs = shareAuditRows(res.rows, { from, to, eventType, email, limit });
+    return jsonResponse({ audit_logs }, request);
+  }
+
+  const resolveMaskIpsAndRole = (
+    params: Record<string, unknown>,
+  ): {
+    maskIps: boolean;
+    role: ProductRole;
+  } => resolveRequestMaskIpsAndRole(request, params);
+
+  // Page 4: Main Dashboard (/api/dashboard/bundle, /api/dashboard/aggregates, /api/dashboard/field-values)
+  if (
+    (pathname === "/api/dashboard/bundle" ||
+      pathname === "/api/dashboard/aggregates" ||
+      pathname === "/api/aggregates" ||
+      pathname === "/api/timeseries") &&
+    method === "POST"
+  ) {
+    assertAdapterEpoch(request, entryMetaEpoch);
+    const startedAt =
+      typeof performance !== "undefined" ? performance.now() : Date.now();
+    const body = (await request.clone().json().catch(() => ({}))) as {
+      start_time?: string;
+      end_time?: string;
+      interval?: string;
+      metric?: string;
+      chart_interval?: string;
+      chart_metric?: string;
+      filters?: Record<string, { mode?: string; values?: string[] }>;
+      custom_filters?: Record<string, { mode?: string; values?: string[] }>;
+      fields?: string[];
+      sections?: string[];
+    };
+    assertAdapterEpoch(request, entryMetaEpoch);
+    const now = Date.now();
+    const fromMs = body.start_time ? Date.parse(body.start_time) : now - 86_400_000;
+    const toMs = body.end_time ? Date.parse(body.end_time) : now;
+    const interval = toBucketInterval(body.chart_interval ?? body.interval, fromMs, toMs);
+    const metric = body.chart_metric ?? body.metric ?? "requests";
+    if (!ROLLUP_CHART_METRICS.has(metric) && !RAW_CHART_METRICS.has(metric)) {
+      return jsonResponse({ detail: { error: "unsupported_chart_metric" } }, request, undefined, 400);
+    }
+    const filters = filtersPayloadToPredicates(body.filters, body.custom_filters);
+    const customFields = customCards((body.fields ?? []).map((id) => ({
+      id, label: id, type: "string" as const,
+    })));
+    const filterFields = await catalogCustomFields(
+      request,
+      new Set(
+        filters
+          .map((filter) => filter.field)
+          .filter(
+            (id) =>
+              !Object.hasOwn(FIELD_DUCKDB_TYPES, id) &&
+              id !== "_bot_name" &&
+              id !== "_ngwaf_bot_name" &&
+              id !== "waf_sig_ind" &&
+              id !== "edge_score_reason_ind" &&
+              !customFields.some((field) => field.id === id),
+          ),
+      ),
+      "Unknown field in Cloud dashboard filter",
+      entryMetaEpoch,
+    );
+    assertAdapterEpoch(request, entryMetaEpoch);
+    if (filterFields instanceof Response) return filterFields;
+
+    const bundleServiceId =
+      searchParams.get("service_id") ?? request.headers.get("x-service-id") ?? undefined;
+    const wantBundleBots =
+      pathname === "/api/dashboard/bundle" &&
+      (!Array.isArray(body.sections) || body.sections.includes("bots"));
+    const finishBundleBots = wantBundleBots
+      ? securityNgwafBotsDecorator(
+          new Date(fromMs).toISOString(),
+          new Date(toMs).toISOString(),
+          { ...(bundleServiceId ? { service_id: bundleServiceId } : {}), sections: ["top_bots"] },
+        )
+      : null;
+
+    assertAdapterEpoch(request, entryMetaEpoch);
+    const asnNamesReady = loadAsnNames();
+    const result = await runInWorker(
+      {
+        from: new Date(fromMs).toISOString(),
+        to: new Date(toMs).toISOString(),
+        serviceId: bundleServiceId,
+        filters,
+        customFields,
+        filterFields,
+      },
+      request.signal,
+    );
+    assertAdapterEpoch(request, entryMetaEpoch);
+
+    const totalReqs = result.totalRequests;
+    let totalBytes = 0;
+    let total4xx = 0;
+    let total5xx = 0;
+    let totalHits = 0;
+    let totalCacheRows = 0;
+    for (const b of result.buckets) {
+      totalBytes += b.bytes;
+      total4xx += b.s4xx;
+      total5xx += b.s5xx;
+      totalHits += b.hits;
+      totalCacheRows += b.cacheRows;
+    }
+
+    const bucketMs = { "1s": 1000, "1m": 60_000, "5m": 300_000, "1h": 3_600_000, "1d": 86_400_000 }[interval];
+    const series = new Map<number, MinuteBucket>();
+    for (const point of result.buckets) {
+      const time = Math.floor(point.t / bucketMs) * bucketMs;
+      const bucket = series.get(time);
+      if (!bucket) {
+        series.set(time, { ...point, t: time });
+      } else {
+        bucket.requests += point.requests;
+        bucket.bytes += point.bytes;
+        bucket.s4xx += point.s4xx;
+        bucket.s5xx += point.s5xx;
+        bucket.hits += point.hits;
+        bucket.cacheRows += point.cacheRows;
+      }
+    }
+
+    const rawMetric = RAW_CHART_METRICS.get(metric) ??
+      (interval === "1s" ? ROLLUP_CHART_METRICS.get(metric) : undefined);
+    const columns = rawMetric && filters.length > 0
+      ? await executeSql("DESCRIBE requests", [], request.signal) : [];
+    const filterTypes = new Map(columns.map((column) => [
+      String(column.column_name),
+      /BOOL/i.test(String(column.column_type)) ? "BOOLEAN" as const
+        : /INT|FLOAT|DOUBLE|DECIMAL|REAL/i.test(String(column.column_type)) ? "DOUBLE" as const
+          : "VARCHAR" as const,
+    ] as const));
+    const whereClause = compileFiltersToSql(filters, false, [], filterTypes);
+    const rawSql = `
+      SELECT FLOOR(ts_ms / ${bucketMs}) * ${bucketMs} AS bucket_ms,
+        ${rawMetric}${metric === "throughput" ? ` / ${bucketMs / 1000}` : ""} AS value
+      FROM requests
+      WHERE ts_ms >= ? AND ts_ms < ? AND (${whereClause})
+      GROUP BY 1 ORDER BY 1
+    `;
+    const rawSeries = rawMetric
+      ? await executeSql(rawSql, [fromMs, toMs], request.signal) : null;
+    assertAdapterEpoch(request, entryMetaEpoch);
+    const durationMs = Math.max(1, Math.round(
+      (typeof performance !== "undefined" ? performance.now() : Date.now()) - startedAt,
+    ));
+    const engineName = rawMetric || result.stats.fetched > 0 ? "DuckDB-Wasm" : "Rollups";
+    const vcpuMs: number | null = null;
+    const sqlText = rawMetric ? rawSql : result.stats.fetched > 0
+      ? `SELECT time_bucket('${interval}', timestamp), ... FROM read_parquet(${result.stats.fetched} window files)`
+      : `ROLLUP_FAST_PATH(${result.stats.cached} summary files)`;
+
+    useFilterStore.getState().setLastFetchMeta({
+      vcpuMs,
+      engine: engineName,
+      cachedFiles: result.stats.cached,
+      fetchedFiles: result.stats.fetched,
+    });
+    void postCloudQueryTelemetry({
+      files_listed: result.stats.listed,
+      files_fetched: result.stats.fetched,
+      files_cached: result.stats.cached,
+      cdn_hits: result.stats.cdnHits,
+      vcpu_ms: vcpuMs,
+      bytes_scanned: result.stats.bytes,
+      rows_scanned: result.totalRequests,
+      duration_ms: durationMs,
+      surface: "dashboard",
+      outcome: "ok",
+      sql: sqlText,
+      engine: engineName,
+      endpoint: pathname,
+    }, searchParams.get("service_id") ?? request.headers.get("x-service-id"), origin);
+    await asnNamesReady;
+    const decorateCardTop = <T extends { value: unknown; count: number; label?: string }>(field: string, top: T[]): T[] => {
+      if (field !== "asn" && field !== "client_asn") return top;
+      return top.map((row) => {
+        const val = typeof row.value === "string" || typeof row.value === "number" ? row.value : null;
+        return row.label || val == null || !getCachedAsnName(val)
+          ? row
+          : { ...row, label: formatAsnDisplayLabel(val) };
+      });
+    };
+    const aggregates = {
+      _is_cached: false,
+      ...(result.sampling
+        ? {
+            _approx: true,
+            _approx_note: "Request counts are inverse-probability estimates from sample_prob.",
+            sampling: result.sampling,
+          }
+        : {}),
+      earliest_log_at: totalReqs > 0 ? (result.from ?? null) : null,
+      latest_log_at: totalReqs > 0 ? (result.to ?? null) : null,
+      data: Object.fromEntries(Object.entries(result.cards).map(([field, card]) =>
+        [field, {
+          top: decorateCardTop(field, card.top),
+          total: card.total,
+          top_n_limit: card.topNLimit ?? 10,
+          top_n_cutoff_count: card.topNCutoffCount ?? card.top.at(-1)?.count ?? null,
+          top_n_tie_count: card.topNTieCount ?? (
+            card.top.at(-1) ? card.top.filter((row) => row.count === card.top.at(-1)?.count).length : 0
+          ),
+          top_n_order: card.topNOrder ?? "count_desc_value_asc",
+        }],
+      )),
+      map_data: (result.cards.country?.all ?? result.cards.country?.top ?? [])
+        .map((row) => ({ country: String(row.value), count: row.count })),
+      total_rows: totalReqs,
+      total_rows_total: result.stats.rows,
+      where_clause: whereClause,
+      interval: { "1s": "1 second", "1m": "1 minute", "5m": "5 minutes", "1h": "1 hour", "1d": "1 day" }[interval],
+      metric,
+      time_series: rawSeries ? rawSeries.filter((row) => row.value !== null).map((row) => ({
+        time: new Date(Number(row.bucket_ms)).toISOString(),
+        value: Number(row.value),
+        category: null,
+      })) : [...series.values()].sort((a, b) => a.t - b.t).map((pt) => {
+        let value = pt.requests;
+        if (metric === "bandwidth") value = pt.bytes;
+        else if (metric === "5xx") value = pt.s5xx;
+        else if (metric === "4xx") value = pt.s4xx;
+        else if (metric === "hit_rate") value = pt.requests > 0
+          ? Math.round(pt.hits / pt.requests * 10_000) / 100 : 0;
+        else if (metric === "error_rate") value = pt.requests > 0
+          ? ((pt.s4xx + pt.s5xx) / pt.requests) * 100 : 0;
+        return { time: new Date(pt.t).toISOString(), value, category: null };
+      }),
+    };
+
+    if (pathname !== "/api/dashboard/bundle") {
+      return jsonResponse(aggregates, request, {
+        sql: sqlText,
+        duration_ms: durationMs,
+        engine: engineName,
+        vcpu_ms: vcpuMs,
+        rows: totalReqs,
+      });
+    }
+
+    const fields: Record<
+      string,
+      {
+        field: string;
+        rows: Array<{ value: string; count: number; pct: number }>;
+        total_count: number;
+      }
+    > = {};
+    for (const [fieldKey, card] of Object.entries(result.cards ?? {})) {
+      const topRows = card.top ?? [];
+      fields[fieldKey] = {
+        field: fieldKey,
+        rows: topRows.map((r) => ({
+          value: String(r.value),
+          count: r.count,
+          pct: totalReqs > 0 ? (r.count / totalReqs) * 100 : 0,
+        })),
+        total_count: card.total ?? topRows.length,
+      };
+    }
+    const wantBots = !Array.isArray(body.sections) || body.sections.includes("bots");
+    const uaCounts = (result.cards?.ua?.ranked ?? [])
+      .map((row) => [String(row.value), row.count] as const);
+
+    return jsonResponse(
+      {
+        _is_cached: false,
+        summary: {
+          total_requests: totalReqs,
+          error_rate: totalReqs > 0 ? ((total4xx + total5xx) / totalReqs) * 100 : 0,
+          error_5xx_rate: totalReqs > 0 ? (total5xx / totalReqs) * 100 : 0,
+          error_4xx_rate: totalReqs > 0 ? (total4xx / totalReqs) * 100 : 0,
+          avg_latency_ms: 0,
+          p95_latency_ms: 0,
+          p99_latency_ms: 0,
+          cache_hit_ratio: totalCacheRows > 0 ? (totalHits / totalCacheRows) * 100 : 0,
+          total_bandwidth_bytes: totalBytes,
+          unique_visitors: result.cards?.ip?.distinct ?? result.cards?.client_ip?.distinct ?? 0,
+        },
+        aggregates,
+        fields,
+        ...(wantBots
+          ? {
+              top_bots: await (async () => {
+                const classified = await classifyUserAgentCounts(uaCounts, 10);
+                const decorated = finishBundleBots
+                  ? ((await finishBundleBots({ ngwaf_bots: [] })) as { ngwaf_bots?: unknown[] })
+                  : { ngwaf_bots: [] };
+                return { bots: classified, ngwaf_bots: decorated.ngwaf_bots ?? [] };
+              })(),
+            }
+          : {}),
+      },
+      request,
+      {
+        sql: sqlText,
+        duration_ms: durationMs,
+        engine: engineName,
+        vcpu_ms: vcpuMs,
+        rows: totalReqs,
+      },
+    );
+  }
+
+
+  if (pathname === "/api/dashboard/bubbleup" && method === "POST") {
+    assertAdapterEpoch(request, entryMetaEpoch);
+    const body = (await request.clone().json().catch(() => ({}))) as Record<string, unknown>;
+    const { maskIps } = resolveMaskIpsAndRole(body);
+    const { bubbleupCloud } = await import("./bubbleup");
+    const hasBaseline =
+      (typeof body.baseline_start_time === "string" || typeof body.baseline_start_time === "number") &&
+      (typeof body.baseline_end_time === "string" || typeof body.baseline_end_time === "number") &&
+      parseEpochMs(body.baseline_start_time) !== null &&
+      parseEpochMs(body.baseline_end_time) !== null;
+    const normalizedBody = hasBaseline
+      ? body
+      : { ...body, baseline_start_time: undefined, baseline_end_time: undefined };
+    const result = await bubbleupCloud({ ...normalizedBody, maskIps }, executeSql, getPresentColumns, request.signal);
+    return jsonResponse(result, request);
+  }
+
+  if (
+    (pathname === "/api/dashboard/field-values" ||
+      pathname === "/api/field-values") &&
+    (method === "POST" || method === "GET")
+  ) {
+    assertAdapterEpoch(request, entryMetaEpoch);
+    const body =
+      method === "POST"
+        ? ((await request.clone().json().catch(() => ({}))) as {
+            field?: string;
+            fields?: string[];
+            search?: string;
+            start_time?: string;
+            end_time?: string;
+            limit?: number;
+            filters?: Record<string, { mode?: string; values?: string[] }>;
+            custom_filters?: Record<string, { mode?: string; values?: string[] }>;
+          })
+        : {
+            field: searchParams.get("field") ?? undefined,
+            search: searchParams.get("search") ?? undefined,
+            start_time: searchParams.get("start_time") ?? undefined,
+            end_time: searchParams.get("end_time") ?? undefined,
+            limit: Number(searchParams.get("limit") ?? 50),
+          };
+    assertAdapterEpoch(request, entryMetaEpoch);
+    const now = Date.now();
+    const fromIso = body.start_time ?? new Date(now - 86_400_000).toISOString();
+    const toIso = body.end_time ?? new Date(now).toISOString();
+    const filters = filtersPayloadToPredicates(body.filters, body.custom_filters);
+    const serviceId = searchParams.get("service_id") ?? request.headers.get("x-service-id") ?? undefined;
+    const fieldName = (body.fields?.[0] ?? body.field ?? "url") as CardField;
+    const VIRTUAL_DASHBOARD_FIELDS = new Set([
+      "_bot_name",
+      "_ngwaf_bot_name",
+      "waf_sig_ind",
+      "edge_score_reason_ind",
+    ]);
+    const customIds = new Set([fieldName, ...filters.map((filter) => filter.field)]
+      .filter((id) => !Object.hasOwn(FIELD_DUCKDB_TYPES, id) && !VIRTUAL_DASHBOARD_FIELDS.has(id)));
+    const customFields = await catalogCustomFields(
+      request,
+      customIds,
+      "Unknown field in Cloud field search",
+      entryMetaEpoch,
+    );
+    assertAdapterEpoch(request, entryMetaEpoch);
+    if (customFields instanceof Response) return customFields;
+    const { maskIps } = resolveMaskIpsAndRole(body as Record<string, unknown>);
+    if (maskIps && (IP_PII_COLUMNS.has(fieldName) || SESSION_PII_COLUMNS.has(fieldName))) {
+      return jsonResponse({ detail: "Forbidden by PII masking policy" }, request, undefined, 403);
+    }
+    const searchFilters = filters.filter((f) => f.field !== fieldName);
+    const workerFilters = searchFilters.filter((f) => !VIRTUAL_DASHBOARD_FIELDS.has(f.field));
+    if (Array.isArray(body.fields) && body.fields.length > 0) {
+      assertAdapterEpoch(request, entryMetaEpoch);
+      const summaries = await searchFieldSummariesInWorker(
+        fromIso,
+        toIso,
+        body.fields[0] as CardField,
+        body.search ?? "",
+        workerFilters,
+        {
+          limit: body.limit ?? 20,
+          signal: request.signal,
+          serviceId,
+          customFields,
+        },
+      );
+      assertAdapterEpoch(request, entryMetaEpoch);
+      return jsonResponse({ summaries }, request);
+    }
+    const requestedLimit = body.limit ?? 50;
+    const rawSearch = body.search ?? "";
+    const trimmedSearch = rawSearch.trim();
+    const needle = trimmedSearch.toLowerCase();
+
+    if (fieldName === "_bot_name") {
+      assertAdapterEpoch(request, entryMetaEpoch);
+      const uaItems = await searchFieldValuesInWorker(
+        fromIso,
+        toIso,
+        "ua",
+        "",
+        workerFilters,
+        {
+          limit: needle ? BOT_UA_CLASSIFY_LIMIT : 500,
+          signal: request.signal,
+          serviceId,
+          customFields,
+        },
+      );
+      assertAdapterEpoch(request, entryMetaEpoch);
+      const classified = await classifyUserAgentCounts(
+        uaItems.map((i) => [String(i.value), i.count] as const),
+        500,
+      );
+      assertAdapterEpoch(request, entryMetaEpoch);
+      const botValues = classified
+        .map((b) => ({
+          value: b.id || b.name,
+          count: b.request_count,
+          label: b.name,
+        }))
+        .filter((entry) =>
+          needle === "" ||
+          String(entry.value).toLowerCase().includes(needle) ||
+          entry.label.toLowerCase().includes(needle),
+        )
+        .slice(0, requestedLimit);
+      return jsonResponse({ field: fieldName, values: botValues }, request);
+    }
+
+    if (fieldName === "_ngwaf_bot_name") {
+      assertAdapterEpoch(request, entryMetaEpoch);
+      const decorated = (await securityNgwafBotsDecorator(fromIso, toIso, {
+        ...(serviceId ? { service_id: serviceId } : {}),
+        sections: ["top_bots"],
+      })({ ngwaf_bots: [] })) as { ngwaf_bots?: Array<{ name: string; request_count: number }> };
+      assertAdapterEpoch(request, entryMetaEpoch);
+      const ngwafValues = (decorated.ngwaf_bots ?? [])
+        .map((b) => ({
+          value: b.name,
+          count: b.request_count,
+          label: b.name,
+        }))
+        .filter((entry) => needle === "" || entry.label.toLowerCase().includes(needle))
+        .slice(0, requestedLimit);
+      return jsonResponse({ field: fieldName, values: ngwafValues }, request);
+    }
+
+    if (fieldName === "waf_sig_ind" || fieldName === "edge_score_reason_ind") {
+      const backingCol = (fieldName === "waf_sig_ind" ? "waf_sig" : "edge_score_reason") as CardField;
+      assertAdapterEpoch(request, entryMetaEpoch);
+      const rawItems = await searchFieldValuesInWorker(
+        fromIso,
+        toIso,
+        backingCol,
+        "",
+        workerFilters,
+        {
+          limit: 100_000,
+          signal: request.signal,
+          serviceId,
+          customFields,
+        },
+      );
+      assertAdapterEpoch(request, entryMetaEpoch);
+      const splitCounts = new Map<string, number>();
+      for (const item of rawItems) {
+        for (const part of String(item.value).split(",")) {
+          const token = part.trim();
+          if (!token) continue;
+          splitCounts.set(token, (splitCounts.get(token) ?? 0) + item.count);
+        }
+      }
+      const splitValues = [...splitCounts.entries()]
+        .filter(([val]) => needle === "" || val.toLowerCase().includes(needle))
+        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+        .slice(0, requestedLimit)
+        .map(([value, count]) => ({ value, count }));
+      return jsonResponse({ field: fieldName, values: splitValues }, request);
+    }
+
+    const isAsnField = fieldName === "asn" || fieldName === "client_asn";
+    const isLabelMatchedGeoField = fieldName === "country" || fieldName === "pop";
+    const clientFilteredSearch = (isAsnField || isLabelMatchedGeoField) && trimmedSearch !== "";
+    const asnNamesReady = isAsnField ? loadAsnNames() : null;
+    assertAdapterEpoch(request, entryMetaEpoch);
+    const items = await searchFieldValuesInWorker(
+      fromIso,
+      toIso,
+      fieldName,
+      isAsnField || isLabelMatchedGeoField ? "" : rawSearch,
+      workerFilters,
+      {
+        limit: clientFilteredSearch ? (isAsnField ? 100_000 : 1000) : requestedLimit,
+        signal: request.signal,
+        serviceId,
+        customFields,
+      },
+    );
+    assertAdapterEpoch(request, entryMetaEpoch);
+    if (isAsnField) {
+      await asnNamesReady;
+      assertAdapterEpoch(request, entryMetaEpoch);
+      const enriched = items
+        .map((i) => ({
+          value: i.value,
+          count: i.count,
+          label: formatAsnDisplayLabel(i.value as string | number),
+        }))
+        .filter((entry) =>
+          trimmedSearch === "" ||
+          matchesAsnSearch(entry.value as string | number, entry.label, trimmedSearch),
+        )
+        .slice(0, requestedLimit);
+      return jsonResponse({ field: fieldName, values: enriched }, request);
+    }
+    if (fieldName === "country") {
+      const matchedCountries = items
+        .filter((i) => matchesCountrySearch(i.value as string | number, trimmedSearch))
+        .slice(0, requestedLimit)
+        .map((i) => ({ value: i.value, count: i.count }));
+      return jsonResponse({ field: fieldName, values: matchedCountries }, request);
+    }
+    if (fieldName === "pop") {
+      const popGeoMap = usePopGeoStore.getState().map;
+      const matchedPops = items
+        .filter((i) => matchesPopSearch(i.value as string | number, trimmedSearch, popGeoMap))
+        .slice(0, requestedLimit)
+        .map((i) => ({ value: i.value, count: i.count }));
+      return jsonResponse({ field: fieldName, values: matchedPops }, request);
+    }
+    return jsonResponse(
+      {
+        field: fieldName,
+        values: items.map((i) => ({ value: i.value, count: i.count })),
+      },
+      request,
+    );
+  }
+
+  // Page 5: Usage & Cost (/api/usage/*)
+  if (pathname === "/api/usage/rum-breakdown" && method === "GET") {
+    const startedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
+    const startOpsEpoch = currentOpsCacheEpoch();
+    assertAdapterEpoch(request, entryMetaEpoch);
+    assertOpsEpoch(startOpsEpoch, request.signal);
+    const settings = await fetchUsageSettings(request.signal);
+    assertAdapterEpoch(request, entryMetaEpoch);
+    assertOpsEpoch(startOpsEpoch, request.signal);
+    const rumUsage = await cloudRumUsage(
+      {
+        start_time: searchParams.get("start_time")!,
+        end_time: searchParams.get("end_time")!,
+        signal: request.signal,
+        engine: read,
+      },
+      settings.class_a_rate_per_1k,
+    );
+    assertAdapterEpoch(request, entryMetaEpoch);
+    assertOpsEpoch(startOpsEpoch, request.signal);
+    const elapsed = Math.max(0, Math.round((typeof performance !== "undefined" ? performance.now() : Date.now()) - startedAt));
+    return jsonResponse(rumUsage, request, {
+      sql: `cloud-usage: ${pathname}`,
+      duration_ms: elapsed,
+      rows: Array.isArray((rumUsage as { data?: unknown[] }).data) ? (rumUsage as { data: unknown[] }).data.length : 0,
+      engine: "Ops-Worker",
+    });
+  }
+  if (pathname.startsWith("/api/usage/")) {
+    const startedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
+    const usageDebug = (rows: number) => ({
+      sql: `cloud-usage: ${pathname}`,
+      duration_ms: Math.max(0, Math.round((typeof performance !== "undefined" ? performance.now() : Date.now()) - startedAt)),
+      rows,
+      engine: "Ops-Worker",
+    });
+    const startOpsEpoch = currentOpsCacheEpoch();
+    const checkUsageEpoch = () => {
+      assertAdapterEpoch(request, entryMetaEpoch);
+      assertOpsEpoch(startOpsEpoch, request.signal);
+    };
+    checkUsageEpoch();
+    const now = Date.now();
+    const days = Number(searchParams.get("days") ?? 30) || 30;
+    const fromMs = searchParams.get("start_time") || searchParams.get("start")
+      ? Date.parse((searchParams.get("start_time") ?? searchParams.get("start"))!)
+      : now - days * 86_400_000;
+    const toMs = searchParams.get("end_time") || searchParams.get("end")
+      ? Date.parse((searchParams.get("end_time") ?? searchParams.get("end"))!)
+      : now;
+
+    if (pathname === "/api/usage/prefill/rates") {
+      const settings = await fetchUsageSettings(request.signal).catch(
+        (err: unknown) => {
+          checkUsageEpoch();
+          if (isAdapterAbortError(err)) throw err;
+          return DEFAULT_SETTINGS;
+        },
+      );
+      checkUsageEpoch();
+      return jsonResponse(
+        usageEndpoints.buildCloudPrefillRatesResponse({ settings }),
+        request,
+        usageDebug(1),
+      );
+    }
+    if (pathname === "/api/usage/prefill") {
+      const prefill = await fetchEstimatePrefill(
+        currentOpsIdentity(),
+        undefined,
+        request.signal,
+      ).catch((err: unknown) => {
+        checkUsageEpoch();
+        if (isAdapterAbortError(err)) throw err;
+        return null;
+      });
+      checkUsageEpoch();
+      return jsonResponse(
+        usageEndpoints.buildCloudPrefillResponse({ prefillEstimate: prefill }),
+        request,
+        usageDebug(1),
+      );
+    }
+    if (pathname === "/api/usage/compute") {
+      const computed = await computeUsage({ from: fromMs, to: toMs }, request.signal);
+      checkUsageEpoch();
+      return jsonResponse(computed, request, usageDebug(computed.source === "fastly" ? computed.data.length : 0));
+    }
+
+    // Shares the Compute charts' Platform Metrics read; resolves to null (logged lines) on failure.
+    const costBilling = pathname === "/api/usage/current-storage"
+      ? usageComputeBilling({ from: fromMs, to: toMs }, request.signal)
+      : Promise.resolve(null);
+    const summaryRef: { current?: ReturnType<typeof fetchUsageSummary> } = {};
+    // Start the 30-day lifecycle reads before fetchUsageSummary so their settings.then()
+    // registers the wider fos_usage read first and fetchUsageSummary slices from it.
+    const storageBillingRead = pathname === "/api/usage/current-storage"
+      ? storageBillingIntervals(now, fromMs, toMs, () => summaryRef.current!, request.signal, checkUsageEpoch)
+      : null;
+    storageBillingRead?.catch(() => {});
+    const summaryRead = fetchUsageSummary({
+      from: fromMs,
+      to: toMs,
+      signal: request.signal,
+    });
+    summaryRef.current = summaryRead;
+    const usageRes = await summaryRead;
+    checkUsageEpoch();
+    const { input, summary } = usageRes;
+    const requestedBucket = searchParams.get("by");
+    const by = requestedBucket === "hour" || requestedBucket === "day"
+      ? requestedBucket
+      : toMs - fromMs <= 2 * 86_400_000 ? "hour" : "day";
+    const resolvedBilling = await costBilling;
+    checkUsageEpoch();
+    const resolvedStorageBilling = storageBillingRead ? await storageBillingRead : null;
+    checkUsageEpoch();
+    const omitIntervals =
+      searchParams.get("include_intervals") === "0" ||
+      searchParams.get("include_intervals") === "false";
+    const rawUsageServiceId = searchParams.get("service_id") ?? request.headers.get("x-service-id");
+    const usageServiceId = rawUsageServiceId ? decodeUriStrict(rawUsageServiceId) : "";
+    const endpointsCacheKey = JSON.stringify([
+      usageServiceId,
+      fromMs,
+      toMs,
+      by,
+      omitIntervals,
+      entryMetaEpoch,
+      startOpsEpoch,
+      currentBillingCacheEpoch(),
+      pathname === "/api/usage/current-storage",
+    ]);
+    const cachedEndpoints = usageEndpointsCache.get(endpointsCacheKey);
+    let endpoints: ReturnType<typeof usageEndpoints.buildCloudUsageEndpoints>;
+    if (
+      cachedEndpoints &&
+      cachedEndpoints.input === input &&
+      cachedEndpoints.summary === summary &&
+      cachedEndpoints.storageBilling === resolvedStorageBilling &&
+      cachedEndpoints.billing === resolvedBilling
+    ) {
+      usageEndpointsCache.delete(endpointsCacheKey);
+      usageEndpointsCache.set(endpointsCacheKey, cachedEndpoints);
+      endpoints = cachedEndpoints.endpoints;
+    } else {
+      endpoints = usageEndpoints.buildCloudUsageEndpoints({
+        fromMs,
+        toMs,
+        by,
+        input,
+        summary,
+        storageBilling: resolvedStorageBilling,
+        billing: resolvedBilling,
+        omitIntervals,
+      });
+      if (usageEndpointsCache.has(endpointsCacheKey)) {
+        usageEndpointsCache.delete(endpointsCacheKey);
+      }
+      usageEndpointsCache.set(endpointsCacheKey, {
+        input,
+        summary,
+        storageBilling: resolvedStorageBilling,
+        billing: resolvedBilling,
+        endpoints,
+      });
+      while (usageEndpointsCache.size > USAGE_ENDPOINTS_CACHE_MAX) {
+        usageEndpointsCache.delete(usageEndpointsCache.keys().next().value!);
+      }
+    }
+
+    if (pathname === "/api/usage/current-storage") {
+      const payload = endpoints.currentStorage();
+      return jsonResponse(
+        payload,
+        request,
+        usageDebug(resolvedStorageBilling?.intervals.length ?? 0),
+      );
+    }
+    if (pathname === "/api/usage/operations") {
+      const payload = endpoints.operations();
+      return jsonResponse(payload, request, usageDebug(payload.data.length));
+    }
+    if (pathname === "/api/usage/bandwidth") {
+      const payload = endpoints.bandwidth();
+      return jsonResponse(payload, request, usageDebug(payload.data.length));
+    }
+    if (pathname === "/api/usage/log-activity") {
+      const payload = endpoints.logActivity();
+      return jsonResponse(payload, request, usageDebug(payload.data.length));
+    }
+  }
+
+  // Page 6 & 7: Operational Logs, Schema & Usage Log
+  if (pathname === "/api/cron-runs" && method === "DELETE") {
+    const res = await deleteLogHistory("cron_runs");
+    resetCronWireCache();
+    resetOpsReadCache();
+    return jsonResponse(res, request);
+  }
+  if (pathname === "/api/admin/metadata-storage" && method === "GET") {
+    return jsonResponse(
+      {
+        tables: {},
+        db_bytes: 0,
+        db_path: "cloud://fos",
+        retention: {},
+        supported: false,
+        reason: "cloud_postgres_storage_unavailable",
+      },
+      request,
+    );
+  }
+  if (pathname === "/api/admin/metadata-cleanup" && method === "POST") {
+    const body = (await request.clone().json().catch(() => ({}))) as {
+      action?: string;
+      kind?: OpsKind;
+      target?: string;
+      record?: string;
+    };
+    if (body.action === "sweep_retention") {
+      return jsonResponse(await sweepRetention(), request);
+    }
+    if (body.action === "reconcile_storage") {
+      return jsonResponse(await reconcileStorage(), request);
+    }
+    if (body.action === "purge_quarantine") {
+      const target =
+        body.target && body.record
+          ? { target: body.target, record: body.record }
+          : ({ target: "all" } as const);
+      return jsonResponse(await purgeQuarantine(target), request);
+    }
+    if (body.action === "backfill") {
+      return jsonResponse(await startBackfill(), request);
+    }
+    if (body.kind) {
+      return jsonResponse(await deleteLogHistory(body.kind), request);
+    }
+    return jsonResponse({ detail: { error: "unsupported_cleanup_action" } }, request, undefined, 400);
+  }
+  if (pathname === "/api/admin/metadata-retention" && method === "PATCH") {
+    return unsupportedCloudEndpoint(request);
+  }
+  // Page 8: Origin Analytics (/api/origin/*)
+  if (pathname.startsWith("/api/origin/")) {
+    const params = await (async () => {
+      if (method !== "POST") return {} as Record<string, unknown>;
+      return (await request.clone().json().catch(() => ({}))) as Record<string, unknown>;
+    })();
+    const originServiceId =
+      (typeof params.service_id === "string" && params.service_id) ||
+      searchParams.get("service_id") ||
+      request.headers.get("x-service-id") ||
+      undefined;
+    const originFlags = await loadServiceRollupFlags(originServiceId, request.signal);
+    if (originServiceId || typeof originFlags.edge_only === "boolean") {
+      const enrichedUrl = new URL(request.url);
+      if (originServiceId) enrichedUrl.searchParams.set("service_id", originServiceId);
+      const bodyWithSvc =
+        method === "POST"
+          ? JSON.stringify({
+              ...params,
+              ...(originServiceId ? { service_id: originServiceId } : {}),
+              ...(typeof originFlags.edge_only === "boolean" && typeof params.edge_only !== "boolean"
+                ? { edge_only: originFlags.edge_only }
+                : {}),
+            })
+          : undefined;
+      const reqWithSvc = new Request(enrichedUrl, {
+        method: request.method,
+        headers: request.headers,
+        signal: request.signal,
+        ...(bodyWithSvc !== undefined ? { body: bodyWithSvc } : {}),
+      });
+      return handleOriginRequest(reqWithSvc, pathname, enrichedUrl, read);
+    }
+    return handleOriginRequest(request, pathname, url, read);
+  }
+
+  // Page 9: Performance Analytics (/api/performance, /api/performance/aggregates)
+  if (
+    pathname === "/api/performance/aggregates" ||
+    pathname === "/api/performance" ||
+    pathname.startsWith("/api/performance/")
+  ) {
+    return handlePerformanceRequest(request, pathname, url, read);
+  }
+
+  // Page 10: Security Analytics (/api/security/*); /api/security/ngwaf-bots is served by Compute edge.
+  if (pathname.startsWith("/api/security/") && pathname !== "/api/security/ngwaf-bots") {
+    const secRequest =
+      productRoleMasksPii(useSessionRoleStore.getState().role) &&
+      request.headers.get("x-mask-ips") !== "1"
+        ? (() => {
+            const headers = new Headers(request.headers);
+            headers.set("x-mask-ips", "1");
+            return new Request(request, { headers });
+          })()
+        : request;
+    const wantsNgwafOverlay =
+      pathname === "/api/security/aggregates" ||
+      pathname === "/api/security/bundle" ||
+      pathname === "/api/security/top-bots";
+    if (!wantsNgwafOverlay) {
+      return handleSecurityRequest(secRequest, pathname, url, read);
+    }
+    const secParams = await readRequestParams(secRequest);
+    assertAdapterEpoch(secRequest, entryMetaEpoch);
+    let end = String(secParams.end_time ?? secParams.end ?? "");
+    if (!end) {
+      const extentsRes = await fetchCloudMetadata("/api/log-extents", secRequest.signal).catch(() => null);
+      assertAdapterEpoch(secRequest, entryMetaEpoch);
+      const extents = extentsRes?.ok
+        ? ((await extentsRes.json().catch(() => null)) as { latest_log_at?: string | null } | null)
+        : null;
+      end = extents?.latest_log_at ?? new Date().toISOString();
+    }
+    const { start } = queryRange({ ...secParams, end }, 24);
+    const secServiceId =
+      (typeof secParams.service_id === "string" && secParams.service_id) ||
+      searchParams.get("service_id") ||
+      secRequest.headers.get("x-service-id") ||
+      undefined;
+    const finishNgwaf = securityNgwafBotsDecorator(start, end, {
+      ...secParams,
+      ...(secServiceId ? { service_id: secServiceId } : {}),
+      ...(pathname === "/api/security/top-bots" ? { sections: ["top_bots"] } : {}),
+    });
+    const rawRes = await handleSecurityRequest(secRequest, pathname, url, read);
+    if (!rawRes || !rawRes.ok) return rawRes;
+    const payload = (await rawRes.json()) as Record<string, unknown>;
+    const decorated = (await finishNgwaf(payload)) as Record<string, unknown>;
+    if (pathname === "/api/security/top-bots") {
+      return jsonResponse(
+        {
+          bots: decorated.bots ?? payload.bots ?? [],
+          ngwaf_bots: decorated.ngwaf_bots ?? payload.ngwaf_bots ?? [],
+        },
+        request,
+      );
+    }
+    return jsonResponse(decorated, request);
+  }
+
+  const parseRequestParams = async (): Promise<Record<string, unknown>> => {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of searchParams.entries()) {
+      out[k] = v;
+    }
+    if (method === "POST" || method === "PUT" || method === "PATCH") {
+      const body = (await request.clone().json().catch(() => ({}))) as Record<
+        string,
+        unknown
+      >;
+      if (body && typeof body === "object") {
+        Object.assign(out, body);
+      }
+    }
+    const headerSid = request.headers.get("x-service-id");
+    if (headerSid && !out.service_id) {
+      out.service_id = headerSid;
+    }
+    return out;
+  };
+
+  // Page 11: Network Analytics (/api/network/bundle, /api/network-health, /api/network-quality, /api/network/pop-health)
+  if (
+    pathname === "/api/network/bundle" ||
+    pathname === "/api/network-health" ||
+    pathname === "/api/network-quality" ||
+    pathname === "/api/network/pop-health" ||
+    pathname.startsWith("/api/network/")
+  ) {
+    const params = await parseRequestParams();
+    const sections = Array.isArray(params.sections) ? params.sections : undefined;
+    const summaryOnly = pathname === "/api/network-quality"
+      || pathname === "/api/network/quality"
+      || (sections !== undefined && sections.length === 1 && sections[0] === "summary");
+    if (
+      summaryOnly
+      && isEligibleMicrocubeFilter(params.filters as unknown as Record<string, { mode?: string; values?: readonly unknown[] }>)
+    ) {
+      try {
+        const sid = params.service_id ? decodeUriStrict(String(params.service_id)) : undefined;
+        const fetchJson = scopedFetchJson(sid);
+        const endStr = String(params.end_time ?? params.end ?? new Date().toISOString());
+        const { start } = queryRange({ ...params, end: endStr }, 24);
+        const manifest = await fetchManifest(fetchJson, start, endStr, request.signal, "request");
+        const keys = manifest.files.map((f: { key: string }) => f.key);
+        const mcResponse = await queryEdgeMicrocube(
+          Date.parse(start),
+          Date.parse(endStr),
+          keys,
+          params.filters as unknown as Record<string, { mode?: string; values?: readonly unknown[] }>,
+          request.signal,
+        );
+        if (!mcResponse.partial) {
+          return jsonResponse(aggregateMicrocubeToNetworkQuality(mcResponse.buckets), request);
+        }
+      } catch {
+        // Fall through to standard DuckDB/rollup network execution
+      }
+    }
+    const data = await handleNetworkRequest(pathname, {
+      ...params,
+      signal: request.signal,
+      engine: read,
+    } as NetworkQueryParams);
+    return jsonResponse(data, request);
+  }
+
+  // Page 12: Fastly Value (/api/value/summary, /api/value/*)
+  if (pathname === "/api/value/summary" || pathname.startsWith("/api/value/")) {
+    const params = await parseRequestParams();
+    const data = await handleValueRequest(pathname, {
+      ...params,
+      signal: request.signal,
+      engine: read,
+    } as ValueQueryParams);
+    return jsonResponse(data, request);
+  }
+
+  // Page 12: Assets Shield (/api/assets/aggregates, /api/assets/*)
+  if (
+    pathname === "/api/assets/aggregates" ||
+    pathname.startsWith("/api/assets/")
+  ) {
+    const params = await parseRequestParams();
+    const data = await handleAssetsRequest(pathname, {
+      ...params,
+      signal: request.signal,
+      engine: read,
+    } as AssetsQueryParams);
+    return jsonResponse(data, request);
+  }
+
+  // Page 13: Real User Monitoring (/api/services/{id}/rum/*, /api/rum/analytics, /api/rum/live-events, /api/rum/beacon-health)
+  const rumServiceMatch = pathname.match(
+    /^\/api\/services\/([^/]+)\/rum\/(.+)$/,
+  );
+  if (
+    rumServiceMatch ||
+    pathname === "/api/rum/analytics" ||
+    pathname === "/api/rum/live-events" ||
+    pathname === "/api/rum/request-log" ||
+    pathname === "/api/rum/beacon-health"
+  ) {
+    const params = await parseRequestParams();
+    const { maskIps } = resolveMaskIpsAndRole(params);
+    const serviceId = rumServiceMatch
+      ? decodeUriStrict(rumServiceMatch[1])
+      : String(params.service_id ?? "default");
+    const rumParams = {
+      ...params,
+      service_id: serviceId,
+      maskIps,
+      signal: request.signal,
+      engine: read,
+    } as RumQueryParams & { req_id?: string; timestamp?: string };
+    try {
+      if (pathname.endsWith("/request-log")) {
+        const res = await cloudRumRequestLog(rumParams);
+        if (res.found && res.request && maskIps) {
+          res.request = redactQueryRowsForPii([res.request], true)[0];
+        }
+        return jsonResponse(res, request);
+      }
+      if (pathname.endsWith("/waterfall")) {
+        const res = await cloudRumWaterfall({ ...rumParams, maskIps });
+        return jsonResponse(res, request);
+      }
+      let data: unknown;
+      if (pathname.endsWith("/analytics")) {
+        data = await cloudRumAnalytics({ ...rumParams, maskIps, loadRequestEdges: rumRequestEdgesScans.get(request) });
+      } else if (pathname.endsWith("/live-events")) {
+        let events = await cloudRumLiveEvents({ ...rumParams, maskIps });
+        const liveScan = rumLiveEventsScans.get(request);
+        const targetLimit = Math.min(200, Math.max(1, Number(rumParams.limit ?? 50)));
+        let currentWindowFrom = liveScan?.windowFrom ?? null;
+        while (liveScan && currentWindowFrom !== null && events.length < targetLimit) {
+          let widened: { read: DuckDBReadContext; windowFrom: number | null };
+          try {
+            widened = await liveScan.widen();
+          } catch (widenError) {
+            if (widenError instanceof CloudBudgetError) break;
+            throw widenError;
+          }
+          try {
+            events = await cloudRumLiveEvents({ ...rumParams, engine: widened.read, maskIps });
+            currentWindowFrom = widened.windowFrom;
+          } finally {
+            widened.read.release?.();
+          }
+        }
+        data = events;
+      } else {
+        data = await handleRumRequest(pathname, { ...rumParams, maskIps });
+      }
+      return jsonResponse(data, request);
+    } catch (error) {
+      if (!(error instanceof UnsupportedRumFilterError)) throw error;
+      return jsonResponse({
+        detail: { error: "rum_filters_unsupported", message: error.message },
+      }, request, undefined, 400);
+    }
+  }
+
+  // Page 14: CMCD Streaming Analytics (/api/cmcd/aggregates, /api/cmcd/*)
+  if (pathname === "/api/cmcd/aggregates" || pathname.startsWith("/api/cmcd/")) {
+    const params = await parseRequestParams();
+    const serviceId = String(params.service_id ?? "default");
+    const cmcdFlags = await loadServiceRollupFlags(
+      serviceId === "default" ? undefined : serviceId,
+      request.signal,
+    );
+    const data = await handleCmcdRequest(pathname, {
+      ...params,
+      service_id: serviceId,
+      ...(typeof cmcdFlags.cmcd_available === "boolean" && typeof params.available !== "boolean"
+        ? { available: cmcdFlags.cmcd_available }
+        : {}),
+      signal: request.signal,
+      engine: read,
+    } as CmcdQueryParams);
+    return jsonResponse(data, request);
+  }
+
+  // Page 15: Sessions & Session Scoring (/api/sessions, /api/sessions/detail, /api/services/{id}/scoring/*)
+  if (pathname === "/api/sessions" && method === "POST") {
+    const params = await parseRequestParams();
+    const { maskIps, role } = resolveMaskIpsAndRole(params);
+    const cols = await getPresentColumns(undefined, request.signal);
+    const res = await handleSessionsList(
+      params as unknown as SessionsListRequest,
+      {
+        serviceId: String(params.service_id ?? "default"),
+        signal: request.signal,
+        maskIps,
+        role,
+        availableColumns: cols && cols.size > 0 ? cols : undefined,
+        customColumnTypes: read?.getCustomColumnTypes(),
+        runSql: (sql) => executeSql(sql, [], request.signal),
+        ...sessionScans.get(request),
+      },
+    );
+    return jsonResponse(res.body, request, undefined, res.status);
+  }
+
+  if (pathname === "/api/sessions/detail" && method === "POST") {
+    const params = await parseRequestParams();
+    const { maskIps, role } = resolveMaskIpsAndRole(params);
+    const explicitSid =
+      typeof params.service_id === "string" && params.service_id.length > 0
+        ? params.service_id
+        : (request.headers.get("x-service-id") ?? undefined);
+    const res = await handleSessionsDetail(
+      params as unknown as SessionDetailRequest,
+      {
+        serviceId: explicitSid,
+        maskIps,
+        role,
+        runSql: (sql) => executeSql(sql, [], request.signal),
+      },
+    );
+    return jsonResponse(res.body, request, undefined, res.status);
+  }
+
+  // Page 15: SQL Query Console (/api/presets, /api/query/schema*, /api/query)
+  if (pathname === "/api/presets" && method === "GET") {
+    const serviceId =
+      searchParams.get("service_id") ??
+      request.headers.get("x-service-id") ??
+      undefined;
+    return jsonResponse(getQueryPresets(serviceId), request);
+  }
+
+  if (
+    (pathname === "/api/query/schema" ||
+      pathname.startsWith("/api/query/schema/")) &&
+    method === "GET"
+  ) {
+    const params = await parseRequestParams();
+    const { maskIps } = resolveMaskIpsAndRole(params);
+    const serviceId = pathname.startsWith("/api/query/schema/")
+      ? decodeUriStrict(pathname.slice("/api/query/schema/".length))
+      : String(params.service_id ?? "logs");
+    let activeFieldIds: ReadonlySet<string> | undefined;
+    const rawCustomColumnTypes = read?.getCustomColumnTypes();
+    let customColumnTypes: Map<string, DuckDBColumnType> | undefined = rawCustomColumnTypes
+      ? new Map(rawCustomColumnTypes)
+      : undefined;
+    const lookupServiceId =
+      pathname.startsWith("/api/query/schema/") && serviceId && serviceId !== "logs"
+        ? serviceId
+        : (typeof params.service_id === "string" && params.service_id !== "logs" ? params.service_id : undefined);
+    const servicesRes = await fetchCloudMetadata("/api/services", request.signal).catch(() => null);
+    if (servicesRes?.ok) {
+      const servicesPayload = (await servicesRes.json().catch(() => null)) as {
+        services?: Array<{
+          service_id?: string;
+          active_log_field_ids?: string[];
+          log_fields?: { custom_fields?: Array<{ name?: string; sql_type?: string; duckdb_type?: string; enabled?: boolean }> };
+        }>;
+      } | null;
+      const service = lookupServiceId
+        ? servicesPayload?.services?.find((item) => item.service_id === lookupServiceId)
+        : servicesPayload?.services?.[0];
+      if (Array.isArray(service?.active_log_field_ids)) {
+        activeFieldIds = new Set(service.active_log_field_ids);
+      }
+      const cfList = service?.log_fields?.custom_fields ?? [];
+      if (cfList.length > 0) {
+        const merged = new Map<string, DuckDBColumnType>(customColumnTypes ?? []);
+        for (const cf of cfList) {
+          if (cf.enabled === false || typeof cf.name !== "string" || !cf.name) continue;
+          const rawType = String(cf.sql_type ?? cf.duckdb_type ?? "VARCHAR").toUpperCase();
+          const dtype: DuckDBColumnType = /BOOL/.test(rawType)
+            ? "BOOLEAN"
+            : /INT|FLOAT|DOUBLE|DECIMAL|REAL|NUM/.test(rawType)
+              ? "DOUBLE"
+              : "VARCHAR";
+          merged.set(cf.name, dtype);
+        }
+        customColumnTypes = merged;
+      }
+    }
+    return jsonResponse(
+      getQuerySchema(serviceId, maskIps, {
+        ...(activeFieldIds ? { activeFieldIds } : {}),
+        ...(customColumnTypes ? { customColumnTypes } : {}),
+      }),
+      request,
+    );
+  }
+
+  if ((pathname === "/api/query" || pathname === "/api/query/pipe") && method === "POST") {
+    const params = await parseRequestParams();
+    if (pathname === "/api/query/pipe" && typeof params.pipe === "string" && !params.sql) {
+      params.sql = compilePipeToDuckDBSql(
+        params.pipe,
+        params.dataset === "client_vitals" || params.dataset === "client_errors" ? String(params.dataset) : "requests",
+      );
+    }
+    const { maskIps, role } = resolveMaskIpsAndRole(params);
+    const scan = queryScans.get(request);
+    const newest = scan?.plan.newestFirst;
+    const wider: DuckDBReadContext[] = [];
+    try {
+      let windowFrom = scan?.windowFrom ?? null;
+      for (;;) {
+        const windowRead = wider.at(-1);
+        const res = await executeCloudQuery(params as unknown as QueryRequest, {
+          serviceId: String(params.service_id ?? "default"),
+          maskIps,
+          role,
+          allowedTables: QUERY_TABLES,
+          tableName: params.dataset === "client_vitals" || params.dataset === "client_errors"
+            ? params.dataset : "requests",
+          runSql: (sql) => windowRead
+            ? windowRead.executeSql<Record<string, unknown>>(sql, [], request.signal) : executeSql(sql, [], request.signal),
+          // Every file holding a row at or after the window start is loaded, so those rows are exact.
+          ...newest?.ordered && windowFrom !== null ? { since: { table: newest.table, ms: windowFrom } } : {},
+        });
+        // A window answers once it fills the LIMIT or truncates; until then older rows may belong.
+        if (!scan || !newest || windowFrom === null || res.status !== 200 || !("data" in res.body) ||
+            res.body.truncated || newest.limit !== null && res.body.row_count >= newest.limit) {
+          return jsonResponse(res.body, request, undefined, res.status);
+        }
+        const next = await scan.widen();
+        wider.push(next.read);
+        windowFrom = next.windowFrom;
+      }
+    } finally {
+      for (const read of wider) read.release?.();
+    }
+  }
+
+  // Page 15: Insights (/api/insights, /api/insights/cache-collapse-detail; availability reads footers before the queue)
+
+  if (pathname === "/api/insights" && (method === "POST" || method === "GET")) {
+    const params = await parseRequestParams();
+    const { maskIps } = resolveMaskIpsAndRole(params);
+    let earliestLogAtMs: number | null = null;
+    const extentsRes = await fetchCloudMetadata("/api/log-extents", request.signal).catch(() => null);
+    if (extentsRes?.ok) {
+      const extents = (await extentsRes.json().catch(() => null)) as { earliest_log_at?: string | null } | null;
+      const parsed = extents?.earliest_log_at ? Date.parse(extents.earliest_log_at) : Number.NaN;
+      if (Number.isFinite(parsed)) earliestLogAtMs = parsed;
+    }
+    const data = await queryCloudInsights(params as unknown as InsightsRequest, {
+      signal: request.signal,
+      maskIps,
+      filters: filtersPayloadToPredicates(params.filters as Parameters<typeof filtersPayloadToPredicates>[0], undefined),
+      engine: read,
+      baseline: insightBaselines.get(request),
+      earliestLogAtMs,
+      windowOnly: request.headers.get("x-flp-insights-window-only") === "1",
+    });
+    return jsonResponse(data, request);
+  }
+
+  if (pathname === "/api/insights/cache-collapse-detail" && method === "POST") {
+    const params = await parseRequestParams();
+    const { maskIps } = resolveMaskIpsAndRole(params);
+    const data = await queryCloudCacheCollapse(
+      params as unknown as CacheCollapseDetailRequest,
+      { maskIps, signal: request.signal, engine: read },
+    );
+    return jsonResponse(data, request);
+  }
+
+  if (pathname === "/api/insights/patterns" && method === "POST") {
+    const params = await parseRequestParams();
+    const { maskIps } = resolveMaskIpsAndRole(params);
+    const serviceId =
+      typeof params.service_id === "string" && params.service_id
+        ? params.service_id
+        : url.searchParams.get("service_id");
+    const presentCols = await getPresentColumns(["service_id"]);
+    const svcClause =
+      serviceId && presentCols.has("service_id")
+        ? ` AND service_id = ${duckSqlString(serviceId)}`
+        : "";
+    const windowHrs = Number(params.window_size_hrs ?? params.windowSizeHrs ?? 1) || 1;
+    const baselineHrs = Number(params.baseline_hours ?? params.baselineHours ?? 24) || 24;
+    const endIso = String(params.end_time ?? params.clamp_end ?? params.clampEnd ?? new Date().toISOString());
+    const windowEndMs = Number.isFinite(Date.parse(endIso)) ? Date.parse(endIso) : Date.now();
+    const windowStartMs = windowEndMs - windowHrs * 3_600_000;
+    const baselineStartMs = windowStartMs - baselineHrs * 3_600_000;
+    const rows = await executeSql(
+      `SELECT
+        url,
+        COUNT(*) FILTER (WHERE ts_ms >= ${Math.floor(windowStartMs)} AND ts_ms < ${Math.ceil(windowEndMs)})::BIGINT AS w_count,
+        COUNT(*) FILTER (WHERE ts_ms >= ${Math.floor(baselineStartMs)} AND ts_ms < ${Math.floor(windowStartMs)})::BIGINT AS b_count,
+        list(ts_ms) FILTER (WHERE ts_ms >= ${Math.floor(windowStartMs)} AND ts_ms < ${Math.ceil(windowEndMs)})[1:20] AS sample_timestamps,
+        list(rid) FILTER (WHERE ts_ms >= ${Math.floor(windowStartMs)} AND ts_ms < ${Math.ceil(windowEndMs)})[1:20] AS sample_req_ids
+      FROM requests
+      WHERE ts_ms >= ${Math.floor(baselineStartMs)} AND ts_ms < ${Math.ceil(windowEndMs)} AND url IS NOT NULL${svcClause}
+      GROUP BY url
+      LIMIT 50000`,
+      [],
+      request.signal,
+    );
+    const normalizedRows = rows.map((r) => ({
+      url: String(r.url ?? ""),
+      w_count: Number(r.w_count ?? 0),
+      b_count: Number(r.b_count ?? 0),
+      sample_timestamps: Array.isArray(r.sample_timestamps) ? r.sample_timestamps.map(Number) : [],
+      sample_req_ids: Array.isArray(r.sample_req_ids) ? r.sample_req_ids.map(String) : [],
+    }));
+    const data = handlePatternsRequest(
+      { windowSizeHrs: windowHrs, baselineHours: baselineHrs },
+      normalizedRows,
+      maskIps,
+      windowStartMs,
+      windowEndMs,
+    );
+    return jsonResponse(data, request);
+  }
+
+  return null;
+}
+
+const TRANSIENT_JOB_ERRORS = new Set([
+  "service_locked",
+  "job_leased",
+  "generation_conflict",
+  "state_propagating",
+  "state_write_failed",
+  "state_unavailable",
+]);
+
+async function stepJobToCompletion(
+  jobId: string,
+  emit: SseEmit,
+  signal?: AbortSignal,
+): Promise<void> {
+  let transientRetries = 0;
+  let secretRetries = 0;
+  while (!signal?.aborted) {
+    const res = await fetch(
+      `/api/admin/jobs/${encodeURIComponent(jobId)}/step`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}",
+        credentials: "include",
+        signal,
+      },
+    );
+
+    if (!res.ok) {
+      const errBody = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        detail?: string;
+      };
+      const code = errBody.error ?? errBody.detail ?? "";
+      if (code === "credentials_pending" && secretRetries < 40) {
+        if (secretRetries === 0) {
+          emit({ type: "status", message: "Waiting for Fastly secret store propagation…" });
+        }
+        secretRetries += 1;
+        await new Promise((r) => setTimeout(r, 3000));
+        continue;
+      }
+      if (TRANSIENT_JOB_ERRORS.has(code) && transientRetries < 12) {
+        transientRetries += 1;
+        await new Promise((r) => setTimeout(r, 350));
+        continue;
+      }
+      emit({
+        type: "error",
+        status: "failed",
+        error: code || `Job step failed (${res.status})`,
+        message: code || `Job step failed (${res.status})`,
+      });
+      return;
+    }
+
+    transientRetries = 0;
+    secretRetries = 0;
+    const data = (await res.json()) as {
+      job?: {
+        id: string;
+        status: string;
+        step?: string;
+        completed_steps?: string[];
+        error?: string | null;
+        retry_at?: number | null;
+      };
+    };
+    const job = data.job;
+    if (!job) {
+      emit({
+        type: "error",
+        status: "failed",
+        error: "Missing job payload from step endpoint",
+      });
+      return;
+    }
+
+    emit({
+      type: "status",
+      status: job.status,
+      step: job.step ?? "running",
+      completed_steps: job.completed_steps ?? [],
+      message: job.step ? `Step: ${job.step}` : "Running...",
+    });
+
+    if (job.status === "complete") {
+      emit({ type: "result", data: job });
+      emit({ type: "done", status: "complete", job });
+      return;
+    }
+    if (job.status === "failed" || job.status === "error") {
+      emit({
+        type: "error",
+        status: "failed",
+        error: job.error ?? "Job failed",
+        message: job.error ?? "Job failed",
+      });
+      return;
+    }
+
+    const waitMs = job.retry_at
+      ? Math.max(350, job.retry_at * 1000 - Date.now())
+      : 350;
+    await new Promise((r) => setTimeout(r, Math.min(waitMs, 2_000)));
+  }
+}
+
+const BRIDGED_NATIVE_STREAMS = new Set(["/api/provision/teardown", "/api/provision/execute"]);
+
+export async function cloudStreamFetch(
+  input: RequestInfo | URL,
+  init?: RequestInit,
+): Promise<Response> {
+  const rawUrl =
+    typeof input === "string"
+      ? input
+      : input instanceof URL
+        ? input.toString()
+        : input.url;
+  const url = new URL(rawUrl, typeof window === "undefined" ? "http://localhost" : window.location.origin);
+  const { pathname } = url;
+  const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
+  const localRequest = () => input instanceof Request
+    ? new Request(input, init) : new Request(url, { ...init, method });
+
+  if (method === "GET" && pathname !== "/api/cron-runs/cloud-tick/stream") {
+    if (isNativeCloudRoute(method, pathname)) return fetch(input, init);
+    return (await handleCloudAnalyticalRequest(localRequest())) ??
+      unsupportedCloudEndpoint(localRequest());
+  }
+  // Native routes whose dialogs speak the self-hosted body; the bridges translate it.
+  if (BRIDGED_NATIVE_STREAMS.has(pathname) ||
+      (!isNativeCloudRoute(method, pathname) &&
+      !["/api/cron-runs/cloud-tick/stream", "/api/admin/ingest-logs", "/api/provision/ingest"].includes(pathname))) {
+    return (await handleCloudAnalyticalRequest(localRequest())) ??
+      unsupportedCloudEndpoint(localRequest());
+  }
+
+  const signal = init?.signal ?? undefined;
+
+  return sseResponse(async (emit) => {
+    try {
+        if (
+          pathname === "/api/provision/ingest" ||
+          pathname === "/api/cron-runs/cloud-tick/stream"
+        ) {
+          if (pathname === "/api/provision/ingest") {
+            const triggered = await fetch("/api/cron-runs/trigger", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: "{}",
+              credentials: "include",
+              signal,
+            });
+            if (!triggered.ok) throw new Error(`Ingest trigger failed (${triggered.status})`);
+            resetCronWireCache();
+            resetOpsReadCache();
+          }
+          emit({ type: "status", status: "complete", message: "Triggered ingest tick" });
+          emit({ type: "done", status: "complete" });
+          return;
+        }
+
+        const initRes = isNativeCloudRoute(method, pathname)
+          ? await fetch(input, { ...init, credentials: "include" })
+          : (await handleCloudAnalyticalRequest(localRequest())) ??
+            unsupportedCloudEndpoint(localRequest());
+        if (!initRes.ok) {
+          const errJson = (await initRes.json().catch(() => ({}))) as {
+            detail?: string;
+            error?: string;
+          };
+          emit({
+            type: "error",
+            status: "failed",
+            error:
+              errJson.detail ??
+              errJson.error ??
+              `Request failed (${initRes.status})`,
+          });
+          return;
+        }
+
+        const initPayload = (await initRes.json().catch(() => ({}))) as {
+          job?: { id: string; status?: string };
+        };
+        if (initPayload.job?.id) {
+          let invalidated = false;
+          const emitAndInvalidate: SseEmit = (payload) => {
+            emit(payload);
+            if (!invalidated && (payload.type === "done" || payload.type === "error")) {
+              invalidated = true;
+              invalidateCloudConfigMetadata();
+            }
+          };
+          await stepJobToCompletion(
+            initPayload.job.id,
+            emitAndInvalidate,
+            signal,
+          );
+        } else {
+          invalidateCloudConfigMetadata();
+          emit({ type: "result", data: initPayload });
+          emit({ type: "done", status: "complete", data: initPayload });
+        }
+      } catch (err) {
+        if (!signal?.aborted) {
+          emit({
+            type: "error",
+            status: "failed",
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+    }
+  }, signal);
+}
+
+export {
+  evaluateCapacity,
+  estimateMonthlyUsage,
+  parquetColumns,
+  reconcileSnapshot,
+  resetCloudMetadataCache,
+  sampleStats,
+  setDashboardCacheIdentity,
+};

@@ -16,12 +16,14 @@ import {
   Plus,
   Zap,
 } from 'lucide-react'
-import { client, extractApiError, unwrapClient } from '@/lib/api'
+import { client, extractApiError, queryKeys, unwrapClient } from '@/lib/api'
 import {
+  useBootstrapCacheSelector,
   useEffectiveServiceId,
   useBootstrapResolved,
   useIsAnalyst,
 } from '@/hooks/useBootstrap'
+import { keepPreviousWithinService } from '@/hooks/useDashboardCards'
 import { useDateFormat, useDeferredDeleteWithUndo } from '@/hooks/useSSE'
 import { ReportShell } from '@/components/ReportLayout'
 import { Button } from '@/components/ui/button'
@@ -36,10 +38,13 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { AnalyticsCard, type AnalyticsCardError } from '@/components/AnalyticsCard'
+import { CardHelpButton } from '@/components/ui/confirm-dialog'
+import { AlertsSummaryHelp, ConfiguredAlertsHelp } from './AlertsHelp'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { showToast } from '@/lib/utils'
+import { SERVICE_DEFAULTS } from '@/lib/serviceDefaults'
 import { ColumnVisibilityDropdown } from '@/components/DataTable'
-import type { VisibilityState } from '@tanstack/react-table'
+import type { ColumnVisibilityState } from '@tanstack/react-table'
 import type { components } from '@/types/api.generated'
 import { AlertPreview } from './AlertPreview'
 import { CreateAlertForm } from './CreateAlertForm'
@@ -62,28 +67,11 @@ export default function AlertsClient() {
   const [deleteTarget, setDeleteTarget] = React.useState<string | null>(null)
   const [statusFilter, setStatusFilter] = useQueryState('status', alertStatusParser)
   const { pendingDeleteIds, scheduleDelete } = useDeferredDeleteWithUndo()
-  const [columnVisibility, setColumnVisibility] = React.useState<VisibilityState>({})
+  const [columnVisibility, setColumnVisibility] = React.useState<ColumnVisibilityState>({})
   const { full } = useDateFormat()
 
-  const [logSettingsIdle, setLogSettingsIdle] = React.useState(false)
-  React.useEffect(() => {
-    if (typeof window === 'undefined') return
-    const cb = () => setLogSettingsIdle(true)
-    const ric = window.requestIdleCallback
-    if (typeof ric === 'function') {
-      const id = ric(cb)
-      return () => {
-        try {
-          window.cancelIdleCallback?.(id)
-        } catch {}
-      }
-    }
-    const id = window.setTimeout(cb, 200)
-    return () => window.clearTimeout(id)
-  }, [])
-
   const { data: loggingSettings } = useQuery({
-    queryKey: ['loggingSettings', activeServiceId],
+    queryKey: queryKeys.loggingSettingsLegacy(activeServiceId),
     queryFn: async ({ signal }) =>
       activeServiceId
         ? unwrapClient(
@@ -93,10 +81,23 @@ export default function AlertsClient() {
             }),
           )
         : null,
-    enabled: !!activeServiceId && !isAnalyst && logSettingsIdle,
+    // Defer live Fastly VCL logging-settings lookup until the create/edit modal opens so
+    // an expired Fastly token never injects a 400 failed request on passive /alerts page views.
+    enabled: !!activeServiceId && !isAnalyst && isFormOpen,
     staleTime: 5 * 60_000,
   })
-  const logPeriodSeconds = loggingSettings?.period || 30
+  const bootstrapLogPeriod = useBootstrapCacheSelector(
+    React.useCallback(
+      (data) => {
+        const services = (data?.services as Array<{ service_id?: string; log_period?: number }> | undefined) ?? []
+        const svc = services.find((s) => s.service_id === activeServiceId)
+        return typeof svc?.log_period === 'number' && svc.log_period > 0 ? svc.log_period : undefined
+      },
+      [activeServiceId],
+    ),
+    undefined,
+  )
+  const logPeriodSeconds = loggingSettings?.period || bootstrapLogPeriod || SERVICE_DEFAULTS.logPeriodSeconds
 
   const {
     data: alertsRes,
@@ -105,7 +106,7 @@ export default function AlertsClient() {
     refetch,
     error: alertsError,
   } = useQuery({
-    queryKey: ['alerts', activeServiceId],
+    queryKey: queryKeys.alerts(activeServiceId),
     queryFn: async ({ signal }) =>
       activeServiceId
         ? unwrapClient(
@@ -115,7 +116,7 @@ export default function AlertsClient() {
             }),
           )
         : unwrapClient(client.GET('/api/alerts/', { signal })),
-    placeholderData: (prev) => prev ?? queryClient.getQueryData(['alerts', null]),
+    placeholderData: keepPreviousWithinService(queryKeys.alerts(activeServiceId), 1),
     enabled: !isAnalyst,
     refetchInterval: logPeriodSeconds * 1000,
     refetchIntervalInBackground: false,
@@ -123,7 +124,7 @@ export default function AlertsClient() {
 
   React.useEffect(() => {
     const onFocus = () =>
-      queryClient.invalidateQueries({ queryKey: ['alerts', activeServiceId] })
+      queryClient.invalidateQueries({ queryKey: queryKeys.alerts(activeServiceId) })
     window.addEventListener('focus', onFocus)
     return () => window.removeEventListener('focus', onFocus)
   }, [queryClient, activeServiceId])
@@ -174,7 +175,7 @@ export default function AlertsClient() {
             params: { path: { alert_id: alertId } },
           }),
         )
-        queryClient.invalidateQueries({ queryKey: ['alerts'] })
+        queryClient.invalidateQueries({ queryKey: queryKeys.alertsAll() })
       },
     })
   }, [deleteTarget, allAlerts, queryClient, scheduleDelete])
@@ -205,7 +206,7 @@ export default function AlertsClient() {
         `Evaluated ${data?.data?.evaluated ?? 0} rule(s); ${data?.data?.triggered ?? 0} triggered.`,
         'success',
       )
-      await queryClient.invalidateQueries({ queryKey: ['alerts'] })
+      await queryClient.invalidateQueries({ queryKey: queryKeys.alertsAll() })
     },
     onError: (error) =>
       showToast(extractApiError(error) || 'Failed to evaluate alerts', 'error'),
@@ -215,7 +216,14 @@ export default function AlertsClient() {
     if (!isAnalyst && activeServiceId) evaluateMutation.mutate(activeServiceId)
   }, [isAnalyst, activeServiceId, evaluateMutation])
 
-  const summaryCards = [
+  const summaryCards: Array<{
+    label: 'Total Rules' | 'Alerting' | 'Healthy (OK)' | 'Muted'
+    value: number
+    testId: string
+    icon: typeof Bell
+    color: string
+    valColor: string
+  }> = [
     {
       label: 'Total Rules',
       value: summaryCounts.total,
@@ -323,7 +331,7 @@ export default function AlertsClient() {
                 </p>
                 <div className="bg-muted p-2 rounded text-xs mt-2 text-muted-foreground">
                   Note: Alert queries execute in the background server process, so they do not
-                  appear in the DuckDB Queries debug panel.
+                  appear in the Data Queries debug panel.
                 </div>
               </div>
             </PopoverContent>
@@ -351,7 +359,12 @@ export default function AlertsClient() {
                     {value}
                   </p>
                 </div>
-                <Icon className={`h-5 w-5 ${color}`} />
+                <div className="flex items-center gap-1.5">
+                  <CardHelpButton title={label} label={`${label} help`}>
+                    <AlertsSummaryHelp kind={label} />
+                  </CardHelpButton>
+                  <Icon className={`h-5 w-5 ${color}`} />
+                </div>
               </CardContent>
             </Card>
           ))}
@@ -386,6 +399,7 @@ export default function AlertsClient() {
           <AnalyticsCard
             title="Configured Alerts"
             icon={<Bell className="h-4 w-4" />}
+            helpContent={<ConfiguredAlertsHelp />}
             isLoading={isLoading}
             isFetching={false}
             loadingMessage="Fetching configured alert rules..."

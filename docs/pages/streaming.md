@@ -2,19 +2,19 @@
 
 Fleet-level video Quality-of-Experience analytics built from Common Media Client Data (CMCD v1/v2) that players attach to requests. The per-session companion is [sessions-stream.md](sessions-stream.md).
 
-Source: [`frontend/app/streaming/`](../../frontend/app/streaming/): `page.tsx` is a server wrapper that prefetches and dehydrates the default aggregates (only when the response is `available` and `has_data`); `_sections/StreamingClient.tsx`, `StreamingChartsGrid.tsx`, `StreamingConstants.tsx`.
+Source: [`frontend/app/streaming/`](../../frontend/app/streaming/): `page.tsx` is a server wrapper that prefetches and dehydrates the default aggregates on High-Scale (only when the response is `available` and `has_data`); `_sections/StreamingClient.tsx`, `StreamingChartsGrid.tsx`, `StreamingSecondaryCharts.tsx`, `StreamingConstants.tsx`.
 
 ## Availability
 
-Metrics come from the `cmcd_*` log fields the generated edge VCL extracts (`cmcd_sid`, `cmcd_br`, `cmcd_bl`, `cmcd_bs`, `cmcd_mtp`, `cmcd_ot`, ...). The sidebar entry is shown only when the active service's schema contains `cmcd_sid` (`requiresCmcd` in `AppLayout`). If the response says `available: false` the page shows "CMCD data not available" and points at Admin settings. CMCD is enabled per service with `POST /api/services/{service_id}/cmcd/enable` (token, `mode` = `query_string` or headers, `version` 1 or 2), `.../cmcd/disable`, and `GET .../cmcd/status` ([`backend/routers/performance.py`](../../backend/routers/performance.py), VCL in [`backend/provision/cmcd_fields.py`](../../backend/provision/cmcd_fields.py)). CMCD booleans are encoded as bare keys in v1 and `key=?1` in v2, so the service's version setting decides which form is parsed.
+Metrics come from the `cmcd_*` log fields the generated edge VCL extracts (`cmcd_sid`, `cmcd_br`, `cmcd_bl`, `cmcd_bs`, `cmcd_mtp`, `cmcd_ot`, ...). The sidebar entry is shown only when the active service's schema contains `cmcd_sid` (`requiresCmcd` in `AppLayout`). If the response says `available: false` the page shows "CMCD data not available" and points at Admin settings. CMCD settings and VCL snippets are read and updated through `/api/services/{service_id}/logging-settings` and `/logging-settings/update` ([`backend/routers/services/vcl.py`](../../backend/routers/services/vcl.py), VCL in [`backend/provision/cmcd_fields.py`](../../backend/provision/cmcd_fields.py)). CMCD booleans are encoded as bare keys in v1 and `key=?1` in v2, so the service's version setting decides which form is parsed.
 
 ## Panels
 
 - Headline cards: Total Sessions, Peak Viewers, Avg Duration, Rebuffer Rate, Avg Bitrate, Avg Buffer, Median Throughput.
-- Charts and tables: Active Viewers, Session Starts, Buffer Health (buffer length plus starvation rate), Bitrate & Quality, Measured Throughput, Startup Requests, Top Content, Session Duration Distribution, Object Type Distribution, Rebuffer Rate by Country, Rebuffer Rate by ASN.
+- Charts and tables: Active Viewers, Session Starts, Buffer Health (buffer length plus starvation rate), Bitrate & Quality, ABR Bitrate Ladder (`bitrate_ladder`), Stream Type (`stream_type_dist`, Live vs VOD), Measured Throughput, Startup Requests, Top Content, Session Duration Distribution, Object Type Distribution, Streaming Format Distribution (`streaming_format_dist`), Rebuffer Rate by Country, Rebuffer Rate by ASN, plus an **Inspect Streaming Sessions** link to `/sessions?streaming=true` and `RawWindowNote` when Cloud scans raw windows.
 - Each card has its own loading and error state; a failed query does not blank the page. Zooming a time-series chart writes the global range. The query refetches every 30 seconds (`staleTime` 30 s) and cancels `cmcd` queries on unmount.
 
-Global range and filters apply, as on the other analytics pages (`ReportLayout`).
+Global range and filters apply plus `bucket_seconds` (default `300`) and `top_n` (default `30`), synced via `nuqs` (`StreamingClient.tsx`).
 
 ## Roles
 
@@ -25,12 +25,13 @@ Global range and filters apply, as on the other analytics pages (`ReportLayout`)
 
 ## Backend
 
-`POST /api/cmcd/aggregates` ([`backend/routers/performance.py`](../../backend/routers/performance.py), models in [`backend/models/analytics/cmcd.py`](../../backend/models/analytics/cmcd.py)): `CmcdRequest` with `filters`, `bucket_seconds` (page sends 300), `top_n` (page sends 30), range fields, and optional `sections` from `overview`, `sessions_ts`, `buffer_health_ts`, `bitrate_ts`, `throughput_ts`, `top_content`, `rebuffer_by_country`, `rebuffer_by_asn`, `object_type_dist`, `streaming_format_dist`, `startup_ts`, `session_duration_dist`. Returns `CmcdAggregatesResponse` (`available`, `has_data`, each section).
+`POST /api/cmcd/aggregates` ([`backend/routers/performance.py`](../../backend/routers/performance.py), models in [`backend/models/analytics/cmcd.py`](../../backend/models/analytics/cmcd.py)): `CmcdRequest` with `filters`, `bucket_seconds` (page sends 300), `top_n` (page sends 30), range fields, and optional `sections` from `overview`, `sessions_ts`, `buffer_health_ts`, `bitrate_ts`, `throughput_ts`, `top_content`, `rebuffer_by_country`, `rebuffer_by_asn`, `object_type_dist`, `streaming_format_dist`, `bitrate_ladder`, `stream_type_dist`, `startup_ts`, `session_duration_dist`. Returns `CmcdAggregatesResponse` (`available`, `has_data`, each section, `_approx`, `_approx_note`). Average session duration includes zero-duration sessions; no sessions returns `null`, while sessions that are all zero-duration return `0`.
 
-Standard mode computes the sections in one query runner over the request view ([`backend/repositories/cmcd.py`](../../backend/repositories/cmcd.py)). High-scale mode reads the `cmcd_projection_facts` table ([`backend/high_scale/cmcd.py`](../../backend/high_scale/cmcd.py)) with ClickHouse quantiles.
+- **High-Scale:** The ClickHouse reader ([`backend/high_scale/cmcd.py`](../../backend/high_scale/cmcd.py)) computes the requested sections over `cmcd_projection_facts`. For >= 24 h windows it applies session-hash sampling (`_cmcd_sample_stride`: 4/8/10/20) and automatically retries unsampled (`allow_sampling=False`) when sampled results are sparse (`events == 0`, `sessions < 10`, or `peak_viewers < 5`). `_approx_note` discloses active sampling; throughput percentiles use approximate quantiles in both editions, and Cloud rollups reconstruct them from histograms.
+- **Cloud Serverless:** [`frontend/lib/cloud-engine/cmcd.ts`](../../frontend/lib/cloud-engine/cmcd.ts) and [`cmcd-rollup.ts`](../../frontend/lib/cloud-engine/cmcd-rollup.ts) serve unfiltered ranges with `bucket_seconds >= 300` from `cmcd_summary` bundles (`cmcdRollupEligible`, falling back to raw Parquet above 250 files or `64 MiB`), while `bitrate_ladder` and `stream_type_dist` (`CMCD_RESIDUAL_SECTIONS`) load lazily via `useInViewOnce` (`extendedQuery`) over raw Parquet with `requireAnyColumns: CMCD_REQUIRED_ANY_COLUMNS` (`256` files / `64 MiB` budget).
 
 ## Tests
 
-- Frontend unit: [`frontend/__tests__/app/usage-sessions-streaming.test.tsx`](../../frontend/__tests__/app/usage-sessions-streaming.test.tsx)
+- Frontend / Cloud: [`frontend/__tests__/app/usage-sessions-streaming.test.tsx`](../../frontend/__tests__/app/usage-sessions-streaming.test.tsx), [`frontend/lib/cloud-engine/cmcd.test.ts`](../../frontend/lib/cloud-engine/cmcd.test.ts)
+- Backend: [`tests/high_scale/test_opt27_cmcd_rum.py`](../../tests/high_scale/test_opt27_cmcd_rum.py)
 - E2E: `Streaming (CMCD) Page Contract` in [`frontend/e2e/pages/dashboard.spec.ts`](../../frontend/e2e/pages/dashboard.spec.ts) (populated render, not-available state, accessibility and layout stability on a warm reload). The e2e dataset has no CMCD columns, so the isolated contract backend ([`scripts/run_contract_backend.py`](../../scripts/run_contract_backend.py)) serves a per-browser fixture when `CONTRACT_STREAMING_FIXTURES=1`.
-- Traffic: `scripts/dev/scale_harness.py` can send CMCD playback traffic (see its `--help`).

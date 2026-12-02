@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import logging
 import sys
+import threading
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -11,228 +13,206 @@ from fastapi import Depends, HTTPException, Query, Response
 
 from backend.core.fastly.client import api_key_or_mock
 from backend.core.request_context import get_source
+from backend.high_scale.ingest_controller import get_high_scale_service_registry
 from backend.models.admin import (
     LogAccountingBucket,
     LogAccountingResponse,
     LogAccountingTotals,
     SustainedLossAlert,
 )
-from backend.utils.bounded_cache import BoundedTTLCache
 from backend.utils.bounded_cache import CacheRegistry as _CacheRegistry
+from backend.utils.bounded_cache import SWRTTLCache
+from backend.utils.date_utils import floor_utc_hour
 from backend.utils.router_utils import raise_internal
 
 from ._router import router
-from .health import (  # noqa: F401
-    ACTIVE_HOUR_BUCKET_COUNTS,
-    RAW_BUCKET_COUNTS,
-    ROLLUP_BUCKET_COUNTS,
-    RUM_BUCKET_COUNTS,
-    active_hour_bucket_counts,
-    raw_bucket_counts,
-    rollup_bucket_counts,
-    rum_bucket_counts,
-)
 
 logger = logging.getLogger(__name__)
 
 
-_FASTLY_COUNTS_TTL = 45.0
-_FASTLY_COUNTS_CACHE: BoundedTTLCache = BoundedTTLCache(maxsize=256, ttl_seconds=_FASTLY_COUNTS_TTL)
+_FASTLY_COUNTS_TTL = 60.0
+_FASTLY_COUNTS_STALE_TTL = 1800.0
+_FASTLY_COUNTS_CACHE: SWRTTLCache = SWRTTLCache(
+    maxsize=256, ttl_seconds=_FASTLY_COUNTS_TTL, stale_ttl_seconds=_FASTLY_COUNTS_STALE_TTL
+)
 
-_DUCKDB_COUNTS_TTL = 45.0
-_DUCKDB_COUNTS_CACHE: BoundedTTLCache = BoundedTTLCache(maxsize=256, ttl_seconds=_DUCKDB_COUNTS_TTL)
+_CLICKHOUSE_COUNTS_TTL = 60.0
+_CLICKHOUSE_COUNTS_STALE_TTL = 1800.0
+_CLICKHOUSE_COUNTS_CACHE: SWRTTLCache = SWRTTLCache(
+    maxsize=256, ttl_seconds=_CLICKHOUSE_COUNTS_TTL, stale_ttl_seconds=_CLICKHOUSE_COUNTS_STALE_TTL
+)
+
+_LOCAL_COUNTS_TTL = 60.0
+_LOCAL_COUNTS_STALE_TTL = 1800.0
+_LOCAL_COUNTS_CACHE: SWRTTLCache = SWRTTLCache(
+    maxsize=256, ttl_seconds=_LOCAL_COUNTS_TTL, stale_ttl_seconds=_LOCAL_COUNTS_STALE_TTL
+)
+
+_LATEST_INGEST_TTL = 60.0
+_LATEST_INGEST_STALE_TTL = 1800.0
+_LATEST_INGEST_CACHE: SWRTTLCache = SWRTTLCache(
+    maxsize=256, ttl_seconds=_LATEST_INGEST_TTL, stale_ttl_seconds=_LATEST_INGEST_STALE_TTL
+)
+
+_swr_guard = threading.Lock()
+_swr_locks: dict[tuple[int, Any], threading.Lock] = {}
+_swr_bg_inflight: set[tuple[int, Any]] = set()
+_NONE_SENTINEL = object()
+
+
+def _swr_fetch[T](
+    cache: SWRTTLCache,
+    key: Any,
+    fn: Callable[[], T],
+    *,
+    label: str,
+    cache_if: Callable[[T], bool] = lambda _v: True,
+) -> T:
+    """Singleflight + stale-while-revalidate wrapper around an ``SWRTTLCache``."""
+    cached = cache.get(key)
+    if cached is not None:
+        return None if cached is _NONE_SENTINEL else cached  # type: ignore[return-value]
+
+    lock_key = (id(cache), key)
+    stale = cache.get_stale(key) if isinstance(cache, SWRTTLCache) else None
+    if stale is not None:
+        with _swr_guard:
+            already_refreshing = lock_key in _swr_bg_inflight
+            if not already_refreshing:
+                _swr_bg_inflight.add(lock_key)
+        if not already_refreshing:
+
+            def _refresh() -> None:
+                try:
+                    fresh = fn()
+                    if cache_if(fresh):
+                        cache[key] = _NONE_SENTINEL if fresh is None else fresh
+                except Exception:  # pragma: no cover - defensive
+                    logger.debug("[log-accounting] background %s refresh failed for %s", label, key, exc_info=True)
+                finally:
+                    try:
+                        from backend.core.metadata import pg_pool
+
+                        pg_pool.release_thread_connection()
+                    except Exception:
+                        logger.debug("[log-accounting] thread connection release failed", exc_info=True)
+                    with _swr_guard:
+                        _swr_bg_inflight.discard(lock_key)
+
+            threading.Thread(target=_refresh, name=f"log-acct-swr-{label}", daemon=True).start()
+        return None if stale is _NONE_SENTINEL else stale  # type: ignore[return-value]
+
+    with _swr_guard:
+        lock = _swr_locks.get(lock_key)
+        if lock is None:
+            lock = threading.Lock()
+            _swr_locks[lock_key] = lock
+    try:
+        with lock:
+            cached = cache.get(key)
+            if cached is not None:
+                return None if cached is _NONE_SENTINEL else cached  # type: ignore[return-value]
+            val = fn()
+            if cache_if(val):
+                cache[key] = _NONE_SENTINEL if val is None else val
+            return val
+    finally:
+        with _swr_guard:
+            if not lock.locked() and _swr_locks.get(lock_key) is lock:
+                _swr_locks.pop(lock_key, None)
 
 
 def _fetch_fastly_request_counts(
     logging_svc_id: str, api_key: str, from_ts: int, to_ts: int, by: str, edge_only: bool = False
 ) -> dict[str, int]:
     """Return bucket_iso → Fastly ``requests`` (or ``edge_requests`` if edge_only) count."""
-    from backend.core.fastly.client import StatsResponse, fastly
+    from backend.core.fastly.client import StatsResponse, fastly_platform_metrics
 
     cache_key = (logging_svc_id, from_ts, to_ts, by, edge_only)
-    cached: dict[str, int] | None = _FASTLY_COUNTS_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
 
-    payload = fastly(
-        "GET",
-        f"/stats/service/{logging_svc_id}?by={by}&from={from_ts}&to={to_ts}",
-        token=api_key,
-    )
+    def _load() -> dict[str, int]:
+        payload = fastly_platform_metrics(
+            entity_id=logging_svc_id,
+            granularity=by,
+            from_epoch=from_ts,
+            to_epoch=to_ts,
+            metrics=("requests", "edge_requests"),
+            token=api_key,
+        )
 
-    width = 13 if by == "hour" else 10
-    out: dict[str, int] = {}
-    for r in StatsResponse.model_validate(payload).data:
-        if r.start_time is None:
-            continue
-        bucket = datetime.fromtimestamp(r.start_time, tz=UTC).strftime("%Y-%m-%dT%H:%M:%S")[:width]
-        out[bucket] = out.get(bucket, 0) + ((r.edge_requests if edge_only else r.requests) or r.requests)
-    _FASTLY_COUNTS_CACHE[cache_key] = out
-    return out
+        width = 13 if by == "hour" else 10
+        out: dict[str, int] = {}
+        for r in StatsResponse.model_validate(payload).data:
+            if r.start_time is None:
+                continue
+            bucket = datetime.fromtimestamp(r.start_time, tz=UTC).strftime("%Y-%m-%dT%H:%M:%S")[:width]
+            out[bucket] = out.get(bucket, 0) + (r.edge_requests if edge_only else r.requests)
+        return out
+
+    return _swr_fetch(_FASTLY_COUNTS_CACHE, cache_key, _load, label="fastly")
 
 
 LOG_ACCOUNTING_LOSS_THRESHOLD = 0.05
 LOG_ACCOUNTING_MIN_RUN = 2
 
 
-def _duckdb_row_counts_per_bucket(source: dict[str, Any], start: datetime, end: datetime, by: str) -> dict[str, int]:
-    """Per-bucket ``COUNT(*)`` from the live DuckDB view."""
+def _clickhouse_row_counts_per_bucket(
+    source: dict[str, Any], start: datetime, end: datetime, by: str
+) -> dict[str, int]:
+    """Per-bucket row counts from ClickHouse ``request_facts`` (falling back to metadata)."""
+    service_id = str(source.get("name") or source.get("service_id") or "")
     cache_key = (
-        source.get("name", ""),
+        service_id,
         int(start.timestamp()),
         int(end.timestamp()),
         by,
     )
-    cached: dict[str, int] | None = _DUCKDB_COUNTS_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
 
-    fmt = "%Y-%m-%dT%H" if by == "hour" else "%Y-%m-%d"
-    try:
-        result = _try_row_counts_from_rollup(source, start, end, fmt)
-        if result is None:
-            result = _raw_row_counts(source, start, end, fmt)
-        for b, n in _rum_row_counts(source, start, end, fmt).items():
-            result[b] = result.get(b, 0) + n
-        _DUCKDB_COUNTS_CACHE[cache_key] = result
-        return result
-    except Exception as e:
-        logger.warning("[log-accounting] DuckDB counts unavailable, falling back to metadata: %s", e)
-        return {}
+    def _load() -> dict[str, int] | None:
+        try:
+            from backend.core.clickhouse import get_clickhouse_client
 
-
-def _try_row_counts_from_rollup(
-    source: dict[str, Any],
-    start: datetime,
-    end: datetime,
-    fmt: str,
-) -> dict[str, int] | None:
-    """Read hourly request counts from the overview rollup parquet."""
-    import os
-
-    from backend.core.request_context import _ConnectionHolder
-    from backend.core.rollups import OVERVIEW_BUNDLE_FILENAME, _hour_bundled_root
-    from backend.core.rollups.rollup_coverage import collect_hourly_bundle_paths
-
-    bundled_root = _hour_bundled_root(source)
-    if not os.path.isdir(bundled_root):
-        return None
-
-    collected = collect_hourly_bundle_paths(
-        source,
-        start,
-        end,
-        bundled_root,
-        OVERVIEW_BUNDLE_FILENAME,
-    )
-    if collected is None:
-        return None
-    rollup_paths, crosses_active = collected
-    if not rollup_paths and not crosses_active:
-        return None
-
-    result: dict[str, int] = {}
-    unit = "day" if "%H" not in fmt else "hour"
-
-    if rollup_paths:
-        from backend.repositories._base import quote_path_list
-
-        paths_sql = quote_path_list(rollup_paths)
-        st_tz = start.astimezone(UTC).isoformat()
-        et_tz = end.astimezone(UTC).isoformat()
-        with _ConnectionHolder(source, read_only=True) as con:
-            rows = rollup_bucket_counts(con, unit=unit, fmt=fmt, paths_sql=paths_sql, start_tz=st_tz, end_tz=et_tz)
-        for b, n in rows:
-            result[b] = int(n)
-
-    if crosses_active:
-        import glob
-        from datetime import timedelta
-
-        from backend.core import duckdb as _ddb
-        from backend.core.duckdb import escape_sql_literal
-        from backend.core.storage._core import buffer_files
-
-        active_hour_dt = datetime.now(UTC).replace(minute=0, second=0, microsecond=0)
-        live_start = max(start, active_hour_dt)
-        live_start_iso = live_start.strftime("%Y-%m-%d %H:%M:%S")
-        end_iso = end.strftime("%Y-%m-%d %H:%M:%S")
-
-        hour_strs: set[str] = set()
-        cursor = live_start.replace(minute=0, second=0, microsecond=0)
-        while cursor < end:
-            hour_strs.add(cursor.strftime("%Y-%m-%d-%H"))
-            cursor += timedelta(hours=1)
-
-        cache_dir = _ddb._cache_dir(source)
-        committed_files: list[str] = []
-        for hour_str in hour_strs:
-            active_hour_glob = os.path.join(cache_dir, "data", f"timestamp_hour={hour_str}", "**", "*.parquet")
-            committed_files.extend(p for p in glob.glob(active_hour_glob, recursive=True) if os.path.isfile(p))
-        buf_files = buffer_files(source)
-
-        if committed_files:
-            active_paths = committed_files + buf_files
-            paths_sql = ", ".join(f"'{escape_sql_literal(p)}'" for p in active_paths)
-            with _ConnectionHolder(source, read_only=True) as con:
-                rows = active_hour_bucket_counts(
-                    con, unit=unit, fmt=fmt, paths_sql=paths_sql, start_iso=live_start_iso, end_iso=end_iso
+            client = get_clickhouse_client()
+            if client is None:
+                return None
+            trunc_fn = "toStartOfHour" if by == "hour" else "toStartOfDay"
+            fmt = "%Y-%m-%dT%H" if by == "hour" else "%Y-%m-%d"
+            sql = (
+                f"SELECT formatDateTime({trunc_fn}(req_start_time, 'UTC'), '{fmt}') AS bucket, "
+                "count() AS n "
+                "FROM request_facts "
+                "WHERE service_id = {service_id:String} "
+                "  AND req_start_time >= {start:DateTime64(3, 'UTC')} "
+                "  AND req_start_time < {end:DateTime64(3, 'UTC')} "
+                "GROUP BY bucket"
+            )
+            query_fn = getattr(client, "query", None)
+            if callable(query_fn):
+                res = query_fn(
+                    sql,
+                    parameters={
+                        "service_id": service_id,
+                        "start": start.astimezone(UTC),
+                        "end": end.astimezone(UTC),
+                    },
                 )
-        else:
-            table_name = _ddb._safe_table_name(source["name"])
-            with _ConnectionHolder(source, read_only=True) as con:
-                try:
-                    rows = raw_bucket_counts(
-                        con, unit=unit, fmt=fmt, table_name=table_name, start_iso=live_start_iso, end_iso=end_iso
-                    )
-                except Exception:
-                    if buf_files:
-                        paths_sql = ", ".join(f"'{escape_sql_literal(p)}'" for p in buf_files)
-                        rows = active_hour_bucket_counts(
-                            con, unit=unit, fmt=fmt, paths_sql=paths_sql, start_iso=live_start_iso, end_iso=end_iso
-                        )
-                    else:
-                        rows = []
-        for b, n in rows:
-            result[b] = result.get(b, 0) + int(n)
+                rows = getattr(res, "result_rows", None) or []
+                return {str(b): int(n) for b, n in rows}
+            dict_rows = client.execute(
+                sql.replace("req_start_time", "event_timestamp"),
+                {
+                    "service_id": service_id,
+                    "start": start.astimezone(UTC),
+                    "end": end.astimezone(UTC),
+                },
+            )
+            return {str(r["bucket"]): int(r["n"]) for r in (dict_rows or []) if "bucket" in r and "n" in r}
+        except Exception as e:
+            logger.debug("[log-accounting] ClickHouse counts unavailable, falling back to metadata: %s", e)
+            return None
 
-    return result
-
-
-def _raw_row_counts(
-    source: dict[str, Any],
-    start: datetime,
-    end: datetime,
-    fmt: str,
-) -> dict[str, int]:
-    """Full raw-parquet scan fallback for row counts."""
-    from backend.core import duckdb as _ddb
-    from backend.core.request_context import _ConnectionHolder
-
-    table_name = _ddb._safe_table_name(source["name"])
-    start_iso = start.strftime("%Y-%m-%d %H:%M:%S")
-    end_iso = end.strftime("%Y-%m-%d %H:%M:%S")
-    unit = "day" if "%H" not in fmt else "hour"
-    with _ConnectionHolder(source, read_only=True) as con:
-        rows = raw_bucket_counts(con, unit=unit, fmt=fmt, table_name=table_name, start_iso=start_iso, end_iso=end_iso)
-    return {b: int(n) for b, n in rows}
-
-
-def _rum_row_counts(
-    source: dict[str, Any],
-    start: datetime,
-    end: datetime,
-    fmt: str,
-) -> dict[str, int]:
-    """Per-bucket RUM beacon edge request counts excluded from ``logs``."""
-    from backend.core.request_context import _ConnectionHolder
-
-    start_iso = start.strftime("%Y-%m-%d %H:%M:%S")
-    end_iso = end.strftime("%Y-%m-%d %H:%M:%S")
-    unit = "day" if "%H" not in fmt else "hour"
-    with _ConnectionHolder(source, read_only=True) as con:
-        rows = rum_bucket_counts(con, source, unit=unit, fmt=fmt, start_iso=start_iso, end_iso=end_iso)
-    return {b: int(n) for b, n in rows}
+    res = _swr_fetch(_CLICKHOUSE_COUNTS_CACHE, cache_key, _load, label="clickhouse", cache_if=lambda v: v is not None)
+    return res if res is not None else {}
 
 
 def compute_log_accounting(source: dict[str, Any], hours: int = 24, by: str = "hour") -> dict[str, Any]:
@@ -241,7 +221,7 @@ def compute_log_accounting(source: dict[str, Any], hours: int = 24, by: str = "h
 
     from backend import config as svcconfig
     from backend.core import metadata as metadata_db
-    from backend.repositories._base import SectionTimer
+    from backend.repositories.utils.response_shaping import SectionTimer
 
     timer = SectionTimer()
     service_id = source.get("name", "")
@@ -258,7 +238,7 @@ def compute_log_accounting(source: dict[str, Any], hours: int = 24, by: str = "h
             detail={"error": "no fastly_api_key configured for this service"},
         )
 
-    now = datetime.now(UTC).replace(minute=0, second=0, microsecond=0)
+    now = floor_utc_hour(datetime.now(UTC))
     if by == "day":
         now = now.replace(hour=0)
     start = now - timedelta(hours=hours)
@@ -267,14 +247,19 @@ def compute_log_accounting(source: dict[str, Any], hours: int = 24, by: str = "h
     prov = cfg.get("provisioning") or {}
     edge_only = prov.get("edge_only") if "edge_only" in prov else cfg.get("edge_only", False)
     edge_only = bool(edge_only)
+    sample_raw = prov.get("sample_rate", cfg.get("sample_rate"))
+    if sample_raw is None:
+        sample_raw = 100
+    try:
+        sample_rate = min(100.0, max(1.0, float(sample_raw)))
+    except (TypeError, ValueError):
+        sample_rate = 100.0
 
     created_at_str = cfg.get("created_at")
     if created_at_str:
         try:
             created_at = datetime.fromisoformat(created_at_str.replace("Z", "+00:00"))
-            if created_at.tzinfo is None:
-                created_at = created_at.replace(tzinfo=UTC)
-            created_at_aligned = created_at.replace(minute=0, second=0, microsecond=0)
+            created_at_aligned = floor_utc_hour(created_at)
             if by == "day":
                 created_at_aligned = created_at_aligned.replace(hour=0)
             if start < created_at_aligned:
@@ -299,12 +284,66 @@ def compute_log_accounting(source: dict[str, Any], hours: int = 24, by: str = "h
     import time as _time
     from concurrent.futures import ThreadPoolExecutor
 
+    # High-scale ingest records request files in its source-object ledger; it never writes ``ingested_files``.
+    high_scale_control = None
+    if get_high_scale_service_registry().resolve(service_id) is not None:
+        from backend.high_scale.postgres_control import PostgresControlPlane
+
+        high_scale_control = PostgresControlPlane()
+
+    def _local_counts() -> dict[str, tuple[int, int]]:
+        cache_key = (
+            service_id,
+            high_scale_control is not None,
+            int(start.timestamp()),
+            int(end_clamp.timestamp()),
+            width,
+        )
+
+        def _load() -> dict[str, tuple[int, int]]:
+            try:
+                if high_scale_control is not None:
+                    return high_scale_control.request_flush_accounting(service_id, start, end_clamp, width)
+                return metadata_db.get_log_accounting_counts(
+                    service_id, sql_start_iso, sql_end_iso, width, start_bucket, end_bucket
+                )
+            finally:
+                if high_scale_control is None:
+                    try:
+                        from backend.core.metadata import pg_pool
+
+                        pg_pool.release_thread_connection()
+                    except Exception:
+                        logger.debug("[log-accounting] thread connection release failed", exc_info=True)
+
+        return _swr_fetch(_LOCAL_COUNTS_CACHE, cache_key, _load, label="local")
+
+    def _latest_ingest() -> str | None:
+        cache_key = (service_id, high_scale_control is not None)
+
+        def _load() -> str | None:
+            try:
+                if high_scale_control is not None:
+                    latest = high_scale_control.latest_request_ingest(service_id)
+                    return latest.astimezone(UTC).isoformat() if latest else None
+                return metadata_db.get_latest_ingest_ts(service_id)
+            finally:
+                if high_scale_control is None:
+                    try:
+                        from backend.core.metadata import pg_pool
+
+                        pg_pool.release_thread_connection()
+                    except Exception:
+                        logger.debug("[log-accounting] thread connection release failed", exc_info=True)
+
+        return _swr_fetch(_LATEST_INGEST_CACHE, cache_key, _load, label="latest_ingest")
+
     def _run_timed(fn: Any) -> tuple[Any, float]:
         t0 = _time.perf_counter()
         res = fn()
         return res, round((_time.perf_counter() - t0) * 1000, 2)
 
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    with ThreadPoolExecutor(max_workers=4, thread_name_prefix="log-accounting") as pool:
         fut_fastly = pool.submit(
             contextvars.copy_context().run,
             _run_timed,
@@ -313,36 +352,51 @@ def compute_log_accounting(source: dict[str, Any], hours: int = 24, by: str = "h
         fut_sqlite = pool.submit(
             contextvars.copy_context().run,
             _run_timed,
-            lambda: metadata_db.get_log_accounting_counts(
-                service_id, sql_start_iso, sql_end_iso, width, start_bucket, end_bucket
-            ),
+            _local_counts,
         )
-        fut_duckdb = pool.submit(
+        fut_ch = pool.submit(
             contextvars.copy_context().run,
             _run_timed,
-            lambda: _duckdb_row_counts_per_bucket(source, start, end_clamp, by),
+            lambda: _clickhouse_row_counts_per_bucket(source, start, end_clamp, by),
+        )
+        fut_latest = pool.submit(
+            contextvars.copy_context().run,
+            _run_timed,
+            _latest_ingest,
         )
         try:
             fastly_counts, ms_fastly = fut_fastly.result()
         except Exception as e:
-            raise_internal(logger, e, code="fastly_stats_failed", status=502)
+            from backend.core.fastly.client import is_fastly_auth_error
+
+            if is_fastly_auth_error(e):
+                logger.warning(
+                    "[log-accounting] Fastly stats auth failed for %s; returning local/ClickHouse counts only",
+                    logging_svc_id,
+                )
+                fastly_counts, ms_fastly = {}, 0.0
+            else:
+                raise_internal(logger, e, code="fastly_stats_failed", status=502)
         local_counts, ms_sqlite = fut_sqlite.result()
-        duckdb_counts, ms_duckdb = fut_duckdb.result()
+        ch_counts, ms_ch = fut_ch.result()
+        latest_ingest_str, ms_latest = fut_latest.result()
 
     timer.entries.append({"section": "fastly_fetch", "time_ms": ms_fastly})
     timer.entries.append({"section": "sqlite_counts", "time_ms": ms_sqlite})
-    timer.entries.append({"section": "duckdb_counts", "time_ms": ms_duckdb})
+    timer.entries.append({"section": "clickhouse_counts", "time_ms": ms_ch})
+    timer.entries.append({"section": "latest_ingest", "time_ms": ms_latest})
 
-    all_buckets = sorted(set(fastly_counts.keys()) | set(local_counts.keys()) | set(duckdb_counts.keys()))
+    all_buckets = sorted(set(fastly_counts.keys()) | set(local_counts.keys()) | set(ch_counts.keys()))
     buckets: list[LogAccountingBucket] = []
     total_fastly = 0
     total_ours = 0
     worst_ts: str | None = None
     worst_gap_pct: float | None = None
     for b in all_buckets:
-        req_count = int(fastly_counts.get(b, 0))
+        reported_count = int(fastly_counts.get(b, 0))
+        req_count = round(reported_count * sample_rate / 100.0)
         _meta_rows, fcount = local_counts.get(b, (0, 0))
-        ours = int(duckdb_counts.get(b, _meta_rows))
+        ours = int(ch_counts.get(b, _meta_rows))
         gap = req_count - ours
         denom = req_count if req_count > 0 else ours
         gap_pct = (gap / denom) if denom > 0 else 0.0
@@ -396,10 +450,6 @@ def compute_log_accounting(source: dict[str, Any], hours: int = 24, by: str = "h
                 )
             run_start = None
 
-    latest_ingest_str = timer.call(
-        "latest_ingest",
-        lambda: metadata_db.get_latest_ingest_ts(service_id),
-    )
     catchup: dict[str, Any] | None
     if latest_ingest_str:
         latest_dt = datetime.fromisoformat(latest_ingest_str.replace(" ", "T")).replace(tzinfo=UTC)
@@ -465,5 +515,40 @@ def api_log_accounting(
     return payload
 
 
+def prewarm_log_accounting(service_id: str) -> None:
+    """Best-effort startup pre-warm of 24h hourly log accounting caches."""
+    try:
+        from backend.core import fos_client as _fos
+
+        src = _fos.get_source_for_service(service_id)
+        if not src:
+            return
+        compute_log_accounting(src, hours=24, by="hour")
+    except Exception:
+        logger.debug("[log-accounting] pre-warm skipped for %s", service_id, exc_info=True)
+    finally:
+        try:
+            from backend.core.metadata import pg_pool
+
+            pg_pool.release_thread_connection()
+        except Exception:
+            logger.debug("[log-accounting] thread connection release failed", exc_info=True)
+
+
+from backend.repositories.utils.response_cache import register_service_cache_invalidator as _register_cache_invalidator
+
+
+def _invalidate_log_accounting_caches(_service_id: str) -> int:
+    n = len(_FASTLY_COUNTS_CACHE) + len(_CLICKHOUSE_COUNTS_CACHE) + len(_LOCAL_COUNTS_CACHE) + len(_LATEST_INGEST_CACHE)
+    _FASTLY_COUNTS_CACHE.clear()
+    _CLICKHOUSE_COUNTS_CACHE.clear()
+    _LOCAL_COUNTS_CACHE.clear()
+    _LATEST_INGEST_CACHE.clear()
+    return n
+
+
 _CacheRegistry.register("routers.admin.log_accounting._FASTLY_COUNTS_CACHE", _FASTLY_COUNTS_CACHE)
-_CacheRegistry.register("routers.admin.log_accounting._DUCKDB_COUNTS_CACHE", _DUCKDB_COUNTS_CACHE)
+_CacheRegistry.register("routers.admin.log_accounting._CLICKHOUSE_COUNTS_CACHE", _CLICKHOUSE_COUNTS_CACHE)
+_CacheRegistry.register("routers.admin.log_accounting._LOCAL_COUNTS_CACHE", _LOCAL_COUNTS_CACHE)
+_CacheRegistry.register("routers.admin.log_accounting._LATEST_INGEST_CACHE", _LATEST_INGEST_CACHE)
+_register_cache_invalidator(_invalidate_log_accounting_caches, on_ingest=False)

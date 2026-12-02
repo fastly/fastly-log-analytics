@@ -51,4 +51,4 @@ jobs:
 
             The `@from_fastly_v4` matcher in [Caddyfile](../blob/main/Caddyfile) gates the `X-Forwarded-For` rewrite on Fastly-published edge ranges. A stale list silently classifies traffic from new POPs as direct (untrusted) until Caddy reloads.
 
-            After merge: run `~/restart.sh caddy` (or equivalent) on the VM to pick up the new ranges.
+            After merge: reload or redeploy Caddy on single-VM Compose installs to pick up the new ranges.

@@ -22,6 +22,8 @@
 //! Raw C0 control chars (`\t \n \r`) are NOT a divergence: both sides strip
 //! them (Python via `urlsplit`, this side in `normalize` below).
 
+use std::borrow::Cow;
+
 /// Coarse first-segment → category map. Mirrors the Python `_CATEGORY_MAP`
 /// dict exactly; both must be edited in lockstep when adding new buckets.
 const CATEGORY_MAP: &[(&str, &str)] = &[
@@ -164,7 +166,10 @@ fn category_for(first_segment: &str) -> &'static str {
 /// scorer's category matching keeps parity with the Python normalizer —
 /// without this, an attacker can submit `/%61dmin` and bypass the
 /// `admin` category match downstream. See audit finding 013.
-fn percent_decode(s: &str) -> String {
+fn percent_decode(s: &str) -> Cow<'_, str> {
+    if !s.as_bytes().contains(&b'%') {
+        return Cow::Borrowed(s);
+    }
     let mut bytes = Vec::with_capacity(s.len());
     let mut i = s.bytes();
     while let Some(b) = i.next() {
@@ -181,7 +186,7 @@ fn percent_decode(s: &str) -> String {
         }
         bytes.push(b);
     }
-    String::from_utf8_lossy(&bytes).into_owned()
+    Cow::Owned(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Decode percent-encoded sequences EXCEPT encoded slashes (`%2f`/`%2F`),
@@ -230,16 +235,19 @@ fn unquote_except_slash(s: &str) -> String {
 /// segments are evaluated. Encoded slashes are preserved on every pass.
 /// `max_iter` is a paranoid cap on pathological inputs (well-formed input
 /// always converges in a handful of passes).
-fn unquote_except_slash_until_stable(s: &str, max_iter: usize) -> String {
+fn unquote_except_slash_until_stable(s: &str, max_iter: usize) -> Cow<'_, str> {
+    if !s.as_bytes().contains(&b'%') {
+        return Cow::Borrowed(s);
+    }
     let mut current = s.to_string();
     for _ in 0..max_iter {
         let next = unquote_except_slash(&current);
         if next == current {
-            return next;
+            return Cow::Owned(next);
         }
         current = next;
     }
-    current
+    Cow::Owned(current)
 }
 
 /// Normalize a URL to its (canonical route, category) pair.
@@ -254,7 +262,10 @@ pub fn normalize(url: &str) -> Route {
     // requests.
     let stripped: String;
     let url = if url.bytes().any(|b| matches!(b, b'\t' | b'\n' | b'\r')) {
-        stripped = url.chars().filter(|c| !matches!(c, '\t' | '\n' | '\r')).collect();
+        stripped = url
+            .chars()
+            .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+            .collect();
         stripped.as_str()
     } else {
         url
@@ -298,7 +309,7 @@ pub fn normalize(url: &str) -> Route {
     // 014: fully decode each segment AFTER the structural split, so an encoded
     // slash becomes a literal `/` *inside* a segment (data) without ever having
     // acted as a separator. Mirrors Python's per-segment `unquote`.
-    let raw_segments: Vec<String> = norm_segments.iter().map(|s| percent_decode(s)).collect();
+    let raw_segments: Vec<Cow<'_, str>> = norm_segments.iter().map(|s| percent_decode(s)).collect();
     let normalized: Vec<String> = raw_segments
         .iter()
         .map(|s| {
@@ -351,7 +362,11 @@ mod tests {
         // Encoded `%2F` stays data (finding 014): the slash never separates, so
         // the literal `..` survives inside the segment and the FIRST real
         // segment drives the category — no auth→product evasion.
-        ("/auth/login%2F..%2F..%2Fproduct", "/auth/login/../../product", "auth"),
+        (
+            "/auth/login%2F..%2F..%2Fproduct",
+            "/auth/login/../../product",
+            "auth",
+        ),
         ("/items/%2e%2e%2fsecret", "/items/../secret", "product"),
         ("/a/b/%2e%2e%2f%2e%2e%2fc", "/a/b/../../c", "other"),
     ];
@@ -389,7 +404,11 @@ mod tests {
     #[test]
     fn cross_lang_category_golden_rust_side() {
         for (url, want_cat) in CATEGORY_GOLDEN {
-            assert_eq!(&normalize(url).category, want_cat, "{url:?}: category drifted");
+            assert_eq!(
+                &normalize(url).category,
+                want_cat,
+                "{url:?}: category drifted"
+            );
         }
     }
 
@@ -440,10 +459,7 @@ mod tests {
 
     #[test]
     fn hex_hash_collapse() {
-        assert_eq!(
-            normalize("/jobs/64bc89ff1a2b3c4d5e6f7081").path,
-            "/jobs/*"
-        );
+        assert_eq!(normalize("/jobs/64bc89ff1a2b3c4d5e6f7081").path, "/jobs/*");
     }
 
     #[test]
@@ -524,8 +540,14 @@ mod tests {
         // crafting paths like /admin/delete/http://x/. Now we only strip
         // the prefix when what precedes "://" looks like a valid RFC 3986
         // scheme (starts ascii-alpha, then ascii-alnum/+/-/.).
-        assert_eq!(normalize("/admin/delete/http://x/").path, "/admin/delete/http:/x");
-        assert_eq!(normalize("/api/v2/orders/file://x/").path, "/api/v2/orders/file:/x");
+        assert_eq!(
+            normalize("/admin/delete/http://x/").path,
+            "/admin/delete/http:/x"
+        );
+        assert_eq!(
+            normalize("/api/v2/orders/file://x/").path,
+            "/api/v2/orders/file:/x"
+        );
         // Real absolute URLs still strip correctly.
         assert_eq!(
             normalize("https://www.example.com/api/v1/users/777").path,
@@ -581,5 +603,22 @@ mod tests {
         let r3 = normalize("/a%2Fb");
         assert_eq!(r3.path, "/a/b");
         assert_eq!(r3.category, "other");
+    }
+
+    #[test]
+    fn fast_path_borrows_percent_free_segments() {
+        assert!(matches!(
+            unquote_except_slash_until_stable("/items/abc", 4),
+            Cow::Borrowed("/items/abc")
+        ));
+        assert!(matches!(
+            unquote_except_slash_until_stable("/admin/%69tems", 4),
+            Cow::Owned(ref s) if s == "/admin/items"
+        ));
+        assert!(matches!(percent_decode("abc"), Cow::Borrowed("abc")));
+        assert!(matches!(
+            percent_decode("a%2Fb"),
+            Cow::Owned(ref s) if s == "a/b"
+        ));
     }
 }

@@ -1,0 +1,82 @@
+import { fetchCloudMetadata } from "./metadata-cache";
+import type { ProductRole } from "@/types/product-role";
+
+export interface CloudServiceStatusOptions {
+  role?: ProductRole;
+  isAnalyst?: boolean;
+}
+
+export async function cloudServiceStatus(
+  request: Request,
+  options?: CloudServiceStatusOptions,
+): Promise<Response | null> {
+  const path = new URL(request.url).pathname;
+  const match = path.match(/^\/api\/services\/([^/]+)\/rum\/(status|versions)$/);
+  if (!match || request.method !== "GET") return null;
+  // Bootstrap and the page's scans already read the services list; share that answer.
+  const response = await fetchCloudMetadata("/api/services", request.signal);
+  if (!response.ok) return response;
+  const payload = await response.json() as { services?: Array<{
+    service_id: string;
+    rum?: Record<string, unknown>;
+    scoring?: Record<string, unknown>;
+    rum_enabled?: boolean;
+    rum_log_period?: number;
+    rum_retention_days?: number;
+    rum_deployed_vcl_sha?: string | null;
+    rum_current_vcl_sha?: string | null;
+    rum_vcl_drift?: boolean;
+    faro_version?: string;
+  }> };
+  let targetServiceId: string;
+  try {
+    targetServiceId = decodeURIComponent(match[1]);
+  } catch {
+    return Response.json({ detail: { error: "invalid_service_id" } }, { status: 400 });
+  }
+  const service = payload.services?.find((item) => item.service_id === targetServiceId);
+  if (!service) return Response.json({ detail: { error: "service_not_found" } }, { status: 404 });
+  if (match[2] === "versions") {
+    const versions = await fetch("/api/rum/versions", { signal: request.signal });
+    if (!versions.ok) return versions;
+    const available = await versions.json() as { versions: string[]; default: string };
+    const current = service.rum?.faro_version ?? service.faro_version ?? null;
+    return Response.json({
+      available: available.versions,
+      current,
+      latest: available.default,
+      update_available: current !== null && current !== available.default,
+    });
+  }
+  const config = service.rum;
+  const enabled = config?.enabled === true || service.rum_enabled === true;
+  const role = options?.role ?? "analyst_masked";
+  const isAnalyst = Boolean(options?.isAnalyst || role === "analyst" || role === "analyst_masked");
+  const enabledAt = (config?.enabled_at as string | null | undefined) ?? null;
+  if (isAnalyst) {
+    return Response.json({
+      enabled,
+      enabled_at: enabledAt,
+    });
+  }
+  const deployedSha = (service.rum_deployed_vcl_sha as string | null | undefined)
+    ?? (config?.deployed_vcl_sha as string | null | undefined)
+    ?? null;
+  const currentSha = (service.rum_current_vcl_sha as string | null | undefined) ?? deployedSha;
+  const vclDrift = enabled
+    ? (typeof service.rum_vcl_drift === "boolean"
+      ? service.rum_vcl_drift
+      : Boolean(deployedSha && currentSha && deployedSha !== currentSha))
+    : false;
+  return Response.json({
+    ...config,
+    enabled,
+    enabled_at: enabledAt,
+    deployed_vcl_sha: deployedSha,
+    current_vcl_sha: currentSha,
+    vcl_drift: vclDrift,
+    log_period: (config?.log_period as number | undefined) ?? service.rum_log_period,
+    retention_days: service.rum_retention_days,
+    supports_storage_purge: false,
+  });
+}

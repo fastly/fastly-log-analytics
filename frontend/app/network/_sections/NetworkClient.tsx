@@ -2,18 +2,19 @@
 
 import React, { useState } from 'react'
 import dynamic from 'next/dynamic'
-import { PopHealthHeatmap } from '@/components/network/PopHealthHeatmap'
+import { approxMark, RawWindowNote, readRawWindow, readRollupMeta, RollupDataThroughSlot } from '@/components/network/rollupLabels'
+import { isCloudMode } from '@/lib/cloud-engine/mode'
+import { hasFilterValues } from '@/lib/cloud-engine/rollup-sections'
 import { client, unwrapClient } from '@/lib/api'
 import type { components, PlotlyTrace } from '@/types/api'
 import {
-  useServiceQuery,
   useAnalyticsReportQuery,
   useColumnVisibility,
   useReportPageState,
 } from '@/hooks/useReportPageState'
 import { useActiveLogFields } from '@/hooks/useBootstrap'
 import { Skeleton } from '@/components/ui/skeleton'
-import { AnalyticsCard, type AnalyticsCardError } from '@/components/AnalyticsCard'
+import { AnalyticsCard, useInViewOnce, type AnalyticsCardError } from '@/components/AnalyticsCard'
 import {
   Network as NetworkIcon,
   AlertCircle,
@@ -32,20 +33,41 @@ import {
 } from './NetworkHelp'
 import {
   adjustShieldingRows,
-  getShieldingLabels,
-  SHIELDING_COLUMNS,
   SHIELDING_MIN_REQUESTS_DEFAULT,
   SHIELDING_MIN_REQUESTS_OPTIONS,
-  ShieldingSection,
-  TransportSection,
   type ShieldingRowInput,
-} from './TransportAndShielding'
-import {
-  HEATMAP_LAYOUT,
-  NetworkKpiGrid,
-  NetworkLeaderboardsSection,
-  NetworkQualitySection,
-} from './NetworkLeaderboardsAndQuality'
+} from './shieldingConfig'
+import { getShieldingLabels, SHIELDING_COLUMNS } from './shieldingColumns'
+import { HEATMAP_LAYOUT, NetworkKpiGrid } from './NetworkKpiGrid'
+
+const PopHealthHeatmap = dynamic(
+  () => import('@/components/network/PopHealthHeatmap').then((m) => m.PopHealthHeatmap),
+  { ssr: false, loading: () => <Skeleton className="w-full h-[280px] rounded-xl" /> },
+)
+const TransportSection = dynamic(
+  () => import('./TransportSection').then((m) => m.TransportSection),
+  { ssr: false, loading: () => <Skeleton className="w-full h-[220px] [contain-intrinsic-size:220px] rounded-xl my-6" /> },
+)
+const ShieldingSection = dynamic(
+  () => import('./TransportAndShielding').then((m) => m.ShieldingSection),
+  { ssr: false, loading: () => <Skeleton className="w-full h-[460px] [contain-intrinsic-size:460px] rounded-xl" /> },
+)
+const NetworkLeaderboardsSection = dynamic(
+  () => import('./NetworkLeaderboardsSection').then((m) => m.NetworkLeaderboardsSection),
+  {
+    ssr: false,
+    loading: () => (
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 [contain-intrinsic-size:420px]">
+        <Skeleton className="w-full min-h-[420px] [contain-intrinsic-size:420px] rounded-xl" />
+        <Skeleton className="w-full min-h-[420px] [contain-intrinsic-size:420px] rounded-xl" />
+      </div>
+    ),
+  },
+)
+const NetworkQualitySection = dynamic(
+  () => import('./NetworkLeaderboardsAndQuality').then((m) => m.NetworkQualitySection),
+  { ssr: false, loading: () => <Skeleton className="w-full h-[400px] [contain-intrinsic-size:400px] rounded-xl" /> },
+)
 
 export {
   GlobalHealthHelp,
@@ -73,10 +95,23 @@ const NetworkMap = dynamic(() => import('@/components/Map/NetworkMap').then((mod
 })
 
 type NetworkHealthResponse = components['schemas']['NetworkHealthResponse']
+type NetworkBundleResponse = components['schemas']['NetworkBundleResponse']
+type NetworkQualityResponse = components['schemas']['NetworkQualityResponse']
 type NetworkSections = NonNullable<components['schemas']['NetworkHealthRequest']['sections']>
-const NETWORK_CORE_SECTIONS: NetworkSections = ['summary', 'leaderboard', 'metro_leaderboard', 'heatmap', 'buckets', 'cities', 'map_buckets']
+type NetworkBundleSections = NonNullable<components['schemas']['NetworkBundleRequest']['sections']>
+const NETWORK_ROLLUP_SECTIONS: NetworkSections = ['summary', 'leaderboard', 'metro_leaderboard', 'heatmap', 'buckets']
+const NETWORK_CORE_SECTIONS: NetworkSections = [...NETWORK_ROLLUP_SECTIONS, 'cities', 'map_buckets']
 const NETWORK_MAP_SECTIONS: NetworkSections = ['buckets', 'cities', 'map_buckets']
 const NETWORK_SHIELDING_SECTIONS: NetworkSections = ['shielding_analysis']
+const NETWORK_CLOUD_UNFILTERED_BUNDLE_SECTIONS: NetworkBundleSections = [
+  ...NETWORK_ROLLUP_SECTIONS, 'pop_health', 'transport',
+]
+const NETWORK_CLOUD_FILTERED_BUNDLE_SECTIONS: NetworkBundleSections = [
+  ...NETWORK_CORE_SECTIONS, 'pop_health', 'quality', 'transport',
+]
+const NETWORK_HIGH_SCALE_BUNDLE_SECTIONS: NetworkBundleSections = [
+  ...NETWORK_CLOUD_FILTERED_BUNDLE_SECTIONS, 'shielding_analysis',
+]
 
 function defaultStepSecondsForWindow(startIso?: string | null, endIso?: string | null): number | null {
   if (!startIso || !endIso) return null
@@ -87,7 +122,9 @@ function defaultStepSecondsForWindow(startIso?: string | null, endIso?: string |
   if (windowSecs <= 1800) return 60
   if (windowSecs <= 7200) return 300
   if (windowSecs <= 21600) return 900
-  return 3600
+  if (windowSecs <= 86400) return 3600
+  if (windowSecs <= 345600) return 7200
+  return 14400
 }
 
 export function NetworkClient() {
@@ -115,6 +152,11 @@ function NetworkBody({ startTime, endTime, activeServiceId, filterPayload }: Rep
   const { relativeRange, isAutoRange, anchor } = useReportPageState()
   const { isFieldActive } = useActiveLogFields()
   const range = { relativeRange, isAutoRange, startTime, endTime, anchor }
+  const cloudMode = isCloudMode()
+  const rollupFirst = cloudMode && !hasFilterValues(filterPayload)
+  const cloudFiltered = cloudMode && !rollupFirst
+  const highScaleBundle = !cloudMode
+  const qualityFromBundle = cloudFiltered || highScaleBundle
 
   const windowKey = `${relativeRange ?? ''}|${startTime ?? ''}|${endTime ?? ''}`
   if (windowKey !== seenWindowKey) {
@@ -123,7 +165,7 @@ function NetworkBody({ startTime, endTime, activeServiceId, filterPayload }: Rep
     if (recommended != null && startTime && endTime) {
       const windowSecs = Math.max(1, (Date.parse(endTime) - Date.parse(startTime)) / 1000)
       const estBuckets = windowSecs / animBucketSeconds
-      if (estBuckets < 4 || estBuckets > 750) {
+      if (estBuckets < 4 || estBuckets > 180) {
         setAnimBucketSeconds(recommended)
       }
     }
@@ -138,40 +180,79 @@ function NetworkBody({ startTime, endTime, activeServiceId, filterPayload }: Rep
       },
     }))
 
-  const coreQuery = useAnalyticsReportQuery<NetworkHealthResponse>({
-    namespace: ['network', 'health', 'core'], serviceId: activeServiceId, filterPayload, range,
-    keyParts: [animBucketSeconds],
-    queryFn: ({ rangeToken, signal }) => postNetworkHealth(NETWORK_CORE_SECTIONS, rangeToken, signal, 'all'),
+  const bundleQuery = useAnalyticsReportQuery<NetworkBundleResponse>({
+    namespace: ['network', 'bundle', highScaleBundle ? 'high-scale' : (rollupFirst ? 'unfiltered' : 'filtered')],
+    serviceId: activeServiceId,
+    filterPayload,
+    range,
+    keyParts: [animBucketSeconds, regionCountry],
+    queryOptions: { enabled: true },
+    queryFn: ({ rangeToken, signal }) => unwrapClient(client.POST('/api/network/bundle', {
+      signal,
+      body: {
+        start_time: startTime!, end_time: endTime!, filters: filterPayload ?? {}, metric,
+        bucket_seconds: animBucketSeconds, top_n: 30, map_asn: 'all', region_country: regionCountry,
+        sections: highScaleBundle
+          ? NETWORK_HIGH_SCALE_BUNDLE_SECTIONS
+          : (rollupFirst ? NETWORK_CLOUD_UNFILTERED_BUNDLE_SECTIONS : NETWORK_CLOUD_FILTERED_BUNDLE_SECTIONS),
+        range_token: rangeToken, anchor,
+      },
+    })),
   })
 
   const mapQuery = useAnalyticsReportQuery<NetworkHealthResponse>({
     namespace: ['network', 'health', 'map'], serviceId: activeServiceId, filterPayload, range,
     keyParts: [animBucketSeconds, mapAsn],
-    queryOptions: { enabled: mapAsn !== 'all' },
+    queryOptions: { enabled: rollupFirst || mapAsn !== 'all' },
     queryFn: ({ rangeToken, signal }) => postNetworkHealth(NETWORK_MAP_SECTIONS, rangeToken, signal, mapAsn),
   })
 
+  // Shielding always reads raw rows in Cloud, so it waits until its panel nears the viewport.
+  const shieldingRef = React.useRef<HTMLDivElement>(null)
+  const shieldingNear = useInViewOnce(shieldingRef, { rootMargin: '600px' })
+  const shieldingEnabled = cloudMode && shieldingNear
   const shieldingQuery = useAnalyticsReportQuery<NetworkHealthResponse>({
     namespace: ['network', 'health', 'shielding'], serviceId: activeServiceId, filterPayload, range,
+    queryOptions: { enabled: shieldingEnabled },
     queryFn: ({ rangeToken, signal }) => postNetworkHealth(NETWORK_SHIELDING_SECTIONS, rangeToken, signal, mapAsn),
   })
 
-  const qualityQuery = useServiceQuery(
-    ['network', 'quality', activeServiceId, startTime, endTime, filterPayload, regionCountry],
-    async ({ signal }) => unwrapClient(client.POST('/api/network-quality', {
-      signal, body: { start_time: startTime!, end_time: endTime!, filters: filterPayload, region_country: regionCountry },
+  const qualityQuery = useAnalyticsReportQuery<NetworkQualityResponse>({
+    namespace: ['network', 'quality'], serviceId: activeServiceId, filterPayload, range,
+    keyParts: [regionCountry],
+    queryOptions: { enabled: rollupFirst },
+    queryFn: ({ rangeToken, signal }) => unwrapClient(client.POST('/api/network-quality', {
+      signal,
+      body: {
+        start_time: startTime!, end_time: endTime!, filters: filterPayload,
+        region_country: regionCountry, range_token: rangeToken, anchor,
+      },
     })),
-  )
+  })
 
-  const data = coreQuery.data
-  const mapData = (mapAsn === 'all' ? coreQuery.data : mapQuery.data) ?? coreQuery.data
-  const qualityData = qualityQuery.data
-  const isCoreLoadingInitial = coreQuery.isLoading || (coreQuery.isFetching && !coreQuery.data)
-  const isMapLoadingInitial = !mapData && (mapAsn === 'all' ? isCoreLoadingInitial : mapQuery.isLoading || (mapQuery.isFetching && !mapQuery.data))
-  const isShieldingLoadingInitial = shieldingQuery.isLoading || (shieldingQuery.isFetching && !shieldingQuery.data)
-  const isQualityLoadingInitial = qualityQuery.isLoading || (qualityQuery.isFetching && !qualityQuery.data)
+  const data = bundleQuery.data?.health ?? undefined
+  const coreError = bundleQuery.error
+  const coreIsFetching = bundleQuery.isFetching
+  const rollup = readRollupMeta(data)
+  const mapFromCore = mapAsn === 'all' && !rollupFirst
+  const mapData = mapFromCore ? data : (mapQuery.data ?? (rollupFirst ? undefined : data))
+  const qualityData = qualityFromBundle ? (bundleQuery.data?.quality ?? undefined) : qualityQuery.data
+  const qualityError = qualityFromBundle ? bundleQuery.error : qualityQuery.error
+  const qualityIsFetching = qualityFromBundle ? bundleQuery.isFetching : qualityQuery.isFetching
+  const isCoreLoadingInitial = bundleQuery.isLoading || (bundleQuery.isFetching && !bundleQuery.data)
+  const isMapLoadingInitial = !mapData && (mapFromCore ? isCoreLoadingInitial : mapQuery.isLoading || (mapQuery.isFetching && !mapQuery.data))
+  const isShieldingLoadingInitial = highScaleBundle
+    ? isCoreLoadingInitial
+    : (!shieldingEnabled || shieldingQuery.isLoading || (shieldingQuery.isFetching && !shieldingQuery.data))
+  const isQualityLoadingInitial = qualityFromBundle
+    ? isCoreLoadingInitial
+    : (qualityQuery.isLoading || (qualityQuery.isFetching && !qualityQuery.data))
 
-  const shieldingData = shieldingQuery.data?.shielding_analysis
+  const shieldingData = highScaleBundle
+    ? (bundleQuery.data?.health?.shielding_analysis ?? undefined)
+    : shieldingQuery.data?.shielding_analysis
+  const shieldingError = highScaleBundle ? bundleQuery.error : shieldingQuery.error
+  const shieldingIsFetching = highScaleBundle ? bundleQuery.isFetching : shieldingQuery.isFetching
   const adjustedShieldingRows = React.useMemo(
     () => adjustShieldingRows(shieldingData?.rows ?? [], minRequests),
     [shieldingData?.rows, minRequests],
@@ -203,70 +284,93 @@ function NetworkBody({ startTime, endTime, activeServiceId, filterPayload }: Rep
     return { x: xBuckets, y: yLabels, z }
   }, [heatmapRows, heatmapBuckets])
 
+  const heatmapApprox = approxMark(rollup, 'health_score')
   const heatmapTrace = React.useMemo((): PlotlyTrace[] => (
     heatmapData ? [{
       type: 'heatmap', x: heatmapData.x, y: heatmapData.y, z: heatmapData.z,
       colorscale: 'RdYlGn', zmin: 0, zmax: 100, colorbar: { title: 'Score', thickness: 12 },
-      hovertemplate: '<b>%{y}</b><br>%{x}<br>Score: %{z}<extra></extra>',
+      hovertemplate: `<b>%{y}</b><br>%{x}<br>Score: ${heatmapApprox}%{z}<extra></extra>`,
     }] : []
-  ), [heatmapData])
+  ), [heatmapData, heatmapApprox])
 
-  if (data?.available === false) {
+  if (data?.available === false || bundleQuery.data?.available === false) {
     return (
       <div className="flex flex-col items-center justify-center h-[50vh] text-center max-w-md mx-auto">
         <AlertCircle className="h-10 w-10 text-yellow-500 mb-4" />
         <h2 className="text-xl font-semibold">Network Metrics Unavailable</h2>
-        <p className="text-muted-foreground mt-2">{data.reason || 'Log fields required for network analysis are not enabled.'}</p>
+        <p className="text-muted-foreground mt-2">{data?.reason || bundleQuery.data?.reason || 'Log fields required for network analysis are not enabled.'}</p>
       </div>
     )
   }
 
   return (
     <>
-      {coreQuery.error && !coreQuery.data && (
+      {coreError && !data && (
         <div className="rounded-lg border border-destructive/50 bg-destructive/10 text-destructive p-3 text-sm flex items-start gap-2">
           <AlertCircle className="h-4 w-4 mt-0.5 shrink-0" />
           <div>
             <div className="font-medium">Network health unavailable</div>
             <div className="text-xs opacity-80">
-              {coreQuery.error instanceof Error ? coreQuery.error.message : 'The backend returned an error. Leaderboards below may show incorrect "fields not enabled" hints.'}
+              {coreError instanceof Error ? coreError.message : 'The backend returned an error. Leaderboards below may show incorrect "fields not enabled" hints.'}
             </div>
           </div>
         </div>
       )}
+      <RollupDataThroughSlot reserve={rollupFirst} meta={rollup} />
+      <RawWindowNote window={readRawWindow(bundleQuery.data ?? data)} />
       <NetworkMap
         data={mapData} isLoading={isMapLoadingInitial}
-        error={mapAsn === 'all' ? coreQuery.error : mapQuery.error}
+        error={mapFromCore ? coreError : mapQuery.error}
         metric={metric} onMetricChange={setMetric}
         bucketSeconds={animBucketSeconds} onBucketChange={setAnimBucketSeconds}
         mapAsn={mapAsn} onAsnChange={setMapAsn} asnOptions={asnOptions}
       />
 
-      <NetworkKpiGrid summary={data?.summary} isCoreLoadingInitial={isCoreLoadingInitial} />
+      <NetworkKpiGrid summary={data?.summary} isCoreLoadingInitial={isCoreLoadingInitial} rollup={rollup} />
 
-      <TransportSection activeServiceId={activeServiceId} startTime={startTime} endTime={endTime} filterPayload={filterPayload} />
+      <TransportSection
+        activeServiceId={activeServiceId} startTime={startTime} endTime={endTime} filterPayload={filterPayload}
+        externalData={bundleQuery.data?.transport ?? null}
+        externalLoading={isCoreLoadingInitial}
+      />
 
-      <div className="my-6 [contain-intrinsic-size:280px] [content-visibility:auto]">
-        {activeServiceId && <PopHealthHeatmap serviceId={activeServiceId} startTime={startTime} endTime={endTime} />}
+      <div className="my-6 min-h-[280px] [contain-intrinsic-size:280px]">
+        {activeServiceId && (
+          <PopHealthHeatmap
+            serviceId={activeServiceId}
+            startTime={startTime}
+            endTime={endTime}
+            filterPayload={filterPayload}
+            externalData={bundleQuery.data?.pop_health ?? null}
+            externalLoading={isCoreLoadingInitial}
+            externalError={bundleQuery.error}
+          />
+        )}
       </div>
 
       {heatmapData && (
         <AnalyticsCard
           title="ASN Health Score over Time" helpTitle="ASN Health Score over Time" helpContent={<HeatmapHelp />}
-          isFetching={coreQuery.isFetching} error={coreQuery.error as AnalyticsCardError | null}
-          className="[contain-intrinsic-size:380px] [content-visibility:auto]"
+          isFetching={coreIsFetching} error={coreError as AnalyticsCardError | null}
+          className="[contain-intrinsic-size:380px]"
         >
-          <PlotlyChart data={heatmapTrace} layout={HEATMAP_LAYOUT} height={Math.min(60 + heatmapData.y.length * 28, 600)} />
+          <PlotlyChart
+            data={heatmapTrace}
+            layout={HEATMAP_LAYOUT}
+            height={Math.min(60 + heatmapData.y.length * 28, 600)}
+            a11yTitle="ASN Health Score over Time"
+          />
         </AnalyticsCard>
       )}
 
-      {(shieldingData || isShieldingLoadingInitial || shieldingQuery.error) && (
+      <div ref={shieldingRef} className={shieldingData || isShieldingLoadingInitial || shieldingError ? 'min-h-[460px]' : undefined}>
+      {(shieldingData || isShieldingLoadingInitial || shieldingError) && (
         <ShieldingSection
           shieldingData={shieldingData}
           adjustedShieldingRows={adjustedShieldingRows}
           isShieldingLoadingInitial={isShieldingLoadingInitial}
-          isFetching={shieldingQuery.isFetching}
-          error={shieldingQuery.error}
+          isFetching={shieldingIsFetching}
+          error={shieldingError}
           minRequests={minRequests}
           setMinRequests={setMinRequests}
           shieldingVisibility={shieldingVisibility}
@@ -275,21 +379,22 @@ function NetworkBody({ startTime, endTime, activeServiceId, filterPayload }: Rep
           isPridActive={isFieldActive('prid')}
         />
       )}
+      </div>
 
       <NetworkLeaderboardsSection
         data={data}
         isCoreLoadingInitial={isCoreLoadingInitial}
-        isFetching={coreQuery.isFetching}
-        error={coreQuery.error}
+        isFetching={coreIsFetching}
+        error={coreError}
         isFieldActive={isFieldActive}
       />
 
-      {(isQualityLoadingInitial || qualityData?.available || qualityQuery.error) && (
+      {(isQualityLoadingInitial || qualityData?.available || qualityError) && (
         <NetworkQualitySection
           qualityData={qualityData}
           isQualityLoadingInitial={isQualityLoadingInitial}
-          isFetching={qualityQuery.isFetching}
-          error={qualityQuery.error}
+          isFetching={qualityIsFetching}
+          error={qualityError}
           regionCountry={regionCountry}
           setRegionCountry={setRegionCountry}
           qualityScatterTrace={qualityScatterTrace}

@@ -202,11 +202,11 @@ CONTENT_DISCOVERY = """
 
 SESSION_HARVESTING = f"""
         WITH base AS (
-            SELECT "ip" AS ip, "cookie_session" AS cs,
+            SELECT "ip" AS ip, "edge_sid" AS cs,
                 (timestamp < CAST(? AS TIMESTAMPTZ)) AS is_b,
                 (timestamp >= CAST(? AS TIMESTAMPTZ)) AS is_w
             FROM {{table_name}}
-            WHERE "ip" IS NOT NULL AND "ip" <> '' AND "cookie_session" IS NOT NULL AND "cookie_session" <> ''
+            WHERE "ip" IS NOT NULL AND "ip" <> '' AND "edge_sid" IS NOT NULL AND "edge_sid" <> ''
         ),
         agg AS (
             SELECT ip,
@@ -847,9 +847,9 @@ _reg(
     id="session_harvesting",
     category=InsightCategory.security,
     title="Session-ID Harvesting",
-    description="A single IP presenting a large, spiking number of distinct session cookies vs. baseline — session-token brute forcing, cookie replay, or credential stuffing that mints a fresh session per attempt",
+    description="A single IP presenting a large, spiking number of distinct sessions vs. baseline — session-token brute forcing, cookie replay, or credential stuffing that mints a fresh session per attempt",
     sql_template=SESSION_HARVESTING,
-    required_fields=["ip", "cookie_session"],
+    required_fields=["ip", "edge_sid"],
     row_processor=session_harvesting_processor,
 )
 
@@ -876,6 +876,7 @@ def crawler_disparity_processor(row: tuple, definition: InsightDefinition, conte
         "baseline_crawls_per_referral": b_c_per_r,
         "bytes_per_referral": bytes_per_r,
         "baseline_bytes_per_referral": b_bytes_per_r,
+        **({"filters": {"ua": row[0]}} if row[0] else {}),
     }
     return _item(brand, c_per_r, b_c_per_r, "crawls/referral", meta, "critical" if is_crit else "warning")
 
@@ -965,7 +966,14 @@ def residential_fingerprint_dispersion_processor(row: tuple, definition: Insight
         w_asns,
         b_ips,
         "ASNs",
-        {"ja4": ja4, "ips": w_ips, "asns": w_asns, "requests": w_requests, "asn_expansion_ratio": asn_expansion},
+        {
+            "ja4": ja4,
+            "ips": w_ips,
+            "asns": w_asns,
+            "requests": w_requests,
+            "asn_expansion_ratio": asn_expansion,
+            **({"filters": {"ja4": ja4}} if ja4 and ja4 != "(empty)" else {}),
+        },
         "critical" if asn_expansion >= 3.0 else "warning",
         baseline_label="baseline IPs",
     )

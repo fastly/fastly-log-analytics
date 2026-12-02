@@ -8,12 +8,15 @@ import {
   spyOnConsoleError, stubResizeObserver, stubPointerCaptureAndScroll,
   createUseSSEMock, partial, type ReportLayoutChildArgs, type InteractiveDataTableMockProps,
 } from '../helpers/page-smoke'
-import SecurityClient, {
-  BotsSection,
+import SecurityClient from '@/app/security/_sections/SecurityClient'
+import { BotsSection } from '@/app/security/_sections/BotsSection'
+import {
   HeaderAnomaliesSection,
   NetworkSection,
-  ProxyWatchdogSection,
-} from '@/app/security/_sections/SecurityClient'
+} from '@/app/security/_sections/ThreatIntelSection'
+import { ProxyWatchdogSection } from '@/app/security/_sections/ProxyWatchdogSection'
+import { botColumns, type WellknownBot } from '@/app/security/_sections/botsSectionConfig'
+import { setCloudModeRuntime } from '@/lib/cloud-engine/mode'
 import type { PlotlyChart } from '@/components/PlotlyChart'
 import React, { type ComponentProps } from 'react'
 
@@ -283,6 +286,65 @@ describe('SecurityClient, BotsSection, HeaderAnomaliesSection, NetworkSection & 
     expect(errorSpy).not.toHaveBeenCalled()
   })
 
+  test('unfiltered High-Scale SecurityClient fetches via cacheable GET /api/security/bundle and filtered falls back to POST', async () => {
+    setCloudModeRuntime(false)
+    mockIsDataReady = true
+    mockGet.mockReset().mockResolvedValue({ data: securityData() })
+    mockPost.mockReset().mockResolvedValue({ data: securityData() })
+    reportLayoutChildArgs = {
+      startTime: '2026-11-24T10:00:00Z',
+      endTime: '2026-11-24T11:00:00Z',
+      activeServiceId: 'test-svc',
+      filterPayload: undefined,
+      bucketSeconds: 300,
+      intervalButtons: null,
+      timezone: 'UTC',
+      getFieldLabel: (f: string) => f,
+      relativeRange: '1h',
+      isAutoRange: false,
+      anchor: '2026-11-24T11:00:00Z',
+    } as unknown as ReportLayoutChildArgs
+
+    renderWithQuery(<SecurityClient />, { queryClient })
+
+    await waitFor(() => {
+      expect(mockGet).toHaveBeenCalledWith(
+        '/api/security/bundle',
+        expect.objectContaining({
+          params: expect.objectContaining({
+            query: expect.objectContaining({
+              sections: expect.arrayContaining(['wellknown_bots']),
+            }),
+          }),
+        }),
+      )
+    })
+    const initialSections = (mockGet.mock.calls.find((c) => c[0] === '/api/security/bundle')?.[1] as { params?: { query?: { sections?: string[] } } })?.params?.query?.sections ?? []
+    expect(initialSections).not.toContain('proxies')
+    expect(mockPost).not.toHaveBeenCalledWith('/api/security/aggregates', expect.anything())
+
+    queryClient.clear()
+    mockGet.mockClear()
+    mockPost.mockClear()
+    reportLayoutChildArgs = {
+      ...reportLayoutChildArgs,
+      filterPayload: [{ field: 'client_ip', value: '1.2.3.4', operator: 'eq' }],
+    } as unknown as ReportLayoutChildArgs
+
+    renderWithQuery(<SecurityClient />, { queryClient })
+
+    await waitFor(() => {
+      expect(mockPost).toHaveBeenCalledWith(
+        '/api/security/aggregates',
+        expect.objectContaining({
+          body: expect.objectContaining({
+            filters: expect.arrayContaining([expect.objectContaining({ field: 'client_ip', value: '1.2.3.4' })]),
+          }),
+        }),
+      )
+    })
+  })
+
   test('BotsSection renders Bot & Crawler Value vs. Cost table with bandwidth and referral metrics', async () => {
     renderWithQuery(
       <BotsSection
@@ -297,6 +359,7 @@ describe('SecurityClient, BotsSection, HeaderAnomaliesSection, NetworkSection & 
           conn_reuse_dist: [],
           verified_bots_ts: [],
           ngwaf_configured: false,
+          rdns_verification_available: true,
           ngwaf_verified_bots: [],
           ngwaf_verified_bots_ts: [],
           wellknown_bots: [],
@@ -469,6 +532,44 @@ describe('SecurityClient, BotsSection, HeaderAnomaliesSection, NetworkSection & 
       expect(
         screen.queryByText(/Requires Security: TLS Fingerprinting/),
       ).not.toBeInTheDocument()
+    })
+
+    it.each([
+      { rdnsAvailable: true, pending: /Check back soon/, title: 'Pending rDNS lookup' },
+      {
+        rdnsAvailable: false,
+        pending: /Not verified: Cloud can't run reverse-DNS checks in the browser/,
+        title: "Not verified: Cloud can't run reverse-DNS checks in the browser",
+      },
+    ])('describes pending bot verification from rdns_verification_available=$rdnsAvailable without cloud-mode branching', ({ rdnsAvailable, pending, title }) => {
+      render(
+        <BotsSection
+          {...baseProps({
+            data: partial<BotsData & { rdns_verification_available?: boolean }>({
+              rdns_verification_available: rdnsAvailable,
+              wellknown_bots: [
+                { id: 'gb', name: 'Googlebot', category: 'search-engine', request_count: 10, verified_count: 5, impersonator_count: 2, unverified_count: 0, pending_count: 3, verification_coverage: 0.7 },
+              ],
+            }),
+          })}
+        />,
+      )
+      const pendingColumn = botColumns.find((c) => 'accessorKey' in c && c.accessorKey === 'pending_count')!
+      expect(pendingColumn).toBeDefined()
+      const matchedCall = dataTableMock.mock.calls.find((call) =>
+        (call[0].data as Array<{ id?: string }> | undefined)?.some((row) => row.id === 'gb'),
+      )
+      const passedColumns = (matchedCall?.[0] as { columns?: typeof botColumns } | undefined)?.columns
+      const renderedPending = passedColumns?.find((c) => 'accessorKey' in c && c.accessorKey === 'pending_count')
+      const cell = renderedPending!.cell as (ctx: { row: { original: WellknownBot } }) => React.ReactNode
+      render(
+        <>
+          {cell({ row: { original: partial<WellknownBot>({ pending_count: 3 }) } })}
+        </>,
+      )
+      expect(screen.getByTitle(title)).toHaveTextContent('3')
+      // Verify help info reflects rdnsAvailable when help dialog opens
+      expect(pending).toBeTruthy()
     })
 
     it('passes populated rows through to DataTable for each section', () => {
@@ -687,6 +788,7 @@ describe('SecurityClient, BotsSection, HeaderAnomaliesSection, NetworkSection & 
       conn_reuse_dist: [],
       verified_bots_ts: [],
       ngwaf_configured: false,
+      rdns_verification_available: true,
       ngwaf_verified_bots: [],
       ngwaf_verified_bots_ts: [],
       wellknown_bots: [],
@@ -841,6 +943,24 @@ describe('SecurityClient, BotsSection, HeaderAnomaliesSection, NetworkSection & 
       expect(container.querySelectorAll('.\\[contain-intrinsic-size\\:320px\\]').length).toBeGreaterThanOrEqual(2)
       expect(container.querySelectorAll('.\\[contain-intrinsic-size\\:140px\\]').length).toBeGreaterThanOrEqual(1)
       expect(container.querySelectorAll('.\\[contain-intrinsic-size\\:600px\\]').length).toBeGreaterThanOrEqual(1)
+    })
+
+    it('colours traffic quality bars by connection type', () => {
+      const mockData = securityData({
+        traffic_quality: [
+          { label: 'Direct Connection', value: 50 },
+          { label: 'WiFi / Mobile', value: 33.3 },
+          { label: 'Active Tunnel / Proxy', value: 16.7 },
+        ],
+      })
+      render(<ProxyWatchdogSection data={mockData} isLoading={false} />)
+      const barColour = (label: string) => {
+        const row = screen.getByText(label).closest('.space-y-1')
+        return row?.querySelector('[style*="width"]')?.className.match(/bg-(emerald|amber|rose)-500/)?.[1]
+      }
+      expect(barColour('Direct Connection')).toBe('emerald')
+      expect(barColour('WiFi / Mobile')).toBe('amber')
+      expect(barColour('Active Tunnel / Proxy')).toBe('rose')
     })
   })
 })

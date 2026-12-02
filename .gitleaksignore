@@ -1,0 +1,4 @@
+# Historical finding retained because its genuine-secret status cannot be
+# established. Keep this suppression fingerprint-scoped; never widen it to
+# the deleted file or its former directory.
+fe667e752015827458beb1cfcbf61d667153b73c:scripts/dev/measure_e2e_freshness.py:generic-api-key:33

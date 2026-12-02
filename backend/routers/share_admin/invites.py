@@ -21,7 +21,6 @@ from backend.models.admin import (
     InvitePayload,
     InviteRecord,
     PasscodePayload,
-    PasscodeRegenerateResponse,
     PiiPolicyPayload,
     ServiceScopePayload,
     ShareInvitesResponse,
@@ -85,6 +84,8 @@ def create_invite(payload: InvitePayload, request: Request):
         else None
     )
     try:
+        if "role" in payload.model_fields_set and payload.role is None:
+            raise ValueError("role cannot be null")
         invite = share_db.create_remote_invite(
             name=payload.name,
             email=payload.email,
@@ -92,6 +93,7 @@ def create_invite(payload: InvitePayload, request: Request):
             expires_at_utc=expires_at,
             ip_whitelist=payload.ip_whitelist,
             service_ids=payload.service_ids,
+            role=payload.role,
             pii_policy=payload.pii_policy.model_dump() if payload.pii_policy is not None else None,
             query_window_hours=payload.query_window_hours,
             query_start_time=payload.query_start_time,
@@ -168,41 +170,6 @@ def update_invite_passcode(invite_id: str, payload: PasscodePayload, request: Re
     return {"ok": True}
 
 
-@invites_admin_router.post(
-    "/invites/{invite_id}/regenerate-passcode",
-    response_model=PasscodeRegenerateResponse,
-    response_model_exclude_unset=True,
-)
-def regenerate_invite_passcode(invite_id: str, request: Request):
-    invite = _require_invite(invite_id)
-    new_passcode = share_db.generate_wordphrase()
-    share_db.update_remote_invite_passcode(invite_id, new_passcode)
-    _audit(request, "INVITE_PASSCODE_UPDATE", invite.get("email"), f"invite_id={invite_id} regenerated=true")
-    return {"ok": True, "invite_id": invite_id, "passcode": new_passcode}
-
-
-@invites_admin_router.post(
-    "/invites/{invite_id}/revoke", response_model=InviteMutationAck, response_model_exclude_unset=True
-)
-def revoke_invite(invite_id: str, request: Request):
-    if not share_db.revoke_remote_invite(invite_id):
-        raise HTTPException(status_code=404, detail={"error": "not_found"})
-    booted = get_tunnel_manager().boot_sessions_for_invite(invite_id, reason="invite revoked")
-    _audit(request, "INVITE_REVOKE", None, f"invite_id={invite_id} booted_sessions={booted}")
-    return {"ok": True, "booted_sessions": booted}
-
-
-@invites_admin_router.post(
-    "/invites/{invite_id}/reactivate", response_model=InviteRecord, response_model_exclude_unset=True
-)
-def reactivate_invite(invite_id: str, request: Request):
-    if not share_db.reactivate_remote_invite(invite_id):
-        raise HTTPException(status_code=404, detail={"error": "not_found"})
-    invite = share_db.get_remote_invite(invite_id) or {}
-    _audit(request, "INVITE_REACTIVATE", invite.get("email"), f"invite_id={invite_id}")
-    return {**invite, "ok": True}
-
-
 @invites_admin_router.delete(
     "/invites/{invite_id}", response_model=InviteMutationAck, response_model_exclude_unset=True
 )
@@ -243,6 +210,7 @@ _USER_CODE = {
     "idp_unavailable": "idp_unavailable",
     "provider_unavailable": "idp_unavailable",
     "no_public_endpoint": "idp_unavailable",
+    "sharing_disabled": "sharing_disabled",
 }
 
 
@@ -327,6 +295,13 @@ def _redirect_uri() -> str | None:
     return base.rstrip("/") + "/api/share/oauth/callback"
 
 
+def _flow_state_cookie_is_secure(request: Request, public_url: str | None) -> bool:
+    if analyst_cookie_is_secure(request, public_url):
+        return True
+    xfp = request.headers.get("x-forwarded-proto", "")
+    return xfp.split(",", 1)[0].strip().lower() == "https"
+
+
 def _login_redirect(user_code: str) -> RedirectResponse:
     resp = RedirectResponse(url=f"/share-login?oauth_error={user_code}", status_code=302)
     resp.delete_cookie(flow_state.COOKIE_NAME, path=flow_state.COOKIE_PATH)
@@ -364,6 +339,22 @@ def oauth_authorize(
     return_target: str = Query("/dashboard", alias="return"),
 ) -> RedirectResponse:
     ip = client_ip(request)
+    mgr = get_tunnel_manager()
+    limited, retry_after = mgr.check_oauth_rate_limit(ip)
+    if limited:
+        share_db.log_share_audit_event(
+            event_type="OAUTH_CALLBACK_FAIL",
+            email=None,
+            ip_address=ip,
+            details=f"reason=rate_limited retry_after_s={retry_after}",
+        )
+        raise HTTPException(
+            status_code=429,
+            detail={"error": "rate_limited", "retry_after_s": retry_after},
+            headers={"Retry-After": str(retry_after)},
+        )
+    if not mgr.is_sharing_active():
+        return _fail(ip, event="OAUTH_CALLBACK_FAIL", user_code="sharing_disabled", reason="sharing_disabled")
 
     prov = oauth_registry.get_provider(provider)
     if prov is None or not prov.enabled:
@@ -416,7 +407,7 @@ def oauth_authorize(
         value=sealed,
         max_age=flow_state.COOKIE_MAX_AGE_S,
         httponly=True,
-        secure=request.url.scheme == "https",
+        secure=_flow_state_cookie_is_secure(request, mgr.public_url()),
         samesite="lax",  # REQUIRED: sent on the top-level redirect back from the IdP
         path=flow_state.COOKIE_PATH,
     )
@@ -431,6 +422,22 @@ def oauth_callback(
     error: str | None = Query(None),
 ) -> RedirectResponse:
     ip = client_ip(request)
+    mgr_pre = get_tunnel_manager()
+    limited, retry_after = mgr_pre.check_oauth_rate_limit(ip)
+    if limited:
+        share_db.log_share_audit_event(
+            event_type="OAUTH_CALLBACK_FAIL",
+            email=None,
+            ip_address=ip,
+            details=f"reason=rate_limited retry_after_s={retry_after}",
+        )
+        raise HTTPException(
+            status_code=429,
+            detail={"error": "rate_limited", "retry_after_s": retry_after},
+            headers={"Retry-After": str(retry_after)},
+        )
+    if not mgr_pre.is_sharing_active():
+        return _fail(ip, event="OAUTH_CALLBACK_FAIL", user_code="sharing_disabled", reason="sharing_disabled")
 
     # 1. Open + authenticate the flow-state cookie. Provider identity comes ONLY
     #    from this sealed cookie, never a query param (§2.1.2).
@@ -551,12 +558,19 @@ def oauth_callback(
     # On the TOS path, /api/share/acknowledge re-issues the full cookie from a
     # same-site context, so the session cookie only relies on Lax for the
     # single IdP-return hop.
+    cookie_secure = _flow_state_cookie_is_secure(request, mgr.public_url())
     set_analyst_session_cookies(
         resp,
         session.session_id,
         tos_pending=tos_pending,
-        secure=analyst_cookie_is_secure(request, mgr.public_url()),
+        secure=cookie_secure,
         samesite="lax",
     )
-    resp.delete_cookie(flow_state.COOKIE_NAME, path=flow_state.COOKIE_PATH)
+    resp.delete_cookie(
+        flow_state.COOKIE_NAME,
+        path=flow_state.COOKIE_PATH,
+        secure=cookie_secure,
+        httponly=True,
+        samesite="lax",
+    )
     return resp

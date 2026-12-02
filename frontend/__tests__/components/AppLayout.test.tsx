@@ -8,23 +8,24 @@ import { stubSystemTimeZone, stubResizeObserver, stubPointerCaptureAndScroll, re
 import { render, screen, act, cleanup, fireEvent, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, test, vi, beforeAll, beforeEach, afterEach } from 'vitest'
-import { http, HttpResponse } from 'msw'
+import { http, HttpResponse } from 'msw/http'
 import { axe } from 'vitest-axe'
 import { Server } from 'lucide-react'
 import { AppLayout } from '@/components/AppLayout'
 import { ReportShell, ChartIntervalButtons, NoServiceSelected } from '@/components/ReportLayout'
 import { UpdatingBadge } from '@/components/AnalyticsCard'
 import { StoreHydrator, ReloadLoopGuard } from '@/components/QueryProvider'
-import { InsightCard, InsightItemRow, ScriptedTrafficModal, type ScriptedTrafficData } from '@/components/Insights/InsightCard'
-import { CacheCollapseModal } from '@/components/Insights/InsightDetailModal'
+import { InsightCard, InsightItemRow, type ScriptedTrafficData } from '@/components/Insights/InsightCard'
+import { CacheCollapseModal, ScriptedTrafficModal } from '@/components/Insights/InsightDetailModal'
 import { getSecurityContent } from '@/components/Insights/InsightHelpModal/sections/security'
 import { getPerformanceContent, getTrafficContent } from '@/components/Insights/InsightHelpModal'
-import { INTERVALS } from '@/lib/utils'
+import { INTERVALS, _resetUrlHydrationFlag, hydrateFilterStoreFromUrl } from '@/lib/utils'
 import { useServiceStore, useTimezoneStore, useDebugStore } from '@/stores/filterStore'
 import { useBootstrap } from '@/hooks/useBootstrap'
 import type { BootstrapResponse, InsightCardData } from '@/types/api'
 import { server } from '@/__tests__/helpers/msw/handlers'
 import { getApiBase } from '@/lib/api'
+import { setCloudModeRuntime } from '@/lib/cloud-engine/mode'
 import { usePathname, useRouter } from 'next/navigation'
 import React, { isValidElement } from 'react'
 
@@ -124,6 +125,68 @@ test('renders AppLayout with standard navigation', () => {
   expect(screen.getByText('Usage & Cost')).toBeInTheDocument()
 })
 
+test('renders RUM and Streaming on first paint from SSR capability props', () => {
+  vi.mocked(useBootstrap).mockReturnValue(partial<ReturnType<typeof useBootstrap>>({
+    data: undefined,
+    isLoading: true,
+    isSuccess: false,
+  }))
+
+  renderWithQueryClient(
+    <AppLayout
+      ssrActiveServiceId="svc-1"
+      ssrIsRumEnabled
+      ssrIsCmcdEnabled
+    >
+      <div>Content</div>
+    </AppLayout>,
+  )
+
+  expect(screen.getByRole('link', { name: /^RUM$/ })).toHaveAttribute('href', expect.stringMatching(/^\/rum(?:\?|$)/))
+  expect(screen.getByRole('link', { name: /^Streaming$/ })).toHaveAttribute('href', expect.stringMatching(/^\/streaming(?:\?|$)/))
+})
+
+test('does not wait for client bootstrap to hide disabled capability links', () => {
+  vi.mocked(useBootstrap).mockReturnValue(partial<ReturnType<typeof useBootstrap>>({
+    data: undefined,
+    isLoading: true,
+    isSuccess: false,
+  }))
+
+  renderWithQueryClient(
+    <AppLayout ssrActiveServiceId="svc-1" ssrIsRumEnabled={false} ssrIsCmcdEnabled={false}>
+      <div>Content</div>
+    </AppLayout>,
+  )
+
+  expect(screen.queryByRole('link', { name: /^RUM$/ })).not.toBeInTheDocument()
+  expect(screen.queryByRole('link', { name: /^Streaming$/ })).not.toBeInTheDocument()
+})
+
+test('client bootstrap refresh supersedes SSR capability props', () => {
+  vi.mocked(useBootstrap).mockReturnValue(partial<ReturnType<typeof useBootstrap>>({
+    data: partial<BootstrapData>({
+      services: [{
+        service_id: 'test-svc',
+        name: 'Test Service',
+        rum_enabled: false,
+        cmcd_enabled: false,
+      }],
+    }),
+    isLoading: false,
+    isSuccess: true,
+  }))
+
+  renderWithQueryClient(
+    <AppLayout ssrIsRumEnabled ssrIsCmcdEnabled>
+      <div>Content</div>
+    </AppLayout>,
+  )
+
+  expect(screen.queryByRole('link', { name: /^RUM$/ })).not.toBeInTheDocument()
+  expect(screen.queryByRole('link', { name: /^Streaming$/ })).not.toBeInTheDocument()
+})
+
 test('hides restricted items for analysts', async () => {
   const { useIsAnalyst } = await import('@/hooks/useBootstrap')
   vi.mocked(useIsAnalyst).mockReturnValue(true)
@@ -136,6 +199,40 @@ test('hides restricted items for analysts', async () => {
   renderWithQueryClient(<AppLayout><div>Content</div></AppLayout>)
   expect(screen.getAllByText('Dashboard').length).toBeGreaterThan(0)
   expect(screen.queryByText('Usage & Cost')).not.toBeInTheDocument()
+})
+
+test('blocks /logs for analysts in both High-Scale and Cloud modes and disables heartbeat when heartbeat_required is false', async () => {
+  const { useIsAnalyst } = await import('@/hooks/useBootstrap')
+  vi.mocked(useIsAnalyst).mockReturnValue(true)
+  vi.mocked(usePathname).mockReturnValue('/logs')
+
+  const replaceLocation = vi.fn()
+  const origLocation = window.location
+  Object.defineProperty(window, 'location', {
+    configurable: true,
+    value: { ...origLocation, pathname: '/logs', search: '', replace: replaceLocation },
+  })
+
+  try {
+    setCloudModeRuntime(true)
+    vi.mocked(useBootstrap).mockReturnValue(partial<ReturnType<typeof useBootstrap>>({
+      data: partial<BootstrapData>({
+        services: [{ service_id: 'test-svc', name: 'Test Service' }],
+        settings: { is_remote_analyst: true, analyst_name: 'Cloud Analyst' },
+      }),
+      isSuccess: true,
+      isLoading: false,
+    }))
+    renderWithQueryClient(<AppLayout><div>Logs Content</div></AppLayout>)
+    await waitFor(() => expect(replaceLocation).toHaveBeenCalledWith('/dashboard?service=test-svc'))
+    expect(screen.queryByRole('link', { name: 'Data Management' })).not.toBeInTheDocument()
+  } finally {
+    setCloudModeRuntime(false)
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: origLocation,
+    })
+  }
 })
 
 test('renders analyst watermark when bootstrap reports remote analyst', async () => {
@@ -162,6 +259,45 @@ test('does not render watermark for non-analyst users', () => {
   expect(screen.queryByTestId('analyst-watermark')).not.toBeInTheDocument()
 })
 
+test('reserves FilterBar height while bootstrap is loading on analytical routes to prevent CLS', () => {
+  vi.mocked(usePathname).mockReturnValue('/dashboard')
+  act(() => {
+    useServiceStore.setState({ activeServiceId: null, services: [] })
+  })
+  vi.mocked(useBootstrap).mockReturnValue(partial<ReturnType<typeof useBootstrap>>({
+    data: undefined,
+    isSuccess: false,
+    isLoading: true,
+  }))
+
+  renderWithQueryClient(<AppLayout><div>Content</div></AppLayout>)
+  const placeholder = screen.getByTestId('filter-bar-placeholder')
+  expect(placeholder).toBeInTheDocument()
+  expect(placeholder.className).toContain('min-h-[127px]')
+  expect(placeholder.className).toContain('min-[1480px]:min-h-[89px]')
+
+  cleanup()
+  vi.mocked(usePathname).mockReturnValue('/insights')
+  renderWithQueryClient(<AppLayout><div>Content</div></AppLayout>)
+  expect(screen.queryByTestId('filter-bar-placeholder')).not.toBeInTheDocument()
+})
+
+test('renders FilterBar synchronously when ssrActiveServiceId is provided without placeholder oscillation', () => {
+  vi.mocked(usePathname).mockReturnValue('/query')
+  act(() => {
+    useServiceStore.setState({ activeServiceId: null, services: [] })
+  })
+  vi.mocked(useBootstrap).mockReturnValue(partial<ReturnType<typeof useBootstrap>>({
+    data: undefined,
+    isSuccess: false,
+    isLoading: true,
+  }))
+
+  renderWithQueryClient(<AppLayout ssrActiveServiceId="svc-ssr"><div>Content</div></AppLayout>)
+  expect(screen.getByText('FilterBar')).toBeInTheDocument()
+  expect(screen.queryByTestId('filter-bar-placeholder')).not.toBeInTheDocument()
+})
+
 test('keeps anonymous visitors on sign-in before the analyst role hydrates', async () => {
   vi.mocked(usePathname).mockReturnValue('/share-login')
   const replace = vi.fn()
@@ -178,6 +314,81 @@ test('keeps anonymous visitors on sign-in before the analyst role hydrates', asy
   expect(screen.getByText('Analyst sign-in')).toBeInTheDocument()
   expect(replace).not.toHaveBeenCalled()
   expect(screen.queryByText('No services configured yet. Redirecting to the admin setup page.')).not.toBeInTheDocument()
+})
+
+test('does not redirect /admin when bootstrap has not succeeded (isLoading=false, isSuccess=false)', async () => {
+  const { useIsAnalyst } = await import('@/hooks/useBootstrap')
+  vi.mocked(useIsAnalyst).mockReturnValue(true)
+  vi.mocked(usePathname).mockReturnValue('/admin')
+  const replace = vi.fn()
+  vi.mocked(useRouter).mockReturnValue({ ...useRouter(), replace })
+
+  const replaceLocation = vi.fn()
+  const origLocation = window.location
+  Object.defineProperty(window, 'location', {
+    configurable: true,
+    value: { ...origLocation, pathname: '/admin', search: '', replace: replaceLocation },
+  })
+
+  try {
+    vi.mocked(useBootstrap).mockReturnValue(partial<ReturnType<typeof useBootstrap>>({
+      data: undefined,
+      isSuccess: false,
+      isLoading: false,
+    }))
+    renderWithQueryClient(<AppLayout><div>Admin Content</div></AppLayout>)
+    await new Promise((r) => setTimeout(r, 20))
+    expect(replaceLocation).not.toHaveBeenCalled()
+    expect(replace).not.toHaveBeenCalled()
+    expect(screen.getByText('Admin Content')).toBeInTheDocument()
+  } finally {
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: origLocation,
+    })
+  }
+})
+
+describe('/how-it-works access', () => {
+  test('anonymous visitors read it without a sign-in redirect', () => {
+    vi.mocked(usePathname).mockReturnValue('/how-it-works')
+    const replace = vi.fn()
+    vi.mocked(useRouter).mockReturnValue({ ...useRouter(), replace })
+    vi.mocked(useBootstrap).mockReturnValue(partial<ReturnType<typeof useBootstrap>>({
+      data: partial<BootstrapData>({ services: [], settings: { needs_login: true } }),
+      isSuccess: true,
+      isLoading: false,
+    }))
+
+    renderWithQueryClient(<AppLayout><h1>How it works</h1></AppLayout>)
+    expect(screen.getByRole('heading', { level: 1, name: 'How it works' })).toBeInTheDocument()
+    expect(screen.queryByText('Sign in required. Redirecting to the sign-in page.')).not.toBeInTheDocument()
+    expect(replace).not.toHaveBeenCalled()
+  })
+
+  test('a signed-in install with no services yet still shows it instead of the setup redirect', () => {
+    vi.mocked(usePathname).mockReturnValue('/how-it-works')
+    const replace = vi.fn()
+    vi.mocked(useRouter).mockReturnValue({ ...useRouter(), replace })
+    vi.mocked(useBootstrap).mockReturnValue(partial<ReturnType<typeof useBootstrap>>({
+      data: partial<BootstrapData>({ services: [], settings: {} }),
+      isSuccess: true,
+      isLoading: false,
+    }))
+    act(() => { useServiceStore.setState({ activeServiceId: null, services: [] }) })
+
+    renderWithQueryClient(<AppLayout><h1>How it works</h1></AppLayout>)
+    expect(screen.getByRole('heading', { level: 1, name: 'How it works' })).toBeInTheDocument()
+    expect(replace).not.toHaveBeenCalledWith('/admin')
+  })
+
+  test('the sidebar links to it for analysts too', async () => {
+    const { useIsAnalyst } = await import('@/hooks/useBootstrap')
+    vi.mocked(useIsAnalyst).mockReturnValue(true)
+    renderWithQueryClient(<AppLayout><div>Content</div></AppLayout>)
+    expect(screen.getAllByRole('link', { name: /How it works/ })[0]).toHaveAttribute('href', expect.stringMatching(/^\/how-it-works/))
+    expect(screen.queryByRole('link', { name: /^Admin/ })).not.toBeInTheDocument()
+  })
 })
 
 describe('ReportShell', () => {
@@ -299,6 +510,24 @@ describe('StoreHydrator', () => {
     expect(container.innerHTML).toBe('')
   })
 
+  it('publishes the actual Cloud service selection and unsubscribes on unmount', () => {
+    setCloudModeRuntime(true)
+    const events: unknown[] = []
+    const listener = (event: Event) => events.push((event as CustomEvent).detail)
+    window.addEventListener('fla:cloud-service', listener)
+    try {
+      const { unmount } = render(<StoreHydrator />)
+      act(() => useServiceStore.setState({ activeServiceId: 'service-a' }))
+      act(() => useServiceStore.setState({ activeServiceId: 'service-b' }))
+      unmount()
+      act(() => useServiceStore.setState({ activeServiceId: 'service-c' }))
+      expect(events).toEqual([{ serviceId: null }, { serviceId: 'service-a' }, { serviceId: 'service-b' }])
+    } finally {
+      window.removeEventListener('fla:cloud-service', listener)
+      setCloudModeRuntime(false)
+    }
+  })
+
   it('rehydrates serviceStore from localStorage after mount', async () => {
     window.localStorage.setItem(
       'service-storage',
@@ -348,6 +577,13 @@ describe('ReloadLoopGuard', () => {
   beforeEach(() => {
     window.localStorage.clear()
     sessionStorage.clear()
+    _resetUrlHydrationFlag()
+    window.history.replaceState({}, '', '/')
+  })
+
+  afterEach(() => {
+    _resetUrlHydrationFlag()
+    window.history.replaceState({}, '', '/')
   })
 
   test('renders the app subtree under the reload threshold', () => {
@@ -392,6 +628,53 @@ describe('ReloadLoopGuard', () => {
       expect(screen.getByText(CHILD)).toBeInTheDocument()
     }
     spy.mockRestore()
+  })
+
+  test('does not trip across range query switches on the same pathname, while 6 same-URL loads still trip', () => {
+    const pathSpy = vi.spyOn(window.location, 'pathname', 'get').mockReturnValue('/dashboard')
+    const searchSpy = vi.spyOn(window.location, 'search', 'get')
+    try {
+      let last: ReturnType<typeof loadGuard> | null = null
+      for (const query of ['', '?range=1h', '?range=1h', '?range=6h', '?range=6h', '?range=24h', '?range=24h', '?range=7d']) {
+        searchSpy.mockReturnValue(query)
+        last?.unmount()
+        last = loadGuard()
+        expect(screen.getByText(CHILD)).toBeInTheDocument()
+      }
+      last?.unmount()
+      sessionStorage.clear()
+      searchSpy.mockReturnValue('?range=6h')
+      tripGuard()
+      expect(screen.queryByText(CHILD)).not.toBeInTheDocument()
+      expect(screen.getByText(/kept reloading/i)).toBeInTheDocument()
+    } finally {
+      searchSpy.mockRestore()
+      pathSpy.mockRestore()
+    }
+  })
+
+  test('does not trip when hydrateFilterStoreFromUrl strips range search before mount', () => {
+    let last: ReturnType<typeof loadGuard> | null = null
+    for (const query of ['', '?range=1h', '?range=1h', '?range=6h', '?range=6h', '?range=24h', '?range=24h']) {
+      window.history.replaceState({}, '', `/dashboard${query}`)
+      _resetUrlHydrationFlag()
+      hydrateFilterStoreFromUrl()
+      expect(window.location.search).toBe('')
+      last?.unmount()
+      last = loadGuard()
+      expect(screen.getByText(CHILD)).toBeInTheDocument()
+    }
+    last?.unmount()
+    sessionStorage.clear()
+    for (let i = 0; i < 6; i++) {
+      window.history.replaceState({}, '', '/dashboard?range=6h')
+      _resetUrlHydrationFlag()
+      hydrateFilterStoreFromUrl()
+      last?.unmount()
+      last = loadGuard()
+    }
+    expect(screen.queryByText(CHILD)).not.toBeInTheDocument()
+    expect(screen.getByText(/kept reloading/i)).toBeInTheDocument()
   })
 })
 
@@ -482,6 +765,24 @@ describe('InsightCard', () => {
     renderWithQueryClient(<><InsightCard insight={a} windowHours="24" baselineHours="168" /><InsightCard insight={b} windowHours="24" baselineHours="168" /></>)
     expect(screen.getByText('Error Spikes')).toBeTruthy()
     expect(screen.getByText('Botnet Grouping')).toBeTruthy()
+  })
+
+  it('marks error-severity InsightCard summary with role="alert" and destructive variant only on errors', () => {
+    const { rerender } = renderWithQueryClient(
+      <InsightCard
+        insight={{ ..._BASE_INSIGHT, severity: 'error', summary: 'Query failed: ClickHouse error', items: [] }}
+        windowHours="24"
+        baselineHours="168"
+      />,
+    )
+    const alert = screen.getByRole('alert')
+    expect(alert).toHaveTextContent('Query failed: ClickHouse error')
+    expect(alert).toHaveAttribute('data-variant', 'destructive')
+
+    rerender(
+      <InsightCard insight={{ ..._BASE_INSIGHT, severity: 'warning', items: [] }} windowHours="24" baselineHours="168" />,
+    )
+    expect(screen.queryByRole('alert')).toBeNull()
   })
 })
 

@@ -26,6 +26,13 @@ make test            # backend pytest
 make test-frontend   # frontend vitest
 ```
 
+For release confidence, `make fast-ci` runs the deterministic cross-stack
+canonical-ingest, storage-cursor, access-revocation, and custom-field
+assertions. Run the heavier `make release-confidence-offline` before a release
+to exercise the existing two-day Cloud ingestion simulation. It is fully local
+and checks backlog, scan lag, and representative ingest latency; it does not
+deploy, open a browser, or generate live traffic.
+
 Backend dependencies live in `.venv` via `uv.lock`, so always invoke pytest through uv — `uv run pytest` — rather than a system `pytest`, which drifts off the locked deps. The frontend suite is `cd frontend && npm test`.
 
 ## Before you open a PR
@@ -43,11 +50,22 @@ A few habits the project leans on to keep complexity from accumulating.
 - [ ] **Compound abstractions justify themselves.** Adding a hook, context, mixin, or wrapper that bundles multiple independent concerns? Confirm every consumer actually needs every part. If any consumer reads fewer than half the properties, split it (or don't compound in the first place).
 - [ ] **New endpoints state their budget.** Each new analytics/query endpoint declares its target p95 latency, storage growth, and scale boundary in its docstring or route comment. Catches debt-inducing designs at PR time instead of at incident time. Policy + format in [docs/adr/07-feature-budgets.md](docs/adr/07-feature-budgets.md).
 
+### Secret scan findings
+
+Run `make secret-scan` before opening a PR. Treat every Gitleaks finding as a
+potential credential until it is adjudicated; rotate or remove genuine
+credentials rather than suppressing them. For a confirmed fixture, prefer an
+inline `#gitleaks:allow` on the exact line. Use an exact fixture path in
+`.gitleaks.toml` only when repeated full-history findings make line annotations
+impractical. Use `.gitleaksignore` only for an exact historical fingerprint
+whose status has been reviewed. Never allowlist a directory, documentation
+tree, config pattern, or filename family.
+
 ## Rust scorer prerequisites
 
 The session scoring Compute@Edge service (`compute/scorer/`) requires:
 
-- Rust 1.90+ (pinned in `compute/scorer/rust-toolchain.toml`)
+- Rust 1.96.0 (pinned for the whole `compute/` workspace in `compute/rust-toolchain.toml`)
 - `wasm32-wasip1` target: `rustup target add wasm32-wasip1`
 - [viceroy](https://github.com/fastly/Viceroy) (Fastly's local Compute runtime) — optional, only needed for running the scorer locally
 - Build the Wasm package with `make scorer-package` (native unit tests: `make scorer-test`). Deploy it to a service with `uv run python -m backend.provision.cli enable-scoring --service-id <ID>`; see the [session scoring runbook](docs/session_scoring_runbook.md).

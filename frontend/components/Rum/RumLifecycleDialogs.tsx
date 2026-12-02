@@ -9,6 +9,7 @@ import { Switch } from '@/components/ui/switch'
 import { ShieldCheck, AlertCircle, AlertTriangle, Trash2 } from 'lucide-react'
 import { useSSE, useOpenGeneration } from '@/hooks/useSSE'
 import { SSEActionDialogShell, SSEExecutionSection } from '@/components/SSEModal'
+import { useRumStatus } from '@/hooks/useDashboardCards'
 import type { ServiceConfig } from '@/types/api'
 
 export interface EnableRumDialogProps {
@@ -110,6 +111,11 @@ export function DisableRumDialog(props: DisableRumDialogProps) {
 }
 
 function DisableRumDialogBody({ service, open, onOpenChange, onComplete }: DisableRumDialogProps) {
+  const { data: statusData } = useRumStatus(service?.service_id ?? null, {
+    enabled: open && Boolean(service?.service_id),
+  })
+  const supportsStoragePurge =
+    (statusData as (typeof statusData & { supports_storage_purge?: boolean }) | undefined)?.supports_storage_purge !== false
   const [removeCloudFiles, setRemoveCloudFiles] = useState(true)
   const [removeBucket, setRemoveBucket] = useState(false)
   const [isExecuting, setIsExecuting] = useState(false)
@@ -124,7 +130,7 @@ function DisableRumDialogBody({ service, open, onOpenChange, onComplete }: Disab
   const handleExecute = () => {
     setIsExecuting(true)
     const disableUrl = `/api/services/${service.service_id}/rum/disable`
-    start(disableUrl, {
+    start(disableUrl, !supportsStoragePurge ? {} : {
       remove_cloud_files: removeCloudFiles,
       remove_bucket: isLoggingEnabled ? false : removeBucket,
     })
@@ -166,7 +172,14 @@ function DisableRumDialogBody({ service, open, onOpenChange, onComplete }: Disab
           </AlertDescription>
         </Alert>
 
-        <div className="space-y-4">
+        {!supportsStoragePurge ? (
+          <Alert role="status">
+            <AlertDescription>
+              Disabling beacon collection reconciles the service configuration and preserves retained RUM data.
+              Deleting RUM logs or the FOS bucket is not supported for this service.
+            </AlertDescription>
+          </Alert>
+        ) : <div className="space-y-4">
           <div className="flex items-center gap-2 mb-1">
             <Trash2 className="h-4 w-4 text-muted-foreground" />
             <h4 className="text-xs font-bold uppercase tracking-widest text-muted-foreground">Resource Removal Options</h4>
@@ -193,7 +206,7 @@ function DisableRumDialogBody({ service, open, onOpenChange, onComplete }: Disab
               <Switch id="rum-rem-buck" checked={isLoggingEnabled ? false : removeBucket} onCheckedChange={setRemoveBucket} disabled={isLoggingEnabled} />
             </div>
           </div>
-        </div>
+        </div>}
       </div>
     </SSEActionDialogShell>
   )

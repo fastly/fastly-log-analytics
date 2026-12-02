@@ -1,10 +1,12 @@
+import { Suspense } from 'react'
+
+import Loading from './loading'
+import UsageClient from './_sections/UsageClient'
+
 export {
-  default,
   UsageClient,
   UsagePage,
   UsagePageContent,
-  FosOperationsHelp,
-  UsageChartsGrid,
   BreakdownTable,
   UsageStatCards,
   type BreakdownRow,
@@ -14,3 +16,11 @@ export {
   type LogActivityData,
   type RumBreakdownData,
 } from './_sections/UsageClient'
+
+export default function UsagePageShell() {
+  return (
+    <Suspense fallback={<Loading />}>
+      <UsageClient />
+    </Suspense>
+  )
+}

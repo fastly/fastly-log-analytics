@@ -1,0 +1,1594 @@
+//! `log_compact`: merges a closed day's operational window files into `compact=` chunks
+//! (design spec 2026-10-30, §4).
+//!
+//! `compact={a}-{b}-c{nsrc}-n{rows}-{tags}.parquet` sits in the `day=DD/` folder. `tags` is the
+//! sorted 16-hex-digit FNV-1a hash of every source window's file name, so the key itself records
+//! the exact source set. Legacy 8-hex-digit tags remain readable. A compact is valid once it
+//! exists, skips exactly those windows whether or not they still exist, and never hides a window
+//! outside the set. A chunk is committed with one PUT; only then are its source keys queued in KV
+//! (`logs:compact_delete:{kind}:{day}`) and deleted on this or a later tick. Resumability comes
+//! from the listing itself: a compact whose listed sources are not all queued is verified and
+//! those sources queued again. Names without `tags` (`…-n{rows}.parquet`) keep the older rule:
+//! they cover the day's windows whose start is in `[a, b]` and are valid only while all or none of
+//! `nsrc` of them are listed.
+
+use super::{schema, LogKind, OperationalLogSettings};
+use crate::ingest::{
+    retention::delete_keys,
+    storage::{Object, Store, CDN_READ_LIMIT},
+};
+use crate::shell::Runtime;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub const CHUNK_SOURCES: usize = 24;
+const STATE_KEY: &str = "logs:compact_state";
+const QUEUE_PREFIX: &str = "logs:compact_delete:";
+const DAY_S: i64 = 86_400;
+const CLOSE_GRACE_S: i64 = 2 * 3600;
+const LOOKBACK_DAYS: i64 = 30;
+/// Compacted days stay under review this long, so a window flushed late is still picked up.
+const REVISIT_DAYS: i64 = 2;
+const REVISIT_INTERVAL_S: i64 = 6 * 3600;
+const OPEN_DAY_INTERVAL_S: i64 = 15 * 60;
+const OPEN_DAY_WINDOW_AGE_S: u64 = 5 * 60;
+/// Day LIST, queue read, two source GETs, PUT and queue insert.
+const MIN_CHUNK_CALLS: u32 = 6;
+const DRAIN_CALLS: u32 = 3;
+/// Compressed source bytes one chunk may read. Decoded rows are `serde_json` values, so this and
+/// `MAX_CHUNK_ROWS` keep peak heap well under the 128 MiB Compute limit.
+pub const MAX_CHUNK_BYTES: u64 = 1024 * 1024;
+pub const MAX_CHUNK_ROWS: u64 = 8_000;
+/// Stop starting work this far into the execution; the Compute limit is 60 s.
+pub const WALL_STOP: std::time::Duration = std::time::Duration::from_secs(40);
+/// Stop starting another chunk once this much vCPU is spent in the execution.
+pub const VCPU_STOP_MS: u64 = 700;
+/// Stop starting work once Wasm heap or linear-memory high-water approaches 128 MiB.
+pub const HEAP_STOP_MIB: u32 = 72;
+pub const LINEAR_MEMORY_STOP_BYTES: u64 = 88 * 1024 * 1024;
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct CompactReport {
+    pub chunks: u32,
+    pub sources: u64,
+    pub rows: u64,
+    pub deleted: u64,
+    pub failed: u64,
+    pub bytes_read: u64,
+    pub bytes_written: u64,
+    pub more_pending: bool,
+    /// `wall_time` or `vcpu` when a time limit ended the run early.
+    pub stopped: Option<&'static str>,
+    pub backend_calls: u32,
+    pub errors: Vec<String>,
+}
+
+/// Which window files a reader skips (`covered`) or must read (`read`) given a listing.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Coverage {
+    pub valid: Vec<String>,
+    pub ignored: Vec<String>,
+    pub covered: Vec<String>,
+    pub read: Vec<String>,
+}
+
+#[derive(Clone)]
+struct Window {
+    key: String,
+    start: u64,
+    size: u64,
+    rows: u64,
+}
+
+struct CompactFile {
+    key: String,
+    a: u64,
+    b: u64,
+    nsrc: u64,
+    rows: u64,
+    tags: Option<Tags>,
+}
+
+enum Tags {
+    Legacy32(BTreeSet<u32>),
+    Current64(BTreeSet<u64>),
+}
+
+impl Tags {
+    fn contains(&self, key: &str) -> bool {
+        match self {
+            Self::Legacy32(tags) => {
+                tags.contains(&compute_common::crypto::fnv1a32(file_name(key).bytes()))
+            }
+            Self::Current64(tags) => {
+                tags.contains(&compute_common::crypto::fnv1a64(file_name(key).bytes()))
+            }
+        }
+    }
+}
+
+fn parse_tags(text: &str, nsrc: u64) -> Option<Tags> {
+    if !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let text_len = u64::try_from(text.len()).ok()?;
+    if nsrc.checked_mul(16) == Some(text_len) {
+        return (0..text.len())
+            .step_by(16)
+            .map(|i| u64::from_str_radix(&text[i..i + 16], 16).ok())
+            .collect::<Option<BTreeSet<_>>>()
+            .map(Tags::Current64);
+    }
+    if nsrc.checked_mul(8) == Some(text_len) {
+        return (0..text.len())
+            .step_by(8)
+            .map(|i| u32::from_str_radix(&text[i..i + 8], 16).ok())
+            .collect::<Option<BTreeSet<_>>>()
+            .map(Tags::Legacy32);
+    }
+    None
+}
+
+/// The key of the compact file covering `sources`, inside the `…/day=DD/` folder `day_prefix`.
+pub fn compact_key(day_prefix: &str, a: u64, b: u64, sources: &[String], rows: u64) -> String {
+    let tags: BTreeSet<u64> = sources
+        .iter()
+        .map(|key| compute_common::crypto::fnv1a64(file_name(key).bytes()))
+        .collect();
+    let hex: String = tags.iter().map(|t| format!("{t:016x}")).collect();
+    format!(
+        "{day_prefix}compact={a}-{b}-c{}-n{rows}-{hex}.parquet",
+        sources.len()
+    )
+}
+
+fn file_name(key: &str) -> &str {
+    crate::ingest::file_name(key)
+}
+
+fn parse_window(key: &str) -> Option<u64> {
+    let rest = file_name(key)
+        .strip_prefix("window=")?
+        .strip_suffix(".parquet")?;
+    rest.split('-').next()?.parse().ok()
+}
+
+/// Row count from a window name's `-n{rows}` suffix; 0 when absent.
+fn parse_rows(key: &str) -> u64 {
+    file_name(key)
+        .strip_suffix(".parquet")
+        .and_then(|name| name.rsplit_once("-n"))
+        .and_then(|(_, rows)| rows.parse().ok())
+        .unwrap_or(0)
+}
+
+fn parse_compact(key: &str) -> Option<CompactFile> {
+    let rest = file_name(key)
+        .strip_prefix("compact=")?
+        .strip_suffix(".parquet")?;
+    let mut parts = rest.split('-');
+    let (a, b) = (parts.next()?.parse().ok()?, parts.next()?.parse().ok()?);
+    let nsrc = parts.next()?.strip_prefix('c')?.parse().ok()?;
+    let rows = parts.next()?.strip_prefix('n')?.parse().ok()?;
+    let tags = match parts.next() {
+        Some(text) => Some(parse_tags(text, nsrc)?),
+        None => None,
+    };
+    parts.next().is_none().then(|| CompactFile {
+        key: key.to_owned(),
+        a,
+        b,
+        nsrc,
+        rows,
+        tags,
+    })
+}
+
+/// The `…/day=DD/` folder a window or compact file belongs to.
+fn day_folder(key: &str) -> &str {
+    let folder = key.rsplit_once('/').map_or("", |(dir, _)| dir);
+    match folder.rsplit_once('/') {
+        Some((day, last)) if last.starts_with("hour=") => day,
+        _ => folder,
+    }
+}
+
+/// The `…/hour=HH` folder `key` sits in, if any.
+fn hour_folder(key: &str) -> Option<&str> {
+    let folder = key.rsplit_once('/')?.0;
+    folder
+        .rsplit('/')
+        .next()
+        .filter(|last| last.starts_with("hour="))
+        .map(|_| folder)
+}
+
+struct Valid {
+    file: CompactFile,
+    /// Listed windows this compact covers.
+    sources: Vec<Window>,
+    /// Listed compacts of its hour folder this one was merged from.
+    replaced: Vec<String>,
+}
+
+struct Analysis {
+    valid: Vec<Valid>,
+    /// Valid compacts another listed compact of their hour folder was merged from. They still
+    /// hide their own windows but are not read.
+    superseded: BTreeSet<String>,
+    ignored: Vec<String>,
+    covered: Vec<Window>,
+    uncovered: Vec<Window>,
+}
+
+fn analyze(objects: &[Object]) -> Analysis {
+    let mut windows: BTreeMap<&str, Vec<Window>> = BTreeMap::new();
+    let mut compacts = Vec::new();
+    for object in objects {
+        if let Some(start) = parse_window(&object.key) {
+            windows
+                .entry(day_folder(&object.key))
+                .or_default()
+                .push(Window {
+                    key: object.key.clone(),
+                    start,
+                    size: object.size,
+                    rows: parse_rows(&object.key),
+                });
+        } else if let Some(file) = parse_compact(&object.key) {
+            compacts.push(file);
+        }
+    }
+    let mut analysis = Analysis {
+        valid: Vec::new(),
+        superseded: BTreeSet::new(),
+        ignored: Vec::new(),
+        covered: Vec::new(),
+        uncovered: Vec::new(),
+    };
+    let mut taken = BTreeSet::new();
+    for file in compacts {
+        // A compact filed under an `hour=` folder (request compaction) covers only that hour.
+        let own = hour_folder(&file.key);
+        let in_folder: Vec<&Window> = windows
+            .get(day_folder(&file.key))
+            .into_iter()
+            .flatten()
+            .filter(|w| own.is_none_or(|own| hour_folder(&w.key) == Some(own)))
+            .collect();
+        let sources: Vec<Window> = match &file.tags {
+            Some(tags) => in_folder
+                .into_iter()
+                .filter(|w| tags.contains(&w.key))
+                .cloned()
+                .collect(),
+            None => {
+                let in_range: Vec<Window> = in_folder
+                    .into_iter()
+                    .filter(|w| (file.a..=file.b).contains(&w.start))
+                    .cloned()
+                    .collect();
+                if in_range.len() as u64 != file.nsrc && !in_range.is_empty() {
+                    analysis.ignored.push(file.key);
+                    continue;
+                }
+                in_range
+            }
+        };
+        for window in &sources {
+            if taken.insert(window.key.clone()) {
+                analysis.covered.push(window.clone());
+            }
+        }
+        analysis.valid.push(Valid {
+            file,
+            sources,
+            replaced: Vec::new(),
+        });
+    }
+    let replaced: Vec<Vec<String>> = analysis
+        .valid
+        .iter()
+        .map(|merged| {
+            let (Some(own), Some(tags)) = (hour_folder(&merged.file.key), &merged.file.tags) else {
+                return Vec::new();
+            };
+            analysis
+                .valid
+                .iter()
+                .map(|other| &other.file.key)
+                .filter(|key| {
+                    **key != merged.file.key && hour_folder(key) == Some(own) && tags.contains(key)
+                })
+                .cloned()
+                .collect()
+        })
+        .collect();
+    for (merged, replaced) in analysis.valid.iter_mut().zip(replaced) {
+        analysis.superseded.extend(replaced.iter().cloned());
+        merged.replaced = replaced;
+    }
+    for window in windows.into_values().flatten() {
+        if !taken.contains(&window.key) {
+            analysis.uncovered.push(window);
+        }
+    }
+    analysis.covered.sort_by(|x, y| x.key.cmp(&y.key));
+    analysis.uncovered.sort_by(|x, y| x.key.cmp(&y.key));
+    analysis
+}
+
+/// Applies the coverage rule to a listing of keys (the same rule readers apply).
+pub fn classify(keys: &[String]) -> Coverage {
+    let objects: Vec<Object> = keys
+        .iter()
+        .map(|key| Object {
+            key: key.clone(),
+            size: 0,
+            last_modified: None,
+        })
+        .collect();
+    let analysis = analyze(&objects);
+    let (superseded, valid): (Vec<String>, Vec<String>) = analysis
+        .valid
+        .into_iter()
+        .map(|v| v.file.key)
+        .partition(|key| analysis.superseded.contains(key));
+    let mut covered: Vec<String> = analysis.covered.into_iter().map(|w| w.key).collect();
+    covered.extend(superseded);
+    covered.sort();
+    Coverage {
+        valid,
+        ignored: analysis.ignored,
+        covered,
+        read: analysis.uncovered.into_iter().map(|w| w.key).collect(),
+    }
+}
+
+/// Each valid compact among `objects` (superseded ones included) with the listed windows and
+/// compacts it covers, and the listed windows no valid compact covers.
+pub fn covering(objects: &[Object]) -> (Vec<(String, Vec<String>)>, Vec<String>) {
+    let analysis = analyze(objects);
+    let valid = analysis
+        .valid
+        .into_iter()
+        .map(|v| {
+            let mut keys: Vec<String> = v.sources.into_iter().map(|w| w.key).collect();
+            keys.extend(v.replaced);
+            (v.file.key, keys)
+        })
+        .collect();
+    let uncovered = analysis.uncovered.into_iter().map(|w| w.key).collect();
+    (valid, uncovered)
+}
+
+/// Whether `key`'s file name is among the sources `compact_key`'s tags record.
+pub fn names_source(compact_key: &str, key: &str) -> bool {
+    parse_compact(compact_key)
+        .and_then(|file| file.tags)
+        .is_some_and(|tags| tags.contains(key))
+}
+
+/// What a `compact=` file name records: the first and last source window start (`a`, `b`, in
+/// the dataset's window name units), its source count and its row count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompactName {
+    pub a: u64,
+    pub b: u64,
+    pub sources: u64,
+    pub rows: u64,
+}
+
+pub fn parse_compact_name(key: &str) -> Option<CompactName> {
+    parse_compact(key).map(|file| CompactName {
+        a: file.a,
+        b: file.b,
+        sources: file.nsrc,
+        rows: file.rows,
+    })
+}
+
+/// `…/day=DD/compact=`: the listing prefix of the compacts that may cover `key`'s day.
+pub fn day_compact_prefix(key: &str) -> String {
+    format!("{}/compact=", day_folder(key))
+}
+
+/// The `listed` keys a reader returns: valid compacts and the windows no valid compact covers.
+/// `context` adds compacts listed elsewhere (a day's compacts from an earlier page); they hide
+/// their sources but are not returned themselves.
+pub fn visible(listed: &[String], context: &[String]) -> BTreeSet<String> {
+    let all: BTreeSet<&String> = listed.iter().chain(context).collect();
+    let keys: Vec<String> = all.into_iter().cloned().collect();
+    let coverage = classify(&keys);
+    let listed: BTreeSet<&String> = listed.iter().collect();
+    coverage
+        .valid
+        .into_iter()
+        .chain(coverage.read)
+        .filter(|key| listed.contains(key))
+        .collect()
+}
+
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct State {
+    /// Last unix day fully compacted, per kind.
+    done: BTreeMap<String, i64>,
+    /// `{kind}:{day}` ids with a delete queue record.
+    pending: BTreeSet<String>,
+    /// When each recent `{kind}:{day}` was last found fully compacted.
+    checked: BTreeMap<String, i64>,
+}
+
+fn day_label(day: i64) -> String {
+    let t = time::OffsetDateTime::from_unix_timestamp(day * DAY_S)
+        .unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
+    format!("{:04}-{:02}-{:02}", t.year(), u8::from(t.month()), t.day())
+}
+
+fn day_folder_of(day: i64) -> String {
+    let t = time::OffsetDateTime::from_unix_timestamp(day * DAY_S)
+        .unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
+    format!(
+        "year={:04}/month={:02}/day={:02}/",
+        t.year(),
+        u8::from(t.month()),
+        t.day()
+    )
+}
+
+enum DayOutcome {
+    Done,
+    Budget,
+    Blocked(String),
+}
+
+struct Queue {
+    generation: Option<String>,
+    keys: Vec<String>,
+    sizes: Vec<u64>,
+}
+
+fn read_queue(runtime: &impl Runtime, key: &str) -> Result<Queue, String> {
+    let record = runtime.admin_get(key)?;
+    let value = record.as_ref().map(|r| &r.value);
+    let keys: Vec<String> = value
+        .and_then(|v| serde_json::from_value(v["keys"].clone()).ok())
+        .unwrap_or_default();
+    let mut sizes: Vec<u64> = value
+        .and_then(|v| serde_json::from_value(v["sizes"].clone()).ok())
+        .unwrap_or_default();
+    sizes.resize(keys.len(), 0);
+    Ok(Queue {
+        generation: record.map(|r| r.generation),
+        keys,
+        sizes,
+    })
+}
+
+fn enqueue(
+    runtime: &impl Runtime,
+    key: &str,
+    mut queue: Queue,
+    sources: &[Window],
+) -> Result<(), String> {
+    for window in sources {
+        if !queue.keys.contains(&window.key) {
+            queue.keys.push(window.key.clone());
+            queue.sizes.push(window.size);
+        }
+    }
+    let value = json!({"keys": queue.keys, "sizes": queue.sizes, "at": runtime.now()});
+    if runtime.admin_cas(key, queue.generation.as_deref(), &value)? {
+        Ok(())
+    } else {
+        Err("compact_queue_conflict".into())
+    }
+}
+
+/// Up to `cap` uncovered windows in start order whose compressed bytes and declared rows stay
+/// within the chunk limits. A window over a limit by itself, or one that cannot be paired within
+/// them, is left as a loose window, which readers still read.
+fn next_chunk(uncovered: &[Window], cap: usize) -> Vec<Window> {
+    let mut sorted: Vec<Window> = uncovered
+        .iter()
+        .filter(|w| w.size <= MAX_CHUNK_BYTES && w.rows <= MAX_CHUNK_ROWS)
+        .cloned()
+        .collect();
+    sorted.sort_by(|x, y| (x.start, &x.key).cmp(&(y.start, &y.key)));
+    for from in 0..sorted.len() {
+        let (mut bytes, mut rows) = (0, 0);
+        let chunk: Vec<Window> = sorted[from..]
+            .iter()
+            .take(cap.min(CHUNK_SOURCES))
+            .take_while(|w| {
+                bytes += w.size;
+                rows += w.rows;
+                bytes <= MAX_CHUNK_BYTES && rows <= MAX_CHUNK_ROWS
+            })
+            .cloned()
+            .collect();
+        if chunk.len() >= 2 {
+            return chunk;
+        }
+    }
+    Vec::new()
+}
+
+fn read_rows(
+    store: &Store<'_, impl Runtime>,
+    cdn_key: &str,
+    kind: LogKind,
+    key: &str,
+) -> Result<(Vec<Value>, u64), String> {
+    let bytes = store
+        .get(cdn_key, key, CDN_READ_LIMIT)?
+        .ok_or_else(|| format!("compact_source_missing:{key}"))?;
+    let size = bytes.len() as u64;
+    Ok((schema::from_parquet(kind, bytes)?, size))
+}
+
+fn ts_ms(row: &Value) -> i64 {
+    row["timestamp"].as_i64().unwrap_or(0)
+}
+
+fn merge(rows: Vec<Value>) -> Vec<Value> {
+    let mut rows = rows;
+    rows.sort_by_key(|row| {
+        (
+            ts_ms(row),
+            row["event_id"].as_str().unwrap_or_default().to_owned(),
+        )
+    });
+    let mut seen = BTreeSet::new();
+    rows.retain(|row| seen.insert(row["event_id"].as_str().unwrap_or_default().to_owned()));
+    rows
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compact_day<R: Runtime>(
+    store: &Store<'_, R>,
+    cdn_key: &str,
+    kind: LogKind,
+    day: i64,
+    is_open_day: bool,
+    now: i64,
+    state: &mut State,
+    report: &mut CompactReport,
+    room: &dyn Fn(u32) -> bool,
+    stop: &dyn Fn() -> Option<&'static str>,
+) -> DayOutcome {
+    let runtime = store.runtime;
+    let id = format!("{}:{}", kind.as_str(), day_label(day));
+    let queue_key = format!("{QUEUE_PREFIX}{id}");
+    let prefix = format!(
+        "{}processed/ops/{}/{}",
+        crate::ingest::scope(store.service),
+        kind.as_str(),
+        day_folder_of(day)
+    );
+    let mut unverified = BTreeSet::new();
+    loop {
+        if !room(MIN_CHUNK_CALLS) {
+            return DayOutcome::Budget;
+        }
+        let mut step = || -> Result<Option<DayOutcome>, String> {
+            let page = store.list(&prefix, None, None, 1000, None)?;
+            if page.next_token.is_some() {
+                return Ok(Some(DayOutcome::Blocked("compact_day_too_large".into())));
+            }
+            let analysis = analyze(&page.objects);
+            if analysis.covered.is_empty() && analysis.uncovered.len() < 2 {
+                return Ok(Some(DayOutcome::Done));
+            }
+            let queue = read_queue(runtime, &queue_key)?;
+            if !queue.keys.is_empty() {
+                state.pending.insert(id.clone());
+            }
+            for Valid { file, sources, .. } in &analysis.valid {
+                if sources.is_empty()
+                    || unverified.contains(&file.key)
+                    || sources.iter().all(|w| queue.keys.contains(&w.key))
+                {
+                    continue;
+                }
+                if !room(2) {
+                    return Ok(Some(DayOutcome::Budget));
+                }
+                let bytes = store
+                    .get(cdn_key, &file.key, CDN_READ_LIMIT)?
+                    .ok_or_else(|| format!("compact_source_missing:{}", file.key))?;
+                if schema::parquet_row_count(kind, bytes)? != file.rows {
+                    unverified.insert(file.key.clone());
+                    report
+                        .errors
+                        .push(format!("compact_rows_mismatch:{}", file.key));
+                    return Ok(None);
+                }
+                enqueue(runtime, &queue_key, queue, sources)?;
+                state.pending.insert(id.clone());
+                return Ok(None);
+            }
+            let mut uncovered: Vec<Window> = analysis
+                .uncovered
+                .into_iter()
+                .filter(|w| !queue.keys.contains(&w.key))
+                .collect();
+            if is_open_day {
+                let cutoff = now.max(0) as u64;
+                uncovered.retain(|w| {
+                    let start_s = if w.start < 1_000_000_000 && cutoff >= 1_000_000_000 {
+                        w.start.saturating_mul(60)
+                    } else {
+                        w.start
+                    };
+                    start_s.saturating_add(OPEN_DAY_WINDOW_AGE_S) <= cutoff
+                });
+                let total_bytes: u64 = uncovered.iter().map(|w| w.size).sum();
+                let total_rows: u64 = uncovered.iter().map(|w| w.rows).sum();
+                if uncovered.len() < CHUNK_SOURCES
+                    && total_bytes < MAX_CHUNK_BYTES
+                    && total_rows < MAX_CHUNK_ROWS
+                {
+                    return Ok(Some(DayOutcome::Done));
+                }
+            }
+            if uncovered.len() < 2 {
+                return Ok(Some(DayOutcome::Done));
+            }
+            if let Some(reason) = stop() {
+                report.stopped = Some(reason);
+                return Ok(Some(DayOutcome::Budget));
+            }
+            let Some(cap) = (2..=uncovered.len().min(CHUNK_SOURCES))
+                .rev()
+                .find(|n| room(*n as u32 + 2))
+            else {
+                return Ok(Some(DayOutcome::Budget));
+            };
+            let chunk = next_chunk(&uncovered, cap);
+            if chunk.len() < 2 {
+                return Ok(Some(DayOutcome::Done));
+            }
+            let mut rows = Vec::new();
+            for window in &chunk {
+                if let Some(reason @ ("wall_time" | "heap")) = stop() {
+                    report.stopped = Some(reason);
+                    return Ok(Some(DayOutcome::Budget));
+                }
+                let (decoded, size) = read_rows(store, cdn_key, kind, &window.key)?;
+                report.bytes_read += size;
+                rows.extend(decoded);
+            }
+            let rows = merge(rows);
+            let (a, b) = (chunk[0].start, chunk[chunk.len() - 1].start);
+            let names: Vec<String> = chunk.iter().map(|w| w.key.clone()).collect();
+            let key = compact_key(&prefix, a, b, &names, rows.len() as u64);
+            let body = schema::to_parquet(kind, &rows)?;
+            let written = body.len() as u64;
+            store.put(&key, body)?;
+            report.chunks += 1;
+            report.sources += chunk.len() as u64;
+            report.rows += rows.len() as u64;
+            report.bytes_written += written;
+            enqueue(runtime, &queue_key, queue, &chunk)?;
+            state.pending.insert(id.clone());
+            Ok(None)
+        };
+        match step() {
+            Ok(Some(outcome)) => return outcome,
+            Ok(None) => {}
+            Err(error) => return DayOutcome::Blocked(error),
+        }
+    }
+}
+
+/// `{scope}processed/ops/{kind}/year=…/month=…/day=…/` for a `{kind}:{YYYY-MM-DD}` queue id.
+fn owned_prefix<R: Runtime>(store: &Store<'_, R>, id: &str) -> Option<String> {
+    let (kind, date) = id.split_once(':')?;
+    let kind = LogKind::parse(kind)?;
+    let mut parts = date.split('-');
+    let (year, month, day) = (parts.next()?, parts.next()?, parts.next()?);
+    Some(format!(
+        "{}processed/ops/{}/year={year}/month={month}/day={day}/",
+        crate::ingest::scope(store.service),
+        kind.as_str()
+    ))
+}
+
+/// Only this service's window and compact files of the queue's own day are ever deleted.
+fn is_compactable<R: Runtime>(store: &Store<'_, R>, prefix: &str, key: &str) -> bool {
+    crate::ingest::api::valid_processed_key(store.service, key)
+        && key.strip_prefix(prefix).is_some_and(|rest| {
+            let name = rest.rsplit('/').next().unwrap_or(rest);
+            name.starts_with("window=") || name.starts_with("compact=")
+        })
+}
+
+fn drain<R: Runtime>(
+    store: &Store<'_, R>,
+    state: &mut State,
+    settings: &OperationalLogSettings,
+    report: &mut CompactReport,
+    room: &dyn Fn(u32) -> bool,
+) {
+    let runtime = store.runtime;
+    // Worker fan-out is not charged to the tick budget, so compaction deletes only use the endpoint.
+    let settings = OperationalLogSettings {
+        worker_delete_fallback: false,
+        ..settings.clone()
+    };
+    for id in state.pending.clone() {
+        if !room(DRAIN_CALLS) {
+            report.more_pending = true;
+            return;
+        }
+        let key = format!("{QUEUE_PREFIX}{id}");
+        let owned = owned_prefix(store, &id);
+        let mut step = || -> Result<(), String> {
+            let mut queue = read_queue(runtime, &key)?;
+            let sizes = std::mem::take(&mut queue.sizes);
+            let (keys, sizes): (Vec<String>, Vec<u64>) = queue
+                .keys
+                .into_iter()
+                .zip(sizes)
+                .filter(|(k, _)| {
+                    owned
+                        .as_deref()
+                        .is_some_and(|p| is_compactable(store, p, k))
+                })
+                .unzip();
+            let queue = Queue {
+                generation: queue.generation,
+                keys,
+                sizes,
+            };
+            if queue.keys.is_empty() {
+                runtime.kv_delete(&key)?;
+                state.pending.remove(&id);
+                return Ok(());
+            }
+            if let Some(usage) = runtime.usage_agg() {
+                usage.note_sizes(
+                    queue
+                        .keys
+                        .iter()
+                        .map(String::as_str)
+                        .zip(queue.sizes.iter().copied()),
+                );
+            }
+            let outcome = delete_keys(store, &queue.keys, &settings, &mut Vec::new())?;
+            report.deleted += outcome.deleted.len() as u64;
+            report.failed += outcome.failed.len() as u64;
+            if outcome.failed.is_empty() {
+                runtime.kv_delete(&key)?;
+                state.pending.remove(&id);
+                return Ok(());
+            }
+            report.more_pending = true;
+            let sizes: Vec<u64> = queue
+                .keys
+                .iter()
+                .zip(&queue.sizes)
+                .filter(|(k, _)| outcome.failed.contains(k))
+                .map(|(_, s)| *s)
+                .collect();
+            let value = json!({"keys": outcome.failed, "sizes": sizes, "at": runtime.now()});
+            runtime.admin_cas(&key, queue.generation.as_deref(), &value)?;
+            Ok(())
+        };
+        if let Err(error) = step() {
+            report.errors.push(error);
+            report.more_pending = true;
+            return;
+        }
+    }
+}
+
+/// Compacts closed days per operational kind, oldest first, then deletes committed sources with
+/// whatever budget is left. `reserve` calls stay free for the caller; it must be at least 1,
+/// which the final state write uses.
+pub fn log_compact<R: Runtime>(
+    store: &Store<'_, R>,
+    cdn_key: &str,
+    settings: &OperationalLogSettings,
+    reserve: u32,
+) -> Result<CompactReport, String> {
+    let mut report = CompactReport::default();
+    if !settings.compaction_enabled {
+        return Ok(report);
+    }
+    let runtime = store.runtime;
+    let started_with = runtime.admin_remaining_calls();
+    let room = |need: u32| runtime.admin_remaining_calls() >= reserve + need;
+    // Measured for the whole execution: a maintenance step may follow a Delete Data step.
+    let stop = || {
+        if runtime.admin_elapsed(store.started) >= WALL_STOP {
+            Some("wall_time")
+        } else if runtime.vcpu_ms() >= VCPU_STOP_MS {
+            Some("vcpu")
+        } else if runtime.heap_mib().is_some_and(|m| m >= HEAP_STOP_MIB)
+            || runtime
+                .linear_memory_high_water_bytes()
+                .is_some_and(|b| b >= LINEAR_MEMORY_STOP_BYTES)
+        {
+            Some("heap")
+        } else {
+            None
+        }
+    };
+    if !room(1) {
+        report.more_pending = true;
+        return Ok(report);
+    }
+    let record = runtime.admin_get(STATE_KEY)?;
+    let mut state: State = record
+        .as_ref()
+        .and_then(|r| serde_json::from_value(r.value.clone()).ok())
+        .unwrap_or_default();
+    let original = state.clone();
+    let now = runtime.now() as i64;
+    let today = now.div_euclid(DAY_S);
+    if let Some(usage) = runtime.usage_agg() {
+        usage.set_caller("cron:log_compact");
+    }
+    let mut budget_hit = false;
+    let lookback_for = |kind: LogKind| -> i64 {
+        let days = settings
+            .retention_days_by_kind
+            .get(kind.as_str())
+            .copied()
+            .unwrap_or_else(|| kind.default_retention_days());
+        if days == 0 {
+            LOOKBACK_DAYS
+        } else {
+            i64::from(days).min(LOOKBACK_DAYS)
+        }
+    };
+    let closed_last = (now - CLOSE_GRACE_S).div_euclid(DAY_S) - 1;
+    // Pass 1: closed days (`<= closed_last`) take priority across all kinds before open-day work.
+    'closed: for kind in LogKind::ALL {
+        let lookback = lookback_for(kind);
+        let first = state
+            .done
+            .get(kind.as_str())
+            .map_or(today - lookback, |done| done + 1)
+            .max(today - lookback);
+        let revisit_from = (today - REVISIT_DAYS).max(today - lookback);
+        let new_days = first..=closed_last;
+        let revisits = revisit_from..=closed_last.min(first - 1);
+        for (day, is_new) in new_days
+            .map(|d| (d, true))
+            .chain(revisits.map(|d| (d, false)))
+        {
+            let id = format!("{}:{}", kind.as_str(), day_label(day));
+            if !is_new
+                && state
+                    .checked
+                    .get(&id)
+                    .is_some_and(|at| now - at < REVISIT_INTERVAL_S)
+            {
+                continue;
+            }
+            match compact_day(
+                store,
+                cdn_key,
+                kind,
+                day,
+                false,
+                now,
+                &mut state,
+                &mut report,
+                &room,
+                &stop,
+            ) {
+                DayOutcome::Done => {
+                    state.checked.insert(id, now);
+                    let done = state.done.entry(kind.as_str().to_owned()).or_insert(day);
+                    *done = (*done).max(day);
+                }
+                DayOutcome::Budget => {
+                    report.more_pending = true;
+                    budget_hit = true;
+                    break 'closed;
+                }
+                DayOutcome::Blocked(error) => {
+                    report.errors.push(error);
+                    report.more_pending = true;
+                    continue 'closed;
+                }
+            }
+        }
+    }
+    // Pass 2: open days (`> closed_last`) compact full batches (`>= CHUNK_SOURCES`) without advancing `done`.
+    if !budget_hit {
+        'open: for kind in LogKind::ALL {
+            let lookback = lookback_for(kind);
+            let open_days = (closed_last + 1).max(today - lookback)..=today;
+            for day in open_days {
+                let id = format!("{}:{}", kind.as_str(), day_label(day));
+                if state
+                    .checked
+                    .get(&id)
+                    .is_some_and(|at| now - at < OPEN_DAY_INTERVAL_S)
+                {
+                    continue;
+                }
+                match compact_day(
+                    store,
+                    cdn_key,
+                    kind,
+                    day,
+                    true,
+                    now,
+                    &mut state,
+                    &mut report,
+                    &room,
+                    &stop,
+                ) {
+                    DayOutcome::Done => {
+                        state.checked.insert(id, now);
+                    }
+                    DayOutcome::Budget => {
+                        report.more_pending = true;
+                        break 'open;
+                    }
+                    DayOutcome::Blocked(error) => {
+                        report.errors.push(error);
+                        report.more_pending = true;
+                        continue 'open;
+                    }
+                }
+            }
+        }
+    }
+    state
+        .checked
+        .retain(|_, at| now - *at < (REVISIT_DAYS + 2) * DAY_S);
+    if report.stopped != Some("wall_time") {
+        drain(store, &mut state, settings, &mut report, &room);
+    }
+    if state != original {
+        let value = serde_json::to_value(&state).map_err(|_| "compact_state_encode")?;
+        runtime.admin_cas(
+            STATE_KEY,
+            record.as_ref().map(|r| r.generation.as_str()),
+            &value,
+        )?;
+    }
+    report.backend_calls = started_with.saturating_sub(runtime.admin_remaining_calls());
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn window(start: u64, size: u64, rows: u64) -> Window {
+        Window {
+            key: format!("w{start}"),
+            start,
+            size,
+            rows,
+        }
+    }
+
+    #[test]
+    fn chunks_stop_at_the_byte_and_row_caps() {
+        let by_bytes: Vec<Window> = (0..5)
+            .map(|i| window(i, MAX_CHUNK_BYTES / 3 + 1, 10))
+            .collect();
+        assert_eq!(next_chunk(&by_bytes, 24).len(), 2);
+        let by_rows: Vec<Window> = (0..5)
+            .map(|i| window(i, 10, MAX_CHUNK_ROWS / 3 + 1))
+            .collect();
+        assert_eq!(next_chunk(&by_rows, 24).len(), 2);
+        let small: Vec<Window> = (0..30).map(|i| window(i, 10, 10)).collect();
+        assert_eq!(next_chunk(&small, 24).len(), 24);
+        assert_eq!(next_chunk(&small, 5).len(), 5);
+    }
+
+    #[test]
+    fn an_oversized_window_is_left_loose_and_the_rest_still_pair_up() {
+        let windows = vec![
+            window(1, MAX_CHUNK_BYTES + 1, 1),
+            window(2, 10, 10),
+            window(3, 10, 10),
+        ];
+        let chunk = next_chunk(&windows, 24);
+        assert_eq!(
+            chunk.iter().map(|w| w.start).collect::<Vec<_>>(),
+            vec![2, 3]
+        );
+        assert!(next_chunk(&windows[..2], 24).is_empty());
+        let wide = vec![
+            window(1, 10, MAX_CHUNK_ROWS),
+            window(2, 10, 1),
+            window(3, 10, 1),
+        ];
+        assert_eq!(
+            next_chunk(&wide, 24)
+                .iter()
+                .map(|w| w.start)
+                .collect::<Vec<_>>(),
+            vec![2, 3],
+            "a window that cannot be paired is skipped, not retried forever"
+        );
+    }
+
+    #[test]
+    fn an_hour_folder_compact_covers_only_windows_of_its_own_hour() {
+        let day = "r/year=2027/month=01/day=15/";
+        let w8 = format!("{day}hour=08/window=100-160-x-n1.parquet");
+        let w9 = format!("{day}hour=09/window=3700-3760-x-n1.parquet");
+        let own = compact_key(
+            &format!("{day}hour=08/"),
+            100,
+            160,
+            std::slice::from_ref(&w8),
+            1,
+        );
+        // A tag that matches a window of another hour (as a hash collision would) hides nothing.
+        let stray = compact_key(
+            &format!("{day}hour=08/"),
+            3700,
+            3760,
+            std::slice::from_ref(&w9),
+            1,
+        );
+        let coverage = classify(&[own.clone(), stray.clone(), w8.clone(), w9.clone()]);
+        assert_eq!(coverage.covered, vec![w8]);
+        assert_eq!(coverage.read, vec![w9]);
+    }
+
+    #[test]
+    fn an_hour_folder_compact_of_compacts_hides_them_and_they_still_hide_their_windows() {
+        let hour = "r/year=2027/month=01/day=15/hour=08/";
+        let window = |start: u64| format!("{hour}window={start}-{}-x-n1.parquet", start + 60);
+        let (w1, w2, w3) = (window(100), window(160), window(220));
+        let first = compact_key(hour, 100, 220, &[w1.clone(), w2.clone()], 2);
+        let second = compact_key(hour, 220, 280, std::slice::from_ref(&w3), 1);
+        let merged = compact_key(hour, 100, 280, &[first.clone(), second.clone()], 3);
+        let all = [&w1, &w2, &w3, &first, &second, &merged].map(|key| key.to_owned());
+        assert_eq!(visible(&all, &[]), BTreeSet::from([merged.clone()]));
+        // Merged from an earlier page, it still hides the compacts it replaced.
+        assert_eq!(
+            visible(&[w1.clone(), first.clone()], std::slice::from_ref(&merged)),
+            BTreeSet::new()
+        );
+        let objects: Vec<Object> = all
+            .iter()
+            .map(|key| Object {
+                key: key.clone(),
+                size: 0,
+                last_modified: None,
+            })
+            .collect();
+        let (valid, uncovered) = covering(&objects);
+        assert!(uncovered.is_empty());
+        let covers = |key: &String| {
+            let mut keys = valid.iter().find(|(c, _)| c == key).unwrap().1.clone();
+            keys.sort();
+            keys
+        };
+        assert_eq!(covers(&first), vec![w1.clone(), w2.clone()]);
+        assert_eq!(covers(&second), vec![w3.clone()]);
+        let mut replaced = vec![first.clone(), second.clone()];
+        replaced.sort();
+        assert_eq!(covers(&merged), replaced);
+        // Day-folder (operational) compacts keep the old rule: compacts never hide compacts.
+        let day = "r/year=2027/month=01/day=15/";
+        let d1 = compact_key(day, 100, 100, std::slice::from_ref(&w1), 1);
+        let d2 = compact_key(day, 100, 100, std::slice::from_ref(&d1), 1);
+        assert_eq!(
+            visible(&[d1.clone(), d2.clone()], &[]),
+            BTreeSet::from([d1, d2])
+        );
+    }
+
+    #[test]
+    fn names_source_matches_a_compacts_tags() {
+        let hour = "r/year=2027/month=01/day=15/hour=08/";
+        let w1 = format!("{hour}window=100-160-x-n1.parquet");
+        let w2 = format!("{hour}window=160-220-x-n1.parquet");
+        let key = compact_key(hour, 100, 160, std::slice::from_ref(&w1), 1);
+        assert!(names_source(&key, &w1));
+        assert!(!names_source(&key, &w2));
+        assert!(!names_source(&w1, &w1));
+    }
+
+    #[test]
+    fn a_32_bit_tag_collision_does_not_cover_the_wrong_window() {
+        let hour = "r/year=2027/month=01/day=15/hour=08/";
+        let first = format!("{hour}window=38709-38769-x-n1.parquet");
+        let collision = format!("{hour}window=79429-79489-x-n1.parquet");
+        assert_eq!(
+            compute_common::crypto::fnv1a32(file_name(&first).bytes()),
+            compute_common::crypto::fnv1a32(file_name(&collision).bytes())
+        );
+        assert_ne!(
+            compute_common::crypto::fnv1a64(file_name(&first).bytes()),
+            compute_common::crypto::fnv1a64(file_name(&collision).bytes())
+        );
+
+        let compact = compact_key(hour, 38709, 38769, std::slice::from_ref(&first), 1);
+        let coverage = classify(&[compact, first.clone(), collision.clone()]);
+
+        assert_eq!(coverage.read, vec![collision]);
+    }
+
+    #[test]
+    fn new_compacts_write_sixteen_hex_digit_tags() {
+        let hour = "r/year=2027/month=01/day=15/hour=08/";
+        let window = format!("{hour}window=100-160-x-n1.parquet");
+        let key = compact_key(hour, 100, 160, std::slice::from_ref(&window), 1);
+        let tags = file_name(&key)
+            .strip_suffix(".parquet")
+            .unwrap()
+            .rsplit('-')
+            .next()
+            .unwrap();
+
+        assert_eq!(tags.len(), 16);
+    }
+
+    #[test]
+    fn legacy_eight_hex_digit_tags_remain_readable() {
+        let hour = "r/year=2027/month=01/day=15/hour=08/";
+        let window = format!("{hour}window=100-160-x-n1.parquet");
+        let legacy = compute_common::crypto::fnv1a32(file_name(&window).bytes());
+        let compact = format!("{hour}compact=100-160-c1-n1-{legacy:08x}.parquet");
+
+        assert!(names_source(&compact, &window));
+    }
+
+    #[test]
+    fn overflowing_source_count_is_not_a_valid_tagged_compact() {
+        let key = format!(
+            "compact=100-160-c1152921504606846977-n1-{}.parquet",
+            "0".repeat(16)
+        );
+
+        assert_eq!(parse_compact_name(&key), None);
+    }
+
+    mod open_day_tests {
+        use super::*;
+        use crate::{
+            admin::{FosRequest, FosResponse, Record, Service},
+            setup::SetupStores,
+            shell::{CoreCacheEntry, CoreCacheError, KvPage, Runtime},
+        };
+        use std::{
+            cell::{Cell, RefCell},
+            collections::BTreeMap,
+            time::Instant,
+        };
+
+        struct OpenDayRt {
+            now: Cell<u64>,
+            remaining: Cell<u32>,
+            heap_mib: Cell<Option<u32>>,
+            linear_memory_high_water_bytes: Cell<Option<u64>>,
+            kv: RefCell<BTreeMap<String, (u64, Value)>>,
+            bucket: RefCell<BTreeMap<String, Vec<u8>>>,
+        }
+
+        impl OpenDayRt {
+            fn new(now: u64) -> Self {
+                Self {
+                    now: Cell::new(now),
+                    remaining: Cell::new(200),
+                    heap_mib: Cell::new(None),
+                    linear_memory_high_water_bytes: Cell::new(None),
+                    kv: RefCell::new(BTreeMap::new()),
+                    bucket: RefCell::new(BTreeMap::new()),
+                }
+            }
+        }
+
+        impl SetupStores for OpenDayRt {
+            fn config_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn secret_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                Ok(true)
+            }
+        }
+
+        impl Runtime for OpenDayRt {
+            fn config(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn secret(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(Some("tok".into()))
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                Ok([0; 32])
+            }
+            fn now(&self) -> u64 {
+                self.now.get()
+            }
+            fn checks(&self, _: bool) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn versions(&self) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                None
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                None
+            }
+            fn admin_remaining_calls(&self) -> u32 {
+                self.remaining.get()
+            }
+            fn heap_mib(&self) -> Option<u32> {
+                self.heap_mib.get()
+            }
+            fn linear_memory_high_water_bytes(&self) -> Option<u64> {
+                self.linear_memory_high_water_bytes.get()
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+                self.remaining.set(self.remaining.get().saturating_sub(1));
+                Ok(self.kv.borrow().get(key).map(|(g, v)| Record {
+                    generation: g.to_string(),
+                    value: v.clone(),
+                }))
+            }
+            fn admin_cas(
+                &self,
+                key: &str,
+                generation: Option<&str>,
+                value: &Value,
+            ) -> Result<bool, String> {
+                self.remaining.set(self.remaining.get().saturating_sub(1));
+                let mut kv = self.kv.borrow_mut();
+                let current = kv.get(key).map(|(g, _)| g.to_string());
+                if current.as_deref() != generation {
+                    return Ok(false);
+                }
+                let next = kv.get(key).map_or(1, |(g, _)| g + 1);
+                kv.insert(key.into(), (next, value.clone()));
+                Ok(true)
+            }
+            fn kv_delete(&self, key: &str) -> Result<(), String> {
+                self.remaining.set(self.remaining.get().saturating_sub(1));
+                self.kv.borrow_mut().remove(key);
+                Ok(())
+            }
+            fn core_cache_replace(
+                &self,
+                _: &str,
+                _: &[&str],
+                _: std::time::Duration,
+                _: &dyn Fn(Option<CoreCacheEntry>) -> CoreCacheEntry,
+            ) -> Result<(), CoreCacheError> {
+                unreachable!()
+            }
+            fn core_cache_lookup(&self, _: &str) -> Result<Option<CoreCacheEntry>, CoreCacheError> {
+                Ok(None)
+            }
+            fn kv_list(&self, _: &str, _: Option<&str>, _: u32) -> Result<KvPage, String> {
+                Ok(KvPage::default())
+            }
+            fn admin_fos(&self, request: FosRequest<'_>) -> Result<FosResponse, String> {
+                self.remaining.set(self.remaining.get().saturating_sub(1));
+                let ok = |body: Vec<u8>| {
+                    Ok(FosResponse {
+                        status: 200,
+                        body,
+                        cdn_cache: None,
+                        retry_after: None,
+                    })
+                };
+                if request.method == "GET" && request.query.contains("list-type=2") {
+                    let prefix = url::form_urlencoded::parse(request.query.as_bytes())
+                        .find(|(k, _)| k == "prefix")
+                        .map(|(_, v)| v.into_owned())
+                        .unwrap_or_default();
+                    let mut xml =
+                        String::from("<ListBucketResult><IsTruncated>false</IsTruncated>");
+                    for (k, v) in self.bucket.borrow().iter() {
+                        if k.starts_with(&prefix) {
+                            xml.push_str(&format!(
+                                "<Contents><Key>{k}</Key><Size>{}</Size></Contents>",
+                                v.len()
+                            ));
+                        }
+                    }
+                    xml.push_str("</ListBucketResult>");
+                    return ok(xml.into_bytes());
+                }
+                if request.method == "PUT" {
+                    self.bucket
+                        .borrow_mut()
+                        .insert(request.key.to_owned(), request.body);
+                    return ok(Vec::new());
+                }
+                if request.method == "POST" && request.query == "delete" {
+                    let xml = String::from_utf8(request.body).unwrap();
+                    let mut out = String::from("<DeleteResult>");
+                    for part in xml.split("<Key>").skip(1) {
+                        let key = part.split("</Key>").next().unwrap();
+                        self.bucket.borrow_mut().remove(key);
+                        out.push_str(&format!("<Deleted><Key>{key}</Key></Deleted>"));
+                    }
+                    out.push_str("</DeleteResult>");
+                    return ok(out.into_bytes());
+                }
+                Err(format!(
+                    "unexpected fos {} {}",
+                    request.method, request.query
+                ))
+            }
+            fn admin_cdn_get(
+                &self,
+                _: &str,
+                key: &str,
+                _: &str,
+                _: usize,
+                _: std::time::Duration,
+            ) -> Result<FosResponse, String> {
+                self.remaining.set(self.remaining.get().saturating_sub(1));
+                Ok(match self.bucket.borrow().get(key) {
+                    Some(body) => FosResponse {
+                        status: 200,
+                        body: body.clone(),
+                        cdn_cache: None,
+                        retry_after: None,
+                    },
+                    None => FosResponse {
+                        status: 404,
+                        body: Vec::new(),
+                        cdn_cache: None,
+                        retry_after: None,
+                    },
+                })
+            }
+        }
+
+        fn test_service() -> Service {
+            serde_json::from_value(json!({
+                "service_id": "svc", "name": "n", "status": "active", "created_at": 0, "updated_at": 0,
+                "config_version": 1, "logging_enabled": true, "logging_endpoint_name": "e",
+                "log_period": 60, "sample_rate": 1, "edge_only": false, "custom_condition": "",
+                "fos_bucket": "b", "fos_prefix": "", "fos_region": "us-east-1", "fos_endpoint": "x",
+                "log_fields": [], "field_limits": {}, "fastly_token_ref": "t",
+                "fos_access_key_ref": "ak", "fos_secret_key_ref": "sk", "owner": "o",
+                "bucket_adopted": false, "bucket_checked": false, "last_activated_version": null,
+                "last_reconcile": null, "pending_job_id": null,
+                "compaction": {"mode": "size_target", "size_target_mb": 64},
+                "rum": {"enabled": false}
+            }))
+            .unwrap()
+        }
+
+        fn seed_state_checked_other_kinds(rt: &OpenDayRt, today: i64, now: u64) {
+            let mut done = serde_json::Map::new();
+            let mut checked = serde_json::Map::new();
+            for k in LogKind::ALL {
+                if k != LogKind::ApiTelemetry {
+                    done.insert(k.as_str().into(), json!(today - 1));
+                    for d in (today - 2)..=today {
+                        checked.insert(format!("{}:{}", k.as_str(), day_label(d)), json!(now));
+                    }
+                } else {
+                    done.insert(k.as_str().into(), json!(today - 1));
+                }
+            }
+            rt.kv.borrow_mut().insert(
+                STATE_KEY.into(),
+                (1, json!({"done": done, "checked": checked})),
+            );
+        }
+
+        fn put_api_window(rt: &OpenDayRt, day: i64, start_min: u64, tag_id: usize) -> String {
+            let folder = day_folder_of(day);
+            let ts_ms = (start_min * 60_000) as i64;
+            let key = format!(
+                "processed/ops/api_telemetry/{folder}hour=00/window={start_min}-{}-t{tag_id:03}-n1.parquet",
+                start_min + 1
+            );
+            let row = json!({
+                "timestamp": ts_ms,
+                "event_id": format!("ev-{tag_id}"),
+                "service_id": "svc",
+                "severity": "info",
+                "method": "GET",
+                "status_code": 200
+            });
+            let bytes = schema::to_parquet(LogKind::ApiTelemetry, &[row]).unwrap();
+            rt.bucket.borrow_mut().insert(key.clone(), bytes);
+            key
+        }
+
+        #[test]
+        fn open_day_skips_under_24_old_windows_and_young_windows() {
+            let day = 20_000i64;
+            let now = (day * DAY_S + 8 * 3600) as u64;
+            let rt = OpenDayRt::new(now);
+            seed_state_checked_other_kinds(&rt, day, now);
+            let base_min = (day * DAY_S) as u64 / 60;
+            for i in 0..23 {
+                put_api_window(&rt, day, base_min + i * 2, i as usize);
+            }
+            // Add 5 young windows (< 5m old) so total >= 24, but old windows == 23 < 24.
+            let recent_min = now / 60 - 2;
+            for j in 0..5 {
+                put_api_window(&rt, day, recent_min, 100 + j);
+            }
+
+            let svc = test_service();
+            let store = Store {
+                runtime: &rt,
+                service: &svc,
+                access_key: "ak".into(),
+                secret_key: "sk".into(),
+                started: Instant::now(),
+                vcpu_start: 0,
+            };
+            let report = log_compact(&store, "ck", &OperationalLogSettings::default(), 3).unwrap();
+            assert_eq!(report.chunks, 0);
+            assert!(rt.bucket.borrow().keys().all(|k| !k.contains("/compact=")));
+            let state: State = serde_json::from_value(rt.kv.borrow()[STATE_KEY].1.clone()).unwrap();
+            assert_eq!(state.done.get("api_telemetry"), Some(&(day - 1)));
+        }
+
+        #[test]
+        fn open_day_compacts_24_old_windows_without_advancing_done_and_respects_cooldown() {
+            let day = 20_000i64;
+            let now = (day * DAY_S + 8 * 3600) as u64;
+            let rt = OpenDayRt::new(now);
+            seed_state_checked_other_kinds(&rt, day, now);
+            let base_min = (day * DAY_S) as u64 / 60;
+            // 25 old windows (>5m old) and 2 young windows (<5m old)
+            for i in 0..25 {
+                put_api_window(&rt, day, base_min + i * 2, i as usize);
+            }
+            let recent_min = now / 60 - 2;
+            for j in 0..2 {
+                put_api_window(&rt, day, recent_min, 100 + j);
+            }
+
+            let svc = test_service();
+            let store = Store {
+                runtime: &rt,
+                service: &svc,
+                access_key: "ak".into(),
+                secret_key: "sk".into(),
+                started: Instant::now(),
+                vcpu_start: 0,
+            };
+            let report = log_compact(&store, "ck", &OperationalLogSettings::default(), 3).unwrap();
+            assert_eq!(report.chunks, 1);
+            assert_eq!(report.sources, 24);
+            let state: State = serde_json::from_value(rt.kv.borrow()[STATE_KEY].1.clone()).unwrap();
+            assert_eq!(
+                state.done.get("api_telemetry"),
+                Some(&(day - 1)),
+                "open-day compaction must not advance state.done"
+            );
+
+            // Young windows + 1 leftover old window remain; immediate re-run hits 15m cooldown.
+            rt.remaining.set(200);
+            let calls_before = rt.remaining.get();
+            let second = log_compact(&store, "ck", &OperationalLogSettings::default(), 3).unwrap();
+            assert_eq!(second.chunks, 0);
+            assert_eq!(
+                calls_before - rt.remaining.get(),
+                1,
+                "cooldown skips open-day LIST within 15 minutes (only reads state)"
+            );
+        }
+
+        #[test]
+        fn log_compact_preserves_caller_reserve_including_final_state_cas() {
+            let day = 20_000i64;
+            let now = (day * DAY_S + 8 * 3600) as u64;
+            let rt = OpenDayRt::new(now);
+            rt.remaining.set(32);
+            seed_state_checked_other_kinds(&rt, day, now);
+            let base_min = (day * DAY_S) as u64 / 60;
+            for i in 0..30 {
+                put_api_window(&rt, day, base_min + i * 2, i as usize);
+            }
+            let svc = test_service();
+            let store = Store {
+                runtime: &rt,
+                service: &svc,
+                access_key: "ak".into(),
+                secret_key: "sk".into(),
+                started: Instant::now(),
+                vcpu_start: 0,
+            };
+            let report = log_compact(&store, "ck", &OperationalLogSettings::default(), 5).unwrap();
+            assert!(
+                report.backend_calls <= 28,
+                "expected <= 28 backend calls, got {}",
+                report.backend_calls
+            );
+            assert!(
+                rt.remaining.get() >= 4,
+                "expected >= 4 remaining calls for caller reserve, got {}",
+                rt.remaining.get()
+            );
+        }
+
+        #[test]
+        fn log_compact_stops_when_linear_memory_high_water_crosses_limit() {
+            let day = 20_000i64;
+            let now = (day * DAY_S + 8 * 3600) as u64;
+            let rt = OpenDayRt::new(now);
+            seed_state_checked_other_kinds(&rt, day, now);
+            let base_min = (day * DAY_S) as u64 / 60;
+            for i in 0..25 {
+                put_api_window(&rt, day, base_min + i * 2, i as usize);
+            }
+            rt.heap_mib.set(Some(60));
+            rt.linear_memory_high_water_bytes
+                .set(Some(LINEAR_MEMORY_STOP_BYTES));
+            let svc = test_service();
+            let store = Store {
+                runtime: &rt,
+                service: &svc,
+                access_key: "ak".into(),
+                secret_key: "sk".into(),
+                started: Instant::now(),
+                vcpu_start: 0,
+            };
+            let report = log_compact(&store, "ck", &OperationalLogSettings::default(), 3).unwrap();
+            assert_eq!(report.stopped, Some("heap"));
+            assert!(report.more_pending);
+            assert_eq!(report.chunks, 0);
+        }
+
+        #[test]
+        fn log_compact_verifies_existing_compact_row_count_and_rejects_mismatch() {
+            let day = 20_000i64;
+            let now = (day * DAY_S + 8 * 3600) as u64;
+            let rt = OpenDayRt::new(now);
+            seed_state_checked_other_kinds(&rt, day, now);
+            let folder = day_folder_of(day);
+            let base_min = (day * DAY_S) as u64 / 60;
+            let w1 = put_api_window(&rt, day, base_min, 0);
+            let w2 = put_api_window(&rt, day, base_min + 2, 1);
+            let prefix = format!("processed/ops/api_telemetry/{folder}");
+            let bad_key = compact_key(&prefix, base_min, base_min + 2, &[w1, w2], 99);
+            let row = json!({
+                "timestamp": (base_min * 60_000) as i64,
+                "event_id": "ev-only-1",
+                "service_id": "svc",
+                "severity": "info",
+                "method": "GET",
+                "status_code": 200
+            });
+            let bytes = schema::to_parquet(LogKind::ApiTelemetry, &[row]).unwrap();
+            rt.bucket.borrow_mut().insert(bad_key.clone(), bytes);
+
+            let svc = test_service();
+            let store = Store {
+                runtime: &rt,
+                service: &svc,
+                access_key: "ak".into(),
+                secret_key: "sk".into(),
+                started: Instant::now(),
+                vcpu_start: 0,
+            };
+            let report = log_compact(&store, "ck", &OperationalLogSettings::default(), 3).unwrap();
+            assert!(
+                report
+                    .errors
+                    .iter()
+                    .any(|e| e == &format!("compact_rows_mismatch:{bad_key}")),
+                "expected compact_rows_mismatch, got {:?}",
+                report.errors
+            );
+        }
+    }
+}

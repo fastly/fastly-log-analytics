@@ -1,5 +1,4 @@
 import datetime
-import json
 import os
 import re
 import shutil
@@ -28,7 +27,7 @@ from backend.core.fastly.client import (
     get_active_version,
     get_generated_vcl,
     is_mock_mode,
-    list_s3_endpoints,
+    list_log_endpoints,
     load_vcl,
     parse_period,
     region_endpoint,
@@ -58,26 +57,6 @@ __all__ = [
     "render_vcl_sigv4_signing_block",
     "validate_rum_custom_condition",
 ]
-
-SESSION_COOKIE_ALLOWLIST: tuple[str, ...] = (
-    "sessionid",
-    "PHPSESSID",
-    "JSESSIONID",
-    "ASP.NET_SessionId",
-    "connect.sid",
-    "session",
-    "sid",
-)
-
-
-def _session_cookie_hash_vcl() -> str:
-    """Return the VCL expression that hashes the first-present session cookie."""
-    sel = '""'
-    for name in reversed(SESSION_COOKIE_ALLOWLIST):
-        sf = f'subfield(req.http.Cookie, "{name}", ";")'
-        sel = f'if({sf} != "", digest.hash_sha256({sf}), {sel})'
-    return sel
-
 
 EDGE_DATA_MAPPING = {
     "host": "req.http.Host",
@@ -115,7 +94,6 @@ EDGE_DATA_MAPPING = {
     "del_rate": 'if(client.socket.tcpi_delivery_rate > 0, "" + client.socket.tcpi_delivery_rate, "null")',
     "data_segs": 'if(client.socket.tcpi_data_segs_out > 0, "" + client.socket.tcpi_data_segs_out, "null")',
     "tls_csha": "tls.client.ciphers_list_sha",
-    "cookie_session": _session_cookie_hash_vcl(),
 }
 
 _SCRUB_HEADERS = (
@@ -144,6 +122,9 @@ _SCRUB_HEADERS = (
     "X-Edge-Score-Set-Cookie",
     "X-Edge-Prev-Anchor",
     "x-sigsci-skip-inspection-once",
+    "x-req-id",
+    "x-skip-rum-logging",
+    "X-FOS-Request",
 )
 
 
@@ -171,7 +152,10 @@ def get_capture_vcl_statements(log_fields_config: dict | None) -> list[str]:
 
     required = set(get_required_edge_headers(log_fields_config)) - {"ip"}
     group_l = "L" in (log_fields_config.get("groups") or [])
-    limits = log_fields_config.get("field_limits") or {}
+    raw_limits = log_fields_config.get("field_limits")
+    if raw_limits is not None and not isinstance(raw_limits, dict):
+        raise ValueError("field_limits must be a dict")
+    limits = raw_limits or {}
     custom_edge = [
         cf for cf in _resolve_enabled_custom_fields(log_fields_config) if cf.get("collection_stage", "edge") == "edge"
     ]
@@ -187,13 +171,23 @@ def get_capture_vcl_statements(log_fields_config: dict | None) -> list[str]:
         if key in EDGE_DATA_MAPPING:
             expr = EDGE_DATA_MAPPING[key]
             if key in ("ua", "referer"):
-                expr = f"substr({expr}, 0, {limits.get(key, 1000)})"
+                raw_limit = limits.get(key, 1000)
+                if raw_limit is None:
+                    raw_limit = 1000
+                if isinstance(raw_limit, bool):
+                    raise ValueError(f"field_limits[{key!r}] must be an integer, got bool")
+                try:
+                    limit = int(raw_limit)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"field_limits[{key!r}] must be an integer, got {raw_limit!r}") from exc
+                expr = f"substr({expr}, 0, {limit})"
             lines.append(f"set req.http.x-fos-edge-data:{key} = {expr};")
 
     for cf in custom_edge:
         lines.append(f"set req.http.x-fos-edge-data:{cf['name']} = {cf['vcl_log_expression']};")
 
-    if group_l:
+    # The request ID is also wanted on its own: RUM turns on `rid` without the rest of group L.
+    if group_l or "rid" in lf.resolve_enabled_fields(log_fields_config):
         lines.append("set req.http.x-req-id = randomstr(8);")
 
     return lines
@@ -255,6 +249,13 @@ def generate_capture_vcl(
             scrub_lines.append(f"    {line}")
         scrub_lines.append("  }")
 
+    enabled_fields = lf.resolve_enabled_fields(log_fields_config)
+    traceparent_enabled = bool({"trace_id", "span_id"} & enabled_fields)
+    traceparent_vcl = vcl_utils.generate_traceparent_vcl() if traceparent_enabled else None
+
+    if traceparent_vcl is not None:
+        scrub_lines.extend(f"  {line}" for line in traceparent_vcl["recv"].splitlines() if line.strip())
+
     for statement in get_capture_vcl_statements(log_fields_config):
         scrub_lines.append(f"  {statement}")
 
@@ -267,9 +268,17 @@ def generate_capture_vcl(
         scrub_lines.append("  }")
 
     if scoring_enabled:
-        from backend.provision.session_scoring_orchestrator import SCORING_BACKEND_VCL_NAME, resolve_exclude_url_regex
+        from backend.core.vcl_generator import validate_url_exclusion_regex
+        from backend.provision.session_scoring_orchestrator import (
+            SCORING_BACKEND_VCL_NAME,
+            _assert_vcl_string_safe,
+            resolve_exclude_url_regex,
+        )
 
+        if scoring_exclude_url_regex is not None:
+            validate_url_exclusion_regex(scoring_exclude_url_regex)
         effective_regex = resolve_exclude_url_regex(scoring_exclude_url_regex)
+        _assert_vcl_string_safe(effective_regex, field="scoring_exclude_url_regex", allow_backslash=True)
         scrub_lines.extend(
             [
                 "  # Section 4: Session Scoring (vcl_recv)",
@@ -342,6 +351,9 @@ def generate_capture_vcl(
 
     miss_vcl = base_unset + _group_l_timing("origin") if group_l else base_unset
     pass_vcl = base_unset + _group_l_timing("PASS") if group_l else base_unset
+    if traceparent_vcl is not None:
+        miss_vcl = miss_vcl + "\n" + traceparent_vcl["miss"]
+        pass_vcl = pass_vcl + "\n" + traceparent_vcl["pass"]
     snippets: dict[str, str] = {"recv": recv_vcl, "miss": miss_vcl, "pass": pass_vcl}
 
     if "ip" in raw_required:
@@ -441,7 +453,7 @@ def generate_capture_vcl(
             _m_stats = (("ifsz", "[0-9]+"), ("ofsz", "[0-9]+"), ("ifmt", "[a-zA-Z0-9]+"), ("ofmt", "[a-zA-Z0-9]+"))
             _m_hdrs = tuple(f"x-fos-io-{s}" for s, _ in _m_stats)
             _m_promote = "\n".join(
-                f'if (req.http.{h} == "" && resp.http.{h} != "") {{ set req.http.{h} = resp.http.{h}; }}'
+                f'if ((!req.http.{h} || req.http.{h} == "") && resp.http.{h} != "") {{ set req.http.{h} = resp.http.{h}; }}'
                 for h in _m_hdrs
             )
             _m_extract = "\n".join(
@@ -457,8 +469,14 @@ def generate_capture_vcl(
             deliver_lines.append(
                 "# [group-M] Extract IO metrics from Fastly-Io-Transform-Stats\n"
                 f"{_m_promote}\n"
-                'if (resp.http.Fastly-Io-Transform-Stats != "") {\n'
+                'if (!req.http.x-fos-edge-data:io && resp.http.Fastly-Io-Transform-Stats != "") {\n'
                 f"{_m_extract}\n"
+                '  if ((!req.http.x-fos-io-ifmt || req.http.x-fos-io-ifmt == "") && resp.http.Fastly-Io-Transform-Stats ~ "dc_fmt=") {\n'
+                '    set req.http.x-fos-io-ifmt = regsub(resp.http.Fastly-Io-Transform-Stats, ".*dc_fmt=([a-z0-9]+).*", "\\1");\n'
+                "  }\n"
+                "}\n"
+                'if ((!req.http.x-fos-io-ifmt || req.http.x-fos-io-ifmt == "") && resp.http.Fastly-Io-Info ~ "ifmt=") {\n'
+                '  set req.http.x-fos-io-ifmt = regsub(resp.http.Fastly-Io-Info, ".*ifmt=([a-zA-Z0-9]+).*", "\\1");\n'
                 "}\n"
                 'if (req.http.x-is-cluster-fetch != "1") {\n'
                 f"{_m_unset}\n"
@@ -622,8 +640,6 @@ def ensure_cdn_service(
     if not logging_service_id:
         raise ValueError("logging_service_id or service_id must be provided in config.")
 
-    config_path = _svcconfig.config_path(logging_service_id)
-
     def _merge_inputs(disk_cfg: dict) -> None:
         disk_cfg.update(cfg)
         disk_cfg["fos_access_key_id"] = fos_access_key
@@ -636,34 +652,35 @@ def ensure_cdn_service(
             _svcconfig.save_config(logging_service_id, new_cfg)
 
     def _read_cdn_sid() -> tuple[dict, str]:
-        updated = json.loads(config_path.read_text())
+        updated = _svcconfig.load_config(logging_service_id) or {}
         return updated, updated.get("fos_proxy", {}).get("service_id") or updated.get("cdn_service_id", "")
 
-    try:
-        reconcile_cdn_service_state(
-            logging_service_id=logging_service_id,
-            token=token,
-            status_cb=status_cb,
-            activate=True,
-        )
-    except Exception:
-        if config_path.exists():
-            try:
-                _, cdn_sid = _read_cdn_sid()
-                if on_created and cdn_sid:
-                    on_created(cdn_sid)
-            except Exception:
-                pass
-        raise
+    creation_notified = False
+
+    def _created(service_id: str) -> None:
+        nonlocal creation_notified
+        if on_created and not creation_notified:
+            creation_notified = True
+            on_created(service_id)
+
+    reconciliation = reconcile_cdn_service_state(
+        logging_service_id=logging_service_id,
+        token=token,
+        status_cb=status_cb,
+        activate=True,
+        on_created=_created if on_created else None,
+    )
 
     updated_cfg, cdn_sid = _read_cdn_sid()
-    if on_created and cdn_sid:
-        on_created(cdn_sid)
+    if cdn_sid and reconciliation.created:
+        _created(cdn_sid)
 
     return {
         "id": cdn_sid,
         "name": updated_cfg.get("cdn_service_name") or f"Log Analysis CDN Service for {logging_service_id}",
+        "cdn_url": (updated_cfg.get("fos_proxy") or {}).get("domain") or updated_cfg.get("cdn_url", ""),
         "rate_limiting": account_has_rate_limiting(token, logging_service_id),
+        "created": reconciliation.created,
     }
 
 
@@ -692,7 +709,7 @@ def redeploy_cdn_vcl(cdn_service_id: str, token: str, rate_limiting: bool = True
         )
         is None
     ):
-        raise FileNotFoundError(_svcconfig.config_path(logging_service_id))
+        raise FileNotFoundError(f"Service config for {logging_service_id} not found")
 
     result = reconcile_cdn_service_state(
         logging_service_id=logging_service_id, token=token, status_cb=status_cb, activate=True
@@ -760,7 +777,7 @@ def remove_logging_endpoint(
         return
     ok(f"Active version: {active_ver}")
 
-    existing = list_s3_endpoints(service_id, active_ver, token)
+    existing = list_log_endpoints(service_id, active_ver, token)
     eps_list = []
     if remove_logging:
         eps_list.extend(["Fastly Log Analytics", "Fastly Object Storage Logs", endpoint_name])
@@ -809,12 +826,13 @@ def remove_logging_endpoint(
 
         for ep in endpoints_to_delete:
             info(f"Removing '{_c(BOLD, ep)}' from draft…")
-            if _delete_draft_resource("logging/s3", ep):
+            if _delete_draft_resource("logging/fos", ep):
                 ok(f"Logging endpoint '{ep}' removed from draft")
 
         info("Removing VCL snippets…")
         owned_exact: set[str] = set()
         if remove_logging:
+            owned_exact.add("Fastly Log Analysis Reset Client IP")
             owned_exact.update(scoring_snippet_names())
             owned_exact.update(cmcd_snippet_names())
         if remove_rum:
@@ -876,15 +894,44 @@ def remove_logging_endpoint(
 
 
 def update_logging_endpoint(cfg: dict, token: str):
-    """Safely update the log configuration of an existing FOS endpoint using the declarative reconciler."""
+    """Safely update the log configuration of an existing FOS endpoint using the transactional reconciler."""
     service_id = cfg["logging_service_id"]
-    endpoint_name = cfg.get("provisioning", {}).get("endpoint_name", "Fastly Object Storage Logs")
+    endpoint_name = cfg.get("endpoint_name") or (cfg.get("provisioning") or {}).get(
+        "endpoint_name", "Fastly Object Storage Logs"
+    )
     sample_rate, edge_only, period, path = (
         cfg.get("sample_rate"),
         cfg.get("edge_only"),
         cfg.get("log_period"),
         cfg.get("fos_path"),
     )
+    if period is not None:
+        if isinstance(period, bool) or not (1 <= int(period) <= 3600):
+            raise ValueError("Rotation period must be between 1 and 3600 seconds")
+    custom_condition_req = (
+        cfg["custom_condition"]
+        if "custom_condition" in cfg
+        else (cfg.get("provisioning") or {}).get("custom_condition")
+        if isinstance(cfg.get("provisioning"), dict) and "custom_condition" in cfg["provisioning"]
+        else None
+    )
+    if custom_condition_req is not None:
+        from backend.core.catalog import validate_vcl_custom_condition
+
+        cond_err = validate_vcl_custom_condition(custom_condition_req, field_name="custom_condition")
+        if cond_err:
+            raise ValueError(cond_err)
+    if isinstance(cfg.get("log_fields"), dict):
+        from backend.core.catalog import _is_system_field, validate_vcl_log_expression
+
+        for cf in cfg["log_fields"].get("custom_fields") or []:
+            if isinstance(cf, dict) and not _is_system_field(str(cf.get("name", ""))):
+                expr_errs = validate_vcl_log_expression(
+                    str(cf.get("vcl_log_expression") or ""),
+                    field_name=f"custom_fields[{cf.get('name', '?')}].vcl_log_expression",
+                )
+                if expr_errs:
+                    raise ValueError("; ".join(expr_errs))
     total_steps = 5
     yield {"type": "progress", "current": 0, "total": total_steps}
 
@@ -897,6 +944,12 @@ def update_logging_endpoint(cfg: dict, token: str):
         raise RuntimeError(f"Service config for {service_id} not found: {e}")
     if service_cfg is None:
         raise RuntimeError(f"Service config for {service_id} is empty or None")
+
+    detected_rl: bool | None = None
+    try:
+        detected_rl = account_has_rate_limiting(token, service_id)
+    except Exception:
+        detected_rl = None
 
     cmcd_enabled_req, cmcd_mode_req, cmcd_version_req = (
         cfg.get("cmcd_enabled"),
@@ -938,8 +991,18 @@ def update_logging_endpoint(cfg: dict, token: str):
             prov["edge_only"] = bool(edge_only)
         if period is not None:
             target["log_period"] = int(period)
+            target["fos_prefix"] = ""
+            if "cron_sync" in prov and isinstance(prov["cron_sync"], dict):
+                if int(period) < 60:
+                    prov["cron_sync"]["interval_seconds"] = int(period)
+                    prov["cron_sync"].pop("interval_mins", None)
+                else:
+                    prov["cron_sync"]["interval_mins"] = max(1, int(period) // 60)
+                    prov["cron_sync"].pop("interval_seconds", None)
         if endpoint_name is not None:
             prov["endpoint_name"] = endpoint_name
+        if custom_condition_req is not None:
+            prov["custom_condition"] = str(custom_condition_req).strip()
         if cfg.get("log_fields") is not None:
             incoming_lf = dict(cfg["log_fields"])
             if not incoming_lf.get("custom_fields"):
@@ -947,39 +1010,38 @@ def update_logging_endpoint(cfg: dict, token: str):
                 if existing_custom:
                     incoming_lf["custom_fields"] = list(existing_custom)
             target["log_fields"] = incoming_lf
+        if detected_rl is not None:
+            prov["rate_limiting"] = detected_rl
 
         reconcile_cfg_system_custom_fields(target)
         if path is not None:
             target["fos_path"] = path
 
-    if _svcconfig.mutate_config(service_id, _apply_requested_changes) is None:
-        raise RuntimeError(f"Service config for {service_id} is empty or None")
-
-    try:
-        detected_rl = account_has_rate_limiting(token, service_id)
-        current_rl = ((_svcconfig.load_config(service_id) or {}).get("provisioning") or {}).get("rate_limiting")
-        if detected_rl is not None and current_rl != detected_rl:
-            _svcconfig.mutate_config(
-                service_id,
-                lambda target: target.setdefault("provisioning", {}).__setitem__("rate_limiting", detected_rl),
-            )
-            msg = (
-                "ℹ️ Edge rate limiting is now available on this account — redeploy the CDN service to enable it."
-                if detected_rl
-                else "ℹ️ Edge rate limiting is not available on this account."
-            )
-            yield {"type": "status", "message": msg}
-    except Exception:
-        pass
+    current_rl = (service_cfg.get("provisioning") or {}).get("rate_limiting")
+    if detected_rl is not None and current_rl != detected_rl:
+        msg = (
+            "ℹ️ Edge rate limiting is now available on this account — redeploy the CDN service to enable it."
+            if detected_rl
+            else "ℹ️ Edge rate limiting is not available on this account."
+        )
+        yield {"type": "status", "message": msg}
 
     yield {"type": "progress", "current": 1, "total": total_steps}
 
     from backend.provision.cli import run_with_events
-    from backend.provision.declarative.reconciler import reconcile_vcl_state
+    from backend.provision.declarative.reconciler import transactional_vcl_reconcile
 
     yield {"type": "status", "message": f"🔍 Starting declarative reconciliation for service {service_id}..."}
     try:
-        result = yield from run_with_events(reconcile_vcl_state, service_id, token, dry_run=False)
+        result = yield from run_with_events(
+            transactional_vcl_reconcile,
+            service_id,
+            token,
+            _apply_requested_changes,
+            prefer_deployed_snapshot=True,
+            dry_run=False,
+            activate=True,
+        )
         if result.error:
             raise RuntimeError(result.error)
 
@@ -1054,6 +1116,19 @@ def _fastly_api_request(method: str, path: str, *, token: str, json_data: Any = 
         raise RuntimeError(f"Fastly API error during {step}: {exc}") from exc
 
 
+_REMOTE_FRONTEND_DELIVER_SNIPPET_NAME = "fla_remote_frontend_strip_headers"
+_REMOTE_FRONTEND_DELIVER_SNIPPET = """\
+unset resp.http.X-Service-Id;
+unset resp.http.X-FOS-Bucket;
+unset resp.http.X-FOS-Bucket-Name;
+unset resp.http.X-Upstream-Host;
+unset resp.http.X-Backend-Host;
+unset resp.http.X-Edgecompute-Host;
+unset resp.http.Server;
+unset resp.http.X-Powered-By;
+"""
+
+
 def deploy_remote_frontend(
     service_name: str,
     domain_name: str,
@@ -1064,6 +1139,18 @@ def deploy_remote_frontend(
     override_host: str | None = None,
 ) -> dict[str, Any]:
     """Deploy a remote frontend service to Fastly."""
+    from backend.provision.opaque_names import (
+        MAX_COLLISION_ATTEMPTS,
+        generate_opaque_cdn_prefix,
+        is_domain_collision_error,
+    )
+
+    cleaned_domain = (domain_name or "").strip()
+    system_generated_domain = not cleaned_domain
+    effective_domain = (
+        f"{generate_opaque_cdn_prefix()}.global.ssl.fastly.net" if system_generated_domain else cleaned_domain
+    )
+
     service_data = _fastly_api_request(
         "POST", "/service", token=token, json_data={"name": service_name, "type": "vcl"}, step="Create Service"
     )
@@ -1078,20 +1165,29 @@ def deploy_remote_frontend(
     if version is None:
         raise RuntimeError("Failed to retrieve version number from response during Verify Draft Version")
 
-    _fastly_api_request(
-        "POST",
-        f"/service/{service_id}/version/{version}/domain",
-        token=token,
-        json_data={"name": domain_name},
-        step="Attach Domain",
-    )
+    attempts = MAX_COLLISION_ATTEMPTS if system_generated_domain else 1
+    for attempt in range(1, attempts + 1):
+        try:
+            _fastly_api_request(
+                "POST",
+                f"/service/{service_id}/version/{version}/domain",
+                token=token,
+                json_data={"name": effective_domain},
+                step="Attach Domain",
+            )
+            break
+        except RuntimeError as exc:
+            if system_generated_domain and attempt < attempts and is_domain_collision_error(exc):
+                effective_domain = f"{generate_opaque_cdn_prefix()}.global.ssl.fastly.net"
+                continue
+            raise
 
     backend_payload: dict[str, Any] = {
         "name": "gce_vm_origin",
         "address": origin_host,
         "port": origin_port,
         "use_ssl": use_ssl,
-        "ssl_check_cert": False,
+        "ssl_check_cert": True,
     }
     if override_host:
         backend_payload["override_host"] = override_host
@@ -1107,13 +1203,26 @@ def deploy_remote_frontend(
         step="Attach Backend Origin",
     )
     _fastly_api_request(
+        "POST",
+        f"/service/{service_id}/version/{version}/snippet",
+        token=token,
+        json_data={
+            "name": _REMOTE_FRONTEND_DELIVER_SNIPPET_NAME,
+            "type": "deliver",
+            "dynamic": 0,
+            "priority": 100,
+            "content": _REMOTE_FRONTEND_DELIVER_SNIPPET,
+        },
+        step="Attach Security Snippet",
+    )
+    _fastly_api_request(
         "PUT", f"/service/{service_id}/version/{version}/activate", token=token, step="Activate Version"
     )
 
     return {
         "service_id": service_id,
         "version": version,
-        "domain_name": domain_name,
+        "domain_name": effective_domain,
         "origin_host": origin_host,
     }
 

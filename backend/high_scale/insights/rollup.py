@@ -1,0 +1,385 @@
+"""Hourly per-batch rollup of request_facts that lets Insights baselines skip raw fact scans.
+
+``request_insight_hourly_v2`` holds one row per (hour, shape, batch, publication state, key values)
+with an exact request count. Each shape is the set of request fields some detections group or
+filter on. Rows keep ``batch_id`` and ``publication_state`` so readers apply the same publication
+fence as ``request_facts``: a rollup row is visible exactly when its source batch is.
+
+A detection reads the rollup only for baseline hours whose per-hour row count and batch checksum
+match ``request_facts`` (see :func:`covered_span`); every other hour, and the whole window, is
+read raw, so results stay identical to the raw-only query.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Iterable, Mapping
+from datetime import UTC, datetime
+
+from backend.high_scale._common import pk_range_or_expr, visible_fact_clauses
+from backend.high_scale.sampling import clickhouse_sample_weight_sql
+from backend.utils.date_utils import ceil_utc_hour, ensure_utc, floor_utc_hour
+
+from .sql_queries import (
+    COLUMNS,
+    Detection,
+    baseline_sample_stride,
+    build_pk_time_sample_clause,
+    window_sample_stride,
+)
+
+ROLLUP_BASE_TABLE = "request_insight_hourly_v2"
+ROLLUP_TABLE = "request_insight_hourly_v2_effective"
+
+# Every rollup key column, in table order. ``url`` and ``country`` are request_facts columns;
+# the rest are ``custom_fields`` keys stored as ``cf_<key>``.
+ROLLUP_FIELDS: tuple[str, ...] = (
+    "url",
+    "country",
+    "status",
+    "cache",
+    "transport",
+    "ost",
+    "p_type",
+    "method",
+    "c_type",
+    "c_speed",
+    "city",
+    "region",
+    "asn",
+    "ua",
+    "referer",
+    "waf_sig",
+)
+
+ROLLUP_SHAPES: dict[str, tuple[str, ...]] = {
+    "url_status": ("url", "status"),
+    "url_cache": ("url", "cache"),
+    "misc": ("cache", "transport", "ost", "p_type", "method", "c_type", "c_speed"),
+    "geo": ("country", "city", "region", "status"),
+    "asn": ("asn", "p_type"),
+    "ua": ("ua",),
+    "referer": ("referer",),
+    "waf": ("waf_sig",),
+}
+
+# Detections whose baseline only counts requests per key, so summing hourly counts is exact.
+ROLLUP_DETECTIONS: dict[str, str] = {
+    "error_spikes": "url_status",
+    "new_probe_urls": "url_status",
+    "cache_collapse": "url_cache",
+    "cacheability_regression": "url_cache",
+    "cache_hit_cliff": "misc",
+    "http3_fallback": "misc",
+    "origin_error_rate": "misc",
+    "proxy_surge": "misc",
+    "method_drift": "misc",
+    "connection_type_mix": "misc",
+    "new_country_traffic": "geo",
+    "city_surges": "geo",
+    "city_error_spikes": "geo",
+    "new_city_traffic": "geo",
+    "asn_concentration": "asn",
+    "new_asn_traffic": "asn",
+    "asn_hosting_shift": "asn",
+    "ua_monoculture": "ua",
+    "referer_monoculture": "referer",
+    "waf_signal_spikes": "waf",
+}
+
+_FACT_COLUMNS = frozenset({"url", "country"})
+_CF_KEY = re.compile(r"custom_fields\['([a-z0-9_]+)'\]")
+_NON_ROLLUP_SOURCES = re.compile(r"\b(custom_fields|event_timestamp|client_ip|cmcd|event_id|ingest_timestamp)\b")
+# Aggregates the rollup cannot reproduce: anything that is not a plain request count. ``avgIf`` is
+# allowed only over window rows, which are always read raw.
+_UNSAFE_AGGREGATE = re.compile(
+    r"\b(uniq\w*|quantile\w*|median\w*|avg\w*|min\w*|max\w*|any\w*|group\w*|arg\w*|stddev\w*|var\w*|top\w*)\s*\("
+)
+_WINDOW_AVG = re.compile(r"\bavgIf\((?:[^()]|\([^()]*\))*, is_w\)")
+# A sum is a request count only when it sums the weight ``n`` or an inner request count.
+_NON_WEIGHT_SUM = re.compile(r"\bsum(?:If)?\((?!n[,)]|sum)")
+
+
+def rollup_column(field: str) -> str:
+    return field if field in _FACT_COLUMNS else f"cf_{field}"
+
+
+def _source_expr(field: str) -> str:
+    if field == "url":
+        return "url"
+    if field == "country":
+        return "CAST(country AS String)"
+    return f"custom_fields['{field}']"
+
+
+def rollup_select_sql(where: str = "") -> str:
+    """The SELECT feeding the Insights hourly rollup (materialized view body and backfill source)."""
+    tuples = ", ".join(
+        "(" + ", ".join([f"'{shape}'"] + [_source_expr(f) if f in fields else "''" for f in ROLLUP_FIELDS]) + ")"
+        for shape, fields in ROLLUP_SHAPES.items()
+    )
+    keys = ", ".join(f"k.{i + 2} AS {rollup_column(f)}" for i, f in enumerate(ROLLUP_FIELDS))
+    group = ", ".join(rollup_column(f) for f in ROLLUP_FIELDS)
+    where_clause = f" WHERE {where}" if where else ""
+    sample_weight = clickhouse_sample_weight_sql().replace("custom_fields['sample_prob']", "sample_prob")
+    return (
+        f"SELECT service_id, bucket_start, k.1 AS shape, batch_id, publication_state, {keys}, "
+        f"sum(sample_weight) AS request_count, count() AS row_count "
+        "FROM (SELECT service_id, toStartOfHour(event_timestamp) AS bucket_start, batch_id, publication_state, "
+        f"custom_fields['sample_prob'] AS sample_prob, {sample_weight} AS sample_weight, "
+        f"[{tuples}] AS keys FROM request_facts{where_clause}) "
+        f"ARRAY JOIN keys AS k GROUP BY service_id, bucket_start, shape, batch_id, publication_state, {group}"
+    )
+
+
+ROLLUP_INSERT_COLUMNS = ", ".join(
+    ["service_id", "bucket_start", "shape", "batch_id", "publication_state"]
+    + [rollup_column(f) for f in ROLLUP_FIELDS]
+    + ["request_count", "row_count"]
+)
+
+
+def _to_rollup(expr: str) -> str:
+    return _CF_KEY.sub(lambda m: f"cf_{m.group(1)}", expr)
+
+
+def fields_read(detection: Detection) -> set[str]:
+    """Request fields a detection's base projection and filters read."""
+    fields: set[str] = set()
+    for column in detection.columns:
+        fields.update(_CF_KEY.findall(COLUMNS[column]))
+        if column in _FACT_COLUMNS:
+            fields.add(column)
+    for text in (detection.row_filter, detection.prewhere):
+        fields.update(_CF_KEY.findall(text))
+        fields.update(name for name in _FACT_COLUMNS if re.search(rf"\b{name}\b", text))
+    return fields
+
+
+def count_to_sum(sql: str) -> str:
+    """Rewrite request counts as sums of the per-row weight ``n`` (1 for raw rows, the hourly count otherwise)."""
+    return sql.replace("countIf(", "sumIf(n, ").replace("count()", "sum(n)")
+
+
+def rollup_problems(detection: Detection, shape: str) -> list[str]:
+    """Why ``detection`` cannot read ``shape`` exactly; empty when it can."""
+    problems: list[str] = []
+    if detection.window_only or not detection.needs_baseline:
+        problems.append("reads no baseline")
+    missing = fields_read(detection) - set(ROLLUP_SHAPES[shape])
+    if missing:
+        problems.append(f"fields {sorted(missing)} are not in shape {shape}")
+    for text in [COLUMNS[c] for c in detection.columns] + [detection.row_filter, detection.prewhere]:
+        if _NON_ROLLUP_SOURCES.search(_to_rollup(text)):
+            problems.append(f"reads a raw-only column: {text}")
+    body = _WINDOW_AVG.sub("", count_to_sum(detection.sql))
+    for pattern in (re.compile(r"\bcount\w*\s*\("), _UNSAFE_AGGREGATE, _NON_WEIGHT_SUM):
+        if bad := pattern.search(body):
+            problems.append(f"aggregate is not a request count: {bad.group(0)}")
+    return problems
+
+
+SAMPLED_ROLLUP_DETECTIONS: frozenset[str] = frozenset(
+    {"error_spikes", "ua_monoculture", "referer_monoculture", "waf_signal_spikes"}
+)
+
+
+def _rollup_hour_sample_clause_and_weight(
+    rollup_span: tuple[datetime, datetime] | None,
+    *,
+    sampled: bool,
+    baseline_hours: float,
+) -> tuple[str, str]:
+    """Build contiguous hour-bucket PK range predicates for long sampled rollup scans."""
+    if not sampled or baseline_hours < 72.0 or rollup_span is None:
+        return "", "request_count AS n"
+    start_ts = int(_utc(rollup_span[0]).timestamp())
+    end_ts = int(_utc(rollup_span[1]).timestamp())
+    total_h = (end_ts - start_ts) // 3600
+    if total_h < 72:
+        return "", "request_count AS n"
+    stride = 8 if total_h >= 336 else 4
+    sampled_h = max(1, total_h // stride)
+    n_win = min(14, sampled_h)
+    windows: list[tuple[int, int]] = []
+    for i in range(n_win):
+        slot_lo_h = i * total_h // n_win
+        slot_hi_h = total_h if i == n_win - 1 else (i + 1) * total_h // n_win
+        win_h = sampled_h * (i + 1) // n_win - sampled_h * i // n_win
+        win_h = max(1, min(win_h, slot_hi_h - slot_lo_h))
+        slack_h = (slot_hi_h - slot_lo_h) - win_h
+        offset_h = ((i * 13) % 24) * slack_h // 24 if slack_h > 0 else 0
+        h_lo = start_ts + (slot_lo_h + offset_h) * 3600
+        windows.append((h_lo, h_lo + win_h * 3600))
+    clause = f" AND {pk_range_or_expr(windows, column='bucket_start')}"
+    weight = (
+        f"request_count * {total_h // sampled_h} AS n"
+        if total_h % sampled_h == 0
+        else f"toFloat64(round(request_count * {total_h / sampled_h:.6f})) AS n"
+    )
+    return clause, weight
+
+
+def rollup_base_sql(
+    detection: Detection,
+    insight_id: str,
+    shape: str,
+    *,
+    baseline_hours: float = 0.0,
+    window_hours: float = 0.0,
+    rollup_span: tuple[datetime, datetime] | None = None,
+    baseline_start: datetime | None = None,
+    window_start: datetime | None = None,
+    window_end: datetime | None = None,
+) -> str:
+    """Like ``_base_sql`` but baseline hours in [rollup_start, rollup_end) come from the rollup."""
+    if problems := rollup_problems(detection, shape):
+        raise ValueError(f"{insight_id} cannot use the {shape} rollup: {'; '.join(problems)}")
+    is_probe_urls = insight_id == "new_probe_urls"
+    raw_projection = ", ".join(f"{COLUMNS[c]} AS {c}" for c in detection.columns)
+    rollup_projection = ", ".join(
+        "CAST(NULL, 'Nullable(Int32)') AS status"
+        if is_probe_urls and c == "status"
+        else f"{_to_rollup(COLUMNS[c])} AS {c}"
+        for c in detection.columns
+    )
+    row_filter = f" AND ({detection.row_filter})" if detection.row_filter else ""
+    rollup_filter = f" AND ({_to_rollup(detection.prewhere)})" if detection.prewhere else ""
+    scope = " AND ".join(visible_fact_clauses("request"))
+    sampled = insight_id in SAMPLED_ROLLUP_DETECTIONS
+    w_stride = window_sample_stride(window_hours) if sampled else 1
+    b_stride = baseline_sample_stride(baseline_hours) if sampled else 1
+    sample_clause = build_pk_time_sample_clause(
+        b_stride=b_stride,
+        w_stride=w_stride,
+        baseline_start=baseline_start,
+        window_start=window_start,
+        window_end=window_end,
+        rollup_span=rollup_span,
+    ).removeprefix(" AND ")
+    if detection.prewhere:
+        raw_prewhere = f" PREWHERE {detection.prewhere}"
+        raw_sample = f" AND {sample_clause}" if sample_clause else ""
+    elif sample_clause:
+        raw_prewhere = f" PREWHERE {sample_clause}"
+        raw_sample = ""
+    else:
+        raw_prewhere = ""
+        raw_sample = ""
+    stride_weight = (
+        f"if(event_timestamp < {{window_start:DateTime64(3)}}, toFloat64({b_stride}), toFloat64({w_stride}))"
+        if (b_stride > 1 or w_stride > 1)
+        else "toFloat64(1)"
+    )
+    raw_weight = f"({stride_weight}) * ({clickhouse_sample_weight_sql()}) AS n"
+    probe_cte = ""
+    if is_probe_urls:
+        probe_pre = f" PREWHERE {detection.prewhere}" if detection.prewhere else ""
+        probe_cte = (
+            f"probe_w_urls AS (SELECT DISTINCT url FROM request_facts{probe_pre} "
+            f"WHERE {scope} AND event_timestamp >= {{baseline_start:DateTime64(3)}} "
+            "AND event_timestamp >= ({window_start:DateTime64(3)} - INTERVAL 2 HOUR) "
+            f"AND event_timestamp < {{window_end:DateTime64(3)}}{row_filter} "
+            "GROUP BY url HAVING sumIf(toUInt64(1), event_timestamp >= {window_start:DateTime64(3)}) > 0 "
+            "AND sumIf(toUInt64(1), event_timestamp < {window_start:DateTime64(3)}) = 0), "
+        )
+        raw_prewhere = " PREWHERE url IN (SELECT url FROM probe_w_urls)"
+        raw_sample = f" AND {sample_clause}" if sample_clause else ""
+        rollup_filter = " AND url IN (SELECT url FROM probe_w_urls)"
+        raw_probe_filter = ""
+        rollup_probe_filter = ""
+    elif insight_id == "error_spikes":
+        err_win_sample = (
+            build_pk_time_sample_clause(
+                w_stride=w_stride,
+                window_only=True,
+                window_start=window_start,
+                window_end=window_end,
+            )
+            if w_stride > 1
+            else ""
+        )
+        probe_cte = (
+            f"err_w_urls AS (SELECT DISTINCT url FROM request_facts PREWHERE {COLUMNS['status']} >= 500 "
+            f"WHERE {scope} AND event_timestamp >= {{window_start:DateTime64(3)}} "
+            f"AND event_timestamp < {{window_end:DateTime64(3)}}{err_win_sample}), "
+        )
+        raw_probe_filter = " AND url IN (SELECT url FROM err_w_urls)"
+        rollup_probe_filter = " AND url IN (SELECT url FROM err_w_urls)"
+    else:
+        raw_probe_filter = ""
+        rollup_probe_filter = ""
+    raw = (
+        f"SELECT {raw_projection}, "
+        "event_timestamp < {window_start:DateTime64(3)} AS is_b, "
+        f"event_timestamp >= {{window_start:DateTime64(3)}} AS is_w, {raw_weight} "
+        f"FROM request_facts{raw_prewhere} WHERE {scope} AND event_timestamp >= {{baseline_start:DateTime64(3)}} "
+        f"AND event_timestamp < {{window_end:DateTime64(3)}}{row_filter} "
+        "AND (event_timestamp < {rollup_start:DateTime64(3)} OR event_timestamp >= {rollup_end:DateTime64(3)})"
+        f"{raw_probe_filter}{raw_sample}"
+    )
+    rollup_sample_clause, rollup_weight = _rollup_hour_sample_clause_and_weight(
+        rollup_span, sampled=sampled, baseline_hours=baseline_hours
+    )
+    rollup = (
+        f"SELECT {rollup_projection}, toUInt8(1) AS is_b, toUInt8(0) AS is_w, {rollup_weight} "
+        f"FROM {ROLLUP_TABLE} WHERE {scope} AND shape = '{shape}' "
+        "AND bucket_start >= {rollup_start:DateTime64(3)} AND bucket_start < {rollup_end:DateTime64(3)}"
+        f"{rollup_sample_clause}{rollup_filter}{_to_rollup(row_filter)}{rollup_probe_filter}"
+    )
+    return (
+        f"/* insight:{insight_id} */ WITH {probe_cte}base AS ({raw} UNION ALL {rollup}) {count_to_sum(detection.sql)}"
+    )
+
+
+def coverage_sql() -> str:
+    """Per shape and hour: visible rollup request count and batch checksum (matches the history query's)."""
+    scope = " AND ".join(visible_fact_clauses("request"))
+    return (
+        "/* insight:rollup_coverage */ SELECT shape, toUInt32(toUnixTimestamp(bucket_start)) AS hour, "
+        "sum(row_count) AS covered_rows, sum(cityHash64(batch_id) * row_count) AS batch_checksum "
+        f"FROM {ROLLUP_TABLE} WHERE {scope} "
+        "AND bucket_start >= {coverage_start:DateTime64(3)} AND bucket_start < {coverage_end:DateTime64(3)} "
+        "GROUP BY shape, hour"
+    )
+
+
+_utc = ensure_utc
+
+
+def baseline_hours_span(baseline_start: datetime, window_start: datetime) -> tuple[datetime, datetime]:
+    """Whole hours inside [baseline_start, window_start): the only hours the rollup may replace."""
+    return ceil_utc_hour(baseline_start), floor_utc_hour(window_start)
+
+
+HourTotals = Mapping[int, tuple[int, int]]
+
+
+def hour_totals(rows: Iterable[tuple[object, object, object]]) -> dict[int, tuple[int, int]]:
+    return {int(str(hour)): (int(str(count)), int(str(checksum))) for hour, count, checksum in rows}
+
+
+def covered_span(
+    baseline_start: datetime, window_start: datetime, raw: HourTotals, rollup: HourTotals
+) -> tuple[datetime, datetime] | None:
+    """Longest run of whole baseline hours whose rollup totals equal the raw totals, if it holds any rows."""
+    first, end = baseline_hours_span(baseline_start, window_start)
+    best: tuple[int, int, int] | None = None
+    run_start: int | None = None
+    run_rows = 0
+    hour = int(first.timestamp())
+    stop = int(end.timestamp())
+    while hour <= stop:
+        totals = raw.get(hour, (0, 0))
+        if hour < stop and totals == rollup.get(hour, (0, 0)):
+            if run_start is None:
+                run_start, run_rows = hour, 0
+            run_rows += totals[0]
+        else:
+            if run_start is not None and run_rows and (best is None or hour - run_start > best[1] - best[0]):
+                best = (run_start, hour, run_rows)
+            run_start = None
+        hour += 3600
+    if best is None:
+        return None
+    return datetime.fromtimestamp(best[0], UTC), datetime.fromtimestamp(best[1], UTC)

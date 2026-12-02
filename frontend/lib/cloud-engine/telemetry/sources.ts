@@ -1,0 +1,819 @@
+import { isCdnHit } from "../dashboard/cdn-cache";
+import {
+  dashboardCacheIdentity,
+  deleteCaches,
+  emitDebugSubCalls,
+  fileDisplayPath,
+  fileRequestPath,
+  keyFromFileUrl,
+  openCache,
+  type BrowserSourceOptions,
+} from "../dashboard/sources";
+import { createSharedRequests } from "../shared-request";
+import {
+  clearOpsDecodedCache,
+  OpsRangeUnsupportedError,
+} from "./decoded-cache";
+import type { OpsSource } from "./engine";
+import {
+  deserializeFosDeletionsFold,
+  deserializeIngestLifecycleFold,
+  serializeFosDeletionsFold,
+  serializeIngestLifecycleFold,
+} from "./ingest-lifecycle";
+
+export const OPS_CACHE_PREFIX = "flp-ops-parquet-v1:";
+export const OPS_FOLD_CACHE_PREFIX = "flp-ops-fold-v1:";
+
+export const opsCacheName = (user: string, role: string) =>
+  `${OPS_CACHE_PREFIX}${user}:${role}`;
+
+export const opsFoldCacheName = (user: string, role: string) =>
+  `${OPS_FOLD_CACHE_PREFIX}${user}:${role}`;
+
+export type OpsIdentity = { user: string; role: string };
+
+const KNOWN_IDENTITY_ROLES = new Set([
+  "admin",
+  "admin-no-pii",
+  "analyst",
+  "analyst-no-pii",
+  "analyst_masked",
+]);
+
+const normalizeOpsRole = (role: string): string =>
+  role === "analyst-no-pii" || role === "admin-no-pii" ? "analyst_masked" : role;
+
+let activeUserId: string | null = null;
+let activeUserRole: string | null = null;
+let opsCacheEpoch = 0;
+let volatileOpsScopeCounter = 0;
+let volatileOpsScope = `volatile-ops-${++volatileOpsScopeCounter}`;
+const activeOpsControllers = new Set<AbortController>();
+const activeOpsWrites = new Set<Promise<unknown>>();
+
+type OpsFileResult = {
+  bytes: ArrayBuffer;
+  cached: boolean;
+  cdn?: string | null;
+};
+
+// Overlapping ops reads (e.g. 24h, 7d, and 30d windows on /usage) create separate
+// browserOpsSource instances in the worker; share in-flight file fetches by epoch,
+// cache partition, and URL so cold-cache files are downloaded once.
+const sharedOpsFiles = createSharedRequests<OpsFileResult>();
+const sharedOpsRanges = createSharedRequests<OpsFileResult>();
+
+const OPS_RANGE_CACHE_MAX_BYTES = 16 * 1024 * 1024;
+const opsRangeCache = new Map<string, ArrayBuffer>();
+let opsRangeCacheBytes = 0;
+
+function getCachedOpsRange(key: string): ArrayBuffer | undefined {
+  const hit = opsRangeCache.get(key);
+  if (hit !== undefined) {
+    opsRangeCache.delete(key);
+    opsRangeCache.set(key, hit);
+  }
+  return hit;
+}
+
+function setCachedOpsRange(key: string, bytes: ArrayBuffer): void {
+  if (bytes.byteLength > OPS_RANGE_CACHE_MAX_BYTES) return;
+  const prev = opsRangeCache.get(key);
+  if (prev) {
+    opsRangeCacheBytes -= prev.byteLength;
+    opsRangeCache.delete(key);
+  }
+  while (
+    opsRangeCacheBytes + bytes.byteLength > OPS_RANGE_CACHE_MAX_BYTES &&
+    opsRangeCache.size > 0
+  ) {
+    const oldest = opsRangeCache.entries().next().value as
+      | [string, ArrayBuffer]
+      | undefined;
+    if (!oldest) break;
+    opsRangeCache.delete(oldest[0]);
+    opsRangeCacheBytes -= oldest[1].byteLength;
+  }
+  opsRangeCache.set(key, bytes);
+  opsRangeCacheBytes += bytes.byteLength;
+}
+
+function clearOpsRangeCache(): void {
+  opsRangeCache.clear();
+  opsRangeCacheBytes = 0;
+}
+
+const CONTENT_RANGE_RE = /^bytes (\d+)-(\d+)\/(\d+|\*)$/i;
+
+function opsAbortError(): DOMException {
+  return new DOMException("The operation was aborted.", "AbortError");
+}
+
+/** The signed-in user whose session cookies the browser sends with ops reads. */
+export const activeOpsUser = (): string | null => activeUserId;
+
+export const currentOpsCacheEpoch = (): number => opsCacheEpoch;
+
+export const currentVolatileOpsScope = (): string => volatileOpsScope;
+
+export function assertOpsEpoch(
+  entryOpsEpoch: number,
+  signal?: AbortSignal,
+): void {
+  signal?.throwIfAborted();
+  if (entryOpsEpoch !== opsCacheEpoch) {
+    throw opsAbortError();
+  }
+}
+
+export function currentOpsIdentity(
+  explicit?: { user?: string; role?: string } | null,
+): OpsIdentity {
+  const dashId = dashboardCacheIdentity();
+  let dashUser: string | null = null;
+  let dashRole: string | null = null;
+  if (dashId && dashId !== "anonymous") {
+    const sep = dashId.lastIndexOf(":");
+    if (sep > 0) {
+      const candidateRole = dashId.slice(sep + 1);
+      if (KNOWN_IDENTITY_ROLES.has(candidateRole)) {
+        dashUser = dashId.slice(0, sep);
+        dashRole = normalizeOpsRole(candidateRole);
+      } else {
+        dashUser = dashId;
+      }
+    } else {
+      dashUser = dashId;
+    }
+  }
+  const rawExplicitUser =
+    explicit?.user && explicit.user.trim().length > 0
+      ? explicit.user.trim()
+      : null;
+  let explicitUser =
+    rawExplicitUser && rawExplicitUser !== "anonymous"
+      ? rawExplicitUser
+      : null;
+  let explicitRole =
+    explicit?.role && explicit.role.trim().length > 0
+      ? normalizeOpsRole(explicit.role.trim())
+      : null;
+  if (
+    explicitUser &&
+    explicitRole === null &&
+    explicitUser !== activeUserId &&
+    explicitUser !== dashUser
+  ) {
+    const sep = explicitUser.lastIndexOf(":");
+    if (sep > 0) {
+      const parsedRole = explicitUser.slice(sep + 1);
+      if (KNOWN_IDENTITY_ROLES.has(parsedRole)) {
+        const parsedUser = explicitUser.slice(0, sep);
+        if (parsedUser === "anonymous") {
+          explicitUser = null;
+        } else {
+          explicitUser = parsedUser;
+          explicitRole = normalizeOpsRole(parsedRole);
+        }
+      }
+    }
+  }
+  const user = explicitUser ?? activeUserId ?? dashUser ?? volatileOpsScope;
+  const role =
+    explicitRole ??
+    (activeUserId !== null &&
+    (explicitUser === null || explicitUser === activeUserId)
+      ? activeUserRole
+      : null) ??
+    (explicitUser !== null
+      ? explicitUser === dashUser
+        ? dashRole
+        : null
+      : activeUserId === null || activeUserId === dashUser
+        ? dashRole
+        : null) ??
+    "admin";
+  return { user, role };
+}
+
+/** Deletes ops caches: all of them, or one user's (optionally keeping one partition). */
+export async function clearOpsCaches(
+  options: { user?: string; keep?: string } = {},
+): Promise<void> {
+  if (!options.user) {
+    activeUserId = null;
+    activeUserRole = null;
+  }
+  opsCacheEpoch += 1;
+  clearOpsDecodedCache();
+  clearOpsRangeCache();
+  volatileOpsScope = `volatile-ops-${++volatileOpsScopeCounter}`;
+  for (const controller of activeOpsControllers) {
+    controller.abort(opsAbortError());
+  }
+  activeOpsControllers.clear();
+  const pendingWrites = [...activeOpsWrites];
+  if (pendingWrites.length > 0) {
+    await Promise.allSettled(pendingWrites);
+  }
+  if (typeof caches === "undefined") return;
+  const prefix = options.user
+    ? `${OPS_CACHE_PREFIX}${options.user}:`
+    : OPS_CACHE_PREFIX;
+  const foldPrefix = options.user
+    ? `${OPS_FOLD_CACHE_PREFIX}${options.user}:`
+    : OPS_FOLD_CACHE_PREFIX;
+  const keepFold =
+    options.keep && options.keep.startsWith(OPS_CACHE_PREFIX)
+      ? `${OPS_FOLD_CACHE_PREFIX}${options.keep.slice(OPS_CACHE_PREFIX.length)}`
+      : undefined;
+  if (!options.keep) {
+    await deleteCaches(
+      (name) => name.startsWith(prefix) || name.startsWith(foldPrefix),
+    );
+    return;
+  }
+  try {
+    for (const name of await caches.keys()) {
+      if (
+        (name.startsWith(prefix) && name !== options.keep) ||
+        (name.startsWith(foldPrefix) && name !== keepFold)
+      ) {
+        await caches.delete(name);
+      }
+    }
+  } catch {
+    // Cache cleanup is best-effort.
+  }
+}
+
+function dashboardRoleForUser(userId: string): string | null {
+  const dashId = dashboardCacheIdentity();
+  if (!dashId || dashId === "anonymous") return null;
+  const sep = dashId.lastIndexOf(":");
+  if (sep <= 0) return null;
+  const candidate = dashId.slice(sep + 1);
+  if (!KNOWN_IDENTITY_ROLES.has(candidate)) return null;
+  return dashId.slice(0, sep) === userId ? normalizeOpsRole(candidate) : null;
+}
+
+export async function syncOpsCacheForSession(session: {
+  userId?: string | null;
+  role?: string | null;
+  maskIps?: boolean;
+  needsLogin?: boolean;
+}): Promise<void> {
+  const nextUser = session.needsLogin ? null : (session.userId ?? null);
+  const rawRole = session.needsLogin
+    ? null
+    : session.role && session.role.trim().length > 0
+      ? session.role.trim()
+      : null;
+  const baseRole =
+    nextUser === null
+      ? null
+      : (rawRole && KNOWN_IDENTITY_ROLES.has(rawRole)
+          ? normalizeOpsRole(rawRole)
+          : dashboardRoleForUser(nextUser)) ?? "analyst_masked";
+  const nextRole =
+    nextUser === null
+      ? null
+      : session.maskIps
+        ? "analyst_masked"
+        : baseRole;
+  const effectivePrevRole =
+    activeUserId !== null
+      ? (activeUserRole ?? dashboardRoleForUser(activeUserId) ?? "analyst_masked")
+      : null;
+  const effectiveNextRole = nextUser !== null ? (nextRole ?? "analyst_masked") : null;
+  const userChanged = activeUserId !== null && activeUserId !== nextUser;
+  const roleChanged =
+    activeUserId !== null &&
+    nextUser !== null &&
+    effectivePrevRole !== effectiveNextRole;
+  const initialMismatch =
+    activeUserId === null &&
+    nextUser !== null &&
+    dashboardRoleForUser(nextUser) !== effectiveNextRole;
+  if (userChanged || roleChanged || initialMismatch || session.needsLogin) {
+    await clearOpsCaches();
+  }
+  activeUserId = nextUser;
+  activeUserRole = effectiveNextRole;
+}
+
+export function browserOpsSource(
+  baseUrl: string,
+  identityOrPageLoad?: OpsIdentity | (() => string | null),
+  options?: BrowserSourceOptions,
+): OpsSource {
+  const explicitIdentity =
+    typeof identityOrPageLoad === "object" && identityOrPageLoad !== null
+      ? identityOrPageLoad
+      : null;
+  const identity = currentOpsIdentity(explicitIdentity);
+  const resolvedOptions: BrowserSourceOptions | undefined =
+    typeof identityOrPageLoad === "function"
+      ? {
+          ...options,
+          getPageLoadId: () => identityOrPageLoad() ?? "",
+        }
+      : options;
+  const name = opsCacheName(identity.user, identity.role);
+  const foldName = opsFoldCacheName(identity.user, identity.role);
+  const open = (callEpoch: number, aborted = false): Promise<Cache | null> =>
+    callEpoch === opsCacheEpoch && !aborted
+      ? openCache(name)
+      : Promise.resolve(null);
+  const openFold = (callEpoch: number, aborted = false): Promise<Cache | null> =>
+    callEpoch === opsCacheEpoch && !aborted
+      ? openCache(foldName)
+      : Promise.resolve(null);
+  const fileUrl = (key: string) => `${baseUrl}${fileRequestPath(key)}`;
+  const foldUrl = (key: string) =>
+    `${baseUrl}/__flp_ingest_fold?${new URLSearchParams({ v: "1", key })}`;
+  const fosDeletionsFoldUrl = (key: string) =>
+    `${baseUrl}/__flp_fos_deletions_fold?${new URLSearchParams({ v: "1", key })}`;
+  const readPersistedFold = async <T>(
+    url: string,
+    deserialize: (bytes: ArrayBuffer) => T | null,
+    signal?: AbortSignal,
+  ): Promise<T | null> => {
+    signal?.throwIfAborted();
+    const callEpoch = opsCacheEpoch;
+    const cache = await openFold(callEpoch, signal?.aborted === true);
+    if (!cache || callEpoch !== opsCacheEpoch || signal?.aborted) return null;
+    const hit = await cache.match(url).catch(() => undefined);
+    if (!hit || callEpoch !== opsCacheEpoch || signal?.aborted) return null;
+    const bytes = await hit.arrayBuffer().catch(() => null);
+    if (!bytes || callEpoch !== opsCacheEpoch || signal?.aborted) return null;
+    return deserialize(bytes);
+  };
+  const writePersistedFold = async <T>(
+    url: string,
+    fold: T,
+    serialize: (value: T) => ArrayBuffer,
+    signal?: AbortSignal,
+  ): Promise<void> => {
+    if (signal?.aborted) return;
+    const callEpoch = opsCacheEpoch;
+    const cache = await openFold(callEpoch, signal?.aborted === true);
+    if (!cache || callEpoch !== opsCacheEpoch || signal?.aborted) return;
+    const bytes = serialize(fold);
+    const writePromise = cache
+      .put(
+        url,
+        new Response(bytes, {
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      .catch(() => {});
+    activeOpsWrites.add(writePromise);
+    writePromise.finally(() => activeOpsWrites.delete(writePromise));
+    await writePromise;
+  };
+  const denied = async (response: Response) => {
+    if (response.status === 401 || response.status === 403) {
+      await clearOpsCaches({ user: identity.user });
+    }
+  };
+  const buildRequestHeaders = () => {
+    const headers: Record<string, string> = {};
+    const pageLoadId = resolvedOptions?.getPageLoadId?.();
+    if (pageLoadId) headers["X-Page-Load-ID"] = pageLoadId;
+    if (resolvedOptions?.debugResponses?.()) headers["X-Debug-Responses"] = "1";
+    return Object.keys(headers).length > 0 ? headers : undefined;
+  };
+  const withOpsController = async <T>(
+    callerSignal: AbortSignal | undefined,
+    work: (callEpoch: number, controller: AbortController) => Promise<T>,
+  ): Promise<T> => {
+    callerSignal?.throwIfAborted();
+    const callEpoch = opsCacheEpoch;
+    const controller = new AbortController();
+    const onCallerAbort = () =>
+      controller.abort(callerSignal?.reason ?? opsAbortError());
+    if (callerSignal) {
+      callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+    }
+    activeOpsControllers.add(controller);
+    try {
+      return await work(callEpoch, controller);
+    } finally {
+      callerSignal?.removeEventListener("abort", onCallerAbort);
+      activeOpsControllers.delete(controller);
+    }
+  };
+  const assertOpsActive = (
+    callEpoch: number,
+    controller: AbortController,
+  ): void => {
+    if (controller.signal.aborted) {
+      throw controller.signal.reason ?? opsAbortError();
+    }
+    if (callEpoch !== opsCacheEpoch) {
+      throw opsAbortError();
+    }
+  };
+  const cacheScope = `${opsCacheEpoch}:${baseUrl}:${name}`;
+  return {
+    cacheScope,
+    async fetchJson(url, signal) {
+      return withOpsController(signal, async (callEpoch, controller) => {
+        const headers = buildRequestHeaders();
+        const pageLoadId = resolvedOptions?.getPageLoadId?.();
+        const start =
+          typeof performance !== "undefined" ? performance.now() : Date.now();
+        const response = await fetch(baseUrl + url, {
+          credentials: "same-origin",
+          ...(headers ? { headers } : {}),
+          signal: controller.signal,
+        });
+        assertOpsActive(callEpoch, controller);
+        const end =
+          typeof performance !== "undefined" ? performance.now() : Date.now();
+        const endpoint = `GET ${url.split("?")[0]}`;
+        const vcpuHeader = response?.headers?.get?.("x-flp-vcpu-ms");
+        const vcpuMs =
+          vcpuHeader != null && vcpuHeader !== "" ? Number(vcpuHeader) : null;
+        resolvedOptions?.onApiCall?.({
+          source: "Compute API",
+          method: "GET",
+          path: url,
+          status: response?.status ?? null,
+          duration_ms: Math.max(0, Math.round(end - start)),
+          vcpu_ms: Number.isFinite(vcpuMs) ? vcpuMs : null,
+          endpoint,
+          page_load_id: pageLoadId,
+        });
+        emitDebugSubCalls(
+          response,
+          endpoint,
+          pageLoadId,
+          resolvedOptions?.onApiCall,
+        );
+        if (!response.ok) {
+          await denied(response);
+          const body = await response.json().catch(() => null);
+          const detail = typeof body?.detail === "string" ? body.detail : null;
+          throw new Error(
+            detail
+              ? `${detail} (${response.status})`
+              : `Request failed (${response.status})`,
+          );
+        }
+        const parsed = await response.json();
+        assertOpsActive(callEpoch, controller);
+        return parsed;
+      });
+    },
+    async fetchFile(key, signal) {
+      signal?.throwIfAborted();
+      const entryEpoch = opsCacheEpoch;
+      const url = fileUrl(key);
+      const dedupKey = JSON.stringify([entryEpoch, name, url]);
+      let started = false;
+      const result = await sharedOpsFiles(
+        dedupKey,
+        (sharedSignal) => {
+          started = true;
+          return withOpsController(sharedSignal, async (callEpoch, controller) => {
+            const path = fileDisplayPath(key);
+            const pageLoadId = resolvedOptions?.getPageLoadId?.();
+            const cacheStart =
+              typeof performance !== "undefined" ? performance.now() : Date.now();
+            const cache = await open(callEpoch, controller.signal.aborted);
+            assertOpsActive(callEpoch, controller);
+            const hit =
+              callEpoch === opsCacheEpoch && !controller.signal.aborted
+                ? await cache?.match(url)
+                : undefined;
+            assertOpsActive(callEpoch, controller);
+            if (hit) {
+              const bytes = await hit.arrayBuffer();
+              assertOpsActive(callEpoch, controller);
+              const cacheEnd =
+                typeof performance !== "undefined" ? performance.now() : Date.now();
+              resolvedOptions?.onApiCall?.({
+                source: "Browser Cache",
+                method: "GET",
+                path,
+                status: 200,
+                duration_ms: Math.max(0, Math.round(cacheEnd - cacheStart)),
+                bytes: bytes.byteLength,
+                cache: "browser",
+                endpoint: "GET /api/file",
+                page_load_id: pageLoadId,
+              });
+              return { bytes, cached: true };
+            }
+            const headers = buildRequestHeaders();
+            const start =
+              typeof performance !== "undefined" ? performance.now() : Date.now();
+            let onAbortRace!: () => void;
+            const abortRace = new Promise<never>((_, reject) => {
+              onAbortRace = () =>
+                reject(controller.signal.reason ?? opsAbortError());
+              if (controller.signal.aborted) {
+                onAbortRace();
+                return;
+              }
+              controller.signal.addEventListener("abort", onAbortRace, {
+                once: true,
+              });
+            });
+            let response: Response;
+            try {
+              response = await Promise.race([
+                fetch(url, {
+                  credentials: "same-origin",
+                  cache: "no-store",
+                  ...(headers ? { headers } : {}),
+                  signal: controller.signal,
+                }),
+                abortRace,
+              ]);
+            } finally {
+              controller.signal.removeEventListener("abort", onAbortRace);
+            }
+            assertOpsActive(callEpoch, controller);
+            if (!response.ok) {
+              const end =
+                typeof performance !== "undefined" ? performance.now() : Date.now();
+              resolvedOptions?.onApiCall?.({
+                source: "Compute API",
+                method: "GET",
+                path,
+                status: response.status,
+                duration_ms: Math.max(0, Math.round(end - start)),
+                endpoint: "GET /api/file",
+                page_load_id: pageLoadId,
+              });
+              await denied(response);
+              throw new Error(`File ${key} failed (${response.status})`);
+            }
+            let writePromise: Promise<void> | undefined;
+            if (cache && callEpoch === opsCacheEpoch && !controller.signal.aborted) {
+              writePromise = cache.put(url, response.clone()).catch(() => {});
+              activeOpsWrites.add(writePromise);
+              writePromise.finally(() => activeOpsWrites.delete(writePromise!));
+            }
+            const bytes = writePromise
+              ? (await Promise.all([response.arrayBuffer(), writePromise]))[0]
+              : await response.arrayBuffer();
+            assertOpsActive(callEpoch, controller);
+            const end =
+              typeof performance !== "undefined" ? performance.now() : Date.now();
+            const cdn = response.headers.get("x-flp-cdn-cache");
+            const cdnHit = isCdnHit(cdn);
+            const vcpuHeader = response?.headers?.get?.("x-flp-vcpu-ms");
+            const vcpuMs =
+              vcpuHeader != null && vcpuHeader !== "" ? Number(vcpuHeader) : null;
+            const directCdnMiss = cdn !== null && vcpuMs === null;
+            resolvedOptions?.onApiCall?.({
+              source: cdnHit
+                ? "CDN Cache"
+                : directCdnMiss
+                  ? "FOS S3"
+                  : "Compute API",
+              method: "GET",
+              path,
+              status: response.status,
+              duration_ms: Math.max(0, Math.round(end - start)),
+              vcpu_ms: Number.isFinite(vcpuMs) ? vcpuMs : null,
+              bytes: bytes.byteLength,
+              cache: cdnHit ? "cdn" : "miss",
+              endpoint: "GET /api/file",
+              page_load_id: pageLoadId,
+            });
+            emitDebugSubCalls(
+              response,
+              "GET /api/file",
+              pageLoadId,
+              resolvedOptions?.onApiCall,
+            );
+            return {
+              bytes,
+              cached: false,
+              cdn,
+            };
+          });
+        },
+        { signal },
+      );
+      assertOpsEpoch(entryEpoch, signal);
+      if (!started) {
+        return { bytes: result.bytes.slice(0), cached: true, cdn: null };
+      }
+      return result;
+    },
+    async fetchRange(file, start, end, signal) {
+      signal?.throwIfAborted();
+      if (
+        !Number.isSafeInteger(start) ||
+        !Number.isSafeInteger(end) ||
+        start < 0 ||
+        end <= start ||
+        (file.size > 0 && end > file.size)
+      ) {
+        throw new OpsRangeUnsupportedError(
+          `Invalid range ${start}-${end} for ${file.key}`,
+        );
+      }
+      const entryEpoch = opsCacheEpoch;
+      const url = fileUrl(file.key);
+      const dedupKey = JSON.stringify([entryEpoch, name, url, start, end]);
+      const memHit = getCachedOpsRange(dedupKey);
+      if (memHit !== undefined) {
+        return { bytes: memHit.slice(0), cached: true, cdn: null };
+      }
+      let started = false;
+      const result = await sharedOpsRanges(
+        dedupKey,
+        (sharedSignal) => {
+          started = true;
+          return withOpsController(sharedSignal, async (callEpoch, controller) => {
+            const path = fileDisplayPath(file.key);
+            const pageLoadId = resolvedOptions?.getPageLoadId?.();
+            const cacheStart =
+              typeof performance !== "undefined" ? performance.now() : Date.now();
+            const cache = await open(callEpoch, controller.signal.aborted);
+            assertOpsActive(callEpoch, controller);
+            const hit =
+              callEpoch === opsCacheEpoch && !controller.signal.aborted
+                ? await cache?.match(url)
+                : undefined;
+            assertOpsActive(callEpoch, controller);
+            if (hit) {
+              const fullBytes = await hit.arrayBuffer();
+              assertOpsActive(callEpoch, controller);
+              if (end <= fullBytes.byteLength) {
+                const bytes = fullBytes.slice(start, end);
+                const cacheEnd =
+                  typeof performance !== "undefined" ? performance.now() : Date.now();
+                resolvedOptions?.onApiCall?.({
+                  source: "Browser Cache",
+                  method: "GET",
+                  path,
+                  status: 206,
+                  duration_ms: Math.max(0, Math.round(cacheEnd - cacheStart)),
+                  bytes: bytes.byteLength,
+                  cache: "browser",
+                  endpoint: "GET /api/file",
+                  page_load_id: pageLoadId,
+                });
+                return { bytes, cached: true };
+              }
+            }
+            const headers = {
+              ...(buildRequestHeaders() ?? {}),
+              Range: `bytes=${start}-${end - 1}`,
+            };
+            const reqStart =
+              typeof performance !== "undefined" ? performance.now() : Date.now();
+            let onAbortRace!: () => void;
+            const abortRace = new Promise<never>((_, reject) => {
+              onAbortRace = () =>
+                reject(controller.signal.reason ?? opsAbortError());
+              if (controller.signal.aborted) {
+                onAbortRace();
+                return;
+              }
+              controller.signal.addEventListener("abort", onAbortRace, {
+                once: true,
+              });
+            });
+            let response: Response;
+            try {
+              response = await Promise.race([
+                fetch(url, {
+                  credentials: "same-origin",
+                  cache: "no-store",
+                  headers,
+                  signal: controller.signal,
+                }),
+                abortRace,
+              ]);
+            } finally {
+              controller.signal.removeEventListener("abort", onAbortRace);
+            }
+            assertOpsActive(callEpoch, controller);
+            if (!response.ok) {
+              const reqEnd =
+                typeof performance !== "undefined" ? performance.now() : Date.now();
+              resolvedOptions?.onApiCall?.({
+                source: "Compute API",
+                method: "GET",
+                path,
+                status: response.status,
+                duration_ms: Math.max(0, Math.round(reqEnd - reqStart)),
+                endpoint: "GET /api/file",
+                page_load_id: pageLoadId,
+              });
+              await denied(response);
+              throw new Error(`File ${file.key} failed (${response.status})`);
+            }
+            if (response.status !== 206) {
+              throw new OpsRangeUnsupportedError(
+                `File ${file.key} returned status ${response.status} for range request`,
+              );
+            }
+            const contentRange = response.headers.get("content-range") ?? "";
+            const match = CONTENT_RANGE_RE.exec(contentRange.trim());
+            if (
+              !match ||
+              Number(match[1]) !== start ||
+              Number(match[2]) !== end - 1 ||
+              (match[3] !== "*" && file.size > 0 && Number(match[3]) !== file.size)
+            ) {
+              throw new OpsRangeUnsupportedError(
+                `Unexpected Content-Range "${contentRange}" for ${file.key}`,
+              );
+            }
+            const bytes = await response.arrayBuffer();
+            assertOpsActive(callEpoch, controller);
+            if (bytes.byteLength !== end - start) {
+              throw new OpsRangeUnsupportedError(
+                `Short range read for ${file.key}: expected ${end - start}, got ${bytes.byteLength}`,
+              );
+            }
+            if (callEpoch === opsCacheEpoch && !controller.signal.aborted) {
+              setCachedOpsRange(dedupKey, bytes.slice(0));
+            }
+            const reqEnd =
+              typeof performance !== "undefined" ? performance.now() : Date.now();
+            const cdn = response.headers.get("x-flp-cdn-cache");
+            const cdnHit = isCdnHit(cdn);
+            const vcpuHeader = response?.headers?.get?.("x-flp-vcpu-ms");
+            const vcpuMs =
+              vcpuHeader != null && vcpuHeader !== "" ? Number(vcpuHeader) : null;
+            const directCdnMiss = cdn !== null && vcpuMs === null;
+            resolvedOptions?.onApiCall?.({
+              source: cdnHit
+                ? "CDN Cache"
+                : directCdnMiss
+                  ? "FOS S3"
+                  : "Compute API",
+              method: "GET",
+              path,
+              status: response.status,
+              duration_ms: Math.max(0, Math.round(reqEnd - reqStart)),
+              vcpu_ms: Number.isFinite(vcpuMs) ? vcpuMs : null,
+              bytes: bytes.byteLength,
+              cache: cdnHit ? "cdn" : "miss",
+              endpoint: "GET /api/file",
+              page_load_id: pageLoadId,
+            });
+            emitDebugSubCalls(
+              response,
+              "GET /api/file",
+              pageLoadId,
+              resolvedOptions?.onApiCall,
+            );
+            return {
+              bytes,
+              cached: false,
+              cdn,
+            };
+          });
+        },
+        { signal },
+      );
+      assertOpsEpoch(entryEpoch, signal);
+      if (!started) {
+        return { bytes: result.bytes.slice(0), cached: true, cdn: null };
+      }
+      return result;
+    },
+    readIngestFold(key, signal) {
+      return readPersistedFold(foldUrl(key), deserializeIngestLifecycleFold, signal);
+    },
+    writeIngestFold(key, fold, signal) {
+      return writePersistedFold(foldUrl(key), fold, serializeIngestLifecycleFold, signal);
+    },
+    readFosDeletionsFold(key, signal) {
+      return readPersistedFold(fosDeletionsFoldUrl(key), deserializeFosDeletionsFold, signal);
+    },
+    writeFosDeletionsFold(key, fold, signal) {
+      return writePersistedFold(fosDeletionsFoldUrl(key), fold, serializeFosDeletionsFold, signal);
+    },
+    async cachedKeys() {
+      const callEpoch = opsCacheEpoch;
+      const cache = await open(callEpoch);
+      if (!cache || callEpoch !== opsCacheEpoch) return [];
+      return (await cache.keys()).map((request) =>
+        keyFromFileUrl(request.url)!,
+      );
+    },
+    async evict(key) {
+      const callEpoch = opsCacheEpoch;
+      const foldCache = await openFold(callEpoch);
+      await Promise.all([
+        (await open(callEpoch))?.delete(fileUrl(key)),
+        foldCache?.delete(foldUrl(key)),
+        foldCache?.delete(fosDeletionsFoldUrl(key)),
+      ]);
+    },
+  };
+}

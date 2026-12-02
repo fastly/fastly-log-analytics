@@ -1,8 +1,8 @@
 'use client'
 
-import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react'
+import { useCallback, useContext, useEffect, useMemo, useState, useSyncExternalStore } from 'react'
 import { useSearchParams } from 'next/navigation'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { QueryClientContext, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useShallow } from 'zustand/react/shallow'
 import { client, unwrapClient, queryKeys, seedBootstrapDependentCaches } from "@/lib/api";
 import { DEBUG_RESPONSES_COOKIE } from "@/lib/utils";
@@ -13,9 +13,25 @@ import { useServiceStore } from '@/stores/filterStore'
 import { useSessionRoleStore } from '@/stores/filterStore'
 import { toService } from '@/types/api'
 import { buildFiltersPayload, type FiltersPayload } from '@/types/api'
+import {
+  IS_CLOUD_MODE,
+  isCloudMode,
+  setCloudModeRuntime,
+} from '@/lib/cloud-engine/mode'
+import { syncOpsCacheForSession } from '@/lib/cloud-engine/telemetry/sources'
+import { cloudCacheIdentity } from '@/lib/cloud-engine/cache-identity'
+import { subscribeCloudMetadataInvalidation } from '@/lib/cloud-engine/metadata-cache'
+import { DEFAULT_POP_GEO, DEFAULT_POP_LOCATIONS } from '@/lib/popGeo'
+import {
+  productRoleFromBootstrap,
+  productRoleIsAnalyst,
+  type ProductRole,
+} from '@/types/product-role'
 
 export {
   useUrlServiceSync,
+  useUrlServiceToStore,
+  useServiceUrlWriteback,
   useServiceSwitchReset,
   useIsAnalyst,
   useMaskIps,
@@ -64,6 +80,54 @@ export function useDebouncedFilterPayload(includeEdgeOnly = false): FiltersPaylo
 
 const subscribeNever = () => () => {}
 
+export interface BootstrapCapabilities {
+  edition: 'high_scale' | 'cloud'
+  auth_mode: 'share_passcode_oauth' | 'passkey'
+  alerts: boolean
+  operational_logs: boolean
+  postgres_metadata_storage: boolean
+  ngwaf_workspaces: boolean
+  sqlite_debug_profiler: boolean
+  fos_multi_service_restore: boolean
+  heartbeat_required: boolean
+  invitable_roles: ProductRole[]
+}
+
+const HIGH_SCALE_CAPABILITIES: BootstrapCapabilities = {
+  edition: 'high_scale',
+  auth_mode: 'share_passcode_oauth',
+  alerts: true,
+  operational_logs: true,
+  postgres_metadata_storage: true,
+  ngwaf_workspaces: true,
+  sqlite_debug_profiler: true,
+  fos_multi_service_restore: true,
+  heartbeat_required: true,
+  invitable_roles: ['analyst', 'analyst_masked'],
+}
+
+const CLOUD_CAPABILITIES: BootstrapCapabilities = {
+  edition: 'cloud',
+  auth_mode: 'passkey',
+  alerts: false,
+  operational_logs: false,
+  postgres_metadata_storage: false,
+  ngwaf_workspaces: true,
+  sqlite_debug_profiler: false,
+  fos_multi_service_restore: false,
+  heartbeat_required: false,
+  invitable_roles: ['admin', 'analyst', 'analyst_masked'],
+}
+
+function applyBootstrapRuntimeMode(data: unknown): void {
+  const payload = data as
+    | { runtime_mode?: string; capabilities?: { edition?: string } }
+    | undefined
+  if (payload?.runtime_mode === 'cloud' || payload?.capabilities?.edition === 'cloud') {
+    setCloudModeRuntime(true)
+  }
+}
+
 /**
  * Returns false on the server and on the client's FIRST (hydration) render,
  * then true after mount.
@@ -76,6 +140,14 @@ export function useMounted(): boolean {
   )
 }
 
+function subscribeQueryCache(
+  queryClient: { getQueryCache?: () => { subscribe: (listener: () => void) => () => void } } | null | undefined,
+  onChange: () => void,
+): () => void {
+  const cache = typeof queryClient?.getQueryCache === 'function' ? queryClient.getQueryCache() : null
+  return cache ? cache.subscribe(onChange) : () => {}
+}
+
 /**
  * Subscribe to a derived slice of the React Query `['bootstrap']` cache entry
  * via `useSyncExternalStore` without triggering network fetches.
@@ -84,11 +156,53 @@ export function useBootstrapCacheSelector<T>(
   selector: (data: Record<string, unknown> | undefined) => T,
   serverFallback: T,
 ): T {
-  const queryClient = useQueryClient()
+  const queryClient = useContext(QueryClientContext)
   return useSyncExternalStore(
-    (onChange) => queryClient.getQueryCache().subscribe(onChange),
-    () => selector(queryClient.getQueryData<Record<string, unknown>>(queryKeys.bootstrap())),
-    () => serverFallback,
+    (onChange) => subscribeQueryCache(queryClient, onChange),
+    () => {
+      const data = queryClient?.getQueryData?.<Record<string, unknown>>(queryKeys.bootstrap())
+      applyBootstrapRuntimeMode(data)
+      return selector(data)
+    },
+    () => {
+      const data = queryClient?.getQueryData?.<Record<string, unknown>>(queryKeys.bootstrap())
+      return data !== undefined ? selector(data) : serverFallback
+    },
+  )
+}
+
+export function useCapabilities(bootstrapDataOverride?: unknown): BootstrapCapabilities {
+  const cachedCaps = useBootstrapCacheSelector(
+    (data) => (data?.capabilities as Partial<BootstrapCapabilities> | undefined) ?? null,
+    null,
+  )
+  const cachedCloud = useBootstrapCacheSelector(
+    (data) =>
+      data?.runtime_mode === 'cloud' ||
+      (data?.capabilities as { edition?: string } | undefined)?.edition === 'cloud' ||
+      isCloudMode(),
+    IS_CLOUD_MODE,
+  )
+  const overrideRecord =
+    bootstrapDataOverride && typeof bootstrapDataOverride === 'object'
+      ? (bootstrapDataOverride as {
+          runtime_mode?: string
+          capabilities?: Partial<BootstrapCapabilities> | null
+        })
+      : undefined
+  const rawCaps = overrideRecord?.capabilities ?? cachedCaps
+  const cloud =
+    overrideRecord?.runtime_mode === 'cloud' ||
+    overrideRecord?.capabilities?.edition === 'cloud' ||
+    cachedCloud ||
+    isCloudMode()
+
+  return useMemo(
+    () => ({
+      ...(cloud ? CLOUD_CAPABILITIES : HIGH_SCALE_CAPABILITIES),
+      ...(rawCaps ?? {}),
+    }),
+    [cloud, rawCaps],
   )
 }
 
@@ -111,24 +225,35 @@ export function useEffectiveServiceId(): string | null | undefined {
 }
 
 export function useIsDataReady(): boolean {
-  return !!useEffectiveServiceId()
+  const serviceId = useEffectiveServiceId()
+  const bootstrapSettled = useBootstrapSettled()
+  return bootstrapSettled && !!serviceId
 }
 
 export function useBootstrapResolved(): boolean {
   const queryClient = useQueryClient()
-  return queryClient.getQueryData(queryKeys.bootstrap()) !== undefined
+  return queryClient?.getQueryData?.(queryKeys.bootstrap()) !== undefined
 }
 
 export function useBootstrapPending(): boolean {
   const queryClient = useQueryClient()
-  const s = queryClient.getQueryState(queryKeys.bootstrap())
-  return s !== undefined && s.status === 'pending'
+  return useSyncExternalStore(
+    (onChange) => subscribeQueryCache(queryClient, onChange),
+    () => queryClient?.getQueryState?.(queryKeys.bootstrap())?.status === 'pending',
+    () => false,
+  )
 }
 
 export function useBootstrapSettled(): boolean {
-  return useBootstrapCacheSelector(
-    (bootstrapData) => bootstrapData !== undefined,
-    false,
+  const queryClient = useQueryClient()
+  return useSyncExternalStore(
+    (onChange) => subscribeQueryCache(queryClient, onChange),
+    () => {
+      const data = queryClient?.getQueryData?.<Record<string, unknown>>(queryKeys.bootstrap())
+      applyBootstrapRuntimeMode(data)
+      return data !== undefined
+    },
+    () => queryClient?.getQueryData?.(queryKeys.bootstrap()) !== undefined,
   )
 }
 
@@ -138,6 +263,8 @@ let _lastReconciledBootstrapState: {
   isStale: boolean
   activeServiceId: string | null
 } | null = null
+
+export { cloudCacheIdentity }
 
 export function useBootstrapSyncEffects(
   query: { data: unknown; isStale?: boolean; dataUpdatedAt?: number },
@@ -149,12 +276,16 @@ export function useBootstrapSyncEffects(
   const isRealQueryResult = typeof query.dataUpdatedAt === 'number'
   const data = query.data as
     | {
+        runtime_mode?: string
+        user?: { id?: string | null; role?: string } | null
         services?: Parameters<typeof toService>[0][]
         active_service_id?: string | null
         pop_geo?: Parameters<ReturnType<typeof usePopGeoStore.getState>['setMap']>[0]
         pops?: Record<string, [number | null, number | null]>
         settings?: {
           is_remote_analyst?: boolean
+          needs_login?: boolean
+          mask_ips?: boolean
         }
         debug_state?: {
           query_debug_visibility?: string
@@ -172,26 +303,43 @@ export function useBootstrapSyncEffects(
       return
     }
     _lastSyncedBootstrapData = data
+    applyBootstrapRuntimeMode(data)
+    if (IS_CLOUD_MODE || isCloudMode() || data.runtime_mode === 'cloud') {
+      const needsLogin = Boolean(data.settings?.needs_login)
+      const maskIps = Boolean(data.settings?.mask_ips)
+      const userId = needsLogin ? null : (data.user?.id ?? null)
+      const role = needsLogin ? null : (data.user?.role ?? null)
+      const nextIdentity = cloudCacheIdentity(data)
+      void import('@/lib/cloud-engine/dashboard/client')
+        .then(async ({ setDashboardCacheIdentity }) => {
+          if (_lastSyncedBootstrapData !== data) return
+          await setDashboardCacheIdentity(nextIdentity)
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (_lastSyncedBootstrapData !== data) return
+          void syncOpsCacheForSession({ userId, role, maskIps, needsLogin })
+        })
+    }
     const { setServices, setInitialized } = useServiceStore.getState()
     setServices((data.services ?? []).map(toService))
     setInitialized(true)
 
-    usePopGeoStore.getState().setMap(data.pop_geo ?? {})
+    usePopGeoStore.getState().setMap({ ...DEFAULT_POP_GEO, ...(data.pop_geo ?? {}) })
 
+    const locations: Record<string, [number, number]> = { ...DEFAULT_POP_LOCATIONS }
     const popsRaw = data.pops
     if (popsRaw) {
-      const locations: Record<string, [number, number]> = {}
       for (const [code, [lat, lon]] of Object.entries(popsRaw)) {
         if (lat != null && lon != null) locations[code] = [lat, lon]
       }
-      usePopGeoStore.getState().setLocations(locations)
     }
+    usePopGeoStore.getState().setLocations(locations)
 
-    useSessionRoleStore.getState().setIsRemoteAnalyst(
-      data?.settings?.is_remote_analyst === true,
-    )
+    const role = productRoleFromBootstrap(data)
+    useSessionRoleStore.getState().setRole(role)
 
-    const isAnalyst = data?.settings?.is_remote_analyst === true
+    const isAnalyst = productRoleIsAnalyst(role)
     const queryVis = data?.debug_state?.query_debug_visibility ?? 'disabled'
     const apiVis = data?.debug_state?.api_call_debug_visibility ?? 'disabled'
 
@@ -249,15 +397,50 @@ export function useBootstrapSyncEffects(
   }, [data, bootstrapIsStale, resolvedActiveServiceId, isRealQueryResult])
 }
 
-export function useBootstrap() {
+function syncBootstrapServiceStore(data: {
+  services?: Parameters<typeof toService>[0][]
+  active_service_id?: string | null
+} | null | undefined): void {
+  if (!data) return
+  const store = useServiceStore.getState()
+  if (store.isInitialized) return
+  const services = (data.services ?? []).map(toService).filter((s) => Boolean(s.id))
+  store.setServices(services)
+  store.setInitialized(true)
+
+  const currentId = store.activeServiceId
+  const urlServiceId =
+    typeof window !== 'undefined' ? new URLSearchParams(window.location.search).get('service') : null
+  const defaultId =
+    services.length > 0
+      ? urlServiceId && services.some((s) => s.id === urlServiceId)
+        ? urlServiceId
+        : data.active_service_id && services.some((s) => s.id === data.active_service_id)
+          ? data.active_service_id
+          : (services[0]?.id ?? null)
+      : null
+  if ((!currentId && defaultId) || (currentId && !services.some((s) => s.id === currentId))) {
+    store.setActiveServiceId(defaultId)
+  }
+}
+
+function useBootstrapQuery() {
   const queryClient = useQueryClient()
-  const query = useQuery({
+  useEffect(() => subscribeCloudMetadataInvalidation(() => {
+    void queryClient.invalidateQueries({ queryKey: queryKeys.bootstrap() })
+    void queryClient.invalidateQueries({ queryKey: queryKeys.services() })
+    void queryClient.invalidateQueries({ queryKey: queryKeys.logFieldsCatalog() })
+    void queryClient.invalidateQueries({ queryKey: queryKeys.rumStatusAll() })
+    void queryClient.invalidateQueries({ queryKey: queryKeys.scoringStatusAll() })
+  }), [queryClient])
+
+  return useQuery({
     queryKey: queryKeys.bootstrap(),
-    queryFn: async () => {
-      const data = await unwrapClient(client.GET('/api/bootstrap'))
-      useSessionRoleStore.getState().setIsRemoteAnalyst(
-        data?.settings?.is_remote_analyst === true,
-      )
+    queryFn: async ({ signal }) => {
+      const data = await unwrapClient(client.GET('/api/bootstrap', { signal }))
+      applyBootstrapRuntimeMode(data)
+      useSessionRoleStore.getState().setRole(productRoleFromBootstrap(data))
+      syncBootstrapServiceStore(data)
       seedBootstrapDependentCaches(queryClient, data)
       return data
     },
@@ -275,7 +458,10 @@ export function useBootstrap() {
       return settings?.initializing === true ? 2000 : false
     },
   })
+}
 
+export function useBootstrap() {
+  const query = useBootstrapQuery()
   const activeServiceId = useServiceStore(state => state.activeServiceId)
   useBootstrapSyncEffects(query, activeServiceId)
 
@@ -292,9 +478,10 @@ export function useLogFieldsCatalog(serviceId?: string) {
 
   return useQuery({
     queryKey: queryKeys.logFieldsCatalog(sid),
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       return await unwrapClient(
         client.GET('/api/log-fields/catalog', {
+          signal,
           params: { query: { service_id: sid } },
         }),
       )
@@ -323,17 +510,27 @@ interface UseFieldValuesOptions {
 }
 
 export function useFieldValues({ field, search, limit = 50, enabled = true }: UseFieldValuesOptions) {
+  const queryClient = useQueryClient()
   const activeServiceId = useServiceStore(s => s.activeServiceId)
   const { startTime, endTime } = useFilterStore(
     useShallow(s => ({ startTime: s.startTime, endTime: s.endTime }))
   )
-  const filterPayload = useDebouncedFilterPayload()
+  const filterPayload = useDebouncedFilterPayload(true)
+  const queryKey = useMemo(
+    () => queryKeys.filtered('dashboard', 'field_values', activeServiceId, startTime, endTime, filterPayload, field, search, limit),
+    [activeServiceId, startTime, endTime, filterPayload, field, search, limit],
+  )
+
+  useEffect(() => {
+    if (!enabled) void queryClient.cancelQueries({ queryKey, exact: true })
+  }, [enabled, queryClient, queryKey])
 
   return useQuery({
-    queryKey: queryKeys.filtered('dashboard', 'field_values', activeServiceId, startTime, endTime, filterPayload, field, search),
-    queryFn: async () => {
+    queryKey,
+    queryFn: async ({ signal }) => {
       return await unwrapClient(
         client.POST('/api/dashboard/field-values', {
+          signal,
           body: {
             start_time: startTime,
             end_time: endTime,
@@ -351,17 +548,28 @@ export function useFieldValues({ field, search, limit = 50, enabled = true }: Us
 
 /**
  * Single source of truth for "is this log field / field-group actually enabled
- * for the active service?" — derived from `bootstrap.active_log_field_ids`.
+ * for the active (or specified) service?" — derived from `bootstrap.services`
+ * first so per-service switches/inspections stay cached with zero extra fetches,
+ * falling back to `bootstrap.active_log_field_ids`.
  */
-export function useActiveLogFields() {
-  const { data: bootstrap } = useBootstrap()
-  const { data: catalog } = useLogFieldsCatalog()
+export function useActiveLogFields(serviceIdOverride?: string | null) {
+  const { data: bootstrap } = useBootstrapQuery()
+  const activeServiceId = useEffectiveServiceId()
+  const effectiveSid = serviceIdOverride ?? activeServiceId ?? bootstrap?.active_service_id ?? null
+  const { data: catalog } = useLogFieldsCatalog(effectiveSid ?? undefined)
 
   return useMemo(() => {
-    const ids =
-      (bootstrap as { active_log_field_ids?: string[] } | undefined)?.active_log_field_ids ?? []
-    const activeIds = new Set<string>(ids)
-    const ready = activeIds.size > 0
+    const matchedSvc = effectiveSid
+      ? bootstrap?.services?.find((s) => s.service_id === effectiveSid)
+      : undefined
+    const svcIds = (matchedSvc as { active_log_field_ids?: unknown } | undefined)?.active_log_field_ids
+    const topLevelIds =
+      !effectiveSid || effectiveSid === bootstrap?.active_service_id
+        ? (bootstrap as { active_log_field_ids?: unknown } | undefined)?.active_log_field_ids
+        : undefined
+    const rawIds = Array.isArray(svcIds) ? svcIds : topLevelIds
+    const ready = Array.isArray(rawIds)
+    const activeIds = new Set<string>(ready ? (rawIds as string[]) : [])
 
     const isFieldActive = (id: string): boolean => !ready || activeIds.has(id)
 
@@ -373,5 +581,5 @@ export function useActiveLogFields() {
     }
 
     return { ready, isFieldActive, isGroupActive }
-  }, [bootstrap, catalog])
+  }, [bootstrap, catalog, effectiveSid])
 }

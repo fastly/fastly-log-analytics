@@ -3,8 +3,9 @@
 import React from 'react'
 import { AlertTriangle } from 'lucide-react'
 import dynamic from 'next/dynamic'
-import { Card, CardContent } from '@/components/ui/card'
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Alert, AlertDescription } from '@/components/ui/alert'
+import { CardHelpButton } from '@/components/ui/confirm-dialog'
 import { useServiceStore } from '@/stores/filterStore'
 import { CHART_COLORS } from '@/lib/utils'
 import {
@@ -193,7 +194,15 @@ export function SecurityTab({ tick, rtDown, historicalHref, series, rollingAvg }
       />
       <SectionHeading>WAF Signal Classification</SectionHeading>
       <Card>
-        <CardContent className="pt-4">
+        <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+          <CardTitle className="text-sm font-medium">Top WAF Signals</CardTitle>
+          <CardHelpButton title="About WAF Signal Classification" ariaLabel="About WAF Signal Classification">
+            <p className="text-sm text-muted-foreground">
+              Ranks the most active Fastly Next-Gen WAF signal tags detected in live requests so operators can immediately spot dominant attack vectors during an incident.
+            </p>
+          </CardHelpButton>
+        </CardHeader>
+        <CardContent>
           <CorrelatorLeaderboard dimension="waf_sig" serviceId={activeServiceId} limit={5} />
         </CardContent>
       </Card>
@@ -242,6 +251,7 @@ export function NetworkTab({ tick, rtDown, historicalHref, series, rollingAvg }:
       <RealtimeChart
         title="PoP Count"
         yAxisSuffix=" PoPs"
+        helpText="Tracks how many Fastly edge POPs are actively serving your traffic vs how many are reporting elevated error rates over time."
         traces={seriesTraces(series, [
           ['Active PoPs', CHART_COLORS.info, (d) => d.pop_count ?? 0],
           ['Degraded', CHART_COLORS.danger, (d) => d.degraded_pops?.length ?? 0],
@@ -249,7 +259,15 @@ export function NetworkTab({ tick, rtDown, historicalHref, series, rollingAvg }:
       />
       <SectionHeading>Traffic Distribution</SectionHeading>
       <Card>
-        <CardContent className="pt-4">
+        <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+          <CardTitle className="text-sm font-medium">Edge PoP Traffic Map</CardTitle>
+          <CardHelpButton title="About Traffic Distribution Map" ariaLabel="About Traffic Distribution Map">
+            <p className="text-sm text-muted-foreground">
+              Geographic distribution of live request volume and error rate by Fastly Edge PoP, highlighting regional shifts or localized error hotspots.
+            </p>
+          </CardHelpButton>
+        </CardHeader>
+        <CardContent>
           <PopTrafficMap allPops={data?.all_pops ?? {}} className="h-[420px]" />
         </CardContent>
       </Card>
@@ -259,13 +277,18 @@ export function NetworkTab({ tick, rtDown, historicalHref, series, rollingAvg }:
         dimmed={rtDown}
         cards={(
           [
-            ['HTTP/2', data?.h2_pct],
-            ['HTTP/3', data?.h3_pct],
-            ['IPv6', data?.ipv6_pct],
-            ['TLS 1.2', data?.tls12_pct],
-            ['TLS 1.3', data?.tls13_pct],
+            ['HTTP/2', data?.h2_pct, 'Share of live requests using multiplexed HTTP/2 connections.'],
+            ['HTTP/3', data?.h3_pct, 'Share of live requests negotiated over QUIC (HTTP/3).'],
+            ['IPv6', data?.ipv6_pct, 'Share of client connections arriving over IPv6.'],
+            ['TLS 1.2', data?.tls12_pct, 'Share of TLS handshakes using TLS 1.2.'],
+            ['TLS 1.3', data?.tls13_pct, 'Share of TLS handshakes using modern TLS 1.3 (0-RTT capable).'],
           ] as const
-        ).map(([title, pct]) => ({ title, value: Number((pct ?? 0).toFixed(1)), suffix: '%' }))}
+        ).map(([title, pct, helpText]) => ({
+          title,
+          value: Number((pct ?? 0).toFixed(1)),
+          suffix: '%',
+          helpText,
+        }))}
       />
       <RealtimeChart
         title="Protocol Distribution"

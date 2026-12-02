@@ -1,47 +1,48 @@
 import { Suspense } from 'react'
 import { HydrationBoundary } from '@tanstack/react-query'
 
-import { fetchAssetsServerSide, resolvePageServiceId, seedDehydratedState } from '@/lib/ssr/upstream'
+import { analyticsReportQueryKey } from '@/lib/report-query-key'
+import { isCloudMode } from '@/lib/cloud-engine/mode'
+import {
+  fetchAssetsServerSide,
+  resolveReportPageParams,
+  seedDehydratedState,
+  type ReportSearchParams,
+} from '@/lib/ssr/upstream'
 import AssetsClient from './_sections/AssetsClient'
 import AssetsLoading from './loading'
 
 export const dynamic = 'force-dynamic'
 
-export default async function AssetsShieldPage({
+export default function AssetsShieldPage({
   searchParams,
 }: {
-  searchParams: Promise<{
-    service?: string | string[]
-    start_time?: string | string[]
-    end_time?: string | string[]
-    range?: string | string[]
-    filters?: string | string[]
-  }>
+  searchParams: Promise<ReportSearchParams>
 }) {
-  const params = await searchParams
-  const serviceId = await resolvePageServiceId(params)
-  const isDefaultView =
-    !params.start_time && !params.end_time && !params.range && !params.filters
-
   return (
     <Suspense fallback={<AssetsLoading />}>
-      <AssetsHydratedSection serviceId={serviceId} isDefaultView={isDefaultView} />
+      <AssetsHydratedSection searchParams={searchParams} />
     </Suspense>
   )
 }
 
 async function AssetsHydratedSection({
-  serviceId,
-  isDefaultView,
+  searchParams,
 }: {
-  serviceId: string | undefined
-  isDefaultView: boolean
+  searchParams: Promise<ReportSearchParams>
 }) {
+  const { serviceId, isDefaultView } = await resolveReportPageParams(searchParams)
   const now = new Date()
-  const seed = isDefaultView ? await fetchAssetsServerSide(serviceId, now) : null
+  const seed = isDefaultView && !isCloudMode() ? await fetchAssetsServerSide(serviceId, now) : null
   const dehydratedState = seed
     ? seedDehydratedState(
-        ['assets', 'aggregates', serviceId, seed.rangeToken, seed.anchor, {}],
+        analyticsReportQueryKey({
+          namespace: ['assets', 'aggregates'],
+          serviceId,
+          rangeToken: seed.rangeToken,
+          anchor: seed.anchor,
+          filterPayload: {},
+        }),
         seed.data,
       )
     : null

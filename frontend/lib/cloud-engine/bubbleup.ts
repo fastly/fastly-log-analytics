@@ -1,0 +1,219 @@
+import { analyticsFiltersToSql } from "./query-params";
+import { parseEpochMs } from "./engine-utils";
+import { IP_PII_COLUMNS, SESSION_PII_COLUMNS, scrubIpText } from "./query";
+import { ExpiredDuckDBReadError, isFatalDuckDBError } from "./dashboard/duckdb-bindings";
+
+export type BubbleUpRequest = {
+  dimensions?: string[];
+  maskIps?: boolean;
+  start_time?: string | number;
+  end_time?: string | number;
+  baseline_start_time?: string | number;
+  baseline_end_time?: string | number;
+  filters?: Parameters<typeof analyticsFiltersToSql>[0];
+};
+
+function isPiiFilterKey(rawKey: string): boolean {
+  const lower = rawKey.trim().toLowerCase();
+  const stripped = lower.replace(/^(?:xfilter_|filter_|_cf_)/, "").replace(/_\d+$/, "");
+  return (
+    IP_PII_COLUMNS.has(lower) ||
+    IP_PII_COLUMNS.has(stripped) ||
+    SESSION_PII_COLUMNS.has(lower) ||
+    SESSION_PII_COLUMNS.has(stripped)
+  );
+}
+
+function stripPiiFilters(
+  filters: BubbleUpRequest["filters"],
+): BubbleUpRequest["filters"] {
+  let source: unknown = filters;
+  if (typeof source === "string") {
+    const trimmed = source.trim();
+    if (!trimmed) return {};
+    try {
+      source = JSON.parse(trimmed);
+    } catch {
+      return {};
+    }
+  }
+  if (!source || typeof source !== "object" || Array.isArray(source)) {
+    return {};
+  }
+  const out: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(source)) {
+    if (!isPiiFilterKey(key)) {
+      out[key] = entry;
+    }
+  }
+  return out as BubbleUpRequest["filters"];
+}
+
+export async function bubbleupCloud(
+  req: BubbleUpRequest,
+  executeSql: (sql: string, params?: unknown[], signal?: AbortSignal) => Promise<Record<string, unknown>[]>,
+  getPresentColumns: (keys?: readonly string[]) => Promise<Set<string>>,
+  signal?: AbortSignal
+) {
+  const allowedDims = new Set([
+    "status", "cache", "pop", "country", "asn", "method", "proto",
+    "host", "resp_header_content_type", "url", "client_ip", "edge_sid",
+  ]);
+
+  let dims = (req.dimensions as string[]) || [
+    "status", "cache", "pop", "country", "asn", "method", "proto", "host", "resp_header_content_type", "url"
+  ];
+
+  if (req.maskIps !== true && !req.dimensions) {
+    dims.push("client_ip", "edge_sid");
+  }
+
+  dims = dims.filter((d) => allowedDims.has(d) && !(req.maskIps === true && (d === "client_ip" || d === "edge_sid")));
+
+  const dbCols = new Map<string, string>();
+  for (const d of dims) {
+    if (d === "url") {
+      dbCols.set(d, "split_part(url, '?', 1)");
+    } else if (d === "client_ip") {
+      dbCols.set(d, "ip");
+    } else {
+      dbCols.set(d, d);
+    }
+  }
+
+  const effectiveFilters = req.maskIps === true ? stripPiiFilters(req.filters) : req.filters;
+  const filterSql = analyticsFiltersToSql(
+    effectiveFilters || {}
+  );
+
+  const effWhere = filterSql ? ` AND ${filterSql}` : "";
+
+  const selStart = parseEpochMs(req.start_time) ?? 0;
+  const selEnd = parseEpochMs(req.end_time) ?? 0;
+  const baseStart = parseEpochMs(req.baseline_start_time) ?? 0;
+  const baseEnd = parseEpochMs(req.baseline_end_time) ?? 0;
+
+  const totalSql = `
+    SELECT
+      SUM(CASE WHEN ts_ms >= ? AND ts_ms < ? THEN 1 ELSE 0 END) AS sel_total,
+      SUM(CASE WHEN ts_ms >= ? AND ts_ms < ? THEN 1 ELSE 0 END) AS base_total
+    FROM requests
+    WHERE ((ts_ms >= ? AND ts_ms < ?) OR (ts_ms >= ? AND ts_ms < ?))
+    ${effWhere}
+  `;
+
+  const totalParams = [
+    selStart, selEnd,
+    baseStart, baseEnd,
+    selStart, selEnd,
+    baseStart, baseEnd
+  ];
+
+  const totRows = await executeSql(totalSql, totalParams, signal);
+  const selTotal = Number(totRows[0]?.sel_total || 0);
+  const baseTotal = Number(totRows[0]?.base_total || 0);
+
+  if (selTotal === 0 && baseTotal === 0) {
+    return { dimensions: [] };
+  }
+
+  const resDims = [];
+  const presentCols = await getPresentColumns();
+
+  for (const d of dims) {
+    // Basic check for base column presence. For expressions, just extract the root identifier loosely.
+    const colName = d === "url" ? "url" : d === "client_ip" ? "ip" : d;
+    if (!presentCols.has(colName)) {
+      continue;
+    }
+
+    const colExpr = dbCols.get(d);
+
+    const sql = `
+      SELECT
+        CAST(${colExpr} AS VARCHAR) AS val,
+        SUM(CASE WHEN ts_ms >= ? AND ts_ms < ? THEN 1 ELSE 0 END) AS c_sel,
+        SUM(CASE WHEN ts_ms >= ? AND ts_ms < ? THEN 1 ELSE 0 END) AS c_base
+      FROM requests
+      WHERE ((ts_ms >= ? AND ts_ms < ?) OR (ts_ms >= ? AND ts_ms < ?))
+      AND ${colExpr} IS NOT NULL AND CAST(${colExpr} AS VARCHAR) != ''
+      ${effWhere}
+      GROUP BY 1
+      HAVING c_sel >= 5 OR c_base >= 5
+    `;
+
+    try {
+      const rows = await executeSql(sql, totalParams, signal);
+      const merged = new Map<string, { cSel: number; cBase: number }>();
+      for (const r of rows) {
+        if (r.val == null) continue;
+        const rawVal = String(r.val);
+        if (!rawVal) continue;
+        const val = req.maskIps === true ? scrubIpText(rawVal) : rawVal;
+        const cSel = Number(r.c_sel || 0);
+        const cBase = Number(r.c_base || 0);
+        const prev = merged.get(val);
+        if (prev) {
+          prev.cSel += cSel;
+          prev.cBase += cBase;
+        } else {
+          merged.set(val, { cSel, cBase });
+        }
+      }
+
+      let selValsCount = 0;
+      for (const entry of merged.values()) {
+        if (entry.cSel > 0) selValsCount += 1;
+      }
+      const uniqueRatio = selTotal > 0 ? selValsCount / selTotal : 0;
+
+      const parsedVals = [];
+      let divergence = 0;
+
+      for (const [val, { cSel, cBase }] of merged.entries()) {
+        const selShare = selTotal > 0 ? cSel / selTotal : 0;
+        const baseShare = baseTotal > 0 ? cBase / baseTotal : 0;
+        const delta = Math.abs(selShare - baseShare);
+        const lift = selShare / Math.max(baseShare, 0.001);
+
+        divergence += 0.5 * delta;
+
+        parsedVals.push({
+          value: val,
+          sel_share: selShare,
+          base_share: baseShare,
+          delta,
+          lift
+        });
+      }
+
+      if (parsedVals.length > 0) {
+        parsedVals.sort((a, b) => b.delta - a.delta);
+        resDims.push({
+          dimension: d,
+          divergence,
+          unique_ratio: uniqueRatio,
+          values: parsedVals.slice(0, 50)
+        });
+      }
+    } catch (e) {
+      if (
+        signal?.aborted ||
+        e instanceof ExpiredDuckDBReadError ||
+        isFatalDuckDBError(e)
+      ) {
+        throw e;
+      }
+      // ignore
+    }
+  }
+
+  resDims.sort((a, b) => {
+    const aValid = a.unique_ratio <= 0.90 ? 1 : 0;
+    const bValid = b.unique_ratio <= 0.90 ? 1 : 0;
+    if (aValid !== bValid) return bValid - aValid;
+    return b.divergence - a.divergence;
+  });
+
+  return { dimensions: resDims };
+}

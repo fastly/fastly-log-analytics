@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
+from backend.core.product_role import ProductRole
 from backend.models.admin import (
     LogAccountingResponse,
     LogExtentsResponse,
@@ -26,9 +27,11 @@ class BootstrapService(WireSafeModel):
     service_id: str
     name: str | None = None
     cmcd_enabled: bool | None = None
+    scoring_enabled: bool | None = None
     rum_enabled: bool | None = None
+    logging_enabled: bool | None = None
     rum_log_period: int | None = None
-    is_high_scale: bool | None = None
+    active_log_field_ids: list[str] | None = None
 
 
 class BootstrapSettings(WireSafeModel):
@@ -40,6 +43,7 @@ class BootstrapSettings(WireSafeModel):
     needs_login: bool | None = None
     analyst_email: str | None = None
     analyst_name: str | None = None
+    role: ProductRole | None = None
     mask_ips: bool | None = None
     web_vitals_enabled: bool | None = None
 
@@ -98,7 +102,6 @@ class CronRunEntry(WireSafeModel):
     rows_ingested: int | None = None
     corrupt_rows: int | None = None
     parquet_files_created: int | None = None
-    parquet_files_optimized: int | None = None
     parquet_keys: list[str] = []
     summary: str | None = None
 
@@ -139,6 +142,7 @@ class SchemaResponse(WireSafeModel):
 
     schema_: list[SchemaColumn] = Field(alias="schema")
     table_name: str
+    auxiliary_tables: dict[str, list[SchemaColumn]] | None = None
 
 
 class AuditLogEntry(WireSafeModel):
@@ -194,6 +198,18 @@ class OpsOverviewResponse(WireSafeModel):
     log_accounting: LogAccountingResponse | None = None
 
 
+class BootstrapCapabilities(BaseModel):
+    edition: Literal["high_scale", "cloud"]
+    auth_mode: Literal["share_passcode_oauth", "passkey"]
+    alerts: bool
+    operational_logs: bool
+    postgres_metadata_storage: bool
+    ngwaf_workspaces: bool
+    sqlite_debug_profiler: bool
+    fos_multi_service_restore: bool
+    heartbeat_required: bool
+
+
 class BootstrapResponse(BaseResponse):
     active_service_id: str | None
     services: list[BootstrapService]
@@ -215,6 +231,8 @@ class BootstrapResponse(BaseResponse):
     custom_dashboard_cards: list[CustomCard] = Field(default_factory=list)
     active_log_field_ids: list[str] = Field(default_factory=list)
     ngwaf_configured: bool = False
+    # False hides the Fastly Bots card on an install without a known-bot classifier.
+    fastly_bots_available: bool = True
     # Saved views for the active service, folded in so the frontend can
     # render ViewSelector and rehydrate from URL view params without a
     # second /api/views/{service_id} round-trip on every page nav.
@@ -280,6 +298,7 @@ class BootstrapResponse(BaseResponse):
     # analyst). Shape mirrors the endpoint: ``{labels: [...], counts: {...}}``.
     # ADMIN ONLY.
     scoring_labels: ScoringLabelsListResponse | None = None
+    capabilities: BootstrapCapabilities | None = None
     # section_timings is inherited from BaseResponse.
 
 
@@ -346,6 +365,8 @@ class Alert(BaseModel):
     id: str | None = None
     service_id: str
     name: str
+    alert_type: str | None = None
+    config: dict[str, Any] | None = None
     category: Literal["reliability", "performance", "traffic", "caching"] = "reliability"
     metric: Literal[
         "requests",
@@ -359,21 +380,41 @@ class Alert(BaseModel):
         "hit_rate",
         "bandwidth",
         "ttfb",
-    ]
+    ] = "5xx_rate"
     evaluation_type: Literal["absolute", "relative_increase", "relative_decrease", "anomaly_zscore"] = "absolute"
     evaluation_scope: Literal["all", "edge", "origin"] = "all"
-    operator: Literal[">", "<", ">=", "<="]
-    threshold: float
-    window_min: float
-    comparison_period_min: float | None = None
+    operator: Literal[">", "<", ">=", "<="] = ">"
+    threshold: float = 0.0
+    window_min: float = Field(default=5.0, gt=0, le=10080)
+    comparison_period_min: float | None = Field(default=None, gt=0, le=43200)
     status_codes: list[int] | None = None
     webhook_url: str | None = None
     channels: list[AlertChannel] | None = None
     zscore_threshold: float | None = None
-    baseline_period_days: int | None = None
+    baseline_period_days: int | None = Field(default=None, ge=1, le=90)
     enabled: bool = True
     last_triggered_at: str | None = None
     created_at: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_slo_burn_config(self) -> Alert:
+        if self.alert_type == "slo_burn":
+            cfg = self.config or {}
+            obj = cfg.get("slo_objective")
+            min_req = cfg.get("min_requests")
+            try:
+                obj_val = float(obj) if obj is not None else None
+            except (TypeError, ValueError) as exc:
+                raise ValueError("slo_objective must be a number strictly between 0 and 1") from exc
+            if obj_val is None or not (0.0 < obj_val < 1.0):
+                raise ValueError("slo_objective must be strictly between 0 and 1")
+            try:
+                min_req_val = int(min_req) if min_req is not None else None
+            except (TypeError, ValueError) as exc:
+                raise ValueError("min_requests must be an integer >= 1") from exc
+            if min_req_val is None or min_req_val < 1:
+                raise ValueError("min_requests must be >= 1")
+        return self
 
 
 class AlertListResponse(BaseResponse):

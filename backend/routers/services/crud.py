@@ -11,12 +11,11 @@ from collections.abc import Iterator
 from fastapi import APIRouter, Depends, HTTPException, Request
 
 from backend.core import metadata as metadata_db
-from backend.core.duckdb import ensure_cid_salt
-from backend.core.request_context import get_service_id, get_source
+from backend.core.fos_client import ensure_cid_salt
+from backend.core.request_context import get_service_id, get_source, require_admin
 from backend.models.common import (
     CredentialsUpdateResponse,
     CronScheduleResponse,
-    OkMessageResponse,
     ServiceCredentialsBody,
     ServiceCronSettingsBody,
     ServicesListResponse,
@@ -29,8 +28,10 @@ from backend.utils.router_utils import (
     make_error,
     mutate_service_config,
     raise_internal,
+    redact_error_text,
     stored_fastly_token,
 )
+from backend.utils.sse import sse_payload as _sse
 from backend.utils.sse import sse_response
 
 logger = logging.getLogger(__name__)
@@ -43,14 +44,6 @@ _CacheRegistry.register("services.core._cron_schedule_cache", _cron_schedule_cac
 
 # Whitelisted fields safe to surface to a remote analyst on GET /api/services.
 _ANALYST_SAFE_SERVICE_FIELDS = frozenset({"service_id", "name", "is_active"})
-
-
-def _sse(type_: str, message: str | None = None, **extra: object) -> str:
-    payload: dict[str, object] = {"type": type_}
-    if message is not None:
-        payload["message"] = message
-    payload.update(extra)
-    return json.dumps(payload)
 
 
 def _trim_for_analyst(services: list[dict], allowed_ids: set[str]) -> list[dict]:
@@ -85,7 +78,7 @@ def api_services_list(request: Request, service_id: str | None = Depends(get_ser
     return ServicesListResponse.with_telemetry(services=result, debug_queries=[])
 
 
-@router.post("/services/{service_id}/cron-settings")
+@router.post("/services/{service_id}/cron-settings", dependencies=[Depends(require_admin)])
 def api_service_cron_settings(request: Request, service_id: str, body: ServiceCronSettingsBody):
     from backend import config as svcconfig
 
@@ -96,14 +89,19 @@ def api_service_cron_settings(request: Request, service_id: str, body: ServiceCr
         try:
             yield _sse("progress", current=0, total=4)
             yield _sse("status", f"Applying configuration for {service_id}...")
-            if not svcconfig.load_config(service_id):
+            prev_cfg = svcconfig.load_config(service_id)
+            if not prev_cfg:
                 raise ValueError("Service not found")
+            baseline_raw = svcconfig.snapshot_config(service_id)
+            prev_rum_period = (prev_cfg.get("rum") or {}).get("log_period")
+            if prev_rum_period is None:
+                prev_rum_period = prev_cfg.get("rum_log_period")
             yield _sse("progress", current=1, total=4)
-            yield _sse("status", "Updating sync and compaction schedules...")
+            yield _sse("status", "Updating sync and NGWAF schedules...")
 
             def _apply(cfg: dict) -> None:
                 prov = cfg.setdefault("provisioning", {})
-                for cron_key in ("cron_sync", "cron_compact", "cron_ngwaf"):
+                for cron_key in ("cron_sync", "cron_ngwaf"):
                     incoming = body_payload.get(cron_key)
                     if incoming is None:
                         continue
@@ -128,8 +126,39 @@ def api_service_cron_settings(request: Request, service_id: str, body: ServiceCr
 
             yield _sse("progress", current=2, total=4)
             yield _sse("status", "Saving settings to local database...")
-            if svcconfig.mutate_config(service_id, _apply) is None:
+            updated_cfg = svcconfig.mutate_config(service_id, _apply)
+            if updated_cfg is None:
                 raise ValueError("Service not found")
+            rum_incoming = body_payload.get("rum")
+            new_rum_period = (updated_cfg.get("rum") or {}).get("log_period")
+            if new_rum_period is None:
+                new_rum_period = updated_cfg.get("rum_log_period")
+            rum_period_changed = (
+                isinstance(rum_incoming, dict)
+                and rum_incoming.get("log_period") is not None
+                and new_rum_period != prev_rum_period
+            )
+            token = stored_fastly_token(updated_cfg)
+            if rum_period_changed and token:
+                from backend.provision.declarative.reconciler import transactional_vcl_reconcile
+
+                yield _sse("status", "Reconciling RUM Fastly logging period...")
+                try:
+                    reconcile_res = transactional_vcl_reconcile(
+                        service_id,
+                        token,
+                        dry_run=False,
+                        activate=True,
+                        status_cb=None,
+                    )
+                    if getattr(reconcile_res, "error", None):
+                        raise RuntimeError(reconcile_res.error)
+                except Exception:
+                    if baseline_raw is not None:
+                        svcconfig.restore_config_snapshot(service_id, baseline_raw)
+                    raise
+            elif baseline_raw is not None:
+                svcconfig.record_deployed_config(service_id)
             yield _sse("progress", current=3, total=4)
             yield _sse("status", "Synchronizing APScheduler...")
             try:
@@ -137,32 +166,17 @@ def api_service_cron_settings(request: Request, service_id: str, body: ServiceCr
 
                 _sync_crontab()
             except Exception as e:
-                yield _sse("status", f"Warning: Cron sync failed: {e}")
+                yield _sse("status", f"Warning: Cron sync failed: {redact_error_text(e)}")
             _record_audit_best_effort(service_id, "cron_settings_update", body_payload, "stream")
             yield _sse("progress", current=4, total=4)
             yield _sse("done", "Successfully applied changes.")
         except Exception as e:
-            yield _sse("error", str(e))
+            yield _sse("error", redact_error_text(e))
 
     return sse_response(stream())
 
 
-@router.delete(
-    "/services/{service_id}/time-range",
-    response_model=OkMessageResponse,
-    response_model_exclude_unset=True,
-)
-def api_service_clear_time_range(service_id: str):
-    """Remove the persisted time_range filter from a service config."""
-    cfg = load_service_config(service_id)
-    if "time_range" not in cfg.get("provisioning", {}):
-        return {"ok": True, "message": "No time_range was set."}
-    mutate_service_config(service_id, lambda c: c.setdefault("provisioning", {}).pop("time_range", None))
-    _record_audit_best_effort(service_id, "time_range_cleared", {}, "api_service_clear_time_range")
-    return {"ok": True, "message": "time_range cleared. Cron will now ingest all available data."}
-
-
-@router.get("/cron-runs/{run_id}/stream")
+@router.get("/cron-runs/{run_id}/stream", dependencies=[Depends(require_admin)])
 async def cron_logs_stream(run_id: int, service_id: str | None = Depends(get_service_id)):
     from backend.cron.scheduler import get_progress
 
@@ -239,7 +253,12 @@ async def cron_logs_stream(run_id: int, service_id: str | None = Depends(get_ser
     return sse_response(stream())
 
 
-@router.get("/cron-schedule", response_model=CronScheduleResponse, response_model_exclude_unset=True)
+@router.get(
+    "/cron-schedule",
+    response_model=CronScheduleResponse,
+    response_model_exclude_unset=True,
+    dependencies=[Depends(require_admin)],
+)
 def api_cron_schedule(source: dict = Depends(get_source)):
     from backend.cron.scheduler import build_cron_schedule_payload
 
@@ -261,79 +280,107 @@ def api_cron_schedule(source: dict = Depends(get_source)):
     "/services/{service_id}/credentials",
     response_model=CredentialsUpdateResponse,
     response_model_exclude_unset=True,
+    dependencies=[Depends(require_admin)],
 )
 def api_service_update_credentials(request: Request, service_id: str, body: ServiceCredentialsBody):
-    """Rotate or validate and update FOS credentials for a service."""
-    import botocore.exceptions
-
-    from backend.core.duckdb import _get_fos_client
+    """Rotate FOS credentials via Fastly API token for a service."""
+    from backend import config as svcconfig
+    from backend.core.fos_client import clear_fos_client
 
     require_service_in_scope(request, service_id)
     cfg = load_service_config(service_id)
-    region = cfg.get("fos_region", "us-east-1")
     bucket = cfg.get("fos_bucket", "")
-    endpoint = cfg.get("fos_endpoint") or f"{region}.object.fastlystorage.app"
-    api_token, access_key, secret_key = body.api_token.strip(), body.access_key.strip(), body.secret_key.strip()
-    if api_token:
-        from backend.core.fastly.client import fastly
+    api_token = body.api_token.strip()
+    if not api_token:
+        raise HTTPException(
+            status_code=400,
+            detail=make_error("fos_credentials_missing", "Fastly API token is required to rotate FOS credentials"),
+        )
+    from backend.core.fastly.client import fastly
+    from backend.provision.declarative.reconciler import (
+        reconcile_cdn_service_state,
+        transactional_vcl_reconcile,
+    )
+    from backend.provision.opaque_names import generate_opaque_label
 
-        desc = f"fos-log-analysis-{service_id}-{int(time.time())}"
-        try:
-            key = fastly(
-                "POST",
-                "/resources/object-storage/access-keys",
-                {"permission": "read-write-objects", "description": desc, "buckets": [bucket]},
-                token=api_token,
+    baseline_raw = svcconfig.snapshot_config(service_id)
+    desc = f"fos-log-analysis-{generate_opaque_label('key')}"
+    try:
+        key = fastly(
+            "POST",
+            "/resources/object-storage/access-keys",
+            {"permission": "read-write-objects", "description": desc, "buckets": [bucket]},
+            token=api_token,
+        )
+    except RuntimeError as e:
+        raise_internal(logger, e, code="fos_key_create_failed", status=400)
+    new_key_id = key.get("id") or key["access_key"]
+    old_key_id = (cfg.get("provisioning") or {}).get("fos_key_id") or cfg.get("fos_access_key_id")
+    try:
+        updated_cfg = mutate_service_config(
+            service_id,
+            lambda c: _store_fos_credentials(c, key["access_key"], key["secret_key"]),
+        )
+        effective_cfg = updated_cfg if isinstance(updated_cfg, dict) else cfg
+        has_cdn = bool(
+            effective_cfg.get("cdn_url")
+            or (effective_cfg.get("fos_proxy") or {}).get("domain")
+            or effective_cfg.get("cdn_service_id")
+            or (effective_cfg.get("provisioning") or {}).get("cdn_service_id")
+        )
+        if has_cdn:
+            reconcile_cdn_service_state(service_id, api_token, activate=True)
+        is_terraform = (
+            effective_cfg.get("storage_mode") == "terraform"
+            or (effective_cfg.get("provisioning") or {}).get("storage_mode") == "terraform"
+        )
+        if svcconfig.is_rum_enabled(effective_cfg) and not is_terraform:
+            vcl_res = transactional_vcl_reconcile(
+                service_id,
+                api_token,
+                dry_run=False,
+                activate=True,
             )
-        except RuntimeError as e:
-            raise_internal(logger, e, code="fos_key_create_failed", status=400)
-        old_key_id = cfg.get("provisioning", {}).get("fos_key_id")
-        if old_key_id and old_key_id != key["access_key"]:
+            if getattr(vcl_res, "error", None):
+                raise RuntimeError(vcl_res.error)
+        if old_key_id and old_key_id not in (key["access_key"], new_key_id):
             try:
                 fastly(
-                    "DELETE", f"/resources/object-storage/access-keys/{old_key_id}", token=api_token, expect_empty=True
+                    "DELETE",
+                    f"/resources/object-storage/access-keys/{old_key_id}",
+                    token=api_token,
+                    expect_empty=True,
                 )
             except RuntimeError:
                 pass
-        mutate_service_config(service_id, lambda c: _store_fos_credentials(c, key["access_key"], key["secret_key"]))
+        if baseline_raw is not None:
+            svcconfig.record_deployed_config(service_id)
+        clear_fos_client(service_id)
         return {"ok": True, "message": "Key rotated via Fastly API", "access_key_id": key["access_key"]}
-    if not access_key or not secret_key:
-        raise HTTPException(
-            status_code=400,
-            detail=make_error(
-                "fos_credentials_missing", "Provide either api_token (admin) or both access_key and secret_key"
-            ),
-        )
-    src = {
-        "bucket": bucket,
-        "endpoint": endpoint,
-        "access_key_id": access_key,
-        "secret_access_key": secret_key,
-        "region": region,
-        "storage_mode": "cloud",
-    }
-    try:
-        _get_fos_client(src).list_objects_v2(Bucket=bucket, MaxKeys=1)
-    except botocore.exceptions.ClientError as e:
-        code = e.response.get("Error", {}).get("Code", "Unknown")
-        msg = (
-            "Validation failed: access denied. Check the key and secret."
-            if code in ("AccessDenied", "InvalidAccessKeyId", "SignatureDoesNotMatch")
-            else str(code)
-        )
-        raise HTTPException(status_code=400, detail=make_error("fos_credentials_invalid", msg))
     except Exception as e:
-        raise_internal(logger, e, code="fos_credentials_failed", status=400)
-    mutate_service_config(service_id, lambda c: _store_fos_credentials(c, access_key, secret_key))
-    return {"ok": True, "message": "Credentials updated successfully"}
+        if baseline_raw is not None:
+            svcconfig.restore_config_snapshot(service_id, baseline_raw)
+        else:
+            mutate_service_config(
+                service_id,
+                lambda c: _store_fos_credentials(
+                    c, cfg.get("fos_access_key_id", ""), cfg.get("fos_secret_access_key", "")
+                ),
+            )
+        try:
+            fastly("DELETE", f"/resources/object-storage/access-keys/{new_key_id}", token=api_token, expect_empty=True)
+        except Exception as rollback_err:
+            logger.warning("rotate_fos_credentials rollback key cleanup failed (%s)", type(rollback_err).__name__)
+        raise_internal(logger, e, code="fos_credentials_rotate_failed")
 
 
-@router.post("/services/{service_id}/ngwaf-sync")
-def api_ngwaf_sync(service_id: str):
+@router.post("/services/{service_id}/ngwaf-sync", dependencies=[Depends(require_admin)])
+def api_ngwaf_sync(request: Request, service_id: str):
     """Manually trigger an NGWAF bot-sync run for a service, streamed as SSE."""
+    require_service_in_scope(request, service_id)
     from backend import config as svcconfig
-    from backend.core.duckdb import get_source_for_service, log_cron_run, start_cron_run
-    from backend.core.rollups.security_dims import (
+    from backend.core.fos_client import get_source_for_service, log_cron_run, start_cron_run
+    from backend.cron.jobs.metadata import (
         cleanup_old_bots,
         fetch_verified_bots_paged,
         oldest_unenriched_timestamp,
@@ -362,7 +409,7 @@ def api_ngwaf_sync(service_id: str):
         try:
             run_id = start_cron_run(src, "ngwaf_sync")
         except RuntimeError as e:
-            yield _sse("error", str(e))
+            yield _sse("error", redact_error_text(e))
             return
         retention_days = int(cfg.get("provisioning", {}).get("cron_ngwaf", {}).get("log_retention_days", 30))
         server_name_filter = cfg.get("server_name") or None
@@ -416,6 +463,6 @@ def api_ngwaf_sync(service_id: str):
             yield _sse("done", summary)
         except Exception as e:
             log_cron_run(src, "ngwaf_sync", time.time() - start_time, "error", error_message=str(e), run_id=run_id)
-            yield _sse("error", str(e))
+            yield _sse("error", redact_error_text(e))
 
     return sse_response(stream())

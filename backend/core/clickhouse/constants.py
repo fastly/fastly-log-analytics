@@ -29,6 +29,8 @@ CLICKHOUSE_HIGH_SCALE_TABLES = frozenset(
         "high_scale_batch_publications",
         "request_facts",
         "request_aggregates",
+        "request_insight_hourly",
+        "request_insight_hourly_v2",
         "rum_vitals_facts",
         "rum_error_facts",
         "cmcd_projection_facts",
@@ -42,6 +44,8 @@ CLICKHOUSE_HIGH_SCALE_TABLES = frozenset(
         "performance_scatter_samples",
         "security_minute_dimensions",
         "network_minute_dimensions",
+        "slo_burn_5m",
+        "slo_burn_hourly",
     }
 )
 CLICKHOUSE_HIGH_SCALE_COLUMNS = frozenset(
@@ -71,6 +75,7 @@ CLICKHOUSE_HIGH_SCALE_COLUMNS = frozenset(
         "cmcd",
         "client_id",
         "request_event_id",
+        "req_id",
         "metric_name",
         "metric_value",
         "metric_rating",
@@ -121,6 +126,8 @@ CLICKHOUSE_HIGH_SCALE_COLUMNS = frozenset(
         "pop",
         "tls",
         "ttfb",
+        "resource_url",
+        "sample_rate",
         "error_line",
         "error_col",
         "latency_sum_ms",
@@ -152,6 +159,7 @@ CLICKHOUSE_HIGH_SCALE_COLUMNS = frozenset(
         "origin_ms",
         "edge_ms",
         "cache",
+        "semantic_version",
     }
 )
 CLICKHOUSE_ALLOWED_TABLES = frozenset({CLICKHOUSE_FACT_TABLE}) | CLICKHOUSE_HIGH_SCALE_TABLES
@@ -161,8 +169,8 @@ CLICKHOUSE_TABLE_COLUMNS = {
 }
 _DDL_PASSWORD = re.compile(r"(\bIDENTIFIED\s+WITH\s+\w+\s+BY\s+)'(?:[^'\\]|\\.|'')*'", re.IGNORECASE)
 
-# Per-query settings callers may add. They travel as HTTP settings (never as SQL text, where a user
-# comment could swallow them) and may only narrow what a query can read or return, never widen it.
+# Per-query settings callers may add. They travel as HTTP settings, never as SQL text where a user
+# comment could swallow them. Read settings may only narrow work; the insert token only deduplicates retries.
 _QUERY_SETTINGS = frozenset(
     {
         "additional_table_filters",
@@ -171,6 +179,10 @@ _QUERY_SETTINGS = frozenset(
         "result_overflow_mode",
         "max_rows_to_read",
         "read_overflow_mode",
+        "max_threads",
+        "optimize_aggregation_in_order",
+        "insert_deduplication_token",
+        "schema_inference_mode",
     }
 )
 _PARAM_ESCAPES = {

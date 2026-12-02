@@ -133,14 +133,14 @@ export function getAdvancedSecurityContent(id: string): InsightContent | null {
       return {
         title: 'Session-ID Harvesting',
         icon: <KeyRound className="h-5 w-5 text-primary" />,
-        fields: ['ip', 'cookie_session'],
+        fields: ['ip', 'edge_sid'],
         description: (
           <div className="space-y-4">
-            <p>Flags a single IP presenting a large, spiking number of <em>distinct</em> session cookies — the fingerprint of session-token brute forcing, cookie replay, or credential stuffing that mints a fresh session per attempt.</p>
+            <p>Flags a single IP presenting a large, spiking number of <em>distinct</em> sessions — the fingerprint of session-token brute forcing, cookie replay, or credential stuffing that mints a fresh session per attempt.</p>
             <ul className="space-y-3 list-none pl-0 text-sm text-muted-foreground">
               <li className="flex gap-3">
                 <Fingerprint className="h-5 w-5 shrink-0 text-blue-500" />
-                <span><strong>Hashed at the edge:</strong> the session cookie is SHA-256 hashed at the true edge before it ever reaches storage — we only ever <em>count distinct</em> hashes per IP, never store or show a raw session token.</span>
+                <span><strong>Signed edge session ID:</strong> Edge Session Scoring emits <code>edge_sid</code> from the signed scorer cookie — we only ever <em>count distinct</em> session IDs per IP, never log or expose raw session tokens.</span>
               </li>
               <li className="flex gap-3">
                 <AlertTriangle className="h-5 w-5 shrink-0 text-yellow-500" />

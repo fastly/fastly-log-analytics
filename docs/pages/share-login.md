@@ -1,22 +1,31 @@
-# Analyst Share Login (`/share-login`)
+# Sign-In & Analyst Share Login (`/share-login`)
 
-Sign-in and terms-of-access flow for remote analysts using a live shared instance (see [admin/share.md](admin/share.md) for the admin side). Analysts get no storage credentials; every request runs through the admin's process, scoped to the invited services by `RemoteAccessMiddleware` and `RequestContext`.
+Authentication entry point for **both editions**:
+- **High-Scale:** Sign-in and terms-of-access flow for remote analysts using a live shared instance (see [admin/share.md](admin/share.md)). Analysts get no storage credentials; requests pass through `RemoteAccessMiddleware` and `RequestContext`.
+- **Cloud Serverless:** Primary **WebAuthn Passkey** sign-in and onboarding page for all Cloud users (`admin`, `analyst`, `analyst_masked`); legacy Cloud paths `/setup`, `/sign-in`, and `/invite` redirect to `/share-login` (`compute/cloud/src/shell.rs`).
 
-Source: [`frontend/app/share-login/page.tsx`](../../frontend/app/share-login/page.tsx) (sign-in) and [`frontend/app/share-login/acknowledge/page.tsx`](../../frontend/app/share-login/acknowledge/page.tsx) (terms gate, server-rendered with the current terms fetched through `fetchTosServerSide`, `force-dynamic`); both have a `loading.tsx`.
+Source: [`frontend/app/share-login/page.tsx`](../../frontend/app/share-login/page.tsx) (sign-in / Cloud WebAuthn passkeys) and [`frontend/app/share-login/acknowledge/page.tsx`](../../frontend/app/share-login/acknowledge/page.tsx) (High-Scale-only terms gate via `fetchTosServerSide`, `force-dynamic`); both have a `loading.tsx`.
 
 ## URL parameters
 
-- `token` or `invite`: one-shot invite claim token. Redeemed through `POST /api/share/claim/{token}` on mount; it pre-fills the email and shows "Invitation verified for ...". An invalid or used token shows "This invitation link has expired or is no longer valid."
-- `return` or `next`: in-app path to open after sign-in, validated by `safeReturnTarget` (rejects protocol-relative, backslash and other open-redirect forms) on both pages; default `/dashboard`.
-- `oauth_error`: one of a fixed allow-list of codes (for example `unverified_email`, `not_invited`, `wrong_domain`, `idp_unavailable`) mapped to fixed copy; the raw value is never reflected.
+- `token` or `invite`: on **High-Scale**, redeemed via `POST /api/share/claim/{token}` on mount to pre-fill email; on **Cloud**, passed directly to WebAuthn passkey invite registration (`registerPasskey(displayName, inviteToken)` via `POST /api/auth/register/options` & `verify`, assigning `admin`, `analyst`, or `analyst_masked` without calling `/api/share/claim/*`).
+- `return` or `next`: in-app path validated by `safeReturnTarget` (rejects protocol-relative, backslash, and open redirects); default `/dashboard`.
+- `oauth_error`: allowlisted High-Scale OAuth error codes (`unverified_email`, `not_invited`, `wrong_domain`, `idp_unavailable`) mapped to fixed copy.
 
-## Flow and behavior
+## Flow & Edition Differences
 
-1. The page probes `GET /api/share/auth-config` to decide which modes to show (passcode form, SSO provider buttons). If the probe fails the page falls back to the passcode form.
-2. Passcode sign-in posts `{email, passcode}` to `POST /api/share/login`. Errors shown: 401 "Invalid email or passcode.", 403 `ip_not_whitelisted` "Your IP address is not on the approved list for this invitation.", 429 "Too many failed attempts — temporarily locked out." with a countdown, 503 "The dashboard is at capacity. Try again shortly." A passcode visibility toggle is provided.
-3. If the invite's terms are not yet accepted (`tos_pending`), the server sets the `analyst_pending_session_id` cookie instead of `analyst_session_id` and the page routes to `/share-login/acknowledge`. The pending cookie only reaches the terms and session endpoints; protected analytics routes reject it. Acknowledging posts the exact terms version, after which the session id is rotated into the full `analyst_session_id` cookie and the pending cookie is cleared.
-4. Both cookies are HTTP-only, `SameSite=Strict`, `Path=/`, 24-hour max age, and `Secure` when the public endpoint is HTTPS.
-5. SSO (OAuth/OIDC with PKCE, state and nonce) is an opt-in alternative: `GET /api/share/oauth/authorize` and `/oauth/callback` are top-level navigations that end in a redirect to this page or the app, and converge on the same two-cookie session. Providers are configured through the gitignored `data/system/oauth_providers.json` and `OAUTH_<KEY>_CLIENT_ID` / `_CLIENT_SECRET`; the flow is inert unless `OAUTH_FLOW_STATE_SECRET` is set. `SHARE_PASSCODE_LOGIN_ENABLED=0` disables passcode login at the endpoint.
+### High-Scale (Passcode / OAuth + ToS)
+1. Probes `GET /api/share/auth-config` (falls back to passcode form on error).
+2. Passcode login posts `{email, passcode}` to `POST /api/share/login`: returns `401 invalid_credentials` on wrong passcode *or* unwhitelisted IP (to avoid leaking invite/IP existence; only `POST /api/share/claim/{token}` returns `403 ip_not_whitelisted`), `429` with countdown, and `503` at capacity.
+3. If `tos_pending` is true, issues `analyst_pending_session_id` and redirects to `/share-login/acknowledge`; accepting terms promotes the session to `analyst_session_id`. Both cookies are `HttpOnly`, 24-hour max age, `SameSite=Strict` on passcode login (`SameSite=Lax` on OAuth callback in `invites.py`), and `Secure` over HTTPS.
+4. Optional OAuth/OIDC PKCE flow (`GET /api/share/oauth/authorize`, `/oauth/callback`) uses `OAUTH_FLOW_STATE_SECRET`; `SHARE_PASSCODE_LOGIN_ENABLED=0` disables passcode login.
+
+### Cloud Serverless (WebAuthn Passkeys)
+Cloud disables High-Scale probes (`/api/share/auth-config` and `/api/share/claim/{token}` do not run when `IS_CLOUD_MODE`) and uses Fastly Compute KV-backed WebAuthn (`compute/cloud/src/auth/mod.rs`, `session.rs`) across three flows:
+1. **First-time admin setup:** verify one-time setup code (`POST /api/setup/accept`, issuing 600 s `flp_setup` cookie) -> register passkey (`POST /api/auth/register/options` & `POST /api/auth/register/verify`).
+2. **Sign in with Passkey:** `POST /api/auth/login/options` -> `POST /api/auth/login/verify`.
+3. **Invite redemption (`?token=` / `?invite=`):** register new passkey with display name via `POST /api/auth/register/options` & `verify`.
+4. **Cookies & ToS:** Successful WebAuthn verification sets `flp_session` (`HttpOnly`, `Secure`, `SameSite=Lax`, **12-hour** `SESSION_TTL = 43200` s) plus short-lived signed CDN access cookies (`flp_cdn` / `__Host-flp_cdn`, `180` s). Cloud has no `/api/share/tos` or ToS acknowledgement gate.
 
 ## Backend
 
@@ -36,6 +45,6 @@ Passcodes are hashed with argon2id (legacy scrypt hashes are verified and rehash
 
 ## Tests
 
-- Frontend: [`frontend/__tests__/app/share-login.test.tsx`](../../frontend/__tests__/app/share-login.test.tsx)
+- Frontend: [`frontend/__tests__/app/share-login.test.tsx`](../../frontend/__tests__/app/share-login.test.tsx), [`frontend/__tests__/app/share-login-cloud-setup.test.tsx`](../../frontend/__tests__/app/share-login-cloud-setup.test.tsx)
 - Backend: [`tests/remote_access/test_middleware.py`](../../tests/remote_access/test_middleware.py), [`tests/remote_access/test_oauth.py`](../../tests/remote_access/test_oauth.py), [`tests/remote_access/test_share_db.py`](../../tests/remote_access/test_share_db.py)
 - E2E: `Analyst Share Login Page Contract` and `analyst OAuth login` in [`frontend/e2e/zz-analyst-share-login-lockout.spec.ts`](../../frontend/e2e/zz-analyst-share-login-lockout.spec.ts)

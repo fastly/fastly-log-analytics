@@ -119,8 +119,29 @@ def bridge_uvicorn_loggers() -> None:
 
 audit_log = structlog.get_logger("audit")
 
-ABS_PATH_RE = re.compile(r"(?<![A-Za-z0-9])/(?:srv|var|tmp|data|home|opt|usr|mnt|app)\b(?:/[A-Za-z0-9_./-]*)?")
+ABS_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9])/(?:srv|var|tmp|data|home|opt|usr|mnt|app|etc|root|Users|run|proc|private|Library)\b(?:/[A-Za-z0-9_./-]*)?"
+)
 CID_SALT_LITERAL_RE = re.compile(r"(sha256\(\s*CONCAT\(\s*')[^']*(')", re.IGNORECASE)
+_URL_CREDS_RE = re.compile(r"(?<![A-Za-z0-9+.-])([A-Za-z][A-Za-z0-9+.-]{0,31}://[^/\s:@]*:)([^/\s@]+)(@)")
+_HEADER_SECRET_RE = re.compile(
+    r"(\b(?:Fastly-Key|X-API-Key)\s*:\s*|(?:\bAuthorization\s*:\s*(?:Bearer|Basic)\s+))([^\s'\"`,;)}\]]+)",
+    re.IGNORECASE,
+)
+_SECRET_KEY_NAMES = (
+    r"password|passwd|token|api_key|apikey|secret|secret_key|client_secret"
+    r"|access_key|x-api-key|fastly_key|fastly-key|aws_secret_access_key"
+    r"|aws_access_key_id|fos_secret_access_key"
+)
+_KV_SECRET_RE = re.compile(
+    rf"((?:[?&]|\b)(?:{_SECRET_KEY_NAMES})\s*=\s*)(?:(['\"])([^'\"\r\n]+)\2|([^\s&'\"`,;)}}\]]+))",
+    re.IGNORECASE,
+)
+_JSON_SECRET_RE = re.compile(
+    rf"((['\"])(?:{_SECRET_KEY_NAMES})\2\s*:\s*)(['\"])([^'\"\r\n]+)\3",
+    re.IGNORECASE,
+)
+_AWS_KEY_ID_RE = re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")
 REDACTED = "[redacted]"
 _MIN_SALT_LEN = 8
 _known_salts: set[str] = set()
@@ -141,5 +162,18 @@ def scrub_secrets(text: str) -> str:
     return CID_SALT_LITERAL_RE.sub(r"\1[redacted-salt]\2", text)
 
 
+def _redact_kv_match(match: re.Match[str]) -> str:
+    prefix, quote = match.group(1), match.group(2)
+    if quote:
+        return f"{prefix}{quote}{REDACTED}{quote}"
+    return f"{prefix}{REDACTED}"
+
+
 def redact_error_text(msg: object) -> str:
-    return ABS_PATH_RE.sub("<path>", scrub_secrets(str(msg)))
+    text = scrub_secrets(str(msg))
+    text = _URL_CREDS_RE.sub(r"\1[redacted]\3", text)
+    text = _HEADER_SECRET_RE.sub(r"\1[redacted]", text)
+    text = _KV_SECRET_RE.sub(_redact_kv_match, text)
+    text = _JSON_SECRET_RE.sub(r"\1\3[redacted]\3", text)
+    text = _AWS_KEY_ID_RE.sub(REDACTED, text)
+    return ABS_PATH_RE.sub("<path>", text)

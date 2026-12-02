@@ -8,13 +8,13 @@ only the host-provisioning steps differ.
 
 - **AMI**: Amazon Linux 2023 (al2023-ami-*). Ubuntu 22.04 also works — switch
   `dnf` for `apt` in the install steps if you prefer it.
-- **Instance type**: `t3.large` (2 vCPU / 8 GB RAM) is the minimum. DuckDB and
-  pyarrow load the active session's parquet shards into memory, and the OS plus
-  the Next.js frontend eat ~1 GB before the backend starts. `t3.xlarge`
-  (16 GB) is the comfortable size for a busy single-tenant deploy.
+- **Instance type**: `t3.large` (2 vCPU / 8 GB RAM) is the minimum for running
+  ClickHouse 24.8, PostgreSQL 16, the stateless ingest worker, the FastAPI
+  backend, and the Next.js frontend together. `t3.xlarge` (16 GB) is the
+  comfortable size for a busy single-tenant deploy.
 - **EBS volume**: a single 100 GB gp3 root volume is sufficient for the OS plus
   the container images. Attach a second gp3 volume (100-500 GB depending on
-  cache retention) and mount it at `/mnt/app-data`. The durable data directory
+  ClickHouse retention) and mount it at `/mnt/app-data`. The durable data directory
   must be on EBS — the instance store on `t3` types is ephemeral and will
   vanish on stop/start.
 - **IMDSv2**: Amazon Linux 2023 defaults to IMDSv2 (session-token required).
@@ -65,11 +65,11 @@ echo "UUID=$(sudo blkid -s UUID -o value /dev/nvme1n1) /mnt/app-data ext4 defaul
   | sudo tee -a /etc/fstab
 
 sudo chown -R ec2-user:ec2-user /mnt/app-data
-mkdir -p /mnt/app-data/{data,cache,configs,postgres}
+mkdir -p /mnt/app-data/{data,configs,postgres,clickhouse}
 ```
 
-`docker-compose.prod.yml` bind-mounts `/mnt/app-data/{configs,data,cache,postgres}`
-directly into the `backend` and `postgres` containers (overriding the relative
+`docker-compose.prod.yml` bind-mounts `/mnt/app-data/{configs,data,postgres,clickhouse}`
+directly into the `backend`, `worker`, `postgres`, and `clickhouse` containers (overriding the relative
 paths in `docker-compose.yml`), so `/mnt/app-data` must exist at that path.
 
 ## 4. Caddy / SSL
@@ -90,35 +90,25 @@ image and set the `CLOUDFLARE_API_TOKEN` env var.
 cd /mnt/app-data
 git clone https://github.com/fastly/fastly-log-analytics.git
 cd fastly-log-analytics
-# Create .env from .env.example and set DUCKLAKE_PG_PASSWORD.
-# Copy configs from your local dev box or restore from S3 backup.
-# The backend runs as UID/GID 1000: make data/, cache/, and configs/ writable
-# by that user (sudo chown -R 1000:1000 /mnt/app-data/{data,cache,configs}).
+# Create .env from .env.example and set POSTGRES_PASSWORD and CLICKHOUSE_PASSWORD.
+# Restore PostgreSQL and ClickHouse from their backups (or recover cold-start
+# service config and archives from FOS via scripts/restore_from_fos.py).
+# The backend and worker run as UID/GID 1000: make data/ writable by that user
+# (sudo chown -R 1000:1000 /mnt/app-data/data).
 docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
 ```
 
-The repeat-deploy flow is the platform-agnostic `restart.sh` pattern:
+Use the low-downtime `restart.sh` sequence in [gce.md](gce.md), including its
+force-push handling and Caddy safeguards. When using the Secrets Manager
+wrapper below, define its Compose array as:
 
 ```sh
-#!/usr/bin/env bash
-# ~/restart.sh on the VM
-set -euo pipefail
-cd /mnt/app-data/fastly-log-analytics
-git pull
-docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
-for i in $(seq 1 100); do
-  if curl -fsS 'http://localhost:8000/api/health?deep=1' 2>/dev/null | grep -q '^{"status":"ok"'; then
-    echo "backend warm after $((i * 15))s"
-    exit 0
-  fi
-  sleep 15
-done
-echo "backend did not report ready within 25 min" >&2
-exit 1
+COMPOSE=(/usr/local/sbin/fla-with-aws-secrets docker compose \
+  -f docker-compose.yml -f docker-compose.prod.yml)
 ```
 
-After a force-push to the deploy branch, pre-flight with
-`git fetch && git reset --hard origin/<branch>` before running `restart.sh`.
+Do not replace the reference sequence with one broad `up -d --build`; that
+unnecessarily recreates dependencies and can take Caddy offline.
 
 ### Optional systemd unit
 
@@ -151,21 +141,66 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now fastly-log-analytics
 ```
 
+If the deployment uses Secrets Manager, replace both lifecycle commands with:
+
+```ini
+ExecStart=/usr/local/sbin/fla-with-aws-secrets /usr/bin/docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
+ExecStop=/usr/local/sbin/fla-with-aws-secrets /usr/bin/docker compose -f docker-compose.yml -f docker-compose.prod.yml down
+```
+
+The ID file contains only secret identifiers, not secret values, and should be
+root-owned mode `0644` or stricter. Run `aws --version` first; install AWS CLI
+v2 if the selected AMI does not include it.
+
 ## 6. Secrets management
 
-The stack reads database and auth secrets (`DUCKLAKE_PG_PASSWORD`, `METADATA_DSN`,
-`DUCKLAKE_CATALOG`, `ADMIN_SHARED_SECRET`, `OAUTH_*`) from environment variables,
-while per-service Fastly Object Storage credentials live in `configs/{service_id}.json`
-(and the PostgreSQL metadata store).
-Three options for managing VM environment secrets, in order of preference:
+The stack reads database and auth secrets (`POSTGRES_PASSWORD`, `METADATA_DSN`,
+`CLICKHOUSE_PASSWORD`, `ADMIN_SHARED_SECRET`, `OAUTH_*`) from environment
+variables. Service configuration, including FOS credentials, is stored in
+PostgreSQL (`service_configs` table).
 
-1. **AWS Secrets Manager + `aws secretsmanager get-secret-value`** in a wrapper
-   script that exports the values before `docker compose up`. Lowest blast
-   radius — the secret never lands on disk.
-2. **EC2 instance profile** with an IAM role that can read a single secret
-   from Secrets Manager. The wrapper script uses the instance's IAM role, so
-   the secret never has long-lived AWS keys on the box.
-3. **`.env` file at `/mnt/app-data/fastly-log-analytics/.env`** with
+Two options for managing VM environment secrets, in order of preference:
+
+1. **AWS Secrets Manager through an EC2 instance profile.** Grant the instance
+   role `secretsmanager:GetSecretValue` only for the required secret ARNs.
+   Store each value as a plain Secrets Manager secret, then create
+   `/etc/fastly-log-analytics/aws-secret-ids`:
+
+   ```sh
+   AWS_POSTGRES_PASSWORD_SECRET_ID=<secret-id-or-arn>
+   AWS_CLICKHOUSE_PASSWORD_SECRET_ID=<secret-id-or-arn>
+   ```
+
+   Create `/usr/local/sbin/fla-with-aws-secrets` as root, mode `0755`:
+
+   ```sh
+   #!/usr/bin/env bash
+   set -euo pipefail
+
+   set -a
+   . /etc/fastly-log-analytics/aws-secret-ids
+   set +a
+
+   : "${AWS_POSTGRES_PASSWORD_SECRET_ID:?missing AWS_POSTGRES_PASSWORD_SECRET_ID}"
+   : "${AWS_CLICKHOUSE_PASSWORD_SECRET_ID:?missing AWS_CLICKHOUSE_PASSWORD_SECRET_ID}"
+
+   export POSTGRES_PASSWORD="$(
+     aws secretsmanager get-secret-value \
+       --secret-id "$AWS_POSTGRES_PASSWORD_SECRET_ID" \
+       --query SecretString --output text
+   )"
+   export CLICKHOUSE_PASSWORD="$(
+     aws secretsmanager get-secret-value \
+       --secret-id "$AWS_CLICKHOUSE_PASSWORD_SECRET_ID" \
+       --query SecretString --output text
+   )"
+   exec "$@"
+   ```
+
+   Add equivalent secret-ID variables and exports for any optional auth
+   secrets the install enables. The wrapper must be used by manual restarts
+   and systemd; otherwise Compose will not receive the fetched values.
+2. **`.env` file at `/mnt/app-data/fastly-log-analytics/.env`** with
    `chmod 600 ec2-user:ec2-user`. Simplest, but the secret sits at rest on
    the EBS volume. Acceptable for solo-dev deploys; not acceptable if you
    have multiple admin operators.

@@ -16,10 +16,12 @@ import {
   formatElapsed, TIME_HOVER_LAYOUT, makeTimeXAxis, denseTimeGrid, denseBarTrace, lineTrace,
   secondaryYAxis, withSecondaryAxis, type BuildTrafficDataParams,
 } from '@/lib/utils'
-import { buildTrafficDataAsync } from '@/app/dashboard/_sections/DashboardClient'
+import { buildTrafficDataAsync } from '@/app/dashboard/_sections/DashboardCore'
 import { formatPopGeo } from '@/components/DataTable'
+import { normalizeCookieCompliance } from '@/lib/format'
 import { shouldLoadRumScript } from '@/lib/ssr/upstream'
 import { invalidInput } from '../helpers/page-smoke'
+import { buildZipBlob } from '@/lib/zip'
 import { handlers } from '@/__tests__/helpers/msw/handlers'
 import { proxy as middleware } from '../../proxy'
 import { proxyUpstreamRequest } from '@/lib/api'
@@ -28,7 +30,8 @@ import { GET as jsGet } from '@/app/js/[...path]/route'
 
 describe('formatBytes', () => {
   it.each([
-    [0, '0 B'], [1, '1 B'], [500, '500 B'], [1024, '1 KB'], [1536, '1.5 KB'],
+    [0, '0 B'], [1, '1 B'], [500, '500 B'], [1000, '1000 B'], [1023, '1023 B'], [1024, '1 KB'], [1536, '1.5 KB'],
+    [1000 * 1024, '1000 KB'],
     [1024 * 1024, '1 MB'], [1024 * 1024 * 2.5, '2.5 MB'], [1024 ** 3, '1 GB'], [1024 ** 4, '1 TB'],
   ] as const)('formats %d -> %s', (n, want) => expect(formatBytes(n)).toBe(want))
 })
@@ -62,9 +65,9 @@ describe('downloadAsCsv', () => {
 })
 
 describe('isIpFamilyField, formatPopGeo & shouldLoadRumScript', () => {
-  it('matches client-IP-family columns and rejects non-IP / origin IP columns', () => {
-    for (const col of ['ip', 'client_ip', 'ip_address', 'remote_addr']) expect(isIpFamilyField(col)).toBe(true)
-    for (const col of ['oip', 'country', 'asn', 'city', 'url', 'ua', '']) expect(isIpFamilyField(col)).toBe(false)
+  it('matches client-IP-family and shared PII columns and rejects non-PII columns', () => {
+    for (const col of ['ip', 'client_ip', 'ip_address', 'remote_addr', 'oip']) expect(isIpFamilyField(col)).toBe(true)
+    for (const col of ['country', 'asn', 'city', 'url', 'ua', '']) expect(isIpFamilyField(col)).toBe(false)
     expect([...IP_FAMILY_FIELDS].sort()).toEqual(['client_ip', 'ip', 'ip_address', 'remote_addr'])
   })
 
@@ -225,6 +228,15 @@ describe('toUTCDate, formatTimeAgo & formatLocalDateTime', () => {
     expect(formatLocalDateTime('not-a-date')).toBe(new Date('not-a-date').toLocaleString())
     expect(formatLocalDateTime(iso, opts)).toBe(new Date(iso).toLocaleString(undefined, opts))
   })
+
+  it('treats timestamp strings without an offset as UTC consistently', () => {
+    const naive = '2026-07-01 12:34:56'
+    const utc = new Date('2026-07-01T12:34:56Z')
+    expect(formatLocalDateTime(naive)).toBe(utc.toLocaleString())
+    expect(formatLocalDateTime(naive, { dateStyle: 'short' })).toBe(
+      utc.toLocaleString(undefined, { dateStyle: 'short' }),
+    )
+  })
 })
 
 const ANCHOR = '2026-06-29T12:00:00Z', START = '2026-06-10T00:00:00Z', END = '2026-06-12T00:00:00Z', NOW = new Date(ANCHOR)
@@ -269,6 +281,8 @@ describe('formatCount, formatValue, calculateDelta, formatCountMaybe, formatAbbr
       ['requests', 1000, '1,000'], ['country', 'US', 'United States'], ['country', 'GB', 'United Kingdom'],
       ['city', 'new york', 'New York'], ['pop', 'jfk', 'JFK'], ['region', 'ca', 'CA'],
       ['proto', 3, '3'], ['tls', 1.3, '1.3'], ['proto', '2.0', '2'], ['tls', '1.3', '1.3'], ['proto', 'h2', 'h2'], ['tls', 'TLSv1.3', 'TLSv1.3'],
+      ['asn', 4812, 'AS4812'], ['asn', '4812', 'AS4812'], ['asn', 'AS4812', 'AS4812'], ['client_asn', 13335, 'AS13335'],
+      ['metro', 1234, '1234'], ['ttl', 3600.027, '3,600'], ['age', 12.6, '13'],
     ] as const) {
       expect(formatValue(col, val)).toBe(want)
     }
@@ -411,8 +425,12 @@ describe('buildTrafficData & buildTrafficDataAsync', () => {
     }))
     expect(traces).toHaveLength(3)
     expect(traces[0].y).toEqual([100, 200, 150, 250, 300, 400])
+    expect(traces[0].width).toBe(54000)
+    expect(traces[0].offset).toBe(0)
     expect(traces[1].y).toEqual([90, 180, 140, 220, 280, 350])
+    expect(traces[1].offset).toBeUndefined()
     expect(traces[2].y).toEqual([null, null, null, null, 200, 260])
+    expect(traces[2].offset).toBeUndefined()
 
     const catTraces = buildTrafficData(makeBaseParams({
       metric: '5xx',
@@ -427,6 +445,24 @@ describe('buildTrafficData & buildTrafficDataAsync', () => {
     }))
     expect(catTraces).toHaveLength(2)
     expect([catTraces[0].visible, catTraces[1].visible]).toEqual([true, 'legendonly'])
+    expect(catTraces[0].width).toBe(54000)
+    expect(catTraces[0].offset).toBe(0)
+    expect(catTraces[1].width).toBe(54000)
+    expect(catTraces[1].offset).toBe(0)
+
+    const scatterTrace = buildTrafficData(makeBaseParams({
+      metric: 'p95_latency',
+      aggregates: { metric: 'p95_latency', interval: '1 minute', time_series: [{ time: '2026-10-20T10:00:00Z', value: 42 }] },
+    }))[0]
+    expect(scatterTrace.width).toBeUndefined()
+    expect(scatterTrace.offset).toBeUndefined()
+
+    const unknownIntervalBar = buildTrafficData(makeBaseParams({
+      effectiveInterval: '',
+      aggregates: { metric: 'requests', interval: '', time_series: [{ time: '2026-10-20T10:00:00Z', value: 42 }] },
+    }))[0]
+    expect(unknownIntervalBar.width).toBeUndefined()
+    expect(unknownIntervalBar.offset).toBeUndefined()
   })
 
   it('resolves buildTrafficDataAsync for small, empty, large, and trend datasets', async () => {
@@ -449,19 +485,15 @@ describe('buildTrafficData & buildTrafficDataAsync', () => {
 })
 
 const ALLOWED_GAPS = new Set<string>([
-  'POST /api/services/:service_id/cron-settings', 'DELETE /api/services/:service_id/time-range', 'POST /api/services/:service_id/ngwaf-sync', 'PATCH /api/services/:service_id/custom-fields/:field_name',
+  'POST /api/services/:service_id/cron-settings', 'POST /api/services/:service_id/ngwaf-sync', 'PATCH /api/services/:service_id/custom-fields/:field_name',
   'DELETE /api/cron-runs/:log_id', 'POST /api/assets/aggregates', 'GET /api/assets/aggregates', 'POST /api/sharing/deploy-frontend', 'POST /api/sharing/teardown-frontend',
-  'GET /api/high-scale/request-facts', 'POST /api/high-scale/request-facts', 'GET /api/network/pop-health', 'GET /api/security/threat-intel', 'GET /api/cron-runs/:run_id/stream',
+  'GET /api/network/pop-health', 'GET /api/security/threat-intel', 'GET /api/cron-runs/:run_id/stream',
   'GET /api/log-extents/stream', 'GET /api/admin/events/stream', 'GET /api/usage/operations', 'GET /api/usage/bandwidth', 'GET /api/usage/log-activity', 'GET /api/usage/rum-breakdown',
-  'GET /api/admin/compaction-stats', 'POST /api/admin/consolidate-rollups', 'POST /api/admin/compact/:service_id', 'GET /api/admin/compaction-status/:service_id', 'GET /api/admin/compaction-status',
-  'POST /api/admin/rollups/compact/:service_id', 'POST /api/admin/rollups/compact', 'POST /api/admin/rollups/heal/:service_id', 'POST /api/admin/rollups/heal',
-  'POST /api/admin/rollup-heal/:service_id', 'POST /api/admin/rollup-heal', 'GET /api/admin/rollups/status/:service_id', 'GET /api/admin/rollups/status',
-  'POST /api/admin/rebuild-time-series-rollups', 'POST /api/admin/partial-hour-merge/:service_id', 'POST /api/admin/partial-hour-merge',
-  'GET /api/admin/partial-hour-status/:service_id', 'GET /api/admin/partial-hour-status', 'GET /api/admin/metric-history', 'GET /api/admin/storage-tree',
-  'GET /api/admin/usage-log/export', 'GET /api/admin/slow-queries/count', 'GET /api/admin/slow-queries', 'GET /api/download-folder', 'GET /api/download', 'GET /api/download-all',
-  'POST /api/provision/reconcile', 'POST /api/admin/optimize-now', 'POST /api/admin/local-compact-now',
-  'POST /api/admin/backfill-bundle-rollups', 'POST /api/admin/usage-logging', 'POST /api/admin/reset-rum', 'POST /api/provision/teardown',
-  'PATCH /api/provision/services/:service_id/ngwaf-workspace', 'POST /api/admin/expire-snapshots/:service_id', 'POST /api/admin/metadata-cleanup/:service_id',
+  'GET /api/admin/metric-history', 'GET /api/admin/storage-tree',
+  'GET /api/admin/usage-log/export', 'GET /api/admin/slow-queries/count', 'GET /api/admin/slow-queries', 'GET /api/download-folder', 'GET /api/download',
+  'POST /api/provision/reconcile',
+  'POST /api/admin/usage-logging', 'POST /api/admin/reset-rum', 'POST /api/provision/teardown',
+  'PATCH /api/provision/services/:service_id/ngwaf-workspace', 'POST /api/admin/metadata-cleanup/:service_id',
   'POST /api/admin/sync/:service_id', 'POST /api/admin/full-sweep/:service_id', 'POST /api/admin/gap-heal/:service_id', 'POST /api/admin/ledger/sweep/:service_id',
   'GET /api/admin/ledger/quarantine', 'POST /api/admin/rum/sync/:service_id', 'POST /api/admin/rum/discovery/:service_id', 'POST /api/services/:service_id/scoring/enable',
   'POST /api/services/:service_id/scoring/disable', 'GET /api/services/:service_id/scoring/status', 'GET /api/services/:service_id/scoring/labels', 'POST /api/services/:service_id/scoring/labels',
@@ -473,17 +505,15 @@ const ALLOWED_GAPS = new Set<string>([
   'POST /api/services/:service_id/scoring/exclude-regex/validate', 'GET /api/services/:service_id/scoring/enforce-status-code', 'PUT /api/services/:service_id/scoring/enforce-status-code',
   'PUT /api/services/:service_id/scoring/l2-enforce', 'GET /api/services/:service_id/scoring/matrix-versions', 'POST /api/services/:service_id/scoring/matrix-versions/:version/restore',
   'POST /api/services/:service_id/scoring/rotate-key', 'GET /api/services/:service_id/scoring/audit', 'GET /api/services/:service_id/scoring/threshold', 'PUT /api/services/:service_id/scoring/threshold',
-  'GET /api/services/:service_id/scoring/evaluation/per-reason', 'GET /api/services/:service_id/scoring/dashboard', 'GET /api/security/proxies/export',
-  'GET /api/services/:service_id/rum/analytics', 'GET /api/services/:service_id/rum/live-events', 'GET /api/services/:service_id/cmcd/status', 'POST /api/services/:service_id/cmcd/enable',
-  'POST /api/services/:service_id/cmcd/disable', 'GET /api/services/:service_id/rum/status', 'POST /api/services/:service_id/rum/settings', 'POST /api/services/:service_id/rum/enable',
+  'GET /api/services/:service_id/scoring/evaluation/per-reason', 'GET /api/security/proxies/export',
+  'GET /api/services/:service_id/rum/analytics', 'GET /api/services/:service_id/rum/live-events', 'GET /api/services/:service_id/rum/request-log',
+  'POST /api/services/:service_id/rum/settings', 'POST /api/services/:service_id/rum/enable',
   'POST /api/services/:service_id/rum/disable', 'GET /api/services/:service_id/rum/beacon-health', 'GET /api/services/:service_id/rum/health', 'GET /api/services/:service_id/rum/vitals',
-  'GET /api/services/:service_id/rum/errors', 'POST /api/services/:service_id/rum/upgrade', 'GET /api/services/:service_id/control-room/:tab', 'POST /api/services/:service_id/control-room/mitigations',
-  'POST /api/services/:service_id/control-room/rules', 'POST /api/services/:service_id/control-room/allowlist', 'POST /api/services/:service_id/control-room/big-red-button',
-  'POST /api/services/:service_id/control-room/cost-governor', 'GET /api/services/:service_id/control-room/wizard/state', 'POST /api/services/:service_id/control-room/wizard/step',
-  'GET /api/services/:service_id/realtime-stream', 'GET /api/services/:service_id/log-field-audit', 'POST /api/services/:service_id/control-room/correlate',
-  'GET /api/services/:service_id/control-room/error-stream', 'GET /api/debug/state', 'POST /api/share/logout', 'GET /api/share/heartbeat', 'POST /api/share/claim/:token',
+  'GET /api/services/:service_id/rum/errors', 'POST /api/services/:service_id/rum/upgrade',
+  'GET /api/services/:service_id/realtime-stream', 'POST /api/services/:service_id/control-room/correlate',
+  'GET /api/services/:service_id/control-room/error-stream', 'POST /api/share/logout', 'GET /api/share/heartbeat', 'POST /api/share/claim/:token',
   'POST /api/admin/share/invites/:invite_id/claim-token', 'POST /api/admin/share/backup/export', 'POST /api/admin/share/backup/import', 'POST /api/admin/share/gdpr/erase',
-  'GET /js/rum.js', 'GET /js/faro-sdk.js', 'GET /rum-beacon', 'POST /rum-beacon', 'GET /api/debug/page-telemetry',
+  'GET /js/rum.js', 'GET /js/faro-sdk.js', 'GET /rum-beacon', 'POST /rum-beacon',
 ])
 
 function describeHandler(h: unknown): { method: string; pathname: string } | null {
@@ -545,14 +575,14 @@ describe('middleware /admin gate (security)', () => {
 
   it('enforces spoof resistance, Server Action blocking, non-admin pass-through, and x-service-id propagation', () => {
     expect(middleware(makeReq('http://localhost/admin', { host: 'localhost', 'x-proxied-by-caddy': 'true' })).status).toBe(307)
-    expect(middleware(makeReq('http://localhost/admin', { 'x-proxied-by-caddy': 'maybe' })).status).toBe(200)
+    expect(middleware(makeReq('http://localhost/admin', { 'x-proxied-by-caddy': 'maybe' })).status).toBe(307)
     expect(middleware(makeReq('http://localhost/_next/data/build-id/admin/settings.json', { 'x-proxied-by-caddy': 'true' })).status).toBe(403)
     expect(middleware(makeReq('http://localhost/_next/data/build-id/admin.json')).status).toBe(200)
     expect(middleware(makeReq('http://localhost/', { 'x-proxied-by-caddy': 'true', 'next-action': 'some-action-id' })).status).toBe(403)
     expect(middleware(makeReq('http://localhost/', { 'next-action': 'some-action-id' })).status).toBe(200)
-    for (const p of ['/dashboard', '/logs', '/_next/data/build-id/logs.json']) {
-      expect(middleware(makeReq(`http://localhost${p}`, { 'x-proxied-by-caddy': 'true' })).status).toBe(200)
-    }
+    expect(middleware(makeReq('http://localhost/dashboard', { 'x-proxied-by-caddy': 'true' })).status).toBe(200)
+    expect(middleware(makeReq('http://localhost/logs', { 'x-proxied-by-caddy': 'true' })).status).toBe(307)
+    expect(middleware(makeReq('http://localhost/_next/data/build-id/logs.json', { 'x-proxied-by-caddy': 'true' })).status).toBe(403)
 
     const nextSpy = vi.spyOn(NextResponse, 'next')
     middleware(makeReq('http://localhost/dashboard?service=my-service-id'))
@@ -616,6 +646,31 @@ describe('upstream API/JS proxy route handler (ECONNRESET resilience)', () => {
     }
   })
 
+  it('returns a decoded body even when the client accepts compression, since Next strips Content-Encoding from route-handler responses', async () => {
+    const { gzipSync } = await import('node:zlib')
+    let seenAcceptEncoding: string | undefined
+    const payload = { services: [{ service_id: 'svc-1' }] }
+    const server = await withUpstreamServer((req, res) => {
+      seenAcceptEncoding = req.headers['accept-encoding']
+      res.setHeader('Content-Type', 'application/json')
+      if (/\bgzip\b/.test(seenAcceptEncoding || '')) {
+        res.setHeader('Content-Encoding', 'gzip')
+        res.end(gzipSync(JSON.stringify(payload)))
+        return
+      }
+      res.end(JSON.stringify(payload))
+    })
+    try {
+      const res = await apiGet(new NextRequest('http://localhost:3002/api/bootstrap', { headers: { 'accept-encoding': 'gzip, deflate, br, zstd' } }))
+      expect(res.status).toBe(200)
+      expect(res.headers.get('content-encoding')).toBeNull()
+      expect(await res.json()).toEqual(payload)
+      expect(seenAcceptEncoding).toBe('identity')
+    } finally {
+      await server.close()
+    }
+  })
+
   it('retries idempotent GET once when upstream socket resets with ECONNRESET before headers', async () => {
     let attempts = 0
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
@@ -669,5 +724,67 @@ describe('upstream API/JS proxy route handler (ECONNRESET resilience)', () => {
       errorSpy.mockRestore()
       await server.close()
     }
+  })
+
+  it('surfaces a truncated upstream response as a stream error', async () => {
+    const server = await withUpstreamServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': '24' })
+      res.end('{"short":true}')
+    })
+    try {
+      const res = await apiGet(new NextRequest('http://localhost:3002/api/truncated'))
+      const reader = res.body!.getReader()
+      expect((await reader.read()).done).toBe(false)
+      await expect(reader.read()).rejects.toThrow()
+    } finally {
+      await server.close()
+    }
+  })
+})
+
+describe('normalizeCookieCompliance', () => {
+  it('maps truncated 6-char VCL tokens to canonical labels', () => {
+    expect(normalizeCookieCompliance('missin')).toBe('missing')
+    expect(normalizeCookieCompliance('unknow')).toBe('unknown')
+    expect(normalizeCookieCompliance('tamper')).toBe('tampered')
+    expect(normalizeCookieCompliance('expire')).toBe('expired')
+    expect(normalizeCookieCompliance('valid')).toBe('valid')
+    expect(normalizeCookieCompliance('  Missin  ')).toBe('missing')
+    expect(normalizeCookieCompliance('')).toBe('')
+    expect(normalizeCookieCompliance(null)).toBe('')
+  })
+})
+
+describe('denseTimeGrid half-open window', () => {
+  it('excludes the aligned half-open endTime bucket (50 x 1m buckets and 24 x 1h buckets)', () => {
+    const g1m = denseTimeGrid(['2026-11-24T21:10:00Z'], 60, '2026-11-24T21:10:00Z', '2026-11-24T22:00:00Z')
+    expect(g1m).toHaveLength(50)
+    expect(g1m?.[0]).toBe('2026-11-24T21:10:00.000Z')
+    expect(g1m?.[49]).toBe('2026-11-24T21:59:00.000Z')
+
+    const g1h = denseTimeGrid(['2026-11-23T22:00:00Z'], 3600, '2026-11-23T22:00:00Z', '2026-11-24T22:00:00Z')
+    expect(g1h).toHaveLength(24)
+    expect(g1h?.[0]).toBe('2026-11-23T22:00:00.000Z')
+    expect(g1h?.[23]).toBe('2026-11-24T21:00:00.000Z')
+  })
+})
+
+describe('buildZipBlob', () => {
+  it('writes valid PKZIP STORE archive and maps instructions to README.md', async () => {
+    const blob = buildZipBlob({
+      instructions: '# Readme',
+      'logging_service.tf.json': '{"resource":{}}',
+    })
+    expect(blob.type).toBe('application/zip')
+    const bytes = new Uint8Array(await blob.arrayBuffer())
+    const text = new TextDecoder().decode(bytes)
+    expect(bytes[0]).toBe(0x50)
+    expect(bytes[1]).toBe(0x4b)
+    expect(bytes[2]).toBe(0x03)
+    expect(bytes[3]).toBe(0x04)
+    expect(text).toContain('README.md')
+    expect(text).toContain('# Readme')
+    expect(text).toContain('logging_service.tf.json')
+    expect(text).toContain('{"resource":{}}')
   })
 })

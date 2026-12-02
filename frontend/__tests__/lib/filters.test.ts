@@ -7,8 +7,14 @@ import { applyShare, applySyncStatus, applySystemMetrics, makeCronRunsApplier } 
 import { buildFiltersPayload } from '@/types/api'
 import {
   useFilterStore, useDebugStore, usePopGeoStore, useServiceStore,
-  useSessionRoleStore, useTimezoneStore, type Service,
+  selectIsRemoteAnalyst, useSessionRoleStore, useTimezoneStore, type Service,
 } from '@/stores/filterStore'
+import { DEFAULT_POP_GEO } from '@/lib/popGeo'
+import {
+  buildFilterNavigationHref,
+  resetUnfilteredDashboardRange,
+  resolveDashboardDefaultWindow,
+} from '@/lib/utils'
 import { createTestQueryClient } from '../helpers/page-smoke'
 
 const mockAddFilter = vi.fn()
@@ -23,7 +29,7 @@ beforeEach(() => {
   useDebugStore.setState({ enabled: false, apiCallsEnabled: false })
   usePopGeoStore.setState({ map: {} })
   useServiceStore.setState({ activeServiceId: null, services: [], isInitialized: false })
-  useSessionRoleStore.setState({ isRemoteAnalyst: false })
+  useSessionRoleStore.setState({ role: 'admin' })
   useTimezoneStore.setState({ mode: 'system', timezone: 'UTC' })
   useFilterStore.setState({
     ..._initial,
@@ -131,6 +137,16 @@ describe('hydrateFilterStoreFromUrl', () => {
     setSearch('start_time=2026-01-01T00:00:00Z&end_time=2026-01-02T00:00:00Z')
     await hydrate()
     expect(mockSetRange).toHaveBeenCalledWith('2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z')
+  })
+
+  it('parses Insights start / end params and strips them after hydrating', async () => {
+    setSearch('start=2026-01-01T00:00:00Z&end=2026-01-02T00:00:00Z&filter_url=%2Fapi')
+    await hydrate()
+    expect(mockSetRange).toHaveBeenCalledWith('2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z')
+    expect(mockAddFilter).toHaveBeenCalledWith('url', '/api', 'include')
+    const remaining = new URLSearchParams(window.location.search)
+    expect(remaining.get('start')).toBeNull()
+    expect(remaining.get('end')).toBeNull()
   })
 
   it.each(['24h', '5m'])('parses ?range=%s and calls setRelativeRange with computed start/end', async (token) => {
@@ -407,6 +423,9 @@ describe('makeCronRunsApplier', () => {
         }),
     })
     const unsub = obs.subscribe(() => {})
+    // MIN_SSE_REFETCH_AGE_MS (2_000) skips invalidation right after setQueryData;
+    // advancing 2_100ms stays well inside staleTime (30_000) so obs remains idle until invalidated.
+    vi.advanceTimersByTime(2_100)
 
     applier.apply({ task: 'log_discovery', status: 'running' })
     vi.advanceTimersByTime(100)
@@ -558,13 +577,13 @@ describe('debugStore, popGeoStore, serviceStore, sessionRoleStore & timezoneStor
     expect(parsed.state).toEqual({ activeServiceId: 'svc-1', services: [{ id: 'svc-1', name: 'S' }] })
   })
 
-  it('sessionRoleStore toggles analyst role without persisting to localStorage', () => {
-    expect(useSessionRoleStore.getState().isRemoteAnalyst).toBe(false)
-    useSessionRoleStore.getState().setIsRemoteAnalyst(true)
-    expect(useSessionRoleStore.getState().isRemoteAnalyst).toBe(true)
+  it('sessionRoleStore toggles canonical role without persisting to localStorage', () => {
+    expect(selectIsRemoteAnalyst(useSessionRoleStore.getState())).toBe(false)
+    useSessionRoleStore.getState().setRole('analyst')
+    expect(selectIsRemoteAnalyst(useSessionRoleStore.getState())).toBe(true)
     expect(Object.keys(window.localStorage).find((k) => /role|analyst/i.test(k))).toBeUndefined()
-    useSessionRoleStore.getState().setIsRemoteAnalyst(false)
-    expect(useSessionRoleStore.getState().isRemoteAnalyst).toBe(false)
+    useSessionRoleStore.getState().setRole('admin')
+    expect(selectIsRemoteAnalyst(useSessionRoleStore.getState())).toBe(false)
   })
 
   it('timezoneStore updates manual/system timezones, persists, and migrates pre-v1 blobs', () => {
@@ -586,5 +605,93 @@ describe('debugStore, popGeoStore, serviceStore, sessionRoleStore & timezoneStor
     window.localStorage.setItem('timezone-storage', JSON.stringify({ state: { timezone: 'Asia/Tokyo', mode: 'system' }, version: 1 }))
     useTimezoneStore.persist.rehydrate()
     expect(useTimezoneStore.getState()).toMatchObject({ timezone: 'Asia/Tokyo', mode: 'system' })
+  })
+
+  it('DEFAULT_POP_GEO provides fallback city/country/state entries while initial store stays empty', () => {
+    expect(usePopGeoStore.getState().map).toEqual({})
+    expect(DEFAULT_POP_GEO.SJC).toMatchObject({ city: 'San Jose', country: 'us' })
+    expect(Object.keys(DEFAULT_POP_GEO).length).toBeGreaterThanOrEqual(190)
+    usePopGeoStore.getState().setMap({ ...DEFAULT_POP_GEO, SJC: { city: 'Override', country: 'US', region: 'CA', state: 'CA' } })
+    expect(usePopGeoStore.getState().map.SJC?.city).toBe('Override')
+    expect(usePopGeoStore.getState().map.IAD?.city).toBeTruthy()
+  })
+})
+
+describe('buildFilterNavigationHref & resolveDashboardDefaultWindow', () => {
+  it('strips carried time range when navigating to /dashboard without active filters, but preserves it with filters or on other routes', () => {
+    const unfilteredParams = new URLSearchParams(
+      'range=1h&start_time=2026-06-01T00:00:00Z&end_time=2026-06-01T01:00:00Z',
+    )
+    expect(buildFilterNavigationHref('/dashboard', 'svc-1', unfilteredParams)).toBe('/dashboard?service=svc-1')
+
+    const filteredUrlParams = new URLSearchParams(
+      'range=1h&filters=%7B%22country%22%3A%7B%22mode%22%3A%22include%22%2C%22values%22%3A%5B%22US%22%5D%7D%7D',
+    )
+    expect(buildFilterNavigationHref('/dashboard', 'svc-1', filteredUrlParams)).toBe(
+      '/dashboard?range=1h&filters=%7B%22country%22%3A%7B%22mode%22%3A%22include%22%2C%22values%22%3A%5B%22US%22%5D%7D%7D&service=svc-1',
+    )
+
+    expect(
+      buildFilterNavigationHref('/dashboard', 'svc-1', new URLSearchParams('range=1h'), {
+        hasActiveFilters: true,
+      }),
+    ).toBe('/dashboard?range=1h&service=svc-1')
+
+    expect(buildFilterNavigationHref('/security', 'svc-1', new URLSearchParams('range=1h'))).toBe(
+      '/security?range=1h&service=svc-1',
+    )
+  })
+
+  it('resolves [now - 24h, now] when log history >= 24h or empty, and clamps to exact [earliest_log_at, now] when < 24h', () => {
+    const now = new Date('2026-11-29T20:00:00.000Z')
+    expect(resolveDashboardDefaultWindow(now, null)).toEqual({
+      startTime: '2026-11-28T20:00:00.000Z',
+      endTime: '2026-11-29T20:00:00.000Z',
+      clampedToExtents: false,
+    })
+    expect(resolveDashboardDefaultWindow(now, '2026-11-26T20:00:00.000Z')).toEqual({
+      startTime: '2026-11-28T20:00:00.000Z',
+      endTime: '2026-11-29T20:00:00.000Z',
+      clampedToExtents: false,
+    })
+    expect(resolveDashboardDefaultWindow(now, '2026-11-29T18:00:00.000Z')).toEqual({
+      startTime: '2026-11-29T18:00:00.000Z',
+      endTime: '2026-11-29T20:00:00.000Z',
+      clampedToExtents: true,
+    })
+    const skewed = resolveDashboardDefaultWindow(now, '2026-11-29T20:00:05.000Z')
+    expect(skewed).toEqual({
+      startTime: '2026-11-29T19:59:00.000Z',
+      endTime: '2026-11-29T20:00:00.000Z',
+      clampedToExtents: true,
+    })
+    expect(Date.parse(skewed.startTime)).toBeLessThan(Date.parse(skewed.endTime))
+  })
+
+  it('resetUnfilteredDashboardRange resets unfiltered range state and skips when filters or edgeOnly are active', () => {
+    const now = new Date('2026-11-29T20:00:00.000Z')
+    useFilterStore.getState().setRelativeRange('7d', '2026-11-22T20:00:00.000Z', '2026-11-29T20:00:00.000Z')
+    expect(resetUnfilteredDashboardRange('2026-11-29T17:30:00.000Z', now)).toBe(true)
+    expect(useFilterStore.getState()).toMatchObject({
+      relativeRange: null,
+      isAutoRange: true,
+      compareMode: false,
+      startTime: '2026-11-29T17:30:00.000Z',
+      endTime: '2026-11-29T20:00:00.000Z',
+    })
+
+    useFilterStore.getState().addFilter('country', 'US', 'include')
+    useFilterStore.getState().setRange('2026-11-29T00:00:00.000Z', '2026-11-29T01:00:00.000Z')
+    expect(resetUnfilteredDashboardRange(null, now)).toBe(false)
+    expect(useFilterStore.getState()).toMatchObject({
+      isAutoRange: false,
+      startTime: '2026-11-29T00:00:00.000Z',
+      endTime: '2026-11-29T01:00:00.000Z',
+    })
+
+    useFilterStore.getState().clearFilters()
+    useFilterStore.getState().toggleEdgeOnly()
+    expect(resetUnfilteredDashboardRange(null, now)).toBe(false)
+    expect(useFilterStore.getState().isAutoRange).toBe(false)
   })
 })

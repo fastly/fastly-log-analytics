@@ -1,14 +1,147 @@
 import { subHours } from 'date-fns'
+import type { QueryClient } from '@tanstack/react-query'
 import { useFilterStore } from '@/stores/filterStore'
 import type { FiltersPayload } from '@/types/api'
+import { queryKeys } from './apiQueryKeys'
+import { parseExtentMs } from './chartUtils'
+
+export { parseFilterToken } from './filterToken'
 
 export function buildServiceHref(path: string, serviceId: string | null | undefined): string {
-  return serviceId ? `${path}${path.includes('?') ? '&' : '?'}service=${encodeURIComponent(serviceId)}` : path
+  const safePath = path.startsWith('/') && !path.startsWith('//') ? path : '/'
+  return serviceId
+    ? `${safePath}${safePath.includes('?') ? '&' : '?'}service=${encodeURIComponent(serviceId)}`
+    : safePath
 }
 
-export function buildStreamDetailUrl(token: string, serviceId?: string | null): string {
-  const base = `/sessions/stream?token=${encodeURIComponent(token)}`
-  return serviceId ? `${base}&service=${encodeURIComponent(serviceId)}` : base
+export function normalizeNavPathname(pathname: string | null | undefined): string {
+  if (!pathname) return '/'
+  return pathname.length > 1 && pathname.endsWith('/') ? pathname.replace(/\/+$/, '') : pathname
+}
+
+export function isNavItemActive(pathname: string | null | undefined, itemHref: string): boolean {
+  const normPath = normalizeNavPathname(pathname)
+  const normHref = normalizeNavPathname(itemHref)
+  if (normPath === normHref) return true
+  return normHref !== '/' && normPath.startsWith(`${normHref}/`)
+}
+
+const CANONICAL_FILTER_URL_PARAMS = ['range', 'start_time', 'end_time', 'filters'] as const
+
+export function buildFilterNavigationHref(
+  path: string,
+  serviceId: string | null | undefined,
+  currentParams: Pick<URLSearchParams, 'get'>,
+  options?: { hasActiveFilters?: boolean },
+): string {
+  const target = new URL(path, 'http://localhost')
+  const stripRangeForUnfilteredDashboard =
+    target.pathname === '/dashboard' &&
+    !currentParams.get('filters') &&
+    !currentParams.get('view') &&
+    !options?.hasActiveFilters
+  const carriedKeys = stripRangeForUnfilteredDashboard
+    ? (['service'] as const)
+    : (['service', ...CANONICAL_FILTER_URL_PARAMS] as const)
+  for (const key of carriedKeys) {
+    const value = currentParams.get(key)
+    if (value !== null && !target.searchParams.has(key)) target.searchParams.set(key, value)
+  }
+  if (serviceId) target.searchParams.set('service', serviceId)
+  return `${target.pathname}${target.search}${target.hash}`
+}
+
+const DEFAULT_DASHBOARD_WINDOW_MS = 24 * 3_600_000
+const MIN_DASHBOARD_AUTO_WINDOW_MS = 60_000
+
+export interface DashboardDefaultWindow {
+  startTime: string
+  endTime: string
+  clampedToExtents: boolean
+}
+
+export function resolveDashboardDefaultWindow(
+  now: Date = new Date(),
+  earliestLogAt?: string | null,
+): DashboardDefaultWindow {
+  const endMs = now.getTime()
+  const defaultStartMs = endMs - DEFAULT_DASHBOARD_WINDOW_MS
+  const earliestMs = parseExtentMs(earliestLogAt, 'earliest')
+  if (earliestMs !== null && earliestMs > defaultStartMs) {
+    const startMs = Math.min(earliestMs, endMs - MIN_DASHBOARD_AUTO_WINDOW_MS)
+    return {
+      startTime: new Date(startMs).toISOString(),
+      endTime: new Date(endMs).toISOString(),
+      clampedToExtents: true,
+    }
+  }
+  return {
+    startTime: new Date(defaultStartMs).toISOString(),
+    endTime: new Date(endMs).toISOString(),
+    clampedToExtents: false,
+  }
+}
+
+export function resetUnfilteredDashboardRange(
+  earliestLogAt?: string | null,
+  now: Date = new Date(),
+  options: { skipIfFreshMs?: number } = {},
+): boolean {
+  const store = useFilterStore.getState()
+  if (store.filters.length > 0 || store.edgeOnly) return false
+  const next = resolveDashboardDefaultWindow(now, earliestLogAt)
+  if (
+    options.skipIfFreshMs !== undefined &&
+    store.isAutoRange &&
+    store.relativeRange === null &&
+    !store.compareMode
+  ) {
+    const endMs = Date.parse(store.endTime)
+    const startMs = Date.parse(store.startTime)
+    if (
+      Number.isFinite(endMs) &&
+      Number.isFinite(startMs) &&
+      Math.abs(now.getTime() - endMs) < options.skipIfFreshMs &&
+      Math.abs(startMs - Date.parse(next.startTime)) < options.skipIfFreshMs
+    ) {
+      return false
+    }
+  }
+  useFilterStore.setState({
+    relativeRange: null,
+    isAutoRange: true,
+    compareMode: false,
+    compareStartTime: null,
+    compareEndTime: null,
+    startTime: next.startTime,
+    endTime: next.endTime,
+  })
+  return true
+}
+
+export function syncUnfilteredDashboardNavigation(
+  serviceId: string | null | undefined,
+  queryClient: Pick<QueryClient, 'getQueryData' | 'invalidateQueries'> | null | undefined,
+  options: { skipIfFreshMs?: number; now?: Date } = {},
+): boolean {
+  const cachedExtents = serviceId
+    ? queryClient?.getQueryData<{ earliest_log_at?: string | null }>(queryKeys.logExtents(serviceId))
+    : undefined
+  const reset = resetUnfilteredDashboardRange(cachedExtents?.earliest_log_at, options.now, {
+    skipIfFreshMs: options.skipIfFreshMs,
+  })
+  if (serviceId && queryClient && !cachedExtents?.earliest_log_at) {
+    void queryClient.invalidateQueries({ queryKey: queryKeys.logExtents(serviceId) })
+  }
+  return reset
+}
+
+export function buildStreamDetailUrl(reference: string, serviceId?: string | null, parameter: 'token' | 'ref' = 'token'): string {
+  return buildServiceHref(`/sessions/stream?${parameter}=${encodeURIComponent(reference)}`, serviceId)
+}
+
+export function buildSessionDetailUrl(reference: string, serviceId?: string | null, parameter: 'token' | 'ref' = 'token'): string {
+  return buildServiceHref(`/sessions/detail?${parameter}=${encodeURIComponent(reference)}`, serviceId)
 }
 
 export function buildSessionDashboardUrl(
@@ -60,6 +193,7 @@ export function quantizeAnchor(iso?: string | null, now: Date = new Date()): str
 }
 
 let hydrated = false
+let initialDocumentHref: { pathname: string; search: string } | null = null
 
 export function rangeLabelToHours(label: string): number | null {
   const m = /^(\d+)([mhd])$/.exec(label)
@@ -90,13 +224,15 @@ export function applyUrlFiltersJsonToStore(
   return false
 }
 
-export function hydrateFilterStoreFromUrl(): void {
+export function hydrateFilterStoreFromUrl(options?: { stripCanonicalParams?: boolean }): void {
   if (hydrated || typeof window === 'undefined') return
   hydrated = true
+  initialDocumentHref = { pathname: window.location.pathname, search: window.location.search }
+  const stripCanonical = options?.stripCanonicalParams ?? true
   const params = new URLSearchParams(window.location.search)
   const qsRange = params.get('range')
-  const qsStart = params.get('start_time')
-  const qsEnd = params.get('end_time')
+  const qsStart = params.get('start_time') ?? params.get('start')
+  const qsEnd = params.get('end_time') ?? params.get('end')
   const qsFilters = params.get('filters')
   const store = useFilterStore.getState()
   const rangeHours = qsRange ? rangeLabelToHours(qsRange) : null
@@ -124,16 +260,30 @@ export function hydrateFilterStoreFromUrl(): void {
   }
   if (touchedRange || touchedFilters) {
     const url = new URL(window.location.href)
-    for (const k of ['range', 'start_time', 'end_time', 'filters']) url.searchParams.delete(k)
+    url.searchParams.delete('start')
+    url.searchParams.delete('end')
+    if (stripCanonical) {
+      for (const k of CANONICAL_FILTER_URL_PARAMS) url.searchParams.delete(k)
+    }
     Array.from(url.searchParams.keys()).forEach((key) => {
       if (key.startsWith('filter_')) url.searchParams.delete(key)
     })
-    window.history.replaceState({}, '', url.toString())
+    const nextUrl = url.toString()
+    if (nextUrl !== window.location.href) {
+      window.history.replaceState({}, '', nextUrl)
+    }
   }
 }
 
 export function _resetUrlHydrationFlag(): void {
   hydrated = false
+  initialDocumentHref = null
+}
+
+export function getInitialDocumentSearch(pathname: string): string | null {
+  return initialDocumentHref?.pathname === pathname && initialDocumentHref.search
+    ? initialDocumentHref.search
+    : null
 }
 
 export function normalizeTabKey(tab: string | null | undefined): string {

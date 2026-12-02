@@ -203,6 +203,19 @@ export interface UseMapDataArgs {
   setTooltip: (t: TooltipInfo | null) => void
 }
 
+type MapBucket = NonNullable<NetworkMapData['map_buckets']>[number]
+
+export function findMapBucket(
+  mapBuckets: NetworkMapData['map_buckets'],
+  bucketIdx: number,
+): MapBucket | undefined {
+  if (!mapBuckets || mapBuckets.length === 0) return undefined
+  if (mapBuckets.some((b) => b.bucket_idx != null)) {
+    return mapBuckets.find((b) => b.bucket_idx === bucketIdx)
+  }
+  return mapBuckets[bucketIdx]
+}
+
 /**
  * Pushes the current bucket's city data into the map's heatmap source and
  * recomputes per-country and per-DMA fill colors.
@@ -231,8 +244,13 @@ export function useMapData({ map, dmaDataRef, data, bucketIdx, metric, isDark, s
       }
 
       setTooltip(null)
-      const bucketData = mapBuckets[bucketIdx]
-      if (!bucketData?.cities) return
+      const bucketData = findMapBucket(mapBuckets, bucketIdx)
+      if (!bucketData?.cities) {
+        const src = map.current.getSource('heatmap') as maplibregl.GeoJSONSource | undefined
+        src?.setData({ type: 'FeatureCollection', features: [] })
+        dmaDataRef.current = {}
+        return
+      }
 
       const resolveCity = (c: MapCity) => {
         const entry = c.city_idx >= 0 && c.city_idx < cityEntries.length ? cityEntries[c.city_idx] : undefined
@@ -259,9 +277,11 @@ export function useMapData({ map, dmaDataRef, data, bucketIdx, metric, isDark, s
           }
         }
 
-        if (c.metro_code) {
-          dmaColors[Number(c.metro_code)] = color
-          nextDmaData[Number(c.metro_code)] = { ...c, city: city.name }
+        const dmaId = Number(c.metro_code)
+        const isUsDma = Number.isFinite(dmaId) && dmaId >= 500 && dmaId <= 900 && (!c.country || c.country === 'US')
+        if (c.metro_code && isUsDma) {
+          dmaColors[dmaId] = color
+          nextDmaData[dmaId] = { ...c, city: city.name }
         } else if (city.lat != null && city.lon != null) {
           features.push({
             type: 'Feature',
@@ -325,4 +345,4 @@ export function useMapData({ map, dmaDataRef, data, bucketIdx, metric, isDark, s
   }, [bucketIdx, data, metric, isDark, dmaDataRef, map, setTooltip])
 }
 
-export const MapLayer = { getScoreColor, useMapInit, useMapData }
+export const MapLayer = { getScoreColor, findMapBucket, useMapInit, useMapData }

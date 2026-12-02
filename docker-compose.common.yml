@@ -4,7 +4,7 @@
 # are identical across topologies live in one place.
 #
 # The backend is deliberately NOT factored out: tests pin its raw per-file YAML
-# (tests/architecture/test_import_boundaries.py, tests/deploy/test_gateway_deployment.py),
+# (tests/architecture/test_import_boundaries.py, tests/chart/test_compose_and_gateway_chart.py),
 # so it stays spelled out in each file.
 services:
   frontend:
@@ -17,16 +17,16 @@ services:
       - COMMIT_HASH=${COMMIT_HASH:-unknown}
 
   caddy:
-    image: caddy:2-alpine
+    image: caddy:2.11.9-alpine
     restart: unless-stopped
 
   postgres:
     restart: unless-stopped
     environment:
       - POSTGRES_USER=fla
-      - POSTGRES_PASSWORD=${DUCKLAKE_PG_PASSWORD:-fla_local_dev}
-      - POSTGRES_DB=ducklake
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-fla_local_dev}
+      - POSTGRES_DB=fla
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U fla -d ducklake"]
+      test: ["CMD-SHELL", "pg_isready -U fla -d postgres && (psql -U fla -d fla -c 'SELECT 1' >/dev/null 2>&1 || createdb -U fla fla)"]
       interval: 10s
       retries: 5

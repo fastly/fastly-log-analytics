@@ -1,96 +1,54 @@
 # Optional private deployment telemetry
 
-This extends the existing application SDK → Prometheus/Tempo path for **Standard
-Compose**, locally and on a single Linux VM. It adds no Collector, Grafana,
-exporters, packages, application endpoint or edge traffic. Deployments that omit
-the overlays keep their existing behavior, including production's disabled
-exporter default. The existing experimental Helm chart also has a separate
-minimal receiver opt-in, described below.
+This extends the existing application SDK → Prometheus/Tempo path for **Docker
+Compose** (`docker-compose.multipod.yml` + `docker-compose.observability.yml`)
+and Kubernetes via Helm (`global.privateObservability.enabled=true`). It adds
+no Collector or public telemetry endpoint, and production Compose keeps the
+disabled exporter default unless opted in.
 
-The existing `docker-compose.observability.yml` remains the **multipod** overlay.
-It still includes Grafana and infrastructure exporters on `app-network`; do not
-merge it into Standard or host-network production.
-
-## Configure an opt-in
+## Configure an opt-in (multipod Docker Compose)
 
 Keep these settings in the operator-owned, untracked `.env`, mode `0600`:
 
 ```dotenv
 OTEL_EXPORTER=otlp
-OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=http://127.0.0.1:9090/api/v1/otlp/v1/metrics
-OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:4318/v1/traces
+OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=http://prometheus:9090/api/v1/otlp/v1/metrics
+OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://tempo:4318/v1/traces
 ```
 
 Both **full signal paths** are required by the existing Python exporters.
 The public overlays only pass settings through; they never enable export by
 default or invent a destination for an unset endpoint.
 
-Append the appropriate files to the deployment's existing Compose file list:
-
-| Deployment | Append in this order |
-|---|---|
-| Local Standard | `docker-compose.observability.standard.yml` |
-| GCE/Linux Standard | `docker-compose.observability.standard.yml`, then `docker-compose.observability.standard.prod.yml` |
-
-Retain the original base/prod files and every existing mTLS/public-HTTPS overlay.
-In particular, do not replace the current `COMPOSE_FILE` with a shortened list
-that drops administrator authentication. Validate the complete configuration
-with `docker compose config --quiet` before using the authorized deployment
-procedure. For a public-only checkout without `COMPOSE_FILE`, equivalent static
-checks are:
+Start the multipod stack with the observability sidecar overlay:
 
 ```sh
-docker compose --env-file /dev/null \
-  -f docker-compose.yml -f docker-compose.observability.standard.yml config --quiet
-docker compose --env-file /dev/null \
-  -f docker-compose.yml -f docker-compose.prod.yml \
-  -f docker-compose.observability.standard.yml \
-  -f docker-compose.observability.standard.prod.yml config --quiet
+docker compose -f docker-compose.multipod.yml -f docker-compose.observability.yml config --quiet
+docker compose -f docker-compose.multipod.yml -f docker-compose.observability.yml up -d
 ```
 
-Activation/recreation requires a deployment. A restart
-script that selects only `backend frontend` must also reconcile the optional
-`prometheus tempo` services; merely adding them to `COMPOSE_FILE` does not start
-them. Local services share the backend network namespace and must be recreated
-together when that namespace is replaced.
+Activation/recreation requires a deployment so backend and worker containers
+receive the updated `OTEL_*` environment variables alongside Prometheus, Tempo,
+and Grafana.
 
 ### Metrics UI
 
-**Prometheus has a built-in query UI. Tempo is API-only.** This option does not
-start or test Grafana. Reach Prometheus (`127.0.0.1:9090` on the VM, or the
-`prometheus` ClusterIP Service on Kubernetes) through an SSH local forward or
-`kubectl port-forward --address=127.0.0.1`. No receiver port is published and no
-public proxy/authentication route is added. Close forwards when finished.
+Prometheus (`127.0.0.1:9090`), Tempo (`127.0.0.1:4318`), and Grafana
+(`127.0.0.1:3000`) bind loopback only in `docker-compose.observability.yml`. On
+Kubernetes, reach `prometheus` via `kubectl port-forward --address=127.0.0.1`.
+Do not expose receiver ports publicly or to analysts.
 
 ## Private listeners and resource envelope
 
-Local receivers join the backend loopback and publish **no ports** on the host.
-Production receivers use host networking but bind only `127.0.0.1`:
-
-| Component | Listener | Storage / retention |
+| Component | Port / Purpose | Storage |
 |---|---|---|
-| Prometheus | `9090`, query API and OTLP metrics | `standard-prometheus-data`, 24 hours or 512 MB of retained TSDB blocks |
-| Tempo | `4318`, OTLP HTTP; `3200`, query API | `standard-tempo-data`, 24-hour trace retention, persisted WAL and blocks |
+| Prometheus | `9090`, query API and OTLP metrics (`observability/prometheus.yml`) | `prometheus-data` |
+| Tempo | `4318`, OTLP HTTP (`deploy/chart/fastly-log-analytics/files/observability/tempo.yml`) | `tempo-data` |
+| Grafana | `3000`, pre-provisioned dashboards | ephemeral unless mounted |
 
-Tempo's internal gRPC/memberlist listeners also bind loopback. No Caddy routes,
-firewall openings, Grafana port `3000`, remote-write receiver or public
-unauthenticated telemetry endpoint is added. Query through backend-container
-execution or an operator-controlled SSH tunnel on the VM. These APIs have no
-application RBAC of their own: loopback and host/Docker administration are the
-access boundary. Do not expose them to analysts or public interfaces.
-
-Each receiver has a 0.5 CPU / 512 MiB memory cap, no swap allowance above that
-memory cap, a 384 MiB Go heap target, and rotated logs (3 × 10 MB). Existing
-backend memory/pool/proxy-trust settings stay untouched. Budget up to **1 GiB
-additional memory and one CPU** before enabling on a small VM. Saturation can
-reject telemetry or restart a receiver; it must not loosen the application's
-existing resource limits.
-
-Named volumes survive container recreation, not host or disk loss. Retention is
-not a filesystem quota: Prometheus head/WAL and Tempo WAL/compaction overhead
-need additional disk space; Tempo has no hard volume byte ceiling here. Monitor
-free space and stop collection before filling the application disk. These are
-bounded, short-retention diagnostics, not an off-host durable telemetry archive.
+These internal APIs have no application RBAC of their own: loopback and
+host/cluster administration are the access boundary. Monitor disk usage for
+the Prometheus/Tempo volumes and avoid enabling on undersized hosts.
 
 ## Verify actual delivery
 
@@ -156,8 +114,9 @@ receiver resource pressure. Do not substitute a health check for the delivery
 test or enable console export.
 
 To disable, restore the previous private exporter settings (normally `none`),
-remove only these two optional overlays, and reconcile the affected containers
-through your normal deployment procedure. Stop/remove only the optional
+drop `-f docker-compose.observability.yml` (or set
+`global.privateObservability.enabled=false` on Helm), and reconcile the affected
+services through your normal deployment procedure. Stop/remove only the optional
 receiver containers; retain their named volumes unless deletion is explicitly
 intended. Do not use `down -v` against the application's Compose project.
 
@@ -170,8 +129,8 @@ existing chart. The two options are mutually exclusive. This reuses the same
 receiver templates/images and adds no Collector, new Kubernetes platform,
 Grafana dependency, exporter or public telemetry ingress.
 
-The minimal option configures the backend, Celery worker and enabled executable
-High-Scale subchart workloads with explicit direct-OTLP signal paths. It rejects
+The minimal option configures the backend and enabled executable High-Scale
+subchart workloads with explicit direct-OTLP signal paths. It rejects
 conflicting explicit exporter/endpoints. Receiver pods use the existing default
 500m CPU / 512 MiB limits, a 384 MiB heap target, non-root/read-only containers,
 24-hour retention, and separate ReadWriteOnce PVCs (Prometheus `1Gi`, Tempo

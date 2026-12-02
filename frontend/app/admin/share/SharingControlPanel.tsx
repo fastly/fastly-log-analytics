@@ -6,7 +6,9 @@ import { Activity, ExternalLink, Loader2, Lock, Wifi, WifiOff, X } from "lucide-
 
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { CardHelpButton } from "@/components/ui/confirm-dialog"
 import { Input } from "@/components/ui/input"
+import { ShareControlHelp } from "../_sections/AdminHelp"
 import { useMounted } from "@/hooks/useBootstrap"
 import { client, extractApiError, unwrapClient } from "@/lib/api"
 import { formatDuration } from "@/lib/utils"
@@ -109,6 +111,9 @@ export function SharingControlPanel({ status, onRefresh, onError }: SharingContr
           <Badge variant={sharingActive ? 'default' : 'secondary'} data-testid="admin-share-status-badge">
             {sharingActive ? 'ACTIVE' : 'OFF'}
           </Badge>
+          <CardHelpButton title="Sharing Controls" label="Sharing Controls help">
+            <ShareControlHelp />
+          </CardHelpButton>
         </div>
         <div className="flex items-center gap-2">
           {sharingActive ? (

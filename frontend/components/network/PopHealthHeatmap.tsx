@@ -2,13 +2,13 @@
 
 import React from 'react'
 import { useServiceQuery } from '@/hooks/useDashboardCards'
-import { client, extractApiError, unwrapClient } from "@/lib/api";
+import { client, extractApiError, queryKeys, unwrapClient } from "@/lib/api";
 import { formatBytes, formatCompactCount, formatCount, cn } from "@/lib/utils";
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/card'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import { Activity, ShieldAlert, Globe, Wifi, Zap, Percent, HardDrive, AlertTriangle } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
-import type { components } from '@/types/api.generated'
+import type { components, FiltersPayload } from '@/types/api'
 import {
   Dialog,
   DialogContent,
@@ -16,6 +16,9 @@ import {
   DialogTitle,
   DialogDescription,
 } from '@/components/ui/dialog'
+import { approxMark, boundMark, readRollupMeta } from '@/components/network/rollupLabels'
+import { CardHelpButton } from '@/components/ui/confirm-dialog'
+import { PopHealthHeatmapHelp } from '@/app/network/_sections/NetworkHelp'
 
 const SKELETON_IDS = Array.from({ length: 16 }, (_, i) => `pop-skeleton-${i}`)
 
@@ -48,14 +51,31 @@ interface PopHealthHeatmapProps {
   serviceId: string
   startTime: string | null
   endTime: string | null
+  filterPayload?: FiltersPayload
+  externalData?: PopHealthItem[] | null
+  externalLoading?: boolean
+  externalError?: Error | null
 }
 
-export function PopHealthHeatmap({ serviceId, startTime, endTime }: PopHealthHeatmapProps) {
+export function PopHealthHeatmap({
+  serviceId,
+  startTime,
+  endTime,
+  filterPayload,
+  externalData,
+  externalLoading,
+  externalError,
+}: PopHealthHeatmapProps) {
   const [selectedPop, setSelectedPop] = React.useState<PopHealthItem | null>(null)
+  const useExternal = externalData !== undefined || externalLoading !== undefined
+  const serializedFilters = React.useMemo(
+    () => (filterPayload && Object.keys(filterPayload).length > 0 ? JSON.stringify(filterPayload) : undefined),
+    [filterPayload],
+  )
 
   // Query PoP Health data using the service-query hook
-  const popHealthQuery = useServiceQuery<PopHealthItem[]>(
-    ['network', 'pop-health', serviceId, startTime, endTime],
+  const popHealthQuery = useServiceQuery(
+    queryKeys.network.popHealth(serviceId, startTime, endTime, serializedFilters),
     async ({ signal }) => {
       const data = await unwrapClient(
         client.GET('/api/network/pop-health', {
@@ -64,18 +84,29 @@ export function PopHealthHeatmap({ serviceId, startTime, endTime }: PopHealthHea
             query: {
               start_time: startTime ?? undefined,
               end_time: endTime ?? undefined,
+              filters: serializedFilters,
             },
           },
         }),
         'Failed to load PoP health data',
       )
-      return data?.data ?? []
-    }
+      return { items: data?.data ?? [], rollup: readRollupMeta(data) }
+    },
+    { enabled: !useExternal },
   )
 
-  const items = React.useMemo(() => popHealthQuery.data ?? [], [popHealthQuery.data])
-  const isLoading = popHealthQuery.isLoading || (popHealthQuery.isFetching && !popHealthQuery.data)
-  const error = popHealthQuery.error
+  const items = React.useMemo(
+    () => (useExternal ? (externalData ?? []) : (popHealthQuery.data?.items ?? [])),
+    [useExternal, externalData, popHealthQuery.data],
+  )
+  const rollup = useExternal ? undefined : popHealthQuery.data?.rollup
+  const hitMark = boundMark(rollup, 'cache_hit_rate')
+  const rttMark = approxMark(rollup, 'p50_rtt_us')
+  const ttfbMark = approxMark(rollup, 'p95_ttfb_ms')
+  const isLoading = useExternal
+    ? Boolean(externalLoading)
+    : popHealthQuery.isLoading || (popHealthQuery.isFetching && !popHealthQuery.data)
+  const error = useExternal ? (externalError ?? null) : popHealthQuery.error
 
   // Metrics aggregates
   const totalRequests = React.useMemo(() => items.reduce((acc, curr) => acc + curr.requests, 0), [items])
@@ -84,15 +115,18 @@ export function PopHealthHeatmap({ serviceId, startTime, endTime }: PopHealthHea
 
   if (isLoading) {
     return (
-      <Card className="shadow-md [contain-intrinsic-size:280px] [content-visibility:auto]">
+      <Card className="shadow-md min-h-[280px]">
         <CardHeader>
-          <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+          <div className="flex items-start justify-between gap-4">
             <div className="space-y-1">
               <CardTitle className="text-lg font-bold flex items-center gap-2">
                 <Globe className="h-5 w-5 text-muted-foreground animate-spin" />
                 Fastly Edge PoP Health Heatmap
               </CardTitle>
             </div>
+            <CardHelpButton title="Fastly Edge PoP Health Heatmap">
+              <PopHealthHeatmapHelp />
+            </CardHelpButton>
           </div>
         </CardHeader>
         <CardContent>
@@ -108,7 +142,7 @@ export function PopHealthHeatmap({ serviceId, startTime, endTime }: PopHealthHea
 
   if (error) {
     return (
-      <Card className="shadow-md border-destructive/20 bg-destructive/5 [contain-intrinsic-size:280px] [content-visibility:auto]">
+      <Card className="shadow-md border-destructive/20 bg-destructive/5 min-h-[280px]">
         <CardHeader>
           <CardTitle className="text-lg font-bold text-destructive flex items-center gap-2">
             <AlertTriangle className="h-5 w-5" />
@@ -124,12 +158,15 @@ export function PopHealthHeatmap({ serviceId, startTime, endTime }: PopHealthHea
 
   if (items.length === 0) {
     return (
-      <Card className="shadow-md [contain-intrinsic-size:280px] [content-visibility:auto]">
-        <CardHeader>
+      <Card className="shadow-md min-h-[280px]">
+        <CardHeader className="flex flex-row items-center justify-between space-y-0">
           <CardTitle className="text-lg font-bold flex items-center gap-2">
             <Globe className="h-5 w-5 text-muted-foreground" />
             Fastly Edge PoP Health Heatmap
           </CardTitle>
+          <CardHelpButton title="Fastly Edge PoP Health Heatmap">
+            <PopHealthHeatmapHelp />
+          </CardHelpButton>
         </CardHeader>
         <CardContent className="h-40 flex flex-col items-center justify-center gap-2 border border-dashed rounded-lg m-6 bg-muted/10">
           <p className="text-muted-foreground font-semibold text-sm">No Edge PoP data recorded in this timeframe.</p>
@@ -140,7 +177,7 @@ export function PopHealthHeatmap({ serviceId, startTime, endTime }: PopHealthHea
   }
 
   return (
-    <Card className="shadow-md transition-all duration-300 [contain-intrinsic-size:280px] [content-visibility:auto]">
+    <Card className="shadow-md transition-all duration-300 min-h-[280px]">
       <CardHeader className="border-b bg-muted/15">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
           <div className="space-y-1">
@@ -152,12 +189,17 @@ export function PopHealthHeatmap({ serviceId, startTime, endTime }: PopHealthHea
               Real-time monitoring of traffic distribution, cache efficiency, and edge metrics per Fastly PoP.
             </p>
           </div>
-          <div className="flex items-center gap-2 font-mono text-[11px] font-semibold text-muted-foreground bg-muted/50 px-2.5 py-1 rounded-md">
-            <span>{activePopsCount} Active PoPs</span>
-            <span className="text-muted-foreground/30">•</span>
-            <span>{formatCompactCount(totalRequests)} Total Reqs</span>
-            <span className="text-muted-foreground/30">•</span>
-            <span>{formatBytes(totalBandwidth)} Bandwidth</span>
+          <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 font-mono text-[11px] font-semibold text-muted-foreground bg-muted/50 px-2.5 py-1 rounded-md">
+              <span>{activePopsCount} Active PoPs</span>
+              <span className="text-muted-foreground/30">•</span>
+              <span>{formatCompactCount(totalRequests)} Total Reqs</span>
+              <span className="text-muted-foreground/30">•</span>
+              <span>{formatBytes(totalBandwidth)} Bandwidth</span>
+            </div>
+            <CardHelpButton title="Fastly Edge PoP Health Heatmap">
+              <PopHealthHeatmapHelp />
+            </CardHelpButton>
           </div>
         </div>
       </CardHeader>
@@ -212,7 +254,7 @@ export function PopHealthHeatmap({ serviceId, startTime, endTime }: PopHealthHea
                         {formatCompactCount(pop.requests)} reqs
                       </span>
                       <span className="text-[10px] font-semibold text-foreground/80 font-mono mt-0.5">
-                        {pop.cache_hit_rate.toFixed(1)}% Hit
+                        {hitMark}{pop.cache_hit_rate.toFixed(1)}% Hit
                       </span>
                     </div>
                   </TooltipTrigger>
@@ -241,7 +283,7 @@ export function PopHealthHeatmap({ serviceId, startTime, endTime }: PopHealthHea
                             <Percent className="h-3 w-3" /> Cache Hit Rate
                           </span>
                           <span className="font-bold text-foreground font-mono mt-0.5">
-                            {pop.cache_hit_rate.toFixed(2)}%
+                            {hitMark}{pop.cache_hit_rate.toFixed(2)}%
                           </span>
                         </div>
                         <div className="flex flex-col">
@@ -265,7 +307,7 @@ export function PopHealthHeatmap({ serviceId, startTime, endTime }: PopHealthHea
                             <Wifi className="h-3 w-3" /> P50 TCP RTT
                           </span>
                           <span className="font-bold text-foreground font-mono mt-0.5">
-                            {pop.p50_rtt_us ? `${(pop.p50_rtt_us / 1000).toFixed(1)} ms` : '—'}
+                            {pop.p50_rtt_us ? `${rttMark}${(pop.p50_rtt_us / 1000).toFixed(1)} ms` : '—'}
                           </span>
                         </div>
                         <div className="flex flex-col">
@@ -273,7 +315,7 @@ export function PopHealthHeatmap({ serviceId, startTime, endTime }: PopHealthHea
                             <Zap className="h-3 w-3" /> P95 TTFB
                           </span>
                           <span className="font-bold text-foreground font-mono mt-0.5">
-                            {pop.p95_ttfb_ms ? `${pop.p95_ttfb_ms.toFixed(1)} ms` : '—'}
+                            {pop.p95_ttfb_ms ? `${ttfbMark}${pop.p95_ttfb_ms.toFixed(1)} ms` : '—'}
                           </span>
                         </div>
                       </div>
@@ -352,11 +394,11 @@ export function PopHealthHeatmap({ serviceId, startTime, endTime }: PopHealthHea
                     </span>
                     <div className="mt-2.5">
                       <div className="text-xl font-mono font-black tracking-tight text-foreground">
-                        {selectedPop.cache_hit_rate.toFixed(2)}%
+                        {hitMark}{selectedPop.cache_hit_rate.toFixed(2)}%
                       </div>
                       <div className="text-[10px] text-muted-foreground/90 font-medium mt-1 space-y-0.5 font-mono">
-                        <div>Hits: {formatCount(Math.round(selectedPop.requests * selectedPop.cache_hit_rate / 100))}</div>
-                        <div>Misses: {formatCount(Math.round(selectedPop.requests * (100 - selectedPop.cache_hit_rate) / 100))}</div>
+                        <div>Hits: {hitMark}{formatCount(Math.round(selectedPop.requests * selectedPop.cache_hit_rate / 100))}</div>
+                        <div>Misses: {hitMark && '≤'}{formatCount(Math.round(selectedPop.requests * (100 - selectedPop.cache_hit_rate) / 100))}</div>
                       </div>
                     </div>
                   </div>
@@ -403,7 +445,7 @@ export function PopHealthHeatmap({ serviceId, startTime, endTime }: PopHealthHea
                     </span>
                     <div className="mt-2.5">
                       <div className="text-xl font-mono font-black tracking-tight text-foreground">
-                        {selectedPop.p50_rtt_us ? `${(selectedPop.p50_rtt_us / 1000).toFixed(1)} ms` : '—'}
+                        {selectedPop.p50_rtt_us ? `${rttMark}${(selectedPop.p50_rtt_us / 1000).toFixed(1)} ms` : '—'}
                       </div>
                       <span className="text-[10px] text-muted-foreground/90 font-medium block mt-1">
                         {selectedPop.p50_rtt_us && selectedPop.p50_rtt_us < 50000
@@ -424,7 +466,7 @@ export function PopHealthHeatmap({ serviceId, startTime, endTime }: PopHealthHea
                     </span>
                     <div className="mt-2.5">
                       <div className="text-xl font-mono font-black tracking-tight text-foreground">
-                        {selectedPop.p95_ttfb_ms ? `${selectedPop.p95_ttfb_ms.toFixed(1)} ms` : '—'}
+                        {selectedPop.p95_ttfb_ms ? `${ttfbMark}${selectedPop.p95_ttfb_ms.toFixed(1)} ms` : '—'}
                       </div>
                       <span className="text-[10px] text-muted-foreground/90 font-medium block mt-1">
                         {selectedPop.p95_ttfb_ms && selectedPop.p95_ttfb_ms < 200

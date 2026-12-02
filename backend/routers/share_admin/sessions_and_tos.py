@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
@@ -10,6 +11,7 @@ from fastapi.responses import Response
 
 import backend.core.oauth as oauth_registry
 from backend.core import share_db
+from backend.core.product_role import ProductRole
 from backend.models.admin import (
     AuthConfigResponse,
     BackupExportPayload,
@@ -41,7 +43,7 @@ from backend.utils.auth import (
     safe_audit_email,
     set_analyst_session_cookies,
 )
-from backend.utils.remote_access import client_ip
+from backend.utils.remote_access import client_ip, is_request_remote, validate_analyst_request_binding
 from backend.utils.tunnel import TunnelCapacityError, get_tunnel_manager
 
 logger = logging.getLogger(__name__)
@@ -62,11 +64,6 @@ def boot_session(session_id: str, request: Request):
     return {"ok": True}
 
 
-@sessions_admin_router.post("/sessions/{session_id}/revoke", response_model=OkResponse)
-def revoke_session(session_id: str, request: Request):
-    return boot_session(session_id, request)
-
-
 @sessions_admin_router.post("/backup/export")
 def backup_export(payload: BackupExportPayload, request: Request):
     if len(payload.passphrase) < 12:
@@ -82,13 +79,21 @@ def backup_export(payload: BackupExportPayload, request: Request):
     )
 
 
+MAX_BACKUP_UPLOAD_BYTES = 10 * 1024 * 1024
+
+
 @sessions_admin_router.post("/backup/import", response_model=BackupImportResponse, response_model_exclude_unset=True)
 async def backup_import(
     request: Request, file: UploadFile = File(...), passphrase: str = Form(...), mode: str = Form("skip-collisions")
 ):
     if mode not in ("skip-collisions", "merge-services-on-collision", "abort"):
         raise HTTPException(status_code=400, detail={"error": "invalid_mode"})
-    blob = await file.read()
+    blob = await file.read(MAX_BACKUP_UPLOAD_BYTES + 1)
+    if len(blob) > MAX_BACKUP_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail={"error": "payload_too_large", "max_bytes": MAX_BACKUP_UPLOAD_BYTES},
+        )
     try:
         result = await asyncio.to_thread(share_db.import_backup, blob, passphrase, mode=mode)
     except ValueError as exc:
@@ -195,6 +200,9 @@ def share_login(payload: ShareLoginPayload, request: Request, response: Response
         _audit(None, "LOGIN_FAIL", _safe_audit_email(payload.email), "passcode login disabled", ip=ip)
         raise HTTPException(status_code=403, detail={"error": "passcode_login_disabled"})
     mgr = get_tunnel_manager()
+    if not mgr.is_sharing_active():
+        _audit(None, "LOGIN_FAIL", _safe_audit_email(payload.email), "sharing disabled", ip=ip)
+        raise HTTPException(status_code=403, detail={"error": "sharing_disabled"})
     locked, remaining = mgr.check_rate_limit(ip)
     if locked:
         _audit(None, "LOGIN_FAIL", _safe_audit_email(payload.email), f"locked out (remaining {remaining}s)", ip=ip)
@@ -209,8 +217,9 @@ def share_login(payload: ShareLoginPayload, request: Request, response: Response
         _audit(None, "LOGIN_FAIL", _safe_audit_email(payload.email), "invalid credentials", ip=ip)
         raise HTTPException(status_code=401, detail={"error": "invalid_credentials"})
     if not share_db.ip_in_whitelist(ip, invite.get("ip_whitelist")):
+        mgr.record_login_failure(ip, payload.email)
         _audit(None, "LOGIN_FAIL", invite["email"], "IP not in whitelist", ip=ip)
-        raise HTTPException(status_code=403, detail={"error": "ip_not_whitelisted"})
+        raise HTTPException(status_code=401, detail={"error": "invalid_credentials"})
     cap = share_db.get_max_concurrent_sessions()
     try:
         session = mgr.create_session(invite=invite, ip_address=ip, user_agent=user_agent, headers=headers, cap=cap)
@@ -235,6 +244,7 @@ def share_login(payload: ShareLoginPayload, request: Request, response: Response
         ok=True,
         name=session.name,
         email=session.email,
+        role=ProductRole(session.role),
         tos_pending=tos_pending,
         tos=TosDocument(version=tos["version"], text=tos["text"]) if (tos_pending and tos) else None,
         service_ids=session.service_ids,
@@ -252,7 +262,12 @@ def share_logout(request: Request, response: Response):
     return ShareLogoutResponse(ok=True)
 
 
-def _require_analyst_session(request: Request, *, pending_first: bool = True):
+def _require_analyst_session(
+    request: Request,
+    *,
+    pending_first: bool = True,
+    allow_tos_pending: bool | None = None,
+):
     first, second = (PENDING_COOKIE_NAME, COOKIE_NAME) if pending_first else (COOKIE_NAME, PENDING_COOKIE_NAME)
     sid = request.cookies.get(first) or request.cookies.get(second)
     mgr = get_tunnel_manager()
@@ -261,6 +276,15 @@ def _require_analyst_session(request: Request, *, pending_first: bool = True):
         if not pending_first:
             mgr.record_heartbeat_unauth()
         raise HTTPException(status_code=401, detail={"error": "unauthenticated"})
+    binding_err = validate_analyst_request_binding(
+        request,
+        session,
+        mgr=mgr,
+        allow_tos_pending=pending_first if allow_tos_pending is None else allow_tos_pending,
+    )
+    if binding_err is not None:
+        status_code, err_code = binding_err
+        raise HTTPException(status_code=status_code, detail={"error": err_code})
     return mgr, session
 
 
@@ -275,12 +299,14 @@ def share_get_tos(request: Request):
 
 @share_auth_router.post("/acknowledge", response_model=ShareAcknowledgeResponse)
 def share_acknowledge_tos(payload: TosAckPayload, request: Request, response: Response):
+    if not get_tunnel_manager().is_sharing_active():
+        raise HTTPException(status_code=403, detail={"error": "sharing_disabled"})
     mgr, session = _require_analyst_session(request, pending_first=True)
     tos = share_db.get_latest_tos()
     if tos and payload.version != tos["version"]:
         raise HTTPException(status_code=400, detail={"error": "invalid_tos_version"})
     share_db.mark_tos_accepted(session.invite_id, payload.version)
-    _audit(None, "TOS_ACCEPTED", session.email, f"version={payload.version}", ip=session.ip_address)
+    _audit(None, "TOS_ACCEPTED", session.email, f"version={payload.version}", ip=client_ip(request))
     new_sid = mgr.rotate_session_id(session.session_id)
     if new_sid is None:
         raise HTTPException(status_code=401, detail={"error": "unauthenticated"})
@@ -299,30 +325,69 @@ def share_acknowledge_tos(payload: TosAckPayload, request: Request, response: Re
 
 @share_auth_router.get("/heartbeat", response_model=ShareHeartbeatResponse)
 def share_heartbeat(request: Request):
-    mgr, session = _require_analyst_session(request, pending_first=False)
+    # Heartbeat must remain available while the analyst is on the ToS gate
+    # (pending cookie) while still enforcing IP whitelist and fingerprint binding.
+    mgr, session = _require_analyst_session(request, pending_first=False, allow_tos_pending=True)
     if request.headers.get("x-user-active") == "1":
         mgr.touch_session(session.session_id, last_activity="heartbeat (active)")
     return ShareHeartbeatResponse(ok=True, last_active=session.last_active_time)
 
 
+def _token_hash(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()[:8]
+
+
 @share_auth_router.post("/claim/{token}", response_model=ShareClaimResponse)
 def share_claim(token: str, request: Request):
     ip = client_ip(request)
-    row = share_db.claim_token(token, ip)
+    mgr = get_tunnel_manager()
+    limited, retry_after = mgr.check_claim_rate_limit(ip)
+    if limited:
+        _audit(None, "CLAIM_FAIL", None, f"rate limited (retry_after={retry_after}s)", ip=ip)
+        raise HTTPException(
+            status_code=429,
+            detail={"error": "rate_limited", "retry_after_s": retry_after},
+            headers={"Retry-After": str(retry_after)},
+        )
+    if (is_request_remote(request) or share_db.get_sharing_enabled() is False) and not mgr.is_sharing_active():
+        _audit(None, "CLAIM_FAIL", None, "sharing disabled", ip=ip)
+        raise HTTPException(status_code=403, detail={"error": "sharing_disabled"})
+    tok_tag = _token_hash(token)
+    try:
+        row = share_db.claim_token(token, ip, check_ip_whitelist=True)
+    except share_db.ClaimTokenIpNotWhitelistedError as exc:
+        _audit(
+            None,
+            "CLAIM_FAIL",
+            exc.invite.get("email"),
+            f"token_hash={tok_tag} IP not in whitelist",
+            ip=ip,
+        )
+        raise HTTPException(status_code=403, detail={"error": "ip_not_whitelisted"}) from exc
     if row is None:
-        _audit(None, "CLAIM_FAIL", None, f"token {token[:6]}… invalid/expired/claimed", ip=ip)
+        _audit(None, "CLAIM_FAIL", None, f"token_hash={tok_tag} invalid/expired/claimed", ip=ip)
         raise HTTPException(status_code=404, detail={"error": "invalid_or_used"})
     invite = share_db.get_remote_invite(row["invite_id"])
-    if invite is None or invite.get("revoked"):
+    invite_expired = bool(invite and invite.get("expires_at") and invite["expires_at"] < share_db.iso_z_now())
+    if invite is None or invite.get("revoked") or invite_expired:
         _audit(
             None,
             "CLAIM_FAIL",
             invite.get("email") if invite else None,
-            f"token {token[:6]}… invite revoked/deleted",
+            f"token_hash={tok_tag} invite revoked/expired/deleted",
             ip=ip,
         )
         raise HTTPException(status_code=410, detail={"error": "invite_gone"})
-    _audit(None, "INVITE_CLAIMED", invite.get("email"), f"token {token[:6]}…", ip=ip)
+    if not share_db.ip_in_whitelist(ip, invite.get("ip_whitelist")):
+        _audit(
+            None,
+            "CLAIM_FAIL",
+            invite.get("email"),
+            f"token_hash={tok_tag} IP not in whitelist",
+            ip=ip,
+        )
+        raise HTTPException(status_code=403, detail={"error": "ip_not_whitelisted"})
+    _audit(None, "INVITE_CLAIMED", invite.get("email"), f"token_hash={tok_tag}", ip=ip)
     return ShareClaimResponse(
         ok=True,
         name=invite.get("name"),

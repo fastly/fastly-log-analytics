@@ -1,8 +1,8 @@
 'use client'
 
-import React, { useMemo } from 'react'
+import React, { useEffect, useMemo, useRef } from 'react'
 import { Database, Zap } from 'lucide-react'
-import { AnalyticsCard, type AnalyticsCardError } from '@/components/AnalyticsCard'
+import { AnalyticsCard, type AnalyticsCardError, useInViewOnce } from '@/components/AnalyticsCard'
 import { PlotlyChart } from '@/components/PlotlyChart'
 import { Button } from '@/components/ui/button'
 import { ButtonGroup } from '@/components/ui/button-group'
@@ -13,8 +13,20 @@ import {
   formatCountMaybe,
   type ChartInterval,
 } from '@/lib/utils'
+import {
+  rollupComputeByDay,
+  type ComputeUsageResponse,
+} from '@/lib/cloud-engine/usage/computeSeries'
 import type { PlotlyTrace } from '@/types/api'
 import type { operations } from '@/types/api.generated'
+import {
+  CdnBandwidthHelp,
+  ComputeRequestsHelp,
+  ComputeVcpuHelp,
+  EstimatedCostChartHelp,
+  LogActivityHelp,
+  RumOperationsHelp,
+} from './UsageHelp'
 
 export type OperationsUsageData =
   operations['usage_operations_api_usage_operations_get']['responses'][200]['content']['application/json']
@@ -49,6 +61,14 @@ export const FosOperationsHelp = ({ note }: { note?: string }) => (
   </div>
 )
 
+/** Choose enough decimal places on the Estimated Cost y-axis so small ranges don't repeat `$0.00`. */
+export function costAxisTickFormat(maxCost: number): string {
+  if (!Number.isFinite(maxCost) || maxCost <= 0 || maxCost >= 0.05) return '.2f'
+  if (maxCost >= 0.005) return '.3f'
+  if (maxCost >= 0.0005) return '.4f'
+  return '.5f'
+}
+
 export function UsageChartsGrid({
   ops,
   loadingOps,
@@ -66,6 +86,9 @@ export function UsageChartsGrid({
   loadingRumBreakdown,
   fetchingRumBreakdown,
   errorRumBreakdown,
+  rumCardRef,
+  rumVisible = true,
+  onRumVisible,
   isRumEnabled,
   isFetchingAny,
   isLoadingInitial,
@@ -75,6 +98,11 @@ export function UsageChartsGrid({
   rateEgress,
   effectiveInterval,
   setChartInterval,
+  showCompute = false,
+  compute,
+  loadingCompute = false,
+  fetchingCompute = false,
+  errorCompute = null,
 }: {
   ops: OperationsUsageData | undefined
   loadingOps: boolean
@@ -92,6 +120,9 @@ export function UsageChartsGrid({
   loadingRumBreakdown: boolean
   fetchingRumBreakdown: boolean
   errorRumBreakdown: unknown
+  rumCardRef?: React.RefObject<HTMLDivElement | null>
+  rumVisible?: boolean
+  onRumVisible?: () => void
   isRumEnabled: boolean
   isFetchingAny: boolean
   isLoadingInitial: boolean
@@ -101,9 +132,23 @@ export function UsageChartsGrid({
   rateEgress: number
   effectiveInterval: ChartInterval
   setChartInterval: (interval: ChartInterval) => void
+  /** Show Compute Requests and Compute vCPU charts when Compute metrics apply. */
+  showCompute?: boolean
+  compute?: ComputeUsageResponse
+  loadingCompute?: boolean
+  fetchingCompute?: boolean
+  errorCompute?: unknown
 }) {
-  // FOS Operations, Bandwidth, and Log Activity use Fastly's /stats/* APIs
-  // which only support hour/day granularity. Render a custom button group
+  const internalRumCardRef = useRef<HTMLDivElement>(null)
+  const resolvedRumCardRef = rumCardRef ?? internalRumCardRef
+  const observedRumVisible = useInViewOnce(resolvedRumCardRef, { rootMargin: '100px' })
+  useEffect(() => {
+    if (observedRumVisible) onRumVisible?.()
+  }, [observedRumVisible, onRumVisible])
+  const effectiveRumVisible = rumVisible || observedRumVisible
+
+  // FOS Operations, Bandwidth, and Log Activity use historical Platform Metrics.
+  // Render a custom button group
   // with just those two so the user sees no misleading 1s/1m buttons.
   const restictedIntervalButtons = (
     <ButtonGroup>
@@ -154,9 +199,21 @@ export function UsageChartsGrid({
   )
 
   // ── Ops chart ──────────────────────────────────────────────────────────────
-  const opsDates = useMemo(() => ops?.data.map((d) => d.date) ?? [], [ops?.data])
-  const opsClassA = useMemo(() => ops?.data.map((d) => d.class_a) ?? [], [ops?.data])
-  const opsClassB = useMemo(() => ops?.data.map((d) => d.class_b) ?? [], [ops?.data])
+  const opsDates = useMemo(() => ops?.data?.map((d) => d.date) ?? [], [ops?.data])
+  const opsClassA = useMemo(() => ops?.data?.map((d) => d.class_a) ?? [], [ops?.data])
+  const opsClassB = useMemo(() => ops?.data?.map((d) => d.class_b) ?? [], [ops?.data])
+  const kvClassA = useMemo(
+    () => ops?.data?.map((d) => ((d as Record<string, unknown>).kv_class_a as number | undefined) ?? 0) ?? [],
+    [ops?.data],
+  )
+  const kvClassB = useMemo(
+    () => ops?.data?.map((d) => ((d as Record<string, unknown>).kv_class_b as number | undefined) ?? 0) ?? [],
+    [ops?.data],
+  )
+  const hasKvOps = useMemo(
+    () => kvClassA.some((v) => v > 0) || kvClassB.some((v) => v > 0),
+    [kvClassA, kvClassB],
+  )
 
   const opsData = useMemo(
     () => [
@@ -176,14 +233,34 @@ export function UsageChartsGrid({
         marker: { color: accentB },
         hovertemplate: 'Class B: %{y:,}<extra></extra>',
       },
+      ...(hasKvOps
+        ? [
+            {
+              type: 'bar',
+              name: 'KV Class A',
+              x: opsDates,
+              y: kvClassA,
+              marker: { color: CHART_COLORS.warning },
+              hovertemplate: 'KV Class A: %{y:,}<extra></extra>',
+            },
+            {
+              type: 'bar',
+              name: 'KV Class B',
+              x: opsDates,
+              y: kvClassB,
+              marker: { color: '#a855f7' },
+              hovertemplate: 'KV Class B: %{y:,}<extra></extra>',
+            },
+          ]
+        : []),
     ],
-    [opsDates, opsClassA, opsClassB, accent, accentB],
+    [opsDates, opsClassA, opsClassB, kvClassA, kvClassB, hasKvOps, accent, accentB],
   )
   const opsLayout = useMemo(() => ({ ...baseLayout, barmode: 'stack' as const }), [baseLayout])
 
   // ── Bandwidth chart ────────────────────────────────────────────────────────
-  const bwTimes = useMemo(() => bw?.data.map((p) => p.time) ?? [], [bw?.data])
-  const bwBytes = useMemo(() => bw?.data.map((p) => p.bandwidth_bytes ?? 0) ?? [], [bw?.data])
+  const bwTimes = useMemo(() => bw?.data?.map((p) => p.time) ?? [], [bw?.data])
+  const bwBytes = useMemo(() => bw?.data?.map((p) => p.bandwidth_bytes ?? 0) ?? [], [bw?.data])
   const maxBw = bwBytes.length > 0 ? Math.max(...bwBytes) : 0
 
   let bwDiv = 1
@@ -230,9 +307,9 @@ export function UsageChartsGrid({
 
   // ── Log generation chart ───────────────────────────────────────────────────
   const logProcData = useMemo<PlotlyTrace[]>(() => {
-    const genTimes = logActivity?.data.map((p) => p.time) ?? []
-    const ingestCounts = logActivity?.data.map((p) => p.row_count) ?? []
-    const apiCounts = logActivity?.data.map((p) => p.api_requests) ?? []
+    const genTimes = logActivity?.data?.map((p) => p.time) ?? []
+    const ingestCounts = logActivity?.data?.map((p) => p.row_count) ?? []
+    const apiCounts = logActivity?.data?.map((p) => p.api_requests) ?? []
     const hasApiCounts = apiCounts.some((v) => v != null && v > 0)
 
     const traces: PlotlyTrace[] = [
@@ -261,35 +338,72 @@ export function UsageChartsGrid({
   }, [logActivity?.data, accent])
 
   // ── Cost chart ──────────────────────────────────────────────────────────────
-  const costOpsY = opsClassA.map(
-    (a: number, i: number) => ((a ?? 0) / 1000) * rateA + ((opsClassB[i] ?? 0) / 1000) * rateB,
-  )
-  const bwByTime: Record<string, number> = {}
-  bwTimes.forEach((t: string, i: number) => {
-    bwByTime[t] = (bwBytes[i] / 1e9) * rateEgress
+  const isDailyInterval = effectiveInterval === '1 day'
+  const canonicalBucket = (raw: string): { key: string; sortMs: number } => {
+    const trimmed = raw.trim()
+    const iso = /^\d{4}-\d{2}-\d{2}$/.test(trimmed)
+      ? `${trimmed}T00:00:00Z`
+      : /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(trimmed)
+        ? `${trimmed}Z`
+        : trimmed
+    const ms = Date.parse(iso)
+    if (!Number.isFinite(ms)) return { key: trimmed, sortMs: Number.POSITIVE_INFINITY }
+    const utc = new Date(ms).toISOString()
+    const key =
+      isDailyInterval && utc.endsWith('T00:00:00.000Z')
+        ? utc.slice(0, 10)
+        : `${utc.slice(0, 13)}:00`
+    return { key, sortMs: ms }
+  }
+
+  const opsIncomplete = ops?.complete === false
+  const costBucketMap = new Map<string, { sortMs: number; opsUsd: number; egressUsd: number }>()
+  if (!opsIncomplete) {
+    opsDates.forEach((raw: string, i: number) => {
+      const { key, sortMs } = canonicalBucket(raw)
+      const entry = costBucketMap.get(key) ?? { sortMs, opsUsd: 0, egressUsd: 0 }
+      entry.opsUsd += ((opsClassA[i] ?? 0) / 1000) * rateA + ((opsClassB[i] ?? 0) / 1000) * rateB
+      costBucketMap.set(key, entry)
+    })
+  }
+  bwTimes.forEach((raw: string, i: number) => {
+    const { key, sortMs } = canonicalBucket(raw)
+    const entry = costBucketMap.get(key) ?? { sortMs, opsUsd: 0, egressUsd: 0 }
+    entry.egressUsd += (bwBytes[i] / 1e9) * rateEgress
+    costBucketMap.set(key, entry)
   })
-  const costEgressY = opsDates.map((t: string) => bwByTime[t] ?? 0)
+  const costEntries = Array.from(costBucketMap.entries()).sort((a, b) =>
+    a[1].sortMs !== b[1].sortMs ? a[1].sortMs - b[1].sortMs : a[0].localeCompare(b[0]),
+  )
+  const costDates = costEntries.map(([key]) => key)
+  const costOpsY = costEntries.map(([, entry]) => (opsIncomplete ? 0 : entry.opsUsd))
+  const costEgressY = costEntries.map(([, entry]) => entry.egressUsd)
+  const maxStackedCost = costEntries.reduce(
+    (max: number, [, entry], i: number) => Math.max(max, (costOpsY[i] ?? 0) + entry.egressUsd),
+    0,
+  )
+  const costTickFormat = costAxisTickFormat(maxStackedCost)
 
   const costChartData = useMemo(
     () => [
       {
         type: 'bar',
         name: 'Operations',
-        x: opsDates,
+        x: costDates,
         y: costOpsY,
         marker: { color: accent },
-        hovertemplate: '$%{y:.2f}<extra></extra>',
+        hovertemplate: `$%{y:${costTickFormat}}<extra></extra>`,
       },
       {
         type: 'bar',
         name: 'CDN Egress',
-        x: opsDates,
+        x: costDates,
         y: costEgressY,
         marker: { color: CHART_COLORS.warning },
-        hovertemplate: '$%{y:.2f}<extra></extra>',
+        hovertemplate: `$%{y:${costTickFormat}}<extra></extra>`,
       },
     ],
-    [opsDates, costOpsY, costEgressY, accent],
+    [costDates, costOpsY, costEgressY, accent, costTickFormat],
   )
   const costLayout = useMemo(
     () => ({
@@ -297,25 +411,162 @@ export function UsageChartsGrid({
       barmode: 'stack' as const,
       yaxis: {
         tickprefix: '$',
-        tickformat: '.2f',
+        tickformat: costTickFormat,
+        rangemode: 'tozero' as const,
         gridcolor: gridColor,
         zerolinecolor: gridColor,
         showspikes: false,
       },
     }),
+    [baseLayout, gridColor, costTickFormat],
+  )
+
+  // ── Compute charts (Cloud: Platform Metrics, app + worker services) ──────
+  const computePoints = useMemo(() => {
+    if (compute?.source !== 'fastly' && compute?.source !== 'logged') return []
+    return effectiveInterval === '1 day' ? rollupComputeByDay(compute.data) : compute.data
+  }, [compute, effectiveInterval])
+  // Logged scorer counts carry requests only; vCPU isn't logged, so its chart stays empty.
+  const computeVcpuPoints = useMemo(
+    () => (compute?.source === 'logged' ? [] : computePoints),
+    [compute?.source, computePoints],
+  )
+  // High-Scale's only Compute is its session-scoring service, reported in the app_* fields.
+  const scorerCompute = compute != null && compute.source !== 'not_applicable' && compute.scope === 'scorer'
+  // Cloud's session scorer is a third Compute service beside app and worker.
+  const cloudScorerSeries = !scorerCompute && computePoints.some((p) => p.scorer_requests != null)
+  const scorerColor = CHART_COLORS.warning
+  const computeDescription =
+    compute?.source === 'unavailable' && compute.reason === 'range_over_31_days'
+      ? 'Fastly Platform Metrics Compute figures cover ranges of up to 31 days'
+      : compute?.source === 'logged'
+        ? 'Logged scorer preflights, one Compute request each; Fastly stats were unavailable, so vCPU is not shown'
+        : scorerCompute
+          ? 'Fastly Platform Metrics, session-scoring Compute service; the latest hour can still be filling in'
+          : cloudScorerSeries
+            ? 'Fastly Platform Metrics, app, worker and session-scoring services; the latest hour can still be filling in'
+            : 'Fastly Platform Metrics, app and worker services; the latest hour can still be filling in'
+  const computeRequestsData = useMemo<PlotlyTrace[]>(() => {
+    const x = computePoints.map((p) => p.time)
+    if (scorerCompute) {
+      return [
+        {
+          type: 'bar',
+          name: 'Session scorer',
+          x,
+          y: computePoints.map((p) => p.app_requests),
+          marker: { color: accent },
+          hovertemplate: 'Session scorer: %{y:,}<extra></extra>',
+        },
+      ]
+    }
+    return [
+      {
+        type: 'bar',
+        name: 'App service',
+        x,
+        y: computePoints.map((p) => p.app_requests),
+        marker: { color: accent },
+        hovertemplate: 'App service: %{y:,}<extra></extra>',
+      },
+      {
+        type: 'bar',
+        name: 'Worker service',
+        x,
+        y: computePoints.map((p) => p.worker_requests),
+        marker: { color: accentB },
+        hovertemplate: 'Worker service: %{y:,}<extra></extra>',
+      },
+      ...(cloudScorerSeries
+        ? [{
+            type: 'bar' as const,
+            name: 'Session scorer',
+            x,
+            y: computePoints.map((p) => p.scorer_requests ?? 0),
+            marker: { color: scorerColor },
+            hovertemplate: 'Session scorer: %{y:,}<extra></extra>',
+          }]
+        : []),
+    ]
+  }, [computePoints, accent, accentB, scorerCompute, cloudScorerSeries, scorerColor])
+  const computeVcpuData = useMemo<PlotlyTrace[]>(() => {
+    const x = computeVcpuPoints.map((p) => p.time)
+    if (scorerCompute) {
+      return [
+        {
+          type: 'bar',
+          name: 'Session scorer',
+          x,
+          y: computeVcpuPoints.map((p) => p.app_vcpu_ms / 1000),
+          marker: { color: accent },
+          hovertemplate: 'Session scorer: %{y:,.2f} s<extra></extra>',
+        },
+      ]
+    }
+    return [
+      {
+        type: 'bar',
+        name: 'App service',
+        x,
+        y: computeVcpuPoints.map((p) => p.app_vcpu_ms / 1000),
+        marker: { color: accent },
+        hovertemplate: 'App service: %{y:,.2f} s<extra></extra>',
+      },
+      {
+        type: 'bar',
+        name: 'Worker service',
+        x,
+        y: computeVcpuPoints.map((p) => p.worker_vcpu_ms / 1000),
+        marker: { color: accentB },
+        hovertemplate: 'Worker service: %{y:,.2f} s<extra></extra>',
+      },
+      ...(cloudScorerSeries
+        ? [{
+            type: 'bar' as const,
+            name: 'Session scorer',
+            x,
+            y: computeVcpuPoints.map((p) => (p.scorer_vcpu_ms ?? 0) / 1000),
+            marker: { color: scorerColor },
+            hovertemplate: 'Session scorer: %{y:,.2f} s<extra></extra>',
+          }]
+        : []),
+    ]
+  }, [computeVcpuPoints, accent, accentB, scorerCompute, cloudScorerSeries, scorerColor])
+  const computeVcpuLayout = useMemo(
+    () => ({
+      ...baseLayout,
+      barmode: 'stack' as const,
+      yaxis: { title: 'vCPU s', gridcolor: gridColor, zerolinecolor: gridColor, showspikes: false },
+    }),
     [baseLayout, gridColor],
   )
+
+  const effectiveShowCompute = Boolean(showCompute || (compute != null && compute.source !== 'not_applicable'))
+
+  const gridHeightClass =
+    effectiveShowCompute && isRumEnabled
+      ? 'min-h-[1512px] [contain-intrinsic-size:1512px]'
+      : effectiveShowCompute || isRumEnabled
+        ? 'min-h-[1128px] [contain-intrinsic-size:1128px]'
+        : 'min-h-[744px] [contain-intrinsic-size:744px]'
 
   return (
     <div
       className={cn(
-        'grid grid-cols-1 lg:grid-cols-2 gap-6 transition-opacity duration-100 min-h-[740px] [contain-intrinsic-size:740px] [content-visibility:auto]',
+        'grid grid-cols-1 lg:grid-cols-2 gap-6 transition-opacity duration-100 [content-visibility:auto]',
+        gridHeightClass,
         isFetchingAny && !isLoadingInitial && 'opacity-40 pointer-events-none',
       )}
     >
       <AnalyticsCard
         title="FOS Operations"
-        description="Class A and Class B operations from the Historical Stats API"
+        description={
+          ops?.complete === false
+            ? 'Local Object Storage operation telemetry is unavailable for this period'
+            : ops?.source === 'fastly'
+              ? 'Fallback: account-wide Class A and Class B operations from Fastly Platform Metrics'
+              : 'Service-local Class A and Class B Object Storage operations'
+        }
         headerAction={fosOpsIntervalButtons}
         isLoading={loadingOps}
         isFetching={fetchingOps}
@@ -338,6 +589,7 @@ export function UsageChartsGrid({
         isEmpty={bwTimes.length === 0}
         className="h-[360px]"
         contentClassName="p-2"
+        helpContent={<CdnBandwidthHelp />}
       >
         <PlotlyChart data={bwData} layout={bwLayout} height="100%" />
       </AnalyticsCard>
@@ -349,9 +601,10 @@ export function UsageChartsGrid({
         isLoading={loadingOps || loadingBw}
         isFetching={fetchingOps || fetchingBw}
         error={(errorOps ?? errorBw) as AnalyticsCardError | null}
-        isEmpty={opsDates.length === 0}
+        isEmpty={costDates.length === 0}
         className="h-[360px]"
         contentClassName="p-2"
+        helpContent={<EstimatedCostChartHelp />}
       >
         <PlotlyChart data={costChartData} layout={costLayout} height="100%" />
       </AnalyticsCard>
@@ -366,21 +619,59 @@ export function UsageChartsGrid({
         isEmpty={!logActivity?.data || logActivity.data.length === 0}
         className="h-[360px]"
         contentClassName="p-2"
+        helpContent={<LogActivityHelp />}
       >
         <PlotlyChart data={logProcData} layout={baseLayout} height="100%" />
       </AnalyticsCard>
 
-      {isRumEnabled && rumBreakdown && (
-        <AnalyticsCard
-          title="Real User Monitoring (RUM) Operations"
-          description="RUM beacon volume and estimated FOS Class A operation cost"
-          isLoading={loadingRumBreakdown}
-          isFetching={fetchingRumBreakdown}
-          error={errorRumBreakdown as AnalyticsCardError | null}
-          isEmpty={!rumBreakdown?.data || rumBreakdown.data.length === 0}
-        >
+      {effectiveShowCompute && (
+        <>
+          <AnalyticsCard
+            title="Compute Requests"
+            description={computeDescription}
+            headerAction={restictedIntervalButtons}
+            isLoading={loadingCompute}
+            isFetching={fetchingCompute}
+            error={errorCompute as AnalyticsCardError | null}
+            isEmpty={computePoints.length === 0}
+            className="h-[360px]"
+            contentClassName="p-2"
+            helpContent={<ComputeRequestsHelp scorer={scorerCompute} />}
+          >
+            <PlotlyChart data={computeRequestsData} layout={opsLayout} height="100%" />
+          </AnalyticsCard>
+
+          <AnalyticsCard
+            title="Compute vCPU"
+            description={computeDescription}
+            headerAction={restictedIntervalButtons}
+            isLoading={loadingCompute}
+            isFetching={fetchingCompute}
+            error={errorCompute as AnalyticsCardError | null}
+            isEmpty={computeVcpuPoints.length === 0}
+            className="h-[360px]"
+            contentClassName="p-2"
+            helpContent={<ComputeVcpuHelp scorer={scorerCompute} />}
+          >
+            <PlotlyChart data={computeVcpuData} layout={computeVcpuLayout} height="100%" />
+          </AnalyticsCard>
+        </>
+      )}
+      {isRumEnabled && (
+        <div ref={resolvedRumCardRef} className={!effectiveRumVisible ? 'min-h-[360px]' : undefined}>
+          {Boolean(rumBreakdown || loadingRumBreakdown || errorRumBreakdown) && (
+            <AnalyticsCard
+              title="Real User Monitoring (RUM) Operations"
+              description="RUM beacon volume and estimated FOS Class A operation cost"
+              isLoading={loadingRumBreakdown}
+              isFetching={fetchingRumBreakdown}
+              error={errorRumBreakdown as AnalyticsCardError | null}
+              isEmpty={!rumBreakdown?.data || rumBreakdown.data.length === 0}
+              className="min-h-[360px]"
+              helpContent={<RumOperationsHelp />}
+            >
           <div className="space-y-4 p-4">
-            {rumBreakdown.total_beacons === 0 ? (
+            {!rumBreakdown ? null : rumBreakdown.total_beacons === 0 ? (
               <div className="text-center py-8 text-muted-foreground">
                 <p className="text-sm mb-2">No RUM beacons collected yet</p>
                 <p className="text-xs">
@@ -399,7 +690,7 @@ export function UsageChartsGrid({
                     {formatAbbreviatedCount(rumBreakdown.total_beacons)}
                   </p>
                   <p className="text-xs text-muted-foreground mt-1">
-                    {formatCountMaybe(rumBreakdown.average_beacons_per_day)} / day avg
+                    {formatCountMaybe(rumBreakdown.average_beacons_per_day, { maximumFractionDigits: 2 })} / day avg
                   </p>
                 </div>
                 <div>
@@ -420,13 +711,15 @@ export function UsageChartsGrid({
                 </div>
               </div>
             )}
-            {rumBreakdown.note && (
+            {rumBreakdown?.note && (
               <div className="p-3 bg-muted/50 border rounded text-xs text-muted-foreground">
                 {rumBreakdown.note}
               </div>
             )}
           </div>
-        </AnalyticsCard>
+            </AnalyticsCard>
+          )}
+        </div>
       )}
     </div>
   )

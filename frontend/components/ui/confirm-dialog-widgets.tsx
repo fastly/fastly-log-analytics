@@ -376,3 +376,74 @@ export function StatCard({
     </>
   )
 }
+
+export interface HelpItem {
+  icon: React.ComponentType<{ className?: string }>
+  color: string
+  label: string
+  body: React.ReactNode
+}
+
+export function HelpSection({
+  intro,
+  items,
+}: {
+  intro: React.ReactNode
+  items: HelpItem[]
+}) {
+  return (
+    <div className="space-y-4">
+      <p className="text-muted-foreground leading-relaxed">{intro}</p>
+      <div className="space-y-3">
+        {items.map(({ icon: Icon, color, label, body }) => (
+          <div key={label} className="flex items-start gap-2.5">
+            <Icon className={cn("h-4 w-4 mt-0.5 shrink-0", color)} />
+            <div>
+              <strong className="text-foreground">{label}:</strong> {body}
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  )
+}
+
+export function CardHelpButton({
+  title,
+  icon,
+  ariaLabel,
+  label,
+  className,
+  children,
+}: {
+  title: React.ReactNode
+  icon?: React.ReactNode
+  ariaLabel?: string
+  label?: string
+  className?: string
+  children: React.ReactNode
+}) {
+  const [open, setOpen] = React.useState(false)
+  const resolvedLabel = ariaLabel ?? label ?? "About this card"
+
+  return (
+    <>
+      <Button
+        variant="ghost"
+        size="icon"
+        aria-label={resolvedLabel}
+        title={resolvedLabel}
+        className={cn(
+          "h-6 w-6 text-muted-foreground hover:text-foreground transition-colors shrink-0",
+          className,
+        )}
+        onClick={() => setOpen(true)}
+      >
+        <HelpCircle className="h-4 w-4" />
+      </Button>
+      <HelpDialog open={open} onOpenChange={setOpen} title={title} icon={icon} size="xl">
+        {children}
+      </HelpDialog>
+    </>
+  )
+}

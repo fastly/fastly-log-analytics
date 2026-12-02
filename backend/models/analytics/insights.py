@@ -353,6 +353,8 @@ class _WindowBaselineHoursMixin(BaseModel):
 
 class InsightsRequest(_WindowBaselineHoursMixin, FilteredRequest):
     force_refresh: bool = False
+    end_time: str | None = None
+    clamp_end: str | None = None
 
 
 class InsightItem[MetaT: WireSafeModel](BaseModel):
@@ -375,6 +377,8 @@ class InsightCardBase[MetaT: WireSafeModel](BaseModel):
     summary: str
     items: list[InsightItem[MetaT]]
     category: str | None = None
+    # True on the "Evaluating…" cards of a pending high-scale response; those are not results.
+    placeholder: bool | None = None
 
 
 class ErrorSpikesInsightCard(InsightCardBase[ErrorSpikesMeta]):
@@ -651,6 +655,16 @@ class InsightsResponse(BaseResponse):
     computed_at: str
     window_hours: float
     baseline_hours: float
+    window_total_requests: int = 0
+    approx: bool = Field(False, alias="_approx")
+    approx_note: str | None = Field(None, alias="_approx_note")
+    sampling: dict[str, Any] | None = None
+    estimates: dict[str, Any] | None = None
+    # High-scale only: ``pending`` cards are placeholders while the first evaluation runs; ``refreshing``
+    # marks a previous result served while a newer one is computed; ``refresh_error`` is why the last refresh failed.
+    pending: bool = False
+    refreshing: bool = False
+    refresh_error: str | None = None
 
 
 class InsightAvailability(BaseModel):

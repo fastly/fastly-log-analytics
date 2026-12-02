@@ -43,13 +43,13 @@ from backend.high_scale._common import (  # noqa: F401
     format_iso_utc,
     format_iso_utc_or_empty,
     inclusive_minute_end,
+    is_real_clickhouse_client,
+    normalize_request_dimension_values,
     optional_int,
     parse_time_window,
     percentiles,
     range_value,
-    raw_query_producer,
     request_filter_clauses,
-    resolve_asn_display_labels,
     sketch,
     text,
     visible_fact_clauses,
@@ -67,12 +67,20 @@ from backend.high_scale.archive import (
 from backend.models.analytics import AssetsAggregatesResponse, AssetsRequest
 from backend.repositories.utils.response_cache import (
     ResponseMemo,
+    client_cache_token,
     digest_cache_key,
     serialize_filters_for_key,
 )
+from backend.utils.bounded_cache import BoundedTTLCache
 from backend.utils.bounded_cache import CacheRegistry as _CacheRegistry
 
 logger = logging.getLogger("backend.high_scale.ingest_controller")
+
+_WATERMARK_CACHE_TTL = float(os.getenv("HS_WATERMARK_CACHE_TTL_SECONDS", "10"))
+_WATERMARK_CACHE: BoundedTTLCache[tuple[int, str, str, int], ServingWatermark] = BoundedTTLCache(
+    maxsize=256, ttl_seconds=_WATERMARK_CACHE_TTL
+)
+_CacheRegistry.register("hs_watermark_cache", _WATERMARK_CACHE)
 
 from backend.high_scale.query_service import QueryClient  # noqa: E402
 
@@ -113,13 +121,44 @@ class HighScaleServiceRegistryProtocol(Protocol):
     def resolve(self, service_id: str) -> HighScaleService | None: ...
 
 
+@dataclass(frozen=True)
+class HighScaleServiceRegistration:
+    service_id: str
+    source_bucket: str = ""
+    source_prefix: str = ""
+    delete_raw_after_commit: bool = True
+
+
+def _cursor_secret_from_environment() -> bytes:
+    value = os.getenv("HIGH_SCALE_CURSOR_SECRET")
+    if not value:
+        raise ValueError("HIGH_SCALE_CURSOR_SECRET is required for high-scale pagination")
+    return value.encode("utf-8")
+
+
 class HighScaleServiceRegistry:
     """Small injectable registry; services opt in by explicit registration."""
 
     def __init__(self, services: Mapping[str, HighScaleService] | None = None) -> None:
         self._services = dict(services or {})
 
-    def register(self, service: HighScaleService) -> None:
+    def register(self, service: HighScaleService | HighScaleServiceRegistration) -> None:
+        if isinstance(service, HighScaleServiceRegistration):
+            if not service.service_id:
+                raise ValueError("high-scale service id is required")
+            from backend.core.clickhouse import get_clickhouse_client
+
+            client = get_clickhouse_client()
+            if client is not None:
+                cursor_secret = _cursor_secret_from_environment()
+                register_high_scale_services(
+                    self,
+                    client=client,
+                    service_ids=(service.service_id,),
+                    cursor_secret=cursor_secret,
+                    owner_epoch=int(os.getenv("HIGH_SCALE_OWNER_EPOCH", "1")),
+                )
+            return
         if not service.service_id:
             raise ValueError("high-scale service id is required")
         if not service.cursor_secret:
@@ -128,7 +167,48 @@ class HighScaleServiceRegistry:
 
     def resolve(self, service_id: str) -> HighScaleService | None:
         service = self._services.get(service_id)
-        return service if service is not None and service.service_id == service_id else None
+        if service is not None and service.service_id == service_id:
+            return service
+        return self._resolve_from_config(service_id)
+
+    def get(self, service_id: str) -> HighScaleService | None:
+        return self.resolve(service_id)
+
+    def _resolve_from_config(self, service_id: str) -> HighScaleService | None:
+        if not service_id:
+            return None
+        try:
+            from backend import config as app_config
+            from backend.core.clickhouse import get_clickhouse_client
+
+            if app_config.load_config(service_id) is None:
+                return None
+            client = get_clickhouse_client()
+            if client is None or not os.getenv("HIGH_SCALE_CURSOR_SECRET"):
+                return None
+            cursor_secret = _cursor_secret_from_environment()
+            manifest_catalog = _default_control_factory()
+
+            def _archive_for(sid: str) -> ArchivePublication | None:
+                try:
+                    return _default_archive_factory(sid)
+                except Exception:
+                    logger.warning("high-scale cold-tier archive wiring failed for %s", sid, exc_info=True)
+                    return None
+
+            register_high_scale_services(
+                self,
+                client=client,
+                service_ids=(service_id,),
+                cursor_secret=cursor_secret,
+                owner_epoch=int(os.getenv("HIGH_SCALE_OWNER_EPOCH", "1")),
+                manifest_catalog=manifest_catalog,
+                archive_for=_archive_for,
+            )
+            return self._services.get(service_id)
+        except Exception:
+            logger.debug("high-scale on-the-fly service registration skipped for %s", service_id, exc_info=True)
+            return None
 
 
 _registry = HighScaleServiceRegistry()
@@ -197,8 +277,6 @@ def register_high_scale_services_from_environment(
     control_factory: Callable[[], ArchiveManifestCatalog] | None = None,
     archive_factory: Callable[[str], ArchivePublication | None] | None = None,
 ) -> tuple[str, ...]:
-    if os.getenv("HIGH_SCALE_ENABLED", "").strip().lower() not in {"1", "true", "yes", "on"}:
-        return ()
     if client is None:
         raise RuntimeError("high-scale mode requires a ClickHouse client")
     service_ids = tuple(s.strip() for s in os.getenv("HIGH_SCALE_SERVICE_IDS", "").split(",") if s.strip())
@@ -210,7 +288,7 @@ def register_high_scale_services_from_environment(
         )
     if not service_ids:
         raise ValueError("HIGH_SCALE_SERVICE_IDS must contain at least one service id (none found in configs/)")
-    cursor_secret = os.getenv("HIGH_SCALE_CURSOR_SECRET", "").encode("utf-8")
+    cursor_secret = _cursor_secret_from_environment()
     manifest_catalog = (control_factory or _default_control_factory)()
 
     def _archive_for(service_id: str) -> ArchivePublication | None:
@@ -239,7 +317,7 @@ def _default_control_factory() -> ArchiveManifestCatalog:
 
 
 def _default_archive_factory(service_id: str) -> ArchivePublication | None:
-    from backend.core.duckdb import _get_fos_client, get_source_for_service
+    from backend.core.fos_client import _get_fos_client, get_source_for_service
 
     source = get_source_for_service(service_id)
     bucket = source.get("bucket") if source is not None else None
@@ -250,14 +328,36 @@ def _default_archive_factory(service_id: str) -> ArchivePublication | None:
 
 
 def _watermark(client: ServingClient, service_id: str, domain: str, *, owner_epoch: int) -> ServingWatermark:
+    cache_key = (client_cache_token(client), service_id, domain, int(owner_epoch))
+    can_cache = not hasattr(client, "responses") and not hasattr(client, "request_coverage_end")
+    if can_cache and (cached := _WATERMARK_CACHE.get(cache_key)) is not None:
+        return cached
     table = _WATERMARK_TABLES[domain]
+    params: dict[str, Any] = {"service_id": service_id}
     fence_sql = visible_publication_fence_sql(domain)
+    if hasattr(client, "rewrite_publication_fence"):
+        fence_sql = client.rewrite_publication_fence(fence_sql, params)
     event_id_column = "projection_key" if domain == "cmcd" else "event_id"
-    rows = client.execute(
-        f"SELECT min(event_timestamp) AS coverage_start, max(event_timestamp) AS coverage_end FROM {table} "
-        f"WHERE service_id={{service_id:String}} AND {fence_sql}",
-        {"service_id": service_id},
-    )
+    is_real_ch = is_real_clickhouse_client(client)
+    if is_real_ch and "batch_id NOT IN" in fence_sql:
+        rows = client.execute(
+            f"WITH bounds AS ("
+            f"SELECT min(event_timestamp) AS min_ts, max(event_timestamp) AS max_ts "
+            f"FROM {table} WHERE service_id={{service_id:String}}"
+            f") "
+            f"SELECT "
+            f"(SELECT min(event_timestamp) FROM {table} "
+            f" WHERE service_id={{service_id:String}} AND event_timestamp <= (SELECT min_ts + INTERVAL 2 MINUTE FROM bounds) AND {fence_sql}) AS coverage_start, "
+            f"(SELECT max(event_timestamp) FROM {table} "
+            f" WHERE service_id={{service_id:String}} AND event_timestamp >= (SELECT max_ts - INTERVAL 2 MINUTE FROM bounds) AND {fence_sql}) AS coverage_end",
+            params,
+        )
+    else:
+        rows = client.execute(
+            f"SELECT min(event_timestamp) AS coverage_start, max(event_timestamp) AS coverage_end FROM {table} "
+            f"WHERE service_id={{service_id:String}} AND {fence_sql}",
+            params,
+        )
     row = rows[0] if rows else {}
     coverage_end = _datetime_or_none(row.get("coverage_end"))
     last_visible_event_id: str | None = None
@@ -266,10 +366,10 @@ def _watermark(client: ServingClient, service_id: str, domain: str, *, owner_epo
             f"SELECT toString({event_id_column}) AS last_visible_event_id FROM {table} "
             f"WHERE service_id={{service_id:String}} AND {fence_sql} "
             f"AND event_timestamp={{coverage_end:DateTime64(3)}} ORDER BY {event_id_column} DESC LIMIT 1",
-            {"service_id": service_id, "coverage_end": coverage_end},
+            {**params, "coverage_end": coverage_end},
         )
         last_visible_event_id = _string_or_none((latest_rows[0] if latest_rows else {}).get("last_visible_event_id"))
-    return ServingWatermark(
+    wm = ServingWatermark(
         service_id=service_id,
         domain=domain,
         owner_epoch=owner_epoch,
@@ -280,6 +380,9 @@ def _watermark(client: ServingClient, service_id: str, domain: str, *, owner_epo
         last_visible_event_id=last_visible_event_id,
         exact=True,
     )
+    if can_cache:
+        _WATERMARK_CACHE.set(cache_key, wm)
+    return wm
 
 
 def _datetime_or_none(value: Any) -> datetime | None:
@@ -314,7 +417,6 @@ DIMENSIONS_BY_DOMAIN: dict[str, tuple[str, ...]] = {
         "proto",
         "ua",
         "referer",
-        "cookie_session",
         "resp_header_content_encoding",
         "ttl",
         "age",
@@ -336,6 +438,8 @@ DIMENSIONS_BY_DOMAIN: dict[str, tuple[str, ...]] = {
         "waf",
         "waf_resp",
         "waf_ms",
+        "waf_sig",
+        "waf_sig_ind",
         "p_type",
         "p_desc",
         "ja3",
@@ -348,7 +452,7 @@ DIMENSIONS_BY_DOMAIN: dict[str, tuple[str, ...]] = {
     "rum_errors": ("error_message",),
     "cmcd": ("cmcd_session",),
 }
-_SOURCE_FIELD_OVERRIDES: dict[str, str] = {"client_ip": "ip", "cmcd_session": "sid"}
+_SOURCE_FIELD_OVERRIDES: dict[str, str] = {"client_ip": "ip", "cmcd_session": "sid", "waf_sig_ind": "waf_sig"}
 
 
 def compute_dimension_counts(domain: str, rows: tuple[Mapping[str, Any], ...]) -> tuple[dict[str, Any], ...]:
@@ -356,13 +460,71 @@ def compute_dimension_counts(domain: str, rows: tuple[Mapping[str, Any], ...]) -
     if domain not in DIMENSIONS_BY_DOMAIN:
         raise ValueError(f"unsupported aggregate write domain: {domain}")
     dimensions = DIMENSIONS_BY_DOMAIN[domain]
-    counts: Counter[tuple[str, str, datetime]] = Counter()
+    if domain == "request":
+        dim_pairs = tuple((dim, _SOURCE_FIELD_OVERRIDES.get(dim, dim)) for dim in dimensions)
+        if len(rows) >= 500:
+            rows_by_bkt: dict[datetime, list[Mapping[str, Any]]] = defaultdict(list)
+            for row in rows:
+                bkt = _bucket(row.get("timestamp"))
+                if bkt is not None:
+                    rows_by_bkt[bkt].append(row)
+            out: list[dict[str, Any]] = []
+            for bkt, bkt_rows in rows_by_bkt.items():
+                bkt_iso = bkt.isoformat()
+                for dimension, src_key in dim_pairs:
+                    col_counts: Counter[str] = Counter()
+                    for r in bkt_rows:
+                        for norm_val in normalize_request_dimension_values(dimension, r.get(src_key)):
+                            col_counts[norm_val] += 1
+                    out.extend(
+                        {"dimension": dimension, "value": val, "bucket_start": bkt_iso, "count": cnt}
+                        for val, cnt in col_counts.items()
+                    )
+            return tuple(out)
+        counts: Counter[tuple[str, str, datetime]] = Counter()
+        for row in rows:
+            bkt = _bucket(row.get("timestamp"))
+            if bkt is None:
+                continue
+            for dimension, src_key in dim_pairs:
+                for norm_val in normalize_request_dimension_values(dimension, row.get(src_key)):
+                    counts[(dimension, norm_val, bkt)] += 1
+        return tuple(
+            {"dimension": dimension, "value": value, "bucket_start": bkt.isoformat(), "count": count}
+            for (dimension, value, bkt), count in counts.items()
+        )
+    if len(rows) >= 500:
+        rows_by_bkt = defaultdict(list)
+        for row in rows:
+            bkt = _bucket(row.get("timestamp"))
+            if bkt is not None:
+                rows_by_bkt[bkt].append(row)
+        dim_pairs = tuple((dim, _SOURCE_FIELD_OVERRIDES.get(dim, dim)) for dim in dimensions)
+        out = []
+        for bkt, bkt_rows in rows_by_bkt.items():
+            bkt_iso = bkt.isoformat()
+            for dimension, src_key in dim_pairs:
+                col_counts = Counter(
+                    s
+                    for r in bkt_rows
+                    if (v := r.get(src_key)) is not None and (s := (v if type(v) is str else str(v))) != ""
+                )
+                out.extend(
+                    {"dimension": dimension, "value": val, "bucket_start": bkt_iso, "count": cnt}
+                    for val, cnt in col_counts.items()
+                )
+        return tuple(out)
+    counts = Counter()
     for row in rows:
         bkt = _bucket(row.get("timestamp"))
         if bkt is None:
             continue
         for dimension in dimensions:
-            counts[(dimension, str(row.get(_SOURCE_FIELD_OVERRIDES.get(dimension, dimension), "")), bkt)] += 1
+            v = row.get(_SOURCE_FIELD_OVERRIDES.get(dimension, dimension))
+            if v is not None:
+                s = v if type(v) is str else str(v)
+                if s != "":
+                    counts[(dimension, s, bkt)] += 1
     return tuple(
         {"dimension": dimension, "value": value, "bucket_start": bkt.isoformat(), "count": count}
         for (dimension, value, bkt), count in counts.items()
@@ -434,6 +596,8 @@ _ORIGIN_COLUMNS: dict[str, tuple[str, tuple[str, ...]]] = {
             "latency_p50_ms",
             "latency_p95_ms",
             "latency_p99_ms",
+            "latency_sk_v",
+            "latency_sk_w",
         ),
     ),
     "performance_summary": (
@@ -446,7 +610,10 @@ _ORIGIN_COLUMNS: dict[str, tuple[str, tuple[str, ...]]] = {
             "client_download_sum_ms",
         ),
     ),
-    "performance_scatter": ("performance_scatter_samples", ("sample_key", "origin_ms", "edge_ms", "cache")),
+    "performance_scatter": (
+        "performance_scatter_samples",
+        ("sample_key", "origin_ms", "edge_ms", "cache", "semantic_version"),
+    ),
     "security_dimensions": (
         "security_minute_dimensions",
         (
@@ -536,77 +703,46 @@ _memo = ResponseMemo(ttl=30.0, maxsize=128)
 _response_cache = _memo.cache
 _CacheRegistry.register("high_scale.assets._response_cache", _response_cache)
 _ASSET_TYPE_CASE = """CASE
-    WHEN url_lower LIKE '%.png' OR url_lower LIKE '%.jpg' OR url_lower LIKE '%.jpeg' OR url_lower LIKE '%.gif' OR url_lower LIKE '%.svg' OR url_lower LIKE '%.webp' OR url_lower LIKE '%.ico' THEN 'Images'
-    WHEN url_lower LIKE '%.pdf' OR url_lower LIKE '%.doc' OR url_lower LIKE '%.docx' OR url_lower LIKE '%.xls' OR url_lower LIKE '%.xlsx' OR url_lower LIKE '%.ppt' OR url_lower LIKE '%.pptx' OR url_lower LIKE '%.txt' OR url_lower LIKE '%.csv' OR url_lower LIKE '%.zip' OR url_lower LIKE '%.tar' OR url_lower LIKE '%.gz' OR url_lower LIKE '%.tgz' OR url_lower LIKE '%.rar' OR url_lower LIKE '%.7z' THEN 'Documents'
-    WHEN url_lower LIKE '%.js' OR url_lower LIKE '%.mjs' OR url_lower LIKE '%.css' THEN 'JavaScript/CSS'
-    WHEN url_lower LIKE '%.woff' OR url_lower LIKE '%.woff2' OR url_lower LIKE '%.ttf' OR url_lower LIKE '%.otf' OR url_lower LIKE '%.eot' THEN 'Fonts'
-    WHEN url_lower LIKE '%.m3u8' OR url_lower LIKE '%.ts' OR url_lower LIKE '%.mp4' OR url_lower LIKE '%.m4s' OR url_lower LIKE '%.webm' THEN 'Video'
+    WHEN path_lower LIKE '%.png' OR path_lower LIKE '%.jpg' OR path_lower LIKE '%.jpeg' OR path_lower LIKE '%.gif' OR path_lower LIKE '%.svg' OR path_lower LIKE '%.webp' OR path_lower LIKE '%.ico' THEN 'Images'
+    WHEN path_lower LIKE '%.pdf' OR path_lower LIKE '%.doc' OR path_lower LIKE '%.docx' OR path_lower LIKE '%.xls' OR path_lower LIKE '%.xlsx' OR path_lower LIKE '%.ppt' OR path_lower LIKE '%.pptx' OR path_lower LIKE '%.txt' OR path_lower LIKE '%.csv' OR path_lower LIKE '%.zip' OR path_lower LIKE '%.tar' OR path_lower LIKE '%.gz' OR path_lower LIKE '%.tgz' OR path_lower LIKE '%.rar' OR path_lower LIKE '%.7z' THEN 'Documents'
+    WHEN path_lower LIKE '%.js' OR path_lower LIKE '%.mjs' OR path_lower LIKE '%.css' THEN 'JavaScript/CSS'
+    WHEN path_lower LIKE '%.woff' OR path_lower LIKE '%.woff2' OR path_lower LIKE '%.ttf' OR path_lower LIKE '%.otf' OR path_lower LIKE '%.eot' THEN 'Fonts'
+    WHEN path_lower LIKE '%.m3u8' OR path_lower LIKE '%.ts' OR path_lower LIKE '%.mp4' OR path_lower LIKE '%.m4s' OR path_lower LIKE '%.webm' THEN 'Video'
     ELSE 'API/Dynamic'
 END"""
 
+from backend.repositories.utils.response_shaping.domains import compute_summary_from_dims  # noqa: E402
 
-def compute_summary_from_dims(
-    dim_rows: list[tuple[str, str, str, int, int, int, int]],
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
-    """Compute breakdown, cache_performance, and compression_performance from grouped dimension rows."""
-    by_type_reqs: dict[str, int] = defaultdict(int)
-    by_type_bytes: dict[str, int] = defaultdict(int)
-    by_type_hit_reqs: dict[str, int] = defaultdict(int)
-    by_type_cache_denom: dict[str, int] = defaultdict(int)
-    by_type_comp_num: dict[str, int] = defaultdict(int)
-    by_type_comp_denom: dict[str, int] = defaultdict(int)
-    by_cache: dict[tuple[str, str], list[int]] = defaultdict(lambda: [0, 0])
-    by_comp: dict[tuple[str, str], list[int]] = defaultdict(lambda: [0, 0])
-    for asset_type, cache_status, encoding_norm, is_compressed, is_compressible, reqs, sum_bytes in dim_rows:
-        r, b = int(reqs or 0), int(sum_bytes or 0)
-        by_type_reqs[asset_type] += r
-        by_type_bytes[asset_type] += b
-        if cache_status in ("HIT", "HIT-SYNTHETIC"):
-            by_type_hit_reqs[asset_type] += r
-        if cache_status in ("HIT", "HIT-SYNTHETIC", "MISS", "PASS", "BYPASS"):
-            by_type_cache_denom[asset_type] += r
-        if is_compressible == 1:
-            by_type_comp_denom[asset_type] += r
-            if is_compressed == 1:
-                by_type_comp_num[asset_type] += r
-        by_cache[(asset_type, cache_status)][0] += r
-        by_cache[(asset_type, cache_status)][1] += b
-        by_comp[(asset_type, encoding_norm)][0] += r
-        by_comp[(asset_type, encoding_norm)][1] += b
-    asset_type_breakdown = [
-        {
-            "asset_type": at,
-            "requests": by_type_reqs[at],
-            "egress_bytes": by_type_bytes[at],
-            "cache_hit_ratio": (
-                float(by_type_hit_reqs[at]) / float(by_type_cache_denom[at]) if by_type_cache_denom[at] > 0 else 0.0
-            ),
-            "compression_rate": (
-                float(by_type_comp_num[at]) / float(by_type_comp_denom[at]) if by_type_comp_denom[at] > 0 else 0.0
-            ),
-        }
-        for at in sorted(by_type_reqs.keys(), key=lambda k: (-by_type_reqs[k], k))
-    ]
-    cache_performance = [
-        {"asset_type": at, "cache_status": cs, "requests": vals[0], "bytes": vals[1]}
-        for (at, cs), vals in sorted(by_cache.items(), key=lambda item: (item[0][0], -item[1][0], item[0][1]))
-    ]
-    compression_performance = [
-        {"asset_type": at, "content_encoding": ce, "requests": vals[0], "bytes": vals[1]}
-        for (at, ce), vals in sorted(by_comp.items(), key=lambda item: (item[0][0], -item[1][0], item[0][1]))
-    ]
-    return asset_type_breakdown, cache_performance, compression_performance
+
+def _with_assets_settings(service_id: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Report required asset log fields missing from service settings without memo staleness."""
+    from backend import config as svcconfig
+
+    try:
+        cfg = svcconfig.load_config(service_id) or {}
+    except Exception:
+        cfg = {}
+    enabled = set(svcconfig.active_log_field_ids(cfg))
+    missing: list[str] = []
+    if "ttl" not in enabled:
+        missing.append("ttl")
+    if "resp_header_content_encoding" not in enabled and "content_encoding" not in enabled:
+        missing.append("resp_header_content_encoding")
+    return {**payload, "missing_fields": missing}
 
 
 def assets_aggregates(
     service: HighScaleService, req: AssetsRequest, start_time: str | None, end_time: str | None
 ) -> AssetsAggregatesResponse:
     start_dt, end_dt = parse_time_window(start_time, end_time)
+    from backend.high_scale._common import normalize_cache_bound
+
+    is_real_ch = is_real_clickhouse_client(service.client)
     cache_key = digest_cache_key(
         {
             "svc": service.service_id,
-            "s": start_dt.isoformat(),
-            "e": end_dt.isoformat(),
+            "s": normalize_cache_bound(start_dt) if is_real_ch else start_dt.isoformat(),
+            "e": normalize_cache_bound(end_dt) if is_real_ch else end_dt.isoformat(),
             "f": serialize_filters_for_key(req.filters),
         },
         {"name": service.service_id},
@@ -614,123 +750,149 @@ def assets_aggregates(
     cached = _memo.get_with_telemetry(cache_key)
     if cached is not None:
         return AssetsAggregatesResponse.with_telemetry(**cached)
-    filter_clauses, filter_params = request_filter_clauses(req.filters)
-    where = " AND ".join(
-        [
+
+    def _compute_assets() -> dict[str, Any]:
+        if (cached_inner := _memo.get_with_telemetry(cache_key)) is not None:
+            return cached_inner
+        filter_clauses, filter_params = request_filter_clauses(req.filters)
+        base_clauses = [
             *visible_fact_clauses("request"),
             "event_timestamp >= {start_time:DateTime64(3)}",
-            "event_timestamp <= {end_time:DateTime64(3)}",
+            "event_timestamp < {end_time:DateTime64(3)}",
             "url != ''",
-            *filter_clauses,
         ]
-    )
-    params: dict[str, Any] = {
-        "service_id": service.service_id,
-        "start_time": start_dt,
-        "end_time": end_dt,
-        **filter_params,
-    }
-    enriched_cte = f"""
-        WITH grouped_raw AS (
-            SELECT url, if(custom_fields['cache'] != '', custom_fields['cache'], 'MISS') AS cache,
-                   custom_fields['resp_header_content_encoding'] AS content_encoding,
-                   if(custom_fields['status'] != '', toInt32OrZero(custom_fields['status']), 200) AS status,
-                   count() AS req_cnt, sum(toInt64OrZero(custom_fields['resp_bytes'])) AS sum_bytes,
-                   sum(coalesce(toFloat64OrNull(custom_fields['ttl']), 0.0)) AS sum_ttl,
-                   countIf(toFloat64OrNull(custom_fields['ttl']) IS NOT NULL) AS cnt_ttl
-            FROM request_facts WHERE {where} GROUP BY url, cache, content_encoding, status
-        ),
-        grouped_base AS (
-            SELECT *, lower(url) AS url_lower, lower(content_encoding) AS enc_lower FROM grouped_raw
-        ),
-        assets_enriched AS (
-            SELECT url, cache, content_encoding, status, req_cnt, sum_bytes, sum_ttl, cnt_ttl,
-                   {_ASSET_TYPE_CASE} AS asset_type,
-                   if(enc_lower IN ('gzip', 'br', 'deflate'), 1, 0) AS is_compressed,
-                   if(url_lower LIKE '%.js' OR url_lower LIKE '%.mjs' OR url_lower LIKE '%.css'
-                      OR url_lower LIKE '%.svg' OR url_lower LIKE '%.html' OR url_lower LIKE '%.json', 1, 0) AS is_compressible
-            FROM grouped_base
-        )"""
-    dims_sql = f"""
-        /* assets:summary_dims */
-        {enriched_cte}
-        SELECT asset_type, cache AS cache_status,
-               CASE WHEN lower(content_encoding) LIKE '%br%' THEN 'br'
-                    WHEN lower(content_encoding) LIKE '%gzip%' THEN 'gzip'
-                    WHEN content_encoding != '' THEN content_encoding
-                    ELSE 'uncompressed' END AS content_encoding_norm,
-               is_compressed, is_compressible,
-               toInt64(sum(req_cnt)) AS requests, toInt64(sum(sum_bytes)) AS bytes
-        FROM assets_enriched
-        GROUP BY asset_type, cache_status, content_encoding_norm, is_compressed, is_compressible
-    """
-    hotspots_sql = f"""
-        /* assets:hotspots */
-        {enriched_cte}
-        SELECT * FROM (
-            SELECT 'large' AS kind, url, toInt64(sum(req_cnt)) AS requests,
-                   toFloat64(sum(sum_bytes)) / nullIf(toFloat64(sum(req_cnt)), 0.0) AS metric_float,
-                   toInt64(sum(sum_bytes)) AS total_bytes, toInt32(status) AS status, '' AS asset_type
+        if is_real_ch:
+            where_extra = f" WHERE {' AND '.join(filter_clauses)}" if filter_clauses else ""
+            raw_from = f"FROM request_facts PREWHERE {' AND '.join(base_clauses)}{where_extra}"
+        else:
+            where = " AND ".join([*base_clauses, *filter_clauses])
+            raw_from = f"FROM request_facts WHERE {where}"
+        params: dict[str, Any] = {
+            "service_id": service.service_id,
+            "start_time": start_dt,
+            "end_time": end_dt,
+            **filter_params,
+        }
+        enriched_cte = f"""
+            WITH grouped_raw AS (
+                SELECT url, if(custom_fields['cache'] != '', custom_fields['cache'], 'MISS') AS cache,
+                       custom_fields['resp_header_content_encoding'] AS content_encoding,
+                       if(custom_fields['status'] != '', toInt32OrZero(custom_fields['status']), 200) AS status,
+                       count() AS req_cnt, sum(toInt64OrZero(custom_fields['resp_bytes'])) AS sum_bytes,
+                       sum(coalesce(toFloat64OrNull(custom_fields['ttl']), 0.0)) AS sum_ttl,
+                       countIf(toFloat64OrNull(custom_fields['ttl']) IS NOT NULL) AS cnt_ttl
+                {raw_from} GROUP BY url, cache, content_encoding, status
+            ),
+            grouped_base AS (
+                SELECT url, cache, content_encoding, status, req_cnt, sum_bytes, sum_ttl, cnt_ttl,
+                       lower(url) AS url_lower,
+                       lower(splitByChar('#', splitByChar('?', url)[1])[1]) AS path_lower,
+                       lower(content_encoding) AS enc_lower
+                FROM grouped_raw
+            ),
+            assets_enriched AS (
+                SELECT url, path_lower, cache, content_encoding, status, req_cnt, sum_bytes, sum_ttl, cnt_ttl,
+                       {_ASSET_TYPE_CASE} AS asset_type,
+                       if(enc_lower IN ('gzip', 'br', 'deflate', 'zstd'), 1, 0) AS is_compressed,
+                       if(path_lower LIKE '%.js' OR path_lower LIKE '%.mjs' OR path_lower LIKE '%.css'
+                          OR path_lower LIKE '%.svg' OR path_lower LIKE '%.html' OR path_lower LIKE '%.json', 1, 0) AS is_compressible
+                FROM grouped_base
+            )"""
+        dims_sql = f"""
+            /* assets:summary_dims */
+            {enriched_cte}
+            SELECT asset_type, cache AS cache_status,
+                   CASE WHEN lower(content_encoding) LIKE '%br%' THEN 'br'
+                        WHEN lower(content_encoding) LIKE '%gzip%' THEN 'gzip'
+                        WHEN lower(content_encoding) LIKE '%zstd%' THEN 'zstd'
+                        WHEN content_encoding != '' THEN content_encoding
+                        ELSE 'uncompressed' END AS content_encoding_norm,
+                   is_compressed, is_compressible,
+                   toInt64(sum(req_cnt)) AS requests, toInt64(sum(sum_bytes)) AS bytes
             FROM assets_enriched
-            WHERE is_compressed = 0 AND is_compressible = 1 AND status NOT IN (304, 204)
-            GROUP BY url, status ORDER BY total_bytes DESC LIMIT 20
-        )
-        UNION ALL
-        SELECT * FROM (
-            SELECT 'low_ttl' AS kind, url, toInt64(sum(req_cnt)) AS requests,
-                   toFloat64(sum(sum_ttl)) / nullIf(toFloat64(sum(cnt_ttl)), 0.0) AS metric_float,
-                   toInt64(0) AS total_bytes, toInt32(0) AS status, asset_type
-            FROM assets_enriched
-            WHERE cache = 'MISS' AND asset_type != 'API/Dynamic'
-            GROUP BY url, asset_type ORDER BY requests DESC LIMIT 20
-        )
-    """
-    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="hs-assets") as pool:
-        fut_dims = pool.submit(contextvars.copy_context().run, lambda: service.client.execute(dims_sql, params))
-        fut_hotspots = pool.submit(contextvars.copy_context().run, lambda: service.client.execute(hotspots_sql, params))
-        dim_dicts, hotspot_dicts = fut_dims.result(), fut_hotspots.result()
-    dim_tuples = [
-        (
-            str(d["asset_type"]),
-            str(d["cache_status"]),
-            str(d["content_encoding_norm"]),
-            int(d["is_compressed"] or 0),
-            int(d["is_compressible"] or 0),
-            int(d["requests"] or 0),
-            int(d["bytes"] or 0),
-        )
-        for d in dim_dicts
-    ]
-    asset_type_breakdown, cache_performance, compression_performance = compute_summary_from_dims(dim_tuples)
-    large_uncompressed_assets: list[dict[str, Any]] = []
-    low_ttl_assets: list[dict[str, Any]] = []
-    for d in hotspot_dicts:
-        if d.get("kind") == "large":
-            large_uncompressed_assets.append(
-                {
-                    "url": str(d["url"]),
-                    "requests": int(d["requests"] or 0),
-                    "avg_bytes": float(d["metric_float"] or 0.0),
-                    "total_bytes": int(d["total_bytes"] or 0),
-                    "status": int(d["status"] or 200),
-                }
+            GROUP BY asset_type, cache_status, content_encoding_norm, is_compressed, is_compressible
+        """
+        hotspots_sql = f"""
+            /* assets:hotspots */
+            {enriched_cte}
+            SELECT kind, url, requests, metric_float, total_bytes, status, asset_type FROM (
+                SELECT 'large' AS kind, url, toInt64(sum(req_cnt)) AS requests,
+                       toFloat64(sum(sum_bytes)) / nullIf(toFloat64(sum(req_cnt)), 0.0) AS metric_float,
+                       toInt64(sum(sum_bytes)) AS total_bytes, toInt32(status) AS status, '' AS asset_type
+                FROM assets_enriched
+                WHERE is_compressed = 0 AND is_compressible = 1 AND status NOT IN (304, 204)
+                  AND (path_lower LIKE '%.js'
+                       OR path_lower LIKE '%.mjs'
+                       OR path_lower LIKE '%.css'
+                       OR path_lower LIKE '%.svg'
+                       OR path_lower LIKE '%.html'
+                       OR path_lower LIKE '%.json')
+                GROUP BY url, status HAVING metric_float >= 10240 ORDER BY total_bytes DESC LIMIT 20
             )
-        elif d.get("kind") == "low_ttl":
-            low_ttl_assets.append(
-                {
-                    "url": str(d["url"]),
-                    "requests": int(d["requests"] or 0),
-                    "avg_ttl": float(d["metric_float"] or 0.0),
-                    "asset_type": str(d["asset_type"]),
-                }
+            UNION ALL
+            SELECT kind, url, requests, metric_float, total_bytes, status, asset_type FROM (
+                SELECT 'low_ttl' AS kind, url, toInt64(sum(req_cnt)) AS requests,
+                       toFloat64(sum(sum_ttl)) / nullIf(toFloat64(sum(cnt_ttl)), 0.0) AS metric_float,
+                       toInt64(0) AS total_bytes, toInt32(0) AS status, asset_type
+                FROM assets_enriched
+                WHERE cache = 'MISS' AND asset_type != 'API/Dynamic'
+                GROUP BY url, asset_type HAVING sum(cnt_ttl) > 0 AND metric_float < 3600 ORDER BY requests DESC LIMIT 20
             )
-    payload = {
-        "asset_type_breakdown": asset_type_breakdown,
-        "cache_performance": cache_performance,
-        "compression_performance": compression_performance,
-        "large_uncompressed_assets": large_uncompressed_assets,
-        "low_ttl_assets": low_ttl_assets,
-        "missing_fields": [],
-    }
-    _memo.put(cache_key, payload)
-    return AssetsAggregatesResponse.with_telemetry(**payload)
+        """
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="hs-assets") as pool:
+            fut_dims = pool.submit(contextvars.copy_context().run, lambda: service.client.execute(dims_sql, params))
+            fut_hotspots = pool.submit(
+                contextvars.copy_context().run, lambda: service.client.execute(hotspots_sql, params)
+            )
+            dim_dicts, hotspot_dicts = fut_dims.result(), fut_hotspots.result()
+        dim_tuples = [
+            (
+                str(d["asset_type"]),
+                str(d["cache_status"]),
+                str(d["content_encoding_norm"]),
+                int(d["is_compressed"] or 0),
+                int(d["is_compressible"] or 0),
+                int(d["requests"] or 0),
+                int(d["bytes"] or 0),
+            )
+            for d in dim_dicts
+        ]
+        asset_type_breakdown, cache_performance, compression_performance = compute_summary_from_dims(dim_tuples)
+        large_uncompressed_assets: list[dict[str, Any]] = []
+        low_ttl_assets: list[dict[str, Any]] = []
+        for d in hotspot_dicts:
+            if d.get("kind") == "large":
+                large_uncompressed_assets.append(
+                    {
+                        "url": str(d["url"]),
+                        "requests": int(d["requests"] or 0),
+                        "avg_bytes": float(d["metric_float"] or 0.0),
+                        "total_bytes": int(d["total_bytes"] or 0),
+                        "status": int(d["status"] or 200),
+                    }
+                )
+            elif d.get("kind") == "low_ttl":
+                low_ttl_assets.append(
+                    {
+                        "url": str(d["url"]),
+                        "requests": int(d["requests"] or 0),
+                        "avg_ttl": float(d["metric_float"] or 0.0),
+                        "asset_type": str(d["asset_type"]),
+                    }
+                )
+        payload = {
+            "asset_type_breakdown": asset_type_breakdown,
+            "cache_performance": cache_performance,
+            "compression_performance": compression_performance,
+            "large_uncompressed_assets": large_uncompressed_assets,
+            "low_ttl_assets": low_ttl_assets,
+            "missing_fields": [],
+        }
+        _memo.put(cache_key, payload)
+        return payload
+
+    if is_real_ch:
+        return AssetsAggregatesResponse.with_telemetry(
+            **_with_assets_settings(service.service_id, _memo.coalesce(f"hs_assets_agg:{cache_key}", _compute_assets))
+        )
+    return AssetsAggregatesResponse.with_telemetry(**_with_assets_settings(service.service_id, _compute_assets()))

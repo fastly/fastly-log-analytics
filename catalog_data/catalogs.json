@@ -1,0 +1,841 @@
+{
+  "insight_definitions": [
+    {
+      "id": "error_spikes",
+      "category": "origin",
+      "title": "Error Spikes",
+      "description": "URLs with abnormally elevated 5xx error rates in the window vs. baseline",
+      "required_fields": [
+        "status",
+        "url"
+      ],
+      "required_groups": [
+        "A"
+      ]
+    },
+    {
+      "id": "botnet_grouping",
+      "category": "security",
+      "title": "Botnet Grouping",
+      "description": "TLS fingerprints (JA3/JA4) using far more distinct IPs than their baseline — attackers rotate IPs but rarely change TLS stacks",
+      "required_fields": [
+        "ja3",
+        "ja4"
+      ],
+      "required_groups": [
+        "H"
+      ]
+    },
+    {
+      "id": "low_and_slow",
+      "category": "security",
+      "title": "Low and Slow Scans",
+      "description": "IPs probing many sensitive / vulnerability paths at a deliberately low request rate spread over a long span — designed to evade rate limits",
+      "required_fields": [
+        "ip",
+        "url"
+      ],
+      "required_groups": [
+        "A"
+      ]
+    },
+    {
+      "id": "credential_enumeration",
+      "category": "security",
+      "title": "Credential Enumeration / Brute Force",
+      "description": "IPs generating a spike of 401/403 responses on authentication paths (login, auth, OAuth, password reset) — credential stuffing or brute force",
+      "required_fields": [
+        "ip",
+        "url",
+        "status"
+      ],
+      "required_groups": [
+        "A"
+      ]
+    },
+    {
+      "id": "content_discovery",
+      "category": "security",
+      "title": "Content-Discovery Scanning",
+      "description": "IPs generating a burst of 404s across many distinct URLs — directory / endpoint enumeration probing for hidden or vulnerable paths",
+      "required_fields": [
+        "ip",
+        "url",
+        "status"
+      ],
+      "required_groups": [
+        "A"
+      ]
+    },
+    {
+      "id": "city_surges",
+      "category": "traffic",
+      "title": "City Traffic Surges",
+      "description": "Cities with traffic volumes significantly higher than their historical baseline",
+      "required_fields": [
+        "city",
+        "country"
+      ],
+      "required_groups": [
+        "D"
+      ]
+    },
+    {
+      "id": "city_error_spikes",
+      "category": "origin",
+      "title": "City Error Spikes",
+      "description": "Cities experiencing abnormally high error rates compared to their own baseline",
+      "required_fields": [
+        "city",
+        "status"
+      ],
+      "required_groups": [
+        "D"
+      ]
+    },
+    {
+      "id": "city_latency_regressions",
+      "category": "edge",
+      "title": "City Latency Regressions",
+      "description": "Cities where response times (P95) have significantly slowed down compared to their baseline",
+      "required_fields": [
+        "city",
+        "elapsed"
+      ],
+      "required_groups": [
+        "D"
+      ]
+    },
+    {
+      "id": "new_city_traffic",
+      "category": "traffic",
+      "title": "New City Traffic",
+      "description": "Cities with zero baseline presence now sending traffic",
+      "required_fields": [
+        "city"
+      ],
+      "required_groups": [
+        "D"
+      ]
+    },
+    {
+      "id": "new_country_traffic",
+      "category": "traffic",
+      "title": "New Country Traffic",
+      "description": "Countries with zero baseline presence now sending traffic",
+      "required_fields": [
+        "country"
+      ],
+      "required_groups": [
+        "D"
+      ]
+    },
+    {
+      "id": "latency_regression",
+      "category": "edge",
+      "title": "URL Latency Regressions",
+      "description": "URLs where response times (P95) have significantly slowed down compared to their baseline",
+      "required_fields": [
+        "url",
+        "elapsed"
+      ],
+      "required_groups": [
+        "A"
+      ]
+    },
+    {
+      "id": "asn_concentration",
+      "category": "network",
+      "title": "ASN Concentration",
+      "description": "ISPs (ASNs) with a disproportionately large share of total traffic compared to the baseline",
+      "required_fields": [
+        "asn"
+      ],
+      "required_groups": [
+        "F"
+      ]
+    },
+    {
+      "id": "proxy_surge",
+      "category": "security",
+      "title": "Proxy Traffic Surge",
+      "description": "Significant increase in traffic from known anonymizing proxies (VPN, Tor, etc.)",
+      "required_fields": [
+        "p_type"
+      ],
+      "required_groups": [
+        "I"
+      ]
+    },
+    {
+      "id": "ua_monoculture",
+      "category": "traffic",
+      "title": "User-Agent Monoculture",
+      "description": "A single User-Agent string responsible for a massive percentage of traffic — typical for scraping or DDoS bots",
+      "required_fields": [
+        "ua"
+      ],
+      "required_groups": [
+        "A"
+      ]
+    },
+    {
+      "id": "request_size_anomaly",
+      "category": "security",
+      "title": "Request Size Anomalies",
+      "description": "Drastic increase in average request body or header size — signal for data exfiltration or buffer overflow attempts",
+      "required_fields": [
+        "req_bytes",
+        "req_header_bytes"
+      ],
+      "required_groups": [
+        "A"
+      ]
+    },
+    {
+      "id": "cache_ttl_mismatch",
+      "category": "edge",
+      "title": "Cache TTL Mismatches",
+      "description": "Objects being served from cache with very low hits and low TTLs — indicates inefficient caching strategy",
+      "required_fields": [
+        "cache",
+        "ttl",
+        "age",
+        "hits"
+      ],
+      "required_groups": [
+        "B"
+      ]
+    },
+    {
+      "id": "waf_signal_spikes",
+      "category": "security",
+      "title": "WAF Signal Spikes",
+      "description": "Abnormal increase in specific NGWAF signals (e.g. SQLi, XSS) across multiple IPs",
+      "required_fields": [
+        "waf",
+        "waf_sig",
+        "waf_resp",
+        "status"
+      ],
+      "required_groups": [
+        "J"
+      ]
+    },
+    {
+      "id": "network_asn_health",
+      "category": "network",
+      "title": "Network Path (ASN) Health",
+      "description": "ASNs experiencing elevated packet loss, jitter, or TCP retransmissions vs. their baseline",
+      "required_fields": [
+        "asn",
+        "ploss",
+        "rtt_var",
+        "retrans"
+      ],
+      "required_groups": [
+        "F",
+        "G"
+      ]
+    },
+    {
+      "id": "region_latency",
+      "category": "network",
+      "title": "Billing Region Latency",
+      "description": "Fastly regions showing elevated edge latency or TTFB spikes",
+      "required_fields": [
+        "server_region",
+        "elapsed",
+        "ttfb",
+        "asn",
+        "ottfb"
+      ],
+      "required_groups": [
+        "C",
+        "F",
+        "L"
+      ]
+    },
+    {
+      "id": "repeated_patterns",
+      "category": "security",
+      "title": "Scripted Traffic Patterns",
+      "description": "IPs demonstrating highly regular request intervals — automated scrapers, pollers, or cron-scheduled scripts that evade volumetric rate limits",
+      "required_fields": [
+        "ip"
+      ],
+      "required_groups": []
+    },
+    {
+      "id": "repeated_patterns_fp",
+      "category": "security",
+      "title": "Scripted Traffic Patterns (by TLS Fingerprint)",
+      "description": "TLS fingerprints sending requests on a highly regular cadence — catches IP-rotating scrapers sharing a stable TLS stack",
+      "required_fields": [
+        "ip"
+      ],
+      "required_groups": []
+    },
+    {
+      "id": "new_probe_urls",
+      "category": "security",
+      "title": "New Probe URLs",
+      "description": "Common attack patterns and sensitive paths appearing for the first time",
+      "required_fields": [
+        "url",
+        "status"
+      ],
+      "required_groups": [
+        "A"
+      ]
+    },
+    {
+      "id": "cipher_spread",
+      "category": "security",
+      "title": "Cipher Fingerprint Clustering",
+      "description": "TLS cipher suites being used by a suspiciously large and spiking number of distinct IPs",
+      "required_fields": [
+        "tls_ciphers_sha"
+      ],
+      "required_groups": [
+        "H"
+      ]
+    },
+    {
+      "id": "impossible_distance",
+      "category": "security",
+      "title": "Impossible Distance / Spoofing",
+      "description": "Traffic where the network latency (RTT) is physically too low for the reported client distance",
+      "required_fields": [
+        "pop",
+        "lat",
+        "lon",
+        "tcp_rtt"
+      ],
+      "required_groups": [
+        "C",
+        "E",
+        "F"
+      ]
+    },
+    {
+      "id": "connection_abuse",
+      "category": "security",
+      "title": "Connection Reuse Anomaly",
+      "description": "IPs making an unusually high number of requests per single TCP connection",
+      "required_fields": [
+        "conn_requests"
+      ],
+      "required_groups": [
+        "C"
+      ]
+    },
+    {
+      "id": "origin_latency_spike",
+      "category": "origin",
+      "title": "Origin Latency Spike",
+      "description": "Sudden and significant increase in P95 response time from the origin server",
+      "required_fields": [
+        "ottfb"
+      ],
+      "required_groups": [
+        "L"
+      ]
+    },
+    {
+      "id": "origin_error_rate",
+      "category": "origin",
+      "title": "Origin Error Rate",
+      "description": "Significant increase in 5xx errors returned by the origin server",
+      "required_fields": [
+        "ost"
+      ],
+      "required_groups": [
+        "L"
+      ]
+    },
+    {
+      "id": "origin_retries",
+      "category": "origin",
+      "title": "Origin Retries Elevated",
+      "description": "URLs experiencing frequent retries when fetching from origin, indicating backend instability",
+      "required_fields": [
+        "oretries"
+      ],
+      "required_groups": [
+        "L"
+      ]
+    },
+    {
+      "id": "origin_ip_failure",
+      "category": "origin",
+      "title": "Specific Origin IP Failing",
+      "description": "One or more origin IP addresses are returning significantly more errors than their peers",
+      "required_fields": [
+        "oip",
+        "ost"
+      ],
+      "required_groups": [
+        "L"
+      ]
+    },
+    {
+      "id": "shield_path_degradation",
+      "category": "origin",
+      "title": "Shield Path Degradation",
+      "description": "Increased latency on the network path between edge POPs and shield POPs",
+      "required_fields": [
+        "rid",
+        "prid",
+        "edge",
+        "pop",
+        "ottfb"
+      ],
+      "required_groups": [
+        "C",
+        "L"
+      ]
+    },
+    {
+      "id": "cache_collapse",
+      "category": "edge",
+      "title": "Cache Efficiency Collapse",
+      "description": "URLs whose cacheable hit ratio (HIT/(HIT+MISS)) dropped sharply vs. their baseline",
+      "required_fields": [
+        "url",
+        "cache"
+      ],
+      "required_groups": [
+        "A"
+      ]
+    },
+    {
+      "id": "cacheability_regression",
+      "category": "edge",
+      "title": "Cacheability Regression",
+      "description": "URLs that flipped from cacheable to mostly PASS (uncacheable) vs. their baseline",
+      "required_fields": [
+        "url",
+        "cache"
+      ],
+      "required_groups": [
+        "A"
+      ]
+    },
+    {
+      "id": "tail_latency",
+      "category": "edge",
+      "title": "Tail Latency Anomaly",
+      "description": "Endpoints where P99 latency is more than 5× higher than P50, indicating major outliers",
+      "required_fields": [
+        "url",
+        "elapsed"
+      ],
+      "required_groups": [
+        "A"
+      ]
+    },
+    {
+      "id": "image_optimization_opportunities",
+      "category": "edge",
+      "title": "Image Optimization Opportunities",
+      "description": "Large images being served without modern compression (WebP/AVIF), especially to mobile users",
+      "required_fields": [
+        "url",
+        "ua",
+        "resp_bytes"
+      ],
+      "required_groups": [
+        "A"
+      ]
+    },
+    {
+      "id": "asn_metro_performance",
+      "category": "network",
+      "title": "ASN/Metro Performance Regressions",
+      "description": "Specific ISP/Metro combinations showing significantly higher network latency than baseline",
+      "required_fields": [
+        "asn",
+        "metro",
+        "tcp_rtt",
+        "country"
+      ],
+      "required_groups": [
+        "D",
+        "E",
+        "F"
+      ]
+    },
+    {
+      "id": "referer_monoculture",
+      "category": "traffic",
+      "title": "Referer Monoculture",
+      "description": "A single Referer driving an outsized, spiking share of total traffic — scraping, hotlinking, or a spoofed-referer flood",
+      "required_fields": [
+        "referer"
+      ],
+      "required_groups": [
+        "A"
+      ]
+    },
+    {
+      "id": "method_drift",
+      "category": "traffic",
+      "title": "HTTP Method Drift",
+      "description": "A write method (POST/PUT/DELETE/…) surging to an outsized share of traffic vs a read-dominated baseline — API abuse or form/credential floods",
+      "required_fields": [
+        "method"
+      ],
+      "required_groups": [
+        "A"
+      ]
+    },
+    {
+      "id": "new_asn_traffic",
+      "category": "network",
+      "title": "New ASN Traffic",
+      "description": "An ASN (ISP/datacenter) with zero baseline presence now sending meaningful traffic — a new botnet source, proxy pool, or datacenter range",
+      "required_fields": [
+        "asn"
+      ],
+      "required_groups": [
+        "F"
+      ]
+    },
+    {
+      "id": "asn_hosting_shift",
+      "category": "network",
+      "title": "ASN Hosting Shift",
+      "description": "An ASN's traffic composition shifting from consumer to datacenter/hosting — bot pools or scrapers spinning up on hosting infrastructure",
+      "required_fields": [
+        "asn",
+        "p_type"
+      ],
+      "required_groups": [
+        "F",
+        "I"
+      ]
+    },
+    {
+      "id": "metro_delivery_degradation",
+      "category": "network",
+      "title": "Metro Delivery-Rate Degradation",
+      "description": "US metro areas whose median TCP delivery rate (throughput) collapsed vs. baseline — regional last-mile or peering degradation",
+      "required_fields": [
+        "metro",
+        "delivery_rate"
+      ],
+      "required_groups": [
+        "E",
+        "G"
+      ]
+    },
+    {
+      "id": "connection_type_mix",
+      "category": "network",
+      "title": "Connection-Type Mix Shift",
+      "description": "A client connection type/speed combo (e.g. cellular, datacenter) surging to an outsized share of traffic vs. baseline — a bot pool or routing shift",
+      "required_fields": [
+        "c_type",
+        "c_speed"
+      ],
+      "required_groups": [
+        "G"
+      ]
+    },
+    {
+      "id": "pop_latency_regression",
+      "category": "edge",
+      "title": "PoP Latency Regression",
+      "description": "Individual Fastly PoPs (datacenters) whose P95 edge latency regressed sharply vs. baseline — finer-grained than region or city latency",
+      "required_fields": [
+        "pop",
+        "elapsed"
+      ],
+      "required_groups": [
+        "C"
+      ]
+    },
+    {
+      "id": "http3_fallback",
+      "category": "network",
+      "title": "HTTP/3 → TCP Fallback Spike",
+      "description": "A service-wide drop in QUIC (HTTP/3) share vs. baseline — clients failing to sustain QUIC and falling back to TCP (middlebox/UDP throttling)",
+      "required_fields": [
+        "transport"
+      ],
+      "required_groups": [
+        "F"
+      ]
+    },
+    {
+      "id": "cache_hit_cliff",
+      "category": "edge",
+      "title": "Cache HIT-Ratio Cliff",
+      "description": "The whole service's edge cache HIT ratio (HIT/(HIT+MISS)) fell off a cliff vs. baseline — a purge storm, TTL change, or origin Cache-Control regression",
+      "required_fields": [
+        "cache"
+      ],
+      "required_groups": []
+    },
+    {
+      "id": "payload_compression_regression",
+      "category": "edge",
+      "title": "Payload Compression Regression",
+      "description": "Compressible responses (JS/CSS/HTML/JSON/SVG/XML) that flipped from compressed (gzip/br) to served uncompressed vs. baseline — a broken Accept-Encoding path or origin regression inflating egress and TTFB",
+      "required_fields": [
+        "url",
+        "resp_header_content_encoding",
+        "resp_bytes",
+        "status"
+      ],
+      "required_groups": [
+        "A"
+      ]
+    },
+    {
+      "id": "session_harvesting",
+      "category": "security",
+      "title": "Session-ID Harvesting",
+      "description": "A single IP presenting a large, spiking number of distinct sessions vs. baseline — session-token brute forcing, cookie replay, or credential stuffing that mints a fresh session per attempt",
+      "required_fields": [
+        "ip",
+        "edge_sid"
+      ],
+      "required_groups": []
+    },
+    {
+      "id": "timeout_split",
+      "category": "origin",
+      "title": "Origin Connect vs Read Timeout Split",
+      "description": "Splits origin slowness into connect (TCP+TLS handshake) vs read (processing to first byte) phases and flags whichever P95 regressed — slow-connect points at origin/LB saturation, slow-read at app/DB processing",
+      "required_fields": [
+        "oconnect_ms",
+        "ottfb"
+      ],
+      "required_groups": [
+        "L"
+      ]
+    },
+    {
+      "id": "crawler_disparity",
+      "category": "security",
+      "title": "Bot & Crawler Referral & Bandwidth Disparity",
+      "description": "Identifies bots, scrapers, and search/AI crawlers consuming high request volume and egress bandwidth while driving negligible human referral traffic back to the platform",
+      "required_fields": [
+        "ua",
+        "referer",
+        "ip",
+        "resp_bytes",
+        "timestamp"
+      ],
+      "required_groups": [
+        "A"
+      ]
+    },
+    {
+      "id": "stale_browser_version",
+      "category": "security",
+      "title": "Stale Headless Browser",
+      "description": "Detects anomalous clusters of request traffic using stale Chrome major versions, a standard fingerprint for un-updated Puppeteer/Playwright headless bots",
+      "required_fields": [
+        "ua",
+        "ip",
+        "timestamp"
+      ],
+      "required_groups": [
+        "A"
+      ]
+    },
+    {
+      "id": "orphaned_deep_crawl",
+      "category": "security",
+      "title": "Orphaned Deep Crawl",
+      "description": "Flags client IPs performing direct, deep scans of nested catalog/database resource routes with empty HTTP referer headers",
+      "required_fields": [
+        "ip",
+        "url",
+        "referer",
+        "timestamp"
+      ],
+      "required_groups": [
+        "A"
+      ]
+    },
+    {
+      "id": "residential_fingerprint_dispersion",
+      "category": "security",
+      "title": "Residential Fingerprint Dispersion",
+      "description": "Identifies identical TLS/TCP client handshakes distributed across multiple residential ASNs, signaling rotated botnet scans evading ASN blocks",
+      "required_fields": [
+        "ja4",
+        "ip",
+        "asn",
+        "p_type",
+        "timestamp"
+      ],
+      "required_groups": [
+        "H",
+        "I"
+      ]
+    }
+  ],
+  "query_presets": [
+    {
+      "name": "Sample rows",
+      "description": "Preview 100 raw log rows",
+      "sql": "SELECT * FROM {table} LIMIT 100",
+      "category": "Traffic"
+    },
+    {
+      "name": "Row count",
+      "description": "Total number of rows",
+      "sql": "SELECT count(*) AS total_rows FROM {table}",
+      "category": "Traffic"
+    },
+    {
+      "name": "Column stats",
+      "description": "Summary row, IP, URL, and timestamp bounds",
+      "sql": "SELECT count(*) AS total_rows, count(DISTINCT ip) AS unique_ips, count(DISTINCT url) AS unique_urls, min(timestamp) AS earliest_ts, max(timestamp) AS latest_ts FROM {table}",
+      "category": "Traffic"
+    },
+    {
+      "name": "Status breakdown",
+      "description": "Request count by HTTP status code",
+      "sql": "SELECT status, count(*) AS requests FROM {table} GROUP BY status ORDER BY requests DESC",
+      "category": "Traffic"
+    },
+    {
+      "name": "Top requested URLs",
+      "description": "Most frequently requested URL paths and total egress bytes",
+      "sql": "SELECT url, count(*) AS requests, sum(resp_bytes) AS total_bytes FROM {table} GROUP BY url ORDER BY requests DESC LIMIT 50",
+      "category": "Traffic"
+    },
+    {
+      "name": "Slowest endpoints by latency",
+      "description": "URLs with highest average and max edge response time in milliseconds",
+      "sql": "SELECT url, count(*) AS requests, round(avg(elapsed) / 1000.0, 2) AS avg_ms, round(max(elapsed) / 1000.0, 2) AS max_ms FROM {table} GROUP BY url HAVING count(*) >= 10 ORDER BY avg_ms DESC LIMIT 25",
+      "category": "Performance"
+    },
+    {
+      "name": "Latency stats by PoP",
+      "description": "Min, average, and max response times across Fastly edge PoPs",
+      "sql": "SELECT pop, count(*) AS requests, round(min(elapsed) / 1000.0, 2) AS min_ms, round(avg(elapsed) / 1000.0, 2) AS avg_ms, round(max(elapsed) / 1000.0, 2) AS max_ms FROM {table} GROUP BY pop ORDER BY requests DESC LIMIT 50",
+      "category": "Performance"
+    },
+    {
+      "name": "High-latency outliers (max vs avg)",
+      "description": "Endpoints with the highest maximum response times",
+      "sql": "SELECT url, count(*) AS requests, round(avg(elapsed) / 1000.0, 2) AS avg_ms, round(max(elapsed) / 1000.0, 2) AS max_ms FROM {table} GROUP BY url HAVING count(*) >= 20 ORDER BY max_ms DESC LIMIT 25",
+      "category": "Performance"
+    },
+    {
+      "name": "Large uncompressed payloads",
+      "description": "Responses over 100 KB served with high latency",
+      "sql": "SELECT url, status, resp_bytes, round(elapsed / 1000.0, 2) AS elapsed_ms FROM {table} WHERE resp_bytes > 102400 ORDER BY resp_bytes DESC LIMIT 50",
+      "category": "Performance"
+    },
+    {
+      "name": "Cache status distribution",
+      "description": "Request volume and bandwidth share by Fastly cache state",
+      "sql": "SELECT cache, count(*) AS requests, sum(resp_bytes) AS total_bytes FROM {table} GROUP BY cache ORDER BY requests DESC",
+      "category": "Cache"
+    },
+    {
+      "name": "Top cache misses by URL",
+      "description": "URLs generating the most cache MISS responses",
+      "sql": "SELECT url, count(*) AS misses, sum(resp_bytes) AS miss_bytes FROM {table} WHERE cache LIKE 'MISS%' GROUP BY url ORDER BY misses DESC LIMIT 25",
+      "category": "Cache"
+    },
+    {
+      "name": "Uncacheable PASS endpoints",
+      "description": "Endpoints bypassing cache via PASS",
+      "sql": "SELECT url, count(*) AS pass_requests FROM {table} WHERE cache LIKE 'PASS%' GROUP BY url ORDER BY pass_requests DESC LIMIT 25",
+      "category": "Cache"
+    },
+    {
+      "name": "Low-TTL cached objects",
+      "description": "Cached HIT responses with short TTLs under 60 seconds",
+      "sql": "SELECT url, count(*) AS hits, round(avg(ttl), 1) AS avg_ttl_s, round(avg(age), 1) AS avg_age_s FROM {table} WHERE cache LIKE 'HIT%' AND ttl < 60 GROUP BY url ORDER BY hits DESC LIMIT 25",
+      "category": "Cache"
+    },
+    {
+      "name": "Origin 5xx errors by URL",
+      "description": "URLs returning server errors (HTTP 500-599)",
+      "sql": "SELECT url, status, count(*) AS error_count FROM {table} WHERE status >= 500 GROUP BY url, status ORDER BY error_count DESC LIMIT 50",
+      "category": "Origin"
+    },
+    {
+      "name": "Backend traffic & error breakdown",
+      "description": "Requests and 5xx error counts per origin backend",
+      "sql": "SELECT backend, count(*) AS requests, sum(CASE WHEN status >= 500 THEN 1 ELSE 0 END) AS errors_5xx FROM {table} WHERE backend IS NOT NULL GROUP BY backend ORDER BY requests DESC",
+      "category": "Origin"
+    },
+    {
+      "name": "Slowest origin backends",
+      "description": "Average and max latency grouped by backend",
+      "sql": "SELECT backend, count(*) AS requests, round(avg(elapsed) / 1000.0, 2) AS avg_ms, round(max(elapsed) / 1000.0, 2) AS max_ms FROM {table} WHERE backend IS NOT NULL GROUP BY backend ORDER BY avg_ms DESC",
+      "category": "Origin"
+    },
+    {
+      "name": "Edge vs shield request split",
+      "description": "Comparison of edge requests versus origin-shield requests",
+      "sql": "SELECT edge, cache, count(*) AS requests FROM {table} GROUP BY edge, cache ORDER BY requests DESC",
+      "category": "Origin"
+    },
+    {
+      "name": "Top client IPs by request volume",
+      "description": "Highest-volume client IP addresses and 4xx/5xx error counts",
+      "sql": "SELECT ip, country, asn, count(*) AS requests, sum(CASE WHEN status >= 400 THEN 1 ELSE 0 END) AS errors FROM {table} GROUP BY ip, country, asn ORDER BY requests DESC LIMIT 50",
+      "category": "Security"
+    },
+    {
+      "name": "JA4 TLS fingerprint distribution",
+      "description": "Top JA4 client TLS fingerprints and distinct IP counts",
+      "sql": "SELECT ja4, count(*) AS requests, count(DISTINCT ip) AS distinct_ips FROM {table} WHERE ja4 IS NOT NULL AND ja4 != '' GROUP BY ja4 ORDER BY requests DESC LIMIT 25",
+      "category": "Security"
+    },
+    {
+      "name": "Authentication 401/403 spikes",
+      "description": "Client IPs triggering HTTP 401 or 403 responses",
+      "sql": "SELECT ip, url, status, count(*) AS denied_count FROM {table} WHERE status IN (401, 403) GROUP BY ip, url, status ORDER BY denied_count DESC LIMIT 50",
+      "category": "Security"
+    },
+    {
+      "name": "404 content discovery scanners",
+      "description": "Client IPs hitting the highest number of distinct 404 URLs",
+      "sql": "SELECT ip, count(*) AS total_404s, count(DISTINCT url) AS distinct_404_urls FROM {table} WHERE status = 404 GROUP BY ip HAVING count(DISTINCT url) >= 5 ORDER BY distinct_404_urls DESC LIMIT 25",
+      "category": "Security"
+    },
+    {
+      "name": "WAF blocked & flagged requests",
+      "description": "Requests where WAF inspection triggered or blocked traffic",
+      "sql": "SELECT ip, url, waf_resp, status, count(*) AS hits FROM {table} WHERE waf = true OR waf_resp > 0 GROUP BY ip, url, waf_resp, status ORDER BY hits DESC LIMIT 50",
+      "category": "Security"
+    },
+    {
+      "name": "Traffic by country",
+      "description": "Request volume and bandwidth grouped by client country",
+      "sql": "SELECT country, count(*) AS requests, sum(resp_bytes) AS total_bytes FROM {table} GROUP BY country ORDER BY requests DESC LIMIT 50",
+      "category": "Network"
+    },
+    {
+      "name": "Top autonomous systems (ASNs)",
+      "description": "Request count and egress bytes by client ASN",
+      "sql": "SELECT asn, count(*) AS requests, sum(resp_bytes) AS total_bytes FROM {table} WHERE asn IS NOT NULL GROUP BY asn ORDER BY requests DESC LIMIT 50",
+      "category": "Network"
+    },
+    {
+      "name": "Transport protocol mix (HTTP/3 vs HTTP/2)",
+      "description": "Breakdown of HTTP protocol versions and transport layer",
+      "sql": "SELECT proto, transport, count(*) AS requests FROM {table} GROUP BY proto, transport ORDER BY requests DESC",
+      "category": "Network"
+    },
+    {
+      "name": "Proxy & hosting network traffic",
+      "description": "Requests classified by proxy type and connection speed",
+      "sql": "SELECT p_type, c_type, count(*) AS requests FROM {table} WHERE p_type IS NOT NULL AND p_type != '' GROUP BY p_type, c_type ORDER BY requests DESC LIMIT 25",
+      "category": "Network"
+    }
+  ]
+}

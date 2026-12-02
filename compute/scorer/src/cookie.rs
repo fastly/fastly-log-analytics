@@ -1,11 +1,4 @@
-//! AES-GCM-with-AAD session cookie codec.
-//!
-//! Wire-format contract with the Python reference (`backend/scoring/__init__.py`).
-//! The packed-binary layout, AAD format, dual-key trial-decrypt order, and
-//! base64url encoding all match byte-for-byte. The cross-language fixture
-//! tests in [`tests::wire_format`] are the canonical source of truth — if a
-//! Python change drifts from Rust (or vice versa), one of those tests fails
-//! immediately.
+//! AES-GCM-with-AAD session cookie codec (Schema v3).
 //!
 //! Layout (variable, little-endian throughout):
 //!
@@ -13,19 +6,21 @@
 //!   v                u8         schema version (first byte, for dispatch)
 //!   sid              [u8;6]     raw session id
 //!   seq              u16        sequence count
-//!   sum_dt           u32        Σ Δt seconds
-//!   sum_dt_sq        u64        Σ Δt² seconds²
+//!   dwell_len        u8         valid entries in `dwells` (0..=20)
+//!   dwells           [u16;20]   sliding window of last 20 Δt seconds (zero-padded)
 //!   last_ts          u32        last-request unix epoch
 //!   score            u8         quantized 0-100
-//!   issued_at        u32        cookie creation unix epoch     ← end of fixed head (30 B)
+//!   issued_at        u32        cookie creation unix epoch     ← end of fixed head (59 B)
 //!   prev_route_len   u8         length of prev_route_path  (0-255)
 //!   prev_route_path  [u8;N]     normalized path of last-scored URL (UTF-8)
 //! ```
 //!
-//! The length byte is always present (0 for an empty path), so valid plaintext
-//! is >= 31 bytes. The legacy v1 format (bare 30-byte head) was removed
-//! 2026-07-06 — it was unreachable in production because the AAD binds the
-//! schema version. Encoder and decoder speak only SCHEMA_VERSION.
+//! Storing a fixed-width `[u16; 20]` array (zero-padded beyond `dwell_len`)
+//! keeps the AEAD ciphertext length independent of how many intervals are in
+//! the window. Valid plaintext is >= 60 bytes (59-byte head + 1-byte
+//! `prev_route_len`). Authentic legacy v2 cookies fail current-version decode
+//! with [`CookieError::BadSchemaVersion(2)`] so callers can rotate upgrading
+//! browsers cleanly as fresh sessions without counting them as tampered.
 //!
 //! aad: ASCII `{service_id}|v{schema_version}`
 
@@ -35,14 +30,19 @@ use aes_gcm::{
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 
-pub const SCHEMA_VERSION: u8 = 2;
+pub const SCHEMA_VERSION: u8 = 3;
+pub const LEGACY_V2_SCHEMA_VERSION: u8 = 2;
+pub const DWELL_WINDOW_SIZE: usize = 20;
 pub const SID_BYTES: usize = 6;
 pub const NONCE_BYTES: usize = 12;
 pub const KEY_BYTES: usize = 32;
 pub const SCORE_BUCKET: u8 = 5;
-/// Fixed head size (30 bytes) — everything before the length-prefixed
+/// Fixed head size (59 bytes) — everything before the length-prefixed
 /// prev_route_path suffix.
-pub const HEAD_PLAINTEXT_BYTES: usize = 30;
+pub const HEAD_PLAINTEXT_BYTES: usize = 59;
+const V2_HEAD_PLAINTEXT_BYTES: usize = 30;
+const V2_MIN_ENVELOPE_BYTES: usize = NONCE_BYTES + V2_HEAD_PLAINTEXT_BYTES + 1 + GCM_TAG_BYTES;
+const V2_MAX_ENVELOPE_BYTES: usize = V2_MIN_ENVELOPE_BYTES + PREV_ROUTE_MAX_BYTES;
 /// Maximum bytes we'll encode for prev_route_path. Long paths get
 /// truncated at encode time — the matrix transition lookup tolerates an
 /// unknown prev_route by returning the uniform-prior probability, so the
@@ -52,6 +52,12 @@ pub const GCM_TAG_BYTES: usize = 16;
 /// Minimum total envelope size (nonce + head + length byte + tag). Used by
 /// decode() to reject obviously-malformed cookies before attempting AEAD.
 pub const ENVELOPE_BYTES: usize = NONCE_BYTES + HEAD_PLAINTEXT_BYTES + 1 + GCM_TAG_BYTES;
+/// Maximum valid envelope size (nonce + head + length byte + max path + tag).
+pub const MAX_ENVELOPE_BYTES: usize = ENVELOPE_BYTES + PREV_ROUTE_MAX_BYTES;
+/// Maximum valid unpadded base64url cookie length (`ceil(MAX_ENVELOPE_BYTES * 4 / 3)`).
+/// Checked before base64 decoding or AES-GCM allocation so oversized Cookie
+/// headers are rejected in O(1) without heap amplification.
+pub const MAX_COOKIE_B64_LEN: usize = (MAX_ENVELOPE_BYTES * 4).div_ceil(3);
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum CookieError {
@@ -74,8 +80,8 @@ pub struct SessionState {
     pub v: u8,
     pub sid: [u8; SID_BYTES],
     pub seq: u16,
-    pub sum_dt: u32,
-    pub sum_dt_sq: u64,
+    pub dwell_len: u8,
+    pub dwells: [u16; DWELL_WINDOW_SIZE],
     pub last_ts: u32,
     pub score: u8,
     pub issued_at: u32,
@@ -89,12 +95,49 @@ pub struct SessionState {
 }
 
 impl SessionState {
-    /// Validate score/version bounds before serialization. The other fields
-    /// are width-typed (u16, u32, u64) so out-of-range is structurally
-    /// impossible at the Rust level.
+    /// Active dwell samples in insertion order (up to [`DWELL_WINDOW_SIZE`]).
+    pub fn active_dwells(&self) -> &[u16] {
+        let len = (self.dwell_len as usize).min(DWELL_WINDOW_SIZE);
+        &self.dwells[..len]
+    }
+
+    /// Append an observed inter-request dwell interval in seconds, evicting
+    /// the oldest interval when the sliding window is full.
+    pub fn push_dwell(&mut self, dt_secs: u32) {
+        let sample = u16::try_from(dt_secs).unwrap_or(u16::MAX);
+        let len = (self.dwell_len as usize).min(DWELL_WINDOW_SIZE);
+        if len < DWELL_WINDOW_SIZE {
+            self.dwells[len] = sample;
+            self.dwell_len = (len + 1) as u8;
+        } else {
+            self.dwells.copy_within(1..DWELL_WINDOW_SIZE, 0);
+            self.dwells[DWELL_WINDOW_SIZE - 1] = sample;
+            self.dwell_len = DWELL_WINDOW_SIZE as u8;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_dwells(mut self, samples: &[u16]) -> Self {
+        self.dwell_len = 0;
+        self.dwells = [0; DWELL_WINDOW_SIZE];
+        for &d in samples {
+            self.push_dwell(u32::from(d));
+        }
+        self
+    }
+
+    /// Validate bounds before serialization so invalid window lengths or
+    /// non-zero unused tail slots are rejected before encryption.
     pub fn validate(&self) -> Result<(), CookieError> {
         if self.score > 100 {
             return Err(CookieError::OutOfRange("score"));
+        }
+        let len = self.dwell_len as usize;
+        if len > DWELL_WINDOW_SIZE {
+            return Err(CookieError::OutOfRange("dwell_len"));
+        }
+        if self.dwells[len..].iter().any(|&d| d != 0) {
+            return Err(CookieError::OutOfRange("dwells padding"));
         }
         // prev_route_path is silently truncated at PREV_ROUTE_MAX_BYTES
         // during pack_payload — we don't reject on long paths since the
@@ -107,38 +150,30 @@ impl SessionState {
 /// Quantize a score to the nearest [`SCORE_BUCKET`], clamped to [0, 100].
 ///
 /// Matches Python's `quantize_score`: uses bankers-rounding (round-half-to-
-/// even) so 12.5 → 10 and 17.5 → 20. The cross-lang round-trip tests pin
-/// the expected values, but we get there honestly via Rust's f64::round_ties_even.
+/// even) so 12.5 → 10 and 17.5 → 20.
 pub fn quantize_score(raw: f64) -> u8 {
     let clamped = raw.clamp(0.0, 100.0);
     let bucket = SCORE_BUCKET as f64;
-    let rounded = (clamped / bucket).round_ties_even() * bucket;
+    let rounded = compute_common::num::round_ties_even(clamped / bucket) * bucket;
     rounded as u8
 }
 
 fn pack_payload(state: &SessionState) -> Vec<u8> {
-    // Layout: 30-byte fixed head + 1-byte length prefix + N bytes of
+    // Layout: 59-byte fixed head + 1-byte length prefix + N bytes of
     // UTF-8 path. The length prefix is always emitted, even when the
     // path is empty.
-    // Largest char boundary <= PREV_ROUTE_MAX_BYTES so we never split a
-    // multi-byte UTF-8 sequence. Equivalent to the unstable
-    // `str::floor_char_boundary`, written with stable `is_char_boundary` so
-    // the crate builds on the pinned rustc (rust-toolchain.toml = 1.90).
-    let path_len = {
-        let s = &state.prev_route_path;
-        let mut i = PREV_ROUTE_MAX_BYTES.min(s.len());
-        while i > 0 && !s.is_char_boundary(i) {
-            i -= 1;
-        }
-        i
-    };
-    let path_bytes = state.prev_route_path.as_bytes();
+    let truncated =
+        compute_common::str::truncate_utf8(&state.prev_route_path, PREV_ROUTE_MAX_BYTES);
+    let path_len = truncated.len();
+    let path_bytes = truncated.as_bytes();
     let mut out = Vec::with_capacity(HEAD_PLAINTEXT_BYTES + 1 + path_len);
     out.push(state.v);
     out.extend_from_slice(&state.sid);
     out.extend_from_slice(&state.seq.to_le_bytes());
-    out.extend_from_slice(&state.sum_dt.to_le_bytes());
-    out.extend_from_slice(&state.sum_dt_sq.to_le_bytes());
+    out.push(state.dwell_len);
+    for dwell in state.dwells {
+        out.extend_from_slice(&dwell.to_le_bytes());
+    }
     out.extend_from_slice(&state.last_ts.to_le_bytes());
     out.push(state.score);
     out.extend_from_slice(&state.issued_at.to_le_bytes());
@@ -152,17 +187,32 @@ fn unpack_payload(buf: &[u8]) -> Result<SessionState, CookieError> {
     if buf.len() < HEAD_PLAINTEXT_BYTES + 1 {
         return Err(CookieError::BadFraming("plaintext too short"));
     }
+    let dwell_len = buf[9];
+    if (dwell_len as usize) > DWELL_WINDOW_SIZE {
+        return Err(CookieError::BadFraming("dwell_len out of range"));
+    }
+    let mut dwells = [0u16; DWELL_WINDOW_SIZE];
+    for (idx, chunk) in buf[10..50].chunks_exact(2).enumerate() {
+        dwells[idx] = u16::from_le_bytes([chunk[0], chunk[1]]);
+    }
+    if dwells[dwell_len as usize..].iter().any(|&d| d != 0) {
+        return Err(CookieError::BadFraming("non-zero dwell padding"));
+    }
+    let score = buf[54];
+    if score > 100 {
+        return Err(CookieError::OutOfRange("score"));
+    }
     let mut sid = [0u8; SID_BYTES];
     sid.copy_from_slice(&buf[1..7]);
     let mut state = SessionState {
         v: buf[0],
         sid,
         seq: u16::from_le_bytes(buf[7..9].try_into().unwrap()),
-        sum_dt: u32::from_le_bytes(buf[9..13].try_into().unwrap()),
-        sum_dt_sq: u64::from_le_bytes(buf[13..21].try_into().unwrap()),
-        last_ts: u32::from_le_bytes(buf[21..25].try_into().unwrap()),
-        score: buf[25],
-        issued_at: u32::from_le_bytes(buf[26..30].try_into().unwrap()),
+        dwell_len,
+        dwells,
+        last_ts: u32::from_le_bytes(buf[50..54].try_into().unwrap()),
+        score,
+        issued_at: u32::from_le_bytes(buf[55..59].try_into().unwrap()),
         prev_route_path: String::new(),
     };
     // Length-prefixed UTF-8 path suffix (length byte always present).
@@ -222,11 +272,49 @@ pub fn encode(
     Ok(URL_SAFE_NO_PAD.encode(&envelope))
 }
 
+fn decrypt_envelope(
+    raw: &[u8],
+    key: &[u8],
+    previous_key: Option<&[u8]>,
+    aad_bytes: &[u8],
+) -> Option<Vec<u8>> {
+    if raw.len() <= NONCE_BYTES + GCM_TAG_BYTES {
+        return None;
+    }
+    let nonce = &raw[..NONCE_BYTES];
+    let ciphertext = &raw[NONCE_BYTES..];
+    let try_decrypt = |k: &[u8]| -> Option<Vec<u8>> {
+        let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(k));
+        cipher
+            .decrypt(
+                Nonce::from_slice(nonce),
+                Payload {
+                    msg: ciphertext,
+                    aad: aad_bytes,
+                },
+            )
+            .ok()
+    };
+    try_decrypt(key).or_else(|| previous_key.and_then(try_decrypt))
+}
+
+fn is_valid_v2_plaintext(buf: &[u8]) -> bool {
+    if buf.len() < V2_HEAD_PLAINTEXT_BYTES + 1 {
+        return false;
+    }
+    if buf[0] != LEGACY_V2_SCHEMA_VERSION || buf[25] > 100 {
+        return false;
+    }
+    let path_len = buf[V2_HEAD_PLAINTEXT_BYTES] as usize;
+    let path_end = V2_HEAD_PLAINTEXT_BYTES + 1 + path_len;
+    buf.len() == path_end
+        && std::str::from_utf8(&buf[V2_HEAD_PLAINTEXT_BYTES + 1..path_end]).is_ok()
+}
+
 /// Decrypt + verify. Trial-decrypts with `key`, then `previous_key` if
-/// present (24h post-rotation grace window). All three failure modes
-/// (bad framing, bad base64, AEAD failure) surface as distinct
-/// [`CookieError`] variants so the caller can categorize for the
-/// X-Edge-Cookie-Compliance header.
+/// present (24h post-rotation grace window). Authentic legacy v2 cookies
+/// fail current-version decode with [`CookieError::BadSchemaVersion(2)`] so
+/// callers can rotate them onto v3 cleanly without penalizing upgrading browsers.
 pub fn decode(
     cookie: &str,
     key: &[u8],
@@ -243,42 +331,43 @@ pub fn decode(
         }
     }
 
+    if cookie.len() > MAX_COOKIE_B64_LEN {
+        return Err(CookieError::BadFraming("cookie too long"));
+    }
+
     let raw = URL_SAFE_NO_PAD
         .decode(cookie)
         .map_err(|_| CookieError::BadBase64)?;
+    if raw.len() > MAX_ENVELOPE_BYTES {
+        return Err(CookieError::BadFraming("envelope too long"));
+    }
+
+    if raw.len() >= ENVELOPE_BYTES {
+        let aad_bytes = aad(service_id, schema_version);
+        if let Some(plaintext) = decrypt_envelope(&raw, key, previous_key, &aad_bytes) {
+            let state = unpack_payload(&plaintext)?;
+            if state.v != schema_version {
+                return Err(CookieError::BadSchemaVersion(state.v));
+            }
+            return Ok(state);
+        }
+    }
+
+    if schema_version == SCHEMA_VERSION
+        && (V2_MIN_ENVELOPE_BYTES..=V2_MAX_ENVELOPE_BYTES).contains(&raw.len())
+    {
+        let v2_aad = aad(service_id, LEGACY_V2_SCHEMA_VERSION);
+        if decrypt_envelope(&raw, key, previous_key, &v2_aad)
+            .is_some_and(|plaintext| is_valid_v2_plaintext(&plaintext))
+        {
+            return Err(CookieError::BadSchemaVersion(LEGACY_V2_SCHEMA_VERSION));
+        }
+    }
+
     if raw.len() < ENVELOPE_BYTES {
         return Err(CookieError::BadFraming("envelope too short"));
     }
-    let nonce = &raw[..NONCE_BYTES];
-    let ciphertext = &raw[NONCE_BYTES..];
-    let aad_bytes = aad(service_id, schema_version);
-
-    let try_decrypt = |k: &[u8]| -> Option<Vec<u8>> {
-        let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(k));
-        cipher
-            .decrypt(
-                Nonce::from_slice(nonce),
-                Payload { msg: ciphertext, aad: &aad_bytes },
-            )
-            .ok()
-    };
-
-    let plaintext = match try_decrypt(key) {
-        Some(p) => p,
-        None => previous_key
-            .and_then(try_decrypt)
-            .ok_or(CookieError::BadAuth)?,
-    };
-
-    let state = unpack_payload(&plaintext)?;
-    // Strict version match. (Legacy v1 acceptance was removed 2026-07-06 —
-    // it was unreachable: the AAD pins the codec's schema version, so a
-    // cookie minted under any other version fails AEAD verification before
-    // reaching this check.)
-    if state.v != schema_version {
-        return Err(CookieError::BadSchemaVersion(state.v));
-    }
-    Ok(state)
+    Err(CookieError::BadAuth)
 }
 
 #[cfg(test)]
@@ -301,13 +390,51 @@ mod tests {
             v: SCHEMA_VERSION,
             sid: [1, 2, 3, 4, 5, 6],
             seq: 10,
-            sum_dt: 100,
-            sum_dt_sq: 1500,
+            dwell_len: 0,
+            dwells: [0; DWELL_WINDOW_SIZE],
             last_ts: 1_700_000_000,
             score: 25,
             issued_at: 1_699_990_000,
             prev_route_path: String::new(),
         }
+        .with_dwells(&[2, 3, 5])
+    }
+
+    fn encode_legacy_v2_cookie(
+        key: &[u8],
+        nonce: &[u8],
+        service_id: &str,
+        prev_route_path: &str,
+        score: u8,
+    ) -> String {
+        let path_bytes = prev_route_path.as_bytes();
+        let mut plaintext = Vec::with_capacity(V2_HEAD_PLAINTEXT_BYTES + 1 + path_bytes.len());
+        plaintext.push(LEGACY_V2_SCHEMA_VERSION);
+        plaintext.extend_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66]); // sid
+        plaintext.extend_from_slice(&10u16.to_le_bytes()); // seq
+        plaintext.extend_from_slice(&100u32.to_le_bytes()); // sum_dt
+        plaintext.extend_from_slice(&1500u64.to_le_bytes()); // sum_dt_sq
+        plaintext.extend_from_slice(&1_700_000_000u32.to_le_bytes()); // last_ts
+        plaintext.push(score);
+        plaintext.extend_from_slice(&1_699_990_000u32.to_le_bytes()); // issued_at
+        plaintext.push(path_bytes.len() as u8);
+        plaintext.extend_from_slice(path_bytes);
+
+        let aad_bytes = aad(service_id, LEGACY_V2_SCHEMA_VERSION);
+        let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
+        let ciphertext = cipher
+            .encrypt(
+                Nonce::from_slice(nonce),
+                Payload {
+                    msg: &plaintext,
+                    aad: &aad_bytes,
+                },
+            )
+            .unwrap();
+        let mut envelope = Vec::with_capacity(NONCE_BYTES + ciphertext.len());
+        envelope.extend_from_slice(nonce);
+        envelope.extend_from_slice(&ciphertext);
+        URL_SAFE_NO_PAD.encode(&envelope)
     }
 
     // ── quantize_score ──────────────────────────────────────────────────────
@@ -338,33 +465,32 @@ mod tests {
 
     // ── pack / unpack ───────────────────────────────────────────────────────
 
-    /// CROSS-LANGUAGE CONTRACT: this hex string is byte-identical to the one
-    /// pinned in `tests/scoring/test_cookie.py::test_pack_layout_byte_exact`.
-    /// If either side changes wire format, both tests update together — or
-    /// the build breaks. v2 adds a length-prefixed UTF-8 path suffix; the
-    /// fixture exercises a non-empty path so the byte layout is verified
-    /// end-to-end including the length prefix.
+    /// Pin the exact little-endian binary wire layout for Cookie Schema v3 so
+    /// accidental offset or padding drift fails immediately.
     #[test]
     fn pack_layout_byte_exact() {
         let s = SessionState {
-            v: 2,
+            v: 3,
             sid: [0x11, 0x22, 0x33, 0x44, 0x55, 0x66],
             seq: 0x1234,
-            sum_dt: 0x10203040,
-            sum_dt_sq: 0x0102030405060708,
+            dwell_len: 0,
+            dwells: [0; DWELL_WINDOW_SIZE],
             last_ts: 0x65000000,
             score: 80,
             issued_at: 0x64000000,
             // "/home" → 5 UTF-8 bytes: 2f 68 6f 6d 65
             prev_route_path: "/home".to_string(),
-        };
+        }
+        .with_dwells(&[5, 0x0102]);
         let packed = pack_payload(&s);
         let expected = hex::decode(
-            "02\
+            "03\
              112233445566\
              3412\
-             40302010\
-             0807060504030201\
+             02\
+             05000201\
+             000000000000000000000000000000000000\
+             000000000000000000000000000000000000\
              00000065\
              50\
              00000064\
@@ -385,10 +511,7 @@ mod tests {
         assert_eq!(packed[HEAD_PLAINTEXT_BYTES], 0);
     }
 
-    /// The legacy v1 format (bare 30-byte head, no length byte) was
-    /// removed 2026-07-06 — it was unreachable in production because the
-    /// AAD binds the schema version. A 30-byte plaintext now fails framing.
-    /// Mirrors Python's `test_unpack_rejects_legacy_v1_30_byte_plaintext`.
+    /// Legacy v1/v2 short plaintexts (< 60 bytes) fail current-schema framing.
     #[test]
     fn unpack_rejects_legacy_v1_30_byte_plaintext() {
         let v1 = hex::decode(
@@ -413,16 +536,51 @@ mod tests {
         let mut s = state();
         s.prev_route_path = "/checkout".to_string();
         let packed = pack_payload(&s);
-        // head (30) + 1 length byte + 9 path bytes = 40 bytes
+        // head (59) + 1 length byte + 9 path bytes = 69 bytes
         assert_eq!(packed.len(), HEAD_PLAINTEXT_BYTES + 1 + 9);
         let recovered = unpack_payload(&packed).unwrap();
         assert_eq!(recovered, s);
     }
 
     #[test]
+    fn unpack_rejects_invalid_dwell_len_and_nonzero_padding() {
+        let mut bad_len = pack_payload(&state());
+        bad_len[9] = (DWELL_WINDOW_SIZE as u8) + 1;
+        assert_eq!(
+            unpack_payload(&bad_len),
+            Err(CookieError::BadFraming("dwell_len out of range"))
+        );
+
+        let mut bad_pad = pack_payload(&state());
+        // slot index 3 is past dwell_len (= 3); write non-zero bytes there.
+        bad_pad[10 + 3 * 2] = 1;
+        assert_eq!(
+            unpack_payload(&bad_pad),
+            Err(CookieError::BadFraming("non-zero dwell padding"))
+        );
+    }
+
+    #[test]
+    fn encode_rejects_invalid_dwell_window_before_encrypt() {
+        let mut s = state();
+        s.dwells[DWELL_WINDOW_SIZE - 1] = 42;
+        assert_eq!(
+            encode(&s, &KEY_A, &NONCE_FIXED, SVC, SCHEMA_VERSION),
+            Err(CookieError::OutOfRange("dwells padding"))
+        );
+
+        let mut s2 = state();
+        s2.dwell_len = (DWELL_WINDOW_SIZE as u8) + 1;
+        assert_eq!(
+            encode(&s2, &KEY_A, &NONCE_FIXED, SVC, SCHEMA_VERSION),
+            Err(CookieError::OutOfRange("dwell_len"))
+        );
+    }
+
+    #[test]
     fn unpack_rejects_too_short() {
         assert!(matches!(
-            unpack_payload(&[0u8; 29]),
+            unpack_payload(&[0u8; 59]),
             Err(CookieError::BadFraming(_))
         ));
     }
@@ -444,7 +602,10 @@ mod tests {
         let cookie = encode(&state(), &KEY_A, &NONCE_FIXED, SVC, SCHEMA_VERSION).unwrap();
         let raw = URL_SAFE_NO_PAD.decode(&cookie).unwrap();
         assert_eq!(raw.len(), ENVELOPE_BYTES);
-        assert_eq!(raw.len(), NONCE_BYTES + HEAD_PLAINTEXT_BYTES + 1 + GCM_TAG_BYTES);
+        assert_eq!(
+            raw.len(),
+            NONCE_BYTES + HEAD_PLAINTEXT_BYTES + 1 + GCM_TAG_BYTES
+        );
     }
 
     #[test]
@@ -473,7 +634,7 @@ mod tests {
         let mut s = state();
         // A multi-byte character (🦀 is 4 bytes). Place it right at the boundary.
         let mut path = "a".repeat(PREV_ROUTE_MAX_BYTES - 1);
-        path.push_str("🦀"); // Total: 254 + 4 = 258 bytes
+        path.push('🦀'); // Total: 254 + 4 = 258 bytes
         s.prev_route_path = path;
 
         let cookie = encode(&s, &KEY_A, &NONCE_FIXED, SVC, SCHEMA_VERSION).unwrap();
@@ -482,9 +643,11 @@ mod tests {
         // Assert that the decoded path has exactly PREV_ROUTE_MAX_BYTES - 1 bytes,
         // dropping the whole straddling emoji cleanly instead of splitting its raw bytes.
         assert_eq!(decoded.prev_route_path.len(), PREV_ROUTE_MAX_BYTES - 1);
-        assert_eq!(decoded.prev_route_path, "a".repeat(PREV_ROUTE_MAX_BYTES - 1));
+        assert_eq!(
+            decoded.prev_route_path,
+            "a".repeat(PREV_ROUTE_MAX_BYTES - 1)
+        );
     }
-
 
     #[test]
     fn decode_rejects_tampered_ciphertext() {
@@ -545,7 +708,10 @@ mod tests {
         let ciphertext = cipher
             .encrypt(
                 Nonce::from_slice(&NONCE_FIXED),
-                Payload { msg: &plaintext, aad: &aad_bytes },
+                Payload {
+                    msg: &plaintext,
+                    aad: &aad_bytes,
+                },
             )
             .unwrap();
         let mut raw = NONCE_FIXED.to_vec();
@@ -578,8 +744,7 @@ mod tests {
     fn dual_key_decrypts_via_previous_during_grace() {
         let cookie_under_old = encode(&state(), &KEY_A, &NONCE_FIXED, SVC, SCHEMA_VERSION).unwrap();
         // Encode under A, decode via codec that holds B as current + A as previous.
-        let decoded =
-            decode(&cookie_under_old, &KEY_B, Some(&KEY_A), SVC, SCHEMA_VERSION).unwrap();
+        let decoded = decode(&cookie_under_old, &KEY_B, Some(&KEY_A), SVC, SCHEMA_VERSION).unwrap();
         assert_eq!(decoded, state());
     }
 
@@ -590,5 +755,86 @@ mod tests {
             decode(&cookie, &KEY_B, None, SVC, SCHEMA_VERSION),
             Err(CookieError::BadAuth)
         );
+    }
+
+    #[test]
+    fn decode_rejects_oversized_cookie_before_base64_and_aead() {
+        // Max valid cookie (255-byte prev_route_path) must fit exactly within MAX_COOKIE_B64_LEN.
+        let mut max_state = state();
+        max_state.prev_route_path = "a".repeat(PREV_ROUTE_MAX_BYTES);
+        let max_cookie = encode(&max_state, &KEY_A, &NONCE_FIXED, SVC, SCHEMA_VERSION).unwrap();
+        assert_eq!(max_cookie.len(), MAX_COOKIE_B64_LEN);
+        assert_eq!(
+            decode(&max_cookie, &KEY_A, None, SVC, SCHEMA_VERSION).unwrap(),
+            max_state
+        );
+
+        // Oversized invalid-base64 string must return BadFraming (not BadBase64),
+        // proving the length check runs BEFORE base64 decoding.
+        let giant_garbage = "!".repeat(MAX_COOKIE_B64_LEN + 1);
+        assert_eq!(
+            decode(&giant_garbage, &KEY_A, None, SVC, SCHEMA_VERSION),
+            Err(CookieError::BadFraming("cookie too long"))
+        );
+
+        // Oversized valid-base64 payload must return BadFraming (not BadAuth),
+        // proving the length check runs BEFORE AES-GCM allocation/decryption.
+        let giant_b64 = URL_SAFE_NO_PAD.encode(vec![0u8; 4096]);
+        assert_eq!(
+            decode(&giant_b64, &KEY_A, None, SVC, SCHEMA_VERSION),
+            Err(CookieError::BadFraming("cookie too long"))
+        );
+    }
+
+    #[test]
+    fn decode_recognizes_authentic_legacy_v2_cookie_under_current_and_previous_key() {
+        let short_v2 = encode_legacy_v2_cookie(&KEY_A, &NONCE_FIXED, SVC, "", 25);
+        assert_eq!(
+            decode(&short_v2, &KEY_A, None, SVC, SCHEMA_VERSION),
+            Err(CookieError::BadSchemaVersion(LEGACY_V2_SCHEMA_VERSION))
+        );
+        assert_eq!(
+            decode(&short_v2, &KEY_B, Some(&KEY_A), SVC, SCHEMA_VERSION),
+            Err(CookieError::BadSchemaVersion(LEGACY_V2_SCHEMA_VERSION))
+        );
+
+        let long_path = format!("/products/{}", "x".repeat(48));
+        let long_v2 = encode_legacy_v2_cookie(&KEY_A, &NONCE_FIXED, SVC, &long_path, 40);
+        let long_raw = URL_SAFE_NO_PAD.decode(&long_v2).unwrap();
+        assert!(long_raw.len() >= ENVELOPE_BYTES);
+        assert_eq!(
+            decode(&long_v2, &KEY_A, None, SVC, SCHEMA_VERSION),
+            Err(CookieError::BadSchemaVersion(LEGACY_V2_SCHEMA_VERSION))
+        );
+    }
+
+    #[test]
+    fn decode_rejects_tampered_legacy_v2_cookie() {
+        let short_v2 = encode_legacy_v2_cookie(&KEY_A, &NONCE_FIXED, SVC, "", 25);
+        let mut raw = URL_SAFE_NO_PAD.decode(&short_v2).unwrap();
+        raw[NONCE_BYTES + 2] ^= 0x01;
+        let tampered_short = URL_SAFE_NO_PAD.encode(&raw);
+        assert!(matches!(
+            decode(&tampered_short, &KEY_A, None, SVC, SCHEMA_VERSION),
+            Err(CookieError::BadFraming(_))
+        ));
+
+        let long_path = format!("/products/{}", "x".repeat(48));
+        let long_v2 = encode_legacy_v2_cookie(&KEY_A, &NONCE_FIXED, SVC, &long_path, 25);
+        let mut long_raw = URL_SAFE_NO_PAD.decode(&long_v2).unwrap();
+        long_raw[NONCE_BYTES + 2] ^= 0x01;
+        let tampered_long = URL_SAFE_NO_PAD.encode(&long_raw);
+        assert_eq!(
+            decode(&tampered_long, &KEY_A, None, SVC, SCHEMA_VERSION),
+            Err(CookieError::BadAuth)
+        );
+        assert!(matches!(
+            decode(&short_v2, &KEY_B, None, SVC, SCHEMA_VERSION),
+            Err(CookieError::BadFraming(_))
+        ));
+        assert!(matches!(
+            decode(&short_v2, &KEY_A, None, "OtherSvc", SCHEMA_VERSION),
+            Err(CookieError::BadFraming(_))
+        ));
     }
 }
