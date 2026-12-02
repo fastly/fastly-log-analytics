@@ -615,18 +615,18 @@ def _run_service_alerts_evaluation(service_id: str) -> None:
         try:
             update_eval_fn = getattr(alert_repo, "update_alert_evaluation_state", None)
             if evaluated_items and update_eval_fn is not None:
-                for alert, fired, max_ts in evaluated_items:
-                    update_eval_fn(
-                        service_id,
-                        alert["id"],
-                        is_alerting=fired,
-                        evaluated_at=eval_ts,
-                        triggered_ts=max_ts if fired else None,
-                    )
+                for alert, fired, _max_ts in evaluated_items:
+                    if not fired:
+                        update_eval_fn(
+                            service_id,
+                            alert["id"],
+                            is_alerting=False,
+                            evaluated_at=eval_ts,
+                            triggered_ts=None,
+                        )
             if triggered_items:
-                if update_eval_fn is None:
-                    for alert, _, _, max_ts in triggered_items:
-                        alert_repo.update_last_triggered(service_id, alert["id"], max_ts)
+                for alert, _, _, max_ts in triggered_items:
+                    alert_repo.update_last_triggered(service_id, alert["id"], max_ts)
                 from backend.core.metadata.base import export_admin_state
 
                 export_admin_state(service_id)

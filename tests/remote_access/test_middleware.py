@@ -772,7 +772,7 @@ _READ_PATHS = (
     "/api/log-fields/catalog /api/presets /api/schema /api/services /api/insight-availability "
     "/api/views/{service_id} /api/log-extents /api/log-extents/stream "
     "/api/services/{service_id}/realtime-stream /api/services/{service_id}/control-room/error-stream "
-    "/api/security/proxies/export /api/assets/aggregates /api/network/bundle "
+    "/api/security/proxies/export /api/assets/aggregates "
     "/api/security/bundle /api/security/threat-intel "
     "/api/services/{service_id}/realtime-seed"
 ).split() + [

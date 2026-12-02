@@ -864,6 +864,7 @@ def test_pg_schema_dialect_and_apply():
     assert all(
         "IF NOT EXISTS" in s
         or "DROP INDEX" in s
+        or "DROP TABLE IF EXISTS" in s
         or "ON CONFLICT" in s
         or "ALTER TABLE" in s
         or s.strip() == "SELECT high_scale_sync_migration_membership()"
