@@ -6,6 +6,10 @@ Real-time operations console. Live metrics come from Fastly's real-time analytic
 
 Source: [`frontend/app/control-room/`](../../frontend/app/control-room/) (`page.tsx`, `_sections/ControlRoomClient.tsx`, per-tab files, `useControlRoomStream.ts`), Cloud handlers in [`frontend/lib/cloud-engine/control-room.ts`](../../frontend/lib/cloud-engine/control-room.ts), and Compute proxy in [`compute/cloud/src/realtime.rs`](../../compute/cloud/src/realtime.rs).
 
+## URL parameters
+
+`tab` (`overview` default, `origin`, `security`, `performance`, `network`, `admin`).
+
 ## UI
 
 - Header: a connection badge (SSE or 1s poll stream state) and a freshness badge (time since the last tick).

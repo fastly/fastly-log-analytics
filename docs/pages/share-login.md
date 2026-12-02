@@ -22,7 +22,7 @@ Source: [`frontend/app/share-login/page.tsx`](../../frontend/app/share-login/pag
 
 ### Cloud Serverless (WebAuthn Passkeys)
 Cloud disables High-Scale probes (`/api/share/auth-config` and `/api/share/claim/{token}` do not run when `IS_CLOUD_MODE`) and uses Fastly Compute KV-backed WebAuthn (`compute/cloud/src/auth/mod.rs`, `session.rs`) across three flows:
-1. **First-time admin setup:** verify one-time setup code (`POST /api/setup/accept`, issuing 600 s `flp_setup` cookie) -> register passkey (`POST /api/auth/register/options` & `POST /api/auth/register/verify`).
+1. **First-time admin setup:** probes `GET /api/setup` on mount -> verify one-time setup code (`POST /api/setup/accept`, issuing 600 s `flp_setup` cookie) -> register passkey (`POST /api/auth/register/options` & `POST /api/auth/register/verify`).
 2. **Sign in with Passkey:** `POST /api/auth/login/options` -> `POST /api/auth/login/verify`.
 3. **Invite redemption (`?token=` / `?invite=`):** register new passkey with display name via `POST /api/auth/register/options` & `verify`.
 4. **Cookies & ToS:** Successful WebAuthn verification sets `flp_session` (`HttpOnly`, `Secure`, `SameSite=Lax`, **12-hour** `SESSION_TTL = 43200` s) plus short-lived signed CDN access cookies (`flp_cdn` / `__Host-flp_cdn`, `180` s). Cloud has no `/api/share/tos` or ToS acknowledgement gate.

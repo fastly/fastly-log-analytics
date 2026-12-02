@@ -9,7 +9,7 @@ Source: [`frontend/app/admin/queue/`](../../../frontend/app/admin/queue/) (`page
 ## UI
 
 - Header: Back to Admin and a Refresh action that refetches status and the ledger inspector. Live updates arrive on the `ingest-status` channel of the multiplexed admin stream (`GET /api/admin/events/stream`), falling back to 5-second polling if SSE is disconnected.
-- In-Process Schedules: the APScheduler jobs registered in the backend. (`AdminQueueClient` renders `IngestLedgerSection` and `InProcessSchedulesSection`; it does **not** mount `QuarantineSection` or render an active-runs table.)
+- In-Process Schedules: the APScheduler jobs registered in the backend. (`QueueClient` in `AdminQueueClient.tsx` renders `IngestLedgerSection` and `InProcessSchedulesSection`; it does **not** mount `QuarantineSection` or render an active-runs table.)
 - Ingest Ledger Status: counts per state summed across services, clickable status cards and filter presets (`Needs Attention`, `Dead Letter`, `Quarantined`, `All Recent`), and `Retry` / `Dismiss` (`Retry All` / `Dismiss All`) bulk actions.
 
 ## Roles
@@ -34,7 +34,7 @@ One row per data request the page makes.
 |---|---|---|---|
 | Status counters and schedules | `GET /api/admin/ingest/status`, polled every 5 s unless the SSE stream is open (`AdminQueueClient.tsx`) | Counts per ingest state | `health.py`, cached 5 s |
 | Ledger inspector | `GET /api/admin/ingest/ledger` (limit 50), loaded only when problems exist or a non-default filter is chosen | Ledger rows | Postgres `high_scale_source_objects` |
-| Retry and purge | Ledger action routes | Actions | Same |
+| Retry and purge | `POST /api/admin/ingest/ledger/retry`, `POST /api/admin/ingest/ledger/purge` (`AdminQueueClient.tsx`) | Actions | Same |
 
 ## Tests
 

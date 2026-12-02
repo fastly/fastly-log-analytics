@@ -4,13 +4,17 @@ Per-operation ledger of every Fastly Object Storage (Class A and Class B) and CD
 
 Source: [`frontend/app/admin/usage-log/`](../../../frontend/app/admin/usage-log/) (`page.tsx`, `loading.tsx`, `_sections/UsageLogClient.tsx`, `UsageLogTableAndCards.tsx`, `LogAccountingPanel.tsx`).
 
+## URL parameters
+
+`service` (optional), `category` (mapped to `usage_type`), `event_type` (mapped to `operation_type`), `source` (mapped to `process_context`), synced via `usageLogUrlParsers` (`UsageLogClient.tsx`).
+
 ## UI
 
 - Toolbar: Refresh, Purge Logs (confirmation dialog) and Export CSV.
 - KPI cards: FOS Class A Ops, FOS Class B Ops, CDN Egress, and estimated cost.
 - Ingest accounting panel (`GET /api/admin/log-accounting`): Fastly's per-bucket log-emission counter against ingested rows, with a sustained-loss indicator.
 - Filters: time presets (Last 1h, 24h, 7d, 30d), usage type (all, FOS Class A, FOS Class B, CDN), operation type, and process context (for example `cron:sync`).
-- Ledger table. Issues a single `makeUsageQueryOpts('head', 500)` query polling every 30 s (`UsageLogClient.tsx`); refetches keep the previous data on screen and dim it.
+- Ledger table. Issues a single `makeUsageQueryOpts('head', 500, !!activeServiceId)` query polling every 30 s (`UsageLogClient.tsx`); refetches keep the previous data on screen and dim it.
 
 ## Roles
 

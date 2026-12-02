@@ -15,8 +15,9 @@ Source: [`frontend/app/casebooks/page.tsx`](../../frontend/app/casebooks/page.ts
 
 | Role | Access |
 |---|---|
-| Admin / Analyst | List, read, create, update, and delete casebooks (`GET`/`POST` `/api/casebooks`, `GET`/`PATCH`/`DELETE` `/api/casebooks/{casebook_id}`). |
-| `analyst_masked` / `analyst_no_pii` | Read-only (`GET` only, with IPv4 addresses scrubbed across text fields); writes return `403 role_not_authorized`. |
+| Admin | List, read, create, update, and delete casebooks (`GET`/`POST` `/api/casebooks`, `GET`/`PATCH`/`DELETE` `/api/casebooks/{casebook_id}`). |
+| Analyst (unmasked) | Read-only (`GET` only); writes return `403 role_not_authorized`, and `PinToCasebookButton` is hidden for analysts. |
+| `analyst_masked` / `analyst_no_pii` | Read-only (`GET` only, with IPv4 addresses and PII keys scrubbed across text/JSON fields); writes return `403 role_not_authorized`. |
 
 ## Widgets and data
 

@@ -8,7 +8,7 @@ Source: [`frontend/app/admin/clickhouse/`](../../../frontend/app/admin/clickhous
 
 ## URL parameters
 
-`service` (optional; falls back to the active service).
+`service` or `service_id` (optional; falls back to the active service or first service in store).
 
 ## UI
 
@@ -16,7 +16,7 @@ Source: [`frontend/app/admin/clickhouse/`](../../../frontend/app/admin/clickhous
 - Cluster & Publication Vitals: engine enabled state, schema version, publication counts (`pending`, `claimed`, `failed`, `published`), oldest pending age, last published time, and expired dataset count.
 - Active generation card: generation, dataset ID, coverage window, expiry, whether the target matches, coverage age.
 - Bounded Artifact Replay Control Panel: choose Dataset Rebuild (`dataset_id`) or Generation Resume (`generation`), set the artifact limit, and keep Dry Run Preview checked or uncheck it to run for real.
-- A 503 status response is parsed and shown as `unavailable` rather than a generic error.
+- `ClickHouseVitalsAndGeneration.tsx` renders an `unavailable` banner when `status.health === 'unavailable'`; HTTP 503 responses from `/api/admin/clickhouse/status` are thrown by `unwrapClient` and shown in the query error alert (`admin-clickhouse-query-error`).
 
 ## Roles
 
@@ -42,7 +42,8 @@ One row per data request the page makes.
 
 | Widget | Request | Data needed | Source (High-Scale only) |
 |---|---|---|---|
-| Status panel and replay action | `GET /api/admin/clickhouse/status`, `POST /api/admin/clickhouse/replay` (`ClickHouseAdminClient.tsx`) | Cluster status and publication manifests | `backend/routers/admin/clickhouse.py`: Postgres manifests plus ClickHouse health |
+| Cluster & Publication Vitals, Active Generation | `GET /api/admin/clickhouse/status?service_id=...` (`ClickHouseAdminClient.tsx`) | Cluster status and publication manifests | `backend/routers/admin/clickhouse.py`: Postgres manifests plus ClickHouse health |
+| Bounded Artifact Replay Control Panel | `POST /api/admin/clickhouse/replay` (`ClickHouseAdminClient.tsx`) | Bounded replay dry-run or execution | `backend/routers/admin/clickhouse.py` |
 
 ## Tests
 

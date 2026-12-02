@@ -31,7 +31,7 @@ Admin routes are in [`backend/routers/admin/`](../../../backend/routers/admin/) 
 | Operations cards | `GET /api/admin/queries/summary`, `GET /api/admin/slow-queries/count`, `GET /api/admin/ingest/status` (High-Scale only) |
 | Manual jobs | High-Scale (`POST /api/admin/`: `sync/{service_id}`, `full-sweep/{service_id}`, `gap-heal/{service_id}`, `ledger/sweep/{service_id}`, `rum/discovery/{service_id}`, `metadata-cleanup`) return HTTP `200` `SyncStartResponse` and stream live SSE progress via `GET /api/cron-runs/{run_id}/stream`. Cloud maps trigger/cleanup onto `POST /api/cron-runs/trigger` & `POST /api/admin/logs/sweep`. |
 | Quarantine | `GET /api/admin/quarantine`, `/quarantine/summary`, `/quarantine/download/{item_id}`, `POST /api/admin/quarantine/purge` (`quarantine.py`) |
-| Services | `GET /api/services`, `PATCH /api/services/{service_id}/credentials`, `POST /api/services/{service_id}/cron-settings`, `/api/provision/*` (validate, execute, teardown, ngwaf-workspaces) |
+| Services | `GET /api/services`, `PATCH /api/services/{service_id}/credentials`, `POST /api/services/{service_id}/cron-settings`, `/api/provision/*` (validate, execute, teardown, ngwaf-workspaces, `PATCH .../ngwaf-workspace`) |
 | Global settings | `GET`/`PATCH /api/admin/debug-settings`, `GET`/`PATCH /api/admin/usage-logging`, `GET /api/admin/pop-locations`, `POST /api/admin/pop-locations/refresh` |
 
 Operational metadata is PostgreSQL 16 only on High-Scale ([ADR-22](../../adr/22-postgres-only-metadata.md); crons in [docs/cron](../../cron/README.md)), or Fastly KV + FOS Operational Parquet on Cloud ([docs/cloud/crons](../../cloud/crons/README.md)).
@@ -43,7 +43,8 @@ One row per data request the page makes.
 | Widget | Request | Data needed | High-Scale source | Cloud source |
 |---|---|---|---|---|
 | Live Queries, Ingest Gap, Slow Queries and Ingest Ledger cards | `GET /api/admin/queries/summary`, `/api/admin/log-accounting?hours=24`, `/api/admin/slow-queries/count`, `/api/admin/ingest/status` (`AdminOverviewCards.tsx`) | Counters | `admin_queries.py`, `log_accounting.py`, `health.py` | Only the Ingest Gap card is rendered |
-| Services table, System Health, Quarantine, Global settings | `GET /api/services`, `/api/admin/health-snapshot`, quarantine routes, `/api/admin/pop-locations`, `/api/admin/debug-settings`, `/api/admin/usage-logging` | Configuration and operational metadata | Postgres and the health handlers | Services and settings from Compute. Cloud does not serve `/api/admin/health-snapshot`; its health card reads the edge clock and sync status instead |
+| Services table, System Health, Quarantine, Global settings | `GET /api/services`, `PATCH /api/services/{service_id}/credentials`, `GET /api/provision/ngwaf-workspaces`, `PATCH /api/provision/services/{service_id}/ngwaf-workspace`, `GET /api/admin/health-snapshot` (High-Scale) / `GET /api/sync-status` (Cloud), quarantine routes, `/api/admin/pop-locations`, `/api/admin/debug-settings`, `/api/admin/usage-logging` (`AdminServicesTable.tsx`, `SystemHealthCard.tsx`, `QuarantineSection.tsx`, `AdminGlobalSettings.tsx`) | Configuration and operational metadata | Postgres and the health handlers | Services and settings from Compute. Cloud does not serve `/api/admin/health-snapshot`; its health card reads `GET /api/sync-status` (`useSyncStatus`) |
+| Bot Sources & rDNS | `GET /api/admin/bot-sources`, `POST /api/admin/bot-sources/{source_id}/refresh`, `POST /api/admin/rdns/enrich`, `GET /api/admin/rdns/export` (High-Scale); `POST`/`PATCH`/`DELETE /api/admin/bot-sources*` (Cloud) (`BotSourcesPanel` in `BotSourcesAndJobsPanels.tsx`) | Verified bot registries & rDNS state | `bot_sources.py` + rDNS cache | Compute KV Store (`compute/cloud/src/admin/bot_sources.rs`) |
 
 ## Tests
 

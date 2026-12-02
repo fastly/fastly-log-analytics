@@ -8,7 +8,7 @@ Source: [`frontend/app/admin/share/`](../../../frontend/app/admin/share/) (`page
 
 ## URL parameters
 
-`tab`: `invites` (default), `sessions` ("Sessions" on High-Scale; "Users & Passkeys" on Cloud), `audit`. Invalid values fall back to `invites`; the parameter is written back as the tab changes.
+`tab`: `invites` (default), `sessions` ("Sessions" on High-Scale; "Users & Passkeys" on Cloud), `audit`. Invalid values fall back to `invites`; the parameter is written back as the tab changes. `service` (optional) selects the service used for Remote Frontend Deploy/Teardown on High-Scale.
 
 ## UI & Edition Differences
 
@@ -52,7 +52,11 @@ One row per data request the page makes.
 
 | Widget | Request | Data needed | High-Scale source | Cloud source |
 |---|---|---|---|---|
-| Share status, live sessions, invites, audit log | High-Scale: `/api/admin/share/{status,live,invites,audit-logs}`. Cloud: `/api/admin/invites` | Admin records | `backend/routers/share_admin/` | Compute (`compute/cloud/src/auth/`) |
+| Share status & live state | `GET /api/admin/share/status` (both editions), `GET /api/admin/share/live` (High-Scale only, `page.tsx`) | Share status, invites, sessions/users, service list | `backend/routers/share_admin/tunnel_routes.py` | `adapter.ts` fans out to Compute `GET /api/admin/invites`, `GET /api/admin/users`, and `GET /api/services` |
+| Sharing control & remote frontend | `POST /api/admin/share/{start,stop,panic}`, `PATCH /api/admin/share/settings` (`SharingControlPanel.tsx`); `GET /api/provision/check-domain`, `POST /api/sharing/{deploy,teardown}-frontend` (`DeployRemoteFrontendDialog.tsx`) | Tunnel control & remote proxy lifecycle | `tunnel_routes.py`, `provision.py` | Hidden (`isPasskeyMode`) |
+| Invitations | High-Scale: `GET /api/admin/share/{oauth-providers,wordphrase}`, `POST /api/admin/share/invites`, `PATCH /api/admin/share/invites/{id}/{services,pii,sharing,passcode}`, `DELETE /api/admin/share/invites/{id}`; Cloud: `POST /api/admin/invites`, `DELETE /api/admin/share/invites/{id}` (`CreateInviteDialog.tsx`, `InvitationsPanel.tsx`) | Invite creation, updates, revocation | `invites.py` + Postgres `remote_invites` | Compute `POST /api/admin/invites`; `DELETE /api/admin/share/invites/{id}` bridged by `adapter.ts` to `POST /api/admin/invites/{id}/revoke` |
+| Sessions / Users & Passkeys | `POST /api/admin/share/sessions/{id}/boot` (`ShareSessionsAndAuditPanels.tsx`) | Boot analyst session / revoke passkey user | `tunnel_routes.py` | Bridged by `adapter.ts` to Compute `POST /api/admin/users/{id}/revoke` |
+| Audit log | `GET /api/admin/share/audit-logs` (`ShareSessionsAndAuditPanels.tsx`) | Filtered share/auth audit events | Postgres `remote_share_audit_logs` | `adapter.ts` + `share-audit.ts` over `admin_audit` operational events |
 
 ## Tests
 

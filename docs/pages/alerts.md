@@ -6,6 +6,10 @@ Admin page for threshold and anomaly alert rules over a service's request logs, 
 
 Source: [`frontend/app/alerts/`](../../frontend/app/alerts/): `page.tsx` is a server wrapper (`force-dynamic`) that prefetches the alert list; `_sections/AlertsClient.tsx`, `AlertsList.tsx`, `CreateAlertForm.tsx`, `CreateAlertFormFields.tsx`, `AlertPreview.tsx`.
 
+## URL parameters
+
+`service` (target service for the SSR seed) and `status` (`all` default, `alerting`, `ok`, `muted`).
+
 ## Roles
 
 Admin only. `/api/alerts` is in the analyst blocklist (`_ANALYST_BLOCKED_PREFIXES` in [`backend/utils/remote_access.py`](../../backend/utils/remote_access.py)), `AppLayout` redirects analysts away from `/alerts`, and the mutating handlers additionally reject analyst sessions with `403 admin_only`.
@@ -37,6 +41,7 @@ One row per data request the page makes.
 | Widget | Request | Data needed | Source (High-Scale only) |
 |---|---|---|---|
 | Rule list, KPI cards, status filter | `GET /api/alerts/{service_id}` or `GET /api/alerts/` (`AlertsClient.tsx`); refetched every log period and on window focus | Rule rows | Postgres `alerts` |
+| Log period & field settings | `GET /api/services/{service_id}/logging-settings` (`AlertsClient.tsx`), deferred until the create/edit modal opens | `period` (sets list polling interval) and active log fields | Fastly logging config / Postgres |
 | Evaluate Rules (header action and cron) | `POST /api/alerts/evaluate` | Each rule's metric over its window against its threshold, baseline or z-score | `request_facts`; SLO rules read `slo_burn_5m` and `slo_burn_hourly` |
 | Create / edit preview chart | `POST /api/alerts/preview` (`CreateAlertForm.tsx`) | Historical series for the candidate rule | `request_facts`; SLO rules read `slo_burn_5m`. Cached 300 s |
 

@@ -4,6 +4,10 @@ Admin page for a service's Real User Monitoring setup: enablement, collector set
 
 Source: [`frontend/app/admin/rum/page.tsx`](../../../frontend/app/admin/rum/page.tsx) (a thin page with a Back to Admin link that renders `RumStatusPanel` from [`frontend/app/rum/_sections/RumStatusSection.tsx`](../../../frontend/app/rum/_sections/RumStatusSection.tsx)); dialogs in [`frontend/components/Rum/`](../../../frontend/components/Rum/) (`RumSettingsDialog.tsx`, `RumLifecycleDialogs.tsx`).
 
+## URL parameters
+
+`service` (optional; falls back to the active service in store or the first service from `GET /api/services`).
+
 ## UI
 
 - Status card: enabled state and enable time, a VCL drift warning (`vcl_drift`) with a one-click **Re-apply** action when the deployed VCL no longer matches the expected one, refresh.
@@ -41,7 +45,8 @@ One row per data request the page makes.
 
 | Widget | Request | Data needed | High-Scale source | Cloud source |
 |---|---|---|---|---|
-| RUM status panel, settings, enable, disable, upgrade | `GET /api/services/{id}/rum/status`, `GET .../rum/versions`, `POST .../rum/settings`, `enable`, `disable`, `upgrade` (`RumStatusPanel`) | Configuration | `backend/routers/rum/provisioning.py` | Compute reconcile job, bridged by the adapter |
+| Service selector fallback | `GET /api/services` (`RumStatusSection.tsx`) | Service list & names | `backend/routers/services/` | Compute `/api/services` |
+| RUM status panel, settings, enable, disable, upgrade | `GET /api/services/{id}/rum/status` (polled every 30 s), `GET .../rum/versions` (`RumFaroVersionCard`), `POST .../rum/settings`, `enable`, `disable`, `upgrade` (`RumStatusSection.tsx`, `RumSettingsDialog.tsx`, `RumLifecycleDialogs.tsx`) | Configuration | `backend/routers/rum/provisioning.py` | Compute reconcile job (`POST /api/admin/services/{id}/reconcile`) and `/api/rum/versions`, bridged by `adapter.ts` / `rum.ts` |
 
 ## Tests
 

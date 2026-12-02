@@ -10,7 +10,7 @@ Source: [`frontend/app/sessions/`](../../frontend/app/sessions/) (`page.tsx` re-
 
 ## URL parameters
 
-Shared range and filter parameters (see [dashboard.md](dashboard.md)) plus `page` (integer, default `1`), `flagged` (boolean), `streaming` (boolean, only when CMCD is enabled), `min_reqs` and `min_4xx_pct` (integer thresholds, sent as `min_reqs_flag` and `min_4xx_pct_flag`, that define a flagged session: at least that many requests, or at least that share of 4xx; the Flagged only switch filters on them). `/sessions/detail` reads `token` (required sealed `session_token`) and `service`.
+Shared range and filter parameters (see [dashboard.md](dashboard.md)) plus `page` (integer, default `1`), `flagged` (boolean), `streaming` (boolean, only when CMCD is enabled), `min_reqs` and `min_4xx_pct` (integer thresholds, sent as `min_reqs_flag` and `min_4xx_pct_flag`, that define a flagged session: at least that many requests, or at least that share of 4xx; the Flagged only switch filters on them), and `edge_only` (boolean, filters the session inspector modal to edge hops). `/sessions/detail` reads `token` (required sealed `session_token`) and `service`.
 
 ## Panels
 
