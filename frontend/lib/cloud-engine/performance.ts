@@ -16,6 +16,7 @@ import { compileFiltersToSql, getDuckDBEngine, type DuckDBReadContext, type Duck
 import type { DashboardFilter } from "./dashboard/filters";
 import { readJsonObjectBody, roundTo, toNum } from "./engine-utils";
 import { QueryConsolidator } from "./dashboard/consolidator";
+import { TDigest } from "./dashboard/tdigest";
 import { formatAsnDisplayLabel, getCachedAsnName, loadAsnNames } from "./asn-names";
 import type { components, Expect } from "@/types/api";
 
@@ -745,6 +746,222 @@ export async function executePerformanceAggregates(
   return response;
 }
 
+export async function executePerformanceAggregatesChunked(
+  req: PerformanceRequest,
+  streamChunks: (onChunk: (read: DuckDBReadContext) => Promise<void>) => Promise<void>,
+): Promise<PerformanceAggregatesResponse> {
+  const sections = expandPerformanceSections(req.sections);
+  const response: PerformanceAggregatesResponse = { _approx: false };
+  const asnNamesReady = sections.has("top_asns") ? loadAsnNames() : null;
+
+  const urlMap = new Map<string, { reqCount: number; elapsedSum: number; digest: TDigest }>();
+  const asnMap = new Map<string, { reqCount: number; elapsedSum: number; digest: TDigest }>();
+  const ttlMap = new Map<string, { count: number; minTtl: number }>();
+  let wfCount = 0;
+  let wfEdge = 0;
+  let wfOriginWait = 0;
+  let wfOriginDown = 0;
+  let wfClientDown = 0;
+  const scatterRows: Record<string, unknown>[] = [];
+
+  await streamChunks(async (read) => {
+    const chunkReq: PerformanceRequest = { ...req, customColumnTypes: read.getCustomColumnTypes() };
+    const client = await getPerformanceEngineClient(read);
+    const availableColumns = await client.getAvailableColumns();
+    const { whereSql, params } = buildBaseWhere(chunkReq, availableColumns);
+
+    if (sections.has("top_urls")) {
+      const rows = await client.query(
+        `SELECT CAST(url AS VARCHAR) AS url, COUNT(*) AS req_count,
+          SUM(TRY_CAST(elapsed AS DOUBLE) / 1000.0) AS elapsed_sum,
+          MIN(TRY_CAST(elapsed AS DOUBLE) / 1000.0) AS min_v,
+          QUANTILE_CONT(TRY_CAST(elapsed AS DOUBLE) / 1000.0, [0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) AS qs,
+          MAX(TRY_CAST(elapsed AS DOUBLE) / 1000.0) AS max_v
+         FROM logs WHERE (${whereSql}) AND url IS NOT NULL AND CAST(url AS VARCHAR) != '' AND TRY_CAST(elapsed AS DOUBLE) IS NOT NULL
+         GROUP BY 1`,
+        params,
+      );
+      for (const r of rows) {
+        const u = String(r.url ?? "");
+        const n = Number(r.req_count ?? 0);
+        if (!u || n <= 0) continue;
+        let entry = urlMap.get(u);
+        if (!entry) {
+          entry = { reqCount: 0, elapsedSum: 0, digest: new TDigest() };
+          urlMap.set(u, entry);
+        }
+        entry.reqCount += n;
+        entry.elapsedSum += Number(r.elapsed_sum ?? 0);
+        const qs = r.qs as unknown[];
+        entry.digest.addQuantileSummary({
+          count: n,
+          min: r.min_v != null ? Number(r.min_v) : null,
+          p10: qs?.[0] != null ? Number(qs[0]) : null,
+          p25: qs?.[1] != null ? Number(qs[1]) : null,
+          p50: qs?.[2] != null ? Number(qs[2]) : null,
+          p75: qs?.[3] != null ? Number(qs[3]) : null,
+          p90: qs?.[4] != null ? Number(qs[4]) : null,
+          p95: qs?.[5] != null ? Number(qs[5]) : null,
+          p99: qs?.[6] != null ? Number(qs[6]) : null,
+          max: r.max_v != null ? Number(r.max_v) : null,
+        });
+      }
+    }
+
+    if (sections.has("top_asns")) {
+      const rows = await client.query(
+        `SELECT CAST(asn AS VARCHAR) AS asn, COUNT(*) AS req_count,
+          SUM(TRY_CAST(elapsed AS DOUBLE) / 1000.0) AS elapsed_sum,
+          MIN(TRY_CAST(elapsed AS DOUBLE) / 1000.0) AS min_v,
+          QUANTILE_CONT(TRY_CAST(elapsed AS DOUBLE) / 1000.0, [0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) AS qs,
+          MAX(TRY_CAST(elapsed AS DOUBLE) / 1000.0) AS max_v
+         FROM logs WHERE (${whereSql}) AND asn IS NOT NULL AND CAST(asn AS VARCHAR) != '' AND TRY_CAST(elapsed AS DOUBLE) IS NOT NULL
+         GROUP BY 1`,
+        params,
+      );
+      for (const r of rows) {
+        const a = String(r.asn ?? "");
+        const n = Number(r.req_count ?? 0);
+        if (!a || n <= 0) continue;
+        let entry = asnMap.get(a);
+        if (!entry) {
+          entry = { reqCount: 0, elapsedSum: 0, digest: new TDigest() };
+          asnMap.set(a, entry);
+        }
+        entry.reqCount += n;
+        entry.elapsedSum += Number(r.elapsed_sum ?? 0);
+        const qs = r.qs as unknown[];
+        entry.digest.addQuantileSummary({
+          count: n,
+          min: r.min_v != null ? Number(r.min_v) : null,
+          p10: qs?.[0] != null ? Number(qs[0]) : null,
+          p25: qs?.[1] != null ? Number(qs[1]) : null,
+          p50: qs?.[2] != null ? Number(qs[2]) : null,
+          p75: qs?.[3] != null ? Number(qs[3]) : null,
+          p90: qs?.[4] != null ? Number(qs[4]) : null,
+          p95: qs?.[5] != null ? Number(qs[5]) : null,
+          p99: qs?.[6] != null ? Number(qs[6]) : null,
+          max: r.max_v != null ? Number(r.max_v) : null,
+        });
+      }
+    }
+
+    if (sections.has("ttl_dist")) {
+      const { sql, params: ttlParams } = buildPerfTtlDistSql(chunkReq, availableColumns);
+      const rows = await client.query(sql, ttlParams);
+      for (const r of rows) {
+        const b = String(r.bucket ?? "");
+        const cnt = Number(r.count ?? 0);
+        const minTtl = Number(r.min_ttl ?? Infinity);
+        const cur = ttlMap.get(b);
+        if (!cur) ttlMap.set(b, { count: cnt, minTtl });
+        else {
+          cur.count += cnt;
+          cur.minTtl = Math.min(cur.minTtl, minTtl);
+        }
+      }
+    }
+
+    if (sections.has("waterfall")) {
+      const hasOttfb = !availableColumns || availableColumns.has("ottfb");
+      const hasOttlb = !availableColumns || availableColumns.has("ottlb");
+      const ottfbExpr = hasOttfb
+        ? "CASE WHEN TRY_CAST(ottfb AS DOUBLE) > 0 THEN TRY_CAST(ottfb AS DOUBLE) / 1000.0 ELSE 0.0 END"
+        : "0.0";
+      const ottlbExpr = hasOttfb && hasOttlb
+        ? "CASE WHEN TRY_CAST(ottfb AS DOUBLE) > 0 AND TRY_CAST(ottlb AS DOUBLE) > 0 THEN TRY_CAST(ottlb AS DOUBLE) / 1000.0 ELSE 0.0 END"
+        : "0.0";
+      const rows = await client.query(
+        `WITH base AS (
+          SELECT TRY_CAST(elapsed AS DOUBLE) / 1000.0 AS elapsed_ms,
+            TRY_CAST(ttfb AS DOUBLE) * 1000.0 AS ttfb_ms,
+            ${ottfbExpr} AS ottfb_ms,
+            ${ottlbExpr} AS ottlb_ms
+          FROM logs WHERE (${whereSql}) AND TRY_CAST(elapsed AS DOUBLE) IS NOT NULL AND TRY_CAST(ttfb AS DOUBLE) IS NOT NULL
+        )
+        SELECT COUNT(*) AS component_count,
+          SUM(GREATEST(0.0, ttfb_ms - ottfb_ms)) AS edge_sum,
+          SUM(ottfb_ms) AS origin_wait_sum,
+          SUM(GREATEST(0.0, ottlb_ms - ottfb_ms)) AS origin_down_sum,
+          SUM(GREATEST(0.0, elapsed_ms - GREATEST(ottlb_ms, ttfb_ms))) AS client_down_sum
+        FROM base`,
+        params,
+      );
+      const r = rows[0];
+      if (r && Number(r.component_count ?? 0) > 0) {
+        wfCount += Number(r.component_count);
+        wfEdge += Number(r.edge_sum ?? 0);
+        wfOriginWait += Number(r.origin_wait_sum ?? 0);
+        wfOriginDown += Number(r.origin_down_sum ?? 0);
+        wfClientDown += Number(r.client_down_sum ?? 0);
+      }
+    }
+
+    if (sections.has("scatter") && scatterRows.length < SCATTER_SAMPLE_SIZE) {
+      const { sql, params: sParams } = buildPerfScatterSql(chunkReq, availableColumns);
+      const rows = await client.query(sql, sParams);
+      for (const r of rows) {
+        if (scatterRows.length >= SCATTER_SAMPLE_SIZE) break;
+        scatterRows.push(r);
+      }
+    }
+  });
+
+  const sortBy = req.sort_by === "avg" || req.sort_by === "p50" || req.sort_by === "p95" ? req.sort_by : "p99";
+  if (sections.has("top_urls")) {
+    const items = [...urlMap.entries()]
+      .filter(([, entry]) => entry.reqCount > MIN_URL_REQUESTS)
+      .map(([url, entry]) => ({
+        url,
+        req_count: entry.reqCount,
+        avg_ms: entry.elapsedSum / entry.reqCount,
+        p50_ms: entry.digest.quantile(0.5) ?? 0,
+        p95_ms: entry.digest.quantile(0.95) ?? 0,
+        p99_ms: entry.digest.quantile(0.99) ?? 0,
+      }));
+    const metricKey = sortBy === "avg" ? "avg_ms" : sortBy === "p50" ? "p50_ms" : sortBy === "p95" ? "p95_ms" : "p99_ms";
+    items.sort((a, b) => b[metricKey] - a[metricKey]);
+    response.top_urls = shapePerfTopUrlRows(items.slice(0, PERF_TOP_N));
+  }
+  if (sections.has("top_asns")) {
+    await asnNamesReady;
+    const rawAsns = [...asnMap.entries()]
+      .filter(([, entry]) => entry.reqCount > MIN_ASN_REQUESTS)
+      .map(([asn, entry]) => ({
+        asn,
+        req_count: entry.reqCount,
+        avg_ms: entry.elapsedSum / entry.reqCount,
+        p50_ms: entry.digest.quantile(0.5) ?? 0,
+        p95_ms: entry.digest.quantile(0.95) ?? 0,
+        p99_ms: entry.digest.quantile(0.99) ?? 0,
+      }));
+    const metricKey = sortBy === "avg" ? "avg_ms" : sortBy === "p50" ? "p50_ms" : sortBy === "p95" ? "p95_ms" : "p99_ms";
+    rawAsns.sort((a, b) => b[metricKey] - a[metricKey]);
+    response.top_asns = shapePerformanceAsnRows(rawAsns.slice(0, PERF_TOP_N));
+  }
+  if (sections.has("ttl_dist")) {
+    response.ttl_dist = shapePerfTtlDistRows(
+      [...ttlMap.entries()].map(([bucket, v]) => ({ bucket, count: v.count, min_ttl: v.minTtl })).sort((a, b) => a.min_ttl - b.min_ttl),
+    );
+  }
+  if (sections.has("waterfall")) {
+    response.waterfall = {
+      avg: wfCount > 0
+        ? shapeWaterfallAvg({
+            edge_processing: wfEdge / wfCount,
+            origin_wait: wfOriginWait / wfCount,
+            origin_download: wfOriginDown / wfCount,
+            client_download: wfClientDown / wfCount,
+          })
+        : null,
+    };
+  }
+  if (sections.has("scatter")) {
+    response.scatter = shapePerfScatterRows(scatterRows);
+  }
+  return response;
+}
+
 async function parsePerformanceRequest(req: Request, url: URL): Promise<PerformanceRequest> {
   const body = await readJsonObjectBody(req);
   return {
@@ -757,6 +974,22 @@ async function parsePerformanceRequest(req: Request, url: URL): Promise<Performa
     sort_by: (body.sort_by as string | undefined) ?? url.searchParams.get("sort_by") ?? "p99",
     sections: Array.isArray(body.sections) ? (body.sections as PerformanceSectionName[]) : null,
   };
+}
+
+export async function handlePerformanceRequestChunked(
+  req: Request,
+  streamChunks: (onChunk: (read: DuckDBReadContext) => Promise<void>) => Promise<void>,
+  path?: string,
+  url?: URL,
+): Promise<Response | null> {
+  const parsedUrl = url ?? new URL(req.url, "http://localhost");
+  const pathname = (path ?? parsedUrl.pathname).replace(/\/+$/, "");
+  if (pathname === "/api/performance/aggregates" || pathname === "/api/performance") {
+    const perfReq = await parsePerformanceRequest(req, parsedUrl);
+    const data = await executePerformanceAggregatesChunked(perfReq, streamChunks);
+    return Response.json(data, { status: 200 });
+  }
+  return null;
 }
 
 /**

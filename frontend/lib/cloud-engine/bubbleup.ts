@@ -2,6 +2,7 @@ import { analyticsFiltersToSql } from "./query-params";
 import { parseEpochMs } from "./engine-utils";
 import { IP_PII_COLUMNS, SESSION_PII_COLUMNS, scrubIpText } from "./query";
 import { ExpiredDuckDBReadError, isFatalDuckDBError } from "./dashboard/duckdb-bindings";
+import type { DuckDBReadContext } from "./dashboard/duckdb";
 
 export type BubbleUpRequest = {
   dimensions?: string[];
@@ -55,6 +56,26 @@ export async function bubbleupCloud(
   getPresentColumns: (keys?: readonly string[]) => Promise<Set<string>>,
   signal?: AbortSignal
 ) {
+  return bubbleupCloudChunked(
+    req,
+    async (onChunk) => {
+      await onChunk({
+        executeSql: (sql: string, params?: readonly unknown[], s?: AbortSignal) =>
+          executeSql(sql, params as unknown[], s),
+        getPresentColumns: (keys?: readonly string[]) => getPresentColumns(keys),
+      } as unknown as DuckDBReadContext);
+    },
+    signal,
+    true,
+  );
+}
+
+export async function bubbleupCloudChunked(
+  req: BubbleUpRequest,
+  streamChunks: (onChunk: (read: DuckDBReadContext) => Promise<void>) => Promise<void>,
+  signal?: AbortSignal,
+  singleChunk = false,
+) {
   const allowedDims = new Set([
     "status", "cache", "pop", "country", "asn", "method", "proto",
     "host", "resp_header_content_type", "url", "client_ip", "edge_sid",
@@ -65,7 +86,7 @@ export async function bubbleupCloud(
   ];
 
   if (req.maskIps !== true && !req.dimensions) {
-    dims.push("client_ip", "edge_sid");
+    dims = [...dims, "client_ip", "edge_sid"];
   }
 
   dims = dims.filter((d) => allowedDims.has(d) && !(req.maskIps === true && (d === "client_ip" || d === "edge_sid")));
@@ -82,10 +103,7 @@ export async function bubbleupCloud(
   }
 
   const effectiveFilters = req.maskIps === true ? stripPiiFilters(req.filters) : req.filters;
-  const filterSql = analyticsFiltersToSql(
-    effectiveFilters || {}
-  );
-
+  const filterSql = analyticsFiltersToSql(effectiveFilters || {});
   const effWhere = filterSql ? ` AND ${filterSql}` : "";
 
   const selStart = parseEpochMs(req.start_time) ?? 0;
@@ -101,35 +119,33 @@ export async function bubbleupCloud(
     WHERE ((ts_ms >= ? AND ts_ms < ?) OR (ts_ms >= ? AND ts_ms < ?))
     ${effWhere}
   `;
-
   const totalParams = [
     selStart, selEnd,
     baseStart, baseEnd,
     selStart, selEnd,
-    baseStart, baseEnd
+    baseStart, baseEnd,
   ];
 
-  const totRows = await executeSql(totalSql, totalParams, signal);
-  const selTotal = Number(totRows[0]?.sel_total || 0);
-  const baseTotal = Number(totRows[0]?.base_total || 0);
+  let selTotal = 0;
+  let baseTotal = 0;
+  const mergedByDim = new Map<string, Map<string, { cSel: number; cBase: number }>>();
 
-  if (selTotal === 0 && baseTotal === 0) {
-    return { dimensions: [] };
-  }
+  await streamChunks(async (read) => {
+    const totRows = await read.executeSql<Record<string, unknown>>(totalSql, totalParams, signal);
+    const chunkSelTotal = Number(totRows[0]?.sel_total || 0);
+    const chunkBaseTotal = Number(totRows[0]?.base_total || 0);
+    selTotal += chunkSelTotal;
+    baseTotal += chunkBaseTotal;
+    if (chunkSelTotal === 0 && chunkBaseTotal === 0) return;
 
-  const resDims = [];
-  const presentCols = await getPresentColumns();
+    const presentCols = await read.getPresentColumns(undefined);
+    for (const d of dims) {
+      const colName = d === "url" ? "url" : d === "client_ip" ? "ip" : d;
+      if (!presentCols.has(colName)) continue;
 
-  for (const d of dims) {
-    // Basic check for base column presence. For expressions, just extract the root identifier loosely.
-    const colName = d === "url" ? "url" : d === "client_ip" ? "ip" : d;
-    if (!presentCols.has(colName)) {
-      continue;
-    }
-
-    const colExpr = dbCols.get(d);
-
-    const sql = `
+      const colExpr = dbCols.get(d);
+      const havingClause = singleChunk ? "\n      HAVING c_sel >= 5 OR c_base >= 5" : "";
+      const sql = `
       SELECT
         CAST(${colExpr} AS VARCHAR) AS val,
         SUM(CASE WHEN ts_ms >= ? AND ts_ms < ? THEN 1 ELSE 0 END) AS c_sel,
@@ -138,73 +154,87 @@ export async function bubbleupCloud(
       WHERE ((ts_ms >= ? AND ts_ms < ?) OR (ts_ms >= ? AND ts_ms < ?))
       AND ${colExpr} IS NOT NULL AND CAST(${colExpr} AS VARCHAR) != ''
       ${effWhere}
-      GROUP BY 1
-      HAVING c_sel >= 5 OR c_base >= 5
+      GROUP BY 1${havingClause}
     `;
 
-    try {
-      const rows = await executeSql(sql, totalParams, signal);
-      const merged = new Map<string, { cSel: number; cBase: number }>();
-      for (const r of rows) {
-        if (r.val == null) continue;
-        const rawVal = String(r.val);
-        if (!rawVal) continue;
-        const val = req.maskIps === true ? scrubIpText(rawVal) : rawVal;
-        const cSel = Number(r.c_sel || 0);
-        const cBase = Number(r.c_base || 0);
-        const prev = merged.get(val);
-        if (prev) {
-          prev.cSel += cSel;
-          prev.cBase += cBase;
-        } else {
-          merged.set(val, { cSel, cBase });
+      try {
+        const rows = await read.executeSql<Record<string, unknown>>(sql, totalParams, signal);
+        let merged = mergedByDim.get(d);
+        if (!merged) {
+          merged = new Map();
+          mergedByDim.set(d, merged);
+        }
+        for (const r of rows) {
+          if (r.val == null) continue;
+          const rawVal = String(r.val);
+          if (!rawVal) continue;
+          const val = req.maskIps === true ? scrubIpText(rawVal) : rawVal;
+          const cSel = Number(r.c_sel || 0);
+          const cBase = Number(r.c_base || 0);
+          const prev = merged.get(val);
+          if (prev) {
+            prev.cSel += cSel;
+            prev.cBase += cBase;
+          } else {
+            merged.set(val, { cSel, cBase });
+          }
+        }
+      } catch (e) {
+        if (
+          signal?.aborted ||
+          e instanceof ExpiredDuckDBReadError ||
+          isFatalDuckDBError(e)
+        ) {
+          throw e;
         }
       }
+    }
+  });
 
-      let selValsCount = 0;
-      for (const entry of merged.values()) {
-        if (entry.cSel > 0) selValsCount += 1;
-      }
-      const uniqueRatio = selTotal > 0 ? selValsCount / selTotal : 0;
+  if (selTotal === 0 && baseTotal === 0) {
+    return { dimensions: [] };
+  }
 
-      const parsedVals = [];
-      let divergence = 0;
+  const resDims = [];
+  for (const d of dims) {
+    const merged = mergedByDim.get(d);
+    if (!merged) continue;
 
-      for (const [val, { cSel, cBase }] of merged.entries()) {
-        const selShare = selTotal > 0 ? cSel / selTotal : 0;
-        const baseShare = baseTotal > 0 ? cBase / baseTotal : 0;
-        const delta = Math.abs(selShare - baseShare);
-        const lift = selShare / Math.max(baseShare, 0.001);
+    let selValsCount = 0;
+    for (const entry of merged.values()) {
+      if (entry.cSel > 0) selValsCount += 1;
+    }
+    const uniqueRatio = selTotal > 0 ? selValsCount / selTotal : 0;
 
-        divergence += 0.5 * delta;
+    const parsedVals = [];
+    let divergence = 0;
 
-        parsedVals.push({
-          value: val,
-          sel_share: selShare,
-          base_share: baseShare,
-          delta,
-          lift
-        });
-      }
+    for (const [val, { cSel, cBase }] of merged.entries()) {
+      if (cSel < 5 && cBase < 5) continue;
+      const selShare = selTotal > 0 ? cSel / selTotal : 0;
+      const baseShare = baseTotal > 0 ? cBase / baseTotal : 0;
+      const delta = Math.abs(selShare - baseShare);
+      const lift = selShare / Math.max(baseShare, 0.001);
 
-      if (parsedVals.length > 0) {
-        parsedVals.sort((a, b) => b.delta - a.delta);
-        resDims.push({
-          dimension: d,
-          divergence,
-          unique_ratio: uniqueRatio,
-          values: parsedVals.slice(0, 50)
-        });
-      }
-    } catch (e) {
-      if (
-        signal?.aborted ||
-        e instanceof ExpiredDuckDBReadError ||
-        isFatalDuckDBError(e)
-      ) {
-        throw e;
-      }
-      // ignore
+      divergence += 0.5 * delta;
+
+      parsedVals.push({
+        value: val,
+        sel_share: selShare,
+        base_share: baseShare,
+        delta,
+        lift,
+      });
+    }
+
+    if (parsedVals.length > 0) {
+      parsedVals.sort((a, b) => b.delta - a.delta);
+      resDims.push({
+        dimension: d,
+        divergence,
+        unique_ratio: uniqueRatio,
+        values: parsedVals.slice(0, 50),
+      });
     }
   }
 

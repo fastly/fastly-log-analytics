@@ -5,7 +5,6 @@ import { getDuckDBEngine } from "./duckdb";
 import {
   clearDashboardMemo,
   runDashboard,
-  searchFieldSummaries,
   searchFieldValues,
   type DashboardResult,
   type EngineOptions,
@@ -33,7 +32,7 @@ type RunMessage = {
 
 type SearchMessage = {
   id: number;
-  type: "search" | "searchSummaries";
+  type: "search";
   options: Omit<SearchFieldOptions, "signal" | "now">;
   pageLoadId?: string | null;
   reportApiCalls?: boolean;
@@ -112,11 +111,6 @@ export type WorkerMessage =
       id: number;
       type: "searchResult";
       result: { value: Scalar; count: number }[];
-    }
-  | {
-      id: number;
-      type: "searchSummariesResult";
-      result: { entries: { value: Scalar; count: number }[]; partial: boolean };
     }
   | {
       id: number;
@@ -273,11 +267,5 @@ self.onmessage = createWorkerRpcHost<WorkerRequest>(async (msg, ctx) => {
       signal: ctx.signal,
     });
     ctx.post({ id: msg.id, type: "searchResult", result });
-  } else if (msg.type === "searchSummaries") {
-    const result = await searchFieldSummaries(source, {
-      ...msg.options,
-      signal: ctx.signal,
-    });
-    ctx.post({ id: msg.id, type: "searchSummariesResult", result });
   }
 });

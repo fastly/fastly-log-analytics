@@ -749,6 +749,56 @@ export class ParquetBindingStore {
     }, signal);
   }
 
+  /**
+   * Explicitly evicts all unpinned bindings (e.g. after `lease.release()`),
+   * republishing views and calling `dropRetired` + `dropRegisteredFile` so WASM
+   * memory is reclaimed immediately between streaming chunks.
+   */
+  async evictUnpinned(signal?: AbortSignal): Promise<void> {
+    const generation = this.generation;
+    await this.operation(generation, async () => {
+      const hasUnpinnedActive = [...this.bindings.values()].some((binding) => binding.pins === 0);
+      const hasUnpinnedRetired = [...this.retired].some((binding) => binding.pins === 0);
+      if (!hasUnpinnedActive && !hasUnpinnedRetired) return;
+      if (!this.backendPromise) {
+        for (const [key, binding] of this.bindings) {
+          if (binding.pins === 0) {
+            this.bindings.delete(key);
+            binding.retired = true;
+            binding.dropped = true;
+          }
+        }
+        for (const binding of this.retired) {
+          if (binding.pins === 0) {
+            binding.dropped = true;
+            this.retired.delete(binding);
+          }
+        }
+        return;
+      }
+      const backend = await this.ensureBackend(generation);
+      this.check(generation, signal);
+      const next = [...this.bindings.values()].filter((binding) => binding.pins > 0);
+      if (next.length !== this.bindings.size) {
+        await this.publish(backend, this.snapshot(next));
+        this.check(generation, signal);
+        for (const [key, binding] of this.bindings) {
+          if (binding.pins === 0) {
+            this.bindings.delete(key);
+            binding.retired = true;
+            this.retired.add(binding);
+          }
+        }
+      }
+      await this.dropRetired(backend, generation);
+    }, signal);
+  }
+
+  /** Alias for `evictUnpinned(signal)`. */
+  dropReleased(signal?: AbortSignal): Promise<void> {
+    return this.evictUnpinned(signal);
+  }
+
   async reset(): Promise<void> {
     if (this.poisoned) { await this.beginRequest(); return; }
     const generation = ++this.generation;

@@ -8,10 +8,10 @@
 
 import { cloudActiveLogFieldIds } from "./active-log-fields";
 import { requireSafeIdent } from "./sql-validator";
-import { CloudBudgetError } from "./range-loader";
 import { redactQueryRowsForPii } from "./query";
 import { maskIp } from "./pii-mask";
-import { compileFiltersToSql, duckSqlString, type DuckDBColumnType } from "./dashboard/duckdb";
+import { compileFiltersToSql, duckSqlString, type DuckDBColumnType, type DuckDBReadContext } from "./dashboard/duckdb";
+import { TDigest } from "./dashboard/tdigest";
 import {
   buildSessionsEnrichSql,
   SESSIONS_ENRICH_COLUMNS,
@@ -89,6 +89,7 @@ type GeneratedSessionsResponse = Schema<"SessionsResponse">;
 
 export interface CloudSessionsResponseExtensions {
   raw_window?: { data_from: string; data_through: string };
+  total_scope?: "full" | "loaded_slice";
 }
 
 export interface SessionsListEnvelopeOverrides {
@@ -434,6 +435,18 @@ export const SESSIONS_SCAN_COLUMNS = [
   "timestamp", "ts_ms", "ip", "ja4", "cmcd_sid", "edge_sid", "edge", "asn", "country", "status", "resp_bytes",
   "tcp_rtt", "ua", "url",
 ] as const;
+
+/** The columns `/api/sessions/detail` and `/sessions/stream` read. */
+export const SESSIONS_DETAIL_COLUMNS = [
+  "timestamp", "ts_ms", "host", "url", "method", "edge", "status", "cache", "ua", "pop",
+  "elapsed", "tcp_rtt", "ip", "ja4", "country", "asn", "resp_bytes",
+  "cmcd_ot", "cmcd_sid", "cmcd_cid", "cmcd_br", "cmcd_bl", "cmcd_tb", "cmcd_mtp", "cmcd_bs", "cmcd_su",
+] as const;
+
+/** The columns a projected `/api/sessions/detail` load needs. */
+export function sessionsDetailColumns(): string[] {
+  return [...SESSIONS_DETAIL_COLUMNS];
+}
 
 /** The columns a projected /api/sessions load needs, or null when the filters can't name theirs. */
 export function sessionsScanColumns(filters: unknown): string[] | null {
@@ -826,7 +839,7 @@ export async function handleSessionsList(
     sliceFromMs,
   });
   let rawRows: Record<string, unknown>[] = [];
-  let rawWindow: { data_from: string; data_through: string } | undefined;
+  let totalScope: "full" | "loaded_slice" = "full";
   const held: { read?: SessionsRead } = {};
   try {
     let runSql = ctx.runSql;
@@ -844,20 +857,20 @@ export async function handleSessionsList(
       if (present?.size) cols = present;
     };
     // The newest sessions only need the end of the range: widen a slice from the end until it holds
-    // the requested page, so memory follows recent traffic rather than the range. A wider slice
-    // over the browser budget leaves the page exact over the newest slice that fit.
+    // the requested page, so memory follows recent traffic rather than the range.
     if (ctx.runSql && sessionsNewestFirst(body)) {
       for (let sliceMs = SESSIONS_FIRST_SLICE_MS; ; sliceMs *= 4) {
         const sliceFromMs = endMs - sliceMs;
-        try {
-          await ensureFrom(sessionsSliceLoadFrom(sliceFromMs, startMs));
-        } catch (error) {
-          if (!(error instanceof CloudBudgetError) || sliceMs === SESSIONS_FIRST_SLICE_MS) throw error;
-          rawWindow = { data_from: new Date(endMs - sliceMs / 4).toISOString(), data_through: new Date(endMs).toISOString() };
+        await ensureFrom(sessionsSliceLoadFrom(sliceFromMs, startMs));
+        rawRows = await runSql!(sqlFor(sliceFromMs > startMs ? sliceFromMs : undefined));
+        if (sliceFromMs <= startMs) {
+          totalScope = "full";
           break;
         }
-        rawRows = await runSql!(sqlFor(sliceFromMs > startMs ? sliceFromMs : undefined));
-        if (sliceFromMs <= startMs || rawRows.length >= limit) break;
+        if (rawRows.length >= limit) {
+          totalScope = "loaded_slice";
+          break;
+        }
       }
     } else if (ctx.runSql) {
       await ensureFrom(startMs);
@@ -960,7 +973,335 @@ export async function handleSessionsList(
       asn_names: asnNames,
       _is_cached: false,
       _section_timings: [{ name: "sessions", duration_ms: elapsedMs }],
-      ...(rawWindow ? { raw_window: rawWindow } : {}),
+      total_scope: totalScope,
+    },
+  };
+}
+
+export async function handleSessionsListChunked(
+  body: SessionsListRequest,
+  ctx: CloudSessionsContext,
+  streamChunks: (onChunk: (read: DuckDBReadContext) => Promise<void>) => Promise<void>,
+): Promise<
+  CloudHttpResult<
+    SessionsListResponse | { detail: { error: string; message: string } }
+  >
+> {
+  const startMs = Date.parse(body.start_time);
+  const endMs = Date.parse(body.end_time);
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs < startMs) {
+    return {
+      status: 400,
+      body: { detail: { error: "invalid_window", message: "Invalid start_time or end_time." } },
+    };
+  }
+  const maxSpanMs = SESSIONS_MAX_WINDOW_DAYS * 86_400_000;
+  if (endMs - startMs > maxSpanMs) {
+    return {
+      status: 400,
+      body: { detail: { error: "invalid_window", message: "Sessions view is limited to 7 days. Please narrow your date range." } },
+    };
+  }
+
+  const page = Math.max(1, Number(body.page ?? 1));
+  const limit = Math.max(1, Math.min(Number(body.limit ?? 50), 500));
+  const offset = (page - 1) * limit;
+  const minReqsFlag = Number(body.min_reqs_flag ?? SESSIONS_DEFAULT_MIN_REQS_FLAG);
+  const min4xxPctFlag = Number(body.min_4xx_pct_flag ?? SESSIONS_DEFAULT_MIN_4XX_PCT_FLAG);
+  const maskIps = Boolean(ctx.maskIps || ctx.role === "analyst_masked");
+  const serviceId = body.service_id ?? ctx.serviceId ?? "default";
+  const activeFields = await cloudActiveLogFieldIds(
+    body.service_id ?? ctx.serviceId,
+    ctx.signal ?? new AbortController().signal,
+  );
+  const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
+  const asnNamesReady = loadAsnNames();
+  const gapMs = SESSIONS_INACTIVITY_GAP_SECONDS * 1000;
+
+  type PartialSess = {
+    ip: string;
+    ja4: string | null;
+    startT: number;
+    endT: number;
+    reqCount: number;
+    streamingReqs: number;
+    edgeSid: string | null;
+    edgeCount: number;
+    shieldCount: number;
+    asn: number | null;
+    country: string | null;
+    reqs4xx: number;
+    reqs5xx: number;
+    totalBytes: number;
+    rttDigest: TDigest;
+    ua: string | null;
+    urls: Set<string>;
+  };
+
+  const byKey = new Map<string, PartialSess[]>();
+  const wantUrls = body.sort_by === "unique_urls" || !ctx.loadRange;
+  let observedCols = new Set<string>(ctx.availableColumns ?? []);
+
+  await streamChunks(async (read) => {
+    const chunkCols = ctx.availableColumns ?? await read.getPresentColumns(undefined);
+    for (const c of chunkCols) observedCols.add(c);
+    if (!chunkCols.has("ip")) return;
+    const msSql = sessionsMsSql(chunkCols);
+    const hasJa4 = chunkCols.has("ja4");
+    const hasCmcd = chunkCols.has("cmcd_sid");
+    const hasEdgeSid = chunkCols.has("edge_sid");
+    const hasEdge = chunkCols.has("edge");
+    const hasAsn = chunkCols.has("asn");
+    const hasCountry = chunkCols.has("country");
+    const hasStatus = chunkCols.has("status");
+    const hasBytes = chunkCols.has("resp_bytes");
+    const hasRtt = chunkCols.has("tcp_rtt");
+    const hasUa = chunkCols.has("ua") && !ctx.loadRange;
+    const hasUrl = chunkCols.has("url") && wantUrls;
+    const filterSql = sessionsFilterSql(body.filters, read.getCustomColumnTypes?.() ?? ctx.customColumnTypes);
+    const tableName = requireSafeIdent(ctx.tableName ?? "requests", "tableName");
+    const rows = await read.executeSql<Record<string, unknown>>(`
+      WITH base AS (
+        SELECT ${msSql} AS t, "ip", ${hasJa4 ? '"ja4"' : 'CAST(NULL AS VARCHAR) AS "ja4"'}
+          ${hasCmcd ? ', "cmcd_sid"' : ""}
+          ${hasEdgeSid ? ', "edge_sid"' : ""}
+          ${hasEdge ? ', "edge"' : ""}
+          ${hasAsn ? ', "asn"' : ""}
+          ${hasCountry ? ', "country"' : ""}
+          ${hasStatus ? ', "status"' : ""}
+          ${hasBytes ? ', "resp_bytes"' : ""}
+          ${hasRtt ? ', "tcp_rtt"' : ""}
+          ${hasUa ? ', "ua"' : ""}
+          ${hasUrl ? ', "url"' : ""}
+        FROM ${tableName}
+        WHERE "ip" IS NOT NULL AND "ip" != ''
+          AND ${msSql} >= ${Math.trunc(startMs)}
+          AND ${msSql} <= ${Math.trunc(endMs)}
+          AND (${filterSql})
+      ),
+      clients AS (SELECT "ip", "ja4", ROW_NUMBER() OVER () AS k FROM base GROUP BY "ip", "ja4"),
+      keyed AS NOT MATERIALIZED (
+        SELECT c.k, b.* EXCLUDE ("ip", "ja4") FROM base b
+        JOIN clients c ON b."ip" = c."ip" AND b."ja4" IS NOT DISTINCT FROM c."ja4"
+      ),
+      minutes AS (
+        SELECT k, t // 60000 AS minute, MIN(t) AS first_t, MAX(t) AS last_t FROM keyed GROUP BY k, minute
+      ),
+      minute_sessions AS (
+        SELECT k, minute,
+          SUM(CASE WHEN gap IS NULL OR gap > ${gapMs} THEN 1 ELSE 0 END) OVER (
+            PARTITION BY k ORDER BY minute ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+          ) AS sid
+        FROM (SELECT k, minute, first_t - LAG(last_t) OVER (PARTITION BY k ORDER BY minute) AS gap FROM minutes)
+      )
+      SELECT c."ip", c."ja4",
+        MIN(b.t)::BIGINT AS start_t, MAX(b.t)::BIGINT AS end_t, COUNT(*)::BIGINT AS req_count,
+        ${hasCmcd ? `COUNT(*) FILTER (WHERE "cmcd_sid" IS NOT NULL AND "cmcd_sid" != '')::BIGINT` : "0::BIGINT"} AS streaming_reqs,
+        ${hasEdgeSid ? 'MAX("edge_sid")' : "NULL::VARCHAR"} AS edge_sid,
+        ${hasEdge ? 'COUNT(*) FILTER (WHERE "edge" = TRUE)::BIGINT' : "0::BIGINT"} AS edge_count,
+        ${hasEdge ? 'COUNT(*) FILTER (WHERE "edge" = FALSE)::BIGINT' : "0::BIGINT"} AS shield_count,
+        ${hasAsn ? 'MIN("asn")::BIGINT' : "NULL::BIGINT"} AS asn,
+        ${hasCountry ? 'MIN("country")' : "NULL::VARCHAR"} AS country,
+        ${hasStatus ? 'COUNT(*) FILTER (WHERE "status" >= 400 AND "status" < 500)::BIGINT' : "0::BIGINT"} AS reqs_4xx,
+        ${hasStatus ? 'COUNT(*) FILTER (WHERE "status" >= 500)::BIGINT' : "0::BIGINT"} AS reqs_5xx,
+        ${hasBytes ? 'COALESCE(SUM("resp_bytes"), 0)::BIGINT' : "0::BIGINT"} AS total_bytes,
+        ${hasRtt ? 'COUNT("tcp_rtt")::BIGINT AS rtt_n, MIN("tcp_rtt")::DOUBLE AS rtt_min, QUANTILE_CONT("tcp_rtt", [0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) AS rtt_qs, MAX("tcp_rtt")::DOUBLE AS rtt_max' : "0::BIGINT AS rtt_n"},
+        ${hasUa ? 'MIN("ua")' : "NULL::VARCHAR"} AS ua,
+        ${hasUrl ? 'LIST(DISTINCT "url") FILTER (WHERE "url" IS NOT NULL)' : "NULL"} AS urls
+      FROM keyed b
+      JOIN minute_sessions m ON b.k = m.k AND b.t // 60000 = m.minute
+      JOIN clients c ON b.k = c.k
+      GROUP BY c."ip", c."ja4", m.sid
+    `, [], ctx.signal);
+
+    for (const r of rows) {
+      const ip = String(r.ip ?? "");
+      const ja4 = r.ja4 == null ? null : String(r.ja4);
+      const key = `${ip}\0${ja4 ?? ""}`;
+      const list = byKey.get(key) ?? [];
+      const digest = new TDigest();
+      const rttN = Number(r.rtt_n ?? 0);
+      if (rttN > 0) {
+        const qs = r.rtt_qs as unknown[] | undefined;
+        digest.addQuantileSummary({
+          count: rttN,
+          min: r.rtt_min != null ? Number(r.rtt_min) : null,
+          p10: qs?.[0] != null ? Number(qs[0]) : null,
+          p25: qs?.[1] != null ? Number(qs[1]) : null,
+          p50: qs?.[2] != null ? Number(qs[2]) : null,
+          p75: qs?.[3] != null ? Number(qs[3]) : null,
+          p90: qs?.[4] != null ? Number(qs[4]) : null,
+          p95: qs?.[5] != null ? Number(qs[5]) : null,
+          p99: qs?.[6] != null ? Number(qs[6]) : null,
+          max: r.rtt_max != null ? Number(r.rtt_max) : null,
+        });
+      }
+      const urls = new Set<string>();
+      if (Array.isArray(r.urls)) for (const u of r.urls) if (u != null) urls.add(String(u));
+      list.push({
+        ip,
+        ja4,
+        startT: Number(r.start_t),
+        endT: Number(r.end_t),
+        reqCount: Number(r.req_count ?? 0),
+        streamingReqs: Number(r.streaming_reqs ?? 0),
+        edgeSid: r.edge_sid == null ? null : String(r.edge_sid),
+        edgeCount: Number(r.edge_count ?? 0),
+        shieldCount: Number(r.shield_count ?? 0),
+        asn: r.asn == null ? null : Number(r.asn),
+        country: r.country == null ? null : String(r.country),
+        reqs4xx: Number(r.reqs_4xx ?? 0),
+        reqs5xx: Number(r.reqs_5xx ?? 0),
+        totalBytes: Number(r.total_bytes ?? 0),
+        rttDigest: digest,
+        ua: r.ua == null ? null : String(r.ua),
+        urls,
+      });
+      byKey.set(key, list);
+    }
+  });
+
+  // Merge adjacent sessions for the same (ip, ja4) across chunk boundaries within SESSIONS_GAP_MS.
+  const mergedSessions: Array<{
+    ip: string; ja4: string | null; session_start: string; session_end: string;
+    req_count: number; streaming_reqs: number; edge_sid: string | null; edge_count: number; shield_count: number;
+    asn: number | null; country: string | null; reqs_4xx: number; reqs_5xx: number; total_bytes: number;
+    median_rtt_ms: number | null; ua: string | null; unique_urls: number; flagged: boolean;
+  }> = [];
+
+  for (const list of byKey.values()) {
+    list.sort((a, b) => a.startT - b.startT || a.endT - b.endT);
+    const coalesced: PartialSess[] = [];
+    for (const s of list) {
+      const prev = coalesced.at(-1);
+      if (prev && s.startT - prev.endT <= gapMs) {
+        prev.startT = Math.min(prev.startT, s.startT);
+        prev.endT = Math.max(prev.endT, s.endT);
+        prev.reqCount += s.reqCount;
+        prev.streamingReqs += s.streamingReqs;
+        if (s.edgeSid != null && (prev.edgeSid == null || s.edgeSid > prev.edgeSid)) prev.edgeSid = s.edgeSid;
+        prev.edgeCount += s.edgeCount;
+        prev.shieldCount += s.shieldCount;
+        if (s.asn != null && (prev.asn == null || s.asn < prev.asn)) prev.asn = s.asn;
+        if (s.country != null && (prev.country == null || s.country < prev.country)) prev.country = s.country;
+        prev.reqs4xx += s.reqs4xx;
+        prev.reqs5xx += s.reqs5xx;
+        prev.totalBytes += s.totalBytes;
+        prev.rttDigest.merge(s.rttDigest);
+        if (s.ua != null && (prev.ua == null || s.ua < prev.ua)) prev.ua = s.ua;
+        for (const u of s.urls) prev.urls.add(u);
+      } else {
+        coalesced.push(s);
+      }
+    }
+    for (const s of coalesced) {
+      const flagged = s.reqCount >= minReqsFlag || (s.reqCount > 0 && (s.reqs4xx * 100.0) / s.reqCount >= min4xxPctFlag);
+      if (body.flagged_only && !flagged) continue;
+      if (body.streaming_only && s.streamingReqs <= 0) continue;
+      const medRttUs = s.rttDigest.quantile(0.5);
+      mergedSessions.push({
+        ip: s.ip,
+        ja4: s.ja4,
+        session_start: new Date(s.startT).toISOString(),
+        session_end: new Date(s.endT).toISOString(),
+        req_count: s.reqCount,
+        streaming_reqs: s.streamingReqs,
+        edge_sid: s.edgeSid,
+        edge_count: s.edgeCount,
+        shield_count: s.shieldCount,
+        asn: s.asn,
+        country: s.country,
+        reqs_4xx: s.reqs4xx,
+        reqs_5xx: s.reqs5xx,
+        total_bytes: s.totalBytes,
+        median_rtt_ms: medRttUs == null ? null : medRttUs / 1000.0,
+        ua: s.ua,
+        unique_urls: s.urls.size,
+        flagged,
+      });
+    }
+  }
+
+  const sortCol = SESSIONS_SORTABLE_COLUMNS.has(body.sort_by ?? "") ? body.sort_by! : "session_start";
+  const sortDir = body.sort_dir === "asc" ? 1 : -1;
+  mergedSessions.sort((a, b) => {
+    const av = a[sortCol as keyof typeof a];
+    const bv = b[sortCol as keyof typeof b];
+    if (av == null && bv != null) return 1;
+    if (av != null && bv == null) return -1;
+    if (av != null && bv != null && av !== bv) {
+      return (av < bv ? -1 : 1) * sortDir;
+    }
+    return a.ip.localeCompare(b.ip)
+      || String(a.ja4 ?? "").localeCompare(String(b.ja4 ?? ""))
+      || a.session_start.localeCompare(b.session_start)
+      || a.session_end.localeCompare(b.session_end);
+  });
+
+  const total = mergedSessions.length;
+  let pageRows: Record<string, unknown>[] = mergedSessions.slice(offset, offset + limit);
+  if (ctx.loadRange && pageRows.length > 0) {
+    pageRows = await enrichSessionsPage(pageRows, body, observedCols, ctx, ctx.loadRange);
+  }
+
+  const sessions: SessionSummaryRow[] = pageRows.map((r) => {
+    const rawIp = String(r.ip ?? "");
+    const rawJa4 = r.ja4 != null ? String(r.ja4) : "";
+    const sessionStart = String(r.session_start ?? body.start_time);
+    const sessionEnd = String(r.session_end ?? body.end_time);
+    const reqCount = Number(r.req_count ?? 0);
+    const reqs4xx = Number(r.reqs_4xx ?? 0);
+    const reqs5xx = Number(r.reqs_5xx ?? 0);
+    const flagged = Boolean(r.flagged);
+    const token = sealSessionToken({ ip: rawIp, ja4: rawJa4 || null, s: sessionStart, e: sessionEnd, svc: serviceId });
+    return {
+      ip: maskIps ? maskIp(rawIp) : rawIp,
+      ja4: rawJa4,
+      session_start: sessionStart,
+      session_end: sessionEnd,
+      req_count: reqCount,
+      streaming_reqs: Number(r.streaming_reqs ?? 0),
+      is_streaming: Number(r.streaming_reqs ?? 0) > 0,
+      edge_sid: maskIps ? "[redacted]" : r.edge_sid != null ? String(r.edge_sid) : "",
+      edge_count: Number(r.edge_count ?? 0),
+      shield_count: Number(r.shield_count ?? 0),
+      asn: r.asn != null ? Number(r.asn) : null,
+      country: r.country != null ? String(r.country) : "",
+      reqs_4xx: reqs4xx,
+      reqs_5xx: reqs5xx,
+      total_bytes: Number(r.total_bytes ?? 0),
+      median_rtt_ms: r.median_rtt_ms != null ? Number(r.median_rtt_ms) : null,
+      ua: r.ua != null ? String(r.ua) : "",
+      unique_urls: Number(r.unique_urls ?? 0),
+      flagged,
+      session_token: token,
+    };
+  });
+
+  await asnNamesReady;
+  const asnNames: Record<string, string> = {};
+  for (const s of sessions) {
+    if (s.asn != null && getCachedAsnName(s.asn)) asnNames[String(s.asn)] = formatAsnDisplayLabel(s.asn);
+  }
+  const elapsedMs = Math.max(0, Math.round(((typeof performance !== "undefined" ? performance.now() : Date.now()) - t0) * 100) / 100);
+  return {
+    status: 200,
+    body: {
+      sessions,
+      total,
+      total_scope: "full",
+      page,
+      limit,
+      has_rtt: activeFields.has("tcp_rtt") || activeFields.has("client_rtt_us"),
+      has_ja4: activeFields.has("ja4"),
+      has_edge: activeFields.has("edge"),
+      has_edge_sid: activeFields.has("edge_sid"),
+      has_cmcd: Array.from(activeFields).some((f) => f === "cmcd_sid" || f.startsWith("cmcd_")),
+      min_reqs_flag: minReqsFlag,
+      min_4xx_pct_flag: min4xxPctFlag,
+      asn_names: asnNames,
+      _is_cached: false,
+      _section_timings: [{ name: "sessions", duration_ms: elapsedMs }],
     },
   };
 }
@@ -1056,8 +1397,16 @@ export async function handleSessionsDetail(
   const timestampSql = ctx.availableColumns?.has("ts_ms")
     ? 'EPOCH_MS(CAST("ts_ms" AS BIGINT))'
     : 'EPOCH_MS(EPOCH_MS("timestamp"))';
+  const selectCols = ctx.availableColumns
+    ? SESSIONS_DETAIL_COLUMNS.filter((col) => ctx.availableColumns!.has(col))
+    : tableName === "requests"
+      ? [...SESSIONS_DETAIL_COLUMNS]
+      : null;
+  const projectionSql = selectCols
+    ? (selectCols.length > 0 ? selectCols.map((col) => `"${col}"`).join(", ") : '"timestamp"')
+    : "*";
   const sql = `
-    SELECT *
+    SELECT ${projectionSql}
     FROM ${tableName}
     WHERE ${ipWherePrefix}${timestampSql} >= EPOCH_MS(CAST(${Math.trunc(startMs)} AS BIGINT))
       AND ${timestampSql} <= EPOCH_MS(CAST(${Math.trunc(endMs)} AS BIGINT))${useJa4Only ? ` AND ${ja4Clause}` : ja4Clause}

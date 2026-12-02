@@ -24,7 +24,6 @@ import {
   DASHBOARD_SUMMARY_SPEC,
   resolveSummaryFromSlices,
   runDashboard,
-  searchFieldSummaries,
   searchFieldValues,
   type DashboardResult,
   type FileSource,
@@ -846,24 +845,18 @@ describe("summary readers", () => {
     const to = "2027-01-15T10:00:00Z";
     const hours = pick("hour", (e) => !e.early);
     const listed = await run(from, to, RAW, hours);
-    for (const search of [false, true]) {
-      const source = fixtureSource(
-        [page(RAW)],
-        BUFFERS,
-        { json: [], files: [] },
-        [page(hours)],
-      );
-      if (search) {
-        await searchFieldSummaries(source, { from, to, column: "host", query: "" });
-      } else {
-        const result = await runDashboard(source, { from, to });
-        expect(result.stats).toMatchObject({ summaryListing: "inline", summaryFiles: 2 });
-        expect(source.log.files.toSorted()).toEqual(listed.files.toSorted());
-      }
-      expect(source.log.summary).toBeUndefined();
-      expect(source.log.json).toHaveLength(1);
-      expect(new URL(source.log.json[0], "http://x").searchParams.get("summaries")).toBe("1");
-    }
+    const source = fixtureSource(
+      [page(RAW)],
+      BUFFERS,
+      { json: [], files: [] },
+      [page(hours)],
+    );
+    const result = await runDashboard(source, { from, to });
+    expect(result.stats).toMatchObject({ summaryListing: "inline", summaryFiles: 2 });
+    expect(source.log.files.toSorted()).toEqual(listed.files.toSorted());
+    expect(source.log.summary).toBeUndefined();
+    expect(source.log.json).toHaveLength(1);
+    expect(new URL(source.log.json[0], "http://x").searchParams.get("summaries")).toBe("1");
   });
 
   it("classifies summaries against filters and edgeOnly while respecting truncated fields", async () => {
@@ -1543,99 +1536,8 @@ describe("custom cards", () => {
   });
 });
 
-describe("summary field search", () => {
-  const search = async (
-    from: string,
-    to: string,
-    summaries: ManifestFile[],
-    column: "host" | "url",
-    query = "",
-    filters: DashboardFilter[] = [],
-  ) => {
-    const source = fixtureSource(
-      [page(RAW)],
-      BUFFERS,
-      { json: [], files: [] },
-      [page(summaries)],
-    );
-    const fast = await searchFieldSummaries(source, {
-      from,
-      to,
-      column,
-      query,
-      filters,
-    });
-    const exact = await searchFieldValues(fixtureSource([page(RAW)], BUFFERS), {
-      from,
-      to,
-      column,
-      query,
-      filters,
-    });
-    return { fast, exact, files: source.log.files };
-  };
-
-  it("answers an untruncated field exactly from hour bundles without raw reads", async () => {
-    const hours = pick("hour", (e) => !e.early);
-    const { fast, exact, files } = await search(
-      "2027-01-15T08:00:00Z",
-      "2027-01-15T10:00:00Z",
-      hours,
-      "host",
-      "EXAMPLE",
-    );
-    expect(exact.length).toBeGreaterThan(0);
-    expect(fast).toEqual({ entries: exact, partial: false });
-    expect(files).toEqual(hours.map((f) => f.key));
-  });
-
-  it("marks a field a bundle cut as partial with lower-bound counts", async () => {
-    const { fast, exact, files } = await search(
-      "2027-01-15T00:00:00Z",
-      "2027-01-16T00:00:00Z",
-      pick("day"),
-      "url",
-    );
-    expect(fast.partial).toBe(true);
-    expect(files).toEqual(pick("day").map((f) => f.key));
-    const exactCounts = new Map(exact.map((e) => [e.value, e.count]));
-    expect(fast.entries.length).toBeGreaterThan(0);
-    for (const entry of fast.entries) {
-      expect(entry.count).toBeLessThanOrEqual(
-        exactCounts.get(entry.value) ?? 0,
-      );
-    }
-  });
-
-  it("marks windows without a summary or cached rollup as partial without reading them", async () => {
-    const { fast, files } = await search(
-      "2027-01-15T08:07:00Z",
-      "2027-01-15T09:30:00Z",
-      pick(
-        "window",
-        (e) => e.start >= 1_800_000_900 && e.end <= HOUR_09 + 1800,
-      ),
-      "host",
-    );
-    expect(fast.partial).toBe(true);
-    expect(fast.entries.length).toBeGreaterThan(0);
-    expect(files.some((k) => RAW.some((f) => f.key === k))).toBe(false);
-  });
-
-  it("leaves searches with other filters to the exact scan", async () => {
-    const { fast, files } = await search(
-      "2027-01-15T08:00:00Z",
-      "2027-01-15T10:00:00Z",
-      pick("hour", (e) => !e.early),
-      "host",
-      "",
-      [{ mode: "include", field: "status", value: "200" }],
-    );
-    expect(fast).toEqual({ entries: [], partial: true });
-    expect(files).toEqual([]);
-  });
-
-  it("answers untruncated searchFieldValues from summaries and hits decodedSummaries warm cache", async () => {
+describe("summary field value search", () => {
+  it("answers untruncated searchFieldValues from summaries and hits shared rollup warm cache", async () => {
     const hours = pick("hour", (e) => !e.early);
     const from = "2027-01-15T08:00:00Z";
     const to = "2027-01-15T10:00:00Z";

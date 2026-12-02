@@ -32,7 +32,6 @@ import { canonicalSampleProb } from "./sampling";
 import {
   CARD_FIELDS,
   customFieldsKey,
-  decodeSummary,
   normalizeDashboardValue,
   groupByCovers,
   planCoarsestFirst,
@@ -49,9 +48,13 @@ import {
   type SummaryUse,
 } from "./summaries";
 import {
+  clearRollupQueryCache,
+  hasCachedSummaryRollup,
+  readDashboardSummaryViaRollup,
+} from "./rollup-query";
+import {
   defineSummarySpec,
   hasSummaryProjection,
-  readSummaryProjection,
   type SummarySpec,
 } from "./summary-projection";
 
@@ -78,19 +81,6 @@ const summarySpecForCount = (spec: SummarySpec, unbundledCount: number): Summary
   spec.wholeBelowBytes === undefined && unbundledCount > 8
     ? { ...spec, wholeBelowBytes: UNBUNDLED_SUMMARY_PROJECTION_BYTES }
     : spec;
-
-const readDashboardSummary = async (
-  source: FileSource,
-  file: ManifestFile,
-  signal?: AbortSignal,
-  spec = DASHBOARD_SUMMARY_SPEC,
-) => {
-  const read = await readSummaryProjection(source, file, spec, signal);
-  return {
-    ...read,
-    byteLength: read.parts.reduce((sum, part) => sum + part.byteLength, 0),
-  };
-};
 
 export type MinuteBucket = {
   t: number;
@@ -1305,14 +1295,7 @@ type Memo = {
 
 const MEMO_SCOPES = 2;
 const memos = new Map<string, Memo>();
-type CachedSummaryEntry = {
-  variant: string;
-  decoded: DecodedSummary;
-  byteLength: number;
-  fileSize?: number;
-};
 const summaryListings = new Map<string, Map<string, ManifestFile>>();
-const decodedSummaries = new Map<string, Map<string, CachedSummaryEntry>>();
 
 function setScopeEntry<V>(
   outer: Map<string, Map<string, V>>,
@@ -1338,7 +1321,7 @@ function setScopeEntry<V>(
 export function clearDashboardMemo(): void {
   memos.clear();
   summaryListings.clear();
-  decodedSummaries.clear();
+  clearRollupQueryCache();
 }
 
 /**
@@ -1689,7 +1672,6 @@ async function collectAggregator(
   const next = memo;
   const keptRows = { cached: 0, fetched: 0, rows: 0, bytes: 0, downloaded: 0, cachedBytes: 0 };
   const scopeListings = summaryListings.get(scope);
-  const scopeDecoded = decodedSummaries.get(scope);
   assertActive();
   if (next) {
     for (const meta of [...next.interior.values(), ...next.boundary.values()]) {
@@ -1722,7 +1704,8 @@ async function collectAggregator(
     for (const file of slicedListing ? [] : scopeListings!.values()) {
       assertActive();
       if (
-        scopeDecoded?.get(file.key)?.variant === variant ||
+        hasCachedSummaryRollup(source, file, DASHBOARD_SUMMARY_SPEC) ||
+        hasCachedSummaryRollup(source, file, DASHBOARD_FILTERED_SUMMARY_SPEC) ||
         (await hasSummaryProjection(source, file, DASHBOARD_SUMMARY_SPEC))
       ) {
         cachedSummaryFiles.push(file);
@@ -1748,50 +1731,27 @@ async function collectAggregator(
       const resolve = async (use: SummaryUse) => {
         let decoded: DecodedSummary | null = null;
         let summaryBytes = 0;
-        const mem = decodedSummaries.get(scope)?.get(use.file.key);
         let downloaded = 0;
-        if (
-          mem &&
-          mem.variant === variant &&
-          (!sliceable || mem.decoded.slices !== undefined) &&
-          mem.decoded.rollup.buckets.every(
-            (b) => b.t >= fromMs && b.t + MINUTE_MS <= toMs,
-          )
-        ) {
-          decoded = mem.decoded;
-          summaryBytes = mem.byteLength;
-        } else {
-          try {
-            const unbundledCount = [...uses.values()].filter((u) =>
-              isUnbundledSummaryFile(u.file.key),
-            ).length;
-            const read = await readDashboardSummary(
-              source,
-              use.file,
-              signal,
-              summarySpecForCount(baseSpec, unbundledCount),
-            );
-            assertActive();
-            summaryBytes = read.byteLength;
-            downloaded = read.cached ? 0 : read.downloadedBytes;
-            decoded = await decodeSummary(
-              read.parts,
-              fromMs,
-              toMs,
-              customFields,
-              { slices: sliceable },
-            );
-            assertActive();
-            if (decoded) {
-              setScopeEntry(decodedSummaries, scope, use.file.key, {
-                variant,
-                decoded,
-                byteLength: summaryBytes,
-              });
-            }
-          } catch {
-            assertActive();
-          }
+        try {
+          const unbundledCount = [...uses.values()].filter((u) =>
+            isUnbundledSummaryFile(u.file.key),
+          ).length;
+          const read = await readDashboardSummaryViaRollup(
+            source,
+            use.file,
+            summarySpecForCount(baseSpec, unbundledCount),
+            fromMs,
+            toMs,
+            customFields,
+            signal,
+            { slices: sliceable },
+          );
+          assertActive();
+          summaryBytes = read.byteLength;
+          downloaded = read.cached ? 0 : read.downloadedBytes;
+          decoded = read.decoded;
+        } catch {
+          assertActive();
         }
         assertActive();
         const fromSlices =
@@ -1912,30 +1872,21 @@ async function collectAggregator(
     async (key): Promise<GroupRead | null> => {
       const use = groupUses.get(key)!;
       assertActive();
-      const mem = decodedSummaries.get(scope)?.get(key);
-      if (
-        mem &&
-        mem.variant === variant &&
-        mem.decoded.rollup.buckets.every(
-          (b) => b.t >= fromMs && b.t + MINUTE_MS <= toMs,
-        )
-      ) {
-        return { use, decoded: mem.decoded, byteLength: mem.byteLength, downloaded: 0 };
-      }
       try {
-        const read = await readDashboardSummary(source, use.file, signal, groupSpec);
+        const read = await readDashboardSummaryViaRollup(
+          source,
+          use.file,
+          groupSpec,
+          fromMs,
+          toMs,
+          customFields,
+          signal,
+        );
         assertActive();
-        const decoded = await decodeSummary(read.parts, fromMs, toMs, customFields);
-        assertActive();
-        if (!decoded) return null;
-        setScopeEntry(decodedSummaries, scope, key, {
-          variant,
-          decoded,
-          byteLength: read.byteLength,
-        });
+        if (!read.decoded) return null;
         return {
           use,
-          decoded,
+          decoded: read.decoded,
           byteLength: read.byteLength,
           downloaded: read.cached ? 0 : read.downloadedBytes,
         };
@@ -2074,14 +2025,8 @@ async function collectAggregator(
   let toDecode = 0;
   const addPending = async (entry: Omit<PendingFile, "local" | "opfs">) => {
     assertActive();
-    const memSummary = entry.summary
-      ? decodedSummaries.get(scope)?.get(entry.file.key)
-      : undefined;
     const inMemory = Boolean(
-      memSummary &&
-        memSummary.variant === variant &&
-        (memSummary.fileSize === undefined ||
-          memSummary.fileSize === entry.file.size),
+      entry.summary && hasCachedSummaryRollup(source, entry.file, DASHBOARD_SUMMARY_SPEC),
     );
     const local = inMemory || Boolean(await source.hasFile?.(entry.file.key));
     assertActive();
@@ -2273,61 +2218,32 @@ async function collectAggregator(
     assertActive();
     let decoded: DecodedSummary | null = null;
     let summaryBytes = 0;
-    const mem = decodedSummaries.get(scope)?.get(summary.file.key);
-    if (
-      mem &&
-      mem.variant === variant &&
-      (mem.fileSize === undefined || mem.fileSize === summary.file.size) &&
-      mem.decoded.rollup.buckets.every(
-        (b) => b.t >= fromMs && b.t + MINUTE_MS <= toMs,
-      )
-    ) {
-      decoded = mem.decoded;
-      summaryBytes = mem.byteLength;
+    try {
+      const tailSpec = summarySpecForCount(
+        DASHBOARD_SUMMARY_SPEC,
+        summaryUses.filter((u) => isUnbundledSummaryFile(u.file.key)).length,
+      );
+      const read = await readDashboardSummaryViaRollup(
+        source,
+        summary.file,
+        tailSpec,
+        fromMs,
+        toMs,
+        customFields,
+        signal,
+      );
+      assertActive();
+      summaryBytes = read.byteLength;
       stats.bytes += summaryBytes;
-      countRead(true, summaryBytes);
-      stats.cached++;
-    } else {
-      try {
-        const tailSpec = summarySpecForCount(
-          DASHBOARD_SUMMARY_SPEC,
-          summaryUses.filter((u) => isUnbundledSummaryFile(u.file.key)).length,
-        );
-        const { parts, byteLength, cached, downloadedBytes, cdn } =
-          await readDashboardSummary(source, summary.file, signal, tailSpec);
-        assertActive();
-        stats.bytes += byteLength;
-        summaryBytes = byteLength;
-        countRead(cached, cached ? byteLength : downloadedBytes);
-        if (cached) stats.cached++;
-        else stats.fetched++;
-        if (isCdnHit(cdn)) stats.cdnHits++;
-        if (
-          mem &&
-          mem.variant === variant &&
-          mem.byteLength === byteLength &&
-          mem.decoded.rollup.buckets.every(
-            (b) => b.t >= fromMs && b.t + MINUTE_MS <= toMs,
-          )
-        ) {
-          decoded = mem.decoded;
-        } else {
-          decoded = await decodeSummary(parts, fromMs, toMs, customFields);
-          assertActive();
-        }
-      } catch {
-        assertActive();
-      }
+      countRead(read.cached, read.cached ? summaryBytes : read.downloadedBytes);
+      if (read.cached) stats.cached++;
+      else stats.fetched++;
+      if (isCdnHit(read.cdn)) stats.cdnHits++;
+      decoded = read.decoded;
+    } catch {
+      assertActive();
     }
     assertActive();
-    if (decoded) {
-      setScopeEntry(decodedSummaries, scope, summary.file.key, {
-        variant,
-        decoded,
-        byteLength: summaryBytes,
-        fileSize: summary.file.size,
-      });
-    }
     if (decoded && isSummaryUsableForFields(decoded)) {
       aggregator.mergeSummary(decoded);
       let rows = 0;
@@ -2949,135 +2865,6 @@ export async function searchFieldValues(
     options.query,
     options.limit ?? 100,
   );
-}
-
-/**
- * Answers a field search from converter summaries and cached rollups alone,
- * never raw Parquet. `partial` means a summary cut the field to its top
- * values, a window has neither, or other filters apply, so counts are lower
- * bounds and `searchFieldValues` must follow for the exact list.
- */
-export async function searchFieldSummaries(
-  source: FileSource,
-  options: SearchFieldOptions,
-): Promise<{ entries: { value: Scalar; count: number }[]; partial: boolean }> {
-  const { from, to, signal, column } = options;
-  const otherFilters = (options.filters ?? []).filter(
-    (f) => f.field !== column,
-  );
-  if (otherFilters.length > 0 || options.edgeOnly) {
-    return { entries: [], partial: true };
-  }
-  const generation = await getDuckDBEngine().beginRequest();
-  const assertActive = () => {
-    generation.assertCurrent();
-    signal?.throwIfAborted();
-  };
-  assertActive();
-  const fromMs = Date.parse(from);
-  const toMs = Date.parse(to);
-  const customFields = options.customFields ?? [];
-  const variant = customFieldsKey(customFields);
-  const scope = source.cacheScope ?? "default";
-  const manifest =
-    options.manifest ??
-    (await fetchManifest(
-      source.fetchJson,
-      from,
-      to,
-      signal,
-      undefined,
-      undefined,
-      toMs - fromMs >= SUMMARY_MIN_RANGE_MS,
-    ));
-  assertActive();
-  if (!manifest.complete) return { entries: [], partial: true };
-  let files = filesOverlapping(manifest.files, fromMs, toMs);
-  let summaryUses: SummaryUse[] = [];
-  if (toMs - fromMs >= SUMMARY_MIN_RANGE_MS) {
-    const listing =
-      manifest.summaryFiles &&
-      (!manifest.summaryRange ||
-        (manifest.summaryRange.from === from &&
-          manifest.summaryRange.to === to))
-        ? { files: manifest.summaryFiles, complete: true }
-        : await fetchManifest(
-            source.fetchJson,
-            from,
-            to,
-            signal,
-            undefined,
-            "summary",
-          ).catch(() => {
-            assertActive();
-            return null;
-          });
-    assertActive();
-    if (listing?.complete) {
-      const plan = planCoarsestFirst(files, listing.files, fromMs, toMs);
-      const used = new Set(plan.summaries.map((use) => use.file.key));
-      // A summary that fails marks the search partial, so grouped uses need no fallback.
-      const compacted = planCompactsFromWindows(
-        plan.raw,
-        listing.files.filter((file) => !used.has(file.key)),
-        fromMs,
-        toMs,
-      );
-      files = compacted.raw;
-      summaryUses = [...plan.summaries, ...compacted.summaries];
-    }
-  }
-  const aggregator = new Aggregator(from, to, [column]);
-  let partial = false;
-  for (const use of summaryUses) {
-    assertActive();
-    const mem = decodedSummaries.get(scope)?.get(use.file.key);
-    let decoded =
-      mem &&
-      mem.variant === variant &&
-      mem.decoded.rollup.buckets.every(
-        (b) => b.t >= fromMs && b.t + MINUTE_MS <= toMs,
-      )
-        ? mem.decoded
-        : null;
-    if (!decoded) {
-      try {
-        const read = await readDashboardSummary(source, use.file, signal);
-        assertActive();
-        decoded = await decodeSummary(read.parts, fromMs, toMs, customFields);
-        assertActive();
-        if (decoded) {
-          setScopeEntry(decodedSummaries, scope, use.file.key, {
-            variant,
-            decoded,
-            byteLength: read.byteLength,
-          });
-        }
-      } catch {
-        assertActive();
-      }
-    }
-    if (decoded) aggregator.mergeSummary(decoded);
-    else partial = true;
-  }
-  for (const file of files) {
-    assertActive();
-    const rollup = (await source.readRollup?.(file.key, variant)) ?? null;
-    assertActive();
-    if (rollup && isInteriorRollup(rollup, fromMs, toMs)) {
-      aggregator.mergeRollup(rollup);
-    } else {
-      partial = true;
-    }
-  }
-  return {
-    entries: aggregator.searchValues(
-      column,
-      options.query,
-      options.limit ?? 100,
-    ),
-    partial: partial || aggregator.isTruncated(column),
-  };
 }
 
 function sendBeacon(source: FileSource, stats: FetchStats): void {

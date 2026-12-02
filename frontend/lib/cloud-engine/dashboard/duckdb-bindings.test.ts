@@ -1077,4 +1077,52 @@ describe("bounded complete Parquet bindings", () => {
     ).toEqual([{ status: 200, ip: "203.0.113.42", client_ip: "203.0.113.42" }]);
     await engine.reset();
   });
+
+  it("evictUnpinned / dropReleased immediately drops released buffers while preserving pinned leases", async () => {
+    const dropped: string[] = [];
+    const engine = new DuckDBAnalyticalEngine({
+      backendFactory: async () => {
+        const backend = await createNodeBackend();
+        return {
+          ...backend,
+          dropFile: async (name) => {
+            dropped.push(name);
+            await backend.dropFile(name);
+          },
+        };
+      },
+    });
+    const weighted = (status: number, mb = 30) => {
+      const bytes = parquetFixture([{ timestamp: 1700000000000, status, cache: "HIT", resp_bytes: 1 }]);
+      Object.defineProperty(bytes, "byteLength", { value: mb * 1024 * 1024 });
+      return bytes;
+    };
+
+    const pinnedLease = engine.lease();
+    await pinnedLease.ingestFile("pinned", "pinned.parquet", weighted(200, 30));
+    const releasedLease = engine.lease();
+    await releasedLease.ingestFile("released", "released.parquet", weighted(201, 30));
+
+    // While both are held (60 MiB total), neither is evicted; once releasedLease.release() runs,
+    // evictUnpinned drops only the unpinned buffer and keeps the pinned lease readable.
+    releasedLease.release();
+    await engine.evictUnpinned();
+    expect(dropped).toHaveLength(1);
+    expect(engine.hasFile("released")).toBe(false);
+    expect(engine.hasFile("pinned")).toBe(true);
+    expect(await pinnedLease.readContext().executeSql("SELECT status FROM logs")).toEqual([{ status: 200 }]);
+
+    // After eviction, registering a 34 MiB file alongside the 30 MiB pinned file fits within 64 MiB.
+    const nextLease = engine.lease();
+    await nextLease.ingestFile("next", "next.parquet", weighted(202, 34));
+    expect(engine.hasFile("next")).toBe(true);
+
+    pinnedLease.release();
+    nextLease.release();
+    await engine.dropReleased();
+    expect(dropped).toHaveLength(3);
+    expect(engine.hasFile("pinned")).toBe(false);
+    expect(engine.hasFile("next")).toBe(false);
+    await engine.reset();
+  });
 });

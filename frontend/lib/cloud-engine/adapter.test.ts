@@ -13,7 +13,7 @@ import { resetComputeBillingCache } from "./usage/computeUsage";
 import * as ops from "./telemetry/client";
 import { CloudBudgetError, ensureCloudRange } from "./range-loader";
 import { cloudActiveLogFieldIds } from "./active-log-fields";
-import { insightScanColumns } from "./insight-scans";
+import { CACHE_COLLAPSE_COLUMNS, insightScanColumns } from "./insight-scans";
 import { NETWORK_SCAN_COLUMNS, networkScanColumns } from "./network";
 import { VALUE_SCAN_COLUMNS } from "./value";
 import { ASSETS_SCAN_COLUMNS } from "./assets";
@@ -27,6 +27,7 @@ import { securityFromRollup } from "./security-rollup";
 import { mergeRollups } from "./dashboard/rollup-query";
 import { resetCloudMetadataCache } from "./metadata-cache";
 import { SCORING_CORE_COLUMNS } from "./scoring-reads";
+import { rumWaterfallColumns } from "./rum-wire";
 import { useSessionRoleStore } from "@/stores/filterStore";
 
 vi.mock("./range-loader", async (importOriginal) => ({
@@ -1366,25 +1367,40 @@ describe("adapter.ts domain route dispatching", () => {
       expect(body).toMatchObject({ has_rtt: false, has_ja4: true });
     });
 
-    it("answers a selective filter that widens past the scan budget over the newest slice it could read", async () => {
+    it("streams chunked across the full range when a selective filter widens past a single-read budget", async () => {
       const message = "Cloud query range needs 80.0 MiB but the browser scan budget is 64.0 MiB; choose a shorter time range";
-      rangeOf((hours) => {
-        if (hours > 1) throw new CloudBudgetError(message, { unit: "bytes", needed: 80 * 1024 * 1024, limit: 64 * 1024 * 1024 });
-        return 0;
+      vi.mocked(ensureCloudRange).mockImplementation(async (from, to, _signal, _kinds, options) => {
+        const release = vi.fn();
+        loads.push({ from: String(from), to: String(to), columns: options?.projection?.columns, release });
+        const spanHours = (Date.parse(String(to)) - Date.parse(String(from))) / 3_600_000;
+        if (spanHours > 1) {
+          throw new CloudBudgetError(message, { unit: "bytes", needed: 80 * 1024 * 1024, limit: 64 * 1024 * 1024 });
+        }
+        return {
+          assertCurrent: () => {},
+          release,
+          getPresentColumns: async () => new Set<string>(),
+          getCustomColumnTypes: () => new Map(),
+          executeSql: async () => [],
+        } as unknown as DuckDBReadContext;
       });
       const res = await list({ flagged_only: true });
       expect(res?.status).toBe(200);
       const body = await res!.json();
       expect(body.sessions).toEqual([]);
-      expect(body.raw_window).toEqual({ data_from: "2026-11-05T23:45:00.000Z", data_through: "2026-11-06T00:00:00.000Z" });
-      expect(loads.map(({ from }) => from)).toEqual(["2026-11-05T23:15:00.000Z", "2026-11-05T22:30:00.000Z"]);
-      expect(loads[0].release).toHaveBeenCalledTimes(1);
+      expect(body.total_scope).toBe("full");
+      expect(body).not.toHaveProperty("raw_window");
+      expect(loads[0].from).toBe("2026-11-05T23:15:00.000Z");
+      expect(loads.some((load) => load.from === "2026-11-05T00:00:00Z")).toBe(true);
+      for (const load of loads) {
+        if (load.release.mock.calls.length > 0) expect(load.release).toHaveBeenCalledTimes(1);
+      }
     });
 
-    it("still refuses when even the newest slice is over budget", async () => {
+    it("still refuses when even the smallest chunk is over budget", async () => {
       rangeOf(() => { throw new CloudBudgetError("over", { unit: "files", needed: 300, limit: 256 }); });
       expect((await list())?.status).toBe(413);
-      expect(loads).toHaveLength(1);
+      expect(loads.length).toBeGreaterThanOrEqual(1);
     });
   });
 
@@ -1477,8 +1493,9 @@ describe("adapter.ts domain route dispatching", () => {
     // Availability needs only the log field settings, so it loads no range.
     expect(await options("/api/insight-availability")).toBeUndefined();
     expect(vi.mocked(cloudActiveLogFieldIds)).toHaveBeenCalled();
-    expect((await options("/api/insights/cache-collapse-detail", post({ url: "/a", window_size_hrs: 24, baseline_hours: 168 })))
-      ?.projection?.columns).toEqual(insightScanColumns([]));
+    const collapseOptions = await options("/api/insights/cache-collapse-detail", post({ url: "/a", window_size_hrs: 24, baseline_hours: 168 }));
+    expect(collapseOptions?.projection?.columns).toEqual([...CACHE_COLLAPSE_COLUMNS]);
+    expect(collapseOptions?.projection?.filters).toEqual([{ field: "url", mode: "include", values: ["/a"] }]);
     expect((await options("/api/insights", post({ window_size_hrs: 24, baseline_hours: 720 }, { "x-flp-cloud-prefetch": "1" })))
       ?.projection?.maxBytes).toBe(32 * 1024 * 1024);
     expect((await options("/api/security/aggregates", post({ sections: ["summary"] })))?.projection)
@@ -1571,35 +1588,50 @@ describe("adapter.ts domain route dispatching", () => {
     });
     afterEach(() => { vi.mocked(ensureCloudRange).mockReset().mockImplementation(async () => getDuckDBEngine().readContext()); });
 
-    it("answers exactly over the widest newest window that fits, and says which", async () => {
-      overAbove(5);
-      const res = await origin();
-      expect(res?.status).toBe(200);
-      expect(windows.map(([from]) => from)).toEqual([
-        "2026-11-05T00:00:00Z", "2026-11-05T08:00:00.000Z", "2026-11-05T20:00:00.000Z",
-      ]);
-      expect((await res!.json()).raw_window).toEqual({
-        data_from: "2026-11-05T20:00:00.000Z", data_through: "2026-11-06T00:00:00.000Z",
+    it("streams in bounded chunks over the full selected range with eviction between chunks and no raw_window", async () => {
+      const evictSpy = vi.spyOn(getDuckDBEngine(), "evictUnpinned");
+      const chunkSql: string[] = [];
+      vi.mocked(ensureCloudRange).mockImplementation(async (from, to) => {
+        windows.push([String(from), String(to)]);
+        if ((Date.parse(String(to)) - Date.parse(String(from))) / 3_600_000 > 6) {
+          throw new CloudBudgetError("over", { unit: "bytes", needed: 100 * MiB, limit: 64 * MiB });
+        }
+        return {
+          assertCurrent: () => {},
+          release: vi.fn(),
+          getPresentColumns: async () => new Set(["ts_ms", "ottfb", "ost", "status", "url"]),
+          getCustomColumnTypes: () => new Map(),
+          executeSql: async (text: string) => { chunkSql.push(text); return []; },
+        } as unknown as DuckDBReadContext;
       });
-      expect(sql.length).toBeGreaterThan(0);
-      for (const text of sql) {
-        expect(text).toContain(`"ts_ms" >= ${Date.parse("2026-11-05T20:00:00Z")}`);
-        expect(text).not.toContain(`"ts_ms" >= ${Date.parse("2026-11-05T00:00:00Z")}`);
+      try {
+        const res = await origin();
+        expect(res?.status).toBe(200);
+        expect(windows[0]).toEqual(["2026-11-05T00:00:00Z", "2026-11-06T00:00:00Z"]);
+        const succeeded = windows.slice(1).filter(([from, to]) => (Date.parse(to) - Date.parse(from)) / 3_600_000 <= 6);
+        expect(succeeded.length).toBeGreaterThanOrEqual(4);
+        expect(succeeded[0][0]).toBe("2026-11-05T00:00:00Z");
+        expect(succeeded.at(-1)?.[1]).toBe("2026-11-06T00:00:00Z");
+        expect(await res!.json()).not.toHaveProperty("raw_window");
+        expect(evictSpy).toHaveBeenCalledTimes(succeeded.length);
+        expect(chunkSql.length).toBeGreaterThan(0);
+      } finally {
+        evictSpy.mockRestore();
       }
     });
 
-    it("answers the whole range without a window note when it fits", async () => {
+    it("answers the whole range in a single pass when it fits", async () => {
       overAbove(48);
       const res = await origin();
       expect(windows).toHaveLength(1);
       expect(await res!.json()).not.toHaveProperty("raw_window");
     });
 
-    it("still refuses when even the newest hour is over budget", async () => {
-      overAbove(0.5);
+    it("still refuses with 413 when even minimum-sized chunks stay over budget", async () => {
+      overAbove(0);
       const res = await origin();
       expect(res?.status).toBe(413);
-      expect(windows.at(-1)?.[0]).toBe("2026-11-05T23:00:00.000Z");
+      expect(windows.length).toBeGreaterThan(1);
     });
 
     const overFilesAboveMinutes = (minutes: number) => vi.mocked(ensureCloudRange).mockImplementation(async (from, to) => {
@@ -1610,7 +1642,7 @@ describe("adapter.ts domain route dispatching", () => {
       return getDuckDBEngine().readContext();
     });
 
-    it("falls back to sub-hour windows for filtered /api/value/summary when 1h hits the file budget", async () => {
+    it("splits into sub-hour chunks for filtered /api/value/summary when 1h hits the file budget", async () => {
       overFilesAboveMinutes(15);
       const res = await handleCloudAnalyticalRequest(new Request("http://localhost/api/value/summary", {
         method: "POST",
@@ -1618,31 +1650,23 @@ describe("adapter.ts domain route dispatching", () => {
         body: JSON.stringify({
           sections: ["overview", "caching"],
           filters: { country: { mode: "include", values: ["US"] } },
-          start_time: "2026-11-05T00:00:00Z",
+          start_time: "2026-11-05T23:00:00Z",
           end_time: "2026-11-06T00:00:00Z",
         }),
       }));
       expect(res?.status).toBe(200);
-      expect(windows.map(([from]) => from)).toEqual([
-        "2026-11-05T00:00:00Z",
-        "2026-11-05T08:00:00.000Z",
-        "2026-11-05T20:00:00.000Z",
-        "2026-11-05T23:00:00.000Z",
-        "2026-11-05T23:45:00.000Z",
-      ]);
-      expect((await res!.json()).raw_window).toEqual({
-        data_from: "2026-11-05T23:45:00.000Z",
-        data_through: "2026-11-06T00:00:00.000Z",
-      });
+      const body = await res!.json();
+      expect(body).not.toHaveProperty("raw_window");
+      expect(windows.filter(([f, t]) => (Date.parse(t) - Date.parse(f)) / 60_000 <= 15).length).toBeGreaterThanOrEqual(4);
     });
 
-    it("falls back through 5m and 1m on file budget for /api/sessions and refuses with 413 if even 1m is over", async () => {
+    it("splits through sub-5m and 1m chunks on file budget for /api/sessions and refuses with 413 if even 1m is over", async () => {
       const sessions = () => handleCloudAnalyticalRequest(new Request("http://localhost/api/sessions", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           sort_by: "unique_urls",
-          start_time: "2026-11-05T00:00:00Z",
+          start_time: "2026-11-05T23:45:00Z",
           end_time: "2026-11-06T00:00:00Z",
         }),
       }));
@@ -1650,42 +1674,20 @@ describe("adapter.ts domain route dispatching", () => {
       overFilesAboveMinutes(5);
       const res5m = await sessions();
       expect(res5m?.status).toBe(200);
-      expect(windows.map(([from]) => from)).toEqual([
-        "2026-11-05T00:00:00Z",
-        "2026-11-05T08:00:00.000Z",
-        "2026-11-05T20:00:00.000Z",
-        "2026-11-05T23:00:00.000Z",
-        "2026-11-05T23:45:00.000Z",
-        "2026-11-05T23:55:00.000Z",
-      ]);
-      expect((await res5m!.json()).raw_window).toEqual({
-        data_from: "2026-11-05T23:55:00.000Z",
-        data_through: "2026-11-06T00:00:00.000Z",
-      });
+      expect(await res5m!.json()).not.toHaveProperty("raw_window");
+      expect(windows.some(([f, t]) => (Date.parse(t) - Date.parse(f)) / 60_000 <= 5)).toBe(true);
 
       windows.length = 0;
       overFilesAboveMinutes(1);
       const res1m = await sessions();
       expect(res1m?.status).toBe(200);
-      expect(windows.map(([from]) => from)).toEqual([
-        "2026-11-05T00:00:00Z",
-        "2026-11-05T08:00:00.000Z",
-        "2026-11-05T20:00:00.000Z",
-        "2026-11-05T23:00:00.000Z",
-        "2026-11-05T23:45:00.000Z",
-        "2026-11-05T23:55:00.000Z",
-        "2026-11-05T23:59:00.000Z",
-      ]);
-      expect((await res1m!.json()).raw_window).toEqual({
-        data_from: "2026-11-05T23:59:00.000Z",
-        data_through: "2026-11-06T00:00:00.000Z",
-      });
+      expect(await res1m!.json()).not.toHaveProperty("raw_window");
+      expect(windows.some(([f, t]) => (Date.parse(t) - Date.parse(f)) / 60_000 <= 1)).toBe(true);
 
       windows.length = 0;
-      overFilesAboveMinutes(0.5);
+      overFilesAboveMinutes(0);
       const res413 = await sessions();
       expect(res413?.status).toBe(413);
-      expect(windows.at(-1)?.[0]).toBe("2026-11-05T23:59:00.000Z");
     });
 
     it("budgets /origin projections like other projected scans", async () => {
@@ -1709,8 +1711,8 @@ describe("adapter.ts domain route dispatching", () => {
       ["POST", "/api/services/svc-1/rum/analytics", {}],
       ["POST", "/api/sessions", { sort_by: "unique_urls" }],
       ["GET", "/api/services/svc-1/scoring/analytics", null],
-    ] as const)("narrows %s %s to the widest newest window that fits rather than refusing", async (method, path, body) => {
-      overAbove(5);
+    ] as const)("streams %s %s across bounded chunks over the full range rather than narrowing or refusing", async (method, path, body) => {
+      overAbove(6);
       if (path.includes("/scoring/")) {
         vi.mocked(cloudActiveLogFieldIds).mockResolvedValueOnce(new Set(["edge_score"]))
           .mockResolvedValueOnce(new Set(["edge_score"]));
@@ -1721,29 +1723,27 @@ describe("adapter.ts domain route dispatching", () => {
       } : { method, headers: { "x-service-id": "svc-1" } }));
       expect(res?.status).toBe(200);
       expect(windows[0]?.[0]).toMatch(/^2026-11-05T00:00:00(?:\.000)?Z$/);
-      expect(windows.map(([from]) => from)).toContain("2026-11-05T20:00:00.000Z");
-      expect((await res!.json()).raw_window).toEqual({
-        data_from: "2026-11-05T20:00:00.000Z", data_through: "2026-11-06T00:00:00.000Z",
-      });
+      expect(windows.length).toBeGreaterThan(1);
+      expect(await res!.json()).not.toHaveProperty("raw_window");
     });
 
-    it("scans filtered /performance over the narrowed window only", async () => {
+    it("scans filtered /performance across all bounded chunks covering the full range", async () => {
       const perfSql: string[] = [];
       setPerformanceEngineClient({
         getAvailableColumns: async () => new Set(["ts_ms", "url", "asn", "ttl", "elapsed", "ottfb", "ottlb", "cache", "host"]),
         query: async (text) => { perfSql.push(text); return []; },
       });
-      overAbove(5);
+      overAbove(6);
       const res = await handleCloudAnalyticalRequest(new Request("http://localhost/api/performance/aggregates", {
         method: "POST", headers: { "content-type": "application/json" },
         body: JSON.stringify({ sections: ["waterfall"], filters: host,
           start_time: "2026-11-05T00:00:00Z", end_time: "2026-11-06T00:00:00Z" }),
       }));
       expect(res?.status).toBe(200);
-      expect(perfSql.length).toBeGreaterThan(0);
+      expect(await res!.json()).not.toHaveProperty("raw_window");
+      expect(perfSql.length).toBeGreaterThanOrEqual(4);
       for (const text of perfSql) {
-        expect(text).toContain(`"ts_ms" >= ${Date.parse("2026-11-05T20:00:00Z")}`);
-        expect(text).not.toContain(`"ts_ms" >= ${Date.parse("2026-11-05T00:00:00Z")}`);
+        expect(text).toContain(`"ts_ms" >= ${Date.parse("2026-11-05T00:00:00Z")}`);
       }
     });
 
@@ -5030,6 +5030,155 @@ describe("adapter.ts domain route dispatching", () => {
       expect(waterfallBody.found).toBe(true);
       expect(waterfallBody.waterfall.edge_sid).toBe("[redacted]");
       expect(JSON.stringify(waterfallBody)).not.toContain("sid-secret-wf");
+    } finally {
+      vi.mocked(ensureCloudRange).mockReset().mockImplementation(async () => getDuckDBEngine().readContext());
+    }
+  });
+
+  it("projects rumWaterfallColumns on /rum/waterfall and Dashboard RAW_CHART_METRICS columns on /dashboard/aggregates", async () => {
+    vi.mocked(ensureCloudRange).mockClear();
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const u = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url, "http://localhost");
+      if (u.pathname === "/api/files") {
+        return Response.json({ files: [], summary_files: [], next_cursor: null, complete: true });
+      }
+      return Response.json({ groups: [], fields: [], services: [{ service_id: "svc-1" }] });
+    }));
+    try {
+      await handleCloudAnalyticalRequest(new Request(
+        "http://localhost/api/services/svc-1/rum/waterfall?rid=rid-wf-proj&timestamp=2026-11-05T12:00:00Z",
+      ));
+      const wfCall = vi.mocked(ensureCloudRange).mock.calls.find((c) => c[3]?.includes("rum"));
+      expect(wfCall?.[4]?.projection?.columns).toEqual(rumWaterfallColumns(true));
+
+      vi.mocked(ensureCloudRange).mockClear();
+      await handleCloudAnalyticalRequest(new Request("http://localhost/api/dashboard/aggregates", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-service-id": "svc-1" },
+        body: JSON.stringify({
+          start_time: "2026-11-05T11:00:00Z",
+          end_time: "2026-11-05T12:00:00Z",
+          chart_metric: "p95_latency",
+          filters: { status: { mode: "include", values: ["200"] } },
+        }),
+      }));
+      const dashCall = vi.mocked(ensureCloudRange).mock.calls[0];
+      expect(dashCall?.[4]?.projection?.columns).toEqual(["timestamp", "ts_ms", "elapsed", "status"]);
+    } finally {
+      vi.mocked(ensureCloudRange).mockReset().mockImplementation(async () => getDuckDBEngine().readContext());
+    }
+  });
+
+  it("streams BubbleUp across the full target and baseline ranges without rawWindowFrom narrowing (P1-1)", async () => {
+    const calls: Array<[string, string]> = [];
+    vi.mocked(ensureCloudRange).mockImplementation(async (from, to) => {
+      calls.push([String(from), String(to)]);
+      if ((Date.parse(String(to)) - Date.parse(String(from))) / 3_600_000 > 6) {
+        throw new CloudBudgetError("over", { unit: "bytes", needed: 100 * 1024 * 1024, limit: 64 * 1024 * 1024 });
+      }
+      return {
+        assertCurrent: () => {},
+        release: vi.fn(),
+        getPresentColumns: async () => new Set(["ts_ms", "status", "url", "country", "elapsed"]),
+        getCustomColumnTypes: () => new Map(),
+        executeSql: async (sql: string) => {
+          if (sql.includes("AS n")) return [{ n: 10 }];
+          return [];
+        },
+      } as unknown as DuckDBReadContext;
+    });
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ groups: [], fields: [], services: [{ service_id: "svc-1" }] })));
+    try {
+      const res = await handleCloudAnalyticalRequest(new Request("http://localhost/api/dashboard/bubbleup", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-service-id": "svc-1" },
+        body: JSON.stringify({
+          start_time: "2026-11-05T18:00:00Z",
+          end_time: "2026-11-06T00:00:00Z",
+          baseline_start_time: "2026-11-05T00:00:00Z",
+          baseline_end_time: "2026-11-05T12:00:00Z",
+        }),
+      }));
+      expect(res?.status).toBe(200);
+      const body = await res!.json();
+      expect(body).not.toHaveProperty("raw_window");
+      expect(calls[0]).toEqual(["2026-11-05T00:00:00.000Z", "2026-11-06T00:00:00.000Z"]);
+      expect(calls.some(([f, t]) => f === "2026-11-05T00:00:00.000Z" && Date.parse(t) <= Date.parse("2026-11-05T12:00:00Z"))).toBe(true);
+      expect(calls.some(([, t]) => t === "2026-11-06T00:00:00.000Z")).toBe(true);
+    } finally {
+      vi.mocked(ensureCloudRange).mockReset().mockImplementation(async () => getDuckDBEngine().readContext());
+    }
+  });
+
+  it("surfaces errors and capped/partial flags instead of silently degrading (P1-4)", async () => {
+    const from = "2026-11-05T11:00:00.000Z";
+    const to = "2026-11-05T12:00:00.000Z";
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const u = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url, "http://localhost");
+      if (u.pathname === "/api/files" && u.searchParams.get("dataset") === "rum") {
+        return Response.json({
+          files: [{ key: "processed/rum/client_vitals/f1.parquet", start: from, end: to, size: 100 }],
+          next_cursor: null,
+          complete: true,
+        });
+      }
+      if (u.pathname === "/api/services") {
+        return Response.json({ services: [{ service_id: "svc-1", rum: { enabled: true }, active_log_field_ids: ["edge_score"] }] });
+      }
+      return Response.json({ groups: [], fields: [], latest_log_at: to });
+    }));
+
+    try {
+      // 1. RUM slowest tables: failure surfaces error instead of returning silent empty arrays.
+      vi.mocked(ensureCloudRange).mockRejectedValueOnce(new Error("boom-rum-ttlb"));
+      await expect(handleCloudAnalyticalRequest(new Request(
+        `http://localhost/api/services/svc-1/rum/analytics?start_time=${encodeURIComponent(from)}&end_time=${encodeURIComponent(to)}&resources_only=1`,
+      ))).rejects.toThrow("boom-rum-ttlb");
+
+      // 2. RUM slowest tables: 10k RID cap sets capped: true.
+      const manyRids = Array.from({ length: 10000 }, (_, i) => ({ rid: `rid-${i}` }));
+      vi.mocked(ensureCloudRange).mockImplementation(async (_f, _t, _s, kinds) => ({
+        assertCurrent: () => {},
+        release: vi.fn(),
+        getPresentColumns: async () => new Set<string>(),
+        getCustomColumnTypes: () => new Map(),
+        executeSql: async (sql: string) => {
+          if (kinds?.includes("rum") && sql.includes("MIN(ts_ms) AS min_ts")) return [{ min_ts: Date.parse(from), max_ts: Date.parse(to) }];
+          if (kinds?.includes("rum") && sql.includes("SELECT DISTINCT")) return manyRids;
+          if (kinds?.includes("request") && sql.includes("SELECT rid, AVG")) return [{ rid: "rid-0", edge_ms: 12, req_asn: 15169 }];
+          return [];
+        },
+      }) as unknown as DuckDBReadContext);
+      const cappedRes = await handleCloudAnalyticalRequest(new Request(
+        `http://localhost/api/services/svc-1/rum/analytics?start_time=${encodeURIComponent(from)}&end_time=${encodeURIComponent(to)}&resources_only=1`,
+      ));
+      expect(cappedRes?.status).toBe(200);
+      expect(await cappedRes!.json()).toMatchObject({ capped: true });
+
+      // 3. Scoring enrichment budget failure sets enrichment_partial: true instead of silently dropping clusters.
+      vi.mocked(cloudActiveLogFieldIds).mockResolvedValue(new Set(["edge_score"]));
+      vi.mocked(ensureCloudRange).mockImplementation(async (_f, _t, _s, _k, opts) => {
+        if (opts?.projection?.columns?.includes("ua")) {
+          throw new CloudBudgetError("enrichment-over-budget");
+        }
+        return {
+          assertCurrent: () => {},
+          release: vi.fn(),
+          getPresentColumns: async () => new Set(["ts_ms", "edge_score", "edge_sid", "edge_score_reason"]),
+          getCustomColumnTypes: () => new Map(),
+          executeSql: async (sql: string) => {
+            if (sql.includes("ORDER BY edge_score DESC")) {
+              return [{ timestamp: from, ts_ms: Date.parse(from), edge_sid: "sid-1", edge_score: 95, edge_score_l1: 1, edge_score_l2: 80, edge_cookie_compliance: "ok", edge_score_reason: "bad_bot" }];
+            }
+            return [];
+          },
+        } as unknown as DuckDBReadContext;
+      });
+      const scoringRes = await handleCloudAnalyticalRequest(new Request(
+        `http://localhost/api/services/svc-1/scoring/top-flagged?start_time=${encodeURIComponent(from)}&end_time=${encodeURIComponent(to)}`,
+      ));
+      expect(scoringRes?.status).toBe(200);
+      expect(await scoringRes!.json()).toMatchObject({ enrichment_partial: true });
     } finally {
       vi.mocked(ensureCloudRange).mockReset().mockImplementation(async () => getDuckDBEngine().readContext());
     }

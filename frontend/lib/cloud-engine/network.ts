@@ -6,6 +6,7 @@ import {
 } from "./dashboard/duckdb";
 import { QueryConsolidator } from "./dashboard/consolidator";
 import { buildM4TimeSeriesSql } from "./dashboard/m4";
+import { TDigest } from "./dashboard/tdigest";
 import type { FiltersPayload } from "@/types/api";
 import { cloudActiveLogFieldIds } from "./active-log-fields";
 import { buildOriginShieldingAnalysisSql, enrichShieldingRouteWithPopDistance } from "./origin";
@@ -1456,6 +1457,804 @@ async function queryNetworkBundleSections(params: NetworkQueryParams & { section
     sections.includes("transport") ? queryNetworkTransport(params) : null,
   ]);
   return networkBundle(network_health, network_quality, pop_health, transport);
+}
+
+export async function handleNetworkRequestChunked(
+  path: string,
+  params: NetworkQueryParams,
+  streamChunks: (onChunk: (read: DuckDBReadContext) => Promise<void>) => Promise<void>,
+) {
+  const isBundle = path.includes("/api/network/bundle") || (!path.includes("/api/network-health") && !path.includes("/api/network-quality") && !path.includes("/api/network/pop-health"));
+  const isHealth = path.includes("/api/network-health");
+  const isQuality = path.includes("/api/network-quality");
+  const isPopHealth = path.includes("/api/network/pop-health");
+  const sections = params.sections?.length ? params.sections : null;
+
+  const wantHealth = isHealth || (isBundle && (!sections || wantCore(sections) || wantShielding(sections)));
+  const wantHealthCore = isHealth ? wantCore(sections ?? undefined) : (isBundle && (!sections || wantCore(sections)));
+  const wantHealthShield = isHealth ? wantShielding(sections ?? undefined) : (isBundle && (!sections || wantShielding(sections)));
+  const wantQuality = isQuality || (isBundle && (!sections || sections.includes("quality")));
+  const wantPopHealth = isPopHealth || (isBundle && (!sections || sections.includes("pop_health"))) || (isHealth && !sections?.length);
+  const wantTransport = isBundle && (!sections || sections.includes("transport"));
+
+  const qParts = isQuality ? qualityParts(params.quality_parts) : null;
+  const { missingTcpFields, hasRtt } = (wantHealth || wantQuality) ? await detectMissingTcpFields(params) : { missingTcpFields: [], hasRtt: false };
+  const asnNamesReady = (wantHealthCore || wantQuality) ? loadAsnNames() : Promise.resolve();
+  const bucketSeconds = Math.max(1, Math.min(14400, Math.floor(params.bucket_seconds ?? 300)));
+  const bucketMs = bucketSeconds * 1000;
+  const topN = Math.max(1, Math.min(100, Math.floor(params.top_n ?? 30)));
+  const regionCountry = String(params.region_country ?? "US");
+  const regionCountrySql = duckSqlString(regionCountry);
+
+  // Health accumulators
+  type NetHealthAcc = {
+    reqs: number; rttSum: number; rttCount: number; plossSum: number; plossCount: number; errors5xx: number; rtt: TDigest;
+  };
+  const emptyHealthAcc = (): NetHealthAcc => ({ reqs: 0, rttSum: 0, rttCount: 0, plossSum: 0, plossCount: 0, errors5xx: 0, rtt: new TDigest() });
+  const hSummary = emptyHealthAcc();
+  const hCountries = new Map<string, NetHealthAcc>();
+  const hAsns = new Map<number, NetHealthAcc & { asName: string }>();
+  const hMetros = new Map<string, NetHealthAcc & { city: string; country: string }>();
+  const hAsnBuckets = new Map<string, { asn: number; bucket: string; reqs: number; plossSum: number; plossCount: number; errors5xx: number; rtt: TDigest }>();
+  const hCityBuckets = new Map<string, { country: string; city: string; bucket: string; latSum: number; lonSum: number; geoCnt: number; metroCode: number | null; reqs: number; plossSum: number; plossCount: number; errors5xx: number; rtt: TDigest }>();
+  const hShielding = new Map<string, { edgePop: string; shieldPop: string; requests: number; ovh: TDigest }>();
+  const hM4Points: Array<{ ts: number; val: number }> = [];
+
+  // Quality accumulators
+  let qReqs = 0; let qCwndSum = 0; let qCwndCnt = 0; let qRttSum = 0; let qRttCnt = 0;
+  let qRttvarAnySum = 0; let qRttvarAnyCnt = 0; let qRttvarClientSum = 0; let qRttvarClientCnt = 0;
+  let qPlossSum = 0; let qPlossCnt = 0; let qRetransCnt = 0; let qTpSum = 0; let qTpCnt = 0;
+  type QGroupAcc = { reqs: number; rttSum: number; rttCnt: number; rttvarSum: number; rttvarCnt: number; plossSum: number; plossCnt: number; cwndSum: number; cwndCnt: number };
+  const qCountries = new Map<string, QGroupAcc>();
+  const qAsns = new Map<number, QGroupAcc & { asName: string }>();
+  const qProtos = new Map<string, { reqs: number; rttSum: number; rttCnt: number }>();
+  const qPops = new Map<string, { reqs: number; rttSum: number; rttCnt: number }>();
+  const qRegions = new Map<string, { reqs: number; rttSum: number; rttCnt: number }>();
+  const qPartAsnClient = new Map<number, { rttvarSum: number; rttvarCnt: number; plossSum: number; plossCnt: number }>();
+  const qScatter: Record<string, unknown>[] = [];
+
+  // Pop health accumulators
+  const popMap = new Map<string, {
+    requests: number; errors: number; hits: number; bandwidthBytes: number;
+    plossSum: number; plossCount: number; errors5xx: number;
+    ttfb: TDigest; rtt: TDigest;
+  }>();
+
+  // Transport accumulators
+  let tTotal = 0; let tBandwidth = 0; let tRetrans = 0; let tPlossSum = 0; let tPlossCnt = 0;
+  let tDeliverySum = 0; let tDeliveryCnt = 0;
+  const tRtt = new TDigest();
+  const tProtos = new Map<string, number>();
+
+  const addDigest = (d: TDigest, r: Record<string, unknown>, prefix = "rtt") => {
+    const n = Number(r[`${prefix}_n`] ?? 0);
+    if (!Number.isFinite(n) || n <= 0) return;
+    const qs = r[`${prefix}_qs`] as unknown[] | undefined;
+    d.addQuantileSummary({
+      count: n,
+      min: r[`${prefix}_min`] != null ? Number(r[`${prefix}_min`]) : null,
+      p10: qs?.[0] != null ? Number(qs[0]) : null,
+      p25: qs?.[1] != null ? Number(qs[1]) : null,
+      p50: qs?.[2] != null ? Number(qs[2]) : null,
+      p75: qs?.[3] != null ? Number(qs[3]) : null,
+      p90: qs?.[4] != null ? Number(qs[4]) : null,
+      p95: qs?.[5] != null ? Number(qs[5]) : null,
+      p99: qs?.[6] != null ? Number(qs[6]) : null,
+      max: r[`${prefix}_max`] != null ? Number(r[`${prefix}_max`]) : null,
+    });
+  };
+
+  let shieldMissing: string[] = [];
+
+  await streamChunks(async (engine) => {
+    const chunkParams: NetworkQueryParams = { ...params, engine, customColumnTypes: engine.getCustomColumnTypes?.() };
+    const where = buildWhereClause(chunkParams);
+
+    if (wantHealthCore) {
+      const heatmap = !mapOnly(params.sections);
+      if (heatmap) {
+        const coreRows = await engine.executeSql<Record<string, unknown>>(
+          `WITH scoped AS (
+            SELECT
+              COALESCE(geo_country, country, 'Unknown') AS country_key,
+              COALESCE(client_asn, asn, 0)::BIGINT AS asn_key,
+              COALESCE(as_name, 'AS' || CAST(COALESCE(client_asn, asn, 0) AS VARCHAR)) AS as_name_key,
+              COALESCE(geo_city, city, 'Unknown') AS city_key,
+              COALESCE(client_rtt_us, client_tcpi_rtt, tcp_rtt, tcpi_rtt) AS rtt_us,
+              COALESCE(client_ploss, ploss) AS ploss_value,
+              status
+            FROM requests WHERE ${where}
+          )
+          SELECT
+            CASE WHEN GROUPING(country_key) = 1 AND GROUPING(asn_key) = 1 AND GROUPING(city_key) = 1 THEN 'summary'
+              WHEN GROUPING(asn_key) = 0 THEN 'asn'
+              WHEN GROUPING(city_key) = 0 THEN 'metro'
+              ELSE 'country' END AS grouping_set,
+            country_key, asn_key, as_name_key, city_key,
+            COUNT(*)::BIGINT AS reqs,
+            SUM(rtt_us)::DOUBLE AS rtt_sum, COUNT(rtt_us)::BIGINT AS rtt_n,
+            MIN(rtt_us)::DOUBLE AS rtt_min,
+            QUANTILE_CONT(rtt_us, [0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) AS rtt_qs,
+            MAX(rtt_us)::DOUBLE AS rtt_max,
+            SUM(ploss_value)::DOUBLE AS ploss_sum, COUNT(ploss_value)::BIGINT AS ploss_n,
+            (COUNT(*) FILTER (WHERE status >= 500 AND status < 600))::BIGINT AS errors_5xx
+          FROM scoped
+          GROUP BY GROUPING SETS ((), (country_key), (asn_key, as_name_key), (city_key, country_key))`,
+          [],
+          params.signal,
+        );
+        const mergeAcc = (target: NetHealthAcc, r: Record<string, unknown>) => {
+          target.reqs += Number(r.reqs ?? 0);
+          target.rttSum += Number(r.rtt_sum ?? 0);
+          target.rttCount += Number(r.rtt_n ?? 0);
+          target.plossSum += Number(r.ploss_sum ?? 0);
+          target.plossCount += Number(r.ploss_n ?? 0);
+          target.errors5xx += Number(r.errors_5xx ?? 0);
+          addDigest(target.rtt, r, "rtt");
+        };
+        for (const r of coreRows) {
+          if (r.grouping_set === "summary") mergeAcc(hSummary, r);
+          else if (r.grouping_set === "country") {
+            const c = String(r.country_key ?? "Unknown");
+            let entry = hCountries.get(c);
+            if (!entry) { entry = emptyHealthAcc(); hCountries.set(c, entry); }
+            mergeAcc(entry, r);
+          } else if (r.grouping_set === "asn") {
+            const a = Number(r.asn_key ?? 0);
+            if (a > 0) {
+              let entry = hAsns.get(a);
+              if (!entry) { entry = { ...emptyHealthAcc(), asName: String(r.as_name_key ?? `AS${a}`) }; hAsns.set(a, entry); }
+              mergeAcc(entry, r);
+            }
+          } else if (r.grouping_set === "metro") {
+            const city = String(r.city_key ?? "Unknown");
+            const country = String(r.country_key ?? "Unknown");
+            const k = `${city}\0${country}`;
+            let entry = hMetros.get(k);
+            if (!entry) { entry = { ...emptyHealthAcc(), city, country }; hMetros.set(k, entry); }
+            mergeAcc(entry, r);
+          }
+        }
+      }
+
+      const mapAsn = params.map_asn && params.map_asn !== "all" ? Number(params.map_asn) : null;
+      const mapAsnFilter = mapAsn !== null && Number.isFinite(mapAsn) ? Math.floor(mapAsn) : null;
+      const bucket = `(floor(ts_ms / ${bucketMs}) * ${bucketMs})::BIGINT`;
+      const bRows = await engine.executeSql<Record<string, unknown>>(`WITH scoped AS (
+          SELECT ${bucket} AS bucket_ms,
+            ${heatmap ? "COALESCE(client_asn, asn, 0)" : "0"} AS asn_key,
+            COALESCE(geo_city, city) AS city_key,
+            COALESCE(geo_country, country) AS country_key,
+            ${mapAsnFilter === null ? "1" : `CASE WHEN COALESCE(client_asn, asn, 0) = ${mapAsnFilter} THEN 1 END`} AS map_key,
+            lat, lon,
+            CASE WHEN TRY_CAST(metro AS BIGINT) > 0 THEN TRY_CAST(metro AS BIGINT) END AS metro_code,
+            COALESCE(client_rtt_us, client_tcpi_rtt, tcp_rtt, tcpi_rtt) AS rtt_us,
+            COALESCE(client_ploss, ploss) AS ploss_value,
+            status
+          FROM requests WHERE ${where}
+        )
+        SELECT GROUPING(asn_key) = 0 AS is_asn,
+          bucket_ms, asn_key AS asn, city_key AS city, country_key AS country, map_key,
+          SUM(lat) AS lat_sum, SUM(lon) AS lon_sum, COUNT(lat) AS geo_n,
+          MIN(metro_code) AS metro_code,
+          COUNT(*)::BIGINT AS reqs,
+          COUNT(rtt_us)::BIGINT AS rtt_n, MIN(rtt_us)::DOUBLE AS rtt_min,
+          QUANTILE_CONT(rtt_us, [0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) AS rtt_qs,
+          MAX(rtt_us)::DOUBLE AS rtt_max,
+          SUM(ploss_value) AS ploss_sum, COUNT(ploss_value) AS ploss_n,
+          (COUNT(*) FILTER (WHERE status >= 500))::BIGINT AS errors_5xx
+        FROM scoped
+        GROUP BY GROUPING SETS ((bucket_ms, asn_key), (bucket_ms, city_key, country_key, map_key))`, [], params.signal);
+
+      for (const r of bRows) {
+        const bIso = new Date(Number(r.bucket_ms)).toISOString();
+        if (r.is_asn && Number(r.asn ?? 0) > 0) {
+          const asn = Number(r.asn);
+          const k = `${asn}\0${bIso}`;
+          let entry = hAsnBuckets.get(k);
+          if (!entry) {
+            entry = { asn, bucket: bIso, reqs: 0, plossSum: 0, plossCount: 0, errors5xx: 0, rtt: new TDigest() };
+            hAsnBuckets.set(k, entry);
+          }
+          entry.reqs += Number(r.reqs ?? 0);
+          entry.plossSum += Number(r.ploss_sum ?? 0);
+          entry.plossCount += Number(r.ploss_n ?? 0);
+          entry.errors5xx += Number(r.errors_5xx ?? 0);
+          addDigest(entry.rtt, r, "rtt");
+        } else if (!r.is_asn && r.city != null && r.map_key != null && !isUnknownCity(String(r.city))) {
+          const city = String(r.city);
+          const country = String(r.country ?? "");
+          const k = `${country}\0${city}\0${bIso}`;
+          let entry = hCityBuckets.get(k);
+          if (!entry) {
+            entry = { country, city, bucket: bIso, latSum: 0, lonSum: 0, geoCnt: 0, metroCode: parseMetroCode(r.metro_code), reqs: 0, plossSum: 0, plossCount: 0, errors5xx: 0, rtt: new TDigest() };
+            hCityBuckets.set(k, entry);
+          }
+          entry.latSum += Number(r.lat_sum ?? 0);
+          entry.lonSum += Number(r.lon_sum ?? 0);
+          entry.geoCnt += Number(r.geo_n ?? 0);
+          entry.reqs += Number(r.reqs ?? 0);
+          entry.plossSum += Number(r.ploss_sum ?? 0);
+          entry.plossCount += Number(r.ploss_n ?? 0);
+          entry.errors5xx += Number(r.errors_5xx ?? 0);
+          addDigest(entry.rtt, r, "rtt");
+        }
+      }
+
+      if (params.width_px && params.width_px > 0 && hasRtt && heatmap) {
+        const parsedStart = params.start_time != null ? parseEpochMs(params.start_time) : undefined;
+        const parsedEnd = params.end_time != null ? parseEpochMs(params.end_time) : undefined;
+        const startMs = parsedStart ?? 0;
+        const endMs = parsedEnd ?? (Date.now() + 1);
+        const rttSource = `(SELECT ts_ms, COALESCE(client_rtt_us, client_tcpi_rtt, tcp_rtt, tcpi_rtt) / 1000.0 AS rtt_ms FROM requests WHERE ${where} AND COALESCE(client_rtt_us, client_tcpi_rtt, tcp_rtt, tcpi_rtt) IS NOT NULL)`;
+        const m4Rows = await engine.executeSql<Record<string, unknown>>(
+          buildM4TimeSeriesSql("ts_ms", "rtt_ms", startMs, endMs, params.width_px, rttSource),
+          [],
+          params.signal,
+        );
+        for (const r of m4Rows) hM4Points.push({ ts: Number(r.ts), val: roundTo(Number(r.val), 2) });
+      }
+    }
+
+    if (wantHealthShield) {
+      const enabled = await cloudActiveLogFieldIds(params.service_id, params.signal ?? new AbortController().signal);
+      const missing = ["edge", "rid", "prid", "pop"].filter((f) => !enabled.has(f));
+      if (!enabled.has("ottfb") && !enabled.has("ttfb")) missing.push("ttfb");
+      shieldMissing = missing;
+      if (!missing.length) {
+        const timeWhere = buildWhereClause({ start_time: params.start_time, end_time: params.end_time, service_id: params.service_id });
+        const ovhExpr = `((COALESCE(e."ottfb", e."ttfb" * 1000000.0) - COALESCE(s."ottfb", s."ttfb" * 1000000.0)) / 1000.0)`;
+        const sRows = await engine.executeSql<Record<string, unknown>>(`
+          WITH edge_logs AS (SELECT "rid", "pop", "ottfb", "ttfb" FROM requests WHERE ${where} AND "edge" = true),
+          shield_logs AS MATERIALIZED (SELECT "prid", "pop", "ottfb", "ttfb" FROM requests WHERE ${timeWhere} AND "edge" = false AND "prid" IS NOT NULL AND "prid" != '')
+          SELECT e."pop" AS edge_pop, s."pop" AS shield_pop, COUNT(*) AS requests,
+            COUNT(${ovhExpr}) AS ovh_n, MIN(${ovhExpr}) AS ovh_min,
+            QUANTILE_CONT(${ovhExpr}, [0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) AS ovh_qs,
+            MAX(${ovhExpr}) AS ovh_max
+          FROM edge_logs e INNER JOIN shield_logs s ON s."prid" = e."rid"
+          GROUP BY 1, 2`, [], params.signal);
+        for (const r of sRows) {
+          const ep = String(r.edge_pop ?? "").toUpperCase();
+          const sp = String(r.shield_pop ?? "").toUpperCase();
+          const k = `${ep}\0${sp}`;
+          let entry = hShielding.get(k);
+          if (!entry) { entry = { edgePop: ep, shieldPop: sp, requests: 0, ovh: new TDigest() }; hShielding.set(k, entry); }
+          entry.requests += Number(r.requests ?? 0);
+          addDigest(entry.ovh, r, "ovh");
+        }
+      }
+    }
+
+    if (wantQuality) {
+      if (qParts) {
+        const partial = await queryNetworkQualityParts(chunkParams, qParts);
+        if (partial.throughput?.avg_throughput_mbps != null) {
+          const cntRows = await engine.executeSql<{ n: number }>(`SELECT COUNT(*) AS n FROM requests WHERE ${where} AND COALESCE(time_elapsed_usec, elapsed) > 0`, [], params.signal);
+          const n = Number(cntRows[0]?.n ?? 0);
+          qTpSum += partial.throughput.avg_throughput_mbps * n;
+          qTpCnt += n;
+        }
+        for (const r of partial.region ?? []) {
+          const cur = qRegions.get(r.value) ?? { reqs: 0, rttSum: 0, rttCnt: 0 };
+          cur.reqs += r.reqs;
+          cur.rttSum += r.rtt_ms * 1000 * r.reqs;
+          cur.rttCnt += r.reqs;
+          qRegions.set(r.value, cur);
+        }
+        for (const a of partial.asn_client ?? []) {
+          const cur = qPartAsnClient.get(a.asn) ?? { rttvarSum: 0, rttvarCnt: 0, plossSum: 0, plossCnt: 0 };
+          if (a.avg_rttvar_us != null) { cur.rttvarSum += a.avg_rttvar_us; cur.rttvarCnt += 1; }
+          if (a.avg_ploss != null) { cur.plossSum += a.avg_ploss; cur.plossCnt += 1; }
+          qPartAsnClient.set(a.asn, cur);
+        }
+      } else {
+        const rows = await engine.executeSql<Record<string, unknown>>(`WITH scoped AS (
+            SELECT
+              COALESCE(geo_country, country, 'Unknown') AS country_key,
+              COALESCE(client_asn, asn, 0)::BIGINT AS asn_key,
+              COALESCE(as_name, 'AS' || CAST(COALESCE(client_asn, asn, 0) AS VARCHAR)) AS as_name_key,
+              COALESCE(protocol, proto, 'Other') AS proto_key,
+              COALESCE(fastly_pop, pop) AS pop_key,
+              CASE WHEN COALESCE(geo_country, country) = ${regionCountrySql} THEN COALESCE(geo_region, region, 'Unknown') END AS region_key,
+              COALESCE(client_rtt_us, client_tcpi_rtt, tcp_rtt, tcpi_rtt) AS rtt_us,
+              client_cwnd, client_tcpi_rttvar, COALESCE(client_ploss, ploss) AS ploss_value,
+              COALESCE(client_tcpi_rttvar, rtt_var, tcpi_rtt_var) AS rttvar_us,
+              COALESCE(client_tcpi_delta_retrans, retrans, 0) AS retrans_value,
+              CASE WHEN COALESCE(time_elapsed_usec, elapsed) > 0 THEN (COALESCE(resp_body_size, resp_bytes, 0) * 8.0) / COALESCE(time_elapsed_usec, elapsed) ELSE NULL END AS throughput_mbps
+            FROM requests WHERE ${where}
+          )
+          SELECT
+            CASE WHEN GROUPING(country_key) = 0 THEN 'region'
+              WHEN GROUPING(asn_key) = 0 THEN 'asn'
+              WHEN GROUPING(proto_key) = 0 THEN 'proto'
+              WHEN GROUPING(pop_key) = 0 THEN 'pop'
+              WHEN GROUPING(region_key) = 0 THEN 'region_country'
+              ELSE 'summary' END AS grouping_set,
+            country_key, asn_key, as_name_key, proto_key, pop_key, region_key,
+            COUNT(*)::BIGINT AS reqs,
+            SUM(client_cwnd)::DOUBLE AS cwnd_sum, COUNT(client_cwnd)::BIGINT AS cwnd_n,
+            SUM(rtt_us)::DOUBLE AS rtt_sum, COUNT(rtt_us)::BIGINT AS rtt_n,
+            SUM(rttvar_us)::DOUBLE AS any_rttvar_sum, COUNT(rttvar_us)::BIGINT AS any_rttvar_n,
+            SUM(client_tcpi_rttvar)::DOUBLE AS rttvar_sum, COUNT(client_tcpi_rttvar)::BIGINT AS rttvar_n,
+            SUM(ploss_value)::DOUBLE AS ploss_sum, COUNT(ploss_value)::BIGINT AS ploss_n,
+            (COUNT(*) FILTER (WHERE retrans_value > 0))::BIGINT AS retrans_n,
+            SUM(throughput_mbps)::DOUBLE AS tp_sum, COUNT(throughput_mbps)::BIGINT AS tp_n
+          FROM scoped
+          GROUP BY GROUPING SETS ((), (country_key), (asn_key, as_name_key), (proto_key), (pop_key), (region_key))`, [], params.signal);
+        for (const r of rows) {
+          if (r.grouping_set === "summary") {
+            qReqs += Number(r.reqs ?? 0);
+            qCwndSum += Number(r.cwnd_sum ?? 0); qCwndCnt += Number(r.cwnd_n ?? 0);
+            qRttSum += Number(r.rtt_sum ?? 0); qRttCnt += Number(r.rtt_n ?? 0);
+            qRttvarAnySum += Number(r.any_rttvar_sum ?? 0); qRttvarAnyCnt += Number(r.any_rttvar_n ?? 0);
+            qPlossSum += Number(r.ploss_sum ?? 0); qPlossCnt += Number(r.ploss_n ?? 0);
+            qRetransCnt += Number(r.retrans_n ?? 0);
+            qTpSum += Number(r.tp_sum ?? 0); qTpCnt += Number(r.tp_n ?? 0);
+          } else if (r.grouping_set === "region") {
+            const k = String(r.country_key ?? "Unknown");
+            const cur = qCountries.get(k) ?? { reqs: 0, rttSum: 0, rttCnt: 0, rttvarSum: 0, rttvarCnt: 0, plossSum: 0, plossCnt: 0, cwndSum: 0, cwndCnt: 0 };
+            cur.reqs += Number(r.reqs ?? 0);
+            cur.rttSum += Number(r.rtt_sum ?? 0); cur.rttCnt += Number(r.rtt_n ?? 0);
+            cur.rttvarSum += Number(r.rttvar_sum ?? 0); cur.rttvarCnt += Number(r.rttvar_n ?? 0);
+            cur.plossSum += Number(r.ploss_sum ?? 0); cur.plossCnt += Number(r.ploss_n ?? 0);
+            cur.cwndSum += Number(r.cwnd_sum ?? 0); cur.cwndCnt += Number(r.cwnd_n ?? 0);
+            qCountries.set(k, cur);
+          } else if (r.grouping_set === "asn") {
+            const a = Number(r.asn_key ?? 0);
+            if (a > 0) {
+              const cur = qAsns.get(a) ?? { asName: String(r.as_name_key ?? `AS${a}`), reqs: 0, rttSum: 0, rttCnt: 0, rttvarSum: 0, rttvarCnt: 0, plossSum: 0, plossCnt: 0, cwndSum: 0, cwndCnt: 0 };
+              cur.reqs += Number(r.reqs ?? 0);
+              cur.rttSum += Number(r.rtt_sum ?? 0); cur.rttCnt += Number(r.rtt_n ?? 0);
+              cur.rttvarSum += Number(r.rttvar_sum ?? 0); cur.rttvarCnt += Number(r.rttvar_n ?? 0);
+              cur.plossSum += Number(r.ploss_sum ?? 0); cur.plossCnt += Number(r.ploss_n ?? 0);
+              cur.cwndSum += Number(r.cwnd_sum ?? 0); cur.cwndCnt += Number(r.cwnd_n ?? 0);
+              qAsns.set(a, cur);
+            }
+          } else if (r.grouping_set === "proto") {
+            const k = String(r.proto_key ?? "Other");
+            const cur = qProtos.get(k) ?? { reqs: 0, rttSum: 0, rttCnt: 0 };
+            cur.reqs += Number(r.reqs ?? 0); cur.rttSum += Number(r.rtt_sum ?? 0); cur.rttCnt += Number(r.rtt_n ?? 0);
+            qProtos.set(k, cur);
+          } else if (r.grouping_set === "pop" && r.rtt_n && Number(r.rtt_n) > 0) {
+            const k = String(r.pop_key ?? "Unknown");
+            const cur = qPops.get(k) ?? { reqs: 0, rttSum: 0, rttCnt: 0 };
+            cur.reqs += Number(r.reqs ?? 0); cur.rttSum += Number(r.rtt_sum ?? 0); cur.rttCnt += Number(r.rtt_n ?? 0);
+            qPops.set(k, cur);
+          } else if (r.grouping_set === "region_country" && r.region_key != null && r.rtt_n && Number(r.rtt_n) > 0) {
+            const k = String(r.region_key);
+            const cur = qRegions.get(k) ?? { reqs: 0, rttSum: 0, rttCnt: 0 };
+            cur.reqs += Number(r.reqs ?? 0); cur.rttSum += Number(r.rtt_sum ?? 0); cur.rttCnt += Number(r.rtt_n ?? 0);
+            qRegions.set(k, cur);
+          }
+        }
+        if (qScatter.length < 2000) {
+          const sRows = await engine.executeSql<Record<string, unknown>>(`SELECT
+            ROUND(COALESCE(client_rtt_us, client_tcpi_rtt, tcp_rtt, tcpi_rtt) / 1000.0, 2) AS rtt_ms,
+            ROUND(COALESCE(ttfb_ms, ttfb * 1000.0), 2) AS ttfb_ms,
+            COALESCE(NULLIF(TRIM(COALESCE(cache_status, cache, '')), ''), 'UNKNOWN') AS cache FROM requests
+            WHERE ${where} AND COALESCE(client_rtt_us, client_tcpi_rtt, tcp_rtt, tcpi_rtt) IS NOT NULL
+              AND COALESCE(ttfb_ms, ttfb * 1000.0) IS NOT NULL LIMIT ${2000 - qScatter.length}`, [], params.signal);
+          qScatter.push(...sRows);
+        }
+      }
+    }
+
+    if (wantPopHealth) {
+      const rows = await engine.executeSql<Record<string, unknown>>(`SELECT
+        COALESCE(fastly_pop, pop, 'Unknown') AS pop,
+        COUNT(*)::BIGINT AS requests,
+        COUNT(*) FILTER (WHERE status >= 500) AS errors,
+        COUNT(*) FILTER (WHERE starts_with(UPPER(COALESCE(cache_status, cache)), 'HIT')) AS hits,
+        SUM(COALESCE(resp_body_size, resp_bytes, 0)) AS bandwidth_bytes,
+        COUNT(COALESCE(ttfb_ms, ttfb * 1000.0))::BIGINT AS ttfb_n,
+        MIN(COALESCE(ttfb_ms, ttfb * 1000.0))::DOUBLE AS ttfb_min,
+        QUANTILE_CONT(COALESCE(ttfb_ms, ttfb * 1000.0), [0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) AS ttfb_qs,
+        MAX(COALESCE(ttfb_ms, ttfb * 1000.0))::DOUBLE AS ttfb_max,
+        COUNT(COALESCE(client_rtt_us, client_tcpi_rtt, tcp_rtt, tcpi_rtt))::BIGINT AS rtt_n,
+        MIN(COALESCE(client_rtt_us, client_tcpi_rtt, tcp_rtt, tcpi_rtt))::DOUBLE AS rtt_min,
+        QUANTILE_CONT(COALESCE(client_rtt_us, client_tcpi_rtt, tcp_rtt, tcpi_rtt), [0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) AS rtt_qs,
+        MAX(COALESCE(client_rtt_us, client_tcpi_rtt, tcp_rtt, tcpi_rtt))::DOUBLE AS rtt_max,
+        SUM(client_ploss)::DOUBLE AS ploss_sum, COUNT(client_ploss)::BIGINT AS ploss_n,
+        (COUNT(*) FILTER (WHERE status >= 500 AND status < 600))::BIGINT AS errors_5xx
+      FROM requests WHERE ${where} GROUP BY 1`, [], params.signal);
+      for (const r of rows) {
+        const pop = String(r.pop ?? "Unknown");
+        let entry = popMap.get(pop);
+        if (!entry) {
+          entry = { requests: 0, errors: 0, hits: 0, bandwidthBytes: 0, plossSum: 0, plossCount: 0, errors5xx: 0, ttfb: new TDigest(), rtt: new TDigest() };
+          popMap.set(pop, entry);
+        }
+        entry.requests += Number(r.requests ?? 0);
+        entry.errors += Number(r.errors ?? 0);
+        entry.hits += Number(r.hits ?? 0);
+        entry.bandwidthBytes += Number(r.bandwidth_bytes ?? 0);
+        entry.plossSum += Number(r.ploss_sum ?? 0);
+        entry.plossCount += Number(r.ploss_n ?? 0);
+        entry.errors5xx += Number(r.errors_5xx ?? 0);
+        addDigest(entry.ttfb, r, "ttfb");
+        addDigest(entry.rtt, r, "rtt");
+      }
+    }
+
+    if (wantTransport) {
+      const rows = await engine.executeSql<Record<string, unknown>>(`WITH scoped AS (
+          SELECT COALESCE(proto, protocol, 'Unknown') AS protocol_key,
+            COALESCE(resp_body_size, resp_bytes, 0) AS bytes,
+            COALESCE(tcp_rtt, client_rtt_us, client_tcpi_rtt, tcpi_rtt) AS rtt_us,
+            COALESCE(client_ploss, ploss) AS ploss_value,
+            COALESCE(retrans, client_tcpi_delta_retrans) AS retrans_value,
+            COALESCE(delivery_rate, tcpi_delivery_rate) AS delivery_rate_value
+          FROM requests WHERE ${where}
+        )
+        SELECT GROUPING(protocol_key) = 0 AS is_protocol, protocol_key,
+          COUNT(*) AS total_requests, SUM(bytes) AS bandwidth_bytes,
+          COUNT(rtt_us) AS rtt_n, MIN(rtt_us) / 1000.0 AS rtt_min,
+          QUANTILE_CONT(rtt_us / 1000.0, [0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) AS rtt_qs,
+          MAX(rtt_us) / 1000.0 AS rtt_max,
+          COUNT(*) FILTER (WHERE retrans_value > 0) AS retrans_cnt,
+          SUM(ploss_value) AS ploss_sum, COUNT(ploss_value) AS ploss_n,
+          SUM(delivery_rate_value) AS deliv_sum, COUNT(delivery_rate_value) AS deliv_n
+        FROM scoped GROUP BY GROUPING SETS ((), (protocol_key))`, [], params.signal);
+      for (const r of rows) {
+        if (!r.is_protocol) {
+          tTotal += Number(r.total_requests ?? 0);
+          tBandwidth += Number(r.bandwidth_bytes ?? 0);
+          tRetrans += Number(r.retrans_cnt ?? 0);
+          tPlossSum += Number(r.ploss_sum ?? 0); tPlossCnt += Number(r.ploss_n ?? 0);
+          tDeliverySum += Number(r.deliv_sum ?? 0); tDeliveryCnt += Number(r.deliv_n ?? 0);
+          addDigest(tRtt, r, "rtt");
+        } else {
+          const p = String(r.protocol_key ?? "Unknown");
+          tProtos.set(p, (tProtos.get(p) ?? 0) + Number(r.total_requests ?? 0));
+        }
+      }
+    }
+  });
+
+  await asnNamesReady;
+
+  const finalizePopHealth = () => {
+    const popsRaw = [...popMap.entries()].sort((a, b) => b[1].requests - a[1].requests).slice(0, 200);
+    if (popsRaw.length === 0) return emptyPopHealth();
+    let elevatedCount = 0;
+    const pops = popsRaw.map(([pop, e]) => {
+      const p50Us = e.rtt.quantile(0.5);
+      const p95Us = e.rtt.quantile(0.95);
+      const p10Us = e.rtt.quantile(0.1);
+      const p50Ms = (p50Us ?? 0) / 1000;
+      const p95Ms = (p95Us ?? 0) / 1000;
+      const baselineMs = Math.max(0.1, (p10Us ?? 0) / 1000);
+      const isElevated = baselineMs > 0 && p50Ms > baselineMs * 1.5;
+      if (isElevated) elevatedCount++;
+      const avgPloss = e.plossCount > 0 ? e.plossSum / e.plossCount : 0;
+      const errorPct = e.requests > 0 ? (e.errors5xx * 100) / e.requests : 0;
+      return {
+        pop,
+        requests: e.requests,
+        errors: e.errors,
+        error_rate: errorPct,
+        bandwidth_bytes: e.bandwidthBytes,
+        cache_hit_rate: e.requests > 0 ? (e.hits * 100) / e.requests : 0,
+        p50_rtt_us: p50Us,
+        p95_ttfb_ms: e.ttfb.quantile(0.95),
+        p50_ms: roundTo(p50Ms, 2),
+        p95_ms: roundTo(p95Ms, 2),
+        baseline_p50_ms: roundTo(baselineMs, 2),
+        avg_ploss_pct: roundTo(avgPloss * 100, 2),
+        error_pct: roundTo(errorPct, 2),
+        is_elevated: isElevated,
+      };
+    });
+    return { data: pops, pops, by_pop: pops, elevated_count: elevatedCount, total_pops: pops.length };
+  };
+
+  const finalizeHealth = () => {
+    const shielding = wantHealthShield
+      ? (shieldMissing.length
+          ? { has_data: false, requires_fields: shieldMissing, rows: [], total_routes: 0, truncated: false }
+          : (() => {
+              const all = [...hShielding.values()].map((e) =>
+                enrichShieldingRouteWithPopDistance({
+                  edge_pop: e.edgePop,
+                  shield_pop: e.shieldPop,
+                  requests: e.requests,
+                  p50_ms: e.ovh.quantile(0.5),
+                  p95_ms: e.ovh.quantile(0.95),
+                  p99_ms: e.ovh.quantile(0.99),
+                }),
+              );
+              const byReqs = [...all].sort((a, b) => b.requests - a.requests).slice(0, params.top_n ?? 30);
+              const byOvh = [...all].sort((a, b) => (b.p50_ms ?? -Infinity) - (a.p50_ms ?? -Infinity)).slice(0, params.top_n ?? 30);
+              const kept = new Map<string, (typeof all)[number]>();
+              for (const r of [...byReqs, ...byOvh]) kept.set(`${r.edge_pop}\0${r.shield_pop}`, r);
+              const rows = [...kept.values()].sort((a, b) => b.requests - a.requests);
+              return { has_data: rows.length > 0, rows, total_routes: all.length, truncated: all.length > rows.length };
+            })())
+      : undefined;
+    if (!wantHealthCore) return { available: true, shielding_analysis: shielding };
+
+    const buckets = [...new Set([...[...hAsnBuckets.values()].map((b) => b.bucket), ...[...hCityBuckets.values()].map((b) => b.bucket)])].sort();
+    const bucketIndexes = new Map(buckets.map((v, i) => [v, i]));
+    const byAsnHeatmap = new Map<number, { asn: number; label: string; total_reqs: number; buckets: Record<string, unknown>[] }>();
+    for (const b of hAsnBuckets.values()) {
+      const entry = byAsnHeatmap.get(b.asn) ?? { asn: b.asn, label: formatAsnDisplayLabel(b.asn), total_reqs: 0, buckets: [] };
+      const rttMed = b.rtt.quantile(0.5);
+      const rttBase = b.rtt.quantile(0.1);
+      const avgPloss = b.plossCount > 0 ? b.plossSum / b.plossCount : null;
+      const errPct = b.reqs > 0 ? (b.errors5xx * 100) / b.reqs : 0;
+      entry.total_reqs += b.reqs;
+      entry.buckets.push({
+        reqs: b.reqs,
+        rtt_med_us: rttMed,
+        avg_ploss: avgPloss,
+        error_pct: errPct,
+        health_score: rttMed == null ? null : computeNetworkHealthScore(rttMed, Math.max(1, rttBase ?? 1), avgPloss ?? 0, errPct),
+        bucket: b.bucket,
+        bucket_idx: bucketIndexes.get(b.bucket),
+      });
+      byAsnHeatmap.set(b.asn, entry);
+    }
+    const cities: { name: string; lat: number | null; lon: number | null }[] = [];
+    const cityIndexes = new Map<string, number>();
+    const mapBucketsMap = new Map<string, { bucket: string; bucket_idx: number; cities: Record<string, unknown>[] }>();
+    for (const c of hCityBuckets.values()) {
+      const key = JSON.stringify([c.country, c.city]);
+      if (!cityIndexes.has(key)) {
+        cityIndexes.set(key, cities.length);
+        cities.push({ name: c.city, lat: c.geoCnt > 0 ? c.latSum / c.geoCnt : null, lon: c.geoCnt > 0 ? c.lonSum / c.geoCnt : null });
+      }
+      const rttMed = c.rtt.quantile(0.5);
+      const rttBase = c.rtt.quantile(0.1);
+      const avgPloss = c.plossCount > 0 ? c.plossSum / c.plossCount : null;
+      const errPct = c.reqs > 0 ? (c.errors5xx * 100) / c.reqs : 0;
+      const entry = mapBucketsMap.get(c.bucket) ?? { bucket: c.bucket, bucket_idx: bucketIndexes.get(c.bucket)!, cities: [] };
+      entry.cities.push({
+        reqs: c.reqs,
+        rtt_med_us: rttMed,
+        avg_ploss: avgPloss,
+        error_pct: errPct,
+        health_score: rttMed == null ? null : computeNetworkHealthScore(rttMed, Math.max(1, rttBase ?? 1), avgPloss ?? 0, errPct),
+        city_idx: cityIndexes.get(key),
+        country: c.country,
+        metro_code: c.metroCode,
+      });
+      mapBucketsMap.set(c.bucket, entry);
+    }
+    const bucketData = {
+      buckets,
+      cities,
+      map_buckets: [...mapBucketsMap.values()],
+      heatmap: mapOnly(params.sections) ? [] : [...byAsnHeatmap.values()].sort((a, b) => b.total_reqs - a.total_reqs).slice(0, topN),
+    };
+
+    if (mapOnly(params.sections)) {
+      return {
+        ...emptyNetworkHealth(missingTcpFields),
+        has_data: bucketData.buckets.length > 0,
+        ...bucketData,
+        shielding_analysis: shielding,
+      };
+    }
+
+    const totalRequests = hSummary.reqs;
+    if (totalRequests === 0) return emptyNetworkHealth(missingTcpFields);
+
+    const medRttUs = hSummary.rtt.quantile(0.5);
+    const baseRttUs = Math.max(1, hSummary.rtt.quantile(0.1) ?? medRttUs ?? 1);
+    const avgRttUs = hSummary.rttCount > 0 ? hSummary.rttSum / hSummary.rttCount : 0;
+    const avgPloss = hSummary.plossCount > 0 ? hSummary.plossSum / hSummary.plossCount : 0;
+    const errorPct = (hSummary.errors5xx * 100) / totalRequests;
+    const healthScore = medRttUs == null ? null : computeNetworkHealthScore(medRttUs, baseRttUs, avgPloss, errorPct);
+
+    const by_country = [...hCountries.entries()]
+      .sort((a, b) => b[1].reqs - a[1].reqs).slice(0, 100)
+      .map(([country, e]) => {
+        const med = e.rtt.quantile(0.5);
+        const base = Math.max(1, e.rtt.quantile(0.1) ?? med ?? 1);
+        const ploss = e.plossCount > 0 ? e.plossSum / e.plossCount : 0;
+        const err = e.reqs > 0 ? (e.errors5xx * 100) / e.reqs : 0;
+        return {
+          country, reqs: e.reqs, total_reqs: e.reqs,
+          rtt_med_us: roundTo(med ?? 0, 1), rtt_med_ms: roundTo((med ?? 0) / 1000, 2),
+          avg_ploss: roundTo(ploss, 4), avg_ploss_pct: roundTo(ploss <= 1 ? ploss * 100 : ploss, 2),
+          error_pct: roundTo(err, 2),
+          health_score: med == null ? null : computeNetworkHealthScore(med, base, ploss, err),
+        };
+      });
+
+    const by_asn = [...hAsns.entries()]
+      .sort((a, b) => b[1].reqs - a[1].reqs).slice(0, 100)
+      .map(([asn, e]) => {
+        const med = e.rtt.quantile(0.5);
+        const base = Math.max(1, e.rtt.quantile(0.1) ?? med ?? 1);
+        const p95 = e.rtt.quantile(0.95);
+        const p99 = e.rtt.quantile(0.99);
+        const ploss = e.plossCount > 0 ? e.plossSum / e.plossCount : 0;
+        const err = e.reqs > 0 ? (e.errors5xx * 100) / e.reqs : 0;
+        return {
+          asn, as_name: formatAsnDisplayLabel(asn, e.asName), reqs: e.reqs,
+          rtt_med_us: roundTo(med ?? 0, 1), rtt_med_ms: roundTo((med ?? 0) / 1000, 2),
+          p95_rtt_us: p95 == null ? null : roundTo(p95, 1),
+          p99_rtt_us: p99 == null ? null : roundTo(p99, 1),
+          avg_ploss: roundTo(ploss, 4), error_pct: roundTo(err, 2),
+          health_score: med == null ? null : computeNetworkHealthScore(med, base, ploss, err),
+        };
+      });
+
+    const scoredMetros: MetroRow[] = [...hMetros.values()]
+      .sort((a, b) => b.reqs - a.reqs).slice(0, 400)
+      .map((e) => {
+        const med = e.rtt.quantile(0.5);
+        const base = Math.max(1, e.rtt.quantile(0.1) ?? med ?? 1);
+        const ploss = e.plossCount > 0 ? e.plossSum / e.plossCount : 0;
+        const err = e.reqs > 0 ? (e.errors5xx * 100) / e.reqs : 0;
+        return {
+          city: e.city, country: e.country, raw_city: e.city, region: "", reqs: e.reqs, total_reqs: e.reqs,
+          rtt_med_us: roundTo(med ?? 0, 1), rtt_med_ms: roundTo((med ?? 0) / 1000, 2),
+          avg_ploss: roundTo(ploss, 4), avg_ploss_pct: roundTo(ploss <= 1 ? ploss * 100 : ploss, 2),
+          error_pct: roundTo(err, 2),
+          health_score: med == null ? null : computeNetworkHealthScore(med, base, ploss, err),
+        };
+      });
+    const metro_leaderboard = deduplicateMetroLeaderboard(scoredMetros).map((row) => ({
+      ...row, city: formatCityCountryLabel(String(row.raw_city ?? row.city ?? ""), String(row.country ?? "")),
+    }));
+    const heatmapByAsn = new Map<number, readonly Record<string, unknown>[]>(
+      bucketData.heatmap.map((entry) => [entry.asn, entry.buckets]),
+    );
+    const worstAsn = pickWorstSignificant(by_asn, totalRequests, (r) => r.as_name, (r) => r.asn);
+    const worstCountry = pickWorstSignificant(by_country, totalRequests, (r) => resolveCountryName(r.country), (r) => r.country);
+    const leaderboard = by_asn.slice(0, topN).map((row) => ({
+      ...row, label: row.as_name, total_reqs: row.reqs, health_score_now: row.health_score,
+      ...asnTrendFromBuckets(heatmapByAsn.get(row.asn), bucketData.buckets.length, bucketSeconds, row.health_score),
+    }));
+    const popHealth = params.sections?.length ? null : finalizePopHealth();
+    const timeseries = hM4Points
+      .sort((a, b) => a.ts - b.ts)
+      .map((pt) => ({ ts: pt.ts, timestamp: new Date(pt.ts).toISOString(), val: pt.val }));
+
+    return {
+      available: true,
+      has_data: true,
+      ...bucketData,
+      shielding_analysis: shielding,
+      has_metro: metro_leaderboard.length > 0,
+      leaderboard,
+      summary: {
+        total_requests: totalRequests, total_reqs: totalRequests,
+        global_health_score: computeGlobalHealthScoreFromLeaderboard(leaderboard, healthScore),
+        worst_asn: worstAsn ? { label: worstAsn.as_name, score: worstAsn.health_score } : null,
+        worst_country: worstCountry ? { label: resolveCountryName(worstCountry.country), score: worstCountry.health_score } : null,
+        avg_rtt_ms: roundTo(avgRttUs / 1000, 2),
+        median_rtt_ms: roundTo((medRttUs ?? 0) / 1000, 2),
+        p95_rtt_ms: roundTo((hSummary.rtt.quantile(0.95) ?? 0) / 1000, 2),
+        avg_ploss_pct: roundTo(avgPloss <= 1 ? avgPloss * 100 : avgPloss, 2),
+        health_score: healthScore,
+      },
+      timeseries,
+      by_country,
+      by_asn,
+      ...popHealth ? { by_pop: popHealth.by_pop } : {},
+      metro_leaderboard,
+      missing_tcp_fields: missingTcpFields,
+    };
+  };
+
+  const finalizeQuality = () => {
+    if (qParts) {
+      const out: NetworkQualityParts = {};
+      if (qParts.includes("throughput")) out.throughput = { avg_throughput_mbps: qTpCnt > 0 ? qTpSum / qTpCnt : null };
+      if (qParts.includes("region")) {
+        out.region = [...qRegions.entries()].sort((a, b) => b[1].reqs - a[1].reqs).map(([value, e]) => ({
+          value, rtt_ms: roundTo(e.rttSum / e.rttCnt / 1000, 2), reqs: e.reqs, label: value,
+        }));
+      }
+      if (qParts.includes("asn_client")) {
+        out.asn_client = [...qPartAsnClient.entries()].map(([asn, e]) => ({
+          asn,
+          avg_rttvar_us: e.rttvarCnt > 0 ? e.rttvarSum / e.rttvarCnt : null,
+          avg_ploss: e.plossCnt > 0 ? e.plossSum / e.plossCnt : null,
+        }));
+      }
+      return { quality_parts: out };
+    }
+    if (qReqs === 0) return { ...emptyNetworkQuality(missingTcpFields, regionCountry), available: hasRtt };
+    const by_region = [...qCountries.entries()]
+      .sort((a, b) => b[1].reqs - a[1].reqs).slice(0, 100)
+      .map(([region, e]) => ({
+        region, requests: e.reqs,
+        avg_rtt_ms: roundTo((e.rttCnt > 0 ? e.rttSum / e.rttCnt : 0) / 1000, 2),
+        avg_rttvar_ms: roundTo((e.rttvarCnt > 0 ? e.rttvarSum / e.rttvarCnt : 0) / 1000, 2),
+        avg_ploss_pct: roundTo((e.plossCnt > 0 ? e.plossSum / e.plossCnt : 0) * 100, 2),
+        avg_cwnd: roundTo(e.cwndCnt > 0 ? e.cwndSum / e.cwndCnt : 0, 1),
+      }));
+    const by_asn = [...qAsns.entries()]
+      .sort((a, b) => b[1].reqs - a[1].reqs).slice(0, 100)
+      .map(([asn, e]) => ({
+        asn, as_name: formatAsnDisplayLabel(asn, e.asName), requests: e.reqs,
+        avg_rtt_ms: roundTo((e.rttCnt > 0 ? e.rttSum / e.rttCnt : 0) / 1000, 2),
+        avg_rttvar_ms: roundTo((e.rttvarCnt > 0 ? e.rttvarSum / e.rttvarCnt : 0) / 1000, 2),
+        avg_ploss_pct: roundTo((e.plossCnt > 0 ? e.plossSum / e.plossCnt : 0) * 100, 2),
+        avg_cwnd: roundTo(e.cwndCnt > 0 ? e.cwndSum / e.cwndCnt : 0, 1),
+      }));
+    const protoMap = new Map<string, { requests: number; rttWeightedUs: number }>();
+    for (const b of PROTOCOL_BUCKETS) protoMap.set(b, { requests: 0, rttWeightedUs: 0 });
+    for (const [proto, e] of qProtos) {
+      const bucket = normalizeProtocolBucket(proto);
+      const cur = protoMap.get(bucket)!;
+      cur.requests += e.reqs;
+      cur.rttWeightedUs += e.rttCnt > 0 ? e.rttSum : 0;
+    }
+    const protocol_distribution = PROTOCOL_BUCKETS.map((protocol) => {
+      const entry = protoMap.get(protocol)!;
+      return {
+        protocol,
+        requests: entry.requests,
+        pct: qReqs > 0 ? roundTo((entry.requests * 100) / qReqs, 2) : 0,
+        avg_rtt_ms: entry.requests > 0 ? roundTo(entry.rttWeightedUs / entry.requests / 1000, 2) : 0,
+      };
+    });
+    const bar = (value: string, label: string, row: { avg_rtt_ms: number; requests: number }) => ({
+      value, label, rtt_ms: row.avg_rtt_ms, reqs: row.requests,
+    });
+    return {
+      available: hasRtt,
+      by_country: by_region.map((row) => bar(row.region, resolveCountryName(row.region), row)),
+      by_pop: [...qPops.entries()].sort((a, b) => b[1].reqs - a[1].reqs).map(([pop, e]) => ({
+        pop, rtt_ms: roundTo(e.rttSum / e.rttCnt / 1000, 2), reqs: e.reqs, value: pop, label: pop,
+      })),
+      countries: by_region.map((row) => row.region),
+      region_country: regionCountry,
+      summary: {
+        total_requests: qReqs,
+        avg_throughput_mbps: roundTo(qTpCnt > 0 ? qTpSum / qTpCnt : 0, 2),
+        avg_cwnd: roundTo(qCwndCnt > 0 ? qCwndSum / qCwndCnt : 0, 1),
+        avg_rtt_ms: roundTo((qRttCnt > 0 ? qRttSum / qRttCnt : 0) / 1000, 2),
+        avg_rttvar_ms: roundTo((qRttvarAnyCnt > 0 ? qRttvarAnySum / qRttvarAnyCnt : 0) / 1000, 2),
+        retrans_rate_pct: roundTo(qReqs > 0 ? (qRetransCnt * 100) / qReqs : 0, 2),
+      },
+      scatter: qScatter,
+      by_region: [...qRegions.entries()].sort((a, b) => b[1].reqs - a[1].reqs).map(([value, e]) => ({
+        value, rtt_ms: roundTo(e.rttSum / e.rttCnt / 1000, 2), reqs: e.reqs, label: value,
+      })),
+      by_asn: by_asn.map((row) => ({ ...row, ...bar(String(row.asn), row.as_name, row) })),
+      protocol_distribution,
+      missing_tcp_fields: missingTcpFields,
+    };
+  };
+
+  const finalizeTransport = () => {
+    const protocols = [...tProtos.entries()].sort((a, b) => b[1] - a[1]).map(([protocol, requests]) => ({ protocol, requests }));
+    const transportFields = ["tcp_rtt", "retrans", "ploss", "delivery_rate"] as const;
+    const p50 = tRtt.quantile(0.5);
+    const missingFields = Array.isArray(params.active_log_field_ids)
+      ? transportFields.filter((f) => !(new Set(params.active_log_field_ids)).has(f))
+      : (p50 == null ? ["tcp_rtt"] : []);
+    return {
+      total_requests: tTotal,
+      bandwidth_bytes: tBandwidth,
+      tcp_rtt_p50_ms: p50,
+      tcp_rtt_p90_ms: tRtt.quantile(0.9),
+      tcp_rtt_p95_ms: tRtt.quantile(0.95),
+      tcp_rtt_p99_ms: tRtt.quantile(0.99),
+      retrans_rate_pct: tTotal > 0 ? roundTo((tRetrans * 100) / tTotal, 2) : null,
+      packet_loss_pct: tPlossCnt > 0 ? (tPlossSum / tPlossCnt) * 100 : null,
+      delivery_rate_mbps: tDeliveryCnt > 0 ? (tDeliverySum / tDeliveryCnt) * 8 / 1_000_000 : null,
+      has_transport_data: Array.isArray(params.active_log_field_ids) ? missingFields.length < transportFields.length : tTotal > 0,
+      missing_fields: missingFields,
+      protocol_distribution: normalizeProtocolDistribution(protocols, tTotal),
+    };
+  };
+
+  if (isHealth) return finalizeHealth();
+  if (isQuality) return finalizeQuality();
+  if (isPopHealth) return finalizePopHealth();
+  return networkBundle(
+    wantHealth ? finalizeHealth() : null,
+    wantQuality ? finalizeQuality() : null,
+    wantPopHealth ? finalizePopHealth() : null,
+    wantTransport ? finalizeTransport() : null,
+  );
 }
 
 export async function handleNetworkRequest(

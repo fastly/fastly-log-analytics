@@ -2,6 +2,7 @@ import { sqlEscape } from "@/lib/sqlBuilder";
 import { getDuckDBEngine, type DuckDBColumnType, type DuckDBReadContext } from "./dashboard/duckdb";
 import { compileFiltersToSql } from "./dashboard/duckdb";
 import type { DashboardFilter } from "./dashboard/filters";
+import { TDigest } from "./dashboard/tdigest";
 import { cloudActiveLogFieldIds } from "./active-log-fields";
 import popCoordinatesJson from "../../../catalog_data/pop_locations.json";
 import type { components, Schema } from "@/types/api";
@@ -1025,6 +1026,417 @@ function jsonResp(payload: unknown, status = 200): Response {
     status,
     headers: { "content-type": "application/json" },
   });
+}
+
+function addSummaryToDigest(
+  digest: TDigest,
+  row: OriginSqlRow,
+  prefix: string,
+  countKey = `${prefix}_n`,
+): void {
+  const n = Number(row[countKey] ?? 0);
+  if (!Number.isFinite(n) || n <= 0) return;
+  const qs = row[`${prefix}_qs`] as unknown[] | undefined;
+  digest.addQuantileSummary({
+    count: n,
+    min: row[`${prefix}_min`] != null ? Number(row[`${prefix}_min`]) : null,
+    p10: qs?.[0] != null ? Number(qs[0]) : null,
+    p25: qs?.[1] != null ? Number(qs[1]) : null,
+    p50: qs?.[2] != null ? Number(qs[2]) : null,
+    p75: qs?.[3] != null ? Number(qs[3]) : null,
+    p90: qs?.[4] != null ? Number(qs[4]) : null,
+    p95: qs?.[5] != null ? Number(qs[5]) : null,
+    p99: qs?.[6] != null ? Number(qs[6]) : null,
+    max: row[`${prefix}_max`] != null ? Number(row[`${prefix}_max`]) : null,
+  });
+}
+
+export async function queryOriginAggregatesChunked(
+  body: Parameters<typeof queryOriginAggregates>[0] = {},
+  streamChunks: (onChunk: (read: DuckDBReadContext) => Promise<void>) => Promise<void>,
+  signal?: AbortSignal,
+): Promise<OriginAggregatesResponse> {
+  const wanted = body.sections ? new Set(body.sections) : null;
+  const want = (s: OriginSectionName) => !wanted || wanted.has(s);
+
+  let anySummaryRows = 0;
+  let totalMisses = 0;
+  let totalPasses = 0;
+  let ost5xx = 0;
+  let ostTotal = 0;
+  const ottfbDigest = new TDigest();
+  const ottlbDigest = new TDigest();
+  const overheadDigest = new TDigest();
+  const obytesDigest = new TDigest();
+
+  const tsMap = new Map<string, { ts: string; edge: boolean | null | undefined; missCount: number; digest: TDigest }>();
+  const urlMap = new Map<string, { requests: number; digest: TDigest }>();
+  const statusMap = new Map<number, number>();
+  const pathMap = new Map<string, { edge: boolean | null; requests: number; digest: TDigest }>();
+  const popMap = new Map<string, { requests: number; digest: TDigest }>();
+  const ipMap = new Map<string, { requests: number; ost5xx: number; ostTotal: number; digest: TDigest }>();
+
+  const metric = body.timeseries_metric ?? "ttfb";
+  const percentile = body.timeseries_percentile ?? "p95";
+  const bucketMinutes = Math.max(1, Math.trunc(body.bucket_minutes ?? 5));
+  const minUrlReqs = Math.max(1, Math.trunc(body.slow_urls_min_requests ?? body.min_requests ?? 50));
+  const slowUrlsLimit = Math.max(1, Math.min(100, Math.trunc(body.slow_urls_limit ?? 20)));
+  const popLimit = Math.max(1, Math.min(100, Math.trunc(body.pop_latency_limit ?? 30)));
+  const ipLimit = Math.max(1, Math.min(100, Math.trunc(body.ip_health_limit ?? 30)));
+  const ipMinReqs = Math.max(1, Math.trunc(body.min_requests ?? 10));
+  let requiresGroupC = false;
+  if (want("pop_latency")) {
+    const activeFields = await cloudActiveLogFieldIds(
+      body.service_id,
+      signal ?? new AbortController().signal,
+    );
+    requiresGroupC = !activeFields.has("edge");
+  }
+
+  await streamChunks(async (read) => {
+    const executor = createDefaultOriginExecutor(read);
+    const table = executor.tableName ?? "requests";
+    const actualCols = await executor.getColumns!(table, signal);
+    if (actualCols.size === 0 || !originLatencyUsExpr(actualCols, null)) return;
+    const { where } = buildWhereClause(body, actualCols, executor.getCustomColumnTypes?.() ?? new Map());
+    const latVal = originLatencyUsExpr(actualCols) ?? "NULL";
+
+    if (want("summary")) {
+      const hasCache = actualCols.has("cache");
+      const hasOttlb = actualCols.has("ottlb");
+      const hasElapsed = actualCols.has("elapsed");
+      const hasOst = actualCols.has("ost");
+      const hasObytes = actualCols.has("obytes");
+      const rows = await executor.query(`
+        SELECT
+          COUNT(*) AS n,
+          ${hasCache ? `COUNT(*) FILTER (WHERE starts_with("cache", 'MISS'))` : "0"} AS total_misses,
+          ${hasCache ? `COUNT(*) FILTER (WHERE starts_with("cache", 'PASS'))` : "0"} AS total_passes,
+          ${hasOst ? `COUNT(*) FILTER (WHERE "ost" >= 500 AND "ost" < 600)` : "0"} AS ost_5xx,
+          ${hasOst ? `COUNT(*) FILTER (WHERE "ost" IS NOT NULL)` : "0"} AS ost_total,
+          COUNT(${latVal}) AS ottfb_n, MIN(${latVal}) / 1000.0 AS ottfb_min,
+          QUANTILE_CONT((${latVal}) / 1000.0, [0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) AS ottfb_qs,
+          MAX(${latVal}) / 1000.0 AS ottfb_max,
+          ${hasOttlb ? `COUNT("ottlb") AS ottlb_n, MIN("ottlb") / 1000.0 AS ottlb_min, QUANTILE_CONT("ottlb" / 1000.0, [0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) AS ottlb_qs, MAX("ottlb") / 1000.0 AS ottlb_max` : "0 AS ottlb_n"},
+          ${hasElapsed && hasOttlb ? `COUNT("elapsed" - "ottlb") AS ovh_n, MIN("elapsed" - "ottlb") / 1000.0 AS ovh_min, QUANTILE_CONT(("elapsed" - "ottlb") / 1000.0, [0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) AS ovh_qs, MAX("elapsed" - "ottlb") / 1000.0 AS ovh_max` : "0 AS ovh_n"},
+          ${hasObytes ? `COUNT("obytes") AS ob_n, MIN("obytes") AS ob_min, QUANTILE_CONT("obytes", [0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) AS ob_qs, MAX("obytes") AS ob_max` : "0 AS ob_n"}
+        FROM ${table}
+        WHERE ${where} AND (${latVal} IS NOT NULL)
+      `, signal);
+      const r = rows[0];
+      if (r && Number(r.n ?? 0) > 0) {
+        anySummaryRows += Number(r.n);
+        totalMisses += intOrZero(r.total_misses);
+        totalPasses += intOrZero(r.total_passes);
+        ost5xx += intOrZero(r.ost_5xx);
+        ostTotal += intOrZero(r.ost_total);
+        addSummaryToDigest(ottfbDigest, r, "ottfb");
+        addSummaryToDigest(ottlbDigest, r, "ottlb");
+        addSummaryToDigest(overheadDigest, r, "ovh");
+        addSummaryToDigest(obytesDigest, r, "ob");
+      }
+    }
+
+    if (want("timeseries")) {
+      const splitByLeg = Boolean(body.split_by_leg && actualCols.has("edge"));
+      const tsLatExpr = metric === "ttlb" ? (actualCols.has("ottlb") ? '"ottlb"' : null) : originLatencyUsExpr(actualCols, null);
+      if (tsLatExpr) {
+        const tsExpr = 'EPOCH_MS(CAST("ts_ms" AS BIGINT))';
+        const edgeCol = splitByLeg ? `, "edge"` : "";
+        const cacheExpr = actualCols.has("cache")
+          ? `UPPER(COALESCE(CAST("cache" AS VARCHAR), ''))`
+          : actualCols.has("cache_status")
+            ? `UPPER(COALESCE(CAST("cache_status" AS VARCHAR), ''))`
+            : null;
+        const missExpr = cacheExpr ? `COUNT(*) FILTER (WHERE ${cacheExpr} LIKE 'MISS%')` : "0";
+        const rows = await executor.query(`
+          SELECT
+            time_bucket(INTERVAL '${bucketMinutes} minutes', ${tsExpr}) AS ts,
+            ${missExpr} AS miss_count,
+            COUNT(${tsLatExpr}) AS lat_n,
+            MIN(${tsLatExpr}) / 1000.0 AS lat_min,
+            QUANTILE_CONT((${tsLatExpr}) / 1000.0, [0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) AS lat_qs,
+            MAX(${tsLatExpr}) / 1000.0 AS lat_max
+            ${edgeCol}
+          FROM ${table}
+          WHERE ${where} AND (${tsLatExpr} IS NOT NULL)
+          GROUP BY ts ${edgeCol}
+        `, signal);
+        for (const r of rows) {
+          const rawTs = r.ts;
+          const iso = rawTs instanceof Date ? rawTs.toISOString() : typeof rawTs === "number" ? new Date(rawTs).toISOString() : String(rawTs ?? "");
+          const edgeVal = splitByLeg || r.edge !== undefined ? (r.edge == null ? null : Boolean(r.edge)) : undefined;
+          const k = `${iso}\0${String(edgeVal)}`;
+          let entry = tsMap.get(k);
+          if (!entry) {
+            entry = { ts: iso, edge: edgeVal, missCount: 0, digest: new TDigest() };
+            tsMap.set(k, entry);
+          }
+          entry.missCount += intOrZero(r.miss_count);
+          addSummaryToDigest(entry.digest, r, "lat");
+        }
+      }
+    }
+
+    if (want("slow_urls") && actualCols.has("url")) {
+      const rows = await executor.query(`
+        SELECT "url", COUNT(*) AS n,
+          MIN(${latVal}) / 1000.0 AS lat_min,
+          QUANTILE_CONT((${latVal}) / 1000.0, [0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) AS lat_qs,
+          MAX(${latVal}) / 1000.0 AS lat_max
+        FROM ${table}
+        WHERE ${where} AND (${latVal} IS NOT NULL) AND "url" IS NOT NULL AND "url" != ''
+        GROUP BY "url"
+      `, signal);
+      for (const r of rows) {
+        const u = String(r.url ?? "");
+        let entry = urlMap.get(u);
+        if (!entry) {
+          entry = { requests: 0, digest: new TDigest() };
+          urlMap.set(u, entry);
+        }
+        entry.requests += intOrZero(r.n);
+        addSummaryToDigest(entry.digest, r, "lat", "n");
+      }
+    }
+
+    if (want("status_codes") && actualCols.has("ost")) {
+      const rows = await executor.query(`
+        SELECT CASE WHEN "ost" BETWEEN 100 AND 599 THEN "ost" ELSE -1 END AS status, COUNT(*) AS count
+        FROM ${table} WHERE ${where} AND "ost" IS NOT NULL GROUP BY 1
+      `, signal);
+      for (const r of rows) {
+        const s = intOrZero(r.status);
+        statusMap.set(s, (statusMap.get(s) ?? 0) + intOrZero(r.count));
+      }
+    }
+
+    if (want("path_breakdown") && actualCols.has("edge")) {
+      const rows = await executor.query(`
+        SELECT "edge", COUNT(*) AS n,
+          MIN(${latVal}) / 1000.0 AS lat_min,
+          QUANTILE_CONT((${latVal}) / 1000.0, [0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) AS lat_qs,
+          MAX(${latVal}) / 1000.0 AS lat_max
+        FROM ${table} WHERE ${where} AND (${latVal} IS NOT NULL) GROUP BY "edge"
+      `, signal);
+      for (const r of rows) {
+        const eVal = r.edge == null ? null : Boolean(r.edge);
+        const k = String(eVal);
+        let entry = pathMap.get(k);
+        if (!entry) {
+          entry = { edge: eVal, requests: 0, digest: new TDigest() };
+          pathMap.set(k, entry);
+        }
+        entry.requests += intOrZero(r.n);
+        addSummaryToDigest(entry.digest, r, "lat", "n");
+      }
+    }
+
+    if (want("pop_latency") && actualCols.has("pop")) {
+      const rows = await executor.query(`
+        SELECT "pop", COUNT(*) AS n,
+          MIN(${latVal}) / 1000.0 AS lat_min,
+          QUANTILE_CONT((${latVal}) / 1000.0, [0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) AS lat_qs,
+          MAX(${latVal}) / 1000.0 AS lat_max
+        FROM ${table} WHERE ${where} AND (${latVal} IS NOT NULL) AND "pop" IS NOT NULL AND "pop" != '' GROUP BY "pop"
+      `, signal);
+      for (const r of rows) {
+        const p = String(r.pop ?? "");
+        let entry = popMap.get(p);
+        if (!entry) {
+          entry = { requests: 0, digest: new TDigest() };
+          popMap.set(p, entry);
+        }
+        entry.requests += intOrZero(r.n);
+        addSummaryToDigest(entry.digest, r, "lat", "n");
+      }
+    }
+
+    if (want("ip_health") && actualCols.has("oip") && actualCols.has("ost")) {
+      const rows = await executor.query(`
+        SELECT "oip", COUNT(*) AS n,
+          COUNT(*) FILTER (WHERE "ost" >= 500 AND "ost" < 600) AS ost_5xx,
+          COUNT(${latVal}) AS lat_n,
+          MIN(${latVal}) / 1000.0 AS lat_min,
+          QUANTILE_CONT((${latVal}) / 1000.0, [0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) AS lat_qs,
+          MAX(${latVal}) / 1000.0 AS lat_max
+        FROM ${table}
+        WHERE ${where} AND "oip" IS NOT NULL AND "oip" != '' AND "oip" != '-' AND "ost" IS NOT NULL
+        GROUP BY "oip"
+      `, signal);
+      for (const r of rows) {
+        const ip = String(r.oip ?? "");
+        let entry = ipMap.get(ip);
+        if (!entry) {
+          entry = { requests: 0, ost5xx: 0, ostTotal: 0, digest: new TDigest() };
+          ipMap.set(ip, entry);
+        }
+        entry.requests += intOrZero(r.n);
+        entry.ost5xx += intOrZero(r.ost_5xx);
+        entry.ostTotal += intOrZero(r.n);
+        addSummaryToDigest(entry.digest, r, "lat");
+      }
+    }
+  });
+
+  const out = emptyOriginAggregates();
+  if (want("summary") && anySummaryRows > 0 && ottfbDigest.count() > 0) {
+    out.summary = {
+      has_data: true,
+      total_misses: totalMisses,
+      total_passes: totalPasses,
+      ottfb_p50_ms: optFloat(ottfbDigest.quantile(0.5), 2),
+      ottfb_p75_ms: optFloat(ottfbDigest.quantile(0.75), 2),
+      ottfb_p95_ms: optFloat(ottfbDigest.quantile(0.95), 2),
+      ottfb_p99_ms: optFloat(ottfbDigest.quantile(0.99), 2),
+      ottlb_p50_ms: optFloat(ottlbDigest.quantile(0.5), 2),
+      ottlb_p95_ms: optFloat(ottlbDigest.quantile(0.95), 2),
+      cdn_overhead_p50_ms: optFloat(overheadDigest.quantile(0.5), 2),
+      origin_error_rate: ostTotal > 0 ? optFloat(ost5xx / ostTotal, 4) : null,
+      obytes_p50: optFloat(obytesDigest.quantile(0.5), 1),
+    };
+  }
+  if (want("timeseries") && tsMap.size > 0) {
+    const pctVal = percentile === "p50" ? 0.5 : percentile === "p99" ? 0.99 : 0.95;
+    const series = [...tsMap.values()]
+      .sort((a, b) => a.ts.localeCompare(b.ts))
+      .map((entry) => {
+        const pt: OriginTimeseriesPoint = {
+          time: entry.ts,
+          miss_count: entry.missCount,
+          value: optFloat(entry.digest.quantile(pctVal), 2),
+        };
+        if (entry.edge !== undefined) pt.edge = entry.edge;
+        return pt;
+      });
+    out.timeseries = { has_data: series.length > 0, series };
+  }
+  if (want("slow_urls")) {
+    const rows = [...urlMap.entries()]
+      .filter(([, entry]) => entry.requests >= minUrlReqs)
+      .map(([url, entry]) => ({
+        url,
+        requests: entry.requests,
+        p50_ms: optFloat(entry.digest.quantile(0.5), 2),
+        p95_ms: optFloat(entry.digest.quantile(0.95), 2),
+        p99_ms: optFloat(entry.digest.quantile(0.99), 2),
+      }))
+      .sort((a, b) => (b.p95_ms ?? -Infinity) - (a.p95_ms ?? -Infinity))
+      .slice(0, slowUrlsLimit);
+    out.slow_urls = { has_data: rows.length > 0, rows };
+  }
+  if (want("status_codes") && statusMap.size > 0) {
+    const total = [...statusMap.values()].reduce((a, b) => a + b, 0);
+    const rows = [...statusMap.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .map(([status, count]) => ({ status, count, pct: total > 0 ? optFloat((count * 100) / total, 2) : 0 }));
+    out.status_codes = { has_data: rows.length > 0, rows };
+  }
+  if (want("path_breakdown") && pathMap.size > 0) {
+    const rows = [...pathMap.values()].map((entry) => ({
+      edge: entry.edge,
+      requests: entry.requests,
+      p50_ms: optFloat(entry.digest.quantile(0.5), 2),
+      p95_ms: optFloat(entry.digest.quantile(0.95), 2),
+    }));
+    out.path_breakdown = {
+      has_data: rows.length > 0,
+      shielding_detected: rows.some((r) => r.edge === false),
+      rows,
+    };
+  }
+  if (want("pop_latency")) {
+    if (popMap.size === 0) {
+      out.pop_latency = { has_data: false, requires_group_c: requiresGroupC, median_p95_ms: 0, rows: [] };
+    } else {
+      const rows = [...popMap.entries()]
+        .map(([pop, entry]) => ({
+          pop,
+          requests: entry.requests,
+          p50_ms: optFloat(entry.digest.quantile(0.5), 2),
+          p95_ms: optFloat(entry.digest.quantile(0.95), 2),
+        }))
+        .sort((a, b) => (b.p95_ms ?? -Infinity) - (a.p95_ms ?? -Infinity))
+        .slice(0, popLimit);
+      out.pop_latency = shapeOriginPopLatencyRows(rows, { requiresGroupC });
+    }
+  }
+  if (want("ip_health")) {
+    const rows = [...ipMap.entries()]
+      .filter(([, entry]) => entry.requests >= ipMinReqs)
+      .map(([oip, entry]) => ({
+        oip,
+        requests: entry.requests,
+        p50_ms: optFloat(entry.digest.quantile(0.5), 2),
+        p95_ms: optFloat(entry.digest.quantile(0.95), 2),
+        error_pct: entry.ostTotal > 0 ? optFloat((entry.ost5xx * 100) / entry.ostTotal, 1) : 0,
+      }))
+      .sort((a, b) => (b.p95_ms ?? -Infinity) - (a.p95_ms ?? -Infinity) || (b.error_pct ?? 0) - (a.error_pct ?? 0))
+      .slice(0, ipLimit);
+    out.ip_health = { has_data: rows.length > 0, rows };
+  }
+  out.has_data = Boolean(
+    out.summary.has_data ||
+      out.timeseries.has_data ||
+      out.slow_urls.has_data ||
+      out.status_codes.has_data ||
+      out.path_breakdown.has_data ||
+      out.pop_latency.has_data ||
+      out.ip_health.has_data,
+  );
+  return out;
+}
+
+export async function handleOriginRequestChunked(
+  request: Request,
+  streamChunks: (onChunk: (read: DuckDBReadContext) => Promise<void>) => Promise<void>,
+  pathArg?: string,
+  urlArg?: URL,
+): Promise<Response | null> {
+  const url = urlArg ?? new URL(request.url, "http://localhost");
+  const pathname = pathArg ?? url.pathname;
+  const method = (request.method || "GET").toUpperCase();
+  if (!pathname.startsWith("/api/origin/") || (method !== "POST" && method !== "GET")) return null;
+  const body =
+    method === "POST"
+      ? ((await request.clone().json().catch(() => ({}))) as Record<string, unknown>)
+      : {};
+  if (pathname === "/api/origin/aggregates") {
+    return jsonResp(await queryOriginAggregatesChunked(body, streamChunks, request.signal));
+  }
+  if (pathname === "/api/origin/timeseries") {
+    const res = await queryOriginAggregatesChunked(
+      {
+        ...body,
+        timeseries_metric:
+          (body.metric as "ttfb" | "ttlb" | undefined) ??
+          (body.timeseries_metric as "ttfb" | "ttlb" | undefined) ??
+          "ttfb",
+        timeseries_percentile:
+          (body.percentile as "p50" | "p95" | "p99" | undefined) ??
+          (body.timeseries_percentile as "p50" | "p95" | "p99" | undefined) ??
+          "p95",
+        sections: ["timeseries"],
+      },
+      streamChunks,
+      request.signal,
+    );
+    return jsonResp(res.timeseries);
+  }
+  if (pathname === "/api/origin/slow-urls") {
+    const res = await queryOriginAggregatesChunked(
+      {
+        ...body,
+        slow_urls_limit: Number(body.limit ?? body.slow_urls_limit ?? 20),
+        slow_urls_min_requests: Number(body.min_requests ?? body.slow_urls_min_requests ?? 50),
+        sections: ["slow_urls"],
+      },
+      streamChunks,
+      request.signal,
+    );
+    return jsonResp(res.slow_urls);
+  }
+  return null;
 }
 
 export async function handleOriginRequest(

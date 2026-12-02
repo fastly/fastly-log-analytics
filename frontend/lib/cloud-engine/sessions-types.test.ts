@@ -19,8 +19,8 @@ describe("Cloud session response type parity", () => {
     >().toEqualTypeOf<keyof CloudSessionExtensions>();
   });
 
-  it("limits Cloud session responses to the named raw-window extension", () => {
-    expectTypeOf<keyof CloudSessionsResponseExtensions>().toEqualTypeOf<"raw_window">();
+  it("limits Cloud session responses to the named extensions", () => {
+    expectTypeOf<keyof CloudSessionsResponseExtensions>().toEqualTypeOf<"raw_window" | "total_scope">();
     expectTypeOf<
       ExtraKeys<SessionsListResponse, Schema<"SessionsResponse">>
     >().toEqualTypeOf<keyof CloudSessionsResponseExtensions>();

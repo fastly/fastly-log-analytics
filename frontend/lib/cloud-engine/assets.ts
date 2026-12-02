@@ -540,6 +540,205 @@ export function assetsScanColumns(filters: unknown, _sections?: unknown): string
   return [...new Set([...columns, ...fields])];
 }
 
+export async function queryAssetsAggregatesChunked(
+  params: AssetsQueryParams,
+  streamChunks: (onChunk: (read: DuckDBReadContext) => Promise<void>) => Promise<void>,
+) {
+  const sections = Array.isArray(params.sections) && params.sections.length ? params.sections : null;
+  const want = (section: AssetsSection) => !sections || sections.includes(section);
+  const dimMap = new Map<string, DimRowInput>();
+  const largeMap = new Map<string, {
+    url: string; asset_type: string; content_encoding: string;
+    requests: number; status: number; total_bytes: number;
+  }>();
+  const lowTtlMap = new Map<string, {
+    url: string; asset_type: string; requests: number; ttl_sum: number;
+  }>();
+
+  await streamChunks(async (read) => {
+    const chunkParams: AssetsQueryParams = {
+      ...params,
+      engine: read,
+      customColumnTypes: read.getCustomColumnTypes?.(),
+    };
+    const where = buildAssetsWhere(chunkParams);
+    if (want("summary")) {
+      const rows = await read.executeSql<DimRowInput>(
+        `${DERIVED_ASSET_CTE}
+        SELECT
+          derived_asset_type AS asset_type,
+          norm_cache_status AS cache_status,
+          norm_encoding AS content_encoding,
+          is_compressed,
+          is_compressible,
+          COUNT(*)::BIGINT AS requests,
+          COALESCE(SUM(body_bytes), 0)::BIGINT AS total_bytes,
+          COALESCE(SUM(norm_ttfb_ms), 0)::DOUBLE AS sum_ttfb,
+          COALESCE(SUM(norm_origin_ms), 0)::DOUBLE AS sum_origin_ms,
+          (COUNT(*) FILTER (WHERE norm_origin_ms > 0))::BIGINT AS origin_Count
+        FROM enriched
+        WHERE ${where}
+        GROUP BY 1, 2, 3, 4, 5`,
+        [],
+        params.signal,
+      );
+      for (const r of rows) {
+        const key = JSON.stringify([
+          r.asset_type ?? null, r.cache_status ?? null, r.content_encoding ?? null,
+          r.is_compressed ?? 0, r.is_compressible ?? 0,
+        ]);
+        const cur = dimMap.get(key);
+        if (!cur) {
+          dimMap.set(key, { ...r });
+        } else {
+          cur.requests = Number(cur.requests ?? 0) + Number(r.requests ?? 0);
+          cur.total_bytes = Number(cur.total_bytes ?? 0) + Number(r.total_bytes ?? 0);
+          cur.sum_ttfb = Number(cur.sum_ttfb ?? 0) + Number(r.sum_ttfb ?? 0);
+          cur.sum_origin_ms = Number(cur.sum_origin_ms ?? 0) + Number(r.sum_origin_ms ?? 0);
+          cur.origin_Count = Number(cur.origin_Count ?? 0) + Number(r.origin_Count ?? 0);
+        }
+      }
+    }
+    if (want("large_uncompressed_assets")) {
+      const rows = await read.executeSql<Record<string, unknown>>(
+        `${DERIVED_ASSET_CTE}
+        SELECT
+          norm_url AS url,
+          ANY_VALUE(derived_asset_type) AS asset_type,
+          ANY_VALUE(norm_encoding) AS content_encoding,
+          COUNT(*)::BIGINT AS requests,
+          COALESCE(status, 200)::INTEGER AS status,
+          SUM(body_bytes)::BIGINT AS total_bytes
+        FROM enriched
+        WHERE ${where}
+          AND is_compressed = 0
+          AND is_compressible = 1
+          AND (${LIKE_ANY("split_part(split_part(url_lower, '?', 1), '#', 1)", [".js", ".mjs", ".css", ".svg", ".html", ".json"])})
+          AND COALESCE(status, 200) NOT IN (304, 204)
+        GROUP BY norm_url, COALESCE(status, 200)`,
+        [],
+        params.signal,
+      );
+      for (const r of rows) {
+        const url = String(r.url ?? "/");
+        const status = Number(r.status ?? 0);
+        const key = `${url}\0${status}`;
+        const cur = largeMap.get(key);
+        const reqs = Number(r.requests ?? 0);
+        const bytes = Number(r.total_bytes ?? 0);
+        if (!cur) {
+          largeMap.set(key, {
+            url,
+            asset_type: String(r.asset_type ?? "API/Dynamic"),
+            content_encoding: String(r.content_encoding ?? "uncompressed"),
+            requests: reqs,
+            status,
+            total_bytes: bytes,
+          });
+        } else {
+          cur.requests += reqs;
+          cur.total_bytes += bytes;
+        }
+      }
+    }
+    if (want("low_ttl_assets")) {
+      const rows = await read.executeSql<Record<string, unknown>>(
+        `${DERIVED_ASSET_CTE}
+        SELECT
+          norm_url AS url,
+          derived_asset_type AS asset_type,
+          COUNT(*)::BIGINT AS requests,
+          SUM(ttl)::DOUBLE AS ttl_sum
+        FROM enriched
+        WHERE ${where}
+          AND norm_cache_status = 'MISS'
+          AND derived_asset_type != 'API/Dynamic'
+        GROUP BY 1, 2`,
+        [],
+        params.signal,
+      );
+      for (const r of rows) {
+        const url = String(r.url ?? "/");
+        const asset_type = String(r.asset_type ?? "API/Dynamic");
+        const key = `${url}\0${asset_type}`;
+        const cur = lowTtlMap.get(key);
+        const reqs = Number(r.requests ?? 0);
+        const ttlSum = Number(r.ttl_sum ?? 0);
+        if (!cur) {
+          lowTtlMap.set(key, { url, asset_type, requests: reqs, ttl_sum: ttlSum });
+        } else {
+          cur.requests += reqs;
+          cur.ttl_sum += ttlSum;
+        }
+      }
+    }
+  });
+
+  const activeFields = want("summary")
+    ? await cloudActiveLogFieldIds(params.service_id, params.signal ?? new AbortController().signal)
+    : null;
+  const missingFields = activeFields
+    ? [
+        ...(!activeFields.has("ttl") ? ["ttl"] : []),
+        ...(!activeFields.has("resp_header_content_encoding") && !activeFields.has("content_encoding")
+          ? ["resp_header_content_encoding"]
+          : []),
+      ]
+    : [];
+
+  const dimRows = [...dimMap.values()];
+  if (want("summary") && dimRows.length === 0) {
+    return selectAssetsSections(emptyAssetsAggregates(missingFields), sections);
+  }
+  const computed = computeSummaryFromDims(dimRows);
+
+  const large_uncompressed_assets = [...largeMap.values()]
+    .filter((r) => r.requests > 0 && r.total_bytes / r.requests >= 10240)
+    .sort((a, b) => b.total_bytes - a.total_bytes)
+    .slice(0, 20)
+    .map((r) => ({
+      url: r.url,
+      asset_type: r.asset_type,
+      content_encoding: r.content_encoding,
+      requests: r.requests,
+      avg_size_bytes: roundTo(r.total_bytes / r.requests, 1),
+      avg_bytes: roundTo(r.total_bytes / r.requests, 1),
+      status: r.status,
+      total_bytes: r.total_bytes,
+    }));
+
+  const low_ttl_assets = [...lowTtlMap.values()]
+    .filter((r) => r.requests > 0 && r.ttl_sum / r.requests < 3600)
+    .sort((a, b) => b.requests - a.requests)
+    .slice(0, 20)
+    .map((r) => ({
+      url: r.url,
+      asset_type: r.asset_type,
+      cache_status: "MISS",
+      requests: r.requests,
+      avg_ttl_seconds: roundTo(r.ttl_sum / r.requests, 1),
+      avg_ttl: roundTo(r.ttl_sum / r.requests, 1),
+      hit_ratio_pct: 0,
+    }));
+
+  return selectAssetsSections({
+    missing_fields: missingFields,
+    summary: {
+      total_requests: computed.total_requests,
+      total_bytes: computed.total_bytes,
+      overall_hit_ratio: computed.overall_hit_ratio,
+      overall_hit_ratio_pct: computed.overall_hit_ratio_pct,
+      avg_ttfb_ms: computed.avg_ttfb_ms,
+      avg_origin_ms: computed.avg_origin_ms,
+    },
+    asset_type_breakdown: computed.asset_type_breakdown,
+    cache_performance: computed.cache_performance,
+    compression_performance: computed.compression_performance,
+    large_uncompressed_assets,
+    low_ttl_assets,
+  }, sections);
+}
+
 export async function handleAssetsRequest(
   path: string,
   params: AssetsQueryParams = {},

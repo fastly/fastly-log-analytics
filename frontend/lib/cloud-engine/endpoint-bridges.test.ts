@@ -10,7 +10,7 @@ import { cloudLoadingStore } from "./loading-progress";
 import { NATIVE_ROUTES, isNativeCloudRoute } from "./native-routes";
 import { ensureCloudRange } from "./range-loader";
 import { getDuckDBEngine } from "./dashboard/duckdb";
-import { sealSessionToken } from "./sessions";
+import { sealSessionToken, sessionsDetailColumns } from "./sessions";
 import { updateDashboardCacheIdentity } from "./dashboard/sources";
 import { cloudServiceStatus } from "./service-bridges";
 
@@ -416,7 +416,11 @@ describe("Cloud endpoint bridges", () => {
     }));
     expect(response?.ok).toBe(true);
     expect(ensureCloudRange).toHaveBeenLastCalledWith(at, "2026-11-01T00:00:00.001Z",
-      expect.any(AbortSignal), ["request"], { serviceId: "fixture-service", customFields: [] });
+      expect.any(AbortSignal), ["request"], {
+        serviceId: "fixture-service",
+        customFields: [],
+        projection: { columns: sessionsDetailColumns() },
+      });
   });
 });
 

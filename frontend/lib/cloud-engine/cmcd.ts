@@ -4,6 +4,8 @@ import {
   type DuckDBAnalyticalEngine,
   type DuckDBReadContext,
 } from "./dashboard/duckdb";
+import { Hll } from "./dashboard/hll";
+import { TDigest } from "./dashboard/tdigest";
 import type { FiltersPayload } from "@/types/api";
 import { parseEpochMs, roundTo } from "./engine-utils";
 import { cloudActiveLogFieldIds } from "./active-log-fields";
@@ -850,6 +852,462 @@ export async function queryCmcdAggregates(params: CmcdQueryParams = {}) {
           session_count: Number(r.sessions ?? 0),
           request_count: Number(r.requests ?? 0),
         })),
+  };
+}
+
+export async function queryCmcdAggregatesChunked(
+  params: CmcdQueryParams,
+  streamChunks: (onChunk: (read: DuckDBReadContext) => Promise<void>) => Promise<void>,
+): Promise<ReturnType<typeof emptyCmcdAggregates>> {
+  const available =
+    typeof params.available === "boolean"
+      ? params.available
+      : (await resolveCmcdServiceEnabled(params.service_id, params.signal ?? new AbortController().signal)).enabled;
+  const sectionSet = params.sections?.length ? new Set(params.sections) : null;
+  const breakdownOnly = isBreakdownOnlySections(params.sections);
+  const asnNamesReady = !sectionSet || sectionSet.has("rebuffer_by_asn") ? loadAsnNames() : Promise.resolve();
+  const bucketMs = Math.max(1, Math.min(14400, Math.floor(params.bucket_seconds ?? 300))) * 1000;
+  const topN = Math.max(1, Math.min(100, Math.floor(params.top_n ?? 30)));
+  const wantSection = (name: string) => !sectionSet || sectionSet.has(name);
+  const nullable = (value: unknown) => {
+    if (value == null) return null;
+    const n = Number(value);
+    return Number.isFinite(n) ? roundTo(n, 2) : null;
+  };
+  const addQ = (d: TDigest, r: Record<string, unknown>, prefix: string) => {
+    const n = Number(r[`${prefix}_n`] ?? 0);
+    if (!Number.isFinite(n) || n <= 0) return;
+    const qs = r[`${prefix}_qs`] as unknown[] | undefined;
+    d.addQuantileSummary({
+      count: n,
+      min: r[`${prefix}_min`] != null ? Number(r[`${prefix}_min`]) : null,
+      p10: qs?.[0] != null ? Number(qs[0]) : null,
+      p25: qs?.[1] != null ? Number(qs[1]) : null,
+      p50: qs?.[2] != null ? Number(qs[2]) : null,
+      p75: qs?.[3] != null ? Number(qs[3]) : null,
+      p90: qs?.[4] != null ? Number(qs[4]) : null,
+      p95: qs?.[5] != null ? Number(qs[5]) : null,
+      p99: qs?.[6] != null ? Number(qs[6]) : null,
+      max: r[`${prefix}_max`] != null ? Number(r[`${prefix}_max`]) : null,
+    });
+  };
+
+  let totalRequests = 0; let rebufferEvents = 0;
+  let hasBs = 0; let hasOt = 0; let hasBl = 0; let hasBr = 0; let hasMtp = 0; let hasSt = 0; let hasSu = 0; let hasCid = 0;
+  let brSum = 0; let brCnt = 0; let tbSum = 0; let tbCnt = 0; let blSum = 0; let blCnt = 0; let mtpSum = 0; let mtpCnt = 0;
+  let vBrSum = 0; let vBrCnt = 0; let vBlSum = 0; let vBlCnt = 0;
+  const allSid = new Hll();
+  const rebufSid = new Hll();
+  const allMtpDigest = new TDigest();
+  const vMtpDigest = new TDigest();
+
+  type BucketAcc = {
+    bucketMs: number; total: number; sids: Hll; rebufSids: Hll; rebufEvents: number;
+    brSum: number; brCnt: number; tbSum: number; tbCnt: number; blSum: number; blCnt: number;
+    mtpSum: number; mtpCnt: number; vBrSum: number; vBrCnt: number; vTbSum: number; vTbCnt: number;
+    allUtilSum: number; allUtilCnt: number; vUtilSum: number; vUtilCnt: number;
+    allBl: TDigest; vBl: TDigest; allMtp: TDigest; vMtp: TDigest;
+    suReqs: number; suBlSum: number; suBlCnt: number; suTtfbSum: number; suTtfbCnt: number;
+  };
+  const bucketsMap = new Map<number, BucketAcc>();
+  const otMap = new Map<string, number>();
+  const sfMap = new Map<string, { reqs: number; sids: Hll }>();
+  const sidSpans = new Map<string, { minTs: number; maxTs: number }>();
+
+  type AxisAcc = {
+    reqs: number; sids: Hll; rebufSids: Hll; rebufEvents: number;
+    brSum: number; brCnt: number; blSum: number; blCnt: number; mtpSum: number; mtpCnt: number; mtp: TDigest;
+    label?: string;
+  };
+  const emptyAxis = (): AxisAcc => ({
+    reqs: 0, sids: new Hll(), rebufSids: new Hll(), rebufEvents: 0,
+    brSum: 0, brCnt: 0, blSum: 0, blCnt: 0, mtpSum: 0, mtpCnt: 0, mtp: new TDigest(),
+  });
+  const cidAxes = new Map<string, AxisAcc>();
+  const countryAxes = new Map<string, AxisAcc>();
+  const asnAxes = new Map<number, AxisAcc>();
+  const ladderAxes = new Map<number, AxisAcc>();
+  const stAxes = new Map<string, AxisAcc>();
+
+  await streamChunks(async (engine) => {
+    const chunkParams: CmcdQueryParams = { ...params, engine, customColumnTypes: engine.getCustomColumnTypes?.() };
+    const where = buildCmcdWhere(chunkParams);
+    const core = await engine.executeSql<Record<string, unknown>>(
+      `SELECT COUNT(*)::BIGINT AS total_requests,
+        (COUNT(*) FILTER (WHERE cmcd_bs IS TRUE))::BIGINT AS rebuffer_events,
+        COUNT(cmcd_bs) AS has_bs, COUNT(NULLIF(cmcd_ot, '')) AS has_ot,
+        COUNT(cmcd_bl) AS has_bl, COUNT(cmcd_br) AS has_br,
+        COUNT(cmcd_mtp) AS has_mtp, COUNT(NULLIF(cmcd_st, '')) AS has_st,
+        COUNT(cmcd_su) AS has_su, COUNT(NULLIF(cmcd_cid, '')) AS has_cid,
+        SUM(cmcd_br)::DOUBLE AS br_sum, COUNT(cmcd_br)::BIGINT AS br_cnt,
+        SUM(cmcd_tb)::DOUBLE AS tb_sum, COUNT(cmcd_tb)::BIGINT AS tb_cnt,
+        SUM(cmcd_bl)::DOUBLE AS bl_sum, COUNT(cmcd_bl)::BIGINT AS bl_cnt,
+        SUM(cmcd_mtp)::DOUBLE AS mtp_sum, COUNT(cmcd_mtp)::BIGINT AS mtp_cnt,
+        SUM(cmcd_br) FILTER (WHERE cmcd_ot = 'v')::DOUBLE AS v_br_sum,
+        COUNT(cmcd_br) FILTER (WHERE cmcd_ot = 'v')::BIGINT AS v_br_cnt,
+        SUM(cmcd_bl) FILTER (WHERE cmcd_ot = 'v')::DOUBLE AS v_bl_sum,
+        COUNT(cmcd_bl) FILTER (WHERE cmcd_ot = 'v')::BIGINT AS v_bl_cnt,
+        COUNT(cmcd_mtp) AS mtp_n, MIN(cmcd_mtp)::DOUBLE AS mtp_min,
+        QUANTILE_CONT(cmcd_mtp, [0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) AS mtp_qs,
+        MAX(cmcd_mtp)::DOUBLE AS mtp_max,
+        COUNT(cmcd_mtp) FILTER (WHERE cmcd_ot = 'v') AS v_mtp_n,
+        MIN(cmcd_mtp) FILTER (WHERE cmcd_ot = 'v')::DOUBLE AS v_mtp_min,
+        QUANTILE_CONT(cmcd_mtp, [0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) FILTER (WHERE cmcd_ot = 'v') AS v_mtp_qs,
+        MAX(cmcd_mtp) FILTER (WHERE cmcd_ot = 'v')::DOUBLE AS v_mtp_max
+      FROM requests WHERE ${where}`,
+      [],
+      params.signal,
+    );
+    const c0 = core[0];
+    if (!c0 || Number(c0.total_requests ?? 0) === 0) return;
+
+    totalRequests += Number(c0.total_requests ?? 0);
+    rebufferEvents += Number(c0.rebuffer_events ?? 0);
+    hasBs += Number(c0.has_bs ?? 0); hasOt += Number(c0.has_ot ?? 0);
+    hasBl += Number(c0.has_bl ?? 0); hasBr += Number(c0.has_br ?? 0);
+    hasMtp += Number(c0.has_mtp ?? 0); hasSt += Number(c0.has_st ?? 0);
+    hasSu += Number(c0.has_su ?? 0); hasCid += Number(c0.has_cid ?? 0);
+    brSum += Number(c0.br_sum ?? 0); brCnt += Number(c0.br_cnt ?? 0);
+    tbSum += Number(c0.tb_sum ?? 0); tbCnt += Number(c0.tb_cnt ?? 0);
+    blSum += Number(c0.bl_sum ?? 0); blCnt += Number(c0.bl_cnt ?? 0);
+    mtpSum += Number(c0.mtp_sum ?? 0); mtpCnt += Number(c0.mtp_cnt ?? 0);
+    vBrSum += Number(c0.v_br_sum ?? 0); vBrCnt += Number(c0.v_br_cnt ?? 0);
+    vBlSum += Number(c0.v_bl_sum ?? 0); vBlCnt += Number(c0.v_bl_cnt ?? 0);
+    addQ(allMtpDigest, c0, "mtp");
+    addQ(vMtpDigest, c0, "v_mtp");
+
+    if (breakdownOnly) return;
+
+    const sidRows = await engine.executeSql<Record<string, unknown>>(
+      `SELECT cmcd_sid AS sid, MIN(ts_ms) AS min_ts, MAX(ts_ms) AS max_ts,
+        BOOL_OR(cmcd_bs IS TRUE) AS has_rebuf
+       FROM requests WHERE ${where} AND cmcd_sid IS NOT NULL AND cmcd_sid != '' GROUP BY 1`,
+      [],
+      params.signal,
+    );
+    for (const r of sidRows) {
+      const sid = String(r.sid);
+      allSid.add(sid);
+      if (r.has_rebuf) rebufSid.add(sid);
+      const minTs = Number(r.min_ts); const maxTs = Number(r.max_ts);
+      const cur = sidSpans.get(sid);
+      if (!cur) sidSpans.set(sid, { minTs, maxTs });
+      else { cur.minTs = Math.min(cur.minTs, minTs); cur.maxTs = Math.max(cur.maxTs, maxTs); }
+    }
+
+    const bucketRows = await engine.executeSql<Record<string, unknown>>(
+      `SELECT (floor(ts_ms / ${bucketMs}) * ${bucketMs})::BIGINT AS bucket_ms,
+        COUNT(*)::BIGINT AS total_requests,
+        (COUNT(*) FILTER (WHERE cmcd_bs IS TRUE))::BIGINT AS rebuffer_events,
+        LIST(DISTINCT NULLIF(cmcd_sid, '')) AS sids,
+        LIST(DISTINCT NULLIF(cmcd_sid, '')) FILTER (WHERE cmcd_bs IS TRUE) AS rebuf_sids,
+        SUM(cmcd_br)::DOUBLE AS br_sum, COUNT(cmcd_br)::BIGINT AS br_cnt,
+        SUM(cmcd_tb)::DOUBLE AS tb_sum, COUNT(cmcd_tb)::BIGINT AS tb_cnt,
+        SUM(cmcd_bl)::DOUBLE AS bl_sum, COUNT(cmcd_bl)::BIGINT AS bl_cnt,
+        SUM(cmcd_mtp)::DOUBLE AS mtp_sum, COUNT(cmcd_mtp)::BIGINT AS mtp_cnt,
+        SUM(cmcd_br) FILTER (WHERE cmcd_ot = 'v')::DOUBLE AS v_br_sum, COUNT(cmcd_br) FILTER (WHERE cmcd_ot = 'v')::BIGINT AS v_br_cnt,
+        SUM(cmcd_tb) FILTER (WHERE cmcd_ot = 'v')::DOUBLE AS v_tb_sum, COUNT(cmcd_tb) FILTER (WHERE cmcd_ot = 'v')::BIGINT AS v_tb_cnt,
+        SUM(cmcd_br / cmcd_tb) FILTER (WHERE cmcd_tb > 0)::DOUBLE AS all_util_sum, COUNT(cmcd_br / cmcd_tb) FILTER (WHERE cmcd_tb > 0)::BIGINT AS all_util_cnt,
+        SUM(cmcd_br / cmcd_tb) FILTER (WHERE cmcd_ot = 'v' AND cmcd_tb > 0)::DOUBLE AS v_util_sum, COUNT(cmcd_br / cmcd_tb) FILTER (WHERE cmcd_ot = 'v' AND cmcd_tb > 0)::BIGINT AS v_util_cnt,
+        COUNT(cmcd_bl) AS bl_n, MIN(cmcd_bl)::DOUBLE AS bl_min, QUANTILE_CONT(cmcd_bl, [0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) AS bl_qs, MAX(cmcd_bl)::DOUBLE AS bl_max,
+        COUNT(cmcd_bl) FILTER (WHERE cmcd_ot = 'v') AS v_bl_n, MIN(cmcd_bl) FILTER (WHERE cmcd_ot = 'v')::DOUBLE AS v_bl_min, QUANTILE_CONT(cmcd_bl, [0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) FILTER (WHERE cmcd_ot = 'v') AS v_bl_qs, MAX(cmcd_bl) FILTER (WHERE cmcd_ot = 'v')::DOUBLE AS v_bl_max,
+        COUNT(cmcd_mtp) AS mtp_n, MIN(cmcd_mtp)::DOUBLE AS mtp_min, QUANTILE_CONT(cmcd_mtp, [0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) AS mtp_qs, MAX(cmcd_mtp)::DOUBLE AS mtp_max,
+        COUNT(cmcd_mtp) FILTER (WHERE cmcd_ot = 'v') AS v_mtp_n, MIN(cmcd_mtp) FILTER (WHERE cmcd_ot = 'v')::DOUBLE AS v_mtp_min, QUANTILE_CONT(cmcd_mtp, [0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) FILTER (WHERE cmcd_ot = 'v') AS v_mtp_qs, MAX(cmcd_mtp) FILTER (WHERE cmcd_ot = 'v')::DOUBLE AS v_mtp_max,
+        (COUNT(*) FILTER (WHERE cmcd_su IS TRUE))::BIGINT AS su_reqs,
+        SUM(cmcd_bl) FILTER (WHERE cmcd_su IS TRUE)::DOUBLE AS su_bl_sum, COUNT(cmcd_bl) FILTER (WHERE cmcd_su IS TRUE)::BIGINT AS su_bl_cnt,
+        SUM(COALESCE(ttfb_ms, ttfb * 1000.0, time_elapsed_usec / 1000.0, elapsed / 1000.0)) FILTER (WHERE cmcd_su IS TRUE)::DOUBLE AS su_ttfb_sum,
+        COUNT(COALESCE(ttfb_ms, ttfb * 1000.0, time_elapsed_usec / 1000.0, elapsed / 1000.0)) FILTER (WHERE cmcd_su IS TRUE)::BIGINT AS su_ttfb_cnt
+      FROM requests WHERE ${where} GROUP BY 1`,
+      [],
+      params.signal,
+    );
+    for (const r of bucketRows) {
+      const bMs = Number(r.bucket_ms ?? 0);
+      let acc = bucketsMap.get(bMs);
+      if (!acc) {
+        acc = {
+          bucketMs: bMs, total: 0, sids: new Hll(), rebufSids: new Hll(), rebufEvents: 0,
+          brSum: 0, brCnt: 0, tbSum: 0, tbCnt: 0, blSum: 0, blCnt: 0, mtpSum: 0, mtpCnt: 0,
+          vBrSum: 0, vBrCnt: 0, vTbSum: 0, vTbCnt: 0, allUtilSum: 0, allUtilCnt: 0, vUtilSum: 0, vUtilCnt: 0,
+          allBl: new TDigest(), vBl: new TDigest(), allMtp: new TDigest(), vMtp: new TDigest(),
+          suReqs: 0, suBlSum: 0, suBlCnt: 0, suTtfbSum: 0, suTtfbCnt: 0,
+        };
+        bucketsMap.set(bMs, acc);
+      }
+      acc.total += Number(r.total_requests ?? 0);
+      acc.rebufEvents += Number(r.rebuffer_events ?? 0);
+      if (Array.isArray(r.sids)) for (const s of r.sids) if (s != null) acc.sids.add(String(s));
+      if (Array.isArray(r.rebuf_sids)) for (const s of r.rebuf_sids) if (s != null) acc.rebufSids.add(String(s));
+      acc.brSum += Number(r.br_sum ?? 0); acc.brCnt += Number(r.br_cnt ?? 0);
+      acc.tbSum += Number(r.tb_sum ?? 0); acc.tbCnt += Number(r.tb_cnt ?? 0);
+      acc.blSum += Number(r.bl_sum ?? 0); acc.blCnt += Number(r.bl_cnt ?? 0);
+      acc.mtpSum += Number(r.mtp_sum ?? 0); acc.mtpCnt += Number(r.mtp_cnt ?? 0);
+      acc.vBrSum += Number(r.v_br_sum ?? 0); acc.vBrCnt += Number(r.v_br_cnt ?? 0);
+      acc.vTbSum += Number(r.v_tb_sum ?? 0); acc.vTbCnt += Number(r.v_tb_cnt ?? 0);
+      acc.allUtilSum += Number(r.all_util_sum ?? 0); acc.allUtilCnt += Number(r.all_util_cnt ?? 0);
+      acc.vUtilSum += Number(r.v_util_sum ?? 0); acc.vUtilCnt += Number(r.v_util_cnt ?? 0);
+      addQ(acc.allBl, r, "bl"); addQ(acc.vBl, r, "v_bl");
+      addQ(acc.allMtp, r, "mtp"); addQ(acc.vMtp, r, "v_mtp");
+      acc.suReqs += Number(r.su_reqs ?? 0);
+      acc.suBlSum += Number(r.su_bl_sum ?? 0); acc.suBlCnt += Number(r.su_bl_cnt ?? 0);
+      acc.suTtfbSum += Number(r.su_ttfb_sum ?? 0); acc.suTtfbCnt += Number(r.su_ttfb_cnt ?? 0);
+    }
+
+    const otRows = await engine.executeSql<Record<string, unknown>>(
+      `SELECT NULLIF(cmcd_ot, '') AS ot_key, COUNT(*)::BIGINT AS cnt FROM requests WHERE ${where} AND NULLIF(cmcd_ot, '') IS NOT NULL GROUP BY 1`,
+      [], params.signal,
+    );
+    for (const r of otRows) {
+      const k = String(r.ot_key); otMap.set(k, (otMap.get(k) ?? 0) + Number(r.cnt ?? 0));
+    }
+
+    const sfRows = await engine.executeSql<Record<string, unknown>>(
+      `SELECT NULLIF(cmcd_sf, '') AS sf_key, COUNT(*)::BIGINT AS cnt, LIST(DISTINCT NULLIF(cmcd_sid, '')) AS sids
+       FROM requests WHERE ${where} AND NULLIF(cmcd_sf, '') IS NOT NULL GROUP BY 1`,
+      [], params.signal,
+    );
+    for (const r of sfRows) {
+      const k = String(r.sf_key);
+      const cur = sfMap.get(k) ?? { reqs: 0, sids: new Hll() };
+      cur.reqs += Number(r.cnt ?? 0);
+      if (Array.isArray(r.sids)) for (const s of r.sids) if (s != null) cur.sids.add(String(s));
+      sfMap.set(k, cur);
+    }
+
+    const mergeAxisRows = (rows: Record<string, unknown>[], map: Map<any, AxisAcc>, keyFn: (r: Record<string, unknown>) => any, labelFn?: (r: Record<string, unknown>) => string | undefined) => {
+      for (const r of rows) {
+        const k = keyFn(r);
+        if (k == null || k === "") continue;
+        let cur = map.get(k);
+        if (!cur) { cur = emptyAxis(); if (labelFn) cur.label = labelFn(r); map.set(k, cur); }
+        cur.reqs += Number(r.reqs ?? 0);
+        cur.rebufEvents += Number(r.rebuf_events ?? 0);
+        if (Array.isArray(r.sids)) for (const s of r.sids) if (s != null) cur.sids.add(String(s));
+        if (Array.isArray(r.rebuf_sids)) for (const s of r.rebuf_sids) if (s != null) cur.rebufSids.add(String(s));
+        cur.brSum += Number(r.br_sum ?? 0); cur.brCnt += Number(r.br_cnt ?? 0);
+        cur.blSum += Number(r.bl_sum ?? 0); cur.blCnt += Number(r.bl_cnt ?? 0);
+        cur.mtpSum += Number(r.mtp_sum ?? 0); cur.mtpCnt += Number(r.mtp_cnt ?? 0);
+        addQ(cur.mtp, r, "mtp");
+      }
+    };
+
+    const chunkVideo = Number(c0.has_ot ?? 0) > 0 ? "cmcd_ot = 'v'" : "TRUE";
+    if (wantSection("top_content") && Number(c0.has_cid ?? 0) > 0) {
+      const rows = await engine.executeSql<Record<string, unknown>>(`SELECT NULLIF(cmcd_cid, '') AS k, COUNT(*)::BIGINT AS reqs,
+        LIST(DISTINCT NULLIF(cmcd_sid, '')) AS sids, LIST(DISTINCT NULLIF(cmcd_sid, '')) FILTER (WHERE cmcd_bs IS TRUE) AS rebuf_sids,
+        (COUNT(*) FILTER (WHERE cmcd_bs IS TRUE))::BIGINT AS rebuf_events,
+        SUM(cmcd_br) FILTER (WHERE ${chunkVideo})::DOUBLE AS br_sum, COUNT(cmcd_br) FILTER (WHERE ${chunkVideo})::BIGINT AS br_cnt,
+        SUM(cmcd_bl) FILTER (WHERE ${chunkVideo})::DOUBLE AS bl_sum, COUNT(cmcd_bl) FILTER (WHERE ${chunkVideo})::BIGINT AS bl_cnt
+        FROM requests WHERE ${where} AND NULLIF(cmcd_cid, '') IS NOT NULL GROUP BY 1`, [], params.signal);
+      mergeAxisRows(rows, cidAxes, (r) => String(r.k));
+    }
+    if ((wantSection("rebuffer_by_country") || wantSection("rebuffer_by_asn")) && (Number(c0.has_bs ?? 0) > 0 || Number(c0.has_bl ?? 0) > 0)) {
+      const cRows = await engine.executeSql<Record<string, unknown>>(`SELECT COALESCE(NULLIF(geo_country, ''), NULLIF(country, '')) AS k, COUNT(*)::BIGINT AS reqs,
+        LIST(DISTINCT NULLIF(cmcd_sid, '')) AS sids, LIST(DISTINCT NULLIF(cmcd_sid, '')) FILTER (WHERE cmcd_bs IS TRUE) AS rebuf_sids,
+        (COUNT(*) FILTER (WHERE cmcd_bs IS TRUE))::BIGINT AS rebuf_events,
+        COUNT(cmcd_mtp) FILTER (WHERE ${chunkVideo})::BIGINT AS mtp_n, MIN(cmcd_mtp) FILTER (WHERE ${chunkVideo})::DOUBLE AS mtp_min,
+        QUANTILE_CONT(cmcd_mtp, [0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) FILTER (WHERE ${chunkVideo}) AS mtp_qs,
+        MAX(cmcd_mtp) FILTER (WHERE ${chunkVideo})::DOUBLE AS mtp_max
+        FROM requests WHERE ${where} AND COALESCE(NULLIF(geo_country, ''), NULLIF(country, '')) IS NOT NULL GROUP BY 1`, [], params.signal);
+      mergeAxisRows(cRows, countryAxes, (r) => String(r.k));
+      const aRows = await engine.executeSql<Record<string, unknown>>(`SELECT COALESCE(client_asn, asn)::BIGINT AS k,
+        COALESCE(NULLIF(as_name, ''), 'AS' || CAST(COALESCE(client_asn, asn) AS VARCHAR)) AS label,
+        COUNT(*)::BIGINT AS reqs, LIST(DISTINCT NULLIF(cmcd_sid, '')) AS sids, LIST(DISTINCT NULLIF(cmcd_sid, '')) FILTER (WHERE cmcd_bs IS TRUE) AS rebuf_sids,
+        (COUNT(*) FILTER (WHERE cmcd_bs IS TRUE))::BIGINT AS rebuf_events,
+        SUM(cmcd_br) FILTER (WHERE ${chunkVideo})::DOUBLE AS br_sum, COUNT(cmcd_br) FILTER (WHERE ${chunkVideo})::BIGINT AS br_cnt,
+        SUM(cmcd_bl) FILTER (WHERE ${chunkVideo})::DOUBLE AS bl_sum, COUNT(cmcd_bl) FILTER (WHERE ${chunkVideo})::BIGINT AS bl_cnt,
+        SUM(cmcd_mtp)::DOUBLE AS mtp_sum, COUNT(cmcd_mtp)::BIGINT AS mtp_cnt
+        FROM requests WHERE ${where} AND COALESCE(client_asn, asn) IS NOT NULL GROUP BY 1, 2`, [], params.signal);
+      mergeAxisRows(aRows, asnAxes, (r) => Number(r.k), (r) => String(r.label));
+    }
+    if (wantSection("bitrate_ladder") && Number(c0.has_br ?? 0) > 0) {
+      const lRows = await engine.executeSql<Record<string, unknown>>(`SELECT CASE WHEN cmcd_br < 1000 THEN 1 WHEN cmcd_br < 2500 THEN 2 WHEN cmcd_br < 5000 THEN 3 WHEN cmcd_br < 10000 THEN 4 ELSE 5 END AS k,
+        COUNT(*)::BIGINT AS reqs, LIST(DISTINCT NULLIF(cmcd_sid, '')) AS sids,
+        (COUNT(*) FILTER (WHERE cmcd_bs IS TRUE))::BIGINT AS rebuf_events,
+        SUM(cmcd_br) FILTER (WHERE ${chunkVideo})::DOUBLE AS br_sum, COUNT(cmcd_br) FILTER (WHERE ${chunkVideo})::BIGINT AS br_cnt
+        FROM requests WHERE ${where} AND (${chunkVideo}) AND cmcd_br IS NOT NULL AND cmcd_br > 0 GROUP BY 1`, [], params.signal);
+      mergeAxisRows(lRows, ladderAxes, (r) => Number(r.k));
+    }
+    if (wantSection("stream_type_dist") && Number(c0.has_st ?? 0) > 0) {
+      const sRows = await engine.executeSql<Record<string, unknown>>(`SELECT NULLIF(cmcd_st, '') AS k, COUNT(*)::BIGINT AS reqs, LIST(DISTINCT NULLIF(cmcd_sid, '')) AS sids
+        FROM requests WHERE ${where} AND NULLIF(cmcd_st, '') IS NOT NULL GROUP BY 1`, [], params.signal);
+      mergeAxisRows(sRows, stAxes, (r) => String(r.k));
+    }
+  });
+
+  await asnNamesReady;
+  if (totalRequests === 0) return emptyCmcdAggregates(available);
+
+  const activeSessions = Math.round(allSid.count());
+  const hasOt_ = hasOt > 0;
+  const hasBsEffective = hasBs > 0 || hasBl > 0;
+  const hasSu_ = hasSu > 0;
+  const rebufferRate = totalRequests > 0 ? roundTo((rebufferEvents * 100) / totalRequests, 2) : 0;
+  const avgBitrate = brCnt > 0 ? brSum / brCnt : 0;
+  const avgTopBitrate = tbCnt > 0 ? tbSum / tbCnt : 0;
+  const utilizationRatio = avgTopBitrate > 0 ? roundTo((avgBitrate * 100) / avgTopBitrate, 2) : 0;
+
+  let peakViewers = 0;
+  const sessions_ts: Record<string, unknown>[] = [];
+  const buffer_health_ts: Record<string, unknown>[] = [];
+  const bitrate_ts: Record<string, unknown>[] = [];
+  const throughput_ts: Record<string, unknown>[] = [];
+  const startup_ts: Record<string, unknown>[] = [];
+
+  const newSessionsByBucket = new Map<string, number>();
+  const durationBucketCounts = new Map<string, number>();
+  let totalDurationSec = 0;
+  for (const span of sidSpans.values()) {
+    const dur = Math.max(0, (span.maxTs - span.minTs) / 1000);
+    totalDurationSec += dur;
+    const firstB = new Date(Math.floor(span.minTs / bucketMs) * bucketMs).toISOString();
+    newSessionsByBucket.set(firstB, (newSessionsByBucket.get(firstB) ?? 0) + 1);
+    const db = classifySessionDurationBucket(dur);
+    durationBucketCounts.set(db, (durationBucketCounts.get(db) ?? 0) + 1);
+  }
+  const totalSessions = sidSpans.size;
+
+  for (const b of [...bucketsMap.values()].sort((a, c) => a.bucketMs - c.bucketMs)) {
+    const tsIso = new Date(b.bucketMs).toISOString();
+    const sess = Math.round(b.sids.count());
+    const rebufSess = Math.round(b.rebufSids.count());
+    if (sess > peakViewers) peakViewers = sess;
+    const encBr = hasOt_ ? (b.vBrCnt > 0 ? b.vBrSum / b.vBrCnt : null) : (b.brCnt > 0 ? b.brSum / b.brCnt : null);
+    const topBr = hasOt_ ? (b.vTbCnt > 0 ? b.vTbSum / b.vTbCnt : 0) : (b.tbCnt > 0 ? b.tbSum / b.tbCnt : 0);
+    const rawUtil = hasOt_ ? (b.vUtilCnt > 0 ? b.vUtilSum / b.vUtilCnt : null) : (b.allUtilCnt > 0 ? b.allUtilSum / b.allUtilCnt : null);
+    const blDigest = hasOt_ ? b.vBl : b.allBl;
+    const mtpDigest = hasOt_ ? b.vMtp : b.allMtp;
+    const mtp = b.mtpCnt > 0 ? b.mtpSum / b.mtpCnt : 0;
+    const encBrNum = encBr ?? 0;
+
+    sessions_ts.push({
+      bucket: tsIso, concurrent_sessions: sess, new_sessions: newSessionsByBucket.get(tsIso) ?? 0,
+      rebuffer_session_pct: hasBsEffective && sess > 0 ? roundTo((rebufSess * 100) / sess, 2) : null,
+      timestamp: tsIso, active_sessions: sess, rebuffer_events: b.rebufEvents,
+      rebuffer_rate: b.total > 0 ? roundTo((b.rebufEvents * 100) / b.total, 2) : 0,
+    });
+    buffer_health_ts.push({
+      bucket: tsIso, p50_buffer: nullable(blDigest.quantile(0.5)), p95_buffer: nullable(blDigest.quantile(0.95)),
+      starvation_rate: hasBsEffective && b.total > 0 ? roundTo((b.rebufEvents * 100) / b.total, 2) : null,
+      timestamp: tsIso, avg_buffer_ms: roundTo(b.blCnt > 0 ? b.blSum / b.blCnt : 0, 1),
+      p10_buffer_ms: roundTo(blDigest.quantile(0.1) ?? 0, 1), p50_buffer_ms: roundTo(blDigest.quantile(0.5) ?? 0, 1),
+      rebuffer_events: b.rebufEvents,
+    });
+    bitrate_ts.push({
+      bucket: tsIso, avg_bitrate: nullable(encBr), timestamp: tsIso,
+      avg_encoded_bitrate: roundTo(encBrNum, 1), avg_top_bitrate: roundTo(topBr, 1),
+      utilization_ratio: rawUtil == null ? null : roundTo(rawUtil, 2),
+    });
+    throughput_ts.push({
+      bucket: tsIso, p50: nullable(mtpDigest.quantile(0.5)), p95: nullable(mtpDigest.quantile(0.95)), p99: nullable(mtpDigest.quantile(0.99)),
+      timestamp: tsIso, avg_throughput_kbps: roundTo(mtp, 1), avg_bitrate_kbps: roundTo(encBrNum, 1),
+      headroom_ratio: encBrNum > 0 ? roundTo(mtp / encBrNum, 2) : 0,
+    });
+    startup_ts.push({
+      bucket: tsIso, startup_ratio: hasSu_ && b.total > 0 ? roundTo((b.suReqs * 100) / b.total, 2) : null,
+      timestamp: tsIso, startup_requests: b.suReqs,
+      avg_startup_buffer_ms: roundTo(b.suBlCnt > 0 ? b.suBlSum / b.suBlCnt : 0, 1),
+      avg_startup_ttfb_ms: roundTo(b.suTtfbCnt > 0 ? b.suTtfbSum / b.suTtfbCnt : 0, 2),
+    });
+  }
+
+  const session_duration_dist = CMCD_SESSION_DURATION_BUCKETS.filter((b) => durationBucketCounts.get(b)).map((bucket) => {
+    const count = durationBucketCounts.get(bucket) ?? 0;
+    return { bucket, duration_bucket: bucket, session_count: count, sessions: count, pct: totalSessions > 0 ? roundTo((count * 100) / totalSessions, 2) : 0 };
+  });
+
+  const rebufSessCount = Math.round(rebufSid.count());
+  const allMtpP50 = (hasOt_ ? vMtpDigest : allMtpDigest).quantile(0.5);
+
+  return {
+    available,
+    has_data: true,
+    _approx: true,
+    _approx_note: "Throughput percentiles use approximate quantiles.",
+    overview: {
+      active_sessions: activeSessions,
+      peak_viewers: peakViewers,
+      avg_session_duration: totalSessions > 0 ? Math.round(totalDurationSec / totalSessions) : null,
+      rebuffer_rate: hasBsEffective && activeSessions ? roundTo((rebufSessCount * 100) / activeSessions, 2) : null,
+      avg_bitrate: nullable(hasOt_ ? (vBrCnt > 0 ? vBrSum / vBrCnt : null) : (brCnt > 0 ? brSum / brCnt : null)),
+      avg_buffer_length: nullable(hasOt_ ? (vBlCnt > 0 ? vBlSum / vBlCnt : null) : (blCnt > 0 ? blSum / blCnt : null)),
+      median_throughput: nullable(allMtpP50),
+    },
+    summary: {
+      active_sessions: activeSessions, total_requests: totalRequests, rebuffer_events: rebufferEvents,
+      rebuffer_rate: rebufferRate, avg_bitrate_kbps: roundTo(avgBitrate, 1),
+      avg_buffer_ms: roundTo(blCnt > 0 ? blSum / blCnt : 0, 1),
+      avg_throughput_kbps: roundTo(mtpCnt > 0 ? mtpSum / mtpCnt : 0, 1),
+      peak_viewers: peakViewers, avg_session_duration: totalSessions > 0 ? roundTo(totalDurationSec / totalSessions, 1) : 0,
+      utilization_ratio: utilizationRatio,
+    },
+    ...padCmcdTimeseries({
+      sessions_ts,
+      buffer_health_ts: hasBl > 0 ? buffer_health_ts : [],
+      bitrate_ts: hasBr > 0 ? bitrate_ts : [],
+      throughput_ts: hasMtp > 0 ? throughput_ts : [],
+      startup_ts: hasSu_ ? startup_ts : [],
+    }, params.start_time, params.end_time, bucketMs),
+    top_content: [...cidAxes.entries()]
+      .sort((a, b) => b[1].sids.count() - a[1].sids.count() || a[0].localeCompare(b[0]))
+      .slice(0, topN)
+      .map(([content_id, e]) => {
+        const sCnt = Math.round(e.sids.count());
+        const rCnt = Math.round(e.rebufSids.count());
+        return {
+          content_id, sessions: sCnt, session_count: sCnt, requests: e.reqs,
+          avg_bitrate_kbps: roundTo(e.brCnt > 0 ? e.brSum / e.brCnt : 0, 1),
+          avg_bitrate: e.brCnt > 0 ? nullable(e.brSum / e.brCnt) : null,
+          avg_buffer_length: e.blCnt > 0 ? nullable(e.blSum / e.blCnt) : null,
+          rebuffer_rate: hasBsEffective && sCnt > 0 ? nullable((rCnt * 100) / sCnt) : null,
+        };
+      }),
+    rebuffer_by_country: [...countryAxes.entries()]
+      .sort((a, b) => b[1].sids.count() - a[1].sids.count() || a[0].localeCompare(b[0]))
+      .slice(0, topN)
+      .map(([country, e]) => {
+        const sCnt = Math.round(e.sids.count());
+        const rCnt = Math.round(e.rebufSids.count());
+        return {
+          country, session_count: sCnt, median_throughput: nullable(e.mtp.quantile(0.5)),
+          sessions: sCnt, requests: e.reqs, rebuffer_events: e.rebufEvents,
+          rebuffer_rate: hasBsEffective && sCnt > 0 ? nullable((rCnt * 100) / sCnt) : null,
+        };
+      }),
+    rebuffer_by_asn: [...asnAxes.entries()]
+      .sort((a, b) => b[1].sids.count() - a[1].sids.count() || a[0] - b[0])
+      .slice(0, topN)
+      .map(([asn, e]) => {
+        const sCnt = Math.round(e.sids.count());
+        const rCnt = Math.round(e.rebufSids.count());
+        const rawName = (e.label ?? "").trim();
+        const label = formatAsnDisplayLabel(asn, rawName);
+        return {
+          asn, as_name: rawName && !/^AS\d+$/i.test(rawName) ? rawName : label, label,
+          session_count: sCnt,
+          avg_bitrate: e.brCnt > 0 ? nullable(e.brSum / e.brCnt) : null,
+          avg_buffer_length: e.blCnt > 0 ? nullable(e.blSum / e.blCnt) : null,
+          sessions: sCnt, requests: e.reqs, rebuffer_events: e.rebufEvents,
+          rebuffer_rate: hasBsEffective && sCnt > 0 ? nullable((rCnt * 100) / sCnt) : null,
+          avg_throughput_kbps: roundTo(e.mtpCnt > 0 ? e.mtpSum / e.mtpCnt : 0, 1),
+        };
+      }),
+    object_type_dist: [...otMap.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([object_type, reqs]) => ({
+      object_type, request_count: reqs, requests: reqs, pct: totalRequests > 0 ? roundTo((reqs * 100) / totalRequests, 2) : 0,
+    })),
+    streaming_format_dist: [...sfMap.entries()].sort((a, b) => b[1].sids.count() - a[1].sids.count() || a[0].localeCompare(b[0])).map(([format, e]) => ({
+      format, streaming_format: format, session_count: Math.round(e.sids.count()), requests: e.reqs,
+      pct: totalRequests > 0 ? roundTo((e.reqs * 100) / totalRequests, 2) : 0,
+    })),
+    session_duration_dist,
+    bitrate_ladder: [...ladderAxes.entries()].filter(([tier]) => tier in BITRATE_LADDER_TIERS).sort((a, b) => a[0] - b[0]).map(([tier, e]) => ({
+      tier: BITRATE_LADDER_TIERS[tier], request_count: e.reqs, session_count: Math.round(e.sids.count()),
+      avg_bitrate: e.brCnt > 0 ? roundTo(e.brSum / e.brCnt, 2) : null,
+      rebuffer_rate: hasBsEffective && e.reqs > 0 ? roundTo((e.rebufEvents * 100) / e.reqs, 2) : null,
+    })),
+    stream_type_dist: [...stAxes.entries()].sort((a, b) => b[1].sids.count() - a[1].sids.count() || a[0].localeCompare(b[0])).map(([stream_type, e]) => ({
+      stream_type, session_count: Math.round(e.sids.count()), request_count: e.reqs,
+    })),
   };
 }
 

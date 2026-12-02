@@ -17,7 +17,12 @@ import { effectiveProjectedColumnCount, prefersWholeForWideProjection, wholeFile
 import { beginCloudLoading } from "./loading-progress";
 import { fetchLanes, rawLaneForBytes } from "./fetch-lanes";
 import { O2BFDecoder } from "./bloom-sidecar";
-import { CloudBudgetError, MAX_REGISTERED_BYTES, type CloudBudgetDetail } from "./dashboard/budget";
+import {
+  CloudBudgetError,
+  MAX_REGISTERED_BYTES,
+  type CloudBudgetDetail,
+  type CloudRangeChunk,
+} from "./dashboard/budget";
 
 const MAX_RANGE_FILES = 256;
 // RUM window files are a few KiB each and the open hour's stay loose until they age into a
@@ -163,15 +168,76 @@ function runSharedFlight<T>(
   });
 }
 
-export { CloudBudgetError, type CloudBudgetDetail };
+export { CloudBudgetError, type CloudBudgetDetail, type CloudRangeChunk };
 
 export function formatBudgetAmount(unit: CloudBudgetDetail["unit"], amount: number): string {
   return unit === "files" ? `${amount} files` : `${(amount / (1024 * 1024)).toFixed(1)} MiB`;
 }
 
-function overBudget(detail: CloudBudgetDetail): CloudBudgetError {
-  return new CloudBudgetError(`Cloud query range needs ${formatBudgetAmount(detail.unit, detail.needed)} but the browser scan budget is ${
-    formatBudgetAmount(detail.unit, detail.limit)}; choose a shorter time range`, detail);
+function overBudget(
+  detail: CloudBudgetDetail,
+  chunks?: readonly CloudRangeChunk[],
+): CloudBudgetError {
+  return new CloudBudgetError(
+    `Cloud query range needs ${formatBudgetAmount(detail.unit, detail.needed)} but the browser scan budget is ${
+      formatBudgetAmount(detail.unit, detail.limit)}; choose a shorter time range`,
+    detail,
+    chunks,
+  );
+}
+
+function splitTimeChunks(fromIso: string, toIso: string): CloudRangeChunk[] | undefined {
+  const fromMs = Date.parse(fromIso);
+  const toMs = Date.parse(toIso);
+  if (!Number.isFinite(fromMs) || !Number.isFinite(toMs) || toMs - fromMs <= 60_000) {
+    return undefined;
+  }
+  const midMs = Math.floor((fromMs + toMs) / 2);
+  if (midMs <= fromMs || midMs >= toMs) return undefined;
+  const midIso = new Date(midMs).toISOString();
+  return [
+    { from: fromIso, to: midIso },
+    { from: midIso, to: toIso },
+  ];
+}
+
+function packFileChunks<T extends ManifestFile>(
+  list: readonly T[],
+  byteOf: (file: T) => number,
+  fileLimit: number,
+  byteLimit: number,
+  fallbackFrom: string,
+  fallbackTo: string,
+): CloudRangeChunk[] | undefined {
+  if (list.length <= 1) return undefined;
+  const sorted = [...list].sort(
+    (a, b) => (Date.parse(a.start) || 0) - (Date.parse(b.start) || 0)
+      || (Date.parse(a.end) || 0) - (Date.parse(b.end) || 0)
+      || a.key.localeCompare(b.key),
+  );
+  const chunks: CloudRangeChunk[] = [];
+  let cur: T[] = [];
+  let curBytes = 0;
+  const flush = () => {
+    if (cur.length === 0) return;
+    const starts = cur.map((f) => Date.parse(f.start)).filter(Number.isFinite);
+    const ends = cur.map((f) => Date.parse(f.end)).filter(Number.isFinite);
+    const from = starts.length ? new Date(Math.min(...starts)).toISOString() : fallbackFrom;
+    const to = ends.length ? new Date(Math.max(...ends)).toISOString() : fallbackTo;
+    chunks.push({ from, to, fileKeys: new Set(cur.map((f) => f.key)) });
+    cur = [];
+    curBytes = 0;
+  };
+  for (const file of sorted) {
+    const fileBytes = Math.max(0, byteOf(file));
+    if (cur.length > 0 && (cur.length >= fileLimit || curBytes + fileBytes > byteLimit)) {
+      flush();
+    }
+    cur.push(file);
+    curBytes += fileBytes;
+  }
+  flush();
+  return chunks.length > 1 ? chunks : undefined;
 }
 
 /**
@@ -264,6 +330,8 @@ export async function ensureCloudRange(
     serviceId?: string;
     customFields?: readonly CustomField[];
     rumTables?: readonly ("vitals" | "errors")[];
+    /** Restrict registration to this disjoint subset of manifest file keys (used by chunked streaming). */
+    fileKeys?: ReadonlySet<string>;
     /**
      * Loads only these request columns, read as byte ranges, and budgets the
      * range on their footer-measured bytes (at most `maxBytes`, capped at and
@@ -288,7 +356,7 @@ export async function ensureCloudRange(
   } = {},
 ): Promise<DuckDBReadContext> {
   const projection = options.projection;
-  if (projection && datasets.some((dataset) => dataset !== "request"))
+  if (projection && !datasets.includes("request"))
     throw new Error("Cloud column projection applies to request files only");
   const projectedColumns = projection ? new Set(projection.columns) : null;
   const requiredAnyColumns = projection?.requireAnyColumns?.length ? new Set(projection.requireAnyColumns) : null;
@@ -303,12 +371,17 @@ export async function ensureCloudRange(
     ? MAX_RUM_RANGE_FILES
     : Math.min(projection?.maxFiles ?? MAX_RANGE_FILES, MAX_RANGE_FILES);
   const rumTableSet = options.rumTables ? new Set(options.rumTables) : null;
+  const fileKeyFilter = options.fileKeys;
   const rumTableForKey = (key: string): "vitals" | "errors" | null =>
     key.includes("/client_vitals/") ? "vitals"
       : key.includes("/client_errors/") ? "errors" : null;
   const filterManifestFiles = (dataset: string, manifestFiles: readonly ManifestFile[]): readonly ManifestFile[] => {
-    if (dataset !== "rum" || !rumTableSet) return manifestFiles;
-    return manifestFiles.filter((file) => {
+    let list = manifestFiles;
+    if (fileKeyFilter) {
+      list = list.filter((file) => fileKeyFilter.has(file.key));
+    }
+    if (dataset !== "rum" || !rumTableSet) return list;
+    return list.filter((file) => {
       const table = rumTableForKey(file.key);
       if (table !== null && !rumTableSet.has(table)) return false;
       return file.rows !== 0;
@@ -333,13 +406,19 @@ export async function ensureCloudRange(
           (error.status === 503 && rangeSpanMs > 6 * 3_600_000)
         ))
       ) {
-        throw overBudget({ unit: "files", needed: fileLimit + 1, limit: fileLimit });
+        throw overBudget(
+          { unit: "files", needed: fileLimit + 1, limit: fileLimit },
+          splitTimeChunks(listFrom, listTo),
+        );
       }
       throw error;
     }
     signal.throwIfAborted();
     if (manifests.some((manifest) => !manifest.complete)) {
-      throw overBudget({ unit: "files", needed: fileLimit + 1, limit: fileLimit });
+      throw overBudget(
+        { unit: "files", needed: fileLimit + 1, limit: fileLimit },
+        splitTimeChunks(listFrom, listTo),
+      );
     }
     return manifests;
   };
@@ -383,7 +462,7 @@ export async function ensureCloudRange(
       filterManifestFiles(datasets[index], manifest.files).map((file) => {
         const identity = fileIdentity(scope, options.serviceId, datasets[index], file);
         const isWider = Boolean(widerColumns && Date.parse(file.end) > widerFromMs);
-        const columns = isWider ? widerColumns : projectedColumns;
+        const columns = datasets[index] === "request" ? (isWider ? widerColumns : projectedColumns) : null;
         return { ...file, dataset: datasets[index], identity, isWider, columns,
           wholeKey: wholeFileIdentity(wholeScope, file, datasets[index]),
           footerKey: JSON.stringify([...identity, "footer"]),
@@ -414,10 +493,18 @@ export async function ensureCloudRange(
         : undefined;
       return planParquetProjection(footer, file.columns!, keep);
     };
-    if (files.length > fileLimit) throw overBudget({ unit: "files", needed: files.length, limit: fileLimit });
+    if (files.length > fileLimit) {
+      throw overBudget(
+        { unit: "files", needed: files.length, limit: fileLimit },
+        packFileChunks(files, (file) => (projectedColumns && file.columns ? Math.min(file.size, byteLimit) : file.size), fileLimit, byteLimit, listFrom, listTo),
+      );
+    }
     const wholeBytes = files.reduce((total, file) => total + file.size, 0);
     if (!projection && wholeBytes > MAX_RANGE_BYTES) {
-      throw overBudget({ unit: "bytes", needed: wholeBytes, limit: MAX_RANGE_BYTES });
+      throw overBudget(
+        { unit: "bytes", needed: wholeBytes, limit: MAX_RANGE_BYTES },
+        packFileChunks(files, (file) => file.size, fileLimit, MAX_RANGE_BYTES, listFrom, listTo),
+      );
     }
     const downloads = new AbortController();
     activeRangeDownloads.add(downloads);
@@ -489,7 +576,7 @@ export async function ensureCloudRange(
         || (preferWholeUpToBytes > 0 && file.size > 0 && file.size <= preferWholeUpToBytes);
       if (projectedColumns) {
         loading.update({ stage: "files" });
-        const unknown = files.filter((file) => !engine.getFileMeta(file.scopedKey));
+        const unknown = files.filter((file) => file.columns !== null && !engine.getFileMeta(file.scopedKey));
         if (unknown.some((file) => !(file.size > 0))) throw new Error("Cloud file listing has no file size to project");
         const residentPriorBytes = files.reduce(
           (sum, file) => sum + (engine.getFileMeta(file.scopedKey)?.byteLength ?? 0),
@@ -501,12 +588,15 @@ export async function ensureCloudRange(
         const candidates = requiredAnyColumns ? [] : unknown.filter((file) => shouldReadWholeFirst(file, now));
         const hasWideProjectionFile =
           !requiredAnyColumns &&
-          files.some((file) => prefersWholeForWideProjection(file, effectiveColumnCount, rangeWindow));
+          files.some((file) => file.columns !== null && prefersWholeForWideProjection(file, effectiveColumnCount, rangeWindow));
         const candidateBytes = candidates.reduce((total, file) => total + file.size, 0);
         if (residentPriorBytes + candidateBytes <= byteLimit) {
           for (const file of candidates) wholeFirst.add(file.scopedKey);
         } else if (hasWideProjectionFile) {
-          throw overBudget({ unit: "bytes", needed: residentPriorBytes + candidateBytes, limit: byteLimit });
+          throw overBudget(
+            { unit: "bytes", needed: residentPriorBytes + candidateBytes, limit: byteLimit },
+            packFileChunks(files, (file) => file.size, fileLimit, byteLimit, listFrom, listTo),
+          );
         } else {
           // Greedily pack newest-first whole-file candidates up to a bounded share of availableBudget
           // while reserving column-aware projected headroom for remaining files, avoiding both
@@ -646,19 +736,34 @@ export async function ensureCloudRange(
       }
       const activeFiles = skippedKeys.size ? files.filter((file) => !skippedKeys.has(file.scopedKey)) : files;
       if (projectedColumns) {
-        const needed = activeFiles.reduce((total, file) => total + (plans.get(file.scopedKey)?.projectedBytes
-          ?? persisted.get(file.scopedKey)?.byteLength ?? engine.getFileMeta(file.scopedKey)?.byteLength ?? 0), 0);
-        if (needed > byteLimit) throw overBudget({ unit: "bytes", needed, limit: byteLimit });
-        const wireNeeded = activeFiles.reduce((total, file) => {
+        const projectedBytesOf = (file: typeof activeFiles[number]) =>
+          plans.get(file.scopedKey)?.projectedBytes
+          ?? persisted.get(file.scopedKey)?.byteLength
+          ?? engine.getFileMeta(file.scopedKey)?.byteLength
+          ?? (file.columns ? 0 : file.size);
+        const wireBytesOf = (file: typeof activeFiles[number]) => {
           const plan = plans.get(file.scopedKey);
-          if (!plan) return total;
+          if (!plan) return file.columns ? 0 : file.size;
           const held = wholes.get(file.scopedKey);
-          if (held?.cached) return total;
+          if (held?.cached) return 0;
           const plannedRangeBytes = plan.ranges.reduce((sum, r) => sum + (r.end - r.start), 0);
           const willFetchWhole = Boolean(held) || shouldFallbackToWhole(plan, file.size, plannedRangeBytes);
-          return total + (willFetchWhole ? file.size : plannedRangeBytes);
-        }, 0);
-        if (wireNeeded > byteLimit) throw overBudget({ unit: "bytes", needed: wireNeeded, limit: byteLimit });
+          return willFetchWhole ? file.size : plannedRangeBytes;
+        };
+        const needed = activeFiles.reduce((total, file) => total + projectedBytesOf(file), 0);
+        if (needed > byteLimit) {
+          throw overBudget(
+            { unit: "bytes", needed, limit: byteLimit },
+            packFileChunks(activeFiles, (file) => Math.max(projectedBytesOf(file as typeof activeFiles[number]), wireBytesOf(file as typeof activeFiles[number])), fileLimit, byteLimit, listFrom, listTo),
+          );
+        }
+        const wireNeeded = activeFiles.reduce((total, file) => total + wireBytesOf(file), 0);
+        if (wireNeeded > byteLimit) {
+          throw overBudget(
+            { unit: "bytes", needed: wireNeeded, limit: byteLimit },
+            packFileChunks(activeFiles, (file) => Math.max(projectedBytesOf(file as typeof activeFiles[number]), wireBytesOf(file as typeof activeFiles[number])), fileLimit, byteLimit, listFrom, listTo),
+          );
+        }
         projection?.onMeasured?.(Math.max(needed, wireNeeded));
       }
       const progress = { phase: "files" as const, cached: 0, toFetch: activeFiles.length,
@@ -757,7 +862,7 @@ export async function ensureCloudRange(
         return { ...built, bytes: built.bytes.slice(0) };
       };
       const fetchOne = (file: typeof files[number]): Promise<ProjectedBuild> => {
-        if (projectedColumns) return fetchProjected(file);
+        if (file.columns) return fetchProjected(file);
         const lane = rawLaneForBytes(file.size);
         return inRangeSlot(
           downloads.signal,

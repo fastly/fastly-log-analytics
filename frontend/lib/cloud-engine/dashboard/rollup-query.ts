@@ -1,6 +1,6 @@
 import { parquetMetadata } from "hyparquet";
 import { fetchLanes, rawLaneForBytes } from "../fetch-lanes";
-import type { FileSource } from "./engine";
+import type { FileSource, MinuteBucket, Scalar } from "./engine";
 import { MissingCloudFileError } from "./file-errors";
 import { Histogram } from "./histogram";
 import { Hll } from "./hll";
@@ -10,9 +10,14 @@ import {
   readSummaryColumns, readSummaryProjection, type SummaryProjectionSource, type SummarySpec,
 } from "./summary-projection";
 import {
+  CARD_FIELDS,
   SUMMARY_VERSION,
   planCoarsestFirst,
   planCompactsFromWindows,
+  summaryValue,
+  type CustomField,
+  type DecodedSummary,
+  type PivotSlices,
   type SummaryUse,
 } from "./summaries";
 
@@ -195,6 +200,21 @@ export type RollupAgg = {
   overheadHist?: Uint8Array | null;
 };
 
+export type RollupPivotSlice = {
+  buckets: MinuteBucket[];
+  fields: Map<string, Map<string, number>>;
+  fieldTotals: Map<string, number>;
+  truncated: Set<string>;
+  ipSketch: Hll | null;
+  total: number;
+};
+
+export type RollupPivotSlices = {
+  total: number;
+  truncated: boolean;
+  values: Map<string, RollupPivotSlice>;
+};
+
 export type Rollup = {
   /** Lowest valid request sampling probability represented by this rollup. */
   minSampleProb?: number;
@@ -227,6 +247,16 @@ export type Rollup = {
   waterfall?: RollupWaterfall;
   /** `overview` request, byte and exact HIT/MISS elapsed sums (absent before any overview row). */
   overview?: RollupOverview;
+  /** `overview` distinct client IP HLL++ sketch for Dashboard unique visitors. */
+  ipSketch?: Hll | null;
+  /** `time_series` 1-minute Dashboard buckets. */
+  timeSeries?: MinuteBucket[];
+  /** `field_totals` non-null counts per Dashboard card field. */
+  fieldTotals?: Map<string, number>;
+  /** `pivot_totals` / `slice_*` Dashboard pivot slices for `PIVOT_FIELDS`. */
+  slices?: Map<string, RollupPivotSlices>;
+  /** `filtered_rollups` bucketed series: field → value → bucket start ms → sums. */
+  filteredSeries?: Map<string, Map<string, Map<number, RollupAgg>>>;
   /** `assets` rows: JSON `[asset_type, cache, encoding]` → sums (absent before any assets row). */
   assets?: Map<string, RollupAsset>;
   /** `transport`, `origin`, `urls` and `quality` rows: group → field → value → sums; read them through `rollupGroup`. */
@@ -638,6 +668,11 @@ function guard(rollup: Rollup, loaded: ReadonlySet<string> | undefined): Rollup 
   };
   unloaded("waterfall", "overview");
   unloaded("overview", "overview");
+  unloaded("ipSketch", "overview");
+  unloaded("timeSeries", "time_series");
+  unloaded("fieldTotals", "field_totals");
+  unloaded("slices", "pivot_totals");
+  unloaded("filteredSeries", "filtered_rollups");
   unloaded("assets", "assets");
   unloaded("samples", "sample");
   unloaded("series1", "series1");
@@ -685,6 +720,12 @@ export async function decodeRollup(
     "ttfb_sum",
     "elapsed_us",
     "ottfb_us",
+    "status_4xx",
+    "status_5xx",
+    "hits",
+    "cache_total",
+    "pivot",
+    "pivot_value",
     ...sumNames,
     ...Object.values(WATERFALL_COLUMNS),
     ...Object.values(OVERVIEW_COLUMNS),
@@ -719,6 +760,70 @@ export async function decodeRollup(
   const rttSumCol = columns.get("rtt_sum");
   const elapsedUsCol = columns.get("elapsed_us");
   const ottfbUsCol = columns.get("ottfb_us");
+  const pivotCol = columns.get("pivot");
+  const pivotValueCol = columns.get("pivot_value");
+  const tsBucketsMap = new Map<number, MinuteBucket>();
+  const sliceBuilders = new Map<string, {
+    total: number;
+    truncated: boolean;
+    values: Map<string, {
+      buckets: Map<number, MinuteBucket>;
+      fields: Map<string, Map<string, number>>;
+      fieldTotals: Map<string, number>;
+      truncated: Set<string>;
+      ipSketch: Hll | null;
+      total: number;
+    }>;
+  }>();
+  const pivotOf = (i: number) => {
+    const pName = pivotCol?.[i];
+    if (typeof pName !== "string") return null;
+    let entry = sliceBuilders.get(pName);
+    if (!entry) {
+      entry = { total: 0, truncated: false, values: new Map() };
+      sliceBuilders.set(pName, entry);
+    }
+    return entry;
+  };
+  const sliceOf = (i: number) => {
+    const entry = pivotOf(i);
+    const pVal = pivotValueCol?.[i];
+    if (!entry || typeof pVal !== "string") return null;
+    let slice = entry.values.get(pVal);
+    if (!slice) {
+      slice = {
+        buckets: new Map(),
+        fields: new Map(),
+        fieldTotals: new Map(),
+        truncated: new Set(),
+        ipSketch: null,
+        total: 0,
+      };
+      entry.values.set(pVal, slice);
+    }
+    return slice;
+  };
+  const addMinuteBucket = (into: Map<number, MinuteBucket>, i: number) => {
+    const t = bucketMs(bucket[i]);
+    if (t === null) return false;
+    const b = into.get(t) ?? {
+      t,
+      requests: 0,
+      bytes: 0,
+      s4xx: 0,
+      s5xx: 0,
+      hits: 0,
+      cacheRows: 0,
+    };
+    b.requests += colNum("requests", i);
+    b.bytes += colNum("resp_bytes_sum", i);
+    b.s4xx += colNum("status_4xx", i);
+    b.s5xx += colNum("status_5xx", i);
+    b.hits += colNum("hits", i);
+    b.cacheRows += colNum("cache_total", i);
+    into.set(t, b);
+    return true;
+  };
 
   const presentSums: [SumKey, ArrayLike<unknown>][] = [];
   const skippedSumKeys: SumKey[] = [];
@@ -842,6 +947,18 @@ export async function decodeRollup(
         const overview = {} as RollupOverview;
         for (const key of OVERVIEW_KEYS) overview[key] = colNum(OVERVIEW_COLUMNS[key], i);
         rollup.overview = addSums(rollup.overview, overview, OVERVIEW_KEYS);
+        const blob = ipSketchCol?.[i];
+        if (blob instanceof Uint8Array) {
+          const hll = Hll.fromBytes(blob);
+          if (hll) {
+            if (rollup.ipSketch) rollup.ipSketch.merge(hll);
+            else rollup.ipSketch = hll;
+          }
+        }
+        break;
+      }
+      case "time_series": {
+        if (!addMinuteBucket(tsBucketsMap, i)) return null;
         break;
       }
       case "assets": {
@@ -859,9 +976,55 @@ export async function decodeRollup(
         values.set(key, (values.get(key) ?? 0) + (countCol ? num(countCol[i]) : countSkipped ? NaN : 0));
         break;
       }
-      case "field_totals":
+      case "field_totals": {
+        const ft = (rollup.fieldTotals ??= new Map<string, number>());
+        ft.set(name, (ft.get(name) ?? 0) + (countCol ? num(countCol[i]) : countSkipped ? NaN : 0));
         if (truncated[i] === true) rollup.truncated.add(`all_fields/${name}`);
         break;
+      }
+      case "pivot_totals": {
+        const entry = pivotOf(i);
+        if (!entry) break;
+        entry.total += countCol ? num(countCol[i]) : 0;
+        if (truncated[i] === true) entry.truncated = true;
+        break;
+      }
+      case "slice_overview": {
+        const slice = sliceOf(i);
+        if (!slice) break;
+        const blob = ipSketchCol?.[i];
+        if (blob instanceof Uint8Array) {
+          const hll = Hll.fromBytes(blob);
+          if (hll) {
+            if (slice.ipSketch) slice.ipSketch.merge(hll);
+            else slice.ipSketch = hll;
+          }
+        }
+        break;
+      }
+      case "slice_ts": {
+        const slice = sliceOf(i);
+        if (!slice) break;
+        if (!addMinuteBucket(slice.buckets, i)) return null;
+        slice.total += colNum("requests", i);
+        break;
+      }
+      case "slice_totals": {
+        const slice = sliceOf(i);
+        if (!slice) break;
+        slice.fieldTotals.set(name, (slice.fieldTotals.get(name) ?? 0) + (countCol ? num(countCol[i]) : 0));
+        if (truncated[i] === true) slice.truncated.add(name);
+        break;
+      }
+      case "slice_fields": {
+        const slice = sliceOf(i);
+        if (!slice) break;
+        const fMap = slice.fields.get(name) ?? new Map<string, number>();
+        slice.fields.set(name, fMap);
+        const key = String(value[i] ?? "");
+        fMap.set(key, (fMap.get(key) ?? 0) + (countCol ? num(countCol[i]) : 0));
+        break;
+      }
       case "field_ip_totals":
         rollup.present!.add(`all_fields_ip/${name}`);
         break;
@@ -900,9 +1063,51 @@ export async function decodeRollup(
       }
       default:
         if (KEYED_GROUPS.has(String(g))) {
-          addKeyed(rollup.groups!, String(g), name, String(value[i] ?? ""), readAgg(i), false);
+          const agg = readAgg(i);
+          const valKey = String(value[i] ?? "");
+          addKeyed(rollup.groups!, String(g), name, valKey, agg, false);
+          if (g === "filtered_rollups") {
+            const t = bucketMs(bucket[i]);
+            if (t !== null) {
+              const root = (rollup.filteredSeries ??= new Map());
+              const byVal = root.get(name) ?? new Map<string, Map<number, RollupAgg>>();
+              root.set(name, byVal);
+              const byBucket = byVal.get(valKey) ?? new Map<number, RollupAgg>();
+              byVal.set(valKey, byBucket);
+              const target = byBucket.get(t);
+              if (target) addAgg(target, agg);
+              else byBucket.set(t, sumAggs([agg]));
+            }
+          }
         }
     }
+  }
+  if (tsBucketsMap.size > 0) {
+    rollup.timeSeries = [...tsBucketsMap.values()].sort((a, b) => a.t - b.t);
+  }
+  if (sliceBuilders.size > 0) {
+    rollup.slices = new Map(
+      [...sliceBuilders].map(([pName, entry]) => [
+        pName,
+        {
+          total: entry.total,
+          truncated: entry.truncated,
+          values: new Map(
+            [...entry.values].map(([pVal, slice]) => [
+              pVal,
+              {
+                buckets: [...slice.buckets.values()].sort((a, b) => a.t - b.t),
+                fields: slice.fields,
+                fieldTotals: slice.fieldTotals,
+                truncated: slice.truncated,
+                ipSketch: slice.ipSketch,
+                total: slice.total,
+              },
+            ]),
+          ),
+        },
+      ]),
+    );
   }
   return guard(rollup, groups);
 }
@@ -1036,6 +1241,48 @@ function mergeKept(
         else targetByVal.set(v, hll.clone());
       }
     }
+  }
+  if (keep("overview")) {
+    const ipSketch = own(rollup, "ipSketch");
+    if (ipSketch) {
+      if (out.ipSketch) out.ipSketch.merge(ipSketch);
+      else out.ipSketch = ipSketch.clone();
+    }
+  }
+  if (keep("time_series")) {
+    const timeSeries = own(rollup, "timeSeries");
+    if (timeSeries && timeSeries.length > 0) {
+      const byT = new Map<number, MinuteBucket>();
+      for (const b of out.timeSeries ?? []) byT.set(b.t, { ...b });
+      for (const b of timeSeries) {
+        const cur = byT.get(b.t);
+        if (cur) {
+          cur.requests += b.requests;
+          cur.bytes += b.bytes;
+          cur.s4xx += b.s4xx;
+          cur.s5xx += b.s5xx;
+          cur.hits += b.hits;
+          cur.cacheRows += b.cacheRows;
+        } else {
+          byT.set(b.t, { ...b });
+        }
+      }
+      out.timeSeries = [...byT.values()].sort((a, b) => a.t - b.t);
+    }
+  }
+  if (keep("field_totals")) {
+    const fieldTotals = own(rollup, "fieldTotals");
+    if (fieldTotals) {
+      const target = (out.fieldTotals ??= new Map<string, number>());
+      for (const [f, n] of fieldTotals) {
+        if (keep(`all_fields/${f}`)) target.set(f, (target.get(f) ?? 0) + n);
+      }
+    }
+  }
+  const filteredSeries = own(rollup, "filteredSeries");
+  if (filteredSeries) {
+    const target = (out.filteredSeries ??= new Map());
+    addSeries(target, filteredSeries, (field) => keep(`filtered_rollups/${field}`));
   }
 }
 
@@ -1310,6 +1557,7 @@ export function clearRollupQueryCache(): void {
   inflight.clear();
   inflightMerged.clear();
   decoded.clear();
+  decodedReadStats.clear();
   mergedResults.clear();
 }
 
@@ -1335,6 +1583,15 @@ type EncodedAgg = {
   sk?: Partial<Record<keyof RollupSketches, string>>;
 };
 
+type EncodedPivotSlice = {
+  buckets: MinuteBucket[];
+  fields: [string, [string, number][]][];
+  fieldTotals: [string, number][];
+  truncated: string[];
+  ipSketch?: string | null;
+  total: number;
+};
+
 type EncodedRollup = {
   v: 1 | 2 | 3;
   step: number;
@@ -1349,6 +1606,11 @@ type EncodedRollup = {
   groups?: [string, [string, [string, EncodedAgg][]][]][];
   waterfall?: Record<string, number | null>;
   overview?: Record<string, number | null>;
+  ipSketch?: string | null;
+  timeSeries?: MinuteBucket[];
+  fieldTotals?: [string, number | null][];
+  slices?: [string, { total: number; truncated: boolean; values: [string, EncodedPivotSlice][] }][];
+  filteredSeries?: [string, [string, [number, EncodedAgg][]][]][];
   assets?: [string, Record<string, number | null>][];
   samples?: [string, number, string | null, number | null, number | null, number | null, (number | null)?][];
   value?: [string, [string, [number, Record<string, number | null>][]][]][];
@@ -1525,6 +1787,39 @@ export function serializeDecodedRollup(rollup: Rollup): ArrayBuffer {
   if (waterfall) payload.waterfall = encodeNumsRecord(waterfall, WATERFALL_KEYS);
   const overview = own(rollup, "overview");
   if (overview) payload.overview = encodeNumsRecord(overview, OVERVIEW_KEYS);
+  const ipSketch = own(rollup, "ipSketch");
+  if (ipSketch) payload.ipSketch = bytesToBase64(ipSketch.toBytes());
+  const timeSeries = own(rollup, "timeSeries");
+  if (timeSeries && timeSeries.length > 0) payload.timeSeries = timeSeries;
+  const fieldTotals = own(rollup, "fieldTotals");
+  if (fieldTotals && fieldTotals.size > 0) {
+    payload.fieldTotals = [...fieldTotals].map(([k, n]) => [k, encodeNum(n)]);
+  }
+  const slices = own(rollup, "slices");
+  if (slices && slices.size > 0) {
+    payload.slices = [...slices].map(([pName, pEntry]) => [
+      pName,
+      {
+        total: pEntry.total,
+        truncated: pEntry.truncated,
+        values: [...pEntry.values].map(([pVal, slice]) => [
+          pVal,
+          {
+            buckets: slice.buckets,
+            fields: [...slice.fields].map(([f, m]) => [f, [...m]]),
+            fieldTotals: [...slice.fieldTotals],
+            truncated: [...slice.truncated],
+            ...(slice.ipSketch ? { ipSketch: bytesToBase64(slice.ipSketch.toBytes()) } : {}),
+            total: slice.total,
+          },
+        ]),
+      },
+    ]);
+  }
+  const filteredSeries = own(rollup, "filteredSeries");
+  if (filteredSeries && filteredSeries.size > 0) {
+    payload.filteredSeries = encodeSeriesMap(filteredSeries);
+  }
   const assets = own(rollup, "assets");
   if (assets && assets.size > 0) {
     payload.assets = [...assets].map(([k, asset]) => [k, encodeNumsRecord(asset, ASSET_KEYS)]);
@@ -1634,6 +1929,38 @@ export function deserializeDecodedRollup(
   }
   if (raw.waterfall) rollup.waterfall = decodeNumsRecord<RollupWaterfall>(raw.waterfall, WATERFALL_KEYS);
   if (raw.overview) rollup.overview = decodeNumsRecord<RollupOverview>(raw.overview, OVERVIEW_KEYS);
+  if (typeof raw.ipSketch === "string") {
+    rollup.ipSketch = Hll.fromBytes(base64ToBytes(raw.ipSketch));
+  }
+  if (raw.timeSeries) rollup.timeSeries = raw.timeSeries;
+  if (raw.fieldTotals) {
+    rollup.fieldTotals = new Map(raw.fieldTotals.map(([k, n]) => [k, decodeNum(n)]));
+  }
+  if (raw.slices) {
+    rollup.slices = new Map(
+      raw.slices.map(([pName, pEntry]) => [
+        pName,
+        {
+          total: pEntry.total,
+          truncated: pEntry.truncated,
+          values: new Map(
+            pEntry.values.map(([pVal, slice]) => [
+              pVal,
+              {
+                buckets: slice.buckets,
+                fields: new Map(slice.fields.map(([f, pairs]) => [f, new Map(pairs)])),
+                fieldTotals: new Map(slice.fieldTotals),
+                truncated: new Set(slice.truncated),
+                ipSketch: typeof slice.ipSketch === "string" ? Hll.fromBytes(base64ToBytes(slice.ipSketch)) : null,
+                total: slice.total,
+              },
+            ]),
+          ),
+        },
+      ]),
+    );
+  }
+  if (raw.filteredSeries) rollup.filteredSeries = decodeSeriesMap(raw.filteredSeries);
   if (raw.assets) {
     const assets = new Map<string, RollupAsset>();
     for (const [k, asset] of raw.assets) assets.set(k, decodeNumsRecord<RollupAsset>(asset, ASSET_KEYS));
@@ -1686,6 +2013,8 @@ function decodedRollupIdentity(
   ]);
 }
 
+const decodedReadStats = new Map<string, { byteLength: number; cached: boolean; downloadedBytes: number; cdn?: string | null }>();
+
 function decodeCached(
   source: RollupSource,
   file: ManifestFile,
@@ -1699,7 +2028,7 @@ function decodeCached(
       new DOMException("The operation was aborted.", "AbortError"),
     );
   }
-  const key = `${source.cacheScope ?? "default"}|${file.key}|${spec?.id ?? "whole"}`;
+  const key = `${source.cacheScope ?? "default"}|${file.key}|${file.size}|${spec?.id ?? "whole"}`;
   const hit = decoded.get(key);
   if (hit) {
     decoded.delete(key);
@@ -1727,20 +2056,25 @@ function decodeCached(
         }
         if (rawBytes) {
           const cached = deserializeDecodedRollup(rawBytes, spec);
-          if (cached) return cached;
+          if (cached) {
+            decodedReadStats.set(key, { byteLength: file.size || rawBytes.byteLength, cached: true, downloadedBytes: 0, cdn: null });
+            return cached;
+          }
         }
       }
     }
     let rollup: Rollup | null;
     if (spec) {
-      const { parts } = await readSummaryProjection(source, file, spec, signal);
+      const { parts, cached, downloadedBytes, cdn } = await readSummaryProjection(source, file, spec, signal);
       signal?.throwIfAborted();
       if (callRollupEpoch !== rollupEpoch) {
         throw new DOMException("The operation was aborted.", "AbortError");
       }
+      const byteLength = parts.reduce((sum, part) => sum + part.byteLength, 0);
+      decodedReadStats.set(key, { byteLength, cached, downloadedBytes, cdn });
       rollup = await decodeRollup(parts, step, spec);
     } else {
-      const { bytes } = await fetchLanes.run(
+      const { bytes, cached, cdn } = await fetchLanes.run(
         "summary",
         () => source.fetchFile(file.key, signal, { priority: "high" }),
         signal,
@@ -1749,6 +2083,12 @@ function decodeCached(
       if (callRollupEpoch !== rollupEpoch) {
         throw new DOMException("The operation was aborted.", "AbortError");
       }
+      decodedReadStats.set(key, {
+        byteLength: bytes.byteLength,
+        cached,
+        downloadedBytes: cached ? 0 : bytes.byteLength,
+        cdn,
+      });
       rollup = await decodeRollup(bytes, step);
     }
     if (callRollupEpoch !== rollupEpoch || signal?.aborted) {
@@ -1777,10 +2117,179 @@ function decodeCached(
   if (callRollupEpoch === rollupEpoch && !signal?.aborted) {
     decoded.set(key, pending);
     while (decoded.size > DECODED_LIMIT) {
-      decoded.delete(decoded.keys().next().value!);
+      const oldest = decoded.keys().next().value!;
+      decoded.delete(oldest);
+      decodedReadStats.delete(oldest);
     }
   }
   return pending;
+}
+
+/**
+ * Converts a decoded `Rollup` from the shared `rollup-query.ts` reader into a
+ * Dashboard `DecodedSummary`, preserving `PIVOT_FIELDS` slices for older summaries
+ * and checking bucket bounds + custom-field completeness.
+ */
+export function rollupToDecodedSummary(
+  rollup: Rollup,
+  fromMs: number,
+  toMs: number,
+  custom: readonly CustomField[] = [],
+  { slices: withSlices = false }: { slices?: boolean } = {},
+): DecodedSummary | null {
+  const ownTimeSeries = own(rollup, "timeSeries") ?? [];
+  for (const b of ownTimeSeries) {
+    if (b.t < fromMs || b.t + 60_000 > toMs) return null;
+  }
+  const cards = new Set<string>(CARD_FIELDS);
+  const types = new Map(custom.map((f) => [f.id, f.type]));
+  for (const f of custom) cards.add(f.id);
+
+  const ownFieldTotals = own(rollup, "fieldTotals") ?? new Map<string, number>();
+  for (const f of custom) {
+    if (!ownFieldTotals.has(f.id)) return null;
+  }
+
+  const convertCounts = (fieldsMap: Map<string, Map<string, number>>) => {
+    const out: Record<string, [Scalar, number][]> = {};
+    for (const [name, valMap] of fieldsMap) {
+      if (!cards.has(name)) continue;
+      const entries: [Scalar, number][] = [];
+      for (const [rawVal, count] of valMap) {
+        const typed = summaryValue(name, rawVal, types.get(name));
+        if (typed === null) continue;
+        entries.push([typed, count]);
+      }
+      if (entries.length > 0) out[name] = entries;
+    }
+    return out;
+  };
+
+  const nonNull: Record<string, number> = {};
+  for (const [name, n] of ownFieldTotals) {
+    if (cards.has(name)) nonNull[name] = n;
+  }
+  const truncated: string[] = [];
+  for (const key of rollup.truncated) {
+    if (key.startsWith("all_fields/")) {
+      const name = key.slice("all_fields/".length);
+      if (cards.has(name)) truncated.push(name);
+    }
+  }
+  const sortedBuckets = ownTimeSeries.map((b) => ({ ...b })).sort((a, b) => a.t - b.t);
+  const totalRequests = sortedBuckets.reduce((sum, b) => sum + b.requests, 0);
+
+  let slices: Map<string, PivotSlices> | undefined;
+  const ownSlices = withSlices ? own(rollup, "slices") : undefined;
+  if (ownSlices && ownSlices.size > 0) {
+    slices = new Map();
+    for (const [pName, pEntry] of ownSlices) {
+      const valMap = new Map<string, DecodedSummary>();
+      for (const [pVal, slice] of pEntry.values) {
+        for (const b of slice.buckets) {
+          if (b.t < fromMs || b.t + 60_000 > toMs) return null;
+        }
+        const sliceNonNull: Record<string, number> = {};
+        for (const [f, n] of slice.fieldTotals) {
+          if (cards.has(f)) sliceNonNull[f] = n;
+        }
+        const sliceBuckets = slice.buckets.map((b) => ({ ...b })).sort((a, b) => a.t - b.t);
+        valMap.set(pVal, {
+          rollup: {
+            minTs: sliceBuckets.length ? sliceBuckets[0].t : Infinity,
+            maxTs: sliceBuckets.length ? sliceBuckets[sliceBuckets.length - 1].t : -Infinity,
+            totalRequests: slice.total,
+            hasBytes: true,
+            buckets: sliceBuckets,
+            counts: convertCounts(slice.fields),
+            nonNull: sliceNonNull,
+          },
+          truncated: [...slice.truncated].filter((f) => cards.has(f)),
+          ipSketch: slice.ipSketch ? slice.ipSketch.clone() : null,
+        });
+      }
+      slices.set(pName, { total: pEntry.total, truncated: pEntry.truncated, values: valMap });
+    }
+  }
+
+  return {
+    rollup: {
+      minTs: sortedBuckets.length ? sortedBuckets[0].t : Infinity,
+      maxTs: sortedBuckets.length ? sortedBuckets[sortedBuckets.length - 1].t : -Infinity,
+      totalRequests,
+      hasBytes: true,
+      buckets: sortedBuckets,
+      counts: convertCounts(rollup.fields),
+      nonNull,
+    },
+    truncated,
+    ipSketch: own(rollup, "ipSketch")?.clone() ?? null,
+    ...(slices ? { slices } : {}),
+  };
+}
+
+/** Whether the shared rollup cache holds a decoded entry for this summary file & spec. */
+export function hasCachedSummaryRollup(
+  source: RollupSource,
+  file: ManifestFile,
+  spec?: SummarySpec,
+): boolean {
+  const key = `${source.cacheScope ?? "default"}|${file.key}|${file.size}|${spec?.id ?? "whole"}`;
+  return decoded.has(key);
+}
+
+/**
+ * Reads a Dashboard summary file through the shared `rollup-query.ts` reader
+ * and cache, returning the decoded Dashboard summary plus byte/cache stats.
+ */
+export async function readDashboardSummaryViaRollup(
+  source: RollupSource,
+  file: ManifestFile,
+  spec: SummarySpec,
+  fromMs: number,
+  toMs: number,
+  customFields: readonly CustomField[] = [],
+  signal?: AbortSignal,
+  options: { slices?: boolean } = {},
+): Promise<{
+  decoded: DecodedSummary | null;
+  byteLength: number;
+  cached: boolean;
+  downloadedBytes: number;
+  cdn?: string | null;
+}> {
+  const key = `${source.cacheScope ?? "default"}|${file.key}|${file.size}|${spec.id}`;
+  const wasCached = decoded.has(key);
+  const rollup = await decodeCached(source, file, spec, signal, rollupEpoch);
+  const meta = decodedReadStats.get(key);
+  const byteLength = meta?.byteLength ?? file.size;
+  const cached = wasCached || (meta?.cached ?? false);
+  const downloadedBytes = wasCached ? 0 : (meta?.downloadedBytes ?? 0);
+  if (!rollup) {
+    return { decoded: null, byteLength, cached, downloadedBytes, cdn: meta?.cdn };
+  }
+  const converted = rollupToDecodedSummary(rollup, fromMs, toMs, customFields, options);
+  return {
+    decoded: converted,
+    byteLength,
+    cached,
+    downloadedBytes: wasCached ? 0 : downloadedBytes,
+    cdn: meta?.cdn,
+  };
+}
+
+/**
+ * Returns the bucketed `filtered_rollups` series for a `(field, value)` filter,
+ * or null if the rollup lacks `filtered_rollups` for that field.
+ */
+export function rollupFilteredSeries(
+  rollup: Rollup,
+  field: string,
+  value: string,
+): Map<number, RollupAgg> | null {
+  assertLoaded(rollup.loaded, "filtered_rollups");
+  if (!rollup.present?.has(`filtered_rollups/${field}`)) return null;
+  return own(rollup, "filteredSeries")?.get(field)?.get(value) ?? new Map();
 }
 
 /**

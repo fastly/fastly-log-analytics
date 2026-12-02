@@ -15,7 +15,6 @@ import { getDuckDBEngine, arrowTableToRows } from "./duckdb";
 import {
   clearDashboardMemo,
   runDashboard as runInline,
-  searchFieldSummaries as searchSummariesInline,
   searchFieldValues as searchInline,
   type DashboardResult,
   type EngineOptions,
@@ -121,7 +120,6 @@ class DashboardWorkerClient extends BaseWorkerRpcClient<WorkerMessage> {
       msg.type === "result" ||
       msg.type === "rollupResult" ||
       msg.type === "searchResult" ||
-      msg.type === "searchSummariesResult" ||
       msg.type === "sqlResult" ||
       msg.type === "presentColumnsResult"
     ) {
@@ -192,7 +190,7 @@ class DashboardWorkerClient extends BaseWorkerRpcClient<WorkerMessage> {
 
   search(
     options: SearchFieldOptions,
-    mode: "search" | "searchSummaries",
+    mode: "search" = "search",
   ): Promise<unknown> {
     if (options.signal?.aborted) {
       return Promise.reject(new DOMException("Aborted", "AbortError"));
@@ -203,9 +201,7 @@ class DashboardWorkerClient extends BaseWorkerRpcClient<WorkerMessage> {
         ...debugTelemetry(),
         serviceId: options.serviceId,
       });
-      return mode === "searchSummaries"
-        ? searchSummariesInline(source, options)
-        : searchInline(source, options);
+      return searchInline(source, options);
     }
 
     const id = this.allocateId();
@@ -841,40 +837,6 @@ export function searchFieldValuesInWorker(
   } = {},
 ): Promise<{ value: Scalar; count: number }[]> {
   return searchFieldValues({
-    from,
-    to,
-    column,
-    query,
-    filters,
-    ...options,
-  });
-}
-
-export function searchFieldSummaries(
-  options: SearchFieldOptions,
-): Promise<{ entries: { value: Scalar; count: number }[]; partial: boolean }> {
-  return getClient().search(options, "searchSummaries") as Promise<{
-    entries: { value: Scalar; count: number }[];
-    partial: boolean;
-  }>;
-}
-
-export function searchFieldSummariesInWorker(
-  from: string,
-  to: string,
-  column: CardField,
-  query: string,
-  filters: DashboardFilter[],
-  options: {
-    edgeOnly?: boolean;
-    manifest?: Manifest;
-    limit?: number;
-    signal?: AbortSignal;
-    customFields?: readonly CustomField[];
-    serviceId?: string;
-  } = {},
-): Promise<{ entries: { value: Scalar; count: number }[]; partial: boolean }> {
-  return searchFieldSummaries({
     from,
     to,
     column,

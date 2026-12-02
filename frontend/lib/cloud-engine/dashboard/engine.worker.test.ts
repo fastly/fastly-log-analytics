@@ -18,7 +18,6 @@ vi.mock("./sources", () => ({ browserSource }));
 vi.mock("./engine", () => ({
   clearDashboardMemo,
   runDashboard,
-  searchFieldSummaries: vi.fn(),
   searchFieldValues: vi.fn(),
 }));
 vi.mock("./manifest", () => ({

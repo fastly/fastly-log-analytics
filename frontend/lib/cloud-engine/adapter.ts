@@ -1,10 +1,10 @@
 import { z } from "zod";
 import { scopedFetchJson } from "./range-loader";
+import { streamCloudRange, type EnsureCloudRangeOptions } from "./chunk-runner";
 import {
   answerRollupInWorker,
   prewarmRollupWorker,
   runInWorker,
-  searchFieldSummariesInWorker,
   searchFieldValuesInWorker,
   setDashboardCacheIdentity,
 } from "./dashboard/client";
@@ -13,10 +13,11 @@ import { isCloudConfigMutation } from "./mode";
 import popLocations from "../../../catalog_data/pop_locations.json";
 
 z.config({ jitless: true });
-import { assetsScanColumns, handleAssetsRequest, type AssetsQueryParams } from "./assets";
+import { assetsScanColumns, handleAssetsRequest, queryAssetsAggregatesChunked, type AssetsQueryParams } from "./assets";
 import { assetsRollupEligible } from "./assets-rollup";
+import { bubbleupCloudChunked } from "./bubbleup";
 import { BOT_UA_CLASSIFY_LIMIT, classifyUserAgentCounts } from "./bots/classify";
-import { CMCD_REQUIRED_ANY_COLUMNS, cmcdScanColumns, handleCmcdRequest, type CmcdQueryParams } from "./cmcd";
+import { CMCD_REQUIRED_ANY_COLUMNS, cmcdScanColumns, handleCmcdRequest, queryCmcdAggregatesChunked, type CmcdQueryParams } from "./cmcd";
 import { cmcdRollupEligible } from "./cmcd-rollup";
 import {
   formatAsnDisplayLabel,
@@ -32,6 +33,8 @@ import { currentStoreMetaEpoch } from "./dashboard/file-store";
 import { WHOLE_FALLBACK_HIGH_FANOUT_MAX_BYTES } from "./dashboard/parquet-projection";
 import { parseVcpuMsHeader } from "./dashboard/sources";
 import { customCards, type CardField, type CustomField } from "./dashboard/summaries";
+import { defineSummarySpec } from "./dashboard/summary-projection";
+import { TDigest } from "./dashboard/tdigest";
 import {
   build_insights_envelope,
   CURRENT_WINDOW_INSIGHT_DETECTORS,
@@ -41,23 +44,24 @@ import {
   type InsightCard,
   type InsightsRequest,
 } from "./insights";
-import { insightFollowUpChunks, insightScanColumns, insightsOverBudget, queryCloudInsights, queryCloudCacheCollapse } from "./insight-scans";
+import { CACHE_COLLAPSE_COLUMNS, insightFollowUpChunks, insightScanColumns, insightsOverBudget, queryCloudInsights, queryCloudCacheCollapse } from "./insight-scans";
 import { INSIGHTS_DEFERRED, insightsDeferredDetectors, insightsSchemaUnevaluatedDetectors } from "./insights-rollup";
 import {
   CLOUD_SCORING_SCAN_ROUTES,
   cloudScoringPreflight,
   cloudScoringRead,
+  queryCloudScoringChunked,
   scoringRequiredAnyColumns,
   scoringScanColumns,
   type ScoringRangeLoader,
 } from "./scoring-reads";
-import { handleNetworkRequest, networkScanColumns, networkScans, type NetworkQueryParams } from "./network";
+import { handleNetworkRequest, handleNetworkRequestChunked, networkScanColumns, networkScans, type NetworkQueryParams } from "./network";
 import { isNetworkPartial, mergeNetworkPartial, networkRollupEligible } from "./network-rollup";
-import type { RollupResult } from "./dashboard/rollup-query";
+import { queryRollup, rebucketSeries, rollupFilteredSeries, type RollupResult } from "./dashboard/rollup-query";
 import { answerFromRollup } from "./rollup-answer";
-import { handleOriginRequest, originScanColumns } from "./origin";
+import { handleOriginRequest, handleOriginRequestChunked, originScanColumns } from "./origin";
 import { originRollupEligible } from "./origin-rollup";
-import { handlePerformanceRequest, performanceScanColumns } from "./performance";
+import { handlePerformanceRequest, handlePerformanceRequestChunked, performanceScanColumns } from "./performance";
 import { performanceRollupEligible } from "./performance-rollup";
 import { securityRollupEligible } from "./security-rollup";
 import {
@@ -75,11 +79,16 @@ import { UnsupportedRumFilterError, type RumQueryParams } from "./rum";
 import { rumRollupEligible } from "./rum-rollup";
 import {
   cloudRumAnalytics,
+  cloudRumAnalyticsChunked,
   cloudRumLiveEvents,
+  cloudRumLiveEventsChunked,
   cloudRumRequestLog,
+  cloudRumRequestLogChunked,
   cloudRumUsage,
+  cloudRumUsageChunked,
   cloudRumWaterfall,
-  queryRumResourceTimings,
+  queryRumResourceTimingsChunked,
+  rumWaterfallColumns,
 } from "./rum-wire";
 import { handlePatternsRequest } from "./drain";
 import { compilePipeToDuckDBSql } from "../pipe-compiler";
@@ -127,14 +136,22 @@ import { captureCloudQueryContext, measureCloudQuery, publishCloudWorkerTelemetr
 import { compileFiltersToSql, duckSqlString, FIELD_DUCKDB_TYPES, getDuckDBEngine, type DuckDBColumnType, type DuckDBReadContext } from "./dashboard/duckdb";
 import type { RowGroupFilterPredicate } from "./dashboard/parquet-projection";
 import type { components } from "@/types/api.generated";
-import { handleSecurityRequest, securityMaskIps, securityScanColumns, threatIntelScanColumns } from "./security";
+import {
+  handleSecurityRequest,
+  handleSecurityRequestChunked,
+  securityMaskIps,
+  securityScanColumns,
+  threatIntelScanColumns,
+} from "./security";
 import { cloudScoringControlBridge } from "./scoring-bridge";
 import { buildCloudShareStatusPayload, shareAuditRows } from "./share-audit";
 import {
   clearCloudSessionKeys,
   handleSessionsDetail,
   handleSessionsList,
+  handleSessionsListChunked,
   openSessionToken,
+  sessionsDetailColumns,
   sessionsListColumns,
   type SessionDetailRequest,
   type SessionsListRequest,
@@ -186,7 +203,7 @@ import {
   fetchUsageSummary,
   reconcileSnapshot,
 } from "./usage/summary";
-import { handleValueRequest, valueScanColumns, type ValueQueryParams } from "./value";
+import { handleValueRequest, queryValueSummaryChunked, valueScanColumns, type ValueQueryParams } from "./value";
 import { valueRollupEligible } from "./value-rollup";
 import {
   useDebugStore,
@@ -499,6 +516,8 @@ const ROLLUP_CHART_METRICS = new Map([
   ["5xx", "COUNT(*) FILTER (WHERE status >= 500 AND status < 600)"],
   ["4xx", "COUNT(*) FILTER (WHERE status >= 400 AND status < 500)"],
   ["hit_rate", "ROUND(100.0 * COUNT(*) FILTER (WHERE cache ILIKE 'HIT%') / NULLIF(COUNT(*), 0), 2)"],
+  ["error_rate", "ROUND(100.0 * COUNT(*) FILTER (WHERE status >= 400 AND status < 600) / NULLIF(COUNT(*), 0), 2)"],
+  ["bandwidth", "COALESCE(SUM(resp_bytes), 0)"],
 ]);
 const RAW_CHART_METRICS = new Map([
   ["p50_latency", "QUANTILE_CONT(elapsed, 0.5) / 1000.0"],
@@ -509,6 +528,133 @@ const RAW_CHART_METRICS = new Map([
   ["req_size", "MEDIAN(CASE WHEN req_bytes IS NULL AND req_header_bytes IS NULL THEN NULL ELSE COALESCE(req_bytes, 0) + COALESCE(req_header_bytes, 0) END)"],
   ["throughput", "SUM(CASE WHEN cache ILIKE 'HIT%' THEN COALESCE(resp_bytes, 0) ELSE 0 END)"],
 ]);
+
+const DASHBOARD_FILTERED_ROLLUP_FIELDS = new Set([
+  "status", "cache", "pop", "country", "proto", "method", "content_type", "edge",
+]);
+
+const DASHBOARD_FILTERED_ROLLUP_SPEC = defineSummarySpec({
+  groups: ["filtered_rollups", "dim_totals"],
+  columns: ["requests", "errors", "status_5xx", "cache_hits", "hit_requests", "resp_bytes_sum", "elapsed_hist", "ttfb_hist"],
+  only: {
+    requests: ["filtered_rollups"],
+    errors: ["filtered_rollups"],
+    status_5xx: ["filtered_rollups"],
+    cache_hits: ["filtered_rollups"],
+    hit_requests: ["filtered_rollups"],
+    resp_bytes_sum: ["filtered_rollups"],
+    elapsed_hist: ["filtered_rollups"],
+    ttfb_hist: ["filtered_rollups"],
+  },
+});
+
+function dashboardChartScanColumns(
+  metric: unknown,
+  filters: unknown,
+  customFilters?: unknown,
+): string[] {
+  const m = typeof metric === "string" ? metric : "requests";
+  const metricCols: Record<string, readonly string[]> = {
+    p50_latency: ["elapsed"],
+    p95_latency: ["elapsed"],
+    p99_latency: ["elapsed"],
+    ttfb: ["ottfb", "ttfb"],
+    ttfb_ms: ["ttfb"],
+    req_size: ["req_bytes", "req_header_bytes"],
+    throughput: ["cache", "resp_bytes"],
+    "4xx": ["status"],
+    "5xx": ["status"],
+    error_rate: ["status"],
+    hit_rate: ["cache"],
+    bandwidth: ["resp_bytes"],
+    requests: [],
+  };
+  const filterCols = filtersPayloadToPredicates(
+    filters as Parameters<typeof filtersPayloadToPredicates>[0],
+    customFilters as Parameters<typeof filtersPayloadToPredicates>[1],
+  ).map((pred) => pred.field);
+  return [...new Set(["timestamp", "ts_ms", ...(metricCols[m] ?? []), ...filterCols])];
+}
+
+async function dashboardTimeseriesFromFilteredRollup(
+  serviceId: string | undefined,
+  fromMs: number,
+  toMs: number,
+  bucketMs: number,
+  metric: string,
+  filter: { field: string; value: string },
+  signal: AbortSignal,
+): Promise<{ totalRows: number; timeSeries: Array<{ time: string; value: number; category: null }> } | null> {
+  if (bucketMs < 300_000) return null;
+  if (![
+    "requests", "5xx", "4xx", "hit_rate", "error_rate", "bandwidth",
+    "p50_latency", "p95_latency", "p99_latency", "ttfb",
+  ].includes(metric)) return null;
+  const result = await queryRollup(cloudFileSource(serviceId), {
+    fromMs,
+    toMs,
+    signal,
+    spec: DASHBOARD_FILTERED_ROLLUP_SPEC,
+  });
+  if (!result || result.dataFromMs > fromMs || result.dataThroughMs < toMs) return null;
+  if (bucketMs % result.rollup.seriesStepMs !== 0) return null;
+  const series = rollupFilteredSeries(result.rollup, filter.field, filter.value);
+  if (!series) return null;
+  if (series.size === 0 && result.rollup.truncated.has(`filtered_rollups/${filter.field}`)) {
+    return null;
+  }
+  const rebucketed = new Map<number, ReturnType<typeof rebucketSeries> extends Map<string, infer V> | null ? (V extends Map<number, infer A> ? A : never) : never>();
+  let totalRows = 0;
+  for (const [t, agg] of series) {
+    if (t < fromMs || t >= toMs) continue;
+    totalRows += agg.requests;
+    const at = Math.floor(t / bucketMs) * bucketMs;
+    const existing = rebucketed.get(at);
+    if (!existing) {
+      rebucketed.set(at, {
+        ...agg,
+        hists: {
+          ttfb: agg.hists.ttfb ? Object.assign(Object.create(Object.getPrototypeOf(agg.hists.ttfb)), agg.hists.ttfb, { buckets: new Map(agg.hists.ttfb.buckets) }) : null,
+          elapsed: agg.hists.elapsed ? Object.assign(Object.create(Object.getPrototypeOf(agg.hists.elapsed)), agg.hists.elapsed, { buckets: new Map(agg.hists.elapsed.buckets) }) : null,
+          rtt: null, ottfb: null, ottlb: null, obytes: null, overhead: null,
+        },
+        sketches: { authPath: null, notFoundPath: null },
+      });
+    } else {
+      existing.requests += agg.requests;
+      existing.errors += agg.errors;
+      existing.status5xx += agg.status5xx;
+      existing.cacheHits += agg.cacheHits;
+      existing.respBytes += agg.respBytes;
+      if (agg.hists.elapsed) {
+        if (existing.hists.elapsed) existing.hists.elapsed.merge(agg.hists.elapsed);
+        else existing.hists.elapsed = Object.assign(Object.create(Object.getPrototypeOf(agg.hists.elapsed)), agg.hists.elapsed, { buckets: new Map(agg.hists.elapsed.buckets) });
+      }
+      if (agg.hists.ttfb) {
+        if (existing.hists.ttfb) existing.hists.ttfb.merge(agg.hists.ttfb);
+        else existing.hists.ttfb = Object.assign(Object.create(Object.getPrototypeOf(agg.hists.ttfb)), agg.hists.ttfb, { buckets: new Map(agg.hists.ttfb.buckets) });
+      }
+    }
+  }
+  const timeSeries: Array<{ time: string; value: number; category: null }> = [];
+  for (const [t, agg] of [...rebucketed.entries()].sort((a, b) => a[0] - b[0])) {
+    let value: number | null = null;
+    if (metric === "requests") value = agg.requests;
+    else if (metric === "5xx") value = agg.status5xx;
+    else if (metric === "4xx") value = Math.max(0, agg.errors - agg.status5xx);
+    else if (metric === "hit_rate") value = agg.requests > 0 ? Math.round((agg.cacheHits / agg.requests) * 10_000) / 100 : 0;
+    else if (metric === "error_rate") value = agg.requests > 0 ? (agg.errors / agg.requests) * 100 : 0;
+    else if (metric === "bandwidth") value = agg.respBytes;
+    else if (metric === "p50_latency") { const q = agg.hists.elapsed?.quantile(0.5); value = q == null ? null : q / 1000; }
+    else if (metric === "p95_latency") { const q = agg.hists.elapsed?.quantile(0.95); value = q == null ? null : q / 1000; }
+    else if (metric === "p99_latency") { const q = agg.hists.elapsed?.quantile(0.99); value = q == null ? null : q / 1000; }
+    else if (metric === "ttfb") { const q = agg.hists.ttfb?.quantile(0.95); value = q == null ? null : q / 1000; }
+    if (value !== null && Number.isFinite(value)) {
+      timeSeries.push({ time: new Date(t).toISOString(), value, category: null });
+    }
+  }
+  return { totalRows, timeSeries };
+}
 
 export interface CloudQueryTelemetryPayload {
   files_listed?: number;
@@ -1189,8 +1335,6 @@ const SECTION_ROLLUPS: Record<string, SectionRollup> = {
  * the read to the raw scan.
  */
 const RUM_REQUEST_EDGE_COLUMNS = ["timestamp", "ts_ms", "service_id", "rid", "elapsed", "asn"] as const;
-const RUM_REQUEST_EDGE_WINDOW_WIDTHS_MS = [4 * 3_600_000, 3_600_000, 15 * 60_000, 5 * 60_000, 60_000] as const;
-const RUM_ROLLUP_WINDOW_WIDTHS_MS = [12 * 3_600_000, 4 * 3_600_000, 3_600_000, 15 * 60_000, 5 * 60_000, 60_000] as const;
 
 function assertEpochSignal(signal: AbortSignal, entryMetaEpoch: number): void {
   signal.throwIfAborted();
@@ -1211,8 +1355,24 @@ async function loadRumRequestEdges(
   if (!rids.length || !(toMs > fromMs)) return result;
   assertEpochSignal(signal, entryMetaEpoch);
 
-  const loadEdgeRange = (candidateFromMs: number) => ensureCloudRange(
-    new Date(candidateFromMs).toISOString(),
+  const uniqueRids = [...new Set(rids.map((r) => String(r).trim()).filter(Boolean))];
+  if (!uniqueRids.length) return result;
+  const clauses = [
+    serviceId && serviceId !== "default"
+      ? `service_id = ${duckSqlString(serviceId)}`
+      : "1=1",
+    "rid IS NOT NULL",
+    "rid != ''",
+    `ts_ms >= ${Math.floor(fromMs)}`,
+    `ts_ms < ${Math.ceil(toMs)}`,
+  ];
+  if (uniqueRids.length <= 5000) {
+    clauses.push(`rid IN (${uniqueRids.map(duckSqlString).join(", ")})`);
+  }
+
+  const acc = new Map<string, { edgeSum: number; edgeCnt: number; asn: number | null }>();
+  await streamCloudRange(
+    new Date(fromMs).toISOString(),
     new Date(toMs).toISOString(),
     signal,
     ["request"],
@@ -1223,70 +1383,47 @@ async function loadRumRequestEdges(
         requireAnyColumns: ["rid"],
       },
     },
-  );
-
-  let effectiveFromMs = fromMs;
-  let loaded: DuckDBReadContext;
-  try {
-    loaded = await loadEdgeRange(fromMs);
-  } catch (error) {
-    if (!(error instanceof CloudBudgetError)) throw error;
-    let narrowed: DuckDBReadContext | null = null;
-    for (const widthMs of RUM_REQUEST_EDGE_WINDOW_WIDTHS_MS) {
-      const candidateFrom = Math.max(fromMs, toMs - widthMs);
-      if (!(candidateFrom > effectiveFromMs && candidateFrom < toMs)) continue;
+    async (loaded) => {
+      loaded.assertCurrent();
       assertEpochSignal(signal, entryMetaEpoch);
-      try {
-        narrowed = await loadEdgeRange(candidateFrom);
-        effectiveFromMs = candidateFrom;
-        break;
-      } catch (narrowError) {
-        if (!(narrowError instanceof CloudBudgetError)) throw narrowError;
+      const rows = await loaded.executeSql<{
+        rid: string;
+        edge_ms: number | null;
+        edge_cnt: number | null;
+        req_asn: number | null;
+      }>(
+        `SELECT rid, AVG(TRY_CAST(elapsed AS DOUBLE) / 1000.0) AS edge_ms, COUNT(TRY_CAST(elapsed AS DOUBLE)) AS edge_cnt, ANY_VALUE(asn) AS req_asn
+         FROM requests
+         WHERE ${clauses.join(" AND ")}
+         GROUP BY rid`,
+        [],
+        signal,
+      );
+      for (const row of rows) {
+        const rid = typeof row.rid === "string" ? row.rid : "";
+        if (!rid) continue;
+        const cur = acc.get(rid) ?? { edgeSum: 0, edgeCnt: 0, asn: null };
+        const cnt = row.edge_cnt != null ? Number(row.edge_cnt) : (row.edge_ms != null ? 1 : 0);
+        const avg = row.edge_ms != null ? Number(row.edge_ms) : NaN;
+        if (cnt > 0 && Number.isFinite(avg)) {
+          cur.edgeSum += avg * cnt;
+          cur.edgeCnt += cnt;
+        }
+        const rawAsn = row.req_asn != null ? Number(row.req_asn) : NaN;
+        if (cur.asn === null && Number.isFinite(rawAsn) && rawAsn > 0) {
+          cur.asn = Math.trunc(rawAsn);
+        }
+        acc.set(rid, cur);
       }
-    }
-    if (!narrowed) throw error;
-    loaded = narrowed;
+    },
+  );
+  for (const [rid, entry] of acc) {
+    result.set(rid, {
+      edgeMs: entry.edgeCnt > 0 ? entry.edgeSum / entry.edgeCnt : null,
+      asn: entry.asn,
+    });
   }
-
-  try {
-    loaded.assertCurrent();
-    assertEpochSignal(signal, entryMetaEpoch);
-    const uniqueRids = [...new Set(rids.map((r) => String(r).trim()).filter(Boolean))];
-    if (!uniqueRids.length) return result;
-    const clauses = [
-      serviceId && serviceId !== "default"
-        ? `service_id = ${duckSqlString(serviceId)}`
-        : "1=1",
-      "rid IS NOT NULL",
-      "rid != ''",
-      `ts_ms >= ${Math.floor(effectiveFromMs)}`,
-      `ts_ms < ${Math.ceil(toMs)}`,
-    ];
-    if (uniqueRids.length <= 5000) {
-      clauses.push(`rid IN (${uniqueRids.map(duckSqlString).join(", ")})`);
-    }
-    const rows = await loaded.executeSql<{ rid: string; edge_ms: number | null; req_asn: number | null }>(
-      `SELECT rid, AVG(TRY_CAST(elapsed AS DOUBLE) / 1000.0) AS edge_ms, ANY_VALUE(asn) AS req_asn
-       FROM requests
-       WHERE ${clauses.join(" AND ")}
-       GROUP BY rid`,
-      [],
-      signal,
-    );
-    for (const row of rows) {
-      const rid = typeof row.rid === "string" ? row.rid : "";
-      if (!rid) continue;
-      const rawEdge = row.edge_ms != null ? Number(row.edge_ms) : NaN;
-      const rawAsn = row.req_asn != null ? Number(row.req_asn) : NaN;
-      result.set(rid, {
-        edgeMs: Number.isFinite(rawEdge) ? rawEdge : null,
-        asn: Number.isFinite(rawAsn) && rawAsn > 0 ? Math.trunc(rawAsn) : null,
-      });
-    }
-    return result;
-  } finally {
-    loaded.release?.();
-  }
+  return result;
 }
 
 async function enrichRumRollupResourceTimings(
@@ -1302,60 +1439,38 @@ async function enrichRumRollupResourceTimings(
   analyticalQueue = new Promise<void>((resolve) => { releaseQueue = resolve; });
   const loading = beginCloudLoading("files");
   let success = false;
-  let rumRead: DuckDBReadContext | undefined;
   try {
     await previous;
     assertEpochSignal(signal, entryMetaEpoch);
-    const loadRumWindow = (fromIso: string) => ensureCloudRange(
-      fromIso,
-      end,
-      signal,
-      ["rum"],
-      { serviceId, rumTables: ["vitals"] },
+    const timings = await queryRumResourceTimingsChunked(
+      {
+        ...(params as RumQueryParams),
+        start_time: start,
+        end_time: end,
+        ...(serviceId ? { service_id: serviceId } : {}),
+        signal,
+        loadRequestEdges: (fromMs, toMs, rids) =>
+          loadRumRequestEdges(fromMs, toMs, rids, serviceId, signal, entryMetaEpoch),
+      },
+      async (onChunk) => {
+        await streamCloudRange(
+          start,
+          end,
+          signal,
+          ["rum"],
+          { serviceId, rumTables: ["vitals"] },
+          async (rumRead) => {
+            rumRead.assertCurrent();
+            assertEpochSignal(signal, entryMetaEpoch);
+            await onChunk(rumRead);
+          },
+        );
+      },
     );
-    const startMs = Date.parse(start);
-    const endMs = Date.parse(end);
-    let actualFrom = start;
-    try {
-      rumRead = await loadRumWindow(start);
-    } catch (error) {
-      if (!(error instanceof CloudBudgetError) || !Number.isFinite(startMs) || !Number.isFinite(endMs)) {
-        throw error;
-      }
-      let narrowed: DuckDBReadContext | null = null;
-      for (const widthMs of RUM_ROLLUP_WINDOW_WIDTHS_MS) {
-        const candidateMs = Math.max(startMs, endMs - widthMs);
-        if (!(candidateMs > startMs && candidateMs < endMs)) continue;
-        assertEpochSignal(signal, entryMetaEpoch);
-        const candidateIso = new Date(candidateMs).toISOString();
-        try {
-          narrowed = await loadRumWindow(candidateIso);
-          actualFrom = candidateIso;
-          break;
-        } catch (narrowError) {
-          if (!(narrowError instanceof CloudBudgetError)) throw narrowError;
-        }
-      }
-      if (!narrowed) throw error;
-      rumRead = narrowed;
-    }
-    rumRead.assertCurrent();
-    assertEpochSignal(signal, entryMetaEpoch);
-    const timings = await queryRumResourceTimings({
-      ...(params as RumQueryParams),
-      start_time: actualFrom,
-      end_time: end,
-      ...(serviceId ? { service_id: serviceId } : {}),
-      signal,
-      engine: rumRead,
-      loadRequestEdges: (fromMs, toMs, rids) =>
-        loadRumRequestEdges(fromMs, toMs, rids, serviceId, signal, entryMetaEpoch),
-    });
     assertEpochSignal(signal, entryMetaEpoch);
     success = true;
     return timings;
   } finally {
-    rumRead?.release?.();
     loading.finish(success);
     releaseQueue();
   }
@@ -1444,6 +1559,7 @@ async function cloudSectionRollup(
           {
             slowest_urls: timings?.slowest_urls ?? [],
             slowest_networks: timings?.slowest_networks ?? [],
+            ...(timings?.capped ? { capped: true } : {}),
           },
           request,
         );
@@ -1456,15 +1572,7 @@ async function cloudSectionRollup(
             400,
           );
         }
-        if (
-          request.signal.aborted ||
-          entryMetaEpoch !== currentStoreMetaEpoch() ||
-          isAdapterAbortError(enrichError)
-        ) {
-          throw enrichError;
-        }
-        console.warn("flp: /rum resource timings failed; returning empty slowest tables", enrichError);
-        return jsonResponse({ slowest_urls: [], slowest_networks: [] }, request);
+        throw enrichError;
       }
     }
     const answer = await rollupAnswer(path, {
@@ -1488,27 +1596,16 @@ async function cloudSectionRollup(
       !(answer as { no_data?: boolean }).no_data
     ) {
       if (hasVitalsFiles) {
-        try {
-          const timings = await enrichRumRollupResourceTimings(
-            start,
-            end,
-            params,
-            serviceId,
-            request.signal,
-            entryMetaEpoch,
-          );
-          if (timings) {
-            enriched = { ...(answer as Record<string, unknown>), ...timings };
-          }
-        } catch (enrichError) {
-          if (
-            request.signal.aborted ||
-            entryMetaEpoch !== currentStoreMetaEpoch() ||
-            isAdapterAbortError(enrichError)
-          ) {
-            throw enrichError;
-          }
-          console.warn("flp: /rum resource timings failed; returning summary without slowest tables", enrichError);
+        const timings = await enrichRumRollupResourceTimings(
+          start,
+          end,
+          params,
+          serviceId,
+          request.signal,
+          entryMetaEpoch,
+        );
+        if (timings) {
+          enriched = { ...(answer as Record<string, unknown>), ...timings };
         }
       }
     }
@@ -1516,7 +1613,13 @@ async function cloudSectionRollup(
     assertAdapterEpoch(request, entryMetaEpoch);
     return jsonResponse(decorated, request);
   } catch (error) {
-    if (request.signal.aborted || entryMetaEpoch !== currentStoreMetaEpoch() || isAdapterAbortError(error) || error instanceof InvalidUriEncodingError) {
+    if (
+      resourcesOnly ||
+      request.signal.aborted ||
+      entryMetaEpoch !== currentStoreMetaEpoch() ||
+      isAdapterAbortError(error) ||
+      error instanceof InvalidUriEncodingError
+    ) {
       throw error;
     }
     console.warn(`flp: ${route.label} summaries failed; reading raw Parquet`, error);
@@ -1530,7 +1633,6 @@ const insightBaselines = new WeakMap<Request, RollupResult>();
 const QUERY_TABLES = ["logs", "requests", "client_vitals", "client_errors"];
 const QUERY_CUSTOM_TYPES = { string: "VARCHAR", number: "DOUBLE", boolean: "BOOLEAN" } as const;
 const QUERY_FIRST_WINDOW_MS = 3_600_000;
-const SUB_HOUR_FILE_WINDOWS_MS = [15 * 60_000, 5 * 60_000, 60_000] as const;
 
 /**
  * A `/api/query` scan by the prepared request: its plan, the newest-window
@@ -1544,38 +1646,52 @@ type QueryScan = {
 };
 const queryScans = new WeakMap<Request, QueryScan>();
 /** A prepared /api/sessions list: where its first read begins, and how to load more. */
-const sessionScans = new WeakMap<Request, { loadedFromMs: number; loadRange: SessionsRangeLoader }>();
+const sessionScans = new WeakMap<Request, { loadedFromMs: number; loadRange: SessionsRangeLoader; fullStart: string; fullEnd: string }>();
 const scoringScans = new WeakMap<Request, ScoringRangeLoader>();
 const rumRequestEdgesScans = new WeakMap<Request, NonNullable<RumQueryParams["loadRequestEdges"]>>();
 const rumLiveEventsScans = new WeakMap<
   Request,
-  { windowFrom: number | null; widen: () => Promise<{ read: DuckDBReadContext; windowFrom: number | null }> }
+  { windowFrom: number | null; fullStart: string; fullEnd: string; widen: () => Promise<{ read: DuckDBReadContext; windowFrom: number | null }> }
 >();
-/**
- * The newest window a prepared raw scan narrowed to because its whole range
- * was over the browser budget; the answer is exact over this window.
- */
-const rawWindows = new WeakMap<Request, { data_from: string; data_through: string }>();
-/**
- * Raw scans whose answer over the newest part of a range is still meaningful,
- * so an over-budget range narrows (see `prepareCloudScan`) rather than 413s.
- * /query shortens its own way; /insights, session detail, session events and
- * exports must cover exactly what they were asked for.
- */
-const RAW_WINDOW_ROUTES = new RegExp(
-  "^/api/(?:dashboard/bubbleup|origin/.+|performance(?:/aggregates)?|security/(?:aggregates|bundle|threat-intel)" +
-  "|network(?:/(?:bundle|pop-health)|-health|-quality)|value/summary|assets/aggregates|cmcd/aggregates|sessions" +
-  "|insights/patterns|usage/rum-breakdown)$" +
-  "|^/api/services/[^/]+/(?:rum/(?:analytics|live-events)|scoring/(?!sessions/).+)$",
-);
 
-/** Adds the window a narrowed scan's answer covers to its JSON response. */
-async function withRawWindow(prepared: Request, response: Response | null): Promise<Response | null> {
-  const rawWindow = rawWindows.get(prepared);
-  if (!rawWindow || response?.status !== 200 || !response.headers.get("content-type")?.includes("json")) return response;
-  const body = await response.json() as unknown;
-  return jsonResponse(body && typeof body === "object" && !Array.isArray(body)
-    ? { ...body, raw_window: rawWindow } : body, prepared);
+type ChunkedScanPlan = {
+  from: string;
+  to: string;
+  datasets: readonly string[];
+  options: EnsureCloudRangeOptions;
+  initialError: CloudBudgetError;
+};
+const chunkedScans = new WeakMap<Request, ChunkedScanPlan>();
+
+function createEmptyReadContext(signal: AbortSignal): DuckDBReadContext {
+  return {
+    assertCurrent: () => { signal.throwIfAborted(); },
+    release: () => {},
+    getPresentColumns: async () => new Set<string>(),
+    getCustomColumnTypes: () => new Map(),
+    getFileMeta: () => undefined,
+    querySql: async () => [],
+    executeSql: async () => [],
+  };
+}
+
+async function runChunkedPlan(
+  plan: ChunkedScanPlan,
+  signal: AbortSignal,
+  onChunk: (read: DuckDBReadContext) => Promise<void>,
+  extra?: { newestFirst?: boolean; shouldStop?: () => boolean },
+): Promise<void> {
+  await streamCloudRange(
+    plan.from,
+    plan.to,
+    signal,
+    plan.datasets,
+    plan.options,
+    async (read) => {
+      await onChunk(read);
+    },
+    extra,
+  );
 }
 
 function queryBudgetError(error: CloudBudgetError, columns: readonly string[] | null): CloudBudgetError {
@@ -1958,13 +2074,17 @@ async function prepareCloudScan(
   }
   // Detail and arbitrary SQL may explicitly include their upper endpoint.
   const scanEnd = token || url.pathname === "/api/query" || url.pathname === "/api/query/pipe" ? new Date(Date.parse(end) + 1).toISOString() : end;
-  const insights = url.pathname === "/api/insights" || url.pathname === "/api/insights/cache-collapse-detail";
-  const filters = url.pathname === "/api/insights"
+  const insights = url.pathname === "/api/insights";
+  const isCacheCollapse = url.pathname === "/api/insights/cache-collapse-detail";
+  const isDashboard = DASHBOARD_PATH.test(url.pathname);
+  const filters = insights
     ? filtersPayloadToPredicates(params.filters as Parameters<typeof filtersPayloadToPredicates>[0], undefined) : [];
   const network = /^\/api\/network(?:\/(?:bundle|pop-health)|-health|-quality)$/.test(url.pathname);
   const originScan = url.pathname.startsWith("/api/origin/");
   const scoringRoute = url.pathname.match(/^\/api\/services\/[^/]+\/scoring\/(.+)$/)?.[1];
   const scanColumns = url.pathname === "/api/insights/patterns" ? ["url", "rid", "ts_ms", "service_id"]
+    : isCacheCollapse ? [...CACHE_COLLAPSE_COLUMNS]
+    : isDashboard ? dashboardChartScanColumns(params.chart_metric ?? params.metric, params.filters, params.custom_filters)
     : bubbleup ? bubbleupScanColumns(params.filters, params.custom_filters, resolveRequestMaskIpsAndRole(request, params).maskIps)
     : network ? networkScanColumns(url.pathname, params)
     : originScan ? originScanColumns(url.pathname, params)
@@ -1972,6 +2092,7 @@ async function prepareCloudScan(
     : url.pathname === "/api/assets/aggregates" ? assetsScanColumns(params.filters, params.sections)
     : /^\/api\/performance(?:\/aggregates)?$/.test(url.pathname) ? performanceScanColumns(params.filters)
     : url.pathname === "/api/sessions" ? sessionsListColumns(params.filters, params.sort_by)
+    : url.pathname === "/api/sessions/detail" ? sessionsDetailColumns()
     : /^\/api\/security\/(?:aggregates|bundle|proxies\/export)$/.test(url.pathname)
       ? securityScanColumns(
           params.filters,
@@ -1988,6 +2109,7 @@ async function prepareCloudScan(
         "timestamp", "ts_ms", "service_id", "rid", "method", "url", "host", "status", "cache",
         "pop", "country", "city", "region", "asn", "elapsed", "ttfb", "resp_bytes", "ip", "ua", "proto", "tls",
       ]
+    : rumWaterfall ? rumWaterfallColumns(resolveRequestMaskIpsAndRole(request, params).maskIps)
     : scoringRoute ? scoringScanColumns(scoringRoute) : null;
   const detectors = Array.isArray(params.detectors) ? params.detectors as string[] : undefined;
   const queryPlan = (url.pathname === "/api/query" || url.pathname === "/api/query/pipe") ? await planCloudQueryScan(params as unknown as QueryRequest, {
@@ -2017,7 +2139,9 @@ async function prepareCloudScan(
     });
   };
   const firstQueryWindow = queryPlan?.newestFirst ? queryWindow(0) : null;
-  const rowGroupFilters = !insights && scanColumns ? extractRowGroupFilters(params) : [];
+  const rowGroupFilters: RowGroupFilterPredicate[] = isCacheCollapse && typeof params.url === "string" && params.url
+    ? [{ field: "url", mode: "include", values: [params.url] }]
+    : !insights && scanColumns ? extractRowGroupFilters(params) : [];
   const loadSessions = async (fromMs: number, toMs: number, columns: readonly string[] | null) => {
     assertAdapterEpoch(request, entryMetaEpoch);
     return ensureCloudRange(
@@ -2044,8 +2168,7 @@ async function prepareCloudScan(
     request.headers.get("x-flp-insights-followup") === "1" ||
     request.headers.get("x-flp-insights-window-only") === "1"
   );
-  const loadRange = (wider: boolean, from = firstFrom) => ensureCloudRange(
-    from, scanEnd, request.signal, rumWaterfall ? ["request", "rum"] : rum ? ["rum"] : ["request"], {
+  const buildEnsureOptions = (wider: boolean): EnsureCloudRangeOptions => ({
     serviceId: decodedServiceId, customFields,
     ...insights ? { projection: {
       columns: insightScanColumns(filters, detectors),
@@ -2073,93 +2196,44 @@ async function prepareCloudScan(
       ...rowGroupFilters.length ? { filters: rowGroupFilters } : {},
     } } : {},
   });
-  // A range over budget is answered exactly over the widest newest window that fits
-  // (1h, then 4x wider, as /api/query widens), rather than refused.
-  const narrowable = !insights && !queryPlan && !token && RAW_WINDOW_ROUTES.test(url.pathname) && !params.network_residual;
-  let rawWindowFrom: string | null = null;
-  const loadNewestWindow = async (error: unknown): Promise<DuckDBReadContext> => {
-    if (!narrowable || !(error instanceof CloudBudgetError)) throw error;
-    const firstFromMs = Date.parse(firstFrom);
-    const froms: string[] = [];
-    for (let step = 0; ; step++) {
-      const from = queryWindow(step);
-      if (from === null || Date.parse(from) <= firstFromMs) break;
-      froms.unshift(from);
-    }
-    let lastBudgetError: CloudBudgetError = error;
-    const tryWindows = async (candidates: readonly string[]): Promise<DuckDBReadContext | null> => {
-      for (const from of candidates) {
-        assertAdapterEpoch(request, entryMetaEpoch);
-        try {
-          const narrowed = await loadRange(false, from);
-          rawWindowFrom = from;
-          return narrowed;
-        } catch (narrowError) {
-          if (!(narrowError instanceof CloudBudgetError)) throw narrowError;
-          lastBudgetError = narrowError;
-        }
-      }
-      return null;
-    };
-    const hourOrWider = await tryWindows(froms);
-    if (hourOrWider) return hourOrWider;
-    if (lastBudgetError.detail?.unit === "files" && sessionsFrom <= Date.parse(scanStart)) {
-      const subHourFroms = SUB_HOUR_FILE_WINDOWS_MS
-        .map((windowMs) => windowFromIso(windowMs, firstFromMs))
-        .filter((from): from is string => from !== null);
-    const subHour = await tryWindows(subHourFroms);
-      if (subHour) return subHour;
-    }
-    throw lastBudgetError;
-  };
-  const loadRequestLogRadius = async (error: unknown): Promise<DuckDBReadContext> => {
-    if (!rumRequestLog || !Number.isFinite(tsAnchorMs) || !(error instanceof CloudBudgetError)) {
-      throw error;
-    }
-    let lastBudgetError: CloudBudgetError = error;
-    for (const radiusMs of [30 * 60_000, 10 * 60_000, 2 * 60_000]) {
-      assertAdapterEpoch(request, entryMetaEpoch);
-      try {
-        return await ensureCloudRange(
-          new Date(tsAnchorMs - radiusMs).toISOString(),
-          new Date(tsAnchorMs + radiusMs).toISOString(),
-          request.signal,
-          ["request"],
-          {
-            serviceId: decodedServiceId,
-            customFields,
-            ...scanColumns ? { projection: { columns: scanColumns, requireAnyColumns: ["rid"] } } : {},
-          },
-        );
-      } catch (narrowError) {
-        if (!(narrowError instanceof CloudBudgetError)) throw narrowError;
-        lastBudgetError = narrowError;
-      }
-    }
-    throw lastBudgetError;
-  };
+  const datasets = rumWaterfall ? ["request", "rum"] : rum ? ["rum"] : ["request"];
+  const loadRange = (wider: boolean, from = firstFrom) => ensureCloudRange(
+    from, scanEnd, request.signal, datasets, buildEnsureOptions(wider),
+  );
+  const chunkable = !insights && !isCacheCollapse && !queryPlan && !token && !rumWaterfall && !params.network_residual;
+  let chunkPlan: ChunkedScanPlan | null = null;
   const read = queryPlan ? await loadQuery(firstQueryWindow ?? scanStart) : await loadRange(widenFollowUp).catch((error: unknown) => {
     // When no earlier pass loaded the window wide, its every-column read can outgrow the budget alone.
     if (widenFollowUp && error instanceof CloudBudgetError) return loadRange(false);
+    if (chunkable && error instanceof CloudBudgetError) {
+      chunkPlan = {
+        from: (url.pathname === "/api/sessions" || rumLiveEvents) ? scanStart : firstFrom,
+        to: scanEnd,
+        datasets,
+        options: buildEnsureOptions(false),
+        initialError: error,
+      };
+      return createEmptyReadContext(request.signal);
+    }
     throw error;
-  }).catch(loadRequestLogRadius).catch(loadNewestWindow).catch((error: unknown) => {
+  }).catch((error: unknown) => {
     throw network && error instanceof CloudBudgetError
       ? networkBudgetError(error, networkScans(url.pathname, params.sections), scanColumns) : error;
   });
   try {
     generation.assertCurrent();
     assertAdapterEpoch(request, entryMetaEpoch);
-    const rawWindow = rawWindowFrom === null ? null
-      : { data_from: rawWindowFrom, data_through: new Date(Date.parse(end)).toISOString() };
     let rumStep = 0;
     const attachRumScans = (prepared: Request) => {
       if (url.pathname.endsWith("/rum/analytics")) {
         rumRequestEdgesScans.set(prepared, (fromMs, toMs, rids) =>
           loadRumRequestEdges(fromMs, toMs, rids, decodedServiceId, request.signal, entryMetaEpoch));
       }
-      if (rumLiveEvents && firstRumLiveWindow !== null && rawWindowFrom === null) {
+      if (rumLiveEvents && firstRumLiveWindow !== null && !chunkPlan) {
         rumLiveEventsScans.set(prepared, {
           windowFrom: Date.parse(firstRumLiveWindow),
+          fullStart: scanStart,
+          fullEnd: scanEnd,
           widen: async () => {
             const nextFrom = queryWindow(++rumStep);
             assertAdapterEpoch(request, entryMetaEpoch);
@@ -2173,15 +2247,15 @@ async function prepareCloudScan(
     };
     if (request.method === "POST") {
       const prepared = bindCloudReadContext(new Request(request, { body: JSON.stringify({ ...params,
-        start_time: rawWindowFrom ?? params.start_time ?? start, end_time: params.end_time ?? end,
+        start_time: params.start_time ?? start, end_time: params.end_time ?? end,
         ...(decodedServiceId ? { service_id: decodedServiceId } : {}),
         ...(url.pathname.startsWith("/api/insights") ? { clamp_end: end } : {}),
       }) }), read);
       if (insightBaseline) insightBaselines.set(prepared, insightBaseline);
-      if (rawWindow) rawWindows.set(prepared, rawWindow);
+      if (chunkPlan) chunkedScans.set(prepared, chunkPlan);
       attachRumScans(prepared);
       if (url.pathname === "/api/sessions") {
-        sessionScans.set(prepared, { loadedFromMs: rawWindowFrom === null ? sessionsFrom : Date.parse(rawWindowFrom),
+        sessionScans.set(prepared, { loadedFromMs: sessionsFrom, fullStart: scanStart, fullEnd: scanEnd,
           loadRange: async (fromMs, toMs, columns) => {
             const loaded = await loadSessions(fromMs, toMs, columns);
             return { runSql: (sql) => loaded.executeSql<Record<string, unknown>>(sql, [], request.signal),
@@ -2201,12 +2275,11 @@ async function prepareCloudScan(
       }
       return prepared;
     }
-    if (rawWindowFrom !== null) url.searchParams.set("start_time", rawWindowFrom);
-    else if (!url.searchParams.has("start_time")) url.searchParams.set("start_time", start);
+    if (!url.searchParams.has("start_time")) url.searchParams.set("start_time", start);
     if (!url.searchParams.has("end_time")) url.searchParams.set("end_time", end);
     if (decodedServiceId && !url.searchParams.has("service_id")) url.searchParams.set("service_id", decodedServiceId);
     const prepared = bindCloudReadContext(new Request(url, request), read);
-    if (rawWindow) rawWindows.set(prepared, rawWindow);
+    if (chunkPlan) chunkedScans.set(prepared, chunkPlan);
     attachRumScans(prepared);
     if (/^\/api\/services\/[^/]+\/scoring\/(?:analytics|top-flagged)$/.test(url.pathname)) {
       scoringScans.set(prepared, async (fromMs, toMs, columns) => {
@@ -2645,9 +2718,21 @@ async function handleCloudRequestInner(
         }
         assertAdapterEpoch(request, entryMetaEpoch);
         read = cloudReadContext(prepared);
-        const response = await withRawWindow(prepared, /\/scoring\//.test(path)
-          ? await cloudScoringRead(prepared, { loadRange: scoringScans.get(prepared) })
-          : await dispatchCloudRequest(prepared, origin, cloudReadContext(prepared), entryMetaEpoch));
+        const chunkPlan = chunkedScans.get(prepared);
+        const scoringRouteName = path.match(/^\/api\/services\/[^/]+\/scoring\/(.+)$/)?.[1];
+        const response = (/\/scoring\//.test(path) && chunkPlan && scoringRouteName)
+          ? jsonResponse(
+              await queryCloudScoringChunked(
+                prepared,
+                scoringRouteName,
+                (onChunk) => runChunkedPlan(chunkPlan, prepared.signal, onChunk),
+                { loadRange: scoringScans.get(prepared) },
+              ),
+              prepared,
+            )
+          : /\/scoring\//.test(path)
+            ? await cloudScoringRead(prepared, { loadRange: scoringScans.get(prepared) })
+            : await dispatchCloudRequest(prepared, origin, cloudReadContext(prepared), entryMetaEpoch);
         cloudReadContext(prepared).assertCurrent();
         assertAdapterEpoch(prepared, entryMetaEpoch);
         success = Boolean(response?.ok);
@@ -2751,10 +2836,7 @@ async function insightsFollowUpOverBudget(
       if (budget) budget.remaining -= budget.measured;
       assertAdapterEpoch(prepared, entryMetaEpoch);
       read = cloudReadContext(prepared);
-      const response = await withRawWindow(
-        prepared,
-        await dispatchCloudRequest(prepared, origin, read, entryMetaEpoch),
-      );
+      const response = await dispatchCloudRequest(prepared, origin, read, entryMetaEpoch);
       read.assertCurrent();
       assertAdapterEpoch(prepared, entryMetaEpoch);
       if (response?.ok) {
@@ -3201,14 +3283,49 @@ async function dispatchCloudRequest(
 
     const rawMetric = RAW_CHART_METRICS.get(metric) ??
       (interval === "1s" ? ROLLUP_CHART_METRICS.get(metric) : undefined);
-    const columns = rawMetric && filters.length > 0
-      ? await executeSql("DESCRIBE requests", [], request.signal) : [];
-    const filterTypes = new Map(columns.map((column) => [
-      String(column.column_name),
-      /BOOL/i.test(String(column.column_type)) ? "BOOLEAN" as const
-        : /INT|FLOAT|DOUBLE|DECIMAL|REAL/i.test(String(column.column_type)) ? "DOUBLE" as const
-          : "VARCHAR" as const,
-    ] as const));
+
+    let filteredRollupAnswer: { totalRows: number; timeSeries: Array<{ time: string; value: number; category: null }> } | null = null;
+    if (
+      pathname === "/api/timeseries" &&
+      interval !== "1s" &&
+      filters.length === 1 &&
+      filters[0].mode === "include" &&
+      DASHBOARD_FILTERED_ROLLUP_FIELDS.has(filters[0].field)
+    ) {
+      filteredRollupAnswer = await dashboardTimeseriesFromFilteredRollup(
+        bundleServiceId,
+        fromMs,
+        toMs,
+        bucketMs,
+        metric,
+        filters[0],
+        request.signal,
+      ).catch(() => null);
+      assertAdapterEpoch(request, entryMetaEpoch);
+    }
+
+    const filterTypes = new Map<string, DuckDBColumnType>();
+    const readCustomTypes = read?.getCustomColumnTypes();
+    if (readCustomTypes) {
+      for (const [k, v] of readCustomTypes) filterTypes.set(k, v);
+    }
+    for (const cf of [...customFields, ...filterFields]) {
+      filterTypes.set(cf.id, cf.type === "boolean" ? "BOOLEAN" : cf.type === "number" ? "DOUBLE" : "VARCHAR");
+    }
+    const needsDescribe = rawMetric && filters.some(
+      (f) => !Object.hasOwn(FIELD_DUCKDB_TYPES, f.field) && !filterTypes.has(f.field),
+    );
+    if (needsDescribe && !chunkedScans.has(request)) {
+      const columns = await executeSql("DESCRIBE requests", [], request.signal);
+      for (const column of columns) {
+        filterTypes.set(
+          String(column.column_name),
+          /BOOL/i.test(String(column.column_type)) ? "BOOLEAN"
+            : /INT|FLOAT|DOUBLE|DECIMAL|REAL/i.test(String(column.column_type)) ? "DOUBLE"
+              : "VARCHAR",
+        );
+      }
+    }
     const whereClause = compileFiltersToSql(filters, false, [], filterTypes);
     const rawSql = `
       SELECT FLOOR(ts_ms / ${bucketMs}) * ${bucketMs} AS bucket_ms,
@@ -3217,17 +3334,116 @@ async function dispatchCloudRequest(
       WHERE ts_ms >= ? AND ts_ms < ? AND (${whereClause})
       GROUP BY 1 ORDER BY 1
     `;
-    const rawSeries = rawMetric
-      ? await executeSql(rawSql, [fromMs, toMs], request.signal) : null;
+    const chunkPlan = chunkedScans.get(request);
+    let rawSeries: Record<string, unknown>[] | null = null;
+    if (filteredRollupAnswer) {
+      rawSeries = null;
+    } else if (rawMetric && chunkPlan) {
+      const isQuantileMetric = ["p50_latency", "p95_latency", "p99_latency", "ttfb", "ttfb_ms", "req_size"].includes(metric);
+      if (isQuantileMetric) {
+        const valExpr =
+          metric === "p50_latency" || metric === "p95_latency" || metric === "p99_latency"
+            ? "elapsed / 1000.0"
+            : metric === "ttfb"
+              ? "COALESCE(ottfb / 1000.0, ttfb * 1000.0)"
+              : metric === "ttfb_ms"
+                ? "ttfb * 1000.0"
+                : "CASE WHEN req_bytes IS NULL AND req_header_bytes IS NULL THEN NULL ELSE COALESCE(req_bytes, 0) + COALESCE(req_header_bytes, 0) END";
+        const byBucket = new Map<number, TDigest>();
+        await runChunkedPlan(chunkPlan, request.signal, async (chunkRead) => {
+          const rows = await chunkRead.executeSql<Record<string, unknown>>(
+            `SELECT FLOOR(ts_ms / ${bucketMs}) * ${bucketMs} AS bucket_ms,
+              COUNT(${valExpr}) AS n, MIN(${valExpr}) AS min_v,
+              QUANTILE_CONT(${valExpr}, [0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) AS qs,
+              MAX(${valExpr}) AS max_v
+             FROM requests
+             WHERE ts_ms >= ? AND ts_ms < ? AND (${whereClause}) AND (${valExpr}) IS NOT NULL
+             GROUP BY 1`,
+            [fromMs, toMs],
+            request.signal,
+          );
+          for (const r of rows) {
+            const b = Number(r.bucket_ms);
+            const n = Number(r.n ?? 0);
+            if (!Number.isFinite(b) || n <= 0) continue;
+            const d = byBucket.get(b) ?? new TDigest();
+            const qs = r.qs as unknown[] | undefined;
+            d.addQuantileSummary({
+              count: n,
+              min: r.min_v != null ? Number(r.min_v) : null,
+              p10: qs?.[0] != null ? Number(qs[0]) : null,
+              p25: qs?.[1] != null ? Number(qs[1]) : null,
+              p50: qs?.[2] != null ? Number(qs[2]) : null,
+              p75: qs?.[3] != null ? Number(qs[3]) : null,
+              p90: qs?.[4] != null ? Number(qs[4]) : null,
+              p95: qs?.[5] != null ? Number(qs[5]) : null,
+              p99: qs?.[6] != null ? Number(qs[6]) : null,
+              max: r.max_v != null ? Number(r.max_v) : null,
+            });
+            byBucket.set(b, d);
+          }
+        });
+        const q = metric === "p50_latency" || metric === "ttfb_ms" || metric === "req_size" ? 0.5
+          : metric === "p99_latency" ? 0.99 : 0.95;
+        rawSeries = [...byBucket.entries()]
+          .sort((a, b) => a[0] - b[0])
+          .map(([bucket_ms, d]) => ({ bucket_ms, value: d.quantile(q) }));
+      } else if (metric === "hit_rate" || metric === "error_rate") {
+        const byBucket = new Map<number, { num: number; total: number }>();
+        const numExpr = metric === "hit_rate"
+          ? "COUNT(*) FILTER (WHERE cache ILIKE 'HIT%')"
+          : "COUNT(*) FILTER (WHERE status >= 400 AND status < 600)";
+        await runChunkedPlan(chunkPlan, request.signal, async (chunkRead) => {
+          const rows = await chunkRead.executeSql<Record<string, unknown>>(
+            `SELECT FLOOR(ts_ms / ${bucketMs}) * ${bucketMs} AS bucket_ms,
+              ${numExpr} AS num,
+              COUNT(*) AS total
+             FROM requests WHERE ts_ms >= ? AND ts_ms < ? AND (${whereClause}) GROUP BY 1`,
+            [fromMs, toMs],
+            request.signal,
+          );
+          for (const r of rows) {
+            const b = Number(r.bucket_ms);
+            const cur = byBucket.get(b) ?? { num: 0, total: 0 };
+            cur.num += Number(r.num ?? 0);
+            cur.total += Number(r.total ?? 0);
+            byBucket.set(b, cur);
+          }
+        });
+        rawSeries = [...byBucket.entries()]
+          .sort((a, b) => a[0] - b[0])
+          .map(([bucket_ms, v]) => ({
+            bucket_ms,
+            value: v.total > 0 ? Math.round((100.0 * v.num / v.total) * 100) / 100 : null,
+          }));
+      } else {
+        const byBucket = new Map<number, number>();
+        await runChunkedPlan(chunkPlan, request.signal, async (chunkRead) => {
+          const rows = await chunkRead.executeSql<Record<string, unknown>>(rawSql, [fromMs, toMs], request.signal);
+          for (const r of rows) {
+            if (r.value == null) continue;
+            const b = Number(r.bucket_ms);
+            byBucket.set(b, (byBucket.get(b) ?? 0) + Number(r.value));
+          }
+        });
+        rawSeries = [...byBucket.entries()]
+          .sort((a, b) => a[0] - b[0])
+          .map(([bucket_ms, value]) => ({ bucket_ms, value }));
+      }
+    } else if (rawMetric) {
+      rawSeries = await executeSql(rawSql, [fromMs, toMs], request.signal);
+    }
     assertAdapterEpoch(request, entryMetaEpoch);
     const durationMs = Math.max(1, Math.round(
       (typeof performance !== "undefined" ? performance.now() : Date.now()) - startedAt,
     ));
-    const engineName = rawMetric || result.stats.fetched > 0 ? "DuckDB-Wasm" : "Rollups";
+    const engineName = filteredRollupAnswer ? "Rollups" : rawMetric || result.stats.fetched > 0 ? "DuckDB-Wasm" : "Rollups";
     const vcpuMs: number | null = null;
-    const sqlText = rawMetric ? rawSql : result.stats.fetched > 0
-      ? `SELECT time_bucket('${interval}', timestamp), ... FROM read_parquet(${result.stats.fetched} window files)`
-      : `ROLLUP_FAST_PATH(${result.stats.cached} summary files)`;
+    const sqlText = filteredRollupAnswer
+      ? `ROLLUP_FILTERED_SLICE(${filters[0].field}=${filters[0].value})`
+      : rawMetric ? rawSql : result.stats.fetched > 0
+        ? `SELECT time_bucket('${interval}', timestamp), ... FROM read_parquet(${result.stats.fetched} window files)`
+        : `ROLLUP_FAST_PATH(${result.stats.cached} summary files)`;
 
     useFilterStore.getState().setLastFetchMeta({
       vcpuMs,
@@ -3285,12 +3501,12 @@ async function dispatchCloudRequest(
       )),
       map_data: (result.cards.country?.all ?? result.cards.country?.top ?? [])
         .map((row) => ({ country: String(row.value), count: row.count })),
-      total_rows: totalReqs,
-      total_rows_total: result.stats.rows,
+      total_rows: filteredRollupAnswer ? filteredRollupAnswer.totalRows : totalReqs,
+      total_rows_total: filteredRollupAnswer ? filteredRollupAnswer.totalRows : result.stats.rows,
       where_clause: whereClause,
       interval: { "1s": "1 second", "1m": "1 minute", "5m": "5 minutes", "1h": "1 hour", "1d": "1 day" }[interval],
       metric,
-      time_series: rawSeries ? rawSeries.filter((row) => row.value !== null).map((row) => ({
+      time_series: filteredRollupAnswer ? filteredRollupAnswer.timeSeries : rawSeries ? rawSeries.filter((row) => row.value !== null).map((row) => ({
         time: new Date(Number(row.bucket_ms)).toISOString(),
         value: Number(row.value),
         category: null,
@@ -3386,7 +3602,6 @@ async function dispatchCloudRequest(
     assertAdapterEpoch(request, entryMetaEpoch);
     const body = (await request.clone().json().catch(() => ({}))) as Record<string, unknown>;
     const { maskIps } = resolveMaskIpsAndRole(body);
-    const { bubbleupCloud } = await import("./bubbleup");
     const hasBaseline =
       (typeof body.baseline_start_time === "string" || typeof body.baseline_start_time === "number") &&
       (typeof body.baseline_end_time === "string" || typeof body.baseline_end_time === "number") &&
@@ -3395,6 +3610,16 @@ async function dispatchCloudRequest(
     const normalizedBody = hasBaseline
       ? body
       : { ...body, baseline_start_time: undefined, baseline_end_time: undefined };
+    const chunkPlan = chunkedScans.get(request);
+    if (chunkPlan) {
+      const result = await bubbleupCloudChunked(
+        { ...normalizedBody, maskIps },
+        (onChunk) => runChunkedPlan(chunkPlan, request.signal, onChunk),
+        request.signal,
+      );
+      return jsonResponse(result, request);
+    }
+    const { bubbleupCloud } = await import("./bubbleup");
     const result = await bubbleupCloud({ ...normalizedBody, maskIps }, executeSql, getPresentColumns, request.signal);
     return jsonResponse(result, request);
   }
@@ -3453,24 +3678,6 @@ async function dispatchCloudRequest(
     }
     const searchFilters = filters.filter((f) => f.field !== fieldName);
     const workerFilters = searchFilters.filter((f) => !VIRTUAL_DASHBOARD_FIELDS.has(f.field));
-    if (Array.isArray(body.fields) && body.fields.length > 0) {
-      assertAdapterEpoch(request, entryMetaEpoch);
-      const summaries = await searchFieldSummariesInWorker(
-        fromIso,
-        toIso,
-        body.fields[0] as CardField,
-        body.search ?? "",
-        workerFilters,
-        {
-          limit: body.limit ?? 20,
-          signal: request.signal,
-          serviceId,
-          customFields,
-        },
-      );
-      assertAdapterEpoch(request, entryMetaEpoch);
-      return jsonResponse({ summaries }, request);
-    }
     const requestedLimit = body.limit ?? 50;
     const rawSearch = body.search ?? "";
     const trimmedSearch = rawSearch.trim();
@@ -3631,15 +3838,26 @@ async function dispatchCloudRequest(
     const settings = await fetchUsageSettings(request.signal);
     assertAdapterEpoch(request, entryMetaEpoch);
     assertOpsEpoch(startOpsEpoch, request.signal);
-    const rumUsage = await cloudRumUsage(
-      {
-        start_time: searchParams.get("start_time")!,
-        end_time: searchParams.get("end_time")!,
-        signal: request.signal,
-        engine: read,
-      },
-      settings.class_a_rate_per_1k,
-    );
+    const chunkPlan = chunkedScans.get(request);
+    const rumUsage = chunkPlan
+      ? await cloudRumUsageChunked(
+          {
+            start_time: searchParams.get("start_time")!,
+            end_time: searchParams.get("end_time")!,
+            signal: request.signal,
+          },
+          settings.class_a_rate_per_1k,
+          (onChunk) => runChunkedPlan(chunkPlan, request.signal, onChunk),
+        )
+      : await cloudRumUsage(
+          {
+            start_time: searchParams.get("start_time")!,
+            end_time: searchParams.get("end_time")!,
+            signal: request.signal,
+            engine: read,
+          },
+          settings.class_a_rate_per_1k,
+        );
     assertAdapterEpoch(request, entryMetaEpoch);
     assertOpsEpoch(startOpsEpoch, request.signal);
     const elapsed = Math.max(0, Math.round((typeof performance !== "undefined" ? performance.now() : Date.now()) - startedAt));
@@ -3878,6 +4096,7 @@ async function dispatchCloudRequest(
       request.headers.get("x-service-id") ||
       undefined;
     const originFlags = await loadServiceRollupFlags(originServiceId, request.signal);
+    const chunkPlan = chunkedScans.get(request);
     if (originServiceId || typeof originFlags.edge_only === "boolean") {
       const enrichedUrl = new URL(request.url);
       if (originServiceId) enrichedUrl.searchParams.set("service_id", originServiceId);
@@ -3897,9 +4116,13 @@ async function dispatchCloudRequest(
         signal: request.signal,
         ...(bodyWithSvc !== undefined ? { body: bodyWithSvc } : {}),
       });
-      return handleOriginRequest(reqWithSvc, pathname, enrichedUrl, read);
+      return chunkPlan
+        ? handleOriginRequestChunked(reqWithSvc, (onChunk) => runChunkedPlan(chunkPlan, request.signal, onChunk), pathname, enrichedUrl)
+        : handleOriginRequest(reqWithSvc, pathname, enrichedUrl, read);
     }
-    return handleOriginRequest(request, pathname, url, read);
+    return chunkPlan
+      ? handleOriginRequestChunked(request, (onChunk) => runChunkedPlan(chunkPlan, request.signal, onChunk), pathname, url)
+      : handleOriginRequest(request, pathname, url, read);
   }
 
   // Page 9: Performance Analytics (/api/performance, /api/performance/aggregates)
@@ -3908,7 +4131,10 @@ async function dispatchCloudRequest(
     pathname === "/api/performance" ||
     pathname.startsWith("/api/performance/")
   ) {
-    return handlePerformanceRequest(request, pathname, url, read);
+    const chunkPlan = chunkedScans.get(request);
+    return chunkPlan
+      ? handlePerformanceRequestChunked(request, (onChunk) => runChunkedPlan(chunkPlan, request.signal, onChunk), pathname, url)
+      : handlePerformanceRequest(request, pathname, url, read);
   }
 
   // Page 10: Security Analytics (/api/security/*); /api/security/ngwaf-bots is served by Compute edge.
@@ -3925,8 +4151,11 @@ async function dispatchCloudRequest(
     const wantsNgwafOverlay =
       pathname === "/api/security/aggregates" ||
       pathname === "/api/security/bundle";
+    const chunkPlan = chunkedScans.get(request);
     if (!wantsNgwafOverlay) {
-      return handleSecurityRequest(secRequest, pathname, url, read);
+      return chunkPlan
+        ? handleSecurityRequestChunked(secRequest, (onChunk) => runChunkedPlan(chunkPlan, request.signal, onChunk), pathname, url)
+        : handleSecurityRequest(secRequest, pathname, url, read);
     }
     const secParams = await readRequestParams(secRequest);
     assertAdapterEpoch(secRequest, entryMetaEpoch);
@@ -3949,7 +4178,9 @@ async function dispatchCloudRequest(
       ...secParams,
       ...(secServiceId ? { service_id: secServiceId } : {}),
     });
-    const rawRes = await handleSecurityRequest(secRequest, pathname, url, read);
+    const rawRes = chunkPlan
+      ? await handleSecurityRequestChunked(secRequest, (onChunk) => runChunkedPlan(chunkPlan, request.signal, onChunk), pathname, url)
+      : await handleSecurityRequest(secRequest, pathname, url, read);
     if (!rawRes || !rawRes.ok) return rawRes;
     const payload = (await rawRes.json()) as Record<string, unknown>;
     const decorated = (await finishNgwaf(payload)) as Record<string, unknown>;
@@ -3986,22 +4217,46 @@ async function dispatchCloudRequest(
     pathname.startsWith("/api/network/")
   ) {
     const params = await parseRequestParams();
-    const data = await handleNetworkRequest(pathname, {
-      ...params,
-      signal: request.signal,
-      engine: read,
-    } as NetworkQueryParams);
-    return jsonResponse(data, request);
+    const chunkPlan = chunkedScans.get(request);
+    try {
+      const data = chunkPlan
+        ? await handleNetworkRequestChunked(
+            pathname,
+            { ...params, signal: request.signal } as NetworkQueryParams,
+            (onChunk) => runChunkedPlan(chunkPlan, request.signal, onChunk),
+          )
+        : await handleNetworkRequest(pathname, {
+            ...params,
+            signal: request.signal,
+            engine: read,
+          } as NetworkQueryParams);
+      return jsonResponse(data, request);
+    } catch (error) {
+      if (error instanceof CloudBudgetError && chunkPlan) {
+        throw networkBudgetError(
+          error,
+          networkScans(pathname, params.sections),
+          chunkPlan.options?.projection?.columns ?? null,
+        );
+      }
+      throw error;
+    }
   }
 
   // Page 12: Fastly Value (/api/value/summary, /api/value/*)
   if (pathname === "/api/value/summary" || pathname.startsWith("/api/value/")) {
     const params = await parseRequestParams();
-    const data = await handleValueRequest(pathname, {
-      ...params,
-      signal: request.signal,
-      engine: read,
-    } as ValueQueryParams);
+    const chunkPlan = chunkedScans.get(request);
+    const data = chunkPlan
+      ? await queryValueSummaryChunked(
+          { ...params, signal: request.signal } as ValueQueryParams,
+          (onChunk) => runChunkedPlan(chunkPlan, request.signal, onChunk),
+        )
+      : await handleValueRequest(pathname, {
+          ...params,
+          signal: request.signal,
+          engine: read,
+        } as ValueQueryParams);
     return jsonResponse(data, request);
   }
 
@@ -4011,11 +4266,17 @@ async function dispatchCloudRequest(
     pathname.startsWith("/api/assets/")
   ) {
     const params = await parseRequestParams();
-    const data = await handleAssetsRequest(pathname, {
-      ...params,
-      signal: request.signal,
-      engine: read,
-    } as AssetsQueryParams);
+    const chunkPlan = chunkedScans.get(request);
+    const data = chunkPlan
+      ? await queryAssetsAggregatesChunked(
+          { ...params, signal: request.signal } as AssetsQueryParams,
+          (onChunk) => runChunkedPlan(chunkPlan, request.signal, onChunk),
+        )
+      : await handleAssetsRequest(pathname, {
+          ...params,
+          signal: request.signal,
+          engine: read,
+        } as AssetsQueryParams);
     return jsonResponse(data, request);
   }
 
@@ -4034,9 +4295,15 @@ async function dispatchCloudRequest(
       signal: request.signal,
       engine: read,
     } as RumQueryParams & { req_id?: string; timestamp?: string };
+    const chunkPlan = chunkedScans.get(request);
     try {
       if (pathname.endsWith("/request-log")) {
-        const res = await cloudRumRequestLog(rumParams);
+        const res = chunkPlan
+          ? await cloudRumRequestLogChunked(
+              rumParams,
+              (onChunk, shouldStop) => runChunkedPlan(chunkPlan, request.signal, onChunk, { shouldStop }),
+            )
+          : await cloudRumRequestLog(rumParams);
         if (res.found && res.request && maskIps) {
           res.request = redactQueryRowsForPii([res.request], true)[0];
         }
@@ -4048,7 +4315,17 @@ async function dispatchCloudRequest(
       }
       let data: unknown;
       if (pathname.endsWith("/analytics")) {
-        data = await cloudRumAnalytics({ ...rumParams, maskIps, loadRequestEdges: rumRequestEdgesScans.get(request) });
+        data = chunkPlan
+          ? await cloudRumAnalyticsChunked(
+              { ...rumParams, maskIps, loadRequestEdges: rumRequestEdgesScans.get(request) },
+              (onChunk) => runChunkedPlan(chunkPlan, request.signal, onChunk),
+            )
+          : await cloudRumAnalytics({ ...rumParams, maskIps, loadRequestEdges: rumRequestEdgesScans.get(request) });
+      } else if (chunkPlan) {
+        data = await cloudRumLiveEventsChunked(
+          { ...rumParams, maskIps },
+          (onChunk, shouldStop) => runChunkedPlan(chunkPlan, request.signal, onChunk, { newestFirst: true, shouldStop }),
+        );
       } else {
         let events = await cloudRumLiveEvents({ ...rumParams, maskIps });
         const liveScan = rumLiveEventsScans.get(request);
@@ -4059,8 +4336,23 @@ async function dispatchCloudRequest(
           try {
             widened = await liveScan.widen();
           } catch (widenError) {
-            if (widenError instanceof CloudBudgetError) break;
-            throw widenError;
+            if (!(widenError instanceof CloudBudgetError)) throw widenError;
+            const remainingEvents = await cloudRumLiveEventsChunked(
+              { ...rumParams, limit: Math.max(1, targetLimit - events.length), maskIps },
+              (onChunk, shouldStop) => streamCloudRange(
+                liveScan.fullStart,
+                new Date(currentWindowFrom!).toISOString(),
+                request.signal,
+                ["rum"],
+                { serviceId },
+                async (chunkRead) => onChunk(chunkRead),
+                { newestFirst: true, shouldStop },
+              ).then(() => undefined),
+            );
+            events = [...events, ...remainingEvents]
+              .sort((a, b) => b.time.localeCompare(a.time))
+              .slice(0, targetLimit);
+            break;
           }
           try {
             events = await cloudRumLiveEvents({ ...rumParams, engine: widened.read, maskIps });
@@ -4088,7 +4380,8 @@ async function dispatchCloudRequest(
       serviceId === "default" ? undefined : serviceId,
       request.signal,
     );
-    const data = await handleCmcdRequest(pathname, {
+    const chunkPlan = chunkedScans.get(request);
+    const cmcdParams: CmcdQueryParams = {
       ...params,
       service_id: serviceId,
       ...(typeof cmcdFlags.cmcd_available === "boolean" && typeof params.available !== "boolean"
@@ -4096,7 +4389,10 @@ async function dispatchCloudRequest(
         : {}),
       signal: request.signal,
       engine: read,
-    } as CmcdQueryParams);
+    };
+    const data = chunkPlan
+      ? await queryCmcdAggregatesChunked(cmcdParams, (onChunk) => runChunkedPlan(chunkPlan, request.signal, onChunk))
+      : await handleCmcdRequest(pathname, cmcdParams);
     return jsonResponse(data, request);
   }
 
@@ -4104,21 +4400,65 @@ async function dispatchCloudRequest(
   if (pathname === "/api/sessions" && method === "POST") {
     const params = await parseRequestParams();
     const { maskIps, role } = resolveMaskIpsAndRole(params);
+    const serviceId = String(params.service_id ?? "default");
+    const sessCtx = {
+      serviceId,
+      signal: request.signal,
+      maskIps,
+      role,
+      customColumnTypes: read?.getCustomColumnTypes(),
+      ...sessionScans.get(request),
+    };
+    const chunkPlan = chunkedScans.get(request);
+    if (chunkPlan) {
+      const res = await handleSessionsListChunked(
+        params as unknown as SessionsListRequest,
+        sessCtx,
+        (onChunk) => runChunkedPlan(chunkPlan, request.signal, onChunk),
+      );
+      return jsonResponse(res.body, request, undefined, res.status);
+    }
     const cols = await getPresentColumns(undefined, request.signal);
-    const res = await handleSessionsList(
-      params as unknown as SessionsListRequest,
-      {
-        serviceId: String(params.service_id ?? "default"),
-        signal: request.signal,
-        maskIps,
-        role,
-        availableColumns: cols && cols.size > 0 ? cols : undefined,
-        customColumnTypes: read?.getCustomColumnTypes(),
-        runSql: (sql) => executeSql(sql, [], request.signal),
-        ...sessionScans.get(request),
-      },
-    );
-    return jsonResponse(res.body, request, undefined, res.status);
+    try {
+      const res = await handleSessionsList(
+        params as unknown as SessionsListRequest,
+        {
+          ...sessCtx,
+          availableColumns: cols && cols.size > 0 ? cols : undefined,
+          runSql: (sql) => executeSql(sql, [], request.signal),
+        },
+      );
+      return jsonResponse(res.body, request, undefined, res.status);
+    } catch (error) {
+      const sessScan = sessionScans.get(request);
+      if (!(error instanceof CloudBudgetError) || !sessScan) throw error;
+      const listCols = sessionsListColumns(params.filters, params.sort_by);
+      const rgFilters = listCols ? extractRowGroupFilters(params) : [];
+      const res = await handleSessionsListChunked(
+        params as unknown as SessionsListRequest,
+        sessCtx,
+        async (onChunk) => {
+          await streamCloudRange(
+            sessScan.fullStart,
+            sessScan.fullEnd,
+            request.signal,
+            ["request"],
+            {
+              serviceId: serviceId === "default" ? undefined : serviceId,
+              ...(listCols ? {
+                projection: {
+                  columns: listCols,
+                  preferWholeUpToBytes: WHOLE_FALLBACK_HIGH_FANOUT_MAX_BYTES,
+                  ...(rgFilters.length ? { filters: rgFilters } : {}),
+                },
+              } : {}),
+            },
+            async (chunkRead) => onChunk(chunkRead),
+          );
+        },
+      );
+      return jsonResponse(res.body, request, undefined, res.status);
+    }
   }
 
   if (pathname === "/api/sessions/detail" && method === "POST") {
@@ -4128,12 +4468,14 @@ async function dispatchCloudRequest(
       typeof params.service_id === "string" && params.service_id.length > 0
         ? params.service_id
         : (request.headers.get("x-service-id") ?? undefined);
+    const cols = await getPresentColumns(undefined, request.signal);
     const res = await handleSessionsDetail(
       params as unknown as SessionDetailRequest,
       {
         serviceId: explicitSid,
         maskIps,
         role,
+        availableColumns: cols && cols.size > 0 ? cols : undefined,
         runSql: (sql) => executeSql(sql, [], request.signal),
       },
     );
@@ -4291,46 +4633,96 @@ async function dispatchCloudRequest(
       typeof params.service_id === "string" && params.service_id
         ? params.service_id
         : url.searchParams.get("service_id");
-    const presentCols = await getPresentColumns(["service_id"]);
-    const svcClause =
-      serviceId && presentCols.has("service_id")
-        ? ` AND service_id = ${duckSqlString(serviceId)}`
-        : "";
     const windowHrs = Number(params.window_size_hrs ?? params.windowSizeHrs ?? 1) || 1;
     const baselineHrs = Number(params.baseline_hours ?? params.baselineHours ?? 24) || 24;
     const endIso = String(params.end_time ?? params.clamp_end ?? params.clampEnd ?? new Date().toISOString());
     const windowEndMs = Number.isFinite(Date.parse(endIso)) ? Date.parse(endIso) : Date.now();
     const windowStartMs = windowEndMs - windowHrs * 3_600_000;
     const baselineStartMs = windowStartMs - baselineHrs * 3_600_000;
-    const rows = await executeSql(
-      `SELECT
-        url,
-        COUNT(*) FILTER (WHERE ts_ms >= ${Math.floor(windowStartMs)} AND ts_ms < ${Math.ceil(windowEndMs)})::BIGINT AS w_count,
-        COUNT(*) FILTER (WHERE ts_ms >= ${Math.floor(baselineStartMs)} AND ts_ms < ${Math.floor(windowStartMs)})::BIGINT AS b_count,
-        list(ts_ms) FILTER (WHERE ts_ms >= ${Math.floor(windowStartMs)} AND ts_ms < ${Math.ceil(windowEndMs)})[1:20] AS sample_timestamps,
-        list(rid) FILTER (WHERE ts_ms >= ${Math.floor(windowStartMs)} AND ts_ms < ${Math.ceil(windowEndMs)})[1:20] AS sample_req_ids
-      FROM requests
-      WHERE ts_ms >= ${Math.floor(baselineStartMs)} AND ts_ms < ${Math.ceil(windowEndMs)} AND url IS NOT NULL${svcClause}
-      GROUP BY url
-      ORDER BY COUNT(*) DESC
-      LIMIT 50000`,
-      [],
-      request.signal,
-    );
-    const normalizedRows = rows.map((r) => ({
-      url: String(r.url ?? ""),
-      w_count: Number(r.w_count ?? 0),
-      b_count: Number(r.b_count ?? 0),
-      sample_timestamps: Array.isArray(r.sample_timestamps) ? r.sample_timestamps.map(Number) : [],
-      sample_req_ids: Array.isArray(r.sample_req_ids) ? r.sample_req_ids.map(String) : [],
-    }));
+    const chunkPlan = chunkedScans.get(request);
+
+    let normalizedRows: Array<{
+      url: string;
+      w_count: number;
+      b_count: number;
+      sample_timestamps: number[];
+      sample_req_ids: string[];
+    }>;
+    if (chunkPlan) {
+      const byUrl = new Map<string, { w: number; b: number; ts: number[]; rids: string[] }>();
+      await runChunkedPlan(chunkPlan, request.signal, async (chunkRead) => {
+        const presentCols = await chunkRead.getPresentColumns(["service_id"]);
+        const svcClause =
+          serviceId && presentCols.has("service_id")
+            ? ` AND service_id = ${duckSqlString(serviceId)}`
+            : "";
+        const rows = await chunkRead.executeSql<Record<string, unknown>>(
+          `SELECT
+            url,
+            COUNT(*) FILTER (WHERE ts_ms >= ${Math.floor(windowStartMs)} AND ts_ms < ${Math.ceil(windowEndMs)})::BIGINT AS w_count,
+            COUNT(*) FILTER (WHERE ts_ms >= ${Math.floor(baselineStartMs)} AND ts_ms < ${Math.floor(windowStartMs)})::BIGINT AS b_count,
+            list(ts_ms) FILTER (WHERE ts_ms >= ${Math.floor(windowStartMs)} AND ts_ms < ${Math.ceil(windowEndMs)})[1:20] AS sample_timestamps,
+            list(rid) FILTER (WHERE ts_ms >= ${Math.floor(windowStartMs)} AND ts_ms < ${Math.ceil(windowEndMs)})[1:20] AS sample_req_ids
+          FROM requests
+          WHERE ts_ms >= ${Math.floor(baselineStartMs)} AND ts_ms < ${Math.ceil(windowEndMs)} AND url IS NOT NULL${svcClause}
+          GROUP BY url`,
+          [],
+          request.signal,
+        );
+        for (const r of rows) {
+          const u = String(r.url ?? "");
+          const cur = byUrl.get(u) ?? { w: 0, b: 0, ts: [], rids: [] };
+          cur.w += Number(r.w_count ?? 0);
+          cur.b += Number(r.b_count ?? 0);
+          if (cur.ts.length < 20 && Array.isArray(r.sample_timestamps)) {
+            for (const t of r.sample_timestamps) if (cur.ts.length < 20) cur.ts.push(Number(t));
+          }
+          if (cur.rids.length < 20 && Array.isArray(r.sample_req_ids)) {
+            for (const id of r.sample_req_ids) if (cur.rids.length < 20) cur.rids.push(String(id));
+          }
+          byUrl.set(u, cur);
+        }
+      });
+      normalizedRows = [...byUrl.entries()]
+        .sort((a, b) => (b[1].w + b[1].b) - (a[1].w + a[1].b))
+        .slice(0, 50000)
+        .map(([u, v]) => ({ url: u, w_count: v.w, b_count: v.b, sample_timestamps: v.ts, sample_req_ids: v.rids }));
+    } else {
+      const presentCols = await getPresentColumns(["service_id"]);
+      const svcClause =
+        serviceId && presentCols.has("service_id")
+          ? ` AND service_id = ${duckSqlString(serviceId)}`
+          : "";
+      const rows = await executeSql(
+        `SELECT
+          url,
+          COUNT(*) FILTER (WHERE ts_ms >= ${Math.floor(windowStartMs)} AND ts_ms < ${Math.ceil(windowEndMs)})::BIGINT AS w_count,
+          COUNT(*) FILTER (WHERE ts_ms >= ${Math.floor(baselineStartMs)} AND ts_ms < ${Math.floor(windowStartMs)})::BIGINT AS b_count,
+          list(ts_ms) FILTER (WHERE ts_ms >= ${Math.floor(windowStartMs)} AND ts_ms < ${Math.ceil(windowEndMs)})[1:20] AS sample_timestamps,
+          list(rid) FILTER (WHERE ts_ms >= ${Math.floor(windowStartMs)} AND ts_ms < ${Math.ceil(windowEndMs)})[1:20] AS sample_req_ids
+        FROM requests
+        WHERE ts_ms >= ${Math.floor(baselineStartMs)} AND ts_ms < ${Math.ceil(windowEndMs)} AND url IS NOT NULL${svcClause}
+        GROUP BY url
+        ORDER BY COUNT(*) DESC
+        LIMIT 50000`,
+        [],
+        request.signal,
+      );
+      normalizedRows = rows.map((r) => ({
+        url: String(r.url ?? ""),
+        w_count: Number(r.w_count ?? 0),
+        b_count: Number(r.b_count ?? 0),
+        sample_timestamps: Array.isArray(r.sample_timestamps) ? r.sample_timestamps.map(Number) : [],
+        sample_req_ids: Array.isArray(r.sample_req_ids) ? r.sample_req_ids.map(String) : [],
+      }));
+    }
     const data = handlePatternsRequest(
       { windowSizeHrs: windowHrs, baselineHours: baselineHrs },
       normalizedRows,
       maskIps,
       windowStartMs,
       windowEndMs,
-      rows.length >= 50000,
+      normalizedRows.length >= 50000,
     );
     return jsonResponse(data, request);
   }

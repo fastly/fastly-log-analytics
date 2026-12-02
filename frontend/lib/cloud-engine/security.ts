@@ -11,6 +11,7 @@
  */
 
 import { duckSqlString, getDuckDBEngine, type DuckDBReadContext, type DuckDBColumnType } from "./dashboard/duckdb";
+import { Hll } from "./dashboard/hll";
 import {
   BOT_UA_CLASSIFY_LIMIT,
   classifyUserAgentCountsSync,
@@ -1397,6 +1398,364 @@ export async function executeSecurityAggregates(
   return response;
 }
 
+export async function executeSecurityAggregatesChunked(
+  req: SecurityAggregatesRequest,
+  streamChunks: (onChunk: (read: DuckDBReadContext) => Promise<void>) => Promise<void>,
+): Promise<SecurityAggregatesResponse> {
+  const sections = expandSecuritySections(req.sections);
+  const maskIps = Boolean(req.mask_ips);
+  const response: SecurityAggregatesResponse = {
+    rdns_verification_available: false,
+  };
+
+  const tlsFps = new Map<string, { reqs: number; ips: Hll }>();
+  let fpTotalRows = 0;
+  let fpPopulated = 0;
+  const reqDist = new Map<string, { count: number; minVal: number }>();
+  const connDist = new Map<string, { count: number; minVal: number }>();
+  const topIpsHeader = new Map<string, number>();
+  const ipv6Buckets = new Map<string, { total: number; ipv6: number }>();
+  const proxyDist = new Map<string, number>();
+  const verifiedBotsTs = new Map<string, { time: string; bot_type: string; count: number }>();
+  const wkPairs = new Map<string, { ua: string; ip: string; cnt: number }>();
+  const botEffTagged = new Map<string, { kind: string; key: string; cnt: number; respBytes: number }>();
+  let botEffSiteCnt = 0;
+  let botEffSiteBytes = 0;
+  const topUas = new Map<string, number>();
+  const proxyRows: Record<string, unknown>[] = [];
+  let proxyTotalSeen = 0;
+  let anyHasUa = false;
+  let anyHasIp = false;
+  const botsPromise = (sections.has("wellknown_bots") || sections.has("bot_efficiency") || sections.has("top_bots"))
+    ? loadWellKnownBots()
+    : undefined;
+
+  await streamChunks(async (read) => {
+    const chunkReq: SecurityAggregatesRequest = { ...req, customColumnTypes: read.getCustomColumnTypes() };
+    const client = await getSecurityEngineClient(read);
+    const availableColumns = await client.getAvailableColumns();
+    const { whereSql, params } = buildBaseWhere(chunkReq, availableColumns);
+    const ipCol = securityIpExpr(availableColumns);
+    const hasUa = availableColumns.has("ua");
+    const hasIp = availableColumns.has("ip") || availableColumns.has("client_ip");
+    if (hasUa) anyHasUa = true;
+    if (hasIp) anyHasIp = true;
+
+    if (sections.has("tls_fingerprints")) {
+      const rows = await client.query(
+        `SELECT CAST(tls_ciphers_sha AS VARCHAR) AS fingerprint, CAST(${ipCol} AS VARCHAR) AS ip, COUNT(*) AS cnt
+         FROM logs WHERE (${whereSql}) AND tls_ciphers_sha IS NOT NULL AND CAST(tls_ciphers_sha AS VARCHAR) != ''
+         GROUP BY 1, 2`,
+        params,
+      );
+      for (const r of rows) {
+        const fp = String(r.fingerprint ?? "");
+        const cnt = Math.trunc(toNum(r.cnt));
+        let entry = tlsFps.get(fp);
+        if (!entry) { entry = { reqs: 0, ips: new Hll() }; tlsFps.set(fp, entry); }
+        entry.reqs += cnt;
+        if (r.ip != null && String(r.ip) !== "") entry.ips.add(String(r.ip));
+      }
+    }
+
+    if (sections.has("fingerprint_coverage")) {
+      const { sql, params: p } = buildSecurityFingerprintCoverageSql(chunkReq, availableColumns);
+      const rows = await client.query(sql, p);
+      fpTotalRows += toNum(rows[0]?.total_rows, 0);
+      fpPopulated += toNum(rows[0]?.populated, 0);
+    }
+
+    if (sections.has("req_size_dist")) {
+      const { sql, params: p } = buildSecurityReqSizeDistSql(chunkReq, availableColumns);
+      const rows = await client.query(sql, p);
+      for (const r of rows) {
+        const b = String(r.bucket ?? "");
+        const cur = reqDist.get(b);
+        const cnt = Math.trunc(toNum(r.count));
+        const mv = toNum(r.min_val, 0);
+        if (!cur) reqDist.set(b, { count: cnt, minVal: mv });
+        else { cur.count += cnt; cur.minVal = Math.min(cur.minVal, mv); }
+      }
+    }
+
+    if (sections.has("top_ips_header")) {
+      const { sql, params: p } = buildSecurityTopIpsHeaderSql(chunkReq, availableColumns);
+      const rows = await client.query(sql, p);
+      for (const r of rows) {
+        const ip = String(r.ip ?? "");
+        const maxH = Math.trunc(toNum(r.max_header));
+        topIpsHeader.set(ip, Math.max(topIpsHeader.get(ip) ?? -Infinity, maxH));
+      }
+    }
+
+    if (sections.has("conn_reuse_dist")) {
+      const { sql, params: p } = buildSecurityConnReuseDistSql(chunkReq, availableColumns);
+      const rows = await client.query(sql, p);
+      for (const r of rows) {
+        const b = String(r.bucket ?? "");
+        const cur = connDist.get(b);
+        const cnt = Math.trunc(toNum(r.count));
+        const mv = toNum(r.min_val, 0);
+        if (!cur) connDist.set(b, { count: cnt, minVal: mv });
+        else { cur.count += cnt; cur.minVal = Math.min(cur.minVal, mv); }
+      }
+    }
+
+    if (sections.has("ipv6_adoption")) {
+      const ipv6Expr = availableColumns.has("is_ipv6")
+        ? "LOWER(CAST(is_ipv6 AS VARCHAR)) IN ('1', 'true', 't', 'yes')"
+        : "FALSE";
+      const rows = await client.query(
+        `SELECT date_trunc('hour', EPOCH_MS(CAST(ts_ms AS BIGINT))) AS bucket_ts,
+          COUNT(*) AS total, COUNT(*) FILTER (WHERE ${ipv6Expr}) AS ipv6_cnt
+         FROM logs WHERE (${whereSql}) GROUP BY 1`,
+        params,
+      );
+      for (const r of rows) {
+        const t = toIsoTimestamp(r.bucket_ts);
+        const cur = ipv6Buckets.get(t) ?? { total: 0, ipv6: 0 };
+        cur.total += Math.trunc(toNum(r.total));
+        cur.ipv6 += Math.trunc(toNum(r.ipv6_cnt));
+        ipv6Buckets.set(t, cur);
+      }
+    }
+
+    if (sections.has("proxy_dist")) {
+      const { sql, params: p } = buildSecurityProxyDistSql(chunkReq, availableColumns);
+      const rows = await client.query(sql, p);
+      for (const r of rows) {
+        const decoded = decodeProxyType(String(r.type ?? r.proxy_type ?? ""));
+        proxyDist.set(decoded, (proxyDist.get(decoded) ?? 0) + Math.trunc(toNum(r.count)));
+      }
+    }
+
+    if (sections.has("verified_bots_ts")) {
+      const { sql, params: p } = buildSecurityVerifiedBotsTsSql(chunkReq, availableColumns);
+      const rows = await client.query(sql, p);
+      for (const r of rows) {
+        const time = toIsoTimestamp(r.bucket_ts ?? r.time);
+        const bot_type = String(r.bot_type ?? "");
+        const k = `${time}\0${bot_type}`;
+        const cur = verifiedBotsTs.get(k) ?? { time, bot_type, count: 0 };
+        cur.count += Math.trunc(toNum(r.count));
+        verifiedBotsTs.set(k, cur);
+      }
+    }
+
+    if (sections.has("wellknown_bots") && hasUa && hasIp) {
+      const all = await botsPromise!;
+      const top = buildSecurityTopUserAgentsSql(chunkReq, availableColumns, WELLKNOWN_UA_CANDIDATES);
+      const botUas = (await client.query(top.sql, top.params))
+        .map((r) => String(r.ua ?? ""))
+        .filter((ua) => matchWellKnownBots(all, ua).length > 0)
+        .slice(0, WELLKNOWN_UA_MATCHES);
+      if (botUas.length > 0) {
+        const { sql, params: p } = buildSecurityWellKnownBotPairsSql(chunkReq, botUas, availableColumns);
+        const rows = await client.query(sql, p);
+        for (const r of rows) {
+          const ua = String(r.ua ?? "");
+          const ip = String(r.ip ?? "");
+          const k = `${ua}\0${ip}`;
+          const cur = wkPairs.get(k) ?? { ua, ip, cnt: 0 };
+          cur.cnt += Math.trunc(toNum(r.cnt));
+          wkPairs.set(k, cur);
+        }
+      }
+    }
+
+    if (sections.has("bot_efficiency") && hasUa) {
+      const { sql, params: p } = buildSecurityBotEfficiencySql(chunkReq, availableColumns);
+      const rows = await client.query(sql, p);
+      const site = rows.find((r) => r.kind === "ua");
+      if (site) {
+        botEffSiteCnt += Math.trunc(toNum(site.site_cnt));
+        botEffSiteBytes += Math.trunc(toNum(site.site_resp_bytes));
+      }
+      for (const r of rows) {
+        const kind = String(r.kind ?? "");
+        const key = String(r.key ?? "");
+        const k = `${kind}\0${key}`;
+        const cur = botEffTagged.get(k) ?? { kind, key, cnt: 0, respBytes: 0 };
+        cur.cnt += Math.trunc(toNum(r.cnt));
+        cur.respBytes += Math.trunc(toNum(r.resp_bytes));
+        botEffTagged.set(k, cur);
+      }
+    }
+
+    if (sections.has("top_bots") && hasUa) {
+      const { sql, params: p } = buildSecurityTopUserAgentsSql(chunkReq, availableColumns);
+      const rows = await client.query(sql, p);
+      for (const r of rows) {
+        const ua = String(r.ua ?? "");
+        topUas.set(ua, (topUas.get(ua) ?? 0) + Math.trunc(toNum(r.cnt)));
+      }
+    }
+
+    if (sections.has("proxies")) {
+      const { sql, params: p } = buildSecurityProxiesSql(chunkReq, availableColumns);
+      const rows = await client.query(sql, p);
+      proxyTotalSeen += rows.length;
+      for (const r of rows) {
+        if (proxyRows.length < 5000) proxyRows.push(r);
+      }
+    }
+  });
+
+  if (sections.has("tls_fingerprints")) {
+    response.tls_fingerprints = [...tlsFps.entries()]
+      .sort((a, b) => b[1].reqs - a[1].reqs)
+      .slice(0, 20)
+      .map(([fingerprint, entry]) => ({
+        fingerprint,
+        ip_count: Math.round(entry.ips.count()),
+        request_count: entry.reqs,
+      }));
+  }
+  if (sections.has("fingerprint_coverage")) {
+    response.fingerprint_coverage = { tls_ciphers_sha: fpTotalRows > 0 ? fpPopulated / fpTotalRows : 0.0 };
+  }
+  if (sections.has("req_size_dist")) {
+    response.req_size_dist = [...reqDist.entries()]
+      .sort((a, b) => a[1].minVal - b[1].minVal)
+      .map(([bucket, v]) => ({ bucket, count: v.count }));
+  }
+  if (sections.has("top_ips_header")) {
+    response.top_ips_header = [...topIpsHeader.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 10)
+      .map(([ip, max_header]) => ({ ip: maskIpValue(ip, maskIps), max_header }));
+  }
+  if (sections.has("conn_reuse_dist")) {
+    response.conn_reuse_dist = [...connDist.entries()]
+      .sort((a, b) => a[1].minVal - b[1].minVal)
+      .map(([bucket, v]) => ({ bucket, count: v.count }));
+  }
+  if (sections.has("ipv6_adoption")) {
+    response.ipv6_adoption = [...ipv6Buckets.entries()]
+      .sort((a, b) => a[0].localeCompare(b[0]))
+      .map(([time, v]) => ({ time, pct: roundTo(v.total > 0 ? (v.ipv6 * 100) / v.total : 0, 2) }));
+  }
+  if (sections.has("proxy_dist")) {
+    response.proxy_dist = [...proxyDist.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .map(([type, count]) => ({ type, count }));
+  }
+  if (sections.has("verified_bots_ts")) {
+    response.verified_bots_ts = [...verifiedBotsTs.values()].sort((a, b) => a.time.localeCompare(b.time));
+  }
+  if (sections.has("ngwaf_verified_bots") || sections.has("ngwaf_verified_bots_ts")) {
+    response.ngwaf_configured = false;
+    response.ngwaf_verified_bots = [];
+    response.ngwaf_verified_bots_ts = [];
+  }
+  if (sections.has("wellknown_bots")) {
+    response.wellknown_bots = anyHasUa && anyHasIp && wkPairs.size > 0
+      ? await summarizeWellKnownBotRows(
+          [...wkPairs.values()].map((p) => [p.ua, p.ip, p.cnt] as const),
+          await botsPromise!,
+        )
+      : [];
+  }
+  if (sections.has("bot_efficiency")) {
+    if (anyHasUa && botEffTagged.size > 0) {
+      const tagged: [string, string, number, number][] = [
+        ["site", "", botEffSiteCnt, botEffSiteBytes],
+        ...[...botEffTagged.values()].map((v) => [v.kind, v.key, v.cnt, v.respBytes] as [string, string, number, number]),
+      ];
+      response.bot_efficiency = await summarizeBotEfficiencyRows(tagged, await botsPromise!);
+    } else {
+      response.bot_efficiency = [];
+    }
+  }
+  if (sections.has("top_bots")) {
+    response.ngwaf_bots = [];
+    response.bots = anyHasUa && topUas.size > 0
+      ? classifyUserAgentCountsSync(
+          [...topUas.entries()].sort((a, b) => b[1] - a[1]).slice(0, BOT_UA_CLASSIFY_LIMIT),
+          10,
+          await botsPromise!,
+        ).top
+      : [];
+  }
+  if (sections.has("proxies")) {
+    await loadAsnNames();
+    Object.assign(response, shapeSecurityProxiesFromRawRows(proxyRows, maskIps));
+    if (proxyRows.length >= 5000 || proxyTotalSeen >= 5000) {
+      response.truncated = true;
+      response._approx = true;
+      response._approx_note = "Proxy watchdog sampled at 5,000 raw rows.";
+    }
+  }
+  return response;
+}
+
+export async function executeSecurityThreatIntelChunked(
+  req: SecurityAggregatesRequest,
+  streamChunks: (onChunk: (read: DuckDBReadContext) => Promise<void>) => Promise<void>,
+): Promise<ThreatIntelListResponse> {
+  const byFp = new Map<string, {
+    requests: number; countries: Map<string, number>; wafCount: number; botCount: number; isProxy: number;
+  }>();
+  await streamChunks(async (read) => {
+    const chunkReq: SecurityAggregatesRequest = { ...req, customColumnTypes: read.getCustomColumnTypes() };
+    const client = await getSecurityEngineClient(read);
+    const availableColumns = await client.getAvailableColumns();
+    const { whereSql, params } = buildBaseWhere(chunkReq, availableColumns);
+    const hasJa3 = !availableColumns || availableColumns.has("ja3");
+    const hasJa4 = !availableColumns || availableColumns.has("ja4");
+    const fpExpr =
+      hasJa3 && hasJa4
+        ? "COALESCE(NULLIF(CAST(ja3 AS VARCHAR), ''), NULLIF(CAST(ja4 AS VARCHAR), ''))"
+        : hasJa3 ? "NULLIF(CAST(ja3 AS VARCHAR), '')" : hasJa4 ? "NULLIF(CAST(ja4 AS VARCHAR), '')" : "NULL";
+    const isBotExpr = !availableColumns || availableColumns.has("is_bot")
+      ? "LOWER(CAST(is_bot AS VARCHAR)) IN ('1', 'true', 't', 'yes')" : "FALSE";
+    const pTypeExpr = !availableColumns || availableColumns.has("p_type")
+      ? "MAX(CASE WHEN p_type IS NOT NULL AND CAST(p_type AS VARCHAR) != '' THEN 1 ELSE 0 END)" : "0";
+    const wafExpr =
+      !availableColumns || availableColumns.has("waf_logged_rules") || availableColumns.has("waf_blocked_rules")
+        ? "COUNT(*) FILTER (WHERE (waf_logged_rules IS NOT NULL AND CAST(waf_logged_rules AS VARCHAR) != '') OR (waf_blocked_rules IS NOT NULL AND CAST(waf_blocked_rules AS VARCHAR) != ''))"
+        : "0";
+    const rows = await client.query(
+      `SELECT ${fpExpr} AS tls_fingerprint, COUNT(*) AS requests,
+        MODE(CAST(country AS VARCHAR)) AS top_country,
+        ${wafExpr} AS matched_waf_rules_count,
+        COUNT(*) FILTER (WHERE ${isBotExpr}) AS bot_count,
+        ${pTypeExpr} AS is_anonymized_proxy
+       FROM logs WHERE (${whereSql}) AND ${fpExpr} IS NOT NULL GROUP BY tls_fingerprint`,
+      params,
+    );
+    for (const r of rows) {
+      const fp = String(r.tls_fingerprint ?? "");
+      const reqs = Math.trunc(toNum(r.requests));
+      const cur = byFp.get(fp) ?? { requests: 0, countries: new Map(), wafCount: 0, botCount: 0, isProxy: 0 };
+      cur.requests += reqs;
+      if (r.top_country != null) {
+        const c = String(r.top_country);
+        cur.countries.set(c, (cur.countries.get(c) ?? 0) + reqs);
+      }
+      cur.wafCount += Math.trunc(toNum(r.matched_waf_rules_count));
+      cur.botCount += Math.trunc(toNum(r.bot_count));
+      cur.isProxy = Math.max(cur.isProxy, Math.trunc(toNum(r.is_anonymized_proxy)));
+      byFp.set(fp, cur);
+    }
+  });
+  const mergedRows = [...byFp.entries()]
+    .sort((a, b) => b[1].requests - a[1].requests)
+    .slice(0, 50)
+    .map(([tls_fingerprint, v]) => {
+      const topCountry = [...v.countries.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? null;
+      return {
+        tls_fingerprint,
+        requests: v.requests,
+        top_country: topCountry,
+        matched_waf_rules_count: v.wafCount,
+        bot_percentage: v.requests > 0 ? roundTo((v.botCount * 100) / v.requests, 2) : 0,
+        is_anonymized_proxy: v.isProxy,
+      };
+    });
+  return shapeSecurityThreatIntelRows(mergedRows);
+}
+
 export async function executeSecurityThreatIntel(
   req: SecurityAggregatesRequest,
   context?: DuckDBReadContext,
@@ -1450,6 +1809,58 @@ export function securityMaskIps(req: Request, url: URL, body: Record<string, unk
       maskParam === "true" ||
       req.headers.get("x-mask-ips") === "1",
   );
+}
+
+export async function handleSecurityRequestChunked(
+  req: Request,
+  streamChunks: (onChunk: (read: DuckDBReadContext) => Promise<void>) => Promise<void>,
+  path?: string,
+  url?: URL,
+): Promise<Response | null> {
+  const parsedUrl = url ?? new URL(req.url, "http://localhost");
+  const pathname = (path ?? parsedUrl.pathname).replace(/\/+$/, "");
+
+  if (pathname === "/api/security/aggregates" || pathname === "/api/security/bundle") {
+    const secReq = await parseSecurityRequest(req, parsedUrl);
+    const data = await executeSecurityAggregatesChunked(secReq, streamChunks);
+    return Response.json(data, { status: 200 });
+  }
+
+  if (pathname === "/api/security/threat-intel") {
+    const secReq = await parseSecurityRequest(req, parsedUrl);
+    const data = await executeSecurityThreatIntelChunked(secReq, streamChunks);
+    return Response.json(data, { status: 200 });
+  }
+
+  if (pathname === "/api/security/proxies/export") {
+    const threshold = (parsedUrl.searchParams.get("threshold") ?? "High").trim().toLowerCase();
+    if (!VALID_EXPORT_THRESHOLDS.has(threshold)) {
+      return Response.json(
+        { detail: { error: "bad_request", message: "threshold must be High, Medium, or Low" } },
+        { status: 400 },
+      );
+    }
+    const format = (parsedUrl.searchParams.get("format") ?? "fastly-acl").trim().toLowerCase();
+    if (!VALID_EXPORT_FORMATS.has(format)) {
+      return Response.json(
+        { detail: { error: "bad_request", message: "Unsupported export format" } },
+        { status: 400 },
+      );
+    }
+    const secReq = await parseSecurityRequest(req, parsedUrl);
+    secReq.sections = ["proxies"];
+    const data = await executeSecurityAggregatesChunked(secReq, streamChunks);
+    const exported = formatProxiesExportPayload(data.active_clients ?? [], { threshold, format });
+    return new Response(exported.body, {
+      status: 200,
+      headers: {
+        "Content-Type": exported.mediaType,
+        "Content-Disposition": `attachment; filename=${exported.filename}`,
+      },
+    });
+  }
+
+  return null;
 }
 
 /**

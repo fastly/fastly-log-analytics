@@ -54,7 +54,18 @@ export function weightInsightAggregateSql(sql: string): string {
     );
 }
 
-/** Every request column the Insights and cache-collapse scans read. */
+/** Every request column `/api/insights/cache-collapse-detail` reads (`P3-8`). */
+export const CACHE_COLLAPSE_COLUMNS = [
+  "ts_ms",
+  "timestamp",
+  "url",
+  "cache",
+  "pop",
+  "ip",
+  "status",
+] as const;
+
+/** Every request column the Insights scans read. */
 export const INSIGHT_SCAN_COLUMNS = [
   "timestamp", "ts_ms", "url", "status", "cache", "elapsed", "resp_bytes", "ip", "city", "region",
   "country", "p_type", "method", "referer", "ua", "pop", "server_region", "metro", "asn", "transport",
