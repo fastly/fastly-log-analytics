@@ -176,7 +176,11 @@ export const queryKeys = {
       serviceId: string | null | undefined,
       startTime: string | null | undefined,
       endTime: string | null | undefined,
-    ): unknown[] => ["security", "threat-intel", serviceId, startTime, endTime],
+      filterPayload?: unknown,
+    ): unknown[] =>
+      filterPayload && typeof filterPayload === "object" && Object.keys(filterPayload).length > 0
+        ? ["security", "threat-intel", serviceId, startTime, endTime, filterPayload]
+        : ["security", "threat-intel", serviceId, startTime, endTime],
   },
 
   highScaleRequestFacts: (

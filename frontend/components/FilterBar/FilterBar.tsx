@@ -25,7 +25,12 @@ import {
   TIME_BOUND_QUERY_KEYS,
   TimePickerPopover,
 } from './TimePickerPopover'
-import { COMMON_FIELD_IDS, TokenAutocomplete, useCommonFilterFields } from './TokenAutocomplete'
+import {
+  COMMON_FIELD_IDS,
+  TokenAutocomplete,
+  isRumSupportedFilterColumn,
+  useCommonFilterFields,
+} from './TokenAutocomplete'
 
 export {
   ActiveFiltersBanner,
@@ -274,6 +279,11 @@ export const FilterBar = React.memo(function FilterBar() {
               <FilterChip
                 key={filter.id}
                 filter={filter}
+                unsupportedReason={
+                  pathname?.startsWith('/rum') && !isRumSupportedFilterColumn(filter.column)
+                    ? `${filter.column} filter is not supported on RUM`
+                    : undefined
+                }
                 onToggleMode={(id) => React.startTransition(() => toggleFilterMode(id))}
                 onRemove={(id) => React.startTransition(() => removeFilter(id))}
               />

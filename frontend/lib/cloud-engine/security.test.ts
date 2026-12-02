@@ -664,6 +664,27 @@ describe("security cloud-engine module (F20)", () => {
     );
     expect(badFormat?.status).toBe(400);
     expect(await badFormat!.json()).toMatchObject({ detail: { error: "bad_request" } });
+
+    const querySpy = vi.fn().mockResolvedValue([]);
+    setSecurityEngineClient({
+      getAvailableColumns: vi.fn().mockResolvedValue(new Set(["timestamp", "ja3", "country", "p_type", "rtt_min", "ip"])),
+      query: querySpy,
+    });
+    const filtersQs = encodeURIComponent(JSON.stringify({ country: { mode: "include", values: ["US"] } }));
+    const filteredTi = await handleSecurityRequest(
+      new Request(`https://example.test/api/security/threat-intel?start_time=2026-06-15T00:00:00Z&end_time=2026-06-15T01:00:00Z&filters=${filtersQs}`),
+    );
+    expect(filteredTi?.status).toBe(200);
+    expect(querySpy).toHaveBeenCalled();
+    expect(querySpy.mock.calls[0][0]).toContain("'US'");
+
+    querySpy.mockClear();
+    const filteredExp = await handleSecurityRequest(
+      new Request(`https://example.test/api/security/proxies/export?start_time=2026-06-15T00:00:00Z&end_time=2026-06-15T01:00:00Z&filters=${filtersQs}`),
+    );
+    expect(filteredExp?.status).toBe(200);
+    expect(querySpy).toHaveBeenCalled();
+    expect(querySpy.mock.calls[0][0]).toContain("'US'");
   });
 
   it("coalesces distribution scans into a single GROUPING SETS pass with exact single-section parity", async () => {

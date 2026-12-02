@@ -21,7 +21,10 @@ import type { ColumnVisibilityState } from '@tanstack/react-table'
 import type { ColumnDef } from '@/lib/table'
 import type { components } from '@/types/api.generated'
 
-type Alert = components['schemas']['Alert']
+type Alert = components['schemas']['Alert'] & {
+  is_alerting?: boolean
+  last_evaluated_at?: string | null
+}
 
 export const ALERTS_AVAILABLE_COLUMNS = [
   { id: 'name', label: 'Alert Name' },
@@ -265,7 +268,22 @@ export function AlertsList({
         cell: (info) => {
           const alert = info.row.original
           const val = alert.last_triggered_at
-          if (!val) return <span className="text-muted-foreground text-xs italic">Never</span>
+          const stateBadge =
+            alert.enabled === false ? (
+              <Badge variant="secondary" className="text-[10px] h-4 px-1.5 w-fit">Muted</Badge>
+            ) : alert.is_alerting ? (
+              <Badge variant="destructive" className="text-[10px] h-4 px-1.5 w-fit">Alerting</Badge>
+            ) : (
+              <Badge variant="outline" className="text-[10px] h-4 px-1.5 w-fit text-emerald-600 dark:text-emerald-400 border-emerald-500/40">OK</Badge>
+            )
+          if (!val) {
+            return (
+              <div className="flex flex-col gap-1">
+                {stateBadge}
+                <span className="text-muted-foreground text-xs italic">Never triggered</span>
+              </div>
+            )
+          }
           const end = new Date(val)
           const start = new Date(end.getTime() - alert.window_min * 60 * 1000)
           const params = new URLSearchParams({
@@ -287,6 +305,7 @@ export function AlertsList({
           if (activeServiceId) params.set('service', activeServiceId)
           return (
             <div className="flex flex-col gap-1">
+              {stateBadge}
               <TooltipProvider>
                 <Tooltip>
                   <TooltipTrigger

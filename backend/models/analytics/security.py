@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import Literal
 
+from pydantic import Field
+
 from backend.models.analytics._common import (
     ReaderCoverage,
     _aliased_optional_field,
@@ -153,6 +155,8 @@ class SecurityAggregatesResponse(_SecurityBotsPairMixin):
     wellknown_bots: list[WellknownBotRow] = []
     bot_efficiency: list[BotEfficiencyRow] = []
     rdns_verification_available: bool = True
+    approx: bool = Field(default=False, alias="_approx")
+    approx_note: str | None = Field(default=None, alias="_approx_note", exclude_if=lambda value: value is None)
 
 
 class SecurityTopBotsResponse(_SecurityBotsPairMixin):

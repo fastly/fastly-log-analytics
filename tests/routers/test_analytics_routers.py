@@ -819,10 +819,29 @@ def test_security_high_scale_aggregates_threat_intel_and_proxies_export(client, 
             "end_time": datetime.now(UTC).isoformat(),
             "threshold": "High",
             "format": "plain",
+            "filters": '{"country": {"mode": "include", "values": ["US"]}}',
         }
         resp_exp = client.get("/api/security/proxies/export", headers=_SVC_HEADERS, params=exp_params)
         assert resp_exp.status_code == 200 and resp_exp.text.split() == ["198.51.100.xxx"]
         assert hs_proxies.call_args.kwargs["mask_ips"] is True
+        assert getattr(hs_proxies.call_args.args[1], "filters", None) == {
+            "country": {"mode": "include", "values": ["US"]}
+        }
+
+        resp_ti_filtered = client.get(
+            "/api/security/threat-intel",
+            headers=_SVC_HEADERS,
+            params={**ti_params, "filters": '{"country": {"mode": "include", "values": ["US"]}}'},
+        )
+        assert resp_ti_filtered.status_code == 200, resp_ti_filtered.text
+        assert hs_threat_intel.call_args.kwargs["filters"] == {"country": {"mode": "include", "values": ["US"]}}
+
+        resp_bad_filters = client.get(
+            "/api/security/threat-intel",
+            headers=_SVC_HEADERS,
+            params={**ti_params, "filters": "not-json"},
+        )
+        assert resp_bad_filters.status_code == 400
 
 
 # ── Value Router Tests ──

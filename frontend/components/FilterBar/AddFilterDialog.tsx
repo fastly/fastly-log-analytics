@@ -27,6 +27,12 @@ export type AddFilterValues = z.infer<typeof addFilterSchema>
 
 export function AddFilterDialogContent({ onClose }: { onClose: () => void }) {
   const { maskIps, commonFields } = useCommonFilterFields()
+  const defaultField = React.useMemo(() => {
+    const preferred = maskIps ? 'url' : 'ip'
+    const preferredItem = commonFields.find((f) => f.value === preferred)
+    if (!preferredItem || !preferredItem.disabled) return preferred
+    return commonFields.find((f) => !f.disabled)?.value ?? preferred
+  }, [maskIps, commonFields])
   const {
     register,
     handleSubmit,
@@ -36,7 +42,7 @@ export function AddFilterDialogContent({ onClose }: { onClose: () => void }) {
   } = useForm<AddFilterValues>({
     resolver: zodResolver(addFilterSchema),
     mode: 'onChange',
-    defaultValues: { field: maskIps ? 'url' : 'ip', value: '', mode: 'include' },
+    defaultValues: { field: defaultField, value: '', mode: 'include' },
   })
   const { field, value, mode } = useWatch({ control }) as AddFilterValues
 

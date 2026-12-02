@@ -63,7 +63,7 @@ export function PatternsTab({
         signal,
       })
       if (!res.ok) throw new Error('Failed to fetch patterns')
-      return res.json() as Promise<{ clusters?: RawPatternCluster[] }>
+      return res.json() as Promise<{ clusters?: RawPatternCluster[]; capped?: boolean }>
     },
     enabled: !!serviceId,
   })
@@ -81,5 +81,17 @@ export function PatternsTab({
     return <div className="text-red-600">Error loading patterns.</div>
   }
 
-  return <PatternsView clusters={normalizePatternClusters(data?.clusters)} />
+  return (
+    <div className="space-y-3">
+      {data?.capped && (
+        <div
+          role="status"
+          className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300"
+        >
+          Results were capped at the top 50,000 URLs by request volume; lower-volume patterns may be omitted.
+        </div>
+      )}
+      <PatternsView clusters={normalizePatternClusters(data?.clusters)} />
+    </div>
+  )
 }

@@ -95,14 +95,16 @@ def _filter_alerts_by_status(alerts: list[dict[str, Any]], status: AlertStatusFi
     if status == "muted":
         return [a for a in alerts if not a.get("enabled", True)]
     if status == "alerting":
-        return [a for a in alerts if a.get("enabled", True) and bool(a.get("last_triggered_at"))]
+        return [a for a in alerts if a.get("enabled", True) and bool(a.get("is_alerting"))]
     if status == "ok":
-        return [a for a in alerts if a.get("enabled", True) and not a.get("last_triggered_at")]
+        return [a for a in alerts if a.get("enabled", True) and not bool(a.get("is_alerting"))]
     return alerts
 
 
 def _alert_list(alerts: list[dict[str, Any]]) -> AlertListResponse:
-    resp: AlertListResponse = AlertListResponse.with_telemetry(data=alerts, evaluated_at=datetime.now(UTC).isoformat())
+    eval_timestamps = [str(a["last_evaluated_at"]) for a in alerts if a.get("last_evaluated_at")]
+    evaluated_at = max(eval_timestamps) if eval_timestamps else None
+    resp: AlertListResponse = AlertListResponse.with_telemetry(data=alerts, evaluated_at=evaluated_at)
     return resp
 
 
@@ -698,6 +700,7 @@ def evaluate_alerts_endpoint(
     src = get_source_for_service(target_service_id) if alerts else None
     results: list[AlertEvaluateResultItem] = []
     triggered_count = 0
+    eval_ts = datetime.now(UTC).isoformat()
 
     if alerts and src:
         for a in alerts:
@@ -711,9 +714,15 @@ def evaluate_alerts_endpoint(
             if trig:
                 triggered = True
                 triggered_count += 1
-                triggered_ts = max_ts_str or datetime.now(UTC).isoformat()
-                if a.get("id"):
-                    repo.update_last_triggered(target_service_id, a["id"], triggered_ts)
+                triggered_ts = max_ts_str or eval_ts
+            if a.get("id"):
+                repo.update_alert_evaluation_state(
+                    target_service_id,
+                    a["id"],
+                    is_alerting=triggered,
+                    evaluated_at=eval_ts,
+                    triggered_ts=triggered_ts if triggered else None,
+                )
             results.append(
                 AlertEvaluateResultItem(
                     id=str(a.get("id") or ""),

@@ -100,15 +100,18 @@ function RumContentSkeleton() {
   )
 }
 
+import { isRumSupportedFilterColumn } from '@/components/FilterBar/TokenAutocomplete'
 // Columns the RUM analytics API accepts (backend/high_scale/rum.py _FILTER_COLUMNS). The shared
 // FilterBar carries request-log fields such as status across pages; both backends answer 400 for
 // those on RUM, so they are dropped here instead of failing the whole report.
-const RUM_FILTER_COLUMNS = new Set(['browser', 'os', 'device', 'country', 'pathname', 'city', 'region', 'pop', 'tls'])
-
 export function rumSupportedFilters(filterPayload: FiltersPayload): FiltersPayload {
   return Object.fromEntries(
-    Object.entries(filterPayload ?? {}).filter(([key]) => RUM_FILTER_COLUMNS.has(key.replace(/_\d+$/, ''))),
+    Object.entries(filterPayload ?? {}).filter(([key]) => isRumSupportedFilterColumn(key)),
   )
+}
+
+export function rumUnsupportedFilterKeys(filterPayload: FiltersPayload): string[] {
+  return Object.keys(filterPayload ?? {}).filter((key) => !isRumSupportedFilterColumn(key))
 }
 
 export interface RumClientProps extends Pick<RangeWireArgs, 'relativeRange' | 'isAutoRange' | 'anchor'> {
@@ -129,6 +132,7 @@ export function RumClient({
 }: RumClientProps) {
   const timezone = useTimezone()
   const filterPayload = useMemo(() => rumSupportedFilters(rawFilterPayload), [rawFilterPayload])
+  const unsupportedFilterKeys = useMemo(() => rumUnsupportedFilterKeys(rawFilterPayload), [rawFilterPayload])
   const { data: status, isLoading: isStatusLoading } = useRumStatus(serviceId)
   // Zustand serves its initial (default 24h) range while hydrating, so fetching before mount runs the
   // heavy RUM queries for a window the URL-selected range immediately replaces (Trap #46).
@@ -232,6 +236,14 @@ export function RumClient({
 
   return (
     <div className="space-y-6">
+      {unsupportedFilterKeys.length > 0 && (
+        <div
+          role="status"
+          className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300"
+        >
+          RUM does not support filtering by {unsupportedFilterKeys.map((k) => k.replace(/_\d+$/, '')).join(', ')}; those filters are disabled on this page.
+        </div>
+      )}
       <RawWindowNote window={readRawWindow(analytics)} />
       <RumVitalsTopSection
         analytics={analytics}

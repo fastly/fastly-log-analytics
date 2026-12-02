@@ -46,3 +46,31 @@ def test_critical_denoise_semantic_rule():
             break
 
     assert match_idx == 0
+
+
+def test_get_patterns_orders_by_count_desc_and_sets_capped():
+    from datetime import UTC, datetime
+    from unittest.mock import MagicMock
+
+    from backend.repositories.patterns import PatternsRequest, get_patterns
+
+    client = MagicMock()
+    client.execute.return_value = [
+        {
+            "url": f"/item/{i}",
+            "sample_req_ids": ["r1"],
+            "sample_timestamps": [int(datetime.now(UTC).timestamp())],
+            "w_count": 1,
+            "b_count": 0,
+        }
+        for i in range(50000)
+    ]
+    svc = MagicMock()
+    svc.service_id = "svc-test"
+    svc.client = client
+
+    res = get_patterns(svc, PatternsRequest(window_size_hrs=1, baseline_hours=24))
+    executed_sql = client.execute.call_args.args[0]
+    assert "ORDER BY count() DESC" in executed_sql
+    assert "LIMIT 50000" in executed_sql
+    assert res.capped is True

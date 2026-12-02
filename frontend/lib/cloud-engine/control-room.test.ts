@@ -130,14 +130,14 @@ describe("Cloud Control Room handlers", () => {
       window_seconds: number;
       latest_log_at: string;
     };
-    expect(json.window_seconds).toBe(3600);
+    expect(json.window_seconds).toBe(900);
     expect(json.latest_log_at).toBe("2026-12-01T00:10:00.000Z");
     expect(json.errors).toHaveLength(2);
     expect(json.errors[0]).toMatchObject({ status: 503, url: "/api/boom", pop: "SJC", client_ip: "203.0.113.xxx" });
     expect(json.errors[1].client_ip).toBe("2001:db8:1234::");
     expect(executeSql).toHaveBeenCalledWith(
       expect.stringContaining(
-        `epoch_ms("timestamp") >= ${Date.parse("2026-11-30T23:10:00.000Z")}`,
+        `epoch_ms("timestamp") >= ${Date.parse("2026-11-30T23:55:00.000Z")}`,
       ),
       [],
       expect.any(AbortSignal),

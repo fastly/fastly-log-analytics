@@ -17,6 +17,7 @@ import {
   rollupComputeByDay,
   type ComputeUsageResponse,
 } from '@/lib/cloud-engine/usage/computeSeries'
+import { isCloudMode } from '@/lib/cloud-engine/mode'
 import type { PlotlyTrace } from '@/types/api'
 import type { operations } from '@/types/api.generated'
 import {
@@ -611,7 +612,11 @@ export function UsageChartsGrid({
 
       <AnalyticsCard
         title="Log Activity (Processed)"
-        description="Log rows ingested and processed (with Fastly emission overlay)"
+        description={
+          isCloudMode()
+            ? 'Log rows ingested and processed (bytes reflect CDN Egress Bytes)'
+            : 'Log rows ingested and processed (with Fastly emission overlay)'
+        }
         headerAction={restictedIntervalButtons}
         isLoading={loadingActivity}
         isFetching={fetchingActivity}

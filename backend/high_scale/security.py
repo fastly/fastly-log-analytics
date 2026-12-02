@@ -1013,6 +1013,11 @@ def security_aggregates(
                 res.update(val)
             else:
                 res[k] = val
+        if stride > 1:
+            res["_approx"] = True
+            res["_approx_note"] = f"Security counts are sampled at 1/{stride} and scaled."
+        else:
+            res["_approx"] = False
         res["rdns_verification_available"] = True
         res["section_timings"] = trace.timings()
         _security_memo.put(memo_key, dict(res))
@@ -1364,10 +1369,20 @@ def get_proxies_data(
     }
 
 
-def get_security_threat_intel(service: HighScaleService, start_time: str | None, end_time: str | None) -> Any:
+def get_security_threat_intel(
+    service: HighScaleService,
+    start_time: str | None,
+    end_time: str | None,
+    *,
+    filters: Mapping[str, Any] | None = None,
+) -> Any:
+    import json as _json
+    from types import SimpleNamespace
+
     from backend.models.analytics import ThreatIntelListResponse
 
-    scope = _scope(service, None, start_time, end_time)
+    req = SimpleNamespace(filters=dict(filters)) if filters else None
+    scope = _scope(service, req, start_time, end_time)
     is_real_ch = is_real_clickhouse_client(service.client)
     memo_key: str | None = None
     if is_real_ch and scope.start is not None and scope.end is not None:
@@ -1377,6 +1392,7 @@ def get_security_threat_intel(service: HighScaleService, start_time: str | None,
                 "cid": client_cache_token(service.client),
                 "s": int(scope.start.timestamp()) // 60,
                 "e": int(scope.end.timestamp()) // 60,
+                "f": _json.dumps(dict(filters), sort_keys=True, default=str) if filters else "",
             },
             {"name": service.service_id, "service_id": service.service_id},
         )

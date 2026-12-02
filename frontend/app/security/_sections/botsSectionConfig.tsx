@@ -22,7 +22,10 @@ import { approxMark, boundMark, type NetworkRollupMeta } from '@/components/netw
 import type { PlotlyTrace } from '@/types/api'
 import type { components } from '@/types/api.generated'
 
-export type SecurityData = components['schemas']['SecurityAggregatesResponse']
+export type SecurityData = components['schemas']['SecurityAggregatesResponse'] & {
+  _approx?: boolean | null
+  _approx_note?: string | null
+}
 export type WellknownBot = components['schemas']['WellknownBotRow']
 export type BotEfficiency = components['schemas']['BotEfficiencyRow']
 export type NgwafVerifiedBot = components['schemas']['NgwafVerifiedBotRow']

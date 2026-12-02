@@ -326,7 +326,13 @@ function NetworkBody({ startTime, endTime, activeServiceId, filterPayload }: Rep
         mapAsn={mapAsn} onAsnChange={setMapAsn} asnOptions={asnOptions}
       />
 
-      <NetworkKpiGrid summary={data?.summary} isCoreLoadingInitial={isCoreLoadingInitial} rollup={rollup} />
+      <NetworkKpiGrid
+        summary={data?.summary}
+        isCoreLoadingInitial={isCoreLoadingInitial}
+        rollup={rollup}
+        approx={data?._approx}
+        approxNote={data?._approx_note}
+      />
 
       <TransportSection
         activeServiceId={activeServiceId} startTime={startTime} endTime={endTime} filterPayload={filterPayload}
@@ -344,6 +350,8 @@ function NetworkBody({ startTime, endTime, activeServiceId, filterPayload }: Rep
             externalData={bundleQuery.data?.pop_health ?? null}
             externalLoading={isCoreLoadingInitial}
             externalError={bundleQuery.error}
+            approx={bundleQuery.data?._approx}
+            approxNote={bundleQuery.data?._approx_note}
           />
         )}
       </div>

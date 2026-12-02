@@ -122,6 +122,7 @@ export function LatencyHeatmap({
 
   const renderTableCard = <TRow extends RowData>(cfg: {
     title: string
+    description?: string
     icon: React.ReactNode
     query: {
       data?: { rows?: TRow[]; _approx?: boolean | null; _approx_note?: string | null }
@@ -141,6 +142,7 @@ export function LatencyHeatmap({
   }) => (
     <AnalyticsCard
       title={cfg.title}
+      description={cfg.description}
       icon={cfg.icon}
       isLoading={cfg.query.isLoading}
       isFetching={cfg.query.isFetching}
@@ -174,6 +176,7 @@ export function LatencyHeatmap({
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-6">
         {renderTableCard({
           title: 'Slowest URLs at Origin',
+          description: 'Includes URLs with ≥ 50 requests in the selected window',
           icon: <Server className="h-4 w-4" />,
           query: slowUrls,
           loadingMessage: 'Loading slowest URLs at origin...',
@@ -207,6 +210,7 @@ export function LatencyHeatmap({
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         {renderTableCard({
           title: 'Origin IP Health',
+          description: 'Includes origin IPs with ≥ 10 requests in the selected window',
           icon: <Globe className="h-4 w-4" />,
           query: ipHealth,
           loadingMessage: 'Loading origin IP health...',

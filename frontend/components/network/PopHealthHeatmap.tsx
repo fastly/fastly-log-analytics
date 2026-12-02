@@ -16,6 +16,7 @@ import {
   DialogDescription,
 } from '@/components/ui/dialog'
 import { approxMark, boundMark } from '@/components/network/rollupLabels'
+import { ApproxBadge } from '@/app/origin/_sections/Aggregates'
 import { CardHelpButton } from '@/components/ui/confirm-dialog'
 import { PopHealthHeatmapHelp } from '@/app/network/_sections/NetworkHelp'
 
@@ -55,6 +56,8 @@ interface PopHealthHeatmapProps {
   externalLoading?: boolean
   externalError?: Error | null
   rollup?: Parameters<typeof boundMark>[0]
+  approx?: boolean | null
+  approxNote?: string | null
 }
 
 export function PopHealthHeatmap({
@@ -62,6 +65,8 @@ export function PopHealthHeatmap({
   externalLoading,
   externalError,
   rollup,
+  approx,
+  approxNote,
 }: PopHealthHeatmapProps) {
   const [selectedPop, setSelectedPop] = React.useState<PopHealthItem | null>(null)
   const items = React.useMemo(() => externalData ?? [], [externalData])
@@ -147,6 +152,14 @@ export function PopHealthHeatmap({
             <CardTitle className="text-lg font-bold flex items-center gap-2">
               <Globe className="h-5 w-5 text-primary" />
               Fastly Edge PoP Health Heatmap
+              {approx === true && (
+                <ApproxBadge
+                  message={
+                    approxNote ??
+                    'PoP health metrics are sampled and scaled.'
+                  }
+                />
+              )}
             </CardTitle>
             <p className="text-xs text-muted-foreground font-medium">
               Real-time monitoring of traffic distribution, cache efficiency, and edge metrics per Fastly PoP.

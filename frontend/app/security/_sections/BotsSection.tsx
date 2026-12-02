@@ -12,6 +12,7 @@ import { PlotlyChart } from '@/components/PlotlyChart'
 import { Bot, Fingerprint, Scale } from 'lucide-react'
 import type { PlotlyLayout } from '@/types/api'
 import { approxMark, boundMark, type NetworkRollupMeta } from '@/components/network/rollupLabels'
+import { isCloudMode } from '@/lib/cloud-engine/mode'
 import {
   BOT_COLUMN_IDS,
   BOT_EFFICIENCY_COLUMN_IDS,
@@ -62,6 +63,7 @@ export type BotsSectionProps = {
   setFingerprintVisibility: Dispatch<SetStateAction<ColumnVisibilityState>>
   onFingerprintVisChange: (id: string, vis: boolean) => void
   summary?: SummaryQueryState
+  hasActiveFilters?: boolean
 }
 
 export function BotsSection({
@@ -87,6 +89,7 @@ export function BotsSection({
   setFingerprintVisibility,
   onFingerprintVisChange,
   summary,
+  hasActiveFilters = false,
 }: BotsSectionProps) {
   const { isFieldActive } = useActiveLogFields()
   const queryClient = React.useContext(QueryClientContext)
@@ -123,7 +126,7 @@ export function BotsSection({
 
   return (
     <>
-      {ngwafConfigured !== false && (
+      {ngwafConfigured !== false && !(isCloudMode() && hasActiveFilters) && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-6">
           <AnalyticsCard
             title="Verified Bots (NGWAF)"

@@ -35,6 +35,7 @@ class PatternCluster(BaseModel):
 
 class PatternsResponse(BaseModel):
     clusters: list[PatternCluster]
+    capped: bool = False
 
 
 IP_REGEX = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b|\b(?:[A-Fa-f0-9]{1,4}:){7}[A-Fa-f0-9]{1,4}\b")
@@ -173,6 +174,7 @@ def get_patterns(service: HighScaleService, req: PatternsRequest, mask_ips: bool
         FROM request_facts
         PREWHERE {scope}
         GROUP BY url
+        ORDER BY count() DESC
         LIMIT 50000
     """
 
@@ -290,4 +292,4 @@ def get_patterns(service: HighScaleService, req: PatternsRequest, mask_ips: bool
         )
 
     clusters.sort(key=lambda x: x.count, reverse=True)
-    return PatternsResponse(clusters=clusters)
+    return PatternsResponse(clusters=clusters, capped=len(rows) >= 50000)

@@ -3069,6 +3069,9 @@ async function dispatchCloudRequest(
     );
     assertAdapterEpoch(request, entryMetaEpoch);
     assertOpsEpoch(startOpsEpoch, request.signal);
+    if (res.liveTruncated) {
+      throw new Error("Cloud audit-log history is incomplete; choose a smaller range");
+    }
     const audit_logs = shareAuditRows(res.rows, { from, to, eventType, email, limit });
     return jsonResponse({ audit_logs }, request);
   }
@@ -4309,6 +4312,7 @@ async function dispatchCloudRequest(
       FROM requests
       WHERE ts_ms >= ${Math.floor(baselineStartMs)} AND ts_ms < ${Math.ceil(windowEndMs)} AND url IS NOT NULL${svcClause}
       GROUP BY url
+      ORDER BY COUNT(*) DESC
       LIMIT 50000`,
       [],
       request.signal,
@@ -4326,6 +4330,7 @@ async function dispatchCloudRequest(
       maskIps,
       windowStartMs,
       windowEndMs,
+      rows.length >= 50000,
     );
     return jsonResponse(data, request);
   }

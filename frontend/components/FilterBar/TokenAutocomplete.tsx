@@ -1,6 +1,7 @@
 'use client'
 
 import * as React from 'react'
+import { usePathname } from 'next/navigation'
 import { type UseFormRegisterReturn } from 'react-hook-form'
 import { Loader2, Search } from 'lucide-react'
 import { cn, formatCount, isIpFamilyField } from '@/lib/utils'
@@ -23,7 +24,17 @@ export const COMMON_FIELD_IDS = [
   'backend', 'proto', 'tls', 'referer', 'waf', 'waf_resp',
 ]
 
+export const RUM_SUPPORTED_FILTER_COLUMNS = new Set([
+  'browser', 'os', 'device', 'country', 'pathname', 'city', 'region', 'pop', 'tls',
+])
+
+export function isRumSupportedFilterColumn(column: string): boolean {
+  return RUM_SUPPORTED_FILTER_COLUMNS.has(column.replace(/_\d+$/, ''))
+}
+
 export function useCommonFilterFields() {
+  const pathname = usePathname()
+  const isRum = pathname?.startsWith('/rum') ?? false
   const maskIps = useMaskIps()
   const { data: catalog } = useLogFieldsCatalog()
   const { isFieldActive } = useActiveLogFields()
@@ -34,17 +45,18 @@ export function useCommonFilterFields() {
         .map((id) => ({
           value: id,
           label: catalog?.fields?.find((f) => f.id === id)?.label ?? id,
+          disabled: isRum && !isRumSupportedFilterColumn(id),
         })),
-    [maskIps, catalog, isFieldActive]
+    [maskIps, catalog, isFieldActive, isRum]
   )
-  return { maskIps, commonFields }
+  return { maskIps, commonFields, isRum }
 }
 
 export interface TokenAutocompleteProps {
   field: string
   value: string
   valueRegister: UseFormRegisterReturn
-  commonFields: { value: string; label: string }[]
+  commonFields: { value: string; label: string; disabled?: boolean }[]
   onFieldChange: (nextField: string) => void
   onSelectSuggestion: (val: string) => void
 }
@@ -79,8 +91,14 @@ export function TokenAutocomplete({
           </SelectTrigger>
           <SelectContent align="start" className="max-h-[300px]">
             {commonFields.map((f) => (
-              <SelectItem key={f.value} value={f.value}>
+              <SelectItem
+                key={f.value}
+                value={f.value}
+                disabled={f.disabled}
+                className={f.disabled ? 'opacity-50' : undefined}
+              >
                 {f.label}
+                {f.disabled ? ' (not supported on RUM)' : ''}
               </SelectItem>
             ))}
           </SelectContent>

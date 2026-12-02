@@ -46,6 +46,23 @@ def update_last_triggered(service_id: str, alert_id: str, triggered_ts: str | No
     metadata_db.update_alert_last_triggered(service_id, alert_id, triggered_ts)
 
 
+def update_alert_evaluation_state(
+    service_id: str,
+    alert_id: str,
+    *,
+    is_alerting: bool,
+    evaluated_at: str | None = None,
+    triggered_ts: str | None = None,
+) -> None:
+    metadata_db.update_alert_evaluation_state(
+        service_id,
+        alert_id,
+        is_alerting=is_alerting,
+        evaluated_at=evaluated_at,
+        triggered_ts=triggered_ts,
+    )
+
+
 def get_cron_logs(
     service_id: str,
     task: str | None = None,

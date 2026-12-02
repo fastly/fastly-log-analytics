@@ -62,6 +62,7 @@ function RecentErrorsCard({
   lagSeconds,
   latestLogAt,
   piiRestricted,
+  budgetExceeded,
   timezone,
 }: {
   events: ErrorEvent[]
@@ -69,6 +70,7 @@ function RecentErrorsCard({
   lagSeconds?: number | null
   latestLogAt?: string | null
   piiRestricted?: boolean
+  budgetExceeded?: boolean
   timezone: string
 }) {
   const activeServiceId = useServiceStore((s) => s.activeServiceId)
@@ -121,9 +123,18 @@ function RecentErrorsCard({
       </CardHeader>
       <CardContent>
         {events.length === 0 ? (
-          <p className="py-8 text-center text-sm text-muted-foreground">
-            {emptyMessage}
-          </p>
+          budgetExceeded ? (
+            <div
+              role="alert"
+              className="rounded-md border border-amber-500/30 bg-amber-500/10 px-4 py-6 text-center text-sm text-amber-700 dark:text-amber-300"
+            >
+              Scan budget exceeded (16 MiB / 64 files) for the 15-minute window; recent errors could not be scanned.
+            </div>
+          ) : (
+            <p className="py-8 text-center text-sm text-muted-foreground">
+              {emptyMessage}
+            </p>
+          )
         ) : (
           <div className="overflow-x-auto rounded-lg border">
             <table className="w-full text-sm">
@@ -177,6 +188,7 @@ export function OverviewTab({
   errorLagSeconds,
   errorLatestLogAt,
   errorPiiRestricted,
+  errorBudgetExceeded,
   timezone,
 }: TabCommonProps & {
   errorEvents: ErrorEvent[]
@@ -184,6 +196,7 @@ export function OverviewTab({
   errorLagSeconds?: number | null
   errorLatestLogAt?: string | null
   errorPiiRestricted?: boolean
+  errorBudgetExceeded?: boolean
   timezone: string
 }) {
   const data = tick?.data
@@ -324,6 +337,7 @@ export function OverviewTab({
         lagSeconds={errorLagSeconds}
         latestLogAt={errorLatestLogAt}
         piiRestricted={errorPiiRestricted}
+        budgetExceeded={errorBudgetExceeded}
         timezone={timezone}
       />
     </TabPanelShell>

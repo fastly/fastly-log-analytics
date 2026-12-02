@@ -587,6 +587,8 @@ def _run_service_alerts_evaluation(service_id: str) -> None:
         webhook_failures: list[str] = []
         display_name = _display_label(src, service_id)
         triggered_items: list[tuple[dict, str | None, dict | None, str | None]] = []
+        evaluated_items: list[tuple[dict, bool, str | None]] = []
+        eval_ts = datetime.now(UTC).isoformat()
         repo_eval = getattr(alert_repo, "evaluate_alert", None)
         for alert in enabled_alerts:
             try:
@@ -598,6 +600,7 @@ def _run_service_alerts_evaluation(service_id: str) -> None:
                     fired, webhook_url, payload, max_ts = _evaluate_alert(
                         service_id, src, alert, display_name=display_name
                     )
+                evaluated_items.append((alert, bool(fired), max_ts))
                 if fired:
                     triggered_items.append((alert, webhook_url, payload, max_ts))
                     logger.info("🚨  \x1b[93m[alerts]\x1b[0m %s: Alert triggered: %s", display_name, alert["name"])
@@ -610,9 +613,20 @@ def _run_service_alerts_evaluation(service_id: str) -> None:
             except Exception as e:
                 logger.error("%s Failed to evaluate alert %s for %s: %s", alert_tag, alert["id"], display_name, e)
         try:
+            update_eval_fn = getattr(alert_repo, "update_alert_evaluation_state", None)
+            if evaluated_items and update_eval_fn is not None:
+                for alert, fired, max_ts in evaluated_items:
+                    update_eval_fn(
+                        service_id,
+                        alert["id"],
+                        is_alerting=fired,
+                        evaluated_at=eval_ts,
+                        triggered_ts=max_ts if fired else None,
+                    )
             if triggered_items:
-                for alert, _, _, max_ts in triggered_items:
-                    alert_repo.update_last_triggered(service_id, alert["id"], max_ts)
+                if update_eval_fn is None:
+                    for alert, _, _, max_ts in triggered_items:
+                        alert_repo.update_last_triggered(service_id, alert["id"], max_ts)
                 from backend.core.metadata.base import export_admin_state
 
                 export_admin_state(service_id)

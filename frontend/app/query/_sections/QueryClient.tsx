@@ -23,6 +23,8 @@ import { Play, Search, AlertCircle, Database, Terminal } from 'lucide-react'
 import { NoServiceSelected } from '@/components/ReportLayout'
 import { CardHelpButton, PageHeader } from '@/components/ui/confirm-dialog'
 import { QueryEditorHelp, QueryResultsHelp } from './QueryHelp'
+import { Badge } from '@/components/ui/badge'
+import { isCloudMode } from '@/lib/cloud-engine/mode'
 import { QueryAccelerationBadge } from '@/components/QueryAccelerationBadge'
 import { applyUrlFiltersJsonToStore, downloadAsCsv } from '@/lib/utils'
 import { Skeleton } from '@/components/ui/skeleton'
@@ -566,6 +568,11 @@ function QueryPageInner() {
           <div className="flex items-center justify-between px-3 py-2 border border-b-0 rounded-t-lg bg-muted/20">
             <span className="text-xs font-medium text-muted-foreground flex items-center gap-2">
               Query Results
+              {!isCloudMode() && lastQueryKind === 'sql' && !/\b(?:event_)?timestamp\b/i.test(effectiveSql) && (
+                <Badge variant="outline" className="text-[10px] font-medium text-amber-700 dark:text-amber-300 border-amber-500/40 bg-amber-500/10">
+                  Unbounded (all stored history)
+                </Badge>
+              )}
               {activeResult && (
                 <QueryAccelerationBadge
                   accelerated={(activeResult as { accelerated?: unknown }).accelerated === true}

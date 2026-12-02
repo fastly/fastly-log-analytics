@@ -20,9 +20,11 @@ import type { PlotlyLayout, PlotlyTrace } from '@/types/api'
 import type { components } from '@/types/api.generated'
 import { SECURITY_INFO, type SecurityData, type SummaryQueryState } from './BotsSection'
 import { approxMark, boundMark, RawWindowNote, readRawWindow, readRollupMeta, RollupDataThroughSlot } from '@/components/network/rollupLabels'
+import { hasFilterValues } from '@/lib/cloud-engine/rollup-sections'
 
 type TopIpHeader = components['schemas']['TopIpHeaderRow']
 type ThreatIntelItem = components['schemas']['ThreatIntelItem']
+type SecurityFilters = components['schemas']['SecurityAggregatesRequest']['filters']
 
 const TOP_IP_COLUMN_IDS = ['ip', 'max_header']
 
@@ -30,20 +32,30 @@ export function ThreatIntelPanel({
   serviceId,
   startTime,
   endTime,
+  filterPayload,
 }: {
   serviceId: string | null
   startTime: string | null
   endTime: string | null
+  filterPayload?: SecurityFilters
 }) {
   const [isHelpOpen, setIsHelpOpen] = React.useState(false)
+  const hasFilters = hasFilterValues(filterPayload)
 
   const { data: response, isLoading, error } = useServiceQuery<{ data?: ThreatIntelItem[] } | undefined>(
-    queryKeys.security.threatIntel(serviceId, startTime, endTime),
+    queryKeys.security.threatIntel(serviceId, startTime, endTime, hasFilters ? filterPayload : undefined),
     async ({ signal }) => {
       if (!serviceId) return undefined
+      const query: Record<string, string | undefined> = {
+        start_time: startTime ?? undefined,
+        end_time: endTime ?? undefined,
+      }
+      if (hasFilters && filterPayload) {
+        query.filters = JSON.stringify(filterPayload)
+      }
       const { data: res, error: reqErr } = await client.GET('/api/security/threat-intel', {
         signal,
-        params: { query: { start_time: startTime ?? undefined, end_time: endTime ?? undefined } },
+        params: { query: query as { start_time?: string; end_time?: string } },
       })
       if (reqErr) throw new Error(extractApiError(reqErr))
       return res

@@ -13,6 +13,7 @@ import {
   type DashboardCard, type ReportConfiguration,
 } from '@/hooks/useDashboardCards'
 import { useIsDataReady, useActiveLogFields, useLogFieldsCatalog, useBootstrapSettled } from '@/hooks/useBootstrap'
+import { Badge } from '@/components/ui/badge'
 import { Button, buttonVariants } from '@/components/ui/button'
 import { ButtonGroup } from '@/components/ui/button-group'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog'
@@ -153,9 +154,14 @@ export function TrafficChart({
               <TrafficOverTimeHelp />
             </CardHelpButton>
           </div>
-          <div className="flex flex-row items-center gap-2">
+          <div className="flex flex-row items-center gap-2 flex-wrap">
             <ButtonGroup>{metricButtons}</ButtonGroup>
             {intervalButtons}
+            {config.effectiveInterval === '1 second' && aggregates?.interval && aggregates.interval !== '1 second' && (
+              <Badge variant="outline" className="text-[10px] font-medium text-amber-700 dark:text-amber-300 border-amber-500/40 bg-amber-500/10">
+                1s coarsened to {aggregates.interval}
+              </Badge>
+            )}
           </div>
         </div>
         <div className="flex items-center gap-3">

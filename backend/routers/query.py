@@ -104,7 +104,7 @@ def query_endpoint(
     analyst_session = ctx.analyst_session
     audit_session_id = getattr(analyst_session, "session_id", "admin") if analyst_session else "admin"
 
-    start_time, end_time = ctx.clamp(None, None)
+    start_time, end_time = ctx.clamp(req.start_time, req.end_time)
     mask_ips = mask_ips_for(analyst_session)
 
     high_scale_service = ctx.high_scale
@@ -149,7 +149,7 @@ def query_pipe_endpoint(
     analyst_session = ctx.analyst_session
     audit_session_id = getattr(analyst_session, "session_id", "admin") if analyst_session else "admin"
 
-    start_time, end_time = ctx.clamp(None, None)
+    start_time, end_time = ctx.clamp(req.start_time, req.end_time)
     mask_ips = mask_ips_for(analyst_session)
 
     high_scale_service = ctx.high_scale

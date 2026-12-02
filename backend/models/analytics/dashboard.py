@@ -400,6 +400,8 @@ class QueryRequest(BaseModel):
     dataset: QueryDataset = "logs"
     max_rows: int = Field(default=500, ge=1, le=10_000)
     explain: bool = False
+    start_time: str | None = None
+    end_time: str | None = None
 
 
 class QueryResponse(WireSafeModel):
@@ -457,3 +459,5 @@ class PipeQueryRequest(BaseModel):
     dataset: QueryDataset = "logs"
     max_rows: int = Field(default=500, ge=1, le=10_000)
     explain: bool = False
+    start_time: str | None = None
+    end_time: str | None = None

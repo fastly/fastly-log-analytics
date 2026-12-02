@@ -6,8 +6,7 @@ import { CloudBudgetError, ensureCloudRange } from "./range-loader";
 
 export const CONTROL_ROOM_SCAN_BYTES = 16 * 1024 * 1024;
 export const CONTROL_ROOM_SCAN_FILES = 64;
-const DEFAULT_RECENT_ERROR_WINDOW_SECONDS = 3600;
-const WIDENED_RECENT_ERROR_WINDOW_SECONDS = 86_400;
+const DEFAULT_RECENT_ERROR_WINDOW_SECONDS = 900;
 const RECENT_ERROR_LIMIT = 20;
 
 const CORRELATE_COLUMN_MAP: Record<string, string> = {
@@ -185,26 +184,8 @@ export async function cloudControlRoomRecentErrors(
   };
 
   try {
-    let windowSeconds = DEFAULT_RECENT_ERROR_WINDOW_SECONDS;
-    let errors = await runWindow(windowSeconds);
-    if (errors.length === 0) {
-      try {
-        const widened = await runWindow(WIDENED_RECENT_ERROR_WINDOW_SECONDS);
-        windowSeconds = WIDENED_RECENT_ERROR_WINDOW_SECONDS;
-        errors = widened;
-      } catch (widenErr) {
-        if (isForbiddenError(widenErr)) {
-          return Response.json({
-            errors: [],
-            window_seconds: 0,
-            latest_log_at: latestLogAt,
-            lag_seconds: lagSeconds,
-            pii_restricted: true,
-          });
-        }
-        if (!(widenErr instanceof CloudBudgetError)) throw widenErr;
-      }
-    }
+    const windowSeconds = DEFAULT_RECENT_ERROR_WINDOW_SECONDS;
+    const errors = await runWindow(windowSeconds);
     return Response.json({
       errors,
       window_seconds: windowSeconds,

@@ -14,7 +14,7 @@ SELECT
     client_ip
 FROM request_facts
 WHERE service_id={service_id:String}
-  AND event_timestamp >= now() - INTERVAL 1 HOUR
+  AND event_timestamp >= now() - INTERVAL 15 MINUTE
   AND toInt32OrZero(custom_fields['status']) BETWEEN 400 AND 599
   AND publication_state = 'visible'
 ORDER BY event_timestamp DESC, event_id DESC
@@ -39,7 +39,7 @@ LIMIT {limit:UInt32}
 
 
 def recent_high_scale_error_events(client: Any, service_id: str) -> list[dict[str, Any]]:
-    """Last-2-minute 4xx/5xx events (max 20, newest first) for a ClickHouse service."""
+    """Last-15-minute 4xx/5xx events (max 20, newest first) for a ClickHouse service."""
     from backend.utils.date_utils import safe_iso
 
     rows = client.execute(RECENT_HIGH_SCALE_ERRORS, {"service_id": service_id})

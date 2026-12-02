@@ -80,6 +80,7 @@ export default function ControlRoomClient() {
     lagSeconds: errorLagSeconds,
     latestLogAt: errorLatestLogAt,
     piiRestricted: errorPiiRestricted,
+    budgetExceeded: errorBudgetExceeded,
   } = useErrorStream()
   const { series, rollingAvg } = useTickHistory(allTicks)
   const visibleTabs = useMemo(() => TABS.filter((tab) => !('adminOnly' in tab && tab.adminOnly) || !isAnalyst), [isAnalyst])
@@ -125,6 +126,7 @@ export default function ControlRoomClient() {
                   errorLagSeconds={errorLagSeconds}
                   errorLatestLogAt={errorLatestLogAt}
                   errorPiiRestricted={errorPiiRestricted}
+                  errorBudgetExceeded={errorBudgetExceeded}
                   timezone={timezone}
                 />
               ) : tab.id === 'performance' ? (

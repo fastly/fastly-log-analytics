@@ -183,6 +183,7 @@ export interface ErrorStreamState {
   lagSeconds?: number | null
   latestLogAt?: string | null
   piiRestricted?: boolean
+  budgetExceeded?: boolean
 }
 
 export function cloudErrorsConnected(state: {
@@ -198,6 +199,7 @@ interface CloudRecentErrorsPayload {
   latest_log_at?: string | null
   lag_seconds?: number | null
   pii_restricted?: boolean
+  budget_exceeded?: boolean
 }
 
 export function useErrorStream(): ErrorStreamState {
@@ -268,6 +270,7 @@ export function useErrorStream(): ErrorStreamState {
       lagSeconds: cloudErrorsQuery.data?.lag_seconds ?? null,
       latestLogAt: cloudErrorsQuery.data?.latest_log_at ?? null,
       piiRestricted: Boolean(cloudErrorsQuery.data?.pii_restricted),
+      budgetExceeded: Boolean(cloudErrorsQuery.data?.budget_exceeded),
     }
   }
 

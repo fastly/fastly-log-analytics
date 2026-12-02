@@ -11,6 +11,7 @@ export type PatternCluster = {
 
 export type PatternsResponse = {
   clusters: PatternCluster[];
+  capped?: boolean;
 };
 
 export type PatternsRequest = {
@@ -305,9 +306,10 @@ export function handlePatternsRequest(
   rows: DrainInputRow[],
   maskIps: boolean,
   windowStart: number,
-  windowEnd: number
+  windowEnd: number,
+  capped = false
 ): PatternsResponse {
   const bucketSizeMs = Math.max(1, (windowEnd - windowStart) / 24);
   const clusters = clusterUrlsWithDrain(rows, maskIps, windowStart, bucketSizeMs);
-  return { clusters };
+  return { clusters, capped };
 }

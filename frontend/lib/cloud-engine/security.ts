@@ -1412,6 +1412,17 @@ export async function executeSecurityThreatIntel(
 
 async function parseSecurityRequest(req: Request, url: URL): Promise<SecurityAggregatesRequest> {
   const body = await readJsonObjectBody(req);
+  let filters = (body.filters as FilterSpec | undefined) ?? null;
+  if (!filters) {
+    const rawFilters = url.searchParams.get("filters");
+    if (rawFilters && rawFilters.trim()) {
+      const parsed = JSON.parse(rawFilters) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new SyntaxError("filters must be a JSON object");
+      }
+      filters = parsed as FilterSpec;
+    }
+  }
   return {
     start_time: (body.start_time as string | undefined) ?? url.searchParams.get("start_time"),
     end_time: (body.end_time as string | undefined) ?? url.searchParams.get("end_time"),
@@ -1424,7 +1435,7 @@ async function parseSecurityRequest(req: Request, url: URL): Promise<SecurityAgg
         : url.searchParams.get("bucket_seconds")
           ? Number(url.searchParams.get("bucket_seconds"))
           : 300,
-    filters: (body.filters as FilterSpec | undefined) ?? null,
+    filters,
     sections: Array.isArray(body.sections) ? (body.sections as SecuritySectionName[]) : null,
     mask_ips: securityMaskIps(req, url, body),
   };

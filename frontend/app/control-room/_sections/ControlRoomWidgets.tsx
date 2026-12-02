@@ -402,9 +402,18 @@ export function CorrelatorLeaderboard({
           </div>
         ))}
         {data?.top?.length === 0 && (
-          <div className="text-sm text-muted-foreground py-8 text-center">
-            {data?.pii_restricted ? 'Unavailable for PII-restricted role' : 'No data in window'}
-          </div>
+          data?.budget_exceeded ? (
+            <div
+              role="alert"
+              className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-6 text-center text-xs text-amber-700 dark:text-amber-300"
+            >
+              Scan budget exceeded (16 MiB / 64 files); unable to correlate values in this window.
+            </div>
+          ) : (
+            <div className="text-sm text-muted-foreground py-8 text-center">
+              {data?.pii_restricted ? 'Unavailable for PII-restricted role' : 'No data in window'}
+            </div>
+          )
         )}
       </div>
     </div>

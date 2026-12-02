@@ -13,6 +13,7 @@ import { Shield } from 'lucide-react'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs'
 import { mergeRollupMeta, RawWindowNote, readRawWindow, readRollupMeta, RollupDataThroughSlot } from '@/components/network/rollupLabels'
+import { ApproxBadge } from '@/app/origin/_sections/Aggregates'
 import { isCloudMode } from '@/lib/cloud-engine/mode'
 import { hasFilterValues } from '@/lib/cloud-engine/rollup-sections'
 import type { components, operations } from '@/types/api.generated'
@@ -199,8 +200,14 @@ function SecurityBody({
           meta={rollup}
           rawWindow={rollup ? undefined : readRawWindow(rawData)}
         />
+        {data?._approx === true && (
+          <div className="flex items-center">
+            <ApproxBadge message={data._approx_note ?? 'Security counts are sampled and scaled.'} />
+          </div>
+        )}
         <BotsSection
           {...qCommon}
+          hasActiveFilters={!unfiltered}
           intervalButtons={intervalButtons}
           bucketSeconds={bucketSeconds}
           timezone={timezone}
@@ -231,7 +238,12 @@ function SecurityBody({
       </TabsContent>
 
       <TabsContent value="threat-intel">
-        <ThreatIntelPanel serviceId={activeServiceId} startTime={startTime} endTime={endTime} />
+        <ThreatIntelPanel
+          serviceId={activeServiceId}
+          startTime={startTime}
+          endTime={endTime}
+          filterPayload={filterPayload}
+        />
       </TabsContent>
 
       <TabsContent value="proxy-watchdog">
@@ -240,6 +252,11 @@ function SecurityBody({
           meta={readRollupMeta(proxiesQuery.data)}
           className="mb-6"
         />
+        {proxiesQuery.data?._approx === true && (
+          <div className="flex items-center mb-4">
+            <ApproxBadge message={proxiesQuery.data._approx_note ?? 'Proxy watchdog metrics are sampled.'} />
+          </div>
+        )}
         <ProxyWatchdogSection
           data={proxiesQuery.data}
           rollup={readRollupMeta(proxiesQuery.data)}
@@ -248,6 +265,7 @@ function SecurityBody({
           startTime={startTime}
           endTime={endTime}
           activeServiceId={activeServiceId}
+          filterPayload={filterPayload}
         />
       </TabsContent>
     </Tabs>

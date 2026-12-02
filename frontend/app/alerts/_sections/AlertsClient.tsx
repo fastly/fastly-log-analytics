@@ -52,7 +52,10 @@ import { AlertsList, ALERTS_AVAILABLE_COLUMNS } from './AlertsList'
 
 export { AlertPreview, CreateAlertForm }
 
-type Alert = components['schemas']['Alert']
+type Alert = components['schemas']['Alert'] & {
+  is_alerting?: boolean
+  last_evaluated_at?: string | null
+}
 
 const ALERT_STATUS_FILTERS = ['all', 'alerting', 'ok', 'muted'] as const
 const alertStatusParser = parseAsStringLiteral(ALERT_STATUS_FILTERS).withDefault('all')
@@ -141,7 +144,7 @@ export default function AlertsClient() {
     let muted = 0
     for (const a of alerts) {
       if (a.enabled === false) muted += 1
-      else if (a.last_triggered_at) alerting += 1
+      else if (Boolean((a as Alert).is_alerting)) alerting += 1
       else ok += 1
     }
     return { total: alerts.length, alerting, ok, muted }
@@ -150,15 +153,15 @@ export default function AlertsClient() {
   const filteredAlerts = React.useMemo(() => {
     if (statusFilter === 'muted') return alerts.filter((a) => a.enabled === false)
     if (statusFilter === 'alerting') {
-      return alerts.filter((a) => a.enabled !== false && Boolean(a.last_triggered_at))
+      return alerts.filter((a) => a.enabled !== false && Boolean((a as Alert).is_alerting))
     }
     if (statusFilter === 'ok') {
-      return alerts.filter((a) => a.enabled !== false && !a.last_triggered_at)
+      return alerts.filter((a) => a.enabled !== false && !Boolean((a as Alert).is_alerting))
     }
     return alerts
   }, [alerts, statusFilter])
 
-  const lastCheckedLabel = alertsRes?.evaluated_at ? full(alertsRes.evaluated_at) : 'Just now'
+  const lastCheckedLabel = alertsRes?.evaluated_at ? full(alertsRes.evaluated_at) : 'Not yet evaluated'
 
   const confirmDelete = React.useCallback(() => {
     if (!deleteTarget) return

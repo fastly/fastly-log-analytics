@@ -2093,6 +2093,7 @@ def get_transport_metrics(
                 "if(countIf(custom_fields['retrans'] != '') > 0, "
                 "countIf(toFloat64OrNull(custom_fields['retrans']) > 0) * 100.0 / nullIf(count(), 0), NULL)"
             )
+            scale_factor = 1
             if is_real_ch:
                 tr_span_s = (end - start).total_seconds() if start is not None and end is not None else 0.0
                 scale_factor = _network_sample_stride(tr_span_s)
@@ -2210,6 +2211,7 @@ def get_transport_metrics(
             total_requests = int(r.get("total_reqs") or 0)
             _transport_vals: dict[str, Any] = {attr: _flt(r.get(col), nd) for attr, col, nd in _TRANSPORT_ROUND_SPECS}
             payload = {
+                **_network_approximation(scale_factor, approximate_quantiles=is_real_ch),
                 "section_timings": [SectionTimingEntry.model_validate(t) for t in trace.timings()],
                 **_transport_vals,
                 "bandwidth_bytes": int(r.get("total_bytes") or 0),

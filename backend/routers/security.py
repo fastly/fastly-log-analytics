@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import re
+from types import SimpleNamespace
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from fastapi.responses import StreamingResponse
@@ -100,6 +103,18 @@ def _safe_csv_cell(value: str) -> str:
     return value
 
 
+def _parse_security_filters(raw: str | None) -> dict[str, Any] | None:
+    if not raw or not raw.strip():
+        return None
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise HTTPException(status_code=400, detail=make_error("bad_request", "filters must be valid JSON")) from exc
+    if not isinstance(parsed, dict):
+        raise HTTPException(status_code=400, detail=make_error("bad_request", "filters must be a JSON object"))
+    return parsed
+
+
 @router.get("/proxies/export")
 @query_errors()
 def export_proxies_csv(
@@ -107,6 +122,7 @@ def export_proxies_csv(
     end_time: str,
     threshold: str = "High",
     format: str = "fastly-acl",
+    filters: str | None = Query(default=None),
     ctx: RequestContext = Depends(build_request_context),
 ):
     norm_threshold = threshold.strip().lower()
@@ -116,10 +132,12 @@ def export_proxies_csv(
     if norm_format not in {"fastly-acl", "csv", "txt", "plain", "ip-list"}:
         raise HTTPException(status_code=400, detail=make_error("bad_request", "Unsupported export format"))
 
+    parsed_filters = _parse_security_filters(filters)
     resolved_start, resolved_end = ctx.clamp(start_time, end_time)
     mask_ips = mask_ips_for(ctx.analyst_session)
     high_scale_service = require_high_scale(ctx)
-    res_raw = hs_proxies(high_scale_service, None, resolved_start, resolved_end, mask_ips=mask_ips)
+    req = SimpleNamespace(filters=parsed_filters) if parsed_filters else None
+    res_raw = hs_proxies(high_scale_service, req, resolved_start, resolved_end, mask_ips=mask_ips)
     res = res_raw.model_dump() if hasattr(res_raw, "model_dump") else res_raw
 
     clients = res.get("active_clients", [])
@@ -181,8 +199,10 @@ def get_security_threat_intel(
     ctx: RequestContext = Depends(build_request_context),
     start_time: str | None = Query(default=None),
     end_time: str | None = Query(default=None),
+    filters: str | None = Query(default=None),
 ):
     """Correlate client TLS fingerprints with active WAF triggers and proxy flags."""
+    parsed_filters = _parse_security_filters(filters)
     resolved_start, resolved_end = ctx.clamp(start_time, end_time)
     high_scale_service = require_high_scale(ctx)
-    return hs_threat_intel(high_scale_service, resolved_start, resolved_end)
+    return hs_threat_intel(high_scale_service, resolved_start, resolved_end, filters=parsed_filters)

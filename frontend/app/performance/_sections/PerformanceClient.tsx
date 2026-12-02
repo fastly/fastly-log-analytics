@@ -186,6 +186,7 @@ function PerformanceBody({
       <div className="grid grid-cols-1 md:grid-cols-2 gap-6 mb-6">
         <AnalyticsCard
           title={boundMark(rollup, 'top_urls.requests') ? 'Slowest URLs (≥ counts)' : 'Slowest URLs'}
+          description="Includes URLs with > 5 requests in the selected window"
           icon={<Server className="h-4 w-4" />}
           headerAction={
             <div className="flex items-center gap-2">
@@ -227,6 +228,7 @@ function PerformanceBody({
 
         <AnalyticsCard
           title={boundMark(rollup, 'top_asns.requests') ? 'Slowest Networks (≥ counts)' : 'Slowest Networks'}
+          description="Includes networks (ASNs) with > 10 requests in the selected window"
           icon={<Shield className="h-4 w-4" />}
           headerAction={
             <div className="flex items-center gap-2">

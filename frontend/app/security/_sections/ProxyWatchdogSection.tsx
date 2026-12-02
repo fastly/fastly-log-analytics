@@ -13,6 +13,8 @@ import { HelpDialog } from '@/components/ui/confirm-dialog'
 import type { ImpossibleDistanceData } from '@/components/Insights'
 import type { SecurityData } from './BotsSection'
 import { approxMark, type NetworkRollupMeta } from '@/components/network/rollupLabels'
+import { hasFilterValues } from '@/lib/cloud-engine/rollup-sections'
+import type { components } from '@/types/api.generated'
 import {
   ProxyExportCenterCard,
   ProxyWatchdogStatCards,
@@ -166,6 +168,7 @@ export interface ProxyWatchdogSectionProps {
   startTime?: string | null
   endTime?: string | null
   activeServiceId?: string | null
+  filterPayload?: components['schemas']['SecurityAggregatesRequest']['filters']
   /** Cloud's summary block when it answered the watchdog from summaries. */
   rollup?: NetworkRollupMeta
 }
@@ -177,6 +180,7 @@ export function ProxyWatchdogSection({
   startTime,
   endTime,
   activeServiceId,
+  filterPayload,
   rollup,
 }: ProxyWatchdogSectionProps) {
   const [threshold, setThreshold] = useState<'High' | 'Medium' | 'Low'>('High')
@@ -202,6 +206,9 @@ export function ProxyWatchdogSection({
         threshold,
         format,
       })
+      if (hasFilterValues(filterPayload) && filterPayload) {
+        params.set('filters', JSON.stringify(filterPayload))
+      }
       const response = await adminFetch(`/api/security/proxies/export?${params.toString()}`, {
         headers: activeServiceId ? { 'x-fastly-service-id': activeServiceId } : {},
       })

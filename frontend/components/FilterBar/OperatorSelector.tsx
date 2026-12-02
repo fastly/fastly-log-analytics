@@ -87,6 +87,7 @@ export interface FilterChipProps {
   filter: FilterPill
   onToggleMode: (id: string) => void
   onRemove: (id: string) => void
+  unsupportedReason?: string
 }
 
 function getOperatorSymbol(mode: FilterMode): string {
@@ -103,7 +104,7 @@ function getOperatorSymbol(mode: FilterMode): string {
   }
 }
 
-export function FilterChip({ filter, onToggleMode, onRemove }: FilterChipProps) {
+export function FilterChip({ filter, onToggleMode, onRemove, unsupportedReason }: FilterChipProps) {
   const isExclude = filter.mode === 'exclude' || filter.mode === '!~'
   const isBasicToggle = filter.mode === 'include' || filter.mode === 'exclude'
   const chipLabel = isBasicToggle
@@ -112,8 +113,13 @@ export function FilterChip({ filter, onToggleMode, onRemove }: FilterChipProps) 
 
   return (
     <Badge
-      variant={isExclude ? 'destructive' : 'default'}
-      className="gap-1 pr-1 pl-1 h-8 sm:h-7 text-xs sm:text-[11px]"
+      variant={unsupportedReason ? 'outline' : isExclude ? 'destructive' : 'default'}
+      title={unsupportedReason}
+      className={
+        unsupportedReason
+          ? 'gap-1 pr-1 pl-1 h-8 sm:h-7 text-xs sm:text-[11px] opacity-55 text-muted-foreground border-dashed'
+          : 'gap-1 pr-1 pl-1 h-8 sm:h-7 text-xs sm:text-[11px]'
+      }
     >
       <Button
         variant="ghost"

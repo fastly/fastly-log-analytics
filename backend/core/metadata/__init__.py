@@ -98,6 +98,7 @@ from backend.core.metadata.base import (
     save_view,
     teardown,
     toggle_alert,
+    update_alert_evaluation_state,
     update_alert_last_triggered,
     upsert_asn_names,
 )
@@ -275,6 +276,7 @@ __all__ = [
     "start_cron_run",
     "teardown",
     "toggle_alert",
+    "update_alert_evaluation_state",
     "update_alert_last_triggered",
     "update_cron_duration",
     "upsert_asn_names",

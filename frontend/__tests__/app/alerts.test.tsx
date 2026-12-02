@@ -240,13 +240,13 @@ describe('Alerts & Insights Pages', () => {
     {
       id: 'alert-firing', service_id: 'test-svc', name: 'High 5xx Spike', category: 'reliability',
       metric: '5xx_rate', evaluation_type: 'absolute', evaluation_scope: 'all', operator: '>',
-      threshold: 5, window_min: 5, enabled: true, last_triggered_at: new Date().toISOString(),
+      threshold: 5, window_min: 5, enabled: true, is_alerting: true, last_triggered_at: new Date().toISOString(),
       channels: [{ type: 'slack', url: 'https://hooks.slack.com/services/T00/B00/X00' }],
     },
     {
       id: 'alert-healthy', service_id: 'test-svc', name: 'Origin TTFB Budget', category: 'performance',
       metric: 'ttfb', evaluation_type: 'absolute', evaluation_scope: 'origin', operator: '>',
-      threshold: 250, window_min: 5, enabled: true, last_triggered_at: null, channels: [],
+      threshold: 250, window_min: 5, enabled: true, is_alerting: false, last_triggered_at: '2025-12-01T00:00:00Z', channels: [],
     },
     {
       id: 'alert-muted', service_id: 'test-svc', name: 'Muted Traffic Check', category: 'traffic',

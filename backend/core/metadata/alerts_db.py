@@ -15,8 +15,8 @@ from backend.core.metadata.pg_pool import get_con
 _ALERT_COLUMNS = (
     "id, service_id, name, category, metric, evaluation_type, operator, threshold, "
     "window_min, comparison_period_min, status_codes, webhook_url, enabled, "
-    "last_triggered_at, created_at, evaluation_scope, channels_json, zscore_threshold, "
-    "baseline_period_days, alert_type, config_json"
+    "is_alerting, last_triggered_at, last_evaluated_at, created_at, evaluation_scope, "
+    "channels_json, zscore_threshold, baseline_period_days, alert_type, config_json"
 )
 
 
@@ -48,7 +48,9 @@ class _AlertRowModel(BaseModel):
     status_codes: _JsonOptList = None
     webhook_url: Any = None
     enabled: bool = False
+    is_alerting: bool = False
     last_triggered_at: Any = None
+    last_evaluated_at: Any = None
     created_at: Any = None
     evaluation_scope: Annotated[str, BeforeValidator(lambda v: str(v) if v else "all")] = "all"
     channels: _JsonList = Field(default_factory=list, validation_alias="channels_json")
@@ -198,16 +200,37 @@ def delete_alert(service_id: str, alert_id: str) -> dict:
     return {"status": "success", "service_id": found_svc}
 
 
-def update_alert_last_triggered(service_id: str, alert_id: str, triggered_ts: str | None = None) -> None:
+def update_alert_evaluation_state(
+    service_id: str,
+    alert_id: str,
+    *,
+    is_alerting: bool,
+    evaluated_at: str | None = None,
+    triggered_ts: str | None = None,
+) -> None:
+    from datetime import UTC, datetime
+
     con = get_con(service_id)
-    if triggered_ts:
+    eval_ts = evaluated_at or datetime.now(UTC).isoformat()
+    if is_alerting:
+        trig_ts = triggered_ts or eval_ts
         con.execute(
-            "UPDATE alerts SET last_triggered_at = ? WHERE id = ? AND service_id = ?",
-            (triggered_ts, alert_id, service_id),
+            "UPDATE alerts SET is_alerting = 1, last_triggered_at = ?, last_evaluated_at = ? "
+            "WHERE id = ? AND service_id = ?",
+            (trig_ts, eval_ts, alert_id, service_id),
         )
     else:
         con.execute(
-            "UPDATE alerts SET last_triggered_at = datetime('now') WHERE id = ? AND service_id = ?",
-            (alert_id, service_id),
+            "UPDATE alerts SET is_alerting = 0, last_evaluated_at = ? WHERE id = ? AND service_id = ?",
+            (eval_ts, alert_id, service_id),
         )
     con.commit()
+
+
+def update_alert_last_triggered(service_id: str, alert_id: str, triggered_ts: str | None = None) -> None:
+    update_alert_evaluation_state(
+        service_id,
+        alert_id,
+        is_alerting=True,
+        triggered_ts=triggered_ts,
+    )

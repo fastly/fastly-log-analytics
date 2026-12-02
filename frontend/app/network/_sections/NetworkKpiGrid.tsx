@@ -5,6 +5,7 @@ import { AlertCircle, Globe, Zap, Activity } from 'lucide-react'
 import type { components, PlotlyLayout } from '@/types/api'
 import { StatCard } from '@/components/ui/confirm-dialog'
 import { approxMark, type NetworkRollupMeta } from '@/components/network/rollupLabels'
+import { ApproxBadge } from '@/app/origin/_sections/Aggregates'
 import {
   AvgRttHelp,
   GlobalHealthHelp,
@@ -18,13 +19,23 @@ export function NetworkKpiGrid({
   summary,
   isCoreLoadingInitial,
   rollup,
+  approx,
+  approxNote,
 }: {
   summary: components['schemas']['NetworkHealthResponse']['summary'] | undefined
   isCoreLoadingInitial: boolean
   rollup?: NetworkRollupMeta
+  approx?: boolean | null
+  approxNote?: string | null
 }) {
   return (
-    <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+    <div className="space-y-2">
+      {approx === true && (
+        <div className="flex items-center">
+          <ApproxBadge message={approxNote ?? 'Network health metrics are sampled and scaled.'} />
+        </div>
+      )}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
       {[
         {
           title: 'Global Health', icon: Activity, loadingMessage: 'Compiling ASN health matrix...',
@@ -51,6 +62,7 @@ export function NetworkKpiGrid({
       ].map((card) => (
         <StatCard key={card.title} {...card} loading={isCoreLoadingInitial} className="min-h-[110px]" />
       ))}
+      </div>
     </div>
   )
 }

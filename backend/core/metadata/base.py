@@ -64,6 +64,7 @@ from backend.core.metadata.alerts_db import (
     list_alerts_cross_service,
     save_alert,
     toggle_alert,
+    update_alert_evaluation_state,
     update_alert_last_triggered,
 )
 from backend.core.metadata.pg_pool import (
@@ -311,6 +312,7 @@ __all__ = [
     "threading",
     "time",
     "toggle_alert",
+    "update_alert_evaluation_state",
     "update_alert_last_triggered",
     "upsert_asn_names",
     "urllib",

@@ -392,7 +392,9 @@ class Alert(BaseModel):
     zscore_threshold: float | None = None
     baseline_period_days: int | None = Field(default=None, ge=1, le=90)
     enabled: bool = True
+    is_alerting: bool = False
     last_triggered_at: str | None = None
+    last_evaluated_at: str | None = None
     created_at: str | None = None
 
     @model_validator(mode="after")
@@ -418,7 +420,7 @@ class Alert(BaseModel):
 
 class AlertListResponse(BaseResponse):
     data: list[Alert]
-    evaluated_at: str
+    evaluated_at: str | None = None
 
 
 class AlertMutationData(BaseModel):

@@ -197,7 +197,9 @@ _SCHEMA = [
         zscore_threshold REAL DEFAULT 3.0,
         baseline_period_days INTEGER DEFAULT 7,
         enabled INTEGER DEFAULT 1,
+        is_alerting INTEGER DEFAULT 0,
         last_triggered_at TEXT,
+        last_evaluated_at TEXT,
         created_at TEXT DEFAULT (datetime('now'))
     )""",
     # Admin-flagged sessions for the edge session-scoring system. Each row
@@ -539,6 +541,14 @@ BEGIN
         ALTER TABLE alerts
             ADD COLUMN IF NOT EXISTS alert_type TEXT DEFAULT 'standard',
             ADD COLUMN IF NOT EXISTS config_json TEXT;
+    END IF;
+    IF to_regclass('alerts') IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = current_schema() AND table_name = 'alerts' AND column_name = 'is_alerting'
+    ) THEN
+        ALTER TABLE alerts
+            ADD COLUMN IF NOT EXISTS is_alerting INTEGER DEFAULT 0,
+            ADD COLUMN IF NOT EXISTS last_evaluated_at TEXT;
     END IF;
 END $$
 """

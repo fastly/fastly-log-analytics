@@ -1194,6 +1194,15 @@ describe("adapter.ts domain route dispatching", () => {
     expect(queryLogs).not.toHaveBeenCalled();
   });
 
+  it("throws incomplete-history error when /api/admin/share/audit-logs liveTruncated is true", async () => {
+    vi.spyOn(ops, "queryOpsLogs").mockResolvedValueOnce({ rows: [], liveTruncated: true } as unknown as Awaited<ReturnType<typeof ops.queryOpsLogs>>);
+    await expect(
+      handleCloudAnalyticalRequest(
+        new Request("http://localhost/api/admin/share/audit-logs?since=2026-01-01T00:00:00Z&until=2026-01-31T00:00:00Z"),
+      ),
+    ).rejects.toThrow("Cloud audit-log history is incomplete; choose a smaller range");
+  });
+
   it("dispatches /api/origin/* routes through handleOriginRequest", async () => {
     const aggRes = await handleCloudAnalyticalRequest(
       new Request("http://localhost/api/origin/aggregates", {
