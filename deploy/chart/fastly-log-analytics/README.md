@@ -17,6 +17,13 @@ The chart deploys the unified Fastly Log Analytics stack on Kubernetes:
 
 ## Prerequisites
 
+Build and push the backend and frontend container images (and `deploy/admin-gateway/Dockerfile` when `adminGateway.enabled=true`) to a registry your cluster can pull from:
+
+```sh
+docker build -f backend/Dockerfile -t <registry>/fastly-log-analytics-backend:3.0.0-beta1 .
+docker build -f frontend/Dockerfile -t <registry>/fastly-log-analytics-frontend:3.0.0-beta1 .
+```
+
 The chart uses a ReadWriteOnce StorageClass
 (`persistence.storageClassName`, default empty, i.e. the cluster default).
 Rendering requires either a pre-created Secret name or
@@ -25,19 +32,21 @@ pre-created Secret:
 
 ```sh
 helm template fla ./deploy/chart/fastly-log-analytics \
+  --set image.repository=<registry>/fastly-log-analytics \
   --set secrets.existingSecret=fla-connections
 ```
 
 At runtime, the deployment requires **PostgreSQL 16**
 (`secrets.metadataDsn` or `secrets.existingSecret`, per
 [ADR-22](../../../docs/adr/22-postgres-only-metadata.md)), **ClickHouse**
-(`config.clickhouseUrl` / `config.clickhouseHost`), and a stable
+(`config.clickhouseHost` / `config.clickhousePort` — or `clickhouse-svc` when using `deploy/chart/clickhouse`), and a stable
 `HIGH_SCALE_CURSOR_SECRET` (`secrets.cursorSecret` or the same key in
 `secrets.existingSecret`).
 
 ```sh
 helm install fla ./deploy/chart/fastly-log-analytics \
-  --set config.clickhouseUrl=http://clickhouse:8123 \
+  --set image.repository=<registry>/fastly-log-analytics \
+  --set config.clickhouseHost=clickhouse-svc \
   --set secrets.existingSecret=fla-connections
 ```
 

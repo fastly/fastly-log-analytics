@@ -63,3 +63,30 @@ def test_main_scans_only_explicit_state_dirs(tmp_path: Path, monkeypatch: Monkey
 
     assert scan.main([]) == 0
     assert scan.main(["--state-dir", str(state)]) == 1
+
+
+def test_main_scans_full_monorepo_when_backend_exists(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+    repo = tmp_path / "repo"
+    (repo / "backend").mkdir(parents=True)
+    (repo / "compute" / "cloud").mkdir(parents=True)
+    leaked = repo / "backend" / "leaked.py"
+    leaked.write_text('TOKEN = "synthetic-monorepo-secret-value-99"\n')
+
+    (repo / ".env").write_text("FASTLY_API_TOKEN=synthetic-monorepo-secret-value-99\n")
+    script_copy = repo / "scripts" / "check_secret_values.py"
+    script_copy.parent.mkdir(parents=True)
+    script_copy.write_text("# test anchor")
+
+    monkeypatch.setattr("scripts.check_secret_values.__file__", str(script_copy))
+    seen_commands: list[list[str]] = []
+
+    def fake_check_output(cmd: list[str], **_kwargs: object) -> bytes:
+        seen_commands.append(cmd)
+        if "backend/leaked.py" in cmd or not any(arg in cmd for arg in ("compute/cloud", "app")):
+            return b"backend/leaked.py\0"
+        return b""
+
+    monkeypatch.setattr("scripts.check_secret_values.subprocess.check_output", fake_check_output)
+
+    assert scan.main([]) == 1
+    assert seen_commands and "compute/cloud" not in seen_commands[0]

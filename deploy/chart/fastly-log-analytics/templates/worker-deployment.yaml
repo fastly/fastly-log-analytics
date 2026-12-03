@@ -27,6 +27,7 @@ spec:
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      automountServiceAccountToken: false
       serviceAccountName: {{ include "fastly-log-analytics.serviceAccountName" . }}
       {{- with .Values.podSecurityContext }}
       securityContext:
@@ -48,6 +49,8 @@ spec:
             {{- include "fastly-log-analytics.sharedEnv" . | nindent 12 }}
             - name: SSE_BACKPLANE
               value: {{ .Values.config.sseBackplane | quote }}
+            - name: HIGH_SCALE_PROFILE
+              value: {{ .Values.config.highScaleProfile | default "local" | quote }}
             - name: HIGH_SCALE_WORKER_THREADS
               value: {{ .Values.workers.env.HIGH_SCALE_WORKER_THREADS | default "1" | quote }}
             - name: HIGH_SCALE_MAX_BATCH_BYTES

@@ -235,13 +235,29 @@ def test_worker_startup_logs_the_resolved_topology(
     monkeypatch.setattr(worker, "from_environment", lambda: _config("portable-production"))
     monkeypatch.delenv("HIGH_SCALE_SERVICE_IDS", raising=False)
     monkeypatch.setattr(worker.app_config, "list_configs", lambda: [])
+    monkeypatch.setattr(worker.app_config, "load_clickhouse_config", lambda: MagicMock())
+    monkeypatch.setattr(worker, "ClickHouseClient", lambda _s: MagicMock())
+    monkeypatch.setattr("backend.core.metadata.base.ensure_pg_schema", lambda: None)
+    monkeypatch.setattr("backend.utils.runtime_modes.validate_mock_modes", lambda: None)
+    monkeypatch.setattr(worker, "PostgresControlPlane", lambda: MagicMock())
+    monkeypatch.setattr(worker, "reaper_from_environment", lambda _c, _ch: None)
+    installed: list[object] = []
+    monkeypatch.setattr(
+        "backend.high_scale.archive.clickhouse_batch.install_clickhouse_schema",
+        lambda client=None: installed.append(client),
+    )
 
     with caplog.at_level(logging.INFO, logger="backend.high_scale.worker"):
-        with pytest.raises(ValueError, match="HIGH_SCALE_SERVICE_IDS is required"):
-            worker.build_worker_from_environment()
+        built = worker.build_worker_from_environment()
 
     record = next(r for r in caplog.records if r.getMessage() == "high_scale.topology_profile")
     assert (record.profile, record.keeper_members, record.production_ha) == ("portable-production", 3, True)  # type: ignore[attr-defined]
+    assert any(r.getMessage() == "high_scale.worker_waiting_for_services" for r in caplog.records)
+    assert built._service_ids == ()
+    assert len(installed) == 1
+
+    with pytest.raises(ValueError, match="at least one high-scale service is required"):
+        worker.HighScaleWorkerLoop(coordinators=())
 
 
 def test_worker_startup_rejects_an_unknown_profile_before_any_work(monkeypatch: pytest.MonkeyPatch) -> None:

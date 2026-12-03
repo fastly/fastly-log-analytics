@@ -88,6 +88,8 @@ Env block shared by backend and worker: broker/DSN via secretKeyRef
 plus ClickHouse analytical store settings.
 */}}
 {{- define "fastly-log-analytics.sharedEnv" -}}
+- name: FLA_PRODUCTION
+  value: "1"
 - name: CLICKHOUSE_ENABLED
   value: "true"
 {{- if .Values.config.clickhouseUrl }}

@@ -90,7 +90,7 @@ image and set the `CLOUDFLARE_API_TOKEN` env var.
 cd /mnt/app-data
 git clone https://github.com/fastly/fastly-log-analytics.git
 cd fastly-log-analytics
-# Create .env from .env.example and set POSTGRES_PASSWORD and CLICKHOUSE_PASSWORD.
+# Create .env from .env.example and set POSTGRES_PASSWORD, CLICKHOUSE_PASSWORD, and HIGH_SCALE_CURSOR_SECRET.
 # Restore PostgreSQL and ClickHouse from their backups (or recover cold-start
 # service config and archives from FOS via scripts/restore_from_fos.py).
 # The backend and worker run as UID/GID 1000: make data/ writable by that user
@@ -155,8 +155,8 @@ v2 if the selected AMI does not include it.
 ## 6. Secrets management
 
 The stack reads database and auth secrets (`POSTGRES_PASSWORD`, `METADATA_DSN`,
-`CLICKHOUSE_PASSWORD`, `ADMIN_SHARED_SECRET`, `OAUTH_*`) from environment
-variables. Service configuration, including FOS credentials, is stored in
+`CLICKHOUSE_PASSWORD`, `HIGH_SCALE_CURSOR_SECRET`, `SESSION_TOKEN_SECRET`,
+`ADMIN_GATEWAY_SECRET`, `OAUTH_*`) from environment variables. Service configuration, including FOS credentials, is stored in
 PostgreSQL (`service_configs` table).
 
 Two options for managing VM environment secrets, in order of preference:

@@ -170,7 +170,7 @@ class HighScaleWorkerLoop:
                 raise ValueError("coordinator is required")
             resolved_service_ids = service_ids
             resolved_coordinators = tuple((service_id, coordinator) for service_id in service_ids)
-        if not resolved_service_ids:
+        if not resolved_service_ids and refresh_fn is None:
             raise ValueError("at least one high-scale service is required")
         if not domains:
             raise ValueError("at least one high-scale domain is required")
@@ -224,7 +224,10 @@ class HighScaleWorkerLoop:
         if self._refresh_fn is None:
             return
         now = time.monotonic()
-        if now - self._last_refresh < self._refresh_interval_seconds:
+        effective_interval = (
+            min(self._refresh_interval_seconds, 5.0) if not self._service_ids else self._refresh_interval_seconds
+        )
+        if now - self._last_refresh < effective_interval:
             return
         self._last_refresh = now
         try:
@@ -235,8 +238,6 @@ class HighScaleWorkerLoop:
         if updated is None:
             return
         new_coordinators, new_sweepers = updated
-        if not new_coordinators:
-            return
         new_service_ids = tuple(service_id for service_id, _ in new_coordinators)
         self._coordinators = new_coordinators
         self._deletion_sweepers = new_sweepers
@@ -494,7 +495,7 @@ def build_worker_from_environment(worker_suffix: str = "") -> HighScaleWorkerLoo
             cfg["service_id"] for cfg in app_config.list_configs() if isinstance(cfg, dict) and cfg.get("service_id")
         )
     if not service_ids:
-        raise ValueError("HIGH_SCALE_SERVICE_IDS is required (none found in configs/)")
+        _worker_logger.info("high_scale.worker_waiting_for_services")
     base_worker_id = (
         os.getenv("HIGH_SCALE_WORKER_ID", "").strip()
         or os.getenv("POD_NAME", "").strip()
@@ -516,6 +517,12 @@ def build_worker_from_environment(worker_suffix: str = "") -> HighScaleWorkerLoo
     if clickhouse_settings is None:
         raise RuntimeError("high-scale worker requires CLICKHOUSE_ENABLED=true")
     clickhouse = ClickHouseClient(clickhouse_settings)
+    try:
+        from backend.high_scale.archive.clickhouse_batch import install_clickhouse_schema
+
+        install_clickhouse_schema(clickhouse)
+    except Exception:
+        _worker_logger.warning("high-scale worker ClickHouse schema sync failed at startup", exc_info=True)
     serving = ClickHousePublication(PostgresBatchManifestStore(control), ClickHouseBatchAdapter(clickhouse))
     aggregates_enabled = os.getenv("HIGH_SCALE_AGGREGATES_ENABLED", "1").strip().lower() in {"1", "true", "yes", "on"}
     if aggregates_enabled:
@@ -618,7 +625,10 @@ def build_worker_from_environment(worker_suffix: str = "") -> HighScaleWorkerLoo
             target_cfgs = {str(cfg["service_id"]): cfg for cfg in all_cfgs}
             target_ids = tuple(target_cfgs.keys())
         if not target_ids:
-            return None
+            if not bindings_by_service:
+                return None
+            bindings_by_service.clear()
+            return ((), ())
 
         changed = set(target_ids) != set(bindings_by_service)
         new_bindings: dict[

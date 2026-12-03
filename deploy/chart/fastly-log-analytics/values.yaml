@@ -13,7 +13,7 @@ replicaCount: 1
 image:
   repository: fastly-log-analytics
   pullPolicy: IfNotPresent
-  tag: "latest"
+  tag: ""
 
 imagePullSecrets: []
 nameOverride: ""
@@ -148,6 +148,8 @@ config:
   clickhouseDatabase: "fla"
   clickhouseUser: "fla"
   clickhouseSecure: "false"
+  highScaleProfile: "local"
+  corsOrigins: ""
   hotS3Endpoint: ""
   # Durable request_insight_hourly_v2 migration runs after readiness in bounded,
   # lease-serialized background passes. V1 retirement is opt-in and requires the

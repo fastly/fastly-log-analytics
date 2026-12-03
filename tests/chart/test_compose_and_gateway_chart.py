@@ -81,6 +81,7 @@ def _render_prod_compose(otel_values: dict[str, str] | None = None) -> dict:
     env = os.environ.copy()
     env.setdefault("POSTGRES_PASSWORD", "placeholder")
     env.setdefault("CLICKHOUSE_PASSWORD", "placeholder")
+    env.setdefault("HIGH_SCALE_CURSOR_SECRET", "placeholder")
     for name in OTEL_ENV:
         env.pop(name, None)
     env.update(otel_values or {})
@@ -135,7 +136,18 @@ def test_standard_observability_verifier_is_copied_into_runtime_image() -> None:
     dockerfile = (ROOT / "backend/Dockerfile").read_text().split(" AS runner", 1)[1]
     assert "COPY --chown=app:app catalog_data/ ./catalog_data/" in dockerfile
     assert "COPY --chown=app:app scripts/dev/verify_observability.py scripts/dev/" in dockerfile
+    assert "scripts/restore_from_fos.py" in dockerfile
     assert "--create-home" in dockerfile and "USER app" in dockerfile
+    frontend_df = (ROOT / "frontend/Dockerfile").read_text()
+    assert "'ca-certificates=" not in frontend_df
+
+
+def test_local_and_multipod_compose_bind_loopback_and_wire_cursor_secret() -> None:
+    for rel in ("docker-compose.yml", "docker-compose.multipod.yml"):
+        raw = (ROOT / rel).read_text(encoding="utf-8")
+        assert "HIGH_SCALE_CURSOR_SECRET=" in raw, f"{rel} missing HIGH_SCALE_CURSOR_SECRET"
+        assert "SESSION_TOKEN_SECRET=" in raw, f"{rel} missing SESSION_TOKEN_SECRET"
+    assert '"127.0.0.1:80:80"' in (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
 
 
 @pytest.mark.no_postgres

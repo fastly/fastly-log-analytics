@@ -315,13 +315,20 @@ def configure_root_system(app: FastAPI) -> None:
     """Attach ASGI instrumentation, the ADR-04 middleware stack, and exception handlers."""
     _maybe_instrument_asgi(app)
 
+    _is_prod = os.environ.get("FLA_PRODUCTION", "").strip().lower() in {"1", "true", "yes", "on"}
+    _default_cors = (
+        ""
+        if _is_prod
+        else "http://localhost:3000,http://127.0.0.1:3000,http://localhost:3001,http://127.0.0.1:3001,http://localhost:13002,http://127.0.0.1:13002"
+    )
+    _cors_origins = [
+        origin.strip() for origin in os.environ.get("CORS_ORIGINS", _default_cors).split(",") if origin.strip()
+    ]
+
     # INVARIANT: CORSMiddleware is innermost (see ADR-04).
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=os.environ.get(
-            "CORS_ORIGINS",
-            "http://localhost:3000,http://127.0.0.1:3000,http://localhost:3001,http://127.0.0.1:3001,http://localhost:13002,http://127.0.0.1:13002",
-        ).split(","),
+        allow_origins=_cors_origins,
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],

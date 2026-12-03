@@ -457,23 +457,27 @@ async def _application_lifespan(app: FastAPI):
     if clickhouse is not None:
         await asyncio.to_thread(clickhouse.health)
         clickhouse_observer.start_clickhouse_observer()
+        schema_synced = False
+        try:
+            from backend.high_scale.archive.clickhouse_batch import install_clickhouse_schema
+
+            await asyncio.to_thread(install_clickhouse_schema, clickhouse)
+            schema_synced = True
+        except Exception as e:
+            logging.warning("[fastapi] High-scale ClickHouse schema sync failed at startup: %s", e)
         registered_high_scale = register_high_scale_services_from_environment(
             get_high_scale_service_registry(),
             client=clickhouse,
+            allow_empty=True,
         )
         if registered_high_scale:
             logging.info("[fastapi] Registered %d high-scale service(s).", len(registered_high_scale))
-            try:
-                from backend.high_scale.archive.clickhouse_batch import install_clickhouse_schema
-
-                await asyncio.to_thread(install_clickhouse_schema, clickhouse)
+            if schema_synced:
                 migration_thread = start_rollup_migration_worker(
                     clickhouse,
                     registered_high_scale,
                     migration_stop,
                 )
-            except Exception as e:
-                logging.warning("[fastapi] High-scale ClickHouse schema sync failed at startup: %s", e)
 
             # Per-service least-privilege ClickHouse identities for analyst SQL (no-op without a console secret).
             def _provision() -> tuple[str, ...]:

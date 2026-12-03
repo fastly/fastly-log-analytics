@@ -6,6 +6,7 @@ cd "$repo_root"
 
 export POSTGRES_PASSWORD="${POSTGRES_PASSWORD:-deploy-validation-placeholder}"
 export CLICKHOUSE_PASSWORD="${CLICKHOUSE_PASSWORD:-deploy-validation-placeholder}"
+export HIGH_SCALE_CURSOR_SECRET="${HIGH_SCALE_CURSOR_SECRET:-deploy-validation-cursor-secret}"
 export ADMIN_GATEWAY_SECRET="${ADMIN_GATEWAY_SECRET:-deploy-validation-sentinel-credential}"
 export ADMIN_GATEWAY_REQUIRED="${ADMIN_GATEWAY_REQUIRED:-1}"
 export LOCAL_HOSTS="${LOCAL_HOSTS:-admin.example.test}"

@@ -7,6 +7,10 @@ export CARGO_BUILD_JOBS
 TARGET_MAX_GB ?= 20
 AR_wasm32_wasip1 ?= $(shell PATH="$$HOME/.cargo/bin:$$PATH" rustc +1.96.0 --print sysroot 2>/dev/null)/lib/rustlib/$(shell PATH="$$HOME/.cargo/bin:$$PATH" rustc +1.96.0 -vV 2>/dev/null | sed -n 's/^host: //p')/bin/llvm-ar
 export AR_wasm32_wasip1
+ifneq ($(shell uname -s),Darwin)
+CFLAGS_wasm32_wasip1 ?= -nostdlibinc
+export CFLAGS_wasm32_wasip1
+endif
 REPO_ROOT := $(abspath $(CURDIR)/../..)
 
 # Cargo never deletes superseded test binaries. Past the cap, drop this crate's
@@ -55,7 +59,11 @@ format:
 
 scan:
 	uv run --project "$(REPO_ROOT)" python "$(REPO_ROOT)/scripts/check_secret_values.py"
-	gitleaks git --staged --redact --no-banner
+	@if command -v gitleaks > /dev/null; then \
+		gitleaks git --staged --redact --no-banner; \
+	else \
+		echo "Skipping gitleaks scan: gitleaks not on PATH."; \
+	fi
 
 build:
 	PYTHONPATH="$(REPO_ROOT)" uv run --project "$(REPO_ROOT)" tools/release.py build

@@ -23,6 +23,7 @@ spec:
         app.kubernetes.io/component: clickhouse
         app.kubernetes.io/shard: {{ printf "%02d" (add $s 1) }}
     spec:
+      automountServiceAccountToken: false
       serviceAccountName: {{ include "clickhouse.fullname" $ }}
       securityContext:
         fsGroup: 3000

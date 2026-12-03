@@ -75,7 +75,12 @@ def main(argv: list[str] | None = None) -> int:
         if len(resolved.parents) >= 3 and resolved.parents[2].name == "compute"
         else resolved.parents[1]
     )
-    scan_targets = ["compute/cloud"] if (root / "compute/cloud").is_dir() else ["app"]
+    if (root / "backend").is_dir() or (root / "pyproject.toml").is_file():
+        scan_targets: list[str] = []
+    elif (root / "compute/cloud").is_dir():
+        scan_targets = ["compute/cloud"]
+    else:
+        scan_targets = ["app"]
     files = subprocess.check_output(
         ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", *scan_targets],
         cwd=root,

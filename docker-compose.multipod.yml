@@ -60,6 +60,8 @@ services:
     # manifests, alerts, views, usage logs) lives in shared PostgreSQL 16
     # (ADR-22).
     - &metadata-dsn METADATA_DSN=postgresql://fla:${POSTGRES_PASSWORD:-fla_local_dev}@postgres:5432/fla
+    - HIGH_SCALE_CURSOR_SECRET=${HIGH_SCALE_CURSOR_SECRET:-fla_local_dev_cursor_secret}
+    - SESSION_TOKEN_SECRET=${SESSION_TOKEN_SECRET:-fla_local_dev_session_secret}
     - &clickhouse-url CLICKHOUSE_URL=${CLICKHOUSE_URL:-http://clickhouse:8123}
     - CLICKHOUSE_ENABLED=true
     - CLICKHOUSE_HOST=${CLICKHOUSE_HOST:-clickhouse}

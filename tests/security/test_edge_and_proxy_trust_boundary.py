@@ -765,3 +765,32 @@ def test_caddy_gateways_strip_internal_headers_and_dynamic_security_txt_canonica
     caddyfile = (REPO_ROOT / "Caddyfile").read_text(encoding="utf-8")
     assert "Canonical: https://{http.request.host}/.well-known/security.txt" in caddyfile
     assert "Canonical: https://analytics.example.com/.well-known/security.txt" not in caddyfile
+
+
+@pytest.mark.no_postgres
+def test_root_caddyfile_disables_admin_api_and_external_fonts() -> None:
+    caddyfile = (REPO_ROOT / "Caddyfile").read_text(encoding="utf-8")
+    global_block = caddyfile.split(":80 {", 1)[0]
+    assert "admin off" in global_block
+    assert "fonts.googleapis.com" not in caddyfile
+
+
+@pytest.mark.no_postgres
+def test_production_cors_disables_localhost_fallback_unless_configured(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fastapi import FastAPI
+    from starlette.middleware.cors import CORSMiddleware
+
+    from backend.routers.root_system import configure_root_system
+
+    def _cors_origins() -> list[str]:
+        app = FastAPI()
+        configure_root_system(app)
+        entry = next(m for m in app.user_middleware if m.cls is CORSMiddleware)
+        return list(entry.kwargs["allow_origins"])
+
+    monkeypatch.setenv("FLA_PRODUCTION", "1")
+    monkeypatch.delenv("CORS_ORIGINS", raising=False)
+    assert _cors_origins() == []
+
+    monkeypatch.setenv("CORS_ORIGINS", "https://analytics.example.com")
+    assert _cors_origins() == ["https://analytics.example.com"]

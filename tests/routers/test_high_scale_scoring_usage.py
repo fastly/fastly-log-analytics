@@ -341,3 +341,34 @@ def test_lifespan_installs_clickhouse_schema_before_serving(schema_raises: bool)
         assert events[:2] == ["install_schema", "migration_started"]
         assert "serving" in events
         assert events[-1] == "migration_join"
+
+
+@pytest.mark.no_postgres
+def test_lifespan_installs_clickhouse_schema_with_zero_services():
+    from backend import main
+    from backend.core import clickhouse as ch
+    from backend.high_scale.ingest_controller import HighScaleServiceRegistry
+
+    installed: list[object] = []
+    fake_ch = MagicMock()
+
+    with (
+        patch("backend.core.lifespan._enforce_data_dir_mounted"),
+        patch("backend.core.lifespan._enforce_proxy_headers_configured"),
+        patch("backend.core.metadata.base.ensure_pg_schema"),
+        patch("backend.core.lifespan.get_high_scale_service_registry", return_value=HighScaleServiceRegistry()),
+        patch("backend.config.list_configs", return_value=[]),
+        patch("backend.high_scale.archive.clickhouse_batch.install_clickhouse_schema", side_effect=installed.append),
+        patch("backend.utils.tunnel.get_tunnel_manager"),
+        patch("backend.core.lifespan._bounded_scheduler_shutdown"),
+        patch.object(ch, "get_clickhouse_client", return_value=fake_ch),
+        patch.object(ch, "close_clickhouse_client"),
+    ):
+
+        async def _run():
+            async with main.lifespan(main.app):
+                pass
+
+        asyncio.run(_run())
+
+    assert installed == [fake_ch]

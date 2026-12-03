@@ -766,6 +766,16 @@ def provision(cfg: dict, _resume_from_state: bool = False):
             svc_id = state["logging_service_id"]
             src = get_source_for_service(svc_id)
             if src:
+                ch_client = None
+                try:
+                    from backend.core.clickhouse import get_clickhouse_client
+                    from backend.high_scale.archive.clickhouse_batch import install_clickhouse_schema
+
+                    ch_client = get_clickhouse_client()
+                    if ch_client is not None:
+                        install_clickhouse_schema(ch_client)
+                except Exception:
+                    logger.debug("[provision] high-scale ClickHouse schema sync skipped/failed", exc_info=True)
                 try:
                     get_high_scale_service_registry().register(
                         HighScaleServiceRegistration(
@@ -776,7 +786,15 @@ def provision(cfg: dict, _resume_from_state: bool = False):
                         )
                     )
                 except Exception:
-                    logger.debug("[provision] high-scale registry registration skipped/failed", exc_info=True)
+                    logger.warning("[provision] high-scale registry registration skipped/failed", exc_info=True)
+                if ch_client is not None:
+                    try:
+                        from backend.high_scale.postgres_control import console_access
+
+                        with console_access.provisioning_client(ch_client) as admin:
+                            console_access.provision_configured_services(admin, (svc_id,))
+                    except Exception:
+                        logger.debug("[provision] high-scale console provisioning skipped/failed", exc_info=True)
                 initial_lf = state.get("log_fields", {})
                 if initial_lf:
                     details = {

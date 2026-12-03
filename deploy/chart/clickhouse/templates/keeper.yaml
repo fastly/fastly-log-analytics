@@ -76,6 +76,7 @@ spec:
         {{- include "clickhouse.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: keeper
     spec:
+      automountServiceAccountToken: false
       serviceAccountName: {{ include "clickhouse.fullname" . }}
       securityContext:
         fsGroup: 3000

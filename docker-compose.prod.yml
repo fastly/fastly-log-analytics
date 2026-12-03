@@ -92,6 +92,7 @@ services:
       # against the broken-fstab failure mode (data accidentally written to
       # an ephemeral boot-disk stub). See _enforce_data_dir_mounted in backend/core/lifespan.py.
       - STRICT_DATA_DIR_CHECK=1
+      - FLA_PRODUCTION=1
       # Companion to the uvicorn command flags above: the startup assertion in
       # backend/core/lifespan.py reads this and refuses to boot if it is unset or empty.
       # Prevents silent regression to leftmost-XFF spoofing if a
@@ -160,6 +161,8 @@ services:
       # PostgreSQL operational metadata + ClickHouse analytical store (unified v3 storage).
       # Points to the local containers on loopback; production passwords are required (fail-closed).
       - METADATA_DSN=postgresql://fla:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@127.0.0.1:5432/fla
+      - HIGH_SCALE_CURSOR_SECRET=${HIGH_SCALE_CURSOR_SECRET:?HIGH_SCALE_CURSOR_SECRET is required}
+      - SESSION_TOKEN_SECRET=${SESSION_TOKEN_SECRET:-}
       - CLICKHOUSE_URL=${CLICKHOUSE_URL:-http://127.0.0.1:8123}
       - CLICKHOUSE_ENABLED=true
       - CLICKHOUSE_HOST=${CLICKHOUSE_HOST:-127.0.0.1}
@@ -200,10 +203,13 @@ services:
           memory: 2G
     environment:
       - PYTHONUNBUFFERED=1
+      - FLA_PRODUCTION=1
       - HIGH_SCALE_WORKER_THREADS=1
       - HIGH_SCALE_MAX_BATCH_BYTES=6291456
       - HIGH_SCALE_MAX_BATCH_OBJECTS=10
       - METADATA_DSN=postgresql://fla:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@127.0.0.1:5432/fla
+      - HIGH_SCALE_CURSOR_SECRET=${HIGH_SCALE_CURSOR_SECRET:?HIGH_SCALE_CURSOR_SECRET is required}
+      - SESSION_TOKEN_SECRET=${SESSION_TOKEN_SECRET:-}
       - CLICKHOUSE_URL=${CLICKHOUSE_URL:-http://127.0.0.1:8123}
       - CLICKHOUSE_ENABLED=true
       - CLICKHOUSE_HOST=${CLICKHOUSE_HOST:-127.0.0.1}

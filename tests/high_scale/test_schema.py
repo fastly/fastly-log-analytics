@@ -2043,6 +2043,42 @@ def test_register_high_scale_services_rejects_empty_secret_and_missing_env_servi
     monkeypatch.delenv("HIGH_SCALE_CURSOR_SECRET", raising=False)
     with pytest.raises(ValueError, match="HIGH_SCALE_SERVICE_IDS"):
         register_high_scale_services_from_environment(HighScaleServiceRegistry(), client=FakeClickHouse())
+    assert (
+        register_high_scale_services_from_environment(
+            HighScaleServiceRegistry(), client=FakeClickHouse(), allow_empty=True
+        )
+        == ()
+    )
+
+
+@pytest.mark.no_postgres
+def test_prepare_schema_sql_preserves_replication_only_in_production_ha(monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.high_scale.archive.clickhouse_batch import install_clickhouse_schema
+
+    executed_local: list[str] = []
+    executed_ha: list[str] = []
+
+    class _RecordingCH:
+        def __init__(self, sink: list[str]) -> None:
+            self.sink = sink
+
+        def execute(self, stmt: str) -> list[dict[str, Any]]:
+            self.sink.append(stmt)
+            return []
+
+    monkeypatch.setenv("HIGH_SCALE_PROFILE", "local")
+    install_clickhouse_schema(_RecordingCH(executed_local))
+    assert any("ENGINE = MergeTree()" in stmt for stmt in executed_local)
+    assert not any("ReplicatedMergeTree(" in stmt for stmt in executed_local)
+
+    monkeypatch.setenv("HIGH_SCALE_PROFILE", "portable-production")
+    install_clickhouse_schema(_RecordingCH(executed_ha))
+    assert any("ReplicatedMergeTree(" in stmt for stmt in executed_ha)
+    assert any("ReplicatedReplacingMergeTree(" in stmt for stmt in executed_ha)
+
+    monkeypatch.setenv("HIGH_SCALE_PROFILE", "bogus")
+    with pytest.raises(ValueError, match="local or portable-production"):
+        install_clickhouse_schema(_RecordingCH([]))
 
 
 @pytest.mark.no_postgres

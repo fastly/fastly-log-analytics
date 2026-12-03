@@ -539,7 +539,7 @@ def test_long_lived_backend_services_run_an_init(compose_rel: str, service: str)
 def test_local_public_https_is_opt_in_and_published_by_namespace_owner():
     base = _load_compose("docker-compose.yml")["services"]
     overlay = _load_compose("docker-compose.public-https.yml")["services"]
-    assert base["backend"]["ports"] == ["80:80"]
+    assert base["backend"]["ports"] == ["127.0.0.1:80:80"]
     assert base["caddy"]["network_mode"] == "service:backend"
     assert overlay["backend"]["ports"] == ["${LOCAL_PUBLIC_LISTEN_IP:-127.0.0.1}:${LOCAL_PUBLIC_PORT:-443}:443"]
     assert "ports" not in overlay["caddy"]
@@ -588,7 +588,7 @@ def test_local_public_https_compose_merge_preserves_admin_and_http():
     services = json.loads(result.stdout)["services"]
     ports = services["backend"]["ports"]
     assert {(p.get("host_ip"), p["published"], p["target"]) for p in ports} == {
-        (None, "80", 80),
+        ("127.0.0.1", "80", 80),
         ("127.0.0.1", "443", 443),
         ("127.0.0.1", "9443", 8443),
     }

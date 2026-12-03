@@ -47,6 +47,26 @@ _SCHEMA_FILES = [
 ]
 
 
+def prepare_schema_sql(content: str, *, replicated: bool | None = None) -> str:
+    """Adapt replicated ClickHouse DDL to standalone engines when not running in HA mode."""
+    if replicated is None:
+        from backend.high_scale.archive.topology import topology_from_environment
+
+        replicated = topology_from_environment().production_ha
+    if replicated:
+        return content
+    content = re.sub(
+        r"ReplicatedReplacingMergeTree\((.*?)\)\s*\('/clickhouse/[^']+',\s*'[^']+'\)",
+        r"ReplacingMergeTree(\1)",
+        content,
+    )
+    content = re.sub(r"ReplicatedMergeTree\('/clickhouse/[^']+',\s*'[^']+'\)", "MergeTree()", content)
+    content = re.sub(r"ReplicatedSummingMergeTree\('/clickhouse/[^']+',\s*'[^']+'\)", "SummingMergeTree()", content)
+    return re.sub(
+        r"ReplicatedReplacingMergeTree\(([^)]+)\)\n\s*\('[^']+',\s*'[^']+'\)", r"ReplacingMergeTree(\1)", content
+    )
+
+
 def install_clickhouse_schema(client: HttpClickHouseClient | None = None) -> None:
     """Install the idempotent ClickHouse schema required by high-scale workers."""
     client = client or get_clickhouse_client()
@@ -57,17 +77,7 @@ def install_clickhouse_schema(client: HttpClickHouseClient | None = None) -> Non
         path = sql_root / filename
         if not path.exists():
             continue
-        content = path.read_text("utf-8")
-        content = re.sub(
-            r"ReplicatedReplacingMergeTree\((.*?)\)\s*\('/clickhouse/[^']+',\s*'[^']+'\)",
-            r"ReplacingMergeTree(\1)",
-            content,
-        )
-        content = re.sub(r"ReplicatedMergeTree\('/clickhouse/[^']+',\s*'[^']+'\)", "MergeTree()", content)
-        content = re.sub(r"ReplicatedSummingMergeTree\('/clickhouse/[^']+',\s*'[^']+'\)", "SummingMergeTree()", content)
-        content = re.sub(
-            r"ReplicatedReplacingMergeTree\(([^)]+)\)\n\s*\('[^']+',\s*'[^']+'\)", r"ReplacingMergeTree(\1)", content
-        )
+        content = prepare_schema_sql(path.read_text("utf-8"))
         for raw_stmt in content.split(";"):
             lines = [line for line in raw_stmt.splitlines() if not line.lstrip().startswith("--")]
             stmt = "\n".join(lines).strip()

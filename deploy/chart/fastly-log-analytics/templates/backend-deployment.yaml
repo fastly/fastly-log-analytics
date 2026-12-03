@@ -28,6 +28,7 @@ spec:
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      automountServiceAccountToken: false
       serviceAccountName: {{ include "fastly-log-analytics.serviceAccountName" . }}
       {{- with .Values.podSecurityContext }}
       securityContext:
@@ -70,6 +71,10 @@ spec:
             {{- end }}
             - name: SSE_BACKPLANE
               value: {{ .Values.config.sseBackplane | quote }}
+            - name: HIGH_SCALE_PROFILE
+              value: {{ .Values.config.highScaleProfile | default "local" | quote }}
+            - name: CORS_ORIGINS
+              value: {{ .Values.config.corsOrigins | default "" | quote }}
             - name: BACKEND_GRACEFUL_RESTART_RSS_MB
               value: {{ .Values.config.backendGracefulRestartRssMb | quote }}
             - name: INSIGHTS_V2_MIGRATION_MAX_HOURS

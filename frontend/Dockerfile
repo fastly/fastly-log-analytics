@@ -1,6 +1,6 @@
 FROM node:26-slim@sha256:e4db4c914bf8ad241bd24804fc25d272d89bad97e68cdc8a1414862790a02c39 AS builder
 
-RUN apt-get update && apt-get install -y --no-install-recommends 'ca-certificates=20250419+deb13u1' \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
     && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' ca-certificates)" ge '20250419+deb13u1' \
     && rm -rf /var/lib/apt/lists/*
 
@@ -33,7 +33,7 @@ RUN --mount=type=cache,target=/workspace/frontend/.next/cache npx next build
 
 FROM node:26-slim@sha256:e4db4c914bf8ad241bd24804fc25d272d89bad97e68cdc8a1414862790a02c39 AS runner
 
-RUN apt-get update && apt-get install -y --no-install-recommends 'ca-certificates=20250419+deb13u1' \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
     && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' ca-certificates)" ge '20250419+deb13u1' \
     && rm -rf /var/lib/apt/lists/*
 

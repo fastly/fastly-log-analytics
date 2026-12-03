@@ -25,9 +25,9 @@ You'll need:
 - **Object Storage enabled** on the account — it's a separately activated product, not on by default
 - At least one **VCL service** to stream logs from
 - **High-Scale edition runtime:** **Docker** (recommended) — or Python 3.12+, Node.js 24+, **ClickHouse**, and a **PostgreSQL 16** server for a manual install
-- **Cloud edition deploy:** `uv` (`Python 3.12+`), Node.js 24+, Fastly CLI, and **Rust 1.96.0** (pinned in `compute/rust-toolchain.toml`) with `wasm32-wasip1` (`rustup target add wasm32-wasip1`)
+- **Cloud edition deploy:** `uv` (`Python 3.12+`), Node.js 24+, Fastly CLI (`>= 16.1.0`), [`falco`](https://github.com/ysugimoto/falco), a C compiler (`clang` on Linux), and **Rust 1.96.0** (pinned in `compute/rust-toolchain.toml`) with `wasm32-wasip1` (`rustup target add wasm32-wasip1`)
 - *Optional:* a Fastly API token with the **Billing** permission to power the [Usage & Cost page](docs/pages/usage-and-cost.md)
-- *Optional:* [`falco`](https://github.com/ysugimoto/falco) to validate VCL during provisioning (highly recommended; the app degrades gracefully without it)
+- *Optional (High-Scale edition):* [`falco`](https://github.com/ysugimoto/falco) to validate VCL during provisioning (High-Scale degrades gracefully without it)
 - *Optional:* **Rust 1.96.0** with `wasm32-wasip1` — also used if you rebuild the [Session Scoring](docs/session_scoring_runbook.md) Compute Wasm scorer from source
 
 ---
@@ -147,8 +147,14 @@ To deploy the zero-origin Fastly Compute + FOS edition instead of High-Scale:
 
 1. Bootstrap the Compute services, stores, and front VCL service (see [`compute/cloud/infra/README.md`](compute/cloud/infra/README.md)):
    ```bash
-   uv run compute/cloud/infra/provision.py bootstrap --name <install> --apply
+   mkdir -p compute/cloud/pkg
+   uv run compute/cloud/infra/provision.py bootstrap \
+     --name <install> \
+     --inventory compute/cloud/pkg/<install>-resources.local.json \
+     --no-erl \
+     --apply
    ```
+   *(Replace `--no-erl` with `--erl-service-id <existing-vcl-service-id>` if your Fastly account has Edge Rate Limiting enabled.)*
 2. Build and deploy the Compute packages and front VCL from the repository root:
    ```bash
    make cloud-build
@@ -223,7 +229,8 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 # PostgreSQL 16 and ClickHouse must be running. Configure connection settings
 # in your environment or .env (see .env.example):
 #   export METADATA_DSN=postgresql://USER:PASS@127.0.0.1:5432/fla
-#   export CLICKHOUSE_URL=http://127.0.0.1:8123
+#   export CLICKHOUSE_HOST=127.0.0.1 CLICKHOUSE_PORT=8123 CLICKHOUSE_DATABASE=fla CLICKHOUSE_USER=fla CLICKHOUSE_PASSWORD=fla_local_dev CLICKHOUSE_SECURE=false
+#   export HIGH_SCALE_CURSOR_SECRET=replace-with-a-long-random-secret
 
 # Backend dependencies
 uv sync
@@ -245,7 +252,7 @@ Then open **http://localhost:3000**.
 
 ### CLI provisioning (alternative to the wizard)
 
-If you have a [Fastly API token](https://www.fastly.com/documentation/guides/account-info/user-and-account-management/using-api-tokens/) whose user is an **Engineer with all-services access, or Superuser** (provisioning creates services, Object Storage keys and the native Object Storage logging endpoint; Fastly allows all three for those roles, and provisioning checks the token's role before it changes anything), you can provision from the command line (with `METADATA_DSN` and `CLICKHOUSE_URL` exported in your shell, or via `docker compose exec backend`):
+If you have a [Fastly API token](https://www.fastly.com/documentation/guides/account-info/user-and-account-management/using-api-tokens/) whose user is an **Engineer with all-services access, or Superuser** (provisioning creates services, Object Storage keys and the native Object Storage logging endpoint; Fastly allows all three for those roles, and provisioning checks the token's role before it changes anything), you can provision from the command line (with `METADATA_DSN`, `CLICKHOUSE_HOST`/`CLICKHOUSE_DATABASE`/`CLICKHOUSE_USER`/`CLICKHOUSE_PASSWORD`, and `HIGH_SCALE_CURSOR_SECRET` exported in your shell, or via `docker compose exec backend`):
 
 ```bash
 # Guided

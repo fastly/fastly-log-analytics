@@ -38,3 +38,7 @@ Template-time coherence gates for the deployment topology.
 {{- if not (or .Values.secrets.existingSecret .Values.secrets.cursorSecret) -}}
 {{- fail "High-scale pagination requires HIGH_SCALE_CURSOR_SECRET: set secrets.cursorSecret or provide it in secrets.existingSecret." -}}
 {{- end -}}
+{{- $profile := .Values.config.highScaleProfile | default "local" -}}
+{{- if not (has $profile (list "local" "portable-production")) -}}
+{{- fail (printf "config.highScaleProfile must be \"local\" or \"portable-production\"; got %q." $profile) -}}
+{{- end -}}

@@ -150,12 +150,26 @@ class HighScaleServiceRegistry:
             client = get_clickhouse_client()
             if client is not None:
                 cursor_secret = _cursor_secret_from_environment()
+                try:
+                    manifest_catalog = _default_control_factory() if os.getenv("METADATA_DSN") else None
+                except Exception:
+                    manifest_catalog = None
+
+                def _archive_for(sid: str) -> ArchivePublication | None:
+                    try:
+                        return _default_archive_factory(sid)
+                    except Exception:
+                        logger.warning("high-scale cold-tier archive wiring failed for %s", sid, exc_info=True)
+                        return None
+
                 register_high_scale_services(
                     self,
                     client=client,
                     service_ids=(service.service_id,),
                     cursor_secret=cursor_secret,
                     owner_epoch=int(os.getenv("HIGH_SCALE_OWNER_EPOCH", "1")),
+                    manifest_catalog=manifest_catalog,
+                    archive_for=_archive_for if manifest_catalog is not None else None,
                 )
             return
         if not service.service_id:
@@ -275,6 +289,7 @@ def register_high_scale_services_from_environment(
     client: ServingClient | None,
     control_factory: Callable[[], ArchiveManifestCatalog] | None = None,
     archive_factory: Callable[[str], ArchivePublication | None] | None = None,
+    allow_empty: bool = False,
 ) -> tuple[str, ...]:
     if client is None:
         raise RuntimeError("high-scale mode requires a ClickHouse client")
@@ -286,6 +301,8 @@ def register_high_scale_services_from_environment(
             cfg["service_id"] for cfg in app_config.list_configs() if isinstance(cfg, dict) and cfg.get("service_id")
         )
     if not service_ids:
+        if allow_empty:
+            return ()
         raise ValueError("HIGH_SCALE_SERVICE_IDS must contain at least one service id (none found in configs/)")
     cursor_secret = _cursor_secret_from_environment()
     manifest_catalog = (control_factory or _default_control_factory)()

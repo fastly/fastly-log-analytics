@@ -53,7 +53,7 @@ from backend.high_scale.archive import (
     S3ObjectStore,
     install_clickhouse_schema,
 )
-from backend.high_scale.archive.clickhouse_batch import _SCHEMA_FILES
+from backend.high_scale.archive.clickhouse_batch import _SCHEMA_FILES, prepare_schema_sql
 from backend.high_scale.ingest_controller.service import AggregateBatchAdapter
 from backend.high_scale.postgres_control import (
     ArchiveState,
@@ -703,19 +703,7 @@ def _ensure_clickhouse_schema(clickhouse_client: Any | None) -> None:
         path = sql_root / filename
         if not path.exists():
             continue
-        content = path.read_text("utf-8")
-        content = re.sub(
-            r"ReplicatedReplacingMergeTree\((.*?)\)\s*\('/clickhouse/[^']+',\s*'[^']+'\)",
-            r"ReplacingMergeTree(\1)",
-            content,
-        )
-        content = re.sub(r"ReplicatedMergeTree\('/clickhouse/[^']+',\s*'[^']+'\)", "MergeTree()", content)
-        content = re.sub(r"ReplicatedSummingMergeTree\('/clickhouse/[^']+',\s*'[^']+'\)", "SummingMergeTree()", content)
-        content = re.sub(
-            r"ReplicatedReplacingMergeTree\(([^)]+)\)\n\s*\('[^']+',\s*'[^']+'\)",
-            r"ReplacingMergeTree(\1)",
-            content,
-        )
+        content = prepare_schema_sql(path.read_text("utf-8"))
         for raw_stmt in content.split(";"):
             lines = [line for line in raw_stmt.splitlines() if not line.lstrip().startswith("--")]
             stmt = "\n".join(lines).strip()

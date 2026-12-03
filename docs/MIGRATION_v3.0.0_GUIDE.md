@@ -48,10 +48,13 @@ Install v3 from a fresh checkout (or image) and start it as described in the REA
 
 ```bash
 METADATA_DSN=postgresql://USER:PASS@HOST:5432/fla
-CLICKHOUSE_URL=http://HOST:8123
+CLICKHOUSE_HOST=HOST
+CLICKHOUSE_PORT=8123
 CLICKHOUSE_USER=fla
 CLICKHOUSE_PASSWORD=fla_local_dev
 CLICKHOUSE_DATABASE=fla
+CLICKHOUSE_SECURE=false
+HIGH_SCALE_CURSOR_SECRET=replace-with-a-long-random-secret
 ```
 
 On startup the PostgreSQL metadata and control-plane schemas apply automatically via `pg_schema.py` and `postgres_control` upon connecting to `METADATA_DSN`, and ClickHouse tables/views bootstrap automatically. `scripts/setup_pg_schema.py` also remains available for provisioning a database ahead of a deploy.

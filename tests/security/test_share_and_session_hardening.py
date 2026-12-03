@@ -147,8 +147,14 @@ def test_docker01_prod_compose_fail_closed_passwords_and_no_access_management() 
 
     for svc_name in ("backend", "worker"):
         env = services[svc_name]["environment"]
+        assert "FLA_PRODUCTION=1" in env
         assert any("${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}" in entry for entry in env)
         assert any("${CLICKHOUSE_PASSWORD:?CLICKHOUSE_PASSWORD is required}" in entry for entry in env)
+
+    assert any(
+        "${HIGH_SCALE_CURSOR_SECRET:?HIGH_SCALE_CURSOR_SECRET is required}" in entry
+        for entry in services["backend"]["environment"]
+    )
 
     pg_env = services["postgres"]["environment"]
     assert "POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}" in pg_env

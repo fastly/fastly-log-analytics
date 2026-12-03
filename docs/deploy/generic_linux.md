@@ -134,7 +134,7 @@ DNS-01 is the recommended path on bare metal — you do not have to open port
 cd /mnt/app-data
 git clone https://github.com/fastly/fastly-log-analytics.git
 cd fastly-log-analytics
-# Create .env from .env.example and set POSTGRES_PASSWORD and CLICKHOUSE_PASSWORD.
+# Create .env from .env.example and set POSTGRES_PASSWORD, CLICKHOUSE_PASSWORD, and HIGH_SCALE_CURSOR_SECRET.
 # Restore PostgreSQL and ClickHouse from their backups (or recover cold-start
 # service config and archives from FOS via scripts/restore_from_fos.py).
 # The backend and worker run as UID/GID 1000: make data/ writable by that user

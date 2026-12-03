@@ -480,6 +480,7 @@ def test_clickhouse_clustered_2x2_renders_shards_replicas_keeper_macros():
         assert sts["spec"]["replicas"] == 2
 
     keeper_sts = next(doc for doc in docs if doc["kind"] == "StatefulSet" and "keeper" in doc["metadata"]["name"])
+    assert keeper_sts["spec"]["template"]["spec"]["automountServiceAccountToken"] is False
     assert keeper_sts["spec"]["replicas"] == 3
     keeper_vct = keeper_sts["spec"]["volumeClaimTemplates"][0]["spec"]
     assert "storageClassName" not in keeper_vct
@@ -945,3 +946,40 @@ def test_observability_grafana_network_policy_and_security_context():
     )
     override_container = _deployment(override_docs, "grafana")["spec"]["template"]["spec"]["containers"][0]
     assert override_container["securityContext"]["readOnlyRootFilesystem"] is False
+
+
+@pytest.mark.no_postgres
+def test_public_chart_defaults_align_with_clickhouse_appversion_and_harden_sa_tokens() -> None:
+    docs = _render(
+        *STANDARD, "config.corsOrigins=https://analytics.example.com", "config.highScaleProfile=portable-production"
+    )
+    app_chart = yaml.safe_load(open("./deploy/chart/fastly-log-analytics/Chart.yaml", encoding="utf-8"))
+    app_version = app_chart["appVersion"]
+
+    for component in ("backend", "frontend", "worker"):
+        dep = _deployment(docs, component)
+        spec = dep["spec"]["template"]["spec"]
+        assert spec["automountServiceAccountToken"] is False
+        image = spec["containers"][0]["image"]
+        assert image.endswith(f":{app_version}"), (
+            f"{component} image {image} should default to AppVersion {app_version}"
+        )
+
+    backend_env = _env(_deployment(docs, "backend"))
+    assert backend_env["FLA_PRODUCTION"]["value"] == "1"
+    assert backend_env["CORS_ORIGINS"]["value"] == "https://analytics.example.com"
+    assert backend_env["HIGH_SCALE_PROFILE"]["value"] == "portable-production"
+    worker_env = _env(_deployment(docs, "worker"))
+    assert worker_env["FLA_PRODUCTION"]["value"] == "1"
+    assert worker_env["HIGH_SCALE_PROFILE"]["value"] == "portable-production"
+
+    default_docs = _render(*STANDARD)
+    assert _env(_deployment(default_docs, "backend"))["CORS_ORIGINS"]["value"] == ""
+    assert "config.highScaleProfile" in _render_error(*STANDARD, "config.highScaleProfile=bogus")
+
+    ch_docs = _render_clickhouse("auth.password=test_password")
+    ch_sts = next(doc for doc in ch_docs if doc["kind"] == "StatefulSet")
+    assert ch_sts["spec"]["template"]["spec"]["automountServiceAccountToken"] is False
+    ch_values = yaml.safe_load(open("./deploy/chart/clickhouse/values.yaml", encoding="utf-8"))
+    assert ch_values["auth"]["username"] == "fla"
+    assert ch_values["auth"]["database"] == "fla"
