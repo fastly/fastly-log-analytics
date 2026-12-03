@@ -5,7 +5,7 @@ import { scrubIpText } from "./query";
 import { CloudBudgetError, ensureCloudRange } from "./range-loader";
 
 export const CONTROL_ROOM_SCAN_BYTES = 16 * 1024 * 1024;
-export const CONTROL_ROOM_SCAN_FILES = 64;
+export const CONTROL_ROOM_SCAN_FILES = 256;
 const DEFAULT_RECENT_ERROR_WINDOW_SECONDS = 900;
 const RECENT_ERROR_LIMIT = 20;
 

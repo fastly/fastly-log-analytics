@@ -128,7 +128,7 @@ function RecentErrorsCard({
               role="alert"
               className="rounded-md border border-amber-500/30 bg-amber-500/10 px-4 py-6 text-center text-sm text-amber-700 dark:text-amber-300"
             >
-              Scan budget exceeded (16 MiB / 64 files) for the 15-minute window; recent errors could not be scanned.
+              Scan budget exceeded (16 MiB / 256 files) for the 15-minute window; recent errors could not be scanned.
             </div>
           ) : (
             <p className="py-8 text-center text-sm text-muted-foreground">

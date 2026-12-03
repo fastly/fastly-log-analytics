@@ -2042,40 +2042,80 @@ fn step(context: &Context<'_, impl Runtime>, id: &str, retry: bool) -> Result<Va
         },
     );
     let lease_key = format!("reconcile_lock:{}", job.service_id);
-    let lease_record = context.get(&lease_key)?;
-    let old: Lease = lease_record
-        .as_ref()
-        .map(|r| decode(r.value.clone()))
-        .transpose()?
-        .unwrap_or_default();
-    if old.expires_at > now {
-        return Err(Error::new(409, "service_locked"));
-    }
-    let lease = Lease {
-        job_id: job.id.clone(),
-        fence: old.fence + 1,
-        expires_at: now + 60,
+    let mut lease_record = context.get(&lease_key)?;
+    let acquire_lease = |lease_rec: &Option<Record>| -> Result<Lease, Error> {
+        let old: Lease = lease_rec
+            .as_ref()
+            .map(|r| decode(r.value.clone()))
+            .transpose()?
+            .unwrap_or_default();
+        if old.expires_at > now {
+            return Err(Error::new(409, "service_locked"));
+        }
+        Ok(Lease {
+            job_id: job.id.clone(),
+            fence: old.fence + 1,
+            expires_at: now + 60,
+        })
     };
-    context.cas(
+    let mut lease = acquire_lease(&lease_record)?;
+    if let Err(err) = context.cas(
         &lease_key,
         lease_record.as_ref().map(|r| r.generation.as_str()),
         &serialize(&lease)?,
-    )?;
+    ) {
+        if err.code == "generation_conflict" {
+            lease_record = context.get_confirmed(&lease_key)?;
+            lease = acquire_lease(&lease_record)?;
+            context.cas(
+                &lease_key,
+                lease_record.as_ref().map(|r| r.generation.as_str()),
+                &serialize(&lease)?,
+            )?;
+        } else {
+            return Err(err);
+        }
+    }
     job.fence = lease.fence;
     job.lease_until = lease.expires_at;
     job.status = "running".into();
     job.error = None;
-    let claim = context
-        .cas(
-            &format!("job:{id}"),
-            Some(&record.generation),
-            &serialize(&job)?,
-        )
-        .and_then(|()| {
-            context
-                .get(&format!("job:{id}"))?
-                .ok_or_else(|| Error::new(503, "state_unavailable"))
-        });
+    let claim_job = |rec: &Record, j: &Job| {
+        context
+            .cas(&format!("job:{id}"), Some(&rec.generation), &serialize(j)?)
+            .and_then(|()| {
+                context
+                    .get(&format!("job:{id}"))?
+                    .ok_or_else(|| Error::new(503, "state_unavailable"))
+            })
+    };
+    let claim = match claim_job(&record, &job) {
+        Ok(claimed) => Ok(claimed),
+        Err(err) if err.code == "generation_conflict" => context
+            .get_confirmed(&format!("job:{id}"))?
+            .ok_or_else(|| Error::new(404, "job_not_found"))
+            .and_then(|fresh_rec| {
+                let mut fresh_job: Job = decode(fresh_rec.value.clone())?;
+                if fresh_job.status == "complete" || (fresh_job.status == "failed" && !retry) {
+                    return Err(Error::new(409, "job_not_steppable"));
+                }
+                if fresh_job.lease_until > now {
+                    return Err(Error::new(409, "job_leased"));
+                }
+                if retry && fresh_job.status == "failed" {
+                    fresh_job.retry = None;
+                    fresh_job.retry_attempts.clear();
+                    fresh_job.pending_failure = None;
+                }
+                fresh_job.fence = lease.fence;
+                fresh_job.lease_until = lease.expires_at;
+                fresh_job.status = "running".into();
+                fresh_job.error = None;
+                job = fresh_job;
+                claim_job(&fresh_rec, &job)
+            }),
+        Err(err) => Err(err),
+    };
     let claimed = match claim {
         Ok(claimed) => claimed,
         Err(failure) => {
