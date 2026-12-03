@@ -824,6 +824,60 @@ describe("Feature F23 — RUM & Web Vitals cloud-engine", () => {
     expect(wire!.environments.devices).toEqual({ desktop: 10 });
   });
 
+  it("uses CLS and PAGE_LOAD counts for pageview_count when LCP only fires on a subset of pageviews", async () => {
+    const T_START = Date.UTC(2027, 0, 15, 8, 0, 0);
+    const T_END = T_START + 3_600_000;
+    const hist = new Histogram();
+    hist.add(100_000);
+    const cidHll = new Hll();
+    cidHll.add("c1");
+    const blank = {
+      bucket: null, key: null, count: null, good: null, poor: null,
+      value_hist: null, lcp_hist: null, cls_hist: null, inp_hist: null,
+      cid_hll: null, msg_hll: null, min_line: null, min_col: null, last_ts: null, truncated: null,
+    };
+    const rows = [
+      { ...blank, kind: "metric", bucket: BigInt(T_START), key: "LCP", count: BigInt(4), good: BigInt(4), poor: BigInt(0), value_hist: hist.toBytes() },
+      { ...blank, kind: "metric", bucket: BigInt(T_START), key: "CLS", count: BigInt(10), good: BigInt(10), poor: BigInt(0), value_hist: hist.toBytes() },
+      { ...blank, kind: "vitals_total", bucket: BigInt(T_START), count: BigInt(20), cid_hll: cidHll.toBytes() },
+      { ...blank, kind: "page", key: "/rum-demo/", count: BigInt(20), lcp_hist: hist.toBytes(), cls_hist: hist.toBytes(), truncated: false },
+    ];
+    const buf = parquetWriteBuffer({
+      columnData: [
+        { name: "kind", type: "STRING", data: rows.map((r) => r.kind) },
+        { name: "bucket", type: "TIMESTAMP", data: rows.map((r) => r.bucket == null ? null : new Date(Number(r.bucket))) },
+        { name: "key", type: "STRING", data: rows.map((r) => r.key) },
+        { name: "count", type: "INT64", data: rows.map((r) => r.count) },
+        { name: "good", type: "INT64", data: rows.map((r) => r.good) },
+        { name: "poor", type: "INT64", data: rows.map((r) => r.poor) },
+        { name: "value_hist", type: "BYTE_ARRAY", data: rows.map((r) => r.value_hist) },
+        { name: "lcp_hist", type: "BYTE_ARRAY", data: rows.map((r) => r.lcp_hist) },
+        { name: "cls_hist", type: "BYTE_ARRAY", data: rows.map((r) => r.cls_hist) },
+        { name: "inp_hist", type: "BYTE_ARRAY", data: rows.map((r) => r.inp_hist) },
+        { name: "cid_hll", type: "BYTE_ARRAY", data: rows.map((r) => r.cid_hll) },
+        { name: "msg_hll", type: "BYTE_ARRAY", data: rows.map((r) => r.msg_hll) },
+        { name: "min_line", type: "INT64", data: rows.map((r) => r.min_line) },
+        { name: "min_col", type: "INT64", data: rows.map((r) => r.min_col) },
+        { name: "last_ts", type: "TIMESTAMP", data: rows.map((r) => r.last_ts) },
+        { name: "truncated", type: "BOOLEAN", data: rows.map((r) => r.truncated) },
+      ],
+      kvMetadata: [{ key: "flp_rum_summary", value: "1" }],
+    });
+    const sumKey = `processed/summary_bundle/rum/year=2027/month=01/day=15/hour_bundle=08-c60-n20-h0123456789abcdef.parquet`;
+    const source: RumRollupSource = {
+      async fetchJson(url) {
+        if (url.includes("view=summary")) {
+          return { files: [{ key: sumKey, kind: "hour", start: new Date(T_START).toISOString(), end: new Date(T_END).toISOString(), size: buf.byteLength, rows: rows.length }], next_cursor: null, complete: true };
+        }
+        return { files: [], next_cursor: null, complete: true };
+      },
+      async fetchFile() { return { bytes: buf, cached: false }; },
+    };
+    const wire = await queryRumWireFromRollup(source, { start_time: T_START, end_time: T_END });
+    expect(wire!.pageview_count).toBe(10);
+    expect(wire!.trends.pageviews).toEqual([10]);
+  });
+
   it("loads edge latencies via loadRequestEdges only when ttlb rows exist and falls back to req_asn", async () => {
     const engine = new DuckDBAnalyticalEngine();
     try {

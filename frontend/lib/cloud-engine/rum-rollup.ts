@@ -707,8 +707,10 @@ export function rumWireFromSummary(summary: RumSummary, params: RumQueryParams) 
     : Math.max(
         summary.vitalsCidHll?.count() ?? 0,
         summary.metrics.get("LCP")?.count ?? 0,
+        summary.metrics.get("CLS")?.count ?? 0,
         summary.metrics.get("FCP")?.count ?? 0,
         summary.metrics.get("TTFB")?.count ?? 0,
+        summary.metrics.get("PAGE_LOAD")?.count ?? 0,
       ) || Math.max(0, summary.vitalsCount - interactionCount);
   const errorCount = summary.errorsCount;
   const beaconCount = pageviewCount + interactionCount + errorCount;
@@ -781,8 +783,10 @@ export function rumWireFromSummary(summary: RumSummary, params: RumQueryParams) 
       : Math.max(
           row.vitalsCidHll?.count() ?? 0,
           row.metrics.get("LCP")?.count ?? 0,
+          row.metrics.get("CLS")?.count ?? 0,
           row.metrics.get("FCP")?.count ?? 0,
           row.metrics.get("TTFB")?.count ?? 0,
+          row.metrics.get("PAGE_LOAD")?.count ?? 0,
         ) || Math.max(0, row.vitalsCount - bInteractions);
     const bViews = bPageviews + bInteractions;
     const bErrs = row.errorsCount;

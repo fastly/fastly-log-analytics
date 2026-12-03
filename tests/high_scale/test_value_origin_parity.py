@@ -304,6 +304,55 @@ def test_value_summary_waf_case_insensitive_and_ua_bot_fallback() -> None:
     assert res.bots.top_bots[0].count == 4
 
 
+def test_value_summary_limits_top_bots_to_10_matching_cloud() -> None:
+    bot_uas = [
+        {"ua": f"Mozilla/5.0 (compatible; Googlebot/{i}.0; +http://www.google.com/bot.html)", "cnt": 100 - i}
+        for i in range(15)
+    ]
+    # Use 15 distinct catalog bots so top_bots would have > 10 entries if limit were 20.
+    distinct_uas = [
+        {"ua": ua, "cnt": 200 - idx}
+        for idx, ua in enumerate(
+            [
+                "Googlebot/2.1",
+                "Bingbot/2.0",
+                "YandexBot/3.0",
+                "DuckDuckBot/1.0",
+                "Baiduspider/2.0",
+                "Slurp",
+                "Sogou web spider/4.0",
+                "Exabot/3.0",
+                "facebot",
+                "ia_archiver",
+                "Applebot/0.1",
+                "CCBot/2.0",
+                "AhrefsBot/7.0",
+                "SemrushBot/7~bl",
+                "MJ12bot/v1.4.8",
+            ]
+        )
+    ]
+
+    class _Client:
+        def execute(self, sql: str, params: dict | None = None) -> list[dict[str, Any]]:
+            if "value:bots" in sql:
+                return [{"bot_requests": 0, "verified_bots": 0, "ua_cnt": 15, "waf_sig_cnt": 0}]
+            if "value:bot_uas" in sql:
+                return distinct_uas if len(distinct_uas) > len(bot_uas) else distinct_uas
+            return []
+
+    svc = _empty_service(_Client(), service_id="svc-top-bots-limit")
+    req = ValueSummaryRequest(
+        filters={},
+        sections=["bots"],
+        start_time="2026-11-24T16:00:00Z",
+        end_time="2026-11-24T18:00:00Z",
+    )
+    res = value_summary(svc, req, "2026-11-24T16:00:00Z", "2026-11-24T18:00:00Z", sections={"bots"})
+    assert res.bots is not None
+    assert len(res.bots.top_bots) == 10
+
+
 def test_value_summary_prunes_unused_bucket_columns_and_reuses_matching_reported_window(monkeypatch) -> None:
     calls: list[str] = []
 

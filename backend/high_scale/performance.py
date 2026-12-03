@@ -965,7 +965,7 @@ def value_summary(
                     source="fact",
                 )
                 if ua_rows:
-                    classified = hs_security.classify_ua_counts(ua_rows, 20)
+                    classified = hs_security.classify_ua_counts(ua_rows, 10)
                     top_bots_list = [{"name": str(b["name"]), "count": int(b["request_count"])} for b in classified]
                     use_primary = hasattr(build_matcher, "_mock_name") or bool(load_source("well-known-bots"))
                     match_ua = build_matcher() if use_primary else build_well_known_bots_matcher()

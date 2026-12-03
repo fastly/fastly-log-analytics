@@ -1502,4 +1502,44 @@ describe("Feature F24 — CMCD Streaming Media cloud-engine", () => {
     );
     expect(legacyResult).toBeNull();
   });
+
+  it("computes bitrate_ladder and stream_type_dist in queryCmcdAggregatesChunked when projected for breakdown-only residual sections", async () => {
+    const engine = new DuckDBAnalyticalEngine();
+    await engine.executeSql(`
+      CREATE OR REPLACE VIEW requests AS
+      SELECT
+        'c1'::VARCHAR AS scoped_key,
+        epoch_ms(1700000000000)::TIMESTAMPTZ AS "timestamp",
+        1700000000000::BIGINT AS ts_ms,
+        'svc-1'::VARCHAR AS service_id,
+        's1'::VARCHAR AS cmcd_sid,
+        1200::BIGINT AS cmcd_br,
+        5000::BIGINT AS cmcd_bl,
+        'v'::VARCHAR AS cmcd_ot,
+        FALSE AS cmcd_bs,
+        'v'::VARCHAR AS cmcd_st
+      UNION ALL
+      SELECT
+        'c1', epoch_ms(1700000010000)::TIMESTAMPTZ, 1700000010000, 'svc-1', 's1', 6000, 5000, 'v', FALSE, 'v';
+    `);
+    try {
+      const res = await cmcdModule.queryCmcdAggregatesChunked(
+        {
+          start_time: new Date(1_699_999_900_000).toISOString(),
+          end_time: new Date(1_700_000_100_000).toISOString(),
+          service_id: "svc-1",
+          sections: ["bitrate_ladder", "stream_type_dist"],
+          available: true,
+        },
+        async (onChunk) => {
+          await onChunk(engine.readContext());
+        },
+      );
+      expect(res.bitrate_ladder).toHaveLength(2);
+      expect(res.bitrate_ladder.map((r) => r.tier)).toEqual(["1–2.5 Mbps (720p)", "5–10 Mbps (1440p)"]);
+      expect(res.stream_type_dist).toEqual([{ stream_type: "v", session_count: 1, request_count: 2 }]);
+    } finally {
+      await engine.reset();
+    }
+  });
 });
