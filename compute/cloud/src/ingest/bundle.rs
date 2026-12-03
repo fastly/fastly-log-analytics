@@ -127,11 +127,11 @@ pub const VCPU_STOP_MS: u64 = 600;
 /// Start a final serialization (~250ms plus the tail) only below this, keeping it under 900ms.
 pub const WRITE_VCPU_STOP_MS: u64 = 630;
 /// Stop folding and defer final serialization once Wasm heap reaches this threshold (of 128 MiB).
-const HEAP_STOP_MIB: u32 = 68;
+const HEAP_STOP_MIB: u32 = 84;
 /// Stop folding and defer final serialization once Wasm linear memory high-water reaches this threshold (of 128 MiB).
-pub const LINEAR_MEMORY_STOP_BYTES: u64 = 84 * 1024 * 1024;
+pub const LINEAR_MEMORY_STOP_BYTES: u64 = 92 * 1024 * 1024;
 /// Defer final serialization after folding sources when Wasm linear memory high-water leaves headroom tight.
-pub const FINAL_LINEAR_MEMORY_STOP_BYTES: u64 = 76 * 1024 * 1024;
+pub const FINAL_LINEAR_MEMORY_STOP_BYTES: u64 = 86 * 1024 * 1024;
 /// Cap summary Parquet row groups strictly below ArrowWriter's 65,536 auto-split threshold so
 /// 106-column null-padding stays small on Wasm heap and `flp_summary_layout` matches 1:1.
 const MAX_SUMMARY_RG_ROWS: usize = 4_096;
@@ -4817,7 +4817,33 @@ pub fn bundle_datasets<R: Runtime>(
             && !memory_exceeded()
     };
     let mut led_taken = false;
+    let mut stopped_with_unvisited = false;
     let mut idle_before_active: Vec<(&'static str, Option<crate::admin::Record>)> = Vec::new();
+    let now_s = runtime.now() as i64;
+    let has_pending_state = |kind: Kind,
+                             req: &Option<Option<crate::admin::Record>>,
+                             cmcd: &Option<Option<crate::admin::Record>>,
+                             rum: &Option<Option<crate::admin::Record>>|
+     -> bool {
+        let rec = match kind {
+            Kind::Request => req.as_ref().and_then(|r| r.as_ref()),
+            Kind::Cmcd => cmcd.as_ref().and_then(|r| r.as_ref()),
+            Kind::Rum => rum.as_ref().and_then(|r| r.as_ref()),
+        };
+        let Some(rec) = rec else {
+            return false;
+        };
+        let v = &rec.value;
+        v.get("inventory").is_some_and(|x| !x.is_null())
+            || v.get("publication").is_some_and(|x| !x.is_null())
+            || v.get("revisit").is_some_and(|x| !x.is_null())
+            || v.get("retire")
+                .and_then(|x| x.as_object())
+                .is_some_and(|m| !m.is_empty())
+            || v.get("next_hour")
+                .and_then(|x| x.as_i64())
+                .is_some_and(|h| h + HOUR_S + CLOSE_SLACK_S <= now_s)
+    };
     for (idx, &(_, _, kind)) in order.iter().enumerate() {
         let lead = !led_taken;
         let (state_key, saved_record, mut report) = match kind {
@@ -4847,10 +4873,26 @@ pub fn bundle_datasets<R: Runtime>(
             idle_before_active.push((state_key, saved_record));
         }
         let mut keep_going = follows(&report);
-        if idx + 1 < order.len() && !keep_going && memory_exceeded() {
-            if let Ok(ref mut r) = report {
-                r.more_pending = true;
-                r.stopped.get_or_insert("heap");
+        if idx + 1 < order.len() && !keep_going {
+            let mem = memory_exceeded();
+            let unvisited_work = order[idx + 1..].iter().any(|&(_, _, next_kind)| {
+                has_pending_state(next_kind, &request_record, &cmcd_record, &rum_record)
+            });
+            if mem || unvisited_work {
+                let stop_reason = if mem {
+                    "heap"
+                } else if runtime.vcpu_ms() >= VCPU_STOP_MS / 2 {
+                    "vcpu"
+                } else {
+                    "call_budget"
+                };
+                if let Ok(ref mut r) = report {
+                    r.more_pending = true;
+                    r.stopped.get_or_insert(stop_reason);
+                }
+                if unvisited_work {
+                    stopped_with_unvisited = true;
+                }
             }
             keep_going = false;
         }
@@ -4863,9 +4905,9 @@ pub fn bundle_datasets<R: Runtime>(
             break;
         }
     }
-    // An idle dataset that led before an active one rotates behind it so it does not lead every
-    // subsequent execution and starve the busy datasets of calls.
-    if led_taken {
+    // An idle dataset that led before an active or unvisited one rotates behind it so it does not
+    // lead every subsequent execution and starve the remaining datasets of calls.
+    if led_taken || stopped_with_unvisited {
         let now = runtime.now() as i64;
         for (state_key, record) in idle_before_active {
             if runtime.admin_remaining_calls() <= reserve {

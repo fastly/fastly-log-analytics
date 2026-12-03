@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const STATE_EPOCH: u8 = 1;
+pub const STATE_EPOCH: u8 = 2;
 pub const STATE_KEY: &str = "ingest:compact_state";
 pub const RUM_TABLES: [&str; 2] = [super::rum::ERRORS, super::rum::VITALS];
 /// The state record of each of [`RUM_TABLES`], in the same order.
@@ -347,6 +347,10 @@ pub struct Upload {
     pub id: String,
 }
 
+fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
+}
+
 fn is_zero_u64(v: &u64) -> bool {
     *v == 0
 }
@@ -433,6 +437,10 @@ pub struct State {
     pub heap_byte_limit: u64,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub split_sources_once: usize,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub catalog_from: i64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub backfill_scan: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -494,6 +502,8 @@ struct Run<'s, 'a, R: Runtime> {
     rum_watermark_gen: Option<String>,
     /// Request: `ingest:watermark` catalog generation read at the start of this pass.
     watermark_gen: Option<u64>,
+    /// Request: day epochs present in `ingest:watermark` at the start of this pass.
+    watermark_days: BTreeSet<i64>,
 }
 
 /// One bounded compaction pass: abort a stale upload, delete sources past the grace, then merge
@@ -631,10 +641,13 @@ fn compact_pass_inner<R: Runtime>(
     };
     // [`VCPU_STOP_MS`] bounds the pass's own work. Live workers have spent 45-60 ms on startup
     // and these state reads by now, so counting from the execution start admits nothing.
-    let watermark_gen = watermark
+    let watermark_head = watermark
         .as_ref()
-        .and_then(|r| super::catalog::head(&r.value).ok())
-        .map(|h| h.generation);
+        .and_then(|r| super::catalog::head(&r.value).ok());
+    let watermark_gen = watermark_head.as_ref().map(|h| h.generation);
+    let watermark_days = watermark_head
+        .map(|h| h.days.keys().copied().collect())
+        .unwrap_or_default();
     let store = &Store {
         runtime,
         service: store.service,
@@ -664,6 +677,7 @@ fn compact_pass_inner<R: Runtime>(
         restore_vcpu: 0,
         rum_watermark_gen,
         watermark_gen,
+        watermark_days,
     };
     // Only the final state write sets a handoff, so a stale read can't show one meant for this
     // pass: an earlier pass's handoff names an earlier pass.
@@ -718,11 +732,24 @@ fn compact_pass_inner<R: Runtime>(
     }
     run.drain();
     if !rum && run.state.state_epoch < STATE_EPOCH {
-        if run.state.clean_target == Some(MAX_COMPACT_BYTES) {
+        if run.state.state_epoch == 0 && run.state.clean_target == Some(MAX_COMPACT_BYTES) {
             run.state.group_limit = 0;
             run.state.skip.retain(|key| !key.contains("/window="));
             run.state.clean_days.clear();
             run.state.clean_hours.clear();
+        }
+        if run.state.job.is_none() {
+            run.state.catalog_objects.clear();
+            run.state.catalog_carry.clear();
+            run.state.catalog_cursor = None;
+            run.state.catalog_to = None;
+            run.state.catalog_from = 0;
+            run.state.catalog_completed_hours.clear();
+            run.state.catalog_open_hour = None;
+            run.state.catalog_open_day = None;
+            run.state.catalog_day_keys.clear();
+            run.state.catalog_generation = None;
+            run.state.backfill_scan = false;
         }
         run.state.state_epoch = STATE_EPOCH;
         run.changed = true;
@@ -823,10 +850,12 @@ fn compact_pass_inner<R: Runtime>(
                     run.state.catalog_carry.clear();
                     run.state.catalog_cursor = None;
                     run.state.catalog_to = None;
+                    run.state.catalog_from = 0;
                     run.state.catalog_completed_hours.clear();
                     run.state.catalog_open_hour = None;
                     run.state.catalog_open_day = None;
                     run.state.catalog_day_keys.clear();
+                    run.state.backfill_scan = false;
                     run.report.more_pending = true;
                     (false, None)
                 }
@@ -900,11 +929,13 @@ fn compact_pass_inner<R: Runtime>(
                 run.state.catalog_carry.clear();
                 run.state.catalog_cursor = None;
                 run.state.catalog_to = None;
+                run.state.catalog_from = 0;
                 run.state.catalog_completed_hours.clear();
                 run.state.catalog_open_hour = None;
                 run.state.catalog_open_day = None;
                 run.state.catalog_day_keys.clear();
                 run.state.catalog_generation = None;
+                run.state.backfill_scan = false;
             }
             run.state.queue.extend(pending);
             run.finish_job();
@@ -1513,6 +1544,26 @@ impl<R: Runtime> Run<'_, '_, R> {
                 break;
             }
             if self.state.catalog_objects.is_empty() {
+                if self.state.catalog_cursor.is_none() {
+                    let recent_from = day_start((self.now as i64).saturating_sub(86_400)).max(0);
+                    let has_recent_days = self
+                        .watermark_days
+                        .iter()
+                        .any(|&d| d >= recent_from && !self.state.clean_days.contains_key(&d));
+                    let has_older_unclean_days = self
+                        .watermark_days
+                        .iter()
+                        .any(|&d| d < recent_from && !self.state.clean_days.contains_key(&d));
+                    self.state.catalog_from = if !self.state.backfill_scan
+                        && recent_from > 0
+                        && has_recent_days
+                        && has_older_unclean_days
+                    {
+                        recent_from
+                    } else {
+                        0
+                    };
+                }
                 let to = *self.state.catalog_to.get_or_insert(i64::MAX);
                 let skip_hours: BTreeMap<i64, u64> = self
                     .state
@@ -1528,7 +1579,7 @@ impl<R: Runtime> Run<'_, '_, R> {
                     .collect();
                 let page = match super::catalog::discovery::page_reserving(
                     self.store,
-                    0,
+                    self.state.catalog_from,
                     to,
                     false,
                     false,
@@ -1541,11 +1592,13 @@ impl<R: Runtime> Run<'_, '_, R> {
                     Err(error) if error == "catalog_cursor_expired" => {
                         self.state.catalog_cursor = None;
                         self.state.catalog_to = None;
+                        self.state.catalog_from = 0;
                         self.state.catalog_carry.clear();
                         self.state.catalog_open_hour = None;
                         self.state.catalog_open_day = None;
                         self.state.catalog_completed_hours.clear();
                         self.state.catalog_day_keys.clear();
+                        self.state.backfill_scan = false;
                         self.changed = true;
                         self.report.more_pending = true;
                         break;
@@ -1712,6 +1765,7 @@ impl<R: Runtime> Run<'_, '_, R> {
             }
             self.changed = true;
             if self.state.catalog_cursor.is_none() {
+                let finished_from = std::mem::replace(&mut self.state.catalog_from, 0);
                 self.state.catalog_to = None;
                 self.state.catalog_day_keys.clear();
                 if pending.is_empty() && self.state.job.is_none() {
@@ -1727,6 +1781,16 @@ impl<R: Runtime> Run<'_, '_, R> {
                         self.state.catalog_generation = None;
                         continue;
                     }
+                    if finished_from > 0 {
+                        self.state.backfill_scan = true;
+                        self.state.catalog_carry.clear();
+                        self.state.catalog_completed_hours.clear();
+                        self.state.catalog_open_hour = None;
+                        self.state.catalog_open_day = None;
+                        self.state.catalog_generation = None;
+                        continue;
+                    }
+                    self.state.backfill_scan = false;
                 }
                 break;
             }
@@ -2413,12 +2477,14 @@ impl<R: Runtime> Run<'_, '_, R> {
                 }
                 self.state.catalog_cursor = None;
                 self.state.catalog_to = None;
+                self.state.catalog_from = 0;
                 self.state.catalog_objects.clear();
                 self.state.catalog_carry.clear();
                 self.state.catalog_generation = None;
                 self.state.catalog_open_hour = None;
                 self.state.catalog_open_day = None;
                 self.state.catalog_day_keys.clear();
+                self.state.backfill_scan = false;
                 self.changed = true;
                 self.report.more_pending = true;
                 Ok(())

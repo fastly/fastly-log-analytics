@@ -1805,3 +1805,56 @@ fn catalog_block_walk_records_inventory_blocks_for_worker_pass_continuation() {
         "must record walked catalog blocks so bundle_stage chains Pass 2: {report:?}"
     );
 }
+
+#[test]
+fn bundle_datasets_flags_more_pending_and_rotates_idle_leaders_when_calls_run_out_before_request() {
+    let fake = Fake::default();
+    let svc = service();
+    minute(&fake, BASE, &bodies());
+    fake.now.set(BASE + 2 * HOUR);
+    watermark(&fake, fake.now.get());
+    fake.kv.borrow_mut().insert(
+        bundle::STATE_KEY.into(),
+        (1, json!({ "led": 100, "next_hour": BASE })),
+    );
+    fake.kv
+        .borrow_mut()
+        .insert(bundle::CMCD_STATE_KEY.into(), (1, json!({ "led": 0 })));
+    fake.kv
+        .borrow_mut()
+        .insert(bundle::RUM_STATE_KEY.into(), (1, json!({ "led": 0 })));
+    fake.new_execution();
+    // Leave just enough calls to read watermark/states and run idle Cmcd before falling below
+    // RESERVE + 4 (min_calls), stopping before Rum and Request execute.
+    fake.calls.set(BUDGET - (RESERVE + 8));
+
+    let reports = bundle::bundle_datasets(&store(&fake, &svc), "ck", RESERVE, 4).unwrap();
+    assert!(reports.cmcd_first);
+    assert!(reports.request.is_none());
+    let cmcd = reports.cmcd.expect("cmcd report present").unwrap();
+    assert!(
+        cmcd.more_pending,
+        "stopped leader must flag more_pending so worker passes continue: {cmcd:?}"
+    );
+    assert_eq!(cmcd.stopped, Some("call_budget"));
+    let cmcd_led = fake.kv.borrow()[bundle::CMCD_STATE_KEY].1["led"]
+        .as_i64()
+        .unwrap_or(0);
+    assert!(
+        cmcd_led > 100,
+        "idle leader cmcd must rotate behind request: {cmcd_led}"
+    );
+
+    // Fresh pass now starts with Rum (led 0), then Request, or rotates Rum too before Request builds.
+    for _ in 0..4 {
+        fake.new_execution();
+        bundle::bundle_datasets(&store(&fake, &svc), "ck", RESERVE, 4).unwrap();
+        if hour_bundle(&fake, BASE).is_some() {
+            break;
+        }
+    }
+    assert!(
+        hour_bundle(&fake, BASE).is_some(),
+        "rotating idle leaders must let closed Request hour bundle complete"
+    );
+}

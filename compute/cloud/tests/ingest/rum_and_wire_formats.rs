@@ -4068,6 +4068,47 @@ mod request_compaction {
         assert!(state.catalog_objects.is_empty());
         assert!(state.job.is_none());
     }
+
+    #[test]
+    fn recent_hours_compact_before_multi_day_historical_backfill() {
+        let fake = Fake::new(NOW);
+        let old_day = HOUR - 5 * 86_400;
+        let recent_hour = HOUR - 2 * 3600;
+        for i in 0..2 {
+            window(&fake, old_day + i * 60, &["198.51.100.1"]);
+        }
+        for i in 0..2 {
+            window(&fake, recent_hour + i * 60, &["198.51.100.2"]);
+        }
+
+        let first = run(&fake, TARGET);
+        assert!(first.errors.is_empty(), "{:?}", first.errors);
+        assert_eq!(first.compacts, 1, "{first:?}");
+        let created = first
+            .created_files
+            .first()
+            .expect("first pass commits one compact");
+        assert!(
+            created.key.contains(&ingest::hour_dir(recent_hour)),
+            "recent closed hour must compact before older historical days: {}",
+            created.key
+        );
+
+        for _ in 0..16 {
+            let report = run(&fake, TARGET);
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+            if !report.more_pending {
+                break;
+            }
+        }
+        let all_compacts = compacts(&fake);
+        assert!(
+            all_compacts
+                .iter()
+                .any(|k| k.contains(&ingest::day_dir(old_day))),
+            "older historical day must still backfill after recent hours settle: {all_compacts:?}"
+        );
+    }
 }
 
 mod rum_compaction {
