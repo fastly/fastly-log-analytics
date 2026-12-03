@@ -479,4 +479,44 @@ describe("browserOpsSource fetchFile deduplication", () => {
     await clearOpsCaches({ user: "alice" });
     expect(buckets.has(`${OPS_FOLD_CACHE_PREFIX}alice:admin`)).toBe(false);
   });
+
+  it("retries transient network TypeErrors in fetchJson, fetchFile, and fetchRange", async () => {
+    const payload = new Uint8Array([9, 8, 7, 6]);
+    const file = {
+      key: "processed/ops/fos_usage/retry-test.parquet",
+      start: "2026-11-24T00:00:00Z",
+      end: "2026-11-24T01:00:00Z",
+      size: payload.byteLength,
+      rows: 1,
+    };
+    let calls = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        calls += 1;
+        if (calls % 2 === 1) throw new TypeError("Failed to fetch");
+        const url = String(input);
+        if (url.endsWith("/api/ops-test")) {
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        if (url.includes("range")) {
+          return new Response(payload.slice(0, 2), {
+            status: 206,
+            headers: { "content-range": `bytes 0-1/${payload.byteLength}` },
+          });
+        }
+        return new Response(payload, { status: 200 });
+      }),
+    );
+
+    const src = browserOpsSource("http://localhost", { user: "alice", role: "admin" });
+    const json = (await src.fetchJson("/api/ops-test")) as { ok: boolean };
+    expect(json.ok).toBe(true);
+    const full = await src.fetchFile(file.key);
+    expect(new Uint8Array(full.bytes)).toEqual(payload);
+    const rangeFile = { ...file, key: "processed/ops/fos_usage/retry-range.parquet" };
+    const part = await src.fetchRange!(rangeFile, 0, 2);
+    expect(new Uint8Array(part.bytes)).toEqual(new Uint8Array([9, 8]));
+    expect(calls).toBe(6);
+  });
 });

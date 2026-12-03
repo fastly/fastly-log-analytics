@@ -301,142 +301,151 @@ export async function queryRumResourceTimings(params: RumQueryParams): Promise<{
   return { slowest_urls, slowest_networks, ...(capped ? { capped: true } : {}) };
 }
 
-export async function queryRumResourceTimingsChunked(
+type RumResourceAccState = {
+  byUrl: Map<string, {
+    reqs: number; sumMs: number; digest: TDigest;
+    matchedReqs: number; edgeSumMs: number; edgeDigest: TDigest;
+  }>;
+  byAsn: Map<string, {
+    reqs: number; sumMs: number; digest: TDigest;
+    matchedReqs: number; edgeSumMs: number; edgeDigest: TDigest;
+  }>;
+  capped: boolean;
+};
+
+function createRumResourceAcc(): RumResourceAccState {
+  return { byUrl: new Map(), byAsn: new Map(), capped: false };
+}
+
+async function accumulateRumResourceChunk(
+  acc: RumResourceAccState,
   params: RumQueryParams,
-  streamChunks: (onChunk: (read: DuckDBReadContext) => Promise<void>) => Promise<void>,
-): Promise<{
+  engine: DuckDBReadContext,
+): Promise<void> {
+  const emptyAcc = () => ({
+    reqs: 0, sumMs: 0, digest: new TDigest(), matchedReqs: 0, edgeSumMs: 0, edgeDigest: new TDigest(),
+  });
+  const vitalsWeight = await rumRowWeightExpr(engine, "client_vitals", params.signal);
+  const ttlbWhere = `${buildRumWhere(params, "client_vitals", { includeTtlb: true })} AND metric_name = 'ttlb'`;
+  let matchedEdges = new Map<string, { edgeMs: number | null; asn: number | null }>();
+  if (params.loadRequestEdges) {
+    const boundsRows = await engine.executeSql<{ min_ts: number | null; max_ts: number | null }>(
+      `SELECT MIN(ts_ms) AS min_ts, MAX(ts_ms) AS max_ts FROM client_vitals WHERE ${ttlbWhere}`,
+      [], params.signal,
+    );
+    const minTs = boundsRows[0]?.min_ts != null ? Number(boundsRows[0].min_ts) : NaN;
+    const maxTs = boundsRows[0]?.max_ts != null ? Number(boundsRows[0].max_ts) : NaN;
+    if (!Number.isFinite(minTs) || !Number.isFinite(maxTs)) return;
+    const ridRows = await engine.executeSql<{ rid: string }>(
+      `SELECT DISTINCT coalesce(nullif(req_id, ''), nullif(request_event_id, '')) AS rid
+       FROM client_vitals WHERE ${ttlbWhere}
+         AND coalesce(nullif(req_id, ''), nullif(request_event_id, '')) IS NOT NULL
+         AND coalesce(nullif(req_id, ''), nullif(request_event_id, '')) != ''
+       LIMIT 10000`,
+      [], params.signal,
+    );
+    if (ridRows.length >= 10000) acc.capped = true;
+    const rids = ridRows.map((r) => String(r.rid)).filter(Boolean);
+    if (rids.length > 0) {
+      matchedEdges = await params.loadRequestEdges(Math.floor(minTs) - 600_000, Math.ceil(maxTs) + 600_000, rids);
+    }
+  }
+  const reqCte = matchedEdges.size > 0
+    ? `req_edge AS (SELECT * FROM (VALUES ${[...matchedEdges.entries()].map(([rid, edge]) =>
+        `(${duckSqlString(rid)}, ${edge.edgeMs != null && Number.isFinite(edge.edgeMs) ? `${Number(edge.edgeMs)}::DOUBLE` : "NULL::DOUBLE"}, ${edge.asn != null && Number.isFinite(edge.asn) ? `${Math.trunc(Number(edge.asn))}::BIGINT` : "NULL::BIGINT"})`).join(", ")}) AS t(rid, edge_ms, req_asn))`
+    : params.loadRequestEdges
+      ? `req_edge AS (SELECT NULL::VARCHAR AS rid, NULL::DOUBLE AS edge_ms, NULL::BIGINT AS req_asn WHERE FALSE)`
+      : `req_edge AS (SELECT rid, AVG(TRY_CAST(elapsed AS DOUBLE) / 1000.0) AS edge_ms, ANY_VALUE(asn) AS req_asn FROM requests WHERE ${serviceScopeSql(params.service_id)} AND rid IS NOT NULL AND rid != '' GROUP BY rid)`;
+
+  const urlRows = await engine.executeSql<Record<string, unknown>>(
+    `WITH ttlb_rows AS (
+      SELECT coalesce(nullif(req_id, ''), request_event_id) AS rid, resource_url, metric_value, ${vitalsWeight.weight} AS w
+      FROM client_vitals WHERE ${ttlbWhere} AND resource_url IS NOT NULL AND resource_url != ''
+    ), ${reqCte}
+    SELECT v.resource_url AS url,
+      coalesce(round(sum(v.w)), 0)::BIGINT AS requests,
+      sum(v.metric_value * v.w)::DOUBLE AS sum_ms,
+      MIN(v.metric_value)::DOUBLE AS min_v,
+      QUANTILE_CONT(v.metric_value, [0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) AS qs,
+      MAX(v.metric_value)::DOUBLE AS max_v,
+      coalesce(round(sum(v.w) FILTER (WHERE r.edge_ms IS NOT NULL)), 0)::BIGINT AS matched_requests,
+      sum(r.edge_ms * v.w) FILTER (WHERE r.edge_ms IS NOT NULL)::DOUBLE AS edge_sum_ms,
+      MIN(r.edge_ms) FILTER (WHERE r.edge_ms IS NOT NULL)::DOUBLE AS edge_min,
+      QUANTILE_CONT(r.edge_ms, [0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) FILTER (WHERE r.edge_ms IS NOT NULL) AS edge_qs,
+      MAX(r.edge_ms) FILTER (WHERE r.edge_ms IS NOT NULL)::DOUBLE AS edge_max
+    FROM ttlb_rows v LEFT JOIN req_edge r ON v.rid IS NOT NULL AND v.rid != '' AND r.rid = v.rid
+    GROUP BY 1`, [], params.signal,
+  );
+  const netRows = await engine.executeSql<Record<string, unknown>>(
+    `WITH ttlb_rows AS (
+      SELECT coalesce(nullif(req_id, ''), request_event_id) AS rid, asn, metric_value, ${vitalsWeight.weight} AS w
+      FROM client_vitals WHERE ${ttlbWhere}
+    ), ${reqCte}, joined AS (
+      SELECT coalesce(nullif(v.asn, 0), r.req_asn) AS asn_key, v.metric_value, v.w, r.edge_ms
+      FROM ttlb_rows v LEFT JOIN req_edge r ON v.rid IS NOT NULL AND v.rid != '' AND r.rid = v.rid
+    )
+    SELECT asn_key,
+      coalesce(round(sum(w)), 0)::BIGINT AS requests,
+      sum(metric_value * w)::DOUBLE AS sum_ms,
+      MIN(metric_value)::DOUBLE AS min_v,
+      QUANTILE_CONT(metric_value, [0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) AS qs,
+      MAX(metric_value)::DOUBLE AS max_v,
+      coalesce(round(sum(w) FILTER (WHERE edge_ms IS NOT NULL)), 0)::BIGINT AS matched_requests,
+      sum(edge_ms * w) FILTER (WHERE edge_ms IS NOT NULL)::DOUBLE AS edge_sum_ms,
+      MIN(edge_ms) FILTER (WHERE edge_ms IS NOT NULL)::DOUBLE AS edge_min,
+      QUANTILE_CONT(edge_ms, [0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) FILTER (WHERE edge_ms IS NOT NULL) AS edge_qs,
+      MAX(edge_ms) FILTER (WHERE edge_ms IS NOT NULL)::DOUBLE AS edge_max
+    FROM joined WHERE asn_key IS NOT NULL AND asn_key > 0 GROUP BY 1`, [], params.signal,
+  );
+  const addRows = (rows: Record<string, unknown>[], map: RumResourceAccState["byUrl"]) => {
+    for (const r of rows) {
+      const k = String(r.url ?? r.asn_key ?? r.k ?? "");
+      const n = Number(r.requests ?? 0);
+      if (!k || n <= 0) continue;
+      const cur = map.get(k) ?? emptyAcc();
+      cur.reqs += n;
+      cur.sumMs += r.sum_ms != null ? Number(r.sum_ms) : Number(r.avg_ms ?? 0) * n;
+      const qs = r.qs as unknown[] | undefined;
+      cur.digest.addQuantileSummary({
+        count: n, min: r.min_v != null ? Number(r.min_v) : null,
+        p10: qs?.[0] != null ? Number(qs[0]) : null, p25: qs?.[1] != null ? Number(qs[1]) : null,
+        p50: qs?.[2] != null ? Number(qs[2]) : (r.p50_ms != null ? Number(r.p50_ms) : null),
+        p75: qs?.[3] != null ? Number(qs[3]) : null,
+        p90: qs?.[4] != null ? Number(qs[4]) : null,
+        p95: qs?.[5] != null ? Number(qs[5]) : (r.p95_ms != null ? Number(r.p95_ms) : null),
+        p99: qs?.[6] != null ? Number(qs[6]) : (r.p99_ms != null ? Number(r.p99_ms) : null),
+        max: r.max_v != null ? Number(r.max_v) : null,
+      });
+      const mn = Number(r.matched_requests ?? 0);
+      if (mn > 0) {
+        cur.matchedReqs += mn;
+        cur.edgeSumMs += r.edge_sum_ms != null ? Number(r.edge_sum_ms) : Number(r.edge_avg_ms ?? 0) * mn;
+        const eqs = r.edge_qs as unknown[] | undefined;
+        cur.edgeDigest.addQuantileSummary({
+          count: mn, min: r.edge_min != null ? Number(r.edge_min) : null,
+          p10: eqs?.[0] != null ? Number(eqs[0]) : null, p25: eqs?.[1] != null ? Number(eqs[1]) : null,
+          p50: eqs?.[2] != null ? Number(eqs[2]) : (r.edge_p50_ms != null ? Number(r.edge_p50_ms) : null),
+          p75: eqs?.[3] != null ? Number(eqs[3]) : null,
+          p90: eqs?.[4] != null ? Number(eqs[4]) : null,
+          p95: eqs?.[5] != null ? Number(eqs[5]) : (r.edge_p95_ms != null ? Number(r.edge_p95_ms) : null),
+          p99: eqs?.[6] != null ? Number(eqs[6]) : (r.edge_p99_ms != null ? Number(r.edge_p99_ms) : null),
+          max: r.edge_max != null ? Number(r.edge_max) : null,
+        });
+      }
+      map.set(k, cur);
+    }
+  };
+  addRows(urlRows, acc.byUrl);
+  addRows(netRows, acc.byAsn);
+}
+
+async function finalizeRumResourceAcc(acc: RumResourceAccState): Promise<{
   slowest_urls: RumSlowestUrlRow[];
   slowest_networks: RumSlowestNetworkRow[];
   capped?: boolean;
 }> {
-  type ResourceAcc = {
-    reqs: number; sumMs: number; digest: TDigest;
-    matchedReqs: number; edgeSumMs: number; edgeDigest: TDigest;
-  };
-  const emptyAcc = (): ResourceAcc => ({
-    reqs: 0, sumMs: 0, digest: new TDigest(), matchedReqs: 0, edgeSumMs: 0, edgeDigest: new TDigest(),
-  });
-  const byUrl = new Map<string, ResourceAcc>();
-  const byAsn = new Map<string, ResourceAcc>();
-  let capped = false;
-
-  await streamChunks(async (engine) => {
-    const vitalsWeight = await rumRowWeightExpr(engine, "client_vitals", params.signal);
-    const ttlbWhere = `${buildRumWhere(params, "client_vitals", { includeTtlb: true })} AND metric_name = 'ttlb'`;
-    let matchedEdges = new Map<string, { edgeMs: number | null; asn: number | null }>();
-    if (params.loadRequestEdges) {
-      const boundsRows = await engine.executeSql<{ min_ts: number | null; max_ts: number | null }>(
-        `SELECT MIN(ts_ms) AS min_ts, MAX(ts_ms) AS max_ts FROM client_vitals WHERE ${ttlbWhere}`,
-        [], params.signal,
-      );
-      const minTs = boundsRows[0]?.min_ts != null ? Number(boundsRows[0].min_ts) : NaN;
-      const maxTs = boundsRows[0]?.max_ts != null ? Number(boundsRows[0].max_ts) : NaN;
-      if (!Number.isFinite(minTs) || !Number.isFinite(maxTs)) return;
-      const ridRows = await engine.executeSql<{ rid: string }>(
-        `SELECT DISTINCT coalesce(nullif(req_id, ''), nullif(request_event_id, '')) AS rid
-         FROM client_vitals WHERE ${ttlbWhere}
-           AND coalesce(nullif(req_id, ''), nullif(request_event_id, '')) IS NOT NULL
-           AND coalesce(nullif(req_id, ''), nullif(request_event_id, '')) != ''
-         LIMIT 10000`,
-        [], params.signal,
-      );
-      if (ridRows.length >= 10000) capped = true;
-      const rids = ridRows.map((r) => String(r.rid)).filter(Boolean);
-      if (rids.length > 0) {
-        matchedEdges = await params.loadRequestEdges(Math.floor(minTs) - 600_000, Math.ceil(maxTs) + 600_000, rids);
-      }
-    }
-    const reqCte = matchedEdges.size > 0
-      ? `req_edge AS (SELECT * FROM (VALUES ${[...matchedEdges.entries()].map(([rid, edge]) =>
-          `(${duckSqlString(rid)}, ${edge.edgeMs != null && Number.isFinite(edge.edgeMs) ? `${Number(edge.edgeMs)}::DOUBLE` : "NULL::DOUBLE"}, ${edge.asn != null && Number.isFinite(edge.asn) ? `${Math.trunc(Number(edge.asn))}::BIGINT` : "NULL::BIGINT"})`).join(", ")}) AS t(rid, edge_ms, req_asn))`
-      : params.loadRequestEdges
-        ? `req_edge AS (SELECT NULL::VARCHAR AS rid, NULL::DOUBLE AS edge_ms, NULL::BIGINT AS req_asn WHERE FALSE)`
-        : `req_edge AS (SELECT rid, AVG(TRY_CAST(elapsed AS DOUBLE) / 1000.0) AS edge_ms, ANY_VALUE(asn) AS req_asn FROM requests WHERE ${serviceScopeSql(params.service_id)} AND rid IS NOT NULL AND rid != '' GROUP BY rid)`;
-
-    const urlRows = await engine.executeSql<Record<string, unknown>>(
-      `WITH ttlb_rows AS (
-        SELECT coalesce(nullif(req_id, ''), request_event_id) AS rid, resource_url, metric_value, ${vitalsWeight.weight} AS w
-        FROM client_vitals WHERE ${ttlbWhere} AND resource_url IS NOT NULL AND resource_url != ''
-      ), ${reqCte}
-      SELECT v.resource_url AS url,
-        coalesce(round(sum(v.w)), 0)::BIGINT AS requests,
-        sum(v.metric_value * v.w)::DOUBLE AS sum_ms,
-        MIN(v.metric_value)::DOUBLE AS min_v,
-        QUANTILE_CONT(v.metric_value, [0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) AS qs,
-        MAX(v.metric_value)::DOUBLE AS max_v,
-        coalesce(round(sum(v.w) FILTER (WHERE r.edge_ms IS NOT NULL)), 0)::BIGINT AS matched_requests,
-        sum(r.edge_ms * v.w) FILTER (WHERE r.edge_ms IS NOT NULL)::DOUBLE AS edge_sum_ms,
-        MIN(r.edge_ms) FILTER (WHERE r.edge_ms IS NOT NULL)::DOUBLE AS edge_min,
-        QUANTILE_CONT(r.edge_ms, [0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) FILTER (WHERE r.edge_ms IS NOT NULL) AS edge_qs,
-        MAX(r.edge_ms) FILTER (WHERE r.edge_ms IS NOT NULL)::DOUBLE AS edge_max
-      FROM ttlb_rows v LEFT JOIN req_edge r ON v.rid IS NOT NULL AND v.rid != '' AND r.rid = v.rid
-      GROUP BY 1`, [], params.signal,
-    );
-    const netRows = await engine.executeSql<Record<string, unknown>>(
-      `WITH ttlb_rows AS (
-        SELECT coalesce(nullif(req_id, ''), request_event_id) AS rid, asn, metric_value, ${vitalsWeight.weight} AS w
-        FROM client_vitals WHERE ${ttlbWhere}
-      ), ${reqCte}, joined AS (
-        SELECT coalesce(nullif(v.asn, 0), r.req_asn) AS asn_key, v.metric_value, v.w, r.edge_ms
-        FROM ttlb_rows v LEFT JOIN req_edge r ON v.rid IS NOT NULL AND v.rid != '' AND r.rid = v.rid
-      )
-      SELECT asn_key,
-        coalesce(round(sum(w)), 0)::BIGINT AS requests,
-        sum(metric_value * w)::DOUBLE AS sum_ms,
-        MIN(metric_value)::DOUBLE AS min_v,
-        QUANTILE_CONT(metric_value, [0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) AS qs,
-        MAX(metric_value)::DOUBLE AS max_v,
-        coalesce(round(sum(w) FILTER (WHERE edge_ms IS NOT NULL)), 0)::BIGINT AS matched_requests,
-        sum(edge_ms * w) FILTER (WHERE edge_ms IS NOT NULL)::DOUBLE AS edge_sum_ms,
-        MIN(edge_ms) FILTER (WHERE edge_ms IS NOT NULL)::DOUBLE AS edge_min,
-        QUANTILE_CONT(edge_ms, [0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) FILTER (WHERE edge_ms IS NOT NULL) AS edge_qs,
-        MAX(edge_ms) FILTER (WHERE edge_ms IS NOT NULL)::DOUBLE AS edge_max
-      FROM joined WHERE asn_key IS NOT NULL AND asn_key > 0 GROUP BY 1`, [], params.signal,
-    );
-    const addRows = (rows: Record<string, unknown>[], map: Map<string, ResourceAcc>) => {
-      for (const r of rows) {
-        const k = String(r.url ?? r.asn_key ?? r.k ?? "");
-        const n = Number(r.requests ?? 0);
-        if (!k || n <= 0) continue;
-        const cur = map.get(k) ?? emptyAcc();
-        cur.reqs += n;
-        cur.sumMs += r.sum_ms != null ? Number(r.sum_ms) : Number(r.avg_ms ?? 0) * n;
-        const qs = r.qs as unknown[] | undefined;
-        cur.digest.addQuantileSummary({
-          count: n, min: r.min_v != null ? Number(r.min_v) : null,
-          p10: qs?.[0] != null ? Number(qs[0]) : null, p25: qs?.[1] != null ? Number(qs[1]) : null,
-          p50: qs?.[2] != null ? Number(qs[2]) : (r.p50_ms != null ? Number(r.p50_ms) : null),
-          p75: qs?.[3] != null ? Number(qs[3]) : null,
-          p90: qs?.[4] != null ? Number(qs[4]) : null,
-          p95: qs?.[5] != null ? Number(qs[5]) : (r.p95_ms != null ? Number(r.p95_ms) : null),
-          p99: qs?.[6] != null ? Number(qs[6]) : (r.p99_ms != null ? Number(r.p99_ms) : null),
-          max: r.max_v != null ? Number(r.max_v) : null,
-        });
-        const mn = Number(r.matched_requests ?? 0);
-        if (mn > 0) {
-          cur.matchedReqs += mn;
-          cur.edgeSumMs += r.edge_sum_ms != null ? Number(r.edge_sum_ms) : Number(r.edge_avg_ms ?? 0) * mn;
-          const eqs = r.edge_qs as unknown[] | undefined;
-          cur.edgeDigest.addQuantileSummary({
-            count: mn, min: r.edge_min != null ? Number(r.edge_min) : null,
-            p10: eqs?.[0] != null ? Number(eqs[0]) : null, p25: eqs?.[1] != null ? Number(eqs[1]) : null,
-            p50: eqs?.[2] != null ? Number(eqs[2]) : (r.edge_p50_ms != null ? Number(r.edge_p50_ms) : null),
-            p75: eqs?.[3] != null ? Number(eqs[3]) : null,
-            p90: eqs?.[4] != null ? Number(eqs[4]) : null,
-            p95: eqs?.[5] != null ? Number(eqs[5]) : (r.edge_p95_ms != null ? Number(r.edge_p95_ms) : null),
-            p99: eqs?.[6] != null ? Number(eqs[6]) : (r.edge_p99_ms != null ? Number(r.edge_p99_ms) : null),
-            max: r.edge_max != null ? Number(r.edge_max) : null,
-          });
-        }
-        map.set(k, cur);
-      }
-    };
-    addRows(urlRows, byUrl);
-    addRows(netRows, byAsn);
-  });
-
   await loadAsnNames().catch(() => {});
-  const shapeAcc = (e: ResourceAcc): RumResourceLatencyItem => ({
+  const shapeAcc = (e: RumResourceAccState["byUrl"] extends Map<string, infer V> ? V : never): RumResourceLatencyItem => ({
     requests: e.reqs,
     avg: e.reqs > 0 ? roundTo(e.sumMs / e.reqs, 2) : 0,
     p50: roundTo(e.digest.quantile(0.5) ?? 0, 2),
@@ -449,16 +458,31 @@ export async function queryRumResourceTimingsChunked(
     edge_p99: e.matchedReqs > 0 ? roundTo(e.edgeDigest.quantile(0.99) ?? 0, 2) : null,
   });
 
-  const slowest_urls: RumSlowestUrlRow[] = [...byUrl.entries()]
+  const slowest_urls: RumSlowestUrlRow[] = [...acc.byUrl.entries()]
     .map(([url, e]) => ({ url: decodePct(url), ...shapeAcc(e) }))
     .sort((a, b) => b.p99 - a.p99 || b.p95 - a.p95 || b.requests - a.requests)
     .slice(0, 20);
-  const slowest_networks: RumSlowestNetworkRow[] = [...byAsn.entries()]
+  const slowest_networks: RumSlowestNetworkRow[] = [...acc.byAsn.entries()]
     .map(([asnNum, e]) => ({ asn: `AS${asnNum}`, label: formatAsnLabel(asnNum), ...shapeAcc(e) }))
     .sort((a, b) => b.p99 - a.p99 || b.p95 - a.p95 || b.requests - a.requests)
     .slice(0, 20);
 
-  return { slowest_urls, slowest_networks, ...(capped ? { capped: true } : {}) };
+  return { slowest_urls, slowest_networks, ...(acc.capped ? { capped: true } : {}) };
+}
+
+export async function queryRumResourceTimingsChunked(
+  params: RumQueryParams,
+  streamChunks: (onChunk: (read: DuckDBReadContext) => Promise<void>) => Promise<void>,
+): Promise<{
+  slowest_urls: RumSlowestUrlRow[];
+  slowest_networks: RumSlowestNetworkRow[];
+  capped?: boolean;
+}> {
+  const acc = createRumResourceAcc();
+  await streamChunks(async (engine) => {
+    await accumulateRumResourceChunk(acc, params, engine);
+  });
+  return finalizeRumResourceAcc(acc);
 }
 
 function redactRumAnalytics<
@@ -1238,10 +1262,7 @@ export async function cloudRumAnalyticsChunked(
   const truthy = (v: unknown) => v === "1" || v === "true" || v === true;
   const deferResources = truthy((params as Record<string, unknown>).defer_resources);
 
-  const resAcc: Array<{ read: RumSlowestUrlRow[]; net: RumSlowestNetworkRow[] }> = [];
-  const resUrls = new Map<string, { reqs: number; sumMs: number; digest: TDigest; matched: number; edgeSumMs: number; edgeDigest: TDigest }>();
-  const resNets = new Map<string, { asn: string; label: string; reqs: number; sumMs: number; digest: TDigest; matched: number; edgeSumMs: number; edgeDigest: TDigest }>();
-  let resCapped = false;
+  const resAcc = createRumResourceAcc();
 
   const addQuantileRow = (d: TDigest, n: number, r: Record<string, unknown>, p = "") => {
     if (n <= 0) return;
@@ -1431,36 +1452,16 @@ export async function cloudRumAnalyticsChunked(
     }
 
     if (!deferResources) {
-      const chunkRes = await queryRumResourceTimings({ ...params, engine });
-      if (chunkRes.capped) resCapped = true;
-      resAcc.push({ read: chunkRes.slowest_urls, net: chunkRes.slowest_networks });
+      await accumulateRumResourceChunk(resAcc, params, engine);
     }
   });
 
-  if (!deferResources) {
-    for (const item of resAcc) {
-      for (const u of item.read) {
-        const cur = resUrls.get(u.url) ?? { reqs: 0, sumMs: 0, digest: new TDigest(), matched: 0, edgeSumMs: 0, edgeDigest: new TDigest() };
-        cur.reqs += u.requests; cur.sumMs += u.avg * u.requests;
-        cur.digest.addQuantileSummary({ count: u.requests, p50: u.p50, p95: u.p95, p99: u.p99 });
-        if (u.matched_requests > 0 && u.edge_avg != null) {
-          cur.matched += u.matched_requests; cur.edgeSumMs += u.edge_avg * u.matched_requests;
-          cur.edgeDigest.addQuantileSummary({ count: u.matched_requests, p50: u.edge_p50, p95: u.edge_p95, p99: u.edge_p99 });
-        }
-        resUrls.set(u.url, cur);
-      }
-      for (const n of item.net) {
-        const cur = resNets.get(n.asn) ?? { asn: n.asn, label: n.label, reqs: 0, sumMs: 0, digest: new TDigest(), matched: 0, edgeSumMs: 0, edgeDigest: new TDigest() };
-        cur.reqs += n.requests; cur.sumMs += n.avg * n.requests;
-        cur.digest.addQuantileSummary({ count: n.requests, p50: n.p50, p95: n.p95, p99: n.p99 });
-        if (n.matched_requests > 0 && n.edge_avg != null) {
-          cur.matched += n.matched_requests; cur.edgeSumMs += n.edge_avg * n.matched_requests;
-          cur.edgeDigest.addQuantileSummary({ count: n.matched_requests, p50: n.edge_p50, p95: n.edge_p95, p99: n.edge_p99 });
-        }
-        resNets.set(n.asn, cur);
-      }
-    }
-  }
+  const finalizedResources = deferResources
+    ? { slowest_urls: [] as RumSlowestUrlRow[], slowest_networks: [] as RumSlowestNetworkRow[] }
+    : await finalizeRumResourceAcc(resAcc);
+  const resCapped = Boolean(finalizedResources.capped);
+  const slowest_urls = finalizedResources.slowest_urls;
+  const slowest_networks = finalizedResources.slowest_networks;
 
   const seconds = (value: number | null): number | null => {
     if (value == null || !Number.isFinite(value)) return null;
@@ -1525,38 +1526,6 @@ export async function cloudRumAnalyticsChunked(
     }))
     .sort((a, b) => b.error_rate - a.error_rate || (b.avg_load_time ?? -1) - (a.avg_load_time ?? -1) || a.path.localeCompare(b.path))
     .slice(0, 5);
-
-  const slowest_urls: RumSlowestUrlRow[] = [...resUrls.entries()]
-    .map(([url, e]) => ({
-      url,
-      requests: e.reqs,
-      avg: e.reqs > 0 ? roundTo(e.sumMs / e.reqs, 2) : 0,
-      p50: roundTo(e.digest.quantile(0.5) ?? 0, 2),
-      p95: roundTo(e.digest.quantile(0.95) ?? 0, 2),
-      p99: roundTo(e.digest.quantile(0.99) ?? 0, 2),
-      matched_requests: e.matched,
-      edge_avg: e.matched > 0 ? roundTo(e.edgeSumMs / e.matched, 2) : null,
-      edge_p50: e.matched > 0 ? roundTo(e.edgeDigest.quantile(0.5) ?? 0, 2) : null,
-      edge_p95: e.matched > 0 ? roundTo(e.edgeDigest.quantile(0.95) ?? 0, 2) : null,
-      edge_p99: e.matched > 0 ? roundTo(e.edgeDigest.quantile(0.99) ?? 0, 2) : null,
-    }))
-    .sort((a, b) => b.p99 - a.p99 || b.p95 - a.p95 || b.requests - a.requests)
-    .slice(0, 20);
-  const slowest_networks: RumSlowestNetworkRow[] = [...resNets.values()]
-    .map((e) => ({
-      asn: e.asn, label: e.label, requests: e.reqs,
-      avg: e.reqs > 0 ? roundTo(e.sumMs / e.reqs, 2) : 0,
-      p50: roundTo(e.digest.quantile(0.5) ?? 0, 2),
-      p95: roundTo(e.digest.quantile(0.95) ?? 0, 2),
-      p99: roundTo(e.digest.quantile(0.99) ?? 0, 2),
-      matched_requests: e.matched,
-      edge_avg: e.matched > 0 ? roundTo(e.edgeSumMs / e.matched, 2) : null,
-      edge_p50: e.matched > 0 ? roundTo(e.edgeDigest.quantile(0.5) ?? 0, 2) : null,
-      edge_p95: e.matched > 0 ? roundTo(e.edgeDigest.quantile(0.95) ?? 0, 2) : null,
-      edge_p99: e.matched > 0 ? roundTo(e.edgeDigest.quantile(0.99) ?? 0, 2) : null,
-    }))
-    .sort((a, b) => b.p99 - a.p99 || b.p95 - a.p95 || b.requests - a.requests)
-    .slice(0, 20);
 
   const errors = [...errMap.values()]
     .sort((a, b) => b.count - a.count || a.message.localeCompare(b.message) || a.file.localeCompare(b.file))

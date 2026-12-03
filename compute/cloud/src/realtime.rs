@@ -355,10 +355,10 @@ pub fn transform_rt_response(rt_json: &Value, now: u64) -> Value {
     let compute_req_time_ms = round_dp(sum_compute_req_time / n, 2);
     let compute_ram_avg = (total_compute_ram as f64 / n).round() as i64;
 
-    let vcl_recv_time_ms = round_dp((sum_recv_sub_time / n) * 1000.0, 2);
-    let vcl_fetch_time_ms = round_dp((sum_fetch_sub_time / n) * 1000.0, 2);
-    let vcl_deliver_time_ms = round_dp((sum_deliver_sub_time / n) * 1000.0, 2);
-    let vcl_error_time_ms = round_dp((sum_error_sub_time / n) * 1000.0, 2);
+    let vcl_recv_time_ms = round_dp((sum_recv_sub_time / n) / 1_000_000.0, 2);
+    let vcl_fetch_time_ms = round_dp((sum_fetch_sub_time / n) / 1_000_000.0, 2);
+    let vcl_deliver_time_ms = round_dp((sum_deliver_sub_time / n) / 1_000_000.0, 2);
+    let vcl_error_time_ms = round_dp((sum_error_sub_time / n) / 1_000_000.0, 2);
 
     let mut pops_vec: Vec<_> = pop_counters.iter().collect();
     pops_vec.sort_by(|a, b| b.1.requests.cmp(&a.1.requests).then_with(|| a.0.cmp(b.0)));
@@ -940,6 +940,10 @@ mod tests {
                     "ddos_action_blackhole": 2,
                     "ddos_action_tarpit": 0,
                     "bot_challenge_starts": 5,
+                    "recv_sub_time": 3_345_405,
+                    "fetch_sub_time": 45_000_000,
+                    "deliver_sub_time": 1_250_000,
+                    "error_sub_time": 500_000,
                     "miss_histogram": {"0": 12, "100": 3},
                     "origin_offload": 0.75
                 },
@@ -961,6 +965,10 @@ mod tests {
         assert_eq!(data["bandwidth_mbps"], 10.0);
         assert_eq!(data["waf_blocked"], 3);
         assert_eq!(data["bot_challenge_starts"], 5);
+        assert_eq!(data["vcl_recv_time_ms"], 3.35);
+        assert_eq!(data["vcl_fetch_time_ms"], 45.0);
+        assert_eq!(data["vcl_deliver_time_ms"], 1.25);
+        assert_eq!(data["vcl_error_time_ms"], 0.5);
         assert_eq!(data["ddos_action_blackhole"], 2);
         assert_eq!(data["ddos_action_close"], 1);
         assert_eq!(data["top_pops"][0]["name"], "SJC");

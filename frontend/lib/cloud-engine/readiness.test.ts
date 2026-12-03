@@ -4547,3 +4547,28 @@ it("maintains strict O(N) performance (<10ms median, <150ms max) on 64 KiB adver
     window.removeEventListener("fla:cloud-query", listener);
   }
 }, 30000);
+
+it("reports fetch TypeErrors as NetworkError while preserving JS TypeError messages", async () => {
+  setCloudModeRuntime(true);
+  const events: { state?: string; error?: string }[] = [];
+  const listener = (event: Event) => events.push((event as CustomEvent).detail);
+  window.addEventListener("fla:cloud-query", listener);
+  try {
+    await expect(
+      measureCloudQuery("dashboard.bundle", async () => {
+        throw new TypeError("Failed to fetch");
+      }),
+    ).rejects.toThrow();
+    expect(events.at(-1)?.error).toBe("NetworkError");
+
+    await expect(
+      measureCloudQuery("dashboard.bundle", async () => {
+        throw new TypeError("Cannot read properties of undefined (reading 'byteLength')");
+      }),
+    ).rejects.toThrow();
+    expect(events.at(-1)?.error).toContain("TypeError:");
+    expect(events.at(-1)?.error).not.toBe("NetworkError");
+  } finally {
+    window.removeEventListener("fla:cloud-query", listener);
+  }
+});

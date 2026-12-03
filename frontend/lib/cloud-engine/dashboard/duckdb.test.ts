@@ -556,4 +556,32 @@ describe("DuckDB browser assets", () => {
     }
     await engine.reset();
   });
+
+  it("unwraps Arrow List vectors in arrowTableToRows and tolerates undefined Arrow Data children when summing batch byteLength", async () => {
+    const arrow = createRequire(import.meta.url)("apache-arrow") as {
+      tableFromArrays: (input: Record<string, unknown[]>) => unknown;
+      vectorFromArray: (input: unknown[]) => { toJSON: () => unknown[] };
+    };
+    const { arrowTableToRows, safeBatchByteLength } = await import("./duckdb");
+
+    const listTable = {
+      numRows: 1,
+      schema: { fields: [{ name: "qs" }] },
+      getChild: (name: string) =>
+        name === "qs" ? arrow.vectorFromArray([[0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]]) : null,
+    };
+    const rows = arrowTableToRows<{ qs: number[] }>(listTable);
+    expect(Array.isArray(rows[0]?.qs)).toBe(true);
+    expect(rows[0]?.qs).toEqual([0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]);
+
+    const brokenData = {
+      valueOffsets: new Int32Array(2),
+      children: [undefined, { values: new Float64Array(4), children: [] }] as Array<{ byteLength: number } | undefined>,
+      get byteLength(): number {
+        return this.children.reduce((t: number, c) => t + c!.byteLength, 0);
+      },
+    };
+    expect(() => brokenData.byteLength).toThrow(/byteLength/);
+    expect(safeBatchByteLength(brokenData)).toBe(8 + 32);
+  });
 });

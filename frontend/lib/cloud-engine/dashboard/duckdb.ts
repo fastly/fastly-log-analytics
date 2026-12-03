@@ -663,7 +663,7 @@ export async function createBrowserBackend(options?: {
           let bytes = 0;
           for await (const batch of reader) {
             rows += batch.numRows;
-            bytes += batch.data.byteLength;
+            bytes += safeBatchByteLength(batch.data);
             if (rows > 200_000 || bytes > 64 * 1024 * 1024) {
               await conn.cancelSent();
               throw new Error(
@@ -701,7 +701,7 @@ export async function createBrowserBackend(options?: {
           let bytes = 0;
           for await (const batch of reader) {
             rows += batch.numRows;
-            bytes += batch.data.byteLength;
+            bytes += safeBatchByteLength(batch.data);
             if (rows > 200_000 || bytes > 64 * 1024 * 1024) {
               await conn.cancelSent();
               throw new Error(
@@ -944,6 +944,54 @@ export function interpolateSqlParams(
   return out;
 }
 
+function safeTypedArrayBytes(arr: unknown): number {
+  return arr && typeof (arr as { byteLength?: unknown }).byteLength === "number"
+    ? (arr as { byteLength: number }).byteLength
+    : 0;
+}
+
+export function safeBatchByteLength(data: unknown): number {
+  if (!data || typeof data !== "object") return 0;
+  const d = data as {
+    valueOffsets?: unknown;
+    values?: unknown;
+    nullBitmap?: unknown;
+    typeIds?: unknown;
+    children?: unknown[];
+  };
+  let total =
+    safeTypedArrayBytes(d.valueOffsets) +
+    safeTypedArrayBytes(d.values) +
+    safeTypedArrayBytes(d.nullBitmap) +
+    safeTypedArrayBytes(d.typeIds);
+  if (Array.isArray(d.children)) {
+    for (let i = 0; i < d.children.length; i++) {
+      total += safeBatchByteLength(d.children[i]);
+    }
+  }
+  return total;
+}
+
+export function arrowValueToJs(raw: unknown): unknown {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === "bigint") return Number(raw);
+  if (typeof raw === "number") return Number.isNaN(raw) ? null : raw;
+  if (typeof raw === "string" || typeof raw === "boolean") return raw;
+  if (raw instanceof Date || ArrayBuffer.isView(raw)) return raw;
+  if (Array.isArray(raw)) {
+    return raw.map((v) => arrowValueToJs(v));
+  }
+  if (typeof raw === "object") {
+    const candidate = raw as { get?: unknown; toArray?: unknown; toJSON?: unknown };
+    // Unwrap Arrow List/Struct Vector instances (e.g. QUANTILE_CONT(..., [...]) or LIST(...)),
+    // while leaving TypedArray/HUGEINT/Decimal wrappers with numeric valueOf intact.
+    if (typeof candidate.get === "function" && typeof candidate.toArray === "function" && typeof candidate.toJSON === "function") {
+      return arrowValueToJs((candidate as { toJSON: () => unknown }).toJSON());
+    }
+  }
+  return raw;
+}
+
 export function arrowTableToRows<T = Record<string, unknown>>(
   table: ArrowTableLike,
 ): T[] {
@@ -958,14 +1006,7 @@ export function arrowTableToRows<T = Record<string, unknown>>(
   for (let r = 0; r < numRows; r++) {
     const obj: Record<string, unknown> = {};
     for (const [name, col] of columns) {
-      const raw = col[r];
-      if (typeof raw === "bigint") {
-        obj[name] = Number(raw);
-      } else if (typeof raw === "number" && Number.isNaN(raw)) {
-        obj[name] = null;
-      } else {
-        obj[name] = raw ?? null;
-      }
+      obj[name] = arrowValueToJs(col[r]);
     }
     rows.push(obj as T);
   }

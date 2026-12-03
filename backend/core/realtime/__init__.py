@@ -273,10 +273,10 @@ def transform_rt_response(rt_json: dict) -> dict:
     compute_req_time_ms = round(sum_compute_req_time / n, 2)
     compute_ram_avg = round(total_compute_ram / n)
 
-    vcl_recv_time_ms = round((sum_recv_sub_time / n) * 1000, 2)
-    vcl_fetch_time_ms = round((sum_fetch_sub_time / n) * 1000, 2)
-    vcl_deliver_time_ms = round((sum_deliver_sub_time / n) * 1000, 2)
-    vcl_error_time_ms = round((sum_error_sub_time / n) * 1000, 2)
+    vcl_recv_time_ms = round((sum_recv_sub_time / n) / 1_000_000, 2)
+    vcl_fetch_time_ms = round((sum_fetch_sub_time / n) / 1_000_000, 2)
+    vcl_deliver_time_ms = round((sum_deliver_sub_time / n) / 1_000_000, 2)
+    vcl_error_time_ms = round((sum_error_sub_time / n) / 1_000_000, 2)
 
     top_pops = sorted(
         [

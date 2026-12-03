@@ -4,7 +4,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { useTimeseriesToTraces } from "@/lib/chartUtils";
 import { resetBotSourceCacheForTests } from "./bots/classify";
-import { getDuckDBEngine } from "./dashboard/test-fixtures";
+import { DuckDBAnalyticalEngine, getDuckDBEngine } from "./dashboard/test-fixtures";
 import {
   ACTIVE_CLIENTS_LIMIT,
   buildConnReuseBucketCaseSql,
@@ -807,6 +807,43 @@ describe("security cloud-engine module (F20)", () => {
       expect(classifierCalls).toHaveLength(1);
     } finally {
       await engine.reset();
+    }
+  });
+
+  it("aggregates Proxy Watchdog across >5,000 rows without sampling truncation", async () => {
+    const chunk1 = new DuckDBAnalyticalEngine();
+    const chunk2 = new DuckDBAnalyticalEngine();
+    try {
+      const insertChunk = async (engine: DuckDBAnalyticalEngine, prefix: string, count: number) => {
+        const vals = Array.from({ length: count }, (_, i) =>
+          `('${prefix}', ${1700000000000 + i * 10}, epoch_ms(${1700000000000 + i * 10}), '198.51.100.${i % 10}', 13335, 3000, 60000, 37.33, -121.89, 'SJC', 'US', 'San Jose')`,
+        ).join(", ");
+        await engine.executeSql(
+          `INSERT INTO requests (scoped_key, ts_ms, "timestamp", ip, asn, rtt_min, tcp_rtt, lat, lon, pop, country, city) VALUES ${vals}`,
+        );
+      };
+      await insertChunk(chunk1, "p1", 3000);
+      await insertChunk(chunk2, "p2", 3000);
+
+      const { executeSecurityAggregatesChunked } = await import("./security");
+      const res = await executeSecurityAggregatesChunked(
+        {
+          start_time: "2023-11-14T22:00:00Z",
+          end_time: "2023-11-14T23:00:00Z",
+          sections: ["proxies"],
+        },
+        async (onChunk) => {
+          await onChunk(chunk1.readContext());
+          await onChunk(chunk2.readContext());
+        },
+      );
+      expect(res.tunnel_requests_count).toBe(6000);
+      expect(res.active_proxies_count).toBe(10);
+      expect(res.truncated).toBeUndefined();
+      expect(res.suspicious_isps?.[0]?.count).toBe(6000);
+    } finally {
+      await chunk1.reset();
+      await chunk2.reset();
     }
   });
 });

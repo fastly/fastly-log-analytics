@@ -1113,4 +1113,50 @@ describe("Feature F23 — RUM & Web Vitals cloud-engine", () => {
       await engine.reset();
     }
   });
+
+  it("cloudRumAnalyticsChunked merges full resource-timing quantile summaries across chunks without 50/50 skew", async () => {
+    const chunk1 = new DuckDBAnalyticalEngine();
+    const chunk2 = new DuckDBAnalyticalEngine();
+    try {
+      const fastRows = Array.from({ length: 100 }, (_, i) =>
+        `('c1-${i}', ${1700000000000 + i * 100}, 'rid-fast-${i}', '/js/rum.js', 'ttlb', ${10 + (i % 11)}, 'good', 13335)`,
+      ).join(", ");
+      await chunk1.executeSql(
+        `INSERT INTO client_vitals (scoped_key, ts_ms, req_id, resource_url, metric_name, metric_value, rating, asn) VALUES ${fastRows}`,
+      );
+      await chunk2.executeSql(
+        `INSERT INTO client_vitals (scoped_key, ts_ms, req_id, resource_url, metric_name, metric_value, rating, asn) VALUES ('c2-0', 1700000020000, 'rid-slow-0', '/js/rum.js', 'ttlb', 783, 'poor', 13335)`,
+      );
+
+      const { cloudRumAnalyticsChunked, queryRumResourceTimingsChunked } = await import("./rum-wire");
+      const timings = await queryRumResourceTimingsChunked(
+        { start_time: "2023-11-14T22:00:00Z", end_time: "2023-11-14T23:00:00Z" },
+        async (onChunk) => {
+          await onChunk(chunk1.readContext());
+          await onChunk(chunk2.readContext());
+        },
+      );
+      const rumTiming = timings.slowest_urls.find((u) => u.url === "/js/rum.js");
+      expect(rumTiming).toBeDefined();
+      expect(rumTiming!.requests).toBe(101);
+      expect(rumTiming!.p50).toBeLessThan(30);
+      expect(rumTiming!.p95).toBeLessThan(35);
+
+      const res = await cloudRumAnalyticsChunked(
+        { start_time: "2023-11-14T22:00:00Z", end_time: "2023-11-14T23:00:00Z" },
+        async (onChunk) => {
+          await onChunk(chunk1.readContext());
+          await onChunk(chunk2.readContext());
+        },
+      );
+      const rumJs = res.slowest_urls.find((u) => u.url === "/js/rum.js");
+      expect(rumJs).toBeDefined();
+      expect(rumJs!.requests).toBe(101);
+      expect(rumJs!.p50).toBeLessThan(30);
+      expect(rumJs!.p95).toBeLessThan(35);
+    } finally {
+      await chunk1.reset();
+      await chunk2.reset();
+    }
+  });
 });

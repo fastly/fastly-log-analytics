@@ -8,6 +8,7 @@
  * - GET `/api/security/proxies/export` (`format=fastly-acl` with `"ip,comment"` and `format=plain`)
  */
 
+import { sqlEscape } from "@/lib/sqlBuilder";
 import { duckSqlString, getDuckDBEngine, type DuckDBReadContext, type DuckDBColumnType } from "./dashboard/duckdb";
 import { Hll } from "./dashboard/hll";
 import {
@@ -1394,6 +1395,264 @@ export async function executeSecurityAggregates(
   return response;
 }
 
+type SecurityProxiesAcc = {
+  activeProxyIps: Set<string>;
+  mismatchIps: Set<string>;
+  totalProxyRequests: number;
+  tunnelCount: number;
+  wifiCount: number;
+  directCount: number;
+  ispCounts: Map<number | null, number>;
+  clientsByKey: Map<string, { item: SecurityActiveClientItem; rawIp: string }>;
+};
+
+function createSecurityProxiesAcc(): SecurityProxiesAcc {
+  return {
+    activeProxyIps: new Set(),
+    mismatchIps: new Set(),
+    totalProxyRequests: 0,
+    tunnelCount: 0,
+    wifiCount: 0,
+    directCount: 0,
+    ispCounts: new Map(),
+    clientsByKey: new Map(),
+  };
+}
+
+function buildSecurityProxiesAggSql(
+  req: SecurityAggregatesRequest,
+  availableColumns: ReadonlySet<string>,
+): { sql: string; params: unknown[] } {
+  const { whereSql, params } = buildBaseWhere(req, availableColumns);
+  const ipCol = securityIpExpr(availableColumns);
+  const rttMinCol = availableColumns.has("rtt_min") && availableColumns.has("tcpi_min_rtt")
+    ? "COALESCE(rtt_min, tcpi_min_rtt)"
+    : availableColumns.has("rtt_min")
+      ? "rtt_min"
+      : availableColumns.has("tcpi_min_rtt")
+        ? "tcpi_min_rtt"
+        : "NULL";
+  const tcpRttCol = availableColumns.has("tcp_rtt") && availableColumns.has("tcpi_rtt")
+    ? "COALESCE(tcp_rtt, tcpi_rtt)"
+    : availableColumns.has("tcp_rtt")
+      ? "tcp_rtt"
+      : availableColumns.has("tcpi_rtt")
+        ? "tcpi_rtt"
+        : "NULL";
+  const asnExpr = availableColumns.has("asn") ? "TRY_CAST(asn AS BIGINT)" : "NULL::BIGINT";
+  const latExpr = availableColumns.has("lat") ? "TRY_CAST(lat AS DOUBLE)" : "NULL::DOUBLE";
+  const lonExpr = availableColumns.has("lon") ? "TRY_CAST(lon AS DOUBLE)" : "NULL::DOUBLE";
+  const popExpr = availableColumns.has("pop") ? "NULLIF(TRIM(CAST(pop AS VARCHAR)), '')" : "NULL::VARCHAR";
+  const countryExpr = availableColumns.has("country") ? "NULLIF(TRIM(CAST(country AS VARCHAR)), '')" : "NULL::VARCHAR";
+  const cityExpr = availableColumns.has("city") ? "NULLIF(TRIM(CAST(city AS VARCHAR)), '')" : "NULL::VARCHAR";
+
+  const popValues = Object.entries(POP_COORDINATES)
+    .map(([pop, [lat, lon]]) => `('${sqlEscape(pop)}', ${lat}::DOUBLE, ${lon}::DOUBLE)`)
+    .join(", ");
+
+  const sql = `
+    WITH pop_coords(pop_code, plat, plon) AS (
+      VALUES ${popValues}
+    ),
+    scoped AS (
+      SELECT
+        TRIM(COALESCE(CAST(${ipCol} AS VARCHAR), '')) AS ip,
+        ${asnExpr} AS asn,
+        TRY_CAST(${rttMinCol} AS DOUBLE) AS rtt_min_us,
+        TRY_CAST(${tcpRttCol} AS DOUBLE) AS tcp_rtt_us,
+        ${latExpr} AS lat,
+        ${lonExpr} AS lon,
+        ${popExpr} AS pop_raw,
+        UPPER(SPLIT_PART(COALESCE(${popExpr}, ''), '-', 1)) AS pop_clean,
+        ${countryExpr} AS country,
+        ${cityExpr} AS city
+      FROM logs
+      WHERE (${whereSql})
+        AND ${rttMinCol} IS NOT NULL
+    ),
+    dist_calc AS (
+      SELECT
+        s.*,
+        COALESCE(pc.plat, 38.0) AS pop_lat,
+        COALESCE(pc.plon, -97.0) AS pop_lon,
+        CASE
+          WHEN s.lat IS NOT NULL AND s.lon IS NOT NULL AND isfinite(s.lat) AND isfinite(s.lon)
+            THEN ROUND(2.0 * 6371.0 * ASIN(LEAST(1.0, SQRT(
+              POWER(SIN(RADIANS(COALESCE(pc.plat, 38.0) - s.lat) / 2.0), 2) +
+              COS(RADIANS(s.lat)) * COS(RADIANS(COALESCE(pc.plat, 38.0))) *
+              POWER(SIN(RADIANS(COALESCE(pc.plon, -97.0) - s.lon) / 2.0), 2)
+            ))), 1)
+          ELSE NULL::DOUBLE
+        END AS distance_km
+      FROM scoped s
+      LEFT JOIN pop_coords pc ON pc.pop_code = s.pop_clean
+    ),
+    evaluated AS MATERIALIZED (
+      SELECT
+        *,
+        (rtt_min_us IS NOT NULL AND rtt_min_us > 0 AND rtt_min_us < 200000
+          AND distance_km IS NOT NULL
+          AND distance_km > (rtt_min_us / 1000.0) * ${IMPOSSIBLE_DIST_SPEED_KM_PER_MS} + ${IMPOSSIBLE_DIST_BUFFER_KM}
+        ) AS impossible_dist,
+        (rtt_min_us IS NOT NULL AND tcp_rtt_us IS NOT NULL AND tcp_rtt_us > 0 AND (rtt_min_us / tcp_rtt_us) < 0.1) AS is_tunnel,
+        (rtt_min_us IS NOT NULL AND tcp_rtt_us IS NOT NULL AND tcp_rtt_us > 0 AND (rtt_min_us / tcp_rtt_us) < 0.2) AS is_med,
+        (rtt_min_us IS NOT NULL AND tcp_rtt_us IS NOT NULL AND tcp_rtt_us > 0 AND (rtt_min_us / tcp_rtt_us) >= 0.1 AND (rtt_min_us / tcp_rtt_us) < 0.7) AS is_wifi
+      FROM dist_calc
+    )
+    SELECT
+      'stats'::VARCHAR AS kind,
+      NULL::VARCHAR AS ip, NULL::BIGINT AS asn, NULL::VARCHAR AS pop, NULL::VARCHAR AS country, NULL::VARCHAR AS city,
+      NULL::DOUBLE AS lat, NULL::DOUBLE AS lon, NULL::DOUBLE AS pop_lat, NULL::DOUBLE AS pop_lon,
+      NULL::DOUBLE AS rtt_min_ms, NULL::DOUBLE AS tcp_rtt_ms, NULL::DOUBLE AS distance_km,
+      FALSE AS impossible_dist, FALSE AS is_tunnel, FALSE AS is_med,
+      (COUNT(*) FILTER (WHERE is_tunnel))::BIGINT AS c1,
+      (COUNT(*) FILTER (WHERE is_wifi))::BIGINT AS c2,
+      (COUNT(*) FILTER (WHERE NOT is_tunnel AND NOT is_wifi))::BIGINT AS c3,
+      (COUNT(*) FILTER (WHERE is_tunnel OR impossible_dist))::BIGINT AS c4
+    FROM evaluated
+    UNION ALL
+    SELECT
+      'isp'::VARCHAR, NULL, asn, NULL, NULL, NULL,
+      NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+      FALSE, FALSE, FALSE,
+      COUNT(*)::BIGINT, 0::BIGINT, 0::BIGINT, 0::BIGINT
+    FROM evaluated
+    WHERE is_tunnel
+    GROUP BY asn
+    UNION ALL
+    SELECT
+      'proxy_ip'::VARCHAR, ip, NULL, NULL, NULL, NULL,
+      NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+      BOOL_OR(impossible_dist), FALSE, FALSE,
+      0::BIGINT, 0::BIGINT, 0::BIGINT, 0::BIGINT
+    FROM evaluated
+    WHERE (is_tunnel OR impossible_dist) AND ip != ''
+    GROUP BY ip
+    UNION ALL
+    SELECT * FROM (
+      SELECT
+        'client'::VARCHAR, ip, asn, pop_raw, country, city,
+        ANY_VALUE(lat), ANY_VALUE(lon), ANY_VALUE(pop_lat), ANY_VALUE(pop_lon),
+        ROUND(MIN(rtt_min_us) / 1000.0, 2),
+        ROUND(ANY_VALUE(tcp_rtt_us) / 1000.0, 2),
+        MAX(distance_km),
+        BOOL_OR(impossible_dist), BOOL_OR(is_tunnel), BOOL_OR(is_med),
+        0::BIGINT, 0::BIGINT, 0::BIGINT, 0::BIGINT
+      FROM evaluated
+      WHERE rtt_min_us IS NOT NULL AND (impossible_dist OR is_med)
+      GROUP BY ip, asn, pop_raw, country, city
+      ORDER BY
+        CASE WHEN BOOL_OR(impossible_dist) OR BOOL_OR(is_tunnel) THEN 0 ELSE 1 END ASC,
+        MAX(distance_km) DESC NULLS LAST
+      LIMIT ${ACTIVE_CLIENTS_LIMIT}
+    )
+  `.trim();
+  return { sql, params };
+}
+
+function mergeSecurityProxiesRows(acc: SecurityProxiesAcc, rows: ReadonlyArray<Record<string, unknown>>, maskIps: boolean): void {
+  for (const r of rows) {
+    const kind = String(r.kind ?? "");
+    if (kind === "stats") {
+      acc.tunnelCount += Math.trunc(toNum(r.c1));
+      acc.wifiCount += Math.trunc(toNum(r.c2));
+      acc.directCount += Math.trunc(toNum(r.c3));
+      acc.totalProxyRequests += Math.trunc(toNum(r.c4));
+    } else if (kind === "isp") {
+      const asn = r.asn != null && Number.isFinite(toNum(r.asn, NaN)) ? Math.trunc(toNum(r.asn)) : null;
+      acc.ispCounts.set(asn, (acc.ispCounts.get(asn) ?? 0) + Math.trunc(toNum(r.c1)));
+    } else if (kind === "proxy_ip") {
+      const ip = String(r.ip ?? "").trim();
+      if (ip) {
+        acc.activeProxyIps.add(ip);
+        if (Boolean(r.impossible_dist)) acc.mismatchIps.add(ip);
+      }
+    } else if (kind === "client") {
+      const rawIp = String(r.ip ?? "").trim();
+      const asn = r.asn != null && Number.isFinite(toNum(r.asn, NaN)) ? Math.trunc(toNum(r.asn)) : null;
+      const pop = r.pop ? String(r.pop) : null;
+      const country = r.country ? String(r.country) : null;
+      const city = r.city ? String(r.city) : null;
+      const impossibleDist = Boolean(r.impossible_dist);
+      const isTunnel = Boolean(r.is_tunnel);
+      const riskLevel: "High" | "Medium" | "Low" =
+        impossibleDist || isTunnel ? "High" : Boolean(r.is_med) ? "Medium" : "Low";
+      const distanceKm = r.distance_km != null && Number.isFinite(toNum(r.distance_km, NaN)) ? toNum(r.distance_km) : null;
+      const key = `${rawIp}\0${asn ?? ""}\0${pop ?? ""}\0${country ?? ""}\0${city ?? ""}`;
+      const existing = acc.clientsByKey.get(key);
+      const rank = (lvl: "High" | "Medium" | "Low") => (lvl === "High" ? 0 : lvl === "Medium" ? 1 : 2);
+      if (
+        !existing ||
+        rank(riskLevel) < rank(existing.item.risk_level) ||
+        (rank(riskLevel) === rank(existing.item.risk_level) && (distanceKm ?? -1) > (existing.item.distance_km ?? -1))
+      ) {
+        acc.clientsByKey.set(key, {
+          rawIp,
+          item: {
+            ip: maskIpValue(rawIp, maskIps),
+            asn_name: asn !== null ? formatAsnLabel(asn) : "Unknown ISP",
+            rtt_min_ms: toNum(r.rtt_min_ms),
+            tcp_rtt_ms: r.tcp_rtt_ms != null && Number.isFinite(toNum(r.tcp_rtt_ms, NaN)) ? toNum(r.tcp_rtt_ms) : null,
+            distance_km: distanceKm,
+            pop,
+            client_lat: r.lat != null && Number.isFinite(toNum(r.lat, NaN)) ? roundTo(toNum(r.lat), 4) : null,
+            client_lon: r.lon != null && Number.isFinite(toNum(r.lon, NaN)) ? roundTo(toNum(r.lon), 4) : null,
+            pop_lat: toNum(r.pop_lat, 38.0),
+            pop_lon: toNum(r.pop_lon, -97.0),
+            impossible_distance: impossibleDist,
+            impossible_dist: impossibleDist,
+            risk_level: riskLevel,
+            country,
+            city,
+          },
+        });
+      }
+    }
+  }
+}
+
+function finalizeSecurityProxiesAcc(acc: SecurityProxiesAcc): SecurityProxiesData {
+  const qualityTotal = acc.directCount + acc.wifiCount + acc.tunnelCount;
+  const trafficQuality = qualityTotal === 0
+    ? []
+    : [
+        { label: "Direct Connection", count: acc.directCount },
+        { label: "WiFi / Mobile", count: acc.wifiCount },
+        { label: "Active Tunnel / Proxy", count: acc.tunnelCount },
+      ]
+        .filter((q) => q.count > 0)
+        .sort((a, b) => b.count - a.count)
+        .map(({ label, count }) => ({ label, value: roundTo((count / qualityTotal) * 100, 1) }));
+
+  const suspiciousIsps = [...acc.ispCounts.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 10)
+    .map(([asn, count]) => ({
+      asn,
+      isp: asn !== null ? formatAsnLabel(asn) : "Unknown ISP",
+      count,
+    }));
+
+  const clients = [...acc.clientsByKey.values()]
+    .map((v) => v.item)
+    .sort((a, b) => {
+      const rank = (r: "High" | "Medium" | "Low") => (r === "High" ? 0 : r === "Medium" ? 1 : 2);
+      const diff = rank(a.risk_level) - rank(b.risk_level);
+      if (diff !== 0) return diff;
+      return (b.distance_km ?? -1) - (a.distance_km ?? -1);
+    })
+    .slice(0, ACTIVE_CLIENTS_LIMIT);
+
+  return {
+    active_proxies_count: acc.activeProxyIps.size,
+    tunnel_requests_count: acc.totalProxyRequests,
+    distance_mismatches_count: acc.mismatchIps.size,
+    traffic_quality: trafficQuality,
+    suspicious_isps: suspiciousIsps,
+    active_clients: clients,
+  };
+}
+
 export async function executeSecurityAggregatesChunked(
   req: SecurityAggregatesRequest,
   streamChunks: (onChunk: (read: DuckDBReadContext) => Promise<void>) => Promise<void>,
@@ -1418,8 +1677,7 @@ export async function executeSecurityAggregatesChunked(
   let botEffSiteCnt = 0;
   let botEffSiteBytes = 0;
   const topUas = new Map<string, number>();
-  const proxyRows: Record<string, unknown>[] = [];
-  let proxyTotalSeen = 0;
+  const proxiesAcc = createSecurityProxiesAcc();
   let anyHasUa = false;
   let anyHasIp = false;
   const botsPromise = (sections.has("wellknown_bots") || sections.has("bot_efficiency") || sections.has("top_bots"))
@@ -1588,12 +1846,9 @@ export async function executeSecurityAggregatesChunked(
     }
 
     if (sections.has("proxies")) {
-      const { sql, params: p } = buildSecurityProxiesSql(chunkReq, availableColumns);
+      const { sql, params: p } = buildSecurityProxiesAggSql(chunkReq, availableColumns);
       const rows = await client.query(sql, p);
-      proxyTotalSeen += rows.length;
-      for (const r of rows) {
-        if (proxyRows.length < 5000) proxyRows.push(r);
-      }
+      mergeSecurityProxiesRows(proxiesAcc, rows, maskIps);
     }
   });
 
@@ -1675,12 +1930,7 @@ export async function executeSecurityAggregatesChunked(
   }
   if (sections.has("proxies")) {
     await loadAsnNames();
-    Object.assign(response, shapeSecurityProxiesFromRawRows(proxyRows, maskIps));
-    if (proxyRows.length >= 5000 || proxyTotalSeen >= 5000) {
-      response.truncated = true;
-      response._approx = true;
-      response._approx_note = "Proxy watchdog sampled at 5,000 raw rows.";
-    }
+    Object.assign(response, finalizeSecurityProxiesAcc(proxiesAcc));
   }
   return response;
 }

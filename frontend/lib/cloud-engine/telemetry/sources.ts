@@ -1,4 +1,5 @@
 import { isCdnHit } from "../dashboard/cdn-cache";
+import { fetchRetrying } from "../fetch-retry";
 import {
   dashboardCacheIdentity,
   deleteCaches,
@@ -424,7 +425,7 @@ export function browserOpsSource(
         const pageLoadId = resolvedOptions?.getPageLoadId?.();
         const start =
           typeof performance !== "undefined" ? performance.now() : Date.now();
-        const response = await fetch(baseUrl + url, {
+        const response = await fetchRetrying(baseUrl + url, {
           credentials: "same-origin",
           ...(headers ? { headers } : {}),
           signal: controller.signal,
@@ -525,7 +526,7 @@ export function browserOpsSource(
             let response: Response;
             try {
               response = await Promise.race([
-                fetch(url, {
+                fetchRetrying(url, {
                   credentials: "same-origin",
                   cache: "no-store",
                   ...(headers ? { headers } : {}),
@@ -686,7 +687,7 @@ export function browserOpsSource(
             let response: Response;
             try {
               response = await Promise.race([
-                fetch(url, {
+                fetchRetrying(url, {
                   credentials: "same-origin",
                   cache: "no-store",
                   headers,

@@ -1725,13 +1725,13 @@ def _test_mock_rt_response() -> dict:
                     "compute_guest_errors": 0,
                     "restarts": 0,
                     "recv_sub_count": 150,
-                    "recv_sub_time": 0.002,
+                    "recv_sub_time": 2_000_000,
                     "fetch_sub_count": 30,
-                    "fetch_sub_time": 0.045,
+                    "fetch_sub_time": 45_000_000,
                     "deliver_sub_count": 150,
-                    "deliver_sub_time": 0.001,
+                    "deliver_sub_time": 1_000_000,
                     "error_sub_count": 2,
-                    "error_sub_time": 0.001,
+                    "error_sub_time": 1_000_000,
                     "miss_histogram": {"10": 5, "20": 8, "30": 6, "60": 4, "120": 3, "250": 2},
                 },
                 "datacenter": {
@@ -1764,6 +1764,10 @@ def test_mock_rt_response_valid_shape():
     tick = transform_rt_response(rt)
     assert tick["status"] == "ok"
     assert tick["data"]["requests_per_second"] > 0
+    assert tick["data"]["vcl_recv_time_ms"] == 2.0
+    assert tick["data"]["vcl_fetch_time_ms"] == 45.0
+    assert tick["data"]["vcl_deliver_time_ms"] == 1.0
+    assert tick["data"]["vcl_error_time_ms"] == 1.0
 
 
 def test_poller_fetch_without_credentials_skips_network(monkeypatch):

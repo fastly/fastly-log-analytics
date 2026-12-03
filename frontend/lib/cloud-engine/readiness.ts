@@ -3512,12 +3512,18 @@ function redactedMessage(message: string): string {
   }
 }
 
+function isFetchNetworkFailure(failure: unknown): boolean {
+  if (!isNetworkFailure(failure)) return false;
+  const msg = failure.message ?? "";
+  return msg === "" || /network|fetch|load failed|connection|abort|socket|dns|ssl|tls|timeout|reset/i.test(msg);
+}
+
 // Response bodies can carry SQL, keys or tokens, so only a response's status is reported.
 function failureReason(failure: unknown): string {
   if (failure instanceof Response) {
     return failure.status === 413 ? "HTTP 413: query exceeds the browser scan budget" : `HTTP ${failure.status}`;
   }
-  if (isNetworkFailure(failure)) return "NetworkError";
+  if (isFetchNetworkFailure(failure)) return "NetworkError";
   const name = failure instanceof Error ? failure.name : "";
   const kind = /^[A-Za-z]\w{0,63}$/.test(name) ? name : "Error";
   const message = failure instanceof Error ? redactedMessage(failure.message) : "";

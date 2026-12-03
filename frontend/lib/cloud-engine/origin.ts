@@ -1,5 +1,5 @@
 import { sqlEscape } from "@/lib/sqlBuilder";
-import { getDuckDBEngine, type DuckDBColumnType, type DuckDBReadContext } from "./dashboard/duckdb";
+import { arrowValueToJs, getDuckDBEngine, type DuckDBColumnType, type DuckDBReadContext } from "./dashboard/duckdb";
 import { compileFiltersToSql } from "./dashboard/duckdb";
 import type { DashboardFilter } from "./dashboard/filters";
 import { TDigest } from "./dashboard/tdigest";
@@ -716,8 +716,7 @@ function createDefaultOriginExecutor(context?: DuckDBReadContext): OriginSqlExec
         for (let i = 0; i < table.numRows; i++) {
           const obj: OriginSqlRow = {};
           for (const [col, arr] of colArrays) {
-            const v = arr[i];
-            obj[col] = typeof v === "bigint" ? Number(v) : v;
+            obj[col] = arrowValueToJs(arr[i]);
           }
           rows.push(obj);
         }
