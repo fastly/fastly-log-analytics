@@ -256,11 +256,11 @@ impl Writer {
         let bf_bytes = if self.bloom_hashes.is_empty() {
             None
         } else {
-            Some(serde_json::to_vec(&self.bloom_hashes).map_err(|e| e.to_string())?)
+            Some(encode_bloom_hashes(&self.bloom_hashes)?)
         };
         let extra = bf_bytes.as_ref().map_or(0, |b| 4 + b.len());
         let mut body = Vec::with_capacity(16 + footer.len() + extra + self.buffer.len());
-        body.extend_from_slice(if bf_bytes.is_some() { b"FLP2" } else { b"FLP1" });
+        body.extend_from_slice(if bf_bytes.is_some() { b"FLP3" } else { b"FLP1" });
         body.extend_from_slice(&self.flushed.to_le_bytes());
         body.extend_from_slice(&(footer.len() as u32).to_le_bytes());
         body.extend_from_slice(&footer);
@@ -274,50 +274,7 @@ impl Writer {
     }
 
     pub fn restore(bytes: &[u8]) -> Result<Self, String> {
-        if bytes.len() < 24 {
-            return Err("compact_checkpoint_invalid".into());
-        }
-        let is_v2 = &bytes[..4] == b"FLP2";
-        if !is_v2 && &bytes[..4] != b"FLP1" {
-            return Err("compact_checkpoint_invalid".into());
-        }
-        let flushed = u64::from_le_bytes(
-            bytes[4..12]
-                .try_into()
-                .map_err(|_| "compact_checkpoint_invalid")?,
-        );
-        let length = u32::from_le_bytes(
-            bytes[12..16]
-                .try_into()
-                .map_err(|_| "compact_checkpoint_invalid")?,
-        ) as usize;
-        if !(8..=MAX_FOOTER_BYTES).contains(&length) || bytes.len() < 16 + length {
-            return Err("compact_checkpoint_invalid".into());
-        }
-        let footer = &bytes[16..16 + length];
-        if &footer[length - 4..] != b"PAR1" {
-            return Err("compact_checkpoint_invalid".into());
-        }
-        let metadata = ParquetMetaDataReader::decode_metadata(&footer[..length - 8])
-            .map_err(|e| e.to_string())?;
-
-        let mut offset = 16 + length;
-        let mut bloom_hashes = Vec::new();
-        if is_v2 {
-            if bytes.len() < offset + 4 {
-                return Err("compact_checkpoint_invalid".into());
-            }
-            let bf_len = u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
-            offset += 4;
-            if bytes.len() < offset + bf_len {
-                return Err("compact_checkpoint_invalid".into());
-            }
-            if let Ok(parsed) = serde_json::from_slice(&bytes[offset..offset + bf_len]) {
-                bloom_hashes = parsed;
-            }
-            offset += bf_len;
-        }
-
+        let (metadata, flushed, length, bloom_hashes, offset) = parse_header(bytes)?;
         Ok(Self {
             metadata,
             buffer: bytes[offset..].to_vec(),
@@ -328,6 +285,153 @@ impl Writer {
             encodes: Default::default(),
         })
     }
+
+    pub fn restore_owned(mut bytes: Vec<u8>) -> Result<Self, String> {
+        let (metadata, flushed, length, bloom_hashes, offset) = parse_header(&bytes)?;
+        bytes.drain(..offset);
+        Ok(Self {
+            metadata,
+            buffer: bytes,
+            flushed,
+            footer_bound: length,
+            bloom_hashes,
+            #[cfg(test)]
+            encodes: Default::default(),
+        })
+    }
+}
+
+fn encode_bloom_hashes(
+    rgs: &[std::collections::BTreeMap<String, Vec<u64>>],
+) -> Result<Vec<u8>, String> {
+    let rg_count = u32::try_from(rgs.len()).map_err(|_| "compact_checkpoint_invalid")?;
+    let mut out = Vec::new();
+    out.extend_from_slice(&rg_count.to_le_bytes());
+    for rg in rgs {
+        let col_count = u16::try_from(rg.len()).map_err(|_| "compact_checkpoint_invalid")?;
+        out.extend_from_slice(&col_count.to_le_bytes());
+        for (name, hashes) in rg {
+            let nb = name.as_bytes();
+            let name_len = u16::try_from(nb.len()).map_err(|_| "compact_checkpoint_invalid")?;
+            let hash_count =
+                u32::try_from(hashes.len()).map_err(|_| "compact_checkpoint_invalid")?;
+            out.extend_from_slice(&name_len.to_le_bytes());
+            out.extend_from_slice(nb);
+            out.extend_from_slice(&hash_count.to_le_bytes());
+            for &h in hashes {
+                out.extend_from_slice(&h.to_le_bytes());
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn decode_bloom_hashes(
+    bytes: &[u8],
+) -> Result<Vec<std::collections::BTreeMap<String, Vec<u64>>>, String> {
+    let mut pos = 0usize;
+    let take = |pos: &mut usize, n: usize| -> Result<&[u8], String> {
+        let end = pos.checked_add(n).ok_or("compact_checkpoint_invalid")?;
+        let slice = bytes.get(*pos..end).ok_or("compact_checkpoint_invalid")?;
+        *pos = end;
+        Ok(slice)
+    };
+    let rg_count = u32::from_le_bytes(take(&mut pos, 4)?.try_into().unwrap()) as usize;
+    if rg_count > MAX_ROW_GROUPS {
+        return Err("compact_checkpoint_invalid".into());
+    }
+    let mut out = Vec::with_capacity(rg_count);
+    for _ in 0..rg_count {
+        let col_count = u16::from_le_bytes(take(&mut pos, 2)?.try_into().unwrap()) as usize;
+        let mut map = std::collections::BTreeMap::new();
+        for _ in 0..col_count {
+            let name_len = u16::from_le_bytes(take(&mut pos, 2)?.try_into().unwrap()) as usize;
+            let name = std::str::from_utf8(take(&mut pos, name_len)?)
+                .map_err(|_| "compact_checkpoint_invalid")?
+                .to_owned();
+            let hash_count = u32::from_le_bytes(take(&mut pos, 4)?.try_into().unwrap()) as usize;
+            let raw = take(
+                &mut pos,
+                hash_count
+                    .checked_mul(8)
+                    .ok_or("compact_checkpoint_invalid")?,
+            )?;
+            let mut hashes = Vec::with_capacity(hash_count);
+            for chunk in raw.chunks_exact(8) {
+                hashes.push(u64::from_le_bytes(chunk.try_into().unwrap()));
+            }
+            map.insert(name, hashes);
+        }
+        out.push(map);
+    }
+    if pos != bytes.len() {
+        return Err("compact_checkpoint_invalid".into());
+    }
+    Ok(out)
+}
+
+#[allow(clippy::type_complexity)]
+fn parse_header(
+    bytes: &[u8],
+) -> Result<
+    (
+        ParquetMetaData,
+        u64,
+        usize,
+        Vec<std::collections::BTreeMap<String, Vec<u64>>>,
+        usize,
+    ),
+    String,
+> {
+    if bytes.len() < 24 {
+        return Err("compact_checkpoint_invalid".into());
+    }
+    let magic = &bytes[..4];
+    let is_v2 = magic == b"FLP2";
+    let is_v3 = magic == b"FLP3";
+    if !is_v2 && !is_v3 && magic != b"FLP1" {
+        return Err("compact_checkpoint_invalid".into());
+    }
+    let flushed = u64::from_le_bytes(
+        bytes[4..12]
+            .try_into()
+            .map_err(|_| "compact_checkpoint_invalid")?,
+    );
+    let length = u32::from_le_bytes(
+        bytes[12..16]
+            .try_into()
+            .map_err(|_| "compact_checkpoint_invalid")?,
+    ) as usize;
+    if !(8..=MAX_FOOTER_BYTES).contains(&length) || bytes.len() < 16 + length {
+        return Err("compact_checkpoint_invalid".into());
+    }
+    let footer = &bytes[16..16 + length];
+    if &footer[length - 4..] != b"PAR1" {
+        return Err("compact_checkpoint_invalid".into());
+    }
+    let metadata =
+        ParquetMetaDataReader::decode_metadata(&footer[..length - 8]).map_err(|e| e.to_string())?;
+
+    let mut offset = 16 + length;
+    let mut bloom_hashes = Vec::new();
+    if is_v2 || is_v3 {
+        if bytes.len() < offset + 4 {
+            return Err("compact_checkpoint_invalid".into());
+        }
+        let bf_len = u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
+        offset += 4;
+        if bytes.len() < offset + bf_len {
+            return Err("compact_checkpoint_invalid".into());
+        }
+        if is_v3 {
+            bloom_hashes = decode_bloom_hashes(&bytes[offset..offset + bf_len])?;
+        } else if let Ok(parsed) = serde_json::from_slice(&bytes[offset..offset + bf_len]) {
+            bloom_hashes = parsed;
+        }
+        offset += bf_len;
+    }
+
+    Ok((metadata, flushed, length, bloom_hashes, offset))
 }
 
 fn encode(metadata: &ParquetMetaData) -> Result<Vec<u8>, String> {
@@ -424,7 +528,7 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_round_trip_preserves_flp2_bloom_hashes() {
+    fn checkpoint_round_trip_preserves_flp3_bloom_hashes() {
         let (bytes, metadata) = source(7);
         let mut writer = Writer::new(&metadata);
         let mut hashes = std::collections::BTreeMap::new();
@@ -433,8 +537,32 @@ mod tests {
             .append(&bytes, &metadata, vec![hashes.clone()])
             .unwrap();
         let cp = writer.checkpoint().unwrap();
-        assert_eq!(&cp[..4], b"FLP2");
+        assert_eq!(&cp[..4], b"FLP3");
         let restored = Writer::restore(&cp).unwrap();
+        assert_eq!(restored.bloom_hashes, vec![hashes]);
+        assert_eq!(restored.buffer, writer.buffer);
+    }
+
+    #[test]
+    fn restores_legacy_flp2_bloom_hashes() {
+        let (bytes, metadata) = source(7);
+        let mut writer = Writer::new(&metadata);
+        let mut hashes = std::collections::BTreeMap::new();
+        hashes.insert("ip".to_string(), vec![101u64, 202u64]);
+        writer
+            .append(&bytes, &metadata, vec![hashes.clone()])
+            .unwrap();
+        let footer = writer.footer().unwrap();
+        let bf = serde_json::to_vec(&writer.bloom_hashes).unwrap();
+        let mut flp2 = Vec::new();
+        flp2.extend_from_slice(b"FLP2");
+        flp2.extend_from_slice(&writer.flushed.to_le_bytes());
+        flp2.extend_from_slice(&(footer.len() as u32).to_le_bytes());
+        flp2.extend_from_slice(&footer);
+        flp2.extend_from_slice(&(bf.len() as u32).to_le_bytes());
+        flp2.extend_from_slice(&bf);
+        flp2.extend_from_slice(&writer.buffer);
+        let restored = Writer::restore(&flp2).unwrap();
         assert_eq!(restored.bloom_hashes, vec![hashes]);
         assert_eq!(restored.buffer, writer.buffer);
     }

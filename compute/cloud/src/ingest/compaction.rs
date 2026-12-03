@@ -2323,9 +2323,8 @@ impl<R: Runtime> Run<'_, '_, R> {
                     PART_BYTES + MAX_SOURCE_BYTES as usize + checkpoint::MAX_FOOTER_BYTES + 16,
                 )?;
                 let restored = bytes
-                    .as_deref()
                     .ok_or("compact_checkpoint_missing".to_owned())
-                    .and_then(checkpoint::Writer::restore);
+                    .and_then(checkpoint::Writer::restore_owned);
                 match restored {
                     Ok(writer) => Some(writer),
                     Err(error) => {
@@ -2480,6 +2479,26 @@ impl<R: Runtime> Run<'_, '_, R> {
             if job.next == job.sources.len() {
                 let stop = self.exceeded().unwrap_or("call_budget");
                 self.report.stopped.get_or_insert_with(|| stop.into());
+            } else if !progressed {
+                if let Some(stop) = self.exceeded() {
+                    if stop == "heap_limit" && job.next > 1 {
+                        let weights: Vec<usize> = job
+                            .sources
+                            .iter()
+                            .map(|source| source_weight(&source.key))
+                            .collect();
+                        let fit: usize = weights[..job.next].iter().sum();
+                        let shrunk = if self.state.group_limit != 0 && fit >= self.state.group_limit
+                        {
+                            weights[..job.next - 1].iter().sum::<usize>().max(1)
+                        } else {
+                            fit
+                        };
+                        self.state.group_limit = shrunk;
+                        self.discard_job(job);
+                    }
+                    self.report.stopped.get_or_insert_with(|| stop.into());
+                }
             }
             return Ok(());
         }
@@ -2687,6 +2706,8 @@ mod tests {
         fail_cas_on_call: Cell<Option<u32>>,
         heap_mib: Cell<Option<u32>>,
         linear_memory_high_water_bytes: Cell<Option<u64>>,
+        fos: RefCell<BTreeMap<String, Vec<u8>>>,
+        trip_linear_memory_on_get: Cell<Option<u64>>,
     }
 
     impl TestRt {
@@ -2699,6 +2720,8 @@ mod tests {
                 fail_cas_on_call: Cell::new(None),
                 heap_mib: Cell::new(None),
                 linear_memory_high_water_bytes: Cell::new(None),
+                fos: RefCell::new(BTreeMap::new()),
+                trip_linear_memory_on_get: Cell::new(None),
             }
         }
     }
@@ -2796,6 +2819,34 @@ mod tests {
                 return Ok(crate::admin::FosResponse {
                     status: 200,
                     body: xml.to_vec(),
+                    cdn_cache: None,
+                    retry_after: None,
+                });
+            }
+            if request.method == "GET" {
+                let key = request.key.trim_start_matches('/');
+                if let Some(body) = self.fos.borrow().get(key).cloned() {
+                    if let Some(bytes) = self.trip_linear_memory_on_get.get() {
+                        self.linear_memory_high_water_bytes.set(Some(bytes));
+                    }
+                    return Ok(crate::admin::FosResponse {
+                        status: 200,
+                        body,
+                        cdn_cache: None,
+                        retry_after: None,
+                    });
+                }
+                return Ok(crate::admin::FosResponse {
+                    status: 404,
+                    body: Vec::new(),
+                    cdn_cache: None,
+                    retry_after: None,
+                });
+            }
+            if request.method == "DELETE" {
+                return Ok(crate::admin::FosResponse {
+                    status: 204,
+                    body: Vec::new(),
                     cdn_cache: None,
                     retry_after: None,
                 });
@@ -3015,6 +3066,91 @@ mod tests {
         .unwrap();
         assert_eq!(report.stopped.as_deref(), Some("heap_limit"));
         assert!(report.more_pending);
+    }
+
+    #[test]
+    fn resume_upload_splits_job_instead_of_looping_when_restore_trips_heap_limit() {
+        use arrow_array::{ArrayRef, Int64Array, RecordBatch};
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::reader::{FileReader, SerializedFileReader};
+        use std::sync::Arc;
+
+        let rt = TestRt::new(1_700_000_000);
+        let svc = test_service();
+        let batch = RecordBatch::try_from_iter([(
+            "v",
+            Arc::new(Int64Array::from(vec![1i64, 2])) as ArrayRef,
+        )])
+        .unwrap();
+        let mut pw = ArrowWriter::try_new(Vec::new(), batch.schema(), None).unwrap();
+        pw.write(&batch).unwrap();
+        let pq = pw.into_inner().unwrap();
+        let meta = SerializedFileReader::new(Bytes::from(pq))
+            .unwrap()
+            .metadata()
+            .clone();
+        let cp = checkpoint::Writer::new(&meta).checkpoint().unwrap();
+        let cp_key = "processed/_compact_work/test.bin".to_owned();
+        rt.fos.borrow_mut().insert(cp_key.clone(), cp);
+        rt.trip_linear_memory_on_get
+            .set(Some(LINEAR_MEMORY_STOP_BYTES));
+
+        let sources: Vec<Candidate> = (0..4)
+            .map(|i| Candidate {
+                key: format!(
+                    "processed/request/year=2026/month=12/day=02/hour={i:02}/compact=1796169600-1796173200-c3-n10.parquet"
+                ),
+                start: 1_700_000_000 + i * 3600,
+                end: 1_700_003_600 + i * 3600,
+                rows: 10,
+                size: 1000,
+            })
+            .collect();
+        let state = State {
+            job: Some(Job {
+                version: 1,
+                sources,
+                upload: Upload {
+                    key: "processed/request/year=2026/month=12/day=02/compact=1-2-c12-n40-abc.parquet"
+                        .into(),
+                    id: "upload-1".into(),
+                },
+                next: 2,
+                etags: Vec::new(),
+                checkpoint: Some(cp_key),
+                complete: false,
+                bytes: 0,
+                metadata: None,
+                aborting: false,
+                copying: None,
+            }),
+            ..State::default()
+        };
+        let state_key = Dataset::Request.state_key();
+        rt.kv
+            .borrow_mut()
+            .insert(state_key.into(), (1, serde_json::to_value(&state).unwrap()));
+
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: std::time::Instant::now(),
+            vcpu_start: 0,
+        };
+        let report = compact_pass(&store, "ck", 64 << 20, 0, None, Dataset::Request).unwrap();
+        assert_eq!(report.stopped.as_deref(), Some("heap_limit"));
+        assert!(report.more_pending);
+        let saved: State = serde_json::from_value(rt.kv.borrow()[state_key].1.clone()).unwrap();
+        assert!(
+            saved.job.is_none(),
+            "stuck job should be discarded instead of looping forever"
+        );
+        assert_eq!(
+            saved.group_limit, 6,
+            "group_limit should shrink to the 2 sources (weight 3+3=6) that already fit"
+        );
     }
 
     #[test]
