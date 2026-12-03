@@ -2481,20 +2481,31 @@ impl<R: Runtime> Run<'_, '_, R> {
                 self.report.stopped.get_or_insert_with(|| stop.into());
             } else if !progressed {
                 if let Some(stop) = self.exceeded() {
-                    if stop == "heap_limit" && job.next > 1 {
+                    if stop == "heap_limit" && job.next >= 1 {
                         let weights: Vec<usize> = job
                             .sources
                             .iter()
                             .map(|source| source_weight(&source.key))
                             .collect();
-                        let fit: usize = weights[..job.next].iter().sum();
-                        let shrunk = if self.state.group_limit != 0 && fit >= self.state.group_limit
-                        {
-                            weights[..job.next - 1].iter().sum::<usize>().max(1)
+                        if job.next == 1 {
+                            if weights[0] > 1
+                                && (self.state.group_limit == 0
+                                    || weights[0] < self.state.group_limit)
+                            {
+                                self.state.group_limit = weights[0];
+                            } else {
+                                self.state.skip.push(job.sources[0].key.clone());
+                            }
                         } else {
-                            fit
-                        };
-                        self.state.group_limit = shrunk;
+                            let fit: usize = weights[..job.next].iter().sum();
+                            let shrunk =
+                                if self.state.group_limit != 0 && fit >= self.state.group_limit {
+                                    weights[..job.next - 1].iter().sum::<usize>().max(1)
+                                } else {
+                                    fit
+                                };
+                            self.state.group_limit = shrunk;
+                        }
                         self.discard_job(job);
                     }
                     self.report.stopped.get_or_insert_with(|| stop.into());
@@ -3150,6 +3161,95 @@ mod tests {
         assert_eq!(
             saved.group_limit, 6,
             "group_limit should shrink to the 2 sources (weight 3+3=6) that already fit"
+        );
+    }
+
+    #[test]
+    fn resume_upload_caps_group_limit_when_single_compacted_source_trips_heap_limit() {
+        use arrow_array::{ArrayRef, Int64Array, RecordBatch};
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::reader::{FileReader, SerializedFileReader};
+        use std::sync::Arc;
+
+        let rt = TestRt::new(1_700_000_000);
+        let svc = test_service();
+        let batch = RecordBatch::try_from_iter([(
+            "v",
+            Arc::new(Int64Array::from(vec![1i64, 2])) as ArrayRef,
+        )])
+        .unwrap();
+        let mut pw = ArrowWriter::try_new(Vec::new(), batch.schema(), None).unwrap();
+        pw.write(&batch).unwrap();
+        let pq = pw.into_inner().unwrap();
+        let meta = SerializedFileReader::new(Bytes::from(pq))
+            .unwrap()
+            .metadata()
+            .clone();
+        let cp = checkpoint::Writer::new(&meta).checkpoint().unwrap();
+        let cp_key = "processed/_compact_work/test-next1.bin".to_owned();
+        rt.fos.borrow_mut().insert(cp_key.clone(), cp);
+        rt.trip_linear_memory_on_get
+            .set(Some(LINEAR_MEMORY_STOP_BYTES));
+
+        let sources = vec![
+            Candidate {
+                key: "processed/request/year=2026/month=12/day=02/hour=00/compact=1796169600-1796173200-c6-n85219.parquet".into(),
+                start: 1_700_000_000,
+                end: 1_700_003_600,
+                rows: 85219,
+                size: 8_418_506,
+            },
+            Candidate {
+                key: "processed/request/year=2026/month=12/day=02/hour=01/compact=1796173200-1796176800-c2-n18375.parquet".into(),
+                start: 1_700_003_600,
+                end: 1_700_007_200,
+                rows: 18375,
+                size: 1_800_000,
+            },
+        ];
+        let state = State {
+            job: Some(Job {
+                version: 1,
+                sources,
+                upload: Upload {
+                    key: "processed/request/year=2026/month=12/day=02/compact=1-2-c8-n103594-xyz.parquet".into(),
+                    id: "upload-next1".into(),
+                },
+                next: 1,
+                etags: Vec::new(),
+                checkpoint: Some(cp_key),
+                complete: false,
+                bytes: 0,
+                metadata: None,
+                aborting: false,
+                copying: None,
+            }),
+            ..State::default()
+        };
+        let state_key = Dataset::Request.state_key();
+        rt.kv
+            .borrow_mut()
+            .insert(state_key.into(), (1, serde_json::to_value(&state).unwrap()));
+
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: std::time::Instant::now(),
+            vcpu_start: 0,
+        };
+        let report = compact_pass(&store, "ck", 64 << 20, 0, None, Dataset::Request).unwrap();
+        assert_eq!(report.stopped.as_deref(), Some("heap_limit"));
+        assert!(report.more_pending);
+        let saved: State = serde_json::from_value(rt.kv.borrow()[state_key].1.clone()).unwrap();
+        assert!(
+            saved.job.is_none(),
+            "job stuck at next == 1 should be discarded instead of staying wedged"
+        );
+        assert_eq!(
+            saved.group_limit, 6,
+            "group_limit should cap at the single source weight (6) so scan() skips merging it"
         );
     }
 
