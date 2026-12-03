@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 vi.mock("./active-log-fields", () => ({
   cloudActiveLogFieldIds: async () => new Set(["tcp_rtt", "ja4", "edge", "edge_sid", "cmcd_sid"]),
 }));
+import { CloudBudgetError } from "./dashboard/budget";
 import { DuckDBAnalyticalEngine } from "./dashboard/test-fixtures";
 import {
   SESSIONS_INACTIVITY_GAP_SECONDS,
@@ -13,6 +14,7 @@ import {
   clearSessionTokens,
   handleSessionsDetail,
   handleSessionsList,
+  handleSessionsListChunked,
   openSessionToken,
   sealSessionToken,
 } from "./sessions";
@@ -376,6 +378,83 @@ describe("cloud-engine sessions & session scoring module", () => {
     if ("sessions" in res.body) {
       expect(res.body.sessions).toHaveLength(1);
       expect(res.body.total).toBe(42);
+    }
+  });
+
+  it("falls back to streamRange in Pass 2 when a session span exceeds CloudBudgetError", async () => {
+    const engine = new DuckDBAnalyticalEngine();
+    try {
+      await engine.executeSql(`INSERT INTO requests (scoped_key, timestamp, ip, ja4, url, ua, status) VALUES
+        ('native', '2026-11-21T01:00:00Z'::TIMESTAMPTZ, '192.0.2.1', 't13d', '/a', 'curl/8.0', 200),
+        ('native', '2026-11-21T01:25:00Z'::TIMESTAMPTZ, '192.0.2.1', 't13d', '/b', 'Mozilla/5.0', 200),
+        ('native', '2026-11-21T01:50:00Z'::TIMESTAMPTZ, '192.0.2.1', 't13d', '/b', 'Agent/1.0', 200),
+        ('native', '2026-11-21T02:15:00Z'::TIMESTAMPTZ, '192.0.2.1', 't13d', '/c', 'Zed/1.0', 200)`);
+      const chunkSqls: string[] = [];
+      const streamRange = async (
+        _fromMs: number,
+        _toMs: number,
+        _cols: readonly string[] | null,
+        onChunk: (read: { runSql: (sql: string) => Promise<Record<string, unknown>[]>; presentColumns: () => Promise<ReadonlySet<string>> }) => Promise<void>,
+      ) => {
+        await onChunk({
+          presentColumns: async () => new Set(["timestamp", "ip", "ja4", "url", "ua"]),
+          runSql: async (sql) => {
+            chunkSqls.push(sql);
+            return engine.executeSql(sql.replace("FROM requests", "FROM (SELECT * FROM requests WHERE timestamp < '2026-11-21T01:30:00Z'::TIMESTAMPTZ) AS requests"));
+          },
+        });
+        await onChunk({
+          presentColumns: async () => new Set(["timestamp", "ip", "ja4", "url", "ua"]),
+          runSql: async (sql) => {
+            chunkSqls.push(sql);
+            return engine.executeSql(sql.replace("FROM requests", "FROM (SELECT * FROM requests WHERE timestamp >= '2026-11-21T01:30:00Z'::TIMESTAMPTZ) AS requests"));
+          },
+        });
+      };
+      const res = await handleSessionsListChunked(
+        {
+          start_time: "2026-11-21T00:00:00Z",
+          end_time: "2026-11-22T00:00:00Z",
+          limit: 25,
+          sort_by: "session_start",
+          sort_dir: "desc",
+        },
+        {
+          availableColumns: new Set(["timestamp", "ip", "ja4", "url", "ua", "status"]),
+          loadRange: async () => {
+            throw new CloudBudgetError("query exceeds the browser scan budget", {
+              unit: "files",
+              needed: 300,
+              limit: 256,
+            });
+          },
+          streamRange,
+        } as unknown as Parameters<typeof handleSessionsListChunked>[1],
+        async (onChunk) => {
+          await onChunk({
+            assertCurrent: () => {},
+            release: () => {},
+            getPresentColumns: async () => new Set(["timestamp", "ip", "ja4", "url", "ua", "status"]),
+            getCustomColumnTypes: () => new Map(),
+            getFileMeta: () => undefined,
+            querySql: async () => [],
+            executeSql: (sql) => engine.executeSql(sql),
+          });
+        },
+      );
+      expect(res.status).toBe(200);
+      expect(chunkSqls.length).toBe(2);
+      if ("sessions" in res.body) {
+        expect(res.body.sessions).toHaveLength(1);
+        expect(res.body.sessions[0]).toMatchObject({
+          ip: "192.0.2.1",
+          ua: "Agent/1.0",
+          unique_urls: 3,
+          req_count: 4,
+        });
+      }
+    } finally {
+      await engine.reset();
     }
   });
 });

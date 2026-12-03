@@ -156,7 +156,7 @@ import {
   type SessionDetailRequest,
   type SessionsListRequest,
 } from "./sessions";
-import { sessionsLoadFrom, type SessionsRangeLoader } from "./sessions-window";
+import { sessionsLoadFrom, type SessionsRangeLoader, type SessionsRangeStreamer } from "./sessions-window";
 import {
   deleteLogHistory,
   purgeQuarantine,
@@ -1628,7 +1628,10 @@ type QueryScan = {
   widen(): Promise<{ read: DuckDBReadContext; windowFrom: number | null }>;
 };
 const queryScans = new WeakMap<Request, QueryScan>();
-const sessionScans = new WeakMap<Request, { loadedFromMs: number; loadRange: SessionsRangeLoader; fullStart: string; fullEnd: string }>();
+const sessionScans = new WeakMap<
+  Request,
+  { loadedFromMs: number; loadRange: SessionsRangeLoader; streamRange: SessionsRangeStreamer; fullStart: string; fullEnd: string }
+>();
 const scoringScans = new WeakMap<Request, ScoringRangeLoader>();
 const rumRequestEdgesScans = new WeakMap<Request, NonNullable<RumQueryParams["loadRequestEdges"]>>();
 const rumLiveEventsScans = new WeakMap<
@@ -2237,12 +2240,43 @@ async function prepareCloudScan(
       if (chunkPlan) chunkedScans.set(prepared, chunkPlan);
       attachRumScans(prepared);
       if (url.pathname === "/api/sessions") {
-        sessionScans.set(prepared, { loadedFromMs: sessionsFrom, fullStart: scanStart, fullEnd: scanEnd,
+        sessionScans.set(prepared, {
+          loadedFromMs: sessionsFrom,
+          fullStart: scanStart,
+          fullEnd: scanEnd,
           loadRange: async (fromMs, toMs, columns) => {
             const loaded = await loadSessions(fromMs, toMs, columns);
-            return { runSql: (sql) => loaded.executeSql<Record<string, unknown>>(sql, [], request.signal),
-              release: () => loaded.release?.(), presentColumns: () => loaded.getPresentColumns() };
-          } });
+            return {
+              runSql: (sql) => loaded.executeSql<Record<string, unknown>>(sql, [], request.signal),
+              release: () => loaded.release?.(),
+              presentColumns: () => loaded.getPresentColumns(),
+            };
+          },
+          streamRange: async (fromMs, toMs, columns, onChunk) => {
+            assertAdapterEpoch(request, entryMetaEpoch);
+            await streamCloudRange(
+              new Date(fromMs).toISOString(),
+              new Date(toMs).toISOString(),
+              request.signal,
+              ["request"],
+              {
+                serviceId: decodedServiceId,
+                customFields,
+                ...columns ? { projection: {
+                  columns: [...columns],
+                  preferWholeUpToBytes: WHOLE_FALLBACK_HIGH_FANOUT_MAX_BYTES,
+                  ...rowGroupFilters.length ? { filters: rowGroupFilters } : {},
+                } } : {},
+              },
+              async (loaded) => {
+                await onChunk({
+                  runSql: (sql) => loaded.executeSql<Record<string, unknown>>(sql, [], request.signal),
+                  presentColumns: () => loaded.getPresentColumns(),
+                });
+              },
+            );
+          },
+        });
       }
       if (queryPlan) {
         let step = 0;

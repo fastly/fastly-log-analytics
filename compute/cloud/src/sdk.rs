@@ -1128,7 +1128,8 @@ impl Runtime for FastlyRuntime {
         let mut response = bounded_send_with_timeout(
             Request::get(format!("https://api.fastly.com{path}"))
                 .with_header("fastly-key", token)
-                .with_header("cache-control", "no-cache"),
+                .with_header("cache-control", "no-cache, no-store, max-age=0")
+                .with_header("pragma", "no-cache"),
             "api_fastly",
             STATE_CONFIRMATION_TIMEOUT,
         )?;

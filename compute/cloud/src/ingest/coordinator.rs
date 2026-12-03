@@ -2590,6 +2590,26 @@ fn commit<R: Runtime>(
         // all) committed it and owns the queue record; otherwise withdraw it. raw_delete never
         // consumes the record of an uncommitted plan, so leaving it when out of budget is safe.
         ctx.report.busy = true;
+        if matches!(committed, Ok(false)) && (plan.attempt == 1 || plan.attempt % 10 == 0) {
+            write_log(
+                runtime,
+                ctx.buffer,
+                WritableLogKind::PlatformErrors,
+                json!({
+                    "error_domain": "ingest_plan",
+                    "code": "watermark_cas_conflict",
+                    "severity": "warn",
+                    "caller": "cron:ingest",
+                    "message": format!(
+                        "plan {} attempt {} watermark CAS conflict on {} (gen={})",
+                        plan.plan_id,
+                        plan.attempt,
+                        ctx.watermark_key,
+                        watermark.map_or("none", |r| r.generation.as_str())
+                    ),
+                }),
+            );
+        }
         let mut ours = false;
         if !defer_deleteq && runtime.admin_remaining_calls() >= ctx.reserve() + 2 {
             let current_wm = runtime.admin_get(&ctx.watermark_key)?;

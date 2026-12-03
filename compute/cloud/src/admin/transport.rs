@@ -238,11 +238,14 @@ pub fn should_adopt_fresh_record(
 /// Whether `admin_cas` may heal a stuck local POP KV cache via `InsertMode::Overwrite` after
 /// `ItemPreconditionFailed`.
 ///
-/// Only allowed when this POP's Core Cache actually recorded a prior write (`last_written`), so
+/// Primarily requires this POP's Core Cache to have recorded a prior write (`last_written`), so
 /// `admin_get` already served `last_written` as the caller's base and an unverified conflict
 /// against another POP's commit never clobbers it. For `ingest:watermark`, additionally requires
 /// `catalog.generation` to strictly advance past `last_written` so a stale read can never roll
-/// back the catalog head and orphan committed Parquet files.
+/// back the catalog head and orphan committed Parquet files. Secondary stream watermarks
+/// (`*:watermark`, e.g. `ingest:rum:watermark`) have no catalog and are singly leased by their plan,
+/// so if both local KV and REST read caches remain pinned to the same dead generation for >=60s
+/// across deploys or POP shifts (`last_written` is `None`), allow overwrite to break the deadlock.
 pub fn allow_stale_pop_overwrite(
     key: &str,
     last_written: Option<&Value>,
@@ -252,25 +255,29 @@ pub fn allow_stale_pop_overwrite(
     tried_gen: &str,
     now_ms: u64,
 ) -> bool {
-    let Some(last) = last_written else {
-        return false;
-    };
-    if dead_generation != Some(tried_gen)
-        || dead_since_ms == 0
-        || now_ms.saturating_sub(dead_since_ms) < 2_000
-    {
+    if dead_generation != Some(tried_gen) || dead_since_ms == 0 {
         return false;
     }
-    if key == crate::ingest::WATERMARK_KEY {
-        let prev_gen = last["catalog"]["generation"].as_u64();
-        let next_gen = new_value["catalog"]["generation"].as_u64();
-        return matches!((prev_gen, next_gen), (Some(prev), Some(next)) if next > prev);
+    if let Some(last) = last_written {
+        if now_ms.saturating_sub(dead_since_ms) < 2_000 {
+            return false;
+        }
+        if key == crate::ingest::WATERMARK_KEY {
+            let prev_gen = last["catalog"]["generation"].as_u64();
+            let next_gen = new_value["catalog"]["generation"].as_u64();
+            return matches!((prev_gen, next_gen), (Some(prev), Some(next)) if next > prev);
+        }
+        if key.ends_with(":watermark") {
+            return last["run_id"].as_str().is_some()
+                && new_value["run_id"].as_str() != last["run_id"].as_str();
+        }
+        return true;
     }
-    if key.ends_with(":watermark") {
-        return last["run_id"].as_str().is_some()
-            && new_value["run_id"].as_str() != last["run_id"].as_str();
-    }
-    true
+    key.ends_with(":watermark")
+        && new_value["run_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+        && now_ms.saturating_sub(dead_since_ms) >= 60_000
 }
 impl Default for BackendBudget {
     fn default() -> Self {
@@ -1421,6 +1428,38 @@ mod tests {
             1_000,
             "100",
             2_999,
+        ));
+
+        // Secondary stream watermarks (e.g. ingest:rum:watermark) heal after >=60s of
+        // sustained dead-generation 412s even without a prior local Core Cache write, while the
+        // primary request watermark still forbids unverified cross-POP overwrites.
+        let rum_wm = serde_json::json!({"run_id": "plan_new", "_kv_written_ms": 62_000});
+        assert!(!super::allow_stale_pop_overwrite(
+            "ingest:rum:watermark",
+            None,
+            &rum_wm,
+            Some("100"),
+            1_000,
+            "100",
+            60_999,
+        ));
+        assert!(super::allow_stale_pop_overwrite(
+            "ingest:rum:watermark",
+            None,
+            &rum_wm,
+            Some("100"),
+            1_000,
+            "100",
+            61_000,
+        ));
+        assert!(!super::allow_stale_pop_overwrite(
+            crate::ingest::WATERMARK_KEY,
+            None,
+            &next_wm,
+            Some("100"),
+            1_000,
+            "100",
+            120_000,
         ));
     }
 

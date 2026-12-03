@@ -36,6 +36,13 @@ export interface SessionsRead {
  */
 export type SessionsRangeLoader = (fromMs: number, toMs: number, columns: readonly string[] | null) => Promise<SessionsRead>;
 
+export type SessionsRangeStreamer = (
+  fromMs: number,
+  toMs: number,
+  columns: readonly string[] | null,
+  onChunk: (read: SessionsRead) => Promise<void>,
+) => Promise<void>;
+
 export function sessionsNewestFirst(body: { sort_by?: unknown; sort_dir?: unknown }): boolean {
   return body.sort_by === "session_start" && body.sort_dir === "desc";
 }
@@ -101,6 +108,7 @@ export function buildSessionsEnrichSql(options: {
   filterSql: string;
   ua: boolean;
   urls: boolean;
+  collectUrls?: boolean;
 }): string {
   const tableName = requireSafeIdent(options.tableName ?? "requests", "tableName");
   const text = (value: string | null) => value == null ? "CAST(NULL AS VARCHAR)" : `CAST(${duckSqlString(value)} AS VARCHAR)`;
@@ -110,7 +118,11 @@ export function buildSessionsEnrichSql(options: {
   const toMs = Math.max(...options.keys.map((key) => key.endMs));
   const stats = [
     options.ua ? `MIN(r."ua") AS ua` : null,
-    options.urls ? `COUNT(DISTINCT r."url") AS unique_urls` : null,
+    options.urls
+      ? (options.collectUrls
+          ? `LIST(DISTINCT r."url") FILTER (WHERE r."url" IS NOT NULL) AS urls`
+          : `COUNT(DISTINCT r."url") AS unique_urls`)
+      : null,
   ].filter(Boolean);
   return `
     WITH page_keys AS (

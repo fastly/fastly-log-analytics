@@ -10,7 +10,8 @@ import { cloudActiveLogFieldIds } from "./active-log-fields";
 import { requireSafeIdent } from "./sql-validator";
 import { redactQueryRowsForPii } from "./query";
 import { maskIp } from "./pii-mask";
-import { compileFiltersToSql, duckSqlString, type DuckDBColumnType, type DuckDBReadContext } from "./dashboard/duckdb";
+import { CloudBudgetError } from "./dashboard/budget";
+import { arrowValueToJs, compileFiltersToSql, duckSqlString, type DuckDBColumnType, type DuckDBReadContext } from "./dashboard/duckdb";
 import { TDigest } from "./dashboard/tdigest";
 import {
   buildSessionsEnrichSql,
@@ -22,6 +23,7 @@ import {
   sessionsSliceLoadFrom,
   type SessionsPageKey,
   type SessionsRangeLoader,
+  type SessionsRangeStreamer,
   type SessionsRead,
 } from "./sessions-window";
 import type { Schema } from "@/types/api";
@@ -131,6 +133,8 @@ export interface CloudSessionsContext {
   loadedFromMs?: number;
   /** Loads other spans or columns: the list then ranks without `ua`/`url` and reads them for the page only. */
   loadRange?: SessionsRangeLoader;
+  /** Chunked fallback for Pass 2 when a page session span exceeds the single-read scan budget. */
+  streamRange?: SessionsRangeStreamer;
 }
 
 export interface CloudHttpResult<T = unknown> {
@@ -709,20 +713,66 @@ async function enrichSessionsPage(
   const stats = new Map<number, Record<string, unknown>>();
   for (const span of sessionsEnrichSpans(keys)) {
     const inSpan = keys.flatMap((key, i) => key.startMs >= span.startMs && key.endMs <= span.endMs ? [i] : []);
-    const read = await loadRange(span.startMs, span.endMs + 1, columns);
     try {
-      const found = await read.runSql(buildSessionsEnrichSql({
-        tableName: ctx.tableName ?? "requests",
-        keys: inSpan.map((i) => keys[i]),
-        hasJa4: cols.has("ja4"),
-        msSql: sessionsMsSql(cols),
-        filterSql: sessionsFilterSql(body.filters, ctx.customColumnTypes),
-        ua,
-        urls,
-      }));
-      for (const row of found) stats.set(inSpan[Number(row.i)], row);
-    } finally {
-      read.release?.();
+      const read = await loadRange(span.startMs, span.endMs + 1, columns);
+      try {
+        const found = await read.runSql(buildSessionsEnrichSql({
+          tableName: ctx.tableName ?? "requests",
+          keys: inSpan.map((i) => keys[i]),
+          hasJa4: cols.has("ja4"),
+          msSql: sessionsMsSql(cols),
+          filterSql: sessionsFilterSql(body.filters, ctx.customColumnTypes),
+          ua,
+          urls,
+        }));
+        for (const row of found) stats.set(inSpan[Number(row.i)], row);
+      } finally {
+        read.release?.();
+      }
+    } catch (error) {
+      if (!(error instanceof CloudBudgetError) || !ctx.streamRange) throw error;
+      const merged = new Map<number, { ua: string | null; urls: Set<string> }>();
+      for (const idx of inSpan) merged.set(idx, { ua: null, urls: new Set() });
+      await ctx.streamRange(span.startMs, span.endMs + 1, columns, async (read) => {
+        try {
+          const chunkCols = (await read.presentColumns?.()) ?? cols;
+          const chunkUa = ua && chunkCols.has("ua");
+          const chunkUrls = urls && chunkCols.has("url");
+          if (!chunkUa && !chunkUrls) return;
+          const found = await read.runSql(buildSessionsEnrichSql({
+            tableName: ctx.tableName ?? "requests",
+            keys: inSpan.map((i) => keys[i]),
+            hasJa4: chunkCols.has("ja4"),
+            msSql: sessionsMsSql(chunkCols),
+            filterSql: sessionsFilterSql(body.filters, ctx.customColumnTypes),
+            ua: chunkUa,
+            urls: chunkUrls,
+            collectUrls: true,
+          }));
+          for (const row of found) {
+            const entry = merged.get(inSpan[Number(row.i)]);
+            if (!entry) continue;
+            if (chunkUa && row.ua != null) {
+              const s = String(row.ua);
+              if (entry.ua == null || s < entry.ua) entry.ua = s;
+            }
+            if (chunkUrls && row.urls != null) {
+              const rawUrls = arrowValueToJs(row.urls);
+              if (Array.isArray(rawUrls)) {
+                for (const u of rawUrls) if (u != null) entry.urls.add(String(u));
+              }
+            }
+          }
+        } finally {
+          read.release?.();
+        }
+      });
+      for (const [idx, entry] of merged) {
+        stats.set(idx, {
+          ...ua ? { ua: entry.ua } : {},
+          ...urls ? { unique_urls: entry.urls.size } : {},
+        });
+      }
     }
   }
   return rows.map((row, i) => ({
