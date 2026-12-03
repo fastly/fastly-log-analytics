@@ -420,3 +420,61 @@ def test_pop_location_map_skips_code_only_bundled_entries() -> None:
     with patch("backend.utils.pop_utils.get_pop_locations", return_value=[{"code": "LGA", "name": "LGA"}]):
         assert pop_utils.get_pop_location_map() == {}
     pop_utils._loc_cache.clear()
+
+
+def test_network_health_uses_whole_window_asn_percentiles_and_score() -> None:
+    from backend.high_scale import network as hs_network
+    from backend.models.analytics import NetworkHealthRequest
+
+    def _handler(sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "FROM request_aggregates" in sql:
+            return [{"asn": 16628, "cnt": 200}]
+        if "GROUP BY GROUPING SETS ((asn, bucket_ts), (asn))" in sql:
+            return [
+                {
+                    "is_whole": 1,
+                    "asn": 16628,
+                    "bucket_ts": 0,
+                    "reqs": 200,
+                    "throughput_bps": 1000.0,
+                    "rtt_avg_us": 15000.0,
+                    "rtt_quants": [10000.0, 12000.0, 23270.0, 24200.0],
+                    "rtt_baseline_us": 10000.0,
+                    "rtt_congestion_us": 2000.0,
+                    "avg_ploss": 0.12,
+                    "rtt_jitter_us": 1000.0,
+                    "error_pct": 0.0,
+                    "speed_map": {},
+                },
+                {
+                    "is_whole": 0,
+                    "asn": 16628,
+                    "bucket_ts": 1_790_002_800,
+                    "reqs": 100,
+                    "throughput_bps": 1000.0,
+                    "rtt_avg_us": 12000.0,
+                    "rtt_quants": [10000.0, 12000.0, 15000.0, 17000.0],
+                    "rtt_baseline_us": 10000.0,
+                    "rtt_congestion_us": 2000.0,
+                    "avg_ploss": 0.12,
+                    "rtt_jitter_us": 1000.0,
+                    "error_pct": 0.0,
+                    "speed_map": {},
+                },
+            ]
+        return []
+
+    client = _FakeRealClickHouseClient(_handler)
+    hs_network._network_memo.cache.clear()
+    hs_network._network_model_cache.clear()
+    hs_network._network_json_cache.clear()
+    resp = hs_network.network_health(
+        _service(client, "svc-whole-asn"),
+        NetworkHealthRequest(bucket_seconds=3600, top_n=10),
+        "2026-09-21T00:00:00Z",
+        "2026-09-22T00:00:00Z",
+    )
+    assert resp.leaderboard and resp.leaderboard[0].asn == 16628
+    assert resp.leaderboard[0].p95_rtt_us == 23270.0
+    assert resp.leaderboard[0].p99_rtt_us == 24200.0
+    assert resp.leaderboard[0].health_score_now == hs_network._health_score(12000.0, 10000.0, 0.12, 0.0)

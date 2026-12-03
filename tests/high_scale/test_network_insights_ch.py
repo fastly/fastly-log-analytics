@@ -62,7 +62,7 @@ def test_network_health_uses_time_block_sampling_and_empty_fallback(monkeypatch:
             return [{"asn": 13335, "cnt": 1000}]
         if "line_ordinal % 20 = 0" in sql:
             return []
-        if "AS rtt_quants" in sql and "GROUP BY asn, bucket_ts" in sql:
+        if "AS rtt_quants" in sql and "GROUP BY GROUPING SETS ((asn, bucket_ts), (asn))" in sql:
             return [
                 {
                     "asn": 13335,

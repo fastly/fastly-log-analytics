@@ -236,7 +236,7 @@ def test_network_bundle_shares_rollup_and_fact_and_stays_under_8_queries(monkeyp
             return [{"n": 0}]
         if "FROM request_aggregates" in sql:
             return [{"asn": 13335, "cnt": 1000}]
-        if "AS rtt_quants" in sql and "GROUP BY asn, bucket_ts" in sql:
+        if "AS rtt_quants" in sql and "GROUP BY GROUPING SETS ((asn, bucket_ts), (asn))" in sql:
             return [
                 {
                     "asn": 13335,

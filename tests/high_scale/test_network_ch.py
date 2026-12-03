@@ -152,7 +152,7 @@ def test_network_endpoints_use_pk_range_sampling_for_30d_and_clean_fallback(
                     }
                 ]
                 if "AS rtt_quants" in sql
-                and "GROUP BY asn, bucket_ts" in sql
+                and "GROUP BY GROUPING SETS ((asn, bucket_ts), (asn))" in sql
                 and "toStartOfInterval(event_timestamp, INTERVAL 18 SECOND)" not in sql
                 else []
             )
@@ -168,12 +168,13 @@ def test_network_endpoints_use_pk_range_sampling_for_30d_and_clean_fallback(
     hm_sampled = [
         s
         for s, _, _ in nh_client.calls
-        if "GROUP BY asn, bucket_ts" in s and "toStartOfInterval(event_timestamp, INTERVAL 18 SECOND) IN (" in s
+        if "GROUP BY GROUPING SETS ((asn, bucket_ts), (asn))" in s
+        and "toStartOfInterval(event_timestamp, INTERVAL 18 SECOND) IN (" in s
     ]
     hm_fallback = [
         s
         for s, _, _ in nh_client.calls
-        if "GROUP BY asn, bucket_ts" in s
+        if "GROUP BY GROUPING SETS ((asn, bucket_ts), (asn))" in s
         and "toStartOfInterval(" not in s
         and not _RANGE_RE.search(s)
         and "line_ordinal" not in s

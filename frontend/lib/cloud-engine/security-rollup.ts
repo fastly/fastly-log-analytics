@@ -73,8 +73,8 @@ const IPV6_TRUE = new Set(["1", "true", "t", "yes"]);
 const GROUPS = ["overview", "time_series", "bins", "dim_totals", "field_totals", "all_fields"];
 const PROXY_COLUMNS = ["ip", "asn", "rtt_min", "tcp_rtt", "lat_sum", "lon_sum", "pop"];
 const ONLY: Record<string, readonly string[]> = {
-  count: ["all_fields", "field_totals", "bot_ua", "dim_totals"],
-  requests: ["overview", "time_series", "bins", "bot_ua"],
+  count: ["all_fields", "field_totals", "bot_ua"],
+  requests: ["overview", "time_series", "bins", "bot_ua", "dim_totals"],
   ip_sketch: ["all_fields_ip"],
   value_max: ["header_ip"],
   resp_bytes_sum: ["bot_ua"],
@@ -136,7 +136,7 @@ const SECTION_READS: Record<SecuritySectionName, { groups: string[]; columns: st
     columns: ["requests", "count", "resp_bytes_sum", "total_bandwidth_bytes", "ip_sketch"],
   },
   top_bots: { groups: ["all_fields", "field_totals"], columns: ["count"] },
-  proxies: { groups: ["proxy", "dim_totals", "field_totals"], columns: [...PROXY_COLUMNS, "count"] },
+  proxies: { groups: ["proxy", "dim_totals", "field_totals"], columns: [...PROXY_COLUMNS, "requests"] },
 };
 
 /** The summary groups and columns an aggregates read of `sections` uses. */
@@ -300,7 +300,7 @@ export async function decodeSecuritySummary(
         out.groups.add(`${value[i]}/${name}`);
         if (truncated[i] === true) out.groupsCut.add(`${value[i]}/${name}`);
         if (value[i] === "proxy" && name === "sample") {
-          out.proxyTotalRows = (out.proxyTotalRows ?? 0) + num(count[i]);
+          out.proxyTotalRows = (out.proxyTotalRows ?? 0) + num(requests[i]);
         }
         break;
       case "field_totals": {

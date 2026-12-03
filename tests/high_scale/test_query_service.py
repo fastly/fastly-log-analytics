@@ -1301,9 +1301,12 @@ def test_transport_and_bundle_queries():
     )
     assert b_resp.pop_health and b_resp.pop_health[0].pop == "SJC" and b_resp.quality.scatter[0].cache == "MISS"
     assert b_resp.transport is not None and b_resp.health is not None
-    for _, params in b_client.matching("AS cache_state") + b_client.matching("avg_del_rate_mbps"):
+    for _, params in (
+        b_client.matching("AS cache_state")
+        + b_client.matching("avg_del_rate_mbps")
+        + b_client.matching("AS bandwidth_bytes")
+    ):
         assert params["filter_0_0"] == "US"
-    assert "filter_0_0" not in b_client.matching("AS bandwidth_bytes")[0][1]
 
     s_sel, c_sel = _net_service()
     sel_resp = network_bundle(

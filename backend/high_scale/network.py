@@ -807,7 +807,7 @@ def network_health(
                     (
                         "heatmap",
                         f"WITH {_RTT} AS _rtt, {_RTT_MIN} AS _rtt_min, {_RTT_VAR} AS _rtt_var, {_ELAPSED} AS _elapsed "
-                        f"SELECT {_ASN} AS asn, {bucket_expr} AS bucket_ts, count() AS reqs, "
+                        f"SELECT grouping(bucket_ts) AS is_whole, {_ASN} AS asn, {bucket_expr} AS bucket_ts, count() AS reqs, "
                         f"quantileTDigest(0.5)(if(position(custom_fields['cache'], 'HIT') > 0 AND _elapsed > 0, {_RESP_BYTES} * 1000000.0 / _elapsed, NULL)) AS throughput_bps, "
                         f"avg(_rtt) AS rtt_avg_us, quantilesTDigest(0.1, 0.5, 0.95, 0.99)(_rtt) AS rtt_quants, "
                         f"quantileTDigest(0.5)(_rtt_min) AS rtt_baseline_us, "
@@ -816,7 +816,8 @@ def network_health(
                         "sumMap(if(custom_fields['c_speed'] != '', [custom_fields['c_speed']], []), "
                         "if(custom_fields['c_speed'] != '', [toUInt64(1)], [])) AS speed_map "
                         f"FROM request_facts PREWHERE {rtt_prewhere}{asn_in_filter} "
-                        f"WHERE {'_rtt > 0' if top_asn_ints else f'{_ASN} IS NOT NULL AND _rtt > 0'} GROUP BY asn, bucket_ts ORDER BY reqs DESC LIMIT {top_n * 200}",
+                        f"WHERE {'_rtt > 0' if top_asn_ints else f'{_ASN} IS NOT NULL AND _rtt > 0'} "
+                        f"GROUP BY GROUPING SETS ((asn, bucket_ts), (asn)) ORDER BY is_whole DESC, reqs DESC LIMIT {top_n * 201}",
                     ),
                 )
             if not combine_metro_in_map:
@@ -879,18 +880,43 @@ def network_health(
                     return {**row, "rtt_p10_us": quants[0], "rtt_med_us": quants[1]}
                 return row
 
-            heatmap_rows = [_unpack_rtt_quants(r, 4) for r in q_results.get("heatmap", [])]
+            all_heatmap_rows = [_unpack_rtt_quants(r, 4) for r in q_results.get("heatmap", [])]
+            heatmap_rows = [r for r in all_heatmap_rows if int(r.get("is_whole") or 0) == 0]
+            whole_asn_rows = [r for r in all_heatmap_rows if int(r.get("is_whole") or 0) == 1]
             raw_map_rows = [_unpack_rtt_quants(r, 2) for r in q_results.get("map", [])]
             if not combine_metro_in_map:
                 q_results["metro"] = [_unpack_rtt_quants(r, 2) for r in q_results.get("metro", [])]
             pct_acc: dict[int, list[float]] = {}
             speed_acc: dict[tuple[int, str], int] = {}
+            asn_whole_scores_raw: dict[int, float] = {}
+            whole_pct_rows: list[dict[str, Any]] = []
+            for wr in whole_asn_rows:
+                if wr.get("asn") is None:
+                    continue
+                a_int = int(wr["asn"])
+                whole_pct_rows.append(
+                    {
+                        "asn": a_int,
+                        "p95": wr.get("rtt_p95_us"),
+                        "p99": wr.get("rtt_p99_us"),
+                    }
+                )
+                w_med = _flt(wr.get("rtt_med_us"))
+                w_p10 = _flt(wr.get("rtt_p10_us"))
+                if w_p10 is None:
+                    w_p10 = _flt(wr.get("rtt_baseline_us"))
+                w_pkt = _flt(wr.get("avg_ploss"))
+                w_err = _flt(wr.get("error_pct"))
+                if w_med is not None:
+                    asn_whole_scores_raw[a_int] = _health_score(
+                        w_med, max(1.0, w_p10 if w_p10 is not None else w_med), w_pkt, w_err
+                    )
             for hr in heatmap_rows:
                 if hr.get("asn") is None:
                     continue
                 a_int = int(hr["asn"])
                 rq = float(hr.get("reqs") or 0)
-                if rq > 0:
+                if rq > 0 and not whole_pct_rows:
                     acc = pct_acc.setdefault(a_int, [0.0, 0.0, 0.0, 0.0])
                     if hr.get("rtt_p95_us") is not None:
                         acc[0] += float(hr["rtt_p95_us"]) * rq
@@ -910,7 +936,7 @@ def network_health(
                     if cs:
                         k_cs = (a_int, str(cs))
                         speed_acc[k_cs] = speed_acc.get(k_cs, 0) + int(cnt) * sample_stride
-            pct_rows = [
+            pct_rows = whole_pct_rows or [
                 {
                     "asn": a_int,
                     "p95": (v[0] / v[1]) if v[1] > 0 else None,
@@ -1076,6 +1102,7 @@ def network_health(
             heatmap_rows, map_rows, metro_rows, speed_rows, pct_rows = (
                 q_results.get(k, []) for k in ("heatmap", "map", "metro", "speed", "percentiles")
             )
+            asn_whole_scores_raw = {}
 
         all_asns_seen: dict[int, int] = {}
         for r in heatmap_rows:
@@ -1252,6 +1279,7 @@ def network_health(
             asn_speed_mix=asn_speed_mix,
             asn_rtt_pct=asn_rtt_pct,
             asn_labels=asn_labels,
+            asn_whole_scores=asn_whole_scores_raw or None,
         )
 
         rtt_pairs = [

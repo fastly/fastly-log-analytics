@@ -613,7 +613,7 @@ describe("security row sections vs raw DuckDB over the same rows", () => {
     expect([...(rawSpec.only.get("resp_bytes_sum") ?? [])]).toEqual(["bot_ua"]);
     expect([...(rawSpec.only.get("total_bandwidth_bytes") ?? [])]).toEqual(["overview"]);
     expect([...(rawSpec.only.get("ip") ?? [])]).toEqual(["proxy"]);
-    expect([...(rawSpec.only.get("count") ?? [])]).toContain("dim_totals");
+    expect([...(rawSpec.only.get("requests") ?? [])]).toContain("dim_totals");
   });
 });
 
