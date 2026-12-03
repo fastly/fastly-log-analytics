@@ -605,14 +605,18 @@ def build_well_known_bots_matcher() -> Callable[[str], tuple[dict, ...]]:
         return _seed_matcher_fn
 
 
-def _get_bot_display_index(catalog: list[dict]) -> tuple[dict[str, str], list[tuple[str, str]]]:
+def _get_bot_display_index(
+    catalog: list[dict],
+) -> tuple[dict[str, str], list[tuple[str, str]], dict[str, dict[str, Any]], list[tuple[str, dict[str, Any]]]]:
     global _bot_display_index
     cat_id = id(catalog)
     cached = _bot_display_index
-    if cached is not None and cached[0] == cat_id:
-        return cached[1], cached[2]
+    if cached is not None and cached[0] == cat_id and len(cached) == 5:
+        return cached[1], cached[2], cached[3], cached[4]
     exact_map: dict[str, str] = {}
     substring_pairs: list[tuple[str, str]] = []
+    exact_entries: dict[str, dict[str, Any]] = {}
+    substring_entries: list[tuple[str, dict[str, Any]]] = []
     for entry in catalog:
         bot_id = entry.get("id", "")
         if not bot_id:
@@ -621,14 +625,45 @@ def _get_bot_display_index(catalog: list[dict]) -> tuple[dict[str, str], list[tu
         bid_low = bot_id.lower()
         if bid_low not in exact_map:
             exact_map[bid_low] = title
+            exact_entries[bid_low] = entry
         for alias in entry.get("aliases") or []:
             a_low = alias.lower()
             if a_low not in exact_map:
                 exact_map[a_low] = title
+                exact_entries[a_low] = entry
         for pat in (entry.get("pattern") or {}).get("accepted") or []:
-            substring_pairs.append((pat.lower(), title))
-    _bot_display_index = (cat_id, exact_map, substring_pairs)
-    return exact_map, substring_pairs
+            p_low = pat.lower()
+            substring_pairs.append((p_low, title))
+            substring_entries.append((p_low, entry))
+    _bot_display_index = (cat_id, exact_map, substring_pairs, exact_entries, substring_entries)
+    return exact_map, substring_pairs, exact_entries, substring_entries
+
+
+def resolve_bot_catalog_entry(token_or_ua: str | None) -> dict[str, Any] | None:
+    """Resolve an extracted bot UA token to a catalog entry when unambiguous."""
+    raw = (token_or_ua or "").strip()
+    if not raw:
+        return None
+    matcher = build_well_known_bots_matcher()
+    matches = (
+        matcher(raw)
+        or matcher(f"Mozilla/5.0 (compatible; {raw}/2.0)")
+        or matcher(f"Mozilla/5.0 (compatible; {raw}/1.0)")
+        or matcher(f"Mozilla/5.0 (compatible; {raw}/0.1)")
+        or matcher(f"{raw}/1.0")
+    )
+    if matches and isinstance(matches[0], dict):
+        return matches[0]
+    raw_low = raw.lower().strip("/._- ")
+    if raw_low:
+        _, _, exact_entries, substring_entries = _get_bot_display_index(load_well_known_bots_catalog())
+        if raw_low in exact_entries:
+            return exact_entries[raw_low]
+        if len(raw_low) >= 10 and "-" in raw_low:
+            for pat_low, entry in substring_entries:
+                if raw_low in pat_low:
+                    return entry
+    return None
 
 
 def resolve_bot_display_name(token_or_ua: str | None, default: str = "Other Bot") -> str:
@@ -655,7 +690,7 @@ def resolve_bot_display_name(token_or_ua: str | None, default: str = "Other Bot"
             return bot_id.replace("-", " ").title()
     raw_low = raw.lower().strip("/._- ")
     if raw_low:
-        exact_map, substring_pairs = _get_bot_display_index(load_well_known_bots_catalog())
+        exact_map, substring_pairs, _, _ = _get_bot_display_index(load_well_known_bots_catalog())
         if raw_low in exact_map:
             return exact_map[raw_low]
         for pat_low, title in substring_pairs:

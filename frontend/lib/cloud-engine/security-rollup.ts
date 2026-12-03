@@ -811,22 +811,8 @@ export async function securityAggregatesFromRollup(
   if (sections.has("proxies")) {
     if (!everyGroup(rollup, "proxy/sample")) return null;
     const { rows, exact } = proxySample(rollup);
-    const shaped = shapeSecurityProxiesFromRawRows(rows, maskIps);
-    const totalProxyRows = rollup.files.reduce((sum, { summary }) => sum + (summary.proxyTotalRows ?? 0), 0);
-    if (!exact && rows.length > 0 && totalProxyRows > rows.length) {
-      const scale = totalProxyRows / rows.length;
-      if (typeof shaped.tunnel_requests_count === "number") {
-        shaped.tunnel_requests_count = Math.round(shaped.tunnel_requests_count * scale);
-      }
-      if (Array.isArray(shaped.suspicious_isps)) {
-        shaped.suspicious_isps = shaped.suspicious_isps.map((isp) => ({
-          ...isp,
-          count: Math.round(isp.count * scale),
-        }));
-      }
-    }
-    Object.assign(out, shaped);
-    if (!exact) approximate.push("proxies");
+    if (!exact) return null;
+    Object.assign(out, shapeSecurityProxiesFromRawRows(rows, maskIps));
   }
 
   return {

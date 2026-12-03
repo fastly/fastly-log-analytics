@@ -84,18 +84,22 @@ export function stemsMatch(botStem: string, refStem: string): boolean {
   return botStem.length >= 3 && refStem.length >= 3 && (refStem.includes(botStem) || botStem.includes(refStem));
 }
 
-type DisplayIndex = { exact: Map<string, WellKnownBot> };
+type DisplayIndex = { exact: Map<string, WellKnownBot>; substringPairs: [string, WellKnownBot][] };
 
 function buildDisplayIndex(all: readonly WellKnownBot[]): DisplayIndex {
   const exact = new Map<string, WellKnownBot>();
+  const substringPairs: [string, WellKnownBot][] = [];
   for (const bot of all) {
     if (!bot.id) continue;
     for (const key of [bot.id, ...bot.aliases]) {
       const low = key.toLowerCase();
       if (!exact.has(low)) exact.set(low, bot);
     }
+    for (const pat of bot.patternTexts) {
+      substringPairs.push([pat.toLowerCase(), bot]);
+    }
   }
-  return { exact };
+  return { exact, substringPairs };
 }
 
 function resolveCatalogBot(all: readonly WellKnownBot[], index: () => DisplayIndex, token: string): WellKnownBot | null {
@@ -114,8 +118,13 @@ function resolveCatalogBot(all: readonly WellKnownBot[], index: () => DisplayInd
   }
   const rawLow = stripChars(raw.toLowerCase(), "/._- ");
   if (rawLow) {
-    const exactMatch = index().exact.get(rawLow);
+    const { exact, substringPairs } = index();
+    const exactMatch = exact.get(rawLow);
     if (exactMatch) return exactMatch;
+    if (rawLow.length >= 10 && rawLow.includes("-")) {
+      const subMatch = substringPairs.find(([patLow]) => patLow.includes(rawLow));
+      if (subMatch) return subMatch[1];
+    }
   }
   return null;
 }

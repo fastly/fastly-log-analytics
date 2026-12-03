@@ -1379,13 +1379,14 @@ export async function executeSecurityAggregates(
   if (sections.has("proxies")) {
     tasks.push(
       (async () => {
-        const { sql, params } = buildSecurityProxiesSql(req, availableColumns);
+        const { sql, params } = buildSecurityProxiesAggSql(req, availableColumns);
         const [rows] = await Promise.all([client.query(sql, params), loadAsnNames()]);
-        Object.assign(response, shapeSecurityProxiesFromRawRows(rows, maskIps));
-        if (rows.length >= 5000) {
-          response.truncated = true;
-          response._approx = true;
-          response._approx_note = "Proxy watchdog sampled at 5,000 raw rows.";
+        if (rows.some((r) => typeof r.kind === "string")) {
+          const proxiesAcc = createSecurityProxiesAcc();
+          mergeSecurityProxiesRows(proxiesAcc, rows, maskIps);
+          Object.assign(response, finalizeSecurityProxiesAcc(proxiesAcc));
+        } else {
+          Object.assign(response, shapeSecurityProxiesFromRawRows(rows, maskIps));
         }
       })(),
     );
@@ -1403,7 +1404,7 @@ type SecurityProxiesAcc = {
   wifiCount: number;
   directCount: number;
   ispCounts: Map<number | null, number>;
-  clientsByKey: Map<string, { item: SecurityActiveClientItem; rawIp: string }>;
+  clients: SecurityActiveClientItem[];
 };
 
 function createSecurityProxiesAcc(): SecurityProxiesAcc {
@@ -1415,7 +1416,7 @@ function createSecurityProxiesAcc(): SecurityProxiesAcc {
     wifiCount: 0,
     directCount: 0,
     ispCounts: new Map(),
-    clientsByKey: new Map(),
+    clients: [],
   };
 }
 
@@ -1532,18 +1533,17 @@ function buildSecurityProxiesAggSql(
     SELECT * FROM (
       SELECT
         'client'::VARCHAR, ip, asn, pop_raw, country, city,
-        ANY_VALUE(lat), ANY_VALUE(lon), ANY_VALUE(pop_lat), ANY_VALUE(pop_lon),
-        ROUND(MIN(rtt_min_us) / 1000.0, 2),
-        ROUND(ANY_VALUE(tcp_rtt_us) / 1000.0, 2),
-        MAX(distance_km),
-        BOOL_OR(impossible_dist), BOOL_OR(is_tunnel), BOOL_OR(is_med),
+        lat, lon, pop_lat, pop_lon,
+        ROUND(rtt_min_us / 1000.0, 2),
+        ROUND(tcp_rtt_us / 1000.0, 2),
+        distance_km,
+        impossible_dist, is_tunnel, is_med,
         0::BIGINT, 0::BIGINT, 0::BIGINT, 0::BIGINT
       FROM evaluated
       WHERE rtt_min_us IS NOT NULL AND (impossible_dist OR is_med)
-      GROUP BY ip, asn, pop_raw, country, city
       ORDER BY
-        CASE WHEN BOOL_OR(impossible_dist) OR BOOL_OR(is_tunnel) THEN 0 ELSE 1 END ASC,
-        MAX(distance_km) DESC NULLS LAST
+        CASE WHEN impossible_dist OR is_tunnel THEN 0 ELSE 1 END ASC,
+        distance_km DESC NULLS LAST
       LIMIT ${ACTIVE_CLIENTS_LIMIT}
     )
   `.trim();
@@ -1578,35 +1578,23 @@ function mergeSecurityProxiesRows(acc: SecurityProxiesAcc, rows: ReadonlyArray<R
       const riskLevel: "High" | "Medium" | "Low" =
         impossibleDist || isTunnel ? "High" : Boolean(r.is_med) ? "Medium" : "Low";
       const distanceKm = r.distance_km != null && Number.isFinite(toNum(r.distance_km, NaN)) ? toNum(r.distance_km) : null;
-      const key = `${rawIp}\0${asn ?? ""}\0${pop ?? ""}\0${country ?? ""}\0${city ?? ""}`;
-      const existing = acc.clientsByKey.get(key);
-      const rank = (lvl: "High" | "Medium" | "Low") => (lvl === "High" ? 0 : lvl === "Medium" ? 1 : 2);
-      if (
-        !existing ||
-        rank(riskLevel) < rank(existing.item.risk_level) ||
-        (rank(riskLevel) === rank(existing.item.risk_level) && (distanceKm ?? -1) > (existing.item.distance_km ?? -1))
-      ) {
-        acc.clientsByKey.set(key, {
-          rawIp,
-          item: {
-            ip: maskIpValue(rawIp, maskIps),
-            asn_name: asn !== null ? formatAsnLabel(asn) : "Unknown ISP",
-            rtt_min_ms: toNum(r.rtt_min_ms),
-            tcp_rtt_ms: r.tcp_rtt_ms != null && Number.isFinite(toNum(r.tcp_rtt_ms, NaN)) ? toNum(r.tcp_rtt_ms) : null,
-            distance_km: distanceKm,
-            pop,
-            client_lat: r.lat != null && Number.isFinite(toNum(r.lat, NaN)) ? roundTo(toNum(r.lat), 4) : null,
-            client_lon: r.lon != null && Number.isFinite(toNum(r.lon, NaN)) ? roundTo(toNum(r.lon), 4) : null,
-            pop_lat: toNum(r.pop_lat, 38.0),
-            pop_lon: toNum(r.pop_lon, -97.0),
-            impossible_distance: impossibleDist,
-            impossible_dist: impossibleDist,
-            risk_level: riskLevel,
-            country,
-            city,
-          },
-        });
-      }
+      acc.clients.push({
+        ip: maskIpValue(rawIp, maskIps),
+        asn_name: asn !== null ? formatAsnLabel(asn) : "Unknown ISP",
+        rtt_min_ms: toNum(r.rtt_min_ms),
+        tcp_rtt_ms: r.tcp_rtt_ms != null && Number.isFinite(toNum(r.tcp_rtt_ms, NaN)) ? toNum(r.tcp_rtt_ms) : null,
+        distance_km: distanceKm,
+        pop,
+        client_lat: r.lat != null && Number.isFinite(toNum(r.lat, NaN)) ? roundTo(toNum(r.lat), 4) : null,
+        client_lon: r.lon != null && Number.isFinite(toNum(r.lon, NaN)) ? roundTo(toNum(r.lon), 4) : null,
+        pop_lat: toNum(r.pop_lat, 38.0),
+        pop_lon: toNum(r.pop_lon, -97.0),
+        impossible_distance: impossibleDist,
+        impossible_dist: impossibleDist,
+        risk_level: riskLevel,
+        country,
+        city,
+      });
     }
   }
 }
@@ -1633,8 +1621,7 @@ function finalizeSecurityProxiesAcc(acc: SecurityProxiesAcc): SecurityProxiesDat
       count,
     }));
 
-  const clients = [...acc.clientsByKey.values()]
-    .map((v) => v.item)
+  const clients = [...acc.clients]
     .sort((a, b) => {
       const rank = (r: "High" | "Medium" | "Low") => (r === "High" ? 0 : r === "Medium" ? 1 : 2);
       const diff = rank(a.risk_level) - rank(b.risk_level);

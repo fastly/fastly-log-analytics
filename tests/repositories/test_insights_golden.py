@@ -42,6 +42,26 @@ def test_resolve_bot_display_name_and_efficiency_without_runtime_cache(tmp_path,
     by_name = {item["bot_name"]: item for item in summarize_bot_efficiency_rows(rows)}
     assert by_name["Google Crawler"]["referrals"] == 2 and by_name["Commoncrawl Crawler"]["referrals"] == 0
 
+    parity_rows = [
+        ("site", "", 10000, 10_000_000),
+        ("ua", "Googlebot", 3776, 5_750_000),
+        ("ua", "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)", 793, 950_000),
+        ("ua", "AdsBot-Google-Mobile", 3896, 5_930_000),
+        (
+            "ua",
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 9_1 like Mac OS X) AppleWebKit/601.1.46 (KHTML, like Gecko) Version/9.0 Mobile/13B143 Safari/601.1 (compatible; AdsBot-Google-Mobil",
+            3663,
+            5_630_000,
+        ),
+    ]
+    parity_by_name = summarize_bot_efficiency_rows(parity_rows)
+    assert len({r["bot_name"] for r in parity_by_name}) == len(parity_by_name)
+    by_n = {r["bot_name"]: r for r in parity_by_name}
+    assert by_n["Google Adsbot Mobile"]["category"] == "Google"
+    assert by_n["Google Adsbot Mobile"]["request_count"] == 7559
+    assert by_n["Google Crawler"]["category"] == "Google"
+    assert by_n["Google Crawler"]["request_count"] == 4569
+
 
 def test_repeated_patterns_processors_and_metadata():
     p = defs.repeated_patterns_processor

@@ -234,4 +234,29 @@ describe("summarizeBotEfficiencyRows deduplication and naming", () => {
       request_count: 3594,
     });
   });
+
+  it("canonicalizes truncated AdsBot-Google-Mobil and bare Googlebot identically to High-Scale without duplicate names", async () => {
+    const rows: [string, string, number, number][] = [
+      ["site", "", 10000, 10_000_000],
+      ["ua", "Googlebot", 3776, 5_750_000],
+      ["ua", "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)", 793, 950_000],
+      ["ua", "AdsBot-Google-Mobile", 3896, 5_930_000],
+      [
+        "ua",
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 9_1 like Mac OS X) AppleWebKit/601.1.46 (KHTML, like Gecko) Version/9.0 Mobile/13B143 Safari/601.1 (compatible; AdsBot-Google-Mobil",
+        3663,
+        5_630_000,
+      ],
+    ];
+    const result = await summarizeBotEfficiencyRows(rows);
+    expect(result.filter((r) => r.bot_name === "Adsbot Google Mobil")).toHaveLength(0);
+    expect(result.find((r) => r.bot_name === "Google Adsbot Mobile")).toMatchObject({
+      category: "Google",
+      request_count: 7559,
+    });
+    expect(result.find((r) => r.bot_name === "Google Crawler")).toMatchObject({
+      category: "Google",
+      request_count: 4569,
+    });
+  });
 });

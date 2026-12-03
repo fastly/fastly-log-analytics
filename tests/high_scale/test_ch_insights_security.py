@@ -376,6 +376,83 @@ def test_security_combined_ngwaf_falls_back_to_postgres_when_clickhouse_unenrich
     ]
 
 
+def test_security_combined_ngwaf_merges_partial_projection_with_req_id_and_missing_req_id_postgres() -> None:
+    def _handler(sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "/* hs_security:ngwaf_combined */" in sql:
+            return [
+                {"bucket_ts": 1_790_003_600, "bot_name": "AhrefsBot", "wk_name": "ahrefs", "bot_cat": "seo", "count": 5}
+            ]
+        if "/* hs_security:overview_5in1 */" in sql:
+            return [
+                {
+                    "bucket_ts": 1_790_000_000,
+                    "total_rows": 100,
+                    "tls_populated": 50,
+                    "ipv6_rows": 0,
+                    "unenriched_vb": 9,
+                    "h_map": {},
+                    "c_map": {},
+                    "p_map": {},
+                }
+            ]
+        if "/* hs_security:ngwaf_unenriched */" in sql:
+            return [
+                {"bucket_ts": 1_790_003_600, "waf_req_id": "wr-1", "cnt": 4},
+                {
+                    "bucket_ts": 1_790_000_000,
+                    "waf_req_id": "",
+                    "cnt": 5,
+                    "min_ts": "2026-09-21T14:00:00Z",
+                    "max_ts": "2026-09-21T14:59:59Z",
+                },
+            ]
+        return []
+
+    class _FakePgConn:
+        def execute(self, sql: str, _params: Any = None):
+            class _Cur:
+                def fetchall(self_inner):
+                    if "WHERE waf_req_id IN" in sql:
+                        return [("wr-1", "AhrefsBot", "seo", "ahrefs")]
+                    return [
+                        ("AhrefsBot", "seo", "ahrefs", "2026-09-21T14:13:20Z", None),
+                        ("AhrefsBot", "seo", "ahrefs", "2026-09-21T14:14:20Z", None),
+                        ("GoogleBot", "search", "google", "2026-09-21T14:15:20Z", None),
+                    ]
+
+            return _Cur()
+
+        def close(self) -> None:
+            pass
+
+    client = _FakeRealClickHouseClient(_handler)
+    req, _, _ = _sec_req()
+    start_s = "2026-09-21T13:00:00Z"
+    end_s = "2026-09-21T17:00:00Z"
+    with (
+        patch("backend.config.get_ngwaf_workspace_id", return_value="ws-ngwaf-test"),
+        patch("backend.core.metadata.base.get_pg_readonly_connection", return_value=_FakePgConn()),
+    ):
+        res = security.security_aggregates(
+            _service(client, "svc-ch-ngwaf-partial"),
+            req,
+            start_s,
+            end_s,
+            sections={"ngwaf_verified_bots", "ngwaf_verified_bots_ts", "req_size_dist", "fingerprint_coverage"},
+        )
+
+    dumped = res.model_dump()
+    assert dumped["ngwaf_verified_bots"] == [
+        {"bot_name": "AhrefsBot", "wellknown_bot_name": "ahrefs", "category": "seo", "request_count": 11},
+        {"bot_name": "GoogleBot", "wellknown_bot_name": "google", "category": "search", "request_count": 1},
+    ]
+    assert dumped["ngwaf_verified_bots_ts"] == [
+        {"time": "2026-09-21T14:00:00Z", "bot_name": "AhrefsBot", "count": 2},
+        {"time": "2026-09-21T14:00:00Z", "bot_name": "GoogleBot", "count": 1},
+        {"time": "2026-09-21T15:13:20Z", "bot_name": "AhrefsBot", "count": 9},
+    ]
+
+
 def test_network_bundle_forwards_filters_to_pop_health() -> None:
     from types import SimpleNamespace
 

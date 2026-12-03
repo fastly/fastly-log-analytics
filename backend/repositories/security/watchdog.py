@@ -179,6 +179,7 @@ def summarize_bot_efficiency_rows(
         load_well_known_bots_catalog,
         resolve_bot_display_name,
     )
+    from backend.utils.bot_sources.registry import resolve_bot_catalog_entry
 
     matcher = build_well_known_bots_matcher()
     catalog = load_well_known_bots_catalog() or []
@@ -212,6 +213,13 @@ def summarize_bot_efficiency_rows(
     for ua, cnt_i, bytes_i in ua_rows:
         matches = matcher(ua)
         matched_entry = matches[0] if matches else None
+        raw_tok: str | None = None
+        if not isinstance(matched_entry, dict):
+            m = _GENERIC_BOT_RE.search(ua.lower())
+            if not m:
+                continue
+            raw_tok = m.group(1)
+            matched_entry = resolve_bot_catalog_entry(raw_tok)
         if isinstance(matched_entry, dict):
             bot_id = matched_entry.get("id", "unknown")
             bot_name = bot_id.replace("-", " ").title()
@@ -220,10 +228,6 @@ def summarize_bot_efficiency_rows(
             vid = bot_id.split("-")[0].lower()
             stems = set(extract_entry_referral_stems(matched_entry)) | vendor_stems.get(vid, set())
         else:
-            m = _GENERIC_BOT_RE.search(ua.lower())
-            if not m:
-                continue
-            raw_tok = m.group(1)
             bot_id = raw_tok
             bot_name = resolve_bot_display_name(raw_tok, default="Other Bot")
             category = "General Bot"

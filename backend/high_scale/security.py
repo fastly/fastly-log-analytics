@@ -320,7 +320,9 @@ def _resolve_unenriched_ngwaf_bots(
 
     unenriched_sql = (
         f"SELECT intDiv(toUnixTimestamp(event_timestamp), {int(bucket_seconds)}) * {int(bucket_seconds)} AS bucket_ts, "
-        "custom_fields['waf_req_id'] AS waf_req_id, count() AS cnt "
+        "custom_fields['waf_req_id'] AS waf_req_id, count() AS cnt, "
+        "min(toUnixTimestamp(event_timestamp)) AS min_epoch, "
+        "max(toUnixTimestamp(event_timestamp)) AS max_epoch "
         "FROM request_facts WHERE __WHERE__ AND custom_fields['ngwaf_bot'] = '' "
         "AND position(custom_fields['waf_sig'], 'VERIFIED-BOT') > 0 "
         "GROUP BY bucket_ts, waf_req_id"
@@ -330,7 +332,8 @@ def _resolve_unenriched_ngwaf_bots(
         return bot_totals, bot_wk, bot_cat, []
 
     req_ids = sorted({str(r.get("waf_req_id") or "") for r in unenriched if r.get("waf_req_id")})
-    has_missing_req_id = any(not r.get("waf_req_id") for r in unenriched)
+    missing_rows = [r for r in unenriched if not r.get("waf_req_id")]
+    has_missing_req_id = bool(missing_rows)
 
     from backend.core.metadata import base as pg_connection
 
@@ -340,6 +343,7 @@ def _resolve_unenriched_ngwaf_bots(
         return bot_totals, bot_wk, bot_cat, []
 
     try:
+        resolved_req_ids: set[str] = set()
         if req_ids:
             bot_map: dict[str, tuple[str, str, str]] = {}
             chunk_size = 1000
@@ -361,6 +365,7 @@ def _resolve_unenriched_ngwaf_bots(
             for r in unenriched:
                 rid = str(r.get("waf_req_id") or "")
                 if rid and rid in bot_map:
+                    resolved_req_ids.add(rid)
                     bname, bcat, bwk = bot_map[rid]
                     cnt = int(r.get("cnt") or 0)
                     bts = int(r.get("bucket_ts") or 0)
@@ -371,18 +376,23 @@ def _resolve_unenriched_ngwaf_bots(
                         bot_cat[bname] = bcat
                     ts_buckets[(bts, bname)] += cnt
 
-        if (
-            not bot_totals
-            and has_missing_req_id
-            and not scope.filtered
-            and scope.start is not None
-            and scope.end is not None
-        ):
-            start_iso = scope.start.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-            end_pad_iso = (scope.end + timedelta(hours=2)).astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-            end_iso = scope.end.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        if has_missing_req_id and not scope.filtered and scope.start is not None and scope.end is not None:
+            missing_epochs = [
+                int(r[k]) for r in missing_rows for k in ("min_epoch", "max_epoch") if r.get(k) is not None
+            ]
+            q_start = (
+                max(scope.start, datetime.fromtimestamp(min(missing_epochs), tz=UTC)) if missing_epochs else scope.start
+            )
+            q_end = (
+                min(scope.end, datetime.fromtimestamp(max(missing_epochs) + 1, tz=UTC)) if missing_epochs else scope.end
+            )
+            if q_end <= q_start:
+                q_start, q_end = scope.start, scope.end
+            start_iso = q_start.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+            end_pad_iso = (q_end + timedelta(hours=2)).astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+            end_iso = q_end.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
             cur = pconn.execute(
-                "SELECT bot_name, category, wellknown_bot_name, COALESCE(event_timestamp, synced_at) AS ts_raw "
+                "SELECT bot_name, category, wellknown_bot_name, COALESCE(event_timestamp, synced_at) AS ts_raw, waf_req_id "
                 "FROM ngwaf_bots "
                 "WHERE bot_name IS NOT NULL AND bot_name != '' "
                 "AND (workspace_id = ? OR workspace_id IS NULL) "
@@ -393,6 +403,9 @@ def _resolve_unenriched_ngwaf_bots(
             start_epoch = int(scope.start.timestamp())
             end_epoch = max(start_epoch, int(scope.end.timestamp()) - 1)
             for row in cur.fetchall():
+                rid_pg = row.get("waf_req_id") if isinstance(row, Mapping) else (row[4] if len(row) > 4 else None)
+                if rid_pg and str(rid_pg) in resolved_req_ids:
+                    continue
                 bname = str((row["bot_name"] if isinstance(row, Mapping) else row[0]) or "")
                 if not bname:
                     continue
@@ -436,7 +449,7 @@ def _ngwaf_summary(service: HighScaleService, scope: _Scope, limit: int | None =
         f"FROM security_minute_dimensions WHERE {_NGWAF_PROJECTION_WHERE} GROUP BY bot_name ORDER BY request_count DESC{suffix}"
     )
     rows = _run(service, scope, "ngwaf_bots", sql)
-    if not rows and is_real_clickhouse_client(service.client):
+    if is_real_clickhouse_client(service.client):
         fb_totals, fb_wk, fb_cat, _ = _resolve_unenriched_ngwaf_bots(service, scope, 3600)
         if fb_totals:
             merged: dict[str, dict[str, Any]] = {str(r["bot_name"]): dict(r) for r in rows if r.get("bot_name")}
@@ -477,7 +490,7 @@ def _ngwaf_verified_bots_ts(service: HighScaleService, scope: _Scope, bucket_sec
         {"time": _sec_iso(r["bucket_ts"]), "bot_name": r["bot_name"], "count": int(r["count"])}
         for r in _run(service, scope, "ngwaf_verified_bots_ts", sql)
     ]
-    if not out and is_real_clickhouse_client(service.client):
+    if is_real_clickhouse_client(service.client):
         _, _, _, fb_ts = _resolve_unenriched_ngwaf_bots(service, scope, bucket_seconds)
         if fb_ts:
             counts: dict[tuple[str, str], int] = {(r["time"], str(r["bot_name"])): int(r["count"]) for r in out}
@@ -1202,7 +1215,6 @@ def security_aggregates(
             use_combined_ngwaf
             and use_combined_overview
             and unenriched_vb > 0
-            and not res.get("ngwaf_verified_bots")
             and is_real_clickhouse_client(service.client)
         ):
             fb_totals, fb_wk, fb_cat, fb_ts = trace.run(
@@ -1211,14 +1223,44 @@ def security_aggregates(
                 source="fact",
             )
             if fb_totals:
+                merged_totals: dict[str, int] = {}
+                merged_wk: dict[str, str] = {}
+                merged_cat: dict[str, str] = {}
+                for r in res.get("ngwaf_verified_bots") or []:
+                    bname = str(r.bot_name if hasattr(r, "bot_name") else r.get("bot_name") or "")
+                    if not bname:
+                        continue
+                    rc = int(r.request_count if hasattr(r, "request_count") else r.get("request_count") or 0)
+                    wk = str(
+                        (r.wellknown_bot_name if hasattr(r, "wellknown_bot_name") else r.get("wellknown_bot_name"))
+                        or ""
+                    )
+                    cat = str((r.category if hasattr(r, "category") else r.get("category")) or "")
+                    merged_totals[bname] = merged_totals.get(bname, 0) + rc
+                    if wk and bname not in merged_wk:
+                        merged_wk[bname] = wk
+                    if cat and bname not in merged_cat:
+                        merged_cat[bname] = cat
+                for name, total in fb_totals.items():
+                    merged_totals[name] = merged_totals.get(name, 0) + total
+                    if fb_wk.get(name) and name not in merged_wk:
+                        merged_wk[name] = fb_wk[name]
+                    if fb_cat.get(name) and name not in merged_cat:
+                        merged_cat[name] = fb_cat[name]
                 bots_rows = [
-                    shape_security_ngwaf_bot_row(name, fb_wk.get(name, ""), fb_cat.get(name, ""), total)
-                    for name, total in sorted(fb_totals.items(), key=lambda kv: kv[1], reverse=True)
+                    shape_security_ngwaf_bot_row(name, merged_wk.get(name, ""), merged_cat.get(name, ""), total)
+                    for name, total in sorted(merged_totals.items(), key=lambda kv: kv[1], reverse=True)
                 ]
-                ts_rows = [
-                    {"time": r["time"], "bot_name": str(r["bot_name"]), "count": int(r["count"])}
-                    for r in sorted(fb_ts, key=lambda r: (r["time"], str(r["bot_name"])))
-                ]
+                ts_counts: dict[tuple[str, str], int] = {}
+                for r in res.get("ngwaf_verified_bots_ts") or []:
+                    t = str(r.time if hasattr(r, "time") else r.get("time") or "")
+                    b = str(r.bot_name if hasattr(r, "bot_name") else r.get("bot_name") or "")
+                    c = int(r.count if hasattr(r, "count") else r.get("count") or 0)
+                    ts_counts[(t, b)] = ts_counts.get((t, b), 0) + c
+                for r in fb_ts:
+                    k = (str(r["time"]), str(r["bot_name"]))
+                    ts_counts[k] = ts_counts.get(k, 0) + int(r["count"])
+                ts_rows = [{"time": t, "bot_name": b, "count": c} for (t, b), c in sorted(ts_counts.items())]
                 res["ngwaf_verified_bots"] = bots_rows
                 res["ngwaf_verified_bots_ts"] = ts_rows
                 _populate_sec_memo_bundle(

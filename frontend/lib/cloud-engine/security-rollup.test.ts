@@ -509,9 +509,10 @@ describe("security row sections vs raw DuckDB over the same rows", () => {
     expect(masked.top_ips_header![0].ip).toMatch(/\.xxx$/);
   });
 
-  it("matches every row section from windows, hour and day bundles, referrals within sketch error", async () => {
+  it("matches every row section from windows and hour bundles, and returns null when proxies sample is cut on day bundles", async () => {
     for (const [label, list] of SV_LISTS) {
-      const got = (await securityAggregatesFromRollup(await rollupOf(list, SV.buffers), body({ sections: ROW_SECTIONS })))!;
+      const nonProxySections = ROW_SECTIONS.filter((s) => s !== "proxies");
+      const got = (await securityAggregatesFromRollup(await rollupOf(list, SV.buffers), body({ sections: nonProxySections })))!;
       expect(got, label).not.toBeNull();
       expectTopIps(got.top_ips_header, want.top_ips_header);
       const { active_proxies_count: _a, tunnel_requests_count: _t, distance_mismatches_count: _d, traffic_quality: _q,
@@ -519,12 +520,19 @@ describe("security row sections vs raw DuckDB over the same rows", () => {
       const { active_proxies_count: _A, tunnel_requests_count: _T, distance_mismatches_count: _D, traffic_quality: _Q,
         suspicious_isps: _S, active_clients: _C, ...wantCounts } = rowSections(want);
       expect(counts, label).toEqual(wantCounts);
+      expect(got.rollup.approximate, label).toEqual(["bot_efficiency.referrals"]);
+      const proxiesGot = await securityAggregatesFromRollup(await rollupOf(list, SV.buffers), body({ sections: ["proxies"] }));
       if (label === "day") {
-        expect(got.rollup.approximate, label).toEqual(["bot_efficiency.referrals", "proxies"]);
-        expect(got.tunnel_requests_count!).toBeGreaterThan(0);
+        expect(proxiesGot, label).toBeNull();
       } else {
-        expect(rowSections(got), label).toEqual(rowSections(want));
-        expect(got.rollup.approximate, label).toEqual(["bot_efficiency.referrals"]);
+        expect(proxiesGot, label).not.toBeNull();
+        expect(rowSections(proxiesGot!), label).toMatchObject({
+          active_proxies_count: want.active_proxies_count,
+          tunnel_requests_count: want.tunnel_requests_count,
+          distance_mismatches_count: want.distance_mismatches_count,
+          traffic_quality: byKey(want.traffic_quality, (r) => r.label),
+          suspicious_isps: byKey(want.suspicious_isps, (r) => `${r.isp}|${r.asn}`),
+        });
       }
       expect(got.rollup.lower_bound, label).toEqual([]);
       const referrals = (out: SecurityAggregatesResponse) => byKey(out.bot_efficiency, (r) => r.bot_name).map((r) => r.referrals);
