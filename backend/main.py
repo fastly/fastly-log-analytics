@@ -32,7 +32,6 @@ except Exception:
 
 import sys  # noqa: E402
 
-# ── Logging ───────────────────────────────────────────────────────────────────
 # Activate structlog before uvicorn sets up its own handlers; this owns the root
 # logger's handler set (stdlib calls are bridged through ProcessorFormatter), so
 # every app/cron/scheduler log line renders through the same chain with OTel
@@ -152,7 +151,6 @@ if share_admin.mock_idp_enabled():
 app.router.routes.extend(_root_system.router.routes)
 app.router._mark_routes_changed()
 
-# ── Static files (Next.js export) ────────────────────────────────────────────
 # When the Next.js app is built with STATIC_EXPORT=1, it outputs to frontend/out/.
 # Mount it here so FastAPI serves the frontend directly in production.
 # In development the Next.js dev server runs separately; this mount is a no-op.

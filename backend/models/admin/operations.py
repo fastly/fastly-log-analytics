@@ -63,8 +63,6 @@ class UsageLoggingUpdateBody(_BillingRatesMixin):
     retention_days: float | None = None
 
 
-# ── Wire-safe admin maintenance/config responses ───────────────────────────
-#
 # Same contract as the scoring read models (backend/models/analytics/sessions.py):
 # ``extra="allow"`` so undeclared/future producer keys pass through verbatim,
 # all-Optional fields so validation can never 500, and

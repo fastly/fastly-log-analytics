@@ -267,14 +267,12 @@ from backend.provision.orchestrator import (  # noqa: E402
     write_service_config,
 )
 
-# ────────────────────────────────────────────────────────────────────────────
 # Handler functions — driven directly by the unit tests; the typer
 # commands at the bottom call into these via a SimpleNamespace.
 # Patching contracts (the test file pokes ``backend.provision.cli.<name>``):
 #   perform_teardown, cleanup_local_data,
 #   update_logging_endpoint, write_service_config, validate_log_format,
 #   redeploy_cdn_vcl, find_service_by_name, fastly, ask, ask_yes, ask_int
-# ────────────────────────────────────────────────────────────────────────────
 
 
 def wizard(args) -> dict:
@@ -684,12 +682,6 @@ def handle_list_fields(args):
         print(
             f"  {f['id']:<20} {(f['group'] or '(core)'):<6} {f['sql_type']:<12} {f['typical_bytes']:>6}    {f['description'][:60]}"
         )
-
-
-# ────────────────────────────────────────────────────────────────────────────
-# Typer surface — each subcommand collects typed options, packs them
-# into a SimpleNamespace, and delegates to the matching handler.
-# ────────────────────────────────────────────────────────────────────────────
 
 
 def _validate_snapshot_interval_minutes(value: int | None) -> int | None:

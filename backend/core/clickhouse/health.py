@@ -159,9 +159,7 @@ def stop_clickhouse_observer() -> None:
         _observer._log_error("shutdown", exc)
 
 
-# ── Transactional Postgres manifest; never use the SQLite-shaped commit shim ──
-
-
+# Transactional Postgres manifest; never use the SQLite-shaped commit shim.
 def require_postgres() -> None:
     if not pg_connection.is_postgres():
         raise RuntimeError("ClickHouse prototype requires Postgres METADATA_DSN; SQLite is unsupported")

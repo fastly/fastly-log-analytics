@@ -273,7 +273,6 @@ export const useFilterStore = create<FilterState>((set, get) => ({
   },
 }))
 
-// ── PoP Geo Store ────────────────────────────────────────────────────────────
 // Module-singleton store for the PoP -> {city,region,country} map. Populated
 // once from the bootstrap response (see useBootstrap), read by <PopLabel> via
 // usePopGeoMap. A store (not the React Query cache) so PopLabel never needs a
@@ -371,7 +370,6 @@ export const useDebugStore = create<DebugState>()(
   )
 )
 
-// ── Session Role Store ───────────────────────────────────────────────────────
 // Mirrors the caller's canonical role as reported by /api/bootstrap. The
 // fail-closed initial value prevents client state from granting privileges
 // before the server claim resolves.

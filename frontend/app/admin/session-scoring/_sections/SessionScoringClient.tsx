@@ -240,7 +240,6 @@ export function SessionScoringClient() {
   const isAttached = configComposite.data?.status?.capture === 'attached'
   const attachedFieldsOff = isAttached && configComposite.data?.status?.scoring_fields_enabled === false
 
-  // ── Composite queries: collapse 10+ individual requests into 2 ──
   // Seed individual component cache keys synchronously inside queryFn BEFORE
   // returning so that when isLoading flips false and child cards mount, their
   // per-card query keys are already populated on the very first render frame

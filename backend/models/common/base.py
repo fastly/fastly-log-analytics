@@ -160,8 +160,6 @@ class ErrorEnvelope(BaseModel):
     detail: ErrorDetail
 
 
-# ── Default responses= mapping ────────────────────────────────────────────────
-#
 # Apply to every router via ``APIRouter(responses=DEFAULT_ERROR_RESPONSES)``
 # so the OpenAPI schema documents every error code the router tree actually
 # raises. Per-endpoint ``responses=`` keyword arguments still override these

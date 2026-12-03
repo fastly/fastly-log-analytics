@@ -758,8 +758,6 @@ mod tests {
         assert!(hex_decode("zzzz").is_err());
     }
 
-    // ── is_sustained_replay ──────────────────────────────────────────────────
-    //
     // The replay cache is a process-wide static shared across the whole test
     // binary, so each test uses a UNIQUE cookie string. Slot collisions only
     // ever cause probing (the `slot == h` check compares the full 64-bit
@@ -801,8 +799,6 @@ mod tests {
         }
     }
 
-    // ── update_state lifecycle tests ────────────────────────────────────────
-    //
     // These exercise the session-rotation rules in update_state without
     // touching the WASI runtime. The refactor that hoisted `now_secs` to
     // be a parameter (rather than reading SystemTime inside the function)

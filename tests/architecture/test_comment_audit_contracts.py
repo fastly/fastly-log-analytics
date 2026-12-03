@@ -108,6 +108,7 @@ _ADR_MENTION_RE = re.compile(r"\bADR-0?2[3-8]\b")
 _ADR_POINTER_RE = re.compile(r"^(#|//) (ADR-02[3-8]): (\S.*)$")
 _UNTRACKED_MARKER_RE = re.compile(r"(?i)\b(?:TODO|FIXME|HACK)\b|temporary workaround")
 _DEBT_TAG_RE = re.compile(r"^(#|//) DEBT\(([A-Za-z0-9_-]+)\): (\S.*)$")
+_BOX_DIVIDER_RE = re.compile(r"[─═━]{2,}")
 _HELM_COMMENT_RE = re.compile(r"\{\{/\*[\s\S]*?\*/\}\}")
 _XML_COMMENT_RE = re.compile(r"<!--[\s\S]*?-->")
 _CLOSING_DELIMS = frozenset({"}", "};", "},", ")", ");", "],", "]"})
@@ -528,6 +529,32 @@ def test_debt_and_marker_scanner_adversarial_cases(
     assert bool(untracked_errs) is expect_untracked
     assert bool(debt_errs) is expect_debt_err
     assert ids == expected_ids
+
+
+def test_no_box_drawing_section_divider_banners() -> None:
+    offenders = [
+        f"{rel_path}:{lineno}: {comment[:120]}"
+        for rel_path, lineno, comment in _scan_debt_auditable_comments()
+        if rel_path != ".env.example" and _BOX_DIVIDER_RE.search(comment)
+    ]
+    assert not offenders, "Box-drawing section-divider comment banners found:\n" + "\n".join(offenders)
+
+
+@pytest.mark.parametrize(
+    ("suffix", "source", "expect_banner"),
+    [
+        (".py", "# ── Section divider ──\nx = 1\n", True),
+        (".py", 'vcl = "# ── PASS 1: capture scorer response ──"\n', False),
+    ],
+)
+def test_box_drawing_banner_scanner_distinguishes_comments_from_literals(
+    suffix: str,
+    source: str,
+    expect_banner: bool,
+) -> None:
+    comments = _extract_comments_from_text(source, suffix)
+    has_banner = any(_BOX_DIVIDER_RE.search(comment) for _, comment in comments)
+    assert has_banner is expect_banner
 
 
 @pytest.mark.parametrize(

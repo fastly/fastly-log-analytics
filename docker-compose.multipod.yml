@@ -1,4 +1,3 @@
-# ─────────────────────────────────────────────────────────────────────────────
 # LOCAL-DEV TOPOLOGY ONLY — do not point real traffic at this file.
 #
 # Every published port below binds 127.0.0.1 on purpose: the multipod stack is
@@ -15,7 +14,6 @@
 # The app network uses a FIXED subnet (172.28.0.0/16) so the proxy-trust
 # envs below are pinned to the network Caddy actually egresses from rather
 # than a guess at Docker's default pool.
-# ─────────────────────────────────────────────────────────────────────────────
 networks:
   app-network:
     driver: bridge

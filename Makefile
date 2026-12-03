@@ -414,7 +414,6 @@ retry-guard:
 coalesce-guard:
 	bash scripts/check_no_inline_metric_coalesce.sh
 
-# ── Local multipod stack ──────────────────────────────────────────────────────
 # The local stack is BOTH compose files; omitting the observability one drops
 # Grafana/Prometheus/Tempo and their exporters.
 COMPOSE_STACK := -f docker-compose.multipod.yml -f docker-compose.observability.yml

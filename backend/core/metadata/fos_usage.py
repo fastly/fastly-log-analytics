@@ -47,7 +47,6 @@ def _is_hour_start(ts: str, hour_prefix: str) -> bool:
     )
 
 
-# ── Schema ────────────────────────────────────────────────────────────────────
 # SQLite-dialect table / index / trigger definitions; ``pg_schema`` rewrites them to
 # Postgres DDL (see the module docstring).
 

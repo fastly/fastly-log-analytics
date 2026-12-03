@@ -54,8 +54,6 @@ def _maybe_instrument_asgi(_app: FastAPI) -> None:
     FastAPIInstrumentor.instrument_app(_app, exclude_spans=["receive", "send"])
 
 
-# ── Middleware stack ──────────────────────────────────────────────────────────
-#
 # Declared order (outermost → innermost). Asserted at boot below via
 # assert_middleware_order(); a divergence crashes startup rather than
 # shipping a silently-broken request pipeline. See ADR-04 for the rationale

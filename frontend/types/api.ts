@@ -27,8 +27,6 @@ const CHART_METRICS: Record<ChartMetric, true> = {
 
 export const isChartMetric = (value: string): value is ChartMetric => Object.hasOwn(CHART_METRICS, value)
 
-// ── Wire-parity guards ────────────────────────────────────────────────────────
-//
 // The wire-safe backend response models (extra=allow + exclude_unset) generate
 // every field optional AND nullable, so several components keep deliberate
 // local row narrowings that encode what the producer actually always emits
@@ -173,8 +171,6 @@ export function buildFiltersPayload(filters: FilterPill[]): FiltersPayload {
   return payload
 }
 
-// ── Minimal Local Plotly Shapes (folded from plotly.ts) ──────────────────────
-//
 // react-plotly.js types `data` / `layout` / `config` as `unknown` and ships no plotly.js
 // typings; `plotly.js-cartesian-dist-min` has none either. These interfaces name the keys
 // this app actually reads or sets and leave every other Plotly attribute open through the
