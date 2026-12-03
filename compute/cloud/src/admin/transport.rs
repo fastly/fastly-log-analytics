@@ -726,6 +726,15 @@ impl<'a, R: Runtime> Context<'a, R> {
             .admin_get_fresh(key, &token)
             .map_err(|_| Error::new(503, "state_unavailable"))
     }
+    pub fn delete_confirmed(&self, key: &str) -> Result<(), Error> {
+        let token = self.confirmation_token()?;
+        self.charge()?;
+        self.runtime
+            .admin_delete_fresh(key, &token)
+            .map_err(|_| Error::new(503, "state_write_failed"))?;
+        self.writes.borrow_mut().remove(key);
+        Ok(())
+    }
     pub fn cas(&self, key: &str, generation: Option<&str>, value: &Value) -> Result<(), Error> {
         self.charge()?;
         let mut value = value.clone();

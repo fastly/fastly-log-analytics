@@ -464,6 +464,10 @@ impl Runtime for Platform {
         }
         self.adapter.paced_cas(key, generation, value)
     }
+    fn admin_delete_fresh(&self, key: &str, _token: &str) -> Result<(), String> {
+        self.adapter.cache_invalidate(key);
+        self.adapter.delete(key)
+    }
     fn admin_api(&self, request: ApiRequest<'_>) -> Result<admin::ApiResponse, String> {
         charge()?;
         self.api_attempts.fetch_add(1, Ordering::SeqCst);

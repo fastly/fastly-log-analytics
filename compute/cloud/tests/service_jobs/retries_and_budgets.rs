@@ -596,6 +596,46 @@ fn rejected_job_claim_releases_the_service_lease() {
 }
 
 #[test]
+fn wedged_expired_service_lease_is_cleared_while_recent_expired_lease_is_not() {
+    let platform = Platform::new();
+    let job = platform.provision()["job"].clone();
+    let step = format!("/api/admin/jobs/{}/step", job["id"].as_str().unwrap());
+    let now = platform.clock.load(Ordering::SeqCst);
+
+    // Seed a real lease at generation N, then poison the read caches with an older generation
+    // whose `expires_at` is only 30s old (within the 60s safety window): must fail 409, not delete.
+    assert!(platform
+        .adapter
+        .cas(
+            "reconcile_lock:fixtureService",
+            None,
+            &json!({"job_id":"old","fence":1,"expires_at":now - 30}),
+        )
+        .unwrap());
+    let stale_recent = platform.adapter.records()["reconcile_lock:fixtureService"].clone();
+    platform.adapter.delay_kv_visibility(2);
+    assert!(platform
+        .adapter
+        .cas(
+            "reconcile_lock:fixtureService",
+            Some(&stale_recent.generation),
+            &json!({"job_id":"other","fence":2,"expires_at":0}),
+        )
+        .unwrap());
+    platform
+        .adapter
+        .stale_kv_read("reconcile_lock:fixtureService", 2, Some(stale_recent));
+    let too_recent = platform.call("POST", &step, json!({}));
+    assert_eq!(too_recent.status, 409);
+
+    // Advance past 60s after expiry while both KV_GET and KV_CONFIRM still pin the stale expired
+    // generation: step() must clear the wedged lease and proceed.
+    platform.clock.store(now + 40, Ordering::SeqCst);
+    let healed = platform.call("POST", &step, json!({}));
+    assert_eq!(healed.status, 200);
+}
+
+#[test]
 fn mutation_attempt_limit_survives_intervening_readback_failures() {
     let platform = Platform::new();
     let mut job = platform.until(platform.provision()["job"].clone(), "apply");

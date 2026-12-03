@@ -2067,11 +2067,26 @@ fn step(context: &Context<'_, impl Runtime>, id: &str, retry: bool) -> Result<Va
         if err.code == "generation_conflict" {
             lease_record = context.get_confirmed(&lease_key)?;
             lease = acquire_lease(&lease_record)?;
-            context.cas(
+            if let Err(err2) = context.cas(
                 &lease_key,
                 lease_record.as_ref().map(|r| r.generation.as_str()),
                 &serialize(&lease)?,
-            )?;
+            ) {
+                let stale_expired_lease = err2.code == "generation_conflict"
+                    && lease_record.as_ref().is_some_and(|rec| {
+                        rec.value["expires_at"]
+                            .as_u64()
+                            .unwrap_or(0)
+                            .saturating_add(60)
+                            <= now
+                    });
+                if stale_expired_lease {
+                    context.delete_confirmed(&lease_key)?;
+                    context.cas(&lease_key, None, &serialize(&lease)?)?;
+                } else {
+                    return Err(err2);
+                }
+            }
         } else {
             return Err(err);
         }

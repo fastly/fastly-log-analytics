@@ -1068,6 +1068,50 @@ impl Runtime for FastlyRuntime {
         }
         Err("admin_state_write_failed".into())
     }
+    fn admin_delete_fresh(&self, key: &str, token: &str) -> Result<(), String> {
+        let store = self.required("kv_store_id")?;
+        let path = format!(
+            "/resources/stores/kv/{store}/keys/{}",
+            crate::admin::transport::encode_kv_key(key)
+        );
+        let rest_token = self.kv_rest_token().unwrap_or_else(|| token.to_owned());
+        self.budget.charge()?;
+        self.kv_ops.set(self.kv_ops.get().saturating_add(1));
+        let response = bounded_send_with_timeout(
+            Request::delete(format!("https://api.fastly.com{path}?force=true"))
+                .with_header("fastly-key", &rest_token)
+                .with_header("cache-control", "no-cache"),
+            "api_fastly",
+            STATE_CAS_TIMEOUT,
+        )?;
+        let status = response.get_status().as_u16();
+        if !(200..300).contains(&status) && status != 404 {
+            return Err(format!("admin_state_delete_failed_{status}"));
+        }
+        if let Some(kv) = &self.kv {
+            if self.budget.remaining() > 0 {
+                let _ = self.budget.charge();
+                self.kv_ops.set(self.kv_ops.get().saturating_add(1));
+                let _ = kv.delete(key);
+            }
+        }
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        self.admin_writes.borrow_mut().insert(key.into(), ts);
+        self.kv_core_cache_invalidate(key);
+        if Self::is_coordinated_kv_key(key) {
+            self.kv_coord_put(
+                key,
+                &KvCoordState {
+                    last_write_ms: ts,
+                    ..Default::default()
+                },
+            );
+        }
+        Ok(())
+    }
     fn admin_get_fresh(
         &self,
         key: &str,

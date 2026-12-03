@@ -175,6 +175,9 @@ pub trait Runtime: SetupStores {
     ) -> Result<bool, String> {
         Err("control_plane_unavailable".into())
     }
+    fn admin_delete_fresh(&self, _key: &str, _token: &str) -> Result<(), String> {
+        Err("control_plane_unavailable".into())
+    }
     fn admin_api(
         &self,
         _request: crate::admin::ApiRequest<'_>,
