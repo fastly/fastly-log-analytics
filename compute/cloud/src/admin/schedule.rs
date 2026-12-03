@@ -431,6 +431,17 @@ fn bundle_catchup_yields(jobs: &Jobs, now: u64) -> bool {
             .is_some_and(|last| now < last.saturating_add(MAINT_INTERVAL_S))
 }
 
+fn compact_catchup_yields(jobs: &Jobs, now: u64) -> bool {
+    jobs.ingest.more_pending
+        && match jobs.compact.last_run {
+            Some(last) => now < last.saturating_add(COMPACT_INTERVAL_S),
+            None => jobs
+                .ingest
+                .last_productive
+                .is_none_or(|prod| now < prod.saturating_add(COMPACT_INTERVAL_S)),
+        }
+}
+
 pub fn due(mirror: &Mirror, now: u64) -> Due {
     if !mirror.configured {
         return Due::default();
@@ -462,7 +473,7 @@ pub fn due(mirror: &Mirror, now: u64) -> Due {
                 jobs.rum.more_pending
                     || jobs.rum.success_period(mirror.rum_log_period_s) < Some(*ready)
             }),
-        compact: mirror.compaction && !jobs.ingest.more_pending && now >= compact_at(jobs),
+        compact: mirror.compaction && !compact_catchup_yields(jobs, now) && now >= compact_at(jobs),
     }
 }
 
@@ -488,6 +499,11 @@ pub fn compact_at(jobs: &Jobs) -> u64 {
     // backlog the catch-up cadence would take ingest's budget; it waits its interval instead.
     if jobs.compact.more_pending && !jobs.ingest.more_pending {
         jobs.compact.retry_after
+    } else if jobs.ingest.more_pending && jobs.compact.last_run.is_none() {
+        jobs.ingest
+            .last_productive
+            .map_or(u64::MAX, |prod| prod.saturating_add(COMPACT_INTERVAL_S))
+            .max(jobs.compact.retry_after)
     } else {
         jobs.compact
             .last_run
@@ -929,6 +945,23 @@ mod tests {
         assert!(!due(&mirror, now).compact);
         mirror.jobs.ingest.more_pending = false;
         assert!(due(&mirror, now).compact);
+
+        mirror.jobs.ingest.more_pending = true;
+        mirror.jobs.compact = JobState {
+            last_run: Some(now - COMPACT_CATCHUP_S),
+            more_pending: true,
+            retry_after: now,
+            ..Default::default()
+        };
+        assert!(!due(&mirror, now).compact);
+
+        let past_interval = now - COMPACT_CATCHUP_S + COMPACT_INTERVAL_S;
+        assert!(due(&mirror, past_interval).compact);
+
+        mirror.jobs.compact.last_run = None;
+        mirror.jobs.ingest.last_productive = Some(now);
+        assert!(!due(&mirror, now + COMPACT_INTERVAL_S - 1).compact);
+        assert!(due(&mirror, now + COMPACT_INTERVAL_S).compact);
     }
 
     #[test]
@@ -976,6 +1009,18 @@ mod tests {
         record.mirror.jobs.ingest.more_pending = true;
         assert!(tick_wake_at(&record) <= base);
         assert!(tick_wanted(&record, base));
+
+        // Sustaining ingest backlog with compaction waits COMPACT_INTERVAL_S without starving.
+        record.mirror.compaction = true;
+        record.mirror.jobs.ingest.last_productive = Some(base);
+        record.mirror.jobs.ingest.retry_after = base + 120;
+        record.mirror.jobs.maint.last_run = Some(base);
+        record.mirror.jobs.maint.retry_after = base + 120;
+        record.refreshed_at = base + 120;
+        let compact_wake = tick_wake_at(&record);
+        assert_eq!(compact_wake, base + COMPACT_INTERVAL_S);
+        assert!(!tick_wanted(&record, compact_wake - 1));
+        assert!(tick_wanted(&record, compact_wake));
     }
 
     #[test]

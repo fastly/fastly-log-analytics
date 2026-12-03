@@ -1226,11 +1226,24 @@ fn compact_stage<R: Runtime>(
 /// and commits in the next, which writes the state once.
 const MAX_COMPACT_PASSES: u32 = 8;
 /// The wall time request compaction leaves for RUM compaction when a RUM table is due.
-const RUM_COMPACT_RESERVE: Duration = Duration::from_secs(15);
+const RUM_COMPACT_RESERVE: Duration = Duration::from_secs(5);
 /// A further pass starts only with this much of the stage's wall time left.
 const MIN_COMPACT_PASS_WALL: Duration = Duration::from_secs(5);
 /// How long past a pass's own wall budget the stage waits for its reply (the old 40 s/45 s gap).
 const COMPACT_REPLY_MARGIN: Duration = Duration::from_secs(5);
+
+fn pass_is_last(
+    runtime: &impl Runtime,
+    started: Instant,
+    reserve: Duration,
+    passes: u32,
+    limit: u32,
+) -> bool {
+    let left = crate::ingest::storage::WALL_STOP
+        .saturating_sub(runtime.admin_elapsed(started))
+        .saturating_sub(reserve);
+    passes >= limit.min(MAX_COMPACT_PASSES) || !enough(runtime, 2) || left < Duration::from_secs(9)
+}
 
 /// Merges small request window files when the service's `compaction` setting asks for it,
 /// chaining worker passes while the stage has calls and wall time and the last pass progressed.
@@ -1396,28 +1409,33 @@ impl PassChain {
         let runtime = store.runtime;
         let maintenance = self.row.kind;
         let mut pass = 0u32;
+        let mut handed_off = false;
         loop {
             let left = crate::ingest::storage::WALL_STOP
                 .saturating_sub(runtime.admin_elapsed(store.started))
                 .saturating_sub(reserve);
+            let min_wall = if handed_off {
+                Duration::from_secs(3)
+            } else {
+                MIN_COMPACT_PASS_WALL
+            };
             if self.passes >= limit
                 || self.passes > 0
-                    && (self.passes >= MAX_COMPACT_PASSES
-                        || left < MIN_COMPACT_PASS_WALL
-                        || !enough(runtime, 1))
+                    && (self.passes >= MAX_COMPACT_PASSES || left < min_wall || !enough(runtime, 1))
             {
                 break;
             }
-            let wall = left.max(MIN_COMPACT_PASS_WALL);
+            let wall = left.max(min_wall);
             pass += 1;
             self.passes += 1;
+            let is_last = pass_is_last(runtime, store.started, reserve, self.passes, limit);
             let mut body = json!({
                 "maintenance": maintenance,
                 "service": store.service,
                 "wall_ms": wall.as_millis() as u64,
                 "turn": turn,
                 "pass": pass,
-                "last": self.passes >= limit.min(MAX_COMPACT_PASSES),
+                "last": is_last,
             });
             if let Some(table) = table {
                 body["table"] = table.into();
@@ -1493,6 +1511,7 @@ impl PassChain {
             if done || blocked {
                 break;
             }
+            handed_off = !is_last;
         }
     }
 
@@ -2114,5 +2133,26 @@ mod tests {
             more_pending: true,
             ..Default::default()
         }));
+    }
+
+    #[test]
+    fn pass_chain_marks_last_true_when_remaining_wall_is_below_two_pass_threshold() {
+        let rt = TestRt::default();
+        let started = Instant::now() - (crate::ingest::storage::WALL_STOP - Duration::from_secs(7));
+        assert!(pass_is_last(
+            &rt,
+            started,
+            Duration::ZERO,
+            1,
+            MAX_COMPACT_PASSES
+        ));
+        let roomy = Instant::now();
+        assert!(!pass_is_last(
+            &rt,
+            roomy,
+            Duration::ZERO,
+            1,
+            MAX_COMPACT_PASSES
+        ));
     }
 }

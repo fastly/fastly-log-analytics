@@ -3063,6 +3063,14 @@ mod request_compaction {
                 .collect::<Vec<_>>(),
             vec![odd]
         );
+        let active_rows: usize = active
+            .iter()
+            .filter(|key| ingest::parse_processed(key).is_none())
+            .map(|k| column(&fake.bucket.borrow()[k], "ip").len())
+            .sum();
+        assert_eq!(active_rows, 6);
+        fake.now.set(fake.now.get() + DELETE_GRACE_S + 1);
+        run(&fake, TARGET);
         let rows: usize = compacts(&fake)
             .iter()
             .map(|k| column(&fake.bucket.borrow()[k], "ip").len())
@@ -3964,6 +3972,101 @@ mod request_compaction {
         }
         assert!(fake.bucket.borrow().contains_key(&day_compacts[0]));
         assert!(fake.bucket.borrow().contains_key(&open_day_compacts[0]));
+    }
+
+    #[test]
+    fn schema_mismatch_at_deploy_boundary_never_cascades_skips_across_new_windows() {
+        let fake_a = Fake::new(NOW);
+        let old_0 = odd_window(&fake_a, HOUR, &[vec![1, 2]]);
+        for i in 1..=3 {
+            window(&fake_a, HOUR + i * 60, &["198.51.100.1"]);
+        }
+        finish(&fake_a, TARGET);
+        let state_a = fake_a.kv.borrow()[compaction::STATE_KEY].1.clone();
+        assert_eq!(
+            state_a["skip"],
+            json!([old_0]),
+            "only the lone incompatible V1 file may be skipped, never V2 windows"
+        );
+        let query = format!("from={}&to={}", iso_url(HOUR), iso_url(HOUR + 3600));
+        let active_a = catalog_keys(&fake_a, &query).1;
+        assert_eq!(active_a.len(), 2, "{active_a:?}");
+        assert!(active_a.iter().any(|k| k.contains("-c3-n3-")));
+
+        let fake_b = Fake::new(NOW);
+        odd_window(&fake_b, HOUR, &[vec![1]]);
+        odd_window(&fake_b, HOUR + 60, &[vec![2]]);
+        window(&fake_b, HOUR + 120, &["198.51.100.2"]);
+        window(&fake_b, HOUR + 180, &["198.51.100.3"]);
+        for _ in 0..16 {
+            let r = run(&fake_b, TARGET);
+            assert!(r.errors.is_empty(), "{:?}", r.errors);
+            if !r.more_pending {
+                break;
+            }
+        }
+        let state_b = fake_b.kv.borrow()[compaction::STATE_KEY].1.clone();
+        assert!(
+            state_b["skip"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|k| !k.as_str().unwrap_or_default().contains("/window=")),
+            "2 V1 + 2 V2 must split cleanly into 2 compacts with zero raw windows skipped: {state_b:?}"
+        );
+        let active_b = catalog_keys(&fake_b, &query).1;
+        assert_eq!(active_b.len(), 2, "{active_b:?}");
+        assert!(active_b.iter().all(|k| k.contains("-c2-n2-")));
+    }
+
+    #[test]
+    fn multi_compact_pass_retains_catalog_objects_without_redundant_discovery() {
+        let fake = Fake::new(NOW);
+        let h0 = HOUR - 2 * 3600;
+        let h1 = HOUR - 3600;
+        for i in 0..2 {
+            window(&fake, h0 + i * 60, &["198.51.100.1", "198.51.100.2"]);
+        }
+        for i in 0..2 {
+            window(&fake, h1 + i * 60, &["198.51.100.3", "198.51.100.4"]);
+        }
+        let first = run(&fake, TARGET);
+        assert!(first.errors.is_empty(), "{:?}", first.errors);
+        assert_eq!(first.compacts, 1, "{first:?}");
+        assert!(first.more_pending);
+        let state_after_first: compaction::State =
+            serde_json::from_value(fake.kv.borrow()[compaction::STATE_KEY].1.clone()).unwrap();
+        assert_eq!(state_after_first.catalog_objects.len(), 3);
+
+        let catalog_reads = || {
+            let direct = fake
+                .fos_gets
+                .borrow()
+                .iter()
+                .filter(|k| k.contains("/catalog/"))
+                .count();
+            let batch: usize = fake
+                .fos_rounds
+                .borrow()
+                .iter()
+                .map(|r| r.iter().filter(|k| k.contains("/catalog/")).count())
+                .sum();
+            direct + batch
+        };
+        let reads_before_second = catalog_reads();
+
+        let second = run(&fake, TARGET);
+        assert!(second.errors.is_empty(), "{:?}", second.errors);
+        assert_eq!(second.compacts, 1, "{second:?}");
+        assert_eq!(
+            catalog_reads(),
+            reads_before_second,
+            "second pass must compact retained catalog_objects without re-walking discovery"
+        );
+        let state: compaction::State =
+            serde_json::from_value(fake.kv.borrow()[compaction::STATE_KEY].1.clone()).unwrap();
+        assert!(state.catalog_objects.is_empty());
+        assert!(state.job.is_none());
     }
 }
 

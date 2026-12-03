@@ -32,6 +32,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
+pub const STATE_EPOCH: u8 = 1;
 pub const STATE_KEY: &str = "ingest:compact_state";
 pub const RUM_TABLES: [&str; 2] = [super::rum::ERRORS, super::rum::VITALS];
 /// The state record of each of [`RUM_TABLES`], in the same order.
@@ -54,7 +55,7 @@ pub const MAX_SOURCE_BYTES: u64 = 16 * 1024 * 1024;
 /// while remaining well above 1 MiB.
 pub const MAX_COMPACT_BYTES: u64 = 3 * 1024 * 1024;
 /// Caps closed day-level Parquet compact output to bound single-execution source reads.
-pub const MAX_DAY_COMPACT_BYTES: u64 = MAX_EXECUTION_SOURCE_BYTES;
+pub const MAX_DAY_COMPACT_BYTES: u64 = PART_BYTES as u64;
 /// Keeps a compact's sources within the `/api/file` key limit (`api::MAX_KEY_BYTES`).
 pub const MAX_SOURCES: usize = 32;
 /// A window this recently written may belong to a plan that is later abandoned.
@@ -346,8 +347,18 @@ pub struct Upload {
     pub id: String,
 }
 
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct State {
+    #[serde(default)]
+    pub state_epoch: u8,
     /// RUM: the hour a scan starting afresh lists from (all retained hours when unset).
     pub next_hour: Option<i64>,
     #[serde(default)]
@@ -418,6 +429,10 @@ pub struct State {
     /// RUM: earliest timestamp at which skipped/open-hour files seen during scanning may become eligible.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rum_recheck_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub heap_byte_limit: u64,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub split_sources_once: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -477,6 +492,8 @@ struct Run<'s, 'a, R: Runtime> {
     restore_vcpu: u64,
     /// RUM: `ingest:rum:watermark` generation read at the start of this pass.
     rum_watermark_gen: Option<String>,
+    /// Request: `ingest:watermark` catalog generation read at the start of this pass.
+    watermark_gen: Option<u64>,
 }
 
 /// One bounded compaction pass: abort a stale upload, delete sources past the grace, then merge
@@ -614,6 +631,10 @@ fn compact_pass_inner<R: Runtime>(
     };
     // [`VCPU_STOP_MS`] bounds the pass's own work. Live workers have spent 45-60 ms on startup
     // and these state reads by now, so counting from the execution start admits nothing.
+    let watermark_gen = watermark
+        .as_ref()
+        .and_then(|r| super::catalog::head(&r.value).ok())
+        .map(|h| h.generation);
     let store = &Store {
         runtime,
         service: store.service,
@@ -642,6 +663,7 @@ fn compact_pass_inner<R: Runtime>(
         bump: false,
         restore_vcpu: 0,
         rum_watermark_gen,
+        watermark_gen,
     };
     // Only the final state write sets a handoff, so a stale read can't show one meant for this
     // pass: an earlier pass's handoff names an earlier pass.
@@ -660,8 +682,9 @@ fn compact_pass_inner<R: Runtime>(
         return Ok(run.report);
     }
     run.state.handoff = None;
+    let lease_secs = if turn.is_some() { 35 } else { 70 };
     if !handed {
-        run.state.lease_until = now.saturating_add(70);
+        run.state.lease_until = now.saturating_add(lease_secs);
         match run.save() {
             Err(error)
                 if error == "compact_state_conflict"
@@ -694,6 +717,16 @@ fn compact_pass_inner<R: Runtime>(
         }
     }
     run.drain();
+    if !rum && run.state.state_epoch < STATE_EPOCH {
+        if run.state.clean_target == Some(MAX_COMPACT_BYTES) {
+            run.state.group_limit = 0;
+            run.state.skip.retain(|key| !key.contains("/window="));
+            run.state.clean_days.clear();
+            run.state.clean_hours.clear();
+        }
+        run.state.state_epoch = STATE_EPOCH;
+        run.changed = true;
+    }
     // An in-flight ingest plan does not block a new job: compaction reads only committed
     // catalog files and publishes by watermark CAS, and the plan's commit re-reads the watermark
     // (or retries on `source_index_base_mismatch`), so both publications land.
@@ -730,61 +763,139 @@ fn compact_pass_inner<R: Runtime>(
         run.finish_job();
         run.changed = true;
     } else if run.bump {
-        let committed = match commit_watermark(store, watermark, &mut pending, tail + 2) {
-            Ok(new) => {
-                if new {
-                    run.report
-                        .created_files
-                        .extend(pending.iter().map(|q| CompactedFile {
-                            key: q.compact.clone(),
-                            bytes: q.output_bytes(),
-                            at: q.at,
-                        }));
-                } else {
+        let (committed, new_catalog_gen) =
+            match commit_watermark(store, watermark, &mut pending, tail + 2) {
+                Ok((new, committed_gen)) => {
+                    if new {
+                        run.report
+                            .created_files
+                            .extend(pending.iter().map(|q| CompactedFile {
+                                key: q.compact.clone(),
+                                bytes: q.output_bytes(),
+                                at: q.at,
+                            }));
+                    } else {
+                        run.report.compacts = 0;
+                        run.report.sources = 0;
+                        run.report.rows = 0;
+                    }
+                    (true, committed_gen)
+                }
+                Err(error) if error == "catalog_prepare_pending" => {
+                    run.report.more_pending = true;
                     run.report.compacts = 0;
                     run.report.sources = 0;
                     run.report.rows = 0;
+                    (false, None)
                 }
-                true
-            }
-            Err(error) if error == "catalog_prepare_pending" => {
-                run.report.more_pending = true;
-                run.report.compacts = 0;
-                run.report.sources = 0;
-                run.report.rows = 0;
-                false
-            }
-            Err(error) if error == "catalog_replacement_not_active" => {
-                run.report.errors.push(error);
-                run.report.compacts = 0;
-                run.report.sources = 0;
-                run.report.rows = 0;
-                if let Some(job) = run.state.job.take() {
-                    if let Some(key) = job.checkpoint {
-                        run.state.work_cleanup.push(key);
+                Err(error) if error == "catalog_replacement_not_active" => {
+                    run.report.errors.push(error);
+                    run.report.compacts = 0;
+                    run.report.sources = 0;
+                    run.report.rows = 0;
+                    if let Some(job) = run.state.job.take() {
+                        if let Some(key) = job.checkpoint {
+                            run.state.work_cleanup.push(key);
+                        }
+                        if let Some(copying) = job.copying {
+                            run.state.work_cleanup.push(copying.footer);
+                        }
                     }
-                    if let Some(copying) = job.copying {
-                        run.state.work_cleanup.push(copying.footer);
-                    }
-                }
-                // Fail closed: only queue uncommitted `pending` compacts when proven absent from the active catalog.
-                if run.remaining() > run.tail + 1 {
-                    if let Ok(Some(current)) = runtime.admin_get(WATERMARK_KEY) {
-                        for queued in &pending {
-                            if matches!(
-                                super::catalog::is_file_published(
-                                    store,
-                                    &current.value,
-                                    &queued.compact,
-                                    run.tail,
-                                ),
-                                Ok(false)
-                            ) {
-                                run.state.work_cleanup.push(queued.compact.clone());
+                    // Fail closed: only queue uncommitted `pending` compacts when proven absent from the active catalog.
+                    if run.remaining() > run.tail + 1 {
+                        if let Ok(Some(current)) = runtime.admin_get(WATERMARK_KEY) {
+                            for queued in &pending {
+                                if matches!(
+                                    super::catalog::is_file_published(
+                                        store,
+                                        &current.value,
+                                        &queued.compact,
+                                        run.tail,
+                                    ),
+                                    Ok(false)
+                                ) {
+                                    run.state.work_cleanup.push(queued.compact.clone());
+                                }
                             }
                         }
                     }
+                    run.state.catalog_objects.clear();
+                    run.state.catalog_carry.clear();
+                    run.state.catalog_cursor = None;
+                    run.state.catalog_to = None;
+                    run.state.catalog_completed_hours.clear();
+                    run.state.catalog_open_hour = None;
+                    run.state.catalog_open_day = None;
+                    run.state.catalog_day_keys.clear();
+                    run.report.more_pending = true;
+                    (false, None)
                 }
+                // Ingest publishes to the same watermark several times a second, so losing both
+                // CAS attempts is contention: save the finished job and let the next pass commit it.
+                Err(error) if error == "compact_watermark_conflict" => {
+                    run.state.lease_until = 0;
+                    run.state.handoff = None;
+                    if run.changed && run.remaining() > run.tail {
+                        let value = serde_json::to_value(&run.state).map_err(|e| e.to_string())?;
+                        if serde_json::to_vec(&value).map_err(|e| e.to_string())?.len()
+                            > MAX_STATE_BYTES
+                        {
+                            return Err("compact_state_limit".into());
+                        }
+                        match run.write(&value, false) {
+                            Err(error) if error == STATE_BUDGET || error == STATE_LAG => {}
+                            result => result?,
+                        }
+                    }
+                    run.report.compacts = 0;
+                    run.report.sources = 0;
+                    run.report.rows = 0;
+                    run.report.more_pending = true;
+                    run.report.stopped = Some("watermark_conflict".into());
+                    return Ok(run.report);
+                }
+                Err(error) => return Err(error),
+            };
+        if committed {
+            let replaced_keys: BTreeSet<&str> = pending
+                .iter()
+                .flat_map(|q| q.keys.iter().map(String::as_str))
+                .collect();
+            run.state
+                .catalog_objects
+                .retain(|object| !replaced_keys.contains(object.key.as_str()));
+            run.state
+                .catalog_carry
+                .retain(|object| !replaced_keys.contains(object.key.as_str()));
+            for queued in &pending {
+                if super::catalog::is_day_compact(&queued.compact) {
+                    if let Some((start, _)) = super::catalog::file_bounds(&queued.compact) {
+                        let day = day_start(start);
+                        run.state.catalog_day_keys.remove(&day);
+                        run.state.clean_days.remove(&day);
+                    }
+                } else if let Some(hour) = file_hour(&queued.compact) {
+                    run.state.catalog_completed_hours.remove(&hour);
+                    run.state.clean_hours.remove(&hour);
+                    let day = day_start(hour);
+                    run.state.catalog_day_keys.remove(&day);
+                    run.state.clean_days.remove(&day);
+                }
+            }
+            let head_unchanged =
+                run.watermark_gen.is_some() && run.state.catalog_generation == run.watermark_gen;
+            let more_in_walk =
+                !run.state.catalog_objects.is_empty() || run.state.catalog_cursor.is_some();
+            if head_unchanged && more_in_walk {
+                for queued in &pending {
+                    run.state.catalog_objects.push(Object {
+                        key: queued.compact.clone(),
+                        size: queued.output_bytes(),
+                        last_modified: Some(super::rfc3339(queued.at as i64)),
+                    });
+                }
+                run.state.catalog_generation = new_catalog_gen;
+            } else {
                 run.state.catalog_objects.clear();
                 run.state.catalog_carry.clear();
                 run.state.catalog_cursor = None;
@@ -793,47 +904,9 @@ fn compact_pass_inner<R: Runtime>(
                 run.state.catalog_open_hour = None;
                 run.state.catalog_open_day = None;
                 run.state.catalog_day_keys.clear();
-                run.report.more_pending = true;
-                false
+                run.state.catalog_generation = None;
             }
-            // Ingest publishes to the same watermark several times a second, so losing both
-            // CAS attempts is contention: save the finished job and let the next pass commit it.
-            Err(error) if error == "compact_watermark_conflict" => {
-                run.state.lease_until = 0;
-                run.state.handoff = None;
-                if run.changed && run.remaining() > run.tail {
-                    let value = serde_json::to_value(&run.state).map_err(|e| e.to_string())?;
-                    if serde_json::to_vec(&value).map_err(|e| e.to_string())?.len()
-                        > MAX_STATE_BYTES
-                    {
-                        return Err("compact_state_limit".into());
-                    }
-                    match run.write(&value, false) {
-                        Err(error) if error == STATE_BUDGET || error == STATE_LAG => {}
-                        result => result?,
-                    }
-                }
-                run.report.compacts = 0;
-                run.report.sources = 0;
-                run.report.rows = 0;
-                run.report.more_pending = true;
-                run.report.stopped = Some("watermark_conflict".into());
-                return Ok(run.report);
-            }
-            Err(error) => return Err(error),
-        };
-        if committed {
             run.state.queue.extend(pending);
-            run.state.catalog_objects.clear();
-            run.state.catalog_carry.clear();
-            run.state.catalog_cursor = None;
-            run.state.catalog_to = None;
-            run.state.catalog_completed_hours.clear();
-            run.state.catalog_open_hour = None;
-            run.state.catalog_open_day = None;
-            run.state.catalog_day_keys.clear();
-        }
-        if committed {
             run.finish_job();
         }
         run.changed = true;
@@ -948,7 +1021,7 @@ fn commit_watermark<R: Runtime>(
     mut watermark: Option<crate::admin::Record>,
     pending: &mut [Queued],
     reserve: u32,
-) -> Result<bool, String> {
+) -> Result<(bool, Option<u64>), String> {
     let runtime = store.runtime;
     for _ in 0..2 {
         let prev = watermark.as_ref().map(|r| &r.value);
@@ -969,7 +1042,7 @@ fn commit_watermark<R: Runtime>(
                 for queued in pending.iter_mut() {
                     queued.at = receipt.at;
                 }
-                return Ok(false);
+                return Ok((false, Some(catalog.generation)));
             }
         }
         let value = bump_manifest_gen(
@@ -1004,6 +1077,7 @@ fn commit_watermark<R: Runtime>(
             &replaces,
             reserve,
         )?;
+        let committed_gen = value["catalog"]["generation"].as_u64();
         let generation = watermark.as_ref().map(|r| r.generation.as_str());
         if runtime.admin_cas(WATERMARK_KEY, generation, &value)? {
             let at = value["catalog"]["last_compaction"]["at"]
@@ -1012,7 +1086,7 @@ fn commit_watermark<R: Runtime>(
             for queued in pending.iter_mut() {
                 queued.at = at;
             }
-            return Ok(true);
+            return Ok((true, committed_gen));
         }
         watermark = runtime.admin_get(WATERMARK_KEY)?;
     }
@@ -1051,9 +1125,8 @@ fn append_merged(
     merge: &[(Bytes, ParquetMetaData)],
 ) -> Result<(), (usize, String)> {
     let single = merge.len() == 1 && merge[0].1.num_row_groups() <= 1;
-    if let Some((bytes, metadata)) = (!single).then(|| rewrite(merge)).flatten() {
+    if let Some((bytes, metadata, bf_hashes)) = (!single).then(|| rewrite(merge)).flatten() {
         if writer.accepts(&metadata) {
-            let bf_hashes = crate::ingest::bloom_sidecar::extract_bf_hashes(bytes.clone());
             return writer
                 .append(&bytes, &metadata, bf_hashes)
                 .map_err(|error| (0, error));
@@ -1068,7 +1141,10 @@ fn append_merged(
     Ok(())
 }
 
-fn rewrite(merge: &[(Bytes, ParquetMetaData)]) -> Option<(Bytes, ParquetMetaData)> {
+#[allow(clippy::type_complexity)]
+fn rewrite(
+    merge: &[(Bytes, ParquetMetaData)],
+) -> Option<(Bytes, ParquetMetaData, Vec<BTreeMap<String, Vec<u64>>>)> {
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     let mut batches = Vec::new();
     for (bytes, _) in merge {
@@ -1107,9 +1183,8 @@ fn rewrite(merge: &[(Bytes, ParquetMetaData)]) -> Option<(Bytes, ParquetMetaData
                 .collect()
         })
         .unwrap_or_default();
-    let bytes = Bytes::from(
-        super::convert::write_sorted(&batches.iter().collect::<Vec<_>>(), metadata).ok()?,
-    );
+    let batch_refs: Vec<_> = batches.iter().collect();
+    let bytes = Bytes::from(super::convert::write_sorted(&batch_refs, metadata).ok()?);
     let rows: u64 = merge
         .iter()
         .map(|(_, m)| m.file_metadata().num_rows() as u64)
@@ -1117,10 +1192,16 @@ fn rewrite(merge: &[(Bytes, ParquetMetaData)]) -> Option<(Bytes, ParquetMetaData
     let input: usize = merge.iter().map(|(b, _)| b.len()).sum();
     let reader = SerializedFileReader::new(bytes.clone()).ok()?;
     let metadata = reader.metadata().clone();
-    (metadata.file_metadata().num_rows() as u64 == rows
+    if metadata.file_metadata().num_rows() as u64 == rows
         && metadata.num_row_groups() == 1
-        && bytes.len() <= input)
-        .then_some((bytes, metadata))
+        && bytes.len() <= input
+    {
+        let bf_hashes =
+            vec![crate::ingest::bloom_sidecar::extract_bf_hashes_from_batches(&batches)];
+        Some((bytes, metadata, bf_hashes))
+    } else {
+        None
+    }
 }
 
 /// The footer share of a group's input: a compact carries one row group per merged input.
@@ -1533,6 +1614,8 @@ impl<R: Runtime> Run<'_, '_, R> {
                     hourly_compacted |= compacted;
                     if !compacted
                         && self.state.group_limit == 0
+                        && self.state.heap_byte_limit == 0
+                        && self.state.split_sources_once == 0
                         && self.state.catalog_open_hour != Some(hour)
                     {
                         if let Some(generation) = self.state.catalog_completed_hours.remove(&hour) {
@@ -1597,7 +1680,11 @@ impl<R: Runtime> Run<'_, '_, R> {
                         }
                         let day_compacted =
                             pending.len() > pending_before || self.state.job.is_some();
-                        if !day_compacted && self.state.group_limit == 0 {
+                        if !day_compacted
+                            && self.state.group_limit == 0
+                            && self.state.heap_byte_limit == 0
+                            && self.state.split_sources_once == 0
+                        {
                             if let Some(day_key) = self.state.catalog_day_keys.remove(&day) {
                                 self.state.clean_days.insert(day, day_key);
                                 self.state.clean_hours.retain(|h, _| day_start(*h) != day);
@@ -1627,6 +1714,20 @@ impl<R: Runtime> Run<'_, '_, R> {
             if self.state.catalog_cursor.is_none() {
                 self.state.catalog_to = None;
                 self.state.catalog_day_keys.clear();
+                if pending.is_empty() && self.state.job.is_none() {
+                    self.state.heap_byte_limit = 0;
+                    self.state.split_sources_once = 0;
+                    if self.watermark_gen.is_some()
+                        && self.state.catalog_generation != self.watermark_gen
+                    {
+                        self.state.catalog_carry.clear();
+                        self.state.catalog_completed_hours.clear();
+                        self.state.catalog_open_hour = None;
+                        self.state.catalog_open_day = None;
+                        self.state.catalog_generation = None;
+                        continue;
+                    }
+                }
                 break;
             }
         }
@@ -1916,15 +2017,25 @@ impl<R: Runtime> Run<'_, '_, R> {
                 0 => usize::MAX,
                 limit => limit,
             };
+            let max_sources = if self.state.split_sources_once >= 2 {
+                self.state.split_sources_once.min(MAX_SOURCES)
+            } else {
+                MAX_SOURCES
+            };
+            let byte_cap = if self.state.heap_byte_limit > 0 {
+                self.target.min(self.state.heap_byte_limit)
+            } else {
+                self.target
+            };
             // Two sources each under the limit still probe a pair when their sum is over it:
             // the limit is a sum of source counts learned from other files, a rough model that
             // undercounts compacts, and without the probe a closed hour of such compacts would
             // stay in pieces for good. `reject_input` settles a failed probe; `completed_job`
             // forgets the limit after a successful one.
-            while take < rest.len() && take < MAX_SOURCES {
+            while take < rest.len() && take < max_sources {
                 let next = source_weight(&rest[take].key);
                 let fits = weight + next <= limit || (take == 1 && weight < limit && next < limit);
-                if !fits || total + rest[take].size > self.target {
+                if !fits || total + rest[take].size > byte_cap {
                     break;
                 }
                 total += rest[take].size;
@@ -1935,6 +2046,7 @@ impl<R: Runtime> Run<'_, '_, R> {
                 index += 1;
                 continue;
             }
+            self.state.split_sources_once = 0;
             match self.merge(&prefix, &candidates[index..index + take], pending)? {
                 Outcome::Consumed(n) => index += n,
                 Outcome::Stop => return Ok(false),
@@ -2006,10 +2118,20 @@ impl<R: Runtime> Run<'_, '_, R> {
                 0 => usize::MAX,
                 limit => limit,
             };
-            while take < rest.len() && take < MAX_SOURCES {
+            let max_sources = if self.state.split_sources_once >= 2 {
+                self.state.split_sources_once.min(MAX_SOURCES)
+            } else {
+                MAX_SOURCES
+            };
+            let byte_cap = if self.state.heap_byte_limit > 0 {
+                self.day_target.min(self.state.heap_byte_limit)
+            } else {
+                self.day_target
+            };
+            while take < rest.len() && take < max_sources {
                 let next = source_weight(&rest[take].key);
                 let fits = weight + next <= limit || (take == 1 && weight < limit && next < limit);
-                if !fits || total + rest[take].size > self.day_target {
+                if !fits || total + rest[take].size > byte_cap {
                     break;
                 }
                 total += rest[take].size;
@@ -2020,6 +2142,7 @@ impl<R: Runtime> Run<'_, '_, R> {
                 index += 1;
                 continue;
             }
+            self.state.split_sources_once = 0;
             match self.merge(&prefix, &candidates[index..index + take], pending)? {
                 Outcome::Consumed(n) => index += n,
                 Outcome::Stop => return Ok(false),
@@ -2153,6 +2276,8 @@ impl<R: Runtime> Run<'_, '_, R> {
             // Group freely again; a real overflow relearns it.
             self.state.group_limit = 0;
         }
+        self.state.heap_byte_limit = 0;
+        self.state.split_sources_once = 0;
         self.report.compacts += 1;
         self.report.sources += job.sources.len() as u64;
         self.report.rows += job.sources.iter().map(|c| c.rows).sum::<u64>();
@@ -2194,9 +2319,16 @@ impl<R: Runtime> Run<'_, '_, R> {
         self.report.more_pending = true;
     }
 
-    fn reject_input(&mut self, job: Job, source: &str, error: String) {
+    fn reject_input(&mut self, job: Job, matched_count: usize, source: &str, error: String) {
         if error == "compact_schema_mismatch" {
-            self.state.skip.push(source.to_owned());
+            if matched_count <= 1 {
+                let first_key = &job.sources[0].key;
+                if !self.state.skip.contains(first_key) {
+                    self.state.skip.push(first_key.clone());
+                }
+            } else {
+                self.state.split_sources_once = matched_count;
+            }
             self.report
                 .stopped
                 .get_or_insert_with(|| "schema_mismatch".to_owned());
@@ -2360,7 +2492,8 @@ impl<R: Runtime> Run<'_, '_, R> {
                 if let Err((appended, error)) = append_merged(w, &merge) {
                     job.next += appended;
                     let key = job.sources[job.next].key.clone();
-                    self.reject_input(job, &key, error);
+                    let matched = job.next;
+                    self.reject_input(job, matched, &key, error);
                     return Ok(());
                 }
                 job.next += std::mem::take(&mut merge).len();
@@ -2392,7 +2525,8 @@ impl<R: Runtime> Run<'_, '_, R> {
                         return Ok(());
                     }
                     Err(error) => {
-                        self.reject_input(job, &source.key, error);
+                        let matched = job.next;
+                        self.reject_input(job, matched, &source.key, error);
                         return Ok(());
                     }
                 }
@@ -2425,7 +2559,8 @@ impl<R: Runtime> Run<'_, '_, R> {
             let w = writer.get_or_insert_with(|| checkpoint::Writer::new(reader.metadata()));
             if mergeable {
                 if !w.accepts(reader.metadata()) {
-                    self.reject_input(job, &source.key, "compact_schema_mismatch".into());
+                    let matched = job.next + merge.len();
+                    self.reject_input(job, matched, &source.key, "compact_schema_mismatch".into());
                     return Ok(());
                 }
                 bytes_read += source.size;
@@ -2436,7 +2571,8 @@ impl<R: Runtime> Run<'_, '_, R> {
             }
             let bf_hashes = crate::ingest::bloom_sidecar::extract_bf_hashes(bytes.clone());
             if let Err(error) = w.append(&bytes, reader.metadata(), bf_hashes) {
-                self.reject_input(job, &source.key, error);
+                let matched = job.next;
+                self.reject_input(job, matched, &source.key, error);
                 return Ok(());
             }
             bytes_read += source.size;
@@ -2449,7 +2585,8 @@ impl<R: Runtime> Run<'_, '_, R> {
             if let Err((appended, error)) = append_merged(w, &merge) {
                 job.next += appended;
                 let key = job.sources[job.next].key.clone();
-                self.reject_input(job, &key, error);
+                let matched = job.next;
+                self.reject_input(job, matched, &key, error);
                 return Ok(());
             }
             job.next += merge.len();
@@ -2479,34 +2616,32 @@ impl<R: Runtime> Run<'_, '_, R> {
             let stop = self.exceeded();
             let at_end = job.next == job.sources.len();
             if stop == Some("heap_limit") && !progressed && job.next >= 1 {
-                let weights: Vec<usize> = job
-                    .sources
-                    .iter()
-                    .map(|source| source_weight(&source.key))
-                    .collect();
-                if job.next == 1 {
-                    if weights[0] > 1
-                        && (self.state.group_limit == 0 || weights[0] < self.state.group_limit)
-                    {
-                        self.state.group_limit = weights[0];
-                    } else {
-                        self.state.skip.push(job.sources[0].key.clone());
+                if job.sources.len() <= 2 {
+                    let largest = job
+                        .sources
+                        .iter()
+                        .max_by_key(|source| source.size)
+                        .map_or_else(|| job.sources[0].key.clone(), |source| source.key.clone());
+                    if !self.state.skip.contains(&largest) {
+                        self.state.skip.push(largest);
                     }
                 } else {
-                    let fit_len = if at_end { job.next - 1 } else { job.next };
-                    let fit: usize = weights[..fit_len].iter().sum();
-                    let shrunk = if self.state.group_limit != 0 && fit >= self.state.group_limit {
-                        weights[..fit_len.saturating_sub(1).max(1)]
-                            .iter()
-                            .sum::<usize>()
+                    let fit_len = if !at_end && job.next >= 2 {
+                        job.next
                     } else {
-                        fit
+                        (job.sources.len() / 2).max(2)
                     };
-                    if shrunk <= 1 {
-                        self.state.skip.push(job.sources[0].key.clone());
+                    let fit_bytes: u64 = job.sources[..fit_len]
+                        .iter()
+                        .map(|source| source.size)
+                        .sum();
+                    let next_limit = if self.state.heap_byte_limit > 0 {
+                        fit_bytes.min(self.state.heap_byte_limit.saturating_sub(1))
                     } else {
-                        self.state.group_limit = shrunk;
-                    }
+                        fit_bytes
+                    };
+                    self.state.heap_byte_limit = next_limit.max(1);
+                    self.state.split_sources_once = fit_len;
                 }
                 self.discard_job(job);
             }
@@ -2558,12 +2693,15 @@ impl<R: Runtime> Run<'_, '_, R> {
                 let mut encoder = super::bloom_sidecar::O2bfEncoder::new(num_rgs as u32);
                 let mut column_hashes: std::collections::BTreeMap<String, Vec<Vec<u64>>> =
                     std::collections::BTreeMap::new();
-                for (rg_idx, hashes_in_rg) in writer.bloom_hashes.iter().enumerate() {
+                for (rg_idx, hashes_in_rg) in std::mem::take(&mut writer.bloom_hashes)
+                    .into_iter()
+                    .enumerate()
+                {
                     for (col, hashes) in hashes_in_rg {
                         let per_rg = column_hashes
-                            .entry(col.clone())
+                            .entry(col)
                             .or_insert_with(|| vec![Vec::new(); num_rgs]);
-                        per_rg[rg_idx] = hashes.clone();
+                        per_rg[rg_idx] = hashes;
                     }
                 }
                 for (col, hashes_by_rg) in column_hashes {
@@ -2995,10 +3133,11 @@ mod tests {
             Some(MAX_DAY_COMPACT_BYTES)
         );
         assert_eq!(
-            MAX_DAY_COMPACT_BYTES, MAX_EXECUTION_SOURCE_BYTES,
-            "day compact cap matches execution source byte cap (16 MiB)"
+            MAX_DAY_COMPACT_BYTES, PART_BYTES as u64,
+            "day compact cap matches streaming part size (8 MiB)"
         );
         assert_eq!(worker_day_target_bytes(Some(8 << 20)), Some(8 << 20));
+        assert_eq!(worker_day_target_bytes(Some(4 << 20)), Some(4 << 20));
     }
 
     #[test]
@@ -3165,9 +3304,12 @@ mod tests {
             "stuck job should be discarded instead of looping forever"
         );
         assert_eq!(
-            saved.group_limit, 6,
-            "group_limit should shrink to the 2 sources (weight 3+3=6) that already fit"
+            saved.group_limit, 0,
+            "heap_limit must never poison group_limit for future c2+ merges"
         );
+        assert_eq!(saved.heap_byte_limit, 2000);
+        assert_eq!(saved.split_sources_once, 2);
+        assert!(saved.skip.is_empty());
     }
 
     #[test]
@@ -3254,8 +3396,13 @@ mod tests {
             "job stuck at next == 1 should be discarded instead of staying wedged"
         );
         assert_eq!(
-            saved.group_limit, 6,
-            "group_limit should cap at the single source weight (6) so scan() skips merging it"
+            saved.group_limit, 0,
+            "heap_limit on 2-source job must never set group_limit"
+        );
+        assert_eq!(
+            saved.skip,
+            vec!["processed/request/year=2026/month=12/day=02/hour=00/compact=1796169600-1796173200-c6-n85219.parquet".to_owned()],
+            "2-source heap_limit should skip only the oversized source"
         );
     }
 
@@ -3303,7 +3450,7 @@ mod tests {
             },
         ];
         let state = State {
-            group_limit: 6,
+            group_limit: 0,
             job: Some(Job {
                 version: 1,
                 sources,
@@ -3346,9 +3493,56 @@ mod tests {
             "job stuck at next == sources.len() under heap_limit should be discarded"
         );
         assert_eq!(
-            saved.group_limit, 2,
-            "group_limit should shrink to first source weight (2) so raw 1+1 compaction proceeds"
+            saved.group_limit, 0,
+            "heap_limit at end of 2-source job must not poison group_limit"
         );
+        assert_eq!(
+            saved.skip,
+            vec!["processed/request/year=2026/month=12/day=02/hour=00/compact=1796191200-1796209200-c2-n76584.parquet".to_owned()],
+            "2-source heap_limit should skip only the larger source while keeping the smaller compact eligible"
+        );
+    }
+
+    #[test]
+    fn legacy_state_epoch_zero_heals_poisoned_group_limit_and_window_skips() {
+        let rt = TestRt::new(1_700_000_000);
+        let svc = test_service();
+        let state = State {
+            state_epoch: 0,
+            clean_target: Some(MAX_COMPACT_BYTES),
+            group_limit: 2,
+            skip: vec![
+                "processed/request/year=2026/month=12/day=03/hour=00/window=1796256000-1796256120-a-n5.parquet".into(),
+                "processed/request/year=2026/month=12/day=01/hour=07/compact=1796108400-1796108520-c6-n867-abc.parquet".into(),
+            ],
+            clean_days: [(1_700_000_000, "day-key".into())].into_iter().collect(),
+            clean_hours: [(1_700_000_000, 10)].into_iter().collect(),
+            ..State::default()
+        };
+        let state_key = Dataset::Request.state_key();
+        rt.kv
+            .borrow_mut()
+            .insert(state_key.into(), (1, serde_json::to_value(&state).unwrap()));
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: std::time::Instant::now(),
+            vcpu_start: 0,
+        };
+        let report =
+            compact_pass(&store, "ck", MAX_COMPACT_BYTES, 0, None, Dataset::Request).unwrap();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        let saved: State = serde_json::from_value(rt.kv.borrow()[state_key].1.clone()).unwrap();
+        assert_eq!(saved.state_epoch, STATE_EPOCH);
+        assert_eq!(saved.group_limit, 0);
+        assert_eq!(
+            saved.skip,
+            vec!["processed/request/year=2026/month=12/day=01/hour=07/compact=1796108400-1796108520-c6-n867-abc.parquet".to_owned()]
+        );
+        assert!(saved.clean_days.is_empty());
+        assert!(saved.clean_hours.is_empty());
     }
 
     #[test]

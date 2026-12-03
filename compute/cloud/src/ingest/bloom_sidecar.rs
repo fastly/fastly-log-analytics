@@ -95,17 +95,83 @@ impl O2bfEncoder {
     }
 }
 
-pub fn extract_bf_hashes(bytes: bytes::Bytes) -> Vec<std::collections::BTreeMap<String, Vec<u64>>> {
+fn collect_batch_hashes(
+    batch: &arrow_array::RecordBatch,
+    column_indices: &[(usize, &String)],
+    rg_hash: &mut std::collections::BTreeMap<String, Vec<u64>>,
+) {
     use arrow_array::{Array, StringArray};
-    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+    for (batch_col_idx, name) in column_indices {
+        let hashes = rg_hash.entry((*name).clone()).or_default();
+        if let Some(strings) = batch
+            .column(*batch_col_idx)
+            .as_any()
+            .downcast_ref::<StringArray>()
+        {
+            for i in 0..strings.len() {
+                if !strings.is_null(i) {
+                    hashes.push(fnv1a_64(strings.value(i).as_bytes()));
+                    if hashes.len() > MAX_HASHES_PER_RG {
+                        hashes.sort_unstable();
+                        hashes.dedup();
+                        if hashes.len() > MAX_HASHES_PER_RG {
+                            hashes.truncate(MAX_HASHES_PER_RG);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn extract_bf_hashes_from_batches(
+    batches: &[arrow_array::RecordBatch],
+) -> std::collections::BTreeMap<String, Vec<u64>> {
+    let mut rg_hash = std::collections::BTreeMap::<String, Vec<u64>>::new();
+    let Some(first) = batches.first() else {
+        return rg_hash;
+    };
+    let schema = first.schema();
+    let mut cols: Vec<(usize, String)> = Vec::new();
+    for (i, field) in schema.fields().iter().enumerate() {
+        if matches!(
+            field.name().as_str(),
+            "ip" | "fastly_req_id" | "req_id" | "ja4" | "url"
+        ) {
+            cols.push((i, field.name().to_string()));
+        }
+    }
+    if cols.is_empty() {
+        return rg_hash;
+    }
+    let col_refs: Vec<(usize, &String)> = cols.iter().map(|(i, n)| (*i, n)).collect();
+    let mut rows_seen = 0usize;
+    for batch in batches {
+        rows_seen = rows_seen.saturating_add(batch.num_rows());
+        if rows_seen > MAX_BF_ROWS_PER_FILE {
+            return std::collections::BTreeMap::new();
+        }
+        collect_batch_hashes(batch, &col_refs, &mut rg_hash);
+    }
+    for hashes in rg_hash.values_mut() {
+        hashes.sort_unstable();
+        hashes.dedup();
+    }
+    rg_hash
+}
+
+pub fn extract_bf_hashes(bytes: bytes::Bytes) -> Vec<std::collections::BTreeMap<String, Vec<u64>>> {
+    use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ParquetRecordBatchReaderBuilder};
     use parquet::arrow::ProjectionMask;
 
-    let builder = match ParquetRecordBatchReaderBuilder::try_new(bytes.clone()) {
-        Ok(b) => b,
+    let metadata = match ArrowReaderMetadata::load(&bytes, Default::default()) {
+        Ok(m) => m,
         Err(_) => return Vec::new(),
     };
-    let schema = builder.schema();
-    let pq_schema = builder.parquet_schema();
+    let schema = metadata.schema();
+    let pq_schema = metadata.parquet_schema();
 
     let mut root_indices = Vec::new();
     let mut names = Vec::new();
@@ -123,21 +189,23 @@ pub fn extract_bf_hashes(bytes: bytes::Bytes) -> Vec<std::collections::BTreeMap<
     }
 
     let mask = ProjectionMask::roots(pq_schema, root_indices);
-    let num_row_groups = builder.metadata().num_row_groups();
+    let num_row_groups = metadata.metadata().num_row_groups();
     if num_row_groups == 0 || num_row_groups > MAX_O2BF_ROW_GROUPS {
         return Vec::new();
     }
+    let col_refs: Vec<(usize, &String)> = names.iter().enumerate().collect();
     let mut rg_hashes = vec![std::collections::BTreeMap::<String, Vec<u64>>::new(); num_row_groups];
     let mut rows_seen = 0usize;
 
     for (rg_idx, rg_hash) in rg_hashes.iter_mut().enumerate() {
-        let builder = match ParquetRecordBatchReaderBuilder::try_new(bytes.clone()) {
-            Ok(b) => b
-                .with_row_groups(vec![rg_idx])
-                .with_projection(mask.clone()),
-            Err(_) => continue,
-        };
-        let reader = match builder.build() {
+        let reader = match ParquetRecordBatchReaderBuilder::new_with_metadata(
+            bytes.clone(),
+            metadata.clone(),
+        )
+        .with_row_groups(vec![rg_idx])
+        .with_projection(mask.clone())
+        .build()
+        {
             Ok(r) => r,
             Err(_) => continue,
         };
@@ -150,25 +218,7 @@ pub fn extract_bf_hashes(bytes: bytes::Bytes) -> Vec<std::collections::BTreeMap<
             if rows_seen > MAX_BF_ROWS_PER_FILE {
                 return Vec::new();
             }
-            for (col_idx, array) in batch.columns().iter().enumerate() {
-                let name = &names[col_idx];
-                let hashes = rg_hash.entry(name.clone()).or_default();
-                if let Some(strings) = array.as_any().downcast_ref::<StringArray>() {
-                    for i in 0..strings.len() {
-                        if !strings.is_null(i) {
-                            hashes.push(fnv1a_64(strings.value(i).as_bytes()));
-                            if hashes.len() > MAX_HASHES_PER_RG {
-                                hashes.sort_unstable();
-                                hashes.dedup();
-                                if hashes.len() > MAX_HASHES_PER_RG {
-                                    hashes.truncate(MAX_HASHES_PER_RG);
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            collect_batch_hashes(&batch, &col_refs, rg_hash);
         }
         for hashes in rg_hash.values_mut() {
             hashes.sort_unstable();
@@ -176,4 +226,34 @@ pub fn extract_bf_hashes(bytes: bytes::Bytes) -> Vec<std::collections::BTreeMap<
         }
     }
     rg_hashes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::{ArrayRef, RecordBatch, StringArray};
+    use parquet::arrow::ArrowWriter;
+    use std::sync::Arc;
+
+    #[test]
+    fn extract_bf_hashes_from_batches_matches_parquet_round_trip() {
+        let batch = RecordBatch::try_from_iter([
+            (
+                "ip",
+                Arc::new(StringArray::from(vec!["1.1.1.1", "2.2.2.2", "1.1.1.1"])) as ArrayRef,
+            ),
+            (
+                "url",
+                Arc::new(StringArray::from(vec!["/a", "/b", "/a"])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let mut pw = ArrowWriter::try_new(Vec::new(), batch.schema(), None).unwrap();
+        pw.write(&batch).unwrap();
+        let pq = bytes::Bytes::from(pw.into_inner().unwrap());
+
+        let from_file = extract_bf_hashes(pq);
+        let from_batches = extract_bf_hashes_from_batches(&[batch]);
+        assert_eq!(from_file, vec![from_batches]);
+    }
 }
