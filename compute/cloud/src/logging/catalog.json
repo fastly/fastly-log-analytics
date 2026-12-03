@@ -2998,7 +2998,7 @@
     {
       "id": "latency_regression",
       "category": "edge",
-      "title": "URL Latency Regressions",
+      "title": "Latency Regression",
       "description": "URLs where response times (P95) have significantly slowed down compared to their baseline",
       "required_fields": [
         "url",
@@ -3023,7 +3023,7 @@
     {
       "id": "proxy_surge",
       "category": "security",
-      "title": "Proxy Traffic Surge",
+      "title": "Anonymizing Proxy Surge",
       "description": "Significant increase in traffic from known anonymizing proxies (VPN, Tor, etc.)",
       "required_fields": [
         "p_type"
@@ -3047,7 +3047,7 @@
     {
       "id": "request_size_anomaly",
       "category": "security",
-      "title": "Request Size Anomalies",
+      "title": "Oversized Request Headers",
       "description": "Drastic increase in average request body or header size — signal for data exfiltration or buffer overflow attempts",
       "required_fields": [
         "req_bytes",
@@ -3060,7 +3060,7 @@
     {
       "id": "cache_ttl_mismatch",
       "category": "edge",
-      "title": "Cache TTL Mismatches",
+      "title": "Cache TTL Inefficiency",
       "description": "Objects being served from cache with very low hits and low TTLs — indicates inefficient caching strategy",
       "required_fields": [
         "cache",
@@ -3106,7 +3106,7 @@
     {
       "id": "region_latency",
       "category": "network",
-      "title": "Billing Region Latency",
+      "title": "Regional Latency Degradation",
       "description": "Fastly regions showing elevated edge latency or TTFB spikes",
       "required_fields": [
         "server_region",

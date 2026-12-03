@@ -2476,40 +2476,46 @@ impl<R: Runtime> Run<'_, '_, R> {
         let finishing = finishing && self.checkpointable(3);
         if !finishing {
             self.report.more_pending = true;
-            if job.next == job.sources.len() {
-                let stop = self.exceeded().unwrap_or("call_budget");
-                self.report.stopped.get_or_insert_with(|| stop.into());
-            } else if !progressed {
-                if let Some(stop) = self.exceeded() {
-                    if stop == "heap_limit" && job.next >= 1 {
-                        let weights: Vec<usize> = job
-                            .sources
-                            .iter()
-                            .map(|source| source_weight(&source.key))
-                            .collect();
-                        if job.next == 1 {
-                            if weights[0] > 1
-                                && (self.state.group_limit == 0
-                                    || weights[0] < self.state.group_limit)
-                            {
-                                self.state.group_limit = weights[0];
-                            } else {
-                                self.state.skip.push(job.sources[0].key.clone());
-                            }
-                        } else {
-                            let fit: usize = weights[..job.next].iter().sum();
-                            let shrunk =
-                                if self.state.group_limit != 0 && fit >= self.state.group_limit {
-                                    weights[..job.next - 1].iter().sum::<usize>().max(1)
-                                } else {
-                                    fit
-                                };
-                            self.state.group_limit = shrunk;
-                        }
-                        self.discard_job(job);
+            let stop = self.exceeded();
+            let at_end = job.next == job.sources.len();
+            if stop == Some("heap_limit") && !progressed && job.next >= 1 {
+                let weights: Vec<usize> = job
+                    .sources
+                    .iter()
+                    .map(|source| source_weight(&source.key))
+                    .collect();
+                if job.next == 1 {
+                    if weights[0] > 1
+                        && (self.state.group_limit == 0 || weights[0] < self.state.group_limit)
+                    {
+                        self.state.group_limit = weights[0];
+                    } else {
+                        self.state.skip.push(job.sources[0].key.clone());
                     }
-                    self.report.stopped.get_or_insert_with(|| stop.into());
+                } else {
+                    let fit_len = if at_end { job.next - 1 } else { job.next };
+                    let fit: usize = weights[..fit_len].iter().sum();
+                    let shrunk = if self.state.group_limit != 0 && fit >= self.state.group_limit {
+                        weights[..fit_len.saturating_sub(1).max(1)]
+                            .iter()
+                            .sum::<usize>()
+                    } else {
+                        fit
+                    };
+                    if shrunk <= 1 {
+                        self.state.skip.push(job.sources[0].key.clone());
+                    } else {
+                        self.state.group_limit = shrunk;
+                    }
                 }
+                self.discard_job(job);
+            }
+            if let Some(reason) = stop {
+                self.report.stopped.get_or_insert_with(|| reason.into());
+            } else if at_end {
+                self.report
+                    .stopped
+                    .get_or_insert_with(|| "call_budget".into());
             }
             return Ok(());
         }
@@ -3250,6 +3256,98 @@ mod tests {
         assert_eq!(
             saved.group_limit, 6,
             "group_limit should cap at the single source weight (6) so scan() skips merging it"
+        );
+    }
+
+    #[test]
+    fn resume_upload_caps_group_limit_when_completed_sources_job_trips_heap_limit_on_finish() {
+        use arrow_array::{ArrayRef, Int64Array, RecordBatch};
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::reader::{FileReader, SerializedFileReader};
+        use std::sync::Arc;
+
+        let rt = TestRt::new(1_700_000_000);
+        let svc = test_service();
+        let batch = RecordBatch::try_from_iter([(
+            "v",
+            Arc::new(Int64Array::from(vec![1i64, 2])) as ArrayRef,
+        )])
+        .unwrap();
+        let mut pw = ArrowWriter::try_new(Vec::new(), batch.schema(), None).unwrap();
+        pw.write(&batch).unwrap();
+        let pq = pw.into_inner().unwrap();
+        let meta = SerializedFileReader::new(Bytes::from(pq))
+            .unwrap()
+            .metadata()
+            .clone();
+        let cp = checkpoint::Writer::new(&meta).checkpoint().unwrap();
+        let cp_key = "processed/_compact_work/test-next-len.bin".to_owned();
+        rt.fos.borrow_mut().insert(cp_key.clone(), cp);
+        rt.trip_linear_memory_on_get
+            .set(Some(LINEAR_MEMORY_STOP_BYTES));
+
+        let sources = vec![
+            Candidate {
+                key: "processed/request/year=2026/month=12/day=02/hour=00/compact=1796191200-1796209200-c2-n76584.parquet".into(),
+                start: 1_700_000_000,
+                end: 1_700_003_600,
+                rows: 76584,
+                size: 7_161_033,
+            },
+            Candidate {
+                key: "processed/request/year=2026/month=12/day=02/hour=11/compact=1796209200-1796212800-c3-n20924.parquet".into(),
+                start: 1_700_003_600,
+                end: 1_700_007_200,
+                rows: 20924,
+                size: 2_044_168,
+            },
+        ];
+        let state = State {
+            group_limit: 6,
+            job: Some(Job {
+                version: 1,
+                sources,
+                upload: Upload {
+                    key:
+                        "processed/request/year=2026/month=12/day=02/compact=1-2-c5-n97508.parquet"
+                            .into(),
+                    id: "upload-next-len".into(),
+                },
+                next: 2,
+                etags: Vec::new(),
+                checkpoint: Some(cp_key),
+                complete: false,
+                bytes: 0,
+                metadata: None,
+                aborting: false,
+                copying: None,
+            }),
+            ..State::default()
+        };
+        let state_key = Dataset::Request.state_key();
+        rt.kv
+            .borrow_mut()
+            .insert(state_key.into(), (1, serde_json::to_value(&state).unwrap()));
+
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: std::time::Instant::now(),
+            vcpu_start: 0,
+        };
+        let report = compact_pass(&store, "ck", 64 << 20, 0, None, Dataset::Request).unwrap();
+        assert_eq!(report.stopped.as_deref(), Some("heap_limit"));
+        assert!(report.more_pending);
+        let saved: State = serde_json::from_value(rt.kv.borrow()[state_key].1.clone()).unwrap();
+        assert!(
+            saved.job.is_none(),
+            "job stuck at next == sources.len() under heap_limit should be discarded"
+        );
+        assert_eq!(
+            saved.group_limit, 2,
+            "group_limit should shrink to first source weight (2) so raw 1+1 compaction proceeds"
         );
     }
 

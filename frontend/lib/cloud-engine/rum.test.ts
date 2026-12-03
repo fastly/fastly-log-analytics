@@ -1038,6 +1038,82 @@ describe("Feature F23 — RUM & Web Vitals cloud-engine", () => {
     expect(wire!.worst_pages[2]).toMatchObject({ path: "/fast", views: 1, avg_load_time: 1.2, error_rate: 0 });
   });
 
+  it("uses beacon HLL rows for beacon_count, pageview_count, interaction_count, error_count, and error_rate when present", async () => {
+    const T_START = Date.UTC(2027, 0, 15, 8, 0, 0);
+    const T_END = T_START + 3_600_000;
+    const hllOf = (ids: string[]) => {
+      const h = new Hll();
+      for (const id of ids) h.add(id);
+      return h.toBytes();
+    };
+    const blank = {
+      bucket: null as bigint | null, key: null as string | null, count: null as bigint | null,
+      good: null as bigint | null, poor: null as bigint | null, value_hist: null as Uint8Array | null,
+      lcp_hist: null as Uint8Array | null, cls_hist: null as Uint8Array | null, inp_hist: null as Uint8Array | null,
+      cid_hll: null as Uint8Array | null, msg_hll: null as Uint8Array | null,
+      min_line: null as bigint | null, min_col: null as bigint | null,
+      last_ts: null as bigint | null, truncated: null as boolean | null,
+    };
+    const lcpHist = new Histogram();
+    lcpHist.add(1000 * 1000);
+    const rows = [
+      { ...blank, kind: "metric", bucket: BigInt(T_START), key: "LCP", count: BigInt(1), good: BigInt(1), poor: BigInt(0), value_hist: lcpHist.toBytes() },
+      { ...blank, kind: "metric", bucket: BigInt(T_START), key: "TIME_TO_FIRST_BYTE", count: BigInt(3), good: BigInt(3), poor: BigInt(0), value_hist: lcpHist.toBytes() },
+      { ...blank, kind: "metric", bucket: BigInt(T_START), key: "EVENT_CLICK", count: BigInt(5), good: BigInt(5), poor: BigInt(0), value_hist: lcpHist.toBytes() },
+      { ...blank, kind: "vitals_total", bucket: BigInt(T_START), count: BigInt(9), cid_hll: hllOf(["cid-1", "cid-2"]) },
+      { ...blank, kind: "errors_total", bucket: BigInt(T_START), count: BigInt(2), cid_hll: hllOf(["cid-1"]), msg_hll: hllOf(["boom"]) },
+      { ...blank, kind: "beacon", bucket: BigInt(T_START), key: "all", cid_hll: hllOf(["b1", "b2", "b3", "b4"]) },
+      { ...blank, kind: "beacon", bucket: BigInt(T_START), key: "vitals", cid_hll: hllOf(["b1", "b2", "b3"]) },
+      { ...blank, kind: "beacon", bucket: BigInt(T_START), key: "pageview", cid_hll: hllOf(["b1", "b2", "b3"]) },
+      { ...blank, kind: "beacon", bucket: BigInt(T_START), key: "interaction", cid_hll: hllOf(["b1", "b3"]) },
+      { ...blank, kind: "beacon", bucket: BigInt(T_START), key: "error", cid_hll: hllOf(["b1", "b4"]) },
+    ];
+    const buf = parquetWriteBuffer({
+      columnData: [
+        { name: "kind", type: "STRING", data: rows.map((r) => r.kind) },
+        { name: "bucket", type: "INT64", data: rows.map((r) => r.bucket) },
+        { name: "key", type: "STRING", data: rows.map((r) => r.key) },
+        { name: "count", type: "INT64", data: rows.map((r) => r.count) },
+        { name: "good", type: "INT64", data: rows.map((r) => r.good) },
+        { name: "poor", type: "INT64", data: rows.map((r) => r.poor) },
+        { name: "value_hist", type: "BYTE_ARRAY", data: rows.map((r) => r.value_hist) },
+        { name: "lcp_hist", type: "BYTE_ARRAY", data: rows.map((r) => r.lcp_hist) },
+        { name: "cls_hist", type: "BYTE_ARRAY", data: rows.map((r) => r.cls_hist) },
+        { name: "inp_hist", type: "BYTE_ARRAY", data: rows.map((r) => r.inp_hist) },
+        { name: "cid_hll", type: "BYTE_ARRAY", data: rows.map((r) => r.cid_hll) },
+        { name: "msg_hll", type: "BYTE_ARRAY", data: rows.map((r) => r.msg_hll) },
+        { name: "min_line", type: "INT64", data: rows.map((r) => r.min_line) },
+        { name: "min_col", type: "INT64", data: rows.map((r) => r.min_col) },
+        { name: "last_ts", type: "INT64", data: rows.map((r) => r.last_ts) },
+        { name: "truncated", type: "BOOLEAN", data: rows.map((r) => r.truncated) },
+      ],
+      kvMetadata: [{ key: "flp_rum_summary", value: "1" }],
+    });
+    const sumKey = "processed/summary_bundle/rum/year=2027/month=01/day=15/hour_bundle=08-c60-n10-h0123456789abcdef.parquet";
+    const source: RumRollupSource = {
+      async fetchJson(url) {
+        if (new URL(url, "http://localhost").searchParams.get("view") === "summary") {
+          return {
+            files: [{ key: sumKey, kind: "hour", start: new Date(T_START).toISOString(), end: new Date(T_END).toISOString(), size: buf.byteLength, rows: rows.length }],
+            next_cursor: null,
+            complete: true,
+          };
+        }
+        return { files: [], next_cursor: null, complete: true };
+      },
+      async fetchFile() { return { bytes: buf, cached: false }; },
+    };
+    const wire = await queryRumWireFromRollup(source, { start_time: T_START, end_time: T_END });
+    expect(wire!.beacon_count).toBe(4);
+    expect(wire!.pageview_count).toBe(3);
+    expect(wire!.interaction_count).toBe(2);
+    expect(wire!.error_count).toBe(2);
+    expect(wire!.trends.pageviews).toEqual([3]);
+    expect(wire!.trends.interactions).toEqual([2]);
+    expect(wire!.trends.errors).toEqual([2]);
+    expect(wire!.trends.error_rate).toEqual([40]);
+  });
+
   it("formats Live Activity modal strings, structured raw_log, and DEFAULT_POP_GEO fallback", async () => {
     const engine = new DuckDBAnalyticalEngine();
     try {

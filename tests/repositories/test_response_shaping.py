@@ -123,8 +123,8 @@ def test_finish_security_proxies_and_insight_asn_context(monkeypatch: pytest.Mon
         {"label": "Direct Connection", "value": 80.0},
         {"label": "Active Tunnel / Proxy", "value": 20.0},
     ]
-    assert payload["suspicious_isps"] == [{"isp": "Google LLC", "asn": 15169, "count": 4}]
-    assert payload["active_clients"][0]["asn_name"] == "Google LLC"
+    assert payload["suspicious_isps"] == [{"isp": "Google LLC (15169)", "asn": 15169, "count": 4}]
+    assert payload["active_clients"][0]["asn_name"] == "Google LLC (15169)"
     assert "asn" not in payload["active_clients"][0]
     assert payload["active_clients"][0]["ip"] != "203.0.113.42"
 

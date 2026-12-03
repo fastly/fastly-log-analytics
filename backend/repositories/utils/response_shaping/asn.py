@@ -334,9 +334,7 @@ def finish_security_proxies(
     asn_names = get_asn_names(source_name, list(asns_to_resolve))
 
     def _asn_display(asn_int: int | None) -> str:
-        return (asn_names.get(asn_int) if asn_int is not None else None) or (
-            f"AS{asn_int}" if asn_int else "Unknown ISP"
-        )
+        return format_asn_display_label(asn_int, asn_names, non_int_fallback="Unknown ISP")
 
     suspicious_isps = [
         {

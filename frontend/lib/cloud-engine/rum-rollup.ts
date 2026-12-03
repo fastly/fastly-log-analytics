@@ -79,6 +79,7 @@ export type RumBucketAgg = {
   vitalsCidHll: Hll | null;
   errorsCount: number;
   errorsCidHll: Hll | null;
+  beaconHlls: Map<string, Hll>;
   metrics: Map<string, RumMetricAgg>;
 };
 
@@ -88,6 +89,7 @@ export type RumSummary = {
   errorsCount: number;
   errorsCidHll: Hll | null;
   errorsMsgHll: Hll | null;
+  beaconHlls: Map<string, Hll>;
   sampled: boolean;
   buckets: Map<number, RumBucketAgg>;
   metrics: Map<string, RumMetricAgg>;
@@ -137,6 +139,7 @@ function emptyRumBucket(): RumBucketAgg {
     vitalsCidHll: null,
     errorsCount: 0,
     errorsCidHll: null,
+    beaconHlls: new Map(),
     metrics: new Map(),
   };
 }
@@ -181,6 +184,7 @@ export function emptyRumSummary(): RumSummary {
     errorsCount: 0,
     errorsCidHll: null,
     errorsMsgHll: null,
+    beaconHlls: new Map(),
     sampled: false,
     buckets: new Map(),
     metrics: new Map(),
@@ -253,6 +257,18 @@ export async function decodeRumSummary(buffer: ArrayBuffer): Promise<RumSummary 
           const b = getOrCreateBucket(out.buckets, bucketMs);
           b.vitalsCount += count;
           b.vitalsCidHll = mergeHll(b.vitalsCidHll, hll);
+        }
+        break;
+      }
+      case "beacon": {
+        const cat = String(keys?.[i] ?? "");
+        const hll = readHll(cidHlls, i);
+        if (cat && hll) {
+          out.beaconHlls.set(cat, mergeHll(out.beaconHlls.get(cat) ?? null, hll)!);
+          if (bucketMs !== null) {
+            const b = getOrCreateBucket(out.buckets, bucketMs);
+            b.beaconHlls.set(cat, mergeHll(b.beaconHlls.get(cat) ?? null, hll)!);
+          }
         }
         break;
       }
@@ -354,6 +370,9 @@ export function mergeRumSummaries(parts: readonly RumSummary[]): RumSummary {
     out.errorsCount += part.errorsCount;
     out.errorsCidHll = mergeHll(out.errorsCidHll, part.errorsCidHll);
     out.errorsMsgHll = mergeHll(out.errorsMsgHll, part.errorsMsgHll);
+    for (const [cat, hll] of part.beaconHlls) {
+      out.beaconHlls.set(cat, mergeHll(out.beaconHlls.get(cat) ?? null, hll)!);
+    }
     out.sampled ||= part.sampled;
     out.pagesTruncated ||= part.pagesTruncated;
     out.envsTruncated ||= part.envsTruncated;
@@ -365,6 +384,9 @@ export function mergeRumSummaries(parts: readonly RumSummary[]): RumSummary {
       dst.vitalsCidHll = mergeHll(dst.vitalsCidHll, bucket.vitalsCidHll);
       dst.errorsCount += bucket.errorsCount;
       dst.errorsCidHll = mergeHll(dst.errorsCidHll, bucket.errorsCidHll);
+      for (const [cat, hll] of bucket.beaconHlls) {
+        dst.beaconHlls.set(cat, mergeHll(dst.beaconHlls.get(cat) ?? null, hll)!);
+      }
       for (const [name, agg] of bucket.metrics) {
         addMetricAgg(dst.metrics, name, agg.count, agg.good, agg.poor, agg.hist);
       }
@@ -698,22 +720,33 @@ export function rumWireFromSummary(summary: RumSummary, params: RumQueryParams) 
   const fcpVital = shapeCwv("FCP");
   const ttfbVital = shapeCwv("TTFB");
 
+  const hasBeaconHlls = summary.beaconHlls.size > 0;
   let interactionCount = 0;
   for (const [name, agg] of summary.metrics) {
     if (name.startsWith("EVENT_")) interactionCount += agg.count;
   }
-  const pageviewCount = summary.vitalsCount === 0
-    ? 0
-    : Math.max(
-        summary.vitalsCidHll?.count() ?? 0,
-        summary.metrics.get("LCP")?.count ?? 0,
-        summary.metrics.get("CLS")?.count ?? 0,
-        summary.metrics.get("FCP")?.count ?? 0,
-        summary.metrics.get("TTFB")?.count ?? 0,
-        summary.metrics.get("PAGE_LOAD")?.count ?? 0,
-      ) || Math.max(0, summary.vitalsCount - interactionCount);
-  const errorCount = summary.errorsCount;
-  const beaconCount = pageviewCount + interactionCount + errorCount;
+  const pageviewCount = hasBeaconHlls
+    ? (summary.beaconHlls.get("pageview")?.count() ?? 0)
+    : summary.vitalsCount === 0
+      ? 0
+      : Math.max(
+          summary.vitalsCidHll?.count() ?? 0,
+          summary.metrics.get("LCP")?.count ?? 0,
+          summary.metrics.get("CLS")?.count ?? 0,
+          summary.metrics.get("FCP")?.count ?? 0,
+          summary.metrics.get("TTFB")?.count ?? 0,
+          summary.metrics.get("TIME_TO_FIRST_BYTE")?.count ?? 0,
+          summary.metrics.get("PAGE_LOAD")?.count ?? 0,
+        ) || Math.max(0, summary.vitalsCount - interactionCount);
+  if (hasBeaconHlls) {
+    interactionCount = summary.beaconHlls.get("interaction")?.count() ?? 0;
+  }
+  const errorCount = hasBeaconHlls
+    ? (summary.beaconHlls.get("error")?.count() ?? summary.errorsCount)
+    : summary.errorsCount;
+  const beaconCount = hasBeaconHlls
+    ? (summary.beaconHlls.get("all")?.count() ?? 0)
+    : pageviewCount + interactionCount + errorCount;
 
   const rolledBuckets = new Map<number, RumBucketAgg>();
   for (const [bucket5Ms, b] of summary.buckets) {
@@ -723,6 +756,9 @@ export function rumWireFromSummary(summary: RumSummary, params: RumQueryParams) 
     dst.vitalsCidHll = mergeHll(dst.vitalsCidHll, b.vitalsCidHll);
     dst.errorsCount += b.errorsCount;
     dst.errorsCidHll = mergeHll(dst.errorsCidHll, b.errorsCidHll);
+    for (const [cat, hll] of b.beaconHlls) {
+      dst.beaconHlls.set(cat, mergeHll(dst.beaconHlls.get(cat) ?? null, hll)!);
+    }
     for (const [name, agg] of b.metrics) {
       addMetricAgg(dst.metrics, name, agg.count, agg.good, agg.poor, agg.hist);
     }
@@ -774,22 +810,33 @@ export function rumWireFromSummary(summary: RumSummary, params: RumQueryParams) 
     fcpSeries.push(secondsFromMs(bFcp));
     ttfbSeries.push(secondsFromMs(bTtfb));
 
+    const bHasBeaconHlls = row.beaconHlls.size > 0;
     let bInteractions = 0;
     for (const [name, agg] of row.metrics) {
       if (name.startsWith("EVENT_")) bInteractions += agg.count;
     }
-    const bPageviews = row.vitalsCount === 0
-      ? 0
-      : Math.max(
-          row.vitalsCidHll?.count() ?? 0,
-          row.metrics.get("LCP")?.count ?? 0,
-          row.metrics.get("CLS")?.count ?? 0,
-          row.metrics.get("FCP")?.count ?? 0,
-          row.metrics.get("TTFB")?.count ?? 0,
-          row.metrics.get("PAGE_LOAD")?.count ?? 0,
-        ) || Math.max(0, row.vitalsCount - bInteractions);
-    const bViews = bPageviews + bInteractions;
-    const bErrs = row.errorsCount;
+    const bPageviews = bHasBeaconHlls
+      ? (row.beaconHlls.get("pageview")?.count() ?? 0)
+      : row.vitalsCount === 0
+        ? 0
+        : Math.max(
+            row.vitalsCidHll?.count() ?? 0,
+            row.metrics.get("LCP")?.count ?? 0,
+            row.metrics.get("CLS")?.count ?? 0,
+            row.metrics.get("FCP")?.count ?? 0,
+            row.metrics.get("TTFB")?.count ?? 0,
+            row.metrics.get("TIME_TO_FIRST_BYTE")?.count ?? 0,
+            row.metrics.get("PAGE_LOAD")?.count ?? 0,
+          ) || Math.max(0, row.vitalsCount - bInteractions);
+    if (bHasBeaconHlls) {
+      bInteractions = row.beaconHlls.get("interaction")?.count() ?? 0;
+    }
+    const bViews = bHasBeaconHlls
+      ? (row.beaconHlls.get("vitals")?.count() ?? (bPageviews + bInteractions))
+      : bPageviews + bInteractions;
+    const bErrs = bHasBeaconHlls
+      ? (row.beaconHlls.get("error")?.count() ?? row.errorsCount)
+      : row.errorsCount;
     const denom = bViews + bErrs;
     errorRateSeries.push(denom > 0 ? roundTo((bErrs * 100) / denom, 2) : null);
     pageviewSeries.push(bPageviews);

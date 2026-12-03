@@ -2530,11 +2530,16 @@ def test_proxies_report_real_counts_quality_isps_and_clients():
         ("Active Tunnel / Proxy", 25.0),
     ]
     assert [(i.isp, i.asn, i.count) for i in res.suspicious_isps] == [
-        ("Example Net", 15169, 25),
+        ("Example Net (15169)", 15169, 25),
         ("Unknown ISP", None, 1),
     ]
     c = res.active_clients[0]
-    assert (c.ip, c.asn_name, c.impossible_distance, c.risk_level) == ("198.51.100.77", "Example Net", True, "High")
+    assert (c.ip, c.asn_name, c.impossible_distance, c.risk_level) == (
+        "198.51.100.77",
+        "Example Net (15169)",
+        True,
+        "High",
+    )
     assert (c.city, c.country, c.distance_km) == (None, "GB", 8800.4)
 
 

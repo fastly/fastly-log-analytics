@@ -644,10 +644,12 @@ describe("insights baseline from summaries vs raw DuckDB over the same rows", ()
         "low_and_slow",
         "credential_enumeration",
         "content_discovery",
+        "cache_ttl_mismatch",
         "repeated_patterns",
         "repeated_patterns_fp",
         "impossible_distance",
         "connection_abuse",
+        "origin_retries",
         "image_optimization_opportunities",
         "asn_metro_performance",
         "metro_delivery_degradation",
@@ -828,9 +830,11 @@ describe("IP detectors from the window's ins_ip", () => {
   it.each([19, 0])("evaluates them clean without the raw follow-up when no IP reaches 20 (%i 404s)", async (n404) => {
     const result = await answer(n404);
     expect(result.deferred_detectors).toEqual([
+      "cache_ttl_mismatch",
       "repeated_patterns",
       "repeated_patterns_fp",
       "impossible_distance",
+      "origin_retries",
     ]);
     expect(result.deferred_detectors).not.toContain("credential_enumeration");
     expect(result.deferred_detectors).not.toContain("content_discovery");
@@ -843,9 +847,11 @@ describe("IP detectors from the window's ins_ip", () => {
 
   it("evaluates content_discovery in Tier 1 without deferring when raw residual builds ins_ip/ip_win, and skips when 404s are under 70%", async () => {
     const expectedRawDeferred = [
+      "cache_ttl_mismatch",
       "repeated_patterns",
       "repeated_patterns_fp",
       "impossible_distance",
+      "origin_retries",
     ];
     const detected = await answer(20);
     expect(detected.deferred_detectors).toEqual(expectedRawDeferred);
@@ -1681,10 +1687,12 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
       ))!;
       expect(res.deferred_detectors).toEqual([
         "low_and_slow",
+        "cache_ttl_mismatch",
         "repeated_patterns",
         "repeated_patterns_fp",
         "impossible_distance",
         "connection_abuse",
+        "origin_retries",
         "image_optimization_opportunities",
         "asn_metro_performance",
         "metro_delivery_degradation",
@@ -1802,9 +1810,11 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
     const res = await makeLegacyMixedHelper()({ ja4Ips: 2, ja4Reqs: 4, shieldReqs: 0 });
     expect(res.deferred_detectors).toEqual([
       "low_and_slow",
+      "cache_ttl_mismatch",
       "repeated_patterns",
       "impossible_distance",
       "connection_abuse",
+      "origin_retries",
       "image_optimization_opportunities",
       "asn_metro_performance",
       "metro_delivery_degradation",
@@ -1827,10 +1837,12 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
     const res = await makeLegacyMixedHelper()({ ja4Ips: 20, ja4Reqs: 30, shieldReqs: 10 });
     expect(res.deferred_detectors).toEqual([
       "low_and_slow",
+      "cache_ttl_mismatch",
       "repeated_patterns",
       "repeated_patterns_fp",
       "impossible_distance",
       "connection_abuse",
+      "origin_retries",
       "image_optimization_opportunities",
       "asn_metro_performance",
       "metro_delivery_degradation",
@@ -2025,12 +2037,14 @@ const defaultCtx = {
     const quiet = rawDetectorsRuledOut(mkRollup(1), mkRollup(0), "ja4");
     expect([...quiet].sort()).toEqual([
       "asn_metro_performance",
+      "cache_ttl_mismatch",
       "connection_abuse",
       "connection_type_mix",
       "crawler_disparity",
       "impossible_distance",
       "low_and_slow",
       "metro_delivery_degradation",
+      "origin_retries",
       "orphaned_deep_crawl",
       "repeated_patterns",
       "repeated_patterns_fp",

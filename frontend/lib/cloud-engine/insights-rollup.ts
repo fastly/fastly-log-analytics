@@ -82,6 +82,8 @@ export const INSIGHTS_DEFERRED: ReadonlySet<string> = new Set([
 
 /** Window-only detectors that need raw window Parquet when Tier 1 evaluates summaries-only. */
 const SUMMARY_WINDOW_DEFERRED: ReadonlySet<string> = new Set([
+  "cache_ttl_mismatch",
+  "origin_retries",
   "image_optimization_opportunities",
   "impossible_distance",
   "repeated_patterns",
@@ -1222,6 +1224,26 @@ export function rawDetectorsRuledOut(
   if (windowRequests < 13) {
     ruled.add("repeated_patterns");
     ruled.add("repeated_patterns_fp");
+  }
+  if (windowRequests < 10) {
+    ruled.add("cache_ttl_mismatch");
+    ruled.add("origin_retries");
+  }
+  const wCache = window.fields.get("cache");
+  if (wCache && wCache.size > 0 && !window.truncated.has("all_fields/cache")) {
+    let hitReqs = 0;
+    for (const [val, cnt] of wCache) {
+      if (val.startsWith("HIT")) hitReqs += cnt;
+    }
+    if (hitReqs < 10) ruled.add("cache_ttl_mismatch");
+  }
+  const wOst = window.fields.get("ost");
+  if (wOst && wOst.size > 0 && !window.truncated.has("all_fields/ost")) {
+    let ostReqs = 0;
+    for (const [val, cnt] of wOst) {
+      if (val) ostReqs += cnt;
+    }
+    if (ostReqs < 10) ruled.add("origin_retries");
   }
   if (windowRequests < 2) ruled.add("impossible_distance");
   if (baselineRequests < 50) {

@@ -160,6 +160,17 @@ struct MetricAgg {
     hist: Hist,
 }
 
+fn beacon_id_for_row(req_id: Option<&str>, cid: Option<&str>, row_ts_ms: i64) -> Option<String> {
+    if let Some(rid) = req_id.filter(|s| !s.is_empty()) {
+        return Some(rid.to_owned());
+    }
+    if let Some(c) = cid.filter(|s| !s.is_empty()) {
+        let sec = (row_ts_ms as f64 / 1000.0).round() as i64;
+        return Some(format!("{c}_{sec}"));
+    }
+    None
+}
+
 #[derive(Default)]
 struct VitalsTotalAgg {
     count: i64,
@@ -292,6 +303,7 @@ fn top_k<K: Ord + Clone, V>(
 pub struct BundleAcc {
     metrics: BTreeMap<(i64, String), MetricAgg>,
     vitals_totals: BTreeMap<i64, VitalsTotalAgg>,
+    beacons: BTreeMap<(i64, String), Hll>,
     pages: BTreeMap<String, PageAgg>,
     pages_truncated: bool,
     envs: [BTreeMap<String, i64>; 3],
@@ -415,6 +427,16 @@ impl BundleAcc {
                         let entry = self.vitals_totals.entry(bucket5).or_default();
                         entry.count += get_i64(counts, row).unwrap_or(0);
                         merge_hll_opt(&mut entry.cid_hll, get_bin(cid_hlls, row))?;
+                    }
+                    "beacon" => {
+                        let Some(bucket5) = get_ts(buckets, row) else {
+                            continue;
+                        };
+                        let Some(cat) = get_str(keys, row) else {
+                            continue;
+                        };
+                        let entry = self.beacons.entry((bucket5, cat.to_owned())).or_default();
+                        merge_hll_opt(entry, get_bin(cid_hlls, row))?;
                     }
                     "page" => {
                         let path = get_str(keys, row).unwrap_or("/");
@@ -583,6 +605,25 @@ impl BundleAcc {
             out.cls_hist.append_null();
             out.inp_hist.append_null();
             out.cid_hll.append_value(agg.cid_hll.to_bytes());
+            out.msg_hll.append_null();
+            out.min_line.append_null();
+            out.min_col.append_null();
+            out.last_ts.append_null();
+            out.truncated.append_null();
+        }
+
+        for ((bucket5, cat), hll) in &self.beacons {
+            out.kind.append_value("beacon");
+            out.bucket.append_value(*bucket5);
+            out.key.append_value(cat);
+            out.count.append_null();
+            out.good.append_null();
+            out.poor.append_null();
+            out.value_hist.append_null();
+            out.lcp_hist.append_null();
+            out.cls_hist.append_null();
+            out.inp_hist.append_null();
+            out.cid_hll.append_value(hll.to_bytes());
             out.msg_hll.append_null();
             out.min_line.append_null();
             out.min_col.append_null();
@@ -773,6 +814,7 @@ pub fn write_summary(
         let os = col_str(batch, "os");
         let device = col_str(batch, "device");
         let cid = col_str(batch, "cid");
+        let req_id = col_str(batch, "req_id");
         let sample_rate = col_f64(batch, "sample_rate");
 
         for row in 0..batch.num_rows() {
@@ -792,6 +834,26 @@ pub fn write_summary(
             }
 
             let upper = get_str(name, row).unwrap_or("").to_ascii_uppercase();
+            if let Some(bid) = beacon_id_for_row(get_str(req_id, row), get_str(cid, row), row_ts) {
+                let bh = hll::hash(&bid);
+                acc.beacons
+                    .entry((bucket5, "all".into()))
+                    .or_default()
+                    .add_hash(bh);
+                acc.beacons
+                    .entry((bucket5, "vitals".into()))
+                    .or_default()
+                    .add_hash(bh);
+                let cat = if upper.starts_with("EVENT_") {
+                    "interaction"
+                } else {
+                    "pageview"
+                };
+                acc.beacons
+                    .entry((bucket5, cat.into()))
+                    .or_default()
+                    .add_hash(bh);
+            }
             let val = get_f64(value, row);
             let m = acc.metrics.entry((bucket5, upper.clone())).or_default();
             m.count += 1;
@@ -840,6 +902,7 @@ pub fn write_summary(
         let line = col_i32(batch, "error_line");
         let col = col_i32(batch, "error_col");
         let cid = col_str(batch, "cid");
+        let req_id = col_str(batch, "req_id");
         let sample_rate = col_f64(batch, "sample_rate");
 
         for row in 0..batch.num_rows() {
@@ -854,6 +917,21 @@ pub fn write_summary(
             let bucket5 = row_ts
                 .map(|t| t - t.rem_euclid(BUCKET_MS))
                 .unwrap_or(default_bucket - default_bucket.rem_euclid(BUCKET_MS));
+            if let Some(bid) = beacon_id_for_row(
+                get_str(req_id, row),
+                get_str(cid, row),
+                row_ts.unwrap_or(default_bucket),
+            ) {
+                let bh = hll::hash(&bid);
+                acc.beacons
+                    .entry((bucket5, "all".into()))
+                    .or_default()
+                    .add_hash(bh);
+                acc.beacons
+                    .entry((bucket5, "error".into()))
+                    .or_default()
+                    .add_hash(bh);
+            }
             let et = acc.errors_totals.entry(bucket5).or_default();
             et.count += 1;
             if let Some(c) = get_str(cid, row) {
@@ -1040,5 +1118,103 @@ mod tests {
         resumed2.fold(w2).unwrap();
         resumed2.prune();
         assert_eq!(resumed2.write().unwrap(), bytes);
+    }
+
+    #[test]
+    fn write_summary_and_merge_windows_track_distinct_beacon_hlls_across_categories() {
+        let start = 1_800_000_000;
+        let ts = start * 1000;
+        let v_batch = RecordBatch::try_new(
+            super::super::rum::vitals_schema(),
+            vec![
+                Arc::new(
+                    TimestampMillisecondArray::from(vec![ts, ts, ts, ts]).with_timezone("UTC"),
+                ),
+                Arc::new(StringArray::from(vec![
+                    "TIME_TO_FIRST_BYTE",
+                    "LCP",
+                    "EVENT_CLICK",
+                    "EVENT_SCROLL",
+                ])),
+                Arc::new(Float64Array::from(vec![120.0, 1200.0, 10.0, 20.0])),
+                Arc::new(StringArray::from(vec!["good", "good", "good", "good"])),
+                Arc::new(StringArray::from(vec!["/", "/", "/", "/"])),
+                Arc::new(StringArray::from(vec![
+                    "Chrome", "Chrome", "Chrome", "Chrome",
+                ])),
+                Arc::new(StringArray::from(vec!["Linux", "Linux", "Linux", "Linux"])),
+                Arc::new(StringArray::from(vec![
+                    "Desktop", "Desktop", "Desktop", "Desktop",
+                ])),
+                Arc::new(StringArray::from(vec!["cid-1", "cid-1", "cid-1", "cid-2"])),
+                Arc::new(StringArray::from(vec![
+                    Some("req-1"),
+                    Some("req-1"),
+                    Some("req-1"),
+                    Some("req-2"),
+                ])),
+                Arc::new(StringArray::from(vec![None::<&str>; 4])),
+                Arc::new(StringArray::from(vec![None::<&str>; 4])),
+                Arc::new(StringArray::from(vec![Some("US"); 4])),
+                Arc::new(StringArray::from(vec![None::<&str>; 4])),
+                Arc::new(StringArray::from(vec![None::<&str>; 4])),
+                Arc::new(StringArray::from(vec![None::<&str>; 4])),
+                Arc::new(StringArray::from(vec![None::<&str>; 4])),
+                Arc::new(Float64Array::from(vec![None::<f64>; 4])),
+                Arc::new(Float64Array::from(vec![1.0, 1.0, 1.0, 1.0])),
+            ],
+        )
+        .unwrap();
+        let e_batch = RecordBatch::try_new(
+            super::super::rum::errors_schema(),
+            vec![
+                Arc::new(TimestampMillisecondArray::from(vec![ts, ts]).with_timezone("UTC")),
+                Arc::new(StringArray::from(vec!["Boom", "Boom2"])),
+                Arc::new(StringArray::from(vec!["app.js", "app.js"])),
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(StringArray::from(vec!["/", "/"])),
+                Arc::new(StringArray::from(vec!["Chrome", "Chrome"])),
+                Arc::new(StringArray::from(vec!["Linux", "Linux"])),
+                Arc::new(StringArray::from(vec!["Desktop", "Desktop"])),
+                Arc::new(StringArray::from(vec!["cid-1", "cid-3"])),
+                Arc::new(StringArray::from(vec![Some("req-1"), None::<&str>])),
+                Arc::new(StringArray::from(vec![None::<&str>; 2])),
+                Arc::new(StringArray::from(vec![None::<&str>; 2])),
+                Arc::new(StringArray::from(vec![Some("US"); 2])),
+                Arc::new(StringArray::from(vec![None::<&str>; 2])),
+                Arc::new(StringArray::from(vec![None::<&str>; 2])),
+                Arc::new(StringArray::from(vec![None::<&str>; 2])),
+                Arc::new(StringArray::from(vec![None::<&str>; 2])),
+                Arc::new(Float64Array::from(vec![None::<f64>; 2])),
+                Arc::new(Float64Array::from(vec![1.0, 1.0])),
+            ],
+        )
+        .unwrap();
+
+        let bytes = write_summary(&[&v_batch], &[&e_batch], start).unwrap();
+        let merged = merge_windows(&[&bytes]).unwrap();
+        let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(merged))
+            .unwrap()
+            .build()
+            .unwrap();
+        let mut beacon_counts = BTreeMap::new();
+        for batch in reader {
+            let batch = batch.unwrap();
+            let kinds = col_str(&batch, "kind").unwrap();
+            let keys = col_str(&batch, "key").unwrap();
+            let cid_hlls = col_bin(&batch, "cid_hll").unwrap();
+            for row in 0..batch.num_rows() {
+                if kinds.value(row) == "beacon" {
+                    let hll = Hll::from_bytes(cid_hlls.value(row)).unwrap();
+                    beacon_counts.insert(keys.value(row).to_string(), hll.count());
+                }
+            }
+        }
+        assert_eq!(beacon_counts.get("all").copied(), Some(3));
+        assert_eq!(beacon_counts.get("vitals").copied(), Some(2));
+        assert_eq!(beacon_counts.get("pageview").copied(), Some(1));
+        assert_eq!(beacon_counts.get("interaction").copied(), Some(2));
+        assert_eq!(beacon_counts.get("error").copied(), Some(2));
     }
 }
