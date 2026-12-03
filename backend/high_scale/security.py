@@ -1258,8 +1258,8 @@ def security_aggregates(
                     c = int(r.count if hasattr(r, "count") else r.get("count") or 0)
                     ts_counts[(t, b)] = ts_counts.get((t, b), 0) + c
                 for r in fb_ts:
-                    k = (str(r["time"]), str(r["bot_name"]))
-                    ts_counts[k] = ts_counts.get(k, 0) + int(r["count"])
+                    ts_key = (str(r["time"]), str(r["bot_name"]))
+                    ts_counts[ts_key] = ts_counts.get(ts_key, 0) + int(r["count"])
                 ts_rows = [{"time": t, "bot_name": b, "count": c} for (t, b), c in sorted(ts_counts.items())]
                 res["ngwaf_verified_bots"] = bots_rows
                 res["ngwaf_verified_bots_ts"] = ts_rows

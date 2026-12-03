@@ -565,7 +565,10 @@ _DOMAIN_STEM_RE = re.compile(r"^(?:https?://)?(?:www\.)?([^/.:;\s]+)", re.IGNORE
 _SEED_PATH = Path(__file__).resolve().parent.parent / "well_known_bots_seed.json"
 _seed_entries_cache: list[dict] | None = None
 _seed_matcher_fn: Callable[[str], tuple[dict, ...]] | None = None
-_bot_display_index: tuple[int, dict[str, str], list[tuple[str, str]]] | None = None
+_bot_display_index: (
+    tuple[int, dict[str, str], list[tuple[str, str]], dict[str, dict[str, Any]], list[tuple[str, dict[str, Any]]]]
+    | None
+) = None
 _seed_lock = threading.RLock()
 
 

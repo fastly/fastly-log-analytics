@@ -228,10 +228,11 @@ def summarize_bot_efficiency_rows(
             vid = bot_id.split("-")[0].lower()
             stems = set(extract_entry_referral_stems(matched_entry)) | vendor_stems.get(vid, set())
         else:
-            bot_id = raw_tok
-            bot_name = resolve_bot_display_name(raw_tok, default="Other Bot")
+            raw_tok_s = raw_tok or ""
+            bot_id = raw_tok_s
+            bot_name = resolve_bot_display_name(raw_tok_s, default="Other Bot")
             category = "General Bot"
-            stem = _BOT_TOKEN_SUFFIX_RE.sub("", raw_tok).strip("-_.")
+            stem = _BOT_TOKEN_SUFFIX_RE.sub("", raw_tok_s).strip("-_.")
             stems = {stem} if len(stem) >= 3 else set()
         bucket = bot_agg.get(bot_id)
         if bucket is None:
