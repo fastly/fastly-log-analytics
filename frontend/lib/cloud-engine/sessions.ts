@@ -685,6 +685,10 @@ export function buildSessionsCteSql(options: {
   `;
 }
 
+export function isDuckDbOomError(error: unknown): boolean {
+  return error instanceof Error && /Out of Memory Error|could not allocate block/i.test(error.message);
+}
+
 /**
  * Pass 2: each page session's smallest UA and distinct URL count (unless that ranked it), read from
  * only the files its span overlaps, one merged span at a time.
@@ -731,7 +735,7 @@ async function enrichSessionsPage(
         read.release?.();
       }
     } catch (error) {
-      if (!(error instanceof CloudBudgetError) || !ctx.streamRange) throw error;
+      if ((!(error instanceof CloudBudgetError) && !isDuckDbOomError(error)) || !ctx.streamRange) throw error;
       const merged = new Map<number, { ua: string | null; urls: Set<number> }>();
       for (const idx of inSpan) merged.set(idx, { ua: null, urls: new Set() });
       await ctx.streamRange(span.startMs, span.endMs + 1, columns, async (read) => {
@@ -1113,7 +1117,7 @@ export async function handleSessionsListChunked(
     const hasUrl = chunkCols.has("url") && wantUrls;
     const filterSql = sessionsFilterSql(body.filters, read.getCustomColumnTypes?.() ?? ctx.customColumnTypes);
     const tableName = requireSafeIdent(ctx.tableName ?? "requests", "tableName");
-    const rows = await read.executeSql<Record<string, unknown>>(`
+    const ctesSql = `
       WITH base AS (
         SELECT ${msSql} AS t, "ip", ${hasJa4 ? '"ja4"' : 'CAST(NULL AS VARCHAR) AS "ja4"'}
           ${hasCmcd ? ', "cmcd_sid"' : ""}
@@ -1146,8 +1150,10 @@ export async function handleSessionsListChunked(
             PARTITION BY k ORDER BY minute ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
           ) AS sid
         FROM (SELECT k, minute, first_t - LAG(last_t) OVER (PARTITION BY k ORDER BY minute) AS gap FROM minutes)
-      )
-      SELECT c."ip", c."ja4",
+      )`;
+    const rows = await read.executeSql<Record<string, unknown>>(`
+      ${ctesSql}
+      SELECT c."ip", c."ja4", m.sid,
         MIN(b.t)::BIGINT AS start_t, MAX(b.t)::BIGINT AS end_t, COUNT(*)::BIGINT AS req_count,
         ${hasCmcd ? `COUNT(*) FILTER (WHERE "cmcd_sid" IS NOT NULL AND "cmcd_sid" != '')::BIGINT` : "0::BIGINT"} AS streaming_reqs,
         ${hasEdgeSid ? 'MAX("edge_sid")' : "NULL::VARCHAR"} AS edge_sid,
@@ -1159,13 +1165,32 @@ export async function handleSessionsListChunked(
         ${hasStatus ? 'COUNT(*) FILTER (WHERE "status" >= 500)::BIGINT' : "0::BIGINT"} AS reqs_5xx,
         ${hasBytes ? 'COALESCE(SUM("resp_bytes"), 0)::BIGINT' : "0::BIGINT"} AS total_bytes,
         ${hasRtt ? 'COUNT("tcp_rtt")::BIGINT AS rtt_n, MIN("tcp_rtt")::DOUBLE AS rtt_min, QUANTILE_CONT("tcp_rtt", [0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) AS rtt_qs, MAX("tcp_rtt")::DOUBLE AS rtt_max' : "0::BIGINT AS rtt_n"},
-        ${hasUa ? 'MIN("ua")' : "NULL::VARCHAR"} AS ua,
-        ${hasUrl ? 'LIST(DISTINCT "url") FILTER (WHERE "url" IS NOT NULL)' : "NULL"} AS urls
+        ${hasUa ? 'MIN("ua")' : "NULL::VARCHAR"} AS ua
       FROM keyed b
       JOIN minute_sessions m ON b.k = m.k AND b.t // 60000 = m.minute
       JOIN clients c ON b.k = c.k
       GROUP BY c."ip", c."ja4", m.sid
     `, [], ctx.signal);
+
+    const urlHashesBySess = new Map<string, Set<string>>();
+    if (hasUrl && rows.length > 0) {
+      const urlHashRows = await read.executeSql<Record<string, unknown>>(`
+        ${ctesSql}
+        SELECT c."ip", c."ja4", m.sid, CAST(HASH(b."url") >> 12 AS BIGINT) AS h
+        FROM keyed b
+        JOIN minute_sessions m ON b.k = m.k AND b.t // 60000 = m.minute
+        JOIN clients c ON b.k = c.k
+        WHERE b."url" IS NOT NULL
+        GROUP BY c."ip", c."ja4", m.sid, h
+      `, [], ctx.signal);
+      for (const ur of urlHashRows) {
+        if (ur.h == null) continue;
+        const sk = `${String(ur.ip ?? "")}\0${ur.ja4 == null ? "" : String(ur.ja4)}\0${String(ur.sid ?? "")}`;
+        let set = urlHashesBySess.get(sk);
+        if (!set) { set = new Set(); urlHashesBySess.set(sk, set); }
+        set.add(String(ur.h));
+      }
+    }
 
     for (const r of rows) {
       const ip = String(r.ip ?? "");
@@ -1189,8 +1214,7 @@ export async function handleSessionsListChunked(
           max: r.rtt_max != null ? Number(r.rtt_max) : null,
         });
       }
-      const urls = new Set<string>();
-      if (Array.isArray(r.urls)) for (const u of r.urls) if (u != null) urls.add(String(u));
+      const urls = urlHashesBySess.get(`${key}\0${String(r.sid ?? "")}`) ?? new Set<string>();
       list.push({
         ip,
         ja4,

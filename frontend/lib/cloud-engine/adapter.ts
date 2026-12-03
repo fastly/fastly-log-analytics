@@ -150,6 +150,7 @@ import {
   handleSessionsDetail,
   handleSessionsList,
   handleSessionsListChunked,
+  isDuckDbOomError,
   openSessionToken,
   sessionsDetailColumns,
   sessionsListColumns,
@@ -4556,7 +4557,7 @@ async function dispatchCloudRequest(
       return jsonResponse(res.body, request, undefined, res.status);
     } catch (error) {
       const sessScan = sessionScans.get(request);
-      if (!(error instanceof CloudBudgetError) || !sessScan) throw error;
+      if ((!(error instanceof CloudBudgetError) && !isDuckDbOomError(error)) || !sessScan) throw error;
       const listCols = sessionsListColumns(params.filters, params.sort_by);
       const rgFilters = listCols ? extractRowGroupFilters(params) : [];
       const res = await handleSessionsListChunked(

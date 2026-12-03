@@ -458,4 +458,58 @@ describe("cloud-engine sessions & session scoring module", () => {
       await engine.reset();
     }
   });
+
+  it("falls back to streamRange in Pass 2 when loadRange hits DuckDB-WASM 244 MiB OOM", async () => {
+    const engine = new DuckDBAnalyticalEngine();
+    try {
+      await engine.executeSql(`INSERT INTO requests (scoped_key, ts_ms, "timestamp", ip, ja4, url, ua, status) VALUES
+        ('s1', ${Date.parse("2026-11-21T01:00:00Z")}, '2026-11-21T01:00:00Z'::TIMESTAMPTZ, '192.0.2.9', 'j9', '/a', 'Agent/2.0', 200),
+        ('s1', ${Date.parse("2026-11-21T01:01:00Z")}, '2026-11-21T01:01:00Z'::TIMESTAMPTZ, '192.0.2.9', 'j9', '/b', 'Agent/2.0', 200)`);
+      let streamed = false;
+      const streamRange: Parameters<typeof handleSessionsListChunked>[1]["streamRange"] = async (_from, _to, _cols, onChunk) => {
+        streamed = true;
+        await onChunk({
+          presentColumns: async () => new Set(["timestamp", "ip", "ja4", "url", "ua"]),
+          runSql: (sql) => engine.executeSql(sql),
+        });
+      };
+      const res = await handleSessionsListChunked(
+        {
+          start_time: "2026-11-21T00:00:00Z",
+          end_time: "2026-11-22T00:00:00Z",
+          limit: 25,
+          sort_by: "session_start",
+          sort_dir: "desc",
+        },
+        {
+          availableColumns: new Set(["timestamp", "ip", "ja4", "url", "ua", "status"]),
+          loadRange: async () => ({
+            presentColumns: async () => new Set(["timestamp", "ip", "ja4", "url", "ua"]),
+            runSql: async () => {
+              throw new Error("Out of Memory Error: could not allocate block of size 256.0 KiB (244.0 MiB/244.1 MiB used)");
+            },
+          }),
+          streamRange,
+        } as unknown as Parameters<typeof handleSessionsListChunked>[1],
+        async (onChunk) => {
+          await onChunk({
+            assertCurrent: () => {},
+            release: () => {},
+            getPresentColumns: async () => new Set(["timestamp", "ip", "ja4", "url", "ua", "status"]),
+            getCustomColumnTypes: () => new Map(),
+            getFileMeta: () => undefined,
+            querySql: async () => [],
+            executeSql: (sql) => engine.executeSql(sql),
+          });
+        },
+      );
+      expect(streamed).toBe(true);
+      expect(res.status).toBe(200);
+      if ("sessions" in res.body) {
+        expect(res.body.sessions[0]).toMatchObject({ ip: "192.0.2.9", ua: "Agent/2.0", unique_urls: 2, req_count: 2 });
+      }
+    } finally {
+      await engine.reset();
+    }
+  });
 });
