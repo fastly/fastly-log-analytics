@@ -582,7 +582,9 @@ fn rejected_job_claim_releases_the_service_lease() {
     let platform = Platform::new();
     let job = platform.provision()["job"].clone();
     let step = format!("/api/admin/jobs/{}/step", job["id"].as_str().unwrap());
-    platform.reject_job_claim.store(true, Ordering::SeqCst);
+    // Exhaust both the initial claim and the `get_confirmed` retry so the step rejects and
+    // must release the service lease rather than stranding it.
+    platform.reject_job_claim.store(2, Ordering::SeqCst);
     let rejected = platform.call("POST", &step, json!({}));
     assert_eq!(rejected.status, 409);
     assert_eq!(

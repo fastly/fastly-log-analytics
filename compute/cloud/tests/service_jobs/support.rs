@@ -13,7 +13,7 @@ use std::{
 use std::{
     collections::BTreeMap,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc, Arc, Mutex,
     },
 };
@@ -116,7 +116,7 @@ pub(super) struct Platform {
     pub(super) fail_timeout_checkpoint: AtomicBool,
     pub(super) fail_checkpoint_step: Mutex<Option<&'static str>>,
     pub(super) journal_delay_ms: AtomicU64,
-    pub(super) reject_job_claim: AtomicBool,
+    pub(super) reject_job_claim: AtomicUsize,
     pub(super) shield: AtomicBool,
     pub(super) status_cache: Mutex<BTreeMap<String, fastly_log_analytics::shell::CoreCacheEntry>>,
     pub(super) enable_status_cache: AtomicBool,
@@ -161,7 +161,7 @@ impl Platform {
             clock: AtomicU64::new(1_800_000_000),
             random: AtomicU64::new(1),
             before_lease: Mutex::new(None),
-            reject_job_claim: AtomicBool::new(false),
+            reject_job_claim: AtomicUsize::new(0),
             shield: AtomicBool::new(false),
             status_cache: Default::default(),
             enable_status_cache: AtomicBool::new(false),
@@ -448,7 +448,10 @@ impl Runtime for Platform {
         }
         if key.starts_with("job:")
             && value["status"] == "running"
-            && self.reject_job_claim.swap(false, Ordering::SeqCst)
+            && self
+                .reject_job_claim
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
         {
             return Ok(false);
         }

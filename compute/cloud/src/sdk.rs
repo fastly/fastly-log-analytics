@@ -334,7 +334,6 @@ impl FastlyRuntime {
                     .with_header("fastly-key", token)
                     .with_header("if-generation-match", generation.to_string())
                     .with_header("content-type", "application/octet-stream")
-                    .with_header("content-length", body.len().to_string())
                     .with_header("cache-control", "no-cache")
                     .with_body(body.as_bytes().to_vec()),
                 "api_fastly",
@@ -968,23 +967,26 @@ impl Runtime for FastlyRuntime {
                             } else {
                                 None
                             };
+                            let mut rest_err: Option<String> = None;
                             if let (Some(g), Some(token)) = (parsed_gen, rest_token) {
                                 let rest_ts = now();
                                 let mut rest_val = value.clone();
                                 rest_val["_kv_written_ms"] = rest_ts.into();
-                                // If the conditional REST PUT also got 412 (dead/stale gen) or
-                                // failed transiently, fall through so monotonic local-POP
-                                // stale-cache healing (`allow_stale_pop_overwrite`) can still
-                                // recover after >=2s, or record `dead_generation` and return
-                                // `Ok(false)` cleanly.
-                                if let Ok(Some(new_gen)) =
-                                    self.admin_cas_fresh(key, g, &rest_val.to_string(), &token)
-                                {
-                                    self.admin_writes.borrow_mut().insert(key.into(), rest_ts);
-                                    let mut state = coord.unwrap_or_default();
-                                    state.record_rest_commit(rest_ts, rest_val, new_gen);
-                                    self.kv_coord_put(key, &state);
-                                    return Ok(true);
+                                // Only a genuine 412 (`Ok(None)`) means `g` is dead (`record_dead`).
+                                // On HTTP/network errors (`Err`), still allow monotonic local-POP
+                                // stale-cache healing if already eligible, else return `Err` so the
+                                // caller gets `state_write_failed` instead of poisoning `kv_coord`
+                                // and reporting a false `generation_conflict`.
+                                match self.admin_cas_fresh(key, g, &rest_val.to_string(), &token) {
+                                    Ok(Some(new_gen)) => {
+                                        self.admin_writes.borrow_mut().insert(key.into(), rest_ts);
+                                        let mut state = coord.unwrap_or_default();
+                                        state.record_rest_commit(rest_ts, rest_val, new_gen);
+                                        self.kv_coord_put(key, &state);
+                                        return Ok(true);
+                                    }
+                                    Ok(None) => {}
+                                    Err(err) => rest_err = Some(err),
                                 }
                             }
                             let now_ms = now();
@@ -1030,6 +1032,9 @@ impl Runtime for FastlyRuntime {
                                     }));
                                     return Ok(true);
                                 }
+                            }
+                            if let Some(err) = rest_err {
+                                return Err(err);
                             }
                             let mut state = coord.unwrap_or_default();
                             if state.record_dead(g_str, now_ms) {
