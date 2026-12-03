@@ -11,10 +11,11 @@ import { requireSafeIdent } from "./sql-validator";
 import { redactQueryRowsForPii } from "./query";
 import { maskIp } from "./pii-mask";
 import { CloudBudgetError } from "./dashboard/budget";
-import { arrowValueToJs, compileFiltersToSql, duckSqlString, type DuckDBColumnType, type DuckDBReadContext } from "./dashboard/duckdb";
+import { compileFiltersToSql, duckSqlString, type DuckDBColumnType, type DuckDBReadContext } from "./dashboard/duckdb";
 import { TDigest } from "./dashboard/tdigest";
 import {
   buildSessionsEnrichSql,
+  buildSessionsEnrichUrlHashesSql,
   SESSIONS_ENRICH_COLUMNS,
   SESSIONS_FIRST_SLICE_MS,
   SESSIONS_PAGE_ONLY_COLUMNS,
@@ -731,7 +732,7 @@ async function enrichSessionsPage(
       }
     } catch (error) {
       if (!(error instanceof CloudBudgetError) || !ctx.streamRange) throw error;
-      const merged = new Map<number, { ua: string | null; urls: Set<string> }>();
+      const merged = new Map<number, { ua: string | null; urls: Set<number> }>();
       for (const idx of inSpan) merged.set(idx, { ua: null, urls: new Set() });
       await ctx.streamRange(span.startMs, span.endMs + 1, columns, async (read) => {
         try {
@@ -739,28 +740,33 @@ async function enrichSessionsPage(
           const chunkUa = ua && chunkCols.has("ua");
           const chunkUrls = urls && chunkCols.has("url");
           if (!chunkUa && !chunkUrls) return;
-          const found = await read.runSql(buildSessionsEnrichSql({
+          const spanKeys = inSpan.map((i) => keys[i]);
+          const common = {
             tableName: ctx.tableName ?? "requests",
-            keys: inSpan.map((i) => keys[i]),
+            keys: spanKeys,
             hasJa4: chunkCols.has("ja4"),
             msSql: sessionsMsSql(chunkCols),
             filterSql: sessionsFilterSql(body.filters, ctx.customColumnTypes),
-            ua: chunkUa,
-            urls: chunkUrls,
-            collectUrls: true,
-          }));
-          for (const row of found) {
-            const entry = merged.get(inSpan[Number(row.i)]);
-            if (!entry) continue;
-            if (chunkUa && row.ua != null) {
-              const s = String(row.ua);
-              if (entry.ua == null || s < entry.ua) entry.ua = s;
-            }
-            if (chunkUrls && row.urls != null) {
-              const rawUrls = arrowValueToJs(row.urls);
-              if (Array.isArray(rawUrls)) {
-                for (const u of rawUrls) if (u != null) entry.urls.add(String(u));
+          };
+          if (chunkUa) {
+            const foundUa = await read.runSql(buildSessionsEnrichSql({
+              ...common,
+              ua: true,
+              urls: false,
+            }));
+            for (const row of foundUa) {
+              const entry = merged.get(inSpan[Number(row.i)]);
+              if (entry && row.ua != null) {
+                const s = String(row.ua);
+                if (entry.ua == null || s < entry.ua) entry.ua = s;
               }
+            }
+          }
+          if (chunkUrls) {
+            const foundUrls = await read.runSql(buildSessionsEnrichUrlHashesSql(common));
+            for (const row of foundUrls) {
+              const entry = merged.get(inSpan[Number(row.i)]);
+              if (entry && row.h != null) entry.urls.add(Number(row.h));
             }
           }
         } finally {

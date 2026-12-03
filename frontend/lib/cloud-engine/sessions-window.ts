@@ -100,7 +100,7 @@ export interface SessionsPageKey {
  * the distinct URL count over its key's rows inside its own [start, end],
  * which are exactly its rows since one key's sessions never overlap.
  */
-export function buildSessionsEnrichSql(options: {
+function buildSessionsEnrichBase(options: {
   tableName?: string;
   keys: readonly SessionsPageKey[];
   hasJa4: boolean;
@@ -108,7 +108,6 @@ export function buildSessionsEnrichSql(options: {
   filterSql: string;
   ua: boolean;
   urls: boolean;
-  collectUrls?: boolean;
 }): string {
   const tableName = requireSafeIdent(options.tableName ?? "requests", "tableName");
   const text = (value: string | null) => value == null ? "CAST(NULL AS VARCHAR)" : `CAST(${duckSqlString(value)} AS VARCHAR)`;
@@ -116,14 +115,6 @@ export function buildSessionsEnrichSql(options: {
     `(${i}, ${text(key.ip)}, ${text(key.ja4)}, ${Math.trunc(key.startMs)}::BIGINT, ${Math.trunc(key.endMs)}::BIGINT)`);
   const fromMs = Math.min(...options.keys.map((key) => key.startMs));
   const toMs = Math.max(...options.keys.map((key) => key.endMs));
-  const stats = [
-    options.ua ? `MIN(r."ua") AS ua` : null,
-    options.urls
-      ? (options.collectUrls
-          ? `LIST(DISTINCT r."url") FILTER (WHERE r."url" IS NOT NULL) AS urls`
-          : `COUNT(DISTINCT r."url") AS unique_urls`)
-      : null,
-  ].filter(Boolean);
   return `
     WITH page_keys AS (
       SELECT * FROM (VALUES ${values.join(", ")}) AS v(i, ip, ja4, s, e)
@@ -135,10 +126,48 @@ export function buildSessionsEnrichSql(options: {
         AND ${options.msSql} >= ${Math.trunc(fromMs)}
         AND ${options.msSql} <= ${Math.trunc(toMs)}
         AND (${options.filterSql})
-    )
+    )`;
+}
+
+export function buildSessionsEnrichSql(options: {
+  tableName?: string;
+  keys: readonly SessionsPageKey[];
+  hasJa4: boolean;
+  msSql: string;
+  filterSql: string;
+  ua: boolean;
+  urls: boolean;
+}): string {
+  const stats = [
+    options.ua ? `MIN(r."ua") AS ua` : null,
+    options.urls ? `COUNT(DISTINCT r."url") AS unique_urls` : null,
+  ].filter(Boolean);
+  return `
+    ${buildSessionsEnrichBase(options)}
     SELECT p.i, ${stats.join(", ")}
     FROM page_keys p
     JOIN page_rows r ON r."ip" = p.ip AND r."ja4" IS NOT DISTINCT FROM p.ja4 AND r.t BETWEEN p.s AND p.e
     GROUP BY p.i
+  `;
+}
+
+/**
+ * Chunked Pass 2 URL deduplication without materializing an Arrow LIST vector
+ * (which can exceed DuckDB-WASM's 244 MiB heap on high-cardinality sessions).
+ */
+export function buildSessionsEnrichUrlHashesSql(options: {
+  tableName?: string;
+  keys: readonly SessionsPageKey[];
+  hasJa4: boolean;
+  msSql: string;
+  filterSql: string;
+}): string {
+  return `
+    ${buildSessionsEnrichBase({ ...options, ua: false, urls: true })}
+    SELECT p.i, CAST(HASH(r."url") >> 12 AS BIGINT) AS h
+    FROM page_keys p
+    JOIN page_rows r ON r."ip" = p.ip AND r."ja4" IS NOT DISTINCT FROM p.ja4 AND r.t BETWEEN p.s AND p.e
+    WHERE r."url" IS NOT NULL
+    GROUP BY p.i, h
   `;
 }

@@ -2590,7 +2590,8 @@ fn commit<R: Runtime>(
         // all) committed it and owns the queue record; otherwise withdraw it. raw_delete never
         // consumes the record of an uncommitted plan, so leaving it when out of budget is safe.
         ctx.report.busy = true;
-        if matches!(committed, Ok(false)) && (plan.attempt == 1 || plan.attempt % 10 == 0) {
+        if matches!(committed, Ok(false)) && (plan.attempt == 1 || plan.attempt.is_multiple_of(10))
+        {
             write_log(
                 runtime,
                 ctx.buffer,

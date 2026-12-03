@@ -443,7 +443,8 @@ describe("cloud-engine sessions & session scoring module", () => {
         },
       );
       expect(res.status).toBe(200);
-      expect(chunkSqls.length).toBe(2);
+      expect(chunkSqls.length).toBeGreaterThanOrEqual(2);
+      expect(chunkSqls.some((sql) => /\bLIST\s*\(/i.test(sql))).toBe(false);
       if ("sessions" in res.body) {
         expect(res.body.sessions).toHaveLength(1);
         expect(res.body.sessions[0]).toMatchObject({
