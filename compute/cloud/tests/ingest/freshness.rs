@@ -270,6 +270,96 @@ fn source_index_peer_requires_existing_worker_auth_and_rejects_stale_root() {
 }
 
 #[test]
+fn source_index_peer_recovers_from_stale_local_watermark_via_fresh_lookup() {
+    let fake = Fake::new(BASE + 10);
+    let mut svc = service();
+    svc.log_period = 10;
+    put_raw(&fake, BASE, "a", &[line(BASE, "first")]);
+    assert_eq!(ingest_available(&fake, &svc).unwrap().converted, 1);
+
+    // Advance the authoritative KV head (simulating a coordinator `admin_get_fresh` commit),
+    // while pinning local POP `admin_get` on the worker to the previous stale generation.
+    let stale_rec = {
+        let kv = fake.kv.borrow();
+        let (g, v) = kv.get(ingest::WATERMARK_KEY).unwrap();
+        fastly_log_analytics::admin::Record {
+            generation: g.to_string(),
+            value: v.clone(),
+        }
+    };
+    fake.kv.borrow_mut().insert(
+        ingest::WATERMARK_KEY.into(),
+        (
+            stale_rec.generation.parse::<u64>().unwrap() + 1,
+            json!({"run_id": "newer-head", "key": stale_rec.value["key"]}),
+        ),
+    );
+    fake.now.set((BASE + 20) as u64);
+    put_raw(&fake, BASE, "b", &[line(BASE + 15, "second")]);
+    fake.worker_faults
+        .borrow_mut()
+        .push_back(WorkerFault::LostReply);
+    ingest_available(&fake, &svc).unwrap();
+    let request = pending_source_request(&fake, &svc);
+
+    *fake.sticky_stale_watermark.borrow_mut() = Some((stale_rec, false, true));
+    let reply = helper_response(&fake, &request);
+    assert_eq!(
+        reply["status"], "ok",
+        "worker should fall back to admin_get_fresh when local KV lags behind base_generation: {reply:?}"
+    );
+}
+
+#[test]
+fn coordinator_marks_stale_watermark_after_source_index_base_mismatch_and_commits() {
+    let fake = Fake::new(BASE + 10);
+    let mut svc = service();
+    svc.log_period = 10;
+    put_raw(&fake, BASE, "a", &[line(BASE, "first")]);
+    assert_eq!(ingest_available(&fake, &svc).unwrap().converted, 1);
+
+    let stale_rec = {
+        let kv = fake.kv.borrow();
+        let (g, v) = kv.get(ingest::WATERMARK_KEY).unwrap();
+        fastly_log_analytics::admin::Record {
+            generation: g.to_string(),
+            value: v.clone(),
+        }
+    };
+    // Authoritative KV moved ahead, while a cold coordinator POP still reads `stale_rec`.
+    fake.kv.borrow_mut().insert(
+        ingest::WATERMARK_KEY.into(),
+        (
+            stale_rec.generation.parse::<u64>().unwrap() + 1,
+            json!({
+                "run_id": "newer-head",
+                "key": stale_rec.value["key"],
+                "raw_sources": stale_rec.value["raw_sources"],
+                "catalog": stale_rec.value["catalog"],
+            }),
+        ),
+    );
+    fake.now.set((BASE + 20) as u64);
+    put_raw(&fake, BASE, "b", &[line(BASE + 15, "second")]);
+
+    // Pin coordinator `admin_get` to `stale_rec` until `mark_kv_stale` flags it dead, while
+    // `admin_get_fresh` (and the worker) reads the authoritative head.
+    *fake.sticky_stale_watermark.borrow_mut() = Some((stale_rec.clone(), true, false));
+    let first = ingest_available(&fake, &svc).unwrap();
+    assert_eq!(first.converted, 0);
+    assert!(
+        fake.dead_watermarks
+            .borrow()
+            .contains(&stale_rec.generation),
+        "source_index_base_mismatch should mark the stale watermark generation dead"
+    );
+
+    let second = ingest_available(&fake, &svc).unwrap();
+    assert_eq!(second.converted, 1);
+    assert_eq!(discover_ips(&fake), ["first", "second"]);
+}
+
+#[test]
 fn source_index_peer_does_not_classify_a_superseded_plan_as_a_base_mismatch() {
     let fake = Fake::new(BASE + 10);
     let svc = service();

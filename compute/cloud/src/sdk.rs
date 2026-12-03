@@ -1112,6 +1112,19 @@ impl Runtime for FastlyRuntime {
         }
         Ok(())
     }
+    fn mark_kv_stale(&self, key: &str, generation: &str) {
+        if !Self::is_coordinated_kv_key(key) || generation.is_empty() {
+            return;
+        }
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let mut state = self.kv_coord_get(key).unwrap_or_default();
+        if state.record_dead(generation, now_ms) {
+            self.kv_coord_put(key, &state);
+        }
+    }
     fn admin_get_fresh(
         &self,
         key: &str,

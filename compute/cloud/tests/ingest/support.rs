@@ -50,6 +50,11 @@ pub(super) struct Fake {
     /// eventually consistent KV read right after `catalog::bundles::publish` does.
     pub(super) stale_watermark_reads: Cell<u32>,
     pub(super) previous_watermark: RefCell<Option<Record>>,
+    /// Simulates a POP whose local `KVStore::lookup` remains pinned to a stale watermark record
+    /// `(record, stale_on_coordinator, stale_on_worker)` until `mark_kv_stale` records that
+    /// generation dead.
+    pub(super) sticky_stale_watermark: RefCell<Option<(Record, bool, bool)>>,
+    pub(super) dead_watermarks: RefCell<BTreeSet<String>>,
     pub(super) fail_compact_after_publish: Cell<bool>,
     pub(super) compact_conflict_after: Cell<Option<u32>>,
     pub(super) stale_compact_state: RefCell<Option<Record>>,
@@ -211,6 +216,8 @@ impl Fake {
             previous_plan: Default::default(),
             stale_watermark_reads: Cell::new(0),
             previous_watermark: Default::default(),
+            sticky_stale_watermark: Default::default(),
+            dead_watermarks: Default::default(),
             fail_compact_after_publish: Cell::new(false),
             compact_conflict_after: Cell::new(None),
             stale_compact_state: Default::default(),
@@ -487,6 +494,24 @@ impl Runtime for Fake {
             if let Some(record) = self.previous_watermark.borrow_mut().take() {
                 return Ok(Some(record));
             }
+            if let Some((record, on_coord, on_worker)) =
+                self.sticky_stale_watermark.borrow().as_ref()
+            {
+                let applies = if self.in_worker.get() {
+                    *on_worker
+                } else {
+                    *on_coord
+                };
+                if applies {
+                    if self.dead_watermarks.borrow().contains(&record.generation) {
+                        return Ok(self.kv.borrow().get(key).map(|(g, v)| Record {
+                            generation: g.to_string(),
+                            value: v.clone(),
+                        }));
+                    }
+                    return Ok(Some(record.clone()));
+                }
+            }
         }
         Ok(self.kv.borrow().get(key).map(|(g, v)| Record {
             generation: g.to_string(),
@@ -589,11 +614,26 @@ impl Runtime for Fake {
         }
         Ok(true)
     }
+    fn mark_kv_stale(&self, key: &str, generation: &str) {
+        if key == ingest::WATERMARK_KEY && !generation.is_empty() {
+            self.dead_watermarks
+                .borrow_mut()
+                .insert(generation.to_owned());
+        }
+    }
     fn admin_get_fresh(&self, key: &str, token: &str) -> Result<Option<Record>, String> {
         assert_eq!(
             token, "fos-secret",
             "fresh KV confirmation requires the configured API token"
         );
+        if key == ingest::WATERMARK_KEY {
+            self.charge()?;
+            self.kv_reads.borrow_mut().push(key.into());
+            return Ok(self.kv.borrow().get(key).map(|(g, v)| Record {
+                generation: g.to_string(),
+                value: v.clone(),
+            }));
+        }
         if key == ingest::compaction::STATE_KEY {
             self.charge()?;
             self.kv_reads.borrow_mut().push(key.into());

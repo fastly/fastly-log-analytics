@@ -126,6 +126,9 @@ pub(super) fn prepare_remote<R: Runtime>(
         return Err("source_index_reply_invalid".into());
     }
     match reply["status"].as_str() {
+        Some("stale") if reply["noop_reason"] == "source_index_base_mismatch" => {
+            return Err(SourceIndexError::BaseMismatch);
+        }
         Some("pending" | "stale") => return Err(SourceIndexError::Pending),
         Some("ok") => {}
         Some("error") => return Err("source_index_worker_failed".into()),
@@ -183,17 +186,32 @@ pub(crate) fn handle_authorized_worker<R: Runtime>(
     }
     let before = runtime.admin_remaining_calls();
     let result = (|| -> Result<Value, SourceIndexError> {
-        let current = runtime.admin_get(super::WATERMARK_KEY)?;
-        let generation = current.as_ref().map(|record| &record.generation);
+        let mut current = runtime.admin_get(super::WATERMARK_KEY)?;
+        let matches_base = |record: &Option<Record>| -> Result<bool, SourceIndexError> {
+            let generation = record.as_ref().map(|r| &r.generation);
+            let root = record
+                .as_ref()
+                .map(|r| r.value.clone())
+                .unwrap_or(Value::Null);
+            Ok(generation == input.base_generation.as_ref()
+                && root_identity(&root)? == input.base_identity)
+        };
+        if !matches_base(&current)? && runtime.admin_remaining_calls() > 2 {
+            if let Ok(Some(token)) = runtime.secret("fastly_token") {
+                if !token.is_empty() {
+                    if let Ok(fresh) = runtime.admin_get_fresh(super::WATERMARK_KEY, &token) {
+                        current = fresh;
+                    }
+                }
+            }
+        }
+        if !matches_base(&current)? {
+            return Err(SourceIndexError::BaseMismatch);
+        }
         let root = current
             .as_ref()
             .map(|record| record.value.clone())
             .unwrap_or(Value::Null);
-        if generation != input.base_generation.as_ref()
-            || root_identity(&root)? != input.base_identity
-        {
-            return Err(SourceIndexError::BaseMismatch);
-        }
         let plan = runtime.admin_get(super::PLAN_KEY)?;
         if plan.as_ref().is_none_or(|record| {
             record.value["plan_id"] != input.plan_id

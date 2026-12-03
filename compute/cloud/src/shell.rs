@@ -167,6 +167,7 @@ pub trait Runtime: SetupStores {
     ) -> Result<Option<crate::admin::Record>, String> {
         self.admin_get(key)
     }
+    fn mark_kv_stale(&self, _key: &str, _generation: &str) {}
     fn admin_cas(
         &self,
         _key: &str,

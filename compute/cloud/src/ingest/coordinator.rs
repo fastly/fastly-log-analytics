@@ -2416,6 +2416,16 @@ fn commit<R: Runtime>(
                 ctx.report.more_pending = true;
                 return Ok(());
             }
+            Err(super::source_index::SourceIndexError::BaseMismatch) => {
+                if let Some(wm) = watermark {
+                    runtime.mark_kv_stale(&ctx.watermark_key, &wm.generation);
+                }
+                let mut saved = plan.clone();
+                saved.lease_until = 0;
+                save_fenced(ctx, &plan.plan_id, plan.attempt, &saved)?;
+                ctx.report.more_pending = true;
+                return Ok(());
+            }
             Err(error) => return Err(error.to_string()),
         }
     };
