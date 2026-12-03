@@ -1,5 +1,3 @@
-"""Unit tests for High-Scale /api/usage/current-storage & log-activity cache behavior."""
-
 from __future__ import annotations
 
 import threading
@@ -34,7 +32,6 @@ def test_ingest_scoped_invalidation_preserves_usage_memo_and_rolling_swr_caches(
     usage._ARCHIVE_STORAGE_SUMMARY_CACHE["svc-ch-storage"] = (10, 3, 0, 0, True)
 
     try:
-        # Routine periodic ingest invalidation clears analytics memo, NOT usage/rolling storage caches.
         invalidate_service_cache("svc-ch-storage", scope="ingest")
         assert analytics_memo.get("svc-ch-storage:analytics") is None
         assert usage._USAGE_RESPONSE_MEMO.get("svc-ch-storage:usage") is not None
@@ -45,7 +42,6 @@ def test_ingest_scoped_invalidation_preserves_usage_memo_and_rolling_swr_caches(
         assert usage._SOURCE_STORAGE_WINDOW_CACHE.get(("svc-ch-storage", "svc-ch-storage", 30)) is not None
         assert usage._ARCHIVE_STORAGE_SUMMARY_CACHE.get("svc-ch-storage") is not None
 
-        # Explicit full invalidation (default scope="all") clears everything for svc-ch-storage.
         invalidate_service_cache("svc-ch-storage")
         assert usage._USAGE_RESPONSE_MEMO.get("svc-ch-storage:usage") is None
         assert (
@@ -88,17 +84,14 @@ def test_log_discovery_cron_invalidation_scope_depends_on_force_and_discovered(m
     inv_mock = MagicMock()
     monkeypatch.setattr(sync_mod, "invalidate_service_cache", inv_mock)
 
-    # 1. Periodic tick with 0 discovered files -> no cache invalidation at all.
     monkeypatch.setattr(sync_mod, "discover_prefix", lambda *_a, **_kw: 0)
     sync_mod._run_log_discovery_cron.__wrapped__("svc-disc", force=False)
     inv_mock.assert_not_called()
 
-    # 2. Periodic tick with newly discovered files -> ingest-scoped invalidation only.
     monkeypatch.setattr(sync_mod, "discover_prefix", lambda *_a, **_kw: 2)
     sync_mod._run_log_discovery_cron.__wrapped__("svc-disc", force=False)
     inv_mock.assert_called_once_with("svc-disc", scope="ingest")
 
-    # 3. Forced manual sync -> full invalidation.
     inv_mock.reset_mock()
     monkeypatch.setattr(sync_mod, "_claim_heavy_refresh", lambda _sid: False)
     sync_mod._run_log_discovery_cron.__wrapped__("svc-disc", force=True)
@@ -142,11 +135,8 @@ def test_prewarm_usage_storage_warms_24h_6h_and_1h_sharing_30d_source_and_archiv
 
     usage.prewarm_usage_storage("svc-pw11")
 
-    # 30-day rolling source + archive queries ran ONCE across all five windows (24h, 6h, 1h, 168h, 720h);
-    # billing ran once per window (5 total).
     assert calls == {"source": 1, "archive": 1, "billing": 5}
 
-    # Even after a routine ingest tick, cold 24h, 6h, 1h, 7d, and 30d requests all hit the rolling SWR cache!
     invalidate_service_cache("svc-pw11", scope="ingest")
     now = datetime.now(UTC)
     for hours in (24, 6, 1, 168, 720):
@@ -229,7 +219,6 @@ def test_rolling_storage_cache_key_supports_sub_hour_run_window_and_swr_billing_
     now = datetime(2026, 11, 26, 12, 0, 0, tzinfo=UTC)
     src = {"name": "svc-run", "service_id": "svc-run", "bucket": "b", "prefix": ""}
 
-    # Sub-hour rolling window (< 300s rejected, >= 300s bucketed in 5-min increments)
     assert (
         usage._rolling_storage_cache_key(
             "svc-run", src, now - timedelta(seconds=120), now, now, delete_after=True, retention_days=30
@@ -285,20 +274,17 @@ def test_rolling_storage_cache_key_supports_sub_hour_run_window_and_swr_billing_
     assert r1.storage_billing_complete is True
     assert calls == {"billing": 1, "cc_del": 1, "cc_int": 1}
 
-    # Same 5-min rolling run window 20s later hits _USAGE_ROLLING_STORAGE_CACHE with 0 backend calls
     s2_iso = (real_now - timedelta(minutes=10) + timedelta(seconds=20)).strftime("%Y-%m-%dT%H:%M:%SZ")
     e2_iso = (real_now + timedelta(seconds=20)).strftime("%Y-%m-%dT%H:%M:%SZ")
     r2 = usage.usage_current_storage(start=s2_iso, end=e2_iso, source=src)
     assert r2.is_cached is True
     assert calls == {"billing": 1, "cc_del": 1, "cc_int": 1}
 
-    # Even if rolling cache + response memo are cleared, the SWR caches for billing/cloud-copy hit on same minute
     usage._USAGE_ROLLING_STORAGE_CACHE.clear()
     usage._USAGE_RESPONSE_MEMO.cache.clear()
     usage.usage_current_storage(start=s_iso, end=e_iso, source=src)
     assert calls == {"billing": 1, "cc_del": 1, "cc_int": 1}
 
-    # Transient failure must not be cached by _swr_storage_fetch
     invalidate_service_cache("svc-run")
     pg_fail["value"] = True
     r_err1 = usage.usage_current_storage(start=s_iso, end=e_iso, source=src)

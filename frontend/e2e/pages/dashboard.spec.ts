@@ -1,8 +1,3 @@
-/**
- * E2E Page Contracts: Dashboard, Alerts, Usage, Streaming, A11y Routes,
- * SSR Hydration Smoke, Network, Assets & Shield, Performance, Origin,
- * Insights, and High-Scale Request Facts.
- */
 import { expect, test, type Page } from '@playwright/test'
 import type { components } from '../../types/api.generated'
 import {

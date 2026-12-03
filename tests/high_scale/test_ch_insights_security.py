@@ -1,5 +1,3 @@
-"""Unit tests for High-Scale ClickHouse insights and security queries."""
-
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
@@ -100,7 +98,6 @@ def test_crawler_disparity_drops_empty_grouping_set_scales_baseline_and_uses_sub
         "greatest((SELECT sum(toInt64OrZero(custom_fields['resp_bytes'])) FROM request_facts PREWHERE " in sql_sampled
     )
 
-    # Row filter drops the unconditional window-row pass-through before referer/bot predicates.
     base_section = sql_sampled.split("pre AS (")[0]
     assert "OR (referer != '' AND referer != '-')" not in base_section
     assert "AND ((referer != '' AND referer != '-') OR multiSearchAnyCaseInsensitive(ua," in base_section
@@ -110,7 +107,6 @@ def test_crawler_disparity_drops_empty_grouping_set_scales_baseline_and_uses_sub
     assert "sumIf(coalesce(resp_bytes, 0), is_b) AS b_b" in sql_unsampled
     assert "__B_SCALE__" not in sql_unsampled
 
-    # Evaluator injects filter clauses and materializes custom_fields['resp_bytes'] in site_resp_total too.
     def _handler(q: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
         if "/* insight:history */" in q:
             return [{"earliest": datetime.now(UTC) - timedelta(days=10), "window_total": 1000, "hours": []}]
@@ -164,7 +160,6 @@ def test_ip_outlier_supports_baseline_sampling_and_preserves_default() -> None:
     assert "countIf(is_b AND req_header_bytes > 0) * 8 AS rs_b_total" in sampled_sql
     assert "countIf(is_b AND conn_requests > 0) * 8 AS ca_b_total" in sampled_sql
 
-    # Evaluator passes baseline_hours automatically via inspect.signature.
     def _handler(q: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
         if "/* insight:history */" in q:
             return [{"earliest": datetime.now(UTC) - timedelta(days=10), "window_total": 1000, "hours": []}]
@@ -261,7 +256,6 @@ def test_security_combined_ngwaf_unfiltered_uses_single_projection_query_and_mem
         {"time": "2026-09-21T15:13:20Z", "bot_name": "alpha_bot", "count": 10},
     ]
 
-    # Follow-up request for a single section reuses per-section memo without re-querying ClickHouse.
     with patch("backend.config.get_ngwaf_workspace_id", return_value="ws-ngwaf-test"):
         res_single = security.security_aggregates(
             _service(client, "svc-ch-ngwaf"),

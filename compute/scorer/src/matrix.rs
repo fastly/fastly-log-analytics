@@ -22,8 +22,8 @@
 //!
 //! Wire format (little-endian) — MUST stay byte-for-byte in lockstep with the
 //! Python encoder `serialize_kv`. The cross-language fixture
-//! (`tests::parse_fsm1_cross_lang_fixture` here ↔ `test_serialize_kv_byte_exact`
-//! in `tests/scoring/test_scorer_parity_and_vectors.py`) pins the exact bytes.
+//! (`tests::parse_fsm1_cross_lang_fixture` here ↔ `test_serialize_kv_format_and_compaction`
+//! in `tests/scoring/test_scorer_and_matrix.py`) pins the exact bytes.
 //!
 //! ```text
 //!   magic[4]="FSM1" | fmt_ver u8=1 | vocab_size u32 | n_routes u32 |
@@ -422,8 +422,8 @@ mod tests {
     use super::*;
 
     /// CROSS-LANGUAGE CONTRACT: byte-identical to `SMALL_MATRIX_FSM1_HEX` in
-    /// `tests/scoring/test_matrix.py::test_serialize_kv_byte_exact`. If the FSM1
-    /// wire format changes, both fixtures update together — or a build breaks.
+    /// `tests/scoring/test_scorer_and_matrix.py::test_serialize_kv_format_and_compaction`.
+    /// If the FSM1 wire format changes, both fixtures must update together.
     const CROSS_LANG_FIXTURE_HEX: &str = "46534d310103000000030000000b00746573742d66736d312d6100000000050000000a000000130000002f636172742f686f6d652f70726f6475637473001402000002030005020f0002";
 
     #[test]
@@ -441,12 +441,12 @@ mod tests {
 
         assert_eq!(m.row_total(home), 20);
         assert_eq!(m.row_total(products), 2);
-        assert_eq!(m.row_total(cart), 0); // /cart is curr-only
+        assert_eq!(m.row_total(cart), 0);
 
         assert_eq!(m.transition_count(home, products), 15);
         assert_eq!(m.transition_count(home, cart), 5);
         assert_eq!(m.transition_count(products, cart), 2);
-        assert_eq!(m.transition_count(home, home), 0); // pair never seen
+        assert_eq!(m.transition_count(home, home), 0);
         assert_eq!(m.route_id("/nope"), None);
         assert!(m.has_rows());
     }
@@ -461,7 +461,7 @@ mod tests {
         let home = m.route_id("/home").unwrap();
         let products = m.route_id("/products").unwrap();
         assert_eq!(m.vocab_size(), 10);
-        assert_eq!(m.row_total(home), 20); // sum of the row
+        assert_eq!(m.row_total(home), 20);
         assert_eq!(m.transition_count(home, products), 15);
 
         m.set_row_total("/home", 9999);
@@ -562,7 +562,7 @@ mod tests {
         total_pairs_u32_max.extend_from_slice(&0u16.to_le_bytes()); // ver_len = 0
         total_pairs_u32_max.extend_from_slice(&0u32.to_le_bytes()); // str_off[0] = 0
         total_pairs_u32_max.extend_from_slice(&0u32.to_le_bytes()); // str_off[1] = 0
-        total_pairs_u32_max.push(1); // row_total[0] = 1
+        total_pairs_u32_max.push(1);
         total_pairs_u32_max.push(0); // row_off[0] = 0
         total_pairs_u32_max.extend_from_slice(&[0xff, 0xff, 0xff, 0xff, 0x0f]); // row_off[1] = u32::MAX
         assert!(parse_fsm1(&total_pairs_u32_max).is_none());

@@ -3,7 +3,6 @@ import { render, screen, waitFor } from "@testing-library/react";
 import { BubbleUpPanel } from "@/components/BubbleUpPanel";
 import { vi, describe, test, expect } from "vitest";
 
-// Mock fetch
 global.fetch = vi.fn(() =>
   Promise.resolve({
     ok: true,

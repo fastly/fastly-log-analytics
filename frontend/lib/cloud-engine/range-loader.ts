@@ -362,7 +362,6 @@ export async function ensureCloudRange(
   const requiredAnyColumns = projection?.requireAnyColumns?.length ? new Set(projection.requireAnyColumns) : null;
   const wider = projection?.wider;
   const widerColumns = wider ? new Set([...projection.columns, ...wider.columns]) : null;
-  // The same second-floored bound as the listing below.
   const widerFromMs = wider ? Math.floor(Date.parse(wider.from) / 1000) * 1000 : NaN;
   if (wider && !Number.isFinite(widerFromMs)) throw new Error("Invalid Cloud projection range");
   // DuckDB registers at most MAX_REGISTERED_BYTES, so a larger projection budget could only fail later.
@@ -676,7 +675,6 @@ export async function ensureCloudRange(
               }
               bfBitmask = anyMatchRg;
             } catch (_e) {
-              // Gracefully handle missing legacy files
             }
           }
 
@@ -728,7 +726,6 @@ export async function ensureCloudRange(
                   skippedKeys.add(file.scopedKey);
                 }
               } catch {
-                // Malformed cached metadata will be rejected when read below.
               }
             }
           }
@@ -818,7 +815,6 @@ export async function ensureCloudRange(
               }
               return { bytes: await latestStored.bytes(), cached: true, presentColumns };
             }
-
 
             // Resident at the budget check but evicted since.
             if (!plan && shouldReadWholeFirst(file, Date.now())) {

@@ -12,8 +12,7 @@ autocommit=True pool), shared across every service that thread touches — see
 
 This package is decomposed into concern-specific submodules (``pg_pool``,
 ``pg_schema``, ``admin_state``, ``alerts_db``, ``state_sync``, ``fos_usage``,
-``slow_queries_db``, ``cron_runs``, ``ingest_log``, ``quarantine_evidence``,
-``ingest_ledger``) with thin re-export shims at ``base`` and ``usage_log``.
+``slow_queries_db``, ``cron_runs``, ``ingest_log``, ``quarantine_evidence``) with thin re-export shims at ``base`` and ``usage_log``.
 Writes to shared state attributes are mirrored across ``metadata``, ``base``,
 ``usage_log``, and the underlying submodules via ``install_shim_module``.
 """
@@ -67,7 +66,6 @@ pg_schema = _base
 reconciliation = _base
 pg_connection = _base
 
-# Base: connection management, schema, dedup cache, parse helpers, state/alerts/views/audit.
 from backend.core.metadata.base import (
     _CLEANUP_TABLES,
     _FILE_DATE_RE,
@@ -102,8 +100,6 @@ from backend.core.metadata.base import (
     update_alert_last_triggered,
     upsert_asn_names,
 )
-
-# Ingested-files tracking + activity reporting + quarantined-file tracking.
 from backend.core.metadata.ingest_log import (
     QUARANTINE_ITEM_CAP,
     capture_evidence,
@@ -133,8 +129,6 @@ from backend.core.metadata.ingest_log import (
     purge_evidence,
     read_evidence,
 )
-
-# Source registry + usage telemetry + persistent slow-SQL history + cron run history.
 from backend.core.metadata.usage_log import (
     DEFAULT_METADATA_RETENTION,
     _query_usage_log_aggregate_rollup,

@@ -749,7 +749,6 @@ function filterFields(filters: unknown): string[] | null {
   return Object.keys(filters).map((key) => key.replace(/_\d+$/, ""));
 }
 
-/** The columns an aggregates read of `sections` needs beyond the time columns. */
 function originSectionColumns(sections: readonly string[], body: Record<string, unknown>, ttlb: boolean): string[] {
   const latency = ["ottfb", "ttfb", "cache"];
   const columns: Record<string, string[]> = {

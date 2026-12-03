@@ -2819,7 +2819,6 @@ def _build_ed25519_attestation(
     sign_count = b"\x00\x00\x00\x00"
     aaguid = b"\x00" * 16
     cred_len = len(cred_id).to_bytes(2, "big")
-    # COSE_Key: {1: 1 (OKP), 3: -8 (EdDSA), -1: 6 (Ed25519), -2: pub_bytes}
     cose_key = b"\xa4\x01\x01\x03\x27\x20\x06\x21\x58\x20" + pub_bytes
     auth_data = rp_id_hash + flags + sign_count + aaguid + cred_len + cred_id + cose_key
     att_obj = b"\xa3\x63fmt\x64none\x67attStmt\xa0\x68authData\x58" + bytes([len(auth_data)]) + auth_data
@@ -3274,7 +3273,6 @@ def build_front_vcl_wrapper(
 ) -> tuple[str, dict[str, str]]:
     """Build a falco-testable main.vcl wrapper around compute/cloud/vcl/front/main.vcl."""
     front_vcl_text = FRONT_MAIN_VCL.read_text(encoding="utf-8")
-    # Provide stub backends if main.vcl doesn't declare them directly
     auth_items = {"front_key": front_key, "cdn_key": cdn_key}
     if extra_front_auth:
         auth_items.update(extra_front_auth)
@@ -3325,7 +3323,6 @@ def make_flp_cdn_cookie(
     shash = hashlib.sha256(session_cookie.encode("utf-8")).hexdigest()[:16]
     vcl_src = FRONT_MAIN_VCL.read_text(encoding="utf-8")
 
-    # Detect if M3 bound auth_epoch/policy_version into flp_cdn payload/version prefix
     if "flp-cdn-v2~" in vcl_src and epoch != "":
         prefix = "flp-cdn-v2"
         payload = f"{sid}~{role}~{exp:010d}~{shash}~{epoch}~{scope}"

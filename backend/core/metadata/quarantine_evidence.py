@@ -212,10 +212,6 @@ def delete_quarantine_evidence(service_id: str, ids: list[int] | None = None) ->
     return int(cur.rowcount)
 
 
-# ---------------------------------------------------------------------------
-# Exact-byte local evidence storage (folded from backend.core.quarantine)
-# ---------------------------------------------------------------------------
-
 QUARANTINE_ITEM_CAP = 1_000
 _MAX_ERROR_TEXT_LENGTH = 2_000
 _service_locks: dict[str, threading.RLock] = {}
@@ -457,7 +453,7 @@ def get_node_count_avg(service_id: str) -> float | None:
     YYYY-MM-DDTHH:MM:SS — the first 'T' in the path is always the timestamp T
     (bucket/prefix segments are lowercase + numeric). Grouping by that 19-char
     substring is equivalent to the prior Python regex over file_name, but runs
-    entirely in SQLite instead of dragging every row across the boundary.
+    entirely in PostgreSQL instead of dragging every row across the boundary.
 
     Fast/slow split (mirrors ``get_log_accounting_counts``): the fast arm
     filters on ``file_date IS NOT NULL`` (the source_name prefix of

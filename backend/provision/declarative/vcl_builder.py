@@ -272,7 +272,6 @@ def generate_consolidated_snippet(state: FeatureState, subroutine: str) -> str:
 
 
 def _legacy_generate_consolidated_snippet(state: FeatureState, subroutine: str) -> str:
-    """Generate consolidated VCL for other subroutines using legacy multi-section append logic."""
     sections: list[str] = []
     if state.logging_enabled:
         capture_snippets = generate_capture_vcl(
@@ -295,7 +294,6 @@ def _legacy_generate_consolidated_snippet(state: FeatureState, subroutine: str) 
 
 
 def _generate_scoring_section_vcl(state: FeatureState, subroutine: str) -> str:
-    """Section 4: Session Scoring (if enabled)."""
     if not state.scoring.enabled:
         return ""
     scoring_vcl_dict = generate_scoring_vcl(
@@ -326,7 +324,6 @@ def _generate_scoring_section_vcl(state: FeatureState, subroutine: str) -> str:
 
 
 def _generate_rum_section_vcl(state: FeatureState, subroutine: str) -> str:
-    """Section 5: RUM (if enabled, includes Phase 1 + Phase 3 asset-fetch)."""
     if not state.rum_enabled:
         return ""
     from backend.core.fastly.client import SHIELD_MAP

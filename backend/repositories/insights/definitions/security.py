@@ -520,7 +520,7 @@ def botnet_grouping_processor(row: tuple, definition: InsightDefinition, context
         "distinct IPs",
         {"requests": row[2], "ip_ratio": round(float(row[4]), 1), "filters": {fp_col: row[0]}},
         "critical" if row[1] >= 50 else "warning",
-    )  # Raw baseline IPS
+    )
 
 
 _reg(

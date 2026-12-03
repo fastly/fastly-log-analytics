@@ -29,20 +29,16 @@ if "backend.provision.cli" in getattr(sys, "orig_argv", ()):
 __all__ = [
     "fastly",
     "parse_period",
-    # fastly_api
     "generate_capture_vcl",
     "load_log_format",
     "update_logging_endpoint",
     "validate_log_format",
-    # fos_setup
     "ensure_fos_access_key",
     "find_fos_key",
-    # orchestrator
     "_sync_crontab",
     "perform_teardown",
     "provision",
     "write_service_config",
-    # submodules & aliases
     "cli",
     "cmcd_fields",
     "fos_setup",

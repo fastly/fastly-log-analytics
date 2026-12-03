@@ -8,30 +8,7 @@ import {
 } from './lib/networkTrust'
 import { ACTIVE_SERVICE_COOKIE } from './lib/utils'
 
-// Two responsibilities live here:
-//
-//  1. Admin/analyst path gating: an analyst hitting /admin (or any
-//     other admin-only route) gets a 307 back to '/'. The Caddy-injected
-//     X-Proxied-By-Caddy header is the trust signal — present means the
-//     request came through the public Caddy path (analyst), absent means
-//     the SSH-tunnel admin path that bypasses Caddy. This closes the
-//     prior Host-header spoof where an attacker sent `Host: localhost`
-//     and was misclassified as local-admin: the Host header is sender-
-//     controlled; X-Proxied-By-Caddy is set by the trust boundary
-//     itself. The 307 (not just a backend 403) keeps the URL coherent
-//     so screen readers don't announce the blocked page title before a
-//     JS redirect runs.
-//
-//  2. Per-request nonce CSP: drops 'unsafe-inline' from script-src so
-//     an injected <script> can't execute even if some upstream
-//     sanitiser regresses. Next.js's App Router automatically threads
-//     the nonce we set on the ``x-nonce`` request header into its
-//     hydration / RSC bootstrap scripts, so callers don't need to touch
-//     <Script> nodes themselves. 'strict-dynamic' lets the nonced
-//     runtime load further chunks (which carry no nonce attribute);
-//     'unsafe-inline' stays as a fallback for browsers that don't
-//     understand nonces — modern browsers honouring CSP3 ignore it in
-//     the presence of a nonce.
+// ADR-023: proxy.ts enforces X-Proxied-By-Caddy admin/analyst 307 route gating and per-request nonce + strict-dynamic CSP.
 
 const ANALYST_BLOCKED_PREFIXES = ['/admin', '/alerts', '/usage', '/high-scale', '/logs']
 const FRONTEND_PROXY_HEADER = 'x-fla-frontend-proxy'
@@ -67,18 +44,9 @@ function requestHost(request: NextRequest): string {
   return request.nextUrl?.host || (request.url ? new URL(request.url).host : '')
 }
 
-// Same-origin /api/*, /js/* proxying for the production/
-// standalone build (dev mode fetches the backend directly cross-origin,
-// see getApiBase() and this file's CSP connect-src comment below, so this
-// path is never hit there). Used to live as next.config.ts's `rewrites()`,
-// which is called once at `next build` and its destination frozen into
-// .next/routes-manifest.json -- the standalone server reads that static
-// manifest at runtime rather than re-invoking rewrites(), so it can't see
-// a backend hostname only known at `helm install` time (Kubernetes).
-// Confirmed live: the manifest had the hardcoded 'http://caddy:80'
-// fallback baked in even though the container's actual runtime
-// API_PROXY_URL was correct. Proxy functions run fresh per request in the
-// Node.js runtime, so moving it here reads the real env on every call.
+// Bypass proxy.ts HTML gating/CSP for `/api/*`, `/js/*`, and `/rum-beacon`:
+// `/rum-beacon` terminates here (204), while `app/api/[...path]` and `app/js/[...path]`
+// (`lib/apiSsrProxy.ts`) proxy to runtime `API_PROXY_URL` (unlike build-frozen `rewrites()`).
 const API_PROXY_PREFIXES = ['/api/', '/js/']
 
 function decodePercentSafely(input: string): string {
@@ -129,18 +97,7 @@ function isBlockedDataPath(normalizedPath: string): boolean {
 // early-return here is belt-and-braces.
 const STATIC_PATH_RE = /^\/(_next\/static|_next\/image|favicon\.ico|geo\/|public\/|maplibre-gl-worker\.mjs|maplibre-gl-shared\.mjs)/
 
-// Dev-only CSP escape hatches:
-//   1. WebSocket: Turbopack (and webpack-mode) HMR connects to the dev
-//      server via ws://. Per CSP spec 'self' covers same-origin XHR but
-//      Chromium will reject ws:// even to the same host:port. Allow
-//      ws:/wss: in dev.
-//   2. 'unsafe-eval': Turbopack's HMR runtime executes module patches
-//      via eval. Prod has no HMR so this isn't needed.
-//   3. Backend origin: in dev the frontend runs on its own port
-//      (3000/3002) and the backend on 18002, so /api/* fetches are
-//      cross-origin and 'self' refuses them. In prod they share the
-//      Caddy-fronted origin. NEXT_PUBLIC_BACKEND_PORT mirrors the
-//      env var lib/api.ts reads for the same routing.
+// ADR-023: Dev-only CSP escape hatches allow Turbopack HMR WebSockets, unsafe-eval, and cross-origin localhost backend fetches.
 const IS_DEV = process.env.NODE_ENV !== 'production'
 const DEV_BACKEND_ORIGIN = (() => {
   if (!IS_DEV) return ''

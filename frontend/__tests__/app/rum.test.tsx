@@ -677,7 +677,6 @@ describe('RumClient, RumFaroVersionCard, RumSettingsDialog & RumStatusPanel', ()
 
       expect(await screen.findByText('Largest Contentful Paint (LCP)')).toBeInTheDocument()
 
-      // All 4 KPI glass tiles expose an About <Label> help trigger
       const kpiLabels = ['Total Beacons', 'Pageviews', 'Interactions', 'JavaScript Errors'] as const
       for (const label of kpiLabels) {
         expect(screen.getByRole('button', { name: `About ${label}` })).toBeInTheDocument()
@@ -687,21 +686,18 @@ describe('RumClient, RumFaroVersionCard, RumSettingsDialog & RumStatusPanel', ()
       const chartHelpButtons = screen.getAllByRole('button', { name: /about this chart/i })
       expect(chartHelpButtons).toHaveLength(16)
 
-      // Clicking a KPI ? button opens its explanation dialog
       await user.click(screen.getByRole('button', { name: 'About Total Beacons' }))
       let dialog = await screen.findByRole('dialog')
       expect(within(dialog).getByRole('heading', { name: 'Total Beacons' })).toBeInTheDocument()
       expect(within(dialog).getByText(/Faro telemetry payloads/i)).toBeInTheDocument()
       await user.keyboard('{Escape}')
 
-      // Clicking a Web Vitals ? button uses plain string helpTitle and shows thresholds
       await user.click(chartHelpButtons[0]!)
       dialog = await screen.findByRole('dialog')
       expect(within(dialog).getByRole('heading', { name: 'Largest Contentful Paint (LCP)' })).toBeInTheDocument()
       expect(within(dialog).getByText(/2\.50s/)).toBeInTheDocument()
       await user.keyboard('{Escape}')
 
-      // Clicking Live Activity Monitor ? button (last AnalyticsCard) opens its explanation
       await user.click(chartHelpButtons[15]!)
       dialog = await screen.findByRole('dialog')
       expect(within(dialog).getByRole('heading', { name: 'Live Activity Monitor' })).toBeInTheDocument()

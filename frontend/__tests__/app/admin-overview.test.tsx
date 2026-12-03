@@ -223,7 +223,6 @@ vi.mock('@/components/SessionScoring/StatusPanel', async (importOriginal) => {
   }
 })
 
-
 vi.mock('@/components/SessionScoring/TopFlaggedTable', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/components/SessionScoring/TopFlaggedTable')>()
   return {
@@ -1423,7 +1422,6 @@ describe('SessionScoring Admin Panels: StatusPanel, AuditLogTab, MatrixVersionsC
   })
 })
 
-
 describe('AdminQueuePage (/admin/queue)', () => {
   beforeEach(() => vi.clearAllMocks())
 
@@ -1795,7 +1793,6 @@ describe('admin/session-scoring page', () => {
       }),
     )
     try {
-      // Production gcTime: seeded keys must survive until the cards mount.
       renderWithQuery(<SessionScoringPage />, { queryOptions: { queries: { gcTime: 5 * 60_000 } } })
       await waitFor(() => expect(paths).toContain('/api/services/svc-default/scoring/analytics'))
       await new Promise((r) => setTimeout(r, 50))

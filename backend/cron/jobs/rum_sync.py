@@ -156,7 +156,6 @@ def _reconcile_faro_bundle(service_id: str, run_id: int | None) -> bool:
                 svcconfig.mutate_config(service_id, _restore_faro_pin)
                 return False
 
-        # 1. Cheap integrity check — every tick.
         if not faro_bundle_intact(cfg, pinned_version):
             report(f"Faro bundle v{pinned_version} missing/corrupt in FOS, restoring")
             if not _upload_and_purge(

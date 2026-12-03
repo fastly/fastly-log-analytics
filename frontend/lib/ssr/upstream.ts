@@ -289,8 +289,6 @@ export async function fetchInsightsServerSide(
   const windowHours = initialWindow || defaults.windowHours
   const baselineHours = initialBaseline || defaults.baselineHours
 
-  // Without a service id the backend 400s — return the tokens so the page can
-  // still build the (unseeded) client key path, but no data to seed.
   if (!serviceId) return null
 
   const data = parseSsrJson(
@@ -299,7 +297,7 @@ export async function fetchInsightsServerSide(
       logPrefix: 'ssr/insights',
       method: 'POST',
       timeoutMs: INSIGHTS_SSR_TIMEOUT_MS,
-      // Mirror InsightsBody's client request body EXACTLY (app/insights/page.tsx):
+      // Mirror InsightsBody's client request body EXACTLY (components/Insights/index.tsx):
       // parseFloat(windowHours) / parseFloat(baselineHours), empty filters.
       body: {
         window_size_hrs: parseFloat(windowHours),
@@ -316,8 +314,6 @@ export async function fetchInsightsServerSide(
   if (data == null) return null
   return { data, windowHours, baselineHours }
 }
-
-// ── Bootstrap SSR ─────────────────────────────────────────────────────────────
 
 type BootstrapResponse = components['schemas']['BootstrapResponse']
 
@@ -384,8 +380,6 @@ export async function fetchBootstrapServerSide(): Promise<BootstrapResponse | nu
 
   return _refreshAdminBootstrap(cacheKey, serviceId)
 }
-
-// ── Seed Helpers ──────────────────────────────────────────────────────────────
 
 export function seedDehydratedState(key: QueryKey, data: unknown): DehydratedState | null {
   if (data == null) return null
@@ -467,8 +461,6 @@ export async function resolveReportPageParams(
   const serviceId = isDefaultView ? (validUrlServiceId ?? await resolvePageServiceId(params)) : validUrlServiceId
   return { serviceId, isDefaultView }
 }
-
-// ── Admin Gateway SSR Fetchers ────────────────────────────────────────────────
 
 type AlertListResponse = components['schemas']['AlertListResponse']
 

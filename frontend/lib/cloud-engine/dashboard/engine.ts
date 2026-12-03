@@ -301,7 +301,6 @@ export type EngineOptions = {
   filterFields?: readonly CustomField[];
 };
 
-/** Custom columns a run reads: its cards, then filter-only fields. */
 function columnFields(options: EngineOptions): CustomField[] {
   const cards = options.customFields ?? [];
   const ids = new Set(cards.map((field) => field.id));
@@ -496,9 +495,7 @@ export class Aggregator {
   readonly buckets = new Map<number, MinuteBucket>();
   readonly counts = new Map<string, Map<Scalar, number>>();
   readonly nonNull = new Map<string, number>();
-  /** Fields answered with top values only; see `mergeAggregates`. */
   private readonly topSummaries = new Map<string, FieldAggregate>();
-  /** Fields a merged summary truncated to its top values. */
   private readonly truncated = new Set<string>();
   private ipSketch: Hll | null = null;
   totalRequests = 0;
@@ -1521,7 +1518,6 @@ async function collectAggregator(
   }
   let files: ManifestFile[] = filesOverlapping(manifest.files, fromMs, toMs);
   let summaryUses: SummaryUse[] = [];
-  // Uses answering the same compact together; resolved before files are read.
   const compactGroups: SummaryUse[][] = [];
   let summaryListing: FetchStats["summaryListing"];
   const canUseSummaries =
@@ -1550,7 +1546,6 @@ async function collectAggregator(
         undefined,
         "summary",
       ).catch((error: unknown) => {
-        // Summaries only save work; without them every window reads raw.
         assertActive();
         if (error instanceof IncompleteManifestError) {
           return { files: [], complete: false };
@@ -1807,7 +1802,6 @@ async function collectAggregator(
           if (!one.answer) break;
         }
         if (resolved.every((one) => one.answer)) {
-          // Uses of one group share what they cover: count its rows once.
           const covers = new Map(
             group.flatMap((use) => use.covers).map((f) => [f.key, f]),
           );
@@ -1910,7 +1904,6 @@ async function collectAggregator(
       resolved.length < group.length ||
       !resolved.every(({ decoded }) => isSummaryUsableForFields(decoded))
     ) {
-      // Several summaries answer these raw files together, or none do.
       files.push(...covers);
       listed += covers.length;
       continue;
@@ -2184,7 +2177,6 @@ async function collectAggregator(
         (a, b) =>
           Date.parse(b.end) - Date.parse(a.end) || a.key.localeCompare(b.key),
       );
-    // Lookups run a chunk at a time; reservations still apply in candidate order.
     for (
       let index = 0;
       index < candidates.length && microFiles.size < 128;
@@ -2286,7 +2278,6 @@ async function collectAggregator(
       },
       readFields,
     );
-  // Whole-file results for the filtered cache: each file into its own target.
   const queryWholeFiles = (
     batch: readonly { access: ParquetAccess; target: Aggregator }[],
   ) =>
@@ -2442,7 +2433,6 @@ async function collectAggregator(
           }
         } catch {
           assertActive();
-          // Persistence failures are reported by the source; native ranges remain usable.
         }
       }
       assertActive();
@@ -2573,7 +2563,6 @@ async function collectAggregator(
           await source.writeFilteredResult!(filteredId(file), filtered).catch(
             (error: unknown) => {
               assertActive();
-              // The cache only saves work; the merged result is already exact.
               console.warn("flp: filtered result cache write failed", error);
             },
           );
@@ -2885,7 +2874,6 @@ function sendBeacon(source: FileSource, stats: FetchStats): void {
       }),
     ).catch(() => {});
   } catch {
-    // A beacon failure never fails the query.
   }
 }
 

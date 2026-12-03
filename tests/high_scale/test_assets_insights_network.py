@@ -1,5 +1,3 @@
-"""Unit tests for High-Scale ClickHouse assets, insights, and network queries."""
-
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
@@ -156,7 +154,6 @@ def test_crawler_disparity_window_sampling_and_cutwww_domain_referer(monkeypatch
     assert "__W_SCALE__" not in sql_24h_168h
     assert "__B_SCALE__" not in sql_24h_168h
 
-    # Short window (12h) with 168h baseline preserves exact baseline-only sampling text and unscaled window counts.
     sql_12h_168h = _base_sql(
         DETECTIONS["crawler_disparity"], "crawler_disparity", baseline_hours=168.0, window_hours=12.0
     )
@@ -167,7 +164,6 @@ def test_crawler_disparity_window_sampling_and_cutwww_domain_referer(monkeypatch
     assert "countIf(is_w) AS w_cnt" in sql_12h_168h
     assert "sumIf(coalesce(resp_bytes, 0), is_w) AS w_b" in sql_12h_168h
 
-    # 24h window with short baseline (12h) samples only window rows.
     sql_24h_12h = _base_sql(
         DETECTIONS["crawler_disparity"], "crawler_disparity", baseline_hours=12.0, window_hours=24.0
     )
@@ -178,7 +174,6 @@ def test_crawler_disparity_window_sampling_and_cutwww_domain_referer(monkeypatch
     assert "countIf(is_w) * 4 AS w_cnt" in sql_24h_12h
     assert "countIf(is_b) AS b_cnt" in sql_24h_12h
 
-    # Evaluator automatically passes window_hours to standalone detections.
     def _handler(q: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
         if "/* insight:history */" in q:
             return [{"earliest": datetime.now(UTC) - timedelta(days=10), "window_total": 1000, "hours": []}]
@@ -205,7 +200,6 @@ def test_batch_window_and_baseline_sampling_across_four_heavy_batches() -> None:
         " OR (event_timestamp < {window_start:DateTime64(3)} AND intDiv(toUnixTimestamp(event_timestamp), 300) % 8 = 0))"
     )
 
-    # 1. origin_perf
     orig_default, _ = _build_origin_perf(
         {"origin_latency_spike", "timeout_split"}, present=present, rollup_span=None, filter_clause=""
     )
@@ -226,7 +220,6 @@ def test_batch_window_and_baseline_sampling_across_four_heavy_batches() -> None:
     assert "countIf(is_w AND oconnect_ms IS NOT NULL) * 4 AS ts_w_total" in orig_sampled
     assert "countIf(is_b AND oconnect_ms IS NOT NULL) * 8 AS ts_b_total" in orig_sampled
 
-    # 2. network_asn
     nasn_default, _ = _build_network_asn(
         {"network_asn_health", "asn_metro_performance", "metro_delivery_degradation"},
         present=present,
@@ -252,7 +245,6 @@ def test_batch_window_and_baseline_sampling_across_four_heavy_batches() -> None:
     assert "countIf(is_w AND delivery_rate > 0) * 4 AS mdd_w_total" in nasn_sampled
     assert "countIf(is_b AND delivery_rate > 0) * 8 AS mdd_b_total" in nasn_sampled
 
-    # 3. url_perf
     url_default, _ = _build_url_perf(
         {"latency_regression", "payload_compression_regression"}, present=present, rollup_span=None, filter_clause=""
     )
@@ -273,7 +265,6 @@ def test_batch_window_and_baseline_sampling_across_four_heavy_batches() -> None:
     assert " * 4 AS c_w_total" in url_sampled
     assert " * 8 AS c_b_total" in url_sampled
 
-    # 4. latency_dim
     lat_default, _ = _build_latency_dim(
         {"pop_latency_regression", "region_latency", "city_latency_regressions"},
         present=present,
@@ -344,7 +335,6 @@ def test_shield_active_cache_and_network_quality_scatter_stride(monkeypatch: pyt
     start_24h = end - timedelta(hours=24)
     start_7d = end - timedelta(days=7)
 
-    # Shield cache skips the existence probe after a positive hit.
     def _shield_handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
         if "SELECT count() AS n" in sql:
             return [{"n": 1}]
@@ -362,7 +352,6 @@ def test_shield_active_cache_and_network_quality_scatter_stride(monkeypatch: pyt
     assert sum(1 for sql, _, _ in sh_client.calls if "SELECT count() AS n" in sql) == 1
     assert len(sh_client.calls) == 3
 
-    # Edge-only (n=0) caches False, so subsequent calls bypass CH with 0 probes.
     edge_only_client = _FakeRealClickHouseClient(lambda sql, _p: [{"n": 0}] if "SELECT count() AS n" in sql else [])
     edge_svc = _service(edge_only_client, "svc-ch-edge")
     res_edge = hs_network._shielding_analysis(edge_svc, start_24h, end, None)
@@ -370,7 +359,6 @@ def test_shield_active_cache_and_network_quality_scatter_stride(monkeypatch: pyt
     hs_network._shielding_analysis(edge_svc, start_24h, end, None)
     assert sum(1 for sql, _, _ in edge_only_client.calls if "SELECT count() AS n" in sql) == 1
 
-    # Scatter uses stride 16 on <= 24h and accepts >= 50 rows without fallback.
     rollup_rows = [
         {"dimension": "country", "label": "US", "rtt_ms": 20.0, "reqs": 100},
         {"dimension": "asn", "label": "13335", "rtt_ms": 20.0, "reqs": 100},
@@ -389,7 +377,6 @@ def test_shield_active_cache_and_network_quality_scatter_stride(monkeypatch: pyt
     assert "line_ordinal % 16 = 0" in sc_calls_50[0]
     assert len(res_q50.scatter) == 50
 
-    # Scatter falls back when < 50 rows on <= 24h.
     q_client_49 = _FakeRealClickHouseClient(
         lambda sql, _p: (
             rollup_rows
@@ -404,7 +391,6 @@ def test_shield_active_cache_and_network_quality_scatter_stride(monkeypatch: pyt
     assert "line_ordinal % 16 = 0" in sc_calls_49[0]
     assert "line_ordinal" not in sc_calls_49[1]
 
-    # Scatter uses stride 64 on > 24h (7d).
     q_client_7d = _FakeRealClickHouseClient(
         lambda sql, _p: (
             rollup_rows

@@ -1,5 +1,3 @@
-"""Parity tests for High-Scale /origin, /assets-shield, and /fastly-value."""
-
 from __future__ import annotations
 
 from datetime import UTC, datetime
@@ -383,7 +381,6 @@ def test_value_summary_prunes_unused_bucket_columns_and_reuses_matching_reported
     assert res.fastly_reported.logged_requests == 40
     assert res.fastly_reported.logged_bandwidth_bytes == 4000
 
-    # When the Fastly-reported window is narrower than the request range, the window query still runs.
     calls.clear()
     monkeypatch.setattr(
         value_repo,

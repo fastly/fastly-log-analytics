@@ -2,7 +2,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { getDuckDBEngine } from "./dashboard/test-fixtures";
 
-// The log field settings enable what the fixture rows log.
 vi.mock("./active-log-fields", () => ({
   cloudActiveLogFieldIds: async () => new Set(["timestamp", "url", "ip", "status", "cache"]),
 }));

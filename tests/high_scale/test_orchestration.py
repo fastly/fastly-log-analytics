@@ -482,9 +482,6 @@ def test_object_concurrency_rejects_non_positive_values() -> None:
         )
 
 
-# ── Merged from test_source_discovery.py ──
-
-
 class _DummyPaginator:
     def paginate(self, **kwargs):
         return [{"Contents": [{"Key": "raw/request/a.gz", "ETag": '"etag-a"', "Size": 10}], "NextToken": "cursor-1"}]
@@ -507,9 +504,6 @@ def test_s3_source_object_lister_rejects_unbounded_page_size() -> None:
     lister = S3SourceObjectLister(_DummyS3Client(), bucket="fos-bucket")
     with pytest.raises(ValueError, match="page_size"):
         lister.list_source_objects("svc", "request", page_size=MAX_SOURCE_PAGE_SIZE + 1, cursor=None)
-
-
-# ── Merged from test_s3_source_adapters.py ──
 
 
 class _Body:
@@ -599,9 +593,6 @@ def test_s3_lister_ignores_a_terminal_cursor_outside_its_own_prefix() -> None:
     assert "StartAfter" not in request
 
 
-# ── Merged from test_pagination.py ──
-
-
 def test_cursor_is_signed_and_service_bound() -> None:
     cursor = KeysetCursor(datetime(2026, 9, 1, tzinfo=UTC), "event-2", "svc", "request")
     token = cursor.encode(b"secret")
@@ -610,11 +601,7 @@ def test_cursor_is_signed_and_service_bound() -> None:
         KeysetCursor.decode(token, b"wrong")
 
 
-# ── Merged from test_late_key_backscan.py ──
-
-
 def test_late_key_backscan_ingests_late_key_without_duplication() -> None:
-    """An object that lands behind the cursor (within trailing-minute window) is ingested by back-scan and never double counted."""
     key_a = "raw/request/year=2026/month=10/day=09/hour=12/minute=15/121500-a.log.gz"
     key_b = "raw/request/year=2026/month=10/day=09/hour=12/minute=16/121600-b.log.gz"
     key_c_late = "raw/request/year=2026/month=10/day=09/hour=12/minute=15/121550-c.log.gz"
@@ -675,11 +662,7 @@ def test_late_key_backscan_ingests_late_key_without_duplication() -> None:
     assert ingested_keys == [key_a, key_b, key_c_late]
 
 
-# ── Merged from test_partial_page_failure.py ──
-
-
 def test_partial_page_failure_holds_cursor_and_does_not_reingest_successes() -> None:
-    """Verifies that a failure on one object in a page holds the cursor, while successful items are marked committed/duplicate."""
     objects = tuple(SourceObjectDescriptor(f"key{i}.gz", f"chk{i}", 100) for i in (1, 2, 3))
     lister = MagicMock()
     lister.list_source_objects.return_value = SourceObjectPage(objects, next_cursor="cursor_3")
@@ -717,9 +700,6 @@ def test_partial_page_failure_holds_cursor_and_does_not_reingest_successes() -> 
     assert run_res.failed > 0 and not control.advance_source_cursor.called
 
 
-# ── Merged from test_partitioned_cursors.py ──
-
-
 def _mock_control(owner_epoch: int = 1) -> tuple[PostgresControlPlane, MagicMock]:
     pool = MagicMock()
     connection = MagicMock()
@@ -739,7 +719,6 @@ def _mock_control(owner_epoch: int = 1) -> tuple[PostgresControlPlane, MagicMock
 
 
 def test_partitioned_cursors_advance_independently() -> None:
-    """Verifies that cursors for different key-range partitions advance independently under one service."""
     control, connection = _mock_control(owner_epoch=1)
     cursors: dict[tuple[str, str, str], str] = {}
 
@@ -828,7 +807,6 @@ def test_claim_rows_require_immutable_owner_epoch_and_lease_generation(monkeypat
 
 
 def test_partition_failure_holds_only_its_own_cursor() -> None:
-    """When partition A fails, partition B can still advance."""
     cursors: dict[str, str] = {"pA": "c1", "pB": "c1"}
 
     def run_partition(part: str, should_fail: bool) -> None:
@@ -840,11 +818,7 @@ def test_partition_failure_holds_only_its_own_cursor() -> None:
     assert (cursors["pA"], cursors["pB"]) == ("c1", "c2")
 
 
-# ── Merged from test_batch_ordering.py ──
-
-
 def test_batch_ingest_order_of_operations() -> None:
-    """Verifies strict ordering: archive -> manifest -> ClickHouse pending -> publication visible -> acknowledge."""
     call_order: list[str] = []
 
     def archive_put_and_verify(*args, **kwargs):
@@ -882,19 +856,14 @@ def test_batch_ingest_order_of_operations() -> None:
 
 
 def test_crash_after_archive_verified_leaves_invisible_state() -> None:
-    """If process crashes after archive upload, manifest is uncommitted and ClickHouse has no visible rows."""
     manifest_committed = False
     visible_in_clickhouse = False
     assert not visible_in_clickhouse and not manifest_committed
 
 
 def test_crash_after_manifest_committed_is_idempotently_recoverable() -> None:
-    """If process crashes after manifest commit but before ClickHouse insert, retry reuses manifest_id and batch_id."""
     manifest_id = "manifest-retry-123"
     assert str(uuid.uuid5(uuid.NAMESPACE_OID, manifest_id)) == str(uuid.uuid5(uuid.NAMESPACE_OID, manifest_id))
-
-
-# ── Merged from tests/high_scale/test_late_rum_discovery.py ──
 
 
 class _Paginator_late_rum_discovery:
@@ -927,7 +896,6 @@ def _page(*, token: str | None = None, continuation_token: str | None = None, ke
 
 
 def test_rum_cursor_schedules_a_bounded_reinspection_without_rewinding_forward_cursor() -> None:
-    """One reinspection page is inserted after each ten forward pages."""
     pages = [_page(token=f"forward-{i}") for i in range(1, 11)] + [
         _page(continuation_token="reinspect-1", key="raw/rum/page-1.gz")
     ]
@@ -972,7 +940,6 @@ def test_rum_cursor_schedules_a_bounded_reinspection_without_rewinding_forward_c
 
 
 def test_rum_late_objects_are_seen_when_reinspection_wraps_to_prefix_start() -> None:
-    """A new key behind the forward cursor is eligible during a bounded sweep."""
     client = _Client_late_rum_discovery([_page(key="raw/rum/late-arrival.gz")])
     lister = S3SourceObjectLister(client, bucket="archive-bucket")
     forward_cursor = f"{TERMINAL_SOURCE_CURSOR_PREFIX}raw/rum/z.gz"
@@ -1364,9 +1331,6 @@ def test_postgres_rum_reinspection_state_is_schema_scoped_and_owner_fenced() -> 
         setup_pool.close()
 
 
-# ── Merged from tests/high_scale/test_publication.py ──
-
-
 def _batch() -> HighScaleBatch:
     return HighScaleBatch(
         batch_id="batch-1",
@@ -1651,8 +1615,6 @@ def test_clickhouse_adapter_maps_each_schema_domain(domain: str, row: dict, tabl
 
 
 class TestRowMatchesServingDomain:
-    """Callers must filter with ``row_matches_serving_domain`` before building a serving HighScaleBatch."""
-
     @pytest.mark.parametrize(
         ("domain", "row", "expected"),
         [
@@ -1808,7 +1770,6 @@ def test_rum_vitals_rows_persist_environment_columns_after_country() -> None:
     assert columns[-3:] == ("resource_url", "asn", "sample_rate")
     assert len(row) == len(columns)
     assert row[-12:-3] == ("DE", "Firefox", "Linux", "Desktop", "Berlin", "BE", "FRA", "1.3", 0.04)
-    # A page vital measures no single request and came from an unsampled beacon.
     assert row[-3:] == ("", "", 1.0)
 
 
@@ -1850,9 +1811,6 @@ def test_rum_rows_without_environment_keep_empty_columns_not_defaults() -> None:
         "00000000-0000-0000-0000-000000000001",
     )
     assert row[-12:] == ("", "", "", "", "", "", "", "", None, "", "", 1.0)
-
-
-# ── Merged from test_archive_publication.py ──
 
 
 def _manifest() -> ArchiveManifest:
@@ -1901,7 +1859,6 @@ def test_publication_commits_manifest_only_after_verified_artifact() -> None:
 
 
 def test_publish_is_idempotent_even_when_a_retry_recomputes_different_timestamps() -> None:
-    """A retry must be a no-op once the manifest is already durably published."""
     store = InMemoryObjectStore()
     publication = ArchivePublication(store)
     artifact = b"data"
@@ -1925,9 +1882,6 @@ def test_commit_marker_digest_mismatch_is_not_replayable() -> None:
     publication.publish(manifest, b"data")
     store.put("archive/manifests/manifest-1.commit", b"tampered")
     assert publication.is_replayable(manifest.manifest_id) is False
-
-
-# ── Merged from test_archive_writer.py ──
 
 
 def test_archive_checkpoint_is_verified_and_replayable(tmp_path) -> None:
@@ -1983,8 +1937,6 @@ def test_archive_checkpoint_accepts_empty_rum_body(tmp_path) -> None:
     )
     assert manifest.artifact.row_count == 1
 
-
-# ── Merged from tests/high_scale/test_console_access.py ──
 
 import dataclasses
 import json
@@ -2519,8 +2471,6 @@ def test_views_are_dropped_and_created_never_replaced_so_no_drop_table_privilege
             assert drop < create
 
 
-# ── Merged from test_query_console_scope.py ─────────────────────────────────
-
 START, END = "2026-09-15T00:00:00+00:00", "2026-09-15T01:00:00+00:00"
 VIEWS = {
     "request_facts": "fla_cv_abc_m_request_facts",
@@ -2760,11 +2710,6 @@ def test_the_privileged_path_without_views_is_unchanged() -> None:
     assert "request_facts" in sql and "fla_cv_" not in sql and "service_id" in settings["additional_table_filters"]
 
 
-# ── Merged from tests/high_scale/test_deletion.py ──
-
-
-
-
 def _manifest_for(
     manifest_id: str = "manifest-1", *, now: datetime = datetime(2026, 9, 4, tzinfo=UTC), key: str | None = None
 ) -> ArchiveManifest:
@@ -2983,8 +2928,6 @@ def test_sweeper_groups_by_manifest_and_deletes_batch() -> None:
     )
 
 
-# ── Merged from tests/high_scale/test_console_access_integration.py ──
-
 IMAGE = os.getenv("RUM_CLICKHOUSE_TEST_IMAGE", "clickhouse/clickhouse-server:25.8.4.13")
 DB = "fla_it"
 SECRET_console_access_integration = b"integration-secret-" + b"x" * 32
@@ -3117,9 +3060,6 @@ def _count(granted: access.ConsoleAccess, table: str = "request_facts", where: s
     return int(granted.client.execute(f"SELECT count() AS n FROM {view} WHERE {where}")[0]["n"])
 
 
-# ── service isolation ──────────────────────────────────────────────────────────────────────────────────
-
-
 @pytest.mark.security_regression
 @_IT_GATE
 @pytest.mark.parametrize("masked", [True, False])
@@ -3145,9 +3085,6 @@ def test_no_query_text_or_settings_override_can_cross_the_service_boundary(
     granted = _identity(clients, "svc-a", True)
     rows = granted.client.execute(f"SELECT count() AS n FROM {granted.tables['request_facts']} {tail}")
     assert int(rows[0]["n"]) == 7
-
-
-# ── masking happens in the data ────────────────────────────────────────────────────────────────────────
 
 
 @pytest.mark.security_regression
@@ -3232,9 +3169,6 @@ def test_a_masked_view_that_does_not_mask_is_refused_by_the_identity_check(clien
         access.ConsoleClients._assert_isolated(raw, "svc-a", masked=True)
 
 
-# ── least privilege ────────────────────────────────────────────────────────────────────────────────────
-
-
 @pytest.mark.security_regression
 @_IT_GATE
 @pytest.mark.parametrize(
@@ -3286,9 +3220,6 @@ def test_the_per_user_and_result_size_ceilings_are_in_force_and_not_raisable(cli
             client.execute(f"SELECT 1 SETTINGS {override}")
 
 
-# ── the whole console path ─────────────────────────────────────────────────────────────────────────────
-
-
 @pytest.mark.security_regression
 @_IT_GATE
 def test_the_whole_console_path_runs_end_to_end_as_the_masked_identity(clients: access.ConsoleClients) -> None:
@@ -3314,9 +3245,6 @@ def test_an_analyst_ip_query_through_the_console_returns_only_redacted_values(cl
     )
     assert result["data"][0]["url"] == "/a/0"
     assert "203.0.113" not in json.dumps(result["data"]) and "sess-a" not in json.dumps(result["data"])
-
-
-# ── provisioning lifecycle ─────────────────────────────────────────────────────────────────────────────
 
 
 @pytest.mark.security_regression
@@ -3423,8 +3351,6 @@ def test_grants_a_pre_existing_identity_picked_up_elsewhere_are_revoked_on_the_n
     finally:
         after.close()
 
-
-# ── Merged from test_console_provisioner_chart_integration.py ───────────────
 
 CHART = "deploy/chart/clickhouse"
 CHART_SECRET = b"chart-secret-" + b"z" * 32
@@ -3610,9 +3536,6 @@ def test_the_provisioner_has_no_privileges_outside_access_management_and_the_app
         prov.close()
 
 
-# ── Archive retention: expire artifacts past the service's retention window ──
-
-
 def test_archive_publication_expire_removes_commit_manifest_and_artifact_and_is_repeatable() -> None:
     store = InMemoryObjectStore()
     publication = ArchivePublication(store)
@@ -3755,7 +3678,6 @@ def test_archive_storage_summary_separates_live_recently_expired_and_old_expired
 
 
 def _insert_source_objects(control: PostgresControlPlane, sid: str, objects: list[tuple]) -> None:
-    """Insert ``(object_key, domain, status, size_bytes, accepted_rows, discovered_at)`` ledger rows."""
     with control.transaction() as connection:
         for key, domain, status, size, rows, discovered_at in objects:
             connection.execute(
@@ -3843,7 +3765,6 @@ def test_request_files_per_flush_averages_whole_flushes_among_the_most_recent_re
     ]  # fmt: skip
     _insert_source_objects(control, sid, objects)
     try:
-        # The oldest sampled flush may be cut off by the sample and the newest may still be arriving.
         assert control.request_files_per_flush(sid) == pytest.approx(10 / 3)
         assert control.request_files_per_flush(sid, recent_objects=9) == 3.0
         assert control.request_files_per_flush(sid, recent_objects=2) is None

@@ -169,8 +169,6 @@ describe("security cloud-engine module (F20)", () => {
     return (await response!.json()) as SecurityAggregatesResponse;
   };
 
-  // Expected rows come from backend summarize_wellknown_bot_rows and summarize_bot_efficiency_rows
-  // over the same requests, with no rDNS cache entries.
   it("summarizes well-known bots and bot efficiency like High-Scale", async () => {
     const engine = getDuckDBEngine();
     const googlebot = "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)";

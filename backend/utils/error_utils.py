@@ -102,7 +102,6 @@ def raise_internal(
 
 
 def _caused_by_out_of_memory(e: BaseException) -> bool:
-    """True when ``e`` or anything in its ``__cause__`` / ``__context__`` chain is an out-of-memory error."""
     seen: set[int] = set()
     current: BaseException | None = e
     while current is not None and id(current) not in seen:

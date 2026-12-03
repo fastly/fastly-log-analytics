@@ -38,7 +38,6 @@ _INSERT_SQL = """
 _FLUSH_INTERVAL_S = 5.0
 _FLUSH_BATCH_SIZE = 50
 
-# Keyed by service_id → list of param dicts
 _buffer: dict[str, list[dict[str, Any]]] = {}
 _buffer_lock = threading.Lock()
 _flush_timer: threading.Timer | None = None

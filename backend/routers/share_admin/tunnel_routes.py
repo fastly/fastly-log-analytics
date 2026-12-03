@@ -56,7 +56,6 @@ def _audit(
     share_db.log_share_audit_event(event_type=event_type, email=email, ip_address=resolved_ip, details=details or "")
 
 
-# ── Status & Audit ──────────────────────────────────────────────────────────
 @tunnel_admin_router.get("/banner", response_model=ShareBannerResponse, response_model_exclude_unset=True)
 def share_banner():
     mgr = get_tunnel_manager()
@@ -130,7 +129,6 @@ def audit_logs(
     return {"audit_logs": rows}
 
 
-# ── Tunnel lifecycle ───────────────────────────────────────────────────────
 @tunnel_admin_router.post("/start", response_model=ShareStartResponse, response_model_exclude_unset=True)
 def share_start(payload: ShareStartPayload):
     mgr = get_tunnel_manager()
@@ -151,7 +149,6 @@ def share_panic():
     return get_tunnel_manager().panic()
 
 
-# ── Sharing Domain Deployment ────────────────────────────────────────────────
 def _resolve_fastly_token(token_override: str | None) -> str:
     from backend.utils.router_utils import make_error, stored_fastly_token
 
@@ -242,8 +239,6 @@ def teardown_frontend(payload: SharingTeardownRequest):
             svcconfig.restore_config_snapshot(payload.service_id, baseline_raw)
         raise_internal(logger, exc)
 
-
-# ── In-process mock OIDC provider (E2E/dev ONLY, gated on OAUTH_MOCK_IDP=1) ──
 
 _KID = "mock-idp-key"
 _key: RSAKey | None = None

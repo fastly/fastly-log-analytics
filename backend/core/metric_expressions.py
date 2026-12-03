@@ -106,7 +106,6 @@ def get_metric_sql(metric: str, status_codes: list[int] | None = None, table_nam
 
     if table_name:
         if metric in (MetricType.ERRORS_5XX.value, MetricType.ERRORS_4XX.value, MetricType.SPECIFIC_STATUS.value):
-            # Optimization: use WHERE clause instead of sum(CASE WHEN...) for simple counts
             if metric == MetricType.ERRORS_5XX.value:
                 return f"SELECT count(*) FROM {table_name} WHERE status >= 500"
             elif metric == MetricType.ERRORS_4XX.value:

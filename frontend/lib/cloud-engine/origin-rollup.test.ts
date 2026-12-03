@@ -98,10 +98,8 @@ describe("origin rollup vs raw DuckDB over the same rows", () => {
         const got = originAggregatesFromRollup(await rollupOf([...list], step), body({
           bucket_minutes: bucket, timeseries_percentile: percentile,
         }))!.timeseries;
-        // `series5`/`series1` histograms count all origin-latency rows (MISS + PASS), while raw `miss_count` filters `MISS%`.
         expect(got.series.map((p) => p.time)).toEqual(want.series.map((p) => p.time));
         got.series.forEach((p, i) => expect(p.miss_count).toBeGreaterThanOrEqual(want.series[i].miss_count));
-        // A 5-minute bucket holds ~35 rows, where one rank spans a wide gap of the fixture's spread latencies.
         if (bucket > 5) got.series.forEach((p, i) => near(p.value, want.series[i].value, 0.15));
       }
     }
@@ -118,7 +116,6 @@ describe("origin rollup vs raw DuckDB over the same rows", () => {
             const got = originAggregatesFromRollup(rollup, body(extra))?.timeseries;
             const what = JSON.stringify({ list: list[0].key, ...extra });
             expect(want.series.length, what).toBeGreaterThan(20);
-            // Raw orders by time only, so legs within a bucket come in any order.
             const keys = (series: OriginTimeseriesPoint[]) =>
               series.map((p) => [p.time, String(p.edge)]).toSorted((x, y) => (x.join() < y.join() ? -1 : 1));
             expect(keys(got?.series ?? []), what).toEqual(keys(want.series));

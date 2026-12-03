@@ -31,7 +31,6 @@ logger = logging.getLogger("backend.main")
 
 
 def _initialize_service(cfg: dict):
-    """Initialise a single service's status cache in the background."""
     sid = cfg.get("service_id")
     if not sid:
         return
@@ -58,10 +57,6 @@ def _initialize_service(cfg: dict):
                 if n:
                     logger.info("[fastapi] Service %s: reaped %d orphaned cron run(s).", sid, n)
             except Exception as e:
-                # Transient on the first boot after an unclean shutdown — SQLite
-                # WAL recovery rolls the file forward on the next connection, so
-                # subsequent calls succeed. Log INFO if it's the recoverable
-                # malformed-image case, WARN otherwise.
                 msg = str(e)
                 if "malformed" in msg or "is locked" in msg:
                     logger.info(
@@ -119,7 +114,6 @@ def _initialize_service(cfg: dict):
 
 
 def _refresh_all_usage_storage() -> None:
-    """Best-effort periodic refresh of rolling usage storage caches across configured services."""
     try:
         configs = svcconfig.list_configs()
     except Exception as e:
@@ -147,7 +141,6 @@ def _start_usage_storage_refresher(
     *,
     interval_seconds: float = 300.0,
 ) -> threading.Thread:
-    """Start a daemon thread that periodically refreshes rolling usage storage caches."""
     from backend.utils.telemetry import process_context_scope
 
     def _loop() -> None:
@@ -224,7 +217,6 @@ _startup_complete = False
 
 
 def _background_startup():
-    """Run initialisation tasks that should not block the web server startup."""
     global _startup_complete
     try:
         # Tag everything done here so the boto3 hooks attribute their
@@ -414,7 +406,6 @@ async def lifespan(app: FastAPI):
 
 @asynccontextmanager
 async def _application_lifespan(app: FastAPI):
-    """Startup / shutdown lifecycle."""
     from backend.core.realtime import publisher as _rt_publisher
     from backend.cron.scheduler import get_scheduler
     from backend.cron.scheduler import publisher as _cron_runs_publisher
@@ -446,12 +437,10 @@ async def _application_lifespan(app: FastAPI):
     validate_admin_gateway_config()
 
     # Ensure the Postgres metadata schema BEFORE anything issues a metadata
-    # query. SQLite self-initialises via the pool's schema_fn; Postgres had
-    # no equivalent, so a stack that skipped scripts/setup_pg_schema.py
-    # booted clean and then failed every metadata query with
-    # `relation "cron_runs" does not exist`. Idempotent, once per process,
-    # cheap no-op when METADATA_DSN is unset, and non-fatal on failure (it
-    # logs CRITICAL — see ensure_pg_schema).
+    # query so a stack that skipped scripts/setup_pg_schema.py does not fail
+    # every metadata query with `relation "cron_runs" does not exist`.
+    # Idempotent, once per process, cheap no-op when METADATA_DSN is unset,
+    # and non-fatal on failure (logs CRITICAL — see ensure_pg_schema).
     from backend.core.metadata.base import ensure_pg_schema
 
     ensure_pg_schema()
@@ -495,7 +484,6 @@ async def _application_lifespan(app: FastAPI):
             if provisioned:
                 logging.info("[fastapi] Provisioned analyst console access for %d service(s).", len(provisioned))
 
-    # Verify dependencies
     try:
         import pyarrow  # noqa: F401
     except ImportError as e:
@@ -527,7 +515,6 @@ async def _application_lifespan(app: FastAPI):
     try:
         yield
     finally:
-        # Shutdown
         prewarm_stop.set()
         migration_stop.set()
         if migration_thread is not None:
@@ -550,15 +537,15 @@ def _bounded_scheduler_shutdown(scheduler, *, timeout_secs: float = 60.0) -> Non
     indefinitely waiting for running jobs — fine when nothing is running
     (returns in ms) but a 4-minute ``_run_service_cron`` mid-flight at
     SIGTERM would otherwise be killed at Docker's 10 s grace period
-    every restart, producing partial buffers + the orphan ``in_flight``
-    rows ``_recover_in_flight`` then has to reconcile.
+    every restart, leaving orphan ``running`` ``cron_runs`` rows that
+    ``reap_running_cron_runs`` has to reap on next boot.
 
     Bound the wait so a long-running cron gets a chance to land cleanly
     (sync.py's ``max_seconds=240`` is the hard ceiling on any one
     tick, but 60s covers the realistic finish-current-chunk case).
     If the deadline expires, log + return so the lifespan can keep
     going. The daemon worker threads die when the process exits;
-    ``_recover_in_flight`` cleans up on next boot.
+    ``reap_running_cron_runs`` cleans up on next boot.
 
     Pairs with ``docker-compose.prod.yml``'s ``stop_grace_period: 75s``
     on the backend service (60 s drain budget + 15 s uvicorn /

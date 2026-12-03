@@ -1,11 +1,12 @@
 //! Size-aware compaction of request and RUM window files (the `compaction` service setting).
 //!
 //! Eligible small `window=` files are merged, in key order, into `compact=` files of up to
-//! the size target inside the same hour folder. Column chunks are copied without decoding, one
-//! source at a time, and a compact over [`PART_BYTES`] streams out as multipart parts. Readers
-//! prefer a valid compact over the windows it covers (see [`crate::telemetry::compact`]), so the
-//! sources are deleted only after [`DELETE_GRACE_S`], once the watermark's `manifest_gen` bump has
-//! invalidated cached hour listings.
+//! the size target inside the same hour folder, and closed days merge their hourly compacts and
+//! windows into day-level `compact=` files up to `MAX_DAY_COMPACT_BYTES`. Column chunks are copied
+//! without decoding, one source at a time, and a compact over [`PART_BYTES`] streams out as
+//! multipart parts. Readers prefer a valid compact over the windows it covers (see
+//! [`crate::telemetry::compact`]), so the sources are deleted only after [`DELETE_GRACE_S`], once
+//! the watermark's `manifest_gen` bump has invalidated cached listings.
 //!
 //! RUM tables have no catalog: a pass lists each table folder itself, files the compact beside
 //! its sources, queues them as soon as the compact exists and deletes them after the same grace.

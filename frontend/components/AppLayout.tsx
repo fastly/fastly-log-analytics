@@ -464,7 +464,6 @@ export function AppLayout({
             </div>
           </aside>
 
-          {/* Main Content */}
           <div className="flex flex-1 flex-col overflow-hidden">
             <header className="flex h-14 items-center gap-2 border-b bg-muted/40 px-4 shrink-0">
               <button

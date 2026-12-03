@@ -84,7 +84,6 @@ describe("column-projected Parquet", () => {
     const footerReads = source.reads.length;
     const ranges = await fetchProjectedRanges(plan, source.fetchRange);
     const dataReads = source.reads.slice(footerReads);
-    // The wide columns sit between needed chunks; they are never fetched.
     expect(dataReads.reduce((sum, [start, end]) => sum + end - start, 0)).toBeLessThan(bytes.byteLength / 2);
     const projected = assembleProjectedParquet(plan, ranges);
     expect(projected.byteLength).toBeLessThanOrEqual(plan.projectedBytes);
@@ -176,7 +175,6 @@ describe("column-projected Parquet", () => {
   });
 
   it("does not fetch unneeded columns of compacted files with many small row groups", async () => {
-    // Like compacted Cloud files: many row groups, each column chunk a few KiB.
     const count = 6000;
     const bytes = parquetWriteBuffer({ codec: "SNAPPY", rowGroupSize: 500, columnData: [
       { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: count }, (_, i) => new Date(1700000000000 + i)) },
@@ -207,7 +205,6 @@ describe("column-projected Parquet", () => {
   });
 
   it("trades a few unneeded columns for far fewer requests on a file of many narrow row groups", async () => {
-    // Shaped like a live compact: many columns, a few KiB per chunk, dozens of row groups.
     const count = 24000;
     const columnData = Array.from({ length: 60 }, (_, c) => ({
       name: c % 4 === 0 ? `want_${c}` : `skip_${c}`, type: "STRING" as const,
@@ -256,7 +253,6 @@ describe("column-projected Parquet", () => {
     expect(plan.neededBytes).toBe(chunkBytes);
 
     const parts = await fetchProjectedRanges(plan, source.fetchRange);
-    // The wide chunk between `a` and `b` is far past the merge gap, so exactly the two chunks are read.
     expect(plan.ranges).toHaveLength(2);
     expect(parts.reduce((sum, part) => sum + part.byteLength, 0)).toBe(chunkBytes);
 
@@ -372,7 +368,6 @@ describe("column-projected Parquet", () => {
     });
     const footer = await readParquetFooter(bytes.byteLength, ranged(bytes).fetchRange);
     expect(footer.metadata.row_groups).toHaveLength(rowGroups);
-    // Boundary compact= slice keeping 8 of 12 row groups merges 4 gaps (~36% of file) down to 4 ranges.
     const plan = planParquetProjection(footer, new Set(["timestamp", "status"]), (rg) => rg >= 4);
     const plannedBytes = plan.ranges.reduce((sum, r) => sum + (r.end - r.start), 0);
     expect(plan.ranges.length).toBeLessThanOrEqual(TARGET_RANGES_PER_FILE);
@@ -381,7 +376,6 @@ describe("column-projected Parquet", () => {
 
   it("prunes row groups using Parquet column chunk statistics for include/exclude filters", async () => {
     const rowGroupSize = 200;
-    // 4 row groups with distinct pop, status, edge, and nullable tag values.
     const pops = [
       ...Array.from({ length: rowGroupSize }, () => "AMS"),
       ...Array.from({ length: rowGroupSize }, () => "IAD"),
@@ -420,7 +414,6 @@ describe("column-projected Parquet", () => {
     const footer = await readParquetFooter(bytes.byteLength, ranged(bytes).fetchRange);
     expect(footer.metadata.row_groups).toHaveLength(4);
 
-    // String include: only RG 1 has pop = "IAD"
     const byPop = planParquetProjection(
       footer,
       new Set(["timestamp", "pop"]),
@@ -428,7 +421,6 @@ describe("column-projected Parquet", () => {
     );
     expect(byPop.rowGroups).toEqual([1]);
 
-    // Numeric include: only RG 1 has status = 503
     const byStatus = planParquetProjection(
       footer,
       new Set(["timestamp", "status"]),
@@ -436,7 +428,6 @@ describe("column-projected Parquet", () => {
     );
     expect(byStatus.rowGroups).toEqual([1]);
 
-    // Boolean include: RG 2 is all-false so edge=true prunes RG 2
     const byEdge = planParquetProjection(
       footer,
       new Set(["timestamp", "edge"]),
@@ -444,7 +435,6 @@ describe("column-projected Parquet", () => {
     );
     expect(byEdge.rowGroups).toEqual([0, 1, 3]);
 
-    // String exclude on constant non-null RG: exclude SJC prunes RG 2 and RG 3
     const excludeSjc = planParquetProjection(
       footer,
       new Set(["timestamp", "pop"]),
@@ -452,7 +442,6 @@ describe("column-projected Parquet", () => {
     );
     expect(excludeSjc.rowGroups).toEqual([0, 1]);
 
-    // All-null RG pruned by include filter on nullable column
     const byTag = planParquetProjection(
       footer,
       new Set(["timestamp", "tag"]),
@@ -460,7 +449,6 @@ describe("column-projected Parquet", () => {
     );
     expect(byTag.rowGroups).toEqual([3]);
 
-    // Wildcard, missing column, and empty value list conservatively keep all row groups
     const wildcard = planParquetProjection(
       footer,
       new Set(["timestamp", "pop"]),
@@ -642,7 +630,6 @@ describe("query schemas from footers", () => {
     expect(shouldFallbackToWhole(planWith(8), fileSize, Math.floor(fileSize * 0.10))).toBe(false);
     expect(shouldFallbackToWhole(planWith(13), 1_650_000, Math.floor(1_650_000 * 0.37))).toBe(false);
     expect(shouldFallbackToWhole(planWith(16), fileSize, Math.floor(fileSize * 0.25))).toBe(true);
-    // Larger files (> 8 MiB) stay ranged unless byte share or extreme fan-out (<= 16 MiB) justifies a whole download.
     const eightMibFile = 8 * 1024 * 1024;
     const mediumLargeFile = 12 * 1024 * 1024;
     expect(shouldFallbackToWhole(planWith(8), largeFile, Math.ceil(largeFile * 0.60))).toBe(true);
@@ -657,8 +644,6 @@ describe("query schemas from footers", () => {
   });
 
   it("falls back to shared whole-file fetch in projectedReader on high-fan-out multi-row-group compacts", async () => {
-    // Reproduces /security bundle + threat-intel concurrently projecting the same residual catalog1 file:
-    // both projections should fall back to fetchFile with canonical wholeFileIdentity and share 1 download.
     const rgRows = 500;
     const rowGroups = 20;
     const totalRows = rgRows * rowGroups;
@@ -1131,7 +1116,6 @@ describe("query schemas from footers", () => {
       expect(fileCalls).toBe(0);
       expect(rangeCalls).toBeGreaterThan(0);
       expect(projected.downloaded).toBeLessThan(bytes.byteLength * 0.45);
-      // Legacy alias columns in the file must still be retained in the projection.
       expect(await query({ "v.parquet": projected.bytes },
         "SELECT count(*)::INT AS n, any_value(cache_status) AS cs, any_value(protocol) AS proto FROM 'v.parquet'"))
         .toEqual([{ n: totalRows, cs: "HIT", proto: "HTTP/2" }]);
@@ -1153,8 +1137,6 @@ describe("query schemas from footers", () => {
       Math.floor(mediumLargeFile * 0.44),
     )).toBe(false);
 
-    // 14 row groups in a >6 MiB compact= file with <45% needed columns and >128 KiB gaps:
-    // stays projected via ranges instead of falling back to a whole-file fetch.
     const rgRows = 650;
     const rowGroups = 14;
     const totalRows = rgRows * rowGroups;
@@ -1258,7 +1240,6 @@ describe("query schemas from footers", () => {
     expect(rangeCalls).toBe(0);
     expect(projected.downloaded).toBe(bytes.byteLength);
 
-    // Explicit opt-out via wholeReadLimits.closedHourUpToBytes = 0 stays on range projection.
     const prevClosed = wholeReadLimits.closedHourUpToBytes;
     wholeReadLimits.closedHourUpToBytes = 0;
     try {

@@ -143,7 +143,6 @@ export const ORIGIN_RESIDUAL: RollupResidual = {
         const ridCol = columns.get("rid") ?? empty;
         const pridCol = columns.get("prid") ?? empty;
 
-        // Window-local shield map for shield_routes join (prid -> [(pop, us)]).
         const shields = new Map<string, Array<{ pop: string; us: number | null }>>();
         const edgeRows: Array<{ rid: string; pop: string; us: number | null }> = [];
 

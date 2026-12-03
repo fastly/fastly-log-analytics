@@ -187,7 +187,6 @@ def test_web_out_cache_reuses_and_invalidates_by_web_tree_sha(tmp_path: Path) ->
     assert not (web / "out").exists()
     assert (cache_dir / "web-out/index.html").read_text() == "<html>v1</html>"
 
-    # Matching web_tree_sha restores cached out/
     assert restore_web_out(web, cache_dir, "tree-sha-1")
     assert (web / "out/index.html").read_text() == "<html>v1</html>"
     save_web_out(web, cache_dir, "tree-sha-1", web_out_ready=True)

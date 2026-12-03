@@ -1,5 +1,3 @@
-"""Consolidated unit and integration tests for analytics routers."""
-
 from __future__ import annotations
 
 import json
@@ -165,7 +163,6 @@ def _register_high_scale(monkeypatch, test_service_source):
     return service
 
 
-# ── Insights Router Tests ──
 def _stub_insights() -> dict:
     now = "2026-10-12T00:00:00+00:00"
     item = {"label": "San Jose, CA, US", "current_val": 120.0, "baseline_val": 20.0, "baseline_label": "baseline"}
@@ -261,7 +258,6 @@ def test_cache_collapse_detail_endpoint_stub_and_real(client):
     assert set(real_data["breakdown"].keys()) == {"hits", "misses", "passes", "other"} and "evictions" not in real_data
 
 
-# ── Shared Cross-Router Contract Tests ──
 @pytest.mark.parametrize(
     "endpoint",
     ["/api/network-health", "/api/origin/aggregates", "/api/security/aggregates", "/api/performance/aggregates"],
@@ -330,7 +326,6 @@ def test_aggregates_telemetry_attribution(client, monkeypatch, endpoint):
     assert resp.status_code == 200 and len(resp.json().get("_debug_queries", [])) > 0
 
 
-# ── Network Router Tests ──
 def test_network_health_selectors_and_error_sentinel(client):
     full = client.post("/api/network-health", headers=_SVC_HEADERS, json={"filters": {}}).json()
     for k in ("shielding_analysis", "summary", "heatmap", "available"):
@@ -490,7 +485,6 @@ def test_network_bundle_names_transport_fields_the_settings_leave_off(client, mo
     assert (transport["has_transport_data"], len(transport["missing_fields"])) == (False, 4)
 
 
-# ── Origin Router Tests ──
 @pytest.mark.parametrize(
     ("endpoint", "payload"),
     [
@@ -574,7 +568,6 @@ def test_origin_aggregates_dispatches_registered_high_scale_service(client, monk
     assert high_scale_aggregates.call_args.kwargs["sections"] == {"summary"}
 
 
-# ── Performance Router Tests ──
 def _stub_perf_service(monkeypatch):
     def _exec(sql: str, params: dict | None = None, settings: dict | None = None):
         queries = telemetry_mod.get_queries()
@@ -679,7 +672,6 @@ def test_performance_aggregates_high_scale_dispatch_and_expanded_sections(client
     assert mock_hs_perf.call_args.args[1].sort_by == "avg"
 
 
-# ── Security Router Tests ──
 def test_security_aggregates_and_bundle_contracts(client):
     resp = client.post("/api/security/aggregates", headers=_SVC_HEADERS, json={"filters": {}})
     assert resp.status_code == 200
@@ -844,7 +836,6 @@ def test_security_high_scale_aggregates_threat_intel_and_proxies_export(client, 
         assert resp_bad_filters.status_code == 400
 
 
-# ── Value Router Tests ──
 @pytest.mark.parametrize(
     "sections",
     [
@@ -1095,7 +1086,6 @@ def test_control_room_error_events_accept_clickhouse_timestamps(timestamp: str |
     assert "ORDER BY event_timestamp DESC, event_id DESC" in sql
 
 
-# ── Page & Endpoint Smoke Tests ──
 _SMOKE_ENDPOINTS = [
     ("POST", "/api/origin/aggregates", {"filters": {}}, ("has_data",)),
     ("POST", "/api/network-quality", {"filters": {}}, ("available",)),
@@ -1157,7 +1147,6 @@ def test_log_activity_endpoint_empty_and_seeded(client, test_service_source):
     assert "generated" not in data and "processed" not in data
 
 
-# ── Service-ID Guard & Wrong HTTP Method Contract Tests ──
 EXPLICIT_SERVICE_ID_ROUTES = [
     ("GET", "/api/admin/slow-queries", None),
     ("GET", "/api/admin/slow-queries/count", None),
@@ -1273,7 +1262,6 @@ def test_wrong_http_method_returns_405_not_404(wrong_method: str, path: str, reg
     assert resp.status_code == 405, f"{wrong_method} {path} returned {resp.status_code} (registered: {registered})"
 
 
-# ── Response Cache Observation & Dashboard Custom Field Tests ──
 @pytest.fixture
 def observation_request(test_service_source, tmp_path, monkeypatch) -> dict:
     from backend.utils import bot_sources
@@ -1416,7 +1404,6 @@ def test_dashboard_custom_fields_appear_in_top10(client, test_service_source, mo
     assert fv_resp.json()["values"] == [{"value": "42", "count": 5, "label": None}]
 
 
-# ── Assets Router Tests ──
 def test_assets_aggregates_post_get_and_populated_logs(client, test_service_source, monkeypatch):
     monkeypatch.setattr(svcconfig, "get_status", lambda sid: {"earliest_log_at": "2026-08-19T00:00:00Z"})
     w_json = {"filters": {}, "start_time": "2026-08-19T12:00:00Z", "end_time": "2026-08-19T13:00:00Z"}
@@ -1511,7 +1498,6 @@ def test_assets_aggregates_high_scale():
     assert res3.is_cached is False and len(calls) == 4
 
 
-# ── Merged from tests/routers/test_alerts_and_views.py ──
 _SERVICE_ID = "test-service-id"
 _ALERT_HDR = {"x-fastly-service-id": _SERVICE_ID}
 _ALERT_BODY = {
@@ -1592,7 +1578,6 @@ def _preview_body(**overrides) -> dict:
 
 
 def test_create_alert_persists_and_returns_fields(client):
-    # 201 Created — resource POST convention (body shape unchanged).
     resp = client.post("/api/alerts/", json=_ALERT_BODY, headers=_ALERT_HDR)
     assert resp.status_code == 201
     data = resp.json()["data"]
@@ -1636,7 +1621,6 @@ def test_toggle_and_delete_alert_lifecycle(client):
     r_del = client.delete(f"/api/alerts/{alert_id}", headers=_ALERT_HDR)
     assert r_del.status_code == 204 and r_del.content == b"" and _alert_row(alert_id) is None
 
-    # Deleting a non-existent alert should still succeed (no-op).
     assert client.delete("/api/alerts/non-existent-id", headers=_ALERT_HDR).status_code == 204
 
 
@@ -1651,12 +1635,10 @@ def test_create_and_delete_view_lifecycle(client):
     r_del = client.delete(f"/api/views/{view_id}", headers=_ALERT_HDR)
     assert r_del.status_code == 204 and r_del.content == b"" and _view_row(view_id) is None
 
-    # Deleting a non-existent view should still succeed (no-op).
     assert client.delete("/api/views/nonexistent-view-id", headers=_ALERT_HDR).status_code == 204
 
 
 def test_preview_alert_evaluation_types_and_status_exception(client):
-    """Happy path across absolute, relative_increase, anomaly_zscore, and status-cache error fallback."""
     ch_client = _make_alert_ch_client(val=5.0, cnt=10)
     with (
         _patch_preview_source(),
@@ -1681,7 +1663,6 @@ def test_preview_alert_evaluation_types_and_status_exception(client):
 
 
 def test_preview_alert_unknown_service_and_query_failure(client):
-    """No source → 404; ClickHouse error → 200 with inline error field."""
     with _patch_preview_source(None):
         resp_404 = client.post("/api/alerts/preview", json=_preview_body())
     assert resp_404.status_code == 404 and resp_404.json()["detail"] == {"error": "Service not found"}
@@ -1703,7 +1684,6 @@ def test_preview_alert_unknown_service_and_query_failure(client):
     ],
 )
 def test_preview_alert_stale_view_self_heal_guard(client, status_payload, cnt, expect_nonzero):
-    """Preview resolves anchor from status cache when populated and returns empty series when ClickHouse has 0 rows."""
     ch_client = _make_alert_ch_client(val=5.0 if cnt else 0.0, cnt=cnt)
     with (
         _patch_preview_source(),
@@ -1724,7 +1704,6 @@ def test_preview_alert_stale_view_self_heal_guard(client, status_payload, cnt, e
     ],
 )
 def test_preview_alert_scope_filtering(client, scope, expected_clause):
-    """``evaluation_scope`` ('edge' vs 'origin') filters ClickHouse ``custom_fields['edge']`` rows."""
     queries: list[str] = []
     ch_client = _make_alert_ch_client(val=0.0, cnt=4, queries_out=queries)
     with (
@@ -1745,7 +1724,6 @@ def test_preview_alert_scope_filtering(client, scope, expected_clause):
     ],
 )
 def test_preview_alert_bucket_granularity_scales_with_lookback(client, lookback_hours, expected_interval):
-    """The bucket size cascade (1m / 15m / 1h) is purely lookback-driven."""
     queries: list[str] = []
     ch_client = _make_alert_ch_client(val=5.0, cnt=5, queries_out=queries)
     with (
@@ -1757,7 +1735,6 @@ def test_preview_alert_bucket_granularity_scales_with_lookback(client, lookback_
 
 
 def test_list_alerts_and_views_roundtrip_and_limits(client):
-    """Round-trip create+list and d180c4c bounded list payload limit parameter."""
     for name in ("High 5xx Rate", "Second Alert", "Third Alert"):
         _seed_alert(client, name=name)
     all_alerts = client.get(f"/api/alerts/{_SERVICE_ID}").json()["data"]

@@ -1,17 +1,3 @@
-"""Security hardening regression tests for Kubernetes manifests, containers, and telemetry auth.
-
-Covers:
-- ClickHouse auth.accessManagement defaults to false and ClickHouse/Keeper
-  NetworkPolicies are rendered by default.
-- Frontend container enforces readOnlyRootFilesystem: true with writable /tmp
-  and /app/.next/cache emptyDir mounts.
-- FLA Helm chart defaults config.debugResponses to false.
-- Remote /api/web-vitals and /api/ux-events require an authenticated
-  analyst session in both RemoteAccessMiddleware and web_vitals router.
-- backend/Dockerfile pins falco tarball SHA-256 and uv OCI digest;
-  caddy/Dockerfile pins caddy-ratelimit module version.
-"""
-
 from __future__ import annotations
 
 import re
@@ -42,9 +28,6 @@ def _helm_render(chart_rel_path: str, *extra_args: str) -> list[dict[str, Any]]:
     return [doc for doc in yaml.safe_load_all(res.stdout) if isinstance(doc, dict)]
 
 
-# ── K8S-01 ───────────────────────────────────────────────────────────────────
-
-
 def test_k8s01_clickhouse_defaults_no_access_management_and_renders_network_policies() -> None:
     docs = _helm_render(
         "deploy/chart/clickhouse",
@@ -73,9 +56,6 @@ def test_k8s01_clickhouse_defaults_no_access_management_and_renders_network_poli
     assert {53, 9181, 9444}.issubset(keeper_egress_ports)
 
 
-# ── K8S-03 & K8S-04 ──────────────────────────────────────────────────────────
-
-
 def test_k8s03_k8s04_frontend_readonly_rootfs_and_debug_responses_false_by_default() -> None:
     docs = _helm_render("deploy/chart/fastly-log-analytics", "--set", "secrets.existingSecret=d2-secret")
 
@@ -90,7 +70,6 @@ def test_k8s03_k8s04_frontend_readonly_rootfs_and_debug_responses_false_by_defau
     be_env = {e["name"]: e.get("value") for e in be_dep["spec"]["template"]["spec"]["containers"][0]["env"]}
     assert "DEBUG_RESPONSES" not in be_env
 
-    # Opt-in still works when explicitly requested.
     debug_docs = _helm_render(
         "deploy/chart/fastly-log-analytics",
         "--set",
@@ -103,9 +82,6 @@ def test_k8s03_k8s04_frontend_readonly_rootfs_and_debug_responses_false_by_defau
     )
     be_debug_env = {e["name"]: e.get("value") for e in be_debug["spec"]["template"]["spec"]["containers"][0]["env"]}
     assert be_debug_env.get("DEBUG_RESPONSES") == "true"
-
-
-# ── ROUTER-03 ────────────────────────────────────────────────────────────────
 
 
 def test_router03_remote_telemetry_requires_authentication(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -160,7 +136,6 @@ def test_router03_remote_telemetry_requires_authentication(tmp_path: Path, monke
             assert rem.post("/api/web-vitals", json=wv_payload, headers=auth_headers).status_code == 200
             assert rem.post("/api/ux-events", json=ux_payload, headers=auth_headers).status_code == 200
 
-        # Direct router call (bypassing middleware) also enforces 401 for unauthenticated remote callers.
         direct_app = FastAPI()
         direct_app.include_router(web_vitals_mod.router)
         with TestClient(direct_app, client=("198.51.100.88", 50000), base_url="https://share.example.com") as direct:
@@ -170,9 +145,6 @@ def test_router03_remote_telemetry_requires_authentication(tmp_path: Path, monke
     finally:
         tunnel.reset_for_tests()
         con.close()
-
-
-# ── DOCKER-02 ────────────────────────────────────────────────────────────────
 
 
 def test_docker02_dockerfiles_pin_falco_uv_and_caddy_ratelimit() -> None:

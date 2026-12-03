@@ -29,7 +29,7 @@ from .registry import (
 
 logger = logging.getLogger(__name__)
 
-_MAX_FEED_BYTES = 10 * 1024 * 1024  # 10 MiB
+_MAX_FEED_BYTES = 10 * 1024 * 1024
 _MAX_REDIRECTS = 5
 _REDIRECT_STATUSES = {301, 302, 303, 307, 308}
 
@@ -175,13 +175,11 @@ def fetch_external_cidrs(source_config: dict) -> list[str]:
                         res.append(p["ipv6Prefix"])
                 return res
 
-            # Generic fallback for list of strings or top-level list
             if isinstance(data, list):
                 return [str(x) for x in data if isinstance(x, (str, int))]
             if isinstance(data, dict) and "prefixes" in data and isinstance(data["prefixes"], list):
                 return [str(x) for x in data["prefixes"] if isinstance(x, str)]
             if isinstance(data, dict) and "prefixes" in data and isinstance(data["prefixes"], dict):
-                # Another common format
                 return [str(x) for x in data["prefixes"].values() if isinstance(x, str)]
 
             return []
@@ -190,9 +188,7 @@ def fetch_external_cidrs(source_config: dict) -> list[str]:
             return [
                 line.strip()
                 for line in content.splitlines()
-                if line.strip()
-                and not line.startswith(("#", "//"))
-                and ("/" in line or "." in line or ":" in line)  # basic IP/CIDR heuristic
+                if line.strip() and not line.startswith(("#", "//")) and ("/" in line or "." in line or ":" in line)
             ]
 
     except Exception as e:
@@ -201,7 +197,6 @@ def fetch_external_cidrs(source_config: dict) -> list[str]:
 
 
 def _atomic_write_cache(source_id: str, envelope: dict) -> None:
-    """Atomically write the source cache envelope to disk using a temp file."""
     atomic_write_json(_cache_path(source_id), envelope, indent=None, separators=(",", ":"), fsync=True)
 
 
@@ -235,10 +230,8 @@ def fetch_and_cache_source(source_id: str) -> dict:
                         if domain:
                             domains.append(domain)
                 elif v_type == "cidr":
-                    # Static prefixes
                     for p in v.get("prefixes", []):
                         cidrs.append(p)
-                    # Dynamic sources
                     for s in v.get("sources", []):
                         cidrs.extend(fetch_external_cidrs(s))
 
@@ -274,14 +267,11 @@ def fetch_and_cache_source(source_id: str) -> dict:
                     if "/" in ip or "." in ip or ":" in ip:
                         cidrs.append(ip)
 
-        # Represent as a single standard entry
         entries = [
             {
                 "id": source_id,
                 "name": src["name"],
-                "pattern": {
-                    "accepted": []  # No UA patterns since matched by IP
-                },
+                "pattern": {"accepted": []},
                 "verification": {"domains": [], "cidrs": list(set(cidrs))},
             }
         ]
@@ -294,7 +284,6 @@ def fetch_and_cache_source(source_id: str) -> dict:
     }
     _atomic_write_cache(source_id, envelope)
 
-    # Invalidate all in-process caches so next call rebuilds
     with _matcher_lock:
         _matcher_cache.clear()
     with _source_cache_lock:

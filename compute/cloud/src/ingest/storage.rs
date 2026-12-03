@@ -159,7 +159,7 @@ pub struct Store<'a, R: Runtime> {
     pub vcpu_start: u64,
 }
 
-/// Loops stop starting new work past this elapsed time, well inside the 60s trial runtime.
+/// Loops stop starting new work past this elapsed time, well inside the 60s Compute execution limit.
 pub const WALL_STOP: std::time::Duration = std::time::Duration::from_secs(40);
 /// The wait before a retry whose transient answer named no `Retry-After`.
 pub const RETRY_DELAY: Duration = Duration::from_millis(500);

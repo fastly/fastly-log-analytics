@@ -133,8 +133,6 @@ export function useDataTableState<TData extends RowData>({
   return { table, rows, rowVirtualizer, tableContainerRef, columnVisibility, columnSizing, columnOrder, setColumnOrder }
 }
 
-// ─── DataTableBody / MemoizedTableRow ────────────────────────────────────────
-
 interface TableRowProps<TData extends RowData> {
   row: Row<TData>; onRowClick?: (row: TData) => void; rowClassName?: string
   columnVisibility: ColumnVisibilityState; columnSizing?: Record<string, number>
@@ -235,8 +233,6 @@ export function DataTableBody<TData extends RowData>({
   )
 }
 
-// ─── StaticHeader / DraggableTableHeader ─────────────────────────────────────
-
 export function getHeaderAriaSort<TData extends RowData>(header: Header<TData, unknown>): 'ascending' | 'descending' | 'none' | undefined {
   if (!header.column.getCanSort()) return undefined
   const sorted = header.column.getIsSorted()
@@ -267,8 +263,8 @@ export function HeaderCellContent<TData extends RowData>({ header, dragHandle }:
       {dragHandle}
       <div
         role="presentation"
-        onMouseDown={(e) => { try { header.getResizeHandler()(e) } catch { /* stale header */ } }}
-        onTouchStart={(e) => { try { header.getResizeHandler()(e) } catch { /* stale header */ } }}
+        onMouseDown={(e) => { try { header.getResizeHandler()(e) } catch {  } }}
+        onTouchStart={(e) => { try { header.getResizeHandler()(e) } catch {  } }}
         className={cn(
           'absolute right-0 top-0 h-full w-2 cursor-col-resize hover:bg-primary/30 transition-colors z-10 touch-none',
           header.column.getIsResizing() ? 'bg-primary opacity-100' : 'opacity-0 group-hover:opacity-100',
@@ -311,8 +307,6 @@ export const DraggableTableHeader = <TData extends RowData>({ header }: { header
     </TableHead>
   )
 }
-
-// ─── DataTable ───────────────────────────────────────────────────────────────
 
 interface DataTableToolbarProps<TData extends RowData> {
   table: ReactTable<TData>; title?: React.ReactNode; searchKey?: string; compactToolbar?: boolean; extraToolbarContent?: React.ReactNode
@@ -380,7 +374,7 @@ export function reportUxEvent(evt: UxEvent): void {
     const url = `${getApiBase()}/api/ux-events`
     if (typeof navigator !== 'undefined' && 'sendBeacon' in navigator && navigator.sendBeacon(url, new Blob([body], { type: 'application/json' }))) return
     void fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body, keepalive: true })
-  } catch { /* Swallow — telemetry never breaks the page */ }
+  } catch {  }
 }
 
 export interface DataTableProps<TData extends RowData> extends DataTableBaseProps<TData> {

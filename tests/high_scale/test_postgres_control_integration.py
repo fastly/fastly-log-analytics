@@ -1,5 +1,3 @@
-"""Disposable-Postgres proof for High-Scale control-plane fences."""
-
 from __future__ import annotations
 
 import os

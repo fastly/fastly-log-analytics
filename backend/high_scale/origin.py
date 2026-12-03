@@ -23,7 +23,6 @@ from backend.high_scale._common import (
 if TYPE_CHECKING:
     from backend.high_scale.ingest_controller import HighScaleService
 
-# ── Folded from backend/high_scale/origin.py ─────────────────────────────────
 
 from dataclasses import dataclass
 from dataclasses import field as _dc_field
@@ -757,9 +756,6 @@ def origin_section(
     if "_response_cache" in agg:
         out["_response_cache"] = agg["_response_cache"]
     return out
-
-
-# ── Pure request-event projection (folded from backend.high_scale.origin_projection) ──
 
 
 @dataclass(frozen=True)

@@ -25,7 +25,6 @@ import {
   telemetryCostUsd,
 } from "./summary";
 
-// Settled settings are reused for a short window; keep each test on its own fetch.
 afterEach(() => resetUsageSettingsCache());
 
 describe("rate conversion", () => {
@@ -580,7 +579,6 @@ describe("summarizeUsage", () => {
       requests: 1,
       vcpuMs: 200,
     });
-    // 3 API rows + 720 legacy ticks + 4 cron executions (285 ms).
     expect(summary.computeRequests).toBe(3 + 720 + 4);
     expect(summary.computeVcpuMs).toBe(45 + 7_200 + 285);
     expect(summary.kvOps).toBe(40_000);
@@ -657,7 +655,6 @@ describe("summarizeUsage", () => {
         cron_ticks: [],
       },
     });
-    // 3 API rows (incl. the manual trigger), 2 clock executions, 4 idle, 4 worker.
     expect(counted.computeRequests).toBe(3 + 2 + 4 + 4);
   });
 
@@ -698,8 +695,6 @@ describe("summarizeUsage", () => {
   });
 
   it("counts a clock run's stage, worker and compaction-pass vCPU once per execution", () => {
-    // One clock tick (two tick stages, a maintenance stage and a compaction job on the worker
-    // service, 3 worker executions incl. both, 2 compaction passes) and one /_flush execution.
     const run = (kind: string, over: Partial<CronRunRow> = {}) =>
       stageRow({ cron_kind: kind, run_id: `cron-9-ab-${kind}`, trigger: "clock", ...over });
     const summary = summarizeUsage({
@@ -726,7 +721,6 @@ describe("summarizeUsage", () => {
         ],
       },
     });
-    // Tick 1 + flush 1 + worker 3 + passes 2 + idle 10.
     expect(summary.computeRequests).toBe(17);
     // Tick 120 + 30, flush 25, worker 60 + 40 + 300 + 90, idle 20.
     expect(summary.computeVcpuMs).toBe(685);
@@ -741,7 +735,6 @@ describe("summarizeUsage", () => {
       settings: { ...fixtureUsageInput.settings, ...LIST_RATES },
       rows: {
         ...fixtureUsageInput.rows,
-        // The trigger request's vCPU covers every stage it ran in its own execution.
         api_telemetry: [
           { timestamp: FIXTURE_NOW, source: "compute_api", path: "/api/cron-runs/trigger", vcpu_ms: 200 },
         ],
@@ -1490,8 +1483,6 @@ describe("telemetryCostUsd", () => {
       kvClassB: 200_000,
       secrets: 0,
     });
-    // KV share is 50% of 100k Class A ($6.50/M => $0.325) + 50% of 200k Class B ($0.55/M => $0.055) = $0.38
-    // CDN egress is 1 GB * $0.12 = $0.12
     expect(cost).toBeGreaterThan(0.5);
   });
 });
@@ -1530,14 +1521,11 @@ describe("incurredCost", () => {
     const usd = Object.fromEntries(lines.map((l) => [l.id, l.usd]));
     expect(usd.storage).toBeCloseTo(0.02);
     expect(usd.ops).toBeCloseTo(0.0025 + 0.004);
-    // CDN delivery prices only the front service. A full-month 10 GB and 1M requests
-    // are both inside the Full Site Delivery free tier; app/worker bandwidth is Compute usage.
     expect(usd.delivery).toBe(0);
     const delivery = lines.find((l) => l.id === "delivery")!;
     expect(delivery.parts?.map((p) => p.label)).toEqual(["Egress", "Requests"]);
     expect(delivery.parts?.[0].usd).toBe(0);
     expect(delivery.parts?.[1].usd).toBe(0);
-    // 10e6 ms across 2e6 requests is 5 ms/req, within the 20 ms/req contract free allowance ($0 excess CPU).
     expect(usd.compute).toBeCloseTo(2 * 0.5);
     expect(usd.kv).toBeCloseTo(6.5 + 2 * 0.55);
     expect(usd.secrets).toBeCloseTo(50);
@@ -1555,7 +1543,6 @@ describe("incurredCost", () => {
       },
     });
     const delivery = lines.find((l) => l.id === "delivery")!;
-    // Logged CDN reads and requests are both inside the monthly free tier; Compute egress is excluded.
     expect(delivery.usd).toBe(0);
   });
 
@@ -1566,7 +1553,6 @@ describe("incurredCost", () => {
       telemetryUsd: 0.42,
     });
     const byId = Object.fromEntries(lines.map((l) => [l.id, l]));
-    // 1e6 ms across 1e6 requests is 1 ms/req, within the 20 ms/req contract free allowance ($0 excess CPU).
     expect(byId.compute.usd).toBeCloseTo(0.5);
     expect(byId.compute.source).toBe("logged");
     expect(byId.delivery.usd).toBeCloseTo(0.24);
@@ -1627,12 +1613,9 @@ describe("incurredCost", () => {
     expect(summary.computeRequests).toBe(101);
     expect(summary.computeVcpuMs).toBe(146);
     expect(summary.computeBilledVcpuMs).toBe(30);
-    // Telemetry cost bills the 1 log_flush run + 30 ms excess CPU.
     expect(telemetryCostUsd(summary, settings)).toBeCloseTo(
       (1 / 1e6) * 0.5 + (30 / 1000) * 0.00005,
     );
-    // Incurred cost (logged fallback) bills 101 requests + 30 ms excess CPU
-    // (not 146 ms / 101 requests = 1.44 ms/req => 0 ms!).
     const loggedIncurred = incurredCost({
       settings,
       hours: 24,
@@ -1810,7 +1793,6 @@ describe("projected ops reads for /usage", () => {
       return {
         liveTruncated: false,
         rows: [
-          // Duplicate & unsorted rows for the same raw_key + empty "[]" output_keys_json.
           {
             timestamp: t0 + 60_000,
             raw_key: "raw/request/a.log.gz",
@@ -2030,7 +2012,6 @@ describe("projected ops reads for /usage", () => {
     expect(res.computeVcpuMs).toBeGreaterThan(0);
     expect(res.storage.snapshotAt).toBe(1_761_800_100_000);
     expect(res.storage.datasets.find((d) => d.dataset === "pq_request")?.bytes).toBeGreaterThanOrEqual(4096);
-    // Only r1 and r2 have non-empty JSON details, and each should be parsed once across worker_vcpu_ms, passes, and reconcileSnapshot.
     expect(parseSpy).toHaveBeenCalledTimes(2);
   });
 });

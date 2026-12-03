@@ -65,7 +65,6 @@ class _Sent(Exception):
 
 
 def _capture_requests(shim) -> list:
-    """Record each outgoing request on both underlying clients and stop it before the network."""
     sent: list = []
 
     def _stop(request, **_kwargs):
@@ -78,7 +77,6 @@ def _capture_requests(shim) -> list:
 
 
 def test_native_client_sends_checksums_only_when_required():
-    """FOS returns 400 InvalidRequest on botocore's default aws-chunked PutObject checksum trailer."""
     shim = fos_client._get_fos_client(_source())
     config = shim._native.meta.config
     assert (config.request_checksum_calculation, config.response_checksum_validation) == (

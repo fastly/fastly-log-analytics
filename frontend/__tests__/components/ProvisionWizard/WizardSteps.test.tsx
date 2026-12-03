@@ -315,7 +315,6 @@ describe('StorageStep — bucket read-only, Cloud visibility, and RUM automation
     expect(screen.getByText('RUM Telemetry Retention')).toBeInTheDocument()
     expect(screen.getByText('RUM Log Period')).toBeInTheDocument()
 
-    // Change RUM Log Period and RUM Telemetry Retention via comboboxes
     const combos = screen.getAllByRole('combobox')
     const rumPeriodTrigger = combos.find((el) => el.textContent?.includes('5 minutes'))
     expect(rumPeriodTrigger).toBeDefined()
@@ -892,7 +891,6 @@ describe('buildValidateOnSuccess', () => {
     expect(cfgFromBucket.cdn_prefix).not.toContain('my-svc')
     expect(cfgFromBucket.cdn_prefix.startsWith('fos-')).toBe(false)
 
-    // When both bucket and cdn_prefix are omitted, both get independent opaque names
     for (const m of ['provision', 'terraform'] as const) {
       const blankDeps = makeDeps(m)
       buildValidateOnSuccess(blankDeps)({ service_name: 'acme-edge-svc', defaults: { fos_prefix: 'logs/' } })
@@ -903,13 +901,11 @@ describe('buildValidateOnSuccess', () => {
       expect(cfgBlank.fos_bucket_name).not.toContain('acme')
       expect(cfgBlank.cdn_prefix).not.toContain('acme')
 
-      // Re-running validate against already-generated state preserves stability across retries
       const cfgRetry = blankDeps.setConfig.mock.calls[0][0](cfgBlank)
       expect(cfgRetry.fos_bucket_name).toBe(cfgBlank.fos_bucket_name)
       expect(cfgRetry.cdn_prefix).toBe(cfgBlank.cdn_prefix)
     }
 
-    // Explicit overrides are preserved intact
     const explicitDeps = makeDeps()
     buildValidateOnSuccess(explicitDeps)({
       service_name: 'svc',

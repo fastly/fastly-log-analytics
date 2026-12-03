@@ -1,5 +1,3 @@
-"""Focused tests for Security router HTTP cache headers and GET /bundle sections."""
-
 from __future__ import annotations
 
 from types import SimpleNamespace
@@ -55,7 +53,6 @@ def test_security_bundle_get_forwards_sections_and_sets_cache_control(monkeypatc
     assert resp.headers.get("cache-control") == security._SECURITY_CACHE_CONTROL
     assert captured["bucket_seconds"] == 60
     assert captured["req_sections"] == ["wellknown_bots", "tls_fingerprints"]
-    # tls_fingerprints implies fingerprint_coverage via _expand_security_sections
     assert captured["expanded_sections"] == frozenset({"wellknown_bots", "tls_fingerprints", "fingerprint_coverage"})
 
 

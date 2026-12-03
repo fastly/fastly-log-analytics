@@ -14,7 +14,6 @@ const range = (n: number, f: (i: number) => string) =>
   Array.from({ length: n }, (_, i) => f(i));
 
 describe("Hll", () => {
-  // Shared with compute/cloud/tests/summary.rs `hll_matches_the_reference_vectors`.
   it("matches the Rust and Python reference vectors", () => {
     const one = sketch(["192.0.2.1"]);
     expect(hex(one.toBytes())).toBe("020c0001c5f6e48903");

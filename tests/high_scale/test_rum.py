@@ -1,5 +1,3 @@
-"""Regression coverage for the native RUM chart producer, fields, filters, environments, and late discovery."""
-
 from __future__ import annotations
 
 import hashlib
@@ -169,7 +167,6 @@ def test_errors_only_and_null_metric_rows_remain_honest() -> None:
     assert result["trends"]["error_rate"] == [None, 100.0]
 
 
-# ── RUM field extraction ──
 def test_flat_beacon_keys_and_edge_aliases_are_extracted() -> None:
     keys = ("browser", "os", "device", "country", "city", "region", "pop", "tls", "ttfb")
     flat = dict(zip(keys, ("Firefox", "Linux", "Desktop", "DE", "Berlin", "BE", "FRA", "1.3", 0.042), strict=True))
@@ -201,7 +198,6 @@ def test_error_position_extraction() -> None:
         assert rum_error_position(row) == (0, 0)
 
 
-# ── Router filters ──
 _SVC = "svcA"
 _FILTERS = {"browser": {"mode": "include", "values": ["Chrome"]}}
 
@@ -230,7 +226,6 @@ def high_scale():
 
 
 def test_page_level_queries_exclude_resource_timings_and_avg_load_is_real_page_load() -> None:
-    """A resource timing measures one request, not a page view, so it never counts as one."""
 
     class PagesClient(ChartClient):
         def execute(self, sql: str, params: dict | None = None) -> list[dict]:
@@ -260,7 +255,6 @@ def test_page_level_queries_exclude_resource_timings_and_avg_load_is_real_page_l
     pages_sql = next(sql for sql, _ in client.calls if "rum_analytics_pages" in sql)
     assert "avgOrNullIf(metric_value, metric_name = 'page_load') AS avg_load" in pages_sql
     assert "'ttfb'" not in pages_sql and "'duration'" not in pages_sql
-    # A page with no load timing reports none; it is not shown as a zero-second load.
     assert [(p["path"], p["avg_load_time"]) for p in result["worst_pages"]] == [("/timed", 1.5), ("/untimed", None)]
 
 
@@ -582,7 +576,6 @@ def test_high_scale_ingest_and_live_events_replace_hex_beacon_req_id_with_nav_tt
     assert [ev["req_id"] for ev in events] == ["navrid01", "navrid01"]
 
 
-# ── Environments & Live Events ──
 START = "2026-09-01T00:00:00Z"
 END = "2026-09-01T02:00:00Z"
 _ENV_ROW_KEYS = ("env_browser", "env_os", "env_device", "beacons", "g_browser", "g_os", "g_device")
@@ -628,7 +621,6 @@ def test_environments_are_counted_per_distinct_beacon_from_the_vitals_facts() ->
         "devices": {"Desktop": 6},
     }
     sql, _ = client.sql("rum_analytics_environments")
-    # Each distinct beacon counts once, scaled by the sample rate it was collected at.
     assert "FROM rum_vitals_facts" in sql and "GROUPING SETS" in sql and "maxMapIf(map(" in sql
     assert "1 / sample_rate" in sql
     assert "if(browser = '', 'Unknown', browser)" in sql
@@ -851,7 +843,6 @@ def test_live_event_query_failures_propagate() -> None:
         rum_live_events(service_for(Broken()), START, END, 50)
 
 
-# ── Real ClickHouse SQL integration ──
 _skip_unless_real_ch = pytest.mark.skipif(
     os.getenv("RUN_RUM_CLICKHOUSE_INTEGRATION") != "1", reason="explicit real ClickHouse RUM gate"
 )
@@ -1042,7 +1033,6 @@ def test_real_sql_distinct_counts_inclusive_bounds_and_missing_buckets(run_analy
 
 @_skip_unless_real_ch
 def test_real_sql_counts_are_scaled_up_by_each_beacons_sample_rate(run_analytics) -> None:
-    """A beacon collected from a 50% sample stands for two; counts estimate the real totals."""
     ts = "2026-09-01T00:10:00Z"
     half = {"client_id": "sampled", "sample_rate": 0.5, "browser": "Firefox"}
     vitals = [
@@ -1051,7 +1041,6 @@ def test_real_sql_counts_are_scaled_up_by_each_beacons_sample_rate(run_analytics
         _ch_vital(ts, "event_click", 1, **half),
         _ch_vital(ts, "LCP", 3000, client_id="unsampled", browser="Chrome"),
     ]
-    # The sampled session's error was kept at a 25% error rate: it stands for four.
     errors = [
         _ch_error(ts, client_id="sampled", sample_rate=0.25),
         _ch_error(ts, client_id="sampled", sample_rate=0.25),
@@ -1059,7 +1048,6 @@ def test_real_sql_counts_are_scaled_up_by_each_beacons_sample_rate(run_analytics
     result = run_analytics(vitals, errors)
     assert result["estimated"] is True
     assert (result["pageview_count"], result["interaction_count"], result["error_count"]) == (3, 2, 4)
-    # One beacon carried both; it counts once, at its largest weight, beside the unsampled one.
     assert result["beacon_count"] == 5
     assert result["trends"]["pageviews"][0] == 3 and result["trends"]["errors"][0] == 4
     assert result["trends"]["error_rate"][0] == 57.14
@@ -1249,7 +1237,6 @@ def test_real_sql_interactions_only_and_empty_request_ids(run_analytics) -> None
     assert res_empty_req["worst_pages"][0]["error_rate"] == 50.0
 
 
-# ── Late RUM discovery & reinspection ──
 class _DiscoveryPaginator:
     def __init__(self, responses: list[dict[str, Any]]) -> None:
         self.responses = responses
@@ -1595,8 +1582,6 @@ def test_postgres_rum_reinspection_state_is_schema_scoped_and_owner_fenced() -> 
         setup_pool.close()
 
 
-# ── Merged from tests/core/test_rum_core.py ──
-
 import gzip
 import io
 import shutil
@@ -1663,9 +1648,6 @@ def test_quarantine_rum_corrupt_lines_captures_and_validates_prefix(tmp_path):
         local_file=str(local_file),
     )
     assert res_bad_prefix["quarantine_capture_failures"] == 1
-
-
-# ── Section 3: RUM Beacon Line & File Parsing Variants ──
 
 
 def _faro_payload() -> dict:
@@ -1828,7 +1810,6 @@ def test_parse_rum_line_expands_batched_querystring_metrics_and_errors():
         "&rum_error_message=RangeError%3A+bad&rum_error_file=vendor.js&rum_error_line=10&rum_error_col=2"
         "&cid=cid-batch-1&rum_pathname=%2Fcheckout"
     )
-    # VCL querystring.get populates top-level fields with the FIRST occurrence in req.url
     log_data = {
         "timestamp": "2026-08-27T10:05:00Z",
         "rum_metric_name": "FCP",
@@ -1940,9 +1921,6 @@ def test_parse_and_convert_zstd_rum_beacon_file(tmp_path):
     assert corrupt[0][1] == "invalid_json"
 
 
-# ── Section 4: RUM VCL Provisioning & Falco Validation ──
-
-
 def test_rum_log_format_and_beacon_extraction_match_the_cloud_generators() -> None:
     """Both editions log beacons identically; the Cloud generators are pinned to these same files."""
     from backend.core.fastly.client import generate_rum_log_format, generate_rum_recv_parts
@@ -1956,7 +1934,6 @@ def test_rum_log_format_and_beacon_extraction_match_the_cloud_generators() -> No
 
 def test_rum_deliver_hands_the_browser_its_request_id_and_scopes_timing_access() -> None:
     deliver = generate_rum_vcl("srv_test")[RUM_DELIVER_TIMING_NAME]
-    # Only an ID this POP generated is echoed, never a client-supplied header, and never on a beacon.
     assert (
         'if (fastly.ff.visits_this_service == 0 && req.url.path != "/rum-beacon" '
         '&& req.http.x-req-id ~ "^[A-Za-z0-9_-]{8}$") {'
@@ -1967,7 +1944,6 @@ def test_rum_deliver_hands_the_browser_its_request_id_and_scopes_timing_access()
     scoped = generate_rum_vcl(
         "srv_test", timing_allow_origins=["https://www.example.com", "https://shop.example.com:8443"]
     )[RUM_DELIVER_TIMING_NAME]
-    # An origin that already sets its own policy is left alone.
     assert "&& !resp.http.Timing-Allow-Origin) {" in scoped
     assert ('set resp.http.Timing-Allow-Origin = "https://www.example.com, https://shop.example.com:8443";') in scoped
     for unsafe in ("*", "www.example.com", "https://a.example/path", 'https://a.example"; set resp.status = 500; #'):
@@ -2114,10 +2090,6 @@ def test_falco_missing_binary_and_custom_conditions(monkeypatch):
     single_q = validate_rum_custom_condition("client.ip != '192.168.1.1'")
     assert single_q is not None and "double quotes" in single_q
 
-
-# ═════════════════════════════════════════════════════════════════════════════
-# 4. Faro Versions (merged from tests/core/test_faro_versions.py)
-# ═════════════════════════════════════════════════════════════════════════════
 
 import base64
 import os
@@ -2695,7 +2667,6 @@ def test_rum_filter_metric_value_and_cross_dataset_scoping() -> None:
     with pytest.raises(ValueError, match="invalid numeric value"):
         _filter_clauses_split({"metric_value": {"mode": "include", "values": ["nan"]}}, dataset="vitals")
 
-    # Vitals-only filters exclude error dataset on include mode; error-only filters exclude vitals dataset
     _, err_where, err_params = _filter_clauses_split(
         {"metric_name": {"mode": "include", "values": ["LCP"]}},
         dataset="errors",
@@ -2708,7 +2679,6 @@ def test_rum_filter_metric_value_and_cross_dataset_scoping() -> None:
     )
     assert vitals_where == ["0"] and vitals_params == {}
 
-    # Alias filtering compiles cleanly into rum_analytics and rum_live_events SQL
     analytics_client = ChartClient()
     rum_analytics(
         service_for(analytics_client),

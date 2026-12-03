@@ -22,17 +22,13 @@ def test_drain_clustering():
         drain.train(tokens)
 
     templates = [c["template"] for c in drain.clusters]
-    # Check that checkout/fail is a distinct template
     assert ["api", "v1", "checkout", "fail"] in templates
 
 
 def test_critical_denoise_semantic_rule():
-    # If we have two templates: /api/v1/<*>/<*> and /api/v1/checkout/fail
-    # A request to /api/v1/checkout/fail MUST match the specific one first.
 
     templates = [["api", "v1", "<*>", "<*>"], ["api", "v1", "checkout", "fail"]]
 
-    # Sort by specificity (fewest wildcards, then highest static token count)
     templates.sort(key=lambda t: (sum(1 for x in t if x == "<*>"), -len(t)))
 
     assert templates[0] == ["api", "v1", "checkout", "fail"]

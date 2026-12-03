@@ -21,7 +21,6 @@ class LogFieldCatalogEntry(WireSafeModel):
     label: str
     description: str
     sql_type: str
-    # Built-in entries only.
     typical_bytes: int | None = None
     required_by: list[str] | None = None
     formatter: str | None = None
@@ -32,7 +31,6 @@ class LogFieldCatalogEntry(WireSafeModel):
     note: str | None = None
     limit: int | None = None
     has_limit: bool | None = None
-    # Custom-field entries only.
     show_in_dashboard: bool | None = None
     show_in_logs: bool | None = None
     filterable: bool | None = None
@@ -100,8 +98,6 @@ class CronSettingsPartial(BaseModel):
     rum_retention_days: int | None = None
     cache_retention_days: int | None = None
     rollup_retention_months: int | None = None
-    # Snapshot-history window + expiry cadence (see run_cloud_maintenance and
-    # the scheduler's expire job).
     keep_snapshot_days: int | None = None
     expire_interval_mins: int | None = None
     delete_after: bool | None = None
@@ -280,9 +276,6 @@ class CredentialsUpdateResponse(PassthroughModel):
 class CustomFieldsImportResponse(PassthroughModel):
     ok: bool | None = None
     imported_count: int | None = None
-
-
-# ── Custom Log Fields Models (folded from custom_fields.py) ───────────────────
 
 
 CollectionStage = Literal["edge", "origin", "deliver"]

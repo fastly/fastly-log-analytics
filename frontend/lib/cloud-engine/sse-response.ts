@@ -28,7 +28,6 @@ export function sseResponse(
         try {
           controller.close();
         } catch {
-          /* already closed */
         }
       }
     },

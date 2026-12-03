@@ -237,7 +237,6 @@ def acquire_vcl_lock(service_id: str, timeout_sec: int = 300) -> FileLock | PgAd
 
 
 def _upload_rum_tracker_best_effort(service_id: str, token: str, status_cb: Callable[[str], None] | None) -> None:
-    """Upload the RUM tracker JS, logging (not raising) on failure."""
     if status_cb:
         status_cb("⏳ Ensuring RUM tracker JS is uploaded to FOS...")
     try:
@@ -249,7 +248,6 @@ def _upload_rum_tracker_best_effort(service_id: str, token: str, status_cb: Call
 
 
 def _update_local_config(service_id: str, mutate: Callable[[dict[str, Any]], None]) -> None:
-    """Apply a required locked edit of the persisted local configuration."""
     from backend.config import mutate_config
 
     if mutate_config(service_id, mutate) is None:
@@ -545,7 +543,6 @@ def create_or_update_dictionary(service_id: str, version: int, dictionary: Servi
 
 
 def _upsert_dictionary_items(service_id: str, dict_id: str, items: dict[str, str], token: str) -> None:
-    """Upsert items into a service dictionary."""
     for key, value in items.items():
         encoded_key = urllib.parse.quote(key, safe="")
         try:
@@ -577,7 +574,6 @@ def activate_version(service_id: str, version: int, token: str) -> None:
 
 
 def _fetch_highest_version(service_id: str, token: str, *, raise_on_error: bool = False) -> int | None:
-    """Return the highest existing version number for ``service_id``, or ``None``."""
     try:
         resp = fastly("GET", f"/service/{service_id}/version", token=token)
     except Exception as e:
@@ -649,7 +645,6 @@ def _fetch_active_version(service_id: str, token: str) -> int:
 
 
 def _clone_active_version(service_id: str, token: str, desired_state: FeatureState | None = None) -> int:
-    """Clone active version to a new draft version."""
     import datetime as dt
 
     ts = dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -694,7 +689,6 @@ def _apply_diff(
     current_snippets: list[VCLSnippet] | None = None,
     current_endpoints: list[LoggingEndpoint] | None = None,
 ) -> None:
-    """Apply diff mutations on the draft version (Step 6)."""
     from backend import config as svcconfig
     from backend.core.fastly.client import ensure_condition
 
@@ -893,7 +887,6 @@ RUM_SURROGATE_KEY = "rum-js"
 
 
 def _purge_rum_surrogate_key(service_id: str, token: str) -> None:
-    """Purge the ``rum-js`` surrogate key so the edge drops every cached RUM script."""
     from backend.core.fastly.client import fastly as fastly_client
 
     sched_logger = logging.getLogger("backend.scheduler")

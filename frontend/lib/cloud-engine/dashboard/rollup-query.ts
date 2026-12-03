@@ -257,7 +257,7 @@ export type Rollup = {
   slices?: Map<string, RollupPivotSlices>;
   /** `filtered_rollups` bucketed series: field → value → bucket start ms → sums. */
   filteredSeries?: Map<string, Map<string, Map<number, RollupAgg>>>;
-  /** `assets` rows: JSON `[asset_type, cache, encoding]` → sums (absent before any assets row). */
+  /** `assets` rows: JSON `[asset_type, cache, encoding_norm, compressed, compressible]` → sums (absent before any assets row). */
   assets?: Map<string, RollupAsset>;
   /** `transport`, `origin`, `urls` and `quality` rows: group → field → value → sums; read them through `rollupGroup`. */
   groups?: Map<string, Map<string, Map<string, RollupAgg>>>;
@@ -338,7 +338,6 @@ export type RollupSample = {
   rttUs: number | null;
 };
 
-/** Groups whose rows `decodeRollup` keeps in `Rollup.groups`. */
 const KEYED_GROUPS = new Set(["transport", "origin", "urls", "quality", "ins_url", "ins_ip", "ins_lat", "ins_asn", "shield_routes", "filtered_rollups"]);
 
 /**

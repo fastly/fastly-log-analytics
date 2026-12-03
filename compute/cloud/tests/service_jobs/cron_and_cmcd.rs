@@ -565,7 +565,6 @@ fn shield_ticks_manual_trigger_fos_manifest_and_audit_logs_end_to_end() {
         .iter()
         .all(|k| !k.starts_with("meta/cron-runs/")));
 
-    // 4. Manual trigger via POST /api/cron-runs/trigger -> writes meta/cron-runs/... JSON to FOS.
     let trigger_req = Request {
         method: "POST".into(),
         path: "/api/cron-runs/trigger".into(),
@@ -615,7 +614,6 @@ fn shield_ticks_manual_trigger_fos_manifest_and_audit_logs_end_to_end() {
     assert_eq!(outcomes, ["done", "idle", "idle"]);
     assert_eq!(runs[0]["trigger"], "manual");
 
-    // 5. Verify GET /api/sync-status and GET /api/admin/audit-logs include both cron runs and merged audit logs.
     for path in [
         "/api/sync-status",
         "/api/admin/audit-logs",

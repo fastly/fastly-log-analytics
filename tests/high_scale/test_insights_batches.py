@@ -1,5 +1,3 @@
-"""Unit tests for High-Scale Insights query batching and consolidation."""
-
 from __future__ import annotations
 
 import json
@@ -122,7 +120,6 @@ def _cards(response: Any) -> dict[str, dict[str, Any]]:
 
 
 def test_full_evaluation_consolidates_queries_by_at_least_half() -> None:
-    """A full 51-detector High-Scale evaluation disables multiplex union groups and stays <= 27 ClickHouse queries."""
     client = _BatchFakeClient(with_rollup=True)
     cards = _cards(_run(client))
     assert set(cards) == EVERY_CARD
@@ -152,7 +149,6 @@ def test_rollup_groups_are_not_fused_when_falling_back_to_raw_facts() -> None:
 
 
 def test_candidate_precheck_skips_empty_pushes_prewhere_and_falls_back_above_500() -> None:
-    # 1. 0 candidates -> skips baseline scans for ip_outlier, ip_abuse, fingerprint_spread, url_perf
     empty_client = _BatchFakeClient(with_rollup=True)
     _run(empty_client)
     empty_queries = empty_client.queries()
@@ -160,7 +156,6 @@ def test_candidate_precheck_skips_empty_pushes_prewhere_and_falls_back_above_500
         assert f"{bname}_candidates" in empty_queries
         assert bname not in empty_queries
 
-    # 2. <= 500 candidates -> pushes concrete IN (...) into PREWHERE
     class _FewCandClient(_BatchFakeClient):
         def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
             marker = re.search(r"/\* insight:(\w+) \*/", sql)
@@ -203,7 +198,6 @@ def test_candidate_precheck_skips_empty_pushes_prewhere_and_falls_back_above_500
     assert "IN (SELECT custom_fields" not in fp_sql
     assert json.loads(fp_params["cand_fp_0"]) == ["t13_fp_1"]
 
-    # 3. > 2000 candidates for url_perf -> falls back to direct WHERE url != '' scan without redundant subquery
     class _ManyCandClient(_BatchFakeClient):
         def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
             marker = re.search(r"/\* insight:(\w+) \*/", sql)
@@ -257,7 +251,6 @@ def test_batched_rollup_raw_rows_use_canonical_rewriteable_sample_weight(
 def test_batch_misc_extracts_all_six_detectors_with_exact_semantics() -> None:
     rows = {
         "batch_misc": [
-            # Grand total row () -> cache_hit_cliff + http3_fallback
             {
                 "g_ost": 1,
                 "g_p_type": 1,
@@ -279,7 +272,6 @@ def test_batch_misc_extracts_all_six_detectors_with_exact_semantics() -> None:
                 "b_quic": 3500,
                 "b_transport_total": 5000,
             },
-            # (ost_str) rows -> origin_error_rate
             {
                 "g_ost": 0,
                 "g_p_type": 1,
@@ -322,7 +314,6 @@ def test_batch_misc_extracts_all_six_detectors_with_exact_semantics() -> None:
                 "b_quic": 0,
                 "b_transport_total": 0,
             },
-            # (p_type) rows -> proxy_surge
             {
                 "g_ost": 1,
                 "g_p_type": 0,
@@ -365,7 +356,6 @@ def test_batch_misc_extracts_all_six_detectors_with_exact_semantics() -> None:
                 "b_quic": 0,
                 "b_transport_total": 0,
             },
-            # (method) rows -> method_drift
             {
                 "g_ost": 1,
                 "g_p_type": 1,
@@ -408,7 +398,6 @@ def test_batch_misc_extracts_all_six_detectors_with_exact_semantics() -> None:
                 "b_quic": 0,
                 "b_transport_total": 0,
             },
-            # (c_type, c_speed) rows -> connection_type_mix
             {
                 "g_ost": 1,
                 "g_p_type": 1,
@@ -516,7 +505,6 @@ def test_batch_failure_marks_only_batch_members_as_error() -> None:
 
 
 def test_single_enabled_member_falls_back_to_standalone_query(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Enable only country (not city/region/status) -> only new_country_traffic from batch_geo is active.
     monkeypatch.setattr("backend.config.active_log_field_ids", lambda _cfg: ["timestamp", "url", "country", "ip"])
     client = _BatchFakeClient()
     cards = _cards(_run(client))
@@ -920,7 +908,6 @@ def test_cold_wait_seconds_is_bounded_below_p95_budget() -> None:
 def test_background_insights_refresh_caps_concurrency_and_uses_tdigest(monkeypatch: pytest.MonkeyPatch) -> None:
     from backend.high_scale.insights import batches as hs_batches
 
-    # batch_ip_outlier uses quantileTDigestIf instead of exact quantile
     outlier_batch = next(b for b in hs_batches.DETECTION_BATCHES if b.name == "ip_outlier")
     sql, _ = outlier_batch.build_sql(
         {"request_smuggling_headers", "connection_abuse"},
@@ -931,7 +918,6 @@ def test_background_insights_refresh_caps_concurrency_and_uses_tdigest(monkeypat
     assert "quantileTDigestIf(0.95)" in sql
     assert "quantileExactInclusiveIf" not in sql
 
-    # force_refresh (prewarmer) caps max_workers below interactive _MAX_WORKERS
     assert 0 < evaluator._BACKGROUND_MAX_WORKERS <= evaluator._MAX_WORKERS
     seen_workers: list[int] = []
 
@@ -1007,14 +993,12 @@ def test_impossible_distance_uses_selective_prewhere_and_prunes_impossible_rtt()
 def test_materialized_cf_columns_used_across_insights_and_cache_collapse_when_enabled() -> None:
     from backend.models.analytics import CacheCollapseDetailRequest
 
-    # 1. Default client without _cf_* support keeps custom_fields[...] for chDB / legacy table parity.
     plain_client = _BatchFakeClient(with_rollup=True)
     _run(plain_client)
     for name, (sql, _params) in plain_client.queries().items():
         if name not in ("fields", "rollup_coverage"):
             assert "`_cf_" not in sql, f"Unexpected _cf_ in {name} when disabled"
 
-    # 2. Client with materialized _cf_* columns enabled rewrites all raw-fact insight queries + filters.
     cf_client = _BatchFakeClient(with_rollup=True)
     cf_client._enable_cf_rewrite_in_tests = True  # type: ignore[attr-defined]
     service = SimpleNamespace(service_id="svc-ch-test", client=cf_client)
@@ -1033,7 +1017,6 @@ def test_materialized_cf_columns_used_across_insights_and_cache_collapse_when_en
             continue
         assert "custom_fields[" not in sql, f"Unrewritten custom_fields in {name}: {sql}"
 
-    # Unfiltered rollup path (`use_rollup=True`) also rewrites history_sql to `_cf_sample_prob`.
     cf_rollup_client = _BatchFakeClient(with_rollup=True)
     cf_rollup_client._enable_cf_rewrite_in_tests = True  # type: ignore[attr-defined]
     evaluator.insights_endpoint(
@@ -1053,7 +1036,6 @@ def test_materialized_cf_columns_used_across_insights_and_cache_collapse_when_en
     for expected in ("`_cf_ja4`", "`_cf_lat`", "`_cf_lon`", "`_cf_tcp_rtt`", "`_cf_pop`", "`_cf_ua`", "`_cf_cache`"):
         assert expected in all_cf_sql
 
-    # 3. cache_collapse_detail_endpoint also uses _cf_* and PREWHERE when enabled.
     detail_calls: list[str] = []
 
     class _DetailCFClient:
@@ -1101,7 +1083,6 @@ def test_geo_and_asn_batches_apply_pk_stride_sampling_and_worker_cap() -> None:
     end = datetime(2026, 11, 26, 12, 0, tzinfo=UTC)
     w_start = end - timedelta(hours=1)
     b_start = end - timedelta(days=7)
-    # Rollup covers only part of baseline, leaving uncovered baseline hours >= 24h total baseline.
     rollup_span = (b_start + timedelta(hours=24), w_start)
 
     geo_sql, geo_src = _build_geo(
@@ -1160,7 +1141,6 @@ def test_geo_and_asn_batches_apply_pk_stride_sampling_and_worker_cap() -> None:
 def test_all_insights_raw_fact_and_rollup_queries_never_reference_unprojected_columns(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Every ClickHouse SELECT over request_facts / request_insight_hourly must only cite physical columns or aliases."""
     from backend.high_scale.insights.sql_queries import COLUMNS
 
     monkeypatch.setattr("backend.config.load_config", lambda _sid: {})

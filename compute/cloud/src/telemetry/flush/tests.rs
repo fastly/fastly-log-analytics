@@ -2199,7 +2199,6 @@ fn outbox_trim_observed_base_guards_and_matching_anchor_rollback() {
         assert_eq!(after_vb["_audit_outbox"][0]["event"], "vb_post.0");
     }
 
-    // 5. rollback/truncation preserving entries[0] (archived = 5 > 0 + 4)
     {
         let rt_rb = Rt::new();
         rt_rb.set_cursor(NOW_MIN - 2);
@@ -2286,7 +2285,6 @@ fn outbox_epoch_anchor_rebase_and_gc_pending_continuity() {
             .collect()
     };
 
-    // === PROBE-1A: Nonzero-to-smaller-nonzero reset (100 -> 10) across Flush 1, 2, 3 ===
     {
         let rt = Rt::new();
         rt.put_kv(
@@ -2360,7 +2358,6 @@ fn outbox_epoch_anchor_rebase_and_gc_pending_continuity() {
         assert_eq!(rt.cursor().svc_outbox_archived, 109);
     }
 
-    // === PROBE-1B: 100 -> 10 reset + 100 new entries (BOTH rebased AND un-rebased CAS-conflict variant) ===
     for keep_unrebased_after_f1 in [false, true] {
         let rt = Rt::new();
         rt.put_kv(
@@ -2452,7 +2449,6 @@ fn outbox_epoch_anchor_rebase_and_gc_pending_continuity() {
         assert_eq!(rt.cursor().svc_outbox_archived, 208);
     }
 
-    // === PROBE-1C: 100 -> 10 reset with len=250 (> MAX_SVC_ENTRIES=200) -> ZERO livelock ===
     {
         let rt = Rt::new();
         rt.put_kv(
@@ -2503,7 +2499,6 @@ fn outbox_epoch_anchor_rebase_and_gc_pending_continuity() {
         assert_eq!(statuses[2].0, FlushStatus::NotDue);
     }
 
-    // === PROBE-1D: GcPending nonzero-base race (10->10 and 10->20) -> 0 unarchived DR events dropped ===
     for post_base in [10u64, 20u64] {
         // 1D-i: Legacy GcPending manifest (no entry anchor)
         {
@@ -2738,7 +2733,6 @@ fn outbox_epoch_anchor_rebase_and_gc_pending_continuity() {
         }
     }
 
-    // === PROBE-1E: Same-base (100 -> 100) truncation (archived=105 > 100 + 2) across 3 flushes ===
     {
         let rt = Rt::new();
         rt.put_kv(
@@ -2798,7 +2792,6 @@ fn rt_f1_f2_f3_cloud_outbox_coordinate_space_slice_anchor_and_stopped_resume() {
             .collect()
     };
 
-    // === Branch 1a coordinate-space mismatch (95 -> 270 after trim, len=220) ===
     {
         let rt = Rt::new();
         rt.put_kv(
@@ -2871,7 +2864,6 @@ fn rt_f1_f2_f3_cloud_outbox_coordinate_space_slice_anchor_and_stopped_resume() {
         assert_eq!(rt.cursor().svc_outbox_archived, 320);
     }
 
-    // === Branch 1a coordinate-space mismatch (95 -> 100 after rebase with removable=0, len=20 + 1) ===
     {
         let rt = Rt::new();
         rt.put_kv(
@@ -2938,7 +2930,6 @@ fn rt_f1_f2_f3_cloud_outbox_coordinate_space_slice_anchor_and_stopped_resume() {
         assert_eq!(rt.cursor().svc_outbox_archived, 121);
     }
 
-    // === Shifted-base replacement (0 -> 5 and 0 -> 10) with matching same-second boundary event ===
     for shifted_base in [5u64, 10u64] {
         let rt = Rt::new();
         rt.set_cursor(NOW_MIN - 2);
@@ -3020,7 +3011,6 @@ fn rt_f1_f2_f3_cloud_outbox_coordinate_space_slice_anchor_and_stopped_resume() {
         assert_eq!(rt.cursor().svc_outbox_archived, 40);
     }
 
-    // === Legacy anchorless cursor (last_flush_s = 0 and last_flush_s = NOW_S) must fail safe & archive ===
     for last_flush_s in [0u64, NOW_S] {
         let rt = Rt::new();
         rt.put_kv(
@@ -3066,7 +3056,6 @@ fn rt_f1_f2_f3_cloud_outbox_coordinate_space_slice_anchor_and_stopped_resume() {
         assert_eq!(rt.cursor().svc_outbox_archived, 40);
     }
 
-    // === Uncommitted Stopped manifest resume must NOT archive swapped svc outbox twice ===
     {
         let rt = Rt::new();
         rt.put_kv(
@@ -3129,7 +3118,6 @@ fn rt_f1_f2_f3_cloud_outbox_coordinate_space_slice_anchor_and_stopped_resume() {
             }),
         );
 
-        // Tick 2 & Tick 3 with normal wall time:
         rt.elapsed_s.set(0);
         rt.budget.set(rt.calls.get() + 64);
         let t2 = run(&rt, true);

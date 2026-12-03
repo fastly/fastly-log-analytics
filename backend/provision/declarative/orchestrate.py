@@ -86,7 +86,6 @@ def _record_reconcile_audit(
     desired_endpoints: list[LoggingEndpoint],
     version: int,
 ) -> None:
-    """Write a ``log_format_change`` audit row for an activated reconcile."""
     before = _format_field_names(current_endpoints)
     after = _format_field_names(desired_endpoints)
     details = {

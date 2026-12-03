@@ -20,8 +20,6 @@ import {
 } from './sseStreamAppliers'
 import { IS_CLOUD_MODE, isCloudMode } from '@/lib/cloud-engine/mode'
 
-// ── Event Stream Transport & Hooks ───────────────────────────────────────────
-
 export class EventStreamHttpError extends Error {
   readonly status: number
   readonly detail?: string
@@ -58,7 +56,6 @@ export async function runEventStream(opts: RunEventStreamOptions): Promise<void>
     try {
       response.body?.getReader().cancel().catch(() => {})
     } catch {
-      /* best-effort */
     }
     return
   }
@@ -76,7 +73,6 @@ export async function runEventStream(opts: RunEventStreamOptions): Promise<void>
         }
       }
     } catch {
-      /* ignore body read failure */
     }
     throw new EventStreamHttpError(response.status, detail)
   }
@@ -87,7 +83,6 @@ export async function runEventStream(opts: RunEventStreamOptions): Promise<void>
     try {
       reader.cancel().catch(() => {})
     } catch {
-      /* best-effort */
     }
   }
   signal.addEventListener('abort', onAbort, { once: true })

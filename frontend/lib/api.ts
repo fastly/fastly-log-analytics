@@ -195,7 +195,6 @@ async function redirectToShareLoginIfSessionDead(verifyCloudSession: boolean): P
   try {
     if (!productRoleIsAnalyst(useSessionRoleStore.getState().role) && !IS_CLOUD_MODE && !isCloudMode()) return;
   } catch {
-    /* store unavailable */
   }
   if (verifyCloudSession && (IS_CLOUD_MODE || isCloudMode()) && !await isCloudSessionDead()) return;
   const returnTo = `${window.location.pathname}${window.location.search}`;
@@ -400,7 +399,6 @@ client.use({
         });
       }
     } catch {
-      /* ignore debug telemetry errors */
     }
     if (response.status === 503 && String(request.url).includes("/api/admin/clickhouse/status")) {
       const payload = await response.clone().json().catch(() => null);
@@ -476,8 +474,6 @@ export const customFieldsApi = {
       "Failed to import custom fields",
     ),
 };
-
-// ── Stale View Retry ──────────────────────────────────────────────────────────
 
 class StaleDashboardViewError extends Error {
   constructor() {

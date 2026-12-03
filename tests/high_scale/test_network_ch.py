@@ -1,5 +1,3 @@
-"""Regression tests for ClickHouse primary-key granule-skipping network sampling."""
-
 from __future__ import annotations
 
 import re
@@ -35,7 +33,6 @@ def test_network_time_sample_clause_emits_monotonic_pk_ranges_for_30d_and_bucket
     start_30d = end - timedelta(days=30)
     start_ts, end_ts = int(start_30d.timestamp()), int(end.timestamp())
 
-    # Non-bucketed 30d (stride=100): <= 16 wide windows totaling exact 1% (25,920s)
     clause = _network_time_sample_clause(100, start=start_30d, end=end)
     assert "%" not in clause
     assert "intDiv" not in clause
@@ -45,10 +42,8 @@ def test_network_time_sample_clause_emits_monotonic_pk_ranges_for_30d_and_bucket
     assert sum(b - a for a, b in windows) == (end_ts - start_ts) // 100
     assert all(start_ts <= a < b <= end_ts for a, b in windows)
     assert all(windows[i][1] <= windows[i + 1][0] for i in range(len(windows) - 1))
-    # Diurnal rotation: sampled windows should span multiple distinct UTC hours
     assert len({datetime.fromtimestamp(a, tz=UTC).hour for a, _ in windows}) >= 4
 
-    # Sparse bucketed span (<= 24 buckets, e.g. 24h at 3600s, stride=20): monotonic PK ranges
     start_24h = end - timedelta(hours=24)
     b_clause = _network_time_sample_clause(20, bucket_seconds=3600, start=start_24h, end=end)
     assert "%" not in b_clause
@@ -57,8 +52,6 @@ def test_network_time_sample_clause_emits_monotonic_pk_ranges_for_30d_and_bucket
     assert len(b_windows) == 24
     assert sum(b - a for a, b in b_windows) == (24 * 3600) // 20
 
-    # Dense bucket count on multi-day spans: 3600s (720 <= 1000) uses aligned PK intervals + residual ordinal;
-    # 300s (8640 > 1000) falls back to 16 monotonic PK range slices.
     dense_30d_hour = _network_time_sample_clause(1000, bucket_seconds=3600, start=start_30d, end=end)
     assert "toStartOfInterval(event_timestamp, INTERVAL 18 SECOND) IN (" in dense_30d_hour
     assert dense_30d_hour.count("toDateTime(") == 720
@@ -68,7 +61,6 @@ def test_network_time_sample_clause_emits_monotonic_pk_ranges_for_30d_and_bucket
     assert "line_ordinal" not in dense_30d_300
     assert len(_parse_windows(dense_30d_300)) == 16
 
-    # Naive datetimes must be treated as UTC, not host local timezone
     naive_clause = _network_time_sample_clause(
         100,
         start=start_30d.replace(tzinfo=None),
@@ -85,7 +77,6 @@ def test_network_endpoints_use_pk_range_sampling_for_30d_and_clean_fallback(
     end = datetime(2026, 11, 25, 13, 0, tzinfo=UTC)
     start_30d = end - timedelta(days=30)
 
-    # 1. get_pop_health: 30d uses PK ranges + clean fallback when sample returns no fact rows
     pop_client = _RecordingCHClient(
         lambda sql, _p: (
             [
@@ -111,7 +102,6 @@ def test_network_endpoints_use_pk_range_sampling_for_30d_and_clean_fallback(
     assert not _RANGE_RE.search(pop_client.calls[1][0])
     assert pop_res.data[0].pop == "SJC"
 
-    # 2. network_quality: 30d region branch uses <= 16 PK ranges, no modulo
     q_client = _RecordingCHClient(
         lambda sql, _p: (
             [
@@ -129,7 +119,6 @@ def test_network_endpoints_use_pk_range_sampling_for_30d_and_clean_fallback(
     assert len(_parse_windows(bars_sql)) == 16
     assert "% 100" not in bars_sql
 
-    # 3. network_health: 30d hourly heatmap & map use aligned PK interval set + residual ordinal + clean fallback
     nh_client = _RecordingCHClient(
         lambda sql, _p: (
             [{"asn": 13335, "cnt": 1000}]
@@ -184,7 +173,6 @@ def test_network_endpoints_use_pk_range_sampling_for_30d_and_clean_fallback(
     assert len(hm_fallback) == 1
     assert nh_resp.available is True
 
-    # 4. get_transport_metrics: 30d uses <= 16 PK ranges, no modulo
     tr_client = _RecordingCHClient(
         [
             {

@@ -68,7 +68,6 @@ rum_provisioning_router = APIRouter()
 
 
 def _reload_rum_scheduler_and_cfg(service_id: str, action: str) -> dict[str, Any]:
-    """Reload the scheduler after RUM enable/disable and return the updated service config."""
     try:
         from backend.cron.scheduler import get_scheduler
 

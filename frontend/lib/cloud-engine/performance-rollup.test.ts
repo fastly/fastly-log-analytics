@@ -234,7 +234,7 @@ describe("performanceAggregatesFromRollup", () => {
         cache: "MISS",
         ttfbS: 0.5,
         ottfbUs: 600_000,
-        elapsedUs: 100_000, // edge = 500ms - 600ms = -100ms
+        elapsedUs: 100_000,
         rttUs: 1000,
       })),
       ...Array.from({ length: 320 }, (_, i) => ({
@@ -243,7 +243,7 @@ describe("performanceAggregatesFromRollup", () => {
         cache: "HIT",
         ttfbS: 0.01,
         ottfbUs: 5_000,
-        elapsedUs: 50_000 + i * 100, // elapsed is not part of scatter axes
+        elapsedUs: 50_000 + i * 100,
         rttUs: 1000,
       })),
     ];

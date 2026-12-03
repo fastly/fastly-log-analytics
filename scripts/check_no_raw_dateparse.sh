@@ -7,10 +7,6 @@ cd "$SCRIPT_DIR/.."
 source "$SCRIPT_DIR/lib/ratchet_common.sh"
 
 PATTERN='strptime\(|fromisoformat\(|replace\(tzinfo=(UTC|timezone\.utc)'
-# 002e76e8: _parse_rum_line moved byte-for-byte from ingest.py to rum_ingest.py;
-# transfer its one existing date-parse site, keeping their combined allowance at 3.
-# 04759853: usage and insight shaping moved owners; transfer 2 + 1 existing sites.
-# 6a474cc4: discovery.py now owns the remaining two request-ingest parse sites.
 BASELINE='
 backend/core/metadata/fos_usage.py 2
 backend/core/rum_ingest.py 1

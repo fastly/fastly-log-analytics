@@ -125,7 +125,6 @@ export function useLocalStorageString(key: string): readonly [string | null, (va
       try {
         window.localStorage.setItem(key, next)
       } catch {
-        /* ignore */
       }
       storageListeners.forEach((notify) => notify())
     },

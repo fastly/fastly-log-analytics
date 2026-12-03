@@ -1,5 +1,3 @@
-"""Regression tests for ClickHouse query deduplication across streaming, dashboard, and network."""
-
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta

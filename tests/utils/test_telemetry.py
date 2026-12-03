@@ -1,5 +1,3 @@
-"""Consolidated tests for backend.utils.telemetry, usage_logger, CDN miss tracking, middleware, and HLL."""
-
 from __future__ import annotations
 
 import sys
@@ -18,7 +16,7 @@ from starlette.responses import JSONResponse, StreamingResponse
 
 import backend.core.metadata as metadata_db
 import backend.core.metadata.usage_log as usage_log_db
-import backend.utils.telemetry as sqlite_profiler
+import backend.utils.telemetry as statement_profiler
 import backend.utils.telemetry as telemetry_proxy
 from backend import config as svcconfig
 from backend.core import fos_client as _ddb
@@ -57,7 +55,6 @@ def _reset_global_fallback() -> None:
 
 
 def _run_in_thread(fn: Callable[[], None]) -> None:
-    """Run ``fn`` in a fresh OS thread and wait for completion."""
     t = threading.Thread(target=fn)
     t.start()
     t.join()
@@ -76,7 +73,6 @@ def _read_fallback_from_iothread() -> str | None:
 
 @pytest.fixture(autouse=True)
 def _isolate_telemetry_state():
-    """Each test starts and ends with a clean process_context + tracked-calls list."""
     prior_ctx = _t.get_process_context()
     _t.start_call_tracking()
     try:
@@ -86,11 +82,7 @@ def _isolate_telemetry_state():
         _t.start_call_tracking()
 
 
-# ── Process context & cross-thread fallback ──────────────────────────────────
-
-
 def test_set_process_context_visible_in_same_thread():
-    """Setting process context updates both the thread-local ContextVar and fallback."""
     _reset_global_fallback()
     _set_process_context_for_tests("cron_alpha")
     assert get_process_context() == "cron_alpha"
@@ -118,8 +110,6 @@ def test_get_process_context_with_fallback_returns_last_set_in_unrelated_thread(
 
 
 def test_fallback_reflects_most_recent_setter_across_threads():
-    """Last-writer-wins: thread B's _set_process_context_for_tests overwrites the
-    fallback for thread C's reader."""
     _reset_global_fallback()
     _set_process_context_for_tests("cron_A")
     barrier = threading.Barrier(3)
@@ -145,7 +135,6 @@ def test_fallback_reflects_most_recent_setter_across_threads():
 
 
 def test_fallback_returns_none_when_never_set():
-    """Before any _set_process_context_for_tests call, both readers return None."""
     _reset_global_fallback()
     captured: dict[str, object] = {}
 
@@ -159,7 +148,6 @@ def test_fallback_returns_none_when_never_set():
 
 
 def test_process_context_scope_resets_contextvar_and_global_on_exit():
-    """On exit, both the ContextVar and the process-global mirror must be cleared."""
     _reset_global_fallback()
     captured: dict[str, object] = {}
 
@@ -178,8 +166,6 @@ def test_process_context_scope_resets_contextvar_and_global_on_exit():
 
 
 def test_process_context_scope_stack_preserves_outer_when_inner_exits():
-    """When a quick inner cron B exits while a long-running outer cron A is still
-    active, the fallback must revert to A — NOT None."""
     _reset_global_fallback()
     a_started = threading.Event()
     b_done = threading.Event()
@@ -209,8 +195,6 @@ def test_process_context_scope_stack_preserves_outer_when_inner_exits():
 
 
 def test_process_context_scope_handles_concurrent_setter_outside_scope():
-    """If something calls _set_process_context_for_tests() OUTSIDE the scope,
-    the scope's exit pops its own name from the stack and restores from the stack."""
     _reset_global_fallback()
     captured: dict[str, str | None] = {}
 
@@ -241,9 +225,6 @@ def test_query_iothread_calls_does_not_synchronously_flush_proxy(monkeypatch):
 
     assert telemetry._query_iothread_calls_from_usage_log() == []
     assert flush_calls == []
-
-
-# ── Merged from test_telemetry_unit.py ──────────────────────────────────────
 
 
 @pytest.mark.parametrize(
@@ -341,9 +322,6 @@ def test_get_process_context_with_fallback_falls_back_to_stack():
         assert _t.get_process_context_with_fallback() == "ctx-via-mirror"
 
 
-# ── debug_envelope ───────────────────────────────────────────────────────────
-
-
 def test_ungated_always_injects_envelope_in_place(monkeypatch):
     monkeypatch.delenv("DEBUG_RESPONSES", raising=False)
     res = {"ok": True}
@@ -383,9 +361,6 @@ def test_gated_debug_envelope_cases(monkeypatch, env_val: str | None, src: dict,
     assert "_is_cached" not in src_copy
 
 
-# ── Merged from test_usage_logger.py ────────────────────────────────────────
-
-
 def test_process_context_set_and_get():
     _set_process_context_for_tests("cron:sync:svc1")
     assert get_process_context() == "cron:sync:svc1"
@@ -410,10 +385,6 @@ def test_record_call_stores_bytes():
     record_call("GetObject", "/data.parquet", 5.0, service="FOS", bytes_count=1024)
     calls = get_tracked_calls()
     assert len(calls) == 1 and calls[0]["bytes"] == 1024
-
-
-# ---------------------------------------------------------------------------
-# log_usage_calls — classification and insertion (per-service metadata DB)
 
 
 @pytest.mark.parametrize(
@@ -500,13 +471,8 @@ def test_log_usage_calls_classifies_raw_http_put_post_as_class_a(mock_enabled):
 
 @patch("backend.config.is_usage_logging_enabled", return_value=False)
 def test_log_usage_calls_skips_when_disabled(mock_enabled):
-    """When usage logging is disabled, no DB interaction should occur."""
     calls = [{"service": "FOS", "method": "PutObject", "path": "/x", "time_ms": 1.0, "status": "OK"}]
     log_usage_calls({"name": "svc1"}, calls)
-
-
-# ---------------------------------------------------------------------------
-# purge_usage_log — retention enforcement
 
 
 @patch("backend.config.load_usage_logging_config", return_value={"retention_days": 7})
@@ -534,10 +500,6 @@ def test_purge_usage_log_skips_when_retention_zero(mock_cfg):
     assert con.execute("SELECT count(*) FROM usage_log").fetchone()[0] == 1
 
 
-# ---------------------------------------------------------------------------
-# flush_usage_log / run_usage_log_cleanup
-
-
 @pytest.mark.parametrize(
     ("enabled", "has_call", "cfg"),
     [
@@ -561,7 +523,6 @@ def test_flush_usage_log_skip_conditions(enabled: bool, has_call: bool, cfg: dic
 
 
 def test_flush_usage_log_happy_path_forwards_calls_and_context():
-    """All preconditions met → log_usage_calls is invoked with source, calls, and process_context."""
     telemetry.start_call_tracking()
     telemetry._set_process_context_for_tests("cron:sync:svc-flush-3")
     telemetry.record_call("PutObject", "/x.gz", 12.0, service="FOS", bytes_count=42)
@@ -583,7 +544,6 @@ def test_flush_usage_log_happy_path_forwards_calls_and_context():
 
 
 def test_flush_usage_log_swallows_inner_exception():
-    """Even if log_usage_calls raises, flush must NOT propagate."""
     telemetry.start_call_tracking()
     telemetry.record_call("PutObject", "/k", 1.0, service="FOS")
     with (
@@ -623,9 +583,6 @@ def test_run_usage_log_cleanup_swallows_inner_exception():
         patch("backend.core.fos_client.purge_usage_log", side_effect=RuntimeError("boom")),
     ):
         run_usage_log_cleanup("svc-cleanup-error")
-
-
-# ── Merged from test_cdn_miss_tracking.py ───────────────────────────────────
 
 
 class TestCdnMissTracking:
@@ -694,11 +651,7 @@ class TestCdnMissTracking:
             assert "synthesized from CDN MISS" in (calls[1]["details"] or "")
 
 
-# ── Merged from test_telemetry_response_middleware.py ───────────────────────
-
-
 def _build_app(*, with_gzip: bool = False) -> FastAPI:
-    """Build a minimal app with the telemetry middleware installed."""
     app = FastAPI()
     app.get("/plain-dict")(lambda: {"foo": 1, "bar": "two"})
     app.get("/already-has-telemetry")(
@@ -711,10 +664,10 @@ def _build_app(*, with_gzip: bool = False) -> FastAPI:
         }
     )
 
-    @app.get("/sqlite-work")
-    def sqlite_work():
+    @app.get("/statement-work")
+    def statement_work():
         start_call_tracking()
-        sqlite_profiler._record("CREATE TABLE page_scoped (x INTEGER)", None, 0.2, 0, "execute")
+        statement_profiler._record("CREATE TABLE page_scoped (x INTEGER)", None, 0.2, 0, "execute")
         return BaseResponse.with_telemetry()
 
     app.get("/list-response")(lambda: [1, 2, 3])
@@ -758,11 +711,9 @@ def _build_app(*, with_gzip: bool = False) -> FastAPI:
 class TestTelemetryResponseMiddleware:
     @pytest.fixture(autouse=True)
     def _enable_debug_responses(self, monkeypatch):
-        """Enable DEBUG_RESPONSES by default for the middleware suite."""
         monkeypatch.setenv("DEBUG_RESPONSES", "1")
 
     def test_injects_debug_keys_into_plain_dict_response(self):
-        """Plain dict responses get _debug_queries, _debug_calls, _debug_sqlite, and _is_cached injected."""
         r = TestClient(_build_app()).get("/plain-dict")
         assert r.status_code == 200
         body = r.json()
@@ -772,12 +723,10 @@ class TestTelemetryResponseMiddleware:
         assert body["_is_cached"] is False
 
     def test_injects_safely_when_no_telemetry_recorded(self):
-        """When collectors are empty, middleware emits valid empty lists."""
         body = TestClient(_build_app()).get("/plain-dict").json()
         assert body["_debug_queries"] == [] and body["_debug_calls"] == []
 
     def test_does_not_double_inject_when_endpoint_already_supplied_telemetry(self):
-        """Endpoints using BaseResponse.with_telemetry keep their keys verbatim."""
         body = TestClient(_build_app()).get("/already-has-telemetry").json()
         assert body["_debug_queries"] == [{"sql": "SELECT 1", "time_ms": 0.1}]
         assert body["_debug_calls"] == [{"method": "GET", "path": "/x"}]
@@ -803,18 +752,16 @@ class TestTelemetryResponseMiddleware:
         if ctype_prefix:
             assert r.headers["content-type"].startswith(ctype_prefix)
 
-    def test_sqlite_statements_executed_during_request_reach_debug_sqlite(self):
-        """Profiler _record feeds request-scoped collector serialized as _debug_sqlite."""
-        body = TestClient(_build_app()).get("/sqlite-work").json()
+    def test_metadata_statements_executed_during_request_reach_debug_sqlite(self):
+        body = TestClient(_build_app()).get("/statement-work").json()
         sqls = [q["sql"] for q in body["_debug_sqlite"]]
         assert "CREATE TABLE page_scoped (x INTEGER)" in sqls
         entry = body["_debug_sqlite"][sqls.index("CREATE TABLE page_scoped (x INTEGER)")]
         assert entry["op"] == "execute" and entry["time_ms"] >= 0 and entry["seq"] >= 1
 
-    def test_plain_request_does_not_inherit_other_requests_sqlite(self):
-        """A request that ran no SQLite of its own carries an empty _debug_sqlite."""
+    def test_plain_request_does_not_inherit_other_requests_statements(self):
         client = TestClient(_build_app())
-        client.get("/sqlite-work")
+        client.get("/statement-work")
         assert client.get("/plain-dict").json()["_debug_sqlite"] == []
 
     def test_does_not_inject_when_debug_responses_env_is_off(self, monkeypatch):
@@ -888,7 +835,6 @@ class TestTelemetryResponseMiddleware:
         assert len(response.headers.get_list("set-cookie")) == 2
 
     def test_works_with_gzip_outer_middleware(self):
-        """GZipMiddleware outer + TelemetryResponseBodyMiddleware inner preserves injection."""
         r = TestClient(_build_app(with_gzip=True)).get("/plain-dict", headers={"Accept-Encoding": "gzip"})
         assert "_debug_queries" in r.json()
 
@@ -902,7 +848,6 @@ class TestTelemetryResponseMiddleware:
         assert r.status_code == 200 and r.content == b"{not valid"
 
     def test_multiple_set_cookie_headers_survive_reconstruction(self):
-        """Multiple Set-Cookie headers survive response reconstruction."""
         r = TestClient(_build_app()).get("/dual-cookie")
         assert r.status_code == 200 and "_debug_queries" in r.json()
         cookies = r.headers.get_list("set-cookie")
@@ -914,7 +859,6 @@ class TestTelemetryResponseMiddleware:
         assert body["hello"] == "world" and "_debug_queries" in body
 
     def test_import_failure_of_debug_gate_does_not_block_request(self, monkeypatch):
-        """If importing _debug_responses_enabled fails, pass response through unmodified."""
         monkeypatch.setattr(
             common_models, "_debug_responses_enabled", lambda: (_ for _ in ()).throw(RuntimeError("circular import"))
         )
@@ -927,7 +871,6 @@ class TestTelemetryResponseMiddleware:
         assert TestClient(_build_app()).get("/plain-dict").json() == {"foo": 1, "bar": "two"}
 
     def test_is_remote_flag_skips_telemetry_injection(self):
-        """Analyst (is_remote=True) responses MUST NOT carry telemetry."""
         app = FastAPI()
         app.get("/plain")(lambda: {"ok": True})
 
@@ -958,7 +901,6 @@ class TestTelemetryResponseMiddleware:
         assert r.status_code in (200, 500)
 
     def test_strips_telemetry_when_force_include_off_and_no_header(self, monkeypatch):
-        """When DEBUG_RESPONSES_FORCE_INCLUDE is unset and no header is sent, strip telemetry."""
         monkeypatch.delenv("DEBUG_RESPONSES_FORCE_INCLUDE", raising=False)
         body = TestClient(_build_app()).get("/already-has-telemetry").json()
         assert body["foo"] == 1
@@ -970,7 +912,6 @@ class TestTelemetryResponseMiddleware:
         assert TestClient(_build_app()).get("/plain-dict").json() == {"foo": 1, "bar": "two"}
 
     def test_skips_json_loads_for_large_clean_payloads_when_debug_off(self, monkeypatch):
-        """When debug telemetry is off, responses without _debug_* markers must not be parsed with json.loads."""
         import backend.core.request_telemetry.middleware as mw_mod
 
         monkeypatch.delenv("DEBUG_RESPONSES_FORCE_INCLUDE", raising=False)
@@ -997,9 +938,6 @@ class TestTelemetryResponseMiddleware:
 
         new = _reconstruct(_FakeResp(), b'{"ok":true}')
         assert new.status_code == 200 and new.body == b'{"ok":true}'
-
-
-# ── Merged from tests/utils/test_hll.py ─────────────────────────────────────
 
 
 def test_construction_default_precision():

@@ -899,7 +899,7 @@ fn sync_best_effort_aborts_on_low_budget_or_kv_error_without_clobbering_dr_state
     SECRETS.with(|s| s.borrow_mut().clear());
     let _ = platform.secret(&service.fos_access_key_ref);
     let _ = platform.secret(&service.fos_secret_key_ref);
-    CALLS.with(|c| c.set(29)); // 32 - 29 = 3 remaining calls
+    CALLS.with(|c| c.set(29));
     dr::sync_best_effort(&platform, &service);
     let after_low_budget = platform
         .adapter
@@ -2484,7 +2484,6 @@ fn recover_and_scoring_close_foreign_store_siem_attached_rum_and_view_id_confuse
         "cleanup_scoring_state_step must reject traversal matrix versions in index.json!"
     );
 
-    // 3. Pre-existing customer SIEM protection & Capture::Attached RUM normalization
     let p_siem = Platform::new();
     p_siem.adapter.seed_resource(
         "fixtureService",
@@ -2650,7 +2649,6 @@ fn recover_and_scoring_close_foreign_store_siem_attached_rum_and_view_id_confuse
         "FLP Cloud RUM"
     );
 
-    // 4. views::handle (POST /api/views) and dr::recover reject '.', '..', '/', '?', '#', '\\', and control chars
     for bad_view_id in [
         "release/v3",
         "bad?q=1",
@@ -4784,7 +4782,6 @@ fn dr_coexistence_scoring_teardown_minimal_attached_and_cold_retry_budget() {
         json!([])
     );
 
-    // --- Capture::Attached forbids scoring across DR, validate_service, and /scoring/* ---
     let p_att_sc = Platform::new();
     let (att_sc_sid, att_k, att_c, att_m) = seed_gce_scoring(&p_att_sc, 0);
     p_att_sc.adapter.seed_object_bytes(
@@ -4931,7 +4928,6 @@ fn dr_coexistence_scoring_teardown_minimal_attached_and_cold_retry_budget() {
         "validate_service must reject scoring on Capture::Attached with 400"
     );
 
-    // --- Legacy High-Scale endpoint names & condition-matched primary endpoints ---
     for (ep_name, ep_cond) in [
         ("Fastly Log Analytics", "log_analytics_condition"),
         ("Fastly RUM Object Storage Logs", "rum_log_condition"),
@@ -4990,7 +4986,6 @@ fn dr_coexistence_scoring_teardown_minimal_attached_and_cold_retry_budget() {
         );
     }
 
-    // --- "minimal" / "catalog_scan" fallback DR on Capture::Attached with n_keys = 1, 2, 3 ---
     for n_keys in [1usize, 2, 3] {
         let p_min = Platform::new();
         seed_coexisting_gce_and_attached_cloud(&p_min);
@@ -5061,7 +5056,6 @@ fn dr_coexistence_scoring_teardown_minimal_attached_and_cold_retry_budget() {
             .any(|e| e["name"] == "Fastly Object Storage Logs"));
     }
 
-    // --- Cold-start DR with scoring + n_keys = 1 across ALL 8 (pv, pw, pr) combinations ---
     for identical in [true, false] {
         for pv in [false, true] {
             for pw in [false, true] {
@@ -5474,7 +5468,6 @@ fn dr_coexistence_scoring_mutation_routes_catalog_scan_and_foreign_owner_local_t
             (scorer_sid, k_id, c_id, m_id)
         };
 
-    // --- 1A. All 7 synchronous /scoring/* mutation routes on wedged n_keys=3 Capture::Managed + scoring ---
     let p_dr15 = Platform::new();
     let (sc15_sid, k15_id, c15_id, m15_id) = seed_gce_coexist_with_scoring(&p_dr15, 3);
     // Also seed foreign owner marker `# flp-owner:otherApp:fixtureService` (`fn teardown` in mod.rs:1427-1451)
@@ -5764,7 +5757,6 @@ fn dr_coexistence_scoring_mutation_routes_catalog_scan_and_foreign_owner_local_t
     assert_eq!(td_foreign_done["status"], "complete");
     assert!(p_dr15.adapter.has_service(&sc15_sid));
 
-    // --- 1B. POST /scoring/enable & ensure_scorer_service_step on wedged n_keys=8 Capture::Managed (scoring: null) ---
     let p_en15 = Platform::new();
     let (_en_sc_sid, en_k_id, _en_c_id, en_m_id) = seed_gce_coexist_with_scoring(&p_en15, 8);
     p_en15.adapter.seed_object_bytes(
@@ -5926,7 +5918,6 @@ fn dr_coexistence_scoring_mutation_routes_catalog_scan_and_foreign_owner_local_t
         Some(b"GCE-TRAINED-MATRIX-SENTINEL".as_slice())
     );
 
-    // --- 2. RICH_FOS = true "catalog_scan" reserve across n_days = 1..=6, n_keys = 0..=3, with_ep = false & true, modern & legacy GCE endpoint names ---
     let _rich_guard = RichFosReset;
     for primary_ep_name in ["Fastly Object Storage Logs", "Fastly Log Analytics"] {
         for with_ep in [false, true] {
@@ -7675,7 +7666,6 @@ fn dr_summary_bundle_publish_and_drop_missing_preserve_manifest_days_and_reset_f
     let svc: Service =
         serde_json::from_value(p.adapter.records()["svc:fixtureService"].value.clone()).unwrap();
 
-    // Part 1: Normal service with 500 rows across 2 days + dr_state synced at gen=2 + 6 open_bundle publishes + 1 drop_missing:
     let day1 = 1_795_132_800i64;
     let day2 = day1 + 86_400;
     p.clock.store((day1 + 120) as u64, Ordering::SeqCst);
@@ -7810,7 +7800,6 @@ fn dr_summary_bundle_publish_and_drop_missing_preserve_manifest_days_and_reset_f
         "summary_bundle commits must not wipe Head.days on DR recover!"
     );
 
-    // Part 2: Post-Delete-Data reset + 1 post-reset ingest (10 rows) + 12 open_bundle publishes + stale pre-reset dr_state (42,000 RUM rows):
     p.adapter
         .cas(
             &ingest::watermark_key("rum"),
@@ -8570,7 +8559,6 @@ fn dr_reverse_manifest_keys_scale_past_1000_hex_and_foreign_manifests() {
     RICH_FOS.with(|r| r.set(true));
     MTIMES.with(|m| m.borrow_mut().clear());
 
-    // 1. Seed >1,000 {64-hex}.json objects + pre-reset ingest + stale dr_state + Delete Data reset manifest:
     let p_hex = Platform::new();
     let prov = p_hex.provision();
     p_hex.drain(prov["job"].clone());
@@ -8653,7 +8641,6 @@ fn dr_reverse_manifest_keys_scale_past_1000_hex_and_foreign_manifests() {
     let post_dd_objs = p_hex.adapter.bucket_objects(&svc.fos_bucket);
     let post_dd_mtimes = MTIMES.with(|m| m.borrow().clone());
 
-    // 1A. Stale dr_state (Gen 1, 1010 rows, rum_stats=777) + 1,005 hex objects + Gen 2 reset manifest:
     let p_stale = Platform::new();
     p_stale.clock.store(p_hex.now() + 60, Ordering::SeqCst);
     MTIMES.with(|m| *m.borrow_mut() = post_dd_mtimes.clone());
@@ -8693,7 +8680,6 @@ fn dr_reverse_manifest_keys_scale_past_1000_hex_and_foreign_manifests() {
         "pre-reset rum_stats resurrected: {rum_wm}"
     );
 
-    // 1B. Cold-start catalog_scan at remaining = 24 with 1,005 hex objects must achieve front_synced == true and Gen 2:
     let p_cold24 = Platform::new();
     p_cold24.clock.store(p_hex.now() + 60, Ordering::SeqCst);
     p_cold24.adapter.seed_resource(
@@ -8734,7 +8720,6 @@ fn dr_reverse_manifest_keys_scale_past_1000_hex_and_foreign_manifests() {
     assert_eq!(cold24_body["catalog_generation"], 2);
     assert_eq!(cold24_body["front_synced"], true, "{cold24_body}");
 
-    // 2. >1,000 manifests (both service-scoped reverse-gen AND legacy ascending manifest-{:020}-):
     for use_legacy_keys in [false, true] {
         let p_m1005 = Platform::new();
         p_m1005.adapter.seed_resource(
@@ -9232,7 +9217,6 @@ fn dr_recover_and_reprovision_preserve_audit_outbox_and_flush_continuity() {
             );
         }
 
-        // Flush post-recovery/post-reprovision and confirm new audit rows ARE archived immediately (0 blackhole!):
         p.clock.store(1_800_001_600, Ordering::SeqCst);
         CALLS.with(|c| c.set(0));
         fastly_log_analytics::telemetry::append_outbox(
@@ -12255,7 +12239,6 @@ fn dr_catalog_budget_monotonic_and_outbox_epoch() {
         hex::encode(Sha256::digest(canonical.to_string().as_bytes()))
     };
 
-    // === 1. [V-2D]: 4125 entries at _audit_outbox_base=10 where only ev.0..2 archived -> 409 audit_archive_required ===
     for cursor_mode in ["legacy_cursor", "epoch_cursor_same_ts"] {
         let p = Platform::new();
         let outbox: Vec<Value> = (0..4125)
@@ -12355,7 +12338,6 @@ fn dr_catalog_budget_monotonic_and_outbox_epoch() {
         assert_eq!(after_svc["_audit_outbox"][0]["event"], "ev.0");
     }
 
-    // === 2. active-version: GCE coexistence /snippet & /condition NEVER silently skipped on tight budget ===
     for (gce_kind, minimal) in [
         ("attach_condition_real", false),
         ("foreign_primary_plus_capture_snippets", false),
@@ -12523,7 +12505,6 @@ fn dr_catalog_budget_monotonic_and_outbox_epoch() {
         }
     }
 
-    // === 3. reset-fence: Stale dr_state + post-reset manifest NEVER resurrected across all 3 scenarios ===
     for (label, page_size, use_legacy_manifests) in [
         ("non_trunc_reset_present", 1000usize, false),
         ("trunc_expected_deleted_reset_present", 2usize, false),
@@ -12699,7 +12680,6 @@ fn dr_catalog_budget_monotonic_and_outbox_epoch() {
         );
     }
 
-    // === 4. [V-2A-1] & [V-2A-3]: Exhaustive 3^u KV permutations x budget 12..=32 (0 partial writes & strict monotonicity) ===
     {
         let m_key = "processed/_catalog/manifest-s-fixtureService-rev-18446744073709551608-a.json";
         let view = SavedView {
@@ -12876,7 +12856,6 @@ fn dr_catalog_budget_monotonic_and_outbox_epoch() {
         }
     }
 
-    // === 5. [job-call-cap]: Job step call_cap == 24 invariant ===
     {
         let p = Platform::new();
         let prov = p.provision();
@@ -13113,7 +13092,6 @@ fn rt_d1_d2_d3_d4_cloud_dr_monotonic_fail_closed_catalog_and_outbox() {
         hex::encode(hasher.finalize())
     };
 
-    // === 1. [monotonicity]: Exhaustive monotonicity sweep budget=1..=32 x 3^u (u=1,2,3) x 5 configs ===
     {
         let m_ingest =
             "processed/_catalog/manifest-s-fixtureService-rev-18446744073709551608-a.json";
@@ -13342,7 +13320,6 @@ fn rt_d1_d2_d3_d4_cloud_dr_monotonic_fail_closed_catalog_and_outbox() {
         }
     }
 
-    // === 2. inspect_active_version_for_dr fails closed on 404/429/500/503 ===
     for fault_path in [
         "/service/fixtureService/version",
         "/service/fixtureService/version/1/logging/fos",
@@ -13468,7 +13445,6 @@ fn rt_d1_d2_d3_d4_cloud_dr_monotonic_fail_closed_catalog_and_outbox() {
         );
     }
 
-    // === 3. [truncated-catalog]: Truncated _catalog/ with BOTH older manifest-s-{sid}-rev-* AND newer legacy manifest-0011-reset.json ===
     {
         let mut control_ok = false;
         let expected_m =
@@ -13583,7 +13559,6 @@ fn rt_d1_d2_d3_d4_cloud_dr_monotonic_fail_closed_catalog_and_outbox() {
         assert!(control_ok, "[truncated-catalog] must succeed by b=32");
     }
 
-    // === 4. [empty-catalog]: Completely wiped empty processed/_catalog/ (0 objects, !truncated) must NOT resurrect stale dr_state ===
     {
         let p = Platform::new();
         let expected_m =
@@ -13647,7 +13622,6 @@ fn rt_d1_d2_d3_d4_cloud_dr_monotonic_fail_closed_catalog_and_outbox() {
         );
     }
 
-    // === 5. DR outbox fail-closed checks ===
     let shared_event = json!({
         "actor": "admin",
         "at": 1_800_000_000u64,
@@ -14554,7 +14528,6 @@ fn cross_service_manifest_hijack_and_probe_d_corrupt_newer_svc_manifest() {
         }
     }
 
-    // === Case C1: Svc-scoped foreign manifest in cloud_dr_state.json ===
     {
         let p = Platform::new();
         let foreign_m_key =
@@ -14634,7 +14607,6 @@ fn cross_service_manifest_hijack_and_probe_d_corrupt_newer_svc_manifest() {
         );
     }
 
-    // === Case C2: Legacy foreign manifest in cloud_dr_state.json ===
     {
         let p = Platform::new();
         let foreign_legacy_key = "processed/_catalog/manifest-0010-foreign.json";
@@ -14715,7 +14687,6 @@ fn cross_service_manifest_hijack_and_probe_d_corrupt_newer_svc_manifest() {
         );
     }
 
-    // === Case D: Corrupt OR foreign-service_id newer `manifest-s-{sid}-rev-*` on truncated listing with wiped `expected_manifest` ===
     for variant in ["corrupt_json", "foreign_service_id"] {
         let p = Platform::new();
         let wiped_expected =
@@ -17915,7 +17886,6 @@ fn day_max_gen_bound_and_manifest_zero_gen_rejected() {
         );
     }
 
-    // Case 3: dr_state.catalog_head with generation=0 and manifest=Some(...) must be rejected with 400.
     {
         let p = Platform::new();
         let m0_key = "processed/_catalog/m0.json";

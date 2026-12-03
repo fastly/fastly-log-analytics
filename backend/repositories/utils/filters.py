@@ -93,7 +93,7 @@ def build_where_clause(
                     conditions.append(f"timestamp_hour {op} {_add_param(h_str)}")
     for filter_key, spec in filters.items():
         col = normalize_filter_key(filter_key)
-        clean_col = _SAFE_COL_RE.sub("", col)  # strip anything non-word
+        clean_col = _SAFE_COL_RE.sub("", col)
         is_signals_individual = col == "waf_sig_ind"
         is_bot_name, is_ngwaf_bot_name, is_tunnel_requests = (
             col == "_bot_name",

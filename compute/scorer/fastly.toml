@@ -28,7 +28,6 @@ build = "cargo build --bin session-scorer --release --target wasm32-wasip1 --col
 post_build = "if command -v wasm-opt >/dev/null 2>&1; then wasm-opt --all-features -O3 ./bin/main.wasm -o ./bin/main.wasm.opt && mv ./bin/main.wasm.opt ./bin/main.wasm; else echo 'wasm-opt (binaryen) not installed; skipping wasm size optimization'; fi"
 
 # Local-dev fixtures consumed by Viceroy (`fastly compute serve`).
-# Backend rewrites these per-customer before deploy.
 [local_server]
   [local_server.dictionaries]
     [local_server.dictionaries.scoring_keys]

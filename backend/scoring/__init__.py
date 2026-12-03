@@ -45,7 +45,6 @@ from backend.utils.bounded_cache import BoundedTTLCache, CacheRegistry
 
 logger = logging.getLogger(__name__)
 
-# ── URL Normalization ─────────────────────────────────────────────────────────
 
 _NUMERIC_ID = re.compile(r"^\d+$")
 _UUID = re.compile(
@@ -146,7 +145,6 @@ def unquote_except_slash(s: str) -> str:
 
 
 def _unquote_until_stable(s: str, max_iter: int = 4) -> str:
-    """Iteratively :func:`unquote_except_slash` until the string stops changing."""
     for _ in range(max_iter):
         decoded = unquote_except_slash(s)
         if decoded == s:
@@ -171,14 +169,11 @@ def normalize(url: str) -> Route:
     return Route(path=canonical, category=category)
 
 
-# ── Layer 2 tuning constants & Route Transition Shield (research doc §4.2) ────
-
 L2_LAPLACE_ALPHA: Final[float] = 0.5
 L2_SKIPGRAM_BETA: Final[float] = 0.7
 
 
 def _l2_score_from_trans_prob(p: float) -> int:
-    """Map a TransScore probability to a Layer 2 anomaly score [0, 100]."""
     if p >= 1.0:
         return 0
     if p <= 1e-12:
@@ -230,8 +225,6 @@ def score_layer2(
     reasons = ["low-transition-prob"] if score >= 50 else []
     return score, reasons, trans_prob
 
-
-# ── Admin Session Labels (folded from backend.scoring.labels) ─────────────────
 
 Label = Literal["good", "bad", "neutral"]
 ALLOWED_LABELS: frozenset[str] = frozenset({"good", "bad", "neutral"})
@@ -421,8 +414,6 @@ def counts_by_label(service_id: str) -> dict[str, int]:
     return out
 
 
-# ── Sessionized JSONL Trace Fixtures (folded from backend.scoring.fixtures) ───
-
 SESSION_GAP_SECONDS = 30 * 60
 _TRACE_COLUMNS = (
     "timestamp",
@@ -600,8 +591,6 @@ def extract_traces(
     yield from sessionize(rows_to_events(rows), gap_seconds=gap_seconds)
 
 
-# ── Transition-Matrix Builder & FSM1 Encoding (folded from backend.scoring.matrix) ──
-
 MIN_EVENTS_PER_SESSION = 2
 MIN_MEAN_DWELL_S = 0.2
 
@@ -655,7 +644,6 @@ class TransitionMatrix:
 
 
 def _session_mean_dwell_seconds(events: list[dict]) -> float:
-    """Mean of inter-event time deltas, in seconds."""
     if len(events) < 2:
         return 0.0
     first = datetime.fromisoformat(events[0]["ts"])
@@ -774,8 +762,6 @@ def default_version() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%d-%H%M%S")
 
 
-# ── ROC-AUC Evaluation (folded from backend.scoring.evaluate) ─────────────────
-
 DEFAULT_MIN_AUC: Final[float] = 0.85
 
 
@@ -805,7 +791,6 @@ class EvaluationResult:
 
 
 def _session_l2_score(session: dict, matrix: dict) -> tuple[int, int]:
-    """Compute the maximum L2 score across all transitions in a session."""
     events = session.get("events", [])
     if len(events) < 2:
         return 0, 0

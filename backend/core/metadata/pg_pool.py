@@ -34,19 +34,10 @@ def is_postgres() -> bool:
 class _CompatRow(dict):
     """A row supporting BOTH ``row["col"]`` and ``row[0]``, like ``sqlite3.Row``.
 
-    The point of this module is that the existing body of SQLite-shaped
-    metadata SQL runs unchanged against Postgres. psycopg's plain
-    ``dict_row`` broke half of that contract: every ``.fetchone()[0]`` /
-    ``row[0]`` call site — and there are ~10 modules' worth, across cron
-    jobs, the ingest ledger, reconciliation and quarantine — raises
-    ``KeyError: 0``. The suite runs on SQLite, so none of it surfaced until
-    METADATA_DSN was actually set; observed live as the log_ingest cron
-    failing every tick with ``KeyError: 0`` from ``cron/jobs/commit.py``'s
-    ``.fetchone()[0]``, which pinned the service to "degraded".
-
-    ``sqlite3.Row`` allows both styles, so this mirrors it rather than
-    asking every call site to change. Integer/slice keys index the original
-    column order; anything else is a normal dict lookup.
+    Allows metadata queries using either dict-key lookup or positional
+    indexing/slicing (e.g. ``.fetchone()[0]``) to run unchanged on psycopg
+    cursors. Integer and slice keys index column order; all other keys
+    perform dict lookup.
     """
 
     __slots__ = ("_values",)
@@ -73,7 +64,6 @@ class _CompatRow(dict):
 
 
 def _compat_row_factory(cursor):
-    """psycopg row factory producing :class:`_CompatRow`."""
     desc = cursor.description
     if desc is None:
         return lambda values: values
@@ -87,31 +77,7 @@ def get_pg_pool() -> ConnectionPool:
         dsn = os.environ.get("METADATA_DSN")
         if not dsn:
             raise RuntimeError("METADATA_DSN is not set")
-        # autocommit=True: every statement commits immediately, matching the
-        # "one write unit per execute()+commit() pair" shape every SQLite
-        # call site already assumes, without needing a real transaction
-        # manager here. See PgConnectionWrapper.commit()/rollback().
-        # Sizing is load-bearing, not a tuning nicety. get_pg_thread_connection()
-        # holds ONE connection per thread for the life of the thread (mirroring
-        # SQLite's per-thread pool semantics) and never returns it, so the pool
-        # must be at least as large as the number of threads that ever touch
-        # metadata: FastAPI's anyio threadpool (40 by default) plus the
-        # scheduler and RT-poller threads. psycopg_pool defaults to
-        # min_size=4 / max_size=None, and None means "same as min_size" — so
-        # the unsized pool capped at 4 and the 5th thread blocked for
-        # timeout seconds and then raised PoolTimeout. Observed live the moment
-        # metadata moved to Postgres: every metadata-touching route hung 30 s
-        # and 503'd.
-        #
-        # The default MUST exceed the process's thread ceiling or the excess
-        # threads block for `timeout` and then fail. Concretely, for the API
-        # process that ceiling is FastAPI/anyio's default threadpool of 40,
-        # plus the scheduler and RT-poller threads — measured at 36 live
-        # threads against a pool of 32, which is exactly how PoolTimeout came
-        # back after the first sizing pass. 64 clears 40 + slack.
-        #
-        # Keep METADATA_PG_POOL_MAX * (backend + worker processes) below
-        # the server's max_connections (192 of 300 at this default).
+        # ADR-024: autocommit=True preserves single-statement commit semantics; pool max (64) must exceed anyio + background thread ceiling
         max_size = int(os.environ.get("METADATA_PG_POOL_MAX", "64"))
         min_size = min(int(os.environ.get("METADATA_PG_POOL_MIN", "2")), max_size)
         _pool = ConnectionPool(
@@ -170,20 +136,8 @@ def reset_pg_pool_for_tests() -> None:
         setattr(sys.modules[__name__], "_pool", None)
 
 
-# ── Thread-local long-lived connection (metadata.base.get_con) ──────────────
-
 _thread_local = globals().get("_thread_local") or threading.local()
-# WEAK references, deliberately — a plain list here would itself keep every
-# wrapper alive forever, defeating PgConnectionWrapper's GC finalizer for
-# any thread that dies without calling release_pg_thread_connection() (e.g.
-# an anyio HTTP-threadpool worker anyio itself prunes after 10s idle: see
-# the finalizer's docstring). A live incident found _checked_out holding 27
-# wrappers while only 3 of their owning threads still existed — the
-# finalizer was correctly implemented but could never fire because this
-# list held a permanent strong reference regardless. A WeakSet drops an
-# entry automatically the instant nothing else references the wrapper, so
-# close_all_pg_connections() (test teardown) only ever sees genuinely-live
-# wrappers, and dead ones are free to finalize immediately.
+# ADR-024: Track checked-out wrappers in a WeakSet so pruned anyio worker threads can GC-finalize and return pool slots
 _checked_out: weakref.WeakSet[PgConnectionWrapper] = globals().get("_checked_out") or weakref.WeakSet()
 _checked_out_lock = threading.Lock()
 
@@ -221,7 +175,7 @@ def release_pg_thread_connection() -> None:
     current thread's own connection. Safe to call from a short-lived worker
     thread that used ``get_con()``/``get_pg_thread_connection()`` and is
     about to exit for good — e.g. a cron job's per-invocation heartbeat
-    thread (see ``backend.cron.decorators``). A prompt, deterministic
+    thread (see ``backend.cron.scheduler.lifecycle``). A prompt, deterministic
     release: ``PgConnectionWrapper``'s GC finalizer is the backstop for
     threads that die WITHOUT calling this (anyio's HTTP threadpool prunes
     idle workers on its own schedule; nothing in application code observes
@@ -272,8 +226,6 @@ def close_all_pg_connections() -> None:
     if hasattr(_thread_local, "wrapper"):
         del _thread_local.wrapper
 
-
-# ── SQLite -> Postgres dialect shim ──────────────────────────────────────────
 
 # Tables whose SQLite writer uses INSERT OR REPLACE / INSERT OR IGNORE.
 # Each entry becomes ``INSERT ... ON CONFLICT(<key>) DO <action>``.
@@ -521,36 +473,9 @@ class PgConnectionWrapper:
     ):
         self._conn = conn
         self._return_to_pool_on_close = return_to_pool_on_close
-        # Mutable, not per-connection: under Postgres one connection serves
-        # every service on a thread (see get_pg_thread_connection), so this
-        # is stamped by metadata.base.get_con(service_id) on each call
-        # rather than fixed at construction like SQLite's per-service
-        # connection. Safe because usage on one thread is always sequential
-        # — the attribute is read here immediately, before the next
-        # get_con() call (possibly for a different service) can retag it.
-        # Named to match telemetry._live_register's getattr lookup so
-        # both backends feed the same Live Query Monitor code path.
+        # ADR-024: Stamp mutable _service_id on each sequential get_con() call on the shared per-thread Postgres connection
         self._service_id: str | None = None
-        # GC safety net for the long-lived thread-affinity connections
-        # (get_pg_thread_connection): if this wrapper is ever garbage
-        # collected without an explicit release, the pool would otherwise
-        # think the connection is checked out forever. This is not a
-        # theoretical concern — a live incident (2026-09-03) traced it to
-        # TWO independent sources: a cron heartbeat thread that never
-        # returned its connection, AND every ordinary sync HTTP route
-        # handler, because FastAPI runs those on anyio's threadpool, which
-        # PRUNES idle worker threads after 10s on its own schedule
-        # (anyio._backends._asyncio.WorkerThread.MAX_IDLE_TIME) — a normal
-        # part of anyio's lifecycle that no request-scoped
-        # dependency/middleware cleanup can reliably catch, since a
-        # request's dependencies and endpoint are not guaranteed to run on
-        # the same worker thread, and threads can be recycled between
-        # requests regardless of any single request's boundaries. A
-        # `weakref.finalize` (not `__del__`, which can resurrect the
-        # object and complicates subclassing) fires via refcounting the
-        # instant the owning thread's `threading.local()` slot is cleared
-        # — no reference cycle is involved, so CPython collects it
-        # immediately, not on some later gc.collect() cycle.
+        # ADR-024: Register weakref.finalize so thread-local connections return immediately when anyio prunes idle worker threads
         self._returned = [False]
         self._pool = pool
         self._finalizer = weakref.finalize(self, _return_to_pool_once, conn, self._returned, pool)
@@ -752,9 +677,6 @@ def _validate_service_id_or_raise(service_id: str) -> None:
         raise TypeError(f"service_id must be a string, got {type(service_id).__name__}: {service_id!r}")
     if not _SERVICE_ID_RE.fullmatch(service_id):
         raise InvalidServiceIdError(f"service_id must match {_SERVICE_ID_RE.pattern!r}; got {service_id!r}")
-
-
-# ── Connection management ─────────────────────────────────────────────────────
 
 
 def get_con(service_id: str) -> PgConnectionWrapper:

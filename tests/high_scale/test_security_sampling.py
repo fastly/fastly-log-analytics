@@ -1,5 +1,3 @@
-"""Unit tests for High-Scale Security 3d-30d primary-key sampling."""
-
 from __future__ import annotations
 
 import re
@@ -126,7 +124,6 @@ def test_security_aggregates_samples_30d_and_leaves_24h_unsampled(monkeypatch: p
     assert 1 <= len(_RANGE_RE.findall(q_total_part)) <= 16
     assert 1 <= len(_RANGE_RE.findall(outer_part)) <= 16
 
-    # Scaled by 200 while percentage and max_header stay unscaled.
     assert res_30d["ipv6_adoption"] == [{"time": "2026-09-21T15:00:00Z", "pct": 25.0}]
     assert res_30d["req_size_dist"] == [{"bucket": "0-256B", "count": 20000}]
     assert res_30d["tls_fingerprints"] == [{"fingerprint": "sha-1", "ip_count": 4, "request_count": 10000}]
@@ -140,7 +137,6 @@ def test_security_aggregates_samples_30d_and_leaves_24h_unsampled(monkeypatch: p
         {"label": "Active Tunnel / Proxy", "value": 10.0},
     ]
 
-    # Sub-24h (6h) window remains completely unsampled.
     client.calls.clear()
     start_6h = end - timedelta(hours=6)
     res_6h = hs_security.security_aggregates(

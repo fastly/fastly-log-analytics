@@ -39,41 +39,105 @@ const formatServerTiming = (entries: ServerTimingEntry[]) =>
     .map((e) => [e.name, e.desc, e.dur === undefined ? undefined : `${e.dur}ms`].filter(Boolean).join(' '))
     .join(' · ')
 
+interface DebugData {
+  _debug_queries?: DebugQuery[]
+  _debug_calls?: DebugCall[]
+  _debug_sqlite?: SqliteEntry[]
+  _debug_postgres?: SqliteEntry[]
+  _is_cached?: boolean
+}
+
+function extractPostgres(
+  data: DebugData,
+  enabled: boolean,
+  seenPgSeq: Set<number>,
+  extractedPg: SqliteEntry[],
+): void {
+  if (!enabled) return
+  const rawStatements = data._debug_postgres ?? data._debug_sqlite
+  if (!Array.isArray(rawStatements)) return
+  for (const sq of rawStatements) {
+    if (!seenPgSeq.has(sq.seq)) {
+      extractedPg.push(sq)
+      seenPgSeq.add(sq.seq)
+    }
+  }
+}
+
+function collectDebugEnvelope(
+  data: DebugData | null | undefined,
+  {
+    enabled,
+    apiCallsEnabled,
+    idPrefix,
+    isCached,
+    seenSql,
+    seenCalls,
+    seenPgSeq,
+    extractedQueries,
+    extractedCalls,
+    extractedPg,
+    nextQueryId,
+    nextCallId,
+  }: {
+    enabled: boolean
+    apiCallsEnabled: boolean
+    idPrefix: string
+    isCached: boolean
+    seenSql: Set<string>
+    seenCalls: Set<string>
+    seenPgSeq: Set<number>
+    extractedQueries: DebugQuery[]
+    extractedCalls: DebugCall[]
+    extractedPg: SqliteEntry[]
+    nextQueryId: () => number
+    nextCallId: () => number
+  },
+): void {
+  if (!data || typeof data !== 'object') return
+
+  if (enabled && Array.isArray(data._debug_queries)) {
+    for (const dq of data._debug_queries) {
+      if (!seenSql.has(dq.sql)) {
+        extractedQueries.push({ ...dq, id: `query-${idPrefix}${nextQueryId()}`, is_cached: isCached })
+        seenSql.add(dq.sql)
+      }
+    }
+  }
+
+  if (apiCallsEnabled && Array.isArray(data._debug_calls)) {
+    for (const dc of data._debug_calls) {
+      const callKey = `${dc.service}-${dc.method}-${dc.path}`
+      if (!seenCalls.has(callKey)) {
+        extractedCalls.push({ ...dc, id: `call-${idPrefix}${nextCallId()}` })
+        seenCalls.add(callKey)
+      }
+    }
+  }
+
+  extractPostgres(data, enabled, seenPgSeq, extractedPg)
+}
+
 export function DebugPanel() {
   const { enabled, apiCallsEnabled, apiCalls } = useDebugStore()
   const cloudActive = IS_CLOUD_MODE || isCloudMode()
   const [isQueryOpen, setIsQueryOpen] = React.useState(false)
   const [isCallsOpen, setIsCallsOpen] = React.useState(false)
-  const [isSqliteOpen, setIsSqliteOpen] = React.useState(false)
+  const [isPostgresOpen, setIsPostgresOpen] = React.useState(false)
   const pathname = usePathname()
   const queryClient = useQueryClient()
   const [queries, setQueries] = useState<DebugQuery[]>([])
   const [responseCalls, setCalls] = useState<DebugCall[]>([])
-  // SQLite scope: 'page' shows the statements embedded in this page's API
-  // responses (_debug_sqlite, request-scoped on the backend); 'buffer'
-  // shows the process-global ring buffer, which includes cron/background
-  // statements and is the right view for debugging sync/alerts — but NOT
-  // for "what did this page cost".
-  const [sqliteScope, setSqliteScope] = useState<'page' | 'buffer'>('page')
-  const [sqlitePage, setSqlitePage] = useState<SqliteEntry[]>([])
+  const [pgScope, setPgScope] = useState<'page' | 'buffer'>('page')
+  const [pgPage, setPgPage] = useState<SqliteEntry[]>([])
   // Mirror the latest state inside the subscribe callback so we can bail
-  // out when the new extraction is semantically equal. Every cache event
-  // (sqliteQuery's 5s poll + every API response) used to re-create the
-  // arrays and call setQueries/setCalls with fresh references, which
-  // re-rendered, which re-fired the cache subscribers, which looped to
-  // "Maximum update depth exceeded" in dev.
+  // out when the new extraction is semantically equal; otherwise pgQuery's
+  // 5s poll + every API response creates fresh array refs and loops subscribers.
   const queriesRef = useRef<DebugQuery[]>([])
   const callsRef = useRef<DebugCall[]>([])
-  const sqlitePageRef = useRef<SqliteEntry[]>([])
+  const pgPageRef = useRef<SqliteEntry[]>([])
 
-  // SQLite ring-buffer poll. Only active when SQL debug is on AND the
-  // process-wide view is selected AND the browser tab is focused (skip
-  // when hidden). Refetched every 5s — was 2s but that's ~30 req/min of
-  // backend access-log noise per admin tab, dwarfing every other
-  // endpoint. 5s is still real-time enough for the panel and 2.5×
-  // quieter. The default 'page' view reads _debug_sqlite off the page's
-  // own responses and needs no poll at all.
-  const sqliteQuery = useQuery<SqliteRecentResponse>({
+  const pgQuery = useQuery<SqliteRecentResponse>({
     queryKey: queryKeys.debugRecentPostgres(),
     queryFn: async () => {
       const { data, error } = await client.GET('/api/debug/recent-postgres', {
@@ -82,30 +146,23 @@ export function DebugPanel() {
       if (error) throw new Error(extractApiError(error) || 'recent-postgres failed')
       return data as SqliteRecentResponse
     },
-    enabled: enabled && sqliteScope === 'buffer' && !cloudActive,
+    enabled: enabled && pgScope === 'buffer' && !cloudActive,
     refetchInterval: 5000,
     refetchIntervalInBackground: false,
     staleTime: 0,
   })
-  const sqliteEntries: SqliteEntry[] = sqliteScope === 'page' ? sqlitePage : (sqliteQuery.data?.queries ?? [])
-  const totalSqliteTime = sqliteEntries.reduce((acc, q) => acc + q.time_ms, 0)
+  const pgEntries: SqliteEntry[] = pgScope === 'page' ? pgPage : (pgQuery.data?.queries ?? [])
+  const totalPgTime = pgEntries.reduce((acc, q) => acc + q.time_ms, 0)
 
-  const clearSqlite = async () => {
+  const clearPostgres = async () => {
     await unwrapClient(client.POST('/api/debug/clear-postgres', {}))
-    sqliteQuery.refetch()
+    pgQuery.refetch()
   }
 
-  // Migration shim: the fla.debugResponses cookie (read by SSR's own fetch,
-  // lib/ssr/_transport.ts) is written when a DiagnosticsPanel toggle FLIPS —
-  // a browser whose toggle was already persisted on before the cookie
-  // mechanism shipped never wrote it, so every SSR-prefetched page hydrates
-  // without the debug envelope and this panel reads 0 queries / 0.00ms
-  // forever. Heal here: when a toggle is on but the cookie isn't, write it
-  // and invalidate the cache so the CURRENT page populates too. Invalidate
-  // (not refetchQueries({type:'active'})): the heavy data queries mount
-  // enabled:false until service/filter hydration resolves, so a point-in-time
-  // refetch misses them — invalidation also marks them stale, forcing a
-  // refetch the moment they switch on.
+  // Ensure DEBUG_RESPONSES_COOKIE (read by lib/ssr/upstream.ts and lib/apiSsrProxy.ts)
+  // matches persisted debugStore flags on mount, then invalidateQueries() (not
+  // refetchQueries({ type: 'active' })) so queries still gated on hydration refetch
+  // with debug envelopes as soon as they enable.
   useEffect(() => {
     if (!enabled && !apiCallsEnabled) return
     const hasCookie = document.cookie.split('; ').some((c) => c === `${DEBUG_RESPONSES_COOKIE}=1`)
@@ -117,23 +174,15 @@ export function DebugPanel() {
 
   useEffect(() => {
     if (!enabled && !apiCallsEnabled) {
-      if (queriesRef.current.length > 0 || callsRef.current.length > 0 || sqlitePageRef.current.length > 0) {
+      if (queriesRef.current.length > 0 || callsRef.current.length > 0 || pgPageRef.current.length > 0) {
         queriesRef.current = []
         callsRef.current = []
-        sqlitePageRef.current = []
+        pgPageRef.current = []
         setQueries([])
         setCalls([])
-        setSqlitePage([])
+        setPgPage([])
       }
       return
-    }
-
-    interface DebugData {
-      _debug_queries?: DebugQuery[]
-      _debug_calls?: DebugCall[]
-      _debug_sqlite?: SqliteEntry[]
-      _debug_postgres?: SqliteEntry[]
-      _is_cached?: boolean
     }
 
     const sameQueries = (a: DebugQuery[], b: DebugQuery[]) => {
@@ -159,7 +208,7 @@ export function DebugPanel() {
     }
     // seq is the profiler's process-global statement counter — unique per
     // statement, so it's both the dedup key and a sufficient identity check.
-    const sameSqlite = (a: SqliteEntry[], b: SqliteEntry[]) => {
+    const samePostgres = (a: SqliteEntry[], b: SqliteEntry[]) => {
       if (a.length !== b.length) return false
       for (let i = 0; i < a.length; i++) {
         if (a[i].seq !== b[i].seq) return false
@@ -170,98 +219,65 @@ export function DebugPanel() {
     const updateDebugInfo = () => {
       const extractedQueries: DebugQuery[] = []
       const extractedCalls: DebugCall[] = []
-      const extractedSqlite: SqliteEntry[] = []
+      const extractedPostgres: SqliteEntry[] = []
       const seenSql = new Set<string>()
       const seenCalls = new Set<string>()
-      const seenSqliteSeq = new Set<number>()
+      const seenPgSeq = new Set<number>()
       let queryCounter = 0
       let callCounter = 0
 
-      const extractSqlite = (data: DebugData) => {
-        if (!enabled) return
-        const rawStatements = data._debug_postgres ?? data._debug_sqlite
-        if (!Array.isArray(rawStatements)) return
-        for (const sq of rawStatements) {
-          if (!seenSqliteSeq.has(sq.seq)) {
-            extractedSqlite.push(sq)
-            seenSqliteSeq.add(sq.seq)
-          }
-        }
-      }
-
-      // 1. Find all data from active queries
       const activeQueries = queryClient.getQueryCache().findAll({ type: 'active' })
       for (const q of activeQueries) {
         const data = q.state.data as DebugData | null
-        if (!data || typeof data !== 'object') continue
-
-        // Extract queries
-        if (enabled && Array.isArray(data._debug_queries)) {
-          const isCached = data._is_cached === true
-          for (const dq of data._debug_queries) {
-            if (!seenSql.has(dq.sql)) {
-              extractedQueries.push({ ...dq, id: `query-${queryCounter++}`, is_cached: isCached })
-              seenSql.add(dq.sql)
-            }
-          }
-        }
-
-        // Extract API/FOS calls
-        if (apiCallsEnabled && Array.isArray(data._debug_calls)) {
-          for (const dc of data._debug_calls) {
-            const callKey = `${dc.service}-${dc.method}-${dc.path}`
-            if (!seenCalls.has(callKey)) {
-              extractedCalls.push({ ...dc, id: `call-${callCounter++}` })
-              seenCalls.add(callKey)
-            }
-          }
-        }
-
-        extractSqlite(data)
+        collectDebugEnvelope(data, {
+          enabled,
+          apiCallsEnabled,
+          idPrefix: '',
+          isCached: data?._is_cached === true,
+          seenSql,
+          seenCalls,
+          seenPgSeq,
+          extractedQueries,
+          extractedCalls,
+          extractedPg: extractedPostgres,
+          nextQueryId: () => queryCounter++,
+          nextCallId: () => callCounter++,
+        })
       }
 
-      // 2. Also check mutations
       const activeMutations = queryClient.getMutationCache().findAll({ status: 'success' })
       for (const m of activeMutations) {
         const data = m.state.data as DebugData | null
-        if (!data || typeof data !== 'object') continue
-
-        if (enabled && Array.isArray(data._debug_queries)) {
-          for (const dq of data._debug_queries) {
-            if (!seenSql.has(dq.sql)) {
-              extractedQueries.push({ ...dq, id: `query-mut-${queryCounter++}`, is_cached: false })
-              seenSql.add(dq.sql)
-            }
-          }
-        }
-
-        if (apiCallsEnabled && Array.isArray(data._debug_calls)) {
-          for (const dc of data._debug_calls) {
-            const callKey = `${dc.service}-${dc.method}-${dc.path}`
-            if (!seenCalls.has(callKey)) {
-              extractedCalls.push({ ...dc, id: `call-mut-${callCounter++}` })
-              seenCalls.add(callKey)
-            }
-          }
-        }
-
-        extractSqlite(data)
+        collectDebugEnvelope(data, {
+          enabled,
+          apiCallsEnabled,
+          idPrefix: 'mut-',
+          isCached: false,
+          seenSql,
+          seenCalls,
+          seenPgSeq,
+          extractedQueries,
+          extractedCalls,
+          extractedPg: extractedPostgres,
+          nextQueryId: () => queryCounter++,
+          nextCallId: () => callCounter++,
+        })
       }
 
       // Chronological — seq is assigned at execution time on the backend.
-      extractedSqlite.sort((a, b) => a.seq - b.seq)
+      extractedPostgres.sort((a, b) => a.seq - b.seq)
 
       const queriesChanged = !sameQueries(extractedQueries, queriesRef.current)
       const callsChanged = !sameCalls(extractedCalls, callsRef.current)
-      const sqliteChanged = !sameSqlite(extractedSqlite, sqlitePageRef.current)
-      if (!queriesChanged && !callsChanged && !sqliteChanged) return
+      const pgChanged = !samePostgres(extractedPostgres, pgPageRef.current)
+      if (!queriesChanged && !callsChanged && !pgChanged) return
       queriesRef.current = extractedQueries
       callsRef.current = extractedCalls
-      sqlitePageRef.current = extractedSqlite
+      pgPageRef.current = extractedPostgres
       setTimeout(() => {
         if (queriesChanged) setQueries(extractedQueries)
         if (callsChanged) setCalls(extractedCalls)
-        if (sqliteChanged) setSqlitePage(extractedSqlite)
+        if (pgChanged) setPgPage(extractedPostgres)
       }, 0)
     }
 
@@ -329,8 +345,8 @@ export function DebugPanel() {
 ${queries.map((q, idx) => `QUERY #${idx + 1} (${q.time_ms}ms${q.engine ? `, ${q.engine}` : ''}${q.is_cached ? ', Cached' : ''}):
 ${q.sql}`).join('\n\n')}`
 
-  const sqliteCopyText = `Postgres Queries (Total Time: ${totalSqliteTime.toFixed(2)}ms, Scope: ${sqliteScope})
-${sqliteEntries.map((q) => `[${q.ts}] #${q.seq} ${q.op} (${q.time_ms.toFixed(2)}ms, rows: ${q.rows}):
+  const pgCopyText = `Postgres Queries (Total Time: ${totalPgTime.toFixed(2)}ms, Scope: ${pgScope})
+${pgEntries.map((q) => `[${q.ts}] #${q.seq} ${q.op} (${q.time_ms.toFixed(2)}ms, rows: ${q.rows}):
 ${q.sql}`).join('\n\n')}`
 
   const callsCopyText = `Fastly API & FOS Calls (${callSummaryText})
@@ -410,35 +426,35 @@ ${calls.map((c) => `[${c.service}] ${c.method} ${c.path} (${c.status}, ${c.time_
                 variant="ghost"
                 size="sm"
                 className="h-6 text-[10px] px-2"
-                onClick={() => setIsSqliteOpen(!isSqliteOpen)}
+                onClick={() => setIsPostgresOpen(!isPostgresOpen)}
               >
-                {isSqliteOpen ? <ChevronUp className="h-3 w-3 mr-1" /> : <ChevronDown className="h-3 w-3 mr-1" />}
-                {isSqliteOpen ? 'Hide' : 'Show'} {sqliteEntries.length} statements
+                {isPostgresOpen ? <ChevronUp className="h-3 w-3 mr-1" /> : <ChevronDown className="h-3 w-3 mr-1" />}
+                {isPostgresOpen ? 'Hide' : 'Show'} {pgEntries.length} statements
               </Button>
               <div className="flex items-center rounded-md border overflow-hidden" role="group" aria-label="Postgres statement scope">
                 <button
                   type="button"
-                  className={`h-6 text-[10px] px-2 ${sqliteScope === 'page' ? 'bg-muted font-semibold text-foreground' : 'text-muted-foreground'}`}
-                  onClick={() => setSqliteScope('page')}
+                  className={`h-6 text-[10px] px-2 ${pgScope === 'page' ? 'bg-muted font-semibold text-foreground' : 'text-muted-foreground'}`}
+                  onClick={() => setPgScope('page')}
                   title="Statements executed by this page's own API requests"
                 >
                   This page
                 </button>
                 <button
                   type="button"
-                  className={`h-6 text-[10px] px-2 border-l ${sqliteScope === 'buffer' ? 'bg-muted font-semibold text-foreground' : 'text-muted-foreground'}`}
-                  onClick={() => setSqliteScope('buffer')}
+                  className={`h-6 text-[10px] px-2 border-l ${pgScope === 'buffer' ? 'bg-muted font-semibold text-foreground' : 'text-muted-foreground'}`}
+                  onClick={() => setPgScope('buffer')}
                   title="Everything the backend process executed recently, including cron jobs"
                 >
                   Process-wide
                 </button>
               </div>
-              {sqliteScope === 'buffer' && (
+              {pgScope === 'buffer' && (
                 <Button
                   variant="ghost"
                   size="sm"
                   className="h-6 text-[10px] px-2 text-muted-foreground"
-                  onClick={clearSqlite}
+                  onClick={clearPostgres}
                   title="Clear the Postgres capture buffer"
                 >
                   <Trash2 className="h-3 w-3 mr-1" />
@@ -448,37 +464,37 @@ ${calls.map((c) => `[${c.service}] ${c.method} ${c.path} (${c.status}, ${c.time_
             </div>
             <div className="flex items-center gap-3">
               <div className="text-xs font-mono bg-muted/50 border px-2.5 py-1.5 rounded-md text-muted-foreground flex items-center gap-2">
-                {sqliteScope === 'buffer' && sqliteQuery.data && sqliteQuery.data.dropped > 0 && (
+                {pgScope === 'buffer' && pgQuery.data && pgQuery.data.dropped > 0 && (
                   <span className="text-yellow-600 text-[10px] uppercase tracking-wider">
-                    {sqliteQuery.data.dropped} dropped
+                    {pgQuery.data.dropped} dropped
                   </span>
                 )}
-                {sqliteScope === 'buffer' && (
+                {pgScope === 'buffer' && (
                   <span>
                     Buffer: <span className="font-bold text-foreground">
-                      {sqliteQuery.data?.buffer_size ?? 0}/{sqliteQuery.data?.buffer_cap ?? 0}
+                      {pgQuery.data?.buffer_size ?? 0}/{pgQuery.data?.buffer_cap ?? 0}
                     </span>
                   </span>
                 )}
                 <span>
-                  Total time: <span className="font-bold text-foreground">{totalSqliteTime.toFixed(2)}ms</span>
+                  Total time: <span className="font-bold text-foreground">{totalPgTime.toFixed(2)}ms</span>
                 </span>
                 <span className="w-[1px] h-3 bg-border" />
-                <CopyButton text={sqliteCopyText} />
+                <CopyButton text={pgCopyText} />
               </div>
             </div>
           </div>
 
-          {isSqliteOpen && (
+          {isPostgresOpen && (
             <div className="grid gap-2 max-h-[500px] overflow-auto pr-2 custom-scrollbar">
-              {sqliteEntries.length === 0 ? (
+              {pgEntries.length === 0 ? (
                 <div className="text-muted-foreground text-xs italic p-4 text-center border rounded-md bg-muted/20">
-                  {sqliteScope === 'page'
+                  {pgScope === 'page'
                     ? 'No Postgres statements were executed by this page’s API requests. Switch to Process-wide to see cron/background activity.'
                     : 'No Postgres statements captured yet. Statements appear here as cron jobs and metadata reads execute.'}
                 </div>
               ) : (
-                [...sqliteEntries].reverse().map((q) => (
+                [...pgEntries].reverse().map((q) => (
                   <div key={q.seq} className="bg-muted/30 p-3 rounded-md border font-mono text-[11px]">
                     <div className="flex justify-between items-center mb-1.5 pb-1.5 border-b border-muted gap-2">
                       <div className="flex items-center gap-2 flex-wrap">

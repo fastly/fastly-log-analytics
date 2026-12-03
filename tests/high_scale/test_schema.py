@@ -246,9 +246,6 @@ def test_performance_projection_schema_covers_waterfall_and_scatter() -> None:
     assert sql.count("CREATE TABLE IF NOT EXISTS") == 3
 
 
-# ── Merged from test_event_id.py ──
-
-
 def test_event_id_is_128_bit_valid_uuid_and_deterministic() -> None:
     event_id = build_request_event_id(_base_row())
     parsed = uuid.UUID(event_id)
@@ -269,9 +266,6 @@ def test_event_id_differs_across_identity_components(a: dict[str, Any], b: dict[
     assert build_request_event_id(_base_row(**a)) != build_request_event_id(_base_row(**b))
 
 
-# ── Merged from test_batch_idempotency.py ──
-
-
 def test_batch_id_is_deterministically_derived_from_manifest_id() -> None:
     b1 = build_batch_id_from_manifest_id("manifest-test-abc-123")
     assert b1 == build_batch_id_from_manifest_id("manifest-test-abc-123")
@@ -287,9 +281,6 @@ def test_publication_mismatch_blocks_visibility() -> None:
 
     with pytest.raises(ValueError, match="Publication gate failure"):
         check_publication(100, 95)
-
-
-# ── Merged from test_field_registry_reuse.py ──
 
 
 def test_request_field_normalization_parity_with_field_registry() -> None:
@@ -333,8 +324,6 @@ def test_unknown_fields_and_cmcd_routed_to_maps() -> None:
     assert ev["cmcd"].get("sid") == "session-1" or ev["cmcd"].get("cmcd_sid") == "session-1"
 
 
-# ── Merged from test_no_hardcoded_database.py ──
-
 _HIGH_SCALE_DIR = pathlib.Path(__file__).resolve().parents[2] / "backend" / "high_scale"
 _FORBIDDEN = "fastly_log_analytics."
 
@@ -347,9 +336,6 @@ def test_high_scale_readers_do_not_hardcode_prod_database_name() -> None:
         if _FORBIDDEN in line
     ]
     assert not offenders, f"Hardcoding '{_FORBIDDEN}' breaks non-prod databases:\n" + "\n".join(offenders)
-
-
-# ── Merged from test_batch_manifest.py ──
 
 
 def _base_artifact(row_count: int = 100, byte_count: int = 5000) -> ArchiveArtifact:
@@ -478,9 +464,6 @@ def test_write_batch_archive_checkpoint_end_to_end(tmp_path: Path) -> None:
     )
 
 
-# ── Merged from test_decoder.py ──
-
-
 def _source(domain: str = "request", key: str = "raw/request/a.gz", version: str = "v7") -> ArchiveSourceObject:
     return ArchiveSourceObject("svc", domain, key, "sha256:source", 100, version)
 
@@ -559,7 +542,6 @@ def test_decode_normalizes_rum_fields_and_querystring_fallback(
 
 @pytest.mark.no_postgres
 def test_compact_beacon_decodes_page_vitals_resource_timings_and_errors() -> None:
-    """The tracker both editions ship batches a page view into `m=`, `r=` and `e=` lists."""
     from backend.high_scale.archive.clickhouse_batch import _DOMAIN_COLUMNS
 
     record = {
@@ -591,7 +573,6 @@ def test_compact_beacon_decodes_page_vitals_resource_timings_and_errors() -> Non
     assert [row["metric_name"] for row in vitals] == ["lcp", "page_load", "ttlb", "ttlb"]
     assert [row["metric_value"] for row in vitals] == [1234.5, 1503.0, 850.0, 2000.0]
     assert [row["metric_rating"] for row in vitals] == ["needs-improvement", "", "", ""]
-    # A resource timing carries the edge request ID of the request it measured, not the beacon's.
     assert [row["req_id"] for row in vitals] == ["beaconid", "beaconid", "rid00001", "rid00002"]
     assert [row["resource_url"] for row in vitals] == ["", "", "/img/hero.jpg", "/video/seg1.ts"]
     assert [row["sample_rate"] for row in vitals] == [1.0, 1.0, 0.5, 0.5]
@@ -982,7 +963,6 @@ def test_decode_skips_truncated_trailing_querystring_metric_and_preserves_top_le
     assert (res3.decoded_rows, res3.accepted_rows, res3.quarantined_rows) == (1, 1, 0)
     assert [(e["metric_name"], e["metric_value"]) for e in res3.events] == [("lcp", 208.0)]
 
-    # Non-trailing corrupted metric value must still be quarantined (fail-closed)
     rec_bad = {
         "timestamp": "2026-11-24T15:37:00+0000",
         "url": "/rum-beacon?service_id=svc&rum_metric_name=lcp&rum_metric_value=broken&rum_metric_name=cls&rum_metric_value=0.05",
@@ -1000,7 +980,6 @@ def test_decode_source_object_supports_zstd_frames_and_rejects_corrupt_zstd() ->
     import zstandard as zstd
 
     raw_ndjson = b'{"url":"/zstd-1","status":200}\n{"url":"/zstd-2","status":404}\n'
-    # Streaming zstd frames often omit content size in the frame header
     cctx = zstd.ZstdCompressor(write_content_size=False)
     zstd_payload = cctx.compress(raw_ndjson)
     res = decode_source_object(
@@ -1068,8 +1047,6 @@ def test_invalid_rum_records_are_quarantined(domain: str, payload: bytes) -> Non
     )
     assert result.accepted_rows == 0 and result.quarantined_rows == 1 and result.dead_letters[0].raw_line == payload
 
-
-# ── Merged from tests/high_scale/test_clickhouse_readers_integration.py ──
 
 _CH_SKIP = pytest.mark.skipif(
     os.getenv("RUN_HS_READERS_CLICKHOUSE_INTEGRATION") != "1", reason="explicit real ClickHouse readers gate"
@@ -1741,9 +1718,6 @@ def test_sql_console_row_cap_holds_server_side_for_a_huge_explicit_limit(
     assert 0 < len(rows) <= 100 and MAX_QUERY_ROWS >= len(rows)
 
 
-# ── Merged from tests/high_scale/test_contracts_and_gates.py ──
-
-
 def test_archive_states_are_monotonic() -> None:
     validate_archive_transition(ArchiveState.ARTIFACT_UPLOADING, ArchiveState.ARTIFACT_VERIFIED)
     with pytest.raises(ValueError, match="monotonic"):
@@ -1845,7 +1819,6 @@ def test_clickhouse_batch_accepts_ttl_evicted_expired_rows_and_still_rejects_fre
             "pathname": "/",
         }
 
-    # Case A: All rows older than 30d TTL -> ClickHouse evicts all rows -> marks VISIBLE with 0 visible_rows
     fake_a = TtlEnforcingFakeHttpClient()
     pub_a = ClickHousePublication(InMemoryBatchManifestStore(), ClickHouseBatchAdapter(fake_a))  # type: ignore[arg-type]
     expired_batch = HighScaleBatch(
@@ -1858,11 +1831,9 @@ def test_clickhouse_batch_accepts_ttl_evicted_expired_rows_and_still_rejects_fre
     res_a = pub_a.publish(expired_batch)
     assert res_a.status is PublicationStatus.VISIBLE and res_a.rows_visible == 0 and res_a.duplicate is False
     assert fake_a.deleted_batches == []
-    # Replay must remain idempotent
     res_a2 = pub_a.publish(expired_batch)
     assert res_a2.status is PublicationStatus.VISIBLE and res_a2.rows_visible == 0 and res_a2.duplicate is True
 
-    # Case B: Mixed 30d boundary batch (2 expired + 3 fresh) -> 3 survive -> VISIBLE with 3 rows_visible
     fake_b = TtlEnforcingFakeHttpClient()
     pub_b = ClickHousePublication(InMemoryBatchManifestStore(), ClickHouseBatchAdapter(fake_b))  # type: ignore[arg-type]
     mixed_batch = HighScaleBatch(
@@ -1882,7 +1853,6 @@ def test_clickhouse_batch_accepts_ttl_evicted_expired_rows_and_still_rejects_fre
     assert res_b.status is PublicationStatus.VISIBLE and res_b.rows_visible == 3
     assert fake_b.deleted_batches == []
 
-    # Case C: Mixed batch where a fresh row ALSO goes missing -> fail-closed PartialInsert!
     fake_c = TtlEnforcingFakeHttpClient(drop_extra_fresh=1)
     pub_c = ClickHousePublication(InMemoryBatchManifestStore(), ClickHouseBatchAdapter(fake_c))  # type: ignore[arg-type]
     with pytest.raises(PartialInsert) as exc_c:
@@ -1890,7 +1860,6 @@ def test_clickhouse_batch_accepts_ttl_evicted_expired_rows_and_still_rejects_fre
     assert exc_c.value.rows_inserted == 2
     assert len(fake_c.deleted_batches) == 1
 
-    # Case D: All fresh rows where ClickHouse drops everything -> fail-closed PartialInsert(0)!
     fake_d = TtlEnforcingFakeHttpClient(drop_extra_fresh=3)
     pub_d = ClickHousePublication(InMemoryBatchManifestStore(), ClickHouseBatchAdapter(fake_d))  # type: ignore[arg-type]
     fresh_batch = HighScaleBatch(
@@ -1988,9 +1957,6 @@ def test_topology_profiles() -> None:
 def test_high_scale_config_validation() -> None:
     with pytest.raises(ValueError, match="ClickHouse"):
         HighScaleConfig(None, None, None).validate()
-
-
-# ── Merged from test_registry_bootstrap.py ──
 
 
 class FakeClickHouse:
@@ -2121,8 +2087,6 @@ def test_environment_registration_wires_and_degrades_cold_tier(monkeypatch: pyte
     svc2 = reg2.resolve("svc")
     assert svc2 is not None and svc2.manifest_catalog is None and svc2.archive is None
 
-
-# ── Merged from test_disk_sampler_wiring.py ──
 
 _TB = 1 << 40
 

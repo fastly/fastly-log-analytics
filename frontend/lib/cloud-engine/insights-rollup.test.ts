@@ -2,7 +2,6 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 const settings = vi.hoisted(() => ({ off: new Set<string>() }));
-// What the adapter resolves on the main thread and sends with a summaries read.
 const withSettings = <T extends object>(request: T) => ({
   ...request,
   enabled_log_fields: [...new Set(INSIGHT_DEFINITIONS.flatMap((d) => d.required_fields))]
@@ -125,11 +124,9 @@ describe("insights baseline from summaries vs raw DuckDB over the same rows", ()
 
     expect(baseline.baselineRequests).toBe(Number(rawTotal.n));
 
-    // One region per city in the fixture, so merging regions changes nothing here.
     expect(byKey(baseline.rows.city, cityKey, "b_cnt")).toEqual(byKey(raw.city, cityKey, "b_cnt"));
     const rawErrors = byKey(raw.city, cityKey, "b_errors_4xx");
     const errors = byKey(baseline.rows.city, cityKey, "b_errors_4xx");
-    // Summaries count status 0 as an error too, which the fixture has.
     for (const [key, n] of Object.entries(rawErrors)) expect(errors[key], key).toBeGreaterThanOrEqual(n);
     expect(Object.values(errors).reduce((a, b) => a + b, 0))
       .toBeGreaterThan(Object.values(rawErrors).reduce((a, b) => a + b, 0));
@@ -153,7 +150,6 @@ describe("insights baseline from summaries vs raw DuckDB over the same rows", ()
 
   it("evaluates the summarized detectors as the raw path does, with summary labels and data-through", async () => {
     const options = { signal, maskIps: false, filters: [], engine: read };
-    // The fixtures lie in 2027; the window end is clamped to now.
     vi.useFakeTimers({ toFake: ["Date"], now: T1 });
     const baseline = await baselineRollup();
     const [raw, rolled] = await (async () => {
@@ -226,7 +222,6 @@ describe("insights baseline from summaries vs raw DuckDB over the same rows", ()
           ? (approximate ? "≈ P50" : "P50")
           : (approximate ? "≈ baseline" : undefined);
         expect(item.baseline_label, card.id).toBe(wantLabel);
-        // Summaries also count status 0 as an error.
         if (card.id === "city_error_spikes") expect(item.baseline_val).toBeGreaterThanOrEqual(rawCard.items[i].baseline_val);
       }
     }
@@ -292,7 +287,7 @@ describe("insights baseline from summaries vs raw DuckDB over the same rows", ()
     const h = new Histogram();
     h.min = 50_000;
     h.max = 50_000;
-    h.buckets.set(BOUNDS.findIndex((b) => b > 50_000) - 1, 25); // 50 ms
+    h.buckets.set(BOUNDS.findIndex((b) => b > 50_000) - 1, 25);
 
     const insUrlMap = new Map([
       ["/err", { ...emptyAgg(), requests: 100, status5xx: 1, hitRequests: 0, missRequests: 0, passRequests: 0 }],
@@ -458,7 +453,7 @@ describe("insights baseline from summaries vs raw DuckDB over the same rows", ()
     const h = new Histogram();
     h.min = 50_000;
     h.max = 50_000;
-    h.buckets.set(BOUNDS.findIndex((b) => b > 50_000) - 1, 60); // 50 ms
+    h.buckets.set(BOUNDS.findIndex((b) => b > 50_000) - 1, 60);
 
     const insLatCity = new Map([
       [JSON.stringify(["Springfield", "IL", "US"]), { ...emptyAgg(), requests: 60, elapsedCount: 60, hists: { ...emptyAgg().hists, elapsed: h } }],
@@ -686,7 +681,6 @@ describe("insights baseline from summaries vs raw DuckDB over the same rows", ()
         }
         const approximate = rolled!.rollup.approximate.includes(card.id);
         if (card.id === "city_error_spikes") {
-          // dims/city merges regions and counts status 0 as an error.
           expect(["warning", "critical"]).toContain(card.severity);
           expect(card.items.length).toBeGreaterThan(0);
           continue;
@@ -695,7 +689,6 @@ describe("insights baseline from summaries vs raw DuckDB over the same rows", ()
         expect(strip(card.items, approximate), card.id).toEqual(strip(rawCard.items, approximate));
       }
 
-      // Filters or explicit detectors must return null so raw DuckDB handles them.
       expect(await insightsFromRollup(body, [{ field: "country", mode: "include", value: "US" }], src, signal)).toBeNull();
       expect(await insightsFromRollup({ ...body, detectors: ["error_spikes"] }, [], src, signal)).toBeNull();
     } finally {
@@ -721,7 +714,6 @@ describe("insights baseline from summaries vs raw DuckDB over the same rows", ()
       expect(plain.fetchRange).toBeUndefined();
       expect(rolled).not.toBeNull();
       expect(rolled!.rollup).toMatchObject({
-        // The baseline starts before the fixtures' first row.
         data_from: new Date(T0).toISOString(),
         data_through: new Date(end).toISOString(),
       });
@@ -771,7 +763,6 @@ describe("IP detectors from the window's ins_ip", () => {
   });
 
   it("rules content discovery out when an IP's window requests keep its 404s under 70%", () => {
-    // 20 of at least 29 requests is 69%; of 28, 71%.
     expect(ruledOut(withIpCounts(ipRollup([["1.1.1.1", 0, 20]]), [["1.1.1.1", 29]]))).toEqual(IP_IDS);
     expect(ruledOut(withIpCounts(ipRollup([["1.1.1.1", 0, 20]]), [["1.1.1.1", 28]]))).toEqual(["credential_enumeration"]);
     expect(ruledOut(withIpCounts(ipRollup([["1.1.1.1", 0, 20]]), [["9.9.9.9", 1000]]))).toEqual(["credential_enumeration"]);
@@ -786,7 +777,6 @@ describe("IP detectors from the window's ins_ip", () => {
   });
 
   it("rules both out over an uncut empty ins_ip once all_fields shows ip values", () => {
-    // Most windows have no 404 or auth-path denial at all: no IP can reach 20.
     expect(ruledOut(withIpCounts(ipRollup([]), [["1.1.1.1", 500]]))).toEqual(IP_IDS);
     expect(ruledOut(withIpCounts(ipRollup([], { truncated: new Set(["ins_ip/ip"]) }), [["1.1.1.1", 500]]))).toEqual([]);
     expect(ruledOut(withIpCounts(ipRollup([], { present: new Set(["ins_url/url"]) }), [["1.1.1.1", 500]]))).toEqual([]);
@@ -800,7 +790,6 @@ describe("IP detectors from the window's ins_ip", () => {
     expect(ruledOut(ipRollup([["1.1.1.1", 1, 1]], { groups: new Map([["ins_ip", new Map([["ip", new Map([["1.1.1.1", { ...emptyAgg(), requests: 2, errors: 1, count: 1 }]])]])]]) }))).toEqual([]);
   });
 
-  // One raw file per hour and no summaries, so both ranges come from the raw residual.
   const END = Date.UTC(2030, 0, 1);
   const rawFile = (fromMs: number, n404: number, n200 = 0) => {
     const rows = [
@@ -963,7 +952,6 @@ describe("INSIGHTS_SUMMARY_SPEC column scoping and multi-hour window alignment",
       expect(result!.window_end).toBe(new Date(ALIGNED_END).toISOString());
       expect(result!.window_start).toBe(new Date(ALIGNED_END - 6 * HOUR).toISOString());
       expect(result!.window_total_requests).toBe(12);
-      // No manifest query should have asked for the open hour (17:32:00Z).
       expect(calls.json.some((u) => u.includes("17%3A32") || u.includes("17:32"))).toBe(false);
     } finally {
       vi.useRealTimers();
@@ -1228,9 +1216,7 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
     );
     expect(result).not.toBeNull();
     expect(result!.window_total_requests).toBeGreaterThan(0);
-    // Single view=summary call for [fromStart, toEnd] when fromWindow is on UTC midnight.
     expect(summaryCalls).toHaveLength(1);
-    // Zero raw /api/files calls when all hours are covered by complete bundles.
     expect(rawCalls).toHaveLength(0);
   });
 
@@ -1255,9 +1241,7 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
     );
     expect(result).not.toBeNull();
     expect(result!.window_total_requests).toBeGreaterThan(0);
-    // Splits [fromStart, fromWindow] and [fromWindow, toEnd] so the split day gets hour_bundles.
     expect(summaryCalls).toHaveLength(2);
-    // Only fetches raw for the single uncovered tail hour [02:00Z, 03:00Z].
     expect(rawCalls).toHaveLength(1);
     const rawParams = new URL(rawCalls[0], "http://x").searchParams;
     expect(rawParams.get("from")).toBe(new Date(END - HOUR).toISOString());
@@ -1314,7 +1298,6 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
       { startMs: base + 1 * HOUR, endMs: base + 2 * HOUR },
       { startMs: base + 5 * HOUR, endMs: base + 6 * HOUR },
       { startMs: base + 22 * HOUR, endMs: base + 23 * HOUR },
-      // 3 days later: two gaps within 12h
       { startMs: base + 3 * DAY + 2 * HOUR, endMs: base + 3 * DAY + 3 * HOUR },
       { startMs: base + 3 * DAY + 13 * HOUR, endMs: base + 3 * DAY + 14 * HOUR },
     ]);
@@ -1336,7 +1319,6 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
         { startMs: base + 3 * DAY + 13 * HOUR, endMs: base + 3 * DAY + 14 * HOUR },
       ],
     });
-    // A single contiguous 8-day uncovered range stays intact as 1 group.
     const single = coalesceUncoveredIntervals([{ startMs: base, endMs: base + 8 * DAY }]);
     expect(single).toHaveLength(1);
     expect(single[0].endMs - single[0].startMs).toBe(8 * DAY);
@@ -1346,8 +1328,6 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
     const END = Date.UTC(2025, 0, 9, 0, 0, 0);
     const day2 = Date.UTC(2025, 0, 2, 0, 0, 0);
     const day8 = Date.UTC(2025, 0, 8, 0, 0, 0);
-    // Cluster A on day2 (1h, 3h = 1h gap), Cluster B on day2 (18h = 14h gap > 12h),
-    // and two distant gaps on day8 (2h and 16h = 13h of covered bundles between them).
     const missingHourStartsMs = [
       day2 + 1 * HOUR,
       day2 + 3 * HOUR,
@@ -1374,7 +1354,6 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
       signal,
     );
     expect(result).not.toBeNull();
-    // 22 covered hour_bundles + 2 uncovered raw hours (2 requests each) in window day8.
     const hourReq = (await decodeRollup(sampleHourBuf, 300_000))!.dims.get("proto")!;
     let perHourReqs = 0;
     for (const agg of hourReq.values()) perHourReqs += agg.requests;
@@ -1398,7 +1377,6 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
   it("falls back to individual gap listings when a coalesced span truncates, and to null if a single gap truncates", async () => {
     const END = Date.UTC(2025, 0, 9, 0, 0, 0);
     const day8 = Date.UTC(2025, 0, 8, 0, 0, 0);
-    // Two nearby gaps 1h apart: coalesced 3h span exceeds rawTruncatedOverMs (2h), individual 1h spans succeed.
     const { src, rawCalls, summaryCalls } = makeMultiDayServer({
       endMs: END,
       missingHourStartsMs: [day8 + 2 * HOUR, day8 + 4 * HOUR],
@@ -1422,7 +1400,6 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
     // 1 coalesced attempt (truncated) + 2 individual 1h fallbacks = 3 raw calls.
     expect(rawCalls).toHaveLength(3);
 
-    // If even a 1h gap truncates, falls back cleanly to null.
     const { src: truncSrc } = makeMultiDayServer({
       endMs: END,
       missingHourStartsMs: [day8 + 2 * HOUR, day8 + 4 * HOUR],
@@ -1446,9 +1423,7 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
 
   it("clips uncovered pre-history before earliest_log_at so raw listings do not bridge bundled hours", async () => {
     const END = Date.UTC(2025, 0, 4, 0, 0, 0);
-    // Data only exists from Jan 2 18:00Z onward (30h of history), while baseline looks back 48h to Jan 1 00:00Z.
     const earliestMs = Date.UTC(2025, 0, 2, 18, 0, 0);
-    // Hours [Jan 1 00:00Z .. Jan 2 18:00Z) have no bundles (pre-history), and Jan 3 04:00Z is an uncovered gap.
     const preHistoryHours: number[] = [];
     for (let h = Date.UTC(2025, 0, 1, 0, 0, 0); h < earliestMs; h += HOUR) {
       preHistoryHours.push(h);
@@ -1474,7 +1449,6 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
       signal,
     );
     expect(result).not.toBeNull();
-    // Only the single 1h uncovered gap after earliest_log_at is listed; pre-history is clipped and never bridged.
     expect(rawCalls).toHaveLength(1);
     const p = new URL(rawCalls[0], "http://x").searchParams;
     expect(p.get("from")).toBe(new Date(gapHour).toISOString());
@@ -1486,7 +1460,6 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
     const filtered = await decodeRollup(sampleHourBuf, 300_000, INSIGHTS_SUMMARY_SPEC);
     expect(full).not.toBeNull();
     expect(filtered).not.toBeNull();
-    // Full bundle has more dims than just city/proto, while INSIGHTS_SUMMARY_SPEC keeps only city and proto.
     expect(full!.dims.size).toBeGreaterThan(2);
     expect([...filtered!.dims.keys()].sort()).toEqual(["city", "proto"]);
     for (const key of filtered!.fields.keys()) {
@@ -1930,7 +1903,6 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
       expect(warmSource.ranges).toEqual([]);
       expect(warmSource.log.files).toEqual([]);
 
-      // Also verify insightsFromRollup reuses the persisted baseline without reading baseline summary files.
       clearRollupQueryCache();
       vi.advanceTimersByTime(35_000);
       const warmPairSource = makeSource("warm-reload-scope");
@@ -1944,7 +1916,6 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
     }
   });
 });
-
 
 describe("New Cloud Insights Detectors Logic", () => {
   const req = { service_id: "example", window_size_hrs: 1, baseline_hours: 1, clamp_end: new Date("2026-11-20T00:00:00Z").toISOString() };
@@ -2276,50 +2247,31 @@ describe("P2-5 summary-backed Insights detectors", () => {
     const wKey = "processed/summary_bundle/request/year=2030/month=01/day=02/hour_bundle=01-c1-n1000-hp25w.parquet";
     const bBuf = writeSummaryParquet([
       ...basePresenceRows(1000),
-      // connection_type_mix baseline: mostly broadband
       { bundle: "ins_asn", bucket: W0, field: "c_type_mix", value: JSON.stringify(["residential", "broadband"]), requests: 90 },
       { bundle: "ins_asn", bucket: W0, field: "c_type_mix", value: JSON.stringify(["cellular", "mobile"]), requests: 10 },
-      // metro_delivery_degradation baseline: 10 MB/s
       { bundle: "ins_lat", bucket: W0, field: "metro_dr", value: "501", requests: 60, elapsed_count: 60, elapsed_hist: makeHist(Array(60).fill(10_000_000)) },
-      // asn_metro_performance baseline: 20 ms RTT
       { bundle: "ins_lat", bucket: W0, field: "asn_metro", value: JSON.stringify([15169, 501]), requests: 60, elapsed_count: 60, elapsed_hist: makeHist(Array(60).fill(20_000)) },
-      // stale_browser_version baseline: 100 reqs
       { bundle: "ins_ip", bucket: W0, field: "stale_browser", value: "Chrome 118", requests: 100, auth_path_sketch: makeHll(["10.0.0.1"]) },
-      // connection_abuse baseline: p95 = 10
       { bundle: "ins_ip", bucket: W0, field: "ip_ca", value: "198.51.100.4", requests: 60, elapsed_sum: 600, elapsed_hist: makeHist(Array(60).fill(10)) },
-      // session_harvesting baseline: 2 sessions
       { bundle: "ins_ip", bucket: W0, field: "ip_sh", value: "198.51.100.5", requests: 10, auth_path_sketch: makeHll(["s0", "s1"]) },
-      // residential_fingerprint_dispersion baseline: 2 IPs, 1 ASN
       { bundle: "ins_ip", bucket: W0, field: "rfd_ja4", value: "t13_rfd", requests: 20, auth_path_sketch: makeHll(["10.1.0.1", "10.1.0.2"]), not_found_path_sketch: makeHll(["7018"]) },
-      // crawler_disparity baseline stem
       { bundle: "all_fields", bucket: W0, field: "ua", value: "BadScraper/1.0", count: 10 },
       { bundle: "all_fields_ip", bucket: W0, field: "_ref_stem", value: "badscraper", count: 1, ip_sketch: makeHll(["10.2.0.1"]) },
     ]);
     const wBuf = writeSummaryParquet([
       ...basePresenceRows(1000),
-      // new_probe_urls
       { bundle: "ins_url", bucket: W1, field: "url", value: "/.env", requests: 8, errors: 8 },
-      // crawler_disparity
       { bundle: "all_fields", bucket: W1, field: "ua", value: "BadScraper/1.0", count: 150 },
       { bundle: "all_fields_ip", bucket: W1, field: "_ref_stem", value: "badscraper", count: 1, ip_sketch: makeHll(["10.2.0.2"]) },
-      // connection_type_mix window: cellular spikes to 50%
       { bundle: "ins_asn", bucket: W1, field: "c_type_mix", value: JSON.stringify(["residential", "broadband"]), requests: 50 },
       { bundle: "ins_asn", bucket: W1, field: "c_type_mix", value: JSON.stringify(["cellular", "mobile"]), requests: 50 },
-      // metro_delivery_degradation window: drops to 1 MB/s
       { bundle: "ins_lat", bucket: W1, field: "metro_dr", value: "501", requests: 30, elapsed_count: 30, elapsed_hist: makeHist(Array(30).fill(1_000_000)) },
-      // asn_metro_performance window: spikes to 80 ms RTT
       { bundle: "ins_lat", bucket: W1, field: "asn_metro", value: JSON.stringify([15169, 501]), requests: 30, elapsed_count: 30, elapsed_hist: makeHist(Array(30).fill(80_000)) },
-      // stale_browser_version window: 600 reqs across 2 IPs
       { bundle: "ins_ip", bucket: W1, field: "stale_browser", value: "Chrome 118", requests: 600, auth_path_sketch: makeHll(["10.0.0.1", "10.0.0.2"]) },
-      // low_and_slow: 6 hits across 3 sensitive paths over 1200s
       { bundle: "ins_ip", bucket: W1, field: "ip_ls", value: "198.51.100.2", requests: 6, auth_path_sketch: makeHll(["/.env", "/.git", "/admin"]), elapsed_hist: makeHist([W1 / 1000, W1 / 1000 + 1200]) },
-      // orphaned_deep_crawl: 60 reqs across 12 deep paths
       { bundle: "ins_ip", bucket: W1, field: "ip_odc", value: "198.51.100.3", requests: 60, auth_path_sketch: makeHll(Array.from({ length: 12 }, (_, i) => `/a/b/${i}`)) },
-      // connection_abuse: max 120 > 3 * 10
       { bundle: "ins_ip", bucket: W1, field: "ip_ca", value: "198.51.100.4", requests: 10, elapsed_sum: 800, elapsed_hist: makeHist([20, 40, 60, 80, 120]) },
-      // session_harvesting: 25 sessions > 2 * 2 + 10
       { bundle: "ins_ip", bucket: W1, field: "ip_sh", value: "198.51.100.5", requests: 30, auth_path_sketch: makeHll(Array.from({ length: 25 }, (_, i) => `s${i}`)) },
-      // residential_fingerprint_dispersion: 35 IPs across 6 ASNs
       { bundle: "ins_ip", bucket: W1, field: "rfd_ja4", value: "t13_rfd", requests: 50, auth_path_sketch: makeHll(Array.from({ length: 35 }, (_, i) => `192.0.2.${i}`)), not_found_path_sketch: makeHll(["1", "2", "3", "4", "5", "6"]) },
     ]);
 
@@ -2406,7 +2358,6 @@ describe("P2-5 summary-backed Insights detectors", () => {
       ...basePresenceRows(100),
       { bundle: "ins_asn", bucket: W1, field: "c_type_mix", value: JSON.stringify(["residential", "broadband"]), requests: 10 },
     ]);
-    // Open-hour raw rows covering [END, W2): triggers low_and_slow, stale_browser, asn_metro, crawler_disparity, etc.
     const rawRows: Array<{
       ts: number; ip: string; status: number; url: string; ua: string; ref: string | null;
       ja4: string; p_type: string | null; asn: number; country: string; metro: number;
@@ -2513,7 +2464,6 @@ describe("P2-5 summary-backed Insights detectors", () => {
         expect(card.items.length, id).toBeGreaterThan(0);
       }
 
-      // Tier 2: baseline from INSIGHTS_BASELINE_SUMMARY_SPEC + window DuckDB scan does NOT defer the 4 detectors.
       const baselineRes = (await insightsBaselineFromRollup(
         { service_id: "example", window_size_hrs: 1, baseline_hours: 1, clamp_end: new Date(END).toISOString() },
         [],

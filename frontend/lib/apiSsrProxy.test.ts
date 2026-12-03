@@ -64,7 +64,6 @@ describe('apiSsrProxy trust-boundary header sanitization', () => {
       expect(seenHeaders['x-remote-analyst']).toBe('1')
       expect(seenHeaders['fastly-client-ip']).toBeUndefined()
       expect(seenHeaders['true-client-ip']).toBeUndefined()
-      // Loopback 127.0.0.1 hop stripped, public hop preserved
       expect(seenHeaders['x-forwarded-for']).toBe('198.51.100.42')
       expect(seenHeaders.host).toBe('share.example.com')
     } finally {
@@ -111,7 +110,6 @@ describe('apiSsrProxy trust-boundary header sanitization', () => {
   })
 
   it('rejects Host: localhost spoofing when external proxy headers are present and strips non-canonical IPv6 loopback XFF hops', async () => {
-    // ADMIN_GATEWAY_REQUIRED is unset (local / non-gateway mode)
     expect(classifySsrRequest(new Headers({ host: 'localhost:3000' }))).toEqual({
       admin: true,
       gatewayAuthenticated: false,
@@ -136,7 +134,6 @@ describe('apiSsrProxy trust-boundary header sanitization', () => {
     })
 
     try {
-      // 1. Proxied request with non-canonical IPv6 loopback XFF hops strips all loopback forms
       const proxiedReq = new Request('https://share.example.com/api/bootstrap', {
         headers: {
           host: 'share.example.com',
@@ -147,7 +144,6 @@ describe('apiSsrProxy trust-boundary header sanitization', () => {
       await proxyUpstreamRequest(proxiedReq)
       expect(seenHeaders['x-forwarded-for']).toBe('198.51.100.42')
 
-      // 2. Unproxied direct :3000 request drops client-supplied x-forwarded-for completely
       const directReq = new Request('http://localhost:3000/api/bootstrap', {
         headers: {
           host: 'localhost:3000',
@@ -177,7 +173,6 @@ describe('apiSsrProxy trust-boundary header sanitization', () => {
       ),
     ).toEqual({ admin: true, gatewayAuthenticated: true, refusal: null })
 
-    // 2. Co-occurring public/analyst marker with X-Admin-Gateway-Token is refused
     for (const marker of [
       'x-proxied-by-caddy',
       'x-fla-public-gateway',
@@ -204,7 +199,6 @@ describe('apiSsrProxy trust-boundary header sanitization', () => {
     })
 
     try {
-      // 3. proxyUpstreamRequest for mTLS admin-gateway with XFF forwards token + XFF and NO analyst markers
       const mtlsReq = new Request('https://admin.internal.example.com/api/bootstrap', {
         headers: {
           host: 'admin.internal.example.com',
@@ -235,7 +229,6 @@ describe('apiSsrProxy trust-boundary header sanitization', () => {
       expect(ssrRes?.statusCode).toBe(200)
       expect(seenHeaders['x-forwarded-for']).toBe('203.0.113.50')
 
-      // 5. Direct loopback ssrUpstreamGet drops spoofed X-Forwarded-For
       delete process.env.ADMIN_GATEWAY_REQUIRED
       registerSsrHeaders({
         cookies: () => ({ toString: () => '', get: () => undefined }),
@@ -488,7 +481,6 @@ describe('apiSsrProxy trust-boundary header sanitization', () => {
         }
       }
 
-      // Refused POST rejects before reading the request body
       process.env.ADMIN_GATEWAY_SECRET = secret
       const postReq = new Request('http://localhost:3000/api/settings', {
         method: 'POST',

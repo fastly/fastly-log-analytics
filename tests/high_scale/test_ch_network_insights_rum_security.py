@@ -1,5 +1,3 @@
-"""Unit tests for High-Scale ClickHouse network, insights, RUM, and security queries."""
-
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
@@ -76,7 +74,6 @@ def test_shield_active_cache_caches_false_without_probe_sampling_and_scopes_shor
     start_30d = end - timedelta(days=30)
     start_1h = end - timedelta(hours=1)
 
-    # Short window (< 24h) with n=0 caches False only under window-scoped key, NOT service-wide.
     short_client = _FakeRealCHClient(lambda sql, _p: [{"n": 0}] if "SELECT count() AS n" in sql else [])
     short_svc = _service(short_client, "svc-ch-short")
     res_1h_1 = hs_network._shielding_analysis(short_svc, start_1h, end, None)
@@ -88,7 +85,6 @@ def test_shield_active_cache_caches_false_without_probe_sampling_and_scopes_shor
     assert "LIMIT 1" in probe_sql
     assert "event_timestamp >= toDateTime(" not in probe_sql
 
-    # Repeat same 1h window hits window-scoped cache (0 extra CH calls).
     res_1h_2 = hs_network._shielding_analysis(short_svc, start_1h, end, None)
     assert res_1h_2.edge_only is True
     assert len(short_client.calls) == 1
@@ -98,12 +94,10 @@ def test_shield_active_cache_caches_false_without_probe_sampling_and_scopes_shor
     assert res_30d.edge_only is True
     assert len(short_client.calls) == 2
 
-    # 30d window (>= 86400s) with n=0 caches False under service-wide key.
     res_30d_2 = hs_network._shielding_analysis(short_svc, start_30d, end, None)
     assert res_30d_2.edge_only is True
     assert len(short_client.calls) == 2
 
-    # _invalidate_network_caches clears _SHIELD_ACTIVE_CACHE so the next call re-probes.
     hs_network._invalidate_network_caches(short_svc.service_id)
     assert len(hs_network._SHIELD_ACTIVE_CACHE) == 0
     hs_network._shielding_analysis(short_svc, start_30d, end, None)
@@ -187,16 +181,13 @@ def test_standalone_network_quality_and_transport_share_pop_caches_with_pop_heal
     assert hs_network._pop_fact_cache.ttl_seconds == 60.0
     assert hs_network._pop_fact_cache.maxsize == 128
 
-    # 1. Standalone network_quality populates _pop_rollup_cache even with pop_rollup_sink=None.
     with patch("backend.core.fos_client.get_asn_names", return_value={13335: "Cloudflare"}):
         hs_network.network_quality(svc, NetworkQualityRequest(), start_30d.isoformat(), end.isoformat())
     assert len(hs_network._pop_rollup_cache) == 1
 
-    # 2. Standalone get_transport_metrics populates _pop_fact_cache.
     hs_network.get_transport_metrics(svc, start_30d.isoformat(), end.isoformat(), {})
     assert len(hs_network._pop_fact_cache) == 1
 
-    # 3. Subsequent standalone get_pop_health hits BOTH caches with 0 ClickHouse queries!
     calls_before = len(client.calls)
     pop_res = hs_network.get_pop_health(svc, start_30d, end)
     assert len(client.calls) == calls_before
@@ -207,12 +198,10 @@ def test_standalone_network_quality_and_transport_share_pop_caches_with_pop_heal
     assert pop_res.data[0].cache_hit_rate == 60.0
     assert pop_res.data[0].bandwidth_bytes == 480000
 
-    # 4. _invalidate_network_caches clears _pop_fact_cache too.
     hs_network._invalidate_network_caches(svc.service_id)
     assert len(hs_network._pop_fact_cache) == 0
     assert len(hs_network._pop_rollup_cache) == 0
 
-    # 5. Standalone transport then pop-health (with cold rollup cache) only queries network_minute_dimensions, not request_facts.
     hs_network._network_memo.cache.clear()
     client2 = _FakeRealCHClient(_handler)
     svc2 = _service(client2, "svc-ch-fact-only")
@@ -320,7 +309,6 @@ def test_network_bundle_shares_rollup_and_fact_and_stays_under_8_queries(monkeyp
     with patch("backend.core.fos_client.get_asn_names", return_value={13335: "Cloudflare"}):
         resp = hs_network.network_bundle(svc, NetworkBundleRequest(), start_30d.isoformat(), end.isoformat())
 
-    # Cold edge-only /network bundle stays strictly under 8 ClickHouse queries.
     assert len(client.calls) < 8, (
         f"Expected < 8 queries, got {len(client.calls)}: {[s[:80] for s, _, _ in client.calls]}"
     )
@@ -337,7 +325,6 @@ def test_network_bundle_shares_rollup_and_fact_and_stays_under_8_queries(monkeyp
     assert resp.quality is not None and resp.quality.by_pop[0].value == "SJC"
     assert resp.transport is not None and resp.transport.total_requests == 10000
 
-    # When sections=["quality", "pop_health"] (without transport), pop_health skips network_minute_dimensions.
     hs_network._network_memo.cache.clear()
     hs_network._network_model_cache.clear()
     hs_network._network_json_cache.clear()
@@ -409,13 +396,11 @@ def test_insights_coverage_cache_ttl_900_ignores_live_hour_and_uses_effective_vi
     evaluator._evaluate(svc, 24.0, 168.0, None, "2026-11-26T12:00:00Z", False, "", {}, frozenset(ALL_FIELDS))
     assert sum(1 for q, _, _ in client.calls if "/* insight:rollup_coverage */" in q) == 1
 
-    # Writes in live/window hours change live_checksum, which must NOT bust _INSIGHTS_COVERAGE_CACHE.
     live_checksum = 999999
     evaluator._INSIGHTS_HISTORY_CACHE.clear()
     evaluator._evaluate(svc, 24.0, 168.0, None, "2026-11-26T12:00:00Z", False, "", {}, frozenset(ALL_FIELDS))
     assert sum(1 for q, _, _ in client.calls if "/* insight:rollup_coverage */" in q) == 1
 
-    # Changes inside [coverage_start, coverage_end) DO bust _INSIGHTS_COVERAGE_CACHE.
     baseline_mult = 11
     evaluator._INSIGHTS_HISTORY_CACHE.clear()
     evaluator._evaluate(svc, 24.0, 168.0, None, "2026-11-26T12:00:00Z", False, "", {}, frozenset(ALL_FIELDS))
@@ -440,7 +425,6 @@ def test_insights_batches_window_sampling_and_candidate_prewhere_optimizations()
     )
     assert "GROUP BY custom_fields['city'] HAVING count() * 4 >= 10" in lat_24h
 
-    # url_perf candidates sample 24h window and tighten latency/compression HAVING predicates.
     url_cand_24h = _build_url_perf_candidates(
         {"latency_regression", "payload_compression_regression"},
         present=present,
@@ -477,7 +461,6 @@ def test_insights_batches_window_sampling_and_candidate_prewhere_optimizations()
     assert "custom_fields['metro'] IN JSONExtract(" in pre_part or "custom_fields['asn'] != ''" in pre_part
     assert "HAVING count() * 4 >= 20" in nasn_partial_cands
 
-    # Evaluator passes window_start/window_end so candidate & batch queries use monotonic PK range sampling.
     def _eval_handler(q: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
         if "/* insight:history */" in q:
             return [{"earliest": datetime.now(UTC) - timedelta(days=10), "window_total": 1000, "hours": []}]
@@ -497,7 +480,6 @@ def test_insights_batches_window_sampling_and_candidate_prewhere_optimizations()
     assert "event_timestamp >= toDateTime(" in url_cand_call
     assert "intDiv(toUnixTimestamp(event_timestamp), 300) %" not in url_cand_call
 
-    # End-to-end 24h/168h evaluation: every batch and standalone sql_queries query uses monotonic toDateTime(..., 'UTC') slices.
     all_batch_and_standalone = [
         q
         for q, _, _ in eval_client.calls
@@ -524,7 +506,6 @@ def test_insights_batches_window_sampling_and_candidate_prewhere_optimizations()
         assert matched, f"Missing {marker}"
         assert "toDateTime(" in matched[0][0] and "'UTC')" in matched[0][0], marker
 
-    # Direct _base_cte (fact & mixed) and _window_from emit monotonic PK ranges when timestamps are supplied.
     w_end = datetime(2026, 11, 26, 12, 30, tzinfo=UTC)
     w_start = w_end - timedelta(hours=24)
     b_start = w_start - timedelta(hours=144)
@@ -700,7 +681,6 @@ def test_security_folds_verified_bots_ts_into_overview_5in1_and_reduces_queries(
     assert "replaceOne(t, 'VERIFIED-BOT.', '')" not in overview_sql
 
     dumped = res.model_dump()
-    # Both 5-minute buckets within the same hour aggregate into ONE hourly ipv6_adoption point: (20+40)/(100+100)*100 = 30.0%.
     assert dumped["ipv6_adoption"] == [{"time": "2026-09-21T15:00:00Z", "pct": 30.0}]
     # verified_bots_ts keeps 5-minute bucket_seconds granularity.
     assert dumped["verified_bots_ts"] == [
@@ -709,7 +689,6 @@ def test_security_folds_verified_bots_ts_into_overview_5in1_and_reduces_queries(
         {"time": "2026-09-21T15:05:00Z", "bot_type": "search-engine", "count": 6},
     ]
 
-    # When bucket_seconds > 3600 or 3600 % bucket_seconds != 0, verified_bots_ts runs standalone.
     for bad_bs in (7200, 500):
         hs_security._security_memo.cache.clear()
         hs_security._security_memo._telemetry_cache.clear()
@@ -793,7 +772,6 @@ def test_security_bundle_folds_tls_fingerprints_and_top_ips_header_to_at_most_7_
     assert dumped["tls_fingerprints"] == [{"fingerprint": "sha-1", "ip_count": 4, "request_count": 100}]
     assert dumped["top_ips_header"] == [{"ip": "203.0.113.xxx", "max_header": 8192}]
 
-    # Follow-up request for tls_fingerprints alone hits per-section memo with 0 new queries.
     calls_before = len(client.calls)
     with patch("backend.config.get_ngwaf_workspace_id", return_value="ws-ngwaf-test-tls"):
         res_single = hs_security.security_aggregates(

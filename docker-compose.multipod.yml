@@ -8,7 +8,7 @@
 #      docker-compose.prod.yml + Caddyfile for the production pattern).
 #   2. Keep TRUSTED_PROXY_IPS / UVICORN_FORWARDED_ALLOW_IPS pinned to the
 #      proxy's real source subnet — NEVER `*`. The backend refuses to boot on
-#      a wildcard (backend/main.py:_enforce_proxy_headers_configured).
+#      a wildcard (backend/core/lifespan.py:_enforce_proxy_headers_configured).
 #   3. Keep valkey unpublished — pods reach it on the compose network; add a
 #      local compose override if you need host access for debugging.
 #
@@ -120,7 +120,7 @@ services:
       service: postgres
     image: postgres:16-alpine
     # max_connections raised from the default 100: the metadata pool is sized
-    # per PROCESS (METADATA_PG_POOL_MAX, default 32) and backend + worker
+    # per PROCESS (METADATA_PG_POOL_MAX, default 64) and backend + worker
     # each hold their own.
     command:
     - postgres

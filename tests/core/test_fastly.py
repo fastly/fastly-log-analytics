@@ -32,7 +32,6 @@ import vcr
 import backend.core.fastly.client as service
 from backend.core.fastly import client as fastly_client
 
-# ── Merged from tests/core/test_fastly_client.py ──
 CASSETTE_DIR = os.path.join(os.path.dirname(__file__), "..", "cassettes")
 
 _my_vcr = vcr.VCR(
@@ -52,7 +51,6 @@ class _Resp(io.BytesIO):
 
 
 def _fake_resp(body: bytes = b'{"ok": true}') -> MagicMock:
-    """Build a urlopen() mock that returns ``body`` on read()."""
     resp = MagicMock()
     resp.read.return_value = body
     resp.__enter__ = lambda s: s
@@ -575,7 +573,7 @@ def test_fastly_retries_on_retryable_status_codes(retry_code):
         out = fastly_client.fastly("GET", "/x", token="t")
 
     assert out == {"ok": True}
-    assert attempts == []  # all three attempts consumed
+    assert attempts == []
 
 
 def test_fastly_does_not_retry_on_non_retryable_status():
@@ -589,7 +587,7 @@ def test_fastly_does_not_retry_on_non_retryable_status():
         with pytest.raises(RuntimeError):
             fastly_client.fastly("POST", "/x", token="t")
 
-    assert mock_open.call_count == 1  # no retries
+    assert mock_open.call_count == 1
 
 
 def test_fastly_gives_up_after_max_retries_on_5xx():
@@ -632,8 +630,6 @@ def test_fastly_uses_exponential_backoff_between_retries():
     ):
         fastly_client.fastly("GET", "/x", token="t")
 
-    # First retry: ~1s + [0,2) jitter, second: ~2s + [0,2) jitter.
-    # Cap is exp_max=8 + jitter_max=2 = 10s.
     assert len(sleeps) == 2
     assert 1.0 <= sleeps[0] < 3.0, f"first sleep {sleeps[0]} out of [1, 3)"
     assert 2.0 <= sleeps[1] < 4.0, f"second sleep {sleeps[1]} out of [2, 4)"
@@ -672,7 +668,7 @@ def test_fastly_retries_on_timeout_and_connection_errors(exc):
         patch("urllib.request.urlopen", side_effect=_side_effect) as mock_urlopen,
         patch("time.sleep") as mock_sleep,
     ):
-        fastly_client.fastly("GET", "/x", token="t")  # must not raise
+        fastly_client.fastly("GET", "/x", token="t")
 
     assert mock_urlopen.call_count == 2
     mock_sleep.assert_called_once()
@@ -692,9 +688,6 @@ def test_fastly_raises_runtime_error_after_max_network_retries():
 
 
 def test_fastly_wraps_call_in_telemetry_context_when_available():
-    """When ``backend.utils.telemetry.tracked_call`` is importable,
-    the call runs inside the context manager so the request gets
-    counted against the per-request telemetry budget."""
     fake_ctx = MagicMock()
     fake_ctx.__enter__ = MagicMock(return_value=None)
     fake_ctx.__exit__ = MagicMock(return_value=False)
@@ -710,7 +703,6 @@ def test_fastly_wraps_call_in_telemetry_context_when_available():
     assert args[0] == "GET"
     assert args[1] == "/services/abc"
     assert kwargs["service"] == "Fastly API"
-    # The context manager was entered + exited
     fake_ctx.__enter__.assert_called_once()
     fake_ctx.__exit__.assert_called_once()
 
@@ -746,8 +738,6 @@ def test_fastly_rt_mock_mode_skips_network(monkeypatch):
 
 
 def test_get_service_returns_parsed_json():
-    """Happy path: 200 OK with a JSON body. The client must return the
-    parsed dict, not the raw bytes."""
     with _my_vcr.use_cassette("fastly_get_service_success.yaml"):
         result = fastly_client.fastly("GET", "/service/SU3xxxxxxxxxxxxxx0000", token="test-token-not-real")
 
@@ -779,13 +769,8 @@ def test_429_is_retried_then_succeeds():
     assert result["name"] == "Test CDN"
 
 
-# ── Merged from tests/core/test_fastly_edge_writes_backfill.py ──
 @pytest.fixture
 def seeded_metadata_db():
-    """Pre-populate the per-service SQLite ``ingested_files`` table.
-
-    Returns the service_id (which keys the per-service metadata file).
-    """
     import backend.core.metadata as metadata_db
 
     service_id = "svc1"
@@ -804,7 +789,6 @@ def seeded_metadata_db():
 @patch("backend.config.is_usage_logging_enabled", return_value=True)
 @patch("backend.core.metadata.log_synthetic_usage")
 def test_backfill_calls_metadata_db(_log_synth, _enabled, seeded_metadata_db):
-    """backfill should hand a list of synthesised PUT_OBJECT calls to metadata_db.log_synthetic_usage."""
     from backend.core import fos_client as _db
 
     _log_synth.return_value = 3
@@ -813,7 +797,6 @@ def test_backfill_calls_metadata_db(_log_synth, _enabled, seeded_metadata_db):
     assert inserted == 3
     assert _log_synth.called
     calls = _log_synth.call_args[0][1]
-    # 3 real files; the __seeding_attempted__ sentinel must be excluded.
     assert len(calls) == 3
     paths = sorted(c["path"] for c in calls)
     assert paths[0].endswith("aaa.log.gz")
@@ -827,7 +810,6 @@ def test_backfill_calls_metadata_db(_log_synth, _enabled, seeded_metadata_db):
 
 @patch("backend.config.is_usage_logging_enabled", return_value=True)
 def test_backfill_is_idempotent_end_to_end(_enabled, seeded_metadata_db):
-    """Running backfill multiple times should not insert duplicate rows."""
     from backend.core import fos_client as _db
 
     first = _db.backfill_fastly_edge_writes({"name": seeded_metadata_db})
@@ -838,7 +820,6 @@ def test_backfill_is_idempotent_end_to_end(_enabled, seeded_metadata_db):
     assert second == 0
     assert third == 0
 
-    # usage_log lives in its own SQLite file post-2026-06-12.
     import backend.core.metadata.usage_log as usage_log_db
 
     con = usage_log_db.get_con(seeded_metadata_db)
@@ -869,7 +850,6 @@ def test_backfill_incremental_skips_already_backfilled_files(_enabled, seeded_me
     first = _db.backfill_fastly_edge_writes({"name": seeded_metadata_db})
     assert first == 3
 
-    # Add one more ingested file — only THAT file should be handed to log_synthetic_usage.
     metadata_db.insert_ingested_files(
         seeded_metadata_db,
         [("s3://bkt/raw/2026-05-13/22/2026-05-13T22:05:00.000-ddd.log.gz", 400, 4567)],
@@ -882,21 +862,13 @@ def test_backfill_incremental_skips_already_backfilled_files(_enabled, seeded_me
         assert len(calls) == 1
         assert calls[0]["path"].endswith("ddd.log.gz")
 
-    # And after a real second backfill, a third pass sees nothing new.
     _db.backfill_fastly_edge_writes({"name": seeded_metadata_db})
     with patch("backend.core.metadata.log_synthetic_usage") as log_synth:
         _db.backfill_fastly_edge_writes({"name": seeded_metadata_db})
-        # log_synthetic_usage should NOT be called when the unbackfilled list is empty
         assert not log_synth.called
 
 
 def test_unbackfilled_lookup_scopes_usage_log_to_candidate_files(seeded_metadata_db):
-    """The anti-join must not load every historical fastly.edge URL each tick.
-
-    On a long-lived service usage_log holds ~450k fastly.edge rows while the
-    1h ``since`` window holds a few hundred files; fetching the whole URL set
-    cost ~5 s per log_discovery tick and delayed the next LIST.
-    """
     import backend.core.metadata as metadata_db
     import backend.core.metadata.usage_log as usage_log_db
 
@@ -935,7 +907,6 @@ def test_unbackfilled_lookup_scopes_usage_log_to_candidate_files(seeded_metadata
     assert fetched and sum(fetched) == 0
 
 
-# ── Merged from tests/core/test_fastly_paginate.py ──
 def _http_error(code: int, retry_after: str | None = None) -> urllib.error.HTTPError:
     hdrs = email.message.Message()
     if retry_after is not None:
@@ -1145,7 +1116,6 @@ def test_ngwaf_verified_bots_paged_uses_cursor_pagination():
     assert paths[1].endswith("&cursor=c1")
 
 
-# ── Merged from tests/core/test_fastly_service.py ──
 def test_get_active_version_returns_active_number():
     fake_versions = [
         {"number": 1, "active": False},
@@ -1192,8 +1162,6 @@ def test_get_generated_vcl_returns_content():
 
 
 def test_get_generated_vcl_pins_endpoint_path():
-    """The GET path must be exactly /service/{id}/version/{ver}/generated_vcl —
-    a typo (generated-vcl) would silently return None forever."""
     calls = []
 
     def fake(method, path, **kwargs):
@@ -1213,7 +1181,6 @@ def test_get_generated_vcl_returns_none_on_api_error():
 
 
 def test_get_generated_vcl_returns_none_on_empty_or_nondict():
-    """Empty content or a non-dict response → None (no crash)."""
     with patch("backend.core.fastly.client.fastly", return_value={"content": ""}):
         assert service.get_generated_vcl("svc-1", 1, "tkn") is None
     with patch("backend.core.fastly.client.fastly", return_value={}):
@@ -1264,7 +1231,7 @@ def test_ensure_condition_creates_when_absent():
     def _spy(method, path, payload=None, token=None, **kwargs):
         calls.append((method, path, payload))
         if method == "GET":
-            return []  # no existing
+            return []
         return {"id": "new"}
 
     with patch("backend.core.fastly.client.fastly", side_effect=_spy):
@@ -1284,13 +1251,12 @@ def test_ensure_condition_noops_when_statement_and_type_match():
 
     def _spy(method, path, payload=None, token=None, **kwargs):
         calls.append(method)
-        return [existing]  # GET returns the existing match
+        return [existing]
 
     with patch("backend.core.fastly.client.fastly", side_effect=_spy):
         out = service.ensure_condition("X", "S", "REQUEST", "svc-1", 5, "tkn")
 
     assert out == existing
-    # Only the GET happened; no POST/PUT
     assert calls.count("POST") == 0
     assert calls.count("PUT") == 0
 
@@ -1332,10 +1298,7 @@ def test_ensure_condition_url_encodes_condition_name():
         service.ensure_condition("Path / With % Spaces", "NEW", "REQ", "svc-1", 5, "tkn")
 
     put_path = next(c[1] for c in calls if c[0] == "PUT")
-    # ``/`` → %2F, space → %20, ``%`` → %25
     assert "Path%20%2F%20With%20%25%20Spaces" in put_path
-    # Crucially: no literal slash from the name leaks into the path
-    # (which would break the route)
     assert put_path.endswith("Path%20%2F%20With%20%25%20Spaces")
 
 
@@ -1441,7 +1404,6 @@ def test_ensure_vcl_snippet_creates_when_absent():
 
     methods = [c[0] for c in calls]
     assert "POST" in methods
-    # Payload must include the dynamic=0 flag (Fastly distinguishes static vs dynamic)
     post_payload = next(c[2] for c in calls if c[0] == "POST")
     assert post_payload["dynamic"] == 0
 
@@ -1503,7 +1465,6 @@ def test_ensure_vcl_snippet_updates_when_priority_changes():
 
 
 def test_ensure_vcl_snippet_url_encodes_snippet_name():
-    """Same URL-encoding requirement as ensure_condition."""
     existing = {"name": "edge / case", "type": "init", "content": "OLD", "priority": 100, "id": "x"}
     calls: list = []
 
@@ -1538,19 +1499,6 @@ def test_ensure_vcl_snippet_creates_on_get_failure():
     assert "POST" in calls
 
 
-# ── Merged from tests/core/test_realtime.py ──
-
-"""Realtime poller + transform unit tests.
-
-Covers:
-- transform_rt_response aggregation math
-- error_tick_payload shape
-- mock mode returns valid shape
-- poller lifecycle (start / suspend on no subscribers)
-- cursor advances between polls
-"""
-
-
 import asyncio
 
 import pytest
@@ -1558,7 +1506,6 @@ import pytest
 from backend.core.realtime import error_tick_payload, gap_tick_payload, transform_rt_response
 
 
-# ── Merged from tests/core/test_realtime_poller.py ──
 class TestTransformRtResponse:
     def test_basic_aggregation(self):
         rt = {
@@ -1809,7 +1756,6 @@ def _test_mock_rt_response() -> dict:
 
 
 def test_mock_rt_response_valid_shape():
-    """Sanity-check the shared test fixture used to fake RT responses below."""
     rt = _test_mock_rt_response()
     assert "Data" in rt
     assert "Timestamp" in rt
@@ -1821,13 +1767,6 @@ def test_mock_rt_response_valid_shape():
 
 
 def test_poller_fetch_without_credentials_skips_network(monkeypatch):
-    """No Fastly credentials configured -> short-circuit, never touch rt.fastly.com.
-
-    This is the real (non-mocked) behavior E2E relies on when a service has no
-    real Fastly API key/service id seeded: the poller must not retry against
-    the live API with garbage credentials (that caused a 403 retry storm that
-    cascaded into unrelated E2E page-load timeouts).
-    """
     import backend.core.realtime as poller_mod
     from backend import config as config_mod
 
@@ -1847,7 +1786,6 @@ def test_poller_fetch_without_credentials_skips_network(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_poller_starts_and_suspends(monkeypatch):
-    """Poller starts on ensure_polling, suspends after 2 idle cycles."""
     import backend.core.realtime as poller_mod
     from backend.core.realtime import RealtimeMetricsPublisher
 
@@ -1880,7 +1818,6 @@ async def test_poller_starts_and_suspends(monkeypatch):
 
 
 async def _drain(sub_iter):
-    """Consume published ticks until cancelled."""
     try:
         async for _ in sub_iter:
             pass
@@ -1890,7 +1827,6 @@ async def _drain(sub_iter):
 
 @pytest.mark.asyncio
 async def test_cursor_advances(monkeypatch):
-    """Cursor from RT response is used in subsequent polls."""
     import threading
 
     import backend.core.realtime as poller_mod
@@ -1917,8 +1853,6 @@ async def test_cursor_advances(monkeypatch):
 
     p = poller_mod.RealtimePoller()
 
-    # Keep a subscriber alive by draining ticks in the background so the
-    # poller thread doesn't suspend between polls.
     sub_iter = test_publisher.subscribe("test-svc")
     drain_task = asyncio.ensure_future(_drain(sub_iter))
     # Yield so the drain coroutine enters `async for` and registers the
@@ -1945,7 +1879,6 @@ async def test_cursor_advances(monkeypatch):
     assert cursors_seen[1] > 0
 
 
-# ── Merged from tests/core/test_realtime_transform.py ──
 FULL_AGG = {
     "requests": 1000,
     "hits": 800,
@@ -2026,29 +1959,24 @@ def test_new_fields_extracted():
     result = transform_rt_response(RT_RESPONSE)
     d = result["data"]
 
-    # P4: Byte-Hit-Ratio
     assert d["origin_offload"] == 0.85
 
-    # P1: Cache Path Latency (s → ms)
     assert d["hit_latency_ms"] == 1.0
     assert d["miss_latency_ms"] == 150.0
     assert d["pass_latency_ms"] == 80.0
 
-    # T1: Protocol Adoption — raw counts
     assert d["http2"] == 600
     assert d["http3"] == 300
     assert d["ipv6"] == 150
     assert d["tls_v12"] == 200
     assert d["tls_v13"] == 800
 
-    # T1: Protocol Adoption — percentages
     assert d["h2_pct"] == 60.0
     assert d["h3_pct"] == 30.0
     assert d["ipv6_pct"] == 15.0
     assert d["tls12_pct"] == 20.0
     assert d["tls13_pct"] == 80.0
 
-    # S1: DDoS Mitigation
     assert d["ddos_action_blackhole"] == 2
     assert d["ddos_action_tarpit"] == 1
     assert d["ddos_action_close"] == 3
@@ -2056,31 +1984,26 @@ def test_new_fields_extracted():
     assert d["ddos_detect"] == 10
     assert d["ddos_mitigate"] == 6
 
-    # S3: Individual Status Codes
     assert d["status_detail"]["200"] == 850
     assert d["status_detail"]["204"] == 50
     assert d["status_detail"]["301"] == 20
     assert d["status_detail"]["404"] == 5
     assert d["status_detail"]["503"] == 4
 
-    # P3: Object Size Distribution
     assert d["object_size_distribution"]["1k"] == 100
     assert d["object_size_distribution"]["10k"] == 300
     assert d["object_size_distribution"]["100k"] == 250
     assert d["object_size_distribution"]["1g"] == 5
 
-    # O1: Origin Fetch Detail
     assert d["origin_fetches"] == 160
     assert d["origin_revalidations"] == 40
     assert d["origin_cache_fetches"] == 20
 
-    # O2: Shield Efficiency
     assert d["shield_hit_requests"] == 180
     assert d["shield_miss_requests"] == 20
     assert d["shield_revalidations"] == 10
     assert d["shield_fetch_body_bytes"] == 500000
 
-    # T3: Request Collapse
     assert d["request_collapse_usable"] == 50
     assert d["request_collapse_unusable"] == 5
 
@@ -2295,7 +2218,6 @@ def test_multi_second_aggregation():
     result = transform_rt_response(rt)
     d = result["data"]
 
-    # Count fields are SUMMED
     assert d["http2"] == 1000
     assert d["http3"] == 500
     assert d["ipv6"] == 300
@@ -2317,25 +2239,20 @@ def test_multi_second_aggregation():
     assert d["request_collapse_usable"] == 70
     assert d["request_collapse_unusable"] == 10
 
-    # Status detail summed
     assert d["status_detail"]["200"] == 1550
     assert d["status_detail"]["404"] == 15
 
-    # Object size distribution summed
     assert d["object_size_distribution"]["1k"] == 150
     assert d["object_size_distribution"]["10k"] == 500
 
-    # Latency fields are AVERAGED (sum / n * 1000)
-    assert d["hit_latency_ms"] == round((0.002 + 0.004) / 2 * 1000, 2)  # 3.0
-    assert d["miss_latency_ms"] == round((0.10 + 0.20) / 2 * 1000, 2)  # 150.0
-    assert d["pass_latency_ms"] == round((0.06 + 0.10) / 2 * 1000, 2)  # 80.0
+    assert d["hit_latency_ms"] == round((0.002 + 0.004) / 2 * 1000, 2)
+    assert d["miss_latency_ms"] == round((0.10 + 0.20) / 2 * 1000, 2)
+    assert d["pass_latency_ms"] == round((0.06 + 0.10) / 2 * 1000, 2)
 
-    # Origin offload averaged
-    assert d["origin_offload"] == round((0.90 + 0.80) / 2, 4)  # 0.85
+    assert d["origin_offload"] == round((0.90 + 0.80) / 2, 4)
 
-    # Percentages computed from totals (total_requests = 2000)
-    assert d["h2_pct"] == 50.0  # 1000/2000 * 100
-    assert d["h3_pct"] == 25.0  # 500/2000 * 100
-    assert d["ipv6_pct"] == 15.0  # 300/2000 * 100
-    assert d["tls12_pct"] == 25.0  # 500/2000 * 100
-    assert d["tls13_pct"] == 75.0  # 1500/2000 * 100
+    assert d["h2_pct"] == 50.0
+    assert d["h3_pct"] == 25.0
+    assert d["ipv6_pct"] == 15.0
+    assert d["tls12_pct"] == 25.0
+    assert d["tls13_pct"] == 75.0

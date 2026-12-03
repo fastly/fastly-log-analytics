@@ -1,5 +1,3 @@
-"""Core security & authorized feature coverage across High-Scale and Cloud."""
-
 from __future__ import annotations
 
 import json
@@ -94,11 +92,6 @@ sub vcl_recv {
     return "\n\n".join(blocks) + "\n"
 
 
-# ============================================================================
-# Edge/Proxy Trust, Loopback Admin, mTLS Admin Gateway & /metrics (6)
-# ============================================================================
-
-
 def test_f1_raw_loopback_peer_without_proxy_headers_is_admin() -> None:
     client = make_client("127.0.0.1")
     r_boot = client.get("/api/bootstrap")
@@ -119,7 +112,6 @@ def test_f1_mtls_admin_gateway_token_grants_admin_and_blocks_missing(
     monkeypatch.setenv("ADMIN_GATEWAY_REQUIRED", "1")
     monkeypatch.setenv("ADMIN_GATEWAY_SECRET", gw_secret)
 
-    # Pod peer without gateway token is blocked
     denied = make_client("10.244.1.15").get("/api/admin/queries")
     assert denied.status_code in {401, 403}
 
@@ -214,11 +206,6 @@ def test_f1_authorized_same_origin_web_vitals_post_succeeds() -> None:
     assert resp.status_code in {200, 204}
 
 
-# ============================================================================
-# Share Lifecycle, Sanitized Analyst Bootstrap & Live Control Room (6)
-# ============================================================================
-
-
 def test_f2_active_share_passcode_login_and_session_validation() -> None:
     bundle = provision_analyst_session(
         service_ids=["svc-a"],
@@ -252,7 +239,6 @@ def test_f2_share_claim_token_flow_issues_scoped_session() -> None:
     assert resp.json()["ok"] is True
     assert resp.json()["email"] == bundle.email
 
-    # One-time claim token cannot be replayed
     replay = client.post(f"/api/share/claim/{raw_token}", headers=bundle.headers(), json={})
     assert replay.status_code == 404
 
@@ -334,11 +320,6 @@ def test_f2_open_window_analyst_permitted_on_live_sse_streams(
         cookies=bundle.cookies(),
     )
     assert status_err == 200
-
-
-# ============================================================================
-# Multi-Service Scoping, mask_ips, Harness SQL, Downloads & CSV (7)
-# ============================================================================
 
 
 def test_f3_admin_vs_unmasked_analyst_vs_masked_analyst_ip_scoping(
@@ -439,9 +420,7 @@ def test_f3_harness_canonical_req_id_and_all_five_fla_target_sql_queries(
         headers={"X-Fastly-Service-Id": "svc-a", "X-FLA-Harness": "e2e-harness"},
     )
     harness_queries = [
-        # Canonical request-tracking query over logs dataset
         "SELECT req_id, count() AS n FROM logs WHERE timestamp >= '2026-06-12T00:00:00Z' AND req_id LIKE 'lt-%' GROUP BY req_id",
-        # 1. observed_breakdown_sql (UNION ALL + formatDateTime)
         (
             "SELECT custom_fields['lt_run_id'] AS lt_rid, 'status' AS lt_dim, custom_fields['status'] AS lt_key, count() AS lt_n "
             "FROM logs WHERE custom_fields['lt_run_id'] IN ('lt-run-1') AND timestamp >= '2026-06-12T00:00:00Z' GROUP BY lt_rid, lt_key "
@@ -450,26 +429,22 @@ def test_f3_harness_canonical_req_id_and_all_five_fla_target_sql_queries(
             "formatDateTime(toStartOfMinute(timestamp), '%Y-%m-%dT%H:%i:00Z') AS lt_key, count() AS lt_n "
             "FROM logs WHERE custom_fields['lt_run_id'] IN ('lt-run-1') AND timestamp >= '2026-06-12T00:00:00Z' GROUP BY lt_rid, lt_key"
         ),
-        # 2. request_id_stats_sql (uniqExact + countIf)
         (
             "SELECT '1' AS lt_nonce, custom_fields['lt_run_id'] AS lt_rid, count() AS lt_rows, "
             "uniqExact(custom_fields['lt_request_id']) AS lt_unique, "
             "countIf(custom_fields['lt_request_id'] = '') AS lt_blank "
             "FROM logs WHERE custom_fields['lt_run_id'] IN ('lt-run-1') AND timestamp >= '2026-06-12T00:00:00Z' GROUP BY lt_rid"
         ),
-        # 3. out_of_run_rows_sql
         (
             "SELECT custom_fields['lt_run_id'] AS lt_rid, count() AS lt_n FROM logs "
             "WHERE timestamp >= '2026-06-12T00:00:00Z' AND custom_fields['lt_run_id'] != 'lt-run-1' GROUP BY lt_rid"
         ),
-        # 4. request_ids_page_sql
         (
             "SELECT custom_fields['lt_request_id'] AS lt_req, count() AS lt_n, "
             "min(custom_fields['status']) AS lt_smin, max(custom_fields['status']) AS lt_smax, min(custom_fields['pop']) AS lt_pop "
             "FROM logs WHERE custom_fields['lt_run_id'] = 'lt-run-1' AND timestamp >= '2026-06-12T00:00:00Z' "
             "AND custom_fields['lt_request_id'] > '' GROUP BY lt_req ORDER BY lt_req LIMIT 5000"
         ),
-        # 5. blank_ids_sql
         (
             "SELECT count() AS lt_n FROM logs WHERE custom_fields['lt_run_id'] = 'lt-run-1' "
             "AND timestamp >= '2026-06-12T00:00:00Z' AND custom_fields['lt_request_id'] = ''"
@@ -544,11 +519,6 @@ def test_f3_authorized_saved_views_roundtrip_for_admin_and_unmasked_analyst() ->
     assert r_views.status_code == 200
     names = {v["name"] for v in r_views.json()}
     assert {"Status 5xx", "VIP Client IP"}.issubset(names)
-
-
-# ============================================================================
-# High-Scale Fastly/VCL, CDN secret_key/secret, RUM & Domain Check (6)
-# ============================================================================
 
 
 def test_f4_load_vcl_lints_and_authorizes_secret_key_stripping_header_upstream() -> None:
@@ -705,11 +675,6 @@ def test_f4_session_scorer_backend_tls_config_enforces_ssl_check_cert() -> None:
     assert scorer.override_host == "scorer.edgecompute.app"
 
 
-# ============================================================================
-# compute/cloud Front VCL, Crons, flp_cdn Refresh & Capture RUM (6)
-# ============================================================================
-
-
 def test_f5_cloud_front_vcl_lints_and_serves_unauth_version_and_root(
     cloud_server: CloudTestServer,
 ) -> None:
@@ -833,9 +798,8 @@ def test_f5_cloud_front_vcl_expired_or_missing_flp_cdn_falls_through_cleanly_wit
         cdn_key=DEFAULT_CDN_KEY,
         sid=FIXTURE_22_SID,
         role="analyst",
-        exp=1700000000,  # naturally expired in the past
+        exp=1700000000,
     )
-    # 25 consecutive expired-cookie AND 25 consecutive missing-flp_cdn requests must ALL pass through to /api/file without penaltybox 429
     expired_calls = "\n  ".join(
         [
             """testing.inject_variable("req.restarts", 0);
@@ -924,11 +888,6 @@ sub test_cloud_rum_js_miss_signs {
 """
     res = run_falco_test(main_vcl, test_vcl)
     assert res.returncode == 0, f"Cloud capture RUM test failed:\n{res.stdout}\n{res.stderr}"
-
-
-# ============================================================================
-# compute/cloud RBAC, /api/views, Admin/Logs Pages & Validators (6)
-# ============================================================================
 
 
 def test_f6_cloud_admin_harness_flow_views_crud_and_audit_logs(

@@ -16,8 +16,6 @@ from backend.models.common.base import (
     resolve_legacy_range_shorthand,
 )
 
-# ── High-Scale Models (folded from high_scale.py) ─────────────────────────────
-
 
 class HighScaleRequestFactRequest(BaseModel):
     start_time: str | None = None
@@ -67,8 +65,6 @@ class HighScaleRequestFactResponse(BaseResponse):
     metadata: QueryResponseMetadataResponse
     next_cursor: str | None
 
-
-# ── Admin Status Models (folded from admin_status.py) ─────────────────────────
 
 Reference = Annotated[str, Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_-]+$")]
 

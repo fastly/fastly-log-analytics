@@ -34,7 +34,7 @@ struct Cursor {
     /// `summary` for `view=summary` pages, whose `token` is a LIST `start-after` key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     view: Option<String>,
-    /// LIST `start-after` key a raw listing of an uncompacted dataset resumes from.
+    /// LIST `start-after` key an hour-listed dataset (`hour_files`) resumes from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     after: Option<String>,
     /// The table folder (one of `RUM_TABLES`) a `rum` listing is reading.
@@ -606,10 +606,10 @@ pub fn files<R: Runtime>(runtime: &R, service: &Service, query: &str, started: I
     Ok(json!({"files": files, "next_cursor": next_cursor, "complete": complete}))
 }
 
-/// `files` for a dataset without compacts, listed hour by hour so that closed hours of the
-/// request dataset come from Core Cache. Pages end at an hour boundary unless one hour alone
-/// overflows a page; `cache` tells browsers which hours they may keep, and under which
-/// generation.
+/// `files` for hour-partitioned datasets (`request` without a v2 catalog and `rum`), listed hour by
+/// hour resolving hour-level `compact=` files so closed hours of the request dataset come from Core
+/// Cache. Pages end at an hour boundary unless one hour alone overflows a page; `cache` tells
+/// browsers which hours they may keep, and under which generation.
 fn hour_files<R: Runtime>(
     store: &Store<'_, R>,
     (root, dataset, table): (&str, &str, Option<&str>),

@@ -164,7 +164,6 @@ pub fn validate_custom_condition(condition: &str) -> Result<(), String> {
     if trimmed.is_empty() {
         return Ok(());
     }
-    // Check for req.url or req.url.path predicate
     if contains_req_url_predicate(trimmed) {
         return Err(
             "A condition on req.url / req.url.path cannot work here: it is AND-ed onto req.url.path == \"/rum-beacon\", so the path is always \"/rum-beacon\". Such a condition is either a no-op or silently disables all RUM logging. To exclude beacons by page URL, filter in the tracker — the page URL is in the beacon's POST body, which VCL cannot read.".into()

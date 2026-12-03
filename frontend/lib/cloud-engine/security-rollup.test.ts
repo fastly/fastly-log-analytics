@@ -38,7 +38,6 @@ const START = new Date(T0).toISOString();
 const END = new Date(T1).toISOString();
 const PATH = "/api/security/aggregates";
 
-/** The Rust-written dashboard fixture: raw windows (with `ip` and `is_ipv6`), their summaries and bundles. */
 const RUST = loadSummaryFixtures("../dashboard/__fixtures__/summaries");
 const RUST_RAW = RUST.files("raw");
 const RUST_WINDOWS = RUST.files("window");
@@ -56,7 +55,6 @@ type Row = {
   waf: string | null;
 };
 
-/** Values with distinct totals (no ties in a ranking), spread over the rows by a fixed permutation. */
 function spread<T>(counts: [T, number][], n: number): T[] {
   const list = counts.flatMap(([value, count]) => Array<T>(count).fill(value));
   expect(list).toHaveLength(n);
@@ -123,9 +121,7 @@ const headerBin = (b: number) =>
 
 type SummaryOptions = {
   stepMs?: number;
-  /** Keep only the top K values of each `all_fields` field, flagging the cut fields. */
   topK?: number;
-  /** Extra `field_totals` rows, as for custom columns. */
   customFields?: string[];
   binsCut?: boolean;
 };
@@ -218,12 +214,10 @@ async function rollupOf(list: ManifestFile[], buffers = SYNTH): Promise<Security
   return { files, dataFromMs: T0, dataThroughMs: T1 };
 }
 
-/** The sections the `all_fields`, `bins` and `time_series` rows answer, which these synthetic summaries carry. */
 const SECTIONS: SecuritySectionName[] = [
   "ngwaf_verified_bots", "ngwaf_verified_bots_ts", "tls_fingerprints", "fingerprint_coverage", "req_size_dist",
   "ipv6_adoption", "proxy_dist", "conn_reuse_dist", "verified_bots_ts",
 ];
-/** The sections the Rust-written `header_ip`, `bot_ua`, `proxy` rows and the `ua` and `_ref_stem` fields answer. */
 const ROW_SECTIONS: SecuritySectionName[] = ["top_ips_header", "wellknown_bots", "bot_efficiency", "top_bots", "proxies"];
 const body = (extra: Record<string, unknown> = {}) => ({ start_time: START, end_time: END, sections: SECTIONS, ...extra });
 
@@ -345,7 +339,6 @@ describe("securityAggregatesFromRollup", () => {
     const sections = SECTIONS.filter((s) => s !== "tls_fingerprints" && s !== "fingerprint_coverage");
     expect((await securityAggregatesFromRollup(rollup, body({ sections })))?.rollup.lower_bound)
       .toEqual(["req_size_dist", "conn_reuse_dist", "proxy_dist"]);
-    // tls_ciphers_sha keeps '' among its top 3 when '' is common enough.
     const rows = WINDOW_ROWS[0].map((r, i) => ({ ...r, tls: i % 3 === 0 ? "" : r.tls }));
     const keptEmpty = await rollupOf([RUST_WINDOWS[0]], { [RUST_WINDOWS[0].key]: summaryParquet(rows, { topK: 3 }) });
     expect((await securityAggregatesFromRollup(keptEmpty, body({ sections: ["tls_fingerprints"] })))?.rollup.lower_bound)
@@ -448,7 +441,6 @@ describe("securityFromRollup", () => {
   });
 });
 
-/** Rust-written summaries of rows with user agents, referers, header sizes, RTT minimums, JA3/JA4 and countries. */
 const SV = loadSummaryFixtures("security-value-summaries");
 const SV_RAW = SV.files("raw");
 const SV_LISTS: [string, ManifestFile[]][] = [
@@ -459,7 +451,6 @@ const SV_LISTS: [string, ManifestFile[]][] = [
 
 type Summary = SecurityRollup["files"][number]["summary"];
 
-/** The rollup with its first file's totals and group sets copied and patched. */
 function patchFirst(rollup: SecurityRollup, patch: (summary: Summary) => void): SecurityRollup {
   return {
     ...rollup,
@@ -476,7 +467,6 @@ function patchFirst(rollup: SecurityRollup, patch: (summary: Summary) => void): 
 const byKey = <T>(rows: T[] | undefined, key: (row: T) => string) =>
   [...rows ?? []].sort((a, b) => (key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0));
 
-/** Rows ordered by value, so ties a raw `ORDER BY ... LIMIT` breaks arbitrarily compare equal. */
 function rowSections(out: SecurityAggregatesResponse) {
   return {
     wellknown_bots: byKey(out.wellknown_bots, (r) => r.id),
@@ -489,12 +479,10 @@ function rowSections(out: SecurityAggregatesResponse) {
     distance_mismatches_count: out.distance_mismatches_count,
     traffic_quality: byKey(out.traffic_quality, (r) => r.label),
     suspicious_isps: byKey(out.suspicious_isps, (r) => `${r.isp}|${r.asn}`),
-    // Clients past the first 100 by risk then distance are cut, so ties there keep either row.
     active_clients: (out.active_clients ?? []).map((r) => `${r.risk_level}|${r.distance_km}`).sort(),
   };
 }
 
-/** The top header IPs agree on their sizes, and on the IPs above the last (possibly tied) size. */
 function expectTopIps(got: SecurityAggregatesResponse["top_ips_header"], want: SecurityAggregatesResponse["top_ips_header"]) {
   expect(got!.map((r) => r.max_header)).toEqual(want!.map((r) => r.max_header));
   const last = want!.at(-1)!.max_header;
@@ -526,7 +514,6 @@ describe("security row sections vs raw DuckDB over the same rows", () => {
       const got = (await securityAggregatesFromRollup(await rollupOf(list, SV.buffers), body({ sections: ROW_SECTIONS })))!;
       expect(got, label).not.toBeNull();
       expectTopIps(got.top_ips_header, want.top_ips_header);
-      // A day bundle keeps 300 of the RTT rows; raw reads 5,000 of them, here every one.
       const { active_proxies_count: _a, tunnel_requests_count: _t, distance_mismatches_count: _d, traffic_quality: _q,
         suspicious_isps: _s, active_clients: _c, ...counts } = rowSections(got);
       const { active_proxies_count: _A, tunnel_requests_count: _T, distance_mismatches_count: _D, traffic_quality: _Q,
@@ -619,7 +606,6 @@ describe("security row sections vs raw DuckDB over the same rows", () => {
 
 describe("threat intel from summaries", () => {
   let want: Awaited<ReturnType<typeof executeSecurityThreatIntel>>;
-  /** Each fingerprint's countries with the most requests, any of which `MODE` may pick. */
   const modes = new Map<string, string[]>();
   beforeAll(async () => {
     want = await withRaw(SV.buffers, SV_RAW, async (read) => {
@@ -635,7 +621,6 @@ describe("threat intel from summaries", () => {
     });
   }, 60_000);
 
-  /** Rows by fingerprint, each country checked against the tied modes and then dropped. */
   const sorted = (rows: typeof want.data) => byKey(rows, (r) => r.tls_fingerprint).map(({ top_country, ...rest }) => {
     expect(modes.get(rest.tls_fingerprint) ?? ["Unknown"], rest.tls_fingerprint).toContain(top_country);
     return rest;
@@ -705,7 +690,6 @@ describe("securityFromRollup on projected summaries", () => {
   afterAll(() => Object.assign(summaryProjectionLimits, LIMITS));
 
   const NO_TLS = SECTIONS.filter((section) => section !== "tls_fingerprints");
-  // One window's bins cut to their top K, so `dim_totals` is read.
   const CUT = { ...SYNTH, [RUST_WINDOWS[0].key]: summaryParquet(WINDOW_ROWS[0], { binsCut: true }) };
   type Listing = { listed: ManifestFile[]; buffers: Record<string, ArrayBuffer> };
   const listing = async (list: ManifestFile[], layout: boolean, buffers = CUT): Promise<Listing> => {
@@ -780,7 +764,6 @@ describe("securityFromRollup on projected summaries", () => {
         expect(got.value).toEqual(whole.value);
         unchanged.push(name);
       } catch {
-        // Changed, as it must.
       }
     }
     expect(unchanged).toEqual([]);
@@ -824,7 +807,6 @@ describe("securityFromRollup on projected summaries", () => {
       },
     };
 
-    // 1. Populate decoded RAM, then clearDashboardData() must evict decoded RAM so replay re-fetches:
     const initial = await secMod.querySecurityRollup(tracked, {
       fromMs: T0,
       toMs: T1,
@@ -884,7 +866,6 @@ describe("securityFromRollup on projected summaries", () => {
   });
 
   it("rolls up unsummarized residual raw files alongside summaries with full parity", async () => {
-    // Drop the summary for the last raw window so active/fresh traffic sits in a raw residual file.
     const partialSummaries = RUST_WINDOWS.slice(0, -1);
     const partialSource = fixtureSource(
       [fixturePage(RUST_RAW)],

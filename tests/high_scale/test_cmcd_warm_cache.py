@@ -1,5 +1,3 @@
-"""Warm-cache, minute-bucketing, invalidation, and query-consolidation tests for High-Scale CMCD."""
-
 from __future__ import annotations
 
 from types import SimpleNamespace
@@ -190,23 +188,19 @@ def test_cmcd_warm_reload_hits_cache_when_window_shifts_within_same_minute() -> 
     assert first["_response_cache"]["state"] == "miss"
     assert first["_response_cache"]["ttl_seconds"] == 60.0
 
-    # Warm reload 37s later within the same minute bucket must hit cache with 0 ClickHouse queries
     warm = cmcd_aggregates(svc_a, req, "2026-09-14T10:00:42Z", "2026-09-14T10:20:42Z", ALL_SECTIONS, False)
     assert warm["_response_cache"]["state"] == "hit"
     assert warm["is_cached"] is True
     assert len(client.calls) == first_calls
 
-    # Different minute window must miss
     next_min = cmcd_aggregates(svc_a, req, "2026-09-14T10:01:05Z", "2026-09-14T10:21:05Z", ALL_SECTIONS, False)
     assert next_min["_response_cache"]["state"] == "miss"
     assert len(client.calls) == first_calls * 2
 
-    # Different service must miss (service isolation)
     other_svc = cmcd_aggregates(svc_b, req, "2026-09-14T10:00:05Z", "2026-09-14T10:20:05Z", ALL_SECTIONS, False)
     assert other_svc["_response_cache"]["state"] == "miss"
     assert len(client.calls) == first_calls * 3
 
-    # Invalidating svc-a must force recomputation for svc-a while preserving svc-b
     invalidate_service_cache("svc-a")
     after_inv = cmcd_aggregates(svc_a, req, "2026-09-14T10:00:42Z", "2026-09-14T10:20:42Z", ALL_SECTIONS, False)
     assert after_inv["_response_cache"]["state"] == "miss"

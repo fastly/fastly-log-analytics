@@ -1,13 +1,13 @@
-//! HyperLogLog++ distinct counts for summaries: precision 12, sparse below
-//! [`SPARSE_MAX`] entries (precision 25, near-exact) and dense above, md5 hash as in fla
-//! `backend/utils/hll.py`.
+//! Distinct-count sketches for summaries: HyperLogLog++ (`VERSION = 2`) and UltraLogLog
+//! (`VERSION_ULL = 3`) at precision 12, sparse below [`SPARSE_MAX`] entries (precision 25,
+//! near-exact) and dense above, md5 hash as in fla `backend/utils/hll.py`.
 //!
 //! A sparse entry is `idx25 << 6 | r`, where `idx25` is the hash's top 25 bits and `r` the rank
-//! of its low 39 bits (1..=39). It converts to exactly the dense register a direct insert would
-//! set, so merging is order-independent and gives the same bytes whichever path a value took.
+//! of its low 39 bits (1..=39). It converts to the exact dense register a direct insert would
+//! set, so merging within a version is order-independent.
 //!
-//! Blob: `[2, 12, 0, varint n, varint entry deltas...]` (sparse) or `[2, 12, 1, 4096 registers]`
-//! (dense). `frontend/lib/cloud-engine/dashboard/hll.ts` reads and writes the same bytes.
+//! Blob: `[ver, 12, 0, varint n, varint entry deltas...]` (sparse) or `[ver, 12, 1, 4096 registers]`
+//! (dense) for `ver` in `{2, 3}`. `frontend/lib/cloud-engine/dashboard/hll.ts` reads and writes the same bytes.
 
 use md5::{Digest, Md5};
 

@@ -1,5 +1,3 @@
-"""Regression tests for Opt 15 ClickHouse slow-query and CPU optimizations."""
-
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta

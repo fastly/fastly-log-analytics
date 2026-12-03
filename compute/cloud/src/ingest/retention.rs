@@ -1078,8 +1078,8 @@ impl std::fmt::Display for StorageReconcileError {
 impl std::error::Error for StorageReconcileError {}
 
 /// Advances a requested reconcile by as many LIST pages as the budget allows, then persists the
-/// cursor once. Returns `None` when nothing was requested; the report carries the
-/// snapshot once the last dataset is listed, and the state record is removed.
+/// cursor once. Returns `None` when nothing was requested; once the last dataset is listed, stamps
+/// `completed_at` onto `storage:reconcile` (kept for the 6-hour schedule) and returns the snapshot.
 pub fn storage_reconcile_step<R: Runtime>(
     store: &Store<'_, R>,
     reserve: u32,
@@ -1198,7 +1198,7 @@ pub fn storage_reconcile_step<R: Runtime>(
             "requested_at": state.requested_at,
             "completed_at": runtime.now(),
         }));
-        // Kept, not deleted: the completed record is what the hourly schedule reads. No cursor
+        // Kept, not deleted: the completed record is what the 6-hour schedule reads. No cursor
         // was written in this step, so the generation read at its start is still current.
         state.completed_at = Some(runtime.now());
         state.token = None;

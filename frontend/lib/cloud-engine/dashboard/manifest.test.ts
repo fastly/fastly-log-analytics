@@ -47,7 +47,6 @@ function fakeManifestCacheStorage() {
   return { cache, entries, storage };
 }
 
-/** Serves every listed file overlapping the query, with the server's cache hint. */
 function server(state: {
   files: ManifestFile[];
   gen: number;
@@ -349,7 +348,6 @@ describe("closed-hour manifest cache", () => {
     const releases: Array<() => void> = [];
     const starts: Array<() => void> = [];
     const scope = '["overlapping-resync","service"]';
-    // Gates the raw listing's snapshot; its summaries twin deletes at once.
     cache.delete = vi.fn((url: string) =>
       decodeURIComponent(url).includes(',true]')
         ? Promise.resolve(true)
@@ -959,7 +957,6 @@ describe("closed-hour manifest cache", () => {
     );
     expect(calls).toEqual([iso(T0 + 3 * H)]);
     expect(second.complete).toBe(true);
-    // The minute-0 file left the sliding range; everything else is kept.
     expect(keys(second.files)).toEqual(keys(state.files.slice(1)));
   });
 
@@ -1043,7 +1040,6 @@ describe("closed-hour manifest cache", () => {
       first,
     );
     expect(calls).toEqual([]);
-    // A different range or a snapshot past the window lists again.
     await fetchManifest(fetchJson, iso(T0 + 60_000), iso(T0 + 5 * H + 60_000));
     expect(calls).toEqual([iso(T0 + 3 * H)]);
     calls.length = 0;
@@ -1114,9 +1110,7 @@ describe("closed-hour manifest cache", () => {
 
     // Start an initial store invalidation whose CacheStorage.delete is still in-flight.
     clearManifestCache();
-    // User A starts fetchManifest while pendingStoreInvalidation is active.
     const userAPromise = fetchManifest(fetchJson, iso(T0), iso(T0 + H));
-    // Before CacheStorage.delete finishes, User A signs out / switches to User B.
     activeScope = '["https://origin","user-b","svc-a"]';
     clearManifestCache();
     releaseDelete();
@@ -1251,8 +1245,6 @@ describe("closed-hour manifest cache", () => {
     expect(narrowed16h.catalogGeneration).toBe(9642);
     expect(calls).toHaveLength(1);
 
-    // After the reuse window expires, the saved snapshot must still cover the
-    // full 24h range rather than having been shrunk to 16h.
     vi.setSystemTime(Date.now() + SNAPSHOT_REUSE_MS);
     await fetchManifest(
       fetchJson,
@@ -1296,7 +1288,6 @@ describe("closed-hour manifest cache", () => {
       { manifestCacheScope: () => '["serialized-scans","service"]' },
     );
 
-    // Scan 1 lists 24h.
     await fetchManifest(
       fetchJson,
       iso(T0),
@@ -1307,8 +1298,6 @@ describe("closed-hour manifest cache", () => {
     );
     expect(calls).toHaveLength(1);
 
-    // Scan 1 takes 4 seconds to download projected Parquet files and run DuckDB SQL;
-    // Scan 2 then starts on analyticalQueue for the same 24h range and narrows to 16h.
     vi.setSystemTime(Date.now() + 4_000);
     const scan2Full = await fetchManifest(
       fetchJson,
@@ -1330,7 +1319,6 @@ describe("closed-hour manifest cache", () => {
     expect(keys(scan2Full.files)).toEqual(keys([f1, f2]));
     expect(keys(scan2Narrowed.files)).toEqual(keys([f2]));
 
-    // A commit notification still invalidates the cached manifest immediately.
     observeManifestCommit(fetchJson, { type: "commit", generation: 9643 });
     await fetchManifest(
       fetchJson,
@@ -1438,11 +1426,9 @@ describe("closed-hour manifest cache", () => {
       { manifestCacheScope: () => scope },
     );
 
-    // 1. /insights queries today, then yesterday (baseline) at the same generation.
     await fetchManifest(fetchJson, iso(todayFrom), iso(todayTo), undefined, undefined, undefined, true);
     await fetchManifest(fetchJson, iso(yesterdayFrom), iso(yesterdayTo), undefined, undefined, undefined, true);
 
-    // 2. Navigate to /network (fresh module load) and query today + 60s.
     vi.resetModules();
     const { fetchManifest: fetchAfterNav } = await import("./manifest");
     calls.length = 0;
@@ -1513,7 +1499,6 @@ describe("closed-hour manifest cache", () => {
       { manifestCacheScope: () => scope },
     );
 
-    // Worker lists with summaries=true and persists to CacheStorage.
     await fetchManifest(fetchJson, iso(T0), iso(T0 + 24 * H), undefined, undefined, undefined, true);
     expect(calls).toHaveLength(1);
 
@@ -1574,7 +1559,6 @@ describe("forked catalog listing", () => {
     vi.unstubAllGlobals();
   });
 
-  /** A server that forks the first request into `chains`, each a list of pages of files. */
   function forkingServer(chains: ManifestFile[][][], generation = (_fork: number) => 5) {
     const started: string[] = [];
     let release!: () => void;
@@ -1589,7 +1573,6 @@ describe("forked catalog listing", () => {
           forks: chains.map((_, i) => `fork-${i}-0`), catalog_generation: 5,
         };
       }
-      // No fork page answers until every fork has been requested.
       if (started.filter((s) => s.endsWith("-0")).length === chains.length) release();
       await gate;
       signal?.throwIfAborted();
@@ -1686,7 +1669,6 @@ describe("forked catalog listing", () => {
       fetchManifest(fetchJson, iso(T0), iso(T0 + 24 * H)),
       fetchManifest(fetchJson, iso(T0 + 8 * H), iso(T0 + 24 * H)),
     ]);
-    // 1 setup + 3 forks (chain 0 has 2 pages) = 5 HTTP requests shared across all 3 callers.
     expect(started).toHaveLength(5);
     expect(keys(full.files)).toEqual(keys(chains.flat(2)));
     expect(keys(raw.files)).toEqual(keys(chains.flat(2)));
@@ -1710,11 +1692,9 @@ describe("forked catalog listing", () => {
       { manifestCacheScope: () => "disjoint-fork-scope" },
     );
 
-    // Seed a saved snapshot for [T0 + 48h, T0 + 49h].
     await fetchManifest(fetchJson, iso(T0 + 48 * H), iso(T0 + 49 * H));
     calls.length = 0;
 
-    // Query a completely disjoint earlier range [T0, T0 + 17h].
     await fetchManifest(fetchJson, iso(T0), iso(T0 + 17 * H));
     expect(calls).toHaveLength(1);
     expect(calls[0].has("since_generation")).toBe(false);
@@ -1777,7 +1757,6 @@ describe("forked catalog listing", () => {
     await fetchManifest(fetchJson, iso(T0), iso(closedHour), undefined, undefined, "summary");
     expect(calls.filter((p) => p.get("view") === "summary")).toHaveLength(2);
 
-    // Two disjoint raw windows persisted across module reload both delta-sync.
     await fetchManifest(fetchJson, gapAFrom, gapATo);
     await fetchManifest(fetchJson, gapBFrom, gapBTo);
     vi.resetModules();
@@ -1817,15 +1796,12 @@ describe("forked catalog listing", () => {
       { manifestCacheScope: () => "wide-strip-fork-scope" },
     );
 
-    // Seed a narrow 12h raw gap snapshot inside an 8d baseline range.
     await fetchManifest(fetchJson, iso(T0 + 10 * H), iso(T0 + 22 * H));
-    // Also verify a small <= 6h sliding-window shift still uses delta pagination.
     calls.length = 0;
     await fetchManifest(fetchJson, iso(T0 + 12 * H), iso(T0 + 24 * H));
     expect(calls).toHaveLength(1);
     expect(calls[0].get("since_generation")).toBe("30");
 
-    // Expanding to the full 8d (192h) window leaves > 6h uncovered, so it must fork instead of sequential delta.
     calls.length = 0;
     await fetchManifest(fetchJson, iso(T0), iso(T0 + 192 * H));
     expect(calls).toHaveLength(1);

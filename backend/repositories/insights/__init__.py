@@ -56,7 +56,6 @@ class InsightsRegistry:
         return self._definitions.get(insight_id)
 
 
-# Singleton registry instance
 registry: InsightsRegistry = InsightsRegistry()
 
 # Side-effect import: registers all insight definitions with the singleton registry
@@ -81,7 +80,7 @@ from .shaping import (  # noqa: E402
     shape_insight_card_from_rows,
 )
 
-INSIGHTS_CACHE_TTL = 300  # seconds
+INSIGHTS_CACHE_TTL = 300
 _insights_cache: _BoundedTTLCache = _BoundedTTLCache(maxsize=500, ttl_seconds=INSIGHTS_CACHE_TTL)
 _insights_cache_lock = threading.Lock()
 

@@ -14,7 +14,6 @@ import { fixtureSource } from "./dashboard/test-fixtures";
 const HOUR = 3_600_000;
 const T0 = FIXTURE_START * 1000;
 const T1 = T0 + 2 * HOUR;
-// Origin rows: HIT/MISS/PASS/HIT-STALE, TTFB nulls that fall back to elapsed. Dashboard rows: lower-case and empty cache.
 const FIXTURES = {
   origin: loadSummaryFixtures("origin-summaries"),
   dashboard: loadSummaryFixtures("../dashboard/__fixtures__/summaries"),
@@ -33,12 +32,10 @@ const body = (extra: Record<string, unknown> = {}) => ({
   ...extra,
 });
 
-// Ties in request counts keep the input's group order, which neither side fixes.
 const canonical = (out: Record<string, unknown>) => Object.fromEntries(Object.entries(out).map(([key, value]) =>
   [key, Array.isArray(value) ? [...value].sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))) : value]));
 
 describe("assets rollup vs raw DuckDB over the same rows", () => {
-  // One engine per fixture: leases on one engine share its request view.
   const engines = {} as Record<Fixture, ParquetEngine>;
   const leases = {} as Record<Fixture, ReturnType<ParquetEngine["lease"]>>;
 
@@ -148,7 +145,6 @@ describe("assetsAggregatesFromRollup", () => {
     expect(total({ cache: { mode: "include", values: ["HIT", "OTHER"] } })).toBe(2);
     expect(total({ cache: { mode: "exclude", values: ["OTHER"] } })).toBe(5);
     expect(total({ cache: { mode: "exclude", values: ["HIT"] } })).toBe(3);
-    // High-Scale shows a request with no cache value as MISS.
     expect(assetsAggregatesFromRollup(result(rollup), body())?.cache_performance)
       .toEqual(expect.arrayContaining([expect.objectContaining({ cache_status: "MISS", requests: 3 })]));
     const logsOther = { ...rollup, fields: new Map([["cache", new Map([["HIT", 2], ["OTHER", 1]])]]) };

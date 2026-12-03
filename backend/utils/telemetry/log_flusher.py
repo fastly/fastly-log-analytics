@@ -230,7 +230,7 @@ def _log_flusher_loop(log_queue: queue.Queue, stop_event: threading.Event) -> No
         try:
             item = log_queue.get(timeout=timeout)
         except queue.Empty:
-            item = None  # interval timed out, no new row
+            item = None
 
         if isinstance(item, _FlushBarrier):
             _flush_batch(pending)
@@ -238,7 +238,6 @@ def _log_flusher_loop(log_queue: queue.Queue, stop_event: threading.Event) -> No
             deadline = time.monotonic() + _LOG_BATCH_MAX_INTERVAL_S
             item.event.set()
             if stop_event.is_set():
-                # Drain anything left and exit.
                 while True:
                     try:
                         leftover = log_queue.get_nowait()

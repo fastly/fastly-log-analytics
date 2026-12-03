@@ -30,7 +30,6 @@ from backend.core.service_defaults import (
 )
 from backend.utils.telemetry.logging_config import redact_error_text
 
-# ── Rich Consoles & ANSI colour helpers (folded from utils.py) ───────────────
 _stdout = Console(highlight=False, markup=False, soft_wrap=True)
 _stderr = Console(stderr=True, highlight=False, markup=False, soft_wrap=True)
 
@@ -56,7 +55,6 @@ def _highlight(msg):
 
 
 def _emit(console: Console, line: str) -> None:
-    """Single write path through rich."""
     console.print(line, end="\n", soft_wrap=True)
 
 
@@ -170,8 +168,6 @@ class VclBuilder:
         return "\n\n".join(s for s in sections if s.strip())
 
 
-# ── Canonical FOS log object path templates (merged from log_paths.py) ────────
-
 ANALYTICS_LOG_LAYOUT = "raw/request/year=%Y/month=%m/day=%d/hour=%H/minute=%M/"
 RUM_LOG_LAYOUT = "raw/rum/year=%Y/month=%m/day=%d/hour=%H/minute=%M/"
 
@@ -195,8 +191,6 @@ def rum_minute_list_prefix(dt: _datetime) -> str:
     """S3 LIST ``Prefix`` bounding exactly one closed minute of RUM beacon logs."""
     return dt.strftime("raw/rum/year=%Y/month=%m/day=%d/hour=%H/minute=%M/")
 
-
-# ── Fastly service version lifecycle (merged from draft_version.py) ───────────
 
 _draft_logger = logging.getLogger("backend.provision.draft_version")
 

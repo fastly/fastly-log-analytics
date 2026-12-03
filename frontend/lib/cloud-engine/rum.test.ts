@@ -204,8 +204,6 @@ describe("Feature F23 — RUM & Web Vitals cloud-engine", () => {
       const pages = analytics.worst_pages;
       expect(pages.map((page) => page.path)).toEqual(["/broken", "/busy"]);
       expect(pages[0]).toMatchObject({ views: 1, avg_load_time: 2, error_rate: 50 });
-      // A resource timing measures one request, not a page view: it adds no view, and a page
-      // with no load timing reports none instead of an average of unrelated vitals.
       expect(pages[1]).toMatchObject({ views: 10, avg_load_time: null, error_rate: 16.67 });
       expect(analytics.pageview_count).toBe(11);
     } finally {
@@ -360,7 +358,6 @@ describe("Feature F23 — RUM & Web Vitals cloud-engine", () => {
       });
       expect(data.environments.browsers).toEqual({ Firefox: 2, Chrome: 1 });
       expect(data.errors[0].count).toBe(8);
-      // >48h range uses 3 dense UTC daily buckets (Sep 1, Sep 2 empty, Sep 3)
       expect(data.trends.timestamps).toEqual([
         "2026-09-01T00:00:00.000Z",
         "2026-09-02T00:00:00.000Z",
@@ -524,7 +521,6 @@ describe("Feature F23 — RUM & Web Vitals cloud-engine", () => {
         engine: explodingEngine,
         rollupSource,
       });
-      // Redundant window summary inside hour 08 is NOT fetched.
       expect(fetchedKeys.sort()).toEqual([hourKey, openKey, trailingWinKey].sort());
       expect(laneSpy).toHaveBeenCalledWith("summary", expect.any(Function));
       expect(explodingEngine.executeSql).not.toHaveBeenCalled();
@@ -547,7 +543,6 @@ describe("Feature F23 — RUM & Web Vitals cloud-engine", () => {
       expect(wire.errors[0].message).toBe("TypeError: boom");
       expect(wire.environments.browsers).toEqual({ Chrome: 3 });
 
-      // A sampled summary returns null from queryRumWireFromRollup so raw DuckDB handles 1/sample_rate weighting.
       const sampledBuf = buildRumSummaryBuf({
         bucketMs: T_H8, lcpMs: 2000, clsVal: 0.05, inpMs: 120, fcpMs: 1100, ttfbMs: 400, cid: "c1", sampled: true,
       });
@@ -937,9 +932,7 @@ describe("Feature F23 — RUM & Web Vitals cloud-engine", () => {
       { ...blank, kind: "vitals_total", bucket: BigInt(T_START), count: BigInt(7), cid_hll: cidHll.toBytes() },
       // /checkout: 2 views, 2 errors -> 50% error_rate; avg_load_time = (2500 + 3500) / 2 = 3000ms = 3s
       { ...blank, kind: "page", key: "/checkout", count: BigInt(2), poor: BigInt(2), min_line: BigInt(6_000_000), min_col: BigInt(2), lcp_hist: lcpTwo.toBytes(), truncated: false },
-      // /slow: 4 views, 0 errors -> 0% error_rate; avg_load_time = 4500ms = 4.5s
       { ...blank, kind: "page", key: "/slow", count: BigInt(4), poor: BigInt(0), min_line: BigInt(9_000_000), min_col: BigInt(2), lcp_hist: lcpFour.toBytes(), truncated: false },
-      // /fast: 1 view, 0 errors -> 0% error_rate; avg_load_time = 1200ms = 1.2s
       { ...blank, kind: "page", key: "/fast", count: BigInt(1), poor: BigInt(0), min_line: BigInt(1_200_000), min_col: BigInt(1), lcp_hist: lcpHist.toBytes(), truncated: false },
     ];
 

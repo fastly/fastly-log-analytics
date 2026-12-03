@@ -193,7 +193,6 @@ describe("Cloud scoring reads", () => {
   });
 
   it("enriches top-flagged rows via a bounded pass-2 range load and skips pass-2 when no scored rows match", async () => {
-    // Pass-1 table has ONLY narrow scoring columns (no ip, ua, url, status, country).
     const narrowBytes = parquetWriteBuffer({ columnData: [
       { name: "timestamp", type: "TIMESTAMP", data: [new Date(at), new Date(at - 1000)] },
       { name: "edge", type: "BOOLEAN", data: [true, true] },
@@ -239,7 +238,6 @@ describe("Cloud scoring reads", () => {
       },
     });
 
-    // Masked request omits ip from pass-2 projection and masks missing/unloaded IP to [redacted].
     await engine.reset();
     await engine.syncWindow([{ key: "narrow", bytes: narrowBytes }]);
     loads.length = 0;
@@ -257,7 +255,6 @@ describe("Cloud scoring reads", () => {
       ],
     });
 
-    // Zero scored rows in window: pass-2 must never run.
     const emptyScored = parquetWriteBuffer({ columnData: [
       { name: "timestamp", type: "TIMESTAMP", data: [new Date(at)] },
       { name: "edge", type: "BOOLEAN", data: [true] },
@@ -270,7 +267,6 @@ describe("Cloud scoring reads", () => {
     expect(loadRange).not.toHaveBeenCalled();
     expect(emptyRes).toMatchObject({ available: true, top_flagged: { rows: [] } });
 
-    // Budget error during pass-2 degrades gracefully instead of failing analytics.
     await engine.reset();
     await engine.syncWindow([{ key: "narrow", bytes: narrowBytes }]);
     const budgetFail = vi.fn(async () => {
@@ -290,8 +286,8 @@ describe("Cloud scoring reads", () => {
 
   it("clusters pass-2 enrichment loads by 15-minute gaps so sparse top-flagged hits do not scan intervening hours", async () => {
     const tOld1 = at - 6 * 3_600_000;
-    const tOld2 = tOld1 + 5 * 60_000; // <= 15m from tOld1: same cluster
-    const tNew = at; // > 15m from tOld2: separate cluster
+    const tOld2 = tOld1 + 5 * 60_000;
+    const tNew = at;
     const narrowBytes = parquetWriteBuffer({ columnData: [
       { name: "timestamp", type: "TIMESTAMP", data: [new Date(tOld1), new Date(tOld2), new Date(tNew)] },
       { name: "edge", type: "BOOLEAN", data: [true, true, true] },

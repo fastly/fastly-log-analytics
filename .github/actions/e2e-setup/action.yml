@@ -20,9 +20,6 @@ runs:
       run: uv sync
 
     - name: Setup Node
-      # Aligned with ci.yml (Node 24 + setup-node@v7) — package.json
-      # declares `engines.node: ">=24"`, so Node 22 here would silently
-      # run Playwright on an unsupported version.
       uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
       with:
         node-version: 24

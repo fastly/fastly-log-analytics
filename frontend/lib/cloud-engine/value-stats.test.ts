@@ -163,7 +163,6 @@ describe("valueStatsDecorator", () => {
     expect(aliceAgain.fastly_reported).toMatchObject({ requests: 200 });
     expect(fetchMock).toHaveBeenCalledTimes(4);
 
-    // Logout via clearDashboardData() must also clear cached Admin stats:
     allowAdmin = false;
     await clearDashboardData();
     const afterLogout = await valueStatsDecorator(start, end, params)(answer()) as Record<string, unknown>;
@@ -212,7 +211,6 @@ describe("valueStatsDecorator", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(sessionShim.length).toBe(1);
 
-    // Simulate warm reload: fresh module state with persisted localStorage/sessionStorage.
     vi.resetModules();
     vi.stubGlobal("fetch", fetchMock);
     vi.stubGlobal("localStorage", localShim);
@@ -225,7 +223,6 @@ describe("valueStatsDecorator", () => {
     expect(warmOut.fastly_reported).toMatchObject({ requests: 200 });
     expect(fetchMock).toHaveBeenCalledTimes(1);
 
-    // Switching identity or logging out must wipe sessionStorage entries.
     await reloadedClient.setDashboardCacheIdentity("bob:analyst-no-pii");
     expect(sessionShim.length).toBe(0);
 

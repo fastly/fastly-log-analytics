@@ -64,7 +64,6 @@ const withoutRows = (result: RollupResult, ...rows: string[]): RollupResult => {
 };
 
 type MapAnswer = NonNullable<ReturnType<typeof mapFromRollup>>;
-/** Map cells keyed by bucket, country and city, since raw orders (and so indexes) equal counts arbitrarily. */
 const mapCells = (map: Pick<MapAnswer, "cities" | "map_buckets">) => new Map(map.map_buckets.flatMap((b) =>
   b.cities.map(({ city_idx, ...c }) => [`${b.bucket}|${b.bucket_idx}|${c.country}|${map.cities[city_idx as number].name}`, c]),
 ));
@@ -167,7 +166,6 @@ describe("network rollup vs raw DuckDB over the same rows", () => {
     const cells = (rows: readonly Row[]) =>
       Object.fromEntries(rows.map((row) => [
         row.asn,
-        // Loss averages differ from DuckDB's only in float summation order.
         [row.label, row.total_reqs, row.buckets.map((b) => [
           b.bucket, b.bucket_idx, b.reqs, b.avg_ploss == null ? null : Number(Number(b.avg_ploss).toFixed(12)), b.error_pct,
         ])],
@@ -201,7 +199,6 @@ describe("network rollup vs raw DuckDB over the same rows", () => {
     expect(Object.keys(served).toSorted()).toEqual(Object.keys(rawBundle).toSorted());
     expect([served.available, served.quality, served.transport, served.network_quality])
       .toEqual([rawBundle.available, rawBundle.quality, rawBundle.transport, rawBundle.network_quality]);
-    // Summaries only report the TCP fields they count as missing.
     expect(served.missing_tcp_fields).toEqual(health.missing_tcp_fields);
     expect(rawBundle.missing_tcp_fields).toEqual(expect.arrayContaining(served.missing_tcp_fields as string[]));
     expect(served.health).toBe(served.network_health);
@@ -239,7 +236,6 @@ describe("network rollup vs raw DuckDB over the same rows", () => {
         const exact = (c: Record<string, unknown>) =>
           [c.reqs, c.error_pct, c.avg_ploss == null ? null : Number(Number(c.avg_ploss).toFixed(12)), c.country, c.metro_code];
         expect(exact(cell), key).toEqual(exact(row));
-        // Histogram medians of a handful of rows can land a bin away from the interpolated raw median.
         if (row.rtt_med_us == null) expect(cell.rtt_med_us, key).toBeNull();
         else if (Number(row.reqs) >= 20) near(cell.rtt_med_us, Number(row.rtt_med_us), 0.15);
         else expect(cell.rtt_med_us, key).toEqual(expect.any(Number));
@@ -249,7 +245,6 @@ describe("network rollup vs raw DuckDB over the same rows", () => {
         expect(mine.lat).toBeCloseTo(city.lat!, 9);
         expect(mine.lon).toBeCloseTo(city.lon!, 9);
       }
-      // Each bucket's cells come busiest first, like raw.
       for (const bucket of map.map_buckets) {
         const reqs = bucket.cities.map((c) => c.reqs as number);
         expect(reqs).toEqual(reqs.toSorted((x, y) => y - x));
@@ -281,7 +276,6 @@ describe("network rollup vs raw DuckDB over the same rows", () => {
       const got = qualityFromRollup(await rollupOf([...files], step), { region_country: "US" }) as Record<string, unknown>;
       expect(isNetworkPartial(got)).toBe(false);
       expect(pick(got)).toEqual(pick(rawQuality as Record<string, unknown>));
-      // Summaries only report the TCP fields they count as missing.
       expect(rawQuality.missing_tcp_fields).toEqual(expect.arrayContaining(got.missing_tcp_fields as string[]));
       const scatter = got.scatter as { rtt_ms: number; ttfb_ms: number; cache: string }[];
       expect(scatter.length).toBeGreaterThan(100);
@@ -322,9 +316,7 @@ describe("network rollup vs raw DuckDB over the same rows", () => {
       const got = transportFromRollup(await rollupOf([...list], step))! as Record<string, unknown>;
       const exact = ["total_requests", "has_transport_data", "missing_fields"];
       expect(Object.fromEntries(exact.map((k) => [k, got[k]]))).toEqual(Object.fromEntries(exact.map((k) => [k, rawTransport[k]])));
-      // Raw SUM is a HUGEINT that comes back as a quoted string; summaries answer the number the schema declares.
       expect(got.bandwidth_bytes).toBe(Number(String(rawTransport.bandwidth_bytes).replaceAll('"', "")));
-      // Raw orders protocols by requests only, so equal counts may come in either order.
       const shares = got.protocol_distribution as { protocol: string; requests: number }[];
       const byProtocol = (rows: unknown) => (rows as { protocol: string }[]).toSorted((x, y) => x.protocol.localeCompare(y.protocol));
       expect(byProtocol(shares)).toEqual(byProtocol(rawTransport.protocol_distribution));
@@ -515,7 +507,6 @@ describe("networkFromRollup", () => {
     ]) {
       expect(await networkFromRollup("/api/network-quality", params, source()), JSON.stringify(params)).toBeNull();
     }
-    // The bundle never carries quality or the map: the page reads them alone.
     for (const sections of [["quality"], ["transport", "quality"], ["map_buckets"], ["pop_health", "cities"], [], undefined]) {
       const s = source();
       expect(await networkFromRollup("/api/network/bundle", { ...health, sections }, s), String(sections)).toBeNull();

@@ -1,22 +1,11 @@
 /**
- * Analyst share-login lockout and flow tests.
+ * Analyst share-login lockout, passcode/TOS flow, and OAuth login E2E suite.
  *
- * Lockout traffic uses a separate simulated loopback client through the
- * isolated backend's trusted local proxy boundary. Locking the shared browser
- * proxy IP would poison subsequent browser projects for five minutes.
- *
- * Two flows pinned here:
- *   1. Brute-force lockout — POST 30+ invalid passcodes from a single
- *      IP and assert the rate-limit at
- *      backend/routers/share_admin/sessions_and_tos.py fires with 429 +
- *      {"error":"rate_limited","retry_after_s":<int>}. Validates the
- *      mgr.check_rate_limit(ip) contract from the browser side.
- *
- *   2. Happy path — seed a passcode via the test-only seed route,
- *      POST to /share-login, assert the cookie is set, navigate to
- *      /dashboard, assert data loads. Skipped here when the seeding
- *      route isn't wired; leaves a
- *      placeholder test to keep the file honest about scope.
+ * Brute-force lockout traffic uses a separate simulated loopback client IP
+ * (`LOCKOUT_CLIENT_IP`) through the trusted proxy boundary so locking that IP
+ * does not poison shared browser projects. Covers `/share-login` validation,
+ * rate-limit 429 (`retry_after_s`), seeded passcode + TOS login redirect,
+ * `/admin` WCAG checks, and analyst OAuth login error/callback flows.
  */
 import AxeBuilder from '@axe-core/playwright'
 import { expect, test } from '@playwright/test'
@@ -56,14 +45,12 @@ test.describe('analyst share-login', () => {
       else if (r.status() === 429) {
         statusCounts['429']++
         if (firstLockoutBody === null) {
-          // The HTTPException body is wrapped in { detail: { ... } }.
           const body = (await r.json()) as { detail?: { error?: string; retry_after_s?: number } }
           firstLockoutBody = body.detail ?? null
         }
       } else statusCounts.other++
     }
 
-    // At least one of the 35 attempts must have tripped the limiter.
     expect(statusCounts['401']).toBe(5)
     expect(statusCounts.other).toBe(0)
     expect(statusCounts['429']).toBeGreaterThan(0)
@@ -85,15 +72,10 @@ test.describe('analyst share-login', () => {
     expect(r.status()).toBeLessThan(400)
     expect(r.status()).toBeGreaterThanOrEqual(200)
 
-    // ALSO confirm the page loaded (the dashboard chrome surfaces).
     await page.goto('/share-login')
     await expect(page.locator('body')).toBeVisible()
   })
 })
-
-// ═══════════════════════════════════════════════════════════════════════════
-// Folded from e2e/pages/share-login.spec.ts
-// ═══════════════════════════════════════════════════════════════════════════
 
 test.describe('Analyst Share Login Page Contract (/share-login)', () => {
   test.beforeEach(async ({ request, baseURL }) => {

@@ -51,7 +51,6 @@ def captured_rows():
 
 
 def test_metered_calls_persist_to_the_usage_log_with_billing_classes(moto_host_port):
-    """End to end against a real S3 store and the Postgres usage log."""
     import backend.core.metadata.usage_log as usage_log_db
 
     telemetry._reset_for_tests()

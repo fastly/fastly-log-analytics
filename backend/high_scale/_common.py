@@ -427,7 +427,6 @@ def format_iso_utc_or_empty(value: Any) -> str:
 
 
 def _bucket_case(column: str, buckets: Iterable[Any], last: str) -> str:
-    """Build a ClickHouse ``multiIf(col <= limit, 'label', ..., 'last')`` expression."""
     bucket_list = list(buckets)
     if bucket_list and isinstance(bucket_list[0], str):
         from backend.repositories.utils.response_shaping.domains import PERF_TTL_BUCKET_EDGES

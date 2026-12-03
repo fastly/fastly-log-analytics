@@ -85,8 +85,6 @@ class RequestTelemetry:
             logger.debug("end_request: flush_telemetry_buffer failed (ignored)", exc_info=True)
 
 
-# ── High-scale client-side section wall time and ClickHouse query ownership ──
-
 _Result = TypeVar("_Result")
 _Source = Literal["fact", "projection", "projected_fact", "mixed", "unknown"]
 _CURRENT: ContextVar[dict[str, Any] | None] = ContextVar("high_scale_section", default=None)
@@ -223,9 +221,6 @@ class HighScaleSections:
                     {"section": f"{self.component}.observations_truncated", "time_ms": None, "activity": "unknown"}
                 )
             return result
-
-
-# ── Request Metrics & Observer ───────────────────────────────────────────────
 
 
 def compute_sync_status_cached(*args: Any, **kwargs: Any) -> Any:

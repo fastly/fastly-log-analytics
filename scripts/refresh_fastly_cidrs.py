@@ -19,8 +19,8 @@ Usage:
 * **Preview:** ``--dry-run`` prints a unified diff and exits 0 without
   touching the file.
 
-Only the v4 list is rewritten today — the Caddyfile matcher is v4-only.
-Adding a v6 sibling block would be a follow-up.
+Only the ``@from_fastly_v4`` block is rewritten automatically today;
+``@from_fastly_v6`` in the Caddyfile is maintained separately.
 
 This script is intentionally stdlib + httpx; it does not pull in the
 backend package so it can run in a thin tooling venv.
@@ -46,9 +46,9 @@ FASTLY_PUBLIC_IP_LIST = "https://api.fastly.com/public-ip-list"
 # Group 1 captures the leading indentation + ``remote_ip`` token so we
 # preserve tabs vs spaces exactly as authored.
 MATCHER_BLOCK_RE = re.compile(
-    r"(@from_fastly_v4\s*\{\s*\n)"  # opening line (kept verbatim)
-    r"(\s*remote_ip)[^\n]*\n"  # the line we rewrite (indent captured)
-    r"(\s*\}\s*\n)",  # closing brace line (kept verbatim)
+    r"(@from_fastly_v4\s*\{\s*\n)"
+    r"(\s*remote_ip)[^\n]*\n"
+    r"(\s*\}\s*\n)",
 )
 
 
@@ -103,9 +103,9 @@ def rewrite_caddyfile(original: str, cidrs: list[str]) -> str:
             "the Caddyfile. Did the matcher name change?"
         )
 
-    opening = match.group(1)  # "@from_fastly_v4 {\n"
+    opening = match.group(1)
     indent_prefix = match.group(2)  # e.g. "\t\tremote_ip" — preserves tabs
-    closing = match.group(3)  # "\t}\n"
+    closing = match.group(3)
     replacement = f"{opening}{indent_prefix} {' '.join(cidrs)}\n{closing}"
     return original[: match.start()] + replacement + original[match.end() :]
 

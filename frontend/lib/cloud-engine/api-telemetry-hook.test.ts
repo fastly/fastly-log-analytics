@@ -72,7 +72,6 @@ describe("API telemetry hook", () => {
         }),
       ),
     );
-    // Use a real Compute passthrough route. /api/health is Standard-only.
     await client.GET("/api/services");
     const calls = useDebugStore.getState().apiCalls;
     expect(calls).toHaveLength(1);

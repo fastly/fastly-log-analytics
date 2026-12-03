@@ -1,5 +1,3 @@
-"""Unit tests for FOS client, CDN helpers, DMA/ASN enrichment, usage reconciliation, and HLL benchmarks."""
-
 from __future__ import annotations
 
 import io
@@ -36,7 +34,6 @@ from backend.core.sql_validator import escape_sql_literal
 from backend.utils.hll import HyperLogLog
 
 
-# ── Helpers & Safety Tests ──
 def test_safe_table_name_and_is_configured(fos_source):
     assert _safe_table_name("my-service.prod/v1") == "logs_my_service_prod_v1"
     assert _safe_table_name("123_svc") == "logs_123_svc"
@@ -47,7 +44,6 @@ def test_safe_table_name_and_is_configured(fos_source):
     assert is_configured({"access_level": "read_only", "cdn_url": "", "cdn_secret": "", "bucket": "b"}) is False
 
 
-# ── CDN URL Validation Tests ──
 def test_cdn_url_validation():
     for url, expected in [
         ("https://my-service.global.ssl.fastly.net", True),
@@ -68,7 +64,6 @@ def test_cdn_url_validation():
             assert out is None
 
 
-# ── Usage Logging Helper Tests ──
 def test_usage_logging_helper(fos_source, monkeypatch):
     logged = []
     monkeypatch.setattr("backend.config.is_usage_logging_enabled", lambda *_a: True)
@@ -79,7 +74,6 @@ def test_usage_logging_helper(fos_source, monkeypatch):
     assert len(logged) == 1
 
 
-# ── FOS Client & Robust Delete Tests ──
 @pytest.mark.no_postgres
 def test_get_fos_client_pooling_eviction_and_instrumentation(fos_source, monkeypatch):
     clear_fos_client()
@@ -186,7 +180,6 @@ def test_delete_objects_robust_batching_and_fallback():
     assert deleted_single == ["ok1", "ok2"]
 
 
-# ── DMA Map & ASN Enrichment Tests ──
 def test_get_dma_map_variants_and_cache(tmp_path, monkeypatch):
     fos_mod._dma_map_cache = None
 
@@ -239,7 +232,6 @@ def test_asn_helpers_enrich_lookup_and_format():
     assert format_asn_label(7922, "AS7922") == "AS7922"
 
 
-# ── Usage-log & Reconciliation Helpers ──
 def test_reconcile_fastly_stats_guards_and_fetch():
     with patch("backend.config.is_usage_logging_enabled", return_value=False):
         assert reconcile_fastly_stats({"name": "svc", "logging_service_id": "lsi"}) == 0
@@ -418,9 +410,6 @@ def test_microsecond_precision_for_elapsed_ottfb_round_trip_via_parquet(tmp_path
     loaded = pq.read_table(path)
     rows = sorted(zip(loaded.column("elapsed").to_pylist(), loaded.column("ottfb").to_pylist()))
     assert rows == sorted(zip(elapsed_us, ottfb_us))
-
-
-# ── Merged from tests/perf/test_perf_optimizations.py ──
 
 
 def _fake_src(service_id="svc-perf"):

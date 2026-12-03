@@ -118,8 +118,6 @@ it("reports a bounded, redacted error message so a failed query can be diagnosed
     await expect(measureCloudQuery("dashboard.bundle", async () => { throw contractionErr; })).rejects.toBe(contractionErr);
     expect(events[cIdx + 1]?.error).toBe("Error: Backend can't reach cache metadata");
 
-    // Contractions/possessives before single-quoted secrets, E'...' backslash
-    // escapes, JSON \" escapes, and SQL dollar-quoted strings ($$...$$ / $tag$...$tag$):
     const multiContractionErr = new Error("Backend can't reach don't user's metadata");
     const mcIdx = events.length;
     await expect(measureCloudQuery("dashboard.bundle", async () => { throw multiContractionErr; })).rejects.toBe(multiContractionErr);
@@ -132,7 +130,6 @@ it("reports a bounded, redacted error message so a failed query can be diagnosed
       ['JSON Error: bad value "foo\\"AliceRowValue99"', ["AliceRowValue99", "foo"], "Error: JSON Error: bad value [redacted]"],
       ["Binder Error: invalid literal $$SecDollar66$$ in query", ["SecDollar66"], "Error: Binder Error: invalid literal [redacted] in query"],
       ["Binder Error: invalid literal $tag$SecTag55\nSELECT 1$tag$ in query", ["SecTag55", "SELECT 1"], "Error: Binder Error: invalid literal [redacted] in query"],
-      // Unicode possessives, plural possessives, trailing SQL backslashes, N'/R' prefixes, unspaced keyword quotes, and raw IPv4:
       ["Binder Error: café's owner '198.51.100.42' in filter", ["198.51.100.42", "café"], "Error: Binder Error: [redacted]"],
       ["Binder Error: users' 'SecAfterPlural' in filter", ["SecAfterPlural", "users"], "Error: Binder Error: [redacted]"],
       ["Binder Error: invalid pattern LIKE '%\\' for client '198.51.100.42'", ["198.51.100.42", "%\\"], "Error: Binder Error: invalid pattern LIKE [redacted]"],
@@ -219,7 +216,6 @@ it("keeps High-Scale silent and allowlists worker statistics without SQL or toke
   for (const name of ["NEXT_PUBLIC_DEPLOYMENT_MODE", "NEXT_PUBLIC_STATIC_EXPORT", "NEXT_PUBLIC_RUNTIME_MODE"]) {
     vi.stubEnv(name, "");
   }
-  // IS_CLOUD_MODE is fixed at import, and the Cloud CI job exports the Cloud flags.
   vi.resetModules();
   const mode = await import("./mode");
   const readiness = await import("./readiness");
@@ -482,7 +478,6 @@ it("redacts multiline DuckDB casts, double-quoted parse errors, multi-quote stri
       expect(got).toBe(expectedExact);
     }
 
-    // Deterministic 2,200-trial Mulberry32 property fuzzer across single/double-quoted & multiline templates:
     let state = 20261123 >>> 0;
     const rand = () => {
       state = (state + 0x6d2b79f5) >>> 0;
@@ -758,24 +753,20 @@ it("closed DIAGNOSTIC_VOCAB, anchored Stage-1 templates, compound/Bignum/array/E
     }
 
     const syntheticDiagnosticCases: readonly [string, readonly string[], string?][] = [
-      // Closed DIAGNOSTIC_VOCAB blocks arbitrary lowercase row tokens:
       [
         "Invalid Input Error: alice bob private secretfield canaryalpha canaryfmt mysecretword privateemail secretmember canaryenum",
         ["alice", "bob", "private", "secretfield", "canaryalpha", "canaryfmt", "mysecretword", "privateemail", "secretmember", "canaryenum"],
         "Error: Invalid Input Error: [redacted]",
       ],
-      // Mixed-case apostrophes and unterminated hex-prefix literals are redacted:
       ["Binder Error: Secret'Token failed", ["Secret", "Token"], "Error: Binder Error: [redacted]"],
       ["Binder Error: O'Connor failed", ["Connor"], "Error: Binder Error: [redacted]"],
       ["Parser Error: X'deadbeef", ["deadbeef", "X'"], "Error: Parser Error: [redacted]"],
       ["Parser Error: x'deadbeef", ["deadbeef", "x'"], "Error: Parser Error: [redacted]"],
-      // Explicit closed contractions remain intact:
       [
         "Binder Error: can't doesn't couldn't didn't isn't wasn't won't don't haven't hasn't aren't weren't",
         [],
         "Error: Binder Error: can't doesn't couldn't didn't isn't wasn't won't don't haven't hasn't aren't weren't",
       ],
-      // Quote before colon does NOT bypass redactPostColonDiagnosticTail:
       [
         "Invalid Input Error: bad 'x' details: canaryalpha",
         ["canaryalpha"],
@@ -802,13 +793,11 @@ it("closed DIAGNOSTIC_VOCAB, anchored Stage-1 templates, compound/Bignum/array/E
         ["alice", "canaryenum"],
         "Error: Conversion Error: Could not convert string [redacted] to ENUM([redacted])",
       ],
-      // Unquoted GROUP BY column identifier is redacted:
       [
         "Binder Error: column secretcol must appear in the GROUP BY clause or must be part of an aggregate function.",
         ["secretcol"],
         "Error: Binder Error: column [redacted] must appear in the GROUP BY clause or must be part of an aggregate function.",
       ],
-      // Duplicate key redacts custom constraint text / identifiers after violates:
       [
         "Constraint Error: Duplicate key k violates bob customer pii",
         ["bob", "customer", "pii"],
@@ -819,13 +808,11 @@ it("closed DIAGNOSTIC_VOCAB, anchored Stage-1 templates, compound/Bignum/array/E
         ["secret_idx"],
         "Error: Constraint Error: Duplicate key [redacted] violates [redacted]",
       ],
-      // Stage-2B never echoes arbitrary secret key labels (tenant42_api_key / acme99_token):
       [
         "Runtime Error: tenant42_api_key=supersecret acme99_token: mysecretval corp7_secret=abc",
         ["tenant42", "api_key", "supersecret", "acme99", "token", "mysecretval", "corp7", "secret"],
         "Error: Runtime Error: [redacted]",
       ],
-      // Raw clock timestamps are redacted (tryScanClockTime removed):
       [
         "Runtime Error: query failed at 14:25:36.123456 and 09:05:01",
         ["14:25:36", "123456", "09:05:01"],
@@ -1112,7 +1099,6 @@ it("caps RFC 3986 URL-scheme lookahead so valid schemes redact to [url] while 64
     ];
     for (const payload of dosInputs) {
       const err = new Error(payload);
-      // Warm up once before measuring 5-trial median & max:
       await expect(measureCloudQuery("dashboard.bundle", async () => { throw err; })).rejects.toBe(err);
       const trials: number[] = [];
       for (let k = 0; k < 5; k += 1) {
@@ -1248,13 +1234,11 @@ it("removes blanket numeric allowlist to redact real DuckDB numeric row leaks wh
         ["123456", "42"],
         "Error: Runtime Error: failed for code [redacted] and index [redacted]",
       ],
-      // Left-shift clause-start word preserved while redacting value:
       [
         "Out of Range Error: Left-shift value 847291 is out of range",
         ["847291"],
         "Error: Out of Range Error: Left-shift value [redacted] is out of range",
       ],
-      // Genuine diagnostic numbers stay preserved:
       [
         "IO Error: upstream HTTP 503 timeout after 30s",
         [],
@@ -1303,7 +1287,6 @@ it("redacts Stage-2A/2B delimited/spaced secrets, spaced SQL key assignments, Ba
   window.addEventListener("fla:cloud-query", listener);
   try {
     const spacedAndDelimitedSecretCases: readonly [string, readonly string[], string][] = [
-      // Finding 2: delimiter immediately after = / :
       ["Runtime Error: token=(847291) rejected", ["847291", "token", "("], "Error: Runtime Error: [redacted] rejected"],
       ["Runtime Error: token=[847291] rejected", ["847291", "token"], "Error: Runtime Error: [redacted] rejected"],
       ["Runtime Error: token={847291} rejected", ["847291", "token"], "Error: Runtime Error: [redacted] rejected"],
@@ -1315,7 +1298,6 @@ it("redacts Stage-2A/2B delimited/spaced secrets, spaced SQL key assignments, Ba
       ["Runtime Error: token=[cache] rejected", ["cache", "token"], "Error: Runtime Error: [redacted] rejected"],
       ["Runtime Error: token={server} rejected", ["server", "token"], "Error: Runtime Error: [redacted] rejected"],
 
-      // Finding 3: spaced parenthesized/bracketed/braced secret values
       ["Runtime Error: token: ( 847291 ) rejected", ["847291", "token", "("], "Error: Runtime Error: [redacted] rejected"],
       ["Runtime Error: token = ( 847291 ) rejected", ["847291", "token", "("], "Error: Runtime Error: [redacted] rejected"],
       ["Runtime Error: token=Bearer ( 847291 ) rejected", ["847291", "Bearer", "token", "("], "Error: Runtime Error: [redacted] rejected"],
@@ -1326,7 +1308,6 @@ it("redacts Stage-2A/2B delimited/spaced secrets, spaced SQL key assignments, Ba
       ["Runtime Error: token=Bearer(847291) rejected", ["847291", "Bearer", "token", "("], "Error: Runtime Error: [redacted] rejected"],
       ["Runtime Error: token = ( server 847291", ["server", "847291", "token"], "Error: Runtime Error: [redacted]"],
 
-      // Finding 4: SAFE_KEY_PREFIX_WORDS with whitespace before = / :
       ["Runtime Error: primary key = 847291 violated", ["847291", "key", "="], "Error: Runtime Error: primary [redacted]"],
       ["Runtime Error: map key : 847291 failed", ["847291", "key"], "Error: Runtime Error: map [redacted] failed"],
       ["Runtime Error: unique key = 847291 failed", ["847291", "key", "="], "Error: Runtime Error: unique [redacted] failed"],
@@ -1337,7 +1318,6 @@ it("redacts Stage-2A/2B delimited/spaced secrets, spaced SQL key assignments, Ba
       ["Runtime Error: map key : server failed", ["server", "key"], "Error: Runtime Error: map [redacted] failed"],
       ["Constraint Error: primary key constraint violation", [], "Error: Constraint Error: primary key constraint violation"],
 
-      // Finding 5: Bare Basic/Digest auth schemes & multi-parameter Authorization:/Cookie: headers
       ["Runtime Error: Basic 847291 rejected", ["847291", "Basic"], "Error: Runtime Error: [redacted] rejected"],
       ["Runtime Error: Basic server rejected", ["server", "Basic"], "Error: Runtime Error: [redacted] rejected"],
       ["Runtime Error: Basic(server) rejected", ["server", "Basic", "("], "Error: Runtime Error: [redacted] rejected"],
@@ -1353,7 +1333,6 @@ it("redacts Stage-2A/2B delimited/spaced secrets, spaced SQL key assignments, Ba
       ["Runtime Error: Set-Cookie: sid=tok_sentinel_999; HttpOnly; Secure; pin = cache rejected", ["tok_sentinel_999", "HttpOnly", "Secure", "pin", "cache", "="], "Error: Runtime Error: [redacted] rejected"],
       ["Runtime Error: basic syntax error", [], "Error: Runtime Error: [redacted] syntax error"],
 
-      // Finding 6: JSON secret keys + values redacted before Stage 2A strips key names
       ['Runtime Error: {"secret": 847291, "token": 123456}', ["secret", "847291", "token", "123456"], "Error: Runtime Error: [redacted], [redacted]"],
       ['Runtime Error: {"a": "", "secret": server}', ["secret", "server"], "Error: Runtime Error: [redacted]: [redacted], [redacted]"],
       ['Runtime Error: {"secret": true, "token": false, "api_key": null}', ["secret", "true", "token", "false", "api_key", "null"], "Error: Runtime Error: [redacted], [redacted], [redacted]"],
@@ -1361,7 +1340,6 @@ it("redacts Stage-2A/2B delimited/spaced secrets, spaced SQL key assignments, Ba
       ['Runtime Error: {"password_hash": "val\\"847291", "pin": server} rejected', ["password_hash", "847291", "pin", "server"], "Error: Runtime Error: [redacted]"],
       ["Runtime Error: {'secret': 847291, 'token': cache} rejected", ["secret", "847291", "token", "cache"], "Error: Runtime Error: [redacted], [redacted] rejected"],
 
-      // Finding 7: Suffix-qualified secret stems & session
       ["Runtime Error: session = 847291 expired", ["847291", "session", "="], "Error: Runtime Error: [redacted] expired"],
       ["Runtime Error: session = cache expired", ["cache", "session", "="], "Error: Runtime Error: [redacted] expired"],
       ["Runtime Error: session_id = 847291 expired", ["847291", "session_id", "="], "Error: Runtime Error: [redacted] expired"],
@@ -1869,7 +1847,6 @@ it("preserves quoted secret key context for auth/cookie values, key= value spaci
   window.addEventListener("fla:cloud-query", listener);
   try {
     const cases: readonly [string, readonly string[], string][] = [
-      // Finding 1: Stage 2A quoted secret key context for multi-token auth/cookie/digest values
       [
         'Runtime Error: "Authorization": Bearer server rejected',
         ["Authorization", "Bearer", "server"],
@@ -1915,7 +1892,6 @@ it("preserves quoted secret key context for auth/cookie values, key= value spaci
         ["Authorization", "Bearer", "secret.example"],
         "Error: Runtime Error: [redacted] [url] rejected",
       ],
-      // Finding 2: Stage 2B key= value (space after =, no space before =) in multi-param auth headers
       [
         "Runtime Error: Authorization: Digest username=alice, response= cache rejected",
         ["Authorization", "Digest", "username", "alice", "response", "cache", "="],
@@ -1926,7 +1902,6 @@ it("preserves quoted secret key context for auth/cookie values, key= value spaci
         ["Authorization", "OAuth", "field", "server", "response", "cache", "="],
         "Error: Runtime Error: [redacted] rejected",
       ],
-      // Finding 3: Stage 2B glued compound separators (=>, :=, ==, ::)
       [
         "Runtime Error: Authorization=>Bearer server rejected",
         ["Authorization", "Bearer", "server", "="],
@@ -1977,7 +1952,6 @@ it("preserves quoted secret key context for auth/cookie values, key= value spaci
         ["api_key", "100ms"],
         "Error: Error: [redacted]",
       ],
-      // Finding 4: Stage 2B bare AWS4-HMAC-SHA256 multi-param auth mode
       [
         "Runtime Error: AWS4-HMAC-SHA256 Credential=abc, SignedHeaders = server rejected",
         ["AWS4", "HMAC", "Credential", "abc", "SignedHeaders", "server", "="],
@@ -2015,7 +1989,6 @@ it("redacts non-ASCII/vertical inline whitespace secrets and WWW-Authenticate/Pr
   window.addEventListener("fla:cloud-query", listener);
   try {
     const cases: readonly [string, readonly string[], string][] = [
-      // Finding 5: Non-ASCII and vertical inline whitespace (\u00a0, \v, \f, \u2000, \u3000)
       [
         "Error: Authorization:\u00a0Bearer\u00a0memory",
         ["Authorization", "Bearer", "memory"],
@@ -2076,7 +2049,6 @@ it("redacts non-ASCII/vertical inline whitespace secrets and WWW-Authenticate/Pr
         ["Cookie", "sid", "mode", "server", "="],
         "Error: Runtime Error: [redacted] rejected",
       ],
-      // Finding 6: WWW-Authenticate / Proxy-Authenticate + Negotiate
       [
         "Error: WWW-Authenticate: Negotiate memory",
         ["WWW-Authenticate", "Negotiate", "memory"],
@@ -2131,7 +2103,6 @@ it("handles empty/URL continuation segments, non-separator key prefixes, and >32
     const tag33 = "a".repeat(33);
     const tag128 = "t_" + "z".repeat(126);
     const cases: readonly [string, readonly string[], string][] = [
-      // Finding 7: Empty continuation segments and mid-header [url] / [redacted]
       [
         "Error: Cookie: a=1; ; b = memory",
         ["Cookie", "memory", "="],
@@ -2162,7 +2133,6 @@ it("handles empty/URL continuation segments, non-separator key prefixes, and >32
         ["Cookie", "x.example", "memory", "="],
         "Error: Runtime Error: [redacted] rejected",
       ],
-      // Finding 8: Non-separator prefixes (/, :, @, $) and multi-colon tokens
       [
         "Error: req:Authorization: 100ms",
         ["req", "Authorization", "100ms"],
@@ -2198,7 +2168,6 @@ it("handles empty/URL continuation segments, non-separator key prefixes, and >32
         ["req", "Cookie", "sid", "max-age", "100ms", "="],
         "Error: Runtime Error: [redacted] rejected",
       ],
-      // Finding 9: Dollar-quoted tags > 32 chars (closed, unclosed, multiline)
       [
         `Runtime Error: $${tag33}$memory 42 MB 100ms$${tag33}$ rejected`,
         [tag33, "memory", "42", "MB", "100ms"],
@@ -2318,7 +2287,6 @@ it("maintains strict O(N) performance (<10ms) across 64 KiB adversarial auth/del
   const listener = (event: Event) => events.push((event as CustomEvent).detail);
   window.addEventListener("fla:cloud-query", listener);
   try {
-    // Also assert correctness on a large >32-char dollar-quoted payload
     const tag500 = "t" + "a".repeat(499);
     const bigDollarErr = new Error(`Runtime Error: $${tag500}$memory 42 MB 100ms$${tag500}$ rejected`);
     await expect(measureCloudQuery("dashboard.bundle", async () => { throw bigDollarErr; })).rejects.toBe(bigDollarErr);
@@ -3359,7 +3327,6 @@ it("prevents non-contraction apostrophe mismatch and cross-quote parity inversio
         ["error", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // AUTH_SCHEMES followed by ;/, (inline or spaced)
       [
         "Runtime Error: Cookie:bearer; a = error",
         ["bearer", "error", "="],
@@ -3405,7 +3372,6 @@ it("prevents non-contraction apostrophe mismatch and cross-quote parity inversio
         ["Digest", "error", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // Nameless =value continuation item (Stage 2A & 2B)
       [
         "Runtime Error: Cookie: a=1; =error; b = cache",
         ["error", "cache", "="],
@@ -3426,7 +3392,6 @@ it("prevents non-contraction apostrophe mismatch and cross-quote parity inversio
         ["error", "cache", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // Comma-folded Set-Cookie headers & JSON member boundaries
       [
         "Runtime Error: Set-Cookie: a=1; HttpOnly, b = error",
         ["HttpOnly", "error", "="],
@@ -3447,7 +3412,6 @@ it("prevents non-contraction apostrophe mismatch and cross-quote parity inversio
         ["HttpOnly", "status", "500"],
         "Error: Runtime Error: [redacted], [redacted]: [redacted]",
       ],
-      // Backslash escapes in JSON secret keys
       [
         'Runtime Error: "my\\\\token": error',
         ["token", "error"],
@@ -3463,7 +3427,6 @@ it("prevents non-contraction apostrophe mismatch and cross-quote parity inversio
         ["Authorization", "Digest", "error", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // Nameless = value as FIRST item in Cookie / Set-Cookie / Multi-Param Auth
       [
         "Runtime Error: Cookie: = error; sid = cache",
         ["Cookie", "error", "sid", "cache", "="],
@@ -3494,7 +3457,6 @@ it("prevents non-contraction apostrophe mismatch and cross-quote parity inversio
         ["Cookie", "1234s", "500ms", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // Comma-folded Set-Cookie / Cookie with no space after , and unknown boolean attr before ,
       [
         "Runtime Error: Set-Cookie: a=1,b = error",
         ["Set-Cookie", "error", "="],
@@ -3525,7 +3487,6 @@ it("prevents non-contraction apostrophe mismatch and cross-quote parity inversio
         ["Set-Cookie", "CustomFlag", "error", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // AUTH_SCHEMES followed by spaced =
       [
         "Runtime Error: Authorization: Bearer = error",
         ["Authorization", "Bearer", "error", "="],
@@ -3556,7 +3517,6 @@ it("prevents non-contraction apostrophe mismatch and cross-quote parity inversio
         ["Authorization", "Bearer", "error", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // unescapeJsonKey + hasKeyStemSegment non-alphanumeric separator gap
       [
         'Runtime Error: {"\\"token\\"": error}',
         ["token", "error"],
@@ -3587,7 +3547,6 @@ it("prevents non-contraction apostrophe mismatch and cross-quote parity inversio
         ["token", "error"],
         "Error: Runtime Error: [redacted]",
       ],
-      // AUTH_SCHEMES glued to = or : followed by space + value (Stage 2A & 2B)
       [
         "Runtime Error: X-Token: Bearer= error",
         ["Token", "Bearer", "error", "="],
@@ -3623,7 +3582,6 @@ it("prevents non-contraction apostrophe mismatch and cross-quote parity inversio
         ["Authorization", "Bearer", "error"],
         "Error: Runtime Error: [redacted]",
       ],
-      // Set-Cookie Expires= with non-GMT/UTC timezone (PST, Z, +00:00)
       [
         "Runtime Error: Set-Cookie: a=1; Expires=Wed, 21 Oct 2015 07:28:00 PST; sid = error",
         ["Set-Cookie", "Expires", "PST", "sid", "error", "="],
@@ -3639,7 +3597,6 @@ it("prevents non-contraction apostrophe mismatch and cross-quote parity inversio
         ["Set-Cookie", "Expires", "error", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // AWS4-HMAC-SHA256 with = or quoted JSON key
       [
         "Runtime Error: AWS4-HMAC-SHA256= Credential=abc, host = error",
         ["AWS4", "HMAC", "Credential", "abc", "host", "error", "="],
@@ -3650,7 +3607,6 @@ it("prevents non-contraction apostrophe mismatch and cross-quote parity inversio
         ["AWS4", "HMAC", "Credential", "abc", "host", "error", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // WWW-Authenticate / Proxy-Authenticate multi-challenge with custom scheme after ,
       [
         "Runtime Error: WWW-Authenticate: Basic realm=host, CustomAuth param = error",
         ["WWW-Authenticate", "Basic", "realm", "host", "CustomAuth", "param", "error", "="],
@@ -3661,7 +3617,6 @@ it("prevents non-contraction apostrophe mismatch and cross-quote parity inversio
         ["Proxy-Authenticate", "Bearer", "realm", "host", "CustomScheme", "error", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // Comma-folded Set-Cookie with quoted cookie name in Stage 2A
       [
         'Runtime Error: "Set-Cookie": a=1, "b" = error',
         ["Set-Cookie", "error", "="],
@@ -3672,7 +3627,6 @@ it("prevents non-contraction apostrophe mismatch and cross-quote parity inversio
         ["Set-Cookie", "error", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // Glued inline compound separators =>, ::, := and repeated :::
       [
         "Runtime Error: X-Token=Bearer=> error",
         ["Token", "Bearer", "error", "="],
@@ -3693,7 +3647,6 @@ it("prevents non-contraction apostrophe mismatch and cross-quote parity inversio
         ["Authorization", "Bearer", "error"],
         "Error: Runtime Error: [redacted]",
       ],
-      // Set-Cookie Expires= extended date formats
       [
         "Runtime Error: Set-Cookie: a=1; Expires=Thu, 01 Jan 2099 00:00:00 GMT+0000, status = valid",
         ["Set-Cookie", "Expires", "GMT", "status", "valid", "="],
@@ -3724,7 +3677,6 @@ it("prevents non-contraction apostrophe mismatch and cross-quote parity inversio
         ["Set-Cookie", "Expires", "GMT", "status", "valid", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // HMAC multi-param, glued key=scheme:val/=, Authorization: Bearer realm = local
       [
         "Runtime Error: X-Auth: HMAC id = valid, mode = local",
         ["Auth", "HMAC", "id", "valid", "mode", "local", "="],
@@ -3760,7 +3712,6 @@ it("prevents non-contraction apostrophe mismatch and cross-quote parity inversio
         ["Authorization", "Bearer", "realm", "local", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // Custom auth schemes (_/., glued :, grouped (/[] in multi-challenge)
       [
         "Runtime Error: Authorization: MY_CUSTOM_SCHEME error",
         ["Authorization", "MY_CUSTOM_SCHEME", "error"],
@@ -3816,13 +3767,11 @@ it("prevents non-contraction apostrophe mismatch and cross-quote parity inversio
         ["WWW-Authenticate", "Digest", "realm", "host", "MyScheme", "error", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // Comma-folded quoted cookie name with unquoted suffix in Stage 2A
       [
         'Runtime Error: "Set-Cookie": a=1, "my"status = error',
         ["Set-Cookie", "status", "error", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // Multi-challenge custom auth scheme with {...} group
       [
         "Runtime Error: WWW-Authenticate: Digest realm=host, MyScheme{error}",
         ["WWW-Authenticate", "Digest", "realm", "host", "MyScheme", "error", "="],
@@ -3838,7 +3787,6 @@ it("prevents non-contraction apostrophe mismatch and cross-quote parity inversio
         ["WWW-Authenticate", "Digest", "realm", "host", "MyScheme", "error", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // Bearer/Basic multi-param continuations & bare Bearer realm = local
       [
         "Runtime Error: Authorization: Bearer realm = local, scope = valid",
         ["Authorization", "Bearer", "realm", "local", "scope", "valid", "="],
@@ -3864,7 +3812,6 @@ it("prevents non-contraction apostrophe mismatch and cross-quote parity inversio
         ["Bearer", "realm", "local", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // Extended Expires= date formats & >64-char TZ labels
       [
         "Runtime Error: Set-Cookie: a=1; Expires=Wednesday, 01-Jan-2099 00:00:00 GMT+0000 (Coordinated Universal Time), status = valid",
         ["Set-Cookie", "Expires", "GMT", "Coordinated", "status", "valid", "="],
@@ -3895,7 +3842,6 @@ it("prevents non-contraction apostrophe mismatch and cross-quote parity inversio
         ["Set-Cookie", "Expires", "January", "GMT", "status", "valid", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // Repeated/compound separators & => / := in KV/auth params
       [
         "Runtime Error: token::: error",
         ["token", "error"],
@@ -3941,7 +3887,6 @@ it("prevents non-contraction apostrophe mismatch and cross-quote parity inversio
         ["Authorization", "MyScheme", "error", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // Stage 2A comma-folded compound quoted cookie name without '='
       [
         'Runtime Error: "Set-Cookie": a=1, "my"status; mode = local',
         ["Set-Cookie", "status", "mode", "local", "="],
@@ -3957,7 +3902,6 @@ it("prevents non-contraction apostrophe mismatch and cross-quote parity inversio
         ["Cookie", "status", "mode", "local", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // Benign preservation checks for multi-challenge and delimiter fixes
       [
         "Runtime Error: Authorization: Basic YWRtaW46c2VjcmV= rejected",
         ["Authorization", "Basic", "YWRtaW46c2VjcmV"],
@@ -3968,7 +3912,6 @@ it("prevents non-contraction apostrophe mismatch and cross-quote parity inversio
         ["Set-Cookie", "a=1"],
         "Error: Runtime Error: [redacted], [redacted]: [redacted]",
       ],
-      // Bearer/Basic key= value not misclassified as base64 padding
       [
         "Runtime Error: Authorization: Bearer realm= local, scope = valid",
         ["Authorization", "Bearer", "realm", "local", "scope", "valid", "="],
@@ -3994,7 +3937,6 @@ it("prevents non-contraction apostrophe mismatch and cross-quote parity inversio
         ["Token", "Bearer", "realm", "local", "status", "valid", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // Spaced => / := / =: / : after Bearer/Basic & Bearer = local, scope = valid
       [
         "Runtime Error: Authorization: Bearer => error",
         ["Authorization", "Bearer", "error", "="],
@@ -4035,7 +3977,6 @@ it("prevents non-contraction apostrophe mismatch and cross-quote parity inversio
         ["Authorization", "Bearer", "local", "scope", "valid", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // Spaced : after custom auth scheme
       [
         "Runtime Error: Authorization: MyScheme : error",
         ["Authorization", "MyScheme", "error"],
@@ -4056,7 +3997,6 @@ it("prevents non-contraction apostrophe mismatch and cross-quote parity inversio
         ["WWW-Authenticate", "Digest", "realm", "host", "MyScheme", "error", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // Stage 2A quoted "Digest" / "oauth" / "Basic" JSON keys
       [
         'Runtime Error: "Digest": realm = local, mode = valid',
         ["Digest", "realm", "local", "mode", "valid", "="],
@@ -4072,7 +4012,6 @@ it("prevents non-contraction apostrophe mismatch and cross-quote parity inversio
         ["Basic", "error"],
         "Error: Runtime Error: [redacted]",
       ],
-      // Stage 2A comma-folded compound quoted cookie name at EOL / before } or )
       [
         'Runtime Error: "Set-Cookie": a=1, "my"status',
         ["Set-Cookie", "status", "="],
@@ -4088,7 +4027,6 @@ it("prevents non-contraction apostrophe mismatch and cross-quote parity inversio
         ["Set-Cookie", "status", "="],
         "Error: Runtime Error: ([redacted])",
       ],
-      // Set-Cookie Expires= optional seconds, punct in TZ label, >128-char spaces & >64-char TZ
       [
         "Runtime Error: Set-Cookie: a=1; Expires=Thu, 01 Jan 2099 00:00 GMT, status = valid",
         ["Set-Cookie", "Expires", "GMT", "status", "valid", "="],
@@ -4109,7 +4047,6 @@ it("prevents non-contraction apostrophe mismatch and cross-quote parity inversio
         ["Set-Cookie", "Expires", "GMT", "AAA", "status", "valid", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // Custom auth scheme >32 chars & SQL E'token':
       [
         "Runtime Error: Authorization: CUSTOM_ENTERPRISE_VEND_SCHEME_V2X error",
         ["Authorization", "CUSTOM_ENTERPRISE_VEND_SCHEME_V2X", "error"],
@@ -4125,7 +4062,6 @@ it("prevents non-contraction apostrophe mismatch and cross-quote parity inversio
         ["token", "error"],
         "Error: Runtime Error: [redacted]",
       ],
-      // Spaced : in authParamMode, continuation params, and : : : runs
       [
         "Runtime Error: WWW-Authenticate: Bearer : error",
         ["WWW-Authenticate", "Bearer", "error"],
@@ -4176,7 +4112,6 @@ it("prevents non-contraction apostrophe mismatch and cross-quote parity inversio
         ["Authorization", "Bearer", "error"],
         "Error: Runtime Error: [redacted]",
       ],
-      // Dot-prefixed secret keys in Stage 2B
       [
         "Runtime Error: config[0].password = error",
         ["password", "error", "="],
@@ -4197,7 +4132,6 @@ it("prevents non-contraction apostrophe mismatch and cross-quote parity inversio
         ["token", "error"],
         "Error: Runtime Error: [redacted]",
       ],
-      // SQL typed single-quoted secret keys & E'...' / U&'...' escapes
       [
         "Runtime Error: N'token': error",
         ["token", "error"],
@@ -4243,7 +4177,6 @@ it("prevents non-contraction apostrophe mismatch and cross-quote parity inversio
         ["tok", "error"],
         "Error: Runtime Error: [redacted]",
       ],
-      // isNonBase64KvParamAfterKey real kv params
       [
         "Runtime Error: Authorization: Bearer accessToken= error",
         ["Authorization", "Bearer", "accessToken", "error", "="],
@@ -4259,7 +4192,6 @@ it("prevents non-contraction apostrophe mismatch and cross-quote parity inversio
         ["Authorization", "Bearer", "accessToken", "error", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // scanCookieExpiresValueEnd Go/JS/HTTP date formats
       [
         "Runtime Error: Set-Cookie: sid=1; Expires=2099-01-01 00:00:00 +0000 UTC; path = error",
         ["Set-Cookie", "sid", "Expires", "2099", "UTC", "path", "error", "="],
@@ -4280,7 +4212,6 @@ it("prevents non-contraction apostrophe mismatch and cross-quote parity inversio
         ["Set-Cookie", "sid", "Expires", "2099", "UTC", "path", "error", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // Dot-prefixed & dotted-path AUTH_SCHEMES
       [
         "Runtime Error: .Basic= error",
         ["Basic", "error", "="],
@@ -4326,7 +4257,6 @@ it("prevents non-contraction apostrophe mismatch and cross-quote parity inversio
         ["Digest", "realm", "error", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // Spaced separator runs before/around auth schemes
       [
         "Runtime Error: Authorization: : Bearer error",
         ["Authorization", "Bearer", "error"],
@@ -4377,7 +4307,6 @@ it("prevents non-contraction apostrophe mismatch and cross-quote parity inversio
         ["Authorization", "Digest", "Bearer", "error", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // scanCookieExpiresValueEnd Go monotonic clock & UnixDate + comma
       [
         "Runtime Error: Set-Cookie: sid=1; Expires=2099-01-01 00:00:00 +0000 UTC m=+0.000000001; path = error",
         ["Set-Cookie", "sid", "Expires", "2099", "UTC", "path", "error", "="],
@@ -4393,7 +4322,6 @@ it("prevents non-contraction apostrophe mismatch and cross-quote parity inversio
         ["Set-Cookie", "sid", "Expires", "MST", "2006", "sid2", "error", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // SQL typed U&"..." & unescapeJsonKey \u{...} / non-special \c
       [
         'Runtime Error: U&"tok\\0065n": error',
         ["tok", "error"],
@@ -4424,7 +4352,6 @@ it("prevents non-contraction apostrophe mismatch and cross-quote parity inversio
         ["oken", "error"],
         "Error: Runtime Error: [redacted]",
       ],
-      // isNonBase64KvParamAfterKey quoted/grouped value & 16-char KV params
       [
         'Runtime Error: "Authorization": Bearer clientId1234567= "hello world", scope = error',
         ["Authorization", "Bearer", "clientId1234567", "hello", "world", "scope", "error", "="],
@@ -4440,7 +4367,6 @@ it("prevents non-contraction apostrophe mismatch and cross-quote parity inversio
         ["Authorization", "Bearer", "clientId1234567", "error", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // Spaced separators after Bearer/Basic before KV params
       [
         "Runtime Error: Authorization: Bearer : realm = local",
         ["Authorization", "Bearer", "realm", "local", "="],
@@ -4486,7 +4412,6 @@ it("prevents non-contraction apostrophe mismatch and cross-quote parity inversio
         ["X-Token", "Bearer", "realm", "local", "="],
         "Error: Runtime Error: [redacted]",
       ],
-      // Prefixed / compound Basic, Digest, and OAuth credential keys
       [
         "Runtime Error: X-Basic: error",
         ["X-Basic", "Basic", "error"],
@@ -4547,7 +4472,6 @@ it("prevents non-contraction apostrophe mismatch and cross-quote parity inversio
         ["oauth2", "error"],
         "Error: Runtime Error: config[[redacted]][redacted]",
       ],
-      // scanCookieExpiresValueEnd 1-digit TZ offset, 12h AM/PM, slash dates
       [
         "Runtime Error: Set-Cookie: sid=1; Expires=Thu, 01 Jan 2099 00:00:00 UTC+2, path = error",
         ["Set-Cookie", "sid", "Expires", "2099", "UTC", "path", "error", "="],

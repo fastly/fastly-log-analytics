@@ -2631,7 +2631,7 @@ fn run_step(
     }
 }
 
-/// The front service's `/_tick` and `/_flush` health checks probe once a second.
+/// Floor and initial bootstrap interval (1 s) for `/_tick` and `/_flush`; `reconcile` scales health checks to `1..=30` s (`clock_interval_ms`).
 pub const CLOCK_INTERVAL_S: u64 = 1;
 /// The `bucket` label on cron_runs rows: two-minute buckets, as before the 1 s dispatcher.
 pub const ROW_BUCKET_S: u64 = 120;
@@ -2884,10 +2884,7 @@ fn run_flush_stage(
     flush
 }
 
-/// The operational-log flush, in its own execution: the front service's `/_flush` health
-/// check reaches flp about once a second. It never shares an execution with FOS maintenance,
-/// whose sends fail once Core Cache transactions run out, and has the whole call and cache-op
-/// budget to itself. Like the clock, a probe first claims a Core Cache record and starts a real
+/// Failure modes for an operational-log flush (`/_flush` on the main Compute service, never the worker).
 #[derive(Debug, PartialEq, Eq)]
 pub enum FlushError {
     WorkerForbidden,

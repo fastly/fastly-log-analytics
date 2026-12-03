@@ -1,6 +1,6 @@
 const MIB = 1024 * 1024;
 
-/** The ingest pipeline's limits, mirrored from `app/src/ingest`. */
+/** The ingest pipeline's limits, mirrored from `compute/cloud/src/ingest`. */
 export const INGEST_LIMITS = {
   /** Worker calls per tick: `coordinator.rs` `DEFAULT_FANOUT` / `MAX_FANOUT`. */
   workerCalls: 8,

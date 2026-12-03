@@ -28,7 +28,6 @@ describe('session scorer in the High-Scale monthly estimate', () => {
     const r = calculate(withScorer())
     const fosOnly = calculate({ ...withScorer(), scoringEnabled: false })
 
-    // 1M edge requests/day × 30 days × 50% scored.
     expect(r.scorerRequestsPerMonth).toBe(15_000_000)
     // Fastly's tiers, as Cloud's estimate prices them: the first 10M requests a month are free,
     // then $0.50/1M; 0.5 ms average vCPU stays under the 20 ms included per request.
@@ -43,7 +42,6 @@ describe('session scorer in the High-Scale monthly estimate', () => {
   it('charges nothing while scored traffic stays inside the free tiers', () => {
     const r = calculate(withScorer({ edgeReqDay: 100_000 }))
 
-    // 1.5M requests and 300k matrix reads a month.
     expect(r.scorerRequestsPerMonth).toBe(1_500_000)
     expect(r.costScorerCompute).toBe(0)
     expect(r.costScorerKv).toBe(0)
@@ -91,7 +89,6 @@ describe('scorerPrefillFromUsage', () => {
 
     expect(p).toEqual({
       scoringEnabled: true,
-      // 500k scored requests/day over 1M edge requests/day.
       scorerSharePct: 50,
       scorerVcpuMsPerReq: 0.25,
       scorerKvBPerReq: 0.2,

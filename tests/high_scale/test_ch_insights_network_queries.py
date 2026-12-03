@@ -1,5 +1,3 @@
-"""Unit tests for High-Scale ClickHouse insights and network queries."""
-
 from __future__ import annotations
 
 import re
@@ -68,7 +66,6 @@ def test_shield_path_degradation_skips_ch_when_shield_cache_false(monkeypatch: p
     svc = _service(client, "svc-ch-edge-only")
     shield_key = (svc.service_id, client_cache_token(client))
 
-    # When _SHIELD_ACTIVE_CACHE is False, shield_path_degradation skips CH and returns an empty card.
     hs_network._SHIELD_ACTIVE_CACHE[shield_key] = False
     resp = evaluator.insights_endpoint(
         svc,
@@ -83,7 +80,6 @@ def test_shield_path_degradation_skips_ch_when_shield_cache_false(monkeypatch: p
     assert cards["shield_path_degradation"]["items"] == []
     assert cards["shield_path_degradation"]["severity"] != "error"
 
-    # When _SHIELD_ACTIVE_CACHE is True (or None), shield_path_degradation executes normally.
     client.calls.clear()
     hs_network._SHIELD_ACTIVE_CACHE[shield_key] = True
     evaluator.insights_endpoint(
@@ -265,11 +261,9 @@ def test_network_sample_stride_14d_is_500_and_standalone_quality_shares_pop_roll
     client = _FakeRealCHClient(_handler)
     svc = _service(client, "svc-ch-pop-cache")
 
-    # 1. Standalone network_quality populates _pop_rollup_cache for the 30d window.
     hs_network.network_quality(svc, NetworkQualityRequest(), start_30d.isoformat(), end.isoformat())
     assert sum(1 for sql, _, _ in client.calls if "FROM network_minute_dimensions" in sql) == 1
 
-    # 2. Standalone get_pop_health for the same 30d window hits _pop_rollup_cache and skips network_minute_dimensions.
     client.calls.clear()
     pop_30d = hs_network.get_pop_health(svc, start_30d, end)
     assert sum(1 for sql, _, _ in client.calls if "FROM network_minute_dimensions" in sql) == 0
@@ -281,7 +275,6 @@ def test_network_sample_stride_14d_is_500_and_standalone_quality_shares_pop_roll
     assert pop_30d.data[0].p95_ttfb_ms == 42.0
     assert pop_30d.data[0].cache_hit_rate == 60.0
 
-    # 3. A different window (24h vs 30d) does NOT collide with the 30d _pop_rollup_cache entry.
     client.calls.clear()
     hs_network.get_pop_health(svc, start_24h, end)
     assert sum(1 for sql, _, _ in client.calls if "FROM network_minute_dimensions" in sql) == 1

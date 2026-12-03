@@ -106,7 +106,6 @@ export async function recordStoreError(
   try {
     await writeJson(ERROR_URL, error, callMetaEpoch);
   } catch {
-    // Storage is full enough that even the error note failed; the console keeps it.
     console.warn("flp: browser cache write failed", error);
   }
 }
@@ -223,7 +222,6 @@ export class StoreIndex {
           callMetaEpoch,
         );
       } catch {
-        // The index only orders eviction; losing a flush is harmless.
       }
     })();
     activeMetaFlushes.add(op);

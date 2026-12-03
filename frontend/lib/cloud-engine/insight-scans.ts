@@ -81,7 +81,6 @@ export const INSIGHT_SCAN_COLUMNS = [
  */
 export const INSIGHT_AVAILABILITY_COLUMNS: readonly string[] = ["timestamp", "ts_ms"];
 
-/** Each coalesced scan, the columns its SQL reads, and the detectors it serves. */
 const INSIGHT_SCANS = {
   url: {
     build: _coalesced_url_aggregates,

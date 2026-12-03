@@ -98,7 +98,6 @@ function buildDisplayIndex(all: readonly WellKnownBot[]): DisplayIndex {
   return { exact };
 }
 
-/** Resolve a generic bot token to a well-known catalog entry when probes or exact alias match. */
 function resolveCatalogBot(all: readonly WellKnownBot[], index: () => DisplayIndex, token: string): WellKnownBot | null {
   const raw = token.trim();
   if (!raw) return null;

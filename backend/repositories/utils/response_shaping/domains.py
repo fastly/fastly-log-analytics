@@ -14,8 +14,6 @@ from backend.repositories.utils.response_shaping.asn import (
     build_network_asn_leaderboard,
 )
 
-# ── Latency & Percentile Normalization ───────────────────────────────────────
-
 WATERFALL_KEYS: tuple[str, ...] = (
     "edge_processing",
     "origin_wait",
@@ -280,8 +278,6 @@ def enrich_row_with_pop_distance(row: dict[str, Any], *, min_requests: int = 30)
     )
     return row
 
-
-# ── Empty-Response Scaffolding ───────────────────────────────────────────────
 
 ORIGIN_SUMMARY_KEYS: tuple[str, ...] = (
     "total_misses",
@@ -614,9 +610,6 @@ def build_query_response_envelope(
     if explain_plan is not None:
         resp["explain_plan"] = explain_plan
     return resp
-
-
-# ── Top-N Row Formatting & Domain Breakdown Shaping ──────────────────────────
 
 
 def shape_keyed_rows(

@@ -7,7 +7,6 @@ const SERVICE = "svc";
 
 type Call = { path: string; params: URLSearchParams };
 
-/** Startup requests each page issues for its default 24h view. */
 const PAGES: Record<string, Array<[string, string, Record<string, unknown>?]>> = {
   "/dashboard": [
     ["POST", "/api/dashboard/bundle", {
@@ -43,7 +42,6 @@ function fakeNetwork(calls: Call[]) {
       return Response.json({ services: [{ service_id: SERVICE, log_fields: { custom_fields: [] } }] });
     if (url.pathname === "/api/log-fields/catalog") return Response.json({ fields: [], groups: [] });
     if (url.pathname === "/api/files") {
-      // The production trace: one raw page, three summary pages for 24h.
       const page = Number(url.searchParams.get("cursor") ?? 0);
       const summary = url.searchParams.get("view") === "summary";
       const last = summary ? page >= 2 : true;
@@ -132,10 +130,8 @@ it.each(Object.keys(PAGES))("lists %s in one request per range", async (page) =>
   };
   vi.resetModules();
   const cold = await load();
-  // Within the snapshot reuse window, an in-app revisit reuses the cached manifest with zero /api/files calls.
   const reused = await load();
   expect(reused).toHaveLength(0);
-  // Past the snapshot reuse window, a revisit lists again using since_generation.
   vi.setSystemTime(Date.now() + SNAPSHOT_REUSE_MS + 1);
   const revisit = await load();
   vi.resetModules();

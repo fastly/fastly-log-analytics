@@ -64,7 +64,6 @@ if TYPE_CHECKING:
     from backend.high_scale.ingest_controller import HighScaleService
 
 
-# ── Lossless Source-Object Decoder (folded from decoder.py) ───────────────────
 @dataclass(frozen=True)
 class DeadLetterRecord:
     source_object_key: str
@@ -578,7 +577,6 @@ def _event_id(event: dict[str, Any], domain: str, *, sub_ordinal: int | None = N
     return build_event_id(event, domain=domain)
 
 
-# ── SQL Console Query Endpoint (folded from query.py) ─────────────────────────
 _FACT_DOMAINS = {"request_facts": "request", "rum_vitals_facts": "rum_vitals", "rum_error_facts": "rum_errors"}
 
 
@@ -4717,7 +4715,6 @@ def _rewrite_console_sql_with_canonicals(sql: str, *, svc_table: str, names: Map
                     if op_sp < len(sig_c) and lex_toks[sig_c[op_sp]][0] == "IDENT":
                         w1 = lex_toks[sig_c[op_sp]][1]
                         w1u = w1.upper()
-                        # [GLOBAL] [NOT] IN (<num_expr>, ...)
                         in_lp_sp = -1
                         if w1u == "IN":
                             in_lp_sp = op_sp + 1
@@ -6279,7 +6276,6 @@ def _rewrite_console_sql_with_canonicals(sql: str, *, svc_table: str, names: Map
         touches_request = "request" in domains
         touches_any_fact = bool(domains & raw_fact_domains)
 
-        # Analyze SELECT projection list for *-propagation, subquery AS <col> aliasing, and string/bool CF tracking:
         projects_star = False
         has_unknown_star_item = False
         auto_alias_after_idx: dict[int, str] = {}

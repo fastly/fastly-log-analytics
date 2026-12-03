@@ -97,7 +97,6 @@ export const FilterBar = React.memo(function FilterBar() {
     }))
   )
 
-  // Local state for custom date picker
   const [localStart, setLocalStart] = React.useState('')
   const [localEnd, setLocalEnd] = React.useState('')
   const [localCompareStart, setLocalCompareStart] = React.useState('')

@@ -108,7 +108,6 @@ describe("Cloud /usage ops deduplication and memoization", () => {
     expect(c.snapshotId).toBe("snap-1");
     expect(MockWorker.instances[0].jobs()).toHaveLength(1);
 
-    // Clearing usage settings + ops caches forces a fresh read.
     resetUsageSettingsCache();
     await clearOpsCaches();
     await fetchCloudStorageInventory({ now: FLOOR_NOW });
@@ -133,7 +132,6 @@ describe("Cloud /usage ops deduplication and memoization", () => {
     const jobsAfterFirst = MockWorker.instances[0].jobs().length;
     expect(jobsAfterFirst).toBe(3);
 
-    // Sequential call for the same range reuses the memoized summary with zero new reads.
     const second = await fetchUsageSummary({ from, to });
     expect(second).toBe(first);
     expect(MockWorker.instances[0].jobs()).toHaveLength(jobsAfterFirst);
@@ -195,7 +193,6 @@ describe("Cloud /usage ops deduplication and memoization", () => {
       return acc;
     }, {});
 
-    // Each active ops dataset is read at most once across the entire wave (retired cron_ticks is skipped).
     expect(byKind).toEqual({
       cron_runs: 1,
       api_telemetry: 1,
@@ -264,7 +261,6 @@ describe("Cloud /usage ops deduplication and memoization", () => {
       fos_usage: 1,
       ingest_files: 1,
     });
-    // cron_runs spans only 24h (+ up to 60s ceiling), not 7d.
     const cronJob = jobs.find((job) => job.kind === "cron_runs")!;
     const cronSpanHours = (Date.parse(cronJob.to) - Date.parse(cronJob.from)) / 3_600_000;
     expect(cronSpanHours).toBeGreaterThanOrEqual(24);
@@ -291,8 +287,6 @@ describe("Cloud /usage ops deduplication and memoization", () => {
     const dayFrom = FLOOR_NOW - 86_400_000;
     const deletionFrom = dayFrom - 30 * 86_400_000;
 
-    // Mirror adapter.ts: storageBillingIntervals awaits fetchUsageSettings() (2 awaits),
-    // while fetchUsageSummary starts synchronously right after it.
     const storageBillingFos = (async () => {
       await fetchUsageSettings();
       return fetchUsageKindWithCoverage("fos_usage", {

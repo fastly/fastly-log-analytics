@@ -30,7 +30,6 @@ class DeletionAuthorization:
     authorized_at: datetime
 
 
-# ── Fenced Source-Object Deletion (folded from deletion.py) ───────────────────
 class ReplayLeaseChecker(Protocol):
     def active(self, manifest_id: str) -> bool: ...
 

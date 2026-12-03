@@ -1,5 +1,3 @@
-"""Unit tests for High-Scale scoring/config, usage/current-storage, and admin/ingest/status endpoints."""
-
 from __future__ import annotations
 
 import threading
@@ -7,8 +5,6 @@ import time
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock, patch
-
-# ── 1. Scoring config ────────────────────────────────────────────────────────
 
 
 def test_scoring_pragma_missing_cache_has_300s_ttl():
@@ -49,7 +45,6 @@ def test_cached_fastly_probe_serves_stale_while_revalidating_and_invalidate_clea
     assert elapsed < 0.04
     assert refresh_done.wait(timeout=2.0)
 
-    # Allow background writer to store refreshed value
     deadline = time.monotonic() + 1.0
     while cache.get("svc-swr") != {"number": 2} and time.monotonic() < deadline:
         time.sleep(0.01)
@@ -121,9 +116,6 @@ def test_initialize_service_runs_sync_status_and_scoring_prewarm_concurrently():
         lifespan._initialize_service({"service_id": "svc-par"})
 
     assert sorted(passed) == ["scoring", "sync"]
-
-
-# ── 2. Usage current-storage ─────────────────────────────────────────────────
 
 
 def test_storage_billing_summary_uses_bounded_union_all_branches():
@@ -227,9 +219,6 @@ def test_usage_current_storage_groups_metadata_reads_on_one_thread_and_releases_
     assert meta_threads[0] in released_threads
 
 
-# ── 3. Admin ingest status ────────────────────────────────────────────────────
-
-
 def test_read_ingest_ledger_summary_batches_postgres_services_in_one_query():
     from backend import ingest_status
 
@@ -295,7 +284,6 @@ def test_ingest_ledger_summary_coalesces_concurrent_misses_and_serves_stale(monk
     assert calls == 1
     assert results == [{"committed": 10}, {"committed": 10}]
 
-    # After fresh TTL expires, serve stale immediately and refresh in background
     time.sleep(0.08)
     t0 = time.monotonic()
     stale = ingest_status.ingest_ledger_summary()

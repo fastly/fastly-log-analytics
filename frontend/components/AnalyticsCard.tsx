@@ -10,8 +10,6 @@ import { HelpDialog } from '@/components/ui/confirm-dialog'
 import { Button } from '@/components/ui/button'
 import type { PlotlyLayout, PlotlyRelayoutEvent, PlotlyTrace } from '@/types/api'
 
-// ─── ErrorBoundary ──────────────────────────────────────────────────────────
-
 interface ErrorBoundaryProps {
   children: React.ReactNode
   fallback?: (error: Error, reset: () => void) => React.ReactNode
@@ -74,8 +72,6 @@ export function ErrorBoundaryWithRouteReset({
   )
 }
 
-// ─── TimeSeriesChart ────────────────────────────────────────────────────────
-
 interface TimeSeriesChartProps {
   data: PlotlyTrace[]
   startTime?: string | null
@@ -119,8 +115,6 @@ function TimeSeriesChartImpl({
 }
 
 export const TimeSeriesChart = React.memo(TimeSeriesChartImpl)
-
-// ─── CardErrorState / ChartEmptyState ───────────────────────────────────────
 
 export function CardErrorState({
   icon,
@@ -168,8 +162,6 @@ export function ChartEmptyState({ requires }: { requires?: string }) {
     </div>
   )
 }
-
-// ─── LazyMount / useInViewOnce ──────────────────────────────────────────────
 
 const subscribeNever = () => () => {}
 

@@ -182,7 +182,6 @@ describe("DuckDB worker preamble hardening", () => {
     const extRel = `${version}/wasm_eh/parquet.duckdb_extension.wasm`;
     writeFileSync(join(vendorDir, extRel), extData);
 
-    // Pre-populate stale v1-only destination directory
     const staleVersionDir = join(publicDir, version);
     mkdirSync(staleVersionDir, { recursive: true });
     writeFileSync(join(staleVersionDir, "duckdb-eh.wasm"), wasmData);

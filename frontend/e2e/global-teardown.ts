@@ -1,6 +1,3 @@
-/**
- * Kill the spawned backend + remove the tmp configs/data sandbox.
- */
 import type { ChildProcess } from 'node:child_process'
 import { rmSync } from 'node:fs'
 
@@ -24,7 +21,6 @@ async function globalTeardown() {
     try {
       rmSync(sandbox, { recursive: true, force: true })
     } catch {
-      /* best-effort */
     }
   }
 }

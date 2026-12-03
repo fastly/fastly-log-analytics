@@ -253,7 +253,6 @@ export function SystemHealthCard() {
   // null = collector errored → 'unknown' (muted, em-dash), NOT a
   // green zero. `?? null` keeps the null distinct from a real 0 reading.
   const load1 = snap.load?.avg_1m ?? null
-  // load > vCPU = backlog forming; >2× vCPU = serious overload
   const loadTone: Tone =
     load1 == null ? 'unknown' :
     load1 > vcpus * 2 ? 'crit' :
@@ -269,7 +268,6 @@ export function SystemHealthCard() {
   const rootPct = snap.root_disk?.used_pct ?? null
   const rootTone: Tone = rootPct == null ? 'unknown' : rootPct > 90 ? 'crit' : rootPct > 80 ? 'warn' : 'default'
 
-  // Any service+task whose latest terminal cron run errored.
   const cronFailures = snap.recent_cron_failures ?? []
 
   // Config-backup freshness. null marker = never recorded → warn

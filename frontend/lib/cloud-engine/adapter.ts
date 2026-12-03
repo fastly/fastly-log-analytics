@@ -710,7 +710,6 @@ export async function postCloudQueryTelemetry(
       keepalive: true,
     });
   } catch {
-    /* telemetry is best-effort */
   }
 }
 
@@ -1044,7 +1043,6 @@ async function catalogCustomFields(
 let analyticalQueue = Promise.resolve();
 /** Needed-column bytes a speculative Insights prefetch may load. */
 const PREFETCH_PROJECTION_BYTES = 32 * 1024 * 1024;
-/** Bounded raw scan budget for /insights deferred-detector UI follow-ups. */
 const FOLLOWUP_PROJECTION_BYTES = 16 * 1024 * 1024;
 const FOLLOWUP_MAX_FILES = 256;
 /** What is left of one follow-up's byte budget while its detectors are read as several smaller scans. */
@@ -1320,12 +1318,6 @@ const SECTION_ROLLUPS: Record<string, SectionRollup> = {
   "/api/value/summary": { label: "/fastly-value", eligible: valueRollupEligible, decorate: valueStatsDecorator },
 };
 
-/**
- * Serves the summary-backed sections of an /origin, /performance, /security,
- * /assets, /cmcd, /rum or /fastly-value read like `cloudNetworkRollup`: over
- * the raw scan's range and service, with null (or a summary failure) leaving
- * the read to the raw scan.
- */
 const RUM_REQUEST_EDGE_COLUMNS = ["timestamp", "ts_ms", "service_id", "rid", "elapsed", "asn"] as const;
 
 function assertEpochSignal(signal: AbortSignal, entryMetaEpoch: number): void {
@@ -1619,7 +1611,6 @@ async function cloudSectionRollup(
   }
 }
 
-/** /insights baselines served from v3 summaries, by the prepared request. */
 const insightBaselines = new WeakMap<Request, RollupResult>();
 
 const QUERY_TABLES = ["logs", "requests", "client_vitals", "client_errors"];
@@ -1637,7 +1628,6 @@ type QueryScan = {
   widen(): Promise<{ read: DuckDBReadContext; windowFrom: number | null }>;
 };
 const queryScans = new WeakMap<Request, QueryScan>();
-/** A prepared /api/sessions list: where its first read begins, and how to load more. */
 const sessionScans = new WeakMap<Request, { loadedFromMs: number; loadRange: SessionsRangeLoader; fullStart: string; fullEnd: string }>();
 const scoringScans = new WeakMap<Request, ScoringRangeLoader>();
 const rumRequestEdgesScans = new WeakMap<Request, NonNullable<RumQueryParams["loadRequestEdges"]>>();
@@ -2901,7 +2891,6 @@ async function insightsFollowUpOverBudget(
   // Only a bounded follow-up (the page's) has a budget to share; an unbounded one keeps the general scan budget per scan.
   const budget: FollowUpBudget | undefined = request.headers.get("x-flp-insights-followup") === "1"
     ? { remaining: FOLLOWUP_PROJECTION_BYTES, measured: 0 } : undefined;
-  // A single chunk is the request that just failed.
   for (const chunk of chunks.length > 1 ? chunks : []) {
     let detail = error.detail;
     let read: DuckDBReadContext | undefined;
@@ -2977,6 +2966,241 @@ async function insightsFollowUpOverBudget(
   }, request);
 }
 
+async function dispatchCloudUsageRequest(
+  request: Request,
+  pathname: string,
+  searchParams: URLSearchParams,
+  method: string,
+  read: DuckDBReadContext | undefined,
+  entryMetaEpoch: number,
+): Promise<Response | null> {
+  if (pathname === "/api/usage/rum-breakdown" && method === "GET") {
+    const startedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
+    const startOpsEpoch = currentOpsCacheEpoch();
+    assertAdapterEpoch(request, entryMetaEpoch);
+    assertOpsEpoch(startOpsEpoch, request.signal);
+    const settings = await fetchUsageSettings(request.signal);
+    assertAdapterEpoch(request, entryMetaEpoch);
+    assertOpsEpoch(startOpsEpoch, request.signal);
+    const chunkPlan = chunkedScans.get(request);
+    const rumUsage = chunkPlan
+      ? await cloudRumUsageChunked(
+          {
+            start_time: searchParams.get("start_time")!,
+            end_time: searchParams.get("end_time")!,
+            signal: request.signal,
+          },
+          settings.class_a_rate_per_1k,
+          (onChunk) => runChunkedPlan(chunkPlan, request.signal, onChunk),
+        )
+      : await cloudRumUsage(
+          {
+            start_time: searchParams.get("start_time")!,
+            end_time: searchParams.get("end_time")!,
+            signal: request.signal,
+            engine: read,
+          },
+          settings.class_a_rate_per_1k,
+        );
+    assertAdapterEpoch(request, entryMetaEpoch);
+    assertOpsEpoch(startOpsEpoch, request.signal);
+    const elapsed = Math.max(
+      0,
+      Math.round((typeof performance !== "undefined" ? performance.now() : Date.now()) - startedAt),
+    );
+    return jsonResponse(rumUsage, request, {
+      sql: `cloud-usage: ${pathname}`,
+      duration_ms: elapsed,
+      rows: Array.isArray((rumUsage as { data?: unknown[] }).data)
+        ? (rumUsage as { data: unknown[] }).data.length
+        : 0,
+      engine: "Ops-Worker",
+    });
+  }
+
+  const startedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
+  const usageDebug = (rows: number) => ({
+    sql: `cloud-usage: ${pathname}`,
+    duration_ms: Math.max(
+      0,
+      Math.round((typeof performance !== "undefined" ? performance.now() : Date.now()) - startedAt),
+    ),
+    rows,
+    engine: "Ops-Worker",
+  });
+  const startOpsEpoch = currentOpsCacheEpoch();
+  const checkUsageEpoch = () => {
+    assertAdapterEpoch(request, entryMetaEpoch);
+    assertOpsEpoch(startOpsEpoch, request.signal);
+  };
+  checkUsageEpoch();
+  const now = Date.now();
+  const days = Number(searchParams.get("days") ?? 30) || 30;
+  const fromMs =
+    searchParams.get("start_time") || searchParams.get("start")
+      ? Date.parse((searchParams.get("start_time") ?? searchParams.get("start"))!)
+      : now - days * 86_400_000;
+  const toMs =
+    searchParams.get("end_time") || searchParams.get("end")
+      ? Date.parse((searchParams.get("end_time") ?? searchParams.get("end"))!)
+      : now;
+
+  if (pathname === "/api/usage/prefill/rates") {
+    const settings = await fetchUsageSettings(request.signal).catch((err: unknown) => {
+      checkUsageEpoch();
+      if (isAdapterAbortError(err)) throw err;
+      return DEFAULT_SETTINGS;
+    });
+    checkUsageEpoch();
+    return jsonResponse(
+      usageEndpoints.buildCloudPrefillRatesResponse({ settings }),
+      request,
+      usageDebug(1),
+    );
+  }
+  if (pathname === "/api/usage/prefill") {
+    const prefill = await fetchEstimatePrefill(
+      currentOpsIdentity(),
+      undefined,
+      request.signal,
+    ).catch((err: unknown) => {
+      checkUsageEpoch();
+      if (isAdapterAbortError(err)) throw err;
+      return null;
+    });
+    checkUsageEpoch();
+    return jsonResponse(
+      usageEndpoints.buildCloudPrefillResponse({ prefillEstimate: prefill }),
+      request,
+      usageDebug(1),
+    );
+  }
+  if (pathname === "/api/usage/compute") {
+    const computed = await computeUsage({ from: fromMs, to: toMs }, request.signal);
+    checkUsageEpoch();
+    return jsonResponse(
+      computed,
+      request,
+      usageDebug(computed.source === "fastly" ? computed.data.length : 0),
+    );
+  }
+
+  // Shares the Compute and front CDN stats read; resolves to null on failure.
+  const costBilling = usageComputeBilling({ from: fromMs, to: toMs }, request.signal);
+  const summaryRef: { current?: ReturnType<typeof fetchUsageSummary> } = {};
+  // Start the 30-day lifecycle reads before fetchUsageSummary so their settings.then()
+  // registers the wider fos_usage read first and fetchUsageSummary slices from it.
+  const storageBillingRead =
+    pathname === "/api/usage/current-storage"
+      ? storageBillingIntervals(
+          now,
+          fromMs,
+          toMs,
+          () => summaryRef.current!,
+          request.signal,
+          checkUsageEpoch,
+        )
+      : null;
+  storageBillingRead?.catch(() => {});
+  const summaryRead = fetchUsageSummary({
+    from: fromMs,
+    to: toMs,
+    signal: request.signal,
+  });
+  summaryRef.current = summaryRead;
+  const usageRes = await summaryRead;
+  checkUsageEpoch();
+  const { input, summary } = usageRes;
+  const requestedBucket = searchParams.get("by");
+  const by =
+    requestedBucket === "hour" || requestedBucket === "day"
+      ? requestedBucket
+      : toMs - fromMs <= 2 * 86_400_000
+        ? "hour"
+        : "day";
+  const resolvedBilling = await costBilling;
+  checkUsageEpoch();
+  const resolvedStorageBilling = storageBillingRead ? await storageBillingRead : null;
+  checkUsageEpoch();
+  const omitIntervals =
+    searchParams.get("include_intervals") === "0" ||
+    searchParams.get("include_intervals") === "false";
+  const rawUsageServiceId = searchParams.get("service_id") ?? request.headers.get("x-service-id");
+  const usageServiceId = rawUsageServiceId ? decodeUriStrict(rawUsageServiceId) : "";
+  const endpointsCacheKey = JSON.stringify([
+    usageServiceId,
+    fromMs,
+    toMs,
+    by,
+    omitIntervals,
+    entryMetaEpoch,
+    startOpsEpoch,
+    currentBillingCacheEpoch(),
+    pathname === "/api/usage/current-storage",
+  ]);
+  const cachedEndpoints = usageEndpointsCache.get(endpointsCacheKey);
+  let endpoints: ReturnType<typeof usageEndpoints.buildCloudUsageEndpoints>;
+  if (
+    cachedEndpoints &&
+    cachedEndpoints.input === input &&
+    cachedEndpoints.summary === summary &&
+    cachedEndpoints.storageBilling === resolvedStorageBilling &&
+    cachedEndpoints.billing === resolvedBilling
+  ) {
+    usageEndpointsCache.delete(endpointsCacheKey);
+    usageEndpointsCache.set(endpointsCacheKey, cachedEndpoints);
+    endpoints = cachedEndpoints.endpoints;
+  } else {
+    endpoints = usageEndpoints.buildCloudUsageEndpoints({
+      fromMs,
+      toMs,
+      by,
+      input,
+      summary,
+      storageBilling: resolvedStorageBilling,
+      billing: resolvedBilling,
+      cdnBandwidthByHour: resolvedBilling?.cdnBandwidthByHour,
+      cdnRequestsByHour: resolvedBilling?.cdnRequestsByHour,
+      omitIntervals,
+    });
+    if (usageEndpointsCache.has(endpointsCacheKey)) {
+      usageEndpointsCache.delete(endpointsCacheKey);
+    }
+    usageEndpointsCache.set(endpointsCacheKey, {
+      input,
+      summary,
+      storageBilling: resolvedStorageBilling,
+      billing: resolvedBilling,
+      endpoints,
+    });
+    while (usageEndpointsCache.size > USAGE_ENDPOINTS_CACHE_MAX) {
+      usageEndpointsCache.delete(usageEndpointsCache.keys().next().value!);
+    }
+  }
+
+  if (pathname === "/api/usage/current-storage") {
+    const payload = endpoints.currentStorage();
+    return jsonResponse(
+      payload,
+      request,
+      usageDebug(resolvedStorageBilling?.intervals.length ?? 0),
+    );
+  }
+  if (pathname === "/api/usage/operations") {
+    const payload = endpoints.operations();
+    return jsonResponse(payload, request, usageDebug(payload.data.length));
+  }
+  if (pathname === "/api/usage/bandwidth") {
+    const payload = endpoints.bandwidth();
+    return jsonResponse(payload, request, usageDebug(payload.data.length));
+  }
+  if (pathname === "/api/usage/log-activity") {
+    const payload = endpoints.logActivity();
+    return jsonResponse(payload, request, usageDebug(payload.data.length));
+  }
+  return null;
+}
+
 async function dispatchCloudRequest(
   request: Request,
   origin?: CloudQueryContext,
@@ -2993,7 +3217,6 @@ async function dispatchCloudRequest(
   const { pathname, searchParams } = url;
   const method = (request.method || "GET").toUpperCase();
 
-  // Fold per-file Compute telemetry into the query beacon
   if (pathname === "/api/file" || pathname === "/api/files") {
     try {
       request.headers.set("x-flp-fold-telemetry", "1");
@@ -3003,7 +3226,6 @@ async function dispatchCloudRequest(
     return null;
   }
 
-  // Acknowledge browser telemetry beacons cleanly on Cloud Compute
   if (pathname === "/api/web-vitals" || pathname === "/api/ux-events") {
     return jsonResponse({ ok: true }, request);
   }
@@ -3251,7 +3473,6 @@ async function dispatchCloudRequest(
     role: ProductRole;
   } => resolveRequestMaskIpsAndRole(request, params);
 
-  // Page 4: Main Dashboard (/api/dashboard/bundle, /api/dashboard/aggregates, /api/dashboard/field-values)
   if (
     (pathname === "/api/dashboard/bundle" ||
       pathname === "/api/dashboard/aggregates" ||
@@ -3671,7 +3892,6 @@ async function dispatchCloudRequest(
     );
   }
 
-
   if (pathname === "/api/dashboard/bubbleup" && method === "POST") {
     assertAdapterEpoch(request, entryMetaEpoch);
     const body = (await request.clone().json().catch(() => ({}))) as Record<string, unknown>;
@@ -3903,211 +4123,18 @@ async function dispatchCloudRequest(
     );
   }
 
-  // Page 5: Usage & Cost (/api/usage/*)
-  if (pathname === "/api/usage/rum-breakdown" && method === "GET") {
-    const startedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
-    const startOpsEpoch = currentOpsCacheEpoch();
-    assertAdapterEpoch(request, entryMetaEpoch);
-    assertOpsEpoch(startOpsEpoch, request.signal);
-    const settings = await fetchUsageSettings(request.signal);
-    assertAdapterEpoch(request, entryMetaEpoch);
-    assertOpsEpoch(startOpsEpoch, request.signal);
-    const chunkPlan = chunkedScans.get(request);
-    const rumUsage = chunkPlan
-      ? await cloudRumUsageChunked(
-          {
-            start_time: searchParams.get("start_time")!,
-            end_time: searchParams.get("end_time")!,
-            signal: request.signal,
-          },
-          settings.class_a_rate_per_1k,
-          (onChunk) => runChunkedPlan(chunkPlan, request.signal, onChunk),
-        )
-      : await cloudRumUsage(
-          {
-            start_time: searchParams.get("start_time")!,
-            end_time: searchParams.get("end_time")!,
-            signal: request.signal,
-            engine: read,
-          },
-          settings.class_a_rate_per_1k,
-        );
-    assertAdapterEpoch(request, entryMetaEpoch);
-    assertOpsEpoch(startOpsEpoch, request.signal);
-    const elapsed = Math.max(0, Math.round((typeof performance !== "undefined" ? performance.now() : Date.now()) - startedAt));
-    return jsonResponse(rumUsage, request, {
-      sql: `cloud-usage: ${pathname}`,
-      duration_ms: elapsed,
-      rows: Array.isArray((rumUsage as { data?: unknown[] }).data) ? (rumUsage as { data: unknown[] }).data.length : 0,
-      engine: "Ops-Worker",
-    });
-  }
   if (pathname.startsWith("/api/usage/")) {
-    const startedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
-    const usageDebug = (rows: number) => ({
-      sql: `cloud-usage: ${pathname}`,
-      duration_ms: Math.max(0, Math.round((typeof performance !== "undefined" ? performance.now() : Date.now()) - startedAt)),
-      rows,
-      engine: "Ops-Worker",
-    });
-    const startOpsEpoch = currentOpsCacheEpoch();
-    const checkUsageEpoch = () => {
-      assertAdapterEpoch(request, entryMetaEpoch);
-      assertOpsEpoch(startOpsEpoch, request.signal);
-    };
-    checkUsageEpoch();
-    const now = Date.now();
-    const days = Number(searchParams.get("days") ?? 30) || 30;
-    const fromMs = searchParams.get("start_time") || searchParams.get("start")
-      ? Date.parse((searchParams.get("start_time") ?? searchParams.get("start"))!)
-      : now - days * 86_400_000;
-    const toMs = searchParams.get("end_time") || searchParams.get("end")
-      ? Date.parse((searchParams.get("end_time") ?? searchParams.get("end"))!)
-      : now;
-
-    if (pathname === "/api/usage/prefill/rates") {
-      const settings = await fetchUsageSettings(request.signal).catch(
-        (err: unknown) => {
-          checkUsageEpoch();
-          if (isAdapterAbortError(err)) throw err;
-          return DEFAULT_SETTINGS;
-        },
-      );
-      checkUsageEpoch();
-      return jsonResponse(
-        usageEndpoints.buildCloudPrefillRatesResponse({ settings }),
-        request,
-        usageDebug(1),
-      );
-    }
-    if (pathname === "/api/usage/prefill") {
-      const prefill = await fetchEstimatePrefill(
-        currentOpsIdentity(),
-        undefined,
-        request.signal,
-      ).catch((err: unknown) => {
-        checkUsageEpoch();
-        if (isAdapterAbortError(err)) throw err;
-        return null;
-      });
-      checkUsageEpoch();
-      return jsonResponse(
-        usageEndpoints.buildCloudPrefillResponse({ prefillEstimate: prefill }),
-        request,
-        usageDebug(1),
-      );
-    }
-    if (pathname === "/api/usage/compute") {
-      const computed = await computeUsage({ from: fromMs, to: toMs }, request.signal);
-      checkUsageEpoch();
-      return jsonResponse(computed, request, usageDebug(computed.source === "fastly" ? computed.data.length : 0));
-    }
-
-    // Shares the Compute and front CDN stats read; resolves to null on failure.
-    const costBilling = usageComputeBilling({ from: fromMs, to: toMs }, request.signal);
-    const summaryRef: { current?: ReturnType<typeof fetchUsageSummary> } = {};
-    // Start the 30-day lifecycle reads before fetchUsageSummary so their settings.then()
-    // registers the wider fos_usage read first and fetchUsageSummary slices from it.
-    const storageBillingRead = pathname === "/api/usage/current-storage"
-      ? storageBillingIntervals(now, fromMs, toMs, () => summaryRef.current!, request.signal, checkUsageEpoch)
-      : null;
-    storageBillingRead?.catch(() => {});
-    const summaryRead = fetchUsageSummary({
-      from: fromMs,
-      to: toMs,
-      signal: request.signal,
-    });
-    summaryRef.current = summaryRead;
-    const usageRes = await summaryRead;
-    checkUsageEpoch();
-    const { input, summary } = usageRes;
-    const requestedBucket = searchParams.get("by");
-    const by = requestedBucket === "hour" || requestedBucket === "day"
-      ? requestedBucket
-      : toMs - fromMs <= 2 * 86_400_000 ? "hour" : "day";
-    const resolvedBilling = await costBilling;
-    checkUsageEpoch();
-    const resolvedStorageBilling = storageBillingRead ? await storageBillingRead : null;
-    checkUsageEpoch();
-    const omitIntervals =
-      searchParams.get("include_intervals") === "0" ||
-      searchParams.get("include_intervals") === "false";
-    const rawUsageServiceId = searchParams.get("service_id") ?? request.headers.get("x-service-id");
-    const usageServiceId = rawUsageServiceId ? decodeUriStrict(rawUsageServiceId) : "";
-    const endpointsCacheKey = JSON.stringify([
-      usageServiceId,
-      fromMs,
-      toMs,
-      by,
-      omitIntervals,
+    const usageResponse = await dispatchCloudUsageRequest(
+      request,
+      pathname,
+      searchParams,
+      method,
+      read,
       entryMetaEpoch,
-      startOpsEpoch,
-      currentBillingCacheEpoch(),
-      pathname === "/api/usage/current-storage",
-    ]);
-    const cachedEndpoints = usageEndpointsCache.get(endpointsCacheKey);
-    let endpoints: ReturnType<typeof usageEndpoints.buildCloudUsageEndpoints>;
-    if (
-      cachedEndpoints &&
-      cachedEndpoints.input === input &&
-      cachedEndpoints.summary === summary &&
-      cachedEndpoints.storageBilling === resolvedStorageBilling &&
-      cachedEndpoints.billing === resolvedBilling
-    ) {
-      usageEndpointsCache.delete(endpointsCacheKey);
-      usageEndpointsCache.set(endpointsCacheKey, cachedEndpoints);
-      endpoints = cachedEndpoints.endpoints;
-    } else {
-      endpoints = usageEndpoints.buildCloudUsageEndpoints({
-        fromMs,
-        toMs,
-        by,
-        input,
-        summary,
-        storageBilling: resolvedStorageBilling,
-        billing: resolvedBilling,
-        cdnBandwidthByHour: resolvedBilling?.cdnBandwidthByHour,
-        cdnRequestsByHour: resolvedBilling?.cdnRequestsByHour,
-        omitIntervals,
-      });
-      if (usageEndpointsCache.has(endpointsCacheKey)) {
-        usageEndpointsCache.delete(endpointsCacheKey);
-      }
-      usageEndpointsCache.set(endpointsCacheKey, {
-        input,
-        summary,
-        storageBilling: resolvedStorageBilling,
-        billing: resolvedBilling,
-        endpoints,
-      });
-      while (usageEndpointsCache.size > USAGE_ENDPOINTS_CACHE_MAX) {
-        usageEndpointsCache.delete(usageEndpointsCache.keys().next().value!);
-      }
-    }
-
-    if (pathname === "/api/usage/current-storage") {
-      const payload = endpoints.currentStorage();
-      return jsonResponse(
-        payload,
-        request,
-        usageDebug(resolvedStorageBilling?.intervals.length ?? 0),
-      );
-    }
-    if (pathname === "/api/usage/operations") {
-      const payload = endpoints.operations();
-      return jsonResponse(payload, request, usageDebug(payload.data.length));
-    }
-    if (pathname === "/api/usage/bandwidth") {
-      const payload = endpoints.bandwidth();
-      return jsonResponse(payload, request, usageDebug(payload.data.length));
-    }
-    if (pathname === "/api/usage/log-activity") {
-      const payload = endpoints.logActivity();
-      return jsonResponse(payload, request, usageDebug(payload.data.length));
-    }
+    );
+    if (usageResponse) return usageResponse;
   }
 
-  // Page 6 & 7: Operational Logs, Schema & Usage Log
   if (pathname === "/api/cron-runs" && method === "DELETE") {
     const res = await deleteLogHistory("cron_runs");
     resetCronWireCache();
@@ -4158,7 +4185,6 @@ async function dispatchCloudRequest(
   if (pathname === "/api/admin/metadata-retention" && method === "PATCH") {
     return unsupportedCloudEndpoint(request);
   }
-  // Page 8: Origin Analytics (/api/origin/aggregates)
   if (pathname === "/api/origin/aggregates") {
     const params = await (async () => {
       if (method !== "POST") return {} as Record<string, unknown>;
@@ -4199,7 +4225,6 @@ async function dispatchCloudRequest(
       : handleOriginRequest(request, pathname, url, read);
   }
 
-  // Page 9: Performance Analytics (/api/performance, /api/performance/aggregates)
   if (
     pathname === "/api/performance/aggregates" ||
     pathname === "/api/performance" ||
@@ -4282,7 +4307,6 @@ async function dispatchCloudRequest(
     return out;
   };
 
-  // Page 11: Network Analytics (/api/network/bundle, /api/network-health, /api/network-quality)
   if (
     (pathname === "/api/network/bundle" && method === "POST") ||
     pathname === "/api/network-health" ||
@@ -4315,7 +4339,6 @@ async function dispatchCloudRequest(
     }
   }
 
-  // Page 12: Fastly Value (/api/value/summary, /api/value/*)
   if (pathname === "/api/value/summary" || pathname.startsWith("/api/value/")) {
     const params = await parseRequestParams();
     const chunkPlan = chunkedScans.get(request);
@@ -4332,7 +4355,6 @@ async function dispatchCloudRequest(
     return jsonResponse(data, request);
   }
 
-  // Page 12: Assets Shield (/api/assets/aggregates, /api/assets/*)
   if (
     pathname === "/api/assets/aggregates" ||
     pathname.startsWith("/api/assets/")
@@ -4352,7 +4374,6 @@ async function dispatchCloudRequest(
     return jsonResponse(data, request);
   }
 
-  // Page 13: Real User Monitoring (/api/services/{id}/rum/*)
   const rumServiceMatch = pathname.match(
     /^\/api\/services\/([^/]+)\/rum\/(analytics|live-events|request-log|waterfall)$/,
   );
@@ -4444,7 +4465,6 @@ async function dispatchCloudRequest(
     }
   }
 
-  // Page 14: CMCD Streaming Analytics (/api/cmcd/aggregates, /api/cmcd/*)
   if (pathname === "/api/cmcd/aggregates" || pathname.startsWith("/api/cmcd/")) {
     const params = await parseRequestParams();
     const serviceId = String(params.service_id ?? "default");
@@ -4468,7 +4488,6 @@ async function dispatchCloudRequest(
     return jsonResponse(data, request);
   }
 
-  // Page 15: Sessions & Session Scoring (/api/sessions, /api/sessions/detail, /api/services/{id}/scoring/*)
   if (pathname === "/api/sessions" && method === "POST") {
     const params = await parseRequestParams();
     const { maskIps, role } = resolveMaskIpsAndRole(params);
@@ -4554,7 +4573,6 @@ async function dispatchCloudRequest(
     return jsonResponse(res.body, request, undefined, res.status);
   }
 
-  // Page 15: SQL Query Console (/api/presets, /api/query)
   if (pathname === "/api/presets" && method === "GET") {
     const serviceId =
       searchParams.get("service_id") ??
@@ -4604,8 +4622,6 @@ async function dispatchCloudRequest(
       for (const read of wider) read.release?.();
     }
   }
-
-  // Page 15: Insights (/api/insights, /api/insights/cache-collapse-detail; availability reads footers before the queue)
 
   if (pathname === "/api/insights" && (method === "POST" || method === "GET")) {
     const params = await parseRequestParams();

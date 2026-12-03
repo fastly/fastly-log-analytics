@@ -48,7 +48,6 @@ def stub_source(monkeypatch) -> dict:
 
 @pytest.fixture
 def stub_cron_run(monkeypatch) -> dict[str, MagicMock]:
-    """Mock the cron-run lifecycle so the inner body runs."""
     start = MagicMock(return_value=99)
     log = MagicMock()
     hs_service = MagicMock(service_id="svc-1")
@@ -79,11 +78,7 @@ def stub_cron_run(monkeypatch) -> dict[str, MagicMock]:
     }
 
 
-# ── source / start-cron-run gating ───────────────────────────────────────────
-
-
 def test_returns_when_source_missing(monkeypatch):
-    """No source = no work. Must not raise, must not call insights_endpoint."""
     monkeypatch.setattr("backend.core.fos_client.get_source_for_service", lambda sid: None)
     get_insights_mock = MagicMock()
     monkeypatch.setattr("backend.high_scale.insights.insights_endpoint", get_insights_mock)
@@ -114,12 +109,7 @@ def test_skips_when_start_cron_run_raises(monkeypatch, stub_source, caplog):
     assert any("skipping" in r.message for r in caplog.records)
 
 
-# ── happy paths: admin warm + analyst shapes ─────────────────────────────────
-
-
 def test_success_admin_only_logs_and_records(monkeypatch, stub_source, stub_cron_run):
-    """Sharing inactive → only the admin/unclamped default is warmed, with
-    force_refresh so every tick rewrites the entry (resets the TTL)."""
     get_insights_mock = MagicMock(return_value={"results": [{"foo": 1}]})
     monkeypatch.setattr("backend.high_scale.insights.insights_endpoint", get_insights_mock)
 
@@ -141,9 +131,6 @@ def test_success_admin_only_logs_and_records(monkeypatch, stub_source, stub_cron
 
 
 def test_warms_analyst_shapes_when_sharing_active(monkeypatch, stub_source, stub_cron_run):
-    """Sharing active + two distinct active invite shapes → admin warm plus one
-    warm per shape, each carrying its stable clamp_cache_key + mask_ips +
-    force_refresh."""
     stub_cron_run["mgr"].is_sharing_active.return_value = True
     stub_cron_run["invites"].return_value = [
         {
@@ -170,14 +157,12 @@ def test_warms_analyst_shapes_when_sharing_active(monkeypatch, stub_source, stub
 
     insights_prewarmer._run_insights_prewarmer.__wrapped__("svc-1")
 
-    # 1 admin + 2 analyst shapes.
     assert get_insights_mock.call_count == 3
     analyst_calls = [c for c in get_insights_mock.call_args_list if c.kwargs.get("clamp_cache_key") is not None]
     assert len(analyst_calls) == 2
     for c in analyst_calls:
         assert c.kwargs["force_refresh"] is True
         assert c.args[2] is not None and c.args[3] is not None
-    # The two shapes warm distinct stable keys + the masking split is preserved.
     keys = {c.kwargs["clamp_cache_key"] for c in analyst_calls}
     assert keys == {"||24", "||168"}
     masks = {c.args[4] for c in analyst_calls}
@@ -189,8 +174,6 @@ def test_warms_analyst_shapes_when_sharing_active(monkeypatch, stub_source, stub
 
 
 def test_adaptive_shape_from_extents(monkeypatch, stub_source, stub_cron_run):
-    """Long-history services warm only the adaptive default, not an additional
-    month comparison that competes with foreground dashboard queries."""
     from datetime import UTC, datetime, timedelta
 
     earliest = (datetime.now(UTC) - timedelta(days=53)).isoformat()
@@ -211,7 +194,6 @@ def test_adaptive_shape_from_extents(monkeypatch, stub_source, stub_cron_run):
 
 
 def test_adaptive_shape_without_month_preload(monkeypatch, stub_source, stub_cron_run):
-    """A service with 10 days history warms (24, 168) but skips month preload (<30d)."""
     from datetime import UTC, datetime, timedelta
 
     earliest = (datetime.now(UTC) - timedelta(days=10)).isoformat()
@@ -232,9 +214,6 @@ def test_adaptive_shape_without_month_preload(monkeypatch, stub_source, stub_cro
 
 
 def test_adaptive_shape_applies_to_analyst_warms(monkeypatch, stub_source, stub_cron_run):
-    """Analyst-shape warms use the SAME adaptive pair as the admin warm (the
-    extents both roles pick from are the un-clamped service snapshot), keyed
-    by the invite's stable clamp fragment."""
     from datetime import UTC, datetime, timedelta
 
     earliest = (datetime.now(UTC) - timedelta(days=10)).isoformat()
@@ -256,7 +235,7 @@ def test_adaptive_shape_applies_to_analyst_warms(monkeypatch, stub_source, stub_
 
     insights_prewarmer._run_insights_prewarmer.__wrapped__("svc-1")
 
-    assert get_insights_mock.call_count == 2  # admin + 1 analyst shape
+    assert get_insights_mock.call_count == 2
     analyst_call = next(c for c in get_insights_mock.call_args_list if c.kwargs.get("clamp_cache_key") is not None)
     assert analyst_call.args[1].window_size_hrs == 24.0
     assert analyst_call.args[1].baseline_hours == 168.0
@@ -265,8 +244,6 @@ def test_adaptive_shape_applies_to_analyst_warms(monkeypatch, stub_source, stub_
 
 
 def test_adaptive_shape_young_service(monkeypatch, stub_source, stub_cron_run):
-    """A ~2 h-old service warms the (1, 1) pair — the small-history bucket —
-    so brand-new services aren't prewarmed against a baseline they can't fill."""
     from datetime import UTC, datetime, timedelta
 
     earliest = (datetime.now(UTC) - timedelta(hours=2)).isoformat()
@@ -281,7 +258,6 @@ def test_adaptive_shape_young_service(monkeypatch, stub_source, stub_cron_run):
 
 
 def test_kill_switch_skips_analyst_shapes(monkeypatch, stub_source, stub_cron_run):
-    """INSIGHTS_PREWARM_ANALYST=0 warms admin only even with sharing active."""
     monkeypatch.setenv("INSIGHTS_PREWARM_ANALYST", "0")
     stub_cron_run["mgr"].is_sharing_active.return_value = True
     stub_cron_run["invites"].return_value = [
@@ -300,12 +276,11 @@ def test_kill_switch_skips_analyst_shapes(monkeypatch, stub_source, stub_cron_ru
 
     insights_prewarmer._run_insights_prewarmer.__wrapped__("svc-1")
 
-    get_insights_mock.assert_called_once()  # admin only
+    get_insights_mock.assert_called_once()
     assert "admin + 0 analyst" in stub_cron_run["log"].call_args.kwargs["summary"]
 
 
 def test_success_logs_info_line(monkeypatch, stub_source, stub_cron_run, caplog):
-    """The success path emits a structured INFO line on the scheduler logger."""
     monkeypatch.setattr(
         "backend.high_scale.insights.insights_endpoint",
         MagicMock(return_value={"_is_cached": False}),
@@ -314,13 +289,10 @@ def test_success_logs_info_line(monkeypatch, stub_source, stub_cron_run, caplog)
     with caplog.at_level(logging.INFO, logger="backend.scheduler"):
         insights_prewarmer._run_insights_prewarmer.__wrapped__("svc-1")
 
-    # The INFO line carries the warmed shape (static default here — the
-    # fixture pins a no-extents snapshot).
     assert any("prewarmed 24h/168h in" in r.message for r in caplog.records)
 
 
 def test_display_label_falls_back_to_service_id(monkeypatch, stub_source, stub_cron_run, caplog):
-    """When _display_label returns the service_id itself, no '(svc-id)' suffix."""
     monkeypatch.setattr(
         "backend.cron.jobs.insights_prewarmer._display_label",
         lambda src, sid: sid,
@@ -333,26 +305,17 @@ def test_display_label_falls_back_to_service_id(monkeypatch, stub_source, stub_c
     with caplog.at_level(logging.INFO, logger="backend.scheduler"):
         insights_prewarmer._run_insights_prewarmer.__wrapped__("svc-1")
 
-    # Display string is just 'svc-1' — no parenthesised duplicate.
     msgs = [r.getMessage() for r in caplog.records]
     assert any("svc-1" in m and "(svc-1)" not in m for m in msgs)
 
 
-# ── error paths ──────────────────────────────────────────────────────────────
-
-
 def test_get_insights_raises_records_error_no_rethrow(monkeypatch, stub_source, stub_cron_run, caplog):
-    """If insights_endpoint blows up, the prewarmer must:
-    - not rethrow,
-    - record an 'error' cron run with the exception message,
-    - emit a WARNING log."""
     monkeypatch.setattr(
         "backend.high_scale.insights.insights_endpoint",
         MagicMock(side_effect=RuntimeError("clickhouse exploded")),
     )
 
     with caplog.at_level(logging.WARNING, logger="backend.scheduler"):
-        # Must not raise.
         insights_prewarmer._run_insights_prewarmer.__wrapped__("svc-1")
 
     log_args, log_kwargs = stub_cron_run["log"].call_args
@@ -360,11 +323,7 @@ def test_get_insights_raises_records_error_no_rethrow(monkeypatch, stub_source, 
     assert "clickhouse exploded" in log_kwargs["summary"]
     assert log_kwargs["error_message"] == "clickhouse exploded"
     assert log_kwargs["run_id"] == 99
-    # Warning line emitted.
     assert any("clickhouse exploded" in r.message for r in caplog.records)
-
-
-# ── _active_analyst_shapes: filtering / dedup / cap ──────────────────────────
 
 
 def _inv(**over) -> dict:
@@ -386,12 +345,12 @@ def test_active_analyst_shapes_filters_and_dedups(monkeypatch):
 
     past = (datetime.now(UTC) - timedelta(days=1)).isoformat()
     invites = [
-        _inv(query_window_hours=24),  # keep
-        _inv(query_window_hours=24),  # duplicate → dedup
-        _inv(query_window_hours=24, pii_policy={"mask_ips": True}),  # distinct mask
-        _inv(revoked=1, query_window_hours=24),  # revoked → drop
-        _inv(expires_at=past, query_window_hours=24),  # expired → drop
-        _inv(service_ids=["svc-2"], query_window_hours=24),  # other service → drop
+        _inv(query_window_hours=24),
+        _inv(query_window_hours=24),
+        _inv(query_window_hours=24, pii_policy={"mask_ips": True}),
+        _inv(revoked=1, query_window_hours=24),
+        _inv(expires_at=past, query_window_hours=24),
+        _inv(service_ids=["svc-2"], query_window_hours=24),
     ]
     monkeypatch.setattr("backend.core.share_db.get_remote_invites", lambda: invites)
 
@@ -411,7 +370,6 @@ def test_active_analyst_shapes_caps(monkeypatch, caplog):
 
 
 def test_run_insights_prewarmer_defers_when_active_requests_present(monkeypatch):
-    """When active requests are executing on the dashboard, prewarmer defers."""
     src = {"name": "svc-1", "service_id": "svc-1"}
     monkeypatch.setattr("backend.core.fos_client.get_source_for_service", lambda sid: src)
     monkeypatch.setattr("backend.utils.telemetry.should_defer_cron", lambda task, sid: True)
@@ -424,7 +382,6 @@ def test_run_insights_prewarmer_defers_when_active_requests_present(monkeypatch)
 
 
 def test_run_insights_prewarmer_emits_progress_and_finalizes_duration(monkeypatch):
-    """Prewarmer initializes progress, emits completion event, and finalizes duration in finally block."""
     src = {"name": "svc-1", "service_id": "svc-1"}
     monkeypatch.setattr("backend.core.fos_client.get_source_for_service", lambda sid: src)
     hs_reg = MagicMock()
@@ -521,9 +478,6 @@ def test_error_row_is_single_with_exact_summary_and_no_log_output(monkeypatch, s
     assert log_kwargs["log_output"] is None
 
 
-# ── ingest yield: defer to in-flight log_discovery / rum_discovery ───────────
-
-
 def _mark_warm(service_id: str, age_s: float) -> None:
     import time
 
@@ -559,8 +513,6 @@ def test_defers_tick_when_ingest_running_for_service(monkeypatch, stub_source, s
 
 
 def test_no_deferral_when_ingest_idle_or_other_service(monkeypatch, stub_source, stub_cron_run):
-    """Ingest running for a DIFFERENT service, a finished ingest for this
-    service, and a non-ingest job for this service must not block the warm."""
     from backend.cron.scheduler import end_progress
 
     get_insights_mock = MagicMock(return_value={})
@@ -579,8 +531,6 @@ def test_no_deferral_when_ingest_idle_or_other_service(monkeypatch, stub_source,
 
 
 def test_stale_progress_entry_does_not_defer(monkeypatch, stub_source, stub_cron_run):
-    """A zombie ingest progress entry (no update past the stale window) is not
-    a live ingest and must not hold the prewarmer off."""
     import time
 
     import backend.cron.scheduler as cron_progress
@@ -616,8 +566,6 @@ def test_runs_anyway_when_cache_would_go_cold(monkeypatch, stub_source, stub_cro
 
 
 def test_forced_run_does_not_stop_early_between_shapes(monkeypatch, stub_source, stub_cron_run):
-    """A run forced by the warmth bound warms every shape even while ingest is
-    in flight — stopping early would leave the skipped shapes cold."""
     stub_cron_run["mgr"].is_sharing_active.return_value = True
     stub_cron_run["invites"].return_value = [
         {"revoked": 0, "service_ids": ["svc-1"], "query_window_hours": 24},
@@ -634,9 +582,6 @@ def test_forced_run_does_not_stop_early_between_shapes(monkeypatch, stub_source,
 
 
 def test_stops_early_between_shapes_when_ingest_starts(monkeypatch, stub_source, stub_cron_run, caplog):
-    """Ingest starting mid-tick stops the remaining recomputes; the run still
-    records success, says it stopped early, and does NOT count as a full warm
-    (so the next tick's warmth bound sees the skipped shapes' true age)."""
     stub_cron_run["mgr"].is_sharing_active.return_value = True
     stub_cron_run["invites"].return_value = [
         {"revoked": 0, "service_ids": ["svc-1"], "query_window_hours": 24},
@@ -669,7 +614,6 @@ def test_stops_early_between_shapes_when_ingest_starts(monkeypatch, stub_source,
 
 
 def test_full_warm_records_timestamp(monkeypatch, stub_source, stub_cron_run):
-    """A complete tick stamps the per-service full-warm clock the bound reads."""
     import time
 
     monkeypatch.setattr("backend.high_scale.insights.insights_endpoint", MagicMock(return_value={}))
@@ -691,12 +635,7 @@ def test_failed_warm_does_not_record_timestamp(monkeypatch, stub_source, stub_cr
     assert "svc-1" not in insights_prewarmer._last_full_warm
 
 
-# ── demand-driven prewarm: idle skip, active warm, resume, analyst shapes ─────
-
-
 def test_demand_driven_skips_when_never_requested(monkeypatch, stub_source, stub_cron_run, caplog):
-    """When no /api/insights request has ever been recorded for the service,
-    the prewarmer skips without acquiring a lease or calling insights_endpoint."""
     insights_prewarmer._last_insights_request.clear()
     get_insights_mock = MagicMock()
     monkeypatch.setattr("backend.high_scale.insights.insights_endpoint", get_insights_mock)
@@ -711,12 +650,10 @@ def test_demand_driven_skips_when_never_requested(monkeypatch, stub_source, stub
 
 
 def test_demand_driven_skips_when_idle_past_default_30_minutes(monkeypatch, stub_source, stub_cron_run, caplog):
-    """When the last /api/insights request was >30m ago (default idle_minutes=30),
-    the prewarmer skips even when the cache is cold."""
     import time
 
     insights_prewarmer._last_insights_request["svc-1"] = time.monotonic() - (31 * 60)
-    insights_prewarmer._last_full_warm.clear()  # cache is cold
+    insights_prewarmer._last_full_warm.clear()
     get_insights_mock = MagicMock()
     monkeypatch.setattr("backend.high_scale.insights.insights_endpoint", get_insights_mock)
 
@@ -728,8 +665,6 @@ def test_demand_driven_skips_when_idle_past_default_30_minutes(monkeypatch, stub
 
 
 def test_demand_driven_warms_when_active_within_window(monkeypatch, stub_source, stub_cron_run):
-    """When a request occurred within the idle window (e.g. 10m ago < 30m),
-    the prewarmer runs and warms the cache."""
     import time
 
     insights_prewarmer._last_insights_request["svc-1"] = time.monotonic() - (10 * 60)
@@ -743,8 +678,6 @@ def test_demand_driven_warms_when_active_within_window(monkeypatch, stub_source,
 
 
 def test_demand_driven_resumes_after_new_request_and_warms_analyst_shapes(monkeypatch, stub_source, stub_cron_run):
-    """After skipping while idle, a new /api/insights request (via record_insights_request)
-    resumes prewarming on the next tick for both admin and active analyst shapes."""
     import time
 
     stub_cron_run["mgr"].is_sharing_active.return_value = True
@@ -762,15 +695,12 @@ def test_demand_driven_resumes_after_new_request_and_warms_analyst_shapes(monkey
     get_insights_mock = MagicMock(return_value={})
     monkeypatch.setattr("backend.high_scale.insights.insights_endpoint", get_insights_mock)
 
-    # Tick 1: idle (45m ago) -> skips completely
     insights_prewarmer._last_insights_request["svc-1"] = time.monotonic() - (45 * 60)
     insights_prewarmer._run_insights_prewarmer.__wrapped__("svc-1")
     get_insights_mock.assert_not_called()
 
-    # User (admin or analyst) visits /insights -> records request
     insights_prewarmer.record_insights_request("svc-1")
 
-    # Tick 2: active -> warms admin + 1 analyst shape
     insights_prewarmer._run_insights_prewarmer.__wrapped__("svc-1")
     assert get_insights_mock.call_count == 2
     analyst_calls = [c for c in get_insights_mock.call_args_list if c.kwargs.get("clamp_cache_key") is not None]
@@ -780,32 +710,26 @@ def test_demand_driven_resumes_after_new_request_and_warms_analyst_shapes(monkey
 
 
 def test_demand_driven_idle_minutes_setting_and_env(monkeypatch, stub_source, stub_cron_run):
-    """idle_minutes can be configured per-service via provisioning.cron_insights_prewarmer.idle_minutes
-    or globally via INSIGHTS_PREWARM_IDLE_MINUTES; <= 0 disables idle skipping."""
     import time
 
     get_insights_mock = MagicMock(return_value={})
     monkeypatch.setattr("backend.high_scale.insights.insights_endpoint", get_insights_mock)
 
-    # 1) Service config sets idle_minutes=10; request 12m ago -> skips
     stub_source["provisioning"] = {"cron_insights_prewarmer": {"idle_minutes": 10}}
     insights_prewarmer._last_insights_request["svc-1"] = time.monotonic() - (12 * 60)
     insights_prewarmer._run_insights_prewarmer.__wrapped__("svc-1")
     get_insights_mock.assert_not_called()
 
-    # Request 8m ago (< 10m) -> runs
     insights_prewarmer._last_insights_request["svc-1"] = time.monotonic() - (8 * 60)
     insights_prewarmer._run_insights_prewarmer.__wrapped__("svc-1")
     assert get_insights_mock.call_count == 1
 
-    # 2) Env var INSIGHTS_PREWARM_IDLE_MINUTES=5 when service config omits idle_minutes
     stub_source["provisioning"] = {}
     monkeypatch.setenv("INSIGHTS_PREWARM_IDLE_MINUTES", "5")
     insights_prewarmer._last_insights_request["svc-1"] = time.monotonic() - (6 * 60)
     insights_prewarmer._run_insights_prewarmer.__wrapped__("svc-1")
-    assert get_insights_mock.call_count == 1  # skipped
+    assert get_insights_mock.call_count == 1
 
-    # 3) idle_minutes=0 disables idle skipping even when never requested
     stub_source["provisioning"] = {"cron_insights_prewarmer": {"idle_minutes": 0}}
     insights_prewarmer._last_insights_request.clear()
     insights_prewarmer._run_insights_prewarmer.__wrapped__("svc-1")
@@ -814,8 +738,6 @@ def test_demand_driven_idle_minutes_setting_and_env(monkeypatch, stub_source, st
 
 @pytest.mark.asyncio
 async def test_insights_router_records_request_timestamp(monkeypatch):
-    """POST /api/insights records the service's request timestamp so the
-    demand-driven prewarmer wakes up for that service."""
     from backend.models.analytics import InsightsRequest
     from backend.routers.insights import insights_endpoint
 
@@ -836,8 +758,6 @@ async def test_insights_router_records_request_timestamp(monkeypatch):
 
     assert insights_prewarmer.is_insights_active("svc-router-active") is True
 
-
-# ── scheduler registration & cache-warming contract tests ────────────────────
 
 from tests.cron.conftest import _StubSource as _fake_src
 
@@ -863,16 +783,12 @@ def _fake_cfg(
 
 
 def test_contract_dynamic_registration_gating_and_rescheduling():
-    """Registration is gated on cron_insights_prewarmer.enabled (default true).
-    Updating interval_seconds reschedules the running job cleanly.
-    """
     from unittest.mock import patch
 
     from backend.cron.scheduler import Scheduler
 
     s = Scheduler()
 
-    # Case A: Enabled by default when block omitted
     cfg_default = {
         "service_id": "svc-ip-default",
         "log_period": 60,
@@ -888,7 +804,6 @@ def test_contract_dynamic_registration_gating_and_rescheduling():
         s._sync_jobs()
     assert "insights_prewarmer_svc-ip-default" in s._job_ids
 
-    # Case B: Explicitly disabled
     s._sched.remove_all_jobs()
     s._job_ids.clear()
     cfg_disabled = _fake_cfg("svc-ip-disabled", ip_enabled=False)
@@ -902,7 +817,6 @@ def test_contract_dynamic_registration_gating_and_rescheduling():
         s._sync_jobs()
     assert "insights_prewarmer_svc-ip-disabled" not in s._job_ids
 
-    # Case C: Rescheduling when interval_seconds updated
     mock_job = MagicMock()
     s._sched = MagicMock()
     s._sched.get_job = MagicMock(return_value=mock_job)
@@ -922,7 +836,6 @@ def test_contract_dynamic_registration_gating_and_rescheduling():
 
 
 def test_contract_pod_safety_registers_on_apscheduler():
-    """In distributed High-Scale mode, insights_prewarmer runs strictly on the web serving pod's APScheduler."""
     from unittest.mock import patch
 
     from backend.cron.scheduler import Scheduler
@@ -945,7 +858,6 @@ def test_contract_pod_safety_registers_on_apscheduler():
 
 
 def test_contract_local_safety_permitted_under_dev_no_crons():
-    """Under FLA_DEV_NO_CRONS=1, insights_prewarmer is permitted as a local-safe, read-only cache prewarmer."""
     from unittest.mock import patch
 
     from backend.cron.scheduler import Scheduler
@@ -972,9 +884,6 @@ def test_contract_local_safety_permitted_under_dev_no_crons():
 
 
 def test_contract_cache_warming_and_reuse_across_subsequent_dashboard_queries(monkeypatch, stub_source, stub_cron_run):
-    """When the prewarmer runs, it warms the in-memory ClickHouse insights cache for the adaptive
-    selection. Subsequent calls to hs_insights_endpoint hit the cache without invoking ClickHouse queries.
-    """
     from unittest.mock import patch
 
     from backend.high_scale.ingest_controller import HighScaleService
@@ -1041,11 +950,6 @@ def test_contract_cache_warming_and_reuse_across_subsequent_dashboard_queries(mo
     mock_client.execute.assert_not_called()
 
 
-# ── Merged from tests/cron/test_alerts_evaluation_contract.py ──
-
-"""Consolidated tests for test_alerts_evaluation_contract."""
-
-
 from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
@@ -1053,8 +957,6 @@ import pytest
 
 from backend.cron.jobs import metadata as metadata_job
 from backend.cron.scheduler import Scheduler
-
-# ── Fixtures & Test Helpers ───────────────────────────────────────────────────
 
 
 def _sample_source(service_id: str = "svc-alerts-contract") -> dict:
@@ -1105,11 +1007,7 @@ def _make_alert(
     }
 
 
-# ── 1. Kill-Switch Protection (FLA_DEV_NO_CRONS=1) ───────────────────────────
-
-
 def test_contract_dev_mode_no_crons_skips_execution(monkeypatch):
-    """Under FLA_DEV_NO_CRONS=1, _run_service_alerts_evaluation skips immediately."""
     monkeypatch.setenv("FLA_DEV_NO_CRONS", "1")
     mock_src = MagicMock()
     mock_get_alerts = MagicMock()
@@ -1125,7 +1023,6 @@ def test_contract_dev_mode_no_crons_skips_execution(monkeypatch):
 
 
 def test_contract_dev_mode_no_crons_skips_scheduler_registration(monkeypatch):
-    """Under FLA_DEV_NO_CRONS=1, Scheduler.start() only registers local-safe jobs; alerts is excluded."""
     monkeypatch.setenv("FLA_DEV_NO_CRONS", "1")
     s = Scheduler()
     with patch.object(s, "_add_job") as mock_add:
@@ -1135,21 +1032,15 @@ def test_contract_dev_mode_no_crons_skips_scheduler_registration(monkeypatch):
     assert not any("alerts_evaluation" in (jid or "") for jid in registered_ids)
 
 
-# ── 2. Dynamic Registration Gating & Rescheduling ─────────────────────────────
-
-
 def test_contract_registration_gated_on_service_has_alerts(monkeypatch):
-    """Job is only registered when the service has at least one configured alert."""
     s = Scheduler()
     seen_ids: set[str] = set()
 
-    # Case A: 0 alerts -> not registered
     with patch("backend.cron.scheduler._service_has_alerts", return_value=False):
         s._register_alerts_evaluation_job("svc-test", seconds=60, seen_ids=seen_ids, enabled=True)
     assert "alerts_evaluation_svc-test" not in seen_ids
     assert "alerts_evaluation_svc-test" not in s._job_ids
 
-    # Case B: >=1 alert -> registered with max_instances=1, coalesce=True, misfire_grace_time=60
     with (
         patch("backend.cron.scheduler._service_has_alerts", return_value=True),
         patch.object(s, "_add_job") as mock_add,
@@ -1168,7 +1059,6 @@ def test_contract_registration_gated_on_service_has_alerts(monkeypatch):
 
 
 def test_contract_registration_gated_on_cron_alerts_enabled(monkeypatch):
-    """When cron_alerts.enabled is False, registration is bypassed."""
     s = Scheduler()
     seen_ids: set[str] = set()
 
@@ -1180,7 +1070,6 @@ def test_contract_registration_gated_on_cron_alerts_enabled(monkeypatch):
 
 
 def test_contract_rescheduling_when_interval_seconds_changes():
-    """When interval_seconds changes, existing job is rescheduled."""
     s = Scheduler()
     mock_job = MagicMock()
     s._sched = MagicMock()
@@ -1196,7 +1085,6 @@ def test_contract_rescheduling_when_interval_seconds_changes():
 
 
 def test_contract_unregistration_when_all_alerts_deleted():
-    """When a service has no alerts remaining, _sync_jobs omits it and unregisters the job."""
     s = Scheduler()
     service_id = "svc-del-alerts"
     job_id = f"alerts_evaluation_{service_id}"
@@ -1223,11 +1111,7 @@ def test_contract_unregistration_when_all_alerts_deleted():
     s._sched.remove_job.assert_called_once_with(job_id)
 
 
-# ── 3. Politeness Deferral (Interactive UI Query Protection) ───────────────────
-
-
 def test_contract_politeness_deferral_when_active_requests_present():
-    """When should_defer_cron returns True, evaluation defers without touching alerts or DB."""
     src = _sample_source()
     mock_get_alerts = MagicMock()
     mock_log_cron = MagicMock()
@@ -1245,11 +1129,7 @@ def test_contract_politeness_deferral_when_active_requests_present():
     mock_log_cron.assert_not_called()
 
 
-# ── 4. Early Exit When No Enabled Alerts Configured ────────────────────────────
-
-
 def test_contract_early_exit_when_no_alerts_configured():
-    """When alerts list is empty, logs 'skipped' with summary."""
     src = _sample_source()
     log_calls = []
 
@@ -1268,7 +1148,6 @@ def test_contract_early_exit_when_no_alerts_configured():
 
 
 def test_contract_early_exit_when_all_alerts_disabled():
-    """When all alerts are enabled=False, logs 'skipped' without evaluating."""
     src = _sample_source()
     alerts = [
         _make_alert("svc-alerts-contract", alert_id="a1", enabled=False),
@@ -1292,11 +1171,7 @@ def test_contract_early_exit_when_all_alerts_disabled():
     assert kwargs.get("summary") == "No alerts configured"
 
 
-# ── 5. ClickHouse Metrics Evaluation & Lookback Window ───────────────────────
-
-
 def test_contract_clickhouse_metrics_evaluation_and_query_attribution():
-    """Evaluates metrics against ClickHouse request_facts with window_min."""
     from backend.routers.alerts import _evaluate_alert
 
     src = _sample_source("svc_alerts_contract")
@@ -1333,7 +1208,6 @@ def test_contract_clickhouse_metrics_evaluation_and_query_attribution():
 
 
 def test_contract_skips_evaluation_if_logs_are_stale():
-    """If MAX(event_timestamp) is older than 30 minutes, _evaluate_alert returns not fired."""
     from backend.routers.alerts import _evaluate_alert
 
     stale_ts = datetime.now(UTC) - timedelta(minutes=45)
@@ -1352,7 +1226,6 @@ def test_contract_skips_evaluation_if_logs_are_stale():
 
 
 def test_contract_resilience_per_alert_eval_failure_continues():
-    """An exception during evaluation of one alert does not prevent evaluation of subsequent alerts."""
     src = _sample_source()
     alerts = [
         _make_alert("svc-alerts-contract", alert_id="broken-1", name="Broken Alert"),
@@ -1381,15 +1254,10 @@ def test_contract_resilience_per_alert_eval_failure_continues():
     ):
         metadata_job._run_service_alerts_evaluation("svc-alerts-contract")
 
-    # Both alerts were attempted
     assert eval_order == ["broken-1", "healthy-2"]
 
 
-# ── 6. Two-Phase Execution (Debouncing Before Dispatch) ────────────────────────
-
-
 def test_contract_two_phase_execution_timestamps_and_state_export_before_webhooks():
-    """update_last_triggered and export_admin_state MUST execute strictly before any outbound HTTP POST."""
     src = _sample_source()
     alerts = [
         _make_alert("svc-alerts-contract", alert_id="a1", webhook_url="https://webhook.example/hook"),
@@ -1433,11 +1301,7 @@ def test_contract_two_phase_execution_timestamps_and_state_export_before_webhook
     ]
 
 
-# ── 7. Notification Dispatch Resilience & Channel Multi-Payloads ──────────────
-
-
 def test_contract_notification_dispatch_channel_payloads_and_timeouts():
-    """Dispatches bounded 5s requests across Slack, PagerDuty, generic webhook channels, and legacy webhook."""
     src = _sample_source()
     channels = [
         {"type": "slack", "url": "https://hooks.slack.com/services/test"},
@@ -1492,16 +1356,13 @@ def test_contract_notification_dispatch_channel_payloads_and_timeouts():
     ):
         metadata_job._run_service_alerts_evaluation("svc-alerts-contract")
 
-    # 4 outbound requests total (legacy webhook + Slack + PagerDuty + generic webhook)
     assert len(captured_posts) == 4
     for post in captured_posts:
         assert post["kwargs"].get("timeout") == 5
 
-    # Check Legacy Webhook
     legacy_post = next(p for p in captured_posts if p["url"] == "https://legacy.webhook.example/alert")
     assert legacy_post["kwargs"]["json"] == payload
 
-    # Check Slack payload structure
     slack_post = next(p for p in captured_posts if p["url"] == "https://hooks.slack.com/services/test")
     slack_blocks = slack_post["kwargs"]["json"]["blocks"]
     assert any("Alert Triggered: Latency High" in b.get("text", {}).get("text", "") for b in slack_blocks)
@@ -1510,20 +1371,17 @@ def test_contract_notification_dispatch_channel_payloads_and_timeouts():
     assert any("latency_p95" in ft for ft in field_texts)
     assert any("500.0" in ft for ft in field_texts)
 
-    # Check PagerDuty Events API v2 payload structure
     pd_post = next(p for p in captured_posts if p["url"] == "https://events.pagerduty.com/v2/enqueue")
     pd_json = pd_post["kwargs"]["json"]
     assert pd_json["event_action"] == "trigger"
     assert pd_json["payload"]["severity"] == "critical"
     assert pd_json["payload"]["component"] == "latency_p95"
 
-    # Check Webhook Channel payload
     webhook_post = next(p for p in captured_posts if p["url"] == "https://custom.webhook.example/alert")
     assert webhook_post["kwargs"]["json"] == payload
 
 
 def test_contract_notification_failure_resilience_and_collection():
-    """A network or timeout error on one channel/webhook does not block remaining dispatches and yields warning."""
     src = _sample_source()
     channels = [
         {"type": "slack", "url": "https://broken-slack.example"},
@@ -1570,14 +1428,12 @@ def test_contract_notification_failure_resilience_and_collection():
     ):
         metadata_job._run_service_alerts_evaluation("svc-alerts-contract")
 
-    # All three URLs were attempted
     assert attempted_urls == [
         "https://broken-legacy.example",
         "https://broken-slack.example",
         "https://working-slack.example",
     ]
 
-    # Warning status logged with failure details in summary
     assert len(log_calls) == 1
     args, kwargs = log_calls[0]
     assert args[3] == "warning"
@@ -1585,11 +1441,7 @@ def test_contract_notification_failure_resilience_and_collection():
     assert "broken-legacy" in kwargs.get("summary", "") or "webhook for" in kwargs.get("summary", "")
 
 
-# ── 8. Execution Status Contract ──────────────────────────────────────────────
-
-
 def test_contract_status_warning_when_alert_triggers():
-    """When an alert triggers, status='warning' with rows_ingested=n_trig and files_downloaded=n_eval."""
     src = _sample_source()
     alerts = [
         _make_alert("svc-alerts-contract", alert_id="a1", name="Alert 1"),
@@ -1620,13 +1472,12 @@ def test_contract_status_warning_when_alert_triggers():
     assert len(log_calls) == 1
     args, kwargs = log_calls[0]
     assert args[3] == "warning"
-    assert kwargs.get("files_downloaded") == 2  # n_eval
-    assert kwargs.get("rows_ingested") == 1  # n_trig
+    assert kwargs.get("files_downloaded") == 2
+    assert kwargs.get("rows_ingested") == 1
     assert "Evaluated 2 alerts. 1 alert triggered." in kwargs.get("summary", "")
 
 
 def test_contract_status_success_when_no_alerts_trigger():
-    """When no alerts trigger and no webhooks fail, status='success'."""
     src = _sample_source()
     alerts = [
         _make_alert("svc-alerts-contract", alert_id="a1", name="Alert 1"),
@@ -1658,7 +1509,6 @@ def test_contract_status_success_when_no_alerts_trigger():
 
 
 def test_contract_status_error_on_unhandled_exception():
-    """When an unexpected exception occurs during evaluation, status='error' with error_message."""
     src = _sample_source()
     alerts = [_make_alert("svc-alerts-contract", alert_id="a1")]
     log_calls = []
@@ -1687,11 +1537,7 @@ def test_contract_status_error_on_unhandled_exception():
     assert "traceback" in kwargs.get("error_message", "").lower()
 
 
-# ── 9. Telemetry Attribution, Progress Events & Duration Finalization ─────────
-
-
 def test_contract_progress_events_and_duration_finalization():
-    """Emits start, status, and done progress events and finalizes duration in guaranteed finally block."""
     src = _sample_source()
     alerts = [_make_alert("svc-alerts-contract", alert_id="a1", name="Bandwidth Surge")]
     progress_events = []
@@ -1719,23 +1565,19 @@ def test_contract_progress_events_and_duration_finalization():
     ):
         metadata_job._run_service_alerts_evaluation("svc-alerts-contract")
 
-    # start_progress called with run_id=108, task="alerts"
     mock_start_prog.assert_called_once_with(108, service_id="svc-alerts-contract", task="alerts")
 
-    # Progress events: status for trigger + done
     assert len(progress_events) == 2
     assert progress_events[0]["type"] == "status"
     assert "Alert triggered: Bandwidth Surge" in progress_events[0]["message"]
     assert progress_events[1]["type"] == "done"
     assert "Evaluated 1 alert" in progress_events[1]["message"]
 
-    # end_progress and finalize_cron_duration called
     mock_end_prog.assert_called_once_with(108)
     mock_finalize.assert_called_once()
 
 
 def test_contract_alerts_job_module_exports():
-    """backend.cron.jobs.metadata exports all required alert evaluation entrypoints."""
     assert hasattr(metadata_job, "_run_service_alerts_evaluation")
     assert hasattr(metadata_job, "_post_alert_webhook")
     assert hasattr(metadata_job, "_post_slack_notification")
@@ -1788,8 +1630,6 @@ def test_error_row_has_zero_counters_run_id_and_no_log_output():
     assert kwargs["log_output"] is None
     end_progress.assert_called_once_with(108)
 
-
-# ── Merged from test_webhook_senders.py ──────────────────────────────────────────────
 
 import socket
 
@@ -1992,7 +1832,6 @@ class TestWebhookSenders:
         ):
             metadata._run_service_alerts_evaluation("svc-alerts-contract")
 
-        # 403 is non-retryable (1 attempt); ConnectError retries 3 times.
         assert sum("SECRET_LEGACY_TOKEN" in u for u in attempts) == 1
         assert sum("SECRET_SLACK_TOKEN" in u for u in attempts) == 3
 

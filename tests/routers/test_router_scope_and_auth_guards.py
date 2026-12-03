@@ -1,5 +1,3 @@
-"""Security Regression Suite — router scope, metrics lockdown, and analyst auth guards."""
-
 from __future__ import annotations
 
 import sqlite3
@@ -59,9 +57,6 @@ def _build_sec05_app() -> FastAPI:
     return app
 
 
-# ── /metrics scrape lockdown & K8s pod compatibility ────────────────
-
-
 def test_metrics_blocks_proxied_and_analyst_requests_allows_pod_and_gateway(monkeypatch):
     app = _build_sec05_app()
     monkeypatch.setenv("ADMIN_GATEWAY_REQUIRED", "1")
@@ -69,7 +64,6 @@ def test_metrics_blocks_proxied_and_analyst_requests_allows_pod_and_gateway(monk
     monkeypatch.setenv("ADMIN_GATEWAY_SECRET", secret)
 
     with TestClient(app) as client:
-        # Proxied by Caddy or Public Gateway -> 403 admin_only
         r_caddy = client.get("/metrics", headers={"X-Proxied-By-Caddy": "true", "Host": "testserver"})
         assert r_caddy.status_code == 403
         assert r_caddy.json()["error"] == "admin_only"
@@ -77,25 +71,20 @@ def test_metrics_blocks_proxied_and_analyst_requests_allows_pod_and_gateway(monk
         r_pub = client.get("/metrics", headers={"X-FLA-Public-Gateway": "true", "Host": "testserver"})
         assert r_pub.status_code == 403
 
-        # Spoofed X-Forwarded-For -> 403
         r_xff = client.get("/metrics", headers={"X-Forwarded-For": "203.0.113.5", "Host": "testserver"})
         assert r_xff.status_code == 403
 
-        # Authenticated admin-gateway -> 200 (even though middleware strips X-Admin-Gateway-Token!)
         r_gw = client.get("/metrics", headers={"X-Admin-Gateway-Token": secret, "Host": "admin.example.com"})
         assert r_gw.status_code == 200
         assert "text/plain" in r_gw.headers.get("content-type", "")
 
-    # Direct K8s Prometheus pod IP scrape (10.42.1.15:8000, no proxy headers, ADMIN_GATEWAY_REQUIRED=1) -> 200
     with TestClient(app, client=("10.42.1.15", 51234), base_url="http://10.42.1.15:8000") as pod_client:
         r_pod = pod_client.get("/metrics")
         assert r_pod.status_code == 200
 
-        # Same pod IP carrying an analyst session cookie -> 403!
         r_cookie = pod_client.get("/metrics", headers={"Cookie": f"{ANALYST_SESSION_COOKIE}=tok-analyst-123456"})
         assert r_cookie.status_code == 403
 
-        # Explicit METRICS_SCRAPE_CIDRS narrows allowed pod IPs
         monkeypatch.setenv("METRICS_SCRAPE_CIDRS", "10.99.0.0/16")
         r_narrow_deny = pod_client.get("/metrics")
         assert r_narrow_deny.status_code == 403
@@ -103,9 +92,6 @@ def test_metrics_blocks_proxied_and_analyst_requests_allows_pod_and_gateway(monk
     with TestClient(app, client=("10.99.2.10", 51234), base_url="http://10.99.2.10:8000") as prom_client:
         r_narrow_ok = prom_client.get("/metrics")
         assert r_narrow_ok.status_code == 200
-
-
-# ── /api/bootstrap session binding, service projection & debug SQL ──
 
 
 def test_bootstrap_enforces_fingerprint_ip_whitelist_and_sharing_active(monkeypatch):
@@ -140,21 +126,18 @@ def test_bootstrap_enforces_fingerprint_ip_whitelist_and_sharing_active(monkeypa
         s = getattr(request.state, "analyst_session", None)
         return {"authenticated": s is not None, "needs_login": s is None}
 
-    # 1. Valid analyst request from whitelisted IP + matching UA -> 200 authenticated
     with TestClient(app, client=("198.51.100.10", 40000), base_url="https://share.example.com") as ok_client:
         ok_client.cookies.set(ANALYST_SESSION_COOKIE, sess.session_id)
         r_ok = ok_client.get("/api/bootstrap", headers={"X-Proxied-By-Caddy": "true", **ua_headers})
         assert r_ok.status_code == 200
         assert r_ok.json()["authenticated"] is True
 
-    # 2. Non-whitelisted IP -> 403 ip_not_whitelisted
     with TestClient(app, client=("203.0.113.77", 40000), base_url="https://share.example.com") as bad_ip_client:
         bad_ip_client.cookies.set(ANALYST_SESSION_COOKIE, sess.session_id)
         r_ip = bad_ip_client.get("/api/bootstrap", headers={"X-Proxied-By-Caddy": "true", **ua_headers})
         assert r_ip.status_code == 403
         assert r_ip.json()["error"] == "ip_not_whitelisted"
 
-    # 3. Live admin tightening of ip_whitelist blocks even current_ip == session.ip_address
     con = share_db.get_global_share_con()
     con.execute("UPDATE remote_invites SET ip_whitelist = ? WHERE id = ?", ("198.51.100.99/32", inv["id"]))
     con.commit()
@@ -164,7 +147,6 @@ def test_bootstrap_enforces_fingerprint_ip_whitelist_and_sharing_active(monkeypa
         assert r_tight.status_code == 403
         assert r_tight.json()["error"] == "ip_not_whitelisted"
 
-    # Restore whitelist and verify UA fingerprint mismatch boots the session -> 401
     con.execute("UPDATE remote_invites SET ip_whitelist = ? WHERE id = ?", ("198.51.100.10/32", inv["id"]))
     con.commit()
     with TestClient(app, client=("198.51.100.10", 40000), base_url="https://share.example.com") as bad_fp_client:
@@ -232,19 +214,14 @@ def test_debug_router_blocks_remote_and_analyst_even_when_visibility_both():
     app.include_router(bootstrap_mod.debug_router)
 
     with TestClient(app) as client:
-        # Local admin -> 200
         assert client.get("/api/debug/recent-postgres").status_code == 200
 
-        # Remote caller (via proxy header) without middleware -> still 403 admin_only!
         r = client.get("/api/debug/recent-postgres", headers={"X-Proxied-By-Caddy": "true"})
         assert r.status_code == 403
         assert r.json()["detail"]["error"] == "admin_only"
         r_post = client.post("/api/debug/clear-postgres", headers={"X-Proxied-By-Caddy": "true"})
         assert r_post.status_code == 403
         assert r_post.json()["detail"]["error"] == "admin_only"
-
-
-# ── Historical/future analyst window clamp on live Control Room ─────
 
 
 def test_control_room_live_endpoints_reject_historical_and_future_analyst_windows(monkeypatch):
@@ -282,7 +259,6 @@ def test_control_room_live_endpoints_reject_historical_and_future_analyst_window
             path_params={"service_id": "svc-a"},
         )
 
-    # Historical window -> 403 time_window_expired across all 3 live handlers
     import asyncio
 
     with pytest.raises(HTTPException) as exc_seed:
@@ -310,18 +286,13 @@ def test_control_room_live_endpoints_reject_historical_and_future_analyst_window
     assert exc_err.value.status_code == 403
     assert exc_err.value.detail["error"] == "time_window_expired"
 
-    # Future window -> 403 time_window_future
     with pytest.raises(HTTPException) as exc_fut:
         control_room_mod._enforce_live_stream_window(_req(future_sess))
     assert exc_fut.value.status_code == 403
     assert exc_fut.value.detail["error"] == "time_window_future"
 
-    # Rolling window analyst & admin pass without false-positive microsecond race
     control_room_mod._enforce_live_stream_window(_req(rolling_sess))
     control_room_mod._enforce_live_stream_window(_req(None))
-
-
-# ── Scoring session events gate, top-flagged masking & saved views ──
 
 
 def test_scoring_session_events_and_top_flagged_enforce_pii_policy(monkeypatch):
@@ -352,7 +323,6 @@ def test_scoring_session_events_and_top_flagged_enforce_pii_policy(monkeypatch):
         },
     )
 
-    # Masked analyst -> 403 pii_policy_violation on scoring_session_events
     with pytest.raises(HTTPException) as exc_masked:
         scoring_mod.scoring_session_events(
             request=_req(masked_sess), service_id="svc-a", sid="deadbeef1234", since_days=7
@@ -360,13 +330,11 @@ def test_scoring_session_events_and_top_flagged_enforce_pii_policy(monkeypatch):
     assert exc_masked.value.status_code == 403
     assert exc_masked.value.detail["error"] == "pii_policy_violation"
 
-    # Unmasked analyst -> 200
     res_unmasked = scoring_mod.scoring_session_events(
         request=_req(unmasked_sess), service_id="svc-a", sid="deadbeef1234", since_days=7
     )
     assert res_unmasked["event_count"] == 1
 
-    # Direct call to scoring_top_flagged masks IP and redacts edge_sid when mask_ips=True
     scoring_mod._bust_analytics_cache("svc-a")
     monkeypatch.setattr(
         scoring_mod,
@@ -420,7 +388,6 @@ def test_saved_views_hide_all_18_pii_filter_keys_when_mask_ips_true(pii_key):
     filtered = share_db.filter_saved_views_for_pii(views, {"mask_ips": True})
     assert [v.id for v in filtered] == ["v-safe"]
 
-    # When mask_ips=False, all views are returned
     unfiltered = share_db.filter_saved_views_for_pii(views, {"mask_ips": False})
     assert len(unfiltered) == 4
 
@@ -452,18 +419,13 @@ def test_views_router_filters_for_masked_analyst_and_blocks_analyst_mutations(mo
     out = alerts_mod.list_views("svc-a", analyst_req, limit=100)
     assert [v.id for v in out] == ["v-ok"]
 
-    # Admin sees both
     admin_req = SimpleNamespace(state=SimpleNamespace(analyst_session=None, is_remote=False), headers={})
     out_admin = alerts_mod.list_views("svc-a", admin_req, limit=100)
     assert [v.id for v in out_admin] == ["v-ip", "v-ok"]
 
-    # Live dashboard filter check allows "oip" (out-of-scope contract) while blocking "c_ip" and "edge_sid"
     assert "oip" not in remote_access._EXTRA_FORBIDDEN_FILTER_COLS
     assert "c_ip" in remote_access._EXTRA_FORBIDDEN_FILTER_COLS
     assert "edge_sid" in remote_access._PII_FORBIDDEN_FILTER_COLS
-
-
-# ── Iteration 2 Hardening Regressions (V4, C1, C2, C3, F2, F6) ───────────────
 
 
 @pytest.mark.security_regression
@@ -499,7 +461,6 @@ def test_shared_pii_keys_and_saved_view_bypass_matrix() -> None:
         assert share_db.saved_view_contains_pii(bv) is True
     assert share_db.saved_view_contains_pii(safe_dict_view) is False
 
-    # apply_pii_policy masks oip and clears top_ips when mask_ips=True
     masked = share_db.apply_pii_policy(
         {"oip": "151.101.1.51", "top_ips": ["203.0.113.9", "198.51.100.4"], "edge_sid": "sid-secret"},
         {"mask_ips": True},
@@ -547,7 +508,6 @@ def test_control_room_seed_sse_tick_expiry_and_error_scrubbing(monkeypatch: pyte
     assert seed_res.ticks[0]["oip"] == "198.51.100.xxx"
     assert seed_res.ticks[0]["edge_sid"] == "[redacted]"
 
-    # realtime_stream SSE generator masks tick 1 and stops before tick 2 when query_end_time expires mid-stream
     async def _fake_subscribe(_sid: str):
         yield dict(raw_tick)
         masked_sess.query_end_time = (datetime.now(UTC) - timedelta(seconds=5)).isoformat().replace("+00:00", "Z")
@@ -573,7 +533,6 @@ def test_control_room_seed_sse_tick_expiry_and_error_scrubbing(monkeypatch: pyte
     assert emitted[0]["oip"] == "198.51.100.xxx"
     assert emitted[0]["edge_sid"] == "[redacted]"
 
-    # _mask_error_events handles missing client_ip, masks oip/edge_sid, scrubs URL IPs, and preserves UA versions
     events = [
         {
             "event_id": "ev-1",
@@ -633,7 +592,6 @@ def test_control_room_correlate_pii_window_and_bucket_merging(monkeypatch: pytes
     )
     fake_reg = SimpleNamespace(resolve=lambda sid: fake_hs if sid == "svc-a" else None)
 
-    # 1. Direct handler rejects session-ID dimensions when mask_ips=True
     for sess_dim in ("cookie_session", "edge_sid"):
         with pytest.raises(HTTPException) as exc_sid:
             asyncio.run(
@@ -648,7 +606,6 @@ def test_control_room_correlate_pii_window_and_bucket_merging(monkeypatch: pytes
         assert exc_sid.value.status_code == 403
         assert exc_sid.value.detail["error"] == "pii_policy_violation"
 
-    # 2. Correlating by oip clamps start to query_start_time AND merges /24 masked buckets!
     corr = asyncio.run(
         control_room_mod.control_room_correlate(
             body=CorrelateRequest(dimension="oip", window_minutes=60, limit=10),
@@ -661,7 +618,6 @@ def test_control_room_correlate_pii_window_and_bucket_merging(monkeypatch: pytes
     assert corr["top"] == [{"value": "151.101.1.xxx", "count": 8}]
     assert captured_params["start"] >= datetime.now(UTC) - timedelta(minutes=3)
 
-    # 2b. Correlating by non-IP text dimension ("url") scrubs embedded IPs and merges buckets
     url_hs = SimpleNamespace(
         service_id="svc-a",
         client=SimpleNamespace(
@@ -686,7 +642,6 @@ def test_control_room_correlate_pii_window_and_bucket_merging(monkeypatch: pytes
     )
     assert corr_url["top"] == [{"value": "/proxy/203.0.113.xxx/status", "count": 5}]
 
-    # 3. Real HTTP TestClient through RemoteAccessMiddleware blocks dimension="cookie_session" / "ip" -> 403
     mgr = tunnel.get_tunnel_manager()
     mgr.start_sharing(public_endpoint="https://share.example.com")
     monkeypatch.setattr(svcconfig, "load_config", lambda sid: {"service_id": sid} if sid == "svc-a" else None)
@@ -724,9 +679,6 @@ def test_control_room_correlate_pii_window_and_bucket_merging(monkeypatch: pytes
         )
         assert r_corr_gate.status_code == 403
         assert r_corr_gate.json()["error"] == "read_only"
-
-
-# ── Saved View & Session Masking Hardening Regressions ───────────────────────
 
 
 def _provision_masked_http_analyst(

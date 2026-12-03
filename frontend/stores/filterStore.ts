@@ -115,12 +115,11 @@ interface FilterState {
 }
 
 export const useFilterStore = create<FilterState>((set, get) => ({
-  // Default to last 24h.
   startTime: formatISO(subDays(new Date(), 1)),
   endTime: formatISO(new Date()),
   filters: [],
   edgeOnly: false,
-  isAutoRange: true, // Start with auto-range enabled for first data discovery
+  isAutoRange: true,
   relativeRange: null,
   compareMode: false,
   compareStartTime: null,
@@ -213,13 +212,10 @@ export const useFilterStore = create<FilterState>((set, get) => ({
     })),
 
   addFilter: (column, value, mode) => set((state) => {
-    // Reject column names matching /_\d+$/. buildFiltersPayload uses
-    // `_<n>` as a dedup suffix when the same column needs both include
-    // and exclude buckets, and hydrateFilterStoreFromUrl (lib/urlFilterHydration.ts) strips that suffix on
-    // URL hydration. A column literally ending in `_<digit>` (e.g.
-    // `response_1`) would be silently corrupted on round-trip. The
-    // field catalog (source schema) is the source of truth for column
-    // names; any future field naming convention must avoid the collision.
+    // Reject column names matching /_\d+$/. buildFiltersPayload appends `_<n>` when
+    // a column has both include and exclude buckets, and hydrateFilterStoreFromUrl
+    // (lib/urlFilter.ts) strips that suffix on URL hydration, so literal `_<digit>`
+    // column names would corrupt on round-trip.
     if (/_\d+$/.test(column)) {
       console.warn(
         `[filterStore] addFilter: dropping column "${column}" — column names ending in _<digit> ` +
@@ -228,7 +224,6 @@ export const useFilterStore = create<FilterState>((set, get) => ({
       return state
     }
 
-    // If exact filter already exists, don't duplicate
     const exists = state.filters.find(f => f.column === column && f.value === value)
     if (exists) return state
 
@@ -298,7 +293,6 @@ export const usePopGeoStore = create<PopGeoState>((set) => ({
   setLocations: (locations) => set({ locations }),
 }))
 
-// ── Debug Store ──────────────────────────────────────────────────────────────
 export interface ApiCallEntry {
   id?: string | number
   source: string
@@ -393,7 +387,6 @@ export const useSessionRoleStore = create<SessionRoleState>((set) => ({
 
 export const selectIsRemoteAnalyst = (state: SessionRoleState): boolean => state.role !== 'admin'
 
-// ── Timezone Store ───────────────────────────────────────────────────────────
 interface TimezoneState {
   mode: 'system' | 'manual'
   timezone: string
@@ -434,7 +427,6 @@ export const useTimezoneStore = create<TimezoneState>()(
   )
 )
 
-// ── Service Store ────────────────────────────────────────────────────────────
 export interface Service {
   id: string
   name: string

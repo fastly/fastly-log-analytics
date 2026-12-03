@@ -81,15 +81,11 @@ export type WithRequiredNullable<T, K extends keyof StripIndex<T>> = Simplify<
   Omit<StripIndex<T>, K> & { [P in K]-?: Exclude<StripIndex<T>[P], undefined> }
 >
 
-// ── Shared request/response primitives ───────────────────────────────────────
-
 /** Sourced from the generated OpenAPI schema — includes the caller field. */
 export type DebugQuery = components['schemas']['DebugQuery']
 
 /** Sourced from the generated OpenAPI schema — includes the caller field. */
 export type DebugCall = components['schemas']['DebugCall']
-
-// ─────────────────────────────────────────────────────────────────────────────
 
 export type { components } from '@/types/api.generated'
 
@@ -129,8 +125,6 @@ export type SessionsResponse = components['schemas']['SessionsResponse']
 
 export type SessionDetailResponse = components['schemas']['SessionDetailResponse']
 
-// ── Filter Types & Payload Builder (folded from filters.ts) ──────────────────
-
 type FilterSpec = components["schemas"]["FilterSpec"]
 export type FilterMode = FilterSpec["mode"] | "~" | "!~" | ">" | "<" | ">=" | "<="
 export type FiltersPayload = Record<string, FilterSpec>
@@ -145,14 +139,11 @@ export interface FilterPill {
 /**
  * Build a FiltersPayload from an array of FilterPills.
  *
- * Dedup scheme: when the same column needs both an include AND an exclude
- * bucket, the second bucket gets a `_<n>` suffix (`country`, `country_1`).
- * hydrateFilterStoreFromUrl (lib/urlFilterHydration.ts) strips this suffix
- * on URL hydration, and the backend
- * (backend/repositories/utils/filters.py) strips it when building WHERE
- * clauses. As a consequence, column names literally ending in `_<digit>`
- * would be corrupted on round-trip. filterStore.addFilter guards entry —
- * any future field naming convention must avoid the collision.
+ * Dedup scheme: when the same column needs both include and exclude buckets,
+ * additional buckets get a `_<n>` suffix (`country`, `country_1`).
+ * `hydrateFilterStoreFromUrl` (`lib/urlFilter.ts`) and the backend
+ * (`backend/repositories/utils/filters.py`) strip that suffix, so column names
+ * literally ending in `_<digit>` are rejected at `filterStore.addFilter`.
  */
 export function buildFiltersPayload(filters: FilterPill[]): FiltersPayload {
   const payload: FiltersPayload = {}

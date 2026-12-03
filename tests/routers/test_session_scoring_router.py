@@ -1,5 +1,3 @@
-"""Tests for backend.routers.session_scoring — enable/disable/status/admin/analytics endpoints."""
-
 from __future__ import annotations
 
 import json
@@ -171,9 +169,6 @@ def _assert_analyst_projected(row: dict, *, check_safe: bool = False) -> None:
             assert k in row, f"analyst response should include {k!r}"
 
 
-# ── /scoring/status & edge drift ─────────────────────────────────────────────
-
-
 @pytest.mark.usefixtures("_clear_analytics_cache_between_tests")
 @pytest.mark.parametrize(
     ("cfg", "expected_enabled", "expected_id"),
@@ -317,9 +312,6 @@ def test_status_and_admin_service_id_validation(client, with_config):
         assert client.get(f"/api/services/{bad_svc}/scoring/threshold").status_code == 422
 
 
-# ── /scoring/enable & /scoring/disable ───────────────────────────────────────
-
-
 @pytest.mark.usefixtures("_clear_analytics_cache_between_tests")
 def test_enable_token_resolution(client, with_config):
     with_config[LOG_SVC] = {"service_id": LOG_SVC, "fastly_api_key": ""}
@@ -390,9 +382,6 @@ def test_enable_blocked_when_preflight_pragmas_missing(client, with_config, monk
         assert internal not in msg
 
 
-# ── /scoring/labels CRUD & analyst PII projection ────────────────────────────
-
-
 def _post_label(client, **payload):
     return client.post(f"/api/services/{LOG_SVC}/scoring/labels", json=payload)
 
@@ -414,7 +403,6 @@ def test_labels_crud_and_validation(client):
     assert _post_label(client, sid="abc", label="ugly").status_code == 400
     assert _post_label(client, sid="uncertain1", label="neutral").json()["label"] == "neutral"
 
-    # Upsert on same sid
     r1 = _post_label(client, sid="samesid01", label="bad")
     r2 = _post_label(client, sid="samesid01", label="good", notes="actually fine")
     assert r1.json()["id"] == r2.json()["id"] and r2.json()["label"] == "good"
@@ -425,13 +413,11 @@ def test_labels_crud_and_validation(client):
     ]
     assert len(matches) == 1
 
-    # Patch notes & invalid label
     created = _post_label(client, sid="patchme", label="bad", notes="initial").json()
     rp = _patch_label(client, created["id"], notes="revised")
     assert rp.status_code == 200 and rp.json()["notes"] == "revised" and rp.json()["label"] == "bad"
     assert _patch_label(client, created["id"], label="ugly").status_code == 400
 
-    # Idempotent delete
     del_id = _post_label(client, sid="deleteme", label="bad").json()["id"]
     assert client.delete(f"/api/services/{LOG_SVC}/scoring/labels/{del_id}").status_code == 200
     assert client.delete(f"/api/services/{LOG_SVC}/scoring/labels/{del_id}").status_code == 200
@@ -454,7 +440,6 @@ def test_labels_analyst_pii_projection_and_write_protection(client, monkeypatch)
     }
     _assert_analyst_projected(_ss._project_label_for_analyst(full), check_safe=True)
 
-    # Admin gets full PII
     created = _post_label(
         client,
         sid="admin-pii-test",
@@ -472,7 +457,6 @@ def test_labels_analyst_pii_projection_and_write_protection(client, monkeypatch)
     for k in _LABEL_PII_KEYS:
         assert k in admin_row
 
-    # Analyst GET/POST/PATCH responses omit PII, and write paths strip PII / protect notes
     monkeypatch.setattr(_ss, "_is_analyst_request", lambda req: True)
     analyst_row = next(
         r
@@ -502,9 +486,6 @@ def test_labels_analyst_pii_projection_and_write_protection(client, monkeypatch)
     _assert_analyst_projected(r_patch.json())
     stored_patched = next(row for row in _labels.list_labels(LOG_SVC) if row["sid"] == "admin-pii-test")
     assert stored_patched["notes"] == "admin-original" and stored_patched["label"] == "good"
-
-
-# ── /scoring/analytics composite & read endpoints ────────────────────────────
 
 
 def _patch_composite_subcalls(monkeypatch, *, eval_raises=False):
@@ -632,9 +613,6 @@ def test_analytics_cache_bust_and_inflight_cleanup():
     assert produced["flag"] is False and key not in _ss._inflight
 
 
-# ── /scoring/evaluation, /curves, /threshold-preview, /retrain, /sessions, /health, /dashboard ──
-
-
 @pytest.mark.usefixtures("_clear_analytics_cache_between_tests")
 @pytest.mark.parametrize(
     ("path", "flag_key"),
@@ -683,7 +661,6 @@ def test_evaluation_and_curves_when_min_samples_met(client, with_config):
     assert c_body["has_min_samples"] is True and c_body["auc"] == 1.0
     assert len(c_body["roc"]) == 101 and len(c_body["pr"]) == 101
 
-    # Missing matrix graceful error
     _ss._analytics_cache.clear()
     with (
         _patch_labels(fake_labels, fake_counts),
@@ -721,7 +698,6 @@ def test_threshold_preview_bucketing_and_extremes(client, with_config):
     assert body["passed"]["good"] == 1 and body["passed"]["bad"] == 1
     assert abs(body["precision"] - 2 / 3) < 0.01 and abs(body["recall"] - 2 / 3) < 0.01
 
-    # Extreme thresholds (0 vs 100)
     _provisioned_cols = [{"column_name": c} for c in ("edge", *tuple(_SCORING_COLUMNS))]
     call_count = {"n": 0}
 
@@ -846,9 +822,6 @@ def test_scoring_health_wire_shape_and_fail_open_breakdown(client, with_config):
     assert r_empty.json()["fail_open_breakdown"] == []
 
 
-# ── /scoring/threshold, /matrix-versions, /audit ────────────────────────────
-
-
 @pytest.mark.usefixtures("_clear_analytics_cache_between_tests")
 def test_scoring_threshold_get_and_put(client, with_config, monkeypatch):
     with_config[LOG_SVC] = {"service_id": LOG_SVC, "scoring": {"enabled": True}}
@@ -895,7 +868,6 @@ def test_matrix_versions_list_and_restore(client, with_config, monkeypatch, tmp_
         r_list = client.get(f"/api/services/{LOG_SVC}/scoring/matrix-versions").json()
     assert len(r_list["versions"]) == 3 and r_list["current_version"] == "2026-06-03-c"
 
-    # Restore validation gates
     with patch("backend.core.metadata.base.restore_scoring_matrix_version") as mock_restore:
         assert client.post(f"/api/services/{LOG_SVC}/scoring/matrix-versions/2026-06-01-a/restore").status_code == 400
         assert client.post(
@@ -911,7 +883,6 @@ def test_matrix_versions_list_and_restore(client, with_config, monkeypatch, tmp_
         )
         mock_restore.assert_not_called()
 
-    # Restore 404 when missing in FOS
     with patch("backend.core.metadata.base.restore_scoring_matrix_version", return_value=None):
         assert (
             client.post(
@@ -920,7 +891,6 @@ def test_matrix_versions_list_and_restore(client, with_config, monkeypatch, tmp_
             == 404
         )
 
-    # Restore 500 when state_sync raises
     no_reraise_client = TestClient(app, raise_server_exceptions=False)
     with patch("backend.core.metadata.base.restore_scoring_matrix_version", side_effect=RuntimeError("S3 reset")):
         assert (
@@ -930,7 +900,6 @@ def test_matrix_versions_list_and_restore(client, with_config, monkeypatch, tmp_
             == 500
         )
 
-    # Restore happy path
     saved = _capture_cfg_save(monkeypatch)
     fake_shared_path = tmp_path / "matrix.json"
     fake_matrix_path = tmp_path / f"matrix_{LOG_SVC}.json"
@@ -986,9 +955,6 @@ def test_audit_readout_and_params(client, with_config):
     with patch("backend.core.metadata.list_scoring_audit", return_value=[]):
         assert client.get(f"/api/services/{LOG_SVC}/scoring/audit?limit=1000").status_code == 200
         assert client.get(f"/api/services/{LOG_SVC}/scoring/audit?limit=1001").status_code == 422
-
-
-# ── /scoring/enforce-threshold, /l2-enforce, /enforce-status-code ───────────
 
 
 @pytest.mark.usefixtures("_clear_analytics_cache_between_tests")
@@ -1100,7 +1066,6 @@ def test_l2_enforce_get_and_put(client, with_config):
 
     assert client.put(f"/api/services/{LOG_SVC}/scoring/l2-enforce", json={"enabled": True}).status_code == 400
 
-    # Enable from off writes flag + anchor
     with _capture_fastly_and_audit(
         get_handler=lambda _: (_ for _ in ()).throw(RuntimeError("Fastly API 404: not found"))
     ) as (writes, audits):
@@ -1109,7 +1074,6 @@ def test_l2_enforce_get_and_put(client, with_config):
     assert any((p or {}).get("item_value") == "1" for _, _, p in writes)
     assert audits[0][1] == "l2_enforce_enabled"
 
-    # Re-enable when already on preserves anchor from stored config
     with _capture_fastly_and_audit(get_handler=_get_l2_saturated) as (writes_on, _):
         r_on = client.put(f"/api/services/{LOG_SVC}/scoring/l2-enforce?confirm=true", json={"enabled": True}).json()
     assert r_on["l2_enabled_at"] == r_en["l2_enabled_at"]
@@ -1117,7 +1081,6 @@ def test_l2_enforce_get_and_put(client, with_config):
         path.endswith("/item/l2_enabled_at") or (p or {}).get("item_key") == "l2_enabled_at" for _, path, p in writes_on
     )
 
-    # Legacy config without stored l2_enabled_at falls back to ConfigStore anchor
     with_config[LOG_SVC] = _enforce_cfg()
     with _capture_fastly_and_audit(get_handler=_get_l2_saturated) as (writes_legacy, _):
         r_legacy = client.put(f"/api/services/{LOG_SVC}/scoring/l2-enforce?confirm=true", json={"enabled": True}).json()
@@ -1127,7 +1090,6 @@ def test_l2_enforce_get_and_put(client, with_config):
         for _, path, p in writes_legacy
     )
 
-    # Disable writes "0"
     with _capture_fastly_and_audit(
         get_handler=lambda _: (_ for _ in ()).throw(RuntimeError("Fastly API 404: not found"))
     ) as (writes_off, audits_off):
@@ -1192,9 +1154,6 @@ def test_enforce_status_code_get_and_put(client, with_config):
     assert r_set["effective_status_code"] == 451 and r_set["is_default"] is False
     assert r_rst["effective_status_code"] == 429 and r_rst["is_default"] is True
     assert audit_calls[0][1] == "scoring_enforce_status_code_changed"
-
-
-# ── H3: analyst time-window clamp & _scoring_source degradation ──────────────
 
 
 @pytest.mark.usefixtures("_clear_analytics_cache_between_tests")
@@ -1269,9 +1228,6 @@ def test_scoring_source_and_pre_enablement_degradation(monkeypatch):
     assert health["scored_rows"] == 0 and health["fire_rate_pct"] == 0.0 and health["top_reasons"] == []
 
 
-# ── Merged from tests/routers/test_session_scoring_admin.py ──
-
-# ── Merged from tests/routers/test_session_scoring_admin.py ──
 SVC = "TestScoringAdminSvc"
 
 
@@ -1329,8 +1285,6 @@ def _admin_enabled_cfg(**scoring_overrides: Any) -> dict[str, Any]:
 
 @pytest.mark.usefixtures("_reset_scoring_caches")
 class TestSessionScoringStatusAndComposites:
-    """Status, config composite, and dashboard composite contract tests."""
-
     @pytest.mark.parametrize("prefix", ["scoring"])
     def test_status_returns_enabled_state_and_strips_secrets(self, prefix: str):
         cfg = _admin_enabled_cfg()
@@ -1384,8 +1338,6 @@ class TestSessionScoringStatusAndComposites:
 
 @pytest.mark.usefixtures("_reset_scoring_caches")
 class TestSessionScoringThresholdAndEnforcement:
-    """Operator threshold, enforce-threshold, L2 enforcement, exclude-regex, and enforce-status-code tests."""
-
     @pytest.mark.parametrize("prefix", ["scoring"])
     def test_operator_threshold_get_and_put(self, prefix: str):
         cfg = _admin_enabled_cfg(operator_threshold=70)
@@ -1415,11 +1367,9 @@ class TestSessionScoringThresholdAndEnforcement:
             patch("backend.core.fastly.client.fastly", return_value={"item_value": "80"}) as mock_fastly,
             patch("backend.core.metadata.record_scoring_audit") as mock_audit,
         ):
-            # Missing ?confirm=true -> 400
             unconfirmed = client.put(f"/api/services/{SVC}/{prefix}/enforce-threshold", json={"threshold": 80})
             assert unconfirmed.status_code == 400
 
-            # With ?confirm=true -> 200
             confirmed = client.put(
                 f"/api/services/{SVC}/{prefix}/enforce-threshold?confirm=true",
                 json={"threshold": 80},
@@ -1532,8 +1482,6 @@ class TestSessionScoringThresholdAndEnforcement:
 
 @pytest.mark.usefixtures("_reset_scoring_caches")
 class TestSessionScoringMatrixAuditAndOperations:
-    """Matrix versions, restore, rotate-key, audit log, and labels tests."""
-
     @pytest.mark.parametrize("prefix", ["scoring"])
     def test_matrix_versions_list_and_restore(self, prefix: str):
         cfg = _admin_enabled_cfg()
@@ -1612,8 +1560,6 @@ class TestSessionScoringMatrixAuditAndOperations:
 
 @pytest.mark.usefixtures("_reset_scoring_caches")
 class TestSessionScoringAdminRbacEnforcement:
-    """Analyst Path B sessions must receive 403 {"error": "admin_only"} on all session-scoring admin/mutation endpoints."""
-
     @pytest.mark.parametrize("prefix", ["scoring"])
     @pytest.mark.parametrize(
         ("method", "suffix", "payload"),
@@ -1649,10 +1595,8 @@ class TestSessionScoringAdminRbacEnforcement:
         payload: dict[str, Any] | None,
     ):
         path = f"/api/services/{SVC}/{prefix}/{suffix}"
-        # 1. Middleware path gate blocks the path
         assert _is_blocked_path(path) is True
 
-        # 2. Route-level require_admin dependency also blocks with 403 admin_only
         client = TestClient(_make_app(analyst=True))
         if method == "GET":
             res = client.get(path)
@@ -1665,7 +1609,6 @@ class TestSessionScoringAdminRbacEnforcement:
         assert res.json()["detail"]["error"] == "admin_only"
 
 
-# ── Merged from tests/routers/test_scoring_exclude_regex.py ──
 _SERVICE_ID = "svc-exclude-regex-test"
 
 
@@ -1709,7 +1652,7 @@ def test_get_returns_default_when_no_override(seeded_service):
     body = r.json()
     assert body["is_default"] is True
     assert body["current"] == ""
-    assert body["default"]  # non-empty
+    assert body["default"]
     assert body["effective"] == body["default"]
 
 
@@ -1783,8 +1726,6 @@ def test_validate_returns_error_for_disallowed_quote(seeded_service):
 
 
 def test_validate_does_not_persist_to_cfg(seeded_service):
-    """The whole point of the validate endpoint is that it's read-only —
-    a successful dry-run must NOT mutate cfg.scoring.exclude_url_regex."""
     cfg_before = svcconfig.load_config(_SERVICE_ID)
     stored_before = (cfg_before.get("scoring") or {}).get("exclude_url_regex")
 
@@ -1984,8 +1925,6 @@ def test_put_happy_path_with_stubbed_orchestrator(seeded_service):
 
 
 def test_put_reset_to_default(seeded_service):
-    """Empty regex resets to default; orchestrator gets called with ""
-    (which it maps to "use default" internally)."""
     cfg = svcconfig.load_config(_SERVICE_ID)
     cfg["scoring"]["exclude_url_regex"] = r"\.(prior|custom)$"
     svcconfig.save_config(_SERVICE_ID, cfg)
@@ -2016,20 +1955,16 @@ def test_put_reset_to_default(seeded_service):
 
 
 def test_scoring_vcl_excludes_query_params():
-    """Assert that the default asset exclusion regex does not match
-    excluded extensions in the query string parameter, but does match them in the path."""
     import re
 
     from backend.provision.session_scoring_orchestrator import DEFAULT_ASSET_EXT_REGEX
 
     pattern = re.compile(DEFAULT_ASSET_EXT_REGEX, re.IGNORECASE)
 
-    # Valid asset paths (should match and bypass scoring)
     assert pattern.search("/static/logo.png")
     assert pattern.search("/assets/styles.css")
     assert pattern.search("/js/app.js?v=1.2")
 
-    # Dynamic paths with query params containing asset extensions (should NOT match, so they are scored)
     assert not pattern.search("/api/v1/login?file=.png")
     assert not pattern.search("/api/v1/user?bypass=.css")
     assert not pattern.search("/index.html?extension=.js")
@@ -2063,8 +1998,6 @@ def test_validate_rejects_vcl_control_chars(seeded_service):
 
 @pytest.mark.security_regression
 def test_put_rejects_vcl_control_char_injection(seeded_service):
-    """PUT rejects regex with embedded control chars — a complementary
-    vector to the double-quote test."""
     with (
         TestClient(app) as c,
         patch.dict("os.environ", {"SCORING_REQUIRE_FALCO": "0"}),
@@ -2097,15 +2030,11 @@ def test_validate_rejects_catastrophic_backtracking_vector(seeded_service):
         )
     assert r.status_code == 200
     body = r.json()
-    # Documents current behavior: the ReDoS vector passes input validation
-    # when falco is not available. When a dedicated checker is added,
-    # update this assertion to: assert body["ok"] is False
+    # DEBT(FLA-DEBT-005): validate_url_exclusion_regex lacks an offline ReDoS check when SCORING_REQUIRE_FALCO=0.
     assert body["ok"] is True
 
 
 def test_rotate_key_happy_path(seeded_service):
-    """Stub the crypto layer and verify the router returns the expected
-    shape: ``ok``, ``rotated_at``, ``previous_key_grace``, ``message``."""
     fake_result = {
         "rotated_at": "2026-07-08T12:00:00Z",
         "previous_key_hex": "deadbeef",
@@ -2134,7 +2063,6 @@ def test_rotate_key_happy_path(seeded_service):
 
 
 def test_rotate_key_when_scoring_disabled(seeded_service):
-    """rotate-key requires scoring to be enabled — 400 when disabled."""
     cfg = svcconfig.load_config(_SERVICE_ID)
     cfg["scoring"]["enabled"] = False
     svcconfig.save_config(_SERVICE_ID, cfg)
@@ -2148,7 +2076,6 @@ def test_rotate_key_when_scoring_disabled(seeded_service):
     assert "not enabled" in r.json()["detail"]["error"]
 
 
-# ── Merged from tests/routers/test_sessions_token.py ──
 _HDR = {"x-fastly-service-id": MOCK_SERVICE_ID}
 
 
@@ -2271,16 +2198,13 @@ def _list_first_token(client):
 
 
 def test_list_attaches_session_token(client, monkeypatch, test_service_source):
-    """Every session row carries a non-empty opaque token."""
     _seed(monkeypatch, test_service_source)
     row = _list_first_token(client)
     assert row.get("session_token"), "session_token missing/empty on list row"
-    # opaque — must not embed the raw ip
     assert "10.0.0.1" not in row["session_token"]
 
 
 def test_token_resolves_detail(client, monkeypatch, test_service_source):
-    """A token taken from the list resolves a non-empty detail result."""
     _seed(monkeypatch, test_service_source)
     row = _list_first_token(client)
     r = client.post("/api/sessions/detail", headers=_HDR, json={"session_token": row["session_token"]})
@@ -2290,7 +2214,6 @@ def test_token_resolves_detail(client, monkeypatch, test_service_source):
 
 
 def test_invalid_token_returns_400(client, monkeypatch, test_service_source):
-    """A malformed/stale token surfaces a clear 400, not a silent empty grid."""
     _seed(monkeypatch, test_service_source)
     r = client.post("/api/sessions/detail", headers=_HDR, json={"session_token": "garbage.token"})
     assert r.status_code == 400, r.text
@@ -2345,8 +2268,6 @@ def test_masking_analyst_raw_ip_rejected(client, monkeypatch, test_service_sourc
 
 @pytest.mark.security_regression
 def test_masking_analyst_token_returns_rows(client, monkeypatch, test_service_source):
-    """The fix itself: a masking analyst drills in via the opaque token and gets
-    rows — without ever holding the real IP."""
     _seed(monkeypatch, test_service_source)
     _use_analyst(test_service_source, mask_ips=True)
     row = _list_first_token(client)
@@ -2357,8 +2278,6 @@ def test_masking_analyst_token_returns_rows(client, monkeypatch, test_service_so
 
 @pytest.mark.security_regression
 def test_non_masking_analyst_raw_ip_allowed(client, monkeypatch, test_service_source):
-    """A NON-masking analyst still uses the legacy raw-ip path (the lock is
-    gated on pii_policy.mask_ips, not on analyst-hood)."""
     _seed(monkeypatch, test_service_source)
     _use_analyst(test_service_source, mask_ips=False)
     start, end = _window()
@@ -2386,7 +2305,6 @@ def test_detail_body_ip_column_is_masked_by_policy():
     }
     masked = apply_pii_policy(body, {"mask_ips": True})
     assert [r["ip"] for r in masked["data"]] == ["203.0.113.xxx", "198.51.100.xxx"]
-    # non-PII columns stay verbatim
     assert [r["url"] for r in masked["data"]] == ["/a", "/b"]
 
 
@@ -2405,10 +2323,8 @@ def test_detail_body_cookie_session_is_redacted_by_policy():
         ],
     }
     masked = apply_pii_policy(body, {"mask_ips": True})
-    # Non-empty session hash → redacted; empty stays empty; raw hash never leaks.
     assert [r["cookie_session"] for r in masked["data"]] == ["[redacted]", ""]
     assert all("deadbeef" not in str(r.get("cookie_session")) for r in masked["data"])
-    # IP still masked, url still verbatim.
     assert [r["ip"] for r in masked["data"]] == ["203.0.113.xxx", "198.51.100.xxx"]
     assert [r["url"] for r in masked["data"]] == ["/a", "/b"]
 
@@ -2433,9 +2349,8 @@ def test_aggregates_topn_cookie_session_value_is_redacted_by_policy():
     }
     masked = apply_pii_policy(body, {"mask_ips": True})
     cs_top = masked["data"]["cookie_session"]["top"]
-    assert [c["value"] for c in cs_top] == ["[redacted]", ""]  # empty preserved
+    assert [c["value"] for c in cs_top] == ["[redacted]", ""]
     assert "deadbeef" not in str(masked["data"]["cookie_session"])
-    # IP top-N still value-shape masked; url panel untouched.
     assert masked["data"]["ip"]["top"][0]["value"] == "203.0.113.xxx"
     assert masked["data"]["url"]["top"][0]["value"] == "/login"
 
@@ -2455,9 +2370,9 @@ def test_field_values_cookie_session_is_redacted_by_policy():
         ],
     }
     masked = apply_pii_policy(body, {"mask_ips": True})
-    assert [v["value"] for v in masked["values"]] == ["[redacted]", ""]  # empty preserved
+    assert [v["value"] for v in masked["values"]] == ["[redacted]", ""]
     assert "deadbeef" not in str(masked)
-    assert masked["field"] == "cookie_session"  # the field NAME is fine to show
+    assert masked["field"] == "cookie_session"
 
 
 @pytest.mark.security_regression
@@ -2476,13 +2391,11 @@ def test_field_values_ip_is_masked_by_policy():
     }
     masked = apply_pii_policy(body, {"mask_ips": True})
     assert [v["value"] for v in masked["values"]] == ["203.0.113.xxx", "198.51.100.xxx"]
-    # A non-IP dimension (url) must stay verbatim — even an IP-shaped url value.
     url_body = {"field": "url", "values": [{"value": "/a"}, {"value": "1.2.3.4"}]}
     assert [v["value"] for v in apply_pii_policy(url_body, {"mask_ips": True})["values"]] == ["/a", "1.2.3.4"]
 
 
 def test_sessions_with_range_token(client, monkeypatch, test_service_source):
-    """Verify range_token is recognized and resolved server-side on POST /api/sessions."""
     _seed(monkeypatch, test_service_source, ip="10.0.0.42", n=5)
     r = client.post(
         "/api/sessions",
@@ -2496,7 +2409,6 @@ def test_sessions_with_range_token(client, monkeypatch, test_service_source):
 
 
 def test_sessions_telemetry_attribution(client, test_service_source, monkeypatch):
-    """Verify process_context is captured for sessions:list and sessions:detail."""
     captured_contexts = []
     import backend.routers.session_scoring.scoring_analytics as sess_mod
 
@@ -2521,7 +2433,6 @@ def test_sessions_telemetry_attribution(client, test_service_source, monkeypatch
 
 
 def test_sessions_stale_view_retry_wrapped(client, test_service_source, monkeypatch):
-    """Verify sessions_endpoint delegates to backend.high_scale.sessions.sessions_endpoint."""
     import backend.high_scale.sessions as hs_sess_mod
 
     called = []

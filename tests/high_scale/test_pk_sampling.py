@@ -1,5 +1,3 @@
-"""Unit tests for ClickHouse PK sampling caps and dense-timeseries modulo fallback."""
-
 from __future__ import annotations
 
 import re
@@ -33,7 +31,6 @@ def test_network_time_sample_clause_restores_modulo_for_dense_buckets_and_caps_p
     start_24h = end - timedelta(hours=24)
     start_30d = end - timedelta(days=30)
 
-    # Dense timeseries (> 24 buckets) falls back to modulo sampling instead of huge OR trees.
     dense_24h = _network_time_sample_clause(20, bucket_seconds=300, start=start_24h, end=end)
     assert dense_24h == " AND line_ordinal % 20 = 0"
 
@@ -41,18 +38,15 @@ def test_network_time_sample_clause_restores_modulo_for_dense_buckets_and_caps_p
     assert "toStartOfInterval(event_timestamp, INTERVAL 18 SECOND) IN (" in dense_30d
     assert dense_30d.endswith(" AND line_ordinal % 5 = 0")
 
-    # Sparse bucketed timeseries (<= 24 buckets) keeps monotonic PK range clauses.
     sparse_24h = _network_time_sample_clause(20, bucket_seconds=3600, start=start_24h, end=end)
     sparse_windows = _parse_windows(sparse_24h)
     assert 1 <= len(sparse_windows) <= 24
     assert "toDateTime(" in sparse_24h
     assert "line_ordinal" not in sparse_24h
 
-    # Few buckets (<= 16) also emit <= 16 OR branches.
     sparse_12 = _network_time_sample_clause(20, bucket_seconds=7200, start=start_24h, end=end)
     assert len(_parse_windows(sparse_12)) <= 12
 
-    # Unbucketed queries cap at <= 16 wide (>=120s) monotonic PK range slices.
     for span_days, stride in ((1, 20), (7, 100), (14, 500), (30, 1000)):
         start = end - timedelta(days=span_days)
         clause = _network_time_sample_clause(stride, start=start, end=end)
@@ -81,7 +75,6 @@ def test_pk_range_windows_capped_at_16_and_insights_combined_under_22() -> None:
         expected_s = span_s // stride
         assert abs(total_s - expected_s) <= len(windows)
 
-    # Combined 14d baseline + 24h window emits at most 16 + 6 = 22 PK OR branches.
     w_start = end - timedelta(hours=24)
     b_start = end - timedelta(days=14)
     clause = build_pk_time_sample_clause(

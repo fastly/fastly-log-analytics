@@ -58,7 +58,7 @@ def _ensure_scoring_enabled_at(config_store_id: str, token: str) -> None:
         if (existing or {}).get("item_value"):
             return  # already anchored — preserve the original warm-up start
     except RuntimeError:
-        pass  # item absent (404) → seed it below
+        pass
     import datetime as _dt
 
     now_epoch = str(int(_dt.datetime.now(_dt.UTC).timestamp()))
@@ -103,7 +103,6 @@ def _store_id(resp: dict) -> str:
 
 
 def _ensure_matrix_kv_store(scoring_service_id: str, token: str, *, status_cb=None) -> dict:
-    """Find-or-create the per-service matrix KV Store. Idempotent."""
     name = MATRIX_STORE_NAME_TEMPLATE.format(sid=scoring_service_id)
     existing = _find_kv_store(name, token)
     if existing:
@@ -118,12 +117,10 @@ def _ensure_matrix_kv_store(scoring_service_id: str, token: str, *, status_cb=No
 
 
 def _tenant_matrix_path(logging_service_id: str) -> Path:
-    """Per-tenant matrix path used by retrain / boot / deploy."""
     return _MATRIX_PATH.with_name(f"{_MATRIX_PATH.stem}_{logging_service_id}{_MATRIX_PATH.suffix}")
 
 
 def _resolve_tenant_matrix_for_deploy(logging_service_id: str) -> Path | None:
-    """Return a local path containing this tenant's trained matrix, or None."""
     import json as _json
 
     tenant_path = _tenant_matrix_path(logging_service_id)

@@ -1,5 +1,3 @@
-"""Unit tests for ``backend.utils.module_shim.install_shim_module``."""
-
 from __future__ import annotations
 
 import sys
@@ -138,11 +136,9 @@ def test_live_and_lazy_delegated_attrs(monkeypatch: pytest.MonkeyPatch) -> None:
         },
     )
 
-    # Direct mutation inside sub_a.__dict__ is reflected live when reading parent._counter
     sub_a.__dict__["_counter"] = 99
     assert parent._counter == 99
 
-    # Lazy external module delegation supports getattr, setattr, and restore cleanup
     assert parent.remote_val == "orig_remote"
     parent.remote_val = "patched_remote"  # type: ignore[attr-defined]
     assert external.remote_val == "patched_remote"

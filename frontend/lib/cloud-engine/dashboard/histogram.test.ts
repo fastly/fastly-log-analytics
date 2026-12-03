@@ -6,8 +6,6 @@ const fromHex = (hex: string) =>
 const hex = (bytes: Uint8Array) =>
   Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 
-// Shared with compute/cloud/src/ingest/hist.rs `matches_the_reference_vector`:
-// 50, 100, 150, 1000, 1000, 70_000_000 µs.
 const VECTOR = "0201016480f6e042000114017402";
 const VECTOR_V3 = "0301016480f6e04200012801e80102";
 const LEGACY_V1_VECTOR = "0101016480f6e042000103011602";
@@ -54,7 +52,6 @@ describe("Histogram", () => {
     expect(Histogram.fromBytes(new Uint8Array([2, 0, 0, 0, 0]))).toBeNull();
     expect(Histogram.fromBytes(new Uint8Array([99, 1, 0, 0, 0]))).toBeNull();
 
-    // Buckets out of order, past the last bucket, or with a zero count.
     expect(Histogram.fromBytes(fromHex("020000020216011501"))).toBeNull();
     expect(Histogram.fromBytes(fromHex("0200000202a00501"))).toBeNull();
     expect(Histogram.fromBytes(fromHex("02000002021600"))).toBeNull();

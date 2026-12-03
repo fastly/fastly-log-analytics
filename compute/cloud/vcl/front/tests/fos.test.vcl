@@ -6,7 +6,6 @@ sub fos_requires_header_auth_even_for_cached_objects {
   assert.error(622);
 }
 
-
 // @scope: recv
 sub fos_unknown_service_is_not_an_app_request {
   testing.inject_variable("req.is_ssl", true);
@@ -15,7 +14,6 @@ sub fos_unknown_service_is_not_an_app_request {
   testing.call_subroutine("vcl_recv");
   assert.error(621);
 }
-
 
 // @scope: recv
 sub fos_auth_and_registry_fail_closed {
@@ -26,7 +24,6 @@ sub fos_auth_and_registry_fail_closed {
   testing.call_subroutine("vcl_recv");
   assert.error(622);
 }
-
 
 // @scope: recv
 sub fos_drops_secrets_and_canonicalizes_cache_keys {
@@ -48,7 +45,6 @@ sub fos_drops_secrets_and_canonicalizes_cache_keys {
   assert.state(pass);
 }
 
-
 // @scope: recv
 sub client_cannot_route_app_requests_to_storage {
   testing.inject_variable("req.is_ssl", true);
@@ -62,7 +58,6 @@ sub client_cannot_route_app_requests_to_storage {
   assert.is_notset(req.http.x-flp-fos-region);
 }
 
-
 // @scope: recv
 sub fos_does_not_expose_writes {
   testing.inject_variable("req.is_ssl", true);
@@ -72,7 +67,6 @@ sub fos_does_not_expose_writes {
   testing.call_subroutine("vcl_recv");
   assert.error(405);
 }
-
 
 // @scope: miss
 sub fos_signing_replaces_authorization_and_strips_app_credentials {
@@ -95,7 +89,6 @@ sub fos_signing_replaces_authorization_and_strips_app_credentials {
   assert.is_notset(bereq.http.x-flp-fos-bucket);
 }
 
-
 // @scope: fetch
 sub fos_errors_and_listings_are_never_cached {
   set req.http.x-flp-fos-service = "AAAAAAAAAAAAAAAAAAAAAA";
@@ -105,7 +98,6 @@ sub fos_errors_and_listings_are_never_cached {
   assert.false(beresp.cacheable);
   assert.state(pass);
 }
-
 
 // @scope: recv
 sub immutable_fos_objects_can_use_segmented_cache {
@@ -118,7 +110,6 @@ sub immutable_fos_objects_can_use_segmented_cache {
   assert.equal(req.http.x-flp-fos-service, "AAAAAAAAAAAAAAAAAAAAAA");
 }
 
-
 // @scope: recv
 sub fos_write_once_meta_objects_are_looked_up {
   testing.inject_variable("req.is_ssl", true);
@@ -128,7 +119,6 @@ sub fos_write_once_meta_objects_are_looked_up {
   assert.not_error();
   assert.state(lookup);
 }
-
 
 // @scope: recv
 sub fos_listings_always_bypass_cache {
@@ -140,7 +130,6 @@ sub fos_listings_always_bypass_cache {
   assert.state(pass);
 }
 
-
 // @scope: recv
 sub fos_versioned_object_reads_are_looked_up {
   testing.inject_variable("req.is_ssl", true);
@@ -150,7 +139,6 @@ sub fos_versioned_object_reads_are_looked_up {
   assert.not_error();
   assert.state(lookup);
 }
-
 
 // @scope: fetch
 sub fos_versioned_object_fetch_is_cacheable {
@@ -162,7 +150,6 @@ sub fos_versioned_object_fetch_is_cacheable {
   assert.state(deliver);
 }
 
-
 // @scope: recv
 sub corrupted_registry_cannot_select_an_arbitrary_origin {
   testing.inject_variable("req.is_ssl", true);
@@ -172,7 +159,6 @@ sub corrupted_registry_cannot_select_an_arbitrary_origin {
   testing.call_subroutine("vcl_recv");
   assert.error(621);
 }
-
 
 // @scope: hash
 sub reprovisioned_bucket_does_not_reuse_previous_object_cache {
@@ -189,7 +175,6 @@ sub reprovisioned_bucket_does_not_reuse_previous_object_cache {
   assert.equal(req.hash, var.expected);
 }
 
-
 // @scope: deliver
 sub fos_delivery_reports_synthetic_hits_as_misses() {
   set req.http.x-flp-fos-service = "AAAAAAAAAAAAAAAAAAAAAA";
@@ -197,7 +182,6 @@ sub fos_delivery_reports_synthetic_hits_as_misses() {
   testing.call_subroutine("vcl_deliver");
   assert.equal(resp.http.x-flp-fos-cache, "MISS");
 }
-
 
 // @scope: deliver
 sub fos_delivery_reports_pass_as_miss() {
@@ -207,14 +191,12 @@ sub fos_delivery_reports_pass_as_miss() {
   assert.equal(resp.http.x-flp-fos-cache, "MISS");
 }
 
-
 // @scope: deliver
 sub non_fos_delivery_has_no_cache_header() {
   testing.inject_variable("fastly_info.state", "HIT");
   testing.call_subroutine("vcl_deliver");
   assert.is_notset(resp.http.x-flp-fos-cache);
 }
-
 
 // @scope: fetch
 sub fos_ops_keys_carry_family_surrogate_keys() {
@@ -225,7 +207,6 @@ sub fos_ops_keys_carry_family_surrogate_keys() {
   assert.equal(beresp.http.Surrogate-Key, "flp-fos flp-fos-AAAAAAAAAAAAAAAAAAAAAA flp-fos-ops-cron_runs");
 }
 
-
 // @scope: fetch
 sub fos_request_keys_carry_request_surrogate_key() {
   set req.http.x-flp-fos-service = "AAAAAAAAAAAAAAAAAAAAAA";
@@ -234,7 +215,6 @@ sub fos_request_keys_carry_request_surrogate_key() {
   testing.call_subroutine("vcl_fetch");
   assert.equal(beresp.http.Surrogate-Key, "flp-fos flp-fos-AAAAAAAAAAAAAAAAAAAAAA flp-fos-request");
 }
-
 
 // @scope: recv
 sub fos_immutable_raw_objects_are_looked_up() {
@@ -246,7 +226,6 @@ sub fos_immutable_raw_objects_are_looked_up() {
   assert.state(lookup);
 }
 
-
 // @scope: recv
 sub fos_prefixed_raw_objects_are_looked_up() {
   testing.inject_variable("req.is_ssl", true);
@@ -256,7 +235,6 @@ sub fos_prefixed_raw_objects_are_looked_up() {
   assert.not_error();
   assert.state(lookup);
 }
-
 
 // @scope: fetch
 sub fos_raw_fetch_is_cached_under_the_service_purge_key() {
@@ -269,7 +247,6 @@ sub fos_raw_fetch_is_cached_under_the_service_purge_key() {
   assert.equal(beresp.http.Surrogate-Key, "flp-fos flp-fos-AAAAAAAAAAAAAAAAAAAAAA");
   assert.state(deliver);
 }
-
 
 // @scope: fetch
 sub fos_processed_ttl_never_exceeds_shortest_retention() {
@@ -285,7 +262,6 @@ sub fos_processed_ttl_never_exceeds_shortest_retention() {
   assert.state(deliver);
 }
 
-
 // @scope: fetch
 sub fos_bundles_and_prefixed_keys_carry_the_service_purge_key() {
   set req.http.x-flp-fos-service = "AAAAAAAAAAAAAAAAAAAAAA";
@@ -296,7 +272,6 @@ sub fos_bundles_and_prefixed_keys_carry_the_service_purge_key() {
   assert.equal(beresp.ttl, 86400s);
 }
 
-
 // @scope: fetch
 sub fos_prefixed_ops_keys_carry_family_surrogate_keys() {
   set req.http.x-flp-fos-service = "AAAAAAAAAAAAAAAAAAAAAA";
@@ -305,7 +280,6 @@ sub fos_prefixed_ops_keys_carry_family_surrogate_keys() {
   testing.call_subroutine("vcl_fetch");
   assert.equal(beresp.http.Surrogate-Key, "flp-fos flp-fos-AAAAAAAAAAAAAAAAAAAAAA flp-fos-ops-cron_runs");
 }
-
 
 // @scope: recv
 sub api_file_with_valid_cdn_cookie_rewrites_directly_to_fos_cache_lookup() {
@@ -331,7 +305,6 @@ sub api_file_with_valid_cdn_cookie_rewrites_directly_to_fos_cache_lookup() {
   assert.true(req.enable_segmented_caching);
 }
 
-
 // @scope: recv
 sub api_file_denies_analyst_on_ops_and_allows_request_dataset() {
   testing.inject_variable("req.is_ssl", true);
@@ -354,7 +327,6 @@ sub api_file_denies_analyst_on_ops_and_allows_request_dataset() {
   testing.call_subroutine("vcl_recv");
   assert.error(624);
 }
-
 
 // @scope: recv
 sub api_file_denies_analyst_masked_get_head_and_range_and_invalid_keys() {
@@ -402,7 +374,6 @@ sub api_file_denies_analyst_masked_get_head_and_range_and_invalid_keys() {
   assert.error(626);
 }
 
-
 // @scope: recv
 sub api_file_falls_through_when_session_cookie_changes() {
   testing.inject_variable("req.is_ssl", true);
@@ -420,7 +391,6 @@ sub api_file_falls_through_when_session_cookie_changes() {
   assert.state(pass);
   assert.is_notset(req.http.x-flp-fos-service);
 }
-
 
 // @scope: deliver
 sub api_file_delivery_sets_parquet_headers_and_cdn_cache_hit() {
@@ -441,7 +411,6 @@ sub api_file_delivery_sets_parquet_headers_and_cdn_cache_hit() {
   assert.equal(resp.http.x-flp-cdn-cache, "HIT");
 }
 
-
 // @scope: deliver
 sub edge_delivery_appends_cache_state_and_elapsed_to_server_timing() {
   testing.inject_variable("fastly.ff.visits_this_service", "0");
@@ -453,7 +422,6 @@ sub edge_delivery_appends_cache_state_and_elapsed_to_server_timing() {
   assert.match(resp.http.Server-Timing, "^cdn-cache;desc=HIT, edge;desc=[A-Z-]+;dur=[0-9]+$");
 }
 
-
 // @scope: deliver
 sub edge_delivery_keeps_compute_server_timing_first() {
   testing.inject_variable("fastly.ff.visits_this_service", "0");
@@ -463,7 +431,6 @@ sub edge_delivery_keeps_compute_server_timing_first() {
   assert.not_contains(resp.http.Server-Timing, "cdn-cache");
 }
 
-
 // @scope: deliver
 sub edge_cached_response_replaces_stale_server_timing() {
   testing.inject_variable("fastly.ff.visits_this_service", "0");
@@ -472,7 +439,6 @@ sub edge_cached_response_replaces_stale_server_timing() {
   testing.call_subroutine("vcl_deliver");
   assert.match(resp.http.Server-Timing, "^edge;desc=[A-Z-]+;dur=[0-9]+$");
 }
-
 
 // @scope: recv
 sub direct_fos_parquet_path_with_valid_cdn_cookie_rewrites_to_service_fos_lookup() {
@@ -494,7 +460,6 @@ sub direct_fos_parquet_path_with_valid_cdn_cookie_rewrites_to_service_fos_lookup
   assert.equal(req.http.x-flp-api-file, "1");
 }
 
-
 // @scope: recv
 sub direct_fos_parquet_path_falls_back_to_api_file_when_session_cookie_changes() {
   testing.inject_variable("req.is_ssl", true);
@@ -513,7 +478,6 @@ sub direct_fos_parquet_path_falls_back_to_api_file_when_session_cookie_changes()
   assert.equal(req.url, {"/api/file?key=fixture-scope%2Fprocessed%2Frequest%2Fa.parquet"});
 }
 
-
 // @scope: recv
 sub fos_constant_time_key_check_rejects_wrong_or_partial_keys {
   testing.inject_variable("req.is_ssl", true);
@@ -531,7 +495,6 @@ sub fos_constant_time_key_check_rejects_wrong_or_partial_keys {
   assert.error(622);
 }
 
-
 // @scope: recv
 sub api_file_and_fos_pq_fall_through_cleanly_on_missing_expired_or_epoch_stale_cdn_cookie {
   testing.inject_variable("req.is_ssl", true);
@@ -540,7 +503,6 @@ sub api_file_and_fos_pq_fall_through_cleanly_on_missing_expired_or_epoch_stale_c
   declare local var.payload STRING;
   declare local var.sig STRING;
 
-  // Case A: missing flp_cdn falls through to Compute /api/file without error
   set req.url = "/fos/pq/fixture-scope/processed/request/a.parquet";
   set req.http.Cookie = "flp_session=test-session";
   testing.call_subroutine("vcl_recv");
@@ -580,7 +542,6 @@ sub api_file_and_fos_pq_fall_through_cleanly_on_missing_expired_or_epoch_stale_c
   assert.state(pass);
 }
 
-
 // @scope: recv
 sub api_file_with_valid_v2_epoch_cdn_cookie_rewrites_directly_to_fos_cache_lookup {
   testing.inject_variable("req.is_ssl", true);
@@ -605,7 +566,6 @@ sub api_file_with_valid_v2_epoch_cdn_cookie_rewrites_directly_to_fos_cache_looku
   assert.is_notset(req.http.Cookie);
   assert.true(req.enable_segmented_caching);
 }
-
 
 // @scope: recv
 sub api_file_and_fos_pq_reject_malformed_or_tampered_cdn_cookie_at_edge {
@@ -645,7 +605,6 @@ sub api_file_and_fos_pq_reject_malformed_or_tampered_cdn_cookie_at_edge {
   assert.error(629);
 }
 
-
 // @scope: recv
 sub host_flp_cdn_overrides_tossed_flp_cdn_and_supports_multi_segment_fos_prefix {
   testing.inject_variable("req.is_ssl", true);
@@ -660,7 +619,6 @@ sub host_flp_cdn_overrides_tossed_flp_cdn_and_supports_multi_segment_fos_prefix 
   set var.sig = substr(digest.hmac_sha256("test-cdn-key-not-a-live-secret", "flp-cdn-v1~" + var.payload), 2, 64);
   set var.valid_cookie = var.payload + "~" + var.sig;
 
-  // Case 1: Subdomain-tossed flp_cdn=tossed_bad + valid __Host-flp_cdn + multi-segment prefix
   set req.url = "/fos/pq/tenant/logs/processed/request/a.parquet";
   set req.http.Cookie = "flp_session=test-session; flp_cdn=tossed_bad; __Host-flp_cdn=" + var.valid_cookie;
   testing.call_subroutine("vcl_recv");
@@ -668,7 +626,6 @@ sub host_flp_cdn_overrides_tossed_flp_cdn_and_supports_multi_segment_fos_prefix 
   assert.state(lookup);
   assert.equal(req.url, "/fos/AAAAAAAAAAAAAAAAAAAAAA/tenant/logs/processed/request/a.parquet");
 
-  // Case 2: Empty flp_cdn= + valid __Host-flp_cdn
   unset req.http.x-flp-api-file;
   unset req.http.x-fastly-key;
   set req.url = "/api/file?key=tenant%2Flogs%2Fprocessed%2Frequest%2Fa.parquet";
@@ -688,7 +645,6 @@ sub host_flp_cdn_overrides_tossed_flp_cdn_and_supports_multi_segment_fos_prefix 
   assert.error(622);
 }
 
-
 // @scope: fetch
 sub api_file_raises_628_on_fos_5xx_while_internal_fos_passes_uncached {
   set req.method = "GET";
@@ -704,7 +660,6 @@ sub api_file_raises_628_on_fos_5xx_while_internal_fos_passes_uncached {
   assert.false(beresp.cacheable);
   assert.state(pass);
 }
-
 
 // @scope: error
 sub api_file_error_restarts_on_get_628_or_5xx_and_delivers_502_otherwise {
@@ -736,7 +691,6 @@ sub api_file_error_restarts_on_get_628_or_5xx_and_delivers_502_otherwise {
   assert.not_restart();
 }
 
-
 // @scope: deliver
 sub fos_deliver_restarts_on_get_5xx_and_delivers_2xx_or_non_get {
   set req.method = "GET";
@@ -761,7 +715,6 @@ sub fos_deliver_restarts_on_get_5xx_and_delivers_2xx_or_non_get {
   assert.state(deliver);
 }
 
-
 // @scope: recv
 sub api_file_accepts_a_32_source_compact_key_longer_than_512_bytes() {
   testing.inject_variable("req.is_ssl", true);
@@ -779,7 +732,6 @@ sub api_file_accepts_a_32_source_compact_key_longer_than_512_bytes() {
   assert.state(lookup);
   assert.equal(req.url, "/fos/AAAAAAAAAAAAAAAAAAAAAA/logs/edge/processed/request/year=2026/month=10/day=31/hour=08/catalog1/abababababababababababababababababababababababababababababababab/compact=1800000000-1800003600-c32-n320-0000000000000000000000000000000100000000000000020000000000000003000000000000000400000000000000050000000000000006000000000000000700000000000000080000000000000009000000000000000a000000000000000b000000000000000c000000000000000d000000000000000e000000000000000f0000000000000010000000000000001100000000000000120000000000000013000000000000001400000000000000150000000000000016000000000000001700000000000000180000000000000019000000000000001a000000000000001b000000000000001c000000000000001d000000000000001e000000000000001f.parquet");
 }
-
 
 // @scope: recv
 sub api_file_rejects_a_key_longer_than_1024_bytes() {

@@ -332,7 +332,6 @@ export function mapFromRollup(result: RollupResult, params: Pick<NetworkQueryPar
   };
 }
 
-/** /network-health from summaries: the core sections, the city map, shielding, or any combination. */
 function healthFromRollup(result: RollupResult, params: NetworkQueryParams) {
   const sections = params.sections ?? [];
   const wantsShielding = sections.includes("shielding_analysis");
@@ -375,7 +374,6 @@ function healthFromRollup(result: RollupResult, params: NetworkQueryParams) {
 }
 
 const QUALITY_APPROXIMATE = ["scatter"];
-/** The raw scatter's row cap. */
 const SCATTER_LIMIT = 2000;
 
 /** /network-quality parts a summary answer lacked, which a raw read of only those must fill in. */
@@ -399,7 +397,6 @@ const avg = (sum: number, count: number) => (count ? sum / count : null);
 
 type QualityAnswer = NonNullable<ReturnType<typeof qualityAnswer>>["answer"];
 
-/** Null when the summaries hold no rows. */
 function qualityAnswer(
   result: RollupResult,
   regionCountry: string,

@@ -1784,9 +1784,7 @@ fn audit_key_gc_leased<R: Runtime>(
     Ok(deleted)
 }
 
-/// Purges Core Cache surrogate keys of hours the cursor has fully archived. A failure or the
-/// Core Cache budget leaves the entry and `purged_hour` untouched so the next flush retries.
-/// Returns the purge count.
+/// True when at least one fully archived hour in `cursor.purge_due` is ready for Core Cache surrogate-key purge.
 fn purge_pending(cursor: &Cursor) -> bool {
     cursor
         .purge_due

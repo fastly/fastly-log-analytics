@@ -1,5 +1,3 @@
-"""Unit tests for the shared selected-period storage billing calculator."""
-
 from __future__ import annotations
 
 import pytest
@@ -201,7 +199,6 @@ def test_inverted_period_raises_value_error() -> None:
 
 
 def test_postgres_control_plane_storage_billing_intervals_lifecycle() -> None:
-    """High-Scale Postgres adapter emits live, deleted, minimum_billed, and archive intervals without 3x counting."""
     from contextlib import contextmanager
     from datetime import UTC, datetime, timedelta
 
@@ -212,20 +209,12 @@ def test_postgres_control_plane_storage_billing_intervals_lifecycle() -> None:
     window_end = t0 + timedelta(hours=14)
 
     source_rows = [
-        # Live source object discovered at t0 + 8h (overlaps [10h, 14h) = 4h)
         ("obj-live", "request", GB, "acknowledged", t0 + timedelta(hours=8), t0 + timedelta(hours=9)),
-        # Deleted inside 30d minimum term: discovered at t0 + 9h, deleted at t0 + 11h
-        # In [10h, 14h): 1h deleted ([10h, 11h)) + 3h minimum_billed ([11h, 14h))
         ("obj-del-min", "request", 2 * GB, "source_deleted", t0 + timedelta(hours=9), t0 + timedelta(hours=11)),
-        # Deleted AFTER 30d minimum term: discovered 35d before t0, deleted at t0 + 12h
-        # In [10h, 14h): 2h deleted ([10h, 12h)), 0h minimum_billed
         ("obj-del-after", "rum", GB, "source_deleted", t0 - timedelta(days=35), t0 + timedelta(hours=12)),
     ]
     archive_rows = [
-        # Live archive manifest: 4 GB artifact_size counted ONCE (not 3x for 3 FOS objects)
         ("man-live", "request", 4 * GB, t0 + timedelta(hours=12), None),
-        # Expired archive manifest inside 30d minimum term: created at t0 + 8h, expired at t0 + 10h
-        # In [10h, 14h): 4h minimum_billed
         ("man-exp", "request", GB, t0 + timedelta(hours=8), t0 + timedelta(hours=10)),
     ]
 
@@ -268,17 +257,13 @@ def test_postgres_control_plane_storage_billing_intervals_lifecycle() -> None:
     assert complete is True
     assert summary.complete is True
     assert provenance == ["high-scale:archive_manifests", "high-scale:source_objects"]
-    # live: obj-live (1 GB * 4h = 4) + man-live (4 GB * 2h = 8) = 12
     assert summary.live_gb_hours == pytest.approx(12.0)
-    # deleted: obj-del-min (2 GB * 1h = 2) + obj-del-after (1 GB * 2h = 2) = 4
     assert summary.deleted_gb_hours == pytest.approx(4.0)
-    # minimum_billed: obj-del-min (2 GB * 3h = 6) + man-exp (1 GB * 4h = 4) = 10
     assert summary.minimum_billed_gb_hours == pytest.approx(10.0)
     assert summary.total_gb_hours == pytest.approx(26.0)
 
 
 def test_postgres_control_plane_missing_creation_timestamp_marks_incomplete() -> None:
-    """Missing creation timestamp emits a conservative minimum-billed interval and marks complete=False."""
     from contextlib import contextmanager
     from datetime import UTC, datetime, timedelta
 
@@ -324,7 +309,6 @@ def test_postgres_control_plane_missing_creation_timestamp_marks_incomplete() ->
 
 
 def test_postgres_control_plane_storage_billing_summary_aggregates_in_sql() -> None:
-    """High-Scale storage billing summary must aggregate GB-hours in SQL instead of fetching every object row."""
     from contextlib import contextmanager
     from datetime import UTC, datetime, timedelta
 
@@ -379,7 +363,6 @@ def test_postgres_control_plane_storage_billing_summary_aggregates_in_sql() -> N
 def test_postgres_control_plane_storage_billing_summary_runs_table_scans_concurrently_with_sargable_predicates() -> (
     None
 ):
-    """Source-object and archive-manifest billing queries run concurrently with index-friendly range predicates."""
     import threading
     from contextlib import contextmanager
     from datetime import UTC, datetime, timedelta
@@ -421,7 +404,6 @@ def test_postgres_control_plane_storage_billing_summary_runs_table_scans_concurr
     live_gb_h, deleted_gb_h, min_gb_h, complete, _ = plane.storage_billing_summary("svc-hs", window_start, window_end)
     assert (live_gb_h, deleted_gb_h, min_gb_h, complete) == (5.0, 7.0, 9.0, True)
     assert len(seen_sql) == 2
-    # WHERE predicates must be sargable (no GREATEST(... + make_interval(...)) in WHERE)
     import re
 
     for sql in seen_sql:
@@ -437,7 +419,6 @@ def test_postgres_control_plane_storage_billing_summary_runs_table_scans_concurr
 
 
 def test_python_matches_typescript_shared_storage_billing_fixtures() -> None:
-    """Python and TypeScript calculators produce identical results on every shared fixture."""
     import json
     from pathlib import Path
 
@@ -480,7 +461,6 @@ def test_python_matches_typescript_shared_storage_billing_fixtures() -> None:
 
 
 def test_fos_usage_utc_date_helpers_and_ratchet_compliance(monkeypatch: pytest.MonkeyPatch) -> None:
-    """fos_usage uses date_utils (ensure_utc / parse_hour_key) and satisfies check_no_raw_dateparse.sh."""
     import re
     import subprocess
     from datetime import UTC, datetime, timedelta, timezone
@@ -506,7 +486,6 @@ def test_fos_usage_utc_date_helpers_and_ratchet_compliance(monkeypatch: pytest.M
     monkeypatch.setattr(fos_usage, "_ul", lambda _sid: FakeCon())
     monkeypatch.setattr(fos_usage, "open_readonly", lambda _sid: FakeCon())
 
-    # Naive start and non-UTC offset end must both normalize cleanly via ensure_utc:
     naive_start = datetime(2026, 6, 4, 10, 0, 0)
     est = timezone(timedelta(hours=-4))
     offset_end = datetime(2026, 6, 4, 10, 0, 0, tzinfo=est)  # 14:00:00Z
@@ -514,18 +493,16 @@ def test_fos_usage_utc_date_helpers_and_ratchet_compliance(monkeypatch: pytest.M
     assert len(records) == 1
     assert captured_params[0] == ("svc-fos", "2026-05-28T10:00:00Z", "2026-06-04T14:00:00Z")
 
-    # Valid 13-char YYYY-MM-DDTHH rolls over midnight cleanly via parse_hour_key:
     captured_params.clear()
     fos_usage.get_usage_operation_buckets("svc-fos", "2026-06-04T23:15:00Z", "2026-06-05T02:00:00.000Z", "hour")
     assert captured_params[0][5] == "2026-06-05T00:00:00.000Z"
 
     # Malformed non-13-char hour prefix ("2026-06-04T5") must NOT be misparsed as 05:00
-    # (which inverted SQLite ASCII bounds '2026-06-04T5' < '2026-06-04T06...'):
+    # (which inverted lexicographic SQL text bounds '2026-06-04T5' < '2026-06-04T06...'):
     captured_params.clear()
     fos_usage.get_usage_operation_buckets("svc-fos", "2026-06-04T5", "2026-06-05T02:00:00.000Z", "hour")
     assert captured_params[0][5] == "2026-06-04T5:59:59.999Z"
 
-    # Verify fos_usage.py raw date-parse count stays within B5 ratchet baseline (<= 2):
     fos_src = Path(fos_usage.__file__).read_text(encoding="utf-8")
     raw_sites = [
         line
@@ -546,7 +523,6 @@ def test_fos_usage_utc_date_helpers_and_ratchet_compliance(monkeypatch: pytest.M
 def test_get_usage_operation_buckets_uses_covering_index_and_bounded_earliest_probe(
     monkeypatch: pytest.MonkeyPatch, tmp_path: object
 ) -> None:
-    """Operation buckets must avoid function_name heap predicates and full-table MIN(timestamp) scans."""
     import sqlite3
     from pathlib import Path
 
@@ -604,7 +580,6 @@ def test_get_usage_operation_buckets_uses_covering_index_and_bounded_earliest_pr
         {"date": "2026-06-05T02:00", "class_a": 0, "class_b": 7},
     ]
 
-    # Purged start-boundary raw retention falls back to summary without double-counting retained end hour.
     purged_con = sqlite3.connect(str(db_path))
     purged_con.execute("DELETE FROM usage_log WHERE timestamp < '2026-06-05T00:00:00.000Z'")
     purged_con.commit()
@@ -617,7 +592,6 @@ def test_get_usage_operation_buckets_uses_covering_index_and_bounded_earliest_pr
         {"date": "2026-06-05", "class_a": 10, "class_b": 27},
     ]
 
-    # Empty raw usage_log still falls back cleanly for both boundary hours.
     empty_con = sqlite3.connect(str(db_path))
     empty_con.execute("DELETE FROM usage_log")
     empty_con.commit()

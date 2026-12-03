@@ -135,12 +135,10 @@ describe("tab cache identity", () => {
     });
     return buckets;
   };
-  // A new tab or reload is a fresh module instance sharing localStorage and CacheStorage.
   const freshTab = async () => {
     vi.resetModules();
     const client = await import("./client");
     const sources = await import("./sources");
-    // sources also exports a storage-only setDashboardCacheIdentity; the tab uses client's.
     return { ...sources, ...client };
   };
   const seed = async () => {
@@ -170,7 +168,6 @@ describe("tab cache identity", () => {
     expect(buckets.get(bob.CACHE_NAME)?.size ?? 0).toBe(0);
 
     await seed();
-    // A tab closed mid-clear leaves the identity written but not the ready marker.
     localStorage.removeItem("flp-dashboard-cache-ready");
     const tab = await freshTab();
     await tab.setDashboardCacheIdentity("alice:admin");

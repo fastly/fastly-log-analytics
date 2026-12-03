@@ -251,7 +251,6 @@ export const ChoroplethMap = React.memo(function ChoroplethMap({
     updateCountryBaseLayerTheme(map.current, theme === 'dark')
     if (!data) return
 
-    // Update data map for hover lookups + reverse map for click-to-code.
     const newDataMap = new Map<string, number>()
     const newNameToCode = new Map<string, string>()
     data.forEach((d) => {
@@ -443,7 +442,6 @@ export const ChoroplethMap = React.memo(function ChoroplethMap({
         </div>
       )}
 
-      {/* Tooltip */}
       {tooltip && (
         <div
           className="absolute z-50 pointer-events-none bg-popover/95 backdrop-blur-sm border shadow-lg rounded-md px-3 py-2 text-sm transition-opacity"
@@ -457,7 +455,6 @@ export const ChoroplethMap = React.memo(function ChoroplethMap({
         </div>
       )}
 
-      {/* Legend */}
       {data.length > 0 && (
         <div className="absolute bottom-4 left-4 bg-background/95 backdrop-blur-sm border rounded-md p-3 shadow-md text-xs pointer-events-none z-10">
           <div className="font-medium text-foreground mb-2">Traffic Intensity</div>

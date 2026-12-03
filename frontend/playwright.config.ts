@@ -1,17 +1,11 @@
 /**
  * Playwright end-to-end test configuration.
  *
- * Backend is spawned by `e2e/global-setup.ts` on 127.0.0.1:18004 with
- * FASTLY_MOCK_MODE=1 so every Fastly/NGWAF API call is short-circuited
- * to the canned fixtures in backend/core/fastly/client.py.
- *
- * Frontend is started by this config via `webServer` on port 13004
- * with NEXT_PUBLIC_BACKEND_PORT=18004 so its API base resolves to the
- * mocked backend. `reuseExistingServer: true` lets a long-running
- * `npx playwright test --ui` session keep the same server alive.
- *
- * Local: workers: 1 (per the resource-limits memory).
- * CI: workers: 1 + retries: 1.
+ * `e2e/global-setup.ts` spawns the FastAPI backend on `127.0.0.1:18004` with
+ * `FASTLY_MOCK_MODE=1`, and `webServer` starts Next.js on `127.0.0.1:13004`
+ * wired via `NEXT_PUBLIC_API_URL` and `API_PROXY_URL` (`cloud-acceptance` uses
+ * `e2e/cloud/native-servers.mjs`). Parallelism and retries are controlled by
+ * `PLAYWRIGHT_WORKERS` (default 2, or 1 for cloud) and `PLAYWRIGHT_RETRIES` (default 0).
  */
 import { defineConfig, devices } from '@playwright/test'
 import { join } from 'node:path'
@@ -81,9 +75,8 @@ export default defineConfig({
           // preflight from the 13004 origin — every page that depends
           // on /api/services then renders empty).
           NEXT_PUBLIC_API_URL: `http://127.0.0.1:${FRONTEND_PORT}`,
-          // The Next.js rewrite proxy for /api/* (next.config.ts) reads
-          // API_PROXY_URL; redirect it at the mocked backend too so
-          // SSR / route-handler calls go through the mock layer.
+          // Route-handler /api/* and /js/* proxies (lib/apiSsrProxy.ts) and SSR
+          // prefetches (lib/ssr/upstream.ts) read API_PROXY_URL at runtime.
           API_PROXY_URL: `http://127.0.0.1:${BACKEND_PORT}`,
         },
         url: `http://127.0.0.1:${FRONTEND_PORT}`,

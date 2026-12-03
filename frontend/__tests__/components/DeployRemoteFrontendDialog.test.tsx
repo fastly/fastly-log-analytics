@@ -76,7 +76,6 @@ describe('DeployRemoteFrontendDialog opaque naming', () => {
       renderWithQuery(<DeployRemoteFrontendDialog />)
       await user.click(screen.getByRole('button', { name: /deploy remote frontend/i }))
 
-      // Switch to Custom Domain
       await user.click(screen.getByRole('radio', { name: /custom domain/i }))
       const customInput = await screen.findByLabelText(/custom domain name/i) as HTMLInputElement
       expect(customInput.value).toBe('')

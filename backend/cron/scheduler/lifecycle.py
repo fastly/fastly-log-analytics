@@ -494,11 +494,11 @@ def _extract_log_text(run_id: int | None) -> str:
 
 
 JOB_COLORS = {
-    "sync": "\x1b[94m",  # Bright Blue
-    "metadata_cleanup": "\x1b[35m",  # Magenta
-    "alerts": "\x1b[93m",  # Bright Yellow
-    "ngwaf_sync": "\x1b[36m",  # Cyan
-    "usage_log": "\x1b[32m",  # Green
+    "sync": "\x1b[94m",
+    "metadata_cleanup": "\x1b[35m",
+    "alerts": "\x1b[93m",
+    "ngwaf_sync": "\x1b[36m",
+    "usage_log": "\x1b[32m",
 }
 RESET_COLOR = "\x1b[0m"
 TYPE_ICONS = {
@@ -546,7 +546,7 @@ def _log_and_add_progress(
 
 
 _DISK_FREE_HARD_FLOOR_BYTES = 500 * 1024 * 1024
-_DISK_FREE_HARD_FLOOR_PCT = 0.005  # 0.5 %
+_DISK_FREE_HARD_FLOOR_PCT = 0.005
 
 
 def _check_disk_space(cache_dir: str, service_id: str, job_name: str) -> tuple[bool, str]:

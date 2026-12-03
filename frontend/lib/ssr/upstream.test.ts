@@ -189,7 +189,6 @@ describe('R18-FE-01: SSR upstream timeout budgets and bootstrap admin TTL', () =
       expect(await fetchBootstrapServerSide()).toEqual({ active_service_id: 'svc-v1' })
       expect(mockSsrUpstreamGet).toHaveBeenCalledTimes(1)
 
-      // Within 30s: fresh cache hit, no upstream call.
       vi.advanceTimersByTime(20_000)
       expect(await fetchBootstrapServerSide()).toEqual({ active_service_id: 'svc-v1' })
       expect(mockSsrUpstreamGet).toHaveBeenCalledTimes(1)
@@ -202,16 +201,14 @@ describe('R18-FE-01: SSR upstream timeout budgets and bootstrap admin TTL', () =
             resolveRefresh = resolve
           }),
       )
-      vi.advanceTimersByTime(15_000) // t = 35s
+      vi.advanceTimersByTime(15_000)
       expect(await fetchBootstrapServerSide()).toEqual({ active_service_id: 'svc-v1' })
       await Promise.resolve()
       expect(mockSsrUpstreamGet).toHaveBeenCalledTimes(2)
 
-      // Concurrent/subsequent stale call while refresh is inflight still returns v1 and dedupes via _adminInflightMap.
       expect(await fetchBootstrapServerSide()).toEqual({ active_service_id: 'svc-v1' })
       expect(mockSsrUpstreamGet).toHaveBeenCalledTimes(2)
 
-      // Finish background refresh -> cache updates to v2.
       resolveRefresh({ statusCode: 200, body: JSON.stringify({ active_service_id: 'svc-v2' }) })
       await Promise.resolve()
       await Promise.resolve()
@@ -219,8 +216,7 @@ describe('R18-FE-01: SSR upstream timeout budgets and bootstrap admin TTL', () =
       expect(await fetchBootstrapServerSide()).toEqual({ active_service_id: 'svc-v2' })
       expect(mockSsrUpstreamGet).toHaveBeenCalledTimes(2)
 
-      // Failed background refresh (null) preserves existing non-null cached value.
-      vi.advanceTimersByTime(35_000) // t = 70s (35s since v2 cached)
+      vi.advanceTimersByTime(35_000)
       mockSsrUpstreamGet.mockResolvedValueOnce(null)
       expect(await fetchBootstrapServerSide()).toEqual({ active_service_id: 'svc-v2' })
       await Promise.resolve()
@@ -228,7 +224,7 @@ describe('R18-FE-01: SSR upstream timeout budgets and bootstrap admin TTL', () =
       expect(mockSsrUpstreamGet).toHaveBeenCalledTimes(3)
 
       // Still within 600s stale TTL (past old 60s window): continues serving stale v2 immediately.
-      vi.advanceTimersByTime(100_000) // t = 170s (135s since v2 cached)
+      vi.advanceTimersByTime(100_000)
       mockSsrUpstreamGet.mockResolvedValueOnce(null)
       expect(await fetchBootstrapServerSide()).toEqual({ active_service_id: 'svc-v2' })
       await Promise.resolve()
@@ -236,7 +232,7 @@ describe('R18-FE-01: SSR upstream timeout budgets and bootstrap admin TTL', () =
       expect(mockSsrUpstreamGet).toHaveBeenCalledTimes(4)
 
       // Past 600s stale TTL: synchronous fetch blocks until upstream resolves.
-      vi.advanceTimersByTime(470_000) // t = 640s (605s since v2 cached)
+      vi.advanceTimersByTime(470_000)
       mockSsrUpstreamGet.mockResolvedValueOnce({
         statusCode: 200,
         body: JSON.stringify({ active_service_id: 'svc-v3' }),

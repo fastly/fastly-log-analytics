@@ -1,5 +1,3 @@
-"""Phase 4 cross-edition parity contract tests (High-Scale <-> Cloud)."""
-
 from __future__ import annotations
 
 import json
@@ -33,9 +31,6 @@ def _fake_scoring_request(analyst_session: Any = None, query_params: dict[str, s
         state=SimpleNamespace(analyst_session=analyst_session),
         query_params=query_params or {},
     )
-
-
-# ── 1. Assets URL tables parity ───────────────────────────────────────────────
 
 
 def test_high_scale_assets_url_tables_match_cloud_columns_and_low_ttl_rule(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -119,14 +114,10 @@ def test_high_scale_assets_url_tables_match_cloud_columns_and_low_ttl_rule(monke
         "hit_ratio_pct": 0.0,
     }
 
-    # Verify AssetsAggregatesResponse validation preserves all Cloud-parity fields.
     validated = AssetsAggregatesResponse.model_validate(dumped).model_dump()
     assert validated["low_ttl_assets"][0]["hit_ratio_pct"] == 0.0
     assert validated["low_ttl_assets"][0]["cache_status"] == "MISS"
     assert validated["low_ttl_assets"][0]["avg_ttl_seconds"] == 45.7
-
-
-# ── 2. Scoring time anchor parity ─────────────────────────────────────────────
 
 
 def test_scoring_time_window_honors_end_time_and_clamp_end_anchors(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -135,7 +126,6 @@ def test_scoring_time_window_honors_end_time_and_clamp_end_anchors(monkeypatch: 
     assert pred_default == "timestamp >= now() - INTERVAL 24 HOUR"
     assert disc_default is None
 
-    # end_time takes precedence over clamp_end (matching Cloud scoring-reads.ts).
     pred_end, disc_end = sa._scoring_time_window(
         req_admin,
         6,
@@ -146,18 +136,15 @@ def test_scoring_time_window_honors_end_time_and_clamp_end_anchors(monkeypatch: 
     assert "parseDateTime64BestEffort('2026-11-20T06:00:00+00:00'" in pred_end
     assert "parseDateTime64BestEffort('2026-11-20T12:00:00+00:00'" in pred_end
 
-    # Falls back to clamp_end (and request.query_params) when end_time is omitted.
     req_qp = _fake_scoring_request(None, {"clamp_end": "2026-11-20T18:00:00Z"})
     pred_clamp, disc_clamp = sa._scoring_time_window(req_qp, 12)
     assert disc_clamp == "2026-11-20T06:00:00+00:00|2026-11-20T18:00:00+00:00"
     assert "parseDateTime64BestEffort('2026-11-20T18:00:00+00:00'" in pred_clamp
 
-    # Invalid anchor fails closed with 400.
     with pytest.raises(HTTPException) as exc_info:
         sa._scoring_time_window(req_admin, 24, end_time="not-a-timestamp")
     assert exc_info.value.status_code == 400
 
-    # Analyst window clamping intersects with the requested anchor.
     analyst_session = SimpleNamespace(
         query_window_hours=None,
         query_start_time="2026-11-20T10:00:00Z",
@@ -171,7 +158,6 @@ def test_scoring_time_window_honors_end_time_and_clamp_end_anchors(monkeypatch: 
     )
     assert disc_clamped == "2026-11-20T10:00:00+00:00|2026-11-20T12:00:00+00:00"
 
-    # Endpoints propagate end_time / clamp_end into SQL and cache keys separately.
     sa._analytics_cache.clear()
     monkeypatch.setattr(sa, "_enforce_scoring_service_scope", lambda *_a: None)
     monkeypatch.setattr(sa, "_table_columns", lambda _sid: {"edge_score"})
@@ -199,9 +185,6 @@ def test_scoring_time_window_honors_end_time_and_clamp_end_anchors(monkeypatch: 
     assert "2026-11-20T12:00:00+00:00" in seen_sql[0]
     assert "2026-11-21T12:00:00+00:00" in seen_sql[1]
     assert r1["rows"] and r2["rows"]
-
-
-# ── 3. BubbleUp default baseline parity ───────────────────────────────────────
 
 
 def test_bubbleup_defaults_baseline_to_preceding_equal_span_when_omitted() -> None:
@@ -236,9 +219,6 @@ def test_bubbleup_defaults_baseline_to_preceding_equal_span_when_omitted() -> No
     assert params["base_end"] - params["base_start"] == timedelta(hours=2)
 
 
-# ── 4. Dashboard BundleResponse shape parity ──────────────────────────────────
-
-
 def test_dashboard_bundle_response_accepts_both_high_scale_and_cloud_shapes() -> None:
     agg = AggregatesResponse(
         data={},
@@ -252,14 +232,12 @@ def test_dashboard_bundle_response_accepts_both_high_scale_and_cloud_shapes() ->
     )
     bots = SecurityTopBotsResponse(bots=[], ngwaf_bots=[])
 
-    # High-Scale shape omits unset optional summary/fields.
     hs_bundle = BundleResponse(aggregates=agg, top_bots=bots)
     hs_json = json.loads(hs_bundle.model_dump_json())
     assert set(hs_json.keys()) >= {"aggregates", "top_bots"}
     assert "summary" not in hs_json
     assert "fields" not in hs_json
 
-    # Cloud-superset shape with summary and fields validates cleanly too.
     cloud_payload = {
         "_is_cached": False,
         "summary": {
@@ -284,7 +262,6 @@ def test_dashboard_bundle_response_accepts_both_high_scale_and_cloud_shapes() ->
     assert validated.aggregates is not None
     assert validated.top_bots is not None
 
-    # Verify high_scale.dashboard.bundle forwards sections=["core", "topten", "bots"] cleanly.
     class _EmptyCh:
         def execute(self, _sql: str, _params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
             return []

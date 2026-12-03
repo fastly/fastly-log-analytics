@@ -39,7 +39,6 @@ pytestmark = pytest.mark.no_postgres
 REPO_ROOT = Path(__file__).resolve().parents[2]
 FASTLY_STUBS_VCL = REPO_ROOT / "tests" / "fixtures" / "fastly_stubs.vcl"
 
-# 18 shared PII keys enforced across both High-Scale and Cloud
 SHARED_18_PII_KEYS: tuple[str, ...] = (
     "ip",
     "client_ip",
@@ -306,7 +305,6 @@ def isolated_e2e_security_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr("backend.config.get_active_service_id", lambda fallback_to_first=True: "svc-a")
     fos_client.reload_default_source()
 
-    # Prevent background realtime polling threads and infinite SSE hangs in tests
     from backend.core import realtime as rt_mod
 
     monkeypatch.setattr(rt_mod.poller, "ensure_polling", lambda *a, **kw: None)

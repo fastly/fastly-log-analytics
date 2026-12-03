@@ -280,9 +280,7 @@ def generate_terraform(
     force_destroy = bool(cfg.get("force_destroy", False))
 
     if not service_only:
-        # ── 1. Companion VCL files (not Terraform config) ──────────────────────
         files["cdn_proxy.vcl"] = cdn_vcl
-        # ── 2. versions.tf.json — provider pinning ─────────────────────────────
         files["versions.tf.json"] = _dump(
             {
                 "terraform": {
@@ -294,12 +292,10 @@ def generate_terraform(
                 },
             }
         )
-        # ── 3. fos.tf.json — Object Storage bucket ─────────────────────────────
         fos_bucket_block: dict[str, Any] = {"bucket": _terraform_template_escape(bucket)}
         if force_destroy:
             fos_bucket_block["force_destroy"] = True
         files["fos.tf.json"] = _dump({"resource": {"aws_s3_bucket": {"fos_bucket": fos_bucket_block}}})
-        # ── 4. cdn_proxy.tf.json — CDN proxy service + dictionaries ────────────
         cdn_snippets_blocks: list[dict] = []
         for name, type_, content, priority in _CDN_SNIPPETS:
             snip_filename = f"cdn_snippets/{name.replace('-', '_')}.vcl"
@@ -377,7 +373,6 @@ def generate_terraform(
                 },
             }
         )
-    # ── 5. logging_service.tf.json — Logging endpoint on existing service ──────
     logging_service_snips = desired_snippets(state) if service_only else logging_service_snippets(state)
     logging_snippet_blocks: list[dict] = []
     seen_filenames: set[str] = set()
@@ -526,7 +521,6 @@ def generate_terraform(
     files["logging_service.tf.json"] = _dump(
         {"resource": {"fastly_service_vcl": {"logging_service": logging_service_block}}}
     )
-    # ── 6. instructions — companion README explaining the layout ──────────────
     safe_region = _hcl_quoted_escape(region)
     safe_fos_host = _hcl_quoted_escape(fos_host)
     safe_service_id = _hcl_quoted_escape(service_id)

@@ -3449,7 +3449,6 @@ fn retention_sweeps_expired_cmcd_summary_windows_and_skips_prefix_on_request_swe
     assert!(!fake.bucket.borrow().contains_key(&expired_req));
     assert!(fake.bucket.borrow().contains_key(&fresh_req));
 
-    // 2. Full `retention_sweep` must include `summary:cmcd_summary`, deleting `expired_cmcd_win` while keeping `fresh_cmcd_win`!
     fake.new_request();
     let mut report = sweep(&fake, &svc, &Default::default());
     let mut datasets = report.datasets.clone();
@@ -3682,7 +3681,6 @@ fn admin_tick_skips_bundle_catchup_piggyback_when_ingest_is_due() {
         "bundle catch-up should run on the next non-ingest tick"
     );
 
-    // Case 2: scheduled maint (now >= last + MAINT_INTERVAL_S) still runs when due.ingest.is_some().
     let fake_sched = Fake::new(now as i64);
     tick_runtime(&fake_sched);
     fake_sched.kv.borrow_mut().insert(

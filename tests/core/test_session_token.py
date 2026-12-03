@@ -1,5 +1,3 @@
-"""Unit tests for opaque AES-GCM session tokens."""
-
 from __future__ import annotations
 
 import threading

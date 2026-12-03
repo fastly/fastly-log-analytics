@@ -146,7 +146,6 @@ describe("readLogs request sharing", () => {
       worker.emit({ id: worker.jobs()[1].id, type: "result", result: result("cron_runs") });
       await expect(second).resolves.toEqual(result("cron_runs"));
 
-      // clearOpsCaches() invalidates the settled cache immediately.
       await clearOpsCaches();
       const third = readLogs("cron_runs", range, identity);
       expect(worker.jobs()).toHaveLength(3);
@@ -191,7 +190,6 @@ describe("readLogs request sharing", () => {
       rows: [dayRow],
     });
 
-    // Settled 31d read also serves a subsequent 7d read with zero new worker jobs.
     const weekRead = await readLogs("fos_usage", week, identity);
     expect(worker.jobs()).toHaveLength(1);
     expect(weekRead).toMatchObject({
@@ -224,7 +222,6 @@ describe("readLogs request sharing", () => {
     });
 
     await expect(wideRead).resolves.toMatchObject({ liveTruncated: true });
-    // Wait a microtask for dayRead to launch its fallback job.
     await Promise.resolve();
     expect(worker.jobs()).toHaveLength(2);
     expect(worker.jobs()[1].options).toMatchObject({ kind: "fos_usage", ...day });
@@ -351,7 +348,6 @@ describe("readLogs request sharing", () => {
     expect(await inFlightFile).toBe("REJECTED");
     expect([...bucketEntries.keys()]).toEqual([]);
 
-    // 3. Drain activeOpsWrites during clearOpsCaches() AND wipe ops caches during setDashboardCacheIdentity() & clearDashboardData():
     vi.stubGlobal(
       "fetch",
       vi.fn(async () => new Response(new Uint8Array([9, 8, 7, 6]), { status: 200 })),
@@ -368,7 +364,6 @@ describe("readLogs request sharing", () => {
     await gatedFetch.catch(() => {});
     expect([...bucketEntries.keys()]).toEqual([]);
 
-    // Populate ops cache for Alice, then switch dashboard identity to Bob: must wipe Alice's ops cache!
     await setDashboardCacheIdentity("alice:admin");
     await clientMod.syncOpsCacheForSession({ userId: "alice" });
     const aliceOps = clientMod.browserOpsSource("http://localhost");
@@ -378,7 +373,6 @@ describe("readLogs request sharing", () => {
     await setDashboardCacheIdentity("bob:analyst");
     expect([...bucketEntries.keys()]).toEqual([]);
 
-    // Populate again, then clearDashboardData() must also wipe ops caches:
     await clientMod.syncOpsCacheForSession({ userId: "alice" });
     const aliceOps2 = clientMod.browserOpsSource("http://localhost");
     await aliceOps2.fetchFile("processed/ops/audit_log/part-4.parquet");
@@ -426,7 +420,6 @@ describe("readLogs request sharing", () => {
     const clientMod = await load();
     const { clearDashboardData, setDashboardCacheIdentity } = await import("../dashboard/client");
 
-    // 1. After unauthenticated bootstrap, dashboardCacheIdentity() === "anonymous" and activeOpsUser() === null:
     await setDashboardCacheIdentity("anonymous");
     await clientMod.clearOpsCaches();
 
@@ -497,7 +490,6 @@ describe("readLogs request sharing", () => {
     await bobColonSrc.fetchFile("processed/ops/audit_log/part-bob.parquet");
     expect([...bucketEntries.keys()]).toEqual(["flp-ops-parquet-v1:org:bob:analyst_masked"]);
 
-    // Multi-colon URN user.id across multiple hops + user-scoped clearOpsCaches leaves 0 orphaned caches:
     bucketEntries.clear();
     await setDashboardCacheIdentity("urn:fastly:user:alice:admin");
     await clientMod.syncOpsCacheForSession({
@@ -611,7 +603,6 @@ describe("readLogs request sharing", () => {
       liveTruncated: false,
     });
 
-    // 1. Two identical projected reads share one worker job and forward columns/dedupe/sort.
     const p1 = readLogs("ingest_files", range, {
       ...identity,
       columns: ["raw_key", "timestamp"],
@@ -637,7 +628,6 @@ describe("readLogs request sharing", () => {
     const fullRead = readLogs("ingest_files", range, identity);
     expect(worker.jobs()).toHaveLength(2);
 
-    // 3. A concurrent projected read asking for a different column subset DOES attach to the full read.
     const otherProj = readLogs("ingest_files", range, {
       ...identity,
       columns: ["timestamp", "raw_size"],
@@ -650,7 +640,6 @@ describe("readLogs request sharing", () => {
     worker.emit({ id: worker.jobs()[1].id, type: "result", result: workerRes("ingest_files") });
     await Promise.all([p1, p2, fullRead, otherProj]);
 
-    // 4. After settling, another projected read hits the settled full read (0 new jobs).
     await readLogs("ingest_files", range, {
       ...identity,
       columns: ["timestamp", "status"],
@@ -721,7 +710,6 @@ describe("readLogs request sharing", () => {
     expect(p3).toEqual(lifecycleResult);
     expect(worker.jobs()).toHaveLength(1);
 
-    // Different minimumBilledDays starts a new job; aborting its sole waiter cancels the worker job.
     const ctrl4 = new AbortController();
     const p4 = readIngestLifecycle(range, {
       ...identity,
@@ -733,7 +721,6 @@ describe("readLogs request sharing", () => {
     await expect(p4).rejects.toMatchObject({ name: "AbortError" });
     expect(worker.cancels()).toHaveLength(1);
 
-    // Passing outputsFromMs forwards it to the worker and isolates cache identity.
     const outputsFromMs = Date.parse("2026-10-30T18:00:00.000Z");
     const p5 = readIngestLifecycle(range, {
       ...identity,
@@ -757,7 +744,6 @@ describe("readLogs request sharing", () => {
     });
     expect(await p5).toEqual(lifecycleResult);
 
-    // Rotating pageLoadId across SPA route transitions must still hit settled ops cache (0 new jobs).
     pageLoadRef.id = "page-2";
     const p6 = await readIngestLifecycle(range, {
       ...identity,

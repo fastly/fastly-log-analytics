@@ -1,5 +1,3 @@
-"""Unit tests for cross-engine response shaping helpers in ``backend.repositories.utils.response_shaping``."""
-
 from __future__ import annotations
 
 import importlib
@@ -10,8 +8,6 @@ from typing import Any
 import pytest
 
 from backend.repositories.utils import response_shaping as rs
-
-# ── 1. ASN Label Enrichment ──────────────────────────────────────────────────
 
 
 def test_parse_asn_int_handles_valid_and_invalid_inputs() -> None:
@@ -138,9 +134,6 @@ def test_finish_security_proxies_and_insight_asn_context(monkeypatch: pytest.Mon
     assert rs.build_insight_asn_context("svc-1", [(1,)], "error_spikes") == {}
 
 
-# ── 2. Time-Bucket Alignment & Zero-Filling ──────────────────────────────────
-
-
 def test_chart_interval_normalization_and_bucket_alignment() -> None:
     assert rs.normalize_chart_interval("5m") == "5 minutes"
     assert rs.normalize_chart_interval("1 HOUR") == "1 hour"
@@ -176,9 +169,6 @@ def test_chart_interval_normalization_and_bucket_alignment() -> None:
     assert rs.select_insight_bucket_interval(24.0, clickhouse=True) == "INTERVAL 15 MINUTE"
     assert rs.select_insight_bucket_interval(900.0) == "1 day"
     assert rs.select_insight_bucket_interval(900.0, clickhouse=True) == "INTERVAL 1 DAY"
-
-
-# ── 3. Latency & Percentile Normalization ────────────────────────────────────
 
 
 def test_latency_and_percentile_normalization() -> None:
@@ -249,9 +239,6 @@ def test_latency_and_percentile_normalization() -> None:
     assert math.isclose(rs.haversine_km(37.7749, -122.4194, 37.7749, -122.4194), 0.0, abs_tol=1e-6)
 
 
-# ── 4. Empty-Response Scaffolding ────────────────────────────────────────────
-
-
 def test_empty_response_scaffolding_builders() -> None:
     origin_empty = rs.empty_origin_aggregates(section_timings=[])
     assert origin_empty["has_data"] is False
@@ -301,9 +288,6 @@ def test_empty_response_scaffolding_builders() -> None:
     assert query_env["row_count"] == 1
     assert query_env["elapsed_ms"] == 14
     assert query_env["explain_plan"] == "SCAN"
-
-
-# ── 5. Top-N Row Formatting & Domain Breakdown Shaping ───────────────────────
 
 
 def test_top_n_and_breakdown_shaping() -> None:

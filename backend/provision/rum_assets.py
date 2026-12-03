@@ -718,7 +718,6 @@ def upload_rum_tracker_js(
             "skipped": True,
         }
 
-    # Generate the JS file first so we can check if it differs
     js_content = generate_rum_tracker_js(service_id)
     js_bytes = js_content.encode("utf-8")
 
@@ -729,7 +728,6 @@ def upload_rum_tracker_js(
 
     if not (is_mock_mode() and bucket == "mock_bucket"):
         try:
-            # Check if file already exists and is up to date via HEAD request
             with make_client() as client:
                 head_headers = sign_fos_request(
                     method="HEAD",
@@ -759,14 +757,12 @@ def upload_rum_tracker_js(
                         if status_cb:
                             status_cb("🔄 RUM tracker JS has changed, updating...")
         except Exception:
-            # HEAD failed (file doesn't exist or network issue) — proceed to upload
             pass
 
     info(f"Uploading RUM tracker JS to FOS bucket {bucket}")
     if status_cb:
         status_cb("⏳ Uploading RUM tracker JS…")
 
-    # Build headers with SigV4 signing
     headers = {
         "Content-Type": "application/javascript",
         "Content-Length": str(len(js_bytes)),
@@ -778,7 +774,6 @@ def upload_rum_tracker_js(
             if status_cb:
                 status_cb(f"✅ RUM tracker JS uploaded ({len(js_bytes)} bytes)")
         else:
-            # Sign the request
             signed_headers = sign_fos_request(
                 method="PUT",
                 url=fos_url,
@@ -789,7 +784,6 @@ def upload_rum_tracker_js(
                 region=region,
             )
 
-            # Upload to FOS
             with make_client() as client:
                 response = client.put(
                     fos_url,
@@ -852,7 +846,6 @@ def delete_rum_tracker_js(
     fos_url = f"https://{fos_host}/{bucket}/{fos_key}"
 
     try:
-        # Sign and delete
         headers: dict[str, str] = {}
         signed_headers = sign_fos_request(
             method="DELETE",

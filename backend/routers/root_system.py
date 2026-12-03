@@ -132,8 +132,7 @@ async def telemetry_middleware(request: Request, call_next):
     # Open a per-request memoization scope for scoring_labels. The
     # /admin/session-scoring composite fires list_labels / counts_by_label
     # against the same service_id from 10+ sub-handlers; without this each
-    # one independently opens the per-service SQLite handle and runs the
-    # same SELECT. Cleared in the finally below so cron / test paths fall
+    # one independently issues the same PostgreSQL SELECT. Cleared in the finally below so cron / test paths fall
     # through to the live DB read.
     _scoring_labels.init_request_cache()
     page_load_id = request.headers.get("X-Page-Load-ID") or request.headers.get("x-page-load-id")
@@ -231,7 +230,7 @@ async def telemetry_middleware(request: Request, call_next):
         except asyncio.CancelledError:
             # The client went away (a reload aborts its fetches) and Starlette cancelled the handler. The database
             # statements it already started keep running in worker threads, each holding a scarce pool slot; every
-            # further reload would add another orphan until the pool saturates ("pool for <svc> saturated at 4").
+            # further reload would add another orphan until worker/connection pool slots saturate.
             # Interrupt this request's queries (and only this request's) so the slots free immediately.
             from backend.core.request_telemetry import query_registry as _qr
 
@@ -365,9 +364,6 @@ def configure_root_system(app: FastAPI) -> None:
     # Boot-time middleware-order assertion. Crashes on violation rather than
     # shipping a silently-broken stack. See ADR-04 + assert_middleware_order().
     assert_middleware_order(app)
-
-
-# ── Health check ──────────────────────────────────────────────────────────────
 
 
 # Single source of truth for the version reported by /api/health. Read from the

@@ -10,8 +10,6 @@ from backend.core.service_defaults import DEFAULT_SNAPSHOT_INTERVAL_MINUTES
 from backend.core.storage_billing import StorageBillingInterval
 from backend.models.common.base import BaseResponse, PassthroughModel
 
-# ── POP locations admin ────────────────────────────────────────────────────
-
 
 class RefreshPopLocationsRequest(BaseModel):
     """Body for ``POST /api/admin/pop-locations/refresh`` — the Fastly API
@@ -34,9 +32,6 @@ class ResetLogsRequest(BaseModel):
         "Default off — see the re-ingestion-storm warning in the design doc.",
     )
     preserve_usage_history: bool = Field(True, description="Keep Class A/B usage-log (billing) history.")
-
-
-# ── /api/admin/usage-logging POST/PATCH body ───────────────────────────────
 
 
 class _BillingRatesMixin(BaseModel):
@@ -147,9 +142,6 @@ class DebugSettingsResponse(PassthroughModel):
 class DebugSettingsUpdateBody(BaseModel):
     query_debug_visibility: str | None = None
     api_call_debug_visibility: str | None = None
-
-
-# ── Usage & Billing Models (folded from usage.py) ─────────────────────────────
 
 
 class _PrefillRatesBase(_BillingRatesMixin, BaseResponse):

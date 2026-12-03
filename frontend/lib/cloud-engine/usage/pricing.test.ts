@@ -33,19 +33,12 @@ describe("Fastly tiered monthly pricing", () => {
   });
 
   it("steps through progressive volume tiers", () => {
-    // Storage: 5 free, 49,995 @ 0.02, 10,000 @ 0.018
     expect(priceStorageGb(60_000)).toBeCloseTo(49_995 * 0.02 + 10_000 * 0.018, 6);
-    // CDN egress NA: 100 free, 9,900 @ 0.12, 5,000 @ 0.08
     expect(priceCdnEgress(15_000, 0.12)).toBeCloseTo(9_900 * 0.12 + 5_000 * 0.08, 6);
-    // Compute requests: 10M free, 490M @ 0.50, 100M @ 0.49
     expect(priceComputeRequests(600_000_000)).toBeCloseTo(490 * 0.5 + 100 * 0.49, 6);
-    // Compute vCPU: 100M free, 4,900M @ 0.05, 1,000M @ 0.049
     expect(priceComputeVcpuMs(6_000_000_000)).toBeCloseTo(4_900 * 0.05 + 1_000 * 0.049, 6);
-    // KV Class A: 100k free, 900k @ 6.50/M, 9M @ 6.00/M, 5M @ 5.50/M
     expect(priceKvClassA(15_000_000)).toBeCloseTo(0.9 * 6.5 + 9 * 6.0 + 5 * 5.5, 6);
-    // KV Class B: 1M free, 99M @ 0.55/M, 50M @ 0.50/M
     expect(priceKvClassB(150_000_000)).toBeCloseTo(99 * 0.55 + 50 * 0.5, 6);
-    // Secret Store: 10 free, 90 @ 5.00, 50 @ 4.50
     expect(priceSecrets(150)).toBeCloseTo(90 * 5 + 50 * 4.5, 6);
   });
 

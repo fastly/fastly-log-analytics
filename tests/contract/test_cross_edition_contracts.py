@@ -1,5 +1,3 @@
-"""Cross-edition OpenAPI 3.1 and shared golden-vector contract tests (High-Scale Edition)."""
-
 from __future__ import annotations
 
 import json
@@ -297,7 +295,6 @@ def test_high_scale_empty_and_populated_payloads_match_openapi_schemas(monkeypat
     svc = _empty_service(_EmptyClient())
     start_s, end_s = "2026-11-05T11:30:00Z", "2026-11-05T13:30:00Z"
 
-    # Empty state contracts
     assets_empty = assets_aggregates(svc, AssetsRequest(filters={}, start_time=start_s, end_time=end_s), start_s, end_s)  # type: ignore[arg-type]
     assets_payload = assets_empty.model_dump() if hasattr(assets_empty, "model_dump") else assets_empty
     assert _validate_schema(spec, assets_payload, _schema_for(spec, "POST", "/api/assets/aggregates")) == []
@@ -366,7 +363,6 @@ def test_high_scale_empty_and_populated_payloads_match_openapi_schemas(monkeypat
         == []
     )
 
-    # Model-level parity fields checked by FE and Cloud adapters
     sec_default = SecurityAggregatesResponse(rdns_verification_available=True).model_dump()
     assert sec_default["rdns_verification_available"] is True
     assert _validate_schema(spec, sec_default, _schema_for(spec, "POST", "/api/security/aggregates")) == []
@@ -428,15 +424,12 @@ def test_cmcd_and_rum_timestamp_formatting_contracts() -> None:
 def test_shared_parity_golden_vectors() -> None:
     vectors = _load_vectors()
 
-    # 1. PII IP masking parity
     for vec in vectors["pii_ip_masking"]:
         assert mask_ip(vec["input"]) == vec["expected"]
 
-    # 2. 6-bucket asset classification + query/hash stripping parity
     for vec in vectors["asset_classification"]:
         assert _hs_classify_asset_url(vec["url"]) == vec["expected_asset_type"]
 
-    # Ensure High-Scale SQL asset case contains every canonical bucket name
     for bucket in ("Images", "Documents", "JavaScript/CSS", "Fonts", "Video", "API/Dynamic"):
         assert f"'{bucket}'" in _ASSET_TYPE_CASE
     dims = [
@@ -446,7 +439,6 @@ def test_shared_parity_golden_vectors() -> None:
     shaped_assets = compute_summary_from_dims(dims)
     assert len(shaped_assets["asset_type_breakdown"]) == 6
 
-    # 3. WAF signal informational exclusion parity
     waf_vec = vectors["waf_signal_filtering"]
     signal_sql = INSIGHT_COLUMNS["signal"]
     for prefix in waf_vec["excluded_prefixes"]:
@@ -455,11 +447,9 @@ def test_shared_parity_golden_vectors() -> None:
         assert exact in signal_sql
     assert _hs_filter_waf_tags(waf_vec["raw_tags"]) == waf_vec["expected_attack_signals"]
 
-    # 4. Cookie compliance 6-char VCL normalization parity
     for vec in vectors["cookie_compliance_normalization"]:
         assert _normalize_cookie_compliance(vec["input"]) == vec["expected"]
 
-    # 5. Cache-collapse detail calculation & IP masking parity
     cc = vectors["cache_collapse_detail"]
     rates_obj = cc["rates"]
     rates = (

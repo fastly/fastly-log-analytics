@@ -692,7 +692,6 @@ def _register_manifest_idempotent(
 
 
 def _ensure_clickhouse_schema(clickhouse_client: Any | None) -> None:
-    """Idempotently install High-Scale ClickHouse schema on an empty ClickHouse instance."""
     if clickhouse_client is None:
         install_clickhouse_schema()
         return
@@ -744,7 +743,6 @@ def _compute_warm_window(
     observed: datetime,
     cfg: dict[str, Any],
 ) -> timedelta:
-    """Compute a ``warm_window`` that covers all discovered manifests and retention."""
     raw_prov = cfg.get("provisioning")
     prov: dict[str, Any] = raw_prov if isinstance(raw_prov, dict) else {}
     raw_cron = prov.get("cron_sync")
@@ -782,30 +780,16 @@ def _report_to_dict(
     }
 
 
-def restore_from_fos(
+def _validate_restore_inputs_and_mint_fos_keys(
     *,
     service_id: str,
     bucket: str,
     region: str,
-    prefix: str = "",
-    archive_prefix: str | None = "high-scale/archive",
-    fastly_api_key: str | None = None,
-    restore_serving_state: bool = True,
-    s3_client: Any | None = None,
-    archive: ArchivePublication | None = None,
-    control: Any | None = None,
-    metadata_con: Any | None = None,
-    clickhouse_client: Any | None = None,
-    serving_publication: ClickHousePublication | None = None,
-    aggregates_publication: ClickHousePublication | None = None,
-    ensure_fos_key_fn: Callable[..., dict[str, Any]] | None = None,
-    save_config_fn: Callable[[str, dict[str, Any]], Any] | None = None,
-    clear_fos_client_fn: Callable[[str], Any] | None = None,
-    ensure_pg_schema_fn: Callable[[], Any] | None = None,
-    now: datetime | None = None,
-) -> ColdStartRestoreResult:
-    """Execute full High-Scale cold-start restore from FOS."""
-    # ── Step 1: Validate inputs & resolve FOS credentials ──
+    prefix: str,
+    archive_prefix: str | None,
+    fastly_api_key: str | None,
+    ensure_fos_key_fn: Callable[..., dict[str, Any]] | None,
+) -> tuple[str, str, str, str, str, str, str, str, list[str | None]]:
     sid = (service_id or "").strip()
     if not _SERVICE_ID_RE.fullmatch(sid):
         raise ValueError("service_id must match ^[A-Za-z0-9_-]{1,64}$")
@@ -853,6 +837,234 @@ def restore_from_fos(
     if ak is None or sk is None:
         raise RuntimeError("FOS credentials could not be resolved")
 
+    return (
+        sid,
+        clean_bucket,
+        clean_region,
+        clean_prefix,
+        clean_archive_prefix,
+        api_key,
+        ak,
+        sk,
+        active_secrets,
+    )
+
+
+def _restore_config_and_metadata_from_dr_state(
+    *,
+    sid: str,
+    clean_bucket: str,
+    clean_region: str,
+    clean_prefix: str,
+    api_key: str,
+    ak: str,
+    sk: str,
+    direct_s3: Any,
+    active_secrets: Iterable[str | None],
+    metadata_con: Any | None,
+    ensure_pg_schema_fn: Callable[[], Any] | None,
+    save_config_fn: Callable[[str, dict[str, Any]], Any] | None,
+    clear_fos_client_fn: Callable[[str], Any] | None,
+) -> tuple[dict[str, Any], bool, int, int, int, int]:
+    dr_state: dict[str, Any] | None = None
+    try:
+        dr_state = read_dr_state({"bucket": clean_bucket, "prefix": clean_prefix}, s3_client=direct_s3)
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        logger.warning(
+            "Malformed meta/dr_state.json for service %s; continuing with fallback: %s",
+            sid,
+            scrub_secrets(str(exc), active_secrets),
+        )
+        dr_state = None
+
+    if isinstance(dr_state, dict):
+        cfg_block = dr_state.get("service_config")
+        nested_sid = str(cfg_block.get("service_id") or "").strip() if isinstance(cfg_block, dict) else ""
+        dr_sid = str(dr_state.get("service_id") or "").strip() or nested_sid
+        if dr_sid and dr_sid != sid:
+            raise ValueError(f"meta/dr_state.json belongs to service {dr_sid!r}, expected {sid!r}")
+
+    dr_state_restored = isinstance(dr_state, dict)
+    dr_service_cfg = dr_state.get("service_config") if isinstance(dr_state, dict) else None
+    cfg = reconstruct_service_config(
+        service_id=sid,
+        bucket=clean_bucket,
+        region=clean_region,
+        prefix=clean_prefix,
+        fos_access_key=ak,
+        fos_secret_key=sk,
+        fastly_api_key=api_key,
+        dr_service_config=dr_service_cfg if isinstance(dr_service_cfg, dict) else None,
+    )
+
+    (ensure_pg_schema_fn or ensure_pg_schema)()
+    (save_config_fn or svcconfig.save_config)(sid, cfg)
+    if save_config_fn is None:
+        activated_ver = cfg.get("last_activated_version")
+        if not isinstance(activated_ver, int) or isinstance(activated_ver, bool):
+            activated_ver = None
+        svcconfig.record_deployed_config(sid, activated_ver)
+    CacheRegistry.clear("routers.bootstrap._bootstrap_cache")
+    (clear_fos_client_fn or clear_fos_client)(sid)
+
+    views_restored = 0
+    alerts_restored = 0
+    scoring_labels_restored = 0
+    audit_logs_restored = 0
+
+    if isinstance(dr_state, dict):
+        con = metadata_con if metadata_con is not None else get_con(sid)
+        views_restored = _restore_views(con, sid, dr_state.get("views"))
+        alerts_restored = _restore_alerts(con, sid, dr_state.get("alerts"))
+        scoring_labels_restored = _restore_scoring_labels(con, sid, dr_state.get("scoring_labels"))
+        audit_logs_restored = _restore_audit_logs(con, sid, dr_state.get("audit_logs"))
+        commit_fn = getattr(con, "commit", None)
+        if callable(commit_fn):
+            commit_fn()
+
+    return (
+        cfg,
+        dr_state_restored,
+        views_restored,
+        alerts_restored,
+        scoring_labels_restored,
+        audit_logs_restored,
+    )
+
+
+def _register_committed_archive_manifests(
+    *,
+    sid: str,
+    clean_bucket: str,
+    clean_archive_prefix: str,
+    direct_s3: Any,
+    observed: datetime,
+    control: Any | None,
+    archive: ArchivePublication | None,
+) -> tuple[Any, ArchivePublication, list[ArchiveManifest], int]:
+    ctrl = control if control is not None else PostgresControlPlane()
+    ctrl.create_schema()
+    owner_rec = ctrl.initialize_owner(sid, owner="high_scale", source_cursor="__initial__")
+
+    archive_pub = (
+        archive
+        if archive is not None
+        else ArchivePublication(S3ObjectStore(direct_s3, bucket=clean_bucket, prefix=clean_archive_prefix))
+    )
+    manifests = archive_pub.list_committed_manifests(service_id=sid)
+
+    grace_cutoff = observed - _GRACE_SAFETY_BUFFER
+    manifests_registered = 0
+    for manifest in manifests:
+        in_grace = manifest.deletion_authorization_deadline.astimezone(UTC) > grace_cutoff
+        manifest_state = ArchiveState.MANIFEST_COMMITTED if in_grace else ArchiveState.SOURCE_DELETED
+        source_status = "acknowledged" if in_grace else "source_deleted"
+        _register_manifest_idempotent(ctrl, manifest, owner_epoch=owner_rec.owner_epoch, state=manifest_state)
+        _record_restored_archive_sources(ctrl, manifest, owner_epoch=owner_rec.owner_epoch, status=source_status)
+        manifests_registered += 1
+
+    return ctrl, archive_pub, manifests, manifests_registered
+
+
+def _rebuild_clickhouse_serving_domains(
+    *,
+    sid: str,
+    ctrl: Any,
+    archive_pub: ArchivePublication,
+    manifests: list[ArchiveManifest],
+    observed: datetime,
+    cfg: dict[str, Any],
+    active_secrets: Iterable[str | None],
+    clickhouse_client: Any | None,
+    serving_publication: ClickHousePublication | None,
+    aggregates_publication: ClickHousePublication | None,
+) -> dict[str, dict[str, Any]]:
+    ch_client = clickhouse_client
+    if ch_client is None and serving_publication is None:
+        ch_client = get_clickhouse_client()
+        if ch_client is None:
+            ch_cfg = svcconfig.load_clickhouse_config()
+            if ch_cfg is None:
+                raise RuntimeError("ClickHouse is not configured")
+            ch_client = ClickHouseClient(ch_cfg)
+
+    _ensure_clickhouse_schema(ch_client)
+
+    if serving_publication is not None:
+        serving_pub = serving_publication
+        agg_pub = aggregates_publication
+    else:
+        if ch_client is None:
+            raise RuntimeError("ClickHouse client is not configured")
+        batch_store = PostgresBatchManifestStore(ctrl)
+        serving_pub = ClickHousePublication(batch_store, ClickHouseBatchAdapter(ch_client))
+        agg_pub = (
+            aggregates_publication
+            if aggregates_publication is not None
+            else ClickHousePublication(batch_store, AggregateBatchAdapter(ch_client))
+        )
+
+    warm_window = _compute_warm_window(manifests, observed, cfg)
+    domains_rebuilt: dict[str, dict[str, Any]] = {}
+    for domain in _RESTORE_DOMAINS:
+        report = rebuild_serving_state_from_fos(
+            ctrl,
+            archive_pub,
+            serving_pub,
+            service_id=sid,
+            domain=domain,
+            now=observed,
+            recent_window=_RECENT_WINDOW,
+            warm_window=warm_window,
+            aggregates_publication=agg_pub,
+        )
+        domains_rebuilt[domain] = _report_to_dict(report, active_secrets=active_secrets)
+    return domains_rebuilt
+
+
+def restore_from_fos(
+    *,
+    service_id: str,
+    bucket: str,
+    region: str,
+    prefix: str = "",
+    archive_prefix: str | None = "high-scale/archive",
+    fastly_api_key: str | None = None,
+    restore_serving_state: bool = True,
+    s3_client: Any | None = None,
+    archive: ArchivePublication | None = None,
+    control: Any | None = None,
+    metadata_con: Any | None = None,
+    clickhouse_client: Any | None = None,
+    serving_publication: ClickHousePublication | None = None,
+    aggregates_publication: ClickHousePublication | None = None,
+    ensure_fos_key_fn: Callable[..., dict[str, Any]] | None = None,
+    save_config_fn: Callable[[str, dict[str, Any]], Any] | None = None,
+    clear_fos_client_fn: Callable[[str], Any] | None = None,
+    ensure_pg_schema_fn: Callable[[], Any] | None = None,
+    now: datetime | None = None,
+) -> ColdStartRestoreResult:
+    """Execute full High-Scale cold-start restore from FOS."""
+    (
+        sid,
+        clean_bucket,
+        clean_region,
+        clean_prefix,
+        clean_archive_prefix,
+        api_key,
+        ak,
+        sk,
+        active_secrets,
+    ) = _validate_restore_inputs_and_mint_fos_keys(
+        service_id=service_id,
+        bucket=bucket,
+        region=region,
+        prefix=prefix,
+        archive_prefix=archive_prefix,
+        fastly_api_key=fastly_api_key,
+        ensure_fos_key_fn=ensure_fos_key_fn,
+    )
+
     pending_exc: Exception | None = None
     try:
         observed = (now or datetime.now(UTC)).astimezone(UTC)
@@ -864,127 +1076,55 @@ def restore_from_fos(
             else _build_direct_fos_s3_client(access_key=ak, secret_key=sk, region=clean_region)
         )
 
-        # ── Step 2: Read meta/dr_state.json, persist service config & restore Postgres metadata ──
-        dr_state: dict[str, Any] | None = None
-        try:
-            dr_state = read_dr_state({"bucket": clean_bucket, "prefix": clean_prefix}, s3_client=direct_s3)
-        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-            logger.warning(
-                "Malformed meta/dr_state.json for service %s; continuing with fallback: %s",
-                sid,
-                scrub_secrets(str(exc), active_secrets),
+        (
+            cfg,
+            dr_state_restored,
+            views_restored,
+            alerts_restored,
+            scoring_labels_restored,
+            audit_logs_restored,
+        ) = _restore_config_and_metadata_from_dr_state(
+            sid=sid,
+            clean_bucket=clean_bucket,
+            clean_region=clean_region,
+            clean_prefix=clean_prefix,
+            api_key=api_key,
+            ak=ak,
+            sk=sk,
+            direct_s3=direct_s3,
+            active_secrets=active_secrets,
+            metadata_con=metadata_con,
+            ensure_pg_schema_fn=ensure_pg_schema_fn,
+            save_config_fn=save_config_fn,
+            clear_fos_client_fn=clear_fos_client_fn,
+        )
+
+        ctrl, archive_pub, manifests, manifests_registered = _register_committed_archive_manifests(
+            sid=sid,
+            clean_bucket=clean_bucket,
+            clean_archive_prefix=clean_archive_prefix,
+            direct_s3=direct_s3,
+            observed=observed,
+            control=control,
+            archive=archive,
+        )
+
+        domains_rebuilt = (
+            _rebuild_clickhouse_serving_domains(
+                sid=sid,
+                ctrl=ctrl,
+                archive_pub=archive_pub,
+                manifests=manifests,
+                observed=observed,
+                cfg=cfg,
+                active_secrets=active_secrets,
+                clickhouse_client=clickhouse_client,
+                serving_publication=serving_publication,
+                aggregates_publication=aggregates_publication,
             )
-            dr_state = None
-
-        if isinstance(dr_state, dict):
-            cfg_block = dr_state.get("service_config")
-            nested_sid = str(cfg_block.get("service_id") or "").strip() if isinstance(cfg_block, dict) else ""
-            dr_sid = str(dr_state.get("service_id") or "").strip() or nested_sid
-            if dr_sid and dr_sid != sid:
-                raise ValueError(f"meta/dr_state.json belongs to service {dr_sid!r}, expected {sid!r}")
-
-        dr_state_restored = isinstance(dr_state, dict)
-        dr_service_cfg = dr_state.get("service_config") if isinstance(dr_state, dict) else None
-        cfg = reconstruct_service_config(
-            service_id=sid,
-            bucket=clean_bucket,
-            region=clean_region,
-            prefix=clean_prefix,
-            fos_access_key=ak,
-            fos_secret_key=sk,
-            fastly_api_key=api_key,
-            dr_service_config=dr_service_cfg if isinstance(dr_service_cfg, dict) else None,
+            if restore_serving_state
+            else {}
         )
-
-        (ensure_pg_schema_fn or ensure_pg_schema)()
-        (save_config_fn or svcconfig.save_config)(sid, cfg)
-        if save_config_fn is None:
-            activated_ver = cfg.get("last_activated_version")
-            if not isinstance(activated_ver, int) or isinstance(activated_ver, bool):
-                activated_ver = None
-            svcconfig.record_deployed_config(sid, activated_ver)
-        CacheRegistry.clear("routers.bootstrap._bootstrap_cache")
-        (clear_fos_client_fn or clear_fos_client)(sid)
-
-        views_restored = 0
-        alerts_restored = 0
-        scoring_labels_restored = 0
-        audit_logs_restored = 0
-
-        if isinstance(dr_state, dict):
-            con = metadata_con if metadata_con is not None else get_con(sid)
-            views_restored = _restore_views(con, sid, dr_state.get("views"))
-            alerts_restored = _restore_alerts(con, sid, dr_state.get("alerts"))
-            scoring_labels_restored = _restore_scoring_labels(con, sid, dr_state.get("scoring_labels"))
-            audit_logs_restored = _restore_audit_logs(con, sid, dr_state.get("audit_logs"))
-            commit_fn = getattr(con, "commit", None)
-            if callable(commit_fn):
-                commit_fn()
-
-        # ── Step 3: Initialize Control Plane & Register Committed Archive Manifests ──
-        ctrl = control if control is not None else PostgresControlPlane()
-        ctrl.create_schema()
-        owner_rec = ctrl.initialize_owner(sid, owner="high_scale", source_cursor="__initial__")
-
-        archive_pub = (
-            archive
-            if archive is not None
-            else ArchivePublication(S3ObjectStore(direct_s3, bucket=clean_bucket, prefix=clean_archive_prefix))
-        )
-        manifests = archive_pub.list_committed_manifests(service_id=sid)
-
-        grace_cutoff = observed - _GRACE_SAFETY_BUFFER
-        manifests_registered = 0
-        for manifest in manifests:
-            in_grace = manifest.deletion_authorization_deadline.astimezone(UTC) > grace_cutoff
-            manifest_state = ArchiveState.MANIFEST_COMMITTED if in_grace else ArchiveState.SOURCE_DELETED
-            source_status = "acknowledged" if in_grace else "source_deleted"
-            _register_manifest_idempotent(ctrl, manifest, owner_epoch=owner_rec.owner_epoch, state=manifest_state)
-            _record_restored_archive_sources(ctrl, manifest, owner_epoch=owner_rec.owner_epoch, status=source_status)
-            manifests_registered += 1
-
-        # ── Step 4: Bootstrap ClickHouse Schema & Rebuild Serving State ──
-        domains_rebuilt: dict[str, dict[str, Any]] = {}
-        if restore_serving_state:
-            ch_client = clickhouse_client
-            if ch_client is None and serving_publication is None:
-                ch_client = get_clickhouse_client()
-                if ch_client is None:
-                    ch_cfg = svcconfig.load_clickhouse_config()
-                    if ch_cfg is None:
-                        raise RuntimeError("ClickHouse is not configured")
-                    ch_client = ClickHouseClient(ch_cfg)
-
-            _ensure_clickhouse_schema(ch_client)
-
-            if serving_publication is not None:
-                serving_pub = serving_publication
-                agg_pub = aggregates_publication
-            else:
-                if ch_client is None:
-                    raise RuntimeError("ClickHouse client is not configured")
-                batch_store = PostgresBatchManifestStore(ctrl)
-                serving_pub = ClickHousePublication(batch_store, ClickHouseBatchAdapter(ch_client))
-                agg_pub = (
-                    aggregates_publication
-                    if aggregates_publication is not None
-                    else ClickHousePublication(batch_store, AggregateBatchAdapter(ch_client))
-                )
-
-            warm_window = _compute_warm_window(manifests, observed, cfg)
-            for domain in _RESTORE_DOMAINS:
-                report = rebuild_serving_state_from_fos(
-                    ctrl,
-                    archive_pub,
-                    serving_pub,
-                    service_id=sid,
-                    domain=domain,
-                    now=observed,
-                    recent_window=_RECENT_WINDOW,
-                    warm_window=warm_window,
-                    aggregates_publication=agg_pub,
-                )
-                domains_rebuilt[domain] = _report_to_dict(report, active_secrets=active_secrets)
 
         return ColdStartRestoreResult(
             service_id=sid,

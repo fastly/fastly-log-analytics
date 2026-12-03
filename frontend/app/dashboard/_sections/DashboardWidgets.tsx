@@ -39,8 +39,6 @@ export type DashboardCatalog = {
 }
 export type DashboardAggregates = Partial<Pick<Aggregates, 'data' | 'map_data' | 'time_series' | 'metric' | 'interval'>>
 
-// ── CardGrid ─────────────────────────────────────────────────────────────────
-
 export interface CardGridProps {
   visibleCardList: DashboardCard[]; isReady: boolean; isFetchingAggs: boolean
   aggregates: DashboardAggregates | null | undefined; compareAggregates: DashboardAggregates | null | undefined
@@ -152,8 +150,6 @@ export function CardGrid({
     </div>
   )
 }
-
-// ── GeoMap & DashboardHeader ─────────────────────────────────────────────────
 
 const ChoroplethMap = dynamic(
   () => import('@/components/Map/ChoroplethMap').then((m) => ({ default: m.ChoroplethMap })),

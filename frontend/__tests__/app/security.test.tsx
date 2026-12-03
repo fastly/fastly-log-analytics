@@ -239,7 +239,6 @@ vi.mock('@/components/Map/ShieldingMap', () => ({ ShieldingMap: () => <div data-
 const queryClient = createTestQueryClient({ queries: { retry: false, staleTime: 0 } })
 let errorSpy: ReturnType<typeof spyOnConsoleError>
 
-
 type SecurityData = components['schemas']['SecurityAggregatesResponse']
 type BotsData = NonNullable<React.ComponentProps<typeof BotsSection>['data']>
 type HeaderData = NonNullable<React.ComponentProps<typeof HeaderAnomaliesSection>['data']>
@@ -568,7 +567,6 @@ describe('SecurityClient, BotsSection, HeaderAnomaliesSection, NetworkSection & 
         </>,
       )
       expect(screen.getByTitle(title)).toHaveTextContent('3')
-      // Verify help info reflects rdnsAvailable when help dialog opens
       expect(pending).toBeTruthy()
     })
 

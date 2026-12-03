@@ -293,7 +293,6 @@ def rum_vcl_fingerprint(logging_service_id: str, cfg: dict[str, Any] | None = No
 
 
 def _set_faro_version(cfg: dict[str, Any], version: str | None) -> None:
-    """Set (or clear) ``cfg["rum"]["faro_version"]`` in place, preserving other keys."""
     rum_cfg = dict(cfg.get("rum") or {})
     if version is None:
         rum_cfg.pop("faro_version", None)
@@ -306,7 +305,6 @@ _FARO_PIN_KEYS = ("faro_version", "faro_content_hash", "faro_fos_etag_md5")
 
 
 def _is_terraform_managed(cfg: dict[str, Any] | None) -> bool:
-    """Return True when the customer Fastly service VCL is owned by Terraform."""
     if not isinstance(cfg, dict):
         return False
     return cfg.get("storage_mode") == "terraform" or (cfg.get("provisioning") or {}).get("storage_mode") == "terraform"
@@ -543,7 +541,6 @@ def enable_rum(
     if status_cb:
         status_cb("⏳ Reconciling VCL state...")
 
-    # Step 5: Reconcile desired state with Fastly
     try:
         result = reconcile_vcl_state(logging_service_id, token, dry_run=False, status_cb=status_cb, activate=activate)
     except Exception as e:
@@ -551,26 +548,7 @@ def enable_rum(
         fail(f"Reconciliation failed: {e}")
         raise
 
-    # Step 6: Upload RUM tracker JS to FOS now that the VCL is actually live
-    # and serving /js/faro-sdk.js — deliberately AFTER a successful
-    # reconcile, never before. Publishing the tracker earlier would
-    # point browsers at a route that doesn't exist yet.
-    # The asset-fetch VCL snippet (backend/core/fastly/client.py)
-    # routes client requests from GET /js/rum.js to /rum/rum-tracker.js on
-    # FOS. This path MUST match the upload path (rum_assets.py:
-    # "rum/rum-tracker.js").
-    #
-    # Skipped when nothing was actually activated (activate=False): the
-    # draft was compiled/validated but never went live, so the route the
-    # tracker depends on isn't live yet either.
-    #
-    # Non-blocking (log a warning, don't fail the enable or roll back
-    # config): the Fastly reconcile already succeeded and is already live,
-    # so rolling back local config here would desync it from reality. The
-    # reconciler's own idempotent no-change path retries this on the next
-    # reconcile, and reconcile_vcl_state's internal upload (also
-    # post-activation) already covers most cases — this call exists so
-    # enable_rum doesn't depend on that internal behavior alone.
+    # ADR-026: Upload rum/rum-tracker.js only after VCL activation succeeds, and warn rather than rollback config on upload failure
     if result.activated_version is not None:
         if svcconfig.snapshot_config(logging_service_id) is not None:
             svcconfig.record_deployed_config(logging_service_id, result.activated_version)
@@ -699,7 +677,6 @@ def upgrade_faro_version(
     if status_cb:
         status_cb("⏳ Reconciling VCL state...")
 
-    # Step 2: Reconcile so the deployed VCL routes to the new version.
     try:
         result = reconcile_vcl_state(logging_service_id, token, dry_run=False, status_cb=status_cb, activate=activate)
     except Exception as e:
@@ -722,15 +699,7 @@ def upgrade_faro_version(
     else:
         ok("Faro Web SDK already in desired state (no changes needed)")
 
-    # Step 2.5: Refresh the stored VCL fingerprint once the new version is
-    # actually live. Without this, /rum/status's vcl_drift would read
-    # "drifted" forever after every upgrade — rum_vcl_fingerprint's hash
-    # depends on faro_version, so the fingerprint stored at the
-    # last enable/upgrade (the OLD version) would never again match the
-    # generator's current output (the NEW version) even though the VCL is
-    # correctly reconciled. Gated on activation for the same reason as the
-    # cleanup below: with activate=False the live VCL still serves the
-    # old version, so the stored fingerprint must keep reflecting that.
+    # ADR-026: Refresh stored rum_vcl_fingerprint post-activation so faro_version upgrades do not report false VCL drift
     if result.activated_version is not None:
 
         def _refresh_sha(target: dict[str, Any]) -> None:
@@ -808,7 +777,6 @@ def disable_rum(
     if status_cb:
         status_cb(f"⏳ Disabling RUM for {logging_service_id}...")
 
-    # Step 1: Check if already disabled
     if not svcconfig.is_rum_enabled(cfg):
         ok("RUM already disabled")
         return {
@@ -816,7 +784,6 @@ def disable_rum(
             "deactivated": False,
         }
 
-    # Step 2: Update config to disable RUM
     def _apply_disable(target: dict[str, Any]) -> None:
         svcconfig.set_rum_enabled(target, False)
         target.pop("rum_vcl_sha", None)
@@ -855,12 +822,10 @@ def disable_rum(
     if status_cb:
         status_cb("⏳ Reconciling VCL state...")
 
-    # Step 4: Reconcile desired state with Fastly
-    # Old RUM snippets and endpoints are automatically cleaned up by the reconciler
     try:
         result = reconcile_vcl_state(logging_service_id, token, dry_run=False, status_cb=status_cb, activate=activate)
     except Exception as e:
-        # Rollback only the keys _apply_disable wrote
+
         def _undo_disable(target: dict[str, Any]) -> None:
             svcconfig.set_rum_enabled(target, True)
             claim_feature_fields(target, "rum")
@@ -907,7 +872,6 @@ def disable_rum(
     else:
         ok("RUM already in desired state (no changes needed)")
 
-    # Optional cloud file/bucket deletions
     fos_bucket = cfg.get("fos_bucket", "")
     fos_region = cfg.get("fos_region", "us-east-1")
     fos_access_key = cfg.get("fos_access_key_id", "")

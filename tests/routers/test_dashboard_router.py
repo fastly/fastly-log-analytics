@@ -1,5 +1,3 @@
-"""Tests for ``backend.routers.dashboard``, ``query``, and ``rum``."""
-
 from __future__ import annotations
 
 import asyncio
@@ -199,9 +197,6 @@ def test_bundle_preserves_and_omits_component_owned_reader_coverage(
     assert "_debug_queries" not in body["aggregates"] and "_debug_queries" not in body["top_bots"]
 
 
-# ── /api/dashboard/bundle ─────────────────────────────────────────────────────
-
-
 @pytest.mark.parametrize("fields", [None, ["country", "url"], ["country", "_bot_name"]])
 def test_bundle_returns_subresponses_and_always_fetches_top_bots(client, stub_aggregates, stub_top_bots, fields):
     payload = {**_BUNDLE_BODY, **({"fields": fields} if fields is not None else {})}
@@ -234,9 +229,6 @@ def test_bundle_debug_keys_lifting_and_redaction(client, stub_aggregates, stub_t
             sub = body[sub_name]
             assert not sub.get("_debug_queries") and not sub.get("_debug_calls")
             assert "debug_queries" not in sub and "debug_calls" not in sub
-
-
-# ── /api/dashboard/bundle + /aggregates sections selector ─────────────────────
 
 
 @pytest.mark.parametrize(("endpoint", "bad_section"), [("bundle", "not_a_section"), ("aggregates", "unknown_section")])
@@ -319,9 +311,6 @@ async def test_high_scale_bundle_runs_off_event_loop(monkeypatch):
     assert result["aggregates"] == {} and ticks >= 10
 
 
-# ── Merged from tests/routers/test_query_router.py ──
-
-
 def _stub_result() -> dict:
     return {
         "columns": [],
@@ -382,9 +371,6 @@ def test_query_exception_mapping_and_path_redaction(
     assert body["error"] == exp_err and exp_substr in body["message"]
     if forbidden_substr:
         assert forbidden_substr not in body["message"]
-
-
-# ── _redact_paths: regex shape ──────────────────────────────────────────────
 
 
 def test_redact_paths_rules():
@@ -472,9 +458,6 @@ def test_admin_and_analyst_query_window_and_mask_forwarding(client, test_service
     )
 
 
-# ── /api/presets: source lookup + connection fallback ───────────────────────
-
-
 def test_presets_source_resolution_and_no_connection_acquired(client):
     with patch("backend.core.request_context.svcconfig.get_active_service_id", return_value=None):
         resp_no_svc = client.get("/api/presets")
@@ -499,9 +482,6 @@ def test_presets_source_resolution_and_no_connection_acquired(client):
     ):
         resp_ok = client.get("/api/presets", headers=_Q_HEADERS)
     assert resp_ok.status_code == 200 and resp_ok.json() == fake_presets
-
-
-# ── End-to-end router + repository SELECT, AST safety, schema & masking ─────
 
 
 def test_query_select_executes_against_clickhouse(client, monkeypatch):
@@ -811,8 +791,6 @@ def test_the_console_picks_the_masked_identity_unless_the_invite_explicitly_disa
     assert resp.status_code == 200 and asked == [expected_masked]
 
 
-# ── Merged from tests/routers/test_rum_router.py ──
-
 SVC = "svc-rum-admin-test"
 _TOKEN_SERVICE_ID = "svc-rum-token"
 WINDOW = "start_time=2026-08-05T00:00:00Z&end_time=2026-08-05T23:59:59Z"
@@ -854,9 +832,6 @@ def _reset_faro_cache():
     faro_versions.reset_versions_cache()
     yield
     faro_versions.reset_versions_cache()
-
-
-# ── Section 1: RUM Status & Analyst Projection ───────────────────────────────
 
 
 def _rum_settings(
@@ -985,9 +960,6 @@ async def test_analyst_can_read_enabled_field(with_config):
     assert result["enabled"] is False and "enabled_at" in result
 
 
-# ── Section 2: RUM Settings, Versions, Enable/Disable/Upgrade & RBAC ─────────
-
-
 @pytest.mark.parametrize("custom_condition", ["", 'req.http.Host == "example.com"'])
 def test_update_settings_reconcile_and_missing(custom_condition: str):
     test_client = TestClient(_make_app(analyst=False))
@@ -1011,7 +983,6 @@ def test_update_settings_reconcile_and_missing(custom_condition: str):
     ):
         res = test_client.post(f"/api/services/{SVC}/rum/settings", json=payload)
     assert res.status_code == 200 and res.json()["ok"] is True
-    # One save for the settings and one for the refreshed VCL fingerprint.
     assert mock_save.call_count == 2
     mock_upload.assert_called_once_with(SVC, "tok-stored", overwrite=True)
     if custom_condition:
@@ -1181,8 +1152,6 @@ def test_upgrade_validation_and_sse_lifecycle(with_config, monkeypatch):
 
 
 class TestRumAdminRbacEnforcement:
-    """Analyst Path B sessions must receive 403 {"error": "admin_only"} on all RUM admin/mutation endpoints."""
-
     @pytest.mark.parametrize(
         ("method", "suffix", "payload"),
         [
@@ -1201,9 +1170,6 @@ class TestRumAdminRbacEnforcement:
         test_client = TestClient(_make_app(analyst=True))
         res = test_client.get(path) if method == "GET" else test_client.post(path, json=payload)
         assert res.status_code == 403 and res.json()["detail"]["error"] == "admin_only"
-
-
-# ── Section 3: RUM Analytics, Vitals, Filters, Beacon Health & Goldens ───────
 
 
 def test_rum_analytics_fallback_and_live_events(monkeypatch) -> None:
@@ -1393,9 +1359,6 @@ def test_analyst_request_outside_invite_window_is_clamped() -> None:
         assert "/thirty-days-old" in [p["path"] for p in admin_result["worst_pages"]]
 
 
-# ── Section 4: RUM JS Assets & Beacon Health ─────────────────────────────────
-
-
 def test_get_rum_tracker_and_faro_sdk_js(with_config, monkeypatch):
     svc = "TestRumAssetsSvc"
     with_config[svc] = {"service_id": svc, "rum": {"faro_version": "2.9.0"}}
@@ -1431,9 +1394,6 @@ def test_get_rum_tracker_js_error_does_not_leak_exception_text(with_config, monk
     for forbidden in ("secret-path", "</script>", "alert", "RuntimeError"):
         assert forbidden not in r.text
     assert "\n" not in r.text.strip() and r.text.count("*/") == 1
-
-
-# ── Section 5: Token Window Resolution ───────────────────────────────────────
 
 
 @pytest.fixture
@@ -1517,9 +1477,6 @@ def test_analyst_token_window_is_clamped_to_invite(captured) -> None:
 
     assert span_h(captured[0]) <= 1.01
     assert span_h(captured[1]) > 24 * 29
-
-
-# ── Section 6: Web Vitals, Page Telemetry & UX Events ────────────────────────
 
 
 def _vital(id_: str, name: str = "LCP", value: float = 1850.5, rating: str = "good", **kw) -> dict[str, Any]:

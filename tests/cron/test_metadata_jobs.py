@@ -1,5 +1,3 @@
-"""Consolidated tests for test_metadata_jobs."""
-
 from __future__ import annotations
 
 import json
@@ -158,7 +156,6 @@ def test_metadata_cleanup_skip_gates_and_zero_fos_calls(monkeypatch, mc_contract
     monkeypatch.setattr("backend.core.fos_client.start_cron_run", start_cron)
     monkeypatch.setattr("backend.core.metadata.cleanup_metadata", cleanup_mock)
 
-    # 1. FLA_DEV_NO_CRONS skips execution and scheduler registration
     monkeypatch.setenv("FLA_DEV_NO_CRONS", "1")
     metadata_job._run_metadata_cleanup(sid)
     start_cron.assert_not_called()
@@ -169,13 +166,11 @@ def test_metadata_cleanup_skip_gates_and_zero_fos_calls(monkeypatch, mc_contract
     _sync_scheduler_with(s, mc_contract_source, mc_contract_source)
     assert all(not kw.get("id", "").startswith("metadata_cleanup_") for _, kw in s._sched.add_job.call_args_list)
 
-    # 2. Politeness deferral skips execution
     monkeypatch.delenv("FLA_DEV_NO_CRONS", raising=False)
     monkeypatch.setattr("backend.utils.telemetry.should_defer_cron", MagicMock(return_value=True))
     metadata_job._run_metadata_cleanup(sid)
     start_cron.assert_not_called()
 
-    # 3. Lease held skips without logging row
     monkeypatch.setattr("backend.utils.telemetry.should_defer_cron", MagicMock(return_value=False))
     monkeypatch.setattr("backend.core.fos_client.start_cron_run", MagicMock(side_effect=CronLeaseHeldError("held")))
     log_cron, end_prog = MagicMock(), MagicMock()
@@ -186,7 +181,6 @@ def test_metadata_cleanup_skip_gates_and_zero_fos_calls(monkeypatch, mc_contract
     cleanup_mock.assert_not_called()
     end_prog.assert_not_called()
 
-    # 4. Zero FOS calls during normal cleanup
     boto3_mock = MagicMock()
     monkeypatch.setattr("boto3.client", boto3_mock)
     monkeypatch.setattr("boto3.resource", boto3_mock)
@@ -206,7 +200,6 @@ def test_metadata_cleanup_skip_gates_and_zero_fos_calls(monkeypatch, mc_contract
 def test_metadata_cleanup_retention_windows_and_dedup_suppression(monkeypatch, mc_contract_source):
     sid = mc_contract_source["service_id"]
 
-    # RUM window calculation when delete_after=True
     mc_contract_source["provisioning"]["cron_sync"]["delete_after"] = True
     mc_contract_source["log_retention_days"] = 90
     _seed_ingested_files(sid, 3, days_ago=10, table_name="logs", prefix="raw/request")
@@ -218,7 +211,6 @@ def test_metadata_cleanup_retention_windows_and_dedup_suppression(monkeypatch, m
     res_rum = reconciliation.cleanup_metadata(sid, retention={"ingested_files_days": 7})
     assert res_rum["deleted"]["ingested_files"] == 7 and res_rum["after"]["ingested_files"] == 4
 
-    # Usage log chunked deletion preserves hourly summary
     _seed_usage_log(sid, 20, days_ago=5)
     _seed_usage_log(sid, 10, days_ago=0)
     u_con = usage_log_db.get_con(sid)
@@ -233,7 +225,6 @@ def test_metadata_cleanup_retention_windows_and_dedup_suppression(monkeypatch, m
         == 30
     )
 
-    # Cron runs and slow queries retention
     _seed_cron_runs(sid, 4, days_ago=15)
     _seed_cron_runs(sid, 2, days_ago=2)
     expired_ids = _seed_slow_queries(sid, 5, days_ago=45)
@@ -253,7 +244,6 @@ def test_metadata_cleanup_retention_windows_and_dedup_suppression(monkeypatch, m
 def test_metadata_cleanup_telemetry_manual_trigger_and_scheduler(monkeypatch, mc_contract_source):
     sid = mc_contract_source["service_id"]
 
-    # Success telemetry & progress
     start_prog, end_prog, finalize_dur, log_cron = _patch_cleanup_progress_mocks(monkeypatch, run_id=777)
     fake_result = {
         "deleted": {"usage_log": 5, "cron_runs": 10},
@@ -271,7 +261,6 @@ def test_metadata_cleanup_telemetry_manual_trigger_and_scheduler(monkeypatch, mc
     assert (args[1], args[3], kwargs["rows_ingested"], kwargs["run_id"]) == ("metadata_cleanup", "success", 15, 777)
     assert "Trimmed 15 rows" in kwargs["summary"]
 
-    # Error finalization
     _, end_prog, finalize_dur, log_cron = _patch_cleanup_progress_mocks(monkeypatch, run_id=888)
     monkeypatch.setattr(
         "backend.core.metadata.cleanup_metadata", MagicMock(side_effect=RuntimeError("simulated metadata fail"))
@@ -286,7 +275,6 @@ def test_metadata_cleanup_telemetry_manual_trigger_and_scheduler(monkeypatch, mc
         888,
     ) and "simulated metadata fail" in kwargs["summary"]
 
-    # Manual trigger SSE endpoint parity & RBAC
     app.dependency_overrides[get_source] = lambda: mc_contract_source
     app.dependency_overrides[get_service_id] = lambda: sid
     client = TestClient(app)
@@ -319,7 +307,6 @@ def test_metadata_cleanup_telemetry_manual_trigger_and_scheduler(monkeypatch, mc
     finally:
         app.dependency_overrides.clear()
 
-    # Dynamic scheduler rescheduling and disable
     s = Scheduler()
     mock_job = MagicMock()
     s._sched = MagicMock()
@@ -334,9 +321,6 @@ def test_metadata_cleanup_telemetry_manual_trigger_and_scheduler(monkeypatch, mc
     s2._sched = MagicMock()
     _sync_scheduler_with(s2, mc_contract_source, mc_contract_source)
     assert all(not kw.get("id", "").startswith("metadata_cleanup_") for _, kw in s2._sched.add_job.call_args_list)
-
-
-# ── Bot Data Refresh, NGWAF Bot Sync, rDNS Enrichment, Share Audit Purge ─────
 
 
 @pytest.mark.parametrize(
@@ -450,7 +434,6 @@ def _ngwaf_sync_env(
 
 
 def test_ngwaf_sync_lifecycle_adaptive_rescheduling_and_errors(fake_cfg):
-    # Dev mode skip
     with (
         patch("backend.cron.scheduler.dev_mode_no_crons", return_value=True),
         patch("backend.config.load_config") as mock_load,
@@ -458,7 +441,6 @@ def test_ngwaf_sync_lifecycle_adaptive_rescheduling_and_errors(fake_cfg):
         _run_ngwaf_bot_sync("test_service")
     mock_load.assert_not_called()
 
-    # First run watermark seed + guaranteed cleanup
     with _ngwaf_sync_env(fake_cfg, run_id=101, last_ts=None) as env:
         _run_ngwaf_bot_sync("test_service")
     env["update_wm"].assert_called_once()
@@ -467,7 +449,6 @@ def test_ngwaf_sync_lifecycle_adaptive_rescheduling_and_errors(fake_cfg):
     env["end_prog"].assert_called_once_with(101)
     assert env["finalize"].call_args[0][:2] == (env["src"], 101)
 
-    # Normal paging & baseline interval (5m) vs heavy load adaptive interval (2m)
     recs_2 = [{"waf_req_id": f"req_{i}", "bot_name": "Googlebot"} for i in range(2)]
     with _ngwaf_sync_env(fake_cfg, run_id=42, fetch_ret=[(recs_2, "2026-09-01T01:00:00Z", 2)]) as env:
         _run_ngwaf_bot_sync("test_service")
@@ -481,7 +462,6 @@ def test_ngwaf_sync_lifecycle_adaptive_rescheduling_and_errors(fake_cfg):
         _run_ngwaf_bot_sync("test_service")
     env["job"].reschedule.assert_called_with("interval", minutes=2)
 
-    # Budget exceeded adaptive reschedule
     clock = [1000.0]
 
     def fake_fetch_paged(*_a, **_kw):
@@ -496,7 +476,6 @@ def test_ngwaf_sync_lifecycle_adaptive_rescheduling_and_errors(fake_cfg):
     assert "budget reached — will continue next run" in env["log"].call_args[1]["summary"]
     env["job"].reschedule.assert_called_with("interval", minutes=2)
 
-    # Auth error classification, generic error shape, and lease held skip
     with _ngwaf_sync_env(
         fake_cfg, fetch_side_effect=RuntimeError("Fastly API 401 Unauthorized: invalid_api_key")
     ) as env:
@@ -613,9 +592,6 @@ def test_admin_rdns_endpoints_and_maintenance_executor_routing():
         with patch.object(s._sched, "add_job") as mock_add_job:
             s._add_job(lambda: None, "interval", minutes=5, id=job_id)
             assert mock_add_job.call_args[1]["executor"] == "maintenance"
-
-
-# ── Share Audit Purge ────────────────────────────────────────────────────────
 
 
 @pytest.fixture

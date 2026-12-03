@@ -24,7 +24,6 @@ from backend.core.request_telemetry.middleware import audit_log, scrub_secrets
 
 logger = logging.getLogger("backend.core.request_telemetry")
 
-# ── Query Attribution ────────────────────────────────────────────────────────
 
 _INSTRUMENTATION_PREFIXES: tuple[str, ...] = (
     "backend/core/query_registry",
@@ -197,8 +196,6 @@ def _deregister(qid: int, error: BaseException | None, *, peak_memory_mb: float 
             logger.debug("_deregister: structlog.contextvars.unbind_contextvars failed (ignored)", exc_info=True)
 
 
-# ── Query Registry ───────────────────────────────────────────────────────────
-
 _SQL_TRUNCATE = 4096
 _ERR_TRUNCATE = 512
 _HISTORY_CAP = 400
@@ -307,8 +304,6 @@ def _metric_safe(emit: Callable[[], None]) -> None:
 
 
 class _CancelledKeyCache(cachetools.LRUCache[str, bool]):
-    """Bounded LRU set/cache of cancelled request keys using cachetools."""
-
     def append(self, key: str) -> None:
         self[key] = True
 

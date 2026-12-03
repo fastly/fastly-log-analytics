@@ -125,7 +125,6 @@ def _get_dir_size(path: str) -> int:
 
 
 def _refresh_dir_size_background(path: str) -> int:
-    """Run the walk and write the result back into the shared size/stats caches."""
     try:
         total, file_count = walk_dir_stats(path)
         ts = time.monotonic()

@@ -142,7 +142,6 @@ export async function adminRequest<T>(
         });
       }
     } catch {
-      /* ignore debug telemetry errors */
     }
     if (
       method === "HEAD" ||

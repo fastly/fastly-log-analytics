@@ -386,7 +386,6 @@ function QueryPageInner() {
                 </span>
               )
             } catch {
-              /* fallback */
             }
           }
         }

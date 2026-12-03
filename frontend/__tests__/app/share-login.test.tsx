@@ -184,7 +184,6 @@ vi.mock('@/components/SessionScoring/StatusPanel', async (importOriginal) => {
   }
 })
 
-
 vi.mock('@/components/SessionScoring/SessionFlagAndEvents', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/components/SessionScoring/SessionFlagAndEvents')>()
   return {
@@ -240,10 +239,6 @@ beforeEach(() => {
   useServiceStore.setState({ activeServiceId: 'test-svc', isInitialized: true })
 })
 
-
-// ============================================================================
-// Merged from share-login.test.tsx
-// ============================================================================
 describe('ShareLogin & Sessions Pages', () => {
   type SessionRow = components['schemas']['Session']
   const rtlRender = render

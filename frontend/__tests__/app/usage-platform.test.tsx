@@ -231,7 +231,6 @@ describe('observed Platform usage', () => {
     }
     expect(screen.getByText('350,000 reqs · 75,000 vCPU ms')).toBeInTheDocument()
     expect(screen.getByText('A 4 · B 250,000')).toBeInTheDocument()
-    // $1.00 storage + $0.175 scorer Compute + $0.1375 scorer KV.
     expect(screen.getByText('$1.31')).toBeInTheDocument()
     expect(screen.queryByText('Fastly stats · KV logged')).not.toBeInTheDocument()
   })

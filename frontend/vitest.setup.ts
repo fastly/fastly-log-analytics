@@ -25,7 +25,6 @@ configure({ asyncUtilTimeout: 10000 })
 // import. Skip the polyfills in that case — jsdom-specific tests are
 // the only consumers.
 if (typeof window !== 'undefined') {
-  // Mock scrollIntoView
   window.HTMLElement.prototype.scrollIntoView = function() {}
 
   // jsdom doesn't implement <canvas>. Plotly probes getContext() during init
@@ -99,7 +98,6 @@ server.listen({
     try {
       url = new URL(request.url)
     } catch {
-      // Relative URL without a base origin in a test stub.
       return
     }
     // Reject any unhandled request to a non-loopback (external) host, and
@@ -118,7 +116,6 @@ server.listen({
   },
 })
 
-// Reset any per-test handler overrides so tests stay independent.
 afterEach(() => {
   server.resetHandlers()
 })

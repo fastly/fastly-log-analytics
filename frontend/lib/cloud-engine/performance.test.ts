@@ -96,7 +96,6 @@ describe("performance cloud-engine module (F19)", () => {
     const conn = db.connect();
     try {
       conn.query("SET memory_limit = '256MB'");
-      // 20k URLs and 2k ASNs, six requests each URL: URL k takes (k·37 mod 1000) + j²·500 ms for j = 0..5.
       conn.query(`CREATE TABLE requests AS SELECT 1700000000000 + i AS ts_ms, epoch_ms(1700000000000 + i)::TIMESTAMPTZ AS "timestamp",
         '/u/' || (i % 20000)::VARCHAR AS url, (64500 + i % 2000)::BIGINT AS asn,
         ((i % 20000) * 37 % 1000 + (i // 20000) * (i // 20000) * 500)::BIGINT * 1000 AS elapsed,
@@ -338,7 +337,7 @@ describe("performance cloud-engine module (F19)", () => {
       const fromLogsCalls = spy.mock.calls.filter(([sql]) => String(sql).includes("GROUPING SETS"));
       const aggCalls = spy.mock.calls.filter(([sql]) => !String(sql).startsWith("DESCRIBE"));
       expect(fromLogsCalls.length).toBe(1);
-      expect(aggCalls.length).toBe(2); // 1 consolidated query + 1 scatter (waterfall implies scatter)
+      expect(aggCalls.length).toBe(2);
       expect(data.top_urls?.[0]).toMatchObject({ url: "/consolidated", requests: 12, avg: 100 });
       expect(data.top_asns?.[0]).toMatchObject({ asn: 15169, requests: 12, avg: 100 });
       expect(data.ttl_dist?.[0]).toMatchObject({ bucket: "1m - 1h", count: 12 });

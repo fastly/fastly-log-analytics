@@ -100,7 +100,6 @@ def _scale_key_for(num_rows: int) -> str:
 
 
 def _generate_seed_table(num_rows: int) -> tuple[pa.Table, pa.Buffer]:
-    """Build a synthetic ``num_rows`` Arrow table and serialize to canonical Archive Parquet."""
     base_statuses = [200, 200, 200, 200, 204, 301, 302, 400, 403, 404, 500, 502, 503]
     base_methods = ["GET", "GET", "GET", "POST", "HEAD"]
     base_countries = ["US", "DE", "GB", "JP", "BR", "FR", "CA", "AU", "IN", "NL"]
@@ -129,7 +128,6 @@ def _generate_seed_table(num_rows: int) -> tuple[pa.Table, pa.Buffer]:
 
 
 def _run_aggregate_query(table: pa.Table) -> pa.Table:
-    """Execute the representative dashboard aggregate query over an Arrow table."""
     mask = pc.and_(
         pc.greater_equal(table["status"], 200),
         pc.less(table["ottfb_ms"], 10000),

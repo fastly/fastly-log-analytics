@@ -62,8 +62,6 @@ describe("front clock probes", () => {
     const quiet = { ...DEFAULT_INPUTS, requestsPerDay: 0, edgeRequestsPerDay: 0, rumPageviewsPerDay: 0 };
     const delivery = (logPeriodS: number) =>
       line(estimateMonthly({ ...quiet, logPeriodS }, units, rates), "delivery").usd;
-    // 2 checks × 53 POPs × 86,400 s ÷ 30 s = 305,280 probes a day, 30 days a month, ~2 KB each.
-    // 100 GB egress is free (18.3 GB < 100 GB); 1,000,000 front requests are free (+ 720 summary reads).
     const probes = (2 * 53 * 86_400) / 30 * 30;
     const summaryReads = 24 * 30;
     expect(delivery(60)).toBeCloseTo(((probes + summaryReads - 1_000_000) / 10_000) * 0.01);
@@ -106,7 +104,6 @@ describe("estimateMonthly", () => {
     const sparse = rawFilesPerDay(at(500));
     expect(sparse).toBeLessThanOrEqual(500);
     expect(sparse).toBeCloseTo(500, 0);
-    // λ = N lines per period: expected occupied nodes N(1 − 1/e).
     expect(rawFilesPerDay(at(8_640 * 50))).toBeCloseTo(
       8_640 * 50 * (1 - Math.exp(-1)),
     );
@@ -146,7 +143,6 @@ describe("estimateMonthly", () => {
     const stored = (deleteAfter: boolean) =>
       line(estimateMonthly({ ...inputs, deleteAfter }, zeroUnits, rates), "storage")
         .parts!.find((p) => p.label === "Storage")!.usd;
-    // 1 GB of raw a day: 30 days billed when deleted (minus 5 GB free tier = 25), 90 when kept; summary files ride on top.
     expect(stored(true)).toBeGreaterThanOrEqual(25);
     expect(stored(true)).toBeLessThan(25.1);
     expect(stored(false) - stored(true)).toBeCloseTo(60);
@@ -178,7 +174,6 @@ describe("estimateMonthly", () => {
     expect(line(estimate, "compute").usd).toBeCloseTo(
       ((30_021_600 - 10_000_000) / 1e6) * 0.5,
     );
-    // Per-file Class A plus the summary bundles' 24 hourly and 1 daily PUT a day (minus 1,000 free tier).
     expect(line(estimate, "storage").parts!.find((p) => p.label === "Class A")!.usd).toBeCloseTo(
       (((3 * 1_440 + 25) * 30 - 1_000) / 1000) * 0.0025,
     );
@@ -239,8 +234,6 @@ describe("RUM", () => {
     const r = estimate.rum!;
     expect(r.linesPerDay).toBe(50_000);
     expect(r.rowsPerDay).toBe(400_000);
-    // 50,000 lines × 200 B raw billed 30 days, 400,000 rows × 50 B kept 30 days.
-    // Fastly Full Site Delivery includes 1,000,000 free requests/mo across all front requests.
     expect(r.storedGb).toBeCloseTo(0.01 * 30 + 0.02 * 30);
     const rumReqs = 50_000 * 30;
     expect(feature(estimate, "rum")!).toBeCloseTo(
@@ -291,7 +284,6 @@ describe("RUM", () => {
 });
 
 describe("summary bundles", () => {
-  // 1,440 raw files a day of 1,000 lines each, one window file per raw file.
   const inputs = {
     ...DEFAULT_INPUTS,
     edgeRequestsPerDay: 1_440_000,
@@ -338,9 +330,7 @@ describe("summary bundles", () => {
     const estimate = estimateMonthly(inputs, units, LIST_PRICE_RATES);
     const s = estimate.summaries;
     expect(s.windowFilesPerDay).toBe(1_440);
-    // One PUT per window summary, 24 hour bundles and 1 day bundle.
     expect(s.classAPerDay).toBe(1_440 + 24 + 1);
-    // Hour bundles read every window summary; the day bundle reads 24 hours.
     expect(s.classBPerDay).toBe(1_440 + 24);
     expect(s.vcpuMsPerDay).toBe(100 * 1_440);
     const gbPerDay =
@@ -349,8 +339,6 @@ describe("summary bundles", () => {
         summaryBytes(1_440_000, 380)) /
       1e9;
     expect(s.storedGb).toBeCloseTo(gbPerDay * 30);
-    // 100 ms per window summary execution: 80 ms excess above the 20 ms contract allowance across 1,440 runs/day.
-    // Summary front requests are covered by the ingest raw-log egress's 20,000 req/GB included allowance ($0 excess).
     const billedSummaryVcpuPerDay = 80 * 1_440;
     expect(feature(estimate, "summaries")!).toBeCloseTo(
       s.storedGb * 0.02 +
@@ -362,7 +350,6 @@ describe("summary bundles", () => {
 });
 
 describe("compaction", () => {
-  // 24 window files an hour of 1 MB each; 64 MB target.
   const inputs = {
     ...DEFAULT_INPUTS,
     edgeRequestsPerDay: 576_000,
@@ -417,7 +404,6 @@ describe("compaction", () => {
 
   it("merges up to 13 sources per execution, level by level, until the hour reaches its target count", () => {
     const plan = compactionPlan(24, 1e6, on);
-    // 24 → 2 compacts of 13 and 11 sources → 1 compact of 2.
     expect(plan.executions).toBe(3);
     expect(plan.sourcesRead).toBe(26);
     expect(plan.mbRewritten).toBeCloseTo(48);
@@ -428,9 +414,7 @@ describe("compaction", () => {
   it("leaves sources already at the target, and stops below two per merge", () => {
     expect(compactionPlan(24, 70e6, on).executions).toBe(0);
     expect(compactionPlan(24, 0, on).filesLeft).toBe(1);
-    // 40 MB sources: two would exceed 64 MB, so none merge.
     expect(compactionPlan(24, 40e6, on).executions).toBe(0);
-    // 20 MB sources: three fit under 64 MB.
     const plan = compactionPlan(9, 20e6, on);
     expect(plan.executions).toBe(3);
     expect(plan.filesLeft).toBe(3);
@@ -441,7 +425,6 @@ describe("compaction", () => {
       ...on,
       targetMb: 1_000,
     });
-    // 250 MB output: two 100 MB sources per merge.
     expect(plan.executions).toBe(13);
     expect(plan.filesLeft).toBe(13);
   });
@@ -454,7 +437,6 @@ describe("compaction", () => {
       Math.max(1, Math.ceil(bytes / INGEST_LIMITS.partBytes));
     expect(plan.partsUploaded).toBe(part(13e6) + part(11e6) + part(24e6));
     expect(plan.partsUploaded).toBe(7);
-    // Parts track output size, not the raw source count.
     expect(plan.partsUploaded).toBeLessThan(plan.sourcesRead);
   });
 
@@ -462,14 +444,11 @@ describe("compaction", () => {
     const estimate = estimateMonthly(inputs, units, LIST_PRICE_RATES, on);
     const hour = compactionPlan(24, 1e6, on);
     const c = estimate.compaction!;
-    // create + complete (2) per execution, one PUT per uploaded part, a LIST per hour, and one
-    // DeleteObjects Class A call per 1,000 merged-away sources. The source reads stay on Class B.
     const deleteBatches = Math.ceil(hour.sourcesRead / 1000);
     expect(c.classAPerDay).toBe(
       (hour.partsUploaded + 2 * hour.executions + deleteBatches) * 24 + 24,
     );
     expect(c.classBPerDay).toBe(hour.sourcesRead * 24);
-    // Still far cheaper than charging a Class A op per source read.
     expect(c.classAPerDay).toBeLessThan((hour.sourcesRead + 3 * hour.executions) * 24 + 24);
   });
 
@@ -477,7 +456,6 @@ describe("compaction", () => {
     const estimate = estimateMonthly(inputs, units, LIST_PRICE_RATES, on);
     const c = estimate.compaction!;
     const parquetGb = (576_000 * 1_000) / 1e9;
-    // Every source and the intermediate compacts are deleted early.
     expect(c.extraStoredGb).toBeCloseTo(((parquetGb * 48) / 24) * 30, 6);
     expect(c.executionsPerDay).toBe(3 * 24);
     // Per execution: create + complete multipart upload (2) plus one part per 8 MiB of output; a
@@ -506,7 +484,6 @@ describe("compaction", () => {
     expect(c.vcpuMsPerDay).toBeCloseTo(
       48 * 20 * 24 + (86_400 / 30) * COMPACT_DISPATCH_VCPU_MS,
     );
-    // With nothing to merge the job still probes: its requests remain in the line.
     const idleUnits = { ...units, appRequestsPerDay: 400_000, kvClassBPerDay: 50_000 };
     const idle = estimateMonthly(
       { ...inputs, edgeRequestsPerDay: 0 },
@@ -535,14 +512,12 @@ describe("compaction", () => {
       ...on,
       hoursReadPerDay: 10,
     });
-    // 24 files an hour become 1, for each of 10 hours read a day.
     expect(estimate.compaction!.fileReadsSavedPerDay).toBe(230);
     const without = estimateMonthly(inputs, readUnits, LIST_PRICE_RATES, {
       ...on,
       hoursReadPerDay: 0,
     });
     const saved = 230 * 30;
-    // Delivery requests are under the 20,000 req/GB included allowance, so saving reads saves FOS Class B ops.
     expect(
       without.total - estimate.total,
     ).toBeCloseTo((saved / 10_000) * 0.01 + (saved / 10_000) * 0.004);
@@ -551,10 +526,8 @@ describe("compaction", () => {
   it("applies Fastly Full Site Delivery monthly free tiers (100 GB bandwidth and 1M requests)", () => {
     const rates = { ...zeroRates, cdn_egress_rate_per_gb: 0.12, cdn_request_rate_per_10k: 0.01 };
     const quiet = { ...DEFAULT_INPUTS, requestsPerDay: 0, edgeRequestsPerDay: 0, rumPageviewsPerDay: 0 };
-    // 3 GB/day (90 GB/mo <= 100 GB free) and 30,000 reqs/day (900k/mo <= 1M free) => $0.
     const under = estimateMonthly(quiet, { ...zeroUnits, deliveryGbPerDay: 3, frontRequestsPerDay: 30_000 }, rates);
     expect(line(under, "delivery").usd).toBe(0);
-    // 5 GB/day (150 GB/mo => 50 GB billable = $6.00) and 50,000 reqs/day (1.5M/mo => 500k billable = $0.50).
     const over = estimateMonthly(quiet, { ...zeroUnits, deliveryGbPerDay: 5, frontRequestsPerDay: 50_000 }, rates);
     expect(line(over, "delivery").parts!.find((p) => p.label === "Egress")!.usd).toBeCloseTo(6.0);
     expect(line(over, "delivery").parts!.find((p) => p.label === "Requests")!.usd).toBeCloseTo(0.5);
@@ -569,7 +542,6 @@ describe("usage audit fixes", () => {
   });
 
   it("keeps low-volume Class A spend realistic (~$3-4/mo, not $25-70)", () => {
-    // Low-volume site: 200k req/day, 60 s log period, 25 writing POPs.
     const lowVolume = {
       ...DEFAULT_INPUTS,
       requestsPerDay: 200_000,
@@ -584,7 +556,6 @@ describe("usage audit fixes", () => {
     const fixed = classA(DEFAULT_UNITS);
     expect(fixed).toBeGreaterThan(3);
     expect(fixed).toBeLessThan(4);
-    // The old per-file count overstated Class A on both the derived and the uncapped node count.
     expect(classA({ ...DEFAULT_UNITS, fosClassAPerFile: 3 })).toBeGreaterThan(fixed);
     const uncapped = { ...lowVolume, filesPerPeriod: 109 };
     expect(
@@ -630,7 +601,6 @@ describe("usage audit fixes", () => {
       filesPerPeriod: 1,
       logPeriodS: 60,
     };
-    // Isolate vCPU: only the per-second excess rate is non-zero, so each feature's USD is its vCPU.
     const rates = {
       ...zeroRates,
       compute_vcpu_excess_rate_per_second: 0.00005,
@@ -652,12 +622,9 @@ describe("usage audit fixes", () => {
     const ingestOnly =
       billedVcpuForExecutions((u.vcpuMsPer1kLines * L) / 1000, execs, rates).usd *
       30;
-    // ingest keeps the window-write share; summaries take the incremental excess; they add to the
-    // single combined worker price — the 20 ms free allowance is applied once, not per component.
     expect(feature(est, "ingest")!).toBeCloseTo(ingestOnly);
     expect(feature(est, "summaries")!).toBeCloseTo(combined - ingestOnly);
     expect(feature(est, "ingest")! + feature(est, "summaries")!).toBeCloseTo(combined);
-    // The old model billed each component against its own free tier, which was strictly cheaper.
     const doubleCountedSummary =
       billedVcpuForExecutions((u.summaryVcpuMsPer1kLines * L) / 1000, execs, rates)
         .usd * 30;
@@ -676,7 +643,6 @@ describe("usage audit fixes", () => {
     const on = { ...DEFAULT_COMPACTION, enabled: true, targetMb: 64 };
     const est = estimateMonthly(inputs, units, LIST_PRICE_RATES, on);
     const hour = compactionPlan(24, 1e6, on);
-    // 26 sources merged away an hour → one DeleteObjects Class A call/hour.
     const deleteBatches = Math.ceil(hour.sourcesRead / 1000);
     expect(deleteBatches).toBe(1);
     expect(est.compaction!.classAPerDay).toBe(
@@ -692,7 +658,6 @@ describe("usage audit fixes", () => {
     expect(IDLE_WRITE_BATCH).toBe(6);
     expect(idleIngestKvClassAPerDay(300)).toBe(96);
     expect(idleIngestKvClassAPerDay(60)).toBe(480);
-    // Never polls faster than every 5 s.
     expect(idleIngestKvClassAPerDay(1)).toBe(idleIngestKvClassAPerDay(5));
     expect(DEFAULT_UNITS.kvClassAPerDay).toBe(idleIngestKvClassAPerDay(300));
 
@@ -701,7 +666,6 @@ describe("usage audit fixes", () => {
     const kvClassAUsd = (est: ReturnType<typeof estimateMonthly>) =>
       line(est, "kv").parts!.find((p) => p.label === "Class A")!.usd;
     const quiet = { ...DEFAULT_INPUTS, edgeRequestsPerDay: 0, rumPageviewsPerDay: 0 };
-    // The calculator passes DEFAULT_UNITS; idle KV follows the chosen period.
     const est300 = estimateMonthly({ ...quiet, logPeriodS: 300 }, DEFAULT_UNITS, rates, off);
     const est60 = estimateMonthly({ ...quiet, logPeriodS: 60 }, DEFAULT_UNITS, rates, off);
     const est5 = estimateMonthly({ ...quiet, logPeriodS: 5 }, DEFAULT_UNITS, rates, off);
@@ -710,7 +674,6 @@ describe("usage audit fixes", () => {
     expect(kvClassAUsd(est300)).toBe(0);
     expect(kvClassAUsd(est60)).toBe(0);
     expect(kvClassAUsd(est5)).toBeCloseTo((5_760 * 30 - 100_000) / 1e6);
-    // A measured (non-default) base passes through unchanged regardless of the period.
     expect(
       kvClassAUsd(
         estimateMonthly(
@@ -736,7 +699,6 @@ describe("usage audit fixes", () => {
         est_cost_usd: 0,
         ...row,
       }));
-    // 100 converted files, parquet.files = 100 → windowFilesPerFile = 1.
     const measured = measureEstimate({
       ...base,
       parquet: { bytes: 60_000, rows: 1_000, files: 100 },
@@ -746,7 +708,6 @@ describe("usage audit fixes", () => {
     // fileA/F = 3; subtract the 1 window summary PUT/file already in summaries: 1 + (3 - 1) = 3.
     expect(measured.units.fosClassAPerFile).toBe(3);
 
-    // When windows/file exceed the measured per-file ops, the subtraction clamps at zero.
     const clamped = measureEstimate({
       ...base,
       parquet: { bytes: 60_000, rows: 1_000, files: 1_000 },
@@ -790,7 +751,6 @@ const base: EstimateMeasurements = {
   ],
   billing,
   fos: null,
-  // 100 converted files over 50 ten-second periods, 1,000 lines and 1 MB raw total.
   files: [
     ...Array.from({ length: 100 }, (_, i) => ({
       timestamp: Math.floor(i / 2) * 10_000,
@@ -850,10 +810,7 @@ describe("measureEstimate", () => {
     expect(units.appVcpuMsPerDay).toBe(300_000);
     expect(units.workerRequestsPerFile).toBe(0.5);
     expect(units.vcpuMsPer1kLines + units.summaryVcpuMsPer1kLines).toBe(40_000);
-    // Billed front totals hold whatever clock the window ran at, so front requests stay the
-    // logged file reads (defaults without fos_usage) and the probes are modelled from the log period.
     expect(units.frontRequestsPerDay).toBe(DEFAULT_UNITS.frontRequestsPerDay);
-    // 1 GB Compute bandwidth over 7 days.
     expect(units.deliveryGbPerDay).toBeCloseTo(1 / 7);
     expect(units.kvClassAPerDay).toBe(1_000);
     expect(units.kvClassBPerDay).toBe(10_000);
@@ -1068,7 +1025,6 @@ describe("measureEstimate", () => {
       rumRetentionDays: 7,
       rumRowsPerLine: 8,
       rumParquetBytesPerRow: 50,
-      // 10,000 lines a day from half the sessions, one beacon per pageview.
       rumPageviewsPerDay: 20_000,
     });
     expect(measuredInputs.rumPageviewsPerDay).toBe(true);
@@ -1113,8 +1069,6 @@ describe("contract CPU terms parity across /calculator and /usage", () => {
   };
 
   it("applies the 20 ms free allowance and nearest-10ms rounding per execution in the calculator", () => {
-    // 1,000,000 app requests/day:
-    // At 24 ms/request (4 ms excess => rounds to 0 ms): $0
     const at24 = estimateMonthly(
       { ...DEFAULT_INPUTS, edgeRequestsPerDay: 0, requestsPerDay: 0 },
       { ...zeroUnits, appRequestsPerDay: 1_000_000, appVcpuMsPerDay: 24_000_000 },
@@ -1122,7 +1076,6 @@ describe("contract CPU terms parity across /calculator and /usage", () => {
     );
     expect(line(at24, "compute").usd).toBe(0);
 
-    // At 26 ms/request (6 ms excess => rounds to 10 ms): 10 ms * 1,000,000/day * 30 days = 300,000,000 ms (minus 100M free tier = 200,000,000 ms) => $10
     const at26 = estimateMonthly(
       { ...DEFAULT_INPUTS, edgeRequestsPerDay: 0, requestsPerDay: 0 },
       { ...zeroUnits, appRequestsPerDay: 1_000_000, appVcpuMsPerDay: 26_000_000 },
@@ -1132,7 +1085,6 @@ describe("contract CPU terms parity across /calculator and /usage", () => {
   });
 
   it("produces the exact same CPU cost in /calculator and /usage for the same per-execution input", () => {
-    // 100 executions/day over 30 days = 3,000 executions, each spending 46 ms vCPU (26 ms excess => 30 ms billed).
     const calc = estimateMonthly(
       { ...DEFAULT_INPUTS, edgeRequestsPerDay: 0, requestsPerDay: 0 },
       { ...zeroUnits, appRequestsPerDay: 100, appVcpuMsPerDay: 4_600 },
@@ -1207,16 +1159,13 @@ describe("session scorer in the Cloud monthly estimate", () => {
     const kv = line(on, "scorer_kv");
 
     expect(compute.label).toBe("Compute (session scorer)");
-    // 1M edge requests/day × 30 days × 50% scored.
     expect(compute.detail).toContain("15,000,000 reqs");
     expect(kv.label).toBe("KV Store (session scorer)");
-    // 0.2 matrix reads per scored request, 1 matrix write a day.
     expect(kv.detail).toContain("B 3,000,000");
     expect(kv.detail).toContain("A 30");
     expect(compute.usd).toBeGreaterThan(0);
     expect(kv.usd).toBeGreaterThan(0);
     expect(on.total).toBeCloseTo(off.total + compute.usd + kv.usd, 10);
-    // The app + worker lines are unchanged: the scorer is priced at its marginal tier cost on top.
     expect(line(on, "compute").usd).toBeCloseTo(line(off, "compute").usd, 10);
     expect(line(on, "kv").usd).toBeCloseTo(line(off, "kv").usd, 10);
   });
@@ -1227,7 +1176,6 @@ describe("session scorer in the Cloud monthly estimate", () => {
       billing: {
         ...billing,
         scorer: {
-          // 1,500 scored requests a day over 7 days, against 3,000 edge requests a day.
           requests: 10_500,
           vcpuMs: 5_250,
           billedMs: 0,

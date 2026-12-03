@@ -51,9 +51,6 @@ _RETRYABLE_WEBHOOK_STATUS = (429, 500, 502, 503, 504)
 _API_PREFIX = "/ngwaf/v1"
 
 
-# ── Fastly NGWAF API client & Postgres bot cache helpers ─────────────────────
-
-
 def _get_relative_time_range(ts_str: str) -> str:
     """Convert an ISO timestamp to a rounded-up relative NGWAF time string (e.g. -5d, -15min)."""
     ts = parse_iso_utc(ts_str)
@@ -306,9 +303,6 @@ def get_cache_stats() -> dict:
         con.close()
 
 
-# ── Webhook notifications ────────────────────────────────────────────────────
-
-
 _WEBHOOK_URL_RE = re.compile(r"https?://\S+")
 
 
@@ -388,7 +382,7 @@ def _run_ngwaf_bot_sync(service_id: str) -> None:
     workspace_id = svcconfig.get_ngwaf_workspace_id(service_id) if cfg else None
     src = get_source_for_service(service_id) if workspace_id else None
     if not cfg or not workspace_id or src is None:
-        return  # Not configured — skip silently
+        return
     api_key = cfg.get("fastly_api_key", "")
     if not api_key:
         logger.warning("[ngwaf_sync] %s: no fastly_api_key configured, skipping.", service_id)
@@ -760,7 +754,6 @@ def _run_service_alerts_evaluation(service_id: str) -> None:
 
 
 def _run_dr_state_sync(service_id: str) -> None:
-    """Export non-secret Postgres DR state snapshot to ``meta/dr_state.json``."""
     from backend.cron.scheduler.lifecycle import dev_mode_no_crons
 
     if dev_mode_no_crons():

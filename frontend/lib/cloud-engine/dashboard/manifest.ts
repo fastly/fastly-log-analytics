@@ -196,7 +196,6 @@ async function listOnce(
     return body;
   };
 
-  /** Follows `body`'s cursors to the end of its chain. */
   const follow = async (
     body: ManifestPage,
     chainSignal: AbortSignal | undefined,

@@ -1,16 +1,6 @@
 'use client'
 
-// Next.js App Router root-error boundary. Replaces the entire <html>
-// when the root layout itself throws (which the segment-level
-// app/error.tsx can't catch, because it's mounted inside the
-// layout). Must therefore include its own <html> + <body> tags.
-//
-// In practice this fires when the SSR'd /api/bootstrap or the
-// QueryProvider hydration throws — the whole shell is unmountable
-// at that point so we paint a minimal page with retry. Keep deps
-// tiny (no shadcn, no themed Card) — the failure mode might itself
-// be a missing module, so leaning on the rest of the app's UI
-// kit would risk a cascading boundary.
+// ADR-023: Root global-error boundary renders its own zero-dependency <html>/<body> shell when SSR bootstrap or QueryProvider fails.
 
 import { useEffect } from 'react'
 

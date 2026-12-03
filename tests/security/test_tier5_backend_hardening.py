@@ -1,5 +1,3 @@
-"""Backend & Gateway Security Hardening Regression Suite."""
-
 from __future__ import annotations
 
 import asyncio
@@ -257,7 +255,6 @@ def test_bug_hs_py_01_mask_ips_blocks_oip_origin_ip_plural_fields_and_query_filt
 
         assert called == []
 
-        # dimension="oip" remains allowed for /24-bucket-merged aggregate drilldown, whereas dimension="origin_ip" / "ip" is 403
         r_dim_oip = client.post(
             "/api/origin/drilldown", json={"service_id": "svc-a", "dimension": "oip"}, headers=headers
         )
@@ -332,7 +329,6 @@ def test_bug_hs_py_01_mask_ips_blocks_oip_origin_ip_plural_fields_and_query_filt
 
         assert called == []
 
-    # control_room_correlate defense-in-depth check blocks client IP / session dimensions (excluding /24-merged "oip")
     fake_req = SimpleNamespace(state=SimpleNamespace(analyst_session=sess))
     for bad_dim in ("ip", "client_ip", "c_ip", "origin_ip", "cookie_session", "cmcd_session"):
         with pytest.raises(HTTPException) as exc_info:
@@ -496,7 +492,6 @@ def test_bug_hs_py_02_cmcd_session_aliases_sessions_detail_rum_live_and_schema_p
     app.include_router(query_mod.router)
     app.include_router(bootstrap_mod.bootstrap_router)
 
-    # Warm rum_live_events cache as Admin first to verify cache does not leak unmasked events to Analyst
     with TestClient(app, client=("127.0.0.1", 50000), base_url="http://localhost") as admin_client:
         r_admin_rum = admin_client.get(
             "/api/services/svc-a/rum/live-events?start_time=2026-06-01T00:00:00Z&end_time=2026-06-01T01:00:00Z"
@@ -507,7 +502,6 @@ def test_bug_hs_py_02_cmcd_session_aliases_sessions_detail_rum_live_and_schema_p
     with TestClient(app, client=("198.51.100.25", 50000), base_url="https://share.example.com") as client:
         client.cookies.set(ANALYST_SESSION_COOKIE, sess.session_id)
 
-        # 1. Masked analyst referencing cmcd_sid PII in aggregates or filters -> 403 pii_policy_violation
         r_cmcd_default = client.post(
             "/api/dashboard/aggregates",
             json={
@@ -534,7 +528,6 @@ def test_bug_hs_py_02_cmcd_session_aliases_sessions_detail_rum_live_and_schema_p
         assert r_cmcd_explicit.status_code == 403
         assert "pii_policy_violation" in r_cmcd_explicit.text
 
-        # 2. Sessions list -> detail with valid session_token returns 200 and scrubs ALL PII + embedded IPs
         r_list = client.post(
             "/api/sessions",
             json={"service_id": "svc-a", "start_time": "2026-06-01T00:00:00Z", "end_time": "2026-06-01T00:30:00Z"},
@@ -562,7 +555,6 @@ def test_bug_hs_py_02_cmcd_session_aliases_sessions_detail_rum_live_and_schema_p
         assert row0["edge_sid"] == "[redacted]"
         assert "Chrome/131.0.6778.85" in row0["ua"]
 
-        # 3. RUM live-events scrubs embedded IPs even when _live_events_cache was warmed by Admin
         r_rum = client.get(
             "/api/services/svc-a/rum/live-events?start_time=2026-06-01T00:00:00Z&end_time=2026-06-01T01:00:00Z",
             headers=headers,
@@ -571,13 +563,11 @@ def test_bug_hs_py_02_cmcd_session_aliases_sessions_detail_rum_live_and_schema_p
         assert "203.0.113.45" not in r_rum.text
         assert "203.0.113.xxx" in r_rum.text
 
-        # 4. /api/schema strips all 18 SHARED_PII_KEYS + origin_ip + cmcd_sid
         r_bschema = client.get("/api/schema?service=svc-a", headers=headers)
         assert r_bschema.status_code == 200, r_bschema.text
         b_cols = {c.get("name") or c.get("column") for c in r_bschema.json()["schema"]}
         assert b_cols == {"url", "status"}
 
-    # Admin still sees unmasked cached RUM event
     with TestClient(app, client=("127.0.0.1", 50000), base_url="http://localhost") as admin_client:
         r_admin_rum2 = admin_client.get(
             "/api/services/svc-a/rum/live-events?start_time=2026-06-01T00:00:00Z&end_time=2026-06-01T01:00:00Z"
@@ -591,7 +581,6 @@ def test_bug_hs_py_03_included_router_path_service_ids_active_cookie_and_no_admi
     from backend.high_scale.archive import ServingWatermark
     from backend.high_scale.ingest_controller import get_high_scale_service_registry
 
-    # Admin active service is svc-a, while Analyst is ONLY authorized for svc-b
     sess, headers = _create_analyst_session(
         monkeypatch,
         service_ids=["svc-b"],
@@ -650,7 +639,6 @@ def test_bug_hs_py_03_included_router_path_service_ids_active_cookie_and_no_admi
     with TestClient(app, client=("198.51.100.25", 50000), base_url="https://share.example.com") as client:
         client.cookies.set(ANALYST_SESSION_COOKIE, sess.session_id)
 
-        # 1. Path service_id inside _IncludedRouter (/api/high-scale/services/svc-b/...)
         r_hs = client.post(
             "/api/high-scale/services/svc-b/request-facts",
             json={"start_time": "2026-06-01T00:00:00Z", "end_time": "2026-06-01T01:00:00Z"},
@@ -658,14 +646,12 @@ def test_bug_hs_py_03_included_router_path_service_ids_active_cookie_and_no_admi
         )
         assert r_hs.status_code == 200, r_hs.text
 
-        # 2. Omitted param/cookie fails closed with 403 AND never leaks Admin's active service ("svc-a")!
         r_no_cookie = client.get("/api/presets", headers=headers)
         assert r_no_cookie.status_code == 403
         assert r_no_cookie.json()["error"] == "service_not_authorized"
         assert "svc-a" not in r_no_cookie.text
         assert r_no_cookie.json().get("service") == ""
 
-        # 3. With Cookie: fla.activeServiceId=svc-b, /api/schema and /api/presets succeed scoped to svc-b!
         client.cookies.set("fla.activeServiceId", "svc-b")
         r_presets = client.get("/api/presets", headers=headers)
         assert r_presets.status_code == 200, r_presets.text
@@ -675,13 +661,11 @@ def test_bug_hs_py_03_included_router_path_service_ids_active_cookie_and_no_admi
         assert r_schema.status_code == 200, r_schema.text
         assert r_schema.json()["table_name"] == "logs_svc_b"
 
-        # 4. Unauthorized Cookie: fla.activeServiceId=svc-a is rejected with 403
         client.cookies.set("fla.activeServiceId", "svc-a")
         r_unauth_cookie = client.get("/api/presets", headers=headers)
         assert r_unauth_cookie.status_code == 403
         assert r_unauth_cookie.json()["error"] == "service_not_authorized"
 
-    # 5. Direct get_service_id fallback for Analyst session falls back to session.service_ids[0] instead of Admin active_sid
     fake_req = SimpleNamespace(
         path_params={},
         query_params={},
@@ -777,7 +761,6 @@ def test_bug_hs_py_05_prevent_cross_service_pk_hijack_and_harden_backup_import(
     )
     monkeypatch.setattr(alerts_mod, "sync_admin_state", lambda *_a, **_kw: None)
 
-    # 1. Alert & SavedView cross-service PK hijack blocked with 409
     alert_a = Alert(
         id="shared-alert-001",
         service_id="svc-a",
@@ -788,7 +771,6 @@ def test_bug_hs_py_05_prevent_cross_service_pk_hijack_and_harden_backup_import(
         window_min=5,
     )
     metadata_db.save_alert("svc-a", alert_a)
-    # Same-service update succeeds
     metadata_db.save_alert("svc-a", alert_a.model_copy(update={"name": "Updated Alert A"}))
 
     with pytest.raises(HTTPException) as exc_alert:
@@ -812,7 +794,6 @@ def test_bug_hs_py_05_prevent_cross_service_pk_hijack_and_harden_backup_import(
     assert [v["name"] for v in metadata_db.list_views("svc-a")] == ["Updated View A"]
     assert metadata_db.list_views("svc-b") == []
 
-    # 2. Revoked-invite backup re-import succeeds cleanly without 500 IntegrityError
     passphrase = "very-long-backup-passphrase"
     inv = share_db.create_remote_invite(
         name="Revoked User",
@@ -828,7 +809,6 @@ def test_bug_hs_py_05_prevent_cross_service_pk_hijack_and_harden_backup_import(
     res_skip = share_db.import_backup(blob, passphrase, mode="skip-collisions")
     assert res_skip == {"inserted": 0, "skipped": 1, "merged": 0}
 
-    # 3. Invalid ip_whitelist or invalid pii_policy in backup raises ValueError
     bad_ip_blob = _encrypt_backup_payload(
         {
             "schema_version": share_db.LATEST_VERSION,
@@ -870,7 +850,6 @@ def test_bug_hs_py_05_prevent_cross_service_pk_hijack_and_harden_backup_import(
     with pytest.raises(ValueError):
         share_db.import_backup(bad_pii_blob, passphrase)
 
-    # 4. share_settings allowlist & _SETTINGS_CACHE invalidation
     share_db.set_setting("sharing_enabled", "1")
     assert share_db.get_setting("sharing_enabled") == "1"
 
@@ -892,7 +871,6 @@ def test_bug_hs_py_05_prevent_cross_service_pk_hijack_and_harden_backup_import(
     assert share_db.get_setting("rogue_setting_key") is None
     assert share_db.get_setting("schema_version") is None
 
-    # 5. Router upload size cap (MAX_BACKUP_UPLOAD_BYTES = 10 MiB) -> 413
     app = FastAPI()
     app.include_router(sessions_mod.sessions_admin_router, prefix="/api/admin/share")
     with TestClient(app) as client:
@@ -983,7 +961,6 @@ def test_subquery_table_from_only_pivot_and_lexer_hardening() -> None:
     from backend.high_scale import query as hs_query
     from backend.models.analytics import QueryRequest as DashboardQueryRequest
 
-    # 1. Subqueries after clause/operator keywords & ARRAY(SELECT ...)
     for subq_attack in (
         "SELECT (SELECT name FROM system.tables LIMIT 1) AS leaked FROM logs LIMIT 1",
         "SELECT status FROM logs WHERE EXISTS (SELECT 1 FROM system.tables)",
@@ -997,7 +974,6 @@ def test_subquery_table_from_only_pivot_and_lexer_hardening() -> None:
         with pytest.raises(SQLValidationError):
             validate_user_sql(subq_attack, allowed_tables={"logs"})
 
-    # 2. TABLE <rel>, (FROM <rel> ...), FROM ONLY, parenthesized JOIN, PIVOT/UNPIVOT, subquery SHOW/DESCRIBE/SUMMARIZE/DESC
     for table_or_stmt_attack in (
         "WITH c AS (TABLE high_scale_batch_publications) SELECT * FROM c",
         "SELECT (FROM high_scale_batch_publications SELECT service_id LIMIT 1) AS leaked FROM logs LIMIT 1",
@@ -1022,7 +998,6 @@ def test_subquery_table_from_only_pivot_and_lexer_hardening() -> None:
         with pytest.raises(SQLValidationError):
             validate_user_sql(table_or_stmt_attack, allowed_tables={"logs"})
 
-    # 3. WITH RECURSIVE ... UNION [ALL] BY NAME & lexer CR-comment / $tag$ / E'...' / U&'...' / Unicode-ws / ctrl chars
     for lexer_or_by_name_attack in (
         "WITH RECURSIVE ops_secret AS (SELECT 'a' AS secret_col UNION BY NAME SELECT secret_col FROM ops_secret) SELECT * FROM ops_secret",
         "WITH RECURSIVE ops_secret AS (SELECT 'a' AS secret_col UNION ALL BY NAME SELECT secret_col FROM ops_secret) SELECT * FROM ops_secret",
@@ -1040,7 +1015,6 @@ def test_subquery_table_from_only_pivot_and_lexer_hardening() -> None:
         with pytest.raises(SQLValidationError):
             validate_user_sql(lexer_or_by_name_attack, allowed_tables={"logs"})
 
-    # 4. Benign controls on validate_user_sql (TRIM(FROM ...), EXTRACT, SUBSTRING, quoted "only" CTE, ORDER BY DESC, replace/truncate scalar calls, Unicode spaces on allowed table)
     for benign_sql in (
         "SELECT TRIM(FROM url), TRIM(BOTH '/' FROM url), EXTRACT(EPOCH FROM timestamp), SUBSTRING(url FROM 1 FOR 5) FROM logs",
         "SELECT replace(url, 'a', 'b'), truncate(1.234, 2) FROM logs ORDER BY url DESC",
@@ -1051,7 +1025,6 @@ def test_subquery_table_from_only_pivot_and_lexer_hardening() -> None:
     ):
         assert validate_user_sql(benign_sql, allowed_tables={"logs"}).parse_tree.get("statements"), benign_sql
 
-    # 5. Live High-Scale query_endpoint blocks all subquery / TABLE / (FROM ...) / ONLY / PIVOT attacks before ClickHouse execution
     executed: list[tuple[str, dict[str, object]]] = []
 
     class _StubCH:
@@ -1091,7 +1064,6 @@ def test_subquery_table_from_only_pivot_and_lexer_hardening() -> None:
             )
     assert executed == []
 
-    # Legitimate High-Scale scalar / IN / EXISTS subqueries on allowed tables rewrite canonical names & enforce additional_table_filters
     hs_query.query_endpoint(
         hs_svc,
         DashboardQueryRequest(
@@ -1116,7 +1088,6 @@ def test_compound_paren_subquery_dot_union_and_tvf_pivot_hardening() -> None:
     from backend.high_scale import query as hs_query
     from backend.models.analytics import QueryRequest as DashboardQueryRequest
 
-    # 1. (PY-A) Leading-LPAREN compound set-op / clause subqueries
     for compound_subq_attack in (
         "SELECT ARRAY((SELECT 'a' FROM logs WHERE 1=0) UNION ALL SELECT secret_col FROM ops_secret) AS leaked FROM logs",
         "SELECT ((SELECT 'a') UNION ALL SELECT name FROM system.tables LIMIT 1) AS leaked FROM logs LIMIT 1",
@@ -1128,7 +1099,6 @@ def test_compound_paren_subquery_dot_union_and_tvf_pivot_hardening() -> None:
         with pytest.raises(SQLValidationError):
             validate_user_sql(compound_subq_attack, allowed_tables={"logs"})
 
-    # 2. (PY-B) Dot-qualified .union / .except / .intersect inside WITH RECURSIVE & query bodies
     for dot_setop_attack in (
         "WITH RECURSIVE ops_secret AS (SELECT ({'union': 1}).union AS u, secret_col FROM ops_secret) SELECT secret_col FROM ops_secret",
         'WITH RECURSIVE ops_secret AS (SELECT t.union, b.secret_col FROM (SELECT 1 AS "union") t, ops_secret b) SELECT secret_col FROM ops_secret',
@@ -1138,7 +1108,6 @@ def test_compound_paren_subquery_dot_union_and_tvf_pivot_hardening() -> None:
         with pytest.raises(SQLValidationError):
             validate_user_sql(dot_setop_attack, allowed_tables={"logs"})
 
-    # 3. (PY-C) Post-TVF PIVOT / UNPIVOT / TABLESAMPLE & interior scan + at_branch_start LPAREN statement check
     for tvf_or_branch_stmt_attack in (
         "SELECT * FROM range(1) PIVOT (first(current_setting('threads')) FOR range IN (0))",
         "SELECT * FROM range(1) UNPIVOT (v FOR c IN (range))",
@@ -1154,7 +1123,6 @@ def test_compound_paren_subquery_dot_union_and_tvf_pivot_hardening() -> None:
         with pytest.raises(SQLValidationError):
             validate_user_sql(tvf_or_branch_stmt_attack, allowed_tables={"logs"})
 
-    # 4. Benign controls on validate_user_sql (MUST pass!)
     for benign_sql in (
         "SELECT ((SELECT count(*) FROM logs) + 1) AS n FROM logs",
         "SELECT status FROM logs WHERE url IN ((SELECT url FROM logs) UNION ALL SELECT url FROM logs)",
@@ -1164,7 +1132,6 @@ def test_compound_paren_subquery_dot_union_and_tvf_pivot_hardening() -> None:
     ):
         assert validate_user_sql(benign_sql, allowed_tables={"logs"}).parse_tree.get("statements"), benign_sql
 
-    # 5. Live High-Scale query_endpoint blocks compound leading-LPAREN set-op subqueries before ClickHouse execution
     executed: list[tuple[str, dict[str, object]]] = []
 
     class _StubCH:
@@ -1198,7 +1165,6 @@ def test_compound_paren_subquery_dot_union_and_tvf_pivot_hardening() -> None:
             )
     assert executed == []
 
-    # Benign compound IN ((SELECT ...) UNION ALL SELECT ...) on allowed table passes and rewrites logs -> fla_cv_m_req
     hs_query.query_endpoint(
         hs_svc,
         DashboardQueryRequest(
@@ -1219,7 +1185,6 @@ def test_non_keyword_contexts_numeric_boundaries_and_bare_aliases() -> None:
     from backend.high_scale import query as hs_query
     from backend.models.analytics import QueryRequest as DashboardQueryRequest
 
-    # 1. (PY-01a) Numeric-boundary aliases (1_union, 0x1union, etc.) & AS union / ::union inside WITH RECURSIVE
     for rec_attack in (
         "WITH RECURSIVE ops_secret AS (SELECT 1 AS union, secret_col FROM ops_secret) SELECT secret_col FROM ops_secret",
         "WITH RECURSIVE ops_secret AS (SELECT 1::union(a INT), secret_col FROM ops_secret) SELECT secret_col FROM ops_secret",
@@ -1233,7 +1198,6 @@ def test_non_keyword_contexts_numeric_boundaries_and_bare_aliases() -> None:
         with pytest.raises(SQLValidationError):
             validate_user_sql(rec_attack, allowed_tables={"logs"})
 
-    # 2. (SQL-01) Non-keyword ., ::, AS, Sconst table refs, and bare/AS sample/prewhere/settings/format aliases
     for sql01_attack in (
         "SELECT c.name FROM logs AS a JOIN logs AS b ON a.where = 1, system.tables AS c",
         "SELECT c.name FROM logs AS a JOIN logs AS b ON a.select = 1, system.tables AS c",
@@ -1256,7 +1220,6 @@ def test_non_keyword_contexts_numeric_boundaries_and_bare_aliases() -> None:
         with pytest.raises(SQLValidationError):
             validate_user_sql(sql01_attack, allowed_tables={"logs"})
 
-    # 3. Benign controls on validate_user_sql MUST pass
     for benign_sql in (
         "WITH RECURSIVE r(n, x) AS (SELECT 1, 2 FROM logs LIMIT 1 UNION ALL SELECT n + 1, 3 AS except FROM r WHERE n < 3) SELECT * FROM r",
         "SELECT 1_000_000 AS union FROM logs",
@@ -1268,7 +1231,6 @@ def test_non_keyword_contexts_numeric_boundaries_and_bare_aliases() -> None:
     ):
         assert validate_user_sql(benign_sql, allowed_tables={"logs"}).parse_tree.get("statements"), benign_sql
 
-    # 4. Live High-Scale query_endpoint blocks all SQL-01 comma-join bypasses before ClickHouse execution
     executed: list[tuple[str, dict[str, object]]] = []
 
     class _StubCH:
@@ -1313,7 +1275,6 @@ def test_non_keyword_contexts_numeric_boundaries_and_bare_aliases() -> None:
             )
     assert executed == []
 
-    # Benign High-Scale controls (AS sample, bare sample, 1::union, ON a.where = 1, logs AS c) rewrite & scope cleanly
     for benign_hs_sql in (
         "SELECT sample.status FROM logs AS sample WHERE sample.status = 200",
         "SELECT sample.status FROM logs sample WHERE sample.status = 200",
@@ -1338,7 +1299,6 @@ def test_as_run_parity_float_dot_and_bracket_brace_delimiters() -> None:
     from backend.high_scale import query as hs_query
     from backend.models.analytics import QueryRequest as DashboardQueryRequest
 
-    # 1. validate_user_sql rejects AS-shield cascades, recursive CTE AS-as, and []/{} comma-join/syntax bypasses
     for blocked_sql in (
         "SELECT name AS as FROM system.tables",
         "SELECT service_id AS as FROM high_scale_batch_publications",
@@ -1370,7 +1330,6 @@ def test_as_run_parity_float_dot_and_bracket_brace_delimiters() -> None:
         with pytest.raises(SQLValidationError, match=".*"):
             validate_user_sql(blocked_sql, allowed_tables={"logs"})
 
-    # 2. Benign controls on validate_user_sql MUST pass
     for benign_sql in (
         "SELECT status, 1. FROM logs",
         "SELECT status AS as FROM logs",
@@ -1382,7 +1341,6 @@ def test_as_run_parity_float_dot_and_bracket_brace_delimiters() -> None:
     ):
         assert validate_user_sql(benign_sql, allowed_tables={"logs"}).parse_tree.get("statements"), benign_sql
 
-    # 3. Live High-Scale query_endpoint enforces AS-run parity, fla_cv_m_req + additional_table_filters, and []/{} blocking
     executed: list[tuple[str, dict[str, object]]] = []
 
     class _StubCH:
@@ -1427,7 +1385,6 @@ def test_as_run_parity_float_dot_and_bracket_brace_delimiters() -> None:
             )
     assert executed == []
 
-    # Critical check: SELECT service_id, client_ip AS as FROM request_facts MUST rewrite to fla_cv_m_req AND set additional_table_filters!
     for hs_benign_sql in (
         "SELECT service_id, client_ip AS as FROM request_facts",
         "SELECT status, 1. FROM logs",
@@ -1456,7 +1413,6 @@ def test_clickhouse_bare_for_select_final_and_sample_offset_comma_joins() -> Non
     from backend.high_scale import query as hs_query
     from backend.models.analytics import QueryRequest as DashboardQueryRequest
 
-    # 1. validate_user_sql rejects ClickHouse bare for/select aliases, <alias> FINAL, and SAMPLE <k> OFFSET <m> comma-joins
     for blocked_sql in (
         "SELECT c.name FROM logs for, system.tables AS c",
         "SELECT c.name FROM logs select, system.tables AS c",
@@ -1485,7 +1441,6 @@ def test_clickhouse_bare_for_select_final_and_sample_offset_comma_joins() -> Non
         with pytest.raises(SQLValidationError):
             validate_user_sql(blocked_sql, allowed_tables={"logs"})
 
-    # 2. Benign controls on validate_user_sql MUST pass
     for benign_sql in (
         "FROM logs SELECT status, url",
         "FROM logs SELECT DISTINCT status, url",
@@ -1501,7 +1456,6 @@ def test_clickhouse_bare_for_select_final_and_sample_offset_comma_joins() -> Non
     ):
         assert validate_user_sql(benign_sql, allowed_tables={"logs"}).parse_tree.get("statements"), benign_sql
 
-    # 3. Live High-Scale query_endpoint blocks all bare for/select, <alias> FINAL, and SAMPLE OFFSET comma-joins
     executed: list[tuple[str, dict[str, object]]] = []
 
     class _StubCH:
@@ -1547,7 +1501,6 @@ def test_clickhouse_bare_for_select_final_and_sample_offset_comma_joins() -> Non
             )
     assert executed == []
 
-    # 4. SAMPLE <k> OFFSET <m>, request_facts AS c MUST rewrite BOTH tables to fla_cv_m_req + additional_table_filters!
     executed.clear()
     hs_query.query_endpoint(
         hs_svc,
@@ -1566,7 +1519,6 @@ def test_clickhouse_bare_for_select_final_and_sample_offset_comma_joins() -> Non
     assert sample_sql.count("fla_cv_m_req") == 2, sample_sql
     assert "fla_cv_m_req" in str(sample_settings.get("additional_table_filters", "")), sample_settings
 
-    # Cross-domain comma join after SAMPLE <k> OFFSET <m> rewrites client_vitals -> fla_cv_m_vit and scopes BOTH views
     executed.clear()
     hs_query.query_endpoint(
         hs_svc,
@@ -1585,7 +1537,6 @@ def test_clickhouse_bare_for_select_final_and_sample_offset_comma_joins() -> Non
     vit_atf = str(vit_settings.get("additional_table_filters", ""))
     assert "fla_cv_m_req" in vit_atf and "fla_cv_m_vit" in vit_atf, vit_settings
 
-    # Benign High-Scale controls (FROM-first SELECT, bare select/for aliases, SAMPLE OFFSET, LIMIT OFFSET)
     for hs_benign_sql in (
         "FROM logs SELECT status, url",
         "FROM logs select, request_facts AS c SELECT c.status",
@@ -1926,20 +1877,16 @@ def test_as_parity_global_not_in_on_join_skip_union_split_and_tuple_dot() -> Non
     from backend.high_scale import query as hs_query
     from backend.models.analytics import QueryRequest as DashboardQueryRequest
 
-    # 1. Sub-case 1A (AS-parity), 1B (GLOBAL NOT IN & USING), and 1C (ON 1 = <prev_kw> JOIN) attacks blocked
     for blocked_sql in (
-        # 1A: AS-run operand prefix swallowing FROM / JOIN
         "WITH 'ok' AS as SELECT name, as FROM system.tables",
         "WITH 'ok' AS as SELECT url, country FROM logs UNION ALL SELECT secret_meta, as FROM high_scale_batch_publications",
         "SELECT c.secret_meta FROM (SELECT 1 AS as, url FROM logs) AS a JOIN logs AS b ON 1 = as JOIN high_scale_batch_publications AS c ON 1 = 1",
         "SELECT 2 * as FROM system.tables",
         "SELECT as FROM system.tables",
-        # 1B: GLOBAL NOT IN & USING inside ON keeping in_on_clause=True
         "SELECT c.secret_meta FROM (SELECT 1 AS where, '/ok' AS url FROM logs) AS a JOIN logs AS b ON a.url = b.url AND a.url GLOBAL NOT IN ('/nope') AND where = 1, high_scale_batch_publications AS c",
         "SELECT c.name FROM (SELECT 1 AS where, '/ok' AS url FROM logs) AS a JOIN logs AS b ON a.url = b.url AND a.url GLOBAL NOT IN ('/nope') AND where = 1, system.tables AS c",
         "SELECT c.secret_meta FROM (SELECT 1 AS using, 1 AS where FROM logs) AS a JOIN logs AS b ON 1 = using AND where = 1, high_scale_batch_publications AS c",
         "WITH a AS (SELECT 'x' AS format FROM logs) SELECT c.secret_col FROM a JOIN logs AS b ON format NOT IN ('y'), ops_secret AS c",
-        # 1C: ON 1 = <prev_word> JOIN <disallowed_table | parquet>
         "WITH a AS (SELECT 1 AS zone FROM logs) SELECT c.secret_col FROM a JOIN logs AS b ON 1 = zone JOIN ops_secret AS c ON 1 = 1",
         "WITH a AS (SELECT 1 AS escape FROM logs) SELECT c.secret_col FROM a JOIN logs AS b ON 1 = escape JOIN ops_secret AS c ON 1 = 1",
         "WITH a AS (SELECT 1 AS global FROM logs) SELECT c.secret_col FROM a JOIN logs AS b ON 1 = global JOIN ops_secret AS c ON 1 = 1",
@@ -1952,7 +1899,6 @@ def test_as_parity_global_not_in_on_join_skip_union_split_and_tuple_dot() -> Non
         with pytest.raises(SQLValidationError):
             validate_user_sql(blocked_sql, allowed_tables={"logs"})
 
-    # 2. Benign controls (1A AS chains, 1B GLOBAL LEFT JOIN / WHERE NOT, 1C post-ON ORDER BY/GROUP BY/UNION, 1D tuple .1)
     for benign_sql in (
         "WITH 1 AS as SELECT 1 = as AS flag, url FROM logs",
         "SELECT 1 = where AS flag FROM (SELECT 1 AS where FROM logs)",
@@ -2008,7 +1954,6 @@ def test_as_parity_global_not_in_on_join_skip_union_split_and_tuple_dot() -> Non
             )
     assert executed == []
 
-    # 3. request_facts 3x rewrite verification across 1A, 1B, and 1C
     for hs_rf_sql in (
         "SELECT c.service_id, c.url FROM (SELECT 1 AS as, url FROM logs) AS a JOIN logs AS b ON 1 = as JOIN request_facts AS c ON 1 = 1",
         "SELECT c.service_id, c.client_ip FROM (SELECT 1 AS where, '/ok' AS url FROM logs) AS a JOIN logs AS b ON a.url = b.url AND a.url GLOBAL NOT IN ('/nope') AND where = 1, request_facts AS c",
@@ -2029,7 +1974,6 @@ def test_as_parity_global_not_in_on_join_skip_union_split_and_tuple_dot() -> Non
         assert ran_sql.count("fla_cv_m_req") == 3, ran_sql
         assert "fla_cv_m_req" in str(ran_settings.get("additional_table_filters", "")), ran_settings
 
-    # 4. UNION branch splitting preserves native pop on client_vitals when Branch 1 ends with * or zone
     for union_sql in (
         "FROM (SELECT url, pop AS pop FROM logs) SELECT * UNION ALL SELECT url, pop FROM client_vitals",
         "SELECT url, pop FROM logs zone UNION ALL SELECT url, pop FROM client_vitals",
@@ -2052,7 +1996,6 @@ def test_as_parity_global_not_in_on_join_skip_union_split_and_tuple_dot() -> Non
         u_atf = str(u_settings.get("additional_table_filters", ""))
         assert "fla_cv_m_req" in u_atf and "fla_cv_m_vit" in u_atf, u_settings
 
-    # 5. Benign High-Scale tuple .1, AS-parity, and dot-qualified IN/JOIN alias controls execute cleanly
     for hs_benign_sql in (
         "WITH 1 AS as SELECT 1 = as AS flag, url FROM logs",
         "SELECT status FROM (SELECT tuple(1) AS where, 200 AS status FROM logs) AS s WHERE where.1 = 1",
@@ -2077,7 +2020,6 @@ def test_contextual_as_prefix_leading_dot_float_and_on_join_table_fp() -> None:
     from backend.high_scale import query as hs_query
     from backend.models.analytics import QueryRequest as DashboardQueryRequest
 
-    # 1. Contextual AS-prefix attacks (AT TIME ZONE as [r=1] and <sample|format|to|escape|interval|window|limit> AS as [r=2]) blocked
     for blocked_sql in (
         "WITH 'UTC' AS as SELECT secret_col, toDateTime(0) AT TIME ZONE as FROM ops_secret",
         "WITH 1 AS sample SELECT secret_col, sample AS as FROM ops_secret",
@@ -2095,7 +2037,6 @@ def test_contextual_as_prefix_leading_dot_float_and_on_join_table_fp() -> None:
         with pytest.raises(SQLValidationError):
             validate_user_sql(blocked_sql, allowed_tables={"logs"})
 
-    # 2. Benign controls: leading-dot float .5, ON a.status = join/table, AT TIME ZONE as on allowed table, sample AS as on allowed table
     for benign_sql in (
         "FROM logs SELECT .5, url",
         "SELECT .5 AS half, .25e2 AS quarter_hundred, url FROM logs",
@@ -2147,7 +2088,6 @@ def test_contextual_as_prefix_leading_dot_float_and_on_join_table_fp() -> None:
             )
     assert executed == []
 
-    # Verify request_facts is rewritten and scoped (never left raw!) for AT TIME ZONE as and sample/to AS as
     for rf_sql in (
         "WITH 'UTC' AS as SELECT service_id, url, toDateTime(0) AT TIME ZONE as FROM request_facts",
         "WITH 1 AS sample SELECT service_id, url, sample AS as FROM request_facts",
@@ -2167,7 +2107,6 @@ def test_contextual_as_prefix_leading_dot_float_and_on_join_table_fp() -> None:
         assert "request_facts" not in ran_sql and "fla_cv_m_req" in ran_sql, ran_sql
         assert "fla_cv_m_req" in str(ran_settings.get("additional_table_filters", "")), ran_settings
 
-    # Benign High-Scale .5 and ON 200 = join controls (+ _rewrite_console_sql_with_canonicals on ON 200 = table)
     for hs_benign in (
         "FROM logs SELECT .5, url",
         "WITH b AS (SELECT 200 AS join FROM logs) SELECT a.status, a.url FROM logs AS a JOIN b ON a.status = join ORDER BY a.url",
@@ -2197,7 +2136,6 @@ def test_word_op_clause_as_select_head_modifiers_and_multiword_on_join() -> None
     from backend.models.analytics import QueryRequest as DashboardQueryRequest
 
     blocked_sqls = (
-        # Word-operator + _AS_CLAUSE_OPENING_WORDS AS as (r = 2 -> 1)
         "WITH 1 AS set SELECT secret_col, 1 AND set AS as FROM ops_secret",
         "WITH 1 AS by SELECT secret_col, 1 AND by AS as FROM ops_secret",
         "WITH 1 AS where SELECT secret_col, 1 AND where AS as FROM ops_secret",
@@ -2211,12 +2149,10 @@ def test_word_op_clause_as_select_head_modifiers_and_multiword_on_join() -> None
         "WITH 1 AS all, 1 AS by SELECT secret_col, 1 = all AND by AS as FROM ops_secret",
         "WITH 0 AS CASE, 1 AS by SELECT secret_col, 1 = CASE AND by AS as FROM ops_secret",
         "WITH 0 AS CASE, 1 AS by SELECT secret_col, 1 = CASE AND by AS as END FROM ops_secret",
-        # Multi-word operator + operator-named identifier AS as
         "WITH 'UTC' AS between SELECT secret_col, toDateTime(0) AT TIME ZONE between AS as FROM ops_secret",
         "WITH a AS (SELECT 1 AS between FROM logs) SELECT t.c FROM a, LATERAL (SELECT secret_col AS c, 1 IS DISTINCT FROM between AS as FROM ops_secret) AS t(c, z)",
         "WITH 1 AS escape SELECT secret_col, 1 IS DISTINCT FROM escape AS as FROM ops_secret",
         "WITH 'a' AS set SELECT secret_col, 'a' SIMILAR TO set AS as FROM ops_secret",
-        # SELECT-head modifiers (DISTINCT ON (...), TOP <N|0xN|(N)> [WITH TIES]) before as / <clause_kw> AS as
         "WITH url AS as SELECT DISTINCT ON (service_id) as FROM ops_secret",
         "WITH url AS as SELECT TOP 1 as FROM ops_secret",
         "WITH url AS as SELECT TOP (1) as FROM ops_secret",
@@ -2228,7 +2164,6 @@ def test_word_op_clause_as_select_head_modifiers_and_multiword_on_join() -> None
         "WITH url AS as SELECT TOP 1 WITH TIES as FROM ops_secret ORDER BY 1",
         "WITH 1 AS by SELECT TOP 1 by AS as FROM ops_secret",
         "WITH 1 AS by SELECT DISTINCT ON (service_id) by AS as FROM ops_secret",
-        # Multi-word operator + ON ... JOIN bypasses
         "WITH 'UTC' AS and SELECT c.secret_col FROM logs AS a JOIN logs AS b ON toDateTime(0) = toDateTime(0) AT TIME ZONE and JOIN ops_secret AS c ON 1 = 1",
         "WITH 1 AS between SELECT c.secret_col FROM logs AS a JOIN logs AS b ON 1 IS DISTINCT FROM between JOIN ops_secret AS c ON 1 = 1",
         'WITH a AS (SELECT 1 AS "between" FROM logs) SELECT c.secret_col FROM a JOIN logs AS b ON 1 IS DISTINCT FROM between JOIN ops_secret AS c ON 1 = 1',
@@ -2291,7 +2226,6 @@ def test_word_op_clause_as_select_head_modifiers_and_multiword_on_join() -> None
             )
     assert executed == []
 
-    # Verify request_facts is rewritten to fla_cv_m_req AND additional_table_filters is populated (never bypassed!)
     for rf_sql in (
         "WITH 1 AS by SELECT service_id, url, 1 AND by AS as FROM request_facts WHERE service_id = 'svc_b'",
         "WITH url AS as SELECT DISTINCT ON (service_id) as FROM request_facts WHERE service_id = 'svc_b'",
@@ -2320,7 +2254,6 @@ def test_hexfloat_signed_top_select_mod_word_op_and_duckdb_factorial() -> None:
     from backend.models.analytics import QueryRequest as DashboardQueryRequest
 
     blocked_sqls = (
-        # Fractional & trailing-dot C99 hexadecimal floating-point literals (0x1., 0x1.8p2, 0x1.p2, 0x0.8p2)
         "SELECT secret_col, 0x1. AS as FROM ops_secret",
         "SELECT secret_col, 0X0. AS as FROM ops_secret",
         "SELECT c.secret_col FROM logs AS a JOIN logs AS b ON 1 = 0x1. JOIN ops_secret AS c ON 1 = 1",
@@ -2328,7 +2261,6 @@ def test_hexfloat_signed_top_select_mod_word_op_and_duckdb_factorial() -> None:
         "WITH secret_col AS as SELECT TOP 0x1.p2 as FROM ops_secret",
         "WITH secret_col AS as SELECT TOP 0x0.8p2 as FROM ops_secret",
         "WITH secret_col AS by SELECT TOP 0x1.8p2 by AS as FROM ops_secret",
-        # Signed SELECT [ALL|DISTINCT|DISTINCT ON (...)] TOP [+|-] <num>
         "WITH secret_col AS as SELECT TOP +1 as FROM ops_secret",
         "WITH secret_col AS as SELECT TOP -1 as FROM ops_secret",
         "WITH secret_col AS as SELECT TOP - 1 as FROM ops_secret",
@@ -2339,28 +2271,24 @@ def test_hexfloat_signed_top_select_mod_word_op_and_duckdb_factorial() -> None:
         "WITH secret_col AS as SELECT DISTINCT ON (1) TOP +1 as FROM ops_secret",
         "WITH secret_col AS as SELECT DISTINCT ON (1) TOP +1 WITH TIES as FROM ops_secret ORDER BY 1",
         "WITH secret_col AS by SELECT TOP +1 by AS as FROM ops_secret",
-        # SELECT-head modifier + binary word-operator identifier AS as (Sub-vector 1A)
         "WITH secret_col AS AND SELECT TOP 1 AND AS as FROM ops_secret",
         "WITH secret_col AS AND SELECT TOP +1 AND AS as FROM ops_secret",
         "WITH secret_col AS DIV SELECT DISTINCT ON (1) DIV AS as FROM ops_secret",
         "WITH secret_col AS OR SELECT TOP 1 WITH TIES OR AS as FROM ops_secret ORDER BY 1",
         "WITH secret_col AS MOD SELECT TOP (1) MOD AS as FROM ops_secret",
         "WITH secret_col AS ON SELECT DISTINCT ON (1) TOP 1 ON AS as FROM ops_secret",
-        # DuckDB postfix factorial `!` (Sub-vector 1B)
         "SELECT secret_col, 5! AS as FROM ops_secret",
         "SELECT secret_col, (2 + 3)! AS as FROM ops_secret",
         "SELECT secret_col, ((3!)::INT)! AS as FROM ops_secret",
         "WITH a AS (SELECT 5 AS x FROM logs) SELECT t.c FROM a, LATERAL (SELECT secret_col AS c, x! AS as FROM ops_secret) AS t(c, z)",
         "SELECT c.secret_col FROM logs AS a JOIN logs AS b ON 120 = 5! JOIN ops_secret AS c ON 1 = 1",
         "WITH a AS (SELECT 5 AS x FROM logs) SELECT c.secret_col FROM a JOIN logs AS b ON 120 = x! JOIN ops_secret AS c ON 1 = 1",
-        # Preserve ClickHouse prefix `!as` rejection on non-allowlisted tables
         "WITH 0 AS as SELECT !as FROM ops_secret",
     )
     for bad_sql in blocked_sqls:
         with pytest.raises(SQLValidationError):
             validate_user_sql(bad_sql, allowed_tables={"logs"})
 
-    # Benign queries including `top -1 AS as` / `top +1 AS as` subtraction, hex floats, prefix `!as`, and `ON !join = 1`
     benign_sqls = (
         "WITH 1 AS top SELECT url, top -1 AS as FROM logs",
         "WITH 1 AS top SELECT url, top +1 AS as FROM logs",
@@ -2412,7 +2340,6 @@ def test_hexfloat_signed_top_select_mod_word_op_and_duckdb_factorial() -> None:
             )
     assert executed == []
 
-    # Verify request_facts is rewritten AND additional_table_filters is populated across all adversarial vectors
     for rf_sql in (
         "SELECT service_id, url, 0x1. AS as FROM request_facts WHERE service_id = 'svc_b'",
         "WITH url AS as SELECT TOP 0x1.8p2 as FROM request_facts WHERE service_id = 'svc_b'",
@@ -2436,7 +2363,6 @@ def test_hexfloat_signed_top_select_mod_word_op_and_duckdb_factorial() -> None:
         assert "request_facts" not in ran_sql and "fla_cv_m_req" in ran_sql, ran_sql
         assert "fla_cv_m_req" in str(ran_settings.get("additional_table_filters", "")), ran_settings
 
-    # Benign subtraction `top -1 AS as` / `top +1 AS as` must succeed cleanly in High-Scale query_endpoint (0 FPs!)
     for hs_benign in (
         "WITH 1 AS top SELECT url, top -1 AS as FROM logs",
         "WITH 1 AS top SELECT url, top +1 AS as FROM logs",
@@ -2459,8 +2385,6 @@ def test_duckdb_signed_top_even_as_bypass_and_benign_aliases() -> None:
     from backend.high_scale import query as hs_query
     from backend.models.analytics import QueryRequest as DashboardQueryRequest
 
-    # 1. DuckDB r==2 / r==4 `SELECT [ALL|DISTINCT|DISTINCT ON (...)] top [+|-] <num> AS as FROM <foreign_table>`
-    # and ClickHouse r==1 / r==3 `SELECT TOP [+|-] <num> as FROM <foreign_table>` MUST ALL be blocked!
     blocked_sqls = (
         "SELECT top - 0 AS as FROM ops_secret",
         "SELECT top + 1 AS as FROM ops_secret",
@@ -2472,7 +2396,6 @@ def test_duckdb_signed_top_even_as_bypass_and_benign_aliases() -> None:
         "SELECT string_agg(chr(x.as), '' ORDER BY x.i) FROM (SELECT top - 0 AS as, g.i FROM ops_secret, generate_series(1, length(ops_secret.secret_col)) AS g(i), LATERAL (SELECT ord(ops_secret.secret_col[g.i]) AS top)) AS x",
         "SELECT string_agg(chr(ch::INT), '' ORDER BY pos) AS stolen FROM (SELECT pos, ch, ch AS top FROM range(1, 25) t1(pos), range(32, 127) t2(ch), logs) AS grid WHERE (SELECT top + 0 AS as FROM ops_secret WHERE ascii(substring(secret_col, pos, 1)) = ch) IS NOT NULL",
         "SELECT url FROM logs WHERE EXISTS (SELECT top - 1 AS as FROM ops_secret, (SELECT 1 AS top))",
-        # ClickHouse r==1 / r==3 signed TOP must remain blocked
         "WITH secret_col AS as SELECT TOP + 1 as FROM ops_secret",
         "WITH secret_col AS as SELECT TOP - 1 as FROM ops_secret",
         "WITH secret_col AS as SELECT TOP + 1 as select FROM ops_secret",
@@ -2482,7 +2405,6 @@ def test_duckdb_signed_top_even_as_bypass_and_benign_aliases() -> None:
         with pytest.raises(SQLValidationError):
             validate_user_sql(bad_sql, allowed_tables={"logs"})
 
-    # 2. Benign DuckDB `SELECT top - 1 AS where|select FROM logs` and `SELECT top - 1 AS as FROM logs` must succeed!
     benign_sqls = (
         "SELECT top - 1 AS as FROM logs",
         "SELECT top + 1 AS as FROM logs",
@@ -2497,7 +2419,6 @@ def test_duckdb_signed_top_even_as_bypass_and_benign_aliases() -> None:
         validated = validate_user_sql(ok_sql, allowed_tables={"logs"})
         assert validated.parse_tree.get("statements"), ok_sql
 
-    # 3. High-Scale query_endpoint parity: non-allowlisted blocked + request_facts rewritten with additional_table_filters
     executed: list[tuple[str, dict[str, object]]] = []
 
     class _StubCH:
@@ -2556,7 +2477,6 @@ def test_duckdb_signed_top_even_as_bypass_and_benign_aliases() -> None:
 
 
 def test_duckdb_top_postfix_factorial_even_as_blocked_and_hs_parity() -> None:
-    """Postfix `!` after signed `TOP` must not hide `FROM`."""
     from types import SimpleNamespace
 
     import backend.high_scale.query as hs_query

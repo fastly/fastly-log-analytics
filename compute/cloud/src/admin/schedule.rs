@@ -1,6 +1,7 @@
-//! The 1 s dispatcher's schedule.
+//! The `/_tick` dispatcher's schedule.
 //!
-//! The front service's `/_tick` probe reaches flp about once a second at the IAD shield. Each
+//! The front service's `/_tick` health check probes `flp` every `1..=30` s (`clock_interval_ms`,
+//! shield-cached for `1` s or up to `60` s via `x-flp-tick-ttl`). Each
 //! tick claims the Core Cache schedule record with one serialized replace (`ReplaceStrategy::
 //! Wait` queues concurrent replaces of the key, so two ticks cannot both take the lease). The
 //! claim either records an idle tick (`last_seen` and the idle counters, nothing else: no

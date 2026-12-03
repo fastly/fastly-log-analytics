@@ -86,7 +86,6 @@ describe("cloud loading progress", () => {
     const first = beginCloudLoading("listing");
     const second = beginCloudLoading("listing");
     first.update({ stage: "files", progress: { ...progress, toFetch: 10, toDecode: 0, done: 10 } });
-    // Even while `second` is still in "listing", stage stays on "files" so the card does not jump.
     expect(cloudLoadingStore.getSnapshot()?.stage).toBe("files");
     second.update({ stage: "files", progress: { ...progress, toFetch: 20, toDecode: 0, done: 5 } });
     first.finish(true);

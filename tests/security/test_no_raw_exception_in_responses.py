@@ -26,9 +26,7 @@ SCAN = [
     ROOT / "backend" / "main.py",
 ]
 
-# Calls that build an HTTP error/response body.
 _SINKS = {"HTTPException", "JSONResponse", "make_error", "with_telemetry"}
-# Wrappers that make an interpolated exception safe.
 _SAFE_WRAPPERS = {"redact_error_text", "_redact_paths"}
 _EXC_PARAMS = {"e", "exc", "err", "error", "exception"}
 
@@ -68,7 +66,6 @@ def _shallow(fn: ast.AST):
 
 
 def _leaks(tree: ast.AST) -> list[tuple[str, int]]:
-    """Return (enclosing function name, lineno) for each exception interpolated into a sink call."""
     out: list[tuple[str, int]] = []
 
     def exc_use(node: ast.AST, names: set[str]) -> bool:
@@ -155,8 +152,6 @@ def test_detector_flags_the_known_bad_shapes_and_accepts_safe_ones():
 
 
 def test_analyst_reachable_routes_return_no_raw_exception_text():
-    """Route-table tripwire: every non-blocked (analyst-reachable) route handler is clean, and any allow-listed
-    handler that analysts can reach must be an authored-validation exception."""
     from backend.main import app
     from backend.utils.remote_access import _is_blocked_path
 
@@ -183,8 +178,6 @@ def test_analyst_reachable_routes_return_no_raw_exception_text():
                 offenders.append(f"{rel}:{line} in {func}()")
     assert offenders == []
 
-
-# ── Merged from test_error_redaction.py ──
 
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -286,8 +279,6 @@ def test_query_route_error_bodies_are_scrubbed(client, exc_cls):
     assert "/srv/" not in resp.text
 
 
-# ── Merged from test_no_production_asserts.py ──
-
 from pathlib import Path
 
 import pytest
@@ -311,7 +302,6 @@ def test_reconciler_whitelist_guard_survives_python_optimize():
 
     from backend.provision.declarative import reconciler
 
-    # Follow the canonical mutation implementation, not its compatibility shim.
     src = inspect.getsource(reconciler._apply_diff)
     assert "MANAGED_BACKEND_NAMES" in src
     assert "MANAGED_DICTIONARY_NAMES" in src
@@ -328,8 +318,6 @@ def test_reconciler_whitelist_guard_survives_python_optimize():
     ]
     assert len(guards) >= 1
 
-
-# ── Merged from test_no_silent_exception_swallow.py ──
 
 from pathlib import Path
 
@@ -366,8 +354,6 @@ def test_guard_detects_a_silent_handler():
     tree = ast.parse("try:\n    x()\nexcept Exception:\n    log.debug('x', exc_info=True)\n")
     assert not any(_is_silent_exception_handler(n) for n in ast.walk(tree))
 
-
-# ── Merged from tests/security/test_identifier_trailing_newline.py ──
 
 NL = "\n"
 
@@ -531,7 +517,6 @@ def test_share_db_validator_patterns_use_fullmatch():
 
 
 def test_no_dollar_anchored_validator_uses_bare_match():
-    """``X.match(...)`` / ``re.match(...)`` on a ``^...$`` pattern accepts a trailing newline."""
     root = Path(__file__).resolve().parents[2] / "backend"
     offenders: list[str] = []
     for path in root.rglob("*.py"):
@@ -566,8 +551,6 @@ def test_no_dollar_anchored_validator_uses_bare_match():
                 offenders.append(f"{path}:{node.lineno}")
     assert offenders == []
 
-
-# ── Merged from tests/security/test_live_rbac_probes.py ──
 
 import datetime
 import json
@@ -878,8 +861,6 @@ def test_admin_paths_blocked_for_analyst(probe_session, path):
     status, raw = analyst_request(probe_session, "GET", path)
     assert status == 403, f"{path} should 403 for analyst, got {status}: {raw[:200]!r}"
 
-
-# ── Merged from tests/security/test_adversarial_ast_pii_redaction.py ──
 
 import sqlite3
 
@@ -1295,8 +1276,6 @@ import pytest
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
-# Suffixes that are binary / generated / lock files where scanning for
-# configured OAuth credentials is noise rather than a human-authored leak.
 _SKIP_SUFFIXES = {
     ".lock",
     ".png",
@@ -1344,14 +1323,10 @@ def _configured_oauth_secrets() -> list[str]:
             out.append(fss)
     except Exception:
         return []
-    # Ignore trivially-short values that would produce noisy false positives.
     return [v.lower() for v in out if len(v) >= 8]
 
 
 def test_no_oauth_client_credentials_in_tracked_tree() -> None:
-    """When OAuth is configured (gitignored registry + env), the real client_id /
-    client_secret / OAUTH_FLOW_STATE_SECRET must never appear in the tracked
-    tree. Dormant (skipped) where OAuth isn't configured, e.g. CI."""
     needles = _configured_oauth_secrets()
     if not needles:
         pytest.skip("OAuth not configured in this environment — no credentials to scan for")

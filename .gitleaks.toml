@@ -37,14 +37,14 @@ paths = [
 
     # Working-tree-only artifacts (all gitignored; matter only for
     # ad-hoc `--no-git` runs).
-    '''^frontend/\.next/''',                                  # Next.js build cache
+    '''^frontend/\.next/''',
     '''^frontend/\.next-e2e/''',                              # Next.js e2e build output (ephemeral preview-mode keys)
     # data/ is fully gitignored, so these only affect ad-hoc `--no-git`
     # runs. Scope to the actual runtime artifact types rather than the whole
     # tree, so a stray plaintext secret accidentally dropped under data/ (a
     # NEW file type) is still scanned instead of blanket-allowlisted.
-    '''^data/.*\.tmp$''',                                     # transient store files
-    '''^data/system/usage_logging\.json$''',                  # runtime state blobs
-    '''.*/__pycache__/''',                                    # Python bytecode
+    '''^data/.*\.tmp$''',
+    '''^data/system/usage_logging\.json$''',
+    '''.*/__pycache__/''',
     '''\.pyc$''',
 ]

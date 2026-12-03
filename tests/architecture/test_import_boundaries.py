@@ -1082,7 +1082,6 @@ def test_main_reads_rotated_segment_and_purge_removes_both(tmp_path, capsys):
 
 
 def test_backend_has_no_loopback_fos_proxy_or_aiohttp_dependency():
-    """FOS calls are signed and metered in-process (backend/core/fos_client.py, utils/telemetry/fos_metering.py)."""
     root = _REPO_ROOT
     importers = []
     stale_proxy_refs = []

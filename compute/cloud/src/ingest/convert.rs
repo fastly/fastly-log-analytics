@@ -1755,7 +1755,6 @@ mod tests {
         assert_eq!(sorted.schema(), batch.schema());
         assert_eq!(sorted.num_rows(), batch.num_rows());
 
-        // Convert to strings to compare multisets
         fn to_strings(b: &RecordBatch) -> Vec<String> {
             let mut res = Vec::new();
             for i in 0..b.num_rows() {
@@ -1849,7 +1848,6 @@ mod tests {
         let mut pop = StringBuilder::new();
         let mut ts = TimestampMillisecondBuilder::new();
 
-        // Write enough rows to ensure it checks correctly
         status.append_value(500);
         cache.append_value("MISS");
         pop.append_value("SJC");

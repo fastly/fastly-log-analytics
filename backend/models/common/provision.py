@@ -12,8 +12,6 @@ from backend.core.service_defaults import (
 )
 from backend.models.common.base import PassthroughModel, WireSafeModel
 
-# ── Control Room Models (folded from control_room.py) ─────────────────────────
-
 
 class CorrelateRequest(BaseModel):
     dimension: str
@@ -39,9 +37,6 @@ class CorrelateResponse(WireSafeModel):
     dimension: str
     top: list[CorrelatorTopRow]
     freshness: CorrelatorFreshness
-
-
-# ── Provisioning Models (folded from provision.py) ────────────────────────────
 
 
 class ProvisionExecuteRequest(BaseModel):

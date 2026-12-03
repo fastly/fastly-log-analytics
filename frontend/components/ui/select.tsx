@@ -198,7 +198,6 @@ const SelectItem = React.forwardRef<
   const registerLabel = ctx?.registerLabel;
   const unregisterLabel = ctx?.unregisterLabel;
 
-  // Extract text and memoize to ensure it's a stable primitive dependency
   const text = React.useMemo(() => extractText(children), [children]);
 
   React.useEffect(() => {

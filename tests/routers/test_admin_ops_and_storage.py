@@ -1,5 +1,3 @@
-"""Tests for Admin Task Queue, Ingest Ledger, ClickHouse, Metadata Storage, Downloads, Quarantine, and Query Monitor APIs."""
-
 from __future__ import annotations
 
 import contextlib
@@ -242,8 +240,6 @@ def test_list_retry_and_purge_ingest_ledger_entries(client):
         cur.execute("DELETE FROM ingest_ledger WHERE service_id = ?", (sid,))
         con.commit()
 
-
-# --- ClickHouse Admin Endpoints ---
 
 SERVICE = "TestPrototype"
 STATUS = "/api/admin/clickhouse/status"
@@ -493,9 +489,6 @@ def test_apply_failure_sanitized_and_analyst_path_b_rejected(boundary, monkeypat
         assert not store.mock_calls and not ch.mock_calls
 
 
-# --- Metadata Retention / Cleanup Endpoints ---
-
-
 def _patch_retention(client, payload: dict, **opts):
     saved: dict = {}
     audit_calls: list[dict] = []
@@ -600,8 +593,6 @@ def test_metadata_cleanup_streams_success_zero_rows_errors_and_headers(client):
     assert log_calls and log_calls[0][1].get("run_id") == 99 and log_calls[0][0][3] == "error"
 
 
-# --- Downloads Endpoints ---
-
 _DL_ERR_CASES = [
     ("", "Missing key parameter"),
     ("other_prefix/file.log", "invalid_key"),
@@ -669,9 +660,6 @@ def test_download_folder_local_and_cloud(client, override_source):
         fake_fos.get_paginator.assert_called_with("list_objects_v2", caller_hint="download_zip")
         fake_paginator.paginate.assert_called_with(Bucket="test-bucket", Prefix="raw_prefix/raw/foo/")
         assert mock_fetch.call_count == 2
-
-
-# --- Quarantine Endpoints ---
 
 
 def clean_res(data: dict) -> dict:
@@ -743,9 +731,6 @@ def test_quarantine_routes_list_summary_download_purge_and_rbac(client, override
         _login_analyst(c, invite)
         r_qa = c.get("/api/admin/quarantine/summary", headers={"X-Remote-Analyst": "1", "Host": "testserver"})
         assert r_qa.status_code == 403
-
-
-# --- Query Monitor & Slow Queries Endpoints ---
 
 
 @pytest.fixture
@@ -935,8 +920,6 @@ class TestQueryMonitorAndSlowQueries:
                 client.app.dependency_overrides.pop(get_service_id, None)
 
 
-# --- Usage & Log Accounting Endpoints ---
-
 _DEFAULT_UL_CFG = {"enabled": True, "retention_days": 30, "class_a_rate_per_1k": 0.005, "class_b_rate_per_10k": 0.004}
 _DEFAULT_UL_CFG |= {"cdn_egress_rate_per_gb": 0.12, "storage_rate_per_gb_month": 0.02}
 _DEFAULT_UL_CFG |= {"min_billed_days": 30, "billing_zone": "MBZ100"}
@@ -1065,7 +1048,6 @@ def test_log_accounting_applies_configured_sampling_rate(log_accounting_source, 
 
 @pytest.mark.usefixtures("frozen_clock", "_clear_log_accounting_ttl_caches")
 def test_log_accounting_reads_high_scale_file_counts_and_catchup_from_the_source_ledger():
-    """High-scale ingest never writes ``ingested_files``; its source-object ledger holds the request files."""
     from backend.routers.admin import log_accounting as _la
 
     svc = "test_log_accounting_hs_svc"
@@ -1377,13 +1359,11 @@ def test_usage_operations_merges_hourly_rollup_and_boundary_rows(client):
     con = _meta.get_con(svc)
     con.execute("DELETE FROM usage_log WHERE service_id = ?", (svc,))
     con.execute("DELETE FROM usage_log_hourly_summary WHERE service_id = ?", (svc,))
-    # Start boundary hour (2026-11-22T10)
     con.execute(
         "INSERT INTO usage_log (timestamp, service_id, operation_class, operation_type, count, bytes) "
         "VALUES (?, ?, ?, ?, ?, ?)",
         ("2026-11-22T10:30:00.000Z", svc, "A", "PUT", 4, 100),
     )
-    # Interior hour (2026-11-22T11) in hourly summary rollup
     con.execute(
         "INSERT INTO usage_log_hourly_summary (service_id, hour, operation_class, operation_type, count, bytes) "
         "VALUES (?, ?, ?, ?, ?, ?)",
@@ -1394,7 +1374,6 @@ def test_usage_operations_merges_hourly_rollup_and_boundary_rows(client):
         "VALUES (?, ?, ?, ?, ?, ?)",
         (svc, "2026-11-22T11", "B", "GET", 5, 300),
     )
-    # End boundary hour (2026-11-22T12)
     con.execute(
         "INSERT INTO usage_log (timestamp, service_id, operation_class, operation_type, count, bytes) "
         "VALUES (?, ?, ?, ?, ?, ?)",
@@ -1479,13 +1458,11 @@ def test_usage_operations_dense_buckets_excludes_reconciliation_and_boundary_fal
         "VALUES (?, ?, ?, ?, ?, ?)",
         (svc, "2026-11-15T10", "A", "PUT", 5, 100),
     )
-    # Reconciliation row in hourly summary must be excluded
     con.execute(
         "INSERT INTO usage_log_hourly_summary (service_id, hour, operation_class, operation_type, count, bytes) "
         "VALUES (?, ?, ?, ?, ?, ?)",
         (svc, "2026-11-15T11", "A", "RECONCILE_A", 999, 0),
     )
-    # Raw usage_log starts much later (2026-11-23T23), plus hourly summary on 2026-11-22T12 and reconciliation rows
     con.execute(
         "INSERT INTO usage_log_hourly_summary (service_id, hour, operation_class, operation_type, count, bytes) "
         "VALUES (?, ?, ?, ?, ?, ?)",
@@ -1504,7 +1481,6 @@ def test_usage_operations_dense_buckets_excludes_reconciliation_and_boundary_fal
     con.commit()
     app.dependency_overrides[get_source] = lambda: {"name": svc, "service_id": svc, "logging_service_id": svc}
     try:
-        # 1) Hourly dense buckets + boundary-hour fallback for 2026-11-15T10:15..12:30 + reconciliation excluded
         r_hour = client.get(
             "/api/usage/operations",
             params={"start": "2026-11-15T10:15:00Z", "end": "2026-11-15T12:30:00Z", "by": "hour"},
@@ -1519,7 +1495,6 @@ def test_usage_operations_dense_buckets_excludes_reconciliation_and_boundary_fal
             {"date": "2026-11-15T12:00", "class_a": 0, "class_b": 0},
         ]
 
-        # 2) Daily dense buckets across gap + raw reconciliation row excluded
         r_day = client.get(
             "/api/usage/operations",
             params={"start": "2026-11-21T00:00:00Z", "end": "2026-11-23T23:59:59Z", "by": "day"},
@@ -1595,7 +1570,6 @@ def test_usage_operations_does_not_cache_incomplete_or_zero_totals(client):
 
 
 def test_usage_rum_breakdown_counts_high_scale_beacons_in_the_exact_window(client):
-    """High-scale ingest never writes ``ingested_files``; the card must read the ClickHouse RUM facts."""
     from backend.high_scale.archive import ServingWatermark
     from backend.high_scale.ingest_controller import HighScaleService, HighScaleServiceRegistry
 
@@ -1644,7 +1618,6 @@ def _hs_registry(svc: str, client: object):
 
 
 def test_usage_log_activity_reads_the_high_scale_source_ledger_in_the_exact_window(client):
-    """High-scale ingest never writes ``ingested_files``; processed rows come from its source-object ledger."""
     svc = "test_usage_log_activity_hs_svc"
     app.dependency_overrides[get_source] = lambda: {"name": svc, "service_id": svc}
     params = {"start": "2026-11-07T10:00:00Z", "end": "2026-11-07T12:00:00Z", "by": "hour"}
@@ -1681,7 +1654,6 @@ def test_usage_log_activity_reads_the_high_scale_source_ledger_in_the_exact_wind
 
 
 def test_prefill_rum_beacons_per_day_averages_high_scale_beacons_over_the_rum_retention_window():
-    """High-scale beacons live in ClickHouse RUM facts; the legacy ``ingested_files`` average is frozen."""
     from backend.routers.usage import _PREFILL_META_CACHE, _compute_prefill_rates
 
     svc = "test_prefill_rum_hs_svc"
@@ -1725,7 +1697,6 @@ def test_prefill_rum_beacons_per_day_averages_high_scale_beacons_over_the_rum_re
         _PREFILL_META_CACHE.clear()
 
     assert result["rum_beacons_per_day"] == 75
-    # A failed read leaves the estimate unknown rather than zero, keeps the other fields, and is not cached.
     assert unavailable["rum_beacons_per_day"] is None
     assert unavailable["rum_retention_days"] == 7
     assert recovered["rum_beacons_per_day"] == 75
@@ -1735,7 +1706,6 @@ def test_prefill_rum_beacons_per_day_averages_high_scale_beacons_over_the_rum_re
 
 
 def test_prefill_nodes_per_flush_averages_recent_high_scale_request_flushes():
-    """High-scale source objects live in the Postgres ledger; the legacy ``ingested_files`` average is frozen."""
     from backend.routers.usage import _PREFILL_META_CACHE, _compute_prefill_rates
 
     svc = "test_prefill_nodes_hs_svc"
@@ -1768,7 +1738,6 @@ def test_prefill_nodes_per_flush_averages_recent_high_scale_request_flushes():
         _PREFILL_META_CACHE.clear()
 
     assert result["avg_nodes_per_flush"] == 3
-    # A failed read leaves the estimate unknown, keeps the other fields, and is not cached.
     assert unavailable.get("avg_nodes_per_flush") is None
     assert unavailable["rum_beacons_per_day"] == 0
     assert recovered["avg_nodes_per_flush"] == 3
@@ -1787,7 +1756,6 @@ def test_prefill_rates_follow_the_services_own_retention_and_mode(tmp_path, monk
         7,
     )
 
-    # RUM retention defaults to the data retention; unset data retention is the 30 days the cleanup enforces.
     with patch("backend.config.load_config", return_value={"provisioning": {"cron_sync": {"data_retention_days": 21}}}):
         result, _ = _compute_prefill_rates({"name": "svc-retention"})
     assert (result["log_retention_days"], result["rum_retention_days"]) == (
@@ -1936,7 +1904,6 @@ def test_current_storage_marks_archive_summary_failure_incomplete(client):
 
 
 def test_current_storage_reads_high_scale_source_and_rum_bytes_from_the_source_ledger(client):
-    """High-scale ingest never writes ``ingested_files``; billed source and RUM bytes come from its ledger."""
     from backend.repositories.utils.response_cache import invalidate_service_cache
     from backend.routers.usage import _STORAGE_INSPECTION_CACHE
 
@@ -1991,7 +1958,6 @@ def test_current_storage_reads_high_scale_source_and_rum_bytes_from_the_source_l
 
 @pytest.mark.no_postgres
 def test_current_storage_uses_local_high_scale_intervals_and_ignores_platform(client):
-    """High-Scale /api/usage/current-storage integrates selected-period intervals and never calls Fastly Platform."""
     from backend.routers.usage import _STORAGE_INSPECTION_CACHE
 
     svc = "svc-hs-billing-intervals"
@@ -2048,7 +2014,6 @@ def test_current_storage_uses_local_high_scale_intervals_and_ignores_platform(cl
 
 @pytest.mark.no_postgres
 def test_current_storage_marks_postgres_lifecycle_failure_incomplete(client):
-    """A Postgres storage_billing_summary failure must return storage_billing_complete=False, never Platform fallback."""
     from backend.routers.usage import _STORAGE_INSPECTION_CACHE
 
     svc = "svc-hs-lifecycle-err"
@@ -2147,14 +2112,11 @@ def test_prefill_rates_skips_metadata_averages_and_current_storage_reads_rum_byt
         con.commit()
 
 
-# ── Merged from tests/routers/test_admin_mutation_endpoints.py ──
-
 SVC_HEADERS = {"x-fastly-service-id": MOCK_SERVICE_ID}
 
 
 @contextlib.contextmanager
 def _without_service_overrides():
-    """Temporarily pop ``get_source`` and ``get_service_id`` dependency overrides."""
     old_source = app.dependency_overrides.pop(get_source, None)
     old_sid = app.dependency_overrides.pop(get_service_id, None)
     try:
@@ -2168,7 +2130,6 @@ def _without_service_overrides():
 
 @contextlib.contextmanager
 def _override_dep(dep, fn):
-    """Temporarily set a FastAPI dependency override and restore on exit."""
     old = app.dependency_overrides.get(dep)
     app.dependency_overrides[dep] = fn
     try:
@@ -2213,17 +2174,12 @@ def _make_usage_row(
     }
 
 
-# ── POST /admin/pop-locations/refresh ──────────────────────────────────────
-
-
 def test_refresh_pop_locations_token_validation(client):
-    """The token must be supplied in the JSON body, never in the URL."""
     assert client.post("/api/admin/pop-locations/refresh").status_code == 422
     assert client.post("/api/admin/pop-locations/refresh", json={"token": "   "}).status_code == 422
 
 
 def test_refresh_pop_locations_502s_when_fetch_fails(client):
-    """``fetch_pop_locations`` returning False → 502 mentioning the API key."""
     with patch("backend.utils.pop_utils.fetch_pop_locations", return_value=False):
         resp = client.post("/api/admin/pop-locations/refresh", json={"token": "bad-key"})
     assert resp.status_code == 502
@@ -2231,7 +2187,6 @@ def test_refresh_pop_locations_502s_when_fetch_fails(client):
 
 
 def test_refresh_pop_locations_returns_refreshed_pops(client):
-    """Happy path: fetch returns True, response contains the refreshed pop list."""
     fake_pops = [{"code": "iad-va-us", "name": "IAD", "latitude": 38.94, "longitude": -77.46}]
     with (
         patch("backend.utils.pop_utils.fetch_pop_locations", return_value=True),
@@ -2241,9 +2196,6 @@ def test_refresh_pop_locations_returns_refreshed_pops(client):
     assert resp.status_code == 200
     pops = resp.json()["pops"]
     assert len(pops) == 1 and pops[0]["code"] == "iad-va-us" and pops[0]["latitude"] == 38.94
-
-
-# ── POST /admin/ingest-logs, /admin/sync/{service_id}, /admin/full-sweep/{service_id} ──
 
 
 @pytest.mark.parametrize(
@@ -2269,7 +2221,6 @@ def test_refresh_pop_locations_returns_refreshed_pops(client):
 def test_background_task_endpoints_start_job(
     client, endpoint: str, run_id: str, expected_task: str, expected_status: int, target_patch: str
 ):
-    """Read-write ingest, per-service sync, and full-sweep start background cron tasks and return run_id."""
     started = {}
 
     def fake_start_cron_run(src, task):
@@ -2292,7 +2243,6 @@ def test_background_task_endpoints_start_job(
 
 
 def test_sync_service_endpoint_rejects_analyst_session_with_403(client):
-    """Analyst Path B (remote share) is blocked with 403 by require_admin."""
 
     def reject_admin():
         raise HTTPException(
@@ -2312,7 +2262,6 @@ def test_sync_service_endpoint_rejects_analyst_session_with_403(client):
     ],
 )
 def test_background_task_endpoints_503_when_busy_and_no_active_run(client, endpoint: str, exc: Exception):
-    """When start_cron_run fails and no matching run is in _run_metadata → 503 with busy: true."""
     _run_metadata.clear()
     with patch("backend.core.fos_client.start_cron_run", side_effect=exc):
         resp = client.post(endpoint, headers=SVC_HEADERS)
@@ -2331,7 +2280,6 @@ def test_background_task_endpoints_503_when_busy_and_no_active_run(client, endpo
 def test_background_task_endpoints_return_existing_run_when_already_running(
     client, test_service_source, endpoint: str, task: str, existing_id: str, expected_status: int
 ):
-    """Same-task already-running → return existing run_id instead of 503."""
     _run_metadata.clear()
     _run_metadata[existing_id] = {"service_id": test_service_source["name"], "task": task}
     try:
@@ -2346,9 +2294,6 @@ def test_background_task_endpoints_return_existing_run_when_already_running(
         assert "already running" in resp.json()["message"].lower()
 
 
-# ── GET /admin/raw-tree, /admin/storage-tree ───────────────────────────────
-
-
 @pytest.mark.parametrize(
     ("endpoint", "patched", "child_name", "child_size"),
     [
@@ -2359,7 +2304,6 @@ def test_background_task_endpoints_return_existing_run_when_already_running(
 def test_tree_endpoints_use_their_tree_function_and_return_children(
     client, endpoint: str, patched: str, child_name: str, child_size: int
 ):
-    """Raw and storage tree endpoints call their own listing function and return ``nodes``."""
     fake_result = {"children": [{"name": child_name, "size": child_size, "type": "directory"}]}
     with patch(f"backend.core.fos_client.{patched}", return_value=fake_result) as mock_get:
         resp = client.get(endpoint, headers=SVC_HEADERS)
@@ -2371,7 +2315,6 @@ def test_tree_endpoints_use_their_tree_function_and_return_children(
 
 
 def test_raw_tree_returns_empty_when_no_children_key(client):
-    """``get_raw_tree_node`` returning a dict without ``children`` returns ``nodes: []``."""
     with patch("backend.core.fos_client.get_raw_tree_node", return_value={}):
         resp = client.get("/api/admin/raw-tree", headers=SVC_HEADERS)
     assert resp.status_code == 200
@@ -2435,16 +2378,11 @@ def test_storage_tree_surfaces_listing_failure(client):
     assert "sentinel listing failure" not in response.text
 
 
-# ── GET /download ──────────────────────────────────────────────────────────
-
-
 def test_download_file_400s_without_key(client):
-    """Missing ``key`` query param → 400."""
     assert client.get("/api/download", headers=SVC_HEADERS).status_code == 400
 
 
 def test_download_file_streams_through_backend_when_cdn_configured(client, test_service_source):
-    """When ``cdn_url`` is configured, stream through backend with ``x-fastly-key`` header."""
     app.dependency_overrides[get_source] = lambda: {
         **test_service_source,
         "cdn_url": "https://cdn.global.ssl.fastly.net",
@@ -2484,7 +2422,6 @@ def test_download_file_streams_through_backend_when_cdn_configured(client, test_
 
 
 def test_download_file_streams_from_fos_when_no_cdn(client, test_service_source):
-    """No CDN → stream FOS object directly server-side."""
     fake_s3 = MagicMock()
     fake_body = MagicMock()
     fake_body.iter_chunks.return_value = [b"helloworld"]
@@ -2514,7 +2451,6 @@ def test_download_file_streams_from_fos_when_no_cdn(client, test_service_source)
 
 
 def test_download_file_502s_when_fos_raises(client, test_service_source):
-    """FOS object retrieval raising → 502 with ``fos_fetch_failed`` and ``error_id``."""
     fake_s3 = MagicMock()
     fake_s3.get_object.side_effect = RuntimeError("creds expired")
     app.dependency_overrides[get_source] = lambda: {**test_service_source, "bucket": "b"}
@@ -2530,7 +2466,6 @@ def test_download_file_502s_when_fos_raises(client, test_service_source):
 
 
 def test_download_file_fails_on_sibling_prefix_partial_match(client, test_service_source):
-    """Enforce directory-level boundaries: prefix 'tenant' rejects 'tenant-2/file.log' with 400."""
     app.dependency_overrides[get_source] = lambda: {
         **test_service_source,
         "prefix": "tenant",
@@ -2541,11 +2476,7 @@ def test_download_file_fails_on_sibling_prefix_partial_match(client, test_servic
     assert resp.json()["detail"]["error"] == "invalid_key"
 
 
-# ── POST /admin/bot-sources/{source_id}/refresh ───────────────────────────
-
-
 def test_refresh_bot_source_returns_meta_on_success(client):
-    """Successful refresh returns ``{ok: true, source: <meta>}``."""
     fake_meta = {"id": "imperva", "row_count": 100, "updated_at": "2026-05-18T00:00:00Z"}
     with patch("backend.utils.bot_sources.fetch_and_cache_source", return_value=fake_meta):
         resp = client.post("/api/admin/bot-sources/imperva/refresh")
@@ -2562,17 +2493,12 @@ def test_refresh_bot_source_returns_meta_on_success(client):
     ],
 )
 def test_refresh_bot_source_error_codes(client, source_id: str, exc: Exception, expected_status: int):
-    """ValueError → 404; generic RuntimeError → 502."""
     with patch("backend.utils.bot_sources.fetch_and_cache_source", side_effect=exc):
         resp = client.post(f"/api/admin/bot-sources/{source_id}/refresh")
     assert resp.status_code == expected_status
 
 
-# ── DELETE /admin/usage-log ────────────────────────────────────────────────
-
-
 def test_purge_usage_log_calls_metadata_db_clear(client, test_service_source):
-    """DELETE clears all usage_log rows for the service."""
     with patch("backend.core.metadata.clear_usage_log") as mock_clear:
         resp = client.delete("/api/admin/usage-log", headers=SVC_HEADERS)
 
@@ -2582,11 +2508,7 @@ def test_purge_usage_log_calls_metadata_db_clear(client, test_service_source):
     assert mock_clear.call_args[0][0] == test_service_source["name"]
 
 
-# ── _QueueFile & _stream_from_worker & _get_dir_size ──────────────────────
-
-
 def test_queue_file_write_puts_bytes_on_queue_and_advances_offset():
-    """Write puts bytes on the queue and advances ``offset``; ``flush()`` is a no-op."""
     q = queue.Queue()
     qf = _QueueFile(q)
 
@@ -2600,7 +2522,6 @@ def test_queue_file_write_puts_bytes_on_queue_and_advances_offset():
 
 
 def test_stream_from_worker_yields_chunks_until_sentinel():
-    """Worker puts bytes on the queue; sentinel ``None`` terminates the stream."""
 
     def worker(q):
         q.put(b"chunk1")
@@ -2611,7 +2532,6 @@ def test_stream_from_worker_yields_chunks_until_sentinel():
 
 
 def test_stream_from_worker_propagates_context_to_thread():
-    """Telemetry context is copied into the worker thread."""
     test_var: contextvars.ContextVar = contextvars.ContextVar("test_var", default="default")
     test_var.set("from_request")
     captured: dict = {}
@@ -2626,7 +2546,6 @@ def test_stream_from_worker_propagates_context_to_thread():
 
 
 def test_stream_from_worker_disconnect_closes_worker_thread():
-    """When a streaming client disconnects, background thread receives ClientDisconnected and exits."""
     thread_failed = []
     thread_success = []
 
@@ -2647,14 +2566,12 @@ def test_stream_from_worker_disconnect_closes_worker_thread():
 
 
 def test_get_dir_size_returns_zero_for_missing_or_unreadable_path(tmp_path):
-    """Non-existent path or scandir PermissionError returns 0 instead of raising."""
     assert _get_dir_size(str(tmp_path / "does_not_exist")) == 0
     with patch("os.scandir", side_effect=PermissionError("denied")):
         assert _get_dir_size(str(tmp_path)) == 0
 
 
 def test_get_dir_size_sums_recursively_across_subdirs(tmp_path):
-    """Recursive walk sums file sizes across nested subdirs."""
     (tmp_path / "a.txt").write_bytes(b"x" * 100)
     sub = tmp_path / "sub" / "deeper"
     sub.mkdir(parents=True)
@@ -2662,11 +2579,7 @@ def test_get_dir_size_sums_recursively_across_subdirs(tmp_path):
     assert _get_dir_size(str(tmp_path)) == 350
 
 
-# ── GET /admin/usage-log/export ───────────────────────────────────────────
-
-
 def test_usage_log_export_returns_csv_attachment_with_correct_filename(client):
-    """Export streams CSV with the documented ``usage_log.csv`` filename."""
     with patch("backend.core.metadata.iter_usage_logs_chunks", return_value=iter([[_make_usage_row()]])):
         resp = client.get("/api/admin/usage-log/export", headers=SVC_HEADERS)
 
@@ -2676,7 +2589,6 @@ def test_usage_log_export_returns_csv_attachment_with_correct_filename(client):
 
 
 def test_usage_log_export_includes_header_row_and_data_rows(client):
-    """CSV starts with the 10-column header row, then per-row data."""
     fake_rows = [
         _make_usage_row(
             operation_class="Class B",
@@ -2709,7 +2621,6 @@ def test_usage_log_export_includes_header_row_and_data_rows(client):
 
 
 def test_usage_log_export_returns_just_header_when_no_rows(client):
-    """No rows in the time range → CSV with just the header."""
     with patch("backend.core.metadata.iter_usage_logs_chunks", return_value=iter([])):
         resp = client.get("/api/admin/usage-log/export", headers=SVC_HEADERS)
 
@@ -2718,7 +2629,6 @@ def test_usage_log_export_returns_just_header_when_no_rows(client):
 
 
 def test_usage_log_export_escapes_formula_triggers_with_leading_whitespace(client):
-    """Whitespace-prefixed formula triggers (=, +, -, @) get a defensive ``'`` prefix."""
     fake_rows = [_make_usage_row(url=" =cmd|' /C calc.exe'!A0", bytes_=100, duration_ms=1.0, process_context="cron")]
     with patch("backend.core.metadata.iter_usage_logs_chunks", return_value=iter([fake_rows])):
         resp = client.get("/api/admin/usage-log/export", headers=SVC_HEADERS)
@@ -2731,7 +2641,6 @@ def test_usage_log_export_escapes_formula_triggers_with_leading_whitespace(clien
 
 
 def test_usage_log_export_passes_filter_params_to_metadata_db(client):
-    """``usage_type``, ``process_context``, ``operation_type`` query params flow into metadata_db."""
     capture = {}
 
     def fake_iter_chunks(**kwargs):
@@ -2751,7 +2660,6 @@ def test_usage_log_export_passes_filter_params_to_metadata_db(client):
 
 
 def test_usage_log_export_caps_at_max_rows_across_5k_chunks(client):
-    """Pin (a) max_rows + chunk_size kwargs reach the helper, (b) streaming loop emits all yielded rows."""
     captured_kwargs: dict = {}
 
     def make_row(i: int) -> dict:
@@ -2781,12 +2689,8 @@ def test_usage_log_export_caps_at_max_rows_across_5k_chunks(client):
 
 
 def test_usage_log_export_rejects_max_rows_above_ceiling(client):
-    """The le=1_000_000 upper bound returns 422 before the handler runs."""
     resp = client.get("/api/admin/usage-log/export", headers=SVC_HEADERS, params={"max_rows": 5_000_000})
     assert resp.status_code == 422
-
-
-# ── _fetch_file_to_zip helper ─────────────────────────────────────────────
 
 
 def _run_fetch_file_to_zip(*, src: dict, cdn_url: str, urlopen_side_effect=None, fos_side_effect=None):
@@ -2819,7 +2723,6 @@ def _run_fetch_file_to_zip(*, src: dict, cdn_url: str, urlopen_side_effect=None,
 
 
 def test_fetch_file_to_zip_uses_cdn_first_and_adds_secret_header():
-    """When cdn URL + cdn_secret are set, fetch via HTTP from CDN with ``x-fastly-key`` and skip FOS."""
     ok, mock_open, fos_client = _run_fetch_file_to_zip(
         src={"bucket": "b", "cdn_secret": "my-secret"}, cdn_url="https://cdn.global.ssl.fastly.net"
     )
@@ -2840,16 +2743,12 @@ def test_fetch_file_to_zip_uses_cdn_first_and_adds_secret_header():
 def test_fetch_file_to_zip_fallback_and_failure_matrix(
     cdn_url: str, urlopen_err, fos_err, expected_ok: bool, expect_urlopen: bool, expect_fos: bool
 ):
-    """Covers CDN failure → FOS fallback, direct FOS when no CDN, and False when both fail."""
     ok, mock_open, fos_client = _run_fetch_file_to_zip(
         src={"bucket": "b"}, cdn_url=cdn_url, urlopen_side_effect=urlopen_err, fos_side_effect=fos_err
     )
     assert ok is expected_ok
     assert mock_open.called is expect_urlopen
     assert fos_client.get_object.called is expect_fos
-
-
-# ── GET /download-folder (zip streaming) ─────────────────────────────────
 
 
 @pytest.mark.parametrize(
@@ -2862,7 +2761,6 @@ def test_fetch_file_to_zip_fallback_and_failure_matrix(
 def test_download_folder_returns_zip_with_expected_filename(
     client, test_service_source, prefix: str, expected_filename: str
 ):
-    """Response is a zip stream with ``Content-Disposition: attachment`` naming folder or root."""
     fake_client = MagicMock()
     fake_client.get_paginator.return_value = _fake_paginator_with_pages([])
 
@@ -2879,7 +2777,6 @@ def test_download_folder_returns_zip_with_expected_filename(
 
 
 def test_download_folder_invokes_fetch_for_each_listed_object():
-    """Each non-directory key from the paginator triggers one ``_fetch_file_to_zip`` call."""
     src_with_bucket = {"name": "test_service", "service_id": "tsid", "bucket": "my-bucket"}
     fake_pages = [
         {"Contents": [{"Key": "raw/sub/a.parquet"}, {"Key": "raw/sub/b.parquet"}, {"Key": "raw/sub/"}]},
@@ -2908,11 +2805,7 @@ def test_download_folder_invokes_fetch_for_each_listed_object():
     assert "raw/sub/" not in fetch_calls
 
 
-# ── GET /sync-status ─────────────────────────────────────────────────────
-
-
 def test_sync_status_returns_configured_false_when_no_source():
-    """No matching source → response with ``configured=False``."""
     app.dependency_overrides[get_service_id] = lambda: "ghost"
     try:
         with patch("backend.core.fos_client.get_source_for_service", return_value=None):
@@ -2926,7 +2819,6 @@ def test_sync_status_returns_configured_false_when_no_source():
 
 
 def test_sync_status_returns_status_and_ngwaf(client, test_service_source):
-    """Happy path: response includes status fields and ``ngwaf_workspace_id``."""
     src = {
         "name": "test_service",
         "service_id": "test-service-id",
@@ -2951,7 +2843,6 @@ def test_sync_status_returns_status_and_ngwaf(client, test_service_source):
 
 
 def test_sync_status_marks_busy_when_active_run_exists(client, test_service_source):
-    """If ``get_latest_progress_for_service`` returns a run, set ``busy=True`` and include ``active_run``."""
     src = {
         "name": "test_service",
         "service_id": "test-service-id",
@@ -2976,7 +2867,6 @@ def test_sync_status_marks_busy_when_active_run_exists(client, test_service_sour
 
 
 def test_sync_status_error_responses(client, test_service_source):
-    """Unexpected RuntimeError → 500 with error_id and no path leak."""
     src = {"name": "test_service", "service_id": "test-service-id"}
     with (
         patch("backend.core.fos_client.get_source_for_service", return_value=src),

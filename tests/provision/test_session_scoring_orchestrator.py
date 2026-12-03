@@ -1,5 +1,3 @@
-"""Tests for backend.provision.session_scoring_orchestrator, call order, CMCD fields, and config merge."""
-
 from __future__ import annotations
 
 import hashlib
@@ -111,7 +109,6 @@ def _scoring_meta_full() -> dict:
     }
 
 
-# ── Custom Fields & Removal Helpers ──
 @pytest.mark.usefixtures("_no_local_config_writes")
 def test_scoring_custom_fields_and_removal_helpers():
     cfg = {"log_fields": {"custom_fields": [{"name": "user_id", "collection_stage": "edge", "enabled": True}]}}
@@ -127,7 +124,6 @@ def test_scoring_custom_fields_and_removal_helpers():
     sso._remove_scoring_custom_fields(empty_cfg)
     assert empty_cfg == {}
 
-    # Backend 404 vs 500
     with patch.object(sso, "fastly", MagicMock(side_effect=RuntimeError("404 Not Found"))):
         sso._remove_scoring_backend(LOG_SVC, 200, TOKEN)
     with (
@@ -136,7 +132,6 @@ def test_scoring_custom_fields_and_removal_helpers():
     ):
         sso._remove_scoring_backend(LOG_SVC, 200, TOKEN)
 
-    # Snippets skips absent and tolerates 404
     for del_err in (None, RuntimeError("404 Not Found")):
 
         def _snip_se(method, path, *_a, _err=del_err, **_kw):
@@ -153,7 +148,6 @@ def test_scoring_custom_fields_and_removal_helpers():
         assert len(deletes) == 1 and SCORING_RECV_NAME.replace(" ", "%20") in deletes[0].args[1]
 
 
-# ── Enable / Disable / Teardown / Matrix / Wasm ──
 @pytest.mark.usefixtures("_no_local_config_writes")
 def test_enable_scoring_stages_identity_and_overrides():
     a = sso.scorer_vcl_fingerprint(LOG_SVC)
@@ -204,7 +198,6 @@ def test_enable_scoring_stages_identity_and_overrides():
     assert final_cfg["scoring"]["deployed_vcl_sha"] == a == sso.shipped_scorer_identity(LOG_SVC)["vcl_sha"]
     assert final_cfg["scoring"]["exclude_url_regex"] == DEFAULT_ASSET_EXT_REGEX
 
-    # Re-enable preserves operator overrides & reuses active version when reconciler reports no change
     cfg_reenable = {
         "service_id": LOG_SVC,
         "log_period": 60,
@@ -283,7 +276,6 @@ def test_enable_scoring_secret_healing_status_cb_and_rollback():
         for needle in ("enabling", "cloning", "snippets", "log format", "validating", "activating", "done"):
             assert needle in joined
 
-    # Missing keys_store_id aborts
     meta_no_store = _scoring_meta(with_secret=False)
     meta_no_store.pop("scoring_keys_store_id")
     svcconfig.save_config(
@@ -303,7 +295,6 @@ def test_enable_scoring_secret_healing_status_cb_and_rollback():
     ):
         sso.enable_scoring(LOG_SVC, TOKEN)
 
-    # Rollback on validation failure
     fm_rb = _happy_path_fastly_mock()
     created_meta = _scoring_meta()
     created_meta["created_resources"] = {
@@ -341,7 +332,6 @@ def test_enable_scoring_secret_healing_status_cb_and_rollback():
 
 @pytest.mark.usefixtures("_no_local_config_writes")
 def test_disable_and_teardown_scoring():
-    # No-op when not enabled
     fm_noop = MagicMock()
     with (
         patch.object(
@@ -355,7 +345,6 @@ def test_disable_and_teardown_scoring():
     fm_noop.assert_not_called()
     del_noop.assert_not_called()
 
-    # Full teardown when enabled
     cfg = {
         "service_id": LOG_SVC,
         "log_period": 60,
@@ -419,7 +408,6 @@ def test_disable_and_teardown_scoring():
     persisted = svcconfig.load_config(LOG_SVC) or {}
     assert "scoring" not in persisted and [cf["name"] for cf in persisted["log_fields"]["custom_fields"]] == ["user_id"]
 
-    # Teardown resources strips VCL then deletes, and still deletes if version probe 503s
     order = []
 
     def _td_se(method, path, *_a, **_k):
@@ -460,7 +448,6 @@ def test_tenant_matrix_and_wasm_deploy(tmp_path, monkeypatch):
     monkeypatch.setattr(sso, "_MATRIX_PATH", fake_root)
     fake_root.write_text('{"vocab_size": 99, "version": "leaked"}')
 
-    # Nothing trained / empty vocab -> None & no KV write
     raw_calls = []
     for fos_val in (None, {"vocab_size": 0}):
         with (
@@ -471,14 +458,12 @@ def test_tenant_matrix_and_wasm_deploy(tmp_path, monkeypatch):
             sso._write_matrix_to_kv("MATRIX_STORE", LOG_SVC, TOKEN)
     assert raw_calls == []
 
-    # Fetches from FOS when local missing
     with patch(
         "backend.core.metadata.base.fetch_matrix_from_fos", return_value={"vocab_size": 11, "version": "fos-1"}
     ) as mf:
         resolved = sso._resolve_tenant_matrix_for_deploy(LOG_SVC)
     assert resolved == sso._tenant_matrix_path(LOG_SVC) and mf.call_count == 1
 
-    # Local wins without FOS round-trip & writes KV
     resolved.write_text(json.dumps({"vocab_size": 5, "version": "tenant-only"}))
     with patch("backend.core.metadata.base.fetch_matrix_from_fos") as mf2:
         assert sso._resolve_tenant_matrix_for_deploy(LOG_SVC) == resolved
@@ -494,7 +479,6 @@ def test_tenant_matrix_and_wasm_deploy(tmp_path, monkeypatch):
         )
     ]
 
-    # Missing wasm package raises
     monkeypatch.setattr(sso, "_SCORER_PACKAGE", tmp_path / "missing.tar.gz")
     with (
         patch.object(sso, "fastly"),
@@ -503,7 +487,6 @@ def test_tenant_matrix_and_wasm_deploy(tmp_path, monkeypatch):
     ):
         sso._deploy_wasm_package(SCORE_SVC, "MATRIX_STORE", TOKEN)
 
-    # Deploy wasm upload vs skip when unchanged
     pkg = tmp_path / "session-scorer.tar.gz"
     pkg.write_bytes(b"FAKEWASMPKG")
     sha = hashlib.sha256(b"FAKEWASMPKG").hexdigest()
@@ -535,7 +518,6 @@ def test_tenant_matrix_and_wasm_deploy(tmp_path, monkeypatch):
         raw_w.assert_not_called()
 
 
-# ── Update Regex & Enforce Status Code ──
 def _seed_scoring_svc(
     *,
     enabled: bool = True,
@@ -578,17 +560,14 @@ def _seed_scoring_svc(
     ],
 )
 def test_update_scoring_settings_matrix(fn, arg_name, custom_val, reset_val, res_key, default_val):
-    # No config -> raises
     svcconfig.delete_config(LOG_SVC)
     with pytest.raises(RuntimeError, match=r"No (?:service )?config found"):
         fn(LOG_SVC, TOKEN, **{arg_name: custom_val})
 
-    # Not enabled -> raises
     _seed_scoring_svc(enabled=False)
     with pytest.raises(RuntimeError, match="not enabled"):
         fn(LOG_SVC, TOKEN, **{arg_name: custom_val})
 
-    # Happy path without and with request_secret
     _seed_scoring_svc(enabled=True)
     fm = _make_clone_snippet_fastly_mock(active_version=300)
     with (
@@ -599,7 +578,6 @@ def test_update_scoring_settings_matrix(fn, arg_name, custom_val, reset_val, res
         res = fn(LOG_SVC, TOKEN, **{arg_name: custom_val})
     assert (res["logging_service_active_version"], res["is_default"], res[res_key]) == (301, False, custom_val)
 
-    # Reset to default
     _seed_scoring_svc(
         enabled=True,
         scoring_extra={
@@ -616,7 +594,6 @@ def test_update_scoring_settings_matrix(fn, arg_name, custom_val, reset_val, res
         res_def = fn(LOG_SVC, TOKEN, **{arg_name: reset_val})
     assert (res_def["is_default"], res_def[res_key]) == (True, default_val)
 
-    # Validate failure leaves version 300 active (301 never activated) and rolls back config snapshot
     _seed_scoring_svc(enabled=True, scoring_extra={"exclude_url_regex": r"^/orig$"})
     fm_fail = _make_clone_snippet_fastly_mock(active_version=300, validate_ok=False)
     with (
@@ -645,7 +622,6 @@ def test_update_recv_exclusion_regex_raises_when_no_active_version():
         sso.update_recv_exclusion_regex(LOG_SVC, TOKEN, new_regex="^/$")
 
 
-# ── Call Order Tests ──
 def _order(calls: list[tuple[str, str]]) -> list[str]:
     out: list[str] = []
     for method, path in calls:
@@ -851,7 +827,6 @@ def test_wasm_deploy_call_order(tmp_path):
     assert not any(p.endswith("/validate") for _, p in calls)
     assert fake.kwargs_for(lambda m, p: p.endswith("/version/6/activate")) == [{"token": TOKEN, "expect_empty": True}]
 
-    # Clones highest version
     class _Versions(_Fastly):
         def __call__(self, method, path, body=None, **kwargs):
             if method == "GET" and path.endswith("/version"):
@@ -864,13 +839,11 @@ def test_wasm_deploy_call_order(tmp_path):
     _run_w(fake_v)
     assert ("PUT", f"/service/{SCORE_SVC}/version/9/clone") in fake_v.calls
 
-    # Upload failure leaves draft unactivated
     fake_up_fail = _Fastly(active=5, clone_number=6)
     with pytest.raises(RuntimeError, match="upload failed"):
         _run_w(fake_up_fail, raw=MagicMock(side_effect=RuntimeError("upload failed")))
     assert not any(p.endswith("/activate") for _, p in fake_up_fail.calls)
 
-    # Without matrix store skips resource link
     fake_no_mtx = _Fastly(active=5, clone_number=6)
     _run_w(fake_no_mtx, matrix_store="")
     assert not any(p.endswith("/resource") for _, p in fake_no_mtx.calls)
@@ -911,7 +884,6 @@ def test_remove_endpoint_call_order(caplog):
     assert any("rollback activation of version 10 failed" in r.getMessage() for r in caplog.records)
 
 
-# ── CDN Service, Logging Endpoint & Config Merge ──
 def test_ensure_cdn_service_and_redeploy_cdn_vcl():
     with (
         patch("backend.provision.declarative.reconciler.reconcile_cdn_service_state") as mock_rec,
@@ -964,7 +936,6 @@ def test_update_logging_endpoint_config_merge():
             return_value=ReconciliationResult(service_id=_MERGE_SID, activated_version=11, changes_applied=["fmt"]),
         ) as rec,
     ):
-        # Missing config raises before any Fastly call
         with pytest.raises(RuntimeError, match="not found|empty"):
             list(fastly_api.update_logging_endpoint({"logging_service_id": _MERGE_SID, "log_period": 60}, "tok"))
         rl.assert_not_called()
@@ -1091,7 +1062,6 @@ def test_write_service_config_merges_and_preserves_state():
     assert (saved3["rum"]["cid_salt"], saved3["rum"]["enabled"]) == (salt, True)
 
 
-# ── CMCD & System Custom Fields Reconciliation ──
 def test_cmcd_and_system_custom_fields_reconciliation():
     assert system_feature_flags({}) == (False, False)
     assert system_feature_flags({"cmcd": None, "scoring": None}) == (False, False)
@@ -1148,7 +1118,6 @@ def test_cmcd_and_system_custom_fields_reconciliation():
     assert _names(cfg3["log_fields"]["custom_fields"]) == {"my_custom"}
 
 
-# ── Session Scoring Config Merge & Lock Hygiene ──
 _META_MERGE = {
     "scoring_service_id": "ScoringSvcZ",
     "scoring_service_name": f"Session Scoring Service for {_MERGE_SID}",
@@ -1242,7 +1211,6 @@ def test_session_scoring_config_merge_and_lock_release():
     )
     assert (set(_SCORING_FIELD_NAMES) | {"my_custom"}) <= fnames
 
-    # Operator regex change mid-deploy preserved
     with (
         patch.object(sso, "ensure_scoring_service", return_value=dict(_META_MERGE)),
         patch.object(
@@ -1332,7 +1300,6 @@ def test_session_scoring_config_merge_and_lock_release():
     saved_dis = _persisted()
     assert "scoring" not in saved_dis and saved_dis["vcl_key"] == "kept" and saved_dis["compute_key"] == "kept"
 
-    # Updates refuse and write nothing when scoring is disabled
     before = _persisted()
     for call in (
         lambda: sso.update_recv_exclusion_regex(_MERGE_SID, TOKEN, new_regex="x"),
@@ -1343,9 +1310,6 @@ def test_session_scoring_config_merge_and_lock_release():
     assert _persisted() == before
 
 
-# ── Merged from tests/provision/test_provision_cli.py ──
-
-# ── Merged from tests/test_provision_cli.py ──
 runner = CliRunner()
 
 SUBCOMMANDS = (
@@ -1359,8 +1323,6 @@ SUBCOMMANDS = (
 
 
 def test_top_level_help_lists_all_subcommands():
-    """``--help`` enumerates every subcommand — losing one usually
-    means it was un-registered."""
     result = runner.invoke(app, ["--help"])
     assert result.exit_code == 0
     for sub in SUBCOMMANDS:
@@ -1368,16 +1330,12 @@ def test_top_level_help_lists_all_subcommands():
 
 
 def test_no_args_prints_help_and_exits_nonzero():
-    """``no_args_is_help=True`` → bare invocation prints help with
-    non-zero exit, so shell-script misuse surfaces."""
     result = runner.invoke(app, [])
     assert result.exit_code != 0
     assert "provision" in result.output
 
 
 def test_each_subcommand_has_working_help():
-    """Each subcommand's ``--help`` panel renders — guards against
-    typos in option/docstring definitions."""
     for sub in SUBCOMMANDS:
         result = runner.invoke(app, [sub, "--help"])
         assert result.exit_code == 0, f"--help for {sub!r} failed: {result.output}"
@@ -1385,8 +1343,6 @@ def test_each_subcommand_has_working_help():
 
 @patch("backend.provision.orchestrator.provision", return_value=[])
 def test_provision_parses_edge_only_true_and_invokes_wizard(mock_provision):
-    """``--edge-only`` arrives at wizard as ``True`` — typer's
-    Optional[bool] toggle is the trickiest part of the surface."""
     with patch("backend.provision.cli.wizard") as mock_wizard:
         result = runner.invoke(app, ["provision", "--yes", "--token", "t", "--service-id", "s", "--edge-only"])
     assert result.exit_code == 0, result.output
@@ -1399,7 +1355,6 @@ def test_provision_parses_edge_only_true_and_invokes_wizard(mock_provision):
 
 @patch("backend.provision.orchestrator.provision", return_value=[])
 def test_provision_parses_no_edge_only_as_false(mock_provision):
-    """``--no-edge-only`` half of the toggle arrives as ``False``."""
     with patch("backend.provision.cli.wizard") as mock_wizard:
         result = runner.invoke(app, ["provision", "--yes", "--service-id", "s", "--no-edge-only"])
     assert result.exit_code == 0, result.output
@@ -1408,8 +1363,6 @@ def test_provision_parses_no_edge_only_as_false(mock_provision):
 
 @patch("backend.provision.orchestrator.provision", return_value=[])
 def test_provision_edge_only_default_is_none(mock_provision):
-    """When NEITHER flag is supplied, wizard sees ``None`` so its own
-    default-resolution (yes→True, interactive→prompt) can run."""
     with patch("backend.provision.cli.wizard") as mock_wizard:
         runner.invoke(app, ["provision", "--yes", "--service-id", "s"])
     assert mock_wizard.call_args.args[0].edge_only is None
@@ -1417,8 +1370,6 @@ def test_provision_edge_only_default_is_none(mock_provision):
 
 @patch("backend.provision.orchestrator.provision", return_value=[])
 def test_provision_collects_repeated_enable_group_into_list(mock_provision):
-    """Repeated ``--enable-group`` accumulates — collapsing would
-    silently drop all but the last admin-supplied group."""
     with patch("backend.provision.cli.wizard") as mock_wizard:
         result = runner.invoke(
             app,
@@ -1443,8 +1394,6 @@ def test_provision_collects_repeated_enable_group_into_list(mock_provision):
 
 @patch("backend.provision.orchestrator.provision", return_value=[])
 def test_provision_applies_documented_default_values(mock_provision):
-    """Defaults match the docker-compose-relied-upon contract:
-    log_retention_days=30, disable_*=False."""
     with patch("backend.provision.cli.wizard") as mock_wizard:
         runner.invoke(app, ["provision", "--yes", "--service-id", "s"])
     args = mock_wizard.call_args.args[0]
@@ -1454,15 +1403,11 @@ def test_provision_applies_documented_default_values(mock_provision):
 
 
 def test_provision_rejects_out_of_range_sample_rate():
-    """``--sample-rate`` is min=1, max=100 at the typer layer so the
-    error points at the right flag (not the wizard's defence clamp)."""
     result = runner.invoke(app, ["provision", "--yes", "--service-id", "s", "--sample-rate", "500"])
     assert result.exit_code != 0
 
 
 def test_teardown_propagates_no_remove_flags_to_handler():
-    """``--no-remove-*`` flags arrive True — dropping any one silently
-    widens the teardown blast radius."""
     with patch("backend.provision.cli.handle_teardown") as mock_handler:
         result = runner.invoke(
             app,
@@ -1485,8 +1430,6 @@ def test_teardown_propagates_no_remove_flags_to_handler():
 
 
 def test_teardown_remove_data_default_is_false():
-    """``--remove-data`` is opt-in — default True would auto-delete
-    the local metadata/cache on every teardown."""
     with patch("backend.provision.cli.handle_teardown") as mock_handler:
         runner.invoke(app, ["teardown", "--yes", "--token", "t"])
     args = mock_handler.call_args.args[0]
@@ -1497,8 +1440,6 @@ def test_teardown_remove_data_default_is_false():
 
 
 def test_update_logs_parses_dry_run_and_list_flags():
-    """``--dry-run`` + repeated group flags arrive intact — the
-    preset-swap merge-guard handler test fires these exact flags."""
     with patch("backend.provision.cli.handle_update_logs") as mock_handler:
         result = runner.invoke(
             app,
@@ -1525,7 +1466,6 @@ def test_update_logs_parses_dry_run_and_list_flags():
 
 
 def test_update_cdn_parses_service_and_token():
-    """Simplest dispatcher — the two flags must still reach the handler."""
     with patch("backend.provision.cli.handle_update_cdn") as mock_handler:
         result = runner.invoke(app, ["update-cdn", "--service-id", "svc", "--token", "tok"])
     assert result.exit_code == 0, result.output
@@ -1535,8 +1475,6 @@ def test_update_cdn_parses_service_and_token():
 
 
 def test_list_groups_runs_without_service_id():
-    """No ``--service-id`` succeeds — list-groups is sometimes the
-    FIRST command an admin runs (no services yet)."""
     with patch("backend.provision.cli.handle_list_groups") as mock_handler:
         result = runner.invoke(app, ["list-groups"])
     assert result.exit_code == 0, result.output
@@ -1544,8 +1482,6 @@ def test_list_groups_runs_without_service_id():
 
 
 def test_list_fields_takes_no_args_and_runs():
-    """``list-fields`` is argument-free — guards against adding a
-    required option that breaks the catalog diagnostic."""
     with patch("backend.provision.cli.handle_list_fields") as mock_handler:
         result = runner.invoke(app, ["list-fields"])
     assert result.exit_code == 0, result.output
@@ -1553,25 +1489,21 @@ def test_list_fields_takes_no_args_and_runs():
 
 
 def test_unknown_subcommand_exits_nonzero():
-    """Typo in subcommand → non-zero exit (shell scripts key on it)."""
     assert runner.invoke(app, ["nonexistent-subcommand"]).exit_code != 0
 
 
 def test_unknown_flag_on_provision_exits_nonzero():
-    """Unknown flag on a real subcommand exits non-zero (typer
-    default) — silently ignoring would mask renamed-flag migrations."""
     result = runner.invoke(app, ["provision", "--yes", "--service-id", "s", "--this-flag-does-not-exist"])
     assert result.exit_code != 0
 
 
-# ── Merged from tests/test_provision_cli_handlers.py ──
 def _args(**overrides):
     """argparse.Namespace stand-in with the union of all CLI flags
     pre-populated to safe defaults — every handler reads ``getattr(args, X)``
     so missing attrs would AttributeError. The wizard takes the most
     flags, so default everything it inspects to None."""
     defaults = {
-        "yes": True,  # non-interactive
+        "yes": True,
         "token": None,
         "service_id": None,
         "endpoint_name": None,
@@ -1609,7 +1541,6 @@ def test_handle_list_groups_prints_table_with_enabled_column(capsys):
     cli.handle_list_groups(_args())
     out = capsys.readouterr().out
     assert "Group" in out and "Enabled" in out and "Bytes" in out
-    # "(core)" row always present (group=None)
     assert "(core)" in out
 
 
@@ -1621,7 +1552,6 @@ def test_handle_list_groups_reads_existing_service_config(capsys):
     with patch("backend.config.load_config", return_value=fake_cfg):
         cli.handle_list_groups(_args(service_id="svc-123"))
     out = capsys.readouterr().out
-    # Just verify it didn't crash and rendered output
     assert "(core)" in out
 
 
@@ -1631,13 +1561,10 @@ def test_handle_list_fields_prints_field_catalog(capsys):
     cli.handle_list_fields(_args())
     out = capsys.readouterr().out
     assert "Field" in out and "Group" in out and "Type" in out
-    # At least one core field always present
     assert "client.ip" in out or "timestamp" in out or "method" in out
 
 
 def test_handle_teardown_fails_when_no_service_config(capsys):
-    """Without a service config, the handler can't know what to delete —
-    must exit non-zero, not silently no-op."""
     with patch("backend.config.list_service_ids", return_value=[]):
         with pytest.raises(SystemExit) as exc:
             cli.handle_teardown(_args())
@@ -1645,8 +1572,6 @@ def test_handle_teardown_fails_when_no_service_config(capsys):
 
 
 def test_handle_teardown_does_not_adopt_orphan_bucket_without_config(capsys):
-    """Even if a bucket attr is present on args, teardown without a service
-    config must fail closed instead of adopting/deleting an unowned bucket."""
     with (
         patch("backend.config.list_service_ids", return_value=[]),
         patch("backend.provision.cli.perform_teardown") as mock_td,
@@ -1659,9 +1584,6 @@ def test_handle_teardown_does_not_adopt_orphan_bucket_without_config(capsys):
 
 def test_handle_teardown_loads_state_from_service_config(monkeypatch):
     monkeypatch.delenv("FASTLY_API_KEY", raising=False)
-    """When the service config exists, teardown state pulls the bucket,
-    region, keys, endpoint name etc. from there. Pinned because losing
-    this would force admins to re-supply every flag."""
     fake_cfg = {
         "fos_bucket": "my-bucket",
         "fos_region": "us-east-1",
@@ -1693,7 +1615,6 @@ def test_handle_teardown_loads_state_from_service_config(monkeypatch):
     assert state["endpoint_name"] == "MyEndpoint"
     assert state["cdn_service_id"] == "cdn1"
     assert token == "tok"
-    # All remove_* flags default to True
     assert opts == {"remove_logging": True, "remove_cdn": True, "remove_bucket": True, "remove_scoring": True}
 
 
@@ -1820,7 +1741,6 @@ def test_handle_update_logs_dry_run_prints_format_and_returns(capsys):
     ):
         cli.handle_update_logs(_args(service_id="svc", dry_run=True))
     assert "EXPECTED_LOG_FORMAT" in capsys.readouterr().out
-    # Crucially, the Fastly push must NOT have been called
     mock_update.assert_not_called()
 
 
@@ -1897,8 +1817,6 @@ def test_handle_update_logs_preserves_scoring_custom_fields_on_preset_swap():
         patch("backend.provision.cli.update_logging_endpoint", side_effect=_record_update),
         patch("backend.core.log_fields.format_hash", return_value="h"),
     ):
-        # --preset triggers the rebuild path; without the merge guard,
-        # the persisted cfg's custom_fields would be empty.
         cli.handle_update_logs(_args(service_id="svc", preset="standard"))
 
     from backend.provision.session_scoring_orchestrator import _SCORING_FIELD_NAMES
@@ -1962,7 +1880,6 @@ def test_handle_update_cdn_uses_cdn_service_id_from_provisioning():
         ),
     ):
         cli.handle_update_cdn(_args(service_id="svc"))
-    # Detection inconclusive (None) → fall back to the persisted flag (True).
     assert redeploy_calls == [("cdn-target", "tok", True)]
 
 
@@ -1986,14 +1903,11 @@ def test_handle_update_cdn_falls_back_to_find_by_name():
         patch("backend.provision.cli.redeploy_cdn_vcl", return_value=7) as mock_redeploy,
     ):
         cli.handle_update_cdn(_args(service_id="svc"))
-    # The fallback ID must reach redeploy_cdn_vcl
     args_used, kwargs_used = mock_redeploy.call_args
     assert args_used[0] == "found-cdn-id"
 
 
 def test_handle_update_cdn_fails_when_cdn_lookup_returns_none():
-    """find_service_by_name → None → exit 1 (rather than passing
-    None as the service ID, which would 404 the API)."""
     with (
         patch("backend.config.list_service_ids", return_value=["svc"]),
         patch(
@@ -2023,15 +1937,11 @@ def test_handle_update_cdn_exits_1_on_redeploy_exception():
 
 
 def test_handle_update_cdn_reprobes_persists_and_applies_new_entitlement():
-    """A customer who LOST edge rate limiting (or never had it) is detected on
-    redeploy: the refreshed flag is persisted via save_config AND passed to
-    redeploy_cdn_vcl so the CDN deploys without ratecounters."""
     saved = []
     redeploy_calls = []
     cfg = {
         "service_id": "svc",
         "fastly_api_key": "tok",
-        # persisted flag says True, but the account no longer has the feature.
         "provisioning": {"cdn_service_id": "cdn", "rate_limiting": True},
     }
     with (
@@ -2046,15 +1956,12 @@ def test_handle_update_cdn_reprobes_persists_and_applies_new_entitlement():
     ):
         cli.handle_update_cdn(_args(service_id="svc"))
 
-    # Refreshed flag persisted under provisioning.rate_limiting...
     assert saved and saved[0][0] == "svc"
     assert saved[0][1]["provisioning"]["rate_limiting"] is False
-    # ...and the deploy uses the freshly-detected value, not the stale True.
     assert redeploy_calls == [False]
 
 
 def test_handle_update_cdn_does_not_persist_when_flag_unchanged():
-    """Detection matches the persisted flag → no redundant save_config write."""
     saved = []
     cfg = {
         "service_id": "svc",
@@ -2084,7 +1991,6 @@ def test_wizard_yes_mode_builds_complete_config_with_defaults():
     ):
         cfg = cli.wizard(_args(token="tok", service_id="svc-1"))
 
-    # Spot-check the canonical keys the orchestrator expects
     assert cfg["admin_token"] == "tok"
     assert cfg["logging_service_id"] == "svc-1"
     assert cfg["service_name"] == "Customer Service"
@@ -2115,9 +2021,6 @@ def test_wizard_exits_1_when_log_format_validation_fails(capsys):
 
 
 def test_wizard_sanitises_service_id_for_bucket_name():
-    """Default bucket name is an opaque S3-safe CSPRNG identifier,
-    never deriving from ``service_id`` and containing no invalid chars
-    (``_``, ``.``, uppercase) that would fail at ``CreateBucket`` time."""
     with (
         patch("backend.provision.cli.validate_log_format", return_value=[]),
         patch("backend.provision.cli.fastly", return_value={"name": "x"}),
@@ -2129,7 +2032,6 @@ def test_wizard_sanitises_service_id_for_bucket_name():
     assert "my" not in bucket.lower() or len(bucket) == 28
     assert "service" not in bucket.lower()
     assert "123" not in bucket or len(bucket) == 28
-    # No invalid bucket-name chars leak through
     assert "_" not in bucket
     assert "." not in bucket
     assert bucket == bucket.lower()
@@ -2164,7 +2066,6 @@ def test_wizard_disable_delete_after_overrides_yes_default():
 
 
 def test_wizard_disable_cron_flags_propagate_to_config():
-    """Cron sync defaults to enabled; the ``--disable-cron-sync`` flag flips it off."""
     with (
         patch("backend.provision.cli.validate_log_format", return_value=[]),
         patch("backend.provision.cli.fastly", return_value={"name": "x"}),
@@ -2192,9 +2093,7 @@ def test_wizard_passes_log_fields_args_through_to_builder():
                 disable_field=["client.geo.region"],
             ),
         )
-    # The L group was added on top of the standard preset
     assert "L" in cfg["log_fields"]["groups"]
-    # The disable_field override surfaces as False
     assert cfg["log_fields"]["field_overrides"].get("client.geo.region") is False
 
 
@@ -2209,12 +2108,10 @@ def test_wizard_confirmation_no_exits_silently(monkeypatch):
     with (
         patch("backend.provision.cli.validate_log_format", return_value=[]),
         patch("backend.provision.cli.fastly", return_value={"name": "x"}),
-        # All interactive prompts → defaults
         patch(
             "backend.provision.cli.ask", side_effect=lambda *a, **k: a[1] if len(a) > 1 else (k.get("default") or "")
         ),
         patch("backend.provision.cli.ask_int", side_effect=lambda *a, **k: 100),
-        # ask_yes returns True for "edge_only", "delete_after"; False for "Proceed?"
         patch("backend.provision.cli.ask_yes", side_effect=[True, True, False]),
     ):
         with pytest.raises(SystemExit) as exc:
@@ -2247,7 +2144,7 @@ def test_handle_teardown_prompts_for_token_when_not_in_env_or_config():
     stored fastly_api_key — prompt for it interactively. Pinned
     because losing this would exit 1 immediately even when the
     user could supply the token at runtime."""
-    fake_cfg = {"fos_bucket": "b", "provisioning": {}}  # no fastly_api_key
+    fake_cfg = {"fos_bucket": "b", "provisioning": {}}
 
     with (
         patch("backend.config.list_service_ids", return_value=["svc-1"]),
@@ -2257,7 +2154,6 @@ def test_handle_teardown_prompts_for_token_when_not_in_env_or_config():
         patch("backend.provision.cli.perform_teardown", return_value=iter([])),
         patch("backend.provision.cli.cleanup_local_data"),
     ):
-        # Should NOT exit (the prompt provides the token)
         cli.handle_teardown(_args(service_id="svc-1"))
 
 
@@ -2270,7 +2166,7 @@ def test_handle_teardown_exits_1_when_prompt_returns_no_token():
         patch("backend.config.list_service_ids", return_value=["svc-1"]),
         patch("backend.config.load_config", return_value=fake_cfg),
         patch("os.getenv", return_value=None),
-        patch("backend.provision.cli.ask", return_value=""),  # empty prompt response
+        patch("backend.provision.cli.ask", return_value=""),
     ):
         with pytest.raises(SystemExit) as exc:
             cli.handle_teardown(_args(service_id="svc-1"))
@@ -2287,7 +2183,6 @@ def test_wizard_default_token_from_env(monkeypatch):
         patch("backend.provision.cli.fastly", return_value={"name": "x"}) as mock_fastly,
     ):
         cli.wizard(_args(service_id="s"))
-    # fastly was called with the env-derived token
     _, kwargs = mock_fastly.call_args
     assert kwargs.get("token") == "env-tok"
 
@@ -2314,7 +2209,6 @@ def test_handle_enable_scoring_dispatches_to_orchestrator():
 
 
 def test_handle_enable_scoring_no_services_exits():
-    """No configured service → clean sys.exit, not a traceback."""
     with (
         patch("backend.config.list_service_ids", return_value=[]),
         pytest.raises(SystemExit),
@@ -2323,8 +2217,6 @@ def test_handle_enable_scoring_no_services_exits():
 
 
 def test_handle_disable_scoring_dispatches_to_orchestrator():
-    """disable-scoring (with --yes, non-interactive) resolves service + token
-    and calls session_scoring_orchestrator.disable_scoring."""
     fake_cfg = {"fastly_api_key": "tok", "scoring": {"enabled": True}}
     calls = []
 
@@ -2342,8 +2234,6 @@ def test_handle_disable_scoring_dispatches_to_orchestrator():
 
 
 def test_handle_disable_scoring_aborts_without_confirmation():
-    """Without --yes the handler prompts; a 'no' answer aborts via sys.exit
-    BEFORE touching the orchestrator."""
     fake_cfg = {"fastly_api_key": "tok", "scoring": {"enabled": True}}
     with (
         patch("backend.config.list_service_ids", return_value=["svc-1"]),
@@ -2389,7 +2279,6 @@ def test_scoring_matrix_store_names_and_write_only_parity():
     assert "const MAX_SCORING_DOMAIN_COLLISION_ATTEMPTS: usize = 5;" in scoring_rs
     assert 'format!("fla-{}.edgecompute.app", hex::encode(&bytes[..12]))' in scoring_rs
 
-    # Existing scoring service reuse must not read back aes_key_hex (write-only policy).
     def _reuse_fastly(method, path, *_a, **_kw):
         if (method, path) == ("GET", "/service"):
             return [{"id": SCORE_SVC, "name": f"Session Scoring Service for {LOG_SVC}"}]
@@ -2457,7 +2346,6 @@ def test_enable_and_disable_scoring_fos_write_ordering_and_draft_failure(tmp_pat
 
     assert events_order == ["kv", "wasm", "reconcile", "fos_publish"]
 
-    # Reconciler error result aborts before FOS side-effect publish and reverts local scoring config.
     svcconfig.save_config(
         LOG_SVC,
         {
@@ -2484,7 +2372,6 @@ def test_enable_and_disable_scoring_fos_write_ordering_and_draft_failure(tmp_pat
     fos_pub_mock.assert_not_called()
     assert "scoring" not in (svcconfig.load_config(LOG_SVC) or {})
 
-    # Disable validation failure preserves local scoring config and skips FOS/Compute teardown.
     svcconfig.save_config(
         LOG_SVC,
         {

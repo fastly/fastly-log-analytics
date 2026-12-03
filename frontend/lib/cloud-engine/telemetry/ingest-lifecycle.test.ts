@@ -17,7 +17,7 @@ import type { ManifestFile } from "../dashboard/manifest";
 import { fetchIngestDeletedIntervals } from "../usage/summary";
 
 const DAY_MS = 86_400_000;
-const BASE_DAY = Date.UTC(2026, 10, 10, 0, 0, 0); // 2026-11-10T00:00:00Z
+const BASE_DAY = Date.UTC(2026, 10, 10, 0, 0, 0);
 
 interface RawIngestRow {
   timestamp: number;
@@ -219,7 +219,6 @@ describe("readIngestLifecycle", () => {
 
     const files = {
       [compactKey]: makeIngestParquet(compactRows),
-      // Wrong row count (1 != n99) so compact is ignored and fallbackWinKey is read instead
       [badCompactKey]: makeIngestParquet([fallbackRows[0]]),
       [fallbackWinKey]: makeIngestParquet(fallbackRows),
     };
@@ -357,7 +356,6 @@ describe("readIngestLifecycle", () => {
       "raw_request:raw/late.gz",
     ]);
 
-    // Second query shifts `from` inside day10 -> interiorKey hits fold cache (no fetch), boundaryKey is re-read
     const second = await readIngestLifecycle(src, {
       from: new Date(day10 + 18 * 3_600_000).toISOString(),
       to: new Date(day12).toISOString(),

@@ -353,13 +353,9 @@ export function InsightDataModal({
   )
 }
 
-// Lazy-load the help modal: its index statically imports ~28KB of
-// per-insight help copy (InsightHelpModal/sections/*) that otherwise ships
-// in the /insights route chunk even though most users never open a help
-// dialog. next/dynamic(ssr:false) defers that chunk to the first help-button
-// click. The `helpEverOpened` latch below keeps the modal mounted after the
-// first open (so Radix's close animation still plays) while still keeping
-// the chunk off the cold-load critical path.
+// Lazy-load InsightHelpModal (~28KB of per-insight help copy) via next/dynamic(ssr:false)
+// on first help-button click, then keep it mounted via `helpEverOpened` so Dialog's
+// close animation plays without shipping help copy in the cold /insights chunk.
 const InsightHelpModal = dynamic(
   () => import('./InsightHelpModal').then((m) => m.InsightHelpModal),
   { ssr: false },

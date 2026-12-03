@@ -196,7 +196,6 @@ class LintResult:
 
 
 def _parse_falco_output(returncode: int, out: str, err: str) -> tuple[list[str], list[str], int | None]:
-    """Parse falco ``-v`` output into (errors, warnings, summary_error_count)."""
     out = out.strip()
     err = err.strip()
     combined = "\n".join(filter(None, [out, err]))
@@ -271,7 +270,6 @@ def _run_falco_lint(
     verbose: bool,
     redact_path_to: str | None = None,
 ) -> tuple[int, str, str]:
-    """Write ``vcl_text`` to a tempfile and run ``falco [-v] lint <file>``."""
     argv = [falco_bin]
     if verbose:
         argv.append("-v")
@@ -449,7 +447,6 @@ def validate_url_exclusion_regex(value: str) -> str:
 
 
 def _falco_binary() -> str | None:
-    """Return the falco binary path, or None if unavailable."""
     return shutil.which("falco")
 
 
@@ -522,7 +519,6 @@ _DESTRUCTIVE_SCOPE = "global"
 
 
 def _parse_scopes(raw: Any) -> list[str]:
-    """Normalize the ``scope`` field from /tokens/self into a list of scopes."""
     if raw is None:
         return []
     if isinstance(raw, list):

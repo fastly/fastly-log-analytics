@@ -1,5 +1,3 @@
-"""Tests for ``backend.provision.orchestrator`` — pure helpers and provision/teardown flows."""
-
 from __future__ import annotations
 
 import contextlib
@@ -203,9 +201,6 @@ def _mock_teardown_env(
         }
 
 
-# ── _build_log_fields_config tests ──
-
-
 def test_build_log_fields_config_variants():
     cfg = orchestrator._build_log_fields_config(_ns())
     assert cfg["preset"] == "standard" and cfg["schema_version"] == 2
@@ -227,9 +222,6 @@ def test_build_log_fields_config_variants():
     optin_cfg = orchestrator._build_log_fields_config(_ns(preset="security", enable_field=["cookie_session"]))
     assert optin_cfg["field_overrides"].get("cookie_session") is True
     assert "cookie_session" not in resolve_enabled_fields(optin_cfg)
-
-
-# ── write_service_config tests ──
 
 
 def test_write_service_config_options_and_defaults(tmp_path):
@@ -264,9 +256,6 @@ def test_write_service_config_options_and_defaults(tmp_path):
         _write_cfg(tmp_path, _make_state(provisioning={"rate_limiting": False}))["provisioning"]["rate_limiting"]
         is False
     )
-
-
-# ── run_with_events & state persistence tests ──
 
 
 def test_run_with_events_and_state_persistence():
@@ -342,9 +331,6 @@ def test_vcl_lock_heartbeats_while_held(tmp_path, monkeypatch):
         assert lock.lock_path.stat().st_mtime > first_mtime
 
 
-# ── cleanup_local_data tests ──
-
-
 def test_cleanup_local_data_variants(tmp_path, monkeypatch):
     svcconfig.save_config("svc", {"service_id": "svc"})
     with patch("backend.provision.orchestrator._sync_crontab"):
@@ -381,9 +367,6 @@ def test_sync_crontab_tolerates_missing_scheduler_and_busy_lease():
 
     with patch("backend.cron.scheduler.get_scheduler", return_value=_Sched()):
         orchestrator._sync_crontab()
-
-
-# ── provision() tests ──
 
 
 def test_provision_preflight_and_happy_path(tmp_path, monkeypatch):
@@ -614,9 +597,6 @@ def test_provision_rollback_resume_and_storage_warnings(tmp_path, monkeypatch):
     mock_audit.assert_called_once()
 
 
-# ── perform_teardown() tests ──
-
-
 def test_perform_teardown_variants(caplog):
     with _mock_teardown_env() as env:
         events, exc = _consume(orchestrator.perform_teardown(_teardown_state(), "tok"))
@@ -844,9 +824,6 @@ def test_fos_path_safety_and_reconciler_edge_cases(tmp_path, monkeypatch):
     assert svcconfig.load_config("svc") is None and symlink.exists()
 
 
-# ── Fastly failure & retry cassette tests ──
-
-
 @pytest.mark.parametrize(
     ("cassette", "path", "expected"),
     [
@@ -1043,8 +1020,6 @@ def test_provision_keeps_created_resources_when_active_vcl_rollback_fails(tmp_pa
     teardown.assert_not_called()
 
 
-# ── Merged from tests/provision/test_vcl_builder.py ──
-
 import inspect
 from datetime import UTC, datetime
 
@@ -1115,7 +1090,6 @@ def test_producers_use_canonical_layout_and_rum_asset_routing():
         assert shared_copy in shipped_recv
 
 
-# ── Merged from tests/provision/test_draft_version.py ──
 SID = "svc"
 
 
@@ -1231,9 +1205,6 @@ def test_draft_version_lifecycle_and_options(caplog):
         assert any("rollback activation of version 5 failed" in r.getMessage() for r in caplog.records)
 
 
-# ── Merged from tests/provision/test_sharing_domain.py ──
-
-
 def test_deploy_and_delete_remote_frontend_flows():
     service_name, domain_name, origin_host = "test-service", "test-domain.global.ssl.fastly.net", "1.2.3.4"
     responses = [
@@ -1260,7 +1231,6 @@ def test_deploy_and_delete_remote_frontend_flows():
     assert res == {"service_id": "service123", "version": 1, "domain_name": domain_name, "origin_host": origin_host}
     assert len(calls) == 6 and calls[0] == ("POST", "/service", {"name": service_name, "type": "vcl"})
 
-    # With override_host + SSL
     resp_ssl = [
         {"id": "service123"},
         {"number": 1},
@@ -1292,7 +1262,6 @@ def test_deploy_and_delete_remote_frontend_flows():
         == "my-override.example.com"
     )
 
-    # Missing ID / version number
     with patch("backend.provision.fastly_api.fastly", return_value={"not_id": "service123"}):
         with pytest.raises(RuntimeError, match="Failed to retrieve service ID"):
             deploy_remote_frontend(service_name, domain_name, origin_host, 80, False, "fake-token")
@@ -1301,7 +1270,6 @@ def test_deploy_and_delete_remote_frontend_flows():
         with pytest.raises(RuntimeError, match="Failed to retrieve version number"):
             deploy_remote_frontend(service_name, domain_name, origin_host, 80, False, "fake-token")
 
-    # Delete remote frontend: active version, no active version, 404, 500
     for vers, expected_calls in [
         (
             [{"number": 2, "active": True}, {"number": 1, "active": False}],
@@ -1363,8 +1331,6 @@ def test_deploy_remote_frontend_failures(step_fail, client_err, expected_step):
             deploy_remote_frontend("test-service", "test-domain.global.ssl.fastly.net", "1.2.3.4", 80, False, "tok")
     assert f"Fastly API error during {expected_step}:" in str(exc_info.value) and client_err in str(exc_info.value)
 
-
-# ── Merged from tests/provision/test_rum_orchestrator.py ──
 
 import copy
 import logging
@@ -2001,7 +1967,6 @@ def test_enable_and_disable_rum_preserve_pre_enabled_rid_and_rollback_on_failure
     mock_fetch_bundle(SAMPLE_BUNDLE)
     mock_fos(lambda req: httpx.Response(200, headers={"ETag": '"etag"'}))
 
-    # Failure during reconcile must not leave rum_enabled=True or claim rid ownership.
     with patch("backend.provision.rum_orchestrator.reconcile_vcl_state", side_effect=RuntimeError("boom")):
         with pytest.raises(RuntimeError, match="boom"):
             enable_rum(service_id, "tok", faro_version="2.8.5")
@@ -2009,7 +1974,6 @@ def test_enable_and_disable_rum_preserve_pre_enabled_rid_and_rollback_on_failure
     assert rolled_back["rum_enabled"] is False
     assert rolled_back.get("feature_enabled_fields", {}).get("rum", []) == []
 
-    # When rid was already enabled before RUM, disable_rum must keep rid active.
     with patch(
         "backend.provision.rum_orchestrator.reconcile_vcl_state",
         return_value=MagicMock(activated_version=2, draft_version=None, changes_applied={}),

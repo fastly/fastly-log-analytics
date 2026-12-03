@@ -60,7 +60,6 @@ describe("Cloud session scans against actual Parquet", () => {
   ] });
   const minOf = <T,>(values: (T | null)[]) =>
     values.filter((value): value is T => value != null).reduce<T | null>((a, b) => a == null || b < a ? b : a, null);
-  // The sessions definition, in plain code: per ip and ja4, a gap of more than 30 minutes starts a new session.
   function referenceSessions(rows: Row[]) {
     const byKey = new Map<string, Row[]>();
     for (const row of rows) byKey.set(`${row.ip}|${row.ja4}`, [...byKey.get(`${row.ip}|${row.ja4}`) ?? [], row]);
@@ -114,7 +113,6 @@ describe("Cloud session scans against actual Parquet", () => {
             tcp_rtt: pick([null, 9_000, 12_500, 30_000, 31_000]), ua: pick([null, "curl/8", "Mozilla/5.0", "bot"]),
             url: pick([null, "/a", "/b", "/c", "/d"]),
           });
-          // Inactivity gaps straddle the strict 30-minute boundary, and same-minute bursts share timestamps.
           ts += pick([0, 1, 59_999, 60_000, 61_000, 300_000, 1_800_000, 1_800_001, 1_860_000, 2_400_000]);
         }
       }
@@ -150,7 +148,6 @@ describe("Cloud session scans against actual Parquet", () => {
     const filtered = rows.filter((row) => row.country === "US");
     expect(normalized(await list({ filters: { country: { mode: "include", values: ["US"] } }, limit: 500 })))
       .toEqual(normalized(referenceSessions(filtered)));
-    // Pages of distinct session starts partition the whole ordered list.
     const ordered = [...reference].sort((a, b) => b.session_start.localeCompare(a.session_start) || byKey(a, b));
     expect(new Set(ordered.map((session) => session.session_start)).size).toBe(ordered.length);
     const pages = [];
@@ -168,7 +165,6 @@ describe("Cloud session scans against actual Parquet", () => {
     for (let i = 0; i < 150_000; i++) {
       const key = i % 3_000;
       rows.push({
-        // Each client requests every 90 seconds, so (almost) no two of its requests share a minute.
         ts: from + Math.floor(i / 3_000) * 90_000 + (key * 13) % 60_000, ip: `10.0.${key >> 8}.${key & 255}`,
         ja4: `t13d1516h2_8daaf6152771_${(key % 3).toString().padStart(12, "0")}`, cmcd_sid: i % 4 ? null : `stream-${i % 9}`,
         edge_sid: `edge-${i % 11}`, edge: i % 5 !== 0, asn: 64_500 + (i % 17), country: ["US", "DE", "BR"][i % 3],
@@ -209,7 +205,6 @@ describe("Cloud session scans against actual Parquet", () => {
     sessions.map(({ session_token: _token, is_streaming: _streaming, ...session }) => session);
 
   it("lists the newest sessions of a busy day without sessionizing the whole range", async () => {
-    // A steady day: each minute 200 clients are active, each for 4 consecutive minutes.
     const rows: Row[] = [];
     for (let minute = 0; minute < 1_440; minute++) {
       for (let j = 0; j < 200; j++) {
@@ -240,14 +235,10 @@ describe("Cloud session scans against actual Parquet", () => {
     const rows: Row[] = [];
     const add = (ip: string, offsets: number[]) => offsets.forEach((offset) => rows.push({ ...steadyRow(from + offset, 1, rows.length), ip }));
     const hour = 3_600_000, min = 60_000;
-    // Requests every 10 minutes for the whole day: one session that began at the range start.
     add("192.0.2.1", Array.from({ length: 144 }, (_, i) => i * 10 * min));
-    // Exactly 30 minutes apart is still one session; 1ms more starts a new one.
     add("192.0.2.2", [24 * hour - 61 * min, 24 * hour - 31 * min, 24 * hour - min]);
     add("192.0.2.3", [24 * hour - 61 * min - 1, 24 * hour - 31 * min, 24 * hour - min]);
-    // Quiet for hours, then active again just before the end.
     add("192.0.2.4", [hour, 2 * hour, 24 * hour - 2 * min]);
-    // Sparse older sessions, so a page of 7 needs most of the day.
     for (let i = 0; i < 12; i++) add(`198.51.100.${i}`, [i * 2 * hour + 5 * min, i * 2 * hour + 9 * min]);
     await engine.syncWindow([{ key: "session-straddle", bytes: writeRows(rows) }]);
     const context = {
@@ -282,7 +273,6 @@ describe("Cloud session scans against actual Parquet", () => {
     type Load = { fromMs: number; toMs: number; columns: readonly string[] | null; files: number; rows: number; bytes: number;
       release: ReturnType<typeof vi.fn> };
 
-    // A day of window files and a loader that registers only the files overlapping a span, with only the asked columns.
     function windowFiles(rows: Row[], fileMs = 5 * 60_000) {
       const files = Array.from({ length: 86_400_000 / fileMs }, (_, i) => ({ fromMs: from + i * fileMs,
         toMs: from + (i + 1) * fileMs, rows: rows.filter((row) => row.ts >= from + i * fileMs && row.ts < from + (i + 1) * fileMs) }));
@@ -304,7 +294,6 @@ describe("Cloud session scans against actual Parquet", () => {
           bytes: window.reduce((sum, file) => sum + file.bytes.byteLength, 0) });
         return { runSql: (sql: string) => engine.executeSql(sql), release };
       };
-      // As the adapter does: the first load is the page's first window with the list columns.
       const list = async (body: Partial<SessionsListRequest>) => {
         const request: SessionsListRequest = { start_time: start, end_time: dayEnd, page: 1, limit: 100, min_reqs_flag: 40,
           min_4xx_pct_flag: 25, ...body };
@@ -320,7 +309,6 @@ describe("Cloud session scans against actual Parquet", () => {
       const wholeDayBytes = () => files.reduce((sum, file) => sum + (file.rows.length ? written(file, null).bytes.byteLength : 0), 0);
       return { loads, list, wholeDayBytes };
     }
-    // Each minute `perMinute` clients start a 4-minute session, until `untilMinute`.
     function steadyDay(perMinute: number, untilMinute = 1_440) {
       const rows: Row[] = [];
       for (let minute = 0; minute < untilMinute; minute++) {
@@ -338,12 +326,9 @@ describe("Cloud session scans against actual Parquet", () => {
       const rows = steadyDay(10);
       const dayEndMs = Date.parse(dayEnd), min = 60_000;
       const add = (ip: string, at: number[]) => at.forEach((ts) => rows.push({ ...steadyRow(ts, 3, rows.length), ip }));
-      // Exactly 1800 s of silence keeps one session that began before the page; 1801 s starts one inside it.
       add("192.0.2.30", [dayEndMs - 35 * min, dayEndMs - 5 * min]);
       add("192.0.2.31", [dayEndMs - 35 * min - 1_000, dayEndMs - 5 * min]);
-      // A session that began before the first load, its rows continuing into the newest slice.
       add("192.0.2.32", [dayEndMs - 46 * min, dayEndMs - 16 * min, dayEndMs - 5 * min]);
-      // A client active all day: one session from the range start.
       add("192.0.2.33", Array.from({ length: 144 }, (_, i) => from + i * 10 * min));
       const { loads, list, wholeDayBytes } = windowFiles(rows);
       const sessions = await list({ sort_by: "session_start", sort_dir: "desc" });
@@ -352,14 +337,12 @@ describe("Cloud session scans against actual Parquet", () => {
       expect(exactRtt(sessions)).toEqual(exactRtt(expected));
       expect(sessions.some((session) => session.ip === "192.0.2.31")).toBe(true);
       expect(sessions.some((session) => ["192.0.2.30", "192.0.2.32", "192.0.2.33"].includes(session.ip))).toBe(false);
-      // Pass 1: the first window only, without ua or url. Pass 2: only the page's own span, for ua and url.
       expect(loads.map((load) => load.fromMs - dayEndMs)).toEqual([-45 * min, Date.parse(expected.at(-1)!.session_start) - dayEndMs]);
       expect(loads[0].columns).not.toEqual(expect.arrayContaining(["ua"]));
       expect(loads[0].columns).not.toEqual(expect.arrayContaining(["url"]));
       expect(loads[1].columns).toEqual(expect.arrayContaining(["ua", "url"]));
       expect(loads[1].fromMs).toBeGreaterThanOrEqual(dayEndMs - 15 * min);
       expect(loads[1].release).toHaveBeenCalledTimes(1);
-      // Peak rows and bytes held stay a small slice of the day's.
       const loadedRows = loads.reduce((sum, load) => sum + load.rows, 0);
       const loadedBytes = loads.reduce((sum, load) => sum + load.bytes, 0);
       expect(loadedRows).toBeLessThan(rows.length / 20);
@@ -367,7 +350,6 @@ describe("Cloud session scans against actual Parquet", () => {
     });
 
     it("widens to older files only until the page fills", async () => {
-      // Traffic stops three hours before the range end.
       const rows = steadyDay(10, 1_440 - 180);
       const { loads, list } = windowFiles(rows);
       const sessions = await list({ sort_by: "session_start", sort_dir: "desc" });
@@ -375,13 +357,11 @@ describe("Cloud session scans against actual Parquet", () => {
       const min = 60_000, dayEndMs = Date.parse(dayEnd);
       expect(loads.slice(0, 3).map((load) => load.fromMs - dayEndMs)).toEqual([-45 * min, -90 * min, -270 * min]);
       expect(loads).toHaveLength(4);
-      // Each wider pass-1 read is released once the next replaces it, and the last once the list is built.
       expect(loads.slice(1).map((load) => load.release.mock.calls.length)).toEqual([1, 1, 1]);
     });
 
     it("lists other sorts from the whole range without ua or url, reading those only for the page", async () => {
       const rows = steadyDay(2);
-      // Hourly files: registering a whole day of 5-minute files is slow in tests.
       const { loads, list } = windowFiles(rows, 3_600_000);
       const sessions = await list({ sort_by: "req_count", sort_dir: "desc", limit: 50 });
       const reference = referenceSessions(rows);

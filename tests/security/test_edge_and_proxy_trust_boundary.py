@@ -1,5 +1,3 @@
-"""Security regression tests for proxy trust boundaries, loopback classification, and sharing isolation."""
-
 from __future__ import annotations
 
 import pathlib
@@ -83,9 +81,6 @@ def isolated_share_env(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch):
     con.close()
 
 
-# ── Shared-edge Fastly-Client-IP spoofing & Admin-Gateway preservation ─
-
-
 @pytest.mark.parametrize(
     "spoof_headers",
     [
@@ -123,7 +118,6 @@ def test_uvicorn_proxy_headers_spoofed_loopback_cannot_reach_admin(
 
     tunnel.get_tunnel_manager().start_sharing(public_endpoint="https://share.example.com")
     with TestClient(app, client=("127.0.0.1", 50000)) as c:
-        # Simulate Caddy/shared-edge forwarding spoofed X-Forwarded-For: 127.0.0.1 + X-Proxied-By-Caddy: true
         resp = c.get(
             "/api/admin/secret-probe",
             headers={
@@ -151,7 +145,6 @@ def test_mtls_admin_gateway_stays_local_with_xff_but_rejects_public_markers(
     )
     assert is_request_remote(mtls_req) is False
 
-    # Same valid token combined with ANY public proxy marker MUST be rejected!
     for marker in ("X-Proxied-By-Caddy", "X-FLA-Public-Gateway", "X-FLA-Frontend-Proxy"):
         poisoned = _asgi_req(("10.244.1.9", 41000), {hdr_name: SECRET, marker: "true"})
         assert is_request_remote(poisoned) is True
@@ -218,9 +211,6 @@ def test_caddyfile_fastly_v6_fcip_sanitization_and_rate_limit_key(tmp_path: path
             check=False,
         )
         assert proc.returncode == 0, proc.stderr
-
-
-# ── K8s X-Forwarded-For: 127.0.0.1 spoofing & public-gateway ConfigMap ─
 
 
 def test_k8s_pod_xff_loopback_spoof_is_classified_remote(
@@ -311,9 +301,6 @@ def test_helm_public_gateway_trusted_proxies_and_caddy_adapt(tmp_path: pathlib.P
         assert adapt.returncode == 0, adapt.stderr
 
 
-# ── X-Remote-Analyst: 1 stays remote even when sharing is inactive ────
-
-
 def test_x_remote_analyst_is_remote_when_sharing_stopped(
     isolated_share_env: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -337,16 +324,12 @@ def test_x_remote_analyst_is_remote_when_sharing_stopped(
         assert resp.json().get("admin") is not True
 
 
-# ── Authoritative sharing_enabled & Host: localhost spoofing block ────
-
-
 @pytest.mark.parametrize("spoof_host", ["localhost", "127.0.0.1", "127.0.0.1:8000", "[::1]", "0.0.0.0", "backend"])
 def test_external_host_localhost_spoofing_rejected(isolated_share_env: pathlib.Path, spoof_host: str) -> None:
     app = FastAPI()
     app.add_middleware(RemoteAccessMiddleware)
     app.add_api_route("/api/health", lambda: {"ok": True}, methods=["GET"])
 
-    # Rejected both before sharing starts and while sharing is active
     with TestClient(app, client=("203.0.113.44", 51000)) as c:
         r1 = c.get("/api/health", headers={"Host": spoof_host, "X-Proxied-By-Caddy": "true"})
         assert r1.status_code == 400
@@ -402,12 +385,10 @@ def test_stop_and_panic_persist_sharing_disabled_across_pods_and_block_relogin(
         c.cookies.set("analyst_session_id", sid)
         assert c.get("/api/dashboard?service=svcA", headers=remote_hdrs).status_code == 200
 
-        # Simulate a sibling K8s pod holding its own in-memory TunnelManager before Stop/Panic
         sibling_pod_mgr = tunnel.TunnelManager()
         assert sibling_pod_mgr.is_sharing_active() is True
         assert sibling_pod_mgr.validate_session(sid) is not None
 
-        # Admin stops sharing or triggers panic
         if action == "stop":
             mgr.stop_sharing()
         else:
@@ -417,20 +398,17 @@ def test_stop_and_panic_persist_sharing_disabled_across_pods_and_block_relogin(
         assert sibling_pod_mgr.is_sharing_active() is False
         assert sibling_pod_mgr.validate_session(sid) is None
 
-        # Restarted pod with stale tunnel_state.json must NOT restore sharing when share_db says disabled
         state_file = pathlib.Path(tunnel._state_file_path())
         state_file.parent.mkdir(parents=True, exist_ok=True)
         state_file.write_text('{"public_endpoint": "https://share.example.com"}', encoding="utf-8")
         restarted_mgr = tunnel.TunnelManager()
         assert restarted_mgr.is_sharing_active() is False
 
-        # Active analyst session cookie is immediately rejected with 403 sharing_disabled
         for blocked_path in ("/api/dashboard?service=svcA", "/api/share/heartbeat", "/api/share/tos", "/api/bootstrap"):
             r_sess = c.get(blocked_path, headers=remote_hdrs)
             assert r_sess.status_code == 403, f"{blocked_path}: {r_sess.status_code} {r_sess.text}"
             assert r_sess.json()["error"] == "sharing_disabled"
 
-        # Re-login and remote claim are rejected with 403 sharing_disabled
         c.cookies.clear()
         r_relogin = c.post(
             "/api/share/login",
@@ -444,7 +422,6 @@ def test_stop_and_panic_persist_sharing_disabled_across_pods_and_block_relogin(
         assert r_claim.status_code == 403
         assert r_claim.json()["detail"]["error"] == "sharing_disabled"
 
-        # OAuth authorize & callback redirect to /share-login?oauth_error=sharing_disabled
         r_oauth = c.get("/api/share/oauth/authorize?provider=google", headers=remote_hdrs)
         assert r_oauth.status_code == 302
         assert r_oauth.headers["location"] == "/share-login?oauth_error=sharing_disabled"
@@ -452,10 +429,7 @@ def test_stop_and_panic_persist_sharing_disabled_across_pods_and_block_relogin(
         r_cb = c.get("/api/share/oauth/callback?code=x&state=y", headers=remote_hdrs)
         assert r_cb.status_code == 302
         assert r_cb.headers["location"] == "/share-login?oauth_error=sharing_disabled"
-        _ = oauth_registry  # keep import referenced
-
-
-# ── Additional Trust Boundary & Peer IP Hardening Regressions ────────────────
+        _ = oauth_registry
 
 
 @pytest.mark.security_regression
@@ -499,7 +473,6 @@ def test_raw_peer_ip_captured_before_proxy_headers_middleware_without_env(
                 r_met = c.get("/metrics", headers={"Host": "localhost", "X-Forwarded-For": spoof_xff})
                 assert r_met.status_code in (400, 403)
 
-    # Genuine loopback peer (Caddyfile.local without public-gateway markers) stays local admin
     with TestClient(app, client=("127.0.0.1", 54321)) as local_c:
         r_local = local_c.get(
             "/api/admin/raw-peer-probe",
@@ -582,7 +555,6 @@ def test_multipod_stop_panic_zero_ms_and_no_boot_session_resurrection_without_py
     assert pod_a.is_sharing_active() is False
     assert pod_b.is_sharing_active() is False
 
-    # Start sharing on pod_a; pre-booted pod_b must immediately discover public_endpoint & sharing=True at 0ms
     pod_a.start_sharing(public_endpoint="https://share-pod.example.com")
     assert pod_b.is_sharing_active() is True
     assert pod_b.public_url(sync_db=True) == "https://share-pod.example.com"
@@ -605,11 +577,9 @@ def test_multipod_stop_panic_zero_ms_and_no_boot_session_resurrection_without_py
     sess1 = pod_a.create_session(invite=inv_row, ip_address="198.51.100.11", user_agent=ua["user-agent"], headers=ua)
     sess2 = pod_a.create_session(invite=inv_row, ip_address="198.51.100.12", user_agent=ua["user-agent"], headers=ua)
 
-    # pod_b rehydrates sess1 on demand; sess2 is NEVER loaded into pod_b._sessions before boot!
     assert pod_b.validate_session(sess1.session_id) is not None
     assert sess2.session_id not in pod_b._sessions
 
-    # Boot both sessions from pod_b -> deleted in share_db, evicted on pod_a at 0ms, touch_session cannot resurrect!
     assert pod_b.boot_session(sess1.session_id, reason="cross-pod boot 1") is True
     assert pod_b.boot_session(sess2.session_id, reason="cross-pod boot 2") is True
     assert share_db.get_session(sess1.session_id) is None
@@ -619,7 +589,6 @@ def test_multipod_stop_panic_zero_ms_and_no_boot_session_resurrection_without_py
     assert pod_a.validate_session(sess1.session_id) is None
     assert pod_a.validate_session(sess2.session_id) is None
 
-    # Rejected stale analyst_session_id cookie emits Max-Age=0 Set-Cookie while preserving tos_pending cookie
     app = FastAPI()
     app.add_middleware(RemoteAccessMiddleware)
     app.include_router(share_admin.router)
@@ -641,7 +610,6 @@ def test_multipod_stop_panic_zero_ms_and_no_boot_session_resurrection_without_py
         assert "Max-Age=0" in set_cookies and "HttpOnly" in set_cookies and "SameSite=strict" in set_cookies
         assert "tos_pending=" not in set_cookies
 
-        # Panic on pod_a propagates to pod_b in 0ms without PYTEST_CURRENT_TEST!
         pod_a.panic()
         assert pod_b.is_sharing_active() is False
         r_login = c.post(
@@ -661,7 +629,6 @@ def test_sliding_window_limiter_pins_active_windows_strikes_lockouts_and_ipv6_64
     now = [1000.0]
     lim = SlidingWindowLimiter(window_s=60.0, max_keys=10_000, clock=lambda: now[0])
 
-    # 1. Active multi-hit window survives 10,001 single-hit probe IPs
     for _ in range(599):
         assert lim.try_acquire("attacker-win", max_events=600) is True
     for i in range(10_001):
@@ -669,7 +636,6 @@ def test_sliding_window_limiter_pins_active_windows_strikes_lockouts_and_ipv6_64
     assert lim.try_acquire("attacker-win", max_events=600) is True
     assert lim.try_acquire("attacker-win", max_events=600) is False
 
-    # 2. Pre-lockout strikes (4 of 5) and active lockouts survive 10,001 single-hit probe IPs
     strike_lim = SlidingWindowLimiter(window_s=60.0, max_keys=10_000, clock=lambda: now[0])
     for _ in range(4):
         assert strike_lim.strike("attacker-login", threshold=5, lockout_s=300.0) is False
@@ -681,7 +647,6 @@ def test_sliding_window_limiter_pins_active_windows_strikes_lockouts_and_ipv6_64
         strike_lim.strike(f"probe-postlock-{i}", threshold=5, lockout_s=300.0)
     assert strike_lim.is_locked("attacker-login")[0] is True
 
-    # 3. IPv6 /64 normalization collapses /128 address rotation in TunnelManager login rate limiter
     assert normalize_rate_limit_ip("2001:db8:abcd:1234::1") == "2001:db8:abcd:1234::/64"
     assert normalize_rate_limit_ip("::ffff:198.51.100.9") == "198.51.100.9"
     mgr = tunnel.get_tunnel_manager()
@@ -729,8 +694,6 @@ def test_caddyfile_route_order_nonpublic_fcip_and_refresh_fastly_cidrs_compat() 
 def test_edge_csp_parity_and_object_src_none(tmp_path: pathlib.Path) -> None:
     from backend.utils import remote_access
 
-    # Every edge Caddyfile and K8s public-gateway template must emit fallback CSP with
-    # object-src 'none', base-uri 'self', frame-ancestors 'none', and form-action 'self'.
     for rel in (
         "Caddyfile",
         "caddy/Caddyfile.local",
@@ -755,11 +718,9 @@ def test_edge_csp_parity_and_object_src_none(tmp_path: pathlib.Path) -> None:
         assert 'Cross-Origin-Opener-Policy "same-origin"' in txt, rel
         assert "-Server" in txt, rel
 
-    # Local plain-HTTP Caddyfile.local must NOT emit Strict-Transport-Security on :80
     local_caddy = (REPO_ROOT / "caddy/Caddyfile.local").read_text(encoding="utf-8")
     assert "Strict-Transport-Security" not in local_caddy
 
-    # Backend HTML CSP fallback must also include object-src 'none'
     for directive in (
         "object-src 'none'",
         "base-uri 'self'",
@@ -768,7 +729,6 @@ def test_edge_csp_parity_and_object_src_none(tmp_path: pathlib.Path) -> None:
     ):
         assert directive in remote_access._HTML_CSP_DEFAULT, directive
 
-    # Validate Caddy syntax if caddy binary is installed
     caddy_bin = shutil.which("caddy")
     if caddy_bin:
         for rel in ("caddy/Caddyfile.local", "caddy/Caddyfile.multipod"):

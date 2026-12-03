@@ -160,7 +160,6 @@ function DeployRemoteFrontendDialogBody({ onClose }: { onClose: () => void }) {
           </DialogTitle>
         </DialogHeader>
 
-        {/* Step Progress Indicators */}
         {step !== 'success' && (
           <div className="flex items-center justify-between px-6 py-2.5 bg-muted/20 border-b text-[11px] text-muted-foreground select-none">
             <span className={cn('font-medium', step === 1 && 'text-primary font-semibold')}>
@@ -177,7 +176,6 @@ function DeployRemoteFrontendDialogBody({ onClose }: { onClose: () => void }) {
           </div>
         )}
 
-        {/* Body Container */}
         <div className="flex-1 overflow-y-auto min-h-0 px-6 py-5 space-y-4">
           {step === 1 && (
             <DeployStepDomain
@@ -201,7 +199,6 @@ function DeployRemoteFrontendDialogBody({ onClose }: { onClose: () => void }) {
             />
           )}
 
-          {/* STEP 3: Trigger Deployment */}
           {step === 3 && (
             <div className="space-y-4 animate-in fade-in slide-in-from-bottom-2 duration-200">
               {deployError && (
@@ -229,7 +226,6 @@ function DeployRemoteFrontendDialogBody({ onClose }: { onClose: () => void }) {
                 </p>
               </div>
 
-              {/* Advanced: Token Override */}
               <div className="pt-1">
                 <details className="group border border-dashed rounded-lg p-3 bg-muted/10 text-xs">
                   <summary className="cursor-pointer font-medium text-muted-foreground select-none hover:text-foreground flex items-center gap-1.5">
@@ -255,7 +251,6 @@ function DeployRemoteFrontendDialogBody({ onClose }: { onClose: () => void }) {
                 </details>
               </div>
 
-              {/* Review card */}
               <div className="border rounded-lg bg-muted/10 p-4 space-y-2.5 text-xs">
                 <h4 className="font-semibold text-muted-foreground uppercase tracking-wider text-[10px]">
                   Deployment Summary
@@ -281,7 +276,6 @@ function DeployRemoteFrontendDialogBody({ onClose }: { onClose: () => void }) {
           {step === 'success' && deployResult && <DeployStepSuccess deployResult={deployResult} />}
         </div>
 
-        {/* Dialog Footer */}
         <DialogFooter className={panelDialogFooter}>
           {step === 1 && (
             <div className="flex justify-between w-full items-center">

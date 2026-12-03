@@ -684,7 +684,6 @@ _COMBINED_OVERVIEW_KEYS = (
 
 
 def _security_sample_stride(span_seconds: float) -> int:
-    """Granule/line sampling stride for raw security scans on >= 24h windows."""
     if span_seconds >= 1_728_000:
         return 200
     if span_seconds >= 1_209_600:

@@ -1,12 +1,9 @@
 #RATELIMIT_BEGIN
 ratecounter auth_fail_rc {}
 
-
 penaltybox auth_fail_pb {}
 
-
 ratecounter auth_challenge_rc {}
-
 
 #RATELIMIT_END
 
@@ -319,7 +316,6 @@ sub vcl_recv {
     declare local var.gzip STRING;
     set var.br = accept.encoding_lookup("br", "identity", req.http.Fastly-Orig-Accept-Encoding);
     set var.gzip = accept.encoding_lookup("gzip", "identity", req.http.Fastly-Orig-Accept-Encoding);
-    # Keep gzip beside br: some assets (the DuckDB wasm) are stored gzip-only.
     if (var.br == "br" && var.gzip == "gzip") {
       set req.http.Accept-Encoding = "br, gzip";
     } else if (var.br == "br") {
@@ -372,7 +368,6 @@ sub vcl_recv {
   return(lookup);
 }
 
-
 sub vcl_hash {
 #FASTLY hash
   set req.hash += req.url;
@@ -394,12 +389,10 @@ sub vcl_hash {
   return(hash);
 }
 
-
 sub vcl_hit {
 #FASTLY hit
   return(deliver);
 }
-
 
 sub vcl_miss {
 #FASTLY miss
@@ -407,13 +400,11 @@ sub vcl_miss {
   return(fetch);
 }
 
-
 sub vcl_pass {
 #FASTLY pass
   call flp_fos_sign;
   return(pass);
 }
-
 
 sub vcl_fetch {
   if (req.http.x-flp-fos-service) {
@@ -575,7 +566,6 @@ sub vcl_fetch {
   return(pass);
 }
 
-
 sub vcl_deliver {
 #FASTLY deliver
   #RATELIMIT_BEGIN
@@ -690,7 +680,6 @@ sub vcl_deliver {
   return(deliver);
 }
 
-
 sub vcl_error {
   if (obj.status == 801) {
     unset req.http.x-flp-fos-service;
@@ -798,11 +787,9 @@ sub vcl_error {
 #FASTLY error
 }
 
-
 sub vcl_log {
 #FASTLY log
 }
-
 
 // @scope: miss, pass
 // Regional FOS backends (e.g. F_fos_us_east / us-east-1, eu-central-1) sign S3 requests

@@ -87,16 +87,15 @@ from backend.high_scale.ingest_controller.service import compute_dimension_count
 from backend.high_scale.query import MAX_DECOMPRESSED_OBJECT_BYTES  # noqa: E402
 from backend.high_scale.query_service import DecodeResult, decode_source_object  # noqa: E402
 
-# ── Ingest Controller ─────────────────────────────────────────────────────────
-HIGH_SCALE_PAGE_MAX_BYTES = 64 * 1024 * 1024  # 64 MB in-flight byte guard
-HIGH_SCALE_BATCH_DECODED_MAX_BYTES = 256 * 1024 * 1024  # 256 MB cumulative decoded bytes per batch
-HIGH_SCALE_S3_OBJECT_MAX_BYTES = 128 * 1024 * 1024  # 128 MB S3 object read guard
+HIGH_SCALE_PAGE_MAX_BYTES = 64 * 1024 * 1024
+HIGH_SCALE_BATCH_DECODED_MAX_BYTES = 256 * 1024 * 1024
+HIGH_SCALE_S3_OBJECT_MAX_BYTES = 128 * 1024 * 1024
 HIGH_SCALE_DEFAULT_MAX_BATCH_OBJECTS = 50
-HIGH_SCALE_DEFAULT_MAX_BATCH_BYTES = 6 * 1024 * 1024  # 6 MB compressed sub-batch target
+HIGH_SCALE_DEFAULT_MAX_BATCH_BYTES = 6 * 1024 * 1024
 HIGH_SCALE_SNAPSHOT_DEFAULT_MAX_OBJECTS = 500
-HIGH_SCALE_SNAPSHOT_DEFAULT_MAX_BYTES = 32 * 1024 * 1024  # 32 MB consolidated snapshot target
-HIGH_SCALE_SNAPSHOT_CACHE_DEFAULT_MAX_BYTES = 16 * 1024 * 1024  # 16 MB bounded in-memory payload cache
-HIGH_SCALE_MAX_DEAD_LETTER_RATIO = 0.05  # 5% dead-letter limit
+HIGH_SCALE_SNAPSHOT_DEFAULT_MAX_BYTES = 32 * 1024 * 1024
+HIGH_SCALE_SNAPSHOT_CACHE_DEFAULT_MAX_BYTES = 16 * 1024 * 1024
+HIGH_SCALE_MAX_DEAD_LETTER_RATIO = 0.05
 _RUM_SIBLING_DOMAIN = {"rum_vitals": "rum_errors", "rum_errors": "rum_vitals"}
 
 
@@ -166,7 +165,6 @@ def _build_ingest_publication_id(
     schema_version: str,
     transform_version: str,
 ) -> str:
-    """Deterministic publication ID for decoupled fast ClickHouse ingest."""
     hasher = hashlib.sha256()
     hasher.update(f"{service_id}\x00{domain}\x00{schema_version}\x00{transform_version}\x00".encode())
     for desc, _ in sources_payloads:
@@ -1487,7 +1485,6 @@ class HighScaleIngestController:
         *,
         source_keys: Sequence[str] = (),
     ) -> tuple[bool, str | None]:
-        """Publish CMCD projection rows for request events carrying CMCD fields."""
         try:
             normalized_keys = tuple(sorted({k for k in source_keys if k}))
             rows: list[dict[str, Any]] = []
@@ -1617,7 +1614,6 @@ def _enrich_high_scale_ngwaf_bots(events: tuple[dict[str, Any], ...]) -> None:
     _apply_high_scale_ngwaf_bots(events, _lookup_high_scale_ngwaf_bots(events))
 
 
-# ── Worker & Orchestration (folded from worker.py & orchestration.py) ─────────
 MAX_SOURCE_PAGE_SIZE = 500
 INITIAL_SOURCE_CURSOR = "__initial__"
 TERMINAL_SOURCE_CURSOR_PREFIX = "__terminal__:"

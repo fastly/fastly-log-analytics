@@ -1,5 +1,3 @@
-"""Consolidated tests for RUM discovery/ledger sweep, Faro bundle reconciliation, and scheduler lifecycle."""
-
 from __future__ import annotations
 
 import inspect
@@ -60,9 +58,6 @@ def stub_rum_env(monkeypatch, stub_source, stub_cron_envelope):
     return stub_cron_envelope
 
 
-# ── _faro_purge_surrogate_key ───────────────────────────────────────────────
-
-
 @pytest.mark.parametrize("sid,token", [("", "tok"), ("svc-1", ""), ("", "")])
 def test_faro_purge_noop_when_missing_args(sid, token):
     with patch("backend.core.fastly.client.fastly") as fastly_mock:
@@ -86,9 +81,6 @@ def test_faro_purge_swallows_exceptions(caplog):
     with patch("backend.core.fastly.client.fastly", side_effect=RuntimeError("fastly 503")):
         _faro_purge_surrogate_key("svc-1", "tok-abc")
     assert any("Faro surrogate-key purge failed" in r.message for r in caplog.records)
-
-
-# ── _reconcile_faro_bundle ──────────────────────────────────────────────────
 
 
 def test_reconcile_faro_bundle_returns_true_when_rum_disabled(monkeypatch):
@@ -156,9 +148,6 @@ def test_reconcile_faro_bundle_resyncs_on_upstream_drift(monkeypatch):
         assert _reconcile_faro_bundle("svc-1", run_id=13) is True
     dl_mock.assert_awaited_once_with("svc-1", "2.2.2", "tok-123", expected_current_version="2.2.2")
     purge_mock.assert_called_once_with("svc-1", "tok-123")
-
-
-# ── _run_rum_discovery_cron & _run_rum_ledger_sweep ─────────────────────────
 
 
 def test_rum_discovery_cron_refuses_when_dev_no_crons(monkeypatch):
@@ -296,9 +285,6 @@ def test_manual_rum_endpoints_and_quarantine_routes():
         assert r2.json()["run_id"] == 100
 
 
-# ── Pure Helpers (_elapsed_since, _extract_log_text, get_scheduler) ─────────
-
-
 def test_elapsed_since_formats_seconds_and_minutes():
     now = time.time()
     s_short = _elapsed_since(now - 12.3)
@@ -332,9 +318,6 @@ def test_get_scheduler_returns_singleton(monkeypatch):
     assert s1 is s2
 
 
-# ── _log_and_add_progress ───────────────────────────────────────────────────
-
-
 def test_log_and_add_progress_routes_status_warning_and_error():
     event = {"type": "warning", "message": "watch out"}
     with (
@@ -345,9 +328,6 @@ def test_log_and_add_progress_routes_status_warning_and_error():
         _log_and_add_progress(run_id=1, service_id="svc-1", event=event)
     add_prog.assert_called_once_with(1, event)
     mock_logger.warning.assert_called_once()
-
-
-# ── _check_disk_space ───────────────────────────────────────────────────────
 
 
 def test_check_disk_space_passes_when_plenty_free(tmp_path):
@@ -378,9 +358,6 @@ def test_check_disk_space_does_not_block_on_probe_failure(tmp_path):
     with patch("shutil.disk_usage", side_effect=OSError("gone")):
         ok, msg = _check_disk_space(str(tmp_path), "svc", "sync")
     assert ok is True and msg == ""
-
-
-# ── Merged from test_scheduler_apscheduler_stress.py & watchdog.py ──────────
 
 
 def test_apscheduler_max_instances_1_waits_for_cleanup(monkeypatch, caplog):
@@ -543,9 +520,6 @@ def test_cron_task_heartbeat_thread_releases_its_connection(monkeypatch):
     mock_release.assert_called_once_with()
 
 
-# ── Merged from test_dev_mode_no_crons.py ──────────────────────────────────
-
-
 def test_dev_mode_no_crons_returns_false_when_unset(monkeypatch):
     monkeypatch.delenv("FLA_DEV_NO_CRONS", raising=False)
     assert dev_mode_no_crons() is False
@@ -647,9 +621,6 @@ def test_ingest_entry_points_refuse_when_kill_switch_on(monkeypatch, caplog, fn_
     assert any("FLA_DEV_NO_CRONS=1" in r.message for r in caplog.records)
 
 
-# ── Merged from test_scheduler_branches.py ──────────────────────────────────
-
-
 def test_display_label_collapses_when_name_matches_id():
     assert _display_label({"service_name": "svc-1", "name": "svc-1"}, "svc-1") == "svc-1"
 
@@ -712,9 +683,6 @@ def test_service_has_alerts_returns_false_when_count_zero():
 def test_service_has_alerts_defaults_to_true_on_exception():
     with patch("backend.core.metadata.count_alerts", side_effect=RuntimeError("corrupt")):
         assert sched._service_has_alerts("svc") is True
-
-
-# ── Merged from test_scheduler_reschedule_or_add.py ──────────────────────────
 
 
 def _scheduler():
@@ -818,9 +786,6 @@ def test_forwards_status_duration_error_and_run_id(monkeypatch):
     )
 
 
-# ── Merged from test_scheduler_timing.py ──────────────────────────────────
-
-
 class TestRunServiceCronSignature:
     @pytest.mark.parametrize("param", ["start_time", "end_time"])
     def test_time_params_are_str_not_float(self, param):
@@ -917,8 +882,6 @@ def test_log_discovery_retry_boundary_uses_monotonic_execution_time(monkeypatch,
     assert sleep.call_count == expected_polls - 1
     assert {call.kwargs["start_time"] for call in discover.call_args_list} == {start_time}
 
-
-# ── Merged from test_heartbeat.py ────────────────────────────────────────────
 
 SID = "svc-heartbeat"
 JOB = "heartbeat_job"

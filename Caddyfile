@@ -53,15 +53,10 @@
 		-X-Backend-Host
 		-X-Served-By
 		-X-Edgecompute-Host
-		# HSTS: tells browsers to always use HTTPS for this domain for 1 year.
 		Strict-Transport-Security "max-age=31536000; includeSubDomains"
-		# Clickjacking protection.
 		X-Frame-Options "DENY"
-		# MIME-sniffing protection.
 		X-Content-Type-Options "nosniff"
-		# Don't leak full URL in Referer to other origins.
 		Referrer-Policy "strict-origin-when-cross-origin"
-		# Disable browser features we don't use.
 		Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
 		# Process-isolate from any cross-origin opener so a popup'd or
 		# embedded context can't access window.opener. Pair with the
@@ -156,7 +151,6 @@
 		request_header X-Forwarded-For {http.request.remote.host}
 		request_header X-Proxied-By-Caddy "true"
 
-		# Named matcher: TCP peer is an actual Fastly edge IP (IPv4 + IPv6).
 		@from_fastly_v4 {
 			remote_ip 23.235.32.0/20 43.249.72.0/22 90.98.0.0/17 90.98.128.0/18 103.244.50.0/24 103.245.222.0/23 103.245.224.0/24 104.156.80.0/20 140.248.64.0/18 140.248.128.0/17 146.75.0.0/17 151.101.0.0/16 157.52.64.0/18 167.82.0.0/17 167.82.128.0/20 167.82.160.0/20 167.82.224.0/20 172.111.64.0/18 185.31.16.0/22 199.27.72.0/21 199.232.0.0/16
 		}
@@ -225,7 +219,6 @@ Policy: https://github.com/fastly/fastly-log-analytics/blob/main/SECURITY.md
 		}
 	}
 
-	# Handle 502/503 errors during server reboots with a beautiful, auto-refreshing page
 	handle_errors {
 		@502_503 {
 			expression {err.status_code} in [502, 503]

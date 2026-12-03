@@ -1799,7 +1799,6 @@ mod tests {
             vcpu_start: 0,
         };
 
-        // 1. Proof loop: current.generation (6) > head.generation (5) must be rejected.
         {
             let day_gt = Day {
                 version: VERSION,

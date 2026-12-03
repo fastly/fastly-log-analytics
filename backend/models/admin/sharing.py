@@ -9,8 +9,6 @@ from pydantic import BaseModel, Field
 from backend.core.product_role import ProductRole
 from backend.models.common.base import OkResponse, PassthroughModel, WireSafeModel
 
-# ── Share-Admin Models (folded from share_admin.py) ───────────────────────────
-
 
 class TosDocument(BaseModel):
     version: str
@@ -210,7 +208,7 @@ class InviteRecord(PassthroughModel):
     query_start_time: str | None = None
     query_end_time: str | None = None
     created_at: str | None = None
-    # Wire value is the SQLite INTEGER flag, 0 (active) or 1 (revoked), never a JSON
+    # Wire value is an integer flag, 0 (active) or 1 (revoked), never a JSON
     # boolean; the literal keeps the bytes unchanged while staying truthiness-compatible.
     revoked: Literal[0, 1] | None = None
     tos_accepted_at: str | None = None

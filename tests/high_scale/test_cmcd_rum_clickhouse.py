@@ -1,5 +1,3 @@
-"""Unit and real-ClickHouse parity tests for CMCD and RUM queries."""
-
 from __future__ import annotations
 
 import json
@@ -232,7 +230,6 @@ def test_cmcd_cold_streaming_folds_probe_into_timeseries_and_reduces_queries(
     )
     res = hs_cmcd.cmcd_aggregates(svc, req, "2026-11-25T10:00:00Z", "2026-11-25T10:20:00Z", None, False)
 
-    # Cold /streaming drops from 5 queries to 4 by folding probe into timeseries.
     assert len(client.calls) == 4
     markers = {re.search(r"/\* (cmcd:\w+) \*/", sql).group(1) for sql, _, _ in client.calls}  # type: ignore[union-attr]
     assert markers == {"cmcd:timeseries", "cmcd:sessions", "cmcd:session_breakdowns", "cmcd:breakdowns"}
@@ -424,7 +421,6 @@ def test_cmcd_30d_samples_sessions_scales_counts_and_falls_back_when_empty(
     assert res["stream_type_dist"][0]["session_count"] == 240
     assert res["stream_type_dist"][0]["request_count"] == 1000
 
-    # Sparse-window fallback: if sampled run finds 0 events, falls back once to unsampled (stride=1).
     hs_cmcd._memo.cache.clear()
     seen_sampled: list[bool] = []
 
@@ -594,7 +590,6 @@ def test_rum_analytics_folds_counts_trends_pages_to_5_queries_with_tight_prewher
             },
         )
 
-    # Query count reduced from 7 -> 5!
     assert len(client.calls) == 5
     markers = {re.search(r"/\* (\w+) \*/", sql).group(1) for sql, _, _ in client.calls}  # type: ignore[union-attr]
     assert markers == {
@@ -1112,7 +1107,6 @@ def test_real_clickhouse_cmcd_and_rum_parity(monkeypatch: pytest.MonkeyPatch) ->
     ch_client = ClickHouseClient(cfg, transport=httpx.MockTransport(_transport))
     svc = _service(ch_client, "svc-ch")
 
-    # Baseline (live_ch=False) vs Optimized (live_ch=True) for both CMCD and RUM.
     with patch("backend.high_scale.cmcd._is_live_clickhouse_client", return_value=False):
         cmcd_base = hs_cmcd._cmcd_aggregates_compute(
             svc, CmcdRequest(bucket_seconds=300, top_n=10), "2026-11-25T10:00:00Z", "2026-11-25T10:15:00Z", None, False
@@ -1125,14 +1119,12 @@ def test_real_clickhouse_cmcd_and_rum_parity(monkeypatch: pytest.MonkeyPatch) ->
     cmcd_live.pop("section_timings", None)
     assert cmcd_live == cmcd_base
 
-    # Empty CMCD window under live ClickHouse path returns empty_cmcd_aggregates cleanly.
     with patch("backend.high_scale.cmcd._is_live_clickhouse_client", return_value=True):
         cmcd_empty = hs_cmcd._cmcd_aggregates_compute(
             svc, CmcdRequest(bucket_seconds=300, top_n=10), "2026-11-20T10:00:00Z", "2026-11-20T10:15:00Z", None, False
         )
     assert cmcd_empty["has_data"] is False
 
-    # RUM parity (both unfiltered and filtered).
     for flts in (None, {"country": {"mode": "include", "values": ["US"]}}):
         with patch("backend.high_scale.rum._is_live_clickhouse_client", return_value=False):
             rum_base = hs_rum.rum_analytics(svc, "2026-11-25T10:00:00Z", "2026-11-25T12:00:00Z", filters=flts)

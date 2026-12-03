@@ -65,7 +65,6 @@ export const FIELD_DUCKDB_TYPES: Record<string, DuckDBColumnType> = {
   tls_ciphers_sha: "VARCHAR",
   io_input_format: "VARCHAR",
   io_output_format: "VARCHAR",
-  // Additional catalog columns required by Pages 8–15 (F18–F26):
   elapsed: "BIGINT",
   ttfb: "DOUBLE",
   ottfb: "DOUBLE",
@@ -149,7 +148,6 @@ export const FIELD_DUCKDB_TYPES: Record<string, DuckDBColumnType> = {
   sample_prob: "DOUBLE",
   trace_id: "VARCHAR",
   span_id: "VARCHAR",
-  // Long-form alias columns for Pages 8–15 compatibility:
   path: "VARCHAR",
   query_string: "VARCHAR",
   cache_status: "VARCHAR",
@@ -215,7 +213,6 @@ const CUSTOM_DUCKDB_TYPES: Record<CustomField["type"], DuckDBColumnType> = {
   boolean: "BOOLEAN",
 };
 
-/** Column types of the custom fields the `requests` table holds. */
 type CustomTypes = ReadonlyMap<string, DuckDBColumnType>;
 
 export type IngestedFileMeta = {
@@ -1210,7 +1207,6 @@ export class DuckDBAnalyticalEngine extends ParquetBindingStore {
     );
   }
 
-  /** Registers the files, describes each schema group, and always drops them. */
   private withParquetGroups(
     accesses: readonly ParquetAccess[],
     options: AggregateQueryOptions,
@@ -1356,7 +1352,6 @@ export class DuckDBAnalyticalEngine extends ParquetBindingStore {
     if (fields.length > 0) {
       const typeOf: FieldTypeOf = (field) =>
         FIELD_DUCKDB_TYPES[field] ?? customTypes.get(field)!;
-      // The same per-field bounds as a one-file `queryRelation`.
       const candidateLimit = Math.min(4096, Math.floor(150_000 / fields.length));
       const fieldByteCap = Math.floor((32 * 1024 * 1024) / fields.length);
       // An inlined base rescans the Parquet once per card branch, and one
@@ -1700,7 +1695,6 @@ function valueTypes(fields: readonly string[], typeOf: FieldTypeOf) {
   return [...new Set(fields.map(typeOf))];
 }
 
-/** One row per field (and file): `field_idx`, `nn`, `d`, and `ml` when asked. */
 function fieldStatsSql(
   fields: readonly string[],
   file: boolean,
@@ -1870,7 +1864,6 @@ function isParquetAccessList(
   return Array.isArray(files);
 }
 
-/** Groups registered Parquet files whose schemas match exactly, in input order. */
 /**
  * Groups the files by the schemas their footers settled, or null when any
  * file's schema is unknown and the read must describe them.

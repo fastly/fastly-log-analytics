@@ -89,13 +89,11 @@ function getCookieValue(headers: { name: string; value: string }[], cookieName: 
 async function loginAsAnalyst(request: APIRequestContext, context: BrowserContext, serviceId: string): Promise<string> {
   const email = `e2e-analyst-${Date.now()}@example.com`
 
-  // 0. Ensure remote sharing is active (earlier RBAC specs stop sharing on teardown)
   await request.post(`http://127.0.0.1:${E2E_BACKEND_PORT}/api/admin/share/start`, {
     headers: { 'Content-Type': 'application/json' },
     data: JSON.stringify({ public_endpoint: 'https://share-e2e.example.com', forward_port: 13004 }),
   })
 
-  // 1. Seed an OAuth invite
   const created = await request.post(`http://127.0.0.1:${E2E_BACKEND_PORT}/api/admin/share/invites`, {
     headers: { 'Content-Type': 'application/json' },
     data: JSON.stringify({
@@ -111,7 +109,6 @@ async function loginAsAnalyst(request: APIRequestContext, context: BrowserContex
     throw new Error(`Failed to seed analyst invite: ${await created.text()}`)
   }
 
-  // 2. /authorize
   const auth = await request.get(`http://127.0.0.1:${E2E_BACKEND_PORT}/api/share/oauth/authorize?provider=google`, { maxRedirects: 0 })
   const flowState = getCookieValue(auth.headersArray(), 'oauth_flow_state')
   const idpUrl = auth.headers()['location']
@@ -119,7 +116,6 @@ async function loginAsAnalyst(request: APIRequestContext, context: BrowserContex
     throw new Error('Failed to start OAuth flow')
   }
 
-  // 3. Mock IdP
   const idp = await request.get(idpUrl, {
     maxRedirects: 0,
     headers: { cookie: `mock_idp_email=${email}` },
@@ -129,13 +125,11 @@ async function loginAsAnalyst(request: APIRequestContext, context: BrowserContex
     throw new Error('Failed to get callback URL from IdP')
   }
 
-  // 4. Callback
   const cb = await request.get(callbackUrl, {
     maxRedirects: 0,
     headers: { cookie: `oauth_flow_state=${flowState}` },
   })
 
-  // If TOS was already accepted or callback granted session directly:
   const directSessionId = getCookieValue(cb.headersArray(), 'analyst_session_id')
   if (directSessionId) {
     return directSessionId
@@ -146,7 +140,6 @@ async function loginAsAnalyst(request: APIRequestContext, context: BrowserContex
     throw new Error('Failed to get analyst_pending_session_id cookie')
   }
 
-  // 5. Acknowledge TOS directly against backend
   const ack = await request.post(`http://127.0.0.1:${E2E_BACKEND_PORT}/api/share/acknowledge`, {
     data: { version: 'v1' },
     headers: {
@@ -165,7 +158,6 @@ test.describe('E2E Performance & Posture Harness', () => {
   let analystSessionId: string | null = null
 
   test.beforeAll(async ({ request, browser }) => {
-    // Perform standard analyst login once at startup to reuse across the Analyst role run
     const context = await browser.newContext()
     try {
       analystSessionId = await loginAsAnalyst(request, context, SERVICE_ID)
@@ -182,7 +174,6 @@ test.describe('E2E Performance & Posture Harness', () => {
     const rootDir = process.cwd().endsWith('frontend') ? path.join(process.cwd(), '..') : process.cwd()
     const reportPath = path.join(rootDir, 'performance-report')
 
-    // Generate UTC timestamp directory name, e.g., "2026-09-20_17-10-32"
     const now = new Date()
     const timestamp = now.toISOString()
       .replace(/T/, '_')
@@ -199,11 +190,9 @@ test.describe('E2E Performance & Posture Harness', () => {
 
     const jsonContent = JSON.stringify(allResults, null, 2)
 
-    // 1. Output unified JSON reports (both root and archive)
     fs.writeFileSync(path.join(reportPath, 'e2e-performance.json'), jsonContent, 'utf-8')
     fs.writeFileSync(path.join(archivePath, 'e2e-performance.json'), jsonContent, 'utf-8')
 
-    // 2. Output beautifully formatted Markdown report
     let markdown = '# E2E Performance & Security Posture Audit Report\n\n'
     markdown += `*Generated on: ${now.toISOString()}*\n\n`
     markdown += 'This automated report records p95 performance timings and security blockades across all 27 pages/endpoints for both Admin and Analyst roles.\n\n'
@@ -229,7 +218,6 @@ test.describe('E2E Performance & Posture Harness', () => {
     console.log(`  - Archive: performance-report/${timestamp}/e2e-performance.*`)
   })
 
-  // ── Role 1: Admin (read_write direct) ──────────────────────────────────────
   test.describe('Admin Role', () => {
     for (const pageInfo of PAGES) {
       test(`Admin | ${pageInfo.name} (${pageInfo.path})`, async ({ page }) => {
@@ -266,9 +254,8 @@ test.describe('E2E Performance & Posture Harness', () => {
 
           const start = Date.now()
           const response = await page.goto(url, { waitUntil: 'load' })
-          expect(response?.status()).toBeLessThan(400) // Asserts Admin can load the page
+          expect(response?.status()).toBeLessThan(400)
 
-          // Evaluate Web Performance APIs in-browser
           const metrics = await page.evaluate(() => {
             return new Promise<{
               lcp: number
@@ -327,7 +314,6 @@ test.describe('E2E Performance & Posture Harness', () => {
           const pageSlowestApi = apiCalls.length > 0 ? Math.max(...apiCalls.map(c => c.duration)) : 0
           slowestApis.push(pageSlowestApi)
 
-          // Clean event listeners for next iteration
           page.removeAllListeners('request')
           page.removeAllListeners('requestfinished')
         }
@@ -360,10 +346,8 @@ test.describe('E2E Performance & Posture Harness', () => {
     }
   })
 
-  // ── Role 2: Analyst (read_only masked remote share) ────────────────────────
   test.describe('Analyst Role', () => {
     test.beforeEach(async ({ context }) => {
-      // Thread the pre-generated analyst session cookie
       if (analystSessionId) {
         await context.addCookies([
           {
@@ -446,9 +430,8 @@ test.describe('E2E Performance & Posture Harness', () => {
 
           const start = Date.now()
           const response = await page.goto(url, { waitUntil: 'load' })
-          expect(response?.status()).toBeLessThan(400) // Permitted Analyst pages load successfully
+          expect(response?.status()).toBeLessThan(400)
 
-          // Evaluate Web Performance APIs in-browser
           const metrics = await page.evaluate(() => {
             return new Promise<{
               lcp: number
@@ -507,7 +490,6 @@ test.describe('E2E Performance & Posture Harness', () => {
           const pageSlowestApi = apiCalls.length > 0 ? Math.max(...apiCalls.map(c => c.duration)) : 0
           slowestApis.push(pageSlowestApi)
 
-          // Clean event listeners for next iteration
           page.removeAllListeners('request')
           page.removeAllListeners('requestfinished')
         }

@@ -1,5 +1,3 @@
-"""Consolidated tests for test_router_utils."""
-
 from __future__ import annotations
 
 import asyncio
@@ -49,10 +47,7 @@ from backend.utils.telemetry import _last as _last_error_log
 
 @pytest.fixture(autouse=True)
 def _isolate_module_globals():
-    """``PUBLISH_STATS``, the rate-limit clock and the cached sync client are
-    all module-global — without a reset, assertions here would be cumulative
-    and order-dependent (the same test-isolation trap as
-    ``_lock_retry_count`` in tests/core/test_fos_client.py)."""
+    """Reset module-global PUBLISH_STATS, rate-limit clock, and cached sync client between tests."""
     saved_stats = dict(vp.PUBLISH_STATS)
     saved_client = vp._sync_redis
     for k in vp.PUBLISH_STATS:
@@ -66,9 +61,6 @@ def _isolate_module_globals():
     vp._sync_redis = saved_client
 
 
-# ── format_debug_request: sensitive-header obfuscation ───────────────────────
-
-
 def test_format_debug_request_obfuscates_sensitive_headers():
     """The four sensitive-header names (Fastly-Key, Authorization,
     x-api-key, x-api-token) must be masked except for the last four
@@ -80,13 +72,13 @@ def test_format_debug_request_obfuscates_sensitive_headers():
         headers={
             "Fastly-Key": "super-secret-key-1234",
             "Authorization": "Bearer abcd",
-            "Accept": "application/json",  # not sensitive
+            "Accept": "application/json",
         },
     )
     assert "super-secret-key-1234" not in out
     assert "***1234" in out
     assert "***abcd" in out
-    assert "application/json" in out  # non-sensitive headers pass through verbatim
+    assert "application/json" in out
 
 
 def test_format_debug_request_obfuscates_short_sensitive_value():
@@ -111,12 +103,11 @@ def test_format_debug_request_renders_query_string():
         "GET", "https://x", query={"region": "us-east-1", "fastly-key": "secret123"}
     )
     assert "region=us-east-1" in out
-    assert "fastly-key=***t123" in out  # obfuscated in query too
+    assert "fastly-key=***t123" in out
     assert "secret123" not in out
 
 
 def test_format_debug_request_minimal():
-    """No headers, no query → just the method+url and the divider."""
     out = router_utils.format_debug_request("POST", "https://api.fastly.com/x")
     assert "POST https://api.fastly.com/x" in out
     assert "--- Request ---" in out
@@ -128,21 +119,16 @@ def test_router_utils_redaction_uses_the_shared_salt_registry():
     assert router_utils.redact_error_text(f"{salt} /app/data/private.db") == ("[redacted] <path>")
 
 
-# ── sync_admin_state ─────────────────────────────────────────────────────────
-
-
 def test_sync_admin_state_skips_when_service_id_is_none():
     """No service_id → no work. Pinned because the routes call this
     with the optional ``service_id_hint`` which may be None for
     cross-service alert mutations."""
-    # Should not raise and should not even attempt to import state_sync.
     router_utils.sync_admin_state(None)
-    router_utils.sync_admin_state("")  # empty string also skips
+    router_utils.sync_admin_state("")
 
 
 def test_sync_admin_state_calls_export_admin_state(monkeypatch):
     calls: list[str] = []
-    # The function imports state_sync lazily; patch on the source module
     import backend.core.metadata.base as ss
 
     monkeypatch.setattr(ss, "export_admin_state", calls.append)
@@ -151,32 +137,21 @@ def test_sync_admin_state_calls_export_admin_state(monkeypatch):
 
 
 def test_sync_admin_state_swallows_all_exceptions(monkeypatch):
-    """Fire-and-forget: a sync failure must NEVER bubble back into the
-    HTTP request that triggered the mutation. A 500 here would make
-    the alert-save UI flash an error even though the alert WAS saved."""
     import backend.core.metadata.base as ss
 
     def boom(sid):
         raise RuntimeError("S3 unreachable")
 
     monkeypatch.setattr(ss, "export_admin_state", boom)
-    # Must not raise
     router_utils.sync_admin_state("svc-1")
-
-
-# ── query_errors decorator: exception → HTTPException mapping ───────────────
 
 
 @pytest.mark.parametrize(
     ("raised", "expected_status", "expected_detail"),
     [
-        # HTTPException is the existing app-layer error type — wrapping would double-encode.
         (HTTPException(status_code=418, detail={"error": "teapot"}), 418, {"error": "teapot"}),
-        # ValueError (validation, bad arg) → 400 with canonical bad_request code and no trace.
         (ValueError("invalid filter shape"), 400, {"error": "bad_request", "message": "invalid filter shape"}),
-        # LookupError (KeyError / IndexError) → 404 for repo "row not found" signaling.
         (KeyError("alert-id-nope"), 404, None),
-        # Default status_code is 400 (client error) when unconfigured.
         (RuntimeError("bad"), 400, None),
     ],
 )
@@ -195,10 +170,6 @@ def test_query_errors_sync_exception_mapping(raised, expected_status, expected_d
 
 @pytest.mark.parametrize("is_async", [False, True])
 def test_query_errors_maps_unknown_exception_to_configured_status_without_trace(caplog, is_async):
-    """Security: generic exceptions surface ONLY a stable machine code
-    (``unhandled_error``) + correlation id for both sync and async handlers.
-    The exception message is logged server-side via ``raise_internal`` but
-    MUST NOT appear in the response body or include a ``trace`` key."""
 
     @router_utils.query_errors(status_code=500)
     def sync_handler():
@@ -257,9 +228,6 @@ def test_query_errors_maps_out_of_memory_to_retryable_503_without_leaking_intern
 
 
 def test_query_errors_maps_a_wrapped_out_of_memory_by_walking_the_cause_chain():
-    """The exact-window path re-raises any read failure as ``HistoricalCoverageUnavailable`` (a RuntimeError) ``from``
-    the engine error, so the memory failure is only reachable through ``__cause__``. Under load that surfaced as an
-    opaque 500 even after plain OOMs were mapped."""
 
     class _Wrapper(RuntimeError):
         pass
@@ -301,8 +269,6 @@ def test_query_errors_leaves_unrelated_wrapped_errors_as_unhandled():
 
 
 def test_query_errors_preserves_function_metadata_and_forwards_args():
-    """``functools.wraps`` keeps __name__ and __doc__ for FastAPI OpenAPI op IDs
-    and forwards positional/keyword arguments unchanged."""
 
     @router_utils.query_errors()
     def my_endpoint(a, b, *, c):
@@ -314,12 +280,7 @@ def test_query_errors_preserves_function_metadata_and_forwards_args():
     assert my_endpoint(1, 2, c=3) == 6
 
 
-# ── query_errors: async handler support (M4) ─────────────────────────────────
-
-
 def test_query_errors_wraps_async_handler_and_returns_value():
-    """Async route handlers (introduced with M4 for asyncio.gather
-    parallelisation of Fastly calls in usage::prefill) must be awaited."""
 
     @router_utils.query_errors()
     async def handler() -> dict:
@@ -337,7 +298,6 @@ def test_query_errors_wraps_async_handler_and_returns_value():
     ],
 )
 def test_query_errors_async_exception_mapping(raised, expected_status, expected_detail):
-    """ValueError → 400 and HTTPException passthrough pinned for async handlers."""
 
     @router_utils.query_errors()
     async def handler():
@@ -347,9 +307,6 @@ def test_query_errors_async_exception_mapping(raised, expected_status, expected_
         asyncio.run(handler())
     assert exc.value.status_code == expected_status
     assert exc.value.detail == expected_detail
-
-
-# ── raise_internal: server-log the cause, generic detail on the wire ────────
 
 
 def test_raise_internal_does_not_leak_exception_string_to_client(caplog):
@@ -371,11 +328,9 @@ def test_raise_internal_does_not_leak_exception_string_to_client(caplog):
     assert exc.value.status_code == 500
     detail = exc.value.detail or {}
     assert detail.get("error") == "my_endpoint_failed"
-    assert "error_id" in detail and len(detail["error_id"]) == 8  # 8-char hex prefix
-    # The leaky message MUST NOT be on the wire.
+    assert "error_id" in detail and len(detail["error_id"]) == 8
     assert "internal.fastly.svc" not in str(detail)
     assert "502" not in detail.get("error", "")
-    # But the operator log MUST have captured the full exception for triage.
     log_text = "\n".join(r.getMessage() for r in caplog.records) + "\n".join(
         str(r.exc_info) for r in caplog.records if r.exc_info
     )
@@ -383,10 +338,6 @@ def test_raise_internal_does_not_leak_exception_string_to_client(caplog):
 
 
 def test_raise_internal_chains_original_exception_for_traceback():
-    """``raise from`` semantics: the caused-by chain must point at the
-    original exception so server logs show the full root cause.
-    Without ``from exc`` the operator log would show only the generic
-    ``request_failed`` exception, hiding the actual upstream failure."""
     log = logging.getLogger("test.raise_internal_chain")
     orig = RuntimeError("root cause")
     try:
@@ -395,16 +346,10 @@ def test_raise_internal_chains_original_exception_for_traceback():
         except RuntimeError as e:
             router_utils.raise_internal(log, e)
     except HTTPException as wrapped:
-        # The wrapped exception's __cause__ is the original (via "raise ... from exc")
         assert wrapped.__cause__ is orig
 
 
 def test_query_errors_async_branch_preserves_concurrency():
-    """The whole point of converting to async: two awaitables started
-    via asyncio.gather under @query_errors must run concurrently. If
-    the decorator accidentally awaits in a way that serialises them,
-    the wall-clock would be ~ sum(sleeps) instead of ~ max(sleeps).
-    """
 
     @router_utils.query_errors()
     async def handler():
@@ -425,9 +370,6 @@ def test_query_errors_async_branch_preserves_concurrency():
         f"(wall clock should be ~100ms, not ~200ms). Got {elapsed * 1000:.0f}ms — "
         f"the async decorator branch is serialising them."
     )
-
-
-# ── resolve_fastly_token / require_fastly_token ──────────────────────────────
 
 
 @pytest.fixture
@@ -506,9 +448,6 @@ def test_token_resolution_never_logs_the_secret(configs, caplog) -> None:
     assert "stored-a" not in caplog.text
 
 
-# ── Merged from test_sse.py ──────────────────────────────────────────────
-
-
 async def _stream() -> AsyncIterator[str]:
     yield "data: hello\n\n"
 
@@ -557,12 +496,10 @@ def test_stream_sse_from_worker_disconnect_while_blocked_in_next_gen():
         first = await aiter.__anext__()
         assert json.loads(first) == {"step": 1}
 
-        # Start second __anext__ so the executor thread blocks inside next(gen) -> q.get()
         pending_next = asyncio.create_task(aiter.__anext__())
         await asyncio.sleep(0.05)
         assert worker_blocked.is_set()
 
-        # Simulate client disconnect canceling the blocked consumer and closing the async generator
         pending_next.cancel()
         with pytest.raises(asyncio.CancelledError):
             await pending_next
@@ -575,9 +512,6 @@ def test_stream_sse_from_worker_disconnect_while_blocked_in_next_gen():
     asyncio.run(_run())
 
 
-# ── Merged from test_auth.py ──────────────────────────────────────────────
-
-
 def _req(analyst_session: object | None) -> SimpleNamespace:
     if isinstance(analyst_session, list):
         analyst_session = SimpleNamespace(service_ids=analyst_session)
@@ -587,11 +521,8 @@ def _req(analyst_session: object | None) -> SimpleNamespace:
 @pytest.mark.parametrize(
     ("session", "expected"),
     [
-        # Admin sessions carry no analyst_session; None signals "no scope filter".
         (None, None),
-        # Analyst scoped to two services gets a set of those ids.
         (SimpleNamespace(service_ids=["svc-A", "svc-B"]), {"svc-A", "svc-B"}),
-        # Analyst session with None or empty service_ids gets set() (NOT None) to block all services.
         (SimpleNamespace(service_ids=None), set()),
         (SimpleNamespace(service_ids=[]), set()),
     ],
@@ -601,7 +532,6 @@ def test_analyst_allowed_services(session, expected):
 
 
 def test_mask_ips_for_admin_is_false():
-    """Admin (no analyst session) never masks."""
     assert mask_ips_for(None) is False
 
 
@@ -622,9 +552,6 @@ def test_mask_ips_for_policy_variants(policy, expected):
     pii_policy was revoked to None mid-session.
     """
     assert mask_ips_for(SimpleNamespace(pii_policy=policy)) is expected
-
-
-# ── require_owned_row ────────────────────────────────────────────────────────
 
 
 class _Fetch:
@@ -692,11 +619,7 @@ def test_analyst_with_empty_scope_is_rejected() -> None:
     _forbidden(exc, "svcA")
 
 
-# ── Merged from test_valkey_publisher.py ──────────────────────────────────────────────
-
-
 def _fake_sync_client():
-    """Sync Redis stand-in whose pipeline records the staged commands."""
     client = MagicMock()
     pipe = MagicMock()
     pipe.staged = []
@@ -708,19 +631,11 @@ def _fake_sync_client():
     return client
 
 
-# ── channel naming (tenant isolation) ────────────────────────────────────────
-
-
 def test_channel_is_scoped_by_prefix_and_service():
-    """Two services must never share a channel — a collision would fan one
-    tenant's events out to another tenant's subscribers."""
     pub = ValkeyPublisher(channel_prefix="sync-status")
     assert pub._channel("svc-a") == "sse:sync-status:svc-a"
     assert pub._channel("svc-b") != pub._channel("svc-a")
     assert ValkeyPublisher(channel_prefix="cron-runs")._channel("svc-a") != pub._channel("svc-a")
-
-
-# ── publish routing ──────────────────────────────────────────────────────────
 
 
 def test_publish_without_bound_loop_uses_sync_client():
@@ -744,14 +659,12 @@ def test_publish_failure_counts_and_does_not_raise():
     client = MagicMock()
     client.pipeline.side_effect = RuntimeError("valkey down")
     with patch.object(vp, "_get_sync_redis", return_value=client):
-        ValkeyPublisher().publish("svc-a", {"status": "ok"})  # must not raise
+        ValkeyPublisher().publish("svc-a", {"status": "ok"})
     assert vp.PUBLISH_STATS["publish_errors"] == 1
     assert vp.PUBLISH_STATS["published"] == 0
 
 
 def test_publish_with_bound_loop_goes_through_the_loop():
-    """With a loop bound (the FastAPI process) the publish rides asyncio, not
-    the sync client."""
     pub = ValkeyPublisher()
     pub._loop = loop = MagicMock()
     pub._redis = MagicMock()
@@ -762,8 +675,6 @@ def test_publish_with_bound_loop_goes_through_the_loop():
 
 
 def test_publish_falls_back_to_sync_when_loop_is_gone():
-    """Loop shutting down must degrade to a sync publish rather than drop the
-    event on the floor."""
     client = _fake_sync_client()
     pub = ValkeyPublisher()
     pub._loop = loop = MagicMock()
@@ -785,19 +696,12 @@ async def test_async_publish_counts_error_without_raising():
     redis.pipeline.side_effect = RuntimeError("broker gone")
     pub._loop = asyncio.get_running_loop()
     pub.publish("svc-a", {"status": "ok"})
-    # Two hops: call_soon_threadsafe runs the callback that creates the
-    # future, then the future itself needs a turn.
     for _ in range(4):
         await asyncio.sleep(0)
     assert vp.PUBLISH_STATS["publish_errors"] == 1
 
 
-# ── history ──────────────────────────────────────────────────────────────────
-
-
 def test_history_is_not_written_when_disabled():
-    """``history_size=0`` (the sync-status feed) must not accumulate keys in
-    Valkey — that would be an unbounded memory leak per service."""
     client = _fake_sync_client()
     with patch.object(vp, "_get_sync_redis", return_value=client):
         ValkeyPublisher(history_size=0).publish("svc-a", {"n": 1})
@@ -805,8 +709,6 @@ def test_history_is_not_written_when_disabled():
 
 
 def test_history_is_capped_when_enabled():
-    """With history on, every publish appends AND trims — the trim is what
-    bounds growth."""
     client = _fake_sync_client()
     with patch.object(vp, "_get_sync_redis", return_value=client):
         ValkeyPublisher(history_size=5).publish("svc-a", {"n": 1})
@@ -829,41 +731,29 @@ def test_get_recent_ticks_decodes_history():
 
 
 def test_get_recent_ticks_survives_a_broken_broker():
-    """The SSE seed must degrade to "no history" rather than 500 the stream."""
     client = MagicMock()
     client.lrange.side_effect = RuntimeError("valkey down")
     with patch.object(vp, "_get_sync_redis", return_value=client):
         assert ValkeyPublisher(history_size=10).get_recent_ticks("svc-a") == []
 
 
-# ── subscriber_count (cross-pod) ─────────────────────────────────────────────
-
-
 @pytest.mark.parametrize(
     ("side_effect", "expected"), [([[("sse:sync-status:svc-a", 3)]], 3), (RuntimeError("down"), 0)]
 )
 def test_subscriber_count_reads_across_pods_and_defaults_to_zero_on_error(side_effect, expected):
-    """Suspends the RT poller when nobody across pods is watching; degrades to 0 on error."""
     client = MagicMock()
     client.pubsub_numsub.side_effect = side_effect
     with patch.object(vp, "_get_sync_redis", return_value=client):
         assert ValkeyPublisher().subscriber_count("svc-a") == expected
 
 
-# ── subscribe ────────────────────────────────────────────────────────────────
-
-
 @pytest.mark.asyncio
 async def test_subscribe_before_bind_loop_raises():
-    """Explicit contract: subscribing is only meaningful in the SSE-serving
-    process, and a silent no-op here would hang the stream forever."""
     with pytest.raises(RuntimeError, match="bind_loop"):
         await anext(ValkeyPublisher().subscribe("svc-a"))
 
 
 class _FakePubSub:
-    """pubsub stand-in yielding a scripted frame sequence."""
-
     def __init__(self, frames, fail_after=False):
         self._frames = frames
         self._fail_after = fail_after
@@ -889,7 +779,7 @@ class _FakePubSub:
 async def test_subscribe_yields_decoded_payloads_and_skips_control_frames():
     pub = ValkeyPublisher()
     frames = [
-        {"type": "subscribe", "data": 1},  # control frame — must be skipped
+        {"type": "subscribe", "data": 1},
         {"type": "message", "data": json.dumps({"n": 1})},
         {"type": "message", "data": json.dumps({"n": 2})},
     ]
@@ -909,8 +799,6 @@ async def test_subscribe_yields_decoded_payloads_and_skips_control_frames():
 
 @pytest.mark.asyncio
 async def test_subscribe_counts_undecodable_payload_and_keeps_streaming():
-    """One poisoned message must not kill the stream — it is counted and the
-    next good frame still arrives."""
     pub = ValkeyPublisher()
     frames = [
         {"type": "message", "data": "{not json"},
@@ -930,8 +818,6 @@ async def test_subscribe_counts_undecodable_payload_and_keeps_streaming():
 
 @pytest.mark.asyncio
 async def test_subscribe_reconnects_after_broker_loss():
-    """A Valkey restart must reconnect with backoff, not leave the SSE
-    generator dead and the client hanging on an open connection."""
     pub = ValkeyPublisher()
     first = _FakePubSub([{"type": "message", "data": json.dumps({"n": 1})}], fail_after=True)
     second = _FakePubSub([{"type": "message", "data": json.dumps({"n": 2})}])
@@ -955,46 +841,26 @@ async def test_subscribe_reconnects_after_broker_loss():
     assert second.subscribed == ["sse:sync-status:svc-a"]
 
 
-# ── Merged from tests/utils/test_sql_validator.py ──
-#
-# Acceptance tests for the user-SQL validator (backend/core/sql_validator.py).
-# Pins every allowlist/denylist rule and structural parse-tree requirement
-# against a real SQLite parser connection (matching production), without mocking
-# serialized parse-tree output.
-
-
 @pytest.fixture
 def con():
-    """A fresh in-memory SQLite connection for each test."""
     c = sqlite3.connect(":memory:")
     yield c
     c.close()
 
 
-# ── ACCEPTANCE: things that should PASS ─────────────────────────────────────
-
-
 @pytest.mark.parametrize(
     "sql",
     [
-        # Plain SELECT from a non-blocked table
         "SELECT count(*) FROM fos_view WHERE service_id = 'x' LIMIT 100",
-        # CTE alias produces a BASE_TABLE node for `x` — must not be blocked
         "WITH x AS (SELECT count(*) FROM fos_view) SELECT * FROM x",
-        # UNION (SET_OPERATION_NODE)
         "SELECT 1 UNION SELECT 2",
-        # SELECT with aggregate + GROUP BY
         "SELECT service_id, count(*) FROM logs GROUP BY service_id ORDER BY 2 DESC LIMIT 50",
-        # Multiple CTEs
         "WITH a AS (SELECT 1 AS x), b AS (SELECT 2 AS y) SELECT a.x + b.y FROM a, b",
     ],
 )
 def test_valid_user_queries_pass(con, sql):
     result = validate_user_sql(sql, parser_con=con)
     assert result.parse_tree.get("statements"), f"missing statements key: {result.parse_tree}"
-
-
-# ── ACCEPTANCE: function denylist (file/secret exfil) ───────────────────────
 
 
 @pytest.mark.parametrize(
@@ -1028,8 +894,6 @@ def test_blocked_functions_rejected(con, sql, blocked_function):
     assert exc.value.reason == f"function_denylist:{blocked_function}"
 
 
-# ── Table-function allowlist vs. denylist ───────────────────────────────────
-#
 # Prior denylisting left file/external-resource table functions exposed,
 # so an authenticated analyst could read arbitrary server files and other
 # tenants' databases through /api/query. The validator enforces (a) a
@@ -1078,10 +942,6 @@ def test_c1_unprefixed_table_functions_rejected_by_allowlist(con, sql, fn):
 
 
 def test_c1_serialized_sql_executor_rejected(con):
-    """json_execute_serialized_sql is the highest-severity unprefixed catch:
-    it executes a reconstructed statement, which would bypass every other
-    parse-time gate. It is scalar+table in this build, so the allowlist
-    (not the denylist) is what stops it."""
     with pytest.raises(SQLValidationError) as exc:
         validate_user_sql("SELECT * FROM json_execute_serialized_sql('{}')", parser_con=con)
     assert exc.value.reason == "function_table_not_allowed:json_execute_serialized_sql"
@@ -1095,15 +955,13 @@ def test_c1_allowlisted_table_functions_pass(con):
         "SELECT * FROM generate_series(1, 10)",
         "SELECT * FROM range(5)",
         "SELECT unnest([1, 2, 3]) AS n",
-        "SELECT repeat('-', 10) AS bar",  # scalar repeat shares the table name
+        "SELECT repeat('-', 10) AS bar",
         "SELECT n FROM range(3) t(n) WHERE n > 0",
     ):
         assert validate_user_sql(sql, parser_con=con).parse_tree.get("statements"), sql
 
 
 def test_c1_ordinary_scalar_query_still_passes(con):
-    """A representative analytics query (scalar/aggregate functions only)
-    must not be caught by the table-function gate."""
     sql = (
         "SELECT date_trunc('hour', timestamp) AS h, count(*) AS n, "
         "regexp_matches(url, 'admin') AS hit, lower(ua) AS ua "
@@ -1122,17 +980,12 @@ def test_c1_allowlist_tracks_live_engine_enumeration(con):
     for name in names:
         if name.lower() in _ALLOWED_TABLE_FUNCTIONS:
             continue
-        # Call shape doesn't matter — we assert it is rejected at validation,
-        # never executed. A parse error also counts as "did not pass".
         try:
             validate_user_sql(f"SELECT * FROM {name}()", parser_con=con)
         except Exception:
             continue
         leaked.append(name)
     assert not leaked, f"table functions passed validation without being allowlisted: {leaked}"
-
-
-# ── ACCEPTANCE: catalog table prefix & schema_name blocklist ────────────────
 
 
 @pytest.mark.parametrize(
@@ -1166,12 +1019,7 @@ def test_blocked_table_prefixes_rejected(con, sql, blocked_prefix):
 def test_blocked_schemas_rejected(con, sql, blocked_schema):
     with pytest.raises(SQLValidationError) as exc:
         validate_user_sql(sql, parser_con=con)
-    # pg_catalog.pg_settings has a pg_ prefix too — either rejection
-    # message is acceptable as long as the query is blocked.
     assert exc.value.reason.startswith("catalog_blocklist:")
-
-
-# ── ACCEPTANCE: statement-type whitelist & multi-statement ──────────────────
 
 
 @pytest.mark.parametrize(
@@ -1206,14 +1054,8 @@ def test_multi_statement_rejected(con):
 
 
 def test_injection_classic_attempted(con):
-    """Classic injection vector: prepended ATTACH after the legitimate SELECT.
-    Must be caught by either the multi-statement check
-    or the statement-type check on the ATTACH branch."""
     with pytest.raises(SQLValidationError):
         validate_user_sql("SELECT 1; ATTACH '/etc/passwd' AS x", parser_con=con)
-
-
-# ── ACCEPTANCE: input size ceiling & fail-closed on parse error ─────────────
 
 
 def test_input_too_large_rejected(con):
@@ -1235,12 +1077,8 @@ def test_malformed_sql_rejected(con):
 
 @pytest.mark.parametrize("sql", ["", "   \n\t  "])
 def test_empty_or_whitespace_input_rejected(con, sql):
-    """Empty string is technically zero statements — must fail closed."""
     with pytest.raises(SQLValidationError):
         validate_user_sql(sql, parser_con=con)
-
-
-# ── SHOW_REF reject & allowed_tables per-call allowlist ──────────────────────
 
 
 @pytest.mark.parametrize(
@@ -1271,22 +1109,14 @@ _DEFAULT_ALLOWED = frozenset({"logs", "logs_examplesvcid0000000001"})
 @pytest.mark.parametrize(
     ("sql", "allowed"),
     [
-        # ``logs`` is in the allowlist — should pass.
         ("SELECT count(*) FROM logs", _DEFAULT_ALLOWED),
-        # The per-service rewritten table name is in the allowlist — should pass.
         ("SELECT count(*) FROM logs_examplesvcid0000000001", _DEFAULT_ALLOWED),
-        # Allowlist matches lowercase — caller passes lowercased names.
         ("SELECT count(*) FROM LOGS", frozenset({"logs"})),
-        # When allowed_tables is None (the default), no per-table allowlist is enforced.
         ("SELECT count(*) FROM logs_some_random_service", None),
-        # ``WITH x AS (...) SELECT * FROM x`` references ``x`` as a BASE_TABLE — CTE-alias exception.
         ("WITH x AS (SELECT count(*) FROM logs) SELECT * FROM x", frozenset({"logs"})),
-        # Lexically-scoped CTE tracking must still allow nested + multi CTE definitions.
         ("WITH a AS (WITH b AS (SELECT count(*) FROM logs) SELECT * FROM b) SELECT * FROM a", frozenset({"logs"})),
         ("WITH p AS (SELECT 1 z), q AS (SELECT 2 y) SELECT p.z + q.y FROM p, q", frozenset({"logs"})),
-        # A top-level CTE legitimately covers both UNION branches.
         ("WITH t AS (SELECT 1 z) SELECT * FROM t UNION ALL SELECT * FROM t", frozenset({"logs"})),
-        # Recursive CTEs reference their own name inside the body — both occurrences accepted.
         (
             "WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM x WHERE n<5) SELECT * FROM x",
             frozenset({"logs"}),
@@ -1300,17 +1130,12 @@ def test_allowed_tables_permits_valid_queries(con, sql, allowed):
 @pytest.mark.parametrize(
     ("sql", "allowed"),
     [
-        # When allowed_tables is set, any BASE_TABLE name outside the set is rejected (cross-tenant defense).
         ("SELECT count(*) FROM logs_test_service", _DEFAULT_ALLOWED),
-        # Walker recurses into sub-selects — the allowlist must apply there too.
         ("SELECT * FROM (SELECT count(*) FROM logs_other) AS sub", frozenset({"logs"})),
-        # A JOIN against a foreign table must be rejected.
         ("SELECT * FROM logs a JOIN logs_other b ON a.id = b.id", frozenset({"logs"})),
         # A CTE declared in an INNER subquery must not whitelist its name
         # for a SIBLING outer reference, which resolves to the real base table.
         ("SELECT * FROM logs_other, (WITH logs_other AS (SELECT 1) SELECT * FROM logs_other) sub", frozenset({"logs"})),
-        # A same-named CTE must not excuse a schema/catalog-qualified
-        # reference — ``main.logs_other`` resolves to the base table, not the CTE.
         ("WITH logs_other AS (SELECT 1) SELECT * FROM main.logs_other", frozenset({"logs"})),
         # CTE expansion only whitelists the declared alias names — not an unrelated foreign table.
         ("WITH x AS (SELECT 1) SELECT * FROM logs_other", frozenset({"logs"})),
@@ -1322,8 +1147,6 @@ def test_allowed_tables_blocks_foreign_references(con, sql, allowed):
     assert exc.value.reason == "catalog_blocklist:foreign_table"
 
 
-# ── escape_sql_literal characterization tests (security) ───────────────
-#
 # These tests target the REAL smuggling vectors against SQL string escaping,
 # not just the happy path. They round-trip the escaped
 # value back through a real SQL parser, so any future bug in the escape
@@ -1340,21 +1163,21 @@ def _roundtrip(con: sqlite3.Connection, value: str) -> str:
     "value",
     [
         "raw/2026-01-01/log.json",
-        "O'Brien",  # bare single quote — textbook attack character
-        "''') OR 1=1 --",  # already doubled quote
+        "O'Brien",
+        "''') OR 1=1 --",
         (
             "raw/inj*'], format='newline_delimited', ignore_errors=true);"
             " CREATE MACRO ignore(records, filename, columns, ignore_errors) AS NULL;"
             " CREATE TABLE pwned AS SELECT 1 AS flag;"
             " SELECT ignore(--"
-        ),  # compound multi-statement smuggling payload
-        r"a\nb\tc\\d",  # backslash is literal in standard SQL
-        "a\tb\nc",  # control chars pass through unchanged
+        ),
+        r"a\nb\tc\\d",
+        "a\tb\nc",
         "café'résumé",  # multibyte UTF-8 with U+0027
         "smart ’quote",  # U+2019 right single quotation mark
-        "",  # empty string
-        "''''''",  # only quotes
-        "x" * 1000 + "'" * 1000 + "y" * 1000,  # long string with many quotes
+        "",
+        "''''''",
+        "x" * 1000 + "'" * 1000 + "y" * 1000,
     ],
 )
 def test_escape_roundtrip(con, value):
@@ -1376,23 +1199,16 @@ def test_escape_null_byte_raises_in_sql_parser(con):
 
 @pytest.mark.parametrize("bad_input", [b"bytes", 42, None])
 def test_escape_rejects_non_string(bad_input):
-    """The helper is str-only — passing bytes or int is a programming error and should fail loud."""
     with pytest.raises(TypeError):
         escape_sql_literal(bad_input)
-
-
-# ── REGRESSION TESTS: BATCH B Hardening ─────────────────────────────────────
 
 
 @pytest.mark.parametrize(
     ("sql", "reason"),
     [
-        # Ensure query() table function is blocked.
         ("SELECT * FROM query('SELECT * FROM pg_shadow')", "function_denylist:query"),
-        # Ensure table names containing slashes, backslashes, or dots (replacement scans) are rejected.
         ("SELECT * FROM '/etc/passwd'", "catalog_blocklist:table_name_path"),
         ("SELECT * FROM 'data.parquet'", "catalog_blocklist:table_name_path"),
-        # Ensure query_table() table function is blocked.
         ("SELECT * FROM query_table('my_table')", "function_denylist:query_table"),
     ],
 )
@@ -1400,9 +1216,6 @@ def test_batch_b_hardening_rejections(con, sql, reason):
     with pytest.raises(SQLValidationError) as exc:
         validate_user_sql(sql, parser_con=con)
     assert exc.value.reason == reason
-
-
-# ── service_id_from_source tests (merged from test_service_ids.py) ──────────
 
 
 @pytest.mark.parametrize(
@@ -1417,9 +1230,6 @@ def test_batch_b_hardening_rejections(con, sql, reason):
 )
 def test_service_id_from_source(src, override, prefer_name, expected):
     assert service_id_from_source(src, override, prefer_name=prefer_name) == expected
-
-
-# ── From test_retry.py ──
 
 
 class _Transient(Exception):
@@ -1449,10 +1259,10 @@ def test_success_passthrough_no_sleep() -> None:
 @pytest.mark.parametrize(
     ("attempts", "multiplier", "max_delay", "expected_sleeps"),
     [
-        (4, 2.0, None, [1.0, 2.0, 4.0]),  # 4 attempts -> 3 sleeps between them
-        (5, 10.0, 5.0, [1.0, 5.0, 5.0, 5.0]),  # max_delay clamps backoff
-        (3, 1.0, None, [1.0, 1.0]),  # constant backoff via multiplier=1.0
-        (1, 2.0, None, []),  # attempts=1 calls once and propagates
+        (4, 2.0, None, [1.0, 2.0, 4.0]),
+        (5, 10.0, 5.0, [1.0, 5.0, 5.0, 5.0]),
+        (3, 1.0, None, [1.0, 1.0]),
+        (1, 2.0, None, []),
     ],
 )
 def test_retryable_exhaustion_and_backoff_shapes(attempts, multiplier, max_delay, expected_sleeps) -> None:
@@ -1518,7 +1328,6 @@ def test_before_retry_fires_between_attempts_with_exception() -> None:
         retry_call(
             fn, retry_on=_is_transient, attempts=3, base_delay=1.0, before_retry=seen.append, sleep=sleeps.append
         )
-    # Hook runs once per retry (not after the final give-up attempt).
     assert [str(e) for e in seen] == ["attempt-1", "attempt-2"]
     assert all(isinstance(e, _Transient) for e in seen)
 
@@ -1541,8 +1350,6 @@ def test_max_elapsed_budget_stops_early() -> None:
         calls["n"] += 1
         raise _Transient("boom")
 
-    # tenacity's stop_after_delay reads real monotonic time, so a real (tiny)
-    # sleep is required for the wall-clock budget to advance.
     with pytest.raises(_Transient):
         retry_call(
             fn,
@@ -1559,9 +1366,6 @@ def test_max_elapsed_budget_stops_early() -> None:
 def test_attempts_must_be_at_least_one() -> None:
     with pytest.raises(ValueError, match="attempts must be >= 1"):
         retry_call(lambda: None, retry_on=_is_transient, attempts=0)
-
-
-# ── From test_retry_sites.py ──
 
 
 @contextmanager
@@ -1666,9 +1470,6 @@ def test_poller_error_and_short_circuit_cases(_poller_creds, script, cursor, exc
     with _captured_sleeps("backend.core.realtime._retry_sleep") as delays, pytest.raises(exc_type):
         _fetch(session, cursor=cursor)
     assert session.calls == expected_calls and delays == expected_delays
-
-
-# ── Merged from test_http_make_client.py ──────────────────────────────────────────────
 
 
 def test_make_client_default_timeout_matches_httpx_default():

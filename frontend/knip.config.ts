@@ -1,22 +1,10 @@
 /**
- * Knip config for fastly-log-analytics frontend.
+ * Knip configuration for dead-export and unused-dependency detection (`make knip`).
  *
- * Knip catches dead exports and unused dependencies, but in a Next.js +
- * shadcn/ui codebase a lot of legitimate code looks like "unused":
- *
- *   - shadcn UI components are a vendored design system. Every variant
- *     export (CardFooter, DropdownMenuPortal, …) is intentional public
- *     API even if no current page consumes it. Treating these as
- *     ignored keeps them out of the unused-export list.
- *   - Dynamic imports of stringly-typed package names (e.g. the
- *     ``import('plotly.js-cartesian-dist-min' as any)`` in
- *     PlotlyChart.tsx) are invisible to static analysis. Knip can't
- *     trace the resolution.
- *   - ``openapi-typescript`` is invoked via ``npm run gen:types``, a
- *     package.json script knip doesn't introspect.
- *
- * Run via ``make knip`` (or ``cd frontend && npx knip``). Enforced in CI
- * via ``make ci`` to catch dead exports and unused dependencies early.
+ * Intentional exclusions:
+ *   - Vendored shadcn/base-ui primitives (`components/ui/*`) expose full variant APIs.
+ *   - Dynamic `import('plotly.js-cartesian-dist-min')` in `components/PlotlyChart/index.tsx`.
+ *   - CLI-invoked `openapi-typescript` (`npm run gen:types`).
  */
 import type { KnipConfig } from 'knip'
 
@@ -63,8 +51,6 @@ const config: KnipConfig = {
   ],
 
   ignoreBinaries: [
-    // System binary used by Python test launchers (uv runs the FastAPI
-    // contract backend for the Playwright suite). Not a JS dep.
     'uv',
   ],
 }

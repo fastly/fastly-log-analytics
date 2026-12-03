@@ -28,7 +28,6 @@ def test_slo_burn_mv_sql_schema_conventions():
 
 def test_slo_burn_alert_eval_dict_rows_and_thresholds():
     mock_client = MagicMock()
-    # Below fast/slow burn thresholds
     mock_client.execute.side_effect = [
         [{"req_5m": 500, "err_rate_5m": 0.001, "req_30m": 1500, "err_rate_30m": 0.001}],
         [{"req_1h": 3000, "err_rate_1h": 0.001, "req_6h": 15000, "err_rate_6h": 0.001}],
@@ -45,7 +44,6 @@ def test_slo_burn_alert_eval_dict_rows_and_thresholds():
     assert url is None
     assert payload is None
 
-    # Below min_requests floor should not fire even at 100% error rate
     mock_client.execute.side_effect = [
         [{"req_5m": 5, "err_rate_5m": 1.0, "req_30m": 10, "err_rate_30m": 1.0}],
         [{"req_1h": 20, "err_rate_1h": 1.0, "req_6h": 50, "err_rate_6h": 1.0}],
@@ -53,7 +51,6 @@ def test_slo_burn_alert_eval_dict_rows_and_thresholds():
     triggered, _, _, _ = evaluate_slo_burn_alert("test_svc", alert, mock_client, "Test Service")
     assert triggered is False
 
-    # Fast burn (14.4x of 0.001 = 0.0144) fires with webhook payload
     mock_client.execute.side_effect = [
         [{"req_5m": 500, "err_rate_5m": 0.02, "req_30m": 2000, "err_rate_30m": 0.02}],
         [{"req_1h": 4000, "err_rate_1h": 0.02, "req_6h": 20000, "err_rate_6h": 0.002}],
@@ -458,7 +455,6 @@ def test_slo_burn_alert_cooldown_and_unconditional_payload():
     assert url is None
     assert payload is not None and "Fast Burn" in payload["text"]
 
-    # Within 1h cooldown -> suppressed without querying ClickHouse
     mock_client.reset_mock()
     mock_client.execute.side_effect = AssertionError("ClickHouse should not be queried during cooldown")
     alert_cooldown = {

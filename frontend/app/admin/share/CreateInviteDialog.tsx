@@ -109,7 +109,6 @@ function CreateInviteDialogInner({ open, onOpenChange, services, onCreated }: Cr
         const data = await unwrapClient(client.GET('/api/admin/share/oauth-providers', {}))
         if (!cancelled) setProviders(data?.providers ?? [])
       } catch {
-        /* leave empty — OAuth mode just stays disabled */
       }
     })()
     return () => { cancelled = true }

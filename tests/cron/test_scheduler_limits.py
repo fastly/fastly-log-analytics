@@ -1,5 +1,3 @@
-"""Bounded tests for scheduler limits (max_files, max_seconds) and watchdog timeout semantics."""
-
 from __future__ import annotations
 
 import logging
@@ -70,9 +68,6 @@ def _patch_discovery(monkeypatch, lister: _FakeLister, control: _FakeControlPlan
     monkeypatch.setattr("backend.cron.jobs.rum_ledger.PostgresControlPlane", lambda: control)
 
 
-# ── max_files & max_seconds enforcement ──────────────────────────────────────
-
-
 def test_discover_prefix_enforces_max_files_across_pages(monkeypatch):
     pages = [
         (_make_objects(0, 4), "1"),
@@ -87,7 +82,7 @@ def test_discover_prefix_enforces_max_files_across_pages(monkeypatch):
 
     assert discovered == 6
     assert len(lister.calls) == 2
-    assert lister.calls[1][0] == 2  # remaining budget on second page
+    assert lister.calls[1][0] == 2
     assert sum(len(b) for b in control.discovered_batches) == 6
 
 
@@ -123,7 +118,6 @@ def test_discover_prefix_enforces_max_seconds_with_partial_sweep(monkeypatch):
     control = _FakeControlPlane()
     _patch_discovery(monkeypatch, lister, control)
 
-    # Trap #41: first bounded page runs, then deadline check stops before page 2.
     discovered = discover_prefix("svc-lim", originating_task="full_sync", max_files=100, max_seconds=0.02)
 
     assert discovered == 3
@@ -174,9 +168,6 @@ def test_run_full_sweep_uses_config_overrides_and_records_partial_sweep(monkeypa
     assert kwargs["files_downloaded"] == 5
     end_progress.assert_called_once_with(99)
     finalize_dur.assert_called_once()
-
-
-# ── Watchdog hard-cap timeout & resource cleanup ─────────────────────────────
 
 
 def test_cron_task_watchdog_timeout_returns_partial_sweep_and_cleans_resources(monkeypatch, caplog):

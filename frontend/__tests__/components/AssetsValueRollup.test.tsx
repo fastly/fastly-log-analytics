@@ -231,7 +231,6 @@ describe('AssetsClient on Cloud', () => {
     renderBootstrapped(<AssetsClient />, { withNuqs: true })
 
     await waitFor(() => expect(sections).toEqual([['summary']]))
-    // While summary is pending, useInViewOnce is disabled so skeleton layout cannot latch visibility.
     act(() => observer.fire(true))
     await Promise.resolve()
     expect(sections).toEqual([['summary']])
@@ -240,7 +239,6 @@ describe('AssetsClient on Cloud', () => {
     expect(await screen.findByText('4,321 reqs')).toBeInTheDocument()
     expect(sections).toEqual([['summary']])
 
-    // Once summary succeeds, the observer is attached; reporting in-view triggers the raw hotspots read.
     act(() => observer.fire(true))
     await waitFor(() => expect(sections).toEqual([['summary'], ['large_uncompressed_assets', 'low_ttl_assets']]))
   })

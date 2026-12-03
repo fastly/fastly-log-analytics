@@ -1,5 +1,3 @@
-"""Unit, snapshot, and contract tests for shared alert preview/evaluation helpers."""
-
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
@@ -20,8 +18,6 @@ from backend.routers import alerts as alerts_mod
 
 
 class _ScriptedClickHouseClient:
-    """In-memory fake ClickHouse client returning scripted responses by SQL substring."""
-
     def __init__(self, handler: Any) -> None:
         self._handler = handler
         self.calls: list[tuple[str, dict[str, Any] | None]] = []
@@ -126,7 +122,6 @@ def test_evaluate_alert_absolute_triggers_and_formats_webhook_snapshot() -> None
 def test_evaluate_alert_guards_stale_data_cooldown_and_min_requests() -> None:
     now = datetime.now(UTC).replace(microsecond=0)
 
-    # 1. Stale data (> 30m old) never triggers
     def stale_handler(sql: str, _params: dict[str, Any] | None) -> list[dict[str, Any]]:
         return [{"max_ts": now - timedelta(minutes=31), "cnt": 100}]
 
@@ -141,7 +136,6 @@ def test_evaluate_alert_guards_stale_data_cooldown_and_min_requests() -> None:
             None,
         )
 
-    # 2. Cooldown (< 1h since last_triggered_at) suppresses re-trigger
     def fresh_handler(sql: str, _params: dict[str, Any] | None) -> list[dict[str, Any]]:
         if "SELECT max(event_timestamp)" in sql:
             return [{"max_ts": now - timedelta(minutes=1), "cnt": 100}]
@@ -159,7 +153,6 @@ def test_evaluate_alert_guards_stale_data_cooldown_and_min_requests() -> None:
             None,
         )
 
-    # 3. Relative alert with < 50 requests in window is suppressed
     def low_vol_rel_handler(sql: str, params: dict[str, Any] | None) -> list[dict[str, Any]]:
         if "SELECT max(event_timestamp)" in sql:
             return [{"max_ts": now - timedelta(minutes=1), "cnt": 100}]
@@ -207,7 +200,6 @@ def test_evaluate_alert_zscore_triggers_and_validates_wire_model() -> None:
     assert max_ts is not None
     assert payload is not None and "5.00 (Threshold: > 3.0)" in payload["text"]
 
-    # Validate AlertEvaluateResponse contract
     resp = AlertEvaluateResponse.with_telemetry(
         data=AlertEvaluateData(
             service_id="svc-123",
@@ -229,7 +221,6 @@ def test_evaluate_alert_zscore_triggers_and_validates_wire_model() -> None:
 
 
 def test_preview_alert_series_relative_naive_datetime_alignment_and_contract() -> None:
-    # ClickHouse often returns naive UTC datetimes; hist_map must still align with safe_iso(times).
     t0 = datetime(2026, 11, 18, 12, 0, 0)
     t1 = datetime(2026, 11, 18, 12, 15, 0)
     comp_period = 60.0

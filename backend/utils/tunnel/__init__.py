@@ -32,11 +32,9 @@ from backend.utils.rate_limit import SlidingWindowLimiter, normalize_rate_limit_
 
 logger = logging.getLogger(__name__)
 
-# Idle and absolute timeouts (2h idle, 24h absolute).
 IDLE_TIMEOUT_S = 2 * 60 * 60
 ABSOLUTE_TIMEOUT_S = 24 * 60 * 60
 
-# Login rate-limit: 5 failures / 60s → 5-minute lockout.
 LOGIN_FAILURE_WINDOW_S = 60
 LOGIN_FAILURE_THRESHOLD = 5
 LOGIN_LOCKOUT_S = 5 * 60
@@ -258,8 +256,6 @@ class TunnelManager:
         self._claim_limiter = SlidingWindowLimiter(window_s=CLAIM_RATE_WINDOW_S, max_keys=MAX_TRACKED_IPS)
         self._oauth_limiter = SlidingWindowLimiter(window_s=OAUTH_RATE_WINDOW_S, max_keys=MAX_TRACKED_IPS)
         self._state = TunnelState()
-        # Restore direct-mode share state from disk so a backend restart
-        # doesn't drop the registered public_endpoint.
         restore_direct_state(self._state)
         self._known_public_endpoint: str | None = self._state.public_endpoint
         if self._known_public_endpoint is None:
@@ -277,8 +273,6 @@ class TunnelManager:
         # stopped.
         self._heartbeat_unauth_count: int = 0
         self._tunnel_uptime_history: list[dict] = []  # [{started, ended, duration_s}]
-
-    # ── Rehydration ────────────────────────────────────────────────────
 
     def rehydrate_sessions(self) -> int:
         """Reload persisted sessions from share_db and prune expired rows.
@@ -319,8 +313,6 @@ class TunnelManager:
                 self._sessions[session.session_id] = session
                 kept += 1
         return kept
-
-    # ── Session ops ────────────────────────────────────────────────────
 
     def _rehydrate_row(self, row: dict) -> AnalystSession | None:
         try:
@@ -540,20 +532,7 @@ class TunnelManager:
                 self._evict(session, reason="invite expired", event="SESSION_TIMEOUT")
                 return None
 
-            # Re-sync mutable permission fields from the current invite (see
-            # docstring): without this, tightening an analyst's permissions
-            # mid-session would not take effect until natural timeout.
-            #
-            # F014: when an admin EXPLICITLY revokes by setting pii_policy
-            # or service_ids to None on the invite, the prior
-            # ``is not None`` guards silently dropped the revocation and
-            # the session kept the cached permissive values until the
-            # 2h-idle / 24h-absolute timeout. Treat key-presence as the
-            # signal so an explicit null propagates: service_ids None
-            # becomes the empty list (no services accessible);
-            # pii_policy None disables masking (matches the schema's "no
-            # policy set" meaning, and is the safer of the two
-            # interpretations because masking is additive).
+            # ADR-028: Re-sync mutable invite permissions via key-presence so explicit null revocations take effect on the next request
             refreshed_role = parse_invitable_role(invite.get("role"), pii_policy=invite.get("pii_policy"))
             session.role = refreshed_role.value
             session.pii_policy = compatibility_pii_policy(refreshed_role)
@@ -672,8 +651,6 @@ class TunnelManager:
         except Exception:
             logger.exception("[tunnel] failed to write audit log on evict")
 
-    # ── Rate limiter passthrough ──────────────────────────────────────
-
     def check_rate_limit(self, ip: str) -> tuple[bool, int]:
         return self._rate_limiter.is_locked(normalize_rate_limit_ip(ip))
 
@@ -705,8 +682,6 @@ class TunnelManager:
             except Exception:
                 logger.exception("[tunnel] failed to write LOCKOUT audit log")
         return triggered
-
-    # ── Direct-mode share state ───────────────────────────────────────
 
     def _sync_share_state_from_db(self, *, force: bool = False) -> bool | None:
         _ = force  # DB check is always authoritative (0ms stale window)
@@ -805,7 +780,6 @@ class TunnelManager:
             self._known_public_endpoint = public_endpoint
             self._state.forward_port = forward_port
             self._state.started_at = iso_z_now()
-            # Persist so a backend restart re-arms automatically.
             persist_direct_state(self._state)
 
         try:
@@ -831,7 +805,6 @@ class TunnelManager:
             self._state.public_endpoint = None
             self._state.started_at = None
             persist_stopped_state(self._state)
-            # Boot all sessions.
             ids = list(self._sessions.keys())
             for sid in ids:
                 self.boot_session(sid, reason="sharing stopped")
@@ -895,14 +868,11 @@ class TunnelManager:
                     "reason": reason,
                 }
             )
-            # Bounded — keep last 50 sessions in memory.
             if len(self._tunnel_uptime_history) > 50:
                 self._tunnel_uptime_history = self._tunnel_uptime_history[-50:]
         except Exception:
             logger.exception("[tunnel] could not record uptime history")
 
-
-# ── Singleton accessor ──────────────────────────────────────────────────────
 
 _singleton: TunnelManager | None = None
 _singleton_lock = threading.Lock()
@@ -950,13 +920,10 @@ def reset_for_tests() -> None:
 
 
 class _LoginRateLimiter(SlidingWindowLimiter):
-    """Per-client-IP failure tracker with lockout."""
-
     def __init__(self) -> None:
         super().__init__(window_s=LOGIN_FAILURE_WINDOW_S, max_keys=MAX_TRACKED_IPS)
 
     def snapshot(self) -> dict:  # type: ignore[override]
-        """Best-effort snapshot of recent failure activity for the admin UI."""
         counts, locks = super().snapshot()
         return {
             "failures": [{"ip": ip, "count": n, "window_s": LOGIN_FAILURE_WINDOW_S} for ip, n in counts.items()],

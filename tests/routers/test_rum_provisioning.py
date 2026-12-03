@@ -1,5 +1,3 @@
-"""Security regression and functional tests for RUM provisioning routes."""
-
 from __future__ import annotations
 
 from types import SimpleNamespace
@@ -137,7 +135,6 @@ def test_rum_settings_allows_valid_conditions(valid_condition: str) -> None:
     assert mock_mutate.called
     mock_upload.assert_called_once_with(SVC, "tok-stored", overwrite=True)
 
-    # Also verify unmocked FeatureState.from_config and generate_terraform succeed on the persisted condition
     from backend.provision.declarative.models import FeatureState
     from backend.utils.terraform_gen import generate_terraform
 
@@ -205,7 +202,6 @@ def test_enable_rum_defers_fastly_api_key_persist_until_enable_succeeds() -> Non
     assert cfg["fastly_api_key"] == "tok-stored"
 
     def _ok_events(_func, *_args, **_kwargs):
-        # Before enable_rum finishes, stored key must still be untouched
         assert cfg["fastly_api_key"] == "tok-stored"
         yield {"type": "status", "message": "enabled"}
 
@@ -334,7 +330,6 @@ def test_rum_settings_rejects_header_and_setcookie_builtin_functions(bad_conditi
 
 
 def test_rum_settings_save_sampling_controls_and_always_redeploy_tracker_and_vcl() -> None:
-    """Saving settings is the redeploy path: the tracker and the edge VCL both follow the config."""
     client = TestClient(_make_rum_app(analyst=False))
     cfg: dict[str, Any] = {
         "fastly_api_key": "tok-stored",
@@ -376,11 +371,9 @@ def test_rum_settings_save_sampling_controls_and_always_redeploy_tracker_and_vcl
         "error_sample_rate": 0.25,
         "resource_sample_rate": 0.2,
     }
-    # The condition did not change, yet the VCL is still reconciled and its fingerprint refreshed.
     mock_upload.assert_called_once()
     mock_reconcile.assert_called_once_with(SVC, "tok-stored", dry_run=False, activate=True)
     assert status["vcl_drift"] is False and cfg["rum_vcl_sha"] == status["current_vcl_sha"]
-    # RUM matches client timings to request logs by `rid`, so an enabled service gets the field.
     assert cfg["log_fields"]["field_overrides"] == {"rid": True}
     assert (status["capture_resources"], status["resource_sample_rate"], status["sample_rate"]) == (False, 0.2, 0.5)
     assert status["supports_storage_purge"] is True

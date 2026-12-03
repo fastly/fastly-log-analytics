@@ -1,18 +1,3 @@
-"""Security hardening regression tests for ingest bounds, jobs, routers, and manifests.
-
-Covers:
-- Bounded gzip/zstd decompression ceiling in high-scale decoder and ingest parser,
-  plus bounded corrupt-container capture.
-- HistoricalJobManager per-owner concurrency cap, aggregate retained output memory
-  eviction, lowered default max_jobs, and HTTP 429 mapping in submit_query.
-- Route-level Depends(require_admin) on usage, audit-logs, cron-runs, and
-  ingest routes, plus analyst blocklist coverage in remote_access.
-- Fail-closed POSTGRES_PASSWORD / CLICKHOUSE_PASSWORD and disabled
-  CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT in docker-compose.prod.yml.
-- ClickHouse automountServiceAccountToken: false and seccompProfile:
-  RuntimeDefault across ClickHouse, Keeper, and FLA Helm charts.
-"""
-
 from __future__ import annotations
 
 import gzip
@@ -39,9 +24,6 @@ pytestmark = [pytest.mark.no_postgres, pytest.mark.security_regression]
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
-# ── WORKER-01 ────────────────────────────────────────────────────────────────
-
-
 def test_worker01_decode_payload_rejects_gzip_and_zstd_bombs() -> None:
     assert getattr(hs_query, "MAX_DECOMPRESSED_OBJECT_BYTES", None) == 128 * 1024 * 1024
 
@@ -58,7 +40,6 @@ def test_worker01_decode_payload_rejects_gzip_and_zstd_bombs() -> None:
     with pytest.raises(ValueError, match="Decompressed payload exceeds maximum allowed size"):
         hs_query._decode_payload(raw_bomb, max_decompressed_bytes=4096)
 
-    # Normal payloads under the ceiling still decode cleanly.
     small = b'{"status":200}\n'
     assert hs_query._decode_payload(gzip.compress(small), max_decompressed_bytes=4096) == small
     assert hs_query._decode_payload(zstd.ZstdCompressor().compress(small), max_decompressed_bytes=4096) == small
@@ -83,7 +64,6 @@ def test_worker01_open_compressed_log_rejects_gzip_and_zstd_bombs(tmp_path: Path
             for _ in fh:
                 pass
 
-    # Valid small files still stream cleanly.
     small_line = b'{"timestamp":"2026-11-25T00:00:00Z"}\n'
     ok_gz = tmp_path / "ok.log.gz"
     ok_gz.write_bytes(gzip.compress(small_line))
@@ -114,9 +94,6 @@ def test_worker01_capture_corrupt_container_bounds_read(tmp_path: Path, monkeypa
     assert len(captured["payload"]) == 1024
 
 
-# ── ROUTER-02 ────────────────────────────────────────────────────────────────
-
-
 def _router_has_require_admin(router_obj: Any) -> bool:
     return any(getattr(dep, "dependency", None) is require_admin for dep in (router_obj.dependencies or ()))
 
@@ -140,7 +117,6 @@ def test_router02_usage_audit_cron_enforce_route_level_require_admin() -> None:
     assert _router_has_require_admin(views_mod.audit_router)
     assert _router_has_require_admin(views_mod.cron_router)
 
-    # Bypassing RemoteAccessMiddleware, route-level Depends(require_admin) still rejects analysts with 403.
     client = _make_analyst_app(
         usage_mod.usage_router,
         views_mod.audit_router,
@@ -149,9 +125,6 @@ def test_router02_usage_audit_cron_enforce_route_level_require_admin() -> None:
     assert client.get("/api/usage/compute").status_code == 403
     assert client.get("/api/audit-logs").status_code == 403
     assert client.get("/api/cron-runs").status_code == 403
-
-
-# ── DOCKER-01 ────────────────────────────────────────────────────────────────
 
 
 class _ComposeLoader(yaml.SafeLoader):
@@ -183,9 +156,6 @@ def test_docker01_prod_compose_fail_closed_passwords_and_no_access_management() 
     ch_env = services["clickhouse"]["environment"]
     assert "CLICKHOUSE_PASSWORD=${CLICKHOUSE_PASSWORD:?CLICKHOUSE_PASSWORD is required}" in ch_env
     assert "CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=0" in ch_env
-
-
-# ── K8S-02 & K8S-03 ──────────────────────────────────────────────────────────
 
 
 def _helm_render(chart_rel_path: str, *extra_args: str) -> list[dict[str, Any]]:
@@ -223,11 +193,7 @@ def test_k8s02_k8s03_helm_charts_render_hardened_security_context() -> None:
         assert pod_sc.get("seccompProfile", {}).get("type") == "RuntimeDefault", dep["metadata"]["name"]
 
 
-# ── Bounded Stream Reader Follow-Ups ─────────────────────────────────────────
-
-
 def test_w1_bounded_stream_reader_enforces_limit_across_textiowrapper_and_buffered_methods(tmp_path: Path) -> None:
-    """TextIOWrapper (read1), readlines, readinto, and readinto1 must enforce the decompressed cap."""
     import io
 
     from backend.core.ingest.parser import _open_compressed_log

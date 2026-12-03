@@ -21,13 +21,10 @@ import {
 const HOUR = 3_600_000;
 const T0 = FIXTURE_START * 1000;
 const T1 = T0 + 2 * HOUR;
-// Network rows: protocols with nulls, bytes, no latency. Origin rows: HIT/MISS/PASS/HIT-STALE with
-// elapsed. Dashboard rows: lower-case `hit-stale` and empty cache, IPv6 flags, no protocol.
 const FIXTURES = {
   network: loadSummaryFixtures("network-summaries"),
   origin: loadSummaryFixtures("origin-summaries"),
   dashboard: loadSummaryFixtures("../dashboard/__fixtures__/summaries"),
-  // Bot names, WAF signals, Image Optimizer formats and bytes, SYNTH/ERROR/'' cache states, shield rows.
   securityValue: loadSummaryFixtures("security-value-summaries"),
 };
 type Fixture = keyof typeof FIXTURES;
@@ -76,7 +73,6 @@ const bundles = (fixture: Fixture) => {
 };
 
 describe("value rollup vs raw DuckDB over the same rows", () => {
-  // One engine per fixture: leases on one engine share its request view.
   const engines = {} as Record<Fixture, ParquetEngine>;
   const leases = {} as Record<Fixture, ReturnType<ParquetEngine["lease"]>>;
 
@@ -110,7 +106,6 @@ describe("value rollup vs raw DuckDB over the same rows", () => {
         for (const [list, step] of bundles(fixture)) {
           const got = valueSummaryFromRollup(await rollupOf(fixture, [...list], step), params);
           const label = `${fixture} ${chart_interval} ${list[0].key}`;
-          // Hourly day-bundle series can't split into 5-minute buckets; only a protocol series needs them.
           if (chart_interval === "5 minutes" && step === HOUR && want.network!.protocol_time_series!.length) {
             expect(got, label).toBeNull();
             continue;
@@ -375,7 +370,6 @@ describe("valueFromRollup", () => {
     });
     expect(served!.rollup.lower_bound).toEqual([]);
 
-    // Non-hour-aligned, multi-field, custom_filters, or non-overview sections must fall back.
     expect(valueRollupEligible("/api/value/summary", { ...reqBody, start_time: new Date(hourStart + 60_000).toISOString() })).toBe(false);
     expect(valueRollupEligible("/api/value/summary", { ...reqBody, sections: ["overview", "caching"] })).toBe(false);
     expect(valueRollupEligible("/api/value/summary", { ...reqBody, custom_filters: { tenant: { mode: "include", values: ["a"] } } })).toBe(false);
@@ -510,7 +504,6 @@ describe("valueFromRollup", () => {
     const src = fixtureSource([fixturePage(net.files("raw"))], editedBuffers, { json: [], files: [] }, [fixturePage(editedWindows)]);
     const tabRes = await valueFromRollup("/api/value/summary", body({ sections: ["overview", "caching", "network"] }), src);
     expect(tabRes?.overview?.total_requests).toBeGreaterThan(0);
-    // When io is requested and assets has Images > 0, valueFromRollup uses VALUE_SUMMARY_SPEC (which loads assets) and falls back to null.
     const ioRes = await valueFromRollup("/api/value/summary", body({ sections: ["io"] }), src);
     expect(ioRes).toBeNull();
   });

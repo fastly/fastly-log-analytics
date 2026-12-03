@@ -275,7 +275,6 @@ describe("browserSource", () => {
     await expect(browserSource("").fetchFile(sharedKey)).rejects.toEqual(new MissingCloudFileError(sharedKey));
     expect(fetcher).toHaveBeenCalledTimes(2);
 
-    // Inserting > 2048 (MAX_KNOWN_MISSING_FILES) missing keys evicts the oldest key cleanly:
     clearBrowserSourceMemoryCaches();
     fetcher.mockClear();
     for (let i = 0; i < 2049; i++) {
@@ -284,7 +283,6 @@ describe("browserSource", () => {
     }
     expect(fetcher).toHaveBeenCalledTimes(2049);
 
-    // Entry #2048 is still remembered (0 new fetches), whereas entry #0 was FIFO-evicted (1 new fetch):
     await expect(browserSource("").fetchFile("flp/processed/request/year=2026/missing-2048.parquet")).rejects.toEqual(
       new MissingCloudFileError("flp/processed/request/year=2026/missing-2048.parquet"),
     );
@@ -526,7 +524,6 @@ describe("browserSource", () => {
     // Simulate DuckDB Web Worker buffer transfer detaching `first.bytes` immediately.
     structuredClone(first.bytes, { transfer: [first.bytes] });
     expect(first.bytes.byteLength).toBe(0);
-    // Wait for async CacheStorage write queue to flush, then verify a second fetch hits CacheStorage.
     await new Promise((r) => setTimeout(r, 10));
     const second = await source.fetchFile("detached", undefined, {
       transfer: true,
@@ -806,7 +803,6 @@ describe("browserSource", () => {
       rollup.key,
     );
     expect(loadedFromCacheStorage).toEqual(rollup);
-    // Rollups that also count custom fields are a separate cache entry.
     const custom = { ...rollup, counts: { ...rollup.counts, tenant: [] } };
     await source.writeRollup!(rollup.key, custom, "tenant:string");
     expect(await source.readRollup!(rollup.key)).toEqual(rollup);
@@ -1080,7 +1076,6 @@ describe("browserSource", () => {
     );
     expect(fetcher).toHaveBeenCalledTimes(1);
 
-    // Aborting one waiter must reject only that waiter without aborting the shared fetch.
     abortFirst.abort(new DOMException("Aborted first", "AbortError"));
     await expect(p1).rejects.toMatchObject({ name: "AbortError" });
     expect(abortSecond.signal.aborted).toBe(false);
@@ -1516,7 +1511,6 @@ describe("persistent Parquet store", () => {
         await source.fetchFile(key(minute));
         await flushStore();
       }
-      // Minutes 0 and 1 were used most recently through the manifest, so they stay.
       await source.pruneCache!(
         { complete: false, files: [entry(0), entry(1)] },
         ...range,
@@ -1741,7 +1735,6 @@ describe("persistent Parquet store", () => {
     });
     expect(adminBytes.byteLength).toBeGreaterThan(64 * 1024);
 
-    // Relative root-prefix key routes through `/api/file?key=...`, where x-service-id header applies.
     const relKey = "processed/request/year=2026/month=11/day=21/hour=00/window=1-2.parquet";
     let activeRole: "admin" | "analyst-no-pii" = "admin";
     const seenFileServiceHeaders: Array<string | null> = [];
@@ -1868,7 +1861,6 @@ describe("persistent Parquet store", () => {
     const fromIso = "2026-11-21T02:00:00.000Z";
     const toIso = "2026-11-21T03:00:00.000Z";
     const rows = 800;
-    // Large padding column ensures ["timestamp", "ip"] projection is well under 65% of file size -> uses fetchRange!
     const widePiiBytes = parquetWriteBuffer({
       codec: "UNCOMPRESSED",
       rowGroupSize: 400,
@@ -1984,7 +1976,6 @@ describe("persistent Parquet store", () => {
     const rangeOutcome = await inFlightRangePromise;
     expect(rangeOutcome).toBe("REJECTED");
 
-    // Release any mock network gates for whole-file fetch and verify rejection outcome too!
     while (pendingDataGate.length > 0) {
       pendingDataGate.shift()?.();
     }
@@ -2044,7 +2035,6 @@ describe("persistent Parquet store", () => {
     await clearDashboardData();
     expect(await unsignaledRange).toBe("REJECTED");
 
-    // Same-tick re-entry after sole waiter aborts its own signal:
     await setDashboardCacheIdentity("alice:admin");
     directRangeCalls = 0;
     const sigA = new AbortController();
@@ -2052,7 +2042,6 @@ describe("persistent Parquet store", () => {
     const srcSameTick = cloudFileSource("svc-alice");
     const pA = srcSameTick.fetchRange(directFile, 0, 64, sigA.signal).then(() => "RESOLVED", () => "REJECTED");
     sigA.abort(new DOMException("Caller A aborted", "AbortError"));
-    // Synchronous same-tick re-entry BEFORE pA's .finally() microtask deletes inFlightRanges!
     const pB = srcSameTick.fetchRange(directFile, 0, 64, sigB.signal);
     expect(await pA).toBe("REJECTED");
     expect(directRangeCalls).toBe(2);
@@ -2085,7 +2074,6 @@ describe("persistent Parquet store", () => {
     });
     const { setDashboardCacheIdentity } = await import("./client");
 
-    // Simulate module-import browserSource("") constructed before /api/bootstrap sets identity.
     const coldSource = browserSource("");
     await setDashboardCacheIdentity("user:admin");
     const scopedCold = coldSource.withOptions!({ serviceId: "svc-demo" });
@@ -2096,7 +2084,6 @@ describe("persistent Parquet store", () => {
       "meta-v1",
     );
 
-    // Simulate warm page reload constructing a fresh browserSource("") after identity is persisted.
     const warmSource = browserSource("").withOptions!({ serviceId: "svc-demo" });
     const hit = await warmSource.readDerivedFile!(
       "processed/request/year=2026/month=11/day=21/hour=00/compact=1-2.parquet",
@@ -2447,7 +2434,6 @@ describe("persistent Parquet store", () => {
     expect([...opfsRootTree.keys()]).toEqual([]);
     expect(await globalThis.caches.keys()).toEqual([]);
 
-    // Also verify persistFile isolation across setDashboardCacheIdentity("bob:analyst-no-pii"):
     await setDashboardCacheIdentity("alice:admin");
     const fetchStarted2 = new Promise<void>((r) => {
       notifyPersistFetchStarted = r;
@@ -2477,19 +2463,16 @@ describe("persistent Parquet store", () => {
     expect([...opfsRootTree.keys()]).toEqual([]);
     expect(await globalThis.caches.keys()).toEqual([]);
 
-    // 2. StoreIndex.flush() already fired and awaiting openMeta() across clearDashboardData()
     await setDashboardCacheIdentity("alice:admin");
     const idx = new StoreIndex();
     idx.touch("svc-alice/raw/first-file.parquet", 4);
-    await idx.flush(); // 1st flush resolves this.loaded
+    await idx.flush();
     idx.touch("svc-alice/raw/ALICE_TOP_SECRET_TENANT_KEY.parquet", 4);
     pauseNextMetaOpen = true;
     const flushInFlight = idx.flush();
-    // Yield so flushInFlight reaches openMeta() gate before logout
     await flushStore();
     idx.reset();
     const clearPromiseA = clearDashboardData();
-    // Release openMeta() gate while clearDashboardData is draining / or right after
     await flushStore();
     holdMetaOpenGate?.();
     await Promise.all([clearPromiseA, flushInFlight]);
@@ -2588,7 +2571,6 @@ describe("persistent Parquet store", () => {
         const url = new URL(String(input), "http://localhost");
         seenUrls.push(`${url.pathname}${url.search}`);
         if (url.searchParams.has("since_generation")) {
-          // Exact wire format emitted by compute/cloud/src/shell.rs error(409, "catalog_resync_required")
           return new Response(JSON.stringify({ detail: "catalog_resync_required" }), {
             status: 409,
             headers: { "content-type": "application/json" },
@@ -3056,7 +3038,6 @@ describe("persistent Parquet store", () => {
     expect(clearResolvedWhilePutPending).toBe(false);
     expect(await globalThis.caches.keys()).toEqual([]);
 
-    // 4. Dynamic cacheScope + durable session token key wipe + metadataCache:
     const sampleSession = {
       ip: "203.0.113.55",
       ja4: null,
@@ -3088,7 +3069,6 @@ describe("persistent Parquet store", () => {
     await setDashboardCacheIdentity("alice:admin");
     expect(listOpfsFiles().length).toBeGreaterThan(0);
 
-    // Issue sealed token + warm metadata cache under Alice, then switch to Bob while localStorage throws SecurityError:
     const preSwitchToken = sealSessionToken(sampleSession);
     expect(openSessionToken(preSwitchToken)).toMatchObject(sampleSession);
     await fetchCloudMetadata("/api/services", new AbortController().signal);
@@ -3101,7 +3081,6 @@ describe("persistent Parquet store", () => {
     expect(await globalThis.caches.keys()).toEqual([]);
     expect(openSessionToken(preSwitchToken)).toBeNull();
 
-    // Also verify clearDashboardData() rotates/wipes the Cloud session HMAC key:
     const postSwitchToken = sealSessionToken(sampleSession);
     expect(openSessionToken(postSwitchToken)).toMatchObject(sampleSession);
     await clearDashboardData();

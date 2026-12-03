@@ -1,13 +1,3 @@
-"""Security hardening regression tests for share session binding & OAuth state.
-
-Covers:
-- Fingerprint & IP-whitelist request binding enforced on
-  /api/share/tos, /api/share/acknowledge, and /api/share/heartbeat, and
-  TOS_ACCEPTED audited with client_ip(request).
-- OAuth oauth_flow_state AEAD cookie enforces server-side _exp.
-- POST /api/share/claim/{token} rejects expired invites with 410.
-"""
-
 from __future__ import annotations
 
 import sqlite3
@@ -63,7 +53,6 @@ def test_auth01_share_endpoints_enforce_fingerprint_and_ip_whitelist(_isolated_s
     app = FastAPI()
     app.include_router(st_mod.share_auth_router)
 
-    # 1. Pending ToS session: non-whitelisted IP rejected with 403 on /tos and /acknowledge.
     pending_sess = mgr.create_session(
         invite=inv_row,
         ip_address="198.51.100.10",
@@ -77,7 +66,6 @@ def test_auth01_share_endpoints_enforce_fingerprint_and_ip_whitelist(_isolated_s
         assert bad_ip_client.post("/api/share/acknowledge", json={"version": "v1"}, headers=hdrs).status_code == 403
         assert bad_ip_client.get("/api/share/heartbeat", headers=hdrs).status_code == 403
 
-    # 2. Legitimate IP + fingerprint succeeds on /tos, pending /heartbeat, and /acknowledge (rotates to active session).
     with TestClient(app, client=("198.51.100.10", 50000), base_url="https://share.example.com") as legit_ip_client:
         ok_hdrs = {"User-Agent": ua_legit, "Cookie": f"analyst_pending_session_id={pending_sess.session_id}"}
         assert legit_ip_client.get("/api/share/tos", headers=ok_hdrs).status_code == 200
@@ -87,7 +75,6 @@ def test_auth01_share_endpoints_enforce_fingerprint_and_ip_whitelist(_isolated_s
         rotated_sid = ack.cookies.get("analyst_session_id")
         assert rotated_sid
 
-        # 3. Fingerprint mismatch on /heartbeat evicts the active session and returns 401.
         bad_fp_hdrs = {
             "User-Agent": ua_attacker,
             "X-User-Active": "1",

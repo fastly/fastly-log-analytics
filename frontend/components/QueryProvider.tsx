@@ -17,27 +17,7 @@ import { useDebugStore } from '@/stores/filterStore'
 import { setActiveServiceCookie } from '@/lib/utils'
 import { publishCloudService } from '@/lib/cloud-engine/readiness'
 
-// Reload-loop breaker (defense-in-depth).
-//
-// A stale SPA tab left open across a deploy can, in rare cases, fall into a
-// hard-reload loop: Next.js's deployment-skew / chunk-load recovery keeps
-// calling window.location.reload() to re-sync the client to the new build.
-// The `private, no-cache` HTML header (next.config.ts) normally makes that
-// self-heal in a single reload, but this is belt-and-suspenders for any case
-// where it does NOT (a real occurrence flooded RUM with ~9.5k samples over
-// hours).
-//
-// How it breaks the loop: it counts hard document loads of the SAME path in a
-// short window (a loop hammers one URL; ordinary client-side navigation across
-// pages doesn't trigger a document load, and address-bar / harness navigation
-// lands on different paths). Once the count crosses the threshold it renders a
-// manual-recovery prompt INSTEAD of the app subtree — not mounting the app is
-// what actually stops the loop, since the unmounted tree no longer prefetches
-// routes or runs the navigation that makes Next reload.
-//
-// Implemented with useSyncExternalStore so it's SSR/hydration-safe
-// (getServerSnapshot → false, so server and client-initial render both produce
-// children) and free of the setState-in-effect / ref-in-render foot-guns.
+// ADR-023: SSR-safe useSyncExternalStore reload-loop breaker halts deployment-skew reload storms by unmounting the app subtree.
 
 const STORAGE_KEY = '__reload_loop_history'
 const WINDOW_MS = 60_000
@@ -81,7 +61,6 @@ function recordLoad() {
     recent.push({ t: now, path })
     sessionStorage.setItem(STORAGE_KEY, JSON.stringify(recent))
   } catch {
-    /* can't persist — detection simply won't trip */
   }
 }
 
@@ -90,7 +69,6 @@ function subscribe() {
   return () => {}
 }
 
-// Pure read: is the current path over the same-path load threshold?
 function getClientSnapshot(): boolean {
   try {
     const now = Date.now()
@@ -164,20 +142,7 @@ function ReloadLoopFallback({
   )
 }
 
-// Rehydrate the persisted Zustand stores AFTER mount.
-//
-// All three stores use persist({ skipHydration: true }), so their first
-// client render uses the same default state the server rendered with
-// (activeServiceId=null, services=[], timezone='UTC', debug=false).
-// Without skipHydration, persist reads localStorage synchronously at
-// module load, so the first client render diverges from the server (no
-// localStorage there) and throws React #418 across every node that
-// depends on the store — most visibly the sidebar nav `?service=` hrefs
-// and the ServicesTable "Active" badge.
-//
-// rehydrate() runs here in an effect (client-only, after the first paint)
-// so the persisted values land as an ordinary state update rather than a
-// hydration mismatch.
+// ADR-023: Persisted Zustand stores use skipHydration and rehydrate in a post-mount effect to prevent React #418 SSR mismatches.
 export function StoreHydrator() {
   useEffect(() => {
     useServiceStore.persist.rehydrate()
@@ -218,7 +183,6 @@ export function StoreHydrator() {
           .getState()
           .setSystemTimezone(Intl.DateTimeFormat().resolvedOptions().timeZone)
       } catch {
-        /* keep whatever's already in state */
       }
     }
     return unsubscribeService
@@ -230,15 +194,10 @@ export function StoreHydrator() {
 /**
  * Wires Next.js's web-vitals callback to POST /api/web-vitals.
  *
- * Each metric (LCP / INP / CLS / FCP / TTFB) fires once per page load
- * (CLS / INP keep updating mid-life; the SDK delivers deltas under the
- * same id). We send via navigator.sendBeacon when available so the
- * request survives a fast unload; the fetch fallback covers Safari
- * and older browsers that throttle sendBeacon during bfcache restore.
- *
- * Backend logs each event via structlog — no SQLite write, no schema
- * migration. Slice by name / rating / pathname / cohort in log
- * aggregation (or wire a dashboard panel later).
+ * Sends LCP / INP / CLS / FCP / TTFB deltas via `navigator.sendBeacon` when
+ * available so unload events survive, falling back to `fetch(..., { keepalive: true })`.
+ * Backend logs via structlog and appends to the bounded JSONL web-vitals sink
+ * (`backend/routers/web_vitals.py`) with no PostgreSQL write.
  */
 export function WebVitalsReporter() {
   const pathname = usePathname()
@@ -315,17 +274,7 @@ export function WebVitalsReporter() {
   return null
 }
 
-// Run URL→filterStore hydration at MODULE LOAD on the client, before
-// any React component renders. The previous useState-initializer
-// approach ran inside QueryProvider's first render — same render tick
-// as the page's first useFilterStore() call. On routes like /security
-// that's a race: the page subscribed to the default 24h startTime,
-// fired its first /api/security/aggregates against that key, then the
-// hydrate's write-to-store notified the subscriber and a SECOND fetch
-// fired against the URL-derived window — visible in HARs as
-// hits_per_load = 2 with the first request returning stale data.
-// Module-load hydration writes the store before any Zustand subscriber
-// is established.
+// ADR-023: Hydrate filterStore from the URL at client module load before React renders so initial query keys never double-fetch.
 if (typeof window !== 'undefined') {
   hydrateFilterStoreFromUrl()
 }
@@ -349,10 +298,8 @@ export default function QueryProvider({ children, dehydratedState }: QueryProvid
   const [queryClient] = useState(() => new QueryClient({
     defaultOptions: {
       queries: {
-        // staleTime: queries stay "fresh" for 60s after fetch. Repeat
-        // navigations to a route within 60s skip the network entirely
-        // — that's the difference between "click → instant snapshot"
-        // vs "click → spinner → repaint" for revisits.
+        // staleTime: queries stay fresh for 5 min after fetch so repeat route
+        // navigations render immediately from cache without a refetch.
         staleTime: 5 * 60 * 1000,
         // gcTime: keep cached data in memory for 5 min after the last
         // subscriber unmounts. Without this React Query drops the
@@ -361,19 +308,7 @@ export default function QueryProvider({ children, dehydratedState }: QueryProvid
         // typical click-back behaviour without bloating memory.
         gcTime: 5 * 60 * 1000,
         refetchOnWindowFocus: false,
-        // Skip retries on 4xx (caller error — retrying just amplifies
-        // the same failure into 3-4x traffic per the React Query
-        // default of `retry: 3`). Allow up to 2 retries on 5xx / network
-        // errors where a retry can plausibly succeed. The /api/sessions
-        // CORS preflight failure used to fan one user click into 4
-        // identical /api/sessions POSTs visible in HAR.
-        //
-        // E-5 (audit): 503 with err.busy = true (query pool saturation)
-        // gets one extra retry (3 total) because the failure mode is
-        // explicitly transient — the backend is telling us "try again
-        // shortly" rather than "this is broken". Exponential backoff
-        // (1s → 2s → 4s, 8s cap) gives the pool room to drain instead
-        // of hammering it with three retries in <300ms.
+        // ADR-023: Never retry 4xx; cap 5xx/network retries at 2 (3 for transient 503 pool-busy) with capped exponential backoff.
         retry: (failureCount: number, error: unknown) => {
           // NO_SERVICE sentinel from lib/api.ts: retrying re-throws the
           // same sentinel until the activeService store transitions and

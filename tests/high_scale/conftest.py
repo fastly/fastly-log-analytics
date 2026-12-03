@@ -554,10 +554,6 @@ def _now_iso() -> str:
     return datetime.now(tz=UTC).isoformat()
 
 
-# ---------------------------------------------------------------------------
-# Shared ClickHouse Container Integration Helpers
-# ---------------------------------------------------------------------------
-
 _SQL_ROOT = Path("backend/high_scale/sql")
 
 
@@ -605,11 +601,6 @@ def wait_for_clickhouse_ready(base_url: str, timeout_s: float = 90.0) -> None:
             pass
         time.sleep(1)
     raise RuntimeError("clickhouse-server did not become ready")
-
-
-# ---------------------------------------------------------------------------
-# Shared Archive & Replay Test Doubles
-# ---------------------------------------------------------------------------
 
 
 def make_archive_parquet_bytes(rows: tuple[dict, ...]) -> bytes:

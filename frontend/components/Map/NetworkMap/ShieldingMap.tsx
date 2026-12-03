@@ -47,8 +47,6 @@ export interface ShieldingMapProps {
   fillHeight?: boolean
 }
 
-// ── Component ─────────────────────────────────────────────────────────────────
-
 export function ShieldingMap({
   rows,
   isLoading,
@@ -63,7 +61,6 @@ export function ShieldingMap({
   const isDarkRef = useRef(false)
   const [mapReady, setMapReady] = useState(false)
   const [tooltip, setTooltip] = useState<ShieldingTooltipInfo | null>(null)
-  // Fullscreen "expand" dialog — a bigger interactive globe of the same arcs.
   const [isExpanded, setIsExpanded] = useState(false)
   // WebGL-unavailable fallback (headless / locked-down browser).
   const [mapError, setMapError] = useState(false)
@@ -75,13 +72,11 @@ export function ShieldingMap({
     isDarkRef.current = isDark
   }, [isDark])
 
-  // Sync country fill color when theme changes
   useEffect(() => {
     if (!map.current || !mapReady) return
     updateCountryBaseLayerTheme(map.current, isDark)
   }, [isDark, mapReady])
 
-  // Initialize map once
   useEffect(() => {
     if (!mapContainer.current) return
 
@@ -115,7 +110,6 @@ export function ShieldingMap({
             extraPaint: { 'fill-opacity': 0.8 },
           })
 
-          // Arc glow (thicker, transparent)
           map.current.addLayer({
             id: 'arc-glow',
             type: 'line',
@@ -127,7 +121,6 @@ export function ShieldingMap({
             },
           })
 
-          // Arc line
           map.current.addLayer({
             id: 'arc-lines',
             type: 'line',
@@ -155,7 +148,6 @@ export function ShieldingMap({
             },
           })
 
-          // POP dots — edge (blue)
           map.current.addLayer({
             id: 'dots-edge',
             type: 'circle',
@@ -169,7 +161,6 @@ export function ShieldingMap({
             },
           })
 
-          // POP dots — shield (purple)
           map.current.addLayer({
             id: 'dots-shield',
             type: 'circle',
@@ -183,7 +174,6 @@ export function ShieldingMap({
             },
           })
 
-          // Arc hover
           map.current.on('mouseenter', 'arc-lines', (e) => {
             if (!e.features?.length || !map.current) return
             map.current.getCanvas().style.cursor = 'pointer'
@@ -222,7 +212,6 @@ export function ShieldingMap({
     }
   }, [fillHeight])
 
-  // Update sources when rows change or map becomes ready
   useEffect(() => {
     if (!map.current || !mapReady) return
 
@@ -235,7 +224,6 @@ export function ShieldingMap({
       arcSrc.setData(buildArcFeatures(rows))
       dotSrc.setData(buildDotFeatures(rows))
 
-      // Center map on shield POPs if available
       const shieldLons: number[] = []
       const shieldLats: number[] = []
       for (const row of rows) {

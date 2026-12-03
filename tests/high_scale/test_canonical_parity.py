@@ -1,5 +1,3 @@
-"""Fast fake parity test for 6-paginated-object canonical ingest with interrupted publication."""
-
 from __future__ import annotations
 
 from collections import Counter
@@ -93,7 +91,6 @@ def test_canonical_fixture_six_paginated_objects_interrupted_publication_parity(
     pages = [six_objects[0:2], six_objects[2:4], six_objects[4:6]]
     now = datetime(2027, 1, 15, 8, 2, tzinfo=UTC)
 
-    # Page 1: interrupt at archive artifact upload, then recover.
     objects.fail_suffix = ".parquet"
     with pytest.raises(RuntimeError, match="interrupted object store put"):
         controller.ingest_batch(
@@ -114,7 +111,6 @@ def test_canonical_fixture_six_paginated_objects_interrupted_publication_parity(
     )
     assert (res1.total_events, res1.quarantined_events, res1.publication.rows_visible) == (2, 0, 2)
 
-    # Page 2: interrupt at manifest write after artifact upload, then recover.
     objects.fail_suffix = ".json"
     with pytest.raises(RuntimeError, match="interrupted object store put"):
         controller.ingest_batch(
@@ -135,7 +131,6 @@ def test_canonical_fixture_six_paginated_objects_interrupted_publication_parity(
     )
     assert (res2.total_events, res2.quarantined_events, res2.publication.rows_visible) == (2, 0, 2)
 
-    # Page 3: interrupt at serving insert after archive manifest commit, then recover.
     clickhouse.fail_domain = "request"
     with pytest.raises(RuntimeError, match="interrupted ClickHouse insert"):
         controller.ingest_batch(
@@ -164,7 +159,6 @@ def test_canonical_fixture_six_paginated_objects_interrupted_publication_parity(
         PublicationStatus.VISIBLE
     )
 
-    # Replay all 3 pages idempotently: zero new batches or rows.
     for page in pages:
         replay = controller.ingest_batch(
             service_id="svc",
@@ -176,7 +170,6 @@ def test_canonical_fixture_six_paginated_objects_interrupted_publication_parity(
         assert replay.publication.duplicate is True
     assert len(clickhouse.batches) == 3
 
-    # Exact visible row count, accepted/quarantined counts, and aggregate equality.
     visible_rows = [row for batch in clickhouse.batches for row in batch.rows]
     assert len(visible_rows) == 5
     assert sum(r.total_events for r in (res1, res2, res3)) == 5

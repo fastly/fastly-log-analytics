@@ -260,7 +260,6 @@ describe("Cloud administrative wire parity", () => {
     expect(adminRequest).toHaveBeenCalledTimes(1);
     expect(queryOpsLogs).toHaveBeenCalledTimes(1);
 
-    // Explicitly resetting the cron wire cache (e.g. after DELETE /api/cron-runs or manual trigger) forces fresh reads.
     resetCronWireCache();
     const afterReset = await cloudAdminWire(request("/api/cron-runs?page=1&per_page=500"));
     expect(afterReset!.ok).toBe(true);

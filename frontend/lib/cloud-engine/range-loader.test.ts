@@ -44,7 +44,6 @@ const { source, scopeState } = vi.hoisted(() => {
   mock.withOptions.mockReturnValue(mock);
   return { source: mock, scopeState: { value: "fixture-session" } };
 });
-// Stands in for the persisted browser file cache, which outlives a page load.
 const derived = new Map<string, { bytes: ArrayBuffer; meta: string }>();
 vi.mock("./dashboard/sources", async (importOriginal) => ({
   ...await importOriginal<typeof import("./dashboard/sources")>(),
@@ -324,7 +323,6 @@ describe("Cloud first-page analytical range loading", () => {
     expect(source.fetchFile).not.toHaveBeenCalled();
     const fetched = source.fetchRange.mock.calls.reduce((total, [, start, end]) => total + end - start, 0);
     expect(fetched).toBeLessThan(fullBytes / 2);
-    // Raw ranges yield to summary reads in other realms too.
     expect(source.fetchRange.mock.calls.map((call) => call[4])).toEqual(source.fetchRange.mock.calls.map(() => "low"));
   });
 
@@ -870,7 +868,6 @@ describe("Cloud first-page analytical range loading", () => {
     // all-null-score.parquet has edge_score in schema but 100% null across all RGs -> 1 footer probe, 0 data ranges, 0 whole fetches.
     expect(wholeKeys).not.toContain(files[0].key);
     expect(rangeKeys.filter((k) => k === files[0].key)).toHaveLength(1);
-    // partial-score.parquet prunes RG 0 (all-null) and reads only RG 1 (500 rows).
     const rows = await getDuckDBEngine().executeSql("SELECT count(*) AS count FROM requests");
     expect(rows).toEqual([{ count: 500 }]);
   });
@@ -1066,7 +1063,6 @@ describe("Cloud first-page analytical range loading", () => {
   });
 
   it("loads a RUM range of many small window files that would exceed the request file cap", async () => {
-    // Nothing compacts RUM windows: a day at a 300 s RUM period lists ~576 files of a few KiB.
     const at = new Date(Date.parse(from) + 1000);
     const vitalBytes = parquetWriteBuffer({ columnData: [
       { name: "timestamp", type: "TIMESTAMP", data: [at] },
@@ -1133,7 +1129,6 @@ describe("Cloud first-page analytical range loading", () => {
     const entryV1 = { ...file, key: "processed/request/shared.parquet", etag: "\"etag-v1\"", size: bytesV1.byteLength };
     vi.mocked(fetchManifest).mockResolvedValue({ files: [entryV1], complete: true });
 
-    // 1. Different column subsets (>=65% of file) under the SAME (scope, serviceId, dataset, key, etag, size) share 1 fetchFile call!
     const expectedWholeKeyA = JSON.stringify(["fixture-session:svc-a", "request", entryV1.key, "\"etag-v1\"", bytesV1.byteLength, ""]);
     const read1 = await ensureCloudRange(from, to, signal, ["request"], {
       serviceId: "svc-a",
@@ -1234,7 +1229,6 @@ describe("Cloud first-page analytical range loading", () => {
     ).rejects.toThrow();
     expect(source.writeDerivedFile).not.toHaveBeenCalled();
 
-    // 2. Whole-file >=65% projection (line 260): aborting during fetchFile must skip writeDerivedFile(scopedKey)
     const wholeEntry = { ...file, key: "processed/request/abort-whole.parquet", size: oneGroupBytes.byteLength };
     vi.mocked(fetchManifest).mockResolvedValueOnce({ files: [wholeEntry], complete: true });
     const wholeAbort = new AbortController();
@@ -1256,7 +1250,6 @@ describe("Cloud first-page analytical range loading", () => {
     ).toEqual([]);
     source.writeDerivedFile.mockClear();
 
-    // 3. <65% range projection (line 275): aborting during the final projected range read must skip writeDerivedFile(scopedKey)
     const rangeEntry = { ...file, key: "processed/request/abort-range.parquet", size: oneGroupBytes.byteLength };
     vi.mocked(fetchManifest).mockResolvedValueOnce({ files: [rangeEntry], complete: true });
     const rangeAbort = new AbortController();
@@ -1284,7 +1277,6 @@ describe("Cloud first-page analytical range loading", () => {
   it("prunes out-of-window and non-matching row groups during projected scans without poisoning wider windows", async () => {
     const startMs = Date.parse(from);
     const rgRows = 500;
-    // 4 row groups spanning 40 minutes (10m each), each with a large unneeded column so ranges stay distinct.
     const pad = "x".repeat(320);
     const timestamps = Array.from({ length: rgRows * 4 }, (_, i) => {
       const rg = Math.floor(i / rgRows);
@@ -1317,7 +1309,6 @@ describe("Cloud first-page analytical range loading", () => {
       return chunk;
     });
 
-    // 1. Filter pop="IAD" (only RG 1 matches): should fetch far fewer ranges/bytes and return only IAD rows.
     const filteredRead = await ensureCloudRange(from, to, signal, ["request"], {
       projection: {
         columns: ["timestamp", "pop"],
@@ -1330,7 +1321,6 @@ describe("Cloud first-page analytical range loading", () => {
     const filteredBytes = dataRangeBytes;
     filteredRead.release?.();
 
-    // 2. Filter matching ZERO row groups skips data range reads completely and returns 0 rows.
     dataRangeCalls = 0;
     const emptyRead = await ensureCloudRange(from, to, signal, ["request"], {
       projection: {
@@ -1399,8 +1389,6 @@ describe("Cloud first-page analytical range loading", () => {
   });
 
   it("shares a single whole-file fetch across two-pass projections on high-fan-out multi-row-group compacts", async () => {
-    // Reproduces /sessions Pass 1 (ranking columns) + Pass 2 (enrich ua/url) on an open-hour catalog1
-    // compact with 16+ row groups: instead of 16+ HTTP 206s per pass, both passes share 1 fetchFile download.
     const rgRows = 500;
     const rowGroups = 20;
     const totalRows = rgRows * rowGroups;
@@ -1732,7 +1720,6 @@ describe("Cloud first-page analytical range loading", () => {
     expect(rangeCalls).toBe(0);
     expect(source.fetchFile).not.toHaveBeenCalled();
 
-    // In-budget default limits: all 6 >2 MiB compacts (<= 6 MiB) fetch whole with at most 2 concurrent downloads.
     Object.assign(wholeReadLimits, DEFAULT_WHOLE_READ_LIMITS);
     const read = await ensureCloudRange(
       new Date(startMs - 60_000).toISOString(),
@@ -1791,7 +1778,6 @@ describe("Cloud first-page analytical range loading", () => {
     });
     source.fetchFile.mockImplementation(async () => ({ bytes: bytes.slice(0), cached: false }));
 
-    // 25% window overlap (below WIDE_PROJECTION_MIN_OVERLAP) and narrow 2-column projection.
     const lowOverlapFrom = new Date(endMs - Math.floor((endMs - startMs) * 0.25)).toISOString();
     const lowOverlapTo = new Date(endMs + 3_600_000).toISOString();
     const read = await ensureCloudRange(lowOverlapFrom, lowOverlapTo, signal, ["request"], {
@@ -1851,8 +1837,6 @@ describe("Cloud first-page analytical range loading", () => {
       return bytes.slice(start, end);
     });
 
-    // Narrow 2-column projection: candidateBytes (4 * size) > byteLimit (2.5 * size),
-    // but newest file(s) pack greedily into wholeFirst instead of dropping all 4 to range GETs.
     const byteLimit = Math.floor(bytes.byteLength * 2.5);
     const read = await ensureCloudRange(
       new Date(baseStartMs).toISOString(),
@@ -1921,7 +1905,6 @@ describe("Cloud first-page analytical range loading", () => {
       return bytes.slice(start, end);
     });
 
-    // At byteLimit = 3.6 * fileSize, 0.85 * byteLimit = 3.06 * fileSize packs 3 of 4 compacts (vs 2 at 0.65).
     const byteLimit = Math.floor(bytes.byteLength * 3.6);
     const read = await ensureCloudRange(
       new Date(baseStartMs).toISOString(),
@@ -2067,7 +2050,6 @@ describe("Cloud first-page analytical range loading", () => {
     const recentFrom = new Date(recentStartMs - 60_000).toISOString();
     const recentTo = new Date(dayEndMs).toISOString();
 
-    // 1. Warm the newest hour so the >6 MiB compact is resident in DuckDB.
     vi.mocked(fetchManifest).mockResolvedValueOnce({ files: [bigEntry], complete: true });
     const byteLimit = bigBytes.byteLength + smallBytes.byteLength;
     const warmRead = await ensureCloudRange(recentFrom, recentTo, signal, ["request"], {
@@ -2079,7 +2061,6 @@ describe("Cloud first-page analytical range loading", () => {
     source.fetchFile.mockClear();
     source.fetchRange.mockClear();
 
-    // 2. Expanding to the full 24h exceeds byteLimit and fails fast with CloudBudgetError (no range fallback).
     vi.mocked(fetchManifest).mockResolvedValueOnce({ files: [...olderEntries, bigEntry], complete: true });
     await expect(ensureCloudRange(
       new Date(dayStartMs).toISOString(),
@@ -2091,7 +2072,6 @@ describe("Cloud first-page analytical range loading", () => {
     expect(source.fetchFile).not.toHaveBeenCalled();
     expect(source.fetchRange).not.toHaveBeenCalled();
 
-    // 3. Narrowing back to the resident hours succeeds with 0 new fetchFile or fetchRange calls.
     vi.mocked(fetchManifest).mockResolvedValueOnce({ files: [bigEntry], complete: true });
     const narrowRead = await ensureCloudRange(recentFrom, recentTo, signal, ["request"], {
       projection: { columns: wideColumns, maxBytes: byteLimit },
@@ -2162,7 +2142,6 @@ describe("Cloud first-page analytical range loading", () => {
       return bytesByKey.get(entry.key)!.slice(start, end);
     });
 
-    // Warm residentEntry with ["timestamp", "url"], leaving ~2.2 MiB resident in DuckDB.
     vi.mocked(fetchManifest).mockResolvedValueOnce({ files: [residentEntry], complete: true });
     const warmRead = await ensureCloudRange(
       residentEntry.start,
@@ -2184,8 +2163,6 @@ describe("Cloud first-page analytical range loading", () => {
     fetchedWholeKeys.length = 0;
     rangedKeys.clear();
 
-    // byteLimit accommodates residentPriorBytes + 1.5 * unknownBytes (so candidateBytes = 2 * unknownBytes
-    // fits byteLimit on its own, yet residentPriorBytes leaves room to pack only the newest unknown whole).
     const byteLimit = residentPriorBytes + Math.floor(unknownBytes.byteLength * 1.5);
     expect(unknownBytes.byteLength * 2).toBeLessThanOrEqual(byteLimit);
     vi.mocked(fetchManifest).mockResolvedValueOnce({
@@ -2261,7 +2238,6 @@ describe("Cloud first-page analytical range loading", () => {
     expect(await summaryRead.executeSql("SELECT count(*)::INT AS n FROM requests")).toEqual([{ n: totalRows }]);
     summaryRead.release?.();
 
-    // Full 7-section valueScanColumns has 23 effective columns (>= 16) and reads whole-first.
     source.fetchFile.mockClear();
     source.fetchRange.mockClear();
     derived.clear();
@@ -2366,7 +2342,6 @@ describe("Cloud first-page analytical range loading", () => {
     const beginSpy = vi.spyOn(engine, "beginRequest");
 
     try {
-      // Only errors + zero-row vitals -> should skip DuckDB prewarm/boot completely.
       vi.mocked(fetchManifest).mockResolvedValueOnce({
         complete: true,
         files: [
@@ -2381,7 +2356,6 @@ describe("Cloud first-page analytical range loading", () => {
       expect(await emptyRead.querySql("SELECT 1")).toEqual([]);
       emptyRead.release?.();
 
-      // With vitals + errors -> fetches ONLY vitals, leaving client_errors unread/empty.
       vi.mocked(fetchManifest).mockResolvedValueOnce({
         complete: true,
         files: [

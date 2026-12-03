@@ -121,7 +121,6 @@ describe("Feature F21 — Network cloud-engine", () => {
   it("reads only the columns a projected /network load fetches", async () => {
     const backend = await createNodeBackend();
     try {
-      // Only the projected columns exist, so any other column reference fails to bind.
       const physical = NETWORK_SCAN_COLUMNS.filter((column) => column !== "timestamp" && column !== "ts_ms");
       await backend.query(`CREATE TABLE requests AS SELECT ts_ms, epoch_ms(ts_ms)::TIMESTAMPTZ AS "timestamp",
         ${physical.map((column) => `NULL::${FIELD_DUCKDB_TYPES[column]} AS "${column}"`).join(", ")}
@@ -185,13 +184,11 @@ describe("Feature F21 — Network cloud-engine", () => {
       ]);
       expect(executed).toHaveLength(1);
 
-      // Each page section shares one aggregation pass per grouping instead of a scan per table.
       executed.length = 0;
       const core = await handleNetworkRequest("/api/network-health", {
         engine: counted, sections: ["summary", "leaderboard", "metro_leaderboard", "heatmap", "buckets", "cities", "map_buckets"],
       });
       expect(core).toHaveProperty("summary.total_requests", 2);
-      // The page reads POP health from its own pop-health request; the core sections don't repeat that scan.
       expect(core).not.toHaveProperty("by_pop");
       expect(executed).toHaveLength(2);
 

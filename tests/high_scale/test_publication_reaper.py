@@ -1,5 +1,3 @@
-"""Superseding orphaned high-scale publication manifests (Postgres bookkeeping only)."""
-
 from __future__ import annotations
 
 import json
@@ -223,9 +221,7 @@ def test_committed_manifest_index_build_is_skipped_while_another_pod_holds_the_b
         other_pod.execute("SELECT pg_advisory_lock(%s)", (COMMITTED_MANIFEST_INDEX_LOCK_KEY,))
         assert seed.control.ensure_committed_manifest_index() == "skipped"
         assert _committed_index(seed.control) is None
-        # Closing returns before the server ends the session and frees its locks.
         other_pod.execute("SELECT pg_advisory_unlock(%s)", (COMMITTED_MANIFEST_INDEX_LOCK_KEY,))
-    # Advisory locks are database-wide: other xdist workers' schema boots briefly take the same key.
     deadline = time.monotonic() + 10
     while (outcome := seed.control.ensure_committed_manifest_index()) == "skipped" and time.monotonic() < deadline:
         time.sleep(0.05)
@@ -690,7 +686,6 @@ def test_reaper_reconciles_pending_manifest_already_visible_in_clickhouse_with_v
 
 
 def test_pending_publication_manifests_and_maybe_reap_clear_old_and_moved_orphans(seed) -> None:
-    # 1. Orphan > 24h old whose archive manifest already moved out of manifest_committed
     old_sup, rep = _superseded_retry(seed, "old-moved", "old-moved-rep")
     with seed.control.transaction() as connection:
         connection.execute(
@@ -703,7 +698,6 @@ def test_pending_publication_manifests_and_maybe_reap_clear_old_and_moved_orphan
             (old_sup,),
         )
 
-    # 2. Old pending manifest > 24h with no archive manifest in manifest_committed, visible in CH
     seed.archive("old-vis", "request", state="source_deleted", age_hours=72)
     old_vis = publication_batch_id("old-vis", "request", "request")
     seed.publication(old_vis, "request", status="pending", age_hours=72, rows=15)
@@ -728,12 +722,10 @@ def test_reaper_from_environment_defaults_and_stale_request_batch_reaping(
     monkeypatch.delenv("HIGH_SCALE_PUBLICATION_REAPER_INTERVAL_SECONDS", raising=False)
     monkeypatch.delenv("HIGH_SCALE_PUBLICATION_REAPER_MAX_AGE_SECONDS", raising=False)
 
-    # Python __init__ defaults stay 3600.0 / 600.0 for direct callers.
     direct = PublicationReaper(control=seed.control, visible_receipts=_no_receipts)
     assert direct.grace_seconds == 3600.0
     assert direct._interval_seconds == 600.0
 
-    # Environment factory defaults to 300s grace and 60s interval so orphans reap promptly even without deletion.
     ch = MagicMock()
     ch.execute.return_value = []
     env_reaper = publication_reaper.reaper_from_environment(seed.control, ch)
@@ -777,7 +769,6 @@ def _seed_source_object(
 
 
 def test_reaper_retires_direct_ingest_pending_manifest_with_source_keys_when_durable_and_zero_ch_rows(seed) -> None:
-    # 1. Still active/uncommitted source -> kept
     _seed_source_object(seed, "raw/request/active-1.gz", status="discovered")
     b_active = build_batch_id_from_manifest_id("ingest-active")
     seed.control.put_batch_manifest(
@@ -793,7 +784,6 @@ def test_reaper_retires_direct_ingest_pending_manifest_with_source_keys_when_dur
         )
     )
 
-    # 2. All sources durable, but ClickHouse still has rows -> kept
     _seed_source_object(seed, "raw/request/ch-rows.gz", status="appended")
     b_ch_rows = build_batch_id_from_manifest_id("ingest-ch-rows")
     ch_uuid_rows = publication_batch_uuid(seed.sid, "request", "1", b_ch_rows)
@@ -810,8 +800,6 @@ def test_reaper_retires_direct_ingest_pending_manifest_with_source_keys_when_dur
         )
     )
 
-    # 3. All sources durable (one appended, one acknowledged) and ClickHouse confirms 0 rows -> superseded!
-    # Also cover derived domain ('security_dimensions' -> 'request') and RUM sibling ('rum_errors' -> rum_vitals/rum_errors).
     _seed_source_object(seed, "raw/request/done-1.gz", status="appended")
     _seed_source_object(seed, "raw/request/done-2.gz", status="acknowledged")
     b_done = build_batch_id_from_manifest_id("ingest-done:security_dimensions")
@@ -850,14 +838,12 @@ def test_reaper_retires_direct_ingest_pending_manifest_with_source_keys_when_dur
             (seed.sid,),
         )
 
-    # Without zero_rows_checker -> fail closed, nothing superseded!
     no_checker_res = PublicationReaper(control=seed.control, visible_receipts=_no_receipts).reap(
         seed.sid, apply=True, grace_seconds=300.0
     )
     assert no_checker_res.superseded == ()
     assert seed.status(b_done) == "pending"
 
-    # Raising checker -> fail closed!
     def raising_checker(_sid: str, _dom: str, _uid: str) -> bool:
         raise RuntimeError("ch down")
 
@@ -867,7 +853,6 @@ def test_reaper_retires_direct_ingest_pending_manifest_with_source_keys_when_dur
     assert err_res.superseded == ()
     assert seed.status(b_done) == "pending"
 
-    # Real checker returning False for b_ch_rows and True for others:
     checked_calls: list[tuple[str, str, str]] = []
 
     def checker(sid: str, dom: str, batch_uuid: str) -> bool:
@@ -897,13 +882,11 @@ def test_reaper_retires_legacy_direct_ingest_pending_manifest_without_source_key
         zero_rows_checker=lambda _s, _d, _u: True,
     )
 
-    # 1. Age < 600s -> kept as recently_updated even when grace_seconds=300s
     young_res = reaper.reap(seed.sid, apply=True, grace_seconds=300.0)
     assert young_res.superseded == ()
     assert young_res.kept.get("recently_updated", 0) == 1
     assert seed.status(b_legacy) == "pending"
 
-    # 2. Age >= 600s, but an active/uncommitted source discovered <= updated_at -> kept
     with seed.control.transaction() as connection:
         connection.execute(
             "UPDATE high_scale_publication_manifests SET updated_at = clock_timestamp() - interval '12 minutes' "
@@ -915,8 +898,6 @@ def test_reaper_retires_legacy_direct_ingest_pending_manifest_without_source_key
     assert blocked_res.superseded == ()
     assert seed.status(b_legacy) == "pending"
 
-    # 3. Once all sources <= updated_at are durable or terminal source_missing
-    #    (a newer uncommitted source > updated_at doesn't block) -> superseded
     with seed.control.transaction() as connection:
         connection.execute(
             "UPDATE high_scale_source_objects SET status='acknowledged' WHERE service_id=%s AND object_key=%s",

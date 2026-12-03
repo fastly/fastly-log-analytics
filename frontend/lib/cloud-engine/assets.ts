@@ -10,8 +10,8 @@ import { cloudActiveLogFieldIds } from "./active-log-fields";
 import { roundTo } from "./engine-utils";
 import { analyticsFiltersToSql, rangeServiceSql } from "./query-params";
 
-export const LARGE_UNCOMPRESSED_THRESHOLD_BYTES = 10240; // 10 KB
-export const LOW_TTL_THRESHOLD_SECONDS = 3600; // 1 hour
+export const LARGE_UNCOMPRESSED_THRESHOLD_BYTES = 10240;
+export const LOW_TTL_THRESHOLD_SECONDS = 3600;
 
 export interface AssetFilterClause {
   column: string;
@@ -65,7 +65,6 @@ export function emptyAssetsAggregates(missingFields: string[] = []) {
     low_ttl_assets: [] as Record<string, unknown>[],
   };
 }
-
 
 const SECTION_KEYS: Record<AssetsSection, readonly string[]> = {
   summary: ["missing_fields", "summary", "asset_type_breakdown", "cache_performance", "compression_performance"],
@@ -292,7 +291,6 @@ export function computeSummaryFromDims(
   };
 }
 
-
 const ALLOWED_FILTER_COLS = new Set([
   "asset_type",
   "cache_status",
@@ -427,7 +425,6 @@ export async function queryAssetsAggregates(params: AssetsQueryParams = {}) {
 
   const computed = computeSummaryFromDims(dimRows);
 
-  // High-Scale's large uncompressed assets: compressible URLs served uncompressed, by bytes.
   const largeUncompressedRows = !want("large_uncompressed_assets") ? [] : await engine.executeSql<Record<string, unknown>>(
     `${DERIVED_ASSET_CTE}
     SELECT

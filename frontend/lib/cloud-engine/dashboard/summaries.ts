@@ -12,7 +12,7 @@ export type CardCategory = {
   tint: CardTint;
 };
 
-// v3 CARD_CATEGORIES narrowed to Top-N fields in app/src/logging/catalog.json:
+// v3 CARD_CATEGORIES narrowed to Top-N fields in compute/cloud/src/logging/catalog.json:
 // NON_TOP_N numeric fields, virtual bot/WAF fields and cookie_session are
 // omitted, so the Origin and QUIC categories have no Top-N cards.
 export const CARD_CATEGORIES: CardCategory[] = [
@@ -255,7 +255,7 @@ export function summaryValue(
   return normalizeDashboardValue(field, value);
 }
 
-/** FNV-1a 64 over each name followed by `\n` (app/src/ingest/bundle.rs `fingerprint`). */
+/** FNV-1a 64 over each name followed by `\n` (`compute/cloud/src/ingest/bundle.rs` `fingerprint`). */
 export function fingerprint(names: readonly string[]): bigint {
   return fnv1a64(names);
 }
@@ -829,13 +829,13 @@ export function planCompactsFromWindows(
   };
 }
 
+const MAX_WINDOWS_PER_FILTERED_COMPACT = 10;
+
 /**
  * Plans like `planRollup`: coarsest summaries first, then an open hour's compacts from the
  * window summaries (or open bundle) holding their rows. Uses answering the same raw files are
  * grouped, since only all of a group or none of it answers them.
  */
-const MAX_WINDOWS_PER_FILTERED_COMPACT = 10;
-
 export function planFilteredSummaries(
   rawFiles: readonly ManifestFile[],
   summaryFiles: readonly ManifestFile[],

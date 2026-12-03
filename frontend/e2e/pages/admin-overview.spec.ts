@@ -1,8 +1,3 @@
-/**
- * E2E Page Contract Suite: Admin Surfaces (/admin, /admin/share, /admin/queries,
- * /admin/session-scoring, /admin/queue, /admin/rum, /admin/usage-log,
- * /admin/clickhouse, and /control-room).
- */
 import AxeBuilder from '@axe-core/playwright'
 import { expect, test, type Locator, type Page } from '@playwright/test'
 import {
@@ -177,7 +172,6 @@ test.describe('/admin/share — Admin Live Share Management Contract', () => {
   test.setTimeout(90_000)
 
   test('1. Route accessibility, ServerFooter identity, Live Share layout mount, zero-CLS reservations & warm-load budget', async ({ page }) => {
-    // React can client-render the page while its streamed copy still sits in a hidden <div id="S:…"> outside #main.
     const main = page.locator('#main')
     await assertAdminMount(page, '/admin/share', {
       rootTestId: 'admin-share-root', heading: 'Remote Dashboard Sharing', domContentLoaded: true, warmReload: true,
@@ -563,7 +557,6 @@ test.describe('/admin/rum — Admin RUM Ingestion & Configuration Contract', () 
   test.setTimeout(90_000)
 
   test('1. Route accessibility, ServerFooter identity, RUM layout mount, zero-CLS reservations & warm-load budget', async ({ page }) => {
-    // React can client-render the page while its streamed copy still sits in a hidden <div id="S:…"> outside #main.
     const main = page.locator('#main')
     await assertAdminMount(page, '/admin/rum', {
       rootTestId: 'admin-rum-root', heading: 'Real User Monitoring', domContentLoaded: true, warmReload: true,

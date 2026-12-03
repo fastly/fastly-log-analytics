@@ -1,5 +1,3 @@
-"""Unit tests for VCL semantics, Falco VCL simulation, VCL utils, and VCL builder helpers."""
-
 from __future__ import annotations
 
 import inspect
@@ -903,8 +901,6 @@ def test_deploy_remote_frontend_failures(step_fail, client_err, expected_step):
     assert client_err in str(exc_info.value)
 
 
-# ─── Recorded Fastly API Contracts (unified from compute/cloud/infra/test_contracts.py) ───
-
 import json  # noqa: E402
 import os  # noqa: E402
 
@@ -1042,9 +1038,6 @@ def test_recorded_front_clock_and_write_only_dictionary_configuration() -> None:
         "front.example",
     )
     assert clock[0]["expected_response"] == 200
-
-
-# ─── Security Regressions (VCL / Capture / Falco) ────────────────────────────
 
 
 def _run_raw_falco_test(main_vcl: str, test_vcl: str) -> subprocess.CompletedProcess[str]:
@@ -1564,8 +1557,6 @@ def test_scoring_scrub_without_logging_rum_add_set_cookie_and_rum_js_fetch_guard
     from backend.provision.declarative.models import FeatureState
     from backend.provision.declarative.vcl_builder import generate_consolidated_snippet
 
-    # 1. Declarative vcl_recv with logging_enabled=False and scoring.enabled=True MUST scrub spoofed
-    #    scoring/NGWAF headers on external first hop before scoring routing.
     scoring_only_state = FeatureState.from_config(
         {
             "service_id": "svc_score_only",
@@ -1627,7 +1618,6 @@ sub test_excluded_path_scrubs_spoofed_ngwaf_skip_on_origin_when_logging_disabled
     res_scoring = _run_raw_falco_test(main_scoring, test_scoring)
     assert res_scoring.returncode == 0, f"falco test failed:\n{res_scoring.stdout}\n{res_scoring.stderr}"
 
-    # 2. RUM - Set cookies must use `add resp.http.Set-Cookie` so customer/scorer Set-Cookie survives.
     rum_snips = generate_rum_vcl("svc_rum_1")
     deliver_cookie_vcl = rum_snips["RUM - Set cookies"]
     assert "add resp.http.Set-Cookie =" in deliver_cookie_vcl
@@ -1693,7 +1683,6 @@ sub test_rum_cid_preserves_origin_and_scorer_set_cookie_across_restart {
     res_cookie = _run_raw_falco_test(main_rum_cookie, test_rum_cookie)
     assert res_cookie.returncode == 0, f"falco test failed:\n{res_cookie.stdout}\n{res_cookie.stderr}"
 
-    # 3. Declarative vcl_fetch must gate /js/rum.js caching on req.http.X-FOS-Request == "1"
     rum_state = FeatureState.from_config(
         {
             "service_id": "svc_rum_fetch",
@@ -1759,7 +1748,6 @@ def test_vcl_backslash_quote_lexer_differential_blocked_and_regex_escape_allowed
     from backend.provision.rum_orchestrator import _RUM_CUSTOM_FIELDS, _RUM_FIELD_NAMES
     from backend.provision.session_scoring.orchestrate import _SCORING_CUSTOM_FIELDS, _SCORING_FIELD_NAMES
 
-    # 1. Fastly VCL never treats \" as an escaped quote inside "..." — verify paren-breakout payloads fail
     breakout_payload = r'req.http.X-A == "\") || true || (req.http.X-B == "x" && req.http.X-C == "y\"'
     assert check_vcl_quotes_and_parens(breakout_payload) == "contains unbalanced parentheses"
     assert check_vcl_quotes_and_parens('req.http.Host == "ok"\\') == "must not end with a trailing backslash"
@@ -1792,7 +1780,6 @@ def test_vcl_backslash_quote_lexer_differential_blocked_and_regex_escape_allowed
             rum_custom_condition=breakout_payload,
         )
 
-    # 2. Valid regex escape inside double quotes continues to pass validators, FeatureState, and falco lint
     valid_regex_cond = r'req.http.User-Agent !~ "bot\b" && (client.geo.country_code == "US")'
     assert validate_vcl_custom_condition(valid_regex_cond) is None
     assert validate_rum_custom_condition(valid_regex_cond) is None
@@ -1818,7 +1805,6 @@ sub vcl_log {{
     lint_res = _run_raw_falco_lint(lint_vcl)
     assert lint_res.returncode == 0, f"falco lint failed:\n{lint_res.stdout}\n{lint_res.stderr}"
 
-    # 3. Canonical system field specs in catalog match all 41 RUM/Scoring/CMCD definitions 1-to-1
     expected_specs = {
         cf["name"]: (cf["collection_stage"], cf["vcl_log_expression"])
         for cf in (*_RUM_CUSTOM_FIELDS, *_SCORING_CUSTOM_FIELDS, *_CMCD_CUSTOM_FIELDS)
@@ -1826,18 +1812,15 @@ sub vcl_log {{
     assert dict(_CANONICAL_SYSTEM_FIELD_SPECS) == expected_specs
 
     system_names = set(_CMCD_FIELD_NAMES) | set(_RUM_FIELD_NAMES) | set(_SCORING_FIELD_NAMES)
-    # Partial toggle entries without stage/expression remain valid
     assert (
         validate_custom_field_entry(
             {"name": "cmcd_sid", "sql_type": "VARCHAR", "enabled": True}, [], system_names=system_names
         )
         == []
     )
-    # Exact canonical system field entries remain valid
     for cf in (*_RUM_CUSTOM_FIELDS, *_SCORING_CUSTOM_FIELDS, *_CMCD_CUSTOM_FIELDS):
         assert validate_custom_field_entry(dict(cf), [], system_names=system_names) == []
 
-    # Tampered collection_stage or vcl_log_expression on system fields is rejected
     assert validate_custom_field_entry(
         {"name": "rum_cid", "collection_stage": "deliver"}, [], system_names=system_names
     )
@@ -2044,7 +2027,6 @@ def test_vcl_rtime_adjacent_functions_and_identifiers_blocked() -> None:
 @pytest.mark.no_postgres
 @pytest.mark.security_regression
 def test_vcl_interpolation_sinks_exclude_regex_and_shield_pop_blocked():
-    """Block exclude_url_regex & shield_pop VCL breakouts in generators."""
     from backend.core.fastly.client import RUM_ASSET_FETCH_NAME, generate_rum_asset_fetch_vcl
 
     breakout_regex = r'") { set req.http.X-Exfil = table.lookup(fos_credentials, "secret_key"); } if (req.url !~ "'
@@ -2075,7 +2057,6 @@ def test_vcl_interpolation_sinks_exclude_regex_and_shield_pop_blocked():
         assert "std.tolower(req.url) !~" in cap["recv"]
         assert lint_vcl(cap["recv"], snippet_name="capture_recv_valid").ok
 
-    # Empirically confirm %22 inside VCL double-quoted string stays inside token.STRING (no statement breakout)
     pct22_cap = generate_capture_vcl(
         {"groups": ["A"]},
         scoring_enabled=True,
@@ -2110,7 +2091,6 @@ def test_vcl_interpolation_sinks_exclude_regex_and_shield_pop_blocked():
 @pytest.mark.no_postgres
 @pytest.mark.security_regression
 def test_get_capture_vcl_statements_coerces_and_rejects_bad_field_limits():
-    """get_capture_vcl_statements coerces int limits and rejects bool/non-int."""
     from backend.provision.fastly_api import get_capture_vcl_statements
 
     ok_lines = get_capture_vcl_statements(
@@ -2143,7 +2123,6 @@ def test_get_capture_vcl_statements_coerces_and_rejects_bad_field_limits():
 @pytest.mark.no_postgres
 @pytest.mark.security_regression
 def test_catalog_custom_field_null_description_and_strict_types():
-    """validate_custom_field & validate_custom_field_entry handle description=None and reject mistyped fields cleanly."""
     from backend.core.catalog import _CANONICAL_SYSTEM_FIELD_SPECS, validate_custom_field, validate_custom_field_entry
 
     valid_cf = {
@@ -2271,7 +2250,6 @@ def test_m4_wave2_cross_edition_vcl_validator_and_duplicate_system_field_parity(
     )
     from backend.core.fastly.client import validate_rum_custom_condition
 
-    # Challenge 1: Allow req.http.Set-Cookie / bereq.http.Set-Cookie in conditions only
     for allowed_cond in (
         '(req.restarts == 0 && req.http.Set-Cookie == "")',
         'bereq.http.Set-Cookie:foo == ""',
@@ -2301,7 +2279,6 @@ def test_m4_wave2_cross_edition_vcl_validator_and_duplicate_system_field_parity(
     ):
         assert validate_vcl_log_expression(blocked_log_hdr), f"Expected log-expr rejection for {blocked_log_hdr}"
 
-    # Challenge 2: Reject %XX and %uXXXX / %UXXXX / %u{...} inside VCL string literals
     for pct_lit in (
         '"foo%00bar"',
         '"foo%u0000bar"',
@@ -2315,7 +2292,6 @@ def test_m4_wave2_cross_edition_vcl_validator_and_duplicate_system_field_parity(
     assert validate_vcl_custom_condition('req.http.X-Test == "100% ok"') is None
     assert validate_vcl_log_expression('"100% ok"') == []
 
-    # Reject \" inside double-quoted VCL string literals while preserving regex escapes
     for bs_quote_expr in (
         r'req.http.Host == "foo\" || true || req.http.Host == "bar\"',
         r'req.http.Host == "foo\" || true || req.http.Host == "bar\""',
@@ -2333,7 +2309,6 @@ def test_m4_wave2_cross_edition_vcl_validator_and_duplicate_system_field_parity(
     assert validate_rum_custom_condition(r'req.url.ext ~ "\.css$"') is None
     assert validate_vcl_log_expression(r'regsub(req.url, "\.css$", "")') == []
 
-    # Challenge 3: RUM req.url / req.url.path RTIME adjacency, whitespace, and case-insensitive rejection
     for bad_rum in (
         '(now + 0msreq.url.path) != ""',
         '(now + 0.5wreq.url) != ""',
@@ -2343,7 +2318,6 @@ def test_m4_wave2_cross_edition_vcl_validator_and_duplicate_system_field_parity(
         assert validate_rum_custom_condition(bad_rum) is not None, f"Expected RUM rejection for {bad_rum}"
     assert validate_rum_custom_condition('req.url.ext != "png"') is None
 
-    # Reject duplicate system_names entries across catalog and provision validator
     from fastapi import HTTPException
 
     from backend.routers.provision import _validate_provision_vcl_inputs

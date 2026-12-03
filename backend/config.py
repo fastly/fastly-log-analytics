@@ -36,7 +36,6 @@ _ROOT_DIR = Path(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 CONFIGS_DIR = _ROOT_DIR / "configs"
 DATA_DIR = _ROOT_DIR / "data"
 
-# Sub-directories for organized data storage
 SERVICES_DATA_DIR = DATA_DIR / "services"
 NGWAF_DATA_DIR = DATA_DIR / "ngwaf"
 CACHE_DATA_DIR = DATA_DIR / "cache"
@@ -157,7 +156,7 @@ def load_clickhouse_provisioner_config() -> ClickHouseConfig | None:
 
 
 # Cache for Fastly service names: {service_id: {"name": str, "fetched_at": float}}
-_NAME_CACHE_TTL = 300  # 5 minutes
+_NAME_CACHE_TTL = 300
 _name_cache: BoundedLRUCache[str, dict[str, Any]] = BoundedLRUCache(maxsize=256)
 _name_cache_lock = threading.Lock()
 _name_refresh_in_flight: set[str] = set()
@@ -201,10 +200,8 @@ _valkey_client_lock = threading.Lock()
 _valkey_client: Any = None
 _valkey_backoff_until = 0.0
 
-# Path-keyed memo for _ensure_dirs().
 _ensured_dirs: set[Path] = set()
 
-# Retained for test/cache-reset compatibility.
 _service_ids_cache: tuple[Path, int, list[str]] | None = None
 _service_ids_cache_lock = threading.Lock()
 
@@ -1005,7 +1002,6 @@ def get_status(service_id: str) -> dict:
 
 
 def _atomic_write_json(path, data: dict) -> None:
-    """Write ``data`` to ``path`` atomically (unique tmp file + os.replace)."""
     atomic_write_json(path, data, indent=2, fallback_in_place_errnos={13, 16})
 
 
@@ -1127,7 +1123,6 @@ def refresh_service_name(service_id: str, api_key: str | None = None) -> str:
         if entry and (now - entry["fetched_at"]) < _NAME_CACHE_TTL:
             return entry["name"]
 
-    # Try to fetch from API
     api_name = None
     if api_key and api_key.strip():
         api_name = fetch_service_name(service_id, api_key)
@@ -1135,7 +1130,6 @@ def refresh_service_name(service_id: str, api_key: str | None = None) -> str:
             with _name_cache_lock:
                 _name_cache[service_id] = {"name": api_name, "fetched_at": now}
 
-            # Persist to config if it has changed or was the ID
             cfg = load_config(service_id)
             if cfg and (cfg.get("name") != api_name or cfg.get("name") == service_id):
 
@@ -1146,12 +1140,10 @@ def refresh_service_name(service_id: str, api_key: str | None = None) -> str:
                 mutate_config(service_id, _update_name)
             return api_name
 
-    # Fall back to config
     cfg = load_config(service_id)
     if cfg:
         name = cfg.get("name") or service_id
         with _name_cache_lock:
-            # On failure, don't try again for 2 minutes
             _name_cache[service_id] = {"name": name, "fetched_at": now - _NAME_CACHE_TTL + 120}
         return name
 
@@ -1214,7 +1206,6 @@ def refresh_all_service_names(configs: list[dict], _sync: bool = False) -> dict[
                     name_map[sid] = cfg.get("name") or sid
         return name_map
 
-    # Asynchronous stale-while-revalidate path
     to_schedule = []
     with _name_refresh_lock:
         for cfg in misses:
@@ -1237,9 +1228,6 @@ def refresh_all_service_names(configs: list[dict], _sync: bool = False) -> dict[
                     _name_refresh_in_flight.discard(sid)
 
     return name_map
-
-
-# ── Fastly credential helpers ─────────────────────────────────────────────────
 
 
 def _get_cfg_field(field: str, service_id: str | None, default):
@@ -1326,8 +1314,6 @@ def get_ngwaf_workspace_id(service_id: str) -> str | None:
     return _get_cfg_field("ngwaf_workspace_id", service_id, None) or None
 
 
-# ── Global usage logging config ────────────────────────────────────────────────
-
 _USAGE_LOGGING_CONFIG_PATH = SYSTEM_DATA_DIR / "usage_logging.json"
 
 
@@ -1411,8 +1397,6 @@ _CacheRegistry.register("config._name_cache", _name_cache)
 _CacheRegistry.register("config._name_refresh_in_flight", _name_refresh_in_flight)
 _CacheRegistry.register("config._config_cache", _config_cache)
 _CacheRegistry.register("config._scalar_caches", _ConfigScalarCaches())
-
-# Cloud / Scalability Overrides
 
 
 def valkey_url(default: str = "") -> str:

@@ -30,9 +30,6 @@ def get_source_for_service(service_id: str | None = None) -> dict[str, Any] | No
     return _impl(service_id or "")
 
 
-# ── Pydantic v2 validation & serialization models ─────────────────────────────
-
-
 _JSON_DICT_ADAPTER: TypeAdapter[dict[str, Any]] = TypeAdapter(dict[str, Any])
 _JSON_LIST_ADAPTER: TypeAdapter[list[Any]] = TypeAdapter(list[Any])
 
@@ -127,9 +124,6 @@ class _ScoringMatrixVersionEntry(BaseModel):
     last_modified: str | None = None
 
 
-# ── audit_logs ────────────────────────────────────────────────────────────────
-
-
 def record_audit(service_id: str, event_type: str, details: dict, actor: str = "ui") -> None:
     con = get_con(service_id)
     con.execute(
@@ -195,9 +189,6 @@ def export_audit(service_id: str, limit: int = 200) -> list[dict]:
     return list_audit(service_id, limit=limit)
 
 
-# ── asn_names cache ──────────────────────────────────────────────────────────
-
-
 def lookup_asn_names(service_id: str, asns: list[int], max_age_days: int = 30) -> dict[int, str]:
     """Return cached {asn: name} for the requested ASNs that are still fresh."""
     if not asns:
@@ -237,9 +228,6 @@ def asn_ints_for_search(service_id: str, name_ilike: str) -> list[int]:
             (name_ilike,),
         ).fetchall()
     return [int(r["asn"]) for r in rows]
-
-
-# ── Saved-dashboard-view CRUD ────────────────────────────────────────────────
 
 
 def list_views(service_id: str) -> list[dict]:

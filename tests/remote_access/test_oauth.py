@@ -1,6 +1,3 @@
-"""OIDC client: id_token validation, discovery/JWKS caching, single-flight
-refetch, token exchange (design §2.2 / §2.3 / §3.1 / §3.2)."""
-
 from __future__ import annotations
 
 import asyncio
@@ -67,9 +64,6 @@ def _provider(tmp_path, monkeypatch, **kw):
     return registry.get_provider("google")
 
 
-# ── Discovery + caching ──────────────────────────────────────────────────────
-
-
 def test_get_metadata_caches(tmp_path, monkeypatch):
     prov = _provider(tmp_path, monkeypatch)
     calls: list = []
@@ -77,7 +71,7 @@ def test_get_metadata_caches(tmp_path, monkeypatch):
     m1 = client.get_metadata(prov)
     m2 = client.get_metadata(prov)
     assert m1["issuer"] == H.ISSUER and m2["issuer"] == H.ISSUER
-    assert len(calls) == 1  # second call served from cache
+    assert len(calls) == 1
 
 
 def test_get_metadata_idp_unavailable(tmp_path, monkeypatch):
@@ -86,9 +80,6 @@ def test_get_metadata_idp_unavailable(tmp_path, monkeypatch):
     with pytest.raises(OIDCError) as ei:
         client.get_metadata(prov)
     assert ei.value.reason == "idp_unavailable"
-
-
-# ── id_token validation: happy + negatives ───────────────────────────────────
 
 
 def _verify(prov, nonce="n1", **mint_kw):
@@ -170,8 +161,6 @@ def test_verify_nbf_future(tmp_path, monkeypatch):
 
 @pytest.mark.security_regression
 def test_verify_iat_older_than_cookie_ttl(tmp_path, monkeypatch):
-    """A token minted long before this login could have started is rejected even
-    if exp is still in the future (design §2.3.5)."""
     prov = _provider(tmp_path, monkeypatch)
     client.set_test_transport(H.make_transport())
     with pytest.raises(OIDCError) as ei:
@@ -214,15 +203,10 @@ def test_verify_matching_hosted_domain_ok(tmp_path, monkeypatch):
 
 
 def test_verify_google_scheme_less_issuer_accepted(tmp_path, monkeypatch):
-    """Google accepts both issuer forms; extra_issuers pins the scheme-less
-    variant (design §2.9)."""
     prov = _provider(tmp_path, monkeypatch, extra={"extra_issuers": ["idp.example"]})
     client.set_test_transport(H.make_transport())
     claims = _verify(prov, iss="idp.example")  # not the discovery issuer, but pinned
     assert claims["iss"] == "idp.example"
-
-
-# ── Alg-confusion / signature (defense-in-depth: pins our config) ────────────
 
 
 @pytest.mark.security_regression
@@ -231,7 +215,6 @@ def test_verify_alg_none_rejected(tmp_path, monkeypatch):
     client.set_test_transport(H.make_transport())
     meta = client.get_metadata(prov)
 
-    # Hand-craft an unsigned alg:none token.
     def seg(d):
         return base64.urlsafe_b64encode(json.dumps(d).encode()).rstrip(b"=").decode()
 
@@ -251,7 +234,6 @@ def test_verify_hs256_confusion_rejected(tmp_path, monkeypatch):
     prov = _provider(tmp_path, monkeypatch)
     client.set_test_transport(H.make_transport())
     meta = client.get_metadata(prov)
-    # Sign HS256 with the public-key bytes — the classic RS256→HS256 downgrade.
     pub_bytes = json.dumps(H.load_jwks()).encode()
     hkey = OctKey.import_key(base64.urlsafe_b64encode(pub_bytes).decode())
     forged = jwt.encode(
@@ -267,7 +249,6 @@ def test_verify_token_signed_by_non_jwks_key_rejected(tmp_path, monkeypatch):
     prov = _provider(tmp_path, monkeypatch)
     client.set_test_transport(H.make_transport())
     meta = client.get_metadata(prov)
-    # Same kid, DIFFERENT key → signature won't verify against the served JWKS.
     rogue = RSAKey.generate_key(2048, {"kid": "test-key-1", "use": "sig"})
     tok = H.mint_id_token(nonce="n1", key=rogue)
     with pytest.raises(OIDCError) as ei:
@@ -287,13 +268,9 @@ def test_verify_unknown_kid_after_refetch_rejected(tmp_path, monkeypatch):
     assert ei.value.reason == "alg_rejected"
 
 
-# ── Key rotation single-flight (design §3.2 / test §7.9) ─────────────────────
-
-
 @pytest.mark.security_regression
 def test_unknown_kid_triggers_exactly_one_refetch_under_concurrency(tmp_path, monkeypatch):
     prov = _provider(tmp_path, monkeypatch)
-    # Rotated key that appears in the JWKS only AFTER rotation is flipped on.
     rotated_key = RSAKey.generate_key(2048, {"kid": "k2", "use": "sig"})
     base = H.load_jwks()
     rotated = {"keys": base["keys"] + [rotated_key.as_dict(private=False)]}
@@ -305,7 +282,6 @@ def test_unknown_kid_triggers_exactly_one_refetch_under_concurrency(tmp_path, mo
 
     client.set_test_transport(H.make_transport(jwks_calls=jwks_calls, jwks_provider=jwks_provider))
     meta = client.get_metadata(prov)
-    # Warm the JWKS cache with the pre-rotation set (kid k2 absent).
     client.get_jwks(prov, meta)
     assert len(jwks_calls) == 1
     jwks_calls.clear()
@@ -332,9 +308,6 @@ def test_unknown_kid_triggers_exactly_one_refetch_under_concurrency(tmp_path, mo
     assert all(isinstance(r, dict) for r in results), results
     # Exactly one JWKS refetch despite 8 concurrent unknown-kid verifications.
     assert len(jwks_calls) == 1
-
-
-# ── Token exchange ───────────────────────────────────────────────────────────
 
 
 def test_exchange_code_success(tmp_path, monkeypatch):
@@ -374,23 +347,11 @@ def test_exchange_code_network_error_is_idp_unavailable(tmp_path, monkeypatch):
 
 
 def test_verify_uses_injected_transport_no_network(tmp_path, monkeypatch):
-    """Sanity: with the transport set, no real socket is opened (KeySet parsed
-    from the served static JWKS)."""
     prov = _provider(tmp_path, monkeypatch)
     client.set_test_transport(H.make_transport())
     meta = client.get_metadata(prov)
     ks = client.get_jwks(prov, meta)
     assert isinstance(ks, KeySet)
-
-
-# ── Merged from test_oauth_config.py ──────────────────────────────────────────────────────
-
-"""Provider registry + auth-config + admin oauth-providers + create-invite
-OAuth validation (design §2.6 / §5.1 / §5.2).
-
-The registry is default-OFF: without OAUTH_FLOW_STATE_SECRET (the feature
-switch) nothing is advertised, and passcode login is unchanged.
-"""
 
 
 import pytest
@@ -439,9 +400,6 @@ def _admin_app() -> FastAPI:
     return H.make_remote_access_app(share_admin.router)
 
 
-# ── Registry ────────────────────────────────────────────────────────────────
-
-
 def test_oauth_disabled_by_default(monkeypatch):
     monkeypatch.delenv("OAUTH_FLOW_STATE_SECRET", raising=False)
     monkeypatch.delenv("OAUTH_PROVIDERS_CONFIG_PATH", raising=False)
@@ -465,7 +423,6 @@ def test_provider_configured_from_json_plus_env(tmp_path, monkeypatch):
 def test_provider_without_env_creds_is_invisible(tmp_path, monkeypatch):
     _configure_provider(tmp_path, monkeypatch, with_creds=False)
     assert registry.get_all_providers() == []
-    # Feature switch is on (secret set), but no fully-configured provider.
     assert registry.feature_on() is True
 
 
@@ -474,7 +431,7 @@ def test_providers_hidden_when_feature_switch_off(tmp_path, monkeypatch):
     monkeypatch.delenv("OAUTH_FLOW_STATE_SECRET", raising=False)
     registry.reset_cache_for_tests()
     assert registry.feature_on() is False
-    assert registry.get_all_providers() == []  # even with a fully-populated file
+    assert registry.get_all_providers() == []
 
 
 def test_disabled_provider_excluded_from_enabled_but_visible_to_admin(tmp_path, monkeypatch):
@@ -482,7 +439,7 @@ def test_disabled_provider_excluded_from_enabled_but_visible_to_admin(tmp_path, 
     assert registry.get_enabled_providers() == []
     all_p = registry.get_all_providers()
     assert len(all_p) == 1 and all_p[0].enabled is False
-    assert registry.get_provider("google") is not None  # create-invite can still target it
+    assert registry.get_provider("google") is not None
 
 
 def test_public_dict_never_leaks_secrets(tmp_path, monkeypatch):
@@ -500,7 +457,7 @@ def test_extra_issuers_and_allowed_hd_parsed(tmp_path, monkeypatch):
         extra={"extra_issuers": ["accounts.google.com", ""], "allowed_hd": "corp.com"},
     )
     p = registry.get_provider("google")
-    assert p.extra_issuers == ("accounts.google.com",)  # blank entry dropped
+    assert p.extra_issuers == ("accounts.google.com",)
     assert p.allowed_hd == "corp.com"
 
 
@@ -523,9 +480,6 @@ def test_passcode_login_enabled_default_and_toggles(monkeypatch):
     assert registry.passcode_login_enabled() is True
 
 
-# ── /api/share/auth-config (unauth) ─────────────────────────────────────────
-
-
 def test_auth_config_default_passcode_only(monkeypatch):
     monkeypatch.delenv("OAUTH_FLOW_STATE_SECRET", raising=False)
     registry.reset_cache_for_tests()
@@ -545,7 +499,6 @@ def test_auth_config_lists_enabled_providers_id_and_name_only(tmp_path, monkeypa
         r = c.get("/api/share/auth-config", headers=_REMOTE_HEADERS)
     body = r.json()
     assert body["providers"] == [{"id": "google", "display_name": "Google Workspace"}]
-    # No secrets/discovery_url leak to the unauth surface.
     assert "test-client" not in r.text and "discovery_url" not in r.text
 
 
@@ -568,9 +521,6 @@ def test_auth_config_reports_passcode_disabled(tmp_path, monkeypatch):
     assert body["providers"] == [{"id": "google", "display_name": "Google Workspace"}]
 
 
-# ── passcode /login fail-closed when disabled ───────────────────────────────
-
-
 @pytest.mark.security_regression
 def test_login_rejected_when_passcode_disabled(monkeypatch):
     monkeypatch.setenv("SHARE_PASSCODE_LOGIN_ENABLED", "0")
@@ -591,9 +541,6 @@ def test_login_rejected_when_passcode_disabled(monkeypatch):
         )
     assert r.status_code == 403
     assert r.json()["detail"]["error"] == "passcode_login_disabled"
-
-
-# ── /api/admin/share/oauth-providers + create-invite OAuth validation ────────
 
 
 def test_admin_oauth_providers_lists_all_including_disabled(tmp_path, monkeypatch):
@@ -657,7 +604,6 @@ def test_create_oauth_invite_success(tmp_path, monkeypatch):
         invite = r.json()
         assert invite["auth_method"] == "oauth"
         assert invite["oauth_provider"] == "google"
-        # Surfaced in the admin status payload too.
         status = c.get("/api/admin/share/status").json()
         row = next(i for i in status["invites"] if i["email"] == "ana@corp.com")
         assert row["auth_method"] == "oauth"
@@ -679,16 +625,6 @@ def test_create_passcode_invite_still_works(monkeypatch):
     assert r.json()["auth_method"] == "passcode"
     assert r.json()["oauth_provider"] is None
 
-
-# ── Merged from test_oauth_routes.py ──────────────────────────────────────────────────────
-
-"""Route-level tests for /api/share/oauth/{authorize,callback} (design §2.8).
-
-Both routes are top-level browser navigations: success/failure are ALWAYS 302
-redirects (never JSON). Failures redirect to /share-login?oauth_error=<code> and
-write the matching audit row. Callback tests seal their own flow-state cookie so
-state/nonce/verifier are fully controlled.
-"""
 
 import pytest
 
@@ -762,9 +698,6 @@ def _audit_events() -> list[str]:
     return [a["event_type"] for a in share_db.get_share_audit_logs(limit=50)]
 
 
-# ── /authorize ───────────────────────────────────────────────────────────────
-
-
 def test_authorize_redirects_to_idp_and_sets_flow_state(tmp_path, monkeypatch):
     H.configure_registry(monkeypatch, tmp_path)
     oidc.set_test_transport(H.make_transport())
@@ -800,13 +733,10 @@ def test_authorize_disabled_provider_redirects_error(tmp_path, monkeypatch):
     assert r.headers["location"] == "/share-login?oauth_error=idp_unavailable"
 
 
-# ── /callback: success ───────────────────────────────────────────────────────
-
-
 def test_callback_success_tos_pending_routes_to_acknowledge(tmp_path, monkeypatch):
     H.configure_registry(monkeypatch, tmp_path)
     _activate()
-    _make_oauth_invite()  # fresh invite → TOS not yet accepted → tos_pending
+    _make_oauth_invite()
     id_token = H.mint_id_token(nonce="nonce-XYZ")
     oidc.set_test_transport(H.make_transport(token_body=H.token_response(id_token)))
     r = _callback(_seal(), {"code": "abc", "state": "state-XYZ"})
@@ -845,9 +775,6 @@ def test_callback_pins_subject_and_allows_repeat_login(tmp_path, monkeypatch):
     assert share_db.get_remote_invite(inv["id"])["oauth_subject"] == "google-sub-1"
 
 
-# ── /callback: failure redirects (each writes an audit row) ──────────────────
-
-
 @pytest.mark.security_regression
 def test_callback_missing_flow_state(tmp_path, monkeypatch):
     H.configure_registry(monkeypatch, tmp_path)
@@ -880,8 +807,6 @@ def test_callback_idp_error_param(tmp_path, monkeypatch):
 
 @pytest.mark.security_regression
 def test_callback_uninvited_and_sub_mismatch_are_byte_identical(tmp_path, monkeypatch):
-    """No user enumeration: an uninvited email and a sub-mismatch produce an
-    identical response (design §2.9)."""
     H.configure_registry(monkeypatch, tmp_path)
     _activate()
     oidc.set_test_transport(
@@ -907,18 +832,15 @@ def test_callback_uninvited_and_sub_mismatch_are_byte_identical(tmp_path, monkey
 
 
 def test_callback_auto_provisions_when_enabled(tmp_path, monkeypatch):
-    """With auto_provision on, a verified login for a NON-invited email creates an
-    invite JIT and logs in (no OAUTH_INVITE_NOT_FOUND)."""
     H.configure_registry(monkeypatch, tmp_path, extra={"auto_provision": True, "auto_provision_service_ids": ["svcA"]})
     _activate()
-    assert share_db.get_remote_invite_oauth("jit@corp.com", "google") is None  # none pre-exists
+    assert share_db.get_remote_invite_oauth("jit@corp.com", "google") is None
     oidc.set_test_transport(
         H.make_transport(token_body=H.token_response(H.mint_id_token(nonce="nonce-XYZ", email="jit@corp.com")))
     )
     r = _callback(_seal(), {"code": "abc", "state": "state-XYZ"})
     assert r.status_code == 302
-    assert not r.headers["location"].startswith("/share-login?")  # NOT an error redirect
-    # An invite now exists for the auto-provisioned analyst, scoped as configured.
+    assert not r.headers["location"].startswith("/share-login?")
     inv = share_db.get_remote_invite_oauth("jit@corp.com", "google")
     assert inv is not None
     assert inv["service_ids"] == ["svcA"]
@@ -927,9 +849,7 @@ def test_callback_auto_provisions_when_enabled(tmp_path, monkeypatch):
 
 @pytest.mark.security_regression
 def test_callback_no_auto_provision_by_default_is_not_invited(tmp_path, monkeypatch):
-    """Default (auto_provision off): a non-invited verified login is still rejected
-    with the generic not_invited — the invite allowlist stays the gate."""
-    H.configure_registry(monkeypatch, tmp_path)  # auto_provision defaults off
+    H.configure_registry(monkeypatch, tmp_path)
     _activate()
     oidc.set_test_transport(
         H.make_transport(token_body=H.token_response(H.mint_id_token(nonce="nonce-XYZ", email="stranger@corp.com")))
@@ -941,8 +861,6 @@ def test_callback_no_auto_provision_by_default_is_not_invited(tmp_path, monkeypa
 
 @pytest.mark.security_regression
 def test_auto_provision_still_enforces_hosted_domain(tmp_path, monkeypatch):
-    """auto_provision does NOT bypass the org gate: a wrong-hd token is rejected
-    before any invite is created."""
     H.configure_registry(
         monkeypatch,
         tmp_path,
@@ -966,7 +884,7 @@ def test_auto_provision_still_enforces_hosted_domain(tmp_path, monkeypatch):
 def test_callback_wrong_provider_invite_not_found(tmp_path, monkeypatch):
     H.configure_registry(monkeypatch, tmp_path)
     _activate()
-    _make_oauth_invite(email="okta-user@corp.com", provider="okta")  # invite for a DIFFERENT provider
+    _make_oauth_invite(email="okta-user@corp.com", provider="okta")
     oidc.set_test_transport(
         H.make_transport(token_body=H.token_response(H.mint_id_token(nonce="nonce-XYZ", email="okta-user@corp.com")))
     )
@@ -978,7 +896,7 @@ def test_callback_wrong_provider_invite_not_found(tmp_path, monkeypatch):
 def test_callback_ip_whitelist_enforced(tmp_path, monkeypatch):
     H.configure_registry(monkeypatch, tmp_path)
     _activate()
-    _make_oauth_invite(ip_whitelist="10.0.0.0/8")  # excludes the test client IP
+    _make_oauth_invite(ip_whitelist="10.0.0.0/8")
     oidc.set_test_transport(H.make_transport(token_body=H.token_response(H.mint_id_token(nonce="nonce-XYZ"))))
     r = _callback(_seal(), {"code": "abc", "state": "state-XYZ"})
     assert r.headers["location"] == "/share-login?oauth_error=auth_failed"
@@ -1015,8 +933,6 @@ def test_callback_expired_token_rejected(tmp_path, monkeypatch):
     assert "OAUTH_VERIFY_FAIL" in _audit_events()
 
 
-# ── Merged from test_oauth_pkce_state.py ──
-
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -1039,7 +955,6 @@ UNRESERVED = re.compile(r"^[A-Za-z0-9\-._~]+$")
 
 
 def _authorize() -> tuple[dict, dict]:
-    """One /authorize round trip -> (authorize-URL query, opened flow-state)."""
     import backend.routers.share_admin as share_oauth
 
     app = FastAPI()
@@ -1098,9 +1013,6 @@ def test_authorize_flow_binds_challenge_to_sealed_verifier_and_is_fresh(tmp_path
     assert q1["code_challenge"] != q2["code_challenge"]
 
 
-# ── AES-256-GCM oauth_flow_state cookie codec ────────────────────────────────
-
-
 def test_seal_open_round_trip(monkeypatch):
     monkeypatch.setenv("OAUTH_FLOW_STATE_SECRET", "secret-abcdef-0123456789")
     sealed = flow_state.seal_flow_state(_PAYLOAD)
@@ -1138,12 +1050,10 @@ def test_missing_secret_fails_closed(monkeypatch):
 @pytest.mark.security_regression
 def test_empty_and_garbage_cookie_fail(monkeypatch):
     monkeypatch.setenv("OAUTH_FLOW_STATE_SECRET", "secret-abcdef-0123456789")
-    for bad in ("", "not-base64!!", "aGVsbG8"):  # empty / bad b64 / too-short
+    for bad in ("", "not-base64!!", "aGVsbG8"):
         with pytest.raises(FlowStateError):
             flow_state.open_flow_state(bad)
 
-
-# ── Merged from test_oauth_rbac_parity.py ──
 
 import pytest
 
@@ -1185,14 +1095,12 @@ def test_oauth_session_blocked_from_admin_paths():
     with TestClient(_rbac_app()) as c:
         c.cookies.set("analyst_session_id", session.session_id)
         r = c.get("/api/admin/share/status", headers=_REMOTE)
-    assert r.status_code == 403  # /api/admin/* is analyst-blocked regardless of auth method
+    assert r.status_code == 403
 
 
 @pytest.mark.security_regression
 def test_oauth_session_inherits_masking_and_scope():
     session = _session_for(_oauth_invite(pii_policy={"mask_ips": True}))
-    # Same posture as a passcode session: masking + scope come from the invite;
-    # auth method is carried for display only.
     assert session.pii_policy.get("mask_ips") is True
     assert session.service_ids == ["svcA"]
     assert session.auth_method == "oauth"
@@ -1216,8 +1124,6 @@ def test_revoke_invalidates_live_oauth_session():
     mgr = tunnel.get_tunnel_manager()
     invite = _oauth_invite()
     session = _session_for(invite)
-    # Admin revoke boots live sessions immediately; validate_session also
-    # re-checks invite.revoked on the next request as a backstop.
     share_db.revoke_remote_invite(invite["id"])
     mgr.boot_sessions_for_invite(invite["id"], reason="invite revoked")
     assert mgr.validate_session(session.session_id) is None
@@ -1225,8 +1131,6 @@ def test_revoke_invalidates_live_oauth_session():
 
 @pytest.mark.security_regression
 def test_passcode_login_rejects_oauth_invite_over_http():
-    """The positive auth_method gate at the endpoint: an OAuth invite's email
-    cannot authenticate at POST /api/share/login with ANY passcode."""
     _oauth_invite(email="oauthonly@corp.com")
     tunnel.get_tunnel_manager().start_sharing(public_endpoint="https://testserver")
     with TestClient(_rbac_app()) as c:
@@ -1239,20 +1143,13 @@ def test_passcode_login_rejects_oauth_invite_over_http():
     assert r.json()["detail"]["error"] == "invalid_credentials"
 
 
-# ── Merged from tests/utils/test_remote_access_branches.py ──
-
-
 @pytest.fixture(autouse=True)
 def _isolate(tmp_path, monkeypatch):
-    """Per-test share DB + reset tunnel singleton."""
     monkeypatch.setenv("REMOTE_SHARE_DB_DIR", str(tmp_path / "system"))
     tunnel.reset_for_tests()
     yield
     share_db.close_all_connections()
     tunnel.reset_for_tests()
-
-
-# ── App builder + helpers (lifted from test_middleware to keep the suite self-contained) ──
 
 
 def _build_app() -> FastAPI:
@@ -1270,7 +1167,6 @@ def _build_app() -> FastAPI:
 
     @app.post("/api/dashboard/aggregates")
     def _dash_agg(payload: dict | None = None):
-        # Read-allowed POST under /api/dashboard/ for the body-service-id branch.
         return {"ok": True}
 
     @app.get("/api/services/{service_id}/scoring/labels")
@@ -1396,9 +1292,6 @@ def _make_analyst_session(
     )
 
 
-# ── Helper: _is_private_or_loopback ────────────────────────────────────────
-
-
 @pytest.mark.parametrize(
     ("host", "expected"),
     [
@@ -1407,9 +1300,8 @@ def _make_analyst_session(
         # Drops the over-broad "private" rule — RFC1918 must NOT count as local.
         ("10.0.0.5", False),
         ("192.168.1.1", False),
-        ("169.254.169.254", False),  # AWS metadata
+        ("169.254.169.254", False),
         ("8.8.8.8", False),
-        # ValueError fallback for non-IP strings — only the two stubs return True.
         ("testclient", True),
         ("localhost", True),
         ("evil.example.com", False),
@@ -1421,20 +1313,14 @@ def test_is_private_or_loopback_classification(host, expected):
     assert _is_private_or_loopback(host) is expected
 
 
-# ── Helper: LOCAL_ADMIN_CIDRS opt-in trust segment ─────────────────────────
-
-
 @pytest.mark.security_regression
 def test_local_admin_cidrs_default_off(monkeypatch):
-    """With the env unset, RFC1918 stays remote — prod behavior unchanged."""
     monkeypatch.delenv("LOCAL_ADMIN_CIDRS", raising=False)
     assert _is_private_or_loopback("172.28.0.1") is False
 
 
 @pytest.mark.security_regression
 def test_local_admin_cidrs_scoped_trust(monkeypatch):
-    """A declared infra subnet classifies as admin; everything else stays
-    remote (a VPN analyst on another private range must NOT be promoted)."""
     monkeypatch.setenv("LOCAL_ADMIN_CIDRS", "172.28.0.0/16")
     assert _is_private_or_loopback("172.28.0.1") is True
     assert _is_private_or_loopback("172.28.44.9") is True
@@ -1475,9 +1361,6 @@ def test_local_admin_cidrs_ignores_garbage(monkeypatch):
     assert _is_private_or_loopback("8.8.8.8") is False
 
 
-# ── Helper: client_ip ────────────────────────────────────────────────────
-
-
 def test_client_ip_returns_default_when_no_client():
     """Starlette gives request.client = None for ASGI scopes without a peer."""
     fake_req = SimpleNamespace(client=None)
@@ -1487,9 +1370,6 @@ def test_client_ip_returns_default_when_no_client():
     asgi_req = _make_req(method="GET", path="/", content_type=None, client=None)
     assert client_ip(asgi_req, default="0.0.0.0") == "0.0.0.0"
     assert client_ip(asgi_req, default="admin") == "admin"
-
-
-# ── Helper: _local_host_allowed / _remote_host_allowed / _origin_allowed ──
 
 
 @pytest.mark.parametrize(
@@ -1517,7 +1397,6 @@ def test_remote_host_allowed_matches_registered_endpoint():
 
 
 def test_remote_host_and_origin_mocked_tunnel_state(monkeypatch):
-    """Line 371-380: verify mocked tunnel manager endpoint checks for both helpers."""
     mgr = MagicMock()
     mgr.state.public_endpoint = None
     monkeypatch.setattr(ra, "get_tunnel_manager", lambda: mgr)
@@ -1535,9 +1414,6 @@ def test_origin_allowed_matches_endpoint_hostname():
     _start_share("https://tun-abc.lhr.life")
     assert _origin_allowed("https://tun-abc.lhr.life") is True
     assert _origin_allowed("https://attacker.example.com") is False
-
-
-# ── Helper: _strip_analyst_envelope ────────────────────────────────────────
 
 
 def _make_streaming(body: bytes, *, content_type: str, status: int = 200) -> StreamingResponse:
@@ -1559,7 +1435,6 @@ def _strip_json(payload: dict | list, *, mask_ips: bool | None = None) -> tuple[
 def test_strip_envelope_non_json_and_invalid_json():
     resp = _make_streaming(b"hello world", content_type="text/plain")
     out = asyncio.run(_strip_analyst_envelope(resp))
-    # Non-JSON returns the SAME StreamingResponse object (no body buffering).
     assert out is resp
 
     bad_resp = _make_streaming(b"<not json>", content_type="application/json")
@@ -1567,7 +1442,6 @@ def test_strip_envelope_non_json_and_invalid_json():
     assert bad_out.status_code == 200
     assert bad_out.body == b"<not json>"
 
-    # Top-level lists hit the `isinstance(data, dict)` False branch.
     _, list_parsed = _strip_json([1, 2, 3])
     assert list_parsed == [1, 2, 3]
 
@@ -1631,13 +1505,7 @@ def test_strip_envelope_debug_keys_and_timings(payload, removed_keys, expected_k
         assert out.headers["content-length"] == str(len(out.body))
 
 
-# ── R-2: mask_ips PII masking via analyst session policy ───────────────────
-
-
 def test_strip_envelope_masks_ips_when_session_policy_enabled():
-    """When analyst_session.pii_policy.mask_ips is True, the helper walks
-    the response body and masks any `ip` / `client_ip` / `ip_address` /
-    `remote_addr` field via apply_pii_policy. Last-octet-xxx for IPv4."""
     payload = {
         "sessions": [
             {"ip": "1.2.3.4", "country": "US", "request_count": 7},
@@ -1660,8 +1528,6 @@ def test_strip_envelope_does_not_mask_when_disabled_or_admin(mask_ips):
 
 
 def test_strip_envelope_combines_strip_and_mask_in_one_pass():
-    """Both the envelope strip AND the PII mask apply in the same buffered
-    body — we re-walk only once."""
     payload = {
         "data": [{"ip": "9.9.9.9"}],
         "_debug_queries": [{"sql": "SELECT 1"}],
@@ -1707,7 +1573,6 @@ def test_strip_envelope_masks_dashboard_top_n_ip_panel():
 
 @pytest.mark.security_regression
 def test_strip_envelope_admin_top_n_ip_panel_not_masked():
-    """Admin path (no analyst session) must NOT mask the Top IPs panel."""
     payload = {"data": {"ip": {"top": [{"value": "203.0.113.45", "count": 1}], "total": 1}}}
     _, parsed = _strip_json(payload, mask_ips=None)
     assert parsed["data"]["ip"]["top"][0]["value"] == "203.0.113.45"
@@ -1715,7 +1580,6 @@ def test_strip_envelope_admin_top_n_ip_panel_not_masked():
 
 @pytest.mark.security_regression
 def test_strip_envelope_masks_oip_panel_for_analyst():
-    """18-key PII policy: both ``ip`` and origin IP (``oip``) top-N values are masked when mask_ips=True."""
     payload = {
         "data": {
             "ip": {"top": [{"value": "203.0.113.45", "count": 9}], "total": 9},
@@ -1725,9 +1589,6 @@ def test_strip_envelope_masks_oip_panel_for_analyst():
     _, parsed = _strip_json(payload, mask_ips=True)
     assert parsed["data"]["ip"]["top"][0]["value"] == "203.0.113.xxx"
     assert parsed["data"]["oip"]["top"][0]["value"] == "151.101.1.xxx"
-
-
-# ── apply_response_hardening ───────────────────────────────────────────────
 
 
 def test_apply_response_hardening_sets_defaults_and_preserves_existing():
@@ -1748,9 +1609,6 @@ def test_apply_response_hardening_sets_defaults_and_preserves_existing():
     assert resp_custom.headers["Cache-Control"] == "public, max-age=300"
 
 
-# ── _StaticAssetLimiter ────────────────────────────────────────────────────
-
-
 def test_static_limiter_thresholds_and_eviction(monkeypatch):
     lim = _StaticAssetLimiter()
     for _ in range(10):
@@ -1765,7 +1623,6 @@ def test_static_limiter_thresholds_and_eviction(monkeypatch):
     assert lim_byte.check("1.2.3.4", lim_byte.BYTE_LIMIT) is True
     assert lim_byte.check("1.2.3.4", 100) is False
 
-    # Stale per-IP entries are dropped when the tracked-IP cap is exceeded.
     lim_evict = _StaticAssetLimiter()
     monkeypatch.setattr(lim_evict, "MAX_TRACKED_IPS", 3)
     real_now = time.time()
@@ -1776,7 +1633,6 @@ def test_static_limiter_thresholds_and_eviction(monkeypatch):
     assert lim_evict.check("ip-new", 50) is True
     assert len(lim_evict._events) == 1
 
-    # Fresh keys beyond the cap evict the least-recently-touched IP, never exceeding the cap.
     lim_lru = _StaticAssetLimiter()
     monkeypatch.setattr(lim_lru, "MAX_TRACKED_IPS", 2)
     for i in range(5):
@@ -1784,9 +1640,6 @@ def test_static_limiter_thresholds_and_eviction(monkeypatch):
     assert len(lim_lru._events) == 2
     lim_lru.check("ip-trigger", 0)
     assert len(lim_lru._events) == 2
-
-
-# ── TimeBounds.clamp + get_analyst_time_bounds ────────────────────────────
 
 
 @pytest.mark.parametrize(
@@ -1848,7 +1701,6 @@ def test_get_analyst_time_bounds_session_variants():
     assert out_abs.start == datetime(2026, 6, 1, tzinfo=UTC)
     assert out_abs.end == datetime(2026, 6, 30, tzinfo=UTC)
 
-    # Relative window (e.g. last 24h) tightens ancient start and ceilings end to now.
     rel_session = _make_analyst_session(
         query_window_hours=24,
         query_start_time="2020-01-01T00:00:00Z",
@@ -1860,14 +1712,9 @@ def test_get_analyst_time_bounds_session_variants():
     assert (out_rel.end - out_rel.start) == timedelta(hours=24)
 
 
-# ── clamp_or_400 — route-layer helper ──────────────────────────────────────
-
-
 def test_clamp_or_400_admin_and_analyst_cases():
-    # Admin (no analyst session) with both bounds None passes through as (None, None).
     assert clamp_or_400(TimeBounds(), None, None, analyst_session=None) == (None, None)
 
-    # Admin with explicit bounds clamps against open TimeBounds().
     out_adm = clamp_or_400(
         TimeBounds(),
         "2026-06-01T00:00:00Z",
@@ -1877,7 +1724,6 @@ def test_clamp_or_400_admin_and_analyst_cases():
     assert out_adm[0].startswith("2026-06-01T00:00:00")
     assert out_adm[1].startswith("2026-06-02T00:00:00")
 
-    # Analyst with request outside window [T1, T3] is clamped to [T1, T3].
     tb = TimeBounds(
         start=datetime(2026, 6, 10, tzinfo=UTC),
         end=datetime(2026, 6, 20, tzinfo=UTC),
@@ -1891,14 +1737,12 @@ def test_clamp_or_400_admin_and_analyst_cases():
     assert out_clamped[0].startswith("2026-06-10")
     assert out_clamped[1].startswith("2026-06-20")
 
-    # Analyst with no request bounds clamps to default 1h window.
     out_def = clamp_or_400(TimeBounds(), None, None, analyst_session=object())
     assert out_def[0] is not None and out_def[1] is not None
     start_dt = datetime.fromisoformat(out_def[0].replace("Z", "+00:00"))
     end_dt = datetime.fromisoformat(out_def[1].replace("Z", "+00:00"))
     assert (end_dt - start_dt) == timedelta(hours=1)
 
-    # Request fully outside the analyst's allowed window raises 400.
     tb_empty = TimeBounds(
         start=datetime(2026, 6, 10, tzinfo=UTC),
         end=datetime(2026, 6, 5, tzinfo=UTC),
@@ -1910,11 +1754,7 @@ def test_clamp_or_400_admin_and_analyst_cases():
     assert "empty" in exc_info.value.detail.get("error", "").lower()
 
 
-# ── Middleware integration: branches that need a logged-in analyst ─────────
-
-
 def test_static_asset_rate_limit_429(ra_client, monkeypatch):
-    """Hammer /_next/* past the per-IP cap → 429."""
     _start_share()
     invite = _seed_invite()
     _login_analyst(ra_client, invite)
@@ -1931,9 +1771,6 @@ def test_static_asset_rate_limit_429(ra_client, monkeypatch):
 
 
 def test_tos_pending_session_returns_403(ra_client):
-    """A session whose linked invite has not accepted the current TOS gets
-    its ``tos_pending`` flag re-synced by ``validate_session`` on every
-    request, then the middleware returns 403 tos_pending."""
     _start_share()
     invite = _seed_invite()
     sid = _login_analyst(ra_client, invite)
@@ -1957,8 +1794,6 @@ def test_tos_pending_session_returns_403(ra_client):
 
 
 def test_fingerprint_mismatch_boots_session(ra_client):
-    """Changing User-Agent mid-session → 401 fingerprint_mismatch + the
-    session is removed from the manager."""
     _start_share()
     invite = _seed_invite()
     sid = _login_analyst(ra_client, invite)
@@ -1981,9 +1816,6 @@ def test_fingerprint_mismatch_boots_session(ra_client):
 
 
 def test_ip_roaming_blocks_when_not_whitelisted(ra_client):
-    """Login captures the request IP. If a subsequent request comes from a
-    different IP and the invite has an explicit whitelist that does NOT
-    include the new IP, the middleware rejects with ip_not_whitelisted."""
     _start_share()
     invite = _seed_invite(ip_whitelist="10.20.30.40")
     with patch("backend.core.share_db.ip_in_whitelist", return_value=True):
@@ -2000,8 +1832,6 @@ def test_ip_roaming_blocks_when_not_whitelisted(ra_client):
 
 
 def test_ip_roaming_allows_when_whitelist_passes(ra_client):
-    """If the new IP IS in the whitelist (or whitelist is None), the
-    session ip_address is updated rather than booted."""
     _start_share()
     invite = _seed_invite()
     sid = _login_analyst(ra_client, invite)
@@ -2024,7 +1854,6 @@ def test_ip_roaming_allows_when_whitelist_passes(ra_client):
     ],
 )
 def test_body_service_id_authorization(ra_client, body_svc, expected_status, expected_error):
-    """M-3: a forged service_id in the JSON body must be checked against the analyst's allowlist."""
     _start_share()
     invite = _seed_invite(service_ids=["svcA"])
     _login_analyst(ra_client, invite)
@@ -2062,8 +1891,6 @@ def test_body_service_ids_helper_cases(method, content_type, body, expected):
 
 
 def test_body_service_ids_helper_caps_buffered_body_at_4mib():
-    """Streaming an arbitrarily large chunked body must not unboundedly
-    accumulate in memory."""
     scope = {
         "type": "http",
         "method": "POST",
@@ -2089,17 +1916,11 @@ def test_body_service_ids_helper_caps_buffered_body_at_4mib():
     )
 
 
-# ── is_request_remote: loopback peer + X-Remote-Analyst, sharing inactive ──
-
-
 @pytest.mark.parametrize(
     ("client_peer", "extra_headers", "expected"),
     [
-        # Loopback + X-Remote-Analyst: 1 is ALWAYS classified remote even when sharing is inactive.
         (("127.0.0.1", 12345), [(b"host", b"testserver"), (b"x-remote-analyst", b"1")], True),
-        # Non-loopback peer is treated as remote regardless of sharing state.
         (("8.8.8.8", 12345), [], True),
-        # No socket peer (request.client is None) fails closed as REMOTE.
         (None, [], True),
     ],
 )
@@ -2108,38 +1929,27 @@ def test_is_request_remote_peer_classification(client_peer, extra_headers, expec
     assert is_request_remote(req) is expected
 
 
-# ── _is_blocked_path: each layer ────────────────────────────────────────
-
-
 @pytest.mark.parametrize(
     ("path", "expected"),
     [
-        # Prefix matches
         ("/api/admin/anything", True),
         ("/api/admin/share/foo", True),
-        # Trailing-slash normalisation
         ("/api/download/", True),
         ("/api/download", True),
         ("/api/download///", True),
-        # Subpath exact & prefix matches
         ("/api/sync-status", True),
         ("/api/sync-status/anything", True),
-        # Sibling routes not swallowed
         ("/api/download-foo", False),
         ("/api/cron-schedule-x", False),
-        # Scoring admin-only vs analyst-open suffixes
         ("/api/services/abc/scoring/config", True),
         ("/api/services/abc/scoring/status", True),
         ("/api/services/abc/scoring/labels", False),
-        # Regex subpath matches
         ("/api/services/xyz/custom-fields", True),
         ("/api/services/xyz/custom-fields/items", True),
-        # OpenAPI surface blocked for analysts (L7)
         ("/openapi.json", True),
         ("/docs", True),
         ("/redoc", True),
         ("/docs/oauth2-redirect", True),
-        # Unrelated analyst-reachable paths
         ("/api/dashboard", False),
         ("/", False),
     ],
@@ -2181,9 +1991,6 @@ def test_is_blocked_path_rum_reads_stay_open(path):
     assert _is_blocked_path(path) is False
 
 
-# ── _is_sse_route ───────────────────────────────────────────────────────
-
-
 @pytest.mark.parametrize(
     ("path", "expected"),
     [
@@ -2199,16 +2006,8 @@ def test_is_sse_route_standard_cases(path, expected):
 
 @pytest.mark.security_regression
 def test_is_sse_route_detects_hyphenated_stream_routes():
-    """The analyst SSE gate is documented as "default OFF; explicit allow
-    only" (see the `_ANALYST_SSE_ALLOWLIST` docstring in remote_access.py).
-    Fix `_is_sse_route` to recognize any "*-stream"-suffixed final path
-    segment (not just an exact "/stream" boundary) so the allowlist gate
-    is actually consulted for every SSE-shaped route."""
     assert _is_sse_route("/api/services/svc-A/realtime-stream") is True
     assert _is_sse_route("/api/services/svc-A/cost-governor-stream") is True
-
-
-# ── L5: max date-range span cap ──────────────────────────────────────────────
 
 
 def test_clamp_max_span_and_clamp_or_400_span_cap():
@@ -2221,33 +2020,23 @@ def test_clamp_max_span_and_clamp_or_400_span_cap():
     s_uncap, e_uncap = TimeBounds().clamp(start, end)
     assert (e_uncap - s_uncap) == timedelta(days=400)
 
-    # analyst → capped at MAX_ANALYST_QUERY_SPAN
     s_an, e_an = clamp_or_400(TimeBounds(), start.isoformat(), end.isoformat(), analyst_session=object())
     assert parse_iso_utc(e_an) - parse_iso_utc(s_an) == MAX_ANALYST_QUERY_SPAN
-    # admin with explicit bounds → uncapped
     s_ad, e_ad = clamp_or_400(TimeBounds(), start.isoformat(), end.isoformat(), analyst_session=None)
     assert parse_iso_utc(e_ad) - parse_iso_utc(s_ad) == timedelta(days=400)
-
-
-# ── L6: analyst API rate limiter (parametrized + separate bucket) ────────────
 
 
 def test_limiter_req_limit_and_separate_bucket():
     lim = _StaticAssetLimiter(req_limit=2)
     assert lim.check("9.9.9.9", 0) is True
     assert lim.check("9.9.9.9", 0) is True
-    assert lim.check("9.9.9.9", 0) is False  # 3rd exceeds req_limit=2
-    assert lim.check("8.8.8.8", 0) is True  # a different IP is independent
+    assert lim.check("9.9.9.9", 0) is False
+    assert lim.check("8.8.8.8", 0) is True
     assert _static_limiter is not _analyst_api_limiter
-
-
-# ── PII boundary: the IP-family set is one source of truth across the stack ───
 
 
 @pytest.mark.security_regression
 def test_ip_family_set_single_source_of_truth_across_stack():
-    """The analyst filter-lock, the response masker, and the frontend
-    drill-down hide list MUST all reference the same IP-family field set."""
     assert validation.SHARED_PII_KEYS | {"origin_ip"} <= _PII_FORBIDDEN_FILTER_COLS
     assert validation.IP_FAMILY_KEYS <= _PII_FORBIDDEN_FILTER_COLS
     assert validation.SESSION_ID_KEYS <= _PII_FORBIDDEN_FILTER_COLS
@@ -2258,9 +2047,6 @@ def test_ip_family_set_single_source_of_truth_across_stack():
     assert m is not None, "IP_FAMILY_FIELDS literal not found in frontend/lib/utils.ts"
     fe_fields = set(re.findall(r"""['"]([^'"]+)['"]""", m.group(1)))
     assert fe_fields == set(validation.IP_FAMILY_KEYS)
-
-
-# ── insights clamp helpers: stable cache key + request-free resolver ──────────
 
 
 def test_analyst_clamp_cache_key_and_resolve_insights_clamp():
@@ -2286,7 +2072,6 @@ def test_analyst_clamp_cache_key_and_resolve_insights_clamp():
 
 
 def test_time_bounds_from_params_matches_request_dep():
-    """``get_analyst_time_bounds`` delegates to ``_time_bounds_from_params``."""
     now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
     tb_helper = _time_bounds_from_params(None, None, 48, now=now)
     assert tb_helper.start == now - timedelta(hours=48)
@@ -2300,8 +2085,6 @@ def test_time_bounds_from_params_matches_request_dep():
 
 @pytest.mark.security_regression
 def test_rolling_invite_ceilings_future_req_end_to_anchor():
-    """A rolling-window invite must not let a caller-supplied *future* ``req_end``
-    widen the effective window forward."""
     now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
     tb = _time_bounds_from_params(None, None, 24, now=now)
 

@@ -254,7 +254,6 @@ export function usePlotlyRangeZoom(
           setRange(parsedStart, parsedEnd)
         }
       } catch {
-        // Ignore unparseable zoom events
       }
     },
     [setRange, timezone],

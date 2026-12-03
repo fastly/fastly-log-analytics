@@ -25,7 +25,6 @@ export const dataTableFeatures = tableFeatures({
 })
 export type DataTableFeatures = typeof dataTableFeatures
 
-// Plain render-only tables: core row model plus getVisibleCells, no sorting/filtering/pagination.
 export const basicTableFeatures = tableFeatures({ columnVisibilityFeature })
 export type BasicTableFeatures = typeof basicTableFeatures
 

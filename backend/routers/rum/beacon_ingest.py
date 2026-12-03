@@ -15,7 +15,6 @@ from backend.utils.router_utils import raise_internal
 
 logger = logging.getLogger(__name__)
 
-# APIRouter without a prefix for serving dynamic JS assets and ingesting beacons
 asset_router = APIRouter(tags=["rum-assets"], responses=DEFAULT_ERROR_RESPONSES)
 
 _FARO_BUNDLE_CACHE: BoundedTTLCache[str, bytes] = BoundedTTLCache(maxsize=16, ttl_seconds=86400.0)

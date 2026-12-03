@@ -14,7 +14,6 @@ from tests._helpers.sources import make_source
 
 _make_source = partial(make_source, "svc-admin-test", kind="cloud")
 
-# ── Merged from tests/routers/test_provision_lifecycle_and_teardown.py ──
 
 import io
 import os
@@ -113,9 +112,6 @@ def _destructive_payload(sid: str, **overrides) -> dict:
         "remove_cache": False,
         **overrides,
     }
-
-
-# ── Merged from tests/routers/test_provision_lifecycle.py ──
 
 
 def test_teardown_no_service_id_returns_404(isolated_configs_dir):
@@ -248,12 +244,8 @@ def test_execute_propagates_orchestrator_error_event(isolated_configs_dir):
     assert err is not None and "503" in err["message"]
 
 
-# ── Merged from tests/routers/test_provision_teardown_auth.py ──
-
-
 @pytest.mark.security_regression
 def test_destructive_teardown_without_token_rejected_401(isolated_configs_dir):
-    """No token + destructive flags = 401, no fallback to server creds."""
     sid = "svc-auth-1"
     _seed_cfg(sid)
     with TestClient(app) as client:
@@ -264,7 +256,6 @@ def test_destructive_teardown_without_token_rejected_401(isolated_configs_dir):
 
 @pytest.mark.security_regression
 def test_destructive_teardown_with_read_only_scope_rejected(isolated_configs_dir):
-    """``global:read`` does not grant destructive ops — must be rejected."""
     sid = "svc-auth-2"
     _seed_cfg(sid)
 
@@ -280,7 +271,6 @@ def test_destructive_teardown_with_read_only_scope_rejected(isolated_configs_dir
 
 @pytest.mark.security_regression
 def test_destructive_teardown_with_purge_scope_rejected(isolated_configs_dir):
-    """purge_select / purge_all also reject — only ``global`` qualifies."""
     sid = "svc-auth-3"
     _seed_cfg(sid)
     fastly_fn = _auth_fastly_ok(sid, scope="purge_select purge_all")
@@ -292,7 +282,6 @@ def test_destructive_teardown_with_purge_scope_rejected(isolated_configs_dir):
 
 @pytest.mark.security_regression
 def test_destructive_teardown_token_bound_to_wrong_service_rejected(isolated_configs_dir):
-    """Token has 'global' but services=[other-id] — must reject (service mismatch)."""
     sid = "svc-auth-4"
     _seed_cfg(sid)
     fastly_fn = _auth_fastly_ok(sid, services=["different-svc"])
@@ -304,7 +293,6 @@ def test_destructive_teardown_token_bound_to_wrong_service_rejected(isolated_con
 
 @pytest.mark.security_regression
 def test_destructive_teardown_with_global_token_proceeds(isolated_configs_dir):
-    """Valid 'global' token + matching/empty services → proceeds (200 SSE)."""
     sid = "svc-auth-5"
     _seed_cfg(sid)
     with _teardown_patches(sid, fastly_fn=_auth_fastly_ok(sid, "cust-A")), TestClient(app) as client:
@@ -314,7 +302,6 @@ def test_destructive_teardown_with_global_token_proceeds(isolated_configs_dir):
 
 @pytest.mark.security_regression
 def test_destructive_teardown_service_in_bound_list_proceeds(isolated_configs_dir):
-    """Token bound to [sid, other] — matches target → proceeds."""
     sid = "svc-auth-6"
     _seed_cfg(sid)
     fastly_fn = _auth_fastly_ok(sid, "cust-B", services=[sid, "other-svc"])
@@ -325,7 +312,6 @@ def test_destructive_teardown_service_in_bound_list_proceeds(isolated_configs_di
 
 @pytest.mark.security_regression
 def test_cache_only_teardown_requires_auth_gate(isolated_configs_dir):
-    """Cache-only cleanup still requires a token to prevent unauthenticated local state destruction."""
     sid = "svc-auth-7"
     _seed_cfg(sid)
     payload = _destructive_payload(
@@ -339,7 +325,6 @@ def test_cache_only_teardown_requires_auth_gate(isolated_configs_dir):
 
 @pytest.mark.security_regression
 def test_destructive_teardown_fastly_unreachable_rejects(isolated_configs_dir):
-    """If Fastly's /tokens/self errors out, fail closed rather than falling back to server creds."""
     sid = "svc-auth-8"
     _seed_cfg(sid)
     with (
@@ -353,7 +338,6 @@ def test_destructive_teardown_fastly_unreachable_rejects(isolated_configs_dir):
 
 @pytest.mark.security_regression
 def test_destructive_teardown_scope_as_list_accepted(isolated_configs_dir):
-    """Some Fastly token responses return scope as a JSON list; validator must normalize both forms."""
     sid = "svc-auth-9"
     _seed_cfg(sid)
     fastly_fn = _auth_fastly_ok(sid, "cust-L", scope=["global", "purge_all"])
@@ -364,7 +348,6 @@ def test_destructive_teardown_scope_as_list_accepted(isolated_configs_dir):
 
 @pytest.mark.security_regression
 def test_destructive_teardown_tenant_mismatch_rejected(isolated_configs_dir):
-    """Token with 'global' scope under a different customer_id from target service is rejected."""
     sid = "svc-auth-tenant-mismatch"
     _seed_cfg(sid)
     fastly_fn = _auth_fastly_ok(sid, "cust-ATTACKER", service_customer_id="cust-VICTIM")
@@ -376,7 +359,6 @@ def test_destructive_teardown_tenant_mismatch_rejected(isolated_configs_dir):
 
 @pytest.mark.security_regression
 def test_destructive_teardown_get_method_rejected(isolated_configs_dir):
-    """CSRF defense: teardown must not be triggerable via GET."""
     sid = "svc-csrf-rejected"
     _seed_cfg(sid)
     with TestClient(app) as client:
@@ -389,7 +371,6 @@ def test_destructive_teardown_get_method_rejected(isolated_configs_dir):
 
 @pytest.mark.security_regression
 def test_destructive_teardown_text_plain_content_type_rejected(isolated_configs_dir):
-    """Regression guard: text/plain POST must be rejected with 415."""
     sid = "svc-csrf-text-plain"
     _seed_cfg(sid)
     with TestClient(app) as client:
@@ -401,11 +382,7 @@ def test_destructive_teardown_text_plain_content_type_rejected(isolated_configs_
     assert r.status_code == 415
 
 
-# ── Merged from tests/routers/test_provision_teardown_idempotency.py ──
-
-
 def test_teardown_is_idempotent_second_call_is_404(isolated_configs_dir):
-    """Two back-to-back teardown calls: first 200 + cleans up, second 404."""
     sid = "svc-idem-1"
     _seed_cfg(sid)
 
@@ -434,7 +411,6 @@ def test_teardown_unknown_service_id_never_provisioned_is_404(isolated_configs_d
 
 
 def test_teardown_preserves_cache_when_remove_cache_false(isolated_configs_dir, tmp_path):
-    """``remove_cache=False`` MUST leave the per-service cache directory intact."""
     from backend.core import fos_client as _db
 
     sid = "svc-idem-keep-cache"
@@ -459,7 +435,6 @@ def test_teardown_preserves_cache_when_remove_cache_false(isolated_configs_dir, 
 
 
 def test_teardown_partial_failure_in_perform_teardown_still_succeeds(isolated_configs_dir):
-    """If ``perform_teardown`` raises mid-stream, SSE emits error, config is removed, and re-run is 404."""
     sid = "svc-idem-partial-fail"
     _seed_cfg(sid)
 
@@ -486,9 +461,6 @@ def test_teardown_partial_failure_in_perform_teardown_still_succeeds(isolated_co
             json={"service_id": sid, "token": _VALID_TOKEN, "remove_cache": False},
         )
     assert r2.status_code == 404
-
-
-# ── Merged from tests/routers/test_provision_wizard_e2e.py ──
 
 
 def _fake_ensure_fos_access_key(
@@ -590,7 +562,6 @@ def _wizard_payload(sid: str, bucket: str, **overrides) -> dict:
 
 
 def test_wizard_execute_runs_orchestrator_and_bootstrap_sees_service(isolated_configs_dir, tmp_path, monkeypatch):
-    """End-to-end: execute → orchestrator yields done → config persists → bootstrap lists svc."""
     sid = "svc-wizard-e2e-1"
     bucket = "fla-000000000000000000000003"
     with _wizard_env(tmp_path, monkeypatch), TestClient(app) as client:
@@ -660,7 +631,6 @@ def test_wizard_execute_e2e_storage_init_success(isolated_configs_dir, tmp_path,
 
 
 def test_wizard_execute_rolls_back_on_helper_failure(isolated_configs_dir, tmp_path, monkeypatch):
-    """Mid-pipeline helper failure emits error event, runs rollback, and removes config."""
     sid = "svc-wizard-e2e-fail"
 
     def _boom_cdn(cfg, fos_access_key, fos_secret_key, token, status_cb=None):
@@ -697,7 +667,6 @@ def test_wizard_execute_rolls_back_on_helper_failure(isolated_configs_dir, tmp_p
 
 
 def test_wizard_execute_rollback_actually_invokes_resource_deletion(isolated_configs_dir, tmp_path, monkeypatch):
-    """Mid-pipeline failure at step 7 must invoke resource deletion helpers for steps 1-6."""
     sid = "svc-wizard-teardown-trace"
     teardown_calls: list[tuple[str, dict]] = []
 
@@ -745,12 +714,6 @@ def test_wizard_execute_rollback_actually_invokes_resource_deletion(isolated_con
         assert expected in called_names, f"expected {expected} in {called_names}"
     assert "remove_logging_endpoint" not in called_names
     assert svcconfig.load_config(sid) is None
-
-
-# ── Merged from tests/routers/test_provision.py ──
-
-
-# ─── /api/provision/services/{id}/ngwaf-workspace & /ngwaf-workspaces ────────
 
 
 def test_set_ngwaf_workspace_saves_body_and_ignores_query_param():
@@ -927,9 +890,6 @@ def test_ngwaf_workspaces_listing_variants():
         assert r_401.json()["detail"]["error"] == "ngwaf_token_invalid"
 
 
-# ─── /api/provision/services & /validate ─────────────────────────────────────
-
-
 def test_provision_list_services_flows(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "CONFIGS_DIR", tmp_path)
     config.save_config("svc-existing", {"service_id": "svc-existing"})
@@ -1012,9 +972,6 @@ def test_provision_validate_flows():
         resp_swallow = _client().post("/api/provision/validate", json={"token": "tok", "service_id": "svc-abc"})
         assert resp_swallow.status_code == 200
         assert resp_swallow.json()["token_info"] == {}
-
-
-# ─── /api/provision/check-domain & _check_domain_available ───────────────────
 
 
 @pytest.mark.parametrize(
@@ -1104,9 +1061,6 @@ def test_check_domain_available_helper_branches():
         assert ok_ex is False and "unexpected internal detail" not in (reason_ex or "")
 
 
-# ─── /api/provision/terraform/* & /api/services/{id}/terraform/* ─────────────
-
-
 def test_terraform_preview_and_export_and_service_endpoints(isolated_configs_dir):
     fake_files = {"main.tf": 'resource "fastly_service_vcl" "x" {}\n', "instructions": "# Setup steps\n"}
     with patch("backend.utils.terraform_gen.generate_terraform", return_value=fake_files):
@@ -1148,9 +1102,6 @@ def test_terraform_preview_and_export_and_service_endpoints(isolated_configs_dir
         )
 
 
-# ─── /api/provision/execute & terraform_managed lifecycle ───────────────────
-
-
 def test_provision_execute_rejects_non_opaque_bucket_on_new_service_and_supports_terraform_mode(
     isolated_configs_dir, tmp_path, monkeypatch
 ):
@@ -1187,14 +1138,12 @@ def test_provision_execute_rejects_non_opaque_bucket_on_new_service_and_supports
         cfg = svcconfig.load_config(sid_tf)
         assert cfg is not None and cfg["storage_mode"] == "terraform" and cfg["terraform_managed"] is True
 
-        # /reconcile skips customer VCL edits in terraform mode
         rec_res = client.post("/api/provision/reconcile", json={"service_id": sid_tf, "token": "tok"})
         assert rec_res.status_code == 200
         rec_events = _parse_sse_events(rec_res.text)
         assert any("managed by Terraform" in e.get("message", "") for e in rec_events if e.get("type") == "status")
         assert any(e.get("type") == "done" and e.get("success") is True for e in rec_events)
 
-        # POST /api/services/{id}/logging-settings/update saves settings without VCL edits in terraform mode
         with patch("backend.provision.update_logging_endpoint") as mock_upd:
             vcl_res = client.post(
                 f"/api/services/{sid_tf}/logging-settings/update",
@@ -1206,7 +1155,6 @@ def test_provision_execute_rejects_non_opaque_bucket_on_new_service_and_supports
         assert any(e.get("type") == "done" and e.get("terraform_managed") is True for e in vcl_events)
         assert (svcconfig.load_config(sid_tf) or {})["log_period"] == 120
 
-        # Teardown skips logging endpoint removal on customer service in terraform mode
         with (
             patch("backend.core.log_fields.fastly", side_effect=_auth_fastly_ok(sid_tf)),
             patch("backend.provision.orchestrator.remove_logging_endpoint") as mock_rm_ep,
@@ -1310,9 +1258,6 @@ def test_provision_execute_dns_fallback_and_faro_version_threading():
         r2 = _client().post("/api/provision/execute", json=base_req)
         assert r2.status_code == 200
         assert captured["cfg"]["rum"]["faro_version"] == DEFAULT_FARO_VERSION
-
-
-# ─── /api/provision/teardown, product helpers, /reconcile, JSON content-type ─
 
 
 def test_teardown_endpoint_flows():
@@ -1419,9 +1364,6 @@ def test_reconcile_route_and_json_content_type():
         with pytest.raises(HTTPException) as exc:
             _require_json_content_type(req)
         assert exc.value.status_code == 415
-
-
-# ─── Provisioning & VCL Input Validation Regressions ─────────────────────────
 
 
 @pytest.mark.security_regression
@@ -1612,7 +1554,6 @@ def test_provision_and_vcl_routers_reject_malicious_vcl_inputs(tmp_path, monkeyp
     ]
     bad_lf_json = json.dumps({"groups": ["core"], "custom_fields": bad_cf_list})
 
-    # 1. /api/provision/execute rejects bad custom_condition, rum_custom_condition, custom_fields, & malformed JSON
     with (
         patch("backend.utils.pop_utils.fetch_pop_locations"),
         patch("backend.config.fetch_service_name", return_value="svc"),
@@ -1633,7 +1574,6 @@ def test_provision_and_vcl_routers_reject_malicious_vcl_inputs(tmp_path, monkeyp
             assert res.status_code == 400, f"expected 400 for execute extra={extra}, got {res.status_code}"
         mock_prov.assert_not_called()
 
-    # 2. /api/provision/terraform/preview and /export reject malicious VCL conditions & custom_fields
     with patch("backend.utils.terraform_gen.generate_terraform") as mock_tf:
         for tf_path in ("/api/provision/terraform/preview", "/api/provision/terraform/export"):
             for tf_extra in (
@@ -1646,7 +1586,6 @@ def test_provision_and_vcl_routers_reject_malicious_vcl_inputs(tmp_path, monkeyp
                 assert res.status_code == 400, f"expected 400 for {tf_path} extra={tf_extra}, got {res.status_code}"
         mock_tf.assert_not_called()
 
-    # 4. /api/services/{id}/logging-settings/update rejects bad custom_condition before Fastly mutation
     with patch("backend.provision.fastly_api.update_logging_endpoint") as mock_upd_ep:
         res_upd = _client().post(
             "/api/services/svc1/logging-settings/update",
@@ -1656,12 +1595,10 @@ def test_provision_and_vcl_routers_reject_malicious_vcl_inputs(tmp_path, monkeyp
         assert res_upd.status_code == 400
         mock_upd_ep.assert_not_called()
 
-    # 5. /api/services/{id}/custom-fields rejects secret-exfiltrating custom field expressions
     for bad_cf in bad_cf_list:
         res_cf = _client().post("/api/services/svc1/custom-fields", json=bad_cf)
         assert res_cf.status_code in (400, 422)
 
-    # Legitimate RUM system fields (beacon/deliver) pass Terraform preview validation cleanly
     valid_rum_lf = json.dumps(
         {
             "groups": ["core"],
@@ -1794,7 +1731,6 @@ def test_execute_normalizes_trailing_slash_cdn_url_and_rejects_malformed_cdn_url
 
 @pytest.mark.security_regression
 def test_provision_routers_reject_exclude_url_regex_and_cdn_shield_breakouts(tmp_path, monkeypatch):
-    """/terraform/{preview,export}, /execute, and /reconcile reject scoring & shield breakouts."""
     monkeypatch.setattr(config, "CONFIGS_DIR", tmp_path / "cfgs")
     (tmp_path / "cfgs").mkdir(parents=True, exist_ok=True)
     svcconfig.save_config("svc1", _seed_cfg("svc1"))
@@ -1879,7 +1815,6 @@ def test_provision_routers_reject_exclude_url_regex_and_cdn_shield_breakouts(tmp
         assert r_tainted.status_code == 400
         mock_rec.assert_not_called()
 
-    # Valid exclude_url_regex and cdn_shield continue to succeed on /terraform/preview
     r_valid_tf = _client().post(
         "/api/provision/terraform/preview",
         json={
@@ -1900,13 +1835,11 @@ def test_provision_routers_reject_exclude_url_regex_and_cdn_shield_breakouts(tmp
 
 @pytest.mark.security_regression
 def test_ingest_and_terraform_type_confusion_and_alias_hardening(tmp_path, monkeypatch):
-    """/terraform/* null-coalescing & type safety + /ingest unmocked defaults, alias shadow & cdn_url."""
     cfg_dir = tmp_path / "cfgs"
     cfg_dir.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(config, "CONFIGS_DIR", cfg_dir)
     tc = TestClient(app, raise_server_exceptions=False)
 
-    # 1. Benign null custom_condition in rum must return 200 OK on /terraform/{preview,export}, never 500
     for ep in ("/api/provision/terraform/preview", "/api/provision/terraform/export"):
         r_null = tc.post(
             ep,
@@ -1920,7 +1853,6 @@ def test_ingest_and_terraform_type_confusion_and_alias_hardening(tmp_path, monke
             f"Expected 200 on {ep} for rum.custom_condition=None, got {r_null.status_code}"
         )
 
-    # 2. JSON type confusion & shield alias breakouts on /terraform/{preview,export} return 400/422, never 500
     for bad_tf in (
         {"service_id": "svc1", "provisioning": ["bad"]},
         {"service_id": "svc1", "rum": ["bad"]},
@@ -1945,7 +1877,6 @@ def test_ingest_and_terraform_type_confusion_and_alias_hardening(tmp_path, monke
             resp = tc.post(ep, json=bad_tf)
             assert resp.status_code in (400, 422), f"Expected 400/422 on {ep} for {bad_tf}, got {resp.status_code}"
 
-    # 3. /api/provision/execute rejects non-opaque bucket, SSRF cdn_url, and hostile inputs; valid opaque + terraform_managed succeeds
     with (
         patch("backend.utils.pop_utils.fetch_pop_locations", return_value={}),
         patch("backend.config.fetch_service_name", return_value="W6 Svc"),
@@ -1994,7 +1925,6 @@ def test_ingest_and_terraform_type_confusion_and_alias_hardening(tmp_path, monke
 
 @pytest.mark.security_regression
 def test_all_seven_routes_null_description_empty_sid_and_log_fields_schema(tmp_path, monkeypatch):
-    """description=None returns 200 OK across all 7 routes, empty logging_service_id never 500s, and bad custom_fields/log_fields return 400/422."""
     from backend.provision.declarative.models import ReconciliationResult
 
     cfg_dir = tmp_path / "cfgs_w7"
@@ -2012,7 +1942,6 @@ def test_all_seven_routes_null_description_empty_sid_and_log_fields_schema(tmp_p
         "bytes_estimate": 24,
     }
 
-    # 1 & 2. /terraform/preview & /terraform/export: description=None -> 200; empty logging_service_id -> 200
     for ep in ("/api/provision/terraform/preview", "/api/provision/terraform/export"):
         r_tf = tc.post(
             ep,
@@ -2029,7 +1958,6 @@ def test_all_seven_routes_null_description_empty_sid_and_log_fields_schema(tmp_p
             r_sid = tc.post(ep, json=sid_body)
             assert r_sid.status_code == 200, f"Expected 200 on {ep} for {sid_body}, got {r_sid.status_code}"
 
-    # 3..5. /execute, /reconcile (even with raw description:null on disk), /custom-fields/import -> 200
     with (
         patch("backend.core.vcl_generator.validate_destructive_token", return_value={}),
         patch("backend.utils.pop_utils.fetch_pop_locations", return_value={}),
@@ -2055,7 +1983,6 @@ def test_all_seven_routes_null_description_empty_sid_and_log_fields_schema(tmp_p
         )
         assert r_exec.status_code == 200, f"Expected 200 on /execute, got {r_exec.status_code}: {r_exec.text}"
 
-        # Force raw description: null in PG config to prove /reconcile + GET /custom-fields never 500
         config.save_config(
             "svc_w7",
             {
@@ -2081,7 +2008,6 @@ def test_all_seven_routes_null_description_empty_sid_and_log_fields_schema(tmp_p
             f"Expected 200 on /custom-fields/import, got {r_imp_ok.status_code}: {r_imp_ok.text}"
         )
 
-        # Mistyped custom_fields & non-str vcl_log_expression -> 400/422, never 500 or 200
         for bad_cf in (
             {**valid_cf_null_desc, "label": 123},
             {**valid_cf_null_desc, "label": ["bad"]},
@@ -2108,7 +2034,6 @@ def test_all_seven_routes_null_description_empty_sid_and_log_fields_schema(tmp_p
             )
             assert r_imp_bad.status_code in (400, 422), f"Expected 400/422 on /custom-fields/import for {bad_cf}"
 
-        # log_fields.groups, field_overrides, field_limits schema validation on /execute & /terraform/preview
         for bad_lf_shape in (
             {"groups": 123},
             {"groups": [123]},

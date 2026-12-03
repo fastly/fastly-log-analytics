@@ -317,7 +317,6 @@ fn summary_matches_a_brute_force_computation_over_the_rows() {
         3
     );
 
-    // sessions: per (ip, ja4) over rows with an IP.
     let mut sessions: BTreeMap<(String, Option<String>), Vec<&Value>> = BTreeMap::new();
     for row in rows.iter().filter(|r| r.get("ip").is_some()) {
         let key = (
@@ -558,9 +557,6 @@ fn bundles_keep_a_custom_field_only_when_every_source_summarized_it() {
     let day = bundle::merge(&[&full, &mixed], BASE, bundle::Unit::Day).unwrap();
     assert_eq!(total(&day, "tenant"), None);
 }
-
-/// `bytes` with its `all_fields_ip` rows relabelled to `field`, like a summary from before
-/// sketches were limited to [`summary::IP_SKETCH_FIELDS`].
 
 #[test]
 fn bundles_keep_only_the_ip_sketches_a_page_reads() {

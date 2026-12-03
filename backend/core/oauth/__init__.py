@@ -34,7 +34,6 @@ from backend.utils.bounded_cache import CacheRegistry as _CacheRegistry
 from backend.utils.runtime_modes import mock_mode_enabled
 
 logger = logging.getLogger(__name__)
-# ── Provider Registry ────────────────────────────────────────────────────────
 _SECRET_ENV = "OAUTH_FLOW_STATE_SECRET"
 _CONFIG_PATH_ENV = "OAUTH_PROVIDERS_CONFIG_PATH"
 _PASSCODE_ENABLED_ENV = "SHARE_PASSCODE_LOGIN_ENABLED"
@@ -199,7 +198,6 @@ def reset_cache_for_tests() -> None:
         _cache = None
 
 
-# ── Flow-State Cookie Codec (AES-256-GCM) ────────────────────────────────────
 _AAD = b"oauth_flow_state_v1"
 COOKIE_NAME = "oauth_flow_state"
 COOKIE_PATH = "/api/share/oauth"
@@ -253,7 +251,6 @@ def open_flow_state(cookie_value: str) -> dict[str, Any]:
     return obj
 
 
-# ── OIDC Client (Discovery, JWKS, PKCE, Code Exchange, ID Token Verification) ──
 ALLOWED_ALGS: tuple[str, ...] = ("RS256", "ES256")
 DISCOVERY_TTL_S = 24 * 3600
 JWKS_TTL_S = 3600

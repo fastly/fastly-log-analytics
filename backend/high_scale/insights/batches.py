@@ -75,7 +75,7 @@ def _candidate_in_clause(
 
     chunks: list[list[str]] = []
     chunk: list[str] = []
-    chunk_wire = 2  # JSON array outer brackets []
+    chunk_wire = 2
     for val in values:
         item_wire = len(_parameter(orjson.dumps(val).decode("utf-8")).encode("utf-8"))
         sep = 1 if chunk else 0
@@ -118,7 +118,6 @@ def _base_cte(
     window_start: datetime | None = None,
     window_end: datetime | None = None,
 ) -> tuple[str, QuerySource]:
-    """Build the ``/* insight:batch_<name> */ WITH base AS (...)`` prefix."""
     fact_scope = " AND ".join(visible_fact_clauses("request"))
     scope = f"{fact_scope} AND ({filter_clause})" if filter_clause else fact_scope
     rf = f" AND ({row_filter})" if row_filter else ""
@@ -248,9 +247,6 @@ def _share_spike_filter(
             if len(out) >= limit:
                 break
     return out
-
-
-# ── Batch 1: misc rollup shape (6 detections) ────────────────────────────────
 
 
 def _build_misc(
@@ -456,9 +452,6 @@ def _extract_misc(
     return out
 
 
-# ── Batch 2: geo rollup shape (4 detections) ─────────────────────────────────
-
-
 def _build_geo(
     active: set[str],
     *,
@@ -575,9 +568,6 @@ def _extract_geo(
     return out
 
 
-# ── Batch 3: asn rollup shape (3 detections) ─────────────────────────────────
-
-
 def _build_asn(
     active: set[str],
     *,
@@ -673,9 +663,6 @@ def _extract_asn(
     return out
 
 
-# ── Batch 4: url_cache rollup shape (2 detections) ───────────────────────────
-
-
 def _build_url_cache(
     active: set[str],
     *,
@@ -757,8 +744,6 @@ def _extract_url_cache(
         "cacheability_regression": sorted(pass_reg, key=lambda x: x[1] - x[2], reverse=True)[:15],
     }
 
-
-# ── Batch 5: window-only GROUP BY url (4 detections) ─────────────────────────
 
 _IMG_COND = (
     f"{COLUMNS['status']} = 200 AND multiSearchAnyCaseInsensitive(url, ['.jpg', '.jpeg', '.png', '.gif']) "
@@ -878,9 +863,6 @@ def _extract_window_url(
     if "origin_retries" in active:
         out["origin_retries"] = sorted(ret, key=lambda x: x[2], reverse=True)[:10]
     return out
-
-
-# ── Batch 6: baseline+window latency regressions by dimension (3 detections) ─
 
 
 def _build_latency_dim(
@@ -1009,8 +991,6 @@ def _extract_latency_dim(
         out["city_latency_regressions"] = sorted(cities, key=lambda x: x[4] / x[5] if x[5] else 0.0, reverse=True)[:15]
     return out
 
-
-# ── Batch 7: baseline+window GROUP BY url performance (2 detections) ─────────
 
 _COMP_ROW = "status = 200 AND resp_bytes >= 1024 AND url != '' AND match(url, {compress_regex:String})"
 _UNCOMP = "NOT multiSearchAnyCaseInsensitive(resp_header_content_encoding, ['gzip', 'br', 'zstd', 'deflate'])"
@@ -1167,9 +1147,6 @@ def _extract_url_perf(
     }
 
 
-# ── Batch 8: baseline+window per-IP outlier (2 detections) ───────────────────
-
-
 def _build_ip_outlier_candidates(
     active: set[str],
     *,
@@ -1289,8 +1266,6 @@ def _extract_ip_outlier(
         "connection_abuse": sorted(conn_ab, key=lambda x: x[1], reverse=True)[:15],
     }
 
-
-# ── Batch 9: baseline+window per-IP abuse (4 detections) ─────────────────────
 
 _DEEP_URL = "url LIKE '/%/%/%' AND url NOT LIKE '%.%' AND (referer = '' OR referer = '-')"
 
@@ -1478,9 +1453,6 @@ def _extract_ip_abuse(
     return out
 
 
-# ── Batch 10: baseline+window origin perf (2 detections) ─────────────────────
-
-
 def _build_origin_perf_candidates(
     active: set[str],
     *,
@@ -1588,9 +1560,6 @@ def _extract_origin_perf(
                 ts.append((wc, bc, wr, br, tw, tb))
 
     return {"origin_latency_spike": spike, "timeout_split": ts}
-
-
-# ── Batch 11: baseline+window network ASN / metro (3 detections) ─────────────
 
 
 def _build_network_asn_candidates(
@@ -2070,9 +2039,6 @@ def _extract_network_asn(
     return out
 
 
-# ── Batch 12: baseline+window fingerprint spread (3 detections) ──────────────
-
-
 def _fp_col(present: set[str]) -> str:
     return "ja4" if "ja4" in present else ("ja3" if "ja3" in present else "")
 
@@ -2315,9 +2281,6 @@ def _extract_fingerprint_spread(
     return out
 
 
-# ── Batch 13: window-only beaconing (2 detections) ───────────────────────────
-
-
 def _build_beaconing(
     active: set[str],
     *,
@@ -2385,9 +2348,6 @@ def _extract_beaconing(
             if len(by_fp) < 15:
                 by_fp.append(tup)
     return {"repeated_patterns": by_ip, "repeated_patterns_fp": by_fp}
-
-
-# ── Batch registry ───────────────────────────────────────────────────────────
 
 
 @dataclass(frozen=True)

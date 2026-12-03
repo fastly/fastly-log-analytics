@@ -90,7 +90,6 @@ class _ProvisioningTracker:
             )
 
     def flush(self) -> int:
-        """Persist accumulated calls. Returns rows written."""
         with self._lock:
             if not self._calls:
                 return 0
@@ -106,8 +105,6 @@ class _ProvisioningTracker:
 
 
 class _ProvisioningPaginator:
-    """Page iterator that records each underlying list_objects_v2 call."""
-
     def __init__(self, paginator, operation_name: str, tracker: _ProvisioningTracker):
         self._paginator = paginator
         self._operation_name = operation_name

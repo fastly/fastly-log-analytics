@@ -49,7 +49,7 @@ describe("Arrow IPC bridge", () => {
     const expected = data.map((row) => ({
       ...row,
       a: Number(row.a),
-      b: row.b.getTime() // timestamps from arrow toJSON() are numbers (ms)
+      b: row.b.getTime()
     }));
 
     expect(out).toEqual(expected);

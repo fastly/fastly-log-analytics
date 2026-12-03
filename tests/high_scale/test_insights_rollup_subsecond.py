@@ -1,5 +1,3 @@
-"""Unit tests for 7d+ Insights rollup PK sampling & rollup_coverage query settings."""
-
 from __future__ import annotations
 
 import re
@@ -24,8 +22,6 @@ ALL_FIELDS = [*(f["id"] for f in LOG_FIELD_CATALOG), "edge_sid"]
 
 
 class _FakeClickHouseClient(ClickHouseClient):
-    """Fake ClickHouseClient capturing executed SQL and query settings."""
-
     def __init__(self, handler: Any = None) -> None:
         self.calls: list[tuple[str, dict[str, Any], dict[str, str] | None]] = []
         self._handler = handler
@@ -85,7 +81,6 @@ def test_rollup_base_sql_samples_hour_pk_windows_on_long_sampled_spans() -> None
         assert sampled_hours == 42
         assert "request_count * 4 AS n" in rollup_part
 
-        # Non-divisible span (e.g., 167h -> 41h) scales safely via round(...) as Float64 to match raw_weight across UNION ALL.
         non_div = rollup_base_sql(
             DETECTIONS[insight_id],
             insight_id,
@@ -98,7 +93,6 @@ def test_rollup_base_sql_samples_hour_pk_windows_on_long_sampled_spans() -> None
         assert "toFloat64(round(request_count * " in non_div_rollup
         assert "toUInt64(" not in non_div_rollup
 
-        # Without rollup_span, or on < 72h baselines, rollup branch stays unsampled.
         for label_sql in (
             rollup_base_sql(
                 DETECTIONS[insight_id],
@@ -121,7 +115,6 @@ def test_rollup_base_sql_samples_hour_pk_windows_on_long_sampled_spans() -> None
             assert "toDateTime(" not in r_branch
             assert "request_count AS n" in r_branch
 
-    # Non-sampled rollup detections never sample the rollup branch even on 168h spans.
     unsampled_sql = rollup_base_sql(
         DETECTIONS["new_probe_urls"],
         "new_probe_urls",

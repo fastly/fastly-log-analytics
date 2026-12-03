@@ -9,7 +9,6 @@ from backend.routers import usage
 RANGE = {"start_time": "2026-01-01T00:00:00Z", "end_time": "2026-01-01T02:00:00Z"}
 HOUR0 = 1767225600
 HOUR1 = HOUR0 + 3600
-# Built at runtime so the secret scanner sees no credential literal; the tests check it never leaks.
 SENTINEL = "-".join(["scorer", "sentinel", "4242"])
 
 

@@ -76,7 +76,6 @@ export function PopHealthHeatmap({
   const isLoading = Boolean(externalLoading)
   const error = externalError ?? null
 
-  // Metrics aggregates
   const totalRequests = React.useMemo(() => items.reduce((acc, curr) => acc + curr.requests, 0), [items])
   const totalBandwidth = React.useMemo(() => items.reduce((acc, curr) => acc + curr.bandwidth_bytes, 0), [items])
   const activePopsCount = items.length
@@ -348,7 +347,6 @@ export function PopHealthHeatmap({
                 </DialogHeader>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 py-5 font-sans">
-                  {/* Total Requests Panel */}
                   <div className="p-3.5 rounded-lg border bg-muted/20 flex flex-col justify-between">
                     <span className="text-xs font-semibold text-muted-foreground flex items-center gap-1.5">
                       <Activity className="h-3.5 w-3.5 text-primary" /> Requests & Volume
@@ -363,7 +361,6 @@ export function PopHealthHeatmap({
                     </div>
                   </div>
 
-                  {/* Cache Efficiency Panel */}
                   <div className="p-3.5 rounded-lg border bg-muted/20 flex flex-col justify-between">
                     <span className="text-xs font-semibold text-muted-foreground flex items-center gap-1.5">
                       <Percent className="h-3.5 w-3.5 text-primary" /> Cache Efficiency
@@ -379,7 +376,6 @@ export function PopHealthHeatmap({
                     </div>
                   </div>
 
-                  {/* Bandwidth Egress Panel */}
                   <div className="p-3.5 rounded-lg border bg-muted/20 flex flex-col justify-between">
                     <span className="text-xs font-semibold text-muted-foreground flex items-center gap-1.5">
                       <HardDrive className="h-3.5 w-3.5 text-primary" /> Bandwidth Egress
@@ -394,7 +390,6 @@ export function PopHealthHeatmap({
                     </div>
                   </div>
 
-                  {/* Error Rate Panel */}
                   <div className="p-3.5 rounded-lg border bg-muted/20 flex flex-col justify-between">
                     <span className="text-xs font-semibold text-muted-foreground flex items-center gap-1.5">
                       <ShieldAlert className="h-3.5 w-3.5 text-primary" /> Edge Error Rate
@@ -414,7 +409,6 @@ export function PopHealthHeatmap({
                     </div>
                   </div>
 
-                  {/* TCP RTT Peer Quality */}
                   <div className="p-3.5 rounded-lg border bg-muted/20 flex flex-col justify-between">
                     <span className="text-xs font-semibold text-muted-foreground flex items-center gap-1.5">
                       <Wifi className="h-3.5 w-3.5 text-primary" /> p50 TCP Round-Trip (RTT)
@@ -435,7 +429,6 @@ export function PopHealthHeatmap({
                     </div>
                   </div>
 
-                  {/* p95 TTFB Edge Processing */}
                   <div className="p-3.5 rounded-lg border bg-muted/20 flex flex-col justify-between">
                     <span className="text-xs font-semibold text-muted-foreground flex items-center gap-1.5">
                       <Zap className="h-3.5 w-3.5 text-primary" /> p95 Time to First Byte (TTFB)
@@ -457,7 +450,6 @@ export function PopHealthHeatmap({
                   </div>
                 </div>
 
-                {/* Regional Edge Diagnosis */}
                 <div className="mt-2 p-3.5 rounded-lg border bg-muted/10">
                   <span className="text-xs font-bold text-foreground block">
                     Regional Edge Diagnostic Health

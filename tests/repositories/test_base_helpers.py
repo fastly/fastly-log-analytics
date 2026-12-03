@@ -51,9 +51,6 @@ def test_safe_table_delegates_to_core_safe_table_name():
     assert _safe_table("default") == "logs"
 
 
-# ── From test_response_cache_helpers.py ──
-
-
 def test_lookup_and_store_observations_are_request_local(monkeypatch: pytest.MonkeyPatch) -> None:
     clock = [10.0]
     monkeypatch.setattr("backend.utils.bounded_cache.time.monotonic", lambda: clock[0])
@@ -309,8 +306,6 @@ def test_build_exception_propagates_to_the_follower_and_cleans_registry():
         coalesce("cleanup-fail-key", boom)
     assert "cleanup-fail-key" not in rc._registry
 
-
-# ── Property-based & unit tests for backend.repositories.utils.filters.build_where_clause ──
 
 _KNOWN_COLS = (
     "status",

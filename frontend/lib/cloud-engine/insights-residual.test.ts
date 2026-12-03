@@ -17,7 +17,6 @@ const sums = (values: Map<string, RollupAgg> | undefined) =>
     ]),
   );
 
-/** What the /insights rollup reads, with the columns the residual fills. */
 function insightsView(rollup: Rollup) {
   const pick = (values: Map<string, RollupAgg> | undefined, keys: (keyof RollupAgg)[]) =>
     Object.fromEntries([...(values ?? [])].map(([v, a]) => [v, keys.map((k) => a[k])]));
@@ -51,7 +50,6 @@ describe("INSIGHTS_RESIDUAL", () => {
         const summary = summaries.find((s) => s.start === file.start && s.end === file.end)!;
         const decoded = (await decodeRollup(buffers[summary.key], 300_000, INSIGHTS_SUMMARY_SPEC))!;
         for (const [group, field] of GROUPS) expect(decoded.truncated.has(`${group}/${field}`)).toBe(false);
-        //
       }
     });
   }
@@ -194,7 +192,6 @@ describe("INSIGHTS_RESIDUAL", () => {
     expect(r.groups!.get("ins_ip")!.get("ip_odc")!.get("198.51.100.1")?.requests).toBe(1);
     expect(r.groups!.get("ins_ip")!.get("ip_ca")!.get("198.51.100.1")?.requests).toBe(2);
     expect(r.groups!.get("ins_ip")!.get("ip_sh")!.get("198.51.100.1")?.sketches.authPath?.count()).toBe(2);
-    // p_type == "hosting" is excluded from rfd_ja4/rfd_ja3
     expect(r.groups!.get("ins_ip")!.get("rfd_ja4")!.get("fp_res")?.requests).toBe(1);
     expect(r.groups!.get("ins_ip")!.get("rfd_ja3")!.get("j3_res")?.requests).toBe(1);
     expect(r.groups!.get("ins_lat")!.get("metro_dr")!.get("501")?.elapsedCount).toBe(2);

@@ -62,7 +62,6 @@ describe("RUM concurrent analytics + live-events manifest deduplication", () => 
       ),
     );
 
-    // Wait for both concurrent reads to hit the shared main-thread rum/raw manifest lookup.
     await vi.waitFor(() => expect(rawListingRequests).toHaveLength(1));
     releaseRawListing(Response.json({ files: [], next_cursor: null, complete: true }));
 

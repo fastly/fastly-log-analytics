@@ -69,7 +69,6 @@ def _percentile(values: list[float], q: float) -> float:
 
 
 def _verdict(metric: str, value: float) -> str:
-    """Bucket a metric value against its Core Web Vitals threshold."""
     t = THRESHOLDS.get(metric)
     if not t:
         return "unknown"

@@ -12,7 +12,6 @@ describe("Drain pattern clustering", () => {
 
     const clusters = clusterUrlsWithDrain(urls, false, Date.now() - 3600000, 3600000 / 24);
 
-    // We expect two clusters: /api/v1/items/<NUM> and /api/v1/checkout/fail
     expect(clusters.length).toBe(2);
 
     const templates = clusters.map(c => c.template);

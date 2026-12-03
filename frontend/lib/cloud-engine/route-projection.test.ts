@@ -1,7 +1,6 @@
 // @vitest-environment node
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
-// Projection checks read every column, so every log field counts as enabled.
 vi.mock("./active-log-fields", () => ({
   cloudActiveLogFieldIds: async () => ({ has: () => true }) as unknown as Set<string>,
 }));
@@ -27,7 +26,6 @@ const ROWS = 240;
 const RANGE = { start_time: new Date(START_MS).toISOString(), end_time: new Date(START_MS + ROWS * 60_000).toISOString() };
 const cycle = (values: readonly (string | number | null)[]) =>
   `(${JSON.stringify(values).replaceAll('"', "'").replaceAll("null", "NULL")})[1 + i % ${values.length}]`;
-// Varied values in every view column, so a scan that read one the projection drops would differ or fail.
 const DATA: Record<string, string> = {
   cache: cycle(["HIT", "MISS", "PASS", "HIT-CLUSTER", "MISS"]),
   cache_status: cycle([null, "", "hit", null]),
@@ -69,7 +67,6 @@ const DATA: Record<string, string> = {
   referer: cycle([null, "https://www.google.com/search", "-", "https://example.org/x", ""]),
 };
 
-// Scoring fields the table schema leaves optional; the Cloud view lists them once a file carries them.
 const OPTIONAL_FIELDS = Object.keys(SCORING_OPTIONAL_COLUMNS).filter((column) => !(column in FIELD_DUCKDB_TYPES));
 const FIELDS = [...ALL_TABLE_FIELDS, ...OPTIONAL_FIELDS];
 
@@ -99,7 +96,6 @@ describe("Cloud route column projections", () => {
     getPresentColumns: async () => new Set(FIELDS),
     getCustomColumnTypes: () => new Map(),
   } as unknown as DuckDBReadContext;
-  // `nullFill` lists every column, unprojected ones as NULL, as the Cloud view over a projected file does.
   const view = (columns: readonly string[], nullFill = false) =>
     backend.query(`CREATE OR REPLACE VIEW requests AS SELECT ${(nullFill ? all : columns).map((c) => columns.includes(c)
       ? `"${c}"` : `NULL::${{ ts_ms: "BIGINT", timestamp: "TIMESTAMPTZ" }[c] ?? FIELD_DUCKDB_TYPES[c] ?? SCORING_OPTIONAL_COLUMNS[c]} AS "${c}"`).join(", ")} FROM source`);
@@ -116,8 +112,6 @@ describe("Cloud route column projections", () => {
   });
   afterAll(async () => { await backend?.dispose(); });
 
-  // Each variant's own projection gives the full-table result; every projected column is read by some variant.
-  // `nullFill` checks only that each projection answers like the full table; its NULLs can't show a column unread.
   async function guard(variants: Variant[], nullFill = false) {
     try {
       for (const variant of variants) {
@@ -129,7 +123,6 @@ describe("Cloud route column projections", () => {
         expect(await variant.run(read), variant.name).toEqual(expected);
       }
       if (nullFill) return;
-      // The loader derives ts_ms from the physical timestamp, which no scan names.
       const used = new Set(variants.flatMap((variant) => variant.columns!).filter((column) => column !== "timestamp"));
       for (const column of used) {
         let failed = false;
@@ -171,7 +164,6 @@ describe("Cloud route column projections", () => {
     expect(originScanColumns("/api/origin/aggregates", {
       filters: { host_2: { mode: "include", values: ["a"] } }, custom_filters: { team: { mode: "exclude", values: ["x"] } },
     })).toEqual(expect.arrayContaining(["host", "team"]));
-    // A sub-hour series is the page's only raw read when unfiltered; it loads just its own columns.
     const rawSeries = { ...page, bucket_minutes: 1, sections: ["timeseries"] };
     expect([...originScanColumns("/api/origin/aggregates", rawSeries)!].sort())
       .toEqual(["cache", "ottfb", "timestamp", "ts_ms", "ttfb"]);
@@ -200,7 +192,6 @@ describe("Cloud route column projections", () => {
       value({ service_id: "svc", chart_interval: "1 hour" }),
       value({ filters: { ua_1: { mode: "exclude", values: ["ua-2"] } }, custom_filters: { method: { mode: "include", values: ["method-1"] } } }),
     ]);
-    // A sectioned scan reads only its sections' columns; the Cloud view lists the rest as NULL.
     await guard([
       value(page),
       ...["overview", "caching", "performance", "network", "security", "bots", "io"].map((section) =>
@@ -254,7 +245,6 @@ describe("Cloud route column projections", () => {
     columns: performanceScanColumns(body.filters),
     run: async (context) => (await handlePerformanceRequest(new Request("http://localhost/api/performance/aggregates", {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...RANGE, ...body }),
-    // The Cloud read context's querySql describes the view, so the scan filters on ts_ms.
     }), undefined, undefined, { ...context, querySql: context.executeSql } as DuckDBReadContext))!.json(),
   });
 
@@ -278,7 +268,6 @@ describe("Cloud route column projections", () => {
     columns: sessionsScanColumns(body.filters),
     run: async (context) => {
       const response = await handleSessionsList({ ...RANGE, ...body }, {
-        // The Cloud view's present columns include the loader-derived ts_ms.
         availableColumns: new Set(["ts_ms", ...await context.getPresentColumns()]),
         runSql: (sql) => context.executeSql(sql),
       });
@@ -429,7 +418,6 @@ describe("Cloud route column projections", () => {
     expect(networkScanColumns("/api/network/bundle", { sections: ["transport"], filters: { host: ["a.example"] } })?.toSorted())
       .toEqual([...NETWORK_SCAN_COLUMNS, "host"].toSorted());
     expect(networkScanColumns("/api/network/bundle", { filters: "host" })).toBeNull();
-    // An unparsed section list reads the same canonical /network column superset.
     expect(networkScanColumns("/api/network/bundle", { sections: "transport" })?.toSorted()).toEqual(canonical);
   });
 

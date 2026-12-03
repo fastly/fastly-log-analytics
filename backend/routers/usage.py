@@ -192,7 +192,6 @@ def _fastly_api(
     api_key: str,
     group_by: Literal["region", "datacenter"] | None = None,
 ) -> dict[str, Any]:
-    """Fetch Platform Metrics through the central client with TTL caching."""
     from backend.core.fastly.client import fastly_platform_metrics
 
     token_scope = sha256(api_key.encode()).hexdigest()[:16]
@@ -214,7 +213,6 @@ def _fastly_api(
 
 
 def _extract_fos_ops(record: dict[str, Any]) -> tuple[int, int]:
-    """Read Class A / Class B counts from a Fastly Platform Metrics record."""
     from backend.core.fastly.client import StatsRecord
 
     return StatsRecord.model_validate(record).fos_ops()

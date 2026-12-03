@@ -524,9 +524,6 @@ class PgManifest:
         return [r["batch_id"] for r in rows]
 
 
-# ── ClickHouse Publication & Schema ──
-
-
 def target_identity(client: ClickHouseClient) -> str:
     """Proof of the actual table, not a host name (a replacement volume differs)."""
     tables = client.execute(

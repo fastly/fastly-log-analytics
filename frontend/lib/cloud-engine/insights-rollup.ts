@@ -209,7 +209,6 @@ export function ipDetectorsRuledOut(
 /** Summaries merge a city's regions and count status 0 as an error. */
 const ALWAYS_APPROXIMATE = ["city_surges", "city_error_spikes", "new_city_traffic"];
 
-/** The `all_fields` (or `dims` / `ins_*`) counts each detector's baseline reads. */
 const BASELINE_FIELDS: Record<string, string> = {
   network_asn_health: "ins_asn/asn",
   timeout_split: "all_fields/oconnect_ms",
@@ -604,7 +603,6 @@ export async function insightsBaselineFromRollup(
   filters: readonly DashboardFilter[],
   source: Parameters<typeof queryRollup>[0],
   signal?: AbortSignal,
-  /** Null reads whole files. */
   spec: SummarySpec | null = INSIGHTS_BASELINE_SUMMARY_SPEC,
 ): Promise<RollupResult | null> {
   if (filters.length) return null;
@@ -900,7 +898,7 @@ export function rollupInsightsBaseline(result: RollupResult, rows: InsightScanRo
       try {
         const [c_type, c_speed] = JSON.parse(key) as [string, string | null];
         dimension.push({ dimension: "connection_type", c_type, c_speed, w_cnt: 0, b_cnt: agg.requests });
-      } catch { /* ignore malformed key */ }
+      } catch {  }
     }
   }
 
@@ -1367,13 +1365,6 @@ const ROLLUP_INSIGHT_COLUMNS = new Set([
   ...INSIGHT_DEFINITIONS.filter((d) => CLOUD_INSIGHT_DETECTORS.has(d.id)).flatMap((d) => d.required_fields),
 ]);
 
-/**
- * Answers an unfiltered /insights request (without explicit `detectors`) from
- * v3 summaries for both window and baseline, deferring only the IP detectors
- * (`credential_enumeration`, `content_discovery`) and any detector whose group
- * is absent from either rollup. Returns null when summaries cannot cover both
- * ranges so the caller falls back to the raw scan.
- */
 const HOUR_MS = 3_600_000;
 const DAY_MS = 24 * HOUR_MS;
 const ALIGN_MIN_WINDOW_HOURS = 6;
@@ -1415,6 +1406,13 @@ export function coalesceUncoveredIntervals(
   return groups;
 }
 
+/**
+ * Answers an unfiltered /insights request (without explicit `detectors`) from
+ * v3 summaries for both window and baseline, deferring un-ruled-out detectors in
+ * `INS_IP_DETECTORS`, `SUMMARY_WINDOW_DEFERRED`, and `insightsDeferredDetectors`
+ * (`INSIGHTS_DEFERRED` / missing rollup groups). Returns null when summaries and
+ * uncovered raw intervals cannot cover both ranges so the caller falls back to the raw scan.
+ */
 export async function insightsFromRollup(
   body: InsightsRollupRequest,
   filters: readonly DashboardFilter[],
@@ -1653,7 +1651,7 @@ export async function insightsFromRollup(
           w_cnt: wInsAsnCTypeMix.get(key)?.requests ?? 0,
           b_cnt: bInsAsnCTypeMix.get(key)?.requests ?? 0,
         });
-      } catch { /* ignore malformed key */ }
+      } catch {  }
     }
   }
 
@@ -1741,7 +1739,7 @@ export async function insightsFromRollup(
           w_med: medMs(wAgg),
           b_med: medMs(bAgg),
         });
-      } catch { /* ignore malformed key */ }
+      } catch {  }
     }
   }
 
@@ -2125,7 +2123,6 @@ export async function insightsFromRollup(
     (RATIO_DETECTORS.has(id) ? approximate : lowerBound).add(id);
   }
 
-  // Summaries hold every supported detector's fields; the log field settings decide which run.
   const availableColumns = new Set([...ROLLUP_INSIGHT_COLUMNS].filter((field) => enabled.has(field)));
   const availability = handleInsightAvailability(body.service_id, availableColumns);
   const effectiveFirstMs = baselineRequests > 0 && Number.isFinite(earliestLogMs)

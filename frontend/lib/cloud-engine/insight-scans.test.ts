@@ -12,7 +12,6 @@ const tableRows = (table: unknown) => (table as { toArray(): Record<string, unkn
 
 const settings = vi.hoisted(() => ({ ids: new Set<string>() }));
 vi.mock("./active-log-fields", () => ({ cloudActiveLogFieldIds: vi.fn(async () => settings.ids) }));
-// The fields `seedRichHistory` logs, as the service's log field settings would enable them.
 const SEEDED_FIELDS = [
   "timestamp", "url", "ip", "status", "cache", "elapsed", "city", "region", "country", "asn", "p_type", "pop", "ua",
   "referer", "method", "transport",
@@ -271,7 +270,6 @@ describe("local Parquet insight scans", () => {
     expect(insightScanColumns([])).not.toContain("host");
     const backend = await createNodeBackend();
     try {
-      // Only the projected columns exist, so any other column reference fails to bind.
       const physical = columns.filter((column) => column !== "timestamp" && column !== "ts_ms");
       await backend.query(`CREATE TABLE requests AS SELECT ts_ms, epoch_ms(ts_ms)::TIMESTAMPTZ AS "timestamp",
         ${physical.map((column) => `NULL::${FIELD_DUCKDB_TYPES[column]} AS "${column}"`).join(", ")}
@@ -307,7 +305,6 @@ describe("local Parquet insight scans", () => {
       : typeof value === "string" ? `'${escapeSqlLiteral(value)}'` : String(value);
     const backend = await createNodeBackend();
     try {
-      // Only the projected columns exist, so any other column reference fails to bind.
       await backend.query(`CREATE TABLE requests AS SELECT ts_ms::BIGINT AS ts_ms,
         epoch_ms(ts_ms::BIGINT)::TIMESTAMPTZ AS "timestamp",
         ${physical.map((column) => `"${column}"::${FIELD_DUCKDB_TYPES[column]} AS "${column}"`).join(", ")}
@@ -316,7 +313,6 @@ describe("local Parquet insight scans", () => {
       const read = {
         executeSql: async (sql: string) => tableRows(await backend.query(sql)).map((row) => Object.fromEntries(
           Object.entries({ ...row }).map(([key, value]) => [key, typeof value === "bigint" ? Number(value) : value]))),
-        // A projected file still reports its source file's columns.
         getPresentColumns: () => engine.getPresentColumns(),
         getCustomColumnTypes: () => new Map(),
       } as unknown as DuckDBReadContext;
@@ -333,10 +329,8 @@ describe("local Parquet insight scans", () => {
   });
 
   it("evaluates 24h baseline detectors when baseline logs start inside [start, windowStart) and service history spans >=24h", async () => {
-    // Mirrors a typical Cloud service's default adaptive window: 24h window vs 24h baseline, ~58h total history,
-    // with first matching baseline row inside [start, windowStart) so (windowStart - first_ms) < 24h.
     const w24Body = { service_id: "example", window_size_hrs: 24, baseline_hours: 24, clamp_end: end };
-    const baselineTs = endMs - 47 * 3_600_000; // 23h before windowStart (47h before end)
+    const baselineTs = endMs - 47 * 3_600_000;
     const currentTs = endMs - 1800_000;
     await engine.executeSql(`INSERT INTO requests (scoped_key, timestamp, ts_ms, url, cache)
       SELECT 'baseline', epoch_ms(${baselineTs}), ${baselineTs}, '/hot', 'HIT' FROM range(200)`);

@@ -799,8 +799,6 @@ def test_ingest_publishes_performance_waterfall_and_scatter_projections() -> Non
     )
 
 
-# ── Merged from test_clickhouse_resource_limits.py ──
-
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -833,9 +831,6 @@ def test_server_memory_ratio_has_headroom_over_real_usage() -> None:
         "at ~1.5 GiB real RSS on an 8 GiB box with a <50 MiB dataset. Keep headroom "
         "(cgroup OOM watcher at 0.95 is the real backstop)."
     )
-
-
-# ── Merged from tests/high_scale/test_batch_ingest.py ──
 
 
 import pytest
@@ -876,12 +871,6 @@ def _make_source_payload(i: int) -> tuple[SourceObjectDescriptor, bytes]:
 
 
 def test_coordinator_batch_page_processes_50_objects() -> None:
-    """Verifies that a page of 50 objects in batch mode yields:
-    - 1 claim_sources_batch call with 50 keys
-    - 1 ingest_batch call with 50 payloads and next_cursor
-    - 0 calls to single-object ingest
-    - PageRun with processed=50, failed=0, duplicates=0, missing=0.
-    """
     page_items = [_make_source_payload(i) for i in range(50)]
     descriptors = tuple(desc for desc, _ in page_items)
     payload_map = {desc.object_key: data for desc, data in page_items}
@@ -957,9 +946,6 @@ def test_coordinator_batch_page_processes_50_objects() -> None:
 def test_coordinator_batch_page_chunks_large_pages_into_bounded_sub_batches(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verifies that pages exceeding HIGH_SCALE_MAX_BATCH_OBJECTS are claimed, read,
-    and ingested in bounded sub-batches, advancing next_cursor only on the final chunk.
-    """
     monkeypatch.setenv("HIGH_SCALE_MAX_BATCH_OBJECTS", "20")
     page_items = [_make_source_payload(i) for i in range(50)]
     descriptors = tuple(desc for desc, _ in page_items)
@@ -1020,10 +1006,6 @@ def test_coordinator_batch_page_chunks_large_pages_into_bounded_sub_batches(
 
 
 def test_coordinator_batch_page_partial_failure_holds_cursor() -> None:
-    """Verifies that when individual objects fail during reading,
-    the remaining valid objects are ingested but next_cursor is withheld (None),
-    holding the cursor until the failure is resolved.
-    """
     page_items = [_make_source_payload(i) for i in range(50)]
     descriptors = tuple(desc for desc, _ in page_items)
     payload_map = {desc.object_key: data for desc, data in page_items}
@@ -1087,24 +1069,15 @@ def test_coordinator_batch_page_partial_failure_holds_cursor() -> None:
     assert run.missing == 1
     assert run.failed == 1
 
-    # Ingest was invoked with the 48 successful payloads and next_cursor=None!
     controller.ingest_batch.assert_called_once()
     _, kwargs = controller.ingest_batch.call_args
     assert len(kwargs["sources_payloads"]) == 48
     assert kwargs["next_cursor"] is None
 
-    # advance_source_cursor was NOT called
     assert control.advance_source_cursor.call_count == 0
 
 
 def test_controller_ingest_batch_end_to_end_with_postgres_control() -> None:
-    """Verifies HighScaleIngestController.ingest_batch end-to-end:
-    - Decodes all 50 sources
-    - Writes 1 batch archive parquet file
-    - Commits 1 batch manifest referencing 50 source entries
-    - Publishes to ClickHouse
-    - Invokes acknowledge_sources_batch with all 50 keys and next_cursor.
-    """
     control = MagicMock()
     control.owner.return_value = MagicMock(current_owner="high_scale", owner_epoch=1)
     archive_state = MagicMock(state=ArchiveState.ARTIFACT_UPLOADING)
@@ -1141,18 +1114,15 @@ def test_controller_ingest_batch_end_to_end_with_postgres_control() -> None:
     assert result.manifest is not None
     assert len(result.manifest.sources) == 50
 
-    # Validate source slices in the manifest
     for i, src in enumerate(result.manifest.sources):
         assert src.row_start == i
         assert src.row_count == 1
         assert src.key == f"raw/request/part_{i:04d}.gz"
 
-    # Validate archive published (artifact parquet, manifest JSON, and commit marker)
     parquet_keys = [k for k in object_store._objects if k.endswith(".parquet")]
     assert len(parquet_keys) == 1
     assert len(object_store._objects) == 3
 
-    # Validate control plane calls
     control.register_archive_manifest.assert_called_once()
     assert control.record_source_counts.call_count == 50
     control.acknowledge_sources_batch.assert_called_once()
@@ -1163,17 +1133,12 @@ def test_controller_ingest_batch_end_to_end_with_postgres_control() -> None:
     assert ack_kwargs["next_cursor"] == "cursor-50"
     assert ack_kwargs["domain"] == "request"
 
-    # Validate ClickHouse received batch
     assert len(clickhouse.batches) >= 1
     total_ch_rows = sum(len(b.rows) for b in clickhouse.batches if b.domain == "request")
     assert total_ch_rows == 50
 
 
 def test_controller_ingest_batch_ledger_mode() -> None:
-    """Verifies HighScaleIngestController.ingest_batch in standalone ledger mode:
-    - 10 sources are ingested into ledger
-    - Ledger records append, archive, and acknowledgement for each source.
-    """
     ownership = OwnershipStore()
     ownership.initialize("svc-test", owner="high_scale", source_cursor="cursor-0")
     ledger = HighScaleLedger()
@@ -1216,12 +1181,10 @@ def test_controller_ingest_batch_ledger_mode() -> None:
     assert result.sources_count == 10
     assert result.total_events == 10
 
-    # Verify all 10 sources in ledger are now acknowledged
     for i in range(10):
         src = ledger.source("svc-test", f"raw/request/part_{i:04d}.gz")
         assert src is not None
         assert src.status == "acknowledged"
-        # authorize_source_delete checks that the recorded archive_manifest_id matches
         auth = ledger.authorize_source_delete(
             "svc-test",
             f"raw/request/part_{i:04d}.gz",
@@ -1232,7 +1195,6 @@ def test_controller_ingest_batch_ledger_mode() -> None:
 
 
 def test_controller_ingest_batch_exceeds_byte_limit_raises() -> None:
-    """Verifies that ingest_batch rejects pages exceeding HIGH_SCALE_PAGE_MAX_BYTES."""
     controller = HighScaleIngestController(
         ownership=OwnershipStore(),
         ledger=HighScaleLedger(),
@@ -1241,7 +1203,6 @@ def test_controller_ingest_batch_exceeds_byte_limit_raises() -> None:
         worker_id="worker-1",
     )
 
-    # Fake a payload tuple that exceeds 64MB
     huge_payload = b"x" * (HIGH_SCALE_PAGE_MAX_BYTES + 1)
     desc = SourceObjectDescriptor("raw/huge.gz", "sha256:huge", len(huge_payload), "v1")
 
@@ -1254,7 +1215,6 @@ def test_controller_ingest_batch_exceeds_byte_limit_raises() -> None:
 
 
 def test_controller_ingest_batch_dead_letter_ratio_exceeded_raises() -> None:
-    """Verifies that ingest_batch raises ValueError when quarantined dead letters exceed threshold."""
     ownership = OwnershipStore()
     ownership.initialize("svc-test", owner="high_scale", source_cursor="cursor-0")
     ledger = HighScaleLedger()
@@ -1267,7 +1227,6 @@ def test_controller_ingest_batch_dead_letter_ratio_exceeded_raises() -> None:
         worker_id="worker-1",
     )
 
-    # 1 valid event, 10 malformed lines -> 10/11 = 90% dead letters (> 5% threshold)
     bad_data = b'{"timestamp":"2026-10-09T12:00:00Z","url":"/valid"}\n' + b"bad_line\n" * 10
     compressed = gzip.compress(bad_data)
     desc = SourceObjectDescriptor("raw/bad.gz", "sha256:bad", len(compressed), "v1")
@@ -1281,7 +1240,6 @@ def test_controller_ingest_batch_dead_letter_ratio_exceeded_raises() -> None:
 
 
 def test_controller_ingest_batch_empty_payloads() -> None:
-    """Verifies ingest_batch with empty payloads gracefully returns empty result."""
     controller = HighScaleIngestController(
         ownership=OwnershipStore(),
         ledger=HighScaleLedger(),
@@ -1300,8 +1258,6 @@ def test_controller_ingest_batch_empty_payloads() -> None:
     assert result.total_events == 0
     assert result.quarantined_events == 0
 
-
-# ── Merged from test_differential_canary.py ─────────────────────────────────
 
 from collections.abc import Sequence
 from typing import Any
@@ -1334,7 +1290,6 @@ def _generate_synthetic_log_sources(
     source_count: int = 5,
     rows_per_source: int = 10,
 ) -> list[tuple[SourceObjectDescriptor, bytes, list[dict[str, Any]]]]:
-    """Generates synthetic Fastly request log gzip files with realistic fields."""
     sources: list[tuple[SourceObjectDescriptor, bytes, list[dict[str, Any]]]] = []
     methods = ["GET", "POST", "HEAD", "PUT", "DELETE"]
     statuses = [200, 200, 304, 404, 500]
@@ -1398,14 +1353,10 @@ def _build_controller(
 
 
 def test_differential_canary_row_counts_and_events_match() -> None:
-    """Verifies that the existing unbatched path and the new batched path produce
-    identical row counts and identical normalized event records.
-    """
     service_id = "canary-svc-001"
     sources = _generate_synthetic_log_sources(service_id, source_count=6, rows_per_source=8)
     expected_total_rows = 6 * 8
 
-    # --- Path A: Single-Source Batch Path ---
     ch_unbatched = _MockClickHouse()
     ctrl_unbatched, ledger_unbatched, _ = _build_controller(service_id, "worker-unbatched", ch_unbatched)
 
@@ -1426,7 +1377,6 @@ def test_differential_canary_row_counts_and_events_match() -> None:
     assert len(rows_unbatched) == expected_total_rows
     assert len(ch_unbatched.batches) == len(sources)
 
-    # --- Path B: Batched Path ---
     ch_batched = _MockClickHouse()
     ctrl_batched, ledger_batched, _ = _build_controller(service_id, "worker-batched", ch_batched)
 
@@ -1449,14 +1399,11 @@ def test_differential_canary_row_counts_and_events_match() -> None:
     assert batch_res.sources_count == len(sources)
     assert batch_res.publication.status == PublicationStatus.VISIBLE
 
-    # --- Differential Comparison: Row Count & Field Parity ---
     unbatched_events_by_id = {r["event_id"]: r for r in rows_unbatched}
     batched_events_by_id = {r["event_id"]: r for r in rows_batched}
 
-    # 1. Exact Event ID parity
     assert set(unbatched_events_by_id.keys()) == set(batched_events_by_id.keys())
 
-    # 2. Field-by-field parity on all serving dimensions
     fields_to_compare = [
         "timestamp",
         "client_ip",
@@ -1480,13 +1427,9 @@ def test_differential_canary_row_counts_and_events_match() -> None:
 
 
 def test_differential_canary_aggregates_and_projections_match() -> None:
-    """Verifies that dimension aggregates and projection tables (origin, security,
-    performance, network) computed from both paths match 100%.
-    """
     service_id = "canary-svc-002"
     sources = _generate_synthetic_log_sources(service_id, source_count=5, rows_per_source=12)
 
-    # Decode events for both paths
     ch_u = _MockClickHouse()
     ctrl_u, ledger_u, _ = _build_controller(service_id, "worker-u", ch_u)
     for desc, payload, _ in sources:
@@ -1518,7 +1461,6 @@ def test_differential_canary_aggregates_and_projections_match() -> None:
     rows_u = tuple(ch_u.all_rows)
     rows_b = tuple(ch_b.all_rows)
 
-    # 1. Dimension aggregates parity
     dim_counts_u = compute_dimension_counts("request", rows_u)
     dim_counts_b = compute_dimension_counts("request", rows_b)
 
@@ -1526,43 +1468,31 @@ def test_differential_canary_aggregates_and_projections_match() -> None:
         (d["dimension"], d["value"], d["bucket_start"], d["count"]) for d in dim_counts_b
     )
 
-    # 2. Origin projection parity
     origin_u = build_origin_projection_rows(rows_u)
     origin_b = build_origin_projection_rows(rows_b)
     assert origin_u.summary_rows == origin_b.summary_rows
     assert origin_u.dimension_rows == origin_b.dimension_rows
 
-    # 3. Security projection parity
     sec_u = build_security_projection_rows(rows_u)
     sec_b = build_security_projection_rows(rows_b)
     assert sec_u.dimension_rows == sec_b.dimension_rows
 
-    # 4. Performance projection parity
     perf_u = build_performance_projection_rows(rows_u)
     perf_b = build_performance_projection_rows(rows_b)
     assert perf_u.dimension_rows == perf_b.dimension_rows
 
-    # 5. Network projection parity
     net_u = build_network_projection_rows(rows_u)
     net_b = build_network_projection_rows(rows_b)
     assert net_u.dimension_rows == net_b.dimension_rows
 
 
 def test_differential_canary_per_service_flag_and_rollback() -> None:
-    """Simulates canary rollout with a per-service flag:
-    1. Ingest initial sources under unbatched mode (flag = False).
-    2. Canary switch: Ingest under batched mode (flag = True).
-    3. Rollback trigger: Ingest under unbatched mode (flag = False).
-    Verifies that all events are preserved without duplicates or gaps,
-    and all sources remain fully replayable.
-    """
     service_id = "canary-svc-003"
     sources = _generate_synthetic_log_sources(service_id, source_count=10, rows_per_source=5)
 
     ch = _MockClickHouse()
     ctrl, ledger, archive_store = _build_controller(service_id, "worker-canary", ch)
 
-    # Canary state machine simulating dynamic routing
     class CanaryRunner:
         def __init__(self, controller: HighScaleIngestController, ledger: HighScaleLedger, worker_id: str) -> None:
             self.controller = controller
@@ -1603,36 +1533,28 @@ def test_differential_canary_per_service_flag_and_rollback() -> None:
 
     runner = CanaryRunner(ctrl, ledger, "worker-canary")
 
-    # Phase 1: Baseline unbatched (sources 0-2)
     runner.batched_enabled = False
     count_p1 = runner.process_sources(sources[0:3])
     assert count_p1 == 15
     assert len(ch.all_rows) == 15
 
-    # Phase 2: Canary rollout - batched pipeline enabled (sources 3-6)
     runner.batched_enabled = True
     count_p2 = runner.process_sources(sources[3:7])
     assert count_p2 == 20
     assert len(ch.all_rows) == 35
 
-    # Phase 3: Rollback - switch back to unbatched pipeline (sources 7-9)
     runner.batched_enabled = False
     count_p3 = runner.process_sources(sources[7:10])
     assert count_p3 == 15
     assert len(ch.all_rows) == 50
 
-    # Verify that all 50 unique events are present and valid
     unique_event_ids = {r["event_id"] for r in ch.all_rows}
     assert len(unique_event_ids) == 50
 
-    # Verify that every source wrote an archive artifact into the store
     archive_keys = list(archive_store._objects.keys())
-    # 3 unbatched + 1 batch (covering 4 sources) + 3 unbatched = 7 archive Parquet artifacts
     parquet_artifacts = [k for k in archive_keys if k.endswith(".parquet")]
     assert len(parquet_artifacts) == 7
 
-
-# ── Merged from tests/high_scale/test_aggregates.py ──
 
 import builtins
 import math
@@ -1845,9 +1767,6 @@ def test_watermark_must_match_request_domain() -> None:
         )
 
 
-# ── Merged from test_aggregate_writer.py ──
-
-
 def test_computes_counts_per_dimension_value_and_minute_bucket() -> None:
     rows = (
         {"timestamp": "2026-09-14T00:00:10Z", "url": "/a", "country": "US", "ip": "1.1.1.1"},
@@ -1919,9 +1838,6 @@ def test_rows_without_a_timestamp_are_skipped() -> None:
 def test_unsupported_domain_is_rejected() -> None:
     with pytest.raises(ValueError, match="domain"):
         compute_dimension_counts("bogus", ())
-
-
-# ── Merged from test_projections.py ──
 
 
 @pytest.mark.no_postgres
@@ -2025,9 +1941,6 @@ def test_cmcd_projection_defaults_missing_country_to_empty() -> None:
     assert projection is not None and projection["country"] == ""
 
 
-# ── Merged from test_projection_utils.py ──
-
-
 def test_range_value_keeps_naive_for_date_only_and_tz_for_z():
     assert range_value(None) is None
     assert range_value("2026-01-02T03:04:05Z") == datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
@@ -2062,9 +1975,6 @@ def test_percentiles_sorts_once(monkeypatch):
     assert len(calls) == 1
 
 
-# ── Merged from test_iso_parse_pins.py ──
-
-
 def test_publication_timestamp_assumes_utc_for_naive_and_wraps_errors() -> None:
     assert publication._timestamp({"t": "2026-01-02"}, "t") == datetime(2026, 1, 2, tzinfo=UTC)
     assert publication._timestamp({"t": "2026-01-02T03:04:05Z"}, "t") == datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
@@ -2079,9 +1989,6 @@ def test_astimezone_family_returns_utc_aware(fn, key) -> None:
     assert fn({key: "2026-01-02"}).tzinfo is not None and fn({key: 5}) is None
     with pytest.raises(ValueError):
         fn({key: "garbage"})
-
-
-# ── Merged from test_sketch.py ──
 
 
 def _weighted_quantile(centroids: list[float], counts: list[int], q: float) -> float:
@@ -2126,9 +2033,6 @@ def test_merged_quantiles_stay_within_the_documented_relative_error(q: float) ->
     exact = everything[math.ceil(q * len(everything)) - 1]
     estimate = _weighted_quantile(sorted(merged), [merged[c] for c in sorted(merged)], q)
     assert estimate == pytest.approx(exact, rel=RELATIVE_ERROR * 1.001)
-
-
-# ── Merged from test_aggregate_batch_adapter.py ─────────────────────────────
 
 
 def _batch(domain: str = "request_aggregate") -> HighScaleBatch:
@@ -2346,8 +2250,6 @@ def test_maps_performance_projection_domains_to_allowlisted_tables(domain, table
     if domain == "performance_scatter":
         assert rows[0][columns.index("semantic_version")] == 2
 
-
-# ── High-scale security analytics tests ──
 
 START = "2026-10-18T00:00:00Z"
 END = "2026-10-19T00:00:00Z"
@@ -2698,8 +2600,6 @@ def test_dashboard_bundle_serves_real_top_bots():
     assert [b.name for b in out["top_bots"].ngwaf_bots] == ["bingbot"]
 
 
-# ── NGWAF security analytics tests ───────────────────────────────────────
-
 NOW_security = datetime(2026, 9, 11, 20, 0, tzinfo=UTC)
 _PG_TARGET = "backend.core.metadata.base.get_pg_readonly_connection"
 _BOT_ROW = {"waf_req_id": "req-1", "bot_name": "bingbot", "category": "search", "wellknown_bot_name": "bing"}
@@ -2905,8 +2805,6 @@ def test_rebuild_rejects_a_non_positive_window():
             window=timedelta(0),
         )
 
-
-# ── Merged from tests/high_scale/test_cmcd.py ──
 
 START_cmcd = "2026-09-14T10:00:00Z"
 END_cmcd = "2026-09-14T10:15:00Z"
@@ -3361,8 +3259,6 @@ def test_bucket_labels_use_the_clickhouse_minute_specifier() -> None:
     assert "'%Y-%m-%dT%H:%i:%SZ'" in timeseries and "%M" not in timeseries
 
 
-# ── Merged from test_cmcd_projection_wiring.py ───────────────────────
-
 _ClickHouse_cmcd = _AggClickHouse
 
 
@@ -3778,9 +3674,6 @@ def test_ingest_batch_isolates_poison_pill_source_object_in_multi_object_batch()
     assert poison_rec.malformed_rows == 2
 
 
-# ── F4: Decoupled Archive Flushing (Zero Data Loss) ──────────────────────────
-
-
 class _DictReader:
     def __init__(self, payloads: dict[str, bytes]) -> None:
         self._payloads = dict(payloads)
@@ -3831,12 +3724,10 @@ def test_deferred_ingest_marks_appended_without_writing_fos_archive_until_flush(
         rec = ledger.source("svc-defer", key)
         assert rec is not None and rec.status == "appended" and rec.archive_manifest_id is None
 
-    # ClickHouse received all 3 events immediately, while FOS archive has 0 objects
     assert sum(len(b.rows) for b in clickhouse.batches) == 3
     assert len(objects._objects) == 0
 
     reader = _DictReader(raw_store)
-    # Before snapshot_interval_minutes elapses (and below object/byte cap): no flush
     not_yet = controller.flush_archive_snapshot(
         service_id="svc-defer",
         domain="request",
@@ -3848,7 +3739,6 @@ def test_deferred_ingest_marks_appended_without_writing_fos_archive_until_flush(
     assert not_yet.sources_flushed == 0
     assert len(objects._objects) == 0
 
-    # Once interval elapses (16 minutes later): ONE consolidated archive (3 FOS objects: .parquet, .json, .commit)
     flushed = controller.flush_archive_snapshot(
         service_id="svc-defer",
         domain="request",
@@ -3860,7 +3750,7 @@ def test_deferred_ingest_marks_appended_without_writing_fos_archive_until_flush(
     assert flushed.sources_flushed == 3
     assert flushed.rows_archived == 3
     assert len(objects._objects) == 3  # 1 parquet + 1 manifest json + 1 commit marker
-    assert reader.read_calls == []  # served from in-memory payload cache!
+    assert reader.read_calls == []
 
     for i in range(3):
         rec = ledger.source("svc-defer", f"raw/request/f{i}.log")
@@ -3878,7 +3768,6 @@ def test_deferred_flush_recovers_after_restart_by_reading_raw_from_fos() -> None
     clickhouse = _ClickHouse()
     archive = ArchivePublication(objects)
 
-    # Worker 1 ingests fast and crashes before snapshot flush
     worker1 = HighScaleIngestController(
         ownership=ownership,
         ledger=ledger,
@@ -3895,7 +3784,6 @@ def test_deferred_flush_recovers_after_restart_by_reading_raw_from_fos() -> None
     worker1.ingest_batch(service_id="svc-crash", domain="request", sources_payloads=[(desc, payload)])
     assert len(objects._objects) == 0
 
-    # Brand-new Worker 2 (empty payload cache) reads from FOS via reader and flushes
     worker2 = HighScaleIngestController(
         ownership=ownership,
         ledger=ledger,
@@ -3950,12 +3838,10 @@ def test_deferred_flush_triggers_on_object_cap_and_preserves_deletion_safety() -
     ledger.claim("svc-del", key, "worker-1")
     controller.ingest_batch(service_id="svc-del", domain="request", sources_payloads=[(desc, payload)])
 
-    # Zero-data-loss invariant: ledger MUST refuse deletion authorization while status='appended'
     with pytest.raises(ValueError, match="acknowledged"):
         ledger.authorize_source_delete("svc-del", key, "fake-manifest", current_owner_epoch=1)
     assert raw_fos.exists(key)
 
-    # Flush triggered immediately by max_objects=1 cap (even with 1440m interval)
     t_flush = datetime(2026, 11, 20, 12, 0, 0, tzinfo=UTC)
     flushed = controller.flush_archive_snapshot(
         service_id="svc-del",
@@ -3968,7 +3854,6 @@ def test_deferred_flush_triggers_on_object_cap_and_preserves_deletion_safety() -
     assert flushed.manifest is not None
 
     del_ctrl = DeletionController(raw_fos, archive, ledger, ownership=ownership)
-    # Within 15-minute grace period -> raw object MUST NOT be deleted
     before_grace = del_ctrl.delete_manifest_sources(
         flushed.manifest,
         current_owner_epoch=1,
@@ -3977,7 +3862,6 @@ def test_deferred_flush_triggers_on_object_cap_and_preserves_deletion_safety() -
     assert before_grace == []
     assert raw_fos.exists(key)
 
-    # After 15-minute grace period -> raw object IS safely deleted
     after_grace = del_ctrl.delete_manifest_sources(
         flushed.manifest,
         current_owner_epoch=1,
@@ -4020,12 +3904,10 @@ def test_deferred_ingest_preserves_rum_sibling_safety() -> None:
     )
     assert res.manifest is None
     assert res.derived_publication_complete is True
-    # Both vitals and sibling errors were published to ClickHouse immediately
     by_domain = {b.domain: b for b in clickhouse.batches}
     assert sorted(by_domain) == ["rum_errors", "rum_vitals"]
     assert sum(len(b.rows) for b in clickhouse.batches) == 2
 
-    # Flush under owning domain (rum_vitals) archives and acknowledges the raw RUM object
     flushed = controller.flush_archive_snapshot(
         service_id="svc-rum",
         domain="rum_vitals",
@@ -4039,7 +3921,6 @@ def test_deferred_ingest_preserves_rum_sibling_safety() -> None:
 
 @pytest.mark.no_postgres
 def test_postgres_control_plane_deferred_archive_methods() -> None:
-    """Exercise all 6 F4 PostgresControlPlane methods directly via a fake connection pool."""
     from contextlib import contextmanager
 
     from backend.high_scale.postgres_control.control_plane import PostgresControlPlane, SourceClaimToken
@@ -4191,7 +4072,6 @@ def test_postgres_control_plane_deferred_archive_methods() -> None:
 
     control = PostgresControlPlane(pool=_FakePool(_FakeConnection()))
 
-    # 1. mark_sources_appended_batch
     control.mark_sources_appended_batch(
         "svc-1",
         ["raw/k1.log"],
@@ -4204,21 +4084,18 @@ def test_postgres_control_plane_deferred_archive_methods() -> None:
     assert any("INSERT INTO high_scale_partition_cursors" in sql for sql, _ in executed)
     assert any("INSERT INTO high_scale_source_cursors" in sql for sql, _ in executed)
 
-    # 2. unarchived_appended_summary (must use read_only transaction)
     executed.clear()
     assert control.unarchived_appended_summary("svc-1", "request") == (2, 300, t0)
     assert executed[0][0] == "SET TRANSACTION READ ONLY"
     state["summary_row"] = None
     assert control.unarchived_appended_summary("svc-1", "request") == (0, 0, None)
 
-    # 3. unarchived_appended_sources (must use read_only transaction)
     executed.clear()
     listed = control.unarchived_appended_sources("svc-1", "request", limit=10)
     assert executed[0][0] == "SET TRANSACTION READ ONLY"
     assert [rec.object_key for rec in listed] == ["raw/k1.log", "raw/k2.log"]
     assert all(rec.discovered_at == t0 for rec in listed)
 
-    # 4. claim_unarchived_appended_sources (after owner_epoch bump 2 -> 3 + max_bytes cap)
     state["owner_epoch"] = 3
     executed.clear()
     claimed = control.claim_unarchived_appended_sources(
@@ -4237,7 +4114,6 @@ def test_postgres_control_plane_deferred_archive_methods() -> None:
     assert "owner_epoch=%s" in claim_updates[0][0]
     assert claim_updates[0][1][1] == 3
 
-    # 5. release_unarchived_appended_sources
     executed.clear()
     control.release_unarchived_appended_sources(
         "svc-1",
@@ -4249,7 +4125,6 @@ def test_postgres_control_plane_deferred_archive_methods() -> None:
     assert "SET owner=NULL, lease_until=NULL, last_error=%s" in executed[0][0]
     assert executed[0][1] == ("transient S3 timeout", "svc-1", ["raw/k1.log"], "worker-2")
 
-    # 6. attach_archive_manifest_to_sources (both worker_id and worker_id=None update owner_epoch)
     for wid in ("worker-2", None):
         executed.clear()
         control.attach_archive_manifest_to_sources(
@@ -4265,7 +4140,6 @@ def test_postgres_control_plane_deferred_archive_methods() -> None:
         assert attach_updates[0][1][0] == "m-1"
         assert attach_updates[0][1][1] == 3
 
-    # Uncommitted manifest must be rejected
     state["manifest_state"] = ArchiveState.ARTIFACT_UPLOADING.value
     with pytest.raises(RuntimeError, match="not committed"):
         control.attach_archive_manifest_to_sources(
@@ -4329,13 +4203,11 @@ def test_pending_payload_cache_evicts_oldest_entries_and_skips_oversized() -> No
     _ingest_one("raw/request/f1.log", p1)
     _ingest_one("raw/request/f2.log", p2)
 
-    # f0 must be evicted FIFO; f1 and f2 remain cached within cap
     assert ("svc-cache", "request", "raw/request/f0.log") not in controller._pending_payload_cache
     assert ("svc-cache", "request", "raw/request/f1.log") in controller._pending_payload_cache
     assert ("svc-cache", "request", "raw/request/f2.log") in controller._pending_payload_cache
     assert controller._pending_payload_cache_bytes == len(p1) + len(p2) <= cap
 
-    # Oversized payload must be skipped without evicting f1 or f2
     _ingest_one("raw/request/f_big.log", p_big)
     assert ("svc-cache", "request", "raw/request/f_big.log") not in controller._pending_payload_cache
     assert ("svc-cache", "request", "raw/request/f1.log") in controller._pending_payload_cache
@@ -4352,7 +4224,6 @@ def test_pending_payload_cache_evicts_oldest_entries_and_skips_oversized() -> No
     )
     assert flushed.manifest is not None
     assert flushed.sources_flushed == 4
-    # Only evicted f0 and skipped oversized f_big needed FOS reads
     assert reader.read_calls == ["raw/request/f0.log", "raw/request/f_big.log"]
     assert controller._pending_payload_cache_bytes == 0
     for key, _ in entries:

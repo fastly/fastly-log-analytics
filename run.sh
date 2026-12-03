@@ -13,7 +13,6 @@
 # uv can correctly discover the project-local .venv without warnings.
 unset VIRTUAL_ENV
 
-# Load environment variables from .env if it exists, so they can set defaults
 if [ -f ".env" ]; then
     set -a
     source .env
@@ -173,8 +172,8 @@ if [ "$DEV_MODE" = true ] && [ "$NO_RELOAD" = false ]; then
         --reload-exclude "__pycache__" &
 else
     # --no-reload (or non-dev) skips uvicorn's --reload flag entirely. Avoids
-    # the watchfiles thrashing seen when sqlite WAL pulses or other
-    # frequently-touched files leak past the reload-exclude patterns.
+    # watchfiles thrashing when runtime cache or state files leak past the
+    # reload-exclude patterns.
     uv run uvicorn backend.main:app --host 127.0.0.1 --port $BACKEND_PORT &
 fi
 BACKEND_PID=$!
@@ -185,7 +184,6 @@ echo -n "Waiting for Backend to initialize."
 MAX_ATTEMPTS=60
 ATTEMPT=1
 while [ $ATTEMPT -le $MAX_ATTEMPTS ]; do
-    # Check if backend is still running
     if ! kill -0 $BACKEND_PID 2>/dev/null; then
         echo -e "\n[!] Error: Backend process died early. Check logs above."
         exit 1
@@ -254,7 +252,6 @@ FRONTEND_CAPTURE=$(python3 "$PROCESS_HELPER" capture --checkout "$SCRIPT_DIR" --
 set +m
 cd ..
 
-# Wait a brief moment to see if frontend crashes immediately
 sleep 3
 if ! kill -0 $FRONTEND_PID 2>/dev/null; then
     echo -e "\n[!] Error: Frontend process died early. Check logs above."

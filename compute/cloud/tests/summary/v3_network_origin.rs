@@ -600,9 +600,6 @@ fn new_groups_mark_presence_without_data_and_cut_urls_to_the_top_k() {
         .is_none());
 }
 
-/// `fixture_v3` rows with the /network quality columns: regions, and the client-only loss and RTT
-/// variance custom fields on some rows.
-
 #[test]
 fn city_series_and_quality_rows_match_a_brute_force_computation() {
     let rows = quality_rows();

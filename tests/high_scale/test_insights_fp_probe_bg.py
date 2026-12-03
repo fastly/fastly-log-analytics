@@ -1,5 +1,3 @@
-"""Tests for insights fingerprint_spread & low_and_slow sampling and background threads."""
-
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta

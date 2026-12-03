@@ -72,7 +72,6 @@ describe("decodeRollup and mergeRollups", () => {
       const pops = columns.get("pop")!;
       const ts = columns.get("timestamp")!;
       for (let i = 0; i < n; i++) {
-        // Summaries, like the raw queries' time bounds, skip untimed rows.
         if (ts[i] == null) continue;
         const pop = pops[i] as string | null;
         if (pop) byPop.set(pop, (byPop.get(pop) ?? 0) + 1);
@@ -374,7 +373,6 @@ describe("planRollup", () => {
       [openBundle.key, trailingSummary.key].toSorted(),
     );
 
-    // If the trailing summary is missing, rows no longer add up -> must fall back to raw.
     expect(
       planRollup(
         raw,
@@ -384,15 +382,12 @@ describe("planRollup", () => {
       ),
     ).toBeNull();
 
-    // If the requested range starts mid-hour, the open hour is partial -> must fall back to raw.
     expect(
       planRollup(raw, summaries, T0 + HOUR + 5 * 60_000, T0 + 2 * HOUR),
     ).toBeNull();
   });
 
   it("uses a compacted open hour's open_bundle when the live tail window crosses the range end", () => {
-    // Live shape: a compact and a still-live window both inside the open bundle,
-    // and the newest window (with its summary) ending after `toMs`.
     const compact = compactOf(hour1Raw.slice(0, 2));
     const raw = [...RAW.filter((f) => at(f) < T0 + HOUR), compact, hour1Raw[2], hour1Raw[3]];
     const openRows = hour1Raw.slice(0, 3).reduce((sum, f) => sum + (f.rows ?? 0), 0);
@@ -416,7 +411,6 @@ describe("planRollup", () => {
       [compact, hour1Raw[2]].toSorted((a, b) => a.key.localeCompare(b.key)),
     );
 
-    // A bundle reaching past the range end could hold rows after it.
     const late = Date.parse(hour1Raw[3].end);
     const longBundle = {
       ...openBundle,
@@ -424,7 +418,6 @@ describe("planRollup", () => {
       end: hour1Raw[3].end,
     };
     expect(planRollup(raw, [...HOURS.filter((f) => at(f) === T0), longBundle], T0, toMs)).toBeNull();
-    // A raw file of the hour that starts before the range still makes the hour partial.
     expect(planRollup(raw, summaries, T0 + HOUR + 5 * 60_000, toMs)).toBeNull();
   });
 
@@ -553,14 +546,12 @@ describe("planRollup", () => {
     const hour0Bundle = HOURS.find((f) => at(f) === h0Start)!;
     const h1Raw = RAW.filter((f) => at(f) >= h1Start);
 
-    // With hour0Bundle straddling [h0Start, h1Start), c2 (inside hour=08, after fromMs) is trimmed rather than triggering null.
     const plan = planRollup([c1, c2, ...h1Raw], [hour0Bundle, hour1Bundle], fromMs, h2Start)!;
     expect(plan).not.toBeNull();
     expect(plan.dataFromMs).toBe(h1Start);
     expect(plan.dataThroughMs).toBe(h2Start);
     expect(plan.files.map((u) => u.file.key)).toEqual([hour1Bundle.key]);
 
-    // Without hour0Bundle covering hour=08, c2 is a true gap and must still return null.
     expect(planRollup([c1, c2, ...h1Raw], [hour1Bundle], fromMs, h2Start)).toBeNull();
   });
 
@@ -596,7 +587,6 @@ describe("planRollup", () => {
     const w5 = mkWin(5);
     const w6 = mkWin(6);
 
-    // 3 minutes of omitted 60s windows at end of a >= 1h range succeeds.
     const plan3m = planRollup(
       [...RAW.filter((f) => at(f) < h1Start), w0.raw, w1.raw, w2.raw, w3.raw],
       [h0Bundle, w0.sum],
@@ -606,7 +596,6 @@ describe("planRollup", () => {
     expect(plan3m).not.toBeNull();
     expect(plan3m.dataThroughMs).toBe(h1Start + 60_000);
 
-    // 6 minutes (> 5 minutes) still returns null.
     expect(
       planRollup(
         [...RAW.filter((f) => at(f) < h1Start), w0.raw, w1.raw, w2.raw, w3.raw, w4.raw, w5.raw, w6.raw],
@@ -874,12 +863,10 @@ describe("queryRollup", () => {
     expect(first !== null).toBe(true);
     expect(fetchCount).toBe(count);
 
-    // Sequential second call (after inflight has settled) must hit the merged rollup cache with 0 fetches.
     const second = await queryRollup(manySource, { fromMs: T0, toMs: T0 + count * 30_000, spec });
     expect(second === first).toBe(true);
     expect(fetchCount).toBe(count);
 
-    // clearRollupQueryCache must evict the merged cache too.
     clearRollupQueryCache();
     const third = await queryRollup(manySource, { fromMs: T0, toMs: T0 + count * 30_000, spec });
     expect(third !== null && third !== first).toBe(true);
@@ -958,7 +945,6 @@ describe("queryRollup", () => {
     expect(fetchFileCalls).toBe(HOURS.length);
     expect(writeCalls).toBe(HOURS.length);
 
-    // Direct serialize/deserialize round-trip check including NaN for skipped columns
     const roundTripped = deserializeDecodedRollup(serializeDecodedRollup(first!.rollup), spec);
     expect(roundTripped).not.toBeNull();
     expect(roundTripped!.seriesStepMs).toBe(first!.rollup.seriesStepMs);

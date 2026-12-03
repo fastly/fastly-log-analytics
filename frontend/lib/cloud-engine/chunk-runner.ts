@@ -61,7 +61,6 @@ export async function streamCloudRange(
     } catch (error) {
       if (!(error instanceof CloudBudgetError)) throw error;
 
-      // If manifest packing produced >1 disjoint sub-chunks, iterate them.
       if (error.chunks && error.chunks.length > 1) {
         wasChunked = true;
         const ordered = chunkOptions.newestFirst ? [...error.chunks].reverse() : error.chunks;

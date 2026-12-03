@@ -429,8 +429,6 @@ describe("Cloud dashboard response contract", () => {
     ]);
     expect(ensureCloudRange).not.toHaveBeenCalled();
 
-    // chartQuery on /dashboard sends POST /api/dashboard/aggregates with fields: [],
-    // include_time_series: true, include_map_data: false -> must hit filtered_rollups without runInWorker or ensureCloudRange.
     vi.mocked(runInWorker).mockClear();
     const chartRes = await handleCloudAnalyticalRequest(new Request("http://localhost/api/dashboard/aggregates", {
       method: "POST",

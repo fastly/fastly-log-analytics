@@ -50,7 +50,6 @@ function writeSessionCachedStats(sessionKey: string, now: number, data: ServiceS
   try {
     sessionStorage.setItem(sessionKey, JSON.stringify({ at: now, data }));
   } catch {
-    /* quota/storage unavailable */
   }
 }
 
@@ -64,7 +63,6 @@ function clearSessionCachedStats(): void {
     }
     for (const k of keysToRemove) sessionStorage.removeItem(k);
   } catch {
-    /* ignore storage cleanup failures */
   }
 }
 

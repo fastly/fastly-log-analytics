@@ -722,7 +722,7 @@ export interface paths {
         put?: never;
         /**
          * Create View
-         * @description Security: analyst can only create views for services in their scope.
+         * @description Create a saved view for a service (restricted to administrators).
          */
         post: operations["create_view_api_views__post"];
         delete?: never;
@@ -6824,7 +6824,7 @@ export interface components {
          * @description One row of GET /api/cron-runs.
          *
          *     ``extra="allow"`` passes any future cron_runs column through verbatim, and
-         *     the field order mirrors ``metadata.cron_log.get_cron_runs`` so the
+         *     the field order mirrors ``metadata.cron_runs.get_cron_runs`` so the
          *     serialized key order is byte-identical. Types match the producer exactly to
          *     avoid any coercion of the wire bytes: ``duration_s`` is a float (writers
          *     store ``0.0``), the count columns are ints, ``parquet_keys`` is the
@@ -7631,11 +7631,10 @@ export interface components {
         };
         /**
          * HealthConfigBackup
-         * @description Freshness of the off-VM service-config backup (ADR-13 §2.1).
+         * @description Freshness of the service-config backup marker (ADR-13 §2.4).
          *
-         *     Read from a VM-local marker the backup writes on success. ``None`` fields
-         *     mean no backup has ever been recorded — the honest answer when the only
-         *     unrecoverable VM state has never been captured.
+         *     Read from the local marker written when a config backup succeeds. ``None``
+         *     fields mean no backup marker has been recorded yet.
          */
         HealthConfigBackup: {
             /** Last Backup At */
@@ -7650,7 +7649,7 @@ export interface components {
          * @description One service+task whose most recent terminal cron run ended in error.
          *
          *     Powers the ``recent_cron_failures`` glance surface: a non-``sync``
-         *     per-service cron (commit / optimize / rollup_compact / …)
+         *     per-service cron (alerts / rum_sync / ngwaf_sync / metadata_cleanup / …)
          *     erroring every tick is otherwise visible only by opening that service's
          *     Cron History. The aggregate keeps the standing System Health card honest.
          */

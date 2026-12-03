@@ -179,7 +179,6 @@ describe("cloud-engine sessions & session scoring module", () => {
       const opened = openSessionToken(row.session_token);
       expect(opened?.ip).toBe("198.51.100.42");
 
-      // Drill into session detail using the sealed token while masked
       const detailRes = await handleSessionsDetail(
         { session_token: row.session_token },
         {

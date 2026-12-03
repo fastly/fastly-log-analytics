@@ -52,11 +52,7 @@ router = APIRouter(prefix="/api", tags=["control-room"], responses=DEFAULT_ERROR
 control_room_router = router
 
 
-# ── Realtime seed (REST) ────────────────────────────────────────────────────
-
-
 def _fetch_seed_ticks(service_id: str, count: int = 60) -> list[dict[str, Any]]:
-    """Fetch historical per-second ticks directly from the RT API."""
     from backend import config
     from backend.core.realtime import transform_single_second
 
@@ -178,9 +174,6 @@ async def realtime_seed(
     return RealtimeSeedResponse(ticks=[_sanitize_realtime_tick(t, request) for t in ticks])
 
 
-# ── SSE real-time stream ─────────────────────────────────────────────────────
-
-
 @control_room_router.get("/services/{service_id}/realtime-stream")
 async def realtime_stream(
     request: Request,
@@ -205,9 +198,6 @@ async def realtime_stream(
             yield json.dumps(safe_payload)
 
     return sse_response(stream())
-
-
-# ── Recent error stream ─────────────────────────────────────────────────────
 
 
 def _recent_high_scale_errors(service: Any) -> list[dict[str, Any]]:
@@ -271,9 +261,6 @@ async def control_room_error_stream(
             await asyncio.sleep(2)
 
     return sse_response(stream())
-
-
-# ── Correlator endpoint ─────────────────────────────────────────────────────
 
 
 @control_room_router.post(

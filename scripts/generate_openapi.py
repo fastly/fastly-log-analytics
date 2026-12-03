@@ -4,7 +4,6 @@ import shutil
 import subprocess
 import sys
 
-# Ensure project root is in sys.path (scripts/ lives one level below root)
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from backend.main import app

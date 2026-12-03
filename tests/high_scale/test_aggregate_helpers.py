@@ -1,5 +1,3 @@
-"""Unit, snapshot, and contract tests for High-Scale aggregate query helpers."""
-
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
@@ -72,7 +70,6 @@ def test_aggregate_response_snapshot_and_freshness_clamping() -> None:
         counters=(("request_events", 420),),
     )
 
-    # Observed before coverage_end clamps freshness_lag_seconds to 0.0
     ahead = aq._aggregate_response(
         service_id="svc-1",
         domain="cmcd",
@@ -123,14 +120,12 @@ def test_can_use_hourly_rollup_and_edge_time_clause() -> None:
         "OR (bucket_start >= {h_end:DateTime64(3)} AND bucket_start < {end:DateTime64(3)}))"
     )
 
-    # Exact hour-aligned boundaries produce no edge clause
     exact_st = datetime(2026, 11, 17, 11, 0, 0, tzinfo=UTC)
     exact_et = datetime(2026, 11, 18, 12, 0, 0, tzinfo=UTC)
     exact_bounds = aq.can_use_hourly_rollup(client, "request", exact_st, exact_et)
     assert exact_bounds == (exact_st, exact_et)
     assert aq._hourly_edge_time_clause(exact_st, exact_et, *exact_bounds) is None
 
-    # Disqualified cases: non-request domain, <24h, partial minute, disabled client
     assert aq.can_use_hourly_rollup(client, "cmcd", st, et) is None
     assert aq.can_use_hourly_rollup(client, "request", st, st + timedelta(hours=23)) is None
     assert aq.can_use_hourly_rollup(client, "request", st.replace(second=1), et) is None

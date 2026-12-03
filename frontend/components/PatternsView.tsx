@@ -13,7 +13,6 @@ const HIGHLIGHT_TOKENS = ["<NUM>", "<UUID>", "<HEX>", "<QS>", "<IP>"];
 export function PatternsView({ clusters, onFilterClick }: PatternsViewProps) {
   const [denoise, setDenoise] = useState(false);
 
-  // Apply denoise filter
   const visibleClusters = denoise
     ? clusters.filter((c) => c.share <= 0.05)
     : clusters;

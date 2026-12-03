@@ -1,8 +1,3 @@
-/**
- * E2E Page Contract Tests: Core Analytics & Data Workspace Pages
- * (- /logs, /query, /security, /sessions, /sessions/stream)
- */
-
 import { expect, test } from '@playwright/test'
 import type { DebugQuery } from '../../types/api'
 import {

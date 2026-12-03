@@ -1,5 +1,3 @@
-"""Unit and CLI integration tests for Terraform configuration generation."""
-
 from __future__ import annotations
 
 import json
@@ -38,9 +36,6 @@ def _isolate_configs_dir(tmp_path, monkeypatch):
     monkeypatch.setattr(svcconfig, "CONFIGS_DIR", cfg_dir)
 
 
-# ── Fixtures ──────────────────────────────────────────────────────────────────
-
-
 def _baseline_cfg() -> dict:
     """Representative cfg covering all rendered branches except custom fields."""
     return {
@@ -67,7 +62,6 @@ def _baseline_cfg() -> dict:
 
 
 def _write_files(out: dict[str, str], dest: str | Path) -> None:
-    """Write generator output to ``dest``, mirroring the zip-export layout."""
     dest_path = os.fspath(dest)
     for fname, content in out.items():
         if fname == "instructions":
@@ -77,9 +71,6 @@ def _write_files(out: dict[str, str], dest: str | Path) -> None:
             os.makedirs(os.path.dirname(full), exist_ok=True)
         with open(full, "w") as f:
             f.write(content)
-
-
-# ── Smoke / happy path ───────────────────────────────────────────────────────
 
 
 def test_returns_expected_files():
@@ -99,7 +90,6 @@ def test_returns_expected_files():
 
 
 def test_every_tf_json_file_parses_as_json():
-    """The generator must emit syntactically valid JSON."""
     out = generate_terraform(_baseline_cfg(), "AKIA", "sec")
     for fname, content in out.items():
         if not fname.endswith(".tf.json"):
@@ -112,7 +102,6 @@ def test_every_tf_json_file_parses_as_json():
 
 
 def test_versions_tf_pins_fastly_and_aws_providers_by_major():
-    """versions.tf.json must pin the Fastly and AWS providers with the pessimistic operator."""
     out = generate_terraform(_baseline_cfg(), "AKIA", "sec")
     assert "versions.tf.json" in out
 
@@ -126,7 +115,6 @@ def test_versions_tf_pins_fastly_and_aws_providers_by_major():
     assert providers["aws"]["version"] == "~> 5.0", (
         f"expected '~> 5.0' on aws to gate major bumps; got {providers['aws']['version']!r}"
     )
-    # logging_fos first shipped in fastly/fastly 10.3.0.
     assert providers["fastly"]["version"] == "~> 10.3", (
         f"expected '~> 10.3' on fastly for logging_fos; got {providers['fastly']['version']!r}"
     )
@@ -155,7 +143,6 @@ def test_baseline_output_passes_terraform_fmt(tmp_path):
     not (TERRAFORM_INSTALLED and RUN_VALIDATE), reason="set TERRAFORM_VALIDATE=1 to run validate (needs network)"
 )
 def test_baseline_output_passes_terraform_validate(tmp_path):
-    """Real ``terraform validate``. Requires network for provider download."""
     out = generate_terraform(_baseline_cfg(), "AKIA", "sec")
     _write_files(out, str(tmp_path))
 
@@ -194,7 +181,6 @@ provider "fastly" { api_key = "stub" }
 
 @pytest.mark.skipif(not TFLINT_INSTALLED, reason="tflint not on PATH")
 def test_baseline_output_passes_tflint(tmp_path):
-    """tflint static analysis on the generated .tf.json bundle."""
     out = generate_terraform(_baseline_cfg(), "AKIA", "sec")
     _write_files(out, str(tmp_path))
 
@@ -218,11 +204,7 @@ def test_baseline_output_passes_tflint(tmp_path):
     )
 
 
-# ── Idempotency ──────────────────────────────────────────────────────────────
-
-
 def test_output_is_byte_identical_across_calls():
-    """The same cfg must produce the same files (masking per-load random fallback secret)."""
     out1 = generate_terraform(_baseline_cfg(), "AKIA", "sec")
     out2 = generate_terraform(_baseline_cfg(), "AKIA", "sec")
     assert out1.keys() == out2.keys()
@@ -234,7 +216,6 @@ def test_output_is_byte_identical_across_calls():
 
 
 def test_output_differs_when_cfg_differs():
-    """Sanity that we're not just hashing the same string twice."""
     cfg1 = _baseline_cfg()
     cfg2 = _baseline_cfg()
     cfg2["fos_bucket_name"] = "different-bucket"
@@ -268,9 +249,6 @@ def test_rum_enabled_exports_both_endpoints_as_logging_fos():
     block = _logging_service_block(generate_terraform(cfg, "AKIA_EXPORT_KEY", "export-secret-value"))
     assert "logging_s3" not in block
     assert [e["name"] for e in block["logging_fos"]] == ["Fastly Log Analytics", "Fastly RUM Logs"]
-
-
-# ── Custom field round trip ──────────────────────────────────────────────────
 
 
 def test_custom_field_emits_matching_capture_snippet():
@@ -314,9 +292,6 @@ def test_custom_origin_field_emits_in_deliver_phase():
     assert "bereq_x" in out.get("capture_snippets/deliver.vcl", ""), "origin field missing from deliver snippet"
 
 
-# ── Injection / escape ──────────────────────────────────────────────────────
-
-
 @pytest.mark.skipif(not TERRAFORM_INSTALLED, reason="terraform binary not on PATH")
 @pytest.mark.parametrize(
     ("field", "value"),
@@ -330,7 +305,6 @@ def test_custom_origin_field_emits_in_deliver_phase():
     ],
 )
 def test_injection_does_not_break_terraform_fmt(tmp_path, field, value):
-    """User-supplied strings flow into JSON string values and must never break JSON/terraform syntax."""
     cfg = _baseline_cfg()
     cfg[field] = value
     out = generate_terraform(cfg, "AKIA", "sec")
@@ -352,7 +326,6 @@ def test_injection_does_not_break_terraform_fmt(tmp_path, field, value):
 
 
 def test_template_prefix_escape_is_applied_to_user_input():
-    """The generator must convert ${ / %{ to $${ / %%{ for any user-supplied value."""
     cfg = _baseline_cfg()
     cfg["fos_region"] = 'us-east-1${file("/etc/passwd")}%{ if true }x%{ endif }'
     out = generate_terraform(cfg, "AKIA", "sec")
@@ -376,7 +349,6 @@ def test_template_prefix_escape_is_applied_to_user_input():
 
 
 def test_quotes_in_user_input_are_json_escaped():
-    """A bucket name with a double-quote MUST land in the JSON output as JSON-escaped."""
     cfg = _baseline_cfg()
     cfg["fos_bucket_name"] = 'bucket"with"quotes'
     out = generate_terraform(cfg, "AKIA", "sec")
@@ -384,19 +356,12 @@ def test_quotes_in_user_input_are_json_escaped():
     assert parsed["resource"]["aws_s3_bucket"]["fos_bucket"]["bucket"] == 'bucket"with"quotes'
 
 
-# ── Syrupy snapshot of generated Terraform ──────────────────────────────────
-
-
 def test_baseline_output_matches_snapshot(snapshot):
-    """Snapshot the full set of generated files for the baseline cfg."""
     out = generate_terraform(_baseline_cfg(), "AKIATESTSTABLE", "test-secret-stable")
 
     hex64 = re.compile(r"\b[0-9a-f]{64}\b")
     snapshot_view = {fname: hex64.sub("<HEX64>", content) for fname, content in sorted(out.items())}
     assert snapshot_view == snapshot
-
-
-# ── Resource-graph assertions via terraform test ─────────────────────────────
 
 
 @pytest.mark.terraform_cli
@@ -461,9 +426,6 @@ provider "fastly" {
     assert "fail" not in test.stdout.lower() or "0 failed" in test.stdout.lower(), (
         f"unexpected failure in terraform test output:\n{test.stdout}"
     )
-
-
-# ── Terraform & VCL Validation Regressions ───────────────────────────────────
 
 
 @pytest.mark.security_regression
@@ -589,7 +551,6 @@ def test_safe_filename_stem_and_readme_hcl_escaping(monkeypatch):
 
 @pytest.mark.security_regression
 def test_terraform_gen_resolves_scoring_domain_variants_and_pins_cdn_proxy_tls():
-    # 1. Nested scoring.scoring_domain (written by enable_scoring)
     cfg_nested = {
         **_baseline_cfg(),
         "edge_only": True,
@@ -610,7 +571,6 @@ def test_terraform_gen_resolves_scoring_domain_variants_and_pins_cdn_proxy_tls()
     assert b["ssl_cert_hostname"] == "my-scorer.edgecompute.app"
     assert b["ssl_sni_hostname"] == "my-scorer.edgecompute.app"
 
-    # 2. Top-level scoring_enabled + scoring_domain
     cfg_top = {
         **_baseline_cfg(),
         "edge_only": True,
@@ -626,7 +586,6 @@ def test_terraform_gen_resolves_scoring_domain_variants_and_pins_cdn_proxy_tls()
     assert top_backends[0]["override_host"] == "top-scorer.edgecompute.app"
     assert "req.restarts == 0" not in svc_top["condition"][0]["statement"]
 
-    # 3. cdn_proxy.tf.json fos_origin pins ssl_check_cert=True and override_host
     cdn_tf = json.loads(out_nested["cdn_proxy.tf.json"])
     cdn_fos = cdn_tf["resource"]["fastly_service_vcl"]["cdn_proxy"]["backend"][0]
     assert cdn_fos["name"] == "fos_origin"
@@ -711,7 +670,6 @@ def test_generate_terraform_null_coalescing_and_type_confusion(monkeypatch):
 @pytest.mark.security_regression
 @pytest.mark.no_postgres
 def test_generate_terraform_empty_service_id_and_scoring_aliases():
-    """Empty logging_service_id falls back cleanly and all scoring_* aliases are validated without short-circuiting."""
     out_empty = generate_terraform({"logging_service_id": ""}, "AKIA", "sec")
     assert "YOUR_SERVICE_ID" in out_empty["instructions"]
 

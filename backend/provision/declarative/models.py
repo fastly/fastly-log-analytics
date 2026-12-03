@@ -65,7 +65,6 @@ _CANONICAL_SYSTEM_FIELDS_CACHE: dict[str, dict[str, Any]] | None = None
 
 
 def _canonical_system_fields() -> dict[str, dict[str, Any]]:
-    """Return canonical system custom-field definitions keyed by field name."""
     global _CANONICAL_SYSTEM_FIELDS_CACHE
     if _CANONICAL_SYSTEM_FIELDS_CACHE is None:
         from backend.provision.cmcd_fields import _CMCD_CUSTOM_FIELDS
@@ -179,7 +178,6 @@ class FeatureState:
     log_fields: LogFieldsConfig = field(default_factory=LogFieldsConfig)
 
     def __post_init__(self) -> None:
-        """Validate cross-feature dependencies and field constraints."""
         from backend.core.fastly.client import _assert_faro_version_safe, validate_rum_custom_condition
         from backend.core.vcl_generator import validate_quoted_literal, validate_url_exclusion_regex
 

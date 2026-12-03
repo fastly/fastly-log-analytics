@@ -1,5 +1,3 @@
-"""Characterization and unit tests for registered InsightDefinitions, row processors, and shaping."""
-
 from __future__ import annotations
 
 import re
@@ -206,9 +204,6 @@ def test_registry_and_catalog_contracts():
     item = definition.row_processor(("/test", 0.1, 0.02, 10, 100, 500), definition, {})
     assert item["label"] == "/test" and item["current_val"] == 10.0 and item["severity"] == "warning"
     assert definition.row_processor(("/crit", 0.6, 0.02, 60, 100, 500), definition, {})["severity"] == "critical"
-
-
-# ── Row processor severity boundary & contract matrix ───────────────────────
 
 
 @pytest.mark.parametrize(

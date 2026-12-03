@@ -274,7 +274,6 @@ export function UsageStatCards({
       ...sub('processed-rum', 'RUM data', bytes(storage?.processed_rum_bytes), undefined, 'text-blue-700 dark:text-blue-400'),
       ...(rawDeleted ? [] : rawRows(' (kept)')),
       ...sub('quarantine', 'Quarantine', bytes(storage?.quarantine_bytes)),
-      // Telemetry, state and anything else stored that isn't processed log data.
       ...sub('other', 'Other', other),
       {
         id: 'deleted',

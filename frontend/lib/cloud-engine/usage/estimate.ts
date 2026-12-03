@@ -28,7 +28,6 @@ import {
 
 export const MONTH_DAYS = 30;
 
-/** The logged service and its logging settings, as in v3's prefill. */
 import type { components } from "../cloud-api.generated";
 
 export interface EstimateInputs {
@@ -484,7 +483,6 @@ const count = (n: number) => Math.round(n).toLocaleString("en-US");
 const gb = (n: number) =>
   n < 10 ? n.toFixed(2) : Math.round(n).toLocaleString("en-US");
 
-/** Monthly cost: what the install spends at rest plus per-file and per-line work at this traffic. */
 /**
  * The front clock health checks' interval in seconds, as reconcile sets it
  * (`clock_interval_ms` in compute/cloud/src/admin/reconcile.rs): half the shortest log
@@ -509,6 +507,7 @@ export function clockProbesPerDay(
   return (2 * units.clockProbeSources * 86_400) / clockIntervalS(inputs);
 }
 
+/** Monthly cost: what the install spends at rest plus per-file and per-line work at this traffic. */
 export function estimateMonthly(
   inputs: EstimateInputs,
   units: UnitCosts,
@@ -773,7 +772,6 @@ export function estimateMonthly(
         ((rows * inputs.rumParquetBytesPerRow) / 1e9) * rumStoredDays,
     };
     const r = rumDay;
-    // One LIST of the raw RUM prefix per due run, plus request-like per-file work.
     record("rum", {
       storageGb: r.storedGb,
       fosA: month(r.runsPerDay + units.fosClassAPerFile * r.filesPerDay),
@@ -1169,7 +1167,6 @@ export function measureEstimate(m: EstimateMeasurements): EstimatePrefill {
     }
     setUnit("deliveryGbPerDay", b.computeBandwidthBytes / 1e9 / W);
     if (b.scorer || b.scorerUnavailable) {
-      // Scoring is on; without measured figures assume every edge request is scored.
       inputs.scorerSharePct = 100;
       const s = b.scorer;
       const days =

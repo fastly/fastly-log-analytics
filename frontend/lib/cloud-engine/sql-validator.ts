@@ -434,7 +434,6 @@ export function stripSqlComments(sql: string): string {
       continue;
     }
 
-    // Single-quoted literal
     if (ch === "'") {
       out += ch;
       i++;
@@ -461,7 +460,6 @@ export function stripSqlComments(sql: string): string {
       continue;
     }
 
-    // Dollar-quoted literal (`$$...$$` or `$tag$...$tag$`)
     if (ch === "$" && atWordStart) {
       const m = DOLQ_TAG_RE.exec(sql.slice(i));
       if (m) {
@@ -480,7 +478,6 @@ export function stripSqlComments(sql: string): string {
       }
     }
 
-    // Double-quoted identifier
     if (ch === '"') {
       out += ch;
       i++;
@@ -507,7 +504,6 @@ export function stripSqlComments(sql: string): string {
       continue;
     }
 
-    // Line comment (`--` terminated by `\n` or `\r`, preserving newline/CR)
     if (ch === "-" && next === "-") {
       i += 2;
       while (i < n && sql[i] !== "\n" && sql[i] !== "\r") {
@@ -560,7 +556,6 @@ export function stripSqlComments(sql: string): string {
       continue;
     }
 
-    // Number literal (monolithic parity with `tokenizeSql`)
     if (/[0-9]/.test(ch)) {
       const numEnd = scanSqlNumberEnd(sql, i);
       out += sql.slice(i, numEnd);
@@ -671,7 +666,6 @@ export function tokenizeSql(sql: string): SqlToken[] {
       );
     }
 
-    // Line comment (`--` terminated by `\n` or `\r`)
     if (ch === "-" && next === "-") {
       i += 2;
       while (i < n && sql[i] !== "\n" && sql[i] !== "\r") {
@@ -766,7 +760,6 @@ export function tokenizeSql(sql: string): SqlToken[] {
       continue;
     }
 
-    // Standard single-quoted literal (`'...'` + `{quotecontinue}`)
     if (ch === "'") {
       const tokStart = i;
       let lit = "";
@@ -801,7 +794,6 @@ export function tokenizeSql(sql: string): SqlToken[] {
       continue;
     }
 
-    // Dollar-quoted literal (`$$...$$` or `$tag$...$tag$`)
     if (ch === "$" && atWordStart) {
       const m = DOLQ_TAG_RE.exec(sql.slice(i));
       if (m) {
@@ -819,7 +811,6 @@ export function tokenizeSql(sql: string): SqlToken[] {
       }
     }
 
-    // Double-quoted identifier
     if (ch === '"') {
       const tokStart = i;
       let ident = "";
@@ -847,7 +838,6 @@ export function tokenizeSql(sql: string): SqlToken[] {
       continue;
     }
 
-    // Word / identifier
     if (isIdentStartChar(ch)) {
       const tokStart = i;
       let word = ch;
@@ -868,7 +858,6 @@ export function tokenizeSql(sql: string): SqlToken[] {
       continue;
     }
 
-    // Number literal
     if (/[0-9]/.test(ch)) {
       const tokStart = i;
       const numEnd = scanSqlNumberEnd(sql, i);
@@ -879,7 +868,6 @@ export function tokenizeSql(sql: string): SqlToken[] {
       continue;
     }
 
-    // Single punctuation symbol
     tokens.push({ kind: "symbol", value: ch, lower: ch, start: i, end: i + 1 });
     i++;
     prevTokenWasIdent = false;

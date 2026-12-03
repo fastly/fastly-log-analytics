@@ -27,7 +27,7 @@ export function fnv1a32(
 }
 
 /**
- * 64-bit FNV-1a over each name followed by `\n` (`src/ingest/bundle.rs` `fingerprint`).
+ * 64-bit FNV-1a over each name followed by `\n` (`compute/cloud/src/ingest/bundle.rs` `fingerprint`).
  */
 export function fnv1a64(names: readonly string[]): bigint {
   const encoder = new TextEncoder();

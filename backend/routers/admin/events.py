@@ -39,7 +39,6 @@ _FANIN_MAXSIZE = 16
 
 
 def _offer(q: asyncio.Queue[dict[str, Any]], env: dict[str, Any]) -> None:
-    """Non-blocking enqueue with drop-oldest."""
     if q.full():
         try:
             q.get_nowait()

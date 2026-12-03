@@ -180,9 +180,6 @@ DEFAULT_ERROR_RESPONSES: dict[int | str, dict] = {
 }
 
 
-# ── Annotated clamping types (replaces repeated @field_validator boilerplate) ──
-
-
 def _clamp_to(hi: int):
     def _clamp(v: int) -> int:
         return max(1, min(hi, int(v)))
@@ -228,9 +225,6 @@ def _valid_sort_dir(v: str) -> str:
 SortDir = Annotated[str, AfterValidator(_valid_sort_dir)]
 
 
-# ── Filter models ─────────────────────────────────────────────────────────────
-
-
 class FilterSpec(BaseModel):
     """Multi-value filter for a single column.
 
@@ -245,9 +239,6 @@ class FilterSpec(BaseModel):
 # The frontend sends filters as {column_name: {mode, values}} — a plain dict.
 # We use a type alias so routers can annotate request bodies cleanly.
 FiltersDict = dict[str, FilterSpec]
-
-
-# ── Shared request fragments ──────────────────────────────────────────────────
 
 
 def resolve_legacy_range_shorthand(data: dict[str, Any]) -> dict[str, Any]:
@@ -358,9 +349,6 @@ class PaginationMixin(BaseModel):
     sort_dir: SortDir = "desc"
 
 
-# ── Common response fragments ─────────────────────────────────────────────────
-
-
 class DebugQuery(BaseModel):
     clickhouse: ClickHouseQueryObservation | None = Field(default=None, exclude_if=lambda value: value is None)
     sql: str
@@ -420,21 +408,7 @@ class OkResponse(BaseModel):
     ok: bool = True
 
 
-# 038: telemetry payloads (raw SQL + outbound API URL/timing) are useful
-# during development and incident response but they're an information-leak
-# surface in normal operation — every analyst dashboard fetch echoes the
-# server's internal SQL and the FOS object keys it touched. Gate inclusion
-# on a process-level ``DEBUG_RESPONSES`` env var so production
-# deployments default to "telemetry excluded from API responses" and an
-# operator who needs the debug panel during triage can flip the flag and
-# restart the process. The frontend DebugPanel reads ``_debug_queries`` /
-# ``_debug_calls`` via optional-chain access so a missing field renders
-# as an empty panel rather than throwing.
-#
-# Implementation uses ``model_serializer`` (not ``Field(exclude=...)``)
-# so the OpenAPI schema continues to describe the fields — keeps the
-# committed snapshot stable regardless of which mode the deployment
-# is running in, and avoids per-deployment frontend type drift.
+# ADR-028: Gate _debug_* fields via model_serializer on DEBUG_RESPONSES so analyst responses omit SQL/FOS telemetry without OpenAPI drift
 def _debug_responses_enabled() -> bool:
     return _os.getenv("DEBUG_RESPONSES", "").lower() in ("1", "true", "yes")
 
@@ -483,8 +457,6 @@ class BaseResponse(BaseModel):
 
     debug_queries: list[DebugQuery] = Field(default_factory=list, serialization_alias="_debug_queries")
     debug_calls: list[DebugCall] = Field(default_factory=list, serialization_alias="_debug_calls")
-    # SQLite statements executed while serving THIS request (page-scoped
-    # Postgres/metadata SQL statements captured for this request.
     debug_sqlite: list[dict] = Field(default_factory=list, serialization_alias="_debug_sqlite")
     debug_postgres: list[dict] = Field(default_factory=list, serialization_alias="_debug_postgres")
     is_cached: bool = Field(default=False, serialization_alias="_is_cached")

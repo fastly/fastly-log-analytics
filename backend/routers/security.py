@@ -97,7 +97,6 @@ def security_bundle_get(
 
 
 def _safe_csv_cell(value: str) -> str:
-    """Neutralize spreadsheet formula-injection prefixes on exported CSV cells."""
     if value and value[0] in ("=", "+", "-", "@", "\t", "\r"):
         return f"'{value}"
     return value

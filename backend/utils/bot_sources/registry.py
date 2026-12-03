@@ -42,8 +42,6 @@ CATEGORY_LABELS: dict[str, str] = {
 
 _CACHE_DIR = Path("data/cache/bot_sources")
 
-# ── Matcher cache ─────────────────────────────────────────────────────────────
-# Rebuilt lazily when cache files change on disk.
 _matcher_lock = threading.Lock()
 _matcher_cache: BoundedTTLCache = BoundedTTLCache(maxsize=16, ttl_seconds=86400.0)  # keys: "fn", "mtime"
 
@@ -54,7 +52,6 @@ _matcher_cache: BoundedTTLCache = BoundedTTLCache(maxsize=16, ttl_seconds=86400.
 _source_cache: BoundedTTLCache = BoundedTTLCache(maxsize=64, ttl_seconds=86400.0)
 _source_cache_lock = threading.Lock()
 
-# Pre-compiled IP network feeds for high-performance IP-based bot matching.
 _compiled_ip_feeds: BoundedTTLCache = BoundedTTLCache(maxsize=32, ttl_seconds=86400.0)
 _compiled_ip_feeds_lock = threading.Lock()
 
@@ -64,7 +61,6 @@ def _cache_path(source_id: str) -> Path:
 
 
 def _cache_mtime() -> float:
-    """Return the latest mtime across all source cache files."""
     ts = 0.0
     for src in BOT_SOURCES:
         p = _cache_path(src["id"])
@@ -81,22 +77,13 @@ _version_cache_lock = threading.Lock()
 
 
 def get_pattern_set_version() -> str:
-    """Return a version string keyed to the bot pattern set CONTENT.
+    """Return a SHA-256 version string keyed to the bot pattern set CONTENT.
 
-    A SHA of the source JSON bytes — NOT the file mtime. The wellknown_bots
-    rollup reader requires a single version across the request window; an
-    mtime-based version bumped on every (typically no-op) daily re-fetch made
-    every multi-day window mixed-version → the rollup never served and the
-    request path stayed on the live regex + its all-rows temp. Hashing the
-    content keeps the version stable across identical re-fetches while still
-    changing when the patterns ACTUALLY change (so a real pattern update still
-    invalidates stale rollups → reader falls back to live for those hours).
+    Hashes the source JSON bytes rather than file mtimes so daily no-op
+    refreshes produce the exact same version string and only genuine pattern
+    changes rotate the hash. Returns ``""`` when no source cache files exist.
 
-    Used by the wellknown_bots rollup to stamp each materialised row.
-    Empty string means no source files exist yet (writer should skip).
-
-    Cached against the latest source mtime so the hot path is a stat, not a
-    multi-MB re-hash; identical content re-hashes to the same value on refresh.
+    Memoized against the latest source mtime so the hot path is a cheap stat.
     """
     ts = _cache_mtime()
     if ts == 0.0:
@@ -185,8 +172,6 @@ def get_bot_by_id(bot_id: str) -> dict | None:
     return None
 
 
-# ── Pattern utilities ─────────────────────────────────────────────────────────
-
 _LITERAL_ESCAPES = frozenset(r"\/.,-_+:; ")
 
 
@@ -218,7 +203,6 @@ def extract_literal_substring(pattern: str) -> str | None:
                 _commit()  # \d, \w etc. break a literal run
             i += 2
         elif c == "[":
-            # Skip entire character class [...]
             _commit()
             depth = 1
             i += 1
@@ -391,9 +375,6 @@ def _build_indexed_ua_matcher(entries: list[dict]) -> tuple[Callable[[str], tupl
     return _match_ua, entry_count
 
 
-# ── Matcher ───────────────────────────────────────────────────────────────────
-
-
 def build_matcher() -> Callable[[str], tuple[dict, ...]]:
     """Return a cached UA matcher. Rebuilds when source cache files change.
 
@@ -448,11 +429,8 @@ def get_bot_regex_pattern(limit: int = 500) -> str | None:
     if not literals:
         return None
 
-    # Sort by length descending for better matching behavior
     literals = sorted(literals, key=len, reverse=True)[:limit]
 
-    # Escape each literal for regex use and combine into a single alternation pattern
-    # (?i) makes the RE2 engine perform case-insensitive matching
     return "(?i)" + "|".join(re.escape(lit) for lit in literals)
 
 
@@ -464,7 +442,6 @@ def enrich_bot_metadata(df: Any) -> None:
     if df.empty:
         return
 
-    # 1. Arcjet/Well-Known Bot Matching & IP feed matching
     if "ua" in df.columns and "ip" in df.columns:
         match_ua = build_matcher()
         # Deduplicate (ua, ip) pairs across the DataFrame so 50k rows with a few hundred
@@ -485,7 +462,6 @@ def enrich_bot_metadata(df: Any) -> None:
                 candidate_ips_set.add(ip_str)
         hostnames = get_hostnames(list(candidate_ips_set))
 
-        # Pre-compiled IP ranges + pytricia tries for O(1) radix-tree lookup
         ip_feeds = _get_compiled_ip_feeds()
         feed_tries = _get_feed_tries(ip_feeds)
         feed_name_by_id = {s["id"]: s["name"] for s in BOT_SOURCES}
@@ -549,7 +525,6 @@ def enrich_bot_metadata(df: Any) -> None:
             bot_names.append(label)
         df["_bot_name"] = bot_names
 
-    # 2. NG-WAF Verified Bot Enrichment
     if "waf_req_id" in df.columns:
         from backend.core.metadata import base as pg_connection
 

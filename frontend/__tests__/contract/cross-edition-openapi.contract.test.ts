@@ -93,7 +93,6 @@ vi.mock("@/lib/cloud-engine/active-log-fields", () => ({
   ),
 }));
 
-// Compile-time WireParity type checks between Cloud outputs and generated OpenAPI schemas.
 type _ParityChecks = [
   Expect<WireParity<StripIndex<components["schemas"]["BundleResponse"]>, components["schemas"]["BundleResponse"]>>,
   Expect<WireParity<StripIndex<components["schemas"]["SecurityAggregatesResponse"]>, components["schemas"]["SecurityAggregatesResponse"]>>,
@@ -721,28 +720,22 @@ describe("Cross-edition OpenAPI 3.1 contract parity (Cloud Edition)", () => {
     };
 
     const routeCases: RouteCase[] = [
-      // Analytical Core
       { method: "POST", openapiPath: "/api/dashboard/bundle", url: "/api/dashboard/bundle", body: rangeBody },
       { method: "POST", openapiPath: "/api/dashboard/aggregates", url: "/api/dashboard/aggregates", body: rangeBody },
       { method: "POST", openapiPath: "/api/dashboard/field-values", url: "/api/dashboard/field-values", body: { field: "country", ...rangeBody } },
-      // Origin
       { method: "POST", openapiPath: "/api/origin/aggregates", url: "/api/origin/aggregates", body: rangeBody },
-      // Performance, Assets, Value, Network
       { method: "POST", openapiPath: "/api/performance/aggregates", url: "/api/performance/aggregates", body: rangeBody },
       { method: "POST", openapiPath: "/api/assets/aggregates", url: "/api/assets/aggregates", body: rangeBody },
       { method: "POST", openapiPath: "/api/value/summary", url: "/api/value/summary", body: rangeBody },
       { method: "POST", openapiPath: "/api/network-health", url: "/api/network-health", body: rangeBody },
       { method: "POST", openapiPath: "/api/network-quality", url: "/api/network-quality", body: rangeBody },
       { method: "POST", openapiPath: "/api/network/bundle", url: "/api/network/bundle", body: rangeBody },
-      // Security
       { method: "POST", openapiPath: "/api/security/aggregates", url: "/api/security/aggregates", body: rangeBody },
       { method: "POST", openapiPath: "/api/security/bundle", url: "/api/security/bundle", body: rangeBody },
       { method: "GET", openapiPath: "/api/security/threat-intel", url: `/api/security/threat-intel?${rangeQs}` },
-      // Insights
       { method: "GET", openapiPath: "/api/insight-availability", url: "/api/insight-availability" },
       { method: "POST", openapiPath: "/api/insights", url: "/api/insights", body: { service_id: "svc-1", window_size_hrs: 24, baseline_hours: 168 } },
       { method: "POST", openapiPath: "/api/insights/cache-collapse-detail", url: "/api/insights/cache-collapse-detail", body: { url: "/api/v1/checkout", window_size_hrs: 24, baseline_hours: 168 } },
-      // Sessions & Scoring
       { method: "POST", openapiPath: "/api/sessions", url: "/api/sessions", body: rangeBody },
       { method: "GET", openapiPath: "/api/services/{service_id}/scoring/analytics", url: "/api/services/svc-1/scoring/analytics?since_hours=24" },
       { method: "GET", openapiPath: "/api/services/{service_id}/scoring/compliance-breakdown", url: "/api/services/svc-1/scoring/compliance-breakdown?since_hours=24" },
@@ -762,12 +755,10 @@ describe("Cross-edition OpenAPI 3.1 contract parity (Cloud Edition)", () => {
       { method: "GET", openapiPath: "/api/services/{service_id}/scoring/audit", url: "/api/services/svc-1/scoring/audit" },
       { method: "GET", openapiPath: "/api/services/{service_id}/scoring/config", url: "/api/services/svc-1/scoring/config" },
       { method: "GET", openapiPath: "/api/services/{service_id}/scoring/health", url: "/api/services/svc-1/scoring/health" },
-      // CMCD & RUM
       { method: "POST", openapiPath: "/api/cmcd/aggregates", url: "/api/cmcd/aggregates", body: rangeBody },
       { method: "GET", openapiPath: "/api/services/{service_id}/rum/analytics", url: `/api/services/svc-1/rum/analytics?${rangeQs}` },
       { method: "GET", openapiPath: "/api/services/{service_id}/rum/live-events", url: `/api/services/svc-1/rum/live-events?${rangeQs}` },
       { method: "GET", openapiPath: "/api/services/{service_id}/rum/request-log", url: `/api/services/svc-1/rum/request-log?${rangeQs}` },
-      // Usage
       { method: "GET", openapiPath: "/api/usage/current-storage", url: "/api/usage/current-storage?days=30" },
       { method: "GET", openapiPath: "/api/usage/operations", url: "/api/usage/operations?days=7&by=hour" },
       { method: "GET", openapiPath: "/api/usage/bandwidth", url: "/api/usage/bandwidth?days=7&by=hour" },
@@ -776,7 +767,6 @@ describe("Cross-edition OpenAPI 3.1 contract parity (Cloud Edition)", () => {
       { method: "GET", openapiPath: "/api/usage/prefill/rates", url: "/api/usage/prefill/rates" },
       { method: "GET", openapiPath: "/api/usage/compute", url: "/api/usage/compute?days=7&by=hour" },
       { method: "GET", openapiPath: "/api/usage/rum-breakdown", url: `/api/usage/rum-breakdown?${rangeQs}` },
-      // Query, Admin, Share, Telemetry Beacons & Cloud Bridges
       { method: "GET", openapiPath: "/api/presets", url: "/api/presets" },
       { method: "POST", openapiPath: "/api/query", url: "/api/query", body: { sql: "SELECT status, COUNT(*) AS requests FROM logs GROUP BY status", ...rangeBody } },
       { method: "GET", openapiPath: "/api/admin/metadata-storage", url: "/api/admin/metadata-storage" },
@@ -829,7 +819,6 @@ describe("Cross-edition OpenAPI 3.1 contract parity (Cloud Edition)", () => {
       failures.push(...errs);
     }
 
-    // Exercise /api/sessions/detail with the live sealed session_token from /api/sessions
     expect(sessionToken).toBeTruthy();
     const detailRes = await handleCloudAnalyticalRequest(
       new Request("http://localhost/api/sessions/detail", {

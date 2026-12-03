@@ -21,7 +21,6 @@ os.environ["ARROW_DEFAULT_MEMORY_POOL"] = "system"
 import resource  # noqa: E402
 
 try:
-    # Increase file descriptor limit for high-parallelism ingest and query operations
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     # Target 65k or the hard limit, whichever is lower.
     # 256/1024 is often too low for high-parallelism ingest and query workloads.
@@ -52,9 +51,7 @@ configure_structlog()
 logging.getLogger("apscheduler").setLevel(logging.ERROR)
 logging.getLogger("urllib3.connectionpool").setLevel(logging.ERROR)
 
-# Prevent OpenTelemetry FastAPI instrumentation from crashing on fastapi.routing._IncludedRouter
-# during Match.PARTIAL route introspection (e.g. 405 Method Not Allowed).
-# See MONKEYPATCHES.md for full details and removal criteria.
+# DEBT(FLA-DEBT-001): FastAPI _IncludedRouter lacks .path on 405 Match.PARTIAL in opentelemetry-instrumentation-fastapi (see MONKEYPATCHES.md)
 try:
     import fastapi.routing
 
@@ -68,8 +65,6 @@ logger = logging.getLogger("backend.main")
 from fastapi import FastAPI  # noqa: E402
 from fastapi.staticfiles import StaticFiles  # noqa: E402
 
-# ── Path setup ────────────────────────────────────────────────────────────────
-# Ensure the project root is on sys.path so the backend package is importable.
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
@@ -106,8 +101,6 @@ from backend.routers.admin import high_scale  # noqa: E402
 from backend.routers.root_system import configure_root_system  # noqa: E402
 from backend.utils.module_shim import install_shim_module  # noqa: E402
 
-# ── Application ───────────────────────────────────────────────────────────────
-
 app = FastAPI(
     title="Fastly Log Analytics API",
     version="3.0.0-beta1",
@@ -120,7 +113,6 @@ app = FastAPI(
 
 configure_root_system(app)
 
-# ── Routers ───────────────────────────────────────────────────────────────────
 
 app.include_router(dashboard.router)
 app.include_router(origin.router)

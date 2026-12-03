@@ -251,7 +251,6 @@ function InsightsBody({
     (entry) => 'reason' in entry && entry.reason === 'cloud_detector_unsupported',
   ) ?? []
   const missingFieldCount = (availability?.unavailable?.length ?? 0) - unsupportedInsights.length
-  // Cloud reads an unfiltered baseline from log summaries; only the window is raw.
   const rollupMeta = readRollupMeta(data)
   const limitationHint = rollupMeta ? 'Baseline estimated from log summaries' : undefined
   const timezone = useTimezone()
@@ -442,7 +441,7 @@ function InsightsBody({
           </div>
         )}
         {availability?.unavailable && availability.unavailable.length > 0 && (
-          // Informational, not a failure: Cloud always lists its unimplemented detectors here.
+          // Use polite role="status" rather than Alert's assertive role="alert": unavailable optional-field detectors are informational.
           <Alert role="status" className="border-amber-500/30 bg-amber-500/5">
             <Info className="h-4 w-4 text-amber-500 shrink-0" />
             <AlertTitle className="text-amber-600 dark:text-amber-400 font-medium">

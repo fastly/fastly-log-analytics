@@ -19,7 +19,6 @@ export function buildM4TimeSeriesSql(
       ? fromSource
       : requireSafeIdent(fromSource, "fromSource");
 
-  // Guard against divide by zero or invalid ranges
   const safeStart = Math.trunc(startTimeMs);
   const safeEnd = Math.max(safeStart + 1, Math.trunc(endTimeMs));
   const safeWidth = Math.max(1, Math.trunc(widthPx));

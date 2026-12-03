@@ -94,7 +94,6 @@ def ip_in_ranges(ip: str, cidrs: list[str] | tuple[str, ...]) -> bool:
 
 
 def _is_ip_in_cidrs(ip: str, cidrs: list[str] | tuple[str, ...]) -> bool:
-    """Return True if the IP address falls within any of the provided CIDR ranges."""
     try:
         return ip_in_ranges(ip, cidrs)
     except Exception:
@@ -112,7 +111,6 @@ def _compile_feed_intervals(
 def _compile_feed_tries(
     feeds: dict[str, list[ipaddress.IPv4Network | ipaddress.IPv6Network]],
 ) -> dict[str, tuple[pytricia.PyTricia, pytricia.PyTricia]]:
-    """Compile each feed's networks into ``(v4_trie, v6_trie)`` pytricia tries."""
     tries: dict[str, tuple[pytricia.PyTricia, pytricia.PyTricia]] = {}
     for feed_id, net_objs in feeds.items():
         v4_trie = pytricia.PyTricia(32)
@@ -124,7 +122,6 @@ def _compile_feed_tries(
 
 
 def _get_compiled_ip_feeds() -> dict[str, list[ipaddress.IPv4Network | ipaddress.IPv6Network]]:
-    """Compile enabled IP source CIDR ranges into Network objects once for high-performance match."""
     current_mtime = _cache_mtime()
     with _compiled_ip_feeds_lock:
         if _compiled_ip_feeds.get("mtime") == current_mtime and "feeds" in _compiled_ip_feeds:

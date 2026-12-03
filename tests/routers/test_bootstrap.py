@@ -501,8 +501,6 @@ def test_bootstrap_survives_simultaneous_optional_failures(client, tmp_path, mon
     assert {"services", "pops", "settings"} <= set(data)
 
 
-# ── Merged from test_pricing_defaults.py ──
-
 _MOCK_GLOBAL_CFG = {
     "enabled": True,
     "retention_days": 30,
@@ -555,9 +553,6 @@ def test_usage_log_uses_global_rates_for_cost(mock_get_logs, mock_load):
         ("estimated_cost_total", 0.176),
     ):
         assert abs(agg[k] - exp) < 1e-10
-
-
-# ── Merged from tests/routers/test_control_room.py ──
 
 
 def _make_cr_client(test_service_source, admin_fn):
@@ -834,9 +829,6 @@ def test_correlate_unknown_service_source_404(admin_client, monkeypatch):
     assert resp.status_code == 404 and resp.json()["detail"]["error"] == "no_data_source"
 
 
-# ── Merged from tests/routers/test_rbac_and_typed_contracts.py ──
-
-
 def _body(resp, *, status: int = 200):
     """Assert HTTP status and return JSON with telemetry underscore keys stripped."""
     assert resp.status_code == status, resp.text
@@ -857,12 +849,8 @@ def _make_analyst_session(session_id: str = "sess-analyst-1", **ov: Any) -> Anal
     return AnalystSession(**(d | ov))
 
 
-# ── Cross-tenant scope enforcement (alerts, views, custom fields, scoring labels) ──
-
-
 @pytest.fixture
 def app_with_session():
-    """Mini app that injects a per-test analyst_session on request.state via X-Test-Session-Services."""
     mini = FastAPI()
     for rtr in (
         alerts_router.alerts_router,
@@ -955,7 +943,6 @@ def test_alerts_and_views_create_rejects_unauthorized_analyst(app_with_session):
 @pytest.mark.security_regression
 @pytest.mark.parametrize("view_exists", [False, True], ids=["nonexistent", "existing"])
 def test_views_delete_rejects_unauthorized_analyst(app_with_session, view_exists: bool):
-    """Scope gate runs before any DB lookup so both existing and non-existent ids return 403."""
     view_row = {"id": "v-target", "service_id": "svc-B", "name": "n"} if view_exists else None
     with patch("backend.repositories.assets.get_view_by_id", return_value=view_row), TestClient(app_with_session) as c:
         r = c.delete("/api/views/v-target?service_id=svc-B", headers={"x-test-session-services": "svc-A"})
@@ -1019,8 +1006,6 @@ def test_scoring_labels_delete_scope_and_admin_bypass(app_with_session):
         assert c.delete("/api/services/svc-B/scoring/labels/x").status_code != 403
 
 
-# ── Blocklist enforcement (H-1..H-4, S-1, S-2) ───────────────────────────────
-
 _SCORING_ADMIN_SUFFIXES = ("/config", "/status", "/audit", "/threshold", "/exclude-regex", "/enforce-status-code")
 _BLOCKED_BASE_PATHS = [
     "/api/usage/prefill",
@@ -1033,7 +1018,6 @@ _BLOCKED_BASE_PATHS = [
 
 @pytest.fixture
 def app_with_blocklist():
-    """Mini app whose middleware runs ``_is_blocked_path`` for analyst requests."""
     mini = FastAPI()
 
     @mini.middleware("http")
@@ -1107,8 +1091,6 @@ def test_analyst_allowed_reads_pass_blocklist(app_with_blocklist, path: str):
 def test_realtime_stream_still_needs_service_scope():
     assert not _is_blocked_path("/api/services/svc-B/realtime-stream")
 
-
-# ── Debug endpoints (/api/debug SQLite ring-buffer & DEBUG_RESPONSES) ────────
 
 _CALLS = [{"service": "Fastly API", "method": "GET", "path": "/probe", "time_ms": 1.0}]
 
@@ -1188,10 +1170,10 @@ class TestDebugEndpoints:
     def _isolated_buffer(self, monkeypatch):
         global _is_remote_flag
         _is_remote_flag = False
-        # Warm the lazy TunnelManager singleton before clearing the ring
-        # buffer: on a cold xdist worker (or after reset_tunnel_manager),
-        # RemoteAccessMiddleware initializes TunnelManager(), which issues
-        # three share_settings queries before recent-sqlite runs.
+        # Warm the lazy TunnelManager singleton before clearing statement_profiler:
+        # on a cold xdist worker (or after reset_tunnel_manager), RemoteAccessMiddleware
+        # initializes TunnelManager(), issuing three share_settings queries before
+        # /api/debug/recent-postgres runs.
         from backend.utils.tunnel import get_tunnel_manager
 
         get_tunnel_manager()
@@ -1287,9 +1269,6 @@ class TestDebugEndpoints:
 
         set_setting("query_debug_visibility", "disabled")
         set_setting("api_call_debug_visibility", "disabled")
-
-
-# ── Typed response contracts (admin & endpoints) ────────────────────────────
 
 
 def _wire_model(model_cls: type, payload: dict[str, Any]) -> str:
@@ -1675,9 +1654,6 @@ def test_rum_models_roundtrip(model_name, payload):
     assert validated.model_dump(mode="json") == payload and validated.model_dump_json() == json.dumps(
         payload, separators=(",", ":")
     )
-
-
-# ── Remote share admin & frontend deployment ────────────────────────────────
 
 
 @pytest.fixture

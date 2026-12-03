@@ -1,5 +1,3 @@
-"""Disposable real-store provisioning, custom-field ingest, masking, and revocation journey."""
-
 from __future__ import annotations
 
 import gzip
@@ -316,7 +314,6 @@ def _run_cloud_disposable_journey() -> None:
                 out.extend(pq.read_table(io.BytesIO(file_resp.content)).to_pylist())
             return out
 
-        # Stage 1: Uncommitted custom field create/change/remove + committed create & real ingest -> Parquet.
         r_uncommitted = patch_fields([_cloud_custom_field("Temp marker", "req.http.X-Temp")])
         assert r_uncommitted.status_code == 200, r_uncommitted.text
         assert patch_fields([]).status_code == 200
@@ -339,7 +336,6 @@ def _run_cloud_disposable_journey() -> None:
         rows1 = read_all_parquet_rows()
         assert any(r.get(_FIELD_NAME) == "alpha-1" and r.get("ip") == _RAW_IP for r in rows1), rows1
 
-        # Stage 2: Post-ingest change preserving `committed: true` + second real ingest -> Parquet.
         committed_field = next(
             f
             for f in server.request("GET", f"/api/admin/services/{sid}", session_cookie=admin.session_cookie).json()[
@@ -368,7 +364,6 @@ def _run_cloud_disposable_journey() -> None:
         rows2 = read_all_parquet_rows()
         assert any(r.get(_FIELD_NAME) == "beta-2" for r in rows2), rows2
 
-        # Stage 3: Deleting a committed field is locked (409); disabling keeps schema slot null.
         assert patch_fields([]).status_code == 409
         updated_field = next(
             f
@@ -398,7 +393,6 @@ def _run_cloud_disposable_journey() -> None:
         row3 = next(r for r in rows3 if r.get("url") == "/three")
         assert row3.get(_FIELD_NAME) in (None, ""), row3
 
-        # Stage 4: Saved view + masked analyst enforcement.
         create_view = server.request(
             "POST",
             "/api/views",
@@ -442,7 +436,6 @@ def _run_cloud_disposable_journey() -> None:
             == 403
         )
 
-        # Stage 5: Revocation invalidates analyst session immediately.
         users = server.request("GET", "/api/admin/users", session_cookie=admin.session_cookie).json()["users"]
         uid = next(u["id"] for u in users if u["display_name"] == "Disposable Cloud Analyst")
         assert (
@@ -588,7 +581,6 @@ def _run_high_scale_disposable_journey(tmp_path: Path, monkeypatch: pytest.Monke
                 )
                 assert res.quarantined_events == 0
 
-            # Stage 1: Custom field create + ingest -> query real ClickHouse.
             c_res = admin.post(
                 f"/api/services/{sid}/custom-fields",
                 json=_hs_custom_field("Journey marker", "req.http.X-Journey-One"),
@@ -618,7 +610,6 @@ def _run_high_scale_disposable_journey(tmp_path: Path, monkeypatch: pytest.Monke
                 for r in q1.json()["rows"]
             ), q1.json()
 
-            # Stage 2: Custom field change + second real ingest.
             u_res = admin.patch(
                 f"/api/services/{sid}/custom-fields/{_FIELD_NAME}",
                 json={"label": "Journey marker v2", "vcl_log_expression": "req.http.X-Journey-Two"},
@@ -651,7 +642,6 @@ def _run_high_scale_disposable_journey(tmp_path: Path, monkeypatch: pytest.Monke
             assert q2.status_code == 200
             assert any(r["custom_fields"].get(_FIELD_NAME) == "beta-2" for r in q2.json()["rows"]), q2.json()
 
-            # Stage 3: Custom field remove + third real ingest.
             d_res = admin.delete(f"/api/services/{sid}/custom-fields/{_FIELD_NAME}")
             assert d_res.status_code == 200, d_res.text
             listed_after_delete = admin.get(f"/api/services/{sid}/custom-fields")
@@ -675,7 +665,6 @@ def _run_high_scale_disposable_journey(tmp_path: Path, monkeypatch: pytest.Monke
             )
             assert any(r["url"] == "/three" for r in q3.json()["rows"]), q3.json()
 
-            # Stage 4: Saved view + masked analyst OAuth session backed by real Postgres share_db.
             view_res = admin.post(
                 "/api/views/",
                 json={
@@ -752,7 +741,6 @@ def _run_high_scale_disposable_journey(tmp_path: Path, monkeypatch: pytest.Monke
             assert _RAW_IP not in analyst_facts.text
             assert all(r["client_ip"] != _RAW_IP for r in analyst_facts.json()["rows"])
 
-            # Stage 5: Deletion/revocation rejects subsequent bootstrap & data queries.
             assert admin.delete(f"/api/admin/share/invites/{invite_id}").status_code == 200
             revoked_boot = analyst.get("/api/bootstrap", headers=remote_headers)
             assert revoked_boot.json()["settings"]["needs_login"] is True
@@ -773,7 +761,6 @@ def _run_high_scale_disposable_journey(tmp_path: Path, monkeypatch: pytest.Monke
 
 @pytest.mark.parametrize("edition", ["high_scale", "cloud"])
 def test_disposable_real_store_journey(edition: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Disposable real-store journey across High-Scale (PG+CH) and Cloud (native Parquet)."""
     if os.environ.get("RUN_DISPOSABLE_JOURNEY") != "1":
         pytest.skip("set RUN_DISPOSABLE_JOURNEY=1 to run the disposable real-store journey")
     if edition == "cloud":

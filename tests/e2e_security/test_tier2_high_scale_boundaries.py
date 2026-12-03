@@ -1,5 +1,3 @@
-"""High-Scale boundary, spoofing & bypass rejection across trust and API layers."""
-
 from __future__ import annotations
 
 import http.client
@@ -34,14 +32,7 @@ from tests.e2e_security.conftest import (
 pytestmark = pytest.mark.no_postgres
 
 
-# ============================================================================
-# Edge/Proxy Client-IP Spoofing, SSR Proxy & Gateway Hardening (9)
-# ============================================================================
-
-
 def test_f1_rejects_fastly_client_ip_loopback_spoofing_via_caddy_marker() -> None:
-    """Loopback TCP peer carrying X-Proxied-By-Caddy + spoofed Fastly-Client-IP: 127.0.0.1 must NOT get Admin."""
-    # Without active tunnel, untrusted remote Host is rejected 400 (never 200 Admin)
     resp_untrusted_host = make_client(
         "127.0.0.1",
         headers={
@@ -51,7 +42,6 @@ def test_f1_rejects_fastly_client_ip_loopback_spoofing_via_caddy_marker() -> Non
     ).get("/api/admin/queries")
     assert resp_untrusted_host.status_code in {400, 401, 403}
 
-    # With active tunnel Host, spoofed Fastly-Client-IP: 127.0.0.1 is rejected 401/403
     provision_analyst_session(service_ids=["svc-a"])
     resp = make_client(
         "127.0.0.1",
@@ -65,7 +55,6 @@ def test_f1_rejects_fastly_client_ip_loopback_spoofing_via_caddy_marker() -> Non
 
 
 def test_f1_rejects_xff_loopback_spoofing_from_pod_and_public_gateway() -> None:
-    """Pod peer or public-gateway marker with X-Forwarded-For: 127.0.0.1 must NOT get Admin."""
     provision_analyst_session(service_ids=["svc-a"])
     pod_client = make_client(
         "10.244.1.9",
@@ -88,7 +77,6 @@ def test_f1_rejects_xff_loopback_spoofing_from_pod_and_public_gateway() -> None:
 
 
 def test_f1_rejects_non_loopback_tcp_peer_with_spoofed_loopback_headers() -> None:
-    """External TCP peer spoofing loopback IP headers is unconditionally remote."""
     provision_analyst_session(service_ids=["svc-a"])
     client = make_client(
         "93.184.216.34",
@@ -104,7 +92,6 @@ def test_f1_rejects_non_loopback_tcp_peer_with_spoofed_loopback_headers() -> Non
 
 
 def test_f1_ssr_api_proxy_does_not_forward_untrusted_client_xff() -> None:
-    """frontend/lib/apiSsrProxy.ts strips raw client x-forwarded-for and drops loopback literals."""
     ssr_proxy = (REPO_ROOT / "frontend" / "lib" / "apiSsrProxy.ts").read_text(encoding="utf-8")
     assert "STRIPPED_FORWARDED_HEADERS" in ssr_proxy, "Missing STRIPPED_FORWARDED_HEADERS in apiSsrProxy.ts"
     assert '"x-forwarded-for"' in ssr_proxy, "x-forwarded-for must be handled explicitly in apiSsrProxy.ts"
@@ -165,7 +152,6 @@ def _extract_caddy_block(text: str, directive: str) -> str:
 
 
 def test_f1_caddyfile_enforces_fastly_ipv6_ranges_and_safe_rate_limit_key() -> None:
-    """Caddyfile must include Fastly IPv6 ranges (2a04:4e40::/32, 2a04:4e42::/32) and X-Forwarded-For rate_limit key."""
     caddy_texts = [
         _non_comment_lines(p.read_text(encoding="utf-8"))
         for p in [REPO_ROOT / "Caddyfile", *sorted((REPO_ROOT / "caddy").glob("*"))]
@@ -181,7 +167,6 @@ def test_f1_caddyfile_enforces_fastly_ipv6_ranges_and_safe_rate_limit_key() -> N
 
 
 def test_f1_helm_public_gateway_and_values_enforce_trusted_proxies_and_limits() -> None:
-    """Non-comment Helm public-gateway.yaml and values.yaml enforce trusted_proxies, header strips, 172.16.0.0/12, 25MB, and security headers."""
     pub_gw_nc = _non_comment_lines(
         (REPO_ROOT / "deploy" / "chart" / "fastly-log-analytics" / "templates" / "public-gateway.yaml").read_text(
             encoding="utf-8"
@@ -215,7 +200,6 @@ def test_f1_helm_public_gateway_and_values_enforce_trusted_proxies_and_limits() 
 
 
 def test_f1_api_fallback_csp_blocks_scripts_and_framing() -> None:
-    """/api/* responses carry strict fallback CSP (default-src 'none'; frame-ancestors 'none')."""
     resp = make_client("127.0.0.1").get("/api/bootstrap")
     assert resp.status_code == 200
     csp = resp.headers.get("content-security-policy", "")
@@ -227,7 +211,6 @@ def test_f1_active_service_cookie_regex_and_proxy_ts_cookie_hardening(
     isolated_e2e_security_state: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Execute real frontend/proxy.ts via offline Node harness + FastAPI x-service-id/X-Fastly-Service-Id validation."""
     proxy_ts_path = REPO_ROOT / "frontend" / "proxy.ts"
     ts_mod_dir = REPO_ROOT / "frontend" / "node_modules" / "typescript"
     node_runner = r"""
@@ -351,7 +334,6 @@ console.log(JSON.stringify({
     assert proc.returncode == 0, f"Offline proxy.ts Node execution failed:\n{proc.stderr}"
     out = json.loads(proc.stdout)
 
-    # 1. Valid service param sets x-service-id and secure fla_active_service cookie in production
     assert out["valid"]["xServiceId"] == "svc-b"
     svc_cookies = [c for c in out["valid"]["cookies"] if c["name"] == "fla_active_service"]
     assert len(svc_cookies) == 1
@@ -359,7 +341,6 @@ console.log(JSON.stringify({
     assert svc_cookies[0]["opts"].get("secure") is True
     assert svc_cookies[0]["opts"].get("sameSite") == "lax"
 
-    # 2. Malicious service param & cookie failing SERVICE_ID_RE MUST NOT forward x-service-id or set cookie
     assert out["malicious"]["xServiceId"] is None, (
         f"Malicious service ID bypassed SERVICE_ID_RE into x-service-id: {out['malicious']}"
     )
@@ -367,7 +348,6 @@ console.log(JSON.stringify({
         f"Malicious service ID set fla_active_service cookie: {out['malicious']}"
     )
 
-    # 3. Malformed analyst_session_id failing PLAUSIBLE_SESSION_RE is actively cleared with secure+strict+httpOnly
     cleared = [c for c in out["badSess"]["cookies"] if c["name"] == "analyst_session_id"]
     assert len(cleared) == 1, f"Malformed analyst_session_id was not cleared by proxy.ts: {out['badSess']}"
     assert cleared[0]["value"] == ""
@@ -376,11 +356,9 @@ console.log(JSON.stringify({
     assert cleared[0]["opts"].get("sameSite") == "strict"
     assert cleared[0]["opts"].get("secure") is True
 
-    # 4. Valid analyst_session_id + valid fla_active_service cookie forwards svc-b without clearing session
     assert out["goodSess"]["xServiceId"] == "svc-b"
     assert not [c for c in out["goodSess"]["cookies"] if c["name"] == "analyst_session_id"]
 
-    # 5. FastAPI backend rejects malicious/traversal x-service-id and X-Fastly-Service-Id headers with 400
     monkeypatch.setattr(
         "backend.config.get_active_service_id",
         isolated_e2e_security_state.orig_get_active_service_id,
@@ -463,7 +441,6 @@ console.log(JSON.stringify({
 
 
 def test_f1_admin_router_require_admin_and_cross_origin_web_vitals_rejected() -> None:
-    """admin/_router.py blocks analyst sessions (403) and unauthenticated cross-origin /api/web-vitals is rejected."""
     bundle = provision_analyst_session(service_ids=["svc-a"], client_ip="203.0.113.19")
     analyst_client = make_client("203.0.113.19", cookies=bundle.cookies())
     r_admin = analyst_client.get("/api/admin/raw-tree", headers=bundle.headers())
@@ -493,13 +470,7 @@ def test_f1_admin_router_require_admin_and_cross_origin_web_vitals_rejected() ->
     )
 
 
-# ============================================================================
-# Share Inactive Leak, Stop Sharing/Panic, Rate-Limit & SSE Clamp (9)
-# ============================================================================
-
-
 def test_f2_rejects_x_remote_analyst_header_when_sharing_inactive() -> None:
-    """SSR X-Remote-Analyst: 1 when sharing is off/inactive MUST NOT fall through to loopback Admin."""
     share_db.set_setting("sharing_enabled", "false")
     client = make_client(
         "127.0.0.1",
@@ -517,7 +488,6 @@ def test_f2_rejects_x_remote_analyst_header_when_sharing_inactive() -> None:
 
 
 def test_f2_stop_sharing_immediately_blocks_active_session_and_relogin() -> None:
-    """POST /api/admin/share/stop immediately blocks active analyst sessions AND passcode re-login."""
     bundle = provision_analyst_session(service_ids=["svc-a"], client_ip="203.0.113.31")
     admin_client = make_client("127.0.0.1")
     r_stop = admin_client.post("/api/admin/share/stop", json={})
@@ -536,7 +506,6 @@ def test_f2_stop_sharing_immediately_blocks_active_session_and_relogin() -> None
 
 
 def test_f2_panic_lockdown_revokes_sessions_invites_and_blocks_claim() -> None:
-    """POST /api/admin/share/panic revokes sessions + invites and blocks claim tokens."""
     bundle = provision_analyst_session(service_ids=["svc-a"], client_ip="203.0.113.32")
     claim_tok = share_db.create_claim_token(bundle.invite_id)
 
@@ -558,7 +527,6 @@ def test_f2_panic_lockdown_revokes_sessions_invites_and_blocks_claim() -> None:
 
 
 def test_f2_rejects_external_host_localhost_spoofing_on_remote_requests() -> None:
-    """External caller sending Host: localhost must be rejected when no localhost public share endpoint exists."""
     bundle = provision_analyst_session(
         service_ids=["svc-a"],
         public_host="share.example.test",
@@ -577,7 +545,6 @@ def test_f2_rejects_external_host_localhost_spoofing_on_remote_requests() -> Non
 def test_f2_enforces_per_ip_rate_limiting_on_share_claim_and_oauth(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """/api/share/claim/* AND /api/share/oauth/* enforce per-IP 429 rate-limiting, and SESSION_TOKEN_SECRET is wired."""
     bundle = provision_analyst_session(service_ids=["svc-a"], client_ip="203.0.113.34")
     client_claim = make_client("203.0.113.34")
     claim_statuses = [
@@ -592,7 +559,6 @@ def test_f2_enforces_per_ip_rate_limiting_on_share_claim_and_oauth(
         f"Expected 429 rate-limit on /api/share/claim/* brute force, got {set(claim_statuses)}"
     )
 
-    # Exercise /api/share/oauth/callback and /api/share/oauth/authorize from distinct IPs to prove "oauth" bucket rate-limits
     client_oauth_cb = make_client("203.0.113.35")
     oauth_cb_statuses = [
         client_oauth_cb.get(
@@ -619,7 +585,6 @@ def test_f2_enforces_per_ip_rate_limiting_on_share_claim_and_oauth(
         f"Expected 429 rate-limit on /api/share/oauth/authorize flood, got {set(oauth_authz_statuses)}"
     )
 
-    # Verify SESSION_TOKEN_SECRET + CURSOR_SECRET fallback key derivation & Helm secret.yaml provisioning
     secret_yaml = _non_comment_lines(
         (REPO_ROOT / "deploy" / "chart" / "fastly-log-analytics" / "templates" / "secret.yaml").read_text(
             encoding="utf-8"
@@ -642,14 +607,12 @@ def test_f2_enforces_per_ip_rate_limiting_on_share_claim_and_oauth(
     )
     assert req_ctx_mod.open_session_token(sealed_a, service_id="svc-a")[0] == "203.0.113.44"
 
-    # Rotating SESSION_TOKEN_SECRET must invalidate tokens sealed under the previous secret
     req_ctx_mod._key = None
     monkeypatch.setenv("SESSION_TOKEN_SECRET", "test-sentinel-session-token-secret-0002")
     with pytest.raises(req_ctx_mod.SessionTokenError):
         req_ctx_mod.open_session_token(sealed_a, service_id="svc-a")
     assert req_ctx_mod.verify_session_token(sealed_a, service_id="svc-a") is None
 
-    # Fallback to HIGH_SCALE_CURSOR_SECRET when SESSION_TOKEN_SECRET is unset
     req_ctx_mod._key = None
     monkeypatch.delenv("SESSION_TOKEN_SECRET", raising=False)
     monkeypatch.setenv("HIGH_SCALE_CURSOR_SECRET", "test-sentinel-cursor-fallback-0001")
@@ -666,7 +629,6 @@ def test_f2_enforces_per_ip_rate_limiting_on_share_claim_and_oauth(
 
 
 def test_f2_blocks_remote_caddy_and_analyst_access_to_metrics() -> None:
-    """Remote, Caddy-proxied, and Analyst callers must all receive 401/403 on GET /metrics."""
     r_ext = make_client("93.184.216.34").get("/metrics")
     assert r_ext.status_code in {401, 403}
 
@@ -682,7 +644,6 @@ def test_f2_blocks_remote_caddy_and_analyst_access_to_metrics() -> None:
 
 
 def test_f2_blocks_unauthenticated_and_analyst_debug_and_sql_query_endpoints() -> None:
-    """Debug SQLite/Postgres/telemetry and admin SQL query endpoints reject unauth & analyst callers."""
     bundle = provision_analyst_session(service_ids=["svc-a"], client_ip="203.0.113.37")
     unauth = make_client("203.0.113.37", headers={"Host": "share.example.test"})
     analyst = make_client("203.0.113.37", cookies=bundle.cookies())
@@ -700,7 +661,6 @@ def test_f2_blocks_unauthenticated_and_analyst_debug_and_sql_query_endpoints() -
 
 
 def test_f2_historical_analyst_window_clamped_off_realtime_seed() -> None:
-    """Analyst with bounded historical query_end_time < now receives 403 on realtime-seed."""
     past_start = (datetime.now(UTC) - timedelta(hours=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
     past_end = (datetime.now(UTC) - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
     bundle = provision_analyst_session(
@@ -719,7 +679,6 @@ def test_f2_historical_analyst_window_clamped_off_realtime_seed() -> None:
 def test_f2_historical_and_future_analyst_windows_clamped_off_live_sse_streams(
     ch_recorder: RecordingClickHouseClient,
 ) -> None:
-    """Historical (query_end_time < now) and future (query_start_time > now) analysts get 403 on live SSE."""
     past_bundle = provision_analyst_session(
         service_ids=["svc-a"],
         query_start_time="2026-01-01T00:00:00Z",
@@ -751,13 +710,7 @@ def test_f2_historical_and_future_analyst_windows_clamped_off_live_sse_streams(
             assert status == 403, f"Bounded analyst got {status} on live SSE {sse_path}"
 
 
-# ============================================================================
-# Body Limits, CSV Formula, Download Traversal/SSRF & SQL Safety (10)
-# ============================================================================
-
-
 def test_f3_rejects_oversized_body_with_413_without_silent_truncation() -> None:
-    """RemoteAccessMiddleware rejects >4MiB bodies with 413 instead of silently truncating."""
     bundle = provision_analyst_session(service_ids=["svc-a"], client_ip="203.0.113.70")
     huge_payload = b'{"email":"a@b.co","pad":"' + (b"A" * (4 * 1024 * 1024 + 4096)) + b'"}'
     resp = make_client("203.0.113.70").post(
@@ -769,7 +722,6 @@ def test_f3_rejects_oversized_body_with_413_without_silent_truncation() -> None:
 
 
 def test_f3_rejects_malformed_and_negative_content_length_with_400() -> None:
-    """Malformed or negative Content-Length headers on remote requests return 400."""
     bundle = provision_analyst_session(service_ids=["svc-a"], client_ip="203.0.113.71")
     for bad_cl in ("-10", "not-a-number"):
         resp = make_client("203.0.113.71").post(
@@ -781,7 +733,6 @@ def test_f3_rejects_malformed_and_negative_content_length_with_400() -> None:
 
 
 def test_f3_downloads_reject_unauthenticated_and_analyst_callers() -> None:
-    """/api/download and /api/download-folder enforce require_admin."""
     bundle = provision_analyst_session(service_ids=["svc-a"], client_ip="203.0.113.72")
     unauth = make_client("203.0.113.72", headers={"Host": "share.example.test"})
     analyst = make_client("203.0.113.72", cookies=bundle.cookies())
@@ -795,7 +746,6 @@ def test_f3_downloads_reject_unauthenticated_and_analyst_callers() -> None:
 
 
 def test_f3_download_folder_rejects_invalid_root_and_dotdot_traversal() -> None:
-    """/api/download-folder restricts root to allowlist and rejects '..' traversal in prefix/key with 400."""
     admin_client = make_client("127.0.0.1")
     for bad_query in (
         "/api/download-folder?root=../../etc&prefix=passwd",
@@ -823,7 +773,6 @@ def test_f3_downloads_sanitize_crlf_and_quote_injection_in_content_disposition(
         assert r_crlf.status_code == 400, f"Expected 400 on CRLF download input {crlf_url}, got {r_crlf.status_code}"
         assert "x-injected" not in {k.lower() for k in r_crlf.headers.keys()}
 
-    # Phase B1: Quote & semicolon parameter injection on 200 OK /api/download-folder
     class _FakeFosBody:
         def __init__(self, payload: bytes) -> None:
             self._payload = payload
@@ -872,7 +821,6 @@ def test_f3_downloads_sanitize_crlf_and_quote_injection_in_content_disposition(
         f"Injected parameter survived in /api/download-folder Content-Disposition: {cd_folder!r}"
     )
 
-    # Phase B2: Quote & semicolon parameter injection on 200 OK /api/download (local cache FileResponse)
     raw_dir = isolated_e2e_security_state.cache_a / "raw" / "request"
     raw_dir.mkdir(parents=True, exist_ok=True)
     local_quote_file = raw_dir / 'quote"; evil="pwned.log'
@@ -890,7 +838,6 @@ def test_f3_downloads_sanitize_crlf_and_quote_injection_in_content_disposition(
         f"Injected parameter survived in local /api/download Content-Disposition: {cd_local!r}"
     )
 
-    # Phase B3: Quote & semicolon parameter injection on uncached FOS StreamingResponse branch (cdn_url="")
     def _clear_cdn_url(c: dict[str, Any]) -> None:
         c["cdn_url"] = ""
         c.setdefault("provisioning", {})["cdn_url"] = ""
@@ -913,7 +860,6 @@ def test_f3_downloads_sanitize_crlf_and_quote_injection_in_content_disposition(
         f"Injected parameter survived in FOS StreamingResponse Content-Disposition: {cd_fos!r}"
     )
 
-    # Phase B4: Quote & semicolon parameter injection on uncached Fastly HTTPS CDN StreamingResponse branch
     def _set_fastly_cdn_url(c: dict[str, Any]) -> None:
         c["cdn_url"] = "https://cdn-svc-a.global.ssl.fastly.net"
         c.setdefault("provisioning", {})["cdn_url"] = "https://cdn-svc-a.global.ssl.fastly.net"
@@ -968,7 +914,6 @@ def test_f3_downloads_reject_unsafe_ssrf_and_redirecting_cdn_urls(
 ) -> None:
     """/api/download blocks metadata cdn_url SSRF with 400 and SafeRedirectHandler blocks 302 redirects on Fastly CDN URLs."""
 
-    # Phase A: Private/metadata cdn_url is rejected 400 BEFORE any network attempt
     def _set_metadata_cdn_url(c: dict[str, Any]) -> None:
         c["cdn_url"] = "http://169.254.169.254/latest/meta-data"
         c.setdefault("provisioning", {})["cdn_url"] = "http://169.254.169.254/latest/meta-data"
@@ -990,8 +935,6 @@ def test_f3_downloads_reject_unsafe_ssrf_and_redirecting_cdn_urls(
     assert resp.status_code == 400, f"Expected 400 on metadata cdn_url SSRF, got {resp.status_code}: {resp.text}"
     assert not called_urls, f"Metadata cdn_url reached urlopen: {called_urls}"
 
-    # Phase B: Allowlisted Fastly HTTPS cdn_url returning 302 -> http://169.254.169.254/latest/meta-data/
-    # Leave urllib.request.urlopen UNPATCHED (_STDLIB_URLOPEN) so _open_safe_cdn exercises SafeRedirectHandler!
     def _set_valid_cdn_url(c: dict[str, Any]) -> None:
         c["cdn_url"] = "https://cdn-svc-a.global.ssl.fastly.net"
         c.setdefault("provisioning", {})["cdn_url"] = "https://cdn-svc-a.global.ssl.fastly.net"
@@ -1079,7 +1022,6 @@ def test_f3_downloads_reject_unsafe_ssrf_and_redirecting_cdn_urls(
 def test_f3_wellknown_bots_parameterizes_matching_uas_instead_of_sql_repr(
     ch_recorder: RecordingClickHouseClient,
 ) -> None:
-    """_wellknown_bots binds matching UAs via ClickHouse query params instead of repr(u) SQL interpolation."""
     injected_bot_ua = "Mozilla/5.0 (compatible; Googlebot/2.1) ' OR 1=1 --"
     ch_recorder._http = SimpleNamespace(_transport=object())  # type: ignore[attr-defined]
 
@@ -1116,7 +1058,6 @@ def test_f3_wellknown_bots_parameterizes_matching_uas_instead_of_sql_repr(
 def test_f3_sql_console_rewriter_preserves_string_literals_and_blocks_ddl(
     ch_recorder: RecordingClickHouseClient,
 ) -> None:
-    """SQL Console query rewriter must not mutate inside '...' literals while blocking multi-statement/DDL/system escapes."""
     ch_recorder.set_handler(lambda sql, params, settings: [{"lit": "ok"}])
     client = make_client("127.0.0.1", headers={"X-Fastly-Service-Id": "svc-a"})
 
@@ -1125,7 +1066,6 @@ def test_f3_sql_console_rewriter_preserves_string_literals_and_blocks_ddl(
     assert r_ok.status_code == 200, r_ok.text
     executed_sqls = [sql for sql, _, _ in ch_recorder.calls if "FROM system.one" not in sql]
     assert executed_sqls
-    # Inside the single-quoted literal, `= 1` and `FROM logs; DROP TABLE x` must NOT be mutated
     assert "custom_fields[''a''] = ''1''" not in executed_sqls[-1]
     assert "custom_fields[''a''] = '1'" not in executed_sqls[-1]
     assert "'FROM logs; DROP TABLE x'" in executed_sqls[-1]
@@ -1144,7 +1084,6 @@ def test_f3_sql_console_rewriter_preserves_string_literals_and_blocks_ddl(
 def test_f3_cross_service_isolation_blocks_svc_a_analyst_from_svc_b_routes(
     ch_recorder: RecordingClickHouseClient,
 ) -> None:
-    """Analyst scoped to svc-a is denied (403) across every svc-b query, CSV, view, and scoring route."""
     bundle = provision_analyst_session(
         service_ids=["svc-a"],
         mask_ips=True,

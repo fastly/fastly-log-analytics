@@ -1344,9 +1344,8 @@ fn retention_settings_patch_validates_and_records_a_service_audit_event() {
         .contains("config.updated"));
 }
 
-/// Pins the KV billing shape of a steady-state idle tick: the cost analysis in
-/// `docs/investigations/2026-11-02-compute-cost-optimization.md` rests on reads dominating
-/// writes, and on the reported `kv_ops` exceeding the ops actually performed.
+/// Pins the KV billing shape of a steady-state idle tick: reads must dominate writes,
+/// and reported `kv_ops` must stay an upper bound on actual KV operations performed.
 #[test]
 fn an_idle_tick_is_read_dominated_and_over_reports_its_kv_ops() {
     use fastly_log_analytics::{shell::Shell, state::MemoryStore};

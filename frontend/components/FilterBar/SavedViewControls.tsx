@@ -78,7 +78,6 @@ export function applySavedViewToStore(
   const store = liveState ?? fallbackStore
   if (!store) return false
 
-  // Edge-only toggle — flip if it differs from current.
   if (extras?.edgeOnly != null && extras.edgeOnly !== store.edgeOnly) store.toggleEdgeOnly()
 
   // Compare-mode toggle + range MUST run BEFORE setRelativeRange / setRange

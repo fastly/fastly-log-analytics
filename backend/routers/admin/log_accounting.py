@@ -68,7 +68,6 @@ def _swr_fetch[T](
     label: str,
     cache_if: Callable[[T], bool] = lambda _v: True,
 ) -> T:
-    """Singleflight + stale-while-revalidate wrapper around an ``SWRTTLCache``."""
     cached = cache.get(key)
     if cached is not None:
         return None if cached is _NONE_SENTINEL else cached  # type: ignore[return-value]
@@ -87,7 +86,7 @@ def _swr_fetch[T](
                     fresh = fn()
                     if cache_if(fresh):
                         cache[key] = _NONE_SENTINEL if fresh is None else fresh
-                except Exception:  # pragma: no cover - defensive
+                except Exception:  # pragma: no cover
                     logger.debug("[log-accounting] background %s refresh failed for %s", label, key, exc_info=True)
                 finally:
                     try:
@@ -125,7 +124,6 @@ def _swr_fetch[T](
 def _fetch_fastly_request_counts(
     logging_svc_id: str, api_key: str, from_ts: int, to_ts: int, by: str, edge_only: bool = False
 ) -> dict[str, int]:
-    """Return bucket_iso → Fastly ``requests`` (or ``edge_requests`` if edge_only) count."""
     from backend.core.fastly.client import StatsResponse, fastly_platform_metrics
 
     cache_key = (logging_svc_id, from_ts, to_ts, by, edge_only)

@@ -316,7 +316,6 @@ export function loadDraft(): WizardDraft | null {
       try {
         ls.removeItem(WIZARD_DRAFT_KEY)
       } catch {
-        /* ignore */
       }
       return null
     }
@@ -349,7 +348,6 @@ export function clearDraft(): void {
     try {
       ls.removeItem(WIZARD_DRAFT_KEY)
     } catch {
-      /* ignore */
     }
   }
 }

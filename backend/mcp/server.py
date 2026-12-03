@@ -190,10 +190,9 @@ def paginate_items_80kib(
     if offset >= len(items):
         return [], None
 
-    # Account for outer envelope wrapper overhead
     budget = max(1024, max_bytes - 512)
     encoded_items: list[Any] = []
-    current_bytes = 2  # "[]"
+    current_bytes = 2
     for i, item in enumerate(items[offset:]):
         item_bytes = len(json.dumps(item, default=str).encode("utf-8")) + 1
         if current_bytes + item_bytes > budget and encoded_items:

@@ -2710,7 +2710,6 @@ fn cleanup_scoring_state_step(
         }
     }
 
-    // Delete processed/scoring/* in FOS on teardown, or on disable when delete_matrices is true.
     if job.kind == "scoring_teardown"
         || job.kind == "scoring_disable" && job.delete_matrices
         || job.kind == "teardown"

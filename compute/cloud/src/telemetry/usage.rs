@@ -536,8 +536,6 @@ pub fn sum_stats_field(
 
 pub type StatsBuckets = (f64, Option<u64>, Option<u64>, Vec<Value>);
 
-/// Writes one app or worker service's Stats API `field` onto `service`: its total, the hours
-/// covered and, for the fields the cost page charts, the hourly buckets.
 /// The session-scoring Compute service of the installed service, when scoring is enabled. It is a
 /// separate Fastly service, so its requests, vCPU and matrix KV reads are billed on their own.
 #[cfg(target_arch = "wasm32")]

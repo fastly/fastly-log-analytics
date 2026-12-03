@@ -1,5 +1,3 @@
-"""Unit tests for core models, session tokens, CID salts, locks, reset, dir stats, custom fields, and VCL."""
-
 from __future__ import annotations
 
 import ast
@@ -66,7 +64,6 @@ from tests._helpers import _run_barrier_threads
 from tests.conftest import MOCK_SERVICE_ID
 
 
-# ── Merged from tests/core/test_common_models.py ──
 def test_build_where_clause_basic_and_modes():
     start, end = "2024-01-01T00:00:00Z", "2024-01-02T00:00:00Z"
     params, sql = build_where_clause(start, end, {}, inline_params=False, partition_pruning=True)
@@ -158,7 +155,6 @@ class TestClampToFloatPreservesSubMinuteValues:
         assert isinstance(m.v, float) and 0 < m.v < 1 and abs(m.v - 1.0 / 60.0) < 1e-9
 
 
-# ── Merged from tests/core/test_cid_salt.py ──
 HEX64 = re.compile(r"[0-9a-f]{64}")
 
 
@@ -346,7 +342,6 @@ def test_services_router_does_not_mint_its_own_salt():
     assert minted == [] and "ensure_cid_salt" in src
 
 
-# ── Merged from tests/core/test_ttl_cache_migration.py ──
 @pytest.fixture
 def _drain_caches():
     CacheRegistry.clear_all()
@@ -374,7 +369,6 @@ def test_storage_stats_cache_hit_force_and_invalidate():
         assert opener.call_count == 3
 
 
-# ── Merged from tests/core/test_config_lock_hygiene.py ──
 SID = "svc-lock"
 
 
@@ -582,9 +576,6 @@ def test_save_config_cannot_rotate_the_salt():
     before = _salt()
     svcconfig.save_config(SID, {"service_id": SID, "rum": {"cid_salt": "attacker-chosen-salt-value"}})
     assert _salt() == before
-
-
-# ── Merged from tests/core/test_reset.py ──
 
 
 def _save_config(**cron_sync_overrides):
@@ -866,9 +857,6 @@ def test_clickhouse_purge_failure_propagates_instead_of_emitting_done(monkeypatc
     assert all(ev.get("type") != "done" for ev in events)
 
 
-# ── Merged from tests/services/test_service_manager.py ──
-
-
 def _wait_for(condition_fn, timeout: float = 2.0, interval: float = 0.01) -> bool:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -1013,10 +1001,6 @@ def test_get_dir_stats_recovers_from_thread_start_failure_and_invariants(tmp_pat
     assert not hasattr(sm, "_bust_dir_stats_cache")
 
 
-# ── Merged from tests/core/test_custom_fields.py ──
-
-
-# ── Custom-field byte budgets & validator ──
 _CFG = {
     "groups": ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "L", "M"],
     "custom_fields": get_cmcd_fields(True) + [dict(c) for c in _SCORING_CUSTOM_FIELDS],
@@ -1132,7 +1116,6 @@ def test_bytes_estimate_within_range_passes(n: int):
     assert not [e for e in errors if "bytes_estimate" in e and not e.startswith("WARN:")]
 
 
-# ── Cross-service isolation ──
 @pytest.fixture
 def app():
     a = FastAPI()
@@ -1257,9 +1240,6 @@ def test_disable_does_not_affect_other_enabled_fields():
     )
     hints = get_ingest_type_hints(cfg)
     assert hints["keep_me"] == "DOUBLE" and hints["also_keep"] == "VARCHAR" and "drop_me" not in hints
-
-
-# ── Merged from tests/core/test_log_fields.py ──
 
 
 def test_generate_log_format_and_field_overrides_and_default_off():
@@ -1420,9 +1400,6 @@ def test_validate_custom_field_rules(overrides, existing, expected_substr):
     assert any(expected_substr in e for e in errors), f"Expected {expected_substr!r} in {errors}"
 
 
-# ── Merged from tests/core/test_log_line_budget.py ──
-
-
 def _make_custom_fields(count: int, bytes_each: int) -> list[dict]:
     return [
         {
@@ -1504,7 +1481,6 @@ def test_log_fields_endpoints_surface_warning_and_noop():
     )
 
 
-# ── Merged from tests/core/test_sql_ident.py ──
 BACKEND = pathlib.Path(__file__).resolve().parents[2] / "backend"
 
 
@@ -1535,7 +1511,6 @@ def test_rejects_non_strings_and_error_message_shape() -> None:
 
 
 def test_bare_identifier_regex_has_one_owner() -> None:
-    """No module besides sql_ident may declare the bare-identifier regex literal."""
     needles = ("[A-Za-z_][A-Za-z0-9_]*",)
     offenders = []
     for path in BACKEND.rglob("*.py"):
@@ -1550,7 +1525,6 @@ def test_bare_identifier_regex_has_one_owner() -> None:
 
 
 def test_rum_custom_fields_budget_allocation_no_zero_clamping_and_char_caps() -> None:
-    """Verify _RUM_CUSTOM_FIELDS has no field clamped to 0 and preserves required char caps."""
     from backend.provision.fastly_api import load_log_format
     from backend.provision.rum_orchestrator import _RUM_CUSTOM_FIELDS
 

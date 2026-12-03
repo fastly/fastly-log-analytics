@@ -1,13 +1,12 @@
-//! Per-window summary Parquet, written by the ingest worker next to each window file.
+//! Per-window summary Parquet (106 columns), written by the ingest worker next to each window file.
 //!
-//! One long-format file per window, rows tagged by `bundle`. Shapes and definitions mirror the
-//! fla v3 hourly rollups (`backend/core/rollups/` at 2c75f058): `time_series`, `overview`,
-//! `all_fields` (+ `field_totals`), `all_fields_ip` (only for [`IP_SKETCH_FIELDS`]), `sessions` and additive `dims`, plus the
-//! Cloud-only `transport`, `origin`, `urls` and `quality` groups and `series5` `origin` and
-//! `city` fields (/network transport, quality and map, /origin and /performance rankings), which
-//! always write their `dim_totals` rows as a presence mark. Every
-//! value is an additive sum or count, a min/max, a histogram or an HLL sketch, so windows merge
-//! into hours and days.
+//! One long-format file per window, rows tagged by `bundle`: `time_series`, `overview`,
+//! `all_fields` (+ `field_totals`), `all_fields_ip` (only for [`IP_SKETCH_FIELDS`]), `sessions`,
+//! `dims`, `series5`, `series1`, `bins`, `assets`, `asset_urls`, `transport`, `origin`, `urls`,
+//! `quality`, /security and /fastly-value (`header_ip`, `bot_ua`, `tls_fp`, `value`, `proxy`),
+//! /insights and /shielding (`ins_url`, `ins_ip`, `ins_lat`, `ins_asn`, `shield_routes`),
+//! `filtered_rollups` (`FilterSlices`), and `sample`. Post-v3 groups write `dim_totals` presence
+//! marks, and every metric is an additive sum/count, min/max, histogram, or HLL/ULL sketch.
 
 use super::convert::{self, FastMap};
 use super::hist::{self, Hist};
@@ -70,8 +69,8 @@ pub const SERIES_STEP_MS: i64 = 300_000;
 pub const MINUTE_MS: i64 = 60_000;
 pub use super::hll::{P as HLL_P, VERSION as HLL_VERSION};
 
-/// Dashboard card fields (`web/lib/dashboard/cards.ts` CARD_FIELDS) plus origin fields and the
-/// fla virtual field `waf_sig_ind`.
+/// Dashboard card fields (`frontend/lib/cloud-engine/dashboard/summaries.ts` `CARD_FIELDS`) plus
+/// origin fields and the virtual field `waf_sig_ind`.
 pub const FIELDS: &[&str] = &[
     "ip",
     "asn",
@@ -1723,8 +1722,8 @@ impl Origin {
     }
 }
 
-/// A `urls` row: per URL or ASN, origin latency for /origin's slow URLs and elapsed time for
-/// /performance's rankings.
+/// A `urls` row: per URL, ASN, or `ttl_bucket`, tracking origin latency for /origin's slow URLs
+/// and elapsed time for /performance's rankings.
 #[derive(Default)]
 struct UrlAgg {
     requests: i64,
@@ -2159,7 +2158,6 @@ pub fn ref_stem(ip: Option<&str>, ua: Option<&str>, referer: Option<&str>) -> Op
     (!stem.is_empty()).then_some(stem)
 }
 
-/// The live rows of one batch with a [`ref_stem`], and their stems.
 fn ref_stems(r: &Rows) -> Vec<(usize, String)> {
     let referer = &r.net.referer;
     r.live()
@@ -2228,12 +2226,10 @@ struct FieldAgg {
     slices: Vec<(u32, i64)>,
 }
 
-/// A slice of pivot `pivot` with value index `slot`.
 fn slice_id(pivot: usize, slot: u16) -> u32 {
     ((pivot as u32) << 16) | u32::from(slot)
 }
 
-/// The row's slot in each pivot.
 type RowSlots = [u16; PIVOT_FIELDS.len()];
 
 #[inline]
@@ -2395,9 +2391,9 @@ fn series_row<'b>(out: &mut Out, bucket: i64, field: &str, value: &str, s: &Seri
 /// `(sample_key, timestamp, batch, row)` of a `sample` row.
 type SampleAt = (i64, i64, usize, usize);
 
-/// The v3 rows (`dims`, `series5`, `bins`, `assets`, `transport`, `origin`, `urls`, `quality`
-/// and their `dim_totals`) in one pass over the rows, which also picks the `sample` rows, returned
-/// in order for [`write_sample`] to write after the other groups.
+/// The v3 rows (`dims`, `series5`, `series1`, `bins`, `assets`, `asset_urls`, `transport`,
+/// `origin`, `urls`, `quality`, `filtered_rollups`, and their `dim_totals`) in one pass over the
+/// rows, returning `sample` rows in order for [`write_sample`].
 fn write_v3<'a>(
     rows: &[Rows<'a>],
     bucket: i64,
@@ -3507,7 +3503,7 @@ struct InsIpHistAgg {
     hist: Hist,
 }
 
-/// The /insights baseline rows (`ins_url` and `ins_ip`), in [`GROUPS`] order.
+/// The /insights and /shielding URL/IP/route rows (`ins_url`, `ins_ip`, and `shield_routes`), in [`GROUPS`] order.
 fn write_insights(rows: &[Rows], bucket: i64, out: &mut Out) {
     let mut ins_urls: FastMap<Cow<str>, InsUrlAgg> = FastMap::default();
     let mut ins_ips: FastMap<Cow<str>, InsIpAgg> = FastMap::default();
@@ -3809,8 +3805,8 @@ struct InsAsnAgg {
     hosting: i64,
 }
 
-/// The /insights latency and ASN hosting baseline rows (`ins_lat` and `ins_asn`), appended after
-/// `asset_urls` in [`GROUPS`] order.
+/// The /insights latency, delivery, ASN hosting, and content-type rows (`ins_lat` over `city`,
+/// `pop`, `metro_dr`, `asn_metro` and `ins_asn` over `asn`, `c_type_mix`), in [`GROUPS`] order.
 fn write_insights_lat_asn(rows: &[Rows], bucket: i64, out: &mut Out) {
     let mut cities: FastMap<(&str, Option<&str>, Option<&str>), InsLatAgg> = FastMap::default();
     let mut pops: FastMap<Cow<str>, InsLatAgg> = FastMap::default();

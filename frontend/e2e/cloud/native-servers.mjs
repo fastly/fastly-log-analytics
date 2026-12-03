@@ -17,14 +17,12 @@ process.env.FLP_TEST_FRONT_KEY = frontKey;
 process.env.FLP_TEST_SETUP_CODE = setupCode;
 
 const tlsPort = Number(process.env.FLP_E2E_NATIVE_TLS_PORT || "8443");
-const missingTlsPort = tlsPort + 1; // 8444 by default
+const missingTlsPort = tlsPort + 1;
 const backendPort = Number(process.env.FLP_E2E_NATIVE_BACKEND_PORT || "8787");
 
 import { existsSync } from "node:fs";
 
 const buildOnly = process.argv.includes("--build-only");
-// Acceptance must exercise this checkout, not a possibly stale release export.
-// Callers may explicitly provide a prepared export for focused runtime checks.
 const webOut = process.env.FLP_WEB_OUT
   ? resolve(process.env.FLP_WEB_OUT)
   : resolve(repoRoot, "target/cloud-e2e/web-out");
@@ -74,7 +72,6 @@ for (const [command, args, opts] of buildSteps) {
     throw new Error(`${command} failed (${result.status})`);
 }
 
-// Do the cold Next/Rust build before Playwright's bounded readiness wait.
 if (buildOnly) process.exit(0);
 
 const children = new Set();

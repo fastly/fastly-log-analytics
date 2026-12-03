@@ -1,5 +1,3 @@
-"""Enabled log fields are resolved when a config is saved and read back without resolving again."""
-
 from backend import config as svcconfig
 from backend.core import catalog
 

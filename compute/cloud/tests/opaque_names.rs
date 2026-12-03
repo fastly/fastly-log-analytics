@@ -766,7 +766,6 @@ fn public_and_non_admin_endpoints_never_leak_bucket_or_internal_domains() {
 
     let shell = Shell::new(&platform, &store, &[]);
 
-    // 1. Unauthenticated / public endpoints via Shell::handle
     for (method, path) in [
         ("GET", "/api/health"),
         ("GET", "/share-login"),
@@ -803,7 +802,6 @@ fn public_and_non_admin_endpoints_never_leak_bucket_or_internal_domains() {
         }
     }
 
-    // 2. Non-admin (analyst) /api/services and /api/bootstrap responses via Shell::handle
     for path in ["/api/services", "/api/bootstrap"] {
         let mut headers = BTreeMap::new();
         headers.insert("x-flp-front-key".into(), "fixture-front-key".into());

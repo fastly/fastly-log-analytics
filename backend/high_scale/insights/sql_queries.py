@@ -16,7 +16,6 @@ from backend.repositories.insights.shaping import NEW_PROBES
 from backend.repositories.insights.shaping import fingerprint_column as _fingerprint_column
 from backend.utils.date_utils import to_utc_epoch_s
 
-# Logical column name -> ClickHouse expression over request_facts.
 COLUMNS: dict[str, str] = {
     "timestamp": "event_timestamp",
     "url": "url",
@@ -230,8 +229,6 @@ _PROBE_PREWHERE = f"multiSearchAnyCaseInsensitive(url, {_PROBE_SUBSTRINGS_SQL})"
 
 @dataclass(frozen=True)
 class _BaseGroupQuerySpec:
-    """Declarative ClickHouse GROUP BY query descriptor over the ``base`` CTE."""
-
     select_cols: str
     group_by: str
     where: str = ""
@@ -1161,7 +1158,6 @@ def _base_sql(
 
 
 def _detection_for(insight_id: str, enabled_fields: AbstractSet[str]) -> Detection | None:
-    """The ClickHouse query for ``insight_id``, or None when this service cannot compute it."""
     fingerprint = _fingerprint_column(enabled_fields)
     if insight_id == "botnet_grouping":
         return botnet_grouping(fingerprint) if fingerprint else None

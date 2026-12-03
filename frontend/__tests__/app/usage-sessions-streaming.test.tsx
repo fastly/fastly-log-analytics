@@ -246,9 +246,6 @@ vi.mock('@/components/Map/ShieldingMap', () => ({ ShieldingMap: () => <div data-
 const queryClient = createTestQueryClient({ queries: { retry: false, staleTime: 0 } })
 let errorSpy: ReturnType<typeof spyOnConsoleError>
 
-
-// ── Usage, Sessions, Streaming & CostCalculator tests ────────────────────────
-
 function makePrefill(overrides: Partial<PrefillResponse>): PrefillResponse {
   return {
     _is_cached: false, data_days: 7, sample_rate: 100, edge_only: false,
@@ -714,7 +711,6 @@ describe('Usage, Sessions, Streaming & CostCalculator', () => {
 
     renderWithQuery(<UsagePage />, { queryClient })
 
-    // The storage card and the incurred-cost Object Storage line both show the period's GB-hours.
     expect(await screen.findAllByText('720.00 GB-hrs')).toHaveLength(2)
     expect(screen.queryByText('48.00 GB-hrs')).not.toBeInTheDocument()
     expect(screen.queryByText('48.00 GB-hours · 3 buckets')).not.toBeInTheDocument()
@@ -942,11 +938,9 @@ describe('Usage, Sessions, Streaming & CostCalculator', () => {
 
       renderWithQuery(<StreamingClient />, { queryClient })
       expect(await screen.findByText('1,234')).toBeInTheDocument()
-      // Only the primary summary-backed query ran; the raw extended query stays deferred below the fold.
       expect(mockPost).toHaveBeenCalledTimes(1)
       expect(triggerIntersect).not.toBeNull()
 
-      // Scrolling the bottom grid into view triggers the extended query and renders its tables.
       triggerIntersect!()
       await waitFor(() => {
         expect(mockPost).toHaveBeenCalledWith(
@@ -996,7 +990,6 @@ describe('Usage, Sessions, Streaming & CostCalculator', () => {
       const results = calculate(DEFAULTS)
       expect(results.totalGzBytesPerMonth).toBeCloseTo(results.totalBytesPerMonth / RAW_LOG_COMPRESSION_RATIO, 2)
       expect(results.cdnEgressGB).toBeCloseTo(results.totalGzBytesPerMonth / 1e9, 6)
-      // PREFILL keeps canonical DEFAULTS.bytesPerLine (1320) unless estimated_bytes_per_line is provided
       const prefilledDefault = reducer(DEFAULTS, {
         type: 'PREFILL',
         prefill: makePrefill({ avg_log_file_size_kb: 50, requests_per_day: 1_000_000, log_period_seconds: 60 }),
@@ -1013,8 +1006,6 @@ describe('Usage, Sessions, Streaming & CostCalculator', () => {
       const defaults = calculate(DEFAULTS)
       const archive = defaults.storageTiers.find(t => t.label === 'Archive Parquet')
       expect(archive?.gbMonths).toBeGreaterThan(0)
-      // Defaults: a 10 s period gives 8640 log files/day; 5m (300 s) snapshot window batches 30 objects/page
-      // (288 pages/day), each costing 3 reads on top of one read per raw file.
       const snapshotSeconds = DEFAULTS.snapshotIntervalMinutes * 60
       const filesPerDay = (86400 / DEFAULTS.logPeriod) * DEFAULTS.logNodes
       const pagesPerDay = Math.ceil(filesPerDay / Math.min(DEFAULTS.archiveBatchObjects, (filesPerDay * snapshotSeconds) / 86400))
@@ -1085,7 +1076,6 @@ describe('Usage, Sessions, Streaming & CostCalculator', () => {
       expect(rum30).toBeGreaterThan(0)
       expect(rum30 / rum7).toBeCloseTo(31 / 8, 6)
       expect(archiveGB({ ...base, retentionDays: 5, rumRetentionDays: 30 }, 'RUM archive')).toBeCloseTo(rum30, 9)
-      // The FOS 30-day minimum floors a short window.
       const floored = calculate({ ...base, minDays: 30, retentionDays: 3 })
       expect(floored.storageTiers.find(t => t.label === 'Archive Parquet')?.flagged).toBe(true)
     })
@@ -1278,8 +1268,6 @@ describe('Usage, Sessions, Streaming & CostCalculator', () => {
     })
   })
 })
-
-// ── HighScaleRequestFactsPage & ControlRoomClient tests ─────────────────────
 
 const baseMetadata = {
   status: 'complete' as const, exact: true, coverage: 1, freshness_lag_seconds: 18, mode: 'clickhouse' as const,

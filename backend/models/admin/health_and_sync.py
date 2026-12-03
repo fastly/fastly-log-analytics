@@ -17,8 +17,6 @@ from catalog_data.bot_sources_generated import (
 
 MAX_PAGE_SIZE = 500
 
-# ── Health snapshot ──────────────────────────────────────────────────────
-
 
 class HealthLoadAverages(BaseModel):
     avg_1m: float
@@ -50,7 +48,7 @@ class HealthCronFailure(BaseModel):
     """One service+task whose most recent terminal cron run ended in error.
 
     Powers the ``recent_cron_failures`` glance surface: a non-``sync``
-    per-service cron (commit / optimize / rollup_compact / …)
+    per-service cron (alerts / rum_sync / ngwaf_sync / metadata_cleanup / …)
     erroring every tick is otherwise visible only by opening that service's
     Cron History. The aggregate keeps the standing System Health card honest.
     """
@@ -76,11 +74,10 @@ class HealthObservability(BaseModel):
 
 
 class HealthConfigBackup(BaseModel):
-    """Freshness of the off-VM service-config backup (ADR-13 §2.1).
+    """Freshness of the service-config backup marker (ADR-13 §2.4).
 
-    Read from a VM-local marker the backup writes on success. ``None`` fields
-    mean no backup has ever been recorded — the honest answer when the only
-    unrecoverable VM state has never been captured.
+    Read from the local marker written when a config backup succeeds. ``None``
+    fields mean no backup marker has been recorded yet.
     """
 
     last_backup_at: str | None = None
@@ -157,13 +154,10 @@ class HealthSnapshotResponse(BaseModel):
     config_lock_degraded: bool = False
     # Effective log/exporter mode so an incident grep is informed.
     observability: HealthObservability | None = None
-    # Freshness of the off-VM service-config backup (None = no marker).
     config_backup: HealthConfigBackup | None = None
     # Per-service FOS reachability — only populated when probe_fos=1.
     fos: dict[str, HealthFosProbe] | None = None
-    # Serving-volume disk guard and topology profile.
     high_scale: HealthHighScale | None = None
-    # Scheduler liveness from recent cron runs and active in-flight runs.
     scheduler: HealthSchedulerLiveness | None = None
 
 

@@ -131,7 +131,6 @@ export async function assetsFromRollup(
   body: AssetsRollupBody,
   source: Parameters<typeof queryRollup>[0],
   signal?: AbortSignal,
-  /** Null reads whole files. */
   spec: SummarySpec | null = ASSETS_SUMMARY_SPEC,
 ) {
   if (!assetsRollupEligible(path, body)) return null;

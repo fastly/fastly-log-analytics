@@ -319,7 +319,6 @@ export async function cachePutBytes(
   try {
     await cache.put(url, new Response(bytes.slice(0), { headers }));
   } catch {
-    /* quota or private-browsing failure */
   }
 }
 
@@ -347,7 +346,6 @@ export async function deleteCaches(
       if (match(name)) await caches.delete(name);
     }
   } catch {
-    // Cache cleanup is best-effort.
   }
 }
 
@@ -462,7 +460,6 @@ const epochNow = () =>
     ? performance.timeOrigin + performance.now()
     : Date.now();
 
-/** Stamps each call with its start, taken as its report time less its duration. */
 function withCallStart(
   options?: BrowserSourceOptions,
 ): BrowserSourceOptions | undefined {
@@ -562,7 +559,6 @@ export function emitDebugSubCalls(
       });
     }
   } catch {
-    /* ignore malformed debug header */
   }
 }
 
@@ -620,7 +616,6 @@ export function keyFromFileUrl(rawUrl: string): string | null {
       return decodeURIComponent(parsed.pathname.slice(5));
     }
   } catch {
-    /* ignore malformed cache URL */
   }
   return null;
 }
@@ -1603,7 +1598,6 @@ export function browserSource(
                     else if (typeof body.error === "string") code = body.error;
                     else if (typeof body.detail === "string") code = body.detail;
                   } catch {
-                    // Non-JSON error response; preserve HTTP status without a code.
                   }
                 }
                 if (
@@ -2177,7 +2171,6 @@ export function browserSource(
           keepalive: true,
         });
       } catch {
-        // Telemetry is best-effort and must never affect the query.
       }
     },
     async pruneCache(manifest, fromMs, toMs) {
@@ -2215,7 +2208,6 @@ export function browserSource(
           forgetRollup(key, fileScope(options));
         }
       } catch {
-        // Pruning is best-effort and must never fail the query.
       } finally {
         pruning = false;
       }

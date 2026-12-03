@@ -41,9 +41,6 @@ _REAP_INTERVAL_S = 24 * 3600
 _last_reap_monotonic: float | None = None
 
 
-# ── Init ──────────────────────────────────────────────────────────────────────
-
-
 def _write_con():
     from backend.core.metadata.base import get_pg_thread_connection
 
@@ -54,9 +51,6 @@ def _read_con():
     from backend.core.metadata.base import get_pg_readonly_connection
 
     return get_pg_readonly_connection()
-
-
-# ── Public API ────────────────────────────────────────────────────────────────
 
 
 def get_hostnames(ips: list[str]) -> dict[str, tuple[str | None, str, bool]]:
@@ -78,11 +72,9 @@ def get_hostnames(ips: list[str]) -> dict[str, tuple[str | None, str, bool]]:
         return {}
     try:
         out: dict[str, tuple[str | None, str, bool]] = {}
-        # SQLite's default SQLITE_LIMIT_VARIABLE_NUMBER is 999 — chunk to stay
-        # well under it even with the few extra bind-spots we pass below.
-        chunk_size = 900
-        for i in range(0, len(unique), chunk_size):
-            chunk = unique[i : i + chunk_size]
+        in_clause_batch_size = 900
+        for i in range(0, len(unique), in_clause_batch_size):
+            chunk = unique[i : i + in_clause_batch_size]
             placeholders = ",".join("?" for _ in chunk)
             cur = con.execute(
                 f"SELECT ip, hostname, status, fcrdns_verified FROM rdns WHERE ip IN ({placeholders})",
@@ -139,9 +131,6 @@ def enqueue(ips: list[str]) -> int:
             con.close()
 
 
-# ── Sync lookup (kept for test compatibility) ─────────────────────────────────
-
-
 def _do_lookup(ip: str) -> tuple[str | None, str, bool]:
     """Perform reverse + forward DNS lookup for FCrDNS validation.
 
@@ -156,7 +145,6 @@ def _do_lookup(ip: str) -> tuple[str | None, str, bool]:
     except Exception:
         return None, "error", False
 
-    # FCrDNS: forward-lookup the hostname and check if original IP is in result
     try:
         forward_ips = {info[4][0] for info in socket.getaddrinfo(hostname, None)}
         fcrdns_verified = ip in forward_ips
@@ -167,9 +155,6 @@ def _do_lookup(ip: str) -> tuple[str | None, str, bool]:
 
 
 _DEFAULT_DO_LOOKUP = _do_lookup
-
-
-# ── Async resolver hot path ───────────────────────────────────────────────────
 
 
 async def _do_lookup_async(
@@ -264,7 +249,6 @@ def _bulk_update_sync(records: list[tuple[str | None, str, int, str, str]]) -> N
 
 
 async def _bulk_update_async(records: list[tuple[str | None, str, int, str, str]]) -> None:
-    """Bulk UPDATE rdns rows with new lookup results."""
     if not records:
         return
     await asyncio.to_thread(_bulk_update_sync, records)
@@ -326,9 +310,6 @@ def _run_async_resolve(ips: list[str]) -> dict[str, int]:
     resolved = sum(1 for _, status, _ in results.values() if status == "resolved")
     errors = len(results) - resolved
     return {"resolved": resolved, "errors": errors}
-
-
-# ── Enrichment loop ───────────────────────────────────────────────────────────
 
 
 def _reap_stale_rows() -> dict:
@@ -487,9 +468,6 @@ def get_stats() -> dict:
     }
 
 
-# ── Verification logic (pure, no DB) ─────────────────────────────────────────
-
-
 def classify(
     ip: str,
     hostname: str | None,
@@ -502,11 +480,9 @@ def classify(
 
     Tries CIDR match first (instant trust), then falls back to FCrDNS validation.
     """
-    # 1. CIDR match is authoritative if provided
     if verification_cidrs and _is_ip_in_cidrs(ip, verification_cidrs):
         return "verified"
 
-    # 2. Fallback to FCrDNS
     if not verification_domains:
         return "unverified"
 
@@ -522,11 +498,7 @@ def classify(
     return "impersonator"
 
 
-# ── Internal helpers ──────────────────────────────────────────────────────────
-
-
 def _select_ips_with_status(status: str, *, limit: int) -> list[tuple[str]]:
-    """Read IPs with the given status."""
     with _write_lock:
         con = _write_con()
         try:
@@ -648,10 +620,6 @@ def _discover_new_ips_gen(max_new: int = 500, days: int = 30):
 
 
 def _discover_new_ips(max_new: int = 500, days: int = 30) -> int:
-    """Query all ClickHouse sources for IPs not yet in the rDNS cache.
-
-    Returns count of newly enqueued IPs.
-    """
     count = 0
     for event in _discover_new_ips_gen(max_new, days):
         if event["type"] == "count":

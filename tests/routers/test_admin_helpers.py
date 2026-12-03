@@ -1,5 +1,3 @@
-"""Unit, snapshot, and contract tests for admin job snapshots and service resolution."""
-
 from __future__ import annotations
 
 from datetime import UTC, datetime
@@ -29,7 +27,6 @@ def test_attach_debug_db_snapshot_toggles_with_debug_responses(monkeypatch) -> N
         "_debug_sqlite": sample_queries,
         "_debug_postgres": sample_queries,
     }
-    # Returned lists are independent copies of the underlying telemetry list.
     assert out_on["_debug_sqlite"] is not sample_queries
 
 

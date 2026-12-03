@@ -5,10 +5,9 @@ import { CloudVersionFooter } from './CloudVersionFooter'
 
 async function fetchGceMetadata(path: string): Promise<string | null> {
   try {
-    // 169.254.169.254 / metadata.google.internal is standard Google Cloud Metadata Server IP
     const res = await fetch(`http://169.254.169.254/computeMetadata/v1/${path}`, {
       headers: { 'Metadata-Flavor': 'Google' },
-      next: { revalidate: 3600 }, // Cache for 1 hour
+      next: { revalidate: 3600 },
       signal: AbortSignal.timeout(500), // Fail-open after 500ms if not on GCE
     })
     if (res.ok) {
@@ -23,7 +22,6 @@ export async function ServerFooter() {
     process.env.STATIC_EXPORT === '1' ||
     process.env.NEXT_PUBLIC_DEPLOYMENT_MODE === 'cloud'
   ) {
-    // Static export / Cloud mode: client fetches /version (build_sha)
     return <CloudVersionFooter />
   }
   // The root layout renders this server-side for EVERY request, so the

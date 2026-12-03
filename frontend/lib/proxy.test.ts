@@ -44,7 +44,6 @@ describe('Frontend proxy gating and cookie hardening', () => {
   it('rejects malformed ?service= and cookie values and clears malformed analyst_session_id cookies', () => {
     const nextSpy = vi.spyOn(NextResponse, 'next')
 
-    // Malformed service param with CRLF / path traversal is ignored
     const badSvcReq = new NextRequest('https://share.example.com/dashboard?service=../evil%0d%0ax:1', {
       headers: {
         cookie: `${ACTIVE_SERVICE_COOKIE}=../../bad; analyst_session_id=short`,
@@ -63,7 +62,6 @@ describe('Frontend proxy gating and cookie hardening', () => {
 
     nextSpy.mockClear()
 
-    // Valid service param sets x-service-id and writes ACTIVE_SERVICE_COOKIE
     const okReq = new NextRequest('https://share.example.com/dashboard?service=svc_prod-01')
     const okRes = proxy(okReq)
     const okHeaders = nextSpy.mock.calls[0]?.[0]?.request?.headers as Headers | undefined
@@ -111,7 +109,6 @@ describe('Frontend proxy gating and cookie hardening', () => {
       })
       expect(proxy(caddyQuery).status).toBe(200)
 
-      // 4. Non-1/true non-empty proxy marker ('yes') still gates /admin -> 307
       const nonBoolMarker = new NextRequest('https://localhost:3000/admin', {
         headers: { host: 'localhost:3000', 'x-proxied-by-caddy': 'yes' },
       })
@@ -130,7 +127,6 @@ describe('Frontend proxy gating and cookie hardening', () => {
       })
       expect(proxy(mtlsAdmin).status).toBe(200)
 
-      // 6. Spoofed mTLS token alongside public marker -> 307
       const spoofedMtls = new NextRequest('https://admin.example.com/admin', {
         headers: {
           host: 'admin.example.com',
@@ -140,7 +136,6 @@ describe('Frontend proxy gating and cookie hardening', () => {
       })
       expect(proxy(spoofedMtls).status).toBe(307)
 
-      // 7. Local loopback admin without ADMIN_GATEWAY_REQUIRED or proxy headers -> 200
       delete process.env.ADMIN_GATEWAY_REQUIRED
       const localAdmin = new NextRequest('http://localhost:3000/admin')
       expect(proxy(localAdmin).status).toBe(200)
@@ -160,7 +155,6 @@ describe('Frontend proxy gating and cookie hardening', () => {
       delete process.env.ADMIN_GATEWAY_SECRET
       delete process.env.ADMIN_GATEWAY_REQUIRED
 
-      // 1. Unauthenticated external or multi-hop X-Forwarded-For on /api/... and / page routes stamps x-fla-frontend-proxy: 1 -> admin: false
       for (const spoofXff of ['203.0.113.5', '127.0.0.1, 203.0.113.5', '127.0.0.1, ::1']) {
         for (const path of ['/api/services', '/']) {
           nextSpy.mockClear()
@@ -178,8 +172,6 @@ describe('Frontend proxy gating and cookie hardening', () => {
         }
       }
 
-      // 2. Genuine local loopback request (with or without Next.js base-server.js single-loopback XFF backfill
-      //    which runs BEFORE proxy.ts in `next start`) does NOT stamp x-fla-frontend-proxy -> remains admin: true
       for (const path of ['/api/services', '/']) {
         for (const xff of [undefined, '127.0.0.1', '::1', '::ffff:127.0.0.1']) {
           nextSpy.mockClear()
@@ -200,7 +192,6 @@ describe('Frontend proxy gating and cookie hardening', () => {
         }
       }
 
-      // 3. Authenticated mTLS admin-gateway request WITH wire X-Forwarded-For remains admin: true (no x-fla-frontend-proxy stamped)
       const secret = 'k'.repeat(40)
       process.env.ADMIN_GATEWAY_SECRET = secret
       process.env.ADMIN_GATEWAY_REQUIRED = '1'
@@ -284,7 +275,6 @@ describe('Frontend proxy gating and cookie hardening', () => {
       delete process.env.ADMIN_GATEWAY_SECRET
       delete process.env.ADMIN_GATEWAY_REQUIRED
 
-      // Helper simulating Next.js 16 http.Server -> base-server.js:604 (`??=`) -> proxy.ts -> classifySsrRequest
       const simulateNextServerPipeline = (opts: {
         url: string
         method?: string
@@ -293,7 +283,6 @@ describe('Frontend proxy gating and cookie hardening', () => {
       }) => {
         const rawHeaders: Record<string, string | string[] | undefined> = { ...opts.wireHeaders }
         applyRawSocketProxyGuard(rawHeaders, opts.socketRemoteAddress)
-        // Next.js base-server.js:604 executes BEFORE proxy.ts (line 1017):
         rawHeaders['x-forwarded-for'] ??= opts.socketRemoteAddress
 
         const h = new Headers()
@@ -384,7 +373,6 @@ describe('Frontend proxy gating and cookie hardening', () => {
         }
       }
 
-      // (c) Real live node:http Server emit hook end-to-end verification
       const observed: Array<{ path: string; status: number; admin: boolean; leakedSecret: string | null }> = []
       const server = http.createServer((req, res) => {
         req.headers['x-forwarded-for'] ??= req.socket.remoteAddress
@@ -428,7 +416,6 @@ describe('Frontend proxy gating and cookie hardening', () => {
         { path: '/api/services', status: 200, admin: false, leakedSecret: null },
       ])
 
-      // (d) Authenticated mTLS admin-gateway with X-Admin-Gateway-Token stays admin: true
       const secret = 'm'.repeat(40)
       process.env.ADMIN_GATEWAY_SECRET = secret
       process.env.ADMIN_GATEWAY_REQUIRED = '1'
@@ -544,7 +531,6 @@ describe('Frontend proxy gating and cookie hardening', () => {
       expect(proxy(req).status, `expected 403 for ${p}`).toBe(403)
     }
 
-    // Divergent rawPathname (request.url) vs request.nextUrl.pathname must still gate
     const divergentReq = new NextRequest('https://share.example.com/dashboard', {
       headers: { 'x-proxied-by-caddy': 'true' },
     })
@@ -554,7 +540,6 @@ describe('Frontend proxy gating and cookie hardening', () => {
     })
     expect(proxy(divergentReq).status).toBe(307)
 
-    // Normal analyst paths and API paths remain accessible
     for (const allowed of ['/dashboard', '/query', '/api/services']) {
       const req = new NextRequest(`https://share.example.com${allowed}`, {
         headers: { 'x-proxied-by-caddy': 'true' },

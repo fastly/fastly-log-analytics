@@ -12,7 +12,6 @@ import {
 import type { BrowserFileSource } from "./sources";
 import type { CustomField } from "./summaries";
 
-// Every selective dashboard query reads these, whatever its cards and filters.
 const QUERY_COLUMNS = ["timestamp", "status", "cache", "resp_bytes", "edge"];
 // Projected ranges are mostly a few KiB, so their round trips, not bandwidth, bound a cold load.
 const RANGE_CONCURRENCY = 16;
@@ -182,7 +181,6 @@ export function projectedReader(
       || Boolean(await source.hasFile?.(file.key, { identity: wholeId }))
     )) {
       return {
-        // The whole file is held until its projection is built.
         bytes: file.size,
         read: async () => {
           signal?.throwIfAborted();

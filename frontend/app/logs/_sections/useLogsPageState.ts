@@ -367,7 +367,6 @@ export function useLogsPageState(initialTab?: string) {
     recentCrons,
     orderedSchedules,
     isLoadingSchedule,
-    // Cloud only: the front clock probe interval and the log periods behind it.
     cronClock: (cronSchedule as { clock?: CronClock | null } | undefined)?.clock ?? null,
     catalogMaps,
     auditLogs,

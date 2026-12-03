@@ -784,8 +784,6 @@ def test_bot_sources_and_rdns_endpoints(client):
         assert rs.status_code == 200 and rs.json()["stats"]["total"] == 500
 
 
-# ── Merged from tests/routers/test_high_scale.py ──
-
 from backend.core.request_context import build_request_context
 from backend.core.request_telemetry import current_clickhouse_scope
 from backend.high_scale.archive import ServingWatermark

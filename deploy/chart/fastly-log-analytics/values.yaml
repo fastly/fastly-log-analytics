@@ -29,7 +29,6 @@ podAnnotations:
   prometheus.io/port: '8000'
   prometheus.io/path: '/metrics'
 
-
 podSecurityContext:
   runAsNonRoot: true
   runAsUser: 1000
@@ -103,7 +102,6 @@ autoscaling:
 # throwaway kick-the-tires install.
 persistence:
   enabled: true
-  # Use an existing PVC instead of creating one.
   existingClaim: ""
   storageClassName: ""
   accessModes:

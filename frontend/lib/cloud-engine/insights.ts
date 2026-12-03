@@ -19,7 +19,7 @@ import { maskIp } from "./pii-mask";
 import popCoordinates from "../../../catalog_data/pop_locations.json";
 import catalogData from "../../../catalog_data/catalogs.json";
 
-export const INSIGHTS_ROLLUP_MIN_COVERAGE = 0.8; // 80% hourly rollup coverage threshold
+export const INSIGHTS_ROLLUP_MIN_COVERAGE = 0.8;
 export const min_Baseline = 24;
 
 export const COALESCED_SCAN_NAMES = [
@@ -86,8 +86,6 @@ export const CURRENT_WINDOW_INSIGHT_DETECTORS: ReadonlySet<string> = new Set([
   "repeated_patterns",
   "repeated_patterns_fp",
 ]);
-
-// ── 8 Coalesced Single-Pass Scan SQL Builders ────────────────────────────────
 
 export function _coalesced_city_aggregates(
   tableName = "requests",
@@ -1128,7 +1126,6 @@ export function build_insights_envelope(
   };
 }
 
-
 export interface InsightAvailabilityEntry extends InsightDefinitionMeta {
   available: boolean;
   missing_fields: string[] | null;
@@ -1980,8 +1977,6 @@ export async function handleInsights(
     },
   );
 }
-
-// ── Cache-Collapse Drill-Down (`POST /api/insights/cache-collapse-detail`) ───
 
 export interface CacheCollapseDetailRequest {
   service_id?: string;

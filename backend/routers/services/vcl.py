@@ -64,7 +64,6 @@ def _cmcd_settings_response(
 
 
 def _persist_log_fields(lf: dict, new_custom: list, candidate_lf: dict, now: str, *, full: bool = True) -> dict:
-    """Build the canonical persisted ``log_fields`` dict for a custom-field write."""
     out: dict = {**lf, "custom_fields": new_custom}
     if full:
         out["groups"] = lf.get("groups", [])

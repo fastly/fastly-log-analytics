@@ -28,7 +28,7 @@ class Scheduler:
             "maintenance": APSThreadPoolExecutor(3),
         }
         self._sched = BackgroundScheduler(timezone=UTC, executors=executors)
-        self._job_ids: dict[str, str] = {}  # job_id -> job_id
+        self._job_ids: dict[str, str] = {}
 
     def start(self) -> None:
         if dev_mode_no_crons():

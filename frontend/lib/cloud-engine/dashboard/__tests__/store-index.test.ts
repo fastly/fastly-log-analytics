@@ -15,13 +15,11 @@ describe("store-index", () => {
   it("should request navigator.storage.persist on instantiation without blocking", async () => {
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     const store = new OPFSParquetStore("test");
-    // wait a tick
     await Promise.resolve();
     expect(navigator.storage.persist).toHaveBeenCalled();
   });
 
   it("should return direct_io option in PinnedFile when open is called", async () => {
-    // We will stub necessary methods to test PinnedFile
     vi.stubGlobal("crypto", {
       subtle: {
         digest: vi.fn().mockResolvedValue(new Uint8Array([1, 2, 3])),

@@ -24,13 +24,11 @@ export class O2BFDecoder {
   constructor(public buffer: ArrayBuffer) {
     this.view = new DataView(buffer);
 
-    // Read Magic
     const magic = this.readString(4);
     if (magic !== "O2BF") {
       throw new Error("Invalid O2BF magic");
     }
 
-    // Read Version
     const version = this.readU8();
     if (version !== 1) {
       throw new Error(`Unsupported O2BF version: ${version}`);

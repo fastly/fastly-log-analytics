@@ -54,7 +54,6 @@ from backend.utils.pop_utils import _STATIC_POP_GEO_FALLBACK, get_pop_location_m
 if TYPE_CHECKING:
     from backend.high_scale.ingest_controller import HighScaleService
 
-# ── Folded from backend/high_scale/dashboard.py ──────────────────────────────
 
 import concurrent.futures
 import contextvars

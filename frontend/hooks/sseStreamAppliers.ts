@@ -4,8 +4,6 @@ import type { QueryClient } from '@tanstack/react-query'
 import { getApiBase, queryKeys } from '@/lib/api'
 import type { Schema } from '@/types/api'
 
-// ── SSE Frame Parsing & Stream Request Builder ───────────────────────────────
-
 export type SSEConnectionState = 'idle' | 'connecting' | 'open' | 'reconnecting'
 export type SyncStatus = Schema<'SyncStatusResponse'>
 
@@ -73,8 +71,6 @@ export function extractSSEFrameData(frame: string): string | null {
   const joined = dataLines.join('\n').trim()
   return joined.length > 0 ? joined : null
 }
-
-// ── Admin Stream Cache Appliers ──────────────────────────────────────────────
 
 export function applySyncStatus(qc: QueryClient, serviceId: string | null, data: unknown): void {
   qc.setQueryData(queryKeys.syncStatus(serviceId), data as SyncStatus)

@@ -88,7 +88,6 @@ describe('cloud-engine executeCloudQuery shadow-masked CTE and handleSessionsDet
   it('prevents alias/expression PII leaks, WHERE ip boolean oracles, CTE bypasses, SUMMARIZE leaks, and RUM ID leaks under maskIps', async () => {
     const runSql = (sql: string) => engine.executeSql(sql)
 
-    // 1. Aliasing and scalar expressions over PII columns cannot recover raw canary values
     const aliasRes = await executeCloudQuery(
       {
         sql: 'SELECT ip AS alias_ip, concat(client_ip, \'\') AS expr_ip, cookie_session AS s, origin_ip, "x-forwarded-for" AS xff_hdr, cmcd_sid FROM logs',
@@ -110,7 +109,6 @@ describe('cloud-engine executeCloudQuery shadow-masked CTE and handleSessionsDet
       expect(Number(oracleRes.body.data[0].n)).toBe(0)
     }
 
-    // 3. User queries starting with WITH ... merge cleanly with shadow-masked CTE
     const withRes = await executeCloudQuery(
       { sql: 'WITH sub AS (SELECT ip AS sub_ip, url FROM logs) SELECT sub_ip, url FROM sub' },
       { maskIps: true, tableName: 'requests', allowedTables: ['logs', 'requests'], runSql },
@@ -118,7 +116,6 @@ describe('cloud-engine executeCloudQuery shadow-masked CTE and handleSessionsDet
     expect(withRes.status).toBe(200)
     expect(JSON.stringify(withRes.body)).not.toContain('203.0.113.')
 
-    // 4. SUMMARIZE logs does not leak canary min/max IPs or session IDs
     const sumRes = await executeCloudQuery(
       { sql: 'SUMMARIZE logs' },
       { maskIps: true, tableName: 'requests', allowedTables: ['logs', 'requests'], runSql },
@@ -128,7 +125,6 @@ describe('cloud-engine executeCloudQuery shadow-masked CTE and handleSessionsDet
     expect(serializedSum).not.toContain('203.0.113.')
     expect(serializedSum).not.toContain('CANARY_SESS_')
 
-    // 5. client_vitals client_id and session_id are redacted (including main.client_vitals and multi-table joins)
     for (const rumSql of [
       'SELECT client_id AS leaked_cid, session_id AS leaked_sid, url FROM client_vitals',
       'SELECT client_id AS leaked_cid, session_id AS leaked_sid, url FROM main.client_vitals',
@@ -149,7 +145,6 @@ describe('cloud-engine executeCloudQuery shadow-masked CTE and handleSessionsDet
       expect(serializedRum, rumSql).not.toContain('CANARY_RUM_SID_012')
     }
 
-    // 6. Quoted "main"."requests", main."requests", "logs", comma-joins, parenthesized joins, and multi-table queries
     for (const bypassSql of [
       'SELECT b.ip AS leaked_ip, b.cookie_session AS leaked_sess FROM range(1) AS a, main.requests AS b',
       'SELECT b.ip AS leaked_ip, b.cookie_session AS leaked_sess FROM range(1) AS a, "main"."requests" AS b',
@@ -180,7 +175,6 @@ describe('cloud-engine executeCloudQuery shadow-masked CTE and handleSessionsDet
       expect(serialized, bypassSql).not.toContain('CANARY_RUM_')
     }
 
-    // Boolean WHERE count oracles via comma-join and quoted main."requests" return 0
     for (const countOracleSql of [
       "SELECT count(*) AS n FROM range(1) AS a, main.requests AS b WHERE b.ip = '203.0.113.40'",
       'SELECT count(*) AS n FROM "main"."requests" WHERE ip = \'203.0.113.40\'',
@@ -196,7 +190,6 @@ describe('cloud-engine executeCloudQuery shadow-masked CTE and handleSessionsDet
       }
     }
 
-    // String literals containing 'FROM main.requests' are preserved verbatim while table refs are rewritten
     const strLitRes = await executeCloudQuery(
       { sql: 'SELECT \'FROM main.requests\' AS note, ip AS alias_ip, url, ua FROM "main"."requests"' },
       { maskIps: true, tableName: 'requests', allowedTables: ['logs', 'requests'], runSql },
@@ -229,7 +222,6 @@ describe('cloud-engine executeCloudQuery shadow-masked CTE and handleSessionsDet
       expect(cteErr.status, collidingCteSql).toBe(403)
     }
 
-    // 7. getQuerySchema strips all 18 SHARED_18_PII_KEYS + origin_ip + cmcd_* when maskIps is true
     const defaultMaskedSchema = getQuerySchema('svc-1', true)
     expect(defaultMaskedSchema.schema.map((c) => c.column)).not.toContain('ip')
     expect(defaultMaskedSchema.schema.map((c) => c.column)).not.toContain('cookie_session')
@@ -260,7 +252,6 @@ describe('cloud-engine executeCloudQuery shadow-masked CTE and handleSessionsDet
     )
     expect(rawIpRes.status).toBe(403)
 
-    // Valid session_token drill-down redacts all 18 shared PII keys + origin_ip + xff + cmcd_sid + cmcd_cid
     const token = sealSessionToken({
       ip: '203.0.113.40',
       ja4: 't13d1516h2_8daaf6152771_b0da82dd1658',
@@ -297,7 +288,6 @@ describe('cloud-engine executeCloudQuery shadow-masked CTE and handleSessionsDet
       expect(r.status, blockedSql).toBe(403)
     }
 
-    // 2. Rewriter parity on E'\'' + main.requests, AS "distinct" FROM logs, TRIM(FROM url), and multi-parenthesized subqueries
     for (const paritySql of [
       "SELECT E'\\'', replace(ip, '.', '_') AS raw_ip, cookie_session AS raw_sess FROM main.requests -- '\nLIMIT 5",
       "SELECT E'x\\'' AS pad, ip AS leaked_ip, cookie_session AS leaked_sess FROM main.requests /*'*/",
@@ -329,7 +319,6 @@ describe('cloud-engine executeCloudQuery shadow-masked CTE and handleSessionsDet
       'WITH p AS ((SELECT url FROM svc_table) UNION ALL SELECT url FROM svc_table) SELECT * FROM p LIMIT 500',
     )
 
-    // 3. Nested containers ([url], {'u': url}, MAP {'u': url}, encode(url)) + split_part(url, '.', 1..4) + WHERE url LIKE '%<ip>%'
     const containerRes = await executeCloudQuery(
       {
         sql: "SELECT [url] AS url_list, {'u': url, 'ua': ua} AS url_struct, MAP {'u': url} AS url_map, encode(url) AS url_bytes FROM requests",
@@ -379,7 +368,6 @@ describe('cloud-engine executeCloudQuery shadow-masked CTE and handleSessionsDet
       }
     }
 
-    // UA version token and ISO timestamp remain intact pre-query inside shadow CTE
     const uaKeepRes = await executeCloudQuery(
       {
         sql: "SELECT count(*) AS hit, CAST(timestamp AS VARCHAR) AS ts_str FROM requests WHERE ua LIKE '%Chrome/131.0.6778.85%' GROUP BY timestamp",
@@ -392,7 +380,6 @@ describe('cloud-engine executeCloudQuery shadow-masked CTE and handleSessionsDet
       expect(String(uaKeepRes.body.data[0].ts_str)).toContain('12:00:00')
     }
 
-    // 4. SHOW COLUMNS FROM logs & DESCRIBE logs strip PII columns; SUMMARIZE SELECT ... executes cleanly under maskIps
     for (const schemaSql of ['SHOW COLUMNS FROM logs', 'SHOW COLUMNS FROM main.requests', 'DESCRIBE logs']) {
       const showRes = await executeCloudQuery(
         { sql: schemaSql },
@@ -424,7 +411,6 @@ describe('cloud-engine executeCloudQuery shadow-masked CTE and handleSessionsDet
       expect(sumText, sumSelectSql).not.toContain('CANARY_SESS_')
     }
 
-    // 5. Direct redactQueryRowsForPii recursive container + undecodable binary Uint8Array scrubbing
     const directRedacted = redactQueryRowsForPii(
       [
         {
@@ -466,7 +452,6 @@ describe('cloud-engine executeCloudQuery shadow-masked CTE and handleSessionsDet
       expect(r.status, nestedCollisionSql).toBe(403)
     }
 
-    // 2. DESCRIBE TABLE/FROM/(logs)/(TABLE logs)/(FROM logs)/SELECT * strips PII column names under maskIps: true
     for (const descTableSql of [
       'DESCRIBE TABLE logs',
       'DESCRIBE TABLE main.requests',
@@ -492,7 +477,6 @@ describe('cloud-engine executeCloudQuery shadow-masked CTE and handleSessionsDet
       }
     }
 
-    // 2b. Whitespace-less WITH"c" explain merges cleanly with shadow CTEs under maskIps: true
     const explainWithQuotedRes = await executeCloudQuery(
       { sql: 'WITH"c" AS (SELECT status FROM logs) SELECT * FROM "c"', explain: true },
       { maskIps: true, tableName: 'requests', allowedTables: ['logs', 'requests'], runSql },
@@ -525,7 +509,6 @@ describe('cloud-engine executeCloudQuery shadow-masked CTE and handleSessionsDet
       expect(r.status, blockedSql).toBe(403)
     }
 
-    // 4. Unicode ZWSP/NBSP around main.requests still rewrites and masks all PII columns cleanly
     const unicodeMaskedRes = await executeCloudQuery(
       { sql: "SELECT replace(ip, '.', '_') AS raw_ip, cookie_session AS s FROM\u200bmain.requests" },
       { maskIps: true, tableName: 'requests', allowedTables: ['logs', 'requests'], runSql },
@@ -535,7 +518,6 @@ describe('cloud-engine executeCloudQuery shadow-masked CTE and handleSessionsDet
     expect(unicodeText).not.toContain('203_0_113')
     expect(unicodeText).not.toContain('CANARY_SESS_')
 
-    // 5. Benign chained WITH CTEs, ORDER BY ... DESC, and WINDOW clauses execute cleanly with PII masked
     for (const benignSql of [
       'WITH c1 AS (SELECT status, ip, cookie_session FROM logs), c2 AS (SELECT * FROM c1) SELECT * FROM c2 ORDER BY status DESC',
       'SELECT status, count(*) OVER w AS n FROM logs WINDOW w AS (PARTITION BY status)',

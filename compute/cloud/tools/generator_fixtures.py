@@ -1,6 +1,6 @@
 """Rebuild generator fixtures from the read-only, pinned v3 checkout.
 
-Usage: python3 app/tools/generator_fixtures.py /path/to/rc1-reference
+Usage: python3 compute/cloud/tools/generator_fixtures.py /path/to/rc1-reference
 Append --lint to check every generated wrapper with falco.
 
 Only pure definitions are loaded through the AST; dependency-heavy HTTP, CLI,
@@ -65,7 +65,7 @@ def definitions(path: Path, names: set[str], namespace: dict[str, Any]) -> None:
         ],
         type_ignores=[],
     )
-    exec(compile(ast.fix_missing_locations(module), str(path), "exec"), namespace)  # noqa: S102 -- verified pinned local definitions
+    exec(compile(ast.fix_missing_locations(module), str(path), "exec"), namespace)  # noqa: S102
 
 
 def write(path: Path, value: Any) -> None:
@@ -445,7 +445,7 @@ def main(reference: Path, lint: bool = False) -> None:
         case["direct_endpoint_bodies_canonical"] = [canonical_json(body) for body in captured_bodies]
         captured_bodies.clear()
         conditions = []
-        exec(  # noqa: S102 -- original condition block from the verified pinned checkout
+        exec(  # noqa: S102
             condition_code,
             {
                 "desired_endpoints": endpoints,
@@ -508,7 +508,7 @@ def main(reference: Path, lint: bool = False) -> None:
         settings_case["endpoint_bodies_canonical"] = [canonical_json(body) for body in captured_bodies]
         captured_bodies.clear()
         conditions = []
-        exec(  # noqa: S102 -- original condition block from the verified pinned checkout
+        exec(  # noqa: S102
             condition_code,
             {
                 "desired_endpoints": endpoints,

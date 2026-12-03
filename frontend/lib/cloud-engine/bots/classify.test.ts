@@ -30,7 +30,6 @@ const ROWS: [string, number][] = [
   ["", 99],
 ];
 
-// Expected values come from backend classify_ua_counts over the bundled seed.
 describe("classifyUserAgentCounts", () => {
   beforeEach(() => {
     api.responses = [];
@@ -183,7 +182,6 @@ describe("well-known bots browser copy", () => {
       e.verification?.domains ?? [],
       e.aliases ?? [],
     ]);
-    // Referral stems are checked against the backend by tests/utils/test_well_known_bots_browser_copy.py.
     expect(WELL_KNOWN_BOTS.map(([id, category, patterns, , domains, aliases]) => [id, category, patterns, domains, aliases]))
       .toEqual(derived);
   });
@@ -216,26 +214,21 @@ describe("summarizeBotEfficiencyRows deduplication and naming", () => {
     const result = await summarizeBotEfficiencyRows(rows);
     const names = result.map((r) => r.bot_name);
 
-    // No duplicate bot names
     expect(new Set(names).size).toBe(names.length);
 
-    // Google Adsbot Mobile appears once, under Google, with only mobile requests
     const adsbotMobile = result.filter((r) => r.bot_name === "Google Adsbot Mobile");
     expect(adsbotMobile).toHaveLength(1);
     expect(adsbotMobile[0]).toMatchObject({ category: "Google", request_count: 3677 });
 
-    // Generic AdsBot token is not misnamed as Google Adsbot Mobile
     expect(result.find((r) => r.bot_name === "Adsbot")).toMatchObject({
       category: "General Bot",
       request_count: 3445,
     });
 
-    // Googlebot/2.1 and slashless Googlebot merge into ONE Google Crawler row under Google
     const googleCrawler = result.filter((r) => r.bot_name === "Google Crawler");
     expect(googleCrawler).toHaveLength(1);
     expect(googleCrawler[0]).toMatchObject({ category: "Google", request_count: 648 });
 
-    // Generic "bot" token is NOT misclassified as Google Crawler
     expect(result.find((r) => r.bot_name === "Bot")).toMatchObject({
       category: "General Bot",
       request_count: 3594,

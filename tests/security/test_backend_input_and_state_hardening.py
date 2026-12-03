@@ -1,14 +1,3 @@
-"""Security regression tests for High-Scale backend & declarative VCL hardening.
-
-Covers:
-- Embedded-IP PII leakage prevention to analyst_no_pii in scoring_top_flagged / scoring_analytics_composite
-- Bounded _insights_sems dict & per-service concurrency cap enforcement
-- Redacted driver/upstream exception handling in HTTP & SSE responses
-- Defense-in-depth Depends(require_admin) & require_service_in_scope in services/crud.py
-- Bounded lookback_hours & bounded _ALERT_PREVIEW_CACHE in alerts.py
-- Non-spoofable Fastly-Client-IP in High-Scale declarative VCL provisioning
-"""
-
 from __future__ import annotations
 
 import asyncio
@@ -57,7 +46,6 @@ def _analyst_no_pii(service_ids: list[str] | None = None) -> SimpleNamespace:
 
 
 async def _collect_sse(resp) -> str:
-    """Drain an EventSourceResponse body_iterator into a single string."""
     chunks: list[str] = []
     it = resp.body_iterator
     if hasattr(it, "__aiter__"):
@@ -69,11 +57,7 @@ async def _collect_sse(resp) -> str:
     return "".join(chunks)
 
 
-# ── C1-1: Embedded-IP PII Scrubbing in scoring_top_flagged / composite ────────
-
-
 def test_c1_1_scoring_top_flagged_and_composite_scrub_embedded_ips_for_analyst_no_pii(monkeypatch) -> None:
-    """Embedded IPv4/IPv6 addresses inside url and ua must be scrubbed for analyst_no_pii."""
     canned_rows = [
         {
             "timestamp": "2026-11-25T10:00:00Z",
@@ -103,7 +87,6 @@ def test_c1_1_scoring_top_flagged_and_composite_scrub_embedded_ips_for_analyst_n
     for leaked_ip in ("203.0.113.42", "198.51.100.7", "2001:db8:abcd::9", "192.0.2.88", "2001:db8:1234::5"):
         assert leaked_ip not in serialized, f"IP {leaked_ip} leaked in scoring_top_flagged"
 
-    # Composite endpoint inherits top_flagged scrubbing
     monkeypatch.setattr(scoring_mod, "scoring_score_distribution", lambda **kw: {"rows": []})
     monkeypatch.setattr(scoring_mod, "scoring_compliance_breakdown", lambda **kw: {"rows": []})
     monkeypatch.setattr(scoring_mod, "scoring_latency_timeseries", lambda **kw: {"rows": []})
@@ -114,11 +97,7 @@ def test_c1_1_scoring_top_flagged_and_composite_scrub_embedded_ips_for_analyst_n
         assert leaked_ip not in comp_serialized, f"IP {leaked_ip} leaked in scoring_analytics_composite"
 
 
-# ── C1-2: Per-Service Insights Semaphore Cap & Bounded Cache ──────────────────
-
-
 def test_c1_2_insights_sem_shared_across_windows_and_bounded() -> None:
-    """Different window/baseline args for the same service share one semaphore, and the map is bounded."""
     with insights_mod._insights_sems_lock:
         insights_mod._insights_sems.clear()
 
@@ -134,11 +113,7 @@ def test_c1_2_insights_sem_shared_across_windows_and_bounded() -> None:
     assert len(insights_mod._insights_sems) <= 256
 
 
-# ── C1-3: Unredacted Exception Leakage Across HTTP & SSE Surfaces ─────────────
-
-
 def test_c1_3_scoring_query_logs_redacts_paths(monkeypatch) -> None:
-    """query_logs must redact filesystem paths from ClickHouse driver exceptions."""
     fake_client = MagicMock()
     fake_client.execute.side_effect = RuntimeError("ClickHouse error reading /var/lib/fla-internal/secrets.conf")
     monkeypatch.setattr(scoring_mod, "get_source_for_service", lambda sid: {"name": sid})
@@ -156,7 +131,6 @@ def test_c1_3_scoring_query_logs_redacts_paths(monkeypatch) -> None:
 
 
 def test_c1_3_root_system_deep_health_redacts_paths() -> None:
-    """GET /health?deep=1 must redact filesystem paths when metadata_db raises."""
     req = _fake_request(None)
     with (
         patch("backend.utils.remote_access.is_request_remote", return_value=False),
@@ -172,7 +146,6 @@ def test_c1_3_root_system_deep_health_redacts_paths() -> None:
 
 
 def test_c1_3_admin_health_snapshot_redacts_fos_and_clickhouse_errors() -> None:
-    """health_snapshot must redact filesystem paths from FOS and ClickHouse probe exceptions."""
     admin_health_mod._HEALTH_SNAPSHOT_CACHE.clear()
     fake_ch = MagicMock()
     fake_ch.health.side_effect = RuntimeError("TLS cert missing at /var/lib/clickhouse/client.pem")
@@ -199,7 +172,6 @@ def test_c1_3_admin_health_snapshot_redacts_fos_and_clickhouse_errors() -> None:
 
 
 def test_c1_3_services_crud_sse_redacts_errors() -> None:
-    """SSE error events in services/crud.py must pass exceptions through redact_error_text."""
     req = _fake_request(None)
     body = ServiceCronSettingsBody()
     with patch(
@@ -213,7 +185,6 @@ def test_c1_3_services_crud_sse_redacts_errors() -> None:
 
 
 def test_c1_3_services_vcl_sse_redacts_errors() -> None:
-    """SSE error events in services/vcl.py must pass exceptions through redact_error_text."""
     req = _fake_request(None)
     with (
         patch.object(services_vcl_mod, "load_service_config", return_value={"provisioning": {}, "log_period": 60}),
@@ -242,7 +213,6 @@ def test_c1_3_services_vcl_sse_redacts_errors() -> None:
 
 
 def test_c1_3_provision_reconcile_sse_redacts_errors() -> None:
-    """SSE error events in provision.py reconcile endpoint must redact paths."""
     from backend.models.common import ProvisionReconcileRequest
 
     req_body = ProvisionReconcileRequest(service_id="svc-prov", token="tok-demo")
@@ -261,7 +231,6 @@ def test_c1_3_provision_reconcile_sse_redacts_errors() -> None:
 
 
 def test_c1_3_rum_provisioning_sse_redacts_errors() -> None:
-    """SSE error events in rum/provisioning.py must redact paths."""
     from backend.models.common import RumDisableRequest
 
     req = _fake_request(None)
@@ -280,7 +249,6 @@ def test_c1_3_rum_provisioning_sse_redacts_errors() -> None:
 
 
 def test_c1_3_scoring_vcl_sse_redacts_errors() -> None:
-    """SSE error events in scoring_vcl.py scoring_enable must redact paths."""
     captured_error_event = {}
 
     def _fake_stream(*args, **kwargs):
@@ -301,12 +269,7 @@ def test_c1_3_scoring_vcl_sse_redacts_errors() -> None:
     assert "<path>" in msg
 
 
-# ── C1-4: Defense-in-Depth require_admin & require_service_in_scope ───────────
-
-
 def test_c1_4_services_crud_admin_dependencies_and_scope() -> None:
-    """All admin mutation/log-stream routes in services/crud.py declare Depends(require_admin),
-    GET /services stays analyst-readable, and clear-time-range / ngwaf-sync enforce service scope."""
     admin_paths = {
         ("/services/{service_id}/cron-settings", "POST"),
         ("/cron-runs/{run_id}/stream", "GET"),
@@ -337,11 +300,7 @@ def test_c1_4_services_crud_admin_dependencies_and_scope() -> None:
     assert exc2.value.status_code == 403
 
 
-# ── C1-5: Bounded lookback_hours & Bounded _ALERT_PREVIEW_CACHE ──────────────
-
-
 def test_c1_5_alerts_preview_bounds_lookback_and_cache() -> None:
-    """lookback_hours > 720 is rejected with 422 and _ALERT_PREVIEW_CACHE is a BoundedTTLCache."""
     assert isinstance(alerts_mod._ALERT_PREVIEW_CACHE, BoundedTTLCache)
     assert alerts_mod._ALERT_PREVIEW_CACHE.maxsize <= 256
 
@@ -367,13 +326,7 @@ def test_c1_5_alerts_preview_bounds_lookback_and_cache() -> None:
     assert resp.status_code == 422
 
 
-# ── C2-1: Client-Spoofable Fastly-Client-IP in High-Scale Declarative VCL ────
-
-
 def test_c2_1_declarative_vcl_scrubs_fastly_client_ip_before_capture() -> None:
-    """High-Scale declarative VCL must emit a priority -100 reset snippet for Fastly-Client-IP
-    while keeping _SCRUB_HEADERS free of Fastly-Client-IP so operator VCL between -100 and 10
-    is preserved."""
     assert "Fastly-Client-IP" not in fastly_api._SCRUB_HEADERS
     scrub_stmts = fastly_api.get_scrub_vcl_statements({"groups": ["A"]})
     assert "unset req.http.Fastly-Client-IP;" not in scrub_stmts
@@ -399,14 +352,9 @@ def test_c2_1_declarative_vcl_scrubs_fastly_client_ip_before_capture() -> None:
     assert "set req.http.x-fos-edge-data:ip = req.http.Fastly-Client-IP;" in recv_snippet.body
 
 
-# ── Error Redaction & Regex Hardening Regressions ────────────────────────────
-
-
 def test_w1_1_redact_error_text_scrubs_credentials_headers_aws_and_paths() -> None:
-    """redact_error_text must scrub DSN creds, query/kv secrets, auth headers, AWS keys, and OS paths."""
     from backend.utils.telemetry.logging_config import redact_error_text
 
-    # Use low-entropy synthetic placeholders so secret scanners remain clean.
     raw = (
         "connect failed postgresql://dbuser:demopass00@db.internal:5432/fla "
         "https://svc.local/api?token=demotok00&api_key=demokey00&password=demopw00 "
@@ -438,12 +386,10 @@ def test_w1_1_redact_error_text_scrubs_credentials_headers_aws_and_paths() -> No
 
 
 def test_w1_2_remaining_sse_and_http_error_paths_are_redacted() -> None:
-    """stream_iac_reconcile, provision teardown/reconcile, and orchestrate rollback_err must redact."""
     from backend.models.common import ProvisionReconcileRequest, ProvisionTeardownRequest
     from backend.provision.declarative import orchestrate as orch_mod
     from backend.utils.sse import stream_iac_reconcile
 
-    # 1) stream_iac_reconcile default fallback error event
     with patch(
         "backend.provision.orchestrator.run_with_events",
         side_effect=RuntimeError("boom postgresql://u:demopass11@h/db /etc/fla.conf"),
@@ -454,7 +400,6 @@ def test_w1_2_remaining_sse_and_http_error_paths_are_redacted() -> None:
     assert "/etc/fla.conf" not in out
     assert "[redacted]" in out and "<path>" in out
 
-    # 2) provision_teardown SSE error & warning events
     with (
         patch(
             "backend.config.load_config",
@@ -479,7 +424,6 @@ def test_w1_2_remaining_sse_and_http_error_paths_are_redacted() -> None:
     assert "demofastly22" not in out_td
     assert "/root/key" not in out_td
 
-    # 3) provision_reconcile SSE error redaction
     with (
         patch("backend.config.load_config", return_value=None),
         patch(
@@ -493,7 +437,6 @@ def test_w1_2_remaining_sse_and_http_error_paths_are_redacted() -> None:
     assert "/etc/fastly.ini" not in rec_text
     assert "[redacted]" in rec_text and "<path>" in rec_text
 
-    # 5) orchestrate.py rollback_err status_cb message
     cb_messages: list[str] = []
     fake_state = FeatureState(
         service_id="svc-orch",
@@ -536,8 +479,6 @@ def test_w1_2_remaining_sse_and_http_error_paths_are_redacted() -> None:
 
 
 def test_w1_4_alert_model_bounds_and_preview_lookback_clamping() -> None:
-    """Alert model must enforce bounds on window_min, comparison_period_min, baseline_period_days,
-    and _preview_alert_series must clamp lookback_mins and baseline days."""
     from datetime import UTC, datetime
 
     from pydantic import ValidationError
@@ -556,8 +497,6 @@ def test_w1_4_alert_model_bounds_and_preview_lookback_clamping() -> None:
     with pytest.raises(ValidationError):
         Alert(**{**base, "baseline_period_days": 91})
 
-    # Even with max valid window_min + comparison_period_min (10080 + 43200 + 60 = 53340 > 43200),
-    # _preview_alert_series must clamp lookback_mins to <= 720 * 60 (43200).
     captured_params: list[dict] = []
 
     class _FakeCH:
@@ -584,7 +523,6 @@ def test_w1_4_alert_model_bounds_and_preview_lookback_clamping() -> None:
     first_delta_mins = (captured_params[0]["end"] - captured_params[0]["start"]).total_seconds() / 60.0
     assert first_delta_mins <= 720 * 60
 
-    # Also verify anomaly_zscore clamps baseline days to [1, 90] even if a non-validated object is passed.
     captured_params.clear()
     fake_z_alert = SimpleNamespace(
         metric="5xx",
@@ -608,12 +546,9 @@ def test_w1_4_alert_model_bounds_and_preview_lookback_clamping() -> None:
 
 
 def test_w1_5_sessions_endpoint_scrubs_ua_and_scrub_ip_text_handles_pct_encoded_ipv6(monkeypatch) -> None:
-    """POST /api/sessions must scrub embedded IPs in ua for analyst_no_pii, and scrub_ip_text must
-    scrub percent-encoded IPv6 (%3A / %3a) without corrupting non-IP text."""
     from backend.core.share_db import scrub_ip_text
     from backend.models.analytics import SessionsRequest
 
-    # 1) Percent-encoded IPv6 in scrub_ip_text
     url_upper = "/api/v1?peer=2001%3Adb8%3Aabcd%3A%3A9&ts=12%3A34%3A56&tag=foo%3Abar%3Abaz"
     scrubbed_upper = scrub_ip_text(url_upper)
     assert "2001%3Adb8%3Aabcd%3A%3A9" not in scrubbed_upper
@@ -641,7 +576,6 @@ def test_w1_5_sessions_endpoint_scrubs_ua_and_scrub_ip_text_handles_pct_encoded_
     assert scrub_ip_text("?ip=2001%3Adb8%3A%3A1%3A") == "?ip=2001:db8::%3A"
     assert scrub_ip_text("?addr=fe80%3A%3A1%25eth0") == "?addr=fe80::%25eth0"
 
-    # 2) POST /api/sessions ua scrubbing for analyst_no_pii
     fake_hs_result = {
         "sessions": [
             {
@@ -679,13 +613,10 @@ def test_w1_5_sessions_endpoint_scrubs_ua_and_scrub_ip_text_handles_pct_encoded_
 
 
 def test_w1_6_insights_cache_collapse_guarded_and_locked_semaphores_never_evicted() -> None:
-    """cache_collapse_detail_endpoint must be async and acquire per-service semaphore,
-    and _get_insights_sem must never evict an actively locked semaphore."""
     import inspect
 
     assert inspect.iscoroutinefunction(insights_mod.cache_collapse_detail_endpoint)
 
-    # 1) Never evict actively locked semaphores at capacity
     async def _check_no_locked_eviction() -> None:
         with insights_mod._insights_sems_lock:
             insights_mod._insights_sems.clear()
@@ -710,7 +641,6 @@ def test_w1_6_insights_cache_collapse_guarded_and_locked_semaphores_never_evicte
 
     asyncio.run(_check_no_locked_eviction())
 
-    # 2) cache_collapse_detail_endpoint serializes under _get_insights_sem(service_id)
     from backend.models.analytics import CacheCollapseDetailRequest
 
     async def _check_detail_uses_sem() -> None:
@@ -742,22 +672,17 @@ def test_w1_6_insights_cache_collapse_guarded_and_locked_semaphores_never_evicte
     asyncio.run(_check_detail_uses_sem())
 
 
-# ── Linear-Time Credential Regex & Concurrency Regressions ────────────────────
-
-
 def test_w2_1_url_creds_regex_linear_time_no_redos() -> None:
     """_URL_CREDS_RE must run in linear time (<50ms on 40K adversarial inputs) without ReDoS."""
     import time
 
     from backend.utils.telemetry.logging_config import redact_error_text
 
-    # Sanity check: valid URL credentials are still redacted
     assert (
         redact_error_text("connect postgresql://dbuser:demopass00@db.internal:5432/fla")
         == "connect postgresql://dbuser:[redacted]@db.internal:5432/fla"
     )
 
-    # Adversarial inputs that triggered O(N^2) backtracking in the unanchored scheme regex
     payload_alpha = "a" * 40_000
     t0 = time.perf_counter()
     out_alpha = redact_error_text(payload_alpha)
@@ -774,7 +699,6 @@ def test_w2_1_url_creds_regex_linear_time_no_redos() -> None:
 
 
 def test_w2_2_scrub_ip_text_handles_pct_encoded_delimiters() -> None:
-    """scrub_ip_text must scrub percent-encoded IPv6 and embedded IPv4 preceded by percent-encoded delimiters."""
     from backend.core.share_db import scrub_ip_text
 
     for delim in ("%3D", "%2C", "%20", "%2F", "%3A"):
@@ -804,7 +728,6 @@ def test_w2_2_scrub_ip_text_handles_pct_encoded_delimiters() -> None:
 
 
 def test_w2_3_teardown_removes_reset_client_ip_snippet() -> None:
-    """remove_logging_endpoint(remove_logging=True) must remove the priority -100 Reset Client IP snippet."""
     from contextlib import contextmanager
 
     deleted_paths: list[str] = []
@@ -848,10 +771,8 @@ def test_w2_3_teardown_removes_reset_client_ip_snippet() -> None:
 
 
 def test_w2_4a_orchestrate_cdn_and_infra_reconcile_redact_status_cb(tmp_path) -> None:
-    """reconcile_cdn_service_state and reconcile_infrastructure must redact errors in status_cb."""
     from backend.provision.declarative import orchestrate as orch_mod
 
-    # 1) reconcile_cdn_service_state rollback_err
     cdn_cb: list[str] = []
     fake_cfg = {"fos_proxy": {"service_id": "cdn-1", "domain": "https://cdn.example.com"}}
     fake_lock = MagicMock()
@@ -882,7 +803,6 @@ def test_w2_4a_orchestrate_cdn_and_infra_reconcile_redact_status_cb(tmp_path) ->
     assert "/etc/cdn.conf" not in cdn_joined
     assert "[redacted]" in cdn_joined and "<path>" in cdn_joined
 
-    # 2) reconcile_infrastructure err
     infra_cb: list[str] = []
     fake_desired = SimpleNamespace(compute_scorer=SimpleNamespace(domains=["demo.global.ssl.fastly.net"]))
     with (
@@ -904,10 +824,8 @@ def test_w2_4a_orchestrate_cdn_and_infra_reconcile_redact_status_cb(tmp_path) ->
 
 
 def test_w2_4b_orchestrator_provision_and_teardown_redact_events() -> None:
-    """provision() and perform_teardown() in orchestrator.py must redact raw exceptions in yielded events."""
     from backend.provision import orchestrator as orch_core
 
-    # 1) perform_teardown warning events
     state = {
         "logging_service_id": "svc-td-orch",
         "provisioning": {"endpoint_name": "ep-1"},
@@ -954,7 +872,6 @@ def test_w2_4b_orchestrator_provision_and_teardown_redact_events() -> None:
         assert secret not in serialized, f"Leaked {secret!r} in perform_teardown events"
     assert "[redacted]" in serialized and "<path>" in serialized
 
-    # 2) provision() _PreflightError event
     with (
         patch("backend.config.snapshot_config", return_value=None),
         patch.object(orch_core, "validate_log_format", return_value=[]),
@@ -972,7 +889,6 @@ def test_w2_4b_orchestrator_provision_and_teardown_redact_events() -> None:
 
 
 def test_w2_4c_run_with_events_redacts_error_event() -> None:
-    """run_with_events(raise_on_error=False) in cli.py must redact error messages."""
     from backend.provision.cli import run_with_events
 
     def _boom(status_cb=None):
@@ -988,10 +904,8 @@ def test_w2_4c_run_with_events_redacts_error_event() -> None:
 
 
 def test_w2_4d_provision_router_defensively_redacts_stream_and_reconcile_result() -> None:
-    """provision.py must defensively redact streamed event messages and reconcile result.error."""
     from backend.models.common import ProvisionReconcileRequest, ProvisionTeardownRequest
 
-    # 1) provision_teardown defensive redaction of yielded perform_teardown event messages
     with (
         patch(
             "backend.config.load_config",
@@ -1018,7 +932,6 @@ def test_w2_4d_provision_router_defensively_redacts_stream_and_reconcile_result(
     assert "/etc/td_raw.conf" not in out_td
     assert "[redacted]" in out_td and "<path>" in out_td
 
-    # 2) provision_reconcile redaction of result.error
     fake_result = SimpleNamespace(
         service_id="svc-rec",
         activated_version=None,
@@ -1039,7 +952,6 @@ def test_w2_4d_provision_router_defensively_redacts_stream_and_reconcile_result(
 
 
 def test_w3_1_scrub_ip_text_literal_ipv6_and_at_tab_after_percent_delims() -> None:
-    """Literal-colon IPv6 and IPv4 after percent-encoded delimiters (%3D/%5B/%40/%09) must be scrubbed."""
     from backend.core.share_db import scrub_ip_text
 
     full_v6 = scrub_ip_text("https://example.com/?q=ip%3D2001:0db8:85a3:1111:2222:8a2e:0370:7334")
@@ -1059,7 +971,6 @@ def test_w3_1_scrub_ip_text_literal_ipv6_and_at_tab_after_percent_delims() -> No
 
 
 def test_w3_2_reconcile_status_cb_cli_and_fastly_ops_redact_secrets() -> None:
-    """SSE status callbacks in provision_reconcile, run_with_events, and fastly_ops must redact secrets."""
     from backend.models.common import ProvisionReconcileRequest
     from backend.provision.cli import run_with_events
     from backend.provision.declarative import fastly_ops
@@ -1068,7 +979,6 @@ def test_w3_2_reconcile_status_cb_cli_and_fastly_ops_redact_secrets() -> None:
         "Failed https://admin:demopass31@fos.internal/b Fastly-Key: demofastly31 /srv/fla/s.json AKIA0000000000000031"
     )
 
-    # 1) provision_reconcile status_cb redaction
     def _fake_reconcile(**kwargs):
         kwargs["status_cb"](f"status {secret_err}")
         return SimpleNamespace(
@@ -1089,7 +999,6 @@ def test_w3_2_reconcile_status_cb_cli_and_fastly_ops_redact_secrets() -> None:
     for leaked in ("demopass31", "demofastly31", "/srv/fla/s.json", "AKIA0000000000000031"):
         assert leaked not in out, f"Leaked {leaked} in provision_reconcile status_cb"
 
-    # 2) cli.run_with_events status message redaction
     def _emit_status(status_cb=None):
         if status_cb:
             status_cb(f"cli status {secret_err}")
@@ -1100,7 +1009,6 @@ def test_w3_2_reconcile_status_cb_cli_and_fastly_ops_redact_secrets() -> None:
     for leaked in ("demopass31", "demofastly31", "/srv/fla/s.json", "AKIA0000000000000031"):
         assert leaked not in cli_serialized, f"Leaked {leaked} in run_with_events status"
 
-    # 3) fastly_ops._upload_rum_tracker_best_effort and endpoint install status_cb redaction
     seen: list[str] = []
     with patch.object(fastly_ops, "upload_rum_tracker_js", side_effect=RuntimeError(secret_err)):
         fastly_ops._upload_rum_tracker_best_effort("svc-w3", "tok-demo", status_cb=seen.append)
@@ -1110,7 +1018,6 @@ def test_w3_2_reconcile_status_cb_cli_and_fastly_ops_redact_secrets() -> None:
 
 
 def test_w4_redact_error_text_json_reprs_and_quoted_libpq_passwords() -> None:
-    """redact_error_text must redact JSON/dict secret reprs, quoted libpq passwords with spaces, and app secret keys."""
     from backend.utils.telemetry.logging_config import redact_error_text
 
     sample = (

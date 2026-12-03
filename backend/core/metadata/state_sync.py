@@ -24,8 +24,6 @@ from backend.core.metadata.admin_state import (
 
 logger = logging.getLogger(__name__)
 
-# ── FOS Admin State & Scoring Matrix Sync (folded from backend.state_sync) ────
-
 
 def _meta_prefix(source: dict) -> str:
     """Return the ``meta/`` (or ``<prefix>/meta/``) prefix
@@ -124,7 +122,7 @@ def restore_scoring_matrix_version(service_id: str, version: str) -> dict | None
 
 def publish_matrix_to_fos(service_id: str, matrix: dict) -> None:
     """Upload the trained scoring matrix JSON to FOS so analyst replicas
-    + the prod VM backend can fetch the same matrix the admin host has on disk.
+    and backend replicas can fetch the same matrix the admin host has on disk.
     """
     source = get_source_for_service(service_id)
     if not source:
@@ -199,7 +197,6 @@ def _cdn_get(source: dict, key: str) -> bytes:
 
 
 def _read_fos_json(source: dict, key: str, *, swallow_cdn_404: bool = False) -> Any:
-    """Read and JSON-decode *key* from CDN (when configured) or S3."""
     if (source.get("cdn_url") or "").rstrip("/"):
         try:
             body = _cdn_get(source, key)
@@ -265,8 +262,6 @@ def export_admin_state(service_id: str):
     except Exception as e:
         logger.warning(f"[state_sync] Failed to export admin state: {e}")
 
-
-# ── Postgres DR State Snapshot (meta/dr_state.json) ──────────────────────────
 
 DR_STATE_SCHEMA_VERSION = 1
 

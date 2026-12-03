@@ -205,8 +205,6 @@ describe("readLogs", () => {
   });
 
   it("restarts the source walk from the first page when a source changed under it", async () => {
-    // The server answers 409 when an outbox record a cursor was mid-way through was
-    // rewritten; the walk starts over instead of failing the whole live view.
     const urls: string[] = [];
     const { src } = source({ manifest: [{ files: [], next_cursor: null }], files: {} });
     const manifest = src.fetchJson.bind(src);
@@ -535,7 +533,6 @@ describe("tagged compact files (Rust parity)", () => {
       ...invRange,
       latestCompleteSnapshotOnly: true,
     });
-    // Must read k3b (newest) and k3a (overlaps snap3's requested_at), and skip k1 and k2!
     expect([...log.files].sort()).toEqual([k3a, k3b].sort());
     expect(result.rows.map((r) => r.event_id).sort()).toEqual(["s3-done", "s3-obj1", "s3-obj2"]);
   });
@@ -626,7 +623,6 @@ describe("tagged compact files (Rust parity)", () => {
     };
 
     const pending = readLogs(src, "fos_usage", range);
-    // Allow microtasks/manifest fetch to dispatch the first wave.
     for (let i = 0; i < 10 && !started.has(late); i++) {
       await new Promise((r) => setTimeout(r, 5));
     }
@@ -647,7 +643,6 @@ describe("tagged compact files (Rust parity)", () => {
     const w1 = windowKey(10, a, 1);
     const w2 = windowKey(10, a + 5, 1);
     const late = windowKey(10, a + 15, 1);
-    // Claims n2 rows in key, but parquet actually only has 1 row -> must fall back to w1 + w2.
     const badCompact = tagged(a + 30, 2, t1 + t2);
     const { src, log } = source({
       live: noLive,
@@ -840,7 +835,6 @@ describe("tagged compact files (Rust parity)", () => {
     });
     src.cacheScope = "scope-proj-test";
 
-    // 1. Projected read populates projected cache entry only.
     const proj1 = await readLogs(src, {
       kind: "fos_usage",
       ...range,
@@ -860,7 +854,6 @@ describe("tagged compact files (Rust parity)", () => {
     expect(full.rows[0].op).toBe("GET");
     expect(full.rows[0].event_id).toBe("e2");
 
-    // 3. Subsequent projected read with different columns reuses the full "*" decoded entry (0 extra fetches).
     const proj2 = await readLogs(src, {
       kind: "fos_usage",
       ...range,
@@ -1129,7 +1122,6 @@ describe("tagged compact files (Rust parity)", () => {
       sort: false,
     });
 
-    // Wait a tick for all three readLogs calls to reach load(file).
     await new Promise((r) => setTimeout(r, 10));
     expect(fetchCount).toBe(1);
 
@@ -1492,13 +1484,10 @@ describe("tagged compact files (Rust parity)", () => {
       outputsFromMs,
     });
 
-    // histKey (< outputsFromMs, no parquet_deleted): projected via Range, zero whole fetchFile
     expect(rangeCallsByKey.get(histKey)).toBeGreaterThan(0);
     expect(log.files).not.toContain(histKey);
-    // delKey (< outputsFromMs, has parquet_deleted): fell back to fetchFile to read output_keys_json
     expect(log.files).toContain(delKey);
     expect(result.deletedParquetKeys).toEqual(["processed/request/deleted-part.parquet"]);
-    // recentKey (>= outputsFromMs): fetched whole directly with 0 Range probes
     expect(rangeCallsByKey.get(recentKey)).toBeUndefined();
     expect(log.files).toContain(recentKey);
     expect(result.intervals.length).toBeGreaterThan(0);

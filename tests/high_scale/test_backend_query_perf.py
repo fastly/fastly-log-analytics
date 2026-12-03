@@ -1,5 +1,3 @@
-"""Regression tests for High-Scale backend query performance and lifecycle behavior."""
-
 from __future__ import annotations
 
 import threading
@@ -24,7 +22,6 @@ pytestmark = pytest.mark.no_postgres
 def test_concurrent_billing_indexes_include_all_five_partial_covering_indexes() -> None:
     idx_map = dict(cp_mod._CONCURRENT_BILLING_INDEXES)
 
-    # All existing indexes remain intact.
     for existing in (
         cp_mod.SOURCE_OBJECTS_BILLING_INDEX,
         cp_mod.SOURCE_OBJECTS_UPDATED_BILLING_INDEX,
@@ -143,9 +140,7 @@ def test_s3_lister_should_backscan_minute_allows_12_with_1_5s_cooldown(
     lister = S3SourceObjectLister(MagicMock(), bucket="bkt")
     key = "raw/request/year=2026/month=11/day=30/hour=12/minute=00/"
 
-    # First call succeeds.
     assert lister._should_backscan_minute(key) is True
-    # Cooldown < 1.5s is rejected; >= 1.5s is allowed up to 12 total calls.
     fake_now["t"] += 1.4
     assert lister._should_backscan_minute(key) is False
 
@@ -153,7 +148,6 @@ def test_s3_lister_should_backscan_minute_allows_12_with_1_5s_cooldown(
         fake_now["t"] += 1.5
         assert lister._should_backscan_minute(key) is True
 
-    # 13th call after full cooldown is rejected by the cap of 12.
     fake_now["t"] += 10.0
     assert lister._should_backscan_minute(key) is False
 
@@ -273,7 +267,6 @@ def test_network_long_range_burst_fallbacks_use_ordinal_sampling_and_cache_pop_f
 
     def _pop_handler(sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
         if "UNION ALL" in sql:
-            # PK time-window sample missed burst traffic; rollup branch present.
             return [
                 {
                     "kind": "rollup",
@@ -299,7 +292,6 @@ def test_network_long_range_burst_fallbacks_use_ordinal_sampling_and_cache_pop_f
     assert pop_res.data[0].requests == 5000
     assert any(v[1] == 10 for v in hs_network._pop_fact_cache.values())
 
-    # Subsequent transport metrics over a missed PK burst uses ordinal sampling % 10 too (no stride=1 full scan).
     def _tr_handler(sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
         if "FROM network_minute_dimensions" in sql:
             return []
@@ -331,7 +323,6 @@ def test_network_long_range_burst_fallbacks_use_ordinal_sampling_and_cache_pop_f
     assert tr_res.total_requests == 3000
     assert tr_res.bandwidth_bytes == 300000
 
-    # Cached (rows, 10) from get_transport_metrics drives exact scale=10 in get_pop_health when rollup absent.
     hs_network._network_memo.cache.clear()
     pop2_res = hs_network.get_pop_health(
         tr_svc,  # type: ignore[arg-type]

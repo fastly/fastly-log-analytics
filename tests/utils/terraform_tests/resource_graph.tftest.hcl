@@ -1,10 +1,6 @@
-# Resource-graph assertions (TESTING_PLAN_3 item 16).
-#
 # Run via `terraform test` against a tmp directory seeded with the
 # generator's output + the `_providers.tf` stub from
-# `tests/utils/test_terraform_resource_graph.py`. Uses `command = plan` so
-# no real Fastly/AWS calls happen; assertions only inspect the planned
-# resource graph.
+# `tests/utils/test_terraform_gen.py` (`command = plan`, offline).
 
 run "fos_bucket_resource_exists" {
   command = plan
@@ -35,8 +31,6 @@ run "cdn_proxy_has_both_required_dictionaries" {
 run "cdn_proxy_has_fos_origin_backend" {
   command = plan
 
-  # Without a backend pointing at *.fastlystorage.app, the CDN serves no
-  # logs. This is the spine of the dashboard's read path.
   assert {
     condition = length([
       for b in fastly_service_vcl.cdn_proxy.backend :
@@ -76,8 +70,6 @@ run "cdn_proxy_has_required_cdn_snippets" {
 run "logging_service_has_logging_fos_endpoint" {
   command = plan
 
-  # The whole pipeline starts here — fastly writes log batches to FOS via
-  # this native endpoint. Assert the bucket and region plumb through.
   assert {
     condition = length([
       for ep in fastly_service_vcl.logging_service.logging_fos :

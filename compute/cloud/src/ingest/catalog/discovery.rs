@@ -1635,7 +1635,6 @@ mod tests {
             }
         }
 
-        // Case 3: Hour 0 = 499 unbundled summaries, Hour 1 = closed hour_bundle (10 windows), Hour 2 = 1 summary.
         {
             let hour0 = BASE;
             let hour1 = BASE + 3600;
@@ -2096,7 +2095,6 @@ mod tests {
             .iter()
             .any(|(k, _)| k == "processed/_catalog/hb-max.json"));
 
-        // 3. walk with hour near i64::MAX and forked_page with >FORK_DAY_INDEXES days ending near i64::MAX
         let aligned_max_day = i64::MAX - i64::MAX.rem_euclid(86_400);
         let mut days_map = BTreeMap::new();
         for i in 0..14i64 {
@@ -2205,7 +2203,6 @@ mod tests {
                 vcpu_start: 0,
             };
 
-            // 1. walk (via page)
             let walk_res = page(&store, hour, hour + 3600, false, false, None);
             assert_eq!(
                 walk_res.err().as_deref(),
@@ -2213,7 +2210,6 @@ mod tests {
                 "({label}): discovery::walk Day validation mismatch"
             );
 
-            // 2. forked_page (> FORK_MIN_SECONDS and <= FORK_DAY_INDEXES so it reads Day indexes)
             let fork_res = forked_page(
                 &store,
                 hour,

@@ -1,7 +1,3 @@
-/**
- * MSW request handlers for vitest + backend contract test runner helpers.
- */
-
 import { spawn, type ChildProcess } from 'node:child_process'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -92,7 +88,6 @@ export const CMCD_FIXTURE = {
 }
 
 export const handlers = [
-  // ── Bootstrap + service catalog ────────────────────────────────────
   get('/api/bootstrap', { services: defaultServiceList, active_service_id: 'svc-default' }),
   get('/api/services', { services: defaultServiceList }),
   http.get(url('/api/health'), okFor('/api/health', 'get', { status: 'ok', version: 'test' })),
@@ -135,7 +130,6 @@ export const handlers = [
   ),
   http.get(url('/api/schema'), okFor('/api/schema', 'get', { schema: [], table_name: 'logs' })),
 
-  // ── Log-fields catalog + per-service introspection ─────────────────
   get('/api/log-fields/catalog', { fields: [], custom_fields: [], version: 'test' }),
   get('/api/log-extents', { ts_min: null, ts_max: null, count: 0 }),
   get('/api/insight-availability', { available: false, ts_min: null, ts_max: null }),
@@ -148,7 +142,6 @@ export const handlers = [
   put('/api/services/:service_id/custom-fields/:field_name', { ok: true }),
   del('/api/services/:service_id/custom-fields/:field_name'),
 
-  // ── Session scoring + RUM versions ─────────────────────────────────
   get('/api/services/:service_id/scoring/analytics', {
     health: null,
     top_flagged: { rows: [] },
@@ -203,7 +196,6 @@ export const handlers = [
   }),
   get('/api/services/:service_id/rum/versions', { available: [], current: null, latest: null, update_available: false }),
 
-  // ── Dashboard / analytics aggregates ───────────────────────────────
   post('/api/dashboard/aggregates', { rows: [], columns: [], total: 0 }),
   post('/api/insights', { insights: [], next_cursor: null }),
   post('/api/insights/cache-collapse-detail', {
@@ -242,7 +234,6 @@ export const handlers = [
     end: '',
   }),
 
-  // ── Sessions, Alerts, Saved views, Provisioning ────────────────────
   get('/api/sessions/detail', { session_id: null, events: [] }),
   get('/api/alerts/', { data: [] }),
   get('/api/alerts/:service_id', { data: [] }),
@@ -283,7 +274,6 @@ export const handlers = [
     new HttpResponse(new Uint8Array([0x50, 0x4b, 0x05, 0x06]), { headers: { 'Content-Type': 'application/zip' } }),
   ),
 
-  // ── Admin & OpenAPI-checked routes ─────────────────────────────────
   get('/api/admin/bot-sources', { sources: [], rdns: { total: 0, pending: 0 } }),
   get('/api/bot-sources/classifier', { enabled_ua_source_ids: ['well-known-bots'], generation: null }),
   http.post(url('/api/admin/bot-sources/:source_id/refresh'), okFor('/api/admin/bot-sources/{source_id}/refresh', 'post', { ok: true, source: {} })),
@@ -351,7 +341,6 @@ export const handlers = [
   http.post(url('/api/debug/clear-postgres'), okFor('/api/debug/clear-postgres', 'post', { ok: true, buffer_size: 0, buffer_cap: 0, dropped: 0 })),
   del('/api/cron-runs'),
 
-  // ── Share-admin + Quarantine + Auth ────────────────────────────────
   get('/api/admin/share/status', { active: false, sessions: [] }),
   get('/api/admin/share/live', { sessions: [] }),
   get('/api/admin/share/audit-logs', { logs: [] }),
@@ -389,7 +378,6 @@ export const handlers = [
   post('/api/login', { ok: true }),
   get('/api/auth', { authenticated: true, role: 'admin' }),
 
-  // ── High-traffic analytics POSTs & Telemetry ───────────────────────
   post('/api/sessions', { sessions: [], total: 0 }),
   post('/api/sessions/detail', { events: [], detail: null }),
   post('/api/network-quality', { buckets: [], pop_breakdown: [] }),
@@ -413,8 +401,6 @@ export const handlers = [
 ]
 
 export const server = setupServer(...handlers)
-
-// ── Backend contract/E2E test runner helpers ──────────────────────────
 
 const PORT = 13003
 const HOST = '127.0.0.1'
@@ -534,7 +520,6 @@ export async function stopBackend(): Promise<void> {
     try {
       rmSync(sandbox, { recursive: true, force: true })
     } catch {
-      /* Sandbox cleanup is best-effort. */
     }
     sandbox = null
   }

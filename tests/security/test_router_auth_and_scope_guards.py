@@ -1,5 +1,3 @@
-"""Security regression tests for High-Scale backend router auth and scope guards."""
-
 from __future__ import annotations
 
 import hashlib
@@ -29,9 +27,6 @@ def _make_memory_share_db() -> sqlite3.Connection:
         con.execute(stmt)
     con.commit()
     return con
-
-
-# ── 1. gdpr_erase audit-log PII leak ─────────────────────────────────────────
 
 
 def test_gdpr_erase_does_not_write_plaintext_email_to_audit_log() -> None:
@@ -68,9 +63,6 @@ def test_gdpr_erase_does_not_write_plaintext_email_to_audit_log() -> None:
     assert details["reason"] == "DSR-B1-001"
 
 
-# ── 2. OAuth PKCE flow-state cookie Secure flag behind TLS proxy ─────────────
-
-
 def test_oauth_authorize_sets_secure_flow_state_cookie_behind_tls_proxy(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -88,7 +80,6 @@ def test_oauth_authorize_sets_secure_flow_state_cookie_behind_tls_proxy(
     app = FastAPI()
     app.include_router(invites_mod.share_oauth_router)
 
-    # Case A: Internal HTTP request behind TLS proxy (public_url is https://)
     with TestClient(app, base_url="http://127.0.0.1:8000") as client:
         r_pub = client.get(
             "/api/share/oauth/authorize",
@@ -103,7 +94,6 @@ def test_oauth_authorize_sets_secure_flow_state_cookie_behind_tls_proxy(
     assert "httponly" in flow_cookie_pub.lower()
     assert "samesite=lax" in flow_cookie_pub.lower()
 
-    # Case B: Internal HTTP request with X-Forwarded-Proto: https even if public_url is http://
     monkeypatch.setattr(mgr, "public_url", lambda: "http://internal-backend:8000")
     with TestClient(app, base_url="http://127.0.0.1:8000") as client:
         r_xfp = client.get(
@@ -118,9 +108,6 @@ def test_oauth_authorize_sets_secure_flow_state_cookie_behind_tls_proxy(
     assert "secure" in flow_cookie_xfp.lower()
     assert "httponly" in flow_cookie_xfp.lower()
     assert "samesite=lax" in flow_cookie_xfp.lower()
-
-
-# ── 3. share_claim IP whitelist + no token[:6] logging; share_login oracle ───
 
 
 def test_share_claim_enforces_ip_whitelist_and_never_logs_raw_token_prefix(
@@ -145,8 +132,6 @@ def test_share_claim_enforces_ip_whitelist_and_never_logs_raw_token_prefix(
         con=con,
     )
 
-    # Non-whitelisted IP must be rejected with 403, must not receive invite PII,
-    # AND must NOT burn the single-use claim token so a subsequent whitelisted claim succeeds.
     single_use_token = share_db.create_claim_token(invite["id"], ttl_hours=1, con=con)
     with TestClient(app, client=("198.51.100.77", 50000)) as client:
         r_blocked = client.post(f"/api/share/claim/{single_use_token}")
@@ -154,7 +139,6 @@ def test_share_claim_enforces_ip_whitelist_and_never_logs_raw_token_prefix(
     assert r_blocked.json()["detail"]["error"] == "ip_not_whitelisted"
     assert "scoped@example.com" not in r_blocked.text
 
-    # Whitelisted IP succeeds using the SAME token (proving rejected IP did not burn it)
     with TestClient(app, client=("10.10.1.5", 50000)) as client:
         r_ok = client.post(f"/api/share/claim/{single_use_token}")
         r_replay = client.post(f"/api/share/claim/{single_use_token}")
@@ -163,7 +147,6 @@ def test_share_claim_enforces_ip_whitelist_and_never_logs_raw_token_prefix(
     assert r_replay.status_code == 404
     assert r_replay.json()["detail"]["error"] == "invalid_or_used"
 
-    # Invalid token attempt also must not leak raw token[:6] into audit logs
     bogus_token = "claim-invalid-" + "0" * 12
     with TestClient(app, client=("10.10.1.5", 50000)) as client:
         r_bad = client.post(f"/api/share/claim/{bogus_token}")
@@ -213,17 +196,12 @@ def test_share_login_normalizes_ip_whitelist_rejection_to_401_no_oracle(
             json={"email": "locked@example.com", "passcode": "ocean-breeze-cabin-42"},
         )
 
-    # Must be byte-identical status & error body so attacker cannot enumerate valid credentials
     assert r_wrong_pw.status_code == 401
     assert r_right_pw_bad_ip.status_code == 401
     assert r_right_pw_bad_ip.json() == r_wrong_pw.json() == {"detail": {"error": "invalid_credentials"}}
 
-    # Admin audit log still records the specific reason for defenders
     audit_rows = share_db.get_share_audit_logs(limit=20, con=con)
     assert any(r["event_type"] == "LOGIN_FAIL" and "IP not in whitelist" in r["details"] for r in audit_rows)
-
-
-# ── 4. mock_idp_router mount gating & redirect validation ────────────────────
 
 
 def test_mock_idp_router_enforces_enabled_gate_and_rejects_production(
@@ -232,14 +210,12 @@ def test_mock_idp_router_enforces_enabled_gate_and_rejects_production(
     app = FastAPI()
     app.include_router(tunnel_routes_mod.mock_idp_router)
 
-    # Disabled by default -> 404 even if router is mounted directly
     monkeypatch.delenv("OAUTH_MOCK_IDP", raising=False)
     monkeypatch.delenv("FLA_PRODUCTION", raising=False)
     with TestClient(app) as client:
         r_off = client.get("/mock-idp/.well-known/openid-configuration")
     assert r_off.status_code == 404
 
-    # Production with OAUTH_MOCK_IDP=1 -> refuses (RuntimeError)
     monkeypatch.setenv("OAUTH_MOCK_IDP", "1")
     monkeypatch.setenv("FLA_PRODUCTION", "1")
     with pytest.raises(RuntimeError, match="OAUTH_MOCK_IDP must not be enabled in production"):
@@ -336,9 +312,6 @@ def test_mock_idp_authorize_allows_local_and_relative_redirects(
     assert "code" in qs
 
 
-# ── 5. webhook_url SSRF hardening + alerts.py deduplication ──────────────────
-
-
 @pytest.mark.parametrize(
     "blocked_host",
     [
@@ -412,9 +385,6 @@ def test_alerts_router_delegates_webhook_validation_to_webhook_url_module(
     assert seen == ["https://hooks.example.com/test"]
     assert exc_info.value.status_code == 400
     assert exc_info.value.detail == {"error": "invalid_webhook_url", "message": "spy_rejected"}
-
-
-# ── 6. Hardening: OAuth callback Secure, ISATAP, non-canonical IPv4, IDNA, port/CRLF, IPv6 Host ──
 
 
 def test_oauth_callback_sets_secure_cookies_with_x_forwarded_proto_https(

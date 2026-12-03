@@ -1,5 +1,5 @@
 //! Per-window RUM summary (`processed/rum/summary/`), summarizing `client_vitals` and
-//! `client_errors` batches for `rum.ts` `queryRumAnalytics`.
+//! `client_errors` batches for `frontend/lib/cloud-engine/rum-rollup.ts`.
 
 use super::{
     convert,

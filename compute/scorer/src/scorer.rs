@@ -2,15 +2,13 @@
 //!
 //! Mirrors `backend/scoring/__init__.py`. Constants are pinned to the same
 //! values; the math is the same algebraic identity for variance and the
-//! same `-log10(p) * 100/6` curve for the L2 score. Every Python test in
-//! `tests/scoring/test_scorer_parity_and_vectors.py` has a paired Rust test here so behavioural
-//! drift between the two impls is caught at build time.
+//! same `-log10(p) * 100/6` curve for the L2 score. Every Python parity vector in
+//! `tests/scoring/test_scorer_and_matrix.py` has a paired Rust test here so behavioral
+//! drift between the two implementations is caught at test time.
 
 use crate::cookie::{quantize_score, SessionState, DWELL_WINDOW_SIZE};
 use crate::matrix::TransitionMatrix;
 use crate::normalize::Route;
-
-// ── Layer 1 tuning ──────────────────────────────────────────────────────────
 
 pub const L1_TIMING_WARMUP_SEQ: u16 = 3;
 pub const L1_FAST_DWELL_THRESHOLD_S: f64 = 0.20;
@@ -28,8 +26,6 @@ pub const L1_SCORE_COOKIE_MISSING: u8 = 75;
 // (which can come from a fresh visitor or privacy-mode browser), so tampered
 // sessions cap at 100 rather than the 75 ceiling missing/expired share.
 pub const L1_SCORE_COOKIE_TAMPERED: u8 = 100;
-
-// ── Layer 2 tuning ──────────────────────────────────────────────────────────
 
 pub const L2_LAPLACE_ALPHA: f64 = 0.5;
 pub const L2_SKIPGRAM_BETA: f64 = 0.7;
@@ -52,8 +48,6 @@ pub fn l2_score_from_trans_prob(p: f64) -> u8 {
     // as cookie.rs's bucket rounding).
     compute_common::num::round_ties_even(clamped) as u8
 }
-
-// ── Combined output ─────────────────────────────────────────────────────────
 
 #[derive(Debug, Default, Clone)]
 pub struct ScoreResult {
@@ -80,8 +74,6 @@ impl ScoreResult {
         ]
     }
 }
-
-// ── Layer 1 ─────────────────────────────────────────────────────────────────
 
 fn mean_variance_slice(dwells: &[u16]) -> (f64, f64) {
     if dwells.is_empty() {
@@ -152,24 +144,11 @@ pub fn score_layer1(state: &SessionState) -> (u8, Vec<String>, f64, f64) {
     (score.min(100), reasons, mean, var)
 }
 
-// ── Layer 2 ─────────────────────────────────────────────────────────────────
-
 fn transition_prob(matrix: &TransitionMatrix, prev: &str, current: &str, vocab_size: u32) -> f64 {
     let v = vocab_size as f64;
     let has_rows = matrix.has_rows();
     let prev_id = matrix.route_id(prev);
-    // Fail closed on an unseen prev route in a POPULATED matrix — mirrors
-    // backend/scoring/__init__.py::_transition_prob. An unseen prev row isn't
-    // neutral; it's a transition the model never observed (the shape of
-    // evasion: prepend an untracked route to dodge the shield). Return the
-    // floor so l2_score_from_trans_prob maps it to the max anomaly score.
-    // "Known prev" = in the vocab AND seen as a transition SOURCE (row_total > 0).
-    // A curr-only route (present in the matrix but row_total 0 — seen only as a
-    // destination) is treated as UNSEEN: we fail closed on the VALUE, not mere
-    // key presence. (Python's _transition_prob mirrors this exactly:
-    // `row_totals.get(prev) <= 0` → floor; EC-04 aligned the two for a
-    // key-present-zero prev.) A truly empty matrix still falls through to the
-    // uniform prior below so L2 self-disables until trained.
+    // ADR-025: Fail closed to `1e-12` when `prev` has zero outgoing transitions in a populated matrix so untracked prefixes cannot evade L2.
     let prev_is_known = matches!(prev_id, Some(id) if matrix.row_total(id) > 0);
     if has_rows && !prev_is_known {
         return 1e-12;
@@ -224,8 +203,6 @@ pub fn score_layer2(
     };
     (score, reasons, trans_prob)
 }
-
-// ── Combined ────────────────────────────────────────────────────────────────
 
 /// Length of the L2 opt-in fade-in, in days. On operator opt-in, L2's weight in
 /// the enforced combined score ramps linearly 0 → 1 over this window from the
@@ -368,8 +345,6 @@ mod tests {
         TransitionMatrix::from_counts("test-v1", vocab_size, counts)
     }
 
-    // ── running_mean_variance ────────────────────────────────────────────────
-
     #[test]
     fn running_seq_zero_returns_zeros() {
         let (m, v) = running_mean_variance(&state(0, &[]));
@@ -408,8 +383,6 @@ mod tests {
         assert!((m - 1.0).abs() < 1e-9);
         assert!(v.abs() < 1e-9);
     }
-
-    // ── Layer 1 warmup gate ──────────────────────────────────────────────────
 
     #[test]
     fn l1_below_warmup_no_rules_fire() {
@@ -497,8 +470,6 @@ mod tests {
         assert_eq!(score_b, 0);
         assert!(reasons_b.is_empty());
     }
-
-    // ── Layer 2 ──────────────────────────────────────────────────────────────
 
     #[test]
     fn l2_score_curve_pinned() {
@@ -625,15 +596,13 @@ mod tests {
         let (score, reasons, p) = score_layer2(
             Some(&m),
             Some(&r("/about-us", "content")),
-            Some(&r("/never-visited-anchor", "product")), // unseen anchor
+            Some(&r("/never-visited-anchor", "product")),
             &r("/checkout", "checkout"),
         );
         assert!(p < 0.001);
         assert!(score >= 50);
         assert!(reasons.contains(&"low-transition-prob".to_string()));
     }
-
-    // ── Opt-in ramp weight ───────────────────────────────────────────────────
 
     #[test]
     fn optin_ramp_weight_pinned() {
@@ -645,8 +614,6 @@ mod tests {
         assert_eq!(optin_ramp_weight(3.0), 1.0);
         assert_eq!(optin_ramp_weight(30.0), 1.0);
     }
-
-    // ── Combined output ──────────────────────────────────────────────────────
 
     #[test]
     fn combined_clean_session_zero() {
@@ -691,7 +658,7 @@ mod tests {
 
     #[test]
     fn combined_caps_at_100() {
-        let s = state(10, &[0; 9]); // fast
+        let s = state(10, &[0; 9]);
         let mut m = matrix(&[("/a", &[("/b", 1)])], 1000);
         m.set_row_total("/a", 1_000_000);
         let r1 = r("/a", "other");
@@ -704,7 +671,7 @@ mod tests {
             prev_anchor_route: None,
             matrix: Some(&m),
             l2_enforce_enabled: true,
-            l2_days_since_optin: 30.0, // fully ramped
+            l2_days_since_optin: 30.0,
         });
         assert_eq!(result.score, 100);
     }
@@ -789,7 +756,7 @@ mod tests {
         // score==100 hard-block bar — the admin enforcement UI keys hard blocks
         // on 100, and the ramp opens at 0 the moment you opt in. Guards against
         // a step-change block the instant the operator flips the switch.
-        let s = state(10, &[5; 9]); // clean L1
+        let s = state(10, &[5; 9]);
         let m = matrix(&[("/home", &[("/products", 100)])], 10);
         let prev = r("/never-seen-prev", "other");
         let cur = r("/products", "product");
@@ -801,7 +768,7 @@ mod tests {
             prev_anchor_route: None,
             matrix: Some(&m),
             l2_enforce_enabled: true,
-            l2_days_since_optin: 0.0, // just opted in
+            l2_days_since_optin: 0.0,
         });
         assert_eq!(result.l2_score, 100, "L2 sub-score still computed");
         assert!(

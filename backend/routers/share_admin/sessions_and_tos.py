@@ -56,7 +56,6 @@ sessions_admin_router = APIRouter()
 share_auth_router = APIRouter(prefix="/api/share", tags=["share-auth"], responses=DEFAULT_ERROR_RESPONSES)
 
 
-# ── Sessions, Backup, GDPR, Settings, TOS ───────────────────────────────────
 @sessions_admin_router.post("/sessions/{session_id}/boot", response_model=OkResponse)
 def boot_session(session_id: str, request: Request):
     if not get_tunnel_manager().boot_session(session_id, reason="admin boot"):
@@ -182,7 +181,6 @@ def trigger_share_purge(
     return {"ok": True, **stats}
 
 
-# ── Analyst Auth Routes (/api/share/*) ──────────────────────────────────────
 @share_auth_router.get("/auth-config", response_model=AuthConfigResponse)
 def share_auth_config():
     return AuthConfigResponse(

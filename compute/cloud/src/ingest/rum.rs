@@ -1,8 +1,8 @@
-//! RUM beacon conversion: the `raw/rum/` stream into `processed/rum/client_vitals/` and
-//! `processed/rum/client_errors/` window files, through the same coordinator, worker shards and
-//! window naming as requests (no summaries). A port of v3's `_parse_rum_line` and
-//! `extract_metrics_from_faro_payload`; `timestamp` is milliseconds (from `ts_ms` when logged)
-//! where v3 kept microseconds of the second-precision `timestamp`.
+//! RUM beacon conversion: the `raw/rum/` stream into `processed/rum/client_vitals/`,
+//! `processed/rum/client_errors/`, and per-window `processed/rum/summary/` files through the
+//! same coordinator, worker shards, and window naming as requests. A port of v3's
+//! `_parse_rum_line` and `extract_metrics_from_faro_payload`; `timestamp` is milliseconds
+//! (from `ts_ms` when logged) where v3 kept microseconds of the second-precision `timestamp`.
 
 use super::convert::{self, ConvertError, ObjectRows};
 use arrow_array::{
@@ -142,7 +142,6 @@ fn text(value: &Value) -> String {
     }
 }
 
-/// The first truthy of `keys` in `object`, as text.
 fn first(object: &Map<String, Value>, keys: &[&str]) -> Option<String> {
     keys.iter()
         .find_map(|key| truthy(object.get(*key)))

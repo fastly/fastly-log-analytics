@@ -1,10 +1,9 @@
 /**
- * RUM Admin Configuration Page
- * Mirrors session_scoring/page.tsx and admin/queue/page.tsx patterns:
+ * RUM Admin Configuration Page (`/admin/rum`).
+ * Mirrors `admin/session-scoring/page.tsx` and `admin/queue/page.tsx`:
  * - Enable/disable RUM via SSE modal
  * - Status display (enabled, drift, capture settings, Faro SDK version)
- * - Zero-CLS pre-allocated layout reservations & manual refresh
- * - Admin-only access
+ * - Pre-allocated layout reservations & manual refresh (admin-only)
  */
 
 import { Suspense } from 'react';

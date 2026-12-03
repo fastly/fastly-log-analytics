@@ -333,7 +333,6 @@ function rewriteSqlTableRefs(
     ...(extraAllowedTables ? Array.from(extraAllowedTables, (t) => t.toLowerCase()) : []),
   ]);
 
-  // Extract all user-defined CTE aliases across all query/subquery WITH blocks
   const userCteAliases = new Set<string>();
   for (let i = 0; i < tokens.length; i++) {
     const tok = tokens[i];
@@ -529,7 +528,6 @@ function rewriteSqlTableRefs(
       continue;
     }
 
-    // Strip `main.` / `"main".` before any known/allowed table anywhere outside strings/comments
     if (
       (tok.kind === "word" || tok.kind === "quoted_ident") &&
       tok.lower === "main" &&

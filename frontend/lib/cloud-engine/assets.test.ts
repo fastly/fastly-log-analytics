@@ -146,9 +146,7 @@ describe("Feature F22 — Assets & Shielding cloud-engine", () => {
     expect(res.summary.total_requests).toBe(4);
     expect(res.asset_type_breakdown.map((row) => [row.asset_type, row.requests]))
       .toEqual([["JavaScript/CSS", 3], ["Images", 1]]);
-    // Compressible URLs served uncompressed (the PNG isn't compressible text).
     expect(res.large_uncompressed_assets.map((row) => row.url).sort()).toEqual(["/styles.css", "/vendor-uncompressed.js"]);
-    // Static URLs answered with a MISS.
     expect(res.low_ttl_assets.map((row) => row.url).sort()).toEqual(["/logo.png", "/styles.css", "/vendor-uncompressed.js"]);
 
     const filtered = await queryAssetsAggregates({

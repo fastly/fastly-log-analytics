@@ -305,9 +305,6 @@ def query_monitor_config() -> QueryMonitorConfigResponse:
     return QueryMonitorConfigResponse(enabled=_enabled())
 
 
-# ── Admin usage-logging + system-jobs endpoints (folded from admin_usage.py) ──
-
-
 @router.get(
     "/admin/usage-logging",
     response_model=UsageLoggingConfigResponse,

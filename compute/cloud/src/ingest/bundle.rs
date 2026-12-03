@@ -32,23 +32,20 @@
 //! bundle keeps the top [`HOUR_TOP_K`]/[`DAY_TOP_K`] values per field by `(count desc, value
 //! asc)`; `field_totals.truncated` marks any field that lost values.
 //!
-//! v3 groups (`dims`, `series5`, `series1`, `bins`, `assets`, `transport`, `origin`, `urls`,
-//! `quality`) sum per value, histograms add bucket-wise,
+//! v3 groups (`dims`, `series5`, `series1`, `bins`, `assets`, `asset_urls`, `transport`, `origin`,
+//! `urls`, `quality`, `ins_url`, `ins_ip`, `ins_lat`, `ins_asn`, `shield_routes`,
+//! `filtered_rollups`) sum per value, histograms add bucket-wise,
 //! and `series5`/`bins` buckets floor to 5 minutes (hour) or an hour (day). `series1` (/origin's
 //! per-minute series) keeps minutes in an hour bundle and is left out of a day bundle. Folding keeps 4x
 //! candidates (`DIM_K`, `summary::SERIES_ASN_K`, `summary::SERIES_CITY_K`) by summed requests.
 //! An hour bundle writes all of them, because day bundles fold hour bundles; a day bundle writes
 //! its top [`DAY_TOP_K`] ([`SERIES_ASN_TOP_K`] for `series5` ASNs, [`SERIES_CITY_TOP_K`] for
 //! `series5` cities). `dim_totals.truncated` marks a group field that
-//! lost values, whose counts are then lower bounds. Fields added after version 3 shipped
-//! (`transport`, `origin`, `urls`, `quality`, `series1` and `series5` `origin` and `city`) are
-//! written only
-//! when every source
-//! carried their `dim_totals` row, so a bundle over older windows lacks them and readers fall
-//! back to raw. The /security and /fastly-value groups (`header_ip` keeps the max per IP,
-//! `bot_ua`, `tls_fp` and per-day `value` sum, `proxy` keeps one row per sample key and its
-//! `summary::SAMPLE_K` smallest) are gated the same way, as is the `_ref_stem` field, a
-//! non-catalog field. `sample` keeps the
+//! lost values, whose counts are then lower bounds. Groups added after version 3 shipped
+//! (including /security, /fastly-value, /insights, /shielding, `asset_urls`, and
+//! `filtered_rollups`) are written only when every source
+//! carried their `dim_totals` presence mark, so a bundle over older windows lacks them and readers
+//! fall back to raw, as with `_ref_stem`. `sample` keeps the
 //! `summary::SAMPLE_K` rows with the smallest `sample_key`. A source of another summary version
 //! makes the bundle `mixed`, which readers treat as unknown.
 
@@ -136,7 +133,7 @@ pub const LINEAR_MEMORY_STOP_BYTES: u64 = 84 * 1024 * 1024;
 /// Defer final serialization after folding sources when Wasm linear memory high-water leaves headroom tight.
 pub const FINAL_LINEAR_MEMORY_STOP_BYTES: u64 = 76 * 1024 * 1024;
 /// Cap summary Parquet row groups strictly below ArrowWriter's 65,536 auto-split threshold so
-/// 73-column null-padding stays small on Wasm heap and `flp_summary_layout` matches 1:1.
+/// 106-column null-padding stays small on Wasm heap and `flp_summary_layout` matches 1:1.
 const MAX_SUMMARY_RG_ROWS: usize = 4_096;
 const PARTIAL_MAGIC: &[u8; 5] = b"FLPB\x0a";
 /// A packed partial: [`PACKED_MAGIC`], the object count (u32 LE) and the raw length (u64 LE),
@@ -401,7 +398,6 @@ fn name_rows(key: &str) -> u64 {
     super::parse_name_rows(key).unwrap_or(0)
 }
 
-/// Sorted file names of `keys`.
 fn names(keys: &[String]) -> Vec<&str> {
     let mut names: Vec<&str> = keys.iter().map(|k| file_name(k)).collect();
     names.sort_unstable();
@@ -927,15 +923,14 @@ const INS_IP_COLS: &[(C, Op)] = &[
     (C::ElapsedHist, Merge),
 ];
 
-/// `ins_lat` (`city` and `pop` fields): /insights latency regression baselines (`ElapsedHist` in µs).
+/// `ins_lat` (`city`, `pop`, `metro_dr`, and `asn_metro` fields): /insights latency and delivery baselines (`ElapsedHist` in µs).
 const INS_LAT_COLS: &[(C, Op)] = &[
     (C::Requests, Sum),
     (C::ElapsedCount, Sum),
     (C::ElapsedHist, Merge),
 ];
 
-/// `ins_asn` (`asn` field): `Requests` = rows with non-empty `p_type`, `Count` =
-/// `p_type == "hosting"`.
+/// `ins_asn` (`asn` and `c_type_mix` fields): ASN hosting share and content-type mix baselines for /insights.
 const INS_ASN_COLS: &[(C, Op)] = &[(C::Requests, Sum), (C::Count, Sum)];
 
 /// `shield_routes` (`route` field): window-local join of edge `rid` to shield `prid`;
@@ -2389,7 +2384,7 @@ impl Acc {
     }
 
     /// Encodes the full intermediate `Acc` state in a compact binary format (`PARTIAL_MAGIC`) so
-    /// resuming across ticks takes `< 1 ms` of vCPU instead of a 73-column ZSTD Parquet round-trip.
+    /// resuming across ticks takes `< 1 ms` of vCPU instead of a 106-column ZSTD Parquet round-trip.
     fn encode_partial(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(64 * 1024);
         let _ = self.encode_partial_ref_to(&mut out);
@@ -3275,9 +3270,9 @@ pub fn merge(sources: &[&[u8]], start: i64, unit: Unit) -> Result<Vec<u8>, Strin
     acc.write(start, Some(unit), unit.label())
 }
 
-/// What a bundle build folds sources into: request summaries ([`Acc`]) or CMCD summaries
-/// ([`cmcd_summary::BundleAcc`]). Folding a source then pruning must give the same state whether
-/// or not the build was resumed from a partial.
+/// What a bundle build folds sources into: request summaries ([`Acc`]), CMCD summaries
+/// ([`cmcd_summary::BundleAcc`]), or RUM summaries ([`rum_summary::BundleAcc`]). Folding a source
+/// then pruning must give the same state whether or not the build was resumed from a partial.
 trait Fold: Sized {
     fn fresh(unit: Unit) -> Self;
     fn fold_source(&mut self, bytes: Vec<u8>) -> Result<(), String>;
@@ -5786,7 +5781,6 @@ mod tests {
         let _guard = CapGuard;
 
         for count in [0x4000_0000u32, u32::MAX] {
-            // 1. Cur::cells (via overview[0].cells)
             let mut raw_cells = PARTIAL_MAGIC.to_vec();
             raw_cells.extend_from_slice(&1u64.to_le_bytes()); // sources
             raw_cells.extend_from_slice(&1u32.to_le_bytes()); // ov_len = 1
@@ -5797,7 +5791,6 @@ mod tests {
                 Some("partial_unreadable")
             );
 
-            // 2. fields -> val_len
             let mut raw_val = PARTIAL_MAGIC.to_vec();
             raw_val.extend_from_slice(&1u64.to_le_bytes()); // sources
             raw_val.extend_from_slice(&0u32.to_le_bytes()); // ov_len = 0
@@ -5814,7 +5807,6 @@ mod tests {
                 Some("partial_unreadable")
             );
 
-            // 3. sessions -> ses_len
             let mut raw_ses = PARTIAL_MAGIC.to_vec();
             raw_ses.extend_from_slice(&1u64.to_le_bytes()); // sources
             raw_ses.extend_from_slice(&0u32.to_le_bytes()); // ov_len = 0
@@ -5826,7 +5818,6 @@ mod tests {
                 Some("partial_unreadable")
             );
 
-            // 4. groups[0] -> v_len
             let mut raw_grp = PARTIAL_MAGIC.to_vec();
             raw_grp.extend_from_slice(&1u64.to_le_bytes()); // sources
             raw_grp.extend_from_slice(&0u32.to_le_bytes()); // ov_len = 0
@@ -6165,7 +6156,6 @@ mod tests {
                 vcpu_seen: 0,
             };
 
-            // 1. Ctx::catalog_windows
             let mut state = State::default();
             let cw_res = ctx.catalog_windows(&mut state, hour, true);
             assert_eq!(
@@ -6174,7 +6164,6 @@ mod tests {
                 "({label}): Ctx::catalog_windows Day validation mismatch"
             );
 
-            // 2. Ctx::present
             let present_res = ctx.present(day);
             match expected_err {
                 Some(expected) => assert_eq!(

@@ -171,7 +171,7 @@ def cleanup_progress_and_reap():
 def cleanup_progress():
     now = time.time()
     with _lock:
-        expired = [k for k, v in _last_update.items() if now - v > 3600]  # 1 hour TTL
+        expired = [k for k, v in _last_update.items() if now - v > 3600]
         for k in expired:
             _progress.pop(k, None)
             _last_update.pop(k, None)

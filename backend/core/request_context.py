@@ -37,8 +37,6 @@ if TYPE_CHECKING:
     from backend.high_scale.ingest_controller import HighScaleService
     from backend.utils.remote_access import TimeBounds
 
-# Ensure the root project directory (parent of backend/) is on sys.path so
-# that the backend package is importable.
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
@@ -65,9 +63,6 @@ def _valid_cookie_service_id(request: Request) -> str | None:
         return None
     raw = cookies.get(ACTIVE_SERVICE_COOKIE)
     return raw if _is_valid_service_id(raw) else None
-
-
-# ── Service resolution ────────────────────────────────────────────────────────
 
 
 def get_service_id(
@@ -150,9 +145,6 @@ def get_source(service_id: str | None = Depends(get_service_id)) -> dict:
     return _resolve_source_or_400(service_id)
 
 
-# ── Tenant-scope enforcement (security) ─────────────
-
-
 def _resolve_candidate_service_id(raw_sid: str) -> str:
     if svcconfig.load_config(raw_sid):
         return raw_sid
@@ -181,7 +173,7 @@ def require_service_access(
     have access to the requested ``service_id``."""
     analyst_session = getattr(request.state, "analyst_session", None)
     if analyst_session is None:
-        return service_id  # admin / local — unrestricted
+        return service_id
     allowed = set(analyst_session.service_ids or [])
     for raw_sid in _request_service_candidates(request):
         res_sid = _resolve_candidate_service_id(raw_sid)
@@ -278,7 +270,6 @@ def _enforce_service_access(
     request: Request,
     service_id: str | None,
 ) -> str:
-    """Inline service access enforcement during context construction."""
     candidates = _request_service_candidates(request)
     analyst_session = getattr(request.state, "analyst_session", None)
     if analyst_session is None:
@@ -359,14 +350,11 @@ def build_request_context(
 
 
 def _resolve_source(service_id: str) -> dict:
-    """Thin alias for :func:`_resolve_source_or_400`."""
     return _resolve_source_or_400(service_id)
 
 
-# ── Opaque AES-GCM session-reference token (formerly backend.core.session_token) ──
-
 NONCE_BYTES: Final[int] = 12
-KEY_BYTES: Final[int] = 32  # AES-256
+KEY_BYTES: Final[int] = 32
 GCM_TAG_BYTES: Final[int] = 16
 _ENV_SECRET: Final[str] = "SESSION_TOKEN_SECRET"
 
@@ -381,7 +369,6 @@ _key_lock = threading.Lock()
 
 
 def _resolve_key() -> bytes:
-    """Lazily resolve (and cache) the 32-byte AES key."""
     global _key
     if _key is None:
         with _key_lock:

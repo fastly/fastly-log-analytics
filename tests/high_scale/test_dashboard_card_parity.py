@@ -1,5 +1,3 @@
-"""Parity tests for High-Scale /dashboard Top-10 dimension cards and drill-down filters."""
-
 from __future__ import annotations
 
 from collections import Counter

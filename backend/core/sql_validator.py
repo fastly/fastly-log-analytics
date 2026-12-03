@@ -541,8 +541,6 @@ def _walk_and_validate(
                 )
 
 
-# ── Pure-Python SQL tokenizer & AST builder ──────────────────────────────────
-
 _NON_SELECT_STATEMENTS = frozenset(
     {
         "ATTACH",

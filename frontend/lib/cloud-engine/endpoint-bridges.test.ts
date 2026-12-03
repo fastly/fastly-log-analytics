@@ -651,7 +651,6 @@ describe("Cloud RUM status and versions services lookup", () => {
       }),
     ))!.json();
     expect(created).toMatchObject({ ok: true, field: { name: "x_tenant" } });
-    // System field edge_score stays preserved while GET filters to user custom fields
     const listed = await (await handleCloudAnalyticalRequest(request("/api/services/svc-1/custom-fields")))!.json();
     expect(listed.fields.map((f: { name: string }) => f.name)).toEqual(["x_tenant"]);
     expect(customFields.some((f) => f.name === "edge_score")).toBe(true);
@@ -792,7 +791,6 @@ describe("Cloud RUM status and versions services lookup", () => {
       enabled_at: "2026-02-01T12:00:00Z",
     });
 
-    // Disabled service never reports vcl_drift=true even when SHAs differ
     resetCloudMetadataCache();
     vi.stubGlobal("fetch", vi.fn(async () =>
       Response.json({
@@ -808,7 +806,6 @@ describe("Cloud RUM status and versions services lookup", () => {
     const disabledRes = await (await cloudServiceStatus(request("/api/services/fixture-disabled/rum/status"), { role: "admin" }))!.json();
     expect(disabledRes.vcl_drift).toBe(false);
 
-    // Settings update forwards rum_log_period -> rum.log_period and retention_days -> rum_retention_days
     let reconcileBody: Record<string, unknown> | null = null;
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const req = input instanceof Request ? input : new Request(new URL(String(input), "http://localhost"), init);

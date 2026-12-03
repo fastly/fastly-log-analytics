@@ -1,7 +1,5 @@
-"""Transform rt.fastly.com JSON into SSE metrics_tick payloads.
-
-Pure function — no I/O, no state. The ``Data`` array from the RT API
-contains one entry per second; we aggregate into a single tick.
+"""Transform rt.fastly.com JSON into SSE metrics_tick payloads and coordinate
+background real-time polling via ``RealtimePoller`` / ``RealtimeMetricsPublisher``.
 """
 
 from __future__ import annotations
@@ -426,10 +424,6 @@ def error_tick_payload(last_good: dict | None = None) -> dict:
     }
 
 
-# ---------------------------------------------------------------------------
-# Realtime metrics polling coordinator (folded from backend.core.realtime.poller)
-# ---------------------------------------------------------------------------
-
 from backend.config import SSE_BACKPLANE
 from backend.ingest_status import _InProcessPublisher
 
@@ -520,7 +514,6 @@ class RealtimePoller:
         idle_cycles = 0
         session = make_client()
 
-        # Setup redis for leader election if valkey is active
         redis_client: Any = None
         pod_id = ""
         from backend.config import SSE_BACKPLANE

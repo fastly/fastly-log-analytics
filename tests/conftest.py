@@ -21,28 +21,12 @@ _os.environ.setdefault("DEBUG_RESPONSES", "true")
 _os.environ.setdefault("DEBUG_RESPONSES_FORCE_INCLUDE", "1")
 
 
-# Silence the "--- Logging error --- ValueError: I/O operation on closed file"
-# tracebacks that pytest's capture plugin provokes. Background startup
-# daemon threads may keep running a metadata scan + ``logger.info(...)``
-# after the test that spawned it has finished; by then pytest has already
-# closed that test item's captured stderr, so the StreamHandler's
-# ``stream.write`` raises and ``logging.Handler.handleError`` prints a
-# traceback to the real stderr. The daemon thread is correct in production
-# (the process lives forever) — this is purely a test-shutdown timing
-# artefact, the same class of test-only teardown hygiene as the sqlite drain
-# below. ``raiseExceptions`` defaults back
-# to True in production (we only flip it here), so a genuine handler
-# misconfiguration still surfaces outside the suite.
+# Silence pytest capture ValueError tracebacks when background daemon threads log
+# after a test item's captured stderr has closed. Daemon threads live for the
+# process lifetime in production, and raiseExceptions stays True outside tests.
 import logging as _logging
 
 _logging.raiseExceptions = False
-
-
-# NOTE: the historical ``backend.scheduler`` compat shim (and the
-# session-start pre-import that defended its binding order under
-# pytest-randomly) was retired 2026-07-06 — every caller and test patch
-# now targets the real homes under ``backend.cron.*`` directly, so the
-# shim-binding pollution class no longer exists.
 
 
 def _cassette_recorded_at(path) -> float | None:
@@ -70,7 +54,6 @@ def _cassette_recorded_at(path) -> float | None:
         return None
 
 
-# ── Hang forensics ───────────────────────────────────────────────────────────
 import pytest as _pytest_for_hooks  # noqa: E402 - hook decorators below; `pytest` itself is imported later
 
 # pytest-timeout's "thread" method kills the whole xdist worker (os._exit) when a test passes the
@@ -207,7 +190,6 @@ def _mock_disk_usage():
     from collections import namedtuple
 
     usage_tuple = namedtuple("usage", ["total", "used", "free"])
-    # Mock a large disk: 500 GB total, 450 GB free (90% free space)
     mocked_usage = usage_tuple(500 * 1024 * 1024 * 1024, 50 * 1024 * 1024 * 1024, 450 * 1024 * 1024 * 1024)
 
     original_disk_usage = shutil.disk_usage
@@ -504,14 +486,6 @@ def service_source(test_service_source):
 
 
 MOCK_SERVICE_ID = "test-service-id"
-
-
-# ── moto-backed S3 fixtures ───────────────────────────────────────────────────
-#
-# A single shared S3 mock replaces the four ad-hoc boto3-mocking idioms that
-# accumulated across the suite. Tests that need a "real" S3 endpoint to
-# exercise ingest/storage/state_sync paths should depend on `s3_mock` for the
-# bucket and `fos_source` for a source dict shaped like the real config.
 
 
 @pytest.fixture

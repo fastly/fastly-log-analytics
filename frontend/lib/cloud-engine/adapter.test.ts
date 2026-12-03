@@ -369,7 +369,6 @@ describe("adapter.ts domain route dispatching", () => {
       expect(fetchBilling).toHaveBeenCalledTimes(1);
       expect(line(body, "compute")).toMatchObject({ source: "fastly", detail: "5 reqs · 50 vCPU ms" });
       expect(line(body, "kv")).toMatchObject({ source: "fastly" });
-      // 3 secrets over the 2-hour range, not a default 30 days.
       expect(line(body, "secrets")).toMatchObject({ source: "fastly", detail: "3 secrets × 0.1 days" });
     });
 
@@ -1246,7 +1245,6 @@ describe("adapter.ts domain route dispatching", () => {
       reads.push(read);
       return read as unknown as DuckDBReadContext;
     };
-    // The newest hour holds `recent` rows and four hours hold 100; anything over 6h is over budget.
     const rangeOf = (recent: number) => vi.mocked(ensureCloudRange).mockImplementation(async (from, to) => {
       windows.push([String(from), String(to)]);
       const hours = (Date.parse(String(to)) - Date.parse(String(from))) / 3_600_000;
@@ -1307,7 +1305,6 @@ describe("adapter.ts domain route dispatching", () => {
   describe("/api/sessions range loading", () => {
     const end = Date.parse("2026-11-06T00:00:00Z");
     const loads: { from: string; to: string; columns: readonly string[] | undefined; release: ReturnType<typeof vi.fn> }[] = [];
-    // The window from `from` holds `sessionsIn(hours)` sessions, newest first, one a minute apart.
     const rangeOf = (sessionsIn: (hours: number) => number, columns: readonly string[] = SESSIONS_SCAN_COLUMNS) =>
       vi.mocked(ensureCloudRange).mockImplementation(async (from, to, _signal, _kinds, options) => {
         const release = vi.fn();
@@ -1490,7 +1487,6 @@ describe("adapter.ts domain route dispatching", () => {
     }));
     expect(insights?.projection?.columns).toEqual(expect.arrayContaining(["url", "status", "transport", "host"]));
     expect(insights?.projection?.maxBytes).toBeUndefined();
-    // Availability needs only the log field settings, so it loads no range.
     expect(await options("/api/insight-availability")).toBeUndefined();
     expect(vi.mocked(cloudActiveLogFieldIds)).toHaveBeenCalled();
     const collapseOptions = await options("/api/insights/cache-collapse-detail", post({ url: "/a", window_size_hrs: 24, baseline_hours: 168 }));
@@ -1831,7 +1827,6 @@ describe("adapter.ts domain route dispatching", () => {
     expect([from, to]).toEqual([residual.start_time, residual.end_time]);
     expect(options?.projection?.columns).toEqual(networkScanColumns("/api/network-quality", residual));
     expect(options?.projection?.columns?.toSorted()).toEqual([...NETWORK_SCAN_COLUMNS].toSorted());
-    // The empty test engine has no rows, so the raw parts come back empty and zero the client-only figures.
     expect(await res!.json()).toEqual({
       ...answer, by_asn: [{ asn: 13335, avg_rttvar_ms: 0, avg_ploss_pct: 0 }],
     });
@@ -1933,7 +1928,6 @@ describe("adapter.ts domain route dispatching", () => {
     expect(vi.mocked(securityFromRollup).mock.calls[0].slice(0, 2))
       .toEqual(["/api/security/threat-intel", { ...range, service_id: "svc-1", mask_ips: false }]);
 
-    // The raw scan masks IPs by header too, so the summaries must.
     vi.mocked(securityFromRollup).mockClear().mockResolvedValue(null);
     await handleCloudAnalyticalRequest(new Request("http://localhost/api/security/aggregates", {
       method: "POST",
@@ -2018,7 +2012,6 @@ describe("adapter.ts domain route dispatching", () => {
     expect(ensureCloudRange).not.toHaveBeenCalled();
     expect(insightsBaselineFromRollup).not.toHaveBeenCalled();
 
-    // Follow-up with explicit detectors bypasses insightsFromRollup and reads raw Parquet.
     vi.mocked(insightsFromRollup).mockClear();
     const followUp = await handleCloudAnalyticalRequest(new Request("http://localhost/api/insights", {
       method: "POST", headers: { "content-type": "application/json", "x-service-id": "svc-1" },
@@ -2028,7 +2021,6 @@ describe("adapter.ts domain route dispatching", () => {
     expect(followUp?.status).toBe(200);
     expect(insightsFromRollup).not.toHaveBeenCalled();
     expect(ensureCloudRange).toHaveBeenCalledTimes(1);
-    // No raw pass loaded that window wide, so the follow-up reads only its own columns.
     expect(vi.mocked(ensureCloudRange).mock.calls[0][4]?.projection).toEqual({
       columns: insightScanColumns([], ["credential_enumeration"]),
     });
@@ -2070,7 +2062,6 @@ describe("adapter.ts domain route dispatching", () => {
       body: JSON.stringify({ window_size_hrs: 24, baseline_hours: 168, filters: {} }),
     }));
 
-    // Wait a tick for cloudInsightsRollup to reach the extents fetch; cloudActiveLogFieldIds must already be started.
     await new Promise((r) => setTimeout(r, 10));
     expect(cloudActiveLogFieldIds).toHaveBeenCalledTimes(1);
 
@@ -2132,7 +2123,6 @@ describe("adapter.ts domain route dispatching", () => {
     }));
     expect((await pending)?.status).toBe(200);
 
-    // When both end and earliest_log_at are supplied, /api/log-extents is not fetched at all.
     resetCloudMetadataCache();
     extentsCalls = 0;
     const boundedRes = await handleCloudAnalyticalRequest(new Request("http://localhost/api/insights", {
@@ -2221,7 +2211,6 @@ describe("adapter.ts domain route dispatching", () => {
     vi.mocked(ensureCloudRange).mockClear();
     vi.mocked(insightsBaselineFromRollup).mockClear();
 
-    // Window-only UI follow-up skips baseline summary & scans only window_size_hrs with bounded budget.
     const winRes = await handleCloudAnalyticalRequest(new Request("http://localhost/api/insights", {
       method: "POST",
       headers: {
@@ -2245,7 +2234,6 @@ describe("adapter.ts domain route dispatching", () => {
       maxFiles: 256,
     });
 
-    // Mixed INSIGHTS_DEFERRED UI follow-up skips summary merge and reads the selected 168h baseline (192h total).
     vi.mocked(ensureCloudRange).mockClear();
     const mixedRes = await handleCloudAnalyticalRequest(new Request("http://localhost/api/insights", {
       method: "POST",
@@ -2287,7 +2275,6 @@ describe("adapter.ts domain route dispatching", () => {
     expect(options?.projection?.columns).toEqual(insightScanColumns([], detectors));
     expect(options?.projection?.columns).not.toContain("referer");
 
-    // Over budget with and without the wider window columns: each scan's detectors are read apart, never a shorter baseline.
     const budget = new CloudBudgetError("over budget", { unit: "bytes", needed: 34 << 20, limit: 16 << 20 });
     vi.mocked(ensureCloudRange).mockClear().mockRejectedValueOnce(budget).mockRejectedValueOnce(budget);
     const split = await (await followUp())!.json() as { baseline_hours: number; unevaluated_detectors: unknown[] };
@@ -2318,7 +2305,6 @@ describe("adapter.ts domain route dispatching", () => {
     expect(vi.mocked(ensureCloudRange).mock.calls.map(([from]) => from)).toEqual([iso(end - 24 * hour)]);
     expect((await res!.json() as { deferred_detectors?: string[] }).deferred_detectors).toEqual([]);
 
-    // A rollup without ins_ip can't serve them: the baseline stays raw.
     vi.mocked(ensureCloudRange).mockClear();
     vi.mocked(insightsBaselineFromRollup).mockClear().mockResolvedValueOnce({
       rollup: mergeRollups([]), dataFromMs: end - 192 * hour, dataThroughMs: end - 24 * hour,
@@ -2375,7 +2361,6 @@ describe("adapter.ts domain route dispatching", () => {
       vi.mocked(ensureCloudRange).mockReset().mockImplementation(async () => getDuckDBEngine().readContext());
     }
 
-    // Other failures stay errors, and a full request over budget still reports 413.
     vi.mocked(ensureCloudRange).mockClear().mockRejectedValueOnce(new Error("listing failed"));
     await expect(followUp()).rejects.toThrow("listing failed");
     vi.mocked(ensureCloudRange).mockClear().mockRejectedValue(new CloudBudgetError("over", detail));
@@ -2479,7 +2464,6 @@ describe("adapter.ts domain route dispatching", () => {
     vi.mocked(ensureCloudRange).mockClear().mockImplementation(async (_from, _to, _signal, _datasets, options) => {
       const projection = options?.projection;
       const limit = projection?.maxBytes ?? 64 * mib;
-      // The combined scan and the per-IP scan (which reads `url`) are too big; each other scan needs 10 MiB.
       const needed = projection?.columns.includes("url") ? 34 * mib : 10 * mib;
       budgets.push(limit);
       if (needed > limit) throw new CloudBudgetError("over", { unit: "bytes", needed, limit });
@@ -2502,7 +2486,6 @@ describe("adapter.ts domain route dispatching", () => {
         unevaluated_detectors: unknown[];
       };
       const card = (id: string) => json.insights.find((c) => c.id === id)!;
-      // The stale-browser scan takes 10 of the 16 MiB; the crawler scan no longer fits in the 6 MiB left.
       expect(card("stale_browser_version").not_evaluated).toBeUndefined();
       expect(card("low_and_slow").not_evaluated).toEqual(
         { reason: "scan_budget", unit: "bytes", needed: 34 * mib, limit: 16 * mib });
@@ -2523,7 +2506,6 @@ describe("adapter.ts domain route dispatching", () => {
     vi.mocked(ensureCloudRange).mockClear().mockImplementation(async (_from, _to, _signal, _datasets, options) => {
       const projection = options?.projection;
       const limit = projection?.maxBytes ?? 64 * mib;
-      // The combined scan (user agents and ASNs together) needs 40 MiB; any single scan uses the whole 16 MiB.
       const combined = Boolean(projection?.columns.includes("ua") && projection.columns.includes("asn"));
       if (!combined) splitScans += 1;
       const needed = combined ? 40 * mib : 16 * mib;
@@ -2544,7 +2526,6 @@ describe("adapter.ts domain route dispatching", () => {
       const json = await res!.json() as { insights: { id: string; not_evaluated?: unknown }[] };
       const evaluated = json.insights.filter((c) => c.not_evaluated === undefined).map((c) => c.id);
       expect(evaluated).toHaveLength(1);
-      // The other two scans are not even planned once the budget is gone.
       expect(splitScans).toBe(1);
     } finally {
       vi.mocked(ensureCloudRange).mockReset().mockImplementation(async () => getDuckDBEngine().readContext());
@@ -2562,7 +2543,6 @@ describe("adapter.ts domain route dispatching", () => {
       return vi.mocked(ensureCloudRange).mock.calls[0]?.[4]?.projection;
     };
     const filters = { host_1: { mode: "include", values: ["example.com"] } };
-    // A section reads only its own columns: the summary needs no URL, POP, origin IP or leg.
     const summaryColumns = ORIGIN_SCAN_COLUMNS.aggregates.filter((c) => !["edge", "url", "pop", "oip"].includes(c));
     expect(await options("/api/origin/aggregates", { filters, sections: ["summary"] }))
       .toEqual({ columns: [...summaryColumns, "host"], filters: [{ field: "host", mode: "include", values: ["example.com"] }] });
@@ -2862,7 +2842,6 @@ describe("adapter.ts domain route dispatching", () => {
     expect(await bobRes!.json()).toMatchObject({ source: "unavailable" });
     expect(platformFetches).toBe(2);
 
-    // Re-seed as Admin, then logout via clearDashboardData(): must also invalidate settled caches!
     allowAdmin = true;
     await setDashboardCacheIdentity("alice:admin");
     const adminRes2 = await handleCloudAnalyticalRequest(
@@ -2903,7 +2882,6 @@ describe("adapter.ts domain route dispatching", () => {
       async delete(name: string) { return cacheBuckets.delete(name); },
     });
 
-    // 1. /api/bootstrap intentionally calls setDashboardCacheIdentity and MUST still return 200 OK:
     vi.stubGlobal(
       "fetch",
       vi.fn(async () =>
@@ -2969,8 +2947,6 @@ describe("adapter.ts domain route dispatching", () => {
     expect(postLogoutFilesFetched).toBe(0);
     expect([...cacheBuckets.keys()]).toEqual([]);
 
-    // 3. N3b: Scan #2 queued behind Scan #1 in analyticalQueue (`await previous`) across clearDashboardData()
-    // must reject immediately upon waking from `await previous` without invoking prepareInsightsScan / ensureCloudRange!
     await setDashboardCacheIdentity("alice:admin");
     let notifyScan1InRange!: () => void;
     let releaseScan1Range!: () => void;
@@ -3023,7 +2999,6 @@ describe("adapter.ts domain route dispatching", () => {
 
     await scan1InRange;
 
-    // Enqueue Scan #2 in analyticalQueue (`await previous`) BEFORE clearDashboardData()!
     const scan2 = handleCloudAnalyticalRequest(
       new Request("http://localhost/api/query", {
         method: "POST",
@@ -3314,7 +3289,6 @@ describe("adapter.ts domain route dispatching", () => {
       async delete(name: string) { return cacheBuckets.delete(name); },
     });
 
-    // 1. Bootstrap as alice:admin -> must sync activeOpsUser to "alice" and scope /api/usage/current-storage to alice:admin (never default:admin)
     vi.stubGlobal(
       "fetch",
       vi.fn(async (input: RequestInfo | URL) => {
@@ -3383,7 +3357,6 @@ describe("adapter.ts domain route dispatching", () => {
     expect([...cacheBuckets.keys()].some((k) => k.includes("default:admin"))).toBe(false);
     expect([...cacheBuckets.keys()]).toContain("flp-ops-parquet-v1:alice:admin");
 
-    // 2. Pause GET /api/cron-runs in nativePages and GET /api/usage/prefill in fetchUsageSettings across clearDashboardData + clearOpsCaches:
     let notifyCronPageStarted!: () => void;
     let releaseCronPage!: (res: Response) => void;
     let notifyPrefillSettingsStarted!: () => void;
@@ -3584,8 +3557,6 @@ describe("adapter.ts domain route dispatching", () => {
     expect(cachedExtentsRes?.status).toBe(200);
     expect(extentsFetches).toBe(1);
 
-    // Phase B: Concurrent same-session writes (POST /api/views/, PATCH /api/admin/debug-settings)
-    // evict metadataCache WITHOUT throwing AbortError on active same-session readers!
     resetCloudMetadataCache();
     catalogStarted = new Promise<void>((r) => { notifyCatalogStarted = r; });
     extentsStarted = new Promise<void>((r) => { notifyExtentsStarted = r; });
@@ -3907,7 +3878,6 @@ describe("adapter.ts domain route dispatching", () => {
     );
     await new Promise((r) => setTimeout(r, 10));
 
-    // Tab 2 mutates shared localStorage BEFORE Tab 1 refetches /api/bootstrap!
     ls.set("flp-dashboard-cache-identity", "alice:analyst-no-pii");
     const metaEpochBefore = currentStoreMetaEpoch();
     const opsEpochBefore = currentOpsCacheEpoch();
@@ -3924,7 +3894,6 @@ describe("adapter.ts domain route dispatching", () => {
     expect(duckdbResetSpy).toHaveBeenCalledTimes(1);
     expect(await inFlightBundle).toBe("ERR:AbortError");
 
-    // 1b. Cross-tab window "storage" event listener also purges Tab 1 immediately on logout in Tab 2:
     if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
       const secondToken = sealSessionToken(sealedPayload);
       expect(openSessionToken(secondToken)).toMatchObject(sealedPayload);
@@ -3983,8 +3952,6 @@ describe("adapter.ts domain route dispatching", () => {
     );
     expect(postSwitchRes?.status).toBe(200);
 
-    // 3. /api/usage/current-storage passes currentOpsIdentity() (bob:admin, NOT default:admin)
-    // and enforces checkUsageEpoch() after awaiting fetchIngestDeletedBytes!
     await syncOpsCacheForSession({ userId: "bob", role: "admin", needsLogin: false });
     vi.spyOn(usage, "fetchUsageSettings").mockResolvedValue({
       ...fixtureUsageInput.settings,
@@ -4022,7 +3989,6 @@ describe("adapter.ts domain route dispatching", () => {
     expect(storageRes?.status).toBe(200);
     expect(seenIngestIdentity).toEqual({ user: "bob", role: "admin" });
 
-    // Also verify checkUsageEpoch() aborts /api/usage/current-storage if opsCacheEpoch bumps mid-fetchIngestDeletedIntervals:
     let releaseIngestDel = null as (() => void) | null;
     vi.spyOn(usage, "fetchIngestDeletedIntervals").mockImplementation(async () => {
       await new Promise<void>((r) => {
@@ -4069,7 +4035,6 @@ describe("adapter.ts domain route dispatching", () => {
     fnIngestOpsOnly?.();
     expect(await inFlightOpsOnly).toBe("ERR:AbortError");
 
-    // 4. cloudCacheIdentity & currentOpsIdentity() enforce needs_login & mask_ips boundaries:
     const { cloudCacheIdentity } = await import("./cache-identity");
     const { currentOpsIdentity } = await import("./telemetry/sources");
     expect(
@@ -4139,7 +4104,6 @@ describe("adapter.ts domain route dispatching", () => {
     await bobAfterFail;
     expect(cacheBuckets.get("flp-parquet-v1")?.has("http://localhost/__bob_survives")).toBe(true);
 
-    // 6. Malformed %ZZ in service_id / path returns HTTP 400 instead of throwing uncaught URIError:
     const badRumRes = await handleCloudAnalyticalRequest(
       new Request("http://localhost/api/services/svc%ZZbad/rum/analytics", {
         method: "POST",
@@ -4183,7 +4147,6 @@ describe("adapter.ts domain route dispatching", () => {
       provenance: "cloud:inventory",
     });
 
-    // 1. Default min_billed_days (30): ingest_files and fos_usage start BEFORE settings resolves, and are reused (1 call each).
     let releaseSettings1!: (val: typeof fixtureUsageInput.settings) => void;
     vi.spyOn(usage, "fetchUsageSettings").mockImplementation(
       () => new Promise((resolve) => { releaseSettings1 = resolve; }),
@@ -4256,7 +4219,6 @@ describe("adapter.ts domain route dispatching", () => {
     }
     expect(ensureCloudRange).not.toHaveBeenCalled();
 
-    // When edge_score is enabled but labels have < 5 good or < 5 bad, evaluation / curves / per-reason skip Parquet scans.
     vi.mocked(cloudActiveLogFieldIds).mockResolvedValue(new Set(["edge_score"]));
     const prevFetch = globalThis.fetch;
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -4598,8 +4560,6 @@ describe("adapter.ts domain route dispatching", () => {
       ]);
       expect(vi.mocked(ensureCloudRange).mock.calls.map((c) => c[3])).toEqual([["rum"], ["request"]]);
 
-      // defer_resources=1 skips the raw DuckDB scan on initial /rum/analytics paint;
-      // resources_only=1 fetches only slowest_urls + slowest_networks without re-running rollup.
       vi.mocked(ensureCloudRange).mockClear();
       rollupSpy.mockClear();
       const deferredRes = await handleCloudAnalyticalRequest(
@@ -4822,7 +4782,6 @@ describe("adapter.ts domain route dispatching", () => {
     expect(bwRes?.status).toBe(200);
     expect(logRes?.status).toBe(200);
     expect(storageRes?.status).toBe(200);
-    // 1 call shared across operations/bandwidth/log-activity + 1 for current-storage (which carries storageBilling/billing).
     expect(buildSpy).toHaveBeenCalledTimes(2);
 
     const opsRepeat = await handleCloudAnalyticalRequest(
@@ -5151,13 +5110,11 @@ describe("adapter.ts domain route dispatching", () => {
     }));
 
     try {
-      // 1. RUM slowest tables: failure surfaces error instead of returning silent empty arrays.
       vi.mocked(ensureCloudRange).mockRejectedValueOnce(new Error("boom-rum-ttlb"));
       await expect(handleCloudAnalyticalRequest(new Request(
         `http://localhost/api/services/svc-1/rum/analytics?start_time=${encodeURIComponent(from)}&end_time=${encodeURIComponent(to)}&resources_only=1`,
       ))).rejects.toThrow("boom-rum-ttlb");
 
-      // 2. RUM slowest tables: 10k RID cap sets capped: true.
       const manyRids = Array.from({ length: 10000 }, (_, i) => ({ rid: `rid-${i}` }));
       vi.mocked(ensureCloudRange).mockImplementation(async (_f, _t, _s, kinds) => ({
         assertCurrent: () => {},
@@ -5177,7 +5134,6 @@ describe("adapter.ts domain route dispatching", () => {
       expect(cappedRes?.status).toBe(200);
       expect(await cappedRes!.json()).toMatchObject({ capped: true });
 
-      // 3. Scoring enrichment budget failure sets enrichment_partial: true instead of silently dropping clusters.
       vi.mocked(cloudActiveLogFieldIds).mockResolvedValue(new Set(["edge_score"]));
       vi.mocked(ensureCloudRange).mockImplementation(async (_f, _t, _s, _k, opts) => {
         if (opts?.projection?.columns?.includes("ua")) {

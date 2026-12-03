@@ -219,7 +219,6 @@ export function applyUrlFiltersJsonToStore(
       return true
     }
   } catch {
-    /* ignore */
   }
   return false
 }

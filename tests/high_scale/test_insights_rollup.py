@@ -1,5 +1,3 @@
-"""Hourly Insights rollup: schema, exactness rules, coverage, backfill, and real-ClickHouse equivalence."""
-
 from __future__ import annotations
 
 import json
@@ -157,7 +155,6 @@ def test_covered_span_takes_the_longest_matching_run_of_whole_baseline_hours() -
     baseline_start, window_start = day.replace(hour=10, minute=17), day.replace(hour=16, minute=23)
     raw = {_hour(day, h): (10 + h, 1000 + h) for h in range(10, 17)}
     rollup = {hour: totals for hour, totals in raw.items() if hour != _hour(day, 12)}
-    # 10:00 and 16:00 are partial hours, so the rollup can only stand in for 11:00-16:00.
     assert covered_span(baseline_start, window_start, raw, raw) == (day.replace(hour=11), day.replace(hour=16))
     assert covered_span(baseline_start, window_start, raw, rollup) == (day.replace(hour=13), day.replace(hour=16))
     same_count_other_batch = {**raw, _hour(day, 14): (24, 1)}
@@ -165,7 +162,6 @@ def test_covered_span_takes_the_longest_matching_run_of_whole_baseline_hours() -
         day.replace(hour=11),
         day.replace(hour=14),
     )
-    # Hours without facts match an empty rollup; a run with no rows at all is not worth a rollup read.
     sparse = {_hour(day, 13): (5, 7)}
     assert covered_span(baseline_start, window_start, sparse, sparse) == (day.replace(hour=11), day.replace(hour=16))
     assert covered_span(baseline_start, window_start, {}, {}) is None
@@ -175,8 +171,6 @@ def test_covered_span_takes_the_longest_matching_run_of_whole_baseline_hours() -
 def test_hour_totals_accepts_quoted_64_bit_integers() -> None:
     assert hour_totals([("1700000000", "3", "18446744073709551615")]) == {1700000000: (3, 18446744073709551615)}
 
-
-# ── Backfill CLI ──
 
 _HOUR = datetime(2026, 11, 5, 9, tzinfo=UTC)
 _A, _B, _C, _D = (str(uuid.UUID(int=i)) for i in range(1, 5))
@@ -483,8 +477,6 @@ def test_late_arrival_between_repair_insert_and_marker_stays_invisible() -> None
     assert batch_id not in client.markers
 
 
-# ── Real ClickHouse equivalence (explicit gate) ──
-
 _CH_GATE = pytest.mark.skipif(
     os.getenv("RUN_HS_READERS_CLICKHOUSE_INTEGRATION") != "1", reason="explicit real ClickHouse readers gate"
 )
@@ -492,7 +484,6 @@ IMAGE = os.getenv("RUM_CLICKHOUSE_TEST_IMAGE", "clickhouse/clickhouse-server:25.
 DB = "fla_rollup_it"
 SERVICE = "svc-rollup"
 OTHER_SERVICE = "svc-other"
-# Fixed analyst clamp: a 6 h window after a 48 h baseline, neither edge on an hour boundary.
 END = (datetime.now(UTC) - timedelta(hours=3)).replace(minute=37, second=0, microsecond=0)
 WINDOW_START = END - timedelta(hours=6)
 BASELINE_START = END - timedelta(hours=54)
@@ -632,7 +623,6 @@ def _batches() -> dict[str, list[dict[str, Any]]]:
                     _request(rng, hour + timedelta(seconds=rng.randrange(3600)), extra, service) for _ in range(count)
                 )
         hour += timedelta(hours=1)
-    # Rows written before the rollup existed: a contiguous block of baseline hours with no rollup rows.
     for offset in range(20, 23):
         legacy_hour = first_hour + timedelta(hours=offset)
         batches.setdefault(LEGACY, []).extend(
@@ -719,7 +709,7 @@ def server() -> Iterator[_Server]:
         batches = _batches()
         srv.insert("request_facts", batches.pop(LEGACY))
         for statement in statements:
-            srv.sql(statement)  # a second start-up, now with the view: every statement is idempotent
+            srv.sql(statement)
         for batch, rows in batches.items():
             for start in range(0, len(rows), 500):
                 srv.insert("request_facts", rows[start : start + 500])
@@ -860,7 +850,6 @@ def test_real_clickhouse_receipt_predicates_fence_serving_and_legacy_hourly_rows
 @_CH_GATE
 def test_rollup_matches_raw_facts_for_every_converted_detection(server: _Server) -> None:
     client = server.client()
-    # Before the backfill the legacy hours have no rollup rows: the evaluator must keep reading them raw.
     stale = _plan_changes(client)
     assert {plan.hour for plan in stale} == {
         BASELINE_START.replace(minute=0) + timedelta(hours=h) for h in range(20, 23)
@@ -878,12 +867,10 @@ def test_rollup_matches_raw_facts_for_every_converted_detection(server: _Server)
     assert set(_evaluated_spans(client).values()) == {full}
     assert _assert_equivalent(client, full) >= 16
 
-    # Publishing the pending batch changes raw and rollup results together.
     server.publish(PENDING, "visible", 10_000)
     client._pub_fence_cache.clear()  # type: ignore[attr-defined]
     assert _assert_equivalent(client, full) >= 16
 
-    # A failed-batch cleanup removes the batch from the rollup as well.
     victim = str(
         uuid.uuid5(uuid.NAMESPACE_URL, f"hour-{(BASELINE_START.replace(minute=0) + timedelta(hours=30)).isoformat()}")
     )

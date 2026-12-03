@@ -1,5 +1,3 @@
-"""Publishing a committed archive manifest again after a failed ClickHouse or derived publication."""
-
 from __future__ import annotations
 
 import gzip

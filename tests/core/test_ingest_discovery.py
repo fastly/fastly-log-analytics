@@ -1,5 +1,3 @@
-"""Unit tests for ``backend.core.ingest`` and ``backend.core.ingest.parser``."""
-
 from __future__ import annotations
 
 import gzip

@@ -1,5 +1,3 @@
-"""Unit tests for High-Scale ClickHouse Insights & CMCD queries."""
-
 from __future__ import annotations
 
 import re
@@ -155,7 +153,6 @@ def test_uncovered_baseline_sampling_for_misc_and_url_cache_only() -> None:
         assert "toFloat64(1)" in short_sql
         assert "1.0 / toFloat64OrNull(custom_fields['sample_prob'])" in short_sql
 
-    # geo and asn must NOT sample baseline (they include zero-baseline new_* detectors)
     geo_sql, _ = _build_geo({"new_country_traffic", "city_surges"}, present=present, rollup_span=span, filter_clause="")
     asn_sql, _ = _build_asn(
         {"asn_concentration", "new_asn_traffic"}, present=present, rollup_span=span, filter_clause=""

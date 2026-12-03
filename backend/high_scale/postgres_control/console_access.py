@@ -21,7 +21,6 @@ from backend.high_scale._common import clickhouse_string_literal
 
 logger = logging.getLogger("backend.high_scale.postgres_control")
 
-# ── Least-Privilege ClickHouse Console Access (folded from console_access.py) ─
 FACT_DOMAINS = {"request_facts": "request", "rum_vitals_facts": "rum_vitals", "rum_error_facts": "rum_errors"}
 PUBLICATIONS_TABLE = "high_scale_batch_publications"
 PROFILE = "fla_console_ro"

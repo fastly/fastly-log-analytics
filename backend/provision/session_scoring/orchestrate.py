@@ -204,7 +204,6 @@ def enable_scoring(logging_service_id: str, token: str, *, status_cb=None) -> di
     cfg = svcconfig.load_config(logging_service_id)
     if not cfg:
         raise RuntimeError(f"No config found for logging service {logging_service_id}")
-    # ── Stage 1: Compute scoring service + AES key + ConfigStores. ──────────
     info(f"Enabling session scoring for {_c(BOLD, logging_service_id)}")
     if status_cb:
         status_cb(f"⏳ Enabling session scoring for {logging_service_id}...")
@@ -320,7 +319,6 @@ def enable_scoring(logging_service_id: str, token: str, *, status_cb=None) -> di
         persisted = True
         n_scoring = len(_SCORING_FIELD_NAMES)
         ok(f"Stashed scoring metadata + {n_scoring} custom_fields into service config")
-        # ── Phase 2/2: Logging Service (Declarative VCL + log fields) ───────────
         active_ver = get_active_version(logging_service_id, token)
         if active_ver is None:
             raise RuntimeError(f"Logging service {logging_service_id} has no active version")
@@ -401,7 +399,6 @@ def disable_scoring(logging_service_id: str, token: str, *, status_cb=None) -> N
     if svcconfig.snapshot_config(logging_service_id) is not None:
         svcconfig.record_deployed_config(logging_service_id, new_ver)
 
-    # ── Stage 5: tear down the Compute service + stores. ───────────────────
     failed_stores = delete_scoring_service(
         scoring_service_id,
         scoring_keys_store_id=scoring_keys_store_id,
@@ -410,9 +407,7 @@ def disable_scoring(logging_service_id: str, token: str, *, status_cb=None) -> N
         token=token,
         status_cb=status_cb,
     )
-    # ── Stage 5.5: remove the FOS-published matrix + local tenant file. ─────
     _delete_scoring_matrix_from_fos(logging_service_id)
-    # ── Stage 6: clear the scoring block from config. ──────────────────────
     try:
         from backend.core.metadata.base import export_admin_state
 
@@ -435,7 +430,6 @@ def teardown_scoring_resources(
     info(f"Tearing down session scoring for {_c(BOLD, logging_service_id)}")
     if status_cb:
         status_cb(f"⏳ Tearing down session scoring for {logging_service_id}...")
-    # ── Stage 1: strip the scoring VCL from the still-live logging service. ──
     strip_ok = False
     try:
         active_ver = get_active_version(logging_service_id, token)
@@ -467,7 +461,6 @@ def teardown_scoring_resources(
             "The Compute service was NOT deleted (deleting it now would break live traffic). "
             "Resolve the error above and re-run teardown."
         )
-    # ── Stage 2: delete the owned Compute service + stores. ─────────────────
     failed = delete_scoring_service(
         scoring_meta.get("scoring_service_id", ""),
         scoring_keys_store_id=scoring_meta.get("scoring_keys_store_id", ""),

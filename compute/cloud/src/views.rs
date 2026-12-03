@@ -191,8 +191,7 @@ fn normalize_pii_unicode(s: &str) -> String {
     out
 }
 
-fn camel_to_snake_lower(s: &str) -> String {
-    // Normalize IPv4/IPv6/IPV4/IPV6 -> Ipv4/Ipv6 before camelCase splitting.
+fn normalize_ipv4_ipv6_casing(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut pre = String::with_capacity(s.len());
     let mut i = 0usize;
@@ -212,6 +211,11 @@ fn camel_to_snake_lower(s: &str) -> String {
             i += ch.len_utf8();
         }
     }
+    pre
+}
+
+fn camel_to_snake_lower(s: &str) -> String {
+    let pre = normalize_ipv4_ipv6_casing(s);
     let chars: Vec<char> = pre.chars().collect();
     let mut out = String::with_capacity(pre.len() + 8);
     for idx in 0..chars.len() {
@@ -6005,7 +6009,6 @@ mod tests {
     #[test]
     fn blocks_json_object_specs_nonascii_tvf_summarize_and_positional_wildcards() {
         let blocked_vectors = [
-            // 1. 2-arg JSON/struct/map functions & file readers
             (
                 "r5-json-merge-patch",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE json_merge_patch(_extra, '{\"safe\":\"ok\"}')::VARCHAR LIKE '%198.51.100.7%'"}}"#,
@@ -6102,7 +6105,6 @@ mod tests {
                 "r5-extract-bare-digit-key-arg",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE json_extract_string(_extra, 0) IS NOT NULL"}}"#,
             ),
-            // 2. Non-ASCII UTF-8 unquoted identifiers & dollar-in-ident continuations
             (
                 "r5-nonascii-alias-cast",
                 "{\"_view_extras\":{\"sql\":\"SELECT * FROM logs AS ä WHERE ä::VARCHAR LIKE '%198.51.100.7%'\"}}",
@@ -6115,7 +6117,6 @@ mod tests {
                 "r5-nonascii-subscript-concat",
                 "{\"_view_extras\":{\"sql\":\"SELECT * FROM (SELECT (_extra->'request'->'headers') AS ä FROM logs) WHERE ä['x-forwar' || 'ded-for'] = '\\\"198.51.100.7\\\"'\"}}",
             ),
-            // 3. Schema/catalog-qualified relation structs, UFCS dot-chained rel.fn(...), and TVF subquery walking
             (
                 "r5-main-dot-logs-struct",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE main.logs::VARCHAR LIKE '%198.51.100.7%'"}}"#,
@@ -6148,7 +6149,6 @@ mod tests {
                 "r5-tvf-correlated-main-logs",
                 r#"{"_view_extras":{"sql":"SELECT logs.status, logs.url FROM logs WHERE EXISTS (SELECT 1 FROM range((SELECT count(*) FROM main.logs AS t WHERE t.timestamp = logs.timestamp AND t::VARCHAR LIKE '%198.51.100.7%')))"}}"#,
             ),
-            // 4. DuckDB SUMMARIZE keyword
             (
                 "r5-summarize-logs",
                 r#"{"_view_extras":{"sql":"SELECT * FROM (SUMMARIZE logs) AS s WHERE s.max = '198.51.100.7'"}}"#,
@@ -6157,7 +6157,6 @@ mod tests {
                 "r5-summarize-select-logs",
                 r#"{"_view_extras":{"sql":"SELECT * FROM (SUMMARIZE SELECT * FROM logs) AS s WHERE s.max = '198.51.100.7'"}}"#,
             ),
-            // 5. Positional column-alias lists, wildcard set-ops, and wildcard scalar/IN subqueries
             (
                 "r5-from-alias-col-list",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs AS t(c1, c2) WHERE t.c2 = '198.51.100.7'"}}"#,
@@ -6277,7 +6276,6 @@ mod tests {
     #[test]
     fn blocks_columns_only_stop_kw_hyphen_nul_paren_star_and_bom() {
         let blocked_vectors = [
-            // 1. COLUMNS(...) unanchored RE2 substrings, bare anchors, empty branches, unparenthesized '|', and '^_extra$'
             (
                 "r6-columns-anchored-extra",
                 r#"{"_view_extras":{"sql":"SELECT status, url FROM logs WHERE COLUMNS('^_extra$') LIKE '%198.51.100.7%'"}}"#,
@@ -6314,7 +6312,6 @@ mod tests {
                 "r6-columns-unparen-pipe-anchor-split",
                 r#"{"_view_extras":{"sql":"SELECT COLUMNS('^status|oip$') FROM logs"}}"#,
             ),
-            // 2. FROM ONLY logs & unreserved stop-keywords sample / set / values
             (
                 "r6-from-only-logs-alias-cast",
                 r#"{"_view_extras":{"sql":"SELECT * FROM ONLY logs AS t WHERE t::VARCHAR LIKE '%198.51.100.7%'"}}"#,
@@ -6355,7 +6352,6 @@ mod tests {
                 "r6-stop-kw-values-col-list",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs values(c1, c2) WHERE values.c2 = '198.51.100.7'"}}"#,
             ),
-            // 3. Unquoted hyphen-merge token smuggling (status-_extra.contains(...), status-map_contains_value(...))
             (
                 "r6-hyphen-extra-contains",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE status-_extra.contains('198.51.100.7')::INT = 199"}}"#,
@@ -6389,7 +6385,6 @@ mod tests {
                 "r6-outer-json-u0000",
                 r#"{"url":{"mode":"include","values":["safe\u0000val"]}}"#,
             ),
-            // 5. Parenthesized wildcard SELECT (*) / SELECT ((*)) in set-ops & subqueries
             (
                 "r6-paren-star-union-rename",
                 r#"{"_view_extras":{"sql":"SELECT * FROM (SELECT now()::TIMESTAMPTZ AS a, '' AS b, '' AS c, '' AS d, 0 AS e, '' AS f, '' AS g WHERE 1=0 UNION ALL SELECT (*) FROM logs) sub WHERE sub.b = '198.51.100.7'"}}"#,
@@ -6406,7 +6401,6 @@ mod tests {
                 "r6-paren-star-row-in-subquery",
                 r#"{"_view_extras":{"sql":"SELECT * FROM logs WHERE (logs.timestamp, '198.51.100.7', '', '', logs.status, logs.url, '') IN (SELECT (*) FROM logs)"}}"#,
             ),
-            // 6. BOM / ZWSP / WJ before nested JSON string
             (
                 "r6-bom-nested-json-u0063",
                 r#"{"custom_blob":"\ufeff{\"\\u0063lient_ip\":\"198.51.100.7\"}"}"#,
@@ -6466,7 +6460,6 @@ mod tests {
     #[test]
     fn blocks_paren_join_inheritance_star_alias_pattern_and_catalog_dot() {
         let blocked_vectors = [
-            // 1. (RS-A) Parenthesized joined_table outer '('
             (
                 "r7-paren-join-as-t-cast",
                 r#"{"_view_extras":{"sql":"SELECT t.status, t.url FROM ((SELECT * FROM logs) AS t CROSS JOIN (SELECT 1 AS x) AS u) WHERE t::VARCHAR LIKE '%198.51.100.7%'"}}"#,
@@ -6483,7 +6476,6 @@ mod tests {
                 "r7-paren-join-bare-t-col-list",
                 r#"{"_view_extras":{"sql":"SELECT t.c5, t.c6 FROM ((SELECT * FROM logs) t(c1, c2, c3, c4, c5, c6, c7) CROSS JOIN (SELECT 1 AS x) u) WHERE t.c2 = '198.51.100.7'"}}"#,
             ),
-            // 2. (RS-B) PostgreSQL/DuckDB FROM [main.]logs * [AS] t[(c1, c2)] table-inheritance suffix
             (
                 "r7-from-logs-star-as-t-cast",
                 r#"{"_view_extras":{"sql":"SELECT status FROM logs * AS t WHERE t::VARCHAR LIKE '%198.51.100.7%'"}}"#,
@@ -6504,7 +6496,6 @@ mod tests {
                 "r7-from-main-logs-star-as-t-cast",
                 r#"{"_view_extras":{"sql":"SELECT status FROM main.logs * AS t WHERE t::VARCHAR LIKE '%198.51.100.7%'"}}"#,
             ),
-            // 3. (RS-C) StarExpression column-renaming, pattern-filtered wildcards, and <catalog>.logs::VARCHAR
             (
                 "r7-star-as-s",
                 r#"{"_view_extras":{"sql":"SELECT * FROM (SELECT * AS s FROM logs) WHERE s_2 = '198.51.100.7'"}}"#,
@@ -6648,7 +6639,6 @@ mod tests {
     #[test]
     fn blocks_non_kw_contexts_star_rename_not_order_by_and_sconst_identifiers() {
         let blocked_vectors = [
-            // 1. (RS-8A) Non-keyword ., ::, and AS resetting in_select_list or in_from
             (
                 "r8a-select-as-offset-star-like",
                 r#"{"_view_extras":{"sql":"SELECT 1 AS offset, url, * LIKE '%oi%' AS x FROM logs WHERE x = '203.0.113.9'"}}"#,
@@ -6677,7 +6667,6 @@ mod tests {
                 "r8a-on-dot-where-comma-logs-cols",
                 r#"{"_view_extras":{"sql":"SELECT t.c7 FROM (SELECT 1 AS \"where\") a JOIN (SELECT 1 AS y) b ON a.where = 1, logs AS t(c1, c2, c3, c4, c5, c6, c7, c8) WHERE t.c2 = '198.51.100.7'"}}"#,
             ),
-            // 2. (RS-8B) * RENAME (<Sconst>), prefix-NOT * LIKE ..., and ORDER BY * LIKE ...
             (
                 "r8b-star-rename-squote-ip",
                 r#"{"_view_extras":{"sql":"SELECT count(*) AS cnt FROM (SELECT * RENAME ('ip' AS safe_col) FROM logs) WHERE safe_col = '198.51.100.7'"}}"#,
@@ -6746,7 +6735,6 @@ mod tests {
                 "r8b-order-by-comma-star-exclude-like",
                 r#"{"_view_extras":{"sql":"SELECT url FROM logs ORDER BY status, * EXCLUDE (timestamp) LIKE '%oi%' DESC LIMIT 1"}}"#,
             ),
-            // 3. (RS-8C) DuckDB Sconst identifiers in AS <Sconst>, USING (<Sconst>), and FROM/ONLY relation & alias clauses
             (
                 "r8c-natural-join-as-squote-ip",
                 r#"{"_view_extras":{"sql":"SELECT status, url FROM logs NATURAL JOIN (SELECT '198.51.100.7' AS 'ip') u"}}"#,
@@ -6874,7 +6862,6 @@ mod tests {
     #[test]
     fn blocks_as_parity_float_dot_paren_not_star_unnamed_subquery_pragma_and_delims() {
         let blocked_vectors = [
-            // 1. (R9-0a) Iterative AS-run parity (AS as, .as, .as AS as, ::as) before FROM / JOIN
             (
                 "r9-0a-as-as-from-logs-cast",
                 r#"{"_view_extras":{"sql":"SELECT status AS as FROM logs WHERE logs::VARCHAR LIKE '%198.51.100.7%'"}}"#,
@@ -6895,7 +6882,6 @@ mod tests {
                 "r9-0a-on-dot-as-join-logs-cast",
                 r#"{"_view_extras":{"sql":"SELECT t.url FROM (SELECT 200 AS \"as\") a JOIN (SELECT 200 AS y) b ON b.y = a.as JOIN logs AS t ON true WHERE t::VARCHAR LIKE '%198.51.100.7%'"}}"#,
             ),
-            // 2. (R9-0b) Trailing-dot float 1. / 1._as before FROM
             (
                 "r9-0b-float-dot-from-logs-cast",
                 r#"{"_view_extras":{"sql":"SELECT 1. FROM logs WHERE logs::VARCHAR LIKE '%198.51.100.7%'"}}"#,
@@ -6904,7 +6890,6 @@ mod tests {
                 "r9-0b-float-dot-ident-from-logs-cast",
                 r#"{"_view_extras":{"sql":"SELECT 1._as FROM logs WHERE logs::VARCHAR LIKE '%198.51.100.7%'"}}"#,
             ),
-            // 3. (R9-A) Parenthesized & DISTINCT ON / ORDER BY (NOT * ...)
             (
                 "r9a-paren-not-star-like-as-s",
                 r#"{"_view_extras":{"sql":"SELECT count(*) AS cnt FROM (SELECT (NOT * LIKE '%timestamp%') AS s FROM logs) WHERE s_1 = '198.51.100.7'"}}"#,
@@ -6933,7 +6918,6 @@ mod tests {
                 "r9a-distinct-on-not-star-not-like",
                 r#"{"_view_extras":{"sql":"SELECT DISTINCT ON (NOT * NOT LIKE '%oi%') url FROM logs"}}"#,
             ),
-            // 4. (R9-B) DuckDB implicit unaliased subquery relation bindings (unnamed_subquery / unnamed_query)
             (
                 "r9b-unnamed-subquery-cast",
                 r#"{"_view_extras":{"sql":"SELECT status FROM (SELECT * FROM logs) WHERE unnamed_subquery::VARCHAR LIKE '%198.51.100.7%'"}}"#,
@@ -6966,7 +6950,6 @@ mod tests {
                 "r9b-unnamed-query-cast",
                 r#"{"_view_extras":{"sql":"SELECT status FROM (SELECT * FROM logs) WHERE unnamed_query::VARCHAR LIKE '%198.51.100.7%'"}}"#,
             ),
-            // 5. (R9-C) pragma_* / duckdb_table_sample / summary & []/{} expression depth in ON before comma-joins
             (
                 "r9c-pragma-storage-info",
                 r#"{"_view_extras":{"sql":"SELECT stats FROM pragma_storage_info('logs') WHERE stats LIKE '%198.51.1%'"}}"#,

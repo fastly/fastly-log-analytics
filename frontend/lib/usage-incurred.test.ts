@@ -107,7 +107,6 @@ describe('highScaleIncurredLines', () => {
     }
     const lines = highScaleIncurredLines({ ...base, compute: heavy, rates })
 
-    // 50 ms per request, 30 ms over the 20 included, × 1,000 requests = 30 s at $0.001/s.
     expect(lines.find((l) => l.id === 'compute')?.usd).toBeCloseTo(0.001 + 0.03, 10)
     expect(lines.find((l) => l.id === 'kv')?.usd).toBe(0)
   })

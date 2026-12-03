@@ -1,5 +1,3 @@
-"""Unit tests for ClickHouse network PK sampling, 24h CMCD, and 24h security sampling."""
-
 from __future__ import annotations
 
 import re
@@ -64,7 +62,6 @@ def test_network_time_sample_clause_30d_dense_buckets_uses_pk_ranges_and_24h_den
     assert "line_ordinal" not in dense_30d_300
     assert "intDiv" not in dense_30d_300
 
-    # Non-hour-aligned 24h window produces 25 hour buckets and stays on monotonic PK windows.
     end_unaligned = datetime(2026, 11, 26, 12, 17, tzinfo=UTC)
     start_24h_unaligned = end_unaligned - timedelta(hours=24)
     unaligned_clause = hs_network._network_time_sample_clause(
@@ -74,7 +71,6 @@ def test_network_time_sample_clause_30d_dense_buckets_uses_pk_ranges_and_24h_den
     assert len(unaligned_windows) == 25
     assert "line_ordinal" not in unaligned_clause
 
-    # 24h dense 5m buckets (288 > 25) still keeps line_ordinal % 20 = 0.
     start_24h = end - timedelta(hours=24)
     dense_24h = hs_network._network_time_sample_clause(20, bucket_seconds=300, start=start_24h, end=end)
     assert dense_24h == " AND line_ordinal % 20 = 0"
@@ -178,7 +174,6 @@ def test_network_minute_dimensions_7d_and_30d_pk_sampling_and_scaling(
     assert "* 20" in dim_sql
     assert q_res.by_country[0]["reqs"] == 5000
 
-    # Empty sample fallback in get_pop_health retries unsampled without bucket_start disjunction.
     _clear_all_caches()
 
     def _pop_fallback_handler(sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
@@ -346,7 +341,6 @@ def test_cmcd_24h_samples_sessions_by_4_and_leaves_sub_24h_unsampled(
     assert res_24h["top_content"][0]["session_count"] == 16
     assert res_24h["object_type_dist"][0]["request_count"] == 100
 
-    # Sub-24h stays completely unsampled.
     _clear_all_caches()
     client_6h = _FakeRealCHClient(_cmcd_handler)
     res_6h = hs_cmcd.cmcd_aggregates(
@@ -650,7 +644,6 @@ def test_security_24h_sampling_and_bot_efficiency_pk_sampling(
     assert res_24h["bot_efficiency"][0]["requests_per_referral"] == 5.0
     assert res_24h["bot_efficiency"][0]["bytes_per_referral"] == 1000.0
 
-    # 6h remains completely unsampled.
     _clear_all_caches()
     client_6h = _FakeRealCHClient(_sec_handler)
     res_6h = hs_security.security_aggregates(

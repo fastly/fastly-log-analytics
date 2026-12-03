@@ -85,7 +85,6 @@ _CacheRegistry.register("hs_watermark_cache", _WATERMARK_CACHE)
 from backend.high_scale.query_service import QueryClient  # noqa: E402
 
 
-# ── Registry Bootstrap (folded from registry_bootstrap.py) ────────────────────
 def _resolve_watermark(wm: ServingWatermark | Callable[[], ServingWatermark]) -> ServingWatermark:
     value = wm() if callable(wm) else wm
     value.validate()
@@ -403,7 +402,6 @@ def _string_or_none(value: Any) -> str | None:
     return None if value is None else str(value)
 
 
-# ── Aggregate Batch Adapter (folded from aggregate_batch_adapter.py) ──────────
 DIMENSIONS_BY_DOMAIN: dict[str, tuple[str, ...]] = {
     "request": (
         "url",
@@ -698,7 +696,6 @@ class AggregateBatchAdapter(BaseClickHouseBatchAdapter):
         )
 
 
-# ── Assets & Shield Performance Aggregates (folded from assets.py) ────────────
 _memo = ResponseMemo(ttl=30.0, maxsize=128)
 _response_cache = _memo.cache
 _CacheRegistry.register("high_scale.assets._response_cache", _response_cache)

@@ -22,8 +22,6 @@ from fastapi.encoders import jsonable_encoder
 
 from backend.core.log_fields import resolve_enabled_fields
 
-# ── Sources & TinyFos (from sources.py) ──────────────────────────────────────
-
 _CLOUD_DEFAULTS: dict[str, Any] = {
     "service_name": "Test",
     "endpoint": "us-east-1.object.fastlystorage.app",
@@ -100,8 +98,6 @@ class TinyFos:
         payload, metadata = self.objects[Key]
         return {"ContentLength": len(payload), "Metadata": metadata, "Body": BytesIO(payload)}
 
-
-# ── Wire comparison, SSE & polling helpers (from wire.py) ────────────────────
 
 _TELEMETRY_KEYS = frozenset(
     {
@@ -214,9 +210,6 @@ async def await_until(
         interval = min(interval * backoff_factor, max_interval)
 
 
-# ── Ingest ledger helpers (from ledger.py) ───────────────────────────────────
-
-
 def clear_ledger(service_id: str, *, quarantine: bool = False):
     """Wipe ``ingest_ledger`` (and optionally ``quarantined_files``) rows for
     ``service_id`` and return ``(con, cur)``."""
@@ -273,9 +266,6 @@ def download_stub(s3_to_local: dict[str, str], requested: list[list[str]] | None
         return got, {v: k for k, v in got.items()}
 
     return _download
-
-
-# ── Config store fakes & Fastly provisioning mocks (from config_fakes.py) ────
 
 
 def fake_mutate_config(
@@ -494,8 +484,6 @@ def make_happy_path_fastly_mock_with_post_secret(
     return MagicMock(side_effect=side_effect)
 
 
-# ── Synthetic log record generators ──────────────────────────────────────────
-
 DEFAULT_TABLE_NAME = "test_service"
 
 
@@ -563,9 +551,6 @@ def generate_mock_records(
 def generate_mock_logs(config: dict, num_logs: int = 100, hours_ago: int = 1) -> list[dict]:
     """Generate synthetic log entries based on the log_fields schema."""
     return generate_mock_records(config, num_logs=num_logs, hours_ago=hours_ago)
-
-
-# ── RUM payload helpers (from rum.py) ────────────────────────────────────────
 
 
 def _is_faro_payload(beacon: dict[str, Any]) -> bool:

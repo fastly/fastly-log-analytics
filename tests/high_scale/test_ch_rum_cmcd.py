@@ -1,5 +1,3 @@
-"""Unit tests for High-Scale ClickHouse slow-query, CMCD, and RUM query paths."""
-
 from __future__ import annotations
 
 import json
@@ -49,14 +47,12 @@ def _stub_config_and_clear_caches(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_crawler_disparity_tightens_row_filter_and_computes_bot_needle_once() -> None:
     sql = _base_sql(DETECTIONS["crawler_disparity"], "crawler_disparity", baseline_hours=168.0)
 
-    # Base WHERE skips baseline rows that are neither bots nor referrals while keeping all window rows.
     base_section = sql.split("pre AS (")[0]
     assert "event_timestamp >= {window_start:DateTime64(3)}" in base_section
     assert "(referer != '' AND referer != '-')" in base_section
     assert "positionCaseInsensitive(ua, '-user') > 0" in base_section
     assert "positionCaseInsensitive(ua, '-externalfetcher') > 0" in base_section
 
-    # Inside the CTE chain, multiSearchAnyCaseInsensitive(ua, ...) is evaluated once in `pre`, not 3x in `tagged`.
     cte_body = "pre AS (" + sql.split("pre AS (", 1)[1]
     pre_part, after_pre = cte_body.split("tagged AS (", 1)
     tagged_part, classified_and_rest = after_pre.split("classified AS (", 1)
@@ -262,7 +258,6 @@ def test_cmcd_projects_minimal_columns_per_task_and_hashes_sid() -> None:
     for col in ("event_timestamp AS ts", "cmcd['cid']", "cmcd['br']", "cmcd['bl']", "cmcd['mtp']", "country"):
         assert col not in bd_events
 
-    # Country-only session_breakdowns omits br/bl/cid/asn; ot-only breakdowns omits sid/sf/st/br.
     hs_cmcd._memo.cache.clear()
     client.calls.clear()
     hs_cmcd.cmcd_aggregates(
@@ -344,7 +339,6 @@ def test_rum_analytics_applies_prewhere_and_fuses_slowest_queries(monkeypatch: p
         filters={"country": {"mode": "include", "values": ["US"]}},
     )
 
-    # Fused slowest query brings rum_analytics to 7 queries instead of 8.
     assert len(client.calls) == 7
     assert not any("rum_analytics_slowest_urls" in s or "rum_analytics_slowest_networks" in s for s in client.calls)
     slowest_sql = next(s for s in client.calls if "/* rum_analytics_slowest */" in s)

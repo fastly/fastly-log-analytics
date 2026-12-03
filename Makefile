@@ -6,7 +6,6 @@ unexport VIRTUAL_ENV
 help:
 	@echo "Targets: make test, make fast-ci, make release-confidence-offline, make ci, make cloud-test, make admin-reset [NAME=flp] [VERBOSE=1]"
 
-# ── Setup ─────────────────────────────────────────────────────────────────────
 
 install:
 	uv sync
@@ -21,15 +20,11 @@ install-hooks:
 dev:
 	./run.sh --dev
 
-# ── Scorer & Cloud (Fastly Compute Workspace) ─────────────────────────────────
 
-# Rebuild the matrix-less scorer Wasm package and refresh the committed
-# artifact the backend ships + deploys via the Fastly API. Run this off-VM
-# (needs rustup-pinned Rust + the Fastly CLI) whenever compute/scorer/src
-# changes, then commit compute/scorer/pkg/session-scorer.tar.gz. The matrix is
-# NOT embedded — it's served from the scoring_matrix KV Store at runtime.
-# --auto-yes auto-approves the fastly.toml post_build (wasm-opt) script prompt;
-# without it the CLI blocks on a confirmation that aborts non-interactively.
+# Build the matrix-less local scorer Wasm package (compute/scorer/pkg/session-scorer.tar.gz,
+# gitignored; Docker images build their own). The matrix is served from the
+# scoring_matrix KV Store at runtime. --auto-yes auto-approves the fastly.toml
+# post_build (wasm-opt) prompt so non-interactive builds do not abort.
 scorer-package:
 	cd compute/scorer && PATH="$$HOME/.cargo/bin:$$PATH" fastly compute build --auto-yes
 	@echo "Built compute/scorer/pkg/session-scorer.tar.gz (gitignored; Docker images build their own)."
@@ -134,8 +129,6 @@ trim-target:
 	$(MAKE) -C compute/cloud trim-target TARGET_MAX_GB="$(TARGET_MAX_GB)"
 
 
-# ── Backend ───────────────────────────────────────────────────────────────────
-
 test:
 	uv run pytest
 
@@ -166,7 +159,6 @@ typecheck:
 import-contracts:
 	uv run lint-imports
 
-# ── Frontend ──────────────────────────────────────────────────────────────────
 
 gen-types:
 	cd frontend && npm run gen:types
@@ -191,7 +183,6 @@ typecheck-frontend: gen-types
 lint-frontend:
 	bash scripts/check_eslint_count.sh
 
-# ── Combined ──────────────────────────────────────────────────────────────────
 
 outdated:
 	@echo "Checking for outdated Python packages..."
@@ -272,20 +263,6 @@ vcl-test:
 		echo "Skipping VCL tests: falco linter not found in PATH"; \
 	fi
 
-# Run the underlying targets in parallel with a -j2 cap. Backend pytest
-# (~26s) and frontend vitest (~35s) are the two long poles; running them
-# concurrently saves ~25-30s wall vs. sequential, and the -j2 cap keeps
-# them from oversubscribing the box (both invocations already parallelise
-# internally via pytest-xdist / vitest workers).
-#
-# Order matters here — make's scheduler picks leftmost-available targets
-# first, so the slow ones (`test`, `test-frontend`) are listed first to
-# claim the two parallel slots immediately. Lighter checks fill in as
-# slots free up.
-# ── CI parity targets ─────────────────────────────────────────────────────────
-# These mirror the exact steps .github/workflows/ci.yml runs so `make ci`
-# catches what GitHub catches. The bare `test` / `test-frontend` above stay
-# light for quick local loops; `ci` uses the gated variants below.
 
 # Backend tests AS CI RUNS THEM: pytest-xdist + the coverage floor + the env
 # flags that make falco/terraform-dependent tests HARD-FAIL instead of skip
@@ -314,7 +291,7 @@ vcl-test:
 #           (premature gate), report suppressed (--cov-report=).
 #   Run 2 — the heavyweight terraform tests, SERIAL (`-n 0`) and un-niced
 #           (normal priority so the subprocess isn't starved), APPENDING
-#           coverage (--cov-append) so the single 86% gate evaluates the
+#           coverage (--cov-append) so the single 85% gate evaluates the
 #           COMBINED data. This run owns the final --cov-report=term +
 #           --cov-fail-under=85.
 test-ci:
@@ -385,8 +362,8 @@ e2e-all:
 # Mirrors EVERY gating GitHub workflow (ci.yml AND e2e.yml) step-for-step, so a
 # green `make ci` == green CI — no separate command to forget. Runs the full
 # backend suite (-n auto, matching ci.yml's worker count), the frontend unit
-# suite, every static/security gate, AND the full Playwright e2e matrix
-# (chromium+firefox+webkit). Intentionally heavy (several minutes + a browser
+# suite, every static/security gate, AND the Playwright Chromium e2e smoke suite
+# (use `make e2e-all` for chromium+firefox+webkit). Intentionally heavy (several minutes + a browser
 # install): use `make test-ci` / `make test-frontend-ci` / `make e2e` for fast
 # focused loops, but run the whole `make ci` before pushing to be confident.
 # The fast static/security gates run FIRST to fail fast in seconds before the
@@ -401,7 +378,6 @@ ci:
 	$(MAKE) perf-ci
 	$(MAKE) e2e
 
-# ── Quality & compliance gates ────────────────────────────────────────────────
 
 # Synthetic Parquet microbenchmark gate. Reads tests/perf/baseline.json + latest.json.
 # Skips if latest.json is absent unless emitted via `make perf-ci` / `emit_perf_latest.py`.

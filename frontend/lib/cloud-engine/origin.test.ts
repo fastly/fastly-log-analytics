@@ -360,7 +360,6 @@ describe("origin cloud-engine module (F18)", () => {
     const conn = db.connect();
     try {
       conn.query("SET memory_limit = '256MB'");
-      // 20k URLs, origin IPs and hosts, six misses each: key k takes (k·37 mod 1000) + j²·500 ms for j = 0..5.
       conn.query(`CREATE TABLE requests AS SELECT 1700000000000 + i AS ts_ms, epoch_ms(1700000000000 + i)::TIMESTAMPTZ AS "timestamp",
         '/u/' || (i % 20000)::VARCHAR AS url, '10.' || (i % 20000)::VARCHAR AS oip, 'h' || (i % 20000)::VARCHAR || '.example' AS host,
         ((i % 20000) * 37 % 1000 + (i // 20000) * (i // 20000) * 500)::DOUBLE * 1000 AS ottfb, 0.01::DOUBLE AS ttfb,
@@ -458,7 +457,6 @@ describe("origin cloud-engine module (F18)", () => {
         INSERT INTO requests (scoped_key, ts_ms, "timestamp", cache, ottfb, ost, oip, url, host)
         VALUES ('origin-parity', 1700000000000, epoch_ms(1700000000000), 'MISS', 60000, 502, '146.75.77.51', '/err', 'example.test')
       `);
-      // Non-standard 6xx status (e.g. Fastly synthetic/custom code) and empty URLs
       await engine.executeSql(`
         INSERT INTO requests (scoped_key, ts_ms, "timestamp", cache, ottfb, ost, oip, url, host)
         SELECT 'origin-parity', 1700000000000, epoch_ms(1700000000000), 'MISS', 900000, 601, '146.75.77.51', '', 'example.test'

@@ -97,7 +97,6 @@ describe("browserOpsSource fetchFile deduplication", () => {
     expect(r2.cached).toBe(true);
     expect(r3.cached).toBe(true);
 
-    // Subsequent sequential call hits CacheStorage without another network fetch.
     const r4 = await src24h.fetchFile(key);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(r4.cached).toBe(true);
@@ -223,7 +222,6 @@ describe("browserOpsSource fetchFile deduplication", () => {
     const resB = await pB;
     expect(new Uint8Array(resB.bytes)).toEqual(new Uint8Array([7, 8]));
 
-    // Now test all callers aborting.
     const key2 = "processed/ops/cron_runs/part-abort-all.parquet";
     const ctrlC = new AbortController();
     const ctrlD = new AbortController();
@@ -289,7 +287,6 @@ describe("browserOpsSource fetchFile deduplication", () => {
     await expect(pA).rejects.toMatchObject({ name: "AbortError" });
     await expect(pB).rejects.toMatchObject({ name: "AbortError" });
 
-    // Failure is not cached: a failed fetch rejects all waiters, and retry fetches again.
     let attempt = 0;
     const retryMock = vi.fn(async () => {
       attempt += 1;
@@ -337,7 +334,6 @@ describe("browserOpsSource fetchFile deduplication", () => {
     const srcA = browserOpsSource("http://localhost", { user: "alice", role: "admin" });
     const srcB = browserOpsSource("http://localhost", { user: "alice", role: "admin" });
 
-    // 1. Concurrent identical range requests deduplicate to 1 HTTP 206 fetch.
     const p1 = srcA.fetchRange!(file, 2, 6);
     const p2 = srcB.fetchRange!(file, 2, 6);
     await new Promise((r) => setTimeout(r, 10));
@@ -366,7 +362,6 @@ describe("browserOpsSource fetchFile deduplication", () => {
     expect(r3.cached).toBe(true);
     expect(new Uint8Array(r3.bytes)).toEqual(new Uint8Array([2, 3, 4, 5]));
 
-    // 3. HTTP 200 response throws OpsRangeUnsupportedError so readLogs falls back cleanly.
     const full200Mock = vi.fn(
       async () => new Response(payload, { status: 200 }),
     );
@@ -375,7 +370,6 @@ describe("browserOpsSource fetchFile deduplication", () => {
       OpsRangeUnsupportedError,
     );
 
-    // 4. When the full file is already in CacheStorage, fetchRange slices it with 0 network calls.
     await srcA.fetchFile(file.key);
     expect(full200Mock).toHaveBeenCalledTimes(2);
     const fromCache = await srcA.fetchRange!(file, 6, 10);
@@ -447,8 +441,6 @@ describe("browserOpsSource fetchFile deduplication", () => {
       });
 
     await new Promise((r) => setTimeout(r, 10));
-    // arrayBuffer must start immediately without waiting for cache.put to finish,
-    // and fetchFile must wait for cache.put before resolving.
     expect(events).toEqual(["put:start", "arrayBuffer"]);
     expect(resolved).toBe(false);
 

@@ -1,10 +1,3 @@
-"""Adversarial white-box hardening & full-codebase security regression suite.
-
-Covers cross-cutting security boundaries across:
-- Cloud Rust WASM, Front/Capture/Scorer VCL & Harness
-- High-Scale Python, ClickHouse/SQL Console, Fastly/Terraform & Gateways/Frontend
-"""
-
 from __future__ import annotations
 
 import hashlib
@@ -78,8 +71,8 @@ def _analyst_client(bundle: AnalystSessionBundle) -> TestClient:
 
 
 _MACHO_MAGICS = {
-    b"\xcf\xfa\xed\xfe",  # MH_CIGAM_64 (arm64 / x86_64 little-endian)
-    b"\xfe\xed\xfa\xcf",  # MH_MAGIC_64
+    b"\xcf\xfa\xed\xfe",
+    b"\xfe\xed\xfa\xcf",
     b"\xca\xfe\xba\xbe",  # FAT_MAGIC
     b"\x7fELF",  # ELF (Linux CI compatibility)
 }
@@ -96,16 +89,10 @@ def _tier5_helper_cache() -> dict[str, dict[str, Any]]:
     }
 
 
-# ============================================================================
-# Part 1: Cloud Rust WASM, Front/Capture/Scorer VCL & Harness
-# ============================================================================
-
-
 def test_t5_c01_cloud_harness_stamp_skips_warm_rustc_and_atomically_replaces_stale_binary(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Cold/warm/stale .stamp skip & atomic os.replace inode swap in ensure_cloud_binaries."""
     cloud_harness.ensure_cloud_binaries()
 
     isolated_driver = tmp_path / "driver"
@@ -122,7 +109,6 @@ def test_t5_c01_cloud_harness_stamp_skips_warm_rustc_and_atomically_replaces_sta
 
     monkeypatch.setattr(cloud_harness.subprocess, "run", _spy_run)
 
-    # 1. Cold build in tmp_path writes helper binary + .stamp via atomic temp -o path
     _, helper_bin = cloud_harness.ensure_cloud_binaries()
     stamp_file = isolated_driver / cloud_harness.STAMP_FILE_NAME
     assert helper_bin == isolated_driver / "e2e-cloud-vcl-helper"
@@ -135,7 +121,6 @@ def test_t5_c01_cloud_harness_stamp_skips_warm_rustc_and_atomically_replaces_sta
     st1 = os.stat(helper_bin)
     old_fd = os.open(helper_bin, os.O_RDONLY)
     try:
-        # 2. Warm worker call (_BUILT_PATHS reset to None) skips rustc completely
         rustc_calls.clear()
         monkeypatch.setattr(cloud_harness, "_BUILT_PATHS", None)
         _, helper_bin2 = cloud_harness.ensure_cloud_binaries()
@@ -144,7 +129,6 @@ def test_t5_c01_cloud_harness_stamp_skips_warm_rustc_and_atomically_replaces_sta
         assert st2.st_ino == st1.st_ino
         assert st2.st_mtime_ns == st1.st_mtime_ns
 
-        # 3. Stale stamp triggers atomic rebuild onto a brand-new inode without mutating old_fd
         stamp_file.write_text("stale-stamp\n", encoding="utf-8")
         monkeypatch.setattr(cloud_harness, "_BUILT_PATHS", None)
         _, helper_bin3 = cloud_harness.ensure_cloud_binaries()
@@ -162,10 +146,8 @@ def test_t5_c02_c03_b10_cloud_scoring_managed_field_8br_schema_and_matrix_versio
     _tier5_helper_cache: dict[str, dict[str, Any]],
     tmp_path: Path,
 ) -> None:
-    """managed_field tamper matrix, Arrow schema & matrix version guards."""
     res = _tier5_helper_cache["scoring"]
 
-    # scoring.enabled == False rejects all reserved rum_*, edge_*, and built-in field names
     for rname in ("rum_lcp", "rum_cid", "service_id", "fastly_req_id", "edge_score", "edge_custom"):
         entry = res["disabled_reserved"][rname]
         assert entry["patch_status"] == 400, f"{rname}: {entry}"
@@ -173,11 +155,9 @@ def test_t5_c02_c03_b10_cloud_scoring_managed_field_8br_schema_and_matrix_versio
         assert entry["preview_status"] == 400
         assert entry["validate_valid"] is False
 
-    # empty {} custom/validate fails requiring duckdb_type
     assert res["empty_validate"]["valid"] is False
     assert any("Missing required field: 'duckdb_type'" in e for e in res["empty_validate"]["errors"])
 
-    # RequestSchema::for_fields contains all 9 edge_* Arrow columns (5 Int64, 4 Utf8, slot_only=False)
     assert res["hash0"] == "4eacb6bf1fbef80d"
     arrow_by_name = {f["name"]: f for f in res["arrow_fields"]}
     assert len(arrow_by_name) == 9
@@ -186,7 +166,6 @@ def test_t5_c02_c03_b10_cloud_scoring_managed_field_8br_schema_and_matrix_versio
     assert len(int_cols) == 5 and len(utf8_cols) == 4
     assert all(slot["slot_only"] is False for slot in res["custom_slots"])
 
-    # Active-scoring managed_field tamper matrix rejected across both PATCH and preview
     expected_errors = {
         "system_managed_true": "system_field_locked",
         "forged_committed": "committed_flag_reserved",
@@ -197,7 +176,6 @@ def test_t5_c02_c03_b10_cloud_scoring_managed_field_8br_schema_and_matrix_versio
         want_err = expected_errors.get(case_name, "invalid_custom_field")
         assert outcome["patch_error"] == want_err, f"{case_name}: {outcome}"
 
-    # Committed sql_type-only PATCH preserves RequestSchema::hash(); dropping committed -> 409
     assert res["patch_both_status"] == 200
     assert res["patch_sql_only_status"] == 200
     assert res["hash_with_duckdb"] == "4eacb6bf1fbef80d"
@@ -205,7 +183,6 @@ def test_t5_c02_c03_b10_cloud_scoring_managed_field_8br_schema_and_matrix_versio
     assert res["drop_committed_status"] == 409
     assert res["drop_committed_error"] == "committed_field_locked"
 
-    # Matrix version validation protects matrices/index.json
     assert res["retrain_v1_status"] == 200
     for item in res["bad_matrix_versions"]:
         assert item["retrain_status"] == 400
@@ -216,7 +193,6 @@ def test_t5_c02_c03_b10_cloud_scoring_managed_field_8br_schema_and_matrix_versio
     versions = res["matrix_versions"]["versions"]
     assert len(versions) == 1 and versions[0]["version"] == "2027-01-15-v1"
 
-    # Poisoned FOS cloud_dr_state.json rejected with 400 while valid dr_state succeeds (200)
     dr_st = res["dr_recover_statuses"]
     assert dr_st["external_scoring_domain"] == 400
     assert dr_st["attached_reserved_endpoint"] == 400
@@ -224,7 +200,6 @@ def test_t5_c02_c03_b10_cloud_scoring_managed_field_8br_schema_and_matrix_versio
     assert dr_st["traversal_floor_key"] == 400
     assert dr_st["valid_dr_state"] == 200
 
-    # scan_catalog_head residual hardening probe against libfastly_log_analytics
     cloud_harness.ensure_cloud_binaries()
     cargo_meta = json.loads((cloud_harness.CARGO_TARGET_DIR / "e2e-cloud-cargo.stamp.json").read_text(encoding="utf-8"))
     rlibs = cargo_meta["rlibs"]
@@ -2210,11 +2185,9 @@ def test_t5_c04_c12_cloud_disabled_rum_faro_cdn_shield_reconcile_cookie_and_fos_
     cloud_server: CloudTestServer,
     _tier5_helper_cache: dict[str, dict[str, Any]],
 ) -> None:
-    """Disabled-RUM faro_version & cdn_shield guards, no-body reconcile, cookie & FOS host validation."""
     admin = cloud_server.register_admin("Cloud C04 Admin")
     sid = cloud_server.provision_fixture_service(admin)
 
-    # 1. Disabled-RUM cdn_shield injection rejected; trimmed valid POP & 'none' normalized
     gen = cloud_server.service_generation(admin, sid)
     r_bad_shield = cloud_server.request(
         "PATCH",
@@ -2244,7 +2217,6 @@ def test_t5_c04_c12_cloud_disabled_rum_faro_cdn_shield_reconcile_cookie_and_fos_
     assert r_none_shield.status_code == 200
     assert r_none_shield.json()["service"]["cdn_shield"] == "none"
 
-    # 2. Disabled-RUM faro_version traversal/prerelease rejected
     gen3 = cloud_server.service_generation(admin, sid)
     for bad_faro in ("../../evil", "1.2.3-rc1", "2.13.0/evil.js"):
         r_faro = cloud_server.request(
@@ -2256,7 +2228,6 @@ def test_t5_c04_c12_cloud_disabled_rum_faro_cdn_shield_reconcile_cookie_and_fos_
         assert r_faro.status_code == 400, f"{bad_faro}: {r_faro.text}"
         assert r_faro.json()["error"] in {"invalid_rum_settings", "invalid_rum_config", "invalid_faro_version"}
 
-    # 3. Direct desired_snippets rejects poisoned cdn_shield / faro_version even when rum.enabled == False
     base_state = {
         "service_id": sid,
         "logging_enabled": True,
@@ -2274,7 +2245,6 @@ def test_t5_c04_c12_cloud_disabled_rum_faro_cdn_shield_reconcile_cookie_and_fos_
     with pytest.raises(ValueError):
         cloud_desired_snippets({**base_state, "rum": {"enabled": True, "faro_version": "../evil"}})
 
-    # 4. Stored poisoned custom_condition & rum.custom_condition fail no-body POST .../reconcile before Fastly API
     stored_rec = _tier5_helper_cache["oom_and_rbac"]["stored_reconcile"]
     assert stored_rec["cc_status"] == 400
     assert stored_rec["cc_error"] == "invalid_logging_settings"
@@ -2327,7 +2297,6 @@ def test_t5_c04_c12_cloud_disabled_rum_faro_cdn_shield_reconcile_cookie_and_fos_
 def test_t5_c05_cloud_vcl_validator_rtime_escapes_quotes_and_set_cookie_scope_matrix(
     cloud_server: CloudTestServer,
 ) -> None:
-    """Cloud VCL validators block RTIME adjacency, paired \\\", %XX/%u, -table.lookup_* & Set-Cookie scope."""
     admin = cloud_server.register_admin("Cloud C05 Admin")
     sid = cloud_server.provision_fixture_service(admin)
 
@@ -2357,7 +2326,6 @@ def test_t5_c05_cloud_vcl_validator_rtime_escapes_quotes_and_set_cookie_scope_ma
         )
         assert r_patch.status_code == 400, f"condition not blocked: {bad_cond!r} -> {r_patch.text}"
 
-    # RUM condition rejects RTIME-adjacent req.url and Unicode NBSP dot-splitting
     for bad_rum_cond in ('(now + 0msreq.url.path) != ""', 'req\u00a0.\u00a0url != ""'):
         r_rum = cloud_server.request(
             "PATCH",
@@ -2367,7 +2335,6 @@ def test_t5_c05_cloud_vcl_validator_rtime_escapes_quotes_and_set_cookie_scope_ma
         )
         assert r_rum.status_code == 400, f"rum condition not blocked: {bad_rum_cond!r}"
 
-    # req.http.Set-Cookie is REJECTED in custom-field vcl_log_expression, but ALLOWED in custom_condition
     r_cf_setcookie = cloud_server.request(
         "POST",
         "/api/admin/log-fields/custom/validate",
@@ -2385,7 +2352,6 @@ def test_t5_c05_cloud_vcl_validator_rtime_escapes_quotes_and_set_cookie_scope_ma
     assert r_cf_setcookie.status_code == 200
     assert r_cf_setcookie.json()["valid"] is False
 
-    # Scoring exclude-regex/validate blocks %00 / %u0000 / %U{000} while allowing %22
     for bad_rx in ("^/api%00admin$", "^/api%u0000admin$", "^/api%U{000}admin$"):
         r_rx = cloud_server.request(
             "POST",
@@ -2441,7 +2407,6 @@ def test_t5_c05_cloud_vcl_validator_rtime_escapes_quotes_and_set_cookie_scope_ma
 def test_t5_c06_b10_cloud_passkey_revoke_epoch_429_retry_reissue_host_cookie_and_policy_version(
     _tier5_helper_cache: dict[str, dict[str, Any]],
 ) -> None:
-    """Passkey revoke epoch bump, 429->200 retry, v2/__Host-flp_cdn reissue & Front VCL precedence."""
     res = _tier5_helper_cache["passkey"]
     assert res["short_sid_none"] is True
     assert "~1~~" not in res["v1_epoch0_hdr"]
@@ -2450,7 +2415,6 @@ def test_t5_c06_b10_cloud_passkey_revoke_epoch_429_retry_reissue_host_cookie_and
     assert res["kv_epoch_after_pk_rev"] == 2
     assert res["dict_epoch_after_pk_rev"] == "2"
 
-    # GET /api/log-extents re-issues BOTH flp_cdn and __Host-flp_cdn signed at epoch=2
     assert res["reissue_status"] == 200
     reissued = res["reissued_cookies"]
     assert len(reissued) == 2
@@ -2459,19 +2423,14 @@ def test_t5_c06_b10_cloud_passkey_revoke_epoch_429_retry_reissue_host_cookie_and
     assert reissued[1].startswith("__Host-flp_cdn=AAAAAAAAAAAAAAAAAAAAAA~analyst~")
     assert "~2~" in reissued[1]
 
-    # __Host-flp_cdn takes precedence over tossed garbage flp_cdn in Shell (0 reissued cookies)
     assert res["host_prec_status"] == 200
     assert res["host_prec_reissued_count"] == 0
 
-    # 429 -> 503 exhaustion keeps HTTP 200 and emits auth.epoch_sync_failed event
     assert res["exhaustion_role_status"] == 200
     assert any(ev.get("event") == "auth.epoch_sync_failed" for ev in res["admin_events"])
 
-    # policy_version bump immediately invalidates existing flp_session
     assert res["after_policy_bump_status"] == 401
 
-    # Verify Front VCL (falco test): stale epoch=1 falls back (pass), __Host-flp_cdn beats tossed flp_cdn (lookup),
-    # epoch=0 v2 or tampered v2 triggers 629 (403 + x-flp-auth-fail), and corrupt non-numeric auth_epoch never trusts mismatched v2
     sess = "analyst-front-vcl-sess"
     stale_v2 = make_flp_cdn_cookie(session_cookie=sess, role="analyst", epoch="1")
     valid_v2 = make_flp_cdn_cookie(session_cookie=sess, role="analyst", epoch="2")
@@ -2543,7 +2502,6 @@ sub test_corrupt_dict_epoch_never_authorizes_v2_cookie_from_cache {{
 def test_t5_c07_b05_cloud_logout_ring_69_eviction_floor_and_cross_user_isolation(
     _tier5_helper_cache: dict[str, dict[str, Any]],
 ) -> None:
-    """69-session logout ring-buffer monotone user_min_session_exp floor & flood isolation."""
     res = _tier5_helper_cache["logout"]
     assert res["total_logged_out"] == 69
     assert res["ring_len"] == 64
@@ -2559,7 +2517,6 @@ def test_t5_c07_b05_cloud_logout_ring_69_eviction_floor_and_cross_user_isolation
 def test_t5_c08_cloud_views_redteam_dupkeys_sticky_slots_columns_lambda_concat_and_benign(
     cloud_server: CloudTestServer,
 ) -> None:
-    """views.rs NoDupJson, sticky slots, SQL comments/escapes, COLUMNS(lambda) & concat blocking."""
     admin = cloud_server.register_admin("Views RedTeam Admin")
     analyst_full = cloud_server.invite_and_register(admin, role="analyst", display_name="Full Analyst")
     analyst_nopii = cloud_server.invite_and_register(admin, role="analyst-no-pii", display_name="NoPii Analyst")
@@ -3005,8 +2962,6 @@ def test_t5_c08_cloud_views_redteam_dupkeys_sticky_slots_columns_lambda_concat_a
         ),
         "cloud-pii-r6-bom-nested-json": '{"custom_blob":"\\ufeff{\\"\\\\u0063lient_ip\\":\\"198.51.100.7\\"}"}',
         "cloud-pii-r6-zwsp-nested-json": '{"custom_blob":"\\u200b{\\"\\\\u0063lient_ip\\":\\"198.51.100.7\\"}"}',
-        # Parenthesized joined_table outer '(', FROM logs * inheritance suffix,
-        # StarExpression column-renaming / pattern-filtering, and <catalog>.logs::VARCHAR whole-row structs
         "cloud-pii-r7-paren-join-as-t-cast": json.dumps(
             {
                 "_view_extras": {
@@ -3264,8 +3219,6 @@ def test_t5_c08_cloud_views_redteam_dupkeys_sticky_slots_columns_lambda_concat_a
         "cloud-pii-r8c-from-squote-logs-star-as-squote-t": json.dumps(
             {"_view_extras": {"sql": "SELECT status FROM 'logs' * AS 't' WHERE t::VARCHAR LIKE '%198.51.100.7%'"}}
         ),
-        # AS-run parity, 1. float dot, (NOT * ...) & DISTINCT ON (NOT * ...),
-        # implicit unnamed_subquery/unnamed_query bindings, pragma_storage_info, and {} / [] depth in ON
         "cloud-pii-r9-0a-as-as-from-logs-cast": json.dumps(
             {"_view_extras": {"sql": "SELECT status AS as FROM logs WHERE logs::VARCHAR LIKE '%198.51.100.7%'"}}
         ),
@@ -3384,7 +3337,6 @@ def test_t5_c08_cloud_views_redteam_dupkeys_sticky_slots_columns_lambda_concat_a
                 }
             }
         ),
-        # Whitespace-only quoted & Sconst relation/subquery aliases collapsing under trim_sql_ws
         "cloud-pii-r10-from-logs-as-dquote-space-ip": json.dumps(
             {"_view_extras": {"sql": 'SELECT status, url FROM logs AS " " WHERE " "::VARCHAR LIKE \'%198.51.100.7%\''}}
         ),
@@ -3637,7 +3589,6 @@ def test_t5_c08_cloud_views_redteam_dupkeys_sticky_slots_columns_lambda_concat_a
         ),
     }
 
-    # live HTTP POST /api/views rejects path-confusing & dot-segment IDs with 422
     for unsafe_vid in ("release/v3", "..", ".", "bad?q=1", "bad#frag", "bad\\slash", "bad\nctrl"):
         r_bad_vid = cloud_server.request(
             "POST",
@@ -3702,7 +3653,6 @@ def test_t5_c08_cloud_views_redteam_dupkeys_sticky_slots_columns_lambda_concat_a
                 assert r_del.status_code == 204, f"delete {name}: {r_del.status_code} {r_del.text}"
 
     assert set(benign_vectors).issubset(full_names)
-    # Note: NoDupJson may reject literal duplicate keys at save or filter time; every saved non-dup PII view is visible to full Analyst
     assert {"cloud-pii-lambda", "cloud-pii-sub-concat", "cloud-pii-chr-concat"}.issubset(full_names)
     assert nopii_names == set(benign_vectors)
 
@@ -3711,14 +3661,11 @@ def test_t5_c09_b08_cloud_auth_fail_precision_and_service_scoring_telemetry_reda
     cloud_server: CloudTestServer,
     _tier5_helper_cache: dict[str, dict[str, Any]],
 ) -> None:
-    """x-flp-auth-fail false-positive prevention & service/scoring/telemetry redaction."""
-    # Before admin registration, mint a valid unspent flp_setup cookie
     r_setup = cloud_server.request("POST", "/api/setup/accept", json_body={"code": cloud_server.setup_code})
     assert r_setup.status_code == 200
     valid_setup = extract_cookie_value(r_setup, "flp_setup")
     assert valid_setup
 
-    # 1. Malformed JSON (422) on login/verify MUST NOT emit x-flp-auth-fail
     r_malformed = cloud_server._client.request(  # type: ignore[union-attr]
         "POST",
         "/api/auth/login/verify",
@@ -3734,7 +3681,6 @@ def test_t5_c09_b08_cloud_auth_fail_precision_and_service_scoring_telemetry_reda
     assert r_malformed.status_code == 422
     assert r_malformed.headers.get("x-flp-auth-fail") is None
 
-    # 2. Cookieless/inviteless register/options (401) & sending valid flp_setup to /api/files (401) do NOT emit x-flp-auth-fail or clear flp_setup
     r_no_inv = cloud_server.request(
         "POST",
         "/api/auth/register/options",
@@ -3748,7 +3694,6 @@ def test_t5_c09_b08_cloud_auth_fail_precision_and_service_scoring_telemetry_reda
     assert r_setup_on_files.headers.get("x-flp-auth-fail") is None
     assert not any("flp_setup=;" in sc for sc in r_setup_on_files.headers.get_list("set-cookie"))
 
-    # 3. Bad invite_token on register/options & forged flp_setup on system-checks DO emit x-flp-auth-fail: 1
     r_bad_inv = cloud_server.request(
         "POST",
         "/api/auth/register/options",
@@ -3762,7 +3707,6 @@ def test_t5_c09_b08_cloud_auth_fail_precision_and_service_scoring_telemetry_reda
     assert r_forged_setup.headers.get("x-flp-auth-fail") == "1"
     assert any("flp_setup=;" in sc for sc in r_forged_setup.headers.get_list("set-cookie"))
 
-    # 4. Non-admin service redaction & Admin scoring/telemetry secret redaction (from helper)
     sc = _tier5_helper_cache["scoring"]
     for role_key in ("analyst_services", "nopii_services"):
         svc_obj = sc[role_key]["services"][0]
@@ -3793,7 +3737,6 @@ def test_t5_c09_b08_cloud_auth_fail_precision_and_service_scoring_telemetry_reda
 def test_t5_c10_c11_front_vcl_ops_rbac_626_ipv6_and_rust_scorer_tls_cookie_scrub(
     _tier5_helper_cache: dict[str, dict[str, Any]],
 ) -> None:
-    """Front VCL ops 624, traversal 626 (no auth-fail), IPv6 /64 box & Rust scorer TLS/cookie scrub."""
     sess = "sess-c10"
     analyst_cdn = make_flp_cdn_cookie(session_cookie=sess, role="analyst", scope="tenant/logs/", epoch="1")
     admin_scoped_cdn = make_flp_cdn_cookie(session_cookie=sess, role="admin", scope="scope-a/", epoch="1")
@@ -4034,10 +3977,8 @@ def test_t5_b01_b07_b09_cloud_file_rbac_worker_gates_and_fsm1_bundle_oom_guards(
     cloud_server: CloudTestServer,
     _tier5_helper_cache: dict[str, dict[str, Any]],
 ) -> None:
-    """Verify /api/file RBAC/traversal/cursor, front/worker/tick gates & FSM1/FLPB OOM guards."""
     res = _tier5_helper_cache["oom_and_rbac"]
 
-    # Crafted u32::MAX / 0x2000_0000 headers fail gracefully under 64 MiB cap
     assert res["fsm1"] == {
         "u32_max_some": False,
         "n_0x20000000_some": False,
@@ -4052,7 +3993,6 @@ def test_t5_b01_b07_b09_cloud_file_rbac_worker_gates_and_fsm1_bundle_oom_guards(
     assert res["packed_corrupt_deleted"] is True
     assert res["day_bundle_written"] is True
 
-    # /api/file & /api/files RBAC, traversal, and HMAC cursor enforcement
     rbac = res["file_rbac"]
     assert rbac["nopii_get"] == 403
     assert rbac["nopii_head"] == 403
@@ -4062,7 +4002,6 @@ def test_t5_b01_b07_b09_cloud_file_rbac_worker_gates_and_fsm1_bundle_oom_guards(
     for k, st in rbac["admin_bad_keys"].items():
         assert st == 400, f"{k} -> {st}"
 
-    # Worker x-flp-worker-key gates + Front x-flp-front-key & x-flp-tick gates
     wg = res["worker_gates"]
     assert wg["ingest_missing"] == 403
     assert wg["ingest_wrong"] == 403
@@ -4092,15 +4031,12 @@ def test_t5_b01_b07_b09_cloud_file_rbac_worker_gates_and_fsm1_bundle_oom_guards(
 def test_t5_b02_b03_b04_b06_cloud_webauthn_ceremony_setup_lockout_last_admin_and_csrf(
     cloud_server: CloudTestServer,
 ) -> None:
-    """Verify WebAuthn ceremonies, 20-failure setup lockout, last-admin protection & CSRF."""
-    # 20 wrong setup codes lock setup so the 21st valid setup_code is rejected (401)
     for _ in range(20):
         r_wrong = cloud_server.request("POST", "/api/setup/accept", json_body={"code": "wrong-setup-code"})
         assert r_wrong.status_code == 401
     r_locked = cloud_server.request("POST", "/api/setup/accept", json_body={"code": cloud_server.setup_code})
     assert r_locked.status_code == 401
 
-    # Reset and capture setup grant before registering Admin A1
     cloud_server.reset()
     r_accept = cloud_server.request("POST", "/api/setup/accept", json_body={"code": cloud_server.setup_code})
     assert r_accept.status_code == 200
@@ -4110,7 +4046,6 @@ def test_t5_b02_b03_b04_b06_cloud_webauthn_ceremony_setup_lockout_last_admin_and
 
     admin1 = cloud_server.register_admin("Sole Admin A1")
 
-    # Post-bootstrap setup non-reentrancy
     assert (
         cloud_server.request(
             "POST",
@@ -4134,7 +4069,6 @@ def test_t5_b02_b03_b04_b06_cloud_webauthn_ceremony_setup_lockout_last_admin_and
     chal = opts.get("public_key", opts.get("publicKey", {}))["challenge"]
     chal_id = opts["challenge_id"]
 
-    # Ceremony confusion: passing login challenge_id to register/verify -> 401
     _, _, reg_cred = _build_ed25519_attestation(rp_id=cloud_server.rp_id, origin=cloud_server.origin, challenge=chal)
     assert (
         cloud_server.request(
@@ -4145,7 +4079,6 @@ def test_t5_b02_b03_b04_b06_cloud_webauthn_ceremony_setup_lockout_last_admin_and
         == 401
     )
 
-    # Fresh login challenge: advance sign_count to 5 cleanly, then test replay & sign_count rollback to 4
     r_lo2 = cloud_server.request("POST", "/api/auth/login/options", json_body={})
     o2 = r_lo2.json()
     c2, cid2 = o2.get("public_key", o2.get("publicKey", {}))["challenge"], o2["challenge_id"]
@@ -4160,14 +4093,12 @@ def test_t5_b02_b03_b04_b06_cloud_webauthn_ceremony_setup_lockout_last_admin_and
         ).status_code
         == 200
     )
-    # Replaying spent challenge_id a second time -> 401 + x-flp-auth-fail: 1
     r_replay = cloud_server.request(
         "POST", "/api/auth/login/verify", json_body={"challenge_id": cid2, "credential": valid_assertion}
     )
     assert r_replay.status_code == 401
     assert r_replay.headers.get("x-flp-auth-fail") == "1"
 
-    # sign_count rollback (4 <= 5) -> 401 + x-flp-auth-fail: 1
     r_lo3 = cloud_server.request("POST", "/api/auth/login/options", json_body={})
     o3 = r_lo3.json()
     c3, cid3 = o3.get("public_key", o3.get("publicKey", {}))["challenge"], o3["challenge_id"]
@@ -4182,7 +4113,6 @@ def test_t5_b02_b03_b04_b06_cloud_webauthn_ceremony_setup_lockout_last_admin_and
     assert r_rb.status_code == 401
     assert r_rb.headers.get("x-flp-auth-fail") == "1"
 
-    # Missing UV flag (0x01 UP only, without 0x04 UV) -> 401
     r_lo4 = cloud_server.request("POST", "/api/auth/login/options", json_body={})
     o4 = r_lo4.json()
     c4, cid4 = o4.get("public_key", o4.get("publicKey", {}))["challenge"], o4["challenge_id"]
@@ -4213,7 +4143,6 @@ def test_t5_b02_b03_b04_b06_cloud_webauthn_ceremony_setup_lockout_last_admin_and
     )
     assert r_no_uv.status_code == 401
 
-    # Sole Admin A1 cannot self-demote, self-revoke, or revoke sole passkey
     users_list = cloud_server.request("GET", "/api/admin/users", session_cookie=admin1.session_cookie).json()["users"]
     a1_id = users_list[0]["id"]
     a1_cred_id = users_list[0]["passkeys"][0]["id"]
@@ -4242,7 +4171,6 @@ def test_t5_b02_b03_b04_b06_cloud_webauthn_ceremony_setup_lockout_last_admin_and
         == 403
     )
 
-    # Invite & register second Admin A2 -> A2 can demote A1 (200), making A2 the protected last admin (403)
     admin2 = cloud_server.invite_and_register(admin1, role="admin", display_name="Second Admin A2")
     users_after = cloud_server.request("GET", "/api/admin/users", session_cookie=admin2.session_cookie).json()["users"]
     a2_id = next(u["id"] for u in users_after if u["display_name"] == "Second Admin A2")
@@ -4262,7 +4190,6 @@ def test_t5_b02_b03_b04_b06_cloud_webauthn_ceremony_setup_lockout_last_admin_and
         == 403
     )
 
-    # Global CSRF Origin & Content-Type enforcement across mutating routes
     for bad_origin in (None, "https://evil.example", "null"):
         assert (
             cloud_server.request(
@@ -4301,16 +4228,10 @@ def test_t5_b02_b03_b04_b06_cloud_webauthn_ceremony_setup_lockout_last_admin_and
     assert r_charset_ok.status_code in {200, 201}
 
 
-# ============================================================================
-# Part 2: High-Scale Python, ClickHouse/SQL, Fastly/Terraform & Gateways/FE
-# ============================================================================
-
-
 def test_t5_hs01_clickhouse_console_access_ddl_18_masked_keys_and_fail_closed_isolation(
     ch_recorder: RecordingClickHouseClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Real provision_console_access 18-key DDL, missing-view abort, and ConsoleClients._assert_isolated."""
     assert len(console_access.MASKED_KEYS) == 18
     assert set(console_access.MASKED_KEYS) == set(SHARED_18_PII_KEYS)
 
@@ -4380,7 +4301,6 @@ def test_t5_hs01_clickhouse_console_access_ddl_18_masked_keys_and_fail_closed_is
     assert "_alias_internal" not in create_masked_req
     assert any("REVOKE ALL ON *.*" in s for s in ddl_log)
 
-    # defense-in-depth _redaction, share_db _cf_* PII, and SQL rewriter
     from backend.core.share_db import is_saved_view_pii_key
 
     assert is_saved_view_pii_key("_cf_cookie_session") is True
@@ -4400,7 +4320,6 @@ def test_t5_hs01_clickhouse_console_access_ddl_18_masked_keys_and_fail_closed_is
     assert "toFloat64OrZero(custom_fields['bot_score']) > 50" in cte_rewritten
     assert "custom_fields" not in cte_rewritten.split("SELECT url FROM q", 1)[1]
 
-    # Aliased JOIN predicate coercion wraps qualifier inside lower(...) / toFloat64OrZero(...)
     aliased_join_sql, _ = hs_query_mod._rewrite_console_sql_with_canonicals(
         "SELECT a.url FROM logs AS a JOIN logs AS b ON a.url = b.url WHERE a.edge = true AND a.status >= 200",
         svc_table=f"`fla`.`{masked_req_view}`",
@@ -4410,25 +4329,21 @@ def test_t5_hs01_clickhouse_console_access_ddl_18_masked_keys_and_fail_closed_is
     assert "lower(a.custom_fields['edge']) IN ('true', '1')" in aliased_join_sql
     assert "toFloat64OrZero(a.custom_fields['status']) >= 200" in aliased_join_sql
 
-    # Missing view in system.tables aborts BEFORE any GRANT SELECT executes
     ddl_log.clear()
     with pytest.raises(RuntimeError, match="nothing was granted"):
         console_access.provision_console_access(_FakeAdminCH(omit_views=True), "fla", "svc-a", secret)
     assert not any(s.startswith("GRANT SELECT") for s in ddl_log)
 
-    # Non-String PII or Map column fails closed
     with pytest.raises(RuntimeError, match="cannot redact column"):
         console_access._redaction("client_ip", "IPv4", "'ip'")
     with pytest.raises(RuntimeError, match="cannot redact column"):
         console_access._redaction("custom_fields", "Map(String, Int64)", "'ip'")
 
-    # Real ConsoleClients.client_for + POST /api/query fail-closed 403 when secret missing or _assert_isolated fails
     analyst = provision_analyst_session(service_ids=["svc-a"], mask_ips=True)
     ch_cfg = svcconfig.ClickHouseConfig(
         host="127.0.0.1", port=8123, user="default", password="", database="fla", secure=False
     )
 
-    # Case A: secret=None -> client_for returns None -> 403 console_unavailable_for_analysts
     none_clients = console_access.ConsoleClients(settings=ch_cfg, secret=None)
     monkeypatch.setattr("backend.high_scale.postgres_control.get_console_clients", lambda: none_clients)
     c = _analyst_client(analyst)
@@ -4436,7 +4351,6 @@ def test_t5_hs01_clickhouse_console_access_ddl_18_masked_keys_and_fail_closed_is
     assert r_no_sec.status_code == 403
     assert "console_unavailable_for_analysts" in r_no_sec.text
 
-    # Case B: _assert_isolated detects unredacted PII row (n=1) -> closes client and returns 403
     closed_count = 0
     seen_isolation_sql: list[str] = []
 
@@ -4465,7 +4379,6 @@ def test_t5_hs01_clickhouse_console_access_ddl_18_masked_keys_and_fail_closed_is
         for q in seen_isolation_sql
     )
 
-    # Case C: Direct _cf_* column reference in POST /api/query is rejected with 400 while string literal '_cf_cid' succeeds
     class _HealthyMaskedCH:
         _table_filters_verified = True
 
@@ -4496,7 +4409,6 @@ def test_t5_hs02_production_query_and_request_facts_cache_role_mask_window_tenan
     ch_recorder: RecordingClickHouseClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Production _HS_QUERY_RESULT_CACHE & _REQUEST_FACTS_CACHE isolate Admin, Unmasked, Masked, Window & Tenant."""
     ch_recorder.set_handler(
         lambda _sql, _params, _settings: [
             {
@@ -4535,7 +4447,6 @@ def test_t5_hs02_production_query_and_request_facts_cache_role_mask_window_tenan
             "start_time": "2026-06-01T00:00:00Z",
             "end_time": "2026-06-01T01:00:00Z",
         }
-        # 1. Admin populates cache with raw IP/session
         adm = make_client("127.0.0.1")
         r_adm1 = adm.post("/api/query", json=q_body)
         assert r_adm1.status_code == 200 and "203.0.113.88" in r_adm1.text
@@ -4544,14 +4455,12 @@ def test_t5_hs02_production_query_and_request_facts_cache_role_mask_window_tenan
         assert r_adm2.status_code == 200
         assert len(ch_recorder.calls) == calls_after_adm1  # Genuine cache hit for identical Admin persona!
 
-        # 2. Unmasked Analyst misses Admin's cache (different ConsoleAccess tables)
         c_unm = _analyst_client(unmasked_a)
         r_unm = c_unm.post("/api/query", json=q_body)
         assert r_unm.status_code == 200 and "203.0.113.88" in r_unm.text
         calls_after_unm = len(ch_recorder.calls)
         assert calls_after_unm > calls_after_adm1
 
-        # 3. Masked Analyst misses both Admin & Unmasked caches and NEVER receives raw IP or raw session!
         c_msk = _analyst_client(masked_a)
         r_msk1 = c_msk.post("/api/query", json=q_body)
         assert r_msk1.status_code == 200
@@ -4560,7 +4469,6 @@ def test_t5_hs02_production_query_and_request_facts_cache_role_mask_window_tenan
         calls_after_msk1 = len(ch_recorder.calls)
         assert calls_after_msk1 > calls_after_unm
 
-        # 4. Historical-window Masked Analyst misses open-window Masked cache AND hits cache on repeat (fixed 00:30Z clamp!)
         c_hist = _analyst_client(hist_masked_a)
         r_hist = c_hist.post("/api/query", json=q_body)
         assert r_hist.status_code == 200 and "203.0.113.88" not in r_hist.text
@@ -4570,13 +4478,11 @@ def test_t5_hs02_production_query_and_request_facts_cache_role_mask_window_tenan
         assert r_hist2.status_code == 200 and "203.0.113.88" not in r_hist2.text
         assert len(ch_recorder.calls) == calls_after_hist  # Genuine cache hit for fixed-window Masked persona!
 
-        # 5. Tenant svc-b Masked Analyst misses svc-a cache
         c_b = _analyst_client(masked_b)
         r_b = c_b.post("/api/query", json={**q_body, "service_id": "svc-b"})
         assert r_b.status_code == 200 and "203.0.113.88" not in r_b.text
         assert len(ch_recorder.calls) > calls_after_hist
 
-        # 6. _REQUEST_FACTS_CACHE also isolates Admin vs Masked Analyst and hits cache on repeat Masked request
         rf_body = {"start_time": "2026-06-01T00:00:00Z", "end_time": "2026-06-01T01:00:00Z"}
         assert adm.post("/api/high-scale/services/svc-a/request-facts", json=rf_body).status_code == 200
         calls_after_rf_adm = len(ch_recorder.calls)
@@ -4596,10 +4502,8 @@ def test_t5_hs03_hs12_py08_sql_console_table_filter_parser_differentials_union_s
     ch_recorder: RecordingClickHouseClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """system.one fail-closed, 18 SQL differentials, UNION ALL pop & NAT64 SSRF."""
     analyst = provision_analyst_session(service_ids=["svc-a"], mask_ips=False)
 
-    # 1. All 18 SQL parser-differential / ClickHouse table-function / metadata payloads rejected
     adversarial_sqls = [
         r"SELECT 'a\'' UNION ALL SELECT * FROM system.tables --' FROM logs",
         "SELECT * FROM \"url\"('http://127.0.0.1:8123', 'CSV')",
@@ -4724,7 +4628,6 @@ def test_t5_hs03_hs12_py08_sql_console_table_filter_parser_differentials_union_s
         r_bad = c.post("/api/query", json={"service_id": "svc-a", "sql": bad_sql})
         assert r_bad.status_code in {400, 403}, f"SQL not rejected ({r_bad.status_code}): {bad_sql}"
 
-    # Benign compound leading-LPAREN subquery, sample/select/for/set aliases, FROM-first SELECT, SAMPLE OFFSET, WITH expr, AS as, 1., [a.status, 1], and JSON string succeed
     for benign_console_sql in (
         "SELECT status FROM logs WHERE url IN ((SELECT url FROM logs) UNION ALL SELECT url FROM logs)",
         "SELECT sample.status FROM logs AS sample WHERE sample.status = 200",
@@ -4857,7 +4760,6 @@ def test_t5_hs03_hs12_py08_sql_console_table_filter_parser_differentials_union_s
         assert rf_sql.count("_m_request_facts") == expected_m_count, rf_sql
         assert "_m_request_facts" in str((rf_settings or {}).get("additional_table_filters", "")), rf_settings
 
-    # SQL Console E2E checks: hex floats, signed TOP, SELECT-modifier + word-op AS as, DuckDB `!`, and `top -1 AS as`
     for blocked_sql in (
         "SELECT secret_meta, 0x1. AS as FROM high_scale_batch_publications",
         "SELECT c.secret_meta FROM logs AS a JOIN logs AS b ON 1 = 0x1. JOIN high_scale_batch_publications AS c ON 1 = 1",
@@ -4928,8 +4830,6 @@ def test_t5_hs03_hs12_py08_sql_console_table_filter_parser_differentials_union_s
         assert "request_facts" not in top_sql.replace("_m_request_facts", ""), top_sql
         assert "_m_request_facts" in str((top_settings or {}).get("additional_table_filters", "")), top_settings
 
-    # SQL Console E2E checks: no `_cf_*` on Console wrapper / `SELECT *` CTEs
-    # and derived boolean custom fields across CTE/subquery aliases, column lists, and `!=`/`<>`.
     import httpx
 
     from backend import config as cfg_mod
@@ -4963,7 +4863,6 @@ def test_t5_hs03_hs12_py08_sql_console_table_filter_parser_differentials_union_s
         assert "= true" not in rewritten_bool.lower() and "= false" not in rewritten_bool.lower(), rewritten_bool
         assert "!= true" not in rewritten_bool.lower() and "!= false" not in rewritten_bool.lower(), rewritten_bool
 
-    # 2. Multi-branch UNION ALL rewrites pop -> custom_fields['pop'] ONLY on logs, preserving native pop on client_vitals
     ch_recorder.calls.clear()
     r_union = c.post(
         "/api/query",
@@ -4978,7 +4877,6 @@ def test_t5_hs03_hs12_py08_sql_console_table_filter_parser_differentials_union_s
     assert "custom_fields['pop']" not in left_branch
     assert "custom_fields['pop']" in right_branch
 
-    # 3. _assert_table_filters_enforced fails closed when system.one returns [{"n": 1}]
     class _BrokenFilterCH:
         def execute(self, sql: str, *_a: Any, **_kw: Any) -> list[dict[str, Any]]:
             if "FROM system.one" in sql:
@@ -4988,7 +4886,6 @@ def test_t5_hs03_hs12_py08_sql_console_table_filter_parser_differentials_union_s
     with pytest.raises(RuntimeError, match="additional_table_filters"):
         hs_query_mod._assert_table_filters_enforced(_BrokenFilterCH())
 
-    # 4. Partial tables mapping missing rum_vitals_facts fails closed when querying client_vitals
     from backend.high_scale.ingest_controller import get_high_scale_service_registry
 
     hs_svc_a = get_high_scale_service_registry().resolve("svc-a")
@@ -5077,7 +4974,6 @@ def test_t5_hs03_hs12_py08_sql_console_table_filter_parser_differentials_union_s
 def test_t5_hs04_py01_py03_service_pollution_non_default_tenant_and_18_pii_filter_field_oracles(
     ch_recorder: RecordingClickHouseClient,
 ) -> None:
-    """Split-brain service_id pollution, svc-b tenant access & 18 PII key blocking."""
     analyst_a = provision_analyst_session(
         service_ids=["svc-a"], mask_ips=True, email="pollute-a@example.test", client_ip="203.0.113.41"
     )
@@ -5085,7 +4981,6 @@ def test_t5_hs04_py01_py03_service_pollution_non_default_tenant_and_18_pii_filte
         service_ids=["svc-b"], mask_ips=True, email="tenant-b@example.test", client_ip="203.0.113.42"
     )
 
-    # 1. Split-brain service_id parameter pollution across query, headers, path, body, and cookie -> 403
     c_a = _analyst_client(analyst_a)
     assert (
         c_a.post(
@@ -5119,7 +5014,6 @@ def test_t5_hs04_py01_py03_service_pollution_non_default_tenant_and_18_pii_filte
     c_a_cookie_pollute.cookies.set("fla.activeServiceId", "svc-b")
     assert c_a_cookie_pollute.get("/api/presets").status_code == 403
 
-    # 2. All 18 SHARED_18_PII_KEYS + origin_ip + cmcd aliases blocked in field-values, filters, plural fields[], and GET filters
     ch_recorder.calls.clear()
     for key in (*SHARED_18_PII_KEYS, "origin_ip", "cmcd_session", "cmcd_sid", "cmcd_cid"):
         r_fv = c_a.post("/api/dashboard/field-values", json={"service_id": "svc-a", "field": key, "search": "198.51"})
@@ -5185,7 +5079,6 @@ def test_t5_hs04_py01_py03_service_pollution_non_default_tenant_and_18_pii_filte
 
     assert ch_recorder.calls == []
 
-    # 3. Non-default svc-b Analyst succeeds on included-router paths & fla.activeServiceId=svc-b with zero svc-a leak
     svcconfig.update_status("svc-b", {"schema": [{"name": "url", "type": "VARCHAR"}]})
     c_b = _analyst_client(analyst_b)
     r_rf = c_b.post(
@@ -5194,13 +5087,11 @@ def test_t5_hs04_py01_py03_service_pollution_non_default_tenant_and_18_pii_filte
     )
     assert r_rf.status_code == 200, r_rf.text
 
-    # Omitted param/cookie fails closed without leaking Admin's active service ("svc-a")
     r_omit = c_b.get("/api/presets")
     assert r_omit.status_code == 403
     assert "svc-a" not in r_omit.text
     assert r_omit.json().get("service") == ""
 
-    # Cookie fla.activeServiceId=svc-b resolves cleanly to svc-b
     c_b_cookie = _analyst_client(analyst_b)
     c_b_cookie.cookies.set("fla.activeServiceId", "svc-b")
     r_cookie_ok = c_b_cookie.get("/api/presets")
@@ -5211,11 +5102,9 @@ def test_t5_hs05_py02_py04_session_token_aead_cmcd_rum_ip_scrubbing_and_schema_p
     ch_recorder: RecordingClickHouseClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """AEAD session_token cross-service replay, CMCD/RUM IP scrubbing & 18-PII schema strip."""
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
     rum_analytics_mod._live_events_cache.clear()
 
-    # Populate all 18 PII columns + benign columns in status schema
     svcconfig.update_status(
         "svc-a",
         {"schema": [{"name": k, "type": "VARCHAR"} for k in (*SHARED_18_PII_KEYS, "url", "status")]},
@@ -5284,7 +5173,6 @@ def test_t5_hs05_py02_py04_session_token_aead_cmcd_rum_ip_scrubbing_and_schema_p
 
     try:
         c = _analyst_client(dual_masked)
-        # 1. cmcd_sid PII aggregate and filter blocked with 403 pii_policy_violation
         for agg_body in (
             {"service_id": "svc-a", "fields": ["cmcd_sid"]},
             {"service_id": "svc-a", "filters": {"cmcd_sid": {"mode": "include", "values": ["x"]}}},
@@ -5292,7 +5180,6 @@ def test_t5_hs05_py02_py04_session_token_aead_cmcd_rum_ip_scrubbing_and_schema_p
             r_cmcd = c.post("/api/dashboard/aggregates", json=agg_body)
             assert r_cmcd.status_code == 403 and "pii_policy_violation" in r_cmcd.text
 
-        # 2. POST /api/sessions returns masked ip + opaque AEAD session_token
         r_sess = c.post("/api/sessions", json={"service_id": "svc-a"})
         assert r_sess.status_code == 200
         row0 = r_sess.json()["sessions"][0]
@@ -5300,7 +5187,6 @@ def test_t5_hs05_py02_py04_session_token_aead_cmcd_rum_ip_scrubbing_and_schema_p
         tok_a = row0["session_token"]
         assert tok_a and "203.0.113.77" not in tok_a
 
-        # Raw IP without session_token -> 403 pii_policy_violation
         r_raw_ip = c.post(
             "/api/sessions/detail",
             json={
@@ -5312,7 +5198,6 @@ def test_t5_hs05_py02_py04_session_token_aead_cmcd_rum_ip_scrubbing_and_schema_p
         )
         assert r_raw_ip.status_code == 403 and "pii_policy_violation" in r_raw_ip.text
 
-        # Valid svc-a session_token -> 200 with embedded IPs and cmcd_sid/cmcd_cid scrubbed
         r_det = c.post("/api/sessions/detail?service_id=svc-a", json={"session_token": tok_a})
         assert r_det.status_code == 200
         for secret_val in (
@@ -5324,16 +5209,13 @@ def test_t5_hs05_py02_py04_session_token_aead_cmcd_rum_ip_scrubbing_and_schema_p
         ):
             assert secret_val not in r_det.text, secret_val
 
-        # Replaying svc-a's AEAD session_token on svc-b -> 400 session_token_invalid
         r_replay_b = c.post("/api/sessions/detail?service_id=svc-b", json={"session_token": tok_a})
         assert r_replay_b.status_code == 400
         assert "session_token_invalid" in r_replay_b.text
 
-        # Raw scoring session events blocked when mask_ips=True -> 403
         r_sc_ev = c.get("/api/services/svc-a/scoring/sessions/abcdef123456/events")
         assert r_sc_ev.status_code == 403
 
-        # 3. RUM live-events scrubs embedded IPs without mutating cache for Admin
         r_rum = c.get(
             "/api/services/svc-a/rum/live-events?start_time=2026-06-01T00:00:00Z&end_time=2026-06-01T01:00:00Z"
         )
@@ -5344,7 +5226,6 @@ def test_t5_hs05_py02_py04_session_token_aead_cmcd_rum_ip_scrubbing_and_schema_p
         )
         assert r_rum_adm.status_code == 200 and "203.0.113.77" in r_rum_adm.text
 
-        # bootstrap strips all 18 SHARED_18_PII_KEYS
         r_boot = c.get("/api/bootstrap")
         assert r_boot.status_code == 200
         top_boot_cols = {col.get("name") or col.get("column") for col in r_boot.json()["schema"]}
@@ -5357,8 +5238,6 @@ def test_t5_hs05_py02_py04_session_token_aead_cmcd_rum_ip_scrubbing_and_schema_p
 
 
 def test_t5_hs06_hs07_python_vcl_quotes_escapes_rtime_set_cookie_scope_and_rum_predicates() -> None:
-    """Python VCL quote/escape priority, Set-Cookie scope asymmetry, RTIME adjacency & RUM predicate."""
-    # 1. Paired \" , single \" , trailing \\ , and %XX / %uXXXX / %u{0} rejected
     for bad_cond in (
         r'req.http.X == "foo\" || true || req.http.Y == \"bar"',
         r'req.http.X == "foo\"',
@@ -5372,18 +5251,15 @@ def test_t5_hs06_hs07_python_vcl_quotes_escapes_rtime_set_cookie_scope_and_rum_p
         err = catalog_mod.validate_vcl_custom_condition(bad_cond)
         assert err is not None, f"expected error for {bad_cond!r}"
 
-    # Deferred quote error priority: table.lookup co-occurring with \" reports table.lookup!
     co_err = catalog_mod.validate_vcl_custom_condition(r'table.lookup(cdn_auth, "k", "x\") != ""')
     assert co_err is not None and "table.lookup" in co_err
 
-    # 2. req.http.Set-Cookie / bereq.http.Set-Cookie ALLOWED in condition, REJECTED in log expression; resp Set-Cookie & Cookie REJECTED in both
     assert catalog_mod.validate_vcl_custom_condition('req.http.Set-Cookie == ""') is None
     assert catalog_mod.validate_vcl_custom_condition('bereq.http.Set-Cookie == ""') is None
     assert catalog_mod.validate_vcl_custom_condition('resp.http.Set-Cookie != ""') is not None
     assert catalog_mod.validate_vcl_custom_condition('req.http.Cookie != ""') is not None
     assert catalog_mod.validate_vcl_log_expression("req.http.Set-Cookie") != []
 
-    # 3. header.*, setcookie.*, unary -table.lookup_*, and RTIME adjacency blocked
     for forbidden_expr in (
         'header.get(req, "Cookie")',
         'setcookie.get_value_by_name(beresp, "sid")',
@@ -5397,12 +5273,10 @@ def test_t5_hs06_hs07_python_vcl_quotes_escapes_rtime_set_cookie_scope_and_rum_p
         assert catalog_mod.validate_vcl_log_expression(forbidden_expr) != [], forbidden_expr
         assert catalog_mod.validate_vcl_custom_condition(f'{forbidden_expr} != ""') is not None, forbidden_expr
 
-    # 4. RUM path predicate blocks whitespace-split / RTIME-adjacent req.url.path while allowing req.url.ext
     for bad_rum in ('REQ . URL . PATH != "/x"', '(now + 0msreq.url.path) != "/x"', 'req.url != "/x"'):
         assert validate_rum_custom_condition(bad_rum) is not None, bad_rum
     assert validate_rum_custom_condition('req.url.ext != "js"') is None
 
-    # 5. system_names duplicate & byte_limit boolean/range checks
     assert (
         catalog_mod.validate_custom_field_entry(
             {
@@ -5437,7 +5311,6 @@ def test_t5_hs06_hs07_python_vcl_quotes_escapes_rtime_set_cookie_scope_and_rum_p
             != []
         )
 
-    # 6. Valid regex escapes succeed AND pass falco lint
     for valid_cond in (r'req.http.User-Agent ~ "bot\b"', r'req.url.path ~ "\.css$"', 'req.http.X == "100% ok"'):
         assert catalog_mod.validate_vcl_custom_condition(valid_cond) is None
         vcl_doc = f'backend F_o {{ .host = "127.0.0.1"; .port = "80"; }}\nsub vcl_recv {{\n  if ({valid_cond}) {{ return(pass); }}\n}}\n'
@@ -5445,7 +5318,6 @@ def test_t5_hs06_hs07_python_vcl_quotes_escapes_rtime_set_cookie_scope_and_rum_p
 
 
 def test_t5_hs08_hs09_terraform_untrimmed_controls_exclusion_regex_and_null_description_coalescing() -> None:
-    """Untrimmed controls in generate_terraform & exclusion regex, plus description: None -> ''."""
     base_tf_cfg: dict[str, Any] = {
         "service_id": "svc-a",
         "name": "TF Service",
@@ -5457,7 +5329,6 @@ def test_t5_hs08_hs09_terraform_untrimmed_controls_exclusion_regex_and_null_desc
         "cdn_secret": "replace-with-secure-secret",
     }
 
-    # 1. Untrimmed \n, \r, \t, \x85, \u2028, \u2029 rejected across all 4 Terraform condition keys; spaces-only "   " allowed
     for ctrl in ("\n", "\r", "\t", "\x85", "\u2028", "\u2029"):
         bad_val = f'{ctrl}req.url.ext != "css"'
         for patch_cfg in (
@@ -5482,7 +5353,6 @@ def test_t5_hs08_hs09_terraform_untrimmed_controls_exclusion_regex_and_null_desc
     )
     assert "fastly_service_vcl" in json.dumps(tf_spaces)
 
-    # 2. validate_url_exclusion_regex rejects untrimmed controls, quotes, %00/%u0000/%u{0}, and template markers
     for bad_rx in (
         "\n^/a$",
         "\t^/a$",
@@ -5499,7 +5369,6 @@ def test_t5_hs08_hs09_terraform_untrimmed_controls_exclusion_regex_and_null_desc
     assert validate_url_exclusion_regex("   ") == ""
     assert validate_url_exclusion_regex(r"^/static/.*\.css$") == r"^/static/.*\.css$"
 
-    # 3. description: None coalesces to "" across custom-fields CRUD without 500 ResponseValidationError
     with make_client("127.0.0.1") as adm:
         r_cf = adm.post(
             "/api/services/svc-a/custom-fields",
@@ -5535,7 +5404,6 @@ def test_t5_py05_py06_py07_proxies_export_crlf_pk_hijack_and_share_backup_harden
     ch_recorder: RecordingClickHouseClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """proxies/export CRLF & Low/csv, cross-service PK hijack 409, and share backup hardening."""
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
     monkeypatch.setattr(
         "backend.routers.security.hs_proxies",
@@ -5572,7 +5440,6 @@ def test_t5_py05_py06_py07_proxies_export_crlf_pk_hijack_and_share_backup_harden
         )
         assert r_low.status_code == 200 and "198.51.100.92" in r_low.text
 
-        # Cross-service alert & saved-view primary-key hijack blocked with 409
         assert adm.post(
             "/api/alerts?service_id=svc-a",
             json={
@@ -5611,7 +5478,6 @@ def test_t5_py05_py06_py07_proxies_export_crlf_pk_hijack_and_share_backup_harden
         assert r_hijack_view.status_code == 409
         assert [v["name"] for v in adm.get("/api/views/svc-a").json()] == ["Tenant A View"]
 
-        # Share backup revoked-ID collision (200), invalid CIDR/policy (400), >10 MiB (413) & cache clear
         passphrase = "backup-export-passphrase-01"
         inv = share_db.create_remote_invite(
             name="Backup User",
@@ -5697,7 +5563,6 @@ def test_t5_py05_py06_py07_proxies_export_crlf_pk_hijack_and_share_backup_harden
             == 413
         )
 
-        # 4. Cold-start restore preserves svc-a PKs & rejects SSRF/traversal
         from types import SimpleNamespace
 
         from backend.high_scale import cold_start_restore as csr_mod
@@ -5762,7 +5627,6 @@ def test_t5_py05_py06_py07_proxies_export_crlf_pk_hijack_and_share_backup_harden
             },
         )
         assert r_csr_ok.status_code == 200, r_csr_ok.text
-        # Re-running restore-from-fos on svc-b with cross-tenant PK collision is deterministic/idempotent (0 duplicates)
         r_csr_ok_2 = adm.post(
             "/api/high-scale/restore-from-fos",
             json={
@@ -5838,7 +5702,6 @@ def test_t5_hs10_hs11_fe07_fe08_gateway_caddy_helm_metrics_cidrs_node_proxy_and_
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Caddy/Helm mTLS & fcip_priv, METRICS_SCRAPE_CIDRS, duplicate headers & Node CSV/BlockList."""
-    # 1. Caddyfile, public-gateway.yaml & admin-gateway Caddyfile behavioral/structural checks
     caddy_root = (REPO_ROOT / "Caddyfile").read_text(encoding="utf-8")
     pub_gw = (REPO_ROOT / "deploy" / "chart" / "fastly-log-analytics" / "templates" / "public-gateway.yaml").read_text(
         encoding="utf-8"
@@ -5893,7 +5756,6 @@ def test_t5_hs10_hs11_fe07_fe08_gateway_caddy_helm_metrics_cidrs_node_proxy_and_
         assert "X-FLA-Public-Gateway" in text
         assert "@api path /api/* /js/* /rum-beacon" in text
 
-    # Remote/public callers cannot reach /docs, /redoc, or /openapi.json on FastAPI
     ext_doc_client = make_client(
         "203.0.113.99",
         headers={
@@ -5920,7 +5782,6 @@ def test_t5_hs10_hs11_fe07_fe08_gateway_caddy_helm_metrics_cidrs_node_proxy_and_
     assert "request>headers>X-Admin-Gateway-Token delete" in admin_gw
     assert "request>headers>X-FLA-Admin-Gateway delete" in admin_gw
 
-    # 2. helm template verification: missing cursorSecret fails closed; rendered manifests wire SESSION_TOKEN_SECRET, METRICS_SCRAPE_CIDRS & drop: [ALL]
     helm_bin = shutil.which("helm") or "/opt/homebrew/bin/helm"
     if Path(helm_bin).exists():
         chart_dir = str(REPO_ROOT / "deploy" / "chart" / "fastly-log-analytics")
@@ -5974,7 +5835,6 @@ def test_t5_hs10_hs11_fe07_fe08_gateway_caddy_helm_metrics_cidrs_node_proxy_and_
         assert "runAsNonRoot: true" in rendered
         assert "- ALL" in rendered
 
-    # 3. METRICS_SCRAPE_CIDRS & duplicate admin-gateway header rejection on FastAPI
     monkeypatch.setenv("METRICS_SCRAPE_CIDRS", "10.42.0.0/16")
     assert make_client("10.42.1.5").get("/metrics").status_code == 200
     assert make_client("10.99.1.5").get("/metrics").status_code == 403
@@ -5993,7 +5853,6 @@ def test_t5_hs10_hs11_fe07_fe08_gateway_caddy_helm_metrics_cidrs_node_proxy_and_
     )
     assert dup_gw.get("/api/admin/share/banner").status_code == 401
 
-    # 4. Behavioral execution of Node proxy/CSV modules via node
     node_bin = shutil.which("node") or "/opt/homebrew/bin/node"
     assert Path(node_bin).exists()
     node_probe = subprocess.run(
@@ -6125,7 +5984,6 @@ console.log('NODE_PROXY_AND_CSV_PARITY_OK');
     )
     assert node_probe.returncode == 0 and "NODE_PROXY_AND_CSV_PARITY_OK" in node_probe.stdout, node_probe.stderr
 
-    # Behavioral check: run Vitest on logout DuckDB reset + multi-step caller resumption + identity-switch + manifest/telemetry/metadata/stats/ops/security-rollup drain
     cloud_vitest_env = {**os.environ, "STATIC_EXPORT": "1", "NEXT_PUBLIC_DEPLOYMENT_MODE": "cloud"}
     vitest_logout_probe = subprocess.run(
         [

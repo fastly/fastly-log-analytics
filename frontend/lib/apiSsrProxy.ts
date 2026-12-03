@@ -3,8 +3,6 @@ import { timingSafeStringEqual } from "./networkTrust";
 import { isLoopbackIpLiteral, isRawSocketUntrustedRequest } from "@/lib/rawSocketGuard";
 import { DEBUG_RESPONSES_COOKIE } from "@/lib/utils";
 
-// ── Server-Side Upstream Proxy & SSR Transport ────────────────────────────────
-
 const HOP_BY_HOP_HEADERS = new Set([
   "connection",
   "keep-alive",
@@ -223,7 +221,6 @@ function sendUpstreamOnce(
           try {
             controller.close();
           } catch {
-            /* already closed */
           }
         };
         const stream = new ReadableStream<Uint8Array>({
@@ -248,7 +245,6 @@ function sendUpstreamOnce(
                 try {
                   controller.error(new Error("Upstream response ended before the declared content length"));
                 } catch {
-                  /* already closed */
                 }
               }
             });
@@ -259,7 +255,6 @@ function sendUpstreamOnce(
                 try {
                   controller.error(new Error("Upstream response closed before completion"));
                 } catch {
-                  /* already closed */
                 }
                 return;
               }
@@ -279,7 +274,6 @@ function sendUpstreamOnce(
                 try {
                   controller.error(err);
                 } catch {
-                  /* ignore */
                 }
               }
             });

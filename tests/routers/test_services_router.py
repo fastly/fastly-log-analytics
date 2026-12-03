@@ -1,5 +1,3 @@
-"""HTTP-layer contract tests for service mutation, logging settings, NGWAF sync, custom fields, and audit log endpoints."""
-
 from __future__ import annotations
 
 import copy
@@ -87,7 +85,6 @@ def _cfg_with_field():
 
 @contextmanager
 def _mutate_cfg_ctx(initial_cfg: dict | None = None, *extra_patches):
-    """Patch load_config, mutate_config, _sync_crontab, record_audit, and export_admin_state; yield saved dict."""
     saved: dict = {}
 
     def _save(_sid, cfg):
@@ -106,7 +103,6 @@ def _mutate_cfg_ctx(initial_cfg: dict | None = None, *extra_patches):
         yield saved
 
 
-# ── Credentials & Cron Settings ──
 def test_credentials_missing_api_token_returns_400():
     with patch("backend.config.load_config", return_value=_cfg()):
         response = _client().patch("/api/services/svc1/credentials", json={"access_key": "AKID", "secret_key": "SEC"})
@@ -186,7 +182,6 @@ def test_cron_settings_only_saves_allowed_keys():
     assert "rogue_key" not in saved.get("provisioning", {}).get("cron_sync", {})
 
 
-# ── Custom Fields CRUD & Type Evolution ──
 def test_custom_field_create_saves_to_config():
     cfg_with_lf = _cfg(log_fields={"preset": "standard", "groups": ["A"], "schema_version": 2})
     with _mutate_cfg_ctx(cfg_with_lf, patch("backend.provision.validate_log_format", return_value=[])) as saved:
@@ -309,7 +304,6 @@ def test_custom_field_lifecycle_validates_changes_rejects_unsupported_values_and
         assert saved["log_fields"]["custom_fields"] == []
 
 
-# ── API Token Rotation ──
 def test_credentials_api_token_rotation_creates_new_fos_key_and_saves():
     starting_cfg = _cfg()
     starting_cfg["provisioning"]["fos_key_id"] = "OLD_KEY"
@@ -362,7 +356,6 @@ def test_credentials_api_token_skips_delete_when_old_key_same_as_new():
     assert [m for m, _ in fastly_calls] == ["POST"]
 
 
-# ── NGWAF Sync ──
 def test_ngwaf_sync_service_not_found_yields_error_event():
     with patch("backend.config.load_config", return_value=None):
         resp = _client().post("/api/services/missing/ngwaf-sync")
@@ -491,7 +484,6 @@ def test_ngwaf_sync_fetcher_exception_yields_error_event_and_logs():
     )
 
 
-# ── CronSettingsPartial Model & Persistence ──
 def _post(body: dict, stored_cron_sync: dict) -> dict:
     cfg = {
         "service_id": "svc1",
@@ -582,14 +574,12 @@ def test_cron_settings_endpoint_persists_and_validates_snapshot_interval_minutes
     assert out["snapshot_interval_minutes"] == 60
     assert out["delete_after"] is True and out["enabled"] is True
 
-    # Partial update to unrelated field preserves snapshot_interval_minutes
     out2 = _post(
         {"cron_sync": {"enabled": False}},
         {"enabled": True, "snapshot_interval_minutes": 360},
     )
     assert out2["enabled"] is False and out2["snapshot_interval_minutes"] == 360
 
-    # Invalid interval returns HTTP 422
     cfg = {"service_id": "svc1", "name": "Test", "provisioning": {"cron_sync": {"enabled": True}}}
     with _mutate_cfg_ctx(cfg):
         resp = TestClient(app).post(
@@ -669,7 +659,6 @@ def test_write_service_config_persists_and_preserves_snapshot_interval_minutes()
     assert cfg is not None
     assert cfg["provisioning"]["cron_sync"]["snapshot_interval_minutes"] == 60
 
-    # Re-writing without snapshot_interval_minutes preserves 60
     write_service_config(
         {
             "logging_service_id": "svc_snap_1",
@@ -682,7 +671,6 @@ def test_write_service_config_persists_and_preserves_snapshot_interval_minutes()
     assert cfg2 is not None
     assert cfg2["provisioning"]["cron_sync"]["snapshot_interval_minutes"] == 60
 
-    # New service without snapshot_interval_minutes defaults to 5
     write_service_config(
         {
             "logging_service_id": "svc_snap_2",
@@ -720,7 +708,6 @@ def test_provision_models_validate_snapshot_interval_minutes():
         ProvisionConfigRequest(snapshot_interval_minutes=99)  # type: ignore[arg-type]
 
 
-# ── Viewer Key Generation ──
 _FAKE_CFG = {
     "service_id": "svc123",
     "name": "Test Service",
@@ -741,7 +728,6 @@ def test_decrypt_invite_endpoint_does_not_exist():
     assert response.status_code in (404, 405)
 
 
-# ── Logging Settings & Cache Pre-warming ──
 def _seed_cache(service_id: str, **overrides) -> dict:
     payload = {
         "prefix": "stale_prefix",
@@ -933,7 +919,6 @@ def test_long_running_endpoint_preserves_background_changes():
     assert disk_state["name"] == "Updated Background Name"
 
 
-# ── Catalog & Custom Field Validation ──
 def test_get_catalog():
     response = client.get("/api/log-fields/catalog")
     assert response.status_code == 200
@@ -987,7 +972,6 @@ def test_api_create_custom_field_validation_errors(tmp_path, monkeypatch):
     assert any("already exists" in e for e in resp.json()["detail"]["errors"])
 
 
-# ── Custom Field Count Limits, Audit Logs & VCL Validation ──
 _BASE_PAYLOAD = {
     "label": "L",
     "description": "",
@@ -1219,11 +1203,6 @@ class TestCustomFieldCountLimits:
                 json={"vcl_log_expression": "req.http.Host", "collection_stage": "midway"},
             )
         assert r.status_code == 422
-
-
-# ── Merged from tests/routers/test_services_get_and_cron.py ──
-
-"""Tests for ``backend.routers.services.core`` and ``backend.routers.services.core``."""
 
 
 import os
@@ -1599,7 +1578,6 @@ def test_export_and_import_custom_fields(client, tmp_path, monkeypatch):
     names = {cf["name"] for cf in config.load_config(MOCK_SERVICE_ID)["log_fields"]["custom_fields"]}
     assert names == {"keep_me", "new_one"}
 
-    # Locked type change on import & PATCH
     with (
         patch("backend.core.fos_client.get_source_for_service", return_value={"name": "svc"}),
         patch("backend.routers.services.core._committed_field_types", return_value={"keep_me": "VARCHAR"}),
@@ -1620,7 +1598,6 @@ def test_export_and_import_custom_fields(client, tmp_path, monkeypatch):
         "Cannot change" in e for e in patch_locked.json()["detail"]["errors"]
     )
 
-    # Format exceeds limit
     with (
         patch("backend.core.fos_client.get_source_for_service", return_value=None),
         patch("backend.provision.validate_log_format", return_value=["LOG_FORMAT_TOO_LONG: would be 12000 chars"]),
@@ -1741,7 +1718,6 @@ def test_cron_log_hooks_bust_cache():
             assert "svc-1" not in _core._cron_schedule_cache
 
 
-# ── Cron Runs Router Tests ──
 def _seed_cron_runs(service_id: str, runs: list[dict]) -> list[int]:
     con = metadata_db.get_con(service_id)
     ids: list[int] = []
@@ -1836,7 +1812,6 @@ def test_cron_logs_500_on_repo_failure(client, monkeypatch, attr, method, path, 
     assert "simulated repo failure" not in detail["error"]
 
 
-# ── Cron Runs Stream Tests ──
 @pytest.mark.usefixtures("_clear_cron_schedule_ttl_cache")
 def test_orphan_and_live_run_stream():
     async def mock_sleep(_delay):

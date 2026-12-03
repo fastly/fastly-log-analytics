@@ -1,5 +1,3 @@
-"""Integration tests for RemoteAccessMiddleware, PII policy, admin gateway, route tripwire, and debug envelopes."""
-
 from __future__ import annotations
 
 import asyncio
@@ -1192,8 +1190,6 @@ def test_analyst_cannot_reach_envelope_bearing_admin_routes(admin_analyst_client
     assert r.status_code == 403 and not [k for k in r.json() if k.startswith(("_debug", "debug_"))]
 
 
-# ── Merged from tests/remote_access/test_share_routes.py ──
-
 _ANALYST_HEADERS = {"X-Remote-Analyst": "1", "Host": "testserver", "Origin": "https://testserver"}
 _ANALYST_GET_HEADERS = {"X-Remote-Analyst": "1", "Host": "testserver"}
 _DEFAULT_PASSCODE = "ocean-breeze-cabin-42"
@@ -1238,7 +1234,6 @@ def _activate_share():
 
 
 def _parse_set_cookies(response) -> dict[str, dict[str, str]]:
-    """Parse Set-Cookie headers into ``{name: {key: value, ...}}``."""
     out: dict[str, dict[str, str]] = {}
     headers = (
         response.headers.get_list("set-cookie")
@@ -1262,7 +1257,6 @@ def _parse_set_cookies(response) -> dict[str, dict[str, str]]:
 
 
 def _sid_from_login(response) -> str:
-    """Return the live session id from a login/acknowledge response's Set-Cookie headers."""
     cookies = _parse_set_cookies(response)
     for name in ("analyst_pending_session_id", "analyst_session_id"):
         c = cookies.get(name)
@@ -1279,9 +1273,6 @@ def _login_and_get_session(share_routes_client):
     sid = _sid_from_login(r)
     share_routes_client.cookies.set("analyst_session_id", sid)
     return tunnel.get_tunnel_manager(), sid
-
-
-# ── /status & /audit-logs ──────────────────────────────────────────────────
 
 
 def test_status_returns_expected_keys(share_routes_client):
@@ -1340,9 +1331,6 @@ def test_status_invites_last_login_derivation(share_routes_client, name, email, 
     assert (row["last_login_at"] is not None) is expect_non_null
 
 
-# ── /start /stop /panic ────────────────────────────────────────────────────
-
-
 def test_start_stop_and_panic(share_routes_client):
     r_bad = share_routes_client.post("/api/admin/share/start", json={"public_endpoint": "http://example.com"})
     assert r_bad.status_code == 400
@@ -1356,9 +1344,6 @@ def test_start_stop_and_panic(share_routes_client):
     r_panic = share_routes_client.post("/api/admin/share/panic")
     assert r_panic.status_code == 200
     assert r_panic.json().get("sessions_booted") == 0
-
-
-# ── /invites ───────────────────────────────────────────────────────────────
 
 
 def test_create_invite_happy_path_and_concurrent_session_flags(share_routes_client):
@@ -1507,9 +1492,6 @@ def test_unknown_invite_routes_return_404(share_routes_client, method, path, pay
     assert r.status_code == 404
 
 
-# ── Backup, GDPR, Settings, Wordphrase ─────────────────────────────────────
-
-
 def test_backup_export_import_round_trip_and_errors(share_routes_client):
     r_weak = share_routes_client.post("/api/admin/share/backup/export", json={"passphrase": "short"})
     assert r_weak.status_code == 400 and r_weak.json()["detail"]["error"] == "weak_passphrase"
@@ -1565,9 +1547,6 @@ def test_gdpr_erase_settings_and_wordphrase(share_routes_client):
     assert r_wp.status_code == 200
     passcode = r_wp.json()["passcode"]
     assert isinstance(passcode, str) and len(passcode) >= 16 and "-" in passcode
-
-
-# ── share-live freshness & wire contracts ──────────────────────────────────
 
 
 def test_dedicated_stream_route_removed_and_live_payload_shape(share_routes_client):
@@ -1639,9 +1618,6 @@ def test_invite_revoked_is_integer_flag_on_the_wire(share_routes_client):
     assert row["revoked"] == 1 and type(row["revoked"]) is int
 
 
-# ── /api/share/login & /logout ─────────────────────────────────────────────
-
-
 def test_login_success_sets_cookie_and_logout_clears_session(share_routes_client):
     _activate_share()
     invite = _seed_invite_from_share_routes()
@@ -1709,9 +1685,6 @@ def test_login_capacity_cap_blocks_when_full(share_routes_client):
     assert r2.status_code == 503 and r2.json()["detail"]["error"] == "capacity_exceeded"
 
 
-# ── /api/share/acknowledge & /tos ──────────────────────────────────────────
-
-
 def test_acknowledge_marks_tos_and_validates_version_and_session(share_routes_client):
     _activate_share()
     assert (
@@ -1732,14 +1705,12 @@ def test_acknowledge_marks_tos_and_validates_version_and_session(share_routes_cl
     sid = _sid_from_login(r)
     share_routes_client.cookies.set("analyst_session_id", sid)
 
-    # Mismatched version must fail with 400 invalid_tos_version.
     r_bad = share_routes_client.post(
         "/api/share/acknowledge", json={"version": "0000.00-fabricated"}, headers=_ANALYST_HEADERS
     )
     assert r_bad.status_code == 400 and r_bad.json()["detail"]["error"] == "invalid_tos_version"
     assert share_db.get_remote_invite(invite["id"])["tos_version"] != "0000.00-fabricated"
 
-    # Matching version succeeds.
     r2 = share_routes_client.post("/api/share/acknowledge", json={"version": tos["version"]}, headers=_ANALYST_HEADERS)
     assert r2.status_code == 200
     refreshed = share_db.get_remote_invite(invite["id"])
@@ -1768,9 +1739,6 @@ def test_get_tos_returns_current_version_with_pending_cookie(share_routes_client
     assert share_db.get_remote_invite(invite["id"])["tos_version"] == tos["version"]
 
 
-# ── /api/share/heartbeat & /claim/{token} ──────────────────────────────────
-
-
 def test_heartbeat_session_and_activity_tracking(share_routes_client, monkeypatch):
     _activate_share()
     assert share_routes_client.get("/api/share/heartbeat", headers=_ANALYST_GET_HEADERS).status_code == 401
@@ -1783,11 +1751,9 @@ def test_heartbeat_session_and_activity_tracking(share_routes_client, monkeypatc
     real = mgr.touch_session
     monkeypatch.setattr(mgr, "touch_session", lambda s, **kw: (calls.append(kw), real(s, **kw))[1])
 
-    # Active user resets idle clock.
     r_act = share_routes_client.get("/api/share/heartbeat", headers={**_ANALYST_GET_HEADERS, "X-User-Active": "1"})
     assert r_act.status_code == 200 and calls
 
-    # Idle user (X-User-Active: 0 or absent) does NOT touch session.
     for hdrs in ({**_ANALYST_GET_HEADERS, "X-User-Active": "0"}, _ANALYST_GET_HEADERS):
         calls.clear()
         r_idle = share_routes_client.get("/api/share/heartbeat", headers=hdrs)
@@ -1811,16 +1777,12 @@ def test_claim_token_one_shot_invalid_and_revoked(share_routes_client):
     assert r_rev.status_code == 410 and r_rev.json()["detail"]["error"] == "invite_gone"
 
 
-# ── TOS Cookie Isolation, Upgrade, Rehydration & Brute-Force Protection ────
-
-
 def test_tos_pending_flow_isolation_and_upgrade(share_routes_client):
     _activate_share()
     tos = share_db.get_latest_tos()
     assert tos and tos["version"]
     invite = _seed_invite_from_share_routes()
 
-    # 1. Login with pending TOS sets analyst_pending_session_id ONLY.
     r_login = share_routes_client.post(
         "/api/share/login", json={"email": invite["email"], "passcode": _DEFAULT_PASSCODE}, headers=_ANALYST_HEADERS
     )
@@ -1837,15 +1799,12 @@ def test_tos_pending_flow_isolation_and_upgrade(share_routes_client):
     share_routes_client.cookies.clear()
     share_routes_client.cookies.set("analyst_pending_session_id", sid)
 
-    # 2. Protected endpoints reject pending cookie with 401.
     r_sources = share_routes_client.get("/api/sources", params={"service": "svcA"}, headers=_ANALYST_GET_HEADERS)
     assert r_sources.status_code == 401 and r_sources.json()["error"] == "unauthenticated"
 
-    # 3. Heartbeat works with pending cookie.
     r_hb = share_routes_client.get("/api/share/heartbeat", headers=_ANALYST_GET_HEADERS)
     assert r_hb.status_code == 200 and r_hb.json()["ok"] is True
 
-    # 4. Acknowledge TOS upgrades cookie and rotates session id.
     r_ack = share_routes_client.post(
         "/api/share/acknowledge", json={"version": tos["version"]}, headers=_ANALYST_HEADERS
     )
@@ -1861,13 +1820,11 @@ def test_tos_pending_flow_isolation_and_upgrade(share_routes_client):
     share_routes_client.cookies.clear()
     share_routes_client.cookies.set("analyst_session_id", new_sid)
 
-    # 5. Protected endpoints pass middleware (404 on test-only router).
     assert (
         share_routes_client.get("/api/sources", params={"service": "svcA"}, headers=_ANALYST_GET_HEADERS).status_code
         == 404
     )
 
-    # 6. Pre-rotation session id is no longer valid.
     share_routes_client.cookies.clear()
     share_routes_client.cookies.set("analyst_session_id", sid)
     assert share_routes_client.get("/api/share/heartbeat", headers=_ANALYST_GET_HEADERS).status_code == 401
@@ -1898,14 +1855,12 @@ def test_on_demand_session_rehydration(share_routes_client):
 def test_login_rate_limiting_and_audit_email_sanitization(share_routes_client):
     from backend.routers.share_admin import _safe_audit_email
 
-    # L3: audit email sanitization
     assert _safe_audit_email("a@b.com") == "a@b.com"
     assert _safe_audit_email(None) == "-" and _safe_audit_email("") == "-"
     out = _safe_audit_email("a@b.com\nLOGIN_SUCCESS forged-line")
     assert "\n" not in out and "\r" not in out
     assert len(_safe_audit_email("x" * 9999)) <= 254
 
-    # L2: successful login does not clear failure counter
     _activate_share()
     _seed_invite_from_share_routes(email="l2@example.com")
     rl = tunnel.get_tunnel_manager()._rate_limiter
@@ -1915,7 +1870,6 @@ def test_login_rate_limiting_and_audit_email_sanitization(share_routes_client):
     )
     assert r_ok.status_code == 200 and rl._events.get("127.0.0.1")
 
-    # Lockout after 5 failures returns 429 with retry_after_s and Retry-After header
     _seed_invite_from_share_routes(email="lockout-target@example.com")
     headers = {**_ANALYST_HEADERS, "X-Forwarded-For": "198.51.100.77", "X-Page-Load-ID": "pl-lockout-test"}
     for _ in range(5):

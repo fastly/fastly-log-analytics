@@ -1,5 +1,3 @@
-"""Unit tests for High-Scale network, origin, insights, and log-accounting queries."""
-
 from __future__ import annotations
 
 from datetime import UTC, datetime
@@ -118,7 +116,6 @@ def test_network_caches_bucket_to_minute_and_survive_ingest_invalidation(monkeyp
     client = _FakeRealCHClient(responder)
     svc = HighScaleService(service_id="svc-net-cache", client=client, cursor_secret=b"s", request_watermark=None)
 
-    # First call at :15.150Z populates cache
     network_quality(svc, NetworkQualityRequest(), "2026-11-24T10:57:15.150Z", "2026-11-25T10:57:15.150Z")
     get_transport_metrics(svc, "2026-11-24T10:57:15.150Z", "2026-11-25T10:57:15.150Z")
     network_bundle(
@@ -129,10 +126,8 @@ def test_network_caches_bucket_to_minute_and_survive_ingest_invalidation(monkeyp
     )
     calls_after_cold = len(client.calls)
 
-    # Routine 10s ingest invalidation must NOT wipe _network_memo / _network_model_cache
     invalidate_service_cache("svc-net-cache", scope="ingest")
 
-    # Second call 2 seconds later within the same minute must hit cache with 0 new ClickHouse queries
     q_hit = network_quality(svc, NetworkQualityRequest(), "2026-11-24T10:57:17.890Z", "2026-11-25T10:57:17.890Z")
     t_hit = get_transport_metrics(svc, "2026-11-24T10:57:17.890Z", "2026-11-25T10:57:17.890Z")
     b_hit = network_bundle(
@@ -146,7 +141,6 @@ def test_network_caches_bucket_to_minute_and_survive_ingest_invalidation(monkeyp
     assert t_hit.total_requests == 1000
     assert b_hit.is_cached is True
 
-    # Explicit scope="all" invalidation MUST clear _network_memo, _network_model_cache, _network_json_cache
     invalidate_service_cache("svc-net-cache", scope="all")
     assert len(_network_memo.cache) == 0
     assert len(_network_model_cache) == 0
@@ -264,7 +258,6 @@ def test_origin_aggregates_batches_dimensions_into_single_scan_and_minute_caches
     assert res["pop_latency"]["rows"][0]["pop"] == "SJC"
     assert res["ip_health"]["rows"][0]["error_pct"] == pytest.approx(2.0)
 
-    # Survives ingest invalidation and hits cache within the same minute
     calls_before = len(client.calls)
     invalidate_service_cache("svc-orig-ch", scope="ingest")
     res_hit = origin_aggregates(svc, req, "2026-11-24T10:57:45.900Z", "2026-11-25T10:57:45.900Z", sections=sections)
@@ -354,7 +347,6 @@ def test_usage_log_covering_index_hour_aligned_skip_and_cache(monkeypatch: pytes
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
     con = _FakeCon()
 
-    # Hour-aligned start should skip start-boundary raw scan (only 1 usage_log branch, hour >= ?)
     rows1 = _fu._query_usage_log_aggregate_rollup(
         con, "svc-u1", "2026-11-24T12:00:00.000Z", "2026-11-25T12:15:00.000Z", ""
     )
@@ -364,19 +356,16 @@ def test_usage_log_covering_index_hour_aligned_skip_and_cache(monkeypatch: pytes
     assert sql_aligned.count("FROM usage_log\n") == 1
     assert rows1 == [{"operation_class": "A", "operation_type": "list_objects", "c": 42, "b": 1024}]
 
-    # Identical second call hits _USAGE_AGG_CACHE (dedupes /admin/usage-log page_size=50 + 500)
     rows2 = _fu._query_usage_log_aggregate_rollup(
         con, "svc-u1", "2026-11-24T12:00:00.000Z", "2026-11-25T12:15:00.000Z", ""
     )
     assert len(con.calls) == 1
     assert rows2 == rows1
 
-    # Cache invalidation for service_id clears entry
     _fu._invalidate_usage_agg_cache("svc-u1")
     _fu._query_usage_log_aggregate_rollup(con, "svc-u1", "2026-11-24T12:00:00.000Z", "2026-11-25T12:15:00.000Z", "")
     assert len(con.calls) == 2
 
-    # Non-hour-aligned start still uses 3-part UNION ALL (2 usage_log branches, hour > ?)
     _fu._query_usage_log_aggregate_rollup(con, "svc-u1", "2026-11-24T12:05:00.000Z", "2026-11-25T12:15:00.000Z", "")
     assert len(con.calls) == 3
     sql_unaligned = con.calls[2][0]

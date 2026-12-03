@@ -52,7 +52,6 @@ async function generateFiles(): Promise<ArrayBuffer[]> {
     readFileSync(path: string): Uint8Array; rmSync(path: string, options?: { recursive?: boolean; force?: boolean }): void;
     mkdirSync(path: string, options?: { recursive?: boolean }): void;
   };
-  // The Node binding's COPY writes to the real filesystem.
   const scratch = path.resolve(process.cwd(), ".route-bench");
   fs.rmSync(scratch, { recursive: true, force: true });
   fs.mkdirSync(scratch, { recursive: true });
@@ -61,7 +60,6 @@ async function generateFiles(): Promise<ArrayBuffer[]> {
   try {
     for (let f = 0; f < FILES; f++) {
       const name = path.join(scratch, `${f}.parquet`);
-      // u(k): a deterministic uniform [0,1) per row and stream k.
       const u = (k: number) => `((hash(i, ${k}) % 1000003)::DOUBLE / 1000003)`;
       conn.query(`COPY (
         WITH base AS (
@@ -161,7 +159,6 @@ const NETWORK_PAGE: [string, Record<string, unknown>][] = [
     sections: ["summary", "leaderboard", "metro_leaderboard", "heatmap", "buckets", "cities", "map_buckets"] }],
   ["/api/network-health", { bucket_seconds: 3600, top_n: 30, map_asn: "all", sections: ["shielding_analysis"] }],
   ["/api/network-quality", { region_country: "US" }],
-  // What the page reads raw when summaries predate the map and quality rows: the map alone and only the quality parts.
   ["/api/network-health", { bucket_seconds: 3600, top_n: 30, map_asn: "all", sections: ["buckets", "cities", "map_buckets"] }],
   ["/api/network-quality", { region_country: "US", quality_parts: ["throughput", "region", "asn_client"],
     quality_asns: Array.from({ length: 100 }, (_, i) => 64500 + i) }],
@@ -169,7 +166,6 @@ const NETWORK_PAGE: [string, Record<string, unknown>][] = [
   ["/api/network/bundle", { sections: ["transport"], bucket_seconds: 300, top_n: 30, map_asn: "all", region_country: "US" }],
 ];
 
-// Each route's page-load requests, and the columns its projected load fetches.
 const ROUTES: Route[] = [
   { name: "/origin", columns: originScanColumns("/api/origin/aggregates", ORIGIN_PAGE), run: origin },
   {
@@ -182,7 +178,6 @@ const ROUTES: Route[] = [
     run: (read) => handleAssetsRequest("/api/assets/aggregates", { ...RANGE, filters: {}, engine: read }),
   },
   {
-    // What the page reads raw once summaries answer the rest and the URL tables near view.
     name: "/assets-shield URL tables", columns: assetsScanColumns({}, ["large_uncompressed_assets", "low_ttl_assets"]),
     run: (read) => handleAssetsRequest("/api/assets/aggregates", {
       ...RANGE, filters: {}, sections: ["large_uncompressed_assets", "low_ttl_assets"], engine: read,
@@ -256,7 +251,6 @@ describe.skipIf(!process.env.FLP_ROUTE_BENCH)("Cloud route projection benchmark"
   it("measures a filtered /dashboard's whole against projected bytes, and the projected result's exactness", async () => {
     const files = await benchFiles();
     const whole = files.reduce((sum, file) => sum + file.byteLength, 0);
-    // A filtered /dashboard scans raw files selectively, with no ingest.
     const filters: DashboardFilter[] = [{ mode: "include", field: "status", value: "200" }];
     const columns = dashboardScanColumns(CARD_FIELDS, filters, []);
     expect(columns).not.toBeNull();

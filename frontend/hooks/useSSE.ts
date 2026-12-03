@@ -12,8 +12,6 @@ export * from './useAdminStream'
 export * from './useClipboardToast'
 export * from './usePersistentPreferences'
 
-// ── Imperative SSE Hook ──────────────────────────────────────────────────────
-
 export type SSEStatus = 'idle' | 'streaming' | 'done' | 'error'
 export interface SSELine {
   type?: string
@@ -45,7 +43,6 @@ export function useSSE<T = SSELine>({ maxLines, transform }: UseSSEOptions<T> = 
       try {
         abortRef.current.abort()
       } catch {
-        /* best-effort */
       }
       abortRef.current = null
     }
@@ -152,7 +149,6 @@ export function useSSE<T = SSELine>({ maxLines, transform }: UseSSEOptions<T> = 
         try {
           abortRef.current.abort()
         } catch {
-          /* best-effort */
         }
         abortRef.current = null
       }

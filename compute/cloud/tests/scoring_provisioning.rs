@@ -1764,7 +1764,6 @@ fn scoring_cleanup_state_deletes_multi_batch_matrices_without_livelock() {
         );
     }
 
-    // Case 3: 50-matrix stale-KV on POST /scoring/teardown (deletes labels.json too!)
     let en50 = p.ok(
         "POST",
         "/api/services/fixtureService/scoring/enable",
@@ -1806,7 +1805,6 @@ fn scoring_cleanup_state_deletes_multi_batch_matrices_without_livelock() {
         "scoring_teardown must delete all processed/scoring/* including labels.json: {keys_after_td:?}"
     );
 
-    // Case 4: 65-matrix stale-KV on full POST /api/admin/provision/teardown
     let en65 = p.ok(
         "POST",
         "/api/services/fixtureService/scoring/enable",
@@ -2596,7 +2594,6 @@ fn dr_mutating_scoring_and_label_routes_reject_active_jobs_leases_and_data_reset
         )
         .unwrap();
 
-    // 2. Active data_reset marker on svc:fixtureService:
     let svc_snap = p.adapter.record_snapshot("svc:fixtureService").unwrap();
     let mut with_reset = svc_snap.value.clone();
     with_reset["data_reset"] = json!({
@@ -3339,7 +3336,6 @@ fn dr_audit_outbox_boundary_headroom_and_post_activate_strip_kv_idempotency() {
     // - At 4096..=4097: rejected upfront with 409 audit_archive_required and ZERO Fastly VCL mutations!
     // - At 4090..=4095: admitted job MUST complete all checkpoints to "complete" without crashing mid-job!
     for count in 4090..=4097usize {
-        // 1a. scoring_enable + reconcile:
         let p_en = Platform::new();
         p_en.provision_logging_service();
         let _ = seed_outbox(&p_en, count);
@@ -3362,7 +3358,6 @@ fn dr_audit_outbox_boundary_headroom_and_post_activate_strip_kv_idempotency() {
             assert_eq!(svc_en.value["scoring"]["enabled"], true);
         }
 
-        // 1b. scoring_disable at count:
         let p_dis = Platform::new();
         p_dis.provision_logging_service();
         let en_job = p_dis.ok(
@@ -3405,7 +3400,6 @@ fn dr_audit_outbox_boundary_headroom_and_post_activate_strip_kv_idempotency() {
             );
         }
 
-        // 1c. scoring_teardown, provision/teardown, and reconcile at critical boundary 4095 & 4096:
         if matches!(count, 4095 | 4096) {
             let p_std = Platform::new();
             p_std.provision_logging_service();
@@ -3702,7 +3696,6 @@ fn dr_rejects_patch_reconcile_and_teardown_during_active_delete_data() {
     );
     assert_eq!(dr_res["error"], "data_reset_in_progress");
 
-    // 5. GET & cancel delete-data still work cleanly, and once cancelled, PATCH succeeds again:
     let (get_dd_st, _) = p.call(
         "GET",
         "/api/admin/services/fixtureService/delete-data",
@@ -3885,7 +3878,6 @@ fn dr_scoring_tight_budget_backoff_and_zero_redundant_outbox_checkpoints() {
     );
     assert_eq!(p_st.run_job(job_st)["status"], "complete");
 
-    // 2. scorer_deploy at init_used == 13 (rem == 19) must back off via retry_at instead of spinning at retry_at == null:
     let p_dep = Platform::new();
     p_dep.provision_logging_service();
     let mut job_dep = p_dep.ok(
@@ -3925,7 +3917,6 @@ fn dr_scoring_tight_budget_backoff_and_zero_redundant_outbox_checkpoints() {
     );
     assert_eq!(p_dep.run_job(job_dep)["status"], "complete");
 
-    // 3. scoring_cleanup_state at init_used == 14 (rem == 18) must back off via retry_at instead of spinning:
     let p_cl = Platform::new();
     p_cl.provision_logging_service();
     let en_cl = p_cl.ok(

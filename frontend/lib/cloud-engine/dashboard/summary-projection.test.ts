@@ -23,14 +23,12 @@ beforeAll(async () => {
 }, 60_000);
 afterEach(() => Object.assign(summaryProjectionLimits, DEFAULT_LIMITS));
 
-/** Projection without the small-file and share rules, which these few-KiB fixtures would trip. */
 const anySize = () => Object.assign(summaryProjectionLimits, { wholeBelowBytes: 0, wholeAboveShare: 1 });
 
 const manifestFile = (bytes: ArrayBuffer): ManifestFile => ({
   key: KEY, start: "2027-01-15T08:00:00.000Z", end: "2027-01-15T09:00:00.000Z", size: bytes.byteLength, rows: 1,
 });
 
-/** A source with the browser source's caches: whole files, derived files, and the network beneath them. */
 function fakeSource(bytes: ArrayBuffer) {
   const net = { whole: [] as string[], ranges: [] as [number, number][], priorities: [] as (string | undefined)[] };
   const wholeCache = new Map<string, ArrayBuffer>();
@@ -72,7 +70,6 @@ const text = (value: unknown) => (value instanceof Uint8Array ? new TextDecoder(
 const metaOf = (bytes: ArrayBuffer) => parquetMetadata(bytes);
 const names = (bytes: ArrayBuffer) => metaOf(bytes).schema.slice(1).map((element) => element.name);
 
-/** Byte span of one row group, and of one of its column chunks. */
 function spans(bytes: ArrayBuffer, rowGroup: number) {
   const chunks = metaOf(bytes).row_groups[rowGroup].columns.map((chunk) => {
     const meta = chunk.meta_data!;
@@ -97,7 +94,6 @@ const dataRanges = (net: { ranges: [number, number][] }, bytes: ArrayBuffer) => 
   return net.ranges.filter(([start, end]) => end !== bytes.byteLength && start < footerStart);
 };
 
-/** The rows of `spec`'s groups (a `dim_totals` row by the group it names), as plain objects. */
 async function groupRows(parts: readonly ArrayBuffer[], spec: SummarySpec, columns: string[]) {
   const { rows, columns: decoded } = await readSummaryColumns(parts, columns);
   const out: Record<string, unknown>[] = [];
@@ -298,7 +294,6 @@ describe("readSummaryProjection", () => {
     expect(bundleSet.has("dims")).toBe(true);
     expect(bundleSet.has("all_fields")).toBe(false);
     expect(bundleSet.has("sample")).toBe(false);
-    // ip_sketch is only requested for overview, so dims rows have undefined in ip_sketch
     const dimsIndices = bundles.flatMap((b, i) => (b === "dims" ? [i] : []));
     expect(dimsIndices.length).toBeGreaterThan(0);
     for (const i of dimsIndices) {
@@ -325,8 +320,6 @@ describe("readSummaryProjection", () => {
     const source = fakeSource(layoutBytes);
     const read = await readSummaryProjection(source, manifestFile(layoutBytes), spec);
     expect(read.whole).toBe(false);
-    // Multiple distinct column-set plans are assembled, but their adjacent data ranges
-    // are pooled and fetched in fewer HTTP 206 requests than the number of plans.
     expect(read.parts.length).toBeGreaterThanOrEqual(2);
     expect(dataRanges(source.net, layoutBytes).length).toBeLessThan(read.parts.length);
     const want = await groupRows([layoutBytes], spec, ["bundle", "bucket", "field", "value", "truncated", "count", "requests"]);
@@ -390,7 +383,6 @@ describe("readSummaryProjection", () => {
   it("falls back to whole-file fetch when coalesced summary wire ranges exceed wholeAboveShare", async () => {
     Object.assign(summaryProjectionLimits, { wholeBelowBytes: 0, wholeAboveShare: 0.6 });
     const source = fakeSource(layoutBytes);
-    // Scattered groups across LAYOUT_B whose coalesced wire bytes exceed 60% of the file.
     const wideSpec = defineSummarySpec({
       groups: ["overview", "field_totals", "all_fields", "dims", "series5", "urls", "value", "dim_totals"],
       columns: ["count", "requests", "errors", "resp_bytes_sum", "elapsed_count", "elapsed_hist"],

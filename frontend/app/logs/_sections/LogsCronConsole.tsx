@@ -54,7 +54,6 @@ function formatCloudCronRunLines(job?: CronRun): ConsoleLine[] {
       const parsed = JSON.parse(raw.details_json)
       if (parsed && typeof parsed === 'object') details = parsed as Record<string, unknown>
     } catch {
-      // Ignore malformed details_json
     }
   }
   const exec = details?.execution_metrics as Record<string, unknown> | undefined

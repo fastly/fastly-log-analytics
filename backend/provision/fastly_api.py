@@ -598,7 +598,6 @@ _NO_BODY_IF_BEREQ_GET_OR_HEAD_RE = re.compile(r"no_body_if_bereq_is_get_or_head\
 
 
 def _fetch_active_generated_vcl(service_id: str, token: str) -> str | None:
-    """Return the active version's compiled VCL for ``service_id``, or ``None``."""
     if not service_id:
         return None
     try:
@@ -1056,8 +1055,6 @@ def update_logging_endpoint(cfg: dict, token: str):
         raise RuntimeError(f"Declarative reconciliation failed: {err}")
 
 
-# ── CDN Snippets ──────────────────────────────────────────────────────────────
-
 _CDN_RECV_SWR_SNIPPET_NAME = "cdn-swr-shield-disable"
 _CDN_RECV_SWR_SNIPPET = """\
   if (fastly.ff.visits_this_service > 1) {
@@ -1105,11 +1102,7 @@ _CDN_SNIPPETS = [
 ]
 
 
-# ── Remote Frontend Sharing Domain (merged from sharing_domain.py) ────────────
-
-
 def _fastly_api_request(method: str, path: str, *, token: str, json_data: Any = None, step: str = "") -> Any:
-    """Perform a request to the Fastly API via the shared client."""
     try:
         return fastly(method, path, body=json_data, token=token)
     except RuntimeError as exc:

@@ -1,5 +1,3 @@
-"""Unit tests for metric expressions, metric snapshots, metrics SQL, request context, request metrics, telemetry, query instrumentation, and slow queries optimizations."""
-
 from __future__ import annotations
 
 import base64
@@ -63,8 +61,6 @@ from backend.utils.remote_access import TimeBounds
 from backend.utils.telemetry import get_page_load_id, iso_z, resolve_window, set_page_load_id
 from scripts.dev import verify_observability as probe
 from tests.conftest import make_test_request_context
-
-# ── Section 1: Metric Expressions & Null Default Helpers ─────────────────────
 
 
 def _observability_probe_fixture():
@@ -483,9 +479,6 @@ def test_null_default_helpers_golden_sql() -> None:
     )
 
 
-# ── Section 3: Metrics SQL Generation ────────────────────────────────────────
-
-
 def test_every_metric_type_and_get_metric_sql_contracts():
     for m in MetricType:
         assert m.value in METRIC_DEFINITIONS or m == MetricType.SPECIFIC_STATUS
@@ -517,9 +510,6 @@ def test_every_metric_type_and_get_metric_sql_contracts():
     assert "IN" not in get_metric_sql(MetricType.SPECIFIC_STATUS.value, status_codes=[])
     sql_inj = get_metric_sql(MetricType.SPECIFIC_STATUS.value, status_codes=[200, "drop table users", 404])  # type: ignore[list-item]
     assert "200" in sql_inj and "404" in sql_inj and "drop" not in sql_inj.lower()
-
-
-# ── Section 4: Request Context, Tenancy & Pool Lifecycle ─────────────────────
 
 
 @pytest.mark.security_regression
@@ -729,9 +719,6 @@ def test_request_context_resolve_window_variants(monkeypatch):
     assert datetime.fromisoformat(s2).hour == 0 and datetime.fromisoformat(e2).hour == 6
 
 
-# ── Section 5: Web Vitals & Telemetry Schema ─────────────────────────────────
-
-
 def test_telemetry_schema_helpers_and_page_load_middleware(monkeypatch, tmp_path):
     con = usage_log_db.get_con("test_service")
     tables = [
@@ -826,9 +813,6 @@ def test_web_vitals_append_io_error_and_rotation(monkeypatch, tmp_path):
         not web_vitals_store.rotated_path().exists()
         and len(no_rot_sink.read_text(encoding="utf-8").strip().splitlines()) == 5
     )
-
-
-# ── Section 6: OpenTelemetry Request Telemetry ───────────────────────────────
 
 
 @pytest.fixture
@@ -987,9 +971,6 @@ def test_ambient_span_reuse_and_thread_wait_histogram():
         ot_metrics  # noqa: B018
 
 
-# ── Section 7: Weakref Helpers & Usage Log / Slow Queries ────────────────────
-
-
 def test_weakref_resilience():
     class _WeakRefable:
         pass
@@ -1082,9 +1063,6 @@ def test_slow_queries_flush_connection_release_and_worker_thread(monkeypatch):
     worker.start()
     worker.join(timeout=2)
     assert not worker.is_alive() and released_on == [worker]
-
-
-# ── Section 8: Query Registry, Attribution, Result Wrapper & Slow Query Persistence ──
 
 
 class _RecordingConn:
@@ -1294,7 +1272,6 @@ def svc_id(tmp_path, monkeypatch):
     monkeypatch.setattr("backend.config.DATA_DIR", tmp_path)
     monkeypatch.setattr("backend.core.metadata.base.DATA_DIR", tmp_path, raising=False)
     monkeypatch.setattr("backend.core.request_telemetry._SLOW_QUERY_PERSIST_THRESHOLD_MS", 999999.0)
-    # Unique per test: xdist workers share one CI Postgres, so a fixed id lets parallel tests count each other's rows.
     svc = f"test-slow-queries-{uuid.uuid4().hex[:12]}"
     con = _meta.get_con(svc)
     con.execute("DELETE FROM slow_queries WHERE service_id = ?", (svc,))
@@ -1380,9 +1357,6 @@ def test_deregister_slow_query_persistence_and_resilience(svc_id, fresh_singleto
     fresh_singleton_registry._queries[err_qid].started_at_mono = time.monotonic() - 0.5
     fresh_singleton_registry.deregister(err_qid)
     assert _meta.count_slow_queries(svc_id, since_utc=time.time() - 60) == 1
-
-
-# ── Section 8: DB/IO Span Attribution (Track B) ──────────────────────────────
 
 
 def _span_test_provider(monkeypatch):

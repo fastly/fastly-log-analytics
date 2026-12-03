@@ -246,7 +246,6 @@ def _evaluate_alert(
     alert: dict[str, Any],
     display_name: str = "",
 ) -> tuple[bool, str | None, dict[str, Any] | None, str | None]:
-    """Evaluate one alert rule against ClickHouse ``request_facts``."""
     from backend.utils.date_utils import ensure_utc, parse_iso_utc
 
     if alert.get("alert_type") == "slo_burn":
@@ -477,7 +476,6 @@ def _preview_alert_series(
     clamp_end: str | None = None,
     clamp_key: str = "",
 ) -> dict[str, Any]:
-    """Build alert preview series against ClickHouse ``request_facts``."""
     from backend.utils.date_utils import ensure_utc, parse_iso_utc, safe_iso
 
     cached = get_cached_alert_preview(src, table_name, alert, lookback_hours, clamp_key=clamp_key)
@@ -1011,8 +1009,7 @@ def list_views(
 
 @views_router.post("/", status_code=201, response_model=ViewSaveResponse)
 def create_view(view: SavedView, request: Request) -> ViewSaveResponse:
-    """Security: analyst can only create views for services in their scope."""
-    # Saved view creation is restricted to administrators.
+    """Create a saved view for a service (restricted to administrators)."""
     require_service_in_scope(request, view.service_id)
     require_admin(request)
     res = repo.save_view(view)

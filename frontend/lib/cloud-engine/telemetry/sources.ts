@@ -244,7 +244,6 @@ export async function clearOpsCaches(
       }
     }
   } catch {
-    // Cache cleanup is best-effort.
   }
 }
 

@@ -87,7 +87,7 @@ describe("calculateStorageBilling", () => {
           kind: "live",
           bytes: BYTES_PER_GB,
           billedFrom: 0,
-          billedUntil: 1_200_000, // 1/3 hour
+          billedUntil: 1_200_000,
           complete: true,
           provenance: "cloud:inventory",
         },

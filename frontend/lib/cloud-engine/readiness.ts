@@ -126,7 +126,6 @@ const SAFE_KEY_PREFIX_WORDS = new Set<string>([
 ]);
 
 const DIAGNOSTIC_VOCAB = new Set<string>([
-  // Closed grammar glue
   "a", "after", "an", "and", "are", "as", "at", "be", "because", "before", "between", "by",
   "can", "cannot", "could", "did", "do", "does", "during", "for", "from", "had", "has", "have",
   "if", "in", "into", "is", "it", "its", "may", "might", "must", "near", "need", "no", "not",
@@ -452,7 +451,6 @@ function scanCookieExpiresValueEnd(line: string, vStart: number): number {
     return isInlineWs(ch) || ch === ";" || ch === "," || ch === "\r" || ch === "\n" || (allowColon && ch === ":");
   };
 
-  // 1. ISO-8601 date / date-time: YYYY(-|/)MM(-|/)DD([T ]HH:MM(:SS)?(.fff)?(Z|±HH:?MM)?)?
   const isoY = scanDigits(vStart, 4, 4);
   if (isoY !== -1 && (line[isoY] === "-" || line[isoY] === "/")) {
     const isoSep = line[isoY];
@@ -486,7 +484,6 @@ function scanCookieExpiresValueEnd(line: string, vStart: number): number {
     }
   }
 
-  // 2. HTTP / RFC / JS Date: (Weekday,? ws+)? (DD(-|ws+)Mon(-|ws+)YYYY | Mon ws+ DD (ws+ YYYY)?) (ws+ HH:MM(:SS)?)? (ws+ TZ)? (ws+ (...))?
   let p = vStart;
   const wdEnd = scanAlpha(p, 3, 9);
   if (wdEnd !== -1) {
@@ -497,7 +494,6 @@ function scanCookieExpiresValueEnd(line: string, vStart: number): number {
     if (afterWdWs > afterWd && (hasComma || isAsciiDigit(line[afterWdWs]) || isAsciiAlpha(line[afterWdWs]))) {
       // Check if what follows is a date (so we don't consume Month as Weekday in "Jan 01 2099").
       if (hasComma || isAsciiAlpha(line[afterWdWs]) || scanDigits(afterWdWs, 1, 2) !== -1) {
-        // Only treat as weekday if it's followed by a comma OR by Month+Day OR by Day+Month.
         const looksLikeDayMonth = (() => {
           const dEnd = scanDigits(afterWdWs, 1, 2);
           if (dEnd === -1) return false;
@@ -518,7 +514,6 @@ function scanCookieExpiresValueEnd(line: string, vStart: number): number {
   }
 
   let dateEnd = -1;
-  // Form A: DD(-|/|ws+)Mon(-|/|ws+)YYYY
   const dEndA = scanDigits(p, 1, 2);
   if (dEndA !== -1) {
     const sep1 = (line[dEndA] === "-" || line[dEndA] === "/") ? dEndA + 1 : skipWs(dEndA);
@@ -535,7 +530,6 @@ function scanCookieExpiresValueEnd(line: string, vStart: number): number {
       }
     }
   }
-  // Form B: Mon ws+ DD,? (ws+ YYYY)?
   if (dateEnd === -1) {
     const mEndB = scanAlpha(p, 3, 9);
     if (mEndB !== -1) {
@@ -565,7 +559,6 @@ function scanCookieExpiresValueEnd(line: string, vStart: number): number {
         const fullEnd = scanOptionalTzAndParen(tEnd);
         if (isDateBoundary(fullEnd, false)) return finishDateOrSemi(fullEnd);
       }
-      // Truncated date with hour only (e.g. "01 Jan 2099 00")
       const truncHr = scanDigits(afterDateWs, 1, 2);
       if (truncHr !== -1 && !isAsciiDigit(line[truncHr]) && isDateBoundary(truncHr, true)) {
         return finishDateOrSemi(truncHr);
@@ -3119,7 +3112,6 @@ function findSecretKeySep(rawTok: string): { sepIdx: number; keyPart: string } |
   return null;
 }
 
-// Stage 2B: Single-pass O(N) closed-vocabulary structural token emitter.
 function emitAllowlistedTokens(line: string): string {
   const headerColonIdx = detectSafeErrorHeaderEnd(line);
   const headerLower = headerColonIdx !== -1 ? line.slice(0, headerColonIdx).trim().toLowerCase() : "";

@@ -175,9 +175,6 @@ export function useKeyboardShortcuts(
   }, [bindings, enabled])
 }
 
-/**
- * URL-backed filter state for the Live Query Monitor, via nuqs.
- */
 const KINDS = ['all', 'analyst', 'admin', 'cron', 'system'] as const satisfies readonly (
   | AttributionKind
   | 'all'
@@ -211,6 +208,9 @@ const queryMonitorUrlParsers = (defaultSlowMs: number) => ({
 
 type Updater<T> = T | ((prev: T) => T)
 
+/**
+ * URL-backed filter state for the Live Query Monitor, via nuqs.
+ */
 export function useQueryMonitorUrlState(defaultSlowMs: number) {
   const [params, setParams] = useQueryStates(queryMonitorUrlParsers(defaultSlowMs), {
     history: 'replace',

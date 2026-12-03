@@ -55,7 +55,7 @@ function FastlyValueBody({ startTime, endTime, activeServiceId, filterPayload }:
   const [activeTab, setActiveTab] = useState<TabId>('summary')
   const sections = React.useMemo(() => {
     if (activeTab === 'summary') return [...SUMMARY_SECTIONS]
-    if (activeTab === 'assets') return ['overview'] // dummy section, query disabled
+    if (activeTab === 'assets') return ['overview']
     return [activeTab]
   }, [activeTab]) as ValueSection[]
   // Cloud answers VALUE_ROLLUP_SECTIONS from summaries when unfiltered, and overview from

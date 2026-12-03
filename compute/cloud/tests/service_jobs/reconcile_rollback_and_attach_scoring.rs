@@ -592,7 +592,6 @@ fn scoring_ssot_persists_enforce_config_and_rolls_back_failed_snippet_update() {
 
 #[test]
 fn attach_mode_scoring_present_missing_fields_edge_fields_and_scoring_status() {
-    // 1. Other install without scoring: scoring_present=false, edge_score reported missing.
     let p_no_sc = Platform::new();
     seed_other_install_for_attach(&p_no_sc, false);
     let mut fields_with_edge = json!({
@@ -629,7 +628,6 @@ fn attach_mode_scoring_present_missing_fields_edge_fields_and_scoring_status() {
         json!(["edge_score"])
     );
 
-    // 2. Non-owned endpoint containing "edge_score" also sets scoring_present=true.
     let mut ep = p_no_sc
         .adapter
         .resources("fixtureService", "logging/fos")
@@ -656,7 +654,6 @@ fn attach_mode_scoring_present_missing_fields_edge_fields_and_scoring_status() {
     );
     assert_eq!(val_ep_sc["capture"]["scoring_present"], true);
 
-    // 3. Other install WITH scoring snippets: scoring_present=true, edge_score NOT in missing_fields.
     let platform = Platform::new();
     seed_other_install_for_attach(&platform, true);
     let val_sc = platform.json(
@@ -672,7 +669,6 @@ fn attach_mode_scoring_present_missing_fields_edge_fields_and_scoring_status() {
     assert_eq!(val_sc["capture"]["scoring_present"], true);
     assert_eq!(val_sc["capture"]["missing_fields"], json!([]));
 
-    // 4. Preview accepts edge_score when capture=attached and enabled: false omits it from format.
     let mut preview_fields = fields_with_edge.clone();
     preview_fields["custom_fields"][0]["enabled"] = json!(false);
     let preview = platform.json(
@@ -688,7 +684,6 @@ fn attach_mode_scoring_present_missing_fields_edge_fields_and_scoring_status() {
         .unwrap()
         .contains("\"edge_score\""));
 
-    // 5. Provision Capture::Attached with edge_score and check scoring/status skips pragma check.
     let prov = platform.json(
         "POST",
         "/api/admin/provision/execute",
@@ -726,7 +721,6 @@ fn attach_mode_scoring_present_missing_fields_edge_fields_and_scoring_status() {
         "Capture::Attached scoring/status must skip pragma snippet check"
     );
 
-    // 6. Simulate ingest setting committed: true on edge_score, then toggle enabled: false via PATCH.
     let snap = platform
         .adapter
         .record_snapshot("svc:fixtureService")

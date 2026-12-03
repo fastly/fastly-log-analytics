@@ -1,5 +1,5 @@
-//! Raw-log processing: gzip NDJSON in `raw/request/` becomes immutable Parquet window files in
-//! `processed/request/`.
+//! Raw-log processing: Zstandard (`.zst`, plus legacy `.gz`) positional-array or NDJSON objects in
+//! `raw/request/` become immutable Parquet window files in `processed/request/`.
 //!
 //! Exactly-once design: a tick first persists a *plan* (`ingest:plan`) naming the raw objects it
 //! will consume, split into shards that peer worker executions convert (see [`coordinator`] and
@@ -428,8 +428,8 @@ pub fn processed_spans(keys: &[String]) -> Vec<(i64, i64, u64)> {
         .collect()
 }
 
-/// Seconds after a minute directory starts before its objects are consumed: the log period
-/// (at least the minute itself) plus `SETTLE_S` for uploads in flight.
+/// Conservative closed-partition allowance (`max(log_period, 60) + SETTLE_S`) for RUM folder
+/// settle, closed-hour cache headers, and window-count estimates (request objects ingest immediately).
 pub fn settle_s(log_period: u32) -> u64 {
     u64::from(log_period).max(60) + SETTLE_S
 }

@@ -153,7 +153,6 @@ describe("Cloud scan metadata", () => {
         vi.setSystemTime(Date.now() + 10_000);
       }
       expect(calls(fetcher)).toHaveLength(3);
-      // Back-to-back use never holds an answer past a minute from when it was fetched.
       await handleCloudAnalyticalRequest(scan());
       expect(calls(fetcher)).toHaveLength(6);
     } finally {

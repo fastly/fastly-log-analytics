@@ -261,7 +261,6 @@ describe('Phase 3 refetch optimizations', () => {
     await user.click(screen.getByRole('button', { name: 'Search Host' }))
     await user.type(screen.getByPlaceholderText('Search for a Host...'), 'host')
     await waitFor(() => expect(screen.getByText('host-14.example')).toBeInTheDocument())
-    // Reused the cached limit=50 response for search='host' without issuing a duplicate request for 'host'.
     expect(calls.filter((c) => c.search === 'host')).toHaveLength(1)
     rerender(<div />)
   })
@@ -372,7 +371,6 @@ describe('Phase 3 refetch optimizations', () => {
     expect(perfCalls.find((c) => c.sections?.includes('top_urls'))).toMatchObject({ sort_by: 'avg', sections: ['top_urls'] })
 
     const rows = screen.getAllByRole('row')
-    // First data row (after header row) should be /high-avg when sorted by avg.
     expect(within(rows[1]).getByText('/high-avg')).toBeInTheDocument()
     expect(within(rows[2]).getByText('/high-p99')).toBeInTheDocument()
 
@@ -584,7 +582,6 @@ describe('Phase 3 refetch optimizations', () => {
     expect(detailHeaders[0]).toBe('svc-1')
     expect(qc.getQueryData(queryKeys.sessions.detail('svc-1', 'tok-unified'))).toBeDefined()
 
-    // Rendering SessionDetailPage and SessionDetailModal with the same token reuses the cached entry (no new POSTs).
     cleanup()
     renderWithQuery(<SessionDetailPage />, { queryClient: qc })
     expect(await screen.findByRole('heading', { name: 'Request trace' })).toBeInTheDocument()

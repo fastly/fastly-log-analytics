@@ -67,7 +67,6 @@ export function valueRollupEligible(path: string, body: ValueRollupBody): boolea
     body.sections.every((section) => servable.has(section));
 }
 
-/** Requests over the `all_fields` values of `field` that `match` accepts. */
 function countWhere(values: Map<string, number> | undefined, match: (value: string) => boolean): number {
   let n = 0;
   for (const [value, count] of values ?? []) if (match(value)) n += count;
@@ -84,7 +83,6 @@ function addValue(into: RollupValue, from: RollupValue) {
   for (const key of Object.keys(into) as (keyof RollupValue)[]) into[key] += from[key];
 }
 
-/** One `value` field's sums over its days, by value. */
 function valueTotals(rollup: Rollup, field: string): Map<string, RollupValue> {
   const out = new Map<string, RollupValue>();
   for (const [value, days] of rollup.value?.get(field) ?? []) {
@@ -95,7 +93,6 @@ function valueTotals(rollup: Rollup, field: string): Map<string, RollupValue> {
   return out;
 }
 
-/** One `value` field's sums by day, then value. */
 function valueByDay(rollup: Rollup, field: string): Map<number, Map<string, RollupValue>> {
   const out = new Map<number, Map<string, RollupValue>>();
   for (const [value, days] of rollup.value?.get(field) ?? []) {
@@ -128,7 +125,6 @@ function trimmedValueTotals(rollup: Rollup, field: string): Map<string, RollupVa
   return out;
 }
 
-/** The top `limit` values by requests (ties by value), as `[value, requests]`. */
 function topByRequests(totals: Map<string, RollupValue>, limit: number): [string, number][] {
   return [...totals]
     .map(([value, v]) => [value, v.requests] as [string, number])

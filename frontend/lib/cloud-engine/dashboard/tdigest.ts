@@ -193,7 +193,6 @@ export class TDigest {
       this.add(unique[0][1], n);
       return;
     }
-    // Allocate weights across adjacent quantile intervals so cumulative rank matches.
     let allocated = 0;
     for (let i = 0; i < unique.length; i++) {
       const prevQ = i === 0 ? 0 : (unique[i - 1][0] + unique[i][0]) / 2;

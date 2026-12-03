@@ -29,8 +29,6 @@ import {
   type SortAccessors,
 } from "./types"
 
-// ── InvitationsPanel (Path B live share invitations) ──────────────────────
-
 export interface InvitationsPanelProps {
   status: ShareStatus | null
   onRefresh: () => Promise<void> | void

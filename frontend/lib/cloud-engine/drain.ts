@@ -21,7 +21,6 @@ export type PatternsRequest = {
   filters?: Record<string, unknown>;
 };
 
-// regex masks
 const IP_REGEX = /\b(?:\d{1,3}\.){3}\d{1,3}\b|\b(?:[A-Fa-f0-9]{1,4}:){7}[A-Fa-f0-9]{1,4}\b/g;
 const UUID_REGEX = /\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b/g;
 const HEX_REGEX = /\b(?:[0-9a-fA-F]{10,}|[A-Za-z0-9_-]{20,})\b/g;
@@ -35,7 +34,6 @@ function preMaskUrl(url: string): string[] {
     path = urlObj.pathname;
     qs = urlObj.search;
   } catch {
-    // fallback
   }
 
   path = path.replace(IP_REGEX, "<IP>");

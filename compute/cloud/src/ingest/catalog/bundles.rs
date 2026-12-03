@@ -612,7 +612,6 @@ mod tests {
             Some("catalog_parent_invalid")
         );
 
-        // 3. Upward generation parent (parent.generation > reference.generation)
         let blk_up = Block {
             version: VERSION,
             service_id: svc.service_id.clone(),

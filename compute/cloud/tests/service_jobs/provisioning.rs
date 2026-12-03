@@ -1894,7 +1894,6 @@ fn terraform_managed_lifecycle_skips_service_vcl_mutations_and_renders_preview()
         .adapter
         .seed_resource("fixtureService", "snippet", deliver_snippet.clone());
 
-    // 1. POST /api/provision/terraform/preview renders service-only Terraform files.
     let preview_in = platform.json(
         "POST",
         "/api/provision/terraform/preview",
@@ -1940,7 +1939,6 @@ fn terraform_managed_lifecycle_skips_service_vcl_mutations_and_renders_preview()
         );
     };
 
-    // 2. Provision with terraform_managed: true and rum_enabled: true.
     platform.adapter.clear_calls();
     let prov = platform.json(
         "POST",
@@ -1976,7 +1974,6 @@ fn terraform_managed_lifecycle_skips_service_vcl_mutations_and_renders_preview()
     assert!(bucket_objects.contains_key("rum/rum-tracker.js"));
     assert!(bucket_objects.contains_key("meta/cloud_dr_state.json"));
 
-    // 3. GET /api/services/fixtureService/terraform/preview renders the saved service config.
     let preview_svc = platform.json(
         "GET",
         "/api/services/fixtureService/terraform/preview",

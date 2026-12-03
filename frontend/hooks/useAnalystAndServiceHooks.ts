@@ -277,7 +277,6 @@ export function useAnalystLogout(): { logout: () => Promise<void>; isLoggingOut:
         await analystFetch('/api/share/logout', { method: 'POST' }, 10_000)
       }
     } catch {
-      // Swallow — redirect anyway.
     } finally {
       if (typeof window !== 'undefined') {
         window.location.assign('/share-login')

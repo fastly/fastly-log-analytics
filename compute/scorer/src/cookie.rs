@@ -437,8 +437,6 @@ mod tests {
         URL_SAFE_NO_PAD.encode(&envelope)
     }
 
-    // ── quantize_score ──────────────────────────────────────────────────────
-
     #[test]
     fn quantize_buckets() {
         // Pinned values from the Python parametrized test set.
@@ -462,8 +460,6 @@ mod tests {
         // 52.5/5 = 10.5 → bankers-rounds to 10 → *5 = 50
         assert_eq!(quantize_score(52.5), 50);
     }
-
-    // ── pack / unpack ───────────────────────────────────────────────────────
 
     /// Pin the exact little-endian binary wire layout for Cookie Schema v3 so
     /// accidental offset or padding drift fails immediately.
@@ -584,8 +580,6 @@ mod tests {
             Err(CookieError::BadFraming(_))
         ));
     }
-
-    // ── encode / decode round-trip ──────────────────────────────────────────
 
     #[test]
     fn encode_decode_round_trip() {

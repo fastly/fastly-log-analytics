@@ -38,7 +38,6 @@ const origin = { ...range, bucket_minutes: 60, timeseries_metric: "ttlb", timese
   ip_health_limit: 30, sections: ["ip_health", "timeseries"] };
 const performance = { ...range, sections: ["ttl_dist", "waterfall"] };
 const security = { ...range, bucket_seconds: 3600, sections: [...SECURITY_ROLLUP_SECTIONS] };
-// The adapter sends the service's enabled log fields with a summaries read; here every insight field is on.
 const insights = {
   service_id: "example", window_size_hrs: 1, baseline_hours: 1, clamp_end: range.end_time,
   enabled_log_fields: [...new Set(INSIGHT_DEFINITIONS.flatMap((d) => d.required_fields))],
@@ -81,8 +80,6 @@ describe("answerFromRollup", () => {
     const windows = fixtureFiles("window", (e) => e.end <= FIXTURE_START + 3600);
     const parts = await Promise.all(windows.map((f) => decodeRollup(SUMMARY_FIXTURE_BUFFERS[f.key], 300_000)));
     const full = { rollup: mergeRollups(parts.map((p) => p!)), dataFromMs: T0, dataThroughMs: T0 + HOUR, missingRanges: new Map() };
-    // The baseline keeps only the keys the residual computes (INSIGHTS_RESIDUAL.keys); the
-    // detector-input checks below compare against the unnarrowed rollup.
     const kept = { ...full, rollup: mergeRollups(parts.map((p) => p!), INSIGHTS_RESIDUAL.keys) };
     expect(answer).toStrictEqual(insightsBaselineRollup(kept));
     expect([...answer.rollup.fields.keys()].sort()).toEqual(

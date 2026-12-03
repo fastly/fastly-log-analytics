@@ -37,18 +37,6 @@ export default async function RootLayout({
 }: Readonly<{
   children: React.ReactNode;
 }>) {
-  // P-2 (audit): the unconditional <link rel="modulepreload"> for the
-  // 1.4MB Plotly chunk was emitted on every route — including
-  // /share-login (unauthenticated) and /admin/* (no charts). It used
-  // high-priority browser scheduling and wasted ~150KB gzip of
-  // bandwidth + paint contention on those pages. The pathname-gated
-  // <PlotlyPrewarm> / <MapPrewarm> in AppLayout (see needsPlotlyPrewarm
-  // / needsMapPrewarm) already trigger the dynamic import on the
-  // chart-bearing routes that actually render Plotly / MapLibre, so
-  // removing the layout-level preload is a net win: non-chart pages
-  // stop wasting bandwidth, chart pages still fetch the chunk via the
-  // prewarmer (slight ~100-200ms later than the preload-hot path, but
-  // still well before the user-visible chart render).
 
   // Read the sidebar-collapsed cookie server-side so SSR paints the
   // correct width on first render. Without this, the client useState
@@ -67,23 +55,7 @@ export default async function RootLayout({
   const requestHeaders = isStaticExport ? new Headers() : await headers();
   const nonce = requestHeaders.get("x-nonce") ?? undefined;
 
-  // Per-request SSR fetch of /api/bootstrap. Pre-seeds React Query so
-  // useBootstrap (and every hook that reads bootstrap.* via
-  // queryClient.getQueryData) finds data already cached on first
-  // render — the share banner, header badge, etc. land in the
-  // initial HTML paint instead of after the client-side fetch.
-  //
-  // SECURITY: the SSR helper sets X-Remote-Analyst:1 whenever the
-  // inbound request carries the X-Proxied-By-Caddy marker, so the
-  // backend correctly scopes the response to the analyst session
-  // (or returns the anonymous stub) instead of falling back to its
-  // loopback=admin default. See backend/utils/remote_access.py:264
-  // and lib/ssr/bootstrap.ts for the full topology.
-  //
-  // Failure path: helper returns null on any error (network blip,
-  // 5xx, timeout, missing API_PROXY_URL). Layout renders without
-  // HydrationBoundary state and the existing client-side useBootstrap
-  // path takes over unchanged. Never a broken page.
+  // ADR-023: Per-request SSR bootstrap fetch forwards X-Remote-Analyst on Caddy-proxied requests (lib/ssr/upstream.ts) and degrades to null on failure.
   const bootstrap = await fetchBootstrapServerSide();
   let dehydratedState: DehydratedState | null = null;
   const ssrShell = {
@@ -117,14 +89,6 @@ export default async function RootLayout({
   return (
     <html lang="en" suppressHydrationWarning>
       <head>
-        {/* world.topo.json preload + plotly modulepreload both moved out of
-            this root layout. world.topo.json lives in <AppLayout> (emits
-            only on map-using routes /dashboard, /network); plotly chunk
-            loads on-demand via <PlotlyPrewarm> on chart-bearing routes.
-            Removing the always-on global emits saves ~400KB raw / ~150KB
-            gzip of bandwidth on every non-chart page (/share-login,
-            /admin/*, /alerts, /usage, /logs). See P-1 / P-2 in the
-            2026-06-15 audit. */}
         {/* RUM collector script only when the active service has RUM
             enabled — an unconditional emit makes every page load proxy
             /js/rum.js to the backend, which fails (ECONNRESET log spam)

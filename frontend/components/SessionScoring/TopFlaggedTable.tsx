@@ -78,8 +78,6 @@ const COLUMN_LABELS: Record<string, string> = {
   __flag: 'Flag',
 }
 
-// Hidden by default — UA strings are long + L1/L2 are detail rarely needed.
-// Matches the dashboard's "compact by default, opt-in detail" convention.
 const DEFAULT_HIDDEN: Record<string, boolean> = {
   edge_score_l1: false,
   edge_score_l2: false,

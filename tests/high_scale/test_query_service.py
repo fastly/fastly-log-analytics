@@ -339,8 +339,6 @@ def test_bot_component_and_network_bundle_section_attribution() -> None:
     assert net_resp.section_timings[0]["section_id"] == net_client.scopes[0]["section_id"] and net_resp.section_timings[0]["section"] == "network.pop_health"  # fmt: skip
 
 
-# ── Merged from tests/high_scale/test_sessions.py ──
-
 _SESS_START = "2026-09-15T00:00:00Z"
 _SESS_END = "2026-09-16T00:00:00Z"
 
@@ -426,7 +424,6 @@ def test_session_filters_fencing_sorting_paging_and_flags() -> None:
 
 @pytest.mark.no_postgres
 def test_session_ctes_avoid_sibling_select_aliases_for_clickhouse_24_8() -> None:
-    """ClickHouse 24.8 rejects GROUP BY SELECT lists referencing sibling aliases and untyped/mixed if() branches."""
     import re
 
     expected_aliases = {
@@ -965,7 +962,6 @@ def test_performance_dimension_sketches_merge_across_minutes_and_preserve_legacy
     assert len(url_rows) == 2
     assert all(r["latency_sk_v"] and r["latency_sk_w"] for r in url_rows)
 
-    # Simulate ClickHouse quantilesExactWeightedArray(0.5, 0.95, 0.99)(latency_sk_v, latency_sk_w) / 1000.0
     expanded_us: list[float] = []
     for row in url_rows:
         for centroid, weight in zip(row["latency_sk_v"], row["latency_sk_w"], strict=True):
@@ -982,12 +978,10 @@ def test_performance_dimension_sketches_merge_across_minutes_and_preserve_legacy
     assert merged_p99 > 980.0 and legacy_weighted_p99 < 550.0  # proves sketch avoids weighted-avg collapse
     assert merged_p50 <= exact_p50 * 1.05 or abs(merged_p50 - exact_p50) < 500.0
 
-    # Verify ingest_controller writes latency_sk_v / latency_sk_w for performance_dimensions
     table_name, columns = _ORIGIN_COLUMNS["performance_dimensions"]
     assert table_name == "performance_minute_dimensions"
     assert {"latency_sk_v", "latency_sk_w"} <= set(columns)
 
-    # Verify _projection_percentile_rows uses merged sketches with legacy fallback when sumArray(latency_sk_w) == 0
     executed_sql: list[str] = []
 
     class _CaptureClient:
@@ -1076,8 +1070,6 @@ def test_backfill_script_cli_options_and_exit_codes(script, monkeypatch, capsys)
     )
     assert explicit["rebuild_id"] == "abc123"
 
-
-# ── Merged from tests/high_scale/test_network_parity.py ──
 
 _NET_START = datetime(2026, 9, 15, 0, 0, tzinfo=UTC)
 _NET_END = datetime(2026, 9, 15, 1, 0, tzinfo=UTC)
@@ -1524,7 +1516,6 @@ def test_network_health_real_ch_uses_rollups_subminute_sampling_and_fast_shieldi
     req = NetworkHealthRequest(start_time=start_s, end_time=end_s, bucket_seconds=300, top_n=30)
     resp = network_health(svc, req, start_s, end_s)
 
-    # Uniform 20x deterministic line_ordinal sampling across 24h without periodic minute/sub-minute strides.
     assert resp.summary is not None and resp.summary.total_reqs == 2000
     assert resp.heatmap[0].buckets[0].reqs == 2000
     assert resp.cities[0].lat == 37.33 and resp.cities[0].lon == -121.89
@@ -1532,7 +1523,6 @@ def test_network_health_real_ch_uses_rollups_subminute_sampling_and_fast_shieldi
     assert resp.leaderboard[0].p95_rtt_us == pytest.approx((40000.0 * 2500 + 44000.0 * 500) / 3000)
     assert resp.leaderboard[0].p99_rtt_us == pytest.approx((60000.0 * 2500 + 66000.0 * 500) / 3000)
 
-    # Percentiles/c_speed came inline from the heatmap query, not a separate network_minute_dimensions scan.
     assert not client.matching("FROM network_minute_dimensions")
     assert client.matching("sumMap(")
 
@@ -1545,7 +1535,6 @@ def test_network_health_real_ch_uses_rollups_subminute_sampling_and_fast_shieldi
     assert "quantileTDigest(0.5)" in heatmap_sql
     assert "position(custom_fields['cache'], 'HIT') > 0" in heatmap_sql
 
-    # Map avoids per-row Float64 parsing on lat/lon.
     ((map_sql, _),) = client.matching("AS lat")
     assert "anyIf(custom_fields['lat'], custom_fields['lat'] != '') AS lat" in map_sql
 
@@ -1595,8 +1584,6 @@ def test_network_health_real_ch_falls_back_when_network_rollup_empty(monkeypatch
     assert resp.leaderboard[0].p95_rtt_us == 45000.0
     assert resp.leaderboard[0].c_speed_mix == {"fast": 1.0}
 
-
-# ── Merged from tests/high_scale/test_dashboard.py ──
 
 _WINDOW = ("2026-09-15T00:00:00Z", "2026-09-16T00:00:00Z")
 
@@ -1671,9 +1658,6 @@ def _service_with_watermark(client: Any = None, watermark: Any = None) -> HighSc
 def _recording_service() -> tuple[HighScaleService, _RecordingClient]:
     client = _RecordingClient()
     return _service_with_watermark(client=client), client
-
-
-# ── Dashboard Aggregates, Header Metrics & Bundle ────────────────────────────
 
 
 def test_high_scale_dashboard_aggregates_and_extents():
@@ -1964,9 +1948,6 @@ def test_bundle_top_bots_and_section_gating(monkeypatch):
     client.calls.clear()
     bots_only = bundle(service, AggregatesRequest(sections=["bots"]), *_WINDOW)
     assert bots_only["aggregates"] is None and bots_only["top_bots"] is not None and client.calls == []
-
-
-# ── Origin Aggregates & Projections ──────────────────────────────────────────
 
 
 class _OriginClient:
@@ -2297,7 +2278,6 @@ def test_builds_minute_summary_dimension_rows_and_mergeable_sketches():
     (same_sum,) = same_proj.summary_rows
     assert same_sum["latency_sk_w"] == [2] and same_sum["latency_sk_v"][0] == pytest.approx(1000.0, rel=0.01)
 
-    # Invalid timestamps and NaN values are skipped
     bad_proj = build_origin_projection_rows(
         (
             {"timestamp": "invalid", "ottfb": 10},
@@ -2306,8 +2286,6 @@ def test_builds_minute_summary_dimension_rows_and_mergeable_sketches():
     )
     assert bad_proj.summary_rows == () and bad_proj.dimension_rows == ()
 
-
-# ── Insights & Cache Collapse Detail ─────────────────────────────────────────
 
 FINGERPRINT_DETECTIONS = {"botnet_grouping", "repeated_patterns_fp", "impossible_distance"}
 EVERY_CARD = set(DETECTIONS) | FINGERPRINT_DETECTIONS
@@ -2517,7 +2495,6 @@ def test_every_detection_runs_and_query_is_visible_scoped_and_parameterized() ->
             or qkey in {"repeated_patterns_fp", "impossible_distance"}
         )
         lower = "{window_start:DateTime64(3)}" if window_only else "{baseline_start:DateTime64(3)}"
-        # Every raw fact scan is visible-scoped and time-bounded (base scan + optional window-only IN pre-filters).
         fact_scans = sql.split("FROM request_facts")[1:]
         assert fact_scans, (insight_id, qkey)
         for scan in fact_scans:
@@ -2556,7 +2533,6 @@ def test_crawler_disparity_guard_reads_only_window_rows() -> None:
     client = _InsightsClient()
     _run_insights(client)
     sql, _ = client.queries()["crawler_disparity"]
-    # Single scan of base via GROUPING SETS, plus sampled window-only pre-filter guard.
     assert sql.count("FROM base") == 1
     assert "GROUP BY GROUPING SETS" in sql
     assert (
@@ -2642,7 +2618,6 @@ def test_insights_read_fully_matched_baseline_hours_from_the_rollup() -> None:
 
 
 def test_insights_rollup_skips_hours_whose_totals_disagree() -> None:
-    # Baseline hour 100 of ~168 disagrees: the hours before it form the longest matching run.
     client = _RollupInsightsClient(mismatch=100)
     _run_insights(client)
     first = client.queries()["rollup_coverage"][1]["coverage_start"]
@@ -2681,7 +2656,6 @@ def test_insights_detector_telemetry_survives_async_and_worker_boundaries(
 
     from backend.core.request_telemetry import tracker
 
-    # backend.main caches loggers on first use, so a tracker logger an earlier test used would bypass capture_logs.
     monkeypatch.setattr(tracker, "_logger", structlog.get_logger(tracker.__name__))
 
     class Client(_InsightsClient):
@@ -2802,7 +2776,6 @@ def test_partial_insights_results_keep_card_errors_and_refresh_in_background(_in
     forced = insights_endpoint(service, req, None, None, force_refresh=True)
     assert not forced.is_cached and len(client.calls) == 2 * computed_calls
 
-    # Past the partial-result freshness, the error cards are still served at once while one refresh runs.
     skew[0] += 61.0
     client._fail = set()
     expired = insights_endpoint(service, req, None, None)
@@ -2814,7 +2787,6 @@ def test_partial_insights_results_keep_card_errors_and_refresh_in_background(_in
     )
     assert _insight_cards(expired)["latency_regression"]["severity"] == "error"
     _drain_insights_refreshes()
-    # Clean refresh succeeds via one evaluation pass without per-detector fallback.
     expected_total = 3 * computed_calls
     assert len(client.calls) == expected_total
 
@@ -2901,7 +2873,6 @@ def test_background_insights_failures_stay_visible(
     service = HighScaleService(service_id="svc", client=client, cursor_secret=b"s", request_watermark=None)
     req = InsightsRequest(window_size_hrs=24, baseline_hours=168)
 
-    # A scan that fails after the request stopped waiting is raised to the next request, not hidden behind pending.
     client.gate.clear()
     client._fail = {"history"}
     assert _insights_body(insights_endpoint(service, req, None, None))["pending"] is True
@@ -2915,7 +2886,6 @@ def test_background_insights_failures_stay_visible(
     good = _insights_body(insights_endpoint(service, req, None, None))
     assert good["pending"] is False and good["refresh_error"] is None
 
-    # A failing refresh keeps serving the last result and says the refresh failed.
     skew[0] += 301.0
     client._fail = {"history"}
     insights_endpoint(service, req, None, None)
@@ -2945,7 +2915,6 @@ def test_queued_cold_insights_answer_pending_and_start_their_wait_when_the_scan_
     blocker = insights_endpoint(_hs_service(busy), req, None, None)
     assert _insights_body(blocker)["pending"] is True and blocker.insights == []
 
-    # Queued behind the busy scan: every poll answers "pending" at once instead of raising.
     client = _InsightsClient()
     for _ in range(3):
         started = monotonic()
@@ -2988,8 +2957,6 @@ def test_cold_insights_are_not_starved_by_prewarms_or_stale_refreshes(
     while len(evaluator._INSIGHTS_JOBS) < 2:
         sleep(0.01)
 
-    # A page request for a shape nobody has evaluated runs on its own pool, even when its shape's
-    # prewarm is queued behind another prewarm.
     for client in (_InsightsClient(), queued):
         response = insights_endpoint(_hs_service(client), req, None, None)
         assert _insights_body(response)["pending"] is False and set(_insight_cards(response)) == EVERY_CARD
@@ -3048,7 +3015,6 @@ def test_insufficient_history_and_missing_fields_or_pop_coords(monkeypatch: pyte
         "impossible_distance",
     }  # type: ignore[union-attr]
 
-    # Latency fields left off in the log field settings
     from backend.core.catalog import LOG_FIELD_CATALOG
 
     monkeypatch.setattr(
@@ -3061,7 +3027,6 @@ def test_insufficient_history_and_missing_fields_or_pop_coords(monkeypatch: pyte
         assert omitted not in cards_no_lat and omitted not in client_no_lat.queries()
     assert "error_spikes" in cards_no_lat
 
-    # Omitted TLS fingerprint vs JA3 fallback (SSOT via active_log_field_ids)
     with monkeypatch.context() as m:
         m.setattr(
             "backend.config.active_log_field_ids",
@@ -3080,7 +3045,6 @@ def test_insufficient_history_and_missing_fields_or_pop_coords(monkeypatch: pyte
     ja3_queries = client_ja3.queries()
     assert "custom_fields['ja3'] != ''" in ja3_queries[_query_key_for("botnet_grouping", ja3_queries)][0]
 
-    # Impossible distance POP code sanitization and empty POP map
     monkeypatch.setattr(
         "backend.utils.pop_utils.get_pop_lat_lon_map",
         lambda: {"SJC": (37.36, -121.93), "SJC'; DROP TABLE x": (1.0, 2.0)},
@@ -3109,7 +3073,6 @@ def test_insights_failures_masking_asn_and_window_clamping(monkeypatch: pytest.M
     with pytest.raises(RuntimeError, match="unavailable"):
         _run_insights(_InsightsClient(fail={"history"}))
 
-    # Analyst IP masking
     rows = {
         "batch_ip_outlier": [
             {
@@ -3131,7 +3094,6 @@ def test_insights_failures_masking_asn_and_window_clamping(monkeypatch: pytest.M
     masked = _insight_cards(_run_insights(_InsightsClient(rows), mask_ips=True))["request_size_anomaly"]["items"][0]
     assert "203.0.113.77" in json.dumps(plain) and "203.0.113.77" not in json.dumps(masked)
 
-    # ASN ISP resolution
     seen: list[tuple[str, list]] = []
     monkeypatch.setattr(
         "backend.core.fos_client.get_asn_names",
@@ -3157,7 +3119,6 @@ def test_insights_failures_masking_asn_and_window_clamping(monkeypatch: pytest.M
         and asn_card["severity"] == "critical"
     )
 
-    # Clamp bounds & window parameters
     now = datetime.now(UTC)
     client_clamp = _InsightsClient()
     _run_insights(
@@ -3514,7 +3475,6 @@ def test_header_metrics_default_ttl_and_swr_avoids_foreground_queries(monkeypatc
     assert hm_cold["request"]["total_rows"] == 100
     assert calls["count"] == 1
 
-    # Expire only the primary fresh TTL cache while leaving stale cache intact
     monkeypatch.setattr(hs_dashboard, "_FORCE_SWR_IN_TESTS", True)
     hs_dashboard._header_metrics_cache._cache.clear()
 

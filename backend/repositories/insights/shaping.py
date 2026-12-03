@@ -21,7 +21,6 @@ from backend.utils.date_utils import parse_iso_utc
 
 TOP_K_INSIGHT_ITEMS = 15
 
-# ── 1. Shared Token & Regex Constants ────────────────────────────────────────
 
 NEW_PROBES: list[str] = [
     "admin",
@@ -106,9 +105,6 @@ def fingerprint_column(present: Collection[str]) -> str | None:
         if column in present:
             return column
     return None
-
-
-# ── 2. Time Window Clamping, History Hours & Cache Key Construction ──────────
 
 
 def clamp_insight_window(
@@ -203,9 +199,6 @@ def build_insights_cache_key(
         if f_items:
             filter_key_part = ":" + "|".join(f_items)
     return f"{source_name}:{window_hours}:{baseline_hours}:{key_clamp}:{int(mask_ips)}{filter_key_part}"
-
-
-# ── 3. Investigate URL, Severity, Summary & Card Assembly ────────────────────
 
 
 def iso_or_str(val: Any) -> str:
@@ -403,9 +396,6 @@ def shape_insight_card_from_rows(
     )
 
 
-# ── 4. Cache-Collapse Detail Shaping ─────────────────────────────────────────
-
-
 def compute_cache_collapse_rates(
     w_hits: int,
     w_miss: int,
@@ -499,9 +489,6 @@ def shape_cache_collapse_detail(
     if include_has_data:
         payload["has_data"] = bool(w_total + b_total)
     return payload
-
-
-# ── 5. Anomaly Threshold & Top-K Helpers ─────────────────────────────────────
 
 
 def share_exceeded(

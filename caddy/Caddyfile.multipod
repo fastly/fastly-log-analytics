@@ -81,7 +81,6 @@
         }
     }
 
-    # Everything else → Next.js frontend.
     reverse_proxy frontend:3000 {
         header_up X-Forwarded-For {http.request.header.X-Forwarded-For}
         transport http {

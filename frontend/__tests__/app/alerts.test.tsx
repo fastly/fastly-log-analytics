@@ -180,7 +180,6 @@ vi.mock('@/components/SessionScoring/StatusPanel', async (importOriginal) => {
   }
 })
 
-
 vi.mock('@/components/SessionScoring/TopFlaggedTable', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/components/SessionScoring/TopFlaggedTable')>()
   return {
@@ -229,10 +228,6 @@ beforeEach(() => {
   useServiceStore.setState({ activeServiceId: 'test-svc', isInitialized: true })
 })
 
-
-// ============================================================================
-// Merged from alerts.test.tsx
-// ============================================================================
 describe('Alerts & Insights Pages', () => {
   const queryClient = createTestQueryClient({ queries: { staleTime: 0 } })
 

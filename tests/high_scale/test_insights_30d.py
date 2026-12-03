@@ -1,5 +1,3 @@
-"""Tests for 30d insights sampling strides and subquery window sampling."""
-
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta

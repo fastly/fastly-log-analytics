@@ -142,7 +142,6 @@ def _run_log_discovery_cron(
     start_time: str | None = None,
     end_time: str | None = None,
 ) -> None:
-    """Discover new raw .gz files from FOS and register them in the high-scale control plane."""
     del delete_after, end_time
     if _refuse_if_dev_no_crons(service_id, "sync"):
         return
@@ -172,7 +171,6 @@ def _run_log_discovery_cron(
             event={"type": "status", "message": f"{elapsed()} {message}"},
         )
 
-    # ── 1. Discover ───────────────────────────────────────────────────────────
     if sync_enabled or force:
         is_manual = run_id is not None
         start_time, _ = _common.apply_time_range_pinning(
@@ -230,7 +228,6 @@ def _run_log_discovery_cron(
                 logger.exception("[ledger] %s: log discovery failed: %s", service_id, e)
                 return
 
-    # ── 2. Invalidate response caches & publish SSE ───────────────────────────
     from backend.utils.telemetry import should_defer_cron
 
     do_heavy_refresh = (
@@ -252,7 +249,6 @@ def _run_log_discovery_cron(
         )
         publish_fn(service_id, "scheduler")
 
-    # ── 3. Usage log bookkeeping ──────────────────────────────────────────────
     if (sync_enabled or force) and run_id is not None and do_heavy_refresh:
         _progress_status("Updating usage log (Fastly-edge writes, in-process calls, retention purge)...")
 
@@ -293,7 +289,6 @@ def _run_log_discovery_cron(
         if run_id is not None:
             _progress_status(f"usage_log phase: {int((time.time() - _t0) * 1000)}ms")
 
-    # ── 4. Final duration record ──────────────────────────────────────────────
     if sync_enabled or force:
         finalize_fn = _resolve_sync_hook(
             "finalize_cron_duration", _common.finalize_cron_duration, _orig_finalize_cron_duration
@@ -307,8 +302,6 @@ def _run_log_discovery_cron(
         )
     logger.info("⏹️  \x1b[94m[log_discovery]\x1b[0m %s: Log Discovery job finished.", _display)
 
-
-# ── _run_full_sweep (daily catch-net) ────────────────────────────────────────
 
 _FULL_SWEEP_DEFAULT_MAX_FILES = 20_000
 _FULL_SWEEP_DEFAULT_MAX_SECONDS = 900
@@ -373,8 +366,6 @@ def _run_full_sweep(
             run.fail("Full-prefix ledger sweep failed", error_message=str(e))
             logger.exception("[full_sync] %s: ledger sweep failed", service_id)
 
-
-# ── _run_gap_heal (periodic detector → triggers full_sweep) ──────────────────
 
 GAP_HEAL_THROTTLE_HOURS = 4
 

@@ -54,7 +54,6 @@ describe('PatternsView', () => {
     expect(screen.getByText('/noisy')).toBeInTheDocument()
     expect(screen.getByText('/rare')).toBeInTheDocument()
 
-    // Toggle Denoise
     const checkbox = screen.getByLabelText(/Denoise/)
     fireEvent.click(checkbox)
 

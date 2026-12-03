@@ -79,7 +79,6 @@ def _require_bearer_token(authorization: str | None) -> str:
 
 
 def _invalidate_service_credentials(service_id: str) -> None:
-    """Drop in-process FOS client cache for ``service_id``."""
     try:
         from backend.core import fos_client as _db
 
@@ -1213,7 +1212,6 @@ def provision_terraform_export(body: ProvisionConfigRequest):
 
 
 def _require_ngwaf_token(service_id: str, authorization: str | None) -> str:
-    """Resolve and validate a caller-supplied Fastly token for NGWAF operations."""
     from backend.core.vcl_generator import validate_destructive_token
 
     resolved = _require_bearer_token(authorization)

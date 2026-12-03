@@ -148,7 +148,6 @@ def _count_ttl_expired_rows(
     *,
     now: datetime | None = None,
 ) -> int:
-    """Count rows whose ClickHouse TTL column is at or past the table's retention horizon."""
     if not mapped_rows:
         return 0
     ts_idx: int | None = None

@@ -1,5 +1,3 @@
-"""Tests for 7d+ RUM ClickHouse PK range sampling and empty-sample fallback."""
-
 from __future__ import annotations
 
 import re
@@ -139,7 +137,6 @@ def test_rum_analytics_30d_samples_pk_uses_tdigest_and_scales_weights(
     assert model.estimated is True
     assert model.beacon_count == 160
 
-    # Short (< 7d) windows keep exact quantiles and no multi-day PK sampling.
     short_client = _FakeRealCHClient(_handler)
     with patch("backend.repositories.utils.response_shaping.asn.resolve_asn_names_map", return_value={}):
         hs_rum.rum_analytics(_service(short_client, "svc-ch-24h"), "2026-11-26T00:00:00Z", "2026-11-27T00:00:00Z")

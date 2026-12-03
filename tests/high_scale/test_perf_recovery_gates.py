@@ -1,5 +1,3 @@
-"""Performance, bounded-scan, ingest-lag/drain/recovery, and query-latency gates."""
-
 from __future__ import annotations
 
 import gzip
@@ -77,7 +75,6 @@ def _parse_windows(clause: str) -> list[tuple[int, int]]:
 
 
 def test_pr_deterministic_query_work_and_backlog_chunk_bounds() -> None:
-    """PR gate: verify bounded PK scan windows, backlog chunk caps, and recovery capacity math."""
     end = datetime(2026, 11, 27, 12, 0, tzinfo=UTC)
     end_ts = int(end.timestamp())
 
@@ -251,8 +248,6 @@ def _disposable_clickhouse_client() -> Iterator[ClickHouseClient]:
 
 
 class _CountingClickHouseClient:
-    """Forwards calls to ClickHouseClient while recording SQL query count per endpoint."""
-
     def __init__(self, inner: ClickHouseClient) -> None:
         self._inner = inner
         self._http = inner._http
@@ -319,7 +314,6 @@ def _sample_gz_batch(
 
 
 def test_disposable_ingest_lag_drain_recovery_and_query_latency_budgets() -> None:
-    """Disposable PG + CH gate: multi-batch ingest lag, idempotent FOS recovery, and bounded query latency."""
     if os.environ.get("RUN_DISPOSABLE_PERF_RECOVERY_GATE") != "1":
         pytest.skip("set RUN_DISPOSABLE_PERF_RECOVERY_GATE=1 to run the disposable perf/recovery gate")
 
@@ -391,7 +385,6 @@ def test_disposable_ingest_lag_drain_recovery_and_query_latency_budgets() -> Non
             )[0]["n"]
             assert int(row_count) == total_expected
 
-            # Simulate serving-store loss while Postgres manifests + FOS archive remain intact.
             for table in (
                 "request_facts",
                 "request_aggregates",
@@ -444,7 +437,6 @@ def test_disposable_ingest_lag_drain_recovery_and_query_latency_budgets() -> Non
             assert report.errors == ()
             assert report.rows_replayed == total_expected
 
-            # Idempotent re-run with identical rebuild_id produces the exact same row count.
             repeat_report = rebuild_serving_state_from_fos(
                 control,
                 archive,

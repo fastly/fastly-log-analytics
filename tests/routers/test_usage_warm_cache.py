@@ -1,5 +1,3 @@
-"""Warm-cache, bucketing, service-isolation, and invalidation tests for /api/usage."""
-
 from __future__ import annotations
 
 import asyncio
@@ -40,23 +38,19 @@ def test_fastly_api_warm_hit_across_seconds_in_same_minute_and_misses_on_window_
 
     monkeypatch.setattr(fastly_client, "fastly_platform_metrics", fake_metrics)
 
-    # 10:00:05 .. 11:00:05 and 10:00:45 .. 11:00:45 fall in the same minute bucket
-    base_from = 1_760_000_040  # divisible by 60
+    base_from = 1_760_000_040
     base_to = base_from + 3600
     r1 = usage._fastly_api("svc-a", "hour", base_from + 5, base_to + 5, ("requests",), "tok-a")
     r2 = usage._fastly_api("svc-a", "hour", base_from + 45, base_to + 45, ("requests",), "tok-a")
     assert r1 == r2
     assert len(calls) == 1
 
-    # Different minute window must miss
     usage._fastly_api("svc-a", "hour", base_from + 65, base_to + 65, ("requests",), "tok-a")
     assert len(calls) == 2
 
-    # Different entity_id must miss
     usage._fastly_api("svc-b", "hour", base_from + 5, base_to + 5, ("requests",), "tok-a")
     assert len(calls) == 3
 
-    # Different token must miss
     usage._fastly_api("svc-a", "hour", base_from + 5, base_to + 5, ("requests",), "tok-b")
     assert len(calls) == 4
 
@@ -128,7 +122,6 @@ def test_prefill_caches_endpoint_chain_stats_and_edge_ratio_while_reflecting_loc
     assert first.snapshot_interval_minutes == 5
     assert counts == {"version": 0, "endpoint": 0, "condition": 0, "stats": 1, "ch": 1}
 
-    # Warm reload with a local config change must reuse external/CH caches AND reflect local config immediately
     snapshot_interval["value"] = 60
     second = asyncio.run(usage.prefill(source_a))
     assert second.log_period_seconds == 60
@@ -137,7 +130,6 @@ def test_prefill_caches_endpoint_chain_stats_and_edge_ratio_while_reflecting_loc
     assert second.snapshot_interval_minutes == 60
     assert counts == {"version": 0, "endpoint": 0, "condition": 0, "stats": 1, "ch": 1}
 
-    # Different service must not share svc-a's cached stats or edge ratio
     asyncio.run(usage.prefill(source_b))
     assert counts == {"version": 0, "endpoint": 0, "condition": 0, "stats": 2, "ch": 2}
 
@@ -177,31 +169,23 @@ def test_usage_current_storage_warm_hit_service_isolation_time_range_and_invalid
     assert pg_calls == {"storage": 1, "archive": 1, "billing": 1}
     assert r1.archive_bytes == 2000
 
-    # Warm reload 25s later in same minute must hit cache
     r2 = usage.usage_current_storage(start="2026-11-24T10:00:30Z", end="2026-11-24T11:00:30Z", source=src_a)
     assert pg_calls == {"storage": 1, "archive": 1, "billing": 1}
     assert r2.archive_bytes == 2000
     assert r2.is_cached is True
 
-    # Different time window must miss response memo (billing depends on window),
-    # while window-independent 30-day source/archive stats reuse their SWR caches.
     usage.usage_current_storage(start="2026-11-24T09:00:05Z", end="2026-11-24T11:00:05Z", source=src_a)
     assert pg_calls == {"storage": 1, "archive": 1, "billing": 2}
 
-    # Different service must miss
     usage.usage_current_storage(start="2026-11-24T10:00:05Z", end="2026-11-24T11:00:05Z", source=src_b)
     assert pg_calls == {"storage": 2, "archive": 2, "billing": 3}
 
-    # Cache invalidation for svc-a must force recomputation for svc-a only
     invalidate_service_cache("svc-a")
     usage.usage_current_storage(start="2026-11-24T10:00:30Z", end="2026-11-24T11:00:30Z", source=src_a)
     assert pg_calls == {"storage": 3, "archive": 3, "billing": 4}
-    # svc-b stays cached
     usage.usage_current_storage(start="2026-11-24T10:00:30Z", end="2026-11-24T11:00:30Z", source=src_b)
     assert pg_calls == {"storage": 3, "archive": 3, "billing": 4}
 
-    # Authoritative ledger-incomplete billing (DB succeeded, e.g. source_missing or cloud_copy_deletions)
-    # MUST be cached while preserving storage_billing_complete=False verbatim.
     invalidate_service_cache("svc-a")
     billing_complete["value"] = False
     r_inc_1 = usage.usage_current_storage(start="2026-11-24T10:00:05Z", end="2026-11-24T11:00:05Z", source=src_a)
@@ -211,7 +195,6 @@ def test_usage_current_storage_warm_hit_service_isolation_time_range_and_invalid
     assert r_inc_2.is_cached is True
     assert pg_calls == {"storage": 4, "archive": 4, "billing": 5}
 
-    # Transient Postgres unavailability must NOT be cached so the next request retries billing
     class _FailingBillingPG(_FakePG):
         def storage_billing_summary(self, sid: str, start: Any, end: Any, *, minimum_days: int = 30) -> Any:
             pg_calls["billing"] += 1
@@ -253,7 +236,6 @@ def test_usage_operations_and_log_activity_warm_cache_and_invalidation(monkeypat
     assert o1.total_class_a == o2.total_class_a == 10
     assert o2.is_cached is True
 
-    # Different granularity misses
     usage.usage_operations(start="2026-11-24T10:00:40Z", end="2026-11-24T11:00:40Z", by="day", source=src_a)
     assert ops_calls == 2
 
@@ -261,7 +243,6 @@ def test_usage_operations_and_log_activity_warm_cache_and_invalidation(monkeypat
     usage.usage_operations(start="2026-11-24T10:00:40Z", end="2026-11-24T11:00:40Z", by="hour", source=src_a)
     assert ops_calls == 3
 
-    # log-activity
     activity_calls = {"pg": 0, "fastly": 0}
 
     class _FakeActivityPG:
@@ -289,7 +270,6 @@ def test_usage_operations_and_log_activity_warm_cache_and_invalidation(monkeypat
     usage.usage_log_activity(source=src_a, start="2026-11-24T10:00:40Z", end="2026-11-24T11:00:40Z", by="hour")
     assert activity_calls["pg"] == 2
 
-    # Empty log-activity windows must not be cached so newly ingested rows appear immediately
     empty_calls = 0
 
     def fake_empty_then_seeded(src: dict[str, Any], start_str: str, end_str: str, by: str) -> dict[str, Any]:
@@ -330,15 +310,12 @@ def test_usage_rum_breakdown_high_scale_warm_hit_across_seconds_in_same_minute(m
     assert ch_calls == 1
     assert r1.total_beacons == r2.total_beacons == 420
 
-    # Different minute window misses
     usage.usage_rum_breakdown(start="2026-11-24T10:01:05Z", end="2026-11-24T11:01:05Z", by="day", source=src_a)
     assert ch_calls == 2
 
-    # Different service misses
     usage.usage_rum_breakdown(start="2026-11-24T10:00:05Z", end="2026-11-24T11:00:05Z", by="day", source=src_b)
     assert ch_calls == 3
 
-    # Suppress unused import warning check
     assert metadata_db is not None
 
 
@@ -366,11 +343,9 @@ def test_usage_bandwidth_warm_cache_and_invalidation(monkeypatch):
     assert b1.covered_to == 1_795_518_000
     assert b2.is_cached is True
 
-    # Different granularity misses
     usage.usage_bandwidth(start="2026-11-24T10:00:45Z", end="2026-11-24T11:00:45Z", by="day", source=src_a)
     assert bw_calls == 2
 
-    # Different service misses
     usage.usage_bandwidth(start="2026-11-24T10:00:05Z", end="2026-11-24T11:00:05Z", by="hour", source=src_b)
     assert bw_calls == 3
 
@@ -472,8 +447,6 @@ def test_usage_current_storage_runs_independent_postgres_queries_concurrently(mo
     import threading
 
     src = {"name": "svc-par", "service_id": "svc-par", "bucket": "b", "prefix": ""}
-    # Barrier of 4: source_storage_window, archive_storage_summary, storage_billing_summary,
-    # and cloud_copy_deleted_bytes_in_billing_window must all enter concurrently.
     barrier = threading.Barrier(4, timeout=2.0)
 
     class _ConcurrentPG:
@@ -511,7 +484,6 @@ def test_prefill_runs_metadata_fastly_and_edge_ratio_concurrently(monkeypatch):
     import threading
 
     source = svcconfig.config_to_source({"service_id": "svc-par-prefill", "cdn_service_id": "cdn-par"})
-    # Barrier of 4: request_files_per_flush, rum_beacons_by_date, fastly_platform_metrics, edge_ratio CH query.
     barrier = threading.Barrier(4, timeout=2.0)
 
     class _ConcurrentPG:

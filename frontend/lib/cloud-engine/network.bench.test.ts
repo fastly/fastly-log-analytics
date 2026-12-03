@@ -38,7 +38,6 @@ async function generateFiles(): Promise<ArrayBuffer[]> {
     readFileSync(path: string): Uint8Array; rmSync(path: string, options?: { recursive?: boolean; force?: boolean }): void;
     mkdirSync(path: string, options?: { recursive?: boolean }): void;
   };
-  // The Node binding's COPY writes to the real filesystem.
   const scratch = path.resolve(process.cwd(), ".network-bench");
   fs.rmSync(scratch, { recursive: true, force: true });
   fs.mkdirSync(scratch, { recursive: true });
@@ -47,7 +46,6 @@ async function generateFiles(): Promise<ArrayBuffer[]> {
   try {
     for (let f = 0; f < FILES; f++) {
       const name = path.join(scratch, `${f}.parquet`);
-      // u(k): a deterministic uniform [0,1) per row and stream k.
       const u = (k: number) => `((hash(i, ${k}) % 1000003)::DOUBLE / 1000003)`;
       conn.query(`COPY (
         WITH base AS (
@@ -128,7 +126,6 @@ function timed(read: DuckDBReadContext, sink: Timing[]): NonNullable<NetworkQuer
   } as NonNullable<NetworkQueryParams["engine"]>;
 }
 
-// The requests /network issues on load, in the order the serial scan queue runs them.
 const PAGE_REQUESTS: [string, string, NetworkQueryParams][] = [
   ["core", "/api/network-health", { bucket_seconds: 3600, top_n: 30, map_asn: "all",
     sections: ["summary", "leaderboard", "metro_leaderboard", "heatmap", "buckets", "cities", "map_buckets"] }],

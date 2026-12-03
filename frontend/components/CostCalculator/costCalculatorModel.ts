@@ -302,7 +302,6 @@ export interface PricedQuantities {
   totalCost: number
 }
 
-// Single pricing step shared by calculate() and external usage estimators.
 export function priceQuantities(s: CalcState, q: MonthlyQuantities): PricedQuantities {
   const costA = priceFosClassA(q.classAPerMonth, s.rateA)
   const costB = priceFosClassB(q.classBPerMonth, s.rateB * 10)
@@ -343,7 +342,6 @@ export function calculate(s: CalcState): CalcResults {
   )
   const archiveObjectsPerDay = archivePagesPerDay * 3
   const parquetFilesPerMonth = archivePagesPerDay * 30
-  // RUM archive: one artifact per snapshot window of RUM objects, capped by archiveBatchObjects.
   const rumObjectsPerDay = s.rumBeaconsDay * RUM_OBJECTS_PER_BEACON
   const rumPagesPerDay = rumObjectsPerDay > 0
     ? Math.ceil(

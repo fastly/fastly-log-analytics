@@ -54,7 +54,6 @@ describe("computeUsage", () => {
       computeUsage({ from, to }, undefined, fetchBilling),
       computeUsage({ from, to }, undefined, fetchBilling),
     ]);
-    // An open-ended range ends a few ms later on the next request.
     await computeUsage({ from: from + 5, to: to + 5 }, undefined, fetchBilling);
     expect(fetchBilling).toHaveBeenCalledTimes(1);
 

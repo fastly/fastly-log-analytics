@@ -40,7 +40,6 @@ const windows: Window[] = [
     rows: [
       row(70, { tenant: "acme" }),
       row(80, { country: "DE", tenant: "globex", resp_bytes: null }),
-      // Logged late: outside the file's own window.
       row(150, { host: "c.example" }),
     ],
   },
@@ -132,7 +131,6 @@ describe("filtered result cache", () => {
     expect(withoutStats(first)).toEqual(await freshScan(windows.slice(0, 3), range(0, 10)));
     expect(store.size).toBe(3);
 
-    // A new page load: same filter and range, one new file.
     const warm = await selectiveSource(windows, store);
     const query = vi.spyOn(getDuckDBEngine(), "queryParquetPerFile");
     try {
@@ -195,7 +193,6 @@ describe("filtered result cache", () => {
 
   it("clips files that straddle the range and reuses whole-file results only inside it", async () => {
     const store: Store = new Map();
-    // [0:30, 10:00): "a" straddles the start, the rest lie inside.
     const shifted = range(0.5, 10);
     const first = await selectiveSource(windows, store);
     expect(withoutStats(await runDashboard(first, shifted))).toEqual(await freshScan(windows, shifted));
@@ -203,7 +200,6 @@ describe("filtered result cache", () => {
     expect(withoutStats(await runDashboard(second, shifted))).toEqual(await freshScan(windows, shifted));
     expect(second.opened).toEqual(["a"]);
 
-    // [1:30, 10:00): "b" now straddles, so its cached whole-file result is not used.
     const later = range(1.5, 10);
     const third = await selectiveSource(windows, store);
     expect(withoutStats(await runDashboard(third, later))).toEqual(await freshScan(windows, later));
@@ -213,7 +209,6 @@ describe("filtered result cache", () => {
   it("rescans a file whose cached rows run past the range end", async () => {
     const store: Store = new Map();
     await runDashboard(await selectiveSource(windows, store), range(0, 10));
-    // "b" lies inside [0, 2:00) by its window, but logged a row at 2:30.
     const ending = range(0, 2);
     const warm = await selectiveSource(windows, store);
     const result = await runDashboard(warm, ending);

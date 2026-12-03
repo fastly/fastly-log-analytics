@@ -2502,17 +2502,7 @@ pub(super) fn recover(
         planned_upserts.push((crate::ingest::WATERMARK_KEY.to_owned(), Value::Object(wm)));
     }
 
-    // Monotonic, zero-partial-write KV upserts:
-    // - Whenever `rem >= commit + 2*u - 1`, Key 0 attempts `CAS(None)`:
-    //   - If Key 0 was absent (written), remaining calls `>= commit + 2*(u-1)`, so every remaining
-    //     key is mathematically guaranteed to complete without a mid-upsert 503. Optimistic
-    //     `CAS(None)` continues only while `all_absent` holds and stops on the very first 409 so
-    //     at most ONE key in the entire upsert phase can pay a +1 409 cost (preserving strict
-    //     monotonicity of status, front_synced, and cursor seeding across all 3^u states).
-    //   - If Key 0 existed (409 -> 0 KV writes so far), read-only pre-check ALL keys before
-    //     issuing any CAS, guaranteeing 0 partial KV writes on 503 and at most one 409 total.
-    // - When `rem < commit + 2*u - 1`, read-only pre-check of ALL keys runs before the first CAS,
-    //   guaranteeing 0 partial KV writes on 503.
+    // ADR-027: Gate Key 0 CAS(None) on `rem >= commit + 2*u - 1` so all `u` KV upserts complete monotonically with zero partial writes.
     let commit_calls = pending_secret_puts + base_commit_writes;
     let u_count = planned_upserts.len() as u32;
     if context.remaining_calls() < commit_calls + u_count {

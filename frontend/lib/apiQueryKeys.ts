@@ -1,7 +1,5 @@
 import type { FiltersPayload } from "@/types/api";
 
-// ── React Query Key Factory & Cache Seeding ───────────────────────────────────
-
 export const queryKeys = {
   bootstrap: () => ["bootstrap"] as const,
 

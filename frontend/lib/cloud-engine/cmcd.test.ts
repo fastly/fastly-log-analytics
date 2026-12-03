@@ -150,12 +150,10 @@ describe("Feature F24 — CMCD Streaming Media cloud-engine", () => {
       },
     });
     try {
-      // Empty window stops after 1 scan.
       const empty = await queryCmcdAggregates({ engine: counted });
       expect(empty.has_data).toBe(false);
       expect(executed).toHaveLength(1);
 
-      // Minimal window (no cid/bs/bl) skips the breakdown scan -> 2 scans.
       await engine.executeSql(`INSERT INTO requests (scoped_key, ts_ms, cmcd_sid, cmcd_ot)
         VALUES ('native', 1700000100000, 's1', 'v')`);
       executed.length = 0;
@@ -164,7 +162,6 @@ describe("Feature F24 — CMCD Streaming Media cloud-engine", () => {
       expect(minimal.object_type_dist).toEqual([{ object_type: "v", request_count: 1, requests: 1, pct: 100 }]);
       expect(executed).toHaveLength(2);
 
-      // Full window (with cid, bs, bl, country, asn, sf) runs at most 3 scans instead of 8.
       await engine.executeSql(`INSERT INTO requests
         (scoped_key, ts_ms, geo_country, client_asn, as_name, cmcd_sid, cmcd_cid, cmcd_br, cmcd_bl, cmcd_bs, cmcd_mtp, cmcd_ot, cmcd_sf, cmcd_su, ttfb_ms)
         VALUES ('native', 1700000100000, 'US', 15169, 'Google', 's2', 'movie-1', 2000, 3000, false, 5000, 'v', 'h', true, 40),
@@ -818,7 +815,6 @@ describe("Feature F24 — CMCD Streaming Media cloud-engine", () => {
         },
       },
     );
-    // The fresh summary view still names the lost bundle, so its windows answer.
     expect(views).toEqual(["summary", "summary", null]);
     expect(fetched.sort()).toEqual([bundle.key, ...windows.map((w) => w.key)].sort());
     expect(res?.summary.total_requests).toBe(15);
@@ -834,7 +830,6 @@ describe("Feature F24 — CMCD Streaming Media cloud-engine", () => {
     const fresh = file("hour", "processed/summary_bundle/cmcd_summary/open_bundle=01-b.parquet", open, open + 1_500_000);
     const tail = [25, 26].map((m) =>
       file("window", `processed/request/cmcd_summary/window=${m}.parquet`, open + m * 60_000, open + (m + 1) * 60_000));
-    // The per-window listing of the range is over the cap, so only the summary view can answer.
     const windows = Array.from({ length: MAX_CMCD_ROLLUP_FILES + 1 }, (_, i) =>
       file("window", `processed/request/cmcd_summary/window=all-${i}.parquet`, t0 + i * 1_000, t0 + (i + 1) * 1_000));
     const views: (string | null)[] = [];
@@ -988,7 +983,6 @@ describe("Feature F24 — CMCD Streaming Media cloud-engine", () => {
       expect(empty.has_data).toBe(false);
       expect(empty.overview.active_sessions).toBe(0);
 
-      // Even when a real CMCD row has cmcd_br set and cmcd_sid = '', '' must never count as a session.
       await engine.executeSql(`INSERT INTO requests (scoped_key, ts_ms, cmcd_sid, cmcd_ot, cmcd_br, cmcd_bl)
         VALUES ('native', 1700000220000, '', 'v', 2000, 4000),
           ('native', 1700000280000, 'real-sess', 'v', 3000, 5000)`);
@@ -1150,7 +1144,6 @@ describe("Feature F24 — CMCD Streaming Media cloud-engine", () => {
     const t2 = t0 + 600_000;
     const t3 = t0 + 900_000;
 
-    // Raw DuckDB path: traffic at t0 and t2, idle at t1
     const engine = new DuckDBAnalyticalEngine();
     try {
       await engine.executeSql(`INSERT INTO requests
@@ -1173,7 +1166,6 @@ describe("Feature F24 — CMCD Streaming Media cloud-engine", () => {
       await engine.reset();
     }
 
-    // Rollup path: bucket at t0 and t2, idle at t1
     const hllOf = (items: string[]) => {
       const h = new Hll();
       for (const item of items) h.add(item);

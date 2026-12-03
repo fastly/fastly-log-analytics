@@ -66,7 +66,7 @@ def get_ingested_filenames(service_id: str, limit: int | None = None, table_name
     in-memory cache populated on first call and kept in sync by
     ``insert_ingested_files``. Cuts per-tick wall time by ~640 ms on
     services with >1 M ingested_files (1.66 s sync tick → ~1.0 s).
-    Unbounded calls always hit SQLite for ground truth and invalidate the
+    Unbounded calls always hit PostgreSQL for ground truth and invalidate the
     cache.
     """
     cache_key = (service_id, table_name)
@@ -113,8 +113,7 @@ def get_reclaimable_strand_filenames(service_id: str, candidates: set[str], min_
         signal for those, so the reconcile must not delete their raw. They drain via
         the normal 1-day ledger trim instead.
 
-    ``ingested_at`` is stored as SQLite ``datetime('now')`` ("YYYY-MM-DD HH:MM:SS",
-    UTC), so ``min_ingested_at`` must use that same lexicographically-chronological
+    ``ingested_at`` is stored in UTC ``"YYYY-MM-DD HH:MM:SS"`` text format, so ``min_ingested_at`` must use that same lexicographically-chronological
     format. ``candidates`` keeps the scan cheap — the reconcile only passes the
     (small) set of files re-seen in the current LIST.
     """
@@ -123,10 +122,9 @@ def get_reclaimable_strand_filenames(service_id: str, candidates: set[str], min_
     con = get_con(service_id)
     cand = list(candidates)
     out: set[str] = set()
-    # Chunk the IN-list to stay well under SQLite's variable limit (999).
-    step = 900
-    for i in range(0, len(cand), step):
-        part = cand[i : i + step]
+    in_clause_batch_size = 900
+    for i in range(0, len(cand), in_clause_batch_size):
+        part = cand[i : i + in_clause_batch_size]
         placeholders = ",".join("?" * len(part))
         rows = con.execute(
             f"SELECT file_name FROM ingested_files "
@@ -191,7 +189,6 @@ def _query_ingested_files_aggregate(con: Any, service_id: str, table_name: str |
         f"MAX(ingested_at) AS last_ingested FROM ingested_files {where_sql}",
         params,
     ).fetchone()
-    # Order chronologically by extracting the timestamp from the filename
     latest_fn_row = con.execute(
         f"SELECT file_name FROM ingested_files {where_sql} "
         f"ORDER BY {_file_ts_sql('file_name')} DESC, file_name DESC LIMIT 1",
@@ -256,7 +253,7 @@ def get_log_accounting_counts(
     ±2h window into Python and run a per-row regex to extract the emission
     bucket from the filename — ~100K rows × regex/dict ops per render of the
     log-accounting panel. Pushing the bucket extraction and group-by into
-    SQLite returns ~N rows where N is the bucket count (24-72 for a typical
+    PostgreSQL returns ~N rows where N is the bucket count (24-72 for a typical
     window), letting the index do the heavy lifting.
 
     The CASE matches the Python ``_bucket_for_file`` fallback chain: if the
@@ -283,11 +280,9 @@ def get_log_accounting_counts(
     sql_start_space, sql_end_space = sql_start.replace("T", " "), sql_end.replace("T", " ")
     date_pattern_check = " ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'"
 
-    # Optimize fast arm SELECT expression and parameters based on width
     fast_params: tuple[int, ...] = () if width == 10 else (width,)
     fast_bucket_expr = "CAST(file_date AS text)" if width == 10 else "substr(file_name, instr(file_name, 'T') - 10, ?)"
 
-    # Optimize slow arm bucket CASE expression and parameters based on width
     slow_params: tuple[int, ...]
     if width == 10:
         slow_bucket_expr = (
@@ -392,9 +387,8 @@ def list_unbackfilled_fastly_edge_files(
     backfilled. Pass ``None`` for an unbounded scan (rare — admin sweep,
     repair tools).
 
-    The anti-join is done as two queries Python-joined into a set
-    difference (``ingested_files`` and ``usage_log`` are read through
-    separate connections).
+    The anti-join runs as two indexed queries combined via Python set
+    difference.
     idx_ingested_files_source_ingested_at + idx_usage_dedup still serve
     both sides individually.
     """
@@ -412,10 +406,6 @@ def list_unbackfilled_fastly_edge_files(
             (service_id, since),
         ).fetchall()
 
-    # Pull the already-backfilled file names from usage_log.db once and
-    # do the anti-join in Python. The set membership check is O(1) per
-    # row; the SELECT on usage_log uses idx_usage_dedup keyed on
-    # (service_id, function_name, url).
     if not rows:
         return []
 
@@ -425,9 +415,6 @@ def list_unbackfilled_fastly_edge_files(
     try:
         ul_con = _usage_log_db.open_readonly(service_id)
     except Exception:
-        # usage_log.db doesn't exist yet → no rows are backfilled → all
-        # ingested_files qualify. Matches the SQL semantics (NOT EXISTS
-        # against an empty table returns every outer row).
         ul_con = None
     if ul_con is not None:
         # Scope the lookup to the outer rows' names: loading every historical
@@ -527,9 +514,9 @@ def insert_ingested_files(service_id: str, rows: list[tuple[str, int, int | None
                 # Snapshot existing values for rows that already exist, so we can compute
                 # accurate (new - old) deltas for the rollup even when this batch upserts.
                 existing: dict[str, tuple[int | None, int | None]] = {}
-                chunk = 500  # SQLite default expression-tree depth allows ~1000 params
-                for i in range(0, len(file_names), chunk):
-                    batch = file_names[i : i + chunk]
+                in_clause_batch_size = 500
+                for i in range(0, len(file_names), in_clause_batch_size):
+                    batch = file_names[i : i + in_clause_batch_size]
                     placeholders = ",".join(["?"] * len(batch))
                     for r in con.execute(
                         f"SELECT file_name, row_count, file_size_bytes FROM ingested_files "
@@ -539,7 +526,6 @@ def insert_ingested_files(service_id: str, rows: list[tuple[str, int, int | None
                         existing[r["file_name"]] = (r["row_count"], r["file_size_bytes"])
 
                 file_count_delta = rows_delta = bytes_delta = count_with_bytes_delta = 0
-                # Find the file with the maximum chronological timestamp embedded after '.gz'
                 latest_file_name = None
                 max_ts = ""
                 import re
@@ -634,8 +620,7 @@ def insert_ingested_files(service_id: str, rows: list[tuple[str, int, int | None
 def get_log_activity(service_id: str, start_iso: str, end_iso: str, by: str) -> dict:
     """Return time-bucketed log activity (rows + bytes ingested per bucket).
 
-    SQLite has no DATE_TRUNC, so we bucket via SUBSTR on the ISO timestamp.
-    Used by /api/usage/log-activity.
+    Buckets ISO-8601 text timestamps via SUBSTR. Used by /api/usage/log-activity.
     """
     width_map = {"second": 19, "minute": 16, "hour": 13, "day": 10}
     width = width_map.get(by, 13)

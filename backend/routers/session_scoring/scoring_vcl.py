@@ -127,7 +127,7 @@ def _cached_fastly_probe(cache: _BoundedTTLCache, key: str, fn, log_label: str, 
                     fresh = fn()
                     if cache_if(fresh):
                         cache[key] = fresh
-                except Exception:  # pragma: no cover - defensive
+                except Exception:  # pragma: no cover
                     logger.warning("[scoring-status] background %s failed for %s", log_label, key, exc_info=True)
                 finally:
                     with _probe_inflight_guard:
@@ -146,7 +146,7 @@ def _cached_fastly_probe(cache: _BoundedTTLCache, key: str, fn, log_label: str, 
         if val is None:
             try:
                 val = fn()
-            except Exception:  # pragma: no cover - defensive
+            except Exception:  # pragma: no cover
                 logger.warning("[scoring-status] %s failed for %s", log_label, key, exc_info=True)
                 val = None
             if cache_if(val):
@@ -308,7 +308,7 @@ def _scoring_status_from_cfg(service_id: str, cfg: dict) -> dict:
                                     _scoring_pragma_missing_cache.pop(service_id, None)
                                 elif fresh is False:
                                     _scoring_pragma_missing_cache[service_id] = False
-                            except Exception:  # pragma: no cover - defensive
+                            except Exception:  # pragma: no cover
                                 logger.warning(
                                     "[scoring-status] background pragma check failed for %s",
                                     service_id,

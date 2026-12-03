@@ -1,5 +1,3 @@
-"""ClickHouse HTTP boundary, manifest/publication, and high-scale control-plane tests."""
-
 from __future__ import annotations
 
 import asyncio
@@ -416,7 +414,6 @@ def test_internal_ddl_and_insert_and_delete(clients, settings):
     ]
     assert all(form["param_batch_id"] == ["123e4567-e89b-12d3-a456-426614174000"] for form in seen)
     seen.clear()
-    # Before the rollup schema is installed, retry cleanup must still succeed on request_facts alone.
     rollup_installed[0] = False
     client.delete_batch_rows("request_facts", "123e4567-e89b-12d3-a456-426614174000")
     assert [form["query"] for form in seen] == [
@@ -1368,9 +1365,6 @@ def test_schema_ddl_postgres_manifest_and_validation(monkeypatch):
     pool2.close.assert_called_once()
 
 
-# ── Merged from tests/core/test_high_scale_postgres_control.py ──
-
-
 def _fake_store() -> tuple[PostgresControlPlane, MagicMock, MagicMock]:
     pool, connection = MagicMock(), MagicMock()
     pool.connection.return_value.__enter__.return_value = connection
@@ -1778,9 +1772,6 @@ def test_postgres_control_plane_end_to_end() -> None:
             pool.close()
 
 
-# ── Merged from tests/core/test_high_scale_sections.py ──
-
-
 def test_sections_propagation_queue_wait_persistence_and_nesting(monkeypatch) -> None:
     trace = HighScaleSections("service-test", "security")
     token = current_attribution.set(Attribution(kind="admin", request_id="request-test"))
@@ -1863,17 +1854,14 @@ def test_sections_propagation_queue_wait_persistence_and_nesting(monkeypatch) ->
 def test_rewrite_publication_fence_skips_cf_literal_rewrite_on_console_wrapper_and_star_subqueries(
     settings, monkeypatch
 ) -> None:
-    """Do not rewrite custom_fields[...] to `_cf_*` on SQL Console wrapper or SELECT * CTEs/subqueries."""
     c = ch.ClickHouseClient(settings, transport=httpx.MockTransport(lambda _r: response([])))
     try:
         c._enable_cf_rewrite_in_tests = True
         monkeypatch.setattr(c, "_get_pending_batches", lambda _sid: {"request": ("bid-pending-1",)})
 
-        # Direct internal single-table fact query still rewrites custom_fields['pop'] -> `_cf_pop`:
         direct_sql = "SELECT custom_fields['pop'] FROM request_facts WHERE service_id = {service_id:String}"
         assert "`_cf_pop`" in c.rewrite_publication_fence(direct_sql, {"service_id": "svc_alpha"})
 
-        # SQL Console wrapper and SELECT * / t.* CTEs/subqueries never rewrite custom_fields[...] to `_cf_*`:
         for console_or_star_sql in (
             "SELECT * FROM (\nSELECT url, custom_fields['pop'], custom_fields['status'] FROM request_facts\n) LIMIT 51",
             "WITH q AS (SELECT * FROM request_facts) SELECT q.url, q.custom_fields['pop'] FROM q WHERE q.custom_fields['status'] = '200'",
@@ -1894,7 +1882,6 @@ def test_rewrite_publication_fence_skips_cf_literal_rewrite_on_console_wrapper_a
         assert "custom_fields['pop']" in out_no_cf
         assert "batch_id NOT IN ('bid-pending-1')" in out_no_cf
 
-        # Regex string literals containing '.*' must not trip star-subquery guard and block _cf_* rewrite:
         regex_literal_sql = (
             "SELECT 'impossible_distance' AS _q, formatRow('JSONEachRow', *) AS _r FROM ("
             "WITH base AS (SELECT custom_fields['ja4'] AS ja4 FROM request_facts WHERE service_id = {service_id:String}) "

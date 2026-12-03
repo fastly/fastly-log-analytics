@@ -316,7 +316,6 @@ impl Fake {
         }
         Ok(())
     }
-    /// Records the current execution's calls and cache ops under `kind`.
     pub(super) fn sent_to_worker(&self) {
         self.worker_sent.set(self.worker_sent.get() + 1);
         if !self.in_worker.get() {

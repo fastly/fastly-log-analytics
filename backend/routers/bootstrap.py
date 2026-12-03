@@ -36,18 +36,13 @@ router = APIRouter(prefix="/api", tags=["bootstrap"], responses=DEFAULT_ERROR_RE
 bootstrap_router = router
 
 # Single-flight + short-TTL cache for the loopback ADMIN bootstrap path.
-# The admin branch runs ~6 SQLite reads against the per-service metadata.db
-# that the sync cron concurrently writes; under a reload storm those reads
-# stack behind SQLite's 30s busy_timeout and bootstrap wall time balloons to
-# 100s+ (prod outage 2026-06-23). Coalescing concurrent identical admin
-# bootstraps into ONE computation, plus a short TTL, caps the blast radius.
+# The admin branch fans out across PostgreSQL metadata and ClickHouse status
+# queries; coalescing concurrent identical admin bootstraps into one computation
+# with a short TTL prevents reload bursts from stacking redundant queries.
 #
 # ONLY the loopback admin path is cached. Analyst / anonymous (remote)
 # callers are never cached: their payload is per-session (scoped services,
-# email/name) AND they skip every contended
-# admin-only section, so they're already cheap and must not share an
-# admin-shaped body. Keyed by active service_id — the loopback admin is a
-# single identity.
+# email/name) and must never share an admin-shaped body.
 _BOOTSTRAP_CACHE_TTL_S = 10.0
 _bootstrap_cache: BoundedTTLCache = BoundedTTLCache(maxsize=128, ttl_seconds=_BOOTSTRAP_CACHE_TTL_S)
 _bootstrap_inflight: dict[str, asyncio.Future] = {}
@@ -85,7 +80,7 @@ _HIGH_SCALE_CAPABILITIES = {
 
 def _startup_stub_response(request: Request) -> BootstrapResponse:
     """Minimal response served while the per-service background warm-up
-    (``backend.main._background_startup``) is still draining.
+    (``backend.core.lifespan._background_startup``) is still draining.
 
     Fields that depend on that warm-up (the real ``services`` list, per-service
     ``schema``/``settings``, anything sourced from ClickHouse/PostgreSQL) are withheld
@@ -250,15 +245,12 @@ def _bootstrap_sync(
 
     services = timer.call("get_enriched_services", lambda: get_enriched_services(service_id))
 
-    # Analyst path: filter services to those scoped on the invite.
     if analyst_session is not None:
         allowed = set(analyst_session.service_ids or [])
         services = [s for s in services if s.get("service_id") in allowed]
         if service_id not in allowed:
-            # Reset active id to the first allowed service (if any).
             service_id = next((s.get("service_id") for s in services), None)
 
-    # Validate the provided service_id exists; if not, fallback to the first one
     valid_active_id = service_id
     if service_id and not any(s.get("service_id") == service_id for s in services):
         valid_active_id = services[0].get("service_id") if services else None
@@ -423,7 +415,6 @@ def _bootstrap_sync(
             or {}
         )
 
-        # Get RUM and REQUEST metrics directly from cached_status!
         rum_payload = cached_status.get("rum")
         request_payload = cached_status.get("request")
 
@@ -535,7 +526,6 @@ def _bootstrap_sync(
             "latest_log_at": latest,
         }
 
-        # Store in service-level cache
         _header_badge_cache[valid_active_id] = (
             header_badge_payload,
             log_extents_payload,
@@ -781,7 +771,6 @@ def _bootstrap_sync(
 
 
 def _resolve_schema_for_source(request: Request, source: dict, *, stats: bool = True) -> list[dict]:
-    """Resolve schema for ``source`` from cached status or the log-fields catalog."""
     from backend import config as svcconfig
 
     cached_status = svcconfig.get_status(source["name"])
@@ -925,9 +914,6 @@ def insight_availability(
         result.append({**d, "available": available, "missing_fields": missing_fields if not available else None})
     unavailable = [i for i in result if not i["available"]]
     return {"insights": result, "unavailable": unavailable, "available": True}
-
-
-# ── Debug & telemetry endpoints (folded from backend.routers.debug) ─────────
 
 
 def _require_debug_admin(request: Request) -> None:

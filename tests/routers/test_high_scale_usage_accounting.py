@@ -1,5 +1,3 @@
-"""Unit tests for High-Scale log-accounting and usage/current-storage queries."""
-
 from __future__ import annotations
 
 import threading
@@ -8,8 +6,6 @@ from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
-
-# ── 1. Admin log-accounting ──────────────────────────────────────────────────
 
 
 def test_log_accounting_caches_are_swr_and_registered():
@@ -198,9 +194,6 @@ def test_log_accounting_degrades_on_fastly_401_and_raises_502_on_other_errors(mo
     assert exc_info.value.status_code == 502
 
 
-# ── 2. Postgres storage_billing_summary split branch & covering indexes ──────
-
-
 def test_storage_billing_summary_splits_updated_branch_to_bound_to_start_utc():
     from backend.high_scale.postgres_control.control_plane import (
         _CONCURRENT_BILLING_INDEXES,
@@ -254,14 +247,10 @@ def test_storage_billing_summary_splits_updated_branch_to_bound_to_start_utc():
     assert "AND archive_expired_at > %s AND created_at <= %s" in arc_sql
     assert "AND created_at IS NULL AND archive_expired_at > %s" in arc_sql
 
-    # Verify Branch 3a bounds updated_at / archive_expired_at to start_utc (not min_cutoff)
     assert start in src_params
     assert min_cutoff in src_params
     assert start in arc_params
     assert min_cutoff in arc_params
-
-
-# ── 3. Usage current-storage rolling SWR cache + prewarm ─────────────────────
 
 
 def test_usage_current_storage_rolling_swr_cache_and_invalidation(monkeypatch):
@@ -319,7 +308,6 @@ def test_usage_current_storage_rolling_swr_cache_and_invalidation(monkeypatch):
     assert r1.live_billed_gb_hours == 1.0
     assert billing_calls == 1
 
-    # Rolling window shifted by 1 minute (different minute bucket in ResponseMemo) still hits rolling SWR cache
     s2 = (now - timedelta(hours=24) + timedelta(seconds=65)).strftime("%Y-%m-%dT%H:%M:00Z")
     e2 = (now + timedelta(seconds=65)).strftime("%Y-%m-%dT%H:%M:00Z")
     r2 = usage.usage_current_storage(start=s2, end=e2, source=src)
@@ -327,7 +315,6 @@ def test_usage_current_storage_rolling_swr_cache_and_invalidation(monkeypatch):
     assert r2.is_cached is True
     assert billing_calls == 1
 
-    # After fresh TTL expires, serve stale immediately and refresh in background
     time.sleep(0.08)
     t0 = time.monotonic()
     r3 = usage.usage_current_storage(start=s2, end=e2, source=src)
@@ -345,7 +332,6 @@ def test_usage_current_storage_rolling_swr_cache_and_invalidation(monkeypatch):
         time.sleep(0.01)
     assert r4.live_billed_gb_hours == 2.0
 
-    # invalidate_service_cache clears rolling cache for svc-roll
     invalidate_service_cache("svc-roll")
     assert len(short_swr) == 0
 
@@ -365,9 +351,6 @@ def test_prewarm_usage_storage_warms_and_swallows_errors():
     call_kw = mock_storage.call_args.kwargs
     assert call_kw["source"] == {"name": "svc-u1", "service_id": "svc-u1", "bucket": "b"}
     assert call_kw["start"] and call_kw["end"]
-
-
-# ── 4. Lifespan startup prewarm ──────────────────────────────────────────────
 
 
 def test_initialize_service_runs_all_four_prewarms_concurrently():

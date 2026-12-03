@@ -14,11 +14,8 @@ RUN wget -qO /tmp/falco.tar.gz "https://github.com/ysugimoto/falco/archive/refs/
     && rm -rf "/tmp/falco-${FALCO_VERSION}" \
     && falco --version
 
-# --- Build Stage ---
-# python:3.13-slim-bookworm
 FROM python:3.13-slim-bookworm@sha256:281d39ff02e3b389401586134ff9e6572954687822a58055ec07a60ded4e0b7f AS builder
 
-# Install build dependencies
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     ca-certificates \
@@ -28,7 +25,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 RUN python -m pip install --no-cache-dir --upgrade pip==26.2.2
 
-# Install uv (pinned by OCI index digest)
 COPY --from=ghcr.io/astral-sh/uv:0.6.14@sha256:3362a526af7eca2fcd8604e6a07e873fb6e4286d8837cb753503558ce1213664 /uv /uvx /bin/
 
 WORKDIR /app
@@ -39,7 +35,6 @@ WORKDIR /app
 ENV UV_LINK_MODE=copy
 ENV UV_HTTP_TIMEOUT=300
 
-# Copy dependency files first
 COPY pyproject.toml uv.lock ./
 
 # Install dependencies into a virtual environment
@@ -103,11 +98,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     fastly compute build --auto-yes \
     && cp pkg/session-scorer.tar.gz /session-scorer.tar.gz
 
-# --- Production Stage ---
-# python:3.13-slim-bookworm
 FROM python:3.13-slim-bookworm@sha256:281d39ff02e3b389401586134ff9e6572954687822a58055ec07a60ded4e0b7f AS runner
 
-# Set environment variables
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     FLA_PRODUCTION=1 \
@@ -116,7 +108,6 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /app
 
-# Install runtime dependencies (curl for healthcheck, libjemalloc2 for memory management).
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
@@ -135,14 +126,12 @@ RUN python -m pip uninstall -y pip
 # harmless-but-noisy "cannot be preloaded: ignored" on arm64. bookworm ships jemalloc 5.3.
 RUN LD_PRELOAD=libjemalloc.so.2 python3 -c "print('jemalloc preload OK')"
 
-# Falco binary copied from builder stage (no tar or download tools needed at runtime)
 COPY --from=falco-builder /usr/local/bin/falco /usr/local/bin/falco
 
 # Create a non-root runtime user so a foothold in the FastAPI process
-# can't write outside its mounts. UID/GID 1000 matches the host owner
-# of `/mnt/app-data/{configs,data}` on the GCE VM — bumping
-# these requires `chown -R 1000:1000 /mnt/app-data/*` on the host
-# OR the container hits "Permission denied" on every write.
+# can't write outside its mounts. UID/GID 1000 matches standard host
+# bind-mount ownership for configs/data — changing it requires matching
+# host directory ownership or writes fail with Permission denied.
 # Keep --create-home so tools expecting $HOME (/home/app) work cleanly.
 RUN groupadd --gid 1000 app \
  && useradd  --uid 1000 --gid 1000 --create-home --shell /sbin/nologin app
@@ -154,7 +143,6 @@ RUN groupadd --gid 1000 app \
 RUN mkdir -p /app/configs /app/data /app/compute/scorer \
  && chown -R app:app /app
 
-# Copy the virtual environment from the builder
 COPY --from=builder --chown=app:app /app/.venv /app/.venv
 
 # Copy static assets, configuration, and helper scripts first.
@@ -167,7 +155,6 @@ COPY --chown=app:app scripts/dev/verify_observability.py scripts/dev/
 COPY --chown=app:app compute/scorer/matrix.default.json ./compute/scorer/matrix.default.json
 COPY --from=scorer-builder --chown=app:app /session-scorer.tar.gz ./compute/scorer/pkg/session-scorer.tar.gz
 
-# Copy shared catalogs and backend application source
 COPY --chown=app:app catalog_data/ ./catalog_data/
 COPY --chown=app:app backend/ ./backend/
 
@@ -180,12 +167,9 @@ ENV LD_PRELOAD=libjemalloc.so.2 \
 
 USER app
 
-# Default container healthcheck
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
     CMD curl -f http://localhost:8000/api/health || exit 1
 
-# Expose the backend port
 EXPOSE 8000
 
-# Run the application
 CMD ["uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8000"]

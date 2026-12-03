@@ -224,7 +224,6 @@ describe("owned browser backend initialization", () => {
 });
 
 describe("DuckDB module URL", () => {
-  // A blob: module URL made in the engine worker fails to fetch from its nested DuckDB worker on the live https origin, hanging instantiate.
   it("instantiates from the same-origin versioned module URL, never a Cache Storage blob: copy", async () => {
     const open = vi.fn();
     vi.stubGlobal("self", { location: { origin: "https://flp.test" } });

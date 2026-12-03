@@ -34,8 +34,6 @@ from backend.high_scale.archive.manifests import (
     event_digest,
 )
 
-# ── Archive-only rebuild of ClickHouse visibility (folded from backend.high_scale.replay) ──
-
 
 @dataclass(frozen=True)
 class ReplayResult:

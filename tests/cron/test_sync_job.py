@@ -1,5 +1,3 @@
-"""Consolidated tests for High-Scale log discovery, full sweep, gap heal, and ledger sweep cron jobs."""
-
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
@@ -59,9 +57,6 @@ def stub_sync_env(monkeypatch, stub_source, stub_cron_envelope):
     return stub_cron_envelope
 
 
-# ── discover_prefix & _is_batch_due ──────────────────────────────────────────
-
-
 def test_discover_prefix_delegates_to_high_scale_prefix(monkeypatch):
     calls = []
     monkeypatch.setattr(
@@ -85,9 +80,6 @@ def test_is_batch_due_checks_latest_log_age(monkeypatch):
 
     monkeypatch.setattr("backend.config.get_status", lambda sid: None)
     assert _is_batch_due("svc-1", {"log_period": 10}) is False
-
-
-# ── _run_log_discovery_cron ──────────────────────────────────────────────────
 
 
 def test_log_discovery_refuses_when_dev_no_crons(monkeypatch):
@@ -169,9 +161,6 @@ def test_log_discovery_records_error_when_discover_prefix_raises(monkeypatch, st
     assert "FOS 503" in kwargs["error_message"]
 
 
-# ── _run_full_sweep ──────────────────────────────────────────────────────────
-
-
 def test_full_sweep_refuses_when_dev_no_crons(monkeypatch):
     monkeypatch.setenv("FLA_DEV_NO_CRONS", "1")
     get_src = MagicMock()
@@ -208,9 +197,6 @@ def test_full_sweep_logs_error_on_exception(monkeypatch, stub_sync_env):
     assert args[3] == "error"
     assert kwargs["summary"] == "Full-prefix ledger sweep failed"
     assert "S3 timeout" in kwargs["error_message"]
-
-
-# ── _run_gap_heal ────────────────────────────────────────────────────────────
 
 
 @pytest.mark.parametrize(
@@ -272,7 +258,6 @@ def test_gap_heal_triggers_full_sweep_and_throttles_subsequent_runs(monkeypatch,
     assert args[3] == "warning"
     assert "triggering full_sweep" in kwargs["summary"]
 
-    # Second run within throttle window should warn without triggering _run_full_sweep
     sweep.reset_mock()
     stub_sync_env["log"].reset_mock()
     _run_gap_heal.__wrapped__("svc-1")
@@ -280,9 +265,6 @@ def test_gap_heal_triggers_full_sweep_and_throttles_subsequent_runs(monkeypatch,
     args, kwargs = stub_sync_env["log"].call_args
     assert args[3] == "warning"
     assert "throttled" in kwargs["summary"]
-
-
-# ── _run_ledger_sweep & sweep_ledger_once ────────────────────────────────────
 
 
 def test_sweep_ledger_once_aggregates_request_domain(monkeypatch, stub_source):
@@ -338,9 +320,6 @@ def test_run_ledger_sweep_records_summary(monkeypatch, stub_sync_env):
     assert args[3] == "success"
     assert "reclaimed=2 redispatched=2 discovered=5" in kwargs["summary"]
     assert kwargs["files_downloaded"] == 5
-
-
-# ── Scheduler registration of ingest-class jobs ─────────────────────────────
 
 
 def test_scheduler_sync_jobs_registers_high_scale_ingest_jobs(monkeypatch):

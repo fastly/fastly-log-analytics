@@ -1,5 +1,3 @@
-"""TDD regression tests for Group B Cloud vs High-Scale parity fixes."""
-
 from __future__ import annotations
 
 from datetime import UTC, datetime
@@ -24,8 +22,6 @@ pytestmark = pytest.mark.no_postgres
 
 
 class _PredicateClient:
-    """In-memory SQLite-free recording ClickHouse fake returning configurable rows."""
-
     def __init__(self, handler=None) -> None:
         self.calls: list[tuple[str, dict[str, Any] | None]] = []
         self._handler = handler
@@ -77,10 +73,8 @@ def test_dashboard_half_open_window_excludes_exact_end_everywhere() -> None:
         end.isoformat(),
     )
     assert res.total_rows == 5
-    # Exact-end fact query (event_timestamp = {end_exact}) must not run or inflate counts.
     assert not any("end_exact" in (p or {}) for _, p in client.calls)
 
-    # Filtered path & metric != requests must use strict `< {end_upper}` (half-open [start, end)).
     client.calls.clear()
     hs_dashboard.dashboard_aggregates(
         svc,
@@ -257,12 +251,10 @@ def test_cmcd_half_open_window_and_direct_request_filters() -> None:
         False,
     )
     assert res["has_data"] is True
-    # 6h at 300s step with [start, end) half-open bounds is 72 buckets, not 73.
     assert len(res["sessions_ts"]) == 72
     probe_sql = calls[0][0]
     assert "event_timestamp < {end:DateTime64(3)}" in probe_sql
     assert "event_timestamp <= {end:DateTime64(3)}" not in probe_sql
-    # Request-level filters query request_facts directly without broken request_event_id subquery.
     assert "FROM request_facts" in probe_sql
     assert "request_event_id IN (SELECT event_id" not in probe_sql
 
@@ -312,7 +304,6 @@ def test_rum_half_open_bounds_and_percent_decoding() -> None:
 
     svc = _service(_PredicateClient(_handle))
     res = hs_rum.rum_analytics(svc, "2026-10-23T16:00:00Z", "2026-10-23T18:00:00Z")
-    # 2h at 1h buckets in [16:00, 18:00) -> 2 buckets (16:00, 17:00), not 3.
     assert res["trends"]["timestamps"] == ["2026-10-23T16:00:00+00:00", "2026-10-23T17:00:00+00:00"]
     for sql in calls:
         assert "event_timestamp < {end:DateTime64(3, 'UTC')}" in sql

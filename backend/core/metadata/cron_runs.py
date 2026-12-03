@@ -134,8 +134,7 @@ def start_cron_run(service_id: str, task: str) -> int:
     def _write() -> int:
         # Reap orphans based on heartbeat.
         # Any cron_runs row that is 'running' but has no active lease is an
-        # orphan. Idempotent under concurrent callers (SQLite same-thread;
-        # Postgres multi-pod): a second UPDATE hitting the same rows after
+        # orphan. Idempotent under concurrent callers (safe across concurrent Postgres pods): a second UPDATE hitting the same rows after
         # the first already flipped them just matches zero rows.
         con.execute(
             """UPDATE cron_runs SET status = 'error',
@@ -164,15 +163,7 @@ def start_cron_run(service_id: str, task: str) -> int:
             (service_id, task, now),
         )
 
-        # Acquire the lease atomically. idx_job_runs_running_lease (a unique
-        # index on (service_id, job_name) WHERE status='running') is the
-        # conflict target — ON CONFLICT DO NOTHING means at most one of any
-        # number of concurrent callers gets rowcount=1; everyone else gets
-        # rowcount=0 and must back off. This replaces a check-then-insert
-        # (SELECT count, then INSERT) that only stayed race-free because a
-        # single SQLite writer connection serializes both statements inside
-        # one transaction — a guarantee autocommit-mode Postgres does NOT
-        # give multiple pods racing the same (service_id, task).
+        # ADR-024: Acquire cron lease atomically via partial unique index ON CONFLICT DO NOTHING across autocommit pods
         lease_ttl_s = 60
         lease_cur = con.execute(
             "INSERT INTO job_runs (service_id, job_name, started_at, heartbeat_at, lease_ttl_s, status) "
@@ -856,7 +847,7 @@ def get_cron_runs(
     since_id: int | None = None,
     with_total: bool = True,
 ) -> tuple[int, list[dict]]:
-    """Paginated cron run history. Used by repositories/cron.py.
+    """Paginated cron run history. Used by repositories/assets.py and routers/bootstrap.py.
 
     ``since_id`` enables delta polling: when provided, rows are returned only
     if ``id > since_id`` OR ``status = 'running'``. The ``status = 'running'``
@@ -901,7 +892,7 @@ def get_cron_runs(
         total_row = con.execute(f"SELECT count(*) AS n FROM cron_runs {where_sql}", params).fetchone()
         total = int(total_row["n"]) if total_row else 0
     else:
-        total = None  # filled in after rows are fetched
+        total = None
 
     valid_sort_cols = {"started_at", "duration_s", "task", "status"}
     sort_col_safe = sort_col if sort_col in valid_sort_cols else "started_at"
@@ -943,7 +934,7 @@ def latest_cron_per_task(service_id: str, exclude_error_messages: tuple[str, ...
     boot-reap sentinel ``"Process interrupted by server restart"`` here, so a
     cron the deploy restarted mid-run isn't reported as an environment fault —
     matching the identical exclusion the deep-health degraded check already
-    applies in ``backend/main.py`` (see its comment on boot-reap rows being
+    applies in ``backend/routers/root_system.py`` (see its comment on boot-reap rows being
     lifecycle artifacts, not failing crons). Default callers are unaffected.
     """
     con = get_con(service_id)
@@ -1000,15 +991,15 @@ def adaptive_stale_minutes(
     """Widen (never narrow) ``default_minutes`` to this service's own
     p95 gap between non-empty ingests, so a low-traffic service's organic
     quiet periods don't trip ``/api/health``'s staleness probe. See
-    ``backend.main.health_check``.
+    ``backend.routers.root_system.health_check``.
 
     Takes an already-open connection (rather than self-fetching via
     ``get_con(service_id)`` like most of this module) because its only
     caller, ``health_check``, already has one open for the same service —
     and reusing it, rather than a second ``get_con`` call, is what lets a
-    test double the caller injects (e.g. an in-memory sqlite fixture) also
-    cover this query, instead of silently falling through to the real
-    per-service DB.
+    test double the caller injects also
+    cover this query, instead of silently falling through to the shared
+    Postgres metadata pool.
 
     Computed from the gaps between consecutive successful ``sync`` runs with
     ``files_downloaded > 0 OR rows_ingested > 0`` in ``cron_runs``. Falls

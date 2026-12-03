@@ -67,7 +67,6 @@ export function clsInitScript(): void {
     })
     obs.observe({ type: 'layout-shift', buffered: true })
   } catch {
-    // layout-shift observer unsupported in this browser
   }
 }
 
@@ -96,7 +95,6 @@ export async function measureWarmPaintAndCls(
           if (entries.length > 0) lcp = entries[entries.length - 1].startTime
         }).observe({ type: 'largest-contentful-paint', buffered: true })
       } catch {
-        // ignore if unsupported
       }
       setTimeout(() => resolve({ fcp, lcp, cls: Number(window.__clsScore ?? 0) }), waitMs)
     })

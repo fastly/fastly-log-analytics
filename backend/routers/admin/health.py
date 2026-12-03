@@ -48,10 +48,6 @@ _db: Any = _db_mod
 logger = logging.getLogger(__name__)
 
 
-# ---------------------------------------------------------------------------
-# System-metrics sampler (folded from backend.system_metrics_sampler)
-# ---------------------------------------------------------------------------
-
 _CACHE_TTL_SECONDS = 10.0
 _cache: BoundedTTLCache = BoundedTTLCache(maxsize=256, ttl_seconds=_CACHE_TTL_SECONDS)
 _HEALTH_SNAPSHOT_CACHE: BoundedTTLCache = BoundedTTLCache(maxsize=16, ttl_seconds=10.0)
@@ -175,8 +171,6 @@ _CacheRegistry.register("routers.admin.health._locks", _locks)
 @router.get("/admin/health-snapshot", response_model=HealthSnapshotResponse)
 def health_snapshot(probe_fos: bool = False) -> dict[str, Any]:
     """One-shot health snapshot for the admin page system health card."""
-    import shutil
-
     use_cache = "PYTEST_CURRENT_TEST" not in os.environ
     cache_key = bool(probe_fos)
     if use_cache:
@@ -185,8 +179,27 @@ def health_snapshot(probe_fos: bool = False) -> dict[str, Any]:
             return dict(cached)
 
     out: dict[str, Any] = {}
+    _collect_host_load_and_vcpus(out)
+    out["memory"] = _collect_linux_memory_stats()
+    _collect_disk_mount_usage(out)
+    out["in_flight_runs"] = _collect_in_flight_cron_runs()
+    _collect_cron_failures_and_scheduler_liveness(out)
 
-    # ── Load + uptime ─────────────────────────────────────────────────
+    from backend.config import config_lock_degraded
+
+    out["config_lock_degraded"] = config_lock_degraded()
+    out["observability"] = _collect_observability_mode()
+    out["config_backup"] = _collect_config_backup_freshness()
+    if probe_fos:
+        out["fos"] = _probe_fos_reachability_by_service()
+    _collect_clickhouse_and_high_scale_health(out)
+
+    if use_cache:
+        _HEALTH_SNAPSHOT_CACHE.set(cache_key, dict(out))
+    return out
+
+
+def _collect_host_load_and_vcpus(out: dict[str, Any]) -> None:
     try:
         load1, load5, load15 = os.getloadavg()
         out["load"] = {"avg_1m": round(load1, 2), "avg_5m": round(load5, 2), "avg_15m": round(load15, 2)}
@@ -200,7 +213,8 @@ def health_snapshot(probe_fos: bool = False) -> dict[str, Any]:
     except Exception:
         out["vcpus"] = None
 
-    # ── Memory (Linux /proc/meminfo) ─────────────────────────────────
+
+def _collect_linux_memory_stats() -> dict[str, Any] | None:
     try:
         meminfo: dict[str, int] = {}
         with open("/proc/meminfo") as f:
@@ -208,18 +222,21 @@ def health_snapshot(probe_fos: bool = False) -> dict[str, Any]:
                 k, _, rest = line.partition(":")
                 v = rest.strip().split()
                 if v and v[0].isdigit():
-                    meminfo[k.strip()] = int(v[0]) * 1024  # kB → bytes
+                    meminfo[k.strip()] = int(v[0]) * 1024
         total = meminfo.get("MemTotal", 0)
         avail = meminfo.get("MemAvailable", 0)
-        out["memory"] = {
+        return {
             "total_mb": round(total / 1024 / 1024),
             "available_mb": round(avail / 1024 / 1024),
             "used_pct": round((1 - avail / total) * 100, 1) if total else None,
         }
     except Exception:
-        out["memory"] = None
+        return None
 
-    # ── Data-mount disk usage ────────────────────────────────────────
+
+def _collect_disk_mount_usage(out: dict[str, Any]) -> None:
+    import shutil
+
     for path, label in (("/app/data", "data_mount"), ("/", "root_disk")):
         try:
             d = shutil.disk_usage(path)
@@ -232,7 +249,8 @@ def health_snapshot(probe_fos: bool = False) -> dict[str, Any]:
         except Exception:
             out[label] = None
 
-    # ── In-flight cron runs ──────────────────────────────────────────
+
+def _collect_in_flight_cron_runs() -> list[dict[str, Any]]:
     try:
         from backend.cron.scheduler import list_active_runs
 
@@ -252,11 +270,12 @@ def health_snapshot(probe_fos: bool = False) -> dict[str, Any]:
                     "started_at": started_at,
                 }
             )
-        out["in_flight_runs"] = in_flight
+        return in_flight
     except Exception:
-        out["in_flight_runs"] = []
+        return []
 
-    # ── Recent cron failures & scheduler liveness ───────────────────
+
+def _collect_cron_failures_and_scheduler_liveness(out: dict[str, Any]) -> None:
     latest_run_ts: str | None = None
     try:
         from backend import config as _svcconfig
@@ -315,23 +334,21 @@ def health_snapshot(probe_fos: bool = False) -> dict[str, Any]:
     except Exception:
         out["scheduler"] = None
 
-    from backend.config import config_lock_degraded
 
-    out["config_lock_degraded"] = config_lock_degraded()
-
-    # ── Effective observability mode ─────────────────────────────────
+def _collect_observability_mode() -> dict[str, Any] | None:
     try:
         from backend.core.request_telemetry import effective_exporter
         from backend.utils.telemetry import effective_format
 
-        out["observability"] = {
+        return {
             "log_format": effective_format(),
             "otel_exporter": effective_exporter(),
         }
     except Exception:
-        out["observability"] = None
+        return None
 
-    # ── Config-backup freshness (ADR-13 §2.1) ────────────────────────
+
+def _collect_config_backup_freshness() -> dict[str, Any] | None:
     try:
         import json as _json
 
@@ -356,28 +373,29 @@ def health_snapshot(probe_fos: bool = False) -> dict[str, Any]:
                 backup = {"last_backup_at": last_at, "age_s": age_s, "source": raw.get("remote")}
             except Exception:
                 backup = {"last_backup_at": None, "age_s": None, "source": None}
-        out["config_backup"] = backup
+        return backup
     except Exception:
-        out["config_backup"] = None
+        return None
 
-    # ── FOS reachability probe (opt-in) ──────────────────────────────
-    if probe_fos:
-        try:
-            from backend import config as _svcconfig
 
-            fos_out: dict[str, Any] = {}
-            for cfg in _svcconfig.list_configs():
-                sid = str(cfg.get("service_id") or cfg.get("name") or "")
-                try:
-                    src = _svcconfig.config_to_source(cfg)
-                    fos_out[sid] = _db.fos_reachable(src)
-                except Exception as e:
-                    fos_out[sid] = {"reachable": False, "error": redact_error_text(e)[:200]}
-            out["fos"] = fos_out
-        except Exception:
-            out["fos"] = None
+def _probe_fos_reachability_by_service() -> dict[str, Any] | None:
+    try:
+        from backend import config as _svcconfig
 
-    # ── ClickHouse health probe & disk guard ─────────────────────────
+        fos_out: dict[str, Any] = {}
+        for cfg in _svcconfig.list_configs():
+            sid = str(cfg.get("service_id") or cfg.get("name") or "")
+            try:
+                src = _svcconfig.config_to_source(cfg)
+                fos_out[sid] = _db.fos_reachable(src)
+            except Exception as e:
+                fos_out[sid] = {"reachable": False, "error": redact_error_text(e)[:200]}
+        return fos_out
+    except Exception:
+        return None
+
+
+def _collect_clickhouse_and_high_scale_health(out: dict[str, Any]) -> None:
     try:
         from dataclasses import asdict
 
@@ -409,10 +427,6 @@ def health_snapshot(probe_fos: bool = False) -> dict[str, Any]:
         out["high_scale"] = {"disk": disk_snapshot_payload(), "topology": topology, "clickhouse": ch_health}
     except Exception:
         logger.warning("health snapshot: high-scale block failed", exc_info=True)
-
-    if use_cache:
-        _HEALTH_SNAPSHOT_CACHE.set(cache_key, dict(out))
-    return out
 
 
 @router.get(

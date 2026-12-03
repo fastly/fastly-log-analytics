@@ -391,9 +391,6 @@ def require_high_scale(ctx: RequestContext) -> HighScaleService:
     return ctx.high_scale
 
 
-# ── Section-selector validation ───────────────────────────────────────────────
-
-
 def expand_sections(
     sections: Collection[str] | None,
     valid: frozenset[str],

@@ -1,5 +1,3 @@
-"""Regression tests for insights, prewarmer, RUM, and network ClickHouse queries."""
-
 from __future__ import annotations
 
 import inspect

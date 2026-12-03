@@ -507,7 +507,6 @@ def test_worker_loop_runs_archive_flushes_with_configured_interval_and_isolates_
     )
     results = loop.run_once()
     assert len(results) == 3
-    # All 3 domains attempted with configured interval=60 despite rum_vitals error
     assert flush_calls == [
         ("svc-a", "request", 60),
         ("svc-a", "rum_vitals", 60),
@@ -536,7 +535,6 @@ def test_worker_loop_runs_publication_reaper_without_deletion_sweeper_and_avoids
     assert reaper.maybe_reap.call_args_list == [(("svc-a",),), (("svc-b",),)]
     assert "high-scale publication reaper failed" in caplog.text
 
-    # When a service's deletion sweeper already owns a publication_reaper, run_once must not invoke it a second time.
     reaper_shared = MagicMock()
     sweeper_with_reaper = MagicMock(_publication_reaper=reaper_shared)
     loop_with_sweeper = HighScaleWorkerLoop(

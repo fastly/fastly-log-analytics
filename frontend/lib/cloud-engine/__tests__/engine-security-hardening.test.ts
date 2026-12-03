@@ -54,7 +54,6 @@ describe('Engine security hardening — durable opaque Cloud session tokens', ()
       expect(ls.size).toBe(1)
       expect(openSessionToken(token)?.ip).toBe('198.51.100.77')
 
-      // Forged plain JSON
       const forged = Buffer.from(
         JSON.stringify({
           ip: '198.51.100.99',
@@ -68,7 +67,6 @@ describe('Engine security hardening — durable opaque Cloud session tokens', ()
       expect(openSessionToken(forged)).toBeNull()
       expect(openSessionToken(`fls_${forged}`)).toBeNull()
 
-      // Key rotation / wipe invalidates existing tokens
       clearCloudSessionKeys()
       expect(ls.size).toBe(0)
       expect(openSessionToken(token)).toBeNull()

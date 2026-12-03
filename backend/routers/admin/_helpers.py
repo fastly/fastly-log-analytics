@@ -99,8 +99,6 @@ def _validated_admin_cdn_url(cdn_url: str | None) -> str | None:
 
 
 class _QueueFile:
-    """File-like wrapper around a queue.Queue for streaming ZIP generation."""
-
     def __init__(self, q: queue.Queue[bytes | None]) -> None:
         self.q = q
         self.offset = 0
@@ -164,7 +162,6 @@ def _fetch_file_to_zip(
     zf: zipfile.ZipFile,
     caller: str,
 ) -> bool:
-    """Fetch a single S3 key into the zip via CDN with fallback to direct FOS."""
     import time as _t
     import urllib.parse
     import urllib.request

@@ -21,7 +21,6 @@ describe('MSW unhandled-request policy', () => {
       (err: unknown) => err,
     )
     expect(error).toBeInstanceOf(TypeError)
-    // A passed-through request would fail with a socket/DNS error code.
     expect(((error as TypeError).cause as { code?: string } | undefined)?.code).toBeUndefined()
   })
 

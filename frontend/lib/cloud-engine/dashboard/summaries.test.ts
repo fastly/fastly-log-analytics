@@ -114,13 +114,11 @@ async function run(
   return { result, files: source.log.files };
 }
 
-/** A raw listing page as a server that omits inline summaries returns it. */
 function withoutInlineSummaries(body: unknown): unknown {
   const { summary_files: _omitted, ...page } = body as Record<string, unknown>;
   return page;
 }
 
-/** Summary answers equal raw answers, except the documented approximations. */
 function expectMatchesRaw(summary: DashboardResult, raw: DashboardResult) {
   expect(summary.totalRequests).toBe(raw.totalRequests);
   expect(summary.hasBytes).toBe(raw.hasBytes);
@@ -130,7 +128,6 @@ function expectMatchesRaw(summary: DashboardResult, raw: DashboardResult) {
     const card = summary.cards[field];
     const exact = raw.cards[field];
     if (!card.approximate) {
-      // `all` feeds the map, so its order carries no meaning.
       const sorted = (c: typeof card) => ({
         ...c,
         all: c.all?.toSorted((x, y) =>
@@ -142,9 +139,7 @@ function expectMatchesRaw(summary: DashboardResult, raw: DashboardResult) {
     }
     approximate.push(field);
     expect(card.total, field).toBe(exact.total);
-    // Kept values may miss counts a source cut: lower bounds, never more.
     expect(card.top[0].count, field).toBeLessThanOrEqual(exact.top[0].count);
-    // No count is low by more than the rows left outside every kept list.
     const slack = card.unattributed ?? NaN;
     expect(slack, field).toBeGreaterThanOrEqual(0);
     expect(slack, field).toBeLessThanOrEqual(card.total);
@@ -347,7 +342,6 @@ describe("summary readers", () => {
     expect(all.summaries[0].covers).toHaveLength(8);
     expect(all.raw).toEqual([]);
 
-    // Hour 09's early bundle covers three windows; its late window is listed too.
     const early = pick("hour", (e) => e.start === HOUR_09 && Boolean(e.early));
     const late = pick("window", (e) => e.start === HOUR_09 + 2700);
     const hour = planSummaries(
@@ -361,7 +355,6 @@ describe("summary readers", () => {
       RAW.filter((f) => Date.parse(f.start) < HOUR_09 * 1000).map((f) => f.key),
     );
 
-    // Without its late window the early bundle proves nothing; all of hour 09 reads raw.
     const missing = planSummaries(
       RAW,
       early,
@@ -370,7 +363,6 @@ describe("summary readers", () => {
     );
     expect(missing.summaries).toEqual([]);
 
-    // Compacted hours (including multi-pass compacts) match their hour and day bundles by row count.
     const compact08: ManifestFile = {
       key: "svc/processed/request/year=2027/month=01/day=15/hour=08/catalog1/67833a44755110bf1c8a9d63cf1b51f33610f7fb58e7657d76f83685ce42fc01/compact=1800000000-1800002700-c2-n800-027f2a0d05906a11.parquet",
       start: "2027-01-15T08:00:00Z",
@@ -494,7 +486,6 @@ describe("summary readers", () => {
       );
       expect(plan.raw.filter((f) => Date.parse(f.start) >= from)).toEqual([]);
     }
-    // A window neither listed nor in the bundle's set keeps the bundle out.
     const missing = planSummaries(RAW, [openFile, windows09[3]], from, to);
     expect(missing.summaries.map((s) => s.file.key)).toEqual([windows09[3].key]);
     expect(
@@ -542,7 +533,6 @@ describe("summary readers", () => {
         "timestamp",
       ]);
       const timestamps = Array.from(columns.get("timestamp") ?? []);
-      // A row without a timestamp is not a request, so its IP is not sketched.
       Array.from(columns.get("ip") ?? []).forEach((ip, i) => {
         if (typeof ip === "string" && timestamps[i] != null) hll.add(ip);
       });
@@ -617,7 +607,6 @@ describe("summary readers", () => {
         { id: "region_tag", type: "string" },
       ]),
     ).toBeNull();
-    // A v2 summary falls back to raw.
     expect(
       await decodeSummary(write("2"), t, t + 3_600_000, custom),
     ).toBeNull();
@@ -630,7 +619,6 @@ describe("summary readers", () => {
       HOUR_09 * 1000,
       (HOUR_09 + 3600) * 1000,
     );
-    // Four of its 800 rows have a null timestamp, which is not a request.
     expect(decoded?.rollup.totalRequests).toBe(796);
     expect(decoded?.ipSketch).toBeInstanceOf(Hll);
     expect(
@@ -921,7 +909,6 @@ describe("summary readers", () => {
       classifySummaryAgainstFilters(day, [f("exclude", "url", droppedUrl)]),
     ).toBe("partial");
 
-    // edgeOnly classification: mixed edge/non-edge is "partial", all-edge is "all", all-shield is "none".
     expect(classifySummaryAgainstFilters(h08, [], true)).toBe("partial");
     const allEdgeSummary = {
       ...h09,
@@ -962,7 +949,6 @@ describe("summary readers", () => {
       [page(hourBundles)],
     );
 
-    // 1. Initial unfiltered load fetches only the two hour bundles.
     const initial = await runDashboard(source, { from, to });
     expect(initial.stats).toMatchObject({ listed: 2, fetched: 2, cached: 0 });
     expect(source.log.files).toHaveLength(2);
@@ -972,7 +958,6 @@ describe("summary readers", () => {
       return runDashboard(rawSource, { from, to, filters });
     };
 
-    // 2. 0%-match filter across both hours: prunes both cached hour bundles with 0 raw fetches.
     const noneFilters: DashboardFilter[] = [
       { mode: "include", field: "country", value: "FR" },
     ];
@@ -989,7 +974,6 @@ describe("summary readers", () => {
     expect(source.log.files).toHaveLength(2);
     expectMatchesRaw(noneResult, await runRawFiltered(noneFilters));
 
-    // 3. 100%-match filter across both hours: merges both cached hour bundles with 0 raw fetches.
     const allFilters: DashboardFilter[] = [
       { mode: "exclude", field: "country", value: "FR" },
     ];
@@ -1002,8 +986,6 @@ describe("summary readers", () => {
     expect(source.log.files).toHaveLength(2);
     expectMatchesRaw(allResult, await runRawFiltered(allFilters));
 
-    // 4. Filter that matches 100% of hour 09 ("all") and partial in hour 08:
-    // merges hour 09 from its cached bundle and fetches only hour 08's 4 raw windows.
     const excludePFilters: DashboardFilter[] = [
       { mode: "exclude", field: "url", value: "/p/*" },
     ];
@@ -1022,8 +1004,6 @@ describe("summary readers", () => {
     ).toBe(true);
     expectMatchesRaw(excludePResult, await runRawFiltered(excludePFilters));
 
-    // 5. Subsequent filter on hour 08 (`/p/0`) prunes hour 09 from its cached bundle ("none")
-    // and answers hour 08 from its 4 raw windows already ingested in DuckDB (0 new fetches).
     const includeP0Filters: DashboardFilter[] = [
       { mode: "include", field: "url", value: "/p/0" },
     ];
@@ -1061,7 +1041,6 @@ describe("summary readers", () => {
 
     const source = fixtureSource([page(RAW)], BUFFERS);
 
-    // Warm the hour bundles (2h range) and the day bundle (24h range).
     await runDashboard(source, {
       from: "2027-01-15T08:00:00Z",
       to: "2027-01-15T10:00:00Z",
@@ -1174,7 +1153,6 @@ describe("pivot slices", () => {
     const windows = pick("window");
     const fromWindows = await coldFiltered(windows, filters);
     expect(fromWindows.files.every((k) => k.includes("/summary="))).toBe(true);
-    // Windows are summarized whole, so even approximate cards are exact.
     expect(expectMatchesRaw(fromWindows.result, await rawFiltered(filters))).toEqual(
       [],
     );
@@ -1192,7 +1170,6 @@ describe("pivot slices", () => {
 
   it("narrows by other filters within a slice, and reads raw when the slice only partly matches them", async () => {
     const hours = pick("hour", (e) => !e.early);
-    // Every 404 row is `GET`, so the slice matches the method filter whole.
     const whole = [status("404"), { field: "method", value: "GET", mode: "include" } as const];
     const sliced = await coldFiltered(hours, whole);
     expect(sliced.files.every((k) => k.includes("hour_bundle="))).toBe(true);
@@ -1220,7 +1197,6 @@ describe("pivot slices", () => {
     expect(ok).not.toBe("none");
     const cut = { ...decoded, slices: new Map([["status", { ...pivot, truncated: true }]]) };
     expect(resolveSummaryFromSlices(cut, [status("200")])).toBeNull();
-    // As if the 304 rows had no status: includes still answer, excludes keep them.
     const values = new Map(pivot.values);
     values.delete("304");
     const nulls = { ...decoded, slices: new Map([["status", { ...pivot, values }]]) };
@@ -1441,8 +1417,6 @@ describe("pivot slices", () => {
   });
 
   it("fetches the summaries of a filtered run and of an open hour's compacts in parallel", async () => {
-    // Under load an hour is many small window summaries; a serial fetch chain
-    // costs a round trip each.
     const overlapping = <S extends { fetchFile: (key: string, ...a: never[]) => Promise<unknown> }>(
       source: S,
       watched: (key: string) => boolean = () => true,
@@ -1490,7 +1464,6 @@ describe("pivot slices", () => {
     const exact = await runDashboard(fixtureSource([page(raw)], buffers), { from, to });
     clearDashboardMemo();
     const source = fixtureSource([page(raw)], buffers, { json: [], files: [] }, [page(summaries)]);
-    // The compact's two summaries are read before any other file.
     const unfiltered = overlapping(source, (key) => names.some((n) => key.includes(`summary=${n}`)));
     const cold = await runDashboard(source, { from, to });
     expect(source.log.files.filter((k) => !k.includes("summary"))).not.toContain(compact.key);
@@ -1536,7 +1509,6 @@ describe("custom cards", () => {
   });
 
   it("drops underscore fields, which summaries never carry", () => {
-    // The dashboard sends the `_bot_name` card; one unsummarized field sends every summary to raw.
     const ids = customCards(
       ["tenant", "_bot_name", "_ngwaf_bot_name"].map((id) => ({
         id,
@@ -1838,7 +1810,6 @@ describe("projected dashboard summaries", () => {
   it("reports no cached bytes for a cold filtered run that downloads projected summaries", async () => {
     const from = "2027-01-15T08:00:00Z";
     const to = "2027-01-15T10:00:00Z";
-    // Hour 08 has no summaries, so its raw windows are fetched and progress is reported.
     const windows = pick("window", (e) => e.key.includes("/hour=09/"));
     const source = projectingSource(fixtureSource([page(RAW)], BUFFERS, { json: [], files: [] }, [page(windows)]), BUFFERS);
     const reports: { cachedBytes: number; downloadedBytes: number }[] = [];
@@ -1883,7 +1854,6 @@ describe("projected dashboard summaries", () => {
         editSummaryRows(BUFFERS[file.key], (existing) => {
           const sample = existing.find((r) => r.bundle === "slice_fields") ?? templateRow;
           const extra: Record<string, unknown>[] = [];
-          // 26 CARD_FIELDS * 4,100 unique values * 2 bundles = >213k entries before bounding.
           for (const field of stringFields) {
             for (let i = 0; i < 4100; i++) {
               extra.push({
@@ -1965,7 +1935,7 @@ describe("projected dashboard summaries", () => {
     const tailLiveWindow: ManifestFile = {
       key: `${hourDir}window=1795224000-1795224120-aaa-n50.parquet`,
       start: "2026-11-21T01:20:00Z",
-      end: "2026-11-21T01:22:00Z", // crosses toMs (01:21:00Z)
+      end: "2026-11-21T01:22:00Z",
       size: 4_000,
       rows: 50,
     };
@@ -1993,7 +1963,6 @@ describe("projected dashboard summaries", () => {
       rows: 100,
       kind: "window",
     };
-    // Window summary corresponding to the still-live uncompacted tail window!
     const tailLiveWinSummary: ManifestFile = {
       key: `${sumDir}summary=1795224000-1795224120-aaa-n50.parquet`,
       start: "2026-11-21T01:20:00Z",
@@ -2016,8 +1985,6 @@ describe("projected dashboard summaries", () => {
   });
 
   it("answers an open hour's compacts and bundled windows from its open_bundle while late windows keep their own summaries", () => {
-    // Live shape under ingest: the bundle holds the hour's compacts and two windows
-    // without listed summaries; three later windows ending at the same slot have their own.
     const fromMs = Date.parse("2026-11-22T18:00:00Z");
     const toMs = Date.parse("2026-11-22T18:57:00Z");
     const hourDir = "processed/request/year=2026/month=11/day=22/hour=18/";
@@ -2054,7 +2021,6 @@ describe("projected dashboard summaries", () => {
     expect(plan.summaries.find((use) => use.file === openBundle)?.covers.map((file) => file.key).sort())
       .toEqual([...compacts, ...bundled].map((file) => file.key).sort());
 
-    // One more row than the bundle names: its holdings are not proven, so the hour reads raw.
     const short = planSummaries([...compacts, ...bundled, ...late], [
       { ...openBundle, key: openBundle.key.replace("-n550-", "-n549-") }, ...lateSummaries,
     ], fromMs, toMs);
@@ -2153,7 +2119,6 @@ describe("projected dashboard summaries", () => {
       [...tier1Summaries, ...tier2Summaries].map((s) => s.key).sort(),
     );
 
-    // Row count mismatch on tier-2 fails closed: tier-2 stays in raw while tier-1 is still claimed.
     const mismatch = planCompactsFromWindows(
       [straddling, tier1, tier2],
       summaries.slice(0, -1),
@@ -2167,7 +2132,6 @@ describe("projected dashboard summaries", () => {
       tier1Summaries.map((s) => s.key).sort(),
     );
 
-    // An overlapping live raw window inside [17:18, 17:42) fails closed for tier-2.
     const overlappingWin: ManifestFile = {
       key: `${hourDir}window=${mkEpoch(20)}-${mkEpoch(22)}-live-n5.parquet`,
       start: mkTime(20),
@@ -2185,7 +2149,6 @@ describe("projected dashboard summaries", () => {
       [straddling.key, tier2.key, overlappingWin.key].sort(),
     );
 
-    // An unused window summary straddling the cluster boundary fails closed for tier-2.
     const straddlingWinSummary: ManifestFile = {
       key: `${sumDir}summary=${mkEpoch(17)}-${mkEpoch(20)}-straddle-n1.parquet`,
       start: mkTime(17),
@@ -2216,7 +2179,7 @@ describe("projected dashboard summaries", () => {
     const earlyCompact: ManifestFile = {
       key: `${hourDir}compact=1795222800-1795223160-c3-n300-11223344.parquet`,
       start: "2026-11-21T01:00:00Z",
-      end: "2026-11-21T01:06:00Z", // crosses fromMs (01:05:00Z), marking hour=01 partial
+      end: "2026-11-21T01:06:00Z",
       size: 10_000,
       rows: 300,
       sources: 3,
@@ -2232,7 +2195,7 @@ describe("projected dashboard summaries", () => {
     const tailLiveWindow: ManifestFile = {
       key: `${hourDir}window=1795224000-1795224120-aaa-n50.parquet`,
       start: "2026-11-21T01:20:00Z",
-      end: "2026-11-21T01:22:00Z", // crosses toMs (01:21:00Z)
+      end: "2026-11-21T01:22:00Z",
       size: 4_000,
       rows: 50,
     };
@@ -2282,7 +2245,6 @@ describe("projected dashboard summaries", () => {
       [openBundle.key, newerWin1.key, newerWin2.key].sort(),
     );
 
-    // Partial overlap between a window summary and open_bundle fails closed.
     const partialOverlapWin: ManifestFile = {
       key: `${sumDir}summary=1795223580-1795223700-ov-n100.parquet`,
       start: "2026-11-21T01:13:00Z",

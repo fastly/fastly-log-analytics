@@ -30,14 +30,12 @@ export async function provisionNative(page: Page) {
   const origin = new URL(page.url()).origin;
   const req = page.context().request;
 
-  // 1. Read-only token is rejected by native Rust token validation
   const roRes = await req.post("/api/provision/services", {
     headers: { origin },
     data: { token: "fixture-read-only" },
   });
   expect(roRes.status()).toBe(403);
 
-  // 2. Valid fixture token lists VCL services in customer account
   const listRes = await req.post("/api/provision/services", {
     headers: { origin },
     data: { token: "fixture-token" },
@@ -48,7 +46,6 @@ export async function provisionNative(page: Page) {
   };
   expect(services.some((s) => s.id === "fixtureService")).toBe(true);
 
-  // 3. Preview generated log format with CMCD v2 HTTP headers
   const catRes = await req.get("/api/log-fields/catalog");
   expect(catRes.status()).toBe(200);
   const { default_config } = (await catRes.json()) as {
@@ -72,7 +69,6 @@ export async function provisionNative(page: Page) {
   expect(previewBody.format).toContain("cmcd_sid");
   expect(previewBody.format_length).toBeGreaterThan(0);
 
-  // 4. Execute provisioning job and step to completion
   const execRes = await req.post("/api/provision/execute", {
     headers: { origin },
     data: {
@@ -97,11 +93,9 @@ export async function provisionNative(page: Page) {
   };
   await stepJobToCompletion(page, origin, execBody.job.id);
 
-  // 5. Verify /admin renders the provisioned service state cleanly
   await page.reload();
   await expect(page.getByTestId("admin-overview-root")).toBeVisible();
 
-  // 6. Validate custom field and patch sample_rate + custom_fields, then dry-run reconcile
   const customField = {
     name: "browser_fixture_value",
     label: "Browser Fixture Value",
@@ -158,7 +152,6 @@ export async function provisionNative(page: Page) {
   const recJob = (await reconcileRes.json()) as { job: { id: string } };
   await stepJobToCompletion(page, origin, recJob.job.id);
 
-  // 7. Teardown service and verify token never leaked into browser storage
   const preTeardown = await req.get("/api/admin/services/fixtureService");
   const preTdBody = (await preTeardown.json()) as { generation: string };
   const tdRes = await req.post("/api/provision/teardown", {

@@ -133,7 +133,6 @@ function DeleteDataDialogBody({ service, open, onOpenChange, onComplete }: Delet
   )
 }
 
-
 interface TeardownDialogProps {
   service: ServiceConfig | null
   open: boolean
@@ -249,7 +248,6 @@ function TeardownDialogBody({ service, open, onOpenChange, onComplete }: Teardow
             </AlertDescription>
           </Alert>
 
-          {/* What to Remove Questionnaire - Only shown if RUM is enabled */}
           {service.rum_enabled && (
             <div className="space-y-4">
               <div className="flex items-center gap-2 mb-1">
@@ -294,7 +292,6 @@ function TeardownDialogBody({ service, open, onOpenChange, onComplete }: Teardow
             </div>
           )}
 
-          {/* Resource Removal Options */}
           <div className="space-y-4">
             <div className="flex items-center gap-2 mb-1">
               <Trash2 className="h-4 w-4 text-muted-foreground" />

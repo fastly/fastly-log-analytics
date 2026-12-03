@@ -194,9 +194,6 @@ class ServingWatermark:
             raise ValueError("watermark coverage end precedes coverage start")
 
 
-# ── Verified archive publication against an injected object store ──
-
-
 class ObjectStore(Protocol):
     def put(self, key: str, payload: bytes) -> None: ...
     def get(self, key: str) -> bytes: ...
@@ -740,8 +737,6 @@ def _parquet_safe_value(value: Any) -> Any:
         return {key: _parquet_safe_value(value[key]) for key in sorted(value)} if value else None
     return value
 
-
-# ── Folded from backend/high_scale/publication.py ────────────────────────────
 
 IDENTITY_FIELDS = (
     "service_id",

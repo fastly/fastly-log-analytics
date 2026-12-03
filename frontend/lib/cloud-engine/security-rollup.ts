@@ -60,9 +60,7 @@ const TLS = "tls_ciphers_sha";
 const REF_STEM = "_ref_stem";
 /** The `all_fields` values the sections read; others are skipped while decoding. */
 const FIELDS = new Set([TLS, "conn_requests", "p_type", "is_ipv6", "ua", REF_STEM]);
-/** The `all_fields_ip` sketches the sections read. */
 const SKETCH_FIELDS = new Set([TLS, REF_STEM]);
-// Bounds of the raw scans these sections mirror (`executeSecurityAggregates`).
 const WELLKNOWN_UA_CANDIDATES = 5000;
 const WELLKNOWN_UA_MATCHES = 500;
 const BOT_EFFICIENCY_UA_LIMIT = 2000;
@@ -118,7 +116,6 @@ export const SECURITY_TLS_SUMMARY_SPEC = defineSummarySpec({
   },
 });
 
-/** Exact summary groups and columns each /security section reads. */
 const SECTION_READS: Record<SecuritySectionName, { groups: string[]; columns: string[] }> = {
   tls_fingerprints: { groups: ["all_fields", "all_fields_ip", "field_totals"], columns: ["count", "ip_sketch"] },
   fingerprint_coverage: { groups: ["overview", "all_fields", "field_totals"], columns: ["requests", "count"] },
@@ -353,7 +350,6 @@ export function clearSecurityRollupCache(): void {
   decoded.clear();
 }
 
-/** `file` decoded for `spec`, or whole when null. */
 function decodeCached(
   source: Source,
   file: ManifestFile,
@@ -513,7 +509,6 @@ function orderedBuckets(
     .map((label) => ({ bucket: label, count: totals.get(label)! }));
 }
 
-/** Sums one `bins` field over its time buckets. */
 function binTotals(rollup: SecurityRollup, field: string): Map<string, number> {
   const out = new Map<string, number>();
   for (const { summary } of rollup.files) {
@@ -617,7 +612,6 @@ function mergedBotUa(rollup: SecurityRollup) {
   return out;
 }
 
-/** `buildSecurityTopIpsHeaderSql`: each IP's largest header, top 10. */
 function topIpsHeader(rollup: SecurityRollup, maskIps: boolean) {
   const max = new Map<string, number>();
   for (const { summary } of rollup.files) {
@@ -629,12 +623,7 @@ function topIpsHeader(rollup: SecurityRollup, maskIps: boolean) {
     .map(([ip, max_header]) => ({ ip: maskIpValue(ip, maskIps), max_header }));
 }
 
-/**
- * The raw well-known-bots scan: the top candidate user agents by requests, the
- * known bots among them, and their requests from a non-empty IP (the summed
- * `(ua, ip)` pairs, whose IPs only the classification by pending or
- * unverified, not the counts, would read).
- */
+// DEBT(P4-1): Cloud summary wellknown_bots leaves rDNS verified and impersonator counts at 0 without a browser rDNS cache.
 async function wellknownBots(botUa: ReturnType<typeof mergedBotUa>, preloadedBots?: readonly WellKnownBot[]) {
   const all = preloadedBots ?? (await loadWellKnownBots());
   const matched = [...botUa]

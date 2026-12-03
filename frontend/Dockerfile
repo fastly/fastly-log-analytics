@@ -1,5 +1,3 @@
-# --- Build Stage ---
-# node:26-slim (Debian 13 trixie)
 FROM node:26-slim@sha256:e4db4c914bf8ad241bd24804fc25d272d89bad97e68cdc8a1414862790a02c39 AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends 'ca-certificates=20250419+deb13u1' \
@@ -24,30 +22,15 @@ RUN --mount=type=cache,target=/root/.npm npm ci
 
 # Copy shared catalogs alongside the workspace root (next.config.ts sets turbopack.root one level up)
 COPY catalog_data/ /workspace/catalog_data/
-# Copy frontend source including pre-generated openapi.json and types/api.generated.ts
-# (kept in sync and drift-checked by pre-commit and CI).
 COPY frontend/ .
 
 ENV NEXT_TELEMETRY_DISABLED=1
 
-# Single-pass build. The previous two-pass pattern existed to inject
-# build-time-generated <link rel="modulepreload"> tags into SSG'd HTML
-# for plotly chunks. The layout-level consumer was removed in the P-2
-# audit (chunk warm-up moved client-side to PlotlyPrewarm/MapPrewarm
-# with an IntersectionObserver gate), so the second pass + the
-# preload-manifest script produced no observable runtime effect.
-# Cache mount keeps Webpack's filesystem cache + SWC's compiled-module
-# cache across builds. Entries are keyed by source content hash,
-# compiler config hash, Next/Webpack version, and NODE_ENV, so any
-# source or config change invalidates the affected entries. The cache
-# mount is stripped from the final image (only .next/standalone and
-# .next/static are copied to the runner stage). If a build ever
-# produces unexpected output, nuking the cache is the first diagnostic:
-# `docker buildx prune --filter type=exec.cachemount`.
+# BuildKit cache mount preserves Webpack + SWC caches across builds (keyed by
+# source hash, compiler config, Next version, and NODE_ENV) and is excluded from
+# the final runner stage. Prune via: docker buildx prune --filter type=exec.cachemount
 RUN --mount=type=cache,target=/workspace/frontend/.next/cache npx next build
 
-# --- Production Stage ---
-# node:26-slim (Debian 13 trixie)
 FROM node:26-slim@sha256:e4db4c914bf8ad241bd24804fc25d272d89bad97e68cdc8a1414862790a02c39 AS runner
 
 RUN apt-get update && apt-get install -y --no-install-recommends 'ca-certificates=20250419+deb13u1' \

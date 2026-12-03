@@ -23,14 +23,10 @@ from backend.utils.bounded_cache import CacheRegistry, SWRTTLCache
 logger = logging.getLogger(__name__)
 
 
-# ── In-process pub/sub primitive & sync-status publisher ─────────────────────
-
 REPLAY_BUFFER_SIZE = 60
 
 
 class _InProcessPublisher:
-    """Per-``service_id`` fan-out of dict payloads to async subscribers."""
-
     def __init__(self, replay_size: int = REPLAY_BUFFER_SIZE) -> None:
         self._subscribers: dict[str, set[asyncio.Queue]] = defaultdict(set)
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -99,7 +95,6 @@ class _InProcessPublisher:
                         self._subscribers.pop(service_id, None)
 
     def subscriber_count(self, service_id: str) -> int:
-        """Inspection helper for tests / debug surfaces."""
         with self._lock:
             return len(self._subscribers.get(service_id, ()))
 
@@ -116,9 +111,6 @@ if SSE_BACKPLANE == "valkey":
     publisher = ValkeyPublisher()
 else:
     publisher = SyncStatusPublisher()
-
-
-# ── APScheduler/ledger status snapshot & sampler ──
 
 
 # Admin pages poll status every few seconds; the ledger totals are the slow part

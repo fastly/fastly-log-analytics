@@ -273,6 +273,11 @@ export function originRollupEligible(path: string, body: OriginRollupBody): bool
     body.sections.every((section) => servable.has(section));
 }
 
+const APPROX_EXACT_NOTE = "Percentiles are estimated from summary histograms (≈). Counts are exact.";
+const APPROX_LOWER_BOUND_NOTE =
+  "Percentiles are estimated from summary histograms (≈). Request counts are lower bounds (≥): summaries keep only their busiest values.";
+const APPROX_TIMESERIES_NOTE = "Percentiles are estimated from summary histograms (≈). Miss counts are exact.";
+
 /**
  * The requested /origin aggregates sections from merged summaries, shaped like
  * `queryOriginAggregates`, or null when a section can't match raw (a summary
@@ -280,11 +285,6 @@ export function originRollupEligible(path: string, body: OriginRollupBody): bool
  * each section's reader). Counts and shares are exact unless a top K cut them;
  * percentiles come from histograms.
  */
-const APPROX_EXACT_NOTE = "Percentiles are estimated from summary histograms (≈). Counts are exact.";
-const APPROX_LOWER_BOUND_NOTE =
-  "Percentiles are estimated from summary histograms (≈). Request counts are lower bounds (≥): summaries keep only their busiest values.";
-const APPROX_TIMESERIES_NOTE = "Percentiles are estimated from summary histograms (≈). Miss counts are exact.";
-
 export function originAggregatesFromRollup(
   result: RollupResult,
   body: OriginRollupBody,

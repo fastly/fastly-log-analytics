@@ -242,7 +242,6 @@ function CustomFieldDrawerBody({ serviceId, field, open, onOpenChange, onSave }:
   const debouncedVcl = useDebounce(formData.vcl_log_expression, 500)
   const debouncedStage = useDebounce(formData.collection_stage, 500)
 
-  // VCL Validation effect
   useEffect(() => {
     let active = true
     async function validate() {
@@ -297,7 +296,6 @@ function CustomFieldDrawerBody({ serviceId, field, open, onOpenChange, onSave }:
   const handleChange = <K extends keyof FormState>(key: K, value: FormState[K]) => {
     setFormData(prev => {
       const next = { ...prev, [key]: value };
-      // Auto-slug label to name if not editing
       if (!isEditing && key === 'label' && typeof value === 'string') {
         next.name = value
           .toLowerCase()

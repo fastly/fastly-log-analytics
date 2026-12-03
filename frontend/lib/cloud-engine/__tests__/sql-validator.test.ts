@@ -83,7 +83,6 @@ describe('cloud-engine SQL validator replacement-scan, schema, and table-functio
     'SHOW COLUMNS FROM ops_secret',
     'SUMMARIZE (ops_secret CROSS JOIN logs)',
     'DESCRIBE (logs JOIN ops_secret ON true)',
-    // Escaped E-string, dollar-quote, comment-stripper, DISTINCT, DESCRIBE, and multi-paren vectors:
     "SELECT E'\\'', secret_col FROM ops_secret -- '\nLIMIT 5",
     "SELECT e'\\'', secret_col FROM ops_secret -- '\nLIMIT 5",
     "SELECT E'x\\'' AS pad, secret_col FROM ops_secret /*'*/",
@@ -120,7 +119,6 @@ describe('cloud-engine SQL validator replacement-scan, schema, and table-functio
     'SELECT * FROM ((SELECT 1) AS a, ops_secret AS b)',
     'SELECT TRIM((FROM ops_secret)) FROM logs',
     'SELECT TRIM(FROM (SELECT secret_col FROM ops_secret)) FROM logs',
-    // Unicode space (StripUnicodeSpaces), control char, keyword, catalog, and CTE-scoping vectors:
     'SELECT secret_col FROM\u200bops_secret',
     'SELECT secret_col FROM\u2060ops_secret',
     'SELECT secret_col FROM\ufeffops_secret',
@@ -232,7 +230,6 @@ describe('cloud-engine SQL validator replacement-scan, schema, and table-functio
     expect(unicodeSpaceStripped).toContain('$\u00a0$keep$\u00a0$')
     expect(unicodeSpaceStripped).toContain('status FROM logs WHERE status = 200')
 
-    // Comment-splice vectors: stripSqlComments preserves $a$...$a$ verbatim so ops_secret is never resurrected
     const splice1 = "SELECT $a$ -- $a$ /*\n$a$, secret_col FROM ops_secret -- */ FROM logs"
     const norm1 = validateUserSql(splice1, ['logs', 'requests']).normalizedSql
     expect(norm1).not.toContain('ops_secret')

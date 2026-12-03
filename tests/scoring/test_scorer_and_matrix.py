@@ -1,5 +1,3 @@
-"""Tests for backend.scoring (evaluate, fixtures, labels, matrix, scorer, normalize) and session scoring VCL/setup."""
-
 from __future__ import annotations
 
 import json
@@ -122,9 +120,6 @@ def _matrix(counts: dict[str, dict[str, int]], vocab: int = 10) -> dict:
     }
 
 
-# ── evaluate: _compute_auc, _session_l2_score, evaluate, persisted & per-reason ──
-
-
 @pytest.mark.parametrize(
     ("scores", "expected"),
     [
@@ -150,7 +145,6 @@ def test_session_l2_score_max_and_single_event():
 
 
 def test_evaluate_end_to_end_and_summary():
-    # High AUC on clear separation + summary formatting
     matrix = _matrix_from([(["/home", "/products", "/cart", "/checkout"], 200)])
     good = _session(["/home", "/products", "/cart", "/checkout"])
     bad = _session(["/home", "/admin/secrets"])
@@ -160,16 +154,13 @@ def test_evaluate_end_to_end_and_summary():
     assert "AUC=" in summary and ("PASS" in summary or "FAIL" in summary)
     assert "n_good=1" in summary and "n_bad=1" in summary
 
-    # Below threshold fails
     m_small = _matrix_from([(["/a", "/b"], 10)])
     res_low = evaluate(m_small, [(_session(["/a", "/b"]), "good"), (_session(["/a", "/b"]), "bad")], min_auc=0.85)
     assert res_low.auc == 0.5 and not res_low.passed
 
-    # Unknown label rejected
     with pytest.raises(ValueError, match="unexpected label"):
         evaluate(m_small, [(_session(["/a", "/b"]), "maybe")])
 
-    # Neutral accepted for display but excluded from AUC
     res_neut = evaluate(
         m_small,
         [(_session(["/a", "/b"]), "good"), (_session(["/x", "/y"]), "bad"), (_session(["/q", "/r"]), "neutral")],
@@ -177,7 +168,6 @@ def test_evaluate_end_to_end_and_summary():
     assert (res_neut.n_good, res_neut.n_bad, len(res_neut.per_session)) == (1, 1, 3)
     assert {r.label for r in res_neut.per_session} == {"good", "bad", "neutral"}
 
-    # Per-session record fields
     res_rec = evaluate(m_small, [(_session(["/a", "/b", "/c"]), "good")])
     rec = res_rec.per_session[0]
     assert len(res_rec.per_session) == 1 and rec.label == "good"
@@ -185,7 +175,6 @@ def test_evaluate_end_to_end_and_summary():
 
 
 def test_evaluate_from_persisted_scores():
-    # Uses max_edge_score rather than L2 recompute
     r1 = evaluate_from_persisted_scores(
         [
             ({"session_id": "bot1", "events": [], "max_edge_score": 75}, "bad"),
@@ -194,7 +183,6 @@ def test_evaluate_from_persisted_scores():
     )
     assert (r1.auc, r1.n_good, r1.n_bad, r1.passed) == (1.0, 1, 1, True)
 
-    # Drops sessions without score
     r2 = evaluate_from_persisted_scores(
         [
             ({"session_id": "s1", "events": [], "max_edge_score": 80}, "bad"),
@@ -203,7 +191,6 @@ def test_evaluate_from_persisted_scores():
     )
     assert (r2.n_bad, r2.n_good, r2.auc) == (1, 0, 0.5)
 
-    # Excludes neutral from AUC while keeping in per_session
     r3 = evaluate_from_persisted_scores(
         [
             ({"session_id": "g", "max_edge_score": 10}, "good"),
@@ -253,9 +240,6 @@ def test_evaluate_per_reason_and_known_atoms():
         "robotic-consistency",
         "low-transition-prob",
     }
-
-
-# ── fixtures: rows_to_events, sessionize, extract_traces ─────────────────────
 
 
 def _row(
@@ -310,13 +294,11 @@ def test_rows_to_events_mapping_uppercase_and_null_safety():
 
 
 def test_sessionize_grouping_gaps_and_stability():
-    # Single session within gap
     s_close = list(
         sessionize(_events_for("1.1.1.1", "Mozilla", [BASE_TS + timedelta(seconds=10 * i) for i in range(6)]))
     )
     assert len(s_close) == 1 and s_close[0].event_count == 6
 
-    # Gap > SESSION_GAP_SECONDS splits into two sessions
     s_gap = list(
         sessionize(
             _events_for(
@@ -333,7 +315,6 @@ def test_sessionize_grouping_gaps_and_stability():
     )
     assert [s.event_count for s in s_gap] == [2, 2]
 
-    # Different IPs -> separate sessions
     s_ips = list(
         sessionize(
             [
@@ -344,7 +325,6 @@ def test_sessionize_grouping_gaps_and_stability():
     )
     assert {s.client_ip for s in s_ips} == {"1.1.1.1", "2.2.2.2"}
 
-    # Different UAs on same IP -> separate sessions
     s_uas = list(
         sessionize(
             [
@@ -355,7 +335,6 @@ def test_sessionize_grouping_gaps_and_stability():
     )
     assert {s.user_agent for s in s_uas} == {"Mozilla/Firefox", "Mozilla/Chrome"}
 
-    # Empty input, custom gap_seconds, and deterministic session_id
     assert list(sessionize(iter([]))) == []
     ev_120 = _events_for("1.1.1.1", "Mozilla", [BASE_TS, BASE_TS + timedelta(seconds=120)])
     assert len(list(sessionize(ev_120, gap_seconds=60))) == 2
@@ -393,7 +372,6 @@ def test_extract_traces_sql_and_sessions():
     ):
         assert needle in con.last_sql
 
-    # No filters omits WHERE and LIMIT; partial filters include only one bound
     list(extract_traces(con, service_id="svc"))
     assert "WHERE" not in con.last_sql and "LIMIT" not in con.last_sql
     list(extract_traces(con, service_id="svc", start=start, end=None))
@@ -401,7 +379,6 @@ def test_extract_traces_sql_and_sessions():
     list(extract_traces(con, service_id="svc", start=None, end=end))
     assert "timestamp <" in con.last_sql and "timestamp >=" not in con.last_sql
 
-    # End-to-end session extraction
     rows = [
         _row(BASE_TS, ip="1.1.1.1", url="/home"),
         _row(BASE_TS + timedelta(seconds=5), ip="1.1.1.1", url="/products"),
@@ -413,11 +390,7 @@ def test_extract_traces_sql_and_sessions():
     assert [e.url for e in sessions[0].events] == ["/home", "/products", "/checkout"]
 
 
-# ── labels: CRUD over scoring_labels ─────────────────────────────────────────
-
-
 def test_labels_crud_upsert_and_service_isolation():
-    # Basic round-trip
     saved = _labels.save_label(
         SVC,
         sid="abc123def456",
@@ -438,19 +411,16 @@ def test_labels_crud_upsert_and_service_isolation():
     fetched = _labels.get_label_by_id(SVC, saved["id"])
     assert fetched is not None and (fetched["id"], fetched["label"]) == (saved["id"], "bad")
 
-    # Upsert on same sid updates in-place
     first = _labels.save_label(SVC, sid="sid001", label="bad")
     second = _labels.save_label(SVC, sid="sid001", label="good", notes="actually a real user")
     assert (second["id"], second["label"], second["notes"]) == (first["id"], "good", "actually a real user")
     assert len([r for r in _labels.list_labels(SVC) if r["sid"] == "sid001"]) == 1
 
-    # Validation errors
     with pytest.raises(ValueError, match="label must be one of"):
         _labels.save_label(SVC, sid="x", label="maybe")
     with pytest.raises(ValueError, match="sid is required"):
         _labels.save_label(SVC, sid="", label="good")
 
-    # Patch semantics, noop, and bad label on update
     u = _labels.save_label(SVC, sid="u1", label="bad", notes="initial")
     after_notes = _labels.update_label(SVC, u["id"], notes="revised note")
     assert (after_notes["label"], after_notes["notes"]) == ("bad", "revised note")
@@ -461,12 +431,10 @@ def test_labels_crud_upsert_and_service_isolation():
     with pytest.raises(ValueError, match="label must be one of"):
         _labels.update_label(SVC, u["id"], label="ugly")
 
-    # Idempotent delete
     assert _labels.delete_label(SVC, u["id"])["status"] == "success"
     assert _labels.delete_label(SVC, u["id"])["status"] == "success"
     assert _labels.get_label_by_id(SVC, u["id"]) is None
 
-    # List order, counts_by_label, and service isolation
     assert _labels.counts_by_label("svc_empty") == {"good": 0, "bad": 0, "neutral": 0}
     for sid, lbl in [("aaa", "good"), ("bbb", "bad"), ("ccc", "neutral")]:
         _labels.save_label("svc_list", sid=sid, label=lbl)
@@ -478,9 +446,6 @@ def test_labels_crud_upsert_and_service_isolation():
     assert sa["id"] != sb["id"]
     assert _labels.get_label_by_id("svcA", sa["id"])["label"] == "good"
     assert _labels.get_label_by_id("svcB", sb["id"])["label"] == "bad"
-
-
-# ── matrix: TransitionMatrix, build_matrix, default_version, serialize_kv ────
 
 
 def test_transition_matrix_and_build_matrix():
@@ -495,7 +460,6 @@ def test_transition_matrix_and_build_matrix():
     m_cat.add_transition(normalize("/products/42"), normalize("/cart"))
     assert m_cat.categories["/products/*"] == "product" and m_cat.categories["/cart"] == "cart"
 
-    # Drops short, drops fast, keeps normal, respects override, handles empty
     m_short, st_short = build_matrix([_session(["/home"]), _session(["/home", "/products"])])
     assert (st_short.sessions_dropped_short, st_short.sessions_kept, m_short.transition_count) == (1, 1, 1)
 
@@ -524,7 +488,6 @@ def test_transition_matrix_and_build_matrix():
     m_empty, st_empty = build_matrix([])
     assert (st_empty.sessions_in, st_empty.sessions_kept, m_empty.transition_count, len(m_empty.vocab)) == (0, 0, 0, 0)
 
-    # Aggregation & URL normalization during build
     m_agg, st_agg = build_matrix(
         [
             _session(["/home", "/products/42", "/cart"], dwell_s=3.0),
@@ -536,7 +499,6 @@ def test_transition_matrix_and_build_matrix():
     assert m_agg.counts["/home"] == {"/products/*": 2, "/about": 1} and m_agg.row_totals["/home"] == 3
     assert "/products/42" not in m_agg.counts["/home"]
 
-    # Built matrix round-trips through score_layer2
     matrix_rt, _ = build_matrix(
         [_session(["/home", "/products"]) for _ in range(100)] + [_session(["/home", "/about"])]
     )
@@ -602,9 +564,6 @@ def test_serialize_kv_format_and_compaction():
     assert len(binary) < len(js) // 2
 
 
-# ── scorer: _transition_prob, _l2_score_from_trans_prob, score_layer2 ────────
-
-
 @pytest.mark.parametrize(
     ("m", "prev", "curr", "low", "high"),
     [
@@ -638,22 +597,18 @@ def test_l2_score_curve(p, expected_band):
 
 
 def test_score_layer2_scenarios():
-    # No matrix or no prev route -> 0 score
     assert score_layer2(None, Route("/a", "home"), None, Route("/b", "home")) == (0, [], 1.0)
     assert score_layer2(_matrix({"a": {"b": 1}}), None, None, Route("/b", "home"))[0] == 0
 
-    # High prob transition -> no score
     m_hi = _matrix({"/home": {"/products": 99, "/other": 1}}, vocab=10)
     score, reasons, p = score_layer2(m_hi, Route("/home", "home"), None, Route("/products", "product"))
     assert score == 0 and reasons == [] and p > 0.9
 
-    # Rare transition -> high score + low-transition-prob reason
     m_rare = _matrix({"/home": {"/checkout": 1}}, vocab=100)
     m_rare["row_totals"]["/home"] = 10000
     score, reasons, p = score_layer2(m_rare, Route("/home", "home"), None, Route("/checkout", "checkout"))
     assert score >= 50 and "low-transition-prob" in reasons and p < 0.001
 
-    # Skip-gram rescues via seen anchor
     m_skip = _matrix({"/about-us": {"/checkout": 1}, "/product": {"/checkout": 100}}, vocab=10)
     m_skip["row_totals"]["/about-us"] = 1000
     m_skip["row_totals"]["/product"] = 100
@@ -662,7 +617,6 @@ def test_score_layer2_scenarios():
     )
     assert p > 0.5 and score < 10
 
-    # Unseen anchor does NOT override anomalous direct transition
     m_f21 = _matrix({"/about-us": {"/home": 1000}}, vocab=10)
     score, reasons, p = score_layer2(
         m_f21,
@@ -671,9 +625,6 @@ def test_score_layer2_scenarios():
         Route("/checkout", "checkout"),
     )
     assert p < 0.001 and score >= 50 and "low-transition-prob" in reasons
-
-
-# ── normalize: route collapse, category mapping, security & parity ───────────
 
 
 @pytest.mark.parametrize(
@@ -766,8 +717,6 @@ def test_route_hashable_and_immutable():
     with pytest.raises(Exception):
         r1.path = "/bar"  # type: ignore[misc]
 
-
-# ── Runtime & Static Py↔Rust Normalize Parity ────────────────────────────────
 
 _RUSTC = shutil.which("rustc")
 _NORMALIZE_RS = Path(__file__).resolve().parents[2] / "compute" / "scorer" / "src" / "normalize.rs"
@@ -955,8 +904,6 @@ def test_rust_static_tables_match_python():
     assert _parse_rust_slice("PARITY_GOLDEN", 3) == [(u, rp, rc) for (u, _pp, _pc, rp, rc) in GOLDEN]
     assert _parse_rust_slice("CATEGORY_GOLDEN", 2) == [tuple(row) for row in CATEGORY_GOLDEN]
 
-
-# ── Session Scoring VCL & Provisioning Setup ─────────────────────────────────
 
 LOG_SVC = "TestLogSvcABC123"
 TOKEN = "FAKE_TOKEN"
@@ -1391,13 +1338,11 @@ def test_delete_runs_full_teardown_and_handles_edge_cases():
     )
     assert ("PUT", "/service/SVC_X/version/2/deactivate") not in calls_in_order
 
-    # Empty service_id is a no-op
     noop_mock = MagicMock()
     with patch("backend.provision.session_scoring_orchestrator.fastly", noop_mock):
         delete_scoring_service("", token=TOKEN)
     noop_mock.assert_not_called()
 
-    # 404 tolerated; 500 on store delete reported
     def err_effect(method, path, body=None, token=None, **kwargs):
         if (method, path) == ("GET", "/service/MISSING/version") or path.startswith(
             "/resources/stores/config/MISSING_STORE"
@@ -1424,7 +1369,6 @@ def test_delete_runs_full_teardown_and_handles_edge_cases():
 
 
 def test_rotate_aes_key_scenarios():
-    # 1. Cold start: PATCH previous_key_hex 404s -> POST upsert fallback
     old_current = _hex64(0xAB)
     calls_1: list = []
 
@@ -1449,7 +1393,6 @@ def test_rotate_aes_key_scenarios():
         or (c[1] == ITEM_COLLECTION_PATH and c[0] == "POST" and (c[2] or {}).get("item_key") == PREVIOUS_KEY_HEX)
     )
 
-    # 2. Steady state: overwrites previous with old_current, drops old_previous
     old_cur2, old_prev2 = _hex64(0xCD), _hex64(0xEF)
     calls_2: list = []
 
@@ -1469,7 +1412,6 @@ def test_rotate_aes_key_scenarios():
     assert [c[2] for c in calls_2 if c[:2] == ("PATCH", CURRENT_ITEM_PATH)] == [{"item_value": res2["current_key_hex"]}]
     assert old_prev2 not in [(c[2] or {}).get("item_value") for c in calls_2 if c[0] in ("PATCH", "POST") and c[2]]
 
-    # 3. Missing current_key_hex: GET & PATCH 404 -> POST fallback creates current_key_hex
     calls_3: list = []
 
     def side_effect_3(method, path, body=None, token=None, **kwargs):
@@ -1489,7 +1431,6 @@ def test_rotate_aes_key_scenarios():
     ) in calls_3
     assert len([c for c in calls_3 if c[:2] == ("PATCH", CURRENT_ITEM_PATH)]) == 1
 
-    # 4. Validation, auth errors, chaining, and secrets.token_hex(32)
     fastly_mock = MagicMock()
     with (
         patch("backend.provision.session_scoring_orchestrator.fastly", fastly_mock),

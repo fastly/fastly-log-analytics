@@ -286,7 +286,6 @@ describe("bounded complete Parquet bindings", () => {
       await lease.ingestFile(file.key, file.key, file.bytes, undefined, undefined, "vitals", { deferView: true });
     await lease.publishView();
     const view = views.filter((sql) => sql.includes("client_vitals")).at(-1)!;
-    // One branch for the 300 identical files, one for the differently shaped file, one empty errors branch.
     expect(view.split("read_parquet(").length - 1).toBe(2);
     expect(await engine.executeSql(
       "SELECT count(*) AS rows, count(DISTINCT scoped_key) AS keys, count(DISTINCT client_id) AS clients FROM client_vitals",
@@ -329,7 +328,6 @@ describe("bounded complete Parquet bindings", () => {
     } });
     const weighted = (status: number) => {
       const bytes = parquetFixture([{ timestamp: 1700000000000, status, cache: "HIT", resp_bytes: 1 }]);
-      // Exercise admission accounting with real Parquet without a large allocation.
       Object.defineProperty(bytes, "byteLength", { value: 40 * 1024 * 1024 });
       return bytes;
     };
@@ -599,7 +597,6 @@ describe("bounded complete Parquet bindings", () => {
       return { ...backend, query: (sql, signal) => { statements.push(sql); return backend.query(sql, signal); } };
     } });
     const t = 1700000000000;
-    // Live compacts store timestamp as a logical UTC millisecond TIMESTAMP.
     const liveLike = (offset: number, withEdge = true) => {
       const rows = Array.from({ length: 30 }, (_, i) => ({
         timestamp: new Date(t + (offset + i) * 1000),
@@ -1103,8 +1100,6 @@ describe("bounded complete Parquet bindings", () => {
     const releasedLease = engine.lease();
     await releasedLease.ingestFile("released", "released.parquet", weighted(201, 30));
 
-    // While both are held (60 MiB total), neither is evicted; once releasedLease.release() runs,
-    // evictUnpinned drops only the unpinned buffer and keeps the pinned lease readable.
     releasedLease.release();
     await engine.evictUnpinned();
     expect(dropped).toHaveLength(1);
@@ -1112,7 +1107,6 @@ describe("bounded complete Parquet bindings", () => {
     expect(engine.hasFile("pinned")).toBe(true);
     expect(await pinnedLease.readContext().executeSql("SELECT status FROM logs")).toEqual([{ status: 200 }]);
 
-    // After eviction, registering a 34 MiB file alongside the 30 MiB pinned file fits within 64 MiB.
     const nextLease = engine.lease();
     await nextLease.ingestFile("next", "next.parquet", weighted(202, 34));
     expect(engine.hasFile("next")).toBe(true);

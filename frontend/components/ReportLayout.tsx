@@ -153,19 +153,7 @@ export function ReportShell({
   )
 }
 
-// All sync URL → filterStore mapping (range, ?filters, ?filter_<col>=)
-// now happens inside ``hydrateFilterStoreFromUrl`` BEFORE first render,
-// so every consumer's first React Query key already reflects the URL.
-// This hook only handles the two cases that can't run synchronously:
-//
-//   - ``?view=<id>`` — needs an async API call into /api/views/{sid}
-//     (or the React Query cache the bootstrap seeds), so it has to wait
-//     for ``activeServiceId`` to be known.
-//   - ``?metric=<val>`` — feeds per-page useState in useReportConfig
-//     (the report-level metric is a page-local choice, not on filterStore).
-//
-// Anything else in the URL has already been consumed and stripped by
-// the time this effect runs.
+// ADR-023: Sync URL filters hydrate before first render; this effect handles only async ?view=<id> resolution and page-local ?metric=.
 const viewMetricParsers = { view: parseAsString, metric: parseAsString }
 // Hoisted so nuqs hands back a stable setter and the effect below doesn't re-fire per render.
 const viewMetricOptions = { history: 'replace', shallow: true } as const

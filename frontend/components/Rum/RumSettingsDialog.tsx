@@ -135,14 +135,12 @@ function RumSettingsDialogBody({
     selected_version: selectedVersion,
   } = useWatch({ control: form.control }) as z.infer<typeof rumSettingsSchema>
 
-  // Local log lines to show during synchronous settings saving
   const [localLogs, setLocalLogs] = useState<string[]>([])
   const [syncStatus, setSyncStatus] = useState<'idle' | 'streaming' | 'done' | 'error'>('idle')
   const [syncError, setSyncError] = useState<string | null>(null)
 
   const completedRef = useRef(false)
 
-  // Calculate estimated bytes based on active capture toggles
   const estimatedBytes = useMemo(() => {
     const activeCategories = new Set<string>()
     if (captureVitals) activeCategories.add('vitals')
@@ -165,7 +163,6 @@ function RumSettingsDialogBody({
     return fieldBytes + structural
   }, [captureVitals, capturePerformance, captureErrors, captureEvents])
 
-  // Fetch full status which includes capture toggles
   const { data: statusData, isLoading: isStatusLoading } = useRumStatus(serviceId, { enabled: open })
 
   useEffect(() => {
@@ -335,7 +332,6 @@ function RumSettingsDialogBody({
           </AlertDescription>
         </Alert>
 
-        {/* RUM capture toggles section */}
         <div className="space-y-4 rounded-lg border bg-muted/20 p-5">
           <h4 className="text-xs font-bold uppercase tracking-wider text-muted-foreground">Capture Rules</h4>
 
@@ -420,7 +416,6 @@ function RumSettingsDialogBody({
           )}
         </div>
 
-        {/* Optional RUM VCL Condition */}
         <div className="space-y-4 rounded-lg border bg-muted/20 p-5">
           <h4 className="text-xs font-bold uppercase tracking-wider text-muted-foreground">RUM Routing Exclusions</h4>
           <div className="space-y-2">
@@ -495,7 +490,6 @@ function RumSettingsDialogBody({
           </div>
         </div>
 
-        {/* Version picker section */}
         <div className="space-y-4 border-t pt-5">
           <Controller control={form.control} name="selected_version" render={({ field }) => (
             <RumVersionPicker

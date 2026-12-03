@@ -45,7 +45,6 @@ CacheRegistry.register("share_db.tos", _TOS_CACHE)
 CacheRegistry.register("share_db.settings", _SETTINGS_CACHE)
 
 
-# ── Connection layer & Schema definitions ───────────────────────────────────
 def get_global_share_con() -> Any:
     return get_pg_thread_connection()
 
@@ -105,7 +104,6 @@ _PG_MIGRATIONS = (
 LATEST_VERSION = 5
 
 
-# ── Terms-of-service & share_settings KV accessors ──────────────────────────
 def get_latest_tos(*, con: Any = None) -> dict | None:
     use_cache = con is None and "PYTEST_CURRENT_TEST" not in os.environ
     if use_cache:
@@ -207,7 +205,6 @@ def set_sharing_enabled(enabled: bool, *, public_endpoint: str | None = None, co
         set_setting(SHARING_PUBLIC_ENDPOINT_KEY, public_endpoint.strip(), con=con)
 
 
-# ── Persisted analyst session CRUD ──────────────────────────────────────────
 def upsert_session(session: dict, *, con: Any = None) -> None:
     con = con or get_global_share_con()
     con.execute(
@@ -321,7 +318,6 @@ def get_all_sessions(*, con: Any = None) -> list[dict]:
     ]
 
 
-# ── Audit log writes + filtered reads ───────────────────────────────────────
 def log_share_audit_event(
     *, event_type: str, email: str | None, ip_address: str, details: str, con: Any = None
 ) -> None:
@@ -422,7 +418,6 @@ def purge_all_share_records(
     }
 
 
-# ── Validation & PII masking (folded from validation.py) ────────────────────
 _NAME_RE = re.compile(r"^[\w .,'\-]{1,80}$", re.UNICODE)
 _EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$")
 IP_FAMILY_KEYS = frozenset({"ip", "client_ip", "ip_address", "remote_addr"})
@@ -1201,7 +1196,6 @@ def mask_ip_values(obj: Any) -> Any:
     return obj
 
 
-# ── argon2id Passcode & Invite CRUD (folded from invites.py) ─────────────────
 _HASHER = PasswordHasher(memory_cost=65536, time_cost=3, parallelism=4, hash_len=32)
 _ARGON2_HASHER = _HASHER
 _BREACHED_TOP_LIST = set(

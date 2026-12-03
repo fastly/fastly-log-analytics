@@ -347,12 +347,10 @@ export function clearCloudSessionKeys(): void {
   try {
     (globalThis as { localStorage?: Storage }).localStorage?.removeItem(SESSION_HMAC_KEY_STORAGE);
   } catch {
-    // ignore storage errors
   }
   try {
     (globalThis as { sessionStorage?: Storage }).sessionStorage?.removeItem(SESSION_HMAC_KEY_STORAGE);
   } catch {
-    // ignore storage errors
   }
 }
 
@@ -1453,8 +1451,6 @@ export async function handleSessionsDetail(
     },
   };
 }
-
-// ── Session Scoring (`edge_score*` Analytics & Configuration) ───────────────
 
 export const SCORING_OPTIONAL_COLUMNS: Record<string, string> = {
   edge_score: "DOUBLE",

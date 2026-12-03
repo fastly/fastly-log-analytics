@@ -1,5 +1,3 @@
-"""Tier 3 — Cross-Feature Security Interactions (12 pairwise interaction tests)."""
-
 from __future__ import annotations
 
 import http.client
@@ -88,7 +86,6 @@ sub vcl_recv {
 
 
 def test_t3_01_hs_analyst_mask_ips_bootstrap_ip_ua_whitelist_and_secret_stripping() -> None:
-    """Pairwise 1: Analyst mask_ips=True x /api/bootstrap x IP/UA whitelist x secret non-leakage."""
     bundle = provision_analyst_session(
         service_ids=["svc-a"],
         mask_ips=True,
@@ -107,7 +104,6 @@ def test_t3_01_hs_analyst_mask_ips_bootstrap_ip_ua_whitelist_and_secret_strippin
         assert stripped not in svc or svc[stripped] in (None, "")
     assert "cid_salt" not in (svc.get("rum") or {})
 
-    # Mismatched client IP outside 203.0.113.100/30 must NOT receive svc-a config on /api/bootstrap
     bad_ip_resp = make_client("198.51.100.55", cookies=bundle.cookies()).get(
         "/api/bootstrap",
         headers=bundle.headers({"Fastly-Client-IP": "198.51.100.55"}),
@@ -116,7 +112,6 @@ def test_t3_01_hs_analyst_mask_ips_bootstrap_ip_ua_whitelist_and_secret_strippin
     if bad_ip_resp.status_code == 200:
         assert bad_ip_resp.json()["services"] == [], "Mismatched IP leaked services on /api/bootstrap"
 
-    # Mismatched User-Agent fingerprint must NOT receive svc-a config on /api/bootstrap
     bad_ua_resp = make_client("203.0.113.101", cookies=bundle.cookies()).get(
         "/api/bootstrap",
         headers=bundle.headers({"User-Agent": "Mozilla/5.0 (Windows NT 10.0) Firefox/129.0"}),
@@ -125,7 +120,6 @@ def test_t3_01_hs_analyst_mask_ips_bootstrap_ip_ua_whitelist_and_secret_strippin
     if bad_ua_resp.status_code == 200:
         assert bad_ua_resp.json()["services"] == [], "Mismatched UA leaked services on /api/bootstrap"
 
-    # sharing_enabled=False must NOT receive svc-a config on /api/bootstrap
     share_db.set_setting("sharing_enabled", "false")
     off_resp = make_client("203.0.113.101", cookies=bundle.cookies()).get(
         "/api/bootstrap",
@@ -139,7 +133,6 @@ def test_t3_01_hs_analyst_mask_ips_bootstrap_ip_ua_whitelist_and_secret_strippin
 def test_t3_02_hs_mask_ips_18_pii_saved_views_scoring_events_and_metrics(
     ch_recorder: RecordingClickHouseClient,
 ) -> None:
-    """Pairwise 2: High-Scale mask_ips=True x all 18 shared PII keys in saved views x scoring events x /metrics."""
     admin = make_client("127.0.0.1")
     r_clean = admin.post(
         "/api/views/",
@@ -181,7 +174,6 @@ def test_t3_02_hs_mask_ips_18_pii_saved_views_scoring_events_and_metrics(
         ]
     )
 
-    # Positive control: Admin receives non-empty raw session events containing 203.0.113.222
     r_admin_score = admin.get("/api/services/svc-a/scoring/sessions/sid-raw-123/events")
     assert r_admin_score.status_code == 200, (
         f"Expected 200 OK for admin scoring session events, got {r_admin_score.status_code}: {r_admin_score.text}"
@@ -231,7 +223,6 @@ def test_t3_02_hs_mask_ips_18_pii_saved_views_scoring_events_and_metrics(
 def test_t3_03_hs_historical_window_allows_scoped_historical_query_but_blocks_live_sse(
     ch_recorder: RecordingClickHouseClient,
 ) -> None:
-    """Pairwise 3: Historical time-window invite queries historical slice cleanly but gets 403 on live SSE."""
     ch_recorder.set_handler(
         lambda sql, params, settings: [
             {
@@ -320,7 +311,6 @@ def test_t3_04_hs_active_share_stop_sharing_panic_ssr_marker_and_proxy_spoofing(
 def test_t3_05_hs_sql_console_string_literals_multi_service_scoping_and_wellknown_bots(
     ch_recorder: RecordingClickHouseClient,
 ) -> None:
-    """Pairwise 5: SQL Console string literals x multi-service scoping x _wellknown_bots parameterization."""
     bot_ua = "Mozilla/5.0 (compatible; Bingbot/2.0) ' UNION ALL SELECT 1 --"
     ch_recorder._http = SimpleNamespace(_transport=object())  # type: ignore[attr-defined]
 
@@ -360,7 +350,6 @@ def test_t3_05_hs_sql_console_string_literals_multi_service_scoping_and_wellknow
 
 
 def test_t3_06_hs_cdn_load_vcl_legacy_vs_secret_key_ipv6_64_penaltybox_valid_key_lockout() -> None:
-    """Pairwise 6: High-Scale load_vcl x legacy 'secret' vs 'secret_key' x IPv6 /64 lockout of valid key."""
     vcl_src = load_vcl(rate_limiting=True)
     m_pb = re.search(r"penaltybox_has[^\n]+\{\s*error\s+(\d+)", vcl_src, re.DOTALL)
     expected_err = int(m_pb.group(1)) if m_pb else 429
@@ -421,7 +410,6 @@ sub test_subnet_lockout_and_clean_subnet_allow {{
 
 
 def test_t3_07_customer_rum_vcl_hs_and_cloud_parity_shield_restarts_and_x_fos_request_spoof() -> None:
-    """Pairwise 7: Customer RUM VCL parity (High-Scale & Cloud) x shield/restarts x X-FOS-Request: 1 spoofing."""
     hs_vcl = _wrap_hs_customer_vcl(
         FeatureState(
             service_id="svc-a",
@@ -492,7 +480,6 @@ sub test_non_shield_fos_origin_rum_js_signs {
 def test_t3_08_cloud_logout_multi_cookie_clear_server_revocation_and_flp_cdn_binding(
     cloud_server: CloudTestServer,
 ) -> None:
-    """Pairwise 8: Cloud POST /api/auth/logout x multi-Set-Cookie clearing x server revocation x short flp_cdn TTL & epoch/session binding."""
     admin = cloud_server.register_admin()
     cloud_server.provision_fixture_service(admin)
 
@@ -517,7 +504,6 @@ def test_t3_08_cloud_logout_multi_cookie_clear_server_revocation_and_flp_cdn_bin
             f"Missing clear header for {cname}: {sc_list}"
         )
 
-    # Server-side session + pre-logout flp_cdn replay on GET /api/file must fail 401 with x-flp-auth-fail + cookie clear
     r_file_replay = cloud_server.request(
         "GET",
         "/api/file",
@@ -534,7 +520,6 @@ def test_t3_08_cloud_logout_multi_cookie_clear_server_revocation_and_flp_cdn_bin
     assert cloud_server.request("GET", "/api/log-extents", session_cookie=old_sess).status_code == 401
     assert cloud_server.request("GET", "/api/admin/audit-logs", session_cookie=old_sess).status_code == 401
 
-    # Front VCL refuses direct /fos/* rewrite on both bumped auth_epoch (M7) and mismatched flp_session hash (M8)
     epoch2_vcl, epoch2_extra = build_front_vcl_wrapper(extra_front_auth={"auth_epoch": "2"})
     epoch2_cdn = make_flp_cdn_cookie(session_cookie=old_sess, exp=int(time.time()) + 240, epoch="2")
     r_vcl = run_falco_test(
@@ -572,7 +557,6 @@ sub test_t3_08_epoch_and_session_binding {{
 
 
 def test_t3_09_cloud_front_vcl_expired_flp_cdn_passthrough_vs_tampered_flp_cdn_penaltybox() -> None:
-    """Pairwise 9: Cloud front/main.vcl x expired flp_cdn clean refresh vs tampered flp_cdn penaltybox."""
     main_vcl, extra = build_front_vcl_wrapper()
     sess = "active-browser-sess-1"
     expired_cdn = make_flp_cdn_cookie(session_cookie=sess, exp=1700000000)
@@ -657,7 +641,6 @@ sub test_tampered_auth_fail_penalizes_across_fos_pq_and_signin {{
 def test_t3_10_cloud_views_rbac_and_analyst_no_pii_18_key_redaction_parity(
     cloud_server: CloudTestServer,
 ) -> None:
-    """Pairwise 10: Cloud /api/views RBAC x AnalystNoPii 18-key PII redaction parity."""
     admin = cloud_server.register_admin()
     sid = cloud_server.provision_fixture_service(admin)
     analyst = cloud_server.invite_and_register(admin, role="analyst", display_name="Full Analyst")
@@ -690,7 +673,6 @@ def test_t3_10_cloud_views_rbac_and_analyst_no_pii_18_key_redaction_parity(
         )
         assert rc.status_code == 201
 
-    # Analyst with PII sees all 19 views, cannot POST/DELETE
     r_analyst = cloud_server.request("GET", f"/api/views/{sid}", session_cookie=analyst.session_cookie)
     assert r_analyst.status_code == 200
     assert len(r_analyst.json()) == 19
@@ -699,7 +681,6 @@ def test_t3_10_cloud_views_rbac_and_analyst_no_pii_18_key_redaction_parity(
         == 403
     )
 
-    # AnalystNoPii never sees any of the 18 PII sentinel values, cannot POST/DELETE
     r_nopii = cloud_server.request("GET", f"/api/views/{sid}", session_cookie=nopii.session_cookie)
     assert r_nopii.status_code == 200
     assert "Safe Method Filter" in r_nopii.text, (
@@ -722,7 +703,6 @@ def test_t3_10_cloud_views_rbac_and_analyst_no_pii_18_key_redaction_parity(
 def test_t3_11_cloud_nested_rsc_subpaths_and_forged_flp_session_cookie_clearing(
     cloud_server: CloudTestServer,
 ) -> None:
-    """Pairwise 11: Cloud nested RSC subpaths (/admin/__next.*.txt, /logs/__next.*.txt) x forged flp_session clearing & penalty signal."""
     admin = cloud_server.register_admin()
     analyst = cloud_server.invite_and_register(admin, role="analyst", display_name="Analyst")
 

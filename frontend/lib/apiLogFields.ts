@@ -1,8 +1,6 @@
 import type { components } from "@/types/api.generated";
 import type { LogFieldsConfig } from "@/types/api";
 
-// ── Log Field Config Operations ───────────────────────────────────────────────
-
 export type LogFieldsCatalogLike =
   | components["schemas"]["LogFieldsCatalogResponse"]
   | null

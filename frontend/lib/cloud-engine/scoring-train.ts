@@ -399,7 +399,6 @@ export async function retrainCloudScoring(
       aucAgainstLabels = evaluateMatrixAuc(matrix, traces);
     }
   } catch {
-    // Evaluation against labels is best-effort; do not block retrain if labels are empty.
   }
 
   const res = await fetch(

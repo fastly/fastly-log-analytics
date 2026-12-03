@@ -78,7 +78,6 @@ describe('RestoreFromFosDialog', () => {
     expect(await screen.findByText(/Fastly API key is required to restore from FOS/i)).toBeInTheDocument()
     expect(capturedBody).toBeNull()
 
-    // Submit with Fastly API key only (activeServiceId is null!)
     fireEvent.change(screen.getByLabelText('Fastly API Key'), { target: { value: 'fastly-secret-token-123' } })
     await user.click(screen.getByRole('button', { name: 'Restore from FOS' }))
 
@@ -98,18 +97,15 @@ describe('RestoreFromFosDialog', () => {
     expect(capturedBody).not.toHaveProperty('fos_access_key')
     expect(capturedBody).not.toHaveProperty('fos_secret_key')
 
-    // Summary shows all High-Scale metrics
     expect(screen.getByText('svc-cold-1')).toBeInTheDocument()
     expect(screen.getByText('request, rum_vitals')).toBeInTheDocument()
     expect(screen.getByText('12')).toBeInTheDocument()
     expect(screen.getByText('9')).toBeInTheDocument()
 
-    // Caches invalidated
     const invalidatedKeys = invalidateSpy.mock.calls.map((c) => JSON.stringify(c[0]?.queryKey))
     expect(invalidatedKeys).toContain(JSON.stringify(['services']))
     expect(invalidatedKeys).toContain(JSON.stringify(['bootstrap']))
 
-    // Clicking Open Dashboard invokes onRestored with service_id
     await user.click(screen.getByRole('button', { name: 'Open Dashboard' }))
     expect(onRestored).toHaveBeenCalledWith('svc-cold-1')
   })
@@ -170,7 +166,6 @@ describe('RestoreFromFosDialog', () => {
         fos_region: 'us-east-1',
         fos_prefix: '',
       })
-      // Must never include High-Scale-only keys or blank optional secrets
       expect(capturedBody).not.toHaveProperty('archive_prefix')
       expect(capturedBody).not.toHaveProperty('restore_serving_state')
       expect(capturedBody).not.toHaveProperty('fos_access_key')

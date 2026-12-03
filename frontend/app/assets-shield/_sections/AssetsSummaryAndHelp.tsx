@@ -241,7 +241,6 @@ export function AssetsEfficiencySection({
 }) {
   return (
     <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-      {/* Cache Efficiency stacked horizontal bars */}
       <div
         data-testid="assets-cache-efficiency-card"
         className="bg-card text-card-foreground border border-border rounded-xl p-6 shadow-sm min-h-[540px] [contain-intrinsic-size:540px] [content-visibility:auto]"
@@ -323,7 +322,6 @@ export function AssetsEfficiencySection({
                 })}
               </TooltipProvider>
             </div>
-            {/* Legend */}
             <div className="flex flex-wrap gap-4 mt-6 pt-4 border-t border-border text-xs justify-center">
               {Object.keys(CACHE_STATUS_COLORS).map((status) => (
                 <div key={status} className="flex items-center gap-1.5">
@@ -336,7 +334,6 @@ export function AssetsEfficiencySection({
         )}
       </div>
 
-      {/* Compression Efficiency stacked horizontal bars */}
       <div
         data-testid="assets-compression-card"
         className="bg-card text-card-foreground border border-border rounded-xl p-6 shadow-sm min-h-[540px] [contain-intrinsic-size:540px] [content-visibility:auto]"
@@ -418,7 +415,6 @@ export function AssetsEfficiencySection({
                 })}
               </TooltipProvider>
             </div>
-            {/* Legend */}
             <div className="flex flex-wrap gap-4 mt-6 pt-4 border-t border-border text-xs justify-center">
               {Object.keys(COMPRESSION_COLORS).map((enc) => (
                 <div key={enc} className="flex items-center gap-1.5">
@@ -453,9 +449,7 @@ export function AssetsHelpModal({
     >
       {activeHelp && (
         <div className="space-y-6">
-          {/* Information Rows */}
           <div className="space-y-4 text-left">
-            {/* How it is calculated */}
             <div className="space-y-1.5">
               <h4 className="text-xs uppercase tracking-wider text-muted-foreground font-semibold flex items-center gap-1.5">
                 <span className="h-1.5 w-1.5 rounded-full bg-blue-500" />
@@ -466,7 +460,6 @@ export function AssetsHelpModal({
               </p>
             </div>
 
-            {/* What it means */}
             <div className="space-y-1.5">
               <h4 className="text-xs uppercase tracking-wider text-muted-foreground font-semibold flex items-center gap-1.5">
                 <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
@@ -477,7 +470,6 @@ export function AssetsHelpModal({
               </p>
             </div>
 
-            {/* What to do with it */}
             <div className="space-y-1.5">
               <h4 className="text-xs uppercase tracking-wider text-muted-foreground font-semibold flex items-center gap-1.5">
                 <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
@@ -489,7 +481,6 @@ export function AssetsHelpModal({
             </div>
           </div>
 
-          {/* Action Footer */}
           <div className="flex justify-end pt-2 border-t border-border">
             <button
               onClick={onClose}

@@ -2376,7 +2376,6 @@ def test_bootstrap_retries_409_domain_collision_and_persists_winner(
             name = payload["name"]
             if name.endswith(".edgecompute.app") and len(domain_attempts) < 2:
                 domain_attempts.append(name)
-                # Verify inventory was already persisted with the candidate domain BEFORE the POST.
                 persisted = json.loads(inventory_path.read_text())
                 saved_before_post.append(persisted["services"]["compute"]["domain"])
                 raise provision.APIError(f"Fastly POST {path} returned 409", status=409)

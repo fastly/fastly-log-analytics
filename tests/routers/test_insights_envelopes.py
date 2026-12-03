@@ -1,5 +1,3 @@
-"""Unit, snapshot, and contract tests for Insights envelopes and router helpers."""
-
 from __future__ import annotations
 
 from types import SimpleNamespace

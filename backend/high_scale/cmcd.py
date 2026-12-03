@@ -782,7 +782,6 @@ def _cmcd_aggregates_compute(
 
             tasks.append(("timeseries", _run_timeseries))
 
-    # Consolidate per-session aggregations (new_sessions + session_duration_dist) into one scan.
     sess_group_col = "sid_h" if live_ch else "sid"
     sess_bucket_expr = (
         "toString(toUnixTimestamp(toStartOfInterval(first_ts, INTERVAL {bucket_seconds:UInt32} SECOND)))"
@@ -888,7 +887,6 @@ def _cmcd_aggregates_compute(
 
         tasks.append(("session_duration", _run_session_duration))
 
-    # Split session-level breakdowns (single-scan GROUPING SETS) from flat dimension breakdowns.
     req_content = wanted("top_content")
     req_country = wanted("rebuffer_by_country")
     req_asn = wanted("rebuffer_by_asn")

@@ -130,14 +130,12 @@ def test_prefill_rates_and_prefill_include_snapshot_interval_minutes(monkeypatch
     monkeypatch.setattr(metadata, "get_rum_beacons_avg_per_day", lambda *args: None)
     monkeypatch.setattr(usage, "get_fastly_api_key", lambda service_id: None)
 
-    # Default (no config) -> 5 minutes
     monkeypatch.setattr(config, "load_config", lambda *args: None)
     rates_default = usage.prefill_rates(source)
     assert rates_default.snapshot_interval_minutes == 5
     full_default = asyncio.run(usage.prefill(source))
     assert full_default.snapshot_interval_minutes == 5
 
-    # Configured custom interval -> 60 minutes
     monkeypatch.setattr(
         config,
         "load_config",
@@ -230,7 +228,6 @@ def test_prefill_rates_survives_inf_and_null_provisioning_blocks(monkeypatch, ba
         ("uk-east-1", {}, "MBZ100", 0.08),
         ("jp-central-1", {}, "MBZ200", 0.12),
         ("au-east-1", {}, "MBZ200", 0.12),
-        # Explicit Admin override wins over fos_region auto-derivation.
         ("us-east-1", {"billing_zone": "Global", "cdn_egress_rate_per_gb": 0.18}, "Global", 0.18),
     ],
 )

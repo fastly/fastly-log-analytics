@@ -21,20 +21,18 @@ from backend.utils.runtime_modes import mock_mode_enabled
 logger = logging.getLogger(__name__)
 
 
-# ── Fastly constants, SigV4 VCL & CDN VCL helpers (folded from utils.py) ─────
-
 FASTLY_LOG_FIELDS = ("log", "log_records", "log_entries", "logging_requests")
 
 SHIELD_MAP = {
     "us-east-1": "iad-va-us",  # Ashburn, VA
     "us-west": "bfi-wa-us",  # Seattle, WA (BFI)
     "us-central-1": "chi-il-us",  # Chicago, IL (CHI)
-    "eu-central-1": "frankfurt-de",  # Frankfurt, Germany
+    "eu-central-1": "frankfurt-de",
     "eu-south-1": "mxp-milan-it",  # Milan, Italy
     "eu-west-1": "mxp-paris-fr",  # Paris, France
-    "uk-east-1": "london-uk",  # London, UK
+    "uk-east-1": "london-uk",
     "jp-central-1": "nrt-tokyo-jp",  # Tokyo, Japan (NRT)
-    "au-east-1": "sydney-au",  # Sydney, Australia
+    "au-east-1": "sydney-au",
 }
 
 
@@ -415,8 +413,6 @@ sub vcl_log {
     return vcl
 
 
-# ── RUM VCL snippet generation and provisioning helpers (folded from rum_provisioning.py) ──
-
 RUM_RECV_NAME = "RUM - Recv"
 RUM_DELIVER_SET_COOKIE_NAME = "RUM - Set cookies"
 RUM_DELIVER_TIMING_NAME = "RUM - Request timing"
@@ -492,7 +488,6 @@ def generate_rum_recv_parts() -> tuple[str, str]:
 
 
 def _generate_recv_vcl() -> str:
-    """Recv stage: handle RUM beacons."""
     return (
         """# Edge-only (first hop, no restarts) block for RUM
 if (req.restarts == 0 && fastly.ff.visits_this_service == 0) {
@@ -546,7 +541,6 @@ def generate_rum_log_format() -> str:
 
 
 def _generate_beacon_response_vcl() -> str:
-    """Mark and terminate a RUM beacon after its fields were captured."""
     return """# Mark beacon to skip S3 logging (already logged separately to metadata DB)
 set req.http.x-skip-rum-logging = "1";
 
@@ -583,7 +577,6 @@ if ({path_condition} && req.method == "GET") {{
 
 
 def _generate_sigv4_sign_vcl(faro_version: str | None = None) -> str:
-    """SigV4 signing for FOS requests in miss/pass stages."""
     if faro_version is None:
         path_guard = 'req.url.path == "/js/rum.js"'
     else:
@@ -715,9 +708,6 @@ def generate_rum_asset_fetch_vcl(shield_pop: str = "iad-va-us", faro_version: st
     if faro_version is not None:
         snippets[RUM_FARO_FETCH_NAME] = _generate_faro_fetch_vcl()
     return snippets
-
-
-# ── Canned Fastly API responses for E2E (formerly backend.core.fastly.mock_fixtures) ──
 
 
 def is_mock_mode() -> bool:
@@ -880,7 +870,6 @@ def _wait_strategy(method: str) -> Callable[[tenacity.RetryCallState], float]:
 
 
 def _request(method, path, *, data, headers, expect_empty, max_retries, timeout, base=API_BASE):
-    """Shared transport for ``fastly()`` and ``fastly_raw()``."""
     try:
         from backend.utils.telemetry import tracked_call
 

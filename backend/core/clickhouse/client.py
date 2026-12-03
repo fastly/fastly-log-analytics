@@ -914,9 +914,6 @@ def _require_client(client: ClickHouseClient | None) -> ClickHouseClient:
     return result
 
 
-# ── ClickHouse OTel Metrics ──
-
-
 @cache
 def _instrument(name: str, kind: str, unit: str = "") -> Any:
     meter = get_meter()

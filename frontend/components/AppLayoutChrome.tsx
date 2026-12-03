@@ -82,7 +82,7 @@ export function TimezoneSwitcher() {
         if (!value) return
         if (value === SYSTEM_TIME_VALUE) {
           try { setSystemTimezone(Intl.DateTimeFormat().resolvedOptions().timeZone) }
-          catch { /* leave current zone in place */ }
+          catch {  }
         } else {
           setTimezone(value)
         }

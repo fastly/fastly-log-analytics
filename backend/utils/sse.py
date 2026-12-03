@@ -99,7 +99,6 @@ def _stream_from_worker(
     maxsize: int = 10,
     q: _AbortableQueue | None = None,
 ) -> Generator[Any]:
-    """Run *worker(q)* in a daemon thread and yield items it puts into the queue until ``None``."""
     if q is None:
         q = _AbortableQueue(maxsize=maxsize)
     ctx = contextvars.copy_context()

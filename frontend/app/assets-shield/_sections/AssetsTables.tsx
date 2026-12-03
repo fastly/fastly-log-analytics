@@ -196,7 +196,6 @@ export function AssetsHotspotsSection({
 }) {
   return (
     <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-      {/* Large Uncompressed Assets table */}
       <div
         data-testid="assets-uncompressed-card"
         className="bg-card text-card-foreground border border-border rounded-xl p-6 shadow-sm overflow-hidden flex flex-col min-h-[320px] [contain-intrinsic-size:360px] [content-visibility:auto]"
@@ -223,7 +222,6 @@ export function AssetsHotspotsSection({
         <LargeUncompressedTable rows={largeUncompressed} isLoading={isLoading} isDeferred={isDeferred} urlHrefPrefix={urlFilterHrefPrefix} />
       </div>
 
-      {/* Low Cache-TTL table */}
       <div
         data-testid="assets-low-ttl-card"
         className="bg-card text-card-foreground border border-border rounded-xl p-6 shadow-sm overflow-hidden flex flex-col min-h-[320px] [contain-intrinsic-size:360px] [content-visibility:auto]"

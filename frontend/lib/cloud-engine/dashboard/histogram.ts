@@ -1,6 +1,7 @@
 // Byte-compatible with compute/cloud/src/ingest/hist.rs `Hist`: 672 log-spaced buckets over
-// [100 µs, 60 s) (~2% wide, matching High-Scale DDSketch GAMMA = 1.02) plus legacy v1 (128
-// buckets) decoding, underflow, overflow and exact min/max in integer microseconds.
+// [100 µs, 60 s) (~2% wide, matching High-Scale DDSketch GAMMA = 1.02) plus v3 signed-slot
+// encoding and legacy v1 (128 buckets) / v2 decoding, underflow, overflow and exact min/max in µs.
+// V3 blob: `[3, varint under, varint over, zigzag min, zigzag max, (zigzag slot, varint count)...]`.
 // V2 blob: `[2, varint under, varint over, zigzag min, zigzag max, (varint bucket, varint count)...]`.
 // V1 blob: `[1, varint under, varint over, zigzag min, zigzag max, (u8 bucket, varint count)...]`.
 const VERSION = 2;
@@ -74,7 +75,7 @@ export class Histogram {
   /** Count per bucket index. */
   readonly buckets = new Map<number, number>();
 
-  /** A well-formed, non-empty blob (v2 or legacy v1), or null. */
+  /** A well-formed, non-empty blob (v3, v2, or legacy v1), or null. */
   static fromBytes(blob: Uint8Array): Histogram | null {
     const ver = blob[0];
     if (ver !== VERSION && ver !== VERSION_V1 && ver !== VERSION_V3) return null;

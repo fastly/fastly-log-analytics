@@ -1,5 +1,3 @@
-"""Unit tests for High-Scale cold-start restore from FOS (Feature F6 / M2)."""
-
 from __future__ import annotations
 
 import io
@@ -50,9 +48,6 @@ from tests.high_scale.conftest import ReplayClickHouseClient, make_test_archive_
 NOW = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
 
 
-# ── Local in-memory doubles ──────────────────────────────────────────────────
-
-
 class _FakeNoSuchKeyError(Exception):
     def __init__(self, key: str) -> None:
         super().__init__(f"NoSuchKey: {key}")
@@ -64,8 +59,6 @@ class _FakeS3Exceptions:
 
 
 class _FakeS3Client:
-    """In-memory S3 client supporting get_object, put_object, head_object, delete_object, and pagination."""
-
     exceptions = _FakeS3Exceptions()
 
     def __init__(self, *, use_paginator: bool = True, page_size: int = 2) -> None:
@@ -74,7 +67,6 @@ class _FakeS3Client:
         self._use_paginator = use_paginator
         self._page_size = page_size
         if not use_paginator:
-            # Remove get_paginator attribute so S3ObjectStore exercises the ContinuationToken fallback.
             self.get_paginator = None  # type: ignore[assignment]
 
     def put_object(self, *, Bucket: str, Key: str, Body: bytes, **_kwargs: Any) -> dict[str, Any]:
@@ -135,8 +127,6 @@ class _FakeS3Client:
 
 
 class _InMemoryControlPlane:
-    """In-memory High-Scale control plane double for cold-start restore tests."""
-
     def __init__(self, *, owner_epoch: int = 1) -> None:
         self.schema_created = False
         self._owner_epoch = owner_epoch
@@ -320,9 +310,6 @@ def _sample_dr_state(service_id: str = "svc_prod") -> dict[str, Any]:
     }
 
 
-# ── 1. ObjectStore.list_keys & ArchivePublication.list_committed_manifests ───
-
-
 @pytest.mark.no_postgres
 def test_in_memory_object_store_list_keys() -> None:
     store = InMemoryObjectStore()
@@ -353,9 +340,7 @@ def test_s3_object_store_list_keys_pagination_and_prefix_stripping(use_paginator
     store.put("archive/manifests/m3.commit", b"3")
     store.put("archive/manifests/m1.commit", b"1")
     store.put("archive/manifests/m2.commit", b"2")
-    # Sibling prefix that must NOT match "archive/manifests/"
     s3.put_object(Bucket="my-bucket", Key="high-scale/archive/archive/manifests_other/x.commit", Body=b"x")
-    # Unrelated bucket prefix
     s3.put_object(Bucket="my-bucket", Key="other/archive/manifests/y.commit", Body=b"y")
 
     keys = store.list_keys("archive/manifests/")
@@ -365,7 +350,6 @@ def test_s3_object_store_list_keys_pagination_and_prefix_stripping(use_paginator
         "archive/manifests/m3.commit",
     ]
     assert s3.list_prefixes[0] == "high-scale/archive/archive/manifests/"
-    # Verify returned keys round-trip cleanly with get() and exists()
     for key in keys:
         assert store.exists(key)
         assert store.get(key) in {b"1", b"2", b"3"}
@@ -407,12 +391,9 @@ def test_list_committed_manifests_filters_uncommitted_corrupted_and_service_id()
     archive.publish(m1, b1)
     archive.publish(m_other, b_other)
 
-    # Uncommitted .json without .commit must be ignored
     store.put("archive/manifests/uncommitted.json", b'{"manifest_id":"uncommitted"}')
-    # Corrupted .commit (bad JSON) must be skipped without aborting
     store.put("archive/manifests/corrupt-json.json", b'{"manifest_id":"corrupt-json"}')
     store.put("archive/manifests/corrupt-json.commit", b"{not-valid-json")
-    # Checksum mismatch .commit must be skipped without aborting
     store.put("archive/manifests/bad-hash.json", store.get("archive/manifests/m-older.json"))
     store.put(
         "archive/manifests/bad-hash.commit",
@@ -430,9 +411,6 @@ def test_list_committed_manifests_filters_uncommitted_corrupted_and_service_id()
 
     all_manifests = archive.list_committed_manifests()
     assert [m.manifest_id for m in all_manifests] == ["m-older", "m-other-svc", "m-newer"]
-
-
-# ── 2. Full End-to-End Cold-Start Restore Across All 3 Domains ───────────────
 
 
 @pytest.mark.no_postgres
@@ -559,7 +537,7 @@ def test_full_end_to_end_cold_start_restore_all_three_domains() -> None:
     assert result.dr_state_restored is True
     assert result.views_restored == 1
     assert result.alerts_restored == 1
-    assert result.scoring_labels_restored == 1  # invalid label filtered out
+    assert result.scoring_labels_restored == 1
     assert result.audit_logs_restored == 1
     assert result.manifests_registered == 3
     assert set(result.domains_rebuilt.keys()) == {"request", "rum_vitals", "rum_errors"}
@@ -568,7 +546,6 @@ def test_full_end_to_end_cold_start_restore_all_three_domains() -> None:
     assert result.domains_rebuilt["rum_vitals"]["rows_replayed"] == 1
     assert result.domains_rebuilt["rum_errors"]["rows_replayed"] == 1
 
-    # Verify Fastly API key minted a bucket-scoped FOS key
     assert mint_calls == [
         {
             "desc": "fos-log-analysis-svc_prod",
@@ -581,7 +558,6 @@ def test_full_end_to_end_cold_start_restore_all_three_domains() -> None:
     assert control.schema_created is True
     assert cleared_clients == ["svc_prod"]
 
-    # Verify reconstructed config
     cfg = saved_configs["svc_prod"]
     assert cfg["fos_access_key_id"] == "minted-ak"
     assert cfg["fos_secret_access_key"] == "minted-sk"
@@ -591,7 +567,6 @@ def test_full_end_to_end_cold_start_restore_all_three_domains() -> None:
     assert cfg["cdn_url"] == ""  # cleared because cdn_secret was absent
     assert cfg["provisioning"]["cron_sync"]["snapshot_interval_minutes"] == 15
 
-    # Verify Postgres metadata rows
     view_row = con.execute("SELECT * FROM views WHERE id = 'view-1'").fetchone()
     assert view_row is not None and view_row["service_id"] == "svc_prod"
     assert json.loads(view_row["filters_json"]) == {"status": "5xx"}
@@ -607,9 +582,6 @@ def test_full_end_to_end_cold_start_restore_all_three_domains() -> None:
 
     audit_rows = con.execute("SELECT * FROM audit_logs").fetchall()
     assert len(audit_rows) == 1 and audit_rows[0]["source_name"] == "svc_prod"
-
-
-# ── 3. Explicit FOS Keys Fallback vs Partial/Missing Credentials ─────────────
 
 
 @pytest.mark.no_postgres
@@ -671,9 +643,6 @@ def test_restore_rejects_removed_fos_key_kwargs() -> None:
         )
 
 
-# ── 4. Missing & Malformed meta/dr_state.json + cdn_url Clearing ─────────────
-
-
 @pytest.mark.no_postgres
 def test_malformed_dr_state_falls_back_gracefully() -> None:
     s3 = _FakeS3Client()
@@ -718,16 +687,12 @@ def test_reconstruct_service_config_clears_cdn_url_without_cdn_secret() -> None:
     assert cfg["prefix"] == "p1"
 
 
-# ── 5. Grace Classification, Anti-Double-Ingest & Idempotent Re-Run ──────────
-
-
 @pytest.mark.no_postgres
 def test_grace_classification_and_idempotent_rerun_zero_duplicates() -> None:
     s3 = _FakeS3Client()
     s3.put_object(Bucket="bkt", Key="meta/dr_state.json", Body=json.dumps(_sample_dr_state("svc_idem")).encode())
 
     archive = ArchivePublication(InMemoryObjectStore())
-    # In-grace manifest: deletion deadline is in the future (> NOW - 1h)
     m_recent, b_recent = make_test_archive_manifest(
         "m-in-grace",
         NOW - timedelta(minutes=20),
@@ -738,7 +703,6 @@ def test_grace_classification_and_idempotent_rerun_zero_duplicates() -> None:
         retention_deadline=NOW + timedelta(minutes=5),
         deletion_deadline=NOW + timedelta(minutes=20),
     )
-    # Past-grace historical manifest: deletion deadline was 2 days ago (< NOW - 1h)
     m_old, b_old = make_test_archive_manifest(
         "m-past-grace",
         NOW - timedelta(days=5),
@@ -779,7 +743,6 @@ def test_grace_classification_and_idempotent_rerun_zero_duplicates() -> None:
     assert control.restored_sources[("svc_idem", m_recent.sources[0].key)]["status"] == "acknowledged"
     assert control.restored_sources[("svc_idem", m_old.sources[0].key)]["status"] == "source_deleted"
 
-    # Simulate an owner epoch bump before a second restore run to verify prior-epoch tolerance
     control.owners["svc_idem"] = OwnerEpochRecord(
         service_id="svc_idem",
         owner_epoch=2,
@@ -793,18 +756,14 @@ def test_grace_classification_and_idempotent_rerun_zero_duplicates() -> None:
 
     second = restore_from_fos(**common_kwargs)
     assert second.manifests_registered == 2
-    assert second.audit_logs_restored == 0  # WHERE NOT EXISTS skipped duplicate
+    assert second.audit_logs_restored == 0
 
-    # Zero duplicate rows across all 4 metadata tables and control plane
     assert con.execute("SELECT COUNT(*) FROM views").fetchone()[0] == 1
     assert con.execute("SELECT COUNT(*) FROM alerts").fetchone()[0] == 1
     assert con.execute("SELECT COUNT(*) FROM scoring_labels").fetchone()[0] == 1
     assert con.execute("SELECT COUNT(*) FROM audit_logs").fetchone()[0] == 1
     assert len(control.manifests) == 2
     assert len(control.restored_sources) == 2
-
-
-# ── 6. Real PostgresControlPlane.transaction() SQL Test ──────────────────────
 
 
 @pytest.mark.no_postgres
@@ -850,9 +809,6 @@ def test_record_restored_archive_sources_with_real_postgres_control_plane() -> N
     assert params[8] == "m-pg-sql"
     assert params[9] == 3
     assert params[10] == 2
-
-
-# ── 7. Admin API Tests ───────────────────────────────────────────────────────
 
 
 def _build_isolated_high_scale_app(*, allow_admin: bool = True) -> FastAPI:
@@ -950,14 +906,14 @@ def test_admin_api_restore_from_fos_403_for_non_admin() -> None:
 @pytest.mark.parametrize(
     "payload",
     [
-        {"service_id": "svc_api", "bucket": "bkt", "region": "us-east-1"},  # missing fastly_api_key
+        {"service_id": "svc_api", "bucket": "bkt", "region": "us-east-1"},
         {
             "service_id": "svc_api",
             "bucket": "bkt",
             "region": "us-east-1",
             "fastly_api_key": "tok",
             "fos_access_key": "only-ak",
-        },  # extra="forbid"
+        },
         {
             "service_id": "svc_api",
             "bucket": "bkt",
@@ -965,16 +921,16 @@ def test_admin_api_restore_from_fos_403_for_non_admin() -> None:
             "fastly_api_key": "tok",
             "fos_access_key": "ak",
             "fos_secret_key": "sk",
-        },  # removed manual FOS keys
-        {"service_id": "../bad", "bucket": "bkt", "region": "us-east-1", "fastly_api_key": "tok"},  # bad service_id
-        {"service_id": "svc_api", "bucket": "   ", "region": "us-east-1", "fastly_api_key": "tok"},  # blank bucket
+        },
+        {"service_id": "../bad", "bucket": "bkt", "region": "us-east-1", "fastly_api_key": "tok"},
+        {"service_id": "svc_api", "bucket": "   ", "region": "us-east-1", "fastly_api_key": "tok"},
         {
             "service_id": "svc_api",
             "bucket": "bkt",
             "region": "us-east-1",
             "fastly_api_key": "tok",
             "unexpected_field": 1,
-        },  # extra="forbid"
+        },
     ],
 )
 def test_admin_api_restore_from_fos_422_validation(payload: dict[str, Any]) -> None:
@@ -1025,9 +981,6 @@ def test_scrub_secrets_redacts_raw_and_url_encoded_values() -> None:
     assert secret not in scrubbed
     assert "s3cr3t%2Bvalue%2Fwith%3Dchars" not in scrubbed
     assert scrubbed.count("[REDACTED]") == 2
-
-
-# ── 8. CLI Tests (scripts/restore_from_fos.py) ───────────────────────────────
 
 
 @pytest.mark.no_postgres
@@ -1264,9 +1217,6 @@ def test_cli_scrubs_sentinel_secrets_from_stderr(
     assert "[REDACTED]" in captured.err
 
 
-# ── 9. Security, Integrity & Edge-Case Regression Tests ──────────────────────
-
-
 @pytest.mark.no_postgres
 @pytest.mark.security_regression
 def test_admin_api_scrubs_minted_fos_secrets_on_post_mint_exception(
@@ -1445,7 +1395,6 @@ def test_mismatched_dr_state_service_id_rejected_without_writes(
     assert con.execute("SELECT COUNT(*) FROM scoring_labels").fetchone()[0] == 0
     assert con.execute("SELECT COUNT(*) FROM audit_logs").fetchone()[0] == 0
 
-    # Verify Admin API maps mismatched service_id ValueError to HTTP 400
     monkeypatch.setattr(cold_start_restore, "_build_direct_fos_s3_client", lambda **_kwargs: s3)
     monkeypatch.setattr(
         cold_start_restore,
@@ -1604,7 +1553,6 @@ def test_register_manifest_idempotent_preserves_value_error_when_archive_manifes
 def test_s3_object_store_list_keys_ignores_directory_marker_object(use_paginator: bool) -> None:
     s3 = _FakeS3Client(use_paginator=use_paginator, page_size=2)
     store = S3ObjectStore(s3, bucket="my-bucket", prefix="high-scale/archive")
-    # Zero-byte directory placeholder equal to f"{self._prefix}/"
     s3.put_object(Bucket="my-bucket", Key="high-scale/archive/", Body=b"")
     store.put("archive/manifests/m1.commit", b"1")
 
@@ -1796,9 +1744,6 @@ def test_compute_warm_window_and_replay_with_90_day_old_manifest() -> None:
     assert result.domains_rebuilt["request"]["rows_replayed"] == 1
 
 
-# ── 10. Exception Chain & Nested DR State Regression Tests ───────────────────
-
-
 @pytest.mark.no_postgres
 @pytest.mark.security_regression
 @pytest.mark.parametrize("phase", ["pre_mint", "post_mint"])
@@ -1939,16 +1884,12 @@ def test_mismatched_nested_service_config_service_id_rejected_without_writes() -
     assert con.execute("SELECT COUNT(*) FROM audit_logs").fetchone()[0] == 0
 
 
-# ── 11. Tenant Isolation & Restore Security Hardening Regression Tests ───────
-
-
 @pytest.mark.no_postgres
 @pytest.mark.security_regression
 def test_cross_service_pk_collision_remints_uuids_and_preserves_other_tenant_rows() -> None:
     con = _make_sqlite_metadata_db()
     s3 = _FakeS3Client()
 
-    # Restore svc_a first with fixed IDs ("view-1", "alert-1", "lbl-1")
     dr_a = _sample_dr_state("svc_a")
     dr_a["views"][0]["name"] = "Tenant A Exclusive View"
     dr_a["alerts"][0]["name"] = "Tenant A Exclusive Alert"
@@ -1972,7 +1913,6 @@ def test_cross_service_pk_collision_remints_uuids_and_preserves_other_tenant_row
         now=NOW,
     )
 
-    # Now restore svc_b whose dr_state collides on "view-1", "alert-1", and "lbl-1"
     dr_b = _sample_dr_state("svc_b")
     dr_b["views"][0]["name"] = "Tenant B View"
     dr_b["alerts"][0]["name"] = "Tenant B Alert"
@@ -1999,7 +1939,6 @@ def test_cross_service_pk_collision_remints_uuids_and_preserves_other_tenant_row
     assert res_b.alerts_restored == 1
     assert res_b.scoring_labels_restored == 1
 
-    # svc_a's original rows MUST remain 100% intact and owned by svc_a!
     view_a = con.execute("SELECT service_id, name FROM views WHERE id = 'view-1'").fetchone()
     assert view_a is not None and view_a["service_id"] == "svc_a" and view_a["name"] == "Tenant A Exclusive View"
 
@@ -2009,7 +1948,6 @@ def test_cross_service_pk_collision_remints_uuids_and_preserves_other_tenant_row
     lbl_a = con.execute("SELECT service_id, notes FROM scoring_labels WHERE id = 'lbl-1'").fetchone()
     assert lbl_a is not None and lbl_a["service_id"] == "svc_a" and lbl_a["notes"] == "tenant-a-note"
 
-    # svc_b's restored rows exist under freshly minted UUIDs
     view_b = con.execute("SELECT id, name FROM views WHERE service_id = 'svc_b'").fetchone()
     assert view_b is not None and view_b["id"] != "view-1" and view_b["name"] == "Tenant B View"
 
@@ -2116,7 +2054,6 @@ def test_restore_validates_bucket_and_prefix_and_clears_bootstrap_cache() -> Non
                 fastly_api_key="tok",
             )
 
-    # Verify routers.bootstrap._bootstrap_cache is busted when restore_from_fos saves config
     from backend.routers import bootstrap as bootstrap_mod
 
     bootstrap_mod._bootstrap_cache["__test_stale__"] = {"stale": True}
@@ -2148,7 +2085,6 @@ def test_restore_deterministic_uuid5_idempotency_and_same_service_scoring_label_
     con = _make_sqlite_metadata_db()
     s3 = _FakeS3Client()
 
-    # 1. Seed svc_a with ("view-1", "alert-1", "lbl-1") and sid="sid-initial"
     dr_a = _sample_dr_state("svc_a")
     dr_a["scoring_labels"][0]["id"] = "lbl-1"
     dr_a["scoring_labels"][0]["sid"] = "sid-initial"
@@ -2172,7 +2108,6 @@ def test_restore_deterministic_uuid5_idempotency_and_same_service_scoring_label_
         now=NOW,
     )
 
-    # 2. Same-service restore on svc_a where scoring_labels reuses id="lbl-1" for a DIFFERENT sid="sid-new"
     dr_a_sid_change = _sample_dr_state("svc_a")
     dr_a_sid_change["scoring_labels"][0]["id"] = "lbl-1"
     dr_a_sid_change["scoring_labels"][0]["sid"] = "sid-new"
@@ -2203,7 +2138,6 @@ def test_restore_deterministic_uuid5_idempotency_and_same_service_scoring_label_
     assert a_labels["sid-initial"] == ("lbl-1", "bad")
     assert "sid-new" in a_labels and a_labels["sid-new"][0] != "lbl-1" and a_labels["sid-new"][1] == "good"
 
-    # 3. Cross-service restore on svc_b colliding on "view-1", "alert-1", "lbl-1" run TWICE must be 100% idempotent (0 duplicates)
     dr_b = _sample_dr_state("svc_b")
     dr_b["views"][0]["name"] = "Svc B Run 1"
     dr_b["alerts"][0]["name"] = "Svc B Alert Run 1"

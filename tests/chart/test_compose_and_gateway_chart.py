@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-"""Compose YAML tags and admin/public Caddy gateway chart runtime gates."""
-
 import json
 import os
 import re
@@ -415,7 +413,6 @@ def test_public_gateway_strips_both_admin_credentials_and_keeps_analyst_marker(
             finally:
                 connection.close()
 
-        # Frontend route strips Accept-Encoding upstream and gzip-compresses >=512B responses.
         fe_conn = HTTPConnection("127.0.0.1", port, timeout=3)
         try:
             fe_conn.request(

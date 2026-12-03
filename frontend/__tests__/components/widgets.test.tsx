@@ -2170,7 +2170,6 @@ describe('TimeSeriesChart, ScorerSeries, PlotlyChart, TrafficChart, CardGrid, Fi
       expect(view.container.querySelectorAll('[aria-hidden="true"]')).toHaveLength(2)
       view.unmount()
 
-      // Fallback when requestIdleCallback is unavailable + cleanup before timer fires.
       vi.useFakeTimers()
       try {
         vi.stubGlobal('requestAnimationFrame', reqRaf)
@@ -2191,7 +2190,6 @@ describe('TimeSeriesChart, ScorerSeries, PlotlyChart, TrafficChart, CardGrid, Fi
         expect(fallbackView.container.querySelector('[aria-hidden="true"]')).not.toBeNull()
         fallbackView.unmount()
 
-        // Unmount before rAF fires cancels rAF handle.
         const earlyView = render(<MapPrewarm />)
         const pendingRafId = rafQueue.at(-1)!.id
         earlyView.unmount()

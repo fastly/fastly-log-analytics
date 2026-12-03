@@ -40,7 +40,6 @@ const FIXTURES = {
   preTtlBuckets: loadSummaryFixtures("origin-summaries"),
 };
 type FixtureName = keyof typeof FIXTURES;
-/** Synthetic summary variants for paths no binary fixture here holds (pre-`value` / pre-`ttl_bucket` fallback, `urls/ttl_bucket` exact buckets). */
 const EDITS: Partial<Record<FixtureName, (rows: Record<string, unknown>[]) => Record<string, unknown>[]>> = {
   preValue: (rows) => rows.filter((row) => row.bundle !== "value" && !(row.bundle === "dim_totals" && row.value === "value")),
   ttlBuckets: (rows) => {
@@ -105,7 +104,6 @@ const insights: Answer = async (source, spec) => {
   const result = await insightsBaselineFromRollup(body as InsightsRequest, [], source, undefined, spec)
     .finally(() => vi.useRealTimers());
   if (!result) return null;
-  // Window rows naming every baseline city and ASN, so each `b_*` column is filled.
   const city = [...(result.rollup.dims.get("city")?.keys() ?? [])].map((key) => {
     const [country, name] = JSON.parse(key) as [string, string];
     return { country, city: name };
@@ -184,7 +182,6 @@ const PAGES: Record<string, Page> = {
     spec: SECURITY_THREAT_INTEL_SUMMARY_SPEC,
     fixtures: ["securityValue"],
     answers: [security("/api/security/threat-intel")],
-    // WAF rule and bot columns; see security-rollup.test.ts "reads the field totals ...".
     elsewhere: ["group field_totals"],
   },
   insights: {
@@ -205,10 +202,8 @@ const PAGES: Record<string, Page> = {
   },
 };
 
-/** One fixture's raw windows and a summary set, as the server lists them, with its files' bytes. */
 type Listing = { raw: ManifestFile[]; summaries: ManifestFile[]; buffers: Record<string, ArrayBuffer> };
 
-/** The fixture's window summaries, or its fullest hour bundle of each hour, today's layout or the announced one. */
 async function listing(name: FixtureName, set: "window" | "hour", layout: boolean): Promise<Listing> {
   const fixture = FIXTURES[name];
   const hours = new Map<string, ManifestFile>();
@@ -315,7 +310,6 @@ describe.each(Object.entries(PAGES))("%s from projected summaries", (_name, page
     30_000,
   );
 
-  /** A spec without one group or column must change some answer, or throw: the spec holds nothing a page does not read. */
   it("needs every group and column of its spec", async () => {
     const differs: Record<string, boolean> = {};
     const reduced = [

@@ -255,8 +255,6 @@ describe("runDashboard", () => {
     );
     const events: string[] = [];
     const hitCount = local.length + opfsKeys.length;
-    // Network replies wait for every cache hit (or 1s), so a hit that queues
-    // behind the network pool lands after the network events.
     const slowNetwork = async () => {
       const deadline = Date.now() + 1000;
       while (
@@ -296,7 +294,6 @@ describe("runDashboard", () => {
     });
     expect(result.totalRequests).toBe(9);
     expect(result.stats).toMatchObject({ cached: 3, fetched: 6 });
-    // Every cache hit resolves before the first network fetch completes.
     expect(events.slice(0, local.length).sort()).toEqual(
       local.map((k) => `cache:${k}`),
     );
@@ -509,7 +506,6 @@ describe("runDashboard", () => {
       next_cursor: null,
       complete: true,
     };
-    // A listing this young would be served again; the new file lands on a later run.
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(Date.now() + SNAPSHOT_REUSE_MS);
     let second;
@@ -528,7 +524,6 @@ describe("runDashboard", () => {
       cached: 2,
       rows: 4,
     });
-    // f1 and f2 were satisfied directly from per-file rollups without calling fetchFile again.
     expect([...source.log.files].sort()).toEqual(["f1", "f2", "f3"]);
 
     const coldSource = fixtureSource(pages, buffers);
@@ -540,7 +535,6 @@ describe("runDashboard", () => {
     expect(second.totalRequests).toBe(cold.totalRequests);
     expect(second.hasBytes).toBe(cold.hasBytes);
     expect(second.buckets).toEqual(cold.buckets);
-    // `all` lists values in merge order, which differs between rollups and reads.
     const unordered = (cards: typeof cold.cards) =>
       Object.fromEntries(
         Object.entries(cards).map(([field, card]) => [
@@ -976,7 +970,6 @@ describe("runDashboard", () => {
     const { stats: _expectedStats, ...wholeAnswer } = expected;
     expect(answer).toEqual(wholeAnswer);
 
-    // A repeat view reads the persisted projections instead of the network.
     const again = await runDashboard(ranged, options);
     expect(ranges.reduce((sum, [, start, end]) => sum + end - start, 0)).toBe(fetched);
     expect(fetchFile).not.toHaveBeenCalled();
@@ -986,7 +979,6 @@ describe("runDashboard", () => {
 
   it("reads only the row groups of an unfiltered edge compact whose timestamps reach into the range", async () => {
     rangedReadsOnly();
-    // An hour compact of six ten-minute row groups, like the closed hour a relative range starts in.
     const n = 1200;
     const at = (i: number) => T0 + Math.floor(i / 200) * 600_000 + (i % 200) * 3000;
     let seed = 7;
@@ -1087,7 +1079,6 @@ describe("runDashboard", () => {
     }, { from: "2026-10-29T10:53:30Z", to: "2026-10-29T11:30:00Z", concurrency: 1 });
     expect(order[0]).toBe("hour");
     expect([...new Set(order)]).toEqual(["hour", "w2", "w1", "w0"]);
-    // 10:53:30–11:00 holds the last 65 rows of the hour, plus one row per window.
     expect(result.totalRequests).toBe(65 + 3);
   });
 
@@ -1352,7 +1343,6 @@ describe("runDashboard", () => {
         { value: 7, count: 1 },
       ],
     });
-    // Rollups cached without the custom field can't answer it, so files are read again.
     expect([...source.log.files].sort()).toEqual(["f1", "f1", "f2", "f2"]);
 
     const again = await runDashboard(source, { ...range, customFields });
@@ -1401,7 +1391,6 @@ describe("runDashboard", () => {
       urls[i] = `/item/${hash}`;
       digests[i] = `digest-${hash.toString(16).padStart(8, "0")}`;
     }
-    // Give two URLs a higher count and test numeric tie-breaking among count=2 and count=1.
     urls[0] = "/item/10";
     urls[1] = "/item/10";
     urls[2] = "/item/2";
@@ -1632,8 +1621,6 @@ describe("dashboard filters", () => {
       [[f("exclude", "age", "120"), f("include", "ttl", "3600")], 1],
     ];
 
-    // One single-row file per row, so every cached rollup classifies as
-    // all-or-none and the warm filtered run never re-reads Parquet.
     const files = await Promise.all(
       numericRows.map(async (r, i) => ({
         key: `pq/numeric-${i}.parquet`,
@@ -1891,7 +1878,6 @@ describe("dashboard filters", () => {
       const { newSource, run } = await customFilterWindow(selective);
       const warm = newSource();
       expect((await run(warm)).totalRequests).toBe(4);
-      // A built-in filter makes the window resident before the custom column is needed.
       expect((await run(warm, [f("include", "country", "US")])).totalRequests).toBe(3);
       expect((await run(warm, [f("include", "tenant", "nope-xyz")])).totalRequests).toBe(0);
       const filtered = await run(warm, [f("include", "tenant", "acme")]);
@@ -2043,8 +2029,6 @@ describe("dashboard filters", () => {
       [kNone, kAll, kPartial].sort(),
     );
 
-    // Filter where kNone has 0 matches ("none"), kAll has 100% matches ("all"),
-    // and only kPartial has mixed rows ("partial").
     const filtered = await runDashboard(source, {
       from: "2026-10-29T10:00:00Z",
       to: "2026-10-29T10:05:00Z",
@@ -2056,7 +2040,6 @@ describe("dashboard filters", () => {
       { value: "US", count: 2 },
       { value: "CA", count: 1 },
     ]);
-    // Only kPartial needed to be read from source.fetchFile for DuckDB ingestion!
     expect([...source.log.files].sort()).toEqual(
       [kNone, kAll, kPartial, kPartial].sort(),
     );

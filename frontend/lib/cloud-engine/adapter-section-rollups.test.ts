@@ -21,7 +21,6 @@ vi.mock("./value-rollup", async (importOriginal) => ({
   valueFromRollup: vi.fn(async () => null),
 }));
 
-// Without a service the raw scan skips the field catalog.
 const post = (path: string, body: Record<string, unknown>, service?: string) =>
   handleCloudAnalyticalRequest(new Request(`http://localhost${path}`, {
     method: "POST",

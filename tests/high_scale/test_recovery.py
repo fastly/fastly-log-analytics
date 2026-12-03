@@ -1,5 +1,3 @@
-"""Regression coverage for the native RUM chart producer, fields, filters, environments, and late discovery."""
-
 from __future__ import annotations
 
 import gzip
@@ -65,8 +63,6 @@ from dataclasses import replace
 
 from backend.high_scale.archive import HighScaleBatch, PublicationStatus
 from backend.high_scale.recovery import replay_origin_projections
-
-# ── Merged from tests/high_scale/test_recovery.py ──
 
 NOW = datetime(2026, 9, 14, 12, 0, tzinfo=UTC)
 _manifest = partial(
@@ -704,9 +700,6 @@ def test_cli_replace_existing_and_projection_routing(cli, monkeypatch, tmp_path)
     assert cli.main() == 0 and rum_adapters == ["facts"]
     assert seen["purge"]["domain"] == "rum_errors" and seen["purge"]["service_id"] == "svc"
     assert seen["rebuild"]["domain"] == "rum_errors" and seen["rebuild"]["service_id"] == "svc"
-
-
-# ── Merged from test_archive_only_recovery.py ────────────────────────
 
 
 class _MockClickHouseClient:

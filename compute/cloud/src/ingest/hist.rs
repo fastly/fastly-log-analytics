@@ -5,9 +5,9 @@
 //! Merging adds counts, so any split of the rows merges to the same histogram.
 //!
 //! V2 blob: `[2, varint under, varint over, zigzag min, zigzag max, (varint bucket, varint count)...]`
-//! V1 blob (legacy, decoded on read): `[1, varint under, varint over, zigzag min, zigzag max, (u8 bucket, varint count)...]`
-//! with buckets ascending and only non-zero ones present; an empty histogram is not written.
-//! `frontend/lib/cloud-engine/dashboard/histogram.ts` reads and writes the same bytes.
+//! Legacy blobs decoded on read: V1 (`u8` bucket index) and V3 (`VERSION_V3 = 3`, signed zigzag slot
+//! indices for `< 100 µs` sub-buckets), with buckets ascending and only non-zero ones present; an
+//! empty histogram is not written. `frontend/lib/cloud-engine/dashboard/histogram.ts` shares the wire format.
 
 pub const VERSION: u8 = 2;
 pub const VERSION_V3: u8 = 3;
@@ -236,8 +236,8 @@ fn unzigzag(v: u64) -> i64 {
     ((v >> 1) as i64) ^ -((v & 1) as i64)
 }
 
-/// Reads a [`Hist::to_bytes`] blob (v2 or legacy v1) into `buckets`: `([under, over], [min, max], buckets used)`,
-/// or `None` unless it is a well-formed, non-empty histogram.
+/// Reads a [`Hist::to_bytes`] blob (`v2`, legacy `v1`, or signed-slot `v3`) into `buckets`:
+/// `([under, over], [min, max], buckets used)`, or `None` unless it is a well-formed, non-empty histogram.
 fn parse(blob: &[u8], buckets: &mut Vec<Bucket>) -> Option<([u64; 2], [i64; 2], usize)> {
     let ver = *blob.first()?;
     if ver != VERSION && ver != VERSION_V1 && ver != VERSION_V3 {

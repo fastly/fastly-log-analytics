@@ -278,7 +278,6 @@ export function DeployStepSuccess({ deployResult }: { deployResult: Schema<'Shar
         </p>
       </div>
 
-      {/* Target Link card */}
       <div className="border border-green-500/20 bg-green-500/5 rounded-lg p-4 max-w-sm mx-auto text-left space-y-2">
         <Label className="text-[10px] font-bold text-green-700 uppercase tracking-widest block">
           Active Live Sharing Domain
@@ -301,7 +300,6 @@ export function DeployStepSuccess({ deployResult }: { deployResult: Schema<'Shar
         </div>
       </div>
 
-      {/* Technical breakdown */}
       <div className="border rounded-lg p-3.5 text-xs text-left max-w-sm mx-auto space-y-1.5 bg-muted/20">
         <p className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider mb-2">
           Fastly Deployment Specs

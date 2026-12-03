@@ -1,11 +1,3 @@
-"""Security hardening regression tests for session scoring analytics SQL & tenancy.
-
-Covers:
-- ClickHouse SQL parameterization & cross-tenant isolation in
-  backend/routers/session_scoring/scoring_analytics.py (_fetch_session_events,
-  _threshold_preview_counts, scoring_session_events, scoring_labels_create).
-"""
-
 from __future__ import annotations
 
 from types import SimpleNamespace

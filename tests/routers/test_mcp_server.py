@@ -118,7 +118,6 @@ def test_mcp_result_browse_caches_and_isolates_by_service_and_mask_ips(monkeypat
     assert first_page[0]["edge_sid"] != "raw-edge-sid"
     assert first_page[1]["cookie_session"] != "raw-cookie-sess"
 
-    # Matching (result_id, service_id, mask_ips) succeeds
     browse_ok = handle_mcp_request(
         McpJsonRpcRequest(
             jsonrpc="2.0",
@@ -131,7 +130,6 @@ def test_mcp_result_browse_caches_and_isolates_by_service_and_mask_ips(monkeypat
     assert browse_ok.error is None
     assert len(json.loads(browse_ok.result["content"][0]["text"])) == 2
 
-    # Different mask_ips or service_id does not hit cache
     browse_diff_mask = handle_mcp_request(
         McpJsonRpcRequest(
             jsonrpc="2.0",

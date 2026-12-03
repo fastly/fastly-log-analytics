@@ -1,5 +1,3 @@
-"""Analytics row models keep every ClickHouse producer's wire bytes and config contracts."""
-
 from __future__ import annotations
 
 import json
@@ -63,7 +61,6 @@ def _capture_with_telemetry(monkeypatch, model_cls) -> dict:
     return captured
 
 
-# ── Merged from tests/models/test_common.py ──
 @pytest.mark.parametrize(
     "debug_env, by_alias, present_keys, absent_keys, cached_key",
     [
@@ -220,7 +217,6 @@ def test_ngwaf_workspaces_data_shape_and_name_fallbacks():
     assert NgwafWorkspacesResponse.model_validate({"data": [], "workspaces": [{"id": "a"}]}).workspaces_list() == []
 
 
-# ── Merged from tests/models/test_wire_cmcd.py ──
 SECTIONS = (
     "overview",
     "sessions_ts",
@@ -398,7 +394,6 @@ class TestWireCmcd:
         )
 
 
-# ── Merged from tests/models/test_wire_dashboard.py ──
 class _HsClient:
     def execute(self, sql, params=None):
         row = {"value": "/slow", "req_count": 9, "avg_ms": 12.5, "p50_ms": 10.0, "p95_ms": 20.0, "p99_ms": 30.0}
@@ -483,7 +478,6 @@ class TestWireDashboard:
         )
 
 
-# ── Merged from tests/models/test_wire_insights.py ──
 _TAGS = {t.model_fields["id"].annotation.__args__[0] for t in typing.get_args(typing.get_args(InsightCard)[0])}  # type: ignore[union-attr]
 _CONTEXT: dict[str, Any] = {
     "window_hours": 24.0,
@@ -683,7 +677,6 @@ class TestWireInsights:
         assert card["severity"] == "critical" and card["category"] == "origin"
 
 
-# ── Merged from tests/models/test_wire_network.py ──
 _START_wire_network = datetime(2026, 9, 15, 0, 0, tzinfo=UTC)
 _END_wire_network = datetime(2026, 9, 15, 1, 0, tzinfo=UTC)
 _B0 = int(_START_wire_network.timestamp())
@@ -785,7 +778,6 @@ class TestWireNetwork:
         assert_sections_wire_identical(model, captured, non_empty=non_empty)
 
 
-# ── Merged from tests/models/test_wire_origin.py ──
 _ORIGIN_SECTIONS = ("summary", "timeseries", "slow_urls", "status_codes", "path_breakdown", "pop_latency", "ip_health")
 
 
@@ -860,7 +852,6 @@ class TestWireOrigin:
         assert_sections_wire_identical(OriginAggregatesResponse, res)
 
 
-# ── Merged from tests/models/test_wire_security.py ──
 START = "2026-08-01T00:00:00Z"
 END = "2026-08-02T00:00:00Z"
 
@@ -947,7 +938,6 @@ class TestWireSecurity:
         )
 
 
-# ── Merged from tests/test_config.py ──
 @pytest.fixture(autouse=True)
 def _isolate_config_dirs(tmp_path, monkeypatch):
     monkeypatch.setattr(svcconfig, "CONFIGS_DIR", tmp_path / "configs")
@@ -1024,7 +1014,6 @@ def test_snapshot_cache_hits_and_immediate_invalidation(monkeypatch):
         return real_get_conn()
 
     monkeypatch.setattr(pg_pool, "get_pg_readonly_connection", _counting_conn)
-    # Pool token changes on monkeypatch swap, so first call fills the snapshot cache cleanly.
     assert svcconfig.load_config("svc-hit")["cdn_service_id"] == "cdn-hit"
     assert db_calls["n"] == 1
     for _ in range(10):
@@ -1372,7 +1361,6 @@ def test_snapshot_and_concurrent_mutate_config():
     assert all(final[f"{p}{i}"] == i for p in ("a", "b") for i in range(rounds))
 
 
-# ── Merged from test_endpoint_routing.py ──
 class TestConfigToSource:
     def test_native_and_cdn_routed_endpoints(self):
         base = {
@@ -1400,7 +1388,6 @@ class TestConfigToSource:
         )
 
 
-# ── Merged from test_config_rum_enabled.py ──
 @pytest.mark.parametrize(
     "cfg,expected",
     [

@@ -190,7 +190,6 @@ from backend.utils.terraform_gen import (  # noqa: E402
 
 
 def _sync_crontab():
-    """Refresh the background scheduler if running within the web app."""
     try:
         from backend.cron.scheduler import get_scheduler
 
@@ -200,7 +199,6 @@ def _sync_crontab():
 
 
 def _upload_faro_bundle_sync(service_id: str, version: str, token: str, *, status_cb=None):
-    """Sync wrapper around the async ``download_and_upload_faro`` for use with ``run_with_events``."""
     import asyncio
 
     from backend.provision.rum_assets import download_and_upload_faro
@@ -209,7 +207,6 @@ def _upload_faro_bundle_sync(service_id: str, version: str, token: str, *, statu
 
 
 def _reject_unsafe_fos_component(field: str, value: str, *, allow_slash: bool) -> None:
-    """Reject path-traversal tokens in an FOS path component before persisting."""
     if not value:
         return
     bad = ("\\", "..", "\x00") if allow_slash else ("/", "\\", "..", "\x00")
@@ -427,7 +424,6 @@ class _PreflightError(Exception):
 
 
 def _state_file_path() -> str:
-    """Absolute path to the provisioning resume-state file."""
     from backend import config as svcconfig
 
     svcconfig._ensure_dirs()

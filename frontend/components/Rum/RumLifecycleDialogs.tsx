@@ -124,7 +124,6 @@ function DisableRumDialogBody({ service, open, onOpenChange, onComplete }: Disab
 
   if (!service) return null
 
-  // Check if standard request logging is enabled. If so, we gray out bucket deletion.
   const isLoggingEnabled = service.logging_enabled ?? true
 
   const handleExecute = () => {

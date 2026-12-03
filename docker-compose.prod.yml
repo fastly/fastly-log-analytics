@@ -62,7 +62,7 @@ services:
     # both flags, leftmost-XFF spoofing becomes exploitable AND
     # the admin Host-spoof bypass returns. Do not remove without first
     # rewriting backend/utils/remote_access.py:is_request_remote — the startup
-    # assertion in backend/main.py will FATAL-exit otherwise.
+    # assertion in backend/core/lifespan.py will FATAL-exit otherwise.
     command:
       [
         "uvicorn",
@@ -79,7 +79,7 @@ services:
     mem_limit: 12g
     memswap_limit: 12g
     # Without an explicit ulimit, Docker inherits the daemon default (often
-    # 1024 soft). main.py bumps the soft limit at startup via
+    # 1024 soft). backend/main.py bumps the soft limit at import time via
     # resource.setrlimit, but that call silently no-ops when Docker's hard
     # limit is already at or below the target. Setting both here ensures the
     # hard limit is reachable so the startup bump actually takes effect.
@@ -90,10 +90,10 @@ services:
     environment:
       # Hard-fail at startup if /app/data isn't a real mount point. Guards
       # against the broken-fstab failure mode (data accidentally written to
-      # an ephemeral boot-disk stub). See _enforce_data_dir_mounted in main.py.
+      # an ephemeral boot-disk stub). See _enforce_data_dir_mounted in backend/core/lifespan.py.
       - STRICT_DATA_DIR_CHECK=1
       # Companion to the uvicorn command flags above: the startup assertion in
-      # backend/main.py reads this and refuses to boot if it is unset or empty.
+      # backend/core/lifespan.py reads this and refuses to boot if it is unset or empty.
       # Prevents silent regression to leftmost-XFF spoofing if a
       # future config refactor drops the --proxy-headers flag.
       - TRUSTED_PROXY_IPS=127.0.0.1
@@ -104,7 +104,7 @@ services:
       - REQUIRE_PROXY_HEADERS=1
       # uvicorn's own env-equivalent of the --forwarded-allow-ips CLI flag.
       # Defense-in-depth: if a future refactor drops the CLI flag, the
-      # startup assertion in backend/main.py still has a signal to detect
+      # startup assertion in backend/core/lifespan.py still has a signal to detect
       # the unsafe state via this companion variable.
       - UVICORN_FORWARDED_ALLOW_IPS=127.0.0.1
       # Pass through DEBUG_RESPONSES from the host environment (defaults to false).
@@ -147,7 +147,7 @@ services:
       # CORS_ORIGINS). ALL empty by default → the feature stays OFF: it is
       # inert unless OAUTH_FLOW_STATE_SECRET is set AND a provider is configured
       # in the gitignored registry (default /app/data/system/oauth_providers.json,
-      # i.e. /mnt/app-data/data/system/ on the host). The client_id/secret are the
+      # i.e. /mnt/app-data/data/system/ on the host bind mount). The client_id/secret are the
       # Google "Web application" client's; keep them out of the repo (VM .env only).
       # OAUTH_REDIRECT_BASE pins the exact callback origin registered at the IdP
       # (empty → derived from the tunnel public_endpoint).
@@ -250,7 +250,7 @@ services:
     ports: !reset []
     networks: !reset []
     logging: *prod-logging
-    # Docker's default SIGKILL window is 10s. The Caddyfile sets a 120s
+    # Docker's default SIGKILL window is 10s. The Caddyfile sets a 180s
     # read_timeout on /api/* to cover slow analytical queries. Without a grace
     # period, a rolling deploy SIGKILLs Caddy while it's still proxying an
     # in-flight request. 15s covers the vast majority of non-streaming

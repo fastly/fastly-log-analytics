@@ -1,5 +1,3 @@
-"""Security Regression Suite — CSV export, request bounds, download paths, and session boundaries."""
-
 from __future__ import annotations
 
 import hashlib
@@ -65,20 +63,13 @@ def _isolated_sec09_10_state(tmp_path, monkeypatch):
     con.close()
 
 
-# ── CSV formula neutralization & filename sanitization ────────────
-
-
 def test_usage_csv_neutralize_formulas_while_preserving_signed_numbers():
-    # Verify admin usage-log CSV sanitizer (including trailing-newline rejection)
     assert admin_queries_mod._sanitize_csv_cell("=1+1") == "'=1+1"
     assert admin_queries_mod._sanitize_csv_cell("  +cmd|' /C calc'!A0") == "'  +cmd|' /C calc'!A0"
     assert admin_queries_mod._sanitize_csv_cell("\tcmd") == "'\tcmd"
     assert admin_queries_mod._sanitize_csv_cell("-12.5") == "-12.5"
     assert admin_queries_mod._sanitize_csv_cell("-1+1") == "'-1+1"
     assert admin_queries_mod._sanitize_csv_cell("-12.5\n=cmd") == "'-12.5\n=cmd"
-
-
-# ── Content-Length validation & 4 MiB body cap & fallback CSP ─────
 
 
 def test_middleware_content_length_stream_cap_and_api_csp():
@@ -102,7 +93,6 @@ def test_middleware_content_length_stream_cap_and_api_csp():
         return {"size": len(body)}
 
     with TestClient(app, base_url="https://share.example.com") as client:
-        # /api/* gets default-src 'none', non-/api path gets HTML/script-src fallback CSP
         r_api = client.get("/api/health", headers={"X-Proxied-By-Caddy": "true"})
         assert r_api.status_code == 200
         assert r_api.headers["Content-Security-Policy"] == "default-src 'none'; frame-ancestors 'none'"
@@ -111,12 +101,11 @@ def test_middleware_content_length_stream_cap_and_api_csp():
         assert r_non_api.status_code == 200
         assert "script-src" in r_non_api.headers["Content-Security-Policy"]
 
-        # Direct call without path preserves backwards-compatible HTML CSP (test_oauth.py:1736)
+        # Direct call without path= preserves backwards-compatible HTML CSP fallback.
         bare_resp = PlainTextResponse("ok")
         remote_access.apply_response_hardening(bare_resp)
         assert "script-src" in bare_resp.headers["Content-Security-Policy"]
 
-        # malformed & negative Content-Length -> 400 with API CSP
         for bad_cl in ("abc", "-5"):
             r_cl = client.post(
                 "/api/share/login",
@@ -132,7 +121,6 @@ def test_middleware_content_length_stream_cap_and_api_csp():
             assert r_cl.json()["error"] == "invalid_content_length"
             assert r_cl.headers["Content-Security-Policy"] == "default-src 'none'; frame-ancestors 'none'"
 
-        # > 4 MiB payload -> 413 payload_too_large on both remote AND local callers
         oversized = b"x" * (remote_access.BODY_INSPECT_MAX_BYTES + 1024)
         r_big_remote = client.post(
             "/api/share/login",
@@ -154,7 +142,6 @@ def test_middleware_content_length_stream_cap_and_api_csp():
         )
         assert r_big_local.status_code == 413
 
-        # Chunked streaming > 4 MiB without Content-Length -> 413
         def _big_chunks():
             for _ in range(5):
                 yield b"z" * (1024 * 1024)
@@ -165,9 +152,6 @@ def test_middleware_content_length_stream_cap_and_api_csp():
             headers={"Content-Type": "application/json"},
         )
         assert r_chunked.status_code == 413
-
-
-# ── /api/download* auth, root/prefix/key traversal & Safe CDN ─────
 
 
 def test_downloads_enforce_admin_auth_traversal_root_allowlist_and_safe_cdn(tmp_path):
@@ -192,7 +176,6 @@ def test_downloads_enforce_admin_auth_traversal_root_allowlist_and_safe_cdn(tmp_
         patch("backend.core.fos_client._cache_dir", return_value=str(cache_root)),
         TestClient(app) as client,
     ):
-        # 1. Remote / analyst caller rejected on all download endpoints -> 403 admin_only
         for ep in (
             "/api/download?key=raw/ok.log",
             "/api/download-folder?root=raw",
@@ -202,33 +185,26 @@ def test_downloads_enforce_admin_auth_traversal_root_allowlist_and_safe_cdn(tmp_
             assert r_rem.status_code == 403, ep
             assert r_rem.json()["detail"]["error"] == "admin_only"
 
-        # 2. download_folder root allowlist & prefix traversal rejection
         assert client.get("/api/download-folder?root=evil").status_code == 400
         assert client.get("/api/download-folder?root=raw&prefix=../etc").status_code == 400
         assert client.get("/api/download-folder?root=raw&prefix=a\\b").status_code == 400
 
-        # 3. download_file requires raw/ or processed/ when source prefix is empty, blocks ..
         assert client.get("/api/download?key=secret.json").status_code == 400
         assert client.get("/api/download?key=raw/../secret.json").status_code == 400
         r_ok = client.get("/api/download?key=raw/ok.log")
         assert r_ok.status_code == 200
         assert r_ok.content == b"ok-log-bytes"
 
-        # 4. SSRF & non-Fastly CDN URL rejected with 400 invalid_cdn_url
         for bad_cdn in ("http://169.254.169.254/latest", "https://evil.example"):
             source_cfg["cdn_url"] = bad_cdn
             r_ssrf = client.get("/api/download?key=raw/missing.log")
             assert r_ssrf.status_code == 400
             assert r_ssrf.json()["detail"]["error"] == "invalid_cdn_url"
 
-        # 5. SafeRedirectHandler blocks 302 open-redirect SSRF
         handler = admin_helpers.SafeRedirectHandler()
         dummy_req = urllib.request.Request("https://mycdn.global.ssl.fastly.net/raw/missing.log")
         with pytest.raises(urllib.error.URLError, match="redirects are not allowed"):
             handler.redirect_request(dummy_req, MagicMock(), 302, "Found", {}, "http://127.0.0.1:8000/admin")
-
-
-# ── Admin router Depends(require_admin) + /api/sync-status order ──
 
 
 def test_all_admin_router_endpoints_require_admin_while_preserving_sync_status_scope_error():
@@ -238,8 +214,6 @@ def test_all_admin_router_endpoints_require_admin_while_preserving_sync_status_s
         dep_calls = [d.call for d in route.dependant.dependencies]
         assert request_context.require_admin in dep_calls, f"{route.path} missing require_admin"
 
-    # Verify /api/sync-status returns service_not_authorized for out-of-scope analyst (test_metrics_and_telemetry contract)
-    # AND returns admin_only for in-scope analyst!
     app = FastAPI()
     app.include_router(sync_status_mod.router)
 
@@ -265,9 +239,6 @@ def test_all_admin_router_endpoints_require_admin_while_preserving_sync_status_s
         assert r_in_scope.json()["detail"]["error"] == "admin_only"
 
 
-# ── Share claim & OAuth per-IP rate limits ────────────────────────
-
-
 def test_share_claim_and_oauth_endpoints_rate_limit_per_ip():
     mgr = tunnel.get_tunnel_manager()
     mgr.start_sharing(public_endpoint="https://share.example.com")
@@ -277,14 +248,12 @@ def test_share_claim_and_oauth_endpoints_rate_limit_per_ip():
     app.include_router(invites_mod.share_oauth_router)
 
     with TestClient(app, client=("198.51.100.88", 50000)) as client:
-        # 10 claim attempts return 404/400; 11th returns 429 with Retry-After
         statuses = [client.post(f"/api/share/claim/nonexistent-token-{i}").status_code for i in range(11)]
         assert statuses[:10] == [404] * 10
         r_claim_429 = client.post("/api/share/claim/nonexistent-token-11")
         assert statuses[10] == 429 and r_claim_429.status_code == 429
         assert "Retry-After" in r_claim_429.headers
 
-        # 20 OAuth authorize attempts return 302 redirect; 21st returns 429 with Retry-After (shared with callback)
         oauth_codes = [
             client.get("/api/share/oauth/authorize?provider=google", follow_redirects=False).status_code
             for _ in range(20)
@@ -298,25 +267,19 @@ def test_share_claim_and_oauth_endpoints_rate_limit_per_ip():
         assert "Retry-After" in r_cb_429.headers
 
 
-# ── SESSION_TOKEN_SECRET domain-separated fallback & Helm wiring ──
-
-
 def test_session_token_secret_fallback_hierarchy_and_helm_template(monkeypatch, caplog):
-    # 1. Explicit SESSION_TOKEN_SECRET wins
     request_context._key = None
     monkeypatch.setenv("SESSION_TOKEN_SECRET", "explicit-session-secret")
     monkeypatch.setenv("HIGH_SCALE_CURSOR_SECRET", "cursor-secret-abc")
     k_explicit = request_context._resolve_key()
     assert k_explicit == hashlib.sha256(b"explicit-session-secret").digest()
 
-    # 2. Fallback to domain-separated HIGH_SCALE_CURSOR_SECRET (distinct from raw SHA256!)
     request_context._key = None
     monkeypatch.delenv("SESSION_TOKEN_SECRET", raising=False)
     k_cursor = request_context._resolve_key()
     assert k_cursor == hashlib.sha256(b"fla-session-token-v1:cursor-secret-abc").digest()
     assert k_cursor != hashlib.sha256(b"cursor-secret-abc").digest()
 
-    # 3. Missing all secrets logs warning and generates 32 random bytes
     request_context._key = None
     monkeypatch.delenv("HIGH_SCALE_CURSOR_SECRET", raising=False)
     with caplog.at_level(logging.WARNING):
@@ -324,7 +287,6 @@ def test_session_token_secret_fallback_hierarchy_and_helm_template(monkeypatch, 
     assert len(k_rand) == 32
     assert any("SESSION_TOKEN_SECRET" in rec.message for rec in caplog.records)
 
-    # 4. Helm chart renders SESSION_TOKEN_SECRET with optional: true
     if shutil.which("helm"):
         proc = subprocess.run(
             [
@@ -344,9 +306,6 @@ def test_session_token_secret_fallback_hierarchy_and_helm_template(monkeypatch, 
         assert 'SESSION_TOKEN_SECRET: "dedicated-session-secret-32-chars!"' in proc.stdout
         assert "key: SESSION_TOKEN_SECRET" in proc.stdout
         assert "optional: true" in proc.stdout
-
-
-# ── POST /api/web-vitals session/same-origin guard & rate limit ───
 
 
 def test_web_vitals_rejects_cross_origin_remote_and_rate_limits(monkeypatch):
@@ -376,11 +335,9 @@ def test_web_vitals_rejects_cross_origin_remote_and_rate_limits(monkeypatch):
     sample = {"name": "LCP", "value": 120.0, "rating": "good", "id": "v1", "pathname": "/", "delta": 10.0}
 
     with TestClient(app, client=("203.0.113.50", 50000), base_url="https://share.example.com") as remote_client:
-        # Unauthenticated remote -> 401
         r_no_auth = remote_client.post("/api/web-vitals", json=sample, headers={"X-Proxied-By-Caddy": "true"})
         assert r_no_auth.status_code == 401
 
-        # Authenticated remote with cross-origin Origin -> 403
         r_evil = remote_client.post(
             "/api/web-vitals",
             json=sample,
@@ -393,7 +350,6 @@ def test_web_vitals_rejects_cross_origin_remote_and_rate_limits(monkeypatch):
         )
         assert r_evil.status_code == 403
 
-        # Sec-Fetch-Site: cross-site -> 403 even with Origin + session
         r_sfs = remote_client.post(
             "/api/web-vitals",
             json=sample,
@@ -407,7 +363,6 @@ def test_web_vitals_rejects_cross_origin_remote_and_rate_limits(monkeypatch):
         )
         assert r_sfs.status_code == 403
 
-        # Authenticated valid same-origin Origin -> 200 up to WEB_VITALS_RATE_LIMIT, then 429!
         valid_headers = {
             "X-Proxied-By-Caddy": "true",
             "Origin": "https://share.example.com",
@@ -421,13 +376,9 @@ def test_web_vitals_rejects_cross_origin_remote_and_rate_limits(monkeypatch):
         assert r_429.status_code == 429
         assert "Retry-After" in r_429.headers
 
-    # Local admin TestClient without Origin still works -> 200
     web_vitals_mod._reset_web_vitals_limiter_for_tests()
     with TestClient(app) as local_client:
         assert local_client.post("/api/web-vitals", json=sample).status_code == 200
-
-
-# ── Regression: POST EventSourceResponse must not abort after body drain ──
 
 
 from pydantic import BaseModel as _PydanticBaseModel
@@ -471,9 +422,6 @@ def test_post_sse_event_source_streams_all_events_without_premature_disconnect()
         assert "svc-sse:2" in text
         assert "event: done" in text
         assert "data: complete" in text
-
-
-# ── Additional Export, Request Bound & Cookie Hardening Regressions ──────────
 
 
 @pytest.mark.security_regression
@@ -546,13 +494,11 @@ def test_real_tcp_wire_302_redirect_blocked_and_download_all_scoped(tmp_path: Pa
     try:
         assert urllib.request.urlopen is admin_helpers._STDLIB_URLOPEN
 
-        # 1. Direct _open_safe_cdn over real TCP wire rejects 302 without touching target
         wire_req = urllib.request.Request(f"http://127.0.0.1:{r_port}/raw/log.gz")
         with pytest.raises(urllib.error.URLError, match="redirects are not allowed"):
             admin_helpers._open_safe_cdn(wire_req, timeout=5.0)
         assert hits == {"redir": 1, "target": 0, "leaked_secret": False}
 
-        # 2. _validated_admin_cdn_url rejects userinfo, non-443 ports, query, fragment, and .. segments
         for bad_cdn in (
             "https://user:pass@legit.global.ssl.fastly.net",
             "https://legit.global.ssl.fastly.net:9443/x",
@@ -566,7 +512,6 @@ def test_real_tcp_wire_302_redirect_blocked_and_download_all_scoped(tmp_path: Pa
             == "https://legit.global.ssl.fastly.net"
         )
 
-        # 3. Full route /api/download & /api/download-folder over real 302 wire (keeping _STDLIB_URLOPEN intact!)
         cache_dir = tmp_path / "dl_cache"
         (cache_dir / "raw").mkdir(parents=True)
         (cache_dir / "raw" / "good.log").write_bytes(b"GOOD_RAW_LOG")
@@ -628,12 +573,10 @@ def test_real_tcp_wire_302_redirect_blocked_and_download_all_scoped(tmp_path: Pa
         ):
             assert urllib.request.urlopen is admin_helpers._STDLIB_URLOPEN
 
-            # Symlink inside cache_dir/raw -> 400 invalid_key
             r_sym = client.get("/api/download", params={"key": "raw/evil_link.log"})
             assert r_sym.status_code == 400
             assert r_sym.json()["detail"]["error"] == "invalid_key"
 
-            # CDN 302 on /api/download -> 502 cdn_fetch_failed, target never hit, secret never leaked
             r_dl_302 = client.get("/api/download", params={"key": "raw/missing.log"})
             assert r_dl_302.status_code == 502
             assert r_dl_302.json()["detail"]["error"] == "cdn_fetch_failed"
@@ -672,20 +615,17 @@ def test_active_service_cookie_and_get_service_id_validation(monkeypatch: pytest
             }
         )
 
-    # Valid ACTIVE_SERVICE_COOKIE resolves valid-svc_01 over fallback-svc
     assert (
         request_context.get_service_id(_mk_req(cookie=f"{request_context.ACTIVE_SERVICE_COOKIE}=valid-svc_01"))
         == "valid-svc_01"
     )
 
-    # Malformed cookies (traversal, newline, >64 chars) are ignored and fall back safely
     for bad_cookie in ("../../etc/passwd", "svc%0ainjected", "a" * 65):
         assert (
             request_context.get_service_id(_mk_req(cookie=f"{request_context.ACTIVE_SERVICE_COOKIE}={bad_cookie}"))
             == "fallback-svc"
         )
 
-    # Explicit invalid query ?service_id=../../etc/passwd returns None (never leaks fallback-svc!)
     assert request_context.get_service_id(_mk_req(query="service_id=../../etc/passwd")) is None
 
     app = FastAPI()
@@ -752,7 +692,6 @@ def test_web_vitals_strict_origin_cohort_attribution_and_ipv6_churn(
     app.include_router(web_vitals_mod.router)
     sample = {"name": "LCP", "value": 120.0, "rating": "good", "id": "v-adm-auth", "pathname": "/", "delta": 5.0}
 
-    # 1. Local caller with spoofed prefix/userinfo/path Origin -> 403
     with TestClient(app, client=("127.0.0.1", 50000)) as local_c:
         for spoof_origin in (
             "https://localhost.evil.com",
@@ -763,11 +702,9 @@ def test_web_vitals_strict_origin_cohort_attribution_and_ipv6_churn(
             r_spoof = local_c.post("/api/web-vitals", json=sample, headers={"Origin": spoof_origin})
             assert r_spoof.status_code == 403, spoof_origin
 
-        # Genuine local admin beacon records cohort == "admin"
         r_admin = local_c.post("/api/web-vitals", json=sample, headers={"Origin": "http://localhost:3000"})
         assert r_admin.status_code == 200
 
-    # 2. Remote unauthenticated callers are rejected with 401 (even with valid Origin or Sec-Fetch-Site)
     with TestClient(app, client=("198.51.100.77", 50000), base_url="https://share.example.com") as rem_c:
         r_sfs_only = rem_c.post(
             "/api/web-vitals",
@@ -783,7 +720,6 @@ def test_web_vitals_strict_origin_cohort_attribution_and_ipv6_churn(
         )
         assert r_rem_unauth.status_code == 401
 
-        # Remote with valid analyst_session_id cookie -> 200 and cohort == "analyst" without bumping idle timer
         before_active = sess.last_active_time
         r_rem_auth = rem_c.post(
             "/api/web-vitals",
@@ -802,7 +738,6 @@ def test_web_vitals_strict_origin_cohort_attribution_and_ipv6_churn(
     by_id = {r["id"]: r["cohort"] for r in records}
     assert by_id == {"v-adm-auth": "admin", "v-rem-auth": "analyst"}
 
-    # 3. IPv6 /64 rotation + >4,096 single-hit IP churn cannot evict saturated /64 subnet!
     web_vitals_mod._reset_web_vitals_limiter_for_tests()
     v6_sess = mgr.create_session(
         invite=inv_row, ip_address="2001:db8:99::1", user_agent=ua_str, headers={"user-agent": ua_str}

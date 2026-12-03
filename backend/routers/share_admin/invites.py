@@ -51,7 +51,6 @@ def _require_invite(invite_id: str) -> dict:
     return invite
 
 
-# ── Invites ────────────────────────────────────────────────────────────────
 @invites_admin_router.get("/invites", response_model=ShareInvitesResponse, response_model_exclude_unset=True)
 def list_invites():
     return {"invites": _list_invites_with_last_login()}
@@ -189,8 +188,6 @@ def issue_claim_token(invite_id: str):
     return {"token": share_db.create_claim_token(invite_id, ttl_hours=24)}
 
 
-# ── Analyst OAuth / OIDC Login Routes (folded from share_oauth.py) ───────────
-
 share_oauth_router = APIRouter(prefix="/api/share", tags=["share-oauth"], responses=DEFAULT_ERROR_RESPONSES)
 
 # Granular OIDCError reasons that are token/identity verification failures
@@ -243,7 +240,6 @@ def _safe_return(target: str | None) -> str:
 
 
 def _safe_invite_name(email: str) -> str:
-    """Derive a validate_name-safe display name from an email local-part."""
     local = (email or "").split("@")[0]
     cleaned = "".join(c for c in local if c.isalnum() or c in " .,'-_").strip()
     return cleaned[:80] or "analyst"
@@ -447,7 +443,6 @@ def oauth_callback(
         return _fail(ip, event="OAUTH_CALLBACK_FAIL", user_code="auth_failed", reason="missing_flow_state")
 
     if error:
-        # The IdP redirected back with an error (user denied consent, etc.).
         return _fail(ip, event="OAUTH_CALLBACK_FAIL", user_code="auth_failed", reason="idp_error")
 
     # 2. CSRF: query state must match the cookie state (constant-time).
@@ -549,15 +544,7 @@ def oauth_callback(
 
     dest = "/share-login/acknowledge" if tos_pending else _safe_return(fs.get("return"))
     resp = RedirectResponse(url=dest, status_code=302)
-    # SameSite=Lax (NOT Strict, unlike the passcode path): the landing after
-    # this 302 is a top-level navigation whose chain was INITIATED cross-site
-    # by the IdP, so a Strict cookie would be withheld on that first request
-    # and the dashboard/acknowledge page would see no session and bounce back
-    # to /share-login. Lax is sent on top-level GET navigations, which is
-    # exactly this case, and still blocks cross-site subresource/POST (CSRF).
-    # On the TOS path, /api/share/acknowledge re-issues the full cookie from a
-    # same-site context, so the session cookie only relies on Lax for the
-    # single IdP-return hop.
+    # ADR-028: Use SameSite=Lax on the OAuth 302 callback cookie so cross-site IdP top-level redirects preserve the session
     cookie_secure = _flow_state_cookie_is_secure(request, mgr.public_url())
     set_analyst_session_cookies(
         resp,

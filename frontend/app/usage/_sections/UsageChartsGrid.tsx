@@ -70,6 +70,82 @@ export function costAxisTickFormat(maxCost: number): string {
   return '.5f'
 }
 
+/** Merge FOS operation counts and CDN egress bytes into canonical UTC cost buckets. */
+export function buildEstimatedCostSeries({
+  effectiveInterval,
+  opsIncomplete,
+  opsDates,
+  opsClassA,
+  opsClassB,
+  rateA,
+  rateB,
+  bwTimes,
+  bwBytes,
+  rateEgress,
+}: {
+  effectiveInterval: ChartInterval
+  opsIncomplete: boolean
+  opsDates: readonly string[]
+  opsClassA: readonly number[]
+  opsClassB: readonly number[]
+  rateA: number
+  rateB: number
+  bwTimes: readonly string[]
+  bwBytes: readonly number[]
+  rateEgress: number
+}): {
+  costDates: string[]
+  costOpsY: number[]
+  costEgressY: number[]
+  costTickFormat: string
+} {
+  const isDailyInterval = effectiveInterval === '1 day'
+  const canonicalBucket = (raw: string): { key: string; sortMs: number } => {
+    const trimmed = raw.trim()
+    const iso = /^\d{4}-\d{2}-\d{2}$/.test(trimmed)
+      ? `${trimmed}T00:00:00Z`
+      : /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(trimmed)
+        ? `${trimmed}Z`
+        : trimmed
+    const ms = Date.parse(iso)
+    if (!Number.isFinite(ms)) return { key: trimmed, sortMs: Number.POSITIVE_INFINITY }
+    const utc = new Date(ms).toISOString()
+    const key =
+      isDailyInterval && utc.endsWith('T00:00:00.000Z')
+        ? utc.slice(0, 10)
+        : `${utc.slice(0, 13)}:00`
+    return { key, sortMs: ms }
+  }
+
+  const costBucketMap = new Map<string, { sortMs: number; opsUsd: number; egressUsd: number }>()
+  if (!opsIncomplete) {
+    opsDates.forEach((raw: string, i: number) => {
+      const { key, sortMs } = canonicalBucket(raw)
+      const entry = costBucketMap.get(key) ?? { sortMs, opsUsd: 0, egressUsd: 0 }
+      entry.opsUsd += ((opsClassA[i] ?? 0) / 1000) * rateA + ((opsClassB[i] ?? 0) / 1000) * rateB
+      costBucketMap.set(key, entry)
+    })
+  }
+  bwTimes.forEach((raw: string, i: number) => {
+    const { key, sortMs } = canonicalBucket(raw)
+    const entry = costBucketMap.get(key) ?? { sortMs, opsUsd: 0, egressUsd: 0 }
+    entry.egressUsd += ((bwBytes[i] ?? 0) / 1e9) * rateEgress
+    costBucketMap.set(key, entry)
+  })
+  const costEntries = Array.from(costBucketMap.entries()).sort((a, b) =>
+    a[1].sortMs !== b[1].sortMs ? a[1].sortMs - b[1].sortMs : a[0].localeCompare(b[0]),
+  )
+  const costDates = costEntries.map(([key]) => key)
+  const costOpsY = costEntries.map(([, entry]) => (opsIncomplete ? 0 : entry.opsUsd))
+  const costEgressY = costEntries.map(([, entry]) => entry.egressUsd)
+  const maxStackedCost = costEntries.reduce(
+    (max: number, [, entry], i: number) => Math.max(max, (costOpsY[i] ?? 0) + entry.egressUsd),
+    0,
+  )
+  const costTickFormat = costAxisTickFormat(maxStackedCost)
+  return { costDates, costOpsY, costEgressY, costTickFormat }
+}
+
 export function UsageChartsGrid({
   ops,
   loadingOps,
@@ -180,7 +256,6 @@ export function UsageChartsGrid({
 
   const fosOpsIntervalButtons = restictedIntervalButtons
 
-  // ── Chart colours ──────────────────────────────────────────────────────────
   const accent = isDark ? '#60a5fa' : CHART_COLORS.info
   const accentB = isDark ? '#34d399' : CHART_COLORS.success
   const gridColor = isDark ? '#27272a' : '#e4e4e7'
@@ -199,7 +274,6 @@ export function UsageChartsGrid({
     [],
   )
 
-  // ── Ops chart ──────────────────────────────────────────────────────────────
   const opsDates = useMemo(() => ops?.data?.map((d) => d.date) ?? [], [ops?.data])
   const opsClassA = useMemo(() => ops?.data?.map((d) => d.class_a) ?? [], [ops?.data])
   const opsClassB = useMemo(() => ops?.data?.map((d) => d.class_b) ?? [], [ops?.data])
@@ -259,7 +333,6 @@ export function UsageChartsGrid({
   )
   const opsLayout = useMemo(() => ({ ...baseLayout, barmode: 'stack' as const }), [baseLayout])
 
-  // ── Bandwidth chart ────────────────────────────────────────────────────────
   const bwTimes = useMemo(() => bw?.data?.map((p) => p.time) ?? [], [bw?.data])
   const bwBytes = useMemo(() => bw?.data?.map((p) => p.bandwidth_bytes ?? 0) ?? [], [bw?.data])
   const maxBw = bwBytes.length > 0 ? Math.max(...bwBytes) : 0
@@ -306,7 +379,6 @@ export function UsageChartsGrid({
     [baseLayout, bwUnit, gridColor],
   )
 
-  // ── Log generation chart ───────────────────────────────────────────────────
   const logProcData = useMemo<PlotlyTrace[]>(() => {
     const genTimes = logActivity?.data?.map((p) => p.time) ?? []
     const ingestCounts = logActivity?.data?.map((p) => p.row_count) ?? []
@@ -338,52 +410,19 @@ export function UsageChartsGrid({
     return traces
   }, [logActivity?.data, accent])
 
-  // ── Cost chart ──────────────────────────────────────────────────────────────
-  const isDailyInterval = effectiveInterval === '1 day'
-  const canonicalBucket = (raw: string): { key: string; sortMs: number } => {
-    const trimmed = raw.trim()
-    const iso = /^\d{4}-\d{2}-\d{2}$/.test(trimmed)
-      ? `${trimmed}T00:00:00Z`
-      : /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(trimmed)
-        ? `${trimmed}Z`
-        : trimmed
-    const ms = Date.parse(iso)
-    if (!Number.isFinite(ms)) return { key: trimmed, sortMs: Number.POSITIVE_INFINITY }
-    const utc = new Date(ms).toISOString()
-    const key =
-      isDailyInterval && utc.endsWith('T00:00:00.000Z')
-        ? utc.slice(0, 10)
-        : `${utc.slice(0, 13)}:00`
-    return { key, sortMs: ms }
-  }
-
   const opsIncomplete = ops?.complete === false
-  const costBucketMap = new Map<string, { sortMs: number; opsUsd: number; egressUsd: number }>()
-  if (!opsIncomplete) {
-    opsDates.forEach((raw: string, i: number) => {
-      const { key, sortMs } = canonicalBucket(raw)
-      const entry = costBucketMap.get(key) ?? { sortMs, opsUsd: 0, egressUsd: 0 }
-      entry.opsUsd += ((opsClassA[i] ?? 0) / 1000) * rateA + ((opsClassB[i] ?? 0) / 1000) * rateB
-      costBucketMap.set(key, entry)
-    })
-  }
-  bwTimes.forEach((raw: string, i: number) => {
-    const { key, sortMs } = canonicalBucket(raw)
-    const entry = costBucketMap.get(key) ?? { sortMs, opsUsd: 0, egressUsd: 0 }
-    entry.egressUsd += (bwBytes[i] / 1e9) * rateEgress
-    costBucketMap.set(key, entry)
+  const { costDates, costOpsY, costEgressY, costTickFormat } = buildEstimatedCostSeries({
+    effectiveInterval,
+    opsIncomplete,
+    opsDates,
+    opsClassA,
+    opsClassB,
+    rateA,
+    rateB,
+    bwTimes,
+    bwBytes,
+    rateEgress,
   })
-  const costEntries = Array.from(costBucketMap.entries()).sort((a, b) =>
-    a[1].sortMs !== b[1].sortMs ? a[1].sortMs - b[1].sortMs : a[0].localeCompare(b[0]),
-  )
-  const costDates = costEntries.map(([key]) => key)
-  const costOpsY = costEntries.map(([, entry]) => (opsIncomplete ? 0 : entry.opsUsd))
-  const costEgressY = costEntries.map(([, entry]) => entry.egressUsd)
-  const maxStackedCost = costEntries.reduce(
-    (max: number, [, entry], i: number) => Math.max(max, (costOpsY[i] ?? 0) + entry.egressUsd),
-    0,
-  )
-  const costTickFormat = costAxisTickFormat(maxStackedCost)
 
   const costChartData = useMemo(
     () => [
@@ -422,7 +461,6 @@ export function UsageChartsGrid({
     [baseLayout, gridColor, costTickFormat],
   )
 
-  // ── Compute charts (Cloud: Platform Metrics, app + worker services) ──────
   const computePoints = useMemo(() => {
     if (compute?.source !== 'fastly' && compute?.source !== 'logged') return []
     return effectiveInterval === '1 day' ? rollupComputeByDay(compute.data) : compute.data

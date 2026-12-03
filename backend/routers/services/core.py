@@ -157,8 +157,6 @@ _SUBMODULES = (crud, vcl, custom_fields, views, storage)
 
 
 class _ServicesShimModule(_types.ModuleType):
-    """Forwards attribute writes/deletes across all services router submodules."""
-
     def __setattr__(self, name: str, value: object) -> None:
         super().__setattr__(name, value)
         for _mod in _SUBMODULES:

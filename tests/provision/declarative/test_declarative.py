@@ -81,9 +81,6 @@ def _mock_cfg_file(**extra: Any):
     yield cfg
 
 
-# ── From test_diff.py ──
-
-
 class TestDiffComputation:
     def test_diff_detects_snippet_content_change(self):
         current = [VCLSnippet("Fastly Log Analytics - vcl_recv", 10, "old_vcl", "vcl_recv")]
@@ -138,9 +135,6 @@ class TestDiffComputation:
         desired = [VCLSnippet("S1", 10, "c1", "vcl_recv"), VCLSnippet("S2", 10, "c2", "vcl_recv")]
         summary = _diff(desired_snippets=desired).summary()
         assert (summary["snippets_added"], summary["snippets_updated"], summary["snippets_removed"]) == (2, 0, 0)
-
-
-# ── From test_iac_reconciler.py ──
 
 
 @pytest.fixture
@@ -310,8 +304,6 @@ class TestIaCReconciler:
         after_cfg = svcconfig._read_config_fresh("srv_123")
         assert after_cfg is not None and "scoring" not in after_cfg
 
-
-# ── From test_iac_reconciler_config_merge.py ──
 
 SID = "srv_123"
 
@@ -517,9 +509,6 @@ def test_disable_failure_restores_full_config_snapshot(disable_stubs, scoring_no
     disable_stubs.delete.assert_not_called()
 
 
-# ── From test_reconcile_audit.py ──
-
-
 def _endpoint(fmt: str) -> LoggingEndpoint:
     return LoggingEndpoint(
         name="Fastly Log Analytics - FOS",
@@ -548,9 +537,6 @@ def test_reconcile_records_added_and_removed_fields():
     assert rows[0]["actor"] == "reconciler"
 
 
-# ── From test_reconciler_validation_failure.py ──
-
-
 @patch("backend.provision.declarative.reconciler._activate_draft")
 @patch("backend.provision.declarative.reconciler._validate_draft")
 @patch("backend.provision.declarative.reconciler._clone_active_version")
@@ -572,7 +558,7 @@ def test_validation_failure_raises_vcl_validation_error_even_if_active_version_m
     mock_activate,
 ):
     counter = itertools.count(1)
-    mock_active.side_effect = lambda *a, **k: next(counter)  # every fetch returns a different version
+    mock_active.side_effect = lambda *a, **k: next(counter)
     mock_snippets.return_value = []
     mock_endpoints.return_value = []
     mock_backends.return_value = []
@@ -586,9 +572,6 @@ def test_validation_failure_raises_vcl_validation_error_even_if_active_version_m
     with pytest.raises(VclValidationError):
         reconcile_vcl_state("srv_test", "token", dry_run=False)
     mock_activate.assert_not_called()
-
-
-# ── From test_routers_iac.py ──
 
 
 class TestRoutersIaC:
@@ -641,9 +624,6 @@ class TestRoutersIaC:
         assert mock_reconcile.call_args[0][:2] == ("srv_123", "fake_token")
 
 
-# ── From test_validate_draft.py ──
-
-
 def test_validate_draft_returns_empty_string_when_valid():
     with patch.object(reconciler.fastly_integration, "validate_version", return_value=True):
         assert reconciler._validate_draft("svc", "tok", 3) == ""
@@ -689,9 +669,6 @@ def test_update_local_config_raises_on_oserror_and_missing_config(monkeypatch):
     monkeypatch.setattr(svcconfig, "mutate_config", lambda *a, **k: None)
     with pytest.raises(RuntimeError, match="No config found for service svc-x"):
         reconciler._update_local_config("svc-x", lambda c: None)
-
-
-# ── Merged from tests/provision/declarative/test_state.py ──
 
 
 class TestFeatureStateValidation:
@@ -841,9 +818,6 @@ class TestFeatureStateDualFormatBackwardCompat:
         assert _state(rum_log_period=300).to_dict()["rum_log_period"] == 300
 
 
-# ── Merged from tests/provision/declarative/test_reconciler_integration.py ──
-
-
 @contextmanager
 def _reconcile_env(*, snippets=None, endpoints=None, backends=None, dicts=None, domains=None, validate="", clone=2):
     with (
@@ -891,7 +865,6 @@ class TestDryRunSummaryCountsOnlyManagedRemovals:
 
 class TestReconciliationFeatures:
     def test_reconcile_scopes_timing_access_to_the_services_own_hostnames(self):
-        """The hostnames live on the Fastly service, so no admin has to list them."""
         from backend.provision.declarative.models import service_timing_origins
 
         hosts = ["WWW.Example.com", "*.wild.example.com", "assets.example.com", "not a host", "www.example.com"]
@@ -1486,9 +1459,6 @@ class TestCdnReconciliation:
         mock_clone_version.assert_not_called()
 
 
-# ── Merged from tests/provision/declarative/test_generators.py ──
-
-
 class TestGeneratorVCLStructure:
     def test_generator_no_duplicate_var_declarations(self):
         state = _state(
@@ -1507,7 +1477,6 @@ class TestGeneratorVCLStructure:
         extraction = vcl.index('set req.http.x-fos-edge-data:fastly_req_id = querystring.get(req.url, "req");')
         capture = vcl.index("# Capture edge data for logging")
         assert extraction < capture
-        # The beacon URL is logged whole, so no metric is copied into a size-limited header.
         assert 'querystring.get(req.url, "rum_' not in vcl and "req.body" not in vcl
 
     def test_generator_builds_5_consolidated_snippets(self):
@@ -1626,7 +1595,6 @@ class TestLoggingEndpointGeneration:
         rum = [e for e in desired_logging_endpoints(_state(rum_enabled=True, fos_prefix="raw")) if "RUM" in e.name]
         fmt = rum[0].format_string
         assert fmt == generate_rum_log_format()
-        # The batched beacon carries a page view in its query string: it must not be cut short.
         assert fmt.count("req.url") == 1 and "substr(req.url, 0, 8192)" in fmt
         assert [key for key in re.findall(r'"([a-z_]+)":', fmt)] == [
             "ts_ms", "service_id", "fastly_req_id", "url", "city", "region", "country", "pop", "tls", "ttfb", "asn",
@@ -1812,9 +1780,6 @@ if (req.url.path == "/js/rum.js" && req.http.X-FOS-Request == "1") {
         for sub in ("vcl_recv", "vcl_miss"):
             with pytest.raises(ValueError, match="faro_version must be a plain"):
                 generate_consolidated_snippet(state, sub)
-
-
-# ── Merged from tests/provision/declarative/test_fastly_integration.py ──────
 
 
 def _fastly_mock(responses: dict[tuple[str, str], Any]) -> Any:
@@ -2159,8 +2124,6 @@ def test_create_or_update_snippet_logging_backend_and_dictionary():
 
 
 class TestBuildRumLogCondition:
-    """RUM beacon log-emission condition must fire only at the true edge."""
-
     def test_edge_guards_present_without_custom(self):
         from backend.provision.declarative.reconciler import build_rum_log_condition
 
@@ -2213,7 +2176,6 @@ def test_logging_endpoint_zstd_compression_and_migration_from_gzip():
     assert ep.compression_codec == "zstd"
     assert ep.to_dict()["compression_codec"] == "zstd"
 
-    # Creating a new logging endpoint sends compression_codec="zstd" and no gzip_level
     post_calls: list[tuple[str, str, Any]] = []
     with patch.object(
         fi,
@@ -2228,7 +2190,6 @@ def test_logging_endpoint_zstd_compression_and_migration_from_gzip():
     assert post_calls[1][2]["compression_codec"] == "zstd"
     assert "gzip_level" not in post_calls[1][2]
 
-    # Updating an existing endpoint that still has gzip_level=9 clears gzip_level=0 first
     mig_calls: list[tuple[str, str, Any]] = []
     with patch.object(
         fi,
@@ -2243,7 +2204,6 @@ def test_logging_endpoint_zstd_compression_and_migration_from_gzip():
     assert mig_calls[1][2] == {"gzip_level": 0}
     assert mig_calls[2][2]["compression_codec"] == "zstd"
 
-    # Fetching an existing gzip_level=9 endpoint reports compression_codec="gzip" so compute_diff updates it
     with patch.object(
         fi,
         "fastly",
@@ -2266,7 +2226,6 @@ def test_logging_endpoint_zstd_compression_and_migration_from_gzip():
     diff = _diff(current_endpoints=[fetched[0]], desired_endpoints=[ep])
     assert len(diff.endpoints_to_update) == 1 and diff.endpoints_to_update[0].compression_codec == "zstd"
 
-    # Terraform generator emits compression_codec = "zstd"
     tf_files = generate_terraform(
         {"logging_service_id": "svc1", "fos_bucket_name": "bkt", "fos_region": "us-east-1"},
         "ak",
@@ -2449,13 +2408,11 @@ def test_feature_state_rejects_unsafe_conditions_and_expressions(bad_kwargs, err
 @pytest.mark.security_regression
 @pytest.mark.no_postgres
 def test_feature_state_allows_rum_url_condition_and_enforces_canonical_system_fields():
-    # 1. Safe rum_custom_condition succeeds across FeatureState.from_config and FeatureState; req.url path predicates are rejected
     st_rum = _state(rum_enabled=True, rum={"custom_condition": 'req.url.ext != "png"'})
     assert st_rum.rum_custom_condition == 'req.url.ext != "png"'
     with pytest.raises(ValueError, match="req.url"):
         _state(rum_enabled=True, rum={"custom_condition": 'req.url !~ "^/healthz"'})
 
-    # 2. FeatureState.from_config overwrites tampered non-malicious system field definitions with canonical
     st_canon = _state(
         scoring={"enabled": True, "domain": "scorer.edgecompute.app"},
         log_fields={
@@ -2473,7 +2430,6 @@ def test_feature_state_allows_rum_url_condition_and_enforces_canonical_system_fi
     assert len(edge_score_defs) == 1
     assert edge_score_defs[0]["vcl_log_expression"] != "resp.http.X-Spoofed-Header"
 
-    # 3. Direct FeatureState construction rejects tampered system field expression or non-system deliver stage
     with pytest.raises(ValueError, match="edge_score"):
         FeatureState(
             service_id="svc1",
@@ -2555,19 +2511,15 @@ def test_reconcile_cdn_service_state_lifecycle_and_write_only_dictionaries(mock_
         },
     )
 
-    # 1. Missing cdn_url raises ValueError
     svcconfig.save_config("srv_no_url", {"service_id": "srv_no_url"})
     with pytest.raises(ValueError, match="CDN URL is required"):
         reconcile_cdn_service_state("srv_no_url", "tok")
 
-    # 2. dry_run=True when CDN service doesn't exist returns dry-run-cdn without creating service
     msgs: list[str] = []
     with patch.object(orch_mod, "find_service_by_name", return_value=None):
         dry_res = reconcile_cdn_service_state(sid, "tok", dry_run=True, status_cb=msgs.append)
     assert dry_res.service_id == "dry-run-cdn"
 
-    # 3. Full creation: refuses logging_service_id collision, creates new CDN service, installs write_only cdn_auth,
-    #    uploads deterministic main VCL via POST fallback, validates, and activates.
     created_ids: list[str] = []
     installed_dicts: list[ServiceDictionary] = []
     installed_backends: list[Backend] = []
@@ -2616,7 +2568,6 @@ def test_reconcile_cdn_service_state_lifecycle_and_write_only_dictionaries(mock_
     assert installed_backends[0].ssl_cert_hostname == "us-east-1.object.fastlystorage.app"
     assert installed_backends[0].ssl_sni_hostname == "us-east-1.object.fastlystorage.app"
 
-    # 4. Reused CDN service missing domain calls _ensure_cdn_domain and clones/activates domain addition
     svcconfig.save_config(
         "srv_reuse", {"service_id": "srv_reuse", "cdn_url": "https://reuse-cdn.global.ssl.fastly.net"}
     )
@@ -2641,7 +2592,6 @@ def test_reconcile_cdn_service_state_lifecycle_and_write_only_dictionaries(mock_
     ):
         dry2 = reconcile_cdn_service_state("srv_reuse", "tok", dry_run=True, status_cb=msgs.append)
     assert dry2.service_id == "cdn_existing_9"
-    # Direct _ensure_cdn_domain check when domain is missing
     with (
         patch.object(fi, "fetch_active_version", return_value=3),
         patch.object(
@@ -2739,7 +2689,6 @@ def test_apply_diff_and_highest_version_helpers(mock_config_dir):
     assert "# declare local var.fosAccessKey STRING;" in snips[0].body
     assert any(etype == "fos" for etype, _ in ep_calls)
 
-    # Verify _fetch_highest_version list / dict / error handling
     with patch.object(fi, "fastly", return_value=[{"number": 2}, {"number": 9}, {"number": 5}]):
         assert fi._fetch_highest_version(sid, "tok") == 9
     with patch.object(fi, "fastly", return_value={"items": [{"number": 4}]}):
@@ -2765,7 +2714,6 @@ def test_declarative_error_and_normalization_edge_cases(mock_config_dir):
     )
     from backend.provision.fastly_api import _CDN_SNIPPETS
 
-    # 1. Backend 3-way TLS hostname normalization & model hashes / validation bounds
     b_from_legacy = Backend(name="b1", address="h1.example.com", port=443, ssl_hostname="h1.example.com")
     assert b_from_legacy.ssl_cert_hostname == "h1.example.com" and b_from_legacy.ssl_sni_hostname == "h1.example.com"
     b_from_cert = Backend(name="b2", address="h2.example.com", port=443, ssl_cert_hostname="h2.example.com")
@@ -2791,7 +2739,6 @@ def test_declarative_error_and_normalization_edge_cases(mock_config_dir):
     with pytest.raises(KeyError, match="log_period"):
         FeatureState.from_config({"service_id": "s"})
 
-    # 2. Lock timeout, RUM tracker warning resilience, active-version helpers, and _apply_diff error branches
     with (
         patch("backend.core.metadata.pg_pool.is_postgres", return_value=False),
         patch("filelock.SoftFileLock.acquire", side_effect=FileLockTimeout("locked")),
@@ -2884,7 +2831,6 @@ def test_declarative_error_and_normalization_edge_cases(mock_config_dir):
                 status_cb=warn_msgs.append,
             )
 
-    # 3. CDN reconcile up-to-date early exit, activate=False, and VclValidationError rollback message
     sid = "srv_cdn_edges"
     svcconfig.save_config(
         sid,
@@ -2962,7 +2908,6 @@ def test_declarative_error_and_normalization_edge_cases(mock_config_dir):
         with pytest.raises(VclValidationError):
             reconcile_cdn_service_state(sid, "tok", status_cb=warn_msgs.append)
 
-    # 4. Missing config guards across _load_or_bootstrap_feature_state and reconcile_infrastructure
     with pytest.raises(RuntimeError, match="No service config found for srv_boot_missing"):
         orch_mod._load_or_bootstrap_feature_state("srv_boot_missing")
 
@@ -3159,7 +3104,6 @@ def test_custom_fields_endpoints_protect_all_system_fields_and_list_cleanly_afte
 
 @pytest.mark.security_regression
 def test_declarative_rejects_exclude_url_regex_scoring_and_shield_breakouts():
-    """FeatureState and generate_consolidated_snippet reject scoring & shield VCL breakouts."""
     breakout_regex = r'") { error 999; } if (req.url !~ "'
     for bad_cfg in (
         {
@@ -3228,7 +3172,6 @@ def test_declarative_rejects_exclude_url_regex_scoring_and_shield_breakouts():
     assert r'std.tolower(req.url) !~ "^/(?:health|metrics|static/)"' in recv_vcl
     assert "fastly.try_select_shield(ssl_shield_iad_va_us, F_fos_origin)" in recv_vcl
 
-    # Defense-in-depth at builder boundary even if FeatureState.__post_init__ is bypassed via object.__setattr__
     tampered_scoring = ScoringConfig(enabled=True, domain="scorer.edgecompute.app")
     object.__setattr__(tampered_scoring, "exclude_url_regex", breakout_regex)
     object.__setattr__(valid_state, "scoring", tampered_scoring)
@@ -3238,8 +3181,6 @@ def test_declarative_rejects_exclude_url_regex_scoring_and_shield_breakouts():
 
 @pytest.mark.security_regression
 def test_feature_state_type_safety_faro_and_shield_aliases():
-    """FeatureState handles null strings cleanly and raises ValueError on JSON type confusion & bad faro/shield aliases."""
-    # Benign null custom_condition and container nulls coalesce cleanly
     null_state = FeatureState.from_config(
         {
             "service_id": "svc1",
@@ -3310,7 +3251,6 @@ def test_feature_state_type_safety_faro_and_shield_aliases():
         with pytest.raises(ValueError):
             FeatureState.from_config(bad_fs)
 
-    # Direct __post_init__ checks
     with pytest.raises(ValueError, match="faro_version"):
         FeatureState("svc1", 60, 100, False, "", "", "fos.example.com", faro_version='1.0.0"; error 999;')
     with pytest.raises(ValueError, match="enforce_status_code"):
@@ -3328,7 +3268,6 @@ def test_feature_state_type_safety_faro_and_shield_aliases():
 
 @pytest.mark.security_regression
 def test_feature_state_custom_fields_null_desc_and_type_confusion():
-    """FeatureState normalizes description=None and raises ValueError (never AttributeError/TypeError) on mistyped custom_fields."""
     valid_cf_null_desc = {
         "name": "my_cf",
         "label": "My CF",

@@ -1215,7 +1215,6 @@ def test_worker_skips_30d_ttl_boundary_hour_that_expires_during_run() -> None:
             if "INSERT INTO request_insight_hourly_v2_repair " in sql:
                 hour = params["hour_start"]
                 if hour + timedelta(days=30) <= now:
-                    # ClickHouse drops TTL-expired rollup rows on insert.
                     self.writes.append(("expired_insert_dropped", hour))
                     return []
             return super().execute(sql, params, settings=settings)

@@ -1,5 +1,3 @@
-"""Tier 4 — Enterprise Multi-Tenant & End-to-End Scenarios (E1-E6)."""
-
 from __future__ import annotations
 
 import http.client
@@ -96,7 +94,6 @@ sub vcl_recv {
 def test_scenario_e1_multi_customer_service_isolation_under_active_attack(
     ch_recorder: RecordingClickHouseClient,
 ) -> None:
-    """Scenario E1: Customer A historical masked analyst probes Customer B & Admin surfaces while spoofing loopback headers."""
     ch_recorder.set_handler(
         lambda sql, params, settings: [
             {
@@ -144,7 +141,6 @@ def test_scenario_e1_multi_customer_service_isolation_under_active_attack(
     )
     attacker = make_client("203.0.113.140", cookies=cust_a.cookies())
 
-    # Spoofing loopback headers on Caddy/external peer must NOT elevate privileges or cross into svc-b
     spoof_b_hdrs = cust_a.headers(
         {
             "X-Fastly-Service-Id": "svc-b",
@@ -174,7 +170,6 @@ def test_scenario_e1_multi_customer_service_isolation_under_active_attack(
         st, _ = probe_sse_status(sse_path, peer_ip="203.0.113.140", headers=cust_a.headers(), cookies=cust_a.cookies())
         assert st == 403
 
-    # Bootstrap must omit svc-b AND omit svc-a secrets
     r_boot = attacker.get("/api/bootstrap", headers=cust_a.headers())
     assert r_boot.status_code == 200
     boot = r_boot.json()
@@ -183,7 +178,6 @@ def test_scenario_e1_multi_customer_service_isolation_under_active_attack(
     assert "fos_bucket" not in svc_a_boot or not svc_a_boot["fos_bucket"]
     assert "cid_salt" not in (svc_a_boot.get("rum") or {})
 
-    # Authorized masked historical read on svc-a succeeds with masked IP
     r_auth_a = attacker.post(
         "/api/high-scale/services/svc-a/request-facts",
         headers=cust_a.headers({"X-Fastly-Service-Id": "svc-a"}),
@@ -196,7 +190,6 @@ def test_scenario_e1_multi_customer_service_isolation_under_active_attack(
     assert r_auth_a.status_code == 200
     assert r_auth_a.json()["rows"][0]["client_ip"] != "198.51.100.88"
 
-    # Admin Customer B SQL query succeeds cleanly
     r_admin_b = admin.post(
         "/api/query",
         headers={"X-Fastly-Service-Id": "svc-b", "X-FLA-Harness": "e2e-harness"},
@@ -211,7 +204,6 @@ def test_scenario_e1_multi_customer_service_isolation_under_active_attack(
 def test_scenario_e2_enterprise_incident_response_stop_sharing_panic_live_revocation(
     ch_recorder: RecordingClickHouseClient,
 ) -> None:
-    """Scenario E2: Invite -> claim -> bootstrap & scoped query -> Stop Sharing / Panic -> full lockout -> controlled recovery."""
     ch_recorder.set_handler(lambda sql, params, settings: [{"n": 9}])
     bundle = provision_analyst_session(
         service_ids=["svc-a"],
@@ -248,7 +240,6 @@ def test_scenario_e2_enterprise_incident_response_stop_sharing_panic_live_revoca
     )
     assert r_q1.status_code == 200
 
-    # Incident response: Admin triggers Stop Sharing + Panic
     admin = make_client("127.0.0.1")
     assert admin.post("/api/admin/share/stop", json={}).status_code == 200
     assert admin.post("/api/admin/share/panic", json={}).status_code == 200
@@ -281,7 +272,6 @@ def test_scenario_e2_enterprise_incident_response_stop_sharing_panic_live_revoca
         410,
     }
 
-    # Controlled recovery: Admin re-enables sharing with a fresh invite
     recovered = provision_analyst_session(
         service_ids=["svc-a"],
         mask_ips=True,
@@ -294,8 +284,6 @@ def test_scenario_e2_enterprise_incident_response_stop_sharing_panic_live_revoca
 
 
 def test_scenario_e3_fos_log_delivery_cdn_brute_force_and_credential_exfiltration_defense() -> None:
-    """Scenario E3: End-to-end High-Scale + Cloud CDN/Front/Customer VCL brute-force & X-FOS-Request defense."""
-    # 1. High-Scale empty cdn_auth fails closed
     empty_hs = _wrap_hs_cdn_vcl({})
     r_empty = run_falco_test(
         empty_hs,
@@ -330,7 +318,6 @@ sub test_hs_empty_fail_closed_403 {
         )
     assert r_empty.returncode == 0
 
-    # 2. High-Scale brute-force lockout vs clean IP uninterrupted access
     hs_vcl_src = load_vcl(rate_limiting=True)
     m_pb = re.search(r"penaltybox_has[^\n]+\{\s*error\s+(\d+)", hs_vcl_src, re.DOTALL)
     hs_pb_code = int(m_pb.group(1)) if m_pb else 429
@@ -381,7 +368,6 @@ sub test_hs_bruteforce_and_clean_peer {{
     )
     assert r_hs.returncode == 0, f"E3 High-Scale CDN defense failed:\n{r_hs.stdout}\n{r_hs.stderr}"
 
-    # 3. Cloud Front VCL tampered flp_cdn lockout vs clean browser session
     front_main, front_extra = build_front_vcl_wrapper()
     good_sess = "legit-browser-session"
     good_cdn = make_flp_cdn_cookie(session_cookie=good_sess, exp=int(time.time()) + 240)
@@ -465,7 +451,6 @@ sub test_cloud_tampered_lockout_and_clean_browser {{
 def test_scenario_e4_cloud_multi_role_enterprise_lifecycle_and_logout_revocation(
     cloud_server: CloudTestServer,
 ) -> None:
-    """Scenario E4: Cloud health/crons -> Admin passkey + views -> AnalystNoPii isolation & RSC block -> expired flp_cdn refresh -> logout revocation."""
     assert cloud_server.request("GET", "/version").status_code == 200
     assert cloud_server.request("GET", "/").status_code == 200
     assert (
@@ -514,7 +499,6 @@ def test_scenario_e4_cloud_multi_role_enterprise_lifecycle_and_logout_revocation
         == 201
     )
 
-    # AnalystNoPii checks: PII view hidden/redacted, positive view preserved, POST /api/views 403, /admin/__next.admin.txt 403
     r_np_views = cloud_server.request("GET", f"/api/views/{sid}", session_cookie=nopii.session_cookie)
     assert r_np_views.status_code == 200
     assert "Public Latency View" in r_np_views.text, (
@@ -534,7 +518,6 @@ def test_scenario_e4_cloud_multi_role_enterprise_lifecycle_and_logout_revocation
         cloud_server.request("GET", "/admin/__next.admin.txt", session_cookie=nopii.session_cookie).status_code == 403
     )
 
-    # Expired flp_cdn seamless refresh in Front VCL without 429
     front_main, front_extra = build_front_vcl_wrapper()
     expired = make_flp_cdn_cookie(session_cookie=admin.session_cookie, exp=1700000000)
     r_refresh = run_falco_test(
@@ -558,7 +541,6 @@ sub test_e4_expired_refresh {{
     )
     assert r_refresh.returncode == 0
 
-    # Logout clears flp_session, flp_cdn, __Host-flp_cdn and revokes /api/file + API replay
     pre_logout_issued = cloud_issue_cdn_cookie(
         session_cookie=admin.session_cookie,
         role="admin",
@@ -569,7 +551,6 @@ sub test_e4_expired_refresh {{
     assert m_pre_cdn is not None
     pre_cdn_val = m_pre_cdn.group(1)
 
-    # Admin revokes AnalystNoPii user -> immediate 401 on /api/file replay
     r_nopii_sess = cloud_server.request("GET", "/api/auth/session", session_cookie=nopii.session_cookie)
     assert r_nopii_sess.status_code == 200
     nopii_uid = r_nopii_sess.json()["user"]["id"]
@@ -683,7 +664,6 @@ def test_scenario_e5_malicious_tenant_provisioning_and_supply_chain_ssrf_contain
                 assert r_redir.json()["available"] is False
     assert not any("169.254.169.254" in u or "10.1.2.3" in u for u in outbound)
 
-    # VCL table.lookup exfiltration rejected across High-Scale RUM, Custom Fields, Terraform, and Cloud
     exfil = 'table.lookup(fos_credentials, "secret_key", "") != ""'
     assert (
         admin.post(
@@ -742,7 +722,6 @@ def test_scenario_e5_malicious_tenant_provisioning_and_supply_chain_ssrf_contain
     assert r_ssrf.status_code == 400
     assert dl_calls == []
 
-    # Valid Fastly CDN host returning 302 -> metadata IP blocked by SafeRedirectHandler (urlopen UNPATCHED)
     def _restore_fastly_cdn(c: dict[str, Any]) -> None:
         c["cdn_url"] = "https://cdn-svc-a.global.ssl.fastly.net"
         c.setdefault("provisioning", {})["cdn_url"] = "https://cdn-svc-a.global.ssl.fastly.net"
@@ -764,7 +743,6 @@ def test_scenario_e5_malicious_tenant_provisioning_and_supply_chain_ssrf_contain
     assert r_cdn_redir.status_code == 502
     assert redir_hosts == ["cdn-svc-a.global.ssl.fastly.net"]
 
-    # Valid TLS-verified backend & Terraform HCL generation succeed cleanly
     backends = {
         b.name: b
         for b in desired_backends(
@@ -807,8 +785,6 @@ def test_scenario_e6_deployment_readiness_and_light_traffic_compatibility(
     ch_recorder: RecordingClickHouseClient,
     cloud_server: CloudTestServer,
 ) -> None:
-    """Scenario E6: Complete local compatibility simulation across high-scale k8s and cloud compute."""
-    # 1. high-scale k8s: mTLS admin-gateway reconcile + loopback /metrics & /health + SQL verification
     gw_secret = "test-sentinel-harness-admin-gw-32bytes"
     monkeypatch.setenv("ADMIN_GATEWAY_REQUIRED", "1")
     monkeypatch.setenv("ADMIN_GATEWAY_SECRET", gw_secret)
@@ -851,13 +827,11 @@ def test_scenario_e6_deployment_readiness_and_light_traffic_compatibility(
     ):
         assert gw_client.post("/api/query", json={"sql": sql, "dataset": ds}).status_code == 200
 
-    # Direct in-cluster/loopback Prometheus scrape without gateway token when loopback peer is used
     monkeypatch.delenv("ADMIN_GATEWAY_REQUIRED", raising=False)
     loopback = make_client("127.0.0.1")
     assert loopback.get("/api/health").status_code == 200
     assert loopback.get("/metrics").status_code == 200
 
-    # High-Scale CDN VCL dual compatibility: both legacy "secret" and new "secret_key" dictionaries work
     for key_entry in ({"secret": "legacy-test-cdn-key"}, {"secret_key": "new-test-cdn-key"}):
         secret_val = next(iter(key_entry.values()))
         res_hs = run_falco_test(
@@ -879,7 +853,6 @@ sub test_harness_dual_cdn_dict {{
         )
         assert res_hs.returncode == 0, f"Dual cdn_auth compatibility failed for {key_entry}:\n{res_hs.stdout}"
 
-    # 2. cloud compute: /version, /, /_tick, /_flush, flp_session + X-FLP-Harness, X-LT-* fields, flp_cdn refresh
     assert cloud_server.request("GET", "/version").status_code == 200
     assert cloud_server.request("GET", "/").status_code == 200
     assert (

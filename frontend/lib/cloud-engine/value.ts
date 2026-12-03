@@ -493,7 +493,6 @@ export const VALUE_SCAN_COLUMNS = [
   "io_output_format", "ofmt", "io_input_format", "ifmt", "io_input_bytes", "io_output_bytes",
 ] as const;
 
-/** The columns each section's figures read, beyond the time and service ones every scan needs. */
 const VALUE_SECTION_COLUMNS: Record<ValueSection, readonly (typeof VALUE_SCAN_COLUMNS)[number][]> = {
   overview: [
     "cache_status", "cache", "resp_body_size", "resp_body_bytes", "resp_bytes", "time_elapsed_usec", "elapsed",

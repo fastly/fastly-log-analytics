@@ -151,7 +151,6 @@ export function computeNetworkHealthScore(
   return roundTo(clamp(composite, 0, 100), 1);
 }
 
-
 const UNKNOWN_CITY_VALUES = new Set(["", "?", "-", "(none)", "unknown", "n/a", "null"]);
 
 export function isUnknownCity(city: string | null | undefined): boolean {
@@ -221,7 +220,6 @@ export function deduplicateMetroLeaderboard(
     .sort((a, b) => b.reqs - a.reqs)
     .slice(0, 200);
 }
-
 
 export function normalizeProtocolBucket(raw: unknown): string {
   const val = String(raw ?? "").trim().toUpperCase();
@@ -716,7 +714,6 @@ export async function queryNetworkHealth(params: NetworkQueryParams = {}) {
   const { missingTcpFields, hasRtt } = await detectMissingTcpFields(params);
   const where = buildWhereClause(params);
   if (mapOnly(params.sections)) {
-    // The core tables' keys come back empty, as when there are no rows.
     const bucketData = await queryNetworkBuckets(params, where, engine, false);
     return {
       ...emptyNetworkHealth(missingTcpFields),
@@ -1116,7 +1113,6 @@ export async function queryNetworkQuality(params: NetworkQueryParams = {}) {
 
   const regionCountrySql = duckSqlString(String(params.region_country ?? "US"));
   const asnNamesReady = loadAsnNames();
-  // One pass for the summary and every grouped table except the scatter sample.
   const qualityRows = await engine.executeSql<Record<string, unknown>>(
     `WITH scoped AS (
       SELECT
@@ -1347,7 +1343,6 @@ async function queryNetworkTransport(params: NetworkQueryParams) {
   const engine = params.engine ?? getDuckDBEngine().readContext();
   params = { ...params, customColumnTypes: engine.getCustomColumnTypes?.() };
   const where = buildWhereClause(params);
-  // The summary and the protocol split share one pass.
   const rows = await engine.executeSql<Record<string, unknown>>(`WITH scoped AS (
       SELECT COALESCE(proto, protocol, 'Unknown') AS protocol_key,
         COALESCE(resp_body_size, resp_bytes, 0) AS bytes,
@@ -1489,7 +1484,6 @@ export async function handleNetworkRequestChunked(
   const regionCountry = String(params.region_country ?? "US");
   const regionCountrySql = duckSqlString(regionCountry);
 
-  // Health accumulators
   type NetHealthAcc = {
     reqs: number; rttSum: number; rttCount: number; plossSum: number; plossCount: number; errors5xx: number; rtt: TDigest;
   };
@@ -1503,7 +1497,6 @@ export async function handleNetworkRequestChunked(
   const hShielding = new Map<string, { edgePop: string; shieldPop: string; requests: number; ovh: TDigest }>();
   const hM4Points: Array<{ ts: number; val: number }> = [];
 
-  // Quality accumulators
   let qReqs = 0; let qCwndSum = 0; let qCwndCnt = 0; let qRttSum = 0; let qRttCnt = 0;
   let qRttvarAnySum = 0; let qRttvarAnyCnt = 0;
   let qRetransCnt = 0; let qTpSum = 0; let qTpCnt = 0;
@@ -1516,14 +1509,12 @@ export async function handleNetworkRequestChunked(
   const qPartAsnClient = new Map<number, { rttvarSum: number; rttvarCnt: number; plossSum: number; plossCnt: number }>();
   const qScatter: Record<string, unknown>[] = [];
 
-  // Pop health accumulators
   const popMap = new Map<string, {
     requests: number; errors: number; hits: number; bandwidthBytes: number;
     plossSum: number; plossCount: number; errors5xx: number;
     ttfb: TDigest; rtt: TDigest;
   }>();
 
-  // Transport accumulators
   let tTotal = 0; let tBandwidth = 0; let tRetrans = 0; let tPlossSum = 0; let tPlossCnt = 0;
   let tDeliverySum = 0; let tDeliveryCnt = 0;
   const tRtt = new TDigest();

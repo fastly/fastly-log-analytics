@@ -22,8 +22,6 @@ import { IS_CLOUD_MODE, isCloudMode } from '@/lib/cloud-engine/mode'
 import { observeCatalogCommit } from '@/lib/cloud-engine/dashboard/catalog-manifest'
 import { browserSource } from '@/lib/cloud-engine/dashboard/sources'
 
-// ── Service & Admin Multiplex Streams ────────────────────────────────────────
-
 function useServiceStoreHydrated(): boolean {
   const persist = useServiceStore.persist
   const subscribe = useCallback(
@@ -189,7 +187,6 @@ export function useHeaderBadgeStream(enabled: boolean) {
             }
           })
         } catch {
-          /* best-effort badge refresh */
         }
       })()
     }

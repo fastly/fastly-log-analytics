@@ -326,7 +326,6 @@ export function useRealtimeStream(): RealtimeStreamState {
         )
         if (res.ok) seedTicks = ((res.data.ticks ?? []) as unknown[]).filter(isTick)
       } catch {
-        /* Seed is best-effort */
       }
       return {
         ticks: seedTicks,

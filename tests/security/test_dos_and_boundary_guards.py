@@ -1,5 +1,3 @@
-"""TDD regression suite for security and DoS boundary guards."""
-
 from __future__ import annotations
 
 import gzip
@@ -75,9 +73,6 @@ def _make_analyst_session(session_id: str = "sess-1", service_id: str = "svc-tes
     )
 
 
-# ── 1. CMCD bucket_seconds clamping ──────────────────────────────────────────
-
-
 def test_cmcd_aggregates_clamps_bucket_seconds_for_large_window() -> None:
     hs_cmcd._memo.cache.clear()
     captured_params: list[dict[str, Any]] = []
@@ -102,7 +97,6 @@ def test_cmcd_aggregates_clamps_bucket_seconds_for_large_window() -> None:
     assert res["has_data"] is False
     assert captured_params and captured_params[0]["bucket_seconds"] == 300
 
-    # Small window preserves 1s granularity.
     captured_params.clear()
     hs_cmcd._memo.cache.clear()
     hs_cmcd.cmcd_aggregates(
@@ -158,9 +152,6 @@ def test_cmcd_aggregates_compute_clamps_bucket_seconds_and_pad() -> None:
     assert len(res["startup_ts"]) == 8640
 
 
-# ── 2. Security bucket_seconds validation & clamping ─────────────────────────
-
-
 def test_security_request_model_and_bundle_get_enforce_bucket_seconds() -> None:
     assert SecurityAggregatesRequest(bucket_seconds=0).bucket_seconds == 1
     assert SecurityAggregatesRequest(bucket_seconds=99999).bucket_seconds == 14400
@@ -198,7 +189,6 @@ def test_high_scale_security_aggregates_clamps_bucket_seconds() -> None:
         sections={"verified_bots_ts"},
     )
     assert captured_sql and ", 300) * 300" in captured_sql[0]
-    # Clamped memo_key hits cache when requesting bucket_seconds=300 for the same 30d window.
     res_cached = hs_security.security_aggregates(
         svc,  # type: ignore[arg-type]
         SecurityAggregatesRequest(bucket_seconds=300, sections=["verified_bots_ts"]),
@@ -208,9 +198,6 @@ def test_high_scale_security_aggregates_clamps_bucket_seconds() -> None:
     )
     assert res_cached.is_cached is True
     assert len(captured_sql) == 1
-
-
-# ── 3. Dashboard header TTL & 1s interval coarsening ─────────────────────────
 
 
 def test_dashboard_header_metrics_default_ttl_is_15(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -235,12 +222,10 @@ def test_dashboard_1s_interval_coarsening_in_aggregates_and_filtered(monkeypatch
     wm = SimpleNamespace(coverage_start=None, coverage_end=None, last_visible_event_id=None)
     svc = SimpleNamespace(service_id="svc-dash-1s", client=_Client(), watermark_for=lambda _d: wm)
 
-    # >= 24h -> 1 hour
     req_24h = AggregatesRequest(chart_interval="1 second", include_map_data=False)
     res_24h = hs_dashboard.dashboard_aggregates(svc, req_24h, "2026-11-01T00:00:00Z", "2026-11-02T00:00:00Z")
     assert res_24h.interval == "1 hour"
 
-    # > 6h and < 24h -> 1 minute (in both dashboard_aggregates and _filtered_aggregates)
     req_12h = AggregatesRequest(chart_interval="1 second", include_map_data=False)
     res_12h = hs_dashboard.dashboard_aggregates(svc, req_12h, "2026-11-01T00:00:00Z", "2026-11-01T12:00:00Z")
     assert res_12h.interval == "1 minute"
@@ -251,13 +236,9 @@ def test_dashboard_1s_interval_coarsening_in_aggregates_and_filtered(monkeypatch
     res_24h_filt = hs_dashboard._filtered_aggregates(svc, req_24h, "2026-11-01T00:00:00Z", "2026-11-02T00:00:00Z")
     assert res_24h_filt.interval == "1 hour"
 
-    # <= 6h preserves 1 second
     req_6h = AggregatesRequest(chart_interval="1 second", include_map_data=False)
     res_6h = hs_dashboard.dashboard_aggregates(svc, req_6h, "2026-11-01T00:00:00Z", "2026-11-01T06:00:00Z")
     assert res_6h.interval == "1 second"
-
-
-# ── 5. Scoring RBAC ─────────────────────────────────────────────────────────
 
 
 def test_scoring_evaluation_and_curves_blocked_for_analysts() -> None:
@@ -278,9 +259,6 @@ def test_scoring_evaluation_and_curves_blocked_for_analysts() -> None:
         r_curves = client.get("/api/services/svc-1/scoring/curves")
     assert r_eval.status_code == 403 and r_eval.json()["detail"]["error"] == "admin_only"
     assert r_curves.status_code == 403 and r_curves.json()["detail"]["error"] == "admin_only"
-
-
-# ── 6. Bounded S3 reads, batch decoded byte cap, run_page isolation, Parquet ──
 
 
 class _TrackingStreamBody:
@@ -338,7 +316,6 @@ def test_ingest_batch_and_flush_snapshot_cap_cumulative_decoded_bytes(monkeypatc
     with pytest.raises(ValueError, match="exceeds"):
         ctrl.ingest_batch(service_id="svc-cap", domain="request", sources_payloads=[(d1, gz1), (d2, gz2)])
 
-    # Also verify flush_archive_snapshot caps per-batch decoded bytes without livelocking multi-object queues.
     ledger.discover("svc-cap", "request", d1.object_key, d1.checksum, size_bytes=len(gz1), version="v1")
     ledger.claim("svc-cap", d1.object_key, "w1")
     ledger.mark_appended("svc-cap", d1.object_key, 1)
@@ -354,7 +331,6 @@ def test_ingest_batch_and_flush_snapshot_cap_cumulative_decoded_bytes(monkeypatc
     assert flush2.sources_flushed == 1
     assert ledger.source("svc-cap", d2.object_key).status == "acknowledged"
 
-    # Single source exceeding HIGH_SCALE_BATCH_DECODED_MAX_BYTES still raises ValueError.
     d_big = SourceObjectDescriptor("raw/request/big.gz", "sha256:big", len(gz1), "v1")
     monkeypatch.setattr(coord_mod, "HIGH_SCALE_BATCH_DECODED_MAX_BYTES", 10)
     ledger.discover("svc-cap", "request", d_big.object_key, d_big.checksum, size_bytes=len(gz1), version="v1")
@@ -383,7 +359,6 @@ def test_ingest_batch_rum_sibling_shares_decoded_byte_budget(monkeypatch: pytest
     rum_line = b'{"timestamp":"2026-11-25T00:00:00Z","rum_metric_name":"LCP","rum_metric_value":120}\n'
     gz_rum = gzip.compress(rum_line * 4)
     d_rum = SourceObjectDescriptor("raw/rum/1.gz", "sha256:r1", len(gz_rum), "v1")
-    # Primary decode consumes ~len(rum_line)*4; 1.5x that budget must allow primary but block sibling double-spend.
     monkeypatch.setattr(coord_mod, "HIGH_SCALE_BATCH_DECODED_MAX_BYTES", int(len(rum_line) * 6))
     with pytest.raises(ValueError, match="exceeds"):
         ctrl.ingest_batch(service_id="svc-rum-cap", domain="rum_vitals", sources_payloads=[(d_rum, gz_rum)])
@@ -488,7 +463,6 @@ def test_run_page_isolates_corrupt_source_without_wedging_next_cursor() -> None:
     res1 = coordinator.run_page(service_id="svc-iso", domain="request")
     assert res1.processed == 1
     assert ledger.source("svc-iso", ok_desc.object_key).status == "acknowledged"
-    # Second run (if bad object was retried alone) must permanently park bad object and never wedge cursor.
     res2 = coordinator.run_page(service_id="svc-iso", domain="request")
     assert ownership.source_cursor_for("svc-iso", "request") == "cursor-1"
     assert res2.failed <= 1
@@ -549,21 +523,16 @@ def test_parquet_metadata_caps_in_read_manifest_rows(tmp_path: Path, monkeypatch
     )
     archive.publish(manifest, artifact_bytes)
 
-    # Normal read succeeds via iter_batches (not read_table).
     with patch.object(pq, "read_table", side_effect=AssertionError("pq.read_table must not be called")):
         rows = _read_manifest_rows(manifest, archive)
         assert len(rows) == 5
 
-    # Exceeding row cap raises ValueError.
     from backend.high_scale.archive import jobs as jobs_mod
 
     monkeypatch.setattr(jobs_mod, "MAX_PARQUET_ARTIFACT_ROWS", 3, raising=False)
     monkeypatch.setattr(hs_common, "MAX_PARQUET_ARTIFACT_ROWS", 3, raising=False)
     with pytest.raises(ValueError, match="row"):
         _read_manifest_rows(manifest, archive)
-
-
-# ── 7. Terraform template escape for cloud domains ───────────────────────────
 
 
 def test_terraform_gen_escapes_cloud_domains() -> None:
@@ -585,9 +554,6 @@ def test_terraform_gen_escapes_cloud_domains() -> None:
         parsed["resource"]["fastly_service_vcl"]["flp_front"]["domain"][0]["name"]
         == "c.$${local.secret}.global.ssl.fastly.net"
     )
-
-
-# ── 8. OAuth OIDC URL validation & exemptions ────────────────────────────────
 
 
 def test_oauth_oidc_url_validation_and_exemptions(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -626,7 +592,6 @@ def test_oauth_oidc_url_validation_and_exemptions(monkeypatch: pytest.MonkeyPatc
         assert exc_info.value.reason == "idp_unavailable"
         assert fetch_called is False
 
-    # Discovery returning an unsafe endpoint URL must also be rejected.
     good_prov = OAuthProvider(
         id="good",
         display_name="Good",
@@ -646,7 +611,6 @@ def test_oauth_oidc_url_validation_and_exemptions(monkeypatch: pytest.MonkeyPatc
         oauth_mod.get_metadata(good_prov)
     assert exc_info.value.reason == "idp_unavailable"
 
-    # Exemption: OAUTH_MOCK_IDP=1 allows http://127.0.0.1
     monkeypatch.setenv("OAUTH_MOCK_IDP", "1")
     mock_prov = OAuthProvider(
         id="mock",
@@ -664,9 +628,6 @@ def test_oauth_oidc_url_validation_and_exemptions(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(oauth_mod, "_fetch_json", lambda _url: dict(mock_meta))
     oauth_mod.reset_caches_for_tests()
     assert oauth_mod.get_metadata(mock_prov)["issuer"] == "http://127.0.0.1:18004/mock-idp"
-
-
-# ── 9. _SCRUB_HEADERS includes x-req-id & x-skip-rum-logging ─────────────────
 
 
 def test_fastly_api_scrub_headers_include_req_id_and_skip_rum_logging() -> None:

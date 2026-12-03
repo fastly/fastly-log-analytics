@@ -1,5 +1,3 @@
-"""Unit tests for High-Scale scoring/config, current-storage, and ClickHouse schema startup handling."""
-
 from __future__ import annotations
 
 import asyncio

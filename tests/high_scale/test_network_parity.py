@@ -51,11 +51,7 @@ def test_compute_network_health_score_4arg_matches_cloud_formula() -> None:
     # error_pct = 2.0 -> error_score = 80.0
     # composite = 0.4*50 + 0.35*80 + 0.25*80 = 68.0
     assert compute_network_health_score(40_000.0, 20_000.0, 0.01, 2.0) == 68.0
-    # Equivalent when ploss is already > 1 (percentage form, e.g. 2.0 = 2%)
-    # rtt_ratio = 1.0 -> 100; ploss_pct = 2.0 -> 60; error_pct = 0 -> 100; 40 + 21 + 25 = 86.0
     assert compute_network_health_score(20_000.0, 20_000.0, 2.0, 0.0) == 86.0
-    # High RTT ratio alone (ploss=0, error=0) still penalizes health score
-    # rtt_ratio = 3.0 -> rtt_score = 0; composite = 0 + 35 + 25 = 60.0
     assert compute_network_health_score(60_000.0, 20_000.0, 0.0, 0.0) == 60.0
 
 
@@ -68,7 +64,6 @@ def test_compute_network_global_summary_weights_avg_rtt_by_requests() -> None:
         total_reqs=10_010,
         zero_as_int=False,
     )
-    # Request-weighted: (20*10000 + 300*10) / 10010 = 20.28ms -> 20.3ms (unweighted would be 160.0ms)
     assert summary["avg_rtt_ms"] == 20.3
 
 
@@ -137,22 +132,18 @@ def test_network_health_map_and_metro_scores_use_rtt_and_baseline(monkeypatch: p
     req = NetworkHealthRequest(start_time=start_s, end_time=end_s, bucket_seconds=3600, top_n=30)
     resp = network_health(svc, req, start_s, end_s)
 
-    # SQL for map selects combined quantilesTDigest(0.1, 0.5) RTT
     ((map_sql, _),) = client.matching("AS lat")
     assert "quantilesTDigest(0.1, 0.5)(_rtt) AS rtt_quants" in map_sql
 
-    # sample_stride = 20 (line_ordinal) on 24h window scales heatmap, map_buckets, metro_leaderboard, and summary
     assert resp.heatmap[0].buckets[0].reqs == 2000
     assert resp.summary is not None and resp.summary.total_reqs == 2020
     city_cell = resp.map_buckets[0].cities[0]
     assert city_cell.reqs == 1000
     assert resp.metro_leaderboard[0].total_reqs == 1000
 
-    # Map & metro health score reflect RTT ratio 60k/20k = 3.0 -> 60.0 (not 100.0!)
     assert city_cell.health_score == 60.0
     assert resp.metro_leaderboard[0].health_score == 60.0
 
-    # Summary avg_rtt_ms is request-weighted: (20*1000 + 300*10) / 1010 = 22.77ms -> 22.8ms
     assert resp.summary.avg_rtt_ms == 22.8
 
 
@@ -424,7 +415,6 @@ def test_get_pop_health_parity_errors_hits_quantiles_and_no_minute_stride(monkey
     assert resp.data[0].errors == 5
     assert resp.data[0].p95_ttfb_ms == 85.0
 
-    # Filtered queries bypass network_minute_dimensions and query request_facts directly.
     client.calls.clear()
     _clear_network_caches()
     resp_filtered = get_pop_health(svc, start, end, filters={"country": {"mode": "include", "values": ["US"]}})
@@ -550,7 +540,6 @@ def test_network_page_query_consolidation_counts(monkeypatch: pytest.MonkeyPatch
     assert resp.leaderboard[0].p99_rtt_us == 120000.0
     assert resp.leaderboard[0].c_speed_mix == {"broadband": 0.8, "cable": 0.2}
 
-    # get_pop_health on 7d (pop_stride > 1) merges rollup + facts into 1 UNION ALL query.
     def pop_responder(sql: str, params: dict[str, Any]):
         if "UNION ALL" in sql:
             return [
@@ -605,7 +594,6 @@ def test_network_quality_avoids_star_subquery_and_scatter_full_sort(monkeypatch:
         if "FROM network_minute_dimensions" in sql:
             return [{"dimension": "country", "label": "US", "rtt_ms": 30.0, "reqs": 100}]
         if "cache_state" in sql:
-            # Return < 200 rows on the 1/64 sample to exercise fallback
             return [{"rtt_ms": 20.0, "ttfb_ms": 40.0, "cache_state": "HIT"}] * 5
         return []
 
@@ -614,7 +602,6 @@ def test_network_quality_avoids_star_subquery_and_scatter_full_sort(monkeypatch:
     network_quality(svc, NetworkQualityRequest(), start_s, end_s)
 
     ((bars_sql, _),) = client.matching("FROM network_minute_dimensions")
-    # Explicit column projection avoids has_star_subquery disabling _cf_* rewrite
     assert "SELECT * FROM (" not in bars_sql
     assert "SELECT dimension, label, rtt_ms, reqs, pop_reqs, pop_errors, p50_rtt_us, p95_ttfb_ms FROM (" in bars_sql
 
@@ -623,7 +610,6 @@ def test_network_quality_avoids_star_subquery_and_scatter_full_sort(monkeypatch:
     assert "ORDER BY cityHash64(event_id)" not in scatter_calls[1]
     assert "PREWHERE" in scatter_calls[1]
 
-    # Transport metrics uses quantilesTDigest instead of exact quantiles
     tr_client = _RecordingClient(
         lambda sql, params: [
             {
@@ -682,5 +668,4 @@ def test_network_health_map_only_uses_fast_prewhere_path(monkeypatch: pytest.Mon
     ((map_sql, _),) = client.matching("AS lat")
     assert "PREWHERE" in map_sql
     assert "quantilesTDigest(0.1, 0.5)(_rtt) AS rtt_quants" in map_sql
-    # 6h span uses _network_sample_stride(21600) == 5 when PYTEST_CURRENT_TEST is unset.
     assert resp.map_buckets[0].cities[0].reqs == 500

@@ -1,7 +1,3 @@
-"""Regression tests for opaque CSPRNG resource naming, idempotency,
-collision retry, legacy compatibility, and external/non-admin leak prevention.
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -22,11 +18,6 @@ from backend.routers.services.crud import _trim_for_analyst
 from backend.utils import terraform_gen
 
 _DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
-
-
-# ---------------------------------------------------------------------------
-# (a) Shared CSPRNG helper & default generation across surfaces
-# ---------------------------------------------------------------------------
 
 
 def test_opaque_generators_entropy_format_and_independence():
@@ -176,7 +167,6 @@ def test_terraform_gen_defaults_to_independent_opaque_names_and_preserves_share_
     assert "secretsvc999" not in bucket_a.group(1).lower()
     assert "secretsvc999" not in cdn_a.group(1).lower()
 
-    # Cloud HCL: opaque compute/worker/front domains, user share_domain preserved
     cloud_cfg = {
         "service_id": "SecretSvc999",
         "install_name": "acme-prod",
@@ -190,11 +180,6 @@ def test_terraform_gen_defaults_to_independent_opaque_names_and_preserves_share_
     assert "acme-prod.edgecompute.app" not in cloud_a
     assert "share.acme.example" in cloud_a
     assert cloud_a != cloud_b
-
-
-# ---------------------------------------------------------------------------
-# (b) Idempotency & crash recovery: reuse persisted random names
-# ---------------------------------------------------------------------------
 
 
 def test_build_desired_state_reuses_persisted_opaque_and_legacy_scorer_domains(tmp_path, monkeypatch):
@@ -257,11 +242,6 @@ def test_build_desired_state_generates_opaque_domain_when_none_persisted(tmp_pat
     assert dom.endswith(".edgecompute.app")
     assert "brandnewsvc" not in dom.lower()
     assert dom.startswith("fla-")
-
-
-# ---------------------------------------------------------------------------
-# (c) Collision retries (409 / BucketAlreadyExists / domain taken)
-# ---------------------------------------------------------------------------
 
 
 def test_ensure_fos_bucket_retries_collision_for_system_generated_name():
@@ -425,11 +405,6 @@ def test_ensure_scoring_service_retries_409_domain_collision_and_persists():
     assert persisted_domains[-1] == meta["scoring_domain"]
 
 
-# ---------------------------------------------------------------------------
-# (d) Legacy compatibility: existing fos-<sid>-* scorer & FOS key lookup
-# ---------------------------------------------------------------------------
-
-
 def test_ensure_scoring_service_reuses_legacy_existing_domain():
     existing_svc = {
         "id": "legacy-scorer-id",
@@ -463,11 +438,6 @@ def test_ensure_scoring_service_reuses_legacy_existing_domain():
         meta = wasm_deploy.ensure_scoring_service("LegacySvc", "tok")
 
     assert meta["scoring_domain"] == "fos-legacysvc-session-scorer.edgecompute.app"
-
-
-# ---------------------------------------------------------------------------
-# (e) External & non-admin leak prevention
-# ---------------------------------------------------------------------------
 
 
 def test_non_admin_service_and_bootstrap_projections_strip_internal_hosts():
@@ -532,11 +502,6 @@ def test_unauthenticated_remote_rum_js_does_not_leak_active_service_id():
 
     assert resolved is None
     mock_active.assert_not_called()
-
-
-# ---------------------------------------------------------------------------
-# Opaque Resource Naming & Scope Hardening Regressions
-# ---------------------------------------------------------------------------
 
 
 def test_rum_tracker_js_omits_service_id_from_public_js_and_beacon_url(monkeypatch):
@@ -631,8 +596,6 @@ def test_provision_execute_arms_collision_retry_flags_when_generated_flags_true(
     assert captured_cfgs[0].get("_system_generated_bucket") is True
     assert captured_cfgs[0].get("_system_generated_cdn_domain") is True
 
-    # Non-opaque bucket on a new service is rejected with 400 invalid_bucket;
-    # opaque bucket with cdn_domain_generated=False keeps _system_generated_cdn_domain unset.
     from fastapi import HTTPException
 
     captured_cfgs.clear()

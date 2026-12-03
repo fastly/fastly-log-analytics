@@ -302,7 +302,6 @@ def _fetch_session_events(
     *,
     ts_predicate: str | None = None,
 ) -> dict[str, list[dict]]:
-    """Return per-sid event list within the last ``since_days`` days from ClickHouse."""
     if not sids:
         return {}
     src = _scoring_source(_safe_table_name(service_id), _table_columns(service_id))

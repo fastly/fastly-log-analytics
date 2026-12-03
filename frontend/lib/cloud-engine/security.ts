@@ -95,8 +95,6 @@ export const SECURITY_ROLLUPS = {
   sec_verified_bots_ts: "sec_verified_bots_ts",
 } as const;
 
-// Bounds of the well-known-bots scan, as in the High-Scale reader: candidate user
-// agents, known-bot user agents kept, and (ua, ip) pairs by request count.
 const WELLKNOWN_UA_CANDIDATES = 5000;
 const WELLKNOWN_UA_MATCHES = 500;
 const WELLKNOWN_PAIR_LIMIT = 10_000;

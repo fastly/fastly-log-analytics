@@ -26,7 +26,6 @@ thread_local! {
     /// `SetKey` is Class A, `DeleteKey` is free; the Cache API is not a KV op at all.
     pub(super) static KV_CLASS:RefCell<Vec<(&'static str,String)>>=const {RefCell::new(Vec::new())};
     pub(super) static FAIL_KV_DELETE:Cell<bool>=const {Cell::new(false)};
-    /// Deletes of this one key fail.
     pub(super) static FAIL_KV_DELETE_KEY:RefCell<Option<String>>=const {RefCell::new(None)};
     /// Every CAS of this one key loses, as to a concurrent writer.
     pub(super) static CONFLICT_CAS:RefCell<Option<String>>=const {RefCell::new(None)};

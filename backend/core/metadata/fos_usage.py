@@ -117,11 +117,7 @@ _SCHEMA = [
 
 
 def _ul(service_id: str) -> pg_connection.PgConnectionWrapper:
-    """Thread-local RW connection to the per-service usage_log database."""
     return get_con(service_id)
-
-
-# ── sources ───────────────────────────────────────────────────────────────────
 
 
 def register_source(service_id: str, name: str, config_json: str, table_name: str) -> None:
@@ -132,9 +128,6 @@ def register_source(service_id: str, name: str, config_json: str, table_name: st
         (name, config_json, table_name),
     )
     con.commit()
-
-
-# ── usage_log ─────────────────────────────────────────────────────────────────
 
 
 def _upsert_hourly_summary(
@@ -189,7 +182,6 @@ def log_usage_calls(service_id: str, calls: list[dict], process_context: str | N
         else:
             op_class = "B"
 
-        # Apply shield egress multiplier for CDN operations
         op_bytes = c.get("bytes")
         if op_class == "CDN" and op_bytes is not None:
             # X-Cache values are stored at the beginning of details: "HIT, MISS · boto3"
@@ -361,7 +353,6 @@ def reconcile_fastly_stats(
         return 0
     con = _ul(service_id)
 
-    # Normalise the incoming records into {hour_start_iso: {"A": int, "B": int}}.
     by_hour: dict[str, dict[str, int]] = {}
     earliest: datetime | None = None
     latest: datetime | None = None
@@ -388,12 +379,6 @@ def reconcile_fastly_stats(
     window_start = iso_z(earliest)
     window_end = iso_z(latest + timedelta(hours=1))
 
-    # Single scan covering both classes — substr() truncates the ISO
-    # timestamp to its hour prefix; SQLite groups by string equality,
-    # which works because we write all rows in the same "%Y-%m-%dT%H:%M:%SZ"
-    # format. The supporting index is idx_usage_reconcile (service_id,
-    # operation_class, timestamp, function_name, count), which functions as a
-    # fully covering index for sub-millisecond query evaluation.
     local_sums: dict[tuple[str, str], int] = {}
     for r in con.execute(
         """
@@ -408,7 +393,6 @@ def reconcile_fastly_stats(
     ):
         local_sums[(r[0], r[1])] = int(r[2] or 0)
 
-    # Find previous reconciliation rows before deleting to adjust the hourly summary
     cur = con.execute(
         """
         SELECT substring(timestamp, 1, 13) AS hour, operation_class, operation_type,
@@ -695,7 +679,7 @@ def _query_usage_log_aggregate_rollup(
         return result
 
     # Boundary range comparisons keyed on timestamp directly (not
-    # `substr(timestamp, 1, 13)`) so SQLite/Postgres can ride
+    # `substr(timestamp, 1, 13)`) so Postgres can ride
     # idx_usage_service_ts_agg as an index-only range scan.
     def _next_hour_start(hour_prefix: str) -> str:
         # "2026-06-04T23" → "2026-06-05T00:00:00.000Z"
@@ -757,13 +741,10 @@ def _query_usage_log_aggregate_rollup(
             ) AS combined
             GROUP BY operation_class, operation_type
             """,
-            # Interior rollup params
             [service_id, start_hour, end_hour]
             + class_params
-            # Start-boundary raw params: [start, next_hour_after_start_hour)
             + [service_id, start, start_hour_end]
             + class_params
-            # End-boundary raw params: [start_of_end_hour, end]
             + [service_id, end_hour_start, end]
             + class_params,
         ).fetchall()
@@ -1028,14 +1009,11 @@ def get_usage_logs(
     """Paginated usage log query with aggregates. Used by the Usage Log page."""
     where, params = _build_usage_log_where(service_id, start, end, usage_type, process_context, operation_type)
 
-    # Open a short-lived RO connection so a slow paginated SELECT can't
-    # queue behind the cron writer's WAL commit.
     rollup_eligible = not process_context and not operation_type
 
     try:
         con = open_readonly(service_id)
     except Exception:
-        # File doesn't exist yet (first run before any log_usage_calls).
         return (
             [],
             0,
@@ -1163,7 +1141,6 @@ def iter_usage_logs_chunks(
     try:
         con = open_readonly(service_id)
     except Exception:
-        # File doesn't exist (first run before any log_usage_calls).
         return
 
     try:
@@ -1191,7 +1168,6 @@ def iter_usage_logs_chunks(
             last_ts = chunk[-1]["timestamp"]
             last_id = chunk[-1]["id"]
             if len(chunk) < limit:
-                # Short chunk == no more rows in the window.
                 return
     finally:
         try:
@@ -1200,22 +1176,8 @@ def iter_usage_logs_chunks(
             logger.debug("iter_usage_logs_chunks: con.close failed (ignored)", exc_info=True)
 
 
-# ── Metadata retention / cleanup constants ────────────────────────────────────
-# usage_log and ingested_files are append-only and unbounded by default.
-# On a long-running deploy they grow without limit (witnessed: 5.7 GB
-# metadata.db with 8.25M usage_log rows + 2.35M ingested_files rows). The
-# UI doesn't need that history beyond a short window — Usage & Cost pages
-# query a configurable window; Data Management shows recent files; cron_runs
-# is a short audit trail. Trim by age; keep VACUUM gated to actual deletions
-# because a no-op VACUUM still rewrites the whole file.
-
 # Per-table retention windows (days). Override via cfg["metadata_retention"]
-# per service. 0 (or negative) disables cleanup for that table / artefact.
-#
-# rollups_days is not a SQLite table but a per-hour parquet tree under
-# ``<cache>/rollups/hour/field=X/hour=Y/``. The cleanup helper deletes
-# hour-dirs older than this window. Default 90d gives broad dashboard
-# query coverage while bounding disk; set to 0 to keep all history.
+# per service. 0 (or negative) disables cleanup for that table.
 DEFAULT_METADATA_RETENTION = {
     "usage_log_days": 2,
     "ingested_files_days": 1,

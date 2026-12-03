@@ -8,8 +8,8 @@ pub mod rum;
 
 /// Log period (seconds) when the service state names none.
 pub const DEFAULT_LOG_PERIOD: i64 = 60;
-/// Cloud floor for request and RUM log periods. Ingest settles each minute folder before reading
-/// it, so shorter periods add files and compaction work without making the dashboard fresher.
+/// Cloud floor for request and RUM log periods. FOS partitions raw logs by minute and RUM settles
+/// per minute folder, so periods below 60 s multiply small objects and compaction work without gain.
 pub const MIN_LOG_PERIOD: i64 = 60;
 
 const FORBIDDEN_VCL_KEYWORDS: &[&str] = &[

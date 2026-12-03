@@ -7666,7 +7666,7 @@
           "views"
         ],
         "summary": "Create View",
-        "description": "Security: analyst can only create views for services in their scope.",
+        "description": "Create a saved view for a service (restricted to administrators).",
         "operationId": "create_view_api_views__post",
         "requestBody": {
           "content": {
@@ -46138,7 +46138,7 @@
           "status"
         ],
         "title": "CronRunEntry",
-        "description": "One row of GET /api/cron-runs.\n\n``extra=\"allow\"`` passes any future cron_runs column through verbatim, and\nthe field order mirrors ``metadata.cron_log.get_cron_runs`` so the\nserialized key order is byte-identical. Types match the producer exactly to\navoid any coercion of the wire bytes: ``duration_s`` is a float (writers\nstore ``0.0``), the count columns are ints, ``parquet_keys`` is the\njson.loads'd list."
+        "description": "One row of GET /api/cron-runs.\n\n``extra=\"allow\"`` passes any future cron_runs column through verbatim, and\nthe field order mirrors ``metadata.cron_runs.get_cron_runs`` so the\nserialized key order is byte-identical. Types match the producer exactly to\navoid any coercion of the wire bytes: ``duration_s`` is a float (writers\nstore ``0.0``), the count columns are ints, ``parquet_keys`` is the\njson.loads'd list."
       },
       "CronRunsResponse": {
         "properties": {
@@ -48040,7 +48040,7 @@
         },
         "type": "object",
         "title": "HealthConfigBackup",
-        "description": "Freshness of the off-VM service-config backup (ADR-13 \u00a72.1).\n\nRead from a VM-local marker the backup writes on success. ``None`` fields\nmean no backup has ever been recorded \u2014 the honest answer when the only\nunrecoverable VM state has never been captured."
+        "description": "Freshness of the service-config backup marker (ADR-13 \u00a72.4).\n\nRead from the local marker written when a config backup succeeds. ``None``\nfields mean no backup marker has been recorded yet."
       },
       "HealthCronFailure": {
         "properties": {
@@ -48086,7 +48086,7 @@
           "status"
         ],
         "title": "HealthCronFailure",
-        "description": "One service+task whose most recent terminal cron run ended in error.\n\nPowers the ``recent_cron_failures`` glance surface: a non-``sync``\nper-service cron (commit / optimize / rollup_compact / \u2026)\nerroring every tick is otherwise visible only by opening that service's\nCron History. The aggregate keeps the standing System Health card honest."
+        "description": "One service+task whose most recent terminal cron run ended in error.\n\nPowers the ``recent_cron_failures`` glance surface: a non-``sync``\nper-service cron (alerts / rum_sync / ngwaf_sync / metadata_cleanup / \u2026)\nerroring every tick is otherwise visible only by opening that service's\nCron History. The aggregate keeps the standing System Health card honest."
       },
       "HealthDiskStats": {
         "properties": {

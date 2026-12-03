@@ -28,7 +28,6 @@ _PG = "postgresql://fla:pw@postgres:5432/fla"
 _CURSOR = "secrets.cursorSecret=helm-test-cursor-secret"
 STANDARD = (f"secrets.metadataDsn={_PG}", _CURSOR)
 
-# The minimum an operator must supply to select the scaled Valkey SSE backplane topology.
 VALKEY = (
     "config.sseBackplane=valkey",
     f"secrets.metadataDsn={_PG}",
@@ -51,7 +50,6 @@ def _render(*set_args: str) -> list[dict]:
 
 
 def _render_error(*set_args: str) -> str:
-    """Assert the render FAILS and hand back the operator-facing message."""
     result = _helm(*set_args)
     assert result.returncode != 0, f"expected helm template to fail, got:\n{result.stdout}"
     return result.stderr
@@ -108,9 +106,6 @@ def test_cursor_secret_is_required_for_high_scale_backends() -> None:
     assert "HIGH_SCALE_CURSOR_SECRET" in error
 
 
-# ── Installable defaults ──────────────────────────────────────────────────────
-
-
 def test_helm_template():
     docs = _render(*STANDARD)
 
@@ -128,7 +123,6 @@ def test_helm_template():
 
 
 def test_default_values_render_a_self_contained_install():
-    """Default values with Postgres metadata DSN render unified ClickHouse backend and stateless ingest worker."""
     docs = _render(*STANDARD)
     env = _env(_deployment(docs, "backend"))
 
@@ -157,7 +151,6 @@ def test_default_values_render_a_self_contained_install():
 
 
 def _assert_boot_gate_would_pass(docs: list[dict]) -> None:
-    """Every backend/worker pod must have ClickHouse enabled and METADATA_DSN wired."""
     for doc in docs:
         if doc["kind"] != "Deployment":
             continue
@@ -172,9 +165,6 @@ def _assert_boot_gate_would_pass(docs: list[dict]) -> None:
 def test_no_rendered_pod_would_fail_the_app_boot_gate():
     _assert_boot_gate_would_pass(_render(*STANDARD))
     _assert_boot_gate_would_pass(_render(*VALKEY))
-
-
-# ── Template validation gates ────────────────────────────────────────────────
 
 
 def test_valkey_backplane_with_a_dsn_but_no_broker_fails_at_template_time():
@@ -301,8 +291,6 @@ def test_custom_local_hosts_appends_to_backend_hosts():
 
 
 def test_existing_secret_satisfies_the_dsn_requirement():
-    """The production path: connection strings pre-created out of band, so
-    the chart templates no Secret and cannot inspect the keys."""
     docs = _render(
         "secrets.existingSecret=fla-connections",
     )
@@ -312,7 +300,7 @@ def test_existing_secret_satisfies_the_dsn_requirement():
     assert env["METADATA_DSN"]["valueFrom"]["secretKeyRef"]["name"] == "fla-connections"
 
 
-# ── Backend single-replica invariant (ADR-18) ────────────────────────────────
+# Backend single-replica invariant (ADR-21)
 
 
 def test_backend_cannot_exceed_one_replica_under_default_values():
@@ -326,8 +314,6 @@ def test_backend_cannot_exceed_one_replica_under_default_values():
 
 
 def test_backend_stays_single_pod_when_autoscaling_and_replicacount_are_raised():
-    """The exact footgun this pins: an operator enables autoscaling to scale
-    the worker fleet and bumps replicaCount, and the backend must not move."""
     docs = _render(*STANDARD, "autoscaling.enabled=true", "replicaCount=5", "autoscaling.minReplicas=3")
     backend = _deployment(docs, "backend")
 
@@ -336,20 +322,16 @@ def test_backend_stays_single_pod_when_autoscaling_and_replicacount_are_raised()
 
 
 def test_backend_stays_single_pod_with_the_valkey_backplane_too():
-    """Scaled mode is the topology an operator reaches for to scale out, so
-    the replica pin has to hold there, not only under the defaults."""
     docs = _render(*VALKEY, "autoscaling.enabled=true", "replicaCount=5", "workers.replicaCount=4")
     backend = _deployment(docs, "backend")
 
     assert backend["spec"]["replicas"] == 1
     assert backend["metadata"]["name"] not in _autoscaler_targets(docs)
-    # And the tier that DOES scale actually did.
     assert _deployment(docs, "worker")["spec"]["replicas"] == 4
 
 
 def test_worker_autoscaling_still_works():
-    """The flip side — pinning the backend must not disarm the tier that DOES
-    scale horizontally (ADR-15/ADR-16 ingest fleet)."""
+    """Pinning the backend to one replica must not disable horizontal KEDA scaling for the stateless ingest worker tier (ADR-21/ADR-22)."""
     docs = _render(*VALKEY, "autoscaling.enabled=true")
     targets = _autoscaler_targets(docs)
 
@@ -369,8 +351,6 @@ def _worker_scaler(docs: list[dict]) -> tuple[dict, dict]:
 
 
 def test_worker_autoscaling_reads_the_source_backlog_the_worker_drains():
-    """The ingest worker claims `discovered` rows from the Postgres control plane; it
-    never reads a Redis list, so a list trigger pins it at minReplicas forever."""
     from backend.high_scale.ingest_controller.coordinator import SourceObjectDescriptor
     from backend.high_scale.postgres_control import PostgresControlPlane
 
@@ -426,8 +406,6 @@ def test_no_worker_scaledobject_without_a_worker_fleet():
     assert all("worker" not in name for name in _autoscaler_targets(docs))
 
 
-# ── ClickHouse Helm Chart Gates ───────────────────────────────────────────────
-
 CHART_CLICKHOUSE = "./deploy/chart/clickhouse/"
 
 
@@ -451,14 +429,12 @@ def _render_clickhouse_error(*set_args: str) -> str:
 
 
 def test_clickhouse_requires_password_or_existing_secret():
-    """Default render without auth.password or auth.existingSecret fails closed."""
     assert "auth.password is required when auth.existingSecret is unset" in _render_clickhouse_error()
     docs = _render_clickhouse("auth.existingSecret=precreated-ch-auth")
     assert not [doc for doc in docs if doc["kind"] == "Secret"]
 
 
 def test_clickhouse_single_node_default_renders():
-    """Single-node default renders StatefulSet, config, secret, service, macros."""
     docs = _render_clickhouse("auth.password=test_password")
     kinds = [doc["kind"] for doc in docs]
     assert "StatefulSet" in kinds
@@ -466,7 +442,6 @@ def test_clickhouse_single_node_default_renders():
     assert "ConfigMap" in kinds
     assert "Secret" in kinds
 
-    # Default is single-node, 1 shard, 1 replica, no keeper
     sts_docs = [doc for doc in docs if doc["kind"] == "StatefulSet"]
     assert len(sts_docs) == 1
     shard0 = sts_docs[0]
@@ -476,10 +451,8 @@ def test_clickhouse_single_node_default_renders():
     assert "storageClassName" not in vct
     assert vct["resources"]["requests"]["storage"] == "100Gi"
 
-    # No keeper resources rendered
     assert not any("keeper" in doc["metadata"]["name"] for doc in docs)
 
-    # ConfigMap contains dedup settings and system-log overrides
     main_cfg = next(
         doc
         for doc in docs
@@ -493,23 +466,19 @@ def test_clickhouse_single_node_default_renders():
     assert '<trace_log remove="1"/>' in syslogs_xml
     assert '<processors_profile_log remove="1"/>' in syslogs_xml
 
-    # Macros ConfigMap contains single-node macros
     macro_cfg = next(doc for doc in docs if doc["kind"] == "ConfigMap" and "macros" in doc["metadata"]["name"])
     assert "<shard>01</shard>" in macro_cfg["data"]["macros.xml"]
     assert "<replica>01</replica>" in macro_cfg["data"]["macros.xml"]
 
 
 def test_clickhouse_clustered_2x2_renders_shards_replicas_keeper_macros():
-    """2-shard x 2-replica values file renders correct macros, Keeper, and dedup-window settings."""
     docs = _render_clickhouse("auth.password=test_password", "shards=2", "replicas=2", "keeper.enabled=true")
 
-    # 2 ClickHouse StatefulSets (one per shard) each with 2 replicas
     ch_sts = [doc for doc in docs if doc["kind"] == "StatefulSet" and "shard" in doc["metadata"]["name"]]
     assert len(ch_sts) == 2
     for sts in ch_sts:
         assert sts["spec"]["replicas"] == 2
 
-    # Keeper StatefulSet with 3 replicas and Headless Service
     keeper_sts = next(doc for doc in docs if doc["kind"] == "StatefulSet" and "keeper" in doc["metadata"]["name"])
     assert keeper_sts["spec"]["replicas"] == 3
     keeper_vct = keeper_sts["spec"]["volumeClaimTemplates"][0]["spec"]
@@ -517,7 +486,6 @@ def test_clickhouse_clustered_2x2_renders_shards_replicas_keeper_macros():
     assert keeper_vct["resources"]["requests"]["storage"] == "10Gi"
     assert any(doc["kind"] == "Service" and "keeper" in doc["metadata"]["name"] for doc in docs)
 
-    # Remote servers config references shards and keeper
     main_cfg = next(
         doc
         for doc in docs
@@ -528,12 +496,10 @@ def test_clickhouse_clustered_2x2_renders_shards_replicas_keeper_macros():
     assert "test-release-clickhouse-shard-1-0" in remote_xml
     assert "test-release-clickhouse-keeper-0" in remote_xml
 
-    # Dedup settings present
     dedup_xml = main_cfg["data"]["dedup.xml"]
     assert "<replicated_deduplication_window>10000</replicated_deduplication_window>" in dedup_xml
     assert "<replicated_deduplication_window_seconds>86400</replicated_deduplication_window_seconds>" in dedup_xml
 
-    # Shard macros rendered for shard 0 and shard 1
     macro_cfgs = {
         doc["metadata"]["name"]: doc["data"]["macros.xml"]
         for doc in docs
@@ -544,7 +510,6 @@ def test_clickhouse_clustered_2x2_renders_shards_replicas_keeper_macros():
 
 
 def test_clickhouse_rejects_invalid_topology():
-    """Bad shard/replica combinations fail at helm template."""
     assert "shards must be at least 1" in _render_clickhouse_error("auth.password=test_password", "shards=0")
     assert "replicas must be at least 1" in _render_clickhouse_error("auth.password=test_password", "replicas=0")
     assert "clustering requires keeper.enabled=true" in _render_clickhouse_error(
@@ -554,8 +519,6 @@ def test_clickhouse_rejects_invalid_topology():
         "auth.password=test_password", "keeper.enabled=true", "keeper.replicas=0"
     )
 
-
-# ── Merged from tests/chart/test_admin_gateway.py ──
 
 from pathlib import Path
 
@@ -684,7 +647,6 @@ def test_gateways_preserve_static_cache_and_enable_compression():
     admin_cm = next(doc for doc in admin_docs if doc["kind"] == "ConfigMap")
     admin_caddy = admin_cm["data"]["Caddyfile"]
 
-    # Cache-Control "no-store" must be scoped to @non_static, never unconditional in the global header block.
     assert "@non_static" in admin_caddy
     assert "not path /_next/static/* /_next/image* /geo/* /favicon.ico" in admin_caddy
     assert 'header @non_static Cache-Control "no-store"' in admin_caddy
@@ -758,7 +720,6 @@ def test_gateway_image_override_renders_approved_mirror():
 
 
 def test_gateway_image_is_required_in_both_charts():
-    # The upstream caddy image cannot exec with all capabilities dropped.
     without = tuple(value for value in GATEWAY_VALUES if not value.startswith("image="))
     render(GATEWAY, without, success=False)
     render(
@@ -778,7 +739,6 @@ def test_ci_publishes_gateway_image_alongside_app_images():
     ci_pipeline = (ROOT / "Jenkinsfile").read_text()
     assert "dockerFile: 'deploy/admin-gateway/Dockerfile'" in ci_pipeline
     assert "FLA_ADMIN_GATEWAY_IMAGE" in ci_pipeline
-    # Built, commit-tagged and release-tagged on the same paths as the app images.
     assert ci_pipeline.count("containerName: adminGatewayImage") == 2
     dockerfile = (ROOT / "deploy/admin-gateway/Dockerfile").read_text()
     assert 'test -z "$(getcap /usr/bin/caddy)"' in dockerfile
@@ -786,7 +746,6 @@ def test_ci_publishes_gateway_image_alongside_app_images():
 
 
 def test_gateway_dockerfile_rewrites_caddy_binary_unconditionally():
-    """Replace the binary rather than relying on capability-only layer changes."""
     dockerfile = (ROOT / "deploy/admin-gateway/Dockerfile").read_text()
     run = " ".join(
         line.strip().rstrip("\\") for line in dockerfile.split("RUN ", 1)[1].split("USER", 1)[0].splitlines()
@@ -805,8 +764,6 @@ def test_caddy_builds_and_local_references_share_the_reviewed_version():
     version = "2.11.9"
     for path in ("caddy/Dockerfile", "deploy/admin-gateway/Dockerfile"):
         dockerfile = (ROOT / path).read_text()
-        # Upstream caddy:* images set ENV CADDY_VERSION=v<ver>; in Kaniko,
-        # base-image ENV shadows same-named ARG in RUN shells ("vv2.11.9").
         assert "CADDY_VERSION" not in dockerfile
         assert "CADDY_IMAGE" not in dockerfile
         assert f"FROM caddy:{version}-builder@" in dockerfile
@@ -820,9 +777,6 @@ def test_caddy_builds_and_local_references_share_the_reviewed_version():
     assert f"image: caddy:{version}-alpine" in (ROOT / "docker-compose.common.yml").read_text()
     assert f"image: caddy-ratelimit:{version}-alpine" in (ROOT / "docker-compose.prod.yml").read_text()
     assert f"image: fla-admin-gateway:{version}" in (ROOT / "docker-compose.admin-mtls.yml").read_text()
-
-
-# ── App NetworkPolicies & Grafana hardening ──────────────────────────────────
 
 
 @pytest.mark.no_postgres

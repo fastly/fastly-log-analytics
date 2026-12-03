@@ -84,7 +84,7 @@ class CronRunEntry(WireSafeModel):
     """One row of GET /api/cron-runs.
 
     ``extra="allow"`` passes any future cron_runs column through verbatim, and
-    the field order mirrors ``metadata.cron_log.get_cron_runs`` so the
+    the field order mirrors ``metadata.cron_runs.get_cron_runs`` so the
     serialized key order is byte-identical. Types match the producer exactly to
     avoid any coercion of the wire bytes: ``duration_s`` is a float (writers
     store ``0.0``), the count columns are ints, ``parquet_keys`` is the
@@ -277,7 +277,7 @@ class BootstrapResponse(BaseResponse):
     ops_overview: OpsOverviewResponse | None = None
     # Seed for the /logs cron tab: mirrors the lean delta-poll shape of
     # /api/cron-runs?per_page=10 with ``with_total=False`` so the
-    # count(*) precount stays off the cold-path WAL writer. The heavy
+    # count(*) precount stays off the bootstrap hot path. The heavy
     # 500-row cron-history pull is intentionally NOT seeded — it's
     # tab-gated and seeding expensive payloads dominates the bootstrap hot
     # path. The cron schedule itself is a lazy-load on the cron tab.
@@ -298,7 +298,6 @@ class BootstrapResponse(BaseResponse):
     # ADMIN ONLY.
     scoring_labels: ScoringLabelsListResponse | None = None
     capabilities: BootstrapCapabilities | None = None
-    # section_timings is inherited from BaseResponse.
 
 
 class UxEventPayload(BaseModel):
@@ -349,9 +348,6 @@ class WebVitalsPayload(BaseModel):
     pathname: str | None = Field(default=None, max_length=300)
     navigation_type: str | None = Field(default=None, max_length=40)
     delta: float | None = None
-
-
-# ── Alerts Models (folded from alerts.py) ─────────────────────────────────────
 
 
 class AlertChannel(BaseModel):

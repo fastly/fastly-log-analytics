@@ -1,5 +1,3 @@
-"""Unit tests for the typed log field registry."""
-
 from __future__ import annotations
 
 import pytest

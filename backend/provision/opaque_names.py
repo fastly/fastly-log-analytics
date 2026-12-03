@@ -12,7 +12,7 @@ import re
 import secrets
 
 OPAQUE_PREFIX = "fla"
-OPAQUE_ENTROPY_BYTES = 12  # 96 bits → 24 lowercase hex chars
+OPAQUE_ENTROPY_BYTES = 12
 MAX_COLLISION_ATTEMPTS = 5
 _MAX_DNS_LABEL_LEN = 63
 _HEX_LEN = OPAQUE_ENTROPY_BYTES * 2

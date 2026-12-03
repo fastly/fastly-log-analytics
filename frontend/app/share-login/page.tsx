@@ -117,7 +117,6 @@ export function ShareLoginForm() {
     },
   })
   const config = authConfigQuery.data ?? null
-  // Validate optional ?token= or ?invite= query parameter via /api/share/claim/{token}
   const claimQuery = useQuery<{ expired: boolean; data: ClaimResponse | null }>({
     queryKey: queryKeys.shareInviteClaim(inviteToken),
     enabled: !IS_CLOUD_MODE && Boolean(inviteToken),
@@ -178,7 +177,6 @@ export function ShareLoginForm() {
   })
   const cloudSetupComplete = cloudSetupQuery.data?.complete === true
 
-  // Countdown for rate-limit lockouts.
   React.useEffect(() => {
     if (retryAfter == null || retryAfter <= 0) return
     const t = setTimeout(() => setRetryAfter((s) => (s == null ? null : s - 1)), 1000)
@@ -691,7 +689,6 @@ export function AcknowledgeFallback() {
     </div>
   )
 }
-
 
 export default function ShareLoginPage() {
   return (

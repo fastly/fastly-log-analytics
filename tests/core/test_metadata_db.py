@@ -1,5 +1,3 @@
-"""Tests for metadata_db lease acquisition, audit, concurrency, reaping, schema, Postgres routing, usage log summaries, and quarantine evidence."""
-
 from __future__ import annotations
 
 import datetime as _dt
@@ -771,7 +769,6 @@ def test_log_usage_calls_and_synthetic_updates_hourly_summary():
 
 
 def test_hourly_summary_upserts_rows_in_key_order_so_concurrent_flushes_cannot_deadlock():
-    # Pods flushing the same hot (service, hour, class, type) rows in different orders deadlocked in Postgres.
     con = MagicMock()
     summary_map = {
         ("svc", "2026-05-01T10", "CDN", "download"): [1, 10],
@@ -1165,9 +1162,6 @@ def test_evidence_path_validation_and_idempotent_deletes(monkeypatch):
     assert list_quarantine_evidence("empty-delete-service") == []
 
 
-# ── Merged from tests/utils/test_state_sync.py ──
-
-
 def _make_s3_mock():
     s3 = MagicMock()
     s3.put_object = MagicMock()
@@ -1175,7 +1169,6 @@ def _make_s3_mock():
 
 
 def test_export_does_not_include_alerts():
-    """export_admin_state must not include _alerts in the uploaded JSON."""
     source = {
         "name": "svc1",
         "bucket": "bkt",
@@ -1200,8 +1193,6 @@ def test_export_does_not_include_alerts():
         patch("backend.core.metadata.base.get_source_for_service", return_value=source),
         patch("backend.core.metadata.base._get_fos_client", return_value=s3_mock),
         patch("backend.core.metadata.base.svcconfig.load_config", return_value=cfg_mock),
-        # The metadata_db autouse fixture isolates per-service SQLite to tmp_path,
-        # so list_views / export_audit all hit a fresh empty file.
     ):
         from backend.core.metadata.base import export_admin_state
 
@@ -1211,9 +1202,6 @@ def test_export_does_not_include_alerts():
     assert "_views" in captured_body
     assert "_audit_logs" in captured_body
     assert "custom_fields" in captured_body
-
-
-# ── get_admin_state_key: key construction ────────────────────────────────────
 
 
 def test_admin_state_key_with_empty_prefix():
@@ -1226,16 +1214,10 @@ def test_admin_state_key_with_empty_prefix():
 
 
 def test_admin_state_key_with_prefix_strips_slashes():
-    """``/customer1/`` → ``customer1/meta/...`` (slashes stripped
-    from both ends). Prevents double-slash keys when admins paste a
-    prefix with trailing slashes."""
     from backend.core.metadata.base import get_admin_state_key
 
     key = get_admin_state_key({"prefix": "/customer1/"})
     assert key == "customer1/meta/admin_state.json"
-
-
-# ── export_admin_state: early-return branches ────────────────────────────────
 
 
 def _src(**overrides) -> dict:
@@ -1253,8 +1235,6 @@ def _src(**overrides) -> dict:
 
 
 def test_export_skips_when_source_not_found():
-    """Unknown service id → no-op. The frontend may call sync for a
-    service that was just torn down; we must not raise."""
     s3 = MagicMock()
     with (
         patch("backend.core.metadata.base.get_source_for_service", return_value=None),
@@ -1277,7 +1257,6 @@ def test_export_swallows_unexpected_exceptions():
     ):
         from backend.core.metadata.base import export_admin_state
 
-        # Must not raise
         export_admin_state("svc1")
 
 
@@ -1304,10 +1283,7 @@ def test_export_omits_custom_fields_when_config_missing():
 
     s3.put_object.assert_called_once()
     assert "custom_fields" not in captured
-    assert "_views" in captured  # but the other state IS exported
-
-
-# ── _cdn_get: URL construction + telemetry ───────────────────────────────────
+    assert "_views" in captured
 
 
 @pytest.mark.security_regression
@@ -1341,7 +1317,6 @@ def test_cdn_get_sends_x_fastly_key_header_without_query_secret():
     assert "?key=" not in req.full_url and "topsecret" not in req.full_url
     assert req.get_header("X-fastly-key") == "topsecret"
 
-    # Verify SafeRedirectHandler blocks cross-host and scheme-downgrade redirects across *.global.ssl.fastly.net
     import urllib.error
 
     redirect_handler = next(
@@ -1369,7 +1344,6 @@ def test_cdn_get_sends_x_fastly_key_header_without_query_secret():
                 bad_redirect_target,
             )
 
-    # Same-host HTTPS redirect (absolute and relative) preserves x-fastly-key
     for ok_redirect_target in (
         "https://cdn-a.global.ssl.fastly.net/v2/meta/admin_state.json",
         "/v2/meta/admin_state.json",
@@ -1388,8 +1362,6 @@ def test_cdn_get_sends_x_fastly_key_header_without_query_secret():
 
 @pytest.mark.no_postgres
 def test_cdn_get_records_telemetry_with_byte_count():
-    """Every CDN hit must record a `record_cdn_call` entry so the usage
-    page attributes the bytes — drift here under-reports egress."""
     src = _src(cdn_url="https://cdn-test.fastly.net")
     payload = b"x" * 4096
 
@@ -1416,7 +1388,6 @@ def test_cdn_get_records_telemetry_with_byte_count():
 @pytest.mark.security_regression
 @pytest.mark.no_postgres
 def test_cdn_get_blocks_cross_host_redirect_when_urlopen_is_mocked():
-    """A mocked ``urlopen`` must not route the fetch around the redirect guard."""
     import email.message
     import io
     import urllib.error
@@ -1446,7 +1417,6 @@ def test_cdn_get_blocks_cross_host_redirect_when_urlopen_is_mocked():
 
 
 def test_get_scoring_matrix_key_construction():
-    """scoring_matrix.json lives next to admin_state.json under meta/."""
     from backend.core.metadata.base import get_scoring_matrix_key
 
     assert get_scoring_matrix_key({"prefix": ""}) == "meta/scoring_matrix.json"
@@ -1476,9 +1446,6 @@ def test_publish_matrix_uploads_to_meta():
 
 
 def test_fetch_matrix_returns_none_on_no_such_key():
-    """First-time call: matrix hasn't been published yet → NoSuchKey
-    → return None (not raise) so _load_matrix's fallback chain can move
-    on to the default-empty bundled matrix."""
     s3 = MagicMock()
 
     class _NoSuchKey(Exception):
@@ -1496,12 +1463,7 @@ def test_fetch_matrix_returns_none_on_no_such_key():
         assert fetch_matrix_from_fos("svc1") is None
 
 
-# ── Matrix history: key construction, listing, restore, snapshot-before-overwrite
-
-
 def test_get_scoring_matrix_history_key_with_empty_prefix():
-    """Historical matrices live next to scoring_matrix.json under a
-    scoring_matrix_history/ subdir keyed by version string."""
     from backend.core.metadata.base import get_scoring_matrix_history_key
 
     key = get_scoring_matrix_history_key({"prefix": ""}, "2026-06-03-a")
@@ -1509,9 +1471,6 @@ def test_get_scoring_matrix_history_key_with_empty_prefix():
 
 
 def test_get_scoring_matrix_history_key_strips_prefix_slashes():
-    """Mirrors get_admin_state_key/get_scoring_matrix_key: slashes are
-    stripped from both ends of the customer prefix to prevent double-slash
-    keys when an admin pastes ``/customer1/`` in the source config."""
     from backend.core.metadata.base import get_scoring_matrix_history_key
 
     key = get_scoring_matrix_history_key({"prefix": "/customer1/"}, "v7")
@@ -1519,8 +1478,6 @@ def test_get_scoring_matrix_history_key_strips_prefix_slashes():
 
 
 def test_list_scoring_matrix_versions_returns_empty_when_source_missing():
-    """Same shape as the other matrix helpers: unknown service id → []
-    (not None, not raise) so the routes layer can render an empty table."""
     with patch("backend.core.metadata.base.get_source_for_service", return_value=None):
         from backend.core.metadata.base import list_scoring_matrix_versions
 
@@ -1571,13 +1528,10 @@ def test_list_scoring_matrix_versions_sorts_descending_by_last_modified():
 
         rows = list_scoring_matrix_versions("svc1")
 
-    # The paginator must be invoked against the bucket + the history prefix.
     paginator.paginate.assert_called_once_with(Bucket="bkt", Prefix="meta/scoring_matrix_history/")
     assert [r["version"] for r in rows] == ["v4", "v3", "v2", "v1"], (
         "list_scoring_matrix_versions must sort by last_modified DESC"
     )
-    # Spot-check the shape of one row so a future refactor that drops a field
-    # (e.g. size_bytes) is caught here too.
     assert rows[0]["key"] == "meta/scoring_matrix_history/v4.json"
     assert rows[0]["size_bytes"] == 1024
     assert rows[0]["last_modified"] == "2026-06-04T10:00:00+00:00"
@@ -1600,10 +1554,6 @@ def test_list_scoring_matrix_versions_swallows_s3_errors():
 
 
 def test_restore_scoring_matrix_version_returns_none_when_version_missing():
-    """Operator picked a version that no longer exists (manually deleted,
-    or stale UI). head_object raises → return None so the route layer
-    can 404 cleanly instead of attempting a copy_object that would
-    create an empty 'restored' matrix."""
     s3 = MagicMock()
     s3.head_object.side_effect = Exception("NoSuchKey")
 
@@ -1618,10 +1568,7 @@ def test_restore_scoring_matrix_version_returns_none_when_version_missing():
 
 
 def test_restore_scoring_matrix_version_happy_path():
-    """Version exists → copy_object lands on the current scoring_matrix.json
-    key and we return {"version": ..., "restored_at": ...}."""
     s3 = MagicMock()
-    # head_object returns OK (no exception) → version exists.
     s3.head_object.return_value = {"ContentLength": 2048}
 
     with (
@@ -1636,8 +1583,6 @@ def test_restore_scoring_matrix_version_happy_path():
     assert result["version"] == "v7"
     assert "restored_at" in result
 
-    # The last copy_object call must target the current matrix key, with
-    # the historical version as the CopySource.
     final_copy = s3.copy_object.call_args_list[-1]
     assert final_copy.kwargs["Key"] == "meta/scoring_matrix.json"
     assert final_copy.kwargs["CopySource"] == {
@@ -1667,42 +1612,25 @@ def test_publish_matrix_snapshots_prior_before_overwriting():
 
         publish_matrix_to_fos("svc1", {"version": "new-v2", "counts": {}})
 
-    # Two put_object calls in order: (1) history snapshot, (2) new live matrix.
     put_calls = s3.put_object.call_args_list
     assert len(put_calls) == 2, f"expected 2 put_object calls (history + current), got {len(put_calls)}"
 
-    # First put writes the PRIOR bytes to the history slot, keyed by the
-    # prior matrix's version string.
     history_call = put_calls[0]
     assert history_call.kwargs["Key"] == "meta/scoring_matrix_history/old-v1.json"
     assert history_call.kwargs["Body"] == prior_bytes
 
-    # Second put writes the NEW matrix to the live key.
     current_call = put_calls[1]
     assert current_call.kwargs["Key"] == "meta/scoring_matrix.json"
     assert json.loads(current_call.kwargs["Body"].decode("utf-8"))["version"] == "new-v2"
 
 
 def test_restore_scoring_matrix_version_snapshots_live_before_restore():
-    """SNAPSHOT-BEFORE-OVERWRITE (restore variant): if the operator picks
-    the wrong historical version, the only way to recover is if the
-    pre-restore live matrix was archived first. This pins that
-    restore_scoring_matrix_version calls copy_object TWICE in order:
-    (1) current → pre-restore-{epoch_ms} snapshot, then
-    (2) historical → current.
-
-    If the order were reversed, the pre-restore snapshot would capture
-    the JUST-RESTORED matrix (i.e. the historical version itself),
-    silently losing the prior-live matrix forever.
-    """
     s3 = MagicMock()
-    s3.head_object.return_value = {"ContentLength": 1024}  # historical version exists
+    s3.head_object.return_value = {"ContentLength": 1024}
 
     with (
         patch("backend.core.metadata.base.get_source_for_service", return_value=_src()),
         patch("backend.core.metadata.base._get_fos_client", return_value=s3),
-        # Pin time.time() so the snapshot key is deterministic and the
-        # ordering assertion below can reference an exact key string.
         patch("backend.core.metadata.base.time.time", return_value=1717420800.0),
     ):
         from backend.core.metadata.base import restore_scoring_matrix_version
@@ -1714,7 +1642,6 @@ def test_restore_scoring_matrix_version_snapshots_live_before_restore():
     copy_calls = s3.copy_object.call_args_list
     assert len(copy_calls) == 2, f"expected 2 copy_object calls (snapshot + restore), got {len(copy_calls)}"
 
-    # FIRST copy_object: snapshot current matrix to pre-restore-{epoch_ms}.
     snapshot_call = copy_calls[0]
     expected_snapshot_key = f"meta/scoring_matrix_history/pre-restore-{int(1717420800.0 * 1000)}.json"
     assert snapshot_call.kwargs["Key"] == expected_snapshot_key, (
@@ -1725,7 +1652,6 @@ def test_restore_scoring_matrix_version_snapshots_live_before_restore():
         "Key": "meta/scoring_matrix.json",
     }
 
-    # SECOND copy_object: historical version → current key.
     restore_call = copy_calls[1]
     assert restore_call.kwargs["Key"] == "meta/scoring_matrix.json"
     assert restore_call.kwargs["CopySource"] == {
@@ -1743,7 +1669,6 @@ def test_restore_scoring_matrix_version_proceeds_when_snapshot_fails():
     s3 = MagicMock()
     s3.head_object.return_value = {"ContentLength": 1024}
 
-    # First copy_object (snapshot) raises; second (actual restore) succeeds.
     s3.copy_object.side_effect = [
         Exception("NoSuchKey: nothing to snapshot"),
         None,
@@ -1763,8 +1688,6 @@ def test_restore_scoring_matrix_version_proceeds_when_snapshot_fails():
 
 
 def test_cdn_get_blocks_invalid_redirects():
-    """Verify that SafeRedirectHandler allows redirects to safe cdn URLs
-    but blocks any redirects to forbidden URLs with URLError."""
     import urllib.request
     from unittest.mock import MagicMock, patch
 
@@ -1796,17 +1719,14 @@ def test_cdn_get_blocks_invalid_redirects():
     assert captured_handler is not None
     handler_inst = captured_handler() if isinstance(captured_handler, type) else captured_handler
 
-    # 1. Test redirect to safe same-host HTTPS URL
     req_mock = MagicMock()
     req_mock.full_url = "https://cdn-test.fastly.net/some/key.json"
-    # It delegates to super().redirect_request, so let's mock the super class call or verify it doesn't raise
     with patch("urllib.request.HTTPRedirectHandler.redirect_request") as mock_super_redirect:
         handler_inst.redirect_request(req_mock, None, 302, "Found", {}, "https://cdn-test.fastly.net/safe")
         mock_super_redirect.assert_called_once_with(
             req_mock, None, 302, "Found", {}, "https://cdn-test.fastly.net/safe"
         )
 
-    # 2. Test redirect to unsafe URL (cross-host or cloud metadata)
     with pytest.raises(urllib.error.URLError) as excinfo:
         handler_inst.redirect_request(req_mock, None, 302, "Found", {}, "https://cdn-another.fastly.net/safe")
     assert "Cross-host or non-HTTPS CDN redirect blocked" in str(excinfo.value)
@@ -1837,7 +1757,6 @@ def test_cloud_copy_deletions_bill_for_thirty_days_and_old_rows_are_pruned():
         (svc, old, svc, inside),
     )
     con.commit()
-    # 40-day-old deletions are past the FOS minimum and no longer bill; recent ones still do.
     assert cloud_copy_deleted_bytes_in_billing_window(svc) == 300
     record_cloud_copy_deletion(svc, 1000, 4)
     record_cloud_copy_deletion(svc, 0, 0)
@@ -2070,13 +1989,10 @@ def test_ingest_log_atomic_rollback_and_rum_summary_isolation():
     ):
         ingest_log.insert_ingested_files(sid, [("s3://b/2026-01-01T00:00:00.000-a.gz", 10, 100)], table_name="logs")
 
-    # Transaction rolled back: ingested_files must not retain the orphaned row
     cnt = orig_execute("SELECT COUNT(*) FROM ingested_files WHERE source_name = ?", (sid,)).fetchone()[0]
     assert cnt == 0
 
-    # Retry succeeds and records full delta in summary
     ingest_log.insert_ingested_files(sid, [("s3://b/2026-01-01T00:00:00.000-a.gz", 10, 100)], table_name="logs")
-    # RUM writes must not pollute the request-log summary
     ingest_log.insert_ingested_files(sid, [("s3://b/2026-01-02T00:00:00.000-rum.gz", 999, 5000)], table_name="rum")
 
     summary = ingest_log.get_ingested_files_status_summary(sid)
@@ -2113,9 +2029,6 @@ def test_start_cron_run_retries_on_deadlock_and_rolls_back():
     assert delete_attempts == 2
 
 
-# ── F5: Postgres DR State Snapshot (meta/dr_state.json) ──────────────────────
-
-
 @pytest.mark.no_postgres
 def test_dr_state_key_construction():
     from backend.core.metadata.base import get_dr_state_key
@@ -2148,15 +2061,12 @@ def test_strip_secrets_recursive_and_non_mutating():
     snapshot = json.loads(json.dumps(original))
     cleaned = strip_secrets(original)
 
-    # Original input is never mutated
     assert original == snapshot
-    # Non-secret keys are preserved
     assert cleaned["service_id"] == "svc1"
     assert cleaned["fos_bucket"] == "my-bucket"
     assert cleaned["rum"]["cid_salt"] == "keep-salt-123"
     assert cleaned["scoring"]["scoring_keys_store_id"] == "store-id-keep"
     assert cleaned["nested_list"] == [{"name": "ok"}]
-    # Secret keys are stripped
     for forbidden in ("fos_access_key_id", "fos_secret_access_key", "fastly_api_key", "cdn_secret"):
         assert forbidden not in cleaned
     assert "request_secret" not in cleaned["scoring"]
@@ -2165,7 +2075,6 @@ def test_strip_secrets_recursive_and_non_mutating():
 @pytest.mark.no_postgres
 @pytest.mark.security_regression
 def test_export_dr_state_sentinel_secrets_never_leak():
-    """Hard security invariant: zero sentinel secrets may ever appear in meta/dr_state.json."""
     from backend.core.metadata.base import DR_STATE_SCHEMA_VERSION, export_dr_state
 
     sentinels = [
@@ -2261,7 +2170,6 @@ def test_export_dr_state_sentinel_secrets_never_leak():
         result = export_dr_state("svc-sec")
 
     assert result is not None
-    # Alerts MUST be scoped to filter_service_id=service_id to prevent cross-service leakage
     mock_list_alerts.assert_called_once_with("svc-sec", filter_service_id="svc-sec")
     assert captured["key"] == "meta/dr_state.json"
     raw_text = captured["body_bytes"].decode("utf-8")
@@ -2308,11 +2216,9 @@ def test_export_dr_state_serializes_datetime_and_uuid_and_swallows_errors():
     parsed = json.loads(captured[0].decode("utf-8"))
     assert parsed["alerts"][0]["created_at"].startswith("2026-11-20T12:00:00")
 
-    # Missing source returns None without raising
     with patch("backend.core.metadata.base.get_source_for_service", return_value=None):
         assert export_dr_state("svc-missing") is None
 
-    # S3 error is swallowed and returns None
     s3.put_object.side_effect = RuntimeError("fos down")
     with (
         patch("backend.core.metadata.base.get_source_for_service", return_value=_src()),
@@ -2445,13 +2351,12 @@ def test_strip_secrets_handles_http_headers_and_camelcase_without_false_positive
     original = copy.deepcopy(payload)
 
     cleaned = strip_secrets(payload)
-    assert payload == original  # unmutated
+    assert payload == original
 
     dumped = json.dumps(cleaned)
     for k, sentinel in sentinels.items():
         assert sentinel not in dumped, f"Secret under {k!r} leaked into stripped output"
 
-    # All legitimate non-secret fields preserved verbatim
     assert cleaned["webhook_url"] == "https://hooks.example.com/alert"
     assert cleaned["scoring_keys_store_id"] == "store-123"
     assert cleaned["fos_key_id"] == "key-id-meta"

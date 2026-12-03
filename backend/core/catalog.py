@@ -17,7 +17,7 @@ from typing import Any
 from backend.core.presets import PRESETS
 
 FASTLY_LOG_LINE_DELIVER_MAX = 16 * 1024  # 16 KiB hard cap, silent truncation
-FASTLY_LOG_LINE_SAFE_MAX = int(FASTLY_LOG_LINE_DELIVER_MAX * 0.60)  # 9830 bytes
+FASTLY_LOG_LINE_SAFE_MAX = int(FASTLY_LOG_LINE_DELIVER_MAX * 0.60)
 _NUMERIC_FIELD_MAX_LEN = 20
 
 VALID_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,47}$")
@@ -1071,7 +1071,6 @@ def _filter_user_custom_fields(custom_fields: list[dict]) -> list[dict]:
     return [f for f in custom_fields if isinstance(f, dict) and not _is_system_field(f.get("name", ""))]
 
 
-# ── Encode tables (human-readable → single-char code) ─────────────────────────
 CONN_SPEED_ENCODE: dict[str, str] = {
     "broadband": "B",
     "cable": "C",

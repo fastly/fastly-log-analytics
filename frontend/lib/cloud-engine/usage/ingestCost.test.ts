@@ -49,7 +49,6 @@ describe("high-RPS ingest costs", () => {
       NO_COMPACTION,
       { relay: 0 },
     );
-    // Includes Fastly's published free tiers and progressive volume pricing across all products.
     expect(defaults.total).toBeCloseTo(14.29398152593652, 9);
     expect(defaults.lines.map((l) => l.id)).toEqual(BASE_IDS);
     const tenK = estimateMonthly(
@@ -105,7 +104,6 @@ describe("high-RPS ingest costs", () => {
       DEFAULT_COMPACTION,
       { relay: 0 },
     );
-    // Each segment writes its own window file and summary: S windows instead of 0.125.
     expect(feature(classA, "segments")!).toBeCloseTo(
       (F * (S - 0.125) * 2 * MONTH_DAYS) / 1000,
       6,

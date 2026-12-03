@@ -1,8 +1,3 @@
-/**
- * Shared test scaffolding: page smoke mocks, typed fixtures, SSE streams,
- * QueryClient wrappers, Next.js SSR headers/HTTP server helpers, and DOM stubs.
- */
-
 import { createServer, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { afterEach, beforeEach, vi, type MockInstance } from 'vitest'
@@ -69,8 +64,6 @@ export function spyOnConsoleError(): MockInstance {
 
 const zustandMock = <T,>(state: T) =>
   Object.assign(vi.fn((selector?: (s: T) => unknown) => (selector ? selector(state) : state)), { getState: () => state })
-
-// ── Shared cross-page module mocks ───────────────────────────────────────────
 
 export async function serviceStoreModuleMock() {
   const actual = await vi.importActual<typeof import('@/stores/filterStore')>('@/stores/filterStore')
@@ -215,8 +208,6 @@ export function serviceStoreMockFactory() {
   }
 }
 
-// ── Typed Partial / Fixture Helpers ──────────────────────────────────────────
-
 type DeepPartial<T> = T extends readonly (infer U)[]
   ? DeepPartial<U>[]
   : T extends object ? { [K in keyof T]?: DeepPartial<T[K]> } : T
@@ -238,8 +229,6 @@ export const getOk = (data: DeepPartial<NonNullable<GetResult['data']>> | Record
   ({ data, error: undefined } as unknown as GetResult)
 export const postOk = (data: DeepPartial<NonNullable<PostResult['data']>> | Record<string, unknown>): PostResult =>
   ({ data, error: undefined } as unknown as PostResult)
-
-// ── SSE Mock Helpers ─────────────────────────────────────────────────────────
 
 export function makeStreamResponse(messages: string[], status = 200): Response {
   const enc = new TextEncoder()
@@ -283,8 +272,6 @@ export function createUseSSEMock() {
     },
   }
 }
-
-// ── QueryClient & Render Helpers ─────────────────────────────────────────────
 
 export function createTestQueryClient(overrides?: QueryClientConfig['defaultOptions']): QueryClient {
   return new QueryClient({
@@ -331,8 +318,6 @@ export function renderWithQuery(ui: React.ReactElement, options?: RenderWithQuer
 }
 
 export const renderWithQueryClient = renderWithQuery
-
-// ── SSR & Test HTTP Server Helpers ───────────────────────────────────────────
 
 export const mockCookies = vi.fn((): { toString: () => string; get: (name: string) => { value: string } | undefined } => ({
   toString: () => '', get: () => undefined,
@@ -410,8 +395,6 @@ export async function withTestHttpServer<T>(handler: TestHttpRequestHandler, fn:
     await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())))
   }
 }
-
-// ── Browser & DOM Stubs ──────────────────────────────────────────────────────
 
 type ResizeCallback = (entries: ResizeObserverEntry[], observer: ResizeObserver) => void
 

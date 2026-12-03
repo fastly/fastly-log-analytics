@@ -1,5 +1,3 @@
-"""Unit tests for ClickHouse sub-second latency on rollup_base_sql and batch_network_asn."""
-
 from __future__ import annotations
 
 import re
@@ -25,8 +23,6 @@ ALL_FIELDS = [*(f["id"] for f in LOG_FIELD_CATALOG), "edge_sid"]
 
 
 class _FakeClickHouseClient(ClickHouseClient):
-    """Fake ClickHouseClient capturing executed SQL and query parameters."""
-
     def __init__(self, handler: Any = None) -> None:
         self.calls: list[tuple[str, dict[str, Any], dict[str, str] | None]] = []
         self._handler = handler
@@ -468,7 +464,6 @@ def test_meta_wait_and_hour_history_cache_reuse_and_delete_invalidation(
     def _handler(sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
         if "/* insight:history */" in sql:
             seen_history_sqls.append(sql)
-            # Filter synthetic hours by query range if narrowed by hour cache
             b_dt = params["baseline_start"]
             if not isinstance(b_dt, datetime):
                 b_dt = datetime.fromisoformat(str(b_dt))
@@ -538,7 +533,6 @@ def test_meta_wait_and_hour_history_cache_reuse_and_delete_invalidation(
     assert "toStartOfHour(event_timestamp) AS hour_bucket" in first_sql
     assert "groupArray(hour)" in first_sql
 
-    # Second force_refresh=True should narrow SQL away from cached completed hours (< now - 2h)
     evaluator._INSIGHTS_CACHE.clear()
     evaluator._evaluate(
         svc, 24.0, 48.0, None, now.isoformat(), True, "", {}, frozenset(ALL_FIELDS), bypass_history_cache=True
@@ -554,7 +548,6 @@ def test_meta_wait_and_hour_history_cache_reuse_and_delete_invalidation(
     assert "groupArray(min_sample_prob)" not in second_sql
     assert "groupArray(window_total)" not in second_sql
 
-    # delete_batch_rows invalidates hour cache so full range is queried again
     client.delete_batch_rows("request_facts", "11111111-1111-4111-8111-111111111111")
     evaluator._INSIGHTS_CACHE.clear()
     evaluator._evaluate(
@@ -643,13 +636,11 @@ def test_shield_path_degradation_chdb_parity() -> None:
         w_start = NOW - timedelta(hours=1)
         b_start = NOW - timedelta(hours=12)
         rows: list[dict[str, Any]] = []
-        # Baseline: normal 10ms transit (edge ottfb 30_000us, shield ottfb 20_000us)
         for i in range(10):
             rid = f"b-rid-{i}"
             ts = b_start + timedelta(minutes=20 + i)
             rows.append(fx.request(ts, "/item", pop="LAX", edge="1", rid=rid, prid="", ottfb=30000))
             rows.append(fx.request(ts, "/item", pop="SJC", edge="0", rid=f"s-b-{i}", prid=rid, ottfb=20000))
-        # Window: degraded 250ms transit (edge ottfb 270_000us, shield ottfb 20_000us)
         for i in range(8):
             rid = f"w-rid-{i}"
             ts = w_start + timedelta(minutes=5 + i)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CLI-only installation of the app shell; FOS provisioning belongs to Goal 2."""
+"""CLI provisioning, front-VCL rendering, and Mode A/B disaster recovery for Cloud installs."""
 
 from __future__ import annotations
 

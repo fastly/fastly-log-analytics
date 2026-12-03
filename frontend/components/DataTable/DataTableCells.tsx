@@ -18,8 +18,6 @@ import { TimeAgo } from '@/components/SyncStatusBadge/SyncStatusBadge'
 import type { components } from '@/types/api.generated'
 import { useFilterStore, usePopGeoStore } from '@/stores/filterStore'
 
-// ─── PopLabel & PopGeo ───────────────────────────────────────────────────────
-
 export type PopGeo = components['schemas']['BootstrapPopGeo']
 const COUNTRY_ABBR: Record<string, string> = { us: 'USA', uk: 'UK', gb: 'UK' }
 
@@ -51,8 +49,6 @@ export function PopLabel({ code, className }: { code?: string | null; className?
     </span>
   )
 }
-
-// ─── FilterValueCell ─────────────────────────────────────────────────────────
 
 interface FilterValueCellFilter { column: string; value: string }
 interface FilterValueCellProps {
@@ -165,8 +161,6 @@ export function FilterValueCell({ filters, display, className, containerClassNam
   )
 }
 
-// ─── ColumnVisibilityDropdown ────────────────────────────────────────────────
-
 interface BaseColumnVisibilityDropdownProps {
   className?: string; align?: 'start' | 'end'; size?: 'sm' | 'default' | 'icon'; compact?: boolean
 }
@@ -209,8 +203,6 @@ export function ColumnVisibilityDropdown<TData extends RowData = RowData>(props:
   )
 }
 
-// ─── DateTimeCell ────────────────────────────────────────────────────────────
-
 interface DateTimeCellProps { iso: string | null | undefined; className?: string; emptyFallback?: React.ReactNode }
 
 export function DateTimeCell({ iso, className, emptyFallback }: DateTimeCellProps) {
@@ -225,8 +217,6 @@ export function DateTimeCell({ iso, className, emptyFallback }: DateTimeCellProp
     </Tooltip>
   )
 }
-
-// ─── Shared Table Column Builders ────────────────────────────────────────────
 
 export const ingestedFilesColumns: ColumnDef<components['schemas']['IngestedFile']>[] = [
   { accessorKey: 'file_name', id: 'file_name', meta: { label: 'File Name' }, header: 'File Name', cell: ({ row }) => <span className="font-mono text-xs">{row.original.file_name}</span> },

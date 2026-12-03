@@ -166,8 +166,6 @@ function catalogWrapper(catalogSeed?: unknown, bootstrapSeed?: unknown) {
   return makeQueryWrapper(qc)
 }
 
-// ── useBootstrap, useLogFieldsCatalog & useActiveLogFields ──────────────────
-
 describe('useBootstrap (MSW)', () => {
   beforeEach(() => {
     vi.clearAllMocks()
@@ -484,8 +482,6 @@ describe('useLogFieldsCatalog & useActiveLogFields', () => {
   })
 })
 
-// ── useIsAnalyst, useMaskIps, useEnforceMaskedFilters & useIsDataReady ──────
-
 function settingsWrapper(opts: {
   role?: string | null
   isRemoteAnalyst?: boolean
@@ -699,8 +695,6 @@ describe('useIsAnalyst, useMaskIps, useEnforceMaskedFilters & useIsDataReady', (
     expect(renderToString(React.createElement(SeededWrapper, null, React.createElement(Probe)))).toContain('false')
   })
 })
-
-// ── useReportConfig, useInsightsDefaults, useAnalyticsReportQuery & useCardVisibility ─
 
 describe('useReportConfig', () => {
   beforeEach(() => {
@@ -957,8 +951,6 @@ describe('useCardVisibility', () => {
   })
 })
 
-// ── useSyncStatus, useLastSync & useHeaderBadgeStream ───────────────────────
-
 function syncWrapper(opts: { staleSeed?: boolean; staleLastSyncSeed?: boolean; remoteAnalyst?: boolean } = {}) {
   const qc = createTestQueryClient({ queries: { gcTime: Infinity, staleTime: 0 } })
   qc.setQueryData(
@@ -1165,8 +1157,6 @@ describe('useSyncStatus, useLastSync & useHeaderBadgeStream', () => {
   })
 })
 
-// ── useShareStatusBanner, useAnalystHeartbeat & useHighScaleRequestFacts ────
-
 function bannerWrapper(seedBootstrap?: unknown) {
   const qc = createTestQueryClient({ queries: { gcTime: Infinity } })
   qc.setQueryData(['bootstrap'], {
@@ -1354,10 +1344,6 @@ describe('useAnalystHeartbeat & useHighScaleRequestFacts', () => {
   })
 })
 
-
-// ============================================================================
-// Merged from useDashboardBundle.test.ts
-// ============================================================================
 describe('useDashboardBundle, useSSE, useUrlServiceSync, useDashboardCards, useFilterUrlWriteback, useFilterPayload & useTimeRange', () => {
   const mockState = mockServiceState
 
@@ -2181,9 +2167,6 @@ describe('useDashboardBundle, useSSE, useUrlServiceSync, useDashboardCards, useF
   })
 })
 
-// ============================================================================
-// Merged from useSSE.test.ts
-// ============================================================================
 describe('runEventStream, useEventStream, useServiceStream & useAdminEventStream', () => {
   beforeEach(() => {
     vi.stubGlobal('fetch', vi.fn())

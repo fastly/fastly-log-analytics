@@ -224,7 +224,6 @@ export async function performanceFromRollup(
   body: PerformanceRollupBody,
   source: Parameters<typeof queryRollup>[0],
   signal?: AbortSignal,
-  /** Null reads whole files. */
   spec: SummarySpec | null = PERFORMANCE_SUMMARY_SPEC,
 ) {
   if (!performanceRollupEligible(path, body)) return null;

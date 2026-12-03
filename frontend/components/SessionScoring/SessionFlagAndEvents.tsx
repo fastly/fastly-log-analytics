@@ -35,8 +35,6 @@ export interface FlagSessionPopoverProps {
   sampleIp?: string | null
   sampleUa?: string | null
   sampleUrl?: string | null
-  // Currently-applied label (from the labels API). Undefined means we
-  // don't know / haven't checked.
   currentLabel?: LabelValue | null
   // Id of the currently-applied label row, required to issue the DELETE
   // that un-flags the session. Optional — when absent the "Clear Label"
@@ -53,15 +51,12 @@ const LABEL_STYLES: Record<LabelValue, string> = {
 }
 
 /**
- * Reusable popover for labeling a session as good / bad / neutral. Used
- * from both the SessionScoring admin page's TopFlaggedTable and from the
- * dashboard raw-logs table's Flag column.
+ * Reusable popover for labeling a session as good / bad / neutral in
+ * the SessionScoring admin page's `TopFlaggedTable`.
  *
- * Always posts to /api/services/{serviceId}/scoring/labels, which upserts
- * on (service_id, sid), so re-flagging the same session overwrites
- * cleanly. The `currentLabel` prop is purely cosmetic (visual hint of
- * existing state) — the upsert semantics on the backend mean we never
- * need to choose between POST and PATCH from the client.
+ * Posts to `/api/services/{serviceId}/scoring/labels`, which upserts on
+ * `(service_id, sid)` so re-flagging overwrites cleanly without separate
+ * POST vs PATCH branching; `currentLabel` is purely visual.
  */
 export function FlagSessionPopover({
   serviceId,

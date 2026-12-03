@@ -162,7 +162,6 @@ def _resolve_reconcile_faro_bundle():
 
 @cron_task("cron_rum_discovery", job_name="rum_discovery")
 def _run_rum_discovery_cron(service_id: str, run_id: int | None = None) -> None:
-    """Discover new ``raw/rum/`` beacon files and register them in the high-scale control plane."""
     if _refuse_if_dev_no_crons(service_id, "RUM discovery"):
         return
 
@@ -285,7 +284,6 @@ def _run_ledger_sweep(service_id: str, run_id: int | None = None) -> None:
 
 @cron_task("ledger_rum_sweep", job_name="ledger_rum_sweep")
 def _run_rum_ledger_sweep(service_id: str, run_id: int | None = None) -> None:
-    """Crash net for the RUM ledger pipeline."""
     _run_ledger_sweep_impl(
         service_id,
         run_id,

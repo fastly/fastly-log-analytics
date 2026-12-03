@@ -1,5 +1,3 @@
-"""Consolidated tests for test_main."""
-
 from __future__ import annotations
 
 import asyncio
@@ -35,8 +33,6 @@ from backend.main import (
     telemetry_middleware,
 )
 from backend.utils.remote_access import _new_request_id
-
-# ── Shared Helpers ───────────────────────────────────────────────────────────
 
 
 @pytest.mark.no_postgres
@@ -105,7 +101,6 @@ def _deep_health(
     service_id: str = "svc",
     is_remote: bool = False,
 ):
-    """Drive health_check(deep=True) against an in-memory metadata.db."""
     con = _make_health_db(service_id=service_id, ingest_minutes_ago=ingest_minutes_ago, cron_rows=cron_rows)
     fake_request = MagicMock()
     with (
@@ -163,9 +158,6 @@ def _run_init_service(
     return mock_reap, mock_get_src, mock_sync_status, mock_log_info
 
 
-# ── _initialize_service ──────────────────────────────────────────────────────
-
-
 @pytest.mark.usefixtures("_clean_registry")
 def test_initialize_service_skips_when_no_service_id():
     mock_reap, mock_get_src, _, _ = _run_init_service({})
@@ -206,9 +198,6 @@ def test_initialize_service_swallows_unexpected_outer_exception():
     _run_init_service({"service_id": "svc-1"}, src_ret=RuntimeError("unexpected"))
 
 
-# ── _ensure_pop_cache ────────────────────────────────────────────────────────
-
-
 @pytest.mark.usefixtures("_clean_registry")
 def test_ensure_pop_cache_uses_bundled_data_without_startup_io():
     with (
@@ -218,9 +207,6 @@ def test_ensure_pop_cache_uses_bundled_data_without_startup_io():
         _ensure_pop_cache()
     mock_fetch.assert_not_called()
     mock_list_configs.assert_not_called()
-
-
-# ── _ensure_scoring_matrix ──────────────────────────────────────────────────
 
 
 def _run_scoring_matrix(tmp_path, configs: list[dict], fetch_fn=None):
@@ -275,9 +261,6 @@ def test_ensure_scoring_matrix_skips_services_without_scoring_enabled(tmp_path):
     mock_fetch.assert_not_called()
 
 
-# ── _background_startup ────────────────────────────────────────────────────
-
-
 @pytest.mark.usefixtures("_clean_registry")
 def test_background_startup_reloads_db_and_initialises_each_service():
     fake_scheduler = MagicMock()
@@ -313,9 +296,6 @@ def test_background_startup_tolerates_reload_and_scheduler_failures():
         patch("backend.cron.scheduler.get_scheduler", side_effect=RuntimeError("scheduler oom")),
     ):
         _background_startup()
-
-
-# ── /api/health ─────────────────────────────────────────────────────────────
 
 
 @pytest.mark.usefixtures("_clean_registry")
@@ -374,9 +354,6 @@ def test_health_endpoint_deep(client):
         assert resp.json()["services"][0]["status"] == "stale"
 
 
-# ── telemetry middleware: cdn_service_id resolution ────────────────────────
-
-
 @pytest.mark.usefixtures("_clean_registry")
 def test_middleware_resolves_cdn_service_id_and_swallows_flush_exceptions(client):
     with (
@@ -391,9 +368,6 @@ def test_middleware_resolves_cdn_service_id_and_swallows_flush_exceptions(client
 
     with patch("backend.utils.telemetry.flush_usage_log", side_effect=RuntimeError("disk full")):
         assert client.get("/api/health").status_code == 200
-
-
-# ── _bounded_scheduler_shutdown & _maybe_instrument_asgi ─────────────────────
 
 
 @pytest.mark.usefixtures("_clean_registry")
@@ -433,9 +407,6 @@ def test_maybe_instrument_asgi(enabled: bool):
         mock_instrumentor.instrument_app.assert_called_once_with(fake_app, exclude_spans=["receive", "send"])
     else:
         mock_instrumentor.instrument_app.assert_not_called()
-
-
-# ── Merged from test_deps.py ─────────────────────────────────────────────────
 
 
 @pytest.mark.usefixtures("_clean_registry")
@@ -484,9 +455,6 @@ def test_get_service_id_falls_back_to_active_when_nothing_provided(active_id: st
         assert _call_get_service_id() == active_id
 
 
-# ── get_source: source lookup + 400 on miss ──────────────────────────────────
-
-
 @pytest.mark.usefixtures("_clean_registry")
 def test_get_source_returns_source_dict_when_found():
     fake_src = {"name": "logs_svc", "service_id": "svc"}
@@ -504,16 +472,10 @@ def test_get_source_raises_400_when_missing(service_id: str | None):
     assert exc.value.detail["no_service"] is True
 
 
-# ── removed symbols ──────────────────────────────────────────────────────────
-
-
 @pytest.mark.usefixtures("_clean_registry")
 @pytest.mark.parametrize("symbol", ["get_meta_con", "AnalyticsDeps", "_ConnectionHolder", "get_con"])
 def test_removed_deps_symbols(symbol: str):
     assert not hasattr(deps, symbol), f"{symbol} was removed"
-
-
-# ── Merged from test_sre_observability.py ────────────────────────────────────
 
 
 @pytest.mark.usefixtures("_clean_registry")
@@ -567,9 +529,6 @@ def test_global_job_runs_in_cron_attribution_scope(monkeypatch):
 def test_history_cap_is_400():
     assert _HISTORY_CAP == 400
     assert QueryRegistry()._history.maxlen == 400
-
-
-# ── Deep /api/health checks ──────────────────────────────────────────────────
 
 
 @pytest.mark.usefixtures("_clean_registry")
@@ -627,9 +586,6 @@ def test_deep_health_adaptive_staleness(quiet_mins: int, expected_status: str, r
         assert reason_substr in svc["reason"]
 
 
-# ── Health-snapshot observability and backup fields ──────────────────────────
-
-
 @pytest.mark.usefixtures("_clean_registry")
 def test_health_snapshot_has_new_observability_fields(client, monkeypatch):
     monkeypatch.delenv("OTEL_EXPORTER", raising=False)
@@ -683,9 +639,6 @@ def test_health_snapshot_fos_probe_opt_in(client):
     ):
         body = client.get("/api/admin/health-snapshot?probe_fos=1").json()
     assert body["fos"]["svc-a"]["reachable"] is True
-
-
-# ── Merged from test_client_disconnect_cancels_queries.py ────────────────────
 
 
 class _Conn:
@@ -810,8 +763,6 @@ def test_tcp_disconnect_via_asgi_receive_interrupts_sync_clickhouse_query():
     assert conn.interrupts == 1
 
 
-# ── Metadata concurrency & environment connectivity ──
-
 import copy
 import importlib
 from functools import partial
@@ -830,7 +781,6 @@ from tests._helpers.wire import await_until
 
 
 def test_concurrent_metadata_db_writes_two_services_no_cross_contamination():
-    """Two services run independent metadata_db mutations on separate threads without cross-contamination."""
     svc_a, svc_b = "svc-md-a", "svc-md-b"
     seed_key, new_key = "raw/2026-06-10/00/seed.gz", "raw/2026-06-10/01/svc_b_only.gz"
 
@@ -871,9 +821,6 @@ def test_concurrent_metadata_db_writes_two_services_no_cross_contamination():
 
     assert {r["file_name"] for r in metadata_db.list_ingested_files(svc_a)} == set()
     assert {r["file_name"] for r in metadata_db.list_ingested_files(svc_b)} == {seed_key, new_key}
-
-
-# ── Merged from test_helpers_sources.py ──────────────────────────────────────────────
 
 
 def test_lake_kind_creates_cache_dirs(tmp_path):
@@ -927,9 +874,6 @@ def test_cloud_kind_defaults_overrides_and_errors():
 
     with pytest.raises(ValueError, match="unknown source kind"):
         make_source(kind="nope")
-
-
-# ── Merged from tests/test_sync_status_and_cron_sse.py ──
 
 
 @pytest.fixture
@@ -1121,9 +1065,6 @@ async def test_initial_sse_uses_request_extent(snapshot_state, admin, request_la
         await iterator.aclose()
 
 
-# ── SSE Publishers (SyncStatusPublisher & CronRunsPublisher) ────────────────
-
-
 def _parse_sse_data_events(text: str) -> list[dict]:
     out: list[dict] = []
     for chunk in text.replace("\r\n", "\n").split("\n\n"):
@@ -1141,7 +1082,7 @@ class TestSsePublishers:
     @pytest.mark.asyncio
     async def test_publish_from_worker_thread_and_noop_without_subscribers(self, pub_cls):
         pub = pub_cls()
-        pub.publish("svc", {"x": 1})  # before loop bound: silent no-op
+        pub.publish("svc", {"x": 1})
         pub.bind_loop(asyncio.get_running_loop())
         pub.publish("svc-nobody", {"x": 1})
         assert pub.subscriber_count("svc-nobody") == 0
@@ -1278,9 +1219,6 @@ def test_log_extents_stream_requires_service_id_and_projects_safe_fields():
         assert set(ev.keys()) == {"latest_log_at", "local_rows", "request", "rum"}
 
 
-# ── cron_progress ────────────────────────────────────────────────────────────
-
-
 @pytest.fixture(autouse=True)
 def _reset_progress_state():
     for store in (
@@ -1306,25 +1244,21 @@ def test_start_add_and_get_progress_lifecycle(monkeypatch):
     meta = cron_progress._run_metadata[1]
     assert (meta["service_id"], meta["task"]) == ("svc-a", "sync") and isinstance(meta["started_at"], float)
 
-    # Idempotent start_progress preserves existing events and metadata
     cron_progress.add_progress(1, {"type": "step", "i": 1})
     cron_progress.start_progress(1, service_id="other", task="other")
     assert len(cron_progress._progress[1]) == 1 and cron_progress._run_metadata[1]["service_id"] == "svc-a"
 
-    # Unknown run is silently ignored by add_progress and returns None on get_progress
     cron_progress.add_progress(999, {"type": "step"})
     assert 999 not in cron_progress._progress and cron_progress.get_progress(999) is None
 
-    # Slice and copy semantics on get_progress
     for i in range(2, 5):
         cron_progress.add_progress(1, {"type": "step", "i": i})
     snap = cron_progress.get_progress(1)
     assert len(snap) == 4
     assert cron_progress.get_progress(1, start_idx=2) == [{"type": "step", "i": 3}, {"type": "step", "i": 4}]
     cron_progress.add_progress(1, {"type": "step", "i": 5})
-    assert len(snap) == 4  # copy not mutated
+    assert len(snap) == 4
 
-    # Monotonic timestamp advance on add_progress
     ticks = iter([1_700_000_000.0, 1_700_000_001.0])
     monkeypatch.setattr(cron_progress.time, "time", lambda: next(ticks))
     cron_progress.start_progress(2)
@@ -1336,11 +1270,9 @@ def test_start_add_and_get_progress_lifecycle(monkeypatch):
 def test_get_latest_progress_for_service():
     assert cron_progress.get_latest_progress_for_service("svc-nothing") is None
 
-    # No events yet -> returns task placeholder
     cron_progress.start_progress(1, service_id="svc-a", task="sync_logs")
     assert cron_progress.get_latest_progress_for_service("svc-a") == {"task": "sync_logs"}
 
-    # Active step event includes task
     cron_progress.add_progress(1, {"type": "step", "msg": "downloading"})
     assert cron_progress.get_latest_progress_for_service("svc-a") == {
         "type": "step",
@@ -1348,14 +1280,12 @@ def test_get_latest_progress_for_service():
         "task": "sync_logs",
     }
 
-    # Newer run_id wins when multiple active; other service runs are ignored
     cron_progress.start_progress(2, service_id="svc-a", task="sync")
     cron_progress.add_progress(2, {"type": "step", "i": "new"})
     cron_progress.start_progress(3, service_id="svc-b", task="sync")
     cron_progress.add_progress(3, {"type": "step", "i": "other"})
     assert cron_progress.get_latest_progress_for_service("svc-a")["i"] == "new"
 
-    # Terminal events (done / error) are skipped
     cron_progress.add_progress(1, {"type": "done", "rows": 100})
     cron_progress.add_progress(2, {"type": "error", "msg": "S3 down"})
     assert cron_progress.get_latest_progress_for_service("svc-a") is None
@@ -1389,7 +1319,7 @@ def test_end_progress_terminal_event_semantics(last_event, final_event, expected
 
 
 def test_cleanup_progress_and_concurrent_writers():
-    cron_progress.cleanup_progress()  # safe on empty state
+    cron_progress.cleanup_progress()
     cron_progress.start_progress(1)
     cron_progress.start_progress(2)
     cron_progress._last_update[1] = time.time() - 3700
@@ -1424,13 +1354,11 @@ def test_list_active_runs_and_reap_zombies():
     assert (out_by_id[1]["service_id"], out_by_id[1]["task"]) == ("svc-a", "sync")
     assert isinstance(out_by_id[1]["started_at"], float)
 
-    # DB cross-check filters terminal runs but keeps None / running
     for db_status, expected_ids in ((None, {1, 4}), ("running", {1, 4}), ("success", set())):
         cron_progress._terminal_run_ids.clear()
         with patch("backend.core.metadata.get_cron_run_status", return_value=db_status):
             assert {e["run_id"] for e in cron_progress.list_active_runs()} == expected_ids
 
-    # Zombie filtering (>5 min stale) and reap_zombie_runs
     cron_progress._terminal_run_ids.clear()
     cron_progress._last_update[1] = time.time() - 400
     assert {e["run_id"] for e in cron_progress.list_active_runs()} == {4}

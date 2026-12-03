@@ -127,8 +127,6 @@ def topology_from_environment(env: Mapping[str, str] | None = None) -> TopologyP
     return _resolve_topology_profile(source.get("HIGH_SCALE_PROFILE", "local"))
 
 
-# ── Serving-volume disk guard and periodic sampler (folded from disk_sampler.py) ──
-
 DiskMode = Literal["normal", "warning", "protective", "emergency"]
 
 _RESERVE_FRACTION = 0.20

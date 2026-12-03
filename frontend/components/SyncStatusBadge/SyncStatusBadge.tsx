@@ -373,19 +373,7 @@ function SyncStatusBadgeInner() {
   // burst of failing connections.
   const streamsEnabled = !pathname.startsWith('/share-login')
 
-  // ONE multiplexed admin SSE connection feeds the header (collapsed from
-  // three separate streams that each held an HTTP/1.1 connection open and
-  // starved the tunnel). Channels:
-  //  - sync-status: full snapshot → ['sync-status', svc]
-  //  - cron-runs: cron-run state changes → invalidates ['admin','cron-logs'],
-  //      ['admin','cron-logs-recent'], ['last-sync', svc] (on task === 'sync'),
-  //      and the storage/audit/ingested/schema keys.
-  //  - system-metrics: bundled snapshot → the seven admin-overview slice keys.
-  //  - share: lean tunnel-live snapshot → ['admin','share','live'] (only on
-  //      /admin/share; replaces the page's separate useShareStream connection).
-  // Mounted in the always-present header so the channels stay open across
-  // navigation; /logs + /admin read from the warm cache for free.
-  // The analyst path keeps its own single projected stream (log-extents).
+  // ADR-023: Persistent header mounts one multiplexed admin SSE stream (plus analyst/Cloud log-extents) to avoid HTTP/1.1 tunnel exhaustion.
   useHeaderBadgeStream(streamsEnabled && (isAnalyst || cloudMode))
 
   // system-metrics only feeds the admin-overview cards (SystemHealthCard,
@@ -436,7 +424,6 @@ function SyncStatusBadgeInner() {
   const rumMetrics = snapshot?.rum
   const requestMetrics = snapshot?.request
 
-  // Derive real-time values for REQUEST using the live-updated sync status query
   const rumTotal = rumMetrics?.total_rows ?? 0
   const liveLocalRows = snapshot?.local_rows ?? null
   const requestTotal =
@@ -465,10 +452,8 @@ function SyncStatusBadgeInner() {
   ) => {
     return (
       <div key={label} className="flex items-center gap-1 min-w-0 text-[10px]">
-        {/* Column 0: Label (fixed w-[58px]) */}
         <span className="w-[58px] flex-shrink-0 font-semibold text-muted-foreground whitespace-nowrap">{label}</span>
 
-        {/* Column 1: Latest Log TimeAgo (fixed w-[124px] + tabular-nums) */}
         {latestTs ? (
           <span className="w-[124px] flex-shrink-0 text-muted-foreground whitespace-nowrap tabular-nums inline-flex items-center gap-1">
             <span className="text-muted-foreground/80 font-normal">latest:</span>
@@ -481,14 +466,12 @@ function SyncStatusBadgeInner() {
           </span>
         )}
 
-        {/* Column 2: Row Count (fixed w-[110px] + tabular-nums + text-right + pr-2) */}
         {totalRows != null && totalRows > 0 ? (
           <span className="w-[110px] flex-shrink-0 text-muted-foreground whitespace-nowrap text-left pr-2 tabular-nums">total: {formatCount(totalRows)}</span>
         ) : (
           <span className="w-[110px] flex-shrink-0 text-muted-foreground whitespace-nowrap text-left pr-2">—</span>
         )}
 
-        {/* Column 3: Last Sync (fixed w-[105px] + tabular-nums + text-right) */}
         {lastSyncTs ? (
           <span className="w-[105px] flex-shrink-0 text-muted-foreground whitespace-nowrap text-[9px] inline-flex items-center justify-start gap-1 tabular-nums">
             <span className="text-muted-foreground/80">sync:</span>
@@ -514,7 +497,6 @@ function SyncStatusBadgeInner() {
   return (
     <div className="hidden md:flex flex-col gap-0.5 min-w-[409px] mr-2 animate-in fade-in zoom-in-95">
       <div className="flex flex-col gap-0.5">
-        {/* REQUEST logs row */}
         {renderStreamRow(
           'REQUEST',
           requestLatestLogAt,
@@ -524,7 +506,6 @@ function SyncStatusBadgeInner() {
           lastSync?.started_at,
         )}
 
-        {/* RUM logs row */}
         {isRumEnabled && renderStreamRow(
           'RUM',
           rumMetrics?.latest_log_at,
@@ -538,7 +519,6 @@ function SyncStatusBadgeInner() {
         </span>
       )}
 
-      {/* a11y: sr-only live region for screen readers */}
       <span role="status" aria-live="polite" className="sr-only">
         {a11yAnnouncement}
       </span>

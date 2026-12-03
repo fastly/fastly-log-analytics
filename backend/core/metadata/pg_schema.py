@@ -23,9 +23,6 @@ from backend.utils.date_utils import iso_z
 logger = logging.getLogger(__name__)
 
 
-# ── Schema ────────────────────────────────────────────────────────────────────
-
-
 _SCHEMA = [
     """
     CREATE TABLE IF NOT EXISTS ingest_ledger (
@@ -76,7 +73,7 @@ _SCHEMA = [
     # INSERT targets this index with ON CONFLICT ... DO NOTHING and reads
     # back rowcount to learn whether it won the lease — a single atomic
     # statement, unlike the old check-then-insert (SELECT count, then
-    # INSERT), which raced under autocommit (see cron_log.py).
+    # INSERT), which raced under autocommit (see cron_runs.py).
     """CREATE UNIQUE INDEX IF NOT EXISTS idx_job_runs_running_lease
         ON job_runs(service_id, job_name) WHERE status = 'running'""",
     "CREATE INDEX IF NOT EXISTS idx_job_runs_prune ON job_runs(service_id, started_at, id) WHERE status != 'running'",
@@ -102,12 +99,9 @@ _SCHEMA = [
     # bounded `list_unbackfilled_fastly_edge_files` scan. The composite also
     # serves source_name-only lookups through its leading column.
     "CREATE INDEX IF NOT EXISTS idx_ingested_files_source_ingested_at ON ingested_files(source_name, ingested_at)",
-    # Single-row-per-service rollup maintained by ``insert_ingested_files``.
-    # Without it, ``get_ingested_files_status_summary`` had to SUM(row_count)
-    # + SUM(file_size_bytes) across the whole table on every cron tick —
-    # ~4 s on services with >1 M rows since SQLite couldn't satisfy the SUMs
-    # from any existing index. Lazy-bootstrapped from the full scan on first
-    # read after upgrade; transactional delta updates after that.
+    # Single-row-per-service rollup maintained by ``insert_ingested_files`` so
+    # ``get_ingested_files_status_summary`` avoids scanning >1M ``ingested_files``
+    # rows on every status poll. Lazy-bootstrapped on first read; delta-updated thereafter.
     """CREATE TABLE IF NOT EXISTS ingested_files_summary (
         source_name TEXT PRIMARY KEY,
         file_count BIGINT NOT NULL DEFAULT 0,
@@ -139,12 +133,8 @@ _SCHEMA = [
     # Covers the every-5s running-check hot path in start_cron_run
     # (`WHERE task = ? AND status = 'running'`).
     "CREATE INDEX IF NOT EXISTS idx_cron_task_status ON cron_runs(task, status, started_at)",
-    # Covers `/logs`'s unfiltered pagination
-    # (`ORDER BY started_at DESC LIMIT ? OFFSET ?` with no `WHERE task`) and
-    # `main.py`'s sync-status probe (`WHERE task='log_discovery' AND status != 'running'
-    # ORDER BY started_at DESC LIMIT 1`). Without it, SQLite falls back to a
-    # TEMP B-TREE sort over the full table because `idx_cron_task_started`
-    # requires a leading-`task` predicate to satisfy the ORDER BY.
+    # Covers `/logs` unfiltered pagination (`ORDER BY started_at DESC LIMIT ? OFFSET ?`)
+    # when `idx_cron_task_started` cannot be used without a leading `task` predicate.
     "CREATE INDEX IF NOT EXISTS idx_cron_started ON cron_runs(started_at DESC)",
     # Covers status polls and startup reap_running_cron_runs without a task filter
     "CREATE INDEX IF NOT EXISTS idx_cron_status ON cron_runs(status)",
@@ -241,7 +231,7 @@ _SCHEMA = [
     # tables.
     "CREATE INDEX IF NOT EXISTS idx_scoring_audit_ts ON scoring_audit(timestamp DESC)",
     # service_id — not source_name — is the tenant discriminator, matching
-    # every other table under a shared Postgres metadata database (ADR-15).
+    # every other table under a shared Postgres metadata database (ADR-22).
     # source_name is retained as informational only: readers used to filter
     # on it while binding service_id, which worked solely because the two
     # coincide today (src["name"] is the service id).
@@ -289,17 +279,10 @@ _SCHEMA = [
     )""",
 ]
 
-# No ``_init_schema`` here anymore: nothing calls ``get_con`` against a raw
-# SQLite connection needing bootstrap, so the old SQLite-pool ``schema_fn``
-# has no caller left. Postgres schema bootstrap goes through
-# ``backend.core.metadata.pg_schema.ensure_pg_schema()`` (wired at API
-# startup — see that module's docstring), which imports ``_SCHEMA`` above and
-# runs it through ``pg_schema._to_postgres()``. ``_SCHEMA`` itself MUST stay
-# SQLite-flavored and MUST NOT be deleted — it is the schema-of-record for
-# both backends, not a SQLite-only artifact.
+# Postgres schema bootstrap runs via ``ensure_pg_schema()`` at startup,
+# rewriting ``_SCHEMA`` above through ``_to_postgres()``. Keep ``_SCHEMA``
+# in this canonical DDL dialect so ``_to_postgres()`` remains deterministic.
 
-
-# ── Postgres schema DDL & boot-time ensure (folded from pg_schema.py) ─────────
 
 CLICKHOUSE_CONTROL_DDL = (
     """
@@ -573,7 +556,6 @@ _ensure_lock = threading.Lock()
 
 
 def _to_postgres(sql: str) -> str:
-    """Rewrite a SQLite DDL statement into Postgres dialect."""
     pg_sql = sql.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "SERIAL PRIMARY KEY")
     pg_sql = pg_sql.replace("INTEGER PRIMARY KEY", "SERIAL PRIMARY KEY")
     pg_sql = pg_sql.replace("SERIAL PRIMARY KEY AUTOINCREMENT", "SERIAL PRIMARY KEY")
@@ -698,8 +680,6 @@ def reset_ensure_flag_for_tests() -> None:
     setattr(sys.modules[__name__], "_ensured", False)
 
 
-# ── Metadata storage stats + age-based cleanup (folded from reconciliation.py) ─
-
 DEFAULT_METADATA_RETENTION = {
     "usage_log_days": 2,
     "ingested_files_days": 1,
@@ -742,7 +722,6 @@ _USAGE_LOG_TABLE = "usage_log"
 
 
 def _retention_timestamp_expr(ts_col: str) -> str:
-    """Return the timestamp expression used by a Postgres retention predicate."""
     return f"CAST({ts_col} AS TIMESTAMPTZ)"
 
 
@@ -753,7 +732,6 @@ _STATS_SERVICE_ID_TABLES = frozenset(
 
 
 def _stats_table_count_query(sql_table: str, service_id: str) -> tuple[str, tuple[Any, ...]]:
-    """Return a tenant-scoped row-count query and params for ``sql_table``."""
     if sql_table == "ingested_files":
         return (
             f"SELECT count(*) FROM {sql_table} WHERE (source_name = ? OR source_name = 'fos' OR source_name = '')",
@@ -773,14 +751,12 @@ def _stats_table_count_query(sql_table: str, service_id: str) -> tuple[str, tupl
 
 
 def _tenant_where_clause(table: str, service_id: str) -> tuple[str, tuple[Any, ...]]:
-    """Return a SQL predicate and params scoping a cleanup table to ``service_id``."""
     if table == "ingested_files":
         return "(source_name = ? OR source_name IN ('fos', 'test_service') OR source_name IS NULL)", (service_id,)
     return "(service_id = ? OR service_id IS NULL)", (service_id,)
 
 
 def _open_usage_log(service_id: str) -> Any | None:
-    """Open the per-service usage_log connection if available; else None."""
     try:
         return _usage_log_db.open_readonly(service_id)
     except Exception:

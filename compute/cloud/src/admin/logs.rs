@@ -182,7 +182,7 @@ fn patch_settings(runtime: &impl Runtime, request: &Request) -> Outcome {
 
 fn status(runtime: &impl Runtime) -> Outcome {
     let get = |key: &str| runtime.admin_get(key).ok().flatten().map(|r| r.value);
-    // Only a running reconcile; the completed record stays behind for the hourly schedule.
+    // Only a running reconcile; completed records stay in KV for the 6-hour schedule.
     let reconcile = get("storage:reconcile")
         .filter(|state| state["completed_at"].is_null())
         .map(|state| json!({"requested_at": state["requested_at"], "actor": state["actor"]}));

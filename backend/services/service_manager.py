@@ -38,7 +38,6 @@ _dir_stats_refresh_in_flight: set[str] = set()
 
 
 def _get_dir_stats(path: str) -> tuple[int, int]:
-    """Return ``(total_size_bytes, file_count)`` for ``path`` recursively via shared SWR cache."""
     fn = (
         _dir_size_mod.walk_dir_stats if _dir_size_mod.walk_dir_stats is not _DEFAULT_WALK_DIR_STATS else _walk_dir_stats
     )
@@ -146,7 +145,6 @@ def get_enriched_services(active_service_id: str | None = None) -> list[dict[str
             }
         )
 
-    # Sort: active first, then alphabetically
     result.sort(key=lambda x: (not x["is_active"], x["name"].lower()))
     return result
 

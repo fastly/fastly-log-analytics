@@ -16,8 +16,6 @@ import type {
   PlotlyTrace,
 } from '@/types/api'
 
-// ─── tracesToTable ──────────────────────────────────────────────────────────
-
 export interface TableShape {
   /** Optional caption text. Falls back to "Chart data". */
   title: string
@@ -35,10 +33,8 @@ export interface TableShape {
   truncatedFrom?: number
 }
 
-// Backstop cap on the screen-reader companion table. A flat table beyond
-// this many rows is effectively unnavigable by assistive tech and just
-// bloats the (hidden) DOM; ordinary time-series charts sit far below it.
-// Dense 2-D traces (heatmaps) are skipped entirely before this applies.
+// Backstop row cap on the screen-reader companion table (applied to line/bar/scatter,
+// pie, and supported 2-D heatmaps up to 60 x-columns; wider heatmaps and 3-D traces return empty).
 const MAX_A11Y_ROWS = 500
 
 function capRows(rows: (string | number)[][]): {
@@ -52,19 +48,13 @@ function capRows(rows: (string | number)[][]): {
 }
 
 /**
- * Convert Plotly traces to a flat table.
+ * Convert Plotly traces to a flat table for screen-reader navigation.
  *
  * Supported shapes:
- *   - line / bar / scatter: each trace has `{x, y, name?}`. Output is
- *     a wide table — first column is the shared x value, one column
- *     per trace named after `trace.name`.
- *   - pie / donut: single trace has `{labels, values}`. Output is
- *     two columns: label + value.
- *   - heatmap / surface / 3d: not supported — returns empty.
- *
- * If multiple traces are line/bar/scatter but have DIFFERENT x arrays
- * (e.g., x-ranges don't line up), we union the x values and put nulls
- * where a trace didn't have a point.
+ *   - line / bar / scatter: `{x, y, name?}` traces unioned by x value.
+ *   - pie / donut: single trace `{labels, values}` -> label + value columns.
+ *   - 2-D heatmap: single trace `{x, y, z}` with <= 60 x-columns (row-capped).
+ *   - wide heatmaps (> 60 x-columns) / surface / 3-D: returns empty.
  */
 export function tracesToTable(data: unknown, fallbackTitle = 'Chart data'): TableShape {
   if (!Array.isArray(data) || data.length === 0) {
@@ -73,7 +63,6 @@ export function tracesToTable(data: unknown, fallbackTitle = 'Chart data'): Tabl
 
   const traces = data as PlotlyTrace[]
 
-  // ── 2D Heatmap ─────────────────────────────────────────────────
   if (
     traces.length === 1 &&
     traces[0].type === 'heatmap' &&
@@ -114,7 +103,6 @@ export function tracesToTable(data: unknown, fallbackTitle = 'Chart data'): Tabl
     }
   }
 
-  // ── Surface / contour / other z-matrix trace ───────────────────
   if (
     traces.some(
       (t) =>
@@ -127,7 +115,6 @@ export function tracesToTable(data: unknown, fallbackTitle = 'Chart data'): Tabl
     return { title: fallbackTitle, columns: [], rows: [], empty: true }
   }
 
-  // ── Pie / donut ────────────────────────────────────────────────
   if (
     traces.length === 1 &&
     (traces[0].type === 'pie' || traces[0].type === 'donut') &&
@@ -151,7 +138,6 @@ export function tracesToTable(data: unknown, fallbackTitle = 'Chart data'): Tabl
     }
   }
 
-  // ── Line / bar / scatter (the common case) ─────────────────────
   const xyTraces = traces.filter(
     (t) => Array.isArray(t.x) && Array.isArray(t.y),
   )
@@ -159,7 +145,6 @@ export function tracesToTable(data: unknown, fallbackTitle = 'Chart data'): Tabl
     return { title: fallbackTitle, columns: [], rows: [], empty: true }
   }
 
-  // Union of all x values, preserving first-seen order.
   const xKeys: (string | number)[] = []
   const xSeen = new Set<string>()
   for (const trace of xyTraces) {
@@ -207,8 +192,6 @@ export function tracesToTable(data: unknown, fallbackTitle = 'Chart data'): Tabl
   }
 }
 
-// ─── ChartA11yTable ─────────────────────────────────────────────────────────
-
 interface ChartA11yTableProps {
   shape: TableShape
 }
@@ -250,8 +233,6 @@ export const ChartA11yTable = React.memo(function ChartA11yTable({ shape }: Char
     </table>
   )
 })
-
-// ─── PlotlyChart ────────────────────────────────────────────────────────────
 
 // Use the cartesian-only Plotly distribution via react-plotly.js's factory
 // API. The default `import 'react-plotly.js'` pulls full plotly.js (~4.7 MB
@@ -325,13 +306,11 @@ export const PlotlyChart = React.memo(function PlotlyChart({
 }: PlotlyChartProps) {
   const { theme } = useTheme()
   const isDark = theme === 'dark'
-  // Keep refs to the latest callbacks so the initialized handler is always current
   const onRelayoutRef = useRef(onRelayout)
   useEffect(() => {
     onRelayoutRef.current = onRelayout
   }, [onRelayout])
 
-  // Store the graphDiv so we can re-attach listeners if needed
   const graphDivRef = useRef<PlotlyGraphDiv | null>(null)
 
   const handleInitialized = React.useCallback((_figure: PlotlyFigure, element: HTMLElement) => {
@@ -460,8 +439,6 @@ export const PlotlyChart = React.memo(function PlotlyChart({
   )
 })
 
-// ─── PlotlyPrewarm ───────────────────────────────────────────────────────────
-
 // One invisible point; module-level so the chart's props keep a stable identity across renders.
 const PREWARM_DATA: PlotlyTrace[] = [
   {
@@ -472,7 +449,6 @@ const PREWARM_DATA: PlotlyTrace[] = [
   },
 ]
 
-// Layout/config trivial — we only care about forcing init.
 const PREWARM_LAYOUT: PlotlyLayout = {
   margin: { l: 0, r: 0, t: 0, b: 0 },
   showlegend: false,
@@ -557,8 +533,6 @@ function PlotlyPrewarmImpl() {
 }
 
 export const PlotlyPrewarm = React.memo(PlotlyPrewarmImpl)
-
-// ─── MapPrewarm ──────────────────────────────────────────────────────────────
 
 const PrewarmMap = dynamic(
   async () => {

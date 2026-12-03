@@ -74,7 +74,6 @@ def _scoring_domain(logging_service_id: str) -> str:
 
 
 def _persisted_scoring_domain(logging_service_id: str) -> str:
-    """Return a persisted scoring domain from local service config, if any."""
     try:
         from backend import config as svcconfig
 
@@ -95,7 +94,6 @@ def _fetch_existing_scoring_domain(
     *,
     versions: list[dict[str, Any]] | None = None,
 ) -> str:
-    """Read the first configured domain from an existing Fastly Compute scorer service."""
     try:
         ver_list = versions
         if ver_list is None:
@@ -184,8 +182,6 @@ def ensure_scoring_service(
             "aes_key_hex": "",  # AES key stays write-only by policy.
             "request_secret": store_request_secret,
         }
-    # ── Fresh create. The scorer runs on Compute, which needs THREE Fastly
-    # botched enable never leaves an orphaned half-built service behind. ───────
     persisted = (preferred_domain or "").strip() or _persisted_scoring_domain(logging_service_id)
     domain = persisted or generate_opaque_scorer_domain()
     retry_on_collision = (not persisted) if allow_domain_retry is None else allow_domain_retry
@@ -417,7 +413,7 @@ _PACKAGE_SHA_CACHE: dict[tuple[str, int, int], str] = {}
 
 
 def _package_sha(path: Path = _SCORER_PACKAGE) -> str | None:
-    """sha256 of the committed Wasm package bytes — the exact bytes the     backend uploads on deploy. Returns None if the file is missing/unreadable     (a fresh checkout without the prebuilt package)."""
+    """sha256 of the prebuilt Wasm package bytes — the exact bytes the     backend uploads on deploy. Returns None if the file is missing/unreadable     (a fresh checkout without the prebuilt package)."""
     try:
         st = path.stat()
         cache_key = (str(path), st.st_mtime_ns, st.st_size)
@@ -438,7 +434,7 @@ def scorer_vcl_fingerprint(logging_service_id: str) -> str:
 
 
 def shipped_scorer_identity(logging_service_id: str) -> dict[str, str | None]:
-    """Identity of the scorer build the backend would deploy *right now*:     the committed Wasm package sha + the VCL generator fingerprint. The     status endpoint compares this to the {deployed_package_sha,     deployed_vcl_sha} stamped at the last enable to flag edge drift."""
+    """Identity of the scorer build the backend would deploy *right now*:     the prebuilt Wasm package sha + the VCL generator fingerprint. The     status endpoint compares this to the {deployed_package_sha,     deployed_vcl_sha} stamped at the last enable to flag edge drift."""
     return {"package_sha": _package_sha(_SCORER_PACKAGE), "vcl_sha": scorer_vcl_fingerprint(logging_service_id)}
 
 
@@ -532,7 +528,6 @@ def _deploy_wasm_package(
 
 
 def _remove_scoring_backend(logging_service_id: str, version: int, token: str) -> None:
-    """Remove the scoring backend (idempotent — 404 is fine)."""
     encoded = urllib.parse.quote(SCORING_BACKEND_API_NAME, safe="")
     try:
         fastly(
@@ -550,7 +545,6 @@ def _remove_scoring_backend(logging_service_id: str, version: int, token: str) -
 
 
 def _remove_scoring_snippets(logging_service_id: str, version: int, token: str) -> None:
-    """Delete the six scoring snippets by name (idempotent)."""
     present = set(list_vcl_snippets(logging_service_id, version, token))
     for name in scoring_snippet_names():
         if name not in present:
@@ -572,12 +566,11 @@ def _remove_scoring_snippets(logging_service_id: str, version: int, token: str) 
 
 def _assert_vcl_string_safe(value: str, *, field: str, allow_backslash: bool = False) -> str:
     """Raise ``ValueError`` if ``value`` can't be safely embedded in a VCL
-    double-quoted string literal; return it unchanged otherwise. See the module
-    note above — this is a defense-in-depth guard at the generation boundary, not
+    double-quoted string literal; return it unchanged otherwise. This is a defense-in-depth guard at the generation boundary, not
     the primary validation (that lives in the persisted-write + Fastly /validate
     path). ``allow_backslash`` for regex inputs that legitimately contain ``\\``.
 
-    Delegates to the unified :mod:`backend.utils.vcl_safety` char policy so the
+    Delegates to the unified :mod:`backend.core.vcl_generator` char policy so the
     forbidden-char rules can't drift from the other generators/validators.
     ``VclSafetyError`` subclasses ``ValueError`` so existing callers catching
     ``ValueError`` are unaffected."""

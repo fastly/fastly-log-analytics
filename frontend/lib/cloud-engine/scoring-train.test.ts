@@ -47,14 +47,11 @@ describe("trainCloudScoringMatrix", () => {
   it("sessionizes Parquet request logs, drops short/fast sessions, and builds FSM1-ready matrix", async () => {
     const base = Date.parse("2026-11-18T12:00:00Z");
     const rows = [
-      // Good human-like session (3 events, 10s apart)
       { ts: base, ip: "192.0.2.10", ua: "Mozilla/5.0", url: "/", edge_sid: "sid-good" },
       { ts: base + 10_000, ip: "192.0.2.10", ua: "Mozilla/5.0", url: "/products/42", edge_sid: "sid-good" },
       { ts: base + 20_000, ip: "192.0.2.10", ua: "Mozilla/5.0", url: "/cart", edge_sid: "sid-good" },
-      // Too short (2 events) -> dropped
       { ts: base, ip: "192.0.2.11", ua: "Bot/1.0", url: "/a", edge_sid: "sid-short" },
       { ts: base + 5_000, ip: "192.0.2.11", ua: "Bot/1.0", url: "/b", edge_sid: "sid-short" },
-      // Too fast (3 events in 100ms) -> dropped
       { ts: base, ip: "192.0.2.12", ua: "Fast/1.0", url: "/x", edge_sid: "sid-fast" },
       { ts: base + 50, ip: "192.0.2.12", ua: "Fast/1.0", url: "/y", edge_sid: "sid-fast" },
       { ts: base + 100, ip: "192.0.2.12", ua: "Fast/1.0", url: "/z", edge_sid: "sid-fast" },

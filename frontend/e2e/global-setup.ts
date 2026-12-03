@@ -135,8 +135,6 @@ function _seedSyntheticLogs(
         '--clean',
         '--rows',
         '750',
-        // 36h of history: Insights detectors need a full 24h baseline plus the
-        // analysis window (a 24h seed reports "only 24.0h available").
         '--span-hours',
         '36',
         '--scenario',
@@ -188,7 +186,6 @@ async function poll(url: string, timeoutMs = 180_000): Promise<void> {
   )
 }
 
-// Stash state for global-teardown via env on the parent process.
 let proc: ChildProcess | null = null
 let sandbox: string | null = null
 
@@ -293,7 +290,6 @@ async function globalSetup() {
         ..._clickhouseEnv(),
       },
       stdio: ['ignore', 'pipe', 'pipe'],
-      // Detach so the child doesn't share our TTY signal group.
       detached: false,
     },
   )
@@ -309,7 +305,6 @@ async function globalSetup() {
 
   ;(globalThis as { __PLAYWRIGHT_E2E_PROC?: ChildProcess }).__PLAYWRIGHT_E2E_PROC = proc
   ;(globalThis as { __PLAYWRIGHT_E2E_SANDBOX?: string }).__PLAYWRIGHT_E2E_SANDBOX = sandbox
-  // Echo the frontend URL so the operator can copy/paste during --ui.
   console.log(`[e2e] backend ready on ${HOST}:${E2E_BACKEND_PORT}; frontend on ${HOST}:${E2E_FRONTEND_PORT}`)
 }
 

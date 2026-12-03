@@ -1,5 +1,3 @@
-"""Security Regression Suite — ClickHouse Parameterization & Literal-Safe SQL Rewriting."""
-
 from __future__ import annotations
 
 import ast
@@ -18,9 +16,6 @@ from backend.models.analytics import QueryRequest as DashboardQueryRequest
 from backend.repositories.security import _BOT_UA_CLASSIFY_LIMIT
 
 pytestmark = pytest.mark.no_postgres
-
-
-# ── _wellknown_bots typed scalar parameter binding ────────────────
 
 
 def test_top_bots_uses_canonical_classifier_cutoff_and_stable_filtered_order() -> None:
@@ -120,9 +115,6 @@ def test_wellknown_bots_binds_scalar_parameters_without_sql_interpolation(monkey
     assert "param_wkb_ua_0" in fact_params
 
 
-# ── SQL console literal-safe rewriting & post-rewrite AST gate ────
-
-
 class _RecordingConsoleClient:
     def __init__(self) -> None:
         self._table_filters_verified = True
@@ -161,7 +153,6 @@ def test_query_endpoint_preserves_harness_queries_and_rum_top_level_columns():
     client = _RecordingConsoleClient()
     svc = SimpleNamespace(service_id="svc_alpha", client=client)
 
-    # 1. Harness query shape (custom_fields['lt_run'] + bare _FIELD_DIMENSIONS columns)
     harness_req = DashboardQueryRequest(
         sql="SELECT custom_fields['lt_run'] AS lt_run, count() AS n FROM logs WHERE timestamp >= '2026-11-19T00:00:00Z' AND custom_fields['lt_run'] = 'lt-run-1' AND pop = 'DEN' AND status = 200 GROUP BY lt_run",
         max_rows=100,
@@ -179,7 +170,6 @@ def test_query_endpoint_preserves_harness_queries_and_rum_top_level_columns():
     assert "custom_fields['status'] = '200'" in client.last_sql
     assert "event_timestamp >= '2026-11-19 00:00:00.000'" in client.last_sql
 
-    # 2. RUM table query: `pop` and `city` are top-level columns on `rum_vitals_facts` (no `custom_fields` column!)
     rum_req = DashboardQueryRequest(
         sql="SELECT pop, city, count() AS n FROM client_vitals GROUP BY pop, city",
         max_rows=100,
@@ -221,9 +211,6 @@ def test_query_endpoint_rejects_unsafe_table_functions_internal_tables_and_comme
             mask_ips=False,
         )
     assert client.last_sql == ""
-
-
-# ── Additional Query Filter Hardening Regressions ────────────────────────────
 
 
 @pytest.mark.security_regression
@@ -279,7 +266,6 @@ def test_subquery_scoped_rewriting_aliases_map_keys_and_union_all() -> None:
     client = _RecordingConsoleClient()
     svc = SimpleNamespace(service_id="svc_alpha", client=client)
 
-    # 1. Preserves custom_fields['logs'] / custom_fields['client_vitals'] map keys and AS aliases
     alias_req = DashboardQueryRequest(
         sql="SELECT custom_fields['logs'] AS lg, custom_fields['client_vitals'] AS cv, url as pop, status AS  city FROM logs",
         max_rows=20,
@@ -290,7 +276,6 @@ def test_subquery_scoped_rewriting_aliases_map_keys_and_union_all() -> None:
     assert "url as pop" in client.last_sql
     assert "custom_fields['status'] AS  city" in client.last_sql
 
-    # 2. UNION ALL scopes column rewriting per SELECT branch (RUM native pop/city vs logs custom_fields)
     union_req = DashboardQueryRequest(
         sql="SELECT pop, city FROM client_vitals UNION ALL SELECT pop, city FROM logs",
         max_rows=20,
@@ -360,9 +345,6 @@ def test_query_endpoint_isolates_tables_cache_key_and_redacts_18_pii_columns(
     hs_query._HS_QUERY_RESULT_CACHE.clear()
 
 
-# ── Additional Literal-Safe Rewriting & AST Hardening Regressions ──────────
-
-
 @pytest.mark.security_regression
 def test_comma_lateral_nested_union_and_parenthesized_cte_rewrite_and_filter() -> None:
     client = _RecordingConsoleClient()
@@ -373,7 +355,6 @@ def test_comma_lateral_nested_union_and_parenthesized_cte_rewrite_and_filter() -
         "rum_error_facts": "fla_cv_m_err",
     }
 
-    # 1. Comma join across RUM + request_facts under masked tables map
     hs_query.query_endpoint(
         svc,
         DashboardQueryRequest(sql="SELECT r.client_ip, v.pop FROM client_vitals v, request_facts r", max_rows=10),
@@ -387,7 +368,6 @@ def test_comma_lateral_nested_union_and_parenthesized_cte_rewrite_and_filter() -
     atf1 = ast.literal_eval(client.last_settings["additional_table_filters"])
     assert set(atf1) == {"fla_cv_m_vit", "fla_cv_m_req"}
 
-    # 2. LATERAL join under masked tables map
     hs_query.query_endpoint(
         svc,
         DashboardQueryRequest(sql="SELECT b.client_ip FROM logs a CROSS JOIN LATERAL request_facts b", max_rows=10),
@@ -401,7 +381,6 @@ def test_comma_lateral_nested_union_and_parenthesized_cte_rewrite_and_filter() -
     atf2 = ast.literal_eval(client.last_settings["additional_table_filters"])
     assert set(atf2) == {"fla_cv_m_req"}
 
-    # 3. Nested parenthesized UNION ALL subquery
     hs_query.query_endpoint(
         svc,
         DashboardQueryRequest(
@@ -419,7 +398,6 @@ def test_comma_lateral_nested_union_and_parenthesized_cte_rewrite_and_filter() -
     atf3 = ast.literal_eval(client.last_settings["additional_table_filters"])
     assert set(atf3) == {"fla_cv_m_req", "fla_cv_m_vit"}
 
-    # 4. Parenthesized main query after multi-CTE header
     hs_query.query_endpoint(
         svc,
         DashboardQueryRequest(
@@ -437,7 +415,6 @@ def test_comma_lateral_nested_union_and_parenthesized_cte_rewrite_and_filter() -
     atf4 = ast.literal_eval(client.last_settings["additional_table_filters"])
     assert set(atf4) == {"fla_cv_m_vit", "fla_cv_m_req"}
 
-    # 5. Admin comma self-join (tables=None)
     hs_query.query_endpoint(
         svc,
         DashboardQueryRequest(sql="SELECT a.url, b.url FROM logs a, logs b WHERE a.req_id = b.req_id", max_rows=10),
@@ -448,7 +425,6 @@ def test_comma_lateral_nested_union_and_parenthesized_cte_rewrite_and_filter() -
     assert "FROM request_facts a, request_facts b" in client.last_sql
     assert "logs" not in client.last_sql
 
-    # 6. Case-insensitive custom_fields rewrite on logs vs native RUM columns
     hs_query.query_endpoint(
         svc,
         DashboardQueryRequest(sql="SELECT POP, CITY, STATUS FROM logs", max_rows=10),
@@ -476,7 +452,6 @@ def test_post_allowed_tables_fails_closed_on_unmapped_tables_and_clickhouse_diff
     client = _RecordingConsoleClient()
     svc = SimpleNamespace(service_id="svc_alpha", client=client)
 
-    # Partial tables mapping must fail closed if query touches an unmapped domain
     with pytest.raises(PermissionError):
         hs_query.query_endpoint(
             svc,
@@ -488,7 +463,6 @@ def test_post_allowed_tables_fails_closed_on_unmapped_tables_and_clickhouse_diff
         )
     assert client.last_sql == ""
 
-    # ClickHouse parser differentials: FROM (tbl) and bare IN tbl must be rejected before ClickHouse
     for bad_sql in (
         "SELECT * FROM (high_scale_batch_publications)",
         "SELECT * FROM (request_facts)",
@@ -574,7 +548,6 @@ def test_console_access_cmcd_alias_masking_and_aliased_predicate_coercion() -> N
     from backend.high_scale.postgres_control import console_access
     from backend.high_scale.query import _rewrite_console_sql_with_canonicals
 
-    # 1. Exact 18-key contract on MASKED_KEYS preserved, while Map redaction covers CMCD_SESSION_ALIAS_KEYS + dotted forms:
     assert len(console_access.MASKED_KEYS) == 18
     assert console_access.MASKED_KEYS == tuple(sorted(SHARED_PII_KEYS))
     columns = [
@@ -591,7 +564,6 @@ def test_console_access_cmcd_alias_masking_and_aliased_predicate_coercion() -> N
     for alias_key in (*sorted(CMCD_SESSION_ALIAS_KEYS), "cmcd.sid", "cmcd.cid", "cmcd.session"):
         assert f"'{alias_key}'" in masked_view_sql, f"Masked Map view DDL missing {alias_key!r}"
 
-    # Verify ConsoleClients._assert_isolated probes cmcd['cmcd_sid'|'cmcd_cid'|'cmcd_session'] & dotted forms too:
     seen_queries: list[str] = []
 
     class _FakeCH:
@@ -619,7 +591,6 @@ def test_console_access_cmcd_alias_masking_and_aliased_predicate_coercion() -> N
     ):
         assert check_expr in req_mask_check, f"_assert_isolated missing {check_expr} check in {req_mask_check}"
 
-    # 2. Aliased predicate coercion on JOIN queries must NOT emit invalid `a.lower(...)` or `a.toFloat64OrZero(...)`:
     rewritten = _rewrite_console_sql_with_canonicals(
         "SELECT a.url, b.status FROM logs AS a JOIN logs AS b ON a.url = b.url WHERE a.edge = true AND a.status >= 200",
         svc_table="`default`.`fla_cv_masked`",
@@ -633,7 +604,6 @@ def test_console_access_cmcd_alias_masking_and_aliased_predicate_coercion() -> N
 
 @pytest.mark.security_regression
 def test_bug_hs_console_cf_pii_01_excludes_materialized_cf_columns_and_redacts_defense_in_depth() -> None:
-    """Exclude MATERIALIZED/ALIAS _cf_* columns in provision_console_access & defend all layers."""
     import re
     from pathlib import Path
 
@@ -643,7 +613,6 @@ def test_bug_hs_console_cf_pii_01_excludes_materialized_cf_columns_and_redacts_d
 
     assert len(console_access.MASKED_KEYS) == 18
 
-    # Parse real request_schema.sql DESCRIBE TABLE shape (15 physical + 76 MATERIALIZED _cf_* columns):
     schema_sql = (Path(__file__).resolve().parents[2] / "backend/high_scale/sql/request_schema.sql").read_text(
         encoding="utf-8"
     )
@@ -702,14 +671,12 @@ def test_bug_hs_console_cf_pii_01_excludes_materialized_cf_columns_and_redacts_d
     assert "`_cf_" not in create_masked_stmt
     assert "_alias_secret" not in create_masked_stmt
 
-    # Defense-in-depth in _redaction: scalar _cf_<pii> and cmcd_<pii> columns are still masked if ever passed:
     keys_sql = ", ".join(f"'{k}'" for k in console_access._MAP_MASKED_KEYS)
     for col_name in ("_cf_cookie_session", "_cf_cid", "_cf_edge_sid", "_cf_oip", "_cf_cmcd_sid", "cmcd_sid"):
         red_expr = console_access._redaction(col_name, "LowCardinality(String)", keys_sql)
         assert red_expr is not None and "[redacted]" in red_expr, f"Expected scalar redaction for {col_name}"
     assert console_access._redaction("_cf_pop", "LowCardinality(String)", keys_sql) is None
 
-    # Defense-in-depth in _assert_isolated: fails closed if DESCRIBE TABLE on masked view reveals any _cf_* column:
     class _LeakyCfViewCH:
         def __init__(self) -> None:
             self.closed = False
@@ -735,7 +702,6 @@ def test_bug_hs_console_cf_pii_01_excludes_materialized_cf_columns_and_redacts_d
         leaky_mgr.client_for("svc_a", masked=True)
     assert leaky_cf.closed is True
 
-    # Defense-in-depth in share_db + query_endpoint: _cf_<pii> keys are classified & redacted:
     for pii_cf in ("_cf_cookie_session", "_cf_cid", "_cf_edge_sid", "_cf_oip", "_cf_cmcd_sid"):
         assert is_saved_view_pii_key(pii_cf) is True, f"Expected {pii_cf} to be classified as PII"
     raw_cf_rows = [
@@ -773,8 +739,6 @@ def test_bug_hs_console_cf_pii_01_excludes_materialized_cf_columns_and_redacts_d
     assert ep_res["data"][0]["custom_fields"] == {}
     assert all(not key.startswith("_cf_") for key in ep_res["data"][0])
 
-    # Defense-in-depth in query.py: direct _cf_* identifiers raise ValueError (400 on /api/query),
-    # while string literals '_cf_cid' and comments -- _cf_cid / /* _cf_cid */ do not trigger _cf_* rejection:
     rec = _RecordingConsoleClient()
     svc = SimpleNamespace(service_id="svc_alpha", client=rec)
     for bad_cf_sql in (
@@ -805,7 +769,6 @@ def test_bug_hs_console_cf_pii_01_excludes_materialized_cf_columns_and_redacts_d
     )[0]
     assert "FROM fla_cv_masked" in comment_rewritten
 
-    # Defense-in-depth in ClickHouseClient.rewrite_publication_fence: word-bounded request_facts check:
     ch_client = ClickHouseClient(
         svcconfig.ClickHouseConfig(host="localhost", port=8123, database="default", user="default", password=""),
         transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"data": []})),
@@ -819,12 +782,10 @@ def test_bug_hs_console_cf_pii_01_excludes_materialized_cf_columns_and_redacts_d
 
 @pytest.mark.security_regression
 def test_catalog_cf_fields_dquote_aliases_and_cte_subquery_rewriting() -> None:
-    """Catalog CF fields, ANSI double-quoted aliases, and CTE/subquery projection & * scoping."""
     from backend.high_scale.query import _rewrite_console_sql_with_canonicals
 
     names = {"request_facts": "hs_test.v_req_m"}
 
-    # 1. Catalog/DuckDB request fields (bot_score, elapsed, ost, etc.) & boolean fields (is_bot, ipv6, etc.):
     q_join = _rewrite_console_sql_with_canonicals(
         "SELECT a.url FROM logs AS a JOIN logs AS b ON a.url = b.url "
         "WHERE a.edge = true AND a.status >= 200 AND a.bot_score > 50 AND a.waf = false AND a.is_bot = true",
@@ -834,7 +795,6 @@ def test_catalog_cf_fields_dquote_aliases_and_cte_subquery_rewriting() -> None:
     assert "toFloat64OrZero(a.custom_fields['bot_score']) > 50" in q_join
     assert "lower(a.custom_fields['is_bot']) IN ('true', '1')" in q_join
 
-    # 2. ANSI double-quoted table aliases and double-quoted column alias masking:
     q_dquote_tbl = _rewrite_console_sql_with_canonicals(
         'SELECT "a".url FROM logs AS "a" WHERE "a".edge = true AND "a".status >= 200',
         svc_table="svc_alpha",
@@ -853,8 +813,6 @@ def test_catalog_cf_fields_dquote_aliases_and_cte_subquery_rewriting() -> None:
     assert "AS \"custom_fields['edge'] = true\"" in q_dquote_col
     assert "WHERE lower(custom_fields['edge']) IN ('true', '1')" in q_dquote_col
 
-    # 3. CTEs & FROM (...) subqueries: standalone custom fields get AS <col> inside CTE/subquery,
-    # and outer consumers only rewrite to custom_fields[...] when inner query projects *!
     q_cte = _rewrite_console_sql_with_canonicals(
         "WITH q AS (SELECT url, status FROM logs WHERE edge = true AND is_ipv6 = true) SELECT url FROM q WHERE status = 200",
         svc_table="svc_alpha",
@@ -887,11 +845,8 @@ def test_catalog_cf_fields_dquote_aliases_and_cte_subquery_rewriting() -> None:
 
 @pytest.mark.security_regression
 def test_admin_console_cf_fence_and_boolean_alias_col_list_parity() -> None:
-    """Admin SQL Console avoids `_cf_*` rewrite and handles aliased bools, CTE/subquery column lists, and !=/."""
     from backend.high_scale.query import _rewrite_console_sql_with_canonicals
 
-    # 1. Admin SQL Console (`tables=None`, `_enable_cf_rewrite_in_tests=True`)
-    # must NOT rewrite q.custom_fields['pop'] -> q.`_cf_pop` or top-level custom_fields['pop'] -> `_cf_pop`:
     captured_queries: list[str] = []
 
     def _ch_handler(req: httpx.Request) -> httpx.Response:
@@ -931,7 +886,6 @@ def test_admin_console_cf_fence_and_boolean_alias_col_list_parity() -> None:
     finally:
         ch_client.close()
 
-    # 2. Aliased boolean custom fields in CTEs/subqueries, explicit CTE/subquery column lists, and != / <> bool ops:
     names = {"request_facts": "hs_test.v_req_m"}
 
     q_bool_cte = _rewrite_console_sql_with_canonicals(
@@ -980,7 +934,6 @@ def test_admin_console_cf_fence_and_boolean_alias_col_list_parity() -> None:
 
 @pytest.mark.security_regression
 def test_console_col_lists_unsafe_fn_guard_and_derived_parity() -> None:
-    """End-to-end query_endpoint CTE/subquery column lists and derived CF coercions."""
     captured_queries: list[str] = []
 
     def _ch_handler(req: httpx.Request) -> httpx.Response:
@@ -1006,7 +959,6 @@ def test_console_col_lists_unsafe_fn_guard_and_derived_parity() -> None:
             (True, console_access.console_tables("svc_alpha", masked=True)),
         ]
 
-        # 1. CTE & FROM/JOIN column-list aliases execute end-to-end across Admin, Analyst Raw, and Analyst Masked:
         col_list_queries = (
             "WITH q(u, st, ed) AS (SELECT url, status, edge FROM logs) SELECT u FROM q WHERE st = 200 AND ed = true ORDER BY u",
             "WITH a(u, st) AS (SELECT url, status FROM logs), b(u2, st2) AS (SELECT u, st FROM a) SELECT u2 FROM b WHERE st2 = 200 ORDER BY u2",
@@ -1029,7 +981,6 @@ def test_console_col_lists_unsafe_fn_guard_and_derived_parity() -> None:
                 assert len(res["data"]) == 1
                 assert len(captured_queries) == 1
 
-        # Genuine forbidden functions and table functions remain 100% blocked:
         for forbidden_sql in (
             "SELECT file('etc/passwd', 'CSV') FROM logs",
             "SELECT * FROM file(a, b)",
@@ -1051,8 +1002,6 @@ def test_console_col_lists_unsafe_fn_guard_and_derived_parity() -> None:
                     tables=None,
                 )
 
-        # 2. Mixed SELECT * + aliases, JOIN with logs, bare column aliases,
-        # chained SELECT * / q1.* into column-list CTEs, IS [NOT] TRUE/FALSE, and reversed literals:
         coercion_cases: list[tuple[str, tuple[str, ...], tuple[str, ...]]] = [
             (
                 "WITH q AS (SELECT *, edge AS b1, status AS st1 FROM logs) SELECT url FROM q WHERE b1 = true AND st1 = 200 ORDER BY url",
@@ -1242,7 +1191,6 @@ def test_sql_console_allowlist_and_chdb_alias_parity() -> None:
 
     from backend.high_scale.postgres_control import console_access
 
-    # 1. Standalone comment-separated unsafe functions must fail directly in _reject_unsafe_functions:
     for comment_sql in (
         "SELECT * FROM file /* c */ ('etc/passwd', 'CSV')",
         "SELECT * FROM url -- line\n('http://169.254.169.254/', 'CSV')",
@@ -1250,8 +1198,6 @@ def test_sql_console_allowlist_and_chdb_alias_parity() -> None:
         with pytest.raises(PermissionError):
             hs_query._reject_unsafe_functions(comment_sql)
 
-    # 2. All allowlist bypasses (TRIM(FROM ...), FROM-first SELECT comma, [LEFT] ARRAY JOIN keyword confusion)
-    # must raise PermissionError in both _reject_unsafe_functions AND query_endpoint across Admin & Masked Analyst:
     captured_queries: list[str] = []
 
     def _ch_handler(req: httpx.Request) -> httpx.Response:
@@ -1297,7 +1243,6 @@ def test_sql_console_allowlist_and_chdb_alias_parity() -> None:
                     )
                 assert captured_queries == []
 
-        # 3. Structural emitted-SQL checks for CTE/table column-list wrapping, shadowed qualifier schemas, and comma-joins:
         for wrap_sql in (
             "WITH q AS (SELECT url, status FROM logs) SELECT t.u FROM q AS t(u, st) WHERE t.st = 200 ORDER BY t.u",
             "WITH q AS (SELECT url, status FROM logs) SELECT t.u FROM q t(u, st) WHERE t.st = 200 ORDER BY t.u",
@@ -1354,7 +1299,6 @@ def test_sql_console_allowlist_and_chdb_alias_parity() -> None:
     finally:
         ch_client.close()
 
-    # 4. Real chdb + duckdb end-to-end differential execution (in-process if installed, else offline uv cache):
     repo_root = str(Path(hs_query.__file__).resolve().parents[2])
     try:
         import chdb as _chdb  # noqa: F401
@@ -1614,7 +1558,6 @@ with tempfile.TemporaryDirectory(prefix="fla_canon_chdb_") as tmpdir:
 
 @pytest.mark.security_regression
 def test_allowlist_collist_between_and_hyphenated_pii() -> None:
-    """Verify comment-separated unsafe functions, custom-field AST rewrites, and real chdb/duckdb SQL guard parity."""
     import os
     import shutil
     import site
@@ -1624,14 +1567,12 @@ def test_allowlist_collist_between_and_hyphenated_pii() -> None:
     from backend.high_scale.archive import ArchiveSourceObject
     from backend.high_scale.postgres_control import console_access
 
-    # 1. Exact 18-key MASKED_KEYS contract preserved while _redaction canonicalizes hyphenated/mixed-case keys:
     assert len(console_access.MASKED_KEYS) == 18
     keys_sql = ", ".join(f"'{k}'" for k in console_access._MAP_MASKED_KEYS)
     assert console_access._redaction("_cf_cookie-session", "LowCardinality(String)", keys_sql) is not None
     assert console_access._redaction("_cf_origin-ip", "LowCardinality(String)", keys_sql) is not None
     assert console_access._redaction("_cf_CMCD-Session", "LowCardinality(String)", keys_sql) is not None
 
-    # 2. decode_source_object routes case-insensitive cmcd- / cmcd_ / cmcd. keys to cmcd (not custom_fields):
     src_obj = ArchiveSourceObject(
         service_id="svc_alpha",
         domain="request",
@@ -1659,7 +1600,6 @@ def test_allowlist_collist_between_and_hyphenated_pii() -> None:
     assert "cmcd-sid" not in ev0["custom_fields"]
     assert ev0["custom_fields"]["cookie-session"] == "ck-1"
 
-    # 3. Allowlist bypasses MUST fail in _reject_unsafe_functions & query_endpoint:
     captured_queries: list[str] = []
 
     def _ch_handler(req: httpx.Request) -> httpx.Response:
@@ -1706,7 +1646,6 @@ def test_allowlist_collist_between_and_hyphenated_pii() -> None:
                     )
                 assert captured_queries == []
 
-        # 4. Explicit column-list aliases over SELECT * demote raw fact domains:
         for demote_sql, forbidden_frag in (
             ("WITH q AS (SELECT * FROM logs) SELECT t.status FROM q AS t(s, b, p, status)", "custom_fields"),
             ("SELECT t.ip FROM (SELECT * FROM logs) AS t(ip, b)", "client_ip"),
@@ -1728,8 +1667,6 @@ def test_allowlist_collist_between_and_hyphenated_pii() -> None:
     finally:
         ch_client.close()
 
-    # 5. Real chdb + duckdb execution across custom-field and AST guards
-    # (in-process if installed, else offline uv cache when available):
     repo_root = str(Path(hs_query.__file__).resolve().parents[2])
     try:
         import chdb as _chdb  # noqa: F401
@@ -1952,7 +1889,6 @@ with tempfile.TemporaryDirectory(prefix="fla_array_chdb_") as tmpdir:
 
 @pytest.mark.security_regression
 def test_canonical_pii_numeric_predicates_and_as_clause_guards() -> None:
-    """Verify CTE/subquery AST gating, custom-field masking, and real chdb/duckdb query parity."""
     import os
     import shutil
     import site
@@ -1963,7 +1899,6 @@ def test_canonical_pii_numeric_predicates_and_as_clause_guards() -> None:
     from backend.core.sql_validator import SQLValidationError, validate_user_sql
     from backend.high_scale.postgres_control import console_access
 
-    # (a) Preserve exact 18-key MASKED_KEYS == SHARED_PII_KEYS invariant while canonicalizing segment/bracket/header PII:
     assert len(console_access.MASKED_KEYS) == 18
     assert len(SHARED_PII_KEYS) == 18
     assert set(console_access.MASKED_KEYS) == set(SHARED_PII_KEYS)
@@ -2023,8 +1958,6 @@ def test_canonical_pii_numeric_predicates_and_as_clause_guards() -> None:
     ):
         assert iso_frag in req_iso_sql, f"_assert_isolated missing {iso_frag}"
 
-    # (b) validate_user_sql & _reject_unsafe_functions block AS-clause-keyword & FROM stray-token/ON desyncs
-    # while keeping AS select WHERE, AS union WHERE/ON, TABLESAMPLE, and SAMPLE ... OFFSET green:
     disallowed_from_sqls = (
         "FROM logs as SELECT 1, logs sleepEachRow(line_ordinal)",
         "SELECT * FROM logs as WHERE 1, logs sleepEachRow(line_ordinal)",
@@ -2048,7 +1981,6 @@ def test_canonical_pii_numeric_predicates_and_as_clause_guards() -> None:
         res_v = validate_user_sql(allowed_sql, allowed_tables=frozenset({"logs"}))
         assert res_v.parse_tree is not None
 
-    # (c) Direct rewriter + post-query Authorization/cookie/nested-IP masking checks:
     rewritten_between, _ = hs_query._rewrite_console_sql_with_canonicals(
         "SELECT url FROM logs WHERE (bytes) BETWEEN (100) AND (500) AND origin_time_ms BETWEEN (-20.5) AND (-5.0) "
         "AND bytes = +100 AND bytes = 1e2 AND origin_time_ms > -.5 AND bytes = 50 + 50 AND origin_time_ms <= -10 * 2",
@@ -2121,7 +2053,6 @@ def test_canonical_pii_numeric_predicates_and_as_clause_guards() -> None:
     finally:
         mock_ch.close()
 
-    # Real chdb + duckdb execution (in-process if installed, else offline uv cache when available):
     repo_root = str(Path(hs_query.__file__).resolve().parents[2])
     try:
         import chdb as _chdb  # noqa: F401
@@ -2416,7 +2347,6 @@ def test_sql_dos_array_join_on_star_in_pii_and_numeric_parity() -> None:
     from backend.core.sql_validator import SQLValidationError, validate_user_sql
     from backend.high_scale.postgres_control import console_access
 
-    # 1. Exact 18-key MASKED_KEYS == SHARED_PII_KEYS contract + expanded PII canonicalization in console_access.py:
     assert len(console_access.MASKED_KEYS) == 18
     assert len(SHARED_PII_KEYS) == 18
     assert set(console_access.MASKED_KEYS) == set(SHARED_PII_KEYS)
@@ -2478,7 +2408,6 @@ def test_sql_dos_array_join_on_star_in_pii_and_numeric_parity() -> None:
         assert not console_access._is_console_pii_identifier(safe_ident), f"console_access FP {safe_ident!r}"
         assert hs_query._classify_console_pii_key(safe_ident) is None, f"query.py FP {safe_ident!r}"
 
-    # 2. CRITICAL cross-tenant / arbitrary-table bypasses blocked directly in validate_user_sql:
     direct_validator_attacks = (
         "SELECT * FROM logs ARRAY JOIN [1] AS x JOIN secret_other_tenant ON 1=1",
         "SELECT * FROM logs ARRAY JOIN [1] AS x LEFT JOIN secret_other_tenant ON 1=1",
@@ -2505,7 +2434,6 @@ def test_sql_dos_array_join_on_star_in_pii_and_numeric_parity() -> None:
         with pytest.raises(SQLValidationError):
             validate_user_sql(atk_sql, allowed_tables=frozenset({"logs"}))
 
-    # 3. Direct rewriter defense-in-depth in query.py for TRIM/OVERLAY/POSITION bare IN, ARRAY JOIN, PASTE JOIN, PREWHERE, * EXCEPT (...):
     for bad_in_sql in (
         "SELECT trim(CASE WHEN 1 GLOBAL IN system.numbers THEN 'a' ELSE 'b' END) FROM logs",
         "SELECT overlay(CASE WHEN 1 IN system.numbers THEN 'a' ELSE 'b' END PLACING 'x' FROM 1) FROM logs",
@@ -2569,7 +2497,6 @@ def test_sql_dos_array_join_on_star_in_pii_and_numeric_parity() -> None:
     )[0]
     assert rw_alias_except == "SELECT l.client_ip, l.* EXCEPT (status) FROM request_facts AS l", rw_alias_except
 
-    # 4. Algorithmic DoS elimination (depth limit + O(N) paren match + O(1) AS-run parity) in BOTH sql_validator.py and query.py:
     deep_parens = "(" * 500 + "1" + ")" * 500
     deep_select = f"SELECT {deep_parens} FROM logs"
     deep_wrapped = "(" * 500 + "SELECT 1 FROM logs" + ")" * 500
@@ -2616,7 +2543,6 @@ def test_sql_dos_array_join_on_star_in_pii_and_numeric_parity() -> None:
     rw_as_ms = (time.perf_counter() - t0) * 1000.0
     assert rw_as_ms < _as_budget_ms, f"_rewrite_console_sql AS-chain took {rw_as_ms:.1f}ms"
 
-    # 5. Post-processing PII masking in query.py: qualified arrayElement(r.custom_fields, ...), list/tuple parent propagation, int/float scalars:
     assert hs_query._classify_console_pii_key("arrayElement(r.custom_fields, 'authorization')") == "session"
     assert hs_query._classify_console_pii_key("arrayElement(r.custom_fields, 'clientIP')") == "ip"
     masked_rows = hs_query._mask_nested_extra_pii(
@@ -2647,7 +2573,6 @@ def test_sql_dos_array_join_on_star_in_pii_and_numeric_parity() -> None:
     assert m0["custom_fields"]["cache-status"] == "HIT"
     assert m0["cache-status"] == "HIT"
 
-    # 6. Numeric predicate coercion in query.py: IN/NOT IN, %, CAST, CASE, arithmetic LHS, reversed BETWEEN, NULL-safe comparisons:
     rw_num = hs_query._rewrite_console_sql_with_canonicals(
         "SELECT url FROM logs WHERE bot_score IN (10, 7) AND (bot_score) NOT IN (-1, +2) "
         "AND bot_score = 25 % 15 AND bot_score + 1 = 11 AND 5 BETWEEN bot_score AND 10 "
@@ -2663,7 +2588,6 @@ def test_sql_dos_array_join_on_star_in_pii_and_numeric_parity() -> None:
     assert "toFloat64OrNull(nullIf(custom_fields['bot_score'], '')) = CAST(10 AS DOUBLE)" in rw_num, rw_num
     assert "toFloat64OrNull(nullIf(custom_fields['bot_score'], '')) = CASE WHEN" in rw_num, rw_num
 
-    # 7. Real chdb + duckdb execution for all 29 PII keys, valid ClickHouse syntax, and numeric differential parity:
     repo_root = str(Path(hs_query.__file__).resolve().parents[2])
     try:
         import chdb as _chdb  # noqa: F401
@@ -3032,7 +2956,6 @@ print("CHDB_IN_TABLE_PARITY_OK")
 
 @pytest.mark.security_regression
 def test_in_table_bypass_dos_and_pii_3way_parity() -> None:
-    """ClickHouse IN (tbl)/in(x,tbl) & position() bypasses, quadratic DoS vectors, and PII 3-way parity."""
     import os
     import shutil
     import site
@@ -3044,7 +2967,6 @@ def test_in_table_bypass_dos_and_pii_3way_parity() -> None:
     from backend.core.sql_validator import SQLValidationError, validate_user_sql
     from backend.high_scale.postgres_control import console_access
 
-    # ── 1. IN (<table_ident>), in(x, <table_ident>), ClickHouse *In functions, and position() defense-in-depth ──
     validator_in_attacks = (
         "SELECT url FROM logs WHERE 'TENANT_B_SECRET_VAL' IN (tenant_b_secrets)",
         "SELECT url FROM logs WHERE in('TENANT_B_SECRET_VAL', tenant_b_secrets)",
@@ -3097,7 +3019,6 @@ def test_in_table_bypass_dos_and_pii_3way_parity() -> None:
         with pytest.raises(SQLValidationError, match=r".+"):
             validate_user_sql(atk_sql, allowed_tables=frozenset({"logs"}))
 
-    # system.* blocked EVEN when allowed_tables=None:
     for sys_atk in (
         "SELECT url FROM logs WHERE 0 IN (system.one)",
         "SELECT url FROM logs WHERE 0 IN ((`system`.`one`))",
@@ -3106,7 +3027,6 @@ def test_in_table_bypass_dos_and_pii_3way_parity() -> None:
         with pytest.raises(SQLValidationError):
             validate_user_sql(sys_atk, allowed_tables=None)
 
-    # Direct query.py defense-in-depth (_reject_unsafe_functions AND _rewrite_console_sql):
     for fn_atk in (
         "SELECT url FROM logs WHERE in('TENANT_B_SECRET_VAL', tenant_b_secrets)",
         "SELECT url FROM logs WHERE NOT in('TENANT_B_SECRET_VAL', tenant_b_secrets)",
@@ -3138,7 +3058,6 @@ def test_in_table_bypass_dos_and_pii_3way_parity() -> None:
                 names={"request_facts": "request_facts"},
             )[0]
 
-    # Legitimate IN & POSITION queries MUST still pass:
     for benign_sql in (
         "SELECT url FROM logs WHERE url IN ('/a', '/b')",
         "SELECT url FROM logs WHERE status IN (200, 404)",
@@ -3154,7 +3073,6 @@ def test_in_table_bypass_dos_and_pii_3way_parity() -> None:
             benign_sql, svc_table="request_facts", names={"request_facts": "request_facts"}
         )[0]
 
-    # ── 2. ALL 3 Quadratic CPU DoS Vectors (~60 KiB) MUST stay linear (< 1000 ms, CI-safe) ──
     def _best_ms(fn: Any) -> float:
         best = float("inf")
         for _ in range(3):
@@ -3165,7 +3083,6 @@ def test_in_table_bypass_dos_and_pii_3way_parity() -> None:
                 best = elapsed
         return best
 
-    # 2a: _qual_re dotted-chain regex backtracking in query.py
     dos_2a = "SELECT " + "a." * 28000 + "x FROM logs WHERE edge = true"
     assert len(dos_2a.encode("utf-8")) <= 64 * 1024
     val_2a_ms = _best_ms(lambda: validate_user_sql(dos_2a, allowed_tables=frozenset({"logs"})))
@@ -3182,7 +3099,6 @@ def test_in_table_bypass_dos_and_pii_3way_parity() -> None:
     assert elapsed_2a_ms < 1000.0, f"DoS 2a (_qual_re) took {elapsed_2a_ms:.1f}ms"
     assert "lower(custom_fields['edge']) IN ('true', '1')" in rw_2a_box[-1]
 
-    # 2b: Unclosed CASE in _parse_numeric_case_sp in query.py
     dos_2b = "SELECT status FROM logs WHERE " + ", ".join(["CASE"] * 10000)
     assert len(dos_2b.encode("utf-8")) <= 64 * 1024
     val_2b_ms = _best_ms(lambda: validate_user_sql(dos_2b, allowed_tables=frozenset({"logs"})))
@@ -3194,7 +3110,6 @@ def test_in_table_bypass_dos_and_pii_3way_parity() -> None:
     )
     assert elapsed_2b_ms < 1000.0, f"DoS 2b (_parse_numeric_case_sp) took {elapsed_2b_ms:.1f}ms"
 
-    # 2c: Unclosed CASE in _has_matching_case_when_end_ahead (sql_validator.py) & _has_matching_case_when_end_lex (query.py)
     dos_2c_1 = "SELECT " + ", ".join(["CASE FROM AS x"] * 3800) + " FROM logs"
     dos_2c_2 = "SELECT 1 FROM logs" + " JOIN logs ON CASE JOIN logs ON 1=1" * 1750
     for label, dos_sql in (("2c_case_from_as", dos_2c_1), ("2c_join_on_case", dos_2c_2)):
@@ -3220,7 +3135,6 @@ def test_in_table_bypass_dos_and_pii_3way_parity() -> None:
         rw_ms = _best_ms(_run_rw)
         assert rw_ms < 1000.0, f"DoS {label} _rewrite_console_sql took {rw_ms:.1f}ms"
 
-    # ── 3. High-Scale PII Canonicalization & 18-key / prefix invariants + real chdb 3-way parity ──
     assert len(console_access.MASKED_KEYS) == 18
     assert len(SHARED_PII_KEYS) == 18
     assert set(console_access.MASKED_KEYS) == set(SHARED_PII_KEYS)
@@ -3239,7 +3153,6 @@ def test_in_table_bypass_dos_and_pii_3way_parity() -> None:
         assert not console_access._is_console_pii_identifier(safe_k), f"console_access FP on {safe_k!r}"
         assert hs_query._classify_console_pii_key(safe_k) is None, f"query.py FP on {safe_k!r}"
 
-    # Real chdb verification (3-way parity + replaceAll/mapValues + end-to-end IN bypass blocking):
     repo_root = str(Path(hs_query.__file__).resolve().parents[2])
     try:
         import chdb as _chdb  # noqa: F401
@@ -3293,7 +3206,6 @@ def test_in_table_bypass_dos_and_pii_3way_parity() -> None:
 
 
 _SQL_VIEW_QUOTED_PII_KEYS_B: tuple[str, ...] = (
-    # 3a: RE2 vs Python whitespace (leading, trailing, and separator)
     "foo\x0bclient_ip",
     "foo\u00a0client_ip",
     "foo\u200bclient_ip",
@@ -3306,7 +3218,6 @@ _SQL_VIEW_QUOTED_PII_KEYS_B: tuple[str, ...] = (
     "foo\u1680cookie",
     "foo\u205fsession_id",
     "foo\x85client_ip",
-    # 3b: Unicode lower() & I-dot / combining-dot / Kelvin sign
     "cl\u0130ent_ip",
     "client_\u0130p",
     "author\u0130zation",
@@ -3316,13 +3227,11 @@ _SQL_VIEW_QUOTED_PII_KEYS_B: tuple[str, ...] = (
     "api_\u212aey",
     "client_i\u0307p",
     "cl%C4%B0ent_ip",
-    # 3c: Bracket-index stripping
     "foo.clie[0]nt_ip",
     "foo.c[0]id",
     "clie[0]nt_ip",
     "foo.auth[0]orization",
     "foo.clie['0']nt_ip",
-    # 3d: HTTPIp1/CFIp1/REQIp1/RESPIp1/HTTPIp2 camelCase + CFConnectingIPv6 preserved
     "HTTPIp1",
     "CFIp1",
     "REQIp1",
@@ -3333,7 +3242,6 @@ _SQL_VIEW_QUOTED_PII_KEYS_B: tuple[str, ...] = (
     "CFConnectingIPv6",
     "HTTPIPv6",
     "CLIENTIPv6",
-    # 3e: New prefixes (raw_, orig_, original_) and new PII keys
     "raw_client_ip",
     "orig_ip",
     "original_cookie",
@@ -3601,10 +3509,8 @@ print("CHDB_IN_ALIAS_PARITY_OK")
 
 @pytest.mark.security_regression
 def test_in_alias_with_expr_cte_and_parser_parity() -> None:
-    """IN (<tbl> AS alias), WITH <tbl> AS <alias>, 4-part table ref, and _is_prefix_in_call_sig parity."""
     from backend.core.sql_validator import SQLValidationError, validate_user_sql
 
-    # 1a: IN (<table_ref> AS <alias>) and nested parenthesized aliases:
     in_alias_attacks = (
         "SELECT url FROM logs WHERE 'TENANT_B_SECRET_847291' IN (secret_tenant_b AS s)",
         "SELECT url FROM logs WHERE 'TENANT_B_SECRET_847291' IN ((secret_tenant_b) AS s)",
@@ -3626,7 +3532,6 @@ def test_in_alias_with_expr_cte_and_parser_parity() -> None:
         with pytest.raises(SQLValidationError):
             validate_user_sql(atk, allowed_tables=frozenset({"logs"}))
 
-    # system.* with AS alias blocked EVEN when allowed_tables=None:
     for sys_atk in (
         "SELECT 0 IN (system.one AS s) FROM logs",
         "SELECT 0 IN ((system.one) AS s) FROM logs",
@@ -3636,7 +3541,6 @@ def test_in_alias_with_expr_cte_and_parser_parity() -> None:
         with pytest.raises(SQLValidationError):
             validate_user_sql(sys_atk, allowed_tables=None)
 
-    # Rewriter defense-in-depth blocks ALL IN (<tbl> AS alias), including masked-view bypasses:
     for rw_atk in (
         *in_alias_attacks,
         "SELECT url FROM logs WHERE 'x' IN (request_facts AS rf)",
@@ -3652,7 +3556,6 @@ def test_in_alias_with_expr_cte_and_parser_parity() -> None:
                 names={"request_facts": "fla_cv_svc_m_request_facts"},
             )[0]
 
-    # 1b: ClickHouse WITH <table_ref> AS <allowed_or_alias> bypasses:
     with_expr_attacks = (
         "WITH secret_tenant_b AS logs SELECT url FROM logs WHERE 'TENANT_B_SECRET_847291' IN (logs)",
         "WITH (secret_tenant_b) AS logs SELECT url FROM logs WHERE 'TENANT_B_SECRET_847291' IN (logs)",
@@ -3676,7 +3579,6 @@ def test_in_alias_with_expr_cte_and_parser_parity() -> None:
                 names={"request_facts": "fla_cv_svc_m_request_facts"},
             )[0]
 
-    # system.* inside WITH expression CTE blocked EVEN when allowed_tables=None:
     for sys_with_atk in (
         "WITH system.one AS logs SELECT 0 IN (logs) FROM logs",
         "WITH (system.one AS s) AS x SELECT 0 IN (x) FROM logs",
@@ -3684,7 +3586,6 @@ def test_in_alias_with_expr_cte_and_parser_parity() -> None:
         with pytest.raises(SQLValidationError):
             validate_user_sql(sys_with_atk, allowed_tables=None)
 
-    # Masked-view bypass via WITH request_facts AS ... blocked in rewriter:
     for mv_with_atk in (
         "WITH request_facts AS logs SELECT url FROM logs WHERE 'x' IN (logs)",
         "WITH request_facts AS x SELECT url FROM logs WHERE 'x' IN (x AS y)",
@@ -3697,7 +3598,6 @@ def test_in_alias_with_expr_cte_and_parser_parity() -> None:
                 names={"request_facts": "fla_cv_svc_m_request_facts"},
             )[0]
 
-    # Benign ClickHouse expression CTEs still pass:
     for benign_with in (
         "WITH 1 + 1 AS two SELECT two, url FROM logs",
         "WITH url AS u SELECT u FROM logs",
@@ -3707,7 +3607,6 @@ def test_in_alias_with_expr_cte_and_parser_parity() -> None:
             benign_with, svc_table="request_facts", names={"request_facts": "fla_cv_svc_m_request_facts"}
         )[0]
 
-    # 1c: 4+-part table identifier rejected + _is_prefix_in_call_sig parity:
     for four_part_sql in (
         "SELECT * FROM main.default.system.logs",
         "SELECT * FROM a.b.c.d",
@@ -3736,7 +3635,6 @@ def test_in_alias_with_expr_cte_and_parser_parity() -> None:
         with pytest.raises(SQLValidationError):
             validate_user_sql(p_sql, allowed_tables=frozenset({"logs"}))
 
-    # Non-prefix (status) in (200, 404) remains False:
     benign_in_sql = "SELECT url FROM logs WHERE (status) in (200, 404)"
     benign_sig = [
         (m.lastgroup or "OTHER", m.group(0), m.start())
@@ -3749,7 +3647,6 @@ def test_in_alias_with_expr_cte_and_parser_parity() -> None:
 
 @pytest.mark.security_regression
 def test_linear_time_dos_and_recursion_safety() -> None:
-    """5 CPU DoS vectors (< 250 ms) and 3+ RecursionError crash vectors."""
     import time
 
     from backend.core.sql_validator import SQLValidationError, validate_user_sql
@@ -3759,7 +3656,6 @@ def test_linear_time_dos_and_recursion_safety() -> None:
         fn()
         return (time.perf_counter() - t0) * 1000.0
 
-    # 2a: Derived boolean column loop + subquery_placeholders loop:
     n_cols = 800
     dos_2a_bool = (
         "WITH c AS (SELECT "
@@ -3792,7 +3688,6 @@ def test_linear_time_dos_and_recursion_safety() -> None:
     )
     assert ms_2a_subq < 1500.0, f"DoS 2a subquery_placeholders loop took {ms_2a_subq:.1f}ms"
 
-    # 2b: position(... IN ...) O(N^2) frame rescan:
     for label, dos_2b in (
         ("pos_in_paren", "SELECT position(a" + " IN (1)" * 4000 + ") FROM logs"),
         ("pos_in_bare", "SELECT position(1" + " IN 1" * 4000 + ") FROM logs"),
@@ -3818,7 +3713,6 @@ def test_linear_time_dos_and_recursion_safety() -> None:
         assert val_ms < 1500.0, f"DoS 2b ({label}) validate_user_sql took {val_ms:.1f}ms"
         assert rw_ms < 1500.0, f"DoS 2b ({label}) _rewrite_console_sql took {rw_ms:.1f}ms"
 
-    # 2c: Consecutive JOIN-modifier lookahead O(N^2) across all 3 sites:
     for label, dos_2c in (
         ("any_join", "SELECT 1 FROM logs " + "ANY " * 15000 + "JOIN logs ON 1=1"),
         ("left_no_join", "SELECT 1 FROM logs " + "LEFT " * 12000),
@@ -3853,7 +3747,6 @@ def test_linear_time_dos_and_recursion_safety() -> None:
         assert f_ms < 1500.0, f"DoS 2c ({label}) _reject_unsafe_functions took {f_ms:.1f}ms"
         assert r_ms < 1500.0, f"DoS 2c ({label}) _rewrite_console_sql took {r_ms:.1f}ms"
 
-    # 2d: Nested-paren arithmetic re-parse & inner slice O(D * N):
     dos_2d = "SELECT status, " + "(" * 60 + "1+" * 20000 + "1" + ")" * 60 + " FROM logs"
     assert len(dos_2d.encode("utf-8")) <= 64 * 1024
     val_2d_ms = _run_timed_ms(lambda: validate_user_sql(dos_2d, allowed_tables=frozenset({"logs"})))
@@ -3865,7 +3758,6 @@ def test_linear_time_dos_and_recursion_safety() -> None:
     assert val_2d_ms < 1500.0, f"DoS 2d validate_user_sql took {val_2d_ms:.1f}ms"
     assert rw_2d_ms < 1500.0, f"DoS 2d _rewrite_console_sql took {rw_2d_ms:.1f}ms"
 
-    # 2e: Unhandled RecursionError crashes (AND chain, "! " chain, "!" chain, AND AS AND chain):
     for label, rec_sql in (
         ("and_chain", "SELECT 1 FROM logs JOIN logs ON a" + " AND" * 1500 + " WHERE 1=1"),
         ("bang_space_chain", "SELECT 1 FROM logs JOIN logs ON 1 " + "! " * 1500 + "WHERE 1=1"),
@@ -3896,7 +3788,6 @@ def test_linear_time_dos_and_recursion_safety() -> None:
 
 @pytest.mark.security_regression
 def test_pii_3way_parity_and_live_chdb() -> None:
-    """100% 3-way PII parity (console_access == query == live chdb) + live chdb SQL bypass checks."""
     import os
     import shutil
     import site
@@ -3906,11 +3797,9 @@ def test_pii_3way_parity_and_live_chdb() -> None:
     from backend.core.share_db import SHARED_PII_KEYS
     from backend.high_scale.postgres_control import console_access
 
-    # Exact 18-key contract strictly preserved:
     assert len(console_access.MASKED_KEYS) == 18
     assert len(SHARED_PII_KEYS) == 18
     assert set(console_access.MASKED_KEYS) == set(SHARED_PII_KEYS)
-    # Exact key-set parity between console_access and query:
     assert set(console_access._MAP_MASKED_KEYS) == (
         hs_query._CONSOLE_EXTRA_IP_PII_KEYS | hs_query._CONSOLE_EXTRA_SESSION_PII_KEYS
     )
@@ -3930,7 +3819,6 @@ def test_pii_3way_parity_and_live_chdb() -> None:
         assert not console_access._is_console_pii_identifier(safe_k), f"console_access FP on {safe_k!r}"
         assert hs_query._classify_console_pii_key(safe_k) is None, f"query.py FP on {safe_k!r}"
 
-    # Live chdb verification (3-way PII parity across 51 PII + 21 benign keys + end-to-end 1a/1b/1c SQL bypasses):
     repo_root = str(Path(hs_query.__file__).resolve().parents[2])
     try:
         import chdb as _chdb  # noqa: F401
@@ -3984,7 +3872,6 @@ def test_pii_3way_parity_and_live_chdb() -> None:
 
 
 _SQL_VIEW_QUOTED_PII_KEYS_C: tuple[str, ...] = (
-    # 4a: Invalid UTF-8 after decodeURLComponent
     "%FFclient_ip",
     "client_ip%FF",
     "clie%FFnt_ip",
@@ -3995,13 +3882,11 @@ _SQL_VIEW_QUOTED_PII_KEYS_C: tuple[str, ...] = (
     "%FFclie[0]nt_ip",
     "%FFraw_client_ip",
     "%25FFcookie",
-    # 4b: Uppercase U+0130 / U+212A folding before camelCase / IPv[46] splitting
     "HTTP\u0130p1",
     "HTTP\u0130Pv6",
     "Raw\u0130p",
     "HTTP%C4%B0p1",
     "ap\u0130\u212aey",
-    # 4c: Multi-level & quote-bearing bracket stripping (+ inner-bracket PII preserved)
     "clie['a\"b']nt_ip",
     "clie[a'b]nt_ip",
     "foo.clie[[0]]nt_ip",
@@ -4009,7 +3894,6 @@ _SQL_VIEW_QUOTED_PII_KEYS_C: tuple[str, ...] = (
     "foo.auth[[0]]orization",
     "foo.clie[[[0]]]nt_ip",
     "a[client_ip]",
-    # 4d: nw_first affix parity across all 3 engines
     "f-i-l-t-e-r_session_id",
     "f-i-l-t-e-r_client_ip",
     "x-f-i-l-t-e-r_client_ip",
@@ -4017,7 +3901,6 @@ _SQL_VIEW_QUOTED_PII_KEYS_C: tuple[str, ...] = (
     "f.i.l.t.e.r_client_ip",
     "a[f-i-l-t-e-r_client_ip]",
     "f-i-l-t-e-r_cookie",
-    # 4e: Invisible format separators & C0 controls
     "foo\u2060cookie",
     "foo\u180ecookie",
     "foo\u200ccookie",
@@ -4301,7 +4184,6 @@ print("CHDB_NESTED_CTE_PARITY_OK")
 
 @pytest.mark.security_regression
 def test_nested_with_expr_cte_linear_time_dos() -> None:
-    """O(2^D) CPU DoS in nested WITH (<subquery>) AS aK fixed to linear time (< 25 ms)."""
     import time
 
     from backend.core.sql_validator import SQLValidationError, validate_user_sql
@@ -4334,7 +4216,6 @@ def test_nested_with_expr_cte_linear_time_dos() -> None:
                 f"Nested WITH depth={depth} (from_logs={tail_from_logs}) validate took {val_ms:.1f}ms"
             )
 
-    # Clause-opener + AS chain stays linear with zero RecursionError:
     clause_as_dos = "SELECT 1 FROM logs " + "PREWHERE " * 3000 + "AS " * 3000
     assert len(clause_as_dos.encode("utf-8")) <= 64 * 1024
     for label, fn in (
@@ -4357,10 +4238,8 @@ def test_nested_with_expr_cte_linear_time_dos() -> None:
 
 @pytest.mark.security_regression
 def test_unary_plus_union_with_abort_and_prefix_in() -> None:
-    """Unary +, PREWHERE/HAVING/QUALIFY AS as, UNION WITH, WITH abort, parity, prefix in()."""
     from backend.core.sql_validator import SQLValidationError, validate_user_sql
 
-    # Finding 2: Unary + (and interleaved parens / AS) on IN (...) RHS & WITH +tbl AS alias:
     unary_plus_attacks = (
         "SELECT url FROM logs WHERE 'TENANT_B_SECRET_847291' IN (+secret_tenant_b)",
         "SELECT url FROM logs WHERE 'TENANT_B_SECRET_847291' IN (++secret_tenant_b)",
@@ -4385,7 +4264,6 @@ def test_unary_plus_union_with_abort_and_prefix_in() -> None:
                 atk, svc_table="request_facts", names={"request_facts": "fla_cv_svc_m_request_facts"}
             )[0]
 
-    # +system.one blocked even when allowed_tables=None; +request_facts blocked in rewriter:
     for sys_plus in (
         "SELECT 0 IN (+system.one) AS hit FROM logs",
         "SELECT 0 IN (++(system.one AS s)) AS hit FROM logs",
@@ -4425,7 +4303,6 @@ def test_unary_plus_union_with_abort_and_prefix_in() -> None:
                 atk, svc_table="request_facts", names={"request_facts": "fla_cv_svc_m_request_facts"}
             )[0]
 
-    # Finding 3a: Unparenthesized UNION/INTERSECT/EXCEPT branch-leading WITH:
     union_with_attacks = (
         "SELECT url FROM logs UNION ALL WITH secret_tenant_b AS logs SELECT url FROM logs WHERE 'TENANT_B_SECRET_847291' IN (logs)",
         "SELECT url FROM logs UNION DISTINCT WITH secret_tenant_b AS logs SELECT url FROM logs WHERE 'TENANT_B_SECRET_847291' IN (logs)",
@@ -4449,14 +4326,12 @@ def test_unary_plus_union_with_abort_and_prefix_in() -> None:
             allowed_tables=None,
         )
 
-    # Branch-local CTE does NOT leak into subsequent UNION branches:
     with pytest.raises(SQLValidationError):
         validate_user_sql(
             "SELECT url FROM logs UNION ALL WITH c AS (SELECT url FROM logs) SELECT url FROM c UNION ALL SELECT url FROM c",
             allowed_tables=frozenset({"logs"}),
         )
 
-    # Valid ClickHouse standard CTE in UNION ALL is allowed in BOTH validator and rewriter:
     for ok_union_with in (
         "SELECT url FROM logs UNION ALL WITH c AS (SELECT url FROM logs) SELECT url FROM c",
         "SELECT url FROM logs UNION ALL WITH c AS (SELECT url FROM logs) SELECT url FROM c UNION ALL SELECT url FROM logs",
@@ -4467,7 +4342,6 @@ def test_unary_plus_union_with_abort_and_prefix_in() -> None:
         )[0]
         assert "fla_cv_svc_m_request_facts" in rw_ok and "FROM c" in rw_ok
 
-    # Finding 3b: _SUBQUERY_HEAD_KEYWORDS / _with_subq_heads early-abort + fail-closed malformed WITH:
     with_abort_attacks = (
         "WITH 1 AS values, values + 1 AS d, secret_tenant_b AS logs SELECT url FROM logs WHERE 'TENANT_B_SECRET_847291' IN (logs)",
         "WITH 1 AS values, values AS a, secret_tenant_b AS logs SELECT url FROM logs WHERE 'TENANT_B_SECRET_847291' IN (logs)",
@@ -4490,7 +4364,6 @@ def test_unary_plus_union_with_abort_and_prefix_in() -> None:
     with pytest.raises(SQLValidationError):
         validate_user_sql("WITH 1 AS values, values AS a, system.one AS logs SELECT url FROM logs", allowed_tables=None)
 
-    # Benign keyword-aliased expression CTEs still pass cleanly:
     for benign_kw_with in (
         "WITH 1 AS values, values AS a SELECT a, url FROM logs",
         "WITH 1 AS with, with AS a SELECT a, url FROM logs",
@@ -4501,7 +4374,6 @@ def test_unary_plus_union_with_abort_and_prefix_in() -> None:
             benign_kw_with, svc_table="request_facts", names={"request_facts": "fla_cv_svc_m_request_facts"}
         )[0]
 
-    # Finding 3c: query.py defense-in-depth parity on WITH expression CTEs (pg_ prefix & non-main 3-part catalog):
     for parity_atk in (
         "WITH pg_shadow AS u SELECT url FROM logs",
         "WITH +pg_shadow AS u SELECT url FROM logs",
@@ -4515,7 +4387,6 @@ def test_unary_plus_union_with_abort_and_prefix_in() -> None:
                 parity_atk, svc_table="request_facts", names={"request_facts": "fla_cv_svc_m_request_facts"}
             )[0]
 
-    # Finding 3d: Prefix in(...) call after WITH FILL STEP / TO and FETCH NEXT / FIRST:
     prefix_in_cte_cases = (
         "SELECT url FROM logs ORDER BY url WITH FILL STEP in('TENANT_B_SECRET_847291', secret_tenant_b)",
         "SELECT url FROM logs ORDER BY status WITH FILL TO in('TENANT_B_SECRET_847291', secret_tenant_b)",
@@ -4542,7 +4413,6 @@ def test_unary_plus_union_with_abort_and_prefix_in() -> None:
 
 @pytest.mark.security_regression
 def test_cte_and_union_pii_3way_parity_and_live_chdb() -> None:
-    """100% 3-way PII parity + live chdb (analyzer=0 and 1) SQL & PII verification."""
     import os
     import shutil
     import site
@@ -4552,7 +4422,6 @@ def test_cte_and_union_pii_3way_parity_and_live_chdb() -> None:
     from backend.core.share_db import SHARED_PII_KEYS
     from backend.high_scale.postgres_control import console_access
 
-    # Exact 18-key invariant strictly preserved:
     assert len(console_access.MASKED_KEYS) == 18
     assert len(SHARED_PII_KEYS) == 18
     assert set(console_access.MASKED_KEYS) == set(SHARED_PII_KEYS)
@@ -4571,7 +4440,6 @@ def test_cte_and_union_pii_3way_parity_and_live_chdb() -> None:
         assert not console_access._is_console_pii_identifier(safe_k), f"console_access FP on {safe_k!r}"
         assert hs_query._classify_console_pii_key(safe_k) is None, f"query.py FP on {safe_k!r}"
 
-    # Live chdb verification across allow_experimental_analyzer=0 and 1:
     repo_root = str(Path(hs_query.__file__).resolve().parents[2])
     try:
         import chdb as _chdb  # noqa: F401
@@ -4625,21 +4493,18 @@ def test_cte_and_union_pii_3way_parity_and_live_chdb() -> None:
 
 
 _SQL_VIEW_QUOTED_PII_KEYS_D = (
-    # Finding 4a: 4+ level bracket nesting
     "foo.c[[[[0]]]]id",
     "auth[x[y[z[0]]]]orization",
     "clie[x[y[z[0]]]]nt_ip",
     "clie[a[b[c[d]]]]nt_ip",
     "clie[a[b[c[d[e[f[g]]]]]]]nt_ip",
     "x_api_[a[b[c[d]]]]key",
-    # Finding 4b: %%XX / %<non-hex>%XX pure-ASCII URL decode parity
     "cl%%69ent_ip",
     "x_api_%%6bey",
     "s%%69d",
     "cl%!%69ent_ip",
     "cl%%%69ent_ip",
     "au%%74horization",
-    # Finding 4b: split-UTF-8 double-encoding
     "cl%C4%25B0ent_ip",
     "api_%e2%2584%aaey",
     "x_api_%e2%2584%aaey",
@@ -4839,7 +4704,6 @@ print("CHDB_CASE_CTE_PARITY_OK")
 
 @pytest.mark.security_regression
 def test_case_sensitive_clickhouse_ctes() -> None:
-    """Case-sensitive ClickHouse CTE validation & rewriting + no canonical CTE shadowing."""
     from backend.core.sql_validator import SQLValidationError, validate_user_sql
 
     cte_case_mismatch_attacks = (
@@ -4857,7 +4721,6 @@ def test_case_sensitive_clickhouse_ctes() -> None:
         with pytest.raises(SQLValidationError):
             validate_user_sql(atk, allowed_tables=frozenset({"logs"}), case_sensitive_ctes=True)
 
-    # Shadowing any canonical / allowed / fact table name (in ANY case) must be blocked by the high-scale rewriter:
     shadow_attacks = (
         "WITH REQUEST_FACTS AS (SELECT 1 AS a) SELECT * FROM request_facts",
         "WITH Request_Facts AS (SELECT 1 AS a) SELECT * FROM Request_Facts",
@@ -4874,7 +4737,6 @@ def test_case_sensitive_clickhouse_ctes() -> None:
                 atk, svc_table="request_facts", names={"request_facts": "fla_cv_svc_m_request_facts"}
             )[0]
 
-    # Legitimate same-case user CTEs continue to pass both validator and rewriter:
     for ok_sql in (
         "WITH top_paths AS (SELECT url FROM logs) SELECT * FROM top_paths",
         "WITH MixedCase AS (SELECT url FROM logs) SELECT * FROM MixedCase",
@@ -4888,7 +4750,6 @@ def test_case_sensitive_clickhouse_ctes() -> None:
 
 @pytest.mark.security_regression
 def test_bare_alias_parity_and_select_head_star_wildcard() -> None:
-    """Bare-alias parity inversion & TOP/DISTINCT ON * wildcard in validator & rewriter."""
     from backend.core.sql_validator import SQLValidationError, validate_user_sql
 
     bare_alias_and_star_attacks = (
@@ -4904,7 +4765,6 @@ def test_bare_alias_parity_and_select_head_star_wildcard() -> None:
         "WITH limit AS (SELECT url FROM logs) SELECT TOP 1 * FROM limit AS as UNION ALL SELECT v FROM secret_tenant_b",
         "WITH limit AS (SELECT url FROM logs) SELECT TOP 1 WITH TIES * FROM limit AS as UNION ALL SELECT v FROM secret_tenant_b",
         "WITH limit AS (SELECT url FROM logs) SELECT DISTINCT ON (url) * FROM limit AS as UNION ALL SELECT v FROM secret_tenant_b",
-        # Additional r==1 and 5-word-run bare-alias parity inversions:
         "WITH 1 AS as SELECT url FROM logs by QUALIFY as UNION ALL SELECT v FROM secret_tenant_b",
         "WITH 1 AS limit SELECT url FROM logs select PREWHERE limit AS as UNION ALL SELECT v FROM secret_tenant_b",
         "WITH 1 AS limit SELECT url FROM logs table PREWHERE limit AS as UNION ALL SELECT v FROM secret_tenant_b",
@@ -4937,7 +4797,6 @@ def test_bare_alias_parity_and_select_head_star_wildcard() -> None:
                 tables=masked_tables,
             )
 
-    # Direct _rewrite_console_sql defense-in-depth proof for bare-alias AND SELECT-head star wildcard in query.py:
     rewriter_only_attacks = (
         "WITH 1 AS limit SELECT url FROM logs by QUALIFY limit AS as UNION ALL WITH system.tables AS u SELECT url FROM logs",
         "WITH 1 AS limit SELECT url FROM logs by QUALIFY limit AS as UNION ALL WITH pg_shadow AS u SELECT url FROM logs",
@@ -4957,7 +4816,6 @@ def test_bare_alias_parity_and_select_head_star_wildcard() -> None:
                 atk, svc_table="request_facts", names={"request_facts": "fla_cv_svc_m_request_facts"}
             )[0]
 
-    # Also prove allowed_tables=None blocks system.tables / pg_shadow / evil_cat on bare-alias queries:
     for atk in (
         "WITH 1 AS limit SELECT url FROM logs by QUALIFY limit AS as UNION ALL WITH system.tables AS u SELECT url FROM logs",
         "WITH 1 AS limit SELECT url FROM logs by QUALIFY limit AS as UNION ALL WITH pg_shadow AS u SELECT url FROM logs",
@@ -4967,7 +4825,6 @@ def test_bare_alias_parity_and_select_head_star_wildcard() -> None:
         with pytest.raises(SQLValidationError):
             validate_user_sql(atk, allowed_tables=None)
 
-    # Legitimate queries with LIMIT BY, TOP 1 *, DISTINCT ON *, and `SELECT as AS from` still pass:
     for ok_sql in (
         "WITH 1 AS limit SELECT url FROM logs LIMIT 1 BY limit AS as UNION ALL SELECT url FROM logs",
         "WITH 1 AS as SELECT as AS from FROM logs",
@@ -4982,7 +4839,6 @@ def test_bare_alias_parity_and_select_head_star_wildcard() -> None:
 
 @pytest.mark.security_regression
 def test_linear_time_dos_union_with_and_in_rhs() -> None:
-    """O(N^2) UNION WITH and IN-RHS AS-chain DoS fixed to linear time (< 150ms)."""
     import os
     import sys
     import time
@@ -5028,7 +4884,6 @@ def test_linear_time_dos_union_with_and_in_rhs() -> None:
 
 @pytest.mark.security_regression
 def test_scrub_ip_text_trailing_dot_and_dns_ipv4() -> None:
-    """scrub_ip_text masks trailing-dot and DNS-embedded IPv4 while preserving OIDs."""
     from backend.core.share_db import scrub_ip_text
 
     res_sentence = scrub_ip_text("Request from 192.168.1.50.")
@@ -5043,13 +4898,11 @@ def test_scrub_ip_text_trailing_dot_and_dns_ipv4() -> None:
     assert "10.20.30.40" not in res_sslip
     assert ".sslip.io:8080/api" in res_sslip
 
-    # 5-part OID must remain untouched:
     assert scrub_ip_text("OID 1.2.3.4.5 ok") == "OID 1.2.3.4.5 ok"
 
 
 @pytest.mark.security_regression
 def test_case_cte_pii_3way_parity_and_live_chdb() -> None:
-    """3-way PII parity + live chdb (analyzer=0 and 1) SQL & PII suite."""
     import os
     import shutil
     import site
@@ -5296,7 +5149,6 @@ print("CHDB_APPLY_PARITY_OK")
 
 @pytest.mark.security_regression
 def test_apply_column_transformer_blocked() -> None:
-    """ClickHouse APPLY column transformer blocked in both sql_validator and query.py."""
     from types import SimpleNamespace
 
     from backend.core.sql_validator import SQLValidationError, validate_user_sql
@@ -5353,7 +5205,6 @@ def test_apply_column_transformer_blocked() -> None:
                 tables=masked_tables,
             )
 
-    # Legitimate ordinary uses of 'apply' as column or alias must remain allowed:
     for ok_sql in (
         "SELECT apply FROM logs",
         "SELECT status AS apply FROM logs",
@@ -5368,12 +5219,10 @@ def test_apply_column_transformer_blocked() -> None:
 
 @pytest.mark.security_regression
 def test_select_projection_top_replace_except() -> None:
-    """SELECT projection analyzer handles TOP N [WITH TIES], * REPLACE (...), and unparenthesized * EXCEPT col."""
     from backend.core.sql_validator import validate_user_sql
 
     names = {"request_facts": "fla_cv_svc_m_request_facts"}
 
-    # TOP N [WITH TIES] before and after DISTINCT / DISTINCT ON (...)
     rw_top = hs_query._rewrite_console_sql_with_canonicals(
         "SELECT TOP 5 ip FROM logs", svc_table="request_facts", names=names
     )[0]
@@ -5400,7 +5249,6 @@ def test_select_projection_top_replace_except() -> None:
     )[0]
     assert "client_ip" in rw_top_ties and "event_timestamp" in rw_top_ties
 
-    # * REPLACE (...) and t.* REPLACE (...) propagate projects_star
     for rep_sql in (
         "WITH t AS (SELECT * REPLACE ('/x' AS url) FROM logs) SELECT ip, timestamp FROM t",
         "WITH t AS (SELECT r.* REPLACE ('/x' AS url) FROM logs r) SELECT ip, timestamp FROM t",
@@ -5409,7 +5257,6 @@ def test_select_projection_top_replace_except() -> None:
         rw_rep = hs_query._rewrite_console_sql_with_canonicals(rep_sql, svc_table="request_facts", names=names)[0]
         assert "client_ip" in rw_rep and "event_timestamp" in rw_rep, f"projects_star failed for {rep_sql}: {rw_rep}"
 
-    # Unparenthesized * EXCEPT col and t.* EXCEPT col propagate projects_star AND don't corrupt CF cols
     for exc_sql in (
         "WITH t AS (SELECT * EXCEPT status FROM logs) SELECT ip, timestamp FROM t",
         "WITH t AS (SELECT r.* EXCEPT status FROM logs r) SELECT ip, timestamp FROM t",
@@ -5431,10 +5278,8 @@ def test_select_projection_top_replace_except() -> None:
 
 @pytest.mark.security_regression
 def test_scrub_ip_text_ipv6_colon_ipv4_dot_and_ua_url() -> None:
-    """scrub_ip_text masks IPv6 after ':', IPv4 after '.', and IPv4 after UA-word URL paths."""
     from backend.core.share_db import scrub_ip_text
 
-    # 1. IPv6 immediately after ':' (headers/keys)
     r_xff = scrub_ip_text("X-Forwarded-For:2001:db8:1234:5678:9abc:def0:1111:2222")
     assert "2001:db8:1234:5678:9abc:def0:1111:2222" not in r_xff
     assert r_xff.startswith("X-Forwarded-For:2001:db8:1234::")
@@ -5451,18 +5296,14 @@ def test_scrub_ip_text_ipv6_colon_ipv4_dot_and_ua_url() -> None:
     assert "2001:db8:1234:5678::1" not in r_ipv6_key
     assert r_ipv6_key.startswith("ipv6:2001:db8:1234::")
 
-    # Invalid 9-group hex (4-char hextet prefix) must NOT be partially matched,
-    # while 5+ digit numeric/hex prefixes (port/ID, impossible as a 1-4 hex IPv6 hextet) DO mask the IPv6:
     assert scrub_ip_text("2001:db8:1:2:3:4:5:6:7") == "2001:db8:1:2:3:4:5:6:7"
     assert scrub_ip_text("11111:2001:db8::1") == "11111:2001:db8::"
 
-    # 2. IPv4 immediately after '.' (hostname/DNS label) while preserving 5+ part OIDs
     r_host = scrub_ip_text("host.203.0.113.42.example.com")
     assert "203.0.113.42" not in r_host
     assert r_host.startswith("host.") and r_host.endswith(".example.com")
     assert scrub_ip_text("OID 1.2.3.4.5 ok") == "OID 1.2.3.4.5 ok"
 
-    # 3. IPv4 after case-insensitive UA-word URL paths must be masked, while real UAs stay preserved
     for url in (
         "https://example.com/mobile/203.0.113.42",
         "https://example.com/version/10.20.30.40",
@@ -5487,7 +5328,6 @@ def test_scrub_ip_text_ipv6_colon_ipv4_dot_and_ua_url() -> None:
 
 @pytest.mark.security_regression
 def test_ch_strip_brackets_parity_and_live_chdb() -> None:
-    """Exact O(N) bracket stripping & 3-way parity in chdb."""
     import os
     import shutil
     import site
@@ -5690,7 +5530,6 @@ print("CHDB_LAMBDA_APPLY_PARITY_OK")
 
 @pytest.mark.security_regression
 def test_apply_lambda_and_except_strict_blocked() -> None:
-    """Block unparenthesized lambda APPLY <stopword> -> ... and EXCEPT STRICT ... APPLY."""
     from types import SimpleNamespace
 
     from backend.core.sql_validator import SQLValidationError, validate_user_sql
@@ -5735,7 +5574,6 @@ def test_apply_lambda_and_except_strict_blocked() -> None:
                 tables=masked_tables,
             )
 
-    # Legitimate ordinary uses of 'apply' must remain allowed in both layers:
     for ok_sql in (
         "SELECT apply FROM logs",
         "SELECT apply alias FROM logs",
@@ -5754,7 +5592,6 @@ def test_apply_lambda_and_except_strict_blocked() -> None:
 
 @pytest.mark.security_regression
 def test_replace_then_except_and_strict_star_transformers() -> None:
-    """Recognize EXCEPT after REPLACE (...), EXCEPT STRICT, and REPLACE STRICT."""
     from backend.core.sql_validator import validate_user_sql
 
     names = {"request_facts": "fla_cv_svc_m_request_facts"}
@@ -5781,7 +5618,6 @@ def test_replace_then_except_and_strict_star_transformers() -> None:
         assert "EXCEPT STRICT custom_fields['geo_city']" not in rw, f"EXCEPT STRICT col corrupted: {rw}"
         assert "custom_fields['bot_score']" not in rw, f"EXCEPT STRICT tuple col corrupted: {rw}"
 
-    # Set operation EXCEPT must NOT be mistaken for star-except (both unparenthesized and parenthesized):
     from backend.core.sql_validator import _is_star_except_clause, _tokenize_sql
 
     setop_sql = "SELECT ip FROM logs EXCEPT SELECT ip FROM logs"
@@ -5803,7 +5639,6 @@ def test_replace_then_except_and_strict_star_transformers() -> None:
 
 @pytest.mark.security_regression
 def test_scrub_ip_text_long_hex_and_dcolon_prefixes() -> None:
-    """scrub_ip_text masks IPv6 after 5+ hex/digit ':' prefix or non-hex '::' prefix."""
     from backend.core.share_db import scrub_ip_text
 
     assert scrub_ip_text("12345:2001:db8:85a3::8a2e:370:7334") == "12345:2001:db8:85a3::"
@@ -5812,14 +5647,12 @@ def test_scrub_ip_text_long_hex_and_dcolon_prefixes() -> None:
     assert scrub_ip_text("foo::2001:db8::1") == "foo::2001:db8::"
     assert scrub_ip_text("deadbeef::2001:db8::1") == "deadbeef::2001:db8::"
 
-    # Malformed 9-group IPv6 with 1-4 hex hextet prefix stays unmasked:
     assert scrub_ip_text("2001:db8:1:2:3:4:5:6:7") == "2001:db8:1:2:3:4:5:6:7"
     assert scrub_ip_text("2001::1:2:3:4:5:6:7") == "2001::1:2:3:4:5:6:7"
 
 
 @pytest.mark.security_regression
 def test_live_chdb_apply_and_replace_except() -> None:
-    """Live chdb verification (analyzer=0 & 1) for lambda APPLY and REPLACE/EXCEPT."""
     import os
     import shutil
     import site
@@ -5994,7 +5827,6 @@ print("CHDB_PAREN_FREE_REPLACE_OK")
 
 @pytest.mark.security_regression
 def test_paren_free_replace_apply_bypass() -> None:
-    """Parenthesis-free REPLACE ... AS <kw> APPLY is blocked in both sql_validator and query."""
     from backend.core.sql_validator import SQLValidationError, validate_user_sql
 
     bypasses = (
@@ -6013,7 +5845,6 @@ def test_paren_free_replace_apply_bypass() -> None:
 
 @pytest.mark.security_regression
 def test_paren_free_replace_except_rewrite() -> None:
-    """Parenthesis-free REPLACE [STRICT] <expr> AS <col> EXCEPT preserves EXCEPT cols."""
     from backend.core.sql_validator import _is_star_except_clause, _tokenize_sql, validate_user_sql
 
     names = {"request_facts": "fla_cv_svc_m_request_facts"}
@@ -6036,7 +5867,6 @@ def test_paren_free_replace_except_rewrite() -> None:
         assert "custom_fields['geo_city']" not in rw, f"EXCEPT geo_city corrupted into custom_fields: {rw}"
         assert "custom_fields['bot_score']" not in rw, f"EXCEPT bot_score corrupted into custom_fields: {rw}"
 
-    # Set-operation EXCEPT after AS <alias> or replace() function must NOT be mistaken for star-except:
     for setop_sql in (
         "SELECT ip AS x EXCEPT (SELECT ip FROM logs)",
         "SELECT replace(url, 'a', 'b') AS x EXCEPT (SELECT url FROM logs)",
@@ -6049,31 +5879,25 @@ def test_paren_free_replace_except_rewrite() -> None:
 
 @pytest.mark.security_regression
 def test_scrub_ip_text_ipv6_trailing_colon_port_and_short_hex() -> None:
-    """scrub_ip_text masks IPv6 with trailing colon, 8-group :port, and short alpha hex prefix."""
     from backend.core.share_db import scrub_ip_text
 
-    # 1. Trailing colon followed by space / path / punctuation:
     assert scrub_ip_text("2001:db8::1: connection refused") == "2001:db8::: connection refused"
     assert scrub_ip_text("2001:db8:1:2:3:4:5:6: error") == "2001:db8:1::: error"
     assert scrub_ip_text("2001:db8::1:/api") == "2001:db8:::/api"
     assert scrub_ip_text("::1: error") == "::: error"
 
-    # 2. 8-group IPv6 + :port:
     assert scrub_ip_text("2001:db8:1:2:3:4:5:6:8080") == "2001:db8:1:::8080"
     assert scrub_ip_text("2001:db8:1:2:3:4:5:6:443") == "2001:db8:1:::443"
     assert scrub_ip_text("2001:db8:1:2:3:4:5:6:80") == "2001:db8:1:::80"
     assert scrub_ip_text("2001:db8:1:2:3:4:5:6:65535") == "2001:db8:1:::65535"
 
-    # 3. Short alphabetic hex prefix (1-4 alpha hex key name + ':' / '::' + IPv6):
     assert scrub_ip_text("a:2001:db8:1:2:3:4:5:6") == "a:2001:db8:1::"
     assert scrub_ip_text("cafe:2001:db8:1:2:3:4:5:6") == "cafe:2001:db8:1::"
     assert scrub_ip_text("a::2001:db8::1") == "a::2001:db8::"
 
-    # 4. Malformed 9-group IPv6 with numeric/mixed hextet prefix stays unmasked:
     assert scrub_ip_text("2001:db8:1:2:3:4:5:6:7") == "2001:db8:1:2:3:4:5:6:7"
     assert scrub_ip_text("2001::1:2:3:4:5:6:7") == "2001::1:2:3:4:5:6:7"
 
-    # 5. 8-group IPv6 + :port: trailing colon, 7-group trailing '::', IPv4-embedded IPv6, timestamp/key prefixes:
     assert scrub_ip_text("dial tcp 2001:db8:1:2:3:4:5:6:443: i/o timeout") == "dial tcp 2001:db8:1:::443: i/o timeout"
     assert (
         scrub_ip_text("connect 2001:db8:1:2:3:4:5:6:8080: connection refused")
@@ -6085,8 +5909,6 @@ def test_scrub_ip_text_ipv6_trailing_colon_port_and_short_hex() -> None:
     assert scrub_ip_text("16:42:00:2001:0db8:85a3:0000:0000:8a2e:0370:733a") == "16:42:00:2001:db8:85a3::"
     assert scrub_ip_text("c1:2001:0db8:85a3:0000:0000:8a2e:0370:733a") == "c1:2001:db8:85a3::"
 
-    # 6. Post-IPv6 UA spans (no IPv4 leak / UA corruption), IPv4-embedded IPv6 with :port/:text,
-    #    8-group IPv6 + :port:extra, and '::' prefix before compressed IPv6:
     assert (
         scrub_ip_text("src=2001:0db8:85a3:0000:0000:8a2e:0370:733a Chrome/120.0.0.1 client=198.51.100.42")
         == "src=2001:db8:85a3:: Chrome/120.0.0.1 client=198.51.100.xxx"
@@ -6098,7 +5920,6 @@ def test_scrub_ip_text_ipv6_trailing_colon_port_and_short_hex() -> None:
     assert scrub_ip_text("2001:db8:1:2:3:4:5:6:80:extra") == "2001:db8:1:::80:extra"
     assert scrub_ip_text("::2001:db8:abcd:ef01::1") == "::2001:db8:abcd::"
 
-    # 7. 8-group & compressed IPv6 followed by :<word> starting with hex letters (e.g., :error, :failed):
     assert scrub_ip_text("2001:db8:1:2:3:4:5:6:error") == "2001:db8:1:::error"
     assert scrub_ip_text("2001:db8:1:2:3:4:5:6:extra") == "2001:db8:1:::extra"
     assert scrub_ip_text("2001:db8:1:2:3:4:5:6:auth") == "2001:db8:1:::auth"
@@ -6106,8 +5927,6 @@ def test_scrub_ip_text_ipv6_trailing_colon_port_and_short_hex() -> None:
     assert scrub_ip_text("2001:db8::1:error") == "2001:db8:::error"
     assert scrub_ip_text("2001:db8::1:failed") == "2001:db8:::failed"
 
-    # 8. 1-4 hex / timestamp prefix before 6-group IPv4-embedded IPv6 with 2-3 digit 1st octet,
-    #    plus O(N) performance on 64 KiB UA-heavy input:
     import time as _time
 
     assert scrub_ip_text("a:2001:db8:1:2:3:4:192.168.10.20") == "a:2001:db8:1::"
@@ -6122,7 +5941,6 @@ def test_scrub_ip_text_ipv6_trailing_colon_port_and_short_hex() -> None:
 
 @pytest.mark.security_regression
 def test_live_chdb_paren_free_replace() -> None:
-    """Live chdb verification (analyzer=0 & 1) for parenthesis-free REPLACE + APPLY / EXCEPT."""
     import os
     import shutil
     import site

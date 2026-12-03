@@ -6,7 +6,6 @@ import { join } from "node:path";
 import { parquetWriteBuffer } from "hyparquet-writer";
 import { describe, expect, it, vi } from "vitest";
 
-// Builders that ask which log fields are enabled get every field the checks below need.
 vi.mock("../active-log-fields", async () => {
   const { INSIGHT_DEFINITIONS } = await import("../insights");
   return {
@@ -200,7 +199,6 @@ describe("DuckDB browser assets", () => {
       await lease.publishView();
       const ctx = lease.readContext();
 
-      // 1. Resident view + queryIntoAggregator (unbounded + filter + fieldSearch):
       const aggResident = new Aggregator(ts0 - 1000, ts0 + 5000, [...reservedCustomIds]);
       await engine.queryIntoAggregator(
         ["svc-kw:1"],
@@ -218,7 +216,6 @@ describe("DuckDB browser assets", () => {
       lease.release();
     }
 
-    // 2. Selective Parquet scan (bounded mode -> exercises parquetRelation + fieldStatsSql + boundedQualify + fieldValuesSql):
     const aggSelective = new Aggregator(ts0 - 1000, ts0 + 5000, [...reservedCustomIds]);
     await engine.queryParquetIntoAggregator(
       { kind: "buffer", bytes },
@@ -234,7 +231,6 @@ describe("DuckDB browser assets", () => {
       expect(aggSelective.nonNull.get(cf.id), cf.id).toBe(2);
     }
 
-    // 3. Per-file Parquet scan (exercises queryRelationPerFile + fieldStatsSql(file=true, maxLength=true) + boundedQualify):
     const aggPerFile = new Aggregator(ts0 - 1000, ts0 + 5000, [...reservedCustomIds]);
     await engine.queryParquetPerFile(
       [{ access: { kind: "buffer", bytes }, target: aggPerFile, fromMs: ts0 - 1000, toMs: ts0 + 5000 }],
@@ -247,7 +243,6 @@ describe("DuckDB browser assets", () => {
   });
 
   it("interpolateSqlParams skips literals/identifiers/comments and DuckDB safely handles NUL bytes", async () => {
-    // 1. Single-pass token-aware interpolateSqlParams:
     const raw = `SELECT "col?$1" FROM requests -- comment ? $1\n/* block ? $2 */ WHERE ts_ms >= ? AND ts_ms < ? AND url = '/search?q=alpha&p=$1' AND tag = 'prefix_$1_suffix' AND extra = $3`;
     const interpolated = interpolateSqlParams(raw, [
       100,
@@ -353,7 +348,6 @@ describe("DuckDB browser assets", () => {
     const { queryNetworkQuality } = await import("../network");
     const { cloudRumAnalytics } = await import("../rum-wire");
 
-    // 1. E'...' escapes, $-identifiers (a$1, cost$2), and Unicode dollar tags ($π$...$π$)
     const eLitSql = interpolateSqlParams(
       `SELECT E'foo\\'bar?baz$1' AS esc_s, a$1, cost$2, $π$hello ? $1$π$ AS uni_s, $1 AS p1 FROM (SELECT 10 AS a$1, 20 AS cost$2) WHERE 1 = 1`,
       [999, 888],
@@ -396,7 +390,6 @@ describe("DuckDB browser assets", () => {
       await lease.publishView();
       const ctx = lease.readContext();
 
-      // Verify E'...' / $π$ query actually executes in real @duckdb/duckdb-wasm!
       const lexRows = await ctx.executeSql<{ esc_s: string; "a$1": number; "cost$2": number; uni_s: string; p1: number }>(
         `SELECT E'foo\\'bar?baz$1' AS esc_s, a$1, cost$2, $π$hello ? $1$π$ AS uni_s, $1 AS p1 FROM (SELECT 10 AS a$1, 20 AS cost$2)`,
         [999, 888],
@@ -412,7 +405,6 @@ describe("DuckDB browser assets", () => {
       const endIso = "2026-11-20T00:15:00.000Z";
       const ac = new AbortController();
 
-      // 2a. security.ts buildSecurityWellKnownBotPairsSql (stored Parquet ua with \0):
       const botPair = buildSecurityWellKnownBotPairsSql(
         { start_time: startIso, end_time: endIso },
         [nulUa],
@@ -424,7 +416,6 @@ describe("DuckDB browser assets", () => {
       );
       expect(Number(botRows[0]?.cnt)).toBe(1);
 
-      // 2b. sessions-window.ts buildSessionsEnrichSql (stored Parquet ip/ja4 with \0):
       const enrichSql = buildSessionsEnrichSql({
         keys: [{ ip: "203.0.113.10\0p", ja4: "t13d1516h2\0j", startMs: ts0 - 1000, endMs: ts0 + 1000 }],
         hasJa4: true,
@@ -436,7 +427,6 @@ describe("DuckDB browser assets", () => {
       const enrichRows = await ctx.executeSql<{ unique_urls: number }>(enrichSql);
       expect(Number(enrichRows[0]?.unique_urls)).toBe(1);
 
-      // 2c. sessions.ts handleSessionsDetail:
       const sessDetail = await handleSessionsDetail(
         {
           ip: "203.0.113.10\0p",
@@ -452,7 +442,6 @@ describe("DuckDB browser assets", () => {
       expect(sessDetail.status).toBe(200);
       expect((sessDetail.body as { data: unknown[] }).data.length).toBe(1);
 
-      // 2d. scoring-reads.ts queryCloudScoring (%00 in session route + \0 in label edge_sid):
       const prevRole = useSessionRoleStore.getState().role;
       useSessionRoleStore.setState({ role: "admin" });
       try {
@@ -492,14 +481,12 @@ describe("DuckDB browser assets", () => {
         globalThis.fetch = origFetch;
       }
 
-      // 2e. insight-scans.ts queryCloudCacheCollapse:
       const collapse = await queryCloudCacheCollapse(
         { url: "/watch\0poison", service_id: "svc\0one", window_size_hrs: 1, baseline_hours: 2 },
         { signal: ac.signal, maskIps: false, engine: ctx },
       );
       expect(collapse.url).toBe("/watch\0poison");
 
-      // 2f. query-params.ts rangeServiceSql + cmcd.ts + value.ts + assets.ts + network.ts + rum.ts:
       const rSql = rangeServiceSql({ start_time: startIso, end_time: endIso, service_id: "svc\0one" });
       const rRows = await ctx.executeSql<{ cnt: number }>(`SELECT count(*) AS cnt FROM requests WHERE ${rSql}`);
       expect(Number(rRows[0]?.cnt)).toBe(1);
@@ -529,7 +516,6 @@ describe("DuckDB browser assets", () => {
       });
       expect(assetRes).toBeDefined();
 
-      // 2g. control-room.ts executes directly against DuckDB requests (not logs):
       const crErrRows = await ctx.executeSql<{ status: number; url: string }>(
         `SELECT CAST("status" AS INTEGER) AS status, COALESCE(CAST("url" AS VARCHAR), '') AS url FROM requests WHERE status BETWEEN 400 AND 599 LIMIT 5`,
       );
@@ -546,7 +532,6 @@ describe("DuckDB browser assets", () => {
       });
       expect(netRes.summary).toBeDefined();
 
-      // rum.ts buildWhereClause via cloudRumAnalytics with a stubbed client_vitals view in DuckDB:
       await expect(
         cloudRumAnalytics({
           start_time: startIso,

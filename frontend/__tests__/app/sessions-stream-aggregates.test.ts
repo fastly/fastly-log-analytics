@@ -6,12 +6,9 @@ describe('computeStreamAggregates', () => {
     const agg = computeStreamAggregates([
       // Non-CMCD HTML request before/after stream that must NOT skew duration, startup, or totals
       { timestamp: '2026-11-24T22:00:00Z', url: '/player.html', cmcd_ot: '', cmcd_br: null, cmcd_mtp: null, tcp_rtt: 15000, pop: 'SJC' },
-      // CMCD manifest at start (startup)
       { timestamp: '2026-11-24T22:05:00Z', url: '/master.m3u8', cmcd_ot: 'm', cmcd_su: 1, cmcd_mtp: 8000, tcp_rtt: 24500, pop: 'IAD' },
-      // CMCD video segments
       { timestamp: '2026-11-24T22:05:02Z', url: '/seg1.m4s', cmcd_ot: 'v', cmcd_br: 1500, cmcd_tb: 3000, cmcd_bl: 4000, cmcd_mtp: 9000, tcp_rtt: 22000, pop: 'IAD' },
       { timestamp: '2026-11-24T22:05:06Z', url: '/seg2.m4s', cmcd_ot: 'v', cmcd_br: 3000, cmcd_tb: 3000, cmcd_bl: 8000, cmcd_mtp: 11000, tcp_rtt: 20000, pop: 'IAD' },
-      // Non-CMCD beacon after stream
       { timestamp: '2026-11-24T22:15:00Z', url: '/analytics', cmcd_ot: '', cmcd_br: null, tcp_rtt: 18000, pop: 'LAX' },
     ])
 

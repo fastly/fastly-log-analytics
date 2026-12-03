@@ -1,5 +1,3 @@
-"""A feature turns on the log fields it needs and gives back only what it turned on."""
-
 from __future__ import annotations
 
 import pytest
@@ -24,9 +22,9 @@ def test_rum_turns_on_the_request_id_and_turns_it_off_again_on_disable() -> None
     assert not _rid_on(cfg)
     claim_feature_fields(cfg, "rum")
     assert _rid_on(cfg) and cfg["feature_enabled_fields"] == {"rum": ["rid"]}
-    assert "prid" not in resolve_enabled_fields(cfg["log_fields"])  # not the rest of group L
+    assert "prid" not in resolve_enabled_fields(cfg["log_fields"])
     first_hash = cfg["log_fields"]["format_hash"]
-    claim_feature_fields(cfg, "rum")  # idempotent
+    claim_feature_fields(cfg, "rum")
     assert cfg["feature_enabled_fields"] == {"rum": ["rid"]}
 
     cfg["rum_enabled"] = False
@@ -52,7 +50,6 @@ def test_a_shared_field_stays_on_while_another_enabled_feature_still_needs_it(mo
     claim_feature_fields(cfg, "rum")
     cfg["rum_enabled"] = False
     release_feature_fields(cfg, "rum")
-    # Still needed by the other feature, which now owns turning it off.
     assert _rid_on(cfg) and cfg["feature_enabled_fields"] == {"other": ["rid"]}
 
     cfg["other_enabled"] = False
