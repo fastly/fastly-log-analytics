@@ -20,6 +20,7 @@ from backend.core.catalog import (
     _NUMERIC_FIELD_MAX_LEN,
     FASTLY_LOG_LINE_DELIVER_MAX,
     LOG_FIELD_CATALOG,
+    iter_logged_catalog_entries,
     resolve_enabled_fields,
 )
 from backend.core.catalog import (
@@ -48,8 +49,8 @@ def generate_log_format(log_fields_config: dict) -> str:
             budget -= int(field.get("typical_bytes", 0) or 0)
 
     parts = []
-    for field in LOG_FIELD_CATALOG:
-        if field["id"] not in enabled or field["vcl"] is None:
+    for field in iter_logged_catalog_entries():
+        if field["id"] not in enabled:
             continue
         vcl = field["vcl"]
         fid = field["id"]

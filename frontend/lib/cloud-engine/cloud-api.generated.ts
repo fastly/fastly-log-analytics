@@ -3396,6 +3396,7 @@ export interface components {
                 note?: string | null;
                 recommended_with?: string[] | null;
                 total_bytes?: number;
+                default_bytes?: number;
             }[];
             insights?: {
                 id: string;

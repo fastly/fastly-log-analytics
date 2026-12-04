@@ -44,7 +44,8 @@ export function FieldsStep({ s }: { s: WizardState }) {
                 <div className="flex flex-wrap gap-2 pt-2 items-center">
                   {Object.entries(catalog.presets).map(([key, preset]) => {
                     const isMinimal = key === "minimal"
-                    const active = isMinimal || s.isPresetActive(preset.groups)
+                    const presetOverrides = (preset as { field_overrides?: Record<string, boolean> | null }).field_overrides
+                    const active = isMinimal || s.isPresetActive(preset.groups, presetOverrides)
                     return (
                       <Button
                         key={key}
@@ -56,7 +57,7 @@ export function FieldsStep({ s }: { s: WizardState }) {
                           isMinimal && "opacity-80",
                         )}
                         title={preset.description}
-                        onClick={() => !isMinimal && s.togglePreset(preset.groups || [])}
+                        onClick={() => !isMinimal && s.togglePreset(preset.groups || [], presetOverrides)}
                         disabled={isMinimal}
                       >
                         {preset.label || key}
@@ -93,7 +94,7 @@ export function FieldsStep({ s }: { s: WizardState }) {
             <div className="grid grid-cols-1 gap-3 pb-8">
               {catalog &&
                 (catalog.groups ?? [])
-                  .filter((g) => config.ngwaf_workspace_id || g.id !== "J")
+                  .filter((g) => g.id !== "METRICS" && (config.ngwaf_workspace_id || g.id !== "J"))
                   .map((g) => (
                     <CollapsibleGroup
                       key={g.id}

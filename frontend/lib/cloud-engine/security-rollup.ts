@@ -26,6 +26,7 @@ import { summarizeBotEfficiencyRows, summarizeWellKnownBotRows } from "./bots/su
 import { hasFilterValues, SECURITY_ROLLUP_SECTIONS } from "./rollup-sections";
 import { loadAsnNames } from "./asn-names";
 import { readSecurityResidual, SECURITY_RESIDUAL_MAX_BYTES } from "./security-residual";
+import { dimensionBreakdownFromRollup } from "./breakdowns";
 import {
   bucketOf,
   decodeProxyType,
@@ -33,6 +34,7 @@ import {
   maskIpValue,
   SECURITY_CONN_REUSE_BUCKETS,
   SECURITY_CONN_REUSE_LAST,
+  SECURITY_DIMENSION_BREAKDOWNS,
   SECURITY_REQ_HEADER_BUCKETS,
   SECURITY_REQ_HEADER_LAST,
   type SecurityAggregatesResponse,
@@ -175,11 +177,8 @@ export type SecuritySummary = {
   fields: Map<string, Map<string, number>>;
   /** `field_totals`: non-null rows per field (every field present, custom ones included). */
   totals: Map<string, { count: number; truncated: boolean }>;
-  sketches: Map<string, Hll>;
-  /** `tls_cipher` distinct-IP sketches per cipher suite. */
-  cipherSketches: Map<string, Hll>;
-  /** `_ref_stem` distinct-IP sketches per referral stem. */
-  refSketches: Map<string, Hll>;
+  /** Distinct-IP HLL sketches keyed by summary field name -> field value. */
+  ipSketches: Map<string, Map<string, Hll>>;
   /** `${group}/${field}` of every `dim_totals` row, and of those cut to their top K. */
   groups: Set<string>;
   groupsCut: Set<string>;
@@ -227,8 +226,8 @@ export async function decodeSecuritySummary(
   const [group, bucket, field, value, truncated, count, requests] =
     ["bundle", "bucket", "field", "value", "truncated", "count", "requests"].map(col);
   const out: SecuritySummary = {
-    requests: 0, minutes: [], bins: new Map(), binsCut: new Set(), fields: new Map(), totals: new Map(), sketches: new Map(),
-    cipherSketches: new Map(), refSketches: new Map(), groups: new Set(), groupsCut: new Set(), bandwidth: 0, headerIp: new Map(),
+    requests: 0, minutes: [], bins: new Map(), binsCut: new Set(), fields: new Map(), totals: new Map(),
+    ipSketches: new Map(), groups: new Set(), groupsCut: new Set(), bandwidth: 0, headerIp: new Map(),
     botUa: new Map(), fp: new Map(), fpCountry: new Map(), proxy: new Map(),
   };
   const opt = (column: ArrayLike<unknown>, i: number) => (column[i] == null ? null : column[i]);
@@ -325,7 +324,11 @@ export async function decodeSecuritySummary(
         const hll = Hll.fromBytes(blob);
         if (!hll) return null;
         const key = String(value[i] ?? "");
-        const into = name === TLS ? out.sketches : name === TLS_CIPHER ? out.cipherSketches : out.refSketches;
+        let into = out.ipSketches.get(name);
+        if (!into) {
+          into = new Map<string, Hll>();
+          out.ipSketches.set(name, into);
+        }
         const held = into.get(key);
         if (held) held.merge(hll);
         else into.set(key, hll);
@@ -665,7 +668,7 @@ function botEfficiency(
   for (const [ua, t] of uas) tagged.push(["ua", ua, t.requests, t.bytes]);
   const stems = new Map<string, Hll>();
   for (const { summary } of rollup.files) {
-    for (const [stem, sketch] of summary.refSketches) {
+    for (const [stem, sketch] of summary.ipSketches.get(REF_STEM) ?? []) {
       if (stem === "") continue;
       const into = stems.get(stem) ?? new Hll();
       into.merge(sketch);
@@ -711,47 +714,32 @@ export async function securityAggregatesFromRollup(
   const rowSections = ["top_ips_header", "wellknown_bots", "bot_efficiency", "proxies"] as const;
   if (rowSections.some((section) => sections.has(section)) && present("client_ip")) return null;
 
-  if (sections.has("tls_fingerprints")) {
-    if (present("client_ip")) return null;
-    const top = [...sumFields(rollup, TLS)].filter(([value]) => value !== "").sort(byCountThenValue).slice(0, 20);
-    out.tls_fingerprints = top.map(([fingerprint, request_count]) => {
-      const merged = new Hll();
-      for (const { summary } of rollup.files) {
-        const sketch = summary.sketches.get(fingerprint);
-        if (sketch) merged.merge(sketch);
-      }
-      return { fingerprint, ip_count: merged.count(), request_count };
-    });
-    approximate.push("tls_fingerprints.ip_count");
-    if (fieldCut(rollup, TLS)) lowerBound.push("tls_fingerprints.request_count");
+  const breakdownHelpers = {
+    hasCustomField: present,
+    sumField: (field: string) => sumFields(rollup, field),
+    fieldCut: (field: string) => fieldCut(rollup, field),
+    approximate,
+    lowerBound,
+  };
+
+  if (sections.has(SECURITY_DIMENSION_BREAKDOWNS.tls_fingerprints.section)) {
+    const rows = dimensionBreakdownFromRollup(
+      SECURITY_DIMENSION_BREAKDOWNS.tls_fingerprints,
+      rollup.files,
+      breakdownHelpers,
+    );
+    if (rows === null) return null;
+    out.tls_fingerprints = rows;
   }
 
-  if (sections.has("tls_ciphers")) {
-    if (present("client_ip")) return null;
-    let totalCipherReqs = 0;
-    for (const { summary } of rollup.files) {
-      const total = summary.totals.get(TLS_CIPHER);
-      if (!total) continue;
-      const empty = summary.fields.get(TLS_CIPHER)?.get("");
-      if (empty === undefined && total.truncated) return null;
-      totalCipherReqs += total.count - (empty ?? 0);
-    }
-    const top = [...sumFields(rollup, TLS_CIPHER)].filter(([value]) => value !== "").sort(byCountThenValue).slice(0, 20);
-    out.tls_ciphers = top.map(([cipher, request_count]) => {
-      const merged = new Hll();
-      for (const { summary } of rollup.files) {
-        const sketch = summary.cipherSketches.get(cipher);
-        if (sketch) merged.merge(sketch);
-      }
-      return {
-        cipher,
-        ip_count: merged.count(),
-        request_count,
-        share_pct: totalCipherReqs > 0 ? roundTo((request_count * 100) / totalCipherReqs, 2) : 0.0,
-      };
-    });
-    approximate.push("tls_ciphers.ip_count");
-    if (fieldCut(rollup, TLS_CIPHER)) lowerBound.push("tls_ciphers.request_count");
+  if (sections.has(SECURITY_DIMENSION_BREAKDOWNS.tls_ciphers.section)) {
+    const rows = dimensionBreakdownFromRollup(
+      SECURITY_DIMENSION_BREAKDOWNS.tls_ciphers,
+      rollup.files,
+      breakdownHelpers,
+    );
+    if (rows === null) return null;
+    out.tls_ciphers = rows;
   }
 
   if (sections.has("fingerprint_coverage")) {

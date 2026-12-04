@@ -1,7 +1,12 @@
 'use client'
 
 import React, { useState, useMemo } from 'react'
-import { evaluateLogFieldPresetSummary, resolveEnabledGroupsWithDeps } from '@/lib/api'
+import {
+  estimateGroupEnabledBytes,
+  evaluateLogFieldPresetSummary,
+  isCatalogFieldEnabled,
+  resolveEnabledGroupsWithDeps,
+} from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import { AlertTriangle, ChevronRight, ChevronDown } from 'lucide-react'
 import { Label } from '@/components/ui/label'
@@ -12,6 +17,8 @@ import { LabelWithInfo } from '@/components/ui/confirm-dialog'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Badge } from '@/components/ui/badge'
 import { cn, formatBytes, PERIOD_LABELS } from '@/lib/utils'
+import { NON_LOGGABLE_GROUPS } from '@/lib/apiLogFields'
+import { RAW_LOG_COMPRESSION_RATIO } from '@/components/CostCalculator/costCalculatorModel'
 import { allowedLogPeriods } from '@/lib/serviceDefaults'
 import type { ServiceConfig, LogFieldsConfig, components } from '@/types/api'
 
@@ -118,7 +125,10 @@ export function CollapsibleGroup({ group, catalog, config, toggleGroup, toggleFi
   )
   const insightsById = useMemo(() => new Map((catalog.insights || []).map((ins) => [ins.id, ins] as const)), [catalog.insights])
 
-  const enabledGroups = new Set(config.groups)
+  const enabledGroups = useMemo(
+    () => resolveEnabledGroupsWithDeps(config.groups, catalog),
+    [config.groups, catalog],
+  )
   const overrides = config.field_overrides || {}
   const limits = config.field_limits || {}
   const gid = group.id
@@ -126,10 +136,7 @@ export function CollapsibleGroup({ group, catalog, config, toggleGroup, toggleFi
   const isEnabled = isLocked || (gid != null && enabledGroups.has(gid))
 
   const groupFields = group.fields.flatMap((fid) => fieldsById.get(fid) ?? [])
-  const groupBytes = groupFields.reduce((s, f) => {
-    if (f.default_off && overrides[f.id] !== true) return s
-    return s + (f.typical_bytes || 0)
-  }, 0)
+  const groupBytes = estimateGroupEnabledBytes(group, config, catalog, enabledGroups)
   const requiredGroup = group.requires ? groupsById.get(group.requires) : null
   const isDepSatisfied = !group.requires || enabledGroups.has(group.requires)
   const recommendedGroups = group.recommended_with ? group.recommended_with.flatMap((rid) => groupsById.get(rid) ?? []) : []
@@ -161,7 +168,7 @@ export function CollapsibleGroup({ group, catalog, config, toggleGroup, toggleFi
       <div className="grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-2">
         {groupFields.map((field) => {
           const defaultByGroup = !field.default_off && isEnabled
-          const fEnabled = isLocked ? true : (overrides[field.id] !== false && (defaultByGroup || overrides[field.id] === true))
+          const fEnabled = isCatalogFieldEnabled(field, config, catalog, enabledGroups)
           const itToggle = !!field.individually_toggleable
           const disabled = isLocked || !itToggle
           return (
@@ -174,6 +181,9 @@ export function CollapsibleGroup({ group, catalog, config, toggleGroup, toggleFi
                       {field.label || field.id}
                       {field.default_off && itToggle && (
                         <Badge variant="outline" className="text-[9px] h-3.5 px-1 ml-1.5 font-sans font-semibold">OPT-IN</Badge>
+                      )}
+                      {field.default_off && !itToggle && (
+                        <Badge variant="outline" className="text-[9px] h-3.5 px-1 ml-1.5 font-sans font-semibold text-muted-foreground">DEFAULT OFF</Badge>
                       )}
                       <span className="font-sans text-[10px] text-muted-foreground ml-1 font-normal">(~{field.typical_bytes || 0} B)</span>
                     </Label>
@@ -215,7 +225,8 @@ interface StandardFieldsStepProps {
   toggleGroup: (groupId: string, checked: boolean) => void
   toggleField: (fieldId: string, checked: boolean, defaultEnabledByGroup: boolean) => void
   updateFieldLimit: (fieldId: string, limit?: number) => void
-  togglePreset: (presetGroups: string[]) => void; isPresetActive: (groups: string[]) => boolean
+  togglePreset: (presetGroups: string[], presetOverrides?: Record<string, boolean> | null) => void
+  isPresetActive: (groups: string[], presetOverrides?: Record<string, boolean> | null) => boolean
   capture?: string
 }
 
@@ -393,7 +404,8 @@ export function StandardFieldsStep({
             <span className="text-xs font-bold text-muted-foreground uppercase tracking-wider py-1.5 mr-2">Presets:</span>
             {Object.entries(catalog.presets).map(([key, preset]) => {
               const isMinimal = key === 'minimal'
-              const active = isMinimal || isPresetActive(preset.groups)
+              const presetOverrides = (preset as { field_overrides?: Record<string, boolean> | null }).field_overrides
+              const active = isMinimal || isPresetActive(preset.groups, presetOverrides)
               return (
                 <Button
                   key={key}
@@ -401,7 +413,7 @@ export function StandardFieldsStep({
                   size="sm"
                   className={cn('h-8 text-xs font-semibold transition-all', active && 'ring-2 ring-primary/20', isMinimal && 'opacity-80')}
                   title={preset.description}
-                  onClick={() => !isMinimal && togglePreset(preset.groups)}
+                  onClick={() => !isMinimal && togglePreset(preset.groups, presetOverrides)}
                   disabled={isMinimal}
                 >
                   {preset.label || key}
@@ -501,7 +513,7 @@ export function ReviewStep({
             <p className="text-xs text-muted-foreground font-semibold uppercase tracking-wider flex items-center justify-between">
               Log Configuration
               <span className="font-mono text-[10px] bg-background px-1.5 py-0.5 rounded border normal-case font-medium">
-                ~{formatBytes(estimatedBytes)} / line (~{formatBytes(Math.max(1, Math.round(estimatedBytes / 15)))} .zst)
+                ~{formatBytes(estimatedBytes)} / line (~{formatBytes(Math.max(1, Math.round(estimatedBytes / RAW_LOG_COMPRESSION_RATIO)))} .zst)
               </span>
             </p>
             <div className="flex flex-wrap gap-1.5 pt-2">
@@ -509,6 +521,7 @@ export function ReviewStep({
                 {bestPresetName ? `${bestPresetName} Preset` : 'Custom Configuration'}
               </div>
               {!bestPresetName && (catalog?.groups || []).map((g) => {
+                if (g.id != null && NON_LOGGABLE_GROUPS.has(g.id)) return null
                 if (!(g.locked || (g.id != null && enabledGroupsSet.has(g.id)))) return null
                 return (
                   <div key={g.id || 'core'} className="px-2.5 py-0.5 rounded-full text-[10px] font-medium bg-primary/10 text-primary border border-primary/20">

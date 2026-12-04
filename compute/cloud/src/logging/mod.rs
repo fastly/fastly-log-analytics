@@ -507,7 +507,16 @@ pub fn generate_log_format(config: &Value) -> Result<String, String> {
         }
     }
     let mut parts = Vec::new();
-    for field in catalog::data()["fields"].as_array().into_iter().flatten() {
+    let mut ordered_logged: Vec<(usize, &Value)> = catalog::data()["fields"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter(|(_, field)| catalog::logged_vcl(field).is_some())
+        .collect();
+    ordered_logged
+        .sort_by_key(|(idx, field)| (field["wire_slot"].as_u64().unwrap_or(u64::MAX), *idx));
+    for (_, field) in ordered_logged {
         let id = text(field, "id", "");
         let Some(mut vcl) = catalog::logged_vcl(field).map(str::to_owned) else {
             continue;
@@ -662,8 +671,15 @@ pub fn generate_compact_log_format(config: &Value) -> Result<String, String> {
         }
     }
     let has_ts_ms = enabled.contains("ts_ms");
-    let mut parts = Vec::with_capacity(fields.len() + custom.len());
-    for field in fields {
+    let mut ordered_logged: Vec<(usize, &Value)> = fields
+        .iter()
+        .enumerate()
+        .filter(|(_, field)| catalog::logged_vcl(field).is_some())
+        .collect();
+    ordered_logged
+        .sort_by_key(|(idx, field)| (field["wire_slot"].as_u64().unwrap_or(u64::MAX), *idx));
+    let mut parts = Vec::with_capacity(ordered_logged.len() + custom.len());
+    for (_, field) in ordered_logged {
         let id = text(field, "id", "");
         let Some(mut vcl) = catalog::logged_vcl(field).map(str::to_owned) else {
             continue;
@@ -820,7 +836,7 @@ pub fn load_log_format(config: &Value) -> Result<String, String> {
     if config["groups"].as_array().is_none_or(Vec::is_empty)
         && config["preset"].as_str().is_none_or(str::is_empty)
     {
-        config["groups"] = json!(["A", "C", "D", "I"]);
+        config["groups"] = crate::catalog::data()["presets"]["standard"]["groups"].clone();
     }
     generate_log_format(&config)
 }

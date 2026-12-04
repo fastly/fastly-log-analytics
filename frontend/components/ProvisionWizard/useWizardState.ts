@@ -294,9 +294,12 @@ export function useWizardState(open: boolean, onOpenChange: (open: boolean) => v
     updateLogFields((lf) => toggleLogFieldOverride(lf, fieldId, checked, defaultEnabledByGroup))
   const updateFieldLimit = (fieldId: string, limit?: number) =>
     updateLogFields((lf) => updateLogFieldLimit(lf, fieldId, limit))
-  const isPresetActive = (groups: string[]) => isLogFieldPresetActive(config.log_fields, groups)
-  const togglePreset = (presetGroups: string[]) =>
-    updateLogFields((lf) => toggleLogFieldPreset(lf, catalog, presetGroups, isPresetActive))
+  const isPresetActive = (groups: string[], presetOverrides?: Record<string, boolean> | null) =>
+    isLogFieldPresetActive(config.log_fields, groups, presetOverrides)
+  const togglePreset = (presetGroups: string[], presetOverrides?: Record<string, boolean> | null) =>
+    updateLogFields((lf) =>
+      toggleLogFieldPreset(lf, catalog, presetGroups, isPresetActive, presetOverrides),
+    )
 
   const estimatedBytes = React.useMemo(
     () => estimateLogFieldBytesPerLine(config.log_fields, catalog),

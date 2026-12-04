@@ -190,8 +190,8 @@ export interface WizardState {
   toggleGroup: (groupId: string, checked: boolean) => void
   toggleField: (fieldId: string, checked: boolean, defaultEnabledByGroup: boolean) => void
   updateFieldLimit: (fieldId: string, limit?: number) => void
-  togglePreset: (presetGroups: string[]) => void
-  isPresetActive: (groups: string[]) => boolean
+  togglePreset: (presetGroups: string[], presetOverrides?: Record<string, boolean> | null) => void
+  isPresetActive: (groups: string[], presetOverrides?: Record<string, boolean> | null) => boolean
   estimatedBytes: number
   servicesData: ProvisionService[] | undefined
   servicesError: Error | null

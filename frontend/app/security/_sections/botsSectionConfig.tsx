@@ -2,8 +2,9 @@
 
 import React from 'react'
 import type { ColumnDef } from '@/lib/table'
-import { formatDate, formatBytes, formatCount, formatCountMaybe } from '@/lib/utils'
+import { formatDate, formatBytes, formatCount } from '@/lib/utils'
 import { FilterValueCell } from '@/components/DataTable'
+import { createDimensionBreakdownColumns, type DimensionBreakdownSpec } from '@/components/DimensionBreakdownCard'
 import {
   AlertTriangle,
   Bot,
@@ -19,7 +20,7 @@ import {
   Scale,
   Shield,
 } from 'lucide-react'
-import { approxMark, boundMark, type NetworkRollupMeta } from '@/components/network/rollupLabels'
+import { type NetworkRollupMeta } from '@/components/network/rollupLabels'
 import type { PlotlyTrace } from '@/types/api'
 import type { components } from '@/types/api.generated'
 
@@ -415,64 +416,29 @@ export const ngwafBotColumns: ColumnDef<NgwafVerifiedBot>[] = [
   },
 ]
 
-/** Summary-served rows mark merged-sketch IP counts ≈ and top-K-cut request counts ≥. */
-export const fingerprintColumns = (rollup?: NetworkRollupMeta): ColumnDef<TlsFingerprint>[] => [
-  {
-    accessorKey: 'fingerprint',
-    header: 'Cipher Fingerprint (SHA)',
-    cell: ({ row }) => (
-      <FilterValueCell
-        filters={[{ column: 'tls_client_hello', value: row.original.fingerprint ?? '' }]}
-        className="font-mono text-[10px]"
-        containerClassName="max-w-[200px]"
-      />
-    ),
-  },
-  {
-    accessorKey: 'ip_count',
-    header: 'Unique IPs',
-    cell: ({ row }) => markCount(approxMark(rollup, 'tls_fingerprints.ip_count'), row.original.ip_count),
-  },
-  {
-    accessorKey: 'request_count',
-    header: 'Requests',
-    cell: ({ row }) => markCount(boundMark(rollup, 'tls_fingerprints.request_count'), row.original.request_count),
-  },
-]
-
-export const cipherColumns = (rollup?: NetworkRollupMeta): ColumnDef<TlsCipher>[] => [
-  {
-    accessorKey: 'cipher',
-    header: 'Cipher Suite',
-    cell: ({ row }) => (
-      <FilterValueCell
-        filters={[{ column: 'tls_cipher', value: row.original.cipher ?? '' }]}
-        className="font-mono text-[10px]"
-        containerClassName="max-w-[260px]"
-      />
-    ),
-  },
-  {
-    accessorKey: 'ip_count',
-    header: 'Unique IPs',
-    cell: ({ row }) => markCount(approxMark(rollup, 'tls_ciphers.ip_count'), row.original.ip_count),
-  },
-  {
-    accessorKey: 'request_count',
-    header: 'Requests',
-    cell: ({ row }) => markCount(boundMark(rollup, 'tls_ciphers.request_count'), row.original.request_count),
-  },
-  {
-    accessorKey: 'share_pct',
-    header: 'Share',
-    cell: ({ row }) => `${(row.original.share_pct ?? 0).toFixed(2)}%`,
-  },
-]
-
-function markCount(mark: string, n: number | null | undefined) {
-  const text = formatCountMaybe(n)
-  return text === undefined ? '—' : `${mark}${text}`
+export const TLS_FINGERPRINT_BREAKDOWN_SPEC: DimensionBreakdownSpec = {
+  section: 'tls_fingerprints',
+  keyField: 'fingerprint',
+  keyHeader: 'Cipher Fingerprint (SHA)',
+  filterColumn: 'tls_client_hello',
+  keyMaxWidthClass: 'max-w-[200px]',
+  includeUniqIp: true,
+  includeSharePct: false,
 }
+
+export const TLS_CIPHER_BREAKDOWN_SPEC: DimensionBreakdownSpec = {
+  section: 'tls_ciphers',
+  keyField: 'cipher',
+  keyHeader: 'Cipher Suite',
+  filterColumn: 'tls_cipher',
+  keyMaxWidthClass: 'max-w-[260px]',
+  includeUniqIp: true,
+  includeSharePct: true,
+}
+
+/** Summary-served rows mark merged-sketch IP counts ≈ and top-K-cut request counts ≥. */
+export const cipherColumns = (rollup?: NetworkRollupMeta): ColumnDef<TlsCipher>[] =>
+  createDimensionBreakdownColumns<TlsCipher>(TLS_CIPHER_BREAKDOWN_SPEC, rollup)
 
 export const botEfficiencyColumns: ColumnDef<BotEfficiency>[] = [
   {

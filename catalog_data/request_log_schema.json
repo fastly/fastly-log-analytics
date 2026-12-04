@@ -116,6 +116,12 @@
     {"name": "edge_score_rtt_us", "type": "BIGINT", "nullable": true, "aliases": []},
     {"name": "edge_score_exec_us", "type": "BIGINT", "nullable": true, "aliases": []},
     {"name": "metric_rating", "type": "VARCHAR", "nullable": true, "aliases": []},
+    {"name": "bw", "type": "BIGINT", "nullable": true, "aliases": []},
+    {"name": "data_segs_out", "type": "BIGINT", "nullable": true, "aliases": []},
+    {"name": "q_rtt", "type": "BIGINT", "nullable": true, "aliases": []},
+    {"name": "q_rtt_var", "type": "BIGINT", "nullable": true, "aliases": []},
+    {"name": "q_lost", "type": "BIGINT", "nullable": true, "aliases": []},
+    {"name": "q_cwnd", "type": "BIGINT", "nullable": true, "aliases": []},
     {"name": "custom_fields", "type": "MAP(VARCHAR,VARCHAR)", "nullable": true, "aliases": []}
   ],
   "datasets": {

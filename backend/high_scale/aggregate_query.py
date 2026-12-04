@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Protocol
 
+from backend.core.catalog import get_hs_extra_agg_dimensions
 from backend.core.clickhouse import ClickHouseError
 from backend.high_scale._common import (
     is_real_clickhouse_client,
@@ -119,53 +120,7 @@ _FACT_TABLES = {
     "rum_errors": "rum_error_facts",
     "cmcd": "cmcd_projection_facts",
 }
-_REQUEST_CUSTOM_FIELD_DIMENSIONS = (
-    "asn",
-    "host",
-    "method",
-    "status",
-    "cache",
-    "proto",
-    "ua",
-    "referer",
-    "resp_header_content_encoding",
-    "ttl",
-    "age",
-    "hits",
-    "digest",
-    "city",
-    "region",
-    "metro",
-    "transport",
-    "c_speed",
-    "c_type",
-    "pop",
-    "backend",
-    "edge",
-    "server_region",
-    "tls",
-    "is_ipv6",
-    "conn_requests",
-    "waf",
-    "waf_resp",
-    "waf_ms",
-    "waf_sig",
-    "waf_sig_ind",
-    "waf_req_id",
-    "ost",
-    "oip",
-    "oretries",
-    "rid",
-    "prid",
-    "p_type",
-    "p_desc",
-    "ja3",
-    "ja4",
-    "tls_ciphers_sha",
-    "tls_cipher",
-    "io_input_format",
-    "io_output_format",
-)
+_REQUEST_CUSTOM_FIELD_DIMENSIONS = get_hs_extra_agg_dimensions()
 _FACT_DIMENSION_EXPRESSIONS = {
     "request": {
         "url": "url",

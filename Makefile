@@ -73,7 +73,7 @@ cloud-e2e:
 # browser acceptance. Excluding Cloud specs from Standard must not drop coverage.
 cloud-ci:
 	$(MAKE) cloud-sync-catalog
-	git diff --exit-code compute/cloud/src/logging/catalog.json compute/cloud/vcl/capture/templates.json
+	git diff --exit-code compute/cloud/src/logging/catalog.json compute/cloud/src/logging/cmcd.json compute/cloud/vcl/capture/templates.json
 	$(MAKE) openapi-drift
 	$(MAKE) compute-lint
 	$(MAKE) compute-test
@@ -103,6 +103,7 @@ export CFLAGS_wasm32_wasip1
 
 cloud-sync-catalog:
 	PYTHONPATH=. uv run python compute/cloud/tools/generator_fixtures.py --write
+	uv run python scripts/generate_catalog_artifacts.py
 
 cloud-test:
 	$(MAKE) -C compute/cloud test
@@ -311,6 +312,8 @@ scorer-audit: compute-audit
 # OpenAPI types"). Regenerates then fails if the tracked output changed.
 openapi-drift: gen-types gen-cloud-types
 	@uv run python scripts/generate_bot_source_catalog.py --check
+	@uv run python scripts/generate_catalog_artifacts.py --check
+	@uv run python scripts/generate_route_catalog.py --check
 	@cd frontend && git diff --exit-code types/api.generated.ts openapi.json lib/cloud-engine/cloud-openapi.json lib/cloud-engine/cloud-api.generated.ts \
 		|| { echo "OpenAPI types out of sync — run 'make gen-types' and commit." >&2; exit 1; }
 

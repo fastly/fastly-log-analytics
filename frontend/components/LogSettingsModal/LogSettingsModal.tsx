@@ -142,8 +142,10 @@ function LogSettingsModalBody({ service, open, onOpenChange }: LogSettingsModalP
   const toggleGroup = (groupId: string, checked: boolean) => setConfig((prev) => toggleLogFieldGroup(prev, catalog, groupId, checked))
   const toggleField = (fieldId: string, checked: boolean, defaultEnabledByGroup: boolean) => setConfig((prev) => toggleLogFieldOverride(prev, fieldId, checked, defaultEnabledByGroup))
   const updateFieldLimit = (fieldId: string, limit?: number) => setConfig((prev) => updateLogFieldLimit(prev, fieldId, limit))
-  const isPresetActive = (groups: string[]) => isLogFieldPresetActive(config, groups)
-  const togglePreset = (presetGroups: string[]) => setConfig((prev) => toggleLogFieldPreset(prev, catalog, presetGroups, isPresetActive))
+  const isPresetActive = (groups: string[], presetOverrides?: Record<string, boolean> | null) =>
+    isLogFieldPresetActive(config, groups, presetOverrides)
+  const togglePreset = (presetGroups: string[], presetOverrides?: Record<string, boolean> | null) =>
+    setConfig((prev) => toggleLogFieldPreset(prev, catalog, presetGroups, isPresetActive, presetOverrides))
   const handleSave = () => {
     const sid = service!.service_id
     const cachedUserFields = queryClient.getQueryData<{ fields?: Array<Record<string, unknown>> }>(['custom-fields', sid])

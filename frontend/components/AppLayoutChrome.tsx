@@ -22,6 +22,13 @@ import { useFilterStore, useTimezoneStore, useServiceStore } from '@/stores/filt
 import { useMounted, useUrlServiceToStore, useServiceUrlWriteback } from '@/hooks/useBootstrap'
 import type { BootstrapResponse, ShareBanner } from '@/types/api'
 import { productRoleFromBootstrap, productRoleIsAnalyst } from '@/types/product-role'
+import {
+  CLOUD_PRUNED_ADMIN_HREFS,
+  CLOUD_PRUNED_NAV_HREFS,
+  ROUTE_FRIENDLY_NAMES,
+  SERVICE_NAV_SPECS,
+  SYSTEM_NAV_SPECS,
+} from '@/lib/generated/routes.generated'
 
 export function SrLiveRegion({ children }: { children: React.ReactNode }) {
   return <div role="status" aria-live="polite" aria-atomic="true" className="sr-only">{children}</div>
@@ -173,42 +180,45 @@ export interface ServiceNavItem {
   analystVisible: boolean; requiresCmcd?: boolean; requiresRum?: boolean
 }
 
-export const SERVICE_NAVIGATION: ServiceNavItem[] = [
-  { name: 'Dashboard', href: '/dashboard', icon: LayoutDashboard, analystVisible: true },
-  { name: 'Control Room', href: '/control-room', icon: Radio, analystVisible: true },
-  { name: 'Service Summary', href: '/fastly-value', icon: TrendingUp, analystVisible: true },
-  { name: 'Performance', href: '/performance', icon: Timer, analystVisible: true },
-  { name: 'Origin', href: '/origin', icon: Server, analystVisible: true },
-  { name: 'Security', href: '/security', icon: Shield, analystVisible: true },
-  { name: 'Insights', href: '/insights', icon: Sparkles, analystVisible: true },
-  { name: 'Network', href: '/network', icon: Network, analystVisible: true },
-  { name: 'Streaming', href: '/streaming', icon: Play, analystVisible: true, requiresCmcd: true },
-  { name: 'RUM', href: '/rum', icon: Eye, analystVisible: true, requiresRum: true },
-  { name: 'Sessions', href: '/sessions', icon: Users, analystVisible: true },
-  { name: 'Usage & Cost', href: '/usage', icon: Activity, analystVisible: false },
-  { name: 'Query', href: '/query', icon: Search, analystVisible: true },
-  { name: 'Alerts', href: '/alerts', icon: Bell, analystVisible: false },
-  { name: 'Data Management', href: '/logs', icon: Database, analystVisible: false },
-]
-
-export function getSystemNavigation(cloudMode: boolean) {
-  return [
-    ...(cloudMode ? [{ name: 'Browser Cache', href: '/cache', icon: HardDrive }] : []),
-    { name: 'Admin', href: '/admin', icon: Settings },
-    { name: 'How it works', href: '/how-it-works', icon: BookOpen },
-  ]
+export const NAV_ICONS: Record<string, React.ComponentType<{ className?: string }>> = {
+  LayoutDashboard,
+  Radio,
+  TrendingUp,
+  Timer,
+  Server,
+  Shield,
+  Sparkles,
+  Network,
+  Play,
+  Eye,
+  Users,
+  Activity,
+  Search,
+  Bell,
+  Database,
+  HardDrive,
+  Settings,
+  BookOpen,
 }
 
-export const CLOUD_PRUNED_NAV_HREFS = new Set<string>([
-  '/high-scale/request-facts',
-  '/alerts',
-])
+export const SERVICE_NAVIGATION: ServiceNavItem[] = SERVICE_NAV_SPECS.map((item) => ({
+  name: item.name,
+  href: item.href,
+  icon: NAV_ICONS[item.icon] ?? LayoutDashboard,
+  analystVisible: item.analystVisible,
+  ...(item.requiresCmcd ? { requiresCmcd: true } : {}),
+  ...(item.requiresRum ? { requiresRum: true } : {}),
+}))
 
-export const CLOUD_PRUNED_ADMIN_HREFS = new Set<string>([
-  '/admin/clickhouse',
-  '/admin/queue',
-  '/admin/queries',
-])
+export function getSystemNavigation(cloudMode: boolean) {
+  return SYSTEM_NAV_SPECS.filter((item) => cloudMode || !item.cloudOnly).map((item) => ({
+    name: item.name,
+    href: item.href,
+    icon: NAV_ICONS[item.icon] ?? Settings,
+  }))
+}
+
+export { CLOUD_PRUNED_NAV_HREFS, CLOUD_PRUNED_ADMIN_HREFS }
 
 export function UrlServiceSync() {
   useUrlServiceToStore()
@@ -220,17 +230,7 @@ export function ServiceUrlWriteback() {
   return null
 }
 
-const ROUTE_FRIENDLY_NAMES: Record<string, string> = {
-  '/dashboard': 'Dashboard', '/control-room': 'Control Room', '/fastly-value': 'Service Summary',
-  '/assets-shield': 'Assets & Shield', '/security': 'Security', '/network': 'Network',
-  '/streaming': 'Streaming', '/origin': 'Origin', '/performance': 'Performance', '/rum': 'RUM',
-  '/sessions': 'Sessions', '/sessions/detail': 'Session Details', '/sessions/stream': 'Stream Details',
-  '/insights': 'Insights', '/query': 'Query', '/alerts': 'Alerts',
-  '/logs': 'Data Management', '/usage': 'Usage and Cost', '/cache': 'Browser Cache', '/admin': 'Admin',
-  '/share-login': 'Sign in', '/how-it-works': 'How it works',
-}
-
-function friendlyPageName(pathname: string): string {
+export function friendlyPageName(pathname: string): string {
   let best = ''
   for (const key of Object.keys(ROUTE_FRIENDLY_NAMES)) {
     if ((pathname === key || pathname.startsWith(key + '/')) && key.length > best.length) best = key

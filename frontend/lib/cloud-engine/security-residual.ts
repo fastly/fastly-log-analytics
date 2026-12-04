@@ -135,9 +135,7 @@ function createHourAcc(): HourAcc {
       binsCut: new Set(),
       fields: new Map(),
       totals: new Map([["_ref_stem", { count: 0, truncated: false }]]),
-      sketches: new Map(),
-      cipherSketches: new Map(),
-      refSketches: new Map(),
+      ipSketches: new Map(),
       groups: new Set(["header_ip/ip", "bot_ua/ua", "proxy/sample", "tls_fp/fp", "tls_fp/fp_country"]),
       groupsCut: new Set(),
       bandwidth: 0,
@@ -162,6 +160,20 @@ function incField(summary: SecuritySummary, field: string, value: string): void 
   const total = summary.totals.get(field) ?? { count: 0, truncated: false };
   total.count += 1;
   summary.totals.set(field, total);
+}
+
+function addIpSketch(summary: SecuritySummary, field: string, key: string, ip: string): void {
+  let byKey = summary.ipSketches.get(field);
+  if (!byKey) {
+    byKey = new Map();
+    summary.ipSketches.set(field, byKey);
+  }
+  let hll = byKey.get(key);
+  if (!hll) {
+    hll = new Hll();
+    byKey.set(key, hll);
+  }
+  hll.add(ip);
 }
 
 function incBin(summary: SecuritySummary, field: string, value: string, bucket: number): void {
@@ -259,26 +271,12 @@ export async function readSecurityResidual(
       const tls = toStr(tlsCol?.[i]);
       if (tls !== null) {
         incField(s, "tls_ciphers_sha", tls);
-        if (tls !== "" && ip !== "") {
-          let hll = s.sketches.get(tls);
-          if (!hll) {
-            hll = new Hll();
-            s.sketches.set(tls, hll);
-          }
-          hll.add(ip);
-        }
+        if (tls !== "" && ip !== "") addIpSketch(s, "tls_ciphers_sha", tls, ip);
       }
       const tlsCipher = toStr(tlsCipherCol?.[i]);
       if (tlsCipher !== null) {
         incField(s, "tls_cipher", tlsCipher);
-        if (tlsCipher !== "" && ip !== "") {
-          let hll = s.cipherSketches.get(tlsCipher);
-          if (!hll) {
-            hll = new Hll();
-            s.cipherSketches.set(tlsCipher, hll);
-          }
-          hll.add(ip);
-        }
+        if (tlsCipher !== "" && ip !== "") addIpSketch(s, "tls_cipher", tlsCipher, ip);
       }
       const conn = toStr(connCol?.[i]);
       if (conn !== null) incField(s, "conn_requests", conn);
@@ -301,12 +299,7 @@ export async function readSecurityResidual(
       const stem = refStem(ip, ua ?? "", toStr(refCol?.[i]) ?? "");
       if (stem !== null) {
         incField(s, "_ref_stem", stem);
-        let hll = s.refSketches.get(stem);
-        if (!hll) {
-          hll = new Hll();
-          s.refSketches.set(stem, hll);
-        }
-        hll.add(ip);
+        addIpSketch(s, "_ref_stem", stem, ip);
       }
 
       const bucket5m = Math.floor(ts / FIVE_MINUTES_MS) * FIVE_MINUTES_MS;

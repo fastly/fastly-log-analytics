@@ -30,6 +30,15 @@ import { buildBaseWhere, formatAsnLabel, type FilterSpec } from "./performance";
 import type { components, Expect } from "@/types/api";
 import { readJsonObjectBody, roundTo, toNum } from "./engine-utils";
 import { loadAsnNames } from "./asn-names";
+import {
+  accumulateChunkedBreakdownRows,
+  buildChunkedBreakdownSql,
+  buildDimensionBreakdownSql,
+  finalizeChunkedBreakdown,
+  shapeDimensionBreakdownRows,
+  type ChunkedDimensionEntry,
+  type CloudDimensionBreakdownSpec,
+} from "./breakdowns";
 
 export type SecuritySectionName = NonNullable<
   components["schemas"]["SecurityAggregatesRequest"]["sections"]
@@ -343,26 +352,51 @@ function securityIpExpr(availableColumns?: ReadonlySet<string>): string {
   return "ip";
 }
 
+export const SECURITY_DIMENSION_BREAKDOWNS: {
+  tls_fingerprints: CloudDimensionBreakdownSpec<
+    "tls_fingerprints",
+    NonNullable<SecurityAggregatesResponse["tls_fingerprints"]>[number]
+  >;
+  tls_ciphers: CloudDimensionBreakdownSpec<
+    "tls_ciphers",
+    NonNullable<SecurityAggregatesResponse["tls_ciphers"]>[number]
+  >;
+} = {
+  tls_fingerprints: {
+    section: "tls_fingerprints",
+    field: "tls_ciphers_sha",
+    keyField: "fingerprint",
+    limit: 20,
+    includeUniqIp: true,
+    includeSharePct: false,
+    tieBreakAsc: false,
+    rejectOnCustomClientIp: true,
+  },
+  tls_ciphers: {
+    section: "tls_ciphers",
+    field: "tls_cipher",
+    keyField: "cipher",
+    limit: 20,
+    includeUniqIp: true,
+    includeSharePct: true,
+    tieBreakAsc: true,
+    requireAvailableColumn: true,
+    rejectOnCustomClientIp: true,
+  },
+};
+
 export function buildSecurityTlsFingerprintsSql(
   req: SecurityAggregatesRequest,
   availableColumns?: ReadonlySet<string>,
 ): { sql: string; params: unknown[] } {
   const { whereSql, params } = buildBaseWhere(req, availableColumns);
   const ipCol = securityIpExpr(availableColumns);
-  const sql = `
-    SELECT
-      CAST(tls_ciphers_sha AS VARCHAR) AS fingerprint,
-      COUNT(DISTINCT ${ipCol}) AS ip_count,
-      COUNT(*) AS request_count
-    FROM logs
-    WHERE (${whereSql})
-      AND tls_ciphers_sha IS NOT NULL
-      AND CAST(tls_ciphers_sha AS VARCHAR) != ''
-    GROUP BY fingerprint
-    ORDER BY request_count DESC
-    LIMIT 20
-  `.trim();
-  return { sql, params };
+  return buildDimensionBreakdownSql(SECURITY_DIMENSION_BREAKDOWNS.tls_fingerprints, {
+    whereSql,
+    params,
+    ipCol,
+    availableColumns,
+  });
 }
 
 export function buildSecurityTlsCiphersSql(
@@ -371,35 +405,12 @@ export function buildSecurityTlsCiphersSql(
 ): { sql: string; params: unknown[] } {
   const { whereSql, params } = buildBaseWhere(req, availableColumns);
   const ipCol = securityIpExpr(availableColumns);
-  const sql = `
-    WITH counts AS (
-      SELECT
-        CAST(tls_cipher AS VARCHAR) AS cipher,
-        COUNT(DISTINCT ${ipCol}) AS ip_count,
-        COUNT(*) AS request_count
-      FROM logs
-      WHERE (${whereSql})
-        AND tls_cipher IS NOT NULL
-        AND CAST(tls_cipher AS VARCHAR) != ''
-      GROUP BY cipher
-    ),
-    tot AS (
-      SELECT COALESCE(SUM(request_count), 0) AS total_requests FROM counts
-    )
-    SELECT
-      counts.cipher AS cipher,
-      counts.ip_count AS ip_count,
-      counts.request_count AS request_count,
-      CASE
-        WHEN tot.total_requests > 0
-        THEN ROUND(counts.request_count * 100.0 / tot.total_requests, 2)
-        ELSE 0.0
-      END AS share_pct
-    FROM counts, tot
-    ORDER BY counts.request_count DESC, counts.cipher ASC
-    LIMIT 20
-  `.trim();
-  return { sql, params };
+  return buildDimensionBreakdownSql(SECURITY_DIMENSION_BREAKDOWNS.tls_ciphers, {
+    whereSql,
+    params,
+    ipCol,
+    availableColumns,
+  });
 }
 
 export function buildSecurityFingerprintCoverageSql(
@@ -1241,34 +1252,27 @@ export async function executeSecurityAggregates(
     tasks.push(runCoalescedSecurityDists(req, client, availableColumns, sections, response));
   }
 
-  if (sections.has("tls_fingerprints")) {
+  if (sections.has(SECURITY_DIMENSION_BREAKDOWNS.tls_fingerprints.section)) {
+    const spec = SECURITY_DIMENSION_BREAKDOWNS.tls_fingerprints;
     tasks.push(
       (async () => {
         const { sql, params } = buildSecurityTlsFingerprintsSql(req, availableColumns);
         const rows = await client.query(sql, params);
-        response.tls_fingerprints = rows.map((r) => ({
-          fingerprint: String(r.fingerprint ?? ""),
-          ip_count: Math.trunc(toNum(r.ip_count)),
-          request_count: Math.trunc(toNum(r.request_count)),
-        }));
+        response.tls_fingerprints = shapeDimensionBreakdownRows(spec, rows);
       })(),
     );
   }
 
-  if (sections.has("tls_ciphers")) {
-    if (!availableColumns.has("tls_cipher")) {
+  if (sections.has(SECURITY_DIMENSION_BREAKDOWNS.tls_ciphers.section)) {
+    const spec = SECURITY_DIMENSION_BREAKDOWNS.tls_ciphers;
+    if (!availableColumns.has(spec.field)) {
       response.tls_ciphers = [];
     } else {
       tasks.push(
         (async () => {
           const { sql, params } = buildSecurityTlsCiphersSql(req, availableColumns);
           const rows = await client.query(sql, params);
-          response.tls_ciphers = rows.map((r) => ({
-            cipher: String(r.cipher ?? ""),
-            ip_count: Math.trunc(toNum(r.ip_count)),
-            request_count: Math.trunc(toNum(r.request_count)),
-            share_pct: toNum(r.share_pct),
-          }));
+          response.tls_ciphers = shapeDimensionBreakdownRows(spec, rows);
         })(),
       );
     }
@@ -1716,8 +1720,11 @@ export async function executeSecurityAggregatesChunked(
     rdns_verification_available: false,
   };
 
-  const tlsFps = new Map<string, { reqs: number; ips: Hll }>();
-  const tlsCiphers = new Map<string, { reqs: number; ips: Hll }>();
+  const chunkedBreakdowns = new Map<string, Map<string, ChunkedDimensionEntry>>(
+    Object.values(SECURITY_DIMENSION_BREAKDOWNS)
+      .filter((spec) => sections.has(spec.section))
+      .map((spec) => [spec.section, new Map<string, ChunkedDimensionEntry>()]),
+  );
   let fpTotalRows = 0;
   let fpPopulated = 0;
   const reqDist = new Map<string, { count: number; minVal: number }>();
@@ -1749,38 +1756,12 @@ export async function executeSecurityAggregatesChunked(
     if (hasUa) anyHasUa = true;
     if (hasIp) anyHasIp = true;
 
-    if (sections.has("tls_fingerprints")) {
-      const rows = await client.query(
-        `SELECT CAST(tls_ciphers_sha AS VARCHAR) AS fingerprint, CAST(${ipCol} AS VARCHAR) AS ip, COUNT(*) AS cnt
-         FROM logs WHERE (${whereSql}) AND tls_ciphers_sha IS NOT NULL AND CAST(tls_ciphers_sha AS VARCHAR) != ''
-         GROUP BY 1, 2`,
-        params,
-      );
-      for (const r of rows) {
-        const fp = String(r.fingerprint ?? "");
-        const cnt = Math.trunc(toNum(r.cnt));
-        let entry = tlsFps.get(fp);
-        if (!entry) { entry = { reqs: 0, ips: new Hll() }; tlsFps.set(fp, entry); }
-        entry.reqs += cnt;
-        if (r.ip != null && String(r.ip) !== "") entry.ips.add(String(r.ip));
-      }
-    }
-
-    if (sections.has("tls_ciphers") && availableColumns.has("tls_cipher")) {
-      const rows = await client.query(
-        `SELECT CAST(tls_cipher AS VARCHAR) AS cipher, CAST(${ipCol} AS VARCHAR) AS ip, COUNT(*) AS cnt
-         FROM logs WHERE (${whereSql}) AND tls_cipher IS NOT NULL AND CAST(tls_cipher AS VARCHAR) != ''
-         GROUP BY 1, 2`,
-        params,
-      );
-      for (const r of rows) {
-        const cipher = String(r.cipher ?? "");
-        const cnt = Math.trunc(toNum(r.cnt));
-        let entry = tlsCiphers.get(cipher);
-        if (!entry) { entry = { reqs: 0, ips: new Hll() }; tlsCiphers.set(cipher, entry); }
-        entry.reqs += cnt;
-        if (r.ip != null && String(r.ip) !== "") entry.ips.add(String(r.ip));
-      }
+    for (const spec of Object.values(SECURITY_DIMENSION_BREAKDOWNS)) {
+      const acc = chunkedBreakdowns.get(spec.section);
+      if (!acc) continue;
+      if (spec.requireAvailableColumn && !availableColumns.has(spec.field)) continue;
+      const rows = await client.query(buildChunkedBreakdownSql(spec, whereSql, ipCol), params);
+      accumulateChunkedBreakdownRows(spec, acc, rows);
     }
 
     if (sections.has("fingerprint_coverage")) {
@@ -1923,28 +1904,13 @@ export async function executeSecurityAggregatesChunked(
     }
   });
 
-  if (sections.has("tls_fingerprints")) {
-    response.tls_fingerprints = [...tlsFps.entries()]
-      .sort((a, b) => b[1].reqs - a[1].reqs)
-      .slice(0, 20)
-      .map(([fingerprint, entry]) => ({
-        fingerprint,
-        ip_count: Math.round(entry.ips.count()),
-        request_count: entry.reqs,
-      }));
-  }
-  if (sections.has("tls_ciphers")) {
-    let totalCipherReqs = 0;
-    for (const entry of tlsCiphers.values()) totalCipherReqs += entry.reqs;
-    response.tls_ciphers = [...tlsCiphers.entries()]
-      .sort((a, b) => b[1].reqs - a[1].reqs || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
-      .slice(0, 20)
-      .map(([cipher, entry]) => ({
-        cipher,
-        ip_count: Math.round(entry.ips.count()),
-        request_count: entry.reqs,
-        share_pct: totalCipherReqs > 0 ? roundTo((entry.reqs * 100) / totalCipherReqs, 2) : 0.0,
-      }));
+  {
+    const fpSpec = SECURITY_DIMENSION_BREAKDOWNS.tls_fingerprints;
+    const fpAcc = chunkedBreakdowns.get(fpSpec.section);
+    if (fpAcc) response.tls_fingerprints = finalizeChunkedBreakdown(fpSpec, fpAcc);
+    const cipherSpec = SECURITY_DIMENSION_BREAKDOWNS.tls_ciphers;
+    const cipherAcc = chunkedBreakdowns.get(cipherSpec.section);
+    if (cipherAcc) response.tls_ciphers = finalizeChunkedBreakdown(cipherSpec, cipherAcc);
   }
   if (sections.has("fingerprint_coverage")) {
     response.fingerprint_coverage = { tls_ciphers_sha: fpTotalRows > 0 ? fpPopulated / fpTotalRows : 0.0 };

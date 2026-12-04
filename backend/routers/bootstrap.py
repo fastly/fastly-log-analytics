@@ -865,7 +865,12 @@ def _compute_log_fields_catalog(service_id: str | None) -> dict:
         "fields": fields,
         "insights": fr.INSIGHT_DEFINITIONS,
         "presets": {
-            name: {"label": p["label"], "description": p["description"], "groups": p["groups"]}
+            name: {
+                "label": p["label"],
+                "description": p["description"],
+                "groups": p["groups"],
+                **({"field_overrides": dict(p["field_overrides"])} if p.get("field_overrides") else {}),
+            }
             for name, p in fr.PRESETS.items()
         },
     }

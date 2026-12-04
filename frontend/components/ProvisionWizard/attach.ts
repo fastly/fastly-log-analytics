@@ -2,6 +2,7 @@ import { client, unwrapClient } from '@/lib/api'
 import { isCloudMode } from '@/lib/cloud-engine/mode'
 import type { components } from '@/types/api.generated'
 import type { LogFieldsConfig, ProvisionConfig, ValidateResponse } from './types'
+import { GENERATED_LOGGABLE_GROUP_IDS } from '@/lib/generated/catalogMeta.generated'
 
 // Cloud's attach mode logs a service whose capture VCL another install
 // manages; Cloud then owns only its marker, this endpoint and its condition.
@@ -13,7 +14,7 @@ export type AttachOffer =
   | { serviceId: string; available: true; missingFields: string[]; data: ValidateResponse }
   | { serviceId: string; available: false; reason: string }
 
-const ALL_LOG_FIELD_GROUPS = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M"]
+const ALL_LOG_FIELD_GROUPS = GENERATED_LOGGABLE_GROUP_IDS
 
 export type ScoringAttachCustomField = {
   name: string

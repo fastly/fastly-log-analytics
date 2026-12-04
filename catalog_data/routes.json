@@ -1,0 +1,509 @@
+{
+  "static_export_extra_prune_paths": [
+    "app/api",
+    "app/js",
+    "proxy.ts",
+    "instrumentation.ts",
+    "lib/proxy.test.ts",
+    "lib/networkTrust.test.ts",
+    "app/share",
+    "components/high-scale",
+    "__tests__",
+    "e2e",
+    "vitest.setup.ts",
+    "vitest.config.ts",
+    "playwright.config.ts",
+    "knip.config.ts",
+    "tsconfig.tsbuildinfo"
+  ],
+  "vcl_extra_pass_prefixes": [
+    "api",
+    "auth"
+  ],
+  "routes": [
+    {
+      "path": "/dashboard",
+      "friendly_name": "Dashboard",
+      "filter_page_label": "dashboard",
+      "nav": {
+        "group": "service",
+        "order": 0,
+        "name": "Dashboard",
+        "icon": "LayoutDashboard"
+      },
+      "analyst_visible": true,
+      "analyst_cloud_visible": true,
+      "map_prewarm": true,
+      "plotly_prewarm": true,
+      "cloud_rollup_prewarm": true,
+      "early_hints_duckdb": true,
+      "analytics_site_route": true,
+      "vcl_mode": "public_shell"
+    },
+    {
+      "path": "/control-room",
+      "friendly_name": "Control Room",
+      "nav": {
+        "group": "service",
+        "order": 1,
+        "name": "Control Room",
+        "icon": "Radio"
+      },
+      "analyst_visible": true,
+      "analyst_cloud_visible": true,
+      "hide_filter_bar": true,
+      "plotly_prewarm": true,
+      "early_hints_duckdb": true,
+      "analytics_site_route": true,
+      "vcl_mode": "public_shell"
+    },
+    {
+      "path": "/fastly-value",
+      "friendly_name": "Service Summary",
+      "nav": {
+        "group": "service",
+        "order": 2,
+        "name": "Service Summary",
+        "icon": "TrendingUp"
+      },
+      "analyst_visible": true,
+      "analyst_cloud_visible": true,
+      "plotly_prewarm": true,
+      "cloud_rollup_prewarm": true,
+      "early_hints_duckdb": true,
+      "analytics_site_route": true,
+      "vcl_mode": "public_shell"
+    },
+    {
+      "path": "/performance",
+      "friendly_name": "Performance",
+      "filter_page_label": "performance",
+      "nav": {
+        "group": "service",
+        "order": 3,
+        "name": "Performance",
+        "icon": "Timer"
+      },
+      "analyst_visible": true,
+      "analyst_cloud_visible": true,
+      "plotly_prewarm": true,
+      "cloud_rollup_prewarm": true,
+      "early_hints_duckdb": true,
+      "analytics_site_route": true,
+      "vcl_mode": "public_shell"
+    },
+    {
+      "path": "/origin",
+      "friendly_name": "Origin",
+      "filter_page_label": "origin",
+      "nav": {
+        "group": "service",
+        "order": 4,
+        "name": "Origin",
+        "icon": "Server"
+      },
+      "analyst_visible": true,
+      "analyst_cloud_visible": true,
+      "plotly_prewarm": true,
+      "cloud_rollup_prewarm": true,
+      "early_hints_duckdb": true,
+      "analytics_site_route": true,
+      "vcl_mode": "public_shell"
+    },
+    {
+      "path": "/security",
+      "friendly_name": "Security",
+      "filter_page_label": "security",
+      "nav": {
+        "group": "service",
+        "order": 5,
+        "name": "Security",
+        "icon": "Shield"
+      },
+      "analyst_visible": true,
+      "analyst_cloud_visible": true,
+      "map_prewarm": true,
+      "plotly_prewarm": true,
+      "cloud_rollup_prewarm": true,
+      "early_hints_duckdb": true,
+      "analytics_site_route": true,
+      "vcl_mode": "public_shell"
+    },
+    {
+      "path": "/insights",
+      "friendly_name": "Insights",
+      "nav": {
+        "group": "service",
+        "order": 6,
+        "name": "Insights",
+        "icon": "Sparkles"
+      },
+      "analyst_visible": true,
+      "analyst_cloud_visible": true,
+      "hide_filter_bar": true,
+      "plotly_prewarm": true,
+      "cloud_rollup_prewarm": true,
+      "early_hints_duckdb": true,
+      "analytics_site_route": true,
+      "vcl_mode": "public_shell"
+    },
+    {
+      "path": "/network",
+      "friendly_name": "Network",
+      "filter_page_label": "network",
+      "nav": {
+        "group": "service",
+        "order": 7,
+        "name": "Network",
+        "icon": "Network"
+      },
+      "analyst_visible": true,
+      "analyst_cloud_visible": true,
+      "map_prewarm": true,
+      "plotly_prewarm": true,
+      "cloud_rollup_prewarm": true,
+      "early_hints_duckdb": true,
+      "analytics_site_route": true,
+      "vcl_mode": "public_shell"
+    },
+    {
+      "path": "/streaming",
+      "friendly_name": "Streaming",
+      "nav": {
+        "group": "service",
+        "order": 8,
+        "name": "Streaming",
+        "icon": "Play",
+        "requires_cmcd": true
+      },
+      "analyst_visible": true,
+      "analyst_cloud_visible": true,
+      "plotly_prewarm": true,
+      "cloud_rollup_prewarm": true,
+      "early_hints_duckdb": true,
+      "analytics_site_route": true,
+      "vcl_mode": "public_shell"
+    },
+    {
+      "path": "/rum",
+      "friendly_name": "RUM",
+      "nav": {
+        "group": "service",
+        "order": 9,
+        "name": "RUM",
+        "icon": "Eye",
+        "requires_rum": true
+      },
+      "analyst_visible": true,
+      "analyst_cloud_visible": true,
+      "cloud_rollup_prewarm": true,
+      "cloud_raw_scan_prewarm": true,
+      "early_hints_duckdb": true,
+      "analytics_site_route": true,
+      "vcl_mode": "public_shell"
+    },
+    {
+      "path": "/sessions",
+      "friendly_name": "Sessions",
+      "filter_page_label": "sessions",
+      "nav": {
+        "group": "service",
+        "order": 10,
+        "name": "Sessions",
+        "icon": "Users"
+      },
+      "analyst_visible": true,
+      "analyst_cloud_visible": true,
+      "cloud_raw_scan_prewarm": true,
+      "early_hints_duckdb": true,
+      "analytics_site_route": true,
+      "vcl_mode": "public_shell"
+    },
+    {
+      "path": "/sessions/detail",
+      "friendly_name": "Session Details",
+      "analyst_visible": true,
+      "analyst_cloud_visible": true,
+      "hide_filter_bar": true,
+      "early_hints_duckdb": true,
+      "analytics_site_route": true
+    },
+    {
+      "path": "/sessions/stream",
+      "friendly_name": "Stream Details",
+      "analyst_visible": true,
+      "analyst_cloud_visible": true,
+      "hide_filter_bar": true,
+      "plotly_prewarm": true,
+      "early_hints_duckdb": true,
+      "analytics_site_route": true
+    },
+    {
+      "path": "/usage",
+      "friendly_name": "Usage and Cost",
+      "filter_page_label": "usage",
+      "nav": {
+        "group": "service",
+        "order": 11,
+        "name": "Usage & Cost",
+        "icon": "Activity"
+      },
+      "analyst_visible": false,
+      "analyst_cloud_visible": true,
+      "analyst_blocked_prefix": "/usage",
+      "plotly_prewarm": true,
+      "analytics_site_route": true,
+      "cloud_unauthenticated_static": true
+    },
+    {
+      "path": "/query",
+      "friendly_name": "Query",
+      "filter_page_label": "query",
+      "nav": {
+        "group": "service",
+        "order": 12,
+        "name": "Query",
+        "icon": "Search"
+      },
+      "analyst_visible": true,
+      "analyst_cloud_visible": true,
+      "cloud_raw_scan_prewarm": true,
+      "analytics_site_route": true,
+      "vcl_mode": "public_shell"
+    },
+    {
+      "path": "/alerts",
+      "friendly_name": "Alerts",
+      "nav": {
+        "group": "service",
+        "order": 13,
+        "name": "Alerts",
+        "icon": "Bell"
+      },
+      "analyst_visible": false,
+      "analyst_cloud_visible": false,
+      "analyst_blocked_prefix": "/alerts",
+      "hide_filter_bar": true,
+      "cloud_pruned_nav": true,
+      "static_export_prune_path": "app/alerts"
+    },
+    {
+      "path": "/logs",
+      "friendly_name": "Data Management",
+      "nav": {
+        "group": "service",
+        "order": 14,
+        "name": "Data Management",
+        "icon": "Database"
+      },
+      "analyst_visible": false,
+      "analyst_cloud_visible": false,
+      "analyst_blocked_prefix": "/logs",
+      "analytics_site_route": true,
+      "admin_page_root": true,
+      "vcl_mode": "admin_shell"
+    },
+    {
+      "path": "/assets-shield",
+      "friendly_name": "Assets & Shield",
+      "analyst_visible": true,
+      "analyst_cloud_visible": true,
+      "cloud_rollup_prewarm": true,
+      "early_hints_duckdb": true,
+      "analytics_site_route": true,
+      "vcl_mode": "public_shell"
+    },
+    {
+      "path": "/high-scale/request-facts",
+      "friendly_name": "Request Facts",
+      "analyst_visible": false,
+      "analyst_cloud_visible": false,
+      "analyst_blocked_prefix": "/high-scale",
+      "cloud_pruned_nav": true,
+      "static_export_prune_path": "app/high-scale"
+    },
+    {
+      "path": "/cache",
+      "friendly_name": "Browser Cache",
+      "nav": {
+        "group": "system",
+        "order": 0,
+        "name": "Browser Cache",
+        "icon": "HardDrive",
+        "cloud_only": true
+      },
+      "analyst_visible": true,
+      "analyst_cloud_visible": true,
+      "wizard_exempt_prefix": true,
+      "hide_filter_bar": true,
+      "analytics_site_route": true
+    },
+    {
+      "path": "/admin",
+      "friendly_name": "Admin",
+      "nav": {
+        "group": "system",
+        "order": 1,
+        "name": "Admin",
+        "icon": "Settings"
+      },
+      "analyst_visible": false,
+      "analyst_cloud_visible": false,
+      "analyst_blocked_prefix": "/admin",
+      "wizard_exempt_prefix": true,
+      "hide_filter_bar": true,
+      "analytics_site_route": true,
+      "admin_page_root": true,
+      "vcl_mode": "admin_shell"
+    },
+    {
+      "path": "/admin/clickhouse",
+      "friendly_name": "ClickHouse Admin",
+      "analyst_visible": false,
+      "analyst_cloud_visible": false,
+      "cloud_pruned_admin": true,
+      "static_export_prune_path": "app/admin/clickhouse"
+    },
+    {
+      "path": "/admin/queue",
+      "friendly_name": "Queue Admin",
+      "analyst_visible": false,
+      "analyst_cloud_visible": false,
+      "cloud_pruned_admin": true,
+      "static_export_prune_path": "app/admin/queue"
+    },
+    {
+      "path": "/admin/queries",
+      "friendly_name": "Active Queries",
+      "analyst_visible": false,
+      "analyst_cloud_visible": false,
+      "cloud_pruned_admin": true,
+      "static_export_prune_path": "app/admin/queries"
+    },
+    {
+      "path": "/admin/share",
+      "friendly_name": "Dashboard Sharing",
+      "analyst_visible": false,
+      "analyst_cloud_visible": false,
+      "analytics_site_route": true
+    },
+    {
+      "path": "/admin/usage-log",
+      "friendly_name": "Usage Log",
+      "analyst_visible": false,
+      "analyst_cloud_visible": false,
+      "analytics_site_route": true
+    },
+    {
+      "path": "/admin/rum",
+      "friendly_name": "RUM Admin",
+      "analyst_visible": false,
+      "analyst_cloud_visible": false,
+      "analytics_site_route": true
+    },
+    {
+      "path": "/admin/session-scoring",
+      "friendly_name": "Session Scoring",
+      "analyst_visible": false,
+      "analyst_cloud_visible": false,
+      "cloud_raw_scan_prewarm": true,
+      "analytics_site_route": true
+    },
+    {
+      "path": "/how-it-works",
+      "friendly_name": "How it works",
+      "nav": {
+        "group": "system",
+        "order": 2,
+        "name": "How it works",
+        "icon": "BookOpen"
+      },
+      "analyst_visible": true,
+      "analyst_cloud_visible": true,
+      "public_page": true,
+      "hide_filter_bar": true,
+      "analytics_site_route": true,
+      "cloud_unauthenticated_static": true
+    },
+    {
+      "path": "/share-login",
+      "friendly_name": "Sign in",
+      "analyst_visible": true,
+      "analyst_cloud_visible": true,
+      "wizard_exempt_prefix": true,
+      "auth_route": true,
+      "analytics_site_route": true,
+      "setup_page": true,
+      "vcl_mode": "pass_auth"
+    },
+    {
+      "path": "/share-login/acknowledge",
+      "friendly_name": "Sign in",
+      "analyst_visible": true,
+      "analyst_cloud_visible": true,
+      "auth_route": true,
+      "analytics_site_route": true
+    },
+    {
+      "path": "/setup",
+      "friendly_name": "Setup",
+      "virtual_cloud_route": true,
+      "analyst_visible": true,
+      "analyst_cloud_visible": true,
+      "analytics_site_route": true,
+      "setup_page": true,
+      "legacy_auth_redirect": true,
+      "vcl_mode": "pass_auth"
+    },
+    {
+      "path": "/sign-in",
+      "friendly_name": "Sign in",
+      "virtual_cloud_route": true,
+      "analyst_visible": true,
+      "analyst_cloud_visible": true,
+      "analytics_site_route": true,
+      "legacy_auth_redirect": true,
+      "vcl_ratelimit_pass": true
+    },
+    {
+      "path": "/invite",
+      "friendly_name": "Invite",
+      "virtual_cloud_route": true,
+      "analyst_visible": true,
+      "analyst_cloud_visible": true,
+      "analytics_site_route": true,
+      "legacy_auth_redirect": true,
+      "vcl_ratelimit_pass": true
+    },
+    {
+      "path": "/provision",
+      "friendly_name": "Provision",
+      "virtual_cloud_route": true,
+      "analyst_visible": false,
+      "analyst_cloud_visible": false,
+      "analytics_site_route": true,
+      "admin_page_root": true,
+      "vcl_mode": "admin_shell"
+    },
+    {
+      "path": "/log-fields",
+      "friendly_name": "Log Fields",
+      "virtual_cloud_route": true,
+      "analyst_visible": false,
+      "analyst_cloud_visible": false,
+      "analytics_site_route": true,
+      "admin_page_root": true,
+      "vcl_mode": "admin_shell"
+    },
+    {
+      "path": "/services",
+      "friendly_name": "Services",
+      "virtual_cloud_route": true,
+      "analyst_visible": false,
+      "analyst_cloud_visible": false,
+      "analytics_site_route": true,
+      "admin_page_root": true,
+      "vcl_mode": "admin_shell"
+    }
+  ]
+}

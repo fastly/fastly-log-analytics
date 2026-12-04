@@ -48,6 +48,7 @@ class LogFieldCatalogGroup(WireSafeModel):
     note: str | None
     recommended_with: list[str] | None
     total_bytes: int
+    default_bytes: int | None = None
     fields: list[str]
 
 
@@ -64,6 +65,7 @@ class LogFieldPreset(WireSafeModel):
     label: str
     description: str
     groups: list[str]
+    field_overrides: dict[str, bool] | None = None
 
 
 class LogFieldsCatalogResponse(WireSafeModel):
