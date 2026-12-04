@@ -460,6 +460,7 @@ DIMENSIONS_BY_DOMAIN: dict[str, tuple[str, ...]] = {
         "ja3",
         "ja4",
         "tls_ciphers_sha",
+        "tls_cipher",
         "io_input_format",
         "io_output_format",
     ),

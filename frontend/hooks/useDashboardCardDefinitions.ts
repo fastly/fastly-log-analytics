@@ -59,7 +59,7 @@ export const CARD_CATEGORIES: CardCategory[] = [
       '_bot_name', '_ngwaf_bot_name', 'waf_sig_ind', 'edge_score_reason_ind',
       'waf', 'waf_resp', 'waf_ms',
       'p_type', 'p_desc',
-      'ja3', 'ja4', 'tls_ciphers_sha',
+      'ja3', 'ja4', 'tls_ciphers_sha', 'tls_cipher',
     ],
     tint: { bg: 'bg-rose-50/60 dark:bg-rose-950/40', border: 'border-rose-200/70 dark:border-rose-900/60', dot: 'bg-rose-500' },
   },

@@ -15513,7 +15513,7 @@ export interface components {
              */
             bucket_seconds: number;
             /** Sections */
-            sections?: ("verified_bots_ts" | "ngwaf_verified_bots" | "ngwaf_verified_bots_ts" | "wellknown_bots" | "bot_efficiency" | "tls_fingerprints" | "fingerprint_coverage" | "req_size_dist" | "top_ips_header" | "ipv6_adoption" | "proxy_dist" | "conn_reuse_dist" | "proxies" | "top_bots")[] | null;
+            sections?: ("verified_bots_ts" | "ngwaf_verified_bots" | "ngwaf_verified_bots_ts" | "wellknown_bots" | "bot_efficiency" | "tls_fingerprints" | "tls_ciphers" | "fingerprint_coverage" | "req_size_dist" | "top_ips_header" | "ipv6_adoption" | "proxy_dist" | "conn_reuse_dist" | "proxies" | "top_bots")[] | null;
         };
         /** SecurityAggregatesResponse */
         SecurityAggregatesResponse: {
@@ -15582,6 +15582,11 @@ export interface components {
              * @default []
              */
             tls_fingerprints: components["schemas"]["TlsFingerprintRow"][];
+            /**
+             * Tls Ciphers
+             * @default []
+             */
+            tls_ciphers: components["schemas"]["TlsCipherRow"][];
             /**
              * Fingerprint Coverage
              * @default {}
@@ -17072,6 +17077,19 @@ export interface components {
             baseline_read_p95_ms: number;
             /** Window Requests */
             window_requests: number;
+        } & {
+            [key: string]: unknown;
+        };
+        /** TlsCipherRow */
+        TlsCipherRow: {
+            /** Cipher */
+            cipher?: string | null;
+            /** Ip Count */
+            ip_count?: number | null;
+            /** Request Count */
+            request_count?: number | null;
+            /** Share Pct */
+            share_pct?: number | null;
         } & {
             [key: string]: unknown;
         };
@@ -19020,7 +19038,7 @@ export interface operations {
                 range_token?: string | null;
                 anchor?: string | null;
                 bucket_seconds?: number;
-                sections?: ("verified_bots_ts" | "ngwaf_verified_bots" | "ngwaf_verified_bots_ts" | "wellknown_bots" | "bot_efficiency" | "tls_fingerprints" | "fingerprint_coverage" | "req_size_dist" | "top_ips_header" | "ipv6_adoption" | "proxy_dist" | "conn_reuse_dist" | "proxies" | "top_bots")[] | null;
+                sections?: ("verified_bots_ts" | "ngwaf_verified_bots" | "ngwaf_verified_bots_ts" | "wellknown_bots" | "bot_efficiency" | "tls_fingerprints" | "tls_ciphers" | "fingerprint_coverage" | "req_size_dist" | "top_ips_header" | "ipv6_adoption" | "proxy_dist" | "conn_reuse_dist" | "proxies" | "top_bots")[] | null;
                 service?: string | null;
                 service_id?: string | null;
             };

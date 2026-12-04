@@ -47,6 +47,7 @@ from backend.repositories.utils.response_shaping import (
     clamp_bucket_seconds,
     finish_security_proxies,
     shape_security_bucket_rows,
+    shape_security_cipher_row,
     shape_security_fingerprint_row,
     shape_security_ngwaf_bot_row,
     shape_security_ngwaf_top_bot_row,
@@ -182,6 +183,24 @@ def _tls_fingerprints(service: HighScaleService, scope: _Scope) -> list[dict[str
         "GROUP BY fingerprint ORDER BY request_count DESC LIMIT 20",
     )
     return [shape_security_fingerprint_row(r["fingerprint"], r["ip_count"], int(r["request_count"])) for r in rows]
+
+
+def _tls_ciphers(service: HighScaleService, scope: _Scope) -> list[dict[str, Any]]:
+    is_real_ch = is_real_clickhouse_client(service.client)
+    uniq_fn = "uniqCombined64" if is_real_ch else "uniqExact"
+    rows = _run(
+        service,
+        scope,
+        "tls_ciphers",
+        f"SELECT custom_fields['tls_cipher'] AS cipher, {uniq_fn}(client_ip) AS ip_count, count() AS request_count "
+        "FROM request_facts WHERE __WHERE__ AND custom_fields['tls_cipher'] != '' "
+        "GROUP BY cipher ORDER BY request_count DESC, cipher ASC",
+    )
+    total_requests = sum(int(r.get("request_count") or 0) for r in rows)
+    return [
+        shape_security_cipher_row(r["cipher"], r["ip_count"], int(r["request_count"]), total_requests)
+        for r in rows[:20]
+    ]
 
 
 def _fingerprint_coverage(service: HighScaleService, scope: _Scope) -> dict[str, float]:
@@ -912,22 +931,44 @@ def _sec_combined_overview(
 
 
 def _sec_combined_tls_ips(
-    service: HighScaleService, scope: _Scope, mask_ips: bool, sec_base_key: str | None, *, stride: int = 1
+    service: HighScaleService,
+    scope: _Scope,
+    mask_ips: bool,
+    sec_base_key: str | None,
+    *,
+    stride: int = 1,
+    include_ciphers: bool = False,
 ) -> dict[str, Any]:
     pk_sample = _security_pk_sample_clause(scope, stride)
-    sql = (
-        "SELECT kind, k, v1, v2 FROM ("
+    fp_sql = (
+        f"SELECT kind, k, v1, v2{', v3' if include_ciphers else ''} FROM ("
         "SELECT 'fp' AS kind, custom_fields['tls_ciphers_sha'] AS k, "
-        "toUInt64(uniqCombined64(client_ip)) AS v1, toUInt64(count()) AS v2 "
+        "toUInt64(uniqCombined64(client_ip)) AS v1, toUInt64(count()) AS v2"
+        f"{', toUInt64(0) AS v3' if include_ciphers else ''} "
         f"FROM request_facts PREWHERE __WHERE__{pk_sample} AND custom_fields['tls_ciphers_sha'] != '' "
         "GROUP BY k ORDER BY v2 DESC LIMIT 20"
-        ") UNION ALL "
-        "SELECT kind, k, v1, v2 FROM ("
-        "SELECT 'ip' AS kind, client_ip AS k, toUInt64(max(h)) AS v1, toUInt64(0) AS v2 FROM ("
+        ")"
+    )
+    ip_sql = (
+        f"SELECT kind, k, v1, v2{', v3' if include_ciphers else ''} FROM ("
+        f"SELECT 'ip' AS kind, client_ip AS k, toUInt64(max(h)) AS v1, toUInt64(0) AS v2"
+        f"{', toUInt64(0) AS v3' if include_ciphers else ''} FROM ("
         "SELECT client_ip, toUInt64OrNull(custom_fields['req_header_bytes']) AS h "
         f"FROM request_facts PREWHERE __WHERE__{pk_sample} AND client_ip != '' AND custom_fields['req_header_bytes'] != ''"
         ") WHERE h IS NOT NULL GROUP BY k ORDER BY v1 DESC LIMIT 10)"
     )
+    parts = [fp_sql, ip_sql]
+    if include_ciphers:
+        parts.append(
+            "SELECT kind, k, v1, v2, v3 FROM ("
+            "SELECT 'cipher' AS kind, k, v1, v2, toUInt64(sum(v2) OVER ()) AS v3 FROM ("
+            "SELECT custom_fields['tls_cipher'] AS k, "
+            "toUInt64(uniqCombined64(client_ip)) AS v1, toUInt64(count()) AS v2 "
+            f"FROM request_facts PREWHERE __WHERE__{pk_sample} AND custom_fields['tls_cipher'] != '' "
+            "GROUP BY k"
+            ") ORDER BY v2 DESC, k ASC LIMIT 20)"
+        )
+    sql = " UNION ALL ".join(parts)
     rows = _run(service, scope, "tls_and_ips", sql)
     fps = [
         shape_security_fingerprint_row(r["k"], r["v1"], int(r["v2"]) * stride)
@@ -941,10 +982,18 @@ def _sec_combined_tls_ips(
     ]
     fps.sort(key=lambda x: x["request_count"], reverse=True)
     ips.sort(key=lambda x: x["max_header"], reverse=True)
-    bundle = {
+    bundle: dict[str, Any] = {
         "tls_fingerprints": fps,
         "top_ips_header": ips,
     }
+    if include_ciphers:
+        cipher_rows = [r for r in rows if str(r.get("kind") or "") == "cipher"]
+        total_cipher_reqs = max((int(r.get("v3") or 0) * stride for r in cipher_rows), default=0)
+        ciphers = [
+            shape_security_cipher_row(r["k"], r["v1"], int(r["v2"]) * stride, total_cipher_reqs) for r in cipher_rows
+        ]
+        ciphers.sort(key=lambda x: (-x["request_count"], str(x["cipher"] or "")))
+        bundle["tls_ciphers"] = ciphers
     _populate_sec_memo_bundle(sec_base_key, bundle)
     return bundle
 
@@ -1068,6 +1117,11 @@ def security_aggregates(
                 )
             )
         )
+        fold_ciphers_in_tls_ips = (
+            use_combined_tls_ips
+            and want("tls_ciphers")
+            and (sec_base_key is None or f"{sec_base_key}:tls_ciphers" not in _security_memo.cache)
+        )
         span_s = (
             (scope.end - scope.start).total_seconds() if (scope.start is not None and scope.end is not None) else 0.0
         )
@@ -1085,12 +1139,19 @@ def security_aggregates(
             (
                 "_combined_tls_ips",
                 use_combined_tls_ips,
-                lambda: _sec_combined_tls_ips(service, scope, mask_ips, sec_base_key, stride=stride),
+                lambda: _sec_combined_tls_ips(
+                    service, scope, mask_ips, sec_base_key, stride=stride, include_ciphers=fold_ciphers_in_tls_ips
+                ),
             ),
             (
                 "tls_fingerprints",
                 want("tls_fingerprints") and not use_combined_tls_ips,
                 lambda: _tls_fingerprints(service, scope),
+            ),
+            (
+                "tls_ciphers",
+                want("tls_ciphers") and not fold_ciphers_in_tls_ips,
+                lambda: _tls_ciphers(service, scope),
             ),
             (
                 "_combined_overview",

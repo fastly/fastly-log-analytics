@@ -42,6 +42,7 @@ describe("section-name contract parity", () => {
     ]);
     expect(ALL_SECURITY_SECTIONS).toEqual([
       "tls_fingerprints",
+      "tls_ciphers",
       "fingerprint_coverage",
       "req_size_dist",
       "top_ips_header",
@@ -63,6 +64,7 @@ describe("section-name contract parity", () => {
     expectTypeOf(ALL_SECURITY_SECTIONS).toEqualTypeOf<
       readonly [
         "tls_fingerprints",
+        "tls_ciphers",
         "fingerprint_coverage",
         "req_size_dist",
         "top_ips_header",

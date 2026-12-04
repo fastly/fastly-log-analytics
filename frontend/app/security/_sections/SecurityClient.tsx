@@ -4,7 +4,7 @@ import React from 'react'
 import dynamic from 'next/dynamic'
 import { parseAsStringLiteral, useQueryState } from 'nuqs'
 import { useTimezone, useColumnVisibility } from '@/hooks/useSSE'
-import { useFieldLabel } from '@/hooks/useBootstrap'
+import { useActiveLogFields, useFieldLabel } from '@/hooks/useBootstrap'
 import { useTimeLayout, type RangeWire } from '@/lib/utils'
 import { useAnalyticsReportQuery, useReportRangeAnchor } from '@/hooks/useDashboardCards'
 import { ReportLayout } from '@/components/ReportLayout'
@@ -91,10 +91,22 @@ function SecurityBody({
   const commonTimeLayout = useTimeLayout(startTime, endTime, timezone)
   const [activeTab, setActiveTab] = useQueryState('tab', securityTabParser)
   const [fingerprintVisibility, setFingerprintVisibility, onFingerprintVisChange] = useColumnVisibility()
+  const [cipherVisibility, setCipherVisibility, onCipherVisChange] = useColumnVisibility()
   const [topIpVisibility, setTopIpVisibility, onTopIpVisChange] = useColumnVisibility()
   const [botVisibility, setBotVisibility, onBotVisChange] = useColumnVisibility()
   const [botEfficiencyVisibility, setBotEfficiencyVisibility, onBotEfficiencyVisChange] = useColumnVisibility()
   const [ngwafBotVisibility, setNgwafBotVisibility] = useColumnVisibility()
+
+  const { ready: activeFieldsReady, isFieldActive } = useActiveLogFields(activeServiceId)
+  const showTlsCiphers = activeFieldsReady && isFieldActive('tls_cipher')
+  const summarySections = React.useMemo<SecuritySections>(
+    () => (showTlsCiphers ? [...SUMMARY_SECTIONS, 'tls_ciphers'] : SUMMARY_SECTIONS),
+    [showTlsCiphers],
+  )
+  const wafActivitySections = React.useMemo<SecuritySections>(
+    () => (showTlsCiphers ? [...WAF_ACTIVITY_SECTIONS, 'tls_ciphers'] : WAF_ACTIVITY_SECTIONS),
+    [showTlsCiphers],
+  )
 
   const cloudMode = isCloudMode()
   const unfiltered = !hasFilterValues(filterPayload)
@@ -126,14 +138,14 @@ function SecurityBody({
   }
 
   // Defer the `proxies` section (geo/RTT columns) until the Proxy Watchdog tab is active.
-  const mainSections = rollupFirst ? WAF_ACTIVITY_RAW_SECTIONS : WAF_ACTIVITY_SECTIONS
+  const mainSections = rollupFirst ? WAF_ACTIVITY_RAW_SECTIONS : wafActivitySections
 
   const securityQuery = useAnalyticsReportQuery<SecurityData | undefined>({
     namespace: ['security', 'aggregates'],
     serviceId: activeServiceId,
     filterPayload,
     range,
-    keyParts: cloudMode ? [bucketSeconds, mainSections] : [bucketSeconds],
+    keyParts: cloudMode ? [bucketSeconds, mainSections] : [bucketSeconds, showTlsCiphers],
     queryFn: ({ rangeBody, signal }) => fetchSecurity(mainSections, rangeBody, signal),
   })
 
@@ -152,9 +164,9 @@ function SecurityBody({
     serviceId: activeServiceId,
     filterPayload,
     range,
-    keyParts: [bucketSeconds],
+    keyParts: [bucketSeconds, summarySections],
     queryOptions: { enabled: rollupFirst },
-    queryFn: ({ rangeBody, signal }) => fetchSecurity(SUMMARY_SECTIONS, rangeBody, signal),
+    queryFn: ({ rangeBody, signal }) => fetchSecurity(summarySections, rangeBody, signal),
   })
 
   const rawData = securityQuery.data
@@ -224,6 +236,10 @@ function SecurityBody({
           fingerprintVisibility={fingerprintVisibility}
           setFingerprintVisibility={setFingerprintVisibility}
           onFingerprintVisChange={onFingerprintVisChange}
+          showTlsCiphers={showTlsCiphers}
+          cipherVisibility={cipherVisibility}
+          setCipherVisibility={setCipherVisibility}
+          onCipherVisChange={onCipherVisChange}
         />
         <HeaderAnomaliesSection
           {...qCommon}

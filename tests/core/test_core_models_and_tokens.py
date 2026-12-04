@@ -43,6 +43,7 @@ from backend.core.log_fields import (
     generate_log_format,
     get_catalog_for_api,
     get_required_edge_headers,
+    lint_log_format,
     resolve_enabled_fields,
     validate_custom_field,
 )
@@ -1253,9 +1254,25 @@ def test_generate_log_format_and_field_overrides_and_default_off():
     fmt_ovr = generate_log_format({"groups": [], "field_overrides": {"url": True, "country": True}})
     assert '"url":' in fmt_ovr and '"country":' in fmt_ovr and '"pop":' not in fmt_ovr
 
-    assert DEFAULT_OFF_FIELD_IDS == frozenset({"trace_id", "span_id", "sample_prob"})
+    assert DEFAULT_OFF_FIELD_IDS == frozenset({"trace_id", "span_id", "sample_prob", "tls_cipher"})
     enabled = resolve_enabled_fields({"groups": ["H"], "field_overrides": {}})
-    assert "cookie_session" not in enabled and {"ja3", "ja4", "tls_ciphers_sha"} <= set(enabled)
+    assert (
+        "cookie_session" not in enabled
+        and "tls_cipher" not in enabled
+        and {"ja3", "ja4", "tls_ciphers_sha"} <= set(enabled)
+    )
+    cfg_tls_cipher = {"groups": ["H"], "field_overrides": {"tls_cipher": True}}
+    assert "tls_cipher" in resolve_enabled_fields(cfg_tls_cipher)
+    fmt_tls_cipher = generate_log_format(cfg_tls_cipher)
+    assert (
+        '"tls_cipher":"%{json.escape(if(req.http.x-fos-edge-data:tls_cipher != "", req.http.x-fos-edge-data:tls_cipher, tls.client.cipher))}V"'
+        in fmt_tls_cipher
+    )
+    assert "tls_cipher" in get_required_edge_headers(cfg_tls_cipher)
+    capture_tls_cipher = generate_capture_vcl(cfg_tls_cipher)
+    assert "set req.http.x-fos-edge-data:tls_cipher = tls.client.cipher;" in capture_tls_cipher["recv"]
+    ok_lint, lint_msg = lint_log_format(fmt_tls_cipher, capture_tls_cipher)
+    assert ok_lint, lint_msg
     for preset_name in ("security", "full"):
         preset = PRESETS[preset_name]
         assert "cookie_session" not in resolve_enabled_fields(

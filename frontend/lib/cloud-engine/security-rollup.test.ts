@@ -48,6 +48,7 @@ type Row = {
   ts: number | null;
   ip: string | null;
   tls: string | null;
+  cipher: string | null;
   hdr: number | null;
   conn: number | null;
   v6: boolean | null;
@@ -69,6 +70,13 @@ function spread<T>(counts: [T, number][], n: number): T[] {
  */
 function syntheticRows(windows: ManifestFile[]): Row[][] {
   const n = windows.reduce((sum, file) => sum + Number(/-n(\d+)\.parquet$/.exec(file.key)![1]), 0);
+  const cipher = spread<string | null>([
+    ["TLS_AES_128_GCM_SHA256", 900],
+    ["TLS_CHACHA20_POLY1305_SHA256", 315],
+    ["ECDHE-RSA-AES128-GCM-SHA256", 150],
+    ["", 100],
+    [null, 135],
+  ], n);
   const tls = spread<string | null>([
     ...Array.from({ length: 22 }, (_, k) => [`fp-${String(k).padStart(2, "0")}`, (22 - k) * 5] as [string, number]),
     ["", 150], [null, 185],
@@ -87,6 +95,7 @@ function syntheticRows(windows: ManifestFile[]): Row[][] {
         ts: i % 53 === 7 ? null : start + Math.floor((j * 900_000) / rows),
         ip: i % 61 === 0 ? null : `10.0.${i % 40}.${(i >> 3) % 9}`,
         tls: tls[i],
+        cipher: cipher[i],
         hdr: hdr[i % hdr.length],
         conn: conn[i % conn.length],
         v6: i % 17 === 0 ? null : i % 5 === 0 || (i % 7 === 0 && start >= T0 + HOUR),
@@ -106,6 +115,7 @@ function rawParquet(rows: Row[], customProxyType = false): ArrayBuffer {
       { name: "ts_ms", type: "INT64", data: rows.map((r) => (r.ts === null ? null : BigInt(r.ts))) },
       { name: "ip", type: "STRING", data: rows.map((r) => r.ip) },
       { name: "tls_ciphers_sha", type: "STRING", data: rows.map((r) => r.tls) },
+      { name: "tls_cipher", type: "STRING", data: rows.map((r) => r.cipher) },
       { name: "req_header_bytes", type: "INT64", data: rows.map((r) => (r.hdr === null ? null : BigInt(r.hdr))) },
       { name: "conn_requests", type: "INT64", data: rows.map((r) => (r.conn === null ? null : BigInt(r.conn))) },
       { name: "is_ipv6", type: "BOOLEAN", data: rows.map((r) => r.v6) },
@@ -161,6 +171,7 @@ function summaryParquet(rows: Row[], options: SummaryOptions = {}): ArrayBuffer 
   const fields: [string, (r: Row) => string | null][] = [
     ["ip", (r) => r.ip],
     ["tls_ciphers_sha", (r) => r.tls],
+    ["tls_cipher", (r) => r.cipher],
     ["conn_requests", (r) => (r.conn === null ? null : String(r.conn))],
     ["is_ipv6", (r) => (r.v6 === null ? null : String(r.v6))],
     ["p_type", (r) => r.ptype],
@@ -172,7 +183,7 @@ function summaryParquet(rows: Row[], options: SummaryOptions = {}): ArrayBuffer 
       const value = get(r);
       if (value === null) continue;
       add(counts, value);
-      if (field === "tls_ciphers_sha" && r.ip !== null) {
+      if ((field === "tls_ciphers_sha" || field === "tls_cipher") && r.ip !== null) {
         const hll = sketches.get(value) ?? new Hll();
         hll.add(r.ip);
         sketches.set(value, hll);
@@ -215,7 +226,7 @@ async function rollupOf(list: ManifestFile[], buffers = SYNTH): Promise<Security
 }
 
 const SECTIONS: SecuritySectionName[] = [
-  "ngwaf_verified_bots", "ngwaf_verified_bots_ts", "tls_fingerprints", "fingerprint_coverage", "req_size_dist",
+  "ngwaf_verified_bots", "ngwaf_verified_bots_ts", "tls_fingerprints", "tls_ciphers", "fingerprint_coverage", "req_size_dist",
   "ipv6_adoption", "proxy_dist", "conn_reuse_dist", "verified_bots_ts",
 ];
 const ROW_SECTIONS: SecuritySectionName[] = ["top_ips_header", "wellknown_bots", "bot_efficiency", "top_bots", "proxies"];
@@ -242,12 +253,14 @@ function rawAnswer(buffers: Record<string, ArrayBuffer>, raw: ManifestFile[], se
   }, read));
 }
 
-/** Raw and rollup answers agree exactly, but fingerprint IP counts within HLL error. */
+/** Raw and rollup answers agree exactly, but fingerprint/cipher IP counts within HLL error. */
 function expectParity(got: SecurityAggregatesResponse | null, want: SecurityAggregatesResponse) {
   expect(got).not.toBeNull();
-  const { rollup: _meta, tls_fingerprints: gotFp, ...rest } = got as SecurityAggregatesResponse & { rollup: unknown };
+  const { rollup: _meta, tls_fingerprints: gotFp, tls_ciphers: gotCiphers, ...rest } =
+    got as SecurityAggregatesResponse & { rollup: unknown };
   const {
     tls_fingerprints: wantFp,
+    tls_ciphers: wantCiphers,
     ngwaf_configured: _ngwafConfigured,
     ngwaf_verified_bots: _ngwafBots,
     ngwaf_verified_bots_ts: _ngwafBotsTs,
@@ -256,6 +269,8 @@ function expectParity(got: SecurityAggregatesResponse | null, want: SecurityAggr
   expect(rest).toEqual(wantRest);
   expect(gotFp?.map(({ ip_count: _, ...r }) => r)).toEqual(wantFp?.map(({ ip_count: _, ...r }) => r));
   gotFp?.forEach((row, i) => expect(Math.abs(row.ip_count - wantFp![i].ip_count)).toBeLessThanOrEqual(1));
+  expect(gotCiphers?.map(({ ip_count: _, ...r }) => r)).toEqual(wantCiphers?.map(({ ip_count: _, ...r }) => r));
+  gotCiphers?.forEach((row, i) => expect(Math.abs(row.ip_count - wantCiphers![i].ip_count)).toBeLessThanOrEqual(1));
 }
 
 describe("security rollup vs raw DuckDB over the same rows", () => {
@@ -266,6 +281,7 @@ describe("security rollup vs raw DuckDB over the same rows", () => {
 
   it("covers every section with data, so a parity check can fail", () => {
     expect(want.tls_fingerprints).toHaveLength(20);
+    expect(want.tls_ciphers).toHaveLength(3);
     expect(want.fingerprint_coverage!.tls_ciphers_sha).toBeGreaterThan(0);
     expect(want.req_size_dist).toHaveLength(6);
     expect(want.conn_reuse_dist).toHaveLength(5);
@@ -327,7 +343,7 @@ describe("securityAggregatesFromRollup", () => {
   it("marks fingerprint IP counts approximate, and nothing a lower bound when no field was cut", async () => {
     const out = await securityAggregatesFromRollup(await rollupOf(RUST_WINDOWS), body());
     expect(out?.rollup).toEqual({
-      data_from: START, data_through: END, approximate: ["tls_fingerprints.ip_count"], lower_bound: [],
+      data_from: START, data_through: END, approximate: ["tls_fingerprints.ip_count", "tls_ciphers.ip_count"], lower_bound: [],
     });
   });
 
@@ -336,7 +352,7 @@ describe("securityAggregatesFromRollup", () => {
     const cut = { [RUST_WINDOWS[0].key]: summaryParquet(noEmpty, { topK: 3, binsCut: true }) };
     const rollup = await rollupOf(RUST_WINDOWS, { ...SYNTH, ...cut });
     expect(await securityAggregatesFromRollup(rollup, body())).toBeNull();
-    const sections = SECTIONS.filter((s) => s !== "tls_fingerprints" && s !== "fingerprint_coverage");
+    const sections = SECTIONS.filter((s) => s !== "tls_fingerprints" && s !== "tls_ciphers" && s !== "fingerprint_coverage");
     expect((await securityAggregatesFromRollup(rollup, body({ sections })))?.rollup.lower_bound)
       .toEqual(["req_size_dist", "conn_reuse_dist", "proxy_dist"]);
     const rows = WINDOW_ROWS[0].map((r, i) => ({ ...r, tls: i % 3 === 0 ? "" : r.tls }));
@@ -697,7 +713,7 @@ describe("securityFromRollup on projected summaries", () => {
   beforeAll(() => Object.assign(summaryProjectionLimits, { wholeBelowBytes: 0, wholeAboveShare: Infinity }));
   afterAll(() => Object.assign(summaryProjectionLimits, LIMITS));
 
-  const NO_TLS = SECTIONS.filter((section) => section !== "tls_fingerprints");
+  const NO_TLS = SECTIONS.filter((section) => section !== "tls_fingerprints" && section !== "tls_ciphers");
   const CUT = { ...SYNTH, [RUST_WINDOWS[0].key]: summaryParquet(WINDOW_ROWS[0], { binsCut: true }) };
   type Listing = { listed: ManifestFile[]; buffers: Record<string, ArrayBuffer> };
   const listing = async (list: ManifestFile[], layout: boolean, buffers = CUT): Promise<Listing> => {
@@ -713,6 +729,7 @@ describe("securityFromRollup on projected summaries", () => {
     { path: PATH, body: body({ sections: NO_TLS }) },
     { path: "/api/security/bundle", body: body({ sections: SECTIONS.filter((x) => x !== "ipv6_adoption"), bucket_seconds: 3600 }) },
     { path: PATH, body: body({ sections: ["tls_fingerprints"] }) },
+    { path: PATH, body: body({ sections: ["tls_ciphers"] }) },
   ];
   const run = async ({ listed, buffers }: Listing, path: string, params: ReturnType<typeof body>, spec?: SummarySpec | null) => {
     const source = projectingSource(fixtureSource([fixturePage(RUST_RAW)], buffers, { json: [], files: [] }, [fixturePage(listed)]), buffers);
@@ -742,7 +759,7 @@ describe("securityFromRollup on projected summaries", () => {
         expect(projected.files).toEqual([]);
         expect(projected.projections.length).toBeGreaterThan(0);
         expect(projected.projections.some((columns) => columns.includes("ip_sketch")), JSON.stringify(params.sections))
-          .toBe(params.sections.includes("tls_fingerprints"));
+          .toBe(params.sections.includes("tls_fingerprints") || params.sections.includes("tls_ciphers"));
       }
     }
   });

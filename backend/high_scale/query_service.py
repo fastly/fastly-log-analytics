@@ -544,6 +544,7 @@ from backend.high_scale.security import (  # noqa: E402, F401
     _security_dimension_row,
     _security_memo,
     _SecurityAccumulator,
+    _tls_ciphers,
     _tls_fingerprints,
     _top_bots,
     _top_ips_header,

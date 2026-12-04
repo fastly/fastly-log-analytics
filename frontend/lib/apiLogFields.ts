@@ -149,7 +149,7 @@ export function estimateLogFieldBytesPerLine(
   const enabledGroups = new Set(config?.groups || []);
   const overrides = config?.field_overrides || {};
   for (const field of catalog.fields) {
-    const inGroup = field.group === null || enabledGroups.has(field.group);
+    const inGroup = !field.default_off && (field.group === null || enabledGroups.has(field.group));
     const override = overrides[field.id];
     if (override === true) {
       total += field.typical_bytes || 0;

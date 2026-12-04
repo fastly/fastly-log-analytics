@@ -51,6 +51,11 @@ pub(super) fn fixture() -> Vec<Value> {
             } else {
                 [200, 502][i as usize % 4 / 2].into()
             };
+            let ciphers = [
+                "TLS_AES_128_GCM_SHA256",
+                "TLS_CHACHA20_POLY1305_SHA256",
+                "ECDHE-RSA-AES128-GCM-SHA256",
+            ];
             let mut row = json!({
                 "timestamp": iso(BASE * 1000 + i * 731 % (WINDOW * 1000)),
                 "status": statuses[i as usize % statuses.len()],
@@ -68,6 +73,7 @@ pub(super) fn fixture() -> Vec<Value> {
                 "edge": i % 4 != 0,
                 "ua": format!("ua{}", i % 5),
                 "tls_ciphers_sha": format!("c{}", i % 3),
+                "tls_cipher": ciphers[i as usize % 3],
                 "pop": pop,
                 "ost": ost,
                 "ploss": (i % 10) as f64 / 100.0,

@@ -20,7 +20,7 @@ import {
 
 export const COMMON_FIELD_IDS = [
   'ip', 'url', 'host', 'method', 'status', 'ua', 'country', 'city',
-  'asn', 'p_type', 'p_desc', 'ja4', 'ja3', 'cache', 'edge', 'pop',
+  'asn', 'p_type', 'p_desc', 'ja4', 'ja3', 'tls_cipher', 'cache', 'edge', 'pop',
   'backend', 'proto', 'tls', 'referer', 'waf', 'waf_resp',
 ]
 

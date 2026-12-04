@@ -29,7 +29,7 @@ const CUSTOM_FALLBACK_COLUMNS = [
   "is_bot",
 ] as const;
 
-const TRACKED_FIELDS = ["tls_ciphers_sha", "conn_requests", "p_type", "is_ipv6", "ua"] as const;
+const TRACKED_FIELDS = ["tls_ciphers_sha", "tls_cipher", "conn_requests", "p_type", "is_ipv6", "ua"] as const;
 
 const NOT_HUMAN = [
   "bot", "crawler", "spider", "slurp", "archiver", "scraper", "externalagent", "extended", "headless",
@@ -88,6 +88,7 @@ export function securityResidualColumns(spec?: SummarySpec | null): string[] {
   }
   if (has("all_fields_ip")) {
     cols.add("tls_ciphers_sha");
+    cols.add("tls_cipher");
     cols.add("ip");
     cols.add("ua");
     cols.add("referer");
@@ -135,6 +136,7 @@ function createHourAcc(): HourAcc {
       fields: new Map(),
       totals: new Map([["_ref_stem", { count: 0, truncated: false }]]),
       sketches: new Map(),
+      cipherSketches: new Map(),
       refSketches: new Map(),
       groups: new Set(["header_ip/ip", "bot_ua/ua", "proxy/sample", "tls_fp/fp", "tls_fp/fp_country"]),
       groupsCut: new Set(),
@@ -218,6 +220,7 @@ export async function readSecurityResidual(
     const tsMsCol = columns.get("ts_ms");
     const ipCol = columns.get("ip");
     const tlsCol = columns.get("tls_ciphers_sha");
+    const tlsCipherCol = columns.get("tls_cipher");
     const connCol = columns.get("conn_requests");
     const pTypeCol = columns.get("p_type");
     const ipv6Col = columns.get("is_ipv6");
@@ -261,6 +264,18 @@ export async function readSecurityResidual(
           if (!hll) {
             hll = new Hll();
             s.sketches.set(tls, hll);
+          }
+          hll.add(ip);
+        }
+      }
+      const tlsCipher = toStr(tlsCipherCol?.[i]);
+      if (tlsCipher !== null) {
+        incField(s, "tls_cipher", tlsCipher);
+        if (tlsCipher !== "" && ip !== "") {
+          let hll = s.cipherSketches.get(tlsCipher);
+          if (!hll) {
+            hll = new Hll();
+            s.cipherSketches.set(tlsCipher, hll);
           }
           hll.add(ip);
         }

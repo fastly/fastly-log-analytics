@@ -1133,6 +1133,20 @@
       "required_by": []
     },
     {
+      "id": "tls_cipher",
+      "name": "tls_cipher",
+      "group": "H",
+      "label": "TLS Client Cipher",
+      "description": "OpenSSL name of the cipher suite negotiated with the client on TLS connections (e.g. TLS_AES_128_GCM_SHA256). Empty on plaintext HTTP.",
+      "vcl": "\"tls_cipher\":\"%{json.escape(if(req.http.x-fos-edge-data:tls_cipher != \"\", req.http.x-fos-edge-data:tls_cipher, tls.client.cipher))}V\"",
+      "vcl_format": "\"tls_cipher\":\"%{json.escape(if(req.http.x-fos-edge-data:tls_cipher != \"\", req.http.x-fos-edge-data:tls_cipher, tls.client.cipher))}V\"",
+      "duckdb_type": "VARCHAR",
+      "typical_bytes": 36,
+      "individually_toggleable": true,
+      "default_off": true,
+      "required_by": []
+    },
+    {
       "id": "requests",
       "name": "requests",
       "group": "METRICS",
@@ -2412,6 +2426,20 @@
       "default_off": true
     },
     {
+      "id": "tls_cipher",
+      "group": "H",
+      "label": "TLS Client Cipher",
+      "description": "OpenSSL name of the cipher suite negotiated with the client on TLS connections (e.g. TLS_AES_128_GCM_SHA256). Empty on plaintext HTTP.",
+      "duckdb_type": "VARCHAR",
+      "typical_bytes": 36,
+      "required_by": [],
+      "formatter": null,
+      "unit": null,
+      "precision": null,
+      "individually_toggleable": true,
+      "default_off": true
+    },
+    {
       "id": "requests",
       "group": "METRICS",
       "label": "Requests",
@@ -2737,16 +2765,17 @@
     {
       "id": "H",
       "label": "Security: TLS Fingerprinting",
-      "description": "JA3, JA4, and cipher suite fingerprints for botnet grouping and scanner detection.",
+      "description": "JA3, JA4, negotiated client cipher, and cipher suite fingerprints for TLS posture, botnet grouping, and scanner detection.",
       "locked": false,
       "requires": null,
       "note": null,
       "recommended_with": null,
-      "total_bytes": 132,
+      "total_bytes": 168,
       "fields": [
         "ja3",
         "ja4",
-        "tls_ciphers_sha"
+        "tls_ciphers_sha",
+        "tls_cipher"
       ]
     },
     {

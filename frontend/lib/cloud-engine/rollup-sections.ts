@@ -69,6 +69,7 @@ export const SECURITY_ROLLUP_SECTIONS = [
   "ngwaf_verified_bots",
   "ngwaf_verified_bots_ts",
   "tls_fingerprints",
+  "tls_ciphers",
   "fingerprint_coverage",
   "req_size_dist",
   "ipv6_adoption",

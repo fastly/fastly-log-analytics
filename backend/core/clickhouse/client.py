@@ -160,6 +160,7 @@ _MATERIALIZED_CF_KEYS: frozenset[str] = frozenset(
         "status",
         "tcp_rtt",
         "tls",
+        "tls_cipher",
         "tls_ciphers_sha",
         "transport",
         "ttfb",

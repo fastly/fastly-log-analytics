@@ -293,7 +293,7 @@ describe("security cloud-engine module (F20)", () => {
     expect(s2.has("ngwaf_verified_bots")).toBe(true);
     expect(s2.has("ngwaf_verified_bots_ts")).toBe(true);
 
-    expect(expandSecuritySections().size).toBe(14);
+    expect(expandSecuritySections().size).toBe(15);
   });
 
   it("uses core UTC TIMESTAMP for hourly IPv6 and interval bot buckets", async () => {
@@ -844,6 +844,67 @@ describe("security cloud-engine module (F20)", () => {
     } finally {
       await chunk1.reset();
       await chunk2.reset();
+    }
+  });
+
+  it("aggregates tls_ciphers across unchunked and chunked DuckDB and returns [] when column absent", async () => {
+    const engine = getDuckDBEngine();
+    try {
+      await engine.executeSql(`
+        INSERT INTO requests (scoped_key, ts_ms, "timestamp", ip, tls_cipher)
+        VALUES
+          ('sec-cipher', 1700000000000, epoch_ms(1700000000000), '192.0.2.1', 'TLS_AES_128_GCM_SHA256'),
+          ('sec-cipher', 1700000001000, epoch_ms(1700000001000), '192.0.2.2', 'TLS_AES_128_GCM_SHA256'),
+          ('sec-cipher', 1700000002000, epoch_ms(1700000002000), '192.0.2.1', 'TLS_AES_128_GCM_SHA256'),
+          ('sec-cipher', 1700000003000, epoch_ms(1700000003000), '192.0.2.3', 'ECDHE-RSA-AES128-GCM-SHA256'),
+          ('sec-cipher', 1700000004000, epoch_ms(1700000004000), '192.0.2.4', '')
+      `);
+      const response = await handleSecurityRequest(
+        new Request("https://example.test/api/security/aggregates", {
+          method: "POST",
+          body: JSON.stringify({
+            start_time: "2023-11-14T22:00:00Z",
+            end_time: "2023-11-14T23:00:00Z",
+            sections: ["tls_ciphers"],
+          }),
+        }),
+      );
+      const data = await response!.json();
+      expect(data.tls_ciphers).toEqual([
+        { cipher: "TLS_AES_128_GCM_SHA256", ip_count: 2, request_count: 3, share_pct: 75 },
+        { cipher: "ECDHE-RSA-AES128-GCM-SHA256", ip_count: 1, request_count: 1, share_pct: 25 },
+      ]);
+
+      const { executeSecurityAggregatesChunked } = await import("./security");
+      const chunked = await executeSecurityAggregatesChunked(
+        { start_time: "2023-11-14T22:00:00Z", end_time: "2023-11-14T23:00:00Z", sections: ["tls_ciphers"] },
+        async (onChunk) => {
+          await onChunk(engine.readContext());
+        },
+      );
+      expect(chunked.tls_ciphers).toEqual([
+        { cipher: "TLS_AES_128_GCM_SHA256", ip_count: 2, request_count: 3, share_pct: 75 },
+        { cipher: "ECDHE-RSA-AES128-GCM-SHA256", ip_count: 1, request_count: 1, share_pct: 25 },
+      ]);
+    } finally {
+      await engine.reset();
+    }
+
+    const fakeNoColClient = {
+      getAvailableColumns: async () => new Set(["timestamp", "ip"]),
+      query: async () => [],
+    };
+    const { executeSecurityAggregates, setSecurityEngineClient } = await import("./security");
+    setSecurityEngineClient(fakeNoColClient);
+    try {
+      const noCol = await executeSecurityAggregates({
+        start_time: "2023-11-14T22:00:00Z",
+        end_time: "2023-11-14T23:00:00Z",
+        sections: ["tls_ciphers"],
+      });
+      expect(noCol.tls_ciphers).toEqual([]);
+    } finally {
+      setSecurityEngineClient(null);
     }
   });
 });

@@ -222,6 +222,7 @@ LOG_FIELD_CATALOG: list[dict[str, Any]] = _CatalogList([
     _f('sample_prob', 'L', 'Sample Probability', 'Inverse-probability weight denominator recorded at log emission (1.0 for Tier-1 captures, 0.0-1.0 for Tier-2).', '"sample_prob":%{if(req.http.x-fla-sample-prob ~ "^(0\\.[0-9]+|1(\\.0+)?)$", req.http.x-fla-sample-prob, "1.0")}V', 'FLOAT', 6, default_off=True),
     _f('trace_id', 'L', 'W3C Trace ID', 'W3C Trace Context trace ID (32 hex characters).', '"trace_id":"%{json.escape(if(req.http.traceparent ~ \"^00-([0-9a-f]{32})-\", re.group.1, \"\"))}V"', 'VARCHAR', 34, default_off=True),
     _f('span_id', 'L', 'W3C Span ID', 'W3C Trace Context span ID (16 hex characters).', '"span_id":"%{json.escape(if(req.http.traceparent ~ \"^00-[0-9a-f]{32}-([0-9a-f]{16})-\", re.group.1, \"\"))}V"', 'VARCHAR', 18, default_off=True),
+    _f('tls_cipher', 'H', 'TLS Client Cipher', 'OpenSSL name of the cipher suite negotiated with the client on TLS connections (e.g. TLS_AES_128_GCM_SHA256). Empty on plaintext HTTP.', '"tls_cipher":"%{json.escape(if(req.http.x-fos-edge-data:tls_cipher != "", req.http.x-fos-edge-data:tls_cipher, tls.client.cipher))}V"', 'VARCHAR', 36, individually_toggleable=True, default_off=True),
 
     _m("requests", "Requests", "Total number of requests.", "number", "BIGINT"),
     _m('hit_rate', 'Cache Hit Rate', 'Percentage of requests served from cache (HIT or HIT-STALE).', 'percent', 'DOUBLE', unit='%'),
@@ -249,7 +250,7 @@ GROUP_INFO: dict[str | None, dict[str, Any]] = {
     "E": _g('Geolocation — Precision', 'Latitude, longitude, and US metro code. Requires Basic Geolocation.', requires='D'),
     "F": _g("Network Quality — Core", "ASN (ISP identity), TCP RTT, and transport protocol."),
     "G": _g('Network Quality — Deep', 'Packet loss, RTT variance/jitter, retransmissions, TCP delivery rate, data segments, and connection type. Requires Network Core.', requires='F'),
-    "H": _g('Security: TLS Fingerprinting', 'JA3, JA4, and cipher suite fingerprints for botnet grouping and scanner detection.'),
+    "H": _g('Security: TLS Fingerprinting', 'JA3, JA4, negotiated client cipher, and cipher suite fingerprints for TLS posture, botnet grouping, and scanner detection.'),
     "I": _g("Security: Proxy Detection", "Anonymizing proxy type and provider name (VPN, Tor, DCH)."),
     "J": _g('WAF / NGWAF', 'NGWAF fields from the vcl_log-only waf.inspection.* variables. Null/empty if NGWAF is not deployed on this service.', note='All fields are null/empty if NGWAF is not deployed on this service.'),
     "K": _g('QUIC / HTTP3', 'QUIC-specific RTT, variance, packet loss, congestion window, and bandwidth estimate. All null for TCP connections.', note='All fields are null for TCP connections. Only useful if your service has meaningful HTTP/3 traffic.'),

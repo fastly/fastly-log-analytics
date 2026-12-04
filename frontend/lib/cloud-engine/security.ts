@@ -37,6 +37,7 @@ export type SecuritySectionName = NonNullable<
 
 export const ALL_SECURITY_SECTIONS = [
   "tls_fingerprints",
+  "tls_ciphers",
   "fingerprint_coverage",
   "req_size_dist",
   "top_ips_header",
@@ -120,6 +121,13 @@ export interface SecurityFingerprintItem {
   request_count: number;
 }
 
+export interface SecurityCipherItem {
+  cipher: string;
+  ip_count: number;
+  request_count: number;
+  share_pct: number;
+}
+
 export interface SecurityBucketItem {
   bucket: string;
   count: number;
@@ -191,6 +199,7 @@ export type SecurityProxiesData = Pick<
 
 export interface SecurityAggregatesResponse extends Partial<SecurityProxiesData> {
   tls_fingerprints?: SecurityFingerprintItem[];
+  tls_ciphers?: SecurityCipherItem[];
   fingerprint_coverage?: { tls_ciphers_sha: number };
   req_size_dist?: SecurityBucketItem[];
   top_ips_header?: SecurityTopIpHeaderItem[];
@@ -351,6 +360,43 @@ export function buildSecurityTlsFingerprintsSql(
       AND CAST(tls_ciphers_sha AS VARCHAR) != ''
     GROUP BY fingerprint
     ORDER BY request_count DESC
+    LIMIT 20
+  `.trim();
+  return { sql, params };
+}
+
+export function buildSecurityTlsCiphersSql(
+  req: SecurityAggregatesRequest,
+  availableColumns?: ReadonlySet<string>,
+): { sql: string; params: unknown[] } {
+  const { whereSql, params } = buildBaseWhere(req, availableColumns);
+  const ipCol = securityIpExpr(availableColumns);
+  const sql = `
+    WITH counts AS (
+      SELECT
+        CAST(tls_cipher AS VARCHAR) AS cipher,
+        COUNT(DISTINCT ${ipCol}) AS ip_count,
+        COUNT(*) AS request_count
+      FROM logs
+      WHERE (${whereSql})
+        AND tls_cipher IS NOT NULL
+        AND CAST(tls_cipher AS VARCHAR) != ''
+      GROUP BY cipher
+    ),
+    tot AS (
+      SELECT COALESCE(SUM(request_count), 0) AS total_requests FROM counts
+    )
+    SELECT
+      counts.cipher AS cipher,
+      counts.ip_count AS ip_count,
+      counts.request_count AS request_count,
+      CASE
+        WHEN tot.total_requests > 0
+        THEN ROUND(counts.request_count * 100.0 / tot.total_requests, 2)
+        ELSE 0.0
+      END AS share_pct
+    FROM counts, tot
+    ORDER BY counts.request_count DESC, counts.cipher ASC
     LIMIT 20
   `.trim();
   return { sql, params };
@@ -948,13 +994,14 @@ export function formatProxiesExportPayload(
 
 /** Every request column a /api/security/aggregates section scan reads. */
 export const SECURITY_SCAN_COLUMNS = [
-  "timestamp", "ts_ms", "ip", "client_ip", "tls_ciphers_sha", "req_header_bytes", "conn_requests", "is_ipv6",
+  "timestamp", "ts_ms", "ip", "client_ip", "tls_ciphers_sha", "tls_cipher", "req_header_bytes", "conn_requests", "is_ipv6",
   "p_type", "waf_sig", "ua", "asn", "rtt_min", "tcpi_min_rtt", "tcp_rtt", "tcpi_rtt", "lat", "lon", "pop",
   "country", "city", "referer", "resp_bytes",
 ] as const;
 
 const SECURITY_SECTION_COLUMNS: Record<SecuritySectionName, readonly string[]> = {
   tls_fingerprints: ["ip", "client_ip", "tls_ciphers_sha"],
+  tls_ciphers: ["ip", "client_ip", "tls_cipher"],
   fingerprint_coverage: ["tls_ciphers_sha"],
   req_size_dist: ["req_header_bytes"],
   conn_reuse_dist: ["conn_requests"],
@@ -1206,6 +1253,25 @@ export async function executeSecurityAggregates(
         }));
       })(),
     );
+  }
+
+  if (sections.has("tls_ciphers")) {
+    if (!availableColumns.has("tls_cipher")) {
+      response.tls_ciphers = [];
+    } else {
+      tasks.push(
+        (async () => {
+          const { sql, params } = buildSecurityTlsCiphersSql(req, availableColumns);
+          const rows = await client.query(sql, params);
+          response.tls_ciphers = rows.map((r) => ({
+            cipher: String(r.cipher ?? ""),
+            ip_count: Math.trunc(toNum(r.ip_count)),
+            request_count: Math.trunc(toNum(r.request_count)),
+            share_pct: toNum(r.share_pct),
+          }));
+        })(),
+      );
+    }
   }
 
   if (!coalesceDists && sections.has("fingerprint_coverage")) {
@@ -1651,6 +1717,7 @@ export async function executeSecurityAggregatesChunked(
   };
 
   const tlsFps = new Map<string, { reqs: number; ips: Hll }>();
+  const tlsCiphers = new Map<string, { reqs: number; ips: Hll }>();
   let fpTotalRows = 0;
   let fpPopulated = 0;
   const reqDist = new Map<string, { count: number; minVal: number }>();
@@ -1694,6 +1761,23 @@ export async function executeSecurityAggregatesChunked(
         const cnt = Math.trunc(toNum(r.cnt));
         let entry = tlsFps.get(fp);
         if (!entry) { entry = { reqs: 0, ips: new Hll() }; tlsFps.set(fp, entry); }
+        entry.reqs += cnt;
+        if (r.ip != null && String(r.ip) !== "") entry.ips.add(String(r.ip));
+      }
+    }
+
+    if (sections.has("tls_ciphers") && availableColumns.has("tls_cipher")) {
+      const rows = await client.query(
+        `SELECT CAST(tls_cipher AS VARCHAR) AS cipher, CAST(${ipCol} AS VARCHAR) AS ip, COUNT(*) AS cnt
+         FROM logs WHERE (${whereSql}) AND tls_cipher IS NOT NULL AND CAST(tls_cipher AS VARCHAR) != ''
+         GROUP BY 1, 2`,
+        params,
+      );
+      for (const r of rows) {
+        const cipher = String(r.cipher ?? "");
+        const cnt = Math.trunc(toNum(r.cnt));
+        let entry = tlsCiphers.get(cipher);
+        if (!entry) { entry = { reqs: 0, ips: new Hll() }; tlsCiphers.set(cipher, entry); }
         entry.reqs += cnt;
         if (r.ip != null && String(r.ip) !== "") entry.ips.add(String(r.ip));
       }
@@ -1847,6 +1931,19 @@ export async function executeSecurityAggregatesChunked(
         fingerprint,
         ip_count: Math.round(entry.ips.count()),
         request_count: entry.reqs,
+      }));
+  }
+  if (sections.has("tls_ciphers")) {
+    let totalCipherReqs = 0;
+    for (const entry of tlsCiphers.values()) totalCipherReqs += entry.reqs;
+    response.tls_ciphers = [...tlsCiphers.entries()]
+      .sort((a, b) => b[1].reqs - a[1].reqs || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+      .slice(0, 20)
+      .map(([cipher, entry]) => ({
+        cipher,
+        ip_count: Math.round(entry.ips.count()),
+        request_count: entry.reqs,
+        share_pct: totalCipherReqs > 0 ? roundTo((entry.reqs * 100) / totalCipherReqs, 2) : 0.0,
       }));
   }
   if (sections.has("fingerprint_coverage")) {

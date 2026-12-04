@@ -15,7 +15,7 @@ import {
   NetworkSection,
 } from '@/app/security/_sections/ThreatIntelSection'
 import { ProxyWatchdogSection } from '@/app/security/_sections/ProxyWatchdogSection'
-import { botColumns, type WellknownBot } from '@/app/security/_sections/botsSectionConfig'
+import { botColumns, cipherColumns, type TlsCipher, type WellknownBot } from '@/app/security/_sections/botsSectionConfig'
 import { setCloudModeRuntime } from '@/lib/cloud-engine/mode'
 import type { PlotlyChart } from '@/components/PlotlyChart'
 import React, { type ComponentProps } from 'react'
@@ -304,7 +304,7 @@ describe('SecurityClient, BotsSection, HeaderAnomaliesSection, NetworkSection & 
       anchor: '2026-11-24T11:00:00Z',
     } as unknown as ReportLayoutChildArgs
 
-    renderWithQuery(<SecurityClient />, { queryClient })
+    const firstRender = renderWithQuery(<SecurityClient />, { queryClient })
 
     await waitFor(() => {
       expect(mockGet).toHaveBeenCalledWith(
@@ -320,8 +320,42 @@ describe('SecurityClient, BotsSection, HeaderAnomaliesSection, NetworkSection & 
     })
     const initialSections = (mockGet.mock.calls.find((c) => c[0] === '/api/security/bundle')?.[1] as { params?: { query?: { sections?: string[] } } })?.params?.query?.sections ?? []
     expect(initialSections).not.toContain('proxies')
+    expect(initialSections).not.toContain('tls_ciphers')
+    expect(screen.queryByText('Client Cipher Breakdown')).not.toBeInTheDocument()
     expect(mockPost).not.toHaveBeenCalledWith('/api/security/aggregates', expect.anything())
 
+    firstRender.unmount()
+    queryClient.clear()
+    mockGet.mockClear()
+    securityActiveFields.add('tls_cipher')
+    mockGet.mockResolvedValue({
+      data: securityData({
+        tls_ciphers: [
+          { cipher: 'TLS_AES_128_GCM_SHA256', ip_count: 14, request_count: 80, share_pct: 80.0 },
+          { cipher: 'TLS_CHACHA20_POLY1305_SHA256', ip_count: 3, request_count: 20, share_pct: 20.0 },
+        ],
+      }),
+    })
+    const cipherRender = renderWithQuery(<SecurityClient />, { queryClient })
+    await waitFor(() => {
+      const cipherSections = (mockGet.mock.calls.find((c) => c[0] === '/api/security/bundle')?.[1] as { params?: { query?: { sections?: string[] } } })?.params?.query?.sections ?? []
+      expect(cipherSections).toContain('tls_ciphers')
+    })
+    expect(await screen.findByText('Client Cipher Breakdown')).toBeInTheDocument()
+    await waitFor(() => {
+      const cipherCall = dataTableMock.mock.calls.find((call) =>
+        (call[0].data as Array<{ cipher?: string }> | undefined)?.some((row) => row.cipher === 'TLS_AES_128_GCM_SHA256'),
+      )
+      expect(cipherCall?.[0].data).toEqual([
+        { cipher: 'TLS_AES_128_GCM_SHA256', ip_count: 14, request_count: 80, share_pct: 80.0 },
+        { cipher: 'TLS_CHACHA20_POLY1305_SHA256', ip_count: 3, request_count: 20, share_pct: 20.0 },
+      ])
+    })
+    const shareCol = cipherColumns().find((c) => 'accessorKey' in c && c.accessorKey === 'share_pct')
+    const shareCell = shareCol!.cell as (ctx: { row: { original: TlsCipher } }) => React.ReactNode
+    expect(shareCell({ row: { original: { cipher: 'TLS_AES_128_GCM_SHA256', ip_count: 14, request_count: 80, share_pct: 80.0 } } })).toBe('80.00%')
+
+    cipherRender.unmount()
     queryClient.clear()
     mockGet.mockClear()
     mockPost.mockClear()
@@ -350,6 +384,7 @@ describe('SecurityClient, BotsSection, HeaderAnomaliesSection, NetworkSection & 
         data={{
           _is_cached: false,
           tls_fingerprints: [],
+          tls_ciphers: [],
           fingerprint_coverage: {},
           req_size_dist: [],
           top_ips_header: [],
@@ -778,6 +813,7 @@ describe('SecurityClient, BotsSection, HeaderAnomaliesSection, NetworkSection & 
     return {
       _is_cached: false,
       tls_fingerprints: [],
+      tls_ciphers: [],
       fingerprint_coverage: {},
       req_size_dist: [],
       top_ips_header: [],

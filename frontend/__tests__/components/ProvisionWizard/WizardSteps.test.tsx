@@ -719,6 +719,46 @@ describe('applyToggleField & applyUpdateFieldLimit', () => {
     expect(applyToggleField(c3, 'cookie_id', false, true).log_fields.field_overrides).toEqual({ cookie_id: false })
   })
 
+  it('keeps default_off + individually_toggleable fields opt-in in CollapsibleGroup and byte estimates', async () => {
+    const user = userEvent.setup()
+    const { CollapsibleGroup } = await import('@/components/LogSettingsModal/LogSettingsModal')
+    const { estimateLogFieldBytesPerLine } = await import('@/lib/api')
+    const optInCatalog: LogFieldsCatalog = {
+      groups: [
+        { id: 'H', label: 'TLS Fingerprinting', description: '', locked: false, requires: null, note: null, recommended_with: null, total_bytes: 79, fields: ['ja4', 'tls_cipher'] },
+      ],
+      fields: [
+        { id: 'ja4', group: 'H', label: 'JA4 Fingerprint', description: 'JA4', sql_type: 'VARCHAR', typical_bytes: 43, required_by: [], individually_toggleable: true },
+        { id: 'tls_cipher', group: 'H', label: 'TLS Client Cipher', description: 'Negotiated cipher', sql_type: 'VARCHAR', typical_bytes: 36, required_by: [], individually_toggleable: true, default_off: true },
+      ],
+      presets: { security: { label: 'Security', description: '', groups: ['H'] } },
+      insights: [],
+    }
+    const baseCfg = { groups: ['H'], field_overrides: {} }
+    expect(estimateLogFieldBytesPerLine(baseCfg, optInCatalog)).toBe(43)
+    expect(estimateLogFieldBytesPerLine({ groups: ['H'], field_overrides: { tls_cipher: true } }, optInCatalog)).toBe(79)
+
+    const toggleField = vi.fn()
+    render(
+      <CollapsibleGroup
+        group={optInCatalog.groups![0]!}
+        catalog={optInCatalog}
+        config={baseCfg}
+        toggleGroup={vi.fn()}
+        toggleField={toggleField}
+        updateFieldLimit={vi.fn()}
+      />,
+    )
+    await user.click(screen.getByRole('button', { name: /TLS Fingerprinting/i }))
+    expect(screen.getByText('OPT-IN')).toBeInTheDocument()
+    const ja4Box = screen.getByRole('checkbox', { name: /JA4 Fingerprint/i })
+    const cipherBox = screen.getByRole('checkbox', { name: /TLS Client Cipher/i })
+    expect(ja4Box).toBeChecked()
+    expect(cipherBox).not.toBeChecked()
+    await user.click(cipherBox)
+    expect(toggleField).toHaveBeenCalledWith('tls_cipher', true, false)
+  })
+
   it('sets, overwrites, and removes numeric field limits', () => {
     const c1 = { ...INITIAL_CONFIG, log_fields: { ...INITIAL_CONFIG.log_fields, field_limits: {} } }
     expect(applyUpdateFieldLimit(c1, 'url', 2048).log_fields.field_limits).toEqual({ url: 2048 })

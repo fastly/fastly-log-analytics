@@ -36,6 +36,7 @@ def test_shared_request_log_schema_contract_and_high_scale_star_rows() -> None:
                     "status": "503",
                     "cache": "MISS",
                     "tcp_rtt": "2500",
+                    "tls_cipher": "TLS_AES_128_GCM_SHA256",
                 },
                 "event_id": "00000000-0000-0000-0000-000000000001",
             }
@@ -47,6 +48,7 @@ def test_shared_request_log_schema_contract_and_high_scale_star_rows() -> None:
     assert rows[0]["sample_prob"] == 0.25
     assert rows[0]["status"] == 503
     assert rows[0]["tcp_rtt"] == 2500
+    assert rows[0]["tls_cipher"] == "TLS_AES_128_GCM_SHA256"
     assert rows[0]["custom_fields"]["rid"] == "req-1"
     assert rows[0]["event_id"] == "00000000-0000-0000-0000-000000000001"
 
@@ -77,6 +79,7 @@ def test_request_log_schema_is_complete_ordered_and_explicitly_extended() -> Non
         "ttfb",
         "ottfb",
         "tcp_rtt",
+        "tls_cipher",
         "metric_rating",
         "custom_fields",
     ):

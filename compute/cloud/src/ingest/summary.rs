@@ -62,7 +62,7 @@ pub const VALUE_TOP_K: usize = 200;
 pub const REF_STEM: &str = "_ref_stem";
 /// The fields whose `all_fields_ip` distinct-IP sketches a page reads: /security's TLS
 /// fingerprints, bot efficiency's referral stems, and /insights JA4/JA3 botnet grouping.
-pub const IP_SKETCH_FIELDS: [&str; 4] = ["tls_ciphers_sha", REF_STEM, "ja4", "ja3"];
+pub const IP_SKETCH_FIELDS: [&str; 5] = ["tls_ciphers_sha", "tls_cipher", REF_STEM, "ja4", "ja3"];
 /// `series5` and `bins` bucket width in windows and hour bundles; day bundles use an hour.
 pub const SERIES_STEP_MS: i64 = 300_000;
 /// The step of the `series1` rows: /origin's series below five-minute buckets.
@@ -109,6 +109,7 @@ pub const FIELDS: &[&str] = &[
     "ja3",
     "ja4",
     "tls_ciphers_sha",
+    "tls_cipher",
     "io_input_format",
     "io_output_format",
     "oip",

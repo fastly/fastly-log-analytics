@@ -126,7 +126,10 @@ export function CollapsibleGroup({ group, catalog, config, toggleGroup, toggleFi
   const isEnabled = isLocked || (gid != null && enabledGroups.has(gid))
 
   const groupFields = group.fields.flatMap((fid) => fieldsById.get(fid) ?? [])
-  const groupBytes = groupFields.reduce((s, f) => s + (f.typical_bytes || 0), 0)
+  const groupBytes = groupFields.reduce((s, f) => {
+    if (f.default_off && overrides[f.id] !== true) return s
+    return s + (f.typical_bytes || 0)
+  }, 0)
   const requiredGroup = group.requires ? groupsById.get(group.requires) : null
   const isDepSatisfied = !group.requires || enabledGroups.has(group.requires)
   const recommendedGroups = group.recommended_with ? group.recommended_with.flatMap((rid) => groupsById.get(rid) ?? []) : []
@@ -157,17 +160,21 @@ export function CollapsibleGroup({ group, catalog, config, toggleGroup, toggleFi
       </p>
       <div className="grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-2">
         {groupFields.map((field) => {
-          const fEnabled = isLocked ? true : (overrides[field.id] !== false && (isEnabled || overrides[field.id] === true))
+          const defaultByGroup = !field.default_off && isEnabled
+          const fEnabled = isLocked ? true : (overrides[field.id] !== false && (defaultByGroup || overrides[field.id] === true))
           const itToggle = !!field.individually_toggleable
           const disabled = isLocked || !itToggle
           return (
             <div key={field.id} className={cn('flex flex-col space-y-2 p-2 rounded-md transition-colors', disabled ? 'opacity-70' : 'hover:bg-muted/50')}>
               <div className="flex items-start space-x-2">
-                <Checkbox id={`f-${field.id}`} checked={fEnabled} onCheckedChange={(checked) => itToggle && toggleField(field.id, checked as boolean, isEnabled)} disabled={disabled} className="mt-0.5" />
+                <Checkbox id={`f-${field.id}`} checked={fEnabled} onCheckedChange={(checked) => itToggle && toggleField(field.id, checked as boolean, defaultByGroup)} disabled={disabled} className="mt-0.5" />
                 <div className="grid gap-0.5 leading-none flex-1">
                   <div className="flex items-center justify-between">
                     <Label htmlFor={`f-${field.id}`} className={cn('text-[11px] font-mono', disabled ? 'cursor-default' : 'cursor-pointer')}>
                       {field.label || field.id}
+                      {field.default_off && itToggle && (
+                        <Badge variant="outline" className="text-[9px] h-3.5 px-1 ml-1.5 font-sans font-semibold">OPT-IN</Badge>
+                      )}
                       <span className="font-sans text-[10px] text-muted-foreground ml-1 font-normal">(~{field.typical_bytes || 0} B)</span>
                     </Label>
                     {field.has_limit && (

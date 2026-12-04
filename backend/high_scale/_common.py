@@ -773,6 +773,7 @@ _FIELD_DIMENSIONS: dict[str, str] = {
     "ja3": "ja3",
     "ja4": "ja4",
     "tls_ciphers_sha": "tls_ciphers_sha",
+    "tls_cipher": "tls_cipher",
     "io_input_format": "io_input_format",
     "io_output_format": "io_output_format",
 }

@@ -303,6 +303,7 @@ PERF_SECTION_DEFAULTS: dict[str, Any] = {
 
 SECURITY_EMPTY_CORE_SECTIONS: tuple[str, ...] = (
     "tls_fingerprints",
+    "tls_ciphers",
     "req_size_dist",
     "ipv6_adoption",
     "proxy_dist",
@@ -316,6 +317,7 @@ SECURITY_SECTION_DEFAULTS: tuple[tuple[str, bool], ...] = (
     ("wellknown_bots", True),
     ("bot_efficiency", True),
     ("tls_fingerprints", True),
+    ("tls_ciphers", True),
     ("fingerprint_coverage", False),
     ("req_size_dist", True),
     ("top_ips_header", True),
@@ -1174,6 +1176,23 @@ def shape_security_fingerprint_row(
     }
 
 
+def shape_security_cipher_row(
+    cipher: Any,
+    ip_count: Any,
+    request_count: Any,
+    total_requests: int = 0,
+) -> dict[str, Any]:
+    """Format a single Security TLS client cipher breakdown row."""
+    reqs = int(request_count or 0)
+    share_pct = round(reqs * 100.0 / total_requests, 2) if total_requests > 0 else 0.0
+    return {
+        "cipher": cipher,
+        "ip_count": int(ip_count or 0),
+        "request_count": reqs,
+        "share_pct": share_pct,
+    }
+
+
 def shape_security_top_ip_header_row(
     ip: Any,
     max_header: Any,
@@ -1510,6 +1529,7 @@ __all__ = [
     "shape_protocol_distribution",
     "shape_rum_environments",
     "shape_security_bucket_rows",
+    "shape_security_cipher_row",
     "shape_security_fingerprint_row",
     "shape_security_ngwaf_bot_row",
     "shape_security_ngwaf_top_bot_row",

@@ -989,6 +989,7 @@ def _filtered_aggregates(
                 "referer",
                 "ja3",
                 "tls_ciphers_sha",
+                "tls_cipher",
                 "resp_header_content_encoding",
                 "region",
                 "metro",

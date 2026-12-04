@@ -679,13 +679,17 @@ def test_security_aggregates_and_bundle_contracts(client):
     for k in ("tls_fingerprints", "req_size_dist", "ipv6_adoption", "proxy_dist", "conn_reuse_dist", "_debug_queries"):
         assert k in data
 
-    b_post = client.post("/api/security/bundle", headers=_SVC_HEADERS, json={"filters": {}, "bucket_seconds": 300})
-    assert b_post.status_code == 200 and "tls_fingerprints" in b_post.json()
+    b_post = client.post(
+        "/api/security/bundle",
+        headers=_SVC_HEADERS,
+        json={"filters": {}, "bucket_seconds": 300, "sections": ["tls_fingerprints", "tls_ciphers"]},
+    )
+    assert b_post.status_code == 200 and "tls_fingerprints" in b_post.json() and "tls_ciphers" in b_post.json()
     with _patch_range_token():
         b_get = client.get(
             "/api/security/bundle", headers=_SVC_HEADERS, params={"range_token": "24h", "bucket_seconds": 300}
         )
-    assert b_get.status_code == 200 and "tls_fingerprints" in b_get.json()
+    assert b_get.status_code == 200 and "tls_fingerprints" in b_get.json() and "tls_ciphers" in b_get.json()
 
     sel_resp = client.post(
         "/api/security/aggregates", headers=_SVC_HEADERS, json={"filters": {}, "sections": ["conn_reuse_dist"]}

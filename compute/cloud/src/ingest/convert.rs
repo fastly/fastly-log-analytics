@@ -167,9 +167,10 @@ pub struct RequestSchema {
     /// The column of each positional-array slot, in the compact log format's order: logged
     /// catalog fields, then custom columns. `None` is a slot with no column.
     wire: Vec<Option<usize>>,
-    /// `(gap_start, gap_len)` when the trailing catalog slots (`sample_prob`, `trace_id`,
-    /// `span_id`) are absent in an older VCL array line of length `wire.len() - gap_len`.
-    legacy_tail_shift: Option<(usize, usize)>,
+    /// `(gap_start, gap_len)` pairs when trailing catalog slots are absent in older VCL array
+    /// lines of length `wire.len() - gap_len`: `sample_prob..span_id` plus `tls_cipher` (4 slots)
+    /// or `tls_cipher` alone (1 slot).
+    legacy_tail_gaps: Vec<(usize, usize)>,
     arrow: SchemaRef,
     custom: Vec<CustomColumn>,
     hash: String,
@@ -217,17 +218,20 @@ impl RequestSchema {
                 (id, index.get(id).copied())
             })
             .collect();
-        let legacy_tail_shift = if !custom.is_empty()
-            && logged_catalog.len() >= 3
-            && logged_catalog[logged_catalog.len() - 3..]
-                .iter()
-                .map(|(id, _)| *id)
-                .eq(["sample_prob", "trace_id", "span_id"])
-        {
-            Some((logged_catalog.len() - 3, 3))
-        } else {
-            None
-        };
+        let mut legacy_tail_gaps = Vec::new();
+        if !custom.is_empty() {
+            if logged_catalog.len() >= 4
+                && logged_catalog[logged_catalog.len() - 4..]
+                    .iter()
+                    .map(|(id, _)| *id)
+                    .eq(["sample_prob", "trace_id", "span_id", "tls_cipher"])
+            {
+                legacy_tail_gaps.push((logged_catalog.len() - 4, 4));
+            }
+            if logged_catalog.last().map(|(id, _)| *id) == Some("tls_cipher") {
+                legacy_tail_gaps.push((logged_catalog.len() - 1, 1));
+            }
+        }
         let mut wire: Vec<Option<usize>> = logged_catalog.into_iter().map(|(_, col)| col).collect();
         wire.extend(
             custom
@@ -259,7 +263,7 @@ impl RequestSchema {
             names,
             index,
             wire,
-            legacy_tail_shift,
+            legacy_tail_gaps,
             arrow: Arc::new(Schema::new(fields)),
             custom,
             hash,
@@ -522,7 +526,7 @@ impl<'de> Visitor<'de> for RowSeed<'_, 'de> {
         Ok(())
     }
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
-        if let Some((gap_start, gap_len)) = self.schema.legacy_tail_shift {
+        if !self.schema.legacy_tail_gaps.is_empty() {
             let mut raw_vals = Vec::with_capacity(self.schema.wire.len());
             let mut extra = false;
             while raw_vals.len() < self.schema.wire.len() {
@@ -534,7 +538,16 @@ impl<'de> Visitor<'de> for RowSeed<'_, 'de> {
             while seq.next_element::<IgnoredAny>()?.is_some() {
                 extra = true;
             }
-            if !extra && raw_vals.len() + gap_len == self.schema.wire.len() {
+            let matched = (!extra)
+                .then(|| {
+                    self.schema
+                        .legacy_tail_gaps
+                        .iter()
+                        .copied()
+                        .find(|&(_, gap_len)| raw_vals.len() + gap_len == self.schema.wire.len())
+                })
+                .flatten();
+            if let Some((gap_start, gap_len)) = matched {
                 for (val, &col) in raw_vals[..gap_start]
                     .iter()
                     .zip(&self.schema.wire[..gap_start])
@@ -1539,8 +1552,8 @@ mod tests {
             ]
         });
         let schema = RequestSchema::for_fields(&log_fields);
-        let (gap_start, gap_len) = schema.legacy_tail_shift.expect("expected 3-slot shift");
-        assert_eq!(gap_len, 3);
+        let gap_len = 4;
+        let gap_start = schema.wire.len() - gap_len - 4;
         let legacy_len = schema.wire.len() - gap_len;
         let mut arr: Vec<Value> = vec![Value::Null; legacy_len];
         arr[1] = serde_json::json!(1700000000000_i64);
@@ -1553,6 +1566,44 @@ mod tests {
         assert!(decode_row(&schema, &line, &mut slots));
         let get = |name: &str| &slots[schema.index[name]];
         assert_eq!(show(get("sample_prob")), "absent");
+        assert_eq!(show(get("tls_cipher")), "absent");
+        assert_eq!(show(get("cmcd_bl")), "n:250");
+        assert_eq!(show(get("cmcd_ot")), "s:v");
+        assert_eq!(show(get("cmcd_sid")), "s:sim-abc");
+        assert_eq!(show(get("edge_score")), "n:75");
+    }
+
+    #[test]
+    fn positional_array_decodes_pre_tls_cipher_59_slot_custom_fields_without_shift() {
+        let log_fields = serde_json::json!({
+            "custom_fields": [
+                {"name": "cmcd_bl", "duckdb_type": "BIGINT", "enabled": true},
+                {"name": "cmcd_ot", "duckdb_type": "VARCHAR", "enabled": true},
+                {"name": "cmcd_sid", "duckdb_type": "VARCHAR", "enabled": true},
+                {"name": "edge_score", "duckdb_type": "INTEGER", "enabled": true}
+            ]
+        });
+        let schema = RequestSchema::for_fields(&log_fields);
+        let gap_len = 1;
+        let gap_start = schema.wire.len() - gap_len - 4;
+        let legacy_len = schema.wire.len() - gap_len;
+        let mut arr: Vec<Value> = vec![Value::Null; legacy_len];
+        arr[1] = serde_json::json!(1700000000000_i64);
+        arr[gap_start - 3] = serde_json::json!(0.5);
+        arr[gap_start - 2] = serde_json::json!("trace-1");
+        arr[gap_start - 1] = serde_json::json!("span-1");
+        arr[gap_start] = serde_json::json!(250);
+        arr[gap_start + 1] = serde_json::json!("v");
+        arr[gap_start + 2] = serde_json::json!("sim-abc");
+        arr[gap_start + 3] = serde_json::json!(75);
+        let line = serde_json::to_vec(&arr).unwrap();
+        let mut slots = vec![None; schema.kinds.len()];
+        assert!(decode_row(&schema, &line, &mut slots));
+        let get = |name: &str| &slots[schema.index[name]];
+        assert_eq!(show(get("sample_prob")), "n:0.5");
+        assert_eq!(show(get("trace_id")), "s:trace-1");
+        assert_eq!(show(get("span_id")), "s:span-1");
+        assert_eq!(show(get("tls_cipher")), "absent");
         assert_eq!(show(get("cmcd_bl")), "n:250");
         assert_eq!(show(get("cmcd_ot")), "s:v");
         assert_eq!(show(get("cmcd_sid")), "s:sim-abc");

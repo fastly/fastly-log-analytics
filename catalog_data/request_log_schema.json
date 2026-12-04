@@ -38,6 +38,7 @@
     {"name": "ja3", "type": "VARCHAR", "nullable": true, "aliases": []},
     {"name": "ja4", "type": "VARCHAR", "nullable": true, "aliases": []},
     {"name": "tls_ciphers_sha", "type": "VARCHAR", "nullable": true, "aliases": []},
+    {"name": "tls_cipher", "type": "VARCHAR", "nullable": true, "aliases": []},
     {"name": "backend", "type": "VARCHAR", "nullable": true, "aliases": []},
     {"name": "digest", "type": "VARCHAR", "nullable": true, "aliases": []},
     {"name": "edge", "type": "BOOLEAN", "nullable": true, "aliases": ["is_edge"]},

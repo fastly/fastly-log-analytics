@@ -98,6 +98,7 @@ export const CARD_CATEGORIES: CardCategory[] = [
       "ja3",
       "ja4",
       "tls_ciphers_sha",
+      "tls_cipher",
     ],
     tint: {
       bg: "bg-rose-50/60 dark:bg-rose-950/40",
@@ -155,6 +156,7 @@ export const CARD_LABELS: Record<string, string> = {
   ja3: "JA3 Fingerprint",
   ja4: "JA4 Fingerprint",
   tls_ciphers_sha: "TLS Cipher Suite SHA",
+  tls_cipher: "TLS Client Cipher",
   io_input_format: "IO Input Format",
   io_output_format: "IO Output Format",
 };

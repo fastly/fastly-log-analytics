@@ -295,27 +295,26 @@ fn summary_matches_a_brute_force_computation_over_the_rows() {
             .all(|r| summary::IP_SKETCH_FIELDS.contains(&r["field"].as_str().unwrap())),
         "unread sketches"
     );
-    for row in ip_rows.iter().filter(|r| r["field"] == "tls_ciphers_sha") {
-        let value = row["value"].as_str().unwrap();
-        let ips: BTreeSet<&str> = rows
-            .iter()
-            .filter(|r| s(r, "tls_ciphers_sha") == Some(value))
-            .filter_map(|r| s(r, "ip"))
-            .collect();
-        let mut hll = Hll::default();
-        ips.iter()
-            .for_each(|ip| hll.add_hash(summary::hll_hash(ip)));
-        assert_eq!(row["ip_count_observed"], ips.len() as i64);
-        assert_eq!(row["ip_sketch"], hex::encode(hll.to_bytes()));
-        assert_eq!(row["sample_capped"], false);
+    for field_name in ["tls_ciphers_sha", "tls_cipher"] {
+        for row in ip_rows.iter().filter(|r| r["field"] == field_name) {
+            let value = row["value"].as_str().unwrap();
+            let ips: BTreeSet<&str> = rows
+                .iter()
+                .filter(|r| s(r, field_name) == Some(value))
+                .filter_map(|r| s(r, "ip"))
+                .collect();
+            let mut hll = Hll::default();
+            ips.iter()
+                .for_each(|ip| hll.add_hash(summary::hll_hash(ip)));
+            assert_eq!(row["ip_count_observed"], ips.len() as i64);
+            assert_eq!(row["ip_sketch"], hex::encode(hll.to_bytes()));
+            assert_eq!(row["sample_capped"], false);
+        }
+        assert_eq!(
+            ip_rows.iter().filter(|r| r["field"] == field_name).count(),
+            3
+        );
     }
-    assert_eq!(
-        ip_rows
-            .iter()
-            .filter(|r| r["field"] == "tls_ciphers_sha")
-            .count(),
-        3
-    );
 
     let mut sessions: BTreeMap<(String, Option<String>), Vec<&Value>> = BTreeMap::new();
     for row in rows.iter().filter(|r| r.get("ip").is_some()) {
@@ -570,7 +569,11 @@ fn bundles_keep_only_the_ip_sketches_a_page_reads() {
     };
     assert_eq!(
         sketched(&read(&w1)),
-        BTreeSet::from(["ja4".to_owned(), "tls_ciphers_sha".to_owned()])
+        BTreeSet::from([
+            "ja4".to_owned(),
+            "tls_cipher".to_owned(),
+            "tls_ciphers_sha".to_owned()
+        ])
     );
     let old = with_sketches_for(&w1, "country");
     assert_eq!(
@@ -580,7 +583,11 @@ fn bundles_keep_only_the_ip_sketches_a_page_reads() {
     let hour = read(&bundles::merge(&[&old, &w1], BASE, Unit::Hour).unwrap());
     assert_eq!(
         sketched(&hour),
-        BTreeSet::from(["ja4".to_owned(), "tls_ciphers_sha".to_owned()])
+        BTreeSet::from([
+            "ja4".to_owned(),
+            "tls_cipher".to_owned(),
+            "tls_ciphers_sha".to_owned()
+        ])
     );
     let tls = |out: &[Map<String, Value>]| -> Vec<(String, i64)> {
         bundle(out, "all_fields_ip")

@@ -13,6 +13,7 @@ import {
   Globe,
   HelpCircle,
   Info,
+  Lock,
   Network,
   Repeat,
   Scale,
@@ -30,8 +31,10 @@ export type WellknownBot = components['schemas']['WellknownBotRow']
 export type BotEfficiency = components['schemas']['BotEfficiencyRow']
 export type NgwafVerifiedBot = components['schemas']['NgwafVerifiedBotRow']
 export type TlsFingerprint = components['schemas']['TlsFingerprintRow']
+export type TlsCipher = components['schemas']['TlsCipherRow']
 
 export const FINGERPRINT_COLUMN_IDS = ['fingerprint', 'ip_count', 'request_count'] as const
+export const CIPHER_COLUMN_IDS = ['cipher', 'ip_count', 'request_count', 'share_pct'] as const
 export const BOT_COLUMN_IDS = [
   'name',
   'category',
@@ -151,6 +154,18 @@ export function getSecurityInfo(rdnsAvailable = true) {
           'text-blue-500',
           'Botnet Detection',
           'IP addresses change frequently, but the custom scripting tools attackers use rarely change their TLS handshakes. A single fingerprint spread across thousands of IPs usually indicates a coordinated botnet.',
+        ],
+      ],
+    ),
+    ciphers: makeInfo(
+      'Client Cipher Breakdown',
+      'Shows the negotiated TLS cipher suites clients used to connect to Fastly (tls.client.cipher), ranked by request volume.',
+      [
+        [
+          Lock,
+          'text-blue-500',
+          'Cipher Hygiene',
+          'Verify TLS 1.3 vs. legacy TLS 1.2 cipher usage across your client traffic and spot weak or deprecated suites hitting your edge.',
         ],
       ],
     ),
@@ -422,6 +437,35 @@ export const fingerprintColumns = (rollup?: NetworkRollupMeta): ColumnDef<TlsFin
     accessorKey: 'request_count',
     header: 'Requests',
     cell: ({ row }) => markCount(boundMark(rollup, 'tls_fingerprints.request_count'), row.original.request_count),
+  },
+]
+
+export const cipherColumns = (rollup?: NetworkRollupMeta): ColumnDef<TlsCipher>[] => [
+  {
+    accessorKey: 'cipher',
+    header: 'Cipher Suite',
+    cell: ({ row }) => (
+      <FilterValueCell
+        filters={[{ column: 'tls_cipher', value: row.original.cipher ?? '' }]}
+        className="font-mono text-[10px]"
+        containerClassName="max-w-[260px]"
+      />
+    ),
+  },
+  {
+    accessorKey: 'ip_count',
+    header: 'Unique IPs',
+    cell: ({ row }) => markCount(approxMark(rollup, 'tls_ciphers.ip_count'), row.original.ip_count),
+  },
+  {
+    accessorKey: 'request_count',
+    header: 'Requests',
+    cell: ({ row }) => markCount(boundMark(rollup, 'tls_ciphers.request_count'), row.original.request_count),
+  },
+  {
+    accessorKey: 'share_pct',
+    header: 'Share',
+    cell: ({ row }) => `${(row.original.share_pct ?? 0).toFixed(2)}%`,
   },
 ]
 

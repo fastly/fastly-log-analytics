@@ -3020,7 +3020,10 @@ impl Acc {
             }
             let ip_covered = field_ip_sources.get(&field).is_some_and(|&s| s >= sources);
             let emit_ip_sketches = summary::IP_SKETCH_FIELDS.contains(&field.as_str())
-                && (matches!(field.as_str(), "tls_ciphers_sha" | summary::REF_STEM) || ip_covered);
+                && (matches!(
+                    field.as_str(),
+                    "tls_ciphers_sha" | "tls_cipher" | summary::REF_STEM
+                ) || ip_covered);
             if !emit_ip_sketches {
                 continue;
             }

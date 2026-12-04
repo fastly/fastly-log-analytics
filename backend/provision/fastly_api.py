@@ -94,6 +94,7 @@ EDGE_DATA_MAPPING = {
     "del_rate": 'if(client.socket.tcpi_delivery_rate > 0, "" + client.socket.tcpi_delivery_rate, "null")',
     "data_segs": 'if(client.socket.tcpi_data_segs_out > 0, "" + client.socket.tcpi_data_segs_out, "null")',
     "tls_csha": "tls.client.ciphers_list_sha",
+    "tls_cipher": "tls.client.cipher",
 }
 
 _SCRUB_HEADERS = (

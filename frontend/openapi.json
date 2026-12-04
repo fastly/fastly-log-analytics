@@ -1791,6 +1791,7 @@
                       "wellknown_bots",
                       "bot_efficiency",
                       "tls_fingerprints",
+                      "tls_ciphers",
                       "fingerprint_coverage",
                       "req_size_dist",
                       "top_ips_header",
@@ -72827,6 +72828,7 @@
                     "wellknown_bots",
                     "bot_efficiency",
                     "tls_fingerprints",
+                    "tls_ciphers",
                     "fingerprint_coverage",
                     "req_size_dist",
                     "top_ips_header",
@@ -72964,6 +72966,14 @@
             },
             "type": "array",
             "title": "Tls Fingerprints",
+            "default": []
+          },
+          "tls_ciphers": {
+            "items": {
+              "$ref": "#/components/schemas/TlsCipherRow"
+            },
+            "type": "array",
+            "title": "Tls Ciphers",
             "default": []
           },
           "fingerprint_coverage": {
@@ -77426,6 +77436,57 @@
           "window_requests"
         ],
         "title": "TimeoutSplitMeta"
+      },
+      "TlsCipherRow": {
+        "properties": {
+          "cipher": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cipher"
+          },
+          "ip_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ip Count"
+          },
+          "request_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Count"
+          },
+          "share_pct": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Share Pct"
+          }
+        },
+        "additionalProperties": true,
+        "type": "object",
+        "title": "TlsCipherRow"
       },
       "TlsFingerprintRow": {
         "properties": {

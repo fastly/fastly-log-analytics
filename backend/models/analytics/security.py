@@ -76,6 +76,13 @@ class TlsFingerprintRow(WireSafeModel):
     ips: int | None = None
 
 
+class TlsCipherRow(WireSafeModel):
+    cipher: str | None = None
+    ip_count: int | None = None
+    request_count: int | None = None
+    share_pct: float | None = None
+
+
 class BucketCountRow(WireSafeModel):
     bucket: str | None = None
     label: str | None = None
@@ -142,6 +149,7 @@ class SecurityAggregatesResponse(_SecurityBotsPairMixin):
     suspicious_isps: list[SuspiciousIspRow] = []
     active_clients: list[ActiveClientItem] = []
     tls_fingerprints: list[TlsFingerprintRow] = []
+    tls_ciphers: list[TlsCipherRow] = []
     fingerprint_coverage: dict[str, float] = {}
     req_size_dist: list[BucketCountRow] = []
     top_ips_header: list[TopIpHeaderRow] = []
@@ -170,6 +178,7 @@ SecuritySectionName = Literal[
     "wellknown_bots",
     "bot_efficiency",
     "tls_fingerprints",
+    "tls_ciphers",
     "fingerprint_coverage",
     "req_size_dist",
     "top_ips_header",

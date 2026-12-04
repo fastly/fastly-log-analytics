@@ -317,7 +317,8 @@ ALTER TABLE request_facts
 ALTER TABLE request_facts
     ADD COLUMN IF NOT EXISTS `_cf_trace_id` String MATERIALIZED custom_fields['trace_id'],
     ADD COLUMN IF NOT EXISTS `_cf_sample_prob` String MATERIALIZED custom_fields['sample_prob'],
-    ADD COLUMN IF NOT EXISTS `_cf_span_id` String MATERIALIZED custom_fields['span_id'];
+    ADD COLUMN IF NOT EXISTS `_cf_span_id` String MATERIALIZED custom_fields['span_id'],
+    ADD COLUMN IF NOT EXISTS `_cf_tls_cipher` LowCardinality(String) MATERIALIZED custom_fields['tls_cipher'];
 
 ALTER TABLE request_facts
     ADD INDEX IF NOT EXISTS idx_mat_cf_trace_id _cf_trace_id TYPE bloom_filter(0.01) GRANULARITY 4;

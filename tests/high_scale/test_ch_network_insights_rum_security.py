@@ -784,3 +784,74 @@ def test_security_bundle_folds_tls_fingerprints_and_top_ips_header_to_at_most_7_
         )
     assert len(client.calls) == calls_before
     assert [r.model_dump() for r in res_single.tls_fingerprints] == dumped["tls_fingerprints"]
+
+
+def test_security_bundle_folds_tls_ciphers_with_tls_and_ips_within_budget() -> None:
+    t0 = 1_790_002_800
+
+    def _handler(sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "/* hs_security:tls_and_ips */" in sql:
+            return [
+                {"kind": "fp", "k": "sha-1", "v1": 4, "v2": 100, "v3": 0},
+                {"kind": "ip", "k": "203.0.113.5", "v1": 8192, "v2": 0, "v3": 0},
+                {"kind": "cipher", "k": "TLS_AES_128_GCM_SHA256", "v1": 12, "v2": 75, "v3": 100},
+                {"kind": "cipher", "k": "TLS_CHACHA20_POLY1305_SHA256", "v1": 5, "v2": 25, "v3": 100},
+            ]
+        if "/* hs_security:overview_5in1 */" in sql:
+            return [
+                {
+                    "bucket_ts": t0,
+                    "total_rows": 100,
+                    "tls_populated": 80,
+                    "ipv6_rows": 20,
+                    "h_map": {"0-256B": 100},
+                    "c_map": {"1 (New)": 100},
+                    "p_map": {},
+                    "vb_map": {},
+                }
+            ]
+        return []
+
+    client = _FakeRealCHClient(_handler)
+    req = SimpleNamespace(filters={}, bucket_seconds=300)
+    end = datetime.now(UTC)
+    start = end - timedelta(hours=24)
+    bundle_sections = {
+        "ngwaf_verified_bots",
+        "ngwaf_verified_bots_ts",
+        "wellknown_bots",
+        "bot_efficiency",
+        "tls_fingerprints",
+        "tls_ciphers",
+        "fingerprint_coverage",
+        "req_size_dist",
+        "top_ips_header",
+        "ipv6_adoption",
+        "proxy_dist",
+        "conn_reuse_dist",
+        "proxies",
+    }
+
+    with (
+        patch("backend.config.get_ngwaf_workspace_id", return_value="ws-ngwaf-test-tls"),
+        patch("backend.utils.bot_sources.build_well_known_bots_matcher", return_value=lambda _ua: False),
+        patch("backend.core.fos_client.get_asn_names", return_value={}),
+        patch("backend.high_scale.aggregate_query.can_use_hourly_rollup", return_value=None),
+    ):
+        res = hs_security.security_aggregates(
+            _service(client, "svc-ch-sec-ciphers"),
+            req,
+            start.isoformat(),
+            end.isoformat(),
+            sections=bundle_sections,
+            mask_ips=True,
+        )
+
+    assert len(client.calls) <= 7
+    assert any("/* hs_security:tls_and_ips */" in sql for sql, _, _ in client.calls)
+    assert not any("/* hs_security:tls_ciphers */" in sql for sql, _, _ in client.calls)
+    dumped = res.model_dump()
+    assert dumped["tls_ciphers"] == [
+        {"cipher": "TLS_AES_128_GCM_SHA256", "ip_count": 12, "request_count": 75, "share_pct": 75.0},
+        {"cipher": "TLS_CHACHA20_POLY1305_SHA256", "ip_count": 5, "request_count": 25, "share_pct": 25.0},
+    ]

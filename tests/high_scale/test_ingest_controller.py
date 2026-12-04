@@ -2298,6 +2298,10 @@ def _match_googlebot(ua: str | None) -> tuple[dict[str, Any], ...]:
 def test_every_section_uses_the_standard_contract_shapes():
     rows = {
         "tls_fingerprints": [{"fingerprint": "abc", "ip_count": "2", "request_count": "5"}],
+        "tls_ciphers": [
+            {"cipher": "TLS_AES_128_GCM_SHA256", "ip_count": "4", "request_count": "8", "total_requests": "10"},
+            {"cipher": "ECDHE-RSA-AES128-GCM-SHA256", "ip_count": "1", "request_count": "2", "total_requests": "10"},
+        ],
         "fingerprint_coverage": [{"total_rows": "10", "populated": "4"}],
         "req_size_dist": [{"bucket": "0-256B", "count": "9", "min_val": "0"}],
         "conn_reuse_dist": [{"bucket": "2-5", "count": "4", "min_val": "2"}],
@@ -2310,6 +2314,10 @@ def test_every_section_uses_the_standard_contract_shapes():
         exclude_unset=True
     )
     assert res["tls_fingerprints"] == [{"fingerprint": "abc", "ip_count": 2, "request_count": 5}]
+    assert res["tls_ciphers"] == [
+        {"cipher": "TLS_AES_128_GCM_SHA256", "ip_count": 4, "request_count": 8, "share_pct": 80.0},
+        {"cipher": "ECDHE-RSA-AES128-GCM-SHA256", "ip_count": 1, "request_count": 2, "share_pct": 20.0},
+    ]
     assert res["fingerprint_coverage"] == {"tls_ciphers_sha": 0.4}
     assert res["req_size_dist"] == [{"bucket": "0-256B", "count": 9}]
     assert res["conn_reuse_dist"] == [{"bucket": "2-5", "count": 4}]

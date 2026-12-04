@@ -47,7 +47,10 @@ def test_registry_invariants_and_parity() -> None:
         == {entry["id"] for entry in LOG_FIELD_CATALOG if entry.get("default_off")}
         == DEFAULT_OFF_FIELD_IDS
     )
-    assert default_off_codes == {"trace_id", "span_id", "sample_prob"}
+    assert default_off_codes == {"trace_id", "span_id", "sample_prob", "tls_cipher"}
+    assert fr.get("tls_cipher").group == "H"
+    assert fr.get("tls_cipher").individually_toggleable is True
+    assert fr.get("tls_cipher").default_off is True
     assert "cookie_session" not in BY_CODE
 
     seen: set[str] = set()

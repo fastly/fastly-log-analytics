@@ -1269,3 +1269,29 @@ fn rum_deliver_set_cookie_vcl_sets_rum_cid_cookie_bridge_when_scoring_enabled() 
         "vcl_fingerprint must include deliver_cookie when scoring is enabled"
     );
 }
+
+#[test]
+fn tls_cipher_opt_in_emits_capture_and_format() {
+    let default_h = json!({"groups": ["H"], "field_overrides": {}});
+    assert!(!catalog::resolve_enabled_fields(&default_h).contains("tls_cipher"));
+    assert!(!logging::generate_log_format(&default_h)
+        .unwrap()
+        .contains("\"tls_cipher\":"));
+
+    let opt_in = json!({"groups": ["H"], "field_overrides": {"tls_cipher": true}});
+    assert!(catalog::resolve_enabled_fields(&opt_in).contains("tls_cipher"));
+    assert!(logging::generate_log_format(&opt_in)
+        .unwrap()
+        .contains("\"tls_cipher\":"));
+    assert!(logging::generate_log_format(&json!({
+        "groups": ["H"],
+        "field_overrides": {"tls_cipher": true},
+        "wire_format": "array",
+    }))
+    .unwrap()
+    .contains("tls.client.cipher"));
+    assert!(logging::generate_capture_vcl(&opt_in).unwrap()["recv"]
+        .as_str()
+        .unwrap()
+        .contains("set req.http.x-fos-edge-data:tls_cipher = tls.client.cipher;"));
+}

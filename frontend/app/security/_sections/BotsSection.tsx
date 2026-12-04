@@ -9,7 +9,7 @@ import { queryKeys } from '@/lib/api'
 import { AnalyticsCard, type AnalyticsCardError } from '@/components/AnalyticsCard'
 import { DataTable, ColumnVisibilityDropdown } from '@/components/DataTable'
 import { PlotlyChart } from '@/components/PlotlyChart'
-import { Bot, Fingerprint, Scale } from 'lucide-react'
+import { Bot, Fingerprint, Lock, Scale } from 'lucide-react'
 import type { PlotlyLayout } from '@/types/api'
 import { approxMark, boundMark, type NetworkRollupMeta } from '@/components/network/rollupLabels'
 import { isCloudMode } from '@/lib/cloud-engine/mode'
@@ -17,6 +17,8 @@ import {
   BOT_COLUMN_IDS,
   BOT_EFFICIENCY_COLUMN_IDS,
   botEfficiencyColumns,
+  CIPHER_COLUMN_IDS,
+  cipherColumns,
   FINGERPRINT_COLUMN_IDS,
   fingerprintColumns,
   FingerprintCoverageHint,
@@ -62,6 +64,10 @@ export type BotsSectionProps = {
   fingerprintVisibility: ColumnVisibilityState
   setFingerprintVisibility: Dispatch<SetStateAction<ColumnVisibilityState>>
   onFingerprintVisChange: (id: string, vis: boolean) => void
+  showTlsCiphers?: boolean
+  cipherVisibility?: ColumnVisibilityState
+  setCipherVisibility?: Dispatch<SetStateAction<ColumnVisibilityState>>
+  onCipherVisChange?: (id: string, vis: boolean) => void
   summary?: SummaryQueryState
   hasActiveFilters?: boolean
 }
@@ -88,10 +94,15 @@ export function BotsSection({
   fingerprintVisibility,
   setFingerprintVisibility,
   onFingerprintVisChange,
+  showTlsCiphers,
+  cipherVisibility = {},
+  setCipherVisibility,
+  onCipherVisChange,
   summary,
   hasActiveFilters = false,
 }: BotsSectionProps) {
-  const { isFieldActive } = useActiveLogFields()
+  const { ready: activeFieldsReady, isFieldActive } = useActiveLogFields()
+  const cipherCardVisible = showTlsCiphers ?? (activeFieldsReady && isFieldActive('tls_cipher'))
   const queryClient = React.useContext(QueryClientContext)
   const bootstrapNgwafConfigured = (
     queryClient?.getQueryData<Record<string, unknown>>(queryKeys.bootstrap()) as
@@ -115,6 +126,7 @@ export function BotsSection({
   const sum = summary ?? { isLoading, isFetching, error, rollup: undefined }
   const sumErr = sum.error as AnalyticsCardError | null
   const fpColumns = React.useMemo(() => fingerprintColumns(sum.rollup), [sum.rollup])
+  const tlsCipherColumns = React.useMemo(() => cipherColumns(sum.rollup), [sum.rollup])
   const efficiencyMarks = [
     boundMark(sum.rollup, 'bot_efficiency') && '≥ counts',
     approxMark(sum.rollup, 'bot_efficiency.referrals') && '≈ referrals',
@@ -283,6 +295,46 @@ export function BotsSection({
           />
         </AnalyticsCard>
       </div>
+
+      {cipherCardVisible && (
+        <div className="mb-6">
+          <AnalyticsCard
+            title="Client Cipher Breakdown"
+            icon={<Lock className="h-4 w-4" />}
+            headerAction={
+              onCipherVisChange ? (
+                <ColumnVisibilityDropdown
+                  columns={labeledColumns(CIPHER_COLUMN_IDS)}
+                  visibility={cipherVisibility}
+                  onChange={onCipherVisChange}
+                />
+              ) : undefined
+            }
+            isLoading={sum.isLoading}
+            isFetching={sum.isFetching}
+            loadingMessage="Loading client TLS ciphers..."
+            error={sumErr}
+            className="h-[340px] [contain-intrinsic-size:340px] [content-visibility:auto]"
+            contentClassName="p-0"
+            helpTitle={SECURITY_INFO.ciphers.title}
+            helpContent={SECURITY_INFO.ciphers.body}
+          >
+            <DataTable
+              columns={tlsCipherColumns}
+              data={data?.tls_ciphers || []}
+              emptyMessage={
+                sum.isLoading
+                  ? ''
+                  : 'No client TLS cipher data in this time range.'
+              }
+              hideToolbar
+              tableContainerClassName="max-h-[250px]"
+              columnVisibility={cipherVisibility}
+              onColumnVisibilityChange={setCipherVisibility}
+            />
+          </AnalyticsCard>
+        </div>
+      )}
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-6">
         <AnalyticsCard
