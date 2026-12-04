@@ -6,12 +6,13 @@ import { parquetFixture } from "./dashboard/test-fixtures";
 import {
   cloudScoringRead,
   queryCloudScoring,
+  queryCloudScoringChunked,
   SCORING_CORE_COLUMNS,
   SCORING_EVENTS_COLUMNS,
   scoringRequiredAnyColumns,
   scoringScanColumns,
 } from "./scoring-reads";
-import { CloudBudgetError } from "./range-loader";
+import { CloudBudgetError, bindCloudReadContext, cloudReadContext } from "./range-loader";
 import { useSessionRoleStore } from "@/stores/filterStore";
 
 const settings = vi.hoisted(() => ({ ids: new Set(["edge_score"]), asked: [] as (string | undefined)[] }));
@@ -409,5 +410,80 @@ describe("Cloud scoring reads", () => {
       precision: 1,
       recall: 1,
     });
+  });
+
+  it("handles over 200k unique edge_sid rows without exceeding the browser aggregate budget", async () => {
+    const count = 205_000;
+    const timestamps = Array.from({ length: count }, () => new Date(at));
+    const edges = Array.from({ length: count }, () => true);
+    const scores = Array.from({ length: count }, (_, i) => i % 100);
+    const sids = Array.from({ length: count }, (_, i) => `sid-${i}`);
+    const reasons = Array.from({ length: count }, () => "clean");
+    const largeBytes = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: timestamps },
+        { name: "edge", type: "BOOLEAN", data: edges },
+        { name: "edge_score", type: "INT32", data: scores },
+        { name: "edge_sid", type: "STRING", data: sids },
+        { name: "edge_score_reason", type: "STRING", data: reasons },
+      ],
+    });
+    await engine.syncWindow([{ key: "large-scored", bytes: largeBytes }]);
+
+    // Browser DuckDB-WASM aborts any query returning >200k rows (duckdb.ts:667).
+    const boundedContext = (req: Request) => {
+      const inner = cloudReadContext(req);
+      return {
+        ...inner,
+        executeSql: async <T = Record<string, unknown>>(
+          sql: string,
+          params?: readonly unknown[],
+          signal?: AbortSignal,
+        ): Promise<T[]> => {
+          const rows = await inner.executeSql<T>(sql, params, signal);
+          if (rows.length > 200_000) {
+            throw new Error(
+              "The selective query exceeds the browser aggregate budget; choose a shorter range or add a filter.",
+            );
+          }
+          return rows;
+        },
+      };
+    };
+
+    const reqAnalytics = request("analytics");
+    bindCloudReadContext(reqAnalytics, boundedContext(reqAnalytics));
+    const analytics = await queryCloudScoringChunked(
+      reqAnalytics,
+      "analytics",
+      async (onChunk) => {
+        await onChunk(cloudReadContext(reqAnalytics));
+      },
+    ) as { available: boolean; health: { total_edge_rows: number; scored_rows: number; distinct_sids: number } };
+    expect(analytics.available).toBe(true);
+    expect(analytics.health.total_edge_rows).toBe(count);
+    expect(analytics.health.scored_rows).toBe(count);
+    expect(Math.abs(analytics.health.distinct_sids - count)).toBeLessThanOrEqual(count * 0.03);
+
+    const reqUnchunkedPreview = request("threshold-preview?threshold=50");
+    bindCloudReadContext(reqUnchunkedPreview, boundedContext(reqUnchunkedPreview));
+    const preview = await queryCloudScoring(
+      reqUnchunkedPreview,
+      "threshold-preview",
+    ) as { total_scored_sessions: number; flagged: { total: number } };
+    expect(preview.total_scored_sessions).toBe(count);
+    expect(preview.flagged.total).toBe(102_500);
+
+    const reqPreview = request("threshold-preview?threshold=50");
+    bindCloudReadContext(reqPreview, boundedContext(reqPreview));
+    const previewChunked = await queryCloudScoringChunked(
+      reqPreview,
+      "threshold-preview",
+      async (onChunk) => {
+        await onChunk(cloudReadContext(reqPreview));
+      },
+    ) as { total_scored_sessions: number; flagged: { total: number } };
+    expect(Math.abs(previewChunked.total_scored_sessions - count)).toBeLessThanOrEqual(count * 0.03);
+    expect(Math.abs(previewChunked.flagged.total - 102_500)).toBeLessThanOrEqual(102_500 * 0.03);
   });
 });

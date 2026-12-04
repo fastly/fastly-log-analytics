@@ -4,7 +4,6 @@ import { computeRocAuc } from "./scoring-train";
 import { roundTo } from "./engine-utils";
 import { buildScoringSourceSql } from "./sessions";
 import { duckSqlString, type DuckDBReadContext } from "./dashboard/duckdb";
-import { Hll } from "./dashboard/hll";
 import { TDigest } from "./dashboard/tdigest";
 import { useSessionRoleStore } from "@/stores/filterStore";
 import { productRoleMasksPii } from "@/types/product-role";
@@ -250,6 +249,61 @@ function unavailableForRoute(
     evaluation: empty.evaluation,
     evaluation_per_reason: empty.evaluation_per_reason,
   };
+}
+
+const HLL14_M = 16_384;
+
+function duckHashHllSql(source: string, filterSql: string): string {
+  return `SELECT CAST(HASH(edge_sid) >> 50 AS INTEGER) AS idx,
+    CAST(MIN(HASH(edge_sid) & 1125899906842623::UBIGINT) AS DOUBLE) AS min_w
+    FROM ${source} WHERE ${filterSql} GROUP BY 1`;
+}
+
+function mergeDuckHashHll14(regs: Uint8Array, rows: Record<string, unknown>[]): void {
+  for (const row of rows) {
+    const idx = Number(row.idx);
+    const w = Number(row.min_w);
+    if (!Number.isInteger(idx) || idx < 0 || idx >= HLL14_M || !Number.isFinite(w) || w < 0) continue;
+    const hi18 = Math.floor(w / 4294967296);
+    const lo32 = w >>> 0;
+    const lz50 = hi18 !== 0 ? Math.clz32(hi18) - 14 : 18 + Math.clz32(lo32);
+    const rank = Math.max(1, Math.min(51, lz50 + 1));
+    if (rank > regs[idx]) regs[idx] = rank;
+  }
+}
+
+function estimateHll14(regs: Uint8Array): number {
+  let sum = 0;
+  let zeros = 0;
+  for (let i = 0; i < HLL14_M; i++) {
+    const r = regs[i];
+    sum += 2 ** -r;
+    if (r === 0) zeros++;
+  }
+  if (zeros === HLL14_M) return 0;
+  let est = ((0.7213 / (1 + 1.079 / HLL14_M)) * HLL14_M * HLL14_M) / sum;
+  if (est <= 2.5 * HLL14_M && zeros > 0) est = HLL14_M * Math.log(HLL14_M / zeros);
+  return Math.round(est);
+}
+
+function summarizeLabels(labels: ScoringLabel[]) {
+  const labelMap = new Map<string, string>();
+  let nGood = 0;
+  let nBad = 0;
+  let nNeutral = 0;
+  for (const item of labels) {
+    const sid = labelSid(item);
+    if (item.label === "good") nGood++;
+    else if (item.label === "bad") nBad++;
+    else if (item.label === "neutral") nNeutral++;
+    if (sid && (item.label === "good" || item.label === "bad" || item.label === "neutral")) {
+      labelMap.set(sid, item.label);
+    }
+  }
+  const hasMinSamples =
+    nGood >= SCORING_MIN_LABELS_PER_CLASS && nBad >= SCORING_MIN_LABELS_PER_CLASS;
+  const labeledSqlList = [...labelMap.keys()].map((sid) => duckSqlString(sid));
+  return { labelMap, nGood, nBad, nNeutral, hasMinSamples, labeledSqlList };
 }
 
 function bounded(value: string | null, fallback: number, max: number, min = 1): number {
@@ -783,11 +837,13 @@ export async function queryCloudScoring(
   if (route === "latency-timeseries") return latency();
   if (route === "health") return health();
   if (route === "threshold-preview") {
-    const [sessionRows, labels] = await Promise.all([
-      query(`SELECT edge_sid, MAX(edge_score) AS max_score
+    const [totalsRows, labels] = await Promise.all([
+      query(`WITH s AS (
+        SELECT edge_sid, MAX(edge_score) AS max_score
         FROM ${source}
         WHERE ${where} AND edge_score IS NOT NULL AND edge_sid IS NOT NULL AND edge_sid != ''
-        GROUP BY edge_sid`),
+        GROUP BY edge_sid
+      ) SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE max_score >= ${previewThreshold}) AS flagged_total FROM s`),
       fetchScoringLabels(serviceId ?? "", request.signal),
     ]);
     const labelMap = new Map<string, string>();
@@ -797,18 +853,25 @@ export async function queryCloudScoring(
         labelMap.set(sid, item.label);
       }
     }
-    const total = sessionRows.length;
-    let flaggedTotal = 0;
+    const labeledSqlList = [...labelMap.keys()].map((sid) => duckSqlString(sid));
+    const labeledRows = labeledSqlList.length > 0
+      ? await query(`SELECT edge_sid, MAX(edge_score) AS max_score
+          FROM ${source}
+          WHERE ${where} AND edge_sid IN (${labeledSqlList.join(", ")}) AND edge_score IS NOT NULL
+          GROUP BY edge_sid`)
+      : [];
+    const totalsRow = totalsRows[0];
+    const total = Number(totalsRow?.total ?? 0);
+    const flaggedTotal = Number(totalsRow?.flagged_total ?? 0);
     let flaggedGood = 0;
     let flaggedBad = 0;
     let passedGood = 0;
     let passedBad = 0;
-    for (const row of sessionRows) {
+    for (const row of labeledRows) {
       const sid = String(row.edge_sid ?? "");
       const score = Number(row.max_score);
       const lbl = labelMap.get(sid);
       if (score >= previewThreshold) {
-        flaggedTotal += 1;
         if (lbl === "good") flaggedGood += 1;
         else if (lbl === "bad") flaggedBad += 1;
       } else {
@@ -933,7 +996,9 @@ export async function queryCloudScoringChunked(
   }>();
   let hTotalEdge = 0; let hScored = 0; let hErrors = 0; let hL2Eval = 0; let hL2High = 0;
   let hScoreSum = 0; let hScoreMax = -Infinity;
-  const hSids = new Hll();
+  const hSidRegs = new Uint8Array(HLL14_M);
+  const previewAllRegs = new Uint8Array(HLL14_M);
+  const previewFlaggedRegs = new Uint8Array(HLL14_M);
   const hScoreDigest = new TDigest();
   const hRttDigest = new TDigest();
   const hExecDigest = new TDigest();
@@ -955,10 +1020,10 @@ export async function queryCloudScoringChunked(
     }
   }
 
-  let labels: ScoringLabel[] = [];
-  const labelPromise = (route === "analytics" || route === "threshold-preview" || needSessions)
-    ? fetchScoringLabels(serviceId ?? "", request.signal).then((l) => { labels = l; })
-    : Promise.resolve();
+  const labels: ScoringLabel[] = (route === "analytics" || route === "threshold-preview" || needSessions)
+    ? await fetchScoringLabels(serviceId ?? "", request.signal)
+    : [];
+  const { labelMap, nGood, nBad, nNeutral, hasMinSamples, labeledSqlList } = summarizeLabels(labels);
 
   const addQ = (d: TDigest, n: number, r: Record<string, unknown>, p = "") => {
     if (n <= 0) return;
@@ -972,9 +1037,7 @@ export async function queryCloudScoringChunked(
     });
   };
 
-  await Promise.all([
-    labelPromise,
-    streamChunks(async (engine) => {
+  await streamChunks(async (engine) => {
       const cols = await engine.getPresentColumns();
       if (!cols.has("edge_score")) return;
       anyEdgeScore = true;
@@ -1071,8 +1134,8 @@ export async function queryCloudScoringChunked(
           if (hasRtt) addQ(hRttDigest, Number(row.rtt_n ?? 0), row, "rtt_");
           if (hasExec) addQ(hExecDigest, Number(row.exec_n ?? 0), row, "exec_");
         }
-        const sidRows = await query(`SELECT DISTINCT edge_sid FROM ${source} WHERE ${where} AND edge_score IS NOT NULL AND edge_sid IS NOT NULL AND edge_sid != ''`);
-        for (const sr of sidRows) if (sr.edge_sid != null) hSids.add(String(sr.edge_sid));
+        const sidRows = await query(duckHashHllSql(source, `${where} AND edge_score IS NOT NULL AND edge_sid IS NOT NULL AND edge_sid != ''`));
+        mergeDuckHashHll14(hSidRegs, sidRows);
         if (hasReason) {
           const reasons = await query(`SELECT trim(reason) AS reason, COUNT(*) AS count FROM ${source},
             unnest(string_split(edge_score_reason, ',')) AS reasons(reason)
@@ -1084,9 +1147,15 @@ export async function queryCloudScoringChunked(
         }
       }
 
-      if ((needSessions || route === "analytics") && cols.has("edge_sid")) {
+      if (route === "threshold-preview" && cols.has("edge_sid")) {
+        const sidBase = `${where} AND edge_score IS NOT NULL AND edge_sid IS NOT NULL AND edge_sid != ''`;
+        mergeDuckHashHll14(previewAllRegs, await query(duckHashHllSql(source, sidBase)));
+        mergeDuckHashHll14(previewFlaggedRegs, await query(duckHashHllSql(source, `${sidBase} AND edge_score >= ${previewThreshold}`)));
+      }
+
+      if (cols.has("edge_sid") && labeledSqlList.length > 0 && (route === "threshold-preview" || ((needSessions || route === "analytics") && hasMinSamples))) {
         const rows = await query(`SELECT edge_sid, MAX(edge_score) AS max_score, string_agg(COALESCE(edge_score_reason, ''), ',') AS reasons
-          FROM ${source} WHERE ${where} AND edge_score IS NOT NULL AND edge_sid IS NOT NULL AND edge_sid != '' GROUP BY edge_sid`);
+          FROM ${source} WHERE ${where} AND edge_score IS NOT NULL AND edge_sid IN (${labeledSqlList.join(", ")}) GROUP BY edge_sid`);
         for (const r of rows) {
           const sid = String(r.edge_sid ?? "");
           const sc = Number(r.max_score);
@@ -1104,8 +1173,7 @@ export async function queryCloudScoringChunked(
           WHERE ${where} AND edge_sid = ${duckSqlString(decodedSid)} ORDER BY timestamp ASC LIMIT 500`);
         sessionEvents.push(...rows);
       }
-    }),
-  ]);
+    });
 
   if (!anyEdgeScore) {
     return unavailableForRoute(route, "no_scored_rows", {
@@ -1156,7 +1224,7 @@ export async function queryCloudScoringChunked(
     const sortedReasons = [...hReasonMap.entries()].sort((a, b) => b[1] - a[1]).map(([reason, count]) => ({ reason, count }));
     return {
       total_edge_rows: hTotalEdge, since_hours: sinceHours, scored_rows: hScored,
-      distinct_sids: Math.round(hSids.count()),
+      distinct_sids: estimateHll14(hSidRegs),
       avg_score: hScored > 0 ? hScoreSum / hScored : null,
       p50_score: hScoreDigest.quantile(0.5),
       p95_score: hScoreDigest.quantile(0.95),
@@ -1182,16 +1250,6 @@ export async function queryCloudScoringChunked(
     };
   };
   const evalBundle = () => {
-    const labelMap = new Map<string, string>();
-    let nGood = 0; let nBad = 0; let nNeutral = 0;
-    for (const item of labels) {
-      const sid = labelSid(item);
-      if (item.label === "good") nGood++;
-      else if (item.label === "bad") nBad++;
-      else if (item.label === "neutral") nNeutral++;
-      if (sid && (item.label === "good" || item.label === "bad" || item.label === "neutral")) labelMap.set(sid, item.label);
-    }
-    const hasMinSamples = nGood >= SCORING_MIN_LABELS_PER_CLASS && nBad >= SCORING_MIN_LABELS_PER_CLASS;
     const base = emptyEvaluation(nGood, nBad, hasMinSamples, null);
     if (!hasMinSamples || !anyEdgeSid) return base;
     const goodScores: number[] = []; const badScores: number[] = [];
@@ -1276,21 +1334,18 @@ export async function queryCloudScoringChunked(
   if (route === "latency-timeseries") return latency();
   if (route === "health") return health();
   if (route === "threshold-preview") {
-    const labelMap = new Map<string, string>();
-    for (const item of labels) {
-      const sid = labelSid(item);
-      if (sid && (item.label === "good" || item.label === "bad")) labelMap.set(sid, item.label);
-    }
-    const total = sessionMaxScores.size;
-    let flaggedTotal = 0; let flaggedGood = 0; let flaggedBad = 0; let passedGood = 0; let passedBad = 0;
+    let flaggedGood = 0; let flaggedBad = 0; let passedGood = 0; let passedBad = 0;
     for (const [sid, { maxScore }] of sessionMaxScores) {
       const lbl = labelMap.get(sid);
+      if (lbl !== "good" && lbl !== "bad") continue;
       if (maxScore >= previewThreshold) {
-        flaggedTotal++; if (lbl === "good") flaggedGood++; else if (lbl === "bad") flaggedBad++;
+        if (lbl === "good") flaggedGood++; else flaggedBad++;
       } else {
-        if (lbl === "good") passedGood++; else if (lbl === "bad") passedBad++;
+        if (lbl === "good") passedGood++; else passedBad++;
       }
     }
+    const flaggedTotal = Math.max(flaggedGood + flaggedBad, estimateHll14(previewFlaggedRegs));
+    const total = Math.max(estimateHll14(previewAllRegs), flaggedTotal + passedGood + passedBad);
     const passedTotal = Math.max(0, total - flaggedTotal);
     const flaggedLabeled = flaggedGood + flaggedBad; const allLabeledBad = flaggedBad + passedBad;
     return {
