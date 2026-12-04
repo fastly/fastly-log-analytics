@@ -12,6 +12,12 @@ import {
   CommandList,
   CommandSeparator,
 } from '@/components/ui/command'
+import { isCloudMode } from '@/lib/cloud-engine/mode'
+import {
+  CLOUD_PRUNED_NAV_HREFS,
+  SERVICE_NAV_SPECS,
+  SYSTEM_NAV_SPECS,
+} from '@/lib/generated/routes.generated'
 
 export function CommandPalette() {
   const [open, setOpen] = React.useState(false)
@@ -40,6 +46,17 @@ export function CommandPalette() {
     command()
   }, [])
 
+  const cloudMode = isCloudMode()
+  const navItems = React.useMemo(
+    () => [
+      ...SERVICE_NAV_SPECS.filter(
+        (item) => (!cloudMode || !CLOUD_PRUNED_NAV_HREFS.has(item.href)) && (cloudMode || !item.cloudOnly),
+      ),
+      ...SYSTEM_NAV_SPECS.filter((item) => cloudMode || !item.cloudOnly),
+    ],
+    [cloudMode],
+  )
+
   return (
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogContent className="overflow-hidden p-0 shadow-lg">
@@ -48,33 +65,11 @@ export function CommandPalette() {
           <CommandList>
             <CommandEmpty>No results found.</CommandEmpty>
             <CommandGroup heading="Navigation">
-              <CommandItem onSelect={() => runCommand(() => router.push('/dashboard'))}>
-                Dashboard
-              </CommandItem>
-              <CommandItem onSelect={() => runCommand(() => router.push('/insights'))}>
-                Insights
-              </CommandItem>
-              <CommandItem onSelect={() => runCommand(() => router.push('/query'))}>
-                Query
-              </CommandItem>
-              <CommandItem onSelect={() => runCommand(() => router.push('/sessions'))}>
-                Sessions
-              </CommandItem>
-              <CommandItem onSelect={() => runCommand(() => router.push('/rum'))}>
-                RUM
-              </CommandItem>
-              <CommandItem onSelect={() => runCommand(() => router.push('/logs'))}>
-                Logs
-              </CommandItem>
-              <CommandItem onSelect={() => runCommand(() => router.push('/security'))}>
-                Security
-              </CommandItem>
-              <CommandItem onSelect={() => runCommand(() => router.push('/performance'))}>
-                Performance
-              </CommandItem>
-              <CommandItem onSelect={() => runCommand(() => router.push('/admin'))}>
-                Admin
-              </CommandItem>
+              {navItems.map((item) => (
+                <CommandItem key={item.href} onSelect={() => runCommand(() => router.push(item.href))}>
+                  {item.name}
+                </CommandItem>
+              ))}
             </CommandGroup>
             <CommandSeparator />
           </CommandList>

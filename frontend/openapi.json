@@ -57084,6 +57084,17 @@
             "type": "integer",
             "title": "Total Bytes"
           },
+          "default_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Default Bytes"
+          },
           "fields": {
             "items": {
               "type": "string"
@@ -57168,6 +57179,20 @@
             },
             "type": "array",
             "title": "Groups"
+          },
+          "field_overrides": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "boolean"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Field Overrides"
           }
         },
         "additionalProperties": true,

@@ -208,28 +208,31 @@ impl RequestSchema {
             kinds.push(column.kind);
             fields.push(Field::new(&column.name, data_type(column.kind), true));
         }
-        let logged_catalog: Vec<(&str, Option<usize>)> = crate::catalog::data()["fields"]
+        let mut ordered_logged: Vec<(usize, &str, Option<usize>, u64)> = crate::catalog::data()
+            ["fields"]
             .as_array()
             .into_iter()
             .flatten()
-            .filter(|field| crate::catalog::logged_vcl(field).is_some())
-            .map(|field| {
+            .enumerate()
+            .filter(|(_, field)| crate::catalog::logged_vcl(field).is_some())
+            .map(|(idx, field)| {
                 let id = field["id"].as_str().unwrap_or("");
-                (id, index.get(id).copied())
+                let slot = field["wire_slot"].as_u64().unwrap_or(idx as u64);
+                (idx, id, index.get(id).copied(), slot)
             })
             .collect();
+        ordered_logged.sort_by_key(|(idx, _, _, slot)| (*slot, *idx));
+        let logged_catalog: Vec<(&str, Option<usize>)> = ordered_logged
+            .into_iter()
+            .map(|(_, id, col, _)| (id, col))
+            .collect();
+        const LEGACY_SHIPPED_WIRE_SLOTS: &[usize] = &[56, 73, 76];
         let mut legacy_tail_gaps = Vec::new();
         if !custom.is_empty() {
-            if logged_catalog.len() >= 4
-                && logged_catalog[logged_catalog.len() - 4..]
-                    .iter()
-                    .map(|(id, _)| *id)
-                    .eq(["sample_prob", "trace_id", "span_id", "tls_cipher"])
-            {
-                legacy_tail_gaps.push((logged_catalog.len() - 4, 4));
-            }
-            if logged_catalog.last().map(|(id, _)| *id) == Some("tls_cipher") {
-                legacy_tail_gaps.push((logged_catalog.len() - 1, 1));
+            for &gap_start in LEGACY_SHIPPED_WIRE_SLOTS.iter().rev() {
+                if gap_start < logged_catalog.len() {
+                    legacy_tail_gaps.push((gap_start, logged_catalog.len() - gap_start));
+                }
             }
         }
         let mut wire: Vec<Option<usize>> = logged_catalog.into_iter().map(|(_, col)| col).collect();
@@ -1608,6 +1611,61 @@ mod tests {
         assert_eq!(show(get("cmcd_ot")), "s:v");
         assert_eq!(show(get("cmcd_sid")), "s:sim-abc");
         assert_eq!(show(get("edge_score")), "n:75");
+    }
+
+    #[test]
+    fn positional_array_decodes_56_slot_custom_fields_with_tail_slots() {
+        let log_fields = serde_json::json!({
+            "custom_fields": [
+                {"name": "cmcd_bl", "duckdb_type": "BIGINT", "enabled": true},
+                {"name": "edge_score", "duckdb_type": "INTEGER", "enabled": true}
+            ]
+        });
+        let schema = RequestSchema::for_fields(&log_fields);
+        let gap_start = 56;
+        let gap_len = schema.wire.len() - 2 - gap_start;
+        let legacy_len = schema.wire.len() - gap_len;
+        let mut arr: Vec<Value> = vec![Value::Null; legacy_len];
+        arr[1] = serde_json::json!(1700000000000_i64);
+        arr[gap_start] = serde_json::json!(42);
+        arr[gap_start + 1] = serde_json::json!(99);
+        let line = serde_json::to_vec(&arr).unwrap();
+        let mut slots = vec![None; schema.kinds.len()];
+        assert!(decode_row(&schema, &line, &mut slots));
+        let get = |name: &str| &slots[schema.index[name]];
+        assert_eq!(show(get("tls_cipher")), "absent");
+        assert_eq!(show(get("cmcd_bl")), "n:42");
+        assert_eq!(show(get("edge_score")), "n:99");
+    }
+
+    #[test]
+    fn positional_array_77_slot_with_two_customs_does_not_alias_when_more_customs_exist() {
+        let log_fields = serde_json::json!({
+            "custom_fields": [
+                {"name": "cmcd_bl", "duckdb_type": "BIGINT", "enabled": true},
+                {"name": "cmcd_ot", "duckdb_type": "VARCHAR", "enabled": true},
+                {"name": "cmcd_sid", "duckdb_type": "VARCHAR", "enabled": true},
+                {"name": "edge_score", "duckdb_type": "INTEGER", "enabled": true}
+            ]
+        });
+        let schema = RequestSchema::for_fields(&log_fields);
+        let old_wire_len = schema.wire.len() - 2;
+        let mut arr: Vec<Value> = vec![Value::Null; old_wire_len];
+        arr[1] = serde_json::json!(1700000000000_i64);
+        arr[old_wire_len - 4] = serde_json::json!("span-75");
+        arr[old_wire_len - 3] = serde_json::json!("TLS_AES_128_GCM_SHA256");
+        arr[old_wire_len - 2] = serde_json::json!(123);
+        arr[old_wire_len - 1] = serde_json::json!("v");
+        let line = serde_json::to_vec(&arr).unwrap();
+        let mut slots = vec![None; schema.kinds.len()];
+        assert!(decode_row(&schema, &line, &mut slots));
+        let get = |name: &str| &slots[schema.index[name]];
+        assert_eq!(show(get("span_id")), "s:span-75");
+        assert_eq!(show(get("tls_cipher")), "s:TLS_AES_128_GCM_SHA256");
+        assert_eq!(show(get("cmcd_bl")), "n:123");
+        assert_eq!(show(get("cmcd_ot")), "s:v");
+        assert_eq!(show(get("cmcd_sid")), "absent");
+        assert_eq!(show(get("edge_score")), "absent");
     }
 
     #[test]

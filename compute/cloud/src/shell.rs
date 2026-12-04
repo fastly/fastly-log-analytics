@@ -736,24 +736,25 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
             .next()
             .unwrap_or(&request.path)
             .trim_end_matches('/');
+        let clean_unauth_route = path
+            .strip_suffix(".html")
+            .or_else(|| path.strip_suffix(".txt"))
+            .unwrap_or(path);
         if matches!(request.method.as_str(), "GET" | "HEAD")
-            && (matches!(
-                path,
-                "/how-it-works"
-                    | "/how-it-works.html"
-                    | "/how-it-works.txt"
-                    | "/usage"
-                    | "/usage.html"
-                    | "/usage.txt"
-                    | "/fastly.svg"
-                    | "/favicon.ico"
-            ) || path.starts_with("/_next/")
+            && (crate::routes_generated::UNAUTHENTICATED_STATIC_ROUTES
+                .contains(&clean_unauth_route)
+                || matches!(path, "/fastly.svg" | "/favicon.ico")
+                || path.starts_with("/_next/")
                 || path.starts_with("/duckdb/")
                 || path.starts_with("/geo/")
                 || path.starts_with("/maplibre-gl-")
-                || (path.starts_with("/how-it-works/__next.")
-                    || path.starts_with("/usage/__next."))
-                    && path.ends_with(".txt"))
+                || (crate::routes_generated::UNAUTHENTICATED_STATIC_ROUTES
+                    .iter()
+                    .any(|r| {
+                        path.strip_prefix(r)
+                            .is_some_and(|rest| rest.starts_with("/__next."))
+                    })
+                    && path.ends_with(".txt")))
         {
             return Ok(self.static_response(request));
         }
@@ -2395,40 +2396,7 @@ fn auth_error(failure: AuthError, path: &str) -> Response {
     }
 }
 
-pub const ANALYTICS_SITE_ROUTES: &[&str] = &[
-    "/dashboard",
-    "/origin",
-    "/performance",
-    "/security",
-    "/network",
-    "/fastly-value",
-    "/assets-shield",
-    "/rum",
-    "/streaming",
-    "/sessions",
-    "/sessions/detail",
-    "/sessions/stream",
-    "/query",
-    "/insights",
-    "/control-room",
-    "/usage",
-    "/cache",
-    "/how-it-works",
-    "/share-login",
-    "/share-login/acknowledge",
-    "/setup",
-    "/sign-in",
-    "/invite",
-    "/admin",
-    "/admin/share",
-    "/admin/usage-log",
-    "/admin/rum",
-    "/admin/session-scoring",
-    "/logs",
-    "/provision",
-    "/log-fields",
-    "/services",
-];
+pub use crate::routes_generated::ANALYTICS_SITE_ROUTES;
 
 pub fn is_admin_page_path(path: &str) -> bool {
     let clean = path.split('?').next().unwrap_or(path).trim_end_matches('/');
@@ -2436,26 +2404,22 @@ pub fn is_admin_page_path(path: &str) -> bool {
         .strip_suffix(".html")
         .or_else(|| clean.strip_suffix(".txt"))
         .unwrap_or(clean);
-    matches!(
-        base,
-        "/admin" | "/logs" | "/provision" | "/log-fields" | "/services"
-    ) || base.starts_with("/admin/")
-        || base.starts_with("/logs/")
-        || base.starts_with("/provision/")
-        || base.starts_with("/log-fields/")
-        || base.starts_with("/services/")
+    crate::routes_generated::ADMIN_PAGE_ROOTS
+        .iter()
+        .any(|root| {
+            base == *root
+                || base
+                    .strip_prefix(*root)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
 }
 
 fn is_setup_page(path: &str) -> bool {
-    matches!(
-        path,
-        "/setup"
-            | "/setup.html"
-            | "/setup.txt"
-            | "/share-login"
-            | "/share-login.html"
-            | "/share-login.txt"
-    )
+    let base = path
+        .strip_suffix(".html")
+        .or_else(|| path.strip_suffix(".txt"))
+        .unwrap_or(path);
+    crate::routes_generated::SETUP_PAGE_ROUTES.contains(&base)
 }
 
 fn legacy_auth_redirect(request_path: &str, path: &str) -> Option<String> {
@@ -2464,13 +2428,14 @@ fn legacy_auth_redirect(request_path: &str, path: &str) -> Option<String> {
         .strip_suffix(".html")
         .or_else(|| path.strip_suffix(".txt"))
         .unwrap_or(path);
-    match base {
-        "/setup" | "/sign-in" | "/invite" => Some(if query.is_empty() {
+    if crate::routes_generated::LEGACY_AUTH_REDIRECT_ROUTES.contains(&base) {
+        Some(if query.is_empty() {
             "/share-login".to_owned()
         } else {
             format!("/share-login?{query}")
-        }),
-        _ => None,
+        })
+    } else {
+        None
     }
 }
 

@@ -27,6 +27,15 @@ import {
   CLOUD_ROLLUP_WORKER_PREFIXES,
   matchesCloudRoute,
 } from '@/lib/cloud-engine/boot-routes'
+import {
+  CLOUD_ANALYST_BLOCKED_PREFIXES,
+  HIDE_FILTER_BAR_PREFIXES,
+  HIGH_SCALE_ANALYST_BLOCKED_PREFIXES,
+  MAP_PREWARM_PREFIXES,
+  PLOTLY_PREWARM_PREFIXES,
+  PUBLIC_PAGE_PREFIXES,
+  WIZARD_EXEMPT_PREFIXES,
+} from '@/lib/generated/routes.generated'
 import { CloudLoadingProgress } from '@/components/LoadingProgress'
 import { CommandPalette } from '@/components/CommandPalette'
 import packageJson from '../package.json'
@@ -78,11 +87,6 @@ const DebugPanel = dynamic(() => import('@/components/DebugPanel').then(m => ({ 
 
 const matchesPrefix = (pathname: string, prefixes: readonly string[]) =>
   prefixes.some((p) => pathname.startsWith(p))
-
-const PLOTLY_PREWARM_PREFIXES = [
-  '/dashboard', '/network', '/origin', '/performance', '/security',
-  '/insights', '/fastly-value', '/usage', '/streaming', '/control-room', '/sessions/stream',
-] as const
 
 // Layout re-renders (bootstrap, service store, sidebar) must not reach a page
 // boundary that is still hydrating: React would discard the server HTML and
@@ -212,17 +216,20 @@ export function AppLayout({
     : services.length > 0 || !!activeServiceId || !!ssrActiveServiceId
 
   const needsLogin = bootstrapSettings?.needs_login === true
-  const isPublicPage = pathname.startsWith('/how-it-works')
+  const isPublicPage = matchesPrefix(pathname, PUBLIC_PAGE_PREFIXES)
   const analystBlocked =
     isAnalyst &&
     matchesPrefix(
       pathname,
-      cloudMode
-        ? ['/admin', '/alerts', '/high-scale', '/logs']
-        : ['/admin', '/usage', '/alerts', '/high-scale', '/logs'],
+      cloudMode ? CLOUD_ANALYST_BLOCKED_PREFIXES : HIGH_SCALE_ANALYST_BLOCKED_PREFIXES,
     )
   const needsSignIn = needsLogin && !isPublicPage && !pathname.startsWith('/share-login')
-  const needsWizard = !needsLogin && !isAnalyst && !hasServices && !isPublicPage && !pathname.startsWith('/admin') && !pathname.startsWith('/cache') && !pathname.startsWith('/share-login')
+  const needsWizard =
+    !needsLogin &&
+    !isAnalyst &&
+    !hasServices &&
+    !isPublicPage &&
+    !matchesPrefix(pathname, WIZARD_EXEMPT_PREFIXES)
 
   const cloudPruned = cloudMode && (CLOUD_PRUNED_ADMIN_HREFS.has(pathname) || CLOUD_PRUNED_NAV_HREFS.has(pathname))
 
@@ -307,11 +314,11 @@ export function AppLayout({
     )
   }
 
-  const needsMapPrewarm = matchesPrefix(pathname, ['/dashboard', '/network', '/security'])
+  const needsMapPrewarm = matchesPrefix(pathname, MAP_PREWARM_PREFIXES)
 
   const isQueryRawMode = pathname.startsWith('/query') && isRawQueryMode
   const routeHidesFilterBar =
-    matchesPrefix(pathname, ['/admin', '/cache', '/insights', '/alerts', '/control-room', '/how-it-works', '/sessions/detail', '/sessions/stream']) ||
+    matchesPrefix(pathname, HIDE_FILTER_BAR_PREFIXES) ||
     isQueryRawMode
   const hideFilterBar = routeHidesFilterBar || !hasServices
   const reserveFilterBar = !routeHidesFilterBar && !hasServices && isLoading
@@ -503,7 +510,7 @@ export function AppLayout({
                 <CenteredSpinner label="Loading app configuration…" />
               ) : cloudPruned ? (
                 <CenteredSpinner label="Redirecting…" />
-              ) : !hasServices && !matchesPrefix(pathname, ['/admin', '/cache', '/share-login', '/how-it-works']) ? (
+              ) : !hasServices && !matchesPrefix(pathname, [...WIZARD_EXEMPT_PREFIXES, ...PUBLIC_PAGE_PREFIXES]) ? (
                 <>
                   <CenteredSpinner label="Setting up your workspace…" />
                   <ServiceUrlWriteback />

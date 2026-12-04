@@ -1,3 +1,10 @@
+import {
+  GENERATED_BOOLEAN_CARD_FIELDS,
+  GENERATED_CARD_FIELDS,
+  GENERATED_CARD_LABELS,
+  GENERATED_CLOUD_CARD_CATEGORIES,
+  GENERATED_NUMBER_CARD_FIELDS,
+} from "../../generated/catalogMeta.generated";
 import { compactTag, fnv1a64, parseCompactTags } from "../parquet-key";
 import type { FileRollupData, Scalar } from "./engine";
 import { Hll } from "./hll";
@@ -12,156 +19,12 @@ export type CardCategory = {
   tint: CardTint;
 };
 
-// v3 CARD_CATEGORIES narrowed to Top-N fields in compute/cloud/src/logging/catalog.json:
-// NON_TOP_N numeric fields, virtual bot/WAF fields and cookie_session are
-// omitted, so the Origin and QUIC categories have no Top-N cards.
-export const CARD_CATEGORIES: CardCategory[] = [
-  {
-    id: "request",
-    label: "Request",
-    cardIds: [
-      "ip",
-      "asn",
-      "host",
-      "url",
-      "method",
-      "status",
-      "cache",
-      "proto",
-      "ua",
-      "referer",
-      "resp_header_content_encoding",
-    ],
-    tint: {
-      bg: "bg-blue-50/60 dark:bg-blue-950/40",
-      border: "border-blue-200/70 dark:border-blue-900/60",
-      dot: "bg-blue-500",
-    },
-  },
-  {
-    id: "cache",
-    label: "Cache",
-    cardIds: ["ttl", "age", "hits", "digest"],
-    tint: {
-      bg: "bg-amber-50/60 dark:bg-amber-950/40",
-      border: "border-amber-200/70 dark:border-amber-900/60",
-      dot: "bg-amber-500",
-    },
-  },
-  {
-    id: "geo",
-    label: "Geography",
-    cardIds: ["city", "region", "country", "metro"],
-    tint: {
-      bg: "bg-emerald-50/60 dark:bg-emerald-950/40",
-      border: "border-emerald-200/70 dark:border-emerald-900/60",
-      dot: "bg-emerald-500",
-    },
-  },
-  {
-    id: "network",
-    label: "Network & Connection",
-    cardIds: ["transport", "c_speed", "c_type"],
-    tint: {
-      bg: "bg-cyan-50/60 dark:bg-cyan-950/40",
-      border: "border-cyan-200/70 dark:border-cyan-900/60",
-      dot: "bg-cyan-500",
-    },
-  },
-  {
-    id: "edge",
-    label: "Edge Infrastructure",
-    cardIds: [
-      "pop",
-      "backend",
-      "edge",
-      "server_region",
-      "tls",
-      "is_ipv6",
-      "conn_requests",
-    ],
-    tint: {
-      bg: "bg-violet-50/60 dark:bg-violet-950/40",
-      border: "border-violet-200/70 dark:border-violet-900/60",
-      dot: "bg-violet-500",
-    },
-  },
-  {
-    id: "security",
-    label: "Security",
-    cardIds: [
-      "waf",
-      "waf_resp",
-      "waf_ms",
-      "p_type",
-      "p_desc",
-      "ja3",
-      "ja4",
-      "tls_ciphers_sha",
-      "tls_cipher",
-    ],
-    tint: {
-      bg: "bg-rose-50/60 dark:bg-rose-950/40",
-      border: "border-rose-200/70 dark:border-rose-900/60",
-      dot: "bg-rose-500",
-    },
-  },
-  {
-    id: "io",
-    label: "Image Optimization",
-    cardIds: ["io_input_format", "io_output_format"],
-    tint: {
-      bg: "bg-fuchsia-50/60 dark:bg-fuchsia-950/40",
-      border: "border-fuchsia-200/70 dark:border-fuchsia-900/60",
-      dot: "bg-fuchsia-500",
-    },
-  },
-];
+// v3 CARD_CATEGORIES derived from catalogMeta.generated.ts (generated from backend/core/catalog.py).
+export const CARD_CATEGORIES: CardCategory[] = GENERATED_CLOUD_CARD_CATEGORIES;
 
-export const CARD_LABELS: Record<string, string> = {
-  ip: "Client IP",
-  asn: "ASN",
-  host: "Host",
-  url: "URL",
-  method: "HTTP Method",
-  status: "Response Status",
-  cache: "Cache State",
-  proto: "HTTP Version",
-  ua: "User-Agent",
-  referer: "Referer",
-  resp_header_content_encoding: "Response Content-Encoding",
-  ttl: "Object TTL",
-  age: "Object Age",
-  hits: "Object Hit Count",
-  digest: "Content Digest",
-  city: "City",
-  region: "Region",
-  country: "Country",
-  metro: "Metro Code",
-  transport: "Transport Protocol",
-  c_speed: "Connection Speed Class",
-  c_type: "Connection Type",
-  pop: "Edge PoP",
-  backend: "Backend",
-  edge: "Edge Hit",
-  server_region: "Server Region",
-  tls: "TLS Version",
-  is_ipv6: "IPv6",
-  conn_requests: "Conn. Request Count",
-  waf: "WAF Executed",
-  waf_resp: "WAF Agent Response",
-  waf_ms: "WAF Latency (ms)",
-  p_type: "Proxy Type",
-  p_desc: "Proxy Description",
-  ja3: "JA3 Fingerprint",
-  ja4: "JA4 Fingerprint",
-  tls_ciphers_sha: "TLS Cipher Suite SHA",
-  tls_cipher: "TLS Client Cipher",
-  io_input_format: "IO Input Format",
-  io_output_format: "IO Output Format",
-};
+export const CARD_LABELS: Record<string, string> = GENERATED_CARD_LABELS;
 
-export const CARD_FIELDS = CARD_CATEGORIES.flatMap((c) => c.cardIds);
+export const CARD_FIELDS = GENERATED_CARD_FIELDS;
 export type CardField = (typeof CARD_FIELDS)[number];
 
 /** A custom log field marked "Show in dashboard" (session `custom_dashboard_cards`). */
@@ -206,18 +69,8 @@ export function customFieldsKey(
 /** `flp_summary` written by compute/cloud/src/ingest/summary.rs `SUMMARY_VERSION`. */
 export const SUMMARY_VERSION = "3";
 
-const BOOLEAN_FIELDS = new Set(["edge", "is_ipv6", "waf"]);
-const NUMBER_FIELDS = new Set([
-  "asn",
-  "status",
-  "ttl",
-  "age",
-  "hits",
-  "metro",
-  "conn_requests",
-  "waf_resp",
-  "waf_ms",
-]);
+const BOOLEAN_FIELDS = new Set(GENERATED_BOOLEAN_CARD_FIELDS);
+const NUMBER_FIELDS = new Set(GENERATED_NUMBER_CARD_FIELDS);
 
 export function normalizeDashboardValue(
   field: string,

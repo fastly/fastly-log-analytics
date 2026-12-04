@@ -20,7 +20,12 @@ from urllib.parse import unquote
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from backend.core.catalog import CONN_SPEED_ENCODE, PROXY_DESC_ENCODE, PROXY_TYPE_ENCODE
+from backend.core.catalog import (
+    CONN_SPEED_ENCODE,
+    PROXY_DESC_ENCODE,
+    PROXY_TYPE_ENCODE,
+    get_hs_field_dimensions,
+)
 from backend.repositories.utils.filters import filter_spec_attr, normalize_filter_key
 from backend.utils.date_utils import ensure_utc, safe_iso
 
@@ -733,47 +738,4 @@ def build_published_facts_where(
     return " AND ".join(clauses), params
 
 
-_FIELD_DIMENSIONS: dict[str, str] = {
-    "url": "url",
-    "country": "country",
-    "ip": "client_ip",
-    "asn": "asn",
-    "host": "host",
-    "method": "method",
-    "status": "status",
-    "cache": "cache",
-    "proto": "proto",
-    "ua": "ua",
-    "referer": "referer",
-    "resp_header_content_encoding": "resp_header_content_encoding",
-    "ttl": "ttl",
-    "age": "age",
-    "hits": "hits",
-    "digest": "digest",
-    "city": "city",
-    "region": "region",
-    "metro": "metro",
-    "transport": "transport",
-    "c_speed": "c_speed",
-    "c_type": "c_type",
-    "pop": "pop",
-    "backend": "backend",
-    "edge": "edge",
-    "server_region": "server_region",
-    "tls": "tls",
-    "is_ipv6": "is_ipv6",
-    "conn_requests": "conn_requests",
-    "waf": "waf",
-    "waf_resp": "waf_resp",
-    "waf_ms": "waf_ms",
-    "waf_sig": "waf_sig",
-    "waf_sig_ind": "waf_sig_ind",
-    "p_type": "p_type",
-    "p_desc": "p_desc",
-    "ja3": "ja3",
-    "ja4": "ja4",
-    "tls_ciphers_sha": "tls_ciphers_sha",
-    "tls_cipher": "tls_cipher",
-    "io_input_format": "io_input_format",
-    "io_output_format": "io_output_format",
-}
+_FIELD_DIMENSIONS: dict[str, str] = get_hs_field_dimensions()

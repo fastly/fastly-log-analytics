@@ -10436,6 +10436,8 @@ export interface components {
             recommended_with: string[] | null;
             /** Total Bytes */
             total_bytes: number;
+            /** Default Bytes */
+            default_bytes?: number | null;
             /** Fields */
             fields: string[];
         } & {
@@ -10466,6 +10468,10 @@ export interface components {
             description: string;
             /** Groups */
             groups: string[];
+            /** Field Overrides */
+            field_overrides?: {
+                [key: string]: boolean;
+            } | null;
         } & {
             [key: string]: unknown;
         };

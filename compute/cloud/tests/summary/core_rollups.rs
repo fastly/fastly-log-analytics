@@ -264,7 +264,7 @@ fn summary_matches_a_brute_force_computation_over_the_rows() {
     let fields = bundle(&out, "all_fields");
     let totals = bundle(&out, "field_totals");
     // The catalog fields and the referral stems.
-    assert_eq!(totals.len(), summary::FIELDS.len() + 1);
+    assert_eq!(totals.len(), summary::fields().len() + 1);
     for (field, values) in &expected {
         let got: BTreeMap<String, i64> = fields
             .iter()
@@ -292,7 +292,7 @@ fn summary_matches_a_brute_force_computation_over_the_rows() {
     assert!(
         ip_rows
             .iter()
-            .all(|r| summary::IP_SKETCH_FIELDS.contains(&r["field"].as_str().unwrap())),
+            .all(|r| summary::ip_sketch_fields().contains(&r["field"].as_str().unwrap())),
         "unread sketches"
     );
     for field_name in ["tls_ciphers_sha", "tls_cipher"] {

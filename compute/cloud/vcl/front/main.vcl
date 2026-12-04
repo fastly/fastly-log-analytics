@@ -64,7 +64,9 @@ sub vcl_recv {
       set var.rl_key = req.http.Fastly-Client-IP;
     }
     if (
-      req.url.path ~ "^/+(setup|share-login|sign-in|invite|auth|api)(\.(html|txt)|/|$)" ||
+      #ROUTES_RATELIMIT_BEGIN
+      req.url.path ~ "^/+(share-login|setup|sign-in|invite|auth|api)(\.(html|txt)|/|$)" ||
+      #ROUTES_RATELIMIT_END
       req.url.path ~ "^/+fos(/|$)" ||
       req.url.path ~ "^/+(?:[A-Za-z0-9._-]+/)+processed/"
     ) {
@@ -102,7 +104,9 @@ sub vcl_recv {
     # Any failed check falls back to Compute, which owns the redirect, 403 and cookie clearing.
     if (
       (req.method == "GET" || req.method == "HEAD") &&
-      req.url.path ~ "^/(admin|logs|provision|log-fields|services)(\.(html|txt)|/|$)" &&
+      #ROUTES_ADMIN_1_BEGIN
+      req.url.path ~ "^/(logs|admin|provision|log-fields|services)(\.(html|txt)|/|$)" &&
+      #ROUTES_ADMIN_1_END
       var.cdn_cookie != "" &&
       req.http.Cookie:flp_session &&
       var.cdn_cookie ~ "^(([A-Za-z0-9]{22})~admin~([0-9]{10})~([0-9a-f]{16})(?:~([0-9]{1,20}))?~([A-Za-z0-9._/-]*))~([0-9a-f]{64})$"
@@ -304,7 +308,9 @@ sub vcl_recv {
 #FASTLY recv
   if (
     req.url.path == "/" ||
+    #ROUTES_UNAUTH_STATIC_BEGIN
     req.url.path ~ "^/(usage|how-it-works)(/|$)" ||
+    #ROUTES_UNAUTH_STATIC_END
     req.url.path ~ "^/(_next/static|duckdb|geo)/" ||
     req.url.path ~ "^/maplibre-gl-"
   ) {
@@ -347,21 +353,23 @@ sub vcl_recv {
   if (req.method != "GET" && req.method != "HEAD") {
     return(pass);
   }
-  if (req.url.path ~ "^/(api|auth|setup|share-login)(\.(html|txt)|/|$)") {
+  #ROUTES_BEGIN
+  if (req.url.path ~ "^/(api|auth|share-login|setup)(\.(html|txt)|/|$)") {
     return(pass);
   }
   # Compute serves these static shells to everyone; the APIs enforce data access.
-  if (req.url.path ~ "^/(dashboard|control-room|origin|performance|security|network|fastly-value|assets-shield|rum|streaming|sessions|query|insights)(\.(html|txt)|/|$)") {
+  if (req.url.path ~ "^/(dashboard|control-room|fastly-value|performance|origin|security|insights|network|streaming|rum|sessions|query|assets-shield)(\.(html|txt)|/|$)") {
     set req.url = req.url.path;
     return(lookup);
   }
-  if (req.url.path ~ "^/(admin|logs|provision|log-fields|services)(\.(html|txt)|/|$)") {
+  if (req.url.path ~ "^/(logs|admin|provision|log-fields|services)(\.(html|txt)|/|$)") {
     if (req.http.x-flp-shell == "admin") {
       set req.url = req.url.path;
       return(lookup);
     }
     return(pass);
   }
+  #ROUTES_END
   if (req.url.path ~ "^/(_next/static|duckdb|geo)/" || req.url.path ~ "^/maplibre-gl-") {
     unset req.http.Cookie;
   }
@@ -493,7 +501,9 @@ sub vcl_fetch {
   # Compute marks admin shells private for browsers; only edge-verified admins share this copy.
   if (
     req.http.x-flp-shell == "admin" &&
-    req.url.path ~ "^/(admin|logs|provision|log-fields|services)(\.(html|txt)|/|$)" &&
+    #ROUTES_ADMIN_2_BEGIN
+    req.url.path ~ "^/(logs|admin|provision|log-fields|services)(\.(html|txt)|/|$)" &&
+    #ROUTES_ADMIN_2_END
     beresp.status == 200 &&
     !beresp.http.Set-Cookie &&
     beresp.http.Content-Type ~ "^text/(html|plain)"
@@ -505,7 +515,9 @@ sub vcl_fetch {
     return(deliver);
   }
   if (
-    req.url.path ~ "^/(api|auth|setup|share-login|admin|logs|provision|log-fields|services)(\.(html|txt)|/|$)" ||
+    #ROUTES_FETCH_PASS_BEGIN
+    req.url.path ~ "^/(api|auth|share-login|setup|logs|admin|provision|log-fields|services)(\.(html|txt)|/|$)" ||
+    #ROUTES_FETCH_PASS_END
     beresp.http.Cache-Control ~ "(?i)(private|no-store)"
   ) {
     set beresp.cacheable = false;

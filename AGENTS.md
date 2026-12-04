@@ -28,6 +28,7 @@ Trap numbers (`#1`–`#56`) are stable identifiers cited by code comments and do
 6. [Testing](#testing)
 7. [Shared Helpers](#shared-helpers)
 8. [Traps & Gotchas](#traps--gotchas)
+9. [Extending Log Fields, Breakdown Widgets & Pages](#extending-log-fields-breakdown-widgets--pages)
 
 ---
 
@@ -60,17 +61,19 @@ Large modules are split into packages whose `__init__.py` re-exports the histori
 | [`backend/core/ingest/`](backend/core/ingest/) | `parser.py` (pure-Python JSON parsing, schema coercion, quarantine routing) |
 | [`backend/core/request_telemetry/`](backend/core/request_telemetry/) | `instruments.py` (OTel), `query_registry.py` (live ClickHouse & Postgres query registry), `tracker.py` (`RequestTelemetry`, request-metrics observer), `middleware.py` |
 | [`backend/core/`](backend/core/) singles | `fos_client.py` (FOS S3 client, CDN helpers, service source resolution, geo/DMA & ASN enrichment, cid-salt & metadata passthroughs), `reset.py`, `catalog.py` (`LOG_FIELD_CATALOG`), `log_fields.py`, `presets.py`, `vcl_generator.py`, `metric_expressions.py`, `insight_definitions.py`, `request_context.py`, `retry.py`, `sql_validator.py`, `rum_ingest.py`, `lifespan.py`; `fastly/`, `oauth/`, `realtime/`, `share_db/` |
-| [`backend/high_scale/`](backend/high_scale/) | Sole analytical reader & ingest engine: `archive/`, `postgres_control/`, `ingest_controller/`, `insights/`, `worker.py`, `query.py`, `query_service.py`, `recovery.py`, domain readers (`dashboard`, `origin`, `performance`, `security`, `network`, `sessions`, `cmcd`, `rum`), `sql/` schemas |
+| [`backend/high_scale/`](backend/high_scale/) | Sole analytical reader & ingest engine: `archive/`, `postgres_control/`, `ingest_controller/`, `insights/`, `breakdowns.py` (`DimensionBreakdownSpec`), `worker.py`, `query.py`, `query_service.py`, `recovery.py`, domain readers (`dashboard`, `origin`, `performance`, `security`, `network`, `sessions`, `cmcd`, `rum`), `sql/` schemas |
 | [`backend/repositories/`](backend/repositories/) | Pure-Python response shaping, caching, filter helpers, bot classification, value bucket shapers, insight definitions/cache (`utils/response_cache.py`, `utils/response_shaping/`, `utils/filters.py`, `security/watchdog.py`, `value.py`, `insights/`, `query.py`, `assets.py`) |
 | [`backend/cron/`](backend/cron/) | `scheduler/{progress,lifecycle,runner}.py` (`Scheduler`, `@cron_task`, `cron_run`, `record_skip_row`), `jobs/{_common,sync,rum_sync,rum_ledger,metadata,maintenance,insights_prewarmer}.py`. Import `get_scheduler`/`Scheduler`/`cron_task`/`cron_run` from `backend.cron.scheduler` and each `_run_*` body from its `backend.cron.jobs.*` module |
 | [`backend/routers/`](backend/routers/) | One module per domain; packages `admin/`, `services/` (`core`, `crud`, `vcl`, `custom_fields`, `views`, `storage`), `session_scoring/`, `share_admin/`, `rum/`; `root_system.py` (middleware, exception handlers, health/debug) |
 | [`backend/models/`](backend/models/) | Pydantic schemas: `analytics/`, `common/`, `admin/` |
 | [`backend/provision/`](backend/provision/) | `orchestrator.py`, `fastly_api.py`, `fos_setup.py`, `cli.py`, `cmcd_fields.py`, `rum_assets.py`, `rum_orchestrator.py`, `declarative/` (reconciler), `session_scoring/` |
 | [`backend/utils/`](backend/utils/) | `telemetry/` (structlog config, Prometheus metrics, log flusher, proxy, system stats), `bot_sources/`, `tunnel/`, `remote_access.py`, `router_utils.py`, `error_utils.py`, `sse.py`, `date_utils.py`, `bounded_cache.py`, `time_window.py`, `hll.py`, `pii_masking.py`, `countries.py`, `pop_utils.py` |
+| [`catalog_data/` & `scripts/`](catalog_data/) | Canonical catalogs & generators: `catalog_data/request_log_schema.json`, `catalog_data/routes.json`, `scripts/generate_catalog_artifacts.py`, `scripts/generate_route_catalog.py`, `scripts/generate_bot_source_catalog.py` |
 | [`compute/common/`](compute/common/) | Shared Rust crate (SigV4 signer, constant-time HMAC/SHA-256, FNV-1a, cookie parser, WASI clock/CSPRNG, Fastly store wrappers with KV retry backoff) compiled for `wasm32-wasip1` and native targets |
-| [`compute/cloud/`](compute/cloud/) | Cloud Serverless Fastly Compute app (`flp` + `flp-worker`), VCL templates (`vcl/`), and provisioning/deploy CLI (`infra/`, `tools/`) |
+| [`compute/cloud/`](compute/cloud/) | Cloud Serverless Fastly Compute app (`flp` + `flp-worker`), generated routes (`src/routes_generated.rs`), VCL templates (`vcl/`), and provisioning/deploy CLI (`infra/`, `tools/`) |
 | [`compute/scorer/`](compute/scorer/) | Fastly Compute `session-scorer` edge service |
-| [`frontend/lib/cloud-engine/`](frontend/lib/cloud-engine/) | Browser DuckDB-Wasm query engine, OPFS Parquet cache, rollup reader, and `/api/*` Cloud fetch adapter |
+| [`frontend/lib/cloud-engine/`](frontend/lib/cloud-engine/) | Browser DuckDB-Wasm query engine, OPFS Parquet cache, rollup reader, `breakdowns.ts` (`CloudDimensionBreakdownSpec`), and `/api/*` Cloud fetch adapter |
+| [`frontend/lib/generated/`](frontend/lib/generated/) | Generated pure-data TS artifacts (`catalogMeta.generated.ts`, `routes.generated.ts`) — keep React/Lucide/API-client free for Web Worker safety |
 
 ### Cloud Serverless Mode (`compute/cloud/` & `frontend/lib/cloud-engine/`)
 
@@ -360,6 +363,40 @@ The generated tracker unrolls queued Faro events into empty-body POSTs, and its 
 
 ### 56. Single-host deploys: host bind-mounts must be owned `1000:1000`
 Production runs `docker-compose.yml` plus `docker-compose.prod.yml` ([docs/deploy/](docs/deploy/)); omitting the prod overlay silently drops `network_mode: host`, loopback-only binds and the anti-XFF-spoofing hardening (`TRUSTED_PROXY_IPS`, `REQUIRE_PROXY_HEADERS`) while the stack still comes up. The backend image runs as `app` (UID/GID 1000) and the Dockerfile chowns the in-image paths, but nothing enforces ownership of the **host-side** bind-mount sources (`data/`, `configs/`). If those drift to another UID:GID the container starts and then crash-loops on its first write with `PermissionError`, possibly long after the change. Before restarting containers verify `stat -c '%u:%g' data configs` (Linux) or `stat -f '%u:%g' data configs` (macOS) reads `1000:1000`.
+
+## Extending Log Fields, Breakdown Widgets & Pages
+
+Never duplicate field lists, wire-slot indices, preset byte estimators, dimension breakdown loops, or route allowlists across Python, Rust, TypeScript, and VCL. Extend the canonical catalogs and shared engines below.
+
+### 1. Adding a new log field (default-on or `default_off` opt-in)
+
+1. **`backend/core/catalog.py`** `[enforced: tests/contract/test_extensibility_contracts.py]`: Add one entry to `LOG_FIELD_CATALOG` using `_f(...)` for logged VCL fields (never renumber or reuse an existing `wire_slot`; assign **`wire_slot = max_existing + 1`** and append after existing logged slots — `0..76` are immutable wire indices for `format_hash`, Cloud positional NDJSON conversion, and legacy shipped slot compatibility; if a new shipped release adds logged slots after `77`, append `77` to `LEGACY_SHIPPED_WIRE_SLOTS` in `compute/cloud/src/ingest/convert.rs`). `_v(...)` / `_m(...)` entries carry `vcl=None` and no `wire_slot`.
+   - Set `"default_off": True` if users must opt into the field in Log Settings / Wizard (`resolveEnabledLogGroups`, `isCatalogFieldEnabled`, `estimateGroupEnabledBytes`, and `toggleLogFieldGroup` / `toggleLogFieldPreset` strip orphaned `default_off` opt-ins when their parent group is unchecked; preset `field_overrides` handle presets that opt into a `default_off` field).
+   - Populate catalog metadata fields as applicable instead of editing downstream registries: `edge_capture`, `materialized_cf`, `hs_dimension_col`, `hs_extra_agg_dim`, `hs_dashboard_bucket_group`, `cloud_summary`, `cloud_ip_sketch`, `dashboard_category`, `cloud_card_category`, `filter_common`, and `duckdb_type`.
+2. **`catalog_data/request_log_schema.json`** `[enforced: tests/core/test_request_log_schema_contract.py]`: Add the Parquet/NDJSON column entry **before** `custom_fields` for any logged (`vcl is not None`) field.
+3. **ClickHouse schema (only when `materialized_cf` is set to a `str` column/expression)** `[enforced: tests/contract/test_extensibility_contracts.py]`: If the field is a materialized `custom_fields` column in `backend/high_scale/sql/request_schema.sql`, set `materialized_cf` (`str | None`) in `catalog.py` and add `_cf_<col>` to `request_schema.sql`; `_MATERIALIZED_CF_KEYS` in `backend/core/clickhouse/client.py` reads `materialized_cf` directly from `catalog.py`.
+4. **Regenerate synchronized artifacts** `[enforced: make openapi-drift, compute/cloud generator_parity]`:
+   ```bash
+   make cloud-sync-catalog gen-types gen-cloud-types
+   ```
+   This updates Cloud `catalog.json` / `cmcd.json` (via `compute/cloud/tools/generator_fixtures.py --write`) and `frontend/lib/generated/catalogMeta.generated.ts` (via `scripts/generate_catalog_artifacts.py`). Do not hand-edit generated files.
+
+### 2. Adding a Top-K dimension breakdown widget & API section `[convention]`
+
+1. **API schema (`backend/models/`)**: Add the Pydantic row model and optional section field on the domain response schema, then run `make gen-types gen-cloud-types`.
+2. **High-Scale ClickHouse reader (`backend/high_scale/breakdowns.py`)**: Register a `DimensionBreakdownSpec` (e.g. in `SECURITY_BREAKDOWN_SPECS` in `backend/high_scale/security.py`) instead of duplicating standalone and `UNION ALL` coalesced SQL builders.
+3. **Cloud DuckDB & Rollup engine (`frontend/lib/cloud-engine/breakdowns.ts`)**: Register a matching `CloudDimensionBreakdownSpec` (e.g. in `SECURITY_DIMENSION_BREAKDOWNS` in `frontend/lib/cloud-engine/security.ts`). If the section needs unique-IP HLL sketches from Cloud summaries, set `"cloud_ip_sketch": True` in `catalog.py` (which emits into `summary::ip_sketch_fields()` in Rust), add the field to `FIELDS` / `SKETCH_FIELDS` in `security-rollup.ts` plus `TRACKED_FIELDS` / `all_fields_ip` columns / `addIpSketch` in `security-residual.ts`, and delegate rollup shaping to `dimensionBreakdownFromRollup`.
+4. **React card (`frontend/components/DimensionBreakdownCard.tsx`)**: Define a `DimensionBreakdownSpec` (plus column-visibility IDs) and render `<DimensionBreakdownCard />`, passing `optInFieldId` when the backing field has `default_off=True` or `requiredAnyFieldIds` when the card depends on optional groups.
+
+### 3. Adding a new frontend page or Cloud route
+
+1. Create `frontend/app/<route>/page.tsx` (or mark virtual Cloud-only routes with `"virtual_cloud_route": true`).
+2. Add the route entry to **`catalog_data/routes.json`** with its navigation, analyst/wizard/filter-bar flags, prewarm worker classification (`cloud_rollup_prewarm` vs `cloud_raw_scan_prewarm` vs `early_hints_duckdb`), Cloud shell (`analytics_site_route`, `admin_page_root`, `setup_page`), and optional `vcl_mode` (`public_shell`, `admin_shell`, `pass_auth`, or omit for default) `[enforced: tests/contract/test_route_catalog.py, frontend/__tests__/contract/routes.contract.test.ts]`.
+3. Add a matching Lucide icon mapping in `NAV_ICONS` inside `frontend/components/AppLayoutChrome.tsx` if the route defines a `nav` item.
+4. Regenerate and verify all 4 route targets (`routes.generated.ts`, `static-export-policy.json`, `routes_generated.rs`, and all `#ROUTES*` blocks in `compute/cloud/vcl/front/main.vcl`) `[enforced: make openapi-drift, make vcl-test, cargo test --manifest-path compute/Cargo.toml --test route_auth]`:
+   ```bash
+   uv run python scripts/generate_route_catalog.py
+   ```
 
 <!-- trail:start -->
 ## Trail — repo context graph

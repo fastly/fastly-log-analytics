@@ -7,10 +7,10 @@ import {
   timingSafeStringEqual,
 } from './lib/networkTrust'
 import { ACTIVE_SERVICE_COOKIE } from './lib/utils'
+import { HIGH_SCALE_ANALYST_BLOCKED_PREFIXES as ANALYST_BLOCKED_PREFIXES } from './lib/generated/routes.generated'
 
 // ADR-023: proxy.ts enforces X-Proxied-By-Caddy admin/analyst 307 route gating and per-request nonce + strict-dynamic CSP.
 
-const ANALYST_BLOCKED_PREFIXES = ['/admin', '/alerts', '/usage', '/high-scale', '/logs']
 const FRONTEND_PROXY_HEADER = 'x-fla-frontend-proxy'
 const RAW_SOCKET_UNTRUSTED_HEADER = 'x-fla-raw-untrusted'
 const RAW_SOCKET_SECRET_SYM = Symbol.for('fla.rawSocketProxySecret')

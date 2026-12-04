@@ -30,6 +30,13 @@ from backend.high_scale._common import build_clickhouse_filters as _build_clickh
 from backend.high_scale._common import (
     text as _text,
 )
+from backend.high_scale.breakdowns import (
+    DimensionBreakdownSpec,
+    build_coalesced_breakdown_branch,
+    build_standalone_breakdown_sql,
+    shape_coalesced_breakdown_rows,
+    shape_standalone_breakdown_rows,
+)
 from backend.models.analytics import SecurityAggregatesResponse, SecurityTopBotsResponse
 from backend.repositories.security import _BOT_UA_CLASSIFY_LIMIT, classify_ua_counts, summarize_wellknown_bot_rows
 from backend.repositories.utils.response_cache import (
@@ -171,36 +178,44 @@ def _normalize_proxy_type(raw: Any) -> str:
     return _PROXY_TYPE_DECODE.get(s, s)
 
 
-def _tls_fingerprints(service: HighScaleService, scope: _Scope) -> list[dict[str, Any]]:
+SECURITY_BREAKDOWN_SPECS: dict[str, DimensionBreakdownSpec] = {
+    "tls_fingerprints": DimensionBreakdownSpec(
+        section="tls_fingerprints",
+        cf_key="tls_ciphers_sha",
+        key_alias="fingerprint",
+        kind_tag="fp",
+        shaper=lambda key, ip_cnt, req_cnt, _tot: shape_security_fingerprint_row(key, ip_cnt, req_cnt),
+        limit=20,
+        include_uniq_ip=True,
+        include_share_pct=False,
+        tie_break_asc=False,
+    ),
+    "tls_ciphers": DimensionBreakdownSpec(
+        section="tls_ciphers",
+        cf_key="tls_cipher",
+        key_alias="cipher",
+        kind_tag="cipher",
+        shaper=shape_security_cipher_row,
+        limit=20,
+        include_uniq_ip=True,
+        include_share_pct=True,
+        tie_break_asc=True,
+    ),
+}
+
+
+def _run_breakdown(service: HighScaleService, scope: _Scope, spec: DimensionBreakdownSpec) -> list[dict[str, Any]]:
     is_real_ch = is_real_clickhouse_client(service.client)
-    uniq_fn = "uniqCombined64" if is_real_ch else "uniqExact"
-    rows = _run(
-        service,
-        scope,
-        "tls_fingerprints",
-        f"SELECT custom_fields['tls_ciphers_sha'] AS fingerprint, {uniq_fn}(client_ip) AS ip_count, count() AS request_count "
-        "FROM request_facts WHERE __WHERE__ AND custom_fields['tls_ciphers_sha'] != '' "
-        "GROUP BY fingerprint ORDER BY request_count DESC LIMIT 20",
-    )
-    return [shape_security_fingerprint_row(r["fingerprint"], r["ip_count"], int(r["request_count"])) for r in rows]
+    rows = _run(service, scope, spec.section, build_standalone_breakdown_sql(spec, is_real_ch=is_real_ch))
+    return shape_standalone_breakdown_rows(spec, rows)
+
+
+def _tls_fingerprints(service: HighScaleService, scope: _Scope) -> list[dict[str, Any]]:
+    return _run_breakdown(service, scope, SECURITY_BREAKDOWN_SPECS["tls_fingerprints"])
 
 
 def _tls_ciphers(service: HighScaleService, scope: _Scope) -> list[dict[str, Any]]:
-    is_real_ch = is_real_clickhouse_client(service.client)
-    uniq_fn = "uniqCombined64" if is_real_ch else "uniqExact"
-    rows = _run(
-        service,
-        scope,
-        "tls_ciphers",
-        f"SELECT custom_fields['tls_cipher'] AS cipher, {uniq_fn}(client_ip) AS ip_count, count() AS request_count "
-        "FROM request_facts WHERE __WHERE__ AND custom_fields['tls_cipher'] != '' "
-        "GROUP BY cipher ORDER BY request_count DESC, cipher ASC",
-    )
-    total_requests = sum(int(r.get("request_count") or 0) for r in rows)
-    return [
-        shape_security_cipher_row(r["cipher"], r["ip_count"], int(r["request_count"]), total_requests)
-        for r in rows[:20]
-    ]
+    return _run_breakdown(service, scope, SECURITY_BREAKDOWN_SPECS["tls_ciphers"])
 
 
 def _fingerprint_coverage(service: HighScaleService, scope: _Scope) -> dict[str, float]:
@@ -940,15 +955,9 @@ def _sec_combined_tls_ips(
     include_ciphers: bool = False,
 ) -> dict[str, Any]:
     pk_sample = _security_pk_sample_clause(scope, stride)
-    fp_sql = (
-        f"SELECT kind, k, v1, v2{', v3' if include_ciphers else ''} FROM ("
-        "SELECT 'fp' AS kind, custom_fields['tls_ciphers_sha'] AS k, "
-        "toUInt64(uniqCombined64(client_ip)) AS v1, toUInt64(count()) AS v2"
-        f"{', toUInt64(0) AS v3' if include_ciphers else ''} "
-        f"FROM request_facts PREWHERE __WHERE__{pk_sample} AND custom_fields['tls_ciphers_sha'] != '' "
-        "GROUP BY k ORDER BY v2 DESC LIMIT 20"
-        ")"
-    )
+    fp_spec = SECURITY_BREAKDOWN_SPECS["tls_fingerprints"]
+    cipher_spec = SECURITY_BREAKDOWN_SPECS["tls_ciphers"]
+    fp_sql = build_coalesced_breakdown_branch(fp_spec, pk_sample=pk_sample, include_v3_col=include_ciphers)
     ip_sql = (
         f"SELECT kind, k, v1, v2{', v3' if include_ciphers else ''} FROM ("
         f"SELECT 'ip' AS kind, client_ip AS k, toUInt64(max(h)) AS v1, toUInt64(0) AS v2"
@@ -959,41 +968,22 @@ def _sec_combined_tls_ips(
     )
     parts = [fp_sql, ip_sql]
     if include_ciphers:
-        parts.append(
-            "SELECT kind, k, v1, v2, v3 FROM ("
-            "SELECT 'cipher' AS kind, k, v1, v2, toUInt64(sum(v2) OVER ()) AS v3 FROM ("
-            "SELECT custom_fields['tls_cipher'] AS k, "
-            "toUInt64(uniqCombined64(client_ip)) AS v1, toUInt64(count()) AS v2 "
-            f"FROM request_facts PREWHERE __WHERE__{pk_sample} AND custom_fields['tls_cipher'] != '' "
-            "GROUP BY k"
-            ") ORDER BY v2 DESC, k ASC LIMIT 20)"
-        )
+        parts.append(build_coalesced_breakdown_branch(cipher_spec, pk_sample=pk_sample, include_v3_col=True))
     sql = " UNION ALL ".join(parts)
     rows = _run(service, scope, "tls_and_ips", sql)
-    fps = [
-        shape_security_fingerprint_row(r["k"], r["v1"], int(r["v2"]) * stride)
-        for r in rows
-        if str(r.get("kind") or "") == "fp"
-    ]
+    fps = shape_coalesced_breakdown_rows(fp_spec, rows, stride=stride)
     ips = [
         shape_security_top_ip_header_row(r["k"], r["v1"], mask_ips=mask_ips)
         for r in rows
         if str(r.get("kind") or "") == "ip"
     ]
-    fps.sort(key=lambda x: x["request_count"], reverse=True)
     ips.sort(key=lambda x: x["max_header"], reverse=True)
     bundle: dict[str, Any] = {
         "tls_fingerprints": fps,
         "top_ips_header": ips,
     }
     if include_ciphers:
-        cipher_rows = [r for r in rows if str(r.get("kind") or "") == "cipher"]
-        total_cipher_reqs = max((int(r.get("v3") or 0) * stride for r in cipher_rows), default=0)
-        ciphers = [
-            shape_security_cipher_row(r["k"], r["v1"], int(r["v2"]) * stride, total_cipher_reqs) for r in cipher_rows
-        ]
-        ciphers.sort(key=lambda x: (-x["request_count"], str(x["cipher"] or "")))
-        bundle["tls_ciphers"] = ciphers
+        bundle["tls_ciphers"] = shape_coalesced_breakdown_rows(cipher_spec, rows, stride=stride)
     _populate_sec_memo_bundle(sec_base_key, bundle)
     return bundle
 

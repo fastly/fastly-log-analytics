@@ -5883,6 +5883,9 @@
                 },
                 "total_bytes": {
                   "type": "integer"
+                },
+                "default_bytes": {
+                  "type": "integer"
                 }
               }
             }

@@ -190,6 +190,8 @@ def main(reference: Path, lint: bool = False) -> None:
             "insights": catalog.INSIGHT_DEFINITIONS,
             "presets": catalog.PRESETS,
             "reserved": sorted(catalog._DUCKDB_RESERVED),
+            "summary_fields": catalog.get_cloud_summary_fields(),
+            "ip_sketch_fields": catalog.get_cloud_ip_sketch_fields(),
         },
     )
     base = capture({})
@@ -879,7 +881,7 @@ def sync_catalog_and_templates(
             "label": raw_field["label"],
             "description": raw_field["description"],
         }
-        for opt_key in ("formatter", "precision", "unit", "note"):
+        for opt_key in ("formatter", "precision", "unit", "note", "wire_slot"):
             if opt_key in raw_field:
                 item[opt_key] = raw_field[opt_key]
         item["vcl"] = raw_field["vcl"]
@@ -926,6 +928,8 @@ def sync_catalog_and_templates(
             "insights": insights_mod.INSIGHT_DEFINITIONS,
             "presets": presets_mod.PRESETS,
             "reserved": sorted(catalog._DUCKDB_RESERVED),
+            "summary_fields": catalog.get_cloud_summary_fields(),
+            "ip_sketch_fields": catalog.get_cloud_ip_sketch_fields(),
             "enum_encodings": enum_encodings,
             "CONN_SPEED_ENCODE": dict(catalog.CONN_SPEED_ENCODE),
             "PROXY_TYPE_ENCODE": dict(catalog.PROXY_TYPE_ENCODE),
@@ -934,6 +938,29 @@ def sync_catalog_and_templates(
             "p_type_encode": dict(catalog.PROXY_TYPE_ENCODE),
             "p_desc_encode": dict(catalog.PROXY_DESC_ENCODE),
             "fos_regions": dict(fastly_client_ns["SHIELD_MAP"]),
+        },
+    )
+
+    cmcd_mod = importlib.import_module("backend.provision.cmcd_fields")
+    cmcd_path = ROOT / "src/logging/cmcd.json"
+    cmcd_variants = [
+        {"mode": mode, "version": version, "vcl": cmcd_mod.generate_cmcd_vcl(mode=mode, version=version)}
+        for mode in ("query_string", "headers")
+        for version in (1, 2)
+    ]
+    if cmcd_path.is_file():
+        existing_cmcd = json.loads(cmcd_path.read_text(encoding="utf-8"))
+        cmcd_fields = existing_cmcd.get("fields") or cmcd_mod._CMCD_CUSTOM_FIELDS
+    else:
+        cmcd_fields = [
+            {("duckdb_type" if k == "sql_type" else k): v for k, v in field.items()}
+            for field in cmcd_mod._CMCD_CUSTOM_FIELDS
+        ]
+    write(
+        cmcd_path,
+        {
+            "fields": cmcd_fields,
+            "variants": cmcd_variants,
         },
     )
 

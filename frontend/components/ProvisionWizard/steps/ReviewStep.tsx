@@ -24,6 +24,7 @@ import { SNAPSHOT_INTERVAL_LABELS, type SnapshotIntervalMinutes } from '@/lib/se
 import {
   estimateLogFieldBytesPerLine,
   evaluateLogFieldPresetSummary,
+  isCatalogFieldEnabled,
   resolveEnabledGroupsWithDeps,
 } from '@/lib/api'
 import { RAW_LOG_COMPRESSION_RATIO } from '@/components/CostCalculator/costCalculatorModel'
@@ -46,25 +47,24 @@ export function ExecuteStep({ s }: { s: WizardState }) {
     return estimateLogFieldBytesPerLine(config.log_fields, catalog)
   }, [s.estimatedBytes, config.log_fields, catalog])
   const { enabledFieldCount, groupBreakdown, disabledGroupCount } = React.useMemo(() => {
-    const overrides = config.log_fields?.field_overrides ?? {}
-    const fields = catalog?.fields ?? []
-    const isFieldEnabled = (f: { id: string; group: string | null }) => {
-      const override = overrides[f.id]
-      if (override !== undefined) return override
-      return f.group === null || enabledGroups.has(f.group)
-    }
+    const fields = (catalog?.fields ?? []).filter(
+      (f) => f.group !== 'METRICS' && f.group !== 'VIRTUAL' && f.group !== 'INTERNAL',
+    )
     const customEnabledCount = (config.log_fields?.custom_fields ?? []).filter(
       (cf) => (cf as { enabled?: unknown })?.enabled !== false,
     ).length
-    const enabledTotal = fields.filter(isFieldEnabled).length + customEnabledCount
-    const groups = catalog?.groups ?? []
+    const enabledTotal =
+      fields.filter((f) => isCatalogFieldEnabled(f, config.log_fields, catalog)).length + customEnabledCount
+    const groups = (catalog?.groups ?? []).filter(
+      (g) => g.id !== 'METRICS' && g.id !== 'VIRTUAL' && g.id !== 'INTERNAL',
+    )
     const breakdown = groups
       .map((g) => {
         const groupFields = fields.filter((f) => f.group === g.id)
         const totalInGroup = groupFields.length > 0 ? groupFields.length : (g.fields?.length ?? 0)
         const enabledInGroup =
           groupFields.length > 0
-            ? groupFields.filter(isFieldEnabled).length
+            ? groupFields.filter((f) => isCatalogFieldEnabled(f, config.log_fields, catalog)).length
             : g.locked || (g.id != null && enabledGroups.has(g.id))
               ? totalInGroup
               : 0
@@ -89,7 +89,7 @@ export function ExecuteStep({ s }: { s: WizardState }) {
       groupBreakdown: breakdown,
       disabledGroupCount: disabled,
     }
-  }, [catalog, config.log_fields?.custom_fields, config.log_fields?.field_overrides, enabledGroups])
+  }, [catalog, config.log_fields, enabledGroups])
   // Cloud ingests on its own edge clock; cron sync, CDN prefix and shield are self-hosted settings.
   const cloud = isCloudMode()
   const syncEnabled = cloud || config.enable_cron_sync

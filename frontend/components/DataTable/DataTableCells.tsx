@@ -17,6 +17,7 @@ import { useMaskIps } from '@/hooks/useBootstrap'
 import { TimeAgo } from '@/components/SyncStatusBadge/SyncStatusBadge'
 import type { components } from '@/types/api.generated'
 import { useFilterStore, usePopGeoStore } from '@/stores/filterStore'
+import { FILTER_VALUE_PAGE_LABELS as PAGE_LABELS } from '@/lib/generated/routes.generated'
 
 export type PopGeo = components['schemas']['BootstrapPopGeo']
 const COUNTRY_ABBR: Record<string, string> = { us: 'USA', uk: 'UK', gb: 'UK' }
@@ -53,11 +54,6 @@ export function PopLabel({ code, className }: { code?: string | null; className?
 interface FilterValueCellFilter { column: string; value: string }
 interface FilterValueCellProps {
   filters: FilterValueCellFilter[]; display?: React.ReactNode; className?: string; containerClassName?: string
-}
-
-const PAGE_LABELS: Record<string, string> = {
-  '/dashboard': 'dashboard', '/origin': 'origin', '/performance': 'performance', '/security': 'security',
-  '/network': 'network', '/sessions': 'sessions', '/usage': 'usage', '/query': 'query',
 }
 
 function pageLabelFor(pathname: string | null): string {

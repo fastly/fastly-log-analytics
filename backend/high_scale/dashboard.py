@@ -7,6 +7,7 @@ from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
+from backend.core.catalog import get_hs_dashboard_bucket_groups
 from backend.core.clickhouse import ClickHouseError
 from backend.core.fos_client import search_matching_asn_ints
 from backend.core.request_telemetry import HighScaleSections
@@ -53,6 +54,8 @@ from backend.utils.pop_utils import _STATIC_POP_GEO_FALLBACK, get_pop_location_m
 
 if TYPE_CHECKING:
     from backend.high_scale.ingest_controller import HighScaleService
+
+_DASHBOARD_BUCKET_GROUPS = get_hs_dashboard_bucket_groups()
 
 
 import concurrent.futures
@@ -964,56 +967,8 @@ def _filtered_aggregates(
 
     if is_real_ch and len(fields_to_query) > 2:
         # Group custom_fields that share the same ClickHouse Map bucket (cityHash64(key) % 64)
-        # into the same chunk so no Map bucket is decompressed across multiple chunks:
-        #   bucket 9: pop, ttl, ua  |  bucket 25: digest, hits  |  bucket 28: city, waf_ms  |  bucket 39: ja3, proto
-        bucket_groups = (
-            (
-                "country",
-                "url",
-                "digest",
-                "hits",
-                "city",
-                "waf_ms",
-                "proto",
-                "method",
-                "status",
-                "cache",
-                "tls",
-                "edge",
-                "is_ipv6",
-            ),
-            (
-                "ip",
-                "asn",
-                "host",
-                "referer",
-                "ja3",
-                "tls_ciphers_sha",
-                "tls_cipher",
-                "resp_header_content_encoding",
-                "region",
-                "metro",
-                "transport",
-                "c_speed",
-                "c_type",
-                "backend",
-                "server_region",
-            ),
-            (
-                "pop",
-                "ttl",
-                "ua",
-                "age",
-                "conn_requests",
-                "waf",
-                "waf_resp",
-                "p_type",
-                "p_desc",
-                "ja4",
-                "io_input_format",
-                "io_output_format",
-            ),
-        )
+        # into the same chunk so no Map bucket is decompressed across multiple chunks.
+        bucket_groups = _DASHBOARD_BUCKET_GROUPS
         req_set = set(fields_to_query)
         chunks = [[f for f in grp if f in req_set] for grp in bucket_groups]
         assigned = {f for c in chunks for f in c}

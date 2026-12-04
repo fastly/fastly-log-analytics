@@ -7,6 +7,7 @@ pub mod http;
 pub mod ingest;
 pub mod logging;
 pub mod realtime;
+pub mod routes_generated;
 #[cfg(target_arch = "wasm32")]
 pub mod sdk;
 pub mod setup;

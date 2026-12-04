@@ -69,19 +69,64 @@ pub fn get_presets_for_api() -> Value {
 }
 
 pub fn resolve_enabled_fields(config: &Value) -> BTreeSet<String> {
-    let mut groups: BTreeSet<String> = config["groups"]
+    let presets = data()["presets"].as_object();
+    let has_groups = config.get("groups").is_some_and(|v| !v.is_null());
+    let has_preset = config.get("preset").and_then(Value::as_str).is_some();
+    let preset_def = if !has_groups && has_preset {
+        let name = config["preset"].as_str().unwrap_or("standard");
+        presets
+            .and_then(|p| p.get(name))
+            .or_else(|| presets.and_then(|p| p.get("standard")))
+    } else {
+        None
+    };
+
+    let mut groups: BTreeSet<String> = if has_groups {
+        config["groups"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect()
+    } else if let Some(preset) = preset_def {
+        preset["groups"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect()
+    } else if config.is_null() {
+        data()["presets"]["standard"]["groups"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+
+    let deps: Vec<(String, String)> = data()["groups"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(Value::as_str)
-        .map(str::to_owned)
+        .filter_map(|g| {
+            let id = g["id"].as_str()?.to_owned();
+            let req = g["requires"].as_str()?.to_owned();
+            Some((id, req))
+        })
         .collect();
-    if config.is_null() {
-        groups.extend(["A", "C", "D", "I"].map(str::to_owned));
-    }
-    for (group, required) in [("E", "D"), ("G", "F")] {
-        if groups.contains(group) {
-            groups.insert(required.to_owned());
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (group, required) in &deps {
+            if groups.contains(group) && !groups.contains(required) {
+                groups.insert(required.clone());
+                changed = true;
+            }
         }
     }
     let mut enabled = BTreeSet::new();
@@ -102,6 +147,18 @@ pub fn resolve_enabled_fields(config: &Value) -> BTreeSet<String> {
         .flatten()
         .filter_map(|field| field["id"].as_str())
         .collect();
+    if let Some(preset) = preset_def {
+        for (id, on) in preset["field_overrides"].as_object().into_iter().flatten() {
+            if !known_fields.contains(id.as_str()) {
+                continue;
+            }
+            if on == true {
+                enabled.insert(id.clone());
+            } else {
+                enabled.remove(id);
+            }
+        }
+    }
     for (id, on) in config["field_overrides"].as_object().into_iter().flatten() {
         if !known_fields.contains(id.as_str()) {
             continue;

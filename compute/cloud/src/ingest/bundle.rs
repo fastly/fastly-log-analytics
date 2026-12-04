@@ -55,7 +55,7 @@ use super::{
     hist::Hist,
     hour_dir, raw_key_minute, raw_prefix, rum_summary, scope,
     storage::{Object, Store, CDN_READ_LIMIT},
-    summary::{self, Hll, Out, Ty, C, COLS, DIMS, FIELDS, V},
+    summary::{self, Hll, Out, Ty, C, COLS, DIMS, V},
     WATERMARK_KEY,
 };
 use crate::shell::Runtime;
@@ -1842,7 +1842,7 @@ impl Acc {
 
     #[cfg(test)]
     fn covered(&self, field: &str, acc: &FieldAcc) -> bool {
-        FIELDS.contains(&field) || acc.sources >= self.sources
+        summary::fields().contains(&field) || acc.sources >= self.sources
     }
 
     fn slice_acc(&mut self, cols: &Cols<'_>, i: usize) -> Option<&mut SliceAcc> {
@@ -1917,7 +1917,7 @@ impl Acc {
                 }
             }
             "all_fields_ip" => {
-                if !summary::IP_SKETCH_FIELDS.contains(&f_str) {
+                if !summary::ip_sketch_fields().contains(&f_str) {
                     return;
                 }
                 let acc = self.field_acc(f_str);
@@ -2980,15 +2980,19 @@ impl Acc {
             out.extend(rest);
             out
         };
+        let summary_fields = summary::fields();
+        let ip_sketch_fields = summary::ip_sketch_fields();
         let mut fields_map = std::mem::take(&mut self.fields);
         let covered_fields: BTreeSet<String> = fields_map
             .iter()
-            .filter(|(field, acc)| FIELDS.contains(&field.as_str()) || acc.sources >= sources)
+            .filter(|(field, acc)| {
+                summary_fields.contains(&field.as_str()) || acc.sources >= sources
+            })
             .map(|(field, _)| field.clone())
             .collect();
         let field_keys: Vec<String> = fields_map.keys().cloned().collect();
         let field_ip_sources = std::mem::take(&mut self.field_ip_sources);
-        for field in ordered(field_keys, FIELDS) {
+        for field in ordered(field_keys, summary_fields) {
             let Some(acc) = fields_map.remove(&field) else {
                 continue;
             };
@@ -3019,7 +3023,7 @@ impl Acc {
                 flush_if_full(&mut out, FIELD_GROUPS, &mut writer, &mut layout_rg)?;
             }
             let ip_covered = field_ip_sources.get(&field).is_some_and(|&s| s >= sources);
-            let emit_ip_sketches = summary::IP_SKETCH_FIELDS.contains(&field.as_str())
+            let emit_ip_sketches = ip_sketch_fields.contains(&field.as_str())
                 && (matches!(
                     field.as_str(),
                     "tls_ciphers_sha" | "tls_cipher" | summary::REF_STEM
@@ -5749,7 +5753,7 @@ mod tests {
         let bundle = acc.write(1_800_000_000, Some(Unit::Hour), "hour").unwrap();
         assert_eq!(
             hex::encode(Sha256::digest(&bundle)),
-            "acf4f144bb61df5011cd605acc4cb1e872dcbe0e73a8fa5bf8c5669a6cb8966b"
+            "e0200e583ca1e0411f719d86dd95eef8e668cf14e67794437828dce0f724942e"
         );
         let resumed = Acc::decode_partial(&partial, Unit::Hour).unwrap();
         assert_eq!(

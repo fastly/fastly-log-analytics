@@ -8,6 +8,7 @@ import { useActiveLogFields } from '@/hooks/useBootstrap'
 import { queryKeys } from '@/lib/api'
 import { AnalyticsCard, type AnalyticsCardError } from '@/components/AnalyticsCard'
 import { DataTable, ColumnVisibilityDropdown } from '@/components/DataTable'
+import { DimensionBreakdownCard } from '@/components/DimensionBreakdownCard'
 import { PlotlyChart } from '@/components/PlotlyChart'
 import { Bot, Fingerprint, Lock, Scale } from 'lucide-react'
 import type { PlotlyLayout } from '@/types/api'
@@ -18,15 +19,15 @@ import {
   BOT_EFFICIENCY_COLUMN_IDS,
   botEfficiencyColumns,
   CIPHER_COLUMN_IDS,
-  cipherColumns,
   FINGERPRINT_COLUMN_IDS,
-  fingerprintColumns,
   FingerprintCoverageHint,
   getSecurityInfo,
   makeBotColumns,
   NGWAF_BOT_COLUMN_IDS,
   ngwafBotColumns,
   SECURITY_INFO,
+  TLS_CIPHER_BREAKDOWN_SPEC,
+  TLS_FINGERPRINT_BREAKDOWN_SPEC,
   type SecurityData,
   useBotEfficiencyChartData,
   useNgwafBotsChartData,
@@ -125,8 +126,6 @@ export function BotsSection({
   const cardErr = error as AnalyticsCardError | null
   const sum = summary ?? { isLoading, isFetching, error, rollup: undefined }
   const sumErr = sum.error as AnalyticsCardError | null
-  const fpColumns = React.useMemo(() => fingerprintColumns(sum.rollup), [sum.rollup])
-  const tlsCipherColumns = React.useMemo(() => cipherColumns(sum.rollup), [sum.rollup])
   const efficiencyMarks = [
     boundMark(sum.rollup, 'bot_efficiency') && '≥ counts',
     approxMark(sum.rollup, 'bot_efficiency.referrals') && '≈ referrals',
@@ -247,92 +246,66 @@ export function BotsSection({
           />
         </AnalyticsCard>
 
-        <AnalyticsCard
+        <DimensionBreakdownCard
+          spec={TLS_FINGERPRINT_BREAKDOWN_SPEC}
           title="Top TLS Fingerprints"
           icon={<Fingerprint className="h-4 w-4" />}
-          headerAction={
-            <ColumnVisibilityDropdown
-              columns={labeledColumns(FINGERPRINT_COLUMN_IDS)}
-              visibility={fingerprintVisibility}
-              onChange={onFingerprintVisChange}
-            />
-          }
-          isLoading={sum.isLoading}
-          isFetching={sum.isFetching}
-          loadingMessage="Loading TLS fingerprints..."
-          error={sumErr}
-          className="h-[360px] [contain-intrinsic-size:360px] [content-visibility:auto]"
-          contentClassName="p-0"
           helpTitle={SECURITY_INFO.fingerprints.title}
           helpContent={SECURITY_INFO.fingerprints.body}
-        >
-          <FingerprintCoverageHint
-            coverage={data?.fingerprint_coverage?.tls_ciphers_sha}
-            field="tls_ciphers_sha"
-            hasTraffic={Boolean(
-              data && (
-                (data.tls_fingerprints?.length ?? 0) > 0 ||
-                (data.traffic_quality?.length ?? 0) > 0 ||
-                (data.active_clients?.length ?? 0) > 0 ||
-                (data.req_size_dist?.length ?? 0) > 0
-              ),
-            )}
-          />
-          <DataTable
-            columns={fpColumns}
-            data={data?.tls_fingerprints || []}
-            emptyMessage={
-              sum.isLoading
-                ? ''
-                : isFieldActive('ja3') || isFieldActive('ja4')
-                  ? 'No TLS fingerprints in this time range.'
-                  : 'Requires Security: TLS Fingerprinting (Group H) fields to be enabled in Fastly logging.'
-            }
-            hideToolbar
-            tableContainerClassName="max-h-[240px]"
-            columnVisibility={fingerprintVisibility}
-            onColumnVisibilityChange={setFingerprintVisibility}
-          />
-        </AnalyticsCard>
+          data={data?.tls_fingerprints}
+          isLoading={sum.isLoading}
+          isFetching={sum.isFetching}
+          error={sumErr}
+          loadingMessage="Loading TLS fingerprints..."
+          emptyMessage="No TLS fingerprints in this time range."
+          inactiveEmptyMessage="Requires Security: TLS Fingerprinting (Group H) fields to be enabled in Fastly logging."
+          requiredAnyFieldIds={['tls_ciphers_sha', 'ja3', 'ja4']}
+          rollup={sum.rollup}
+          columnIds={FINGERPRINT_COLUMN_IDS}
+          visibility={fingerprintVisibility}
+          onVisibilityStateChange={setFingerprintVisibility}
+          onColumnVisibilityToggle={onFingerprintVisChange}
+          banner={
+            <FingerprintCoverageHint
+              coverage={data?.fingerprint_coverage?.tls_ciphers_sha}
+              field="tls_ciphers_sha"
+              hasTraffic={Boolean(
+                data && (
+                  (data.tls_fingerprints?.length ?? 0) > 0 ||
+                  (data.traffic_quality?.length ?? 0) > 0 ||
+                  (data.active_clients?.length ?? 0) > 0 ||
+                  (data.req_size_dist?.length ?? 0) > 0
+                ),
+              )}
+            />
+          }
+        />
       </div>
 
       {cipherCardVisible && (
         <div className="mb-6">
-          <AnalyticsCard
+          <DimensionBreakdownCard
+            spec={TLS_CIPHER_BREAKDOWN_SPEC}
             title="Client Cipher Breakdown"
             icon={<Lock className="h-4 w-4" />}
-            headerAction={
-              onCipherVisChange ? (
-                <ColumnVisibilityDropdown
-                  columns={labeledColumns(CIPHER_COLUMN_IDS)}
-                  visibility={cipherVisibility}
-                  onChange={onCipherVisChange}
-                />
-              ) : undefined
-            }
-            isLoading={sum.isLoading}
-            isFetching={sum.isFetching}
-            loadingMessage="Loading client TLS ciphers..."
-            error={sumErr}
-            className="h-[340px] [contain-intrinsic-size:340px] [content-visibility:auto]"
-            contentClassName="p-0"
             helpTitle={SECURITY_INFO.ciphers.title}
             helpContent={SECURITY_INFO.ciphers.body}
-          >
-            <DataTable
-              columns={tlsCipherColumns}
-              data={data?.tls_ciphers || []}
-              emptyMessage={
-                sum.isLoading
-                  ? ''
-                  : 'No client TLS cipher data in this time range.'
-              }
-              hideToolbar
-              tableContainerClassName="max-h-[250px]"
-              columnVisibility={cipherVisibility}
-              onColumnVisibilityChange={setCipherVisibility}
-            />
-          </AnalyticsCard>
+            data={data?.tls_ciphers}
+            isLoading={sum.isLoading}
+            isFetching={sum.isFetching}
+            error={sumErr}
+            loadingMessage="Loading client TLS ciphers..."
+            emptyMessage="No client TLS cipher data in this time range."
+            optInFieldId="tls_cipher"
+            visibleOverride={cipherCardVisible}
+            rollup={sum.rollup}
+            columnIds={CIPHER_COLUMN_IDS}
+            visibility={cipherVisibility}
+            onVisibilityStateChange={setCipherVisibility}
+            onColumnVisibilityToggle={onCipherVisChange}
+            cardClassName="h-[340px] [contain-intrinsic-size:340px] [content-visibility:auto]"
+            tableContainerClassName="max-h-[250px]"
+          />
         </div>
       )}
 

@@ -61,8 +61,30 @@ pub const VALUE_TOP_K: usize = 200;
 /// The `all_fields` field of /security bot efficiency's referral stems (see [`ref_stem`]).
 pub const REF_STEM: &str = "_ref_stem";
 /// The fields whose `all_fields_ip` distinct-IP sketches a page reads: /security's TLS
-/// fingerprints, bot efficiency's referral stems, and /insights JA4/JA3 botnet grouping.
-pub const IP_SKETCH_FIELDS: [&str; 5] = ["tls_ciphers_sha", "tls_cipher", REF_STEM, "ja4", "ja3"];
+/// fingerprints, cipher breakdown, bot efficiency's referral stems, and /insights JA4/JA3.
+const DEFAULT_IP_SKETCH_FIELDS: &[&str] =
+    &["tls_ciphers_sha", "tls_cipher", REF_STEM, "ja4", "ja3"];
+
+/// Reads `ip_sketch_fields` from `catalog.json` when present, falling back to [`DEFAULT_IP_SKETCH_FIELDS`].
+pub fn ip_sketch_fields() -> &'static [&'static str] {
+    static IP_SKETCH: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    IP_SKETCH
+        .get_or_init(|| {
+            let items: Vec<&'static str> = crate::catalog::data()["ip_sketch_fields"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str())
+                .collect();
+            if items.is_empty() {
+                DEFAULT_IP_SKETCH_FIELDS.to_vec()
+            } else {
+                items
+            }
+        })
+        .as_slice()
+}
+
 /// `series5` and `bins` bucket width in windows and hour bundles; day bundles use an hour.
 pub const SERIES_STEP_MS: i64 = 300_000;
 /// The step of the `series1` rows: /origin's series below five-minute buckets.
@@ -71,7 +93,7 @@ pub use super::hll::{P as HLL_P, VERSION as HLL_VERSION};
 
 /// Dashboard card fields (`frontend/lib/cloud-engine/dashboard/summaries.ts` `CARD_FIELDS`) plus
 /// origin fields and the virtual field `waf_sig_ind`.
-pub const FIELDS: &[&str] = &[
+const DEFAULT_FIELDS: &[&str] = &[
     "ip",
     "asn",
     "host",
@@ -116,6 +138,26 @@ pub const FIELDS: &[&str] = &[
     "ost",
     "waf_sig_ind",
 ];
+
+/// Reads `summary_fields` from `catalog.json` when present, falling back to [`DEFAULT_FIELDS`].
+pub fn fields() -> &'static [&'static str] {
+    static SUMMARY_FIELDS: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    SUMMARY_FIELDS
+        .get_or_init(|| {
+            let items: Vec<&'static str> = crate::catalog::data()["summary_fields"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str())
+                .collect();
+            if items.is_empty() {
+                DEFAULT_FIELDS.to_vec()
+            } else {
+                items
+            }
+        })
+        .as_slice()
+}
 
 /// `country`, `asn`, `city` and `proto` use the /network keys (a null is `Unknown`, `0` or
 /// `Other`; `city` is the JSON `[country, city]`); the others skip null and ''.
@@ -2276,7 +2318,7 @@ fn custom_fields(batches: &[&RecordBatch]) -> Vec<String> {
         for f in b.schema().fields() {
             let name = f.name().as_str();
             if !catalog.contains(&name)
-                && !FIELDS.contains(&name)
+                && !fields().contains(&name)
                 && name != "fastly_req_id"
                 && !["cmcd_", "edge_", "rum_", "lt_", "_"]
                     .iter()
@@ -4194,9 +4236,10 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
     let mut extra: Vec<&str> = custom.iter().map(String::as_str).collect();
     extra.push(REF_STEM);
     extra.sort_unstable();
+    let ip_sketch = ip_sketch_fields();
     let mut aggs: FastMap<Key, FieldAgg> = FastMap::default();
-    for field in FIELDS.iter().copied().chain(extra) {
-        let sketched = IP_SKETCH_FIELDS.contains(&field);
+    for field in fields().iter().copied().chain(extra) {
+        let sketched = ip_sketch.contains(&field);
         for (b, (r, stems)) in rows.iter().zip(&stems).enumerate() {
             let slots = |i: usize| -> RowSlots { std::array::from_fn(|p| pivots[p].slot[b][i]) };
             if field == REF_STEM {

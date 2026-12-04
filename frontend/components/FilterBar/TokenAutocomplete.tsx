@@ -17,12 +17,9 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
+import { GENERATED_COMMON_FILTER_FIELD_IDS } from '@/lib/generated/catalogMeta.generated'
 
-export const COMMON_FIELD_IDS = [
-  'ip', 'url', 'host', 'method', 'status', 'ua', 'country', 'city',
-  'asn', 'p_type', 'p_desc', 'ja4', 'ja3', 'tls_cipher', 'cache', 'edge', 'pop',
-  'backend', 'proto', 'tls', 'referer', 'waf', 'waf_resp',
-]
+export const COMMON_FIELD_IDS = GENERATED_COMMON_FILTER_FIELD_IDS
 
 export const RUM_SUPPORTED_FILTER_COLUMNS = new Set([
   'browser', 'os', 'device', 'country', 'pathname', 'city', 'region', 'pop', 'tls',

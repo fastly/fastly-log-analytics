@@ -608,6 +608,7 @@ def test_bug_hs_console_cf_pii_01_excludes_materialized_cf_columns_and_redacts_d
     from pathlib import Path
 
     from backend.config import ClickHouseConfig
+    from backend.core.clickhouse import client as ch_client
     from backend.core.share_db import apply_pii_policy, is_saved_view_pii_key
     from backend.high_scale.postgres_control import console_access
 
@@ -640,7 +641,7 @@ def test_bug_hs_console_cf_pii_01_excludes_materialized_cf_columns_and_redacts_d
     ):
         describe_rows.append({"name": m_mat.group(1), "type": m_mat.group(2), "default_type": "MATERIALIZED"})
     describe_rows.append({"name": "_alias_secret", "type": "String", "default_type": "ALIAS"})
-    assert sum(1 for r in describe_rows if r["name"].startswith("_cf_")) == 76
+    assert sum(1 for r in describe_rows if r["name"].startswith("_cf_")) == len(ch_client._MATERIALIZED_CF_KEYS)
 
     class _SchemaAdminCH:
         def __init__(self) -> None:
