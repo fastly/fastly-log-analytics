@@ -101,6 +101,7 @@ export interface UnitCosts {
   compactVcpuMsPerMb: number;
   /** Session scorer vCPU per scored request, measured from its Fastly billing. */
   scorerVcpuMsPerRequest?: number;
+  scorerBandwidthBytesPerRequest?: number;
   /** Scoring-matrix KV reads per scored request (returning sessions read it once). */
   scorerKvBPerRequest?: number;
   /** Scoring-matrix KV writes a day (matrix uploads and retrains). */
@@ -539,7 +540,9 @@ export function estimateMonthly(
     units.frontRequestsPerDay + units.frontRequestsPerFile * F + probesPerDay,
   );
   const deliveryGb = month(
-    units.deliveryGbPerDay + rawGbPerDay + (probesPerDay * units.clockProbeBytes) / 1e9,
+    units.deliveryGbPerDay + rawGbPerDay + (probesPerDay * units.clockProbeBytes) / 1e9
+      + (inputs.edgeRequestsPerDay * (inputs.scorerSharePct ?? 0) / 100
+        * (units.scorerBandwidthBytesPerRequest ?? 0)) / 1e9,
   );
   const computeRequests = month(
     units.appRequestsPerDay + units.workerRequestsPerFile * F,
@@ -1018,6 +1021,8 @@ export interface EstimatePrefill {
   serviceCompaction: CompactionSetting | null;
   /** Whether RUM logging is enabled on the logged service. */
   rumEnabled?: boolean;
+  /** Scorer billing could not be established; the estimate excludes its costs. */
+  scorerUnavailable?: string;
   /** The install's `ingest_relay`; 0 when not reported. */
   relay: number;
 }
@@ -1118,6 +1123,7 @@ export function measureEstimate(m: EstimateMeasurements): EstimatePrefill {
   // Billing totals only span the hours Fastly reported, so per-day and per-file
   // units divide by that span and count only the files converted inside it.
   const b = m.billing;
+  let scorerUnavailable = b ? b.scorerUnavailable : "billing_unavailable";
   const covered =
     b?.coveredFrom != null && b.coveredTo != null && b.coveredTo > b.coveredFrom
       ? { from: b.coveredFrom, to: b.coveredTo }
@@ -1125,6 +1131,9 @@ export function measureEstimate(m: EstimateMeasurements): EstimatePrefill {
   const W = covered
     ? Math.min(m.days, (covered.to - covered.from) / DAY_MS)
     : m.days;
+  const computeBandwidthBytes = b
+    ? Math.max(0, b.computeBandwidthBytes - (b.scorer?.bandwidthBytes ?? 0))
+    : 0;
   const billed = covered
     ? converted.filter(
         (file) => file.timestamp >= covered.from && file.timestamp < covered.to,
@@ -1165,20 +1174,22 @@ export function measureEstimate(m: EstimateMeasurements): EstimatePrefill {
       );
       setUnit("vcpuMsPer1kLines", total - units.summaryVcpuMsPer1kLines);
     }
-    setUnit("deliveryGbPerDay", b.computeBandwidthBytes / 1e9 / W);
-    if (b.scorer || b.scorerUnavailable) {
-      inputs.scorerSharePct = 100;
+    setUnit("deliveryGbPerDay", computeBandwidthBytes / 1e9 / W);
+    if (b.scorer) {
       const s = b.scorer;
       const days =
         s?.coveredFrom != null && s.coveredTo != null && s.coveredTo > s.coveredFrom
           ? (s.coveredTo - s.coveredFrom) / DAY_MS
           : W;
-      if (s && s.requests > 0 && days > 0) {
+      if (s.requests > 0 && days > 0 && measuredInputs.edgeRequestsPerDay && inputs.edgeRequestsPerDay > 0) {
         const edge = inputs.edgeRequestsPerDay;
-        setInput("scorerSharePct", edge > 0 ? Math.min(100, (s.requests / days / edge) * 100) : 100);
+        setInput("scorerSharePct", Math.min(100, (s.requests / days / edge) * 100));
         setUnit("scorerVcpuMsPerRequest", s.vcpuMs / s.requests);
+        setUnit("scorerBandwidthBytesPerRequest", s.bandwidthBytes / s.requests);
         setUnit("scorerKvBPerRequest", s.kvClassB / s.requests);
         setUnit("scorerKvAPerDay", s.kvClassA / days);
+      } else {
+        scorerUnavailable = "scorer_rate_unavailable";
       }
     }
     split(b.kvClassA, "kvClassAPerDay", "kvClassAPerFile");
@@ -1223,7 +1234,7 @@ export function measureEstimate(m: EstimateMeasurements): EstimatePrefill {
     setUnit(
       "deliveryGbPerDay",
       fixedBytesOut / 1e9 / m.days +
-        (b ? b.computeBandwidthBytes / 1e9 / W : 0),
+        computeBandwidthBytes / 1e9 / W,
     );
     // Fastly's logging PUT of each raw file is a Class A operation this app never sees. The
     // `worker:ingest` Class A ops already include the per-window summary PUTs, and those same
@@ -1251,6 +1262,7 @@ export function measureEstimate(m: EstimateMeasurements): EstimatePrefill {
     compaction,
     serviceCompaction: setting,
     rumEnabled: Boolean(m.service?.rum_enabled),
+    scorerUnavailable,
     relay: m.service?.ingest_relay ?? 0,
   };
 }

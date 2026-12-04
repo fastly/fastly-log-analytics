@@ -243,6 +243,7 @@ export function CloudCostCalculator({ prefillData, prefillNote, rates: configure
   const units = {
     ...DEFAULT_UNITS,
     ...(prefillUnits?.scorerVcpuMsPerRequest != null && { scorerVcpuMsPerRequest: prefillUnits.scorerVcpuMsPerRequest }),
+    ...(prefillUnits?.scorerBandwidthBytesPerRequest != null && { scorerBandwidthBytesPerRequest: prefillUnits.scorerBandwidthBytesPerRequest }),
     ...(prefillUnits?.scorerKvBPerRequest != null && { scorerKvBPerRequest: prefillUnits.scorerKvBPerRequest }),
     ...(prefillUnits?.scorerKvAPerDay != null && { scorerKvAPerDay: prefillUnits.scorerKvAPerDay }),
   }
@@ -385,6 +386,11 @@ export function CloudCostCalculator({ prefillData, prefillNote, rates: configure
 
       <div className="bg-muted/30 border rounded-lg p-5">
         <h3 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-4">Monthly Estimate Breakdown</h3>
+        {prefillData?.scorerUnavailable && (
+          <p className="mb-3 text-xs text-amber-700 dark:text-amber-400">
+            Scorer costs are unavailable and not included in this estimate.
+          </p>
+        )}
         <div className="space-y-0">
           {result.lines.map((line) => (
             <ResultRow
@@ -395,7 +401,10 @@ export function CloudCostCalculator({ prefillData, prefillNote, rates: configure
               parts={line.parts?.map((part) => ({ label: part.label, cost: formatUSD(part.usd) }))}
             />
           ))}
-          <ResultRow label="Total Estimated Monthly Cost" cost={formatUSD(result.total)} highlight />
+          {prefillData?.scorerUnavailable && (
+            <ResultRow label="Session scorer" cost="Unavailable" />
+          )}
+          <ResultRow label={prefillData?.scorerUnavailable ? 'Partial Estimated Monthly Cost' : 'Total Estimated Monthly Cost'} cost={formatUSD(result.total)} highlight />
         </div>
 
         <div className="mt-5 pt-4 border-t border-border/40">
@@ -422,6 +431,9 @@ export function CloudCostCalculator({ prefillData, prefillNote, rates: configure
 
       <p className="text-xs text-muted-foreground leading-relaxed">
         * Estimates use this service&apos;s live request volume and logging configuration with the canonical Cloud steady-state model for storage, CDN delivery, Compute, KV, and Secret Store. Storage is billed in GB-hours (1 month = 720 hours) with a {inputs.minBilledDays}-day minimum per object regardless of when it is deleted. Cloud DR state mirroring (<code>meta/cloud_dr_state.json</code>) is event-driven on settings and saved view updates. Account-wide usage, contract terms, unmeasured dashboard activity and other costs may change the bill.
+      </p>
+      <p className="text-xs text-amber-700 dark:text-amber-400">
+        Free allowances are account-wide assumptions, not verified account balances. Other usage and contract terms may change your bill, even when a line shows $0.
       </p>
     </div>
   )

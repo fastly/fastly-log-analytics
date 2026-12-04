@@ -103,7 +103,7 @@ describe("computeUsage", () => {
   it("reports the session scorer's hourly requests and vCPU beside app and worker", async () => {
     const fetchBilling = vi.fn(async () =>
       billing({
-        scorer: { requests: 70, vcpuMs: 700, billedMs: 0, kvClassA: 0, kvClassB: 9, coveredFrom: from, coveredTo: from + 2 * HOUR },
+        scorer: { requests: 70, vcpuMs: 700, bandwidthBytes: 0, billedMs: 0, kvClassA: 0, kvClassB: 9, coveredFrom: from, coveredTo: from + 2 * HOUR },
         computeByHour: [
           { t: from, appRequests: 10, workerRequests: 0, appVcpuMs: 100, workerVcpuMs: 0, billedMs: 1_000, scorerRequests: 30, scorerVcpuMs: 300 },
           { t: from + HOUR, appRequests: 20, workerRequests: 4, appVcpuMs: 200, workerVcpuMs: 40, billedMs: 2_400, scorerRequests: 40, scorerVcpuMs: 400 },

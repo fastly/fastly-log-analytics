@@ -2048,6 +2048,7 @@ export interface ComputeBilling {
 export interface ScorerBilling {
   requests: number;
   vcpuMs: number;
+  bandwidthBytes: number;
   billedMs: number;
   kvClassA: number;
   kvClassB: number;
@@ -2105,6 +2106,7 @@ export function parseComputeBilling(raw: unknown): ComputeBilling {
       billing.scorer = {
         requests: num(service, "compute_requests", "billing.scorer"),
         vcpuMs: num(service, "compute_execution_time_ms", "billing.scorer"),
+        bandwidthBytes: num(service, "bandwidth", "billing.scorer"),
         billedMs: num(service, "compute_request_time_billed_ms", "billing.scorer"),
         kvClassA: num(service, "kv_store_class_a_operations", "billing.scorer"),
         kvClassB: num(service, "kv_store_class_b_operations", "billing.scorer"),

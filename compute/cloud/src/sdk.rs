@@ -1640,34 +1640,64 @@ impl Runtime for FastlyRuntime {
             }
             services.push(service);
         }
+        let store = self.required("secret_store_id")?;
+        let secrets = self.reconcile_secret_bundle(&store, &token)?;
         // The session scorer is its own Compute service; a failed read leaves the rest billable.
         let mut scorer_unavailable = None;
-        if let Some(scorer_id) = crate::telemetry::usage::scorer_service_id(self) {
-            let scorer = fetch_platform_metrics(
+        let target = crate::telemetry::usage::scorer_billing_target(self);
+        if let Err(reason) = &target {
+            scorer_unavailable = Some(reason.clone());
+        }
+        if let Ok(Some((scorer_id, scorer_token))) = target {
+            let account = |id: &str, scorer_credential: bool| {
+                let path = format!("/service/{}/details", crate::admin::transport::encode(id));
+                let response = self.admin_api(crate::admin::ApiRequest {
+                    method: "GET",
+                    path: &path,
+                    query: "",
+                    token: if scorer_credential {
+                        &scorer_token
+                    } else {
+                        &token
+                    },
+                    body: None,
+                    timeout: FASTLY_API_TIMEOUT,
+                })?;
+                if !(200..300).contains(&response.status) {
+                    return Err(String::from("scorer_account_unavailable"));
+                }
+                Ok(response.body)
+            };
+            let scorer = crate::telemetry::usage::verify_scorer_account(
+                &self.required("flp_service_id")?,
                 &scorer_id,
-                from,
-                to,
-                &crate::telemetry::usage::BILLING_FIELDS,
-                None,
-                |path, query| {
-                    self.admin_api(crate::admin::ApiRequest {
-                        method: "GET",
-                        path,
-                        query,
-                        token: &token,
-                        body: None,
-                        timeout: FASTLY_API_TIMEOUT,
-                    })
-                },
+                account,
             )
+            .and_then(|()| {
+                fetch_platform_metrics(
+                    &scorer_id,
+                    from,
+                    to,
+                    &crate::telemetry::usage::BILLING_FIELDS,
+                    None,
+                    |path, query| {
+                        self.admin_api(crate::admin::ApiRequest {
+                            method: "GET",
+                            path,
+                            query,
+                            token: &scorer_token,
+                            body: None,
+                            timeout: FASTLY_API_TIMEOUT,
+                        })
+                    },
+                )
+            })
             .and_then(|body| crate::telemetry::usage::scorer_billing_service(&scorer_id, &body));
             match scorer {
                 Ok(service) => services.push(service),
                 Err(reason) => scorer_unavailable = Some(reason),
             }
         }
-        let store = self.required("secret_store_id")?;
-        let secrets = self.reconcile_secret_bundle(&store, &token)?;
         let mut billing = json!({
             "from": from, "to": to, "by": "hour", "services": services,
             "secret_store": {"store_id": store, "secrets": secrets},

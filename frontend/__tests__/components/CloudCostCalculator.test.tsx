@@ -68,10 +68,36 @@ describe('Cloud cost calculator', () => {
     expect(screen.getByText(/6,000,000 reqs \(20% of edge requests\)/)).toBeInTheDocument()
   })
 
+  it('includes measured scorer bandwidth in delivery', () => {
+    const inputs = { ...DEFAULT_INPUTS, edgeRequestsPerDay: 1_000_000, scorerSharePct: 50 }
+    const { rerender } = render(<CloudCostCalculator prefillData={{ inputs }} />)
+    const delivery = screen.getByText('CDN delivery').closest('[data-estimate-line]')!
+    const before = delivery.textContent
+    rerender(<CloudCostCalculator prefillData={{
+      inputs,
+      units: { ...DEFAULT_UNITS, scorerBandwidthBytesPerRequest: 1000 },
+    }} />)
+    expect(delivery.textContent).not.toBe(before)
+  })
+
   it('hides the scored-share input when session scoring is off', () => {
     render(<CloudCostCalculator prefillData={{ inputs: { ...DEFAULT_INPUTS } }} />)
     expect(screen.queryByRole('spinbutton', { name: 'Edge requests scored (%)' })).not.toBeInTheDocument()
     expect(screen.queryByText('Compute (session scorer)')).not.toBeInTheDocument()
+  })
+
+  it('marks the total partial when scorer billing is unavailable', () => {
+    render(<CloudCostCalculator prefillData={{
+      inputs: { ...DEFAULT_INPUTS },
+      scorerUnavailable: 'attached_scorer_discovery_unavailable',
+    }} />)
+    expect(screen.getByText(/Scorer costs are unavailable and not included/)).toBeInTheDocument()
+    expect(screen.getByText('Partial Estimated Monthly Cost')).toBeInTheDocument()
+  })
+
+  it('explains that monthly free allowances are not verified', () => {
+    render(<CloudCostCalculator />)
+    expect(screen.getByText(/Free allowances are account-wide assumptions/)).toBeInTheDocument()
   })
 
   it('falls back for a null rate without replacing an explicit zero rate', () => {

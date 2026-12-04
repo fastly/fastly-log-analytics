@@ -319,6 +319,7 @@ export function UsagePageContent({
     compaction?: MeasuredEstimate['compaction']
     serviceCompaction?: MeasuredEstimate['serviceCompaction']
     rumEnabled?: boolean
+    scorerUnavailable?: string
     relay?: number
     usageLogging?: boolean
     fosRegion?: string
@@ -342,6 +343,7 @@ export function UsagePageContent({
           compaction: prefillFullWire.compaction,
           serviceCompaction: prefillFullWire.serviceCompaction,
           rumEnabled: prefillFullWire.rumEnabled,
+          scorerUnavailable: prefillFullWire.scorerUnavailable,
           relay: prefillFullWire.relay,
           usageLogging: prefillFullWire.usageLogging,
           fosRegion: prefillFullWire.fosRegion,
@@ -470,24 +472,31 @@ export function UsagePageContent({
             : 'Estimate your monthly FOS cost based on your configuration and contract rates. Pre-filled from your active service and rate settings.'}
           helpContent={<CostEstimatorHelp />}
         >
-          {loadingPrefill || (estimatorVisible && loadingPrefillFull) ? (
+          {loadingPrefill || (!useCloudEstimator && estimatorVisible && loadingPrefillFull) ? (
             <div className={useCloudEstimator ? 'space-y-3 min-h-[820px]' : 'space-y-3 min-h-[580px]'}>
               <SkeletonGrid count={4} height="36px" className="rounded-md" />
             </div>
-          ) : useCloudEstimator ? (
-            <CloudCostCalculator
-              key={activeServiceId}
-              prefillData={cloudPrefill}
-              rates={prefillRates}
-              estimatedBytesPerLine={estimatedBytesPerLine}
-            />
           ) : (
-            <CostCalculator
-              key={activeServiceId}
-              prefillData={prefill ?? undefined}
-              prefillNote={prefillNote}
-              scorerUsage={compute}
-            />
+            <>
+              {estimatorVisible && loadingPrefillFull && (
+                <p className="text-xs text-muted-foreground" role="status">Loading current service data...</p>
+              )}
+              {useCloudEstimator ? (
+                <CloudCostCalculator
+                  key={activeServiceId}
+                  prefillData={cloudPrefill}
+                  rates={prefillRates}
+                  estimatedBytesPerLine={estimatedBytesPerLine}
+                />
+              ) : (
+                <CostCalculator
+                  key={activeServiceId}
+                  prefillData={prefill ?? undefined}
+                  prefillNote={prefillNote}
+                  scorerUsage={compute}
+                />
+              )}
+            </>
           )}
         </AnalyticsCard>
       </div>

@@ -2070,6 +2070,7 @@ describe("session scorer billing", () => {
       services: [{ ...app, bandwidth: 3e9 }, { ...scorer, bandwidth: 5e9 }],
     });
     expect(billing.computeBandwidthBytes).toBe(8e9);
+    expect(billing.scorer?.bandwidthBytes).toBe(5e9);
   });
 
   it("keeps the scorer out of the app and worker totals and records it separately", () => {
@@ -2083,6 +2084,7 @@ describe("session scorer billing", () => {
     expect(billing.scorer).toEqual({
       requests: 1_000_000,
       vcpuMs: 500_000,
+      bandwidthBytes: 0,
       billedMs: 2_000_000,
       kvClassA: 4,
       kvClassB: 200_000,

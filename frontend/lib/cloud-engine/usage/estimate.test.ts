@@ -1175,6 +1175,32 @@ describe("session scorer in the Cloud monthly estimate", () => {
     expect(line(on, "kv").usd).toBeCloseTo(line(off, "kv").usd, 10);
   });
 
+  it("includes scorer bandwidth in delivery and scales it with scored requests", () => {
+    const inputs = { ...DEFAULT_INPUTS, edgeRequestsPerDay: 1_000_000, scorerSharePct: 50 };
+    const without = estimateMonthly(inputs, DEFAULT_UNITS, LIST_PRICE_RATES);
+    const withBandwidth = estimateMonthly(
+      inputs, { ...DEFAULT_UNITS, scorerBandwidthBytesPerRequest: 10000 }, LIST_PRICE_RATES,
+    );
+    expect(withBandwidth.totals.egressGb - without.totals.egressGb).toBeCloseTo(150, 8);
+    expect(line(withBandwidth, "delivery").usd).toBeGreaterThan(line(without, "delivery").usd);
+  });
+
+  it("does not count scorer bandwidth twice in measured delivery units", () => {
+    const measured = measureEstimate({
+      ...base,
+      billing: {
+        ...billing,
+        computeBandwidthBytes: 3_000_000_000,
+        scorer: {
+          requests: 10_500, vcpuMs: 5_250, bandwidthBytes: 2_000_000_000,
+          billedMs: 0, kvClassA: 7, kvClassB: 2_100,
+          coveredFrom: 0, coveredTo: 7 * 86_400_000,
+        },
+      },
+    });
+    expect(measured.units.deliveryGbPerDay).toBeCloseTo(1 / 7, 10);
+  });
+
   it("measures the scored share and per-request vCPU and KV from the scorer's billing", () => {
     const measured = measureEstimate({
       ...base,
@@ -1183,6 +1209,7 @@ describe("session scorer in the Cloud monthly estimate", () => {
         scorer: {
           requests: 10_500,
           vcpuMs: 5_250,
+          bandwidthBytes: 2_100_000,
           billedMs: 0,
           kvClassA: 7,
           kvClassB: 2_100,
@@ -1195,15 +1222,54 @@ describe("session scorer in the Cloud monthly estimate", () => {
     expect(measured.inputs.scorerSharePct).toBeCloseTo(50, 10);
     expect(measured.measuredInputs.scorerSharePct).toBe(true);
     expect(measured.units.scorerVcpuMsPerRequest).toBeCloseTo(0.5, 10);
+    expect(measured.units.scorerBandwidthBytesPerRequest).toBeCloseTo(200, 10);
     expect(measured.units.scorerKvBPerRequest).toBeCloseTo(0.2, 10);
     expect(measured.units.scorerKvAPerDay).toBeCloseTo(1, 10);
   });
 
-  it("keeps scoring on at every edge request when the scorer is enabled but unmeasured", () => {
+  it("does not invent scorer usage when billing is unavailable", () => {
     const measured = measureEstimate({ ...base, billing: { ...billing, scorerUnavailable: "request_failed" } });
 
-    expect(measured.inputs.scorerSharePct).toBe(100);
+    expect(measured.inputs.scorerSharePct ?? null).toBeNull();
+    expect(measured.scorerUnavailable).toBe("request_failed");
     expect(measured.measuredInputs.scorerSharePct).toBeUndefined();
     expect(measureEstimate(base).inputs.scorerSharePct ?? null).toBeNull();
+  });
+
+  it("marks scorer costs unavailable when the entire billing read fails", () => {
+    const measured = measureEstimate({ ...base, billing: null });
+    expect(measured.scorerUnavailable).toBe("billing_unavailable");
+    expect(measured.inputs.scorerSharePct ?? null).toBeNull();
+  });
+
+  it("does not treat an enabled scorer with no recent requests as disabled", () => {
+    const measured = measureEstimate({
+      ...base,
+      billing: {
+        ...billing,
+        scorer: {
+          requests: 0, vcpuMs: 0, bandwidthBytes: 0, billedMs: 0, kvClassA: 0, kvClassB: 0,
+          coveredFrom: 0, coveredTo: 7 * 86_400_000,
+        },
+      },
+    });
+    expect(measured.scorerUnavailable).toBe("scorer_rate_unavailable");
+    expect(measured.inputs.scorerSharePct ?? null).toBeNull();
+  });
+
+  it("does not invent a scored share when edge traffic is unavailable", () => {
+    const measured = measureEstimate({
+      ...base,
+      traffic: null,
+      billing: {
+        ...billing,
+        scorer: {
+          requests: 10, vcpuMs: 1, bandwidthBytes: 0, billedMs: 0, kvClassA: 0, kvClassB: 1,
+          coveredFrom: 0, coveredTo: 7 * 86_400_000,
+        },
+      },
+    });
+    expect(measured.scorerUnavailable).toBe("scorer_rate_unavailable");
+    expect(measured.inputs.scorerSharePct ?? null).toBeNull();
   });
 });

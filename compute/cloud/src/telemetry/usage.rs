@@ -536,16 +536,134 @@ pub fn sum_stats_field(
 
 pub type StatsBuckets = (f64, Option<u64>, Option<u64>, Vec<Value>);
 
-/// The session-scoring Compute service of the installed service, when scoring is enabled. It is a
-/// separate Fastly service, so its requests, vCPU and matrix KV reads are billed on their own.
+#[cfg(any(test, target_arch = "wasm32"))]
+pub(crate) fn verify_scorer_account(
+    app_id: &str,
+    scorer_id: &str,
+    mut fetch: impl FnMut(&str, bool) -> Result<Value, String>,
+) -> Result<(), String> {
+    let app = fetch(app_id, false).map_err(|_| "scorer_account_unavailable")?;
+    let scorer = fetch(scorer_id, true).map_err(|_| "scorer_account_unavailable")?;
+    let shared = app["customer_id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .is_some_and(|id| scorer["customer_id"].as_str() == Some(id));
+    if shared {
+        Ok(())
+    } else {
+        Err("scorer_account_unavailable".into())
+    }
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
+fn discover_attached_scorer(
+    service_id: &str,
+    mut fetch: impl FnMut(&str, &str) -> Result<Value, String>,
+) -> Result<String, String> {
+    let unavailable = || String::from("attached_scorer_discovery_unavailable");
+    let sid = crate::admin::transport::encode(service_id);
+    let monitored = fetch(&format!("/service/{sid}/details"), "").map_err(|_| unavailable())?;
+    let customer = monitored["customer_id"].as_str().ok_or_else(unavailable)?;
+    let version = monitored["active_version"]["number"]
+        .as_u64()
+        .ok_or_else(unavailable)?;
+    let base = format!("/service/{sid}/version/{version}");
+    let backends = fetch(&format!("{base}/backend"), "").map_err(|_| unavailable())?;
+    let backend = backends
+        .as_array()
+        .ok_or_else(unavailable)?
+        .iter()
+        .find(|b| b["name"].as_str() == Some("session_scorer"))
+        .and_then(|b| b["address"].as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(unavailable)?;
+    let vcl = fetch(&format!("{base}/generated_vcl"), "").map_err(|_| unavailable())?;
+    if !vcl["content"].as_str().is_some_and(|s| {
+        s.lines()
+            .any(|line| line.trim() == "set req.backend = F_session_scorer;")
+    }) {
+        return Err(unavailable());
+    }
+    let expected_name = format!("Session Scoring Service for {service_id}");
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("name", &expected_name)
+        .finish();
+    let scorer = fetch("/service/search", &query).map_err(|_| unavailable())?;
+    if scorer["name"].as_str() != Some(&expected_name)
+        || scorer["customer_id"].as_str() != Some(customer)
+    {
+        return Err(unavailable());
+    }
+    let scorer_id = scorer["id"]
+        .as_str()
+        .filter(|s| !s.is_empty() && *s != service_id)
+        .ok_or_else(unavailable)?;
+    let encoded = crate::admin::transport::encode(scorer_id);
+    let details = fetch(&format!("/service/{encoded}/details"), "").map_err(|_| unavailable())?;
+    if details["customer_id"].as_str() != Some(customer) {
+        return Err(unavailable());
+    }
+    let scorer_version = details["active_version"]["number"]
+        .as_u64()
+        .ok_or_else(unavailable)?;
+    let domains = fetch(
+        &format!("/service/{encoded}/version/{scorer_version}/domain"),
+        "",
+    )
+    .map_err(|_| unavailable())?;
+    if !domains
+        .as_array()
+        .ok_or_else(unavailable)?
+        .iter()
+        .any(|d| d["name"].as_str() == Some(backend))
+    {
+        return Err(unavailable());
+    }
+    Ok(scorer_id.to_owned())
+}
+
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn scorer_service_id(runtime: &impl Runtime) -> Option<String> {
-    crate::admin::active_service(runtime)
-        .ok()
-        .flatten()
-        .and_then(|service| service.scoring)
-        .filter(|scoring| scoring.enabled && !scoring.scoring_service_id.is_empty())
-        .map(|scoring| scoring.scoring_service_id)
+pub(crate) fn scorer_billing_target(
+    runtime: &impl Runtime,
+) -> Result<Option<(String, String)>, String> {
+    let service = crate::admin::active_service(runtime)
+        .map_err(|_| "scorer_service_unavailable")?
+        .ok_or("scorer_service_unavailable")?;
+    let attached = matches!(
+        service.capture,
+        crate::admin::Capture::Attached | crate::admin::Capture::Terraform
+    );
+    if !attached && !service.scoring.as_ref().is_some_and(|s| s.enabled) {
+        return Ok(None);
+    }
+    let token = runtime
+        .secret(&service.fastly_token_ref)
+        .map_err(|_| "scorer_credential_unavailable")?
+        .filter(|s| !s.trim().is_empty())
+        .ok_or("scorer_credential_unavailable")?;
+    let id = if attached {
+        discover_attached_scorer(&service.service_id, |path, query| {
+            let response = runtime.admin_api(crate::admin::ApiRequest {
+                method: "GET",
+                path,
+                query,
+                token: &token,
+                body: None,
+                timeout: crate::admin::transport::FASTLY_API_TIMEOUT,
+            })?;
+            if !(200..300).contains(&response.status) {
+                return Err("scorer_discovery_api_error".into());
+            }
+            Ok(response.body)
+        })?
+    } else {
+        service
+            .scoring
+            .filter(|s| !s.scoring_service_id.is_empty())
+            .map(|s| s.scoring_service_id)
+            .ok_or("scorer_service_unavailable")?
+    };
+    Ok(Some((id, token)))
 }
 
 /// The scorer's billing record (`role: "scorer"`) from its Platform Metrics response.
@@ -628,6 +746,63 @@ mod billing_tests {
     };
     use crate::auth::settings::UsageLogging;
     use serde_json::json;
+
+    #[test]
+    fn attached_scorer_requires_active_backend_and_matching_service_domain() {
+        let run = |domain: &str, active: bool| {
+            super::discover_attached_scorer("customer-service", |path, _query| {
+                Ok(match path {
+                    "/service/customer-service/details" => json!({
+                        "customer_id": "customer", "active_version": {"number": 7}
+                    }),
+                    "/service/customer-service/version/7/backend" => {
+                        json!([{"name": "session_scorer", "address": "score.example"}])
+                    }
+                    "/service/customer-service/version/7/generated_vcl" => json!({
+                        "content": if active { "set req.backend = F_session_scorer;" } else { "" }
+                    }),
+                    "/service/search" => json!({
+                        "id": "scorer", "name": "Session Scoring Service for customer-service",
+                        "customer_id": "customer"
+                    }),
+                    "/service/scorer/details" => json!({
+                        "customer_id": "customer", "active_version": {"number": 3}
+                    }),
+                    "/service/scorer/version/3/domain" => json!([{"name": domain}]),
+                    _ => panic!("unexpected API path {path}"),
+                })
+            })
+        };
+        assert_eq!(run("score.example", true).unwrap(), "scorer");
+        assert!(run("another.example", true).is_err());
+        assert!(run("score.example", false).is_err());
+    }
+
+    #[test]
+    fn attached_scorer_reports_api_failure_as_unavailable() {
+        let result =
+            super::discover_attached_scorer(
+                "customer-service",
+                |_, _| Err("request_failed".into()),
+            );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn scorer_must_share_the_app_account_before_combining_allowances() {
+        let run = |scorer_customer: Option<&str>| {
+            super::verify_scorer_account("app", "scorer", |id, scorer_token| {
+                match (id, scorer_token) {
+                    ("app", false) => Ok(json!({"customer_id": "account-a"})),
+                    ("scorer", true) => Ok(json!({"customer_id": scorer_customer})),
+                    _ => panic!("wrong service or credential"),
+                }
+            })
+        };
+        assert!(run(Some("account-a")).is_ok());
+        assert!(run(Some("account-b")).is_err());
+        assert!(run(None).is_err());
+    }
 
     #[test]
     fn dataset_of_classifies_meta_as_pq_ops() {
