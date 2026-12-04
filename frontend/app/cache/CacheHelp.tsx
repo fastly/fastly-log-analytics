@@ -6,16 +6,16 @@ import { HelpSection } from '@/components/ui/confirm-dialog'
 
 export const CachedDataHelp = () => (
   <HelpSection
-    intro="Combined size and item count across all local browser caches populated while exploring Cloud Parquet windows."
+    intro="Combined footprint of the OPFS Parquet store and Cache Storage buckets below. This is a summary, not a third storage layer; in-memory caches are not included."
     items={[
-      { icon: HardDrive, color: 'text-blue-500', label: 'Zero Server Impact', body: 'This data is strictly a local speed-up copy in your browser; clearing it never modifies server-side Fastly Object Storage.' },
+      { icon: HardDrive, color: 'text-blue-500', label: 'Zero Server Impact', body: 'These are local speed-up copies in your browser. Clearing them never modifies server-side Fastly Object Storage.' },
     ]}
   />
 )
 
 export const OriginQuotaHelp = () => (
   <HelpSection
-    intro="Browser-reported storage usage against this origin's available storage quota (navigator.storage.estimate) and persistence status."
+    intro="The browser's estimated storage usage and quota for this entire site origin, plus its persistence status. It can include origin storage beyond the cache stores listed below."
     items={[
       { icon: Database, color: 'text-emerald-500', label: 'Persistent vs. Best-Effort', body: 'Best-effort storage may be evicted automatically by the browser under disk pressure; Persistent requests durable retention.' },
     ]}
@@ -24,16 +24,16 @@ export const OriginQuotaHelp = () => (
 
 export const OpfsStoreHelp = () => (
   <HelpSection
-    intro="Origin Private File System (OPFS) cache storing downloaded Parquet files locally so repeat queries avoid re-fetching from FOS."
+    intro="Origin Private File System (OPFS) stores selected Parquet files and query rollups as local files. The query engine checks these files for selective reads and falls back to HTTP range reads when a file is not available."
     items={[
-      { icon: Database, color: 'text-blue-500', label: 'When OPFS Is Unavailable', body: 'Private browsing modes or older browsers may restrict OPFS, falling back to streaming reads or Cache Storage.' },
+      { icon: Database, color: 'text-blue-500', label: 'When OPFS Is Unavailable', body: 'Private browsing modes or older browsers may restrict OPFS; queries can continue with streamed or selective HTTP reads.' },
     ]}
   />
 )
 
 export const CacheStorageHelp = () => (
   <HelpSection
-    intro="Standard browser Cache API buckets holding immutable HTTP assets, manifests, or supplementary cached responses."
+    intro="Named browser Cache API buckets hold full Parquet responses, manifest snapshots, cache metadata, filtered results, rollups, and operational telemetry."
     items={[
       { icon: Layers, color: 'text-blue-500', label: 'Reclaiming Space', body: 'Use Refresh to re-measure or Clear Browser Cache in the header to drop all local Cache Storage and OPFS entries.' },
     ]}

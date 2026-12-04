@@ -45,6 +45,7 @@ export function labelForCacheBucket(name: string): string {
 
 interface OpfsDirEntry {
   kind: "file" | "directory";
+  name: string;
   getFile?: () => Promise<{ size: number }>;
   values?: () => AsyncIterable<OpfsDirEntry>;
 }
@@ -59,7 +60,7 @@ async function walkOpfsDirectory(
     if (entry.kind === "file" && typeof entry.getFile === "function") {
       try {
         const file = await entry.getFile();
-        files += 1;
+        if (entry.name.endsWith(".data")) files += 1;
         bytes += Number(file.size) || 0;
       } catch {
         // File may have been evicted concurrently during scan.

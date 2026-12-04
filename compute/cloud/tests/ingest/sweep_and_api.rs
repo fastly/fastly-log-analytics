@@ -38,6 +38,103 @@ fn sweep_deletes_whole_hour_folders_older_than_each_datasets_cutoff() {
 }
 
 #[test]
+fn sweep_deletes_expired_files_across_all_rum_subfolders() {
+    let fake = Fake::new(BASE + 40 * DAY);
+    let old_errors = put_processed(&fake, "processed/rum/client_errors/", BASE, "1-2-a-n1");
+    let fresh_errors = put_processed(
+        &fake,
+        "processed/rum/client_errors/",
+        BASE + 39 * DAY,
+        "1-2-a-n1",
+    );
+    let old_vitals = put_processed(&fake, "processed/rum/client_vitals/", BASE, "1-2-a-n1");
+    let summary_prefix = format!("processed/rum/summary/sha256={}/", "a".repeat(64));
+    let old_summary = put_processed(&fake, &summary_prefix, BASE, "summary.json");
+    let mut svc = service();
+    svc.rum_retention_days = 10;
+    let settings = telemetry::OperationalLogSettings::default();
+    fake.max_list_keys.set(Some(1));
+
+    let report = sweep(&fake, &svc, &settings);
+    let bucket = fake.bucket.borrow();
+
+    assert!(
+        !bucket.contains_key(&old_errors),
+        "expired client errors remain"
+    );
+    assert!(
+        bucket.contains_key(&fresh_errors),
+        "fresh client errors were deleted"
+    );
+    assert!(
+        !bucket.contains_key(&old_vitals),
+        "expired client vitals remain"
+    );
+    assert!(
+        !bucket.contains_key(&old_summary),
+        "expired RUM summary remains"
+    );
+    assert_eq!(report.deleted, 3);
+}
+
+#[test]
+fn sweep_persists_cursor_when_budget_expires_before_any_deletions() {
+    let fake = Fake::new(BASE + 40 * DAY);
+    let prefix = ingest::bundle::bundle_prefix("", "request");
+    let bundle_key = |hash: &str, offset: i64| {
+        let hour = ingest::hour_dir(BASE + offset * DAY);
+        let day = hour.rsplit_once("hour=").unwrap().0;
+        format!("{prefix}sha256={hash}/{day}day_bundle=c1-n1-h0000000000000001.parquet")
+    };
+    for offset in [36, 37, 38] {
+        let key = bundle_key(&"a".repeat(64), offset);
+        fake.bucket.borrow_mut().insert(key, vec![1]);
+    }
+    let expired = bundle_key(&"f".repeat(64), 0);
+    fake.bucket.borrow_mut().insert(expired.clone(), vec![1]);
+    let svc = service();
+    fake.max_list_keys.set(Some(1));
+    fake.new_request();
+    fake.calls.set(BUDGET - 4 - 5);
+
+    let first = ingest::retention::retention_sweep(
+        &store(&fake, &svc),
+        &Default::default(),
+        4,
+        Some("summary_bundle:request"),
+    )
+    .unwrap();
+    let cursor = fake
+        .kv
+        .borrow()
+        .get("retention:summary_bundle:request")
+        .and_then(|(_, state)| state["cursor"].as_str().map(str::to_owned));
+
+    assert!(first.more_pending);
+    assert!(
+        cursor.is_some(),
+        "scan cursor should persist at budget exhaustion"
+    );
+
+    fake.new_request();
+    let second = ingest::retention::retention_sweep(
+        &store(&fake, &svc),
+        &Default::default(),
+        4,
+        Some("summary_bundle:request"),
+    )
+    .unwrap();
+
+    assert!(
+        second.deleted > 0,
+        "cursor {cursor:?}, second report: deleted={}, more_pending={}",
+        second.deleted,
+        second.more_pending
+    );
+    assert!(!fake.bucket.borrow().contains_key(&expired));
+}
+
+#[test]
 fn sweep_purges_the_service_edge_cache_only_after_deleting() {
     let fake = Fake::new(BASE + 40 * DAY);
     let fresh = put_processed(&fake, "processed/request/", BASE + 39 * DAY, "1-2-a-n1");

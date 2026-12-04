@@ -578,6 +578,15 @@ pub fn datasets(
 /// with their day; `hour_bundle=HH-` files end with their hour.
 fn folder_end(key: &str, prefix: &str) -> Option<i64> {
     let relative = key.strip_prefix(prefix)?;
+    let relative = if prefix.ends_with("processed/rum/") {
+        let (subfolder, rest) = relative.split_once('/')?;
+        if !matches!(subfolder, "client_vitals" | "client_errors" | "summary") {
+            return None;
+        }
+        rest
+    } else {
+        relative
+    };
     let relative = if relative.starts_with("sha256=") {
         let (hash, rest) = relative.split_once('/')?;
         (hash.len() == 71 && hash[7..].bytes().all(|b| b.is_ascii_hexdigit())).then_some(rest)?
@@ -853,6 +862,7 @@ fn sweep_dataset<R: Runtime>(
     // written once on the way out; a lost step only re-LISTs from the stored cursor, and
     // keys it already deleted are gone from that LIST.
     let mut save: Option<SweepState> = None;
+    let mut cursor_dirty = false;
     let mut persist = |state: &mut SweepState| -> Result<bool, String> {
         state.updated = runtime.now();
         if !room(1) {
@@ -888,6 +898,7 @@ fn sweep_dataset<R: Runtime>(
             if !persist(&mut state)? {
                 return Ok(false);
             }
+            cursor_dirty = false;
             if !state.pending.is_empty() {
                 return Ok(false);
             }
@@ -896,6 +907,9 @@ fn sweep_dataset<R: Runtime>(
             return Ok(true);
         }
         if !room(2) {
+            if cursor_dirty && !persist(&mut state)? {
+                return Ok(false);
+            }
             return Ok(false);
         }
         let initial_skip;
@@ -920,9 +934,13 @@ fn sweep_dataset<R: Runtime>(
                 None => {}
             }
         }
-        state.cursor = page.objects.last().map(|o| o.key.clone());
-        state.done =
-            page.next_token.is_none() || (reached_live && !prefix.contains("/summary_bundle/"));
+        let next_cursor = page.objects.last().map(|o| o.key.clone());
+        cursor_dirty |= next_cursor != state.cursor;
+        state.cursor = next_cursor;
+        state.done = page.next_token.is_none()
+            || (reached_live
+                && !prefix.contains("/summary_bundle/")
+                && !prefix.ends_with("processed/rum/"));
         if expired.is_empty() {
             if state.done {
                 return Ok(true);
@@ -933,6 +951,7 @@ fn sweep_dataset<R: Runtime>(
         if !persist(&mut state)? {
             return Ok(false);
         }
+        cursor_dirty = false;
     })();
     let Some(save) = save else {
         return result;

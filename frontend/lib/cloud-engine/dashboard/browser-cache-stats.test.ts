@@ -100,14 +100,26 @@ describe("browser-cache-stats", () => {
     const opfsFiles = [
       {
         kind: "file" as const,
+        name: `${"a".repeat(64)}.data`,
         getFile: vi.fn(async () => ({ size: 10_000 })),
+      },
+      {
+        kind: "file" as const,
+        name: `${"a".repeat(64)}.json`,
+        getFile: vi.fn(async () => ({ size: 100 })),
       },
       {
         kind: "directory" as const,
         values: async function* () {
           yield {
             kind: "file" as const,
+            name: `${"b".repeat(64)}.data`,
             getFile: vi.fn(async () => ({ size: 2_500 })),
+          };
+          yield {
+            kind: "file" as const,
+            name: `${"b".repeat(64)}.json`,
+            getFile: vi.fn(async () => ({ size: 25 })),
           };
         },
       },
@@ -142,7 +154,7 @@ describe("browser-cache-stats", () => {
     expect(snapshot.indexedFiles).toBe(1);
     expect(snapshot.indexedBytes).toBe(4096);
     expect(snapshot.lastError?.message).toContain("QuotaExceededError");
-    expect(snapshot.opfs).toEqual({ available: true, files: 2, bytes: 12_500 });
+    expect(snapshot.opfs).toEqual({ available: true, files: 2, bytes: 12_625 });
     expect(snapshot.caches.map((b) => b.name)).toEqual([
       "flp-manifest-v1",
       "flp-parquet-meta-v1",
@@ -157,7 +169,7 @@ describe("browser-cache-stats", () => {
     });
     expect(snapshot.totalCachedEntries).toBe(2 + 1 + 2 + 1);
     expect(snapshot.totalCachedBytes).toBe(
-      12_500 + 4096 + metaPayload.length + errorPayload.length + 6,
+      12_625 + 4096 + metaPayload.length + errorPayload.length + 6,
     );
   });
 

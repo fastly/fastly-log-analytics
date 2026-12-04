@@ -218,10 +218,10 @@ export function CacheClient() {
             <Card>
               <CardHeader className="pb-2">
                 <CardDescription className="flex items-center justify-between">
-                  <span>Cached Data</span>
+                  <span>Total Cached Footprint</span>
                   <div className="flex items-center gap-1.5">
                     <HardDrive className="h-4 w-4 text-muted-foreground" aria-hidden="true" />
-                    <CardHelpButton title="Cached Data" label="Cached Data help">
+                    <CardHelpButton title="Total Cached Footprint" label="Total Cached Footprint help">
                       <CachedDataHelp />
                     </CardHelpButton>
                   </div>
@@ -235,7 +235,7 @@ export function CacheClient() {
               </CardHeader>
               <CardContent className="text-xs text-muted-foreground tabular-nums">
                 {snapshot
-                  ? `${formatCount(snapshot.totalCachedEntries)} cached ${snapshot.totalCachedEntries === 1 ? 'item' : 'items'}`
+                  ? `${formatCount(snapshot.totalCachedEntries)} cached ${snapshot.totalCachedEntries === 1 ? 'item' : 'items'} across OPFS and Cache Storage`
                   : 'Measuring…'}
               </CardContent>
             </Card>
@@ -305,7 +305,7 @@ export function CacheClient() {
               <CardContent className="text-xs text-muted-foreground tabular-nums">
                 {snapshot
                   ? snapshot.opfs.available
-                    ? `${formatCount(snapshot.opfs.files)} ${snapshot.opfs.files === 1 ? 'file' : 'files'} in ${OPFS_DIRECTORY}`
+                    ? `${formatCount(snapshot.opfs.files)} ${snapshot.opfs.files === 1 ? 'data file' : 'data files'} in ${OPFS_DIRECTORY}`
                     : 'Origin Private File System not supported in this browser'
                   : 'Measuring…'}
               </CardContent>
