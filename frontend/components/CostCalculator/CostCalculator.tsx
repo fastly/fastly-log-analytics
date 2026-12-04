@@ -1,23 +1,19 @@
 'use client'
 
 import React, { useEffect, useMemo, useReducer } from 'react'
-import { useRouter } from 'next/navigation'
 import { flexRender, useTable } from '@tanstack/react-table'
 import { basicTableFeatures, type BasicColumnDef } from '@/lib/table'
 import { cn, buildServiceHref, formatBytes, formatUSD } from "@/lib/utils"
 import { SNAPSHOT_INTERVAL_LABELS, SNAPSHOT_INTERVAL_OPTIONS } from '@/lib/serviceDefaults'
 import { useServiceStore } from '@/stores/filterStore'
-import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/switch'
 import { Table, TableBody, TableCell, TableRow } from '@/components/ui/table'
 import { LabelWithInfo } from '@/components/ui/confirm-dialog'
-import { BillingZoneSelector, MinimumChargeNotice } from './BillingNoticeComponents'
 import {
   type PrefillResponse,
   type BillingZone,
   BILLING_ZONE_RATES,
-  BILLING_ZONE_DESCRIPTIONS,
   RAW_LOG_COMPRESSION_RATIO,
   type CalcState,
   type CalcAction,
@@ -34,7 +30,6 @@ export {
   type PrefillResponse,
   type BillingZone,
   BILLING_ZONE_RATES,
-  BILLING_ZONE_DESCRIPTIONS,
   RAW_LOG_COMPRESSION_RATIO,
   type CalcState,
   type CalcAction,
@@ -88,14 +83,6 @@ export function NumInput({ id, value, onChange, step, min, max, wide, 'aria-labe
   )
 }
 
-export function ReadOnlyValue({ value, wide }: { value: string | number; wide?: boolean }) {
-  return (
-    <div className={cn('text-right h-7 text-sm flex items-center justify-end px-3 rounded-md bg-muted/40 border border-transparent font-mono tabular-nums text-muted-foreground', wide ? 'w-32' : 'w-24')}>
-      {value}
-    </div>
-  )
-}
-
 export function ResultRow({ label, detail, cost, highlight, parts }: {
   label: string; detail?: string; cost: string; highlight?: boolean
   /** Component costs listed under the row's total. */
@@ -126,12 +113,10 @@ export function ResultRow({ label, detail, cost, highlight, parts }: {
 
 interface InputsProps {
   s: CalcState
-  r: CalcResults
   set: (key: keyof CalcState) => (value: number | boolean) => void
 }
 
-export function Inputs({ s, r, set }: InputsProps) {
-  const activeServiceId = useServiceStore((st) => st.activeServiceId)
+export function Inputs({ s, set }: InputsProps) {
   return (
     <section>
       <h3 className='text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-3'>Your Traffic &amp; Config</h3>
@@ -195,9 +180,14 @@ export function Inputs({ s, r, set }: InputsProps) {
         <Row label='Raw objects per archive batch' tooltip="Upper bound of source objects per consolidated archive flush (HIGH_SCALE_SNAPSHOT_MAX_OBJECTS, default 500). Quiet services flush once per snapshot interval. Each flush costs 3 writes (Parquet artifact, manifest, commit marker) and 3 verification reads.">
           <NumInput value={s.archiveBatchObjects} onChange={set('archiveBatchObjects')} min={1} max={2000} />
         </Row>
-        <Row label='Average bytes per log line' tooltip="The average uncompressed bytes per request based on your selected fields. Compressed ~5× with ZSTD (.zst) in Object Storage and ~4× in Parquet.">
+        <Row label='Average bytes per log line' tooltip="Average uncompressed bytes per request, based on recent ingested files when available or estimated from your selected fields.">
           <NumInput value={s.bytesPerLine} onChange={set('bytesPerLine')} min={1} />
         </Row>
+        <p className="text-xs text-muted-foreground">
+          {s.logSizeMeasured
+            ? 'Based on recent ingested files. Small files include per-file overhead, so estimates may change at different traffic levels.'
+            : 'No recent file size measurements; using a configuration estimate or default.'}
+        </p>
         <Row label='Manual log checks per day' tooltip="Each click of 'Refresh' on the Ingestion tab performs 1 Class A list operation against FOS.">
           <NumInput value={s.logsChecksPerDay} onChange={set('logsChecksPerDay')} />
         </Row>
@@ -215,20 +205,8 @@ export function Inputs({ s, r, set }: InputsProps) {
         </Row>
       </div>
 
-      <MinimumChargeNotice
-        minDays={s.minDays}
-        objectsPerDay={r.objectsPerDay}
-        objectsBilled={r.objectsBilled}
-        activeServiceId={activeServiceId}
-        billedDaysLabel={s.minDays}
-      />
     </section>
   )
-}
-
-interface PricingProps {
-  s: CalcState
-  setZone?: (zone: BillingZone) => void
 }
 
 const OPS_SECTIONS = [
@@ -314,47 +292,14 @@ function OpsSectionsTable() {
   )
 }
 
-export function Pricing({ s, setZone }: PricingProps) {
-  const router = useRouter()
+export function Operations() {
   const activeServiceId = useServiceStore((st) => st.activeServiceId)
   return (
-    <>
-      <section>
-        <div className="flex items-center justify-between mb-3">
-          <h3 className='text-xs font-semibold text-muted-foreground uppercase tracking-wider'>Pricing</h3>
-          <Button
-            variant="link"
-            size="sm"
-            className="h-7 p-0 text-[10px] uppercase font-bold text-primary"
-            onClick={() => router.push(buildServiceHref('/admin', activeServiceId))}
-          >
-            Edit in Admin
-          </Button>
-        </div>
-
-        <BillingZoneSelector
-          selectedZone={s.billingZone || 'MBZ200'}
-          egressRate={s.rateEgress}
-          onSelectZone={(zone) => setZone?.(zone)}
-        />
-
-        <div className='space-y-0'>
-          <Row label='Object Storage Class A ($/1,000 ops)'><ReadOnlyValue value={s.rateA} /></Row>
-          <Row label='Object Storage Class B ($/1,000 ops)'><ReadOnlyValue value={s.rateB} /></Row>
-          <Row label='Object Storage ($/GB/month)'><ReadOnlyValue value={s.rateStorage} /></Row>
-          <Row label='CDN bandwidth ($/GB)'><ReadOnlyValue value={s.rateEgress} /></Row>
-          <Row label='CDN requests ($/10,000 reqs)'><ReadOnlyValue value={s.rateCdnRequests} /></Row>
-        </div>
-        <div className='mt-2 text-[11px] text-muted-foreground'>
-          Rates are global defaults. Update them on the <a href={buildServiceHref('/admin', activeServiceId)} className='underline font-medium hover:text-foreground'>admin page</a>.
-        </div>
-      </section>
-
-      <section>
-        <h3 className='text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-3'>What generates operations</h3>
-        <OpsSectionsTable />
-      </section>
-    </>
+    <section>
+      <a href={buildServiceHref('/admin', activeServiceId)} className='text-xs text-primary underline font-medium'>Update pricing in Admin</a>
+      <h3 className='text-xs font-semibold text-muted-foreground uppercase tracking-wider mt-4 mb-3'>What generates operations</h3>
+      <OpsSectionsTable />
+    </section>
   )
 }
 
@@ -434,14 +379,14 @@ export function Results({ s, r }: ResultsProps) {
         <div className='grid grid-cols-2 gap-x-6 gap-y-1'>
           {[
             ['Est. log line size (uncompressed)', s.bytesPerLine + ' B'],
-            ['Est. log line size (.zst compressed)', Math.max(1, Math.round(s.bytesPerLine / RAW_LOG_COMPRESSION_RATIO)) + ' B'],
+            ['Est. log line size (.zst compressed)', Math.max(1, Math.round(s.bytesPerLine / s.rawCompressionRatio)) + ' B'],
             ['Logged requests / month', fmtN(Math.round(r.reqDayEffective * 30))],
             ['Raw volume / month (uncompressed)', formatBytes(r.totalBytesPerMonth)],
             ['Est. volume / month (.zst compressed)', formatBytes(r.totalGzBytesPerMonth)],
             ['Log files written / month', fmtN(Math.round(r.logFilesPerMonth))],
             ['Archive Parquet batches pushed to FOS / month', fmtN(Math.round(r.parquetFilesPerMonth))],
             ['DR state snapshots / month', fmtN(Math.round(r.drStateSnapshotsPerMonth))],
-            [`Billed footprint (${s.minDays}d min)`, fmtN(Math.round(r.objectsBilled)) + ' objects'],
+            ['Billed footprint', fmtN(Math.round(r.objectsBilled)) + ' objects'],
             ['Syncs / month', fmtN(Math.round(r.syncsPerMonth))],
             ...(s.rumBeaconsDay > 0 ? [
               ['RUM beacons / month', fmtN(Math.round(r.rumBeaconsMonth))],
@@ -480,7 +425,6 @@ export function CostCalculator({ prefillData, prefillNote, scorerUsage }: CostCa
   }, [scorerUsage, prefillEdgeReqDay])
 
   const set = (key: keyof CalcState) => (value: number | boolean) => dispatch({ type: 'SET', key, value })
-  const setZone = (zone: BillingZone) => dispatch({ type: 'SET_ZONE', zone })
   const r = useMemo(() => calculate(s), [s])
 
   return (
@@ -493,17 +437,17 @@ export function CostCalculator({ prefillData, prefillNote, scorerUsage }: CostCa
 
       <div className='grid grid-cols-1 lg:grid-cols-2 gap-8'>
         <div className='space-y-6'>
-          <Inputs s={s} r={r} set={set} />
+          <Inputs s={s} set={set} />
         </div>
         <div className='space-y-6'>
-          <Pricing s={s} setZone={setZone} />
+          <Operations />
         </div>
       </div>
 
       <Results s={s} r={r} />
 
       <p className='text-xs text-muted-foreground leading-relaxed'>
-        * Estimates assume ~{RAW_LOG_COMPRESSION_RATIO}× ZSTD compression for raw JSON logs (.zst), ~4× compression of log JSON to Parquet (ZSTD), and client-side RUM beacon batching. Consolidated FOS archive flushes and DR state snapshots (meta/dr_state.json) run on the configured snapshot interval, keeping raw logs in FOS for snapshot interval + 15m grace before auto-delete. Storage is billed in GB-hours;
+        * Estimates {s.logSizeMeasured ? 'use a recent measured' : 'assume a'} ~{s.rawCompressionRatio.toFixed(1)}× ZSTD compression ratio for raw JSON logs (.zst), a modeled Parquet size, and client-side RUM beacon batching. Consolidated FOS archive flushes and DR state snapshots (meta/dr_state.json) run on the configured snapshot interval, keeping raw logs in FOS for snapshot interval + 15m grace before auto-delete. Storage is billed in GB-hours;
         the calculator converts to GB-months (1 month = 720 hours). Each object is billed for a minimum
         of {s.minDays} days regardless of when it is deleted. Analytical queries execute against ClickHouse, so interactive dashboard reads do not incur FOS Class B operations. RUM archive size and operation counts are rough approximations: beacon counts do not measure the number of metric rows. This estimate excludes Kubernetes, ClickHouse, Postgres and other hosting costs, plus RUM raw-log storage and bandwidth. Account-wide usage, contract terms and unmeasured operations may change the bill.
       </p>

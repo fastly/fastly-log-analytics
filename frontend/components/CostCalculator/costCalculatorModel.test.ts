@@ -2,6 +2,21 @@ import { describe, expect, it } from 'vitest'
 import { calculate, DEFAULTS, priceQuantities, reducer, scorerPrefillFromUsage, type CalcState } from './costCalculatorModel'
 
 describe('High-Scale estimator inputs', () => {
+  it('uses the recent file measurements and preserves edits when they refresh', () => {
+    const prefill = {
+      estimated_bytes_per_line: 500,
+      measured_bytes_per_line: 1200,
+      measured_compressed_bytes_per_line: 200,
+    }
+    const measured = reducer(DEFAULTS, { type: 'PREFILL', prefill: prefill as never })
+    expect(measured.bytesPerLine).toBe(1200)
+    expect(calculate(measured).totalGzBytesPerMonth).toBeCloseTo(calculate(measured).reqDayEffective * 200 * 30)
+    const edited = reducer(measured, { type: 'SET', key: 'bytesPerLine', value: 900 })
+    const refreshed = reducer(edited, { type: 'PREFILL', prefill: prefill as never })
+    expect(refreshed.bytesPerLine).toBe(900)
+    expect(calculate(refreshed).totalGzBytesPerMonth).toBeCloseTo(calculate(refreshed).reqDayEffective * 150 * 30)
+  })
+
   it('keeps edited traffic when measured prefill arrives while accepting configured prices', () => {
     const edited = reducer(DEFAULTS, { type: 'SET', key: 'reqDay', value: 100_000_000 })
     const result = reducer(edited, {

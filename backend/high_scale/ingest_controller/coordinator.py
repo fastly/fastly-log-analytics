@@ -210,7 +210,14 @@ class HighScaleControlPlane(Protocol):
         now: datetime | None,
     ) -> Any: ...
     def record_source_counts(
-        self, service_id: str, object_key: str, *, accepted_rows: int, malformed_rows: int, expected_owner_epoch: int
+        self,
+        service_id: str,
+        object_key: str,
+        *,
+        accepted_rows: int,
+        malformed_rows: int,
+        expected_owner_epoch: int,
+        decoded_bytes: int | None = None,
     ) -> None: ...
     def register_archive_manifest(self, manifest: ArchiveManifest, *, owner_epoch: int) -> Any: ...
     def archive_manifest(self, manifest_id: str) -> Any: ...
@@ -399,7 +406,7 @@ class HighScaleIngestController:
             getattr(type(self._control), "record_source_counts_batch", None) is not None
             or "record_source_counts_batch" in vars(self._control)
         )
-        batch_counts: list[tuple[str, int, int]] = []
+        batch_counts: list[tuple[str, int, int, int]] = []
         per_source_decoded: list[
             tuple[
                 SourceObjectDescriptor,
@@ -479,7 +486,9 @@ class HighScaleIngestController:
             total_accepted += decoded.accepted_rows
             total_quarantined += decoded.quarantined_rows
             if use_batch_counts:
-                batch_counts.append((descriptor.object_key, decoded.accepted_rows, decoded.quarantined_rows))
+                batch_counts.append(
+                    (descriptor.object_key, decoded.accepted_rows, decoded.quarantined_rows, decoded.decoded_bytes)
+                )
             elif self._control is not None:
                 self._control.record_source_counts(
                     service_id,
@@ -487,6 +496,7 @@ class HighScaleIngestController:
                     accepted_rows=decoded.accepted_rows,
                     malformed_rows=decoded.quarantined_rows,
                     expected_owner_epoch=owner.owner_epoch,
+                    decoded_bytes=decoded.decoded_bytes,
                 )
             else:
                 self._ledger.record_counts(

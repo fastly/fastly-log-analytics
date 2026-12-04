@@ -1,12 +1,10 @@
 'use client'
 
 import { useMemo, useState } from 'react'
-import { useRouter } from 'next/navigation'
 import { flexRender, useTable } from '@tanstack/react-table'
 import { basicTableFeatures, type BasicColumnDef } from '@/lib/table'
 import { buildServiceHref, formatBytes, formatCount, formatUSD } from '@/lib/utils'
 import { useServiceStore } from '@/stores/filterStore'
-import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
 import { Table, TableBody, TableCell, TableRow } from '@/components/ui/table'
 import {
@@ -18,12 +16,8 @@ import {
   type EstimateRates,
 } from '@/lib/cloud-engine/usage/estimate'
 import type { MeasuredEstimate } from '@/lib/cloud-engine/usage/estimatePrefill'
-import { BillingZoneSelector, MinimumChargeNotice } from './BillingNoticeComponents'
 import {
-  BILLING_ZONE_RATES,
-  type BillingZone,
   NumInput,
-  ReadOnlyValue,
   ResultRow,
   Row,
   fmtN,
@@ -50,28 +44,6 @@ export function applyWhatIfs(base: EstimateInputs, edits: Partial<EstimateInputs
     inputs.parquetBytesPerRow = base.parquetBytesPerRow * scale
   }
   return inputs
-}
-
-const CLOUD_RATE_ROWS: Array<{
-  key: keyof EstimateRates
-  label: string
-  /** Converts stored rate into Fastly's published pricing unit (e.g. KV Class A: $/1M → $/100k). */
-  displayScale?: number
-}> = [
-  { key: 'cdn_request_rate_per_10k', label: 'CDN requests ($/10,000 reqs)' },
-  { key: 'compute_request_rate_per_million', label: 'Compute requests ($/1M reqs)' },
-  { key: 'compute_vcpu_rate_per_million_ms', label: 'Compute vCPU ($/1M vCPU ms)' },
-  { key: 'compute_vcpu_free_ms_per_request', label: 'Included vCPU (ms/request)' },
-  { key: 'compute_vcpu_excess_rate_per_second', label: 'Excess vCPU ($/second)' },
-  { key: 'compute_vcpu_rounding_ms', label: 'vCPU billing increment (ms)' },
-  { key: 'kv_class_a_rate_per_million', label: 'KV Store Class A ($/100,000 ops)', displayScale: 0.1 },
-  { key: 'kv_class_b_rate_per_million', label: 'KV Store Class B ($/1M ops)' },
-  { key: 'secret_rate_per_month', label: 'Secret Store ($/secret/month)' },
-]
-
-function formatScaledRate(value: number, scale?: number): number {
-  if (!scale || scale === 1) return value
-  return Number((value * scale).toPrecision(12))
 }
 
 const CLOUD_OPS_SECTIONS = [
@@ -168,23 +140,15 @@ function CloudOpsSectionsTable() {
   )
 }
 
-function zoneForRate(rate: number): BillingZone {
-  if (Math.abs(rate - BILLING_ZONE_RATES.MBZ100) < 0.001) return 'MBZ100'
-  if (Math.abs(rate - BILLING_ZONE_RATES.Global) < 0.001) return 'Global'
-  return 'MBZ200'
-}
-
 export function CloudCostCalculator({ prefillData, prefillNote, rates: configuredRates, estimatedBytesPerLine }: {
   prefillData?: Partial<MeasuredEstimate>
   prefillNote?: string
   rates?: Partial<Record<keyof EstimateRates, number | null>>
   estimatedBytesPerLine?: number | null
 }) {
-  const router = useRouter()
   const activeServiceId = useServiceStore((st) => st.activeServiceId)
   const [edits, setEdits] = useState<Partial<EstimateInputs>>({})
   const [lineBytes, setLineBytes] = useState<number | undefined>(undefined)
-  const [selectedZone, setSelectedZone] = useState<BillingZone | null>(null)
 
   const base: EstimateInputs = { ...DEFAULT_INPUTS }
   if (estimatedBytesPerLine != null && estimatedBytesPerLine > 0) {
@@ -197,6 +161,15 @@ export function CloudCostCalculator({ prefillData, prefillNote, rates: configure
   }
   const prefillInputs = prefillData?.inputs
   if (prefillInputs) {
+    if (prefillData?.measuredInputs?.gzBytesPerLine && prefillInputs.gzBytesPerLine > 0) {
+      const previousLineBytes = base.gzBytesPerLine * base.rawBytesPerGzByte
+      base.gzBytesPerLine = prefillInputs.gzBytesPerLine
+      base.rawBytesPerGzByte =
+        prefillData.measuredInputs.rawBytesPerGzByte && prefillInputs.rawBytesPerGzByte > 0
+          ? prefillInputs.rawBytesPerGzByte
+          : previousLineBytes / base.gzBytesPerLine
+      base.parquetBytesPerRow *= (base.gzBytesPerLine * base.rawBytesPerGzByte) / previousLineBytes
+    }
     if (prefillInputs.requestsPerDay !== undefined) base.requestsPerDay = prefillInputs.requestsPerDay
     if (prefillInputs.edgeRequestsPerDay !== undefined) base.edgeRequestsPerDay = prefillInputs.edgeRequestsPerDay
     else if (prefillInputs.requestsPerDay !== undefined && DEFAULT_INPUTS.requestsPerDay > 0) {
@@ -233,11 +206,6 @@ export function CloudCostCalculator({ prefillData, prefillNote, rates: configure
     const value = prefillData?.rates?.[key] ?? configuredRates?.[key]
     if (value != null) rates[key] = value
   }
-  const activeZone = selectedZone ?? zoneForRate(rates.cdn_egress_rate_per_gb)
-  if (selectedZone) {
-    rates.cdn_egress_rate_per_gb = BILLING_ZONE_RATES[selectedZone]
-  }
-
   // Install costs stay canonical, but the scorer's per-request figures follow its measured traffic.
   const prefillUnits = prefillData?.units
   const units = {
@@ -257,7 +225,6 @@ export function CloudCostCalculator({ prefillData, prefillNote, rates: configure
   const lineBytesCompressed = Math.max(1, Math.round(inputs.gzBytesPerLine))
   const objectsPerDay = result.filesPerDay + result.summaries.windowFilesPerDay + 25
   const objectsBilled = objectsPerDay * inputs.minBilledDays
-  const rateBPer1k = rates.class_b_rate_per_10k / 10
 
   const bannerText = prefillNote ?? (prefillData?.measuredInputs?.requestsPerDay
     ? `Pre-filled with this service's live request volume (${formatCount(Math.round(base.requestsPerDay))} reqs/day) and logging configuration; all storage, egress, and platform projections use the canonical Cloud model.`
@@ -315,6 +282,11 @@ export function CloudCostCalculator({ prefillData, prefillNote, rates: configure
               <Row label="Average bytes per log line" tooltip="Average uncompressed bytes per logged request. Compressed in Object Storage (.zst) and Parquet.">
                 <NumInput aria-label="Average bytes per log line" value={lineBytesUncompressed} onChange={setLineBytes} min={1} wide />
               </Row>
+              <p className="text-xs text-muted-foreground">
+                {prefillData?.measuredInputs?.gzBytesPerLine
+                  ? `Compressed size is based on recent ingested files${prefillData.measuredInputs.rawBytesPerGzByte ? ', including their measured compression ratio' : '; uncompressed size uses a configuration estimate or default'}. Small files include per-file overhead, so estimates may change at different traffic levels.`
+                  : 'No recent file size measurements; using a configuration estimate or default.'}
+              </p>
               <Row label="Data retention (days)" tooltip={`How many days Parquet logs and summary bundles are kept in Object Storage. Deleted objects are still billed for the configured ${inputs.minBilledDays}-day minimum.`}>
                 <NumInput aria-label="Data retention (days)" value={inputs.retentionDays} onChange={set('retentionDays')} min={1} />
               </Row>
@@ -333,52 +305,13 @@ export function CloudCostCalculator({ prefillData, prefillNote, rates: configure
               )}
             </div>
 
-            <MinimumChargeNotice
-              minDays={inputs.minBilledDays}
-              objectsPerDay={objectsPerDay}
-              objectsBilled={objectsBilled}
-              activeServiceId={activeServiceId}
-              billedDaysLabel={inputs.minBilledDays}
-            />
           </section>
         </div>
 
         <div className="space-y-6">
           <section>
-            <div className="flex items-center justify-between mb-3">
-              <h3 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">Pricing</h3>
-              <Button
-                variant="link"
-                size="sm"
-                className="h-7 p-0 text-[10px] uppercase font-bold text-primary"
-                onClick={() => router.push(buildServiceHref('/admin', activeServiceId))}
-              >
-                Edit in Admin
-              </Button>
-            </div>
-
-            <BillingZoneSelector
-              selectedZone={activeZone}
-              egressRate={rates.cdn_egress_rate_per_gb}
-              onSelectZone={setSelectedZone}
-            />
-
-            <div className="space-y-0">
-              <Row label="Object Storage Class A ($/1,000 ops)"><ReadOnlyValue value={rates.class_a_rate_per_1k} /></Row>
-              <Row label="Object Storage Class B ($/1,000 ops)"><ReadOnlyValue value={rateBPer1k} /></Row>
-              <Row label="Object Storage ($/GB/month)"><ReadOnlyValue value={rates.storage_rate_per_gb_month} /></Row>
-              <Row label="CDN bandwidth ($/GB)"><ReadOnlyValue value={rates.cdn_egress_rate_per_gb} /></Row>
-              {CLOUD_RATE_ROWS.map(({ key, label, displayScale }) => (
-                <Row key={key} label={label}><ReadOnlyValue value={formatScaledRate(rates[key], displayScale)} /></Row>
-              ))}
-            </div>
-            <div className="mt-2 text-[11px] text-muted-foreground">
-              Rates are global defaults. Update them on the <a href={buildServiceHref('/admin', activeServiceId)} className="underline font-medium hover:text-foreground">admin page</a>.
-            </div>
-          </section>
-
-          <section>
-            <h3 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-3">What generates operations</h3>
+            <a href={buildServiceHref('/admin', activeServiceId)} className="text-xs text-primary underline font-medium">Update pricing in Admin</a>
+            <h3 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mt-4 mb-3">What generates operations</h3>
             <CloudOpsSectionsTable />
           </section>
         </div>
@@ -418,7 +351,7 @@ export function CloudCostCalculator({ prefillData, prefillNote, rates: configure
               ['Est. volume / month (.zst compressed)', formatBytes(result.linesPerDay * 30 * inputs.gzBytesPerLine)],
               ['Log files written / month', fmtN(Math.round(result.filesPerDay * 30))],
               ['Window Parquet / summary files / month', fmtN(Math.round(result.summaries.windowFilesPerDay * 30))],
-              [`Billed footprint (${inputs.minBilledDays}d min)`, `${fmtN(Math.round(objectsBilled))} objects`],
+              ['Billed footprint', `${fmtN(Math.round(objectsBilled))} objects`],
             ].map(([label, value]) => (
               <div key={label} className="flex justify-between text-xs py-0.5">
                 <span className="text-muted-foreground">{label}</span>

@@ -1077,8 +1077,12 @@ def test_coordinator_batch_page_partial_failure_holds_cursor() -> None:
     assert control.advance_source_cursor.call_count == 0
 
 
-def test_controller_ingest_batch_end_to_end_with_postgres_control() -> None:
+@pytest.mark.no_postgres
+@pytest.mark.parametrize("batch_counts", [False, True])
+def test_controller_ingest_batch_end_to_end_with_postgres_control(batch_counts: bool) -> None:
     control = MagicMock()
+    if batch_counts:
+        control.record_source_counts_batch = MagicMock()
     control.owner.return_value = MagicMock(current_owner="high_scale", owner_epoch=1)
     archive_state = MagicMock(state=ArchiveState.ARTIFACT_UPLOADING)
     control.register_archive_manifest.return_value = archive_state
@@ -1124,7 +1128,13 @@ def test_controller_ingest_batch_end_to_end_with_postgres_control() -> None:
     assert len(object_store._objects) == 3
 
     control.register_archive_manifest.assert_called_once()
-    assert control.record_source_counts.call_count == 50
+    if batch_counts:
+        counts = control.record_source_counts_batch.call_args.args[1]
+        assert [row[3] for row in counts] == [len(gzip.decompress(payload)) for _, payload in sources_payloads]
+    else:
+        assert control.record_source_counts.call_count == 50
+        for call, (_, payload) in zip(control.record_source_counts.call_args_list, sources_payloads, strict=True):
+            assert call.kwargs["decoded_bytes"] == len(gzip.decompress(payload))
     control.acknowledge_sources_batch.assert_called_once()
     ack_args, ack_kwargs = control.acknowledge_sources_batch.call_args
     assert ack_args[0] == "svc-test"

@@ -8,6 +8,49 @@ from backend.core.fastly import client as fastly_client
 from backend.routers import usage
 
 
+@pytest.mark.no_postgres
+def test_prefill_uses_recent_high_scale_request_file_sizes(monkeypatch):
+    from backend.high_scale import postgres_control
+
+    source = {"name": "selected", "service_id": "selected"}
+    monkeypatch.setattr(
+        usage,
+        "_compute_prefill_rates",
+        lambda *args, **kwargs: ({"rum_retention_days": 30, "estimated_bytes_per_line": 500}, {}),
+    )
+    monkeypatch.setattr(usage, "_compute_prefill_metadata_averages", lambda *args, **kwargs: (None, None))
+    monkeypatch.setattr(usage, "get_fastly_api_key", lambda *args: None)
+    monkeypatch.setattr(usage, "api_key_or_mock", lambda key: key)
+    monkeypatch.setattr(config, "get_status", lambda *args: {"edge_ratio": 80})
+    monkeypatch.setattr(
+        usage,
+        "get_high_scale_service_registry",
+        lambda: type(
+            "Registry",
+            (),
+            {
+                "resolve": lambda self, service_id: object() if service_id == "selected" else None,
+            },
+        )(),
+    )
+    monkeypatch.setattr(
+        postgres_control,
+        "PostgresControlPlane",
+        lambda: type(
+            "Control",
+            (),
+            {
+                "request_log_size_sample": lambda self, service_id: (2400, 400, 2),
+            },
+        )(),
+    )
+
+    result = asyncio.run(usage.prefill(source))
+    assert result.measured_bytes_per_line == 1200
+    assert result.measured_compressed_bytes_per_line == 200
+    assert result.estimated_bytes_per_line == 500
+
+
 @pytest.mark.parametrize(("requests", "edge"), [(1000, None), (1000, 0), (1000, 800), (0, 0)])
 @pytest.mark.parametrize("include_logging_id", [True, False])
 def test_prefill_measures_selected_logging_service_without_inventing_missing_edges(
@@ -223,15 +266,15 @@ def test_prefill_rates_survives_inf_and_null_provisioning_blocks(monkeypatch, ba
 @pytest.mark.parametrize(
     ("fos_region", "global_rates", "expected_zone", "expected_rate"),
     [
-        ("us-east-1", {}, "MBZ100", 0.08),
-        ("eu-central-1", {}, "MBZ100", 0.08),
-        ("uk-east-1", {}, "MBZ100", 0.08),
+        ("us-east-1", {}, "MBZ200", 0.12),
+        ("eu-central-1", {}, "MBZ200", 0.12),
+        ("uk-east-1", {}, "MBZ200", 0.12),
         ("jp-central-1", {}, "MBZ200", 0.12),
         ("au-east-1", {}, "MBZ200", 0.12),
         ("us-east-1", {"billing_zone": "Global", "cdn_egress_rate_per_gb": 0.18}, "Global", 0.18),
     ],
 )
-def test_prefill_rates_auto_derives_billing_zone_from_fos_region(
+def test_prefill_rates_preserve_configured_billing_zone_independently_of_fos_region(
     monkeypatch, fos_region, global_rates, expected_zone, expected_rate
 ):
     source = config.config_to_source({"service_id": "s", "cdn_service_id": "cdn-svc"})

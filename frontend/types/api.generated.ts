@@ -12878,6 +12878,10 @@ export interface components {
             edge_ratio?: number | null;
             /** Rum Beacons Per Day */
             rum_beacons_per_day?: number | null;
+            /** Measured Bytes Per Line */
+            measured_bytes_per_line?: number | null;
+            /** Measured Compressed Bytes Per Line */
+            measured_compressed_bytes_per_line?: number | null;
             cloud_measured?: components["schemas"]["CloudMeasuredEstimate"] | null;
         };
         /** PresetQuery */

@@ -1090,10 +1090,10 @@ describe('Usage, Sessions, Streaming & CostCalculator', () => {
       const highTraffic = { ...DEFAULTS, reqDay: 20_000_000, edgeReqDay: 20_000_000 }
       expect(highTraffic.billingZone).toBe('MBZ200')
       expect(highTraffic.rateEgress).toBe(0.12)
-      const mbz100State = reducer(highTraffic, { type: 'SET_ZONE', zone: 'MBZ100' })
+      const mbz100State = reducer(highTraffic, { type: 'PREFILL', prefill: makePrefill({ billing_zone: 'MBZ100', cdn_egress_rate_per_gb: 0.08 }) })
       expect(mbz100State.billingZone).toBe('MBZ100')
       expect(mbz100State.rateEgress).toBe(0.08)
-      const globalState = reducer(highTraffic, { type: 'SET_ZONE', zone: 'Global' })
+      const globalState = reducer(highTraffic, { type: 'PREFILL', prefill: makePrefill({ billing_zone: 'Global', cdn_egress_rate_per_gb: 0.18 }) })
       expect(globalState.billingZone).toBe('Global')
       expect(globalState.rateEgress).toBe(0.18)
 

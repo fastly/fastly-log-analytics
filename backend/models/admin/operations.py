@@ -188,6 +188,8 @@ class PrefillResponse(_PrefillRatesBase):
     edge_requests_per_day: int | None = None
     edge_ratio: float | None = None
     rum_beacons_per_day: int | None = None
+    measured_bytes_per_line: float | None = None
+    measured_compressed_bytes_per_line: float | None = None
     cloud_measured: CloudMeasuredEstimate | None = None
 
 

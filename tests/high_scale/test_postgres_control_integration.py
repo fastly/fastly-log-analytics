@@ -146,6 +146,39 @@ def _source_state(source: SourceObjectRecord) -> tuple[Any, ...]:
     )
 
 
+def test_request_size_sample_is_service_scoped_and_excludes_unmeasured_objects(control: PostgresControlPlane) -> None:
+    service_id, epoch = _initialize(control)
+    other_id, other_epoch = _initialize(control)
+    for key in ("raw/request/a", "raw/request/b"):
+        _discover_claim(control, service_id, epoch, key)
+    _discover_claim(control, other_id, other_epoch, "raw/request/other")
+    control.record_source_counts_batch(service_id, [("raw/request/a", 2, 0, 1000)], expected_owner_epoch=epoch)
+    control.record_source_counts_batch(other_id, [("raw/request/other", 1, 0, 9000)], expected_owner_epoch=other_epoch)
+    with control.transaction() as connection:
+        connection.execute(
+            "UPDATE high_scale_source_objects SET status='appended' WHERE service_id IN (%s, %s)",
+            (service_id, other_id),
+        )
+    sample = control.request_log_size_sample(service_id)
+    assert sample == (1000, 10, 2)
+
+
+def test_request_size_schema_upgrade_preserves_existing_objects(control: PostgresControlPlane) -> None:
+    service_id, epoch = _initialize(control)
+    _discover_claim(control, service_id, epoch, "raw/request/old")
+    with control.transaction() as connection:
+        connection.execute("ALTER TABLE high_scale_source_objects DROP COLUMN decoded_bytes")
+    control.create_schema()
+    assert control.source(service_id, "raw/request/old").status == "claimed"
+    assert control.request_log_size_sample(service_id) is None
+    control.record_source_counts(
+        service_id, "raw/request/old", accepted_rows=1, malformed_rows=0, decoded_bytes=500, expected_owner_epoch=epoch
+    )
+    with control.transaction() as connection:
+        connection.execute("UPDATE high_scale_source_objects SET status='appended' WHERE service_id=%s", (service_id,))
+    assert control.request_log_size_sample(service_id) == (500, 10, 1)
+
+
 def test_real_postgres_stale_claim_fences_affect_zero_rows(control: PostgresControlPlane) -> None:
     service_id, owner_epoch = _initialize(control)
     source = control.discover_source(

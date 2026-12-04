@@ -68,9 +68,11 @@ def _set_usage_cache_control(response: Response) -> None:
 _FASTLY_STATS_CACHE: BoundedTTLCache = BoundedTTLCache(maxsize=128, ttl_seconds=60.0)
 _STORAGE_INSPECTION_CACHE: BoundedTTLCache = BoundedTTLCache(maxsize=64, ttl_seconds=60.0)
 _PREFILL_META_CACHE: BoundedTTLCache = BoundedTTLCache(maxsize=64, ttl_seconds=60.0)
+_PREFILL_LOG_SIZE_CACHE: BoundedTTLCache = BoundedTTLCache(maxsize=64, ttl_seconds=60.0)
 _PREFILL_ENDPOINT_CACHE: BoundedTTLCache = BoundedTTLCache(maxsize=64, ttl_seconds=60.0)
 _EDGE_RATIO_CACHE: BoundedTTLCache = BoundedTTLCache(maxsize=64, ttl_seconds=60.0)
 _EDGE_RATIO_NONE = object()
+_LOG_SIZE_NONE = object()
 _RUM_BREAKDOWN_CACHE: BoundedTTLCache = BoundedTTLCache(maxsize=128, ttl_seconds=60.0)
 _USAGE_RESPONSE_MEMO = ResponseMemo(ttl=60.0, maxsize=256, prewarmer=False, invalidate_on_ingest=False)
 _USAGE_ROLLING_STORAGE_CACHE: SWRTTLCache = SWRTTLCache(maxsize=64, ttl_seconds=60.0, stale_ttl_seconds=86400.0)
@@ -84,6 +86,7 @@ _rolling_storage_bg_inflight: set[Any] = set()
 _CacheRegistry.register("routers.usage._FASTLY_STATS_CACHE", _FASTLY_STATS_CACHE)
 _CacheRegistry.register("routers.usage._STORAGE_INSPECTION_CACHE", _STORAGE_INSPECTION_CACHE)
 _CacheRegistry.register("routers.usage._PREFILL_META_CACHE", _PREFILL_META_CACHE)
+_CacheRegistry.register("routers.usage._PREFILL_LOG_SIZE_CACHE", _PREFILL_LOG_SIZE_CACHE)
 _CacheRegistry.register("routers.usage._PREFILL_ENDPOINT_CACHE", _PREFILL_ENDPOINT_CACHE)
 _CacheRegistry.register("routers.usage._EDGE_RATIO_CACHE", _EDGE_RATIO_CACHE)
 _CacheRegistry.register("routers.usage._RUM_BREAKDOWN_CACHE", _RUM_BREAKDOWN_CACHE)
@@ -500,6 +503,25 @@ async def prefill(source: dict[str, Any] = Depends(get_source)) -> PrefillRespon
             rum_retention_days=int(result["rum_retention_days"]),
         )
 
+    async def _fetch_log_size() -> tuple[int, int, int] | None:
+        service_id = str(source.get("name") or "")
+        if not service_id or get_high_scale_service_registry().resolve(service_id) is None:
+            return None
+        cached = _PREFILL_LOG_SIZE_CACHE.get(service_id)
+        if cached is _LOG_SIZE_NONE:
+            return None
+        if cached is not None:
+            return cached
+        from backend.high_scale.postgres_control import PostgresControlPlane
+
+        try:
+            sample = await asyncio.to_thread(lambda: PostgresControlPlane().request_log_size_sample(service_id))
+        except Exception:
+            logger.warning("prefill: high-scale log size unavailable for %s", service_id, exc_info=True)
+            return None
+        _PREFILL_LOG_SIZE_CACHE[service_id] = sample if sample is not None else _LOG_SIZE_NONE
+        return sample
+
     api_key = api_key_or_mock(get_fastly_api_key(source["service_id"]))
     now = datetime.now(UTC)
 
@@ -575,16 +597,21 @@ async def prefill(source: dict[str, Any] = Depends(get_source)) -> PrefillRespon
             return None
 
     _t = _time.perf_counter()
-    (avg_nodes, rum_beacons), payload, edge_ratio = await asyncio.gather(
+    (avg_nodes, rum_beacons), payload, edge_ratio, log_size = await asyncio.gather(
         _fetch_metadata(),
         _fetch_stats(),
         _fetch_edge_ratio(),
+        _fetch_log_size(),
     )
     timer.mark("prefill_parallel_io", _t)
 
     if avg_nodes is not None:
         result["avg_nodes_per_flush"] = avg_nodes
     result["rum_beacons_per_day"] = rum_beacons
+    if log_size is not None:
+        decoded, compressed, rows = log_size
+        result["measured_bytes_per_line"] = decoded / rows
+        result["measured_compressed_bytes_per_line"] = compressed / rows
 
     if api_key:
         try:

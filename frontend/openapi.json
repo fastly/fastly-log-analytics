@@ -64289,6 +64289,28 @@
             ],
             "title": "Rum Beacons Per Day"
           },
+          "measured_bytes_per_line": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Measured Bytes Per Line"
+          },
+          "measured_compressed_bytes_per_line": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Measured Compressed Bytes Per Line"
+          },
           "cloud_measured": {
             "anyOf": [
               {

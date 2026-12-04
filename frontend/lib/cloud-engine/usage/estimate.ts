@@ -867,7 +867,7 @@ export function estimateMonthly(
     {
       id: "storage",
       label: "Object Storage",
-      detail: `${gb(all.storageGb)} GB-months · A ${count(all.fosA)} · B ${count(all.fosB)}`,
+      detail: `Raw logs: ${gb(rawGbMonths)} GB-mo · Parquet: ${gb(parquetGbMonths)} GB-mo · Summaries: ${gb(summaries.storedGb + (features.segments?.storageGb ?? 0))} GB-mo · RUM: ${gb(rumDay?.storedGb ?? 0)} GB-mo · Compaction: ${gb(compactionDay?.extraStoredGb ?? 0)} GB-mo · Other: ${gb(units.fixedStoredGb)} GB-mo · A ${count(all.fosA)} @ $${rates.class_a_rate_per_1k}/1k · B ${count(all.fosB)} @ $${rates.class_b_rate_per_10k / 10}/1k`,
       help: "Raw logs, Parquet, summary bundles, RUM and fixed pq_ops storage (telemetry plus event-driven meta/cloud_dr_state.json DR snapshots), merged-away compaction sources billed their minimum days, and every feature's Class A and Class B operations.",
       ...priced([
         { label: "Storage", usd: priceStorageGb(all.storageGb, rates.storage_rate_per_gb_month) },
@@ -1094,10 +1094,13 @@ export function measureEstimate(m: EstimateMeasurements): EstimatePrefill {
 
   const converted = m.files.filter((file) => CONVERTED.has(file.status));
   const F = converted.length;
-  const lines = converted.reduce((sum, file) => sum + file.rows, 0);
-  const rawBytes = converted.reduce((sum, file) => sum + file.raw_size, 0);
-  if (lines > 0) setInput("gzBytesPerLine", rawBytes / lines);
-  const sized = converted.filter((file) => (file.raw_bytes ?? 0) > 0 && file.raw_size > 0);
+  const sized = converted.filter((file) => (file.raw_bytes ?? 0) > 0 && file.raw_size > 0 && file.rows > 0);
+  const compressed = sized.length > 0
+    ? sized
+    : converted.filter((file) => file.raw_size > 0 && file.rows > 0);
+  const compressedRows = compressed.reduce((sum, file) => sum + file.rows, 0);
+  const rawBytes = compressed.reduce((sum, file) => sum + file.raw_size, 0);
+  if (compressedRows > 0) setInput("gzBytesPerLine", rawBytes / compressedRows);
   if (sized.length > 0) {
     setInput(
       "rawBytesPerGzByte",

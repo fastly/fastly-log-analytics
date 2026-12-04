@@ -771,6 +771,18 @@ const base: EstimateMeasurements = {
 };
 
 describe("measureEstimate", () => {
+  it("uses the same files for compressed size and compression ratio when some lack decoded sizes", () => {
+    const measured = measureEstimate({
+      ...base,
+      files: [
+        { timestamp: 0, status: "converted", raw_size: 100, raw_bytes: 1000, rows: 10 },
+        { timestamp: 0, status: "converted", raw_size: 4000, rows: 10 },
+      ],
+    });
+    expect(measured.inputs.gzBytesPerLine).toBe(10);
+    expect(measured.inputs.rawBytesPerGzByte).toBe(10);
+  });
+
   it("measures the real compression ratio from decompressed and stored raw bytes", () => {
     const files = base.files.map((file) =>
       file.status === "failed" ? file : { ...file, raw_bytes: file.raw_size * 12 },

@@ -129,7 +129,9 @@ CREATE TABLE IF NOT EXISTS high_scale_source_objects (
     archive_manifest_id TEXT, owner_epoch BIGINT, malformed_rows BIGINT NOT NULL DEFAULT 0 CHECK (malformed_rows >= 0),
     accepted_rows BIGINT NOT NULL DEFAULT 0 CHECK (accepted_rows >= 0), last_error TEXT,
     discovered_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(), UNIQUE (service_id, object_key)
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    decoded_bytes BIGINT CHECK (decoded_bytes >= 0),
+    UNIQUE (service_id, object_key)
 );
 -- Catalog-guarded like high_scale_archive_manifests below: unguarded ALTER/CREATE INDEX locks the table even as a no-op and deadlocks against _CONCURRENT_BILLING_INDEXES builds.
 DO $$
@@ -139,6 +141,12 @@ BEGIN
           AND attname = 'last_error' AND NOT attisdropped
     ) THEN
         ALTER TABLE high_scale_source_objects ADD COLUMN IF NOT EXISTS last_error TEXT;
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_attribute WHERE attrelid = 'high_scale_source_objects'::regclass
+          AND attname = 'decoded_bytes' AND NOT attisdropped
+    ) THEN
+        ALTER TABLE high_scale_source_objects ADD COLUMN IF NOT EXISTS decoded_bytes BIGINT;
     END IF;
     IF NOT EXISTS (
         SELECT 1 FROM pg_constraint
@@ -1293,9 +1301,16 @@ class PostgresControlPlane:
             )
 
     def record_source_counts(
-        self, service_id: str, object_key: str, *, accepted_rows: int, malformed_rows: int, expected_owner_epoch: int
+        self,
+        service_id: str,
+        object_key: str,
+        *,
+        accepted_rows: int,
+        malformed_rows: int,
+        expected_owner_epoch: int,
+        decoded_bytes: int | None = None,
     ) -> None:
-        if min(accepted_rows, malformed_rows) < 0:
+        if min(accepted_rows, malformed_rows) < 0 or (decoded_bytes is not None and decoded_bytes < 0):
             raise ValueError("ledger counts must be non-negative")
         with self.transaction() as connection:
             self._fenced_owner(connection, service_id, expected_owner_epoch=expected_owner_epoch)
@@ -1303,24 +1318,25 @@ class PostgresControlPlane:
             if source.status != "claimed" or source.owner_epoch != expected_owner_epoch:
                 raise RuntimeError(f"stale or missing claim for {object_key}")
             connection.execute(
-                "UPDATE high_scale_source_objects SET accepted_rows=%s, malformed_rows=%s, "
+                "UPDATE high_scale_source_objects SET accepted_rows=%s, malformed_rows=%s, decoded_bytes=%s, "
                 "updated_at=clock_timestamp() WHERE object_id=%s AND status='claimed' AND owner_epoch=%s",
-                (accepted_rows, malformed_rows, source.object_id, expected_owner_epoch),
+                (accepted_rows, malformed_rows, decoded_bytes, source.object_id, expected_owner_epoch),
             )
 
     def record_source_counts_batch(
         self,
         service_id: str,
-        counts: Sequence[tuple[str, int, int]],
+        counts: Sequence[tuple[str, int, int] | tuple[str, int, int, int]],
         *,
         expected_owner_epoch: int,
     ) -> None:
         if not counts:
             return
-        for _, accepted_rows, malformed_rows in counts:
-            if min(accepted_rows, malformed_rows) < 0:
+        normalized = [(entry[0], entry[1], entry[2], entry[3] if len(entry) == 4 else None) for entry in counts]
+        for _, accepted_rows, malformed_rows, decoded_bytes in normalized:
+            if min(accepted_rows, malformed_rows) < 0 or (decoded_bytes is not None and decoded_bytes < 0):
                 raise ValueError("ledger counts must be non-negative")
-        object_keys = [key for key, _, _ in counts]
+        object_keys = [key for key, _, _, _ in normalized]
         with self.transaction() as connection:
             self._fenced_owner(connection, service_id, expected_owner_epoch=expected_owner_epoch)
             rows = connection.execute(
@@ -1328,19 +1344,20 @@ class PostgresControlPlane:
                 (service_id, object_keys),
             ).fetchall()
             by_key = {rec.object_key: rec for rec in (_source_from_row(r) for r in rows)}
-            for object_key, _, _ in counts:
+            for object_key, _, _, _ in normalized:
                 source = by_key.get(object_key)
                 if source is None or source.status != "claimed" or source.owner_epoch != expected_owner_epoch:
                     raise RuntimeError(f"stale or missing claim for {object_key}")
-            placeholders = ", ".join(["(%s, %s::bigint, %s::bigint)"] * len(counts))
+            placeholders = ", ".join(["(%s, %s::bigint, %s::bigint, %s::bigint)"] * len(normalized))
             params: list[Any] = []
-            for object_key, accepted_rows, malformed_rows in counts:
-                params.extend((by_key[object_key].object_id, accepted_rows, malformed_rows))
+            for object_key, accepted_rows, malformed_rows, decoded_bytes in normalized:
+                params.extend((by_key[object_key].object_id, accepted_rows, malformed_rows, decoded_bytes))
             params.append(expected_owner_epoch)
             connection.execute(
                 "UPDATE high_scale_source_objects AS o "
-                "SET accepted_rows = v.accepted_rows, malformed_rows = v.malformed_rows, updated_at = clock_timestamp() "
-                f"FROM (VALUES {placeholders}) AS v(object_id, accepted_rows, malformed_rows) "
+                "SET accepted_rows = v.accepted_rows, malformed_rows = v.malformed_rows, "
+                "decoded_bytes = v.decoded_bytes, updated_at = clock_timestamp() "
+                f"FROM (VALUES {placeholders}) AS v(object_id, accepted_rows, malformed_rows, decoded_bytes) "
                 "WHERE o.object_id = v.object_id AND o.status = 'claimed' AND o.owner_epoch = %s",
                 tuple(params),
             )
@@ -2350,6 +2367,20 @@ class PostgresControlPlane:
                 (sorted(RUM_SOURCE_DOMAINS), service_id, start, end),
             ).fetchone()
         return {"files": int(row[0]), "bytes": int(row[1]), "rum_bytes": int(row[2])}
+
+    def request_log_size_sample(self, service_id: str) -> tuple[int, int, int] | None:
+        _require_text(service_id, "service_id")
+        with self.transaction(read_only=True) as connection:
+            row = connection.execute(
+                "SELECT sum(decoded_bytes), sum(size_bytes), sum(accepted_rows) FROM ("
+                "SELECT decoded_bytes, size_bytes, accepted_rows, malformed_rows FROM high_scale_source_objects "
+                "WHERE service_id=%s AND domain='request' AND discovered_at >= clock_timestamp() - interval '7 days' "
+                "AND status NOT IN ('discovered', 'claimed', 'source_missing') "
+                "ORDER BY discovered_at DESC LIMIT %s) AS sample "
+                "WHERE decoded_bytes > 0 AND size_bytes > 0 AND accepted_rows > 0 AND malformed_rows=0",
+                (service_id, REQUEST_FLUSH_SAMPLE_OBJECTS),
+            ).fetchone()
+        return None if row[0] is None else (int(row[0]), int(row[1]), int(row[2]))
 
     def request_files_per_flush(
         self, service_id: str, recent_objects: int = REQUEST_FLUSH_SAMPLE_OBJECTS

@@ -25,12 +25,6 @@ export const BILLING_ZONE_RATES: Record<BillingZone, number> = {
   Global: 0.18,
 }
 
-export const BILLING_ZONE_DESCRIPTIONS: Record<BillingZone, string> = {
-  MBZ100: 'This zone includes North America, Hawaii and European POPs only. They have the lowest egress charges ($0.08/GB).',
-  MBZ200: 'All Fastly POPs except Africa, India, and South Korea where egress charges are highest ($0.12/GB standard default).',
-  Global: "All POPs throughout Fastly's entire global network ($0.18/GB).",
-}
-
 // Measured on a High-Scale deployment (2026-10-27, 165k request and 90k RUM archive artifacts, R^2
 // 0.92-0.97): a request artifact is about 32.8 KB fixed plus 419 bytes per row, a RUM artifact about 22.5 KB fixed
 // plus 350 bytes per row. The worker deletes artifacts one day after the service's retention window (data retention
@@ -59,6 +53,8 @@ export interface CalcState {
   rumBeaconsDay: number
   logPeriod: number
   bytesPerLine: number
+  rawCompressionRatio: number
+  logSizeMeasured: boolean
   logNodes: number
   userEditedNodes: boolean
   logsChecksPerDay: number
@@ -103,7 +99,6 @@ export type ScorerPrefill =
 
 export type CalcAction =
   | { type: 'SET'; key: keyof CalcState; value: number | boolean | BillingZone }
-  | { type: 'SET_ZONE'; zone: BillingZone }
   | { type: 'PREFILL'; prefill: PrefillResponse }
   | { type: 'SCORER'; scorer: ScorerPrefill }
   | { type: 'AUTO_NODES' }
@@ -111,6 +106,7 @@ export type CalcAction =
 export const DEFAULTS: CalcState = {
   reqDay: 1_000_000, sampleRate: SERVICE_DEFAULTS.sampleRatePercent, edgeOnly: true, edgeReqDay: 800_000, edgeReqRatio: 0.8, rumBeaconsDay: 0,
   logPeriod: SERVICE_DEFAULTS.logPeriodSeconds, bytesPerLine: 1320,
+  rawCompressionRatio: RAW_LOG_COMPRESSION_RATIO, logSizeMeasured: false,
   logNodes: 1, userEditedNodes: false,
   logsChecksPerDay: 2,
   cdnEnabled: true, retentionDays: SERVICE_DEFAULTS.logRetentionDays, rumRetentionDays: SERVICE_DEFAULTS.rumRetentionDays,
@@ -186,25 +182,15 @@ export function reducer(state: CalcState, action: CalcAction): CalcState {
         next.logNodes = suggestNodes(effectiveReq)
       }
       if (action.key === 'logNodes') next.userEditedNodes = true
-      if (action.key === 'billingZone') {
-        const zone = action.value as BillingZone
-        if (BILLING_ZONE_RATES[zone] !== undefined) next.rateEgress = BILLING_ZONE_RATES[zone]
-      }
       return next
     }
-    case 'SET_ZONE':
-      return {
-        ...state,
-        editedFields: [...new Set([...state.editedFields, 'billingZone', 'rateEgress'])],
-        billingZone: action.zone,
-        rateEgress: BILLING_ZONE_RATES[action.zone] ?? state.rateEgress,
-      }
     case 'PREFILL': {
       const p = action.prefill
       const req = p.requests_per_day ?? state.reqDay
       const edgeReq = p.edge_requests_per_day ?? state.edgeReqDay
       const lp = p.log_period_seconds ?? state.logPeriod
       const edgeOnly = p.edge_only ?? state.edgeOnly
+      const hasMeasuredSize = (p.measured_bytes_per_line ?? 0) > 0 && (p.measured_compressed_bytes_per_line ?? 0) > 0
 
       const rawZone = p.billing_zone
       const resolvedZone: BillingZone =
@@ -219,7 +205,11 @@ export function reducer(state: CalcState, action: CalcAction): CalcState {
         reqDay: req,
         edgeReqDay: edgeReq,
         logPeriod: lp,
-        bytesPerLine: p.estimated_bytes_per_line != null ? Math.max(10, Math.round(p.estimated_bytes_per_line)) : DEFAULTS.bytesPerLine,
+        bytesPerLine: hasMeasuredSize
+          ? Math.max(1, Math.round(p.measured_bytes_per_line!))
+          : p.estimated_bytes_per_line != null ? Math.max(10, Math.round(p.estimated_bytes_per_line)) : DEFAULTS.bytesPerLine,
+        rawCompressionRatio: hasMeasuredSize ? p.measured_bytes_per_line! / p.measured_compressed_bytes_per_line! : RAW_LOG_COMPRESSION_RATIO,
+        logSizeMeasured: hasMeasuredSize,
         rumBeaconsDay: p.rum_beacons_per_day ?? state.rumBeaconsDay,
         ...(p.edge_only != null && { edgeOnly: p.edge_only }),
         ...(p.delete_after != null && { deleteLogs: p.delete_after }),
@@ -339,7 +329,7 @@ export function calculate(s: CalcState): CalcResults {
 
   const totalBytesPerDay = reqDayEffective * s.bytesPerLine
   const totalBytesPerMonth = totalBytesPerDay * 30
-  const totalGzBytesPerDay = totalBytesPerDay / RAW_LOG_COMPRESSION_RATIO
+  const totalGzBytesPerDay = totalBytesPerDay / s.rawCompressionRatio
   const totalGzBytesPerMonth = totalGzBytesPerDay * 30
 
   const ingestSeconds = Math.max(10, Math.floor(s.logPeriod / 2))

@@ -4,39 +4,50 @@ import { CloudCostCalculator } from '@/components/CostCalculator/CloudCostCalcul
 import { DEFAULT_COMPACTION, DEFAULT_INPUTS, DEFAULT_UNITS, LIST_PRICE_RATES, type UnitCosts } from '@/lib/cloud-engine/usage/estimate'
 
 import { CostCalculator } from '@/components/CostCalculator/CostCalculator'
-import { BillingZoneSelector, MinimumChargeNotice } from '@/components/CostCalculator/BillingNoticeComponents'
 
 vi.mock('next/navigation', () => ({
   useRouter: () => ({ push: vi.fn() }),
 }))
 
 describe('Cloud cost calculator', () => {
+  it.each([
+    ['Cloud', () => <CloudCostCalculator />],
+    ['High-Scale', () => <CostCalculator />],
+  ])('links to Admin instead of duplicating pricing and minimum billing settings in %s', (_edition, makeCalculator) => {
+    render(makeCalculator())
+    expect(screen.getByRole('link', { name: /update pricing in admin/i })).toHaveAttribute('href', expect.stringContaining('/admin'))
+    expect(screen.queryByText('Pricing')).not.toBeInTheDocument()
+    expect(screen.queryByText('Delivery Billing Zone')).not.toBeInTheDocument()
+    expect(screen.queryByText('Minimum Charge per Object')).not.toBeInTheDocument()
+    expect(screen.getByText('What generates operations')).toBeInTheDocument()
+  })
+
   it('uses the configured minimum billed days from the measured prefill', () => {
-    render(<CloudCostCalculator prefillData={{
+    const { rerender } = render(<CloudCostCalculator prefillData={{
       inputs: { ...DEFAULT_INPUTS, minBilledDays: 60 },
     }} />)
-    const notice = screen.getByText('Minimum Charge per Object').parentElement!
-    expect(notice).toHaveTextContent('60')
-    expect(screen.getByText('Billed footprint (60d min)')).toBeInTheDocument()
+    const storage = screen.getByText('Object Storage').closest('[data-estimate-line]')!
+    const before = storage.textContent
+    rerender(<CloudCostCalculator prefillData={{ inputs: { ...DEFAULT_INPUTS, minBilledDays: 30 } }} />)
+    expect(storage.textContent).not.toBe(before)
   })
 
   it('uses the configured minimum in the High-Scale footprint label', async () => {
     render(<CostCalculator prefillData={{ min_billed_days: 60 } as never} />)
-    expect(await screen.findByText('Billed footprint (60d min)')).toBeInTheDocument()
+    expect(await screen.findByText('Billed footprint')).toBeInTheDocument()
+    expect(screen.getByText(/minimum of 60 days/)).toBeInTheDocument()
   })
 
   it('renders the unified layout matching High-Scale plus Cloud platform rows', () => {
     render(<CloudCostCalculator />)
     expect(screen.getByText('Your Traffic & Config')).toBeInTheDocument()
-    expect(screen.getByText('Minimum Charge per Object')).toBeInTheDocument()
-    expect(screen.getByText('Pricing')).toBeInTheDocument()
+    expect(screen.queryByText('Minimum Charge per Object')).not.toBeInTheDocument()
+    expect(screen.queryByText('Pricing')).not.toBeInTheDocument()
     expect(screen.queryByText('Pricing (per 1,000 ops)')).not.toBeInTheDocument()
-    expect(screen.getByText('Delivery Billing Zone')).toBeInTheDocument()
+    expect(screen.queryByText('Delivery Billing Zone')).not.toBeInTheDocument()
     expect(screen.getByText('What generates operations')).toBeInTheDocument()
     expect(screen.getByText('Monthly Estimate Breakdown')).toBeInTheDocument()
     expect(screen.getByText('Volume Estimates')).toBeInTheDocument()
-    expect(screen.getByText('KV Store Class A ($/100,000 ops)').closest('div')!.parentElement).toHaveTextContent('0.65')
-    expect(screen.getByText('KV Store Class B ($/1M ops)').closest('div')!.parentElement).toHaveTextContent('0.55')
 
     expect(screen.getByText('Object Storage')).toBeInTheDocument()
     const storage = screen.getByText('Object Storage').closest('[data-estimate-line]') as HTMLElement
@@ -49,6 +60,20 @@ describe('Cloud cost calculator', () => {
     expect(screen.getByText('Compute (app + worker)')).toBeInTheDocument()
     expect(screen.getByText('KV Store')).toBeInTheDocument()
     expect(screen.getByText('Secret Store')).toBeInTheDocument()
+  })
+
+  it('breaks down object storage by data type and configured operation rates', () => {
+    render(<CloudCostCalculator prefillData={{
+      inputs: { ...DEFAULT_INPUTS, rumPageviewsPerDay: 20_000 },
+      rates: { ...LIST_PRICE_RATES, class_a_rate_per_1k: 0.003, class_b_rate_per_10k: 0.005 },
+      rumEnabled: true,
+    }} />)
+    const storage = screen.getByText('Object Storage').closest('[data-estimate-line]') as HTMLElement
+    expect(storage).toHaveTextContent(/Raw logs: .* GB-mo/)
+    expect(storage).toHaveTextContent(/Parquet: .* GB-mo/)
+    expect(storage).toHaveTextContent(/RUM: (?!0\.00)[\d.]+ GB-mo/)
+    expect(storage).toHaveTextContent(/A .* @ \$0\.003\/1k/)
+    expect(storage).toHaveTextContent(/B .* @ \$0\.0005\/1k/)
   })
 
   it('lets users edit the share of edge requests the session scorer sees', () => {
@@ -140,23 +165,48 @@ describe('Cloud cost calculator', () => {
     expect(screen.queryByText(/ClickHouse/)).not.toBeInTheDocument()
   })
 
-  it('updates egress cost when switching Delivery Billing Zone', () => {
-    render(<CloudCostCalculator prefillData={{
+  it('uses the configured delivery rate in the estimate', () => {
+    const data = {
       inputs: { ...DEFAULT_INPUTS, edgeOnly: true, requestsPerDay: 50_000_000, edgeRequestsPerDay: 50_000_000 },
-    }} />)
+    }
+    const { rerender } = render(<CloudCostCalculator prefillData={data} rates={{ cdn_egress_rate_per_gb: 0.08 }} />)
     const delivery = screen.getByText('CDN delivery').closest('[data-estimate-line]') as HTMLElement
     const before = delivery.textContent
-    fireEvent.click(screen.getByRole('button', { name: 'Global' }))
+    rerender(<CloudCostCalculator prefillData={data} rates={{ cdn_egress_rate_per_gb: 0.18 }} />)
     expect(delivery.textContent).not.toBe(before)
   })
 
-  it('ignores measured line size and compression overrides in favor of canonical defaults', () => {
+  it('uses measured compressed and uncompressed bytes per line', () => {
     render(<CloudCostCalculator prefillData={{
       inputs: { ...DEFAULT_INPUTS, gzBytesPerLine: 100, rawBytesPerGzByte: 12 },
       measuredInputs: { gzBytesPerLine: true, rawBytesPerGzByte: true },
     }} />)
     const field = screen.getByRole('spinbutton', { name: 'Average bytes per log line' })
-    expect(field).toHaveValue(Math.round(DEFAULT_INPUTS.gzBytesPerLine * DEFAULT_INPUTS.rawBytesPerGzByte))
+    expect(field).toHaveValue(1200)
+    expect(screen.getByText('Est. log line size (.zst compressed)').parentElement).toHaveTextContent('100 B')
+  })
+
+  it('keeps the estimated uncompressed size when only compressed bytes were measured', () => {
+    render(<CloudCostCalculator estimatedBytesPerLine={900} prefillData={{
+      inputs: { ...DEFAULT_INPUTS, gzBytesPerLine: 300 },
+      measuredInputs: { gzBytesPerLine: true },
+    }} />)
+    expect(screen.getByRole('spinbutton', { name: 'Average bytes per log line' })).toHaveValue(900)
+    expect(screen.getByText('Est. log line size (.zst compressed)').parentElement).toHaveTextContent('300 B')
+  })
+
+  it('preserves a user-edited line size when measurements refresh', () => {
+    const prefillData = {
+      inputs: { ...DEFAULT_INPUTS, gzBytesPerLine: 100, rawBytesPerGzByte: 12 },
+      measuredInputs: { gzBytesPerLine: true as const, rawBytesPerGzByte: true as const },
+    }
+    const { rerender } = render(<CloudCostCalculator prefillData={prefillData} />)
+    fireEvent.change(screen.getByRole('spinbutton', { name: 'Average bytes per log line' }), { target: { value: '800' } })
+    rerender(<CloudCostCalculator prefillData={{
+      ...prefillData,
+      inputs: { ...prefillData.inputs, gzBytesPerLine: 200 },
+    }} />)
+    expect(screen.getByRole('spinbutton', { name: 'Average bytes per log line' })).toHaveValue(800)
   })
 
   it('scales stored bytes with the uncompressed line size', () => {
@@ -213,58 +263,4 @@ describe('Cloud cost calculator', () => {
     expect(storage()).not.toBe(before)
   })
 
-  it('does not infer delivery pricing from the object storage region', () => {
-    render(<CloudCostCalculator prefillData={{
-      inputs: { ...DEFAULT_INPUTS, edgeOnly: true, requestsPerDay: 200_000, edgeRequestsPerDay: 200_000 },
-      fosRegion: 'us-east-1',
-    }} />)
-    expect(screen.queryByText('(auto: us-east-1)')).not.toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /MBZ200/ })).toHaveAttribute('aria-pressed', 'true')
-  })
-
-  it('keeps the default delivery rate for an APAC storage region', () => {
-    render(<CloudCostCalculator prefillData={{
-      inputs: { ...DEFAULT_INPUTS, edgeOnly: true, requestsPerDay: 200_000, edgeRequestsPerDay: 200_000 },
-      fosRegion: 'jp-central-1',
-    }} />)
-    expect(screen.queryByText('(auto: jp-central-1)')).not.toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /MBZ200/ })).toHaveAttribute('aria-pressed', 'true')
-  })
-
-  it('respects explicit Admin custom egress rate over fosRegion auto-derivation', () => {
-    render(<CloudCostCalculator prefillData={{
-      inputs: { ...DEFAULT_INPUTS, edgeOnly: true, requestsPerDay: 200_000, edgeRequestsPerDay: 200_000 },
-      rates: { ...LIST_PRICE_RATES, cdn_egress_rate_per_gb: 0.18 },
-      fosRegion: 'us-east-1',
-    }} />)
-    expect(screen.queryByText('(auto: us-east-1)')).not.toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /Global/ })).toHaveAttribute('aria-pressed', 'true')
-  })
-
-  it('preserves a configured egress rate even when it equals the list default', () => {
-    render(<CloudCostCalculator prefillData={{
-      inputs: { ...DEFAULT_INPUTS },
-      rates: { ...LIST_PRICE_RATES, cdn_egress_rate_per_gb: 0.12 },
-      fosRegion: 'us-east-1',
-    }} />)
-    expect(screen.queryByText('(auto: us-east-1)')).not.toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /MBZ200/ })).toHaveAttribute('aria-pressed', 'true')
-    expect(screen.getByText('CDN bandwidth ($/GB)').closest('div')!.parentElement).toHaveTextContent('0.12')
-  })
-
-  it('shares BillingZoneSelector and MinimumChargeNotice consistently between CostCalculator and CloudCostCalculator', () => {
-    expect(BillingZoneSelector).toBeDefined()
-    expect(MinimumChargeNotice).toBeDefined()
-    const { unmount } = render(<CostCalculator />)
-    expect(screen.getByText('Delivery Billing Zone')).toBeInTheDocument()
-    expect(screen.getByText('Minimum Charge per Object')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /MBZ200/ })).toHaveAttribute('aria-pressed', 'true')
-    fireEvent.click(screen.getByRole('button', { name: /Global/ }))
-    expect(screen.getByRole('button', { name: /Global/ })).toHaveAttribute('aria-pressed', 'true')
-    unmount()
-
-    render(<CloudCostCalculator />)
-    expect(screen.getByText('Delivery Billing Zone')).toBeInTheDocument()
-    expect(screen.getByText('Minimum Charge per Object')).toBeInTheDocument()
-  })
 })
