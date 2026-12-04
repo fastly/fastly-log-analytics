@@ -3447,6 +3447,8 @@ struct State {
     retire: BTreeMap<String, i64>,
     #[serde(default)]
     inventory: Option<super::catalog::bundles::Inventory>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    open_inventories: BTreeMap<i64, super::catalog::bundles::Inventory>,
     #[serde(default)]
     publication: Option<super::catalog::bundles::Coverage>,
     #[serde(default)]
@@ -3514,6 +3516,20 @@ struct Job<'j> {
 }
 
 impl<R: Runtime> Ctx<'_, '_, R> {
+    fn day_hour_head(
+        &self,
+        hour: i64,
+    ) -> Result<Option<Option<super::catalog::Reference>>, String> {
+        let Some(key) = self.catalog.days.get(&(hour - hour.rem_euclid(DAY_S))) else {
+            return Ok(Some(None));
+        };
+        if !self.room(3) {
+            return Ok(None);
+        }
+        let day = super::catalog::read_day(self.store, key)?;
+        Ok(Some(day.hours.get(&hour).cloned()))
+    }
+
     /// `closed` asks for every window of a closed hour, so an open-hour snapshot is retaken.
     fn catalog_windows(
         &mut self,
@@ -3521,37 +3537,74 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         hour: i64,
         closed: bool,
     ) -> Result<Option<Vec<String>>, String> {
-        if state
-            .inventory
-            .as_ref()
-            .is_none_or(|inventory| inventory.hour != hour || closed && !inventory.closed)
-        {
-            let current = if let Some(key) = self.catalog.days.get(&(hour - hour.rem_euclid(DAY_S)))
-            {
-                if !self.room(3) {
+        let inventory = if closed {
+            if state.inventory.as_ref().is_none_or(|inventory| {
+                inventory.hour != hour
+                    || inventory.reset_generation != self.catalog.reset_generation
+            }) {
+                state.inventory = state.open_inventories.remove(&hour).filter(|inventory| {
+                    inventory.reset_generation == self.catalog.reset_generation
+                });
+            }
+            let needs_init = state.inventory.is_none();
+            let needs_refresh = state
+                .inventory
+                .as_ref()
+                .is_some_and(|inventory| !inventory.closed);
+            if needs_init || needs_refresh {
+                let Some(head) = self.day_hour_head(hour)? else {
                     return Ok(None);
+                };
+                if needs_init {
+                    state.inventory = Some(super::catalog::bundles::Inventory::new(
+                        hour,
+                        self.catalog.reset_generation,
+                        self.catalog.generation,
+                        head,
+                        true,
+                    ));
+                } else if let Some(inventory) = state.inventory.as_mut() {
+                    inventory.refresh(self.catalog.generation, head, true);
                 }
-                let day = super::catalog::read_day(self.store, key)?;
-                day.hours.get(&hour).cloned()
-            } else {
-                None
-            };
-            state.inventory = Some(super::catalog::bundles::Inventory {
-                hour,
-                generation: self.catalog.generation,
-                current,
-                windows: BTreeSet::new(),
-                closed,
-                visited_blocks: BTreeSet::new(),
+            }
+            state
+                .inventory
+                .as_mut()
+                .ok_or("catalog_preparation_invalid")?
+        } else {
+            let needs_init = state.open_inventories.get(&hour).is_none_or(|inventory| {
+                inventory.reset_generation != self.catalog.reset_generation
             });
-        }
-        let inventory = state
-            .inventory
-            .as_mut()
-            .ok_or("catalog_preparation_invalid")?;
-        let before = inventory.visited_blocks.len();
-        let complete = super::catalog::bundles::collect(self.store, inventory, self.reserve + 2)?;
-        self.report.inventory_blocks += (inventory.visited_blocks.len() - before) as u32;
+            let needs_refresh = state.open_inventories.get(&hour).is_some_and(|inventory| {
+                inventory.current.is_none() && inventory.generation < self.catalog.generation
+            });
+            if needs_init || needs_refresh {
+                let Some(head) = self.day_hour_head(hour)? else {
+                    return Ok(None);
+                };
+                if needs_init {
+                    state.open_inventories.insert(
+                        hour,
+                        super::catalog::bundles::Inventory::new(
+                            hour,
+                            self.catalog.reset_generation,
+                            self.catalog.generation,
+                            head,
+                            false,
+                        ),
+                    );
+                } else if let Some(inventory) = state.open_inventories.get_mut(&hour) {
+                    inventory.refresh(self.catalog.generation, head, false);
+                }
+            }
+            state
+                .open_inventories
+                .get_mut(&hour)
+                .ok_or("catalog_preparation_invalid")?
+        };
+        let (complete, read_count) =
+            super::catalog::bundles::collect_counting(self.store, inventory, self.reserve + 2)?;
+        self.report.inventory_blocks += read_count;
         if !complete {
             return Ok(None);
         }
@@ -4158,7 +4211,6 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             state.catalog_hours.remove(&hour);
             state.dirty.insert(hour.div_euclid(DAY_S) * DAY_S);
             state.requeued.insert(hour, self.now);
-            state.revisit = Some(state.revisit.map_or(hour, |at| at.min(hour)));
         }
         let lost_days: Vec<i64> = state
             .days
@@ -4217,11 +4269,14 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 state.hours.remove(&hour);
                 state.dirty.insert(day);
             }
+            state.inventory = None;
+            state.open_inventories.remove(&hour);
             return Ok(Step::Done);
         }
         let key = hour_bundle_key(&self.bundles, hour, &windows);
         if had.as_deref() == Some(key.as_str()) {
             state.inventory = None;
+            state.open_inventories.remove(&hour);
             return Ok(Step::Done);
         }
         let coverage = (self.catalog.version == super::catalog::VERSION).then(|| {
@@ -4257,6 +4312,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 return Ok(Step::Pending);
             }
             state.inventory = None;
+            state.open_inventories.remove(&hour);
         }
         Ok(step)
     }
@@ -4323,9 +4379,6 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 settled,
             }),
         )?;
-        if matches!(step, Step::Done) {
-            state.inventory = None;
-        }
         Ok(step)
     }
 
@@ -4834,7 +4887,15 @@ pub fn bundle_datasets<R: Runtime>(
             return false;
         };
         let v = &rec.value;
-        v.get("inventory").is_some_and(|x| !x.is_null())
+        v.get("inventory")
+            .and_then(|x| x.get("current"))
+            .is_some_and(|x| !x.is_null())
+            || v.get("open_inventories")
+                .and_then(|x| x.as_object())
+                .is_some_and(|m| {
+                    m.values()
+                        .any(|inv| inv.get("current").is_some_and(|c| !c.is_null()))
+                })
             || v.get("publication").is_some_and(|x| !x.is_null())
             || v.get("revisit").is_some_and(|x| !x.is_null())
             || v.get("retire")
@@ -4982,6 +5043,16 @@ fn run<R: Runtime, A: Fold>(
     let mut published_catalog: Option<super::catalog::Head> = None;
     if let Some(publication) = state.publication.clone() {
         let publication = &publication;
+        let is_open_pub =
+            parse_name(&publication.file.key).is_some_and(|name| name.kind == NameKind::Open);
+        let clear_closed_inventory = |state: &mut State| {
+            if !is_open_pub {
+                state.inventory = None;
+                if publication.end - publication.start == HOUR_S {
+                    state.open_inventories.remove(&publication.start);
+                }
+            }
+        };
         match super::catalog::bundles::publish(store, publication, reserve + 1) {
             Ok(super::catalog::bundles::PublishOutcome::Published(committed)) => {
                 published_catalog = Some(committed);
@@ -4991,7 +5062,7 @@ fn run<R: Runtime, A: Fold>(
                     ctx.report.hours += 1;
                 }
                 state.publication = None;
-                state.inventory = None;
+                clear_closed_inventory(&mut state);
             }
             Ok(super::catalog::bundles::PublishOutcome::Superseded {
                 head: committed,
@@ -5009,7 +5080,7 @@ fn run<R: Runtime, A: Fold>(
                     .retire
                     .insert(publication.file.key.clone(), now + RETIRE_GRACE_S);
                 state.publication = None;
-                state.inventory = None;
+                clear_closed_inventory(&mut state);
             }
             Ok(super::catalog::bundles::PublishOutcome::Deferred) => {
                 ctx.report.more_pending = true;
@@ -5021,7 +5092,7 @@ fn run<R: Runtime, A: Fold>(
                     .retire
                     .insert(publication.file.key.clone(), now + RETIRE_GRACE_S);
                 state.publication = None;
-                state.inventory = None;
+                clear_closed_inventory(&mut state);
             }
             Err(error) => return Err(error),
         }
@@ -5150,6 +5221,54 @@ fn run<R: Runtime, A: Fold>(
             }
         }
         let revisit_from = (next - REVISIT_S).max(floor);
+        let lost_hours: Vec<i64> = state
+            .requeued
+            .keys()
+            .copied()
+            .filter(|hour| *hour >= revisit_from && *hour < next && !state.hours.contains_key(hour))
+            .collect();
+        for hour in lost_hours {
+            if stop_or_memory(ctx) {
+                ctx.report.more_pending = true;
+                return Ok(());
+            }
+            match ctx.hour::<A>(state, hour) {
+                Ok(Step::Done) => {}
+                Ok(Step::Pending) => {
+                    ctx.report.more_pending = true;
+                    return Ok(());
+                }
+                Err(error) => {
+                    ctx.report.errors.push(error);
+                    ctx.report.more_pending = true;
+                }
+            }
+        }
+        if let (Some(settled), false) = (settled, held) {
+            let mut open = next;
+            while open <= now {
+                if ctx.report.stopped.is_some() || ctx.report.bytes_written > 0 || ctx.memory_stop()
+                {
+                    if ctx.memory_stop() && ctx.report.stopped.is_none() {
+                        ctx.report.stopped = Some("heap");
+                    }
+                    ctx.report.more_pending = true;
+                    return Ok(());
+                }
+                match ctx.open_hour::<A>(state, open, settled) {
+                    Ok(Step::Done) => {}
+                    Ok(Step::Pending) => {
+                        ctx.report.more_pending = true;
+                        return Ok(());
+                    }
+                    Err(error) => {
+                        ctx.report.errors.push(error);
+                        ctx.report.more_pending = true;
+                    }
+                }
+                open += HOUR_S;
+            }
+        }
         if state.revisit.is_some() || now - state.revisited_at >= REVISIT_INTERVAL_S {
             let mut hour = state.revisit.unwrap_or(revisit_from).max(revisit_from);
             while hour < next {
@@ -5198,31 +5317,6 @@ fn run<R: Runtime, A: Fold>(
                 }
             }
         }
-        if let (Some(settled), false) = (settled, held) {
-            let mut open = next;
-            while open <= now {
-                if ctx.report.stopped.is_some() || ctx.report.bytes_written > 0 || ctx.memory_stop()
-                {
-                    if ctx.memory_stop() && ctx.report.stopped.is_none() {
-                        ctx.report.stopped = Some("heap");
-                        ctx.report.more_pending = true;
-                    }
-                    break;
-                }
-                match ctx.open_hour::<A>(state, open, settled) {
-                    Ok(Step::Done) => {}
-                    Ok(Step::Pending) => {
-                        ctx.report.more_pending = true;
-                        return Ok(());
-                    }
-                    Err(error) => {
-                        ctx.report.errors.push(error);
-                        ctx.report.more_pending = true;
-                    }
-                }
-                open += HOUR_S;
-            }
-        }
         Ok(())
     })();
     if let Err(error) = result {
@@ -5248,6 +5342,9 @@ fn run<R: Runtime, A: Fold>(
     state
         .open_bundles
         .retain(|h, _| *h >= keep_from || dirty.contains(&(h.div_euclid(DAY_S) * DAY_S)));
+    state
+        .open_inventories
+        .retain(|h, _| *h >= next && *h <= now + HOUR_S);
     state.days.retain(|d, _| *d >= keep_from);
     state.catalog_hours.retain(|h, _| *h >= keep_from);
     let report = &ctx.report;

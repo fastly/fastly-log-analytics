@@ -2309,4 +2309,118 @@ describe("projected dashboard summaries", () => {
     expect(largePlan.groups).toEqual([]);
     expect(largePlan.raw.map((f) => f.key)).toEqual([largeGroup.compactFile.key]);
   });
+
+  it("plans whole-day day_compacts with a matching day_bundle in planCoarsestFirst", () => {
+    const dayPrefix = "year=2026/month=12/day=03/";
+    const d0 = Date.UTC(2026, 11, 3, 0, 0, 0) / 1000;
+    const makeDayCompact = (startSec: number, endSec: number, sources: number, rows: number, id: number): ManifestFile => ({
+      key: `processed/request/${dayPrefix}compact=${startSec}-${endSec}-c${sources}-n${rows}-${id.toString(16).padStart(16, "0")}.parquet`,
+      start: iso(startSec),
+      end: iso(endSec),
+      size: 2_000_000,
+      rows,
+    });
+    const dc0 = makeDayCompact(d0, d0 + 5 * 3600, 5, 5_000, 1);
+    const dc1 = makeDayCompact(d0 + 5 * 3600 + 60, d0 + 10 * 3600 - 60, 5, 5_000, 2);
+    const dc2 = makeDayCompact(d0 + 10 * 3600, d0 + 23 * 3600, 13, 13_000, 3);
+    const dayBundle: ManifestFile = {
+      key: `processed/summary_bundle/request/${dayPrefix}day_bundle=c23-n23000-h0123456789abcdef.parquet`,
+      start: iso(d0),
+      end: iso(d0 + 86_400),
+      size: 500_000,
+      rows: 23_000,
+      kind: "day",
+      sources: 23,
+    };
+
+    const fullDay = planCoarsestFirst([dc0, dc1, dc2], [dayBundle], d0 * 1000, (d0 + 86_400) * 1000);
+    expect(fullDay.raw).toEqual([]);
+    expect(fullDay.summaries).toHaveLength(1);
+    expect(fullDay.summaries[0].file.key).toBe(dayBundle.key);
+    expect(fullDay.summaries[0].covers.map((f) => f.key)).toEqual([dc0.key, dc1.key, dc2.key]);
+
+    const clipped = planCoarsestFirst([dc0, dc1, dc2], [dayBundle], (d0 + 40 * 60) * 1000, (d0 + 86_400) * 1000);
+    expect(clipped.summaries).toEqual([]);
+    expect(clipped.raw.map((f) => f.key)).toEqual([dc0.key, dc1.key, dc2.key]);
+
+    const badRowsBundle: ManifestFile = {
+      ...dayBundle,
+      key: `processed/summary_bundle/request/${dayPrefix}day_bundle=c23-n23001-h0123456789abcdef.parquet`,
+      rows: 23_001,
+    };
+    const mismatched = planCoarsestFirst([dc0, dc1, dc2], [badRowsBundle], d0 * 1000, (d0 + 86_400) * 1000);
+    expect(mismatched.summaries).toEqual([]);
+    expect(mismatched.raw.map((f) => f.key)).toEqual([dc0.key, dc1.key, dc2.key]);
+  });
+
+  it("answers interior day_compacts on a rolling 24h range with hour_bundles without double-counting straddling hours", () => {
+    const dayPrefix = "year=2026/month=12/day=03/";
+    const d0 = Date.UTC(2026, 11, 3, 0, 0, 0) / 1000;
+    const fromMs = (d0 + 40 * 60) * 1000;
+    const toMs = (d0 + 86_400 + 40 * 60) * 1000;
+    const makeDayCompact = (startSec: number, endSec: number, sources: number, rows: number, id: number): ManifestFile => ({
+      key: `processed/request/${dayPrefix}compact=${startSec}-${endSec}-c${sources}-n${rows}-${id.toString(16).padStart(16, "0")}.parquet`,
+      start: iso(startSec),
+      end: iso(endSec),
+      size: 2_000_000,
+      rows,
+    });
+    const dc0 = makeDayCompact(d0, d0 + 5 * 3600, 5, 5_000, 1);
+    const dc1 = makeDayCompact(d0 + 5 * 3600 + 60, d0 + 10 * 3600 - 60, 5, 5_000, 2);
+    const dc2 = makeDayCompact(d0 + 10 * 3600, d0 + 23 * 3600, 13, 13_000, 3);
+    const dayBundle: ManifestFile = {
+      key: `processed/summary_bundle/request/${dayPrefix}day_bundle=c23-n23000-h0123456789abcdef.parquet`,
+      start: iso(d0),
+      end: iso(d0 + 86_400),
+      size: 500_000,
+      rows: 23_000,
+      kind: "day",
+      sources: 23,
+    };
+    const makeHourBundle = (h: number, rows = 1_000): ManifestFile => {
+      const hh = String(h).padStart(2, "0");
+      return {
+        key: `processed/summary_bundle/request/${dayPrefix}hour_bundle=${hh}-c30-n${rows}-h${hh.repeat(8)}.parquet`,
+        start: iso(d0 + h * 3600),
+        end: iso(d0 + (h + 1) * 3600),
+        size: 100_000,
+        rows,
+        kind: "hour",
+        sources: 30,
+      };
+    };
+    const hourBundles = Array.from({ length: 22 }, (_, i) => makeHourBundle(i + 1));
+
+    const filtered = planFilteredSummaries([dc0, dc1, dc2], [dayBundle, ...hourBundles], fromMs, toMs);
+    expect(filtered.raw.map((f) => f.key)).toEqual([dc0.key]);
+    const usedHours = filtered.groups.flat().map((u) => u.file.key).sort();
+    expect(usedHours).toEqual(hourBundles.slice(4).map((hb) => hb.key).sort());
+
+    const splitDc0 = makeDayCompact(d0, d0 + 5 * 3600 + 1800, 5, 5_000, 1);
+    const splitDc1 = makeDayCompact(d0 + 5 * 3600 + 1800, d0 + 10 * 3600, 5, 5_000, 2);
+    const splitFiltered = planFilteredSummaries(
+      [splitDc0, splitDc1, dc2],
+      [dayBundle, ...hourBundles],
+      fromMs,
+      toMs,
+    );
+    expect(splitFiltered.raw.map((f) => f.key)).toEqual([splitDc0.key, splitDc1.key]);
+    expect(splitFiltered.groups.flat().map((u) => u.file.key).sort()).toEqual(
+      hourBundles.slice(9).map((hb) => hb.key).sort(),
+    );
+
+    const mismatchedHourBundles = hourBundles.map((hb) =>
+      hb.key.includes("hour_bundle=07-") ? makeHourBundle(7, 999) : hb,
+    );
+    const mismatchFiltered = planFilteredSummaries(
+      [dc0, dc1, dc2],
+      [dayBundle, ...mismatchedHourBundles],
+      fromMs,
+      toMs,
+    );
+    expect(mismatchFiltered.raw.map((f) => f.key)).toEqual([dc0.key, dc1.key]);
+    expect(mismatchFiltered.groups.flat().map((u) => u.file.key).sort()).toEqual(
+      hourBundles.slice(9).map((hb) => hb.key).sort(),
+    );
+  });
 });

@@ -1858,3 +1858,143 @@ fn bundle_datasets_flags_more_pending_and_rotates_idle_leaders_when_calls_run_ou
         "rotating idle leaders must let closed Request hour bundle complete"
     );
 }
+
+#[test]
+fn open_hour_runs_before_revisit_and_dirty_days_without_rewalking_catalog() {
+    let fake = Fake::default();
+    let svc = service_with_period(LIVE_PERIOD_S);
+    let bodies = bodies();
+    let prev_day = BASE - BASE.rem_euclid(86_400) - 86_400;
+    let closed_a = BASE;
+    let closed_b = BASE + HOUR;
+    let open_hour = BASE + 2 * HOUR;
+
+    commit_minute(&fake, &svc, prev_day, &bodies);
+    commit_minute(&fake, &svc, closed_a, &bodies);
+    commit_minute(&fake, &svc, closed_b, &bodies);
+    fake.now.set(open_hour + 30 * 60);
+    let mut wm = fake.kv.borrow()[ingest::WATERMARK_KEY].1.clone();
+    wm["key"] = raw_key(open_hour + 12 * 60).into();
+    fake.kv
+        .borrow_mut()
+        .insert(ingest::WATERMARK_KEY.into(), (4, wm));
+    for _ in 0..20 {
+        let _ = run(&fake, &svc);
+        let head = catalog_head(&fake);
+        if head.hour_bundles.contains_key(&prev_day)
+            && head.hour_bundles.contains_key(&closed_a)
+            && head.hour_bundles.contains_key(&closed_b)
+        {
+            break;
+        }
+    }
+    assert!(catalog_head(&fake).hour_bundles.contains_key(&closed_b));
+
+    // Re-arm revisit and dirty day rebuilds so background work competes directly with open_hour.
+    let (gen, mut state_val) = fake.kv.borrow()[bundle::STATE_KEY].clone();
+    state_val["revisited_at"] = json!(0);
+    state_val["revisit"] = json!(null);
+    state_val["dirty"] = json!([prev_day]);
+    fake.kv
+        .borrow_mut()
+        .insert(bundle::STATE_KEY.into(), (gen, state_val));
+
+    // Commit 5 minutes (15 settled windows across 5 catalog blocks) into the open hour.
+    for m in 0..5 {
+        commit_minute(&fake, &svc, open_hour + m * 60, &bodies);
+    }
+    let mut wm2 = fake.kv.borrow()[ingest::WATERMARK_KEY].1.clone();
+    wm2["key"] = raw_key(open_hour + 25 * 60).into();
+    let wm_gen = fake.kv.borrow()[ingest::WATERMARK_KEY].0 + 1;
+    fake.kv
+        .borrow_mut()
+        .insert(ingest::WATERMARK_KEY.into(), (wm_gen, wm2));
+
+    // Execution 1 must build open_bundle BEFORE revisit and the dirty prev_day rebuild; Execution 2
+    // then publishes that open_bundle into the catalog head.
+    let first = run(&fake, &svc);
+    assert!(
+        first.bytes_written > 0,
+        "expected Execution 1 to build open_bundle: {first:?}"
+    );
+    {
+        let state_after_build = &fake.kv.borrow()[bundle::STATE_KEY].1;
+        assert_eq!(
+            state_after_build["publication"]["start"].as_i64(),
+            Some(open_hour),
+            "open_hour must build before revisit and dirty days: {}",
+            state_after_build
+        );
+        assert!(
+            state_after_build["dirty"]
+                .as_array()
+                .is_some_and(|dirty| dirty.contains(&json!(prev_day))),
+            "dirty day bundle ran ahead of open_hour"
+        );
+        assert_eq!(
+            state_after_build["revisited_at"].as_i64(),
+            Some(0),
+            "revisit ran ahead of open_hour"
+        );
+    }
+    let _ = run(&fake, &svc);
+    let head_after_open = catalog_head(&fake);
+    assert!(
+        head_after_open.open_bundles.contains_key(&open_hour),
+        "open_hour must publish into catalog head: {head_after_open:?}"
+    );
+
+    // Clear competing background work and commit 3 more minutes (3 new blocks) in the open hour;
+    // refreshing the open-hour inventory must read only those new blocks, not all 8.
+    let (gen2, mut state_val2) = fake.kv.borrow()[bundle::STATE_KEY].clone();
+    state_val2["revisited_at"] = json!(fake.now.get());
+    state_val2["revisit"] = json!(null);
+    state_val2["dirty"] = json!([]);
+    fake.kv
+        .borrow_mut()
+        .insert(bundle::STATE_KEY.into(), (gen2, state_val2));
+
+    for m in 5..8 {
+        commit_minute(&fake, &svc, open_hour + m * 60, &bodies);
+    }
+    let mut wm3 = fake.kv.borrow()[ingest::WATERMARK_KEY].1.clone();
+    wm3["key"] = raw_key(open_hour + 28 * 60).into();
+    let wm_gen3 = fake.kv.borrow()[ingest::WATERMARK_KEY].0 + 1;
+    fake.kv
+        .borrow_mut()
+        .insert(ingest::WATERMARK_KEY.into(), (wm_gen3, wm3));
+
+    let incremental = run(&fake, &svc);
+    assert!(
+        incremental.inventory_blocks <= 4,
+        "expected incremental open_hour catalog walk (<= 4 blocks), walked {}",
+        incremental.inventory_blocks
+    );
+}
+
+#[test]
+fn rollover_second_open_hour_flags_more_pending_when_first_writes() {
+    let fake = Fake::default();
+    let svc = service();
+    rum_hour(&fake, BASE, 8);
+    rum_hour(&fake, BASE + HOUR, 8);
+    // BASE is still inside CLOSE_SLACK_S (300s after BASE + HOUR ended), so both BASE and BASE + HOUR are open.
+    fake.now.set(BASE + HOUR + 300);
+    watermark(&fake, BASE + HOUR + 300);
+    fake.kv.borrow_mut().insert(
+        bundle::RUM_STATE_KEY.into(),
+        (1, json!({ "next_hour": BASE })),
+    );
+
+    fake.new_execution();
+    let first = bundle::rum_summary_bundle(&store(&fake, &svc), "ck", RESERVE).unwrap();
+    assert!(first.errors.is_empty(), "{:?}", first.errors);
+    assert!(
+        first.bytes_written > 0,
+        "first open hour should write open_bundle"
+    );
+    assert!(
+        first.more_pending,
+        "deferring the second open hour on bytes_written must set more_pending: {first:?}"
+    );
+}

@@ -1032,6 +1032,59 @@ describe("runDashboard", () => {
     expect(answer).toEqual(wholeAnswer);
   });
 
+  it("does not prefetch an edge-straddling multi-row-group file whole into OPFS when range reads are available", async () => {
+    rangedReadsOnly();
+    const n = 1200;
+    const at = (i: number) => T0 + Math.floor(i / 200) * 600_000 + (i % 200) * 3000;
+    let seed = 7;
+    const hex = () => Array.from({ length: 16 }, () => {
+      seed = (seed * 1103515245 + 12345) % 2147483648;
+      return seed.toString(16).padStart(8, "0");
+    }).join("");
+    const hour = parquetWriteBuffer({
+      codec: "SNAPPY",
+      rowGroupSize: 200,
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: n }, (_, i) => new Date(at(i))) },
+        { name: "status", type: "INT32", data: Array.from({ length: n }, (_, i) => (i % 7 === 3 ? 503 : 200)) },
+        { name: "cache", type: "STRING", data: Array.from({ length: n }, (_, i) => (i % 7 < 4 ? "HIT" : "MISS")) },
+        { name: "resp_bytes", type: "INT64", data: Array.from({ length: n }, (_, i) => BigInt(100 + (i % 7))) },
+        { name: "edge", type: "BOOLEAN", data: Array.from({ length: n }, (_, i) => i % 3 !== 0) },
+        { name: "url", type: "STRING", data: Array.from({ length: n }, hex) },
+      ],
+    });
+    const page = {
+      files: [{ ...manifestEntry("hour", "2026-10-29T10:00:00Z", "2026-10-29T11:00:00Z", n), size: hour.byteLength }],
+      next_cursor: null,
+      complete: true,
+    };
+    const source = fixtureSource([page], { hour });
+    const fetchFile = vi.spyOn(source, "fetchFile");
+    const persistFile = vi.fn(async () => ({ downloaded: true }));
+    const ranges: [number, number][] = [];
+    const result = await runDashboard(
+      {
+        ...source,
+        openParquet: async (file) => ({
+          kind: "http" as const,
+          url: `https://flp.example/api/file/${file.key}`,
+          cached: false,
+        }),
+        hasPersistentFile: async () => false,
+        persistFile,
+        fetchRange: async (_file: { key: string }, start: number, end: number) => {
+          ranges.push([start, end]);
+          return hour.slice(start, end);
+        },
+      },
+      { from: "2026-10-29T10:53:30Z", to: "2026-10-29T11:30:00Z", concurrency: 1 },
+    );
+    expect(result.totalRequests).toBe(130);
+    expect(persistFile).not.toHaveBeenCalled();
+    expect(fetchFile).not.toHaveBeenCalled();
+    expect(ranges.reduce((sum, [start, end]) => sum + end - start, 0)).toBeLessThan(hour.byteLength / 2);
+  });
+
   it("starts the range-edge compact's read before the newer files", async () => {
     rangedReadsOnly();
     const n = 600;

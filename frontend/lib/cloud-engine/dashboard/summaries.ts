@@ -270,6 +270,18 @@ const RAW_WINDOW =
   /(?:^|\/)processed\/request\/(year=\d+\/month=\d+\/day=\d+\/)hour=(\d{2})\/window=(\d+-\d+-[^/]*-n(\d+))\.parquet$/;
 const RAW_COMPACT =
   /(?:^|\/)processed\/request\/(year=\d+\/month=\d+\/day=\d+\/)hour=(\d{2})\/(?:catalog1\/[0-9a-f]{64}\/)?compact=(\d+-\d+-c(\d+)-n(\d+)(?:-[0-9a-f]+)?)\.parquet$/;
+const RAW_DAY_COMPACT =
+  /(?:^|\/)processed\/request\/(year=\d+\/month=\d+\/day=\d+\/)(?:catalog1\/[0-9a-f]{64}\/)?compact=(\d+-\d+-c(\d+)-n(\d+)(?:-[0-9a-f]+)?)\.parquet$/;
+const HOUR_MS = 3_600_000;
+
+function utcHourKey(ms: number): string {
+  const d = new Date(ms);
+  const y = d.getUTCFullYear();
+  const m = String(d.getUTCMonth() + 1).padStart(2, "0");
+  const day = String(d.getUTCDate()).padStart(2, "0");
+  const hh = String(d.getUTCHours()).padStart(2, "0");
+  return `year=${y}/month=${m}/day=${day}/hour=${hh}/`;
+}
 const WINDOW_SUMMARY =
   /(?:^|\/)processed\/summary\/request\/(year=\d+\/month=\d+\/day=\d+\/hour=\d{2}\/)summary=([^/]+)\.parquet$/;
 const HOUR_BUNDLE =
@@ -313,12 +325,59 @@ export function planSummaries(
   const rawIds = new Map<string, string>();
   const partialHours = new Set<string>();
   const partialDays = new Set<string>();
+  const dayCompactHours = new Set<string>();
+  const interiorDayCompacts: {
+    id: string;
+    file: ManifestFile;
+    day: string;
+    rows: number;
+    sources: number;
+    startMs: number;
+    endMs: number;
+  }[] = [];
   // Earliest start of an hour's raw files outside the range: an open bundle
   // ending at or before it cannot hold their rows.
   const outsideFrom = new Map<string, number>();
   for (const file of rawFiles) {
     const windowMatch = RAW_WINDOW.exec(file.key);
     const compactMatch = windowMatch ? null : RAW_COMPACT.exec(file.key);
+    const dayCompactMatch =
+      windowMatch || compactMatch ? null : RAW_DAY_COMPACT.exec(file.key);
+    if (dayCompactMatch) {
+      const day = dayCompactMatch[1];
+      const startMs = Date.parse(file.start);
+      const endMs = Date.parse(file.end);
+      if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {
+        partialDays.add(day);
+        for (let h = 0; h < 24; h++) {
+          const hk = `${day}hour=${String(h).padStart(2, "0")}/`;
+          partialHours.add(hk);
+          dayCompactHours.add(hk);
+        }
+        continue;
+      }
+      for (let hMs = Math.floor(startMs / HOUR_MS) * HOUR_MS; hMs < endMs; hMs += HOUR_MS) {
+        const hk = utcHourKey(hMs);
+        partialHours.add(hk);
+        dayCompactHours.add(hk);
+      }
+      if (startMs < fromMs || endMs > toMs) {
+        partialDays.add(day);
+        continue;
+      }
+      const id = `${day}compact=${dayCompactMatch[2]}`;
+      rawIds.set(file.key, id);
+      interiorDayCompacts.push({
+        id,
+        file,
+        day,
+        rows: Number(dayCompactMatch[4]),
+        sources: Number(dayCompactMatch[3]),
+        startMs,
+        endMs,
+      });
+      continue;
+    }
     if (!windowMatch && !compactMatch) continue;
     const day = (windowMatch ?? compactMatch)![1];
     const hour = (windowMatch ?? compactMatch)![2];
@@ -389,6 +448,7 @@ export function planSummaries(
     byKind(WINDOW_SUMMARY).map(({ match }) => `${match[1]}${match[2]}`),
   );
   for (const { file, match } of openBundles) {
+    if (dayCompactHours.has(`${match[1]}hour=${match[2]}/`)) continue;
     const endMs = Number(match[3]);
     const windows = unclaimed(
       (w) =>
@@ -433,6 +493,7 @@ export function planSummaries(
     }
   }
   for (const { file, match } of byKind(HOUR_BUNDLE)) {
+    if (dayCompactHours.has(`${match[1]}hour=${match[2]}/`)) continue;
     const windows = unclaimed((w) => w.day === match[1] && w.hour === match[2]);
     if (windows.length === 0) continue;
     const list = windows.map(([, w]) => w);
@@ -448,7 +509,48 @@ export function planSummaries(
   }
   for (const { file, match } of byKind(DAY_BUNDLE)) {
     const windows = unclaimed((w) => w.day === match[1]);
-    if (windows.length === 0) continue;
+    const dayCompacts = interiorDayCompacts.filter(
+      (dc) => dc.day === match[1] && !claimed.has(dc.id),
+    );
+    if (windows.length === 0 && dayCompacts.length === 0) continue;
+    if (dayCompacts.length > 0) {
+      const bundleStart = Date.parse(file.start);
+      const bundleEnd = Date.parse(file.end);
+      const dayAlreadyClaimed =
+        [...interior].some(([id, w]) => w.day === match[1] && claimed.has(id)) ||
+        interiorDayCompacts.some((dc) => dc.day === match[1] && claimed.has(dc.id));
+      if (
+        partialDays.has(match[1]) ||
+        dayAlreadyClaimed ||
+        bundleStart < fromMs ||
+        bundleEnd > toMs
+      ) {
+        continue;
+      }
+      const totalRows =
+        windows.reduce((sum, [, w]) => sum + w.rows, 0) +
+        dayCompacts.reduce((sum, dc) => sum + dc.rows, 0);
+      const touchedHours = new Set<string>();
+      for (const [, w] of windows) touchedHours.add(`${w.day}hour=${w.hour}/`);
+      for (const dc of dayCompacts) {
+        for (let hMs = Math.floor(dc.startMs / HOUR_MS) * HOUR_MS; hMs < dc.endMs; hMs += HOUR_MS) {
+          touchedHours.add(utcHourKey(hMs));
+        }
+      }
+      if (
+        Number(match[3]) >= 1 &&
+        Number(match[3]) <= touchedHours.size &&
+        totalRows === Number(match[4])
+      ) {
+        for (const [id] of windows) claimed.add(id);
+        for (const dc of dayCompacts) claimed.add(dc.id);
+        summaries.push({
+          file,
+          covers: [...windows.map(([, w]) => w.file), ...dayCompacts.map((dc) => dc.file)],
+        });
+      }
+      continue;
+    }
     const hours = new Map<string, RawWindow[]>();
     for (const [, w] of windows) {
       hours.set(w.hour, [...(hours.get(w.hour) ?? []), w]);
@@ -533,9 +635,40 @@ export function planCompactsFromWindows(
     rows: number;
     endMs: number;
   };
+  type HourBundleEntry = {
+    file: ManifestFile;
+    sources: number;
+    rows: number;
+    startMs: number;
+    endMs: number;
+    used: boolean;
+  };
   const windowsByHour = new Map<string, Map<string, Window>>();
   const openByHour = new Map<string, OpenBundle>();
+  const hourBundlesByHour = new Map<string, HourBundleEntry>();
   for (const file of summaryFiles) {
+    const hourMatch = HOUR_BUNDLE.exec(file.key);
+    if (hourMatch) {
+      const hourKey = `${hourMatch[1]}hour=${hourMatch[2]}/`;
+      const sources = Number(hourMatch[4]);
+      const rows = Number(hourMatch[5]);
+      const prev = hourBundlesByHour.get(hourKey);
+      if (
+        !prev ||
+        sources > prev.sources ||
+        (sources === prev.sources && (rows > prev.rows || (rows === prev.rows && file.key >= prev.file.key)))
+      ) {
+        hourBundlesByHour.set(hourKey, {
+          file,
+          sources,
+          rows,
+          startMs: Date.parse(file.start),
+          endMs: Date.parse(file.end),
+          used: false,
+        });
+      }
+      continue;
+    }
     const openMatch = OPEN_BUNDLE.exec(file.key);
     if (openMatch) {
       const hourKey = `${openMatch[1]}hour=${openMatch[2]}/`;
@@ -578,6 +711,7 @@ export function planCompactsFromWindows(
     }
     return index;
   };
+  const daysWithDayCompacts = new Set<string>();
   const otherRawByHour = new Map<string, { startMs: number; endMs: number }[]>();
   const merged = new Map<
     string,
@@ -588,6 +722,27 @@ export function planCompactsFromWindows(
   for (const file of rawFiles) {
     const compact = RAW_COMPACT.exec(file.key);
     const rawWin = compact ? null : RAW_WINDOW.exec(file.key);
+    const dayCompact = compact || rawWin ? null : RAW_DAY_COMPACT.exec(file.key);
+    if (dayCompact) {
+      const day = dayCompact[1];
+      daysWithDayCompacts.add(day);
+      const startMs = Date.parse(file.start);
+      const endMs = Date.parse(file.end);
+      if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {
+        for (let h = 0; h < 24; h++) {
+          const hk = `${day}hour=${String(h).padStart(2, "0")}/`;
+          partialHours.add(hk);
+          otherRawByHour.set(hk, [...(otherRawByHour.get(hk) ?? []), { startMs: NaN, endMs: NaN }]);
+        }
+      } else {
+        for (let hMs = Math.floor(startMs / HOUR_MS) * HOUR_MS; hMs < endMs; hMs += HOUR_MS) {
+          const hk = utcHourKey(hMs);
+          partialHours.add(hk);
+          otherRawByHour.set(hk, [...(otherRawByHour.get(hk) ?? []), { startMs, endMs }]);
+        }
+      }
+      continue;
+    }
     const match = compact ?? rawWin;
     if (!match) continue;
     const hourKey = `${match[1]}hour=${match[2]}/`;
@@ -823,6 +978,129 @@ export function planCompactsFromWindows(
       for (const c of compacts) claimed.add(c.file.key);
     }
   }
+  for (const day of daysWithDayCompacts) {
+    type DayRawItem = {
+      file: ManifestFile;
+      hourStartMs: number;
+      hourEndMs: number;
+      rows: number;
+      sources: number;
+      isDayCompact: boolean;
+    };
+    const items: DayRawItem[] = [];
+    const blockedSpans: { hourStartMs: number; hourEndMs: number }[] = [];
+    let invalidDay = false;
+    for (const file of rawFiles) {
+      const compact = RAW_COMPACT.exec(file.key);
+      const rawWin = compact ? null : RAW_WINDOW.exec(file.key);
+      const dayCompact = compact || rawWin ? null : RAW_DAY_COMPACT.exec(file.key);
+      const match = compact ?? rawWin ?? dayCompact;
+      if (!match || match[1] !== day) continue;
+      const startMs = Date.parse(file.start);
+      const endMs = Date.parse(file.end);
+      if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {
+        invalidDay = true;
+        break;
+      }
+      const hourStartMs = Math.floor(startMs / HOUR_MS) * HOUR_MS;
+      const hourEndMs = Math.ceil(endMs / HOUR_MS) * HOUR_MS;
+      if (startMs < fromMs || endMs > toMs || claimed.has(file.key)) {
+        blockedSpans.push({ hourStartMs, hourEndMs });
+        continue;
+      }
+      items.push({
+        file,
+        hourStartMs,
+        hourEndMs,
+        rows: dayCompact
+          ? Number(dayCompact[4])
+          : compact
+            ? Number(compact[5])
+            : Number(rawWin![4]),
+        sources: dayCompact
+          ? Number(dayCompact[3])
+          : compact
+            ? Number(compact[4])
+            : 1,
+        isDayCompact: Boolean(dayCompact),
+      });
+    }
+    if (invalidDay || items.length === 0) continue;
+    items.sort((a, b) => a.hourStartMs - b.hourStartMs || a.hourEndMs - b.hourEndMs);
+    type DayCluster = {
+      files: ManifestFile[];
+      hourStartMs: number;
+      hourEndMs: number;
+      rows: number;
+      sources: number;
+      hasDayCompact: boolean;
+    };
+    const clusters: DayCluster[] = [];
+    for (const item of items) {
+      const prev = clusters[clusters.length - 1];
+      if (prev && item.hourStartMs < prev.hourEndMs) {
+        prev.files.push(item.file);
+        prev.hourEndMs = Math.max(prev.hourEndMs, item.hourEndMs);
+        prev.rows += item.rows;
+        prev.sources += item.sources;
+        prev.hasDayCompact ||= item.isDayCompact;
+      } else {
+        clusters.push({
+          files: [item.file],
+          hourStartMs: item.hourStartMs,
+          hourEndMs: item.hourEndMs,
+          rows: item.rows,
+          sources: item.sources,
+          hasDayCompact: item.isDayCompact,
+        });
+      }
+    }
+    for (const cluster of clusters) {
+      if (!cluster.hasDayCompact || cluster.hourStartMs < fromMs || cluster.hourEndMs > toMs) {
+        continue;
+      }
+      if (
+        blockedSpans.some(
+          (b) => b.hourStartMs < cluster.hourEndMs && b.hourEndMs > cluster.hourStartMs,
+        )
+      ) {
+        continue;
+      }
+      const hbs: HourBundleEntry[] = [];
+      let conflict = false;
+      for (let hMs = cluster.hourStartMs; hMs < cluster.hourEndMs; hMs += HOUR_MS) {
+        const hk = utcHourKey(hMs);
+        if ([...(windowsByHour.get(hk)?.values() ?? [])].some((w) => w.used)) {
+          conflict = true;
+          break;
+        }
+        const hb = hourBundlesByHour.get(hk);
+        if (
+          hb &&
+          !hb.used &&
+          Number.isFinite(hb.startMs) &&
+          Number.isFinite(hb.endMs) &&
+          hb.startMs >= cluster.hourStartMs &&
+          hb.endMs <= cluster.hourEndMs
+        ) {
+          hbs.push(hb);
+        }
+      }
+      if (
+        conflict ||
+        hbs.length === 0 ||
+        hbs.reduce((sum, hb) => sum + hb.sources, 0) < cluster.sources ||
+        hbs.reduce((sum, hb) => sum + hb.rows, 0) !== cluster.rows
+      ) {
+        continue;
+      }
+      for (const hb of hbs) {
+        hb.used = true;
+        summaries.push({ file: hb.file, covers: cluster.files });
+      }
+      for (const f of cluster.files) claimed.add(f.key);
+    }
+  }
   return {
     summaries,
     raw: rawFiles.filter((file) => !claimed.has(file.key)),
@@ -853,7 +1131,8 @@ export function planFilteredSummaries(
   const keptCompactGroups: SummaryUse[][] = [];
   const revertedRawKeys = new Set<string>();
   for (const group of groupByCovers(compacted.summaries)) {
-    if (group.length > Math.max(1, group[0].covers.length) * MAX_WINDOWS_PER_FILTERED_COMPACT) {
+    const unbundledCount = group.filter((u) => u.file.key.includes("/summary=")).length;
+    if (unbundledCount > Math.max(1, group[0].covers.length) * MAX_WINDOWS_PER_FILTERED_COMPACT) {
       for (const use of group) {
         for (const rawFile of use.covers) revertedRawKeys.add(rawFile.key);
       }

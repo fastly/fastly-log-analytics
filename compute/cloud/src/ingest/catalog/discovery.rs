@@ -77,6 +77,8 @@ struct State {
     day_compact_committed_at: BTreeMap<String, String>,
     #[serde(default)]
     day_compact_offset: usize,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    empty_raw_hours: BTreeSet<i64>,
 }
 
 pub struct Page {
@@ -272,7 +274,9 @@ fn upcoming(
         if let Some(reference) = selected.filter(|_| !(current && state.summary_ready)) {
             keys.push((reference.key.clone(), COVERAGE_LIMIT));
         }
-        if !state.summary || selected.is_none() {
+        let skips_blocks = selected.is_some()
+            && (state.summary || (include_summaries && state.empty_raw_hours.contains(hour)));
+        if !skips_blocks {
             if let Some(block) = if current {
                 state.current.as_ref()
             } else {
@@ -282,11 +286,7 @@ fn upcoming(
             }
         }
         let windows = state.summary_counts.get(hour).copied().unwrap_or(0) as usize;
-        estimate += if state.summary && selected.is_some() {
-            1
-        } else {
-            windows.max(1)
-        };
+        estimate += if skips_blocks { 1 } else { windows.max(1) };
         if estimate >= FILES_PAGE {
             return keys;
         }
@@ -477,6 +477,7 @@ fn enter_day(
                         && state.summary_counts.get(hour).copied().unwrap_or(0) > 0))
         })
         .collect();
+    state.empty_raw_hours = index.empty_raw_hours;
     state.hour = 0;
     state.current = state.hours.first().map(|(_, r)| r.clone());
     state.offset = 0;
@@ -637,7 +638,7 @@ fn walk<R: Runtime>(
                 }
             }
             state.summary_ready = true;
-            if summary
+            if (summary || (include_summaries && state.empty_raw_hours.contains(&hour)))
                 && !state.covered_windows.is_empty()
                 && state.summary_counts.get(&hour).copied()
                     == Some(state.covered_windows.len() as u64)
@@ -970,6 +971,7 @@ pub fn forked_page<R: Runtime>(
             if day_hours.is_empty() {
                 day.current = None;
                 day.day_bundles.clear();
+                day.empty_raw_hours.clear();
                 shards.push(day);
                 continue;
             }
@@ -988,6 +990,7 @@ pub fn forked_page<R: Runtime>(
                 shard.hour_bundles.retain(|hour, _| held(hour));
                 shard.open_bundles.retain(|hour, _| held(hour));
                 shard.summary_counts.retain(|hour, _| held(hour));
+                shard.empty_raw_hours.retain(|hour| held(hour));
                 shard.day_bundles.clear();
                 shards.push(shard);
             }
@@ -2581,5 +2584,187 @@ mod tests {
             panic!("10 day-compacted days have 0 active hours, so forked_page returns inline Page");
         };
         assert_eq!(fork_p.files.len(), 10);
+    }
+
+    #[test]
+    fn include_summaries_skips_empty_raw_hour_blocks_when_hour_bundle_covers_summaries() {
+        let svc = test_service();
+        let day = day_start(BASE);
+        let mut objects = BTreeMap::new();
+        let mut hours = BTreeMap::new();
+        let mut summary_counts = BTreeMap::new();
+        let mut empty_raw_hours = BTreeSet::new();
+        let mut hour_bundles = BTreeMap::new();
+        let mut expected_bundles = BTreeSet::new();
+
+        for h in 0..12i64 {
+            let hour = day + h * 3600;
+            hours.insert(
+                hour,
+                Reference {
+                    key: format!("processed/_catalog/blk-unfetched-{h}.json"),
+                    generation: 1,
+                },
+            );
+            empty_raw_hours.insert(hour);
+            summary_counts.insert(hour, 10);
+
+            let bundle_key = format!(
+                "processed/summary_bundle/request/{}hour_bundle={:02}-c10-n100-h0000000000000000.parquet",
+                crate::ingest::day_dir(day),
+                h
+            );
+            let windows: BTreeSet<String> = (0..10)
+                .map(|w| {
+                    format!(
+                        "processed/summary/request/{}summary={}-{}-p1s0-n10.parquet",
+                        crate::ingest::hour_dir(hour),
+                        hour + w * 60,
+                        hour + (w + 1) * 60
+                    )
+                })
+                .collect();
+            let cov = bundles::Coverage {
+                file: Output {
+                    key: bundle_key.clone(),
+                    rows: 100,
+                    bytes: 4096,
+                    ..Default::default()
+                },
+                start: hour,
+                end: hour + 3600,
+                windows,
+                hours: BTreeMap::new(),
+                built_generation: 1,
+            };
+            let cov_key = format!("processed/_catalog/cov-{h}.json");
+            objects.insert(cov_key.clone(), serde_json::to_vec(&cov).unwrap());
+            hour_bundles.insert(
+                hour,
+                Reference {
+                    key: cov_key,
+                    generation: 1,
+                },
+            );
+            expected_bundles.insert(bundle_key);
+        }
+
+        // Hour 12 stays active with 1 raw window + 1 summary window.
+        let open_hour = day + 12 * 3600;
+        let open_raw_key = format!(
+            "processed/request/{}window={}-{}-r1s0-n12.parquet",
+            crate::ingest::hour_dir(open_hour),
+            open_hour,
+            open_hour + 60
+        );
+        let open_sum_key = format!(
+            "processed/summary/request/{}summary={}-{}-r1s0-n12.parquet",
+            crate::ingest::hour_dir(open_hour),
+            open_hour,
+            open_hour + 60
+        );
+        let open_blk_key = "processed/_catalog/blk-open-12.json".to_owned();
+        let open_blk = Block {
+            version: VERSION,
+            service_id: svc.service_id.clone(),
+            generation: 1,
+            hour: open_hour,
+            previous: None,
+            files: vec![Output {
+                key: open_raw_key.clone(),
+                rows: 12,
+                bytes: 512,
+                ..Default::default()
+            }],
+            summaries: vec![Output {
+                key: open_sum_key.clone(),
+                rows: 12,
+                bytes: 256,
+                ..Default::default()
+            }],
+            replaces: Vec::new(),
+            committed_at: BTreeMap::new(),
+        };
+        objects.insert(open_blk_key.clone(), serde_json::to_vec(&open_blk).unwrap());
+        hours.insert(
+            open_hour,
+            Reference {
+                key: open_blk_key,
+                generation: 1,
+            },
+        );
+        summary_counts.insert(open_hour, 1);
+
+        let day_compact_key = format!(
+            "processed/request/{}compact={}-{}-c12-n1200-0000000000000001.parquet",
+            crate::ingest::day_dir(day),
+            day,
+            day + 12 * 3600
+        );
+        let day_index = Day {
+            version: VERSION,
+            service_id: Some(svc.service_id.clone()),
+            hours,
+            summary_counts,
+            day_compacts: vec![Output {
+                key: day_compact_key.clone(),
+                rows: 1200,
+                bytes: 8192,
+                ..Default::default()
+            }],
+            empty_raw_hours,
+            ..Default::default()
+        };
+        let day_key = "processed/_catalog/day-empty-hours.json".to_owned();
+        objects.insert(day_key.clone(), serde_json::to_vec(&day_index).unwrap());
+
+        let head = Head {
+            version: VERSION,
+            generation: 1,
+            recent: vec![super::super::Event {
+                cursor: "1".into(),
+                generation: 1,
+                committed_at: None,
+                manifest: None,
+            }],
+            days: BTreeMap::from([(day, day_key)]),
+            hour_bundles,
+            ..Default::default()
+        };
+        let rt = MockRt {
+            now: (open_hour + 120) as u64,
+            kv: RefCell::new(BTreeMap::from([(
+                WATERMARK_KEY.into(),
+                json!({ "catalog": head }),
+            )])),
+            objects: RefCell::new(objects),
+        };
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let p = page(&store, day, open_hour + 3600, false, true, None).unwrap();
+        assert!(
+            p.next.is_none(),
+            "empty raw hours covered by hour bundles must finish in one page without walking blocks"
+        );
+        let raw_keys: BTreeSet<String> = p
+            .files
+            .iter()
+            .map(|f| f["key"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(raw_keys, BTreeSet::from([day_compact_key, open_raw_key]));
+        let mut want_summaries = expected_bundles;
+        want_summaries.insert(open_sum_key);
+        let got_summaries: BTreeSet<String> = p
+            .summaries
+            .iter()
+            .map(|f| f["key"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(got_summaries, want_summaries);
     }
 }

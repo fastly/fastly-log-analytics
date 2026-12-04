@@ -1585,8 +1585,11 @@ async function collectAggregator(
         summaryUses = plan.summaries;
         const revertedRawKeys = new Set<string>();
         for (const group of groupByCovers(compacted.summaries)) {
+          const unbundledCount = group.filter((u) =>
+            isUnbundledSummaryFile(u.file.key),
+          ).length;
           if (
-            group.length >
+            unbundledCount >
             Math.max(1, group[0].covers.length) *
               MAX_WINDOWS_PER_DASHBOARD_COMPACT
           ) {
@@ -2171,7 +2174,12 @@ async function collectAggregator(
           file.size > 0 &&
           file.size <= 8 * 1024 * 1024 &&
           Date.parse(file.start) < Date.parse(file.end) &&
-          Date.parse(file.end) <= Math.min(toMs, wallNow),
+          Date.parse(file.end) <= Math.min(toMs, wallNow) &&
+          !(
+            source.fetchRange &&
+            !(Date.parse(file.start) >= fromMs && Date.parse(file.end) <= toMs) &&
+            Date.parse(file.end) - Date.parse(file.start) >= EDGE_PRUNE_MIN_SPAN_MS
+          ),
       )
       .sort(
         (a, b) =>
@@ -2449,8 +2457,10 @@ async function collectAggregator(
       // DuckDB-wasm reads HTTP ranges with serial synchronous XHRs, about two
       // round trips per 32 KiB for a full-card scan; project columns or fetch whole
       // in the async pool instead.
+      const useEdgeReader =
+        readEdge !== null && !insideRange(file) && spansRowGroups(file);
       const canProjectHttp =
-        readProjected !== null &&
+        (readProjected !== null || useEdgeReader) &&
         Number.isSafeInteger(file.size) &&
         file.size > 0;
       if (
@@ -2459,10 +2469,7 @@ async function collectAggregator(
       ) {
         access?.release?.();
         // A whole file the browser already holds costs no transfer.
-        const reader =
-          readEdge && !insideRange(file) && spansRowGroups(file)
-            ? readEdge
-            : readProjected;
+        const reader = useEdgeReader ? readEdge : readProjected;
         const projected =
           reader && (!entry.local || !wholeReadable(file))
             ? await reader(file)

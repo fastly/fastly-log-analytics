@@ -16,6 +16,8 @@ pub struct Coverage {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Inventory {
     pub hour: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_generation: Option<u64>,
     pub generation: u64,
     pub current: Option<Reference>,
     pub windows: BTreeSet<String>,
@@ -24,6 +26,57 @@ pub struct Inventory {
     pub closed: bool,
     #[serde(default)]
     pub visited_blocks: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub pending_windows: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub walk_head: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synced_head: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub synced_blocks: BTreeSet<String>,
+}
+
+impl Inventory {
+    pub fn new(
+        hour: i64,
+        reset_generation: Option<u64>,
+        generation: u64,
+        head: Option<Reference>,
+        closed: bool,
+    ) -> Self {
+        let walk_head = head.as_ref().map(|r| r.key.clone());
+        Self {
+            hour,
+            reset_generation,
+            generation,
+            current: head,
+            windows: BTreeSet::new(),
+            closed,
+            visited_blocks: BTreeSet::new(),
+            pending_windows: BTreeSet::new(),
+            walk_head,
+            synced_head: None,
+            synced_blocks: BTreeSet::new(),
+        }
+    }
+
+    /// Starts an incremental walk from `head` down to any already-synced block.
+    pub fn refresh(&mut self, generation: u64, head: Option<Reference>, closed: bool) {
+        self.pending_windows.clear();
+        self.visited_blocks.clear();
+        self.generation = generation;
+        self.closed = closed;
+        let head_key = head.as_ref().map(|r| r.key.clone());
+        if (!self.synced_blocks.is_empty() && head_key == self.synced_head)
+            || (head.is_none() && self.synced_head.is_none() && self.synced_blocks.is_empty())
+        {
+            self.walk_head = None;
+            self.current = None;
+        } else {
+            self.walk_head = head_key;
+            self.current = head;
+        }
+    }
 }
 
 /// Catalog reads and commits made by the `summary_bundle` stage. They stop at the stage's own
@@ -41,9 +94,24 @@ pub fn collect<R: Runtime>(
     inventory: &mut Inventory,
     reserve: u32,
 ) -> Result<bool, String> {
+    collect_counting(store, inventory, reserve).map(|(done, _)| done)
+}
+
+/// Walks pending catalog blocks into `inventory` until `current` hits `None` or an already-synced
+/// block, returning `(complete, blocks_read)`.
+pub fn collect_counting<R: Runtime>(
+    store: &Store<'_, R>,
+    inventory: &mut Inventory,
+    reserve: u32,
+) -> Result<(bool, u32), String> {
+    let mut read_count = 0u32;
     while let Some(reference) = inventory.current.clone() {
+        if inventory.synced_blocks.contains(&reference.key) {
+            inventory.current = None;
+            break;
+        }
         if store.runtime.admin_remaining_calls() <= reserve + 1 || !admitted(store) {
-            return Ok(false);
+            return Ok((false, read_count));
         }
         if inventory.visited_blocks.contains(&reference.key) {
             return Err("catalog_parent_invalid".into());
@@ -58,7 +126,7 @@ pub fn collect<R: Runtime>(
             return Err("catalog_manifest_invalid".into());
         }
         inventory.visited_blocks.insert(reference.key.clone());
-        if inventory.visited_blocks.len() > MAX_SOURCES {
+        if inventory.visited_blocks.len() + inventory.synced_blocks.len() > MAX_SOURCES {
             return Err("catalog_identity_admission".into());
         }
         if block.previous.as_ref().is_some_and(|parent| {
@@ -69,9 +137,9 @@ pub fn collect<R: Runtime>(
             return Err("catalog_parent_invalid".into());
         }
         inventory
-            .windows
+            .pending_windows
             .extend(block.summaries.into_iter().map(|file| file.key));
-        if inventory.windows.len() > MAX_SOURCES
+        if inventory.windows.len() + inventory.pending_windows.len() > MAX_SOURCES
             || serde_json::to_vec(inventory)
                 .map_err(|e| e.to_string())?
                 .len()
@@ -79,9 +147,25 @@ pub fn collect<R: Runtime>(
         {
             return Err("catalog_bundle_admission".into());
         }
+        read_count += 1;
         inventory.current = block.previous;
     }
-    Ok(true)
+    inventory.windows.append(&mut inventory.pending_windows);
+    inventory
+        .synced_blocks
+        .append(&mut inventory.visited_blocks);
+    if let Some(head) = inventory.walk_head.take() {
+        inventory.synced_head = Some(head);
+    }
+    if inventory.windows.len() > MAX_SOURCES
+        || serde_json::to_vec(inventory)
+            .map_err(|e| e.to_string())?
+            .len()
+            > COVERAGE_LIMIT
+    {
+        return Err("catalog_bundle_admission".into());
+    }
+    Ok((true, read_count))
 }
 
 pub fn load<R: Runtime>(store: &Store<'_, R>, reference: &Reference) -> Result<Coverage, String> {
@@ -640,6 +724,150 @@ mod tests {
         .unwrap();
         assert_eq!(
             collect(&store, &mut inv_up, 0).err().as_deref(),
+            Some("catalog_parent_invalid")
+        );
+    }
+
+    #[test]
+    fn incremental_inventory_reads_only_new_blocks_and_coalesced_heads() {
+        let svc = test_service();
+        let hour = 1_800_000_000i64;
+        let mk_sum = |i: i64| Output {
+            key: format!(
+                "processed/summary/request/{}summary={}-{}-s{i}-n1.parquet",
+                crate::ingest::hour_dir(hour),
+                hour + i * 60,
+                hour + (i + 1) * 60
+            ),
+            rows: 1,
+            bytes: 100,
+            ..Default::default()
+        };
+        let mk_block = |gen: u64, prev: Option<Reference>, sum_ids: &[i64]| Block {
+            version: VERSION,
+            service_id: svc.service_id.clone(),
+            generation: gen,
+            hour,
+            previous: prev,
+            files: Vec::new(),
+            summaries: sum_ids.iter().copied().map(mk_sum).collect(),
+            replaces: Vec::new(),
+            committed_at: BTreeMap::new(),
+        };
+        let mut objects = BTreeMap::new();
+        let mut prev = None;
+        for i in 0..4i64 {
+            let key = format!("processed/_catalog/blk-{i}.json");
+            let gen = (i + 1) as u64;
+            objects.insert(
+                key.clone(),
+                serde_json::to_vec(&mk_block(gen, prev, &[i])).unwrap(),
+            );
+            prev = Some(Reference {
+                key,
+                generation: gen,
+            });
+        }
+        let head_b3 = prev.unwrap();
+        let rt = MockRt {
+            objects: RefCell::new(objects),
+            remaining: Cell::new(32),
+            gets: Cell::new(0),
+        };
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+
+        // 1. Initial walk reads all 4 blocks.
+        let mut inv = Inventory::new(hour, None, 4, Some(head_b3.clone()), false);
+        assert_eq!(collect_counting(&store, &mut inv, 0), Ok((true, 4)));
+        assert_eq!(rt.gets.get(), 4);
+        assert_eq!(inv.windows.len(), 4);
+
+        // 2. Refreshing at unchanged generation/head reads 0 blocks.
+        rt.gets.set(0);
+        inv.refresh(5, Some(head_b3.clone()), false);
+        assert_eq!(collect_counting(&store, &mut inv, 0), Ok((true, 0)));
+        assert_eq!(rt.gets.get(), 0);
+
+        // 3. Prepending B4 -> B3 reads only B4.
+        let key_b4 = "processed/_catalog/blk-4.json".to_owned();
+        rt.objects.borrow_mut().insert(
+            key_b4.clone(),
+            serde_json::to_vec(&mk_block(5, Some(head_b3.clone()), &[4])).unwrap(),
+        );
+        let head_b4 = Reference {
+            key: key_b4,
+            generation: 5,
+        };
+        rt.gets.set(0);
+        inv.refresh(5, Some(head_b4), false);
+        assert_eq!(collect_counting(&store, &mut inv, 0), Ok((true, 1)));
+        assert_eq!(rt.gets.get(), 1);
+        assert_eq!(inv.windows.len(), 5);
+
+        // 4. Coalesced head B5 -> B3 (skipping B4, carrying sums 4 & 5) stops at B3 in synced_blocks.
+        let key_b5 = "processed/_catalog/blk-5-merged.json".to_owned();
+        rt.objects.borrow_mut().insert(
+            key_b5.clone(),
+            serde_json::to_vec(&mk_block(6, Some(head_b3), &[4, 5])).unwrap(),
+        );
+        rt.gets.set(0);
+        inv.refresh(
+            6,
+            Some(Reference {
+                key: key_b5,
+                generation: 6,
+            }),
+            true,
+        );
+        assert_eq!(collect_counting(&store, &mut inv, 0), Ok((true, 1)));
+        assert_eq!(rt.gets.get(), 1);
+        assert_eq!(inv.windows.len(), 6);
+        assert!(inv.closed);
+
+        // 5. Equal-generation cycle above synced_blocks is still rejected.
+        let cyc_a = "processed/_catalog/blk-cyc-a.json".to_owned();
+        let cyc_b = "processed/_catalog/blk-cyc-b.json".to_owned();
+        rt.objects.borrow_mut().insert(
+            cyc_a.clone(),
+            serde_json::to_vec(&mk_block(
+                7,
+                Some(Reference {
+                    key: cyc_b.clone(),
+                    generation: 7,
+                }),
+                &[],
+            ))
+            .unwrap(),
+        );
+        rt.objects.borrow_mut().insert(
+            cyc_b.clone(),
+            serde_json::to_vec(&mk_block(
+                7,
+                Some(Reference {
+                    key: cyc_a.clone(),
+                    generation: 7,
+                }),
+                &[],
+            ))
+            .unwrap(),
+        );
+        inv.refresh(
+            7,
+            Some(Reference {
+                key: cyc_a,
+                generation: 7,
+            }),
+            true,
+        );
+        assert_eq!(
+            collect_counting(&store, &mut inv, 0).err().as_deref(),
             Some("catalog_parent_invalid")
         );
     }
