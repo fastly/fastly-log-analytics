@@ -26,7 +26,7 @@ async function stepJobToCompletion(
   throw new Error(`Job ${jobId} did not complete within 60 steps: ${JSON.stringify(lastJob)}`);
 }
 
-export async function provisionNative(page: Page) {
+export async function provisionNative(page: Page, afterProvision?: () => Promise<void>) {
   const origin = new URL(page.url()).origin;
   const req = page.context().request;
 
@@ -95,6 +95,7 @@ export async function provisionNative(page: Page) {
 
   await page.reload();
   await expect(page.getByTestId("admin-overview-root")).toBeVisible();
+  if (afterProvision) await afterProvision();
 
   const customField = {
     name: "browser_fixture_value",

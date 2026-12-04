@@ -78535,6 +78535,17 @@
             "title": "Billed Ms",
             "default": 0
           },
+          "bandwidth_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bandwidth Bytes"
+          },
           "kv_class_a": {
             "type": "integer",
             "title": "Kv Class A",

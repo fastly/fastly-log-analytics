@@ -74,6 +74,21 @@ const statProps = {
 }
 
 describe('observed Platform usage', () => {
+  it('warns when the High-Scale scorer usage request fails', () => {
+    render(
+      <UsageStatCards {...statProps} highScale bandwidthComplete errorCompute={new Error('unavailable')} />,
+    )
+    expect(screen.getByText('Scorer bandwidth measurement unavailable')).toBeInTheDocument()
+    expect(screen.getByText(/Partial estimate.*Compute \(session scorer\).*excluded/)).toBeInTheDocument()
+  })
+
+  it('marks missing High-Scale billed storage as unavailable, not zero', () => {
+    render(<UsageStatCards {...statProps} storage={undefined} highScale />)
+    expect(screen.getByText('Storage measurement unavailable')).toBeInTheDocument()
+    expect(screen.getByText(/Partial estimate.*Object Storage.*excluded/)).toBeInTheDocument()
+    expect(screen.queryByText('0.00 GB-hrs')).not.toBeInTheDocument()
+  })
+
   it('labels incomplete deletion accounting instead of presenting it as a measured zero', () => {
     render(
       <UsageStatCards

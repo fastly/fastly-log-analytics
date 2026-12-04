@@ -366,6 +366,11 @@ describe("compaction", () => {
   };
   const on = { ...DEFAULT_COMPACTION, enabled: true, targetMb: 64 };
 
+  it("does not assume dashboard-read savings without a measured read baseline", () => {
+    const estimate = estimateMonthly(inputs, units, LIST_PRICE_RATES, on);
+    expect(estimate.compaction!.fileReadsSavedPerDay).toBe(0);
+  });
+
   it("defaults to 128 MB compaction and costs nothing when explicitly off", () => {
     expect(DEFAULT_COMPACTION).toMatchObject({ enabled: true, targetMb: 128 });
     const defaultEstimate = estimateMonthly(inputs, units, LIST_PRICE_RATES);
@@ -854,7 +859,7 @@ describe("measureEstimate", () => {
     const estimate = estimateMonthly(
       { ...DEFAULT_INPUTS, edgeRequestsPerDay: 1_000 },
       units,
-      { ...zeroRates, compute_vcpu_rate_per_million_ms: 1e6 },
+      { ...zeroRates, compute_vcpu_rate_per_million_ms: 1e6, compute_vcpu_excess_rate_per_second: 1000 },
       { ...DEFAULT_COMPACTION, enabled: false },
     );
     expect(line(estimate, "compute").usd).toBeCloseTo((10_000_000 + 400) * 30 - 100_000_000, 6);
@@ -875,7 +880,7 @@ describe("measureEstimate", () => {
     const estimate = estimateMonthly(
       { ...DEFAULT_INPUTS, edgeRequestsPerDay: 1_000 },
       { ...units, appVcpuMsPerDay: 10_000_000 },
-      { ...zeroRates, compute_vcpu_rate_per_million_ms: 1e6 },
+      { ...zeroRates, compute_vcpu_rate_per_million_ms: 1e6, compute_vcpu_excess_rate_per_second: 1000 },
       { ...DEFAULT_COMPACTION, enabled: false },
     );
     expect(line(estimate, "compute").usd).toBeCloseTo((10_000_000 + 10) * 30 - 100_000_000, 6);

@@ -175,6 +175,7 @@ def _swr_storage_fetch(
 
 
 SCORER_BILLING_METRICS = (
+    "bandwidth",
     "compute_requests",
     "compute_execution_time_ms",
     "compute_request_time_billed_ms",
@@ -216,20 +217,6 @@ def _extract_fos_ops(record: dict[str, Any]) -> tuple[int, int]:
     from backend.core.fastly.client import StatsRecord
 
     return StatsRecord.model_validate(record).fos_ops()
-
-
-_BILLING_ZONE_RATES: dict[str, float] = {
-    "MBZ100": 0.08,
-    "MBZ200": 0.12,
-    "Global": 0.18,
-}
-
-
-def _billing_zone_for_fos_region(region: str | None) -> str:
-    r = (region or "").strip().lower()
-    if r.startswith(("us-", "uk-", "eu-")):
-        return "MBZ100"
-    return "MBZ200"
 
 
 def _compute_prefill_rates(
@@ -277,10 +264,6 @@ def _compute_prefill_rates(
             if isinstance(fos_region, str) and fos_region.strip():
                 fos_region_str = fos_region.strip()
                 result["fos_region"] = fos_region_str
-                if result["billing_zone"] in ("", "MBZ200") and abs(result["cdn_egress_rate_per_gb"] - 0.12) < 1e-6:
-                    derived_zone = _billing_zone_for_fos_region(fos_region_str)
-                    result["billing_zone"] = derived_zone
-                    result["cdn_egress_rate_per_gb"] = _BILLING_ZONE_RATES[derived_zone]
             result["sample_rate"] = int(prov.get("sample_rate", 100))
             result["edge_only"] = bool(prov.get("edge_only", True))
             result["rum_enabled"] = svcconfig.is_rum_enabled(cfg)
@@ -1750,6 +1733,8 @@ def usage_compute(
     hours = sorted(
         ((int(row["start_time"]), row) for row in rows if row.get("start_time") is not None), key=lambda h: h[0]
     )
+    if not hours:
+        return UsageComputeResponse.with_telemetry(source="unavailable", reason="no_metrics", scope="scorer")
 
     def _total(field: str) -> float:
         return sum(float(row.get(field) or 0) for _, row in hours)
@@ -1762,6 +1747,7 @@ def usage_compute(
         requests=requests,
         vcpu_ms=vcpu_ms,
         billed_ms=_total("compute_request_time_billed_ms"),
+        bandwidth_bytes=int(_total("bandwidth")),
         kv_class_a=int(_total("kv_store_class_a_operations")),
         kv_class_b=int(_total("kv_store_class_b_operations")),
         app_requests=requests,

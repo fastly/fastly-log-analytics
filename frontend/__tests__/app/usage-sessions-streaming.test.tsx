@@ -6,7 +6,7 @@ import Loading from '@/app/admin/usage-log/loading'
 import UsagePage from '@/app/usage/page'
 import SessionsPage from '@/app/sessions/page'
 import StreamingClient from '@/app/streaming/_sections/StreamingClient'
-import { DEFAULTS, RAW_LOG_COMPRESSION_RATIO, RUM_COMPRESSED_BYTES_PER_BEACON, reducer, calculate, type PrefillResponse } from '@/components/CostCalculator/CostCalculator'
+import { DEFAULTS, RAW_LOG_COMPRESSION_RATIO, reducer, calculate, type PrefillResponse } from '@/components/CostCalculator/CostCalculator'
 import HighScaleRequestFactsPage from '@/app/high-scale/request-facts/page'
 import HighScaleRequestFactsLoading from '@/app/high-scale/request-facts/loading'
 import { highScaleRequestFactsHooks } from '@/app/high-scale/request-facts/page'
@@ -962,25 +962,20 @@ describe('Usage, Sessions, Streaming & CostCalculator', () => {
       const results = calculate(DEFAULTS)
       expect(results.totalCost).toBeGreaterThan(0)
       expect(results.rumBeaconsMonth).toBe(0)
-      expect(results.rumParquetGBMonths).toBe(0)
+      expect(results.rumArchiveGBMonths).toBe(0)
       expect(results.costRum).toBe(0)
     })
 
     test('correctly calculates RUM beacon costs and storage when rumBeaconsDay is set', () => {
       const results = calculate({ ...DEFAULTS, rumBeaconsDay: 10000, rumRetentionDays: 90 })
       expect(results.rumBeaconsMonth).toBe(300000)
-      const expected30dRumGbMonths = (10000 * 30 * RUM_COMPRESSED_BYTES_PER_BEACON) / 1e9
-      // RUM storage follows the RUM retention: 90 days is three times the 30-day monthly volume.
-      expect(results.rumParquetGBMonths).toBeCloseTo(expected30dRumGbMonths * 3, 5)
-      const rumTier = results.storageTiers.find(t => t.label === 'RUM data')
       const rumArchiveTier = results.storageTiers.find(t => t.label === 'RUM archive')
-      expect(rumTier).toBeDefined()
       expect(rumArchiveTier).toBeDefined()
-      expect(rumTier?.gbMonths).toBeCloseTo(expected30dRumGbMonths * 3, 5)
-      expect(results.costRum).toBeCloseTo(0.75 + (expected30dRumGbMonths * 3 + (rumArchiveTier?.gbMonths ?? 0)) * 0.02, 5)
+      expect(results.rumArchiveGBMonths).toBe(rumArchiveTier?.gbMonths)
+      expect(results.costRum).toBeCloseTo(results.totalCost - calculate(DEFAULTS).totalCost, 5)
       // A shorter RUM retention shrinks RUM storage but not the request archive.
       const short = calculate({ ...DEFAULTS, rumBeaconsDay: 10000, rumRetentionDays: 30 })
-      expect(short.rumParquetGBMonths).toBeCloseTo(expected30dRumGbMonths, 5)
+      expect(short.rumArchiveGBMonths).toBeCloseTo(results.rumArchiveGBMonths * 31 / 91, 8)
       expect(short.storageTiers.find(t => t.label === 'Archive Parquet')?.gbMonths)
         .toBeCloseTo(results.storageTiers.find(t => t.label === 'Archive Parquet')?.gbMonths ?? 0, 6)
     })

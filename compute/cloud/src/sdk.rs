@@ -1609,7 +1609,7 @@ impl Runtime for FastlyRuntime {
                     })
                 })?;
             let (total, first, last, buckets) =
-                crate::telemetry::usage::stats_field_buckets(&body, "bandwidth")?;
+                crate::telemetry::usage::billing_stats_field_buckets(&body, "bandwidth")?;
             let mut service = json!({
                 "role": "front",
                 "service_id": front_id,
@@ -1624,7 +1624,7 @@ impl Runtime for FastlyRuntime {
                     "requests" | "kv_store_class_a_operations" | "kv_store_class_b_operations"
                 ) {
                     let (total, _, _, buckets) =
-                        crate::telemetry::usage::stats_field_buckets(&body, field)?;
+                        crate::telemetry::usage::billing_stats_field_buckets(&body, field)?;
                     let bucket_key = match field {
                         "requests" => "requests_buckets",
                         "kv_store_class_a_operations" => "kv_class_a_buckets",

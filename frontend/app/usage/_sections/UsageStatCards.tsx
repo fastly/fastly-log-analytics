@@ -119,6 +119,7 @@ export function UsageStatCards({
   activeServiceId,
   onNavigateToAdmin,
   compute,
+  errorCompute,
   localStorageGbHours,
   storageBillingComplete,
   storageBillingProvenance,
@@ -152,6 +153,7 @@ export function UsageStatCards({
   onNavigateToAdmin: (href: string) => void
   /** Platform Metrics Compute summary for the range when Compute is applicable. */
   compute?: ComputeUsageResponse
+  errorCompute?: unknown
   localStorageGbHours?: number | null
   storageBillingComplete?: boolean
   storageBillingProvenance?: string[]
@@ -178,14 +180,14 @@ export function UsageStatCards({
     () =>
       highScale && !storage?.incurred
         ? highScaleIncurredLines({
-            billedGbHours: errorStorage ? null : billedGbHours,
+            billedGbHours: errorStorage ? null : resolvedLocalGbHours,
             classA: totalClassA,
             classB: totalClassB,
             operationsSource,
             egressGb: errorBw || !bandwidthComplete ? null : totalBwGB,
             cdnRequests: errorBw || !bandwidthComplete ? null : totalCdnRequests,
             coveredDays,
-            compute,
+            compute: compute ?? (errorCompute ? { source: 'unavailable', scope: 'scorer', reason: 'request_failed' } : undefined),
             rates: {
               ...scorerRates,
               class_a_rate_per_1k: rateA,
@@ -196,7 +198,7 @@ export function UsageStatCards({
             },
           })
         : null,
-    [highScale, storage?.incurred, errorStorage, billedGbHours, totalClassA, totalClassB, operationsSource, errorBw, bandwidthComplete, totalBwGB, totalCdnRequests, coveredDays, compute, scorerRates, rateA, rateBPer10k, rateEgress, rateCdnRequests, rateStorage],
+    [highScale, storage?.incurred, errorStorage, resolvedLocalGbHours, totalClassA, totalClassB, operationsSource, errorBw, bandwidthComplete, totalBwGB, totalCdnRequests, coveredDays, compute, errorCompute, scorerRates, rateA, rateBPer10k, rateEgress, rateCdnRequests, rateStorage],
   )
   // Cloud prices every product (storage, operations, delivery, Compute, KV, secrets) in one table and
   // High-Scale its own Fastly charges in the same format; operations still follow this card's own availability.
@@ -458,7 +460,7 @@ export function UsageStatCards({
       <StatCard
         title="Storage Impact (Period)"
         value={
-          errorStorage ? (
+          errorStorage || resolvedLocalGbHours == null ? (
             <span className="text-muted-foreground">—</span>
           ) : (
             <span className="text-green-600">
@@ -477,6 +479,8 @@ export function UsageStatCards({
                 <Skeleton className="h-3 w-full" />
                 <Skeleton className="h-3 w-full" />
               </div>
+            ) : resolvedLocalGbHours == null ? (
+              <span className="text-[11px] text-muted-foreground">Storage measurement unavailable.</span>
             ) : (
               <div>
                 <BreakdownTable rows={storageBreakdownRows} />
@@ -599,15 +603,17 @@ export function UsageStatCards({
                     Operations use Fastly Platform account-wide fallback totals.
                   </div>
                 )}
+                <div className="text-[10px] leading-tight text-muted-foreground mt-0.5">
+                  Estimated using configured rates. Account-wide allowances and unmeasured usage can change your bill.
+                  {highScale ? ' Hosting costs are not included.' : ' Raw log upload operations may not be included.'}
+                </div>
               </div>
             )}
           </div>
         }
         icon={DollarSign}
         loading={loadingOps || loadingStorage || loadingBw}
-        tooltip={pricedLines
-          ? 'Estimated cost for the selected period of every product this install uses, at the service\'s configured rates. Account free tiers are not subtracted.'
-          : 'Total estimated cost incurred for the selected period (service-local Storage, Ops, and Egress).'}
+        tooltip="Estimated cost for available usage in the selected period at configured rates. Some charges and account-wide billing terms are not measured."
       />
     </div>
   )

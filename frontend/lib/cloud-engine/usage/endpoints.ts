@@ -1,6 +1,5 @@
 import type { components } from "@/types/api.generated";
 import type { MeasuredEstimate } from "./estimatePrefill";
-import { LIST_RATES } from "./rates";
 import { bucketUsage, type UsageBucketBy } from "./series";
 import type { StorageBillingInterval, StorageBillingSummary } from "./storageBilling";
 import { DEFAULT_SETTINGS, buildSevenLineCostTable, type ComputeBilling, type UsageInput, type UsageSummary } from "./summary";
@@ -77,13 +76,9 @@ export interface BuildCloudUsageEndpointsArgs {
   estimatedBytesPerLine?: number | null;
 }
 
-function resolveBillingZone(region: string | null | undefined, egressRate: number): string {
+function resolveBillingZone(egressRate: number): string {
   if (Math.abs(egressRate - 0.08) < 0.001) return "MBZ100";
   if (Math.abs(egressRate - 0.18) < 0.001) return "Global";
-  if (Math.abs(egressRate - LIST_RATES.cdn_egress_rate_per_gb) < 0.001 && region) {
-    const r = region.trim().toLowerCase();
-    if (r.startsWith("us-") || r.startsWith("uk-") || r.startsWith("eu-")) return "MBZ100";
-  }
   return "MBZ200";
 }
 
@@ -308,7 +303,7 @@ export function buildCloudPrefillRatesResponse(args: {
 }): CloudPrefillRatesResponse {
   const { settings, prefillEstimate = null, dataDays = 0 } = args;
   const inputs = prefillEstimate?.inputs;
-  const zone = resolveBillingZone(prefillEstimate?.fosRegion, settings.cdn_egress_rate_per_gb);
+  const zone = resolveBillingZone(settings.cdn_egress_rate_per_gb);
   return {
     _is_cached: false,
     class_a_rate_per_1k: settings.class_a_rate_per_1k,
@@ -339,7 +334,7 @@ export function buildCloudPrefillResponse(args: {
   const { prefillEstimate = null, settings = DEFAULT_SETTINGS, dataDays = 0, estimatedBytesPerLine = null } = args;
   const rates = prefillEstimate?.rates ?? settings;
   const inputs = prefillEstimate?.inputs;
-  const zone = resolveBillingZone(prefillEstimate?.fosRegion, rates.cdn_egress_rate_per_gb);
+  const zone = resolveBillingZone(rates.cdn_egress_rate_per_gb);
   const fallbackBytes = inputs
     ? Math.max(1, Math.round(inputs.gzBytesPerLine * inputs.rawBytesPerGzByte))
     : null;

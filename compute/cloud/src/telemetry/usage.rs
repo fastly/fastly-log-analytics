@@ -559,7 +559,7 @@ pub(crate) fn scorer_billing_service(scorer_id: &str, body: &Value) -> Result<Va
 }
 
 pub fn record_billing_field(service: &mut Value, field: &str, body: &Value) -> Result<(), String> {
-    let (total, first, last, buckets) = stats_field_buckets(body, field)?;
+    let (total, first, last, buckets) = billing_stats_field_buckets(body, field)?;
     let bucket_key = match field {
         "kv_store_class_a_operations" => Some("kv_class_a_buckets".to_string()),
         "kv_store_class_b_operations" => Some("kv_class_b_buckets".to_string()),
@@ -575,6 +575,17 @@ pub fn record_billing_field(service: &mut Value, field: &str, body: &Value) -> R
     service["covered_from"] = first.into();
     service["covered_to"] = last.map(|start| start + 3600).into();
     Ok(())
+}
+
+pub(crate) fn billing_stats_field_buckets(
+    body: &Value,
+    field: &str,
+) -> Result<StatsBuckets, String> {
+    let result = stats_field_buckets(body, field)?;
+    if result.1.is_none() {
+        return Err("platform_metrics_empty".into());
+    }
+    Ok(result)
 }
 
 /// Sums one Platform Metrics response and returns `(total, first, last, buckets)` where each bucket
@@ -597,7 +608,11 @@ pub fn stats_field_buckets(body: &Value, field: &str) -> Result<StatsBuckets, St
         if !starts.insert(start) {
             return Err("platform_metrics_duplicate_timestamp".into());
         }
-        let value = row[field].as_f64().unwrap_or(0.0);
+        let value = row
+            .get(field)
+            .map(|value| value.as_f64().ok_or("platform_metrics_value_invalid"))
+            .transpose()?
+            .unwrap_or(0.0);
         total += value;
         first = Some(first.map_or(start, |f| f.min(start)));
         last = Some(last.map_or(start, |l| l.max(start)));
@@ -790,6 +805,26 @@ mod billing_tests {
         )
         .is_err());
         assert!(sum_stats_field(&json!({"next_cursor": null}), "compute_requests").is_err());
+    }
+
+    #[test]
+    fn rejects_present_nonnumeric_platform_metrics() {
+        for value in [json!(null), json!("invalid")] {
+            let body = json!({"data": [
+                {"timestamp": "2026-10-31T18:00:00Z", "compute_requests": value}
+            ]});
+            assert!(sum_stats_field(&body, "compute_requests").is_err());
+        }
+    }
+
+    #[test]
+    fn empty_platform_metrics_are_valid_for_traffic_but_unavailable_for_billing() {
+        let body = json!({"data": []});
+        assert_eq!(
+            sum_stats_field(&body, "compute_requests").unwrap(),
+            (0.0, None, None)
+        );
+        assert!(record_billing_field(&mut json!({}), "compute_requests", &body).is_err());
     }
 
     #[test]

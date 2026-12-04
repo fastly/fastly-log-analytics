@@ -17,6 +17,7 @@ const scorer = {
   billed_ms: 1_500_000,
   kv_class_a: 4,
   kv_class_b: 250_000,
+  bandwidth_bytes: 0,
   app_requests: 350_000,
   worker_requests: 0,
   app_vcpu_ms: 75_000,
@@ -74,6 +75,22 @@ describe('highScaleIncurredLines', () => {
     expect(kv?.usd).toBeCloseTo((4 / 1e6) * 6.5 + (250_000 / 1e6) * 0.55, 10)
   })
 
+  it('includes scorer bandwidth in delivery cost', () => {
+    const lines = highScaleIncurredLines({
+      ...base, compute: { ...scorer, bandwidth_bytes: 10e9 }, rates: RATES,
+    })
+    const delivery = lines.find(line => line.id === 'delivery')!
+    expect(delivery.parts?.[0].usd).toBeCloseTo(1.6)
+    expect(delivery.detail).toContain('20.00 GB')
+  })
+
+  it('marks delivery unavailable when scorer bandwidth was not measured', () => {
+    const lines = highScaleIncurredLines({
+      ...base, compute: { ...scorer, bandwidth_bytes: null }, rates: RATES,
+    })
+    expect(lines.find(line => line.id === 'delivery')).toMatchObject({ usd: null, source: 'none' })
+  })
+
   it('applies the monthly CDN request free tier at its exact boundary', () => {
     const atFreeTier = highScaleIncurredLines({
       ...base,
@@ -109,6 +126,20 @@ describe('highScaleIncurredLines', () => {
 
     expect(lines.find((l) => l.id === 'compute')?.usd).toBeCloseTo(0.001 + 0.03, 10)
     expect(lines.find((l) => l.id === 'kv')?.usd).toBe(0)
+  })
+
+  it('honors an explicitly zero vCPU rate even when the legacy rate is nonzero', () => {
+    const lines = highScaleIncurredLines({
+      ...base,
+      compute: { ...scorer, requests: 1_000, vcpu_ms: 50_000 },
+      rates: {
+        ...RATES,
+        compute_request_rate_per_million: 0,
+        compute_vcpu_excess_rate_per_second: 0,
+        compute_vcpu_rate_per_million_ms: 1,
+      },
+    })
+    expect(lines.find((line) => line.id === 'compute')?.usd).toBe(0)
   })
 
   it('marks the scorer lines unavailable when Fastly stats cannot be read', () => {

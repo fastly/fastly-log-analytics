@@ -345,6 +345,24 @@ test.describe('Usage & Cost Estimator Page Contract (/usage)', () => {
       await expect(page.getByText(rate)).toBeVisible({ timeout: 5_000 })
     }
   })
+
+  test('monthly estimate responds to changes in total requests', async ({ page }) => {
+    const prefill = page.waitForResponse((response) =>
+      new URL(response.url()).pathname === '/api/usage/prefill',
+    )
+    await gotoHeading(page, '/usage', 'System Usage')
+    const requests = page.getByRole('spinbutton', { name: 'Total requests per day' })
+    await requests.scrollIntoViewIfNeeded()
+    await expect(requests).toBeVisible()
+    expect((await prefill).ok()).toBe(true)
+    const total = page.locator('[data-estimate-line]')
+      .filter({ hasText: 'Total Estimated Monthly Cost' })
+      .locator(':scope > div > div').last()
+    await requests.fill('1000000000')
+    const initial = await total.innerText()
+    await requests.fill('5000000000')
+    await expect(total).not.toHaveText(initial)
+  })
 })
 
 const bucket = (minutesAgo: number) => new Date(Date.now() - minutesAgo * 60_000).toISOString()

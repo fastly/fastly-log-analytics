@@ -1,6 +1,68 @@
 import { describe, expect, it } from 'vitest'
 import { calculate, DEFAULTS, priceQuantities, reducer, scorerPrefillFromUsage, type CalcState } from './costCalculatorModel'
 
+describe('High-Scale estimator inputs', () => {
+  it('keeps edited traffic when measured prefill arrives while accepting configured prices', () => {
+    const edited = reducer(DEFAULTS, { type: 'SET', key: 'reqDay', value: 100_000_000 })
+    const result = reducer(edited, {
+      type: 'PREFILL',
+      prefill: { requests_per_day: 384_023, edge_requests_per_day: 300_000, class_a_rate_per_1k: 0.012 } as never,
+    })
+    expect(result.reqDay).toBe(100_000_000)
+    expect(result.rateA).toBe(0.012)
+  })
+
+  it('scales edge traffic when total traffic changes unless edge traffic was edited separately', () => {
+    const scaled = reducer(DEFAULTS, { type: 'SET', key: 'reqDay', value: 10_000_000 })
+    expect(scaled.edgeReqDay).toBe(8_000_000)
+    expect(calculate(scaled).reqDayEffective).toBeGreaterThan(calculate(DEFAULTS).reqDayEffective)
+    const customEdge = reducer(scaled, { type: 'SET', key: 'edgeReqDay', value: 900_000 })
+    expect(reducer(customEdge, { type: 'SET', key: 'reqDay', value: 20_000_000 }).edgeReqDay).toBe(900_000)
+  })
+
+  it('preserves the edge ratio when total traffic temporarily becomes zero', () => {
+    const empty = reducer(DEFAULTS, { type: 'SET', key: 'reqDay', value: 0 })
+    const restored = reducer(empty, { type: 'SET', key: 'reqDay', value: 1_000_000 })
+    expect(restored.edgeReqDay).toBe(800_000)
+  })
+
+  it('charges the configured CDN request rate for projected raw-file reads', () => {
+    const state = reducer({ ...DEFAULTS, logPeriod: 1, logNodes: 10, edgeReqDay: 20_000_000 }, {
+      type: 'PREFILL', prefill: { cdn_request_rate_per_10k: 0.02 } as never,
+    })
+    const result = calculate(state)
+    expect(result.logFilesPerMonth).toBeGreaterThan(1_000_000)
+    expect(result.costCdnRequests).toBeCloseTo((result.logFilesPerMonth - 1_000_000) / 10_000 * 0.02)
+    expect(calculate({ ...state, cdnEnabled: false }).costCdnRequests).toBe(0)
+  })
+
+  it('does not infer CDN delivery pricing from the storage region', () => {
+    const state = reducer(DEFAULTS, {
+      type: 'PREFILL', prefill: { fos_region: 'us-east-1' } as never,
+    })
+    expect(state.billingZone).toBe(DEFAULTS.billingZone)
+    expect(state.rateEgress).toBe(DEFAULTS.rateEgress)
+  })
+
+  it('counts RUM raw-object uploads and reads rather than one upload per beacon', () => {
+    const base = { ...DEFAULTS, reqDay: 0, edgeReqDay: 0, rumBeaconsDay: 0 }
+    const withoutRum = calculate(base)
+    const withRum = calculate({ ...base, rumBeaconsDay: 1_000_000 })
+    expect(withRum.classAPerMonth - withoutRum.classAPerMonth).toBe(3_300_000 + 288 * 30 * 3)
+    expect(withRum.classBPerMonth - withoutRum.classBPerMonth).toBe(3_300_000 + 288 * 30 * 5)
+    expect(withRum.costCdnRequests - withoutRum.costCdnRequests).toBeCloseTo(2.3)
+  })
+
+  it('counts the RUM archive once without inventing a second Parquet storage tier', () => {
+    const base = { ...DEFAULTS, rumBeaconsDay: 0 }
+    const result = calculate({ ...base, rumBeaconsDay: 1_000_000 })
+    const archive = result.storageTiers.find(tier => tier.label === 'RUM archive')
+    expect(archive).toBeDefined()
+    expect(result.storageTiers.find(tier => tier.label === 'RUM data')).toBeUndefined()
+    expect(result.totalGBStored - calculate(base).totalGBStored).toBeCloseTo(archive!.gbMonths, 10)
+  })
+})
+
 const withScorer = (over: Partial<CalcState> = {}): CalcState => ({
   ...DEFAULTS,
   edgeReqDay: 1_000_000,

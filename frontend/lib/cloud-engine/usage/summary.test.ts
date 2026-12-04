@@ -1500,6 +1500,21 @@ describe("incurredCost", () => {
     loggedComputeVcpuMs: 1e6,
   };
 
+  it("includes Compute bandwidth alongside front bandwidth using the configured egress rate", () => {
+    const { lines } = incurredCost({
+      ...base,
+      settings: { ...settings, cdn_egress_rate_per_gb: 0.2 },
+      billing: {
+        requests: 0, executionTimeMs: 0, billedTimeMs: 0, coveredFrom: null, coveredTo: null,
+        cdnBandwidthBytes: 90e9, computeBandwidthBytes: 25e9, cdnRequests: 0,
+        kvClassA: 0, kvClassB: 0, secrets: 0,
+      },
+    });
+    const delivery = lines.find((line) => line.id === "delivery")!;
+    expect(delivery.parts?.[0].usd).toBeCloseTo(3);
+    expect(delivery.detail).toContain("115.00 GB");
+  });
+
   it("prices every Fastly product the install uses from Fastly's billed figures, front-service requests and bytes included", () => {
     const { total, lines } = incurredCost({
       ...base,
@@ -1544,6 +1559,19 @@ describe("incurredCost", () => {
     });
     const delivery = lines.find((l) => l.id === "delivery")!;
     expect(delivery.usd).toBe(0);
+    expect(delivery.detail).toContain("Compute bandwidth from Fastly stats");
+  });
+
+  it("does not present delivery as complete when scorer bandwidth is unavailable", () => {
+    const { lines } = incurredCost({
+      ...base,
+      billing: {
+        requests: 0, executionTimeMs: 0, billedTimeMs: 0, coveredFrom: null, coveredTo: null,
+        computeBandwidthBytes: 0, cdnBandwidthBytes: 0, cdnRequests: 0, kvClassA: 0, kvClassB: 0, secrets: 0,
+        scorerUnavailable: "request_failed",
+      },
+    });
+    expect(lines.find((line) => line.id === "delivery")).toMatchObject({ usd: null, source: "none" });
   });
 
   it("falls back to logged Compute and egress and leaves KV and secrets unpriced without Fastly figures", () => {
@@ -2036,6 +2064,13 @@ describe("session scorer billing", () => {
     covered_from: 0,
     covered_to: 86_400,
   };
+
+  it("includes the scorer service's measured bandwidth in delivery", () => {
+    const billing = parseComputeBilling({
+      services: [{ ...app, bandwidth: 3e9 }, { ...scorer, bandwidth: 5e9 }],
+    });
+    expect(billing.computeBandwidthBytes).toBe(8e9);
+  });
 
   it("keeps the scorer out of the app and worker totals and records it separately", () => {
     const billing = parseComputeBilling({ services: [app, scorer] });

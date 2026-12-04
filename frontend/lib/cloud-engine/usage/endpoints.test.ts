@@ -168,7 +168,7 @@ describe("buildCloudUsageEndpoints", () => {
       sample_rate: 100,
       edge_only: true,
       estimated_bytes_per_line: 1200,
-      billing_zone: "MBZ100",
+      billing_zone: "MBZ200",
       fos_region: "us-east-1",
     });
     expect(prefill.cloud_measured).toBeDefined();
@@ -176,7 +176,7 @@ describe("buildCloudUsageEndpoints", () => {
     const rates = endpoints.prefillRates();
     expect(rates).toMatchObject({
       class_a_rate_per_1k: fixtureUsageInput.settings.class_a_rate_per_1k,
-      billing_zone: "MBZ100",
+      billing_zone: "MBZ200",
     });
 
     const defaultZoneRates = buildCloudUsageEndpoints({

@@ -18,9 +18,7 @@ import {
   type BillingZone,
   BILLING_ZONE_RATES,
   BILLING_ZONE_DESCRIPTIONS,
-  billingZoneForFosRegion,
   RAW_LOG_COMPRESSION_RATIO,
-  RUM_COMPRESSED_BYTES_PER_BEACON,
   type CalcState,
   type CalcAction,
   DEFAULTS,
@@ -37,9 +35,7 @@ export {
   type BillingZone,
   BILLING_ZONE_RATES,
   BILLING_ZONE_DESCRIPTIONS,
-  billingZoneForFosRegion,
   RAW_LOG_COMPRESSION_RATIO,
-  RUM_COMPRESSED_BYTES_PER_BEACON,
   type CalcState,
   type CalcAction,
   DEFAULTS,
@@ -140,7 +136,7 @@ export function Inputs({ s, r, set }: InputsProps) {
     <section>
       <h3 className='text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-3'>Your Traffic &amp; Config</h3>
       <div className='space-y-0'>
-        <Row label='Total requests per day' tooltip="Total requests your Fastly service handles per day (including both Edge and Shield).">
+        <Row label='Total requests per day' tooltip="Total requests your Fastly service handles per day (including both Edge and Shield). Changing this also scales Edge requests until you edit Edge requests separately.">
           <NumInput value={s.reqDay} onChange={set('reqDay')} wide />
         </Row>
         <Row label='Log sample rate (%)' tooltip="Percentage of requests logged. 100 = all requests, 1 = 1% of requests.">
@@ -208,13 +204,13 @@ export function Inputs({ s, r, set }: InputsProps) {
         <Row label='CDN fronting FOS reads' tooltip="Use a Fastly CDN service to cache reads from Fastly Object Storage, reducing Class B operations.">
           <Switch aria-label="CDN fronting FOS reads" checked={s.cdnEnabled} onCheckedChange={set('cdnEnabled')} />
         </Row>
-        <Row label='Data retention (days)' tooltip="The service's data retention. ClickHouse rows and FOS archive Parquet artifacts are deleted after this many days (archive a day later). A retention of 0 keeps data forever and is modelled as a year here. Deleted objects are still billed for the 30-day FOS minimum.">
+        <Row label='Data retention (days)' tooltip={`The service's data retention. ClickHouse rows and FOS archive Parquet artifacts are deleted after this many days (archive a day later). A retention of 0 keeps data forever and is modelled as a year here. Deleted objects are still billed for the configured ${s.minDays}-day minimum.`}>
           <NumInput value={s.retentionDays} onChange={set('retentionDays')} min={1} />
         </Row>
         <Row label='RUM retention (days)' tooltip="The service's RUM retention, which can differ from the request retention. It sizes RUM storage and the RUM archive artifacts.">
           <NumInput value={s.rumRetentionDays} onChange={set('rumRetentionDays')} min={1} />
         </Row>
-        <Row label='Auto-delete raw .zst logs after ingest' tooltip="Delete raw .zst log files after their consolidated archive checkpoint commits plus a 15-minute grace window (steady-state window = snapshot interval + 15m). Objects are still billed for the FOS minimum 30 days, but this prevents redundant long-term storage.">
+        <Row label='Auto-delete raw .zst logs after ingest' tooltip={`Delete raw .zst log files after their consolidated archive checkpoint commits plus a 15-minute grace window (steady-state window = snapshot interval + 15m). Objects are still billed for the configured ${s.minDays}-day minimum, but this prevents redundant long-term storage.`}>
           <Switch aria-label="Auto-delete raw .zst logs after ingest" checked={s.deleteLogs} onCheckedChange={set('deleteLogs')} />
         </Row>
       </div>
@@ -224,6 +220,7 @@ export function Inputs({ s, r, set }: InputsProps) {
         objectsPerDay={r.objectsPerDay}
         objectsBilled={r.objectsBilled}
         activeServiceId={activeServiceId}
+        billedDaysLabel={s.minDays}
       />
     </section>
   )
@@ -339,11 +336,6 @@ export function Pricing({ s, setZone }: PricingProps) {
           selectedZone={s.billingZone || 'MBZ200'}
           egressRate={s.rateEgress}
           onSelectZone={(zone) => setZone?.(zone)}
-          autoDerivedLabel={
-            s.fosRegion && s.billingZone === billingZoneForFosRegion(s.fosRegion)
-              ? `(auto: ${s.fosRegion})`
-              : null
-          }
         />
 
         <div className='space-y-0'>
@@ -351,6 +343,7 @@ export function Pricing({ s, setZone }: PricingProps) {
           <Row label='Object Storage Class B ($/1,000 ops)'><ReadOnlyValue value={s.rateB} /></Row>
           <Row label='Object Storage ($/GB/month)'><ReadOnlyValue value={s.rateStorage} /></Row>
           <Row label='CDN bandwidth ($/GB)'><ReadOnlyValue value={s.rateEgress} /></Row>
+          <Row label='CDN requests ($/10,000 reqs)'><ReadOnlyValue value={s.rateCdnRequests} /></Row>
         </div>
         <div className='mt-2 text-[11px] text-muted-foreground'>
           Rates are global defaults. Update them on the <a href={buildServiceHref('/admin', activeServiceId)} className='underline font-medium hover:text-foreground'>admin page</a>.
@@ -391,10 +384,11 @@ export function Results({ s, r }: ResultsProps) {
         />
         <ResultRow
           label='CDN delivery'
-          detail={`${r.cdnEgressGB.toFixed(3)} GB egress @ $${s.rateEgress.toFixed(2)}/GB`}
-          cost={formatUSD(r.costEgress)}
+          detail={`${r.cdnEgressGB.toFixed(3)} GB egress · ${fmtN(Math.round(r.cdnRequestsPerMonth))} raw-file reads`}
+          cost={formatUSD(r.costEgress + r.costCdnRequests)}
           parts={[
             { label: 'Egress', cost: formatUSD(r.costEgress) },
+            { label: 'Requests', cost: formatUSD(r.costCdnRequests) },
           ]}
         />
         {s.scoringEnabled && (
@@ -424,7 +418,7 @@ export function Results({ s, r }: ResultsProps) {
         {s.rumBeaconsDay > 0 && (
           <ResultRow
             label='Real User Monitoring (RUM) Cost Portion'
-            detail={`${fmtN(Math.round(r.rumBeaconsMonth))} beacons · ${Math.max(0.001, r.rumParquetGBMonths).toFixed(3)} GB RUM storage (included in Object Storage above)`}
+            detail={`${fmtN(Math.round(r.rumBeaconsMonth))} beacons · ${r.rumArchiveGBMonths.toFixed(3)} GB-month RUM archive (included in Object Storage above)`}
             cost={formatUSD(r.costRum)}
           />
         )}
@@ -447,11 +441,11 @@ export function Results({ s, r }: ResultsProps) {
             ['Log files written / month', fmtN(Math.round(r.logFilesPerMonth))],
             ['Archive Parquet batches pushed to FOS / month', fmtN(Math.round(r.parquetFilesPerMonth))],
             ['DR state snapshots / month', fmtN(Math.round(r.drStateSnapshotsPerMonth))],
-            ['Billed footprint (30d min)', fmtN(Math.round(r.objectsBilled)) + ' objects'],
+            [`Billed footprint (${s.minDays}d min)`, fmtN(Math.round(r.objectsBilled)) + ' objects'],
             ['Syncs / month', fmtN(Math.round(r.syncsPerMonth))],
             ...(s.rumBeaconsDay > 0 ? [
               ['RUM beacons / month', fmtN(Math.round(r.rumBeaconsMonth))],
-              ['RUM footprint / month', Math.max(0.001, r.rumParquetGBMonths).toFixed(3) + ' GB-mo'],
+              ['RUM archive footprint / month', r.rumArchiveGBMonths.toFixed(3) + ' GB-mo'],
             ] : []),
           ].map(([label, value]) => (
             <div key={label} className='flex justify-between text-xs py-0.5'>
@@ -511,7 +505,7 @@ export function CostCalculator({ prefillData, prefillNote, scorerUsage }: CostCa
       <p className='text-xs text-muted-foreground leading-relaxed'>
         * Estimates assume ~{RAW_LOG_COMPRESSION_RATIO}× ZSTD compression for raw JSON logs (.zst), ~4× compression of log JSON to Parquet (ZSTD), and client-side RUM beacon batching. Consolidated FOS archive flushes and DR state snapshots (meta/dr_state.json) run on the configured snapshot interval, keeping raw logs in FOS for snapshot interval + 15m grace before auto-delete. Storage is billed in GB-hours;
         the calculator converts to GB-months (1 month = 720 hours). Each object is billed for a minimum
-        of {s.minDays} days regardless of when it is deleted. Analytical queries execute against ClickHouse, so interactive dashboard reads do not incur FOS Class B operations. Actual usage may vary.
+        of {s.minDays} days regardless of when it is deleted. Analytical queries execute against ClickHouse, so interactive dashboard reads do not incur FOS Class B operations. RUM archive size and operation counts are rough approximations: beacon counts do not measure the number of metric rows. This estimate excludes Kubernetes, ClickHouse, Postgres and other hosting costs, plus RUM raw-log storage and bandwidth. Account-wide usage, contract terms and unmeasured operations may change the bill.
       </p>
     </div>
   )

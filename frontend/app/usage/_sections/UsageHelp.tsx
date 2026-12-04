@@ -76,13 +76,13 @@ export const ClassBOpsHelp = () => (
 
 export const EstimatedIncurredCostHelp = () => (
   <HelpSection
-    intro="Estimates total infrastructure spend for the selected window across Fastly Object Storage (storage + Class A/B ops), CDN egress, and Compute execution where applicable."
+    intro="Estimates available Fastly usage costs for the selected window, including Object Storage, CDN delivery, and Compute where measured. It is not an invoice or a complete infrastructure cost."
     items={[
       {
         icon: DollarSign,
         color: 'text-emerald-500',
         label: 'Formula & Coverage',
-        body: 'Applies your configured Admin Settings rates to measured service-local usage. If any stream reports partial coverage, the card explicitly flags which cost component is excluded.',
+        body: 'Uses your configured Admin Settings rates and available usage data. Missing measurements, account-wide allowances, contract terms, and hosting costs can change the bill.',
       },
       {
         icon: Calculator,

@@ -60,6 +60,12 @@ export function highScaleIncurredLines(input: {
 }): IncurredCostLine[] {
   const r = input.rates
   const accountOps = input.operationsSource === 'fastly'
+  const compute = input.compute
+  const scorerBandwidthUnavailable =
+    (compute?.source === 'logged' || (compute?.source === 'unavailable' && compute.scope === 'scorer')) ||
+    (compute?.source === 'fastly' && compute.scope === 'scorer' && compute.bandwidth_bytes == null)
+  const scorerGb = compute?.source === 'fastly' && compute.scope === 'scorer' ? (compute.bandwidth_bytes ?? 0) / 1e9 : 0
+  const deliveryGb = input.egressGb == null ? null : input.egressGb + scorerGb
   const lines: IncurredCostLine[] = [
     input.billedGbHours == null
       ? { id: 'storage', label: 'Object Storage', usd: null, detail: 'Storage measurement unavailable', source: 'none' }
@@ -77,23 +83,23 @@ export function highScaleIncurredLines(input: {
       detail: `A ${fmt(input.classA)} · B ${fmt(input.classB)}${accountOps ? ' (account-wide)' : ''}`,
       source: accountOps ? 'fastly' : 'logged',
     },
-    input.egressGb == null || input.cdnRequests == null
-      ? { id: 'delivery', label: 'CDN delivery', usd: null, detail: 'Delivery measurement unavailable', source: 'none' }
+    deliveryGb == null || input.cdnRequests == null || scorerBandwidthUnavailable
+      ? { id: 'delivery', label: 'CDN delivery', usd: null, detail: scorerBandwidthUnavailable ? 'Scorer bandwidth measurement unavailable' : 'Delivery measurement unavailable', source: 'none' }
       : {
           id: 'delivery',
           label: 'CDN delivery',
           usd:
-            priceCdnEgress(input.egressGb * 30 / input.coveredDays, r.cdn_egress_rate_per_gb) * input.coveredDays / 30 +
+            priceCdnEgress(deliveryGb * 30 / input.coveredDays, r.cdn_egress_rate_per_gb) * input.coveredDays / 30 +
             priceCdnRequests(
               input.cdnRequests * 30 / input.coveredDays,
               r.cdn_request_rate_per_10k ?? LIST_RATES.cdn_request_rate_per_10k,
             ) * input.coveredDays / 30,
-          detail: `${input.egressGb.toFixed(2)} GB · ${fmt(input.cdnRequests)} reqs over ${input.coveredDays} days`,
+          detail: `${deliveryGb.toFixed(2)} GB · ${fmt(input.cdnRequests)} reqs over ${input.coveredDays} days${scorerGb > 0 ? ' (includes scorer Fastly stats)' : ''}`,
           source: 'logged',
           parts: [
             {
               label: 'Egress',
-              usd: priceCdnEgress(input.egressGb * 30 / input.coveredDays, r.cdn_egress_rate_per_gb) * input.coveredDays / 30,
+              usd: priceCdnEgress(deliveryGb * 30 / input.coveredDays, r.cdn_egress_rate_per_gb) * input.coveredDays / 30,
             },
             {
               label: 'Requests',
@@ -106,7 +112,6 @@ export function highScaleIncurredLines(input: {
         },
   ]
 
-  const compute = input.compute
   if (compute?.source === 'logged') {
     // Each logged preflight is one Compute request; vCPU and KV operations aren't logged.
     const sampled = compute.sample_rate != null && compute.sample_rate < 100 ? `, scaled from ${compute.sample_rate}% sample` : ''

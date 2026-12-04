@@ -21,7 +21,6 @@ import type { MeasuredEstimate } from '@/lib/cloud-engine/usage/estimatePrefill'
 import { BillingZoneSelector, MinimumChargeNotice } from './BillingNoticeComponents'
 import {
   BILLING_ZONE_RATES,
-  billingZoneForFosRegion,
   type BillingZone,
   NumInput,
   ReadOnlyValue,
@@ -210,6 +209,7 @@ export function CloudCostCalculator({ prefillData, prefillNote, rates: configure
     if (prefillInputs.edgeOnly !== undefined) base.edgeOnly = prefillInputs.edgeOnly
     if (prefillInputs.deleteAfter !== undefined) base.deleteAfter = prefillInputs.deleteAfter
     if (prefillInputs.retentionDays !== undefined) base.retentionDays = prefillInputs.retentionDays
+    if (prefillInputs.minBilledDays !== undefined) base.minBilledDays = prefillInputs.minBilledDays
     if (prefillInputs.rumLogPeriodS !== undefined) base.rumLogPeriodS = prefillInputs.rumLogPeriodS
     if (prefillInputs.rumSamplePct !== undefined) base.rumSamplePct = prefillInputs.rumSamplePct
     if (prefillInputs.rumRetentionDays !== undefined) base.rumRetentionDays = prefillInputs.rumRetentionDays
@@ -233,17 +233,9 @@ export function CloudCostCalculator({ prefillData, prefillNote, rates: configure
     const value = prefillData?.rates?.[key] ?? configuredRates?.[key]
     if (value != null) rates[key] = value
   }
-  const autoDerivedZone =
-    !selectedZone &&
-    prefillData?.fosRegion &&
-    Math.abs(rates.cdn_egress_rate_per_gb - LIST_PRICE_RATES.cdn_egress_rate_per_gb) < 0.001
-      ? billingZoneForFosRegion(prefillData.fosRegion)
-      : null
-  const activeZone = selectedZone ?? autoDerivedZone ?? zoneForRate(rates.cdn_egress_rate_per_gb)
+  const activeZone = selectedZone ?? zoneForRate(rates.cdn_egress_rate_per_gb)
   if (selectedZone) {
     rates.cdn_egress_rate_per_gb = BILLING_ZONE_RATES[selectedZone]
-  } else if (autoDerivedZone) {
-    rates.cdn_egress_rate_per_gb = BILLING_ZONE_RATES[autoDerivedZone]
   }
 
   // Install costs stay canonical, but the scorer's per-request figures follow its measured traffic.
@@ -322,10 +314,10 @@ export function CloudCostCalculator({ prefillData, prefillNote, rates: configure
               <Row label="Average bytes per log line" tooltip="Average uncompressed bytes per logged request. Compressed in Object Storage (.zst) and Parquet.">
                 <NumInput aria-label="Average bytes per log line" value={lineBytesUncompressed} onChange={setLineBytes} min={1} wide />
               </Row>
-              <Row label="Data retention (days)" tooltip="How many days Parquet logs and summary bundles are kept in Object Storage. Deleted objects are still billed for the 30-day FOS minimum.">
+              <Row label="Data retention (days)" tooltip={`How many days Parquet logs and summary bundles are kept in Object Storage. Deleted objects are still billed for the configured ${inputs.minBilledDays}-day minimum.`}>
                 <NumInput aria-label="Data retention (days)" value={inputs.retentionDays} onChange={set('retentionDays')} min={1} />
               </Row>
-              <Row label="Auto-delete raw .zst logs after ingest" tooltip="Delete raw .zst log files after ingest into Parquet. Objects are still billed for the FOS minimum 30 days, but this prevents redundant long-term storage.">
+              <Row label="Auto-delete raw .zst logs after ingest" tooltip={`Delete raw .zst log files after ingest into Parquet. Objects are still billed for the configured ${inputs.minBilledDays}-day minimum, but this prevents redundant long-term storage.`}>
                 <Switch aria-label="Auto-delete raw .zst logs after ingest" checked={inputs.deleteAfter} onCheckedChange={set('deleteAfter')} />
               </Row>
               {prefillData?.rumEnabled && (
@@ -368,7 +360,6 @@ export function CloudCostCalculator({ prefillData, prefillNote, rates: configure
               selectedZone={activeZone}
               egressRate={rates.cdn_egress_rate_per_gb}
               onSelectZone={setSelectedZone}
-              autoDerivedLabel={autoDerivedZone && prefillData?.fosRegion ? `(auto: ${prefillData.fosRegion})` : null}
             />
 
             <div className="space-y-0">
@@ -418,7 +409,7 @@ export function CloudCostCalculator({ prefillData, prefillNote, rates: configure
               ['Est. volume / month (.zst compressed)', formatBytes(result.linesPerDay * 30 * inputs.gzBytesPerLine)],
               ['Log files written / month', fmtN(Math.round(result.filesPerDay * 30))],
               ['Window Parquet / summary files / month', fmtN(Math.round(result.summaries.windowFilesPerDay * 30))],
-              ['Billed footprint (30d min)', `${fmtN(Math.round(objectsBilled))} objects`],
+              [`Billed footprint (${inputs.minBilledDays}d min)`, `${fmtN(Math.round(objectsBilled))} objects`],
             ].map(([label, value]) => (
               <div key={label} className="flex justify-between text-xs py-0.5">
                 <span className="text-muted-foreground">{label}</span>
@@ -430,7 +421,7 @@ export function CloudCostCalculator({ prefillData, prefillNote, rates: configure
       </div>
 
       <p className="text-xs text-muted-foreground leading-relaxed">
-        * Estimates use this service&apos;s live request volume and logging configuration with the canonical Cloud steady-state model for storage, CDN delivery, Compute, KV, and Secret Store. Storage is billed in GB-hours (1 month = 720 hours) with a {inputs.minBilledDays}-day minimum per object regardless of when it is deleted. Cloud DR state mirroring (<code>meta/cloud_dr_state.json</code>) is event-driven on settings and saved view updates. Actual usage may vary.
+        * Estimates use this service&apos;s live request volume and logging configuration with the canonical Cloud steady-state model for storage, CDN delivery, Compute, KV, and Secret Store. Storage is billed in GB-hours (1 month = 720 hours) with a {inputs.minBilledDays}-day minimum per object regardless of when it is deleted. Cloud DR state mirroring (<code>meta/cloud_dr_state.json</code>) is event-driven on settings and saved view updates. Account-wide usage, contract terms, unmeasured dashboard activity and other costs may change the bill.
       </p>
     </div>
   )

@@ -20,23 +20,16 @@ export function BillingZoneSelector({
   selectedZone,
   egressRate,
   onSelectZone,
-  autoDerivedLabel,
 }: {
   selectedZone: BillingZone
   egressRate: number
   onSelectZone: (zone: BillingZone) => void
-  autoDerivedLabel?: string | null
 }) {
   return (
     <div className="mb-4 space-y-2 p-3 bg-muted/40 rounded-lg border border-border/50">
       <div className="flex items-center justify-between">
         <span className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
           Delivery Billing Zone
-          {autoDerivedLabel ? (
-            <span className="ml-1.5 font-normal normal-case text-muted-foreground/80">
-              {autoDerivedLabel}
-            </span>
-          ) : null}
         </span>
         <span className="text-xs font-semibold text-primary">
           ${egressRate.toFixed(2)} / GB

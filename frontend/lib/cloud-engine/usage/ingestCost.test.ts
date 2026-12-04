@@ -89,7 +89,7 @@ describe("high-RPS ingest costs", () => {
     const vcpu = estimateMonthly(
       inputs,
       units,
-      { ...zeroRates, compute_vcpu_rate_per_million_ms: 1 },
+      { ...zeroRates, compute_vcpu_rate_per_million_ms: 1, compute_vcpu_excess_rate_per_second: 0.001 },
       DEFAULT_COMPACTION,
       { relay: 0 },
     );

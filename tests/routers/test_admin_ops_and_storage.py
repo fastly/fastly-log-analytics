@@ -1109,6 +1109,7 @@ def test_log_accounting_clickhouse_row_counts_per_bucket():
     assert fake_ch.query.call_count == 1
 
 
+@pytest.mark.no_postgres
 def test_usage_logging_settings_zones_and_validation(client, tmp_path, monkeypatch):
     monkeypatch.setattr(_svc_config, "SYSTEM_DATA_DIR", tmp_path)
     monkeypatch.setattr(_svc_config, "_USAGE_LOGGING_CONFIG_PATH", tmp_path / "usage_logging.json")
@@ -1121,10 +1122,25 @@ def test_usage_logging_settings_zones_and_validation(client, tmp_path, monkeypat
         assert p.json()["cdn_egress_rate_per_gb"] == expected_rate
 
     assert client.patch("/api/admin/usage-logging", json={"billing_zone": "INVALID_ZONE"}).status_code in (400, 422)
-    rate_fields = "retention_days class_a_rate_per_1k class_b_rate_per_10k cdn_egress_rate_per_gb storage_rate_per_gb_month min_billed_days"
-    for field in rate_fields.split():
+    for field in ("retention_days", "min_billed_days"):
         for bad_val in (0, -1):
             assert client.patch("/api/admin/usage-logging", json={field: bad_val}).status_code in (400, 422)
+
+    for field in (
+        "class_a_rate_per_1k",
+        "class_b_rate_per_10k",
+        "cdn_egress_rate_per_gb",
+        "cdn_request_rate_per_10k",
+        "storage_rate_per_gb_month",
+    ):
+        assert client.patch("/api/admin/usage-logging", json={field: -1}).status_code in (400, 422)
+        assert client.patch("/api/admin/usage-logging", json={field: 0}).status_code == 200
+        assert client.get("/api/admin/usage-logging").json()[field] == 0
+        assert client.patch(
+            "/api/admin/usage-logging",
+            content=f'{{"{field}": 1e309}}',
+            headers={"content-type": "application/json"},
+        ).status_code in (400, 422)
 
 
 SCORER_RATE_DEFAULTS = {
@@ -1743,6 +1759,22 @@ def test_prefill_nodes_per_flush_averages_recent_high_scale_request_flushes():
     assert recovered["avg_nodes_per_flush"] == 3
     assert per_flush.call_args_list[0].args == (svc,)
     assert per_flush.call_args_list[0].kwargs == {}
+
+
+@pytest.mark.no_postgres
+def test_prefill_preserves_configured_egress_rate_for_other_regions():
+    from backend.routers.usage import _compute_prefill_rates
+
+    with (
+        patch(
+            "backend.config.load_usage_logging_config",
+            return_value={"billing_zone": "MBZ200", "cdn_egress_rate_per_gb": 0.12},
+        ),
+        patch("backend.config.load_config", return_value={"fos_region": "us-east"}),
+    ):
+        result, _ = _compute_prefill_rates({"name": "svc-region"}, include_metadata_averages=False)
+    assert result["cdn_egress_rate_per_gb"] == 0.12
+    assert result["billing_zone"] == "MBZ200"
 
 
 def test_prefill_rates_follow_the_services_own_retention_and_mode(tmp_path, monkeypatch):

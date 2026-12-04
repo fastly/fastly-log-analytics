@@ -118,7 +118,20 @@ test("runtime-backed setup, passkeys, invites, role changes, revocation and logo
 
   if (process.env.FLP_E2E_NATIVE === "1") {
     await test.step("rendered Cloud provisioning, fields, reconcile and teardown against native Rust", () =>
-      provisionNative(page));
+      provisionNative(page, async () => {
+        await page.goto("/usage?service=fixtureService");
+        const requests = page.getByRole("spinbutton", { name: "Total requests per day" });
+        await requests.scrollIntoViewIfNeeded();
+        await expect(requests).toBeVisible();
+        const total = page.locator("[data-estimate-line]")
+          .filter({ hasText: "Total Estimated Monthly Cost" })
+          .locator(":scope > div > div").last();
+        await requests.fill("1000000000");
+        const initial = await total.innerText();
+        await requests.fill("5000000000");
+        await expect(total).not.toHaveText(initial);
+        await page.goto("/admin");
+      }));
   }
 
   const usageResponse = await adminContext.request.patch(

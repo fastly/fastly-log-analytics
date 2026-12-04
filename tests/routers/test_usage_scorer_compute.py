@@ -54,6 +54,7 @@ def test_scorer_compute_reads_platform_metrics_for_the_scoring_service(monkeypat
             "compute_request_time_billed_ms": 900_000,
             "kv_store_class_a_operations": 3,
             "kv_store_class_b_operations": 150_000,
+            "bandwidth": 1_000_000_000,
         },
         {
             "start_time": HOUR1,
@@ -62,6 +63,7 @@ def test_scorer_compute_reads_platform_metrics_for_the_scoring_service(monkeypat
             "compute_request_time_billed_ms": 600_000,
             "kv_store_class_a_operations": 1,
             "kv_store_class_b_operations": 100_000,
+            "bandwidth": 500_000_000,
         },
     ]
     client, calls, logged_calls = _client(monkeypatch, {"enabled": True, "scoring_service_id": "svc-scorer"}, rows)
@@ -79,6 +81,7 @@ def test_scorer_compute_reads_platform_metrics_for_the_scoring_service(monkeypat
     assert body.billed_ms == pytest.approx(1_500_000)
     assert body.kv_class_a == 4
     assert body.kv_class_b == 250_000
+    assert body.bandwidth_bytes == 1_500_000_000
     assert [p.app_requests for p in body.data] == [200_000, 150_000]
     assert body.data[0].time == "2026-01-01T00:00:00Z"
     assert body.covered_from == "2026-01-01T00:00:00Z"
@@ -86,8 +89,26 @@ def test_scorer_compute_reads_platform_metrics_for_the_scoring_service(monkeypat
     assert [c["entity_id"] for c in calls] == ["svc-scorer"]
     assert calls[0]["granularity"] == "hour"
     assert "kv_store_class_b_operations" in calls[0]["fields"]
+    assert "bandwidth" in calls[0]["fields"]
     assert logged_calls == []
     assert SENTINEL not in resp.text
+
+
+@pytest.mark.no_postgres
+def test_scorer_compute_treats_sparse_missing_bandwidth_as_zero(monkeypatch):
+    rows = [{"start_time": HOUR0, "compute_requests": 1}, {"start_time": HOUR1, "bandwidth": 5}]
+    client, _, _ = _client(monkeypatch, {"scoring_service_id": "svc-scorer"}, rows)
+    body = client.get("/api/usage/compute", params=RANGE).json()
+    assert body["bandwidth_bytes"] == 5
+
+
+@pytest.mark.no_postgres
+def test_scorer_compute_leaves_bandwidth_unavailable_without_hourly_data(monkeypatch):
+    client, _, _ = _client(monkeypatch, {"scoring_service_id": "svc-scorer"}, [])
+    body = client.get("/api/usage/compute", params=RANGE).json()
+    assert body["source"] == "unavailable"
+    assert body["scope"] == "scorer"
+    assert body["bandwidth_bytes"] is None
 
 
 @pytest.mark.no_postgres

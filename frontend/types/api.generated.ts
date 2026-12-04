@@ -17487,6 +17487,8 @@ export interface components {
              * @default 0
              */
             billed_ms: number;
+            /** Bandwidth Bytes */
+            bandwidth_bytes?: number | null;
             /**
              * Kv Class A
              * @default 0

@@ -121,7 +121,7 @@ export interface CompactionInputs {
 export const DEFAULT_COMPACTION: CompactionInputs = {
   enabled: true,
   targetMb: 128,
-  hoursReadPerDay: 24,
+  hoursReadPerDay: 0,
 };
 
 /** One execution: 4 secret reads + create + complete + 2 calls per source within 32. */

@@ -23,6 +23,7 @@ export type ComputeUsageResponse =
       requests: number;
       vcpu_ms: number;
       billed_ms: number;
+      bandwidth_bytes?: number | null;
       kv_class_a?: number;
       kv_class_b?: number;
       /** Cloud's session scorer, billed apart from the app and worker totals above. */

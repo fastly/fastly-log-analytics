@@ -277,6 +277,7 @@ class UsageComputeResponse(BaseResponse):
     requests: int = 0
     vcpu_ms: float = 0
     billed_ms: float = 0
+    bandwidth_bytes: int | None = None
     kv_class_a: int = 0
     kv_class_b: int = 0
     app_requests: int = 0

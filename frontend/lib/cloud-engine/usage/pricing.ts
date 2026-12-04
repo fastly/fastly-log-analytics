@@ -242,7 +242,7 @@ export function billedVcpuForExecutions(
       : LIST_RATES.compute_vcpu_rounding_ms;
   const excessRatePerSecond =
     Number.isFinite(settings.compute_vcpu_excess_rate_per_second) &&
-    settings.compute_vcpu_excess_rate_per_second > 0
+    settings.compute_vcpu_excess_rate_per_second >= 0
       ? settings.compute_vcpu_excess_rate_per_second
       : Number.isFinite(settings.compute_vcpu_rate_per_million_ms) &&
           (settings.compute_vcpu_rate_per_million_ms ?? 0) > 0

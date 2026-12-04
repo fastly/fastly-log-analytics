@@ -2101,6 +2101,7 @@ export function parseComputeBilling(raw: unknown): ComputeBilling {
   };
   for (const service of body.services as Record<string, unknown>[]) {
     if (service.role === "scorer") {
+      billing.computeBandwidthBytes += num(service, "bandwidth", "billing.scorer");
       billing.scorer = {
         requests: num(service, "compute_requests", "billing.scorer"),
         vcpuMs: num(service, "compute_execution_time_ms", "billing.scorer"),
@@ -2412,7 +2413,7 @@ export function incurredCost(input: IncurredInput): {
     // (`/_tick`, `/_flush`) included, so price its Platform Metrics totals plus Compute egress on
     // app and worker. Logged `/fos/...` file deliveries stand in only when the front wasn't read.
     const frontRead = billing.cdnRequests !== null;
-    const bytes = frontRead ? (billing.cdnBandwidthBytes ?? 0) : input.loggedCdnBytes;
+    const bytes = (frontRead ? (billing.cdnBandwidthBytes ?? 0) : input.loggedCdnBytes) + billing.computeBandwidthBytes;
     const requests = frontRead
       ? (billing.cdnRequests ?? 0)
       : input.classB + (input.cdnHits ?? 0);
@@ -2437,10 +2438,12 @@ export function incurredCost(input: IncurredInput): {
       {
         id: "delivery",
         label: "CDN delivery",
-        usd: egressUsd + requestsUsd,
-        detail: `${gb(bytes).toFixed(2)} GB · ${fmt(requests)} front reqs${frontRead ? "" : " (logged)"}`,
-        source: frontRead ? "fastly" : "logged",
-        parts: [
+        usd: billing.scorerUnavailable ? null : egressUsd + requestsUsd,
+        detail: billing.scorerUnavailable
+          ? "Scorer bandwidth measurement unavailable"
+          : `${gb(bytes).toFixed(2)} GB · ${fmt(requests)} front reqs${frontRead ? "" : " (front logged; Compute bandwidth from Fastly stats)"}`,
+        source: billing.scorerUnavailable ? "none" : frontRead ? "fastly" : "logged",
+        parts: billing.scorerUnavailable ? undefined : [
           { label: "Egress", usd: egressUsd },
           { label: "Requests", usd: requestsUsd },
         ],

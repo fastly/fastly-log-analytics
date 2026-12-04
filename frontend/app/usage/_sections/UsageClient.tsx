@@ -410,6 +410,7 @@ export function UsagePageContent({
         activeServiceId={activeServiceId}
         onNavigateToAdmin={(href) => router.push(href)}
         compute={compute}
+        errorCompute={errorCompute}
         localStorageGbHours={localStorageGbHours}
         storageBillingComplete={storageWithMeta?.storage_billing_complete}
         storageBillingProvenance={storageWithMeta?.storage_billing_provenance}
@@ -482,6 +483,7 @@ export function UsagePageContent({
             />
           ) : (
             <CostCalculator
+              key={activeServiceId}
               prefillData={prefill ?? undefined}
               prefillNote={prefillNote}
               scorerUsage={compute}

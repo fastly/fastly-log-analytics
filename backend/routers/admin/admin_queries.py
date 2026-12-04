@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import io
 import logging
+import math
 import os
 import time
 from collections import deque
@@ -332,15 +333,17 @@ def update_usage_logging_settings(body: UsageLoggingUpdateBody) -> UsageLoggingC
 
     numeric_fields = (
         "retention_days",
+        "min_billed_days",
+    )
+    rate_fields = (
         "class_a_rate_per_1k",
         "class_b_rate_per_10k",
         "cdn_egress_rate_per_gb",
         "cdn_request_rate_per_10k",
         "storage_rate_per_gb_month",
-        "min_billed_days",
+        *SCORER_RATE_FIELDS,
     )
-    # Session-scoring Compute and KV rates; zero is valid (e.g. no vCPU rounding or a contract with no KV charge).
-    for fld in SCORER_RATE_FIELDS:
+    for fld in rate_fields:
         if fld not in updates:
             continue
         try:
@@ -350,7 +353,7 @@ def update_usage_logging_settings(body: UsageLoggingUpdateBody) -> UsageLoggingC
                 status_code=400,
                 detail={"error": f"{fld} must be a non-negative number", "field": fld},
             ) from exc
-        if not (n >= 0):
+        if not math.isfinite(n) or n < 0:
             raise HTTPException(
                 status_code=400,
                 detail={"error": f"{fld} must be a non-negative number", "field": fld},
@@ -365,7 +368,7 @@ def update_usage_logging_settings(body: UsageLoggingUpdateBody) -> UsageLoggingC
                 status_code=400,
                 detail={"error": f"{fld} must be a positive number", "field": fld},
             ) from exc
-        if not (n > 0):
+        if not math.isfinite(n) or n <= 0:
             raise HTTPException(
                 status_code=400,
                 detail={"error": f"{fld} must be a positive number", "field": fld},

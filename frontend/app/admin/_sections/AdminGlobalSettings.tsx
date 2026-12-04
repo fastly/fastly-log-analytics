@@ -211,7 +211,7 @@ const PRICING_FIELDS: PricingFieldDef[] = [
   { key: 'cdn_egress_rate_per_gb', label: 'CDN Bandwidth ($/GB)' },
   { key: 'storage_rate_per_gb_month', label: 'Object Storage ($/GB/mo)' },
   { key: 'min_billed_days', label: 'Min. Days Billed/Object', integer: true },
-  { key: 'cdn_request_rate_per_10k', label: 'CDN Requests ($/10,000 reqs)', cloudOnly: true },
+  { key: 'cdn_request_rate_per_10k', label: 'CDN Requests ($/10,000 reqs)' },
   // Compute and KV apply to both editions: High-Scale's session scorer is a Compute service with a KV store.
   { key: 'compute_request_rate_per_million', label: 'Compute Requests ($/1M reqs)' },
   { key: 'compute_vcpu_rate_per_million_ms', label: 'Compute vCPU ($/1M vCPU ms)' },

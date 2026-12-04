@@ -11,6 +11,20 @@ vi.mock('next/navigation', () => ({
 }))
 
 describe('Cloud cost calculator', () => {
+  it('uses the configured minimum billed days from the measured prefill', () => {
+    render(<CloudCostCalculator prefillData={{
+      inputs: { ...DEFAULT_INPUTS, minBilledDays: 60 },
+    }} />)
+    const notice = screen.getByText('Minimum Charge per Object').parentElement!
+    expect(notice).toHaveTextContent('60')
+    expect(screen.getByText('Billed footprint (60d min)')).toBeInTheDocument()
+  })
+
+  it('uses the configured minimum in the High-Scale footprint label', async () => {
+    render(<CostCalculator prefillData={{ min_billed_days: 60 } as never} />)
+    expect(await screen.findByText('Billed footprint (60d min)')).toBeInTheDocument()
+  })
+
   it('renders the unified layout matching High-Scale plus Cloud platform rows', () => {
     render(<CloudCostCalculator />)
     expect(screen.getByText('Your Traffic & Config')).toBeInTheDocument()
@@ -173,21 +187,21 @@ describe('Cloud cost calculator', () => {
     expect(storage()).not.toBe(before)
   })
 
-  it('auto-derives Delivery Billing Zone from fosRegion when rate is untouched default', () => {
+  it('does not infer delivery pricing from the object storage region', () => {
     render(<CloudCostCalculator prefillData={{
       inputs: { ...DEFAULT_INPUTS, edgeOnly: true, requestsPerDay: 200_000, edgeRequestsPerDay: 200_000 },
       fosRegion: 'us-east-1',
     }} />)
-    expect(screen.getByText('(auto: us-east-1)')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /MBZ100/ })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.queryByText('(auto: us-east-1)')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /MBZ200/ })).toHaveAttribute('aria-pressed', 'true')
   })
 
-  it('auto-derives MBZ200 for APAC fosRegion', () => {
+  it('keeps the default delivery rate for an APAC storage region', () => {
     render(<CloudCostCalculator prefillData={{
       inputs: { ...DEFAULT_INPUTS, edgeOnly: true, requestsPerDay: 200_000, edgeRequestsPerDay: 200_000 },
       fosRegion: 'jp-central-1',
     }} />)
-    expect(screen.getByText('(auto: jp-central-1)')).toBeInTheDocument()
+    expect(screen.queryByText('(auto: jp-central-1)')).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: /MBZ200/ })).toHaveAttribute('aria-pressed', 'true')
   })
 
@@ -199,6 +213,17 @@ describe('Cloud cost calculator', () => {
     }} />)
     expect(screen.queryByText('(auto: us-east-1)')).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: /Global/ })).toHaveAttribute('aria-pressed', 'true')
+  })
+
+  it('preserves a configured egress rate even when it equals the list default', () => {
+    render(<CloudCostCalculator prefillData={{
+      inputs: { ...DEFAULT_INPUTS },
+      rates: { ...LIST_PRICE_RATES, cdn_egress_rate_per_gb: 0.12 },
+      fosRegion: 'us-east-1',
+    }} />)
+    expect(screen.queryByText('(auto: us-east-1)')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /MBZ200/ })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByText('CDN bandwidth ($/GB)').closest('div')!.parentElement).toHaveTextContent('0.12')
   })
 
   it('shares BillingZoneSelector and MinimumChargeNotice consistently between CostCalculator and CloudCostCalculator', () => {

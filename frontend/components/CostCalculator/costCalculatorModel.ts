@@ -3,6 +3,7 @@ import { SERVICE_DEFAULTS } from '@/lib/serviceDefaults'
 import {
   billedVcpuForExecutions,
   priceCdnEgress,
+  priceCdnRequests,
   priceComputeRequests,
   priceComputeVcpuMs,
   priceFosClassA,
@@ -24,12 +25,6 @@ export const BILLING_ZONE_RATES: Record<BillingZone, number> = {
   Global: 0.18,
 }
 
-export function billingZoneForFosRegion(region?: string | null): BillingZone {
-  const r = (region ?? '').trim().toLowerCase()
-  if (r.startsWith('us-') || r.startsWith('uk-') || r.startsWith('eu-')) return 'MBZ100'
-  return 'MBZ200'
-}
-
 export const BILLING_ZONE_DESCRIPTIONS: Record<BillingZone, string> = {
   MBZ100: 'This zone includes North America, Hawaii and European POPs only. They have the lowest egress charges ($0.08/GB).',
   MBZ200: 'All Fastly POPs except Africa, India, and South Korea where egress charges are highest ($0.12/GB standard default).',
@@ -49,8 +44,6 @@ const ARCHIVE_DELETION_GRACE_MINUTES = 15
 // Measured live on Fastly NDJSON edge log batches (`ops:ingest_files` raw_bytes / raw_size = 5.42×
 // on request logs, 2.68–2.73× on smaller/RUM batches); 5× avoids under-predicting raw log volume.
 export const RAW_LOG_COMPRESSION_RATIO = 5
-// Batched RUM beacons share page/session metadata and compress to ~128 B per metric row in ZSTD Parquet (~512 B raw / 4).
-export const RUM_COMPRESSED_BYTES_PER_BEACON = 128
 // RUM beacons are batched client-side (~4 metrics per /rum-beacon flush) and written as ZSTD-compressed
 // objects (~0.11 S3 objects per unpacked beacon row, down from 0.44 before client-side batching).
 const RUM_OBJECTS_PER_BEACON = 0.11
@@ -62,6 +55,7 @@ export interface CalcState {
   sampleRate: number
   edgeOnly: boolean
   edgeReqDay: number
+  edgeReqRatio: number
   rumBeaconsDay: number
   logPeriod: number
   bytesPerLine: number
@@ -78,9 +72,9 @@ export interface CalcState {
   rateB: number
   rateStorage: number
   rateEgress: number
+  rateCdnRequests: number
   minDays: number
   billingZone: BillingZone
-  fosRegion: string | null
   /** Session scoring preflights scored edge requests to a Compute service with a KV-store matrix. */
   scoringEnabled: boolean
   /** Share of edge requests the scorer sees: not excluded by its URL regex, not DDoS-flagged. */
@@ -97,6 +91,7 @@ export interface CalcState {
   rateKvBPerM: number
   /** Where the scorer's share and per-request figures came from; null when they are defaults. */
   scorerMeasured: 'fastly' | 'logged' | null
+  editedFields: string[]
 }
 
 /** What the page measured about the session scorer, applied over the estimator's state. */
@@ -114,7 +109,7 @@ export type CalcAction =
   | { type: 'AUTO_NODES' }
 
 export const DEFAULTS: CalcState = {
-  reqDay: 1_000_000, sampleRate: SERVICE_DEFAULTS.sampleRatePercent, edgeOnly: true, edgeReqDay: 800_000, rumBeaconsDay: 0,
+  reqDay: 1_000_000, sampleRate: SERVICE_DEFAULTS.sampleRatePercent, edgeOnly: true, edgeReqDay: 800_000, edgeReqRatio: 0.8, rumBeaconsDay: 0,
   logPeriod: SERVICE_DEFAULTS.logPeriodSeconds, bytesPerLine: 1320,
   logNodes: 1, userEditedNodes: false,
   logsChecksPerDay: 2,
@@ -122,9 +117,9 @@ export const DEFAULTS: CalcState = {
   deleteLogs: true,
   snapshotIntervalMinutes: SERVICE_DEFAULTS.snapshotIntervalMinutes,
   archiveBatchObjects: 500,
-  rateA: 0.0025, rateB: 0.0004, rateStorage: 0.02, rateEgress: 0.12, minDays: 30,
+  rateA: 0.0025, rateB: 0.0004, rateStorage: 0.02, rateEgress: 0.12,
+  rateCdnRequests: LIST_RATES.cdn_request_rate_per_10k, minDays: 30,
   billingZone: 'MBZ200',
-  fosRegion: null,
   scoringEnabled: false,
   scorerSharePct: 100,
   scorerVcpuMsPerReq: 0,
@@ -138,6 +133,7 @@ export const DEFAULTS: CalcState = {
   rateKvAPerM: LIST_RATES.kv_class_a_rate_per_million,
   rateKvBPerM: LIST_RATES.kv_class_b_rate_per_million,
   scorerMeasured: null,
+  editedFields: [],
 }
 
 const DAY_MS = 86_400_000
@@ -180,7 +176,11 @@ function suggestNodes(reqDay: number) {
 export function reducer(state: CalcState, action: CalcAction): CalcState {
   switch (action.type) {
     case 'SET': {
-      const next = { ...state, [action.key]: action.value }
+      const next = { ...state, [action.key]: action.value, editedFields: [...new Set([...state.editedFields, action.key])] }
+      if (action.key === 'reqDay' && !state.editedFields.includes('edgeReqDay') && typeof action.value === 'number') {
+        next.edgeReqRatio = state.reqDay > 0 ? state.edgeReqDay / state.reqDay : state.edgeReqRatio
+        next.edgeReqDay = action.value * next.edgeReqRatio
+      }
       if (action.key === 'reqDay' || action.key === 'edgeReqDay' || action.key === 'edgeOnly') {
         const effectiveReq = next.edgeOnly ? next.edgeReqDay : next.reqDay
         next.logNodes = suggestNodes(effectiveReq)
@@ -195,6 +195,7 @@ export function reducer(state: CalcState, action: CalcAction): CalcState {
     case 'SET_ZONE':
       return {
         ...state,
+        editedFields: [...new Set([...state.editedFields, 'billingZone', 'rateEgress'])],
         billingZone: action.zone,
         rateEgress: BILLING_ZONE_RATES[action.zone] ?? state.rateEgress,
       }
@@ -209,12 +210,10 @@ export function reducer(state: CalcState, action: CalcAction): CalcState {
       const resolvedZone: BillingZone =
         rawZone && rawZone in BILLING_ZONE_RATES
           ? (rawZone as BillingZone)
-          : p.fos_region
-            ? billingZoneForFosRegion(p.fos_region)
-            : state.billingZone
+          : state.billingZone
       const resolvedEgress = p.cdn_egress_rate_per_gb ?? BILLING_ZONE_RATES[resolvedZone] ?? state.rateEgress
 
-      return {
+      const next = {
         ...state,
         ...(p.sample_rate != null && { sampleRate: p.sample_rate }),
         reqDay: req,
@@ -230,8 +229,8 @@ export function reducer(state: CalcState, action: CalcAction): CalcState {
         ...(p.class_a_rate_per_1k != null && { rateA: p.class_a_rate_per_1k }),
         ...(p.class_b_rate_per_10k != null && { rateB: p.class_b_rate_per_10k / 10 }),
         rateEgress: resolvedEgress,
+        ...(p.cdn_request_rate_per_10k != null && { rateCdnRequests: p.cdn_request_rate_per_10k }),
         billingZone: resolvedZone,
-        fosRegion: p.fos_region ?? state.fosRegion,
         ...(p.storage_rate_per_gb_month != null && { rateStorage: p.storage_rate_per_gb_month }),
         ...(p.min_billed_days != null && { minDays: p.min_billed_days }),
         logNodes: suggestNodes(edgeOnly ? edgeReq : req),
@@ -244,9 +243,24 @@ export function reducer(state: CalcState, action: CalcAction): CalcState {
         ...(p.kv_class_a_rate_per_million != null && { rateKvAPerM: p.kv_class_a_rate_per_million }),
         ...(p.kv_class_b_rate_per_million != null && { rateKvBPerM: p.kv_class_b_rate_per_million }),
       }
+      for (const key of state.editedFields) {
+        Object.assign(next, { [key]: state[key as keyof CalcState] })
+      }
+      if (state.editedFields.includes('reqDay') && !state.editedFields.includes('edgeReqDay') && p.requests_per_day && p.edge_requests_per_day != null) {
+        next.edgeReqDay = state.reqDay * p.edge_requests_per_day / p.requests_per_day
+      }
+      if (next.reqDay > 0) next.edgeReqRatio = next.edgeReqDay / next.reqDay
+      next.logNodes = state.userEditedNodes ? state.logNodes : suggestNodes(next.edgeOnly ? next.edgeReqDay : next.reqDay)
+      next.userEditedNodes = state.userEditedNodes
+      return next
     }
-    case 'SCORER':
-      return { ...state, ...action.scorer }
+    case 'SCORER': {
+      const next = { ...state, ...action.scorer }
+      for (const key of state.editedFields) {
+        Object.assign(next, { [key]: state[key as keyof CalcState] })
+      }
+      return next
+    }
     case 'AUTO_NODES':
       return !state.userEditedNodes ? { ...state, logNodes: suggestNodes(state.reqDay) } : state
     default:
@@ -259,10 +273,12 @@ export interface CalcResults {
   classBPerMonth: number
   totalGBStored: number
   cdnEgressGB: number
+  cdnRequestsPerMonth: number
   costA: number
   costB: number
   costStorage: number
   costEgress: number
+  costCdnRequests: number
   totalCost: number
   logFilesPerMonth: number
   parquetFilesPerMonth: number
@@ -277,7 +293,7 @@ export interface CalcResults {
   totalBytesPerMonth: number
   totalGzBytesPerMonth: number
   rumBeaconsMonth: number
-  rumParquetGBMonths: number
+  rumArchiveGBMonths: number
   costRum: number
   scorerRequestsPerMonth: number
   costScorerRequests: number
@@ -349,14 +365,16 @@ export function calculate(s: CalcState): CalcResults {
           Math.min(Math.max(1, s.archiveBatchObjects), Math.max(1, (rumObjectsPerDay * snapshotSeconds) / 86400)),
       )
     : 0
-  const objectsPerDay = logFilesPerDay + archiveObjectsPerDay
+  const objectsPerDay = logFilesPerDay + archiveObjectsPerDay + rumObjectsPerDay + rumPagesPerDay * 3
 
   const rawSteadyStateHours = (snapshotMinutes + ARCHIVE_DELETION_GRACE_MINUTES) / 60
   const logSteadyStateDays = s.deleteLogs ? rawSteadyStateHours / 24 : s.retentionDays
   const billedLogDays = Math.max(logSteadyStateDays, s.minDays)
   const billedArchiveDays = Math.max(s.retentionDays + ARCHIVE_RETENTION_MARGIN_DAYS, s.minDays)
 
-  const objectsBilled = (logFilesPerDay * billedLogDays) + (archiveObjectsPerDay * billedArchiveDays)
+  const billedRumLogDays = Math.max(s.deleteLogs ? rawSteadyStateHours / 24 : s.rumRetentionDays, s.minDays)
+  const objectsBilled = (logFilesPerDay * billedLogDays) + (archiveObjectsPerDay * billedArchiveDays) +
+    (rumObjectsPerDay * billedRumLogDays) + (rumPagesPerDay * 3 * Math.max(s.rumRetentionDays + ARCHIVE_RETENTION_MARGIN_DAYS, s.minDays))
 
   const rawFilesStored = s.deleteLogs ? logFilesPerDay * (rawSteadyStateHours / 24) : logFilesPerDay * s.retentionDays
   const listOpsClassA = Math.max(1, Math.ceil(rawFilesStored / 1000)) * syncsPerMonth
@@ -364,34 +382,31 @@ export function calculate(s: CalcState): CalcResults {
   const drStateSnapshotsPerMonth = ((24 * 60) / snapshotMinutes) * 30
   const stateSyncClassA = drStateSnapshotsPerMonth
   const rumBeaconsMonth = s.rumBeaconsDay * 30
+  const rumObjectsPerMonth = rumObjectsPerDay * 30
 
   const classAPerMonth =
     logFilesPerMonth + listOpsClassA + classALogsPage +
-    stateSyncClassA + rumBeaconsMonth + (archivePagesPerDay + rumPagesPerDay) * 30 * 3
+    stateSyncClassA + rumObjectsPerMonth + (archivePagesPerDay + rumPagesPerDay) * 30 * 3
 
   // Queries read ClickHouse, so FOS reads are raw .zst ingest plus archive publish verification reads.
-  const classBPerMonth = logFilesPerMonth + (archivePagesPerDay + rumPagesPerDay) * 30 * 5
+  const classBPerMonth = logFilesPerMonth + rumObjectsPerMonth + (archivePagesPerDay + rumPagesPerDay) * 30 * 5
 
   const logGBPerFile = logFilesPerDay > 0 ? (totalGzBytesPerDay / logFilesPerDay) / 1e9 : 0
   const logActualH = s.deleteLogs ? rawSteadyStateHours : s.retentionDays * 24
   const logBilledH = Math.max(logActualH, minChargeHours)
   const rawLogGBMonths = (logFilesPerMonth * logGBPerFile * logBilledH) / 720
 
-  // RUM data follows its own retention (rum_retention_days), not the request retention.
-  const rumBilledH = Math.max(s.rumRetentionDays * 24, minChargeHours)
-  const rumParquetGBMonths = ((s.rumBeaconsDay * 30 * RUM_COMPRESSED_BYTES_PER_BEACON) / 1e9) * (rumBilledH / 720)
   const archiveBilledH = Math.max((s.retentionDays + ARCHIVE_RETENTION_MARGIN_DAYS) * 24, minChargeHours)
   const archiveBytesPerMonth = archivePagesPerDay * 30 * ARCHIVE_FIXED_BYTES + reqDayEffective * 30 * ARCHIVE_BYTES_PER_ROW
   const archiveGBMonths = (archiveBytesPerMonth / 1e9) * (archiveBilledH / 720)
   const rumArchiveBilledH = Math.max((s.rumRetentionDays + ARCHIVE_RETENTION_MARGIN_DAYS) * 24, minChargeHours)
   const rumArchiveBytesPerMonth = rumPagesPerDay * 30 * RUM_ARCHIVE_FIXED_BYTES + s.rumBeaconsDay * 30 * RUM_ARCHIVE_BYTES_PER_ROW
   const rumArchiveGBMonths = rumObjectsPerDay > 0 ? (rumArchiveBytesPerMonth / 1e9) * (rumArchiveBilledH / 720) : 0
-  const totalGBStored = rawLogGBMonths + rumParquetGBMonths + archiveGBMonths + rumArchiveGBMonths
+  const totalGBStored = rawLogGBMonths + archiveGBMonths + rumArchiveGBMonths
 
   const storageTiers: CalcResults['storageTiers'] = []
   if (rawLogGBMonths > 0) storageTiers.push({ label: 'Raw logs', gbMonths: rawLogGBMonths, flagged: logBilledH > logActualH })
   if (archiveGBMonths > 0) storageTiers.push({ label: 'Archive Parquet', gbMonths: archiveGBMonths, flagged: archiveBilledH > (s.retentionDays + ARCHIVE_RETENTION_MARGIN_DAYS) * 24 })
-  if (rumParquetGBMonths > 0) storageTiers.push({ label: 'RUM data', gbMonths: rumParquetGBMonths, flagged: false })
   if (rumArchiveGBMonths > 0) storageTiers.push({ label: 'RUM archive', gbMonths: rumArchiveGBMonths, flagged: rumArchiveBilledH > (s.rumRetentionDays + ARCHIVE_RETENTION_MARGIN_DAYS) * 24 })
 
   // With a CDN fronting FOS, the raw .zst objects read during ingest are the egress.
@@ -400,7 +415,16 @@ export function calculate(s: CalcState): CalcResults {
   const { costA, costB, costStorage, costEgress, totalCost } = priceQuantities(s, {
     classAPerMonth, classBPerMonth, gbMonthsStored: totalGBStored, cdnEgressGB,
   })
-  const costRum = (rumBeaconsMonth / 1000) * s.rateA + ((rumParquetGBMonths + rumArchiveGBMonths) * s.rateStorage)
+  const cdnRequestsPerMonth = s.cdnEnabled ? logFilesPerMonth + rumObjectsPerMonth : 0
+  const costCdnRequests = priceCdnRequests(cdnRequestsPerMonth, s.rateCdnRequests)
+  const withoutRum = priceQuantities(s, {
+    classAPerMonth: classAPerMonth - rumObjectsPerMonth - rumPagesPerDay * 30 * 3,
+    classBPerMonth: classBPerMonth - rumObjectsPerMonth - rumPagesPerDay * 30 * 5,
+    gbMonthsStored: totalGBStored - rumArchiveGBMonths,
+    cdnEgressGB,
+  })
+  const costRum = totalCost - withoutRum.totalCost + costCdnRequests -
+    priceCdnRequests(s.cdnEnabled ? logFilesPerMonth : 0, s.rateCdnRequests)
 
   // One scorer Compute request per scored edge request; logging sampling doesn't change what's scored.
   const scorerRequestsPerMonth = s.scoringEnabled ? s.edgeReqDay * 30 * (s.scorerSharePct / 100) : 0
@@ -420,11 +444,12 @@ export function calculate(s: CalcState): CalcResults {
     : 0
 
   return {
-    classAPerMonth, classBPerMonth, totalGBStored, cdnEgressGB,
-    costA, costB, costStorage, costEgress, totalCost: totalCost + costScorerCompute + costScorerKv,
+    classAPerMonth, classBPerMonth, totalGBStored, cdnEgressGB, cdnRequestsPerMonth,
+    costA, costB, costStorage, costEgress, costCdnRequests,
+    totalCost: totalCost + costCdnRequests + costScorerCompute + costScorerKv,
     logFilesPerMonth, parquetFilesPerMonth, drStateSnapshotsPerMonth, syncsPerMonth, logFilesPerSync,
     reqDayEffective, objectsPerDay, objectsBilled, classALogsPage, storageTiers,
-    totalBytesPerMonth, totalGzBytesPerMonth, rumBeaconsMonth, rumParquetGBMonths, costRum,
+    totalBytesPerMonth, totalGzBytesPerMonth, rumBeaconsMonth, rumArchiveGBMonths, costRum,
     scorerRequestsPerMonth, costScorerRequests, costScorerVcpu, costScorerCompute, scorerKvBPerMonth, costScorerKv,
   }
 }
