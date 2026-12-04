@@ -294,19 +294,19 @@ export function UsageChartsGrid({
     () => [
       {
         type: 'bar',
-        name: 'Class A',
+        name: 'FOS Class A',
         x: opsDates,
         y: opsClassA,
         marker: { color: accent },
-        hovertemplate: 'Class A: %{y:,}<extra></extra>',
+        hovertemplate: 'FOS Class A: %{y:,}<extra></extra>',
       },
       {
         type: 'bar',
-        name: 'Class B',
+        name: 'FOS Class B',
         x: opsDates,
         y: opsClassB,
         marker: { color: accentB },
-        hovertemplate: 'Class B: %{y:,}<extra></extra>',
+        hovertemplate: 'FOS Class B: %{y:,}<extra></extra>',
       },
       ...(hasKvOps
         ? [
@@ -598,13 +598,13 @@ export function UsageChartsGrid({
       )}
     >
       <AnalyticsCard
-        title="FOS Operations"
+        title={hasKvOps ? 'FOS & KV Store Operations' : 'FOS Operations'}
         description={
           ops?.complete === false
             ? 'Local Object Storage operation telemetry is unavailable for this period'
             : ops?.source === 'fastly'
-              ? 'Fallback: account-wide Class A and Class B operations from Fastly Platform Metrics'
-              : 'Service-local Class A and Class B Object Storage operations'
+              ? `Fallback: account-wide Class A and Class B operations from Fastly Platform Metrics${hasKvOps ? '; KV Store operations' : ''}`
+              : `Service-local Class A and Class B Object Storage operations${hasKvOps ? '; KV Store operations' : ''}`
         }
         headerAction={fosOpsIntervalButtons}
         isLoading={loadingOps}

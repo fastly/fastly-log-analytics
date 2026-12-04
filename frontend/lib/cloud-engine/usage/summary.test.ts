@@ -1543,6 +1543,7 @@ describe("incurredCost", () => {
     expect(delivery.parts?.[1].usd).toBe(0);
     expect(usd.compute).toBeCloseTo(2 * 0.5);
     expect(usd.kv).toBeCloseTo(6.5 + 2 * 0.55);
+    expect(lines.find((line) => line.id === "kv")?.label).toBe("KV Store (app + worker + front)");
     expect(usd.secrets).toBeCloseTo(50);
     expect(usd.config).toBe(0);
     expect(total).toBeCloseTo(0.0265 + 1.0 + 7.6 + 50);
@@ -1585,6 +1586,7 @@ describe("incurredCost", () => {
     expect(byId.compute.source).toBe("logged");
     expect(byId.delivery.usd).toBeCloseTo(0.24);
     expect(byId.kv.usd).toBeNull();
+    expect(byId.kv.label).toBe("KV Store (app + worker + front)");
     expect(byId.secrets.usd).toBeNull();
     expect(total).toBeCloseTo(0.0265 + 0.5 + 0.24);
     expect(telemetryUsd).toBeCloseTo(0.42);

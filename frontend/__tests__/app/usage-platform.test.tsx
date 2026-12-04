@@ -585,7 +585,7 @@ describe('observed Platform usage', () => {
       <UsageChartsGrid
         {...baseGridProps}
         ops={{
-          data: [{ date: '2026-11-22T12:00', class_a: 1000, class_b: 0 }],
+          data: [{ date: '2026-11-22T12:00', class_a: 1000, class_b: 0, kv_class_a: 7, kv_class_b: 9 }],
           total_class_a: 1000,
           total_class_b: 0,
           granularity: 'hour',
@@ -606,7 +606,12 @@ describe('observed Platform usage', () => {
         } as never}
       />,
     )
-    expect(screen.getByText('Service-local Class A and Class B Object Storage operations')).toBeInTheDocument()
+    expect(screen.getByText('FOS & KV Store Operations')).toBeInTheDocument()
+    const operationCall = plotlyMock.mock.calls.find(([p]) => p.data.some((t) => t.name === 'KV Class A'))
+    expect(operationCall?.[0].data.map((t) => t.name)).toEqual(['FOS Class A', 'FOS Class B', 'KV Class A', 'KV Class B'])
+    expect(operationCall?.[0].data[0].hovertemplate).toBe('FOS Class A: %{y:,}<extra></extra>')
+    expect(operationCall?.[0].data[1].hovertemplate).toBe('FOS Class B: %{y:,}<extra></extra>')
+    expect(screen.getByText('Service-local Class A and Class B Object Storage operations; KV Store operations')).toBeInTheDocument()
     const costCall = plotlyMock.mock.calls.find(([p]) =>
       p.data.some((t) => t.name === 'CDN Egress'),
     )
@@ -638,6 +643,7 @@ describe('observed Platform usage', () => {
     expect(
       screen.getByText('Fallback: account-wide Class A and Class B operations from Fastly Platform Metrics'),
     ).toBeInTheDocument()
+    expect(screen.getByText('FOS Operations')).toBeInTheDocument()
 
     plotlyMock.mockClear()
     rerender(
@@ -716,9 +722,9 @@ describe('High-Scale cost calculator model fixes', () => {
 })
 
 describe('High-Scale cost calculator UI fixes', () => {
-  it('shows the corrected ~5× ZSTD ratio (not the stale ~15×)', () => {
+  it('shows the corrected ~5.0× ZSTD ratio (not the stale ~15×)', () => {
     const { container } = render(<CostCalculator />)
-    expect(container.textContent).toContain('~5×')
+    expect(container.textContent).toContain('~5.0×')
     expect(container.textContent).not.toContain('~15×')
   })
 

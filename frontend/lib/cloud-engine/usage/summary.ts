@@ -2461,7 +2461,7 @@ export function incurredCost(input: IncurredInput): {
       },
       {
         id: "kv",
-        label: "KV Store operations",
+        label: "KV Store (app + worker + front)",
         usd:
           priceKvStorageGb(billing.kvStorageGb ?? 0.005) * months +
           (billing.kvClassA / 1e6) * r.kv_class_a_rate_per_million +
@@ -2506,7 +2506,7 @@ export function incurredCost(input: IncurredInput): {
       },
       {
         id: "kv",
-        label: "KV Store operations",
+        label: "KV Store (app + worker + front)",
         usd: null,
         detail: "Admin only (Fastly stats)",
         source: "none",
