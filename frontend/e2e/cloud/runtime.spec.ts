@@ -124,8 +124,9 @@ test("runtime-backed setup, passkeys, invites, role changes, revocation and logo
         await requests.scrollIntoViewIfNeeded();
         await expect(requests).toBeVisible();
         const total = page.locator("[data-estimate-line]")
-          .filter({ hasText: "Total Estimated Monthly Cost" })
+          .filter({ hasText: "Partial Estimated Monthly Cost" })
           .locator(":scope > div > div").last();
+        await expect(total).toBeVisible();
         await requests.fill("1000000000");
         const initial = await total.innerText();
         await requests.fill("5000000000");
