@@ -332,18 +332,16 @@ test.describe('Usage & Cost Estimator Page Contract (/usage)', () => {
     },
   })
 
-  test('4. Core stat cards, charts, Cost Estimator, and Billing Zone switching', async ({ page }) => {
+  test('4. Core stat cards, charts, Cost Estimator, and pricing settings link', async ({ page }) => {
     await gotoHeading(page, '/usage', 'System Usage')
     for (const label of ['Storage Impact (Period)', 'Class A Ops (period)', 'Class B Ops (period)', 'Estimated Incurred Cost', 'FOS Operations', 'CDN Bandwidth', 'Estimated Cost', 'Log Activity (Processed)', 'Cost Estimator']) {
       await expect(page.getByRole('main').getByText(label, { exact: true })).toBeVisible({ timeout: 15_000 })
     }
     await page.getByText('Cost Estimator').scrollIntoViewIfNeeded()
-    for (const [zone, rate] of [['MBZ100', '$0.08 / GB'], ['Global', '$0.18 / GB'], ['MBZ200', '$0.12 / GB']] as const) {
-      const btn = page.getByRole('button', { name: zone })
-      await expect(btn).toBeVisible({ timeout: 15_000 })
-      await btn.click()
-      await expect(page.getByText(rate)).toBeVisible({ timeout: 5_000 })
-    }
+    await expect(page.getByText('What generates operations', { exact: true })).toBeVisible()
+    const pricingLink = page.getByRole('link', { name: 'Update pricing in Admin' })
+    await expect(pricingLink).toBeVisible()
+    await expect(pricingLink).toHaveAttribute('href', /^\/admin(?:\?|$)/)
   })
 
   test('monthly estimate responds to changes in total requests', async ({ page }) => {
