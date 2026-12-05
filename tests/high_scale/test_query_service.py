@@ -480,6 +480,53 @@ def test_session_totals_empty_pages_availability_and_cleaning() -> None:
         _run_sess(_SessClient(fail=True))
 
 
+@pytest.mark.no_postgres
+def test_session_detail_executes_and_returns_cmcd_fields(tmp_path) -> None:
+    chdb = pytest.importorskip("chdb.session")
+    db = chdb.Session(str(tmp_path))
+    try:
+        db.query(
+            "CREATE TABLE request_facts (service_id String, publication_state String, batch_id UUID, "
+            "event_timestamp DateTime64(3, 'UTC'), custom_fields Map(String, String), "
+            "cmcd Map(String, String), url String, client_ip String, country String) ENGINE=Memory"
+        )
+        db.query(
+            "CREATE TABLE high_scale_batch_publications "
+            "(service_id String, domain String, batch_id UUID, publication_state String) "
+            "ENGINE=ReplacingMergeTree ORDER BY batch_id"
+        )
+        batch = "00000000-0000-0000-0000-000000000001"
+        db.query(f"INSERT INTO high_scale_batch_publications VALUES ('svc','request','{batch}','visible')")
+        db.query(
+            "INSERT INTO request_facts VALUES "
+            f"('svc','visible','{batch}','2026-09-11 20:00:00',map('ja4','ja4-x'),"
+            "map('ot','v','br','1200','bs','true','sid','stream-1'),'/video','203.0.113.7','')"
+        )
+
+        class Client:
+            def execute(self, sql, params):
+                for name, value in params.items():
+                    if isinstance(value, datetime):
+                        sql = sql.replace(
+                            f"{{{name}:DateTime64(3)}}",
+                            f"toDateTime64('{value.strftime('%Y-%m-%d %H:%M:%S.%f')}', 3, 'UTC')",
+                        )
+                    else:
+                        sql = sql.replace(f"{{{name}:String}}", f"'{value}'")
+                return [json.loads(line) for line in str(db.query(sql, "JSONEachRow")).splitlines()]
+
+        service = SimpleNamespace(service_id="svc", client=Client())
+        result = sessions_detail(
+            service, SessionDetailRequest(), "2026-09-11T20:00:00Z", "2026-09-11T20:00:01Z", "203.0.113.7", "ja4-x"
+        )
+        (row,) = result["data"]
+        assert row["url"] == "/video"
+        assert (row["cmcd_ot"], row["cmcd_br"], row["cmcd_bs"], row["cmcd_sid"]) == ("v", 1200, True, "stream-1")
+    finally:
+        db.close()
+
+
+@pytest.mark.no_postgres
 def test_detail_and_two_phase_session_enrichment() -> None:
     client = _SessClient()
     client.execute = lambda sql, params=None: client.calls.append((sql, params or {})) or []  # type: ignore[method-assign]
@@ -487,6 +534,11 @@ def test_detail_and_two_phase_session_enrichment() -> None:
     sql, params = client.calls[0]
     assert "publication_state='visible'" in sql and "high_scale_batch_publications FINAL" in sql
     assert "client_ip = {ip:String}" in sql and "custom_fields['ja4'] = {ja4:String}" in sql
+    assert "FROM request_facts\n    WHERE " in sql
+    assert all(
+        f"AS cmcd_{field}" in sql
+        for field in ("ot", "br", "bl", "sf", "st", "d", "mtp", "tb", "bs", "su", "cid", "sid", "v")
+    )
     assert params["ip"] == "203.0.113.7" and params["ja4"] == "ja4-x"
 
     fast_row = {k: v for k, v in _session_row().items() if k not in {"asn", "country", "unique_urls", "ua", "median_rtt_ms", "edge_sid"}}  # fmt: skip
