@@ -1338,12 +1338,20 @@ def sessions_detail(req: SessionDetailRequest, ctx: RequestContext = Depends(bui
         if not ip or not start_raw or not end_raw:
             raise HTTPException(status_code=400, detail={"error": "ip, session_start, and session_end are required"})
         s_dt, e_dt = parse_iso_utc(start_raw), parse_iso_utc(end_raw)
-        if s_dt is not None and e_dt is not None and e_dt <= s_dt:
-            start_raw = (s_dt - timedelta(seconds=1)).isoformat()
-            end_raw = (e_dt + timedelta(seconds=1)).isoformat()
+        single_instant = s_dt if s_dt is not None and e_dt == s_dt else None
+        if single_instant is not None:
+            start_raw = (single_instant - timedelta(milliseconds=1)).isoformat()
+            end_raw = (single_instant + timedelta(milliseconds=1)).isoformat()
         start_time, end_time = ctx.clamp(start_raw, end_raw)
         if start_time is None or end_time is None:
             raise RuntimeError("clamp returned no bounds although both were supplied")
+        if single_instant is not None:
+            clamped_start, clamped_end = parse_iso_utc(start_time), parse_iso_utc(end_time)
+            if clamped_start is None or clamped_end is None or not clamped_start <= single_instant <= clamped_end:
+                raise HTTPException(
+                    status_code=400, detail={"error": "clamped time range is empty", "time_range_empty": True}
+                )
+            start_time = end_time = single_instant.isoformat()
         from backend.high_scale.sessions import sessions_detail as hs_detail
 
         res = hs_detail(require_high_scale(ctx), req, start_time, end_time, ip, ja4)

@@ -1520,6 +1520,49 @@ def test_clickhouse_adapter_uses_raw_request_ip_for_client_ip() -> None:
     assert facts[0][-4] == "198.51.100.10"
 
 
+@pytest.mark.no_postgres
+@pytest.mark.parametrize(
+    ("ts_ms", "expected_us"),
+    [(1789156800123, 123000), (None, 0), ("invalid", 0), (1789156801123, 0), (True, 0)],
+)
+def test_clickhouse_adapter_preserves_request_milliseconds(ts_ms: object, expected_us: int) -> None:
+    client = FakeHttpClickHouse()
+    row = {**_request_batch().rows[0], "ts_ms": ts_ms}
+    ClickHouseBatchAdapter(client).insert(HighScaleBatch("batch-ms", "svc", "request", "4", (row,)))
+
+    facts = next(rows for table, _, rows in client.inserts if table == "request_facts")
+    assert facts[0][2] == datetime(2026, 9, 11, 20, 0, 0, expected_us, tzinfo=UTC)
+
+
+@pytest.mark.no_postgres
+def test_clickhouse_adapter_keeps_precise_source_timestamp_on_conflict() -> None:
+    client = FakeHttpClickHouse()
+    row = {**_request_batch().rows[0], "timestamp": "2026-09-11T20:00:00.789Z", "ts_ms": 1789156800123}
+    ClickHouseBatchAdapter(client).insert(HighScaleBatch("batch-ms", "svc", "request", "4", (row,)))
+
+    facts = next(rows for table, _, rows in client.inserts if table == "request_facts")
+    assert facts[0][2] == datetime(2026, 9, 11, 20, 0, 0, 789000, tzinfo=UTC)
+
+
+@pytest.mark.no_postgres
+def test_retry_counts_legacy_whole_second_request_facts() -> None:
+    class LegacyFactClient(FakeHttpClickHouse):
+        def execute(self, sql: str, params: dict | None = None) -> list[dict]:
+            if "SELECT count()" in sql:
+                assert params is not None
+                old_timestamp = datetime(2026, 9, 11, 20, 0, tzinfo=UTC)
+                return [{"row_count": int(params["min_ts"] <= old_timestamp <= params["max_ts"])}]
+            return super().execute(sql, params)
+
+    client = LegacyFactClient()
+    batch = _request_batch()
+    stored = datetime(2026, 9, 11, 20, 0, 0, 123000, tzinfo=UTC)
+    count = ClickHouseBatchAdapter(client)._count_rows(
+        "request_facts", batch, "batch", columns=["event_timestamp"], mapped_rows=[(stored,)]
+    )
+    assert count == 1
+
+
 def test_clickhouse_adapter_rejects_invalid_rows_before_http() -> None:
     batch = _request_batch()
     invalid = HighScaleBatch(

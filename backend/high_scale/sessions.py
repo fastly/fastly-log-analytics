@@ -11,6 +11,9 @@ import orjson
 
 from backend.core.clickhouse.params import _date_value
 from backend.high_scale._common import (
+    REQUEST_TIMESTAMP_SQL as _REQUEST_TIMESTAMP,
+)
+from backend.high_scale._common import (
     format_iso_utc_or_empty as _iso,
 )
 from backend.high_scale._common import (
@@ -23,7 +26,6 @@ from backend.high_scale._common import (
 from backend.models.analytics import SessionDetailRequest, SessionsRequest
 from backend.repositories.utils.response_cache import (
     ResponseMemo,
-    bucket_time_to_minute,
     client_cache_token,
     digest_cache_key,
 )
@@ -66,7 +68,7 @@ _SESSIONS_INDEX_FAST_CTE = """
         SELECT
             client_ip AS ip,
             custom_fields['ja4'] AS ja4,
-            toUInt64(toUnixTimestamp64Milli(event_timestamp)) AS ts_ms,
+            toUInt64(toUnixTimestamp64Milli({request_timestamp})) AS ts_ms,
             toUInt8(toFloat64OrNull(custom_fields['tcp_rtt']) IS NOT NULL) AS has_rtt,
             toUInt8(lower(custom_fields['edge']) IN ('1', 'true') OR lower(custom_fields['edge']) IN ('0', 'false')) AS has_edge,
             toUInt8(custom_fields['edge_sid'] != '') AS has_esid,
@@ -112,12 +114,12 @@ _SESSIONS_INDEX_FAST_CTE = """
         SELECT
             ip,
             ja4,
-            fromUnixTimestamp64Milli(if(sess_idx = 0, toInt64(p_min_ms), toInt64(sorted_ts[starts[sess_idx]]))) AS session_start,
+            fromUnixTimestamp64Milli(if(sess_idx = 0, toInt64(p_min_ms), toInt64(sorted_ts[starts[sess_idx]])), 'UTC') AS session_start,
             fromUnixTimestamp64Milli(if(
                 sess_idx = 0,
                 toInt64(p_max_ms),
                 toInt64(sorted_ts[if(sess_idx < length(starts), toInt64(starts[sess_idx + 1]) - 1, toInt64(length(sorted_ts)))])
-            )) AS session_end,
+            ), 'UTC') AS session_end,
             if(
                 sess_idx = 0,
                 toUInt64(p_reqs),
@@ -149,7 +151,7 @@ _SESSIONS_SLIM_INDEX_FAST_CTE = """
         SELECT
             client_ip AS ip,
             custom_fields['ja4'] AS ja4,
-            toUInt64(toUnixTimestamp64Milli(event_timestamp)) AS ts_ms
+            toUInt64(toUnixTimestamp64Milli({request_timestamp})) AS ts_ms
         FROM request_facts
         PREWHERE {where}
     ),
@@ -160,7 +162,7 @@ _SESSIONS_SLIM_INDEX_FAST_CTE = """
             min(ts_ms) AS p_min_ms,
             max(ts_ms) AS p_max_ms,
             count() AS p_reqs,
-            if(intDiv(max(ts_ms), 1000) - intDiv(min(ts_ms), 1000) > 1800, groupArray(toUInt32(intDiv(ts_ms, 1000))), CAST([], 'Array(UInt32)')) AS raw_ts
+            if(intDiv(max(ts_ms), 1000) - intDiv(min(ts_ms), 1000) > 1800, groupArray(ts_ms), CAST([], 'Array(UInt64)')) AS raw_ts
         FROM raw_events
         GROUP BY ip, ja4
     ),
@@ -177,7 +179,7 @@ _SESSIONS_SLIM_INDEX_FAST_CTE = """
                 intDiv(p_max_ms, 1000) - intDiv(p_min_ms, 1000) <= 1800,
                 [toUInt32(1)],
                 arrayFilter(
-                    i -> i = 1 OR toInt64(sorted_ts[i]) - toInt64(sorted_ts[i - 1]) > 1800,
+                    i -> i = 1 OR toInt64(intDiv(sorted_ts[i], 1000)) - toInt64(intDiv(sorted_ts[i - 1], 1000)) > 1800,
                     arrayEnumerate(sorted_ts)
                 )
             ) AS starts
@@ -187,12 +189,12 @@ _SESSIONS_SLIM_INDEX_FAST_CTE = """
         SELECT
             ip,
             ja4,
-            fromUnixTimestamp64Milli(if(sess_idx = 0, toInt64(p_min_ms), toInt64(sorted_ts[starts[sess_idx]]) * 1000)) AS session_start,
+            fromUnixTimestamp64Milli(if(sess_idx = 0, toInt64(p_min_ms), toInt64(sorted_ts[starts[sess_idx]])), 'UTC') AS session_start,
             fromUnixTimestamp64Milli(if(
                 sess_idx = 0,
                 toInt64(p_max_ms),
-                toInt64(sorted_ts[if(sess_idx < length(starts), toInt64(starts[sess_idx + 1]) - 1, toInt64(length(sorted_ts)))]) * 1000
-            )) AS session_end,
+                toInt64(sorted_ts[if(sess_idx < length(starts), toInt64(starts[sess_idx + 1]) - 1, toInt64(length(sorted_ts)))])
+            ), 'UTC') AS session_end,
             if(
                 sess_idx = 0,
                 toUInt64(p_reqs),
@@ -224,9 +226,9 @@ _SESSIONS_FAST_CTE = """
         SELECT
             client_ip AS ip,
             custom_fields['ja4'] AS ja4,
-            toUInt64(toUnixTimestamp64Milli(event_timestamp)) AS ts_ms,
+            toUInt64(toUnixTimestamp64Milli({request_timestamp})) AS ts_ms,
             toUInt64(greatest(toInt64OrZero(custom_fields['resp_bytes']), 0)) AS resp_bytes,
-            (bitShiftLeft(toUInt64(toUnixTimestamp64Milli(event_timestamp)), 8)
+            (bitShiftLeft(toUInt64(toUnixTimestamp64Milli({request_timestamp})), 8)
                 + bitShiftLeft(toUInt64(toInt32OrZero(custom_fields['status']) >= 400 AND toInt32OrZero(custom_fields['status']) < 500), 6)
                 + bitShiftLeft(toUInt64(toInt32OrZero(custom_fields['status']) >= 500), 5)
                 + bitShiftLeft(toUInt64(lower(custom_fields['edge']) IN ('1', 'true')), 4)
@@ -318,8 +320,8 @@ _SESSIONS_FAST_CTE = """
         SELECT
             ip,
             ja4,
-            fromUnixTimestamp64Milli(if(sess_idx = 0, toInt64(p_min_ms), toInt64(bitShiftRight(s_ev[1], 8)))) AS session_start,
-            fromUnixTimestamp64Milli(if(sess_idx = 0, toInt64(p_max_ms), toInt64(bitShiftRight(s_ev[-1], 8)))) AS session_end,
+            fromUnixTimestamp64Milli(if(sess_idx = 0, toInt64(p_min_ms), toInt64(bitShiftRight(s_ev[1], 8))), 'UTC') AS session_start,
+            fromUnixTimestamp64Milli(if(sess_idx = 0, toInt64(p_max_ms), toInt64(bitShiftRight(s_ev[-1], 8))), 'UTC') AS session_end,
             if(sess_idx = 0, toUInt64(p_reqs), toUInt64(length(s_ev))) AS req_count,
             if(sess_idx = 0, toUInt64(p_4xx), toUInt64(arraySum(x -> bitAnd(bitShiftRight(x, 6), 1), s_ev))) AS reqs_4xx,
             if(sess_idx = 0, toUInt64(p_5xx), toUInt64(arraySum(x -> bitAnd(bitShiftRight(x, 5), 1), s_ev))) AS reqs_5xx,
@@ -346,7 +348,7 @@ _SESSIONS_CTE = """
         SELECT
             client_ip AS ip,
             custom_fields['ja4'] AS ja4,
-            event_timestamp AS ts,
+            {request_timestamp} AS ts,
             country,
             toInt32OrNull(custom_fields['asn']) AS asn,
             url,
@@ -492,8 +494,9 @@ def _enrich_paginated_sessions(
         return
     if min_start is not None:
         enrich_params["start_time"] = min_start
+        enrich_params["scan_start"] = min_start.replace(microsecond=0)
     if max_end is not None:
-        enrich_params["end_time"] = max_end
+        enrich_params["end_time"] = max_end + timedelta(milliseconds=1)
     enrich_params["en_idxs"] = orjson.dumps(pk_idxs).decode("utf-8")
     enrich_params["en_ips"] = orjson.dumps(pk_ips).decode("utf-8")
     enrich_params["en_ja4s"] = orjson.dumps(pk_ja4s).decode("utf-8")
@@ -504,9 +507,9 @@ def _enrich_paginated_sessions(
     use_prewhere = is_real_ch and "SELECT" not in where
     uip_in = "client_ip IN JSONExtract({en_uips:String}, 'Array(String)')"
     enrich_filter_sql = (
-        f"PREWHERE {where} AND {uip_in} WHERE event_timestamp >= pk.pk_start AND event_timestamp <= pk.pk_end "
+        f"PREWHERE {where} AND {uip_in} WHERE {_REQUEST_TIMESTAMP} >= pk.pk_start AND {_REQUEST_TIMESTAMP} <= pk.pk_end "
         if use_prewhere
-        else f"WHERE {where} AND {uip_in} AND event_timestamp >= pk.pk_start AND event_timestamp <= pk.pk_end "
+        else f"WHERE {where} AND {uip_in} AND {_REQUEST_TIMESTAMP} >= pk.pk_start AND {_REQUEST_TIMESTAMP} <= pk.pk_end "
     )
     enrich_sql = (
         "/* sessions:enrich */ "
@@ -530,8 +533,8 @@ def _enrich_paginated_sessions(
         "SELECT "
         "    pk.pk_idx AS row_idx, "
         "    count() AS en_req_count, "
-        "    min(event_timestamp) AS en_session_start, "
-        "    max(event_timestamp) AS en_session_end, "
+        f"    min({_REQUEST_TIMESTAMP}) AS en_session_start, "
+        f"    max({_REQUEST_TIMESTAMP}) AS en_session_end, "
         "    min(toInt32OrNull(custom_fields['asn'])) AS en_asn, "
         "    min(country) AS en_country, "
         "    uniq(url) AS en_unique_urls, "
@@ -585,17 +588,24 @@ def sessions_endpoint(
     min_reqs_flag = req.min_reqs_flag if req.min_reqs_flag is not None else _DEFAULT_MIN_REQS_FLAG
     min_4xx_pct_flag = req.min_4xx_pct_flag if req.min_4xx_pct_flag is not None else _DEFAULT_MIN_4XX_PCT_FLAG
     filter_clauses, filter_params = request_filter_clauses(req.filters)
+    precise_bounds = []
+    if start_dt.microsecond:
+        precise_bounds.append(f"{_REQUEST_TIMESTAMP} >= {{start_time:DateTime64(3)}}")
+    if end_dt.microsecond:
+        precise_bounds.append(f"{_REQUEST_TIMESTAMP} < {{end_time:DateTime64(3)}}")
     where = " AND ".join(
         [
             *visible_fact_clauses("request", client=service.client, service_id=service.service_id),
-            "event_timestamp >= {start_time:DateTime64(3)}",
+            "event_timestamp >= {scan_start:DateTime64(3)}",
             "event_timestamp < {end_time:DateTime64(3)}",
+            *precise_bounds,
             *filter_clauses,
         ]
     )
     params: dict[str, Any] = {
         "service_id": service.service_id,
         "start_time": start_dt,
+        "scan_start": start_dt.replace(microsecond=0),
         "end_time": end_dt,
         "min_reqs_flag": min_reqs_flag,
         "min_4xx_pct_flag": min_4xx_pct_flag,
@@ -613,16 +623,22 @@ def sessions_endpoint(
     )
     use_slim_index = is_real_ch and use_index_fast and "SELECT" not in eff_where
     fast_cte = (
-        _SESSIONS_SLIM_INDEX_FAST_CTE.format(where=eff_where)
+        _SESSIONS_SLIM_INDEX_FAST_CTE.format(where=eff_where, request_timestamp=_REQUEST_TIMESTAMP)
         if use_slim_index
-        else (_SESSIONS_INDEX_FAST_CTE if use_index_fast else _SESSIONS_FAST_CTE).format(where=where)
+        else (_SESSIONS_INDEX_FAST_CTE if use_index_fast else _SESSIONS_FAST_CTE).format(
+            where=where, request_timestamp=_REQUEST_TIMESTAMP
+        )
     )
-    cte = _SESSIONS_CTE.format(where=where) if sort_by in _FULL_CTE_SORTS else fast_cte
+    cte = (
+        _SESSIONS_CTE.format(where=where, request_timestamp=_REQUEST_TIMESTAMP)
+        if sort_by in _FULL_CTE_SORTS
+        else fast_cte
+    )
     memo_key = digest_cache_key(
         {
             "cid": client_cache_token(service.client),
-            "s": bucket_time_to_minute(start_time) if start_time else start_dt.strftime("%Y-%m-%dT%H:%M"),
-            "e": bucket_time_to_minute(end_time) if end_time else end_dt.strftime("%Y-%m-%dT%H:%M"),
+            "s": start_dt.isoformat() if start_time else start_dt.strftime("%Y-%m-%dT%H:%M"),
+            "e": end_dt.isoformat() if end_time else end_dt.strftime("%Y-%m-%dT%H:%M"),
             "p": req.page,
             "l": req.limit,
             "sb": sort_by,
@@ -776,6 +792,7 @@ def sessions_detail(
     ja4: str | None,
 ) -> dict[str, Any]:
     start_dt, end_dt = parse_time_window(start_time, end_time, timedelta(days=7))
+    ja4_filter = (ja4 or "") if req.session_token or ja4 else None
     is_real_ch = is_real_clickhouse_client(service.client)
     memo_key: str | None = None
     if is_real_ch and start_time is not None and end_time is not None:
@@ -786,7 +803,7 @@ def sessions_detail(
                 "s": start_dt.isoformat(),
                 "e": end_dt.isoformat(),
                 "ip": ip,
-                "ja4": ja4 or "",
+                "ja4": ja4_filter,
             },
             {"name": service.service_id, "service_id": service.service_id},
         )
@@ -795,20 +812,29 @@ def sessions_detail(
     clauses = [
         *visible_fact_clauses("request"),
         "client_ip = {ip:String}",
-        "event_timestamp >= {start_time:DateTime64(3)}",
+        "event_timestamp >= {scan_start:DateTime64(3)}",
         "event_timestamp <= {end_time:DateTime64(3)}",
+        "precise_timestamp >= {start_time:DateTime64(3)}",
+        "precise_timestamp <= {end_time:DateTime64(3)}",
     ]
-    params: dict[str, Any] = {"service_id": service.service_id, "start_time": start_dt, "end_time": end_dt, "ip": ip}
-    if ja4:
+    params: dict[str, Any] = {
+        "service_id": service.service_id,
+        "start_time": start_dt,
+        "scan_start": start_dt.replace(microsecond=0),
+        "end_time": end_dt,
+        "ip": ip,
+    }
+    if ja4_filter is not None:
         clauses.append("custom_fields['ja4'] = {ja4:String}")
-        params["ja4"] = ja4
+        params["ja4"] = ja4_filter
     data = service.client.execute(
-        """
+        f"""
     /* sessions:detail */
+    WITH {_REQUEST_TIMESTAMP} AS precise_timestamp
     SELECT
         client_ip AS ip,
         custom_fields['ja4'] AS ja4,
-        event_timestamp AS timestamp,
+        precise_timestamp AS timestamp,
         country,
         custom_fields['host'] AS host,
         url,

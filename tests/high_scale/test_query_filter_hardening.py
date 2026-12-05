@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import json
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
@@ -168,7 +169,7 @@ def test_query_endpoint_preserves_harness_queries_and_rum_top_level_columns():
     assert "custom_fields['lt_run'] = 'lt-run-1'" in client.last_sql
     assert "custom_fields['pop'] = 'DEN'" in client.last_sql
     assert "custom_fields['status'] = '200'" in client.last_sql
-    assert "event_timestamp >= '2026-11-19 00:00:00.000'" in client.last_sql
+    assert f"{hs_query.REQUEST_TIMESTAMP_SQL} >= '2026-11-19 00:00:00.000'" in client.last_sql
 
     rum_req = DashboardQueryRequest(
         sql="SELECT pop, city, count() AS n FROM client_vitals GROUP BY pop, city",
@@ -779,6 +780,119 @@ def test_bug_hs_console_cf_pii_01_excludes_materialized_cf_columns_and_redacts_d
     assert ch_client.rewrite_publication_fence(view_query) == view_query
     table_query = "SELECT custom_fields['pop'] FROM request_facts"
     assert "`_cf_pop`" in ch_client.rewrite_publication_fence(table_query)
+
+
+@pytest.mark.security_regression
+def test_console_rewrites_request_timestamp_with_millisecond_recovery() -> None:
+    from backend.high_scale.query import _rewrite_console_sql_with_canonicals
+
+    names = {"request_facts": "request_facts", "rum_vitals_facts": "rum_vitals_facts"}
+    for sql in (
+        "SELECT timestamp FROM logs WHERE timestamp >= '2026-09-11T20:00:00.100Z' ORDER BY timestamp",
+        "SELECT r.timestamp AS recorded FROM logs AS r WHERE r.timestamp >= '2026-09-11T20:00:00.100Z'",
+    ):
+        rewritten, _ = _rewrite_console_sql_with_canonicals(sql, svc_table="svc_alpha", names=names)
+        assert "toInt64OrNull(" in rewritten
+        assert "custom_fields['ts_ms']" in rewritten
+    rum, _ = _rewrite_console_sql_with_canonicals(
+        "SELECT timestamp FROM client_vitals", svc_table="svc_alpha", names=names
+    )
+    assert "custom_fields" not in rum
+
+
+@pytest.mark.security_regression
+def test_console_precise_request_time_scope_preserves_legacy_rows() -> None:
+    from backend.high_scale.query import _table_filters
+
+    scope = _table_filters("svc", "2026-09-11T20:00:00.100Z", "2026-09-11T20:00:00.211Z", {"request_facts": "request"})
+    assert "2026-09-11 20:00:00.000000" in scope
+    assert "custom_fields" in scope
+    assert "2026-09-11 20:00:00.100000" in scope
+    assert "2026-09-11 20:00:00.211000" in scope
+
+
+def test_console_request_time_scope_checks_recovered_exact_second_end() -> None:
+    scope = hs_query._table_filters("svc", None, "2026-09-11T20:00:00Z", {"request_facts": "request"})
+    assert "custom_fields" in scope
+
+
+def test_console_star_projects_recovered_request_timestamp() -> None:
+    rows = hs_query.canonicalize_request_star_rows(
+        [
+            {"event_timestamp": "2026-09-11 20:00:00.000", "custom_fields": {"ts_ms": "1789156800078"}},
+            {"event_timestamp": "2026-09-11 20:00:00.000", "custom_fields": {"ts_ms": "not-a-number"}},
+        ]
+    )
+    assert datetime.fromisoformat(rows[0]["timestamp"]) == datetime(2026, 9, 11, 20, 0, 0, 78000, tzinfo=UTC)
+    assert rows[1]["timestamp"] == "2026-09-11 20:00:00.000"
+
+
+@pytest.mark.security_regression
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT timestamp, url FROM logs ORDER BY timestamp",
+        "SELECT timestamp, url FROM logs WHERE timestamp >= '2026-09-11T20:00:00.100Z' ORDER BY timestamp",
+        "SELECT r.timestamp, r.url FROM logs AS r ORDER BY r.timestamp",
+        "SELECT r.timestamp AS timestamp, r.url FROM logs AS r ORDER BY r.timestamp",
+        "WITH q AS (SELECT timestamp, url FROM logs) SELECT q.timestamp, q.url FROM q ORDER BY q.timestamp",
+    ],
+)
+def test_console_precise_request_time_scope_executes_in_clickhouse(tmp_path, sql) -> None:
+    chdb = pytest.importorskip("chdb.session")
+    db = chdb.Session(str(tmp_path))
+    try:
+        db.query(
+            "CREATE TABLE request_facts (service_id String, event_timestamp DateTime64(3, 'UTC'), "
+            "custom_fields Map(String, String), url String, batch_id UUID, publication_state String) "
+            "ENGINE=Memory"
+        )
+        db.query(
+            "CREATE TABLE high_scale_batch_publications "
+            "(service_id String, domain String, batch_id UUID, publication_state String) "
+            "ENGINE=ReplacingMergeTree ORDER BY batch_id"
+        )
+        db.query(
+            "INSERT INTO high_scale_batch_publications VALUES "
+            "('svc','request','00000000-0000-0000-0000-000000000001','visible')"
+        )
+        db.query(
+            "INSERT INTO request_facts VALUES "
+            "('svc','2026-09-11 20:00:00',map('ts_ms','1789156800078'),'/before',"
+            "'00000000-0000-0000-0000-000000000001','visible'),"
+            "('svc','2026-09-11 20:00:00',map('ts_ms','1789156800211'),'/inside',"
+            "'00000000-0000-0000-0000-000000000001','visible'),"
+            "('other','2026-09-11 20:00:00',map('ts_ms','1789156800211'),'/other',"
+            "'00000000-0000-0000-0000-000000000001','visible')"
+        )
+
+        class Client:
+            _table_filters_verified = True
+
+            def execute(self, query, params=None, settings=None, rewrite_cf=True):
+                scope = settings["additional_table_filters"]
+                result = db.query(f"{query} SETTINGS additional_table_filters = {scope}", "JSONEachRow")
+                return [json.loads(line) for line in str(result).splitlines()]
+
+        service = SimpleNamespace(service_id="svc", client=Client())
+        result = hs_query.query_endpoint(
+            service,
+            DashboardQueryRequest(sql=sql),
+            "2026-09-11T20:00:00.100Z",
+            "2026-09-11T20:00:00.300Z",
+            mask_ips=False,
+        )
+        assert result["data"] == [{"timestamp": "2026-09-11 20:00:00.211", "url": "/inside"}]
+        result = hs_query.query_endpoint(
+            service,
+            DashboardQueryRequest(sql=sql),
+            "2026-09-11T19:59:59Z",
+            "2026-09-11T20:00:00Z",
+            mask_ips=False,
+        )
+        assert result["data"] == []
+    finally:
+        db.close()
 
 
 @pytest.mark.security_regression
@@ -5102,8 +5216,8 @@ for analyzer_val in (0, 1):
     # 2. Live chdb verification of Objective 2 rewritten queries:
     live_ok_queries = (
         ("SELECT TOP 5 ip FROM logs", {"client_ip"}),
-        ("SELECT DISTINCT ON (ip) TOP 5 timestamp FROM logs", {"event_timestamp"}),
-        ("WITH t AS (SELECT TOP 5 * FROM logs) SELECT ip, timestamp FROM t", {"client_ip", "event_timestamp"}),
+        ("SELECT DISTINCT ON (ip) TOP 5 timestamp FROM logs", {"timestamp"}),
+        ("WITH t AS (SELECT TOP 5 * FROM logs) SELECT ip, timestamp FROM t", {"client_ip", "timestamp"}),
         ("WITH t AS (SELECT * REPLACE ('/rewritten' AS url) FROM logs) SELECT ip, url FROM t", {"client_ip", "url"}),
         ("WITH t AS (SELECT r.* REPLACE ('/rewritten' AS url) FROM logs r) SELECT ip, url FROM t", {"client_ip", "url"}),
         ("WITH t AS (SELECT * EXCEPT status FROM logs) SELECT ip, url FROM t", {"client_ip", "url"}),
@@ -5497,7 +5611,7 @@ for analyzer_val in (0, 1):
     for ok_sql, expected_cols in (
         (
             "WITH t AS (SELECT * REPLACE ('/x' AS url) EXCEPT status FROM logs) SELECT ip, timestamp FROM t",
-            {"client_ip", "event_timestamp"},
+            {"client_ip", "timestamp"},
         ),
         (
             "SELECT * REPLACE ('/x' AS url) EXCEPT status FROM logs",
@@ -5509,7 +5623,7 @@ for analyzer_val in (0, 1):
         ),
         (
             "WITH t AS (SELECT * REPLACE STRICT ('/x' AS url) EXCEPT STRICT status FROM logs) SELECT ip, timestamp FROM t",
-            {"client_ip", "event_timestamp"},
+            {"client_ip", "timestamp"},
         ),
     ):
         res = hs_query.query_endpoint(

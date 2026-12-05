@@ -4,6 +4,7 @@ import asyncio
 import json
 import re
 import sqlite3
+import time
 from collections.abc import Iterator
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
@@ -51,6 +52,9 @@ from backend.high_scale.query_service import (
     build_origin_projection_rows,
     build_performance_projection_rows,
     query_request_facts,
+)
+from backend.high_scale.query_service import (
+    _timestamp as _fact_timestamp,
 )
 from backend.high_scale.recovery import RecoveryReport
 from backend.high_scale.sampling import clickhouse_sample_weight_sql
@@ -120,6 +124,69 @@ def test_request_rum_and_cmcd_facts_queries() -> None:
                 _Client([]), service_id="svc", start=t0, end=datetime(2026, 9, 11, end_hour, 0, tzinfo=UTC),
                 cursor_secret=b"secret", watermark=_watermark(), limit=limit,
             )  # fmt: skip
+
+
+@pytest.mark.no_postgres
+def test_request_fact_cursor_uses_recovered_millisecond_timestamp() -> None:
+    start = datetime(2026, 9, 11, 20, 0, 0, 78000, tzinfo=UTC)
+    end = datetime(2026, 9, 11, 20, 1, tzinfo=UTC)
+    cursor = KeysetCursor(start, "00000000-0000-0000-0000-000000000001", "svc", "request").encode(b"secret")
+    client = _Client([])
+    query_request_facts(
+        client, service_id="svc", start=start, end=end, cursor_secret=b"secret", watermark=_watermark(), cursor=cursor
+    )
+    assert "custom_fields['ts_ms']" in client.sql
+    assert client.params["scan_start"] == start.replace(microsecond=0)
+    assert client.params["cursor_scan_timestamp"] == start.replace(microsecond=0)
+
+
+@pytest.mark.no_postgres
+def test_request_timestamp_recovery_handles_historical_values_in_clickhouse(tmp_path) -> None:
+    chdb = pytest.importorskip("chdb.session")
+    db = chdb.Session(str(tmp_path))
+    try:
+        db.query(
+            "CREATE TABLE facts (label String, event_timestamp DateTime64(3, 'UTC'), "
+            "custom_fields Map(String, String)) ENGINE=Memory"
+        )
+        db.query(
+            "INSERT INTO facts VALUES "
+            "('legacy','2026-09-11 20:00:00.000',map('ts_ms','1789156800078')),"
+            "('missing','2026-09-11 20:00:00.000',map()),"
+            "('malformed','2026-09-11 20:00:00.000',map('ts_ms','bad')),"
+            "('conflict','2026-09-11 20:00:00.000',map('ts_ms','1789156801000')),"
+            "('precise','2026-09-11 20:00:00.500',map('ts_ms','1789156800078'))"
+        )
+        rows = [
+            json.loads(line)
+            for line in str(
+                db.query(
+                    f"SELECT label, {hs_sessions._REQUEST_TIMESTAMP} AS timestamp FROM facts ORDER BY label",
+                    "JSONEachRow",
+                )
+            ).splitlines()
+        ]
+        assert {row["label"]: row["timestamp"] for row in rows} == {
+            "legacy": "2026-09-11 20:00:00.078",
+            "missing": "2026-09-11 20:00:00.000",
+            "malformed": "2026-09-11 20:00:00.000",
+            "conflict": "2026-09-11 20:00:00.000",
+            "precise": "2026-09-11 20:00:00.500",
+        }
+    finally:
+        db.close()
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize("value", ["2026-09-11 20:00:00.078", datetime(2026, 9, 11, 20, 0, 0, 78000)])
+def test_request_fact_cursor_interprets_naive_clickhouse_timestamps_as_utc(value: str | datetime) -> None:
+    try:
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            monkeypatch.setenv("TZ", "America/New_York")
+            time.tzset()
+            assert _fact_timestamp({"timestamp": value}) == datetime(2026, 9, 11, 20, 0, 0, 78000, tzinfo=UTC)
+    finally:
+        time.tzset()
 
 
 NOW = datetime(2026, 9, 11, 12, 0, tzinfo=UTC)
@@ -388,6 +455,7 @@ def _sess_asn_names(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(hs_sessions, "_asn_label_map", lambda service_id, asns: {asn: f"AS{asn} Name" for asn in asns})
 
 
+@pytest.mark.no_postgres
 def test_session_filters_fencing_sorting_paging_and_flags() -> None:
     client = _SessClient()
     _run_sess(client, filters={"country": {"mode": "include", "values": ["US"]}, "pop": {"mode": "exclude", "values": ["SJC"]}})  # fmt: skip
@@ -395,7 +463,7 @@ def test_session_filters_fencing_sorting_paging_and_flags() -> None:
     assert "country IN ({flt_0_0:String})" in sql and "custom_fields[{flt_k1:String}] NOT IN ({flt_1_0:String})" in sql
     assert params["flt_0_0"] == "US" and params["flt_k1"] == "pop" and params["flt_1_0"] == "SJC" and params["service_id"] == "svc"  # fmt: skip
     assert "publication_state='visible'" in sql and "high_scale_batch_publications FINAL" in sql
-    assert "domain='request'" in sql and "event_timestamp >= {start_time:DateTime64(3)}" in sql
+    assert "domain='request'" in sql and "event_timestamp >= {scan_start:DateTime64(3)}" in sql
     assert (
         "lower(custom_fields['edge']) IN ('1', 'true')" in sql
         and "lower(custom_fields['edge']) IN ('0', 'false')" in sql
@@ -524,6 +592,142 @@ def test_session_detail_executes_and_returns_cmcd_fields(tmp_path) -> None:
         assert (row["cmcd_ot"], row["cmcd_br"], row["cmcd_bs"], row["cmcd_sid"]) == ("v", 1200, True, "stream-1")
     finally:
         db.close()
+
+
+@pytest.mark.no_postgres
+def test_single_request_session_does_not_include_adjacent_requests(monkeypatch) -> None:
+    from fastapi import HTTPException
+
+    from backend.routers.session_scoring import scoring_analytics
+    from backend.utils.remote_access import TimeBounds, clamp_or_400
+
+    captured = {}
+    monkeypatch.setattr(scoring_analytics, "require_high_scale", lambda ctx: object())
+
+    def detail(service, req, start, end, ip, ja4):
+        captured.update(start=start, end=end)
+        return {"data": [], "columns": []}
+
+    monkeypatch.setattr(hs_sessions, "sessions_detail", detail)
+    ctx = SimpleNamespace(analyst_session=None, clamp=lambda start, end: clamp_or_400(TimeBounds(), start, end))
+    instant = "2026-09-11T20:00:00.078Z"
+    scoring_analytics.sessions_detail(SessionDetailRequest(ip="203.0.113.7", start_time=instant, end_time=instant), ctx)
+    assert datetime.fromisoformat(captured["start"]) == datetime.fromisoformat(instant)
+    assert datetime.fromisoformat(captured["end"]) == datetime.fromisoformat(instant)
+
+    bounds = TimeBounds(start=datetime(2026, 9, 11, 20, 0, 0, 78500, tzinfo=UTC))
+    ctx.clamp = lambda start, end: clamp_or_400(bounds, start, end)
+    with pytest.raises(HTTPException) as exc:
+        scoring_analytics.sessions_detail(
+            SessionDetailRequest(ip="203.0.113.7", start_time=instant, end_time=instant), ctx
+        )
+    assert exc.value.status_code == 400
+
+
+@pytest.mark.no_postgres
+def test_session_detail_recovers_legacy_request_milliseconds() -> None:
+    client = _SessClient()
+    client.execute = lambda sql, params=None: client.calls.append((sql, params or {})) or []  # type: ignore[method-assign]
+    sessions_detail(
+        SimpleNamespace(service_id="svc", client=client),  # type: ignore[arg-type]
+        SessionDetailRequest(),
+        "2026-09-11T20:00:00.078Z",
+        "2026-09-11T20:00:01.211Z",
+        "203.0.113.7",
+        "ja4-x",
+    )
+    sql, params = client.calls[0]
+    assert "custom_fields['ts_ms']" in sql
+    assert "event_timestamp >= {scan_start:DateTime64(3)}" in sql
+    assert params["scan_start"] == datetime(2026, 9, 11, 20, 0, tzinfo=UTC)
+    assert "ORDER BY timestamp ASC" in sql
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize("token_first", [False, True])
+def test_session_detail_empty_ja4_token_scopes_identity_and_cache(tmp_path, monkeypatch, token_first) -> None:
+    chdb = pytest.importorskip("chdb.session")
+    db = chdb.Session(str(tmp_path))
+    try:
+        db.query(
+            "CREATE TABLE request_facts (service_id String, publication_state String, batch_id UUID, "
+            "event_timestamp DateTime64(3, 'UTC'), custom_fields Map(String, String), "
+            "cmcd Map(String, String), url String, client_ip String, country String) ENGINE=Memory"
+        )
+        db.query(
+            "CREATE TABLE high_scale_batch_publications "
+            "(service_id String, domain String, batch_id UUID, publication_state String) "
+            "ENGINE=ReplacingMergeTree ORDER BY batch_id"
+        )
+        batch = "00000000-0000-0000-0000-000000000001"
+        db.query(f"INSERT INTO high_scale_batch_publications VALUES ('svc','request','{batch}','visible')")
+        db.query(
+            "INSERT INTO request_facts VALUES "
+            f"('svc','visible','{batch}','2026-09-11 20:00:00',map(),"
+            "map('ot','v','br','1200','bs','true','sid','stream-1'),'/no-ja4','203.0.113.7',''),"
+            f"('svc','visible','{batch}','2026-09-11 20:00:00',map('ja4','other'),map(),'/other-ja4','203.0.113.7','')"
+        )
+
+        class Client:
+            def execute(self, sql, params):
+                for name, value in params.items():
+                    if isinstance(value, datetime):
+                        sql = sql.replace(
+                            f"{{{name}:DateTime64(3)}}",
+                            f"toDateTime64('{value.strftime('%Y-%m-%d %H:%M:%S.%f')}', 3, 'UTC')",
+                        )
+                    else:
+                        sql = sql.replace(f"{{{name}:String}}", f"'{value}'")
+                return [json.loads(line) for line in str(db.query(sql, "JSONEachRow")).splitlines()]
+
+        monkeypatch.setattr(hs_sessions, "is_real_clickhouse_client", lambda _: True)
+        service = SimpleNamespace(service_id="svc", client=Client())
+        raw = SessionDetailRequest()
+        token = SessionDetailRequest(session_token="signed-token")
+        requests = [token, raw] if token_first else [raw, token]
+        results = [
+            sessions_detail(service, req, "2026-09-11T20:00:00Z", "2026-09-11T20:00:01Z", "203.0.113.7", None)["data"]
+            for req in requests
+        ]
+        by_kind = dict(zip(("token", "raw") if token_first else ("raw", "token"), results, strict=True))
+        assert {row["url"] for row in by_kind["token"]} == {"/no-ja4"}
+        assert {row["url"] for row in by_kind["raw"]} == {"/no-ja4", "/other-ja4"}
+        (row,) = by_kind["token"]
+        assert (row["cmcd_ot"], row["cmcd_br"], row["cmcd_bs"], row["cmcd_sid"]) == ("v", 1200, True, "stream-1")
+    finally:
+        db.close()
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize("sort_by", ["session_start", "req_count", "unique_urls"])
+def test_session_list_uses_precise_legacy_timestamps(sort_by: str) -> None:
+    client = _SessClient(rows=[])
+    _run_sess(client, sort_by=sort_by)
+    sql, _ = client.sql("sessions:page")
+    assert "custom_fields['ts_ms']" in sql
+    assert "event_timestamp >= {scan_start:DateTime64(3)}" in sql
+
+
+@pytest.mark.no_postgres
+def test_session_list_does_not_cache_different_subsecond_windows_together() -> None:
+    client = _SessClient(rows=[])
+    service = SimpleNamespace(service_id="svc", client=client)
+    for start in ("2026-09-15T10:00:00.078Z", "2026-09-15T10:00:00.211Z"):
+        sessions_endpoint(service, SessionsRequest(), start, _SESS_END)  # type: ignore[arg-type]
+    assert len([sql for sql, _ in client.calls if "sessions:page" in sql]) == 2
+
+
+@pytest.mark.no_postgres
+def test_session_enrichment_includes_last_request() -> None:
+    client = _Client([])
+    row = _session_row(session_end="2026-09-15T10:20:00.211Z")
+    hs_sessions._enrich_paginated_sessions(
+        SimpleNamespace(service_id="svc", client=client),  # type: ignore[arg-type]
+        [row],
+        "event_timestamp < {end_time:DateTime64(3)}",
+        {"service_id": "svc"},
+    )
+    assert client.params["end_time"] == datetime(2026, 9, 15, 10, 20, 0, 212000, tzinfo=UTC)
 
 
 @pytest.mark.no_postgres
@@ -3268,6 +3472,7 @@ def _collapse_detail(client: Any, *, mask_ips: bool = False, window: float = 24.
     return json.loads(cache_collapse_detail_endpoint(service, req, None, None, mask_ips).model_dump_json(by_alias=True))  # type: ignore[arg-type]
 
 
+@pytest.mark.no_postgres
 def test_cache_collapse_detail_timeline_misses_scoping_and_empty() -> None:
     client = _InsightsDetailClient()
     result = _collapse_detail(client)
@@ -3302,14 +3507,84 @@ def test_cache_collapse_detail_timeline_misses_scoping_and_empty() -> None:
     assert masked[0]["ip"] != "203.0.113.9"
 
     assert len(client.calls) == 3
+    miss_sql = next(sql for sql, _ in client.calls if "cache_collapse_misses" in sql)
+    assert "custom_fields['ts_ms']" in miss_sql
     for sql, params in client.calls:
         assert "url = {url:String}" in sql and params["url"] == "/hot"
         assert "publication_state='visible'" in sql and "high_scale_batch_publications FINAL" in sql
-        assert "event_timestamp >= {baseline_start:DateTime64(3)}" in sql and params["service_id"] == "svc"
+        assert "event_timestamp >= {scan_start:DateTime64(3)}" in sql and params["service_id"] == "svc"
 
     empty_res = _collapse_detail(_InsightsDetailClient(empty=True))
     assert empty_res["has_data"] is False and empty_res["timeline"] == [] and empty_res["recent_misses"] == []
     assert empty_res["breakdown"] == {"hits": 0, "misses": 0, "passes": 0, "other": 0}
+
+
+@pytest.mark.no_postgres
+def test_cache_collapse_recent_misses_respect_precise_window(tmp_path) -> None:
+    chdb = pytest.importorskip("chdb.session")
+    db = chdb.Session(str(tmp_path))
+    try:
+        db.query(
+            "CREATE TABLE request_facts (service_id String, publication_state String, batch_id UUID, "
+            "event_timestamp DateTime64(3, 'UTC'), custom_fields Map(String, String), "
+            "url String, client_ip String) ENGINE=MergeTree ORDER BY (service_id, event_timestamp)"
+        )
+        db.query(
+            "CREATE TABLE high_scale_batch_publications "
+            "(service_id String, domain String, batch_id UUID, publication_state String) "
+            "ENGINE=ReplacingMergeTree ORDER BY batch_id"
+        )
+        batch = "00000000-0000-0000-0000-000000000001"
+        db.query(f"INSERT INTO high_scale_batch_publications VALUES ('svc','request','{batch}','visible')")
+        for value in (
+            "2026-09-11T18:00:00.499+00:00",
+            "2026-09-11T18:00:00.500+00:00",
+            "2026-09-11T19:00:00.499+00:00",
+            "2026-09-11T19:00:00.500+00:00",
+            "2026-09-11T19:00:00.700+00:00",
+            "2026-09-11T20:00:00.499+00:00",
+            "2026-09-11T20:00:00.500+00:00",
+        ):
+            dt = datetime.fromisoformat(value)
+            millis = int(dt.timestamp() * 1000)
+            second = dt.strftime("%Y-%m-%d %H:%M:%S")
+            db.query(
+                "INSERT INTO request_facts VALUES "
+                f"('svc','visible','{batch}','{second}',map('ts_ms','{millis}','cache','MISS'),'/hot','')"
+            )
+        client = _InsightsDetailClient()
+        service = SimpleNamespace(service_id="svc", client=client)
+        req = CacheCollapseDetailRequest(url="/hot", window_size_hrs=1, baseline_hours=1)
+        cache_collapse_detail_endpoint(service, req, "2026-09-11T18:00:00.500Z", "2026-09-11T20:00:00.500Z")
+        sql, params = next(call for call in client.calls if "cache_collapse_misses" in call[0])
+        sql = sql.replace("{service_id:String}", "'svc'").replace("{url:String}", "'/hot'")
+        for name in ("baseline_start", "scan_start", "window_end"):
+            if name in params:
+                sql = sql.replace(
+                    f"{{{name}:DateTime64(3)}}",
+                    f"toDateTime64('{params[name].strftime('%Y-%m-%d %H:%M:%S.%f')}', 3, 'UTC')",
+                )
+        result = [json.loads(line) for line in str(db.query(sql, "JSONEachRow")).splitlines()]
+        assert [row["timestamp"] for row in result] == [
+            "2026-09-11 20:00:00.499",
+            "2026-09-11 19:00:00.700",
+            "2026-09-11 19:00:00.500",
+            "2026-09-11 19:00:00.499",
+            "2026-09-11 18:00:00.500",
+        ]
+        rates_sql, _ = next(call for call in client.calls if "cache_collapse_rates" in call[0])
+        rates_sql = rates_sql.replace("{service_id:String}", "'svc'").replace("{url:String}", "'/hot'")
+        for name in ("baseline_start", "scan_start", "window_start", "window_end"):
+            if name in params:
+                rates_sql = rates_sql.replace(
+                    f"{{{name}:DateTime64(3)}}",
+                    f"toDateTime64('{params[name].strftime('%Y-%m-%d %H:%M:%S.%f')}', 3, 'UTC')",
+                )
+        rates = json.loads(str(db.query(rates_sql, "JSONEachRow")))
+        assert rates["w_miss"] == 3 and rates["w_total"] == 3
+        assert rates["b_miss"] == 2 and rates["b_total"] == 2
+    finally:
+        db.close()
 
 
 @pytest.mark.parametrize(

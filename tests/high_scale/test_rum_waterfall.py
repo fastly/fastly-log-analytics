@@ -1,9 +1,11 @@
+import json
+from datetime import UTC, datetime
 from unittest.mock import MagicMock
 
 import pytest
 
 from backend.high_scale.ingest_controller import HighScaleService
-from backend.high_scale.rum import hs_rum_waterfall
+from backend.high_scale.rum import hs_rum_waterfall, rum_request_log
 
 pytestmark = pytest.mark.no_postgres
 
@@ -80,3 +82,81 @@ def test_hs_rum_waterfall():
     assert wf["vitals"]["lcp"]["value"] == 1850.0
     assert len(wf["errors"]) == 1
     assert wf["cmcd"] == {"bl": "1200", "ot": "v"}
+
+
+def test_request_log_and_waterfall_use_precise_request_time():
+    service = MagicMock(spec=HighScaleService)
+    service.service_id = "svc-test"
+    service.client = MagicMock()
+    service.client.execute.return_value = []
+    rum_request_log(service, "request-1", "2026-09-11T20:00:00.078Z")
+    sql, params = service.client.execute.call_args.args
+    assert "custom_fields['ts_ms']" in sql
+    assert params["scan_start"].microsecond == 0
+
+    service.client.execute.reset_mock()
+    hs_rum_waterfall(service, rid="request-1", timestamp="2026-09-11T20:00:00.078Z")
+    sql, params = service.client.execute.call_args_list[0].args
+    assert "custom_fields['ts_ms']" in sql
+    assert params["scan_start"].microsecond == 0
+
+
+def test_rum_request_queries_enforce_precise_boundaries_and_order(tmp_path):
+    chdb = pytest.importorskip("chdb.session")
+    db = chdb.Session(str(tmp_path))
+    try:
+        columns = (
+            "_cf_rid _cf_trace_id _cf_edge_sid _cf_method _cf_host _cf_status _cf_cache _cf_pop "
+            "_cf_elapsed _cf_ttfb _cf_resp_bytes _cf_city _cf_region _cf_asn _cf_ua _cf_proto _cf_tls"
+        )
+        db.query(
+            "CREATE TABLE request_facts (service_id String, publication_state String, batch_id UUID, "
+            "event_timestamp DateTime64(3, 'UTC'), custom_fields Map(String, String), "
+            "url String, country String, client_ip String, "
+            + ", ".join(f"{name} String" for name in columns.split())
+            + ") ENGINE=MergeTree ORDER BY (service_id, event_timestamp)"
+        )
+        db.query(
+            "CREATE TABLE high_scale_batch_publications "
+            "(service_id String, domain String, batch_id UUID, publication_state String) "
+            "ENGINE=ReplacingMergeTree ORDER BY batch_id"
+        )
+        batch = "00000000-0000-0000-0000-000000000001"
+        db.query(f"INSERT INTO high_scale_batch_publications VALUES ('svc-test','request','{batch}','visible')")
+        rows = [
+            ("2026-09-11T20:05:00.500+00:00", "/after"),
+            ("2026-09-11T20:05:00.499+00:00", "/end"),
+            ("2026-09-11T19:55:00.900+00:00", "/middle"),
+            ("2026-09-11T19:55:00.500+00:00", "/start"),
+            ("2026-09-11T19:55:00.499+00:00", "/before"),
+        ]
+        for value, url in rows:
+            dt = datetime.fromisoformat(value)
+            millis = int(dt.timestamp() * 1000)
+            second = dt.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S")
+            db.query(
+                "INSERT INTO request_facts "
+                "(service_id, publication_state, batch_id, event_timestamp, custom_fields, url, _cf_rid) VALUES "
+                f"('svc-test','visible','{batch}','{second}',map('ts_ms','{millis}'),'{url}','request-1')"
+            )
+
+        service = MagicMock(spec=HighScaleService)
+        service.service_id = "svc-test"
+        service.client = MagicMock()
+        service.client.execute.return_value = []
+        hs_rum_waterfall(service, rid="request-1", timestamp="2026-09-11T20:00:00.500Z")
+        query, params = service.client.execute.call_args_list[0].args
+        query = query.replace("{service_id:String}", "'svc-test'").replace("{rid:String}", "'request-1'")
+        for name in ("scan_start", "start", "end"):
+            query = query.replace(
+                f"{{{name}:DateTime64(3, 'UTC')}}",
+                f"toDateTime64('{params[name].strftime('%Y-%m-%d %H:%M:%S.%f')}', 3, 'UTC')",
+            )
+        result = [json.loads(line) for line in str(db.query(query, "JSONEachRow")).splitlines()]
+        assert [(row["url"], row["timestamp"]) for row in result] == [
+            ("/start", "2026-09-11 19:55:00.500"),
+            ("/middle", "2026-09-11 19:55:00.900"),
+            ("/end", "2026-09-11 20:05:00.499"),
+        ]
+    finally:
+        db.close()

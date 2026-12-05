@@ -38,7 +38,15 @@ from backend.core.share_db import (
     scrub_ip_text,
 )
 from backend.core.sql_validator import SAFE_IDENT_RE, SQLValidationError, validate_user_sql
-from backend.high_scale._common import _FIELD_DIMENSIONS, _VCL_ENUM_DECODE_MAP, clickhouse_string_literal, decode_pct
+from backend.high_scale._common import (
+    _FIELD_DIMENSIONS,
+    _VCL_ENUM_DECODE_MAP,
+    REQUEST_TIMESTAMP_SQL,
+    clickhouse_string_literal,
+    decode_pct,
+    format_iso_utc_or_empty,
+    recover_request_timestamp,
+)
 from backend.high_scale._common import range_value as _range_value
 from backend.high_scale.archive import (
     ArchiveSourceObject,
@@ -606,9 +614,14 @@ def _table_filters(
                 f"WHERE service_id = {_literal(service_id)} AND domain = '{domain}' AND publication_state = 'visible')",
             ]
         if start is not None:
-            clauses.append(f"event_timestamp >= {_instant(start)}")
+            scan_start = start.replace(microsecond=0) if domain == "request" else start
+            clauses.append(f"event_timestamp >= {_instant(scan_start)}")
+            if domain == "request" and start.microsecond:
+                clauses.append(f"{REQUEST_TIMESTAMP_SQL} >= {_instant(start)}")
         if end is not None:
             clauses.append(f"event_timestamp <= {_instant(end)}")
+            if domain == "request":
+                clauses.append(f"{REQUEST_TIMESTAMP_SQL} <= {_instant(end)}")
         if clauses:
             entries.append(f"{_literal(table)}: {_literal(' AND '.join(clauses))}")
     return "{" + ", ".join(entries) + "}" if entries else None
@@ -646,6 +659,7 @@ _ALLOWED_FUNCTIONS = frozenset(
     parsedatetimebesteffort parsedatetime64besteffort
     tostartofminute tostartoffiveminute tostartoftenminutes tostartoffifteenminutes tostartofhour tostartofday
     tostartofweek tostartofmonth tostartofinterval date_trunc datetrunc now today tounixtimestamp fromunixtimestamp
+    tounixtimestamp64milli fromunixtimestamp64milli
     formatdatetime tohour tominute tosecond todayofweek todayofmonth tomonth toyear dateadd datesub datediff
     tointervalsecond tointervalminute tointervalhour tointervalday
     array arrayelement has hasany hasall empty notempty map mapkeys mapvalues mapcontains tuple
@@ -6595,7 +6609,7 @@ def _rewrite_console_sql_with_canonicals(
                         or (col_low == "ip" and touches_request)
                         or (col_low in active_request_cf_fields and touches_request)
                     ):
-                        if is_subquery:
+                        if is_subquery or col_low == "timestamp":
                             auto_alias_after_idx[col_i] = col_raw
                         if col_low in active_request_cf_fields and touches_request:
                             is_s = True
@@ -6632,7 +6646,7 @@ def _rewrite_console_sql_with_canonicals(
                         or (col_low == "ip" and "request" in q_dom)
                         or (col_low in active_request_cf_fields and "request" in q_dom)
                     ):
-                        if is_subquery:
+                        if is_subquery or col_low == "timestamp":
                             auto_alias_after_idx[col_i] = col_raw
                         if col_low in active_request_cf_fields and "request" in q_dom:
                             is_s = True
@@ -6731,6 +6745,7 @@ def _rewrite_console_sql_with_canonicals(
         has_col_spans = bool(col_list_table_spans)
         has_auto_alias = bool(auto_alias_after_idx)
         rewritable_idents = active_request_cf_fields | frozenset(table_map) | frozenset({"timestamp", "ip"})
+        output_positions: dict[int, int] = {}
         skip_until_idx = -1
         for idx, tok_pair in enumerate(processed):
             if idx <= skip_until_idx:
@@ -6741,6 +6756,7 @@ def _rewrite_console_sql_with_canonicals(
                 skip_until_idx = end_span_idx
                 continue
             k, t = tok_pair
+            output_positions[idx] = len(rewritten_tokens)
             if k != "IDENT":
                 if idx in table_token_idxs:
                     append_rw(("IDENT", table_token_idxs[idx]))
@@ -6789,7 +6805,16 @@ def _rewrite_console_sql_with_canonicals(
                     f" AS {auto_alias_after_idx[idx]}" if (has_auto_alias and idx in auto_alias_after_idx) else ""
                 )
                 if low_c == "timestamp" and bool(q_domains & raw_fact_domains):
-                    append_rw(("IDENT", f"event_timestamp{alias_suffix}"))
+                    if q_domains == {"request"} and qual_tok is not None:
+                        qualifier_idx = sig_idxs[s_pos - 2]
+                        qualifier = "".join(token for _, token in rewritten_tokens[output_positions[qualifier_idx] :])
+                        qualifier = qualifier.rstrip().removesuffix(".").rstrip()
+                        del rewritten_tokens[output_positions[qualifier_idx] :]
+                        precise = REQUEST_TIMESTAMP_SQL.replace("event_timestamp", f"{qualifier}.event_timestamp")
+                        precise = precise.replace("custom_fields", f"{qualifier}.custom_fields")
+                        append_rw(("IDENT", f"{precise}{alias_suffix}"))
+                    else:
+                        append_rw(("IDENT", f"event_timestamp{alias_suffix}"))
                 elif low_c == "ip" and "request" in q_domains:
                     append_rw(("IDENT", f"client_ip{alias_suffix}"))
                 elif low_c in active_request_cf_fields and "request" in q_domains:
@@ -6802,7 +6827,8 @@ def _rewrite_console_sql_with_canonicals(
                 f" AS {auto_alias_after_idx[idx]}" if (has_auto_alias and idx in auto_alias_after_idx) else ""
             )
             if low_ident == "timestamp" and touches_any_fact:
-                append_rw(("IDENT", f"event_timestamp{alias_suffix}"))
+                timestamp = REQUEST_TIMESTAMP_SQL if domains == {"request"} else "event_timestamp"
+                append_rw(("IDENT", f"{timestamp}{alias_suffix}"))
             elif low_ident == "ip" and touches_request:
                 append_rw(("IDENT", f"client_ip{alias_suffix}"))
             elif low_ident in active_request_cf_fields and touches_request and idx not in star_except_ident_idxs:
@@ -6940,6 +6966,15 @@ _ARCHIVE_VIEW_CTE_TEMPLATE = "\n".join(
     for line in _ARCHIVE_VIEW_SQL_PATH.read_text(encoding="utf-8").splitlines()
     if not line.strip().startswith("--")
 )
+_ARCHIVE_PARSED_TIMESTAMP = "parseDateTime64BestEffortOrNull(timestamp, 3, 'UTC')"
+_ARCHIVE_EVENT_MILLISECONDS = f"toUnixTimestamp64Milli({_ARCHIVE_PARSED_TIMESTAMP})"
+_ARCHIVE_TIMESTAMP_SQL = (
+    "fromUnixTimestamp64Milli("
+    f"if({_ARCHIVE_EVENT_MILLISECONDS} % 1000 = 0 "
+    f"AND ts_ms >= {_ARCHIVE_EVENT_MILLISECONDS} "
+    f"AND ts_ms < {_ARCHIVE_EVENT_MILLISECONDS} + 1000, "
+    f"ifNull(ts_ms, {_ARCHIVE_EVENT_MILLISECONDS}), {_ARCHIVE_EVENT_MILLISECONDS}), 'UTC')"
+)
 
 
 def _normalize_utc(value: datetime | None) -> datetime | None:
@@ -7018,7 +7053,7 @@ _ARCHIVE_MASKED_PII_COLUMNS: tuple[str, ...] = tuple(
         if col in _ARCHIVE_PARQUET_COLUMN_NAMES
     )
 )
-_ARCHIVE_REDACT_REPLACE = "REPLACE(" + ", ".join(f"'[redacted]' AS {col}" for col in _ARCHIVE_MASKED_PII_COLUMNS) + ")"
+_ARCHIVE_REDACT_FIELDS = ", ".join(f"'[redacted]' AS {col}" for col in _ARCHIVE_MASKED_PII_COLUMNS)
 
 
 def _sanitize_archive_manifest_stem(raw_stem: str) -> str | None:
@@ -7372,22 +7407,22 @@ def query_endpoint(
             url = f"{url.rstrip('/')}/{bucket}/archive/{leaf}"
         settings["schema_inference_mode"] = "union"
 
-        redact_replace = (
-            _ARCHIVE_REDACT_REPLACE if mask_ips else "REPLACE(coalesce(nullIf(client_ip, ''), ip) AS client_ip)"
+        timestamp_replace = (
+            "ifNull(formatDateTime(_archive_precise_timestamp, '%Y-%m-%dT%H:%i:%s.%fZ', 'UTC'), timestamp) AS timestamp"
         )
+        redact_fields = _ARCHIVE_REDACT_FIELDS if mask_ips else "coalesce(nullIf(client_ip, ''), ip) AS client_ip"
+        redact_replace = f"REPLACE({redact_fields}, {timestamp_replace})"
         archive_time_clauses: list[str] = []
         if arc_start is not None:
-            archive_time_clauses.append(
-                "AND parseDateTime64BestEffortOrNull(timestamp, 3, 'UTC') >= {archive_start:DateTime64(3)}"
-            )
+            archive_time_clauses.append("AND _archive_precise_timestamp >= {archive_start:DateTime64(3)}")
             query_params["archive_start"] = arc_start
         if arc_end is not None:
-            archive_time_clauses.append(
-                "AND parseDateTime64BestEffortOrNull(timestamp, 3, 'UTC') <= {archive_end:DateTime64(3)}"
-            )
+            archive_time_clauses.append("AND _archive_precise_timestamp <= {archive_end:DateTime64(3)}")
             query_params["archive_end"] = arc_end
-        cte = _ARCHIVE_VIEW_CTE_TEMPLATE.replace("{redact_replace}", redact_replace).replace(
-            "{archive_time_filter}", "\n      ".join(archive_time_clauses)
+        cte = (
+            _ARCHIVE_VIEW_CTE_TEMPLATE.replace("{redact_replace}", redact_replace)
+            .replace("{archive_timestamp}", _ARCHIVE_TIMESTAMP_SQL)
+            .replace("{archive_time_filter}", "\n      ".join(archive_time_clauses))
         )
 
         query_params.update(
@@ -7585,6 +7620,15 @@ def canonicalize_request_star_rows(
         for name in _REQUEST_LOG_SHARED_COLUMNS:
             if name == "timestamp":
                 value = row.get("timestamp", row.get("event_timestamp"))
+                if isinstance(value, (str, datetime)):
+                    try:
+                        timestamp = _range_value(value)
+                    except ValueError:
+                        timestamp = None
+                    if timestamp is not None:
+                        recovered = recover_request_timestamp(timestamp, custom_fields.get("ts_ms"))
+                        if recovered != timestamp:
+                            value = format_iso_utc_or_empty(recovered)
             elif name == "ip":
                 value = row.get("ip", row.get("client_ip"))
             elif name == "custom_fields":

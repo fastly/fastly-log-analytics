@@ -2223,9 +2223,8 @@ def test_invalid_token_returns_400(client, monkeypatch, test_service_source):
 def test_zero_width_session_detail_via_token(client, monkeypatch, test_service_source):
     """A single-request session (session_start == session_end) must still
     resolve detail rows. Previously the time clamp rejected the zero-width
-    window with 400 'time_range_empty' and the modal showed 'No results' —
-    for ~28% of real sessions, all roles. The detail handler now widens a
-    zero-width window by 1s/side before clamping."""
+    window with 400 'time_range_empty' and the modal showed 'No results'.
+    The detail handler clamps a narrow window before restoring the exact instant."""
     _seed_zero_width(monkeypatch, test_service_source)
     row = _list_first_token(client)
     assert row["session_start"] == row["session_end"], "fixture should produce a zero-width session"
@@ -2235,8 +2234,7 @@ def test_zero_width_session_detail_via_token(client, monkeypatch, test_service_s
 
 
 def test_zero_width_session_detail_via_raw_ip(client, monkeypatch, test_service_source):
-    """The same zero-width widening helps the legacy raw-ip path (admin /
-    non-masking analyst), not only the token path — the widen is shared."""
+    """Zero-width details also work with raw IPs, not just tokens."""
     _seed_zero_width(monkeypatch, test_service_source)
     row = _list_first_token(client)
     r = client.post(

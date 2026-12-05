@@ -25,6 +25,7 @@ from backend.core.clickhouse import ClickHouseError
 from backend.core.clickhouse.client import batch_delete_generation
 from backend.core.request_telemetry import HighScaleSections
 from backend.high_scale._common import (
+    REQUEST_TIMESTAMP_SQL,
     build_clickhouse_filters,
     is_real_clickhouse_client,
     visible_fact_clauses,
@@ -1097,26 +1098,31 @@ def cache_collapse_detail_endpoint(
     window_hours = float(req.window_size_hrs)
     baseline_hours = float(req.baseline_hours)
     baseline_start, window_start, now = _window(window_hours, baseline_hours, clamp_start, clamp_end)
-    scope = " AND ".join(
-        [
-            *visible_fact_clauses("request"),
-            "url = {url:String}",
-            "event_timestamp >= {baseline_start:DateTime64(3)}",
-            "event_timestamp < {window_end:DateTime64(3)}",
-        ]
-    )
+    clauses = [
+        *visible_fact_clauses("request"),
+        "url = {url:String}",
+        "event_timestamp >= {scan_start:DateTime64(3)}",
+        "event_timestamp < {window_end:DateTime64(3)}",
+    ]
+    if baseline_start.microsecond:
+        clauses.append(f"{REQUEST_TIMESTAMP_SQL} >= {{baseline_start:DateTime64(3)}}")
+    if now.microsecond:
+        clauses.append(f"{REQUEST_TIMESTAMP_SQL} < {{window_end:DateTime64(3)}}")
+    scope = " AND ".join(clauses)
     params: dict[str, Any] = {
         "service_id": service.service_id,
         "url": req.url,
         "baseline_start": baseline_start,
+        "scan_start": baseline_start.replace(microsecond=0),
         "window_start": window_start,
         "window_end": now,
     }
     use_cf = _use_materialized_cf(service.client)
     cache = "custom_fields['cache']"
     hit, miss, passed = (f"startsWith({cache}, '{kind}')" for kind in ("HIT", "MISS", "PASS"))
-    is_w = "event_timestamp >= {window_start:DateTime64(3)}"
-    is_b = "event_timestamp < {window_start:DateTime64(3)}"
+    window_timestamp = REQUEST_TIMESTAMP_SQL if window_start.microsecond else "event_timestamp"
+    is_w = f"{window_timestamp} >= {{window_start:DateTime64(3)}}"
+    is_b = f"{window_timestamp} < {{window_start:DateTime64(3)}}"
     rates_sql = rewrite_materialized_cf(
         "/* insight:cache_collapse_rates */ SELECT "
         f"countIf({is_w} AND {hit}) AS w_hits, countIf({is_w} AND {miss}) AS w_miss, "
@@ -1136,9 +1142,9 @@ def cache_collapse_detail_endpoint(
         use_cf=use_cf,
     )
     miss_sql = rewrite_materialized_cf(
-        "/* insight:cache_collapse_misses */ SELECT event_timestamp AS timestamp, "
+        f"/* insight:cache_collapse_misses */ SELECT {REQUEST_TIMESTAMP_SQL} AS timestamp, "
         f"{cache} AS cache, custom_fields['pop'] AS pop, client_ip AS ip, toInt32OrNull(custom_fields['status']) AS status "
-        f"FROM request_facts PREWHERE {scope} WHERE {miss} ORDER BY event_timestamp DESC LIMIT 50",
+        f"FROM request_facts PREWHERE {scope} WHERE {miss} ORDER BY timestamp DESC LIMIT 50",
         params,
         use_cf=use_cf,
     )

@@ -9,8 +9,9 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
-from backend.high_scale._common import MAX_PAGE_SIZE, KeysetCursor
+from backend.high_scale._common import MAX_PAGE_SIZE, REQUEST_TIMESTAMP_SQL, KeysetCursor
 from backend.high_scale.archive import ServingWatermark
+from backend.utils.date_utils import ensure_utc
 from backend.utils.telemetry import _QUERIES, _RECORDING_TELEMETRY, get_page_load_id, get_queries
 
 if TYPE_CHECKING:
@@ -175,6 +176,9 @@ def _query_facts(
         "end": end_utc,
         "limit": limit + 1,
     }
+    timestamp_sql = REQUEST_TIMESTAMP_SQL if domain == "request" else "event_timestamp"
+    if domain == "request":
+        params["scan_start"] = start_utc.replace(microsecond=0)
     filter_clauses: list[str] = []
     if country is not None and str(country).strip():
         params["filter_country"] = str(country).strip()
@@ -198,18 +202,28 @@ def _query_facts(
     cursor_clause = ""
     if decoded:
         params.update({"cursor_timestamp": decoded.timestamp, "cursor_event_id": decoded.event_id})
+        if domain == "request":
+            params["cursor_scan_timestamp"] = decoded.timestamp.replace(microsecond=0)
+            cursor_clause = " AND event_timestamp >= {cursor_scan_timestamp:DateTime64(3)}"
         cursor_clause = (
-            f" AND (event_timestamp > {{cursor_timestamp:DateTime64(3)}} "
-            "OR (event_timestamp = {cursor_timestamp:DateTime64(3)} "
+            cursor_clause + f" AND ({timestamp_sql} > {{cursor_timestamp:DateTime64(3)}} "
+            f"OR ({timestamp_sql} = {{cursor_timestamp:DateTime64(3)}} "
             f"AND {event_column} > {{cursor_event_id:UUID}}))"
         )
     extra_filter_sql = "".join(filter_clauses)
+    if domain == "request":
+        time_clause = "AND event_timestamp >= {scan_start:DateTime64(3)} AND event_timestamp < {end:DateTime64(3)} "
+        if start_utc.microsecond:
+            time_clause += f"AND {timestamp_sql} >= {{start:DateTime64(3)}} "
+        if end_utc.microsecond:
+            time_clause += f"AND {timestamp_sql} < {{end:DateTime64(3)}} "
+    else:
+        time_clause = "AND event_timestamp >= {start:DateTime64(3)} AND event_timestamp < {end:DateTime64(3)} "
     sql_query = (
-        f"SELECT {event_column} AS event_id, event_timestamp AS timestamp, service_id, {columns} "
+        f"SELECT {event_column} AS event_id, {timestamp_sql} AS timestamp, service_id, {columns} "
         f"FROM {table} "
         "WHERE service_id={service_id:String} "
-        "AND event_timestamp >= {start:DateTime64(3)} "
-        "AND event_timestamp < {end:DateTime64(3)} "
+        f"{time_clause}"
         "AND publication_state = 'visible' "
         "AND batch_id IN ("
         "SELECT batch_id FROM high_scale_batch_publications FINAL "
@@ -218,7 +232,7 @@ def _query_facts(
         ")"
         f"{extra_filter_sql}"
         f"{cursor_clause} "
-        f"ORDER BY event_timestamp ASC, {event_column} ASC "
+        f"ORDER BY {timestamp_sql} ASC, {event_column} ASC "
         "LIMIT {limit:UInt32}"
     )
     before_queries = len(get_queries())
@@ -251,9 +265,9 @@ def _query_facts(
 def _timestamp(row: dict[str, Any]) -> datetime:
     value = row.get("timestamp")
     if isinstance(value, datetime):
-        return value.astimezone(UTC)
+        return ensure_utc(value)
     if isinstance(value, str):
-        return datetime.fromisoformat(value).astimezone(UTC)
+        return ensure_utc(datetime.fromisoformat(value))
     raise ValueError("ClickHouse query row is missing timestamp")
 
 

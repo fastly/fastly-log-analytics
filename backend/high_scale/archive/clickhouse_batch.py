@@ -28,7 +28,7 @@ from backend.core.clickhouse import ClickHouseClient as HttpClickHouseClient
 
 logger = structlog.get_logger("backend.high_scale.archive")
 
-from backend.high_scale._common import _parse_iso_utc_cached
+from backend.high_scale._common import _parse_iso_utc_cached, recover_request_timestamp
 from backend.high_scale._common import finite_float as _finite
 from backend.high_scale.archive.manifests import PublicationResult, build_cmcd_projection_key
 
@@ -380,7 +380,10 @@ class BaseClickHouseBatchAdapter:
                                 f" AND {ts_col} >= {{min_ts:DateTime64(3, 'UTC')}}"
                                 f" AND {ts_col} <= {{max_ts:DateTime64(3, 'UTC')}}"
                             )
-                        params["min_ts"] = min(ts_vals)
+                        min_ts = min(ts_vals)
+                        if table == "request_facts" and ts_col == "event_timestamp":
+                            min_ts = min_ts.replace(microsecond=0)
+                        params["min_ts"] = min_ts
                         params["max_ts"] = max(ts_vals)
                     break
         rows = self._client.execute(
@@ -722,6 +725,9 @@ def _common_values(batch: HighScaleBatch, row: Mapping[str, Any], batch_uuid: st
     if not isinstance(event_id, str) or not event_id:
         raise ValueError("event_id must be a non-empty string")
     timestamp = _timestamp(row, "timestamp")
+    ts_ms = row.get("ts_ms")
+    if batch.domain == "request" and isinstance(ts_ms, int) and not isinstance(ts_ms, bool):
+        timestamp = recover_request_timestamp(timestamp, ts_ms)
     return (
         batch.service_id,
         _event_uuid(event_id, field="event_id"),

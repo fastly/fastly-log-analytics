@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -105,11 +107,12 @@ def test_archive_view_cte_passes_params_not_settings_and_redacts_ips(monkeypatch
     from backend.high_scale.query import _ARCHIVE_MASKED_PII_COLUMNS
 
     assert {"client_ip", "ip", "oip", "raw_json"}.issubset(set(_ARCHIVE_MASKED_PII_COLUMNS))
-    expected_replace = "REPLACE(" + ", ".join(f"'[redacted]' AS {col}" for col in _ARCHIVE_MASKED_PII_COLUMNS) + ")"
+    expected_replace = "REPLACE(" + ", ".join(f"'[redacted]' AS {col}" for col in _ARCHIVE_MASKED_PII_COLUMNS) + ","
     assert expected_replace in captured["sql"]
-    assert "parseDateTime64BestEffortOrNull(timestamp, 3, 'UTC') AS event_timestamp" in captured["sql"]
-    assert "parseDateTime64BestEffortOrNull(timestamp, 3, 'UTC') >= {archive_start:DateTime64(3)}" in captured["sql"]
-    assert "parseDateTime64BestEffortOrNull(timestamp, 3, 'UTC') <= {archive_end:DateTime64(3)}" in captured["sql"]
+    assert "ts_ms" in captured["sql"]
+    assert "_archive_precise_timestamp AS event_timestamp" in captured["sql"]
+    assert "_archive_precise_timestamp >= {archive_start:DateTime64(3)}" in captured["sql"]
+    assert "_archive_precise_timestamp <= {archive_end:DateTime64(3)}" in captured["sql"]
     assert "archive_start" in captured["params"] and "archive_end" in captured["params"]
     assert "SK_SUPER_SECRET_VALUE" not in captured["sql"]
     assert captured["params"]["archive_url"].startswith("https://us-east-1.object.fastlystorage.app/")
@@ -165,6 +168,99 @@ def test_query_endpoint_detects_mv_acceleration_from_explain():
 def test_archive_view_sql_filters_request_domain():
     sql = (Path(__file__).resolve().parents[2] / "backend/high_scale/sql/archive_view.sql").read_text("utf-8")
     assert "AND domain = 'request'" in sql
+
+
+@pytest.mark.parametrize("mask_ips", [False, True])
+def test_archive_query_recovers_timestamps_and_preserves_scope_and_redaction(monkeypatch, tmp_path, mask_ips):
+    chdb = pytest.importorskip("chdb.session")
+    db = chdb.Session(str(tmp_path))
+    try:
+        db.query(
+            "CREATE TABLE archive_source (service_id Nullable(String), domain Nullable(String), "
+            "timestamp Nullable(String), ts_ms Nullable(Int64), client_ip Nullable(String), "
+            "ip Nullable(String), oip Nullable(String), raw_json Nullable(String), url Nullable(String), "
+            "cmcd_cid Nullable(String) DEFAULT 'cid-private', cmcd_sid Nullable(String) DEFAULT 'sid-private', "
+            "edge_sid Nullable(String) DEFAULT 'edge-private') ENGINE=Memory"
+        )
+        db.query(
+            "INSERT INTO archive_source (service_id, domain, timestamp, ts_ms, client_ip, ip, oip, raw_json, url) VALUES "
+            "('svc','request','2026-09-11T20:00:00Z',1789156800078,'192.0.2.1',NULL,'192.0.2.2','private','/first'),"
+            "('svc','request','2026-09-11T20:00:00Z',1789156800211,'192.0.2.1',NULL,'192.0.2.2','private','/second'),"
+            "('svc','request','2026-09-11T20:00:00.500Z',1789156800900,'192.0.2.1',NULL,'192.0.2.2','private','/precise'),"
+            "('svc','request','2026-09-11T20:00:00Z',1789156801000,'192.0.2.1',NULL,'192.0.2.2','private','/conflict'),"
+            "('svc','request','invalid',NULL,'192.0.2.1',NULL,'192.0.2.2','private','/invalid'),"
+            "('svc','request',NULL,NULL,'192.0.2.1',NULL,'192.0.2.2','private','/null'),"
+            "('svc','request','2026-09-11T20:00:00Z',NULL,'192.0.2.1',NULL,'192.0.2.2','private','/missing'),"
+            "('other','request','2026-09-11T20:00:00Z',1789156800078,'192.0.2.1',NULL,'192.0.2.2','private','/other'),"
+            "('svc','rum','2026-09-11T20:00:00Z',1789156800078,'192.0.2.1',NULL,'192.0.2.2','private','/rum')"
+        )
+
+        class Client:
+            def execute(self, sql, params=None, settings=None, rewrite_cf=True):
+                sql, count = re.subn(
+                    r"s3\(\s*\{archive_url:String\},.*?\{archive_structure:String\}\s*\)",
+                    "archive_source",
+                    sql,
+                    flags=re.DOTALL,
+                )
+                assert count == 1
+                for key, value in (params or {}).items():
+                    if isinstance(value, datetime):
+                        sql = sql.replace(
+                            "{" + key + ":DateTime64(3)}",
+                            f"toDateTime64('{value.strftime('%Y-%m-%d %H:%M:%S.%f')}', 3, 'UTC')",
+                        )
+                    elif key == "tenant_service_id":
+                        sql = sql.replace("{tenant_service_id:String}", "'svc'")
+                return [json.loads(line) for line in str(db.query(sql, "JSONEachRow")).splitlines()]
+
+        monkeypatch.setattr(
+            "backend.core.fos_client.get_source_for_service",
+            lambda sid: {"endpoint": "example.test", "bucket": "test"},
+        )
+        monkeypatch.setattr("backend.high_scale.query._resolve_archive_manifest_ids", lambda *args: None)
+        service = SimpleNamespace(service_id="svc", client=Client())
+        sql = (
+            "SELECT timestamp, event_timestamp, client_ip, ip, oip, cmcd_cid, cmcd_sid, edge_sid, raw_json, url "
+            "FROM archive_logs ORDER BY url"
+        )
+        rows = query_endpoint(
+            service, QueryRequest(sql=sql), "2026-09-11T20:00:00.078Z", "2026-09-11T20:00:00.211Z", mask_ips
+        )["data"]
+        assert [row["url"] for row in rows] == ["/first", "/second"]
+        assert [datetime.fromisoformat(row["timestamp"].replace("Z", "+00:00")) for row in rows] == [
+            datetime(2026, 9, 11, 20, 0, 0, 78000, tzinfo=UTC),
+            datetime(2026, 9, 11, 20, 0, 0, 211000, tzinfo=UTC),
+        ]
+        assert all(row["client_ip"] == ("[redacted]" if mask_ips else "192.0.2.1") for row in rows)
+        if mask_ips:
+            assert all(
+                row[field] == "[redacted]"
+                for row in rows
+                for field in ("ip", "oip", "cmcd_cid", "cmcd_sid", "edge_sid", "raw_json")
+            )
+        else:
+            assert all(row["cmcd_sid"] == "sid-private" and row["edge_sid"] == "edge-private" for row in rows)
+
+        all_rows = query_endpoint(service, QueryRequest(sql=sql), None, None, mask_ips)["data"]
+        assert [row["url"] for row in all_rows] == [
+            "/conflict",
+            "/first",
+            "/invalid",
+            "/missing",
+            "/null",
+            "/precise",
+            "/second",
+        ]
+        by_url = {row["url"]: row for row in all_rows}
+        assert by_url["/conflict"]["event_timestamp"] == "2026-09-11 20:00:00.000"
+        assert by_url["/missing"]["event_timestamp"] == "2026-09-11 20:00:00.000"
+        assert by_url["/precise"]["event_timestamp"] == "2026-09-11 20:00:00.500"
+        assert by_url["/invalid"]["event_timestamp"] is None
+        assert by_url["/invalid"]["timestamp"] == "invalid"
+        assert by_url["/null"]["timestamp"] is None and by_url["/null"]["event_timestamp"] is None
+    finally:
+        db.close()
 
 
 def test_masked_analyst_cannot_query_archive_logs(monkeypatch):
@@ -305,7 +401,7 @@ def test_archive_view_scopes_url_to_postgres_manifests_and_short_circuits_empty(
         captured["params"]["archive_url"]
         == "https://us-east-1.object.fastlystorage.app/my-fos-bucket/high-scale/archive/archive/{abcd1234ef567890,9988776655443322}.parquet"
     )
-    assert "REPLACE(coalesce(nullIf(client_ip, ''), ip) AS client_ip)" in captured["sql"]
+    assert "REPLACE(coalesce(nullIf(client_ip, ''), ip) AS client_ip," in captured["sql"]
 
     monkeypatch.setattr(hs_query, "_resolve_archive_manifest_ids", lambda sid, start, end: ("abcd1234ef567890",))
     query_endpoint(service, QueryRequest(sql="SELECT url FROM archive_logs LIMIT 5"), None, None, mask_ips=False)

@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from pydantic import TypeAdapter, ValidationError
 
 from backend.high_scale._common import (
+    REQUEST_TIMESTAMP_SQL,
     decode_pct,
     format_iso_utc_or_empty,
     is_live_clickhouse_client,
@@ -1099,12 +1100,17 @@ def rum_request_log(
         now = datetime.now(UTC)
         params["start"] = now - timedelta(days=7)
         params["end"] = now + timedelta(hours=1)
-    clauses.append("event_timestamp >= {start:DateTime64(3, 'UTC')}")
+    params["scan_start"] = params["start"].replace(microsecond=0)
+    clauses.append("event_timestamp >= {scan_start:DateTime64(3, 'UTC')}")
     clauses.append("event_timestamp < {end:DateTime64(3, 'UTC')}")
+    if params["start"].microsecond:
+        clauses.append(f"{REQUEST_TIMESTAMP_SQL} >= {{start:DateTime64(3, 'UTC')}}")
+    if params["end"].microsecond:
+        clauses.append(f"{REQUEST_TIMESTAMP_SQL} < {{end:DateTime64(3, 'UTC')}}")
 
     sql = (
         "/* rum_request_log */ SELECT "
-        "event_timestamp AS timestamp, _cf_rid AS rid, _cf_method AS method, url, _cf_host AS host, "
+        f"{REQUEST_TIMESTAMP_SQL} AS timestamp, _cf_rid AS rid, _cf_method AS method, url, _cf_host AS host, "
         "toInt64OrNull(nullIf(_cf_status, '')) AS status, _cf_cache AS cache, _cf_pop AS pop, "
         "country, _cf_city AS city, _cf_region AS region, _cf_asn AS asn, "
         "toFloat64OrNull(nullIf(_cf_elapsed, '')) / 1000.0 AS elapsed_ms, "
@@ -1112,7 +1118,7 @@ def rum_request_log(
         "toInt64OrNull(nullIf(_cf_resp_bytes, '')) AS resp_bytes, "
         "client_ip, _cf_ua AS ua, _cf_proto AS proto, _cf_tls AS tls "
         f"FROM request_facts WHERE {' AND '.join(clauses)} "
-        "ORDER BY event_timestamp DESC LIMIT 1"
+        "ORDER BY timestamp DESC LIMIT 1"
     )
     rows = service.client.execute(sql, params)
     if not rows:
@@ -1158,11 +1164,16 @@ def hs_rum_waterfall(
         params["start"] = now - timedelta(hours=24)
         params["end"] = now + timedelta(minutes=5)
 
+    params["scan_start"] = params["start"].replace(microsecond=0)
     req_filters: list[str] = [
         *visible_fact_clauses("request"),
-        "event_timestamp >= {start:DateTime64(3, 'UTC')}",
+        "event_timestamp >= {scan_start:DateTime64(3, 'UTC')}",
         "event_timestamp < {end:DateTime64(3, 'UTC')}",
     ]
+    if params["start"].microsecond:
+        req_filters.append(f"{REQUEST_TIMESTAMP_SQL} >= {{start:DateTime64(3, 'UTC')}}")
+    if params["end"].microsecond:
+        req_filters.append(f"{REQUEST_TIMESTAMP_SQL} < {{end:DateTime64(3, 'UTC')}}")
     rum_v_filters: list[str] = [
         *visible_fact_clauses("rum_vitals"),
         "event_timestamp >= {start:DateTime64(3, 'UTC')}",
@@ -1197,7 +1208,7 @@ def hs_rum_waterfall(
 
     req_sql = (
         "/* rum_waterfall_req */ SELECT "
-        "event_timestamp AS timestamp, _cf_rid AS rid, _cf_trace_id AS trace_id, "
+        f"{REQUEST_TIMESTAMP_SQL} AS timestamp, _cf_rid AS rid, _cf_trace_id AS trace_id, "
         "_cf_edge_sid AS edge_sid, _cf_method AS method, url, _cf_host AS host, "
         "toInt64OrNull(nullIf(_cf_status, '')) AS status, _cf_cache AS cache, _cf_pop AS pop, "
         "toFloat64OrNull(nullIf(_cf_elapsed, '')) / 1000.0 AS elapsed_ms, "
@@ -1207,7 +1218,7 @@ def hs_rum_waterfall(
         "client_ip, custom_fields['cmcd_bl'] AS cmcd_bl, custom_fields['cmcd_br'] AS cmcd_br, "
         "custom_fields['cmcd_ot'] AS cmcd_ot, custom_fields['cmcd_sf'] AS cmcd_sf "
         f"FROM request_facts PREWHERE {' AND '.join(req_filters)} "
-        "ORDER BY event_timestamp ASC LIMIT 10"
+        "ORDER BY timestamp ASC LIMIT 10"
     )
     vitals_sql = (
         "/* rum_waterfall_vitals */ SELECT event_timestamp AS timestamp, req_id, trace_id, edge_sid, "

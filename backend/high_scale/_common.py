@@ -38,6 +38,31 @@ if TYPE_CHECKING:
 GAMMA: float = 1.02
 RELATIVE_ERROR: float = (GAMMA - 1.0) / (GAMMA + 1.0)
 _LOG_GAMMA: float = math.log(GAMMA)
+REQUEST_TIMESTAMP_SQL = (
+    "fromUnixTimestamp64Milli("
+    "if(toUnixTimestamp64Milli(event_timestamp) % 1000 = 0 "
+    "AND toInt64OrNull(custom_fields['ts_ms']) >= toUnixTimestamp64Milli(event_timestamp) "
+    "AND toInt64OrNull(custom_fields['ts_ms']) < toUnixTimestamp64Milli(event_timestamp) + 1000, "
+    "ifNull(toInt64OrNull(custom_fields['ts_ms']), toUnixTimestamp64Milli(event_timestamp)), "
+    "toUnixTimestamp64Milli(event_timestamp)), 'UTC')"
+)
+
+
+def recover_request_timestamp(timestamp: datetime, ts_ms: int | str | None) -> datetime:
+    if timestamp.microsecond or isinstance(ts_ms, bool):
+        return timestamp
+    if isinstance(ts_ms, str):
+        if len(ts_ms) > 20 or not re.fullmatch(r"[+-]?[0-9]+", ts_ms):
+            return timestamp
+        ts_ms = int(ts_ms)
+    if not isinstance(ts_ms, int) or not -(2**63) <= ts_ms < 2**63:
+        return timestamp
+    epoch = datetime(1970, 1, 1, tzinfo=UTC)
+    delta = ensure_utc(timestamp) - epoch
+    whole_second_ms = (delta.days * 86400 + delta.seconds) * 1000
+    if whole_second_ms <= ts_ms < whole_second_ms + 1000:
+        return timestamp + timedelta(milliseconds=ts_ms - whole_second_ms)
+    return timestamp
 
 
 def _centroid(value: float) -> float:
