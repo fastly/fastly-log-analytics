@@ -566,6 +566,21 @@ describe("networkFromRollup", () => {
     expect(served.shielding_analysis.rows[0].p50_ms).toBeGreaterThan(20);
     expect(served.rollup.approximate).toContain("shielding_analysis");
     expect(s.log.files).toEqual([win.key]);
+
+    const edgeOnlyServed = await networkFromRollup(
+      "/api/network-health",
+      { start_time: win.start, end_time: win.end, sections: ["shielding_analysis"], edge_only: true },
+      source([win], { [win.key]: summaryBuf }),
+    ) as {
+      shielding_analysis: { has_data: boolean; edge_only: boolean; rows: unknown[]; total_routes: number; truncated: boolean };
+    };
+    expect(edgeOnlyServed.shielding_analysis).toMatchObject({
+      has_data: false,
+      edge_only: true,
+      rows: [],
+      total_routes: 0,
+      truncated: false,
+    });
   });
 
   it("narrows quality residual start_time/end_time to only the uncovered sub-range", async () => {

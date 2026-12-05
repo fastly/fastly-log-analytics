@@ -48,7 +48,6 @@ export interface ShieldingSectionProps {
   shieldingVisibility: ReturnType<typeof useColumnVisibility>[0]
   setShieldingVisibility: ReturnType<typeof useColumnVisibility>[1]
   onShieldingVisChange: ReturnType<typeof useColumnVisibility>[2]
-  isPridActive: boolean
 }
 
 export function ShieldingSection({
@@ -62,7 +61,6 @@ export function ShieldingSection({
   shieldingVisibility,
   setShieldingVisibility,
   onShieldingVisChange,
-  isPridActive,
 }: ShieldingSectionProps) {
   return (
     <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
@@ -73,7 +71,7 @@ export function ShieldingSection({
         <LazyMount minHeight={420}>
           <ShieldingMap
             rows={adjustedShieldingRows} isLoading={isShieldingLoadingInitial}
-            edgeOnly={Boolean(shieldingData?.edge_only) && !isPridActive}
+            edgeOnly={Boolean(shieldingData?.edge_only)}
             errored={Boolean(shieldingData?.error)} expandable
           />
         </LazyMount>
@@ -142,7 +140,7 @@ export function ShieldingSection({
                   <p className="text-sm text-destructive font-medium">Shielding analysis unavailable</p>
                   <p className="text-xs text-muted-foreground max-w-sm">The analysis failed to compute for this window (server-side error, not an absence of data). Try again or narrow the time range.</p>
                 </>
-              ) : (shieldingData?.edge_only && !isPridActive) ? (
+              ) : shieldingData?.edge_only ? (
                 <>
                   <p className="text-sm text-muted-foreground font-medium">Edge-only logging detected</p>
                   <p className="text-xs text-muted-foreground max-w-sm">Edge-to-shield transit analysis requires log lines from both edge and shield POPs. Your service is currently logging edge requests only — enable full (non-edge-only) logging to use this analysis.</p>

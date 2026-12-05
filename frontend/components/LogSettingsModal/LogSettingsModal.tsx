@@ -130,7 +130,7 @@ function LogSettingsModalBody({ service, open, onOpenChange }: LogSettingsModalP
     if (ls) {
       setValue('period', String(effectiveLogPeriod(ls.period)))
       setValue('sampleRate', ls.sample_rate ?? SERVICE_DEFAULTS.sampleRatePercent)
-      setValue('edgeOnly', ls.edge_only ?? true)
+      setValue('edgeOnly', ls.edge_only ?? false)
       setValue('customCondition', ls.custom_condition || '')
       setValue('cmcdEnabled', ls.cmcd?.enabled ?? false)
       setValue('cmcdMode', ls.cmcd?.mode ?? 'query_string')

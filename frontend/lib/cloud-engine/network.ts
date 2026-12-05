@@ -91,6 +91,7 @@ export interface NetworkQueryParams {
   engine?: Pick<DuckDBAnalyticalEngine, "executeSql" | "getPresentColumns"> & Partial<Pick<DuckDBReadContext, "getCustomColumnTypes">>;
   customColumnTypes?: ReturnType<DuckDBReadContext["getCustomColumnTypes"]>;
   active_log_field_ids?: readonly string[];
+  edge_only?: boolean;
   width_px?: number;
   signal?: AbortSignal;
 }
@@ -657,6 +658,9 @@ async function queryNetworkShielding(
   where: string,
   engine: Pick<DuckDBAnalyticalEngine, "executeSql" | "getPresentColumns">,
 ) {
+  if (params.edge_only === true) {
+    return { has_data: false, edge_only: true, rows: [], total_routes: 0, truncated: false };
+  }
   const enabled = await cloudActiveLogFieldIds(params.service_id, params.signal ?? new AbortController().signal);
   const missing = ["edge", "rid", "prid", "pop"].filter((field) => !enabled.has(field));
   if (!enabled.has("ottfb") && !enabled.has("ttfb")) missing.push("ttfb");
@@ -1690,7 +1694,7 @@ export async function handleNetworkRequestChunked(
       }
     }
 
-    if (wantHealthShield) {
+    if (wantHealthShield && params.edge_only !== true) {
       const enabled = await cloudActiveLogFieldIds(params.service_id, params.signal ?? new AbortController().signal);
       const missing = ["edge", "rid", "prid", "pop"].filter((f) => !enabled.has(f));
       if (!enabled.has("ottfb") && !enabled.has("ttfb")) missing.push("ttfb");
@@ -1943,7 +1947,9 @@ export async function handleNetworkRequestChunked(
 
   const finalizeHealth = () => {
     const shielding = wantHealthShield
-      ? (shieldMissing.length
+      ? (params.edge_only === true
+          ? { has_data: false, edge_only: true, rows: [], total_routes: 0, truncated: false }
+          : shieldMissing.length
           ? { has_data: false, requires_fields: shieldMissing, rows: [], total_routes: 0, truncated: false }
           : (() => {
               const all = [...hShielding.values()].map((e) =>

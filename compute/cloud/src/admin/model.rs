@@ -418,7 +418,7 @@ pub struct Provision {
     pub log_period: u32,
     #[serde(default = "sample", deserialize_with = "deserialize_integer")]
     pub sample_rate: u32,
-    #[serde(default = "yes")]
+    #[serde(default)]
     pub edge_only: bool,
     #[serde(default, deserialize_with = "deserialize_condition")]
     pub custom_condition: String,

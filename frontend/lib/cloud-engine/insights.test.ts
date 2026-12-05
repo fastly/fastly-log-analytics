@@ -65,6 +65,12 @@ describe("cloud-engine insights module", () => {
       missing_fields: ["edge_sid"],
       reason: "missing_fields",
     });
+    const edgeOnlyAvail = handleInsightAvailability("svc-1", allFields, { edgeOnly: true });
+    expect(edgeOnlyAvail.insights.find((d) => d.id === "shield_path_degradation")).toMatchObject({
+      available: false,
+      missing_fields: null,
+      reason: "edge_only",
+    });
   });
 
   it("detects cache_collapse and masks IPs in credential_enumeration when maskIps is true", async () => {

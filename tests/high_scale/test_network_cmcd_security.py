@@ -87,7 +87,7 @@ def test_shielding_analysis_30d_probe_uses_pk_sample_and_caches_false(monkeypatc
 
     res1 = hs_network._shielding_analysis(svc, start_30d, end, None)
     assert res1.has_data is False
-    assert res1.edge_only is True
+    assert res1.edge_only is None
     assert len(client.calls) == 1
     probe_sql = client.calls[0][0]
     assert "LIMIT 1" in probe_sql
@@ -101,7 +101,7 @@ def test_shielding_analysis_30d_probe_uses_pk_sample_and_caches_false(monkeypatc
     client.calls.clear()
     res2 = hs_network._shielding_analysis(svc, start_30d, end, None)
     assert res2.has_data is False
-    assert res2.edge_only is True
+    assert res2.edge_only is None
     assert len(client.calls) == 0
 
 

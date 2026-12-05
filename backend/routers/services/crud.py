@@ -43,7 +43,7 @@ _cron_schedule_cache: BoundedTTLCache = BoundedTTLCache(maxsize=256, ttl_seconds
 _CacheRegistry.register("services.core._cron_schedule_cache", _cron_schedule_cache)
 
 # Whitelisted fields safe to surface to a remote analyst on GET /api/services.
-_ANALYST_SAFE_SERVICE_FIELDS = frozenset({"service_id", "name", "is_active"})
+_ANALYST_SAFE_SERVICE_FIELDS = frozenset({"service_id", "name", "is_active", "edge_only"})
 
 
 def _trim_for_analyst(services: list[dict], allowed_ids: set[str]) -> list[dict]:

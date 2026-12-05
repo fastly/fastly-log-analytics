@@ -355,9 +355,20 @@ def test_shield_active_cache_and_network_quality_scatter_stride(monkeypatch: pyt
     edge_only_client = _FakeRealClickHouseClient(lambda sql, _p: [{"n": 0}] if "SELECT count() AS n" in sql else [])
     edge_svc = _service(edge_only_client, "svc-ch-edge")
     res_edge = hs_network._shielding_analysis(edge_svc, start_24h, end, None)
-    assert res_edge.edge_only is True
+    assert res_edge.has_data is False
+    assert res_edge.edge_only is None
     hs_network._shielding_analysis(edge_svc, start_24h, end, None)
     assert sum(1 for sql, _, _ in edge_only_client.calls if "SELECT count() AS n" in sql) == 1
+
+    cfg_edge_client = _FakeRealClickHouseClient(lambda sql, _p: [])
+    cfg_edge_svc = _service(cfg_edge_client, "svc-ch-cfg-edge")
+    monkeypatch.setattr(
+        "backend.config.load_config", lambda sid: {"provisioning": {"edge_only": sid == "svc-ch-cfg-edge"}}
+    )
+    res_cfg_edge = hs_network._shielding_analysis(cfg_edge_svc, start_24h, end, None)
+    assert res_cfg_edge.has_data is False
+    assert res_cfg_edge.edge_only is True
+    assert cfg_edge_client.calls == []
 
     rollup_rows = [
         {"dimension": "country", "label": "US", "rtt_ms": 20.0, "reqs": 100},

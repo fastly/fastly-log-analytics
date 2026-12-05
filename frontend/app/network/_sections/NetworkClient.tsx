@@ -12,7 +12,7 @@ import {
   useColumnVisibility,
   useReportPageState,
 } from '@/hooks/useReportPageState'
-import { useActiveLogFields } from '@/hooks/useBootstrap'
+import { useActiveLogFields, useIsServiceEdgeOnly } from '@/hooks/useBootstrap'
 import { Skeleton } from '@/components/ui/skeleton'
 import { AnalyticsCard, useInViewOnce, type AnalyticsCardError } from '@/components/AnalyticsCard'
 import {
@@ -151,6 +151,7 @@ function NetworkBody({ startTime, endTime, activeServiceId, filterPayload }: Rep
   const [minRequests, setMinRequests] = useState(SHIELDING_MIN_REQUESTS_DEFAULT)
   const { relativeRange, isAutoRange, anchor } = useReportPageState()
   const { isFieldActive } = useActiveLogFields()
+  const isEdgeOnly = useIsServiceEdgeOnly(activeServiceId)
   const range = { relativeRange, isAutoRange, startTime, endTime, anchor }
   const cloudMode = isCloudMode()
   const rollupFirst = cloudMode && !hasFilterValues(filterPayload)
@@ -194,12 +195,19 @@ function NetworkBody({ startTime, endTime, activeServiceId, filterPayload }: Rep
       },
     }))
 
+  const hsBundleSections = React.useMemo<NetworkBundleSections>(
+    () => (isEdgeOnly ? NETWORK_CLOUD_FILTERED_BUNDLE_SECTIONS : NETWORK_HIGH_SCALE_BUNDLE_SECTIONS),
+    [isEdgeOnly],
+  )
+
   const bundleQuery = useAnalyticsReportQuery<NetworkBundleResponse>({
     namespace: ['network', 'bundle', highScaleBundle ? 'high-scale' : (rollupFirst ? 'unfiltered' : 'filtered')],
     serviceId: activeServiceId,
     filterPayload,
     range,
-    keyParts: [bundleDefaults.bucketSeconds, bundleDefaults.regionCountry],
+    keyParts: isEdgeOnly
+      ? [bundleDefaults.bucketSeconds, bundleDefaults.regionCountry, 'edge-only']
+      : [bundleDefaults.bucketSeconds, bundleDefaults.regionCountry],
     queryOptions: { enabled: true },
     queryFn: ({ rangeToken, signal }) => unwrapClient(client.POST('/api/network/bundle', {
       signal,
@@ -207,7 +215,7 @@ function NetworkBody({ startTime, endTime, activeServiceId, filterPayload }: Rep
         start_time: startTime!, end_time: endTime!, filters: filterPayload ?? {}, metric,
         bucket_seconds: bundleDefaults.bucketSeconds, top_n: 30, map_asn: 'all', region_country: bundleDefaults.regionCountry,
         sections: highScaleBundle
-          ? NETWORK_HIGH_SCALE_BUNDLE_SECTIONS
+          ? hsBundleSections
           : (rollupFirst ? NETWORK_CLOUD_UNFILTERED_BUNDLE_SECTIONS : NETWORK_CLOUD_FILTERED_BUNDLE_SECTIONS),
         range_token: rangeToken, anchor,
       },
@@ -224,8 +232,8 @@ function NetworkBody({ startTime, endTime, activeServiceId, filterPayload }: Rep
 
   // Shielding always reads raw rows in Cloud, so it waits until its panel nears the viewport.
   const shieldingRef = React.useRef<HTMLDivElement>(null)
-  const shieldingNear = useInViewOnce(shieldingRef, { rootMargin: '600px' })
-  const shieldingEnabled = cloudMode && shieldingNear
+  const shieldingNear = useInViewOnce(shieldingRef, { rootMargin: '600px', enabled: cloudMode && !isEdgeOnly })
+  const shieldingEnabled = cloudMode && !isEdgeOnly && shieldingNear
   const shieldingQuery = useAnalyticsReportQuery<NetworkHealthResponse>({
     namespace: ['network', 'health', 'shielding'], serviceId: activeServiceId, filterPayload, range,
     queryOptions: { enabled: shieldingEnabled },
@@ -397,23 +405,24 @@ function NetworkBody({ startTime, endTime, activeServiceId, filterPayload }: Rep
         </AnalyticsCard>
       )}
 
-      <div ref={shieldingRef} className={shieldingData || isShieldingLoadingInitial || shieldingError ? 'min-h-[460px]' : undefined}>
-      {(shieldingData || isShieldingLoadingInitial || shieldingError) && (
-        <ShieldingSection
-          shieldingData={shieldingData}
-          adjustedShieldingRows={adjustedShieldingRows}
-          isShieldingLoadingInitial={isShieldingLoadingInitial}
-          isFetching={shieldingIsFetching}
-          error={shieldingError}
-          minRequests={minRequests}
-          setMinRequests={setMinRequests}
-          shieldingVisibility={shieldingVisibility}
-          setShieldingVisibility={setShieldingVisibility}
-          onShieldingVisChange={onShieldingVisChange}
-          isPridActive={isFieldActive('prid')}
-        />
+      {!isEdgeOnly && shieldingData?.edge_only !== true && (
+        <div ref={shieldingRef} className={shieldingData || isShieldingLoadingInitial || shieldingError ? 'min-h-[460px]' : undefined}>
+        {(shieldingData || isShieldingLoadingInitial || shieldingError) && (
+          <ShieldingSection
+            shieldingData={shieldingData}
+            adjustedShieldingRows={adjustedShieldingRows}
+            isShieldingLoadingInitial={isShieldingLoadingInitial}
+            isFetching={shieldingIsFetching}
+            error={shieldingError}
+            minRequests={minRequests}
+            setMinRequests={setMinRequests}
+            shieldingVisibility={shieldingVisibility}
+            setShieldingVisibility={setShieldingVisibility}
+            onShieldingVisChange={onShieldingVisChange}
+          />
+        )}
+        </div>
       )}
-      </div>
 
       <NetworkLeaderboardsSection
         data={data}

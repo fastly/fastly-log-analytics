@@ -335,7 +335,7 @@ export function mapFromRollup(result: RollupResult, params: Pick<NetworkQueryPar
 function healthFromRollup(result: RollupResult, params: NetworkQueryParams) {
   const sections = params.sections ?? [];
   const wantsShielding = sections.includes("shielding_analysis");
-  const shielding = wantsShielding ? shieldingFromRollup(result, params.top_n ?? 30) : undefined;
+  const shielding = wantsShielding ? shieldingFromRollup(result, params.top_n ?? 30, params) : undefined;
   if (wantsShielding && !shielding) return null;
   const wantsMap = sections.some((section) => MAP_SECTIONS.has(section));
   const wantsCore = sections.some((section) => HEALTH_SECTIONS.has(section) && section !== "buckets");

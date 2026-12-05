@@ -392,7 +392,7 @@ def write_service_config(state: dict):
                 "sample_rate": state.get(
                     "sample_rate", prov_in.get("sample_rate", existing_prov.get("sample_rate", "100"))
                 ),
-                "edge_only": state.get("edge_only", prov_in.get("edge_only", existing_prov.get("edge_only", True))),
+                "edge_only": state.get("edge_only", prov_in.get("edge_only", existing_prov.get("edge_only", False))),
                 "custom_condition": state.get(
                     "custom_condition", prov_in.get("custom_condition", existing_prov.get("custom_condition", ""))
                 ),

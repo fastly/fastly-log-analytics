@@ -41140,6 +41140,17 @@
               }
             ],
             "title": "Active Log Field Ids"
+          },
+          "edge_only": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Edge Only"
           }
         },
         "additionalProperties": true,
@@ -64928,7 +64939,7 @@
           "edge_only": {
             "type": "boolean",
             "title": "Edge Only",
-            "default": true
+            "default": false
           },
           "custom_condition": {
             "anyOf": [
@@ -73582,6 +73593,17 @@
               }
             ],
             "title": "Active Log Field Ids"
+          },
+          "edge_only": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Edge Only"
           }
         },
         "type": "object",

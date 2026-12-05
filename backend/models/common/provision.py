@@ -50,7 +50,7 @@ class ProvisionExecuteRequest(BaseModel):
     fos_bucket_name: str = ""
     fos_prefix: str = ""
     sample_rate: str = "100"
-    edge_only: bool = True
+    edge_only: bool = False
     custom_condition: str | None = None
     log_period: str = "1 minute"
     cdn_service_name: str | None = None

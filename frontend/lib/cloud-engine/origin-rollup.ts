@@ -405,6 +405,19 @@ export function shieldingFromRollup(
   limit = 50,
   options?: { active_log_field_ids?: readonly string[]; edge_only?: boolean },
 ) {
+  if (options?.edge_only === true) {
+    return {
+      has_data: false,
+      requires_fields: [] as string[],
+      edge_only: true,
+      rows: [],
+      total_routes: 0,
+      truncated: false,
+      error: false,
+      _approx: true as const,
+      _approx_note: "≈ (window-local join)",
+    };
+  }
   const routes = rollupGroup(result.rollup, "shield_routes", "route");
   if (!routes) return null;
   const safeLimit = Math.max(1, Math.min(200, Math.trunc(limit)));

@@ -616,6 +616,38 @@ def test_get_enriched_services_normalizes_legacy_and_custom_snapshot_interval():
     by_id = {s["service_id"]: s for s in services}
     assert by_id["svc_legacy"]["cron_sync"]["snapshot_interval_minutes"] == 5
     assert by_id["svc_custom"]["cron_sync"]["snapshot_interval_minutes"] == 60
+    assert by_id["svc_legacy"]["edge_only"] is False
+    assert by_id["svc_custom"]["edge_only"] is False
+
+
+@pytest.mark.no_postgres
+def test_get_enriched_services_exposes_edge_only_and_services_list_preserves_for_analyst():
+    from backend.services.service_manager import get_enriched_services
+
+    cfg_edge = {"service_id": "svc_edge", "name": "Edge", "provisioning": {"edge_only": True}}
+    cfg_full = {"service_id": "svc_full", "name": "Full", "provisioning": {"edge_only": False}}
+    cfg_default = {"service_id": "svc_def", "name": "Default"}
+    with (
+        patch(
+            "backend.services.service_manager.svcconfig.list_configs", return_value=[cfg_edge, cfg_full, cfg_default]
+        ),
+        patch(
+            "backend.services.service_manager.svcconfig.refresh_all_service_names",
+            return_value={"svc_edge": "Edge", "svc_full": "Full", "svc_def": "Default"},
+        ),
+        patch("backend.services.service_manager.svcconfig.get_status", return_value={}),
+        patch("backend.services.service_manager._get_dir_stats", return_value=(0, 0)),
+    ):
+        services = get_enriched_services("svc_edge")
+    by_id = {s["service_id"]: s for s in services}
+    assert by_id["svc_edge"]["edge_only"] is True
+    assert by_id["svc_full"]["edge_only"] is False
+    assert by_id["svc_def"]["edge_only"] is False
+
+    from backend.routers.services.crud import _trim_for_analyst
+
+    trimmed = _trim_for_analyst(services, {"svc_edge", "svc_full"})
+    assert {s["service_id"]: s["edge_only"] for s in trimmed} == {"svc_edge": True, "svc_full": False}
 
 
 @pytest.mark.no_postgres

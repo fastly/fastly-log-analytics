@@ -1129,7 +1129,7 @@ export function build_insights_envelope(
 export interface InsightAvailabilityEntry extends InsightDefinitionMeta {
   available: boolean;
   missing_fields: string[] | null;
-  reason?: "cloud_detector_unsupported" | "missing_fields";
+  reason?: "cloud_detector_unsupported" | "missing_fields" | "edge_only";
 }
 
 export interface InsightAvailabilityResponse {
@@ -1145,18 +1145,28 @@ export interface InsightAvailabilityResponse {
 export function handleInsightAvailability(
   _serviceId?: string,
   actualColumns?: Iterable<string>,
+  options?: { edgeOnly?: boolean },
 ): InsightAvailabilityResponse {
   const colSet = new Set(actualColumns);
 
   const insights: InsightAvailabilityEntry[] = INSIGHT_DEFINITIONS.map((d) => {
     const missing = d.required_fields.filter((f) => !colSet.has(f));
     const supported = CLOUD_INSIGHT_DETECTORS.has(d.id);
-    const available = supported && missing.length === 0;
+    const edgeBlocked = Boolean(options?.edgeOnly) && d.id === "shield_path_degradation";
+    const available = supported && !edgeBlocked && missing.length === 0;
     return {
       ...d,
       available,
-      missing_fields: available ? null : missing,
-      ...(!available ? { reason: supported ? "missing_fields" as const : "cloud_detector_unsupported" as const } : {}),
+      missing_fields: available || (edgeBlocked && missing.length === 0) ? null : missing,
+      ...(!available
+        ? {
+            reason: !supported
+              ? ("cloud_detector_unsupported" as const)
+              : edgeBlocked
+                ? ("edge_only" as const)
+                : ("missing_fields" as const),
+          }
+        : {}),
     };
   });
 
@@ -1183,6 +1193,7 @@ export interface CloudInsightsContext {
   serviceId?: string;
   tableName?: string;
   maskIps?: boolean;
+  edgeOnly?: boolean;
   role?: ProductRole;
   availableColumns?: ReadonlySet<string>;
   availableHistoryHours?: number;
@@ -1248,6 +1259,7 @@ export async function handleInsights(
   const availability = handleInsightAvailability(
     serviceId,
     ctx.availableColumns,
+    { edgeOnly: ctx.edgeOnly },
   );
   const availableDefs = availability.insights.filter((i) => i.available &&
     (!body.detectors || body.detectors.includes(i.id)));

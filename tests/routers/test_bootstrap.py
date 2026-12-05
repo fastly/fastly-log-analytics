@@ -377,6 +377,116 @@ def test_insight_availability_follows_the_log_field_settings_not_the_stored_colu
     assert all(i["available"] for i in full)
 
 
+def test_insight_availability_marks_shield_path_degradation_unavailable_when_edge_only(client, test_service_source):
+    from backend.core.log_fields import INSIGHT_DEFINITIONS
+
+    every_required = sorted({c for d in INSIGHT_DEFINITIONS for c in d.get("required_fields", [])})
+    with (
+        patch.object(svcconfig, "active_log_field_ids", return_value=every_required),
+        patch.object(
+            svcconfig,
+            "load_config",
+            return_value={"service_id": MOCK_SERVICE_ID, "provisioning": {"edge_only": True}},
+        ),
+    ):
+        edge_only_resp = client.get("/api/insight-availability", headers=_SVC_HDR).json()["insights"]
+    shield_edge = next(i for i in edge_only_resp if i["id"] == "shield_path_degradation")
+    assert shield_edge["available"] is False
+    assert shield_edge["missing_fields"] is None
+
+    with (
+        patch.object(svcconfig, "active_log_field_ids", return_value=every_required),
+        patch.object(
+            svcconfig,
+            "load_config",
+            return_value={"service_id": MOCK_SERVICE_ID, "provisioning": {"edge_only": False}},
+        ),
+    ):
+        full_resp = client.get("/api/insight-availability", headers=_SVC_HDR).json()["insights"]
+    shield_full = next(i for i in full_resp if i["id"] == "shield_path_degradation")
+    assert shield_full["available"] is True
+
+
+@pytest.mark.no_postgres
+def test_project_analyst_bootstrap_service_and_insight_availability_edge_only_unit():
+    from backend.core.log_fields import INSIGHT_DEFINITIONS
+    from backend.routers.bootstrap import _project_analyst_bootstrap_service, insight_availability
+
+    projected = _project_analyst_bootstrap_service(
+        {"service_id": "s1", "name": "Svc", "edge_only": True, "fos_access_key": "secret"}
+    )
+    assert projected["edge_only"] is True
+    assert "fos_access_key" not in projected
+
+    fake_request = MagicMock()
+    fake_request.state.analyst_session = None
+    fake_request.state.is_remote = False
+    every_required = sorted({c for d in INSIGHT_DEFINITIONS for c in d.get("required_fields", [])})
+
+    with (
+        patch.object(svcconfig, "active_log_field_ids", return_value=every_required),
+        patch.object(
+            svcconfig,
+            "load_config",
+            return_value={"service_id": MOCK_SERVICE_ID, "provisioning": {"edge_only": True}},
+        ),
+    ):
+        edge_only_resp = insight_availability(fake_request, {"name": MOCK_SERVICE_ID})["insights"]
+    shield_edge = next(i for i in edge_only_resp if i["id"] == "shield_path_degradation")
+    assert shield_edge["available"] is False
+    assert shield_edge["missing_fields"] is None
+
+    with (
+        patch.object(svcconfig, "active_log_field_ids", return_value=every_required),
+        patch.object(
+            svcconfig,
+            "load_config",
+            return_value={"service_id": MOCK_SERVICE_ID, "provisioning": {"edge_only": False}},
+        ),
+    ):
+        full_resp = insight_availability(fake_request, {"name": MOCK_SERVICE_ID})["insights"]
+    shield_full = next(i for i in full_resp if i["id"] == "shield_path_degradation")
+    assert shield_full["available"] is True
+
+
+def test_bootstrap_exposes_edge_only_for_admin_and_analyst(client, tmp_path, monkeypatch):
+    _seed_active_service(monkeypatch, tmp_path, {"provisioning": {"edge_only": True}})
+    admin_body = _get(client).json()
+    assert admin_body["services"][0]["edge_only"] is True
+
+    monkeypatch.setenv("REMOTE_SHARE_DB_DIR", str(tmp_path / "system"))
+    tunnel.reset_for_tests()
+    invite = share_db.create_remote_invite(
+        name="Test Analyst",
+        email="analyst-edge@example.com",
+        passcode="ocean-breeze-cabin-42",
+        expires_at_utc=None,
+        ip_whitelist=None,
+        service_ids=[MOCK_SERVICE_ID],
+        pii_policy=None,
+    )
+    tos = share_db.get_latest_tos()
+    if tos:
+        share_db.mark_tos_accepted(invite["id"], tos["version"])
+    tunnel.get_tunnel_manager().start_sharing(public_endpoint="https://testserver")
+    try:
+        login = client.post(
+            "/api/share/login",
+            json={"email": invite["email"], "passcode": "ocean-breeze-cabin-42"},
+            headers={"X-Remote-Analyst": "1", "Host": "testserver", "Origin": "https://testserver"},
+        )
+        assert login.status_code == 200
+        client.cookies.set("analyst_session_id", login.cookies.get("analyst_session_id"))
+        analyst_body = client.get(
+            "/api/bootstrap",
+            headers={"X-Remote-Analyst": "1", "Host": "testserver", "x-fastly-service-id": MOCK_SERVICE_ID},
+        ).json()
+        assert analyst_body["services"][0]["edge_only"] is True
+    finally:
+        share_db.close_all_connections()
+        tunnel.reset_for_tests()
+
+
 def test_bootstrap_remote_unauth_stub_omits_section_timings():
     fake_request = MagicMock()
     fake_request.state.is_remote = True

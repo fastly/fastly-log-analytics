@@ -379,7 +379,7 @@ fn route(
                     "fos_bucket_name": default_bucket,
                     "fos_prefix": "",
                     "sample_rate": 100,
-                    "edge_only": true,
+                    "edge_only": false,
                     "log_period": "1 minute",
                 },
             });

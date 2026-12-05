@@ -32,6 +32,7 @@ class BootstrapService(WireSafeModel):
     logging_enabled: bool | None = None
     rum_log_period: int | None = None
     active_log_field_ids: list[str] | None = None
+    edge_only: bool | None = None
 
 
 class BootstrapSettings(WireSafeModel):

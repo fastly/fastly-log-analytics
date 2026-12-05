@@ -193,10 +193,17 @@ def _evaluate(
             return service.client.execute(sql, q_params, settings=query_settings)
         return service.client.execute(sql, q_params)
 
+    from backend import config as svcconfig
+
+    try:
+        _svc_cfg = svcconfig.load_config(service.service_id)
+    except RuntimeError:
+        _svc_cfg = None
+
     use_cf = _use_materialized_cf(service.client)
     is_real_ch = is_real_clickhouse_client(service.client)
-    skip_shield_path = False
-    if is_real_ch and not os.getenv("PYTEST_CURRENT_TEST"):
+    skip_shield_path = svcconfig.is_edge_only(_svc_cfg)
+    if not skip_shield_path and is_real_ch and not os.getenv("PYTEST_CURRENT_TEST"):
         from backend.high_scale.network import _SHIELD_ACTIVE_CACHE
 
         skip_shield_path = _SHIELD_ACTIVE_CACHE.get((service.service_id, client_cache_token(service.client))) is False

@@ -268,7 +268,7 @@ def _compute_prefill_rates(
                 fos_region_str = fos_region.strip()
                 result["fos_region"] = fos_region_str
             result["sample_rate"] = int(prov.get("sample_rate", 100))
-            result["edge_only"] = bool(prov.get("edge_only", True))
+            result["edge_only"] = svcconfig.is_edge_only(cfg)
             result["rum_enabled"] = svcconfig.is_rum_enabled(cfg)
             rum_val = cfg.get("rum")
             rum_dict = rum_val if isinstance(rum_val, dict) else {}

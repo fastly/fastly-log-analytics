@@ -497,7 +497,21 @@ def _want_shielding(sections: Any) -> bool:
     return not sections or "health" in sections or "shielding_analysis" in sections
 
 
+def _is_service_edge_only(service_id: str) -> bool:
+    from backend import config as svcconfig
+
+    try:
+        cfg = svcconfig.load_config(service_id)
+    except RuntimeError:
+        return False
+    return svcconfig.is_edge_only(cfg)
+
+
 def _shielding_analysis(service: HighScaleService, start: datetime, end: datetime, filters: Any) -> ShieldingAnalysis:
+    if _is_service_edge_only(service.service_id):
+        return ShieldingAnalysis(
+            **cache_result({}, state="bypass", prewarmer=False), has_data=False, edge_only=True, rows=[]
+        )
     is_real_ch = is_real_clickhouse_client(service.client)
     shield_where = f"{_BASE_WHERE} AND lower(custom_fields['edge']) IN ('false', '0') AND custom_fields['prid'] != ''"
     sh_span_s = (end - start).total_seconds() if start is not None and end is not None else 0.0
@@ -520,7 +534,7 @@ def _shielding_analysis(service: HighScaleService, start: datetime, end: datetim
             cached_shield = _SHIELD_ACTIVE_CACHE.get(shield_win_key)
         if cached_shield is False:
             return ShieldingAnalysis(
-                **cache_result({}, state="bypass", prewarmer=False), has_data=False, edge_only=True, rows=[]
+                **cache_result({}, state="bypass", prewarmer=False), has_data=False, edge_only=None, rows=[]
             )
         if cached_shield is not True:
             probe_sample = ""
@@ -542,7 +556,7 @@ def _shielding_analysis(service: HighScaleService, start: datetime, end: datetim
                     elif shield_win_key is not None:
                         _SHIELD_ACTIVE_CACHE[shield_win_key] = False
                 return ShieldingAnalysis(
-                    **cache_result({}, state="bypass", prewarmer=False), has_data=False, edge_only=True, rows=[]
+                    **cache_result({}, state="bypass", prewarmer=False), has_data=False, edge_only=None, rows=[]
                 )
             if use_shield_cache:
                 _SHIELD_ACTIVE_CACHE[shield_cache_key] = True
@@ -596,17 +610,8 @@ def _shielding_analysis(service: HighScaleService, start: datetime, end: datetim
             params,
         )
     if not pairs:
-        if is_real_ch:
-            return ShieldingAnalysis(
-                **cache_result({}, state="bypass", prewarmer=False), has_data=False, edge_only=None, rows=[]
-            )
-        shield_rows = service.client.execute(
-            f"SELECT count() AS n FROM ({_ch_fact_query('1', shield_where, limit=1)})",
-            {"service_id": service.service_id, "start": start, "end": end},
-        )
-        edge_only = True if (shield_rows and int(shield_rows[0]["n"]) == 0) else None
         return ShieldingAnalysis(
-            **cache_result({}, state="bypass", prewarmer=False), has_data=False, edge_only=edge_only, rows=[]
+            **cache_result({}, state="bypass", prewarmer=False), has_data=False, edge_only=None, rows=[]
         )
 
     by_requests = sorted(pairs, key=lambda r: int(r["requests"]), reverse=True)[:_SHIELDING_ROUTE_LIMIT]
@@ -667,6 +672,7 @@ def network_health(
             "ma": str(map_asn),
             "sec": sorted(sections) if sections is not None else None,
             "m": str(getattr(req, "metric", "health_score") or "health_score"),
+            "eo": _is_service_edge_only(service.service_id),
         },
         {"name": service.service_id, "service_id": service.service_id},
     )
@@ -2365,6 +2371,7 @@ def network_bundle(
                 "sec": sorted(sections) if sections is not None else None,
                 "m": str(getattr(req, "metric", "health_score") or "health_score"),
                 "af": sorted(svcconfig.active_log_field_ids(_svc_cfg)),
+                "eo": svcconfig.is_edge_only(_svc_cfg),
             },
             {"name": service.service_id, "service_id": service.service_id},
         )

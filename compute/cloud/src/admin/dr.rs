@@ -264,7 +264,7 @@ fn bootstrap_service(owner_id: String, input: &RecoverInput, now: u64) -> Servic
         logging_endpoint_name: "Fastly Object Storage Logs".into(),
         log_period: 60,
         sample_rate: 100,
-        edge_only: true,
+        edge_only: false,
         custom_condition: String::new(),
         fos_bucket: input.fos_bucket.clone(),
         fos_prefix: input.fos_prefix.clone(),

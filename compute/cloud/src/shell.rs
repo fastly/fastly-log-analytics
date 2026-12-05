@@ -2552,7 +2552,7 @@ struct Empty {}
 /// Non-admin callers get only the fields the shell needs, never storage or
 /// Secret Store reference names.
 fn redact_services(mut response: Response) -> Response {
-    const KEEP: [&str; 7] = [
+    const KEEP: [&str; 8] = [
         "service_id",
         "name",
         "status",
@@ -2560,6 +2560,7 @@ fn redact_services(mut response: Response) -> Response {
         "created_at",
         "updated_at",
         "active_log_field_ids",
+        "edge_only",
     ];
     if response.status != 200 {
         return response;

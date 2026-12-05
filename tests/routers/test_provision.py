@@ -2061,3 +2061,70 @@ def test_all_seven_routes_null_description_empty_sid_and_log_fields_schema(tmp_p
                 json={"service_id": "svc1", "fos_bucket_name": "my-bucket", "log_fields": bad_lf_shape},
             )
             assert r_tf_lf.status_code in (400, 422), f"Expected 400/422 on /terraform/preview for {bad_lf_shape}"
+
+
+def test_provision_defaults_edge_only_false_in_validate_and_execute(isolated_configs_dir):
+    with (
+        patch(
+            "backend.core.fastly.client.fastly",
+            side_effect=lambda method, path, *, token, **kw: (
+                {"id": "tok-1", "name": "tok", "user_id": "u-1"}
+                if path == "/tokens/self"
+                else {"id": "svc-def", "name": "Default Svc"}
+            ),
+        ),
+        TestClient(app) as client,
+    ):
+        val_resp = client.post("/api/provision/validate", json={"token": "tok", "service_id": "svc-def"})
+    assert val_resp.status_code == 200, val_resp.text
+    assert val_resp.json()["defaults"]["edge_only"] is False
+
+    captured: dict = {}
+
+    def fake_provision(cfg, _resume_from_state=False):
+        captured["cfg"] = cfg
+        yield {"type": "done", "message": "ok"}
+
+    with (
+        patch("backend.provision.provision", side_effect=fake_provision),
+        patch("backend.utils.pop_utils.fetch_pop_locations"),
+        patch("backend.config.fetch_service_name", return_value="Default Svc"),
+        patch("backend.provision._sync_crontab"),
+        patch("backend.cron.scheduler.get_scheduler"),
+        TestClient(app) as client,
+    ):
+        exec_resp = client.post(
+            "/api/provision/execute",
+            json={
+                "token": "tok",
+                "service_id": "svc-def",
+                "fos_bucket_name": "fla-000000000000000000000001",
+                "fos_region": "us-east-1",
+            },
+        )
+    assert exec_resp.status_code == 200
+    assert captured["cfg"]["edge_only"] is False
+
+
+@pytest.mark.no_postgres
+def test_provision_validate_and_execute_request_default_edge_only_false_unit():
+    from backend.models.common.provision import ProvisionExecuteRequest, ProvisionValidateRequest
+    from backend.routers.provision import provision_validate
+
+    req = ProvisionExecuteRequest(
+        token="tok",
+        service_id="svc-def",
+        fos_bucket_name="fla-000000000000000000000001",
+    )
+    assert req.edge_only is False
+
+    with patch(
+        "backend.core.fastly.client.fastly",
+        side_effect=lambda method, path, *, token, **kw: (
+            {"id": "tok-1", "name": "tok", "user_id": "u-1"}
+            if path == "/tokens/self"
+            else {"id": "svc-def", "name": "Default Svc"}
+        ),
+    ):
+        resp = provision_validate(ProvisionValidateRequest(token="tok", service_id="svc-def"))
+    assert resp["defaults"]["edge_only"] is False

@@ -401,6 +401,7 @@ fn services_listing_is_redacted_for_analysts_only() {
         "scoring",
         "ngwaf_configured",
         "active_log_field_ids",
+        "edge_only",
     ]
     .into();
     let full = read("admin");
@@ -438,6 +439,7 @@ fn services_listing_is_redacted_for_analysts_only() {
                 service["active_log_field_ids"],
                 original["active_log_field_ids"]
             );
+            assert_eq!(service["edge_only"], original["edge_only"]);
             assert_eq!(service["faro_version"], original["faro_version"]);
             assert_eq!(
                 service["rum"],

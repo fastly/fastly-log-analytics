@@ -505,6 +505,41 @@ fn attach_mode_copies_the_other_install_condition_verbatim_and_follows_its_chang
     let job = platform.drain(again["job"].clone());
     assert_eq!(job["status"], "complete");
     assert_eq!(attached_statement(&platform), changed);
+
+    let edge_only_cond = "!segmented_caching.is_inner_req && fastly.ff.visits_this_service == 0";
+    platform.adapter.seed_resource(
+        "fixtureService",
+        "condition",
+        json!({"name":"log_analytics_condition","statement":edge_only_cond,"type":"RESPONSE","priority":10}),
+    );
+    let service = platform.service();
+    let sync_edge = platform.json(
+        "POST",
+        "/api/admin/services/fixtureService/reconcile",
+        json!({"generation":service["generation"]}),
+    );
+    assert_eq!(
+        platform.drain(sync_edge["job"].clone())["status"],
+        "complete"
+    );
+    assert_eq!(platform.service()["service"]["edge_only"], json!(true));
+
+    platform.adapter.seed_resource(
+        "fixtureService",
+        "condition",
+        json!({"name":"log_analytics_condition","statement":changed,"type":"RESPONSE","priority":10}),
+    );
+    let service = platform.service();
+    let sync_full = platform.json(
+        "POST",
+        "/api/admin/services/fixtureService/reconcile",
+        json!({"generation":service["generation"]}),
+    );
+    assert_eq!(
+        platform.drain(sync_full["job"].clone())["status"],
+        "complete"
+    );
+    assert_eq!(platform.service()["service"]["edge_only"], json!(false));
 }
 
 #[test]

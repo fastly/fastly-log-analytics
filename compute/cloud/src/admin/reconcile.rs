@@ -553,6 +553,7 @@ fn discover(
     let attached = service.capture == Capture::Attached;
     let mut effective_service = service.clone();
     let mut origins_changed = false;
+    let mut edge_only_changed = false;
     if !attached && service.rum.enabled && job.kind != "teardown" && context.remaining_calls() >= 10
     {
         match context.api_status(
@@ -700,6 +701,13 @@ fn discover(
                     .ok_or(error)?,
                 Err(error) => return Err(error),
             };
+            if job.kind != "teardown" {
+                let attached_edge_only = statement.contains("fastly.ff.visits_this_service == 0");
+                if effective_service.edge_only != attached_edge_only {
+                    effective_service.edge_only = attached_edge_only;
+                    edge_only_changed = true;
+                }
+            }
             ours["statement"] = statement.into();
         }
         if service.rum.enabled {
@@ -720,6 +728,14 @@ fn discover(
                         .ok_or(error)?,
                     Err(error) => return Err(error),
                 };
+                if job.kind != "teardown" {
+                    let attached_edge_only =
+                        statement.contains("fastly.ff.visits_this_service == 0");
+                    if effective_service.edge_only != attached_edge_only {
+                        effective_service.edge_only = attached_edge_only;
+                        edge_only_changed = true;
+                    }
+                }
                 ours["statement"] = statement.into();
             }
         }
@@ -994,7 +1010,9 @@ fn discover(
             missing_endpoints.push(rum_ep.to_owned());
         }
     }
-    if job.kind != "teardown" && !job.dry_run && (!missing_endpoints.is_empty() || origins_changed)
+    if job.kind != "teardown"
+        && !job.dry_run
+        && (!missing_endpoints.is_empty() || origins_changed || edge_only_changed)
     {
         if context.remaining_calls() < 5 {
             return Err(Error::new(503, "backend_budget"));
@@ -1013,6 +1031,9 @@ fn discover(
         }
         if origins_changed {
             claimed.rum.timing_allow_origins = effective_service.rum.timing_allow_origins.clone();
+        }
+        if edge_only_changed {
+            claimed.edge_only = effective_service.edge_only;
         }
         save_job_service(
             context,

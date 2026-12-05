@@ -161,6 +161,7 @@ _ANALYST_BOOTSTRAP_SERVICE_KEYS: frozenset[str] = frozenset(
         "logging_enabled",
         "rum_log_period",
         "active_log_field_ids",
+        "edge_only",
     }
 )
 
@@ -910,13 +911,23 @@ def insight_availability(
     from backend import config as svcconfig
     from backend.core.log_fields import INSIGHT_DEFINITIONS
 
-    enabled = set(svcconfig.active_log_field_ids(svcconfig.load_config(source.get("name")) or {}))
+    cfg = svcconfig.load_config(source.get("name")) or {}
+    enabled = set(svcconfig.active_log_field_ids(cfg))
+    edge_only = svcconfig.is_edge_only(cfg)
     result = []
     for d in INSIGHT_DEFINITIONS:
         req_cols = d.get("required_fields", [])
         available = all(c in enabled for c in req_cols)
         missing_fields = [c for c in req_cols if c not in enabled]
-        result.append({**d, "available": available, "missing_fields": missing_fields if not available else None})
+        if d.get("id") == "shield_path_degradation" and edge_only:
+            available = False
+        result.append(
+            {
+                **d,
+                "available": available,
+                "missing_fields": missing_fields if (not available and missing_fields) else None,
+            }
+        )
     unavailable = [i for i in result if not i["available"]]
     return {"insights": result, "unavailable": unavailable, "available": True}
 

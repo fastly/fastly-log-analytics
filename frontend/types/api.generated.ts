@@ -5144,6 +5144,8 @@ export interface components {
             rum_log_period?: number | null;
             /** Active Log Field Ids */
             active_log_field_ids?: string[] | null;
+            /** Edge Only */
+            edge_only?: boolean | null;
         } & {
             [key: string]: unknown;
         };
@@ -13049,7 +13051,7 @@ export interface components {
             sample_rate: string;
             /**
              * Edge Only
-             * @default true
+             * @default false
              */
             edge_only: boolean;
             /** Custom Condition */
@@ -15783,6 +15785,8 @@ export interface components {
             scoring_enabled?: boolean | null;
             /** Active Log Field Ids */
             active_log_field_ids?: string[] | null;
+            /** Edge Only */
+            edge_only?: boolean | null;
         };
         /**
          * ServiceCredentialsBody

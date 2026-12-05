@@ -326,7 +326,7 @@ def provision_validate(body: ProvisionValidateRequest):
                     "fos_bucket_name": generate_opaque_bucket_name(),
                     "fos_prefix": "",
                     "sample_rate": 100,
-                    "edge_only": True,
+                    "edge_only": False,
                     "log_period": "1 minute",
                     "cdn_service_name": f"Log Analysis CDN Service for {service_id}",
                     "cdn_prefix": generate_opaque_cdn_prefix(),

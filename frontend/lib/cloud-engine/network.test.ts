@@ -74,6 +74,16 @@ describe("Feature F21 — Network cloud-engine", () => {
       const missing = await handleNetworkRequest("/api/network-health", { engine, sections: ["shielding_analysis"] });
       expect(missing).toHaveProperty("shielding_analysis.requires_fields", ["prid"]);
       settings.off = new Set();
+      const edgeOnly = await handleNetworkRequest("/api/network-health", {
+        engine, sections: ["shielding_analysis"], edge_only: true,
+      } as never);
+      expect(edgeOnly).toHaveProperty("shielding_analysis", {
+        has_data: false,
+        edge_only: true,
+        rows: [],
+        total_routes: 0,
+        truncated: false,
+      });
       const data = await handleNetworkRequest("/api/network-health", {
         engine, sections: ["shielding_analysis"], filters: { country: { mode: "include", values: ["US"] } },
       });

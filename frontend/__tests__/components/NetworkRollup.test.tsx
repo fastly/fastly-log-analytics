@@ -9,6 +9,7 @@ import { server } from '@/__tests__/helpers/msw/handlers'
 import { getApiBase, queryKeys } from '@/lib/api'
 import { setCloudModeRuntime } from '@/lib/cloud-engine/mode'
 import { NetworkClient } from '@/app/network/_sections/NetworkClient'
+import { ShieldingSection } from '@/app/network/_sections/TransportAndShielding'
 import { PopHealthHeatmap } from '@/components/network/PopHealthHeatmap'
 import { useServiceStore, useTimezoneStore } from '@/stores/filterStore'
 
@@ -292,6 +293,62 @@ describe('NetworkClient on Cloud', () => {
     expect(screen.getByText('78.0ms')).toBeInTheDocument()
     expect(screen.queryByText('+51.4')).not.toBeInTheDocument()
     expect(container.querySelector('[class*="content-visibility:auto"]')).toBeNull()
+  })
+
+  it('hides Edge → Shield Transit Map and Shielding Analysis and skips shielding_analysis when service config has edge_only=true', async () => {
+    const bundleCalls: string[][] = []
+    const healthCalls: string[][] = []
+    server.use(
+      http.post(`${getApiBase()}/api/network/bundle`, async ({ request }) => {
+        const body = await request.json() as { sections: string[] }
+        bundleCalls.push(body.sections)
+        return HttpResponse.json({
+          available: true,
+          health: coreResponse(),
+          pop_health: [],
+          quality: { available: true, has_data: true },
+          transport: { has_transport_data: true, protocol_distribution: [] },
+        })
+      }),
+      http.post(`${getApiBase()}/api/network-health`, async ({ request }) => {
+        const body = await request.json() as { sections: string[] }
+        healthCalls.push(body.sections)
+        return HttpResponse.json(coreResponse())
+      }),
+    )
+
+    const queryClient = createTestQueryClient({ queries: { retry: false } })
+    queryClient.setQueryData(queryKeys.bootstrap(), {
+      runtime_mode: 'high_scale',
+      active_service_id: 'svc-1',
+      services: [{ service_id: 'svc-1', name: 'Demo', edge_only: true, active_log_field_ids: ['rid', 'prid', 'edge', 'pop', 'ottfb'] }],
+      settings: {},
+    })
+    renderWithQuery(<NetworkClient />, { queryClient, withNuqs: true })
+
+    expect(await screen.findByText('87/100')).toBeInTheDocument()
+    expect(screen.queryByText('Edge → Shield Transit Map')).not.toBeInTheDocument()
+    expect(screen.queryByText('Shielding Analysis')).not.toBeInTheDocument()
+    expect(bundleCalls[0]).not.toContain('shielding_analysis')
+    expect(healthCalls).toEqual([])
+  })
+
+  it('shows Edge-only logging detected in ShieldingSection even when prid is active', () => {
+    renderWithQuery(
+      <ShieldingSection
+        shieldingData={{ has_data: false, edge_only: true, rows: [] }}
+        adjustedShieldingRows={[]}
+        isShieldingLoadingInitial={false}
+        isFetching={false}
+        error={null}
+        minRequests={10}
+        setMinRequests={vi.fn()}
+        shieldingVisibility={{}}
+        setShieldingVisibility={vi.fn()}
+        onShieldingVisChange={vi.fn()}
+      />,
+    )
+    expect(screen.getByText('Edge-only logging detected')).toBeInTheDocument()
   })
 })
 

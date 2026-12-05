@@ -583,3 +583,23 @@ export function useActiveLogFields(serviceIdOverride?: string | null) {
     return { ready, isFieldActive, isGroupActive }
   }, [bootstrap, catalog, effectiveSid])
 }
+
+/**
+ * Whether the active (or specified) service is configured with `edge_only: true`,
+ * meaning shield POPs do not emit request logs and edge→shield features should hide.
+ */
+export function useIsServiceEdgeOnly(serviceIdOverride?: string | null): boolean {
+  const effectiveSid = useEffectiveServiceId()
+  return useBootstrapCacheSelector(
+    (data) => {
+      const targetSid =
+        serviceIdOverride ?? effectiveSid ?? (data?.active_service_id as string | null | undefined)
+      const services = Array.isArray(data?.services)
+        ? (data.services as Array<{ service_id?: unknown; edge_only?: unknown }>)
+        : []
+      const matched = targetSid ? services.find((s) => s?.service_id === targetSid) : services[0]
+      return matched?.edge_only === true
+    },
+    false,
+  )
+}

@@ -79,7 +79,7 @@ export const INITIAL_CONFIG: ProvisionConfig = {
   fos_bucket_generated: true,
   fos_prefix: "",
   sample_rate: 100,
-  edge_only: true,
+  edge_only: false,
   custom_condition: "",
   log_period: SERVICE_DEFAULTS.logPeriodSeconds,
   rum_log_period: SERVICE_DEFAULTS.rumLogPeriodSeconds,

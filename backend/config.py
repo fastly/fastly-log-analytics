@@ -1294,6 +1294,17 @@ def is_logging_enabled(cfg: dict | None) -> bool:
     return True if val is None else bool(val)
 
 
+def is_edge_only(cfg: dict | None) -> bool:
+    """Whether access logging is restricted to edge POPs only (defaults to False)."""
+    if not isinstance(cfg, dict):
+        return False
+    prov = cfg.get("provisioning")
+    if isinstance(prov, dict) and "edge_only" in prov and prov["edge_only"] is not None:
+        return bool(prov["edge_only"])
+    val = cfg.get("edge_only")
+    return False if val is None else bool(val)
+
+
 def get_fastly_api_key(service_id: str | None = None) -> str:
     """Return the Fastly API key for a service (or the active service)."""
     return _get_cfg_field("fastly_api_key", service_id, "")

@@ -8,7 +8,7 @@ import type { ColumnDef } from '@/lib/table'
 import { Activity, AlertTriangle, Clock, ExternalLink, Film, Globe, Shield, Users } from 'lucide-react'
 
 import { client, extractApiError, queryKeys, unwrapClient } from '@/lib/api'
-import { useFieldLabel } from '@/hooks/useBootstrap'
+import { useFieldLabel, useIsServiceEdgeOnly } from '@/hooks/useBootstrap'
 import { type LabelRow, type LabelValue } from '@/components/SessionScoring/scoringHooks'
 import { FlagSessionPopover } from '@/components/SessionScoring/SessionFlagAndEvents'
 import { useDateFormat } from '@/hooks/useSSE'
@@ -91,6 +91,7 @@ export function SessionDetail({
 }: SessionDetailProps) {
   const { full, relative, abbr } = useDateFormat()
   const getFieldLabel = useFieldLabel()
+  const isEdgeOnly = useIsServiceEdgeOnly(activeServiceId)
   const [detailEdgeOnly, setDetailEdgeOnly] = useQueryState('edge_only', parseAsBoolean.withDefault(false))
 
   const { data: detailData, isLoading: isLoadingDetail, isError: isErrorDetail, error: detailError, refetch: refetchDetail } = useQuery({
@@ -165,8 +166,8 @@ export function SessionDetail({
 
   const filteredDetailData = React.useMemo(() => {
     const arr = detailData?.data || []
-    return detailEdgeOnly ? arr.filter((row) => row.edge === 1 || row.edge === true || row.edge === '1') : arr
-  }, [detailData?.data, detailEdgeOnly])
+    return !isEdgeOnly && detailEdgeOnly ? arr.filter((row) => row.edge === 1 || row.edge === true || row.edge === '1') : arr
+  }, [detailData?.data, detailEdgeOnly, isEdgeOnly])
 
   const renderIdentifierLink = (label: string, field: 'ip' | 'ja4' | 'ua', value: string | null | undefined, itemClass = 'min-w-0', textClass = '') =>
     value ? (
@@ -238,9 +239,11 @@ export function SessionDetail({
           </MetadataItem>
           <MetadataItem label="Requests"><span className="font-semibold">{formatCountMaybe(selectedSession?.req_count)}</span></MetadataItem>
           <MetadataItem label="Unique URLs">{selectedSession?.unique_urls ?? '—'}</MetadataItem>
-          <MetadataItem label="Edge / Shield">
-            <span className="flex items-center gap-1"><Shield className="h-3 w-3" />{selectedSession?.edge_count ?? 0} / {selectedSession?.shield_count ?? 0}</span>
-          </MetadataItem>
+          {!isEdgeOnly && (
+            <MetadataItem label="Edge / Shield">
+              <span className="flex items-center gap-1"><Shield className="h-3 w-3" />{selectedSession?.edge_count ?? 0} / {selectedSession?.shield_count ?? 0}</span>
+            </MetadataItem>
+          )}
           <MetadataItem label="Med. RTT">
             {selectedSession?.median_rtt_ms ? `${selectedSession.median_rtt_ms.toFixed(1)}ms` : '—'}
           </MetadataItem>
@@ -271,7 +274,7 @@ export function SessionDetail({
             title={
               <div className="flex items-center gap-4">
                 <h4 className="text-sm font-semibold">Request Timeline</h4>
-                {data?.has_edge && (
+                {data?.has_edge && !isEdgeOnly && (
                   <div className="flex items-center gap-2">
                     <Switch id="detail-edge-only" checked={detailEdgeOnly} onCheckedChange={(v) => void setDetailEdgeOnly(v)} className="scale-75" />
                     <Label htmlFor="detail-edge-only" className="text-xs font-normal cursor-pointer text-muted-foreground hover:text-foreground transition-colors">

@@ -1732,6 +1732,8 @@ async function cloudInsightsRollup(
   prewarmRollupWorker();
   const activeFieldsPromise = cloudActiveLogFieldIds(serviceId, request.signal);
   activeFieldsPromise.catch(() => {});
+  const serviceFlagsPromise = loadServiceRollupFlags(serviceId, request.signal);
+  serviceFlagsPromise.catch(() => {});
   if (!end || !hasEarliestBound) {
     const extentsRes = await withLoading("range", () =>
       fetchCloudMetadata("/api/log-extents", request.signal),
@@ -1757,7 +1759,10 @@ async function cloudInsightsRollup(
   const maskIps = Boolean(body.mask_ips) || request.headers.get("x-mask-ips") === "1" ||
     productRoleMasksPii(useSessionRoleStore.getState().role);
   try {
-    const enabledLogFields = [...await activeFieldsPromise];
+    const [enabledLogFields, serviceFlags] = await Promise.all([
+      activeFieldsPromise.then((fields) => [...fields]),
+      serviceFlagsPromise,
+    ]);
     assertAdapterEpoch(request, entryMetaEpoch);
     const answer = await rollupAnswer("/api/insights/rollup", {
       ...body,
@@ -1765,6 +1770,7 @@ async function cloudInsightsRollup(
       ...(earliestLogAt ? { earliest_log_at: earliestLogAt } : {}),
       ...(serviceId ? { service_id: serviceId } : {}),
       mask_ips: maskIps,
+      ...(typeof serviceFlags.edge_only === "boolean" ? { edge_only: serviceFlags.edge_only } : {}),
       enabled_log_fields: enabledLogFields,
     }, serviceId, request.signal);
     assertAdapterEpoch(request, entryMetaEpoch);
@@ -1841,9 +1847,16 @@ async function cloudInsightAvailability(request: Request, entryMetaEpoch: number
   const params = await readRequestParams(request);
   assertAdapterEpoch(request, entryMetaEpoch);
   const serviceId = params.service_id ?? request.headers.get("x-service-id") ?? undefined;
-  const enabled = await cloudActiveLogFieldIds(serviceId ? decodeUriStrict(String(serviceId)) : undefined, request.signal);
+  const decodedServiceId = serviceId ? decodeUriStrict(String(serviceId)) : undefined;
+  const [enabled, serviceFlags] = await Promise.all([
+    cloudActiveLogFieldIds(decodedServiceId, request.signal),
+    loadServiceRollupFlags(decodedServiceId, request.signal),
+  ]);
   assertAdapterEpoch(request, entryMetaEpoch);
-  return jsonResponse(handleInsightAvailability(serviceId ? String(serviceId) : undefined, enabled), request);
+  return jsonResponse(
+    handleInsightAvailability(decodedServiceId, enabled, { edgeOnly: serviceFlags.edge_only }),
+    request,
+  );
 }
 
 function extractRowGroupFilters(params: Record<string, unknown>): RowGroupFilterPredicate[] {
@@ -4348,19 +4361,31 @@ async function dispatchCloudRequest(
     pathname === "/api/network-quality"
   ) {
     const params = await parseRequestParams();
+    const netServiceId =
+      typeof params.service_id === "string" && params.service_id ? params.service_id : undefined;
+    const netFlags =
+      typeof params.edge_only === "boolean"
+        ? {}
+        : await loadServiceRollupFlags(netServiceId, request.signal);
+    const enrichedParams = {
+      ...params,
+      ...(typeof netFlags.edge_only === "boolean" && typeof params.edge_only !== "boolean"
+        ? { edge_only: netFlags.edge_only }
+        : {}),
+      signal: request.signal,
+    } as NetworkQueryParams;
     const chunkPlan = chunkedScans.get(request);
     try {
       const data = chunkPlan
         ? await handleNetworkRequestChunked(
             pathname,
-            { ...params, signal: request.signal } as NetworkQueryParams,
+            enrichedParams,
             (onChunk) => runChunkedPlan(chunkPlan, request.signal, onChunk),
           )
         : await handleNetworkRequest(pathname, {
-            ...params,
-            signal: request.signal,
+            ...enrichedParams,
             engine: read,
-          } as NetworkQueryParams);
+          });
       return jsonResponse(data, request);
     } catch (error) {
       if (error instanceof CloudBudgetError && chunkPlan) {
@@ -4661,8 +4686,15 @@ async function dispatchCloudRequest(
   if (pathname === "/api/insights" && (method === "POST" || method === "GET")) {
     const params = await parseRequestParams();
     const { maskIps } = resolveMaskIpsAndRole(params);
+    const insightServiceId =
+      typeof params.service_id === "string" && params.service_id ? params.service_id : undefined;
     let earliestLogAtMs: number | null = null;
-    const extentsRes = await fetchCloudMetadata("/api/log-extents", request.signal).catch(() => null);
+    const [extentsRes, insightFlags] = await Promise.all([
+      fetchCloudMetadata("/api/log-extents", request.signal).catch(() => null),
+      typeof params.edge_only === "boolean"
+        ? Promise.resolve({ edge_only: params.edge_only })
+        : loadServiceRollupFlags(insightServiceId, request.signal),
+    ]);
     if (extentsRes?.ok) {
       const extents = (await extentsRes.json().catch(() => null)) as { earliest_log_at?: string | null } | null;
       const parsed = extents?.earliest_log_at ? Date.parse(extents.earliest_log_at) : Number.NaN;
@@ -4671,6 +4703,7 @@ async function dispatchCloudRequest(
     const data = await queryCloudInsights(params as unknown as InsightsRequest, {
       signal: request.signal,
       maskIps,
+      edgeOnly: insightFlags.edge_only,
       filters: filtersPayloadToPredicates(params.filters as Parameters<typeof filtersPayloadToPredicates>[0], undefined),
       engine: read,
       baseline: insightBaselines.get(request),

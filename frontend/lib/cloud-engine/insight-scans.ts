@@ -265,6 +265,7 @@ export async function queryCloudInsights(
     baseline?: RollupResult;
     earliestLogAtMs?: number | null;
     windowOnly?: boolean;
+    edgeOnly?: boolean;
   },
 ) {
   const engine = options.engine ?? getDuckDBEngine().readContext();
@@ -315,7 +316,7 @@ export async function queryCloudInsights(
   const colArg = presentCols && presentCols.size > 0
     ? (requestedCols ? new Set([...presentCols].filter((c) => requestedCols.has(c))) : presentCols)
     : requestedCols ?? undefined;
-  const availability = handleInsightAvailability(body.service_id, enabledFields);
+  const availability = handleInsightAvailability(body.service_id, enabledFields, { edgeOnly: options.edgeOnly });
   const availableIds = new Set(availability.insights.filter((d) => d.available).map((d) => d.id));
   const baselineReqs = options.baseline ? null : Number(totals[0]?.baseline_requests ?? 0);
   const firstMs = options.baseline ? options.baseline.dataFromMs : totals[0]?.first_ms;
@@ -381,6 +382,7 @@ export async function queryCloudInsights(
   const envelope = await handleInsights(body, {
     now: new Date(end),
     maskIps: options.maskIps,
+    edgeOnly: options.edgeOnly,
     availableColumns: enabledFields,
     availableHistoryHours: historyHours,
     urlAggregateRows: summarized?.rows.url ?? urlRows,

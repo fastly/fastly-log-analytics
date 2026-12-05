@@ -151,6 +151,7 @@ class ServiceConfig(BaseModel):
     cmcd_enabled: bool | None = None
     scoring_enabled: bool | None = None
     active_log_field_ids: list[str] | None = None
+    edge_only: bool | None = None
 
 
 class ServicesListResponse(BaseResponse):

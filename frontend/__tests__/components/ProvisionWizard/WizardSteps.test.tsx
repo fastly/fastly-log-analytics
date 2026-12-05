@@ -284,6 +284,10 @@ describe('StorageStep — bucket read-only, Cloud visibility, and RUM automation
     },
   } as Partial<WizardState>)
 
+  it('defaults INITIAL_CONFIG.edge_only to false', () => {
+    expect(INITIAL_CONFIG.edge_only).toBe(false)
+  })
+
   it('displays read-only opaque fla-<24hex> bucket name without an editable bucket input', () => {
     renderWithQuery(<StorageStep s={storageState()} />)
     const bucketDisplay = screen.getByTestId('provision-bucket-readonly')

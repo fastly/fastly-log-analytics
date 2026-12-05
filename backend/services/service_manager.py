@@ -142,6 +142,7 @@ def get_enriched_services(active_service_id: str | None = None) -> list[dict[str
                 "cmcd_enabled": svcconfig.is_cmcd_enabled(cfg),
                 "scoring_enabled": svcconfig.is_scoring_enabled(cfg),
                 "active_log_field_ids": svcconfig.active_log_field_ids(cfg),
+                "edge_only": svcconfig.is_edge_only(cfg),
             }
         )
 

@@ -78,7 +78,7 @@ def test_shield_active_cache_caches_false_without_probe_sampling_and_scopes_shor
     short_svc = _service(short_client, "svc-ch-short")
     res_1h_1 = hs_network._shielding_analysis(short_svc, start_1h, end, None)
     assert res_1h_1.has_data is False
-    assert res_1h_1.edge_only is True
+    assert res_1h_1.edge_only is None
     assert len(short_client.calls) == 1
     probe_sql = short_client.calls[0][0]
     assert "SELECT count() AS n" in probe_sql
@@ -86,16 +86,19 @@ def test_shield_active_cache_caches_false_without_probe_sampling_and_scopes_shor
     assert "event_timestamp >= toDateTime(" not in probe_sql
 
     res_1h_2 = hs_network._shielding_analysis(short_svc, start_1h, end, None)
-    assert res_1h_2.edge_only is True
+    assert res_1h_2.has_data is False
+    assert res_1h_2.edge_only is None
     assert len(short_client.calls) == 1
 
     # Different/longer window (30d) still probes because short window did not poison service-wide key.
     res_30d = hs_network._shielding_analysis(short_svc, start_30d, end, None)
-    assert res_30d.edge_only is True
+    assert res_30d.has_data is False
+    assert res_30d.edge_only is None
     assert len(short_client.calls) == 2
 
     res_30d_2 = hs_network._shielding_analysis(short_svc, start_30d, end, None)
-    assert res_30d_2.edge_only is True
+    assert res_30d_2.has_data is False
+    assert res_30d_2.edge_only is None
     assert len(short_client.calls) == 2
 
     hs_network._invalidate_network_caches(short_svc.service_id)

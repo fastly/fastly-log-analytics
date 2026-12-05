@@ -1185,6 +1185,7 @@ export function rollupInsightsBaseline(result: RollupResult, rows: InsightScanRo
 
 export type InsightsRollupRequest = InsightsRequest & {
   mask_ips?: boolean;
+  edge_only?: boolean;
   earliest_log_at?: string | null;
   /** The service's enabled log field ids, resolved on the main thread (this may run in a worker). */
   enabled_log_fields?: readonly string[];
@@ -2089,8 +2090,9 @@ export async function insightsFromRollup(
     originIpRows.push({ oip, requests: agg.ostTotal, ost_5xx: agg.ost5xx });
   }
 
-  const wShield = rollupGroup(wRollup, "shield_routes", "route");
-  const bShield = rollupGroup(bRollup, "shield_routes", "route");
+  const edgeOnly = body.edge_only === true;
+  const wShield = edgeOnly ? null : rollupGroup(wRollup, "shield_routes", "route");
+  const bShield = edgeOnly ? null : rollupGroup(bRollup, "shield_routes", "route");
   const shieldP50Ms = (agg: RollupAgg | undefined) => {
     const h = agg?.hists.overhead;
     const q50 = h && h.count() > 0 ? h.quantile(0.5) : null;
@@ -2118,7 +2120,7 @@ export async function insightsFromRollup(
   const rawRuledOut = rawDetectorsRuledOut(wRollup, bRollup, fpCol);
   const botnetCheck = canBotnet ? { ruledOut: false, approximate: true } : botnetGroupingRuledOut(wRollup, fpCol);
   const hasShieldRoutes = Boolean(wShield && bShield);
-  const shieldRuledOut = hasShieldRoutes ? false : shieldDegradationRuledOut(wShield, wRollup, shieldP50Ms);
+  const shieldRuledOut = edgeOnly || (hasShieldRoutes ? false : shieldDegradationRuledOut(wShield, wRollup, shieldP50Ms));
   const notEvaluated = new Set<string>([
     ...(!canBotnet && !botnetCheck.ruledOut ? ["botnet_grouping"] : []),
     ...(!hasShieldRoutes && !shieldRuledOut ? ["shield_path_degradation"] : []),
@@ -2146,7 +2148,7 @@ export async function insightsFromRollup(
   }
 
   const availableColumns = new Set([...ROLLUP_INSIGHT_COLUMNS].filter((field) => enabled.has(field)));
-  const availability = handleInsightAvailability(body.service_id, availableColumns);
+  const availability = handleInsightAvailability(body.service_id, availableColumns, { edgeOnly });
   const effectiveFirstMs = baselineRequests > 0 && Number.isFinite(earliestLogMs)
     ? Math.min(baselineResult.dataFromMs, earliestLogMs)
     : baselineRequests > 0 ? baselineResult.dataFromMs : null;
@@ -2155,6 +2157,7 @@ export async function insightsFromRollup(
   const envelope = await handleInsights(effectiveBody, {
     now: new Date(effectiveEnd),
     maskIps: Boolean(body.mask_ips),
+    edgeOnly,
     availableColumns,
     availableHistoryHours: historyHours,
     urlAggregateRows: url,
