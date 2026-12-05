@@ -11,6 +11,23 @@ export type GeneratedCardCategory = {
   tint: GeneratedCardTint;
 };
 
+export type GeneratedVirtualFieldPrereqs = { required_fields?: string[]; required_any_fields?: string[]; requires_capability?: string; prereq_message?: string; filter_label?: string };
+
+export type GeneratedScoringAttachField = {
+  name: string;
+  label: string;
+  description: string;
+  vcl_log_expression: string;
+  collection_stage: string;
+  sql_type: string;
+  duckdb_type: string;
+  value_type: string;
+  bytes_estimate: number;
+  filterable: boolean;
+  show_in_dashboard: boolean;
+  show_in_logs: boolean;
+};
+
 export const GENERATED_UI_CARD_CATEGORIES: GeneratedCardCategory[] = [
   {
     "id": "request",
@@ -404,7 +421,8 @@ export const GENERATED_COMMON_FILTER_FIELD_IDS: string[] = [
   "tls",
   "referer",
   "waf",
-  "waf_resp"
+  "waf_resp",
+  "tls_ciphers_sha"
 ];
 
 export const GENERATED_BOOLEAN_CARD_FIELDS: string[] = [
@@ -503,6 +521,164 @@ export const GENERATED_CATALOG_DUCKDB_TYPES: Record<string, GeneratedDuckDBColum
   "tls_cipher": "VARCHAR"
 };
 
+export const GENERATED_CLOUD_REQUEST_DUCKDB_TYPES: Record<string, GeneratedDuckDBColumnType> = {
+  "service_id": "VARCHAR",
+  "rid": "VARCHAR",
+  "fastly_req_id": "VARCHAR",
+  "trace_id": "VARCHAR",
+  "span_id": "VARCHAR",
+  "sample_prob": "DOUBLE",
+  "ip": "VARCHAR",
+  "client_ip": "VARCHAR",
+  "url": "VARCHAR",
+  "path": "VARCHAR",
+  "prid": "VARCHAR",
+  "host": "VARCHAR",
+  "method": "VARCHAR",
+  "status": "BIGINT",
+  "cache": "VARCHAR",
+  "cache_status": "VARCHAR",
+  "proto": "VARCHAR",
+  "protocol": "VARCHAR",
+  "elapsed": "BIGINT",
+  "time_elapsed_usec": "BIGINT",
+  "ttfb": "DOUBLE",
+  "ttfb_ms": "DOUBLE",
+  "time_to_first_byte_ns": "DOUBLE",
+  "resp_bytes": "BIGINT",
+  "resp_body_size": "BIGINT",
+  "req_bytes": "BIGINT",
+  "req_header_bytes": "BIGINT",
+  "req_body_bytes": "BIGINT",
+  "req_body_size": "BIGINT",
+  "resp_header_bytes": "BIGINT",
+  "resp_body_bytes": "BIGINT",
+  "resp_header_content_encoding": "VARCHAR",
+  "country": "VARCHAR",
+  "geo_country": "VARCHAR",
+  "city": "VARCHAR",
+  "geo_city": "VARCHAR",
+  "region": "VARCHAR",
+  "geo_region": "VARCHAR",
+  "metro": "BIGINT",
+  "pop": "VARCHAR",
+  "fastly_pop": "VARCHAR",
+  "asn": "BIGINT",
+  "client_asn": "BIGINT",
+  "ua": "VARCHAR",
+  "referer": "VARCHAR",
+  "transport": "VARCHAR",
+  "c_speed": "VARCHAR",
+  "c_type": "VARCHAR",
+  "tls": "VARCHAR",
+  "ja3": "VARCHAR",
+  "ja4": "VARCHAR",
+  "tls_ciphers_sha": "VARCHAR",
+  "tls_cipher": "VARCHAR",
+  "backend": "VARCHAR",
+  "digest": "VARCHAR",
+  "edge": "BOOLEAN",
+  "is_edge": "BOOLEAN",
+  "server_region": "VARCHAR",
+  "is_ipv6": "BOOLEAN",
+  "ipv6": "BOOLEAN",
+  "is_shield": "BOOLEAN",
+  "fastly_is_shield": "BOOLEAN",
+  "ttl": "DOUBLE",
+  "age": "DOUBLE",
+  "hits": "BIGINT",
+  "oretries": "BIGINT",
+  "ost": "BIGINT",
+  "origin_status": "BIGINT",
+  "oip": "VARCHAR",
+  "origin_ip": "VARCHAR",
+  "obytes": "BIGINT",
+  "ohbytes": "BIGINT",
+  "oconnect_ms": "BIGINT",
+  "ottfb": "DOUBLE",
+  "origin_ttfb_ms": "DOUBLE",
+  "ottlb": "DOUBLE",
+  "origin_time_ms": "DOUBLE",
+  "origin_Whole_ms": "DOUBLE",
+  "tcp_rtt": "BIGINT",
+  "tcpi_rtt": "BIGINT",
+  "rtt_min": "BIGINT",
+  "tcpi_min_rtt": "BIGINT",
+  "rtt_var": "BIGINT",
+  "tcpi_rtt_var": "BIGINT",
+  "retrans": "BIGINT",
+  "tcpi_total_retrans": "BIGINT",
+  "ploss": "DOUBLE",
+  "delivery_rate": "BIGINT",
+  "tcpi_delivery_rate": "BIGINT",
+  "cwnd": "BIGINT",
+  "tcpi_snd_cwnd": "BIGINT",
+  "lat": "DOUBLE",
+  "lon": "DOUBLE",
+  "waf": "BOOLEAN",
+  "waf_resp": "BIGINT",
+  "waf_ms": "BIGINT",
+  "waf_sig": "VARCHAR",
+  "waf_action": "VARCHAR",
+  "waf_req_id": "VARCHAR",
+  "waf_logged_rules": "VARCHAR",
+  "waf_blocked_rules": "VARCHAR",
+  "ngwaf_bot_name": "VARCHAR",
+  "is_bot": "BOOLEAN",
+  "verified_bot": "BOOLEAN",
+  "_bot_name": "VARCHAR",
+  "p_type": "VARCHAR",
+  "p_desc": "VARCHAR",
+  "conn_requests": "BIGINT",
+  "edge_sid": "VARCHAR",
+  "h2fp": "VARCHAR",
+  "ohfp": "VARCHAR",
+  "content_type": "VARCHAR",
+  "resp_header_content_type": "VARCHAR",
+  "io_input_format": "VARCHAR",
+  "ifmt": "VARCHAR",
+  "io_output_format": "VARCHAR",
+  "ofmt": "VARCHAR",
+  "io_input_bytes": "BIGINT",
+  "io_output_bytes": "BIGINT",
+  "io_transform": "VARCHAR",
+  "cmcd_sid": "VARCHAR",
+  "cmcd_cid": "VARCHAR",
+  "cmcd_br": "BIGINT",
+  "cmcd_bl": "BIGINT",
+  "cmcd_bs": "BOOLEAN",
+  "cmcd_d": "BIGINT",
+  "cmcd_dl": "BIGINT",
+  "cmcd_mtp": "BIGINT",
+  "cmcd_nor": "VARCHAR",
+  "cmcd_nrr": "VARCHAR",
+  "cmcd_ot": "VARCHAR",
+  "cmcd_pr": "DOUBLE",
+  "cmcd_rtp": "BIGINT",
+  "cmcd_sf": "VARCHAR",
+  "cmcd_st": "VARCHAR",
+  "cmcd_su": "BOOLEAN",
+  "cmcd_tb": "BIGINT",
+  "cmcd_v": "BIGINT",
+  "edge_score": "BIGINT",
+  "edge_score_l1": "DOUBLE",
+  "edge_score_l2": "DOUBLE",
+  "edge_score_reason": "VARCHAR",
+  "edge_cookie_compliance": "VARCHAR",
+  "edge_score_rtt_us": "BIGINT",
+  "edge_score_exec_us": "BIGINT",
+  "edge_matrix_version": "VARCHAR",
+  "metric_rating": "VARCHAR",
+  "bw": "BIGINT",
+  "data_segs_out": "BIGINT",
+  "q_rtt": "BIGINT",
+  "q_rtt_var": "BIGINT",
+  "q_lost": "BIGINT",
+  "q_cwnd": "BIGINT",
+  "scoped_key": "VARCHAR",
+  "cookie_session": "VARCHAR"
+};
+
 export const GENERATED_LOGGABLE_GROUP_IDS: string[] = [
   "A",
   "B",
@@ -517,4 +693,890 @@ export const GENERATED_LOGGABLE_GROUP_IDS: string[] = [
   "K",
   "L",
   "M"
+];
+
+export const GENERATED_CLOUD_SUMMARY_FIELDS: string[] = [
+  "ip",
+  "asn",
+  "host",
+  "url",
+  "method",
+  "status",
+  "cache",
+  "proto",
+  "ua",
+  "referer",
+  "resp_header_content_encoding",
+  "ttl",
+  "age",
+  "hits",
+  "digest",
+  "city",
+  "region",
+  "country",
+  "metro",
+  "transport",
+  "c_speed",
+  "c_type",
+  "pop",
+  "backend",
+  "edge",
+  "server_region",
+  "tls",
+  "is_ipv6",
+  "conn_requests",
+  "waf",
+  "waf_resp",
+  "waf_ms",
+  "p_type",
+  "p_desc",
+  "ja3",
+  "ja4",
+  "tls_ciphers_sha",
+  "tls_cipher",
+  "io_input_format",
+  "io_output_format",
+  "oip",
+  "ost",
+  "waf_sig_ind"
+];
+
+export const GENERATED_CLOUD_IP_SKETCH_FIELDS: string[] = [
+  "tls_ciphers_sha",
+  "tls_cipher",
+  "_ref_stem",
+  "ja4",
+  "ja3"
+];
+
+export const GENERATED_VIRTUAL_FIELD_IDS: string[] = [
+  "_bot_name",
+  "_ngwaf_bot_name",
+  "waf_sig_ind",
+  "edge_score_reason_ind"
+];
+
+export const GENERATED_VIRTUAL_CSV_COLUMNS: Record<string, string> = {
+  "waf_sig_ind": "waf_sig",
+  "edge_score_reason_ind": "edge_score_reason"
+};
+
+export const GENERATED_VIRTUAL_FIELD_PREREQS: Record<string, GeneratedVirtualFieldPrereqs> = {
+  "_bot_name": {
+    "required_fields": [
+      "ua"
+    ],
+    "requires_capability": "fastly_bots_available",
+    "filter_label": "Bot"
+  },
+  "_ngwaf_bot_name": {
+    "required_any_fields": [
+      "waf_sig",
+      "ngwaf_action",
+      "waf_req_id"
+    ],
+    "requires_capability": "ngwaf_configured",
+    "prereq_message": "Requires NGWAF fields to be enabled in Fastly logging.",
+    "filter_label": "Fastly Verified Bot"
+  },
+  "waf_sig_ind": {
+    "required_fields": [
+      "waf_sig"
+    ],
+    "requires_capability": "ngwaf_configured",
+    "prereq_message": "Requires NGWAF fields to be enabled in Fastly logging."
+  },
+  "edge_score_reason_ind": {
+    "required_fields": [
+      "edge_score_reason"
+    ]
+  }
+};
+
+export const GENERATED_CANONICAL_SYSTEM_FIELD_NAMES: readonly string[] = [
+  "cmcd_bl",
+  "cmcd_br",
+  "cmcd_bs",
+  "cmcd_cid",
+  "cmcd_d",
+  "cmcd_dl",
+  "cmcd_mtp",
+  "cmcd_ot",
+  "cmcd_rtp",
+  "cmcd_sf",
+  "cmcd_sid",
+  "cmcd_st",
+  "cmcd_su",
+  "cmcd_tb",
+  "edge_cookie_compliance",
+  "edge_matrix_version",
+  "edge_score",
+  "edge_score_exec_us",
+  "edge_score_l1",
+  "edge_score_l2",
+  "edge_score_reason",
+  "edge_score_rtt_us",
+  "edge_sid",
+  "fastly_req_id",
+  "rum_body",
+  "rum_cid",
+  "rum_connection_speed",
+  "rum_dns_ms",
+  "rum_error_message",
+  "rum_error_stack",
+  "rum_metric_name",
+  "rum_metric_rating",
+  "rum_metric_value",
+  "rum_pathname",
+  "rum_raw_query",
+  "rum_span_id",
+  "rum_tcp_ms",
+  "rum_tls_ms",
+  "rum_trace_id",
+  "rum_ttfb_ms",
+  "service_id"
+];
+
+export const GENERATED_SYSTEM_FIELD_PREFIXES: readonly string[] = [
+  "cmcd_",
+  "edge_"
+];
+
+export const GENERATED_TOP_N_CARD_IDS: string[] = [
+  "ip",
+  "asn",
+  "host",
+  "url",
+  "method",
+  "status",
+  "cache",
+  "proto",
+  "ua",
+  "referer",
+  "resp_header_content_encoding",
+  "ttl",
+  "age",
+  "hits",
+  "digest",
+  "city",
+  "region",
+  "country",
+  "metro",
+  "transport",
+  "c_speed",
+  "c_type",
+  "pop",
+  "backend",
+  "edge",
+  "server_region",
+  "tls",
+  "is_ipv6",
+  "conn_requests",
+  "waf",
+  "waf_resp",
+  "waf_ms",
+  "p_type",
+  "p_desc",
+  "ja3",
+  "ja4",
+  "tls_ciphers_sha",
+  "tls_cipher",
+  "io_input_format",
+  "io_output_format",
+  "_bot_name",
+  "_ngwaf_bot_name",
+  "waf_sig_ind",
+  "edge_score_reason_ind"
+];
+
+export const GENERATED_DEFAULT_OFF_FIELD_IDS: string[] = [
+  "sample_prob",
+  "trace_id",
+  "span_id",
+  "tls_cipher"
+];
+
+export const GENERATED_NUMERIC_QUERY_COLUMNS: string[] = [
+  "age",
+  "asn",
+  "bw",
+  "cmcd_bl",
+  "cmcd_br",
+  "cmcd_d",
+  "cmcd_dl",
+  "cmcd_mtp",
+  "cmcd_rtp",
+  "cmcd_tb",
+  "conn_requests",
+  "data_segs_out",
+  "delivery_rate",
+  "edge_score",
+  "edge_score_exec_us",
+  "edge_score_l1",
+  "edge_score_l2",
+  "edge_score_rtt_us",
+  "elapsed",
+  "error_col",
+  "error_line",
+  "hits",
+  "io_input_bytes",
+  "io_output_bytes",
+  "lat",
+  "lon",
+  "metric_value",
+  "metro",
+  "obytes",
+  "oconnect_ms",
+  "oretries",
+  "ost",
+  "ottfb",
+  "ottlb",
+  "ploss",
+  "q_cwnd",
+  "q_lost",
+  "q_rtt",
+  "q_rtt_var",
+  "req_bytes",
+  "req_header_bytes",
+  "resp_bytes",
+  "retrans",
+  "rtt_min",
+  "rtt_var",
+  "rum_dns_ms",
+  "rum_metric_value",
+  "rum_tcp_ms",
+  "rum_tls_ms",
+  "rum_ttfb_ms",
+  "sample_prob",
+  "status",
+  "tcp_rtt",
+  "ts_ms",
+  "ttfb",
+  "ttl",
+  "waf_ms",
+  "waf_resp"
+];
+
+export const GENERATED_IP_PII_FIELDS: string[] = [
+  "c_ip",
+  "client_ip",
+  "fastly-client-ip",
+  "fastly_client_ip",
+  "ip",
+  "ip_address",
+  "oip",
+  "origin_ip",
+  "remote_addr",
+  "true-client-ip",
+  "true_client_ip",
+  "x-forwarded-for",
+  "x_forwarded_for",
+  "xff"
+];
+
+export const GENERATED_SESSION_PII_FIELDS: string[] = [
+  "cid",
+  "client_id",
+  "cmcd_cid",
+  "cmcd_session",
+  "cmcd_sid",
+  "cookie_session",
+  "edge_sid",
+  "session_id",
+  "sid"
+];
+
+export const GENERATED_SCORING_ATTACH_FIELDS: readonly GeneratedScoringAttachField[] = [
+  {
+    "name": "edge_score",
+    "label": "Edge Score",
+    "description": "Combined session-anomaly score (0\u2013100, quantized to nearest 5) from the edge scorer.",
+    "vcl_log_expression": "req.http.x-edge-score:score",
+    "collection_stage": "deliver",
+    "sql_type": "INTEGER",
+    "duckdb_type": "INTEGER",
+    "value_type": "numeric",
+    "bytes_estimate": 4,
+    "filterable": true,
+    "show_in_dashboard": false,
+    "show_in_logs": true
+  },
+  {
+    "name": "edge_score_l1",
+    "label": "Edge Score (Layer 1)",
+    "description": "Layer-1 (universal behavioral) score contribution.",
+    "vcl_log_expression": "req.http.x-edge-score:l1",
+    "collection_stage": "deliver",
+    "sql_type": "INTEGER",
+    "duckdb_type": "INTEGER",
+    "value_type": "numeric",
+    "bytes_estimate": 4,
+    "filterable": true,
+    "show_in_dashboard": false,
+    "show_in_logs": true
+  },
+  {
+    "name": "edge_score_l2",
+    "label": "Edge Score (Layer 2)",
+    "description": "Layer-2 (route transition) score contribution.",
+    "vcl_log_expression": "req.http.x-edge-score:l2",
+    "collection_stage": "deliver",
+    "sql_type": "INTEGER",
+    "duckdb_type": "INTEGER",
+    "value_type": "numeric",
+    "bytes_estimate": 4,
+    "filterable": true,
+    "show_in_dashboard": false,
+    "show_in_logs": true
+  },
+  {
+    "name": "edge_cookie_compliance",
+    "label": "Cookie Compliance",
+    "description": "ok | missing | tampered | unknown.",
+    "vcl_log_expression": "req.http.x-edge-score:compliance",
+    "collection_stage": "deliver",
+    "sql_type": "VARCHAR",
+    "duckdb_type": "VARCHAR",
+    "value_type": "string",
+    "bytes_estimate": 10,
+    "filterable": true,
+    "show_in_dashboard": false,
+    "show_in_logs": true
+  },
+  {
+    "name": "edge_score_reason",
+    "label": "Score Reason",
+    "description": "Comma-separated list of fired scoring rules.",
+    "vcl_log_expression": "req.http.x-edge-score:reason",
+    "collection_stage": "deliver",
+    "sql_type": "VARCHAR",
+    "duckdb_type": "VARCHAR",
+    "value_type": "string",
+    "bytes_estimate": 60,
+    "filterable": true,
+    "show_in_dashboard": false,
+    "show_in_logs": true
+  },
+  {
+    "name": "edge_sid",
+    "label": "Session ID",
+    "description": "12-hex-char rotating session id from the edge scorer cookie. Empty when the inbound request had no valid cookie. Used as the key for admin session labels (good / bad / neutral).",
+    "vcl_log_expression": "req.http.x-edge-score:sid",
+    "collection_stage": "deliver",
+    "sql_type": "VARCHAR",
+    "duckdb_type": "VARCHAR",
+    "value_type": "string",
+    "bytes_estimate": 12,
+    "filterable": true,
+    "show_in_dashboard": false,
+    "show_in_logs": true
+  },
+  {
+    "name": "edge_score_rtt_us",
+    "label": "Scorer Round-Trip (\u00b5s)",
+    "description": "Edge-observed round-trip latency for the scoring sub-fetch, in microseconds (a time.elapsed.usec diff in VCL). Includes network + Compute cold-start + Wasm exec. Fail-open / timeout rows show \u2248the backend timeout budget \u2014 this is the number to compare against connect/first_byte_timeout when tuning fail-open rate.",
+    "vcl_log_expression": "req.http.x-edge-score:rtt",
+    "collection_stage": "deliver",
+    "sql_type": "INTEGER",
+    "duckdb_type": "INTEGER",
+    "value_type": "numeric",
+    "bytes_estimate": 6,
+    "filterable": true,
+    "show_in_dashboard": false,
+    "show_in_logs": true
+  },
+  {
+    "name": "edge_score_exec_us",
+    "label": "Scorer Exec (\u00b5s)",
+    "description": "Scorer-reported Wasm execution time in microseconds (X-Edge-Score-Exec-Us response header). Successful (HTTP 200) scoring rows only; NULL on fail-open rows since the scorer never responded. Isolates compute cost from the round-trip's network + cold-start component.",
+    "vcl_log_expression": "req.http.x-edge-score:exec",
+    "collection_stage": "deliver",
+    "sql_type": "INTEGER",
+    "duckdb_type": "INTEGER",
+    "value_type": "numeric",
+    "bytes_estimate": 5,
+    "filterable": true,
+    "show_in_dashboard": false,
+    "show_in_logs": true
+  },
+  {
+    "name": "edge_matrix_version",
+    "label": "Matrix Version",
+    "description": "Transition-matrix version (YYYY-MM-DD-<suffix>) that scored this request, from the scorer's X-Edge-Matrix-Version response header. Lets a logged edge score be correlated to the matrix (and rollback) that produced it. Empty on cookie-missing requests (L2 is skipped so no matrix is loaded) and NULL on fail-open rows.",
+    "vcl_log_expression": "req.http.x-edge-score:matrix",
+    "collection_stage": "deliver",
+    "sql_type": "VARCHAR",
+    "duckdb_type": "VARCHAR",
+    "value_type": "string",
+    "bytes_estimate": 18,
+    "filterable": true,
+    "show_in_dashboard": false,
+    "show_in_logs": true
+  }
+];
+
+export const GENERATED_RUM_FILTER_COLUMNS: readonly string[] = [
+  "asn",
+  "browser",
+  "city",
+  "client_id",
+  "country",
+  "device",
+  "edge_sid",
+  "os",
+  "pathname",
+  "pop",
+  "region",
+  "req_id",
+  "resource_url",
+  "tls",
+  "trace_id"
+];
+
+export const GENERATED_RUM_QUERY_SCHEMAS: Record<'client_vitals' | 'client_errors', { name: string; type: string }[]> = {
+  "client_vitals": [
+    {
+      "name": "timestamp",
+      "type": "timestamp"
+    },
+    {
+      "name": "event_id",
+      "type": "string"
+    },
+    {
+      "name": "client_id",
+      "type": "string"
+    },
+    {
+      "name": "request_event_id",
+      "type": "string"
+    },
+    {
+      "name": "req_id",
+      "type": "string"
+    },
+    {
+      "name": "metric_name",
+      "type": "string"
+    },
+    {
+      "name": "metric_value",
+      "type": "double"
+    },
+    {
+      "name": "metric_rating",
+      "type": "string"
+    },
+    {
+      "name": "pathname",
+      "type": "string"
+    },
+    {
+      "name": "country",
+      "type": "string"
+    },
+    {
+      "name": "browser",
+      "type": "string"
+    },
+    {
+      "name": "os",
+      "type": "string"
+    },
+    {
+      "name": "device",
+      "type": "string"
+    },
+    {
+      "name": "city",
+      "type": "string"
+    },
+    {
+      "name": "region",
+      "type": "string"
+    },
+    {
+      "name": "pop",
+      "type": "string"
+    },
+    {
+      "name": "tls",
+      "type": "string"
+    },
+    {
+      "name": "ttfb",
+      "type": "double"
+    },
+    {
+      "name": "edge_sid",
+      "type": "string"
+    },
+    {
+      "name": "trace_id",
+      "type": "string"
+    },
+    {
+      "name": "resource_url",
+      "type": "string"
+    },
+    {
+      "name": "asn",
+      "type": "string"
+    },
+    {
+      "name": "sample_rate",
+      "type": "double"
+    },
+    {
+      "name": "rating",
+      "type": "string"
+    },
+    {
+      "name": "url",
+      "type": "string"
+    },
+    {
+      "name": "page_url",
+      "type": "string"
+    },
+    {
+      "name": "path",
+      "type": "string"
+    },
+    {
+      "name": "browser_name",
+      "type": "string"
+    },
+    {
+      "name": "browser_version",
+      "type": "string"
+    },
+    {
+      "name": "os_name",
+      "type": "string"
+    },
+    {
+      "name": "os_version",
+      "type": "string"
+    },
+    {
+      "name": "device_type",
+      "type": "string"
+    },
+    {
+      "name": "connection_type",
+      "type": "string"
+    },
+    {
+      "name": "as_name",
+      "type": "string"
+    },
+    {
+      "name": "session_id",
+      "type": "string"
+    },
+    {
+      "name": "nav_type",
+      "type": "string"
+    },
+    {
+      "name": "element",
+      "type": "string"
+    },
+    {
+      "name": "attribution",
+      "type": "string"
+    },
+    {
+      "name": "service_id",
+      "type": "string"
+    }
+  ],
+  "client_errors": [
+    {
+      "name": "timestamp",
+      "type": "timestamp"
+    },
+    {
+      "name": "event_id",
+      "type": "string"
+    },
+    {
+      "name": "client_id",
+      "type": "string"
+    },
+    {
+      "name": "request_event_id",
+      "type": "string"
+    },
+    {
+      "name": "req_id",
+      "type": "string"
+    },
+    {
+      "name": "error_message",
+      "type": "string"
+    },
+    {
+      "name": "error_file",
+      "type": "string"
+    },
+    {
+      "name": "pathname",
+      "type": "string"
+    },
+    {
+      "name": "country",
+      "type": "string"
+    },
+    {
+      "name": "error_line",
+      "type": "integer"
+    },
+    {
+      "name": "error_col",
+      "type": "integer"
+    },
+    {
+      "name": "browser",
+      "type": "string"
+    },
+    {
+      "name": "os",
+      "type": "string"
+    },
+    {
+      "name": "device",
+      "type": "string"
+    },
+    {
+      "name": "city",
+      "type": "string"
+    },
+    {
+      "name": "region",
+      "type": "string"
+    },
+    {
+      "name": "pop",
+      "type": "string"
+    },
+    {
+      "name": "tls",
+      "type": "string"
+    },
+    {
+      "name": "ttfb",
+      "type": "double"
+    },
+    {
+      "name": "edge_sid",
+      "type": "string"
+    },
+    {
+      "name": "trace_id",
+      "type": "string"
+    },
+    {
+      "name": "resource_url",
+      "type": "string"
+    },
+    {
+      "name": "asn",
+      "type": "string"
+    },
+    {
+      "name": "sample_rate",
+      "type": "double"
+    },
+    {
+      "name": "message",
+      "type": "string"
+    },
+    {
+      "name": "error_type",
+      "type": "string"
+    },
+    {
+      "name": "filename",
+      "type": "string"
+    },
+    {
+      "name": "source",
+      "type": "string"
+    },
+    {
+      "name": "lineno",
+      "type": "bigint"
+    },
+    {
+      "name": "colno",
+      "type": "bigint"
+    },
+    {
+      "name": "stack",
+      "type": "string"
+    },
+    {
+      "name": "url",
+      "type": "string"
+    },
+    {
+      "name": "page_url",
+      "type": "string"
+    },
+    {
+      "name": "path",
+      "type": "string"
+    },
+    {
+      "name": "browser_name",
+      "type": "string"
+    },
+    {
+      "name": "os_name",
+      "type": "string"
+    },
+    {
+      "name": "os_version",
+      "type": "string"
+    },
+    {
+      "name": "device_type",
+      "type": "string"
+    },
+    {
+      "name": "session_id",
+      "type": "string"
+    },
+    {
+      "name": "service_id",
+      "type": "string"
+    }
+  ]
+};
+
+export const GENERATED_COLUMN_ALIAS_GROUPS: readonly (readonly string[])[] = [
+  [
+    "timestamp",
+    "event_timestamp"
+  ],
+  [
+    "rid",
+    "fastly_req_id"
+  ],
+  [
+    "ip",
+    "client_ip"
+  ],
+  [
+    "url",
+    "path"
+  ],
+  [
+    "cache",
+    "cache_status"
+  ],
+  [
+    "proto",
+    "protocol"
+  ],
+  [
+    "elapsed",
+    "time_elapsed_usec"
+  ],
+  [
+    "ttfb",
+    "ttfb_ms",
+    "time_to_first_byte_ns"
+  ],
+  [
+    "resp_bytes",
+    "resp_body_size"
+  ],
+  [
+    "req_body_bytes",
+    "req_body_size"
+  ],
+  [
+    "country",
+    "geo_country"
+  ],
+  [
+    "city",
+    "geo_city"
+  ],
+  [
+    "region",
+    "geo_region"
+  ],
+  [
+    "pop",
+    "fastly_pop"
+  ],
+  [
+    "asn",
+    "client_asn"
+  ],
+  [
+    "edge",
+    "is_edge"
+  ],
+  [
+    "is_ipv6",
+    "ipv6"
+  ],
+  [
+    "is_shield",
+    "fastly_is_shield"
+  ],
+  [
+    "ost",
+    "origin_status"
+  ],
+  [
+    "oip",
+    "origin_ip"
+  ],
+  [
+    "ottfb",
+    "origin_ttfb_ms"
+  ],
+  [
+    "ottlb",
+    "origin_time_ms",
+    "origin_Whole_ms"
+  ],
+  [
+    "tcp_rtt",
+    "tcpi_rtt"
+  ],
+  [
+    "rtt_min",
+    "tcpi_min_rtt"
+  ],
+  [
+    "rtt_var",
+    "tcpi_rtt_var"
+  ],
+  [
+    "retrans",
+    "tcpi_total_retrans"
+  ],
+  [
+    "delivery_rate",
+    "tcpi_delivery_rate"
+  ],
+  [
+    "cwnd",
+    "tcpi_snd_cwnd"
+  ],
+  [
+    "io_input_format",
+    "ifmt"
+  ],
+  [
+    "io_output_format",
+    "ofmt"
+  ]
 ];

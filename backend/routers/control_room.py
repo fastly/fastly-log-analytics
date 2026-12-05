@@ -301,13 +301,31 @@ async def control_room_correlate(
         )
 
     field_def = field_registry.try_get(body.dimension)
-    if field_def is None:
-        raise HTTPException(
-            status_code=400,
-            detail={"error": "unknown_dimension", "dimension": body.dimension},
-        )
+    if field_def is not None:
+        col = field_def.code
+    else:
+        from backend import config as _cfg
+        from backend.core.catalog import VALID_NAME_RE, get_canonical_system_field_names
 
-    col = field_def.code
+        dim_name = body.dimension.strip()
+        if not VALID_NAME_RE.match(dim_name):
+            raise HTTPException(
+                status_code=400,
+                detail={"error": "unknown_dimension", "dimension": body.dimension},
+            )
+        svc_cfg = _cfg.load_config(service_id) or {}
+        configured_cf = {
+            str(cf["name"])
+            for cf in ((svc_cfg.get("log_fields") or {}).get("custom_fields") or [])
+            if isinstance(cf, dict) and cf.get("name")
+        }
+        if dim_name in get_canonical_system_field_names() or dim_name in configured_cf:
+            col = dim_name
+        else:
+            raise HTTPException(
+                status_code=400,
+                detail={"error": "unknown_dimension", "dimension": body.dimension},
+            )
     if (
         should_mask_ips
         and col != "oip"
@@ -353,7 +371,7 @@ async def control_room_correlate(
             and getattr(analyst_session, "window_mode", None) != "historical"
         ):
             start = max(start, now_utc - timedelta(hours=float(tw_hours)))
-    aggregate_dimension = "client_ip" if col == "ip" else col
+    aggregate_dimension = field_registry.get_hs_field_dimensions().get(col, col)
     dim_expr = _FACT_DIMENSION_EXPRESSIONS["request"].get(
         aggregate_dimension,
         "custom_fields[{dimension:String}]",

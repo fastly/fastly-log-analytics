@@ -177,6 +177,32 @@ pub const FILTERED_ROLLUP_FIELDS: [&str; 8] = [
     "edge",
 ];
 
+const fn filtered_rollup_index(target: &str) -> usize {
+    let mut i = 0;
+    while i < FILTERED_ROLLUP_FIELDS.len() {
+        let candidate = FILTERED_ROLLUP_FIELDS[i].as_bytes();
+        let wanted = target.as_bytes();
+        if candidate.len() == wanted.len() {
+            let mut j = 0;
+            let mut eq = true;
+            while j < candidate.len() {
+                if candidate[j] != wanted[j] {
+                    eq = false;
+                    break;
+                }
+                j += 1;
+            }
+            if eq {
+                return i;
+            }
+        }
+        i += 1;
+    }
+    panic!("FILTERED_ROLLUP_FIELDS missing required entry")
+}
+
+const CONTENT_TYPE_ROLLUP_IDX: usize = filtered_rollup_index("content_type");
+
 /// Card fields whose dashboard rollups are also written per value, conditional on it: a
 /// `pivot_totals` row per field, then per kept value `slice_overview` (requests, IP sketch),
 /// `slice_ts` (the `time_series` columns per minute), `slice_totals` and `slice_fields` (the
@@ -726,11 +752,22 @@ fn top<'a, T>(
     ranked
 }
 
+fn virtual_csv_source(field: &str) -> Option<&'static str> {
+    if let Some(src) = crate::catalog::data()["virtual_csv_columns"][field].as_str() {
+        return Some(src);
+    }
+    match field {
+        "waf_sig_ind" => Some("waf_sig"),
+        "edge_score_reason_ind" => Some("edge_score_reason"),
+        _ => None,
+    }
+}
+
 /// One column resolved and downcast once per batch outside the row loop. All-null columns resolve
 /// to `None` so callers skip scanning the batch entirely.
 #[derive(Clone, Copy)]
 enum FieldCol<'a> {
-    WafSig(&'a StringArray),
+    CsvSplit(&'a StringArray),
     S(&'a StringArray),
     I(&'a Int64Array),
     B(&'a BooleanArray),
@@ -739,9 +776,9 @@ enum FieldCol<'a> {
 
 impl<'a> FieldCol<'a> {
     fn resolve(batch: &'a RecordBatch, field: &str) -> Option<Self> {
-        if field == "waf_sig_ind" {
-            let a = col::<StringArray>(batch, "waf_sig")?;
-            return (a.null_count() < a.len()).then_some(Self::WafSig(a));
+        if let Some(source) = virtual_csv_source(field) {
+            let a = col::<StringArray>(batch, source)?;
+            return (a.null_count() < a.len()).then_some(Self::CsvSplit(a));
         }
         let array = batch.column_by_name(field)?;
         if array.null_count() >= array.len() {
@@ -765,7 +802,7 @@ impl<'a> FieldCol<'a> {
     #[inline]
     fn for_each_key(&self, i: usize, skip_empty: bool, mut on_key: impl FnMut(Key<'a>)) {
         match self {
-            Self::WafSig(a) => {
+            Self::CsvSplit(a) => {
                 if a.is_valid(i) {
                     for s in a
                         .value(i)
@@ -2319,10 +2356,8 @@ fn custom_fields(batches: &[&RecordBatch]) -> Vec<String> {
             let name = f.name().as_str();
             if !catalog.contains(&name)
                 && !fields().contains(&name)
-                && name != "fastly_req_id"
-                && !["cmcd_", "edge_", "rum_", "lt_", "_"]
-                    .iter()
-                    .any(|prefix| name.starts_with(prefix))
+                && !crate::catalog::is_cloud_system_column(name)
+                && !name.starts_with('_')
                 && !names.iter().any(|n| n == name)
             {
                 names.push(f.name().clone());
@@ -2666,7 +2701,7 @@ fn write_v3<'a>(
             if let Some(raw_ct) = c.content_type.get(i, true) {
                 let base = raw_ct.split(';').next().unwrap_or(raw_ct).trim();
                 if !base.is_empty() {
-                    filtered[6]
+                    filtered[CONTENT_TYPE_ROLLUP_IDX]
                         .entry(ascii_case(base, false))
                         .or_default()
                         .add(&n, cache, elapsed, rate);
@@ -4743,6 +4778,44 @@ impl SpaceSaving {
             true
         } else {
             false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_summary_field_lists_match_catalog() {
+        let cat = crate::catalog::data();
+        let expected_fields: Vec<&str> = cat["summary_fields"]
+            .as_array()
+            .expect("catalog.json summary_fields")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        let expected_sketches: Vec<&str> = cat["ip_sketch_fields"]
+            .as_array()
+            .expect("catalog.json ip_sketch_fields")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(!expected_fields.is_empty());
+        assert!(!expected_sketches.is_empty());
+        assert_eq!(fields(), expected_fields.as_slice());
+        assert_eq!(ip_sketch_fields(), expected_sketches.as_slice());
+        for f in DEFAULT_FIELDS {
+            assert!(
+                fields().contains(f),
+                "DEFAULT_FIELDS entry {f} missing from catalog summary_fields"
+            );
+        }
+        for f in DEFAULT_IP_SKETCH_FIELDS {
+            assert!(
+                ip_sketch_fields().contains(f),
+                "DEFAULT_IP_SKETCH_FIELDS entry {f} missing from catalog ip_sketch_fields"
+            );
         }
     }
 }

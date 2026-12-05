@@ -1938,7 +1938,7 @@ pub(super) fn recover(
     if !valid_bucket(&input.fos_bucket) {
         return Err(Error::new(400, "invalid_bucket"));
     }
-    if !REGIONS.contains(&input.fos_region.as_str()) {
+    if !crate::catalog::is_valid_fos_region(input.fos_region.as_str()) {
         return Err(Error::new(400, "invalid_region"));
     }
     if !valid_prefix(&input.fos_prefix) {

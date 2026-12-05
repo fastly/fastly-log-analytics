@@ -311,6 +311,8 @@ def isolated_e2e_security_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr("backend.routers.control_room._fetch_seed_ticks", lambda sid, count=60: [])
     monkeypatch.setattr("backend.routers.control_room._recent_high_scale_errors", lambda svc: [])
     monkeypatch.setattr("backend.routers.control_room.recent_high_scale_error_events", lambda *a, **kw: [])
+    monkeypatch.setattr("backend.core.metadata.state_sync.export_admin_state", lambda *a, **kw: None)
+    monkeypatch.setattr("backend.core.metadata.base.export_admin_state", lambda *a, **kw: None)
 
     async def _finite_rt_sub(_sid: str):
         yield {"timestamp": "2026-06-12T00:00:00Z", "requests": 1}

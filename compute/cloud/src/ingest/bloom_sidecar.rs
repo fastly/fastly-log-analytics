@@ -126,6 +126,10 @@ fn collect_batch_hashes(
     }
 }
 
+fn is_bloom_indexed_column(name: &str) -> bool {
+    matches!(name, "ip" | "fastly_req_id" | "req_id" | "ja4" | "url")
+}
+
 pub fn extract_bf_hashes_from_batches(
     batches: &[arrow_array::RecordBatch],
 ) -> std::collections::BTreeMap<String, Vec<u64>> {
@@ -136,10 +140,7 @@ pub fn extract_bf_hashes_from_batches(
     let schema = first.schema();
     let mut cols: Vec<(usize, String)> = Vec::new();
     for (i, field) in schema.fields().iter().enumerate() {
-        if matches!(
-            field.name().as_str(),
-            "ip" | "fastly_req_id" | "req_id" | "ja4" | "url"
-        ) {
+        if is_bloom_indexed_column(field.name()) {
             cols.push((i, field.name().to_string()));
         }
     }
@@ -176,10 +177,7 @@ pub fn extract_bf_hashes(bytes: bytes::Bytes) -> Vec<std::collections::BTreeMap<
     let mut root_indices = Vec::new();
     let mut names = Vec::new();
     for (i, field) in schema.fields().iter().enumerate() {
-        if matches!(
-            field.name().as_str(),
-            "ip" | "fastly_req_id" | "req_id" | "ja4" | "url"
-        ) {
+        if is_bloom_indexed_column(field.name()) {
             root_indices.push(i);
             names.push(field.name().to_string());
         }

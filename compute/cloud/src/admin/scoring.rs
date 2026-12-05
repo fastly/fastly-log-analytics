@@ -54,6 +54,25 @@ pub const SCORING_FIELD_NAMES: &[&str] = &[
     "edge_matrix_version",
 ];
 
+pub fn scoring_field_names() -> &'static [&'static str] {
+    static NAMES: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    NAMES
+        .get_or_init(|| {
+            let items: Vec<&'static str> = crate::catalog::data()["scoring_fields"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v["name"].as_str())
+                .collect();
+            if items.is_empty() {
+                SCORING_FIELD_NAMES.to_vec()
+            } else {
+                items
+            }
+        })
+        .as_slice()
+}
+
 pub fn scoring_snippet_names() -> [&'static str; 6] {
     [
         SCORING_RECV_NAME,
@@ -98,6 +117,15 @@ pub(crate) fn own_stores(runtime: &impl Runtime) -> Vec<String> {
 }
 
 pub fn scoring_custom_fields() -> Vec<Value> {
+    if let Some(arr) = crate::catalog::data()["scoring_fields"].as_array() {
+        if !arr.is_empty() {
+            return arr.clone();
+        }
+    }
+    default_scoring_custom_fields()
+}
+
+fn default_scoring_custom_fields() -> Vec<Value> {
     vec![
         json!({
             "name": "edge_score",
@@ -145,6 +173,7 @@ pub fn scoring_custom_fields() -> Vec<Value> {
             "duckdb_type": "VARCHAR",
             "value_type": "string",
             "bytes_estimate": 10,
+            "byte_limit": 64,
             "enabled": true,
         }),
         json!({
@@ -157,6 +186,7 @@ pub fn scoring_custom_fields() -> Vec<Value> {
             "duckdb_type": "VARCHAR",
             "value_type": "string",
             "bytes_estimate": 60,
+            "byte_limit": 384,
             "enabled": true,
         }),
         json!({
@@ -169,6 +199,7 @@ pub fn scoring_custom_fields() -> Vec<Value> {
             "duckdb_type": "VARCHAR",
             "value_type": "string",
             "bytes_estimate": 12,
+            "byte_limit": 256,
             "enabled": true,
         }),
         json!({
@@ -205,6 +236,7 @@ pub fn scoring_custom_fields() -> Vec<Value> {
             "duckdb_type": "VARCHAR",
             "value_type": "string",
             "bytes_estimate": 18,
+            "byte_limit": 128,
             "enabled": true,
         }),
     ]
@@ -270,9 +302,12 @@ pub fn managed_field(field: &Value) -> bool {
                 && obj
                     .get("sql_type")
                     .is_none_or(|v| v == &canonical["sql_type"])
-                && obj
-                    .get("duckdb_type")
-                    .is_none_or(|v| v == &canonical["sql_type"])
+                && obj.get("duckdb_type").is_none_or(|v| {
+                    canonical
+                        .get("duckdb_type")
+                        .or_else(|| canonical.get("sql_type"))
+                        .is_some_and(|expected| v == expected)
+                })
                 && canonical["value_type"] == field["value_type"]
                 && canonical["bytes_estimate"] == field["bytes_estimate"]
         })
@@ -286,7 +321,7 @@ pub fn merge_scoring_custom_fields(log_fields: &mut Value) {
     existing.retain(|cf| {
         cf["name"]
             .as_str()
-            .is_none_or(|name| !SCORING_FIELD_NAMES.contains(&name))
+            .is_none_or(|name| !scoring_field_names().contains(&name))
     });
     existing.extend(scoring_custom_fields());
     if let Some(obj) = log_fields.as_object_mut() {
@@ -302,7 +337,7 @@ pub fn remove_scoring_custom_fields(log_fields: &mut Value) {
         arr.retain(|cf| {
             cf["name"]
                 .as_str()
-                .is_none_or(|name| !SCORING_FIELD_NAMES.contains(&name))
+                .is_none_or(|name| !scoring_field_names().contains(&name))
         });
     }
 }
@@ -2948,11 +2983,12 @@ pub fn rewind_failed_strip_vcl(job: &mut Job) {
 }
 
 fn has_scoring_custom_fields(log_fields: &Value) -> bool {
+    let field_names = scoring_field_names();
     log_fields["custom_fields"].as_array().is_some_and(|arr| {
         arr.iter().any(|cf| {
             cf.get("name")
                 .and_then(Value::as_str)
-                .is_some_and(|n| SCORING_FIELD_NAMES.contains(&n))
+                .is_some_and(|n| field_names.contains(&n))
         })
     })
 }

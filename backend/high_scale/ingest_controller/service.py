@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 if TYPE_CHECKING:
     from backend.high_scale.query_service import QueryClient
 
-from backend.core.catalog import get_hs_field_dimensions
+from backend.core.catalog import get_hs_dimension_sources, get_hs_field_dimensions, get_virtual_csv_columns
 from backend.high_scale._common import (  # noqa: F401
     _BOOLEAN,
     _COLUMNS,
@@ -426,7 +426,11 @@ DIMENSIONS_BY_DOMAIN: dict[str, tuple[str, ...]] = {
     "rum_errors": ("error_message",),
     "cmcd": ("cmcd_session",),
 }
-_SOURCE_FIELD_OVERRIDES: dict[str, str] = {"client_ip": "ip", "cmcd_session": "sid", "waf_sig_ind": "waf_sig"}
+_SOURCE_FIELD_OVERRIDES: dict[str, str] = {
+    **{dim: src for dim, src in get_hs_dimension_sources().items() if dim != src},
+    "cmcd_session": "sid",
+    **get_virtual_csv_columns(),
+}
 
 
 def compute_dimension_counts(domain: str, rows: tuple[Mapping[str, Any], ...]) -> tuple[dict[str, Any], ...]:

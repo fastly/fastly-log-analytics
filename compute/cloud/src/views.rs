@@ -346,22 +346,51 @@ fn strip_pii_suffixes(mut s: &str) -> &str {
     }
 }
 
+fn catalog_nonword_pii_keys() -> &'static [String] {
+    static NONWORD: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    NONWORD
+        .get_or_init(|| {
+            crate::catalog::data()["pii_filter_keys"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str())
+                .map(|s| s.chars().filter(|&c| c != '_').collect::<String>())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .as_slice()
+}
+
+fn catalog_has_pii_key(key: &str) -> bool {
+    crate::catalog::data()["pii_filter_keys"]
+        .as_array()
+        .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(key)))
+}
+
+pub(crate) fn is_pii_key_name(key: &str) -> bool {
+    PII_FILTER_KEYS.contains(&key) || catalog_has_pii_key(key)
+}
+
 fn matches_pii_canon(cand: &str) -> bool {
     if cand.is_empty() {
         return false;
     }
-    if PII_FILTER_KEYS.contains(&cand) {
+    if PII_FILTER_KEYS.contains(&cand) || catalog_has_pii_key(cand) {
         return true;
     }
     let no_under: String = cand.chars().filter(|&c| c != '_').collect();
-    !no_under.is_empty() && PII_NONWORD_KEYS.contains(&no_under.as_str())
+    !no_under.is_empty()
+        && (PII_NONWORD_KEYS.contains(&no_under.as_str())
+            || catalog_has_pii_key(&no_under)
+            || catalog_nonword_pii_keys().iter().any(|k| k == &no_under))
 }
 
 fn segment_is_pii(seg: &str) -> bool {
     if seg.is_empty() {
         return false;
     }
-    if PII_FILTER_KEYS.contains(&seg) {
+    if PII_FILTER_KEYS.contains(&seg) || catalog_has_pii_key(seg) {
         return true;
     }
     let mut canon = String::with_capacity(seg.len());

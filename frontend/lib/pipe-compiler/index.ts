@@ -1,3 +1,5 @@
+import { GENERATED_NUMERIC_QUERY_COLUMNS, GENERATED_VIRTUAL_CSV_COLUMNS } from '@/lib/generated/catalogMeta.generated';
+
 export class PipeCompilerError extends Error {
   constructor(message: string) {
     super(message);
@@ -108,6 +110,11 @@ function compileExpr(tokens: string[], params: Record<string, unknown>, dialect:
     if (dialect === 'clickhouse') {
       return `${lhs} ${op} {${paramName}:String}`;
     }
+    const backingCol = (GENERATED_VIRTUAL_CSV_COLUMNS as Readonly<Record<string, string>>)[lhs];
+    if (backingCol && (op === '=' || op === '!=')) {
+      const tokExpr = `list_contains(list_transform(string_split(COALESCE(CAST(${backingCol} AS VARCHAR), ''), ','), x -> trim(x)), $${paramName})`;
+      return op === '!=' ? `NOT (${tokExpr})` : tokExpr;
+    }
     return `${lhs} ${op} $${paramName}`;
   }
   throw new PipeCompilerError(`Invalid filter expression: ${tokens.join(' ')}`);
@@ -140,10 +147,11 @@ export function compilePipeToSql(pipe: string, dialect: 'clickhouse' | 'duckdb' 
     const cmd = tokens[0].toLowerCase();
 
     if (cmd === 'where') {
-      if (tokens.length < 2) {
-        throw new PipeCompilerError('where requires a filter expression');
+      const subTokens = stage.slice(6).trim();
+      const parsedWhere = parseStage(subTokens);
+      if (parsedWhere.length > 0) {
+        whereExprs.push(compileExpr(parsedWhere, params, dialect));
       }
-      whereExprs.push(compileExpr(tokens.slice(1), params, dialect));
     } else if (cmd === 'fields') {
       const cols = tokens.slice(1).map(t => t.replace(/,$/, '')).filter(Boolean).map(validateIdent);
       if (cols.length === 0) {
@@ -208,36 +216,25 @@ export function compilePipeToSql(pipe: string, dialect: 'clickhouse' | 'duckdb' 
   return { sql, params };
 }
 
-const NUMERIC_PIPE_COLUMNS = new Set([
-  'status',
-  'elapsed',
-  'ttfb',
-  'resp_bytes',
-  'asn',
-  'ottfb',
-  'ottlb',
-  'oconnect_ms',
-  'ost',
-  'obytes',
-  'oretries',
-  'metric_value',
-  'error_line',
-  'error_col',
-  'ts_ms',
-]);
+const NUMERIC_PIPE_COLUMNS = new Set(GENERATED_NUMERIC_QUERY_COLUMNS);
 
 export function compilePipeToDuckDBSql(
   pipe: string,
   defaultTable: string = 'requests',
+  extraNumericColumns?: Iterable<string>,
 ): string {
   const { sql, params } = compilePipeToSql(pipe, 'duckdb', defaultTable);
+  const extraSet = extraNumericColumns
+    ? new Set(Array.from(extraNumericColumns, (c) => c.toLowerCase()))
+    : null;
   return sql.replace(/\$(p_\d+)/g, (_full, key: string, offset: number) => {
     const val = String(params[key] ?? '');
     const before = sql.slice(0, offset).trimEnd();
     const numericLiteral = /^-?\d+(\.\d+)?$/.test(val);
     if (numericLiteral && !/\bREGEXP\s*$/i.test(before)) {
       const colMatch = before.match(/([a-zA-Z_][a-zA-Z0-9_]*)\s*(?:>=|<=|!=|=|>|<)\s*$/);
-      if (colMatch && NUMERIC_PIPE_COLUMNS.has(colMatch[1].toLowerCase())) {
+      const colKey = colMatch?.[1]?.toLowerCase();
+      if (colKey && (NUMERIC_PIPE_COLUMNS.has(colKey) || extraSet?.has(colKey))) {
         return val;
       }
     }

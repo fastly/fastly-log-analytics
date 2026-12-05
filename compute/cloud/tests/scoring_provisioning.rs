@@ -718,7 +718,7 @@ fn active_scoring_service_patch_round_trips_canonical_fields_and_blocks_spoof() 
         &svc_get["service"]["log_fields"],
     );
     let initial_arrow = initial_schema.arrow();
-    for edge_col in admin::scoring::SCORING_FIELD_NAMES {
+    for edge_col in admin::scoring::scoring_field_names() {
         assert!(
             initial_arrow.field_with_name(edge_col).is_ok(),
             "expected {edge_col} in RequestSchema::arrow() immediately after scoring/enable"

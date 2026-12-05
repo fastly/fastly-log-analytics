@@ -567,28 +567,28 @@ fn bundles_keep_only_the_ip_sketches_a_page_reads() {
             .map(|r| r["field"].as_str().unwrap().to_owned())
             .collect()
     };
-    assert_eq!(
-        sketched(&read(&w1)),
-        BTreeSet::from([
-            "ja4".to_owned(),
-            "tls_cipher".to_owned(),
-            "tls_ciphers_sha".to_owned()
-        ])
+    let w1_rows = read(&w1);
+    let present_fields: BTreeSet<String> = bundle(&w1_rows, "all_fields")
+        .into_iter()
+        .filter_map(|r| r["field"].as_str().map(str::to_owned))
+        .collect();
+    let expected_sketched: BTreeSet<String> = summary::ip_sketch_fields()
+        .iter()
+        .copied()
+        .filter(|f| present_fields.contains(*f))
+        .map(str::to_owned)
+        .collect();
+    assert!(
+        expected_sketched.contains("tls_ciphers_sha") && expected_sketched.contains("tls_cipher")
     );
+    assert_eq!(sketched(&w1_rows), expected_sketched);
     let old = with_sketches_for(&w1, "country");
     assert_eq!(
         sketched(&read(&old)),
         BTreeSet::from(["country".to_owned()])
     );
     let hour = read(&bundles::merge(&[&old, &w1], BASE, Unit::Hour).unwrap());
-    assert_eq!(
-        sketched(&hour),
-        BTreeSet::from([
-            "ja4".to_owned(),
-            "tls_cipher".to_owned(),
-            "tls_ciphers_sha".to_owned()
-        ])
-    );
+    assert_eq!(sketched(&hour), expected_sketched);
     let tls = |out: &[Map<String, Value>]| -> Vec<(String, i64)> {
         bundle(out, "all_fields_ip")
             .into_iter()

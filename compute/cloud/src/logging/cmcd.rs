@@ -61,9 +61,22 @@ pub fn reserved_name(name: &str) -> bool {
 fn canonical(field: &Value, enabled: bool) -> Value {
     let mut field = field.clone();
     let string = field["value_type"] == "string";
+    let float = matches!(field["duckdb_type"].as_str(), Some("DOUBLE" | "FLOAT"));
     field["vcl"] = field["vcl_log_expression"].clone();
-    field["parquet_type"] = json!(if string { "Utf8" } else { "Int64" });
-    field["duckdb_type"] = json!(if string { "VARCHAR" } else { "BIGINT" });
+    field["parquet_type"] = json!(if string {
+        "Utf8"
+    } else if float {
+        "Float64"
+    } else {
+        "Int64"
+    });
+    field["duckdb_type"] = json!(if string {
+        "VARCHAR"
+    } else if float {
+        "DOUBLE"
+    } else {
+        "BIGINT"
+    });
     field["value_type"] = json!(if string { "string" } else { "numeric" });
     field["system_managed"] = json!(true);
     field["committed"] = json!(true);

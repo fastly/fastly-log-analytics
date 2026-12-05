@@ -27,6 +27,7 @@ import {
 } from "@/components/ui/tooltip"
 import { useDebounce } from '@/hooks/useDashboardCards'
 import { useActiveLogFields, useFieldValues, useLogFieldsCatalog, useMaskIps } from '@/hooks/useBootstrap'
+import { GENERATED_VIRTUAL_FIELD_PREREQS } from '@/lib/generated/catalogMeta.generated'
 import { useCopyToClipboard } from '@/hooks/useSSE'
 import { CardHelpButton } from '@/components/ui/confirm-dialog'
 import { TopDimensionTableHelp } from '@/app/dashboard/_sections/DashboardHelp'
@@ -353,31 +354,32 @@ export const TopTenTable = React.memo(function TopTenTable({ title, icon, field,
     if (field && catalog?.fields) {
       const fieldMeta = catalog.fields.find(f => f.id === field)
       const groupId = fieldMeta?.group
+      const prereq = GENERATED_VIRTUAL_FIELD_PREREQS[field]
 
-      if (groupId) {
-        // Only surface "Requires X to be enabled" when the field's group is
-        // genuinely not in the active log format. If the group IS enabled
-        // and the empty state is just due to no rows for this dimension,
-        // the message would be misleading (the field IS being logged).
+      if (groupId === 'VIRTUAL' || prereq) {
+        if (prereq) {
+          const reqAll = prereq.required_fields ?? []
+          const reqAny = prereq.required_any_fields ?? []
+          const missingAll = activeFieldsReady ? reqAll.filter((id) => !isFieldActive(id)) : []
+          const missingAny =
+            activeFieldsReady && reqAny.length > 0 && !reqAny.some((id) => isFieldActive(id))
+          if (missingAll.length > 0 || missingAny) {
+            if (prereq.prereq_message) {
+              requiredGroupMessage = prereq.prereq_message
+            } else {
+              const labels = (missingAll.length > 0 ? missingAll : reqAny).map(
+                (id) => (catalog.fields ?? []).find((f) => f.id === id)?.label || id,
+              )
+              requiredGroupMessage = `Requires ${labels.join(' / ')} field${labels.length > 1 ? 's' : ''} to be enabled in Fastly logging.`
+            }
+          }
+        }
+      } else if (groupId) {
         if (!inActiveFormat) {
           const groupMeta = catalog.groups?.find(g => g.id === groupId)
           if (groupMeta) {
             requiredGroupMessage = `Requires ${groupMeta.label} fields to be enabled in Fastly logging.`
           }
-        }
-      } else if (field === '_ngwaf_bot_name' || field === 'waf_sig_ind') {
-        // Virtual fields are FORCE_VISIBLE — inActiveFormat may stay true, so gate on
-        // active_log_field_ids (via useActiveLogFields) rather than empty data rows.
-        const ngwafActive = activeFieldsReady
-          ? isFieldActive('waf_sig') || isFieldActive('ngwaf_action') || isFieldActive('waf_req_id')
-          : inActiveFormat
-        if (!ngwafActive) {
-          requiredGroupMessage = `Requires NGWAF fields to be enabled in Fastly logging.`
-        }
-      } else if (field === '_bot_name') {
-        const uaActive = activeFieldsReady ? isFieldActive('ua') : inActiveFormat
-        if (!uaActive) {
-          requiredGroupMessage = `Requires User-Agent field to be enabled in Fastly logging.`
         }
       }
     }

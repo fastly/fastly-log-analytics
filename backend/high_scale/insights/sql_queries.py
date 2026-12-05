@@ -75,6 +75,24 @@ COLUMNS: dict[str, str] = {
     ),
 }
 
+from backend.core.catalog import LOG_FIELD_CATALOG as _LOG_FIELD_CATALOG
+
+_INSIGHT_INT_SQL_TYPES = frozenset(
+    {"TINYINT", "SMALLINT", "INTEGER", "BIGINT", "UTINYINT", "USMALLINT", "UINTEGER", "UBIGINT"}
+)
+_INSIGHT_FLOAT_SQL_TYPES = frozenset({"FLOAT", "DOUBLE"})
+for _catalog_entry in _LOG_FIELD_CATALOG:
+    _fid = str(_catalog_entry["id"])
+    if _catalog_entry.get("group") in ("METRICS", "VIRTUAL", "INTERNAL") or _fid in COLUMNS:
+        continue
+    _sty = str(_catalog_entry.get("sql_type", "VARCHAR")).upper()
+    if _sty in _INSIGHT_INT_SQL_TYPES:
+        COLUMNS[_fid] = f"toInt64OrNull(custom_fields['{_fid}'])"
+    elif _sty in _INSIGHT_FLOAT_SQL_TYPES:
+        COLUMNS[_fid] = f"toFloat64OrNull(custom_fields['{_fid}'])"
+    else:
+        COLUMNS[_fid] = f"custom_fields['{_fid}']"
+
 _HIT = "startsWith(cache, 'HIT')"
 _CACHEABLE = "(startsWith(cache, 'HIT') OR startsWith(cache, 'MISS'))"
 _P95 = "quantileTDigestIf(0.95)"

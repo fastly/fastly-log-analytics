@@ -18,8 +18,9 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from dataclasses import field as _dc_field
 
+from backend.core.catalog import VALID_NAME_RE
 from backend.core.request_telemetry import HighScaleSections
-from backend.high_scale._common import _FIELD_DIMENSIONS, is_real_clickhouse_client, normalize_cache_bound
+from backend.high_scale._common import _FIELD_DIMENSIONS, _UNSUPPORTED, is_real_clickhouse_client, normalize_cache_bound
 from backend.high_scale._common import bucket as _bucket
 from backend.high_scale._common import build_published_facts_where as _facts_where
 from backend.high_scale._common import build_published_projection_where as _where
@@ -28,6 +29,7 @@ from backend.high_scale._common import percentiles as _percentiles
 from backend.high_scale._common import sketch as _sketch
 from backend.high_scale._common import text as _text
 from backend.models.analytics import PerformanceAggregatesResponse, ValueSummaryResponse
+from backend.repositories.utils.filters import normalize_filter_key
 from backend.repositories.utils.response_cache import (
     ResponseMemo,
     client_cache_token,
@@ -243,7 +245,7 @@ _OTTLB_MS = (
 
 
 def _active_filters(req: Any) -> dict[str, Any]:
-    """Filters that actually constrain rows; a field with no facts mapping is rejected, never ignored."""
+    """Filters that actually constrain rows; reject synthetic unsupported keys and invalid names."""
     active: dict[str, Any] = {}
     for field_name, config in (getattr(req, "filters", None) or {}).items():
         if field_name == "filter_mode":
@@ -255,7 +257,12 @@ def _active_filters(req: Any) -> dict[str, Any]:
         )
         if not values:
             continue
-        if field_name not in _FIELD_DIMENSIONS and field_name not in {"waf_sig_ind", "edge_score_reason_ind"}:
+        norm_key = normalize_filter_key(str(field_name))
+        if (
+            not norm_key
+            or norm_key in _UNSUPPORTED
+            or (norm_key not in _FIELD_DIMENSIONS and not VALID_NAME_RE.fullmatch(norm_key))
+        ):
             raise ValueError(f"unsupported Performance filter field for high-scale: {field_name}")
         active[field_name] = config
     return active

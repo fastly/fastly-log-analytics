@@ -2,7 +2,12 @@
 
 import { useState, useCallback, useMemo } from 'react'
 import { useBootstrap, useLogFieldsCatalog, useMounted } from '@/hooks/useBootstrap'
-import { GENERATED_UI_CARD_CATEGORIES } from '@/lib/generated/catalogMeta.generated'
+import {
+  GENERATED_TOP_N_CARD_IDS,
+  GENERATED_UI_CARD_CATEGORIES,
+  GENERATED_VIRTUAL_FIELD_PREREQS,
+} from '@/lib/generated/catalogMeta.generated'
+import { isSystemCustomFieldName, NON_LOGGABLE_GROUPS } from '@/lib/apiLogFields'
 import { parseFromInput } from '@/lib/utils'
 import type { PlotlyRelayoutEvent } from '@/types/api'
 
@@ -35,96 +40,94 @@ export interface DashboardCard {
   inActiveFormat: boolean
 }
 
-const NGWAF_CARD_IDS = new Set(['_ngwaf_bot_name', 'waf_sig_ind'])
+const TOP_N_CARD_IDS = new Set(GENERATED_TOP_N_CARD_IDS)
 
-const NON_TOP_N_FIELDS = new Set([
-  'timestamp',
-  'elapsed',
-  'ttfb',
-  'req_bytes',
-  'req_header_bytes',
-  'resp_bytes',
-  'lat',
-  'lon',
-  'rid',
-  'prid',
-  'waf_req_id',
-  'waf_sig',
-  '_source_file',
-  'tcp_rtt',
-  'ploss',
-  'rtt_min',
-  'rtt_var',
-  'retrans',
-  'bw',
-  'delivery_rate',
-  'data_segs_out',
-  'q_rtt',
-  'q_rtt_var',
-  'q_lost',
-  'q_cwnd',
-  'ottfb',
-  'ottlb',
-  'oconnect_ms',
-  'ost',
-  'obytes',
-  'oip',
-  'oretries',
-  'io_input_bytes',
-  'io_output_bytes',
-  'edge_score',
-  'edge_score_l1',
-  'edge_score_l2',
-  'edge_score_rtt_us',
-  'edge_score_exec_us',
-])
+export function isCapabilityAvailable(
+  cap: string | undefined,
+  bootstrap: Record<string, unknown> | undefined | null,
+): boolean {
+  if (!cap) return true
+  if (!bootstrap) return cap === 'fastly_bots_available'
+  if (cap === 'ngwaf_configured') return bootstrap.ngwaf_configured === true
+  if (cap === 'fastly_bots_available') return bootstrap.fastly_bots_available !== false
+  return bootstrap[cap] === true
+}
+
+export function isVirtualOrCatalogFieldActive(
+  fieldId: string,
+  {
+    activeFieldsReady,
+    isFieldActive,
+    bootstrap,
+  }: {
+    activeFieldsReady: boolean
+    isFieldActive: (id: string) => boolean
+    bootstrap: Record<string, unknown> | undefined | null
+  },
+): boolean {
+  const prereq = GENERATED_VIRTUAL_FIELD_PREREQS[fieldId]
+  if (!prereq) return isFieldActive(fieldId)
+  if (!isCapabilityAvailable(prereq.requires_capability, bootstrap)) return false
+  if (!activeFieldsReady) return true
+  const reqAll = prereq.required_fields ?? []
+  const reqAny = prereq.required_any_fields ?? []
+  return (
+    reqAll.every((req) => isFieldActive(req)) &&
+    (reqAny.length === 0 || reqAny.some((req) => isFieldActive(req)))
+  )
+}
+
+function isDashboardHiddenCustomField(id: string): boolean {
+  return isSystemCustomFieldName(id) || id.startsWith('lt_')
+}
 
 export function useDashboardCards(): DashboardCard[] {
   const { data: bootstrap } = useBootstrap()
   const { data: catalog } = useLogFieldsCatalog()
+  const rawActiveIds = (bootstrap as { active_log_field_ids?: unknown } | undefined)?.active_log_field_ids
+  const activeFieldsReady = Array.isArray(rawActiveIds)
+  const activeFieldSet = useMemo(
+    () => new Set<string>(activeFieldsReady ? (rawActiveIds as string[]) : []),
+    [activeFieldsReady, rawActiveIds],
+  )
+  const isFieldActive = useCallback(
+    (id: string) => !activeFieldsReady || activeFieldSet.has(id),
+    [activeFieldsReady, activeFieldSet],
+  )
 
   return useMemo(() => {
     if (!catalog?.fields || !bootstrap) return []
 
-    const excludedGroups = ['METRICS', 'INTERNAL']
-    const excludedIds = ['timestamp', 'elapsed', 'req_bytes', 'resp_bytes', 'req_header_bytes', 'ttfb', 'lat', 'lon']
-
-    const FORCE_VISIBLE = new Set(['_bot_name', ...NGWAF_CARD_IDS])
-    const FORCE_HIDDEN = new Set(['rid', 'prid', 'waf_sig', 'waf_req_id'])
-
-    const rawActiveIds = (bootstrap as { active_log_field_ids?: unknown }).active_log_field_ids
-    const hasActiveIds = Array.isArray(rawActiveIds)
-    const activeIds = new Set<string>(hasActiveIds ? (rawActiveIds as string[]) : [])
-
     const standardCards: DashboardCard[] = catalog.fields
       .filter(f => {
-        if ((f.group != null && excludedGroups.includes(f.group)) || excludedIds.includes(f.id)) {
+        if (f.group === 'METRICS' || f.group === 'INTERNAL') {
           return false
         }
 
         const isCustom = f.is_custom || f.group === 'custom'
         if (isCustom) {
-          const isSystemField =
-            f.id.startsWith('cmcd_') ||
-            f.id.startsWith('edge_') ||
-            f.id.startsWith('rum_') ||
-            f.id.startsWith('lt_') ||
-            f.id === 'fastly_req_id'
-
-          if (isSystemField) {
-            return false
-          }
-
-          return !!f.show_in_dashboard
-        } else {
-          return CATEGORIZED_CARD_IDS.has(f.id) && !NON_TOP_N_FIELDS.has(f.id)
+          return !isDashboardHiddenCustomField(f.id) && !!f.show_in_dashboard
         }
+        return CATEGORIZED_CARD_IDS.has(f.id) && TOP_N_CARD_IDS.has(f.id)
       })
       .map(f => {
+        const prereq = GENERATED_VIRTUAL_FIELD_PREREQS[f.id]
         let inActiveFormat: boolean
-        if (FORCE_HIDDEN.has(f.id)) inActiveFormat = false
-        else if (FORCE_VISIBLE.has(f.id)) inActiveFormat = true
-        else inActiveFormat = !hasActiveIds ? true : activeIds.has(f.id)
+        if (prereq) {
+          if (!activeFieldsReady || prereq.requires_capability) {
+            inActiveFormat = true
+          } else {
+            const reqAll = prereq.required_fields ?? []
+            const reqAny = prereq.required_any_fields ?? []
+            inActiveFormat =
+              isFieldActive(f.id) ||
+              ((reqAll.length > 0 || reqAny.length > 0) &&
+                reqAll.every((req) => isFieldActive(req)) &&
+                (reqAny.length === 0 || reqAny.some((req) => isFieldActive(req))))
+          }
+        } else {
+          inActiveFormat = !activeFieldsReady || isFieldActive(f.id)
+        }
         return {
           id: f.id,
           label: f.label || f.id,
@@ -133,30 +136,23 @@ export function useDashboardCards(): DashboardCard[] {
       })
 
     const customCards: DashboardCard[] = (bootstrap.custom_dashboard_cards ?? [])
-      .filter(c => {
-        const isSystemField =
-          c.id.startsWith('cmcd_') ||
-          c.id.startsWith('edge_') ||
-          c.id.startsWith('rum_') ||
-          c.id.startsWith('lt_') ||
-          c.id === 'fastly_req_id'
-        return !isSystemField
-      })
+      .filter(c => !isDashboardHiddenCustomField(c.id))
       .map(c => ({
         id: c.id,
         label: c.label,
-        inActiveFormat: !hasActiveIds ? true : activeIds.has(c.id),
+        inActiveFormat: !activeFieldsReady || isFieldActive(c.id),
       }))
 
     const seen = new Set<string>()
     return [...standardCards, ...customCards].filter(c => {
-      if (NGWAF_CARD_IDS.has(c.id) && bootstrap.ngwaf_configured !== true) return false
-      if (c.id === '_bot_name' && bootstrap.fastly_bots_available === false) return false
+      const cap = GENERATED_VIRTUAL_FIELD_PREREQS[c.id]?.requires_capability
+      if (!isCapabilityAvailable(cap, bootstrap as unknown as Record<string, unknown>)) return false
+      if (NON_LOGGABLE_GROUPS.has(c.id)) return false
       if (seen.has(c.id)) return false
       seen.add(c.id)
       return true
     })
-  }, [catalog, bootstrap])
+  }, [catalog, bootstrap, activeFieldsReady, isFieldActive])
 }
 
 export function usePlotlyRangeZoom(

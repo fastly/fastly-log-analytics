@@ -3,6 +3,7 @@
 import React from 'react'
 import { Button } from '@/components/ui/button'
 import { CollapsibleGroup, CmcdConfigSection } from '@/components/LogSettingsModal/LogSettingsModal'
+import { NON_LOGGABLE_GROUPS } from '@/lib/apiLogFields'
 import { FileJson, Loader2, Shield } from 'lucide-react'
 import { cn, formatBytes } from '@/lib/utils'
 import { RAW_LOG_COMPRESSION_RATIO } from '@/components/CostCalculator/costCalculatorModel'
@@ -94,7 +95,7 @@ export function FieldsStep({ s }: { s: WizardState }) {
             <div className="grid grid-cols-1 gap-3 pb-8">
               {catalog &&
                 (catalog.groups ?? [])
-                  .filter((g) => g.id !== "METRICS" && (config.ngwaf_workspace_id || g.id !== "J"))
+                  .filter((g) => !NON_LOGGABLE_GROUPS.has(g.id ?? "") && (config.ngwaf_workspace_id || !g.ngwaf_only))
                   .map((g) => (
                     <CollapsibleGroup
                       key={g.id}

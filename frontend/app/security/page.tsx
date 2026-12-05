@@ -51,7 +51,7 @@ async function SecurityPageContent({
           rangeToken: seed.rangeToken,
           anchor: seed.anchor,
           filterPayload: {},
-          keyParts: [SECURITY_SSR_DEFAULTS.bucketSeconds],
+          keyParts: [SECURITY_SSR_DEFAULTS.bucketSeconds, false],
         }),
         seed.data,
       )

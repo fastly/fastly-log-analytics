@@ -926,10 +926,26 @@ fn zstd_positional_array_raw_logs_and_period_aligned_windows_round_trip() {
     .unwrap();
     assert!(fmt.starts_with("[null,") && fmt.ends_with(']'));
 
+    let mut wire_ids: Vec<(u64, usize, &str)> = fastly_log_analytics::catalog::data()["fields"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter(|(_, f)| fastly_log_analytics::catalog::logged_vcl(f).is_some())
+        .map(|(idx, f)| {
+            (
+                f["wire_slot"].as_u64().unwrap_or(idx as u64),
+                idx,
+                f["id"].as_str().unwrap_or(""),
+            )
+        })
+        .collect();
+    wire_ids.sort_by_key(|(slot, idx, _)| (*slot, *idx));
+
     let make_array_line = |ts_ms: i64, ip: &str, host: &str, status: i64| {
-        let mut arr = vec![Value::Null; ingest::convert::columns().len()];
-        for (idx, col) in ingest::convert::columns().iter().enumerate() {
-            match col.id {
+        let mut arr = vec![Value::Null; wire_ids.len()];
+        for (idx, (_, _, id)) in wire_ids.iter().enumerate() {
+            match *id {
                 "ts_ms" => arr[idx] = json!(ts_ms),
                 "ip" => arr[idx] = json!(ip),
                 "host" => arr[idx] = json!(host),

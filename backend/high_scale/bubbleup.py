@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 from fastapi import HTTPException
 
+from backend.core.catalog import VALID_NAME_RE, get_ip_pii_fields, get_session_pii_fields, get_virtual_csv_columns
 from backend.core.request_context import RequestContext
 from backend.core.share_db import (
     CMCD_SESSION_ALIAS_KEYS,
@@ -15,7 +16,7 @@ from backend.core.share_db import (
     is_saved_view_pii_key,
     scrub_ip_text,
 )
-from backend.high_scale._common import _column, request_filter_clauses, visible_fact_clauses
+from backend.high_scale._common import _UNSUPPORTED, _column, request_filter_clauses, visible_fact_clauses
 from backend.models.analytics.bubbleup import (
     BubbleUpDimension,
     BubbleUpDimensionValue,
@@ -38,12 +39,17 @@ _BASE_DIMS: tuple[str, ...] = (
     "method",
     "proto",
     "host",
-    "resp_header_content_type",
+    "resp_header_content_encoding",
     "url",
 )
 _PII_DIMS: tuple[str, ...] = ("client_ip", "edge_sid")
 _PII_FILTER_KEYS: frozenset[str] = (
-    SAVED_VIEW_PII_FILTER_KEYS | CMCD_SESSION_ALIAS_KEYS | EXTRA_IP_PII_KEYS | frozenset({"origin_ip"})
+    SAVED_VIEW_PII_FILTER_KEYS
+    | CMCD_SESSION_ALIAS_KEYS
+    | EXTRA_IP_PII_KEYS
+    | get_ip_pii_fields()
+    | get_session_pii_fields()
+    | frozenset({"origin_ip"})
 )
 
 
@@ -97,9 +103,17 @@ def bubbleup(
     if mask_ips:
         _ensure_no_pii_filters(req.filters)
 
-    dims = list(req.dimensions) if req.dimensions else [*_BASE_DIMS, *(() if mask_ips else _PII_DIMS)]
-    allowed_dims = set(_BASE_DIMS) if mask_ips else set(_BASE_DIMS) | set(_PII_DIMS)
-    dims = [d for d in dims if d in allowed_dims]
+    if req.dimensions:
+        dims = []
+        for d in req.dimensions:
+            if not isinstance(d, str) or d in _UNSUPPORTED:
+                continue
+            if mask_ips and (d in _PII_DIMS or d in _PII_FILTER_KEYS or is_saved_view_pii_key(d)):
+                continue
+            if d in _BASE_DIMS or d in _PII_DIMS or VALID_NAME_RE.fullmatch(d):
+                dims.append(d)
+    else:
+        dims = [*_BASE_DIMS, *(() if mask_ips else _PII_DIMS)]
     if not dims:
         return BubbleUpResponse(dimensions=[])
 
@@ -136,15 +150,30 @@ def bubbleup(
     if sel_total == 0 and base_total == 0:
         return BubbleUpResponse(dimensions=[])
 
-    pairs = []
-    for d in dims:
-        if d == "url":
-            col_expr = "splitByChar('?', url)[1]"
-        else:
-            col_expr = _column(d, params, f"dim_{d}")
-        pairs.append(f"('{d}', toString({col_expr}))")
-
-    pairs_sql = ", ".join(pairs)
+    has_virtual_csv = (
+        any(d in virtual_csv_cols for d in dims) if (virtual_csv_cols := get_virtual_csv_columns()) else False
+    )
+    if has_virtual_csv:
+        pair_arrays = []
+        for d in dims:
+            if d in virtual_csv_cols:
+                bkey = virtual_csv_cols[d]
+                cparam = f"dim_csv_{d}"
+                params[cparam] = bkey
+                pair_arrays.append(
+                    f"arrayMap(x -> ('{d}', trimBoth(x)), "
+                    f"arrayFilter(x -> trimBoth(x) != '', splitByChar(',', custom_fields[{{{cparam}:String}}])))"
+                )
+            else:
+                col_expr = "splitByChar('?', url)[1]" if d == "url" else _column(d, params, f"dim_{d}")
+                pair_arrays.append(f"[('{d}', toString({col_expr}))]")
+        pairs_expr = f"arrayConcat({', '.join(pair_arrays)})"
+    else:
+        pairs = []
+        for d in dims:
+            col_expr = "splitByChar('?', url)[1]" if d == "url" else _column(d, params, f"dim_{d}")
+            pairs.append(f"('{d}', toString({col_expr}))")
+        pairs_expr = f"[{', '.join(pairs)}]"
 
     query = f"""
     WITH
@@ -155,7 +184,7 @@ def bubbleup(
         pair.2 AS val,
         sum(is_sel) AS c_sel,
         sum(is_base) AS c_base
-    FROM request_facts ARRAY JOIN [{pairs_sql}] AS pair
+    FROM request_facts ARRAY JOIN {pairs_expr} AS pair
     WHERE {eff_where} AND (is_sel OR is_base) AND pair.2 != ''
     GROUP BY dim, val
     HAVING c_sel >= 5 OR c_base >= 5

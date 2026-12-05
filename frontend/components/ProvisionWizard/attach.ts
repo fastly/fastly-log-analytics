@@ -2,7 +2,12 @@ import { client, unwrapClient } from '@/lib/api'
 import { isCloudMode } from '@/lib/cloud-engine/mode'
 import type { components } from '@/types/api.generated'
 import type { LogFieldsConfig, ProvisionConfig, ValidateResponse } from './types'
-import { GENERATED_LOGGABLE_GROUP_IDS } from '@/lib/generated/catalogMeta.generated'
+import {
+  GENERATED_DEFAULT_OFF_FIELD_IDS,
+  GENERATED_LOGGABLE_GROUP_IDS,
+  GENERATED_SCORING_ATTACH_FIELDS,
+  type GeneratedScoringAttachField,
+} from '@/lib/generated/catalogMeta.generated'
 
 // Cloud's attach mode logs a service whose capture VCL another install
 // manages; Cloud then owns only its marker, this endpoint and its condition.
@@ -16,150 +21,11 @@ export type AttachOffer =
 
 const ALL_LOG_FIELD_GROUPS = GENERATED_LOGGABLE_GROUP_IDS
 
-export type ScoringAttachCustomField = {
-  name: string
-  label: string
-  description: string
-  vcl_log_expression: string
-  collection_stage: string
-  sql_type: string
-  duckdb_type: string
-  value_type: string
-  bytes_estimate: number
+export type ScoringAttachCustomField = Omit<GeneratedScoringAttachField, never> & {
   enabled: boolean
-  filterable: boolean
-  show_in_dashboard: boolean
-  show_in_logs: boolean
 }
 
-export const SCORING_ATTACH_CUSTOM_FIELDS: readonly Omit<ScoringAttachCustomField, "enabled">[] = [
-  {
-    name: "edge_score",
-    label: "Edge Score",
-    description: "Combined session-anomaly score (0-100, quantized to nearest 5) from the edge scorer.",
-    vcl_log_expression: "req.http.x-edge-score:score",
-    collection_stage: "deliver",
-    sql_type: "INTEGER",
-    duckdb_type: "INTEGER",
-    value_type: "numeric",
-    bytes_estimate: 4,
-    filterable: true,
-    show_in_dashboard: false,
-    show_in_logs: true,
-  },
-  {
-    name: "edge_score_l1",
-    label: "Edge Score (Layer 1)",
-    description: "Layer-1 (universal behavioral) score contribution.",
-    vcl_log_expression: "req.http.x-edge-score:l1",
-    collection_stage: "deliver",
-    sql_type: "INTEGER",
-    duckdb_type: "INTEGER",
-    value_type: "numeric",
-    bytes_estimate: 4,
-    filterable: true,
-    show_in_dashboard: false,
-    show_in_logs: true,
-  },
-  {
-    name: "edge_score_l2",
-    label: "Edge Score (Layer 2)",
-    description: "Layer-2 (route transition) score contribution.",
-    vcl_log_expression: "req.http.x-edge-score:l2",
-    collection_stage: "deliver",
-    sql_type: "INTEGER",
-    duckdb_type: "INTEGER",
-    value_type: "numeric",
-    bytes_estimate: 4,
-    filterable: true,
-    show_in_dashboard: false,
-    show_in_logs: true,
-  },
-  {
-    name: "edge_cookie_compliance",
-    label: "Cookie Compliance",
-    description: "ok | missing | tampered | unknown.",
-    vcl_log_expression: "req.http.x-edge-score:compliance",
-    collection_stage: "deliver",
-    sql_type: "VARCHAR",
-    duckdb_type: "VARCHAR",
-    value_type: "string",
-    bytes_estimate: 10,
-    filterable: true,
-    show_in_dashboard: false,
-    show_in_logs: true,
-  },
-  {
-    name: "edge_score_reason",
-    label: "Score Reason",
-    description: "Comma-separated list of fired scoring rules.",
-    vcl_log_expression: "req.http.x-edge-score:reason",
-    collection_stage: "deliver",
-    sql_type: "VARCHAR",
-    duckdb_type: "VARCHAR",
-    value_type: "string",
-    bytes_estimate: 60,
-    filterable: true,
-    show_in_dashboard: false,
-    show_in_logs: true,
-  },
-  {
-    name: "edge_sid",
-    label: "Session ID",
-    description: "12-hex-char rotating session id from the edge scorer cookie.",
-    vcl_log_expression: "req.http.x-edge-score:sid",
-    collection_stage: "deliver",
-    sql_type: "VARCHAR",
-    duckdb_type: "VARCHAR",
-    value_type: "string",
-    bytes_estimate: 12,
-    filterable: true,
-    show_in_dashboard: false,
-    show_in_logs: true,
-  },
-  {
-    name: "edge_score_rtt_us",
-    label: "Scorer Round-Trip (us)",
-    description: "Edge-observed round-trip latency for the scoring sub-fetch, in microseconds.",
-    vcl_log_expression: "req.http.x-edge-score:rtt",
-    collection_stage: "deliver",
-    sql_type: "INTEGER",
-    duckdb_type: "INTEGER",
-    value_type: "numeric",
-    bytes_estimate: 6,
-    filterable: true,
-    show_in_dashboard: false,
-    show_in_logs: true,
-  },
-  {
-    name: "edge_score_exec_us",
-    label: "Scorer Exec (us)",
-    description: "Scorer-reported Wasm execution time in microseconds.",
-    vcl_log_expression: "req.http.x-edge-score:exec",
-    collection_stage: "deliver",
-    sql_type: "INTEGER",
-    duckdb_type: "INTEGER",
-    value_type: "numeric",
-    bytes_estimate: 5,
-    filterable: true,
-    show_in_dashboard: false,
-    show_in_logs: true,
-  },
-  {
-    name: "edge_matrix_version",
-    label: "Matrix Version",
-    description: "Transition-matrix version (YYYY-MM-DD-suffix) that scored this request.",
-    vcl_log_expression: "req.http.x-edge-score:matrix",
-    collection_stage: "deliver",
-    sql_type: "VARCHAR",
-    duckdb_type: "VARCHAR",
-    value_type: "string",
-    bytes_estimate: 18,
-    filterable: true,
-    show_in_dashboard: false,
-    show_in_logs: true,
-  },
-]
+export const SCORING_ATTACH_CUSTOM_FIELDS: readonly GeneratedScoringAttachField[] = GENERATED_SCORING_ATTACH_FIELDS
 
 function mergeScoringAttachFields(
   existing: LogFieldsConfig["custom_fields"] | undefined,
@@ -239,7 +105,13 @@ export function applyAttach(prev: ProvisionConfig, offer?: AttachOffer): Provisi
   const capture = (offer.data as {
     capture?: { rum_present?: unknown; cmcd_present?: unknown; scoring_present?: unknown }
   } | undefined)?.capture
-  const fieldOverrides = Object.fromEntries(offer.missingFields.map((id) => [id, false]))
+  const missingSet = new Set(offer.missingFields)
+  const fieldOverrides: Record<string, boolean> = Object.fromEntries(offer.missingFields.map((id) => [id, false]))
+  for (const id of GENERATED_DEFAULT_OFF_FIELD_IDS) {
+    if (!missingSet.has(id)) {
+      fieldOverrides[id] = true
+    }
+  }
   const customFields = capture?.scoring_present === true
     ? mergeScoringAttachFields(prev.log_fields.custom_fields, offer.missingFields)
     : (prev.log_fields.custom_fields ?? [])

@@ -5,6 +5,7 @@ export type GeneratedServiceNavSpec = {
   href: string;
   icon: string;
   analystVisible: boolean;
+  analystCloudVisible: boolean;
   requiresCmcd?: boolean;
   requiresRum?: boolean;
   cloudOnly?: boolean;
@@ -14,7 +15,23 @@ export type GeneratedSystemNavSpec = {
   name: string;
   href: string;
   icon: string;
+  analystVisible: boolean;
+  analystCloudVisible: boolean;
   cloudOnly: boolean;
+};
+
+export type GeneratedRouteManifestEntry = {
+  path: string;
+  friendlyName: string;
+  analystVisible: boolean;
+  analystCloudVisible: boolean;
+  cloudPruned: boolean;
+  hideFilterBar: boolean;
+  compactFilterBar: boolean;
+  adminPageRoot: boolean;
+  cloudRawScanPrewarm: boolean;
+  cloudRollupPrewarm: boolean;
+  earlyHintsDuckdb: boolean;
 };
 
 export const SERVICE_NAV_SPECS: readonly GeneratedServiceNavSpec[] = [
@@ -22,55 +39,64 @@ export const SERVICE_NAV_SPECS: readonly GeneratedServiceNavSpec[] = [
     "name": "Dashboard",
     "href": "/dashboard",
     "icon": "LayoutDashboard",
-    "analystVisible": true
+    "analystVisible": true,
+    "analystCloudVisible": true
   },
   {
     "name": "Control Room",
     "href": "/control-room",
     "icon": "Radio",
-    "analystVisible": true
+    "analystVisible": true,
+    "analystCloudVisible": true
   },
   {
     "name": "Service Summary",
     "href": "/fastly-value",
     "icon": "TrendingUp",
-    "analystVisible": true
+    "analystVisible": true,
+    "analystCloudVisible": true
   },
   {
     "name": "Performance",
     "href": "/performance",
     "icon": "Timer",
-    "analystVisible": true
+    "analystVisible": true,
+    "analystCloudVisible": true
   },
   {
     "name": "Origin",
     "href": "/origin",
     "icon": "Server",
-    "analystVisible": true
+    "analystVisible": true,
+    "analystCloudVisible": true
   },
   {
     "name": "Security",
     "href": "/security",
     "icon": "Shield",
-    "analystVisible": true
+    "analystVisible": true,
+    "analystCloudVisible": true
   },
   {
     "name": "Insights",
     "href": "/insights",
     "icon": "Sparkles",
-    "analystVisible": true
+    "analystVisible": true,
+    "analystCloudVisible": true
   },
   {
     "name": "Network",
     "href": "/network",
     "icon": "Network",
-    "analystVisible": true
+    "analystVisible": true,
+    "analystCloudVisible": true
   },
   {
     "name": "Streaming",
     "href": "/streaming",
     "icon": "Play",
     "analystVisible": true,
+    "analystCloudVisible": true,
     "requiresCmcd": true
   },
   {
@@ -78,37 +104,43 @@ export const SERVICE_NAV_SPECS: readonly GeneratedServiceNavSpec[] = [
     "href": "/rum",
     "icon": "Eye",
     "analystVisible": true,
+    "analystCloudVisible": true,
     "requiresRum": true
   },
   {
     "name": "Sessions",
     "href": "/sessions",
     "icon": "Users",
-    "analystVisible": true
+    "analystVisible": true,
+    "analystCloudVisible": true
   },
   {
     "name": "Usage & Cost",
     "href": "/usage",
     "icon": "Activity",
-    "analystVisible": false
+    "analystVisible": false,
+    "analystCloudVisible": true
   },
   {
     "name": "Query",
     "href": "/query",
     "icon": "Search",
-    "analystVisible": true
+    "analystVisible": true,
+    "analystCloudVisible": true
   },
   {
     "name": "Alerts",
     "href": "/alerts",
     "icon": "Bell",
-    "analystVisible": false
+    "analystVisible": false,
+    "analystCloudVisible": false
   },
   {
     "name": "Data Management",
     "href": "/logs",
     "icon": "Database",
-    "analystVisible": false
+    "analystVisible": false,
+    "analystCloudVisible": false
   }
 ];
 
@@ -117,18 +149,24 @@ export const SYSTEM_NAV_SPECS: readonly GeneratedSystemNavSpec[] = [
     "name": "Browser Cache",
     "href": "/cache",
     "icon": "HardDrive",
+    "analystVisible": true,
+    "analystCloudVisible": true,
     "cloudOnly": true
   },
   {
     "name": "Admin",
     "href": "/admin",
     "icon": "Settings",
+    "analystVisible": false,
+    "analystCloudVisible": false,
     "cloudOnly": false
   },
   {
     "name": "How it works",
     "href": "/how-it-works",
     "icon": "BookOpen",
+    "analystVisible": true,
+    "analystCloudVisible": true,
     "cloudOnly": false
   }
 ];
@@ -201,6 +239,10 @@ export const MAP_PREWARM_PREFIXES = ["/dashboard", "/security", "/network"] as c
 
 export const HIDE_FILTER_BAR_PREFIXES = ["/control-room", "/insights", "/sessions/detail", "/sessions/stream", "/alerts", "/cache", "/admin", "/how-it-works"] as const;
 
+export const COMPACT_FILTER_BAR_PREFIXES = ["/usage"] as const;
+
+export const ADMIN_PAGE_PREFIXES = ["/logs", "/admin", "/provision", "/log-fields", "/services"] as const;
+
 export const PUBLIC_PAGE_PREFIXES = ["/how-it-works"] as const;
 
 export const WIZARD_EXEMPT_PREFIXES = ["/cache", "/admin", "/share-login"] as const;
@@ -212,3 +254,487 @@ export const CLOUD_ANALYST_BLOCKED_PREFIXES = ["/alerts", "/logs", "/high-scale"
 export const CLOUD_RAW_SCAN_PREFIXES = ["/rum", "/sessions", "/query", "/admin/session-scoring"] as const;
 
 export const CLOUD_ROLLUP_WORKER_PREFIXES = ["/dashboard", "/fastly-value", "/performance", "/origin", "/security", "/insights", "/network", "/streaming", "/rum", "/assets-shield"] as const;
+
+export const GENERATED_ROUTE_MANIFEST: readonly GeneratedRouteManifestEntry[] = [
+  {
+    "path": "/dashboard",
+    "friendlyName": "Dashboard",
+    "analystVisible": true,
+    "analystCloudVisible": true,
+    "cloudPruned": false,
+    "hideFilterBar": false,
+    "compactFilterBar": false,
+    "adminPageRoot": false,
+    "cloudRawScanPrewarm": false,
+    "cloudRollupPrewarm": true,
+    "earlyHintsDuckdb": true
+  },
+  {
+    "path": "/control-room",
+    "friendlyName": "Control Room",
+    "analystVisible": true,
+    "analystCloudVisible": true,
+    "cloudPruned": false,
+    "hideFilterBar": true,
+    "compactFilterBar": false,
+    "adminPageRoot": false,
+    "cloudRawScanPrewarm": false,
+    "cloudRollupPrewarm": false,
+    "earlyHintsDuckdb": true
+  },
+  {
+    "path": "/fastly-value",
+    "friendlyName": "Service Summary",
+    "analystVisible": true,
+    "analystCloudVisible": true,
+    "cloudPruned": false,
+    "hideFilterBar": false,
+    "compactFilterBar": false,
+    "adminPageRoot": false,
+    "cloudRawScanPrewarm": false,
+    "cloudRollupPrewarm": true,
+    "earlyHintsDuckdb": true
+  },
+  {
+    "path": "/performance",
+    "friendlyName": "Performance",
+    "analystVisible": true,
+    "analystCloudVisible": true,
+    "cloudPruned": false,
+    "hideFilterBar": false,
+    "compactFilterBar": false,
+    "adminPageRoot": false,
+    "cloudRawScanPrewarm": false,
+    "cloudRollupPrewarm": true,
+    "earlyHintsDuckdb": true
+  },
+  {
+    "path": "/origin",
+    "friendlyName": "Origin",
+    "analystVisible": true,
+    "analystCloudVisible": true,
+    "cloudPruned": false,
+    "hideFilterBar": false,
+    "compactFilterBar": false,
+    "adminPageRoot": false,
+    "cloudRawScanPrewarm": false,
+    "cloudRollupPrewarm": true,
+    "earlyHintsDuckdb": true
+  },
+  {
+    "path": "/security",
+    "friendlyName": "Security",
+    "analystVisible": true,
+    "analystCloudVisible": true,
+    "cloudPruned": false,
+    "hideFilterBar": false,
+    "compactFilterBar": false,
+    "adminPageRoot": false,
+    "cloudRawScanPrewarm": false,
+    "cloudRollupPrewarm": true,
+    "earlyHintsDuckdb": true
+  },
+  {
+    "path": "/insights",
+    "friendlyName": "Insights",
+    "analystVisible": true,
+    "analystCloudVisible": true,
+    "cloudPruned": false,
+    "hideFilterBar": true,
+    "compactFilterBar": false,
+    "adminPageRoot": false,
+    "cloudRawScanPrewarm": false,
+    "cloudRollupPrewarm": true,
+    "earlyHintsDuckdb": true
+  },
+  {
+    "path": "/network",
+    "friendlyName": "Network",
+    "analystVisible": true,
+    "analystCloudVisible": true,
+    "cloudPruned": false,
+    "hideFilterBar": false,
+    "compactFilterBar": false,
+    "adminPageRoot": false,
+    "cloudRawScanPrewarm": false,
+    "cloudRollupPrewarm": true,
+    "earlyHintsDuckdb": true
+  },
+  {
+    "path": "/streaming",
+    "friendlyName": "Streaming",
+    "analystVisible": true,
+    "analystCloudVisible": true,
+    "cloudPruned": false,
+    "hideFilterBar": false,
+    "compactFilterBar": false,
+    "adminPageRoot": false,
+    "cloudRawScanPrewarm": false,
+    "cloudRollupPrewarm": true,
+    "earlyHintsDuckdb": true
+  },
+  {
+    "path": "/rum",
+    "friendlyName": "RUM",
+    "analystVisible": true,
+    "analystCloudVisible": true,
+    "cloudPruned": false,
+    "hideFilterBar": false,
+    "compactFilterBar": false,
+    "adminPageRoot": false,
+    "cloudRawScanPrewarm": true,
+    "cloudRollupPrewarm": true,
+    "earlyHintsDuckdb": true
+  },
+  {
+    "path": "/sessions",
+    "friendlyName": "Sessions",
+    "analystVisible": true,
+    "analystCloudVisible": true,
+    "cloudPruned": false,
+    "hideFilterBar": false,
+    "compactFilterBar": false,
+    "adminPageRoot": false,
+    "cloudRawScanPrewarm": true,
+    "cloudRollupPrewarm": false,
+    "earlyHintsDuckdb": true
+  },
+  {
+    "path": "/sessions/detail",
+    "friendlyName": "Session Details",
+    "analystVisible": true,
+    "analystCloudVisible": true,
+    "cloudPruned": false,
+    "hideFilterBar": true,
+    "compactFilterBar": false,
+    "adminPageRoot": false,
+    "cloudRawScanPrewarm": false,
+    "cloudRollupPrewarm": false,
+    "earlyHintsDuckdb": true
+  },
+  {
+    "path": "/sessions/stream",
+    "friendlyName": "Stream Details",
+    "analystVisible": true,
+    "analystCloudVisible": true,
+    "cloudPruned": false,
+    "hideFilterBar": true,
+    "compactFilterBar": false,
+    "adminPageRoot": false,
+    "cloudRawScanPrewarm": false,
+    "cloudRollupPrewarm": false,
+    "earlyHintsDuckdb": true
+  },
+  {
+    "path": "/usage",
+    "friendlyName": "Usage and Cost",
+    "analystVisible": false,
+    "analystCloudVisible": true,
+    "cloudPruned": false,
+    "hideFilterBar": false,
+    "compactFilterBar": true,
+    "adminPageRoot": false,
+    "cloudRawScanPrewarm": false,
+    "cloudRollupPrewarm": false,
+    "earlyHintsDuckdb": false
+  },
+  {
+    "path": "/query",
+    "friendlyName": "Query",
+    "analystVisible": true,
+    "analystCloudVisible": true,
+    "cloudPruned": false,
+    "hideFilterBar": false,
+    "compactFilterBar": false,
+    "adminPageRoot": false,
+    "cloudRawScanPrewarm": true,
+    "cloudRollupPrewarm": false,
+    "earlyHintsDuckdb": false
+  },
+  {
+    "path": "/alerts",
+    "friendlyName": "Alerts",
+    "analystVisible": false,
+    "analystCloudVisible": false,
+    "cloudPruned": true,
+    "hideFilterBar": true,
+    "compactFilterBar": false,
+    "adminPageRoot": false,
+    "cloudRawScanPrewarm": false,
+    "cloudRollupPrewarm": false,
+    "earlyHintsDuckdb": false
+  },
+  {
+    "path": "/logs",
+    "friendlyName": "Data Management",
+    "analystVisible": false,
+    "analystCloudVisible": false,
+    "cloudPruned": false,
+    "hideFilterBar": false,
+    "compactFilterBar": false,
+    "adminPageRoot": true,
+    "cloudRawScanPrewarm": false,
+    "cloudRollupPrewarm": false,
+    "earlyHintsDuckdb": false
+  },
+  {
+    "path": "/assets-shield",
+    "friendlyName": "Assets & Shield",
+    "analystVisible": true,
+    "analystCloudVisible": true,
+    "cloudPruned": false,
+    "hideFilterBar": false,
+    "compactFilterBar": false,
+    "adminPageRoot": false,
+    "cloudRawScanPrewarm": false,
+    "cloudRollupPrewarm": true,
+    "earlyHintsDuckdb": true
+  },
+  {
+    "path": "/high-scale/request-facts",
+    "friendlyName": "Request Facts",
+    "analystVisible": false,
+    "analystCloudVisible": false,
+    "cloudPruned": true,
+    "hideFilterBar": false,
+    "compactFilterBar": false,
+    "adminPageRoot": false,
+    "cloudRawScanPrewarm": false,
+    "cloudRollupPrewarm": false,
+    "earlyHintsDuckdb": false
+  },
+  {
+    "path": "/cache",
+    "friendlyName": "Browser Cache",
+    "analystVisible": true,
+    "analystCloudVisible": true,
+    "cloudPruned": false,
+    "hideFilterBar": true,
+    "compactFilterBar": false,
+    "adminPageRoot": false,
+    "cloudRawScanPrewarm": false,
+    "cloudRollupPrewarm": false,
+    "earlyHintsDuckdb": false
+  },
+  {
+    "path": "/admin",
+    "friendlyName": "Admin",
+    "analystVisible": false,
+    "analystCloudVisible": false,
+    "cloudPruned": false,
+    "hideFilterBar": true,
+    "compactFilterBar": false,
+    "adminPageRoot": true,
+    "cloudRawScanPrewarm": false,
+    "cloudRollupPrewarm": false,
+    "earlyHintsDuckdb": false
+  },
+  {
+    "path": "/admin/clickhouse",
+    "friendlyName": "ClickHouse Admin",
+    "analystVisible": false,
+    "analystCloudVisible": false,
+    "cloudPruned": true,
+    "hideFilterBar": false,
+    "compactFilterBar": false,
+    "adminPageRoot": false,
+    "cloudRawScanPrewarm": false,
+    "cloudRollupPrewarm": false,
+    "earlyHintsDuckdb": false
+  },
+  {
+    "path": "/admin/queue",
+    "friendlyName": "Queue Admin",
+    "analystVisible": false,
+    "analystCloudVisible": false,
+    "cloudPruned": true,
+    "hideFilterBar": false,
+    "compactFilterBar": false,
+    "adminPageRoot": false,
+    "cloudRawScanPrewarm": false,
+    "cloudRollupPrewarm": false,
+    "earlyHintsDuckdb": false
+  },
+  {
+    "path": "/admin/queries",
+    "friendlyName": "Active Queries",
+    "analystVisible": false,
+    "analystCloudVisible": false,
+    "cloudPruned": true,
+    "hideFilterBar": false,
+    "compactFilterBar": false,
+    "adminPageRoot": false,
+    "cloudRawScanPrewarm": false,
+    "cloudRollupPrewarm": false,
+    "earlyHintsDuckdb": false
+  },
+  {
+    "path": "/admin/share",
+    "friendlyName": "Dashboard Sharing",
+    "analystVisible": false,
+    "analystCloudVisible": false,
+    "cloudPruned": false,
+    "hideFilterBar": false,
+    "compactFilterBar": false,
+    "adminPageRoot": false,
+    "cloudRawScanPrewarm": false,
+    "cloudRollupPrewarm": false,
+    "earlyHintsDuckdb": false
+  },
+  {
+    "path": "/admin/usage-log",
+    "friendlyName": "Usage Log",
+    "analystVisible": false,
+    "analystCloudVisible": false,
+    "cloudPruned": false,
+    "hideFilterBar": false,
+    "compactFilterBar": false,
+    "adminPageRoot": false,
+    "cloudRawScanPrewarm": false,
+    "cloudRollupPrewarm": false,
+    "earlyHintsDuckdb": false
+  },
+  {
+    "path": "/admin/rum",
+    "friendlyName": "RUM Admin",
+    "analystVisible": false,
+    "analystCloudVisible": false,
+    "cloudPruned": false,
+    "hideFilterBar": false,
+    "compactFilterBar": false,
+    "adminPageRoot": false,
+    "cloudRawScanPrewarm": false,
+    "cloudRollupPrewarm": false,
+    "earlyHintsDuckdb": false
+  },
+  {
+    "path": "/admin/session-scoring",
+    "friendlyName": "Session Scoring",
+    "analystVisible": false,
+    "analystCloudVisible": false,
+    "cloudPruned": false,
+    "hideFilterBar": false,
+    "compactFilterBar": false,
+    "adminPageRoot": false,
+    "cloudRawScanPrewarm": true,
+    "cloudRollupPrewarm": false,
+    "earlyHintsDuckdb": false
+  },
+  {
+    "path": "/how-it-works",
+    "friendlyName": "How it works",
+    "analystVisible": true,
+    "analystCloudVisible": true,
+    "cloudPruned": false,
+    "hideFilterBar": true,
+    "compactFilterBar": false,
+    "adminPageRoot": false,
+    "cloudRawScanPrewarm": false,
+    "cloudRollupPrewarm": false,
+    "earlyHintsDuckdb": false
+  },
+  {
+    "path": "/share-login",
+    "friendlyName": "Sign in",
+    "analystVisible": true,
+    "analystCloudVisible": true,
+    "cloudPruned": false,
+    "hideFilterBar": false,
+    "compactFilterBar": false,
+    "adminPageRoot": false,
+    "cloudRawScanPrewarm": false,
+    "cloudRollupPrewarm": false,
+    "earlyHintsDuckdb": false
+  },
+  {
+    "path": "/share-login/acknowledge",
+    "friendlyName": "Sign in",
+    "analystVisible": true,
+    "analystCloudVisible": true,
+    "cloudPruned": false,
+    "hideFilterBar": false,
+    "compactFilterBar": false,
+    "adminPageRoot": false,
+    "cloudRawScanPrewarm": false,
+    "cloudRollupPrewarm": false,
+    "earlyHintsDuckdb": false
+  },
+  {
+    "path": "/setup",
+    "friendlyName": "Setup",
+    "analystVisible": true,
+    "analystCloudVisible": true,
+    "cloudPruned": false,
+    "hideFilterBar": false,
+    "compactFilterBar": false,
+    "adminPageRoot": false,
+    "cloudRawScanPrewarm": false,
+    "cloudRollupPrewarm": false,
+    "earlyHintsDuckdb": false
+  },
+  {
+    "path": "/sign-in",
+    "friendlyName": "Sign in",
+    "analystVisible": true,
+    "analystCloudVisible": true,
+    "cloudPruned": false,
+    "hideFilterBar": false,
+    "compactFilterBar": false,
+    "adminPageRoot": false,
+    "cloudRawScanPrewarm": false,
+    "cloudRollupPrewarm": false,
+    "earlyHintsDuckdb": false
+  },
+  {
+    "path": "/invite",
+    "friendlyName": "Invite",
+    "analystVisible": true,
+    "analystCloudVisible": true,
+    "cloudPruned": false,
+    "hideFilterBar": false,
+    "compactFilterBar": false,
+    "adminPageRoot": false,
+    "cloudRawScanPrewarm": false,
+    "cloudRollupPrewarm": false,
+    "earlyHintsDuckdb": false
+  },
+  {
+    "path": "/provision",
+    "friendlyName": "Provision",
+    "analystVisible": false,
+    "analystCloudVisible": false,
+    "cloudPruned": false,
+    "hideFilterBar": false,
+    "compactFilterBar": false,
+    "adminPageRoot": true,
+    "cloudRawScanPrewarm": false,
+    "cloudRollupPrewarm": false,
+    "earlyHintsDuckdb": false
+  },
+  {
+    "path": "/log-fields",
+    "friendlyName": "Log Fields",
+    "analystVisible": false,
+    "analystCloudVisible": false,
+    "cloudPruned": false,
+    "hideFilterBar": false,
+    "compactFilterBar": false,
+    "adminPageRoot": true,
+    "cloudRawScanPrewarm": false,
+    "cloudRollupPrewarm": false,
+    "earlyHintsDuckdb": false
+  },
+  {
+    "path": "/services",
+    "friendlyName": "Services",
+    "analystVisible": false,
+    "analystCloudVisible": false,
+    "cloudPruned": false,
+    "hideFilterBar": false,
+    "compactFilterBar": false,
+    "adminPageRoot": true,
+    "cloudRawScanPrewarm": false,
+    "cloudRollupPrewarm": false,
+    "earlyHintsDuckdb": false
+  }
+];

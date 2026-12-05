@@ -42,3 +42,15 @@ def test_cloud_rollup_worker_prefixes_and_vcl_include_streaming() -> None:
     assert "  #ROUTES_BEGIN\n" in vcl_text
     assert "  #ROUTES_END" in vcl_text
     assert "streaming" in vcl_text
+
+
+def test_routes_generated_exports_compact_admin_and_known_segments() -> None:
+    routes_ts = (ROOT / "frontend" / "lib" / "generated" / "routes.generated.ts").read_text(encoding="utf-8")
+    assert "COMPACT_FILTER_BAR_PREFIXES" in routes_ts
+    assert "ADMIN_PAGE_PREFIXES" in routes_ts
+    assert "GENERATED_ROUTE_MANIFEST" in routes_ts
+    assert "/usage" in routes_ts
+
+    routes_rs = (ROOT / "compute" / "cloud" / "src" / "routes_generated.rs").read_text(encoding="utf-8")
+    assert "KNOWN_ROUTE_SEGMENTS" in routes_rs
+    assert '"streaming"' in routes_rs

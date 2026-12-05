@@ -2,7 +2,8 @@ import { analyticsFiltersToSql } from "./query-params";
 import { parseEpochMs } from "./engine-utils";
 import { IP_PII_COLUMNS, SESSION_PII_COLUMNS, scrubIpText } from "./query";
 import { ExpiredDuckDBReadError, isFatalDuckDBError } from "./dashboard/duckdb-bindings";
-import type { DuckDBReadContext } from "./dashboard/duckdb";
+import { FIELD_DUCKDB_TYPES, type DuckDBColumnType, type DuckDBReadContext } from "./dashboard/duckdb";
+import { GENERATED_VIRTUAL_CSV_COLUMNS, GENERATED_VIRTUAL_FIELD_IDS } from "../generated/catalogMeta.generated";
 
 export type BubbleUpRequest = {
   dimensions?: string[];
@@ -12,6 +13,7 @@ export type BubbleUpRequest = {
   baseline_start_time?: string | number;
   baseline_end_time?: string | number;
   filters?: Parameters<typeof analyticsFiltersToSql>[0];
+  custom_filters?: Parameters<typeof analyticsFiltersToSql>[2];
 };
 
 function isPiiFilterKey(rawKey: string): boolean {
@@ -54,7 +56,8 @@ export async function bubbleupCloud(
   req: BubbleUpRequest,
   executeSql: (sql: string, params?: unknown[], signal?: AbortSignal) => Promise<Record<string, unknown>[]>,
   getPresentColumns: (keys?: readonly string[]) => Promise<Set<string>>,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  customTypes?: ReadonlyMap<string, DuckDBColumnType>,
 ) {
   return bubbleupCloudChunked(
     req,
@@ -63,33 +66,46 @@ export async function bubbleupCloud(
         executeSql: (sql: string, params?: readonly unknown[], s?: AbortSignal) =>
           executeSql(sql, params as unknown[], s),
         getPresentColumns: (keys?: readonly string[]) => getPresentColumns(keys),
+        getCustomColumnTypes: () => customTypes ?? new Map<string, DuckDBColumnType>(),
       } as unknown as DuckDBReadContext);
     },
     signal,
     true,
+    customTypes,
   );
 }
+
+const VIRTUAL_CSV_BACKING = GENERATED_VIRTUAL_CSV_COLUMNS as Readonly<Record<string, string>>;
+const VIRTUAL_FIELD_SET = new Set<string>(
+  GENERATED_VIRTUAL_FIELD_IDS.filter((id) => !(id in VIRTUAL_CSV_BACKING)),
+);
+export const DEFAULT_BUBBLEUP_DIMS = [
+  "status", "cache", "pop", "country", "asn", "method", "proto",
+  "host", "resp_header_content_encoding", "url",
+] as const;
 
 export async function bubbleupCloudChunked(
   req: BubbleUpRequest,
   streamChunks: (onChunk: (read: DuckDBReadContext) => Promise<void>) => Promise<void>,
   signal?: AbortSignal,
   singleChunk = false,
+  customTypes?: ReadonlyMap<string, DuckDBColumnType>,
 ) {
-  const allowedDims = new Set([
-    "status", "cache", "pop", "country", "asn", "method", "proto",
-    "host", "resp_header_content_type", "url", "client_ip", "edge_sid",
+  const allowedDims = new Set<string>([
+    ...Object.keys(FIELD_DUCKDB_TYPES).filter((f) => !VIRTUAL_FIELD_SET.has(f)),
+    ...Object.keys(VIRTUAL_CSV_BACKING),
+    "client_ip",
+    "edge_sid",
+    ...(customTypes ? customTypes.keys() : []),
   ]);
 
-  let dims = (req.dimensions as string[]) || [
-    "status", "cache", "pop", "country", "asn", "method", "proto", "host", "resp_header_content_type", "url"
-  ];
+  let dims = (req.dimensions as string[]) || [...DEFAULT_BUBBLEUP_DIMS];
 
   if (req.maskIps !== true && !req.dimensions) {
     dims = [...dims, "client_ip", "edge_sid"];
   }
 
-  dims = dims.filter((d) => allowedDims.has(d) && !(req.maskIps === true && (d === "client_ip" || d === "edge_sid")));
+  dims = dims.filter((d) => allowedDims.has(d) && !(req.maskIps === true && isPiiFilterKey(d)));
 
   const dbCols = new Map<string, string>();
   for (const d of dims) {
@@ -97,13 +113,18 @@ export async function bubbleupCloudChunked(
       dbCols.set(d, "split_part(url, '?', 1)");
     } else if (d === "client_ip") {
       dbCols.set(d, "ip");
+    } else if (d in VIRTUAL_CSV_BACKING) {
+      dbCols.set(d, VIRTUAL_CSV_BACKING[d]);
     } else {
       dbCols.set(d, d);
     }
   }
 
   const effectiveFilters = req.maskIps === true ? stripPiiFilters(req.filters) : req.filters;
-  const filterSql = analyticsFiltersToSql(effectiveFilters || {});
+  const effectiveCustomFilters = req.maskIps === true
+    ? stripPiiFilters(req.custom_filters) as BubbleUpRequest["custom_filters"]
+    : req.custom_filters;
+  const filterSql = analyticsFiltersToSql(effectiveFilters || {}, customTypes, effectiveCustomFilters);
   const effWhere = filterSql ? ` AND ${filterSql}` : "";
 
   const selStart = parseEpochMs(req.start_time) ?? 0;
@@ -140,11 +161,12 @@ export async function bubbleupCloudChunked(
 
     const presentCols = await read.getPresentColumns(undefined);
     for (const d of dims) {
-      const colName = d === "url" ? "url" : d === "client_ip" ? "ip" : d;
+      const colName = VIRTUAL_CSV_BACKING[d] ?? (d === "url" ? "url" : d === "client_ip" ? "ip" : d);
       if (!presentCols.has(colName)) continue;
 
       const colExpr = dbCols.get(d);
-      const havingClause = singleChunk ? "\n      HAVING c_sel >= 5 OR c_base >= 5" : "";
+      const isCsvSplit = d in VIRTUAL_CSV_BACKING;
+      const havingClause = singleChunk && !isCsvSplit ? "\n      HAVING c_sel >= 5 OR c_base >= 5" : "";
       const sql = `
       SELECT
         CAST(${colExpr} AS VARCHAR) AS val,
@@ -168,15 +190,19 @@ export async function bubbleupCloudChunked(
           if (r.val == null) continue;
           const rawVal = String(r.val);
           if (!rawVal) continue;
-          const val = req.maskIps === true ? scrubIpText(rawVal) : rawVal;
           const cSel = Number(r.c_sel || 0);
           const cBase = Number(r.c_base || 0);
-          const prev = merged.get(val);
-          if (prev) {
-            prev.cSel += cSel;
-            prev.cBase += cBase;
-          } else {
-            merged.set(val, { cSel, cBase });
+          const tokens = isCsvSplit
+            ? rawVal.split(",").map((part) => part.trim()).filter(Boolean)
+            : [req.maskIps === true ? scrubIpText(rawVal) : rawVal];
+          for (const val of tokens) {
+            const prev = merged.get(val);
+            if (prev) {
+              prev.cSel += cSel;
+              prev.cBase += cBase;
+            } else {
+              merged.set(val, { cSel, cBase });
+            }
           }
         }
       } catch (e) {

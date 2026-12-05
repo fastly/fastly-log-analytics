@@ -57,8 +57,16 @@ def test_edge_data_mapping_is_derived_from_catalog() -> None:
 
 def test_materialized_cf_keys_match_clickhouse_schema() -> None:
     sql_text = (ROOT / "backend" / "high_scale" / "sql" / "request_schema.sql").read_text(encoding="utf-8")
-    schema_keys = set(re.findall(r"ADD COLUMN IF NOT EXISTS `_cf_([A-Za-z0-9_]+)`", sql_text))
-    assert ch_client._MATERIALIZED_CF_KEYS == schema_keys
+    schema_types = {
+        name: col_type.strip()
+        for name, col_type in re.findall(
+            r"ADD COLUMN IF NOT EXISTS `_cf_([A-Za-z0-9_]+)`\s+(.+?)\s+MATERIALIZED\s+custom_fields\['\1'\]",
+            sql_text,
+        )
+    }
+    expected_specs = {**ch_client._SYSTEM_MATERIALIZED_CF_SPECS, **catalog.get_materialized_cf_specs()}
+    assert ch_client._MATERIALIZED_CF_KEYS == set(schema_types)
+    assert schema_types == expected_specs
 
 
 def test_high_scale_dimension_registries_derived_from_catalog() -> None:
@@ -84,6 +92,12 @@ def test_cloud_catalog_json_exports_wire_slots_summary_and_sketches() -> None:
     assert logged_slots == list(range(len(logged_slots)))
     assert cloud_cat["summary_fields"] == catalog.get_cloud_summary_fields()
     assert cloud_cat["ip_sketch_fields"] == catalog.get_cloud_ip_sketch_fields()
+    enum_field_tables, enum_encodings = catalog.get_vcl_enum_encoding_tables()
+    assert cloud_cat["enum_field_tables"] == enum_field_tables
+    assert cloud_cat["enum_encodings"] == enum_encodings
+    from backend.provision.session_scoring.orchestrate import _SCORING_CUSTOM_FIELDS
+
+    assert cloud_cat["scoring_fields"] == [{**cf, "duckdb_type": cf["sql_type"]} for cf in _SCORING_CUSTOM_FIELDS]
 
 
 def test_catalog_artifacts_generator_check_passes() -> None:
@@ -111,3 +125,150 @@ def test_catalog_groups_and_duckdb_types_exclude_virtual_and_internal() -> None:
         if entry.get("group") in ("METRICS", "VIRTUAL", "INTERNAL")
     }
     assert non_table_ids.isdisjoint(duckdb_types.keys())
+
+
+SHIPPED_MAX_WIRE_SLOT = 76
+
+
+def test_legacy_shipped_wire_slots_guards_tail_after_76() -> None:
+    max_slot = max(int(f["wire_slot"]) for f in catalog.LOG_FIELD_CATALOG if f["vcl"] is not None)
+    convert_rs = (ROOT / "compute" / "cloud" / "src" / "ingest" / "convert.rs").read_text(encoding="utf-8")
+    m = re.search(r"const LEGACY_SHIPPED_WIRE_SLOTS:\s*&\[usize\]\s*=\s*&\[([^\]]+)\]", convert_rs)
+    assert m is not None
+    legacy_slots = [int(x.strip()) for x in m.group(1).split(",") if x.strip()]
+    assert legacy_slots == sorted(set(legacy_slots))
+    assert {56, 73, 76} <= set(legacy_slots)
+    assert max(legacy_slots) <= max_slot
+    if max_slot > SHIPPED_MAX_WIRE_SLOT:
+        assert max_slot in legacy_slots, (
+            f"New shipped logged slot {max_slot} > {SHIPPED_MAX_WIRE_SLOT} requires adding {max_slot} to LEGACY_SHIPPED_WIRE_SLOTS"
+        )
+
+
+def test_request_log_schema_ends_with_custom_fields_and_matches_types() -> None:
+    contract = json.loads((ROOT / "catalog_data" / "request_log_schema.json").read_text(encoding="utf-8"))
+    shared = contract["shared"]
+    assert shared[-1]["name"] == "custom_fields"
+    shared_by_name = {col["name"]: col["type"] for col in shared}
+    cloud_by_name = {col["name"]: col["type"] for col in contract["extensions"]["cloud"]}
+    for entry in catalog.LOG_FIELD_CATALOG:
+        if entry["vcl"] is None:
+            continue
+        fid = str(entry["id"])
+        schema_type = shared_by_name.get(fid) or cloud_by_name.get(fid)
+        expected_type = "TIMESTAMPTZ" if fid == "timestamp" else catalog._sql_type_to_duckdb(entry)
+        assert schema_type == expected_type, f"Type mismatch for {fid}: {schema_type} vs {expected_type}"
+
+
+def test_generator_fixtures_check_passes() -> None:
+    import subprocess
+    import sys
+
+    proc = subprocess.run(
+        [sys.executable, str(ROOT / "compute" / "cloud" / "tools" / "generator_fixtures.py"), "--check"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+
+
+def test_high_scale_derived_sets_and_pii_parity() -> None:
+    from backend.core import share_db
+    from backend.high_scale import pipe_compiler
+    from backend.models.analytics.security import SecurityAggregatesResponse
+    from backend.repositories.utils.response_shaping import domains
+
+    assert hs_common._BOOLEAN_DIMENSIONS == catalog.get_boolean_field_ids()
+    assert hs_common._BOOLEAN == catalog.get_boolean_field_ids()
+    assert hs_common._ROUNDED_INT_DIMENSIONS == catalog.get_rounded_int_field_ids()
+    assert hs_common._ROUNDED == catalog.get_rounded_int_field_ids()
+    assert hs_common._INT_CARD_FIELDS == catalog.get_int_card_field_ids()
+    assert hs_common._VIRTUAL_CSV_COLUMNS == catalog.get_virtual_csv_columns()
+    assert hs_common._VCL_ENUM_DECODE_MAP == catalog.get_vcl_enum_decode_map()
+    assert (
+        catalog.get_numeric_query_columns() | {"metric_value", "error_line", "error_col"}
+    ) == pipe_compiler._NUMERIC_PIPE_COLUMNS
+
+    assert catalog.get_catalog_pii_field_ids("ip") <= share_db.PII_IP_KEYS
+    assert catalog.get_catalog_pii_field_ids("session") <= share_db.PII_SESSION_KEYS
+    assert catalog.get_catalog_pii_field_ids("ip") <= catalog.get_ip_pii_fields()
+    assert catalog.get_catalog_pii_field_ids("session") <= catalog.get_session_pii_fields()
+
+    default_secs = {name for name, _ in domains.SECURITY_SECTION_DEFAULTS}
+    assert default_secs <= set(SecurityAggregatesResponse.model_fields)
+    assert set(domains.SECURITY_EMPTY_CORE_SECTIONS) <= default_secs
+
+
+def test_system_feature_fields_in_request_log_schema() -> None:
+    import json
+
+    req_schema = json.loads((ROOT / "catalog_data" / "request_log_schema.json").read_text(encoding="utf-8"))
+    by_name = {col["name"]: col for col in req_schema["shared"]}
+    for cf in catalog.get_system_feature_custom_fields():
+        name = cf["name"]
+        assert name in by_name, f"System feature field {name!r} missing from catalog_data/request_log_schema.json"
+        expected = catalog._sql_type_to_duckdb(cf)
+        actual = by_name[name]["type"]
+        if name in {"edge_score_l1", "edge_score_l2"}:
+            assert actual in {"BIGINT", "DOUBLE"}
+        else:
+            assert actual == expected, f"Type mismatch for {name!r} in request_log_schema.json"
+
+
+def test_security_breakdown_specs_match_cloud_engine() -> None:
+    from typing import get_args
+
+    from backend.high_scale.security import SECURITY_BREAKDOWN_SPECS
+    from backend.models.analytics.security import SecurityAggregatesResponse, SecuritySectionName
+
+    shared_ts = (ROOT / "frontend" / "lib" / "cloud-engine" / "security-breakdowns.ts").read_text(encoding="utf-8")
+    security_ts = (ROOT / "frontend" / "lib" / "cloud-engine" / "security.ts").read_text(encoding="utf-8")
+    bots_cfg_ts = (ROOT / "frontend" / "app" / "security" / "_sections" / "botsSectionConfig.tsx").read_text(
+        encoding="utf-8"
+    )
+    assert "SECURITY_SHARED_BREAKDOWN_SPECS" in security_ts
+    assert "toCloudBreakdownSpec" in security_ts
+    assert "Object.fromEntries" in security_ts
+
+    block = re.search(r"SECURITY_SHARED_BREAKDOWN_SPECS\s*=\s*\{(.*?)\n\}\s*as const", shared_ts, re.S)
+    assert block is not None, "SECURITY_SHARED_BREAKDOWN_SPECS not found in security-breakdowns.ts"
+    ts_keys = set(re.findall(r"^\s{2}([a-z_][a-z0-9_]*):\s*\{", block.group(1), re.M))
+    assert set(SECURITY_BREAKDOWN_SPECS) == ts_keys
+    assert set(SECURITY_BREAKDOWN_SPECS) <= set(SecurityAggregatesResponse.model_fields)
+    assert set(SECURITY_BREAKDOWN_SPECS) <= set(get_args(SecuritySectionName))
+
+    opt_in_cards_m = re.search(r"OPT_IN_UI_METADATA:[^=]*=\s*\{(.*?)\n\}", bots_cfg_ts, re.S)
+    assert opt_in_cards_m is not None, "OPT_IN_UI_METADATA not found in botsSectionConfig.tsx"
+    card_sections = set(re.findall(r"^\s{2}([a-z_][a-z0-9_]*):\s*\{", opt_in_cards_m.group(1), re.M))
+
+    for section, spec in SECURITY_BREAKDOWN_SPECS.items():
+        entry_m = re.search(rf"^\s{{2}}{re.escape(section)}:\s*\{{(.*?)\n\s{{2}}\}}", block.group(1), re.S | re.M)
+        assert entry_m is not None
+        body = entry_m.group(1)
+        assert f"field: '{spec.cf_key}'" in body
+        assert f"keyField: '{spec.key_alias}'" in body
+        assert f"limit: {spec.limit}" in body
+        assert f"includeUniqIp: {'true' if spec.include_uniq_ip else 'false'}" in body
+        assert f"includeSharePct: {'true' if spec.include_share_pct else 'false'}" in body
+        assert f"tieBreakAsc: {'true' if spec.tie_break_asc else 'false'}" in body
+        if "optInField:" in body:
+            assert section in card_sections
+
+
+def test_cmcd_json_matches_python_cmcd_fields() -> None:
+    import json
+
+    from backend.provision.cmcd_fields import _CMCD_CUSTOM_FIELDS
+
+    cmcd_json = json.loads((ROOT / "compute" / "cloud" / "src" / "logging" / "cmcd.json").read_text(encoding="utf-8"))
+    by_name = {f["name"]: f for f in cmcd_json["fields"]}
+    assert [f["name"] for f in cmcd_json["fields"]] == [f["name"] for f in _CMCD_CUSTOM_FIELDS]
+    for field in _CMCD_CUSTOM_FIELDS:
+        item = by_name[field["name"]]
+        assert item["vcl_log_expression"] == field["vcl_log_expression"]
+        assert item["collection_stage"] == field["collection_stage"]
+        assert item["duckdb_type"] == field["sql_type"]
+        assert item["value_type"] == field["value_type"]
+        assert item["bytes_estimate"] == field["bytes_estimate"]
+        assert item["enabled"] == field["enabled"]

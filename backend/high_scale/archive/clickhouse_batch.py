@@ -98,35 +98,93 @@ def install_clickhouse_schema(client: HttpClickHouseClient | None = None) -> Non
                             pass
                     logging.getLogger(__name__).warning("Failed to install schema %s: %s", filename, e)
     try:
-        part_rows = (
+        from backend.core.catalog import get_materialized_cf_specs
+        from backend.core.clickhouse.client import _MATERIALIZED_CF_KEYS, _SYSTEM_MATERIALIZED_CF_SPECS
+
+        cf_specs = {**_SYSTEM_MATERIALIZED_CF_SPECS, **get_materialized_cf_specs()}
+        existing_cf_rows = (
             client.execute(
-                "SELECT countIf(active) AS active_parts, "
-                "countIf(active AND name IN ("
-                "SELECT part_name FROM system.parts_columns "
-                "WHERE database = currentDatabase() AND table = 'request_facts' "
-                "AND column = '_cf_sample_prob' AND active = 1"
-                ")) AS with_col, "
-                "(SELECT count() FROM system.mutations "
-                "WHERE database = currentDatabase() AND table = 'request_facts' "
-                "AND is_done = 0 AND command LIKE '%_cf_sample_prob%') AS pending_muts "
+                "SELECT name FROM system.columns "
+                "WHERE database = currentDatabase() AND table = 'request_facts' AND name LIKE '\\_cf\\_%'"
+            )
+            or []
+        )
+        existing_cf_cols = {str(r["name"]) for r in existing_cf_rows if isinstance(r, dict) and r.get("name")}
+        if existing_cf_cols:
+            for key, col_type in sorted(cf_specs.items()):
+                col_name = f"_cf_{key}"
+                if col_name not in existing_cf_cols:
+                    try:
+                        client.execute(
+                            f"ALTER TABLE request_facts ADD COLUMN IF NOT EXISTS `{col_name}` {col_type} "
+                            f"MATERIALIZED custom_fields['{key}']"
+                        )
+                    except Exception as exc:
+                        logging.getLogger(__name__).warning("Failed to add %s: %s", col_name, exc)
+
+        active_rows = (
+            client.execute(
+                "SELECT count() AS active_parts "
                 "FROM system.parts "
                 "WHERE database = currentDatabase() AND table = 'request_facts' AND active = 1"
             )
             or []
         )
-        if part_rows and isinstance(part_rows, list) and isinstance(part_rows[0], dict):
+        active_parts = (
+            int(active_rows[0].get("active_parts") or 0) if active_rows and isinstance(active_rows[0], dict) else 0
+        )
+        mut_rows = (
+            client.execute(
+                "SELECT command FROM system.mutations "
+                "WHERE database = currentDatabase() AND table = 'request_facts' AND is_done = 0"
+            )
+            or []
+        )
+        mutating_cols: set[str] = set()
+        for mr in mut_rows:
+            if isinstance(mr, dict):
+                cmd = str(mr.get("command") or "")
+                mutating_cols.update(re.findall(r"\b_cf_[A-Za-z0-9_]+\b", cmd))
+        part_rows = (
+            client.execute(
+                "SELECT column, count() AS with_col "
+                "FROM system.parts_columns "
+                "WHERE database = currentDatabase() AND table = 'request_facts' "
+                "AND active = 1 AND column LIKE '_cf_%' "
+                "GROUP BY column"
+            )
+            or []
+        )
+        if not active_parts and part_rows and isinstance(part_rows[0], dict) and "active_parts" in part_rows[0]:
             active_parts = int(part_rows[0].get("active_parts") or 0)
-            with_col = int(part_rows[0].get("with_col") or 0)
-            pending_muts = int(part_rows[0].get("pending_muts") or 0)
-            if active_parts > 0 and with_col < active_parts and pending_muts == 0:
-                try:
-                    client.execute(
-                        "ALTER TABLE request_facts MATERIALIZE COLUMN _cf_sample_prob SETTINGS mutations_sync=0"
-                    )
-                except Exception as exc:
-                    logging.getLogger(__name__).warning("Failed to materialize _cf_sample_prob: %s", exc)
+        if active_parts > 0:
+            if part_rows and any(isinstance(r, dict) and not r.get("column") and "with_col" in r for r in part_rows):
+                with_col = int(part_rows[0].get("with_col") or 0)
+                pending_muts = int(part_rows[0].get("pending_muts") or 0)
+                if with_col < active_parts and pending_muts == 0:
+                    try:
+                        client.execute(
+                            "ALTER TABLE request_facts MATERIALIZE COLUMN _cf_sample_prob SETTINGS mutations_sync=0"
+                        )
+                    except Exception as exc:
+                        logging.getLogger(__name__).warning("Failed to materialize _cf_sample_prob: %s", exc)
+            else:
+                col_counts = {
+                    str(r["column"]): int(r.get("with_col") or 0)
+                    for r in part_rows
+                    if isinstance(r, dict) and r.get("column")
+                }
+                for key in sorted(_MATERIALIZED_CF_KEYS):
+                    col_name = f"_cf_{key}"
+                    if col_counts.get(col_name, 0) < active_parts and col_name not in mutating_cols:
+                        try:
+                            client.execute(
+                                f"ALTER TABLE request_facts MATERIALIZE COLUMN {col_name} SETTINGS mutations_sync=0"
+                            )
+                        except Exception as exc:
+                            logging.getLogger(__name__).warning("Failed to materialize %s: %s", col_name, exc)
     except Exception as exc:
-        logging.getLogger(__name__).warning("Failed to inspect request_facts _cf_sample_prob parts: %s", exc)
+        logging.getLogger(__name__).warning("Failed to inspect request_facts materialized _cf_* parts: %s", exc)
 
 
 _MAX_CACHED_BATCH_LOCKS = 1024
@@ -453,6 +511,8 @@ _DOMAIN_COLUMNS = {
         "client_id",
         "request_event_id",
         "req_id",
+        "edge_sid",
+        "trace_id",
         "metric_name",
         "metric_value",
         "metric_rating",
@@ -465,6 +525,8 @@ _DOMAIN_COLUMNS = {
         "client_id",
         "request_event_id",
         "req_id",
+        "edge_sid",
+        "trace_id",
         "error_message",
         "error_file",
         "pathname",
@@ -754,6 +816,8 @@ def _rows_for_domain(batch: HighScaleBatch, batch_uuid: str) -> list[tuple[Any, 
             req_id = row.get("request_event_id")
             req_uuid = None if req_id is None else _event_uuid(req_id, field="event_id")
             receipt_id = "" if row.get("req_id") is None else _required_string(row, "req_id")
+            edge_sid = _text(row.get("edge_sid")) or None
+            trace_id = _text(row.get("trace_id")) or None
             client_id = _required_string(row, "client_id", default="")
             if batch.domain == "rum_vitals":
                 val = row.get("metric_value")
@@ -773,7 +837,7 @@ def _rows_for_domain(batch: HighScaleBatch, batch_uuid: str) -> list[tuple[Any, 
                     _required_string(row, "pathname", default=""),
                     *_rum_environment_values(row, with_error_position=True),
                 )
-            rows.append((*common, client_id, req_uuid, receipt_id, *tail))
+            rows.append((*common, client_id, req_uuid, receipt_id, edge_sid, trace_id, *tail))
         elif batch.domain == "cmcd":
             request_event_id = row.get("request_event_id")
             if not isinstance(request_event_id, str) or not request_event_id:

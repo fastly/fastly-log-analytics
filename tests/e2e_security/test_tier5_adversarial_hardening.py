@@ -158,7 +158,7 @@ def test_t5_c02_c03_b10_cloud_scoring_managed_field_8br_schema_and_matrix_versio
     assert res["empty_validate"]["valid"] is False
     assert any("Missing required field: 'duckdb_type'" in e for e in res["empty_validate"]["errors"])
 
-    assert res["hash0"] == "4eacb6bf1fbef80d"
+    assert res["hash0"] == "1f855cfbe3992886"
     arrow_by_name = {f["name"]: f for f in res["arrow_fields"]}
     assert len(arrow_by_name) == 9
     int_cols = [n for n, f in arrow_by_name.items() if f["present"] and f["dtype"] == "Int64"]
@@ -178,8 +178,8 @@ def test_t5_c02_c03_b10_cloud_scoring_managed_field_8br_schema_and_matrix_versio
 
     assert res["patch_both_status"] == 200
     assert res["patch_sql_only_status"] == 200
-    assert res["hash_with_duckdb"] == "4eacb6bf1fbef80d"
-    assert res["hash_sql_only"] == "4eacb6bf1fbef80d"
+    assert res["hash_with_duckdb"] == "1f855cfbe3992886"
+    assert res["hash_sql_only"] == "1f855cfbe3992886"
     assert res["drop_committed_status"] == 409
     assert res["drop_committed_error"] == "committed_field_locked"
 
@@ -5896,9 +5896,13 @@ const networkTrustTs = fs.readFileSync('frontend/lib/networkTrust.ts', 'utf8');
 if (!exportCsv.includes('sanitizeCsvCell') || !exportCsv.includes('FORMULA_TRIGGER_RE')) {
   throw new Error('exportCsv missing formula neutralization');
 }
-const m = proxyTs.match(/ANALYST_BLOCKED_PREFIXES\\s*=\\s*\\[([^\\]]+)\\]/);
-if (!m || !m[1].includes("'/logs'") || m[1].includes("'/query'")) {
-  throw new Error('ANALYST_BLOCKED_PREFIXES mismatch: ' + (m ? m[1] : 'missing'));
+const routesGenTs = fs.readFileSync('frontend/lib/generated/routes.generated.ts', 'utf8');
+if (!proxyTs.includes('HIGH_SCALE_ANALYST_BLOCKED_PREFIXES as ANALYST_BLOCKED_PREFIXES')) {
+  throw new Error('proxy.ts missing HIGH_SCALE_ANALYST_BLOCKED_PREFIXES import');
+}
+const m = routesGenTs.match(/HIGH_SCALE_ANALYST_BLOCKED_PREFIXES\\s*=\\s*\\[([^\\]]+)\\]/);
+if (!m || !m[1].includes('"/logs"') || m[1].includes('"/query"')) {
+  throw new Error('HIGH_SCALE_ANALYST_BLOCKED_PREFIXES mismatch: ' + (m ? m[1] : 'missing'));
 }
 if (!adminWire.includes('plainNumRe') || !adminWire.includes('leadingCtrlOrSpaceRe')) {
   throw new Error('admin-wire missing formula neutralization');

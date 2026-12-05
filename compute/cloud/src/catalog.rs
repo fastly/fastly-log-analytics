@@ -5,6 +5,50 @@ use std::sync::OnceLock;
 pub const LOG_LINE_MAX_BYTES: i64 = 16_384;
 pub const LOG_FORMAT_MAX_BYTES: usize = 12_288;
 
+pub fn is_cloud_system_column(name: &str) -> bool {
+    name == "fastly_req_id"
+        || ["cmcd_", "edge_", "rum_", "lt_"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+}
+
+pub fn is_valid_fos_region(region: &str) -> bool {
+    if let Some(map) = data()["fos_regions"].as_object() {
+        return map.contains_key(region);
+    }
+    crate::admin::REGIONS.contains(&region)
+}
+
+pub fn fos_regions() -> Vec<String> {
+    if let Some(map) = data()["fos_regions"].as_object() {
+        let regions: BTreeSet<String> = map.keys().cloned().collect();
+        if !regions.is_empty() {
+            return regions.into_iter().collect();
+        }
+    }
+    crate::admin::REGIONS
+        .iter()
+        .map(|&r| r.to_owned())
+        .collect()
+}
+
+pub fn loggable_group_ids() -> Vec<&'static str> {
+    let groups: Vec<&'static str> = data()["groups"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|g| g["id"].as_str())
+        .filter(|id| !matches!(*id, "METRICS" | "VIRTUAL" | "INTERNAL"))
+        .collect();
+    if groups.is_empty() {
+        vec![
+            "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M",
+        ]
+    } else {
+        groups
+    }
+}
+
 pub fn data() -> &'static Value {
     static DATA: OnceLock<Value> = OnceLock::new();
     DATA.get_or_init(|| {
@@ -291,7 +335,7 @@ pub fn validate_custom_field(field: &Value, existing_names: &[String]) -> Vec<St
     if name.starts_with("rum_")
         || crate::logging::rum::RUM_FIELD_NAMES.contains(&name)
         || name.starts_with("edge_")
-        || crate::admin::scoring::SCORING_FIELD_NAMES.contains(&name)
+        || crate::admin::scoring::scoring_field_names().contains(&name)
     {
         errors.push(format!(
             "Custom field '{name}' conflicts with a system-managed field"
@@ -317,7 +361,7 @@ pub fn validate_custom_field(field: &Value, existing_names: &[String]) -> Vec<St
         .is_some_and(|v| v.iter().any(|v| v == name))
     {
         errors.push(format!(
-            "'{name}' is a DuckDB/SQL reserved word and cannot be used as a field name"
+            "'{name}' is a SQL reserved word and cannot be used as a field name"
         ));
     }
     if data()["fields"]
@@ -425,11 +469,7 @@ pub fn dashboard_cards(log_fields: &Value) -> Value {
         .into_iter()
         .filter(|column| {
             let name = column.name.as_str();
-            !column.slot_only
-                && name != "fastly_req_id"
-                && !["cmcd_", "edge_", "rum_", "lt_"]
-                    .iter()
-                    .any(|prefix| name.starts_with(prefix))
+            !column.slot_only && !is_cloud_system_column(name)
         })
         .filter_map(|column| {
             let field = fields.iter().find(|f| f["name"] == column.name.as_str())?;

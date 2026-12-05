@@ -8,6 +8,7 @@ import { AnalyticsCard, type AnalyticsCardError } from '@/components/AnalyticsCa
 import { ColumnVisibilityDropdown, DataTable, FilterValueCell } from '@/components/DataTable'
 import { approxMark, boundMark, type NetworkRollupMeta } from '@/components/network/rollupLabels'
 import { useActiveLogFields, useFieldLabel } from '@/hooks/useBootstrap'
+import { useColumnVisibility } from '@/hooks/useSSE'
 import { formatCountMaybe } from '@/lib/utils'
 
 const METRIC_COLUMN_LABELS: Record<string, string> = {
@@ -81,6 +82,15 @@ export function createDimensionBreakdownColumns<
   return cols
 }
 
+export function defaultBreakdownColumnIds(spec: DimensionBreakdownSpec): string[] {
+  return [
+    spec.keyField,
+    ...(spec.includeUniqIp !== false ? ['ip_count'] : []),
+    'request_count',
+    ...(spec.includeSharePct ? ['share_pct'] : []),
+  ]
+}
+
 export interface DimensionBreakdownCardProps<
   TRow extends { ip_count?: number | null; request_count?: number | null; share_pct?: number | null },
 > {
@@ -97,7 +107,7 @@ export interface DimensionBreakdownCardProps<
   emptyMessage: string
   inactiveEmptyMessage?: string
   rollup?: NetworkRollupMeta
-  columnIds: readonly string[]
+  columnIds?: readonly string[]
   visibility?: ColumnVisibilityState
   onVisibilityStateChange?: Dispatch<SetStateAction<ColumnVisibilityState>>
   onColumnVisibilityToggle?: (id: string, visible: boolean) => void
@@ -105,6 +115,7 @@ export interface DimensionBreakdownCardProps<
   visibleOverride?: boolean
   requiredAnyFieldIds?: readonly string[]
   banner?: React.ReactNode
+  wrapperClassName?: string
   cardClassName?: string
   tableContainerClassName?: string
 }
@@ -126,27 +137,36 @@ export function DimensionBreakdownCard<
   inactiveEmptyMessage,
   rollup,
   columnIds,
-  visibility = {},
+  visibility: controlledVisibility,
   onVisibilityStateChange,
   onColumnVisibilityToggle,
   optInFieldId,
   visibleOverride,
   requiredAnyFieldIds,
   banner,
+  wrapperClassName,
   cardClassName = 'h-[360px] [contain-intrinsic-size:360px] [content-visibility:auto]',
   tableContainerClassName = 'max-h-[240px]',
 }: DimensionBreakdownCardProps<TRow>) {
   const { ready: activeFieldsReady, isFieldActive } = useActiveLogFields()
   const getFieldLabel = useFieldLabel()
+  const [internalVis, setInternalVis, onInternalVisChange] = useColumnVisibility()
+  const visibility = controlledVisibility ?? internalVis
+  const handleVisibilityStateChange = onVisibilityStateChange ?? setInternalVis
+  const handleColumnVisibilityToggle = onColumnVisibilityToggle ?? onInternalVisChange
+  const resolvedColumnIds = React.useMemo(
+    () => columnIds ?? defaultBreakdownColumnIds(spec),
+    [columnIds, spec],
+  )
 
   const columns = React.useMemo(() => createDimensionBreakdownColumns<TRow>(spec, rollup), [spec, rollup])
   const labeledColumns = React.useMemo(
     () =>
-      columnIds.map((id) => ({
+      resolvedColumnIds.map((id) => ({
         id,
         label: METRIC_COLUMN_LABELS[id] ?? (id === spec.keyField ? spec.keyHeader : getFieldLabel(id)),
       })),
-    [columnIds, getFieldLabel, spec.keyField, spec.keyHeader],
+    [resolvedColumnIds, getFieldLabel, spec.keyField, spec.keyHeader],
   )
 
   if (optInFieldId) {
@@ -159,18 +179,16 @@ export function DimensionBreakdownCard<
     requiredAnyFieldIds.length === 0 ||
     requiredAnyFieldIds.some((id) => isFieldActive(id))
 
-  return (
+  const card = (
     <AnalyticsCard
       title={title}
       icon={icon}
       headerAction={
-        onColumnVisibilityToggle ? (
-          <ColumnVisibilityDropdown
-            columns={labeledColumns}
-            visibility={visibility}
-            onChange={onColumnVisibilityToggle}
-          />
-        ) : undefined
+        <ColumnVisibilityDropdown
+          columns={labeledColumns}
+          visibility={visibility}
+          onChange={handleColumnVisibilityToggle}
+        />
       }
       isLoading={isLoading}
       isFetching={isFetching}
@@ -191,8 +209,10 @@ export function DimensionBreakdownCard<
         hideToolbar
         tableContainerClassName={tableContainerClassName}
         columnVisibility={visibility}
-        onColumnVisibilityChange={onVisibilityStateChange}
+        onColumnVisibilityChange={handleVisibilityStateChange}
       />
     </AnalyticsCard>
   )
+
+  return wrapperClassName ? <div className={wrapperClassName}>{card}</div> : card
 }

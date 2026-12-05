@@ -608,12 +608,13 @@ def _validate_and_normalize_cdn_url(raw_val: Any) -> tuple[str, str]:
 
 def _validate_provision_vcl_inputs(cfg: dict[str, Any], *, strict_rum_path: bool = True) -> None:
     """Validate custom_condition, rum_custom_condition, scoring, shield/region, and custom_fields before VCL/Terraform emission."""
-    from backend.core.catalog import validate_custom_field_entry, validate_vcl_custom_condition
+    from backend.core.catalog import (
+        get_canonical_system_field_names,
+        validate_custom_field_entry,
+        validate_vcl_custom_condition,
+    )
     from backend.core.fastly.client import _assert_faro_version_safe
     from backend.core.vcl_generator import validate_quoted_literal, validate_url_exclusion_regex
-    from backend.provision.cmcd_fields import _CMCD_FIELD_NAMES
-    from backend.provision.rum_orchestrator import _RUM_FIELD_NAMES
-    from backend.provision.session_scoring.orchestrate import _SCORING_FIELD_NAMES
 
     for sid_key in ("service_id", "logging_service_id"):
         sid_val = cfg.get(sid_key)
@@ -854,7 +855,7 @@ def _validate_provision_vcl_inputs(cfg: dict[str, Any], *, strict_rum_path: bool
                         ),
                     )
 
-        system_names = set(_CMCD_FIELD_NAMES) | set(_RUM_FIELD_NAMES) | set(_SCORING_FIELD_NAMES)
+        system_names = set(get_canonical_system_field_names())
         seen_names: list[str] = []
         raw_cfs = lf.get("custom_fields")
         if raw_cfs is not None and not isinstance(raw_cfs, list):

@@ -30,6 +30,12 @@ import { buildBaseWhere, formatAsnLabel, type FilterSpec } from "./performance";
 import type { components, Expect } from "@/types/api";
 import { readJsonObjectBody, roundTo, toNum } from "./engine-utils";
 import { loadAsnNames } from "./asn-names";
+import { extractFilterFieldNames } from "./query-params";
+import {
+  SECURITY_SHARED_BREAKDOWN_SPECS,
+  type SecuritySharedBreakdownSection,
+  type SharedSecurityBreakdownSpec,
+} from "./security-breakdowns";
 import {
   accumulateChunkedBreakdownRows,
   buildChunkedBreakdownSql,
@@ -120,6 +126,7 @@ export interface SecurityAggregatesRequest {
   service_id?: string | null;
   bucket_seconds?: number | null;
   filters?: FilterSpec | null;
+  custom_filters?: FilterSpec | null;
   sections?: SecuritySectionName[] | null;
   mask_ips?: boolean;
 }
@@ -352,38 +359,35 @@ function securityIpExpr(availableColumns?: ReadonlySet<string>): string {
   return "ip";
 }
 
-export const SECURITY_DIMENSION_BREAKDOWNS: {
-  tls_fingerprints: CloudDimensionBreakdownSpec<
-    "tls_fingerprints",
-    NonNullable<SecurityAggregatesResponse["tls_fingerprints"]>[number]
+function toCloudBreakdownSpec<
+  S extends SharedSecurityBreakdownSpec["section"],
+  R = Record<string, unknown>,
+>(shared: SharedSecurityBreakdownSpec & { section: S }): CloudDimensionBreakdownSpec<S, R> {
+  return {
+    section: shared.section,
+    field: shared.field,
+    keyField: shared.keyField as keyof R & string,
+    limit: shared.limit,
+    includeUniqIp: shared.includeUniqIp,
+    includeSharePct: shared.includeSharePct,
+    tieBreakAsc: shared.tieBreakAsc,
+    ...(shared.requireAvailableColumn !== undefined ? { requireAvailableColumn: shared.requireAvailableColumn } : {}),
+    rejectOnCustomClientIp: shared.rejectOnCustomClientIp,
+  };
+}
+
+export type SecurityDimensionBreakdownMap = {
+  [S in SecuritySharedBreakdownSection]: CloudDimensionBreakdownSpec<
+    S,
+    NonNullable<SecurityAggregatesResponse[S]>[number]
   >;
-  tls_ciphers: CloudDimensionBreakdownSpec<
-    "tls_ciphers",
-    NonNullable<SecurityAggregatesResponse["tls_ciphers"]>[number]
-  >;
-} = {
-  tls_fingerprints: {
-    section: "tls_fingerprints",
-    field: "tls_ciphers_sha",
-    keyField: "fingerprint",
-    limit: 20,
-    includeUniqIp: true,
-    includeSharePct: false,
-    tieBreakAsc: false,
-    rejectOnCustomClientIp: true,
-  },
-  tls_ciphers: {
-    section: "tls_ciphers",
-    field: "tls_cipher",
-    keyField: "cipher",
-    limit: 20,
-    includeUniqIp: true,
-    includeSharePct: true,
-    tieBreakAsc: true,
-    requireAvailableColumn: true,
-    rejectOnCustomClientIp: true,
-  },
 };
+
+export const SECURITY_DIMENSION_BREAKDOWNS: SecurityDimensionBreakdownMap = Object.fromEntries(
+  (Object.values(SECURITY_SHARED_BREAKDOWN_SPECS) as readonly SharedSecurityBreakdownSpec[]).map(
+    (shared) => [shared.section, toCloudBreakdownSpec(shared)],
+  ),
+) as SecurityDimensionBreakdownMap;
 
 export function buildSecurityTlsFingerprintsSql(
   req: SecurityAggregatesRequest,
@@ -1003,16 +1007,30 @@ export function formatProxiesExportPayload(
   };
 }
 
+const BREAKDOWN_SCAN_COLUMNS = Object.values(SECURITY_DIMENSION_BREAKDOWNS).flatMap((spec) => [
+  ...(spec.includeUniqIp ? ["ip", "client_ip"] : []),
+  spec.field,
+]);
+
 /** Every request column a /api/security/aggregates section scan reads. */
 export const SECURITY_SCAN_COLUMNS = [
-  "timestamp", "ts_ms", "ip", "client_ip", "tls_ciphers_sha", "tls_cipher", "req_header_bytes", "conn_requests", "is_ipv6",
-  "p_type", "waf_sig", "ua", "asn", "rtt_min", "tcpi_min_rtt", "tcp_rtt", "tcpi_rtt", "lat", "lon", "pop",
-  "country", "city", "referer", "resp_bytes",
+  ...new Set([
+    "timestamp", "ts_ms", ...BREAKDOWN_SCAN_COLUMNS, "tls_ciphers_sha", "req_header_bytes", "conn_requests",
+    "is_ipv6", "p_type", "waf_sig", "ua", "asn", "rtt_min", "tcpi_min_rtt", "tcp_rtt", "tcpi_rtt",
+    "lat", "lon", "pop", "country", "city", "referer", "resp_bytes",
+  ]),
 ] as const;
 
+const BREAKDOWN_SECTION_COLUMNS: Partial<Record<SecuritySharedBreakdownSection, readonly string[]>> = Object.fromEntries(
+  Object.values(SECURITY_DIMENSION_BREAKDOWNS).map((spec) => [
+    spec.section,
+    [...(spec.includeUniqIp ? ["ip", "client_ip"] : []), spec.field],
+  ]),
+);
+
 const SECURITY_SECTION_COLUMNS: Record<SecuritySectionName, readonly string[]> = {
-  tls_fingerprints: ["ip", "client_ip", "tls_ciphers_sha"],
-  tls_ciphers: ["ip", "client_ip", "tls_cipher"],
+  tls_fingerprints: BREAKDOWN_SECTION_COLUMNS.tls_fingerprints ?? ["ip", "client_ip", "tls_ciphers_sha"],
+  tls_ciphers: BREAKDOWN_SECTION_COLUMNS.tls_ciphers ?? ["ip", "client_ip", "tls_cipher"],
   fingerprint_coverage: ["tls_ciphers_sha"],
   req_size_dist: ["req_header_bytes"],
   conn_reuse_dist: ["conn_requests"],
@@ -1029,14 +1047,17 @@ const SECURITY_SECTION_COLUMNS: Record<SecuritySectionName, readonly string[]> =
 };
 
 /** The columns a projected /api/security/aggregates load needs, or null when the filters can't name theirs. */
-export function securityScanColumns(filters: unknown, sections?: readonly string[] | null): string[] | null {
+export function securityScanColumns(
+  filters: unknown,
+  sections?: readonly string[] | null,
+  customFilters?: unknown,
+): string[] | null {
   const base = sections && sections.length > 0
     ? ["timestamp", "ts_ms", ...[...expandSecuritySections(sections)].flatMap((s) => SECURITY_SECTION_COLUMNS[s] ?? [])]
     : [...SECURITY_SCAN_COLUMNS];
-  if (filters == null || filters === "") return [...new Set(base)];
-  if (typeof filters !== "object" || Array.isArray(filters)) return null;
-  return [...new Set([...base, ...Object.keys(filters)
-    .filter((key) => key !== "filter_mode").map((key) => key.replace(/_\d+$/, ""))])];
+  const filterCols = extractFilterFieldNames(filters, customFilters);
+  if (filterCols === null) return null;
+  return [...new Set([...base, ...filterCols])];
 }
 
 export const THREAT_INTEL_SCAN_COLUMNS = [
@@ -1044,11 +1065,10 @@ export const THREAT_INTEL_SCAN_COLUMNS = [
 ] as const;
 
 /** The columns a projected /api/security/threat-intel load needs, or null when the filters can't name theirs. */
-export function threatIntelScanColumns(filters: unknown): string[] | null {
-  if (filters == null || filters === "") return [...THREAT_INTEL_SCAN_COLUMNS];
-  if (typeof filters !== "object" || Array.isArray(filters)) return null;
-  return [...new Set([...THREAT_INTEL_SCAN_COLUMNS, ...Object.keys(filters)
-    .filter((key) => key !== "filter_mode").map((key) => key.replace(/_\d+$/, ""))])];
+export function threatIntelScanColumns(filters: unknown, customFilters?: unknown): string[] | null {
+  const filterCols = extractFilterFieldNames(filters, customFilters);
+  if (filterCols === null) return null;
+  return [...new Set([...THREAT_INTEL_SCAN_COLUMNS, ...filterCols])];
 }
 
 const COALESCE_DIST_SECTIONS = [
@@ -1252,30 +1272,26 @@ export async function executeSecurityAggregates(
     tasks.push(runCoalescedSecurityDists(req, client, availableColumns, sections, response));
   }
 
-  if (sections.has(SECURITY_DIMENSION_BREAKDOWNS.tls_fingerprints.section)) {
-    const spec = SECURITY_DIMENSION_BREAKDOWNS.tls_fingerprints;
+  for (const spec of Object.values(SECURITY_DIMENSION_BREAKDOWNS) as readonly CloudDimensionBreakdownSpec<SecuritySectionName, unknown>[]) {
+    if (!sections.has(spec.section)) continue;
+    if (spec.requireAvailableColumn && !availableColumns.has(spec.field)) {
+      (response as Record<string, unknown>)[spec.section] = [];
+      continue;
+    }
     tasks.push(
       (async () => {
-        const { sql, params } = buildSecurityTlsFingerprintsSql(req, availableColumns);
-        const rows = await client.query(sql, params);
-        response.tls_fingerprints = shapeDimensionBreakdownRows(spec, rows);
+        const { whereSql, params } = buildBaseWhere(req, availableColumns);
+        const ipCol = securityIpExpr(availableColumns);
+        const { sql, params: sqlParams } = buildDimensionBreakdownSql(spec, {
+          whereSql,
+          params,
+          ipCol,
+          availableColumns,
+        });
+        const rows = await client.query(sql, sqlParams);
+        (response as Record<string, unknown>)[spec.section] = shapeDimensionBreakdownRows(spec, rows);
       })(),
     );
-  }
-
-  if (sections.has(SECURITY_DIMENSION_BREAKDOWNS.tls_ciphers.section)) {
-    const spec = SECURITY_DIMENSION_BREAKDOWNS.tls_ciphers;
-    if (!availableColumns.has(spec.field)) {
-      response.tls_ciphers = [];
-    } else {
-      tasks.push(
-        (async () => {
-          const { sql, params } = buildSecurityTlsCiphersSql(req, availableColumns);
-          const rows = await client.query(sql, params);
-          response.tls_ciphers = shapeDimensionBreakdownRows(spec, rows);
-        })(),
-      );
-    }
   }
 
   if (!coalesceDists && sections.has("fingerprint_coverage")) {
@@ -1904,13 +1920,9 @@ export async function executeSecurityAggregatesChunked(
     }
   });
 
-  {
-    const fpSpec = SECURITY_DIMENSION_BREAKDOWNS.tls_fingerprints;
-    const fpAcc = chunkedBreakdowns.get(fpSpec.section);
-    if (fpAcc) response.tls_fingerprints = finalizeChunkedBreakdown(fpSpec, fpAcc);
-    const cipherSpec = SECURITY_DIMENSION_BREAKDOWNS.tls_ciphers;
-    const cipherAcc = chunkedBreakdowns.get(cipherSpec.section);
-    if (cipherAcc) response.tls_ciphers = finalizeChunkedBreakdown(cipherSpec, cipherAcc);
+  for (const spec of Object.values(SECURITY_DIMENSION_BREAKDOWNS) as readonly CloudDimensionBreakdownSpec<SecuritySectionName, unknown>[]) {
+    const acc = chunkedBreakdowns.get(spec.section);
+    if (acc) (response as Record<string, unknown>)[spec.section] = finalizeChunkedBreakdown(spec, acc);
   }
   if (sections.has("fingerprint_coverage")) {
     response.fingerprint_coverage = { tls_ciphers_sha: fpTotalRows > 0 ? fpPopulated / fpTotalRows : 0.0 };
@@ -2091,6 +2103,7 @@ async function parseSecurityRequest(req: Request, url: URL): Promise<SecurityAgg
           ? Number(url.searchParams.get("bucket_seconds"))
           : 300,
     filters,
+    custom_filters: (body.custom_filters as FilterSpec | undefined) ?? null,
     sections: Array.isArray(body.sections) ? (body.sections as SecuritySectionName[]) : null,
     mask_ips: securityMaskIps(req, url, body),
   };

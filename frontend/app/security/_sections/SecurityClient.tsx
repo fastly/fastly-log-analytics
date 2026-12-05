@@ -17,7 +17,9 @@ import { ApproxBadge } from '@/app/origin/_sections/Aggregates'
 import { isCloudMode } from '@/lib/cloud-engine/mode'
 import { hasFilterValues } from '@/lib/cloud-engine/rollup-sections'
 import type { components, operations } from '@/types/api.generated'
+import { SECURITY_SSR_SECTIONS } from '@/lib/ssr/sections'
 import { BotsSection, type SecurityData, type SummaryQueryState } from './BotsSection'
+import { SECURITY_OPT_IN_BREAKDOWN_SECTIONS } from './botsSectionConfig'
 import { HeaderAnomaliesSection, NetworkSection } from './ThreatIntelSection'
 
 const ThreatIntelPanel = dynamic(
@@ -35,22 +37,8 @@ export { ThreatIntelPanel, HeaderAnomaliesSection, NetworkSection }
 const SECURITY_TABS = ['waf-activity', 'threat-intel', 'proxy-watchdog'] as const
 const securityTabParser = parseAsStringLiteral(SECURITY_TABS).withDefault('waf-activity')
 
-// MUST stay in lockstep with SECURITY_SSR_SECTIONS in lib/ssr/upstream.ts
 type SecuritySections = NonNullable<components['schemas']['SecurityAggregatesRequest']['sections']>
-const SECURITY_SECTIONS: SecuritySections = [
-  'ngwaf_verified_bots',
-  'ngwaf_verified_bots_ts',
-  'wellknown_bots',
-  'bot_efficiency',
-  'tls_fingerprints',
-  'fingerprint_coverage',
-  'req_size_dist',
-  'top_ips_header',
-  'ipv6_adoption',
-  'proxy_dist',
-  'conn_reuse_dist',
-  'proxies',
-]
+const SECURITY_SECTIONS: SecuritySections = [...SECURITY_SSR_SECTIONS, 'proxies']
 // Row-level sections, read apart so the distributions paint first: Cloud answers them from the
 // bot, header-IP and proxy summary rows when unfiltered, or from raw Parquet when summaries predate them.
 const RAW_SECTIONS: SecuritySections = ['wellknown_bots', 'bot_efficiency', 'top_ips_header', 'proxies']
@@ -90,22 +78,29 @@ function SecurityBody({
 }: SecurityBodyProps) {
   const commonTimeLayout = useTimeLayout(startTime, endTime, timezone)
   const [activeTab, setActiveTab] = useQueryState('tab', securityTabParser)
-  const [fingerprintVisibility, setFingerprintVisibility, onFingerprintVisChange] = useColumnVisibility()
-  const [cipherVisibility, setCipherVisibility, onCipherVisChange] = useColumnVisibility()
   const [topIpVisibility, setTopIpVisibility, onTopIpVisChange] = useColumnVisibility()
   const [botVisibility, setBotVisibility, onBotVisChange] = useColumnVisibility()
   const [botEfficiencyVisibility, setBotEfficiencyVisibility, onBotEfficiencyVisChange] = useColumnVisibility()
   const [ngwafBotVisibility, setNgwafBotVisibility] = useColumnVisibility()
 
   const { ready: activeFieldsReady, isFieldActive } = useActiveLogFields(activeServiceId)
-  const showTlsCiphers = activeFieldsReady && isFieldActive('tls_cipher')
+  const activeOptInSections = React.useMemo(
+    () =>
+      activeFieldsReady
+        ? SECURITY_OPT_IN_BREAKDOWN_SECTIONS.filter(({ field }) => isFieldActive(field)).map(({ section }) => section)
+        : [],
+    [activeFieldsReady, isFieldActive],
+  )
   const summarySections = React.useMemo<SecuritySections>(
-    () => (showTlsCiphers ? [...SUMMARY_SECTIONS, 'tls_ciphers'] : SUMMARY_SECTIONS),
-    [showTlsCiphers],
+    () => (activeOptInSections.length > 0 ? [...SUMMARY_SECTIONS, ...activeOptInSections] : SUMMARY_SECTIONS),
+    [activeOptInSections],
   )
   const wafActivitySections = React.useMemo<SecuritySections>(
-    () => (showTlsCiphers ? [...WAF_ACTIVITY_SECTIONS, 'tls_ciphers'] : WAF_ACTIVITY_SECTIONS),
-    [showTlsCiphers],
+    () =>
+      activeOptInSections.length > 0
+        ? [...WAF_ACTIVITY_SECTIONS, ...activeOptInSections]
+        : WAF_ACTIVITY_SECTIONS,
+    [activeOptInSections],
   )
 
   const cloudMode = isCloudMode()
@@ -145,7 +140,9 @@ function SecurityBody({
     serviceId: activeServiceId,
     filterPayload,
     range,
-    keyParts: cloudMode ? [bucketSeconds, mainSections] : [bucketSeconds, showTlsCiphers],
+    keyParts: cloudMode
+      ? [bucketSeconds, mainSections]
+      : [bucketSeconds, activeOptInSections.length > 0 ? activeOptInSections.join(',') : false],
     queryFn: ({ rangeBody, signal }) => fetchSecurity(mainSections, rangeBody, signal),
   })
 
@@ -233,13 +230,7 @@ function SecurityBody({
           botEfficiencyVisibility={botEfficiencyVisibility}
           setBotEfficiencyVisibility={setBotEfficiencyVisibility}
           onBotEfficiencyVisChange={onBotEfficiencyVisChange}
-          fingerprintVisibility={fingerprintVisibility}
-          setFingerprintVisibility={setFingerprintVisibility}
-          onFingerprintVisChange={onFingerprintVisChange}
-          showTlsCiphers={showTlsCiphers}
-          cipherVisibility={cipherVisibility}
-          setCipherVisibility={setCipherVisibility}
-          onCipherVisChange={onCipherVisChange}
+          activeOptInSections={activeOptInSections}
         />
         <HeaderAnomaliesSection
           {...qCommon}

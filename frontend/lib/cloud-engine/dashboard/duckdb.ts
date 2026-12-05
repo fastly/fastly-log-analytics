@@ -17,7 +17,10 @@ import {
 } from "./duckdb-bindings";
 
 // wasm32 caps the heap at 4 GiB; DuckDB's default (~3 GiB) would starve the tab.
-import { GENERATED_CATALOG_DUCKDB_TYPES } from "../../generated/catalogMeta.generated";
+import {
+  GENERATED_CLOUD_REQUEST_DUCKDB_TYPES,
+  GENERATED_VIRTUAL_CSV_COLUMNS,
+} from "../../generated/catalogMeta.generated";
 
 const MEMORY_LIMIT = "256MB";
 const MINUTE_MS = 60_000;
@@ -25,85 +28,10 @@ const MINUTE_MS = 60_000;
 export type DuckDBColumnType = "BIGINT" | "DOUBLE" | "BOOLEAN" | "VARCHAR";
 
 export const FIELD_DUCKDB_TYPES: Record<string, DuckDBColumnType> = {
-  ...GENERATED_CATALOG_DUCKDB_TYPES,
-  ohbytes: "BIGINT",
-  req_body_bytes: "BIGINT",
-  resp_header_bytes: "BIGINT",
-  resp_body_bytes: "BIGINT",
-  tcpi_min_rtt: "BIGINT",
-  tcpi_rtt: "BIGINT",
-  tcpi_rtt_var: "BIGINT",
-  tcpi_delivery_rate: "BIGINT",
-  tcpi_total_retrans: "BIGINT",
-  tcpi_snd_cwnd: "BIGINT",
-  cwnd: "BIGINT",
-  protocol: "VARCHAR",
+  ...GENERATED_CLOUD_REQUEST_DUCKDB_TYPES,
   is_ssl: "BOOLEAN",
-  ipv6: "BOOLEAN",
-  is_shield: "BOOLEAN",
-  h2fp: "VARCHAR",
-  ohfp: "VARCHAR",
-  waf_action: "VARCHAR",
-  waf_logged_rules: "VARCHAR",
-  waf_blocked_rules: "VARCHAR",
-  ngwaf_bot_name: "VARCHAR",
-  is_bot: "BOOLEAN",
-  verified_bot: "BOOLEAN",
-  content_type: "VARCHAR",
-  resp_header_content_type: "VARCHAR",
-  io_transform: "VARCHAR",
-  ifmt: "VARCHAR",
-  ofmt: "VARCHAR",
-  cmcd_sid: "VARCHAR",
-  cmcd_cid: "VARCHAR",
-  cmcd_br: "BIGINT",
-  cmcd_bl: "BIGINT",
-  cmcd_bs: "BOOLEAN",
-  cmcd_d: "BIGINT",
-  cmcd_dl: "BIGINT",
-  cmcd_mtp: "BIGINT",
-  cmcd_nor: "VARCHAR",
-  cmcd_nrr: "VARCHAR",
-  cmcd_ot: "VARCHAR",
-  cmcd_pr: "DOUBLE",
-  cmcd_rtp: "BIGINT",
-  cmcd_sf: "VARCHAR",
-  cmcd_st: "VARCHAR",
-  cmcd_su: "BOOLEAN",
-  cmcd_tb: "BIGINT",
-  cmcd_v: "BIGINT",
-  edge_sid: "VARCHAR",
-  edge_score: "BIGINT",
-  edge_score_l1: "DOUBLE",
-  edge_score_l2: "DOUBLE",
-  edge_score_reason: "VARCHAR",
-  edge_cookie_compliance: "VARCHAR",
-  edge_score_rtt_us: "BIGINT",
-  edge_score_exec_us: "BIGINT",
-  service_id: "VARCHAR",
-  fastly_req_id: "VARCHAR",
-  path: "VARCHAR",
   query_string: "VARCHAR",
-  cache_status: "VARCHAR",
-  resp_body_size: "BIGINT",
-  req_body_size: "BIGINT",
-  time_elapsed_usec: "BIGINT",
-  time_to_first_byte_ns: "BIGINT",
-  ttfb_ms: "DOUBLE",
-  origin_time_ms: "DOUBLE",
-  origin_Whole_ms: "DOUBLE",
-  origin_ttfb_ms: "DOUBLE",
-  origin_status: "BIGINT",
   origin_host: "VARCHAR",
-  origin_ip: "VARCHAR",
-  fastly_pop: "VARCHAR",
-  fastly_is_shield: "BOOLEAN",
-  is_edge: "BOOLEAN",
-  geo_country: "VARCHAR",
-  geo_city: "VARCHAR",
-  geo_region: "VARCHAR",
-  client_ip: "VARCHAR",
-  client_asn: "BIGINT",
   as_name: "VARCHAR",
   user_agent: "VARCHAR",
   tls_version: "VARCHAR",
@@ -131,12 +59,12 @@ export const FIELD_DUCKDB_TYPES: Record<string, DuckDBColumnType> = {
   bot_category: "VARCHAR",
   bot_verified: "BOOLEAN",
   ddos_action: "VARCHAR",
-  _bot_name: "VARCHAR",
 };
 
 const FILTERABLE_FIELDS = new Set<string>([
   ...CARD_FIELDS,
   ...Object.keys(FIELD_DUCKDB_TYPES),
+  ...Object.keys(GENERATED_VIRTUAL_CSV_COLUMNS),
 ]);
 
 export const ALL_TABLE_FIELDS = Object.keys(FIELD_DUCKDB_TYPES);
@@ -252,14 +180,26 @@ function filterTextSql(colSql: string, type: DuckDBColumnType): string {
   return `CASE WHEN isfinite(${colSql}) AND ${colSql} = trunc(${colSql}) AND abs(${colSql}) < 1e21 THEN CAST(CAST(${colSql} AS HUGEINT) AS VARCHAR) ELSE CAST(${colSql} AS VARCHAR) END`;
 }
 
-function compileMatcherSql(
+function compileTextExprMatcherSql(
+  textExpr: string,
+  colSql: string,
   field: string,
   pattern: string,
-  customTypes: CustomTypes,
+  type: DuckDBColumnType,
+  mode: DashboardFilter["mode"],
 ): string {
-  const colSql = sqlIdent(field);
-  const type = FIELD_DUCKDB_TYPES[field] ?? customTypes.get(field) ?? "VARCHAR";
-  const textExpr = filterTextSql(colSql, type);
+  if (mode === "~" || mode === "!~") {
+    return `regexp_matches(${textExpr}, ${sqlString(pattern)}, 's')`;
+  }
+  if (mode === ">" || mode === "<" || mode === ">=" || mode === "<=") {
+    if (type === "BIGINT" || type === "DOUBLE") {
+      const numeric = numericFilterValue(pattern);
+      return numeric === null
+        ? "FALSE"
+        : `${colSql} ${mode} TRY_CAST(${sqlString(String(numeric))} AS DOUBLE)`;
+    }
+    return `${textExpr} ${mode} ${sqlString(pattern)}`;
+  }
   if (!pattern.includes("*")) {
     if (field === "conn_requests" && (type === "BIGINT" || type === "DOUBLE")) {
       if (pattern === "2\u20135" || pattern === "2-5") return `${colSql} BETWEEN 2 AND 5`;
@@ -279,6 +219,31 @@ function compileMatcherSql(
   return `regexp_matches(${textExpr}, ${sqlString(regexSource)}, 's')`;
 }
 
+function compileMatcherSql(
+  field: string,
+  pattern: string,
+  customTypes: CustomTypes,
+  mode: DashboardFilter["mode"] = "include",
+): string {
+  if (Object.hasOwn(GENERATED_VIRTUAL_CSV_COLUMNS, field)) {
+    const backing = GENERATED_VIRTUAL_CSV_COLUMNS[field];
+    const backingSql = sqlIdent(backing);
+    const tokenPredicate = compileTextExprMatcherSql(
+      "trim(tok.tok)",
+      "trim(tok.tok)",
+      field,
+      pattern,
+      "VARCHAR",
+      mode,
+    );
+    return `EXISTS (SELECT 1 FROM unnest(string_split(CAST(${backingSql} AS VARCHAR), ',')) AS tok(tok) WHERE trim(tok.tok) != '' AND (${tokenPredicate}))`;
+  }
+  const colSql = sqlIdent(field);
+  const type = FIELD_DUCKDB_TYPES[field] ?? customTypes.get(field) ?? "VARCHAR";
+  const textExpr = filterTextSql(colSql, type);
+  return compileTextExprMatcherSql(textExpr, colSql, field, pattern, type, mode);
+}
+
 export function compileFiltersToSql(
   filters: readonly DashboardFilter[],
   edgeOnly = false,
@@ -294,8 +259,8 @@ export function compileFiltersToSql(
   const include = new Map<string, string[]>();
   const exclude = new Map<string, string[]>();
   for (const f of valid) {
-    const expr = compileMatcherSql(f.field, f.value, customTypes);
-    const map = f.mode === "include" ? include : exclude;
+    const expr = compileMatcherSql(f.field, f.value, customTypes, f.mode);
+    const map = f.mode === "exclude" || f.mode === "!~" ? exclude : include;
     const list = map.get(f.field) ?? [];
     list.push(expr);
     map.set(f.field, list);
@@ -311,11 +276,17 @@ export function compileFiltersToSql(
     }
   }
   for (const [field, exprs] of include) {
-    const col = sqlIdent(field);
+    const physicalField = Object.hasOwn(GENERATED_VIRTUAL_CSV_COLUMNS, field)
+      ? GENERATED_VIRTUAL_CSV_COLUMNS[field]
+      : field;
+    const col = sqlIdent(physicalField);
     clauses.push(`(${col} IS NOT NULL AND (${exprs.join(" OR ")}))`);
   }
   for (const [field, exprs] of exclude) {
-    const col = sqlIdent(field);
+    const physicalField = Object.hasOwn(GENERATED_VIRTUAL_CSV_COLUMNS, field)
+      ? GENERATED_VIRTUAL_CSV_COLUMNS[field]
+      : field;
+    const col = sqlIdent(physicalField);
     clauses.push(`(${col} IS NULL OR NOT (${exprs.join(" OR ")}))`);
   }
   return clauses.length > 0 ? clauses.join(" AND ") : "TRUE";
@@ -1748,7 +1719,13 @@ function parquetRelation(
     : tsType.includes("CHAR")
       ? `epoch_ms(TRY_CAST("timestamp" AS TIMESTAMP))::BIGINT`
       : `CAST("timestamp" AS BIGINT)`;
-  const needed = new Set(["status", "cache", "resp_bytes", "edge", ...fields]);
+  const needed = new Set([
+    "status",
+    "cache",
+    "resp_bytes",
+    "edge",
+    ...fields.map((f) => GENERATED_VIRTUAL_CSV_COLUMNS[f] ?? f),
+  ]);
   const columns = [...needed].flatMap((field) => {
     const type = FIELD_DUCKDB_TYPES[field] ?? customTypes.get(field);
     if (!type) return [];

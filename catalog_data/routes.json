@@ -43,6 +43,8 @@
     {
       "path": "/control-room",
       "friendly_name": "Control Room",
+      "readiness_scope_regex": "^api\\./api/services/[^/]+/(?:realtime-seed|control-room/(?:recent-errors|correlate))$",
+      "cloud_readiness_wait": true,
       "nav": {
         "group": "service",
         "order": 1,
@@ -60,6 +62,7 @@
     {
       "path": "/fastly-value",
       "friendly_name": "Service Summary",
+      "readiness_section": "value",
       "nav": {
         "group": "service",
         "order": 2,
@@ -169,6 +172,7 @@
     {
       "path": "/streaming",
       "friendly_name": "Streaming",
+      "readiness_section": "cmcd",
       "nav": {
         "group": "service",
         "order": 8,
@@ -187,6 +191,8 @@
     {
       "path": "/rum",
       "friendly_name": "RUM",
+      "readiness_scope_regex": "^(?:rum-analytics|api\\./api/services/[^/]+/rum/analytics)$",
+      "sweep_filter": "+device:desktop",
       "nav": {
         "group": "service",
         "order": 9,
@@ -222,6 +228,7 @@
     {
       "path": "/sessions/detail",
       "friendly_name": "Session Details",
+      "requires_query_params": true,
       "analyst_visible": true,
       "analyst_cloud_visible": true,
       "hide_filter_bar": true,
@@ -231,6 +238,7 @@
     {
       "path": "/sessions/stream",
       "friendly_name": "Stream Details",
+      "requires_query_params": true,
       "analyst_visible": true,
       "analyst_cloud_visible": true,
       "hide_filter_bar": true,
@@ -242,6 +250,7 @@
       "path": "/usage",
       "friendly_name": "Usage and Cost",
       "filter_page_label": "usage",
+      "cloud_readiness_wait": true,
       "nav": {
         "group": "service",
         "order": 11,
@@ -251,6 +260,7 @@
       "analyst_visible": false,
       "analyst_cloud_visible": true,
       "analyst_blocked_prefix": "/usage",
+      "compact_filter_bar": true,
       "plotly_prewarm": true,
       "analytics_site_route": true,
       "cloud_unauthenticated_static": true
@@ -306,6 +316,7 @@
     {
       "path": "/assets-shield",
       "friendly_name": "Assets & Shield",
+      "readiness_section": "assets",
       "analyst_visible": true,
       "analyst_cloud_visible": true,
       "cloud_rollup_prewarm": true,
@@ -336,7 +347,8 @@
       "analyst_cloud_visible": true,
       "wizard_exempt_prefix": true,
       "hide_filter_bar": true,
-      "analytics_site_route": true
+      "analytics_site_route": true,
+      "vcl_mode": "public_shell"
     },
     {
       "path": "/admin",
@@ -383,6 +395,8 @@
     {
       "path": "/admin/share",
       "friendly_name": "Dashboard Sharing",
+      "readiness_scope_regex": "^api\\./api/admin/share(?:/|$)",
+      "cloud_readiness_wait": true,
       "analyst_visible": false,
       "analyst_cloud_visible": false,
       "analytics_site_route": true
@@ -390,6 +404,8 @@
     {
       "path": "/admin/usage-log",
       "friendly_name": "Usage Log",
+      "readiness_scope_regex": "^api\\./api/admin/usage-log(?:/|$)",
+      "cloud_readiness_wait": true,
       "analyst_visible": false,
       "analyst_cloud_visible": false,
       "analytics_site_route": true
@@ -397,6 +413,8 @@
     {
       "path": "/admin/rum",
       "friendly_name": "RUM Admin",
+      "readiness_scope_regex": "^api\\./api/services/[^/]+/rum/(?:status|versions)$",
+      "cloud_readiness_wait": true,
       "analyst_visible": false,
       "analyst_cloud_visible": false,
       "analytics_site_route": true
@@ -404,6 +422,8 @@
     {
       "path": "/admin/session-scoring",
       "friendly_name": "Session Scoring",
+      "readiness_scope_regex": "^api\\./api/services/[^/]+/scoring(?:/|$)",
+      "cloud_readiness_wait": true,
       "analyst_visible": false,
       "analyst_cloud_visible": false,
       "cloud_raw_scan_prewarm": true,

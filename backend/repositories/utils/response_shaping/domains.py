@@ -5,8 +5,9 @@ from __future__ import annotations
 import math
 import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
-from typing import Any
+from typing import Any, get_args
 
+from backend.models.analytics.security import SecurityAggregatesResponse, SecuritySectionName
 from backend.repositories.utils.response_shaping.asn import (
     avg_bucket_health_score,
     build_asn_label_map,
@@ -301,29 +302,25 @@ PERF_SECTION_DEFAULTS: dict[str, Any] = {
     "waterfall": {},
 }
 
-SECURITY_EMPTY_CORE_SECTIONS: tuple[str, ...] = (
-    "tls_fingerprints",
-    "tls_ciphers",
-    "req_size_dist",
-    "ipv6_adoption",
-    "proxy_dist",
-    "conn_reuse_dist",
+_SECURITY_NON_CORE_SECTIONS: frozenset[str] = frozenset(
+    {
+        "verified_bots_ts",
+        "ngwaf_verified_bots",
+        "ngwaf_verified_bots_ts",
+        "wellknown_bots",
+        "bot_efficiency",
+        "fingerprint_coverage",
+        "top_ips_header",
+    }
 )
-
-SECURITY_SECTION_DEFAULTS: tuple[tuple[str, bool], ...] = (
-    ("verified_bots_ts", True),
-    ("ngwaf_verified_bots", True),
-    ("ngwaf_verified_bots_ts", True),
-    ("wellknown_bots", True),
-    ("bot_efficiency", True),
-    ("tls_fingerprints", True),
-    ("tls_ciphers", True),
-    ("fingerprint_coverage", False),
-    ("req_size_dist", True),
-    ("top_ips_header", True),
-    ("ipv6_adoption", True),
-    ("proxy_dist", True),
-    ("conn_reuse_dist", True),
+_VALID_SECURITY_SECTION_NAMES: frozenset[str] = frozenset(get_args(SecuritySectionName))
+SECURITY_SECTION_DEFAULTS: tuple[tuple[str, bool], ...] = tuple(
+    (name, name != "fingerprint_coverage")
+    for name in SecurityAggregatesResponse.model_fields
+    if name in _VALID_SECURITY_SECTION_NAMES
+)
+SECURITY_EMPTY_CORE_SECTIONS: tuple[str, ...] = tuple(
+    name for name, _ in SECURITY_SECTION_DEFAULTS if name not in _SECURITY_NON_CORE_SECTIONS
 )
 
 

@@ -214,6 +214,15 @@ const KNOWN_SEGMENTS: &[&str] = &[
     "origin",
     "network",
     "cost",
+    "bootstrap",
+    "ngwaf-workspaces",
+    "ngwaf-workspace",
+    "recover",
+    "delete-data",
+    "cancel",
+    "retry",
+    "limits",
+    "custom",
 ];
 
 /// Drops the query and replaces identifiers with `:id` and unrecognized segments with
@@ -223,7 +232,9 @@ pub fn normalize_path(path: &str) -> String {
     let mut out = String::new();
     let mut previous = "";
     for segment in path.split('/').filter(|segment| !segment.is_empty()) {
-        let known = KNOWN_SEGMENTS.contains(&segment) || LogKind::parse(segment).is_some();
+        let known = KNOWN_SEGMENTS.contains(&segment)
+            || crate::routes_generated::KNOWN_ROUTE_SEGMENTS.contains(&segment)
+            || LogKind::parse(segment).is_some();
         out.push('/');
         out.push_str(if ID_AFTER.contains(&previous) {
             ":id"

@@ -9,12 +9,18 @@ import {
 } from "./dashboard/client";
 import { cloudCacheIdentity } from "./cache-identity";
 import { isCloudConfigMutation } from "./mode";
+import {
+  GENERATED_IP_PII_FIELDS,
+  GENERATED_SESSION_PII_FIELDS,
+  GENERATED_VIRTUAL_CSV_COLUMNS,
+  GENERATED_VIRTUAL_FIELD_IDS,
+} from "../generated/catalogMeta.generated";
 import popLocations from "../../../catalog_data/pop_locations.json";
 
 z.config({ jitless: true });
 import { assetsScanColumns, handleAssetsRequest, queryAssetsAggregatesChunked, type AssetsQueryParams } from "./assets";
 import { assetsRollupEligible } from "./assets-rollup";
-import { bubbleupCloudChunked } from "./bubbleup";
+import { bubbleupCloudChunked, DEFAULT_BUBBLEUP_DIMS } from "./bubbleup";
 import { BOT_UA_CLASSIFY_LIMIT, classifyUserAgentCounts } from "./bots/classify";
 import { CMCD_REQUIRED_ANY_COLUMNS, cmcdScanColumns, handleCmcdRequest, queryCmcdAggregatesChunked, type CmcdQueryParams } from "./cmcd";
 import { cmcdRollupEligible } from "./cmcd-rollup";
@@ -31,7 +37,7 @@ import type { MinuteBucket } from "./dashboard/engine";
 import { currentStoreMetaEpoch } from "./dashboard/file-store";
 import { WHOLE_FALLBACK_HIGH_FANOUT_MAX_BYTES } from "./dashboard/parquet-projection";
 import { parseVcpuMsHeader } from "./dashboard/sources";
-import { customCards, type CardField, type CustomField } from "./dashboard/summaries";
+import { CARD_FIELDS, customCards, type CardField, type CustomField } from "./dashboard/summaries";
 import { defineSummarySpec } from "./dashboard/summary-projection";
 import { TDigest } from "./dashboard/tdigest";
 import {
@@ -566,7 +572,7 @@ function dashboardChartScanColumns(
   const filterCols = filtersPayloadToPredicates(
     filters as Parameters<typeof filtersPayloadToPredicates>[0],
     customFilters as Parameters<typeof filtersPayloadToPredicates>[1],
-  ).map((pred) => pred.field);
+  ).map((pred) => VIRTUAL_CSV_FIELDS[pred.field] ?? pred.field);
   return [...new Set(["timestamp", "ts_ms", ...(metricCols[m] ?? []), ...filterCols])];
 }
 
@@ -994,18 +1000,25 @@ async function loadCloudCatalog(
   const response = await fetchCloudMetadata("/api/log-fields/catalog", request.signal);
   assertAdapterEpoch(request, entryMetaEpoch);
   if (!response.ok) return response;
-  const catalog = await response.json() as components["schemas"]["LogFieldsCatalogResponse"];
+  const catalogText = response.status === 204 ? "" : await response.text();
   assertAdapterEpoch(request, entryMetaEpoch);
+  const catalog = (
+    catalogText.trim()
+      ? JSON.parse(catalogText)
+      : { fields: [], groups: [] }
+  ) as components["schemas"]["LogFieldsCatalogResponse"];
   const serviceId = new URL(request.url).searchParams.get("service_id") ??
     request.headers.get("x-service-id");
   if (!serviceId) return cloudLogFieldsCatalog(catalog);
   const services = await fetchCloudMetadata("/api/services", request.signal);
   assertAdapterEpoch(request, entryMetaEpoch);
   if (!services.ok) return services;
-  const payload = await services.json() as {
+  const servicesText = services.status === 204 ? "" : await services.text();
+  assertAdapterEpoch(request, entryMetaEpoch);
+  if (!servicesText.trim()) return cloudLogFieldsCatalog(catalog);
+  const payload = JSON.parse(servicesText) as {
     services?: Array<{ service_id: string; log_fields?: { custom_fields?: Array<Record<string, unknown>> } }>;
   };
-  assertAdapterEpoch(request, entryMetaEpoch);
   const service = payload.services?.find((item) => item.service_id === serviceId);
   if (!service) return jsonResponse({ detail: { error: "service_not_found" } }, request, undefined, 404);
   return cloudLogFieldsCatalog(catalog, service.log_fields);
@@ -1066,8 +1079,7 @@ function isReadOnlyCloudPost(path: string): boolean {
     path === "/api/mcp" ||
     /^\/api\/services\/[^/]+\/control-room\/correlate$/.test(path) ||
     /^\/api\/services\/[^/]+\/scoring\/exclude-regex\/validate$/.test(path) ||
-    /^\/api\/services\/[^/]+\/custom-fields\/validate-vcl$/.test(path) ||
-    /^\/api\/services\/[^/]+\/control-room\/correlate$/.test(path)
+    /^\/api\/services\/[^/]+\/custom-fields\/validate-vcl$/.test(path)
   );
 }
 
@@ -1080,7 +1092,7 @@ function isLocalScan(path: string, method: string): boolean {
   if (scoring) return method === "GET" && (CLOUD_SCORING_SCAN_ROUTES.has(scoring[1]) || /^sessions\/[^/]+\/events$/.test(scoring[1]));
   if (path === "/api/insight-availability") return method === "GET";
   return /^\/api\/(?:origin\/aggregates|performance(?:\/aggregates)?|security\/(?:aggregates|bundle|proxies\/export|threat-intel)|network(?:-health|-quality)|value\/summary|assets\/aggregates|cmcd\/aggregates|sessions(?:\/detail)?|query(?:\/pipe)?|insights(?:\/(?:cache-collapse-detail|patterns))?|usage\/rum-breakdown)$/.test(path) ||
-    /^\/api\/services\/[^/]+\/rum\/(?:analytics|live-events|waterfall)$/.test(path);
+    /^\/api\/services\/[^/]+\/rum\/(?:analytics|live-events)$/.test(path);
 }
 
 /**
@@ -1881,7 +1893,9 @@ function extractRowGroupFilters(params: Record<string, unknown>): RowGroupFilter
     params.filters as Parameters<typeof filtersPayloadToPredicates>[0],
     params.custom_filters as Parameters<typeof filtersPayloadToPredicates>[1],
   )) {
-    add(pred.field, pred.mode, pred.value);
+    if ((pred.mode === "include" || pred.mode === "exclude") && !Object.hasOwn(VIRTUAL_CSV_FIELDS, pred.field)) {
+      add(pred.field, pred.mode, pred.value);
+    }
   }
   const scalarMap: readonly [string, string][] = [
     ["filter_country", "country"],
@@ -1899,21 +1913,14 @@ function extractRowGroupFilters(params: Record<string, unknown>): RowGroupFilter
 
 const BUBBLEUP_SCAN_COLUMNS = [
   "ts_ms",
-  "status",
-  "cache",
-  "pop",
-  "country",
-  "asn",
-  "method",
-  "proto",
-  "host",
-  "resp_header_content_type",
-  "url",
+  ...DEFAULT_BUBBLEUP_DIMS,
   "ip",
   "edge_sid",
 ] as const;
 
-const BUBBLEUP_PII_COLUMNS = new Set(["ip", "edge_sid"]);
+const BUBBLEUP_PII_COLUMNS = new Set([...GENERATED_IP_PII_FIELDS, ...GENERATED_SESSION_PII_FIELDS]);
+const VIRTUAL_DASHBOARD_FIELDS = new Set<string>(GENERATED_VIRTUAL_FIELD_IDS);
+const VIRTUAL_CSV_FIELDS = GENERATED_VIRTUAL_CSV_COLUMNS as Readonly<Record<string, string>>;
 
 function resolveRequestMaskIpsAndRole(
   request: Request,
@@ -1948,6 +1955,7 @@ function bubbleupScanColumns(
   filters: unknown,
   customFilters?: unknown,
   maskIps = false,
+  dimensions?: unknown,
 ): string[] | null {
   if (
     filters !== undefined &&
@@ -1957,16 +1965,21 @@ function bubbleupScanColumns(
   ) {
     return null;
   }
-  const baseCols = maskIps
-    ? BUBBLEUP_SCAN_COLUMNS.filter((col) => !BUBBLEUP_PII_COLUMNS.has(col))
+  const requestedDims = Array.isArray(dimensions)
+    ? dimensions
+        .filter((d): d is string => typeof d === "string" && (d in VIRTUAL_CSV_FIELDS || !VIRTUAL_DASHBOARD_FIELDS.has(d)))
+        .map((d) => VIRTUAL_CSV_FIELDS[d] ?? (d === "client_ip" ? "ip" : d))
     : BUBBLEUP_SCAN_COLUMNS;
+  const baseCols = (maskIps
+    ? requestedDims.filter((col) => !BUBBLEUP_PII_COLUMNS.has(col) && !isPiiFilterColumn(col))
+    : requestedDims);
   const filterCols = filtersPayloadToPredicates(
     filters as Parameters<typeof filtersPayloadToPredicates>[0],
     customFilters as Parameters<typeof filtersPayloadToPredicates>[1],
   )
-    .map((pred) => pred.field)
+    .map((pred) => VIRTUAL_CSV_FIELDS[pred.field] ?? pred.field)
     .filter((field) => !maskIps || !isPiiFilterColumn(field));
-  return [...new Set([...baseCols, ...filterCols])];
+  return [...new Set(["ts_ms", ...baseCols, ...filterCols])];
 }
 
 async function prepareCloudScan(
@@ -1986,12 +1999,6 @@ async function prepareCloudScan(
   assertAdapterEpoch(request, entryMetaEpoch);
   const token = typeof params.session_token === "string" ? openSessionToken(params.session_token) : null;
   const dataset = params.dataset;
-  if (url.pathname === "/api/query/pipe" && typeof params.pipe === "string") {
-    params.sql = compilePipeToDuckDBSql(
-      params.pipe,
-      dataset === "client_vitals" || dataset === "client_errors" ? dataset : "logs",
-    );
-  }
   const rumRequestLog = url.pathname.endsWith("/rum/request-log");
   const rumWaterfall = /^\/api\/services\/[^/]+\/rum\/waterfall$/.test(url.pathname);
   const rum = !rumRequestLog && !rumWaterfall && (
@@ -2071,6 +2078,19 @@ async function prepareCloudScan(
         : /INT|FLOAT|DOUBLE|DECIMAL|REAL/i.test(String(field.sql_type)) ? "number" : "string",
     }));
   }
+  if (url.pathname === "/api/query/pipe" && typeof params.pipe === "string") {
+    const customNumericCols = new Set<string>([
+      ...customFields.filter((field) => field.type === "number").map((field) => field.id),
+      ...[...getDuckDBEngine().getCustomColumnTypes().entries()]
+        .filter(([, colType]) => colType === "BIGINT" || colType === "DOUBLE")
+        .map(([colName]) => colName),
+    ]);
+    params.sql = compilePipeToDuckDBSql(
+      params.pipe,
+      dataset === "client_vitals" || dataset === "client_errors" ? String(dataset) : "requests",
+      customNumericCols,
+    );
+  }
   // Detail and arbitrary SQL may explicitly include their upper endpoint.
   const scanEnd = token || url.pathname === "/api/query" || url.pathname === "/api/query/pipe" ? new Date(Date.parse(end) + 1).toISOString() : end;
   const insights = url.pathname === "/api/insights";
@@ -2084,13 +2104,22 @@ async function prepareCloudScan(
   const scanColumns = url.pathname === "/api/insights/patterns" ? ["url", "rid", "ts_ms", "service_id"]
     : isCacheCollapse ? [...CACHE_COLLAPSE_COLUMNS]
     : isDashboard ? dashboardChartScanColumns(params.chart_metric ?? params.metric, params.filters, params.custom_filters)
-    : bubbleup ? bubbleupScanColumns(params.filters, params.custom_filters, resolveRequestMaskIpsAndRole(request, params).maskIps)
+    : bubbleup ? bubbleupScanColumns(params.filters, params.custom_filters, resolveRequestMaskIpsAndRole(request, params).maskIps, params.dimensions)
     : network ? networkScanColumns(url.pathname, params)
     : originScan ? originScanColumns(url.pathname, params)
     : url.pathname === "/api/value/summary" ? valueScanColumns(params)
-    : url.pathname === "/api/assets/aggregates" ? assetsScanColumns(params.filters, params.sections)
-    : /^\/api\/performance(?:\/aggregates)?$/.test(url.pathname) ? performanceScanColumns(params.filters)
-    : url.pathname === "/api/sessions" ? sessionsListColumns(params.filters, params.sort_by)
+    : url.pathname === "/api/assets/aggregates"
+      ? assetsScanColumns(
+          params.filters,
+          params.sections,
+          params.custom_filters,
+          new Set([
+            ...customFields.map((f) => f.id),
+            ...getDuckDBEngine().getCustomColumnTypes().keys(),
+          ]),
+        )
+    : /^\/api\/performance(?:\/aggregates)?$/.test(url.pathname) ? performanceScanColumns(params.filters, params.custom_filters)
+    : url.pathname === "/api/sessions" ? sessionsListColumns(params.filters, params.sort_by, params.custom_filters)
     : url.pathname === "/api/sessions/detail" ? sessionsDetailColumns()
     : /^\/api\/security\/(?:aggregates|bundle|proxies\/export)$/.test(url.pathname)
       ? securityScanColumns(
@@ -2100,10 +2129,11 @@ async function prepareCloudScan(
             : Array.isArray(params.sections)
               ? params.sections.filter((s): s is string => typeof s === "string")
               : undefined,
+          params.custom_filters,
         )
-    : url.pathname === "/api/security/threat-intel" ? threatIntelScanColumns(params.filters)
+    : url.pathname === "/api/security/threat-intel" ? threatIntelScanColumns(params.filters, params.custom_filters)
     : url.pathname === "/api/cmcd/aggregates"
-      ? cmcdScanColumns(params.filters, params.sections)
+      ? cmcdScanColumns(params.filters, params.sections, params.custom_filters)
     : rumRequestLog ? [
         "timestamp", "ts_ms", "service_id", "rid", "method", "url", "host", "status", "cache",
         "pop", "country", "city", "region", "asn", "elapsed", "ttfb", "resp_bytes", "ip", "ua", "proto", "tls",
@@ -3553,9 +3583,41 @@ async function dispatchCloudRequest(
       return jsonResponse({ detail: { error: "unsupported_chart_metric" } }, request, undefined, 400);
     }
     const filters = filtersPayloadToPredicates(body.filters, body.custom_filters);
-    const customFields = customCards((body.fields ?? []).map((id) => ({
-      id, label: id, type: "string" as const,
-    })));
+    const requestedFields = body.fields ?? [];
+    const customRequestedIds = new Set(
+      requestedFields.filter(
+        (id) =>
+          !Object.hasOwn(FIELD_DUCKDB_TYPES, id) &&
+          !VIRTUAL_DASHBOARD_FIELDS.has(id) &&
+          !(CARD_FIELDS as readonly string[]).includes(id),
+      ),
+    );
+    let customFields = [] as ReturnType<typeof customCards>;
+    if (customRequestedIds.size > 0) {
+      const resolvedCatalog = await loadCloudCatalog(request, entryMetaEpoch);
+      assertAdapterEpoch(request, entryMetaEpoch);
+      if (resolvedCatalog instanceof Response) {
+        if (resolvedCatalog.status >= 400) return resolvedCatalog;
+      }
+      const catalogFields = resolvedCatalog instanceof Response ? [] : (resolvedCatalog.fields ?? []);
+      const byId = new Map(
+        catalogFields
+          .filter((f) => f.is_custom)
+          .map((f) => [f.id, f]),
+      );
+      customFields = customCards(
+        [...customRequestedIds].map((id) => {
+          const cf = byId.get(id);
+          const sqlType = String(cf?.sql_type ?? "VARCHAR");
+          const cardType: "boolean" | "number" | "string" = /BOOL/i.test(sqlType)
+            ? "boolean"
+            : /INT|FLOAT|DOUBLE|DECIMAL|REAL/i.test(sqlType)
+              ? "number"
+              : "string";
+          return { id, label: cf?.label || id, type: cardType };
+        }),
+      );
+    }
     const filterFields = await catalogCustomFields(
       request,
       new Set(
@@ -3564,10 +3626,7 @@ async function dispatchCloudRequest(
           .filter(
             (id) =>
               !Object.hasOwn(FIELD_DUCKDB_TYPES, id) &&
-              id !== "_bot_name" &&
-              id !== "_ngwaf_bot_name" &&
-              id !== "waf_sig_ind" &&
-              id !== "edge_score_reason_ind" &&
+              !VIRTUAL_DASHBOARD_FIELDS.has(id) &&
               !customFields.some((field) => field.id === id),
           ),
       ),
@@ -3952,17 +4011,26 @@ async function dispatchCloudRequest(
     const normalizedBody = hasBaseline
       ? body
       : { ...body, baseline_start_time: undefined, baseline_end_time: undefined };
+    const engineCustomTypes = getDuckDBEngine().getCustomColumnTypes();
     const chunkPlan = chunkedScans.get(request);
     if (chunkPlan) {
       const result = await bubbleupCloudChunked(
         { ...normalizedBody, maskIps },
         (onChunk) => runChunkedPlan(chunkPlan, request.signal, onChunk),
         request.signal,
+        false,
+        engineCustomTypes,
       );
       return jsonResponse(result, request);
     }
     const { bubbleupCloud } = await import("./bubbleup");
-    const result = await bubbleupCloud({ ...normalizedBody, maskIps }, executeSql, getPresentColumns, request.signal);
+    const result = await bubbleupCloud(
+      { ...normalizedBody, maskIps },
+      executeSql,
+      getPresentColumns,
+      request.signal,
+      engineCustomTypes,
+    );
     return jsonResponse(result, request);
   }
 
@@ -3998,12 +4066,6 @@ async function dispatchCloudRequest(
     const filters = filtersPayloadToPredicates(body.filters, body.custom_filters);
     const serviceId = searchParams.get("service_id") ?? request.headers.get("x-service-id") ?? undefined;
     const fieldName = (body.fields?.[0] ?? body.field ?? "url") as CardField;
-    const VIRTUAL_DASHBOARD_FIELDS = new Set([
-      "_bot_name",
-      "_ngwaf_bot_name",
-      "waf_sig_ind",
-      "edge_score_reason_ind",
-    ]);
     const customIds = new Set([fieldName, ...filters.map((filter) => filter.field)]
       .filter((id) => !Object.hasOwn(FIELD_DUCKDB_TYPES, id) && !VIRTUAL_DASHBOARD_FIELDS.has(id)));
     const customFields = await catalogCustomFields(
@@ -4019,7 +4081,9 @@ async function dispatchCloudRequest(
       return jsonResponse({ detail: "Forbidden by PII masking policy" }, request, undefined, 403);
     }
     const searchFilters = filters.filter((f) => f.field !== fieldName);
-    const workerFilters = searchFilters.filter((f) => !VIRTUAL_DASHBOARD_FIELDS.has(f.field));
+    const workerFilters = searchFilters.filter(
+      (f) => !VIRTUAL_DASHBOARD_FIELDS.has(f.field) || Object.hasOwn(VIRTUAL_CSV_FIELDS, f.field),
+    );
     const requestedLimit = body.limit ?? 50;
     const rawSearch = body.search ?? "";
     const trimmedSearch = rawSearch.trim();
@@ -4079,8 +4143,8 @@ async function dispatchCloudRequest(
       return jsonResponse({ field: fieldName, values: ngwafValues }, request);
     }
 
-    if (fieldName === "waf_sig_ind" || fieldName === "edge_score_reason_ind") {
-      const backingCol = (fieldName === "waf_sig_ind" ? "waf_sig" : "edge_score_reason") as CardField;
+    if (Object.hasOwn(VIRTUAL_CSV_FIELDS, fieldName)) {
+      const backingCol = VIRTUAL_CSV_FIELDS[fieldName] as CardField;
       assertAdapterEpoch(request, entryMetaEpoch);
       const rawItems = await searchFieldValuesInWorker(
         fromIso,
@@ -4583,7 +4647,7 @@ async function dispatchCloudRequest(
     } catch (error) {
       const sessScan = sessionScans.get(request);
       if ((!(error instanceof CloudBudgetError) && !isDuckDbOomError(error)) || !sessScan) throw error;
-      const listCols = sessionsListColumns(params.filters, params.sort_by);
+      const listCols = sessionsListColumns(params.filters, params.sort_by, params.custom_filters);
       const rgFilters = listCols ? extractRowGroupFilters(params) : [];
       const res = await handleSessionsListChunked(
         params as unknown as SessionsListRequest,
@@ -4644,9 +4708,13 @@ async function dispatchCloudRequest(
   if ((pathname === "/api/query" || pathname === "/api/query/pipe") && method === "POST") {
     const params = await parseRequestParams();
     if (pathname === "/api/query/pipe" && typeof params.pipe === "string" && !params.sql) {
+      const customNumericCols = [...getDuckDBEngine().getCustomColumnTypes().entries()]
+        .filter(([, colType]) => colType === "BIGINT" || colType === "DOUBLE")
+        .map(([colName]) => colName);
       params.sql = compilePipeToDuckDBSql(
         params.pipe,
         params.dataset === "client_vitals" || params.dataset === "client_errors" ? String(params.dataset) : "requests",
+        customNumericCols,
       );
     }
     const { maskIps, role } = resolveMaskIpsAndRole(params);

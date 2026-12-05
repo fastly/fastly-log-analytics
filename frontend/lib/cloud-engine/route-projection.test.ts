@@ -235,7 +235,9 @@ describe("Cloud route column projections", () => {
     expect(assetsScanColumns({}, ["large_uncompressed_assets"])?.toSorted()).toEqual(canonical);
     expect(assetsScanColumns({}, ["nope"])?.toSorted()).toEqual(canonical);
     expect(assetsScanColumns({}, [])?.toSorted()).toEqual(canonical);
-    expect(assetsScanColumns([{ column: "ua", operator: "=", value: "x" }])?.toSorted()).toEqual(canonical);
+    expect(assetsScanColumns([{ column: "ua", operator: "=", value: "x" }])?.toSorted()).toEqual([...ASSETS_SCAN_COLUMNS, "ua"].toSorted());
+    expect(assetsScanColumns([{ column: "cf_tenant", operator: "=", value: "x" }], undefined, undefined, ["cf_tenant"])?.toSorted()).toEqual([...ASSETS_SCAN_COLUMNS, "cf_tenant"].toSorted());
+    expect(assetsScanColumns([{ column: "unknown_non_catalog_col", operator: "=", value: "x" }])?.toSorted()).toEqual(canonical);
     expect(assetsScanColumns("host")).toBeNull();
     expect(assetsScanColumns([null])).toBeNull();
   });

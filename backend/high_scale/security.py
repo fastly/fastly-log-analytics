@@ -12,9 +12,9 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal
 
-from backend.core.catalog import PROXY_TYPE_ENCODE
 from backend.core.request_telemetry import HighScaleSections, clickhouse_source
 from backend.high_scale._common import (
+    _VCL_ENUM_DECODE_MAP,
     _bucket_case,
     is_real_clickhouse_client,
     normalize_cache_bound,
@@ -170,7 +170,7 @@ def _bucket_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return shape_security_bucket_rows(rows)
 
 
-_PROXY_TYPE_DECODE: dict[str, str] = {code: name for name, code in PROXY_TYPE_ENCODE.items()}
+_PROXY_TYPE_DECODE: dict[str, str] = _VCL_ENUM_DECODE_MAP["p_type"]
 
 
 def _normalize_proxy_type(raw: Any) -> str:
@@ -952,26 +952,33 @@ def _sec_combined_tls_ips(
     sec_base_key: str | None,
     *,
     stride: int = 1,
-    include_ciphers: bool = False,
+    breakdown_sections: tuple[str, ...] | None = None,
+    include_ciphers: bool | None = None,
 ) -> dict[str, Any]:
     pk_sample = _security_pk_sample_clause(scope, stride)
-    fp_spec = SECURITY_BREAKDOWN_SPECS["tls_fingerprints"]
-    cipher_spec = SECURITY_BREAKDOWN_SPECS["tls_ciphers"]
-    fp_sql = build_coalesced_breakdown_branch(fp_spec, pk_sample=pk_sample, include_v3_col=include_ciphers)
+    sections_to_query: tuple[str, ...]
+    if breakdown_sections is None:
+        sections_to_query = ("tls_fingerprints", "tls_ciphers") if include_ciphers else ("tls_fingerprints",)
+    else:
+        sections_to_query = breakdown_sections
+    specs = [SECURITY_BREAKDOWN_SPECS[name] for name in sections_to_query if name in SECURITY_BREAKDOWN_SPECS]
+    if not specs:
+        specs = [SECURITY_BREAKDOWN_SPECS["tls_fingerprints"]]
+    include_v3_col = any(spec.include_share_pct for spec in specs)
+    parts = [
+        build_coalesced_breakdown_branch(spec, pk_sample=pk_sample, include_v3_col=include_v3_col) for spec in specs
+    ]
     ip_sql = (
-        f"SELECT kind, k, v1, v2{', v3' if include_ciphers else ''} FROM ("
+        f"SELECT kind, k, v1, v2{', v3' if include_v3_col else ''} FROM ("
         f"SELECT 'ip' AS kind, client_ip AS k, toUInt64(max(h)) AS v1, toUInt64(0) AS v2"
-        f"{', toUInt64(0) AS v3' if include_ciphers else ''} FROM ("
+        f"{', toUInt64(0) AS v3' if include_v3_col else ''} FROM ("
         "SELECT client_ip, toUInt64OrNull(custom_fields['req_header_bytes']) AS h "
         f"FROM request_facts PREWHERE __WHERE__{pk_sample} AND client_ip != '' AND custom_fields['req_header_bytes'] != ''"
         ") WHERE h IS NOT NULL GROUP BY k ORDER BY v1 DESC LIMIT 10)"
     )
-    parts = [fp_sql, ip_sql]
-    if include_ciphers:
-        parts.append(build_coalesced_breakdown_branch(cipher_spec, pk_sample=pk_sample, include_v3_col=True))
+    parts.insert(1, ip_sql)
     sql = " UNION ALL ".join(parts)
     rows = _run(service, scope, "tls_and_ips", sql)
-    fps = shape_coalesced_breakdown_rows(fp_spec, rows, stride=stride)
     ips = [
         shape_security_top_ip_header_row(r["k"], r["v1"], mask_ips=mask_ips)
         for r in rows
@@ -979,11 +986,10 @@ def _sec_combined_tls_ips(
     ]
     ips.sort(key=lambda x: x["max_header"], reverse=True)
     bundle: dict[str, Any] = {
-        "tls_fingerprints": fps,
         "top_ips_header": ips,
     }
-    if include_ciphers:
-        bundle["tls_ciphers"] = shape_coalesced_breakdown_rows(cipher_spec, rows, stride=stride)
+    for spec in specs:
+        bundle[spec.section] = shape_coalesced_breakdown_rows(spec, rows, stride=stride)
     _populate_sec_memo_bundle(sec_base_key, bundle)
     return bundle
 
@@ -1107,11 +1113,21 @@ def security_aggregates(
                 )
             )
         )
-        fold_ciphers_in_tls_ips = (
-            use_combined_tls_ips
-            and want("tls_ciphers")
-            and (sec_base_key is None or f"{sec_base_key}:tls_ciphers" not in _security_memo.cache)
+        coalesced_breakdowns = (
+            tuple(
+                spec.section
+                for spec in SECURITY_BREAKDOWN_SPECS.values()
+                if spec.section == "tls_fingerprints"
+                or (
+                    use_combined_tls_ips
+                    and want(spec.section)
+                    and (sec_base_key is None or f"{sec_base_key}:{spec.section}" not in _security_memo.cache)
+                )
+            )
+            if use_combined_tls_ips
+            else ()
         )
+        coalesced_breakdown_set = frozenset(coalesced_breakdowns)
         span_s = (
             (scope.end - scope.start).total_seconds() if (scope.start is not None and scope.end is not None) else 0.0
         )
@@ -1130,18 +1146,21 @@ def security_aggregates(
                 "_combined_tls_ips",
                 use_combined_tls_ips,
                 lambda: _sec_combined_tls_ips(
-                    service, scope, mask_ips, sec_base_key, stride=stride, include_ciphers=fold_ciphers_in_tls_ips
+                    service,
+                    scope,
+                    mask_ips,
+                    sec_base_key,
+                    stride=stride,
+                    breakdown_sections=coalesced_breakdowns,
                 ),
             ),
-            (
-                "tls_fingerprints",
-                want("tls_fingerprints") and not use_combined_tls_ips,
-                lambda: _tls_fingerprints(service, scope),
-            ),
-            (
-                "tls_ciphers",
-                want("tls_ciphers") and not fold_ciphers_in_tls_ips,
-                lambda: _tls_ciphers(service, scope),
+            *(
+                (
+                    spec.section,
+                    want(spec.section) and spec.section not in coalesced_breakdown_set,
+                    (lambda sp=spec: _run_breakdown(service, scope, sp)),
+                )
+                for spec in SECURITY_BREAKDOWN_SPECS.values()
             ),
             (
                 "_combined_overview",

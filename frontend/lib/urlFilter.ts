@@ -214,7 +214,10 @@ export function applyUrlFiltersJsonToStore(
       for (const [rawCol, spec] of Object.entries(parsed)) {
         if (!spec || !Array.isArray(spec.values)) continue
         const col = rawCol.replace(/_\d+$/, '')
-        for (const v of spec.values) store.addFilter(col, String(v), spec.mode === 'exclude' ? 'exclude' : 'include')
+        const mode = spec.mode === 'exclude' || spec.mode === '~' || spec.mode === '!~' || spec.mode === '>' || spec.mode === '<' || spec.mode === '>=' || spec.mode === '<='
+          ? spec.mode
+          : 'include'
+        for (const v of spec.values) store.addFilter(col, String(v), mode)
       }
       return true
     }

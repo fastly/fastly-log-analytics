@@ -102,10 +102,11 @@ def test_archive_view_cte_passes_params_not_settings_and_redacts_ips(monkeypatch
     assert res["row_count"] == 1
     assert "archive_logs" in captured["sql"]
     assert "fla_cv_archive" in captured["sql"]
-    assert (
-        "REPLACE('[redacted]' AS client_ip, '[redacted]' AS ip, '[redacted]' AS oip, '[redacted]' AS raw_json)"
-        in captured["sql"]
-    )
+    from backend.high_scale.query import _ARCHIVE_MASKED_PII_COLUMNS
+
+    assert {"client_ip", "ip", "oip", "raw_json"}.issubset(set(_ARCHIVE_MASKED_PII_COLUMNS))
+    expected_replace = "REPLACE(" + ", ".join(f"'[redacted]' AS {col}" for col in _ARCHIVE_MASKED_PII_COLUMNS) + ")"
+    assert expected_replace in captured["sql"]
     assert "parseDateTime64BestEffortOrNull(timestamp, 3, 'UTC') AS event_timestamp" in captured["sql"]
     assert "parseDateTime64BestEffortOrNull(timestamp, 3, 'UTC') >= {archive_start:DateTime64(3)}" in captured["sql"]
     assert "parseDateTime64BestEffortOrNull(timestamp, 3, 'UTC') <= {archive_end:DateTime64(3)}" in captured["sql"]

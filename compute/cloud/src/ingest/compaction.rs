@@ -210,7 +210,7 @@ pub(super) fn handle_authorized_worker<R: Runtime>(
     };
     if !super::retention::safe_scope(&super::scope(&service))
         || !crate::admin::valid_bucket(&service.fos_bucket)
-        || !crate::admin::REGIONS.contains(&service.fos_region.as_str())
+        || !crate::catalog::is_valid_fos_region(service.fos_region.as_str())
         || !service.compaction.valid()
     {
         return crate::http::Response::new(400, "Invalid service").private();

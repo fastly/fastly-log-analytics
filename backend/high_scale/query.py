@@ -16,30 +16,29 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
-from urllib.parse import parse_qs, unquote_to_bytes, urlparse
+from urllib.parse import parse_qs, urlparse
 
 import orjson
 import zstandard as zstd
 
 from backend.core.catalog import (
     _CANONICAL_SYSTEM_FIELD_SPECS,
-    CONN_SPEED_ENCODE,
-    PROXY_DESC_ENCODE,
-    PROXY_TYPE_ENCODE,
+    VALID_NAME_RE,
+    get_lf_config,
+    get_system_feature_custom_fields,
 )
 from backend.core.log_fields import LOG_FIELD_CATALOG, SqlType, try_get
 from backend.core.share_db import (
-    CMCD_SESSION_ALIAS_KEYS,
-    PII_IP_KEYS,
-    PII_SESSION_KEYS,
+    CONSOLE_EXTRA_IP_PII_KEYS,
+    CONSOLE_EXTRA_SESSION_PII_KEYS,
     apply_pii_policy,
-    is_saved_view_pii_key,
+    classify_console_pii_key,
     mask_ip_or_chain,
     mask_ip_values,
     scrub_ip_text,
 )
 from backend.core.sql_validator import SAFE_IDENT_RE, SQLValidationError, validate_user_sql
-from backend.high_scale._common import _FIELD_DIMENSIONS, clickhouse_string_literal, decode_pct
+from backend.high_scale._common import _FIELD_DIMENSIONS, _VCL_ENUM_DECODE_MAP, clickhouse_string_literal, decode_pct
 from backend.high_scale._common import range_value as _range_value
 from backend.high_scale.archive import (
     ArchiveSourceObject,
@@ -264,11 +263,7 @@ def _get_request_key_action(k: str) -> int:
     return action
 
 
-_VCL_ENUM_DECODE: tuple[tuple[str, dict[str, str]], ...] = (
-    ("p_type", {code: name for name, code in PROXY_TYPE_ENCODE.items()}),
-    ("c_speed", {code: name for name, code in CONN_SPEED_ENCODE.items()}),
-    ("p_desc", {code: name for name, code in PROXY_DESC_ENCODE.items()}),
-)
+_VCL_ENUM_DECODE: tuple[tuple[str, dict[str, str]], ...] = tuple(_VCL_ENUM_DECODE_MAP.items())
 
 
 def _normalize_serving_fields(event: dict[str, Any], domain: str) -> None:
@@ -2354,6 +2349,26 @@ _REQUEST_TYPED_COLUMNS = frozenset(
         "cmcd",
     }
 )
+_REQUEST_LOG_SCHEMA_PATH = Path(__file__).resolve().parents[2] / "catalog_data" / "request_log_schema.json"
+_REQUEST_LOG_SCHEMA = json.loads(_REQUEST_LOG_SCHEMA_PATH.read_text(encoding="utf-8"))
+_REQUEST_LOG_SHARED_COLUMNS = tuple(column["name"] for column in _REQUEST_LOG_SCHEMA["shared"])
+_REQUEST_LOG_HIGH_SCALE_COLUMNS = tuple(column["name"] for column in _REQUEST_LOG_SCHEMA["extensions"]["high_scale"])
+_REQUEST_LOG_COLUMN_CONTRACT = {
+    column["name"]: column for column in _REQUEST_LOG_SCHEMA["shared"] + _REQUEST_LOG_SCHEMA["extensions"]["high_scale"]
+}
+_SCHEMA_REQUEST_FIELD_NAMES = frozenset(
+    name.lower()
+    for col in (*_REQUEST_LOG_SCHEMA["shared"], *_REQUEST_LOG_SCHEMA["extensions"].get("cloud", []))
+    for name in (col["name"], *(col.get("aliases") or []))
+    if col["name"] != "custom_fields"
+)
+_SCHEMA_BOOLEAN_FIELD_NAMES = frozenset(
+    name.lower()
+    for col in (*_REQUEST_LOG_SCHEMA["shared"], *_REQUEST_LOG_SCHEMA["extensions"].get("cloud", []))
+    if str(col.get("type") or "").upper() == "BOOLEAN"
+    for name in (col["name"], *(col.get("aliases") or []))
+)
+
 _EXTRA_DUCKDB_REQUEST_FIELDS = frozenset(
     {
         "_bot_name",
@@ -2452,6 +2467,7 @@ _REQUEST_CF_FIELDS = (
             str(f["id"]).lower() for f in LOG_FIELD_CATALOG if f.get("group") not in ("METRICS", "VIRTUAL", "INTERNAL")
         )
         | frozenset(k.lower() for k, (stg, _) in _CANONICAL_SYSTEM_FIELD_SPECS.items() if stg != "beacon")
+        | _SCHEMA_REQUEST_FIELD_NAMES
         | _EXTRA_DUCKDB_REQUEST_FIELDS
     )
     - (_REQUEST_TYPED_COLUMNS | {"timestamp", "ip"})
@@ -2461,23 +2477,32 @@ _REQUEST_CF_FIELDS = (
     )
     - {"asc", "desc", "null", "true", "false", "nulls", "first", "last"}
 )
-_REQUEST_BOOLEAN_CF_FIELDS = frozenset(
-    {
-        "edge",
-        "is_ipv6",
-        "waf",
-        "is_bot",
-        "verified_bot",
-        "bot_verified",
-        "is_ssl",
-        "ipv6",
-        "is_shield",
-        "fastly_is_shield",
-        "is_edge",
-        "cmcd_bs",
-        "cmcd_su",
-    }
-) | frozenset(str(f["id"]).lower() for f in LOG_FIELD_CATALOG if str(f.get("sql_type") or "").upper() == "BOOLEAN")
+_REQUEST_BOOLEAN_CF_FIELDS = (
+    frozenset(
+        {
+            "edge",
+            "is_ipv6",
+            "waf",
+            "is_bot",
+            "verified_bot",
+            "bot_verified",
+            "is_ssl",
+            "ipv6",
+            "is_shield",
+            "fastly_is_shield",
+            "is_edge",
+            "cmcd_bs",
+            "cmcd_su",
+        }
+    )
+    | _SCHEMA_BOOLEAN_FIELD_NAMES
+    | frozenset(
+        str(cf["name"]).lower()
+        for cf in get_system_feature_custom_fields()
+        if str(cf.get("sql_type") or "").upper() == "BOOLEAN"
+    )
+    | frozenset(str(f["id"]).lower() for f in LOG_FIELD_CATALOG if str(f.get("sql_type") or "").upper() == "BOOLEAN")
+)
 
 
 def _unquote_sql_ident(token_text: str) -> str:
@@ -2500,8 +2525,18 @@ def _reject_internal_cf_identifiers(sql: str) -> None:
             raise ValueError(f"internal column {tok!r} is not queryable in console SQL")
 
 
-def _rewrite_console_sql_with_canonicals(sql: str, *, svc_table: str, names: Mapping[str, str]) -> tuple[str, set[str]]:
+def _rewrite_console_sql_with_canonicals(
+    sql: str,
+    *,
+    svc_table: str,
+    names: Mapping[str, str],
+    extra_cf_fields: frozenset[str] = frozenset(),
+    extra_bool_cf_fields: frozenset[str] = frozenset(),
+) -> tuple[str, set[str]]:
     import secrets as _secrets
+
+    active_request_cf_fields = _REQUEST_CF_FIELDS | extra_cf_fields
+    active_request_bool_cf_fields = _REQUEST_BOOLEAN_CF_FIELDS | extra_bool_cf_fields
 
     _reject_internal_cf_identifiers(sql)
     iso_lit_re = re.compile(r"^'(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?)'$")
@@ -3991,7 +4026,7 @@ def _rewrite_console_sql_with_canonicals(sql: str, *, svc_table: str, names: Map
         has_cf_lookup = touches_request and "custom_fields[" in seg_low_check
         if has_cf_lookup:
             _bool_rules_re = tuple((re.compile(rf"\s*{pat}", re.IGNORECASE), repl) for pat, repl in _bool_rules)
-            for b_field in sorted(_REQUEST_BOOLEAN_CF_FIELDS):
+            for b_field in sorted(active_request_bool_cf_fields):
                 if f"custom_fields['{b_field}']" not in seg_low_check:
                     continue
                 cf_re = re.compile(rf"(?<![A-Za-z0-9_])custom_fields\['{re.escape(b_field)}'\]", re.IGNORECASE)
@@ -4067,7 +4102,9 @@ def _rewrite_console_sql_with_canonicals(sql: str, *, svc_table: str, names: Map
 
         if derived_str_cols and (unqualified_derived or _alias_map):
             active_derived_bool_cols = frozenset(
-                d_col for d_col in derived_str_cols if d_col in _REQUEST_BOOLEAN_CF_FIELDS or d_col in derived_bool_cols
+                d_col
+                for d_col in derived_str_cols
+                if d_col in active_request_bool_cf_fields or d_col in derived_bool_cols
             )
             if active_derived_bool_cols:
                 _dc_bool_rules_re = tuple((re.compile(rf"\s*{pat}", re.IGNORECASE), repl) for pat, repl in _bool_rules)
@@ -6556,13 +6593,13 @@ def _rewrite_console_sql_with_canonicals(sql: str, *, svc_table: str, names: Map
                     elif (
                         (col_low == "timestamp" and touches_any_fact)
                         or (col_low == "ip" and touches_request)
-                        or (col_low in _REQUEST_CF_FIELDS and touches_request)
+                        or (col_low in active_request_cf_fields and touches_request)
                     ):
                         if is_subquery:
                             auto_alias_after_idx[col_i] = col_raw
-                        if col_low in _REQUEST_CF_FIELDS and touches_request:
+                        if col_low in active_request_cf_fields and touches_request:
                             is_s = True
-                            is_b = col_low in _REQUEST_BOOLEAN_CF_FIELDS
+                            is_b = col_low in active_request_bool_cf_fields
                     elif col_low in branch_inherited_str_cf:
                         is_s = True
                         is_b = col_low in branch_inherited_bool_cf
@@ -6593,13 +6630,13 @@ def _rewrite_console_sql_with_canonicals(sql: str, *, svc_table: str, names: Map
                     elif (
                         (col_low == "timestamp" and bool(q_dom & raw_fact_domains))
                         or (col_low == "ip" and "request" in q_dom)
-                        or (col_low in _REQUEST_CF_FIELDS and "request" in q_dom)
+                        or (col_low in active_request_cf_fields and "request" in q_dom)
                     ):
                         if is_subquery:
                             auto_alias_after_idx[col_i] = col_raw
-                        if col_low in _REQUEST_CF_FIELDS and "request" in q_dom:
+                        if col_low in active_request_cf_fields and "request" in q_dom:
                             is_s = True
-                            is_b = col_low in _REQUEST_BOOLEAN_CF_FIELDS
+                            is_b = col_low in active_request_bool_cf_fields
                     elif col_low in q_sch.str_cols:
                         is_s = True
                         is_b = col_low in q_sch.bool_cols
@@ -6641,9 +6678,9 @@ def _rewrite_console_sql_with_canonicals(sql: str, *, svc_table: str, names: Map
                         is_b = False
                         if len(expr_i) == 1 and processed[expr_i[0]][0] == "IDENT":
                             e_low = processed[expr_i[0]][1].lower()
-                            if e_low in _REQUEST_CF_FIELDS and touches_request:
+                            if e_low in active_request_cf_fields and touches_request:
                                 is_s = True
-                                is_b = e_low in _REQUEST_BOOLEAN_CF_FIELDS
+                                is_b = e_low in active_request_bool_cf_fields
                             elif e_low in branch_inherited_str_cf:
                                 is_s = True
                                 is_b = e_low in branch_inherited_bool_cf
@@ -6662,9 +6699,9 @@ def _rewrite_console_sql_with_canonicals(sql: str, *, svc_table: str, names: Map
                                 ),
                             )
                             e_low = processed[expr_i[2]][1].lower()
-                            if e_low in _REQUEST_CF_FIELDS and "request" in q_dom:
+                            if e_low in active_request_cf_fields and "request" in q_dom:
                                 is_s = True
-                                is_b = e_low in _REQUEST_BOOLEAN_CF_FIELDS
+                                is_b = e_low in active_request_bool_cf_fields
                             elif e_low in q_sch.str_cols:
                                 is_s = True
                                 is_b = e_low in q_sch.bool_cols
@@ -6678,7 +6715,7 @@ def _rewrite_console_sql_with_canonicals(sql: str, *, svc_table: str, names: Map
                             is_s = True
                             cf_tok = processed[expr_i[-2]]
                             if cf_tok[0] == "STR" and len(cf_tok[1]) >= 2:
-                                is_b = cf_tok[1][1:-1].lower() in _REQUEST_BOOLEAN_CF_FIELDS
+                                is_b = cf_tok[1][1:-1].lower() in active_request_bool_cf_fields
                         if is_s:
                             out_str_cf_cols.add(alias_low)
                         if is_b:
@@ -6693,7 +6730,7 @@ def _rewrite_console_sql_with_canonicals(sql: str, *, svc_table: str, names: Map
         sig_len = len(sig_idxs)
         has_col_spans = bool(col_list_table_spans)
         has_auto_alias = bool(auto_alias_after_idx)
-        rewritable_idents = _REQUEST_CF_FIELDS | frozenset(table_map) | frozenset({"timestamp", "ip"})
+        rewritable_idents = active_request_cf_fields | frozenset(table_map) | frozenset({"timestamp", "ip"})
         skip_until_idx = -1
         for idx, tok_pair in enumerate(processed):
             if idx <= skip_until_idx:
@@ -6755,7 +6792,7 @@ def _rewrite_console_sql_with_canonicals(sql: str, *, svc_table: str, names: Map
                     append_rw(("IDENT", f"event_timestamp{alias_suffix}"))
                 elif low_c == "ip" and "request" in q_domains:
                     append_rw(("IDENT", f"client_ip{alias_suffix}"))
-                elif low_c in _REQUEST_CF_FIELDS and "request" in q_domains:
+                elif low_c in active_request_cf_fields and "request" in q_domains:
                     append_rw(("IDENT", f"custom_fields['{low_c}']{alias_suffix}"))
                 else:
                     append_rw(tok_pair)
@@ -6768,7 +6805,7 @@ def _rewrite_console_sql_with_canonicals(sql: str, *, svc_table: str, names: Map
                 append_rw(("IDENT", f"event_timestamp{alias_suffix}"))
             elif low_ident == "ip" and touches_request:
                 append_rw(("IDENT", f"client_ip{alias_suffix}"))
-            elif low_ident in _REQUEST_CF_FIELDS and touches_request and idx not in star_except_ident_idxs:
+            elif low_ident in active_request_cf_fields and touches_request and idx not in star_except_ident_idxs:
                 append_rw(("IDENT", f"custom_fields['{low_ident}']{alias_suffix}"))
             else:
                 append_rw(tok_pair)
@@ -6826,163 +6863,16 @@ def _rewrite_console_sql_with_canonicals(sql: str, *, svc_table: str, names: Map
     return rewritten, canonicals
 
 
-_CONSOLE_EXTRA_SESSION_PII_KEYS = (
-    PII_SESSION_KEYS
-    | CMCD_SESSION_ALIAS_KEYS
-    | frozenset(
-        {
-            "authorization",
-            "proxy_authorization",
-            "cookie",
-            "set_cookie",
-            "x_api_key",
-            "api_key",
-            "access_token",
-            "x_access_token",
-            "id_token",
-            "refresh_token",
-            "auth_token",
-            "x_auth_token",
-            "csrf_token",
-            "xsrf_token",
-            "x_csrf_token",
-            "x_xsrf_token",
-            "session",
-            "session_token",
-            "x_session_id",
-            "x_session_token",
-            "cmcd.sid",
-            "cmcd.cid",
-            "cmcd.session",
-            "x_cookie",
-            "x_authorization",
-            "bearer_token",
-            "session_cookie",
-        }
-    )
-)
-_CONSOLE_EXTRA_SESSION_NONWORD = frozenset(
-    re.sub(r"[^a-z0-9]+", "", k.lower()) for k in _CONSOLE_EXTRA_SESSION_PII_KEYS
-)
-_CONSOLE_EXTRA_IP_PII_KEYS = PII_IP_KEYS | frozenset(
-    {
-        "origin_ip",
-        "cf_connecting_ip",
-        "cf_connecting_ipv6",
-        "connecting_ip",
-        "connecting_ipv6",
-        "x_real_ip",
-        "x_client_ip",
-        "x_cluster_client_ip",
-        "x_original_forwarded_for",
-        "x_forwarded_client_ip",
-        "forwarded",
-        "forwarded_for",
-        "src_ip",
-        "remote_ip",
-        "peer_ip",
-        "x_ip",
-    }
-)
-_CONSOLE_EXTRA_IP_NONWORD = frozenset(re.sub(r"[^a-z0-9]+", "", k.lower()) for k in _CONSOLE_EXTRA_IP_PII_KEYS)
-_CONSOLE_PII_WS_PY_CHARS = "\x00-\x1f \x7f\x85\u00a0\u1680\u180e\u2000-\u200d\u2028\u2029\u202f\u205f\u2060\u3000\ufeff"
-_CONSOLE_PII_WS_STRIP_CHARS = (
-    "".join(chr(c) for c in range(0x20))
-    + " \x7f\x85\u00a0\u1680\u180e"
-    + "".join(chr(c) for c in range(0x2000, 0x200E))
-    + "\u2028\u2029\u202f\u205f\u2060\u3000\ufeff"
-)
-_CONSOLE_PII_CAMEL_IPV_RE = re.compile(r"IP[vV]([46])")
-_CONSOLE_PII_CAMEL_RE_1 = re.compile(r"([a-z0-9])([A-Z])")
-_CONSOLE_PII_CAMEL_RE_2 = re.compile(r"([A-Z]+)([A-Z][a-z])")
-_CONSOLE_PII_SPLIT_OUTER_RE = re.compile(f"[\\[\\]/:;|,&=?{_CONSOLE_PII_WS_PY_CHARS}]+")
-_CONSOLE_PII_SPLIT_ALL_RE = re.compile(f"[.\\[\\]/:;|,&=?{_CONSOLE_PII_WS_PY_CHARS}]+")
-_CONSOLE_PII_BRACKET_STRIP_RE = re.compile(r"\[[^\[\]]*\]")
-_CONSOLE_PII_IPV_RE = re.compile(r"([a-z_])ipv[46](?:_|$)")
+_CONSOLE_EXTRA_SESSION_PII_KEYS = CONSOLE_EXTRA_SESSION_PII_KEYS
+_CONSOLE_EXTRA_IP_PII_KEYS = CONSOLE_EXTRA_IP_PII_KEYS
 _CONSOLE_ARRAY_ELEM_PII_RE = re.compile(
     rf"arrayelement\(\s*(?:(?:{SAFE_IDENT_RE.pattern}|\"(?:[^\"]|\"\")*\"|`(?:[^`]|``)*`)\s*\.\s*){{0,3}}(?:custom_fields|cmcd)\s*,\s*'([^']+)'\s*\)",
     re.IGNORECASE,
 )
-_CONSOLE_AFFIX_PREFIX_RE = re.compile(
-    r"^(?:(?:x_?)?filter_|_?cf_|(?:req|resp|request|response|bereq|beresp|obj)_http_|http_|(?:req|resp|request|response)_|headers?_|(?:raw|orig|original)_)+"
-)
-_CONSOLE_SUFFIX_RE = re.compile(r"(?:_v[0-9]+|_hash|_addr|_?[0-9]+)+$")
-
-
-def _normalize_console_pii_unicode(value: str) -> str:
-    return value.replace("\u0130", "I").replace("\u0307", "").replace("\u212a", "K")
-
-
-def _strip_console_pii_brackets(value: str) -> str:
-    cur = value
-    while True:
-        nxt = _CONSOLE_PII_BRACKET_STRIP_RE.sub("", cur)
-        if nxt == cur:
-            return cur
-        cur = nxt
 
 
 def _classify_console_pii_key(raw_key: Any) -> Literal["session", "ip"] | None:
-    if not isinstance(raw_key, str) or not raw_key.strip(_CONSOLE_PII_WS_STRIP_CHARS):
-        return None
-    seeds = [raw_key]
-    for m_ae in _CONSOLE_ARRAY_ELEM_PII_RE.finditer(raw_key):
-        if m_ae.group(1).strip(_CONSOLE_PII_WS_STRIP_CHARS):
-            seeds.append(m_ae.group(1))
-    candidates: list[str] = []
-    for seed in seeds:
-        low_seed = _normalize_console_pii_unicode(seed).strip(_CONSOLE_PII_WS_STRIP_CHARS).lower()
-        if low_seed:
-            candidates.append(low_seed)
-        decoded = _normalize_console_pii_unicode(
-            unquote_to_bytes(unquote_to_bytes(seed)).decode("utf-8", errors="replace")
-        )
-        raw_lower = decoded.strip(_CONSOLE_PII_WS_STRIP_CHARS).lower()
-        camel_src = _CONSOLE_PII_CAMEL_IPV_RE.sub(r"Ipv\1", decoded)
-        camel = (
-            _CONSOLE_PII_CAMEL_RE_2.sub(r"\1_\2", _CONSOLE_PII_CAMEL_RE_1.sub(r"\1_\2", camel_src))
-            .strip(_CONSOLE_PII_WS_STRIP_CHARS)
-            .lower()
-        )
-        raw_unbrack = _strip_console_pii_brackets(raw_lower).strip(_CONSOLE_PII_WS_STRIP_CHARS)
-        camel_unbrack = _strip_console_pii_brackets(camel).strip(_CONSOLE_PII_WS_STRIP_CHARS)
-        for base in (raw_lower, camel, raw_unbrack, camel_unbrack):
-            if base:
-                candidates.append(base)
-                candidates.extend(_CONSOLE_PII_SPLIT_OUTER_RE.split(base))
-                candidates.extend(_CONSOLE_PII_SPLIT_ALL_RE.split(base))
-    matched_ip = False
-    for seg in candidates:
-        if not seg:
-            continue
-        if seg in _CONSOLE_EXTRA_SESSION_PII_KEYS:
-            return "session"
-        if seg in _CONSOLE_EXTRA_IP_PII_KEYS:
-            matched_ip = True
-        canon = re.sub(r"[^a-z0-9]+", "_", seg).strip("_")
-        nw_under = re.sub(r"[^a-z0-9_]+", "", seg)
-        if not canon and not nw_under:
-            continue
-        ipv_norm = _CONSOLE_PII_IPV_RE.sub(r"\1ip_", canon).strip("_") if canon else ""
-        affix_stripped = _CONSOLE_AFFIX_PREFIX_RE.sub("", ipv_norm).strip("_") if ipv_norm else ""
-        no_suffix = _CONSOLE_SUFFIX_RE.sub("", ipv_norm).strip("_") if ipv_norm else ""
-        stripped = _CONSOLE_SUFFIX_RE.sub("", affix_stripped).strip("_") if affix_stripped else ""
-        nw_ipv = _CONSOLE_PII_IPV_RE.sub(r"\1ip_", nw_under) if nw_under else ""
-        nw_affix = _CONSOLE_AFFIX_PREFIX_RE.sub("", nw_ipv).strip("_") if nw_ipv else ""
-        nw_stripped = _CONSOLE_SUFFIX_RE.sub("", nw_affix).strip("_") if nw_affix else ""
-        for cand in (canon, ipv_norm, affix_stripped, no_suffix, stripped, nw_affix, nw_stripped):
-            if not cand:
-                continue
-            nw = cand.replace("_", "")
-            if cand in _CONSOLE_EXTRA_SESSION_PII_KEYS or nw in _CONSOLE_EXTRA_SESSION_NONWORD:
-                return "session"
-            if cand in _CONSOLE_EXTRA_IP_PII_KEYS or nw in _CONSOLE_EXTRA_IP_NONWORD:
-                matched_ip = True
-    if matched_ip:
-        return "ip"
-    if is_saved_view_pii_key(raw_key):
-        return "session"
-    return None
+    return classify_console_pii_key(raw_key, array_elem_re=_CONSOLE_ARRAY_ELEM_PII_RE)
 
 
 def _mask_nested_extra_pii(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -7043,14 +6933,6 @@ _ALL_AUX_TABLES = _ARCHIVE_AUX_TABLES | _SLO_MV_AUX_TABLES
 _SAFE_ARCHIVE_STEM_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _ARCHIVE_MAX_MANIFESTS = 100
 _ARCHIVE_MANIFEST_WINDOW_PAD = timedelta(minutes=15)
-
-_REQUEST_LOG_SCHEMA_PATH = Path(__file__).resolve().parents[2] / "catalog_data" / "request_log_schema.json"
-_REQUEST_LOG_SCHEMA = json.loads(_REQUEST_LOG_SCHEMA_PATH.read_text(encoding="utf-8"))
-_REQUEST_LOG_SHARED_COLUMNS = tuple(column["name"] for column in _REQUEST_LOG_SCHEMA["shared"])
-_REQUEST_LOG_HIGH_SCALE_COLUMNS = tuple(column["name"] for column in _REQUEST_LOG_SCHEMA["extensions"]["high_scale"])
-_REQUEST_LOG_COLUMN_CONTRACT = {
-    column["name"]: column for column in _REQUEST_LOG_SCHEMA["shared"] + _REQUEST_LOG_SCHEMA["extensions"]["high_scale"]
-}
 
 _ARCHIVE_VIEW_SQL_PATH = Path(__file__).resolve().parent / "sql" / "archive_view.sql"
 _ARCHIVE_VIEW_CTE_TEMPLATE = "\n".join(
@@ -7116,6 +6998,27 @@ def _build_archive_parquet_structure() -> str:
 
 
 _ARCHIVE_PARQUET_STRUCTURE = _build_archive_parquet_structure()
+_ARCHIVE_PARQUET_COLUMN_NAMES: tuple[str, ...] = tuple(
+    part.strip().split()[0] for part in _ARCHIVE_PARQUET_STRUCTURE.split(",") if part.strip()
+)
+_ARCHIVE_MASKED_PII_COLUMNS: tuple[str, ...] = tuple(
+    dict.fromkeys(
+        col
+        for col in (
+            "client_ip",
+            "ip",
+            "oip",
+            *sorted(
+                c
+                for c in _ARCHIVE_PARQUET_COLUMN_NAMES
+                if c in (_CONSOLE_EXTRA_IP_PII_KEYS | _CONSOLE_EXTRA_SESSION_PII_KEYS)
+            ),
+            "raw_json",
+        )
+        if col in _ARCHIVE_PARQUET_COLUMN_NAMES
+    )
+)
+_ARCHIVE_REDACT_REPLACE = "REPLACE(" + ", ".join(f"'[redacted]' AS {col}" for col in _ARCHIVE_MASKED_PII_COLUMNS) + ")"
 
 
 def _sanitize_archive_manifest_stem(raw_stem: str) -> str | None:
@@ -7320,9 +7223,39 @@ def query_endpoint(
     except SQLValidationError as exc:
         raise PermissionError(exc.message) from exc
     _reject_unsafe_functions(raw_sql, parse_tree=pre_val.parse_tree)
+    extra_custom_defs: list[Mapping[str, Any]] = []
+    try:
+        from backend.utils.router_utils import load_service_config
+
+        svc_cfg = load_service_config(service.service_id) or {}
+        lf_cfg = get_lf_config(svc_cfg)
+        extra_custom_defs = [
+            cf
+            for cf in (lf_cfg.get("custom_fields") or [])
+            if isinstance(cf, Mapping)
+            and VALID_NAME_RE.fullmatch(str(cf.get("name") or ""))
+            and (cf.get("committed") or cf.get("enabled", True) is not False)
+        ]
+    except Exception:
+        extra_custom_defs = []
+    extra_cf_fields = frozenset(
+        str(cf["name"]).lower()
+        for cf in extra_custom_defs
+        if str(cf["name"]).lower() not in (_REQUEST_TYPED_COLUMNS | {"timestamp", "ip"})
+    )
+    extra_bool_cf_fields = frozenset(
+        str(cf["name"]).lower()
+        for cf in extra_custom_defs
+        if (str(cf.get("sql_type") or "").upper() == "BOOLEAN" or str(cf.get("value_type") or "").lower() == "boolean")
+        and str(cf["name"]).lower() in extra_cf_fields
+    )
     timer.mark("validate_user_sql", _t_val)
     sql, referenced_canonicals = _rewrite_console_sql_with_canonicals(
-        raw_sql.rstrip().rstrip(";"), svc_table=svc_table, names=names
+        raw_sql.rstrip().rstrip(";"),
+        svc_table=svc_table,
+        names=names,
+        extra_cf_fields=extra_cf_fields,
+        extra_bool_cf_fields=extra_bool_cf_fields,
     )
 
     post_allowed_tables = frozenset(t.lower() for t in names.values()) | _archive_view_tables | _slo_mv_tables
@@ -7440,9 +7373,7 @@ def query_endpoint(
         settings["schema_inference_mode"] = "union"
 
         redact_replace = (
-            "REPLACE('[redacted]' AS client_ip, '[redacted]' AS ip, '[redacted]' AS oip, '[redacted]' AS raw_json)"
-            if mask_ips
-            else "REPLACE(coalesce(nullIf(client_ip, ''), ip) AS client_ip)"
+            _ARCHIVE_REDACT_REPLACE if mask_ips else "REPLACE(coalesce(nullIf(client_ip, ''), ip) AS client_ip)"
         )
         archive_time_clauses: list[str] = []
         if arc_start is not None:
@@ -7587,7 +7518,7 @@ def query_endpoint(
         raw_sql,
         flags=re.IGNORECASE,
     ):
-        res = canonicalize_request_star_rows(res or [])
+        res = canonicalize_request_star_rows(res or [], extra_custom_fields=extra_custom_defs)
     _t_serialize = time.perf_counter()
     _cf_col_re = re.compile(r"arrayElement\(custom_fields,\s*'([A-Za-z0-9_]+)'\)")
 
@@ -7638,7 +7569,11 @@ def query_endpoint(
     return out
 
 
-def canonicalize_request_star_rows(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+def canonicalize_request_star_rows(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    extra_custom_fields: Sequence[Mapping[str, Any]] = (),
+) -> list[dict[str, Any]]:
     """Project physical High-Scale request rows onto the shared query contract."""
     canonical: list[dict[str, Any]] = []
     integer_types = {"BIGINT", "INTEGER"}
@@ -7677,5 +7612,32 @@ def canonicalize_request_star_rows(rows: Sequence[Mapping[str, Any]]) -> list[di
             projected[name] = value
         for name in _REQUEST_LOG_HIGH_SCALE_COLUMNS:
             projected[name] = row.get(name)
+        for cf in extra_custom_fields:
+            cf_name = str(cf.get("name") or "")
+            if not cf_name or cf_name in projected:
+                continue
+            cf_val = row.get(cf_name)
+            if cf_val is None:
+                cf_val = custom_fields.get(cf_name)
+            cf_sql_type = str(cf.get("sql_type") or "").upper()
+            cf_val_type = str(cf.get("value_type") or "").lower()
+            if cf_val is not None:
+                if cf_sql_type in {"BIGINT", "INTEGER"}:
+                    try:
+                        cf_val = int(cf_val)
+                    except (TypeError, ValueError):
+                        cf_val = None
+                elif cf_sql_type in {"DOUBLE", "FLOAT"} or cf_val_type == "numeric":
+                    try:
+                        cf_val = float(cf_val)
+                    except (TypeError, ValueError):
+                        cf_val = None
+                elif cf_sql_type == "BOOLEAN" or cf_val_type == "boolean":
+                    if isinstance(cf_val, str):
+                        low = cf_val.strip().lower()
+                        cf_val = True if low in {"true", "1"} else False if low in {"false", "0"} else cf_val
+                    elif isinstance(cf_val, (int, bool)):
+                        cf_val = bool(cf_val)
+            projected[cf_name] = cf_val
         canonical.append(projected)
     return canonical

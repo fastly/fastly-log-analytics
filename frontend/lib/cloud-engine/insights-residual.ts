@@ -1,3 +1,4 @@
+import { GENERATED_CLOUD_IP_SKETCH_FIELDS } from "../generated/catalogMeta.generated";
 import { parquetMetadata } from "hyparquet";
 import { Histogram } from "./dashboard/histogram";
 import { Hll } from "./dashboard/hll";
@@ -20,7 +21,7 @@ export const INSIGHTS_RESIDUAL_FIELDS = [
   "ost", "waf_sig_ind", "tls_ciphers_sha", "ja4", "ja3", "c_type", "metro",
 ] as const;
 
-const IP_SKETCH_FIELDS = ["tls_ciphers_sha", "ja4", "ja3", REF_STEM] as const;
+const IP_SKETCH_FIELDS = GENERATED_CLOUD_IP_SKETCH_FIELDS;
 
 const KEYS = new Set([
   "dims/city",

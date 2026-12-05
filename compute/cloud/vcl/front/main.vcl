@@ -254,9 +254,11 @@ sub vcl_recv {
       } else {
         error 621 "Not Found";
       }
+      #FOS_REGIONS_BEGIN
       if (req.http.x-flp-fos-region !~ "^(us-east-1|us-west|us-central-1|eu-central-1|eu-south-1|eu-west-1|uk-east-1|jp-central-1|au-east-1)$") {
         error 621 "Not Found";
       }
+      #FOS_REGIONS_END
       if (
         table.lookup(flp_fos_credentials, req.http.x-flp-fos-service ".ak", "") == "" ||
         table.lookup(flp_fos_credentials, req.http.x-flp-fos-service ".sk", "") == ""
@@ -358,7 +360,7 @@ sub vcl_recv {
     return(pass);
   }
   # Compute serves these static shells to everyone; the APIs enforce data access.
-  if (req.url.path ~ "^/(dashboard|control-room|fastly-value|performance|origin|security|insights|network|streaming|rum|sessions|query|assets-shield)(\.(html|txt)|/|$)") {
+  if (req.url.path ~ "^/(dashboard|control-room|fastly-value|performance|origin|security|insights|network|streaming|rum|sessions|query|assets-shield|cache)(\.(html|txt)|/|$)") {
     set req.url = req.url.path;
     return(lookup);
   }

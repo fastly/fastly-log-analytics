@@ -353,7 +353,7 @@ fn route(
                 }
             }
             if let Some(region) = input["fos_region"].as_str() {
-                if !REGIONS.contains(&region) {
+                if !crate::catalog::is_valid_fos_region(region) {
                     return Err(Error::new(400, "invalid_region"));
                 }
             }
@@ -806,16 +806,11 @@ fn validate_fields(
     let custom = fields["custom_fields"]
         .as_array()
         .ok_or_else(|| Error::new(400, "invalid_custom_fields"))?;
-    let groups = crate::catalog::get_groups_for_api();
+    let valid_groups = crate::catalog::loggable_group_ids();
     if fields["groups"].as_array().is_some_and(|values| {
-        values.iter().any(|id| {
-            !id.is_string()
-                || !groups
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|g| g["id"] == *id)
-        })
+        values
+            .iter()
+            .any(|id| id.as_str().is_none_or(|s| !valid_groups.contains(&s)))
     }) {
         return Err(Error::new(400, "unknown_field_group"));
     }
@@ -970,7 +965,7 @@ fn validate_service(
     let trimmed_shield = service.cdn_shield.trim();
     if !valid_bucket(&service.fos_bucket)
         || !valid_prefix(&service.fos_prefix)
-        || !REGIONS.contains(&service.fos_region.as_str())
+        || !crate::catalog::is_valid_fos_region(service.fos_region.as_str())
         || (!trimmed_shield.is_empty()
             && !trimmed_shield.eq_ignore_ascii_case("none")
             && crate::logging::rum::validate_shield_pop(trimmed_shield).is_err())

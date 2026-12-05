@@ -6,7 +6,8 @@ import { type UseFormRegisterReturn } from 'react-hook-form'
 import { Loader2, Search } from 'lucide-react'
 import { cn, formatCount, isIpFamilyField } from '@/lib/utils'
 import { useDebounce } from '@/hooks/useDashboardCards'
-import { useActiveLogFields, useFieldValues, useLogFieldsCatalog, useMaskIps } from '@/hooks/useBootstrap'
+import { useActiveLogFields, useBootstrap, useFieldValues, useLogFieldsCatalog, useMaskIps } from '@/hooks/useBootstrap'
+import { isVirtualOrCatalogFieldActive } from '@/hooks/useDashboardCardDefinitions'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { ScrollArea } from '@/components/ui/scroll-area'
@@ -17,13 +18,16 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
-import { GENERATED_COMMON_FILTER_FIELD_IDS } from '@/lib/generated/catalogMeta.generated'
+import {
+  GENERATED_COMMON_FILTER_FIELD_IDS,
+  GENERATED_RUM_FILTER_COLUMNS,
+  GENERATED_VIRTUAL_FIELD_PREREQS,
+} from '@/lib/generated/catalogMeta.generated'
+import { NON_BUILTIN_LOGGABLE_GROUPS } from '@/lib/apiLogFields'
 
 export const COMMON_FIELD_IDS = GENERATED_COMMON_FILTER_FIELD_IDS
 
-export const RUM_SUPPORTED_FILTER_COLUMNS = new Set([
-  'browser', 'os', 'device', 'country', 'pathname', 'city', 'region', 'pop', 'tls',
-])
+export const RUM_SUPPORTED_FILTER_COLUMNS = new Set<string>(GENERATED_RUM_FILTER_COLUMNS)
 
 export function isRumSupportedFilterColumn(column: string): boolean {
   return RUM_SUPPORTED_FILTER_COLUMNS.has(column.replace(/_\d+$/, ''))
@@ -33,19 +37,48 @@ export function useCommonFilterFields() {
   const pathname = usePathname()
   const isRum = pathname?.startsWith('/rum') ?? false
   const maskIps = useMaskIps()
+  const { data: bootstrap } = useBootstrap()
   const { data: catalog } = useLogFieldsCatalog()
-  const { isFieldActive } = useActiveLogFields()
-  const commonFields = React.useMemo(
-    () =>
-      COMMON_FIELD_IDS
-        .filter((id) => isFieldActive(id) && !(maskIps && isIpFamilyField(id)))
-        .map((id) => ({
-          value: id,
-          label: catalog?.fields?.find((f) => f.id === id)?.label ?? id,
-          disabled: isRum && !isRumSupportedFilterColumn(id),
-        })),
-    [maskIps, catalog, isFieldActive, isRum]
-  )
+  const { ready: activeFieldsReady, isFieldActive } = useActiveLogFields()
+  const commonFields = React.useMemo(() => {
+    const items: { value: string; label: string; disabled?: boolean }[] = []
+    const seen = new Set<string>()
+    const addField = (id: string, label: string) => {
+      if (
+        seen.has(id) ||
+        !isVirtualOrCatalogFieldActive(id, {
+          activeFieldsReady,
+          isFieldActive,
+          bootstrap: bootstrap as Record<string, unknown> | undefined,
+        }) ||
+        (maskIps && isIpFamilyField(id))
+      ) return
+      seen.add(id)
+      items.push({
+        value: id,
+        label,
+        disabled: isRum && !isRumSupportedFilterColumn(id),
+      })
+    }
+    for (const id of COMMON_FIELD_IDS) {
+      addField(id, catalog?.fields?.find((f) => f.id === id)?.label ?? id)
+    }
+    for (const f of catalog?.fields ?? []) {
+      if (!f.id || seen.has(f.id)) continue
+      const isCustom = Boolean(f.is_custom || f.group === 'custom')
+      if (isCustom) {
+        if (f.filterable === false) continue
+        addField(f.id, f.label || f.id)
+      } else if (f.group === 'VIRTUAL') {
+        if (f.id in GENERATED_VIRTUAL_FIELD_PREREQS) {
+          addField(f.id, f.label || f.id)
+        }
+      } else if (f.group == null || !NON_BUILTIN_LOGGABLE_GROUPS.has(f.group)) {
+        addField(f.id, f.label || f.id)
+      }
+    }
+    return items
+  }, [maskIps, catalog, activeFieldsReady, isFieldActive, bootstrap, isRum])
   return { maskIps, commonFields, isRum }
 }
 

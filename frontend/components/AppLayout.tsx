@@ -29,6 +29,7 @@ import {
 } from '@/lib/cloud-engine/boot-routes'
 import {
   CLOUD_ANALYST_BLOCKED_PREFIXES,
+  COMPACT_FILTER_BAR_PREFIXES,
   HIDE_FILTER_BAR_PREFIXES,
   HIGH_SCALE_ANALYST_BLOCKED_PREFIXES,
   MAP_PREWARM_PREFIXES,
@@ -47,6 +48,7 @@ import {
   useShareStatusBanner,
   SERVICE_NAVIGATION,
   getSystemNavigation,
+  isServiceNavItemVisible,
   CLOUD_PRUNED_NAV_HREFS,
   CLOUD_PRUNED_ADMIN_HREFS,
   UrlServiceSync,
@@ -198,18 +200,12 @@ export function AppLayout({
 
   const navActiveServiceId = activeServiceId || ssrActiveServiceId || null
 
-  const visibleNav = SERVICE_NAVIGATION.filter(item => {
-    if (cloudMode && CLOUD_PRUNED_NAV_HREFS.has(item.href)) return false
-    if (item.requiresCmcd && !hasCmcd) return false
-    if (item.requiresRum && !hasRum) return false
-    if (isAnalyst) {
-      if (item.href === '/usage') return cloudMode
-      return item.analystVisible
-    }
-    return true
-  })
+  const navCtx = { cloudMode, isAnalyst, hasCmcd, hasRum }
+  const visibleNav = SERVICE_NAVIGATION.filter(item => isServiceNavItemVisible(item, navCtx))
   const systemNavigation = getSystemNavigation(cloudMode)
-  const visibleSystemNav = isAnalyst ? systemNavigation.filter(item => item.href !== '/admin') : systemNavigation
+  const visibleSystemNav = isAnalyst
+    ? systemNavigation.filter(item => (cloudMode ? item.analystCloudVisible : item.analystVisible))
+    : systemNavigation
 
   const hasServices = isSuccess
     ? !!(bootstrapData?.services?.length)
@@ -502,7 +498,7 @@ export function AppLayout({
               </div>
             </header>
             {!hideFilterBar && <FilterBar />}
-            {reserveFilterBar && <FilterBarPlaceholder compact={pathname.startsWith('/usage')} sidebarCollapsed={sidebarCollapsed} />}
+            {reserveFilterBar && <FilterBarPlaceholder compact={matchesPrefix(pathname, COMPACT_FILTER_BAR_PREFIXES)} sidebarCollapsed={sidebarCollapsed} />}
             {hideFilterBar && !reserveFilterBar && <ActiveFiltersBanner />}
 
                 <main id="main" tabIndex={0} className="flex-1 overflow-auto p-4 md:p-6 outline-none">

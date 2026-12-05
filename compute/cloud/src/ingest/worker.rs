@@ -180,7 +180,7 @@ fn valid(request: &ShardRequest) -> bool {
             .service_id
             .chars()
             .all(|c| c.is_ascii_alphanumeric())
-        && crate::admin::REGIONS.contains(&request.region.as_str())
+        && crate::catalog::is_valid_fos_region(request.region.as_str())
         && crate::admin::valid_bucket(&request.bucket)
         && super::retention::safe_scope(&request.prefix)
         && lower_word(&request.stream, 16)

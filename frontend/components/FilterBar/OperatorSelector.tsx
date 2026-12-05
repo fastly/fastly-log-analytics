@@ -3,6 +3,7 @@
 import * as React from 'react'
 import { Bot, Check, Info, X, Equal, EqualNot, Regex, ChevronRight, ChevronLeft, ArrowRightToLine, ArrowLeftToLine } from 'lucide-react'
 import { useShallow } from 'zustand/react/shallow'
+import { useFieldLabel } from '@/hooks/useBootstrap'
 import { useFilterStore } from '@/stores/filterStore'
 import type { FilterPill, FilterMode } from '@/types/api'
 import { Badge } from '@/components/ui/badge'
@@ -10,6 +11,7 @@ import { Button } from '@/components/ui/button'
 import { Label } from '@/components/ui/label'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { GENERATED_VIRTUAL_FIELD_PREREQS } from '@/lib/generated/catalogMeta.generated'
 
 export type FilterOperatorMode = FilterMode
 
@@ -105,6 +107,7 @@ function getOperatorSymbol(mode: FilterMode): string {
 }
 
 export function FilterChip({ filter, onToggleMode, onRemove, unsupportedReason }: FilterChipProps) {
+  const getFieldLabel = useFieldLabel()
   const isExclude = filter.mode === 'exclude' || filter.mode === '!~'
   const isBasicToggle = filter.mode === 'include' || filter.mode === 'exclude'
   const chipLabel = isBasicToggle
@@ -134,24 +137,25 @@ export function FilterChip({ filter, onToggleMode, onRemove, unsupportedReason }
           {getOperatorSymbol(filter.mode)}
         </span>
       </Button>
-      {filter.column === '_bot_name' ? (
-        <>
-          <Bot className="h-3 w-3 opacity-70 mr-0.5" />
-          <span className="opacity-70">Bot:</span>
-          <span className="max-w-[180px] truncate">{fmtBotId(filter.value)}</span>
-        </>
-      ) : filter.column === '_ngwaf_bot_name' ? (
-        <>
-          <Bot className="h-3 w-3 opacity-70 mr-0.5" />
-          <span className="opacity-70">Fastly Verified Bot:</span>
-          <span className="max-w-[180px] truncate">{filter.value}</span>
-        </>
-      ) : (
-        <>
-          <span className="opacity-70">{filter.column}:</span>
-          <span className="max-w-[180px] truncate">{filter.value}</span>
-        </>
-      )}
+      {(() => {
+        const prereqLabel = GENERATED_VIRTUAL_FIELD_PREREQS[filter.column]?.filter_label
+        if (prereqLabel) {
+          const formattedValue = filter.column === '_bot_name' ? fmtBotId(filter.value) : filter.value
+          return (
+            <>
+              <Bot className="h-3 w-3 opacity-70 mr-0.5" />
+              <span className="opacity-70">{prereqLabel}:</span>
+              <span className="max-w-[180px] truncate">{formattedValue}</span>
+            </>
+          )
+        }
+        return (
+          <>
+            <span className="opacity-70">{getFieldLabel(filter.column)}:</span>
+            <span className="max-w-[180px] truncate">{filter.value}</span>
+          </>
+        )
+      })()}
       <Button
         variant="ghost"
         size="icon"

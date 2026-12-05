@@ -778,7 +778,7 @@ fn batch_metrics(line: &Map<String, Value>) -> Option<Vec<Metric>> {
 }
 
 struct Tail {
-    strings: [StringBuilder; 13],
+    strings: [StringBuilder; TAIL.len()],
     ttfb: Float64Builder,
     sample_rate: Float64Builder,
 }
@@ -792,7 +792,7 @@ impl Tail {
         }
     }
     /// Unsampled (legacy) beacons count as a 1.0 sample rate.
-    fn push(&mut self, values: &[String; 13], ttfb: Option<f64>, sample_rate: Option<f64>) {
+    fn push(&mut self, values: &[String; TAIL.len()], ttfb: Option<f64>, sample_rate: Option<f64>) {
         for (builder, value) in self.strings.iter_mut().zip(values) {
             builder.append_value(value);
         }
@@ -878,7 +878,7 @@ impl Errors {
 
 struct Row {
     metric: Metric,
-    tail: [String; 13],
+    tail: [String; TAIL.len()],
 }
 
 enum Parsed {
@@ -887,19 +887,7 @@ enum Parsed {
     Bad,
 }
 
-const COMPACT_RUM_KEYS: [&str; 11] = [
-    "ts_ms",
-    "service_id",
-    "fastly_req_id",
-    "url",
-    "city",
-    "region",
-    "country",
-    "pop",
-    "tls",
-    "ttfb",
-    "asn",
-];
+use crate::logging::rum::COMPACT_RUM_KEYS;
 
 fn parse_line(bytes: &[u8], service_id: &str) -> Parsed {
     let line = match serde_json::from_slice::<Value>(bytes) {

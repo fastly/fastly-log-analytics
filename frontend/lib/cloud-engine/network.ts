@@ -11,7 +11,7 @@ import type { FiltersPayload } from "@/types/api";
 import { cloudActiveLogFieldIds } from "./active-log-fields";
 import { buildOriginShieldingAnalysisSql, enrichShieldingRouteWithPopDistance } from "./origin";
 import { parseEpochMs, roundTo } from "./engine-utils";
-import { analyticsFiltersToSql, rangeServiceSql } from "./query-params";
+import { analyticsFiltersToSql, extractFilterFieldNames, rangeServiceSql } from "./query-params";
 import { formatAsnDisplayLabel, formatCityCountryLabel, loadAsnNames } from "./asn-names";
 import { resolveCountryName } from "@/lib/format";
 export { parseEpochMs, roundTo };
@@ -77,6 +77,7 @@ export interface NetworkQueryParams {
   filter_asn?: string | number;
   filter_pop?: string;
   filters?: FiltersPayload;
+  custom_filters?: FiltersPayload;
   bucket_seconds?: number;
   top_n?: number;
   map_asn?: string;
@@ -525,24 +526,9 @@ export function networkScans(path: string, sections: unknown): NetworkScan[] | n
  * one `file.scopedKey` and DuckDB registration. Null when the filters can't name theirs.
  */
 export function networkScanColumns(_path: string, params: Record<string, unknown>): string[] | null {
-  let filters: unknown = params.filters;
-  if (typeof filters === "string") {
-    const trimmed = filters.trim();
-    if (!trimmed) {
-      filters = null;
-    } else {
-      try {
-        filters = JSON.parse(trimmed);
-      } catch {
-        return null;
-      }
-    }
-  }
-  if (filters != null && (typeof filters !== "object" || Array.isArray(filters))) return null;
-  return [...new Set([
-    ...NETWORK_SCAN_COLUMNS,
-    ...filters && typeof filters === "object" ? Object.keys(filters) : [],
-  ])];
+  const filterCols = extractFilterFieldNames(params.filters, params.custom_filters);
+  if (filterCols === null) return null;
+  return [...new Set([...NETWORK_SCAN_COLUMNS, ...filterCols])];
 }
 
 function buildWhereClause(params: NetworkQueryParams): string {
@@ -559,7 +545,7 @@ function buildWhereClause(params: NetworkQueryParams): string {
   if (params.filter_pop) {
     clauses.push(`COALESCE(fastly_pop, pop) = ${duckSqlString(String(params.filter_pop))}`);
   }
-  clauses.push(analyticsFiltersToSql(params.filters, params.customColumnTypes));
+  clauses.push(analyticsFiltersToSql(params.filters, params.customColumnTypes, params.custom_filters));
   return clauses.join(" AND ");
 }
 

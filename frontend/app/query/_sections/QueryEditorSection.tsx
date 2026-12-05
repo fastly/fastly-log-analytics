@@ -8,6 +8,11 @@ import { Textarea } from '@/components/ui/textarea'
 import { Button } from '@/components/ui/button'
 import { useFilterStore } from '@/stores/filterStore'
 import { compilePipeToDuckDBSql } from '@/lib/pipe-compiler'
+import {
+  GENERATED_CATALOG_DUCKDB_TYPES,
+  GENERATED_RUM_QUERY_SCHEMAS,
+} from '@/lib/generated/catalogMeta.generated'
+import { isNumericType } from '@/lib/sqlBuilder'
 import { formatCount } from '@/lib/format'
 
 export type QueryMode = 'structured' | 'raw'
@@ -102,17 +107,22 @@ export function StructuredMode({
     })
   }, [schemaColumns, rows])
 
+  const numericColumnNames = React.useMemo(
+    () => schemaColumns.filter((col) => isNumericType(col.type)).map((col) => col.name),
+    [schemaColumns],
+  )
+
   const inspectedSqlText = React.useMemo(() => {
     if (!mounted) return 'SELECT *\nFROM logs'
     if (currentPipe.trim()) {
       try {
-        return compilePipeToDuckDBSql(currentPipe, tableName)
+        return compilePipeToDuckDBSql(currentPipe, tableName, numericColumnNames)
       } catch (err) {
         return `-- Pipe syntax error: ${err instanceof Error ? err.message : String(err)}`
       }
     }
     return structuredSql
-  }, [mounted, currentPipe, tableName, structuredSql])
+  }, [mounted, currentPipe, tableName, numericColumnNames, structuredSql])
 
   return (
     <div className="flex flex-col">
@@ -266,44 +276,9 @@ export function DatasetToggle({
   )
 }
 
-export const RUM_SCHEMAS: Record<string, { name: string; type: string }[]> = {
-  client_vitals: [
-    { name: 'timestamp', type: 'timestamp' },
-    { name: 'metric_name', type: 'string' },
-    { name: 'metric_value', type: 'double' },
-    { name: 'metric_rating', type: 'string' },
-    { name: 'pathname', type: 'string' },
-    { name: 'browser', type: 'string' },
-    { name: 'os', type: 'string' },
-    { name: 'device', type: 'string' },
-    { name: 'cid', type: 'string' },
-    { name: 'req_id', type: 'string' },
-  ],
-  client_errors: [
-    { name: 'timestamp', type: 'timestamp' },
-    { name: 'error_message', type: 'string' },
-    { name: 'error_file', type: 'string' },
-    { name: 'error_line', type: 'integer' },
-    { name: 'error_col', type: 'integer' },
-    { name: 'pathname', type: 'string' },
-    { name: 'browser', type: 'string' },
-    { name: 'os', type: 'string' },
-    { name: 'device', type: 'string' },
-    { name: 'cid', type: 'string' },
-    { name: 'req_id', type: 'string' },
-  ],
-}
+export const RUM_SCHEMAS: Record<string, { name: string; type: string }[]> = GENERATED_RUM_QUERY_SCHEMAS
 
 export const DEFAULT_LOG_SCHEMA: { name: string; type: string }[] = [
   { name: 'timestamp', type: 'TIMESTAMPTZ' },
-  { name: 'ip', type: 'VARCHAR' },
-  { name: 'url', type: 'VARCHAR' },
-  { name: 'host', type: 'VARCHAR' },
-  { name: 'method', type: 'VARCHAR' },
-  { name: 'status', type: 'INTEGER' },
-  { name: 'cache', type: 'VARCHAR' },
-  { name: 'country', type: 'VARCHAR' },
-  { name: 'pop', type: 'VARCHAR' },
-  { name: 'asn', type: 'INTEGER' },
-  { name: 'ua', type: 'VARCHAR' },
+  ...Object.entries(GENERATED_CATALOG_DUCKDB_TYPES).map(([name, type]) => ({ name, type })),
 ]

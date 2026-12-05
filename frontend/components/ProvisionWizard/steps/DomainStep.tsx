@@ -155,11 +155,18 @@ export function NgwafStep({ s }: { s: WizardState }) {
                 setConfig((prev) => {
                   const workspaceId = !v || v === "__none__" ? "" : v
                   const groups: string[] = prev.log_fields?.groups ?? []
+                  const ngwafGroups = (s.catalog?.groups ?? [])
+                    .filter((g) => g.ngwaf_only)
+                    .map((g) => g.id)
+                    .filter((gid): gid is string => typeof gid === "string" && gid.length > 0)
+                  const missing = (ngwafGroups.length > 0 ? ngwafGroups : ["J"]).filter(
+                    (gid) => !groups.includes(gid),
+                  )
                   return {
                     ...prev,
                     ngwaf_workspace_id: workspaceId,
-                    ...(workspaceId && !groups.includes("J")
-                      ? { log_fields: { ...prev.log_fields, groups: [...groups, "J"] } }
+                    ...(workspaceId && missing.length > 0
+                      ? { log_fields: { ...prev.log_fields, groups: [...groups, ...missing] } }
                       : {}),
                   }
                 })

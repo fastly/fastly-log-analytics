@@ -24,6 +24,8 @@ _VCL_ADMIN_1_BLOCK_RE = re.compile(r"(?ms)^      #ROUTES_ADMIN_1_BEGIN\n.*?^    
 _VCL_UNAUTH_STATIC_BLOCK_RE = re.compile(r"(?ms)^    #ROUTES_UNAUTH_STATIC_BEGIN\n.*?^    #ROUTES_UNAUTH_STATIC_END$")
 _VCL_ADMIN_2_BLOCK_RE = re.compile(r"(?ms)^    #ROUTES_ADMIN_2_BEGIN\n.*?^    #ROUTES_ADMIN_2_END$")
 _VCL_FETCH_PASS_BLOCK_RE = re.compile(r"(?ms)^    #ROUTES_FETCH_PASS_BEGIN\n.*?^    #ROUTES_FETCH_PASS_END$")
+_VCL_FOS_REGIONS_BLOCK_RE = re.compile(r"(?ms)^      #FOS_REGIONS_BEGIN\n.*?^      #FOS_REGIONS_END$")
+CLOUD_CATALOG_JSON_PATH = ROOT / "compute" / "cloud" / "src" / "logging" / "catalog.json"
 
 
 def load_route_catalog(path: Path = ROUTES_CATALOG_PATH) -> dict[str, Any]:
@@ -40,17 +42,70 @@ def discover_app_routes(app_dir: Path = FRONTEND_APP_DIR) -> set[str]:
     return discovered
 
 
+_VALID_VCL_MODES = frozenset({"public_shell", "admin_shell", "pass_auth"})
+_ROUTE_BOOL_KEYS = (
+    "analyst_visible",
+    "analyst_cloud_visible",
+    "hide_filter_bar",
+    "compact_filter_bar",
+    "public_page",
+    "wizard_exempt_prefix",
+    "analytics_site_route",
+    "admin_page_root",
+    "cloud_unauthenticated_static",
+    "setup_page",
+    "legacy_auth_redirect",
+    "early_hints_duckdb",
+    "cloud_raw_scan_prewarm",
+    "cloud_rollup_prewarm",
+    "plotly_prewarm",
+    "map_prewarm",
+    "cloud_pruned_nav",
+    "cloud_pruned_admin",
+    "virtual_cloud_route",
+    "auth_route",
+    "vcl_ratelimit_pass",
+    "requires_query_params",
+    "cloud_readiness_wait",
+)
+
+
 def validate_route_catalog(data: dict[str, Any], app_dir: Path = FRONTEND_APP_DIR) -> None:
     routes = data.get("routes")
     if not isinstance(routes, list) or not routes:
         raise ValueError("catalog_data/routes.json must contain a non-empty 'routes' list")
     seen: set[str] = set()
+    seen_nav: set[tuple[str, int]] = set()
     page_routes_in_catalog: set[str] = set()
     for entry in routes:
         path = entry["path"]
+        if not isinstance(path, str) or not path.startswith("/"):
+            raise ValueError(f"Route path must start with '/': {path!r}")
         if path in seen:
             raise ValueError(f"Duplicate route path in catalog_data/routes.json: {path}")
         seen.add(path)
+        vcl_mode = entry.get("vcl_mode")
+        if vcl_mode is not None and vcl_mode not in _VALID_VCL_MODES:
+            raise ValueError(f"Route {path} has invalid vcl_mode {vcl_mode!r}")
+        for bkey in _ROUTE_BOOL_KEYS:
+            if bkey in entry and not isinstance(entry[bkey], bool):
+                raise ValueError(f"Route {path} flag {bkey!r} must be bool, got {type(entry[bkey]).__name__}")
+        readiness_section = entry.get("readiness_section")
+        if readiness_section is not None and (not isinstance(readiness_section, str) or not readiness_section):
+            raise ValueError(f"Route {path} has invalid readiness_section {readiness_section!r}")
+        for skey in ("readiness_scope_regex", "sweep_filter"):
+            sval = entry.get(skey)
+            if sval is not None and (not isinstance(sval, str) or not sval):
+                raise ValueError(f"Route {path} has invalid {skey} {sval!r}")
+        nav = entry.get("nav")
+        if nav is not None:
+            group = nav.get("group")
+            if group not in ("service", "system"):
+                raise ValueError(f"Route {path} has invalid nav group {group!r}")
+            order = int(nav["order"])
+            if (group, order) in seen_nav:
+                raise ValueError(f"Duplicate nav slot ({group!r}, {order}) on route {path}")
+            seen_nav.add((group, order))
         is_virtual = bool(entry.get("virtual_cloud_route", False))
         expected_page = app_dir / path.lstrip("/") / "page.tsx"
         if is_virtual:
@@ -78,6 +133,7 @@ def _nav_spec(entry: dict[str, Any]) -> dict[str, Any]:
         "href": entry["path"],
         "icon": nav["icon"],
         "analystVisible": bool(entry.get("analyst_visible", False)),
+        "analystCloudVisible": bool(entry.get("analyst_cloud_visible", False)),
     }
     if nav.get("requires_cmcd"):
         spec["requiresCmcd"] = True
@@ -102,6 +158,8 @@ def render_routes_ts(data: dict[str, Any]) -> str:
             "name": e["nav"]["name"],
             "href": e["path"],
             "icon": e["nav"]["icon"],
+            "analystVisible": bool(e.get("analyst_visible", False)),
+            "analystCloudVisible": bool(e.get("analyst_cloud_visible", False)),
             "cloudOnly": bool(e["nav"].get("cloud_only", False)),
         }
         for e in sorted(
@@ -116,6 +174,8 @@ def render_routes_ts(data: dict[str, Any]) -> str:
     plotly_prewarm = [r["path"] for r in routes if r.get("plotly_prewarm")]
     map_prewarm = [r["path"] for r in routes if r.get("map_prewarm")]
     hide_filter_bar = [r["path"] for r in routes if r.get("hide_filter_bar")]
+    compact_filter_bar = [r["path"] for r in routes if r.get("compact_filter_bar")]
+    admin_page_prefixes = [r["path"] for r in routes if r.get("admin_page_root")]
     public_pages = [r["path"] for r in routes if r.get("public_page")]
     wizard_exempt = [r["path"] for r in routes if r.get("wizard_exempt_prefix")]
     hs_analyst_blocked = _dedup([str(r["analyst_blocked_prefix"]) for r in routes if r.get("analyst_blocked_prefix")])
@@ -128,6 +188,26 @@ def render_routes_ts(data: dict[str, Any]) -> str:
     )
     cloud_raw_scan = [r["path"] for r in routes if r.get("cloud_raw_scan_prewarm")]
     cloud_rollup = [r["path"] for r in routes if r.get("cloud_rollup_prewarm")]
+    manifest = [
+        {
+            "path": r["path"],
+            "friendlyName": r.get("friendly_name") or r["path"],
+            "analystVisible": bool(r.get("analyst_visible", False)),
+            "analystCloudVisible": bool(r.get("analyst_cloud_visible", False)),
+            "cloudPruned": bool(
+                r.get("cloud_pruned_nav", False)
+                or r.get("cloud_pruned_admin", False)
+                or r.get("static_export_prune_path")
+            ),
+            "hideFilterBar": bool(r.get("hide_filter_bar", False)),
+            "compactFilterBar": bool(r.get("compact_filter_bar", False)),
+            "adminPageRoot": bool(r.get("admin_page_root", False)),
+            "cloudRawScanPrewarm": bool(r.get("cloud_raw_scan_prewarm", False)),
+            "cloudRollupPrewarm": bool(r.get("cloud_rollup_prewarm", False)),
+            "earlyHintsDuckdb": bool(r.get("early_hints_duckdb", False)),
+        }
+        for r in routes
+    ]
 
     lines = [
         "// Generated by scripts/generate_route_catalog.py from catalog_data/routes.json. Do not edit.",
@@ -137,6 +217,7 @@ def render_routes_ts(data: dict[str, Any]) -> str:
         "  href: string;",
         "  icon: string;",
         "  analystVisible: boolean;",
+        "  analystCloudVisible: boolean;",
         "  requiresCmcd?: boolean;",
         "  requiresRum?: boolean;",
         "  cloudOnly?: boolean;",
@@ -146,7 +227,23 @@ def render_routes_ts(data: dict[str, Any]) -> str:
         "  name: string;",
         "  href: string;",
         "  icon: string;",
+        "  analystVisible: boolean;",
+        "  analystCloudVisible: boolean;",
         "  cloudOnly: boolean;",
+        "};",
+        "",
+        "export type GeneratedRouteManifestEntry = {",
+        "  path: string;",
+        "  friendlyName: string;",
+        "  analystVisible: boolean;",
+        "  analystCloudVisible: boolean;",
+        "  cloudPruned: boolean;",
+        "  hideFilterBar: boolean;",
+        "  compactFilterBar: boolean;",
+        "  adminPageRoot: boolean;",
+        "  cloudRawScanPrewarm: boolean;",
+        "  cloudRollupPrewarm: boolean;",
+        "  earlyHintsDuckdb: boolean;",
         "};",
         "",
         f"export const SERVICE_NAV_SPECS: readonly GeneratedServiceNavSpec[] = {json.dumps(service_nav, indent=2)};",
@@ -167,6 +264,10 @@ def render_routes_ts(data: dict[str, Any]) -> str:
         "",
         f"export const HIDE_FILTER_BAR_PREFIXES = {json.dumps(hide_filter_bar)} as const;",
         "",
+        f"export const COMPACT_FILTER_BAR_PREFIXES = {json.dumps(compact_filter_bar)} as const;",
+        "",
+        f"export const ADMIN_PAGE_PREFIXES = {json.dumps(admin_page_prefixes)} as const;",
+        "",
         f"export const PUBLIC_PAGE_PREFIXES = {json.dumps(public_pages)} as const;",
         "",
         f"export const WIZARD_EXEMPT_PREFIXES = {json.dumps(wizard_exempt)} as const;",
@@ -178,6 +279,8 @@ def render_routes_ts(data: dict[str, Any]) -> str:
         f"export const CLOUD_RAW_SCAN_PREFIXES = {json.dumps(cloud_raw_scan)} as const;",
         "",
         f"export const CLOUD_ROLLUP_WORKER_PREFIXES = {json.dumps(cloud_rollup)} as const;",
+        "",
+        f"export const GENERATED_ROUTE_MANIFEST: readonly GeneratedRouteManifestEntry[] = {json.dumps(manifest, indent=2)};",
         "",
     ]
     return "\n".join(lines)
@@ -221,6 +324,7 @@ def render_routes_rust(data: dict[str, Any]) -> str:
     unauth_static = [r["path"] for r in routes if r.get("cloud_unauthenticated_static")]
     setup_pages = [r["path"] for r in routes if r.get("setup_page")]
     legacy_auth = [r["path"] for r in routes if r.get("legacy_auth_redirect")]
+    known_segments = sorted({seg for r in routes for seg in str(r["path"]).split("/") if seg})
     blocks = [
         "// Generated by scripts/generate_route_catalog.py from catalog_data/routes.json. Do not edit.",
         "",
@@ -233,6 +337,8 @@ def render_routes_rust(data: dict[str, Any]) -> str:
         _rust_str_array("SETUP_PAGE_ROUTES", setup_pages),
         "",
         _rust_str_array("LEGACY_AUTH_REDIRECT_ROUTES", legacy_auth),
+        "",
+        _rust_str_array("KNOWN_ROUTE_SEGMENTS", known_segments),
         "",
     ]
     rendered = "\n".join(blocks)
@@ -288,6 +394,10 @@ def render_vcl_file(data: dict[str, Any], vcl_text: str) -> str:
     admin_roots = _dedup([r["path"].lstrip("/") for r in routes if r.get("admin_page_root")])
     unauth_static = _dedup([r["path"].lstrip("/") for r in routes if r.get("cloud_unauthenticated_static")])
     fetch_pass = _dedup([*extra_pass, *pass_auth, *admin_roots])
+    cloud_catalog = json.loads(CLOUD_CATALOG_JSON_PATH.read_text(encoding="utf-8"))
+    fos_regions = list((cloud_catalog.get("fos_regions") or {}).keys())
+    if not fos_regions:
+        raise ValueError(f"Missing fos_regions in {CLOUD_CATALOG_JSON_PATH}")
 
     replacements: list[tuple[re.Pattern[str], str, str]] = [
         (_VCL_ROUTES_BLOCK_RE, render_vcl_routes_block(data), "#ROUTES_BEGIN / #ROUTES_END"),
@@ -345,6 +455,19 @@ def render_vcl_file(data: dict[str, Any], vcl_text: str) -> str:
                 ]
             ),
             "#ROUTES_FETCH_PASS_BEGIN / #ROUTES_FETCH_PASS_END",
+        ),
+        (
+            _VCL_FOS_REGIONS_BLOCK_RE,
+            "\n".join(
+                [
+                    "      #FOS_REGIONS_BEGIN",
+                    f'      if (req.http.x-flp-fos-region !~ "^({"|".join(fos_regions)})$") {{',
+                    '        error 621 "Not Found";',
+                    "      }",
+                    "      #FOS_REGIONS_END",
+                ]
+            ),
+            "#FOS_REGIONS_BEGIN / #FOS_REGIONS_END",
         ),
     ]
     out = vcl_text

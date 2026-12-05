@@ -832,8 +832,8 @@ describe('resolveDefaultSsrRangeKey & SSR-seed key ↔ client first-paint key by
     {
       name: 'Security',
       buildKeys: (serviceId: string, rangeToken: string, anchor: string) => [
-        ['security', 'aggregates', serviceId, rangeToken, anchor, {}, SECURITY_SSR_DEFAULTS.bucketSeconds],
-        ['security', 'aggregates', serviceId, rangeToken, anchor, {}, 3600],
+        ['security', 'aggregates', serviceId, rangeToken, anchor, {}, SECURITY_SSR_DEFAULTS.bucketSeconds, false],
+        ['security', 'aggregates', serviceId, rangeToken, anchor, {}, 3600, false],
       ],
     },
     {

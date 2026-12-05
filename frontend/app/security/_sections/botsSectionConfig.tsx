@@ -4,7 +4,16 @@ import React from 'react'
 import type { ColumnDef } from '@/lib/table'
 import { formatDate, formatBytes, formatCount } from '@/lib/utils'
 import { FilterValueCell } from '@/components/DataTable'
-import { createDimensionBreakdownColumns, type DimensionBreakdownSpec } from '@/components/DimensionBreakdownCard'
+import {
+  createDimensionBreakdownColumns,
+  defaultBreakdownColumnIds,
+  type DimensionBreakdownSpec,
+} from '@/components/DimensionBreakdownCard'
+import {
+  SECURITY_OPT_IN_BREAKDOWNS,
+  SECURITY_SHARED_BREAKDOWN_SPECS,
+  type SecurityOptInSection,
+} from '@/lib/cloud-engine/security-breakdowns'
 import {
   AlertTriangle,
   Bot,
@@ -416,25 +425,60 @@ export const ngwafBotColumns: ColumnDef<NgwafVerifiedBot>[] = [
   },
 ]
 
-export const TLS_FINGERPRINT_BREAKDOWN_SPEC: DimensionBreakdownSpec = {
-  section: 'tls_fingerprints',
-  keyField: 'fingerprint',
-  keyHeader: 'Cipher Fingerprint (SHA)',
-  filterColumn: 'tls_client_hello',
-  keyMaxWidthClass: 'max-w-[200px]',
-  includeUniqIp: true,
-  includeSharePct: false,
+export const TLS_FINGERPRINT_BREAKDOWN_SPEC: DimensionBreakdownSpec = SECURITY_SHARED_BREAKDOWN_SPECS.tls_fingerprints
+
+export const TLS_CIPHER_BREAKDOWN_SPEC: DimensionBreakdownSpec = SECURITY_SHARED_BREAKDOWN_SPECS.tls_ciphers
+
+/** Opt-in security breakdown sections gated on catalog field activation. */
+export const SECURITY_OPT_IN_BREAKDOWN_SECTIONS = SECURITY_OPT_IN_BREAKDOWNS
+
+export interface OptInSecurityBreakdownCardConfig {
+  section: SecurityOptInSection
+  spec: DimensionBreakdownSpec
+  title: string
+  icon: React.ComponentType<{ className?: string }>
+  helpKey: keyof ReturnType<typeof getSecurityInfo>
+  loadingMessage: string
+  emptyMessage: string
+  optInFieldId: string
+  columnIds: readonly string[]
 }
 
-export const TLS_CIPHER_BREAKDOWN_SPEC: DimensionBreakdownSpec = {
-  section: 'tls_ciphers',
-  keyField: 'cipher',
-  keyHeader: 'Cipher Suite',
-  filterColumn: 'tls_cipher',
-  keyMaxWidthClass: 'max-w-[260px]',
-  includeUniqIp: true,
-  includeSharePct: true,
+const OPT_IN_UI_METADATA: Record<
+  SecurityOptInSection,
+  {
+    title: string
+    icon: React.ComponentType<{ className?: string }>
+    helpKey: keyof ReturnType<typeof getSecurityInfo>
+    loadingMessage: string
+    emptyMessage: string
+  }
+> = {
+  tls_ciphers: {
+    title: 'Client Cipher Breakdown',
+    icon: Lock,
+    helpKey: 'ciphers',
+    loadingMessage: 'Loading client TLS ciphers...',
+    emptyMessage: 'No client TLS cipher data in this time range.',
+  },
 }
+
+export const SECURITY_OPT_IN_CARD_CONFIGS: readonly OptInSecurityBreakdownCardConfig[] =
+  SECURITY_OPT_IN_BREAKDOWNS.map(({ section, field }) => {
+    const spec = SECURITY_SHARED_BREAKDOWN_SPECS[section]
+    const meta = OPT_IN_UI_METADATA[section]
+    return {
+      section,
+      spec,
+      title: meta.title,
+      icon: meta.icon,
+      helpKey: meta.helpKey,
+      loadingMessage: meta.loadingMessage,
+      emptyMessage: meta.emptyMessage,
+      optInFieldId: field,
+      columnIds: defaultBreakdownColumnIds(spec),
+    }
+  })
 
 /** Summary-served rows mark merged-sketch IP counts ≈ and top-K-cut request counts ≥. */
 export const cipherColumns = (rollup?: NetworkRollupMeta): ColumnDef<TlsCipher>[] =>

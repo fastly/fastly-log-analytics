@@ -20,6 +20,9 @@ from backend.core.catalog import (
     _NUMERIC_FIELD_MAX_LEN,
     FASTLY_LOG_LINE_DELIVER_MAX,
     LOG_FIELD_CATALOG,
+    get_edge_capture_keys,
+    get_edge_http_headers,
+    get_variable_limit_defaults,
     iter_logged_catalog_entries,
     resolve_enabled_fields,
 )
@@ -43,9 +46,12 @@ def generate_log_format(log_fields_config: dict) -> str:
     limits = log_fields_config.get("field_limits") or {}
     custom_fields = [cf for cf in log_fields_config.get("custom_fields", []) if cf.get("enabled", True)]
 
+    variable_limits = get_variable_limit_defaults()
+    edge_headers = get_edge_http_headers()
+    capture_keys = get_edge_capture_keys()
     budget = FASTLY_LOG_LINE_DELIVER_MAX - (2 + len(enabled) * 5 + len(custom_fields) * 5)
     for field in LOG_FIELD_CATALOG:
-        if field["id"] in enabled and field["id"] not in ("url", "ua", "referer"):
+        if field["id"] in enabled and field["id"] not in variable_limits:
             budget -= int(field.get("typical_bytes", 0) or 0)
 
     parts = []
@@ -55,7 +61,7 @@ def generate_log_format(log_fields_config: dict) -> str:
         vcl = field["vcl"]
         fid = field["id"]
         if fid == "url":
-            limit = max(0, min(int(limits.get("url", 2000)), budget))
+            limit = max(0, min(int(limits.get("url", variable_limits["url"])), budget))
             budget -= limit
             url_expr = "req.url"
 
@@ -76,14 +82,19 @@ def generate_log_format(log_fields_config: dict) -> str:
                         url_expr = f'regsuball({url_expr}, "({escaped_p}=)[^&]+", "\\1REDACTED")'
 
             vcl = vcl.replace("substr(req.url, 0, 2000)", f"substr({url_expr}, 0, {limit // 6})")
-        elif fid in ("ua", "referer"):
-            lim = max(0, min(int(limits.get(fid, 1000)), budget))
+        elif fid in edge_headers and fid in variable_limits:
+            lim = max(0, min(int(limits.get(fid, variable_limits[fid])), budget))
             budget -= lim
-            hdr = "User-Agent" if fid == "ua" else "Referer"
+            hdr = edge_headers[fid]
+            cap_key = capture_keys.get(fid, fid)
             vcl = (
-                f'"{fid}":"%{{json.escape(substr(if(req.http.x-fos-edge-data:{fid} != "",'
-                f' req.http.x-fos-edge-data:{fid}, req.http.{hdr}), 0, {lim // 6}))}}V"'
+                f'"{fid}":"%{{json.escape(substr(if(req.http.x-fos-edge-data:{cap_key} != "",'
+                f' req.http.x-fos-edge-data:{cap_key}, req.http.{hdr}), 0, {lim // 6}))}}V"'
             )
+        elif fid in variable_limits:
+            lim = max(0, min(int(limits.get(fid, variable_limits[fid])), budget))
+            budget -= lim
+            vcl = vcl.replace(f", 0, {variable_limits[fid]})", f", 0, {lim // 6})")
         parts.append(vcl)
 
     sorted_cfs = sorted(custom_fields, key=lambda x: x["name"])

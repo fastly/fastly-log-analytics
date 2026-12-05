@@ -33,6 +33,7 @@ ALTER TABLE request_facts
     ADD INDEX IF NOT EXISTS idx_cf_rid custom_fields['rid'] TYPE bloom_filter(0.01) GRANULARITY 1,
     ADD INDEX IF NOT EXISTS idx_cf_edge_sid custom_fields['edge_sid'] TYPE bloom_filter(0.01) GRANULARITY 1;
 
+-- CF_MATERIALIZED_BEGIN
 ALTER TABLE request_facts
     ADD COLUMN IF NOT EXISTS `_cf__bot_name` LowCardinality(String) MATERIALIZED custom_fields['_bot_name'],
     ADD COLUMN IF NOT EXISTS `_cf_age` String MATERIALIZED custom_fields['age'],
@@ -92,11 +93,15 @@ ALTER TABLE request_facts
     ADD COLUMN IF NOT EXISTS `_cf_rid` String MATERIALIZED custom_fields['rid'],
     ADD COLUMN IF NOT EXISTS `_cf_rtt_min` String MATERIALIZED custom_fields['rtt_min'],
     ADD COLUMN IF NOT EXISTS `_cf_rtt_var` String MATERIALIZED custom_fields['rtt_var'],
+    ADD COLUMN IF NOT EXISTS `_cf_sample_prob` String MATERIALIZED custom_fields['sample_prob'],
     ADD COLUMN IF NOT EXISTS `_cf_server_region` LowCardinality(String) MATERIALIZED custom_fields['server_region'],
+    ADD COLUMN IF NOT EXISTS `_cf_span_id` String MATERIALIZED custom_fields['span_id'],
     ADD COLUMN IF NOT EXISTS `_cf_status` LowCardinality(String) MATERIALIZED custom_fields['status'],
     ADD COLUMN IF NOT EXISTS `_cf_tcp_rtt` String MATERIALIZED custom_fields['tcp_rtt'],
     ADD COLUMN IF NOT EXISTS `_cf_tls` LowCardinality(String) MATERIALIZED custom_fields['tls'],
+    ADD COLUMN IF NOT EXISTS `_cf_tls_cipher` LowCardinality(String) MATERIALIZED custom_fields['tls_cipher'],
     ADD COLUMN IF NOT EXISTS `_cf_tls_ciphers_sha` LowCardinality(String) MATERIALIZED custom_fields['tls_ciphers_sha'],
+    ADD COLUMN IF NOT EXISTS `_cf_trace_id` String MATERIALIZED custom_fields['trace_id'],
     ADD COLUMN IF NOT EXISTS `_cf_transport` LowCardinality(String) MATERIALIZED custom_fields['transport'],
     ADD COLUMN IF NOT EXISTS `_cf_ttfb` String MATERIALIZED custom_fields['ttfb'],
     ADD COLUMN IF NOT EXISTS `_cf_ttl` String MATERIALIZED custom_fields['ttl'],
@@ -107,6 +112,7 @@ ALTER TABLE request_facts
     ADD COLUMN IF NOT EXISTS `_cf_waf_ms` String MATERIALIZED custom_fields['waf_ms'],
     ADD COLUMN IF NOT EXISTS `_cf_waf_resp` LowCardinality(String) MATERIALIZED custom_fields['waf_resp'],
     ADD COLUMN IF NOT EXISTS `_cf_waf_sig` LowCardinality(String) MATERIALIZED custom_fields['waf_sig'];
+-- CF_MATERIALIZED_END
 
 CREATE TABLE IF NOT EXISTS request_aggregates
 (
@@ -313,12 +319,6 @@ GROUP BY service_id, bucket_start, shape, batch_id, publication_state, url, coun
 ALTER TABLE request_facts
     ADD INDEX IF NOT EXISTS idx_mat_cf_rid _cf_rid TYPE bloom_filter(0.01) GRANULARITY 1,
     ADD INDEX IF NOT EXISTS idx_mat_cf_edge_sid _cf_edge_sid TYPE bloom_filter(0.01) GRANULARITY 1;
-
-ALTER TABLE request_facts
-    ADD COLUMN IF NOT EXISTS `_cf_trace_id` String MATERIALIZED custom_fields['trace_id'],
-    ADD COLUMN IF NOT EXISTS `_cf_sample_prob` String MATERIALIZED custom_fields['sample_prob'],
-    ADD COLUMN IF NOT EXISTS `_cf_span_id` String MATERIALIZED custom_fields['span_id'],
-    ADD COLUMN IF NOT EXISTS `_cf_tls_cipher` LowCardinality(String) MATERIALIZED custom_fields['tls_cipher'];
 
 ALTER TABLE request_facts
     ADD INDEX IF NOT EXISTS idx_mat_cf_trace_id _cf_trace_id TYPE bloom_filter(0.01) GRANULARITY 4;

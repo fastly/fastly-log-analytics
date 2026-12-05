@@ -5,10 +5,10 @@ import {
   type DuckDBAnalyticalEngine, type DuckDBColumnType,
 } from "./dashboard/duckdb";
 import { TDigest } from "./dashboard/tdigest";
-import type { DashboardFilter } from "./dashboard/filters";
+import { normalizeFilterMode, type DashboardFilter } from "./dashboard/filters";
 import type { DuckDBReadContext } from "./dashboard/duckdb";
 import { parseEpochMs, roundTo } from "./engine-utils";
-import { serviceScopeSql } from "./query-params";
+import { extractFilterFieldNames, serviceScopeSql } from "./query-params";
 
 export const IO_LARGE_IMAGE_THRESHOLD_BYTES = 51200;
 
@@ -88,7 +88,7 @@ function buildWhereClause(params: ValueQueryParams, types: Map<string, DuckDBCol
       for (const value of spec?.values ?? []) {
         filters.push({
           field: key.replace(/_\d+$/, ""), value: String(value),
-          mode: spec.mode === "exclude" ? "exclude" : "include",
+          mode: normalizeFilterMode(spec?.mode),
         });
       }
     }
@@ -526,12 +526,9 @@ export function valueScanColumns(
   const fields: string[] = sections
     ? ["timestamp", "ts_ms", "service_id", ...sections.flatMap((section) => VALUE_SECTION_COLUMNS[section])]
     : [...VALUE_SCAN_COLUMNS];
-  for (const filters of [params.filters, params.custom_filters]) {
-    if (filters == null || filters === "") continue;
-    if (typeof filters !== "object" || Array.isArray(filters)) return null;
-    fields.push(...Object.keys(filters).filter((key) => key !== "filter_mode").map((key) => key.replace(/_\d+$/, "")));
-  }
-  return [...new Set(fields)];
+  const filterCols = extractFilterFieldNames(params.filters, params.custom_filters);
+  if (filterCols === null) return null;
+  return [...new Set([...fields, ...filterCols])];
 }
 
 export async function queryValueSummaryChunked(

@@ -1,6 +1,7 @@
 import re
 from typing import Any, Literal
 
+from backend.core.catalog import get_numeric_query_columns
 from backend.core.sql_validator import escape_sql_literal
 
 _IDENT_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
@@ -8,25 +9,7 @@ _AGG_TERM_RE = re.compile(
     r"^(?:count|sum|avg|min|max|uniq|uniqExact|uniq_exact|p50|p95|p99)\(\s*(?:\*|[a-zA-Z_][a-zA-Z0-9_]*)?\s*\)(?:\s+as\s+[a-zA-Z_][a-zA-Z0-9_]*)?$",
     re.IGNORECASE,
 )
-_NUMERIC_PIPE_COLUMNS = frozenset(
-    {
-        "status",
-        "elapsed",
-        "ttfb",
-        "resp_bytes",
-        "asn",
-        "ottfb",
-        "ottlb",
-        "oconnect_ms",
-        "ost",
-        "obytes",
-        "oretries",
-        "metric_value",
-        "error_line",
-        "error_col",
-        "ts_ms",
-    }
-)
+_NUMERIC_PIPE_COLUMNS = get_numeric_query_columns() | frozenset({"metric_value", "error_line", "error_col"})
 
 
 class PipeCompilerError(Exception):

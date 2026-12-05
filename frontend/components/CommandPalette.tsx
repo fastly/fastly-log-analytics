@@ -13,8 +13,10 @@ import {
   CommandSeparator,
 } from '@/components/ui/command'
 import { isCloudMode } from '@/lib/cloud-engine/mode'
+import { useBootstrapCacheSelector, useIsAnalyst } from '@/hooks/useBootstrap'
+import { useServiceStore } from '@/stores/filterStore'
+import { isServiceNavItemVisible } from '@/components/AppLayoutChrome'
 import {
-  CLOUD_PRUNED_NAV_HREFS,
   SERVICE_NAV_SPECS,
   SYSTEM_NAV_SPECS,
 } from '@/lib/generated/routes.generated'
@@ -47,15 +49,30 @@ export function CommandPalette() {
   }, [])
 
   const cloudMode = isCloudMode()
-  const navItems = React.useMemo(
-    () => [
-      ...SERVICE_NAV_SPECS.filter(
-        (item) => (!cloudMode || !CLOUD_PRUNED_NAV_HREFS.has(item.href)) && (cloudMode || !item.cloudOnly),
-      ),
-      ...SYSTEM_NAV_SPECS.filter((item) => cloudMode || !item.cloudOnly),
-    ],
-    [cloudMode],
+  const isAnalyst = useIsAnalyst()
+  const storeActiveServiceId = useServiceStore((s) => s.activeServiceId)
+  const activeFlags = useBootstrapCacheSelector(
+    (data) => {
+      const svcs =
+        (data?.services as Array<{ service_id?: string; cmcd_enabled?: boolean; rum_enabled?: boolean }> | undefined) ??
+        []
+      const currentId = storeActiveServiceId || (data?.active_service_id as string | undefined)
+      const svc = svcs.find((s) => s.service_id === currentId)
+      return { cmcd: svc?.cmcd_enabled === true, rum: svc?.rum_enabled === true }
+    },
+    { cmcd: false, rum: false },
   )
+  const navItems = React.useMemo(() => {
+    const navCtx = { cloudMode, isAnalyst, hasCmcd: activeFlags.cmcd, hasRum: activeFlags.rum }
+    return [
+      ...SERVICE_NAV_SPECS.filter((item) => isServiceNavItemVisible(item, navCtx)),
+      ...SYSTEM_NAV_SPECS.filter(
+        (item) =>
+          (cloudMode || !item.cloudOnly) &&
+          (!isAnalyst || (cloudMode ? item.analystCloudVisible : item.analystVisible)),
+      ),
+    ]
+  }, [cloudMode, isAnalyst, activeFlags.cmcd, activeFlags.rum])
 
   return (
     <Dialog open={open} onOpenChange={setOpen}>

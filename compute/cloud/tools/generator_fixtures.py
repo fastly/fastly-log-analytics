@@ -124,6 +124,7 @@ def main(reference: Path, lint: bool = False) -> None:
             "EDGE_DATA_MAPPING",
             "_SCRUB_HEADERS",
             "_resolve_enabled_custom_fields",
+            "_group_capture_enabled",
             "get_scrub_vcl_statements",
             "get_capture_vcl_statements",
             "generate_capture_vcl",
@@ -798,9 +799,16 @@ def lint_cases(reference: Path, namespace: dict[str, Any], cases: list[dict[str,
 def sync_catalog_and_templates(
     catalog_path: Path | None = None,
     templates_path: Path | None = None,
+    *,
+    check: bool = False,
 ) -> None:
-    """Export catalog.json and templates.json directly from the unified repo's backend/ modules."""
+    """Export or drift-check catalog.json, cmcd.json, templates.json, and generator_fixtures.json."""
     import argparse  # noqa: F401
+
+    pending_outputs: list[tuple[Path, str]] = []
+
+    def emit(path: Path, value: Any) -> None:
+        pending_outputs.append((path, json.dumps(value, indent=2, ensure_ascii=False) + "\n"))
 
     repo_root = ROOT.parents[1]
     if str(repo_root) not in sys.path:
@@ -834,6 +842,7 @@ def sync_catalog_and_templates(
             "EDGE_DATA_MAPPING",
             "_SCRUB_HEADERS",
             "_resolve_enabled_custom_fields",
+            "_group_capture_enabled",
             "get_scrub_vcl_statements",
             "get_capture_vcl_statements",
             "generate_capture_vcl",
@@ -881,14 +890,22 @@ def sync_catalog_and_templates(
             "label": raw_field["label"],
             "description": raw_field["description"],
         }
-        for opt_key in ("formatter", "precision", "unit", "note", "wire_slot"):
+        for opt_key in (
+            "formatter",
+            "precision",
+            "unit",
+            "note",
+            "wire_slot",
+            "default_limit",
+            "edge_http_header",
+        ):
             if opt_key in raw_field:
                 item[opt_key] = raw_field[opt_key]
         item["vcl"] = raw_field["vcl"]
         item["vcl_format"] = raw_field["vcl_format"]
         item["duckdb_type"] = raw_field["sql_type"]
         item["typical_bytes"] = raw_field["typical_bytes"]
-        for flag_key in ("individually_toggleable", "pii", "default_off"):
+        for flag_key in ("individually_toggleable", "pii", "default_off", "origin_timing_hook"):
             if flag_key in raw_field:
                 item[flag_key] = raw_field[flag_key]
         item["required_by"] = list(raw_field.get("required_by", []))
@@ -913,13 +930,11 @@ def sync_catalog_and_templates(
         grp_copy["fields"] = [f["id"] for f in grp_fields]
         groups_out.append(grp_copy)
 
-    enum_encodings = {
-        "CONN_SPEED_ENCODE": dict(catalog.CONN_SPEED_ENCODE),
-        "PROXY_TYPE_ENCODE": dict(catalog.PROXY_TYPE_ENCODE),
-        "PROXY_DESC_ENCODE": dict(catalog.PROXY_DESC_ENCODE),
-    }
+    enum_field_tables, enum_encodings = catalog.get_vcl_enum_encoding_tables()
+    scoring_mod = importlib.import_module("backend.core.system_custom_fields")
+    scoring_fields_out = [{**cf, "duckdb_type": cf["sql_type"]} for cf in scoring_mod._SCORING_CUSTOM_FIELDS]
     out_catalog_path = catalog_path or (ROOT / "src/logging/catalog.json")
-    write(
+    emit(
         out_catalog_path,
         {
             "fields": fields_out,
@@ -930,13 +945,13 @@ def sync_catalog_and_templates(
             "reserved": sorted(catalog._DUCKDB_RESERVED),
             "summary_fields": catalog.get_cloud_summary_fields(),
             "ip_sketch_fields": catalog.get_cloud_ip_sketch_fields(),
+            "virtual_csv_columns": catalog.get_virtual_csv_columns(),
+            "pii_filter_keys": sorted(catalog.get_ip_pii_fields() | catalog.get_session_pii_fields()),
             "enum_encodings": enum_encodings,
-            "CONN_SPEED_ENCODE": dict(catalog.CONN_SPEED_ENCODE),
-            "PROXY_TYPE_ENCODE": dict(catalog.PROXY_TYPE_ENCODE),
-            "PROXY_DESC_ENCODE": dict(catalog.PROXY_DESC_ENCODE),
-            "c_speed_encode": dict(catalog.CONN_SPEED_ENCODE),
-            "p_type_encode": dict(catalog.PROXY_TYPE_ENCODE),
-            "p_desc_encode": dict(catalog.PROXY_DESC_ENCODE),
+            "enum_field_tables": enum_field_tables,
+            "scoring_fields": scoring_fields_out,
+            **enum_encodings,
+            **{f"{fid}_encode": tbl for fid, tbl in ((k, enum_encodings[v]) for k, v in enum_field_tables.items())},
             "fos_regions": dict(fastly_client_ns["SHIELD_MAP"]),
         },
     )
@@ -956,7 +971,7 @@ def sync_catalog_and_templates(
             {("duckdb_type" if k == "sql_type" else k): v for k, v in field.items()}
             for field in cmcd_mod._CMCD_CUSTOM_FIELDS
         ]
-    write(
+    emit(
         cmcd_path,
         {
             "fields": cmcd_fields,
@@ -980,7 +995,7 @@ def sync_catalog_and_templates(
     )
 
     out_templates_path = templates_path or (ROOT / "vcl/capture/templates.json")
-    write(
+    emit(
         out_templates_path,
         {
             "base": {k: base[k] for k in ("miss", "pass", "recv_reset")},
@@ -1050,22 +1065,25 @@ def sync_catalog_and_templates(
                             and "unset req.http.x-req-id;" not in body_str
                         ):
                             snippet["body"] = body_str.replace(fos_line, rum_req_lines)
-        load_log_format = None
-        if any("J" in (case.get("config") or {}).get("groups", []) for case in fixtures_data.get("cases", [])):
-            ep_ns = dict(namespace)
-            definitions(repo_root / "backend/provision/fastly_api.py", {"load_log_format"}, ep_ns)
-            load_log_format = ep_ns["load_log_format"]
+        ep_ns = dict(namespace)
+        definitions(repo_root / "backend/provision/fastly_api.py", {"load_log_format"}, ep_ns)
+        load_log_format = ep_ns["load_log_format"]
         for case in fixtures_data.get("cases", []):
-            groups = (case.get("config") or {}).get("groups", [])
-            if "J" in groups and load_log_format is not None:
-                cfg = case["config"]
+            raw_cfg = case.get("config") or {}
+            cfg = dict(raw_cfg)
+            if "groups" not in cfg and "preset" not in cfg:
+                cfg["groups"] = []
+            groups = cfg.get("groups") or []
+            case["enabled"] = sorted(catalog.resolve_enabled_fields(cfg))
+            case["estimate_bytes"] = catalog.estimate_log_line_bytes(cfg)
+            new_fmt = namespace["generate_log_format"](cfg)
+            if len(new_fmt) <= 12_288:
                 old_fmt = case.get("format", "")
                 old_loaded = case.get("loaded_format", "")
                 old_routed = case.get("routed_format")
-                new_fmt = namespace["generate_log_format"](cfg)
                 new_loaded = load_log_format(cfg)
-                routed_cfg = {k: cfg[k] for k in ("groups", "custom_fields", "field_overrides") if k in cfg}
-                new_routed = namespace["generate_log_format"](routed_cfg) if old_routed else None
+                routed_cfg = {k: raw_cfg[k] for k in ("groups", "custom_fields", "field_overrides") if k in raw_cfg}
+                new_routed = load_log_format(routed_cfg) if old_routed else None
                 case["format"] = new_fmt
                 case["loaded_format"] = new_loaded
                 case["hash"] = namespace["format_hash"](cfg)
@@ -1089,7 +1107,7 @@ def sync_catalog_and_templates(
                     if canon_key in case:
                         case[canon_key] = [json.dumps(b, sort_keys=True, separators=(",", ":")) for b in bodies]
             if "M" in groups:
-                updated_capture = capture(case["config"])
+                updated_capture = capture(cfg)
                 if "deliver" in updated_capture:
                     case["capture"]["deliver"] = updated_capture["deliver"]
                     for snippet in case.get("snippets", []):
@@ -1097,8 +1115,32 @@ def sync_catalog_and_templates(
                             snippet["body"] = (
                                 f"# Section 6: Log Field Capture (vcl_deliver)\n{updated_capture['deliver']}"
                             )
+        for vcase in fixtures_data.get("validations", []):
+            raw_field = vcase.get("field") or {}
+            if raw_field.get("collection_stage") == "deliver" or raw_field.get("name") == "select":
+                py_field = dict(raw_field)
+                if "duckdb_type" in py_field and "sql_type" not in py_field:
+                    py_field["sql_type"] = py_field.pop("duckdb_type")
+                vcase["errors"] = [
+                    err.replace("'sql_type'", "'duckdb_type'") for err in catalog.validate_custom_field(py_field, [])
+                ]
         fixtures_data["golden_vectors"] = _build_golden_vectors(repo_root)
-        write(fixtures_path, fixtures_data)
+        emit(fixtures_path, fixtures_data)
+
+    if check:
+        stale = [
+            str(path.relative_to(repo_root)) if path.is_relative_to(repo_root) else str(path)
+            for path, rendered in pending_outputs
+            if not path.is_file() or path.read_text(encoding="utf-8") != rendered
+        ]
+        if stale:
+            print("Stale generated compute catalog/fixtures: " + ", ".join(stale), file=sys.stderr)
+            raise SystemExit(1)
+        return
+
+    for path, rendered in pending_outputs:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(rendered, encoding="utf-8")
 
 
 def _fnv1a32_py(data: bytes) -> int:
@@ -1267,6 +1309,7 @@ if __name__ == "__main__":
     parser.add_argument("--catalog", type=Path, default=None, help="Output path for catalog.json")
     parser.add_argument("--templates", type=Path, default=None, help="Output path for templates.json")
     parser.add_argument("--write", action="store_true", help="Write catalog.json and templates.json")
+    parser.add_argument("--check", action="store_true", help="Fail without writing if generated outputs are stale")
     parser.add_argument("--sync-in-repo", action="store_true", help="Sync catalog, templates, and fixtures in-repo")
     parser.add_argument("--lint", action="store_true", help="Run falco lint on generated fixtures")
     parser.add_argument(
@@ -1276,4 +1319,8 @@ if __name__ == "__main__":
     if parsed.rebuild_fixtures and parsed.reference:
         main(Path(parsed.reference).resolve(), lint=parsed.lint)
     else:
-        sync_catalog_and_templates(catalog_path=parsed.catalog, templates_path=parsed.templates)
+        sync_catalog_and_templates(
+            catalog_path=parsed.catalog,
+            templates_path=parsed.templates,
+            check=parsed.check,
+        )

@@ -1,5 +1,6 @@
 import {
   duckSqlString,
+  FIELD_DUCKDB_TYPES,
   getDuckDBEngine,
   type DuckDBAnalyticalEngine,
   type DuckDBReadContext,
@@ -8,7 +9,7 @@ import type { FiltersPayload } from "@/types/api";
 import type { AssetsSection } from "./rollup-sections";
 import { cloudActiveLogFieldIds } from "./active-log-fields";
 import { roundTo } from "./engine-utils";
-import { analyticsFiltersToSql, rangeServiceSql } from "./query-params";
+import { analyticsFiltersToSql, extractFilterFieldNames, rangeServiceSql } from "./query-params";
 
 export const LARGE_UNCOMPRESSED_THRESHOLD_BYTES = 10240;
 export const LOW_TTL_THRESHOLD_SECONDS = 3600;
@@ -24,6 +25,7 @@ export interface AssetsQueryParams {
   end_time?: string | number;
   service_id?: string;
   filters?: readonly AssetFilterClause[] | FiltersPayload;
+  custom_filters?: FiltersPayload;
   engine?: Pick<DuckDBAnalyticalEngine, "executeSql" | "getPresentColumns"> & Partial<Pick<DuckDBReadContext, "getCustomColumnTypes">>;
   customColumnTypes?: ReturnType<DuckDBReadContext["getCustomColumnTypes"]>;
   /** Cloud only: answer just these sections (all when absent or empty). */
@@ -291,26 +293,41 @@ export function computeSummaryFromDims(
   };
 }
 
-const ALLOWED_FILTER_COLS = new Set([
+const ASSET_FILTER_IDENT_RE = /^[a-zA-Z_][a-zA-Z0-9_]{0,63}$/;
+const LEGACY_ASSET_FILTER_COLS = new Set([
   "asset_type",
   "cache_status",
   "content_encoding",
-  "content_type",
-  "host",
-  "url",
   "path",
-  "status",
   "fastly_pop",
   "geo_country",
 ]);
 
+function isAllowedAssetFilterCol(
+  column: string,
+  customColumns?: ReadonlyMap<string, string> | ReadonlySet<string>,
+): boolean {
+  if (!ASSET_FILTER_IDENT_RE.test(column)) return false;
+  return (
+    LEGACY_ASSET_FILTER_COLS.has(column) ||
+    Object.hasOwn(FIELD_DUCKDB_TYPES, column) ||
+    Boolean(customColumns?.has(column))
+  );
+}
+
 function buildAssetsWhere(params: AssetsQueryParams): string {
   const clauses: string[] = [rangeServiceSql(params)];
-  if (params.filters && !Array.isArray(params.filters)) {
-    clauses.push(analyticsFiltersToSql(params.filters as FiltersPayload, params.customColumnTypes));
+  if ((params.filters && !Array.isArray(params.filters)) || params.custom_filters) {
+    clauses.push(
+      analyticsFiltersToSql(
+        (Array.isArray(params.filters) ? undefined : params.filters) as FiltersPayload | undefined,
+        params.customColumnTypes,
+        params.custom_filters,
+      ),
+    );
   }
   for (const f of Array.isArray(params.filters) ? params.filters : []) {
-    if (!ALLOWED_FILTER_COLS.has(f.column)) continue;
+    if (!isAllowedAssetFilterCol(f.column, params.customColumnTypes)) continue;
     const rawVal = String(f.value ?? "");
     const colExpr =
       f.column === "cache_status"
@@ -519,18 +536,35 @@ export const ASSETS_SCAN_COLUMNS = [
  * URL-table requests coalesce onto one `file.scopedKey` and DuckDB registration.
  * Null when the filters can't name theirs.
  */
-export function assetsScanColumns(filters: unknown, _sections?: unknown): string[] | null {
+export function assetsScanColumns(
+  filters: unknown,
+  _sections?: unknown,
+  customFilters?: unknown,
+  customColumns?: ReadonlyMap<string, string> | ReadonlySet<string> | Iterable<string>,
+): string[] | null {
   const columns: string[] = [...ASSETS_SCAN_COLUMNS];
+  if (filters != null && filters !== "" && typeof filters !== "object") return null;
+  const customCols = extractFilterFieldNames(undefined, customFilters);
+  if (customCols === null) return null;
+  columns.push(...customCols);
   if (filters == null || filters === "") return [...new Set(columns)];
-  if (typeof filters !== "object") return null;
-  if (!Array.isArray(filters)) return [...new Set([...columns, ...Object.keys(filters)])];
+  if (!Array.isArray(filters)) {
+    const filterCols = extractFilterFieldNames(filters);
+    return filterCols === null ? null : [...new Set([...columns, ...filterCols])];
+  }
+  const customColLookup =
+    customColumns && "has" in customColumns
+      ? customColumns
+      : customColumns
+        ? new Set(customColumns)
+        : undefined;
   const fields: string[] = [];
   for (const clause of filters as unknown[]) {
     if (!clause || typeof clause !== "object") return null;
     const column = (clause as { column?: unknown }).column;
     // `buildAssetsWhere` reads a `cache_status` filter through `COALESCE(cache_status, cache, ...)`.
     // An `asset_type` filter matches the URL-derived type, so it reads no column of its own.
-    if (typeof column === "string" && ALLOWED_FILTER_COLS.has(column) && column !== "asset_type") {
+    if (typeof column === "string" && isAllowedAssetFilterCol(column, customColLookup) && column !== "asset_type") {
       fields.push(column, ...column === "cache_status" ? ["cache"] : []);
     }
   }

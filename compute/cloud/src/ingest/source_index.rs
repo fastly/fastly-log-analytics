@@ -160,7 +160,7 @@ pub(crate) fn handle_authorized_worker<R: Runtime>(
         || input.service_id.is_empty()
         || input.service_id.len() > 64
         || !input.service_id.bytes().all(|b| b.is_ascii_alphanumeric())
-        || !crate::admin::REGIONS.contains(&input.region.as_str())
+        || !crate::catalog::is_valid_fos_region(input.region.as_str())
         || !crate::admin::valid_bucket(&input.bucket)
         || !super::retention::safe_scope(&input.prefix)
         || input.plan_id.len() != 12

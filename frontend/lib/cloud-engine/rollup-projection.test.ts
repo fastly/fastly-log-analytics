@@ -177,6 +177,7 @@ const PAGES: Record<string, Page> = {
       security("/api/security/aggregates", SECURITY_ALL),
       security("/api/security/bundle", { ...SECURITY_ALL, mask_ips: true }),
     ],
+    elsewhere: ["group field_ip_totals"],
   },
   threatIntel: {
     spec: SECURITY_THREAT_INTEL_SUMMARY_SPEC,

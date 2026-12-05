@@ -26,7 +26,8 @@ import { summarizeBotEfficiencyRows, summarizeWellKnownBotRows } from "./bots/su
 import { hasFilterValues, SECURITY_ROLLUP_SECTIONS } from "./rollup-sections";
 import { loadAsnNames } from "./asn-names";
 import { readSecurityResidual, SECURITY_RESIDUAL_MAX_BYTES } from "./security-residual";
-import { dimensionBreakdownFromRollup } from "./breakdowns";
+import { GENERATED_CLOUD_IP_SKETCH_FIELDS } from "../generated/catalogMeta.generated";
+import { dimensionBreakdownFromRollup, type CloudDimensionBreakdownSpec } from "./breakdowns";
 import {
   bucketOf,
   decodeProxyType,
@@ -58,12 +59,23 @@ type Source = Pick<FileSource, "fetchJson"> & SummaryProjectionSource;
 
 const FIVE_MINUTES_MS = 300_000;
 const HOUR_MS = 3_600_000;
-const TLS = "tls_ciphers_sha";
-const TLS_CIPHER = "tls_cipher";
+const BREAKDOWN_SPECS = Object.values(SECURITY_DIMENSION_BREAKDOWNS);
+const TLS = SECURITY_DIMENSION_BREAKDOWNS.tls_fingerprints.field;
 const REF_STEM = "_ref_stem";
 /** The `all_fields` values the sections read; others are skipped while decoding. */
-const FIELDS = new Set([TLS, TLS_CIPHER, "conn_requests", "p_type", "is_ipv6", "ua", REF_STEM]);
-const SKETCH_FIELDS = new Set([TLS, TLS_CIPHER, REF_STEM]);
+const FIELDS = new Set([
+  ...BREAKDOWN_SPECS.map((spec) => spec.field),
+  "conn_requests",
+  "p_type",
+  "is_ipv6",
+  "ua",
+  REF_STEM,
+]);
+const SKETCH_FIELDS = new Set([
+  ...GENERATED_CLOUD_IP_SKETCH_FIELDS,
+  ...BREAKDOWN_SPECS.filter((spec) => spec.includeUniqIp).map((spec) => spec.field),
+  REF_STEM,
+]);
 const WELLKNOWN_UA_CANDIDATES = 5000;
 const WELLKNOWN_UA_MATCHES = 500;
 const BOT_EFFICIENCY_UA_LIMIT = 2000;
@@ -74,7 +86,7 @@ const IPV6_TRUE = new Set(["1", "true", "t", "yes"]);
 const GROUPS = ["overview", "time_series", "bins", "dim_totals", "field_totals", "all_fields"];
 const PROXY_COLUMNS = ["ip", "asn", "rtt_min", "tcp_rtt", "lat_sum", "lon_sum", "pop"];
 const ONLY: Record<string, readonly string[]> = {
-  count: ["all_fields", "field_totals", "bot_ua"],
+  count: ["all_fields", "field_totals", "field_ip_totals", "bot_ua"],
   requests: ["overview", "time_series", "bins", "bot_ua", "dim_totals"],
   ip_sketch: ["all_fields_ip"],
   value_max: ["header_ip"],
@@ -108,20 +120,28 @@ export const SECURITY_SUMMARY_SPEC = defineSummarySpec({
     requests: ["overview", "time_series", "bins"],
   },
 });
-/** And with the TLS fingerprints, whose IP counts merge the `all_fields_ip` sketches. */
+/** And with the TLS fingerprints and breakdowns, whose IP counts merge the `all_fields_ip` sketches. */
 export const SECURITY_TLS_SUMMARY_SPEC = defineSummarySpec({
-  groups: [...GROUPS, "all_fields_ip"],
+  groups: [...GROUPS, "all_fields_ip", "field_ip_totals"],
   columns: ["count", "requests", "ip_sketch"],
   only: {
-    count: ["all_fields", "field_totals"],
+    count: ["all_fields", "field_totals", "field_ip_totals"],
     requests: ["overview", "time_series", "bins"],
     ip_sketch: ["all_fields_ip"],
   },
 });
 
+const BREAKDOWN_SECTION_READS = Object.fromEntries(
+  BREAKDOWN_SPECS.map((spec) => [
+    spec.section,
+    spec.includeUniqIp
+      ? { groups: ["all_fields", "all_fields_ip", "field_totals", "field_ip_totals"], columns: ["count", "ip_sketch"] }
+      : { groups: ["all_fields", "field_totals"], columns: ["count"] },
+  ]),
+) as Record<(typeof BREAKDOWN_SPECS)[number]["section"], { groups: string[]; columns: string[] }>;
+
 const SECTION_READS: Record<SecuritySectionName, { groups: string[]; columns: string[] }> = {
-  tls_fingerprints: { groups: ["all_fields", "all_fields_ip", "field_totals"], columns: ["count", "ip_sketch"] },
-  tls_ciphers: { groups: ["all_fields", "all_fields_ip", "field_totals"], columns: ["count", "ip_sketch"] },
+  ...BREAKDOWN_SECTION_READS,
   fingerprint_coverage: { groups: ["overview", "all_fields", "field_totals"], columns: ["requests", "count"] },
   req_size_dist: { groups: ["bins", "dim_totals"], columns: ["requests"] },
   conn_reuse_dist: { groups: ["all_fields", "field_totals"], columns: ["count"] },
@@ -179,6 +199,10 @@ export type SecuritySummary = {
   totals: Map<string, { count: number; truncated: boolean }>;
   /** Distinct-IP HLL sketches keyed by summary field name -> field value. */
   ipSketches: Map<string, Map<string, Hll>>;
+  /** True when the summary carries `field_ip_totals` provenance rows. */
+  hasFieldIpTotals: boolean;
+  /** `field_ip_totals`: IP-attributed row count per sketched field. */
+  ipTotals: Map<string, number>;
   /** `${group}/${field}` of every `dim_totals` row, and of those cut to their top K. */
   groups: Set<string>;
   groupsCut: Set<string>;
@@ -227,8 +251,8 @@ export async function decodeSecuritySummary(
     ["bundle", "bucket", "field", "value", "truncated", "count", "requests"].map(col);
   const out: SecuritySummary = {
     requests: 0, minutes: [], bins: new Map(), binsCut: new Set(), fields: new Map(), totals: new Map(),
-    ipSketches: new Map(), groups: new Set(), groupsCut: new Set(), bandwidth: 0, headerIp: new Map(),
-    botUa: new Map(), fp: new Map(), fpCountry: new Map(), proxy: new Map(),
+    ipSketches: new Map(), hasFieldIpTotals: false, ipTotals: new Map(), groups: new Set(), groupsCut: new Set(),
+    bandwidth: 0, headerIp: new Map(), botUa: new Map(), fp: new Map(), fpCountry: new Map(), proxy: new Map(),
   };
   const opt = (column: ArrayLike<unknown>, i: number) => (column[i] == null ? null : column[i]);
   for (let i = 0; i < rows; i++) {
@@ -310,6 +334,10 @@ export async function decodeSecuritySummary(
         out.totals.set(name, total);
         break;
       }
+      case "field_ip_totals":
+        out.hasFieldIpTotals = true;
+        out.ipTotals.set(name, (out.ipTotals.get(name) ?? 0) + num(count[i]));
+        break;
       case "all_fields": {
         if (!FIELDS.has(name)) break;
         const values = out.fields.get(name) ?? new Map<string, number>();
@@ -722,24 +750,16 @@ export async function securityAggregatesFromRollup(
     lowerBound,
   };
 
-  if (sections.has(SECURITY_DIMENSION_BREAKDOWNS.tls_fingerprints.section)) {
+  const breakdownOut = out as Record<string, unknown>;
+  for (const spec of Object.values(SECURITY_DIMENSION_BREAKDOWNS)) {
+    if (!sections.has(spec.section)) continue;
     const rows = dimensionBreakdownFromRollup(
-      SECURITY_DIMENSION_BREAKDOWNS.tls_fingerprints,
+      spec as CloudDimensionBreakdownSpec<SecuritySectionName, unknown>,
       rollup.files,
       breakdownHelpers,
     );
     if (rows === null) return null;
-    out.tls_fingerprints = rows;
-  }
-
-  if (sections.has(SECURITY_DIMENSION_BREAKDOWNS.tls_ciphers.section)) {
-    const rows = dimensionBreakdownFromRollup(
-      SECURITY_DIMENSION_BREAKDOWNS.tls_ciphers,
-      rollup.files,
-      breakdownHelpers,
-    );
-    if (rows === null) return null;
-    out.tls_ciphers = rows;
+    breakdownOut[spec.section] = rows;
   }
 
   if (sections.has("fingerprint_coverage")) {

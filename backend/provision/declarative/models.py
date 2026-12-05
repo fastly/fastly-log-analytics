@@ -11,55 +11,14 @@ from pydantic import BaseModel, Field, TypeAdapter
 
 from backend.config import is_rum_enabled
 from backend.core.catalog import (
+    get_canonical_system_field_names,
     validate_custom_field_entry,
     validate_vcl_custom_condition,
     validate_vcl_log_expression,
 )
 from backend.core.fastly.client import validate_timing_allow_origins
 
-_AUTO_INJECTED_NAMES: set[str] = {
-    "service_id",
-    "rum_cid",
-    "fastly_req_id",
-    "rum_metric_name",
-    "rum_metric_value",
-    "rum_metric_rating",
-    "rum_error_message",
-    "rum_error_stack",
-    "rum_trace_id",
-    "rum_span_id",
-    "rum_pathname",
-    "rum_connection_speed",
-    "rum_dns_ms",
-    "rum_tcp_ms",
-    "rum_tls_ms",
-    "rum_ttfb_ms",
-    "rum_raw_query",
-    "rum_body",
-    "edge_score",
-    "edge_score_l1",
-    "edge_score_l2",
-    "edge_cookie_compliance",
-    "edge_score_reason",
-    "edge_sid",
-    "edge_score_rtt_us",
-    "edge_score_exec_us",
-    "edge_matrix_version",
-    "cmcd_sid",
-    "cmcd_cid",
-    "cmcd_br",
-    "cmcd_bl",
-    "cmcd_bs",
-    "cmcd_d",
-    "cmcd_dl",
-    "cmcd_mtp",
-    "cmcd_ot",
-    "cmcd_sf",
-    "cmcd_st",
-    "cmcd_su",
-    "cmcd_tb",
-    "cmcd_rtp",
-}
+_AUTO_INJECTED_NAMES: frozenset[str] = get_canonical_system_field_names()
 
 _CANONICAL_SYSTEM_FIELDS_CACHE: dict[str, dict[str, Any]] | None = None
 
@@ -67,12 +26,10 @@ _CANONICAL_SYSTEM_FIELDS_CACHE: dict[str, dict[str, Any]] | None = None
 def _canonical_system_fields() -> dict[str, dict[str, Any]]:
     global _CANONICAL_SYSTEM_FIELDS_CACHE
     if _CANONICAL_SYSTEM_FIELDS_CACHE is None:
-        from backend.provision.cmcd_fields import _CMCD_CUSTOM_FIELDS
-        from backend.provision.rum_orchestrator import _RUM_CUSTOM_FIELDS
-        from backend.provision.session_scoring_orchestrator import _SCORING_CUSTOM_FIELDS
+        from backend.core.system_custom_fields import SYSTEM_FEATURE_CUSTOM_FIELDS
 
         _CANONICAL_SYSTEM_FIELDS_CACHE = {
-            f["name"]: dict(f) for f in (*_RUM_CUSTOM_FIELDS, *_SCORING_CUSTOM_FIELDS, *_CMCD_CUSTOM_FIELDS)
+            f["name"]: dict(f) for fields in SYSTEM_FEATURE_CUSTOM_FIELDS.values() for f in fields
         }
     return _CANONICAL_SYSTEM_FIELDS_CACHE
 
@@ -501,14 +458,16 @@ class FeatureState:
                 if "description" in cf_copy and cf_copy["description"] is None:
                     cf_copy["description"] = ""
                 injected_fields.append(cf_copy)
-        for feat_on, mod_path, attr, as_copy in (
-            (rum_enabled, "backend.provision.rum_orchestrator", "_RUM_CUSTOM_FIELDS", False),
-            (scoring_enabled, "backend.provision.session_scoring_orchestrator", "_SCORING_CUSTOM_FIELDS", True),
-            (cmcd_enabled, "backend.provision.cmcd_fields", "_CMCD_CUSTOM_FIELDS", True),
+        from backend.core.system_custom_fields import SYSTEM_FEATURE_CUSTOM_FIELDS
+
+        for feat_on, feat_key, as_copy in (
+            (rum_enabled, "rum", False),
+            (scoring_enabled, "scoring", True),
+            (cmcd_enabled, "cmcd", True),
         ):
             if feat_on:
                 existing_names = {f.get("name") for f in injected_fields}
-                for f in getattr(__import__(mod_path, fromlist=[attr]), attr):
+                for f in SYSTEM_FEATURE_CUSTOM_FIELDS[feat_key]:
                     if f["name"] not in existing_names:
                         injected_fields.append(dict(f) if as_copy else f)
         log_fields_config = TypeAdapter(LogFieldsConfig).validate_python(

@@ -625,7 +625,8 @@ fn yes() -> bool {
     true
 }
 pub fn default_fields() -> Value {
-    json!({"groups":["A","B","C","D","E","F","G","H","I","J","K","L","M"],"custom_fields":[],"field_overrides":{},"field_limits":{}})
+    let groups = crate::catalog::loggable_group_ids();
+    json!({"groups": groups, "custom_fields": [], "field_overrides": {}, "field_limits": {}})
 }
 
 pub fn valid_service_id(value: &str) -> bool {

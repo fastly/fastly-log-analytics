@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Protocol
 
-from backend.core.catalog import get_hs_extra_agg_dimensions
+from backend.core.catalog import get_hs_dimension_sources, get_hs_extra_agg_dimensions, get_virtual_csv_columns
 from backend.core.clickhouse import ClickHouseError
 from backend.high_scale._common import (
     is_real_clickhouse_client,
@@ -126,8 +126,13 @@ _FACT_DIMENSION_EXPRESSIONS = {
         "url": "url",
         "country": "country",
         "client_ip": "client_ip",
+        **{
+            dim: f"custom_fields['{src}']"
+            for dim, src in get_hs_dimension_sources().items()
+            if dim not in ("url", "country", "client_ip")
+        },
         **{dimension: f"custom_fields['{dimension}']" for dimension in _REQUEST_CUSTOM_FIELD_DIMENSIONS},
-        "waf_sig_ind": "custom_fields['waf_sig']",
+        **{vk: f"custom_fields['{src}']" for vk, src in get_virtual_csv_columns().items()},
         "cmcd_session": "cmcd['sid']",
     },
     "rum_vitals": {"metric_name": "metric_name"},

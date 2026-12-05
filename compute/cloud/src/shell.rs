@@ -792,22 +792,7 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                 Err(reason) => Err(storage(reason.to_string())),
             };
         }
-        let control_plane = path.starts_with("/api/admin/provision/")
-            || path.starts_with("/api/provision/")
-            || path.starts_with("/api/admin/services")
-            || path.starts_with("/api/admin/jobs/")
-            || path.starts_with("/api/admin/log-fields/")
-            || path.starts_with("/api/admin/logs/")
-            || path.starts_with("/api/admin/usage/")
-            || path.starts_with("/api/admin/users/")
-            || path.starts_with("/api/cron-runs")
-            || matches!(
-                path,
-                "/api/services"
-                    | "/api/log-fields/catalog"
-                    | "/api/admin/audit-logs"
-                    | "/api/admin/operational-logging"
-            );
+        let control_plane = is_control_plane_route(path);
         let missing = self.runtime.setup_missing(control_plane).map_err(storage)?;
         let setup_page = is_setup_page(path);
         if !missing.is_empty() {
@@ -1065,8 +1050,7 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                 return Ok(response);
             }
             let admin_page = is_admin_page_path(path);
-            let service_admin_api = path.starts_with("/api/services/")
-                && (path.contains("/scoring/") || path.ends_with("/terraform/preview"));
+            let service_admin_api = is_service_admin_api(path);
             if path.starts_with("/api/admin/")
                 || path.starts_with("/api/provision/")
                 || service_admin_api
@@ -2021,8 +2005,7 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
         if path.starts_with("/api/admin/provision/")
             || path.starts_with("/api/provision/")
             || path.starts_with("/api/admin/services")
-            || (path.starts_with("/api/services/")
-                && (path.contains("/scoring/") || path.ends_with("/terraform/preview")))
+            || is_service_admin_api(path)
             || path.starts_with("/api/admin/jobs/")
             || path.starts_with("/api/admin/log-fields/")
         {
@@ -2398,6 +2381,31 @@ fn auth_error(failure: AuthError, path: &str) -> Response {
 
 pub use crate::routes_generated::ANALYTICS_SITE_ROUTES;
 
+fn is_service_admin_api(path: &str) -> bool {
+    path.starts_with("/api/services/")
+        && (path.contains("/scoring/") || path.ends_with("/terraform/preview"))
+}
+
+fn is_control_plane_route(path: &str) -> bool {
+    path.starts_with("/api/admin/provision/")
+        || path.starts_with("/api/provision/")
+        || path.starts_with("/api/admin/services")
+        || is_service_admin_api(path)
+        || path.starts_with("/api/admin/jobs/")
+        || path.starts_with("/api/admin/log-fields/")
+        || path.starts_with("/api/admin/logs/")
+        || path.starts_with("/api/admin/usage/")
+        || path.starts_with("/api/admin/users/")
+        || path.starts_with("/api/cron-runs")
+        || matches!(
+            path,
+            "/api/services"
+                | "/api/log-fields/catalog"
+                | "/api/admin/audit-logs"
+                | "/api/admin/operational-logging"
+        )
+}
+
 pub fn is_admin_page_path(path: &str) -> bool {
     let clean = path.split('?').next().unwrap_or(path).trim_end_matches('/');
     let base = clean
@@ -2600,18 +2608,12 @@ fn redact_services(mut response: Response) -> Response {
                             field
                         })
                         .collect();
+                    let valid_groups = crate::catalog::loggable_group_ids();
                     let groups: Vec<&Value> = fields["groups"]
                         .as_array()
                         .into_iter()
                         .flatten()
-                        .filter(|group| {
-                            group.as_str().is_some_and(|id| {
-                                [
-                                    "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M",
-                                ]
-                                .contains(&id)
-                            })
-                        })
+                        .filter(|group| group.as_str().is_some_and(|id| valid_groups.contains(&id)))
                         .collect();
                     let overrides: serde_json::Map<String, Value> = fields["field_overrides"]
                         .as_object()

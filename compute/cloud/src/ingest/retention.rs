@@ -158,7 +158,7 @@ pub fn handle_worker_delete<R: Runtime>(runtime: &R, request: &http::Request) ->
         || count > WORKER_KEYS
         || sid.is_empty()
         || !sid.chars().all(|c| c.is_ascii_alphanumeric())
-        || !crate::admin::REGIONS.contains(&region.as_str())
+        || !crate::catalog::is_valid_fos_region(region.as_str())
         || !crate::admin::valid_bucket(&bucket)
         || !safe_scope(&prefix)
         || !keys.iter().all(|key| safe_key(key, &prefix))

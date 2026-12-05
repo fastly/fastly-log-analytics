@@ -278,7 +278,10 @@ export function useAnalyticsReportQuery<TData>({
       { range: rangeToken, filters: filterPayload, start: range.startTime, end: range.endTime },
       serviceId,
     ),
-    queryOptions,
+    {
+      ...queryOptions,
+      meta: { ...queryOptions?.meta, timeBound: true },
+    },
     namespace.length,
   )
 }

@@ -29,6 +29,7 @@ import type { Schema, components } from "@/types/api";
 import type { ProductRole } from "@/types/product-role";
 import catalogData from "../../../catalog_data/catalogs.json";
 import requestLogSchema from "../../../catalog_data/request_log_schema.json";
+import { GENERATED_IP_PII_FIELDS, GENERATED_SESSION_PII_FIELDS } from "../generated/catalogMeta.generated";
 
 export {
   MAX_QUERY_ROWS,
@@ -114,7 +115,10 @@ const CLOUD_REQUEST_STAR_COLUMNS = [
 
 export function canonicalizeCloudRequestStarRows(
   rows: readonly Record<string, unknown>[],
+  customColumnNames: readonly string[] = [],
 ): Record<string, unknown>[] {
+  const starSet = new Set(CLOUD_REQUEST_STAR_COLUMNS.map((c) => c.name));
+  const extraCustoms = customColumnNames.filter((name) => !starSet.has(name));
   return rows.map((row) => {
     const projected: Record<string, unknown> = {};
     for (const column of CLOUD_REQUEST_STAR_COLUMNS) {
@@ -124,37 +128,15 @@ export function canonicalizeCloudRequestStarRows(
       );
       projected[column.name] = source === undefined ? null : row[source];
     }
+    for (const customName of extraCustoms) {
+      projected[customName] = row[customName] ?? null;
+    }
     return projected;
   });
 }
 
-export const IP_PII_COLUMNS = new Set([
-  "ip",
-  "client_ip",
-  "c_ip",
-  "ip_address",
-  "remote_addr",
-  "oip",
-  "origin_ip",
-  "xff",
-  "x-forwarded-for",
-  "x_forwarded_for",
-  "true-client-ip",
-  "true_client_ip",
-  "fastly-client-ip",
-  "fastly_client_ip",
-]);
-export const SESSION_PII_COLUMNS = new Set([
-  "cookie_session",
-  "cid",
-  "client_id",
-  "edge_sid",
-  "sid",
-  "session_id",
-  "cmcd_sid",
-  "cmcd_cid",
-  "cmcd_session",
-]);
+export const IP_PII_COLUMNS = new Set(GENERATED_IP_PII_FIELDS);
+export const SESSION_PII_COLUMNS = new Set(GENERATED_SESSION_PII_FIELDS);
 
 function stripPiiAffixes(colLower: string): string {
   return colLower.replace(/^(?:xfilter_|filter_|_cf_)/, "").replace(/_\d+$/, "");
@@ -1316,8 +1298,9 @@ export async function executeCloudQuery(
     const truncated = fetchedRows.length > maxRows;
     const slicedRows = truncated ? fetchedRows.slice(0, maxRows) : fetchedRows;
     const requestStar = /^\s*SELECT\s+\*\s+FROM\s+(?:logs|requests)\b/i.test(req.sql);
+    const customCols = requestStar ? [...getDuckDBEngine().getCustomColumnTypes().keys()] : [];
     const projectedRows = requestStar
-      ? canonicalizeCloudRequestStarRows(slicedRows)
+      ? canonicalizeCloudRequestStarRows(slicedRows, customCols)
       : slicedRows;
     const hideInternalScopedKey = !/\bscoped_key\b/i.test(req.sql);
     const cleanedRows = hideInternalScopedKey

@@ -154,7 +154,10 @@ export async function fetchCloudMetadata(path: string, signal: AbortSignal): Pro
     if (callAbortEpoch !== metadataAbortEpoch || activeEntry.controller.signal.aborted) {
       throw metadataAbortError();
     }
-    return new Response(snapshot.body, {
+    const body = snapshot.status === 204 || snapshot.status === 205 || snapshot.status === 304
+      ? null
+      : snapshot.body;
+    return new Response(body, {
       status: snapshot.status,
       headers: snapshot.contentType ? { "content-type": snapshot.contentType } : undefined,
     });

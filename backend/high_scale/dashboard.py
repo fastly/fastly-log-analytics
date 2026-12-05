@@ -7,12 +7,17 @@ from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
-from backend.core.catalog import get_hs_dashboard_bucket_groups
+from backend.core.catalog import VALID_NAME_RE, get_hs_dashboard_bucket_groups
 from backend.core.clickhouse import ClickHouseError
 from backend.core.fos_client import search_matching_asn_ints
 from backend.core.request_telemetry import HighScaleSections
 from backend.high_scale._common import (
+    _BOOLEAN_DIMENSIONS,
     _FIELD_DIMENSIONS,
+    _INT_CARD_FIELDS,
+    _ROUNDED_INT_DIMENSIONS,
+    _UNSUPPORTED,
+    _VCL_ENUM_DECODE_MAP,
     _VIRTUAL_CSV_COLUMNS,
     _column,
     coerce_dashboard_card_value,
@@ -477,10 +482,14 @@ def _panels(req: AggregatesRequest) -> tuple[bool, bool, bool]:
 
 
 def _field_sql_column(field: str) -> str:
-    col_name = _FIELD_DIMENSIONS[field]
+    col_name = _FIELD_DIMENSIONS.get(field)
+    if col_name is None:
+        if VALID_NAME_RE.fullmatch(field) and field not in _UNSUPPORTED:
+            return f"custom_fields['{field}']"
+        raise ValueError(f"unsupported dashboard card field for high-scale: {field}")
     if col_name in {"client_ip", "country", "url", "cmcd", "custom_fields"}:
         return col_name
-    if col_name in {"age", "ttl"}:
+    if col_name in _ROUNDED_INT_DIMENSIONS:
         return (
             f"if(toFloat64OrNull(custom_fields['{col_name}']) IS NULL, '', "
             f"toString(toInt64(round(toFloat64OrNull(custom_fields['{col_name}'])))))"
@@ -488,37 +497,23 @@ def _field_sql_column(field: str) -> str:
     return f"custom_fields['{col_name}']"
 
 
-_MERGE_CARD_FIELDS: frozenset[str] = frozenset(
-    {
-        "ttl",
-        "age",
-        "conn_requests",
-        "c_speed",
-        "p_type",
-        "p_desc",
-        "waf",
-        "edge",
-        "is_ipv6",
-        "waf_resp",
-        "hits",
-        "metro",
-    }
+_MERGE_CARD_FIELDS: frozenset[str] = (
+    _ROUNDED_INT_DIMENSIONS
+    | _BOOLEAN_DIMENSIONS
+    | frozenset(_VCL_ENUM_DECODE_MAP)
+    | _INT_CARD_FIELDS
+    | frozenset({"conn_requests"})
 )
 _EXPANDED_AGG_LIMITS: dict[str, int] = {
-    "ttl": 500,
-    "age": 500,
-    "conn_requests": 250,
-    "waf_sig": 200,
-    "waf_sig_ind": 100,
-    "c_speed": 32,
-    "p_type": 32,
+    **{f: 64 for f in _MERGE_CARD_FIELDS},
+    **{f: 500 for f in _ROUNDED_INT_DIMENSIONS},
+    **{f: 16 for f in _BOOLEAN_DIMENSIONS},
+    **{f: 32 for f in _VCL_ENUM_DECODE_MAP},
     "p_desc": 64,
-    "waf": 16,
-    "edge": 16,
-    "is_ipv6": 16,
+    "conn_requests": 250,
     "waf_resp": 32,
-    "hits": 64,
-    "metro": 64,
+    **{vfield: 100 for vfield in _VIRTUAL_CSV_COLUMNS},
+    **{backing: 200 for backing in _VIRTUAL_CSV_COLUMNS.values()},
 }
 
 
@@ -626,7 +621,13 @@ def _waf_sig_ind_from_raw_rows(
 def _fields_to_fetch(req: AggregatesRequest, want_map: bool, want_top_n: bool) -> tuple[list[str], list[str]]:
     """``(card_fields, fields_to_query)``; the map is the country card's top values, so it may need an extra field."""
     requested_fields = list(_FIELD_DIMENSIONS) if req.fields is None else req.fields
-    card_fields = [field for field in requested_fields if field in _FIELD_DIMENSIONS]
+    card_fields = [
+        field
+        for field in requested_fields
+        if field in _FIELD_DIMENSIONS
+        or field in _VIRTUAL_CSV_COLUMNS
+        or (VALID_NAME_RE.fullmatch(field) and field not in _UNSUPPORTED)
+    ]
     top_fields = card_fields if want_top_n else []
     to_query = list(top_fields)
     if want_map and "country" not in to_query:
@@ -812,17 +813,20 @@ def _filtered_aggregates(
     field_totals: dict[str, int] = {}
 
     def fetch_field(field: str):
-        if field == "waf_sig_ind":
+        if field in _VIRTUAL_CSV_COLUMNS:
+            backing_key = _VIRTUAL_CSV_COLUMNS[field]
             grouped_count = _weighted_count() if weighted else "count()"
             rows = service.client.execute(
                 f"SELECT trimBoth(sig) AS v, {grouped_count} AS c, sum({grouped_count}) OVER () AS nn_total "
-                f"FROM request_facts ARRAY JOIN splitByChar(',', custom_fields['waf_sig']) AS sig "
-                f"WHERE {where_clause} AND custom_fields['waf_sig'] != '' AND trimBoth(sig) != '' "
+                f"FROM request_facts ARRAY JOIN splitByChar(',', custom_fields['{backing_key}']) AS sig "
+                f"WHERE {where_clause} AND custom_fields['{backing_key}'] != '' AND trimBoth(sig) != '' "
                 f"GROUP BY v ORDER BY c DESC, v ASC LIMIT 100",
                 params,
             )
-            if rows and "nn_total" in rows[0]:
-                field_totals[field] = int(rows[0]["nn_total"] or 0)
+            if rows and "nn_total" in rows[0] and rows[0]["nn_total"] is not None:
+                field_totals[field] = int(rows[0]["nn_total"])
+            elif not rows:
+                field_totals[field] = 0
             return field, [(str(r["v"]), int(r["c"])) for r in rows]
         sql_col = _field_sql_column(field)
         field_limit = 250 if (field == "country" and want_map) or field in _MERGE_CARD_FIELDS else 10
@@ -854,9 +858,13 @@ def _filtered_aggregates(
         chunk: list[str], *, include_bots: bool = False, include_ts: bool = False
     ) -> dict[str, list[tuple[str, int]]]:
         direct_out: dict[str, list[tuple[str, int]]] = {}
-        if "waf_sig_ind" in chunk:
-            _, direct_out["waf_sig_ind"] = fetch_field("waf_sig_ind")
-            chunk = [f for f in chunk if f != "waf_sig_ind"]
+        remaining: list[str] = []
+        for fname in chunk:
+            if fname in _VIRTUAL_CSV_COLUMNS:
+                _, direct_out[fname] = fetch_field(fname)
+            else:
+                remaining.append(fname)
+        chunk = remaining
         if not chunk and not include_bots and not include_ts:
             return direct_out
         if use_approx_top_k:
@@ -1265,14 +1273,16 @@ def dashboard_aggregates(
 
         want_time_series, want_map, want_top_n = _panels(req)
         top_fields, fields_to_query = _fields_to_fetch(req, want_map, want_top_n)
-        all_fields_to_query = list(fields_to_query)
-        if "url" not in all_fields_to_query:
-            all_fields_to_query.append("url")
-        if "waf_sig_ind" in top_fields and "waf_sig" not in all_fields_to_query:
-            all_fields_to_query.append("waf_sig")
+        dim_fields_to_query = [f for f in fields_to_query if f in _FIELD_DIMENSIONS]
+        extra_fact_fields = [f for f in top_fields if f not in _FIELD_DIMENSIONS]
+        if "url" not in dim_fields_to_query:
+            dim_fields_to_query.append("url")
+        for vfield, backing_key in _VIRTUAL_CSV_COLUMNS.items():
+            if vfield in top_fields and vfield in _FIELD_DIMENSIONS and backing_key not in dim_fields_to_query:
+                dim_fields_to_query.append(backing_key)
 
-        agg_limits = {f: _EXPANDED_AGG_LIMITS[f] for f in all_fields_to_query if f in _EXPANDED_AGG_LIMITS}
-        if want_map and "country" in all_fields_to_query:
+        agg_limits = {f: _EXPANDED_AGG_LIMITS[f] for f in dim_fields_to_query if f in _EXPANDED_AGG_LIMITS}
+        if want_map and "country" in dim_fields_to_query:
             agg_limits["country"] = 250
 
         def _run_agg_batch() -> dict[str, Any]:
@@ -1280,7 +1290,7 @@ def dashboard_aggregates(
                 service,
                 start_time=start_time,
                 end_time=end_time,
-                fields=all_fields_to_query,
+                fields=dim_fields_to_query,
                 watermark=request_watermark,
                 limits=agg_limits or None,
             )
@@ -1304,43 +1314,102 @@ def dashboard_aggregates(
 
         total_request_count = responses["url"].request_count
 
+        extra_responses: dict[str, tuple[list[tuple[Any, int]], int]] = {}
+        if extra_fact_fields and is_real_ch:
+            fence = visible_publication_fence_sql("request")
+            extra_params: dict[str, Any] = {"service_id": service.service_id}
+            fact_clauses = ["service_id={service_id:String}"]
+            if start is not None:
+                extra_params["start"] = start.astimezone(UTC)
+                fact_clauses.append("event_timestamp >= {start:DateTime64(3)}")
+            if end is not None:
+                extra_params["end"] = end.astimezone(UTC)
+                fact_clauses.append("event_timestamp < {end:DateTime64(3)}")
+            fact_clauses.append(fence)
+            fact_where = "PREWHERE " + " AND ".join(fact_clauses)
+            for ef in extra_fact_fields:
+                try:
+                    if ef in _VIRTUAL_CSV_COLUMNS:
+                        bkey = _VIRTUAL_CSV_COLUMNS[ef]
+                        fb_rows = service.client.execute(
+                            f"SELECT trimBoth(sig) AS v, count() AS cnt, sum(count()) OVER () AS nn_total "
+                            f"FROM request_facts ARRAY JOIN splitByChar(',', custom_fields['{bkey}']) AS sig "
+                            f"{fact_where} AND custom_fields['{bkey}'] != '' AND trimBoth(sig) != '' "
+                            "GROUP BY v ORDER BY cnt DESC, v ASC LIMIT 100",
+                            extra_params,
+                        )
+                        ef_entries = [(str(r.get("v") or ""), int(r.get("cnt") or 0)) for r in fb_rows]
+                        ef_total = (
+                            int(fb_rows[0]["nn_total"]) if fb_rows and fb_rows[0].get("nn_total") is not None else 0
+                        )
+                        extra_responses[ef] = (ef_entries, ef_total)
+                    else:
+                        ef_col = _field_sql_column(ef)
+                        fb_rows = service.client.execute(
+                            f"SELECT {ef_col} AS v, count() AS cnt, sum(count()) OVER () AS nn_total "
+                            f"FROM request_facts {fact_where} AND {ef_col} != '' "
+                            "GROUP BY v ORDER BY cnt DESC LIMIT 10",
+                            extra_params,
+                        )
+                        ef_entries = [(str(r.get("v") or ""), int(r.get("cnt") or 0)) for r in fb_rows]
+                        ef_total = (
+                            int(fb_rows[0]["nn_total"]) if fb_rows and fb_rows[0].get("nn_total") is not None else 0
+                        )
+                        extra_responses[ef] = (ef_entries, ef_total)
+                except ClickHouseError:
+                    extra_responses[ef] = ([], 0)
+
         data: dict[str, FieldAggregate] = {}
         for field in top_fields:
-            raw_entries = responses[field].top_values
-            raw_total = responses[field].request_count
-            if field == "waf_sig_ind" and not raw_entries and "waf_sig" in responses:
-                raw_entries, raw_total = _waf_sig_ind_from_raw_rows(responses["waf_sig"].top_values)  # type: ignore[assignment]
-            if (
-                field == "waf_sig_ind"
-                and not raw_entries
-                and is_real_ch
-                and not hasattr(service.client, "responses")
-                and start is not None
-                and end is not None
-            ):
-                try:
-                    fence = visible_publication_fence_sql("request")
-                    fb_rows = trace.run(
-                        "waf_sig_ind_fallback",
-                        lambda: service.client.execute(
-                            "SELECT custom_fields['waf_sig'] AS sig, count() AS cnt "
-                            "FROM request_facts "
-                            "PREWHERE service_id={service_id:String} "
-                            "AND event_timestamp >= {start:DateTime64(3)} "
-                            "AND event_timestamp < {end:DateTime64(3)} "
-                            f"AND {fence} AND custom_fields['waf_sig'] != '' "
-                            "GROUP BY sig ORDER BY cnt DESC LIMIT 200",
-                            {
-                                "service_id": service.service_id,
-                                "start": start.astimezone(UTC),
-                                "end": end.astimezone(UTC),
-                            },
-                        ),
-                        source="fact",
-                    )
-                    raw_entries, raw_total = _waf_sig_ind_from_raw_rows([(r.get("sig"), r.get("cnt")) for r in fb_rows])  # type: ignore[assignment]
-                except ClickHouseError:
-                    pass
+            if field in extra_responses:
+                raw_entries, raw_total = extra_responses[field]
+            elif field in responses:
+                raw_entries = responses[field].top_values
+                raw_total = responses[field].request_count
+                if field in _VIRTUAL_CSV_COLUMNS:
+                    backing_key = _VIRTUAL_CSV_COLUMNS[field]
+                    if not raw_entries and backing_key in responses:
+                        raw_entries, raw_total = _waf_sig_ind_from_raw_rows(
+                            responses[backing_key].top_values, field_key=field
+                        )  # type: ignore[assignment]
+                    if (
+                        not raw_entries
+                        and is_real_ch
+                        and not hasattr(service.client, "responses")
+                        and start is not None
+                        and end is not None
+                    ):
+                        try:
+                            fence = visible_publication_fence_sql("request")
+
+                            def _fetch_backing(bkey: str = backing_key) -> list[dict[str, Any]]:
+                                return service.client.execute(
+                                    f"SELECT custom_fields['{bkey}'] AS sig, count() AS cnt "
+                                    "FROM request_facts "
+                                    "PREWHERE service_id={service_id:String} "
+                                    "AND event_timestamp >= {start:DateTime64(3)} "
+                                    "AND event_timestamp < {end:DateTime64(3)} "
+                                    f"AND {fence} AND custom_fields['{bkey}'] != '' "
+                                    "GROUP BY sig ORDER BY cnt DESC LIMIT 200",
+                                    {
+                                        "service_id": service.service_id,
+                                        "start": start.astimezone(UTC),
+                                        "end": end.astimezone(UTC),
+                                    },
+                                )
+
+                            fb_rows = trace.run(
+                                f"{field}_fallback",
+                                _fetch_backing,
+                                source="fact",
+                            )
+                            raw_entries, raw_total = _waf_sig_ind_from_raw_rows(
+                                [(r.get("sig"), r.get("cnt")) for r in fb_rows], field_key=field
+                            )  # type: ignore[assignment]
+                        except ClickHouseError:
+                            pass
+            else:
+                raw_entries, raw_total = [], 0
             shaped_rows, card_total = _shape_card_aggregate(field, raw_entries, raw_total, limit=10)
             if field == "asn":
                 _enrich_asn_card_entries(shaped_rows, service.service_id)

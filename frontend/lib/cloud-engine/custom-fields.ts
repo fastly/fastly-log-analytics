@@ -1,4 +1,8 @@
 import {
+  GENERATED_CANONICAL_SYSTEM_FIELD_NAMES,
+  GENERATED_SYSTEM_FIELD_PREFIXES,
+} from "../generated/catalogMeta.generated";
+import {
   adminServicePath,
   decodePct,
   failure,
@@ -17,8 +21,8 @@ type CloudService = {
 const ROUTE =
   /^\/api\/services\/([^/]+)\/custom-fields(?:\/(validate-vcl|export|import|[^/]+))?$/;
 
-const SYSTEM_EXACT = new Set(["fastly_req_id"]);
-const SYSTEM_PREFIXES = ["cmcd_", "edge_", "rum_", "lt_"];
+const SYSTEM_EXACT = new Set<string>(GENERATED_CANONICAL_SYSTEM_FIELD_NAMES);
+const SYSTEM_PREFIXES = GENERATED_SYSTEM_FIELD_PREFIXES;
 
 function isSystemCustomField(name: string): boolean {
   return (

@@ -357,7 +357,7 @@ pub fn run_checks(
             "FOS regional backends",
             Fail,
             "No FOS region backend is configured.",
-            "Configure the static us-east-1 FOS backend.",
+            "Configure the static FOS regional backends.",
         );
     }
     for (index, region) in env.fos_regions.iter().take(24).enumerate() {

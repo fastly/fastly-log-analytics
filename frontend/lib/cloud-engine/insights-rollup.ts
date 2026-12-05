@@ -1,3 +1,4 @@
+import { GENERATED_CLOUD_IP_SKETCH_FIELDS } from "../generated/catalogMeta.generated";
 import type { DashboardFilter } from "./dashboard/filters";
 import { Histogram } from "./dashboard/histogram";
 import { Hll } from "./dashboard/hll";
@@ -267,7 +268,7 @@ const RATIO_DETECTORS = new Set([
 const DIMENSIONS = ["country", "p_type", "method", "referer", "ua"] as const;
 
 const REF_STEM = "_ref_stem";
-const IP_SKETCH_FIELDS = ["tls_ciphers_sha", REF_STEM, "ja4", "ja3"] as const;
+const IP_SKETCH_FIELDS = GENERATED_CLOUD_IP_SKETCH_FIELDS;
 const SUMMARY_ALL_FIELDS = [...INSIGHTS_RESIDUAL_FIELDS, REF_STEM] as const;
 
 const INSIGHTS_ROLLUP_RESIDUAL: RollupResidual = {
@@ -801,7 +802,7 @@ export function insightsBaselineRollup(result: RollupResult): RollupResult {
       "ins_lat/city", "ins_lat/pop", "ins_lat/metro_dr", "ins_lat/asn_metro",
       "ins_asn/asn", "ins_asn/c_type_mix",
       "shield_routes/route",
-      "all_fields_ip/tls_ciphers_sha", `all_fields_ip/${REF_STEM}`, "all_fields_ip/ja4", "all_fields_ip/ja3",
+      ...IP_SKETCH_FIELDS.map((field) => `all_fields_ip/${field}`),
     ].filter((key) => rollup.present?.has(key)),
   );
   const dims = new Map<string, Map<string, RollupAgg>>();

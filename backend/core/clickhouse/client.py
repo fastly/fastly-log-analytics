@@ -96,24 +96,23 @@ _DOMAIN_TABLES: dict[str, tuple[str, ...]] = {
     "rum": ("rum_vitals_facts",),
 }
 
-_SYSTEM_MATERIALIZED_CF_KEYS: frozenset[str] = frozenset(
-    {
-        "bytes",
-        "cid",
-        "edge_score_reason",
-        "edge_sid",
-        "ipv6",
-        "is_bot",
-        "is_shield",
-        "is_ssl",
-        "ngwaf_bot",
-        "ngwaf_bot_category",
-        "ngwaf_wellknown_bot",
-        "protocol",
-        "waf_blocked_rules",
-        "waf_logged_rules",
-    }
-)
+_SYSTEM_MATERIALIZED_CF_SPECS: Mapping[str, str] = {
+    "bytes": "String",
+    "cid": "LowCardinality(String)",
+    "edge_score_reason": "LowCardinality(String)",
+    "edge_sid": "LowCardinality(String)",
+    "ipv6": "LowCardinality(String)",
+    "is_bot": "LowCardinality(String)",
+    "is_shield": "LowCardinality(String)",
+    "is_ssl": "LowCardinality(String)",
+    "ngwaf_bot": "LowCardinality(String)",
+    "ngwaf_bot_category": "LowCardinality(String)",
+    "ngwaf_wellknown_bot": "LowCardinality(String)",
+    "protocol": "LowCardinality(String)",
+    "waf_blocked_rules": "LowCardinality(String)",
+    "waf_logged_rules": "LowCardinality(String)",
+}
+_SYSTEM_MATERIALIZED_CF_KEYS: frozenset[str] = frozenset(_SYSTEM_MATERIALIZED_CF_SPECS)
 _MATERIALIZED_CF_KEYS: frozenset[str] = get_materialized_catalog_cf_keys() | _SYSTEM_MATERIALIZED_CF_KEYS
 _CF_LITERAL_RE = re.compile(r"custom_fields\['([a-zA-Z0-9_]+)'\]")
 _REQUEST_FACTS_WORD_RE = re.compile(r"(?<![A-Za-z0-9_])request_facts(?![A-Za-z0-9_])")
@@ -124,19 +123,27 @@ _PUB_FENCE_RE = re.compile(
 )
 
 
-def rewrite_materialized_cf_sql(sql: str, params: Mapping[str, Any] | None = None) -> str:
+def rewrite_materialized_cf_sql(
+    sql: str,
+    params: Mapping[str, Any] | None = None,
+    *,
+    ready_keys: frozenset[str] | set[str] | None = None,
+) -> str:
     """Rewrite known ``custom_fields[...]`` lookups on ``request_facts`` to materialized ``_cf_*`` columns."""
     if "custom_fields[" not in sql:
         return sql
+    allowed = _MATERIALIZED_CF_KEYS if ready_keys is None else (_MATERIALIZED_CF_KEYS & ready_keys)
+    if not allowed:
+        return sql
     sql = _CF_LITERAL_RE.sub(
-        lambda m: f"`_cf_{m.group(1)}`" if m.group(1) in _MATERIALIZED_CF_KEYS else m.group(0),
+        lambda m: f"`_cf_{m.group(1)}`" if m.group(1) in allowed else m.group(0),
         sql,
     )
     if params:
         sql = _CF_PARAM_RE.sub(
             lambda m: (
                 f"`_cf_{params[m.group(1)]}`"
-                if m.group(1) in params and str(params[m.group(1)]) in _MATERIALIZED_CF_KEYS
+                if m.group(1) in params and str(params[m.group(1)]) in allowed
                 else m.group(0)
             ),
             sql,
@@ -177,7 +184,7 @@ class ClickHouseClient:
         self._pub_fence_refreshing: set[str] = set()
         self._empty_stale_batches: set[tuple[str, str, str]] = set()
         self._non_empty_stale_batches: set[tuple[str, str, str]] = set()
-        self._cf_materialized_cache: tuple[float, bool] | None = None
+        self._cf_materialized_cache: tuple[float, frozenset[str]] | None = None
         self._pub_fence_lock = threading.Lock()
         self._http = httpx.Client(
             base_url=httpx.URL(
@@ -316,41 +323,113 @@ class ClickHouseClient:
             self._pub_fence_cache[service_id] = (time.monotonic(), pending_map)
             return pending_map
 
-    def _has_materialized_cf_columns(self) -> bool:
+    def _ready_materialized_cf_keys(self) -> frozenset[str]:
         if isinstance(self._http._transport, httpx.MockTransport):
-            return bool(getattr(self, "_enable_cf_rewrite_in_tests", False))
+            return _MATERIALIZED_CF_KEYS if getattr(self, "_enable_cf_rewrite_in_tests", False) else frozenset()
         if os.getenv("PYTEST_CURRENT_TEST") and not getattr(self, "_enable_cf_rewrite_in_tests", False):
-            return False
+            return frozenset()
         with self._pub_fence_lock:
             now = time.monotonic()
             if self._cf_materialized_cache is not None:
-                ttl = 60.0 if self._cf_materialized_cache[1] else 10.0
-                if (now - self._cf_materialized_cache[0]) < ttl:
-                    return self._cf_materialized_cache[1]
-            ready = False
+                cached_at, cached_val = self._cf_materialized_cache
+                if isinstance(cached_val, frozenset):
+                    ttl = 60.0 if cached_val >= _MATERIALIZED_CF_KEYS else 10.0
+                    if (now - cached_at) < ttl:
+                        return cached_val
+            ready_keys: frozenset[str] = frozenset()
             try:
-                rows = self._request(
-                    "execute",
-                    data={
-                        "query": (
-                            "SELECT "
-                            "(SELECT count() FROM system.columns "
-                            " WHERE database = currentDatabase() AND table = 'request_facts' AND name LIKE '_cf_%') AS cols, "
-                            "(SELECT count() FROM system.mutations "
-                            " WHERE database = currentDatabase() AND table = 'request_facts' AND is_done = 0 "
-                            " AND command LIKE '%MATERIALIZE COLUMN%') AS muts"
-                        ),
-                    },
-                    settings=None,
+                col_rows = (
+                    self._request(
+                        "execute",
+                        data={
+                            "query": (
+                                "SELECT name FROM system.columns "
+                                "WHERE database = currentDatabase() AND table = 'request_facts' AND name LIKE '_cf_%'"
+                            ),
+                        },
+                        settings=None,
+                    )
+                    or []
                 )
-                if rows:
-                    cols = int(rows[0].get("cols") or 0)
-                    muts = int(rows[0].get("muts") or 0)
-                    ready = cols >= len(_MATERIALIZED_CF_KEYS) and muts == 0
+                present_cols = {
+                    str(r["name"]).removeprefix("_cf_")
+                    for r in col_rows
+                    if isinstance(r, Mapping) and str(r.get("name") or "").startswith("_cf_")
+                }
+                mut_rows = (
+                    self._request(
+                        "execute",
+                        data={
+                            "query": (
+                                "SELECT command FROM system.mutations "
+                                "WHERE database = currentDatabase() AND table = 'request_facts' "
+                                "AND is_done = 0 AND command LIKE '%MATERIALIZE COLUMN%'"
+                            ),
+                        },
+                        settings=None,
+                    )
+                    or []
+                )
+                mutating_cols: set[str] = set()
+                for mr in mut_rows:
+                    cmd = str(mr.get("command") or "") if isinstance(mr, Mapping) else ""
+                    mutating_cols.update(m.removeprefix("_cf_") for m in re.findall(r"\b_cf_[A-Za-z0-9_]+\b", cmd))
+                active_rows = (
+                    self._request(
+                        "execute",
+                        data={
+                            "query": (
+                                "SELECT count() AS active_parts "
+                                "FROM system.parts "
+                                "WHERE database = currentDatabase() AND table = 'request_facts' AND active = 1"
+                            ),
+                        },
+                        settings=None,
+                    )
+                    or []
+                )
+                active_parts = (
+                    int(active_rows[0].get("active_parts") or 0)
+                    if active_rows and isinstance(active_rows[0], Mapping)
+                    else 0
+                )
+                part_rows = (
+                    self._request(
+                        "execute",
+                        data={
+                            "query": (
+                                "SELECT column, count() AS with_col "
+                                "FROM system.parts_columns "
+                                "WHERE database = currentDatabase() AND table = 'request_facts' "
+                                "AND active = 1 AND column LIKE '_cf_%' "
+                                "GROUP BY column"
+                            ),
+                        },
+                        settings=None,
+                    )
+                    or []
+                )
+                if part_rows and isinstance(part_rows[0], Mapping) and "active_parts" in part_rows[0]:
+                    active_parts = int(part_rows[0].get("active_parts") or 0)
+                if active_parts > 0:
+                    part_ready = {
+                        str(r["column"]).removeprefix("_cf_")
+                        for r in part_rows
+                        if isinstance(r, Mapping)
+                        and int(r.get("with_col") or 0) >= active_parts
+                        and str(r.get("column") or "").startswith("_cf_")
+                    }
+                    candidate = present_cols & part_ready
+                else:
+                    candidate = present_cols
+                ready_keys = frozenset((candidate - mutating_cols) & _MATERIALIZED_CF_KEYS)
             except Exception:
-                ready = False
-            self._cf_materialized_cache = (time.monotonic(), ready)
-            return ready
+                ready_keys = frozenset()
+            self._cf_materialized_cache = (time.monotonic(), ready_keys)
+            return ready_keys
+
+    def _has_materialized_cf_columns(self) -> bool:
+        return self._ready_materialized_cf_keys() >= _MATERIALIZED_CF_KEYS
 
     def rewrite_publication_fence(self, sql: str, params: dict | None = None, *, rewrite_cf: bool = True) -> str:
         """Rewrite ``batch_id IN (SELECT ... FROM high_scale_batch_publications FINAL ...)`` when pending set is small."""
@@ -406,9 +485,17 @@ class ClickHouseClient:
             and "custom_fields[" in sql
             and "SELECT custom_fields FROM" not in sql
             and "SELECT event_timestamp, custom_fields FROM" not in sql
-            and self._has_materialized_cf_columns()
         ):
-            sql = rewrite_materialized_cf_sql(sql, params)
+            overridden_checker = (
+                type(self)._has_materialized_cf_columns is not ClickHouseClient._has_materialized_cf_columns
+            )
+            ready_keys = (
+                (_MATERIALIZED_CF_KEYS if self._has_materialized_cf_columns() else frozenset())
+                if overridden_checker
+                else self._ready_materialized_cf_keys()
+            )
+            if ready_keys:
+                sql = rewrite_materialized_cf_sql(sql, params, ready_keys=ready_keys)
         return sql
 
     def execute(

@@ -3,7 +3,7 @@ import { roundTo, toNum } from "./engine-utils";
 
 export type CloudDimensionBreakdownSpec<
   TSection extends string = string,
-  TRow = Record<string, unknown>,
+  TRow = unknown,
 > = {
   section: TSection;
   field: string;
@@ -181,6 +181,8 @@ export type RollupBreakdownSummary = {
   fields: Map<string, Map<string, number>>;
   totals: Map<string, { count: number; truncated: boolean }>;
   ipSketches: Map<string, Map<string, Hll>>;
+  hasFieldIpTotals?: boolean;
+  ipTotals?: Map<string, number>;
 };
 
 export function dimensionBreakdownFromRollup<TSection extends string, TRow>(
@@ -213,6 +215,20 @@ export function dimensionBreakdownFromRollup<TSection extends string, TRow>(
     .filter(([value]) => value !== "")
     .sort(([a, x], [b, y]) => y - x || (spec.tieBreakAsc ? (a < b ? -1 : a > b ? 1 : 0) : 0))
     .slice(0, spec.limit);
+
+  if (
+    spec.includeUniqIp &&
+    spec.field !== "tls_ciphers_sha" &&
+    top.length > 0 &&
+    files.some(
+      ({ summary }) =>
+        (summary.totals.get(spec.field)?.count ?? 0) > 0 &&
+        (summary.fields.get(spec.field)?.size ?? 0) > 0 &&
+        !summary.ipTotals?.has(spec.field),
+    )
+  ) {
+    return null;
+  }
 
   const rows = top.map(([keyVal, request_count]) => {
     const row: Record<string, unknown> = {

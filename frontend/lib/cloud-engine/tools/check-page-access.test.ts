@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { SERVICE_NAV_SPECS, SYSTEM_NAV_SPECS } from "@/lib/generated/routes.generated";
 
 const frontendRoot = join(__dirname, "../../..");
 const computeCloudSrc = join(frontendRoot, "../compute/cloud/src");
@@ -8,14 +9,16 @@ const read = (rel: string) => readFileSync(join(frontendRoot, rel), "utf8");
 
 describe("analyst and admin page access", () => {
   it("keeps Data Management and Usage & Cost admin-only in nav config", () => {
-    const chrome = read("components/AppLayoutChrome.tsx");
-    expect(chrome).toMatch(
-      /name:\s*['"]Data Management['"],\s*href:\s*['"]\/logs['"][^\n]*analystVisible:\s*false/,
-    );
-    expect(chrome).toMatch(
-      /name:\s*['"]Usage & Cost['"],\s*href:\s*['"]\/usage['"][^\n]*analystVisible:\s*false/,
-    );
-    expect(chrome).toContain("getSystemNavigation");
+    const dataMgmt = SERVICE_NAV_SPECS.find((item) => item.href === "/logs");
+    const usage = SERVICE_NAV_SPECS.find((item) => item.href === "/usage");
+    const admin = SYSTEM_NAV_SPECS.find((item) => item.href === "/admin");
+    expect(dataMgmt?.name).toBe("Data Management");
+    expect(dataMgmt?.analystVisible).toBe(false);
+    expect(usage?.name).toBe("Usage & Cost");
+    expect(usage?.analystVisible).toBe(false);
+    expect(admin?.name).toBe("Admin");
+    expect(admin?.analystVisible).toBe(false);
+    expect(read("components/AppLayoutChrome.tsx")).toContain("getSystemNavigation");
   });
 
   it("redacts user and invite ids in Compute request.end logs and maps analyst-no-pii to analyst_masked", () => {

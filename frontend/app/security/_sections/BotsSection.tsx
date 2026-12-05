@@ -10,7 +10,7 @@ import { AnalyticsCard, type AnalyticsCardError } from '@/components/AnalyticsCa
 import { DataTable, ColumnVisibilityDropdown } from '@/components/DataTable'
 import { DimensionBreakdownCard } from '@/components/DimensionBreakdownCard'
 import { PlotlyChart } from '@/components/PlotlyChart'
-import { Bot, Fingerprint, Lock, Scale } from 'lucide-react'
+import { Bot, Fingerprint, Scale } from 'lucide-react'
 import type { PlotlyLayout } from '@/types/api'
 import { approxMark, boundMark, type NetworkRollupMeta } from '@/components/network/rollupLabels'
 import { isCloudMode } from '@/lib/cloud-engine/mode'
@@ -26,7 +26,7 @@ import {
   NGWAF_BOT_COLUMN_IDS,
   ngwafBotColumns,
   SECURITY_INFO,
-  TLS_CIPHER_BREAKDOWN_SPEC,
+  SECURITY_OPT_IN_CARD_CONFIGS,
   TLS_FINGERPRINT_BREAKDOWN_SPEC,
   type SecurityData,
   useBotEfficiencyChartData,
@@ -62,13 +62,10 @@ export type BotsSectionProps = {
   botEfficiencyVisibility?: ColumnVisibilityState
   setBotEfficiencyVisibility?: Dispatch<SetStateAction<ColumnVisibilityState>>
   onBotEfficiencyVisChange?: (id: string, vis: boolean) => void
-  fingerprintVisibility: ColumnVisibilityState
-  setFingerprintVisibility: Dispatch<SetStateAction<ColumnVisibilityState>>
-  onFingerprintVisChange: (id: string, vis: boolean) => void
-  showTlsCiphers?: boolean
-  cipherVisibility?: ColumnVisibilityState
-  setCipherVisibility?: Dispatch<SetStateAction<ColumnVisibilityState>>
-  onCipherVisChange?: (id: string, vis: boolean) => void
+  fingerprintVisibility?: ColumnVisibilityState
+  setFingerprintVisibility?: Dispatch<SetStateAction<ColumnVisibilityState>>
+  onFingerprintVisChange?: (id: string, vis: boolean) => void
+  activeOptInSections?: readonly string[]
   summary?: SummaryQueryState
   hasActiveFilters?: boolean
 }
@@ -95,15 +92,15 @@ export function BotsSection({
   fingerprintVisibility,
   setFingerprintVisibility,
   onFingerprintVisChange,
-  showTlsCiphers,
-  cipherVisibility = {},
-  setCipherVisibility,
-  onCipherVisChange,
+  activeOptInSections,
   summary,
   hasActiveFilters = false,
 }: BotsSectionProps) {
   const { ready: activeFieldsReady, isFieldActive } = useActiveLogFields()
-  const cipherCardVisible = showTlsCiphers ?? (activeFieldsReady && isFieldActive('tls_cipher'))
+  const activeOptInSet = React.useMemo(
+    () => (activeOptInSections ? new Set(activeOptInSections) : null),
+    [activeOptInSections],
+  )
   const queryClient = React.useContext(QueryClientContext)
   const bootstrapNgwafConfigured = (
     queryClient?.getQueryData<Record<string, unknown>>(queryKeys.bootstrap()) as
@@ -282,32 +279,36 @@ export function BotsSection({
         />
       </div>
 
-      {cipherCardVisible && (
-        <div className="mb-6">
+      {SECURITY_OPT_IN_CARD_CONFIGS.map((card) => {
+        const visible = activeOptInSet
+          ? activeOptInSet.has(card.section)
+          : activeFieldsReady && isFieldActive(card.optInFieldId)
+        const help = SECURITY_INFO[card.helpKey]
+        const CardIcon = card.icon
+        return (
           <DimensionBreakdownCard
-            spec={TLS_CIPHER_BREAKDOWN_SPEC}
-            title="Client Cipher Breakdown"
-            icon={<Lock className="h-4 w-4" />}
-            helpTitle={SECURITY_INFO.ciphers.title}
-            helpContent={SECURITY_INFO.ciphers.body}
-            data={data?.tls_ciphers}
+            key={card.section}
+            spec={card.spec}
+            title={card.title}
+            icon={<CardIcon className="h-4 w-4" />}
+            helpTitle={help.title}
+            helpContent={help.body}
+            data={data?.[card.section]}
             isLoading={sum.isLoading}
             isFetching={sum.isFetching}
             error={sumErr}
-            loadingMessage="Loading client TLS ciphers..."
-            emptyMessage="No client TLS cipher data in this time range."
-            optInFieldId="tls_cipher"
-            visibleOverride={cipherCardVisible}
+            loadingMessage={card.loadingMessage}
+            emptyMessage={card.emptyMessage}
+            optInFieldId={card.optInFieldId}
+            visibleOverride={visible}
             rollup={sum.rollup}
-            columnIds={CIPHER_COLUMN_IDS}
-            visibility={cipherVisibility}
-            onVisibilityStateChange={setCipherVisibility}
-            onColumnVisibilityToggle={onCipherVisChange}
+            columnIds={card.columnIds}
+            wrapperClassName="mb-6"
             cardClassName="h-[340px] [contain-intrinsic-size:340px] [content-visibility:auto]"
             tableContainerClassName="max-h-[250px]"
           />
-        </div>
-      )}
+        )
+      })}
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-6">
         <AnalyticsCard

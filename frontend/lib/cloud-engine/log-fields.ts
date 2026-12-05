@@ -1,18 +1,29 @@
 import type { components } from "@/types/api.generated";
+import {
+  GENERATED_IP_PII_FIELDS,
+  GENERATED_SESSION_PII_FIELDS,
+} from "../generated/catalogMeta.generated";
 import { isIpFamilyField } from "@/lib/utils";
 import { parquetColumns } from "./schema";
 
 type Catalog = components["schemas"]["LogFieldsCatalogResponse"];
 type Field = NonNullable<Catalog["fields"]>[number];
 
+const PII_SCHEMA_KEYS = new Set(
+  [...GENERATED_IP_PII_FIELDS, ...GENERATED_SESSION_PII_FIELDS].flatMap((k) => [
+    k,
+    k.replace(/[^\w]/g, ""),
+  ]),
+);
+
 function isPiiSchemaColumn(name: string): boolean {
   const raw = name.trim().toLowerCase();
   if (!raw) return false;
-  if (isIpFamilyField(raw)) return true;
+  if (isIpFamilyField(raw) || PII_SCHEMA_KEYS.has(raw)) return true;
   let stripped = raw.replace(/^(?:xfilter_|filter_|_cf_)/, "").replace(/_\d+$/, "");
-  if (isIpFamilyField(stripped)) return true;
+  if (isIpFamilyField(stripped) || PII_SCHEMA_KEYS.has(stripped)) return true;
   stripped = stripped.replace(/[^\w]/g, "");
-  return isIpFamilyField(stripped);
+  return isIpFamilyField(stripped) || PII_SCHEMA_KEYS.has(stripped);
 }
 
 export function cloudLogFieldsCatalog(
@@ -46,14 +57,7 @@ export function cloudLogFieldsCatalog(
       ...field,
       sql_type: String(field.sql_type ?? field.duckdb_type ?? "VARCHAR"),
     })),
-    groups: [
-      ...(catalog.groups ?? []).filter((group) => group.id !== "custom"),
-      ...(fields.some((field) => field.is_custom) ? [{
-        id: "custom", label: "Custom Fields", description: "Active custom log fields",
-        locked: false, requires: null, note: null, recommended_with: null,
-        total_bytes: 0, fields: fields.filter((field) => field.is_custom).map((field) => field.id),
-      }] : []),
-    ],
+    groups: (catalog.groups ?? []).filter((group) => group.id !== "custom"),
   };
 }
 

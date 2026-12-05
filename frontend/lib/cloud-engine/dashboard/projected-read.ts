@@ -1,3 +1,4 @@
+import { GENERATED_COLUMN_ALIAS_GROUPS, GENERATED_VIRTUAL_CSV_COLUMNS } from "../../generated/catalogMeta.generated";
 import { fetchLanes, rawLaneForBytes } from "../fetch-lanes";
 import { FIELD_DUCKDB_TYPES } from "./duckdb";
 import type { FileSource } from "./engine";
@@ -20,21 +21,20 @@ const VERY_WIDE_PROJECTION_MIN_COLUMNS = 25;
 const WIDE_PROJECTION_MIN_OVERLAP = 0.5;
 const WIDE_PROJECTION_MAX_BYTES = 32 * 1024 * 1024;
 
-const PROJECTED_COLUMN_ALIAS_GROUPS: readonly (readonly string[])[] = [
+const LEGACY_PROJECTED_ALIAS_GROUPS: readonly (readonly string[])[] = [
   ["timestamp", "ts_ms"],
-  ["cache_status", "cache"],
-  ["resp_body_size", "resp_body_bytes", "resp_bytes"],
-  ["time_elapsed_usec", "elapsed"],
-  ["fastly_is_shield", "is_shield", "edge"],
-  ["protocol", "proto"],
-  ["is_ssl", "tls_version", "tls"],
-  ["is_ipv6", "ipv6"],
+  ["resp_bytes", "resp_body_bytes", "resp_body_size"],
   ["content_type", "resp_header_content_type"],
+  ["fastly_is_shield", "is_shield", "edge"],
+  ["is_ssl", "tls_version", "tls"],
   ["waf_action", "ngwaf_decision"],
   ["bot_verified", "verified_bot"],
   ["_bot_name", "ngwaf_bot_name", "bot_category"],
-  ["io_output_format", "ofmt"],
-  ["io_input_format", "ifmt"],
+];
+
+const PROJECTED_COLUMN_ALIAS_GROUPS: readonly (readonly string[])[] = [
+  ...GENERATED_COLUMN_ALIAS_GROUPS,
+  ...LEGACY_PROJECTED_ALIAS_GROUPS,
 ];
 
 const PROJECTED_COLUMN_CANONICAL = new Map<string, string>(
@@ -102,7 +102,12 @@ export function dashboardScanColumns(
   customFields: readonly CustomField[],
 ): string[] | null {
   const custom = new Set(customFields.map((field) => field.id));
-  const columns = new Set([...QUERY_COLUMNS, ...fields, ...filters.map((filter) => filter.field)]);
+  const resolve = (name: string) => GENERATED_VIRTUAL_CSV_COLUMNS[name] ?? name;
+  const columns = new Set([
+    ...QUERY_COLUMNS,
+    ...fields.map(resolve),
+    ...filters.map((filter) => resolve(filter.field)),
+  ]);
   for (const column of columns) {
     if (column !== "timestamp" && !Object.hasOwn(FIELD_DUCKDB_TYPES, column) && !custom.has(column)) return null;
   }

@@ -28,6 +28,7 @@ import {
   resolveEnabledGroupsWithDeps,
 } from '@/lib/api'
 import { RAW_LOG_COMPRESSION_RATIO } from '@/components/CostCalculator/costCalculatorModel'
+import { NON_BUILTIN_LOGGABLE_GROUPS } from '@/lib/apiLogFields'
 import type { WizardState } from '../types'
 import { isCloudMode } from '@/lib/cloud-engine/mode'
 import { FeatureSummaryBadge, StatusCheckIcon } from '../WizardChrome'
@@ -48,7 +49,7 @@ export function ExecuteStep({ s }: { s: WizardState }) {
   }, [s.estimatedBytes, config.log_fields, catalog])
   const { enabledFieldCount, groupBreakdown, disabledGroupCount } = React.useMemo(() => {
     const fields = (catalog?.fields ?? []).filter(
-      (f) => f.group !== 'METRICS' && f.group !== 'VIRTUAL' && f.group !== 'INTERNAL',
+      (f) => f.group == null || !NON_BUILTIN_LOGGABLE_GROUPS.has(f.group),
     )
     const customEnabledCount = (config.log_fields?.custom_fields ?? []).filter(
       (cf) => (cf as { enabled?: unknown })?.enabled !== false,
@@ -56,7 +57,7 @@ export function ExecuteStep({ s }: { s: WizardState }) {
     const enabledTotal =
       fields.filter((f) => isCatalogFieldEnabled(f, config.log_fields, catalog)).length + customEnabledCount
     const groups = (catalog?.groups ?? []).filter(
-      (g) => g.id !== 'METRICS' && g.id !== 'VIRTUAL' && g.id !== 'INTERNAL',
+      (g) => g.id == null || !NON_BUILTIN_LOGGABLE_GROUPS.has(g.id),
     )
     const breakdown = groups
       .map((g) => {

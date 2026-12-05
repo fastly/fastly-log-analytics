@@ -1295,3 +1295,22 @@ fn tls_cipher_opt_in_emits_capture_and_format() {
         .unwrap()
         .contains("set req.http.x-fos-edge-data:tls_cipher = tls.client.cipher;"));
 }
+
+#[test]
+fn fos_regions_match_catalog() {
+    let cat_regions: std::collections::BTreeSet<&str> = catalog::data()["fos_regions"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    let model_regions: std::collections::BTreeSet<&str> = fastly_log_analytics::admin::REGIONS
+        .iter()
+        .copied()
+        .collect();
+    assert_eq!(cat_regions, model_regions);
+    for region in &cat_regions {
+        assert!(catalog::is_valid_fos_region(region));
+    }
+    assert!(!catalog::is_valid_fos_region("unknown-region-99"));
+}

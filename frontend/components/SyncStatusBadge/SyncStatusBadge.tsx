@@ -28,6 +28,7 @@ import {
 import { useServiceStore, useTimezoneStore } from '@/stores/filterStore'
 import { useIsAnalyst, useBootstrap, useCapabilities, useMounted } from '@/hooks/useBootstrap'
 import { isCloudMode } from '@/lib/cloud-engine/mode'
+import { ADMIN_PAGE_PREFIXES } from '@/lib/generated/routes.generated'
 import {
   useAdminEventStream,
   useElapsedTime,
@@ -383,8 +384,9 @@ function SyncStatusBadgeInner() {
   // share likewise only feeds the /admin/share dashboard's live tile; gating
   // it here (instead of a second useShareStream connection on that page) keeps
   // /admin/share at ONE SSE connection over the H1 admin tunnel.
-  const adminPageMounted =
-    pathname.startsWith('/admin') || pathname.startsWith('/logs')
+  const adminPageMounted = ADMIN_PAGE_PREFIXES.some(
+    (prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`),
+  )
   const sharePageMounted = pathname.startsWith('/admin/share')
   const adminChannels = useMemo<AdminEventChannel[]>(() => {
     const ch: AdminEventChannel[] = ['sync-status', 'cron-runs']

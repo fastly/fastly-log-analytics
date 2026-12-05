@@ -4,153 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
-_CMCD_CUSTOM_FIELDS: list[dict[str, Any]] = [
-    {
-        "name": "cmcd_sid",
-        "label": "CMCD Session ID",
-        "vcl_log_expression": "req.http.x-cmcd:sid",
-        "collection_stage": "edge",
-        "sql_type": "VARCHAR",
-        "value_type": "string",
-        "bytes_estimate": 40,
-        "byte_limit": 288,
-        "enabled": True,
-    },
-    {
-        "name": "cmcd_cid",
-        "label": "CMCD Content ID",
-        "vcl_log_expression": "req.http.x-cmcd:cid",
-        "collection_stage": "edge",
-        "sql_type": "VARCHAR",
-        "value_type": "string",
-        "bytes_estimate": 30,
-        "byte_limit": 288,
-        "enabled": True,
-    },
-    {
-        "name": "cmcd_br",
-        "label": "Encoded Bitrate (kbps)",
-        "vcl_log_expression": "req.http.x-cmcd:br",
-        "collection_stage": "edge",
-        "sql_type": "INTEGER",
-        "value_type": "numeric",
-        "bytes_estimate": 5,
-        "enabled": True,
-    },
-    {
-        "name": "cmcd_bl",
-        "label": "Buffer Length (ms)",
-        "vcl_log_expression": "req.http.x-cmcd:bl",
-        "collection_stage": "edge",
-        "sql_type": "INTEGER",
-        "value_type": "numeric",
-        "bytes_estimate": 5,
-        "enabled": True,
-    },
-    {
-        "name": "cmcd_bs",
-        "label": "Buffer Starvation",
-        "vcl_log_expression": "req.http.x-cmcd:bs",
-        "collection_stage": "edge",
-        "sql_type": "BOOLEAN",
-        "value_type": "boolean",
-        "bytes_estimate": 1,
-        "enabled": True,
-    },
-    {
-        "name": "cmcd_d",
-        "label": "Object Duration (ms)",
-        "vcl_log_expression": "req.http.x-cmcd:d",
-        "collection_stage": "edge",
-        "sql_type": "INTEGER",
-        "value_type": "numeric",
-        "bytes_estimate": 5,
-        "enabled": True,
-    },
-    {
-        "name": "cmcd_dl",
-        "label": "Deadline (ms)",
-        "vcl_log_expression": "req.http.x-cmcd:dl",
-        "vcl_log_expression_note": "ms",
-        "collection_stage": "edge",
-        "sql_type": "INTEGER",
-        "value_type": "numeric",
-        "bytes_estimate": 5,
-        "enabled": True,
-    },
-    {
-        "name": "cmcd_mtp",
-        "label": "Measured Throughput (kbps)",
-        "vcl_log_expression": "req.http.x-cmcd:mtp",
-        "collection_stage": "edge",
-        "sql_type": "INTEGER",
-        "value_type": "numeric",
-        "bytes_estimate": 5,
-        "enabled": True,
-    },
-    {
-        "name": "cmcd_ot",
-        "label": "Object Type",
-        "vcl_log_expression": "req.http.x-cmcd:ot",
-        "collection_stage": "edge",
-        "sql_type": "VARCHAR",
-        "value_type": "string",
-        "bytes_estimate": 2,
-        "enabled": True,
-    },
-    {
-        "name": "cmcd_sf",
-        "label": "Streaming Format",
-        "vcl_log_expression": "req.http.x-cmcd:sf",
-        "collection_stage": "edge",
-        "sql_type": "VARCHAR",
-        "value_type": "string",
-        "bytes_estimate": 2,
-        "enabled": True,
-    },
-    {
-        "name": "cmcd_st",
-        "label": "Stream Type",
-        "vcl_log_expression": "req.http.x-cmcd:st",
-        "collection_stage": "edge",
-        "sql_type": "VARCHAR",
-        "value_type": "string",
-        "bytes_estimate": 2,
-        "enabled": True,
-    },
-    {
-        "name": "cmcd_su",
-        "label": "Startup",
-        "vcl_log_expression": "req.http.x-cmcd:su",
-        "collection_stage": "edge",
-        "sql_type": "BOOLEAN",
-        "value_type": "boolean",
-        "bytes_estimate": 1,
-        "enabled": True,
-    },
-    {
-        "name": "cmcd_tb",
-        "label": "Top Bitrate (kbps)",
-        "vcl_log_expression": "req.http.x-cmcd:tb",
-        "collection_stage": "edge",
-        "sql_type": "INTEGER",
-        "value_type": "numeric",
-        "bytes_estimate": 5,
-        "enabled": True,
-    },
-    {
-        "name": "cmcd_rtp",
-        "label": "Requested Max Throughput (kbps)",
-        "vcl_log_expression": "req.http.x-cmcd:rtp",
-        "collection_stage": "edge",
-        "sql_type": "INTEGER",
-        "value_type": "numeric",
-        "bytes_estimate": 5,
-        "enabled": True,
-    },
-]
-for _cf in _CMCD_CUSTOM_FIELDS:
-    _cf.pop("vcl_log_expression_note", None)
+from backend.core.system_custom_fields import _CMCD_CUSTOM_FIELDS
+
 _CMCD_FIELD_NAMES = {cf["name"] for cf in _CMCD_CUSTOM_FIELDS}
 
 
@@ -307,15 +162,41 @@ def system_feature_flags(cfg: dict[str, Any]) -> tuple[bool, bool]:
 
 
 def reconcile_system_custom_fields(
-    custom_fields: list[dict] | None, *, scoring_enabled: bool, cmcd_enabled: bool
+    custom_fields: list[dict] | None,
+    *,
+    scoring_enabled: bool,
+    cmcd_enabled: bool,
+    rum_enabled: bool | None = None,
 ) -> list[dict]:
     """Return ``custom_fields`` with system-managed entries re-asserted."""
-    from backend.provision.session_scoring_orchestrator import _SCORING_CUSTOM_FIELDS, _SCORING_FIELD_NAMES
+    from backend.core.system_custom_fields import (
+        _RUM_CUSTOM_FIELDS,
+        _RUM_FIELD_NAMES,
+        _SCORING_CUSTOM_FIELDS,
+        _SCORING_FIELD_NAMES,
+    )
 
-    out = [cf for cf in (custom_fields or []) if cf.get("name") not in _SCORING_FIELD_NAMES]
+    incoming = custom_fields or []
+    out = [cf for cf in incoming if cf.get("name") not in _SCORING_FIELD_NAMES]
     if scoring_enabled:
         out.extend(dict(cf) for cf in _SCORING_CUSTOM_FIELDS)
-    return reconcile_cmcd_custom_fields(out, enabled=cmcd_enabled)
+    out = reconcile_cmcd_custom_fields(out, enabled=cmcd_enabled)
+    if rum_enabled is not None and any(isinstance(cf, dict) and cf.get("name") in _RUM_FIELD_NAMES for cf in out):
+        if not rum_enabled:
+            out = [cf for cf in out if not (isinstance(cf, dict) and cf.get("name") in _RUM_FIELD_NAMES)]
+        else:
+            rum_by_name = {cf["name"]: cf for cf in _RUM_CUSTOM_FIELDS}
+            canonicalized: list[dict] = []
+            for cf in out:
+                if isinstance(cf, dict) and cf.get("name") in rum_by_name:
+                    canon_rum = dict(rum_by_name[cf["name"]])
+                    if "enabled" in cf and isinstance(cf["enabled"], bool):
+                        canon_rum["enabled"] = cf["enabled"]
+                    canonicalized.append(canon_rum)
+                else:
+                    canonicalized.append(cf)
+            out = canonicalized
+    return out
 
 
 def reconcile_cfg_system_custom_fields(cfg: dict[str, Any]) -> list[dict]:

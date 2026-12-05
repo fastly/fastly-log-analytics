@@ -210,7 +210,7 @@ describe('Dashboard filter link contracts (Security, Network, Origin)', () => {
   it.each([
     ['Security: bot id', `/dashboard?filter__wellknown_bot_id=${encodeURIComponent('bot-123')}`, 'filter__wellknown_bot_id', 'bot-123'],
     ['Security: ngwaf bot', `/dashboard?filter__ngwaf_bot_name=${encodeURIComponent('scraperbot')}`, 'filter__ngwaf_bot_name', 'scraperbot'],
-    ['Security: tls fingerprint', `/dashboard?filter_tls_client_hello=${encodeURIComponent('abc123')}`, 'filter_tls_client_hello', 'abc123'],
+    ['Security: tls fingerprint', `/dashboard?filter_tls_ciphers_sha=${encodeURIComponent('abc123')}`, 'filter_tls_ciphers_sha', 'abc123'],
     ['Security: client IP', `/dashboard?filter_client_ip=${encodeURIComponent('1.2.3.4')}`, 'filter_client_ip', '1.2.3.4'],
     ['Network: POP', `/dashboard?filter_pop=${encodeURIComponent('JFK')}`, 'filter_pop', 'JFK'],
     ['Network: shield POP', `/dashboard?filter_shield_pop=${encodeURIComponent('IAD')}`, 'filter_shield_pop', 'IAD'],

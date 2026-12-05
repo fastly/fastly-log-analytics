@@ -25,6 +25,7 @@ import { useActiveLogFields } from '@/hooks/useBootstrap'
 import { ReportLayout, type ReportLayoutRenderProps } from '@/components/ReportLayout'
 import { readRollupMeta, RollupDataThroughSlot } from '@/components/network/rollupLabels'
 import { isCloudMode } from '@/lib/cloud-engine/mode'
+import { ORIGIN_SSR_SECTIONS } from '@/lib/ssr/sections'
 import { hasFilterValues, originRollupSections } from '@/lib/cloud-engine/rollup-sections'
 import {
   Aggregates,
@@ -105,10 +106,7 @@ export {
 
 type OriginSection = NonNullable<components['schemas']['OriginAggregatesRequest']['sections']>[number]
 
-// Must stay in lockstep with ORIGIN_SSR_SECTIONS in lib/ssr/origin.ts
-const ORIGIN_SECTIONS: OriginSection[] = [
-  'summary', 'timeseries', 'slow_urls', 'status_codes', 'path_breakdown', 'pop_latency', 'ip_health',
-]
+const ORIGIN_SECTIONS: OriginSection[] = [...ORIGIN_SSR_SECTIONS]
 
 type OriginReportContentProps = ReportLayoutRenderProps &
   Pick<RangeWireArgs, 'relativeRange' | 'isAutoRange' | 'anchor'>

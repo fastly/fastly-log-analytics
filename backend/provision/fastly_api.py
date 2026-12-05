@@ -109,13 +109,24 @@ def get_scrub_vcl_statements(log_fields_config: dict | None) -> list[str]:
     return lines
 
 
-def get_capture_vcl_statements(log_fields_config: dict | None) -> list[str]:
+def _group_capture_enabled(enabled_fields: set[str] | frozenset[str], group: str) -> bool:
+    if group == "L":
+        return bool(lf.get_origin_timing_field_ids() & set(enabled_fields))
+    return any(entry["group"] == group and entry["id"] in enabled_fields for entry in lf.LOG_FIELD_CATALOG)
+
+
+def get_capture_vcl_statements(
+    log_fields_config: dict | None,
+    enabled_fields: set[str] | frozenset[str] | None = None,
+) -> list[str]:
     """Generate pure VCL statements to capture standard and custom edge fields."""
     log_fields_config = log_fields_config or {}
     from backend.core.log_fields import get_required_edge_headers
 
     required = set(get_required_edge_headers(log_fields_config)) - {"ip"}
-    group_l = "L" in (log_fields_config.get("groups") or [])
+    if enabled_fields is None:
+        enabled_fields = lf.resolve_enabled_fields(log_fields_config)
+    group_l = _group_capture_enabled(enabled_fields, "L")
     raw_limits = log_fields_config.get("field_limits")
     if raw_limits is not None and not isinstance(raw_limits, dict):
         raise ValueError("field_limits must be a dict")
@@ -131,19 +142,28 @@ def get_capture_vcl_statements(log_fields_config: dict | None) -> list[str]:
         "  set req.http.x-fos-edge-data:ip = client.ip;",
         "}",
     ]
+    edge_capture_keys = lf.get_edge_capture_keys()
+    edge_headers = lf.get_edge_http_headers()
+    variable_limits = lf.get_variable_limit_defaults()
+    edge_limit_fields = {
+        edge_capture_keys.get(fid, fid): (fid, default_lim)
+        for fid, default_lim in variable_limits.items()
+        if fid in edge_headers
+    }
     for key in sorted(required):
         if key in EDGE_DATA_MAPPING:
             expr = EDGE_DATA_MAPPING[key]
-            if key in ("ua", "referer"):
-                raw_limit = limits.get(key, 1000)
+            if key in edge_limit_fields:
+                fid, default_lim = edge_limit_fields[key]
+                raw_limit = limits.get(fid, default_lim)
                 if raw_limit is None:
-                    raw_limit = 1000
+                    raw_limit = default_lim
                 if isinstance(raw_limit, bool):
-                    raise ValueError(f"field_limits[{key!r}] must be an integer, got bool")
+                    raise ValueError(f"field_limits[{fid!r}] must be an integer, got bool")
                 try:
                     limit = int(raw_limit)
                 except (TypeError, ValueError) as exc:
-                    raise ValueError(f"field_limits[{key!r}] must be an integer, got {raw_limit!r}") from exc
+                    raise ValueError(f"field_limits[{fid!r}] must be an integer, got {raw_limit!r}") from exc
                 expr = f"substr({expr}, 0, {limit})"
             lines.append(f"set req.http.x-fos-edge-data:{key} = {expr};")
 
@@ -151,7 +171,7 @@ def get_capture_vcl_statements(log_fields_config: dict | None) -> list[str]:
         lines.append(f"set req.http.x-fos-edge-data:{cf['name']} = {cf['vcl_log_expression']};")
 
     # The request ID is also wanted on its own: RUM turns on `rid` without the rest of group L.
-    if group_l or "rid" in lf.resolve_enabled_fields(log_fields_config):
+    if group_l or "rid" in enabled_fields:
         lines.append("set req.http.x-req-id = randomstr(8);")
 
     return lines
@@ -169,8 +189,9 @@ def generate_capture_vcl(
     """Return dict of VCL snippets keyed by subroutine name."""
     log_fields_config = log_fields_config or {}
     raw_required = lf.get_required_edge_headers(log_fields_config)
-    group_l = "L" in (log_fields_config.get("groups") or [])
-    group_m = "M" in (log_fields_config.get("groups") or [])
+    enabled_fields = lf.resolve_enabled_fields(log_fields_config)
+    group_l = _group_capture_enabled(enabled_fields, "L")
+    group_m = _group_capture_enabled(enabled_fields, "M")
 
     enabled_custom = _resolve_enabled_custom_fields(log_fields_config)
     custom_origin = [cf for cf in enabled_custom if cf.get("collection_stage", "edge") == "origin"]
@@ -213,14 +234,13 @@ def generate_capture_vcl(
             scrub_lines.append(f"    {line}")
         scrub_lines.append("  }")
 
-    enabled_fields = lf.resolve_enabled_fields(log_fields_config)
     traceparent_enabled = bool({"trace_id", "span_id"} & enabled_fields)
     traceparent_vcl = vcl_utils.generate_traceparent_vcl() if traceparent_enabled else None
 
     if traceparent_vcl is not None:
         scrub_lines.extend(f"  {line}" for line in traceparent_vcl["recv"].splitlines() if line.strip())
 
-    for statement in get_capture_vcl_statements(log_fields_config):
+    for statement in get_capture_vcl_statements(log_fields_config, enabled_fields=enabled_fields):
         scrub_lines.append(f"  {statement}")
 
     if rum_enabled:

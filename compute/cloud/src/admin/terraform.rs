@@ -72,7 +72,7 @@ pub(super) fn preview_from_input(
         .filter(|s| !s.is_empty())
         .or_else(|| saved.as_ref().map(|s| s.fos_region.as_str()))
         .unwrap_or("us-east-1");
-    if !REGIONS.contains(&region) {
+    if !crate::catalog::is_valid_fos_region(region) {
         return Err(Error::new(400, "invalid_region"));
     }
 

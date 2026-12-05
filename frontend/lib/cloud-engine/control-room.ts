@@ -1,3 +1,11 @@
+import {
+  GENERATED_CANONICAL_SYSTEM_FIELD_NAMES,
+  GENERATED_CLOUD_REQUEST_DUCKDB_TYPES,
+  GENERATED_IP_PII_FIELDS,
+  GENERATED_SESSION_PII_FIELDS,
+  GENERATED_VIRTUAL_CSV_COLUMNS,
+} from "../generated/catalogMeta.generated";
+import { getDuckDBEngine } from "./dashboard/duckdb";
 import { getRealtimeCursor, resetRealtimeCursors, setRealtimeCursor } from "./control-room-cursors";
 import { fetchCloudMetadata } from "./metadata-cache";
 import { maskIp } from "./pii-mask";
@@ -9,26 +17,56 @@ export const CONTROL_ROOM_SCAN_FILES = 256;
 const DEFAULT_RECENT_ERROR_WINDOW_SECONDS = 900;
 const RECENT_ERROR_LIMIT = 20;
 
-const CORRELATE_COLUMN_MAP: Record<string, string> = {
-  waf_sig: "waf_sig",
-  waf_sig_ind: "waf_sig",
-  ngwaf_signals: "ngwaf_signals",
+const CORRELATE_ALIAS_MAP: Record<string, string> = {
   path: "url",
-  url: "url",
-  ja4: "ja4",
-  asn: "asn",
-  country: "country_code",
-  country_code: "country_code",
   user_agent: "ua",
-  ua: "ua",
   client_ip: "ip",
-  ip: "ip",
-  pop: "pop",
-  status: "status",
+  country_code: "country",
+  country: "country",
+  ...GENERATED_VIRTUAL_CSV_COLUMNS,
 };
 
-const WAF_MULTI_VALUE_COLS = new Set(["waf_sig", "ngwaf_signals"]);
-const IP_DIMENSIONS = new Set(["client_ip", "ip"]);
+const KNOWN_CORRELATE_COLUMNS: Record<string, string> = {
+  ...Object.fromEntries(
+    Object.keys(GENERATED_CLOUD_REQUEST_DUCKDB_TYPES).map((col) => [col.toLowerCase(), col]),
+  ),
+  ...Object.fromEntries(
+    GENERATED_CANONICAL_SYSTEM_FIELD_NAMES.map((col) => [col.toLowerCase(), col]),
+  ),
+  ...CORRELATE_ALIAS_MAP,
+};
+
+const VALID_CUSTOM_DIM_RE = /^[a-z][a-z0-9_]{0,47}$/;
+const WAF_MULTI_VALUE_COLS = new Set(["waf_sig", "ngwaf_signals", ...Object.values(GENERATED_VIRTUAL_CSV_COLUMNS)]);
+const IP_DIMENSIONS = new Set<string>(["client_ip", "ip", ...GENERATED_IP_PII_FIELDS]);
+const SESSION_PII_DIMENSIONS = new Set<string>(GENERATED_SESSION_PII_FIELDS);
+
+async function resolveCorrelateColumn(
+  dimKey: string,
+  serviceId: string,
+  signal: AbortSignal,
+): Promise<string | null> {
+  const known = KNOWN_CORRELATE_COLUMNS[dimKey];
+  if (known) return known;
+  if (!VALID_CUSTOM_DIM_RE.test(dimKey)) return null;
+  if (getDuckDBEngine().getCustomColumnTypes().has(dimKey)) return dimKey;
+  try {
+    const res = await fetchCloudMetadata(
+      `/api/log-fields/catalog?service_id=${encodeURIComponent(serviceId)}`,
+      signal,
+    );
+    if (!res.ok) return null;
+    const payload = (await res.json().catch(() => null)) as {
+      fields?: Array<{ id?: string; is_custom?: boolean }>;
+    } | null;
+    if ((payload?.fields ?? []).some((f) => f.is_custom && f.id === dimKey)) {
+      return dimKey;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
 
 export { getRealtimeCursor, resetRealtimeCursors, setRealtimeCursor };
 
@@ -237,7 +275,7 @@ export async function cloudControlRoomCorrelate(
 
   const rawDimension = typeof body?.dimension === "string" ? body.dimension.trim() : "";
   const dimKey = rawDimension.toLowerCase();
-  const targetCol = CORRELATE_COLUMN_MAP[dimKey];
+  const targetCol = await resolveCorrelateColumn(dimKey, serviceId, request.signal);
   if (!targetCol) {
     return Response.json(
       { detail: { error: "unknown_dimension", dimension: rawDimension } },
@@ -265,7 +303,13 @@ export async function cloudControlRoomCorrelate(
   const rawLimit = body?.limit === undefined ? 10 : Number(body.limit);
   const limit = Number.isFinite(rawLimit) ? Math.min(50, Math.max(1, Math.trunc(rawLimit))) : 10;
 
-  if (IP_DIMENSIONS.has(dimKey) && (opts.maskIps || opts.isNoPiiRole)) {
+  const isPiiDim =
+    targetCol !== "oip" &&
+    (IP_DIMENSIONS.has(dimKey) ||
+      IP_DIMENSIONS.has(targetCol.toLowerCase()) ||
+      SESSION_PII_DIMENSIONS.has(dimKey) ||
+      SESSION_PII_DIMENSIONS.has(targetCol.toLowerCase()));
+  if (isPiiDim && (opts.maskIps || opts.isNoPiiRole)) {
     return Response.json(
       {
         detail: {

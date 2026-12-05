@@ -343,6 +343,19 @@ pub fn rum_custom_fields() -> Value {
 /// The beacon's client network, read at the edge so client timings group by ASN without a join.
 const RUM_ASN_VALUE: &str = "%{if(client.as.number > 0, \"\" + client.as.number, \"null\")}V";
 const RUM_EDGE_FIELDS: [&str; 6] = ["city", "region", "country", "pop", "tls", "ttfb"];
+pub const COMPACT_RUM_KEYS: [&str; 11] = [
+    "ts_ms",
+    "service_id",
+    "fastly_req_id",
+    "url",
+    "city",
+    "region",
+    "country",
+    "pop",
+    "tls",
+    "ttfb",
+    "asn",
+];
 
 /// The lean RUM log format: the edge fields the RUM parser reads and the beacon URL (whose query
 /// string carries every metric and error) once. A deliberate difference from v3, which logged
@@ -372,7 +385,7 @@ pub fn generate_rum_log_format() -> Result<String, String> {
 }
 
 /// Compact positional JSON array format for the RUM stream (`[ts_ms, service_id, fastly_req_id,
-/// url, city, region, country, pop, tls, ttfb]`), omitting repeated JSON field keys on every line.
+/// url, city, region, country, pop, tls, ttfb, asn]`), omitting repeated JSON field keys on every line.
 pub fn generate_compact_rum_log_format() -> Result<String, String> {
     let catalog_val = |id: &str| {
         crate::catalog::data()["fields"]

@@ -2572,7 +2572,11 @@ describe("adapter.ts domain route dispatching", () => {
     expect(await options("/api/sessions", range))
       .toEqual({ columns: listed, preferWholeUpToBytes: 8 * 1024 * 1024 });
     expect(await options("/api/sessions", { ...range, filters: { host: ["example.com"] } }))
-      .toEqual({ columns: [...listed, "host"], preferWholeUpToBytes: 8 * 1024 * 1024 });
+      .toEqual({
+        columns: [...listed, "host"],
+        filters: [{ field: "host", mode: "include", values: ["example.com"] }],
+        preferWholeUpToBytes: 8 * 1024 * 1024,
+      });
     expect(await options("/api/sessions", { ...range, sort_by: "unique_urls" }))
       .toEqual({ columns: SESSIONS_SCAN_COLUMNS.filter((column) => column !== "ua"), preferWholeUpToBytes: 8 * 1024 * 1024 });
     expect(await options("/api/sessions", { ...range, filters: [filters] })).toBeUndefined();
@@ -4913,7 +4917,7 @@ describe("adapter.ts domain route dispatching", () => {
       expect(kinds).toEqual(["request"]);
       expect(options?.projection?.columns).toEqual(expect.arrayContaining([
         "ts_ms", "status", "cache", "pop", "country", "asn", "method", "proto",
-        "host", "resp_header_content_type", "url", "ip", "edge_sid", "ja3",
+        "host", "resp_header_content_encoding", "url", "ip", "edge_sid", "ja3",
       ]));
 
       vi.mocked(ensureCloudRange).mockClear();

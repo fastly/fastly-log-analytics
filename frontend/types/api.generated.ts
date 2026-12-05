@@ -10442,6 +10442,8 @@ export interface components {
             default_bytes?: number | null;
             /** Fields */
             fields: string[];
+            /** Ngwaf Only */
+            ngwaf_only?: boolean | null;
         } & {
             [key: string]: unknown;
         };

@@ -1,8 +1,9 @@
 import { sqlEscape } from "@/lib/sqlBuilder";
 import { arrowValueToJs, getDuckDBEngine, type DuckDBColumnType, type DuckDBReadContext } from "./dashboard/duckdb";
 import { compileFiltersToSql } from "./dashboard/duckdb";
-import type { DashboardFilter } from "./dashboard/filters";
+import { normalizeFilterMode, type DashboardFilter } from "./dashboard/filters";
 import { TDigest } from "./dashboard/tdigest";
+import { extractFilterFieldNames, rangeServiceSql, serviceScopeSql } from "./query-params";
 import { cloudActiveLogFieldIds } from "./active-log-fields";
 import popCoordinatesJson from "../../../catalog_data/pop_locations.json";
 import type { components, Schema } from "@/types/api";
@@ -742,12 +743,6 @@ export const ORIGIN_SCAN_COLUMNS = {
   aggregates: [...ORIGIN_LATENCY_COLUMNS, "cache", "ottlb", "elapsed", "ost", "obytes", "edge", "url", "pop", "oip"],
 } as const;
 
-function filterFields(filters: unknown): string[] | null {
-  if (filters == null || filters === "") return [];
-  if (typeof filters !== "object" || Array.isArray(filters)) return null;
-  return Object.keys(filters).map((key) => key.replace(/_\d+$/, ""));
-}
-
 function originSectionColumns(sections: readonly string[], body: Record<string, unknown>, ttlb: boolean): string[] {
   const latency = ["ottfb", "ttfb", "cache"];
   const columns: Record<string, string[]> = {
@@ -762,17 +757,15 @@ function originSectionColumns(sections: readonly string[], body: Record<string, 
   return sections.flatMap((section) => columns[section] ?? ORIGIN_SCAN_COLUMNS.aggregates);
 }
 
-/** The columns a projected /api/origin/aggregates load needs, or null when the route or filters can't name theirs. */
 export function originScanColumns(pathname: string, body: Record<string, unknown>): string[] | null {
   if (pathname !== "/api/origin/aggregates") return null;
   const sections = Array.isArray(body.sections) && body.sections.length > 0 ? body.sections.map(String) : null;
   const base = sections
     ? ["timestamp", "ts_ms", ...originSectionColumns(sections, body, body.timeseries_metric === "ttlb")]
     : ORIGIN_SCAN_COLUMNS.aggregates;
-  const filters = filterFields(body.filters);
-  const custom = filterFields(body.custom_filters);
-  if (!filters || !custom) return null;
-  return [...new Set([...base, ...filters, ...custom])];
+  const filterCols = extractFilterFieldNames(body.filters, body.custom_filters);
+  if (filterCols === null) return null;
+  return [...new Set([...base, ...filterCols])];
 }
 
 function parseFilters(
@@ -785,7 +778,7 @@ function parseFilters(
     for (const [rawKey, entry] of Object.entries(src)) {
       const field = rawKey.replace(/_\d+$/, "");
       const vals = Array.isArray(entry?.values) ? entry.values.map(String) : [];
-      const mode = entry?.mode === "exclude" ? "exclude" : "include";
+      const mode = normalizeFilterMode(entry?.mode);
       for (const value of vals) {
         if (value) out.push({ field, value, mode });
       }

@@ -67,6 +67,8 @@ _SHARED_FILTER_COLUMNS = frozenset(
         "pop",
         "tls",
         "req_id",
+        "edge_sid",
+        "trace_id",
         "resource_url",
         "asn",
         "client_id",

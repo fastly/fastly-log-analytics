@@ -10,9 +10,10 @@ import logging
 import os
 import re
 import secrets
+import urllib.parse
 import uuid
 from datetime import UTC, datetime, timedelta
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHash, VerifyMismatchError
@@ -434,8 +435,10 @@ EXTRA_IP_PII_KEYS = frozenset(
 )
 SESSION_ID_KEYS = frozenset({"cookie_session", "cid", "client_id", "edge_sid", "sid", "session_id"})
 CMCD_SESSION_ALIAS_KEYS = frozenset({"cmcd_session", "cmcd_sid", "cmcd_cid"})
-PII_IP_KEYS = IP_FAMILY_KEYS | EXTRA_IP_PII_KEYS | frozenset({"oip"})
-PII_SESSION_KEYS = SESSION_ID_KEYS
+from backend.core.catalog import get_catalog_pii_field_ids
+
+PII_IP_KEYS = IP_FAMILY_KEYS | EXTRA_IP_PII_KEYS | get_catalog_pii_field_ids("ip") | frozenset({"oip"})
+PII_SESSION_KEYS = SESSION_ID_KEYS | get_catalog_pii_field_ids("session")
 SAVED_VIEW_PII_FILTER_KEYS = PII_IP_KEYS | PII_SESSION_KEYS
 SHARED_PII_KEYS = SAVED_VIEW_PII_FILTER_KEYS
 _NONWORD_RE = re.compile(r"[^\w]")
@@ -444,6 +447,168 @@ _FILTER_NUM_SUFFIX_RE = re.compile(r"_\d+$")
 _PII_IP_NONWORD_KEYS = frozenset(_NONWORD_RE.sub("", k) for k in PII_IP_KEYS)
 _PII_SESSION_NONWORD_KEYS = frozenset(_NONWORD_RE.sub("", k) for k in PII_SESSION_KEYS)
 _CMCD_SESSION_ALIAS_NONWORD_KEYS = frozenset(_NONWORD_RE.sub("", k) for k in CMCD_SESSION_ALIAS_KEYS)
+CONSOLE_EXTRA_SESSION_PII_KEYS: frozenset[str] = (
+    PII_SESSION_KEYS
+    | CMCD_SESSION_ALIAS_KEYS
+    | frozenset(
+        {
+            "authorization",
+            "proxy_authorization",
+            "cookie",
+            "set_cookie",
+            "x_api_key",
+            "api_key",
+            "access_token",
+            "x_access_token",
+            "id_token",
+            "refresh_token",
+            "auth_token",
+            "x_auth_token",
+            "csrf_token",
+            "xsrf_token",
+            "x_csrf_token",
+            "x_xsrf_token",
+            "session",
+            "session_token",
+            "x_session_id",
+            "x_session_token",
+            "cmcd.sid",
+            "cmcd.cid",
+            "cmcd.session",
+            "x_cookie",
+            "x_authorization",
+            "bearer_token",
+            "session_cookie",
+        }
+    )
+)
+CONSOLE_EXTRA_IP_PII_KEYS: frozenset[str] = PII_IP_KEYS | frozenset(
+    {
+        "origin_ip",
+        "cf_connecting_ip",
+        "cf_connecting_ipv6",
+        "connecting_ip",
+        "connecting_ipv6",
+        "x_real_ip",
+        "x_client_ip",
+        "x_cluster_client_ip",
+        "x_original_forwarded_for",
+        "x_forwarded_client_ip",
+        "forwarded",
+        "forwarded_for",
+        "src_ip",
+        "remote_ip",
+        "peer_ip",
+        "x_ip",
+    }
+)
+CONSOLE_EXTRA_MAP_MASKED_KEYS: tuple[str, ...] = tuple(
+    sorted(CONSOLE_EXTRA_SESSION_PII_KEYS | CONSOLE_EXTRA_IP_PII_KEYS)
+)
+_CONSOLE_EXTRA_SESSION_NONWORD = frozenset(re.sub(r"[^a-z0-9]+", "", k.lower()) for k in CONSOLE_EXTRA_SESSION_PII_KEYS)
+_CONSOLE_EXTRA_IP_NONWORD = frozenset(re.sub(r"[^a-z0-9]+", "", k.lower()) for k in CONSOLE_EXTRA_IP_PII_KEYS)
+_CONSOLE_PII_WS_PY_CHARS = "\x00-\x1f \x7f\x85\u00a0\u1680\u180e\u2000-\u200d\u2028\u2029\u202f\u205f\u2060\u3000\ufeff"
+_CONSOLE_PII_WS_STRIP_CHARS = (
+    "".join(chr(c) for c in range(0x20))
+    + " \x7f\x85\u00a0\u1680\u180e"
+    + "".join(chr(c) for c in range(0x2000, 0x200E))
+    + "\u2028\u2029\u202f\u205f\u2060\u3000\ufeff"
+)
+_CONSOLE_PII_CAMEL_IPV_RE = re.compile(r"IP[vV]([46])")
+_CONSOLE_PII_CAMEL_RE_1 = re.compile(r"([a-z0-9])([A-Z])")
+_CONSOLE_PII_CAMEL_RE_2 = re.compile(r"([A-Z]+)([A-Z][a-z])")
+_CONSOLE_PII_SPLIT_OUTER_RE = re.compile(f"[\\[\\]/:;|,&=?{_CONSOLE_PII_WS_PY_CHARS}]+")
+_CONSOLE_PII_SPLIT_ALL_RE = re.compile(f"[.\\[\\]/:;|,&=?{_CONSOLE_PII_WS_PY_CHARS}]+")
+_CONSOLE_PII_BRACKET_STRIP_RE = re.compile(r"\[[^\[\]]*\]")
+_CONSOLE_PII_IPV_RE = re.compile(r"([a-z_])ipv[46](?:_|$)")
+_CONSOLE_AFFIX_PREFIX_RE = re.compile(
+    r"^(?:(?:x_?)?filter_|_?cf_|(?:req|resp|request|response|bereq|beresp|obj)_http_|http_|(?:req|resp|request|response)_|headers?_|(?:raw|orig|original)_)+"
+)
+_CONSOLE_SUFFIX_RE = re.compile(r"(?:_v[0-9]+|_hash|_addr|_?[0-9]+)+$")
+
+
+def _normalize_console_pii_unicode(value: str) -> str:
+    return value.replace("\u0130", "I").replace("\u0307", "").replace("\u212a", "K")
+
+
+def _strip_console_pii_brackets(value: str) -> str:
+    cur = value
+    while True:
+        nxt = _CONSOLE_PII_BRACKET_STRIP_RE.sub("", cur)
+        if nxt == cur:
+            return cur
+        cur = nxt
+
+
+def classify_console_pii_key(
+    raw_key: Any,
+    *,
+    array_elem_re: re.Pattern[str] | None = None,
+) -> Literal["session", "ip"] | None:
+    """Classify an arbitrary column/map/expression key as ``'session'``, ``'ip'``, or ``None``."""
+    if not isinstance(raw_key, str) or not raw_key.strip(_CONSOLE_PII_WS_STRIP_CHARS):
+        return None
+    seeds = [raw_key]
+    if array_elem_re is not None:
+        for m_ae in array_elem_re.finditer(raw_key):
+            if m_ae.group(1).strip(_CONSOLE_PII_WS_STRIP_CHARS):
+                seeds.append(m_ae.group(1))
+    candidates: list[str] = []
+    for seed in seeds:
+        low_seed = _normalize_console_pii_unicode(seed).strip(_CONSOLE_PII_WS_STRIP_CHARS).lower()
+        if low_seed:
+            candidates.append(low_seed)
+        decoded = _normalize_console_pii_unicode(
+            urllib.parse.unquote_to_bytes(urllib.parse.unquote_to_bytes(seed)).decode("utf-8", errors="replace")
+        )
+        raw_lower = decoded.strip(_CONSOLE_PII_WS_STRIP_CHARS).lower()
+        camel_src = _CONSOLE_PII_CAMEL_IPV_RE.sub(r"Ipv\1", decoded)
+        camel = (
+            _CONSOLE_PII_CAMEL_RE_2.sub(r"\1_\2", _CONSOLE_PII_CAMEL_RE_1.sub(r"\1_\2", camel_src))
+            .strip(_CONSOLE_PII_WS_STRIP_CHARS)
+            .lower()
+        )
+        raw_unbrack = _strip_console_pii_brackets(raw_lower).strip(_CONSOLE_PII_WS_STRIP_CHARS)
+        camel_unbrack = _strip_console_pii_brackets(camel).strip(_CONSOLE_PII_WS_STRIP_CHARS)
+        for base in (raw_lower, camel, raw_unbrack, camel_unbrack):
+            if base:
+                candidates.append(base)
+                candidates.extend(_CONSOLE_PII_SPLIT_OUTER_RE.split(base))
+                candidates.extend(_CONSOLE_PII_SPLIT_ALL_RE.split(base))
+    matched_ip = False
+    for seg in candidates:
+        if not seg:
+            continue
+        if seg in CONSOLE_EXTRA_SESSION_PII_KEYS:
+            return "session"
+        if seg in CONSOLE_EXTRA_IP_PII_KEYS:
+            matched_ip = True
+        canon = re.sub(r"[^a-z0-9]+", "_", seg).strip("_")
+        nw_under = re.sub(r"[^a-z0-9_]+", "", seg)
+        if not canon and not nw_under:
+            continue
+        ipv_norm = _CONSOLE_PII_IPV_RE.sub(r"\1ip_", canon).strip("_") if canon else ""
+        affix_stripped = _CONSOLE_AFFIX_PREFIX_RE.sub("", ipv_norm).strip("_") if ipv_norm else ""
+        no_suffix = _CONSOLE_SUFFIX_RE.sub("", ipv_norm).strip("_") if ipv_norm else ""
+        stripped = _CONSOLE_SUFFIX_RE.sub("", affix_stripped).strip("_") if affix_stripped else ""
+        nw_ipv = _CONSOLE_PII_IPV_RE.sub(r"\1ip_", nw_under) if nw_under else ""
+        nw_affix = _CONSOLE_AFFIX_PREFIX_RE.sub("", nw_ipv).strip("_") if nw_ipv else ""
+        nw_stripped = _CONSOLE_SUFFIX_RE.sub("", nw_affix).strip("_") if nw_affix else ""
+        for cand in (canon, ipv_norm, affix_stripped, no_suffix, stripped, nw_affix, nw_stripped):
+            if not cand:
+                continue
+            nw = cand.replace("_", "")
+            if cand in CONSOLE_EXTRA_SESSION_PII_KEYS or nw in _CONSOLE_EXTRA_SESSION_NONWORD:
+                return "session"
+            if cand in CONSOLE_EXTRA_IP_PII_KEYS or nw in _CONSOLE_EXTRA_IP_NONWORD:
+                matched_ip = True
+    if matched_ip:
+        return "ip"
+    if is_saved_view_pii_key(raw_key):
+        return "session"
+    return None
+
+
 _MAYBE_IP_RE = re.compile(r"[0-9A-Fa-f:.]+")
 _BRACKET_PII_KEY_RE = re.compile(r"\[['\"`]?([^'\"`\]]+)['\"`]?\]")
 _IDENT_TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_\-]*")

@@ -1,6 +1,9 @@
 // Which /origin, /performance, /security, /assets and /fastly-value sections Cloud summaries can answer. Kept free of
 // engine imports so page components can split their requests without loading them.
 
+import type { SecuritySectionName } from "./security";
+import { SECURITY_SHARED_BREAKDOWN_SPECS } from "./security-breakdowns";
+
 /** Whether a filter body narrows anything; empty filter objects and value lists don't. */
 export function hasFilterValues(...groups: unknown[]): boolean {
   return groups.some((rawGroup) => {
@@ -68,8 +71,7 @@ export const PERFORMANCE_ROLLUP_SECTIONS = ["ttl_dist", "waterfall", "top_urls",
 export const SECURITY_ROLLUP_SECTIONS = [
   "ngwaf_verified_bots",
   "ngwaf_verified_bots_ts",
-  "tls_fingerprints",
-  "tls_ciphers",
+  ...Object.values(SECURITY_SHARED_BREAKDOWN_SPECS).map((spec) => spec.section),
   "fingerprint_coverage",
   "req_size_dist",
   "ipv6_adoption",
@@ -81,7 +83,7 @@ export const SECURITY_ROLLUP_SECTIONS = [
   "bot_efficiency",
   "top_bots",
   "proxies",
-] as const;
+] as const satisfies readonly SecuritySectionName[];
 
 /** The /assets sections; `summary` covers the totals, the three breakdowns and `missing_fields`. */
 export type AssetsSection = "summary" | "large_uncompressed_assets" | "low_ttl_assets";

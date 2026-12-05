@@ -94,19 +94,23 @@ def build_where_clause(
     for filter_key, spec in filters.items():
         col = normalize_filter_key(filter_key)
         clean_col = _SAFE_COL_RE.sub("", col)
-        is_signals_individual = col == "waf_sig_ind"
+        from backend.core.catalog import get_virtual_csv_columns
+
+        virtual_csv_cols = get_virtual_csv_columns()
+        backing_csv_col = virtual_csv_cols.get(col)
+        is_signals_individual = backing_csv_col is not None
         is_bot_name, is_ngwaf_bot_name, is_tunnel_requests = (
             col == "_bot_name",
             col == "_ngwaf_bot_name",
             col == "_tunnel_requests",
         )
-        sql_col = "waf_sig" if is_signals_individual else clean_col
+        sql_col = backing_csv_col if backing_csv_col else clean_col
         mode = filter_spec_attr(spec, "mode") or "include"
         values = filter_spec_attr(spec, "values") or []
         if (
             actual_cols is not None
             and sql_col not in actual_cols
-            and not (is_bot_name or is_ngwaf_bot_name or is_tunnel_requests or is_signals_individual)
+            and not (is_bot_name or is_ngwaf_bot_name or is_tunnel_requests)
         ):
             if sql_col in ("browser", "os", "device") or mode != "exclude":
                 conditions.append("FALSE")
@@ -207,9 +211,11 @@ def build_where_clause(
                 col_varchar = clean_col if is_varchar else f"CAST({clean_col} AS VARCHAR)"
                 if exact_vals:
                     placeholders = ", ".join(_add_param(str(v)) for v in exact_vals)
+                    from backend.core.catalog import get_rounded_int_field_ids
+
                     lhs = (
                         f"CAST(CAST(ROUND({clean_col}) AS INTEGER) AS VARCHAR)"
-                        if not is_varchar and clean_col in ("age", "ttl")
+                        if not is_varchar and clean_col in get_rounded_int_field_ids()
                         else col_varchar
                     )
                     sub_parts.append(f"{lhs} {not_prefix}IN ({placeholders})")

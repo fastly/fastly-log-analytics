@@ -727,7 +727,7 @@ impl Runtime for FastlyRuntime {
                 .required("clock_interval_s")?
                 .parse()
                 .map_err(|_| "clock_interval_invalid")?,
-            fos_regions: vec!["us-east-1".into()],
+            fos_regions: crate::catalog::fos_regions(),
         };
         let mut api = FastlyApi {
             runtime: self,
@@ -2413,7 +2413,7 @@ impl FastlyRuntime {
 
     /// The signed request for `input`. Its body moves into the request.
     fn fos_request(&self, input: &mut crate::admin::FosRequest<'_>) -> Result<Request, String> {
-        if !crate::admin::REGIONS.contains(&input.region)
+        if !crate::catalog::is_valid_fos_region(input.region)
             || !crate::admin::valid_bucket(input.bucket)
         {
             return Err("invalid_fos_target".into());
@@ -2735,12 +2735,16 @@ impl CheckProbe for Probe<'_> {
                 .map_err(|_| "peer_probe_unavailable".into())
             });
         }
-        if host != "us-east-1.object.fastlystorage.app" || path != "/" {
+        let Some(region) = host
+            .strip_suffix(".object.fastlystorage.app")
+            .filter(|r| path == "/" && crate::catalog::is_valid_fos_region(r))
+        else {
             return Err("probe_target_invalid".into());
-        }
+        };
+        let backend = fos_backend(region);
         bounded_send_with_timeout(
             Request::get(format!("https://{host}/")),
-            "fos_us_east_1",
+            &backend,
             FOS_TIMEOUT,
         )
         .map(|response| response.get_status().as_u16())

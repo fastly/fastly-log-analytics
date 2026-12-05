@@ -17,7 +17,7 @@ import { LabelWithInfo } from '@/components/ui/confirm-dialog'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Badge } from '@/components/ui/badge'
 import { cn, formatBytes, PERIOD_LABELS } from '@/lib/utils'
-import { NON_LOGGABLE_GROUPS } from '@/lib/apiLogFields'
+import { NON_LOGGABLE_GROUPS, SCORING_ATTACH_FIELD_NAMES } from '@/lib/apiLogFields'
 import { RAW_LOG_COMPRESSION_RATIO } from '@/components/CostCalculator/costCalculatorModel'
 import { allowedLogPeriods } from '@/lib/serviceDefaults'
 import type { ServiceConfig, LogFieldsConfig, components } from '@/types/api'
@@ -309,7 +309,7 @@ export function StandardFieldsStep({
       (config.custom_fields ?? []).filter(
         (cf): cf is ScoringFieldEntry & Record<string, unknown> =>
           typeof (cf as { name?: unknown })?.name === 'string' &&
-          String((cf as { name: string }).name).startsWith('edge_'),
+          SCORING_ATTACH_FIELD_NAMES.has(String((cf as { name: string }).name)),
       ) as ScoringFieldEntry[],
     [config.custom_fields],
   )
@@ -326,7 +326,7 @@ export function StandardFieldsStep({
       ...config,
       custom_fields: (config.custom_fields ?? []).map((cf) =>
         typeof (cf as { name?: unknown })?.name === 'string' &&
-        String((cf as { name: string }).name).startsWith('edge_')
+        SCORING_ATTACH_FIELD_NAMES.has(String((cf as { name: string }).name))
           ? { ...cf, enabled }
           : cf,
       ) as LogFieldsConfig['custom_fields'],
@@ -440,7 +440,7 @@ export function StandardFieldsStep({
         </div>
 
         <div className="space-y-2">
-          {catalog && (catalog.groups || []).filter((group) => group.id !== 'METRICS').map((group) => (
+          {catalog && (catalog.groups || []).filter((group) => !NON_LOGGABLE_GROUPS.has(group.id ?? '')).map((group) => (
             <CollapsibleGroup
               key={group.id || 'core'}
               group={group}

@@ -57112,6 +57112,17 @@
             },
             "type": "array",
             "title": "Fields"
+          },
+          "ngwaf_only": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ngwaf Only"
           }
         },
         "additionalProperties": true,

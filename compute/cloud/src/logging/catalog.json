@@ -37,6 +37,7 @@
       "vcl_format": "\"ip\":\"%{json.escape(if(req.http.x-fos-edge-data:ip != \"\", req.http.x-fos-edge-data:ip, if(req.http.Fastly-Client-IP != \"\", req.http.Fastly-Client-IP, client.ip)))}V\"",
       "duckdb_type": "VARCHAR",
       "typical_bytes": 22,
+      "pii": true,
       "required_by": [
         "low_and_slow",
         "credential_enumeration",
@@ -143,6 +144,7 @@
       "label": "URL",
       "description": "Request URL path and query string. Average ~30 bytes; varies widely.",
       "wire_slot": 8,
+      "default_limit": 2000,
       "vcl": "\"url\":\"%{json.escape(substr(req.url, 0, 2000))}V\"",
       "vcl_format": "\"url\":\"%{json.escape(substr(req.url, 0, 2000))}V\"",
       "duckdb_type": "VARCHAR",
@@ -196,6 +198,8 @@
       "description": "Client browser or bot identifier. Largest single field — bots inflate this significantly.",
       "note": "Largest single field — bots tend to have verbose user-agents.",
       "wire_slot": 11,
+      "default_limit": 1000,
+      "edge_http_header": "User-Agent",
       "vcl": "\"ua\":\"%{json.escape(substr(if(req.http.x-fos-edge-data:ua != \"\", req.http.x-fos-edge-data:ua, req.http.User-Agent), 0, 1000))}V\"",
       "vcl_format": "\"ua\":\"%{json.escape(substr(if(req.http.x-fos-edge-data:ua != \"\", req.http.x-fos-edge-data:ua, req.http.User-Agent), 0, 1000))}V\"",
       "duckdb_type": "VARCHAR",
@@ -214,6 +218,8 @@
       "label": "Referer",
       "description": "Referring URL. Often empty; useful for traffic source analysis.",
       "wire_slot": 12,
+      "default_limit": 1000,
+      "edge_http_header": "Referer",
       "vcl": "\"referer\":\"%{json.escape(substr(if(req.http.x-fos-edge-data:referer != \"\", req.http.x-fos-edge-data:referer, req.http.Referer), 0, 1000))}V\"",
       "vcl_format": "\"referer\":\"%{json.escape(substr(if(req.http.x-fos-edge-data:referer != \"\", req.http.x-fos-edge-data:referer, req.http.Referer), 0, 1000))}V\"",
       "duckdb_type": "VARCHAR",
@@ -986,6 +992,7 @@
       "vcl_format": "\"ottfb\":%{if(req.http.x-of-ttfb ~ \"^[0-9]+$\", req.http.x-of-ttfb, \"null\")}V",
       "duckdb_type": "UBIGINT",
       "typical_bytes": 16,
+      "origin_timing_hook": true,
       "required_by": [
         "origin_latency_spike",
         "region_latency"
@@ -1004,6 +1011,7 @@
       "vcl_format": "\"ottlb\":%{if(req.http.x-of-ttlb ~ \"^[0-9]+$\", req.http.x-of-ttlb, \"null\")}V",
       "duckdb_type": "UBIGINT",
       "typical_bytes": 16,
+      "origin_timing_hook": true,
       "required_by": [
         "origin_latency_spike"
       ]
@@ -1021,6 +1029,7 @@
       "vcl_format": "\"oconnect_ms\":%{if(req.http.x-of-connect ~ \"^[0-9]+$\", req.http.x-of-connect, \"null\")}V",
       "duckdb_type": "UINTEGER",
       "typical_bytes": 16,
+      "origin_timing_hook": true,
       "required_by": [
         "timeout_split"
       ]
@@ -1037,6 +1046,7 @@
       "vcl_format": "\"ost\":%{if(req.http.x-of-status ~ \"^[0-9]+$\", req.http.x-of-status, \"null\")}V",
       "duckdb_type": "USMALLINT",
       "typical_bytes": 10,
+      "origin_timing_hook": true,
       "required_by": [
         "origin_error_rate",
         "origin_ip_failure"
@@ -1053,6 +1063,7 @@
       "vcl_format": "\"obytes\":%{if(req.http.x-of-start ~ \"^[0-9]+$\", \"\" + resp.bytes_written, \"null\")}V",
       "duckdb_type": "UBIGINT",
       "typical_bytes": 15,
+      "origin_timing_hook": true,
       "required_by": []
     },
     {
@@ -1066,6 +1077,8 @@
       "vcl_format": "\"oip\":\"%{json.escape(if(req.http.x-of-oip, req.http.x-of-oip, \"\"))}V\"",
       "duckdb_type": "VARCHAR",
       "typical_bytes": 15,
+      "pii": true,
+      "origin_timing_hook": true,
       "required_by": [
         "origin_ip_failure"
       ]
@@ -1082,6 +1095,7 @@
       "vcl_format": "\"oretries\":%{if(req.http.x-of-oretries ~ \"^[0-9]+$\", req.http.x-of-oretries, \"null\")}V",
       "duckdb_type": "UTINYINT",
       "typical_bytes": 13,
+      "origin_timing_hook": true,
       "required_by": [
         "origin_retries"
       ]
@@ -1110,6 +1124,7 @@
       "vcl_format": "\"prid\":\"%{json.escape(req.http.x-edge-req-id)}V\"",
       "duckdb_type": "VARCHAR",
       "typical_bytes": 16,
+      "origin_timing_hook": true,
       "required_by": []
     },
     {
@@ -1370,7 +1385,9 @@
       "vcl_format": null,
       "duckdb_type": "VARCHAR",
       "typical_bytes": 0,
-      "required_by": []
+      "required_by": [
+        "ua"
+      ]
     },
     {
       "id": "_ngwaf_bot_name",
@@ -1394,7 +1411,9 @@
       "vcl_format": null,
       "duckdb_type": "VARCHAR",
       "typical_bytes": 0,
-      "required_by": []
+      "required_by": [
+        "waf_sig"
+      ]
     },
     {
       "id": "edge_score_reason_ind",
@@ -1406,7 +1425,9 @@
       "vcl_format": null,
       "duckdb_type": "VARCHAR",
       "typical_bytes": 0,
-      "required_by": []
+      "required_by": [
+        "edge_score_reason"
+      ]
     },
     {
       "id": "_source_file",
@@ -2643,7 +2664,9 @@
       "description": "Virtual field derived from User-Agent and IP to identify known bots.",
       "duckdb_type": "VARCHAR",
       "typical_bytes": 0,
-      "required_by": [],
+      "required_by": [
+        "ua"
+      ],
       "formatter": null,
       "unit": null,
       "precision": null
@@ -2667,7 +2690,9 @@
       "description": "Individual NGWAF signals extracted from the waf_sig list.",
       "duckdb_type": "VARCHAR",
       "typical_bytes": 0,
-      "required_by": [],
+      "required_by": [
+        "waf_sig"
+      ],
       "formatter": null,
       "unit": null,
       "precision": null
@@ -2679,7 +2704,9 @@
       "description": "Individual scoring reasons extracted from the comma-separated edge_score_reason field (e.g. 'cookie-missing', 'impossibly-fast', 'robotic-consistency', 'rare-transition'). Lets the dashboard show top-N reason breakdowns and filter by a single reason even when one request triggers multiple.",
       "duckdb_type": "VARCHAR",
       "typical_bytes": 0,
-      "required_by": [],
+      "required_by": [
+        "edge_score_reason"
+      ],
       "formatter": null,
       "unit": null,
       "precision": null
@@ -2887,6 +2914,7 @@
       "requires": null,
       "note": "All fields are null/empty if NGWAF is not deployed on this service.",
       "recommended_with": null,
+      "ngwaf_only": true,
       "total_bytes": 66,
       "default_bytes": 66,
       "fields": [
@@ -3860,6 +3888,35 @@
     "ja4",
     "ja3"
   ],
+  "virtual_csv_columns": {
+    "waf_sig_ind": "waf_sig",
+    "edge_score_reason_ind": "edge_score_reason"
+  },
+  "pii_filter_keys": [
+    "c_ip",
+    "cid",
+    "client_id",
+    "client_ip",
+    "cmcd_cid",
+    "cmcd_session",
+    "cmcd_sid",
+    "cookie_session",
+    "edge_sid",
+    "fastly-client-ip",
+    "fastly_client_ip",
+    "ip",
+    "ip_address",
+    "oip",
+    "origin_ip",
+    "remote_addr",
+    "session_id",
+    "sid",
+    "true-client-ip",
+    "true_client_ip",
+    "x-forwarded-for",
+    "x_forwarded_for",
+    "xff"
+  ],
   "enum_encodings": {
     "CONN_SPEED_ENCODE": {
       "broadband": "B",
@@ -3897,6 +3954,125 @@
       "web-browser": "w"
     }
   },
+  "enum_field_tables": {
+    "c_speed": "CONN_SPEED_ENCODE",
+    "p_type": "PROXY_TYPE_ENCODE",
+    "p_desc": "PROXY_DESC_ENCODE"
+  },
+  "scoring_fields": [
+    {
+      "name": "edge_score",
+      "label": "Edge Score",
+      "description": "Combined session-anomaly score (0–100, quantized to nearest 5) from the edge scorer.",
+      "vcl_log_expression": "req.http.x-edge-score:score",
+      "collection_stage": "deliver",
+      "sql_type": "INTEGER",
+      "value_type": "numeric",
+      "bytes_estimate": 4,
+      "enabled": true,
+      "duckdb_type": "INTEGER"
+    },
+    {
+      "name": "edge_score_l1",
+      "label": "Edge Score (Layer 1)",
+      "description": "Layer-1 (universal behavioral) score contribution.",
+      "vcl_log_expression": "req.http.x-edge-score:l1",
+      "collection_stage": "deliver",
+      "sql_type": "INTEGER",
+      "value_type": "numeric",
+      "bytes_estimate": 4,
+      "enabled": true,
+      "duckdb_type": "INTEGER"
+    },
+    {
+      "name": "edge_score_l2",
+      "label": "Edge Score (Layer 2)",
+      "description": "Layer-2 (route transition) score contribution.",
+      "vcl_log_expression": "req.http.x-edge-score:l2",
+      "collection_stage": "deliver",
+      "sql_type": "INTEGER",
+      "value_type": "numeric",
+      "bytes_estimate": 4,
+      "enabled": true,
+      "duckdb_type": "INTEGER"
+    },
+    {
+      "name": "edge_cookie_compliance",
+      "label": "Cookie Compliance",
+      "description": "ok | missing | tampered | unknown.",
+      "vcl_log_expression": "req.http.x-edge-score:compliance",
+      "collection_stage": "deliver",
+      "sql_type": "VARCHAR",
+      "value_type": "string",
+      "bytes_estimate": 10,
+      "byte_limit": 64,
+      "enabled": true,
+      "duckdb_type": "VARCHAR"
+    },
+    {
+      "name": "edge_score_reason",
+      "label": "Score Reason",
+      "description": "Comma-separated list of fired scoring rules.",
+      "vcl_log_expression": "req.http.x-edge-score:reason",
+      "collection_stage": "deliver",
+      "sql_type": "VARCHAR",
+      "value_type": "string",
+      "bytes_estimate": 60,
+      "byte_limit": 384,
+      "enabled": true,
+      "duckdb_type": "VARCHAR"
+    },
+    {
+      "name": "edge_sid",
+      "label": "Session ID",
+      "description": "12-hex-char rotating session id from the edge scorer cookie. Empty when the inbound request had no valid cookie. Used as the key for admin session labels (good / bad / neutral).",
+      "vcl_log_expression": "req.http.x-edge-score:sid",
+      "collection_stage": "deliver",
+      "sql_type": "VARCHAR",
+      "value_type": "string",
+      "bytes_estimate": 12,
+      "byte_limit": 256,
+      "enabled": true,
+      "duckdb_type": "VARCHAR"
+    },
+    {
+      "name": "edge_score_rtt_us",
+      "label": "Scorer Round-Trip (µs)",
+      "description": "Edge-observed round-trip latency for the scoring sub-fetch, in microseconds (a time.elapsed.usec diff in VCL). Includes network + Compute cold-start + Wasm exec. Fail-open / timeout rows show ≈the backend timeout budget — this is the number to compare against connect/first_byte_timeout when tuning fail-open rate.",
+      "vcl_log_expression": "req.http.x-edge-score:rtt",
+      "collection_stage": "deliver",
+      "sql_type": "INTEGER",
+      "value_type": "numeric",
+      "bytes_estimate": 6,
+      "enabled": true,
+      "duckdb_type": "INTEGER"
+    },
+    {
+      "name": "edge_score_exec_us",
+      "label": "Scorer Exec (µs)",
+      "description": "Scorer-reported Wasm execution time in microseconds (X-Edge-Score-Exec-Us response header). Successful (HTTP 200) scoring rows only; NULL on fail-open rows since the scorer never responded. Isolates compute cost from the round-trip's network + cold-start component.",
+      "vcl_log_expression": "req.http.x-edge-score:exec",
+      "collection_stage": "deliver",
+      "sql_type": "INTEGER",
+      "value_type": "numeric",
+      "bytes_estimate": 5,
+      "enabled": true,
+      "duckdb_type": "INTEGER"
+    },
+    {
+      "name": "edge_matrix_version",
+      "label": "Matrix Version",
+      "description": "Transition-matrix version (YYYY-MM-DD-<suffix>) that scored this request, from the scorer's X-Edge-Matrix-Version response header. Lets a logged edge score be correlated to the matrix (and rollback) that produced it. Empty on cookie-missing requests (L2 is skipped so no matrix is loaded) and NULL on fail-open rows.",
+      "vcl_log_expression": "req.http.x-edge-score:matrix",
+      "collection_stage": "deliver",
+      "sql_type": "VARCHAR",
+      "value_type": "string",
+      "bytes_estimate": 18,
+      "byte_limit": 128,
+      "enabled": true,
+      "duckdb_type": "VARCHAR"
+    }
+  ],
   "CONN_SPEED_ENCODE": {
     "broadband": "B",
     "cable": "C",

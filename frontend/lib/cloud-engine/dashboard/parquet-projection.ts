@@ -2,6 +2,7 @@ import { parquetMetadata, type FileMetaData, type SchemaElement } from "hyparque
 import { ByteWriter } from "hyparquet-writer";
 import { writeMetadata } from "hyparquet-writer/src/metadata.js";
 import { MAX_REGISTERED_BYTES } from "./budget";
+import { GENERATED_VIRTUAL_CSV_COLUMNS } from "../../generated/catalogMeta.generated";
 
 /** Tail probe for multi-MiB 100-column compacts whose Parquet footers exceed 256 KiB. */
 export const LARGE_FOOTER_PROBE_BYTES = 512 * 1024;
@@ -348,7 +349,11 @@ export function filterRowGroupFilter(
   filters: readonly RowGroupFilterPredicate[],
 ): (rowGroup: number) => boolean {
   const active = filters.filter(
-    (f) => f.values.length > 0 && f.field !== "conn_requests" && f.values.every((v) => v.length > 0 && !v.includes("*")),
+    (f) =>
+      f.values.length > 0 &&
+      f.field !== "conn_requests" &&
+      !Object.hasOwn(GENERATED_VIRTUAL_CSV_COLUMNS, f.field) &&
+      f.values.every((v) => v.length > 0 && !v.includes("*")),
   );
   if (active.length === 0) return () => true;
   const columnIndex = buildColumnIndex(metadata);

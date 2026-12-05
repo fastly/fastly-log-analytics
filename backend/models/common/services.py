@@ -50,6 +50,7 @@ class LogFieldCatalogGroup(WireSafeModel):
     total_bytes: int
     default_bytes: int | None = None
     fields: list[str]
+    ngwaf_only: bool | None = None
 
 
 class LogFieldInsightDefinition(WireSafeModel):

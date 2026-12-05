@@ -21,10 +21,13 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from backend.core.catalog import (
-    CONN_SPEED_ENCODE,
-    PROXY_DESC_ENCODE,
-    PROXY_TYPE_ENCODE,
+    get_boolean_field_ids,
     get_hs_field_dimensions,
+    get_int_card_field_ids,
+    get_rounded_int_field_ids,
+    get_vcl_enum_decode_map,
+    get_virtual_csv_columns,
+    get_virtual_field_ids,
 )
 from backend.repositories.utils.filters import filter_spec_attr, normalize_filter_key
 from backend.utils.date_utils import ensure_utc, safe_iso
@@ -456,14 +459,10 @@ def resolve_asn_display_labels(service_id: str, asns: Iterable[int]) -> dict[int
 
 
 _SENTINEL_EMPTY_VALUES: frozenset[str] = frozenset({"", "None", "none", "null", "NULL"})
-_BOOLEAN_DIMENSIONS: frozenset[str] = frozenset({"edge", "is_ipv6", "waf"})
-_ROUNDED_INT_DIMENSIONS: frozenset[str] = frozenset({"ttl", "age"})
-_INT_CARD_FIELDS: frozenset[str] = frozenset({"asn", "status", "ttl", "age", "hits", "metro", "waf_resp", "waf_ms"})
-_VCL_ENUM_DECODE_MAP: dict[str, dict[str, str]] = {
-    "c_speed": {code: name for name, code in CONN_SPEED_ENCODE.items()},
-    "p_type": {code: name for name, code in PROXY_TYPE_ENCODE.items()},
-    "p_desc": {code: name for name, code in PROXY_DESC_ENCODE.items()},
-}
+_BOOLEAN_DIMENSIONS: frozenset[str] = get_boolean_field_ids()
+_ROUNDED_INT_DIMENSIONS: frozenset[str] = get_rounded_int_field_ids()
+_INT_CARD_FIELDS: frozenset[str] = get_int_card_field_ids()
+_VCL_ENUM_DECODE_MAP: dict[str, dict[str, str]] = get_vcl_enum_decode_map()
 _CONN_REQUESTS_RANGES: dict[str, tuple[str, str]] = {
     "2\u20135": ("2\u20135", "BETWEEN 2 AND 5"),
     "2-5": ("2\u20135", "BETWEEN 2 AND 5"),
@@ -565,10 +564,10 @@ def coerce_dashboard_card_value(field: str, norm_str: str) -> str | int | bool:
 
 
 _COLUMNS = {"client_ip": "client_ip", "ip": "client_ip", "country": "country", "url": "url"}
-_ROUNDED = frozenset({"age", "ttl"})
-_BOOLEAN = frozenset({"edge", "is_ipv6", "waf"})
-_VIRTUAL_CSV_COLUMNS = {"waf_sig_ind": "waf_sig", "edge_score_reason_ind": "edge_score_reason"}
-_UNSUPPORTED = frozenset({"_bot_name", "_ngwaf_bot_name", "_tunnel_requests"})
+_ROUNDED = _ROUNDED_INT_DIMENSIONS
+_BOOLEAN = _BOOLEAN_DIMENSIONS
+_VIRTUAL_CSV_COLUMNS = get_virtual_csv_columns()
+_UNSUPPORTED = (frozenset(get_virtual_field_ids()) - frozenset(_VIRTUAL_CSV_COLUMNS)) | frozenset({"_tunnel_requests"})
 
 
 def _column(key: str, params: dict[str, Any], param: str) -> str:
@@ -607,12 +606,29 @@ def request_filter_clauses(
             key_param = f"{prefix}_k{i}"
             params[key_param] = backing_key
             lookup = f"custom_fields[{{{key_param}:String}}]"
+            parts: list[str] = []
+            if mode in ("~", "!~"):
+                regex_preds: list[str] = []
+                for j, value in enumerate(concrete):
+                    name = f"{prefix}_{i}_{j}"
+                    params[name] = str(value)
+                    pred = f"arrayExists(x -> match(trimBoth(x), {{{name}:String}}), splitByChar(',', {lookup}))"
+                    regex_preds.append(pred if mode == "~" else f"NOT {pred}")
+                parts.extend(regex_preds)
+                is_inc = mode == "~"
+                if len(concrete) != len(values):
+                    eq_op = "=" if is_inc else "!="
+                    parts.append(f"{lookup} {eq_op} ''")
+                joiner = " OR " if is_inc else " AND "
+                clauses.append(f"({joiner.join(parts)})")
+                continue
+            if mode in (">", "<", ">=", "<="):
+                raise ValueError(f"numeric comparison mode {mode!r} is not supported for {raw_key!r}")
             names: list[str] = []
             for j, value in enumerate(concrete):
                 name = f"{prefix}_{i}_{j}"
                 params[name] = str(value)
                 names.append(f"{{{name}:String}}")
-            parts: list[str] = []
             if names:
                 arr_expr = f"arrayExists(x -> trimBoth(x) IN ({', '.join(names)}), splitByChar(',', {lookup}))"
                 parts.append(arr_expr if include else f"NOT {arr_expr}")
@@ -620,6 +636,47 @@ def request_filter_clauses(
                 eq_op = "=" if include else "!="
                 parts.append(f"{lookup} {eq_op} ''")
             joiner = " OR " if include else " AND "
+            clauses.append(f"({joiner.join(parts)})")
+            continue
+        if mode in (">", "<", ">=", "<="):
+            if key in _COLUMNS:
+                raw_num_col = _COLUMNS[key]
+            else:
+                key_param = f"{prefix}_k{i}"
+                params[key_param] = key
+                raw_num_col = f"custom_fields[{{{key_param}:String}}]"
+            num_preds: list[str] = []
+            for j, value in enumerate(concrete):
+                if isinstance(value, bool):
+                    raise ValueError(f"numeric comparison requires a number, got {value!r}")
+                try:
+                    num_val = float(value)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"numeric comparison requires a number, got {value!r}") from exc
+                if not math.isfinite(num_val):
+                    raise ValueError(f"numeric comparison requires a finite number, got {value!r}")
+                name = f"{prefix}_{i}_{j}"
+                params[name] = num_val
+                num_preds.append(f"toFloat64OrNull({raw_num_col}) {mode} {{{name}:Float64}}")
+            if len(concrete) != len(values):
+                num_preds.append(f"{raw_num_col} = ''")
+            if num_preds:
+                clauses.append(f"({' OR '.join(num_preds)})")
+            continue
+        if mode in ("~", "!~"):
+            column = _column(key, params, f"{prefix}_k{i}")
+            is_inc = mode == "~"
+            regex_preds = []
+            for j, value in enumerate(concrete):
+                name = f"{prefix}_{i}_{j}"
+                params[name] = str(value)
+                pred = f"match({column}, {{{name}:String}})"
+                regex_preds.append(pred if is_inc else f"NOT {pred}")
+            parts = list(regex_preds)
+            if len(concrete) != len(values):
+                eq_op = "=" if is_inc else "!="
+                parts.append(f"{column} {eq_op} ''")
+            joiner = " OR " if is_inc else " AND "
             clauses.append(f"({joiner.join(parts)})")
             continue
         if key == "conn_requests":

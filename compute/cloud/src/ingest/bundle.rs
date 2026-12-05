@@ -3022,12 +3022,12 @@ impl Acc {
                 ]);
                 flush_if_full(&mut out, FIELD_GROUPS, &mut writer, &mut layout_rg)?;
             }
-            let ip_covered = field_ip_sources.get(&field).is_some_and(|&s| s >= sources);
+            let field_sources = acc.sources;
+            let ip_covered = field_ip_sources
+                .get(&field)
+                .is_some_and(|&s| s >= field_sources && field_sources > 0);
             let emit_ip_sketches = ip_sketch_fields.contains(&field.as_str())
-                && (matches!(
-                    field.as_str(),
-                    "tls_ciphers_sha" | "tls_cipher" | summary::REF_STEM
-                ) || ip_covered);
+                && (matches!(field.as_str(), "tls_ciphers_sha" | summary::REF_STEM) || ip_covered);
             if !emit_ip_sketches {
                 continue;
             }
@@ -4741,7 +4741,7 @@ pub(super) fn handle_authorized_worker<R: Runtime>(
     };
     if !super::retention::safe_scope(&super::scope(&service))
         || !crate::admin::valid_bucket(&service.fos_bucket)
-        || !crate::admin::REGIONS.contains(&service.fos_region.as_str())
+        || !crate::catalog::is_valid_fos_region(service.fos_region.as_str())
     {
         return crate::http::Response::new(400, "Invalid service").private();
     }

@@ -10,7 +10,7 @@ import { parseEpochMs, roundTo } from "./engine-utils";
 import { cloudActiveLogFieldIds } from "./active-log-fields";
 import { fetchCloudMetadata } from "./metadata-cache";
 import { cmcdFromRollup, cmcdRollupEligible, type CmcdRollupSource } from "./cmcd-rollup";
-import { analyticsFiltersToSql, rangeServiceSql } from "./query-params";
+import { analyticsFiltersToSql, extractFilterFieldNames, rangeServiceSql } from "./query-params";
 import { formatAsnDisplayLabel, loadAsnNames } from "./asn-names";
 
 export const CMCD_COLUMNS = [
@@ -67,6 +67,7 @@ export interface CmcdQueryParams {
   end_time?: string | number;
   service_id?: string;
   filters?: FiltersPayload;
+  custom_filters?: FiltersPayload;
   bucket_seconds?: number;
   top_n?: number;
   sections?: readonly string[] | null;
@@ -235,7 +236,7 @@ function buildCmcdWhere(params: CmcdQueryParams): string {
       "(NULLIF(cmcd_sid, '') IS NOT NULL OR cmcd_br IS NOT NULL OR cmcd_bl IS NOT NULL OR NULLIF(cmcd_ot, '') IS NOT NULL)",
     ]),
   ];
-  clauses.push(analyticsFiltersToSql(params.filters, params.customColumnTypes));
+  clauses.push(analyticsFiltersToSql(params.filters, params.customColumnTypes, params.custom_filters));
   return clauses.join(" AND ");
 }
 
@@ -271,6 +272,7 @@ function isBreakdownOnlySections(sections: readonly string[] | null | undefined)
 export function cmcdScanColumns(
   filters: unknown,
   sections?: unknown,
+  customFilters?: unknown,
 ): string[] | null {
   const sectionList = Array.isArray(sections)
     ? sections.filter((s): s is string => typeof s === "string")
@@ -285,9 +287,9 @@ export function cmcdScanColumns(
   } else {
     base = [...CMCD_SCAN_COLUMNS];
   }
-  if (filters == null || filters === "") return base;
-  if (typeof filters !== "object" || Array.isArray(filters)) return null;
-  return [...new Set([...base, ...Object.keys(filters).filter((key) => key !== "filter_mode")])];
+  const filterCols = extractFilterFieldNames(filters, customFilters);
+  if (filterCols === null) return null;
+  return [...new Set([...base, ...filterCols])];
 }
 
 async function resolveCmcdServiceEnabled(

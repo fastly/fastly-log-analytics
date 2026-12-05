@@ -1,7 +1,26 @@
 import { CARD_FIELDS } from "./summaries";
+import {
+  GENERATED_CLOUD_REQUEST_DUCKDB_TYPES,
+  GENERATED_VIRTUAL_CSV_COLUMNS,
+} from "@/lib/generated/catalogMeta.generated";
 import { parseFilterToken } from "@/lib/filterToken";
 
-export type FilterMode = "include" | "exclude";
+export type FilterMode = "include" | "exclude" | "~" | "!~" | ">" | "<" | ">=" | "<=";
+
+export function normalizeFilterMode(mode: unknown): FilterMode {
+  switch (mode) {
+    case "exclude":
+    case "~":
+    case "!~":
+    case ">":
+    case "<":
+    case ">=":
+    case "<=":
+      return mode;
+    default:
+      return "include";
+  }
+}
 
 export type DashboardFilter = {
   field: string;
@@ -23,7 +42,10 @@ export function parseFilter(
   if (!parsed) return null;
   const { field, value, mode } = parsed;
   if (
-    (!CARD_FIELDS.includes(field) && !customFields.includes(field)) ||
+    (!CARD_FIELDS.includes(field) &&
+      !Object.hasOwn(GENERATED_CLOUD_REQUEST_DUCKDB_TYPES, field) &&
+      !Object.hasOwn(GENERATED_VIRTUAL_CSV_COLUMNS, field) &&
+      !customFields.includes(field)) ||
     value === ""
   ) {
     return null;
@@ -128,6 +150,55 @@ export function createFieldValueMatcher(field: string, pattern: string): Matcher
   return createValueMatcher(pattern);
 }
 
+export function isExcludeFilterMode(mode: FilterMode): boolean {
+  return mode === "exclude" || mode === "!~";
+}
+
+export function createFieldFilterMatcher(
+  field: string,
+  pattern: string,
+  mode: FilterMode = "include",
+): Matcher {
+  if (mode === "~" || mode === "!~") {
+    try {
+      const regex = new RegExp(pattern, "s");
+      return (value) => {
+        const text = filterText(value);
+        return text !== null && regex.test(text);
+      };
+    } catch {
+      return () => false;
+    }
+  }
+  if (mode === ">" || mode === "<" || mode === ">=" || mode === "<=") {
+    const numTarget = numericFilterValue(pattern);
+    return (value) => {
+      if (typeof value === "number" || typeof value === "bigint") {
+        if (numTarget === null) return false;
+        const n = Number(value);
+        if (Number.isNaN(n)) return false;
+        return mode === ">"
+          ? n > numTarget
+          : mode === "<"
+            ? n < numTarget
+            : mode === ">="
+              ? n >= numTarget
+              : n <= numTarget;
+      }
+      const text = filterText(value);
+      if (text === null) return false;
+      return mode === ">"
+        ? text > pattern
+        : mode === "<"
+          ? text < pattern
+          : mode === ">="
+            ? text >= pattern
+            : text <= pattern;
+    };
+  }
+  return createFieldValueMatcher(field, pattern);
+}
+
 export type RowFilter = {
   /** Columns the filter needs; a missing column never matches. */
   fields: string[];
@@ -156,22 +227,48 @@ export function compileFilters(
   const includes = new Map<string, Matcher[]>();
   const excludes = new Map<string, Matcher[]>();
   for (const { field, value, mode } of filters) {
-    const target = mode === "include" ? includes : excludes;
+    const target = isExcludeFilterMode(mode) ? excludes : includes;
     const list = target.get(field) ?? [];
-    list.push(createFieldValueMatcher(field, value));
+    list.push(createFieldFilterMatcher(field, value, mode));
     target.set(field, list);
   }
+  const fields = [
+    ...new Set(
+      filters.map((f) =>
+        Object.hasOwn(GENERATED_VIRTUAL_CSV_COLUMNS, f.field)
+          ? GENERATED_VIRTUAL_CSV_COLUMNS[f.field]
+          : f.field,
+      ),
+    ),
+  ];
+  const virtualMatches = (field: string, value: unknown, matcher: Matcher): boolean => {
+    if (!Object.hasOwn(GENERATED_VIRTUAL_CSV_COLUMNS, field)) {
+      return matcher(value);
+    }
+    const text = filterText(value);
+    if (text === null) return false;
+    return text
+      .split(",")
+      .map((part) => part.trim())
+      .some((tok) => tok !== "" && matcher(tok));
+  };
   return {
-    fields: [...new Set(filters.map((f) => f.field))],
+    fields,
     accepts(read) {
       for (const [field, matchers] of includes) {
-        const value = read(field);
-        if (filterText(value) === null || !matchers.some((m) => m(value)))
+        const readField = Object.hasOwn(GENERATED_VIRTUAL_CSV_COLUMNS, field)
+          ? GENERATED_VIRTUAL_CSV_COLUMNS[field]
+          : field;
+        const value = read(readField);
+        if (filterText(value) === null || !matchers.some((m) => virtualMatches(field, value, m)))
           return false;
       }
       for (const [field, matchers] of excludes) {
-        const value = read(field);
-        if (filterText(value) !== null && matchers.some((m) => m(value)))
+        const readField = Object.hasOwn(GENERATED_VIRTUAL_CSV_COLUMNS, field)
+          ? GENERATED_VIRTUAL_CSV_COLUMNS[field]
+          : field;
+        const value = read(readField);
+        if (filterText(value) !== null && matchers.some((m) => virtualMatches(field, value, m)))
           return false;
       }
       return true;

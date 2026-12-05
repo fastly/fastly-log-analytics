@@ -1,6 +1,7 @@
 import type { FiltersPayload } from "@/types/api";
 import { compileFiltersToSql, duckSqlString, type DuckDBColumnType } from "./dashboard/duckdb";
-import type { DashboardFilter } from "./dashboard/filters";
+import { normalizeFilterMode, type DashboardFilter } from "./dashboard/filters";
+import { GENERATED_VIRTUAL_CSV_COLUMNS } from "../generated/catalogMeta.generated";
 import { parseEpochMs } from "./engine-utils";
 
 type WireFilterSpec = { mode?: string; values?: unknown[] };
@@ -34,9 +35,17 @@ export function filtersPayloadToPredicates(
     }
     if (!source || typeof source !== "object" || Array.isArray(source)) continue;
     for (const [rawField, entry] of Object.entries(source as WireFilters)) {
-      if (!entry || !Array.isArray(entry.values)) continue;
+      if (rawField === "filter_mode" || !entry) continue;
       const field = rawField.replace(/_\d+$/, "");
-      const mode = entry.mode === "exclude" ? "exclude" : "include";
+      if (Array.isArray(entry)) {
+        for (const rawValue of entry) {
+          const value = String(rawValue);
+          if (value) out.push({ field, value, mode: "include" });
+        }
+        continue;
+      }
+      if (!Array.isArray(entry.values)) continue;
+      const mode = normalizeFilterMode(entry.mode);
       for (const rawValue of entry.values) {
         const value = String(rawValue);
         if (value) out.push({ field, value, mode });
@@ -44,6 +53,32 @@ export function filtersPayloadToPredicates(
     }
   }
   return out;
+}
+
+/** Extract canonical un-suffixed filter column names (excluding ``filter_mode``), or null if non-object. */
+export function extractFilterFieldNames(
+  filters: unknown,
+  customFilters?: unknown,
+): string[] | null {
+  const names: string[] = [];
+  for (const rawSource of [filters, customFilters]) {
+    if (rawSource == null || rawSource === "") continue;
+    let source: unknown = rawSource;
+    if (typeof source === "string") {
+      try {
+        source = JSON.parse(source);
+      } catch {
+        return null;
+      }
+    }
+    if (typeof source !== "object" || Array.isArray(source)) return null;
+    for (const key of Object.keys(source as Record<string, unknown>)) {
+      if (key === "filter_mode") continue;
+      const base = key.replace(/_\d+$/, "");
+      names.push(GENERATED_VIRTUAL_CSV_COLUMNS[base] ?? base);
+    }
+  }
+  return [...new Set(names)];
 }
 
 export function dashboardFiltersToSql(
@@ -56,8 +91,9 @@ export function dashboardFiltersToSql(
 export function analyticsFiltersToSql(
   filters: FiltersPayload | WireFilters | null | undefined,
   customColumnTypes?: ReadonlyMap<string, DuckDBColumnType>,
+  customFilters?: FiltersPayload | WireFilters | null,
 ): string {
-  return dashboardFiltersToSql(filtersPayloadToPredicates(filters), customColumnTypes);
+  return dashboardFiltersToSql(filtersPayloadToPredicates(filters, customFilters), customColumnTypes);
 }
 
 export function serviceScopeSql(

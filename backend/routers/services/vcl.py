@@ -115,8 +115,15 @@ def api_service_log_fields_get(request: Request, service_id: str):
     require_service_in_scope(request, service_id)
     cfg = load_service_config(service_id)
     log_fields_config = lf_module.get_lf_config(cfg)
-    if not log_fields_config.get("groups"):
-        log_fields_config = {"groups": lf_module.PRESETS["standard"]["groups"], "field_overrides": {}}
+    if "groups" not in log_fields_config:
+        preset_key = log_fields_config.get("preset")
+        preset_spec = lf_module.PRESETS.get(preset_key) if isinstance(preset_key, str) else None
+        default_groups = (preset_spec or lf_module.PRESETS["standard"])["groups"]
+        log_fields_config = {
+            "field_overrides": {},
+            **log_fields_config,
+            "groups": list(default_groups),
+        }
     waf_warning = False
     history = []
     try:
@@ -148,10 +155,8 @@ def api_service_log_fields_get(request: Request, service_id: str):
 
 def _normalize_log_fields_payload(raw_lf: Any, cfg: dict) -> dict:
     from backend.config import is_rum_enabled
-    from backend.core.catalog import validate_custom_field_entry
-    from backend.provision.cmcd_fields import _CMCD_FIELD_NAMES, reconcile_system_custom_fields
-    from backend.provision.rum_orchestrator import _RUM_CUSTOM_FIELDS, _RUM_FIELD_NAMES
-    from backend.provision.session_scoring.orchestrate import _SCORING_FIELD_NAMES
+    from backend.core.catalog import get_canonical_system_field_names, validate_custom_field_entry
+    from backend.provision.cmcd_fields import reconcile_system_custom_fields
 
     new_lf: dict = (
         raw_lf.model_dump(exclude_none=True) if hasattr(raw_lf, "model_dump") else (dict(raw_lf) if raw_lf else {})
@@ -164,7 +169,7 @@ def _normalize_log_fields_payload(raw_lf: Any, cfg: dict) -> dict:
         else (raw_lf.get("custom_fields") if isinstance(raw_lf, dict) else None)
     )
     if caller_cfs:
-        system_names = set(_CMCD_FIELD_NAMES) | set(_RUM_FIELD_NAMES) | set(_SCORING_FIELD_NAMES)
+        system_names = set(get_canonical_system_field_names())
         seen_cf_names: list[str] = []
         all_hard_errors: list[str] = []
         for cf in caller_cfs:
@@ -187,26 +192,8 @@ def _normalize_log_fields_payload(raw_lf: Any, cfg: dict) -> dict:
         new_lf.get("custom_fields"),
         scoring_enabled=bool(cfg.get("scoring", {}).get("enabled")),
         cmcd_enabled=bool(cfg.get("cmcd", {}).get("enabled")),
+        rum_enabled=is_rum_enabled(cfg),
     )
-    if any(isinstance(cf, dict) and cf.get("name") in _RUM_FIELD_NAMES for cf in new_lf["custom_fields"]):
-        if not is_rum_enabled(cfg):
-            new_lf["custom_fields"] = [
-                cf
-                for cf in new_lf["custom_fields"]
-                if not (isinstance(cf, dict) and cf.get("name") in _RUM_FIELD_NAMES)
-            ]
-        else:
-            rum_by_name = {cf["name"]: cf for cf in _RUM_CUSTOM_FIELDS}
-            canonicalized_cfs: list[dict] = []
-            for cf in new_lf["custom_fields"]:
-                if isinstance(cf, dict) and cf.get("name") in rum_by_name:
-                    canon_rum = dict(rum_by_name[cf["name"]])
-                    if "enabled" in cf and isinstance(cf["enabled"], bool):
-                        canon_rum["enabled"] = cf["enabled"]
-                    canonicalized_cfs.append(canon_rum)
-                else:
-                    canonicalized_cfs.append(cf)
-            new_lf["custom_fields"] = canonicalized_cfs
     if isinstance(new_lf.get("custom_fields"), list):
         new_lf["custom_fields"] = [
             {**cf, "description": ""}

@@ -1,6 +1,7 @@
 import { clsx, type ClassValue } from 'clsx'
 import { twMerge } from 'tailwind-merge'
 import { ShieldAlert, ServerCrash, Zap, Network, Globe, LayoutGrid, type LucideIcon } from 'lucide-react'
+import { GENERATED_IP_PII_FIELDS, GENERATED_SESSION_PII_FIELDS } from './generated/catalogMeta.generated'
 
 export * from './format'
 export * from './colors'
@@ -38,34 +39,11 @@ export function oneOf<T extends string>(allowed: readonly T[], value: string | n
 export const IP_FAMILY_FIELDS = ['ip', 'client_ip', 'ip_address', 'remote_addr'] as const
 
 export const SHARED_PII_FIELDS = [
-  'ip',
-  'client_ip',
-  'c_ip',
-  'ip_address',
-  'remote_addr',
-  'oip',
-  'x-forwarded-for',
-  'x_forwarded_for',
-  'true-client-ip',
-  'true_client_ip',
-  'fastly-client-ip',
-  'fastly_client_ip',
-  'cookie_session',
-  'cid',
-  'client_id',
-  'edge_sid',
-  'sid',
-  'session_id',
+  ...(GENERATED_IP_PII_FIELDS ?? []),
+  ...(GENERATED_SESSION_PII_FIELDS ?? []),
 ] as const
 
-const PII_RESTRICTED_FIELD_SET = new Set<string>([
-  ...SHARED_PII_FIELDS,
-  'origin_ip',
-  'xff',
-  'cmcd_sid',
-  'cmcd_cid',
-  'cmcd_session',
-])
+const PII_RESTRICTED_FIELD_SET = new Set<string>(SHARED_PII_FIELDS)
 
 export function isIpFamilyField(column: string): boolean {
   if (typeof column !== 'string') return false

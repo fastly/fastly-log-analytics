@@ -5,7 +5,7 @@ import { parquetWriteBuffer } from "hyparquet-writer";
 /** The bundle layout the writer is to adopt (design layout B): one row group per entry. */
 export const LAYOUT_B: readonly (readonly string[])[] = [
   ["overview", "time_series"],
-  ["field_totals", "all_fields", "all_fields_ip"],
+  ["field_totals", "all_fields", "all_fields_ip", "field_ip_totals"],
   ["pivot_totals", "slice_overview", "slice_ts", "slice_totals", "slice_fields"],
   ["sessions"],
   ["dims"],

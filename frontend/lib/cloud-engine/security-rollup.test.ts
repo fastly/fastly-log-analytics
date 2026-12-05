@@ -179,11 +179,13 @@ function summaryParquet(rows: Row[], options: SummaryOptions = {}): ArrayBuffer 
   for (const [field, get] of fields) {
     const counts = new Map<string, number>();
     const sketches = new Map<string, Hll>();
+    let ipTotal = 0;
     for (const r of live) {
       const value = get(r);
       if (value === null) continue;
       add(counts, value);
       if ((field === "tls_ciphers_sha" || field === "tls_cipher") && r.ip !== null) {
+        ipTotal++;
         const hll = sketches.get(value) ?? new Hll();
         hll.add(r.ip);
         sketches.set(value, hll);
@@ -191,6 +193,9 @@ function summaryParquet(rows: Row[], options: SummaryOptions = {}): ArrayBuffer 
     }
     const kept = [...counts].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1)).slice(0, topK);
     out.push(["field_totals", T0, field, null, kept.length < counts.size, [...counts.values()].reduce((s, n) => s + n, 0), null, null]);
+    if (field === "tls_ciphers_sha" || field === "tls_cipher") {
+      out.push(["field_ip_totals", T0, field, null, false, ipTotal, null, null]);
+    }
     for (const [value, n] of kept) out.push(["all_fields", T0, field, value, null, n, null, null]);
     for (const [value, hll] of sketches) out.push(["all_fields_ip", T0, field, value, null, null, null, hll.toBytes()]);
   }

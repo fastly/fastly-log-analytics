@@ -254,6 +254,9 @@ const customRequire = (id) => {
   if (id === './lib/networkTrust') {
     return loadTsCommonJs(path.join(path.dirname(process.env.FLA_PROXY_TS), 'lib', 'networkTrust.ts'), require);
   }
+  if (id === './lib/generated/routes.generated') {
+    return loadTsCommonJs(path.join(path.dirname(process.env.FLA_PROXY_TS), 'lib', 'generated', 'routes.generated.ts'), require);
+  }
   return require(id);
 };
 const proxy = loadTsCommonJs(process.env.FLA_PROXY_TS, customRequire).proxy;

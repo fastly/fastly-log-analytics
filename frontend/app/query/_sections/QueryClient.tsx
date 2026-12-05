@@ -28,7 +28,8 @@ import { isCloudMode } from '@/lib/cloud-engine/mode'
 import { QueryAccelerationBadge } from '@/components/QueryAccelerationBadge'
 import { applyUrlFiltersJsonToStore, downloadAsCsv } from '@/lib/utils'
 import { Skeleton } from '@/components/ui/skeleton'
-import { buildQueryRequest, buildStructuredSql } from '@/lib/sqlBuilder'
+import { buildQueryRequest, buildStructuredSql, isNumericType } from '@/lib/sqlBuilder'
+import { NON_BUILTIN_LOGGABLE_GROUPS } from '@/lib/apiLogFields'
 import { parseJsonAsync } from '@/lib/workers/parseJson'
 import type { components } from '@/types/api.generated'
 import {
@@ -161,14 +162,43 @@ function QueryPageInner() {
     const out: Record<string, string> = {}
     if (dataset === 'logs') {
       for (const f of catalog?.fields ?? []) if (f.id && f.sql_type) out[f.id] = f.sql_type
+      const customList = Array.isArray(catalog?.custom_fields) ? catalog.custom_fields : []
+      for (const cf of customList) {
+        const cfObj = cf as { name?: string; id?: string; sql_type?: string; duckdb_type?: string }
+        const cfName = cfObj.name || cfObj.id
+        const cfType = cfObj.duckdb_type || cfObj.sql_type
+        if (cfName && cfType) out[cfName] = cfType
+      }
+      for (const col of schemaData?.schema ?? []) {
+        if (col.name && col.type && !(col.name in out)) out[col.name] = col.type
+      }
     } else {
-      for (const f of RUM_SCHEMAS[dataset] || []) out[f.name] = f.type
+      const auxCols = schemaData?.auxiliary_tables?.[dataset]
+      if (auxCols?.length) {
+        for (const col of auxCols) if (col.name && col.type) out[col.name] = col.type
+      }
+      for (const f of RUM_SCHEMAS[dataset] || []) {
+        if (!(f.name in out)) out[f.name] = f.type
+      }
     }
     return out
-  }, [dataset, catalog])
+  }, [dataset, catalog, schemaData])
 
   const activeSchema = useMemo<{ name: string; type: string }[]>(() => {
-    if (dataset === 'client_vitals' || dataset === 'client_errors') return RUM_SCHEMAS[dataset]
+    if (dataset === 'client_vitals' || dataset === 'client_errors') {
+      const auxCols = schemaData?.auxiliary_tables?.[dataset]
+      if (auxCols?.length) {
+        const byName = new Map<string, string>()
+        for (const item of auxCols) {
+          if (item.name) byName.set(item.name, item.type || 'VARCHAR')
+        }
+        for (const item of RUM_SCHEMAS[dataset] || []) {
+          if (!byName.has(item.name)) byName.set(item.name, item.type)
+        }
+        return Array.from(byName, ([name, type]) => ({ name, type }))
+      }
+      return RUM_SCHEMAS[dataset]
+    }
     const rawList = schemaData?.schema ?? []
     if (rawList.length > 0) {
       return rawList
@@ -177,7 +207,7 @@ function QueryPageInner() {
     }
     if (catalog?.fields?.length) {
       return catalog.fields
-        .filter((f) => Boolean(f.id))
+        .filter((f) => Boolean(f.id) && !(f.group != null && NON_BUILTIN_LOGGABLE_GROUPS.has(f.group)))
         .map((f) => ({ name: f.id, type: f.sql_type || 'VARCHAR' }))
     }
     return DEFAULT_LOG_SCHEMA
@@ -204,17 +234,25 @@ function QueryPageInner() {
     [filterPayload, startTime, endTime, structuredSorting, maxRows, activeFieldTypes, structuredTableName],
   )
 
+  const extraNumericColumns = useMemo(
+    () =>
+      Object.entries(activeFieldTypes)
+        .filter(([, colType]) => isNumericType(colType))
+        .map(([colName]) => colName),
+    [activeFieldTypes],
+  )
+
   const effectiveSql = useMemo(() => {
     if (mode !== 'structured') return rawSql
     if (pipeExpr.trim()) {
       try {
-        return compilePipeToDuckDBSql(pipeExpr, structuredTableName)
+        return compilePipeToDuckDBSql(pipeExpr, structuredTableName, extraNumericColumns)
       } catch {
         return structuredSql
       }
     }
     return structuredSql
-  }, [mode, rawSql, pipeExpr, structuredTableName, structuredSql])
+  }, [mode, rawSql, pipeExpr, structuredTableName, extraNumericColumns, structuredSql])
 
   const { data: presets } = useQuery({
     queryKey: queryKeys.presets(activeServiceId),

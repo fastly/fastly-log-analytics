@@ -72,9 +72,9 @@ cloud-e2e:
 # Mirrors the Cloud Compute & Browser Engine job, including dedicated native
 # browser acceptance. Excluding Cloud specs from Standard must not drop coverage.
 cloud-ci:
-	$(MAKE) cloud-sync-catalog
-	git diff --exit-code compute/cloud/src/logging/catalog.json compute/cloud/src/logging/cmcd.json compute/cloud/vcl/capture/templates.json
 	$(MAKE) openapi-drift
+	$(MAKE) cloud-sync-catalog
+	git diff --exit-code compute/cloud/src/logging/catalog.json compute/cloud/src/logging/cmcd.json compute/cloud/vcl/capture/templates.json compute/cloud/tests/generator_fixtures.json catalog_data/request_log_schema.json frontend/lib/generated/catalogMeta.generated.ts
 	$(MAKE) compute-lint
 	$(MAKE) compute-test
 	$(MAKE) compute-wasm-check
@@ -311,10 +311,11 @@ scorer-audit: compute-audit
 # OpenAPI type-drift guard (ci.yml frontend "Detect drift in generated
 # OpenAPI types"). Regenerates then fails if the tracked output changed.
 openapi-drift: gen-types gen-cloud-types
+	@PYTHONPATH=. uv run python compute/cloud/tools/generator_fixtures.py --check
 	@uv run python scripts/generate_bot_source_catalog.py --check
 	@uv run python scripts/generate_catalog_artifacts.py --check
 	@uv run python scripts/generate_route_catalog.py --check
-	@cd frontend && git diff --exit-code types/api.generated.ts openapi.json lib/cloud-engine/cloud-openapi.json lib/cloud-engine/cloud-api.generated.ts \
+	@cd frontend && git diff --exit-code types/api.generated.ts openapi.json lib/cloud-engine/cloud-openapi.json lib/cloud-engine/cloud-api.generated.ts ../catalog_data/bot_sources_generated.py \
 		|| { echo "OpenAPI types out of sync — run 'make gen-types' and commit." >&2; exit 1; }
 
 # Perf gate AS CI RUNS IT: emit latest.json from synthetic load, then compare
@@ -326,7 +327,7 @@ perf-ci:
 fast-ci:
 	$(MAKE) openapi-drift
 	@$(MAKE) -j4 typecheck-frontend lint-frontend lint format-check typecheck stray-file-gate
-	cd frontend && npx vitest run hooks/ lib/ stores/ __tests__/contract/backend-contract.test.ts __tests__/contract/cross-edition-openapi.contract.test.ts
+	cd frontend && npx vitest run hooks/ lib/ stores/ __tests__/contract/
 	uv run pytest tests/contract tests/security tests/models tests/architecture tests/utils
 	$(MAKE) release-confidence-tests
 

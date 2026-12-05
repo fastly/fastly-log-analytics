@@ -782,11 +782,10 @@ def _resolve_schema_for_source(request: Request, source: dict, *, stats: bool = 
     return [{"name": f["id"], "type": f.get("sql_type", "VARCHAR")} for f in catalog_fields if f.get("id")]
 
 
+from backend.core.catalog import SLO_MV_SCHEMA_COLUMNS as _SLO_MV_COLUMNS_TUPLE
+
 _SLO_MV_SCHEMA_COLUMNS: list[dict[str, str]] = [
-    {"name": "service_id", "type": "LowCardinality(String)"},
-    {"name": "window_start", "type": "DateTime('UTC')"},
-    {"name": "total_requests", "type": "UInt64"},
-    {"name": "error_requests", "type": "UInt64"},
+    {"name": name, "type": col_type} for name, col_type in _SLO_MV_COLUMNS_TUPLE
 ]
 
 

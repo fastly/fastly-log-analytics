@@ -502,7 +502,7 @@ pub fn generate_log_format(config: &Value) -> Result<String, String> {
     let mut budget = catalog::LOG_LINE_MAX_BYTES - (2 + (enabled.len() + custom.len()) as i64 * 5);
     for field in catalog::data()["fields"].as_array().into_iter().flatten() {
         let id = text(field, "id", "");
-        if enabled.contains(id) && !["url", "ua", "referer"].contains(&id) {
+        if enabled.contains(id) && field["default_limit"].is_null() {
             budget -= field["typical_bytes"].as_i64().unwrap_or(0);
         }
     }
@@ -525,7 +525,8 @@ pub fn generate_log_format(config: &Value) -> Result<String, String> {
             continue;
         }
         if id == "url" {
-            let limit = number(&config["field_limits"]["url"], 2000)?
+            let default_lim = field["default_limit"].as_i64().unwrap_or(2000);
+            let limit = number(&config["field_limits"][id], default_lim)?
                 .min(budget)
                 .max(0);
             budget -= limit;
@@ -568,12 +569,14 @@ pub fn generate_log_format(config: &Value) -> Result<String, String> {
                 "substr(req.url, 0, 2000)",
                 &format!("substr({url_expr}, 0, {})", limit / 6),
             );
-        } else if id == "ua" || id == "referer" {
-            let limit = number(&config["field_limits"][id], 1000)?
+        } else if let (Some(header), Some(default_lim)) = (
+            field["edge_http_header"].as_str(),
+            field["default_limit"].as_i64(),
+        ) {
+            let limit = number(&config["field_limits"][id], default_lim)?
                 .min(budget)
                 .max(0);
             budget -= limit;
-            let header = if id == "ua" { "User-Agent" } else { "Referer" };
             vcl = format!("\"{id}\":\"%{{json.escape(substr(if(req.http.x-fos-edge-data:{id} != \"\", req.http.x-fos-edge-data:{id}, req.http.{header}), 0, {}))}}V\"", limit / 6);
         }
         parts.push(vcl);
@@ -666,7 +669,7 @@ pub fn generate_compact_log_format(config: &Value) -> Result<String, String> {
     let mut budget = catalog::LOG_LINE_MAX_BYTES - (2 + (fields.len() + custom.len()) as i64 * 2);
     for field in fields {
         let id = text(field, "id", "");
-        if enabled.contains(id) && !["url", "ua", "referer"].contains(&id) {
+        if enabled.contains(id) && field["default_limit"].is_null() {
             budget -= field["typical_bytes"].as_i64().unwrap_or(0);
         }
     }
@@ -689,7 +692,8 @@ pub fn generate_compact_log_format(config: &Value) -> Result<String, String> {
             continue;
         }
         if id == "url" {
-            let limit = number(&config["field_limits"]["url"], 2000)?
+            let default_lim = field["default_limit"].as_i64().unwrap_or(2000);
+            let limit = number(&config["field_limits"][id], default_lim)?
                 .min(budget)
                 .max(0);
             budget -= limit;
@@ -732,12 +736,14 @@ pub fn generate_compact_log_format(config: &Value) -> Result<String, String> {
                 "substr(req.url, 0, 2000)",
                 &format!("substr({url_expr}, 0, {})", limit / 6),
             );
-        } else if id == "ua" || id == "referer" {
-            let limit = number(&config["field_limits"][id], 1000)?
+        } else if let (Some(header), Some(default_lim)) = (
+            field["edge_http_header"].as_str(),
+            field["default_limit"].as_i64(),
+        ) {
+            let limit = number(&config["field_limits"][id], default_lim)?
                 .min(budget)
                 .max(0);
             budget -= limit;
-            let header = if id == "ua" { "User-Agent" } else { "Referer" };
             vcl = format!("\"{id}\":\"%{{json.escape(substr(if(req.http.x-fos-edge-data:{id} != \"\", req.http.x-fos-edge-data:{id}, req.http.{header}), 0, {}))}}V\"", limit / 6);
         }
         let prefix = format!("\"{id}\":");
@@ -858,13 +864,22 @@ fn scrub_statements(config: &Value) -> Vec<String> {
     lines
 }
 
-fn group_enabled(config: &Value, group: &str) -> bool {
-    config["groups"]
+fn group_enabled(resolved: &std::collections::BTreeSet<String>, group: &str) -> bool {
+    catalog::data()["fields"]
         .as_array()
-        .is_some_and(|groups| groups.iter().any(|g| g == group))
+        .into_iter()
+        .flatten()
+        .any(|f| {
+            f["group"].as_str() == Some(group)
+                && (group != "L" || f["origin_timing_hook"].as_bool() == Some(true))
+                && f["id"].as_str().is_some_and(|id| resolved.contains(id))
+        })
 }
 
-fn capture_statements(config: &Value) -> Result<Vec<String>, String> {
+fn capture_statements(
+    config: &Value,
+    resolved: &std::collections::BTreeSet<String>,
+) -> Result<Vec<String>, String> {
     let mut lines = vec![
         "if (req.http.Fastly-Client-IP) {".into(),
         "  set req.http.x-fos-edge-data:ip = req.http.Fastly-Client-IP;".into(),
@@ -877,10 +892,19 @@ fn capture_statements(config: &Value) -> Result<Vec<String>, String> {
             continue;
         }
         if let Some(expression) = templates()["edge_mapping"][&key].as_str() {
-            let expression = if key == "ua" || key == "referer" {
+            let field_meta = catalog::data()["fields"]
+                .as_array()
+                .and_then(|arr| arr.iter().find(|f| f["id"].as_str() == Some(key.as_str())));
+            let expression = if field_meta
+                .and_then(|f| f["edge_http_header"].as_str())
+                .is_some()
+            {
+                let default_lim = field_meta
+                    .and_then(|f| f["default_limit"].as_i64())
+                    .unwrap_or(1000);
                 format!(
                     "substr({expression}, 0, {})",
-                    number(&config["field_limits"][&key], 1000)?
+                    number(&config["field_limits"][&key], default_lim)?
                 )
             } else {
                 expression.to_owned()
@@ -906,8 +930,7 @@ fn capture_statements(config: &Value) -> Result<Vec<String>, String> {
         }
     }
     // The request ID is also wanted on its own: RUM turns on `rid` without the rest of group L.
-    if group_enabled(config, "L") || crate::catalog::resolve_enabled_fields(config).contains("rid")
-    {
+    if group_enabled(resolved, "L") || resolved.contains("rid") {
         lines.push("set req.http.x-req-id = randomstr(8);".into());
     }
     Ok(lines)
@@ -932,8 +955,9 @@ pub fn generate_capture_vcl_with_cmcd(
         .iter()
         .filter(|f| text(f, "collection_stage", "edge") == "deliver")
         .collect();
-    let l = group_enabled(config, "L");
-    let m = group_enabled(config, "M");
+    let resolved = catalog::resolve_enabled_fields(config);
+    let l = group_enabled(&resolved, "L");
+    let m = group_enabled(&resolved, "M");
     let mut snippets = Map::new();
     let mut recv = vec![
         "# [security] strip client-supplied internal-routing headers".into(),
@@ -962,7 +986,7 @@ pub fn generate_capture_vcl_with_cmcd(
         );
     }
     recv.extend(
-        capture_statements(config)?
+        capture_statements(config, &resolved)?
             .iter()
             .map(|line| format!("  {line}")),
     );
@@ -1245,7 +1269,7 @@ pub fn desired_snippets(state: &Value) -> Result<Value, String> {
                         .to_owned(),
                 );
                 restarts_lines.extend(
-                    capture_statements(&config)?
+                    capture_statements(&config, &catalog::resolve_enabled_fields(&config))?
                         .iter()
                         .map(|line| format!("  {line}")),
                 );

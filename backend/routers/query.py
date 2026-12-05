@@ -53,11 +53,10 @@ _HIGH_SCALE_PRESETS: list[dict[str, str]] = [
     },
 ]
 
+from backend.core.catalog import SLO_MV_SCHEMA_COLUMNS as _SLO_MV_COLUMNS_TUPLE
+
 _SLO_MV_SCHEMA_COLUMNS: list[dict[str, str]] = [
-    {"name": "service_id", "column": "service_id", "type": "LowCardinality(String)"},
-    {"name": "window_start", "column": "window_start", "type": "DateTime('UTC')"},
-    {"name": "total_requests", "column": "total_requests", "type": "UInt64"},
-    {"name": "error_requests", "column": "error_requests", "type": "UInt64"},
+    {"name": name, "column": name, "type": col_type} for name, col_type in _SLO_MV_COLUMNS_TUPLE
 ]
 
 

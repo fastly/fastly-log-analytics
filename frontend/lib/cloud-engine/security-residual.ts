@@ -5,7 +5,9 @@ import type { ManifestFile } from "./dashboard/manifest";
 import { readColumns } from "./dashboard/parquet";
 import { projectedReader } from "./dashboard/projected-read";
 import type { SummaryProjectionSource, SummarySpec } from "./dashboard/summary-projection";
+import type { CloudDimensionBreakdownSpec } from "./breakdowns";
 import {
+  SECURITY_DIMENSION_BREAKDOWNS,
   bucketOf,
   SECURITY_REQ_HEADER_BUCKETS,
   SECURITY_REQ_HEADER_LAST,
@@ -29,7 +31,9 @@ const CUSTOM_FALLBACK_COLUMNS = [
   "is_bot",
 ] as const;
 
-const TRACKED_FIELDS = ["tls_ciphers_sha", "tls_cipher", "conn_requests", "p_type", "is_ipv6", "ua"] as const;
+const BREAKDOWN_SPECS: readonly CloudDimensionBreakdownSpec[] = Object.values(SECURITY_DIMENSION_BREAKDOWNS);
+const BREAKDOWN_FIELDS = BREAKDOWN_SPECS.map((s) => s.field);
+const TRACKED_FIELDS = [...new Set([...BREAKDOWN_FIELDS, "conn_requests", "p_type", "is_ipv6", "ua"])];
 
 const NOT_HUMAN = [
   "bot", "crawler", "spider", "slurp", "archiver", "scraper", "externalagent", "extended", "headless",
@@ -87,8 +91,9 @@ export function securityResidualColumns(spec?: SummarySpec | null): string[] {
     for (const f of TRACKED_FIELDS) cols.add(f);
   }
   if (has("all_fields_ip")) {
-    cols.add("tls_ciphers_sha");
-    cols.add("tls_cipher");
+    for (const s of BREAKDOWN_SPECS) {
+      if (s.includeUniqIp) cols.add(s.field);
+    }
     cols.add("ip");
     cols.add("ua");
     cols.add("referer");
@@ -136,6 +141,8 @@ function createHourAcc(): HourAcc {
       fields: new Map(),
       totals: new Map([["_ref_stem", { count: 0, truncated: false }]]),
       ipSketches: new Map(),
+      hasFieldIpTotals: true,
+      ipTotals: new Map(),
       groups: new Set(["header_ip/ip", "bot_ua/ua", "proxy/sample", "tls_fp/fp", "tls_fp/fp_country"]),
       groupsCut: new Set(),
       bandwidth: 0,
@@ -231,8 +238,7 @@ export async function readSecurityResidual(
     const tsCol = columns.get("timestamp");
     const tsMsCol = columns.get("ts_ms");
     const ipCol = columns.get("ip");
-    const tlsCol = columns.get("tls_ciphers_sha");
-    const tlsCipherCol = columns.get("tls_cipher");
+    const breakdownCols = BREAKDOWN_SPECS.map((s) => ({ spec: s, col: columns.get(s.field) }));
     const connCol = columns.get("conn_requests");
     const pTypeCol = columns.get("p_type");
     const ipv6Col = columns.get("is_ipv6");
@@ -268,15 +274,18 @@ export async function readSecurityResidual(
       s.bandwidth += respBytes;
 
       const ip = toStr(ipCol?.[i]) ?? "";
-      const tls = toStr(tlsCol?.[i]);
-      if (tls !== null) {
-        incField(s, "tls_ciphers_sha", tls);
-        if (tls !== "" && ip !== "") addIpSketch(s, "tls_ciphers_sha", tls, ip);
-      }
-      const tlsCipher = toStr(tlsCipherCol?.[i]);
-      if (tlsCipher !== null) {
-        incField(s, "tls_cipher", tlsCipher);
-        if (tlsCipher !== "" && ip !== "") addIpSketch(s, "tls_cipher", tlsCipher, ip);
+      for (const { spec, col } of breakdownCols) {
+        const val = toStr(col?.[i]);
+        if (val !== null) {
+          incField(s, spec.field, val);
+          if (spec.includeUniqIp) {
+            const addIp = val !== "" && ip !== "" ? 1 : 0;
+            if (addIp) {
+              addIpSketch(s, spec.field, val, ip);
+            }
+            s.ipTotals?.set(spec.field, (s.ipTotals.get(spec.field) ?? 0) + addIp);
+          }
+        }
       }
       const conn = toStr(connCol?.[i]);
       if (conn !== null) incField(s, "conn_requests", conn);

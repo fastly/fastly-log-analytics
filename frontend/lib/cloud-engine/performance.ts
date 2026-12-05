@@ -12,8 +12,10 @@
  */
 
 import { sqlEscape } from "@/lib/sqlBuilder";
+import { GENERATED_VIRTUAL_CSV_COLUMNS } from "../generated/catalogMeta.generated";
 import { compileFiltersToSql, getDuckDBEngine, type DuckDBReadContext, type DuckDBColumnType } from "./dashboard/duckdb";
-import type { DashboardFilter } from "./dashboard/filters";
+import { normalizeFilterMode, type DashboardFilter } from "./dashboard/filters";
+import { extractFilterFieldNames, filtersPayloadToPredicates } from "./query-params";
 import { readJsonObjectBody, roundTo, toNum } from "./engine-utils";
 import { QueryConsolidator } from "./dashboard/consolidator";
 import { TDigest } from "./dashboard/tdigest";
@@ -92,6 +94,7 @@ export interface PerformanceRequest {
   anchor?: string | null;
   service_id?: string | null;
   filters?: FilterSpec | null;
+  custom_filters?: FilterSpec | null;
   sort_by?: PerformanceSortBy | string | null;
   sections?: PerformanceSectionName[] | null;
 }
@@ -230,7 +233,7 @@ export function resolveSortColumn(sortBy?: string | null): string {
 }
 
 export function buildBaseWhere(
-  req: Pick<PerformanceRequest, "start_time" | "end_time" | "filters" | "customColumnTypes">,
+  req: Pick<PerformanceRequest, "start_time" | "end_time" | "filters" | "custom_filters" | "customColumnTypes">,
   availableColumns?: ReadonlySet<string>,
 ): { whereSql: string; params: unknown[] } {
   const clauses: string[] = [];
@@ -256,22 +259,13 @@ export function buildBaseWhere(
       }
     }
   }
-  if (req.filters && typeof req.filters === "object") {
-    const dFilters: DashboardFilter[] = [];
-    for (const [rawKey, entry] of Object.entries(req.filters)) {
-      if (rawKey === "filter_mode" || !entry) continue;
-      const field = rawKey.replace(/_\d+$/, "");
-      if (Array.isArray(entry)) {
-        for (const v of entry) {
-          if (v) dFilters.push({ field, value: String(v), mode: "include" });
-        }
-      } else if (typeof entry === "object" && Array.isArray(entry.values)) {
-        const mode = entry.mode === "exclude" ? "exclude" : "include";
-        for (const v of entry.values) {
-          if (v) dFilters.push({ field, value: String(v), mode });
-        }
-      }
-    }
+  if (req.filters || req.custom_filters) {
+    const dFilters: DashboardFilter[] = [
+      ...filtersPayloadToPredicates(req.filters as Parameters<typeof filtersPayloadToPredicates>[0], req.custom_filters as Parameters<typeof filtersPayloadToPredicates>[1]),
+    ].map((f) => ({
+      ...f,
+      field: GENERATED_VIRTUAL_CSV_COLUMNS[f.field] ?? f.field,
+    }));
     if (dFilters.length > 0) {
       clauses.push(`(${compileFiltersToSql(dFilters, false, [], req.customColumnTypes)})`);
     }
@@ -509,11 +503,10 @@ export const PERFORMANCE_SCAN_COLUMNS = [
 ] as const;
 
 /** The columns a projected /performance load needs, or null when the filters can't name theirs. */
-export function performanceScanColumns(filters: unknown): string[] | null {
-  if (filters == null || filters === "") return [...PERFORMANCE_SCAN_COLUMNS];
-  if (typeof filters !== "object" || Array.isArray(filters)) return null;
-  return [...new Set([...PERFORMANCE_SCAN_COLUMNS, ...Object.keys(filters)
-    .filter((key) => key !== "filter_mode").map((key) => key.replace(/_\d+$/, ""))])];
+export function performanceScanColumns(filters: unknown, customFilters?: unknown): string[] | null {
+  const filterCols = extractFilterFieldNames(filters, customFilters);
+  if (filterCols === null) return null;
+  return [...new Set([...PERFORMANCE_SCAN_COLUMNS, ...filterCols])];
 }
 
 export async function executePerformanceAggregates(
@@ -971,6 +964,7 @@ async function parsePerformanceRequest(req: Request, url: URL): Promise<Performa
     anchor: (body.anchor as string | undefined) ?? url.searchParams.get("anchor"),
     service_id: (body.service_id as string | undefined) ?? url.searchParams.get("service_id"),
     filters: (body.filters as FilterSpec | undefined) ?? null,
+    custom_filters: (body.custom_filters as FilterSpec | undefined) ?? null,
     sort_by: (body.sort_by as string | undefined) ?? url.searchParams.get("sort_by") ?? "p99",
     sections: Array.isArray(body.sections) ? (body.sections as PerformanceSectionName[]) : null,
   };

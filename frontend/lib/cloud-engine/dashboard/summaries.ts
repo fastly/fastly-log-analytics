@@ -1,9 +1,11 @@
 import {
   GENERATED_BOOLEAN_CARD_FIELDS,
+  GENERATED_CANONICAL_SYSTEM_FIELD_NAMES,
   GENERATED_CARD_FIELDS,
   GENERATED_CARD_LABELS,
   GENERATED_CLOUD_CARD_CATEGORIES,
   GENERATED_NUMBER_CARD_FIELDS,
+  GENERATED_SYSTEM_FIELD_PREFIXES,
 } from "../../generated/catalogMeta.generated";
 import { compactTag, fnv1a64, parseCompactTags } from "../parquet-key";
 import type { FileRollupData, Scalar } from "./engine";
@@ -34,13 +36,13 @@ export type CustomCard = {
   type: "string" | "number" | "boolean";
 };
 
-// Mirrors compute/cloud/src/ingest/summary.rs `custom_fields`.
-const SYSTEM_PREFIXES = ["cmcd_", "edge_", "rum_", "lt_", "_"];
+const SYSTEM_EXACT = new Set<string>(GENERATED_CANONICAL_SYSTEM_FIELD_NAMES);
+const SYSTEM_PREFIXES = [...GENERATED_SYSTEM_FIELD_PREFIXES, "rum_", "lt_", "_"];
 
 /**
- * v3 useDashboardCardDefinitions: system-managed CMCD, edge, RUM and load-test
- * fields and the request id never get a card, nor do duplicates of a built-in card.
- * Underscore fields such as `_bot_name` render from the bots section instead.
+ * v3 useDashboardCardDefinitions: system-managed CMCD, edge, and RUM fields
+ * never get a card, nor do duplicates of a built-in card. Underscore fields
+ * such as `_bot_name` render from the bots section instead.
  */
 export function customCards(cards: readonly CustomCard[] | undefined) {
   const builtIn = new Set<string>(CARD_FIELDS);
@@ -49,7 +51,7 @@ export function customCards(cards: readonly CustomCard[] | undefined) {
     if (
       builtIn.has(card.id) ||
       seen.has(card.id) ||
-      card.id === "fastly_req_id" ||
+      SYSTEM_EXACT.has(card.id) ||
       SYSTEM_PREFIXES.some((prefix) => card.id.startsWith(prefix))
     ) {
       return false;

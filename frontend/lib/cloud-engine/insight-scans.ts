@@ -1,3 +1,4 @@
+import { GENERATED_VIRTUAL_CSV_COLUMNS } from "../generated/catalogMeta.generated";
 import { compileFiltersToSql, duckSqlString, getDuckDBEngine, type DuckDBReadContext } from "./dashboard/duckdb";
 import type { DashboardFilter } from "./dashboard/filters";
 import {
@@ -245,7 +246,11 @@ export function insightScanColumns(filters: readonly DashboardFilter[], detector
         .filter((scan) => (scan.ids as readonly string[]).includes(id)).flatMap((scan) => scan.columns),
     )]
     : INSIGHT_SCAN_COLUMNS;
-  return [...new Set([...columns, "sample_prob", ...filters.map((filter) => filter.field)])];
+  return [...new Set([
+    ...columns,
+    "sample_prob",
+    ...filters.map((filter) => GENERATED_VIRTUAL_CSV_COLUMNS[filter.field] ?? filter.field),
+  ])];
 }
 
 /**

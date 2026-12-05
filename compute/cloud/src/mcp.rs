@@ -184,8 +184,7 @@ pub fn scrub_ip_text(text: &str) -> String {
 
 fn is_pii_json_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
-    crate::views::PII_FILTER_KEYS.contains(&lower.as_str())
-        || matches!(lower.as_str(), "origin_ip" | "xff")
+    crate::views::is_pii_key_name(&lower) || matches!(lower.as_str(), "origin_ip" | "xff")
 }
 
 pub fn scrub_json_value(val: &mut Value) {

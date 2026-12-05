@@ -6,12 +6,16 @@
  * - `GET|POST|PUT|PATCH|DELETE /api/services/{id}/scoring/*`
  */
 
+import { GENERATED_SCORING_ATTACH_FIELDS } from "../generated/catalogMeta.generated";
 import { cloudActiveLogFieldIds } from "./active-log-fields";
 import { requireSafeIdent } from "./sql-validator";
 import { redactQueryRowsForPii } from "./query";
 import { maskIp } from "./pii-mask";
 import { CloudBudgetError } from "./dashboard/budget";
 import { compileFiltersToSql, duckSqlString, type DuckDBColumnType, type DuckDBReadContext } from "./dashboard/duckdb";
+import { normalizeFilterMode } from "./dashboard/filters";
+import { analyticsFiltersToSql, extractFilterFieldNames, filtersPayloadToPredicates, rangeServiceSql, serviceScopeSql } from "./query-params";
+import { GENERATED_VIRTUAL_CSV_COLUMNS } from "../generated/catalogMeta.generated";
 import { TDigest } from "./dashboard/tdigest";
 import {
   buildSessionsEnrichSql,
@@ -60,6 +64,7 @@ export interface SessionsListRequest {
   min_reqs_flag?: number;
   min_4xx_pct_flag?: number;
   filters?: Record<string, { mode?: string; values?: string[] } | string[]>;
+  custom_filters?: Record<string, { mode?: string; values?: string[] } | string[]>;
 }
 
 export interface CloudSessionExtensions {
@@ -451,24 +456,31 @@ export function sessionsDetailColumns(): string[] {
 }
 
 /** The columns a projected /api/sessions load needs, or null when the filters can't name theirs. */
-export function sessionsScanColumns(filters: unknown): string[] | null {
-  if (filters == null || filters === "") return [...SESSIONS_SCAN_COLUMNS];
-  if (typeof filters !== "object" || Array.isArray(filters)) return null;
-  return [...new Set([...SESSIONS_SCAN_COLUMNS, ...Object.keys(filters)])];
+export function sessionsScanColumns(filters: unknown, customFilters?: unknown): string[] | null {
+  const filterCols = extractFilterFieldNames(filters, customFilters);
+  if (filterCols === null) return null;
+  return [...new Set([...SESSIONS_SCAN_COLUMNS, ...filterCols])];
 }
 
 /** The columns the ranking pass reads: `ua` only for the page, `url` too unless it ranks. */
-export function sessionsListColumns(filters: unknown, sortBy?: unknown): string[] | null {
-  return sessionsScanColumns(filters)?.filter((column) =>
+export function sessionsListColumns(filters: unknown, sortBy?: unknown, customFilters?: unknown): string[] | null {
+  return sessionsScanColumns(filters, customFilters)?.filter((column) =>
     column !== "ua" && (column !== "url" || sortBy === "unique_urls")) ?? null;
 }
 
-function sessionsFilterSql(filters: SessionsListRequest["filters"], customColumnTypes?: ReadonlyMap<string, DuckDBColumnType>) {
-  return compileFiltersToSql(Object.entries(filters ?? {}).flatMap(([field, spec]) =>
-    (Array.isArray(spec) ? spec : spec.values ?? []).map((value) => ({
-      field, value, mode: !Array.isArray(spec) && spec.mode === "exclude" ? "exclude" as const : "include" as const,
-    })),
-  ), false, [], customColumnTypes);
+function sessionsFilterSql(
+  filters: SessionsListRequest["filters"],
+  customColumnTypes?: ReadonlyMap<string, DuckDBColumnType>,
+  customFilters?: SessionsListRequest["custom_filters"],
+) {
+  const preds = filtersPayloadToPredicates(
+    filters as Parameters<typeof filtersPayloadToPredicates>[0],
+    customFilters as Parameters<typeof filtersPayloadToPredicates>[1],
+  ).map((f) => ({
+    ...f,
+    field: GENERATED_VIRTUAL_CSV_COLUMNS[f.field] ?? f.field,
+  }));
+  return compileFiltersToSql(preds, false, [], customColumnTypes);
 }
 
 const sessionsMsSql = (cols: ReadonlySet<string>) => cols.has("ts_ms") ? 'CAST("ts_ms" AS BIGINT)' : 'EPOCH_MS("timestamp")';
@@ -495,6 +507,7 @@ export function buildSessionsCteSql(options: {
   limit?: number;
   offset?: number;
   filters?: SessionsListRequest["filters"];
+  customFilters?: SessionsListRequest["custom_filters"];
   customColumnTypes?: ReadonlyMap<string, DuckDBColumnType>;
   sliceFromMs?: number;
 }): string {
@@ -575,7 +588,7 @@ export function buildSessionsCteSql(options: {
     postFilters.length > 0 ? `WHERE ${postFilters.join(" AND ")}` : "";
 
   const msSql = sessionsMsSql(cols);
-  const filterSql = sessionsFilterSql(options.filters, options.customColumnTypes);
+  const filterSql = sessionsFilterSql(options.filters, options.customColumnTypes, options.customFilters);
   const rawColumns = ["cmcd_sid", "edge_sid", "edge", "asn", "country", "status", "resp_bytes", "tcp_rtt", "ua", "url"]
     .filter((column) => cols.has(column)).map((column) => `"${column}"`);
   const order = `${sortCol} ${sortDir}, "ip" ASC, "ja4" ASC, session_start ASC, session_end ASC`;
@@ -713,8 +726,8 @@ async function enrichSessionsPage(
   }));
   const wanted = SESSIONS_ENRICH_COLUMNS.filter((column) =>
     !(SESSIONS_PAGE_ONLY_COLUMNS as readonly string[]).includes(column) || (column === "ua" ? ua : urls));
-  const columns = sessionsScanColumns(body.filters) === null ? null
-    : [...new Set([...wanted, ...Object.keys(body.filters ?? {})])];
+  const filterCols = extractFilterFieldNames(body.filters, body.custom_filters);
+  const columns = filterCols === null ? null : [...new Set([...wanted, ...filterCols])];
   const stats = new Map<number, Record<string, unknown>>();
   for (const span of sessionsEnrichSpans(keys)) {
     const inSpan = keys.flatMap((key, i) => key.startMs >= span.startMs && key.endMs <= span.endMs ? [i] : []);
@@ -726,7 +739,7 @@ async function enrichSessionsPage(
           keys: inSpan.map((i) => keys[i]),
           hasJa4: cols.has("ja4"),
           msSql: sessionsMsSql(cols),
-          filterSql: sessionsFilterSql(body.filters, ctx.customColumnTypes),
+          filterSql: sessionsFilterSql(body.filters, ctx.customColumnTypes, body.custom_filters),
           ua,
           urls,
         }));
@@ -750,7 +763,7 @@ async function enrichSessionsPage(
             keys: spanKeys,
             hasJa4: chunkCols.has("ja4"),
             msSql: sessionsMsSql(chunkCols),
-            filterSql: sessionsFilterSql(body.filters, ctx.customColumnTypes),
+            filterSql: sessionsFilterSql(body.filters, ctx.customColumnTypes, body.custom_filters),
           };
           if (chunkUa) {
             const foundUa = await read.runSql(buildSessionsEnrichSql({
@@ -892,6 +905,7 @@ export async function handleSessionsList(
     limit,
     offset,
     filters: body.filters,
+    customFilters: body.custom_filters,
     customColumnTypes: ctx.customColumnTypes,
     sliceFromMs,
   });
@@ -904,7 +918,7 @@ export async function handleSessionsList(
     // Rows from `fromMs` must be loaded; a wider read replaces the narrower one.
     const ensureFrom = async (fromMs: number) => {
       if (!loadRange || fromMs >= loadedFromMs) return;
-      const next = await loadRange(fromMs, endMs, sessionsListColumns(body.filters, body.sort_by));
+      const next = await loadRange(fromMs, endMs, sessionsListColumns(body.filters, body.sort_by, body.custom_filters));
       held.read?.release?.();
       held.read = next;
       runSql = next.runSql;
@@ -1115,7 +1129,7 @@ export async function handleSessionsListChunked(
     const hasRtt = chunkCols.has("tcp_rtt");
     const hasUa = chunkCols.has("ua") && !ctx.loadRange;
     const hasUrl = chunkCols.has("url") && wantUrls;
-    const filterSql = sessionsFilterSql(body.filters, read.getCustomColumnTypes?.() ?? ctx.customColumnTypes);
+    const filterSql = sessionsFilterSql(body.filters, read.getCustomColumnTypes?.() ?? ctx.customColumnTypes, body.custom_filters);
     const tableName = requireSafeIdent(ctx.tableName ?? "requests", "tableName");
     const ctesSql = `
       WITH base AS (
@@ -1532,16 +1546,23 @@ export async function handleSessionsDetail(
   };
 }
 
-export const SCORING_OPTIONAL_COLUMNS: Record<string, string> = {
-  edge_score: "DOUBLE",
-  edge_score_l1: "DOUBLE",
-  edge_score_l2: "DOUBLE",
-  edge_sid: "VARCHAR",
-  edge_score_reason: "VARCHAR",
-  edge_cookie_compliance: "VARCHAR",
-  edge_score_rtt_us: "BIGINT",
-  edge_score_exec_us: "BIGINT",
-};
+function scoringDuckDbColumnType(raw: string, name: string): string {
+  const upper = raw.toUpperCase();
+  if (upper === "BOOLEAN") return "BOOLEAN";
+  if (upper === "INTEGER" && !name.endsWith("_us")) return "DOUBLE";
+  if (["TINYINT", "SMALLINT", "INTEGER", "BIGINT", "UTINYINT", "USMALLINT", "UINTEGER", "UBIGINT"].includes(upper)) {
+    return "BIGINT";
+  }
+  if (upper === "FLOAT" || upper === "DOUBLE") return "DOUBLE";
+  return "VARCHAR";
+}
+
+export const SCORING_OPTIONAL_COLUMNS: Record<string, string> = Object.fromEntries(
+  GENERATED_SCORING_ATTACH_FIELDS.filter((f) => f.name !== "edge_matrix_version").map((f) => [
+    f.name,
+    scoringDuckDbColumnType(f.duckdb_type, f.name),
+  ]),
+);
 
 /**
  * Synthesize NULL columns for any optional `edge_score*` fields not yet present

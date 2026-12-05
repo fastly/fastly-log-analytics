@@ -1,3 +1,4 @@
+import { GENERATED_VIRTUAL_CSV_COLUMNS } from "../../generated/catalogMeta.generated";
 import { BOT_UA_CLASSIFY_LIMIT } from "../bots/classify";
 import { fetchLanes, rawLaneForBytes } from "../fetch-lanes";
 import { isCdnHit } from "./cdn-cache";
@@ -17,8 +18,9 @@ import {
 } from "./manifest";
 import {
   compileFilters,
-  createFieldValueMatcher,
+  createFieldFilterMatcher,
   isEdgeValue,
+  isExcludeFilterMode,
   type DashboardFilter,
   type Matcher,
   type RowFilter,
@@ -541,8 +543,14 @@ export class Aggregator {
     if (bytes) this.hasBytes = true;
     const fieldColumns = this.fields.flatMap((field) => {
       const column = columns.get(field);
-      return column
-        ? [{ field, column, counts: this.counts.get(field)!, added: 0 }]
+      if (column) {
+        return [{ field, column, counts: this.counts.get(field)!, csvSplit: false, added: 0 }];
+      }
+      const backing = Object.hasOwn(GENERATED_VIRTUAL_CSV_COLUMNS, field)
+        ? columns.get(GENERATED_VIRTUAL_CSV_COLUMNS[field])
+        : undefined;
+      return backing
+        ? [{ field, column: backing, counts: this.counts.get(field)!, csvSplit: true, added: 0 }]
         : [];
     });
     const filterColumns =
@@ -594,8 +602,19 @@ export class Aggregator {
       for (const entry of fieldColumns) {
         const value = toScalar(entry.column[i]);
         if (value === null) continue;
-        entry.counts.set(value, (entry.counts.get(value) ?? 0) + weight);
-        entry.added += weight;
+        if (entry.csvSplit) {
+          let any = false;
+          for (const part of String(value).split(",")) {
+            const token = part.trim();
+            if (!token) continue;
+            entry.counts.set(token, (entry.counts.get(token) ?? 0) + weight);
+            any = true;
+          }
+          if (any) entry.added += weight;
+        } else {
+          entry.counts.set(value, (entry.counts.get(value) ?? 0) + weight);
+          entry.added += weight;
+        }
       }
     }
     for (const entry of fieldColumns) {
@@ -1023,15 +1042,19 @@ export function classifyRollupAgainstFilters(
   const excludes = new Map<string, Matcher[]>();
   for (const { field, value, mode } of filters) {
     if (!field || value === "") continue;
-    const target = mode === "include" ? includes : excludes;
+    const target = isExcludeFilterMode(mode) ? excludes : includes;
     const list = target.get(field) ?? [];
-    list.push(createFieldValueMatcher(field, value));
+    list.push(createFieldFilterMatcher(field, value, mode));
     target.set(field, list);
   }
 
   let allMatch = true;
 
   for (const [field, matchers] of includes) {
+    if (Object.hasOwn(GENERATED_VIRTUAL_CSV_COLUMNS, field)) {
+      allMatch = false;
+      continue;
+    }
     const entries = rollup.counts[field];
     if (!entries || entries.length === 0) {
       return "none";
@@ -1051,6 +1074,10 @@ export function classifyRollupAgainstFilters(
   }
 
   for (const [field, matchers] of excludes) {
+    if (Object.hasOwn(GENERATED_VIRTUAL_CSV_COLUMNS, field)) {
+      allMatch = false;
+      continue;
+    }
     const entries = rollup.counts[field];
     if (!entries || entries.length === 0) {
       continue;
@@ -1106,13 +1133,17 @@ export function classifySummaryAgainstFilters(
   const excludes = new Map<string, Matcher[]>();
   for (const { field, value, mode } of filters) {
     if (!field || value === "") continue;
-    const target = mode === "include" ? includes : excludes;
+    const target = isExcludeFilterMode(mode) ? excludes : includes;
     const list = target.get(field) ?? [];
-    list.push(createFieldValueMatcher(field, value));
+    list.push(createFieldFilterMatcher(field, value, mode));
     target.set(field, list);
   }
 
   for (const [field, matchers] of includes) {
+    if (Object.hasOwn(GENERATED_VIRTUAL_CSV_COLUMNS, field)) {
+      allMatch = false;
+      continue;
+    }
     const entries = rollup.counts[field] ?? [];
     const isTruncated = truncatedSet.has(field);
     let matchingRows = 0;
@@ -1132,6 +1163,10 @@ export function classifySummaryAgainstFilters(
   }
 
   for (const [field, matchers] of excludes) {
+    if (Object.hasOwn(GENERATED_VIRTUAL_CSV_COLUMNS, field)) {
+      allMatch = false;
+      continue;
+    }
     const entries = rollup.counts[field] ?? [];
     const isTruncated = truncatedSet.has(field);
     let excludedRows = 0;
@@ -1225,11 +1260,11 @@ export function resolveSummaryFromSlices(
     const own = filters.filter((f) => f.field === field && f.value !== "");
     if (own.length === 0 || pivot.truncated) continue;
     const includes = own
-      .filter((f) => f.mode === "include")
-      .map((f) => createFieldValueMatcher(field, f.value));
+      .filter((f) => !isExcludeFilterMode(f.mode))
+      .map((f) => createFieldFilterMatcher(field, f.value, f.mode));
     const excludes = own
-      .filter((f) => f.mode === "exclude")
-      .map((f) => createFieldValueMatcher(field, f.value));
+      .filter((f) => isExcludeFilterMode(f.mode))
+      .map((f) => createFieldFilterMatcher(field, f.value, f.mode));
     const values = [...pivot.values].map(
       ([text, slice]) => [summaryValue(field, text), slice] as const,
     );
@@ -1443,6 +1478,7 @@ async function collectAggregator(
   const unknownFilter = (options.filters ?? []).find(
     (filter) =>
       !Object.hasOwn(FIELD_DUCKDB_TYPES, filter.field) &&
+      !Object.hasOwn(GENERATED_VIRTUAL_CSV_COLUMNS, filter.field) &&
       !readFields.some((field) => field.id === filter.field),
   );
   if (unknownFilter) {

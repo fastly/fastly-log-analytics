@@ -423,25 +423,8 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Generate API types
-        # `frontend/types/api.generated.ts` is regenerated fresh on every
-        # CI run. The drift guard below catches the case where a contributor
-        # bypassed the pre-commit `regen-openapi` hook (or where the backend
-        # OpenAPI surface changed without a corresponding type regen). The
-        # backend-side guard is `tests/test_openapi_and_contracts.py`; this is
-        # the consumer-side mirror.
-        run: npm run gen:types
-
-      - name: Detect drift in generated OpenAPI types
-        # Pre-commit runs the same generator, so the only way this fires
-        # is (a) someone bypassed --no-verify or (b) the openapi-typescript
-        # tool version drifted between local and CI. Either way, the right
-        # response is to regenerate locally and commit.
-        run: |
-          if ! git diff --exit-code types/api.generated.ts openapi.json; then
-            echo "::error::Generated OpenAPI types are out of sync. Run 'npm run gen:types' locally and commit the result." >&2
-            exit 1
-          fi
+      - name: Verify generated OpenAPI, catalog, and route artifacts
+        run: cd .. && make openapi-drift
 
       - name: Type check (tsc)
         run: npx tsc --noEmit
@@ -600,13 +583,11 @@ jobs:
           sudo chmod +x /usr/local/bin/falco
           falco --version
 
-      - name: Verify catalog & VCL fixture sync
+      - name: Verify catalog, route, VCL fixture, and OpenAPI sync
         run: |
+          make openapi-drift
           make cloud-sync-catalog
-          git diff --exit-code compute/cloud/src/logging/catalog.json compute/cloud/vcl/capture/templates.json
-
-      - name: Detect OpenAPI drift
-        run: make openapi-drift
+          git diff --exit-code compute/cloud/src/logging/catalog.json compute/cloud/src/logging/cmcd.json compute/cloud/vcl/capture/templates.json compute/cloud/tests/generator_fixtures.json catalog_data/request_log_schema.json frontend/lib/generated/catalogMeta.generated.ts
 
       - name: Compute workspace lint, tests, and VCL tests
         run: |

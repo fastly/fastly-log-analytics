@@ -86,6 +86,12 @@ repos:
   # and re-push. Requires `uv` and `npm` on PATH.
   - repo: local
     hooks:
+      - id: catalog-and-route-drift
+        name: Check generated catalog, route, and compute fixtures
+        files: ^(backend/core/(catalog|system_custom_fields|presets|insight_definitions|vcl_generator|faro_versions|rum_ingest|fastly/client)\.py|backend/high_scale/rum\.py|backend/provision/.*\.py|backend/utils/hll\.py|catalog_data/.*|frontend/app/.*/page\.tsx|frontend/lib/generated/.*|frontend/lib/cloud-engine/cloud-openapi\.json|frontend/static-export-policy\.json|compute/cloud/src/(routes_generated\.rs|logging/.*\.json)|compute/cloud/tests/generator_fixtures\.json|compute/cloud/vcl/(front/main\.vcl|capture/templates\.json)|scripts/generate_.*\.py|compute/cloud/tools/generator_fixtures\.py)$
+        language: system
+        pass_filenames: false
+        entry: bash -c 'PYTHONPATH=. uv run python compute/cloud/tools/generator_fixtures.py --check && uv run python scripts/generate_bot_source_catalog.py --check && uv run python scripts/generate_catalog_artifacts.py --check && uv run python scripts/generate_route_catalog.py --check'
       - id: regen-openapi
         name: Regenerate frontend/openapi.json + types
         files: ^(backend/.*\.py|scripts/generate_openapi\.py)$

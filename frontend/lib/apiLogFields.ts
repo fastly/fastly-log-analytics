@@ -1,3 +1,8 @@
+import {
+  GENERATED_CANONICAL_SYSTEM_FIELD_NAMES,
+  GENERATED_SCORING_ATTACH_FIELDS,
+  GENERATED_SYSTEM_FIELD_PREFIXES,
+} from "./generated/catalogMeta.generated";
 import type { components } from "@/types/api.generated";
 import type { LogFieldsConfig } from "@/types/api";
 
@@ -51,7 +56,20 @@ export type LogFieldCatalogGroupLike = {
   fields?: string[];
 };
 
-export const NON_LOGGABLE_GROUPS = new Set(["METRICS", "VIRTUAL", "INTERNAL"]);
+export const NON_BUILTIN_LOGGABLE_GROUPS = new Set(["METRICS", "VIRTUAL", "INTERNAL"]);
+export const NON_LOGGABLE_GROUPS = new Set([...NON_BUILTIN_LOGGABLE_GROUPS, "custom"]);
+
+export const CANONICAL_SYSTEM_FIELD_NAMES = new Set<string>(GENERATED_CANONICAL_SYSTEM_FIELD_NAMES);
+export const SCORING_ATTACH_FIELD_NAMES = new Set<string>(
+  GENERATED_SCORING_ATTACH_FIELDS.map((f) => f.name),
+);
+
+export function isSystemCustomFieldName(name: string): boolean {
+  return (
+    CANONICAL_SYSTEM_FIELD_NAMES.has(name) ||
+    GENERATED_SYSTEM_FIELD_PREFIXES.some((prefix) => name.startsWith(prefix))
+  );
+}
 
 export function resolveEnabledLogGroups(
   config: LogFieldsConfig | undefined,
@@ -103,7 +121,24 @@ export function estimateGroupEnabledBytes(
   return total;
 }
 
-function stripOrphanedDefaultOffOverrides(
+function removeGroupsWithDependents(
+  groups: Set<string>,
+  catalog: LogFieldsCatalogLike,
+  roots: readonly string[],
+): void {
+  const queue = [...roots];
+  while (queue.length > 0) {
+    const removed = queue.pop()!;
+    if (!groups.delete(removed) && !roots.includes(removed)) continue;
+    for (const cg of catalog?.groups || []) {
+      if (cg.id != null && cg.requires === removed && groups.has(cg.id)) {
+        queue.push(cg.id);
+      }
+    }
+  }
+}
+
+function stripOrphanedOverrides(
   nextGroups: Set<string>,
   catalog: LogFieldsCatalogLike,
   overrides: Record<string, boolean> | undefined,
@@ -113,8 +148,7 @@ function stripOrphanedDefaultOffOverrides(
   let changed = false;
   for (const field of catalog.fields) {
     if (
-      field.default_off &&
-      updated[field.id] === true &&
+      field.id in updated &&
       field.group != null &&
       !nextGroups.has(field.group)
     ) {
@@ -137,17 +171,8 @@ export function toggleLogFieldGroup(
     nextGroups.add(groupId);
     applyGroupDependencies(nextGroups, catalog);
   } else {
-    const queue = [groupId];
-    while (queue.length > 0) {
-      const removed = queue.pop()!;
-      if (!nextGroups.delete(removed) && removed !== groupId) continue;
-      for (const cg of catalog?.groups || []) {
-        if (cg.id != null && cg.requires === removed && nextGroups.has(cg.id)) {
-          queue.push(cg.id);
-        }
-      }
-    }
-    nextOverrides = stripOrphanedDefaultOffOverrides(nextGroups, catalog, prev.field_overrides);
+    removeGroupsWithDependents(nextGroups, catalog, [groupId]);
+    nextOverrides = stripOrphanedOverrides(nextGroups, catalog, prev.field_overrides);
   }
   return { ...prev, groups: Array.from(nextGroups), field_overrides: nextOverrides };
 }
@@ -234,20 +259,17 @@ export function toggleLogFieldPreset(
       });
     }
 
-    presetGroups.forEach((g) => {
-      if (!otherActivePresetsGroups.has(g)) {
-        nextGroups.delete(g);
-        catalog?.groups?.forEach((cg) => {
-          if (
-            cg.id != null &&
-            cg.requires === g &&
-            !otherActivePresetsGroups.has(cg.id)
-          ) {
-            nextGroups.delete(cg.id);
-          }
-        });
+    const groupsToRemove = presetGroups.filter((g) => !otherActivePresetsGroups.has(g));
+    if (groupsToRemove.length > 0) {
+      removeGroupsWithDependents(nextGroups, catalog, groupsToRemove);
+    }
+    for (const grpId of [...nextGroups]) {
+      if (otherActivePresetsGroups.has(grpId)) continue;
+      const cg = catalog?.groups?.find((g) => g.id === grpId);
+      if (cg?.requires && !nextGroups.has(cg.requires)) {
+        nextGroups.delete(grpId);
       }
-    });
+    }
     if (presetOverrides && nextOverrides) {
       for (const fid of Object.keys(presetOverrides)) {
         if (otherActiveOverrides.has(fid)) {
@@ -257,7 +279,7 @@ export function toggleLogFieldPreset(
         }
       }
     }
-    nextOverrides = stripOrphanedDefaultOffOverrides(nextGroups, catalog, nextOverrides);
+    nextOverrides = stripOrphanedOverrides(nextGroups, catalog, nextOverrides);
   } else {
     presetGroups.forEach((g) => nextGroups.add(g));
     applyGroupDependencies(nextGroups, catalog);
@@ -298,6 +320,36 @@ function overridesEqual(
   return entriesA.every(([k, v]) => (b || {})[k] === v);
 }
 
+function resolvedFieldIds(
+  groups: string[] | undefined,
+  overrides: Record<string, boolean> | undefined,
+  catalog: LogFieldsCatalogLike,
+): Set<string> | null {
+  const fields = catalog?.fields;
+  if (!fields || fields.length === 0) return null;
+  const cfg: LogFieldsConfig = {
+    groups: groups || [],
+    ...(overrides ? { field_overrides: overrides } : {}),
+    custom_fields: [],
+  };
+  const resolvedGroups = resolveEnabledLogGroups(cfg, catalog);
+  const active = new Set<string>();
+  for (const field of fields) {
+    if (isCatalogFieldEnabled(field, cfg, catalog, resolvedGroups)) {
+      active.add(field.id);
+    }
+  }
+  return active;
+}
+
+function stringSetsEqual(a: Set<string>, b: Set<string>): boolean {
+  if (a.size !== b.size) return false;
+  for (const v of a) {
+    if (!b.has(v)) return false;
+  }
+  return true;
+}
+
 export function evaluateLogFieldPresetSummary(
   config: LogFieldsConfig | undefined,
   catalog: LogFieldsCatalogLike,
@@ -308,6 +360,7 @@ export function evaluateLogFieldPresetSummary(
 } {
   const enabledGroupsSet = new Set(config?.groups || []);
   const overrides = config?.field_overrides || {};
+  const actualResolved = resolvedFieldIds(config?.groups, overrides, catalog);
   let bestPresetName: string | null = null;
 
   if (catalog?.presets) {
@@ -316,10 +369,17 @@ export function evaluateLogFieldPresetSummary(
       const presetOverrides = (preset as { field_overrides?: Record<string, boolean> | null })
         .field_overrides;
       if (
-        presetGroups.length === enabledGroupsSet.size &&
-        presetGroups.every((g) => enabledGroupsSet.has(g)) &&
-        overridesEqual(overrides, presetOverrides || undefined)
+        presetGroups.length !== enabledGroupsSet.size ||
+        !presetGroups.every((g) => enabledGroupsSet.has(g))
       ) {
+        continue;
+      }
+      const presetResolved = resolvedFieldIds(presetGroups, presetOverrides || undefined, catalog);
+      const matches =
+        actualResolved && presetResolved
+          ? stringSetsEqual(actualResolved, presetResolved)
+          : overridesEqual(overrides, presetOverrides || undefined);
+      if (matches) {
         bestPresetName = preset.label || key;
         break;
       }

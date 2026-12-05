@@ -6,6 +6,7 @@ import { useIsFetching } from '@tanstack/react-query'
 import { useShallow } from 'zustand/react/shallow'
 import { useFilterStore, useServiceStore, useTimezoneStore } from '@/stores/filterStore'
 import { formatForInput, parseFromInput } from '@/lib/utils'
+import { COMPACT_FILTER_BAR_PREFIXES } from '@/lib/generated/routes.generated'
 import { useMounted, useServiceSwitchReset } from '@/hooks/useBootstrap'
 import { AddFilterDialog, AddFilterDialogContent } from './AddFilterDialog'
 import {
@@ -215,6 +216,7 @@ export const FilterBar = React.memo(function FilterBar() {
 
   const inFlightCount = useIsFetching({
     predicate: (q) => {
+      if (q.meta?.timeBound === true) return true
       const key = q.queryKey?.[0]
       return typeof key === 'string' && TIME_BOUND_QUERY_KEYS.has(key)
     },
@@ -271,7 +273,7 @@ export const FilterBar = React.memo(function FilterBar() {
         <div className="ml-auto" />
       </div>
 
-      {!pathname?.startsWith('/usage') && (
+      {!COMPACT_FILTER_BAR_PREFIXES.some((prefix) => pathname === prefix || pathname?.startsWith(`${prefix}/`)) && (
         <div className="flex items-center gap-2 flex-wrap min-h-8 sm:min-h-7">
           {mounted &&
             filters.map((filter) => (

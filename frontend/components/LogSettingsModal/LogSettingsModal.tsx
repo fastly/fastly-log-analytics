@@ -14,6 +14,7 @@ import {
   toggleLogFieldPreset, updateLogFieldLimit,
   client, queryKeys, unwrapClient,
 } from '@/lib/api'
+import { isSystemCustomFieldName } from '@/lib/apiLogFields'
 import { invalidateCloudConfigMetadata } from '@/lib/cloud-engine/metadata-cache'
 import { isCloudMode } from '@/lib/cloud-engine/mode'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
@@ -151,21 +152,15 @@ function LogSettingsModalBody({ service, open, onOpenChange }: LogSettingsModalP
     const cachedUserFields = queryClient.getQueryData<{ fields?: Array<Record<string, unknown>> }>(['custom-fields', sid])
     let logFieldsPayload = config
     if (cachedUserFields && Array.isArray(cachedUserFields.fields)) {
-      const isSystemName = (n: string) =>
-        n === 'fastly_req_id' ||
-        n.startsWith('cmcd_') ||
-        n.startsWith('edge_') ||
-        n.startsWith('rum_') ||
-        n.startsWith('lt_')
       const systemFields = (config.custom_fields ?? []).filter(
-        (cf) => typeof (cf as { name?: unknown })?.name === 'string' && isSystemName(String((cf as { name: string }).name)),
+        (cf) => typeof (cf as { name?: unknown })?.name === 'string' && isSystemCustomFieldName(String((cf as { name: string }).name)),
       )
       logFieldsPayload = {
         ...config,
         custom_fields: [
           ...systemFields,
           ...cachedUserFields.fields.filter(
-            (cf) => typeof cf?.name === 'string' && !isSystemName(cf.name),
+            (cf) => typeof cf?.name === 'string' && !isSystemCustomFieldName(cf.name),
           ),
         ] as LogFieldsConfig['custom_fields'],
       }

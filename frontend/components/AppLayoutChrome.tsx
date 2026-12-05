@@ -177,7 +177,35 @@ export function useShareStatusBanner({ enabled }: { enabled: boolean }) {
 
 export interface ServiceNavItem {
   name: string; href: string; icon: React.ComponentType<{ className?: string }>
-  analystVisible: boolean; requiresCmcd?: boolean; requiresRum?: boolean
+  analystVisible: boolean; analystCloudVisible: boolean; requiresCmcd?: boolean; requiresRum?: boolean; cloudOnly?: boolean
+}
+
+export interface NavVisibilityContext {
+  cloudMode: boolean
+  isAnalyst: boolean
+  hasCmcd: boolean
+  hasRum: boolean
+}
+
+export function isServiceNavItemVisible(
+  item: {
+    href: string
+    analystVisible: boolean
+    analystCloudVisible: boolean
+    requiresCmcd?: boolean
+    requiresRum?: boolean
+    cloudOnly?: boolean
+  },
+  { cloudMode, isAnalyst, hasCmcd, hasRum }: NavVisibilityContext,
+): boolean {
+  if (!cloudMode && item.cloudOnly) return false
+  if (cloudMode && CLOUD_PRUNED_NAV_HREFS.has(item.href)) return false
+  if (item.requiresCmcd && !hasCmcd) return false
+  if (item.requiresRum && !hasRum) return false
+  if (isAnalyst) {
+    return cloudMode ? item.analystCloudVisible : item.analystVisible
+  }
+  return true
 }
 
 export const NAV_ICONS: Record<string, React.ComponentType<{ className?: string }>> = {
@@ -206,8 +234,10 @@ export const SERVICE_NAVIGATION: ServiceNavItem[] = SERVICE_NAV_SPECS.map((item)
   href: item.href,
   icon: NAV_ICONS[item.icon] ?? LayoutDashboard,
   analystVisible: item.analystVisible,
+  analystCloudVisible: item.analystCloudVisible,
   ...(item.requiresCmcd ? { requiresCmcd: true } : {}),
   ...(item.requiresRum ? { requiresRum: true } : {}),
+  ...(item.cloudOnly ? { cloudOnly: true } : {}),
 }))
 
 export function getSystemNavigation(cloudMode: boolean) {
@@ -215,6 +245,8 @@ export function getSystemNavigation(cloudMode: boolean) {
     name: item.name,
     href: item.href,
     icon: NAV_ICONS[item.icon] ?? Settings,
+    analystVisible: item.analystVisible,
+    analystCloudVisible: item.analystCloudVisible,
   }))
 }
 
