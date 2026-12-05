@@ -543,6 +543,68 @@ fn attach_mode_copies_the_other_install_condition_verbatim_and_follows_its_chang
 }
 
 #[test]
+fn attach_mode_preserves_full_edge_only_when_rum_condition_keeps_visits_check() {
+    let platform = Platform::new();
+    seed_other_install(&platform, None, true);
+    let started = platform.json(
+        "POST",
+        "/api/admin/provision/execute",
+        attach_body(json!({"edge_only":true,"rum_enabled":true})),
+    );
+    assert_eq!(platform.drain(started["job"].clone())["status"], "complete");
+    assert_eq!(platform.service()["service"]["edge_only"], json!(false));
+
+    let edge_only_cond = "!segmented_caching.is_inner_req && fastly.ff.visits_this_service == 0";
+    platform.adapter.seed_resource(
+        "fixtureService",
+        "condition",
+        json!({"name":"log_analytics_condition","statement":edge_only_cond,"type":"RESPONSE","priority":10}),
+    );
+    let service = platform.service();
+    let to_edge = platform.json(
+        "POST",
+        "/api/admin/services/fixtureService/reconcile",
+        json!({"activate":true,"generation":service["generation"]}),
+    );
+    assert_eq!(platform.drain(to_edge["job"].clone())["status"], "complete");
+    assert_eq!(platform.service()["service"]["edge_only"], json!(true));
+
+    let full_cond = "!segmented_caching.is_inner_req && req.url.path != \"/rum-beacon\"";
+    platform.adapter.seed_resource(
+        "fixtureService",
+        "condition",
+        json!({"name":"log_analytics_condition","statement":full_cond,"type":"RESPONSE","priority":10}),
+    );
+    let service = platform.service();
+    let to_full = platform.json(
+        "POST",
+        "/api/admin/services/fixtureService/reconcile",
+        json!({"activate":true,"generation":service["generation"]}),
+    );
+    assert_eq!(platform.drain(to_full["job"].clone())["status"], "complete");
+    assert_eq!(platform.service()["service"]["edge_only"], json!(false));
+
+    // Even when VCL conditions have zero drift, non-dry-run reconcile syncs stale edge_only=true.
+    let service = platform.service();
+    platform.json(
+        "PATCH",
+        "/api/admin/services/fixtureService",
+        json!({"edge_only":true,"generation":service["generation"]}),
+    );
+    assert_eq!(platform.service()["service"]["edge_only"], json!(true));
+
+    let service = platform.service();
+    let no_vcl_drift = platform.json(
+        "POST",
+        "/api/admin/services/fixtureService/reconcile",
+        json!({"activate":true,"generation":service["generation"]}),
+    );
+    let no_drift_job = platform.drain(no_vcl_drift["job"].clone());
+    assert_eq!(no_drift_job["status"], "complete");
+    assert_eq!(platform.service()["service"]["edge_only"], json!(false));
+}
+
+#[test]
 fn attach_mode_without_the_other_condition_excludes_the_rum_beacon() {
     let platform = Platform::new();
     seed_other_install_condition(&platform, None);

@@ -1206,6 +1206,7 @@ def test_health_threads_filters_map_asn_and_reports_throughput():
         assert "map_asn" not in client.matching(needle)[0][0]
 
 
+@pytest.mark.no_postgres
 def test_health_shielding_analysis_and_section_pruning():
     def responder(sql, params):
         if "INNER JOIN" in sql:
@@ -1235,10 +1236,17 @@ def test_health_shielding_analysis_and_section_pruning():
     assert "custom_fields[{filter_k0:String}] IN ({filter_0_0:String})" in edge_cte
     assert client.calls[0][1]["filter_k0"] == "pop" and "filter_0_0" not in shield_cte
 
-    for n_val, expected_edge_only in ((0, True), (1, None)):
+    for n_val in (0, 1):
+        network._SHIELD_ACTIVE_CACHE.clear()
         svc_n, _ = _net_service(lambda sql, p, n=n_val: [{"n": n}] if "SELECT count() AS n" in sql else [])
         r_n = network_health(svc_n, NetworkHealthRequest(sections=["shielding_analysis"]), _NET_START_S, _NET_END_S)
-        assert r_n.shielding_analysis.has_data is False and r_n.shielding_analysis.edge_only is expected_edge_only
+        assert r_n.shielding_analysis.has_data is False and r_n.shielding_analysis.edge_only is None
+
+    svc_eo, eo_client = _net_service()
+    with patch("backend.high_scale.network._is_service_edge_only", return_value=True):
+        r_eo = network_health(svc_eo, NetworkHealthRequest(sections=["shielding_analysis"]), _NET_START_S, _NET_END_S)
+    assert r_eo.shielding_analysis.has_data is False and r_eo.shielding_analysis.edge_only is True
+    assert len(eo_client.calls) == 0
 
     s_core, c_core = _net_service()
     network_health(s_core, NetworkHealthRequest(sections=["map_buckets", "cities"]), _NET_START_S, _NET_END_S)

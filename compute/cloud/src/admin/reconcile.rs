@@ -728,14 +728,6 @@ fn discover(
                         .ok_or(error)?,
                     Err(error) => return Err(error),
                 };
-                if job.kind != "teardown" {
-                    let attached_edge_only =
-                        statement.contains("fastly.ff.visits_this_service == 0");
-                    if effective_service.edge_only != attached_edge_only {
-                        effective_service.edge_only = attached_edge_only;
-                        edge_only_changed = true;
-                    }
-                }
                 ours["statement"] = statement.into();
             }
         }
