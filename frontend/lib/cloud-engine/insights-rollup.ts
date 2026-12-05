@@ -1,4 +1,3 @@
-import { GENERATED_CLOUD_IP_SKETCH_FIELDS } from "../generated/catalogMeta.generated";
 import type { DashboardFilter } from "./dashboard/filters";
 import { Histogram } from "./dashboard/histogram";
 import { Hll } from "./dashboard/hll";
@@ -268,7 +267,7 @@ const RATIO_DETECTORS = new Set([
 const DIMENSIONS = ["country", "p_type", "method", "referer", "ua"] as const;
 
 const REF_STEM = "_ref_stem";
-const IP_SKETCH_FIELDS = GENERATED_CLOUD_IP_SKETCH_FIELDS;
+const IP_SKETCH_FIELDS = ["tls_ciphers_sha", REF_STEM, "ja4", "ja3"] as const;
 const SUMMARY_ALL_FIELDS = [...INSIGHTS_RESIDUAL_FIELDS, REF_STEM] as const;
 
 const INSIGHTS_ROLLUP_RESIDUAL: RollupResidual = {

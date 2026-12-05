@@ -76,6 +76,8 @@ CLICKHOUSE_HIGH_SCALE_COLUMNS = frozenset(
         "client_id",
         "request_event_id",
         "req_id",
+        "edge_sid",
+        "trace_id",
         "metric_name",
         "metric_value",
         "metric_rating",

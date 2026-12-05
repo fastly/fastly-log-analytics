@@ -199,4 +199,14 @@ describe("INSIGHTS_RESIDUAL", () => {
     expect(r.groups!.get("ins_asn")!.get("c_type_mix")!.get(JSON.stringify(["residential", "broadband"]))?.requests).toBe(1);
     expect(r.groups!.get("ins_asn")!.get("c_type_mix")!.get(JSON.stringify(["cellular", "mobile"]))?.requests).toBe(1);
   });
+
+  it("only advertises all_fields_ip sketch keys whose source columns are read", () => {
+    const readColumns = new Set<string>(INSIGHTS_RESIDUAL.columns);
+    for (const key of INSIGHTS_RESIDUAL.keys) {
+      if (!key.startsWith("all_fields_ip/")) continue;
+      const field = key.slice("all_fields_ip/".length);
+      if (field === "_ref_stem") continue;
+      expect(readColumns.has(field), `${key} must have ${field} in INSIGHTS_RESIDUAL.columns`).toBe(true);
+    }
+  });
 });

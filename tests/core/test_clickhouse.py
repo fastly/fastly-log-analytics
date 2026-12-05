@@ -301,9 +301,20 @@ def test_allowlisted_tables_and_columns():
     ):
         assert column in ch.CLICKHOUSE_HIGH_SCALE_COLUMNS
     assert {"country", "asn", "cmcd"} <= ch.CLICKHOUSE_TABLE_COLUMNS["cmcd_projection_facts"]
-    environment = {"browser", "os", "device", "city", "region", "pop", "tls", "ttfb", "country"}
+    environment = {"browser", "os", "device", "city", "region", "pop", "tls", "ttfb", "country", "edge_sid", "trace_id"}
     assert environment <= ch.CLICKHOUSE_TABLE_COLUMNS["rum_vitals_facts"]
     assert environment | {"error_line", "error_col"} <= ch.CLICKHOUSE_TABLE_COLUMNS["rum_error_facts"]
+
+    from backend.high_scale.archive.clickhouse_batch import (
+        _DOMAIN_COLUMNS,
+        _DOMAIN_TABLES,
+        _PUBLICATION_COLUMNS,
+        _PUBLICATION_TABLE,
+    )
+
+    assert set(_PUBLICATION_COLUMNS) <= ch.CLICKHOUSE_TABLE_COLUMNS[_PUBLICATION_TABLE]
+    for domain, cols in _DOMAIN_COLUMNS.items():
+        assert set(cols) <= ch.CLICKHOUSE_TABLE_COLUMNS[_DOMAIN_TABLES[domain]]
 
 
 def query_form(request):
