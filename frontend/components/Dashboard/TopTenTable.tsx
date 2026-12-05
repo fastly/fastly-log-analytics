@@ -360,9 +360,14 @@ export const TopTenTable = React.memo(function TopTenTable({ title, icon, field,
         if (prereq) {
           const reqAll = prereq.required_fields ?? []
           const reqAny = prereq.required_any_fields ?? []
-          const missingAll = activeFieldsReady ? reqAll.filter((id) => !isFieldActive(id)) : []
-          const missingAny =
-            activeFieldsReady && reqAny.length > 0 && !reqAny.some((id) => isFieldActive(id))
+          const missingAll = activeFieldsReady
+            ? reqAll.filter((id) => !isFieldActive(id))
+            : !inActiveFormat
+              ? reqAll
+              : []
+          const missingAny = activeFieldsReady
+            ? reqAny.length > 0 && !reqAny.some((id) => isFieldActive(id))
+            : !inActiveFormat && reqAny.length > 0
           if (missingAll.length > 0 || missingAny) {
             if (prereq.prereq_message) {
               requiredGroupMessage = prereq.prereq_message

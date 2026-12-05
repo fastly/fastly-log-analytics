@@ -3,7 +3,6 @@ import { isCloudMode } from '@/lib/cloud-engine/mode'
 import type { components } from '@/types/api.generated'
 import type { LogFieldsConfig, ProvisionConfig, ValidateResponse } from './types'
 import {
-  GENERATED_DEFAULT_OFF_FIELD_IDS,
   GENERATED_LOGGABLE_GROUP_IDS,
   GENERATED_SCORING_ATTACH_FIELDS,
   type GeneratedScoringAttachField,
@@ -105,13 +104,7 @@ export function applyAttach(prev: ProvisionConfig, offer?: AttachOffer): Provisi
   const capture = (offer.data as {
     capture?: { rum_present?: unknown; cmcd_present?: unknown; scoring_present?: unknown }
   } | undefined)?.capture
-  const missingSet = new Set(offer.missingFields)
-  const fieldOverrides: Record<string, boolean> = Object.fromEntries(offer.missingFields.map((id) => [id, false]))
-  for (const id of GENERATED_DEFAULT_OFF_FIELD_IDS) {
-    if (!missingSet.has(id)) {
-      fieldOverrides[id] = true
-    }
-  }
+  const fieldOverrides = Object.fromEntries(offer.missingFields.map((id) => [id, false]))
   const customFields = capture?.scoring_present === true
     ? mergeScoringAttachFields(prev.log_fields.custom_fields, offer.missingFields)
     : (prev.log_fields.custom_fields ?? [])

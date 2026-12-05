@@ -767,6 +767,7 @@ export const GENERATED_VIRTUAL_FIELD_PREREQS: Record<string, GeneratedVirtualFie
       "ua"
     ],
     "requires_capability": "fastly_bots_available",
+    "prereq_message": "Requires User-Agent field to be enabled in Fastly logging.",
     "filter_label": "Bot"
   },
   "_ngwaf_bot_name": {

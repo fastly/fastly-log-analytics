@@ -7,7 +7,8 @@ import type { ColumnDef } from '@/lib/table'
 import { AnalyticsCard, type AnalyticsCardError } from '@/components/AnalyticsCard'
 import { ColumnVisibilityDropdown, DataTable, FilterValueCell } from '@/components/DataTable'
 import { approxMark, boundMark, type NetworkRollupMeta } from '@/components/network/rollupLabels'
-import { useActiveLogFields, useFieldLabel } from '@/hooks/useBootstrap'
+import { useActiveLogFields } from '@/hooks/useBootstrap'
+import { GENERATED_CARD_LABELS } from '@/lib/generated/catalogMeta.generated'
 import { useColumnVisibility } from '@/hooks/useSSE'
 import { formatCountMaybe } from '@/lib/utils'
 
@@ -149,7 +150,6 @@ export function DimensionBreakdownCard<
   tableContainerClassName = 'max-h-[240px]',
 }: DimensionBreakdownCardProps<TRow>) {
   const { ready: activeFieldsReady, isFieldActive } = useActiveLogFields()
-  const getFieldLabel = useFieldLabel()
   const [internalVis, setInternalVis, onInternalVisChange] = useColumnVisibility()
   const visibility = controlledVisibility ?? internalVis
   const handleVisibilityStateChange = onVisibilityStateChange ?? setInternalVis
@@ -164,9 +164,9 @@ export function DimensionBreakdownCard<
     () =>
       resolvedColumnIds.map((id) => ({
         id,
-        label: METRIC_COLUMN_LABELS[id] ?? (id === spec.keyField ? spec.keyHeader : getFieldLabel(id)),
+        label: METRIC_COLUMN_LABELS[id] ?? (id === spec.keyField ? spec.keyHeader : (GENERATED_CARD_LABELS[id] ?? id)),
       })),
-    [resolvedColumnIds, getFieldLabel, spec.keyField, spec.keyHeader],
+    [resolvedColumnIds, spec.keyField, spec.keyHeader],
   )
 
   if (optInFieldId) {

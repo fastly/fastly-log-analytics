@@ -51,19 +51,24 @@ export function CommandPalette() {
   const cloudMode = isCloudMode()
   const isAnalyst = useIsAnalyst()
   const storeActiveServiceId = useServiceStore((s) => s.activeServiceId)
-  const activeFlags = useBootstrapCacheSelector(
+  const activeFeatureMask = useBootstrapCacheSelector(
     (data) => {
       const svcs =
         (data?.services as Array<{ service_id?: string; cmcd_enabled?: boolean; rum_enabled?: boolean }> | undefined) ??
         []
       const currentId = storeActiveServiceId || (data?.active_service_id as string | undefined)
       const svc = svcs.find((s) => s.service_id === currentId)
-      return { cmcd: svc?.cmcd_enabled === true, rum: svc?.rum_enabled === true }
+      return (svc?.cmcd_enabled === true ? 1 : 0) | (svc?.rum_enabled === true ? 2 : 0)
     },
-    { cmcd: false, rum: false },
+    0,
   )
   const navItems = React.useMemo(() => {
-    const navCtx = { cloudMode, isAnalyst, hasCmcd: activeFlags.cmcd, hasRum: activeFlags.rum }
+    const navCtx = {
+      cloudMode,
+      isAnalyst,
+      hasCmcd: (activeFeatureMask & 1) !== 0,
+      hasRum: (activeFeatureMask & 2) !== 0,
+    }
     return [
       ...SERVICE_NAV_SPECS.filter((item) => isServiceNavItemVisible(item, navCtx)),
       ...SYSTEM_NAV_SPECS.filter(
@@ -72,7 +77,7 @@ export function CommandPalette() {
           (!isAnalyst || (cloudMode ? item.analystCloudVisible : item.analystVisible)),
       ),
     ]
-  }, [cloudMode, isAnalyst, activeFlags.cmcd, activeFlags.rum])
+  }, [cloudMode, isAnalyst, activeFeatureMask])
 
   return (
     <Dialog open={open} onOpenChange={setOpen}>
