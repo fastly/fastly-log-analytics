@@ -595,6 +595,42 @@ def test_session_detail_executes_and_returns_cmcd_fields(tmp_path) -> None:
 
 
 @pytest.mark.no_postgres
+@pytest.mark.parametrize("use_token", [False, True])
+def test_single_request_session_http_detail_keeps_exact_bounds(monkeypatch, use_token: bool) -> None:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from backend.core.request_context import build_request_context, seal_session_token
+    from backend.routers.session_scoring import scoring_analytics
+    from tests.conftest import make_test_request_context
+
+    captured = {}
+    monkeypatch.setattr(scoring_analytics, "require_high_scale", lambda ctx: object())
+
+    def detail(service, req, start, end, ip, ja4):
+        captured.update(start=start, end=end, ip=ip, ja4=ja4)
+        return {"data": [], "columns": []}
+
+    monkeypatch.setattr(hs_sessions, "sessions_detail", detail)
+    app = FastAPI()
+    app.include_router(scoring_analytics.sessions_router)
+    app.dependency_overrides[build_request_context] = lambda: make_test_request_context(service_id="svc")
+    instant = "2026-09-11T20:00:00.078Z"
+    body = (
+        {"session_token": seal_session_token("203.0.113.7", "ja4-x", instant, instant, service_id="svc")}
+        if use_token
+        else {"ip": "203.0.113.7", "ja4": "ja4-x", "start_time": instant, "end_time": instant}
+    )
+    with TestClient(app) as client:
+        response = client.post("/api/sessions/detail", json=body)
+    assert response.status_code == 200
+    assert response.json()["data"] == []
+    assert datetime.fromisoformat(captured["start"]) == datetime.fromisoformat(instant)
+    assert datetime.fromisoformat(captured["end"]) == datetime.fromisoformat(instant)
+    assert (captured["ip"], captured["ja4"]) == ("203.0.113.7", "ja4-x")
+
+
+@pytest.mark.no_postgres
 def test_single_request_session_does_not_include_adjacent_requests(monkeypatch) -> None:
     from fastapi import HTTPException
 
