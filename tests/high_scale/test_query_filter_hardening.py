@@ -1291,6 +1291,7 @@ with tempfile.TemporaryDirectory(prefix="fla_collist_chdb_") as tmpdir:
             )
             ch_rows = [[row[col] for col in res["columns"]] for row in res["data"]]
             assert ch_rows == duck_rows, f"Mismatch on {role_name} for {q_sql}: ch={ch_rows} vs duck={duck_rows}"
+    sess.close()
     print("CHDB_DUCKDB_PARITY_V1_OK")
 """
 
@@ -1667,6 +1668,7 @@ with tempfile.TemporaryDirectory(prefix="fla_canon_chdb_") as tmpdir:
         svc, DashboardQueryRequest(sql=raw_ip_sql, max_rows=10),
         "2026-11-19T00:00:00Z", "2026-11-19T01:00:00Z", mask_ips=True, tables=masked_tables,
     )["data"] == [{"ip": "[redacted]"}, {"ip": "[redacted]"}]
+    sess.close()
     print("CHDB_DUCKDB_PARITY_V2_OK")
 """
 
@@ -1998,6 +2000,7 @@ with tempfile.TemporaryDirectory(prefix="fla_array_chdb_") as tmpdir:
                 )["data"]
             ]
             assert ch_urls == duck_urls, f"Parity mismatch ({mask_flag}) on {q_sql}: ch={ch_urls} vs duck={duck_urls}"
+    sess.close()
     print("CHDB_DUCKDB_PARITY_V3_OK")
 """
 
@@ -2444,6 +2447,7 @@ with tempfile.TemporaryDirectory(prefix="fla_intable_chdb_") as tmpdir:
                 )["data"]
             ]
             assert ch_urls == duck_urls, f"Parity mismatch (mask={mask_flag}) on {q_sql}: ch={ch_urls} vs duck={duck_urls}"
+    sess.close()
     print("CHDB_DUCKDB_PARITY_V4_OK")
 """
 
@@ -3065,6 +3069,7 @@ for ok_sql, expected_urls in (
     ]
     assert got == expected_urls, f"Legitimate query failed {ok_sql}: got={got}, expected={expected_urls}"
 
+sess.close()
 print("CHDB_IN_TABLE_PARITY_OK")
 """
 
@@ -3618,6 +3623,7 @@ for ok_sql, expected in (
     )["data"]
     assert got == expected, f"Legitimate query failed {ok_sql}: got={got}, expected={expected}"
 
+sess.close()
 print("CHDB_IN_ALIAS_PARITY_OK")
 """
 
@@ -4293,6 +4299,7 @@ for analyzer_val in (0, 1):
         )["data"]
         assert got == expected, f"Legitimate query failed (analyzer={analyzer_val}) {ok_sql}: got={got}, expected={expected}"
 
+sess.close()
 print("CHDB_NESTED_CTE_PARITY_OK")
 """
 
