@@ -20,7 +20,7 @@ import { client, extractApiError, queryKeys, unwrapClient } from '@/lib/api'
 import type { ColumnDef } from '@/lib/table'
 import { buildServiceHref, buildSessionDashboardUrl, formatBytes, formatCount } from '@/lib/utils'
 import type { SessionDetailResponse } from '@/types/api'
-import { analyzeTrace, durationMs, type Lane, type RequestRow } from './trace'
+import { analyzeTrace, durationMs, formatRequestEdge, type Lane, type RequestRow } from './trace'
 
 const LANES: Lane[] = ['Edge', 'Shield', 'Unspecified']
 const VISIBLE_COLUMNS = ['timestamp', 'host', 'url', 'method', 'edge', 'status', 'cache', 'ua', 'pop', 'elapsed', 'tcp_rtt']
@@ -92,7 +92,8 @@ function SessionTrace({ detail, serviceId }: { detail: SessionDetailResponse; se
       if (key === 'resp_bytes' && value != null && value !== '') {
         return <span className="font-mono tabular-nums">{formatBytes(Number(value))}</span>
       }
-      const label = typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean' ? String(value) : ''
+      const label = key === 'edge' ? formatRequestEdge(value)
+        : typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean' ? String(value) : ''
       return <span className="inline-block max-w-[24rem] truncate align-middle" title={label}>{label || '—'}</span>
     },
   })), [detail.columns, fieldLabel])

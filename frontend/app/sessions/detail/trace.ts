@@ -3,6 +3,17 @@ import type { SessionDetailResponse } from '@/types/api'
 export type RequestRow = SessionDetailResponse['data'][number]
 export type Lane = 'Edge' | 'Shield' | 'Unspecified'
 
+export function requestLane(value: unknown): Lane {
+  const edge = String(value).toLowerCase()
+  return edge === '1' || edge === 'true' ? 'Edge' : edge === '0' || edge === 'false' ? 'Shield' : 'Unspecified'
+}
+
+export function formatRequestEdge(value: unknown): string {
+  const lane = requestLane(value)
+  return lane === 'Edge' ? 'true' : lane === 'Shield' ? 'false'
+    : typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean' ? String(value) : ''
+}
+
 function text(value: unknown): string {
   return typeof value === 'string' ? value.trim() : ''
 }
@@ -30,8 +41,7 @@ export function analyzeTrace(rows: RequestRow[]) {
   const requests = rows.map((row) => {
     const time = Date.parse(text(row.timestamp))
     const status = positive(row.status)
-    const edge = String(row.edge).toLowerCase()
-    const lane: Lane = edge === '1' || edge === 'true' ? 'Edge' : edge === '0' || edge === 'false' ? 'Shield' : 'Unspecified'
+    const lane = requestLane(row.edge)
     const url = urlKey(row)
     const method = text(row.method).toUpperCase()
     return {

@@ -118,6 +118,40 @@ it.each([
   expect(screen.queryByRole('link', { name: isStreaming ? 'Session Details' : 'Stream Details' })).not.toBeInTheDocument()
 })
 
+it('keeps edge requests from both editions when the modal is filtered to edge only', async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  post.mockResolvedValue({
+    data: {
+      columns: ['timestamp', 'status', 'edge'],
+      data: [
+        request(1, 200, { edge: true }),
+        request(2, 201, { edge: 'True' }),
+        request(3, 202, { edge: '1' }),
+        request(4, 403, { edge: 'False' }),
+        request(5, 404, { edge: '0' }),
+        request(6, 405, { edge: null }),
+      ],
+    },
+  })
+  render(
+    <QueryClientProvider client={client}>
+      <NuqsTestingAdapter searchParams="?edge_only=true">
+        <SessionDetailModal
+          selectedSession={{
+            ip: '192.0.2.1', session_token: 'key', session_start: request(1, 200).timestamp,
+            session_end: request(6, 405).timestamp, is_streaming: false, req_count: 6, flagged: false,
+          }}
+          activeServiceId="selected-service" setSelectedSession={vi.fn()} data={undefined}
+          labels={[]} labelBySid={new Map()} onFlagged={vi.fn()}
+        />
+      </NuqsTestingAdapter>
+    </QueryClientProvider>,
+  )
+  expect(await screen.findByText('200')).toBeInTheDocument()
+  expect(within(screen.getByRole('list', { name: 'Request records' })).getAllByRole('listitem')
+    .map((item) => item.textContent)).toEqual(['200', '201', '202'])
+})
+
 it('uses the durable token link directly across tabs in Cloud mode without sessionStorage ref indirection', async () => {
   setCloudModeRuntime(true)
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })

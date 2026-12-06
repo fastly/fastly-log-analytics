@@ -21,7 +21,7 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/comp
 import { cn, buildSessionDashboardUrl, buildSessionDetailUrl, buildStreamDetailUrl, formatBytes, formatCountMaybe } from '@/lib/utils'
 import { PopLabel } from '@/components/DataTable'
 import { OBJECT_TYPE_LABELS, STREAM_TYPE_LABELS, STREAMING_FORMAT_LABELS, cmcdLabel } from '@/app/streaming/_sections/StreamingConstants'
-import { durationMs } from '@/app/sessions/detail/trace'
+import { durationMs, formatRequestEdge, requestLane } from '@/app/sessions/detail/trace'
 import type { Session, SessionDetailResponse, SessionsResponse } from '@/types/api'
 
 type SessionDetailRow = SessionDetailResponse['data'][number]
@@ -124,7 +124,7 @@ export function SessionDetail({
         header: colLabel,
         cell: ({ row }) => {
           const value = row.original[col]
-          const text = value == null ? '' : String(value)
+          const text = col === 'edge' ? formatRequestEdge(value) : value == null ? '' : String(value)
           if (col === 'timestamp') {
             return (
               <RelativeTimeTooltip
@@ -166,7 +166,7 @@ export function SessionDetail({
 
   const filteredDetailData = React.useMemo(() => {
     const arr = detailData?.data || []
-    return !isEdgeOnly && detailEdgeOnly ? arr.filter((row) => row.edge === 1 || row.edge === true || row.edge === '1') : arr
+    return !isEdgeOnly && detailEdgeOnly ? arr.filter((row) => requestLane(row.edge) === 'Edge') : arr
   }, [detailData?.data, detailEdgeOnly, isEdgeOnly])
 
   const renderIdentifierLink = (label: string, field: 'ip' | 'ja4' | 'ua', value: string | null | undefined, itemClass = 'min-w-0', textClass = '') =>

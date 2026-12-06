@@ -886,6 +886,24 @@ describe('ShareLogin & Sessions Pages', () => {
       expect(screen.getByText(/Edge only/i)).toBeInTheDocument()
     })
 
+    it('renders edge flags consistently across editions', async () => {
+      postMock.mockResolvedValue({
+        data: {
+          columns: ['timestamp', 'edge'],
+          data: [
+            { timestamp: '2026-06-15T00:00:00Z', edge: 'True' },
+            { timestamp: '2026-06-15T00:00:01Z', edge: true },
+            { timestamp: '2026-06-15T00:00:02Z', edge: 'False' },
+          ],
+        },
+      })
+      renderSessionDetail()
+      await waitFor(() => expect(screen.getAllByText('true')).toHaveLength(2))
+      expect(screen.getByText('false')).toBeInTheDocument()
+      expect(screen.queryByText('True')).not.toBeInTheDocument()
+      expect(screen.queryByText('False')).not.toBeInTheDocument()
+    })
+
     it('renders the FlagSessionPopover in the header when edge_sid is present', () => {
       postMock.mockResolvedValue({ data: { columns: [], data: [], _is_cached: false } })
       renderSessionDetail({ selectedSession: makeRow({ edge_sid: 'sid-abc' }) })
