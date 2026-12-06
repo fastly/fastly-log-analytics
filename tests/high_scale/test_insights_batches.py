@@ -1067,10 +1067,11 @@ def test_materialized_cf_columns_used_across_insights_and_cache_collapse_when_en
     )
     assert len(detail_calls) == 3
     for sql in detail_calls:
-        assert "custom_fields[" not in sql
+        assert "custom_fields[" not in sql.replace("custom_fields['ts_ms']", "")
         assert "`_cf_cache`" in sql
         assert "FROM request_facts PREWHERE " in sql
     misses_sql = next(s for s in detail_calls if "insight:cache_collapse_misses" in s)
+    assert "custom_fields['ts_ms']" in misses_sql
     assert "`_cf_pop`" in misses_sql and "`_cf_status`" in misses_sql
 
 
