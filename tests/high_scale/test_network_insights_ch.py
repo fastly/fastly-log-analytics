@@ -176,7 +176,7 @@ def test_pop_health_quality_transport_and_shielding_use_granule_skipping_and_fas
 
     sh_client = _RecordingCHClient(
         lambda sql, _p: (
-            [{"n": 1}]
+            [{"n": 10001}]
             if "SELECT count() AS n" in sql
             else [
                 {
@@ -197,6 +197,34 @@ def test_pop_health_quality_transport_and_shielding_use_granule_skipping_and_fas
     assert "custom_fields['edge'] IN ('true', '1', 'True', 'TRUE')" in sh_join_sql
     assert sh_join_sql.index("custom_fields['rid'] != ''") < sh_join_sql.index("cityHash64(custom_fields['rid']) % 100")
     assert "ifNotFinite(" in sh_join_sql
+
+    sparse_client = _RecordingCHClient(
+        lambda sql, _p: (
+            [{"n": 18}]
+            if "SELECT count() AS n" in sql
+            else [
+                {
+                    "edge_pop": "CHI",
+                    "shield_pop": "IAD",
+                    "requests": 18,
+                    "p50_ms": 23.0,
+                    "p95_ms": 120.0,
+                    "p99_ms": 120.0,
+                }
+            ]
+        )
+    )
+    sparse_svc = HighScaleService(
+        service_id="svc-sh-sparse", client=sparse_client, cursor_secret=b"s", request_watermark=None
+    )
+    _shielding_analysis(sparse_svc, start_7d, end, None)
+    _shielding_analysis(sparse_svc, start_24h, end, None)
+    sparse_join_sql_7d = sparse_client.calls[1][0]
+    sparse_join_sql_24h = sparse_client.calls[3][0]
+    assert "cityHash64" not in sparse_join_sql_7d
+    assert "count() * 1 AS requests" in sparse_join_sql_7d
+    assert "cityHash64" not in sparse_join_sql_24h
+    assert "count() * 1 AS requests" in sparse_join_sql_24h
 
 
 def test_insights_baseline_sampling_pushed_pre_filters_and_standalone_fixes() -> None:

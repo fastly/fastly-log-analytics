@@ -33,6 +33,7 @@ import {
   qualityFromRollup,
   transportFromRollup,
 } from "./network-rollup";
+import { shieldingFromRollup } from "./origin-rollup";
 
 const HOUR = 3_600_000;
 const T0 = FIXTURE_START * 1000;
@@ -411,14 +412,14 @@ describe("popHealthFromRollup", () => {
 });
 
 describe("canServeHealthFromRollup", () => {
-  it("accepts the rollup-served sections, shielding and the all-ASN map, never one ASN's map", () => {
+  it("accepts the rollup-served sections and the all-ASN map, never shielding or one ASN's map", () => {
     expect(canServeHealthFromRollup(SECTIONS)).toBe(true);
     expect(canServeHealthFromRollup(["summary"])).toBe(true);
     expect(canServeHealthFromRollup([...SECTIONS, "cities"])).toBe(true);
     expect(canServeHealthFromRollup(MAP, "all")).toBe(true);
     expect(canServeHealthFromRollup(MAP, "13335")).toBe(false);
-    expect(canServeHealthFromRollup(["shielding_analysis"])).toBe(true);
-    expect(canServeHealthFromRollup([...MAP, "shielding_analysis"])).toBe(true);
+    expect(canServeHealthFromRollup(["shielding_analysis"])).toBe(false);
+    expect(canServeHealthFromRollup([...MAP, "shielding_analysis"])).toBe(false);
     expect(canServeHealthFromRollup(undefined)).toBe(false);
     expect(canServeHealthFromRollup([])).toBe(false);
   });
@@ -493,12 +494,14 @@ describe("networkFromRollup", () => {
       { ...health, filter_asn: 64512 },
       { ...health, filters: { proto: { values: ["2"], mode: "include" as const } } },
       { ...health, sections: MAP, map_asn: "13335" },
+      { ...health, sections: ["shielding_analysis"] },
       { ...health, sections: undefined },
       { ...health, end_time: "not a time" },
     ]) {
       const s = source();
       expect(await networkFromRollup("/api/network-health", params, s), JSON.stringify(params)).toBeNull();
       expect(s.log.json).toEqual([]);
+      expect(s.log.files).toEqual([]);
     }
     for (const params of [
       { ...health, filter_pop: "IAD" },
@@ -518,7 +521,7 @@ describe("networkFromRollup", () => {
     expect(await networkFromRollup("/api/network-health", health, source(WINDOWS, stale))).toBeNull();
   });
 
-  it("serves shielding from shield_routes when covered", async () => {
+  it("formats shield_routes via shieldingFromRollup while networkFromRollup leaves shielding_analysis to raw cross-POP joins", async () => {
     const h = new Histogram();
     h.min = 30_000;
     h.max = 30_000;
@@ -540,41 +543,37 @@ describe("networkFromRollup", () => {
     });
     const win = WINDOWS[0];
     const s = source([win], { [win.key]: summaryBuf });
-    const served = await networkFromRollup(
-      "/api/network-health",
-      { start_time: win.start, end_time: win.end, sections: ["shielding_analysis"] },
-      s,
-    ) as {
-      shielding_analysis: {
-        has_data: boolean;
-        total_routes: number;
-        _approx: boolean;
-        _approx_note: string;
-        rows: Array<{ edge_pop: string; shield_pop: string; requests: number; p50_ms: number }>;
-      };
-      rollup: { approximate: string[] };
-    };
-    expect(served.shielding_analysis.has_data).toBe(true);
-    expect(served.shielding_analysis.total_routes).toBe(1);
-    expect(served.shielding_analysis._approx).toBe(true);
-    expect(served.shielding_analysis._approx_note).toBe("≈ (window-local join)");
-    expect(served.shielding_analysis.rows[0]).toMatchObject({
+    expect(
+      await networkFromRollup(
+        "/api/network-health",
+        { start_time: win.start, end_time: win.end, sections: ["shielding_analysis"] },
+        s,
+      ),
+    ).toBeNull();
+    expect(s.log.files).toEqual([]);
+
+    const rollup = await decodeRollup(summaryBuf, 300_000);
+    const served = shieldingFromRollup(
+      { rollup: rollup!, dataFromMs: Date.parse(win.start), dataThroughMs: Date.parse(win.end) },
+      30,
+    )!;
+    expect(served.has_data).toBe(true);
+    expect(served.total_routes).toBe(1);
+    expect(served._approx).toBe(true);
+    expect(served._approx_note).toBe("≈ (window-local join)");
+    expect(served.rows[0]).toMatchObject({
       edge_pop: "EWR",
       shield_pop: "IAD",
       requests: 10,
     });
-    expect(served.shielding_analysis.rows[0].p50_ms).toBeGreaterThan(20);
-    expect(served.rollup.approximate).toContain("shielding_analysis");
-    expect(s.log.files).toEqual([win.key]);
+    expect(served.rows[0].p50_ms).toBeGreaterThan(20);
 
-    const edgeOnlyServed = await networkFromRollup(
-      "/api/network-health",
-      { start_time: win.start, end_time: win.end, sections: ["shielding_analysis"], edge_only: true },
-      source([win], { [win.key]: summaryBuf }),
-    ) as {
-      shielding_analysis: { has_data: boolean; edge_only: boolean; rows: unknown[]; total_routes: number; truncated: boolean };
-    };
-    expect(edgeOnlyServed.shielding_analysis).toMatchObject({
+    const edgeOnlyServed = shieldingFromRollup(
+      { rollup: rollup!, dataFromMs: Date.parse(win.start), dataThroughMs: Date.parse(win.end) },
+      30,
+      { edge_only: true },
+    )!;
+    expect(edgeOnlyServed).toMatchObject({
       has_data: false,
       edge_only: true,
       rows: [],

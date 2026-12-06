@@ -24,6 +24,7 @@ from backend.high_scale.insights.batches import (
 )
 from backend.high_scale.insights.rollup import ROLLUP_SHAPES, ROLLUP_TABLE, coverage_sql
 from backend.models.analytics import InsightsRequest, NetworkBundleRequest
+from backend.repositories.utils.response_cache import client_cache_token
 from tests.high_scale._ch_test_helpers import FakeRealCHClient as _FakeRealCHClient
 from tests.high_scale._ch_test_helpers import make_ch_test_service
 
@@ -72,6 +73,8 @@ def test_shield_active_cache_caches_false_without_probe_sampling_and_scopes_shor
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
     end = datetime(2026, 11, 26, 0, 0, tzinfo=UTC)
     start_30d = end - timedelta(days=30)
+    start_7d = end - timedelta(days=7)
+    start_24h = end - timedelta(hours=24)
     start_1h = end - timedelta(hours=1)
 
     short_client = _FakeRealCHClient(lambda sql, _p: [{"n": 0}] if "SELECT count() AS n" in sql else [])
@@ -82,7 +85,7 @@ def test_shield_active_cache_caches_false_without_probe_sampling_and_scopes_shor
     assert len(short_client.calls) == 1
     probe_sql = short_client.calls[0][0]
     assert "SELECT count() AS n" in probe_sql
-    assert "LIMIT 1" in probe_sql
+    assert "LIMIT 10001" in probe_sql
     assert "event_timestamp >= toDateTime(" not in probe_sql
 
     res_1h_2 = hs_network._shielding_analysis(short_svc, start_1h, end, None)
@@ -90,21 +93,37 @@ def test_shield_active_cache_caches_false_without_probe_sampling_and_scopes_shor
     assert res_1h_2.edge_only is None
     assert len(short_client.calls) == 1
 
-    # Different/longer window (30d) still probes because short window did not poison service-wide key.
+    # 24h empty probe caches only on its window key so different/longer windows still probe.
+    res_24h = hs_network._shielding_analysis(short_svc, start_24h, end, None)
+    assert res_24h.has_data is False
+    assert res_24h.edge_only is None
+    assert len(short_client.calls) == 2
+    assert (short_svc.service_id, client_cache_token(short_client)) not in hs_network._SHIELD_ACTIVE_CACHE
+
+    # 7d probe also avoids PK time-window sampling so sparse routes are not missed.
+    res_7d = hs_network._shielding_analysis(short_svc, start_7d, end, None)
+    assert res_7d.has_data is False
+    assert res_7d.edge_only is None
+    assert len(short_client.calls) == 3
+    probe_7d_sql = short_client.calls[2][0]
+    assert "LIMIT 10001" in probe_7d_sql
+    assert "event_timestamp >= toDateTime(" not in probe_7d_sql
+
+    # Different/longer window (30d) still probes because shorter windows did not poison service-wide key.
     res_30d = hs_network._shielding_analysis(short_svc, start_30d, end, None)
     assert res_30d.has_data is False
     assert res_30d.edge_only is None
-    assert len(short_client.calls) == 2
+    assert len(short_client.calls) == 4
 
     res_30d_2 = hs_network._shielding_analysis(short_svc, start_30d, end, None)
     assert res_30d_2.has_data is False
     assert res_30d_2.edge_only is None
-    assert len(short_client.calls) == 2
+    assert len(short_client.calls) == 4
 
     hs_network._invalidate_network_caches(short_svc.service_id)
     assert len(hs_network._SHIELD_ACTIVE_CACHE) == 0
     hs_network._shielding_analysis(short_svc, start_30d, end, None)
-    assert len(short_client.calls) == 3
+    assert len(short_client.calls) == 5
 
 
 def test_standalone_network_quality_and_transport_share_pop_caches_with_pop_health(

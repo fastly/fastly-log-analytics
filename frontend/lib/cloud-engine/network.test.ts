@@ -128,6 +128,63 @@ describe("Feature F21 — Network cloud-engine", () => {
     }
   });
 
+  it("joins cross-POP edge and shield requests across separate POP-shard Parquet files", async () => {
+    const engine = new ParquetEngine();
+    const lease = engine.lease([]);
+    try {
+      await lease.ingestFile(
+        "pop-chi",
+        "pop-chi.parquet",
+        parquetWriteBuffer({
+          columnData: [
+            { name: "timestamp", type: "TIMESTAMP", data: [new Date(1700000000000)] },
+            { name: "edge", type: "BOOLEAN", data: [true] },
+            { name: "pop", type: "STRING", data: ["CHI"] },
+            { name: "ottfb", type: "INT64", data: [BigInt(120000)] },
+            { name: "ttfb", type: "DOUBLE", data: [0.12] },
+            { name: "rid", type: "STRING", data: ["r-cross-1"] },
+            { name: "prid", type: "STRING", data: [null] },
+          ],
+        }),
+        undefined,
+        undefined,
+        "request",
+        { deferView: true },
+      );
+      await lease.ingestFile(
+        "pop-iad",
+        "pop-iad.parquet",
+        parquetWriteBuffer({
+          columnData: [
+            { name: "timestamp", type: "TIMESTAMP", data: [new Date(1700000000010)] },
+            { name: "edge", type: "BOOLEAN", data: [false] },
+            { name: "pop", type: "STRING", data: ["IAD"] },
+            { name: "ottfb", type: "INT64", data: [BigInt(95000)] },
+            { name: "ttfb", type: "DOUBLE", data: [0.095] },
+            { name: "rid", type: "STRING", data: ["s-cross-1"] },
+            { name: "prid", type: "STRING", data: ["r-cross-1"] },
+          ],
+        }),
+        undefined,
+        undefined,
+        "request",
+        { deferView: true },
+      );
+      await lease.publishView();
+      const data = await handleNetworkRequest("/api/network-health", {
+        engine: lease.readContext(),
+        sections: ["shielding_analysis"],
+      });
+      expect(data).toHaveProperty("shielding_analysis.has_data", true);
+      expect(data).toHaveProperty("shielding_analysis.rows", [
+        expect.objectContaining({ edge_pop: "CHI", shield_pop: "IAD", requests: 1, p50_ms: 25 }),
+      ]);
+    } finally {
+      lease.release();
+      await engine.reset();
+    }
+  });
+
   it("reads only the columns a projected /network load fetches", async () => {
     const backend = await createNodeBackend();
     try {

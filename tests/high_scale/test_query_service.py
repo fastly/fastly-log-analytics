@@ -1798,7 +1798,7 @@ def test_network_health_real_ch_uses_rollups_subminute_sampling_and_fast_shieldi
                 }
             ]
         if "SELECT count() AS n" in sql:
-            return [{"n": 1}]
+            return [{"n": 10001}]
         if "INNER JOIN" in sql:
             return [
                 {
@@ -1846,6 +1846,44 @@ def test_network_health_real_ch_uses_rollups_subminute_sampling_and_fast_shieldi
     assert "count() * 20 AS requests" in shield_sql
     assert "quantilesTDigest(0.50, 0.95, 0.99)" in shield_sql
     assert resp.shielding_analysis is not None and resp.shielding_analysis.rows[0].requests == 50
+
+
+def test_network_health_real_ch_uses_exact_shielding_when_window_has_few_shield_rows(monkeypatch):
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    start_s, end_s = "2026-09-14T00:00:00Z", "2026-09-15T00:00:00Z"
+
+    def responder(sql, params):
+        if "SELECT count() AS n" in sql:
+            return [{"n": 18}]
+        if "INNER JOIN" in sql:
+            return [
+                {
+                    "edge_pop": "CHI",
+                    "shield_pop": "IAD",
+                    "requests": 14,
+                    "p50_ms": 23.0,
+                    "p95_ms": 120.0,
+                    "p99_ms": 121.8,
+                }
+            ]
+        return []
+
+    svc, client = _real_ch_net_service("svc-realch-sparse-sh", responder)
+    req = NetworkHealthRequest(
+        start_time=start_s,
+        end_time=end_s,
+        sections=["shielding_analysis"],
+    )
+    resp = network_health(svc, req, start_s, end_s)
+
+    ((shield_sql, _),) = client.matching("INNER JOIN")
+    assert "cityHash64" not in shield_sql
+    assert "count() * 1 AS requests" in shield_sql
+    assert resp.shielding_analysis is not None
+    assert resp.shielding_analysis.has_data is True
+    assert resp.shielding_analysis.rows[0].edge_pop == "CHI"
+    assert resp.shielding_analysis.rows[0].shield_pop == "IAD"
+    assert resp.shielding_analysis.rows[0].requests == 14
 
 
 def test_network_health_real_ch_falls_back_when_network_rollup_empty(monkeypatch):

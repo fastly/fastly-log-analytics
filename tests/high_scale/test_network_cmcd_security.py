@@ -15,6 +15,7 @@ from backend.high_scale import network as hs_network
 from backend.high_scale import security as hs_security
 from backend.high_scale.ingest_controller import HighScaleService
 from backend.models.analytics import CmcdRequest, NetworkQualityRequest
+from backend.repositories.utils.response_cache import client_cache_token
 from tests.high_scale._ch_test_helpers import FakeRealCHClient as _FakeRealCHClient
 from tests.high_scale._ch_test_helpers import make_ch_test_service
 
@@ -90,13 +91,14 @@ def test_shielding_analysis_30d_probe_uses_pk_sample_and_caches_false(monkeypatc
     assert res1.edge_only is None
     assert len(client.calls) == 1
     probe_sql = client.calls[0][0]
-    assert "LIMIT 1" in probe_sql
+    assert "LIMIT 201" in probe_sql
     assert "event_timestamp >= toDateTime(" in probe_sql
     windows = _RANGE_RE.findall(probe_sql)
     assert 1 <= len(windows) <= 16
     sampled_s = sum(int(b) - int(a) for a, b in windows)
     expected_min_s = (30 * 86400) // 50 - 32
     assert sampled_s >= expected_min_s
+    assert (svc.service_id, client_cache_token(client)) not in hs_network._SHIELD_ACTIVE_CACHE
 
     client.calls.clear()
     res2 = hs_network._shielding_analysis(svc, start_30d, end, None)

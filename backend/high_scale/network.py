@@ -226,8 +226,9 @@ def _hs_window_small_enough_for_exact(
     end: datetime | None,
     *,
     max_rows: int = 1_500_000,
+    max_span_s: float = 86400.0,
 ) -> bool:
-    if start is None or end is None or (end - start).total_seconds() > 86400:
+    if start is None or end is None or (end - start).total_seconds() > max_span_s:
         return False
     try:
         from backend.high_scale.dashboard import _header_metrics_cache
@@ -463,6 +464,7 @@ _CORE_SECTIONS = frozenset(
 )
 _SCATTER_SAMPLE = 2000
 _SHIELDING_ROUTE_LIMIT = 50
+_SHIELD_EXACT_MAX_ROWS = 10_000
 _TRANSPORT_FIELDS = ("tcp_rtt", "retrans", "ploss", "delivery_rate")
 _QUALITY_BAR_SPECS: tuple[tuple[str, str, str], ...] = (
     ("country", "country", ""),
@@ -529,38 +531,58 @@ def _shielding_analysis(service: HighScaleService, start: datetime, end: datetim
             else None
         )
         use_shield_cache = not os.getenv("PYTEST_CURRENT_TEST")
-        cached_shield = _SHIELD_ACTIVE_CACHE.get(shield_cache_key) if use_shield_cache else None
-        if cached_shield is None and use_shield_cache and shield_win_key is not None:
-            cached_shield = _SHIELD_ACTIVE_CACHE.get(shield_win_key)
-        if cached_shield is False:
+        if use_shield_cache and _SHIELD_ACTIVE_CACHE.get(shield_cache_key) is False:
             return ShieldingAnalysis(
                 **cache_result({}, state="bypass", prewarmer=False), has_data=False, edge_only=None, rows=[]
             )
-        if cached_shield is not True:
+        cached_win = (
+            _SHIELD_ACTIVE_CACHE.get(shield_win_key) if (use_shield_cache and shield_win_key is not None) else None
+        )
+        if cached_win is False:
+            return ShieldingAnalysis(
+                **cache_result({}, state="bypass", prewarmer=False), has_data=False, edge_only=None, rows=[]
+            )
+        if isinstance(cached_win, tuple) and len(cached_win) == 2 and cached_win[0] == "count":
+            est_shield_rows = int(cached_win[1])
+        else:
+            probe_stride = 1
             probe_sample = ""
-            if use_shield_cache and sh_span_s > 86400:
+            if (
+                use_shield_cache
+                and sh_span_s > 604800
+                and not _hs_window_small_enough_for_exact(
+                    service.client,
+                    service.service_id,
+                    start,
+                    end,
+                    max_rows=5_000_000,
+                    max_span_s=31 * 86400.0,
+                )
+            ):
                 probe_stride = min(50, _network_sample_stride(sh_span_s))
                 probe_sample = _network_time_sample_clause(probe_stride, start=start, end=end)
+            probe_limit = max(1, _SHIELD_EXACT_MAX_ROWS // probe_stride) + 1
             shield_prewhere = (
                 f"{_BASE_WHERE}{probe_sample} AND custom_fields['edge'] IN ('false', '0', 'False', 'FALSE') "
                 "AND custom_fields['prid'] != ''"
             )
             shield_rows = service.client.execute(
-                f"SELECT count() AS n FROM (SELECT 1 FROM request_facts PREWHERE {shield_prewhere} LIMIT 1)",
+                f"SELECT count() AS n FROM (SELECT 1 FROM request_facts PREWHERE {shield_prewhere} LIMIT {probe_limit})",
                 {"service_id": service.service_id, "start": start, "end": end},
             )
-            if not shield_rows or int(shield_rows[0]["n"]) == 0:
-                if use_shield_cache:
-                    if sh_span_s >= 86400:
-                        _SHIELD_ACTIVE_CACHE[shield_cache_key] = False
-                    elif shield_win_key is not None:
-                        _SHIELD_ACTIVE_CACHE[shield_win_key] = False
+            probed_n = int(shield_rows[0]["n"]) if shield_rows else 0
+            if probed_n <= 0:
+                if use_shield_cache and shield_win_key is not None:
+                    _SHIELD_ACTIVE_CACHE[shield_win_key] = False
                 return ShieldingAnalysis(
                     **cache_result({}, state="bypass", prewarmer=False), has_data=False, edge_only=None, rows=[]
                 )
+            est_shield_rows = probed_n * probe_stride
             if use_shield_cache:
                 _SHIELD_ACTIVE_CACHE[shield_cache_key] = True
-        if sh_span_s >= 1800 and not os.getenv("PYTEST_CURRENT_TEST"):
+                if shield_win_key is not None:
+                    _SHIELD_ACTIVE_CACHE[shield_win_key] = ("count", est_shield_rows)
+        if est_shield_rows > _SHIELD_EXACT_MAX_ROWS and sh_span_s >= 1800 and not os.getenv("PYTEST_CURRENT_TEST"):
             sh_join_stride = (
                 100
                 if sh_span_s >= 604800
