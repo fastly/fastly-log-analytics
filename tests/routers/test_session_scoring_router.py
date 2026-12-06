@@ -2114,7 +2114,6 @@ def _install_sessions_high_scale(monkeypatch, source, *, ip: str, n: int, start_
                 p.get("ip") == ip
                 and isinstance(q_start, datetime)
                 and isinstance(q_end, datetime)
-                and q_start < q_end
                 and q_start <= start_dt <= q_end
             ):
                 return [
