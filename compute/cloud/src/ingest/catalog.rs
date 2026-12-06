@@ -211,7 +211,7 @@ pub fn day_start(hour: i64) -> i64 {
     hour - hour.rem_euclid(86_400)
 }
 
-fn decode_i64_le_hex(hex_str: &str) -> Option<i64> {
+pub(super) fn decode_i64_le_hex(hex_str: &str) -> Option<i64> {
     let bytes: [u8; 8] = hex::decode(hex_str).ok()?.try_into().ok()?;
     Some(i64::from_le_bytes(bytes))
 }

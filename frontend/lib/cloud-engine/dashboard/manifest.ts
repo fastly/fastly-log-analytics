@@ -6,6 +6,8 @@ export type ManifestFile = {
   rows: number;
   etag?: string;
   schema_version?: string | number;
+  /** Row-group [min_ms, max_ms] bounds exposed for day-level compacts. */
+  row_group_spans?: readonly (readonly [number, number])[];
   /** view=summary only. */
   kind?: "day" | "hour" | "window";
   sources?: number;
@@ -430,9 +432,13 @@ export function filesOverlapping(
   fromMs: number,
   toMs: number,
 ): ManifestFile[] {
-  return files.filter(
-    (file) => Date.parse(file.end) > fromMs && Date.parse(file.start) < toMs,
-  );
+  return files.filter((file) => {
+    if (!(Date.parse(file.end) > fromMs && Date.parse(file.start) < toMs)) return false;
+    if (Array.isArray(file.row_group_spans) && file.row_group_spans.length > 0) {
+      return file.row_group_spans.some(([lo, hi]) => hi >= fromMs && lo < toMs);
+    }
+    return true;
+  });
 }
 import {
   accountManifestPage,

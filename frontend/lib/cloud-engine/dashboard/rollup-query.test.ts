@@ -18,6 +18,7 @@ import {
   type Rollup,
   type RollupAgg,
 } from "./rollup-query";
+import { prefersWholeForWideProjection } from "./projected-read";
 import { defineSummarySpec } from "./summary-projection";
 import {
   FIXTURE_START,
@@ -1294,4 +1295,147 @@ describe("queryRollup", () => {
     expect(s8.log.files).toHaveLength(8);
     expect(s8.ranges).toEqual([]);
   }, 60_000);
+
+  it("prunes bridging day compacts via row_group_spans and prevents double-counting without whole-file reads", async () => {
+    rangedReadsOnly();
+    const { clearRollupQueryCache } = await import("./rollup-query");
+    clearRollupQueryCache();
+    // HOURS[0] = T0..T0+HOUR, HOURS[1] = T0+HOUR..T0+2*HOUR
+    // Create an 8-hour span starting at h0 = T0 with:
+    // - hour_bundle at h0 (HOURS[0]), h2 (T0 + 2*HOUR) -> leaving gap [h1, h2), and h4 (T0 + 4*HOUR) -> leaving gap [h3, h4)
+    const h0 = T0;
+    const h1 = T0 + HOUR;
+    const h2 = T0 + 2 * HOUR;
+    const h3 = T0 + 3 * HOUR;
+    const h4 = T0 + 4 * HOUR;
+    const h0Bundle = HOURS[0];
+    const h2Bundle: ManifestFile = {
+      ...HOURS[1],
+      key: HOURS[1].key.replace("hour_bundle=09-", "hour_bundle=10-"),
+      start: new Date(h2).toISOString(),
+      end: new Date(h3).toISOString(),
+    };
+    const h4Bundle: ManifestFile = {
+      ...HOURS[1],
+      key: HOURS[1].key.replace("hour_bundle=09-", "hour_bundle=12-"),
+      start: new Date(h4).toISOString(),
+      end: new Date(h4 + HOUR).toISOString(),
+    };
+
+    const h0Rows = dimTotal((await decodeRollup(BUFFERS[h0Bundle.key], 300_000))!, "proto");
+    const h2Rows = dimTotal((await decodeRollup(BUFFERS[HOURS[1].key], 300_000))!, "proto");
+
+    // 4 row groups (2 rows each) across h0 (already bundled), h1 (gap 1), h2 (bundled), h3 (gap 2):
+    const compactKey = `processed/request/year=2027/month=01/day=15/compact=${Math.floor(h0 / 1000)}-${Math.floor((h4 + HOUR) / 1000)}-c4-n8-deadbeef00001111.parquet`;
+    const tsData = [
+      new Date(h0 + 10_000), new Date(h0 + 20_000),
+      new Date(h1 + 10_000), new Date(h1 + 20_000),
+      new Date(h2 + 10_000), new Date(h2 + 20_000),
+      new Date(h3 + 10_000), new Date(h3 + 20_000),
+    ];
+    const compactBuf = parquetWriteBuffer({
+      codec: "SNAPPY",
+      rowGroupSize: 2,
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: tsData },
+        { name: "status", type: "INT32", data: Array(8).fill(200) },
+        { name: "cache", type: "STRING", data: Array(8).fill("HIT") },
+        { name: "url", type: "STRING", data: Array(8).fill("/x") },
+        { name: "elapsed", type: "INT32", data: Array(8).fill(10) },
+        { name: "ip", type: "STRING", data: Array(8).fill("1.1.1.1") },
+        { name: "country", type: "STRING", data: Array(8).fill("US") },
+        { name: "city", type: "STRING", data: Array(8).fill("Ashburn") },
+        { name: "region", type: "STRING", data: Array(8).fill("VA") },
+        { name: "pop", type: "STRING", data: Array(8).fill("IAD") },
+        { name: "asn", type: "INT32", data: Array(8).fill(13335) },
+        { name: "p_type", type: "STRING", data: Array(8).fill("") },
+        { name: "method", type: "STRING", data: Array(8).fill("GET") },
+        { name: "referer", type: "STRING", data: Array(8).fill("") },
+        { name: "ua", type: "STRING", data: Array(8).fill("curl/8") },
+        { name: "transport", type: "STRING", data: Array(8).fill("h2") },
+        { name: "proto", type: "STRING", data: Array(8).fill("HTTP/2") },
+      ],
+    });
+    const baseBuffers: Record<string, ArrayBuffer> = {
+      [h0Bundle.key]: BUFFERS[h0Bundle.key],
+      [h2Bundle.key]: BUFFERS[HOURS[1].key],
+      [h4Bundle.key]: BUFFERS[HOURS[1].key],
+      [compactKey]: compactBuf,
+    };
+
+    // Part A: with row_group_spans wholly inside bundled hours (h0 and h2), zero raw reads occur.
+    const prunedCompact: ManifestFile = {
+      key: compactKey,
+      start: new Date(h0).toISOString(),
+      end: new Date(h4 + HOUR).toISOString(),
+      size: compactBuf.byteLength,
+      rows: 8,
+      row_group_spans: [
+        [h0 + 10_000, h0 + 20_000],
+        [h2 + 10_000, h2 + 20_000],
+      ],
+    };
+    const srcPruned = projectingSource(fixtureSource([], baseBuffers), baseBuffers);
+    srcPruned.cacheScope = "day-compact-spans-pruned:svc-1";
+    const prunedRes = await queryRollup(srcPruned, {
+      fromMs: h0,
+      toMs: h4 + HOUR,
+      residual: INSIGHTS_RESIDUAL,
+      manifest: {
+        summaries: { files: [h0Bundle, h2Bundle, h4Bundle], complete: true },
+        raw: { files: [prunedCompact], complete: true },
+        summaryFirst: true,
+      },
+    });
+    expect(prunedRes).not.toBeNull();
+    expect(srcPruned.log.files).toEqual([h0Bundle.key, h2Bundle.key, h4Bundle.key]);
+    expect(srcPruned.ranges).toEqual([]);
+    expect(dimTotal(prunedRes!.rollup, "proto")).toBe(h0Rows + h2Rows + h2Rows);
+
+    // Part B: without row_group_spans on the bridging day-compact, read only the uncovered RGs
+    // (h1 and h3) once without downloading whole, and never double-count h0 or h2 rows.
+    clearRollupQueryCache();
+    const unprunedCompact: ManifestFile = {
+      key: compactKey,
+      start: new Date(h0).toISOString(),
+      end: new Date(h4 + HOUR).toISOString(),
+      size: compactBuf.byteLength,
+      rows: 8,
+    };
+    const srcUnpruned = projectingSource(fixtureSource([], baseBuffers), baseBuffers);
+    srcUnpruned.cacheScope = "day-compact-interval-clipped:svc-1";
+    const clippedRes = await queryRollup(srcUnpruned, {
+      fromMs: h0,
+      toMs: h4 + HOUR,
+      residual: INSIGHTS_RESIDUAL,
+      manifest: {
+        summaries: { files: [h0Bundle, h2Bundle, h4Bundle], complete: true },
+        raw: { files: [unprunedCompact], complete: true },
+        summaryFirst: true,
+      },
+    });
+    expect(clippedRes).not.toBeNull();
+    expect(srcUnpruned.log.files).toEqual([h0Bundle.key, h2Bundle.key, h4Bundle.key]);
+    expect(srcUnpruned.ranges.length).toBeGreaterThan(0);
+    // Exact total: h0 (bundled) + 2 rows (h1) + h2 (bundled) + 2 rows (h3) + h4 (bundled)
+    expect(dimTotal(clippedRes!.rollup, "proto")).toBe(h0Rows + h2Rows + h2Rows + 4);
+
+    // Day-level compacts (year=.../month=.../day=.../compact=...) spanning only partial/gap
+    // intervals must not bypass footer pruning via prefersWholeForWideProjection even above 6 MiB.
+    const sevenMiBDayCompact: ManifestFile = {
+      key: compactKey,
+      start: new Date(h0).toISOString(),
+      end: new Date(h4 + HOUR).toISOString(),
+      size: 7 * 1024 * 1024,
+      rows: 1000,
+    };
+    expect(prefersWholeForWideProjection(sevenMiBDayCompact, 25, { fromMs: h0 + HOUR, toMs: h4 })).toBe(false);
+    expect(
+      prefersWholeForWideProjection(sevenMiBDayCompact, 25, {
+        fromMs: h0,
+        toMs: h4 + HOUR,
+        intervals: [{ startMs: h1, endMs: h2 }, { startMs: h3, endMs: h4 }],
+      }),
+    ).toBe(false);
+  });
 });

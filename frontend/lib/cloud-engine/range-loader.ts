@@ -625,7 +625,34 @@ export async function ensureCloudRange(
             }
           }
         }
-        await Promise.all(unknown.map(async (file) => {
+        const EARLY_PROBE_BATCH = 16;
+        const earlyAbortOnBudget =
+          projection?.maxBytes !== undefined && !requiredAnyColumns && unknown.length > EARLY_PROBE_BATCH;
+        const probeOrder = earlyAbortOnBudget
+          ? [...unknown].sort((a, b) => (Date.parse(b.end) || 0) - (Date.parse(a.end) || 0))
+          : unknown;
+        let probedCount = 0;
+        let probedListedBytes = 0;
+        let runningProjectedBytes = residentPriorBytes;
+        let runningWireBytes = 0;
+        let earlyOverBudget = false;
+        const recordProbeBudget = (file: typeof unknown[number], projectedBytes: number, wireBytes: number) => {
+          probedCount += 1;
+          probedListedBytes += file.size;
+          runningProjectedBytes += projectedBytes;
+          runningWireBytes += wireBytes;
+          if (
+            earlyAbortOnBudget &&
+            !earlyOverBudget &&
+            probedCount >= EARLY_PROBE_BATCH &&
+            (runningProjectedBytes > byteLimit || runningWireBytes > byteLimit)
+          ) {
+            earlyOverBudget = true;
+            downloads.abort();
+          }
+        };
+        const probeFile = async (file: typeof unknown[number]) => {
+          if (earlyOverBudget) return;
           generation.assertCurrent();
           downloads.signal.throwIfAborted();
           const stored = await fileSource.readDerivedFile(file.key, file.scopedKey);
@@ -633,6 +660,7 @@ export async function ensureCloudRange(
           downloads.signal.throwIfAborted();
           if (stored) {
             persisted.set(file.scopedKey, stored);
+            recordProbeBudget(file, stored.byteLength, 0);
             return;
           }
           let whole: Awaited<ReturnType<typeof fetchWhole>> | undefined;
@@ -691,24 +719,79 @@ export async function ensureCloudRange(
           const plan = planForFile(file, footer, bfBitmask);
           if (plan.rowGroups.length === 0) {
             skippedKeys.add(file.scopedKey);
+            probedCount += 1;
             return;
           }
           if (plan.rowGroups.length < footer.metadata.row_groups.length) {
             file.scopedKey = JSON.stringify([
               ...file.identity, "projection", ...[...file.columns!].sort(), { rowGroups: plan.rowGroups },
             ]);
-            if (engine.getFileMeta(file.scopedKey)) return;
+            if (engine.getFileMeta(file.scopedKey)) {
+              probedCount += 1;
+              return;
+            }
             const prunedStored = await fileSource.readDerivedFile(file.key, file.scopedKey);
             generation.assertCurrent();
             downloads.signal.throwIfAborted();
             if (prunedStored) {
               persisted.set(file.scopedKey, prunedStored);
+              recordProbeBudget(file, prunedStored.byteLength, 0);
               return;
             }
           }
           if (whole) wholes.set(file.scopedKey, whole);
           plans.set(file.scopedKey, plan);
-        }));
+          const plannedRangeBytes = plan.ranges.reduce((sum, r) => sum + (r.end - r.start), 0);
+          const fileWireBytes = whole
+            ? (whole.cached ? 0 : file.size)
+            : (shouldFallbackToWhole(plan, file.size, plannedRangeBytes) ? file.size : plannedRangeBytes);
+          recordProbeBudget(file, plan.projectedBytes, fileWireBytes);
+        };
+        try {
+          if (earlyAbortOnBudget) {
+            // Probe the newest batch first so over-budget wide/long-window scans fail before queuing remaining files.
+            await Promise.all(probeOrder.slice(0, EARLY_PROBE_BATCH).map(probeFile));
+            if (!earlyOverBudget) {
+              await Promise.all(probeOrder.slice(EARLY_PROBE_BATCH).map(probeFile));
+            }
+          } else {
+            await Promise.all(probeOrder.map(probeFile));
+          }
+        } catch (err) {
+          if (earlyOverBudget && !signal.aborted) {
+            const remainingActive = files.filter((file) => !skippedKeys.has(file.scopedKey));
+            const totalActiveListedBytes = remainingActive.reduce((sum, file) => sum + file.size, 0);
+            const runningMeasured = Math.max(runningProjectedBytes, runningWireBytes);
+            const scaled = probedListedBytes > 0 && totalActiveListedBytes > probedListedBytes
+              ? Math.ceil(runningMeasured * (totalActiveListedBytes / probedListedBytes))
+              : runningMeasured;
+            const needed = Math.max(runningMeasured, scaled);
+            const ratio = probedListedBytes > 0 ? runningMeasured / probedListedBytes : 1;
+            const estBytes = (file: typeof files[number]) =>
+              plans.get(file.scopedKey)?.projectedBytes
+              ?? persisted.get(file.scopedKey)?.byteLength
+              ?? engine.getFileMeta(file.scopedKey)?.byteLength
+              ?? Math.max(1, Math.ceil(file.size * ratio));
+            throw overBudget(
+              { unit: "bytes", needed, limit: byteLimit },
+              packFileChunks(remainingActive, estBytes, fileLimit, byteLimit, listFrom, listTo),
+            );
+          }
+          throw err;
+        }
+        if (earlyOverBudget && !signal.aborted) {
+          const remainingActive = files.filter((file) => !skippedKeys.has(file.scopedKey));
+          const needed = Math.max(runningProjectedBytes, runningWireBytes);
+          const estBytes = (file: typeof files[number]) =>
+            plans.get(file.scopedKey)?.projectedBytes
+            ?? persisted.get(file.scopedKey)?.byteLength
+            ?? engine.getFileMeta(file.scopedKey)?.byteLength
+            ?? file.size;
+          throw overBudget(
+            { unit: "bytes", needed, limit: byteLimit },
+            packFileChunks(remainingActive, estBytes, fileLimit, byteLimit, listFrom, listTo),
+          );
+        }
         generation.assertCurrent();
         signal.throwIfAborted();
         if (requiredAnyColumns) {

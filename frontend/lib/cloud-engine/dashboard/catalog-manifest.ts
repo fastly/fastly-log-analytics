@@ -375,11 +375,19 @@ export function accountManifestPage(
 function overlaps(file: ManifestFile, from: string, to: string): boolean {
   const start = Date.parse(file.start);
   const end = Date.parse(file.end);
-  return (
-    !Number.isFinite(start) ||
-    !Number.isFinite(end) ||
-    (end > Date.parse(from) && start < Date.parse(to))
-  );
+  const fromMs = Date.parse(from);
+  const toMs = Date.parse(to);
+  if (!Number.isFinite(start) || !Number.isFinite(end)) return true;
+  if (!(end > fromMs && start < toMs)) return false;
+  if (
+    Number.isFinite(fromMs) &&
+    Number.isFinite(toMs) &&
+    Array.isArray(file.row_group_spans) &&
+    file.row_group_spans.length > 0
+  ) {
+    return file.row_group_spans.some(([lo, hi]) => hi >= fromMs && lo < toMs);
+  }
+  return true;
 }
 
 async function delta(

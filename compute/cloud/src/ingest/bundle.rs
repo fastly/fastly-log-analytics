@@ -4911,6 +4911,16 @@ pub fn bundle_datasets<R: Runtime>(
             || v.get("next_hour")
                 .and_then(|x| x.as_i64())
                 .is_some_and(|h| h + HOUR_S + CLOSE_SLACK_S <= now_s)
+            || {
+                let nh = v.get("next_hour").and_then(|x| x.as_i64()).unwrap_or(0);
+                v.get("dirty")
+                    .and_then(|x| x.as_array())
+                    .is_some_and(|days| {
+                        days.iter()
+                            .filter_map(|d| d.as_i64())
+                            .any(|d| d + DAY_S <= nh)
+                    })
+            }
     };
     for (idx, &(_, _, kind)) in order.iter().enumerate() {
         let lead = !led_taken;
@@ -5301,7 +5311,7 @@ fn run<R: Runtime, A: Fold>(
             state.revisit = None;
             state.revisited_at = now;
         }
-        for day in state.dirty.clone() {
+        for day in state.dirty.iter().copied().rev().collect::<Vec<_>>() {
             if day + DAY_S > next {
                 continue;
             }
@@ -5352,8 +5362,12 @@ fn run<R: Runtime, A: Fold>(
     state
         .open_inventories
         .retain(|h, _| *h >= next && *h <= now + HOUR_S);
-    state.days.retain(|d, _| *d >= keep_from);
-    state.catalog_hours.retain(|h, _| *h >= keep_from);
+    state
+        .days
+        .retain(|d, _| *d >= keep_from || dirty.contains(d));
+    state
+        .catalog_hours
+        .retain(|h, _| *h >= keep_from || dirty.contains(&(h.div_euclid(DAY_S) * DAY_S)));
     let report = &ctx.report;
     if lead
         && (state != original

@@ -1,8 +1,8 @@
 use super::{
     admitted, already_sent,
     bundles::{self, COVERAGE_LIMIT},
-    day_start, file_bounds, file_hour, head, validate_day, Block, Day, Head, Prefetched, Reference,
-    MANIFEST_LIMIT, VERSION,
+    day_start, decode_i64_le_hex, file_bounds, file_hour, head, is_day_compact, validate_day,
+    Block, Day, Head, Prefetched, Reference, MANIFEST_LIMIT, VERSION,
 };
 use crate::{
     ingest::{
@@ -97,6 +97,40 @@ fn bounds(file: &Output) -> Option<(i64, i64)> {
     file_bounds(&file.key)
 }
 
+fn column_ms_bounds(
+    group: &crate::ingest::file_metadata::RowGroup,
+    name: &str,
+) -> Option<(i64, i64)> {
+    let col = group.columns.iter().find(|c| c.name == name)?;
+    if col.physical_type != "INT64" || col.nulls == Some(group.rows) {
+        return None;
+    }
+    let lo = col.min.as_deref().and_then(decode_i64_le_hex)?;
+    let hi = col.max.as_deref().and_then(decode_i64_le_hex)?;
+    (lo <= hi).then_some((lo, hi))
+}
+
+fn day_compact_row_group_spans_ms(file: &Output) -> Option<Vec<(i64, i64)>> {
+    if !is_day_compact(&file.key) {
+        return None;
+    }
+    let meta = file.metadata.as_ref()?;
+    if meta.row_groups.is_empty() {
+        return None;
+    }
+    let mut spans = Vec::with_capacity(meta.row_groups.len());
+    for group in &meta.row_groups {
+        if group.rows == 0 {
+            continue;
+        }
+        let span = column_ms_bounds(group, "ts_ms").or_else(|| {
+            column_ms_bounds(group, "timestamp").map(|(lo, hi)| (lo, hi.saturating_add(999)))
+        })?;
+        spans.push(span);
+    }
+    (!spans.is_empty()).then_some(spans)
+}
+
 pub fn entry(file: &Output, generation: u64) -> Value {
     let (start, end) = bounds(file).unwrap_or((i64::MIN / 1000, i64::MAX / 1000));
     let mut value = json!({
@@ -108,6 +142,9 @@ pub fn entry(file: &Output, generation: u64) -> Value {
     if let Some(name) = crate::telemetry::compact::parse_compact_name(&file.key) {
         value["sources"] = name.sources.into();
         value["span"] = json!([rfc3339(name.a as i64), rfc3339(name.b as i64)]);
+    }
+    if let Some(spans) = day_compact_row_group_spans_ms(file) {
+        value["row_group_spans"] = json!(spans);
     }
     if file
         .key
@@ -447,11 +484,18 @@ fn enter_day(
     };
     state.day_bundle_ready = false;
     state.day_bundle_listed = false;
+    let from_ms = from.saturating_mul(1000);
+    let to_ms = to.saturating_mul(1000);
     state.day_compacts = if !state.summary {
         index
             .day_compacts
             .into_iter()
-            .filter(|file| bounds(file).is_none_or(|(a, b)| a < to && b > from))
+            .filter(|file| {
+                bounds(file).is_none_or(|(a, b)| a < to && b > from)
+                    && day_compact_row_group_spans_ms(file).is_none_or(|spans| {
+                        spans.iter().any(|&(lo, hi)| hi >= from_ms && lo < to_ms)
+                    })
+            })
             .collect()
     } else {
         Vec::new()
@@ -2766,5 +2810,188 @@ mod tests {
             .map(|f| f["key"].as_str().unwrap().to_owned())
             .collect();
         assert_eq!(got_summaries, want_summaries);
+    }
+
+    #[test]
+    fn enter_day_and_entry_prune_bridging_day_compact_via_ts_ms_row_group_spans() {
+        use crate::ingest::file_metadata::{Column, Metadata, RowGroup};
+
+        let svc = test_service();
+        let day = day_start(BASE);
+        let h6 = day + 6 * 3600;
+        let h14 = day + 14 * 3600;
+        let mut objects = BTreeMap::new();
+        let mut hours = BTreeMap::new();
+        let mut summary_counts = BTreeMap::new();
+        let mut empty_raw_hours = BTreeSet::new();
+        let mut hour_bundles = BTreeMap::new();
+
+        for h in [6i64, 14] {
+            let hour = day + h * 3600;
+            let hb_key = format!(
+                "processed/summary_bundle/request/{}hour_bundle={h:02}-c1-n10-h{:016x}.parquet",
+                crate::ingest::day_dir(day),
+                h + 1
+            );
+            let cov = bundles::Coverage {
+                file: Output {
+                    key: hb_key.clone(),
+                    rows: 10,
+                    bytes: 1024,
+                    ..Default::default()
+                },
+                start: hour,
+                end: hour + 3600,
+                windows: BTreeSet::new(),
+                hours: BTreeMap::new(),
+                built_generation: 1,
+            };
+            let cov_key = format!("processed/_catalog/hb-{h:02}.json");
+            objects.insert(cov_key.clone(), serde_json::to_vec(&cov).unwrap());
+            hour_bundles.insert(
+                hour,
+                Reference {
+                    key: cov_key,
+                    generation: 1,
+                },
+            );
+            let blk_key = format!("processed/_catalog/blk-skip-{h:02}.json");
+            let blk = Block {
+                version: VERSION,
+                service_id: svc.service_id.clone(),
+                generation: 1,
+                hour,
+                previous: None,
+                files: Vec::new(),
+                summaries: Vec::new(),
+                replaces: Vec::new(),
+                committed_at: BTreeMap::new(),
+            };
+            objects.insert(blk_key.clone(), serde_json::to_vec(&blk).unwrap());
+            hours.insert(
+                hour,
+                Reference {
+                    key: blk_key,
+                    generation: 1,
+                },
+            );
+            summary_counts.insert(hour, 1);
+            empty_raw_hours.insert(hour);
+        }
+
+        let encode_ms = |ms: i64| hex::encode(ms.to_le_bytes());
+        let rg0_lo = (h6 + 36 * 60) * 1000;
+        let rg0_hi = (h6 + 59 * 60) * 1000;
+        let rg1_lo = h14 * 1000;
+        let rg1_hi = (h14 + 39 * 60) * 1000;
+        let compact_key = format!(
+            "processed/request/{}compact={}-{}-c2-n20-0000000000000002.parquet",
+            crate::ingest::day_dir(day),
+            h6 + 36 * 60,
+            h14 + 40 * 60,
+        );
+        let day_compact = Output {
+            key: compact_key.clone(),
+            rows: 20,
+            bytes: 4096,
+            metadata: Some(Metadata {
+                columns_complete: false,
+                row_groups: vec![
+                    RowGroup {
+                        rows: 10,
+                        columns: vec![Column {
+                            name: "ts_ms".into(),
+                            offset: 4,
+                            length: 100,
+                            nulls: Some(0),
+                            min: Some(encode_ms(rg0_lo)),
+                            max: Some(encode_ms(rg0_hi)),
+                            physical_type: "INT64".into(),
+                        }],
+                    },
+                    RowGroup {
+                        rows: 10,
+                        columns: vec![
+                            Column {
+                                name: "ts_ms".into(),
+                                offset: 200,
+                                length: 100,
+                                nulls: Some(10),
+                                min: None,
+                                max: None,
+                                physical_type: "INT64".into(),
+                            },
+                            Column {
+                                name: "timestamp".into(),
+                                offset: 300,
+                                length: 100,
+                                nulls: Some(0),
+                                min: Some(encode_ms(rg1_lo)),
+                                max: Some(encode_ms(rg1_hi)),
+                                physical_type: "INT64".into(),
+                            },
+                        ],
+                    },
+                ],
+            }),
+            ..Default::default()
+        };
+        let day_index = Day {
+            version: VERSION,
+            service_id: Some(svc.service_id.clone()),
+            hours,
+            summary_counts,
+            day_compacts: vec![day_compact],
+            empty_raw_hours,
+            ..Default::default()
+        };
+        let day_key = "processed/_catalog/day-bridging-compact.json".to_owned();
+        objects.insert(day_key.clone(), serde_json::to_vec(&day_index).unwrap());
+        let head = Head {
+            version: VERSION,
+            generation: 1,
+            days: BTreeMap::from([(day, day_key)]),
+            hour_bundles,
+            recent: vec![super::super::Event {
+                cursor: "1".into(),
+                generation: 1,
+                committed_at: None,
+                manifest: None,
+            }],
+            ..Default::default()
+        };
+        let rt = MockRt {
+            now: (day + 16 * 3600) as u64,
+            kv: RefCell::new(BTreeMap::from([(
+                WATERMARK_KEY.into(),
+                json!({ "catalog": head }),
+            )])),
+            objects: RefCell::new(objects),
+        };
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+
+        // Empty-gap query [07:00Z, 14:00Z) must skip the bridging day compact completely.
+        let gap = page(&store, day + 7 * 3600, day + 14 * 3600, false, true, None).unwrap();
+        assert!(
+            gap.files.is_empty(),
+            "expected gap to skip bridging compact, got {:?}",
+            gap.files
+        );
+
+        // Overlapping query [07:00Z, 15:00Z) keeps the compact and exposes row_group_spans.
+        let hit = page(&store, day + 7 * 3600, day + 15 * 3600, false, true, None).unwrap();
+        assert_eq!(hit.files.len(), 1);
+        assert_eq!(hit.files[0]["key"], json!(compact_key));
+        assert_eq!(
+            hit.files[0]["row_group_spans"],
+            json!([[rg0_lo, rg0_hi], [rg1_lo, rg1_hi + 999]])
+        );
     }
 }

@@ -246,6 +246,43 @@ export function timestampRowGroupFilter(
   };
 }
 
+function statTimestampMs(value: unknown): number | null {
+  if (value instanceof Date) {
+    const ms = value.getTime();
+    return Number.isFinite(ms) ? ms : null;
+  }
+  if (typeof value === "bigint") {
+    const ms = Number(value);
+    return Number.isFinite(ms) ? ms : null;
+  }
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  return null;
+}
+
+/**
+ * Whether a row group may hold rows intersecting any `[startMs, endMs)` interval:
+ * uses `ts_ms` statistics first and falls back to `timestamp` statistics.
+ * Groups without valid statistics are kept.
+ */
+export function timestampIntervalsRowGroupFilter(
+  metadata: FileMetaData,
+  intervals: readonly { startMs: number; endMs: number }[],
+): (rowGroup: number) => boolean {
+  if (intervals.length === 0) return () => false;
+  const columnIndex = buildColumnIndex(metadata);
+  return (rowGroup) => {
+    const group = metadata.row_groups[rowGroup];
+    for (const col of ["ts_ms", "timestamp"] as const) {
+      const stats = findRowGroupColumn(group, columnIndex, col)?.meta_data?.statistics;
+      const minMs = statTimestampMs(stats?.min_value);
+      const maxMs = statTimestampMs(stats?.max_value);
+      if (minMs === null || maxMs === null) continue;
+      return intervals.some((iv) => maxMs >= iv.startMs && minMs < iv.endMs);
+    }
+    return true;
+  };
+}
+
 const toNonNegativeCount = (value: number | bigint | undefined): number | null => {
   if (typeof value === "bigint") return value >= BigInt(0) ? Number(value) : null;
   if (typeof value === "number" && Number.isFinite(value) && value >= 0) return value;

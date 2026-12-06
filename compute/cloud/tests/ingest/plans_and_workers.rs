@@ -2296,6 +2296,177 @@ mod summary_bundles {
             .any(|k| k.contains("hour_bundle=08-c3-")));
     }
 
+    #[test]
+    fn dirty_day_older_than_keep_from_preserves_catalog_hours_and_builds_newest_dirty_first() {
+        let day0 = BASE - 8 * HOUR; // 2027-01-15T00:00:00Z
+        let d_old = day0;
+        let d_new = day0 + 4 * DAY; // 2027-01-19T00:00:00Z
+        let fake = Fake::new(d_old + 12 * HOUR);
+        watermark(&fake, d_old + 12 * HOUR);
+        for h in 0..4 {
+            window(&fake, d_old + h * HOUR, 0, 2);
+        }
+        fake.kv.borrow_mut().insert(
+            bundle::STATE_KEY.into(),
+            (
+                1,
+                json!({
+                    "next_hour": d_old,
+                    "hours": {},
+                    "days": {},
+                    "dirty": [],
+                    "revisit": null,
+                    "revisited_at": d_old + 12 * HOUR,
+                    "retire": {},
+                }),
+            ),
+        );
+        settle(&fake);
+
+        fake.now.set((d_new + 4 * HOUR) as u64);
+        watermark(&fake, d_new + 4 * HOUR);
+        for h in 0..2 {
+            window(&fake, d_new + h * HOUR, 0, 2);
+        }
+        {
+            let mut kv = fake.kv.borrow_mut();
+            let (gen, mut st) = kv.get(bundle::STATE_KEY).unwrap().clone();
+            st["next_hour"] = json!(d_new);
+            st["revisited_at"] = json!(d_new + 4 * HOUR);
+            st["dirty"] = json!([]);
+            kv.insert(bundle::STATE_KEY.into(), (gen + 1, st));
+        }
+        settle(&fake);
+        assert_eq!(of(&fake, "hour_bundle=").len(), 6);
+
+        let now = day0 + 6 * DAY + 3 * HOUR;
+        fake.now.set(now as u64);
+        watermark(&fake, now);
+        {
+            let mut kv = fake.kv.borrow_mut();
+            let (gen, mut st) = kv.get(bundle::STATE_KEY).unwrap().clone();
+            st["next_hour"] = json!(day0 + 6 * DAY);
+            st["revisited_at"] = json!(now);
+            st["dirty"] = json!([d_old, d_new]);
+            st["hours"] = json!({});
+            st["days"] = json!({});
+            st["catalog_hours"] = json!({});
+            kv.insert(bundle::STATE_KEY.into(), (gen + 1, st));
+        }
+
+        // 1. Newest closed dirty day (d_new) builds before older dirty day (d_old).
+        let _ = run(&fake);
+        let pub_or_day = of(&fake, "day_bundle=");
+        let state_after_first = fake.kv.borrow()[bundle::STATE_KEY].1.clone();
+        let pub_key = state_after_first["publication"]["file"]["key"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            pub_or_day.iter().any(|k| k.contains("day=19/")) || pub_key.contains("day=19/"),
+            "expected newest dirty day (2027-01-19) first, got days={pub_or_day:?} pub={pub_key}"
+        );
+
+        settle_until(&fake, |f| !of(f, "day_bundle=").is_empty());
+        assert_eq!(of(&fake, "day_bundle=").len(), 1);
+        assert!(of(&fake, "day_bundle=")[0].contains("day=19/"));
+
+        // 2. Now only d_old (< keep_from = day0 + 3*DAY) remains dirty with 4 catalog hours.
+        // Force Step::Pending after loading a subset of catalog_hours (reserve = BUDGET - 5).
+        fake.new_request();
+        let partial_rep =
+            bundle::summary_bundle(&store(&fake, &service()), "ck", BUDGET - 5).unwrap();
+        assert!(partial_rep.more_pending);
+        let state_mid = fake.kv.borrow()[bundle::STATE_KEY].1.clone();
+        assert!(
+            !state_mid["catalog_hours"]
+                .as_object()
+                .is_none_or(Map::is_empty),
+            "dirty day < keep_from must retain loaded catalog_hours across executions: {state_mid}"
+        );
+
+        // 3. Tight call budget still finishes loading catalog_hours incrementally and builds d_old.
+        let mut built_old = false;
+        for _ in 0..20 {
+            fake.new_request();
+            let rep = bundle::summary_bundle(&store(&fake, &service()), "ck", BUDGET - 12).unwrap();
+            if of(&fake, "day_bundle=")
+                .iter()
+                .any(|k| k.contains("day=15/"))
+            {
+                built_old = true;
+                break;
+            }
+            if !rep.more_pending {
+                break;
+            }
+        }
+        assert!(
+            built_old,
+            "d_old day_bundle must finish instead of livelocking"
+        );
+        fake.new_request();
+        let finish = bundle::summary_bundle(&store(&fake, &service()), "ck", BUDGET - 12).unwrap();
+        assert!(
+            !finish.more_pending,
+            "d_old must finish publishing without looping: {finish:?}"
+        );
+        assert_eq!(
+            fake.kv.borrow()[bundle::STATE_KEY].1["dirty"],
+            json!([]),
+            "dirty day < keep_from must clear from dirty after publishing instead of rebuilding"
+        );
+        assert_eq!(of(&fake, "day_bundle=").len(), 2);
+    }
+
+    fn settle_until(fake: &Fake, pred: impl Fn(&Fake) -> bool) {
+        for _ in 0..10 {
+            if pred(fake) {
+                return;
+            }
+            if !run(fake).more_pending {
+                break;
+            }
+        }
+        assert!(pred(fake));
+    }
+
+    #[test]
+    fn dirty_day_marks_unvisited_pending_work_in_bundle_datasets() {
+        let day0 = BASE - 8 * HOUR;
+        let now = day0 + 6 * DAY + 3 * HOUR;
+        let fake = Fake::new(now);
+        watermark(&fake, now);
+        fake.new_request();
+        let _ = bundle::bundle_datasets(&store(&fake, &service()), "ck", 1, 10).unwrap();
+        {
+            let mut kv = fake.kv.borrow_mut();
+            let patch = |kv: &mut BTreeMap<String, (u64, Value)>,
+                         key: &str,
+                         led: i64,
+                         next_hour: i64,
+                         dirty: Value| {
+                let (gen, mut st) = kv.get(key).unwrap().clone();
+                st["led"] = json!(led);
+                st["next_hour"] = json!(next_hour);
+                st["revisited_at"] = json!(now);
+                st["dirty"] = dirty;
+                kv.insert(key.into(), (gen + 1, st));
+            };
+            patch(&mut kv, bundle::CMCD_STATE_KEY, now - 100, now, json!([]));
+            patch(&mut kv, bundle::STATE_KEY, now - 10, now, json!([day0]));
+            patch(&mut kv, bundle::RUM_STATE_KEY, now - 5, now, json!([]));
+        }
+        fake.new_request();
+        fake.calls.set(BUDGET - 14);
+        let reports = bundle::bundle_datasets(&store(&fake, &service()), "ck", 1, 10).unwrap();
+        assert!(reports.cmcd_first);
+        let cmcd_rep = reports.cmcd.unwrap().unwrap();
+        assert!(
+            cmcd_rep.more_pending,
+            "pending closed dirty day on request dataset must force rotation (more_pending): {cmcd_rep:?}"
+        );
+    }
+
     const CMCD_WINDOWS: &str = "processed/request/cmcd_summary/";
     const CMCD_BUNDLES: &str = "processed/summary_bundle/cmcd_summary/";
 

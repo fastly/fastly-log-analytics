@@ -1344,6 +1344,8 @@ export type RollupPlan = {
   files: SummaryUse[];
   /** Raw files no summary answers, read whole and clipped to the range (with `residualBytes`). */
   residual?: ManifestFile[];
+  /** Per-residual-file uncovered intervals when planning around complete bundles. */
+  residualWindows?: ReadonlyMap<string, readonly TimeInterval[]>;
   /** Start of the earliest raw window the summaries (and residual) answer. */
   dataFromMs: number;
   /** End of the newest raw window the summaries (and residual) answer; newer data is omitted. */
@@ -1449,7 +1451,8 @@ function planSummaryFirstRollup(
     return planRollup(rawFiles, summaryFiles, fromMs, toMs, options);
   }
   const files: SummaryUse[] = bundles.map((file) => ({ file, covers: [file] }));
-  const residual: ManifestFile[] = [];
+  const residualByKey = new Map<string, ManifestFile>();
+  const windowsByKey = new Map<string, TimeInterval[]>();
   let residualBytesUsed = 0;
   let dataFromMs = Math.min(...bundles.map((f) => Date.parse(f.start)));
   let dataThroughMs = Math.max(...bundles.map((f) => Date.parse(f.end)));
@@ -1473,8 +1476,22 @@ function planSummaryFirstRollup(
     files.push(...subPlan.files);
     if (subPlan.residual?.length) {
       for (const rf of subPlan.residual) {
-        residual.push(rf);
-        residualBytesUsed += rf.size >= 0 ? rf.size : Infinity;
+        if (!residualByKey.has(rf.key)) {
+          residualByKey.set(rf.key, rf);
+          residualBytesUsed += rf.size >= 0 ? rf.size : Infinity;
+        }
+        const rfStart = Date.parse(rf.start);
+        const rfEnd = Date.parse(rf.end);
+        const startMs = Number.isFinite(rfStart) ? Math.max(iv.startMs, rfStart) : iv.startMs;
+        const endMs = Number.isFinite(rfEnd) ? Math.min(iv.endMs, rfEnd) : iv.endMs;
+        if (endMs > startMs) {
+          let list = windowsByKey.get(rf.key);
+          if (!list) {
+            list = [];
+            windowsByKey.set(rf.key, list);
+          }
+          list.push({ startMs, endMs });
+        }
       }
       if (options.residualBytes !== undefined && residualBytesUsed > options.residualBytes) {
         return null;
@@ -1484,9 +1501,17 @@ function planSummaryFirstRollup(
     dataThroughMs = Math.max(dataThroughMs, subPlan.dataThroughMs);
   }
 
+  const residual = [...residualByKey.values()];
+  const residualWindows = new Map<string, readonly TimeInterval[]>();
+  for (const [key, list] of windowsByKey) {
+    const merged = mergeTimeIntervals(list);
+    if (merged.length > 0) residualWindows.set(key, merged);
+  }
+
   return {
     files,
     ...(residual.length ? { residual } : {}),
+    ...(residualWindows.size ? { residualWindows } : {}),
     dataFromMs,
     dataThroughMs,
   };
@@ -2458,7 +2483,12 @@ async function runRollup(
       ? planSummaryFirstRollup(raw.files, availableSummaries, fromMs, toMs, planOptions)
       : planRollup(raw.files, availableSummaries, fromMs, toMs, planOptions);
     if (!plan) return null;
-    const mergedKey = `${source.cacheScope ?? "default"}|${spec?.id ?? "whole"}|${residual?.id ?? ""}|${plan.dataFromMs}|${plan.dataThroughMs}|${plan.files.map((use) => use.file.key).join(",")}|${(plan.residual ?? []).map((f) => f.key).join(",")}`;
+    const residualWinKey = plan.residualWindows
+      ? [...plan.residualWindows]
+          .map(([k, ivs]) => `${k}@${ivs.map((iv) => `${iv.startMs}-${iv.endMs}`).join("+")}`)
+          .join(";")
+      : "";
+    const mergedKey = `${source.cacheScope ?? "default"}|${spec?.id ?? "whole"}|${residual?.id ?? ""}|${plan.dataFromMs}|${plan.dataThroughMs}|${plan.files.map((use) => use.file.key).join(",")}|${(plan.residual ?? []).map((f) => f.key).join(",")}|${residualWinKey}`;
     const cachedMerged = mergedResults.get(mergedKey);
     if (cachedMerged) {
       mergedResults.delete(mergedKey);
@@ -2493,7 +2523,7 @@ async function runRollup(
     const execute = async (): Promise<RollupResult | null> => {
       const residualPromise =
         residual && plan.residual?.length
-          ? readResidual(source, residual, plan.residual, fromMs, toMs, sharedSignal, assertSharedActive).then(
+          ? readResidual(source, residual, plan.residual, fromMs, toMs, sharedSignal, assertSharedActive, plan.residualWindows).then(
               (value) => ({ ok: true as const, value }),
               (error: unknown) => ({ ok: false as const, error }),
             )
@@ -2610,39 +2640,69 @@ async function readResidual(
   toMs: number,
   signal: AbortSignal,
   assertActive: () => void,
+  residualWindows?: ReadonlyMap<string, readonly TimeInterval[]>,
 ): Promise<Rollup> {
-  const project = source.fetchRange
+  const wholeProject = !residualWindows && source.fetchRange
     ? projectedReader(source, residual.columns, signal, { fromMs, toMs })
     : null;
-  const into = residual.accumulate(fromMs, toMs);
+  const wholeInto = residualWindows ? null : residual.accumulate(fromMs, toMs);
+  const accumulators = residualWindows
+    ? new Map<string, ReturnType<RollupResidual["accumulate"]>>()
+    : null;
   let added = Promise.resolve();
   let next = 0;
   const worker = async () => {
     while (next < files.length) {
       const file = files[next++];
       assertActive();
-      const bytes = project && file.size > 0
-        ? (await (await project(file)).read()).bytes
-        : (
-            await fetchLanes.run(
-              rawLaneForBytes(file.size),
-              () => {
-                assertActive();
-                const lane = rawLaneForBytes(file.size);
-                return source.fetchFile(
-                  file.key,
-                  signal,
-                  lane === "large" ? { priority: "low" } : undefined,
-                );
-              },
-              signal,
-            )
-          ).bytes;
+      const intervals = residualWindows
+        ? (residualWindows.get(file.key) ?? [{ startMs: fromMs, endMs: toMs }])
+        : [{ startMs: fromMs, endMs: toMs }];
+      if (intervals.length === 0) continue;
+      let bytes: ArrayBuffer;
+      if (source.fetchRange && file.size > 0) {
+        const project = wholeProject ?? projectedReader(source, residual.columns, signal, {
+          fromMs: intervals[0].startMs,
+          toMs: intervals[intervals.length - 1].endMs,
+          intervals,
+        });
+        const projected = await project(file);
+        if (projected.empty) continue;
+        bytes = (await projected.read()).bytes;
+      } else {
+        bytes = (
+          await fetchLanes.run(
+            rawLaneForBytes(file.size),
+            () => {
+              assertActive();
+              const lane = rawLaneForBytes(file.size);
+              return source.fetchFile(
+                file.key,
+                signal,
+                lane === "large" ? { priority: "low" } : undefined,
+              );
+            },
+            signal,
+          )
+        ).bytes;
+      }
       assertActive();
       // Decoding one file at a time bounds the decoded columns held at once.
-      const add = added.then(() => {
+      const add = added.then(async () => {
         assertActive();
-        return into.add(bytes);
+        if (wholeInto) {
+          await wholeInto.add(bytes);
+          return;
+        }
+        for (const iv of intervals) {
+          const ivKey = `${iv.startMs}:${iv.endMs}`;
+          let acc = accumulators!.get(ivKey);
+          if (!acc) {
+            acc = residual.accumulate(iv.startMs, iv.endMs);
+            accumulators!.set(ivKey, acc);
+          }
+          await acc.add(bytes);
+        }
       });
       added = add;
       await add;
@@ -2656,5 +2716,8 @@ async function readResidual(
     ),
   );
   assertActive();
-  return into.finish();
+  if (wholeInto) return wholeInto.finish();
+  if (accumulators!.size === 0) return residual.accumulate(fromMs, toMs).finish();
+  const built = [...accumulators!.values()].map((acc) => acc.finish());
+  return built.length === 1 ? built[0] : mergeRollups(built, residual.keys);
 }

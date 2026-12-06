@@ -6,8 +6,8 @@ import type { DashboardFilter } from "./filters";
 import type { ManifestFile } from "./manifest";
 import {
   assembleProjectedParquet, fetchProjectedRanges, parquetQuerySchema, planParquetProjection, projectedSchema,
-  readParquetFooter, readsWholeFirst, readWholeParquetFooter, shouldFallbackToWhole, timestampRowGroupFilter,
-  wholeReadLimits,
+  readParquetFooter, readsWholeFirst, readWholeParquetFooter, shouldFallbackToWhole,
+  timestampIntervalsRowGroupFilter, timestampRowGroupFilter, wholeReadLimits,
   type ParquetFooter, type ParquetProjection, type ParquetQuerySchema,
 } from "./parquet-projection";
 import type { BrowserFileSource } from "./sources";
@@ -56,15 +56,40 @@ export function effectiveProjectedColumnCount(columns: Iterable<string>): number
   return canonical.size;
 }
 
+export type ProjectionWindow = {
+  fromMs: number;
+  toMs: number;
+  intervals?: readonly { startMs: number; endMs: number }[];
+};
+
+const DAY_COMPACT_KEY_RE = /(?:^|\/)year=\d+\/month=\d+\/day=\d+\/compact=/;
+
+function isPartialDayCompactWindow(
+  file: { key?: string; start: string; end: string },
+  window?: ProjectionWindow,
+): boolean {
+  if (!window || !file.key || !DAY_COMPACT_KEY_RE.test(file.key)) return false;
+  const startMs = Date.parse(file.start);
+  const endMs = Date.parse(file.end);
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) return false;
+  return Boolean(
+    (window.intervals && window.intervals.length > 1) ||
+    window.fromMs > startMs ||
+    window.toMs < endMs,
+  );
+}
+
 /**
  * Wide projections (dashboard cards, security residual) covering most of a multi-row-group
  * compact's span coalesce past `shouldFallbackToWhole` anyway. Fetching whole-first skips
  * the 1–2 serial footer probes and shares one `fetchFile` across concurrent callers.
+ * Multi-hour day-level compacts queried on partial windows/gaps must probe footers first
+ * so unbundled gaps don't download whole files covering bundled hours.
  */
 export function prefersWholeForWideProjection(
-  file: Pick<ManifestFile, "size" | "start" | "end">,
+  file: Pick<ManifestFile, "size" | "start" | "end"> & { key?: string },
   columnCount: number,
-  window?: { fromMs: number; toMs: number },
+  window?: ProjectionWindow,
 ): boolean {
   if (wholeReadLimits.closedHourUpToBytes <= 0) return false;
   if (columnCount < WIDE_PROJECTION_MIN_COLUMNS) return false;
@@ -73,9 +98,19 @@ export function prefersWholeForWideProjection(
     return false;
   }
   if (!window) return true;
+  if (isPartialDayCompactWindow(file, window)) return false;
   const startMs = Date.parse(file.start);
   const endMs = Date.parse(file.end);
   if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) return false;
+  if (window.intervals && window.intervals.length > 0) {
+    let overlapMs = 0;
+    for (const iv of window.intervals) {
+      const s = Math.max(startMs, iv.startMs);
+      const e = Math.min(endMs, iv.endMs);
+      if (e > s) overlapMs += e - s;
+    }
+    return overlapMs / (endMs - startMs) >= WIDE_PROJECTION_MIN_OVERLAP;
+  }
   const overlapStart = Math.max(startMs, window.fromMs);
   const overlapEnd = Math.min(endMs, window.toMs);
   if (overlapEnd <= overlapStart) return false;
@@ -122,6 +157,8 @@ export type ProjectionSource = Pick<FileSource, "cacheScope" | "fetchRange"> &
 export type ProjectedRead = {
   /** Upper bound of the bytes `read` holds. */
   bytes: number;
+  /** True when the footer proves zero row groups overlap the requested window/intervals. */
+  empty?: boolean;
   /** `schema`, when the footer settles it, saves the reader describing the file. */
   read(): Promise<{ bytes: ArrayBuffer; cached: boolean; downloaded: number; schema?: ParquetQuerySchema | null }>;
 };
@@ -137,7 +174,7 @@ export function projectedReader(
   source: ProjectionSource,
   columns: readonly string[],
   signal?: AbortSignal,
-  window?: { fromMs: number; toMs: number },
+  window?: ProjectionWindow,
 ): (file: ManifestFile) => Promise<ProjectedRead> {
   const fetchFrom = source.fetchRange;
   if (!fetchFrom) throw new Error("Projected Cloud reads need a range-capable file source");
@@ -173,15 +210,22 @@ export function projectedReader(
     if (stored) {
       return { bytes: stored.byteLength, read: async () => ({ bytes: await stored.bytes(), cached: true, downloaded: 0 }) };
     }
-    const plan = (footer: ParquetFooter) => planParquetProjection(footer, wanted, window
-      ? timestampRowGroupFilter(footer.metadata, window.fromMs, window.toMs) : undefined);
+    const plan = (footer: ParquetFooter) => planParquetProjection(
+      footer,
+      wanted,
+      window?.intervals && window.intervals.length > 0
+        ? timestampIntervalsRowGroupFilter(footer.metadata, window.intervals)
+        : window
+          ? timestampRowGroupFilter(footer.metadata, window.fromMs, window.toMs)
+          : undefined,
+    );
     const schemaOf = (projection: ParquetProjection) => parquetQuerySchema(projectedSchema(projection));
     const keyOf = (footer: ParquetFooter, rowGroups: number[]) =>
       projectionKey(rowGroups.length < footer.metadata.row_groups.length ? rowGroups : undefined);
     const fetchFile = source.fetchFile;
     const wholeId = wholeFileIdentity(source.cacheScope, file);
     if (fetchFile && (
-      readsWholeFirst(file)
+      (readsWholeFirst(file) && !(file.size > wholeReadLimits.anyUpToBytes && isPartialDayCompactWindow(file, window)))
       || prefersWholeForWideProjection(file, effectiveColumnCount, window)
       || Boolean(await source.hasFile?.(file.key, { identity: wholeId }))
     )) {
@@ -233,6 +277,18 @@ export function projectedReader(
       void source.writeDerivedFile?.(file.key, footerKey, footer.tail.bytes, String(footer.tail.start));
     }
     const projection = plan(footer);
+    if (projection.rowGroups.length === 0) {
+      return {
+        bytes: 0,
+        empty: true,
+        read: async () => ({
+          bytes: new ArrayBuffer(0),
+          cached: true,
+          downloaded,
+          schema: schemaOf(projection),
+        }),
+      };
+    }
     const key = keyOf(footer, projection.rowGroups);
     const windowed = window ? await source.readDerivedFile?.(file.key, key) : null;
     if (windowed) {

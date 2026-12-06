@@ -2396,4 +2396,39 @@ describe("Cloud first-page analytical range loading", () => {
       projection: { columns: ["timestamp", "url"], maxFiles: 2 },
     })).rejects.toThrow(CloudBudgetError);
   });
+
+  it("aborts queued footer probes once early probed files already exceed projection maxBytes", async () => {
+    const sample = wideFile(0, 800);
+    const largeSize = 7 * 1024 * 1024;
+    const footerTailLen = sample.byteLength;
+    const files: ManifestFile[] = Array.from({ length: 48 }, (_, i) => ({
+      ...file,
+      key: `processed/request/open-large-${i}.parquet`,
+      start: new Date(Date.parse(from) + i * 60_000).toISOString(),
+      end: new Date(Date.parse(to) + 600_000 + i * 60_000).toISOString(),
+      size: largeSize,
+      rows: 800,
+    }));
+    vi.mocked(fetchManifest).mockResolvedValueOnce({ files, complete: true });
+    let footerProbes = 0;
+    source.fetchRange.mockImplementation(async (_entry: ManifestFile, start: number, end: number) => {
+      footerProbes++;
+      await new Promise((resolve) => setTimeout(resolve, 2));
+      const baseOffset = largeSize - footerTailLen;
+      const sliceStart = Math.max(0, start - baseOffset);
+      const sliceEnd = Math.min(footerTailLen, end - baseOffset);
+      const out = new Uint8Array(end - start);
+      const destOffset = Math.max(0, baseOffset - start);
+      out.set(new Uint8Array(sample.slice(sliceStart, sliceEnd)), destOffset);
+      return out.buffer;
+    });
+
+    const err = await ensureCloudRange(from, to, signal, ["request"], {
+      projection: { columns: ["timestamp", "ua", "status"], maxBytes: 128 * 1024 },
+    }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(CloudBudgetError);
+    expect((err as CloudBudgetError).detail).toMatchObject({ unit: "bytes", limit: 128 * 1024 });
+    expect((err as CloudBudgetError).detail!.needed).toBeGreaterThan(128 * 1024);
+    expect(footerProbes).toBeLessThanOrEqual(24);
+  });
 });
