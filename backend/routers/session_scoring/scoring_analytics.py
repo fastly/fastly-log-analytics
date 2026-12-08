@@ -12,6 +12,7 @@ import threading
 import time as _time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
 
@@ -169,7 +170,7 @@ def _enforce_scoring_service_scope(request: Request | None, service_id: str) -> 
 _ANALYTICS_TTL_SEC = 20.0
 _analytics_cache: _BoundedTTLCache = _BoundedTTLCache(maxsize=1000, ttl_seconds=_ANALYTICS_TTL_SEC)
 _analytics_cache_lock = threading.Lock()
-_inflight: dict[tuple, threading.Lock] = {}
+_inflight: dict[tuple, list[Any]] = {}
 
 
 def _finalize_cached(value, *, is_cached: bool) -> object:
@@ -186,7 +187,12 @@ def _cached(key: tuple, producer):
         entry = _analytics_cache.get(key)
         if entry and (_time.monotonic() - entry[0]) < _ANALYTICS_TTL_SEC:
             return _finalize_cached(entry[1], is_cached=True)
-        key_lock = _inflight.setdefault(key, threading.Lock())
+        slot = _inflight.get(key)
+        if slot is None:
+            slot = [threading.Lock(), 0]
+            _inflight[key] = slot
+        slot[1] += 1
+        key_lock = slot[0]
     with key_lock:
         try:
             with _analytics_cache_lock:
@@ -216,7 +222,9 @@ def _cached(key: tuple, producer):
             return _finalize_cached(stored, is_cached=False)
         finally:
             with _analytics_cache_lock:
-                _inflight.pop(key, None)
+                slot[1] -= 1
+                if slot[1] <= 0:
+                    _inflight.pop(key, None)
 
 
 def _bust_analytics_cache(service_id: str | None = None) -> None:

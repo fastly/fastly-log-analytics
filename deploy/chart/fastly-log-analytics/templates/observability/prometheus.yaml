@@ -104,7 +104,8 @@ spec:
           emptyDir:
             sizeLimit: 64Mi
           {{- else }}
-          emptyDir: {}
+          emptyDir:
+            sizeLimit: {{ .Values.global.privateObservability.prometheusStorage | default "10Gi" }}
           {{- end }}
 ---
 apiVersion: v1

@@ -288,9 +288,7 @@ pub fn normalize(url: &str) -> Route {
             if looks_like_id(&seg) {
                 canonical.push('*');
             } else {
-                for b in seg.as_bytes() {
-                    canonical.push(char::from(b.to_ascii_lowercase()));
-                }
+                canonical.push_str(&seg.to_ascii_lowercase());
             }
         }
     }
@@ -557,6 +555,9 @@ mod tests {
         let r3 = normalize("/a%2Fb");
         assert_eq!(r3.path, "/a/b");
         assert_eq!(r3.category, "other");
+
+        let r_utf8 = normalize("/products/caf%C3%A9");
+        assert_eq!(r_utf8.path, "/products/caf\u{00e9}");
     }
 
     #[test]

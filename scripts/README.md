@@ -10,13 +10,18 @@ from env vars or config, never hard-coded infra.
 | Script | Wired into |
 |---|---|
 | `generate_openapi.py` | backend + frontend `Dockerfile` (build step), `frontend` `gen:types`, the `regen-openapi` pre-push hook |
+| `generate_bot_source_catalog.py` | `make ci` (`--check`), syncs known bot catalog artifacts across backend/frontend/Rust |
+| `generate_catalog_artifacts.py` | `make ci` (`--check`), syncs `LOG_FIELD_CATALOG` targets across Rust/TS/SQL |
+| `generate_route_catalog.py` | `make ci` (`--check`), syncs `catalog_data/routes.json` targets |
 | `check_eslint_count.sh` | `make ci`, `ci.yml` — frontend ESLint ceiling ratchet (drive-to-zero) |
 | `check_no_console_otel.sh` | `make ci`, `ci.yml` — guards against `OTEL_EXPORTER=console` in deployed env (ADR-08) |
 | `check_no_handrolled_retry.sh` | `make ci`, `ci.yml` — enforces shared `backend.core.retry` helper over ad-hoc retry loops |
 | `check_no_inline_metric_coalesce.sh` | `make ci`, `ci.yml` — enforces canonical metric expression helpers over inline SQL `COALESCE` |
 | `check_no_raw_dateparse.sh` | `make ci`, `ci.yml` — enforces `backend.utils.date_utils.parse_iso_utc` over raw date parsing |
 | `check_no_raw_urllib.sh` | `make ci`, `ci.yml` — forbids raw `urllib.request` in favor of shared HTTP helpers |
+| `check_secret_values.py` | `make ci`, `ci.yml` — scans tracked files for credential exposures |
 | `check_security_regression_count.sh` | `make ci` + `ci.yml` — floor on security-regression test count |
+| `validate_deploy_config.sh` | `make deploy-validate`, `ci.yml` — validates Helm, Compose, and deploy configs |
 | `check_osv.py` | `make ci`, `ci.yml` — runs `osv-scanner`, derives severity, fails on threshold |
 | `perf_gate.sh` | `perf-nightly.yml`, `make` — compares `tests/perf/latest.json` against `baseline.json` |
 | `emit_perf_latest.py` | emits `tests/perf/latest.json` for the gate above (`--rows N` / `PERF_NUM_ROWS`) |
@@ -37,9 +42,9 @@ from env vars or config, never hard-coded infra.
 | `clickhouse_replay.py` | Replays quarantined or archived batches into High-Scale ClickHouse tables. |
 
 `restore_from_fos.py` is non-interactive by default and accepts credentials only
-through the environment. Set `FASTLY_API_KEY` (required), and optionally also
-`FOS_ACCESS_KEY_ID` (alias: `FOS_ACCESS_KEY`) and `FOS_SECRET_ACCESS_KEY`
-(alias: `FOS_SECRET_KEY`) when overriding bucket credentials, then pass only non-secret restore options:
+through the environment. Set `FASTLY_API_KEY` (required; the restore workflow mints
+a fresh bucket-scoped FOS access key via the Fastly API), then pass only non-secret
+restore options:
 
 ```bash
 uv run python scripts/restore_from_fos.py \

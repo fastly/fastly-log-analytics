@@ -30,7 +30,7 @@ This ADR generalises the grace-window pattern, names the secrets we expect to ro
 |---|---|---|---|
 | Fastly API key | Suspected leak; departing operator with access; never on a fixed schedule | Manual: regenerate in Fastly UI, update env, redeploy. New key takes over immediately. | None — Fastly API keys are independent; old + new can both be valid until old is revoked |
 | FOS access key / secret | Suspected leak; AWS-side rotation policy if applicable; new bucket | Regenerate via FOS console; PATCH service config; redeploy backend (env doesn't pick up live) | Both keys valid in parallel during the redeploy window |
-| CDN secret | Suspected leak; on FOS bucket reprovisioning | Re-run `/api/admin/services/{id}/regenerate_cdn_secret` endpoint; deploy backend (clients re-read on next bootstrap) | None — single-secret per service; brief 4xx window during redeploy |
+| CDN secret | Suspected leak; on FOS bucket reprovisioning | Re-run `python -m backend.provision.cli update-cdn --service-id <id>` (or `POST /api/provision/reconcile`); deploy backend (clients re-read on next bootstrap) | None — single-secret per service; brief 4xx window during redeploy |
 | Share passcode | User-initiated; on per-invite expiry; no time-based rotation | Per-login opportunistic rehash via `needs_rehash` (`backend/core/share_db/__init__.py`) when the argon2id parameters are raised. New invites get OWASP-2026 argon2id params. | N/A — hashes verify until the user logs in or the invite is revoked |
 | AES cookie key | Quarterly, suspected leak, or on operator transition | [docs/session_scoring_runbook.md:68-84](../../docs/session_scoring_runbook.md) two-slot rotation; new key in slot A, old in slot B | Two-slot ConfigStore. Wait ≥ session-idle-timeout (default 30 min) before second rotation |
 
@@ -95,7 +95,7 @@ If/when SOC2 (or equivalent compliance) becomes a real requirement, replace this
 | Fastly API key revoked without backend env update | Backend's Fastly API calls start failing 401. Stats / provisioning ops break. Recovery: update env, redeploy, and monitor via `/api/admin/health-snapshot`. |
 | CDN secret regenerated without service config save | New secret is in memory; restart loses it; clients calling with old secret get 4xx. Recovery: re-run the regenerate endpoint or POST the new secret via service-update. |
 | Passcode hash parameters raised mid-flight | `verify_passcode` verifies argon2id hashes regardless of their cost parameters; `needs_rehash` flags lower-cost hashes and login rewrites them. No active recovery needed. |
-| Share session host suspected compromised | Revoke all invites for the affected service via `/api/admin/share/sever-all` (or per-service revoke) and force all analysts to re-authenticate. |
+| Share session host suspected compromised | Revoke all active share sessions/invites via `POST /api/admin/share/panic` (or per-invite revoke) and force all analysts to re-authenticate. |
 | Secret accidentally committed | gitleaks fails the commit. Recovery: rewrite history (`git rebase -i` + force-push if branch is private) AND rotate the secret per §2.3 because git history is not a security boundary. |
 | Secret leaked in a log line | Hard to detect after the fact. Recovery per §2.3 — assume the secret is public, rotate immediately, audit what's been accessed under it. |
 

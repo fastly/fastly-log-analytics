@@ -1,8 +1,8 @@
 {
   "openapi": "3.1.0",
   "info": {
-    "title": "Fastly Log Analytics Goals 1\u20132",
-    "version": "2.0.0",
+    "title": "Fastly Log Analytics Cloud API",
+    "version": "3.0.0-beta1",
     "description": "Built-in authentication, admin operations and durable single-service provisioning, logging configuration, reconcile and teardown. Tokens are POST-only, write-only credentials."
   },
   "paths": {

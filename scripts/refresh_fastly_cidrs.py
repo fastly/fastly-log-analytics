@@ -51,6 +51,12 @@ MATCHER_BLOCK_RE = re.compile(
     r"(\s*\}\s*\n)",
 )
 
+V6_MATCHER_BLOCK_RE = re.compile(
+    r"(@from_fastly_v6\s*\{\s*\n)"
+    r"(\s*remote_ip)[^\n]*\n"
+    r"(\s*\}\s*\n)",
+)
+
 GATEWAY_MATCHER_BLOCK_RE = re.compile(
     r"(@from_fastly_edge\s*\{\s*\n)"
     r"(\s*client_ip)[^\n]*\n"
@@ -102,8 +108,8 @@ def sort_cidrs(cidrs: list[str]) -> list[str]:
     return sorted(cidrs, key=key)
 
 
-def rewrite_caddyfile(original: str, cidrs: list[str]) -> str:
-    """Return ``original`` with the ``@from_fastly_v4`` remote_ip line refreshed.
+def rewrite_caddyfile(original: str, cidrs: list[str], v6_cidrs: list[str] | None = None) -> str:
+    """Return ``original`` with ``@from_fastly_v4`` (and optional ``@from_fastly_v6``) refreshed.
 
     Raises ``RuntimeError`` if the matcher block isn't present — failing
     loud is better than silently no-op'ing if somebody renames the matcher.
@@ -119,7 +125,13 @@ def rewrite_caddyfile(original: str, cidrs: list[str]) -> str:
     indent_prefix = match.group(2)  # e.g. "\t\tremote_ip" — preserves tabs
     closing = match.group(3)
     replacement = f"{opening}{indent_prefix} {' '.join(cidrs)}\n{closing}"
-    return original[: match.start()] + replacement + original[match.end() :]
+    updated = original[: match.start()] + replacement + original[match.end() :]
+    if v6_cidrs:
+        v6_match = V6_MATCHER_BLOCK_RE.search(updated)
+        if v6_match:
+            v6_rep = f"{v6_match.group(1)}{v6_match.group(2)} {' '.join(v6_cidrs)}\n{v6_match.group(3)}"
+            updated = updated[: v6_match.start()] + v6_rep + updated[v6_match.end() :]
+    return updated
 
 
 def rewrite_public_gateway_yaml(original: str, v4_cidrs: list[str], v6_cidrs: list[str]) -> str:
@@ -181,7 +193,7 @@ def main(argv: list[str] | None = None) -> int:
     v4_cidrs, v6_cidrs = fetch_fastly_cidr_lists()
     targets: list[tuple[Path, str, str]] = []
     caddy_original = caddyfile_path.read_text()
-    targets.append((caddyfile_path, caddy_original, rewrite_caddyfile(caddy_original, v4_cidrs)))
+    targets.append((caddyfile_path, caddy_original, rewrite_caddyfile(caddy_original, v4_cidrs, v6_cidrs)))
     if gateway_path is not None:
         gw_original = gateway_path.read_text()
         targets.append((gateway_path, gw_original, rewrite_public_gateway_yaml(gw_original, v4_cidrs, v6_cidrs)))

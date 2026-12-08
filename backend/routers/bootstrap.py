@@ -132,11 +132,13 @@ async def bootstrap(
     cached = _bootstrap_cache.get(key)
     if cached is not None:
         return cached[1] if isinstance(cached, tuple) else cached
+    loop = asyncio.get_running_loop()
     inflight = _bootstrap_inflight.get(key)
-    if inflight is None:
+    if inflight is None or inflight.done() or inflight.get_loop() is not loop:
         inflight = asyncio.ensure_future(_bootstrap_compute_and_cache(request, service_id, key))
+        inflight.add_done_callback(lambda fut: None if fut.cancelled() else fut.exception())
         _bootstrap_inflight[key] = inflight
-    return await inflight
+    return await asyncio.shield(inflight)
 
 
 async def _bootstrap_compute_and_cache(request: Request, service_id: str | None, key: str) -> BootstrapResponse:

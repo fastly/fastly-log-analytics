@@ -479,3 +479,53 @@ def test_mcp_through_remote_access_middleware_allows_non_default_service_and_blo
             },
         )
         assert r_bad.status_code == 403
+
+
+@pytest.mark.security_regression
+def test_mcp_bubbleup_historical_invite_defaults_and_clamps_baseline(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: list[tuple[str | None, str | None, str | None, str | None]] = []
+
+    monkeypatch.setattr(
+        "backend.high_scale.ingest_controller.get_high_scale_service_registry",
+        lambda: SimpleNamespace(resolve=lambda sid: SimpleNamespace(service_id=sid, client=MagicMock())),
+    )
+
+    def _fake_bubbleup(_hs, req_bu, ctx, sel_start, sel_end):
+        from backend.high_scale.bubbleup import resolve_baseline_bounds
+        from backend.models.analytics.bubbleup import BubbleUpResponse
+
+        _s, _e, b_start, b_end = resolve_baseline_bounds(req_bu, ctx, sel_start, sel_end)
+        captured.append((sel_start, sel_end, b_start.isoformat(), b_end.isoformat()))
+        return BubbleUpResponse(dimensions=[], total_requests=0)
+
+    monkeypatch.setattr("backend.high_scale.bubbleup.bubbleup", _fake_bubbleup)
+
+    historical_session = SimpleNamespace(
+        role="analyst_masked",
+        pii_policy=None,
+        service_ids=["svc-h"],
+        query_start_time="2026-11-01T08:00:00Z",
+        query_end_time="2026-11-01T12:00:00Z",
+        query_window_hours=None,
+    )
+    req = McpJsonRpcRequest(
+        jsonrpc="2.0",
+        method="tools/call",
+        params={
+            "name": "fla_bubbleup_diff",
+            "arguments": {
+                "service_id": "svc-h",
+                "start_time": "2026-11-01T10:00:00Z",
+                "end_time": "2026-11-01T12:00:00Z",
+                "baseline_start_time": "2026-10-01T00:00:00Z",
+            },
+        },
+        id=9,
+    )
+    res = handle_mcp_request(
+        req, mask_ips=True, allowed_services={"svc-h"}, is_admin=False, analyst_session=historical_session
+    )
+    assert res.error is None
+    assert len(captured) == 1
+    assert captured[0][2] >= "2026-11-01T08:00:00"
+    assert captured[0][3] <= "2026-11-01T12:00:00"

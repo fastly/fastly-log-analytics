@@ -4,7 +4,7 @@ Serverless Fastly Compute implementation of Fastly Log Analytics: two Rust/Wasm 
 
 ## Layout
 
-- [`src/`](src/) — Compute HTTP router (`shell.rs`), WebAuthn Passkey auth (`auth/`), admin & provision APIs (`admin/`), streaming ingest & Parquet/summary/bloom builders (`ingest/`), and RUM collector handlers (`logging/`)
+- [`src/`](src/) — Compute HTTP router (`shell.rs`), WebAuthn Passkey auth (`auth/`), admin & provision APIs (`admin/`), streaming ingest & Parquet/summary/bloom builders (`ingest/`), VCL/logging/`rum-tracker.js` generators (`logging/`), plus MCP (`mcp.rs`), realtime (`realtime.rs`), telemetry (`telemetry.rs`), saved views (`views.rs`), and catalog metadata (`catalog.rs`)
 - [`vcl/`](vcl/) — Front VCL router (`vcl/front/main.vcl`, `falco` tests) and generated log-capture templates
 - [`infra/`](infra/) — Customer provisioning, store setup, VCL upload, and FOS disaster-recovery CLI ([`infra/README.md`](infra/README.md))
 - [`tools/`](tools/) — Frozen-source static-export release packaging and E2E build helpers

@@ -88,7 +88,8 @@ spec:
           emptyDir:
             sizeLimit: 64Mi
           {{- else }}
-          emptyDir: {}
+          emptyDir:
+            sizeLimit: {{ .Values.global.privateObservability.tempoStorage | default "10Gi" }}
           {{- end }}
 ---
 apiVersion: v1

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime as _dt
 import json
 import logging
@@ -21,6 +22,7 @@ from backend.core.metadata.admin_state import (
     _ScoringMatrixVersionEntry,
     get_source_for_service,
 )
+from backend.utils.pii_masking import redact_error_text
 
 logger = logging.getLogger(__name__)
 
@@ -134,7 +136,8 @@ def publish_matrix_to_fos(service_id: str, matrix: dict) -> None:
 
         try:
             prior = s3.get_object(Bucket=bucket, Key=key)
-            prior_bytes = prior["Body"].read()
+            with contextlib.closing(prior["Body"]) as body_stream:
+                prior_bytes = body_stream.read()
             prior_matrix = json.loads(prior_bytes.decode("utf-8"))
             prior_version = prior_matrix.get("version") or "unknown"
             history_key = get_scoring_matrix_history_key(source, prior_version)
@@ -156,7 +159,7 @@ def publish_matrix_to_fos(service_id: str, matrix: dict) -> None:
         )
         logger.info(f"[state_sync] Published scoring matrix to {key} (matrix_version={matrix.get('version', '?')})")
     except Exception as e:
-        logger.warning(f"[state_sync] Failed to publish scoring matrix: {e}")
+        logger.warning(f"[state_sync] Failed to publish scoring matrix: {redact_error_text(str(e))}")
 
 
 def _cdn_get(source: dict, key: str) -> bytes:
@@ -210,7 +213,8 @@ def _read_fos_json(source: dict, key: str, *, swallow_cdn_404: bool = False) -> 
         resp = s3.get_object(Bucket=source["bucket"], Key=key)
     except s3.exceptions.NoSuchKey:
         return None
-    return json.loads(resp["Body"].read().decode("utf-8"))
+    with contextlib.closing(resp["Body"]) as body_stream:
+        return json.loads(body_stream.read().decode("utf-8"))
 
 
 def fetch_matrix_from_fos(service_id: str) -> dict | None:
@@ -260,7 +264,7 @@ def export_admin_state(service_id: str):
         s3.put_object(Bucket=bucket, Key=key, Body=json.dumps(state).encode("utf-8"), ContentType="application/json")
         logger.debug(f"[state_sync] Exported admin state to {key}")
     except Exception as e:
-        logger.warning(f"[state_sync] Failed to export admin state: {e}")
+        logger.warning(f"[state_sync] Failed to export admin state: {redact_error_text(str(e))}")
 
 
 DR_STATE_SCHEMA_VERSION = 1
@@ -384,7 +388,7 @@ def export_dr_state(
         logger.debug(f"[state_sync] Exported DR state to {key}")
         return payload
     except Exception as e:
-        logger.warning(f"[state_sync] Failed to export DR state for {service_id}: {e}")
+        logger.warning(f"[state_sync] Failed to export DR state for {service_id}: {redact_error_text(str(e))}")
         return None
 
 
@@ -417,6 +421,7 @@ def read_dr_state(
         }:
             return None
         raise
-    raw = resp["Body"].read()
+    with contextlib.closing(resp["Body"]) as body_stream:
+        raw = body_stream.read()
     data = json.loads(raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw))
     return data if isinstance(data, dict) else None

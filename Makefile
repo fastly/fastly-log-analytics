@@ -85,7 +85,7 @@ cloud-ci:
 
 compute-audit:
 	@if command -v cargo-audit > /dev/null || [ -x "$$HOME/.cargo/bin/cargo-audit" ]; then \
-		PATH="$$HOME/.cargo/bin:$$PATH" cargo audit --file compute/Cargo.lock; \
+		cd compute && PATH="$$HOME/.cargo/bin:$$PATH" cargo audit --file Cargo.lock; \
 	else \
 		echo "⚠️  Skipping compute-audit: cargo-audit not on PATH (cargo install cargo-audit --locked)."; \
 	fi

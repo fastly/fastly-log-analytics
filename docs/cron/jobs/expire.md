@@ -1,7 +1,7 @@
 # Background Job Specification: `expire_{service_id}` *(Retired APScheduler Job)*
 
 > **Edition Availability & Status:**
-> - **High-Scale:** The standalone `expire_{service_id}` APScheduler job was retired and removed from [`backend/cron/scheduler/runner.py`](../../../backend/cron/scheduler/runner.py). In current `v3.0.0-beta1` High-Scale deployments, Archive Parquet expiration runs continuously inside the stateless worker loop (`HighScaleWorker._run_deletion_sweeps` via `HighScaleArchiveExpirer`, `<= 30s` cadence with `MARGIN_DAYS = 1` safety margin), and ClickHouse serving tables (`request_facts`, `rum_vitals`, `rum_errors`) expire partitions automatically via native ClickHouse `TTL`s.
+> - **High-Scale:** The standalone `expire_{service_id}` APScheduler job was retired and removed from [`backend/cron/scheduler/runner.py`](../../../backend/cron/scheduler/runner.py). In current `v3.0.0-beta1` High-Scale deployments, Archive Parquet expiration runs continuously inside the stateless worker loop (`HighScaleWorker._run_deletion_sweeps` via `HighScaleArchiveExpirer`, `<= 30s` cadence with `MARGIN_DAYS = 1` safety margin), and ClickHouse serving tables `TTL` (`request_facts`, `rum_vitals_facts`, `rum_error_facts`) expire partitions automatically via native ClickHouse `TTL`s.
 > - **Cloud Serverless:** Handled by the `retention_sweep` stage on the Compute stage worker ([`docs/cloud/crons/retention-sweep.md`](../../cloud/crons/retention-sweep.md)), which deletes expired `processed/request/`, `processed/rum/`, and `processed/ops/{kind}/` folders every 6 hours.
 
 ## 1. Overview & Objectives

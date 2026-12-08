@@ -105,10 +105,10 @@ See [SECURITY.md](../SECURITY.md#live-dashboard-sharing--trust-model) for the tr
 Dedicated page for managing the ingestion pipeline, reviewing discovery / archive / publication history, and updating log settings (including automated log format alignment when you change field selections).
 
 ### Cron run history
-Every scheduled job (`log_discovery`, `expire`, `full_sync`, `gap_heal`, `ledger_sweep`, etc.) writes a row to `cron_runs` with start/end timestamps, status, and counters. Surfaced under the **Cron Runs** tab on the Log Management page.
+Every scheduled job (`log_discovery`, `full_sync`, `gap_heal`, `ledger_sweep`, `dr_state_sync`, etc.) writes a row to `cron_runs` with start/end timestamps, status, and counters. Surfaced under the **Cron Runs** tab on the Log Management page.
 
 ### Automated scheduling & worker ingestion
-Discovery, retention expiration, ledger sweeps, and metadata maintenance run in the background via an in-process APScheduler alongside the stateless ingest worker (`python -m backend.high_scale.worker`). No crontab setup required. Jobs are added and removed per service automatically when you provision or tear down.
+Discovery, ledger sweeps, and metadata maintenance run in the background via an in-process APScheduler alongside the stateless ingest worker (`python -m backend.high_scale.worker`, which also sweeps expired archive objects continuously). No crontab setup required. Jobs are added and removed per service automatically when you provision or tear down.
 
 ### Health probe
 `GET /api/health` is a cheap liveness check. `GET /api/health?deep=1` checks ClickHouse connectivity and per-service ingest state (`ingested_files` / `cron_runs` for `log_discovery` / `ledger_sweep`), returning `503` when ClickHouse is unreachable or a service is in an error state (stale ingest marks `status: "stale"` without returning `503`). Safe to wire into a load balancer.

@@ -103,6 +103,11 @@ class _ProvisioningTracker:
         except Exception:
             return 0
 
+    def close(self) -> None:
+        close_fn = getattr(self._client, "close", None)
+        if callable(close_fn):
+            close_fn()
+
 
 class _ProvisioningPaginator:
     def __init__(self, paginator, operation_name: str, tracker: _ProvisioningTracker):
@@ -262,6 +267,9 @@ def ensure_fos_bucket(
         finally:
             if isinstance(s3, _ProvisioningTracker):
                 s3.flush()
+            close_fn = getattr(s3, "close", None)
+            if callable(close_fn):
+                close_fn()
     raise RuntimeError(f"Could not allocate an available FOS bucket name after {attempts} attempts.")
 
 
@@ -370,6 +378,9 @@ def delete_fos_bucket(
     finally:
         if isinstance(s3, _ProvisioningTracker):
             s3.flush()
+        close_fn = getattr(s3, "close", None)
+        if callable(close_fn):
+            close_fn()
 
 
 def product_enabled(token: str, product_id: str) -> bool:
@@ -534,3 +545,9 @@ def delete_fos_prefix(
     except Exception as e:
         if status_cb:
             status_cb(f"⚠️ Warning: Failed to delete cloud files under prefix '{prefix}': {e}")
+    finally:
+        if isinstance(s3, _ProvisioningTracker):
+            s3.flush()
+        close_fn = getattr(s3, "close", None)
+        if callable(close_fn):
+            close_fn()

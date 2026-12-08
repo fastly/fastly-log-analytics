@@ -97,9 +97,15 @@ def resolve_baseline_bounds(
         if callable(clamp_fn):
             c_base_start, c_base_end = clamp_fn(base_start.isoformat(), base_end.isoformat())
         else:
-            from backend.utils.remote_access import TimeBounds, clamp_or_400
+            from backend.utils.remote_access import _time_bounds_from_params, clamp_or_400
 
-            tb = getattr(ctx, "time_bounds", None) or TimeBounds()
+            tb = getattr(ctx, "time_bounds", None)
+            if tb is None:
+                tb = _time_bounds_from_params(
+                    getattr(ctx.analyst_session, "query_start_time", None),
+                    getattr(ctx.analyst_session, "query_end_time", None),
+                    getattr(ctx.analyst_session, "query_window_hours", None),
+                )
             c_base_start, c_base_end = clamp_or_400(
                 tb, base_start.isoformat(), base_end.isoformat(), analyst_session=ctx.analyst_session
             )

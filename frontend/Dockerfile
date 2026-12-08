@@ -49,7 +49,7 @@ ENV PORT=3000
 ENV HOSTNAME="0.0.0.0"
 
 RUN groupadd --gid 1001 nodejs && \
-    useradd --uid 1001 --gid nodejs nextjs
+    useradd --uid 1001 --gid nodejs --create-home --shell /sbin/nologin nextjs
 
 COPY --from=builder /workspace/frontend/public ./public
 COPY --from=builder --chown=nextjs:nodejs /workspace/frontend/.next/standalone ./

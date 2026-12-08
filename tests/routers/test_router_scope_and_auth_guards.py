@@ -1239,3 +1239,144 @@ def test_insights_patterns_clamps_baseline_rejects_nonfinite_and_scrubs_ipv6(mon
         clusters = r_ok.json()["clusters"]
         assert clusters
         assert "2001:db8::1" not in clusters[0]["sample_urls"][0]
+
+
+@pytest.mark.security_regression
+def test_rum_analytics_scrubs_ips_and_isolates_subminute_analyst_cache(monkeypatch) -> None:
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from backend.core.request_context import RequestContext, build_request_context
+    from backend.routers.rum import analytics as rum_analytics_mod
+    from backend.utils.remote_access import TimeBounds
+
+    rum_analytics_mod._analytics_cache.clear()
+    ch_calls: list[tuple[str, str]] = []
+    unmasked_sample = {
+        "no_data": False,
+        "beacon_count": 2,
+        "worst_pages": [
+            {
+                "path": "/checkout?ip=198.51.100.9&v6=2001:db8:1:2::9",
+                "views": 2,
+                "avg_load_time": 120.0,
+                "lcp_p75": 1.5,
+                "cls_p75": 0.02,
+                "error_rate": 0.0,
+            }
+        ],
+        "errors": [
+            {
+                "message": "Timeout to 203.0.113.7",
+                "file": "/js/2001:db8::42/app.js",
+                "line": 1,
+                "col": 1,
+                "count": 1,
+            }
+        ],
+        "slowest_urls": [
+            {
+                "url": "https://cdn.example/x?client=192.0.2.5",
+                "requests": 2,
+                "avg": 100.0,
+                "p50": 95.0,
+                "p95": 110.0,
+                "p99": 115.0,
+            }
+        ],
+    }
+
+    def _fake_hs_rum_analytics(_svc, s_time, e_time, _filters):
+        ch_calls.append((s_time, e_time))
+        return {
+            **unmasked_sample,
+            "worst_pages": [dict(x) for x in unmasked_sample["worst_pages"]],
+            "errors": [dict(x) for x in unmasked_sample["errors"]],
+            "slowest_urls": [dict(x) for x in unmasked_sample["slowest_urls"]],
+        }
+
+    hs_svc = SimpleNamespace(client=object(), watermark="wm1")
+    monkeypatch.setattr("backend.high_scale.rum.rum_analytics", _fake_hs_rum_analytics)
+    monkeypatch.setattr("backend.high_scale.rum.parse_rum_filters", lambda _f: {})
+    monkeypatch.setattr(
+        "backend.high_scale.ingest_controller.get_high_scale_service_registry",
+        lambda: SimpleNamespace(resolve=lambda _sid: hs_svc),
+    )
+
+    state = {"ctx": None}
+    app = FastAPI()
+    app.include_router(rum_analytics_mod.rum_analytics_router)
+    app.dependency_overrides[build_request_context] = lambda: state["ctx"]
+
+    with TestClient(app) as client:
+        # 1. Admin populates minute-bucketed cache covering 10:00:00..10:01:59
+        state["ctx"] = RequestContext(
+            service_id="svc-rum",
+            source={"service_id": "svc-rum", "name": "svc-rum"},
+            telemetry=SimpleNamespace(),
+            analyst_session=None,
+            time_bounds=TimeBounds(
+                start=datetime(2026, 12, 8, 10, 0, 0, tzinfo=UTC),
+                end=datetime(2026, 12, 8, 10, 1, 59, tzinfo=UTC),
+            ),
+        )
+        r_admin = client.get(
+            "/svc-rum/rum/analytics",
+            params={"start_time": "2026-12-08T10:00:00Z", "end_time": "2026-12-08T10:01:59Z"},
+        )
+        assert r_admin.status_code == 200
+        assert "198.51.100.9" in r_admin.text
+
+        # 2. Sub-minute masked analyst must NOT hit admin cache and must receive scrubbed text
+        state["ctx"] = RequestContext(
+            service_id="svc-rum",
+            source={"service_id": "svc-rum", "name": "svc-rum"},
+            telemetry=SimpleNamespace(),
+            analyst_session=SimpleNamespace(
+                role="analyst_masked",
+                pii_policy=None,
+                service_ids=["svc-rum"],
+                query_start_time="2026-12-08T10:00:30Z",
+                query_end_time="2026-12-08T10:01:15Z",
+                query_window_hours=None,
+            ),
+            time_bounds=TimeBounds(
+                start=datetime(2026, 12, 8, 10, 0, 30, tzinfo=UTC),
+                end=datetime(2026, 12, 8, 10, 1, 15, tzinfo=UTC),
+            ),
+        )
+        r_analyst = client.get(
+            "/svc-rum/rum/analytics",
+            params={"start_time": "2026-12-08T10:00:00Z", "end_time": "2026-12-08T10:01:59Z"},
+        )
+        assert r_analyst.status_code == 200
+        assert len(ch_calls) == 2
+        assert "198.51.100.9" not in r_analyst.text
+        assert "2001:db8:1:2::9" not in r_analyst.text
+        assert "2001:db8::42" not in r_analyst.text
+        assert "203.0.113.7" not in r_analyst.text
+        assert "192.0.2.5" not in r_analyst.text
+        assert "198.51.100.xxx" in r_analyst.text
+        assert "2001:db8:1::" in r_analyst.text
+
+        # 3. Cached unmasked entry stays intact on unmasked repeat read
+        state["ctx"] = RequestContext(
+            service_id="svc-rum",
+            source={"service_id": "svc-rum", "name": "svc-rum"},
+            telemetry=SimpleNamespace(),
+            analyst_session=None,
+            time_bounds=TimeBounds(
+                start=datetime(2026, 12, 8, 10, 0, 0, tzinfo=UTC),
+                end=datetime(2026, 12, 8, 10, 1, 59, tzinfo=UTC),
+            ),
+        )
+        r_admin_again = client.get(
+            "/svc-rum/rum/analytics",
+            params={"start_time": "2026-12-08T10:00:00Z", "end_time": "2026-12-08T10:01:59Z"},
+        )
+        assert r_admin_again.status_code == 200
+        assert "198.51.100.9" in r_admin_again.text
+        assert len(ch_calls) == 2

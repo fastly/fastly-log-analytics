@@ -233,6 +233,8 @@ services:
     - HIGH_SCALE_WORKER_THREADS=1
     - HIGH_SCALE_MAX_BATCH_BYTES=6291456
     - HIGH_SCALE_MAX_BATCH_OBJECTS=10
+    - HIGH_SCALE_CURSOR_SECRET=${HIGH_SCALE_CURSOR_SECRET:-fla_local_dev_cursor_secret}
+    - SESSION_TOKEN_SECRET=${SESSION_TOKEN_SECRET:-fla_local_dev_session_secret}
     - *metadata-dsn
     - *clickhouse-url
     - CLICKHOUSE_ENABLED=true
@@ -242,6 +244,7 @@ services:
     - CLICKHOUSE_PASSWORD=${CLICKHOUSE_PASSWORD:-fla_local_dev}
     - CLICKHOUSE_DATABASE=${CLICKHOUSE_DATABASE:-fla}
     - CLICKHOUSE_SECURE=${CLICKHOUSE_SECURE:-false}
+    stop_grace_period: 75s
     healthcheck:
       test: ["CMD-SHELL", "grep -q backend.high_scale.worker /proc/[0-9]*/cmdline"]
       interval: 30s

@@ -1,5 +1,5 @@
 name: E2E Setup
-description: Install uv, Python backend deps, Node 24, frontend deps, and cached Playwright browser.
+description: Install uv, Python backend deps, Node 26, frontend deps, and cached Playwright browser.
 
 inputs:
   browser:

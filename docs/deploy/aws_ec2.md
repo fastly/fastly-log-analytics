@@ -169,6 +169,7 @@ Two options for managing VM environment secrets, in order of preference:
    ```sh
    AWS_POSTGRES_PASSWORD_SECRET_ID=<secret-id-or-arn>
    AWS_CLICKHOUSE_PASSWORD_SECRET_ID=<secret-id-or-arn>
+   AWS_CURSOR_SECRET_ID=<secret-id-or-arn>
    ```
 
    Create `/usr/local/sbin/fla-with-aws-secrets` as root, mode `0755`:
@@ -183,6 +184,7 @@ Two options for managing VM environment secrets, in order of preference:
 
    : "${AWS_POSTGRES_PASSWORD_SECRET_ID:?missing AWS_POSTGRES_PASSWORD_SECRET_ID}"
    : "${AWS_CLICKHOUSE_PASSWORD_SECRET_ID:?missing AWS_CLICKHOUSE_PASSWORD_SECRET_ID}"
+   : "${AWS_CURSOR_SECRET_ID:?missing AWS_CURSOR_SECRET_ID}"
 
    export POSTGRES_PASSWORD="$(
      aws secretsmanager get-secret-value \
@@ -194,14 +196,19 @@ Two options for managing VM environment secrets, in order of preference:
        --secret-id "$AWS_CLICKHOUSE_PASSWORD_SECRET_ID" \
        --query SecretString --output text
    )"
+   export HIGH_SCALE_CURSOR_SECRET="$(
+     aws secretsmanager get-secret-value \
+       --secret-id "$AWS_CURSOR_SECRET_ID" \
+       --query SecretString --output text
+   )"
    exec "$@"
    ```
 
    Add equivalent secret-ID variables and exports for any optional auth
    secrets the install enables. The wrapper must be used by manual restarts
    and systemd; otherwise Compose will not receive the fetched values.
-2. **`.env` file at `/mnt/app-data/fastly-log-analytics/.env`** with
-   `chmod 600 ec2-user:ec2-user`. Simplest, but the secret sits at rest on
+2. **`.env` file at `/mnt/app-data/fastly-log-analytics/.env`** owned by
+   `ec2-user:ec2-user` (`chown ec2-user:ec2-user /mnt/app-data/fastly-log-analytics/.env && chmod 600 /mnt/app-data/fastly-log-analytics/.env`). Simplest, but the secret sits at rest on
    the EBS volume. Acceptable for solo-dev deploys; not acceptable if you
    have multiple admin operators.
 

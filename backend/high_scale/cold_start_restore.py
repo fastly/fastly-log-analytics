@@ -1,10 +1,9 @@
 """Cold-start disaster recovery from Fastly Object Storage (FOS) for High-Scale.
 
 Recovers a brand-new High-Scale installation with empty Postgres and empty ClickHouse
-using only the Fastly API key + bucket/service (with explicit FOS keys as a fallback):
+using ``FASTLY_API_KEY`` plus the bucket/service ID:
 
-1. Mints/rotates a fresh bucket-scoped FOS access key via ``ensure_fos_access_key``
-   (or uses explicit FOS credentials when both are provided).
+1. Mints/rotates a fresh bucket-scoped FOS access key via ``ensure_fos_access_key``.
 2. Reads ``meta/dr_state.json`` directly from FOS via SigV4 boto3 S3 (never through
    direct FOS access before the service config exists), reconstructs and
    persists the service configuration into PostgreSQL (``service_configs``), and

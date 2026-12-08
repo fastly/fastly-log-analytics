@@ -483,16 +483,25 @@ def _dispatch_tool(
         from backend.models.analytics import BubbleUpRequest
 
         now = datetime.now(UTC)
-        raw_start = str(params.get("start_time") or (now - timedelta(hours=1)).isoformat())
-        raw_end = str(params.get("end_time") or now.isoformat())
-        raw_base_end = str(params.get("baseline_end_time") or raw_start)
-        raw_base_start = str(params.get("baseline_start_time") or (now - timedelta(hours=25)).isoformat())
-        start_time, end_time = _session_window_bounds(analyst_session, raw_start, raw_end)
+        req_start = str(params["start_time"]) if params.get("start_time") else None
+        req_end = str(params["end_time"]) if params.get("end_time") else None
+        start_time, end_time = _session_window_bounds(analyst_session, req_start, req_end)
+        if not start_time:
+            start_time = (now - timedelta(hours=1)).isoformat()
+        if not end_time:
+            end_time = now.isoformat()
+        sel_start_dt = parse_iso_utc(start_time) or (now - timedelta(hours=1))
+        sel_end_dt = parse_iso_utc(end_time) or now
+        sel_span = sel_end_dt - sel_start_dt if sel_end_dt > sel_start_dt else timedelta(hours=1)
+        default_base_end = sel_start_dt.isoformat()
+        default_base_start = (sel_start_dt - sel_span).isoformat()
+        raw_base_end = str(params["baseline_end_time"]) if params.get("baseline_end_time") else default_base_end
+        raw_base_start = str(params["baseline_start_time"]) if params.get("baseline_start_time") else default_base_start
         base_start, base_end = _session_window_bounds(analyst_session, raw_base_start, raw_base_end)
         dims_arg = params.get("dimensions")
         req_bu = BubbleUpRequest(
-            start_time=str(start_time or raw_start),
-            end_time=str(end_time or raw_end),
+            start_time=start_time,
+            end_time=end_time,
             baseline_start_time=str(base_start or raw_base_start),
             baseline_end_time=str(base_end or raw_base_end),
             dimensions=list(dims_arg) if isinstance(dims_arg, list) else None,

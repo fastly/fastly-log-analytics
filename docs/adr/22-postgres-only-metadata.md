@@ -63,7 +63,7 @@ PostgreSQL 16 is the sole, mandatory operational metadata and control-plane stor
 - **Stateless Application Containers:** `/app/data` is no longer mounted to the host on macOS/Colima, eliminating cross-VM filesystem synchronization issues.
 
 ### Operational Changes
-- **PostgreSQL Dependency:** Local development now requires a running PostgreSQL container (`docker compose up postgres` or `make start-dev`). Zero-dependency SQLite execution is no longer supported.
+- **PostgreSQL Dependency:** Local development now requires a running PostgreSQL container (`docker compose up -d postgres`, `make dev`, or `make stack-up`). Zero-dependency SQLite execution is no longer supported.
 - **Test Isolation:** Pytest suites (`tests/conftest.py`) automatically isolate test execution by provisioning dedicated per-worker PostgreSQL databases (`fla_test_slot<N>`, claimed via a Postgres advisory lock so concurrent runs never share one).
 
 ---

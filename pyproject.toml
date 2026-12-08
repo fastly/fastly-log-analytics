@@ -2,6 +2,7 @@
 name = "fastly-log-analytics"
 version = "3.0.0b1"
 description = "Interactive log analytics for Fastly logs stored in Fastly Object Storage, powered by ClickHouse"
+readme = "README.md"
 # The codebase uses PEP 695 type-parameter syntax (``def foo[T]``) and
 # ``from datetime import UTC``, which require 3.12 and 3.11 respectively; the
 # Docker image and CI both run 3.13. Declaring the true floor keeps a ``pip
@@ -75,6 +76,10 @@ dependencies = [
     "orjson>=3.10.0",
     "numpy>=2.1",
 ]
+
+[project.urls]
+Repository = "https://github.com/fastly/fastly-log-analytics"
+Security = "https://www.fastly.com/security/report-security-issue"
 
 [dependency-groups]
 dev = [

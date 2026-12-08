@@ -14,6 +14,7 @@ from backend.core.request_context import (
     RequestContext,
     build_request_context,
 )
+from backend.high_scale._common import normalize_cache_bound
 from backend.models.analytics import (
     RumAnalyticsResponse,
     RumLiveEventItem,
@@ -21,6 +22,7 @@ from backend.models.analytics import (
     RumWaterfallResponse,
 )
 from backend.repositories.utils.response_cache import bucket_time_to_minute, digest_cache_key
+from backend.utils.auth import mask_ips_for
 from backend.utils.bounded_cache import BoundedTTLCache, CacheRegistry
 from backend.utils.router_utils import make_error, redact_error_text
 
@@ -78,12 +80,13 @@ async def rum_analytics(
             status_code=400, detail=make_error("rum_filters_unsupported", _RUM_FILTERS_MESSAGE)
         ) from exc
     hs_wm = getattr(high_scale_service, "watermark", None)
+    bound_fn = normalize_cache_bound if ctx.analyst_session is not None else bucket_time_to_minute
     hs_cache_key = digest_cache_key(
         {
             "mode": "hs",
             "svc": ctx.service_id,
-            "s": bucket_time_to_minute(start_time) if start_time else "",
-            "e": bucket_time_to_minute(end_time) if end_time else "",
+            "s": bound_fn(start_time) if start_time else "",
+            "e": bound_fn(end_time) if end_time else "",
             "f": parsed_hs_filters,
             "fn": id(hs_rum_analytics),
             "cl": id(getattr(high_scale_service, "client", None)),
@@ -91,9 +94,11 @@ async def rum_analytics(
         },
         ctx.source,
     )
+    should_mask = mask_ips_for(ctx.analyst_session)
     cached_hs = _analytics_cache.get(hs_cache_key)
     if cached_hs is not None:
-        return _inject_telemetry(cached_hs, is_cached=True)
+        payload = _scrub_rum_live_events([dict(cached_hs)])[0] if should_mask else cached_hs
+        return _inject_telemetry(payload, is_cached=True)
     try:
         hs_result = await asyncio.to_thread(
             hs_rum_analytics, high_scale_service, start_time, end_time, parsed_hs_filters
@@ -104,7 +109,8 @@ async def rum_analytics(
         ) from exc
     if not hs_result.get("no_data") and (hs_result.get("beacon_count") or 0) > 0:
         _analytics_cache[hs_cache_key] = dict(hs_result)
-    return _inject_telemetry(hs_result, is_cached=False)
+    out = _scrub_rum_live_events([dict(hs_result)])[0] if should_mask else hs_result
+    return _inject_telemetry(out, is_cached=False)
 
 
 _live_events_cache: BoundedTTLCache = BoundedTTLCache(maxsize=128, ttl_seconds=15)
@@ -139,8 +145,6 @@ async def rum_live_events(
     anchor: Annotated[str | None, Query()] = None,
 ) -> list[dict[str, Any]]:
     """Fetch recent live beacons stream to feed frontend ticker."""
-    from backend.utils.auth import mask_ips_for
-
     window = SimpleNamespace(range_token=range_token, anchor=anchor, start_time=start_time, end_time=end_time)
     high_scale_service = ctx.high_scale
     if high_scale_service is None:
@@ -156,12 +160,13 @@ async def rum_live_events(
             status_code=400, detail=make_error("rum_filters_unsupported", _RUM_FILTERS_MESSAGE)
         ) from exc
     hs_wm = getattr(high_scale_service, "watermark", None)
+    bound_fn = normalize_cache_bound if ctx.analyst_session is not None else bucket_time_to_minute
     hs_live_key = digest_cache_key(
         {
             "mode": "hs_live",
             "svc": ctx.service_id,
-            "s": bucket_time_to_minute(start_time) if start_time else "",
-            "e": bucket_time_to_minute(end_time) if end_time else "",
+            "s": bound_fn(start_time) if start_time else "",
+            "e": bound_fn(end_time) if end_time else "",
             "f": parsed_hs_filters,
             "fn": id(hs_rum_live),
             "cl": id(getattr(high_scale_service, "client", None)),

@@ -266,7 +266,7 @@ export function useAnalystLogout(): { logout: () => Promise<void>; isLoggingOut:
         const [
           { clearDashboardData },
           { clearOpsCaches },
-          { useServiceStore, useSessionRoleStore },
+          { useServiceStore, useSessionRoleStore, useDebugStore },
           { setActiveServiceCookie },
         ] = await Promise.all([
           import('@/lib/cloud-engine/dashboard/client'),
@@ -277,6 +277,8 @@ export function useAnalystLogout(): { logout: () => Promise<void>; isLoggingOut:
         useSessionRoleStore.getState().setRole('analyst_masked')
         useServiceStore.setState({ activeServiceId: null, services: [], isInitialized: false })
         useServiceStore.persist.clearStorage()
+        useDebugStore.setState({ enabled: false, apiCallsEnabled: false, queries: [], apiCalls: [] })
+        useDebugStore.persist.clearStorage()
         setActiveServiceCookie(null)
         const logoutRequest = analystFetch('/api/auth/logout', { method: 'POST' }, 10_000).catch(
           () => {},
@@ -285,11 +287,13 @@ export function useAnalystLogout(): { logout: () => Promise<void>; isLoggingOut:
         await logoutRequest
         await Promise.allSettled([clearDashboardData(), clearOpsCaches()])
       } else {
-        const [{ useServiceStore, useSessionRoleStore }, { setActiveServiceCookie }] =
+        const [{ useServiceStore, useSessionRoleStore, useDebugStore }, { setActiveServiceCookie }] =
           await Promise.all([import('@/stores/filterStore'), import('@/lib/utils')])
         useSessionRoleStore.getState().setRole('analyst_masked')
         useServiceStore.setState({ activeServiceId: null, services: [], isInitialized: false })
         useServiceStore.persist.clearStorage()
+        useDebugStore.setState({ enabled: false, apiCallsEnabled: false, queries: [], apiCalls: [] })
+        useDebugStore.persist.clearStorage()
         setActiveServiceCookie(null)
         await analystFetch('/api/share/logout', { method: 'POST' }, 10_000)
       }

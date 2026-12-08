@@ -2771,7 +2771,12 @@ impl<R: Runtime> Run<'_, '_, R> {
                     }
                 }
                 for (col, hashes_by_rg) in column_hashes {
-                    let max_rg = hashes_by_rg.iter().map(|v| v.len()).max().unwrap_or(0);
+                    let max_rg = hashes_by_rg
+                        .iter()
+                        .filter(|v| !super::bloom_sidecar::is_unbounded_rg(v))
+                        .map(|v| v.len())
+                        .max()
+                        .unwrap_or(0);
                     if max_rg == 0 {
                         continue;
                     }

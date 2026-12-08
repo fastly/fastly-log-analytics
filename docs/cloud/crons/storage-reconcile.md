@@ -79,11 +79,10 @@ Admin only (`shell.rs:792-806`, `1279-1287`). A request that starts a job is aud
 - `by_kind` keys come from FOS keys. The state keeps at most `MAX_RECONCILE_KINDS` (32) of them and folds further folders into `other` (`retention.rs:914-915`). The whole map is rewritten into the KV state on every page.
 
 **Where the snapshot lives**
-- It exists only in `cron_runs`, so it ages out with that kind's retention (30 days by default).
-- It is invisible to `/usage` once it falls outside the queried window.
+- Completed snapshots persist in the KV key `ops:storage_inventory` (`fetchCloudStorageInventory`) as well as in `cron_runs` (`cron_kind = storage_reconcile`, which retains its row history under the ops-log retention window).
 
 **Web summary**
-- `reconcileSnapshot` picks the newest row with outcome `done` **or `partial`**. Partial rows carry no `details_json` datasets, so a reconcile in progress hides the previous completed snapshot and counts each dataset as 0 + deltas.
+- `reconcileSnapshot` scans the `cron_runs` candidates for the newest run whose `details_json` carries non-empty `datasets` (skipping `partial` runs with empty `datasets`), then falls back to `ops:storage_inventory` (`fetchCloudStorageInventory`) so an in-progress reconcile never hides the previous completed snapshot.
 
 **Fan-out**
 - Compute cannot call its own domain, and this job never fans out to a peer. Large trees take many ticks.

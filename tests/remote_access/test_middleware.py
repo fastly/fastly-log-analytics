@@ -1895,3 +1895,86 @@ def test_auth_config_returns_typed_schema_with_page_load_id(share_routes_client)
     body = r.json()
     assert set(body.keys()) == {"passcode_enabled", "providers"}
     assert isinstance(body["passcode_enabled"], bool) and isinstance(body["providers"], list)
+
+
+@pytest.mark.security_regression
+def test_strip_analyst_envelope_redacts_role_masked_session_without_pii_policy() -> None:
+    import asyncio
+    from types import SimpleNamespace
+
+    from starlette.responses import StreamingResponse
+
+    from backend.utils.remote_access import _strip_analyst_envelope
+
+    raw = b'{"rows":[{"client_ip":"198.51.100.42","edge_sid":"sid-secret-1","pop":"IAD"}]}'
+    resp = StreamingResponse(iter([raw]), media_type="application/json")
+    session = SimpleNamespace(role="analyst_masked", pii_policy=None)
+    stripped = asyncio.run(_strip_analyst_envelope(resp, analyst_session=session))
+    import json as _json
+
+    payload = _json.loads(stripped.body.decode())
+    assert payload["rows"][0]["client_ip"] == "198.51.100.xxx"
+    assert payload["rows"][0]["edge_sid"] == "[redacted]"
+    assert payload["rows"][0]["pop"] == "IAD"
+
+
+@pytest.mark.security_regression
+def test_enforce_service_and_pii_scope_blocks_plural_dimensions_and_query_field_params(monkeypatch) -> None:
+    import asyncio
+    from types import SimpleNamespace
+
+    from starlette.requests import Request
+
+    from backend import config as svcconfig
+    from backend.utils.remote_access import _enforce_service_and_pii_scope
+
+    monkeypatch.setattr(svcconfig, "load_config", lambda sid: {"service_id": sid} if sid == _SVC else None)
+    monkeypatch.setattr(svcconfig, "get_cdn_service_id_map", lambda: {})
+    session = SimpleNamespace(role="analyst_masked", pii_policy={"mask_ips": True}, service_ids=[_SVC])
+
+    def _make_req(method: str, path: str, query_string: bytes = b"", body: bytes = b"") -> Request:
+        async def _receive():
+            return {"type": "http.request", "body": body, "more_body": False}
+
+        headers = [(b"content-type", b"application/json")] if body else []
+        scope = {
+            "type": "http",
+            "app": None,
+            "method": method,
+            "path": path,
+            "query_string": query_string,
+            "headers": headers,
+        }
+        return Request(scope, _receive)
+
+    r_dims_blocked = asyncio.run(
+        _enforce_service_and_pii_scope(
+            _make_req("POST", f"/api/services/{_SVC}/bubbleup", body=b'{"dimensions": ["ip"]}'),
+            session,
+        )
+    )
+    assert r_dims_blocked is not None and r_dims_blocked.status_code == 403
+
+    r_qdim_blocked = asyncio.run(
+        _enforce_service_and_pii_scope(
+            _make_req("GET", f"/api/services/{_SVC}/breakdown", query_string=b"dimension=ip"),
+            session,
+        )
+    )
+    assert r_qdim_blocked is not None and r_qdim_blocked.status_code == 403
+
+    r_qfield_blocked = asyncio.run(
+        _enforce_service_and_pii_scope(
+            _make_req("GET", f"/api/services/{_SVC}/breakdown", query_string=b"field=client_ip"),
+            session,
+        )
+    )
+    assert r_qfield_blocked is not None and r_qfield_blocked.status_code == 403
+
+    r_dims_allowed = asyncio.run(
+        _enforce_service_and_pii_scope(
+            _make_req("POST", f"/api/services/{_SVC}/bubbleup", body=b'{"dimensions": ["url"]}'),
+            session,
+        )
+    )
+    assert r_dims_allowed is None

@@ -433,16 +433,17 @@ impl<'a, S: StateStore> AuthService<'a, S> {
         let challenge_id = encode(&random);
         let challenge = encode(&Sha256::digest([b"challenge".as_slice(), &random].concat()));
         let user_id = encode(&Sha256::digest([b"user".as_slice(), &random].concat()));
+        let invite_token = invite_token.map(str::trim).filter(|s| !s.is_empty());
         self.update(|state| {
-            self.sync_setup(state, now)?;
             let authority = match (grant, invite_token) {
-                (Some(token), None) => {
-                    self.valid_grant(state, token, now)?;
-                    RegistrationAuthority::Setup { grant_hash: hash(token), generation: state.setup.hash_generation.clone() }
-                }
-                (None, Some(token)) => {
+                (_, Some(token)) => {
                     valid_invite(state, &hash(token), now)?;
                     RegistrationAuthority::Invite { invite_hash: hash(token) }
+                }
+                (Some(token), None) => {
+                    self.sync_setup(state, now)?;
+                    self.valid_grant(state, token, now)?;
+                    RegistrationAuthority::Setup { grant_hash: hash(token), generation: state.setup.hash_generation.clone() }
                 }
                 _ => return Err(Error::Unauthorized),
             };
@@ -468,7 +469,6 @@ impl<'a, S: StateStore> AuthService<'a, S> {
         now: u64,
     ) -> Result<SignedIn, Error> {
         self.update(|state| {
-            self.sync_setup(state, now)?;
             let challenge = state
                 .challenges
                 .remove(challenge_id)
@@ -490,6 +490,7 @@ impl<'a, S: StateStore> AuthService<'a, S> {
                     grant_hash,
                     generation,
                 } => {
+                    self.sync_setup(state, now)?;
                     let grant = state
                         .setup_grants
                         .get(grant_hash)
@@ -1144,5 +1145,41 @@ mod tests {
         // Duplicate logout returns Ok(false) and leaves auth_epoch at 1
         assert!(!auth.logout(&token, "192.0.2.1", 101).unwrap());
         assert_eq!(auth.auth_epoch().unwrap(), 1);
+    }
+
+    #[test]
+    fn invite_registration_options_succeeds_with_stale_grant_and_missing_setup_hash() {
+        let key = vec![7u8; 32];
+        let cfg = AuthConfig::new("https://logs.example.com", key, None).unwrap();
+        let store = MemoryStore::default();
+        let mut state = AuthState::default();
+        let invite_tok = "invite-tok-1";
+        state.invites.insert(
+            hash(invite_tok),
+            Invite {
+                id: "inv-1".into(),
+                display_name: "Invited User".into(),
+                role: Role::AnalystNoPii,
+                expires_at: 200,
+                revoked: false,
+                used: false,
+                created_by: "admin".into(),
+                accepted_at: None,
+                user_id: None,
+            },
+        );
+        assert!(store.compare_and_swap(None, &state).unwrap());
+        let auth = AuthService::new(&store, &cfg);
+        let opts = auth
+            .registration_options(
+                Some("stale-setup-grant"),
+                Some(invite_tok),
+                "Invited User",
+                "192.0.2.1",
+                100,
+                [9u8; 32],
+            )
+            .expect("invite must succeed even when stale setup grant cookie and None setup_hash are present");
+        assert!(!opts.challenge_id.is_empty());
     }
 }

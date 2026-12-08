@@ -1237,7 +1237,12 @@ type SectionRollup = {
   label: string;
   eligible: (path: string, params: Record<string, unknown>) => boolean;
   /** Starts side reads alongside the summaries and returns how to finish their answer. */
-  decorate?: (start: string, end: string, params: Record<string, unknown>) => (answer: unknown) => Promise<unknown>;
+  decorate?: (
+    start: string,
+    end: string,
+    params: Record<string, unknown>,
+    signal?: AbortSignal,
+  ) => (answer: unknown) => Promise<unknown>;
 };
 
 type NgwafBotsEdgePayload = {
@@ -1264,6 +1269,7 @@ function securityNgwafBotsDecorator(
   start: string,
   end: string,
   params: Record<string, unknown>,
+  signal?: AbortSignal,
 ): (answer: unknown) => Promise<unknown> {
   const sections = Array.isArray(params.sections)
     ? params.sections.map(String)
@@ -1281,7 +1287,7 @@ function securityNgwafBotsDecorator(
   const bucketSeconds = Math.max(60, Math.trunc(Number(params.bucket_seconds) || 60));
   const pending: Promise<NgwafBotsEdgePayload | null> = (async () => {
     try {
-      const svcRes = await fetchCloudMetadata("/api/services", new AbortController().signal);
+      const svcRes = await fetchCloudMetadata("/api/services", signal ?? new AbortController().signal);
       if (!svcRes.ok) return null;
       const payload = (await svcRes.json()) as {
         services?: Array<{ service_id?: string; ngwaf_workspace_id?: string | null; ngwaf_configured?: boolean }>;
@@ -1294,7 +1300,7 @@ function securityNgwafBotsDecorator(
         to: end,
         bucket_seconds: String(bucketSeconds),
       });
-      return await adminRequest<NgwafBotsEdgePayload>(`/api/security/ngwaf-bots?${qs.toString()}`);
+      return await adminRequest<NgwafBotsEdgePayload>(`/api/security/ngwaf-bots?${qs.toString()}`, { signal });
     } catch {
       return null;
     }
@@ -1514,7 +1520,12 @@ async function cloudSectionRollup(
       ? await loadServiceRollupFlags(serviceId, request.signal)
       : {};
   assertAdapterEpoch(request, entryMetaEpoch);
-  const finish = route.decorate?.(start, end, { ...params, ...serviceId ? { service_id: serviceId } : {} });
+  const finish = route.decorate?.(
+    start,
+    end,
+    { ...params, ...serviceId ? { service_id: serviceId } : {} },
+    request.signal,
+  );
   try {
     // Share the main-thread catalog-manifest + fetchJson cache with concurrent
     // rum/live-events scans so the rollup worker does not issue a duplicate
@@ -1953,11 +1964,18 @@ function resolveRequestMaskIpsAndRole(
   maskIps: boolean;
   role: ProductRole;
 } {
-  const role = useSessionRoleStore.getState().role;
+  const storeRole = useSessionRoleStore.getState().role;
+  const bootstrapRole =
+    _lastBootstrapRole !== null ? normalizeProductRole(_lastBootstrapRole) : null;
+  const role =
+    bootstrapRole !== null && productRoleMasksPii(bootstrapRole)
+      ? bootstrapRole
+      : storeRole;
   const isNoPii =
     Boolean(params.mask_ips) ||
     request.headers.get("x-mask-ips") === "1" ||
-    productRoleMasksPii(role);
+    productRoleMasksPii(role) ||
+    _lastBootstrapMaskIps;
   return {
     maskIps: isNoPii,
     role,
@@ -2647,7 +2665,7 @@ async function handleCloudRequestInner(
     if (control) return control;
     if (isNativeCloudRoute(request.method, path)) return null;
     assertAdapterEpoch(request, entryMetaEpoch);
-    const response = await cloudScoringRead(request);
+    const response = await cloudScoringRead(request, { maskIps: controlRoomPrivacy(request).maskIps });
     assertAdapterEpoch(request, entryMetaEpoch);
     return response ?? unsupportedCloudEndpoint(request);
   }
@@ -2947,12 +2965,15 @@ async function handleCloudRequestInner(
                 prepared,
                 scoringRouteName,
                 (onChunk) => runChunkedPlan(chunkPlan, prepared.signal, onChunk),
-                { loadRange: scoringScans.get(prepared) },
+                { loadRange: scoringScans.get(prepared), maskIps: controlRoomPrivacy(prepared).maskIps },
               ),
               prepared,
             )
           : /\/scoring\//.test(path)
-            ? await cloudScoringRead(prepared, { loadRange: scoringScans.get(prepared) })
+            ? await cloudScoringRead(prepared, {
+                loadRange: scoringScans.get(prepared),
+                maskIps: controlRoomPrivacy(prepared).maskIps,
+              })
             : await dispatchCloudRequest(prepared, origin, cloudReadContext(prepared), entryMetaEpoch);
         cloudReadContext(prepared).assertCurrent();
         assertAdapterEpoch(prepared, entryMetaEpoch);

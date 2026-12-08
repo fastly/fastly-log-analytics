@@ -252,6 +252,7 @@ def _background_startup():
             except Exception as e:
                 logging.warning("[fastapi] bot matcher prewarm failed (first request pays the compile): %s", e)
 
+            executor: ThreadPoolExecutor | None = None
             try:
                 from backend.cron.scheduler import get_scheduler
 
@@ -277,10 +278,12 @@ def _background_startup():
                     logging.info(
                         "[fastapi] Some services are taking longer to initialize; continuing startup in background."
                     )
-                executor.shutdown(wait=False)
 
             except Exception as e:
                 logging.error("[fastapi] Background startup error: %s", e, exc_info=True)
+            finally:
+                if executor is not None:
+                    executor.shutdown(wait=False)
     finally:
         _startup_complete = True
         for _mod_name in ("backend.routers.root_system", "backend.main"):

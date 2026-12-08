@@ -379,7 +379,7 @@ def configure_root_system(app: FastAPI) -> None:
 try:
     from importlib.metadata import version as _pkg_version
 
-    _APP_VERSION = _pkg_version("fastly-log-analytics")
+    _APP_VERSION = re.sub(r"(\d+)b(\d+)$", r"\1-beta\2", _pkg_version("fastly-log-analytics"))
 except Exception:
     _APP_VERSION = "3.0.0-beta1"
 

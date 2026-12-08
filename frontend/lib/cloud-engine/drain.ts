@@ -1,3 +1,5 @@
+import { scrubIpText } from "./query";
+
 export type PatternCluster = {
   template: string;
   count: number;
@@ -195,6 +197,9 @@ export function clusterUrlsWithDrain(
   const clusterStats = templates.map((t) => {
     let tmplStr = "/" + t.join("/");
     if (tmplStr === "/") tmplStr = "/";
+    if (maskIps) {
+      tmplStr = scrubIpText(tmplStr);
+    }
     return {
       templateTokens: t,
       template: tmplStr,
@@ -240,7 +245,7 @@ export function clusterUrlsWithDrain(
         if (c.sampleUrls.length < 5) {
           let url = row.url;
           if (maskIps) {
-             url = url.replace(IP_REGEX, "***");
+            url = scrubIpText(url);
           }
           c.sampleUrls.push(url);
         }

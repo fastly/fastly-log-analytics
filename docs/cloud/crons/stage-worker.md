@@ -20,7 +20,7 @@ Maintenance originally ran at the end of the clock tick on whatever calls ingest
    - `service_id`, `run_id`, `tick_id` (the tick row's `event_id`, fixed up front), `trigger`, `actor`, `bucket`;
    - `start = cron:state.maint_next`.
 2. It passes the request to the ingest coordinator as `Options.extra` (`mod.rs:2411-2417`). The coordinator sends it with the shard workers in one `worker_dispatch` batch. When there is no ingest work, the batch carries only the stage request. Dispatch happens only within the first 10 s of the tick (`DISPATCH_BY`). The coordinator waits for replies until `DRAIN_AT` (32 s).
-3. Ingest reserves `RAW_DELETE_CALLS` (5) for raw delete. Raw delete keeps `TICK_TAIL` (4) for the tick row, the `cron:state` CAS and its conflict retry. Shards, the stage request and the coordinator's own calls share the rest. The tick never skips ingest for maintenance.
+3. Ingest reserves `RAW_DELETE_CALLS` (5) for raw delete. Raw delete keeps `TICK_TAIL` (6) for the tick row, the `cron:state` CAS and its conflict retry. Shards, the stage request and the coordinator's own calls share the rest. The tick never skips ingest for maintenance.
 
 **Worker** (`handle_worker_stage`, `compute/cloud/src/admin/stage.rs:84-159`; route in `sdk.rs:2249-2250`)
 1. Requires the `x-flp-worker-key` peer secret (`ingest::worker::authorized`), like `/_internal/ingest` and `/_internal/delete`. A bad key gets 403, and a malformed or invalid body gets 400.
