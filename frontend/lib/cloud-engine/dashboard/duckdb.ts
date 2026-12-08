@@ -1,5 +1,5 @@
 import { sqlEscape } from "@/lib/sqlBuilder";
-import { SourceCoverageError, sourceFieldsFromMarker } from "../source-coverage";
+import { legacyFieldHasValueEvidence, SourceCoverageError, sourceFieldsFromMarker } from "../source-coverage";
 import type {
   Aggregator,
   FieldAggregate,
@@ -1030,7 +1030,25 @@ async function readSourceCoverage(
   if (!values || values.length !== markers.numRows || markers.numRows > 256) {
     covered.clear();
   } else {
+    if (values.some((marker: unknown) => marker == null)) {
+      const candidates = [...covered].filter(legacyFieldHasValueEvidence);
+      for (const field of covered) if (!legacyFieldHasValueEvidence(field)) covered.delete(field);
+      if (candidates.length) {
+        const missing = await backend.query(
+          `SELECT ${candidates.map((field, i) =>
+            `count(*) FILTER (WHERE ${sqlIdent(field)} IS NULL) AS c${i}`).join(", ")} ` +
+          `FROM ${relation} WHERE (${where}) AND "_fla_source_fields_v1" IS NULL`,
+          signal,
+        );
+        signal?.throwIfAborted();
+        for (const [i, field] of candidates.entries()) {
+          const counts = missing.getChild(`c${i}`)?.toJSON();
+          if (!counts || counts.length !== 1 || counts[0] == null || Number(counts[0]) !== 0) covered.delete(field);
+        }
+      }
+    }
     for (const marker of values) {
+      if (marker == null) continue;
       const available = sourceFieldsFromMarker(marker, covered);
       for (const field of covered) if (!available.has(field)) covered.delete(field);
     }
@@ -1138,6 +1156,7 @@ export class DuckDBAnalyticalEngine extends ParquetBindingStore {
           group,
           [{ names: group.names, fromMs, toMs }],
           [...aggregator.fields, ...filters.map((filter) => filter.field),
+            ...(options.sourceCoverageFields ?? []), ...(options.captureSourceCoverageFields ?? []),
             ...(options.sourceCoverageFields?.length || options.captureSourceCoverageFields?.length
               ? ["_fla_source_fields_v1"] : [])],
           customTypes,
@@ -1197,6 +1216,7 @@ export class DuckDBAnalyticalEngine extends ParquetBindingStore {
             group,
             parts,
             [...fields, ...filters.map((filter) => filter.field),
+              ...(options.sourceCoverageFields ?? []),
               ...(options.sourceCoverageFields?.length ? ["_fla_source_fields_v1"] : [])],
             customTypes,
           );

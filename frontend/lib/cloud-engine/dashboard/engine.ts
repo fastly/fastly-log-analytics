@@ -1,7 +1,7 @@
 import { GENERATED_VIRTUAL_CSV_COLUMNS } from "../../generated/catalogMeta.generated";
 import { BOT_UA_CLASSIFY_LIMIT } from "../bots/classify";
 import { fetchLanes, rawLaneForBytes } from "../fetch-lanes";
-import { SourceCoverageError, sourceFieldsFromMarker } from "../source-coverage";
+import { SourceCoverageError, sourceFieldsFromRow } from "../source-coverage";
 import { isCdnHit } from "./cdn-cache";
 import {
   FIELD_DUCKDB_TYPES,
@@ -2750,9 +2750,9 @@ async function collectAggregator(
         const ts = timestampMs(timestamps[i]);
         if (ts === null || ts < fromMs || ts >= toMs) continue;
         const marker = markers?.[i];
-        if (marker === previous) continue;
+        if (marker != null && marker === previous) continue;
         previous = marker;
-        if (sourceFieldsFromMarker(marker, requiredSources).size !== requiredSources.size) {
+        if (sourceFieldsFromRow(marker, requiredSources, (field) => decoded.columns.get(field)?.[i]).size !== requiredSources.size) {
           throw new SourceCoverageError();
         }
       }
@@ -2773,9 +2773,9 @@ async function collectAggregator(
         const timestamps = decoded.columns.get("timestamp")!;
         let previous: unknown = Symbol();
         for (let i = 0; i < decoded.rows && available.size; i++) {
-          if (timestampMs(timestamps[i]) === null || markers?.[i] === previous) continue;
+          if (timestampMs(timestamps[i]) === null || (markers?.[i] != null && markers[i] === previous)) continue;
           previous = markers?.[i];
-          const covered = sourceFieldsFromMarker(previous, available);
+          const covered = sourceFieldsFromRow(previous, available, (field) => decoded.columns.get(field)?.[i]);
           for (const field of available) if (!covered.has(field)) available.delete(field);
         }
         rollupForFile.sourceFields = [...available];

@@ -18,3 +18,21 @@ export function sourceFieldsFromMarker(marker: unknown, fields: ReadonlySet<stri
     return byte.length === 2 && (parseInt(byte, 16) & (1 << (slot % 8))) !== 0;
   }));
 }
+
+export function sourceFieldsFromRow(
+  marker: unknown,
+  fields: ReadonlySet<string>,
+  valueOf: (field: string) => unknown,
+): Set<string> {
+  if (marker != null) return sourceFieldsFromMarker(marker, fields);
+  return new Set([...fields].filter((field) => {
+    const value = valueOf(field);
+    return legacyFieldHasValueEvidence(field) && value != null
+      && !(typeof value === "number" && Number.isNaN(value));
+  }));
+}
+
+// Legacy string and custom fields can be truncated to an empty or partial value.
+export function legacyFieldHasValueEvidence(field: string): boolean {
+  return field === "status";
+}

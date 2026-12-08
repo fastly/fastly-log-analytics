@@ -2117,6 +2117,72 @@ describe("dashboard filters", () => {
     })).rejects.toThrow(/source.*coverage/i);
   });
 
+  it("filters legacy Parquet when every historical status value is present", async () => {
+    const key = "pq/legacy-status.parquet";
+    const from = "2026-10-29T10:00:00Z";
+    const to = "2026-10-29T10:05:00Z";
+    const source = fixtureSource([{
+      files: [manifestEntry(key, from, to, 3)],
+      next_cursor: null,
+      complete: true,
+    }], { [key]: parquetFixture([
+      row(5), row(10, { status: 500 }), row(15),
+    ], ["_fla_source_fields_v1"]) });
+    const result = await runDashboard(source, {
+      from, to, filters: [f("include", "status", "200")], concurrency: 1,
+    });
+    expect(result.totalRequests).toBe(2);
+  });
+
+  it("filters legacy status through projected Parquet range reads", async () => {
+    rangedReadsOnly();
+    const key = "pq/legacy-status-ranged.parquet";
+    const n = 6000;
+    let seed = 7;
+    const id = () => Array.from({ length: 12 }, () => {
+      seed = (seed * 1103515245 + 12345) % 2147483648;
+      return seed.toString(16).padStart(8, "0");
+    }).join("");
+    const bytes = parquetWriteBuffer({ codec: "SNAPPY", columnData: [
+      { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: n }, (_, i) => new Date(T0 + i)) },
+      { name: "status", type: "INT32", data: Array.from({ length: n }, (_, i) => i % 2 ? 500 : 200) },
+      { name: "rid", type: "STRING", data: Array.from({ length: n }, id) },
+    ] });
+    const from = "2026-10-29T10:00:00Z";
+    const to = "2026-10-29T10:05:00Z";
+    const page = { files: [{ ...manifestEntry(key, from, to, n), size: bytes.byteLength }], next_cursor: null, complete: true };
+    const source = fixtureSource([page], { [key]: bytes });
+    const ranges: [number, number][] = [];
+    const result = await runDashboard({
+      ...source,
+      openParquet: async () => ({ kind: "http", url: "https://example.test/legacy", cached: false }),
+      fetchRange: async (_file, start, end) => {
+        ranges.push([start, end]);
+        return bytes.slice(start, end);
+      },
+    }, { from, to, filters: [f("include", "status", "200")], concurrency: 1 });
+    expect(result.totalRequests).toBe(n / 2);
+    expect(ranges.length).toBeGreaterThan(0);
+    expect(ranges.reduce((total, [start, end]) => total + end - start, 0)).toBeLessThan(bytes.byteLength);
+  });
+
+  it("searches legacy status values without inferring coverage from a missing row", async () => {
+    const key = "pq/legacy-status-search.parquet";
+    const from = "2026-10-29T10:00:00Z";
+    const to = "2026-10-29T10:05:00Z";
+    const makeSource = (rows: FixtureRow[]) => fixtureSource([{
+      files: [manifestEntry(key, from, to, rows.length)],
+      next_cursor: null,
+      complete: true,
+    }], { [key]: parquetFixture(rows, ["_fla_source_fields_v1"]) });
+    expect(await searchFieldValues(makeSource([row(5), row(10, { status: 500 })]), {
+      from, to, column: "status", query: "20",
+    })).toEqual([{ value: 200, count: 1 }]);
+    await expect(searchFieldValues(makeSource([row(5), row(10, { status: null })]), {
+      from, to, column: "status", query: "20",
+    })).rejects.toThrow(/source.*coverage/i);
+  });
+
   it("does not trust legacy cached rollups for filters or field search", async () => {
     const key = "pq/legacy-rollup.parquet";
     const from = "2026-10-29T10:00:00Z";

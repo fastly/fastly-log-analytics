@@ -4,7 +4,7 @@ import { parquetMetadata, type SchemaElement } from "hyparquet";
 import { parquetWriteBuffer } from "hyparquet-writer";
 import { createNodeBackend, DuckDBAnalyticalEngine, FIELD_DUCKDB_TYPES, RUM_ERRORS_COLUMNS, RUM_VITALS_COLUMNS } from "./duckdb";
 import { parquetQuerySchema } from "./parquet-projection";
-import { parquetFixture } from "./test-fixtures";
+import { fixtureSourceMarker, parquetFixture } from "./test-fixtures";
 import { Aggregator } from "./engine";
 import { CARD_FIELDS } from "./summaries";
 import { CloudBudgetError, MAX_REGISTERED_BYTES } from "./budget";
@@ -12,6 +12,103 @@ import { GENERATED_CLOUD_WIRE_SLOTS } from "../../generated/catalogMeta.generate
 import { SourceCoverageError } from "../source-coverage";
 
 describe("bounded complete Parquet bindings", () => {
+  it("filters real legacy Parquet only when every historical status is present", async () => {
+    const engine = new DuckDBAnalyticalEngine();
+    const t = 1700000000000;
+    const file = (statuses: (number | null)[]) => parquetWriteBuffer({ columnData: [
+      { name: "timestamp", type: "TIMESTAMP", data: statuses.map((_, i) => new Date(t + i)) },
+      { name: "status", type: "INT32", data: statuses },
+    ] });
+    const options = { sourceCoverageFields: ["status"] };
+    const filters = [{ field: "status", value: "200", mode: "include" as const }];
+    const target = () => new Aggregator(t, t + 60_000, ["status"]);
+    try {
+      const historical = file([200, 500, 200]);
+      const agg = target();
+      await engine.queryParquetIntoAggregator(
+        { kind: "buffer", bytes: historical }, t, t + 60_000, filters, agg, options,
+      );
+      expect(agg.totalRequests).toBe(2);
+      await engine.ingestFile("old", "old.parquet", historical);
+      const retained = target();
+      await engine.queryIntoAggregator(["old"], t, t + 60_000, filters, retained, options);
+      expect(retained.totalRequests).toBe(2);
+      const perFile = target();
+      await engine.queryParquetPerFile(
+        [{ access: { kind: "buffer", bytes: historical }, target: perFile, fromMs: t, toMs: t + 60_000 }],
+        filters, options,
+      );
+      expect(perFile.totalRequests).toBe(2);
+      await expect(engine.queryParquetIntoAggregator(
+        { kind: "buffer", bytes: file([200, null]) }, t, t + 60_000, filters, target(), options,
+      )).rejects.toBeInstanceOf(SourceCoverageError);
+      const missingStatus = parquetWriteBuffer({ columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(t)] },
+      ] });
+      await expect(engine.queryParquetIntoAggregator(
+        { kind: "buffer", bytes: missingStatus }, t, t + 60_000, filters, target(), options,
+      )).rejects.toBeInstanceOf(SourceCoverageError);
+      const truncated = parquetWriteBuffer({ columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(t)] },
+        { name: "host", type: "STRING", data: [""] },
+      ] });
+      await expect(engine.queryParquetIntoAggregator(
+        { kind: "buffer", bytes: truncated }, t, t + 60_000,
+        [{ field: "host", value: "example.com", mode: "exclude" }],
+        new Aggregator(t, t + 60_000, ["host"]), { sourceCoverageFields: ["host"] },
+      )).rejects.toBeInstanceOf(SourceCoverageError);
+      for (const marker of ["00:", "invalid"]) {
+        const marked = parquetWriteBuffer({ columnData: [
+          { name: "timestamp", type: "TIMESTAMP", data: [new Date(t)] },
+          { name: "status", type: "INT32", data: [200] },
+          { name: "_fla_source_fields_v1", type: "STRING", data: [marker] },
+        ] });
+        await expect(engine.queryParquetIntoAggregator(
+          { kind: "buffer", bytes: marked }, t, t + 60_000, filters, target(), options,
+        )).rejects.toBeInstanceOf(SourceCoverageError);
+      }
+    } finally {
+      await engine.reset();
+    }
+  });
+
+  it("checks mixed old and new files over each file's requested time range", async () => {
+    const engine = new DuckDBAnalyticalEngine();
+    const t = 1700000000000;
+    const legacy = parquetWriteBuffer({ columnData: [
+      { name: "timestamp", type: "TIMESTAMP", data: [new Date(t), new Date(t + 1000)] },
+      { name: "status", type: "INT32", data: [200, null] },
+    ] });
+    const current = parquetWriteBuffer({ columnData: [
+      { name: "timestamp", type: "TIMESTAMP", data: [new Date(t)] },
+      { name: "status", type: "INT32", data: [200] },
+      { name: "_fla_source_fields_v1", type: "STRING", data: [fixtureSourceMarker(["status"])] },
+    ] });
+    const filters = [{ field: "status", value: "200", mode: "include" as const }];
+    const options = { sourceCoverageFields: ["status"] };
+    const target = () => new Aggregator(t, t + 2000, ["status"]);
+    const oldTarget = target();
+    const newTarget = target();
+    try {
+      await engine.queryParquetPerFile([
+        { access: { kind: "buffer", bytes: legacy }, target: oldTarget, fromMs: t, toMs: t + 1000 },
+        { access: { kind: "buffer", bytes: current }, target: newTarget, fromMs: t, toMs: t + 2000 },
+      ], filters, options);
+      expect([oldTarget.totalRequests, newTarget.totalRequests]).toEqual([1, 1]);
+      await expect(engine.queryParquetPerFile([
+        { access: { kind: "buffer", bytes: legacy }, target: target(), fromMs: t, toMs: t + 2000 },
+        { access: { kind: "buffer", bytes: current }, target: target(), fromMs: t, toMs: t + 2000 },
+      ], filters, options)).rejects.toBeInstanceOf(SourceCoverageError);
+      const empty = target();
+      await engine.queryParquetIntoAggregator(
+        { kind: "buffer", bytes: legacy }, t + 3000, t + 4000, filters, empty, options,
+      );
+      expect(empty.totalRequests).toBe(0);
+    } finally {
+      await engine.reset();
+    }
+  });
+
   it("checks source coverage before applying a selective filter", async () => {
     const engine = new DuckDBAnalyticalEngine();
     const t = 1700000000000;
