@@ -49,6 +49,7 @@ describe("bounded complete Parquet bindings", () => {
       { name: "_fla_source_fields_v1", type: "STRING", data: markers },
     ] }) });
     const unknown = file([marker, null]);
+    const disabledThenEnabled = file(["00:", marker]);
     const covered = file([marker, marker]);
     const options = { sourceCoverageFields: ["country"] };
     const filters = [{ field: "country", value: "US", mode: "exclude" as const }];
@@ -59,6 +60,9 @@ describe("bounded complete Parquet bindings", () => {
         .rejects.toBeInstanceOf(SourceCoverageError);
       await expect(engine.queryParquetPerFile(
         [{ access: unknown, target: target(), fromMs: t, toMs: t + 60_000 }], filters, options,
+      )).rejects.toBeInstanceOf(SourceCoverageError);
+      await expect(engine.queryParquetPerFile(
+        [{ access: disabledThenEnabled, target: target(), fromMs: t, toMs: t + 60_000 }], filters, options,
       )).rejects.toBeInstanceOf(SourceCoverageError);
       await expect(engine.queryParquetPerFile(
         [{ access: covered, target: target(), fromMs: t, toMs: t + 60_000 }], filters, options,

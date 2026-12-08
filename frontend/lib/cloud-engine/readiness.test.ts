@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { measureCloudQuery } from "./readiness";
 import { setCloudModeRuntime } from "./mode";
+import { SourceCoverageError } from "./source-coverage";
 
 const V8_COV_SCALE = (globalThis as { __vitest_worker__?: { config?: { coverage?: { enabled?: boolean } } } }).__vitest_worker__?.config?.coverage?.enabled ? 3 : 1;
 
@@ -59,6 +60,23 @@ it("does not turn stale-view exceptions into successful readiness", async () => 
     await expect(measureCloudQuery("dashboard.bundle", async () => { throw error; })).rejects.toBe(error);
     expect(events).toMatchObject([{ state: "pending" }, { state: "error", totalRows: null, error: "Error: [redacted]" }]);
     expect(JSON.stringify(events)).not.toContain(error.message);
+  } finally {
+    window.removeEventListener("fla:cloud-query", listener);
+  }
+});
+
+it("identifies missing source coverage without reporting a successful query", async () => {
+  setCloudModeRuntime(true);
+  const events: unknown[] = [];
+  const listener = (event: Event) => events.push((event as CustomEvent).detail);
+  window.addEventListener("fla:cloud-query", listener);
+  try {
+    const error = new SourceCoverageError();
+    await expect(measureCloudQuery("dashboard.bundle", async () => { throw error; })).rejects.toBe(error);
+    expect(events).toMatchObject([
+      { state: "pending" },
+      { state: "error", code: "source_coverage", totalRows: null },
+    ]);
   } finally {
     window.removeEventListener("fla:cloud-query", listener);
   }

@@ -34,6 +34,7 @@ import {
   createUseSSEMock, type ReportLayoutChildArgs, type InteractiveDataTableMockProps,
 } from '../helpers/page-smoke'
 import * as apiLib from '@/lib/api'
+import { SourceCoverageError } from '@/lib/cloud-engine/source-coverage'
 import type { PlotlyChart } from '@/components/PlotlyChart'
 import React, { type ComponentProps } from 'react'
 
@@ -282,6 +283,21 @@ describe('Dashboard page & chart helpers', () => {
     renderWithQuery(<NuqsWrapper><DashboardPageClient /></NuqsWrapper>, { queryClient })
     expect(screen.getByText('Dashboard')).toBeInTheDocument()
     await waitFor(() => expect(screen.getByText('Traffic over Time')).toBeInTheDocument())
+  })
+
+  test('shows historical coverage as unavailable instead of displaying incomplete dashboard values', async () => {
+    mockGet.mockImplementation(async (url: string) => getOk(url.includes('/api/log-fields/catalog')
+      ? { fields: [], groups: [], presets: {} }
+      : { active_service_id: 'test-svc', services: [{ service_id: 'test-svc', name: 'Test' }] }))
+    mockPost.mockImplementation(async (url: string) => {
+      if (url === '/api/dashboard/bundle') throw new SourceCoverageError()
+      return postOk({})
+    })
+    const NuqsWrapper = withNuqsTestingAdapter()
+    renderWithQuery(<NuqsWrapper><DashboardPageClient /></NuqsWrapper>, { queryClient })
+    expect(await screen.findByText('Historical field coverage unavailable')).toBeInTheDocument()
+    expect(screen.getByText(/cannot verify the selected filters for all logs/i)).toBeInTheDocument()
+    expect(screen.queryByTestId('total-requests')).not.toBeInTheDocument()
   })
 
   test('renders help buttons and opens card explanation modal on Dashboard', async () => {

@@ -5,6 +5,7 @@ import { useRouter } from 'next/navigation'
 import { parseAsString, useQueryState } from 'nuqs'
 import { useQuery } from '@tanstack/react-query'
 import { client, extractApiError, unwrapClient, queryKeys, STALE_VIEW_RETRY_OPTIONS, throwIfStaleAggregates, isStaleDashboardViewError } from '@/lib/api'
+import { SourceCoverageError } from '@/lib/cloud-engine/source-coverage'
 import { isChartMetric, type ChartMetric, type FiltersPayload, type PlotlyLayout, type PlotlyRelayoutEvent, type PlotlyTrace } from '@/types/api'
 import type { components } from '@/types/api.generated'
 import { useFilterStore, useServiceStore } from '@/stores/filterStore'
@@ -492,6 +493,15 @@ function DashboardBody({
   const activeError = bundleQuery.isError && !isStalePreparing
     ? bundleQuery.error
     : (chartParamsChanged && chartQuery.isError && !isChartStalePreparing ? chartQuery.error : null)
+
+  if (activeError instanceof SourceCoverageError) {
+    return (
+      <div role="status" data-testid="source-coverage-unavailable" className="mb-6 rounded-md border border-amber-300 bg-amber-50 p-4 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-100">
+        <div className="font-semibold">Historical field coverage unavailable</div>
+        <p>Cannot verify the selected filters for all logs in this range. Older logs may not record which fields were enabled. Try a different range or remove the filter.</p>
+      </div>
+    )
+  }
 
   return (
     <>

@@ -1,5 +1,6 @@
 import { isNetworkFailure } from "./fetch-retry";
 import { isCloudMode } from "./mode";
+import { SourceCoverageError } from "./source-coverage";
 
 let sequence = 0;
 export type CloudQueryContext = { route: string; search: string };
@@ -3563,7 +3564,8 @@ export async function measureCloudQuery<T>(
     globalThis.dispatchEvent(new CustomEvent("fla:cloud-query", {
       detail: cancelled
         ? { ...detail, state: "cancelled", totalRows: null }
-        : { ...detail, state: "error", totalRows: null, error: failureReason(error) },
+        : { ...detail, state: "error", totalRows: null, error: failureReason(error),
+          ...(error instanceof SourceCoverageError ? { code: "source_coverage" } : {}) },
     }));
     throw error;
   }
