@@ -877,6 +877,31 @@ describe('ShareLogin & Sessions Pages', () => {
       for (const txt of ['/a', '/b', '200', '404']) expect(screen.getByText(txt)).toBeInTheDocument()
     })
 
+    it('shows requests in the same chronological order as the session detail page', async () => {
+      postMock.mockResolvedValue({
+        data: {
+          columns: ['timestamp', 'url'],
+          data: [
+            { timestamp: '2026-06-15T00:00:02.500Z', url: '/last' },
+            { timestamp: '2026-06-15T01:00:00.500+01:00', url: '/first' },
+            { timestamp: '2026-06-15T00:00:01.000Z', url: '/middle' },
+            { timestamp: '2026-06-15T00:00:00.500Z', url: '/same-time' },
+          ],
+        },
+      })
+      renderSessionDetail()
+      await screen.findByText('/last')
+      const rows = [...screen.getByRole('table').querySelectorAll('tbody tr')]
+      expect(rows.map((row) => row.querySelectorAll('td')[1]?.textContent)).toEqual([
+        '/first', '/same-time', '/middle', '/last',
+      ])
+      fireEvent.click(screen.getByRole('button', { name: 'timestamp' }))
+      const sortedRows = [...screen.getByRole('table').querySelectorAll('tbody tr')]
+      expect(sortedRows.map((row) => row.querySelectorAll('td')[1]?.textContent)).toEqual([
+        '/last', '/middle', '/first', '/same-time',
+      ])
+    })
+
     it('shows the Edge-only switch only when data.has_edge=true', () => {
       postMock.mockResolvedValue({ data: { columns: [], data: [], _is_cached: false } })
       const { rerender } = renderSessionDetail({ data: makeResponse([], { has_edge: false }) })

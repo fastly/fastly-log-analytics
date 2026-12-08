@@ -21,7 +21,7 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/comp
 import { cn, buildSessionDashboardUrl, buildSessionDetailUrl, buildStreamDetailUrl, formatBytes, formatCountMaybe } from '@/lib/utils'
 import { PopLabel } from '@/components/DataTable'
 import { OBJECT_TYPE_LABELS, STREAM_TYPE_LABELS, STREAMING_FORMAT_LABELS, cmcdLabel } from '@/app/streaming/_sections/StreamingConstants'
-import { durationMs, formatRequestEdge, requestLane } from '@/app/sessions/detail/trace'
+import { compareRequestTimes, durationMs, formatRequestEdge, parseRequestTime, requestLane } from '@/app/sessions/detail/trace'
 import type { Session, SessionDetailResponse, SessionsResponse } from '@/types/api'
 
 type SessionDetailRow = SessionDetailResponse['data'][number]
@@ -115,11 +115,14 @@ export function SessionDetail({
   const detailColumnNames = detailData?.columns
   const detailColumns: ColumnDef<SessionDetailRow>[] = React.useMemo(() => {
     if (!detailColumnNames) return []
-    return detailColumnNames.map((col) => {
+    return detailColumnNames.map<ColumnDef<SessionDetailRow>>((col) => {
       const colLabel = col === 'elapsed' ? 'Elapsed (ms)' : col === 'tcp_rtt' ? 'TCP RTT (ms)' : getFieldLabel(col)
       return {
         id: col,
         accessorFn: (row) => row[col],
+        sortFn: col === 'timestamp'
+          ? (a, b) => compareRequestTimes(parseRequestTime(a.original.timestamp), parseRequestTime(b.original.timestamp))
+          : undefined,
         meta: { label: colLabel },
         header: colLabel,
         cell: ({ row }) => {
@@ -290,7 +293,7 @@ export function SessionDetail({
             isLoading={isLoadingDetail}
             initialVisibility={initialDetailVisibility}
             initialColumnOrder={INITIAL_DETAIL_COLUMN_ORDER}
-            initialSorting={[{ id: 'timestamp', desc: true }]}
+            initialSorting={[{ id: 'timestamp', desc: false }]}
           />
         </div>
       </DialogContent>

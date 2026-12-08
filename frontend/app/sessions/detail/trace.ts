@@ -18,6 +18,16 @@ function text(value: unknown): string {
   return typeof value === 'string' ? value.trim() : ''
 }
 
+export function parseRequestTime(value: unknown): number {
+  return Date.parse(text(value))
+}
+
+export function compareRequestTimes(a: number, b: number): number {
+  if (!Number.isFinite(a)) return Number.isFinite(b) ? 1 : 0
+  if (!Number.isFinite(b)) return -1
+  return a - b
+}
+
 function positive(value: unknown): number | null {
   if (typeof value !== 'number' && typeof value !== 'string') return null
   const parsed = Number(value)
@@ -39,7 +49,7 @@ function urlKey(row: RequestRow): string | null {
 
 export function analyzeTrace(rows: RequestRow[]) {
   const requests = rows.map((row) => {
-    const time = Date.parse(text(row.timestamp))
+    const time = parseRequestTime(row.timestamp)
     const status = positive(row.status)
     const lane = requestLane(row.edge)
     const url = urlKey(row)
@@ -49,7 +59,7 @@ export function analyzeTrace(rows: RequestRow[]) {
       status: status !== null && Number.isInteger(status) && status >= 100 && status < 600 ? status : null,
       elapsed: durationMs(row.elapsed),
     }
-  }).sort((a, b) => (Number.isFinite(a.time) ? a.time : Infinity) - (Number.isFinite(b.time) ? b.time : Infinity))
+  }).sort((a, b) => compareRequestTimes(a.time, b.time))
 
   const timed = requests.filter((request) => Number.isFinite(request.time))
   const start = timed[0]?.time

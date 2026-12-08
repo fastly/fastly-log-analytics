@@ -3,6 +3,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { NuqsTestingAdapter } from 'nuqs/adapters/testing'
 import { afterEach, expect, it, vi } from 'vitest'
 import SessionDetailPage from '@/app/sessions/detail/page'
+import { analyzeTrace } from '@/app/sessions/detail/trace'
 import SessionDetailModal from '@/components/SessionDetailModal'
 import { setCloudModeRuntime } from '@/lib/cloud-engine/mode'
 
@@ -52,6 +53,16 @@ function request(at: number, status: number, overrides = {}) {
     ...overrides,
   }
 }
+
+it('orders equivalent timestamp formats stably and puts invalid times last in the trace', () => {
+  const trace = analyzeTrace([
+    request(2, 202),
+    request(0, 200, { timestamp: '2026-11-18T20:00:00+01:00' }),
+    request(0, 201),
+    request(0, 203, { timestamp: 'invalid' }),
+  ])
+  expect(trace.requests.map(({ row }) => row.status)).toEqual([200, 201, 202, 203])
+})
 
 it('uses the link service and filters evidence without confusing shield success with recovery', async () => {
   post.mockResolvedValue({
