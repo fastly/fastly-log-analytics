@@ -3589,6 +3589,9 @@ fn write_insight_source_coverage(rows: &[Rows], bucket: i64, out: &mut Out) {
     let mut common: Option<BTreeSet<String>> = None;
     let mut previous = None;
     for row in rows {
+        if row.live_rows.is_empty() {
+            continue;
+        }
         let Some(values): Option<&StringArray> = col(row.batch, "_fla_source_fields_v1") else {
             return;
         };
