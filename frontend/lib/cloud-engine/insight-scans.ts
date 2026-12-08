@@ -220,17 +220,18 @@ export const DETECTOR_SCAN_COLUMNS: Record<string, readonly string[]> = {
 };
 
 /**
- * Splits a follow-up's detectors into smaller follow-ups: the window-only
- * detectors (when baseline ones accompany them), then one per coalesced scan,
- * so each reads only its own scan's columns.
+ * Splits a follow-up by coalesced scan and baseline need so an expensive
+ * detector does not force unrelated detectors to load its columns or history.
  */
 export function insightFollowUpChunks(detectors: readonly string[]): { ids: string[]; windowOnly: boolean }[] {
   const windowIds = detectors.filter((id) => CURRENT_WINDOW_INSIGHT_DETECTORS.has(id));
   const baselineIds = detectors.filter((id) => !CURRENT_WINDOW_INSIGHT_DETECTORS.has(id));
-  const chunks = windowIds.length && baselineIds.length ? [{ ids: windowIds, windowOnly: true }] : [];
-  for (const scan of Object.values(INSIGHT_SCANS)) {
-    const ids = baselineIds.filter((id) => (scan.ids as readonly string[]).includes(id));
-    if (ids.length) chunks.push({ ids, windowOnly: false });
+  const chunks: { ids: string[]; windowOnly: boolean }[] = [];
+  for (const [candidates, windowOnly] of [[windowIds, true], [baselineIds, false]] as const) {
+    for (const scan of Object.values(INSIGHT_SCANS)) {
+      const ids = candidates.filter((id) => (scan.ids as readonly string[]).includes(id));
+      if (ids.length) chunks.push({ ids, windowOnly });
+    }
   }
   return chunks;
 }

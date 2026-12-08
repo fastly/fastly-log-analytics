@@ -50,7 +50,7 @@ import {
   type InsightsRequest,
 } from "./insights";
 import { CACHE_COLLAPSE_COLUMNS, insightFollowUpChunks, insightScanColumns, insightsOverBudget, queryCloudInsights, queryCloudCacheCollapse } from "./insight-scans";
-import { INSIGHTS_DEFERRED, insightsDeferredDetectors, insightsSchemaUnevaluatedDetectors } from "./insights-rollup";
+import { insightsDeferredDetectors, insightsSchemaUnevaluatedDetectors } from "./insights-rollup";
 import {
   CLOUD_SCORING_SCAN_ROUTES,
   cloudScoringPreflight,
@@ -1817,10 +1817,8 @@ async function cloudInsightsBaseline(
   const body = await request.clone().json() as Record<string, unknown>;
   assertAdapterEpoch(request, entryMetaEpoch);
   const detectors = Array.isArray(body.detectors) ? body.detectors as string[] : null;
-  if (detectors && detectors.length > 0 && (
-    detectors.every((id) => CURRENT_WINDOW_INSIGHT_DETECTORS.has(id) && id !== "content_discovery") ||
-    detectors.some((id) => INSIGHTS_DEFERRED.has(id))
-  )) {
+  if (detectors && detectors.length > 0 &&
+    detectors.every((id) => CURRENT_WINDOW_INSIGHT_DETECTORS.has(id) && id !== "content_discovery")) {
     return null;
   }
   const filters = filtersPayloadToPredicates(body.filters as Parameters<typeof filtersPayloadToPredicates>[0], undefined);
@@ -3011,17 +3009,19 @@ async function insightsFollowUpOverBudget(
     }
     skipped.push(insightsOverBudget({ ...body, detectors: chunk.ids } as OverBudgetBody, detail));
   }
-  if (evaluated.length === 0) {
+  if (evaluated.length === 0 && skipped.length === 0) {
     console.warn(`flp: /insights ${body.detectors.join(", ")} not evaluated: ${error.message}`);
     return jsonResponse(insightsOverBudget(body as OverBudgetBody, error.detail), request);
   }
   // Every scan covers the same selected window and baseline, so any envelope frames the answer.
-  const frame = evaluated[0];
+  const frame = evaluated[0] ?? skipped[0];
   const envelopes = evaluated;
   const byId = new Map<string, InsightCard>();
   for (const card of [...envelopes, ...skipped].flatMap((envelope) => envelope.insights)) byId.set(card.id, card);
   const unsupported = envelopes.flatMap((envelope) => envelope.unsupported_detectors ?? []);
   const unavailable = envelopes.flatMap((envelope) => envelope.unavailable_detectors ?? []);
+  const unevaluated = new Map([...envelopes, ...skipped].flatMap((envelope) =>
+    (envelope.unevaluated_detectors ?? []).map((detector) => [detector.id, detector] as const)));
   const unevaluatedIds = skipped.flatMap((envelope) => envelope.insights.map((card) => card.id));
   if (unevaluatedIds.length) {
     console.warn(`flp: /insights ${unevaluatedIds.join(", ")} not evaluated (evaluated ${
@@ -3038,7 +3038,10 @@ async function insightsFollowUpOverBudget(
       frame.baseline_hours,
       frame.window_total_requests ?? 0,
     ),
-    unevaluated_detectors: [...envelopes, ...skipped].flatMap((envelope) => envelope.unevaluated_detectors ?? []),
+    unevaluated_detectors: INSIGHT_DEFINITIONS.flatMap(({ id }) => {
+      const detector = unevaluated.get(id);
+      return detector ? [detector] : [];
+    }),
     ...(unsupported.length ? { unsupported_detectors: unsupported } : {}),
     ...(unavailable.length ? { unavailable_detectors: unavailable } : {}),
   }, request);

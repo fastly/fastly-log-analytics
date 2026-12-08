@@ -2251,7 +2251,7 @@ describe("adapter.ts domain route dispatching", () => {
       }),
     }));
     expect(mixedRes?.status).toBe(200);
-    expect(insightsBaselineFromRollup).not.toHaveBeenCalled();
+    expect(insightsBaselineFromRollup).toHaveBeenCalledOnce();
     expect(vi.mocked(ensureCloudRange).mock.calls[0][0]).toBe(new Date(Date.parse(end) - 192 * 3_600_000).toISOString());
     expect(vi.mocked(ensureCloudRange).mock.calls[0][4]?.projection).toMatchObject({
       maxBytes: 16 * 1024 * 1024,
@@ -2311,6 +2311,88 @@ describe("adapter.ts domain route dispatching", () => {
     });
     expect((await followUp())?.status).toBe(200);
     expect(vi.mocked(ensureCloudRange).mock.calls.map(([from]) => from)).toEqual([iso(end - 192 * hour)]);
+  });
+
+  it("uses baseline summary coverage for formerly deferred detectors instead of scanning the baseline raw", async () => {
+    const hour = 3_600_000;
+    const end = Date.parse("2026-11-06T00:00:00Z");
+    const rollup = mergeRollups([]);
+    rollup.present = new Set(["ins_lat/asn_metro"]);
+    rollup.groups = new Map([["ins_lat", new Map([["asn_metro", new Map()]])]]);
+    vi.mocked(insightsBaselineFromRollup).mockClear().mockResolvedValueOnce({
+      rollup, dataFromMs: end - 192 * hour, dataThroughMs: end - 24 * hour,
+    });
+    vi.mocked(ensureCloudRange).mockClear().mockImplementationOnce(async (from) => {
+      if (Date.parse(from) < end - 24 * hour) {
+        throw new CloudBudgetError("raw baseline exceeds budget", {
+          unit: "bytes", needed: 288 * 1024 * 1024, limit: 16 * 1024 * 1024,
+        });
+      }
+      return getDuckDBEngine().readContext();
+    });
+    const response = await handleCloudAnalyticalRequest(new Request("http://localhost/api/insights", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-service-id": "svc-1", "x-flp-insights-followup": "1" },
+      body: JSON.stringify({ window_size_hrs: 24, baseline_hours: 168, filters: {},
+        end_time: new Date(end).toISOString(), detectors: ["asn_metro_performance"] }),
+    }));
+    expect(response?.status).toBe(200);
+    const json = await response!.json();
+    expect(json.deferred_detectors).toEqual([]);
+    expect(vi.mocked(ensureCloudRange).mock.calls.map(([from]) => from))
+      .toEqual([new Date(end - 24 * hour).toISOString()]);
+  });
+
+  it("splits window-only follow-ups by scan so an expensive fingerprint scan does not block URL detectors", async () => {
+    const mib = 1024 * 1024;
+    vi.mocked(ensureCloudRange).mockClear().mockImplementation(async (_from, _to, _signal, _datasets, options) => {
+      if (options?.projection?.columns.includes("ja4")) {
+        throw new CloudBudgetError("fingerprint scan exceeds budget", { unit: "bytes", needed: 30 * mib, limit: 16 * mib });
+      }
+      return getDuckDBEngine().readContext();
+    });
+    vi.mocked(cloudActiveLogFieldIds).mockResolvedValue(new Set(["timestamp", "url", "oretries", "ja4", "ip", "ua"]));
+    try {
+      const response = await handleCloudAnalyticalRequest(new Request("http://localhost/api/insights", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-service-id": "svc-1", "x-flp-insights-followup": "1" },
+        body: JSON.stringify({ window_size_hrs: 24, baseline_hours: 168, filters: {},
+          end_time: "2026-11-06T00:00:00Z", detectors: ["origin_retries", "repeated_patterns_fp"] }),
+      }));
+      const json = await response!.json();
+      expect(json.insights.find((card: { id: string }) => card.id === "origin_retries").not_evaluated).toBeUndefined();
+      expect(json.unevaluated_detectors).toEqual([{
+        id: "repeated_patterns_fp", reason: "scan_budget", unit: "bytes", needed: 30 * mib, limit: 16 * mib,
+      }]);
+      expect(vi.mocked(ensureCloudRange).mock.calls.every(([from]) => from === "2026-11-05T00:00:00.000Z")).toBe(true);
+    } finally {
+      vi.mocked(ensureCloudRange).mockReset().mockImplementation(async () => getDuckDBEngine().readContext());
+      vi.mocked(cloudActiveLogFieldIds).mockReset().mockImplementation(async () => new Set<string>());
+    }
+  });
+
+  it("reports each split scan's own requirement even when no detector fits", async () => {
+    const mib = 1024 * 1024;
+    vi.mocked(ensureCloudRange).mockClear().mockImplementation(async (_from, _to, _signal, _datasets, options) => {
+      const columns = options?.projection?.columns ?? [];
+      const needed = columns.includes("url") && columns.includes("tcp_rtt") ? 288 : columns.includes("url") ? 30 : 20;
+      throw new CloudBudgetError("scan exceeds budget", { unit: "bytes", needed: needed * mib, limit: 16 * mib });
+    });
+    try {
+      const response = await handleCloudAnalyticalRequest(new Request("http://localhost/api/insights", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-service-id": "svc-1", "x-flp-insights-followup": "1" },
+        body: JSON.stringify({ window_size_hrs: 24, baseline_hours: 168, filters: {},
+          end_time: "2026-11-06T00:00:00Z", detectors: ["low_and_slow", "asn_metro_performance"] }),
+      }));
+      const json = await response!.json();
+      expect(json.unevaluated_detectors).toEqual(expect.arrayContaining([
+        { id: "low_and_slow", reason: "scan_budget", unit: "bytes", needed: 30 * mib, limit: 16 * mib },
+        { id: "asn_metro_performance", reason: "scan_budget", unit: "bytes", needed: 20 * mib, limit: 16 * mib },
+      ]));
+    } finally {
+      vi.mocked(ensureCloudRange).mockReset().mockImplementation(async () => getDuckDBEngine().readContext());
+    }
   });
 
   it("retries a follow-up's window without the wider columns when they exceed the budget", async () => {
