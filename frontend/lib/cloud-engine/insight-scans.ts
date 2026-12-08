@@ -1,4 +1,4 @@
-import { GENERATED_VIRTUAL_CSV_COLUMNS } from "../generated/catalogMeta.generated";
+import { GENERATED_INSIGHT_SUMMARY_CONTRACT, GENERATED_VIRTUAL_CSV_COLUMNS } from "../generated/catalogMeta.generated";
 import { compileFiltersToSql, duckSqlString, getDuckDBEngine, type DuckDBReadContext } from "./dashboard/duckdb";
 import type { DashboardFilter } from "./dashboard/filters";
 import {
@@ -35,6 +35,7 @@ import { cloudActiveLogFieldIds } from "./active-log-fields";
 import { formatBudgetAmount, type CloudBudgetDetail } from "./range-loader";
 import type { RollupResult } from "./dashboard/rollup-query";
 import { INSIGHTS_DEFERRED, insightsDeferredDetectors, insightsSchemaUnevaluatedDetectors, rollupInsightsBaseline } from "./insights-rollup";
+import { sourceFieldsFromMarker } from "./source-coverage";
 
 export { CLOUD_INSIGHT_DETECTORS } from "./insights";
 
@@ -74,6 +75,7 @@ export const INSIGHT_SCAN_COLUMNS = [
   "ttl", "hits", "age", "oretries", "resp_header_content_encoding", "req_header_bytes", "req_bytes",
   "oconnect_ms", "ploss", "rtt_var", "retrans", "ttfb",
   "conn_requests", "edge_sid", "delivery_rate", "c_type", "c_speed", "tcp_rtt", "lat", "lon", "is_shield",
+  "_fla_source_fields_v1",
 ] as const;
 
 /**
@@ -250,6 +252,7 @@ export function insightScanColumns(filters: readonly DashboardFilter[], detector
   return [...new Set([
     ...columns,
     "sample_prob",
+    "_fla_source_fields_v1",
     ...filters.map((filter) => GENERATED_VIRTUAL_CSV_COLUMNS[filter.field] ?? filter.field),
   ])];
 }
@@ -298,24 +301,23 @@ export async function queryCloudInsights(
       ? engine.getPresentColumns().catch(() => undefined)
       : Promise.resolve(undefined),
   ]);
-  const sampled = enabledFields.has("sample_prob");
-  const scope = `WITH cloud_insight_scope AS (
-    SELECT *${sampled ? `, 1.0 / (${sampleProb}) AS _sample_weight` : ""}
+  const baseScope = `WITH cloud_insight_scope AS (
+    SELECT *
     FROM requests WHERE ts_ms >= ${scanFrom} AND ts_ms < ${end} AND (${filters || "TRUE"})
   )`;
-  const weightedSql = (sql: string) => sampled ? weightInsightAggregateSql(sql) : sql;
-  const totals = await engine.executeSql(sampled
-    ? `${scope} SELECT
+  const totals = await engine.executeSql(
+    `${baseScope} SELECT
       ROUND(SUM(1.0 / (${sampleProb})) FILTER (WHERE ts_ms >= ${windowStartMs})) AS requests,
       ROUND(SUM(1.0 / (${sampleProb})) FILTER (WHERE ts_ms < ${windowStartMs})) AS baseline_requests,
       MIN(${sampleProb}) AS min_sample_prob,
       MIN(ts_ms) FILTER (WHERE ts_ms < ${windowStartMs}) AS first_ms
-      FROM cloud_insight_scope`
-    : `${scope} SELECT COUNT(*) FILTER (WHERE ts_ms >= ${windowStartMs}) AS requests,
-      COUNT(*) FILTER (WHERE ts_ms < ${windowStartMs}) AS baseline_requests,
-      1.0 AS min_sample_prob,
-      MIN(ts_ms) FILTER (WHERE ts_ms < ${windowStartMs}) AS first_ms
       FROM cloud_insight_scope`, [], options.signal);
+  const sampled = Number(totals[0]?.min_sample_prob ?? 1) < 1;
+  const scope = sampled ? `WITH cloud_insight_scope AS (
+    SELECT *, 1.0 / (${sampleProb}) AS _sample_weight
+    FROM requests WHERE ts_ms >= ${scanFrom} AND ts_ms < ${end} AND (${filters || "TRUE"})
+  )` : baseScope;
+  const weightedSql = (sql: string) => sampled ? weightInsightAggregateSql(sql) : sql;
   const requestedCols = body.detectors
     ? new Set(insightScanColumns([], body.detectors))
     : null;
@@ -333,11 +335,44 @@ export async function queryCloudInsights(
       ? Math.min(Number(firstMs), options.earliestLogAtMs)
       : Number(firstMs);
   const historyHours = effectiveFirstMs == null ? 0 : Math.max(0, (end - effectiveFirstMs) / 3_600_000);
-  const deferred = options.baseline ? insightsDeferredDetectors(options.baseline.rollup) : INSIGHTS_DEFERRED;
-  const notEvaluated = options.baseline ? insightsSchemaUnevaluatedDetectors(options.baseline.rollup) : new Set<string>();
-  const wanted = (id: string) => body.detectors ? body.detectors.includes(id)
-    : !(options.baseline && (deferred.has(id) || notEvaluated.has(id)));
+  const fpCol: "ja4" | "ja3" = enabledFields.has("ja4") ? "ja4" : "ja3";
+  const sourceRequirements = new Set(Object.values(GENERATED_INSIGHT_SUMMARY_CONTRACT).flatMap((requirement) => [
+    ...requirement.required_fields,
+    ...requirement.any?.map(({ field }) => field) ?? [],
+  ]));
+  sourceRequirements.add(fpCol);
+  for (const filter of options.filters) sourceRequirements.add(GENERATED_VIRTUAL_CSV_COLUMNS[filter.field] ?? filter.field);
   const hasReqs = Number(totals[0]?.requests ?? 0) > 0;
+  const markers = await engine.executeSql<{ marker: unknown; is_window: boolean }>(
+    `SELECT _fla_source_fields_v1 AS marker, ts_ms >= ${windowStartMs} AS is_window
+      FROM requests WHERE ts_ms >= ${scanFrom} AND ts_ms < ${end} GROUP BY 1, 2 LIMIT 257`, [], options.signal,
+  );
+  const windowSources = new Set(sourceRequirements);
+  const baselineSources = new Set(sourceRequirements);
+  if (markers.length > 256) {
+    windowSources.clear();
+    baselineSources.clear();
+  } else {
+    for (const { marker, is_window } of markers) {
+      const covered = sourceFieldsFromMarker(marker, sourceRequirements);
+      const target = is_window ? windowSources : baselineSources;
+      for (const field of target) if (!covered.has(field)) target.delete(field);
+    }
+  }
+  const missingCoverage = new Set<string>();
+  const filterFields = options.filters.map((filter) => GENERATED_VIRTUAL_CSV_COLUMNS[filter.field] ?? filter.field);
+  for (const [id, requirement] of Object.entries(GENERATED_INSIGHT_SUMMARY_CONTRACT)) {
+    const fields = [...requirement.required_fields, ...filterFields];
+    if (requirement.any?.length || id === "impossible_distance" || id === "repeated_patterns_fp") fields.push(fpCol);
+    const windowCovered = fields.every((field) => windowSources.has(field));
+    const baselineCovered = options.baseline || (CURRENT_WINDOW_INSIGHT_DETECTORS.has(id) && id !== "content_discovery")
+      || fields.every((field) => baselineSources.has(field));
+    if (!windowCovered || !baselineCovered) missingCoverage.add(id);
+  }
+  const deferred = options.baseline ? insightsDeferredDetectors(options.baseline.rollup, "baseline", fpCol) : INSIGHTS_DEFERRED;
+  const notEvaluated = options.baseline ? insightsSchemaUnevaluatedDetectors(options.baseline.rollup, fpCol) : new Set<string>();
+  const wanted = (id: string) => !missingCoverage.has(id) && (body.detectors ? body.detectors.includes(id)
+    : !(options.baseline && (deferred.has(id) || notEvaluated.has(id))));
   const needsRun = (ids: readonly string[]) =>
     hasReqs && ids.some((id) => wanted(id) && availableIds.has(id) &&
       (historyHours >= Math.min(min_Baseline, baselineHours) || CURRENT_WINDOW_INSIGHT_DETECTORS.has(id)));
@@ -352,7 +387,6 @@ export async function queryCloudInsights(
         options.signal,
       )
       : Promise.resolve([]);
-  const fpCol: "ja4" | "ja3" = enabledFields.has("ja4") ? "ja4" : "ja3";
   const [
     urlRows, ipRows, fpRows, wafRows, ostRows, oipRows, shieldRows, cityRows, dimensionRows, asnRows, geoRows, scalarRows,
     asnMetroRows, staleBrowserRows, crawlerDisparityRows, impossibleDistanceRows, repeatedPatternsRows, repeatedPatternsFpRows,
@@ -384,7 +418,7 @@ export async function queryCloudInsights(
     url: urlRows, ip: ipRows, fp: fpRows, waf: wafRows, ost: ostRows, oip: oipRows, shield: shieldRows,
     city: cityRows, dimension: dimensionRows, asn: asnRows, geo: geoRows, scalar: scalarRows,
     asnMetro: asnMetroRows, staleBrowser: staleBrowserRows, crawlerDisparity: crawlerDisparityRows,
-  });
+  }, fpCol);
   const envelope = await handleInsights(body, {
     now: new Date(end),
     maskIps: options.maskIps,
@@ -421,6 +455,14 @@ export async function queryCloudInsights(
   });
   // A follow-up's projection hides the columns other detectors need; only its own count.
   const unavailable = availability.unavailable.filter((d) => !body.detectors || body.detectors.includes(d.id));
+  envelope.insights = envelope.insights.map((card) => missingCoverage.has(card.id) ? {
+    ...card,
+    severity: "info" as const,
+    summary: "Not evaluated: source field coverage is unknown for this range.",
+    items: [],
+    placeholder: false,
+    not_evaluated: { reason: "source_coverage" as const },
+  } : card);
   const unevaluated = envelope.insights
     .filter((card): card is InsightCard & { not_evaluated: NonNullable<InsightCard["not_evaluated"]> } =>
       card.not_evaluated !== undefined)
@@ -430,8 +472,8 @@ export async function queryCloudInsights(
     ...(summarized ? {
       rollup: summarized.meta,
       deferred_detectors: envelope.insights.filter((card) => card.placeholder).map((card) => card.id),
-      ...(unevaluated.length ? { unevaluated_detectors: unevaluated } : {}),
     } : {}),
+    ...(unevaluated.length ? { unevaluated_detectors: unevaluated } : {}),
     unsupported_detectors: unavailable.filter((d) => d.reason === "cloud_detector_unsupported")
       .map(({ id, reason }) => ({ id, reason })),
     unavailable_detectors: unavailable,

@@ -1,7 +1,7 @@
 import { parquetWriteBuffer } from "hyparquet-writer";
 import { onTestFinished } from "vitest";
 import { wholeReadLimits } from "./parquet-projection";
-export { parquetFixture, type FixtureRow } from "./parquet-fixture";
+export { fixtureSourceMarker, parquetFixture, type FixtureRow } from "./parquet-fixture";
 import type { FileRollup, FileSource } from "./engine";
 import type { ManifestFile } from "./manifest";
 import {

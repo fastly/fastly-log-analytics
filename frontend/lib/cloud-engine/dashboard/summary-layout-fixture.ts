@@ -23,6 +23,7 @@ export const LAYOUT_B: readonly (readonly string[])[] = [
   ["ins_asn"],
   ["shield_routes"],
   ["filtered_rollups"],
+  ["ins_source"],
 ];
 
 /**

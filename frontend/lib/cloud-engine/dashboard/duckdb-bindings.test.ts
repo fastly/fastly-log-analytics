@@ -8,8 +8,68 @@ import { parquetFixture } from "./test-fixtures";
 import { Aggregator } from "./engine";
 import { CARD_FIELDS } from "./summaries";
 import { CloudBudgetError, MAX_REGISTERED_BYTES } from "./budget";
+import { GENERATED_CLOUD_WIRE_SLOTS } from "../../generated/catalogMeta.generated";
+import { SourceCoverageError } from "../source-coverage";
 
 describe("bounded complete Parquet bindings", () => {
+  it("checks source coverage before applying a selective filter", async () => {
+    const engine = new DuckDBAnalyticalEngine();
+    const t = 1700000000000;
+    const slot = GENERATED_CLOUD_WIRE_SLOTS.country;
+    const bits = new Uint8Array(Math.floor(slot / 8) + 1);
+    bits[Math.floor(slot / 8)] = 1 << (slot % 8);
+    const marker = `${[...bits].map((byte) => byte.toString(16).padStart(2, "0")).join("")}:`;
+    const bytes = parquetWriteBuffer({ columnData: [
+      { name: "timestamp", type: "TIMESTAMP", data: [new Date(t), new Date(t + 1)] },
+      { name: "country", type: "STRING", data: ["US", null] },
+      { name: "_fla_source_fields_v1", type: "STRING", data: [marker, null] },
+    ] });
+    try {
+      await expect(engine.queryParquetIntoAggregator(
+        { kind: "buffer", bytes }, t, t + 60_000,
+        [{ field: "country", value: "US", mode: "include" }],
+        new Aggregator(t, t + 60_000, ["country"]),
+        { sourceCoverageFields: ["country"] },
+      )).rejects.toThrow(/source.*coverage/i);
+    } finally {
+      await engine.reset();
+    }
+  });
+
+  it("checks retained and per-file reads while accepting covered empty fields and empty ranges", async () => {
+    const engine = new DuckDBAnalyticalEngine();
+    const t = 1700000000000;
+    const slot = GENERATED_CLOUD_WIRE_SLOTS.country;
+    const bits = new Uint8Array(Math.floor(slot / 8) + 1);
+    bits[Math.floor(slot / 8)] = 1 << (slot % 8);
+    const marker = `${[...bits].map((byte) => byte.toString(16).padStart(2, "0")).join("")}:`;
+    const file = (markers: (string | null)[]) => ({ kind: "buffer" as const, bytes: parquetWriteBuffer({ columnData: [
+      { name: "timestamp", type: "TIMESTAMP", data: markers.map((_, i) => new Date(t + i)) },
+      { name: "country", type: "STRING", data: markers.map(() => null) },
+      { name: "_fla_source_fields_v1", type: "STRING", data: markers },
+    ] }) });
+    const unknown = file([marker, null]);
+    const covered = file([marker, marker]);
+    const options = { sourceCoverageFields: ["country"] };
+    const filters = [{ field: "country", value: "US", mode: "exclude" as const }];
+    const target = () => new Aggregator(t, t + 60_000, ["country"]);
+    try {
+      await engine.ingestFile("unknown", "unknown.parquet", unknown.bytes);
+      await expect(engine.queryIntoAggregator(["unknown"], t, t + 60_000, filters, target(), options))
+        .rejects.toBeInstanceOf(SourceCoverageError);
+      await expect(engine.queryParquetPerFile(
+        [{ access: unknown, target: target(), fromMs: t, toMs: t + 60_000 }], filters, options,
+      )).rejects.toBeInstanceOf(SourceCoverageError);
+      await expect(engine.queryParquetPerFile(
+        [{ access: covered, target: target(), fromMs: t, toMs: t + 60_000 }], filters, options,
+      )).resolves.toBeUndefined();
+      await expect(engine.queryIntoAggregator(["unknown"], t + 60_000, t + 120_000, filters, target(), options))
+        .resolves.toBeUndefined();
+    } finally {
+      await engine.reset();
+    }
+  });
+
   it("answers the complete filtered range without materializing unused wide columns", async () => {
     const engine = new DuckDBAnalyticalEngine();
     await engine.executeSql("SET memory_limit = '8MB'");

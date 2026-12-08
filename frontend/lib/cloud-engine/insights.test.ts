@@ -45,7 +45,7 @@ describe("cloud-engine insights module", () => {
     expect(errorSpikes?.available).toBe(true);
     expect(errorSpikes?.missing_fields).toBeNull();
     expect(botnet?.available).toBe(false);
-    expect(botnet?.missing_fields).toEqual(["ja3", "ja4"]);
+    expect(botnet?.missing_fields).toEqual(["ip", "ja3", "ja4"]);
     expect(botnet?.reason).toBe("missing_fields");
     const allFields = INSIGHT_DEFINITIONS.flatMap((d) => d.required_fields);
     const complete = handleInsightAvailability("svc-1", allFields);
@@ -70,6 +70,35 @@ describe("cloud-engine insights module", () => {
       available: false,
       missing_fields: null,
       reason: "edge_only",
+    });
+  });
+
+  it.each([
+    [["ip", "ja3"], true, null],
+    [["ip", "ja4"], true, null],
+    [["ip", "ja3", "ja4"], true, null],
+    [["ip"], false, ["ja3", "ja4"]],
+    [["ja3"], false, ["ip"]],
+    [[], false, ["ip", "ja3", "ja4"]],
+  ])("requires IP and either fingerprint for botnet availability", (fields, available, missing) => {
+    const botnet = handleInsightAvailability("svc-1", fields).insights.find((item) => item.id === "botnet_grouping");
+    expect(botnet).toMatchObject({ available, missing_fields: missing, required_any_fields: ["ja3", "ja4"] });
+  });
+
+  it.each([
+    ["cipher_spread", ["ip", "tls_ciphers_sha"], "ip"],
+    ["request_size_anomaly", ["ip", "req_header_bytes"], "ip"],
+    ["connection_abuse", ["ip", "conn_requests"], "ip"],
+    ["image_optimization_opportunities", ["url", "ua", "resp_bytes", "status"], "status"],
+    ["cache_ttl_mismatch", ["ttl", "age", "hits"], "ttl"],
+    ["waf_signal_spikes", ["waf_sig"], "waf_sig"],
+    ["region_latency", ["server_region", "elapsed"], "server_region"],
+  ] as const)("requires the measured inputs for %s", (id, fields, missing) => {
+    const lookup = (cols: readonly string[]) =>
+      handleInsightAvailability("svc-1", cols).insights.find((item) => item.id === id);
+    expect(lookup(fields)?.available).toBe(true);
+    expect(lookup(fields.filter((field) => field !== missing))).toMatchObject({
+      available: false, missing_fields: [missing],
     });
   });
 
@@ -395,9 +424,10 @@ describe("cloud-engine insights module", () => {
 
   it("evaluates botnet_grouping, cipher_spread, origin_error_rate, origin_ip_failure, waf_signal_spikes, and shield_path_degradation", async () => {
     const env = await handleInsights(
-      { service_id: "svc-6", window_size_hrs: 1, baseline_hours: 24 },
+      { service_id: "svc-6", window_size_hrs: 1, baseline_hours: 24,
+        detectors: ["botnet_grouping", "cipher_spread", "origin_error_rate", "origin_ip_failure", "waf_signal_spikes", "shield_path_degradation"] },
       {
-        availableColumns: new Set(["ja3", "ja4", "tls_ciphers_sha", "ost", "oip", "waf", "waf_sig", "waf_resp", "status", "rid", "prid", "edge", "pop", "ottfb"]),
+        availableColumns: new Set(["ip", "ja3", "ja4", "tls_ciphers_sha", "ost", "oip", "waf", "waf_sig", "waf_resp", "status", "rid", "prid", "edge", "pop", "ottfb"]),
         availableHistoryHours: 48,
         windowTotalRequests: 2000,
         baselineTotalRequests: 48000,

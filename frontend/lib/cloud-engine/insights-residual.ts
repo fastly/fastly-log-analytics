@@ -2,6 +2,8 @@ import { parquetMetadata } from "hyparquet";
 import { Histogram } from "./dashboard/histogram";
 import { Hll } from "./dashboard/hll";
 import { readColumns } from "./dashboard/parquet";
+import { GENERATED_INSIGHT_SUMMARY_CONTRACT } from "../generated/catalogMeta.generated";
+import { sourceFieldsFromMarker } from "./source-coverage";
 import type { Rollup, RollupAgg, RollupResidual } from "./dashboard/rollup-query";
 import {
   addElapsed,
@@ -22,7 +24,13 @@ export const INSIGHTS_RESIDUAL_FIELDS = [
 
 const IP_SKETCH_FIELDS = ["tls_ciphers_sha", "ja4", "ja3", REF_STEM] as const;
 
+const SOURCE_FIELDS = new Set(Object.values(GENERATED_INSIGHT_SUMMARY_CONTRACT).flatMap((requirement) => [
+  ...requirement.required_fields,
+  ...requirement.any?.map(({ field }) => field) ?? [],
+]).concat([...INSIGHTS_RESIDUAL_FIELDS]));
+
 const KEYS = new Set([
+  ...[...SOURCE_FIELDS].map((field) => `ins_source/${field}`),
   "dims/city",
   "dims/proto",
   "dims/oip",
@@ -62,10 +70,11 @@ const PRESENT = [
 ];
 
 const COLUMNS = [
-  "timestamp", "status", "cache", "url", "elapsed", "ip", "country", "geo_country", "city", "geo_city",
+  "timestamp", "sample_prob", "status", "cache", "url", "elapsed", "ip", "country", "geo_country", "city", "geo_city",
   "region", "pop", "asn", "p_type", "method", "referer", "ua", "transport", "protocol", "proto",
   "oip", "ost", "waf_sig", "tls_ciphers_sha", "ja4", "ja3", "rid", "prid", "edge", "ottfb", "ttfb",
   "c_type", "c_speed", "metro", "conn_requests", "edge_sid", "delivery_rate", "tcpi_delivery_rate", "tcp_rtt",
+  "_fla_source_fields_v1",
 ];
 
 /** summary.rs `AUTH_TOKENS`, matched ASCII case-insensitively. */
@@ -186,11 +195,12 @@ const containsAuthToken = (url: string) => {
  * histograms. Rows are never cut to a top K, so the residual is never truncated.
  */
 export const INSIGHTS_RESIDUAL: RollupResidual = {
-  id: "insights-residual-v5",
+  id: "insights-residual-v6",
   columns: COLUMNS,
   maxBytes: 256 * 1024 * 1024,
   keys: KEYS,
   accumulate(fromMs, toMs) {
+    let sourceFields: Set<string> | undefined;
     const cities = new Map<string, RollupAgg>();
     const protos = new Map<string, RollupAgg>();
     const oips = new Map<string, RollupAgg>();
@@ -223,6 +233,16 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
             parquetKind(element, PARQUET_KIND_POLICY),
           ]),
         );
+        const strings = new Set(["ip", "url", "cache", "city", "region", "country", "pop", "p_type", "c_type", "c_speed", "ua", "referer", "ja3", "ja4", "edge_sid", "rid", "prid"]);
+        const covered = new Set([...SOURCE_FIELDS].filter((field) => {
+          const kind = kinds.get(field);
+          if (field === "timestamp") return kind === "ts";
+          if (field === "edge") return kind === "b";
+          if (field === "status" || field === "elapsed") return kind === "i";
+          if (strings.has(field)) return kind === "s";
+          if (field === "delivery_rate") return ["i", "f"].includes(kind ?? "") || ["i", "f"].includes(kinds.get("tcpi_delivery_rate") ?? "");
+          return kind === "i" || kind === "f";
+        }));
         if (kinds.get("timestamp") !== "ts") return;
         const { rows, columns } = await readColumns(file, COLUMNS.filter((name) => kinds.get(name)));
         const empty: ArrayLike<unknown> = { length: rows };
@@ -231,6 +251,7 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
         const str = (name: string) => column(name, "s") as ArrayLike<string | null | undefined>;
         const int = (name: string) => column(name, "i");
         const ts = column("timestamp", "ts");
+        const sampleProb = column("sample_prob", "f");
         const status = int("status");
         const elapsedCol = int("elapsed");
         const ostCol = int("ost");
@@ -251,6 +272,8 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
         ].map(str);
         const geoCountry = str("geo_country");
         const geoCity = str("geo_city");
+        const sourceMarkers = str("_fla_source_fields_v1");
+        const seenSourceMarkers = new Set<string | null | undefined>();
         const urlKind = kinds.get("url") ?? null;
         const url = columns.get("url") ?? empty;
         const asnKind = kinds.get("asn") ?? null;
@@ -270,13 +293,23 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
         const refStemSketches = fieldIpSketches.get(REF_STEM)!;
         const wafCounts = fields.get("waf_sig_ind")!;
         const nonEmpty = (v: string | null | undefined) => (v ? v : null);
-        const shields = new Map<string, Array<{ pop: string; us: number | null }>>();
-        const edgeRows: Array<{ rid: string; pop: string; us: number | null }> = [];
+        const shields = new Map<string, Array<{ pop: string; us: number | null; weight: number }>>();
+        const edgeRows: Array<{ rid: string; pop: string; us: number | null; weight: number }> = [];
         const asFloat = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : typeof v === "bigint" ? Number(v) : null);
 
         for (let i = 0; i < rows; i++) {
           const t = toNumber(ts[i]);
           if (t === null || t < fromMs || t >= toMs) continue;
+          const prob = sampleProb[i];
+          const weight = typeof prob === "number" && Number.isFinite(prob) && prob > 0 && prob < 1
+            ? Math.round(1 / Math.max(prob, 0.01))
+            : 1;
+          const marker = sourceMarkers[i];
+          if ((!sourceFields || sourceFields.size) && !seenSourceMarkers.has(marker)) {
+            if (seenSourceMarkers.size < 128) seenSourceMarkers.add(marker);
+            const rowFields = sourceFieldsFromMarker(marker, covered);
+            sourceFields = sourceFields ? new Set([...sourceFields].filter((field) => rowFields.has(field))) : rowFields;
+          }
           const s = toNumber(status[i]);
           const elapsed = toNumber(elapsedCol[i]);
           const ost = toNumber(ostCol[i]);
@@ -286,49 +319,49 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
             geoCountry[i] ?? plainCountry[i] ?? "Unknown",
             geoCity[i] ?? plainCity[i] ?? "Unknown",
           ]));
-          city.requests += 1;
-          if (s !== null && (s >= 400 || s === 0)) city.errors += 1;
-          if (s !== null && s >= 500 && s <= 599) city.status5xx += 1;
+          city.requests += weight;
+          if (s !== null && (s >= 400 || s === 0)) city.errors += weight;
+          if (s !== null && s >= 500 && s <= 599) city.status5xx += weight;
 
           const proto = aggOf(protos, nonEmpty(protocol[i]) ?? nonEmpty(protoCol[i]) ?? "Other");
-          proto.requests += 1;
-          if (s !== null && (s >= 400 || s === 0)) proto.errors += 1;
-          if (s !== null && s >= 500 && s <= 599) proto.status5xx += 1;
+          proto.requests += weight;
+          if (s !== null && (s >= 400 || s === 0)) proto.errors += weight;
+          if (s !== null && s >= 500 && s <= 599) proto.status5xx += weight;
 
           const oip = nonEmpty(oipCol[i]);
           if (oip !== null) {
             const o = aggOf(oips, oip);
-            o.requests += 1;
+            o.requests += weight;
             if (ost !== null) {
-              o.ostTotal += 1;
-              if (ost >= 500 && ost < 600) o.ost5xx += 1;
+              o.ostTotal += weight;
+              if (ost >= 500 && ost < 600) o.ost5xx += weight;
             }
           }
 
           for (const { counts, kind, values } of fieldCols) {
             const key = fieldKey(kind, values[i]);
-            if (key !== null) counts.set(key, (counts.get(key) ?? 0) + 1);
+            if (key !== null) counts.set(key, (counts.get(key) ?? 0) + weight);
           }
 
           const rawWafSig = wafSigCol[i];
           if (typeof rawWafSig === "string") {
             for (const part of rawWafSig.split(",")) {
               const token = part.trim();
-              if (token) wafCounts.set(token, (wafCounts.get(token) ?? 0) + 1);
+              if (token) wafCounts.set(token, (wafCounts.get(token) ?? 0) + weight);
             }
           }
 
           const urlKey = fieldKey(urlKind, url[i]);
           if (urlKey !== null) {
             const u = aggOf(insUrl, urlKey);
-            u.requests += 1;
-            if (s !== null && s >= 500) u.status5xx += 1;
-            if (c?.startsWith("HIT")) u.hitRequests += 1;
-            if (c?.startsWith("MISS")) u.missRequests += 1;
-            if (c?.startsWith("PASS")) u.passRequests += 1;
+            u.requests += weight;
+            if (s !== null && s >= 500) u.status5xx += weight;
+            if (c?.startsWith("HIT")) u.hitRequests += weight;
+            if (c?.startsWith("MISS")) u.missRequests += weight;
+            if (c?.startsWith("PASS")) u.passRequests += weight;
             const timed = aggOf(urls, urlKey);
-            timed.requests += 1;
-            addElapsed(timed, elapsed);
+            timed.requests += weight;
+            addElapsed(timed, elapsed, weight);
           }
 
           const addr = nonEmpty(ip[i]);
@@ -337,7 +370,7 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
             const major = staleChromeMajor(uaVal);
             if (major !== null) {
               const sb = aggOf(staleBrowser, `Chrome ${major}`);
-              sb.requests += 1;
+              sb.requests += weight;
               if (addr !== null) (sb.sketches.authPath ??= new Hll()).add(addr);
             }
           }
@@ -351,14 +384,14 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
             const fpJa4 = nonEmpty(ja4Col[i]);
             if (fpJa4 !== null) {
               const agg = aggOf(rfdJa4, fpJa4);
-              agg.requests += 1;
+              agg.requests += weight;
               if (addr !== null) (agg.sketches.authPath ??= new Hll()).add(addr);
               if (rfdAsnKey !== null && rfdAsnKey !== "") (agg.sketches.notFoundPath ??= new Hll()).add(rfdAsnKey);
             }
             const fpJa3 = nonEmpty(ja3Col[i]);
             if (fpJa3 !== null) {
               const agg = aggOf(rfdJa3, fpJa3);
-              agg.requests += 1;
+              agg.requests += weight;
               if (addr !== null) (agg.sketches.authPath ??= new Hll()).add(addr);
               if (rfdAsnKey !== null && rfdAsnKey !== "") (agg.sketches.notFoundPath ??= new Hll()).add(rfdAsnKey);
             }
@@ -378,7 +411,7 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
             }
             const stem = refStem(addr, uaVal ?? "", refererCol[i] ?? "");
             if (stem !== null) {
-              refStemCounts.set(stem, (refStemCounts.get(stem) ?? 0) + 1);
+              refStemCounts.set(stem, (refStemCounts.get(stem) ?? 0) + weight);
               let hll = refStemSketches.get(stem);
               if (!hll) {
                 hll = new Hll();
@@ -387,52 +420,52 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
               hll.add(addr);
             }
             const win = aggOf(insIpWin, addr);
-            win.ipTotalReqs += 1;
+            win.ipTotalReqs += weight;
             const target = nonEmpty(typeof url[i] === "string" && urlKind === "s" ? (url[i] as string) : null);
             if (target !== null && containsAuthToken(target)) {
-              win.authAttempts += 1;
+              win.authAttempts += weight;
               (win.sketches.authPath ??= new Hll()).add(target);
               if (s === 401 || s === 403) {
-                win.errors += 1;
-                win.requests += 1;
+                win.errors += weight;
+                win.requests += weight;
                 const x = aggOf(insIp, addr);
-                x.errors += 1;
-                x.requests += 1;
+                x.errors += weight;
+                x.requests += weight;
               }
             }
             if (s === 404) {
-              win.count += 1;
-              win.requests += 1;
+              win.count += weight;
+              win.requests += weight;
               const x = aggOf(insIp, addr);
-              x.count += 1;
-              x.requests += 1;
+              x.count += weight;
+              x.requests += weight;
               if (target !== null) (win.sketches.notFoundPath ??= new Hll()).add(target);
             }
             if (target !== null && isNewProbeUrl(target)) {
               const ls = aggOf(ipLs, addr);
-              ls.requests += 1;
+              ls.requests += weight;
               (ls.sketches.authPath ??= new Hll()).add(target);
-              (ls.hists.elapsed ??= new Histogram()).add(Math.floor(t / 1000));
+              (ls.hists.elapsed ??= new Histogram()).add(Math.floor(t / 1000), weight);
             }
             if (target !== null && isDeepUrl(target)) {
               const ref = refererCol[i];
               if (ref == null || ref === "" || ref === "-") {
                 const odc = aggOf(ipOdc, addr);
-                odc.requests += 1;
+                odc.requests += weight;
                 (odc.sketches.authPath ??= new Hll()).add(target);
               }
             }
             const cr = toFiniteNumber(connReqsCol[i]);
             if (cr !== null && cr > 0) {
               const ca = aggOf(ipCa, addr);
-              ca.requests += 1;
-              ca.elapsedSum += cr;
-              (ca.hists.elapsed ??= new Histogram()).add(Math.round(cr));
+              ca.requests += weight;
+              ca.elapsedSum += cr * weight;
+              (ca.hists.elapsed ??= new Histogram()).add(Math.round(cr), weight);
             }
             const sid = nonEmpty(edgeSidCol[i]);
             if (sid !== null) {
               const sh = aggOf(ipSh, addr);
-              sh.requests += 1;
+              sh.requests += weight;
               (sh.sketches.authPath ??= new Hll()).add(sid);
             }
           }
@@ -440,14 +473,14 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
           const latCityName = nonEmpty(plainCity[i]);
           if (latCityName !== null) {
             const x = aggOf(latCity, JSON.stringify([latCityName, region[i] ?? null, plainCountry[i] ?? null]));
-            x.requests += 1;
-            addElapsed(x, elapsed);
+            x.requests += weight;
+            addElapsed(x, elapsed, weight);
           }
           const popName = nonEmpty(pop[i]);
           if (popName !== null) {
             const x = aggOf(latPop, popName);
-            x.requests += 1;
-            addElapsed(x, elapsed);
+            x.requests += weight;
+            addElapsed(x, elapsed, weight);
           }
           const metroRaw = toFiniteNumber(metroCol[i]);
           const metroInt = metroRaw !== null ? Math.trunc(metroRaw) : null;
@@ -457,8 +490,8 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
               const drI = Math.round(dr);
               if (drI > 0) {
                 const x = aggOf(latMetroDr, String(metroInt));
-                x.requests += 1;
-                addElapsed(x, drI);
+                x.requests += weight;
+                addElapsed(x, drI, weight);
               }
             }
             if (plainCountry[i] === "US") {
@@ -466,21 +499,21 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
               const rtt = toFiniteNumber(tcpRttCol[i]);
               if (asnNum !== null && Number.isSafeInteger(asnNum) && rtt !== null && rtt > 0) {
                 const x = aggOf(latAsnMetro, JSON.stringify([asnNum, metroInt]));
-                x.requests += 1;
-                addElapsed(x, Math.round(rtt));
+                x.requests += weight;
+                addElapsed(x, Math.round(rtt), weight);
               }
             }
           }
           const asnKey = proxy === null ? null : fieldKey(asnKind, asn[i]);
           if (asnKey !== null) {
             const x = aggOf(insAsn, asnKey);
-            x.requests += 1;
-            if (proxy === "hosting") x.count += 1;
+            x.requests += weight;
+            if (proxy === "hosting") x.count += weight;
           }
           const cType = nonEmpty(cTypeCol[i]);
           if (cType !== null) {
             const x = aggOf(insAsnCTypeMix, JSON.stringify([cType, nonEmpty(cSpeedCol[i])]));
-            x.requests += 1;
+            x.requests += weight;
           }
 
           const ottfbUs = toNumber(ottfbCol[i]);
@@ -491,12 +524,12 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
             const prid = nonEmpty(pridCol[i]);
             if (prid !== null) {
               const list = shields.get(prid) ?? [];
-              list.push({ pop: pop[i] ?? "", us });
+              list.push({ pop: pop[i] ?? "", us, weight });
               shields.set(prid, list);
             }
           } else if (isEdge === true) {
             const rid = nonEmpty(ridCol[i]);
-            if (rid !== null) edgeRows.push({ rid, pop: pop[i] ?? "", us });
+            if (rid !== null) edgeRows.push({ rid, pop: pop[i] ?? "", us, weight });
           }
         }
 
@@ -505,11 +538,12 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
           if (!matched) continue;
           for (const sh of matched) {
             const agg = aggOf(shieldRoutes, JSON.stringify([e.pop, sh.pop]));
-            agg.requests += 1;
+            const weight = e.weight * sh.weight;
+            agg.requests += weight;
             if (e.us !== null && sh.us !== null) {
               const delta = e.us - sh.us;
-              (agg.hists.overhead ??= new Histogram()).add(delta);
-              if (delta < 0) agg.errors += 1;
+              (agg.hists.overhead ??= new Histogram()).add(delta, weight);
+              if (delta < 0) agg.errors += weight;
             }
           }
         }
@@ -548,7 +582,7 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
             ["urls", new Map([["url", urls]])],
             ["shield_routes", new Map([["route", shieldRoutes]])],
           ]),
-          present: new Set(PRESENT),
+          present: new Set([...PRESENT, ...[...sourceFields ?? []].map((field) => `ins_source/${field}`)]),
         };
       },
     };

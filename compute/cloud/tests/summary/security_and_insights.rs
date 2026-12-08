@@ -4,7 +4,7 @@ use super::{
 };
 use bytes::Bytes;
 use fastly_log_analytics::ingest::{
-    convert,
+    bundle, convert,
     summary::{self, Hll},
 };
 use md5::{Digest, Md5};
@@ -13,6 +13,150 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 type Want = BTreeMap<(String, String, String, i64), Map<String, Value>>;
+
+fn source_marker(excluded: Option<&str>) -> String {
+    let fields = fastly_log_analytics::catalog::data()["fields"]
+        .as_array()
+        .unwrap();
+    let mut bits = vec![0u8; 32];
+    for field in fields {
+        let Some(slot) = field["wire_slot"].as_u64() else {
+            continue;
+        };
+        if field["id"].as_str() != excluded {
+            bits[slot as usize / 8] |= 1 << (slot % 8);
+        }
+    }
+    format!("{}:edge_sid", hex::encode(bits))
+}
+
+fn source_marked_rollup(rows: Vec<Value>) -> Vec<Map<String, Value>> {
+    read(&summary::write_summary(&[&batch(&rows)], BASE).unwrap())
+}
+
+fn has_source_marker(rows: &[Map<String, Value>], field: &str) -> bool {
+    rows.iter().any(|row| {
+        row.get("bundle") == Some(&json!("dim_totals"))
+            && row.get("value") == Some(&json!("ins_source"))
+            && row.get("field") == Some(&json!(field))
+    })
+}
+
+#[test]
+fn insight_source_coverage_distinguishes_empty_disabled_and_legacy_windows() {
+    let row = |marker: Option<String>| {
+        let mut row = json!({"timestamp": iso(BASE * 1000), "ip": "192.0.2.1"});
+        if let Some(marker) = marker {
+            row["_fla_source_fields_v1"] = marker.into();
+        }
+        row
+    };
+    let complete = source_marked_rollup(vec![row(Some(source_marker(None)))]);
+    assert!(has_source_marker(&complete, "conn_requests"));
+    let disabled = source_marked_rollup(vec![row(Some(source_marker(Some("conn_requests"))))]);
+    assert!(!has_source_marker(&disabled, "conn_requests"));
+    assert!(has_source_marker(&disabled, "ip"));
+    let mixed = source_marked_rollup(vec![row(Some(source_marker(None))), row(None)]);
+    assert!(!has_source_marker(&mixed, "conn_requests"));
+}
+
+#[test]
+fn malformed_source_marker_never_claims_coverage() {
+    let valid = source_marker(None);
+    for malformed in [
+        format!("{valid},"),
+        format!("{valid},!invalid-name"),
+        format!("{valid},,another"),
+    ] {
+        let rows = source_marked_rollup(vec![json!({
+            "timestamp": iso(BASE * 1000),
+            "ip": "192.0.2.1",
+            "_fla_source_fields_v1": malformed,
+        })]);
+        assert!(!has_source_marker(&rows, "ip"));
+    }
+}
+
+#[test]
+fn custom_marker_cannot_claim_a_disabled_catalog_field() {
+    let rows = source_marked_rollup(vec![json!({
+        "timestamp": iso(BASE * 1000),
+        "ip": "192.0.2.1",
+        "_fla_source_fields_v1": format!("{},ip", source_marker(Some("ip"))),
+    })]);
+    assert!(!has_source_marker(&rows, "ip"));
+}
+
+#[test]
+fn source_marker_matches_frontend_wire_vectors() {
+    let rows = source_marked_rollup(vec![json!({
+        "timestamp": iso(BASE * 1000),
+        "ip": "192.0.2.1",
+        "_fla_source_fields_v1": "04000000:edge_sid,!old_field",
+    })]);
+    assert!(has_source_marker(&rows, "ip"));
+    assert!(has_source_marker(&rows, "edge_sid"));
+    assert!(!has_source_marker(&rows, "conn_requests"));
+    assert!(!has_source_marker(&rows, "old_field"));
+}
+
+#[test]
+fn insight_source_coverage_intersects_through_hour_and_day_bundles() {
+    let make = |excluded: Option<&str>| {
+        let row = json!({
+            "timestamp": iso(BASE * 1000),
+            "ip": "192.0.2.1",
+            "_fla_source_fields_v1": source_marker(excluded),
+        });
+        summary::write_summary(&[&batch(&[row])], BASE).unwrap()
+    };
+    let complete = make(None);
+    let disabled = make(Some("conn_requests"));
+    let hour = bundle::merge(&[&complete, &complete], BASE, bundle::Unit::Hour).unwrap();
+    assert!(has_source_marker(&read(&hour), "conn_requests"));
+    let day = bundle::merge(&[&hour, &disabled], BASE, bundle::Unit::Day).unwrap();
+    let rows = read(&day);
+    assert!(!has_source_marker(&rows, "conn_requests"));
+    assert!(has_source_marker(&rows, "ip"));
+    let legacy = summary::write_summary(
+        &[&batch(&[
+            json!({"timestamp": iso(BASE * 1000), "ip": "192.0.2.1"}),
+        ])],
+        BASE,
+    )
+    .unwrap();
+    let mixed = bundle::merge(&[&hour, &legacy], BASE, bundle::Unit::Day).unwrap();
+    assert!(!has_source_marker(&read(&mixed), "ip"));
+}
+
+#[test]
+fn generated_compact_log_carries_capture_coverage_through_ingest_and_summary() {
+    let config = json!({"preset": "full", "field_overrides": {"conn_requests": false}});
+    let format = fastly_log_analytics::logging::generate_compact_log_format(&config).unwrap();
+    let trailer = format.rsplit_once(",{").unwrap().1;
+    let trailer: Value =
+        serde_json::from_str(&format!("{{{}", &trailer[..trailer.len() - 1])).unwrap();
+    let catalog = fastly_log_analytics::catalog::data()["fields"]
+        .as_array()
+        .unwrap();
+    let mut logged: Vec<&Value> = catalog
+        .iter()
+        .filter(|field| fastly_log_analytics::catalog::logged_vcl(field).is_some())
+        .collect();
+    logged.sort_by_key(|field| field["wire_slot"].as_u64().unwrap_or(u64::MAX));
+    let mut line = vec![Value::Null; logged.len()];
+    let slot = |name| logged.iter().position(|field| field["id"] == name).unwrap();
+    line[slot("ts_ms")] = json!(BASE * 1000);
+    line[slot("ip")] = json!("192.0.2.1");
+    line.push(trailer);
+    let raw = serde_json::to_vec(&line).unwrap();
+    let encoded = zstd::stream::encode_all(raw.as_slice(), 1).unwrap();
+    let converted = convert::convert_object(&encoded, 60, BASE).unwrap();
+    let batch = converted.windows.into_values().next().unwrap();
+    let rows = read(&summary::write_summary(&[&batch], BASE).unwrap());
+    assert!(has_source_marker(&rows, "ip"));
+    assert!(!has_source_marker(&rows, "conn_requests"));
+}
 
 /// The expected row of `group`/`field`/`value` at `bucket`, created empty.
 fn want_row<'a>(

@@ -35,6 +35,36 @@ deploy, open a browser, or generate live traffic.
 
 Backend dependencies live in `.venv` via `uv.lock`, so always invoke pytest through uv — `uv run pytest` — rather than a system `pytest`, which drifts off the locked deps. The frontend suite is `cd frontend && npm test`.
 
+## Adding log fields and Insights
+
+Define log fields in `backend/core/catalog.py`, including their collection
+expression, types, settings, and a new stable `wire_slot` for a logged field.
+Never reuse or reorder an existing slot. Update `catalog_data/request_log_schema.json`
+when the field needs a shared query column, and add the storage and query support
+needed by each edition. Catalog flags such as `cloud_summary` describe generic
+summaries; they do not implement a custom aggregate.
+
+Define an Insight's field requirements in `catalog_data/catalogs.json`. For a
+Cloud Insight backed by specialized summary groups, declare its `cloud_rollup`
+requirements alongside them: `all` and `window_all` identify required groups,
+`any` identifies alternatives, and `uncut` requires an untruncated group.
+Use `extra_fields` for additional source columns the reducer needs and
+`exclude_fields` only when an alternative expresses the requirement instead.
+Add the detector and any specialized producer, bundle reducer, projection, and
+tests explicitly; these algorithms are not inferred from field definitions.
+
+Cloud source coverage records which fields were captured, not whether their
+values were non-empty. A missing marker, including one in historical data, is
+unknown rather than proof of an empty field. Preserve this distinction and the
+window and baseline coverage checks through compaction and queries. Test
+disabled, empty, mixed-version, and truncated inputs as well as successful
+results. Dashboard filters and field searches check coverage before filtering;
+cached results must preserve coverage or be treated as unknown.
+
+Run `make cloud-sync-catalog` after changing catalog metadata, then run
+`uv run python scripts/generate_catalog_artifacts.py --check` and the focused
+tests for each affected producer and consumer.
+
 ## Before you open a PR
 
 - For significant changes, open an issue first to discuss the approach.

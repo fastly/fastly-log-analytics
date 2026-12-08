@@ -2,6 +2,573 @@
 
 export type GeneratedDuckDBColumnType = 'BIGINT' | 'DOUBLE' | 'BOOLEAN' | 'VARCHAR';
 
+export type GeneratedInsightSummaryRequirement = { all?: string[]; window_all?: string[]; any?: { group: string; field: string }[]; uncut?: string[]; required_fields: string[]; initially_deferred?: boolean; schema_unevaluated?: boolean; raw_only?: boolean; window_only?: boolean };
+
+export const GENERATED_INSIGHT_SUMMARY_CONTRACT: Record<string, GeneratedInsightSummaryRequirement> = {
+  "error_spikes": {
+    "all": [
+      "ins_url/url",
+      "urls/url"
+    ],
+    "required_fields": [
+      "status",
+      "url"
+    ]
+  },
+  "botnet_grouping": {
+    "any": [
+      {
+        "group": "all_fields_ip/ja4",
+        "field": "ja4"
+      },
+      {
+        "group": "all_fields_ip/ja3",
+        "field": "ja3"
+      }
+    ],
+    "schema_unevaluated": true,
+    "required_fields": [
+      "ip"
+    ]
+  },
+  "low_and_slow": {
+    "all": [
+      "ins_ip/ip_ls"
+    ],
+    "initially_deferred": true,
+    "required_fields": [
+      "ip",
+      "url",
+      "timestamp"
+    ]
+  },
+  "credential_enumeration": {
+    "all": [
+      "ins_ip/ip"
+    ],
+    "window_all": [
+      "ins_ip/ip_win"
+    ],
+    "required_fields": [
+      "ip",
+      "url",
+      "status"
+    ]
+  },
+  "content_discovery": {
+    "all": [
+      "ins_ip/ip"
+    ],
+    "window_all": [
+      "ins_ip/ip_win"
+    ],
+    "required_fields": [
+      "ip",
+      "url",
+      "status"
+    ]
+  },
+  "city_surges": {
+    "all": [
+      "dims/city"
+    ],
+    "required_fields": [
+      "city",
+      "country"
+    ]
+  },
+  "city_error_spikes": {
+    "all": [
+      "dims/city"
+    ],
+    "required_fields": [
+      "city",
+      "status",
+      "country"
+    ]
+  },
+  "city_latency_regressions": {
+    "all": [
+      "ins_lat/city"
+    ],
+    "required_fields": [
+      "city",
+      "elapsed",
+      "region",
+      "country"
+    ]
+  },
+  "new_city_traffic": {
+    "all": [
+      "dims/city"
+    ],
+    "required_fields": [
+      "city",
+      "country"
+    ]
+  },
+  "new_country_traffic": {
+    "required_fields": [
+      "country"
+    ]
+  },
+  "latency_regression": {
+    "all": [
+      "ins_url/url",
+      "urls/url"
+    ],
+    "required_fields": [
+      "url",
+      "elapsed"
+    ]
+  },
+  "asn_concentration": {
+    "required_fields": [
+      "asn"
+    ]
+  },
+  "proxy_surge": {
+    "required_fields": [
+      "p_type"
+    ]
+  },
+  "ua_monoculture": {
+    "required_fields": [
+      "ua"
+    ]
+  },
+  "request_size_anomaly": {
+    "raw_only": true,
+    "initially_deferred": true,
+    "required_fields": [
+      "req_header_bytes",
+      "ip"
+    ]
+  },
+  "cache_ttl_mismatch": {
+    "raw_only": true,
+    "window_only": true,
+    "required_fields": [
+      "ttl",
+      "age",
+      "hits",
+      "url"
+    ]
+  },
+  "waf_signal_spikes": {
+    "required_fields": [
+      "waf_sig"
+    ]
+  },
+  "network_asn_health": {
+    "raw_only": true,
+    "initially_deferred": true,
+    "required_fields": [
+      "asn",
+      "ploss",
+      "rtt_var",
+      "retrans"
+    ]
+  },
+  "region_latency": {
+    "raw_only": true,
+    "initially_deferred": true,
+    "required_fields": [
+      "server_region",
+      "elapsed"
+    ]
+  },
+  "repeated_patterns": {
+    "raw_only": true,
+    "window_only": true,
+    "required_fields": [
+      "ip",
+      "ua",
+      "timestamp"
+    ]
+  },
+  "repeated_patterns_fp": {
+    "raw_only": true,
+    "window_only": true,
+    "required_fields": [
+      "ip",
+      "ua",
+      "timestamp"
+    ]
+  },
+  "new_probe_urls": {
+    "all": [
+      "ins_url/url",
+      "urls/url"
+    ],
+    "uncut": [
+      "ins_url/url"
+    ],
+    "initially_deferred": true,
+    "required_fields": [
+      "url",
+      "status"
+    ]
+  },
+  "cipher_spread": {
+    "all": [
+      "all_fields_ip/tls_ciphers_sha"
+    ],
+    "required_fields": [
+      "tls_ciphers_sha",
+      "ip"
+    ]
+  },
+  "impossible_distance": {
+    "raw_only": true,
+    "window_only": true,
+    "required_fields": [
+      "pop",
+      "lat",
+      "lon",
+      "tcp_rtt",
+      "ip",
+      "country",
+      "city",
+      "is_shield",
+      "timestamp"
+    ]
+  },
+  "connection_abuse": {
+    "all": [
+      "ins_ip/ip_ca"
+    ],
+    "initially_deferred": true,
+    "required_fields": [
+      "conn_requests",
+      "ip"
+    ]
+  },
+  "origin_latency_spike": {
+    "raw_only": true,
+    "initially_deferred": true,
+    "required_fields": [
+      "ottfb"
+    ]
+  },
+  "origin_error_rate": {
+    "required_fields": [
+      "ost"
+    ]
+  },
+  "origin_retries": {
+    "raw_only": true,
+    "window_only": true,
+    "required_fields": [
+      "oretries",
+      "url"
+    ]
+  },
+  "origin_ip_failure": {
+    "all": [
+      "dims/oip"
+    ],
+    "window_only": true,
+    "required_fields": [
+      "oip",
+      "ost"
+    ]
+  },
+  "shield_path_degradation": {
+    "all": [
+      "shield_routes/route"
+    ],
+    "schema_unevaluated": true,
+    "required_fields": [
+      "rid",
+      "prid",
+      "edge",
+      "pop",
+      "ottfb"
+    ]
+  },
+  "cache_collapse": {
+    "all": [
+      "ins_url/url",
+      "urls/url"
+    ],
+    "required_fields": [
+      "url",
+      "cache"
+    ]
+  },
+  "cacheability_regression": {
+    "all": [
+      "ins_url/url",
+      "urls/url"
+    ],
+    "required_fields": [
+      "url",
+      "cache"
+    ]
+  },
+  "tail_latency": {
+    "all": [
+      "ins_url/url",
+      "urls/url"
+    ],
+    "window_only": true,
+    "required_fields": [
+      "url",
+      "elapsed"
+    ]
+  },
+  "image_optimization_opportunities": {
+    "raw_only": true,
+    "window_only": true,
+    "required_fields": [
+      "url",
+      "ua",
+      "resp_bytes",
+      "status"
+    ]
+  },
+  "asn_metro_performance": {
+    "all": [
+      "ins_lat/asn_metro"
+    ],
+    "initially_deferred": true,
+    "required_fields": [
+      "asn",
+      "metro",
+      "tcp_rtt",
+      "country"
+    ]
+  },
+  "referer_monoculture": {
+    "required_fields": [
+      "referer"
+    ]
+  },
+  "method_drift": {
+    "required_fields": [
+      "method"
+    ]
+  },
+  "new_asn_traffic": {
+    "required_fields": [
+      "asn"
+    ]
+  },
+  "asn_hosting_shift": {
+    "all": [
+      "ins_asn/asn"
+    ],
+    "required_fields": [
+      "asn",
+      "p_type"
+    ]
+  },
+  "metro_delivery_degradation": {
+    "all": [
+      "ins_lat/metro_dr"
+    ],
+    "initially_deferred": true,
+    "required_fields": [
+      "metro",
+      "delivery_rate"
+    ]
+  },
+  "connection_type_mix": {
+    "all": [
+      "ins_asn/c_type_mix"
+    ],
+    "initially_deferred": true,
+    "required_fields": [
+      "c_type",
+      "c_speed"
+    ]
+  },
+  "pop_latency_regression": {
+    "all": [
+      "ins_lat/pop"
+    ],
+    "required_fields": [
+      "pop",
+      "elapsed"
+    ]
+  },
+  "http3_fallback": {
+    "required_fields": [
+      "transport"
+    ]
+  },
+  "cache_hit_cliff": {
+    "required_fields": [
+      "cache"
+    ]
+  },
+  "payload_compression_regression": {
+    "raw_only": true,
+    "initially_deferred": true,
+    "required_fields": [
+      "url",
+      "resp_header_content_encoding",
+      "resp_bytes",
+      "status"
+    ]
+  },
+  "session_harvesting": {
+    "all": [
+      "ins_ip/ip_sh"
+    ],
+    "uncut": [
+      "ins_ip/ip_sh"
+    ],
+    "initially_deferred": true,
+    "required_fields": [
+      "ip",
+      "edge_sid"
+    ]
+  },
+  "timeout_split": {
+    "raw_only": true,
+    "initially_deferred": true,
+    "required_fields": [
+      "oconnect_ms",
+      "ottfb"
+    ]
+  },
+  "crawler_disparity": {
+    "raw_only": true,
+    "initially_deferred": true,
+    "required_fields": [
+      "ua",
+      "referer",
+      "ip",
+      "resp_bytes",
+      "timestamp"
+    ]
+  },
+  "stale_browser_version": {
+    "all": [
+      "ins_ip/stale_browser"
+    ],
+    "initially_deferred": true,
+    "required_fields": [
+      "ua",
+      "ip",
+      "timestamp"
+    ]
+  },
+  "orphaned_deep_crawl": {
+    "all": [
+      "ins_ip/ip_odc"
+    ],
+    "initially_deferred": true,
+    "required_fields": [
+      "ip",
+      "url",
+      "referer",
+      "timestamp"
+    ]
+  },
+  "residential_fingerprint_dispersion": {
+    "any": [
+      {
+        "group": "ins_ip/rfd_ja4",
+        "field": "ja4"
+      },
+      {
+        "group": "ins_ip/rfd_ja3",
+        "field": "ja3"
+      }
+    ],
+    "initially_deferred": true,
+    "required_fields": [
+      "ip",
+      "asn",
+      "p_type",
+      "timestamp"
+    ]
+  }
+};
+
+export const GENERATED_CLOUD_WIRE_SLOTS: Record<string, number> = {
+  "timestamp": 0,
+  "ts_ms": 1,
+  "ip": 2,
+  "status": 3,
+  "elapsed": 4,
+  "cache": 5,
+  "resp_bytes": 6,
+  "host": 7,
+  "url": 8,
+  "method": 9,
+  "proto": 10,
+  "ua": 11,
+  "referer": 12,
+  "req_bytes": 13,
+  "req_header_bytes": 14,
+  "resp_header_content_encoding": 15,
+  "ttl": 16,
+  "age": 17,
+  "hits": 18,
+  "digest": 19,
+  "pop": 20,
+  "backend": 21,
+  "edge": 22,
+  "ttfb": 23,
+  "server_region": 24,
+  "is_ipv6": 25,
+  "conn_requests": 26,
+  "tls": 27,
+  "country": 28,
+  "city": 29,
+  "region": 30,
+  "lat": 31,
+  "lon": 32,
+  "metro": 33,
+  "asn": 34,
+  "tcp_rtt": 35,
+  "transport": 36,
+  "ploss": 37,
+  "rtt_min": 38,
+  "rtt_var": 39,
+  "retrans": 40,
+  "bw": 41,
+  "c_speed": 42,
+  "c_type": 43,
+  "delivery_rate": 44,
+  "data_segs_out": 45,
+  "ja3": 46,
+  "ja4": 47,
+  "tls_ciphers_sha": 48,
+  "p_type": 49,
+  "p_desc": 50,
+  "waf": 51,
+  "waf_resp": 52,
+  "waf_ms": 53,
+  "waf_sig": 54,
+  "waf_req_id": 55,
+  "q_rtt": 56,
+  "q_rtt_var": 57,
+  "q_lost": 58,
+  "q_cwnd": 59,
+  "ottfb": 60,
+  "ottlb": 61,
+  "oconnect_ms": 62,
+  "ost": 63,
+  "obytes": 64,
+  "oip": 65,
+  "oretries": 66,
+  "rid": 67,
+  "prid": 68,
+  "io_input_bytes": 69,
+  "io_output_bytes": 70,
+  "io_input_format": 71,
+  "io_output_format": 72,
+  "sample_prob": 73,
+  "trace_id": 74,
+  "span_id": 75,
+  "tls_cipher": 76
+};
+
 export type GeneratedCardTint = { bg: string; border: string; dot: string };
 
 export type GeneratedCardCategory = {

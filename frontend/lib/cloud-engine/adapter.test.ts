@@ -2294,7 +2294,7 @@ describe("adapter.ts domain route dispatching", () => {
       body: JSON.stringify({ window_size_hrs: 24, baseline_hours: 168, filters: {}, end_time: iso(end), detectors }),
     }));
     const withIp = mergeRollups([]);
-    withIp.present = new Set(["ins_ip/ip"]);
+    withIp.present = new Set(["ins_ip/ip", "ins_source/ip", "ins_source/url", "ins_source/status"]);
     withIp.groups = new Map([["ins_ip", new Map([["ip", new Map()]])]]);
     vi.mocked(ensureCloudRange).mockClear();
     vi.mocked(insightsBaselineFromRollup).mockClear().mockResolvedValueOnce({
@@ -2313,11 +2313,48 @@ describe("adapter.ts domain route dispatching", () => {
     expect(vi.mocked(ensureCloudRange).mock.calls.map(([from]) => from)).toEqual([iso(end - 192 * hour)]);
   });
 
+  it("uses a fingerprint baseline only when it covers the selected fingerprint", async () => {
+    const hour = 3_600_000;
+    const end = Date.parse("2026-11-06T00:00:00Z");
+    const iso = (ms: number) => new Date(ms).toISOString();
+    const rollup = mergeRollups([]);
+    rollup.present = new Set([
+      "ins_ip/rfd_ja3", "ins_source/ja3", "ins_source/ip", "ins_source/asn",
+      "ins_source/p_type", "ins_source/timestamp",
+    ]);
+    vi.mocked(cloudActiveLogFieldIds).mockResolvedValue(new Set(["ja4", "ja3", "ip", "asn", "p_type", "timestamp"]));
+    const followUp = () => handleCloudAnalyticalRequest(new Request("http://localhost/api/insights", {
+      method: "POST", headers: { "content-type": "application/json", "x-service-id": "svc-1", "x-flp-insights-followup": "1" },
+      body: JSON.stringify({ window_size_hrs: 24, baseline_hours: 168, filters: {},
+        end_time: iso(end), detectors: ["residential_fingerprint_dispersion"] }),
+    }));
+    try {
+      vi.mocked(ensureCloudRange).mockClear();
+      vi.mocked(insightsBaselineFromRollup).mockResolvedValueOnce({
+        rollup, dataFromMs: end - 192 * hour, dataThroughMs: end - 24 * hour,
+      });
+      expect((await followUp())?.status).toBe(200);
+      expect(vi.mocked(ensureCloudRange).mock.calls[0][0]).toBe(iso(end - 192 * hour));
+
+      rollup.present.add("ins_ip/rfd_ja4");
+      rollup.present.add("ins_source/ja4");
+      vi.mocked(ensureCloudRange).mockClear();
+      vi.mocked(insightsBaselineFromRollup).mockResolvedValueOnce({
+        rollup, dataFromMs: end - 192 * hour, dataThroughMs: end - 24 * hour,
+      });
+      expect((await followUp())?.status).toBe(200);
+      expect(vi.mocked(ensureCloudRange).mock.calls[0][0]).toBe(iso(end - 24 * hour));
+      expect(vi.mocked(ensureCloudRange).mock.calls[0][4]?.projection?.maxBytes).toBe(16 * 1024 * 1024);
+    } finally {
+      vi.mocked(cloudActiveLogFieldIds).mockReset().mockImplementation(async () => new Set<string>());
+    }
+  });
+
   it("uses baseline summary coverage for formerly deferred detectors instead of scanning the baseline raw", async () => {
     const hour = 3_600_000;
     const end = Date.parse("2026-11-06T00:00:00Z");
     const rollup = mergeRollups([]);
-    rollup.present = new Set(["ins_lat/asn_metro"]);
+    rollup.present = new Set(["ins_lat/asn_metro", "ins_source/asn", "ins_source/metro", "ins_source/tcp_rtt", "ins_source/country"]);
     rollup.groups = new Map([["ins_lat", new Map([["asn_metro", new Map()]])]]);
     vi.mocked(insightsBaselineFromRollup).mockClear().mockResolvedValueOnce({
       rollup, dataFromMs: end - 192 * hour, dataThroughMs: end - 24 * hour,

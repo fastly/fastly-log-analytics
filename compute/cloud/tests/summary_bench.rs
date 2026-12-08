@@ -51,6 +51,12 @@ impl Rng {
 /// cities and URLs, nulls where the edge leaves fields unset.
 fn rows(seed: u64, start: i64, n: usize) -> Vec<Value> {
     let mut r = Rng(seed);
+    let format =
+        fastly_log_analytics::logging::generate_compact_log_format(&json!({"preset": "full"}))
+            .unwrap();
+    let trailer = format.rsplit_once(",{").unwrap().1;
+    let marker: Value =
+        serde_json::from_str(&format!("{{{}", &trailer[..trailer.len() - 1])).unwrap();
     let countries = ["US", "DE", "GB", "JP", "BR", "IN", "FR", "CA", "AU", "NL"];
     let protos = ["HTTP/2", "HTTP/1.1", "HTTP/3"];
     let caches = ["HIT", "MISS", "PASS", "HIT-STALE", "ERROR"];
@@ -86,6 +92,7 @@ fn rows(seed: u64, start: i64, n: usize) -> Vec<Value> {
                 "rid": format!("{seed:x}-{i:x}"),
                 "ua": format!("ua-{}", r.skewed(500)),
                 "ja4": format!("t13d{}", r.skewed(300)),
+                "_fla_source_fields_v1": marker["_fla_source_fields_v1"],
             });
             if r.next().is_multiple_of(3) {
                 row["ottfb"] = (1000 + r.skewed(1_000_000)).into();

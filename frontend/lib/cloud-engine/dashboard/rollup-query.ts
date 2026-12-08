@@ -2202,6 +2202,11 @@ export function rollupToDecodedSummary(
   }
   const sortedBuckets = ownTimeSeries.map((b) => ({ ...b })).sort((a, b) => a.t - b.t);
   const totalRequests = sortedBuckets.reduce((sum, b) => sum + b.requests, 0);
+  const sourceFields = new Set(
+    [...(rollup.present ?? [])]
+      .filter((key) => key.startsWith("ins_source/"))
+      .map((key) => key.slice("ins_source/".length)),
+  );
 
   let slices: Map<string, PivotSlices> | undefined;
   const ownSlices = withSlices ? own(rollup, "slices") : undefined;
@@ -2230,6 +2235,7 @@ export function rollupToDecodedSummary(
           },
           truncated: [...slice.truncated].filter((f) => cards.has(f)),
           ipSketch: slice.ipSketch ? slice.ipSketch.clone() : null,
+          sourceFields,
         });
       }
       slices.set(pName, { total: pEntry.total, truncated: pEntry.truncated, values: valMap });
@@ -2247,6 +2253,7 @@ export function rollupToDecodedSummary(
       nonNull,
     },
     truncated,
+    sourceFields,
     ipSketch: own(rollup, "ipSketch")?.clone() ?? null,
     ...(slices ? { slices } : {}),
   };

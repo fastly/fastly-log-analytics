@@ -48,6 +48,7 @@ export interface InsightDefinitionMeta {
   title: string;
   description: string;
   required_fields: string[];
+  required_any_fields?: string[];
   required_groups: string[];
 }
 
@@ -1054,7 +1055,8 @@ export interface InsightItem {
 
 export type InsightNotEvaluated =
   | { reason: "scan_budget"; unit: "bytes" | "files"; needed: number; limit: number }
-  | { reason: "summary_schema" };
+  | { reason: "summary_schema" }
+  | { reason: "source_coverage" };
 
 export interface InsightCard {
   id: string;
@@ -1151,6 +1153,9 @@ export function handleInsightAvailability(
 
   const insights: InsightAvailabilityEntry[] = INSIGHT_DEFINITIONS.map((d) => {
     const missing = d.required_fields.filter((f) => !colSet.has(f));
+    if (d.required_any_fields?.length && !d.required_any_fields.some((field) => colSet.has(field))) {
+      missing.push(...d.required_any_fields);
+    }
     const supported = CLOUD_INSIGHT_DETECTORS.has(d.id);
     const edgeBlocked = Boolean(options?.edgeOnly) && d.id === "shield_path_degradation";
     const available = supported && !edgeBlocked && missing.length === 0;

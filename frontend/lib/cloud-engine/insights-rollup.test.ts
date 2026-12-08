@@ -31,7 +31,7 @@ import {
   _coalesced_scalar_aggregates,
   handleInsights,
 } from "./insights";
-import { INSIGHTS_RESIDUAL_FIELDS } from "./insights-residual";
+import { INSIGHTS_RESIDUAL, INSIGHTS_RESIDUAL_FIELDS } from "./insights-residual";
 import {
   INSIGHTS_BASELINE_SUMMARY_SPEC,
   INSIGHTS_SUMMARY_SPEC,
@@ -47,6 +47,7 @@ import {
 } from "./insights-rollup";
 import { parquetWriteBuffer } from "hyparquet-writer";
 import { _coalesced_ip_security_aggregates, INSIGHT_DEFINITIONS } from "./insights";
+import { GENERATED_CLOUD_WIRE_SLOTS, GENERATED_INSIGHT_SUMMARY_CONTRACT } from "../generated/catalogMeta.generated";
 import type { Rollup } from "./dashboard/rollup-query";
 
 const HOUR = 3_600_000;
@@ -58,6 +59,21 @@ const BASELINE_WINDOWS = fixtureFiles("window", (e) => e.end <= FIXTURE_START + 
 const body = { service_id: "example", window_size_hrs: 1, baseline_hours: 1, clamp_end: new Date(T1).toISOString() };
 const signal = new AbortController().signal;
 
+const fullCoverageFields = [...new Set(Object.values(GENERATED_INSIGHT_SUMMARY_CONTRACT)
+  .flatMap((spec) => [...spec.required_fields, ...spec.any?.map(({ field }) => field) ?? []]))];
+
+function sourceMarker(fields: readonly string[]): string {
+  const slots = GENERATED_CLOUD_WIRE_SLOTS as Record<string, number>;
+  const bytes = new Uint8Array(Math.ceil((Math.max(...Object.values(slots)) + 1) / 8));
+  const custom: string[] = [];
+  for (const field of fields) {
+    const slot = slots[field];
+    if (slot === undefined) custom.push(field);
+    else bytes[Math.floor(slot / 8)] |= 1 << (slot % 8);
+  }
+  return `${[...bytes].map((value) => value.toString(16).padStart(2, "0")).join("")}:${custom.join(",")}`;
+}
+
 async function baselineRollup(): Promise<RollupResult> {
   const parts = await Promise.all(BASELINE_WINDOWS.map((f) => decodeRollup(BUFFERS[f.key], 300_000)));
   return { rollup: mergeRollups(parts.map((p) => p!)), dataFromMs: T0, dataThroughMs: WINDOW_START };
@@ -67,6 +83,132 @@ type Row = Record<string, unknown>;
 const byKey = (rows: readonly Row[], key: (row: Row) => string, value: string) =>
   Object.fromEntries(rows.map((row) => [key(row), Number(row[value] ?? 0)]));
 const cityKey = (row: Row) => `${row.city}|${row.region}|${row.country}`;
+
+it("defers connection abuse when a legacy aggregate has no source-field coverage", async () => {
+  const { rollup } = await baselineRollup();
+  const legacy = { ...rollup, present: new Set([...(rollup.present ?? []), "ins_ip/ip_ca"]) };
+  expect(insightsDeferredDetectors(legacy).has("connection_abuse")).toBe(true);
+
+  const knownEmpty = {
+    ...legacy,
+    present: new Set([...legacy.present, "ins_source/ip", "ins_source/conn_requests"]),
+  };
+  expect(insightsDeferredDetectors(knownEmpty).has("connection_abuse")).toBe(false);
+});
+
+it("uses detector-specific source fields instead of the group's union", async () => {
+  const { rollup } = await baselineRollup();
+  const covered = {
+    ...rollup,
+    present: new Set(["ins_url/url", "urls/url", "ins_source/url", "ins_source/status"]),
+  };
+  expect(insightsDeferredDetectors(covered).has("error_spikes")).toBe(false);
+  expect(insightsDeferredDetectors(covered).has("cache_collapse")).toBe(true);
+});
+
+it("requires a covered fingerprint alternative and an uncut session group", async () => {
+  const { rollup } = await baselineRollup();
+  const covered = {
+    ...rollup,
+    present: new Set([
+      "ins_ip/rfd_ja3", "ins_ip/ip_sh", "ins_source/ja3", "ins_source/ip",
+      "ins_source/asn", "ins_source/p_type", "ins_source/timestamp", "ins_source/edge_sid",
+    ]),
+    truncated: new Set<string>(),
+  };
+  expect(insightsDeferredDetectors(covered).has("residential_fingerprint_dispersion")).toBe(false);
+  expect(insightsDeferredDetectors(covered, "baseline", "ja4").has("residential_fingerprint_dispersion")).toBe(true);
+  expect(insightsDeferredDetectors(covered, "baseline", "ja3").has("residential_fingerprint_dispersion")).toBe(false);
+  expect(insightsDeferredDetectors({ ...covered, truncated: new Set(["ins_ip/ip_sh"]) }).has("session_harvesting")).toBe(true);
+  covered.present.delete("ins_source/ja3");
+  expect(insightsDeferredDetectors(covered).has("residential_fingerprint_dispersion")).toBe(true);
+});
+
+it("requires the IP window group only for window coverage", async () => {
+  const { rollup } = await baselineRollup();
+  const covered = {
+    ...rollup,
+    present: new Set(["ins_ip/ip", "ins_source/ip", "ins_source/url", "ins_source/status"]),
+  };
+  expect(insightsDeferredDetectors(covered).has("credential_enumeration")).toBe(false);
+  expect(insightsDeferredDetectors(covered, "window").has("credential_enumeration")).toBe(true);
+});
+
+it("keeps the shield schema fallback when source fields are not covered", async () => {
+  const { rollup } = await baselineRollup();
+  const shield = { ...rollup, present: new Set(["shield_routes/route"]) };
+  expect(insightsSchemaUnevaluatedDetectors(shield).has("shield_path_degradation")).toBe(true);
+  for (const field of ["rid", "prid", "edge", "pop", "ottfb"]) shield.present.add(`ins_source/${field}`);
+  expect(insightsSchemaUnevaluatedDetectors(shield).has("shield_path_degradation")).toBe(false);
+});
+
+it("requires source coverage for the selected botnet fingerprint even when sketches are present", async () => {
+  const { rollup } = await baselineRollup();
+  rollup.present = new Set(["all_fields_ip/ja3", "all_fields_ip/ja4", "ins_source/ip", "ins_source/ja3"]);
+  expect(insightsSchemaUnevaluatedDetectors(rollup, "ja4").has("botnet_grouping")).toBe(true);
+  expect(insightsSchemaUnevaluatedDetectors(rollup, "ja3").has("botnet_grouping")).toBe(false);
+  rollup.present.add("ins_source/ja4");
+  expect(insightsSchemaUnevaluatedDetectors(rollup, "ja4").has("botnet_grouping")).toBe(false);
+  rollup.present.delete("ins_source/ip");
+  expect(insightsSchemaUnevaluatedDetectors(rollup, "ja4").has("botnet_grouping")).toBe(true);
+});
+
+it.each([
+  ["city_surges", ["city", "country"], ["dims/city"]],
+  ["city_error_spikes", ["city", "country", "status"], ["dims/city"]],
+  ["new_city_traffic", ["city", "country"], ["dims/city"]],
+  ["new_country_traffic", ["country"], []],
+  ["asn_concentration", ["asn"], []],
+  ["proxy_surge", ["p_type"], []],
+  ["ua_monoculture", ["ua"], []],
+  ["waf_signal_spikes", ["waf_sig"], []],
+  ["cipher_spread", ["tls_ciphers_sha", "ip"], ["all_fields_ip/tls_ciphers_sha"]],
+  ["origin_error_rate", ["ost"], []],
+  ["referer_monoculture", ["referer"], []],
+  ["method_drift", ["method"], []],
+  ["new_asn_traffic", ["asn"], []],
+  ["http3_fallback", ["transport"], []],
+  ["cache_hit_cliff", ["cache"], []],
+] as const)("%s needs historical source coverage, including valid-empty fields", async (id, fields, groups) => {
+  const { rollup } = await baselineRollup();
+  rollup.present = new Set(groups);
+  expect(insightsDeferredDetectors(rollup).has(id)).toBe(true);
+  for (const field of fields) rollup.present.add(`ins_source/${field}`);
+  expect(insightsDeferredDetectors(rollup).has(id)).toBe(false);
+  rollup.present.delete(`ins_source/${fields[0]}`);
+  expect(insightsDeferredDetectors(rollup).has(id)).toBe(true);
+});
+
+it.each([
+  ["tail_latency", ["url", "elapsed"], ["ins_url/url", "urls/url"]],
+  ["origin_ip_failure", ["oip", "ost"], ["dims/oip"]],
+] as const)("%s requires window coverage but not unrelated historical coverage", async (id, fields, groups) => {
+  const { rollup } = await baselineRollup();
+  rollup.present = new Set();
+  expect(insightsDeferredDetectors(rollup, "baseline").has(id)).toBe(false);
+  expect(insightsDeferredDetectors(rollup, "window").has(id)).toBe(true);
+  for (const field of fields) rollup.present.add(`ins_source/${field}`);
+  for (const group of groups) rollup.present.add(group);
+  expect(insightsDeferredDetectors(rollup, "window").has(id)).toBe(false);
+});
+
+it.each([
+  "request_size_anomaly", "network_asn_health", "region_latency",
+  "origin_latency_spike", "timeout_split", "payload_compression_regression", "crawler_disparity",
+])("%s keeps its full raw baseline when summaries lack its aggregates", async (id) => {
+  const { rollup } = await baselineRollup();
+  rollup.present = new Set([
+    ...rollup.present ?? [], "all_fields_ip/_ref_stem", ...fullCoverageFields.map((f) => `ins_source/${f}`),
+  ]);
+  expect(insightsDeferredDetectors(rollup).has(id)).toBe(true);
+});
+
+it("retains source coverage when the baseline is transferred", async () => {
+  const baseline = await baselineRollup();
+  baseline.rollup.present!.add("ins_source/conn_requests");
+  const copy = insightsBaselineRollup(baseline);
+  expect(copy.rollup.present?.has("ins_source/conn_requests")).toBe(true);
+});
 
 describe("insights baseline from summaries vs raw DuckDB over the same rows", () => {
   const engine = new ParquetEngine();
@@ -84,7 +226,8 @@ describe("insights baseline from summaries vs raw DuckDB over the same rows", ()
     read = lease.readContext();
     await read.executeSql(`
       ALTER VIEW requests RENAME TO requests_orig;
-      CREATE VIEW requests AS SELECT *,
+      CREATE VIEW requests AS SELECT * EXCLUDE (_fla_source_fields_v1),
+        '${sourceMarker(fullCoverageFields)}' AS _fla_source_fields_v1,
         0 AS req_header_bytes,
         0 AS ttl,
         0 AS hits,
@@ -179,21 +322,53 @@ describe("insights baseline from summaries vs raw DuckDB over the same rows", ()
     const schemaUnevaluatedSet = insightsSchemaUnevaluatedDetectors(baseline.rollup);
     const deferred = ids.filter((id) => deferredSet.has(id));
     expect(deferred).toEqual([
+      "error_spikes",
       "low_and_slow",
+      "credential_enumeration",
+      "content_discovery",
+      "city_surges",
+      "city_error_spikes",
+      "city_latency_regressions",
+      "new_city_traffic",
+      "new_country_traffic",
+      "latency_regression",
+      "asn_concentration",
+      "proxy_surge",
+      "ua_monoculture",
+      "request_size_anomaly",
+      "waf_signal_spikes",
+      "network_asn_health",
+      "region_latency",
+      "new_probe_urls",
+      "cipher_spread",
       "connection_abuse",
+      "origin_latency_spike",
+      "origin_error_rate",
+      "cache_collapse",
+      "cacheability_regression",
       "asn_metro_performance",
+      "referer_monoculture",
+      "method_drift",
+      "new_asn_traffic",
+      "asn_hosting_shift",
       "metro_delivery_degradation",
       "connection_type_mix",
+      "pop_latency_regression",
+      "http3_fallback",
+      "cache_hit_cliff",
+      "payload_compression_regression",
       "session_harvesting",
+      "timeout_split",
       "crawler_disparity",
       "stale_browser_version",
       "orphaned_deep_crawl",
       "residential_fingerprint_dispersion",
     ]);
-    expect([...schemaUnevaluatedSet]).toEqual(["botnet_grouping"]);
+    expect([...schemaUnevaluatedSet]).toEqual(["shield_path_degradation", "botnet_grouping"]);
     expect(rolled.deferred_detectors).toEqual(deferred);
     expect((rolled as { unevaluated_detectors?: unknown }).unevaluated_detectors).toEqual([
       { id: "botnet_grouping", reason: "summary_schema" },
+      { id: "shield_path_degradation", reason: "summary_schema" },
     ]);
     expect(ids).toEqual(expect.arrayContaining(["city_surges", "new_country_traffic", "asn_concentration", "cache_hit_cliff"]));
     const strip = (items: { baseline_val: number; baseline_label?: string }[], dropBaseline: boolean) =>
@@ -225,14 +400,17 @@ describe("insights baseline from summaries vs raw DuckDB over the same rows", ()
         if (card.id === "city_error_spikes") expect(item.baseline_val).toBeGreaterThanOrEqual(rawCard.items[i].baseline_val);
       }
     }
-    expect(rolled.insights.find((c) => c.id === "city_error_spikes")!.items.length).toBeGreaterThan(0);
+    expect(rolled.insights.find((c) => c.id === "city_error_spikes")!.placeholder).toBe(true);
   });
 
   it("labels detectors over cut top-K counts as lower bounds, or estimates for ratios", async () => {
     const result = await baselineRollup();
     const truncated: RollupResult = {
       ...result,
-      rollup: { ...result.rollup, truncated: new Set(["all_fields/ua", "all_fields/cache", "dims/city"]) },
+      rollup: { ...result.rollup, truncated: new Set(["all_fields/ua", "all_fields/cache", "dims/city"]),
+        present: new Set([...result.rollup.present ?? [], "all_fields_ip/tls_ciphers_sha",
+          ...["ua", "cache", "city", "country", "status", "ip", "tls_ciphers_sha"].map((f) => `ins_source/${f}`)]),
+      },
     };
     const { meta, source } = rollupInsightsBaseline(truncated, { city: [], dimension: [], asn: [], scalar: [] });
     expect(meta.lower_bound).toEqual(["ua_monoculture"]);
@@ -240,12 +418,8 @@ describe("insights baseline from summaries vs raw DuckDB over the same rows", ()
       "cache_hit_cliff",
       "cipher_spread",
       "city_error_spikes",
-      "city_latency_regressions",
       "city_surges",
-      "latency_regression",
       "new_city_traffic",
-      "pop_latency_regression",
-      "shield_path_degradation",
     ]);
 
     const ua = await handleInsights(body, {
@@ -306,7 +480,8 @@ describe("insights baseline from summaries vs raw DuckDB over the same rows", ()
           ["ins_url", new Map([["url", insUrlMap]])],
           ["urls", new Map([["url", urlsMap]])],
         ]),
-        present: new Set([...(base.rollup.present ?? []), "ins_url/url", "urls/url"]),
+        present: new Set([...(base.rollup.present ?? []), "ins_url/url", "urls/url",
+          "ins_source/url", "ins_source/status", "ins_source/cache", "ins_source/elapsed"]),
       },
     };
     const urlRows = [
@@ -383,7 +558,7 @@ describe("insights baseline from summaries vs raw DuckDB over the same rows", ()
       rollup: {
         ...base.rollup,
         groups: new Map([["ins_ip", new Map([["ip", insIpMap]])]]),
-        present: new Set([...(base.rollup.present ?? []), "ins_ip/ip"]),
+        present: new Set([...(base.rollup.present ?? []), "ins_ip/ip", "ins_source/ip", "ins_source/status", "ins_source/url"]),
       },
     };
     const ipRows = [
@@ -468,7 +643,8 @@ describe("insights baseline from summaries vs raw DuckDB over the same rows", ()
         groups: new Map([
           ["ins_lat", new Map([["city", insLatCity], ["pop", insLatPop]])],
         ]),
-        present: new Set([...(base.rollup.present ?? []), "ins_lat/city", "ins_lat/pop"]),
+        present: new Set([...(base.rollup.present ?? []), "ins_lat/city", "ins_lat/pop",
+          "ins_source/city", "ins_source/region", "ins_source/country", "ins_source/pop", "ins_source/elapsed"]),
       },
     };
     const cityRows = [
@@ -521,7 +697,8 @@ describe("insights baseline from summaries vs raw DuckDB over the same rows", ()
       rollup: {
         ...base.rollup,
         groups: new Map([["ins_asn", new Map([["asn", insAsnMap]])]]),
-        present: new Set([...(base.rollup.present ?? []), "ins_asn/asn"]),
+        present: new Set([...(base.rollup.present ?? []), "ins_asn/asn", "ins_source/asn", "ins_source/p_type",
+          "ins_source/resp_header_content_encoding"]),
       },
     };
     const asnRows = [
@@ -626,7 +803,7 @@ describe("insights baseline from summaries vs raw DuckDB over the same rows", ()
     }
   });
 
-  it("answers window and baseline from v3 summaries without raw Parquet, deferring only IP detectors", async () => {
+  it("defers detectors whose legacy summaries lack source provenance", async () => {
     vi.useFakeTimers({ toFake: ["Date"], now: T1 });
     try {
       const src = fixtureSource([fixturePage(RAW)], BUFFERS, { json: [], files: [] }, [fixturePage(fixtureFiles("window"))]);
@@ -641,26 +818,60 @@ describe("insights baseline from summaries vs raw DuckDB over the same rows", ()
       });
       expect(rolled!.window_total_requests).toBe(raw.window_total_requests);
       expect(rolled!.deferred_detectors).toEqual([
+        "error_spikes",
         "low_and_slow",
         "credential_enumeration",
         "content_discovery",
+        "city_surges",
+        "city_error_spikes",
+        "city_latency_regressions",
+        "new_city_traffic",
+        "new_country_traffic",
+        "latency_regression",
+        "asn_concentration",
+        "proxy_surge",
+        "ua_monoculture",
+        "request_size_anomaly",
         "cache_ttl_mismatch",
+        "waf_signal_spikes",
+        "network_asn_health",
+        "region_latency",
         "repeated_patterns",
         "repeated_patterns_fp",
+        "new_probe_urls",
+        "cipher_spread",
         "impossible_distance",
         "connection_abuse",
+        "origin_latency_spike",
+        "origin_error_rate",
         "origin_retries",
+        "origin_ip_failure",
+        "cache_collapse",
+        "cacheability_regression",
+        "tail_latency",
         "image_optimization_opportunities",
         "asn_metro_performance",
+        "referer_monoculture",
+        "method_drift",
+        "new_asn_traffic",
+        "asn_hosting_shift",
         "metro_delivery_degradation",
         "connection_type_mix",
+        "pop_latency_regression",
+        "http3_fallback",
+        "cache_hit_cliff",
+        "payload_compression_regression",
         "session_harvesting",
+        "timeout_split",
         "crawler_disparity",
         "stale_browser_version",
         "orphaned_deep_crawl",
         "residential_fingerprint_dispersion",
       ]);
-      expect((rolled as { unevaluated_detectors?: unknown }).unevaluated_detectors).toBeUndefined();
+      expect((rolled as { unevaluated_detectors?: unknown }).unevaluated_detectors).toEqual([
+        { id: "botnet_grouping", reason: "summary_schema" },
+        { id: "shield_path_degradation", reason: "summary_schema" },
+      ]);
       expect(rolled!.insights.map((c) => c.id)).toEqual(raw.insights.map((c) => c.id));
       expect(rolled!.unsupported_detectors).toEqual(raw.unsupported_detectors);
 
@@ -724,6 +935,10 @@ describe("insights baseline from summaries vs raw DuckDB over the same rows", ()
       expect(src.ranges.length).toBeLessThanOrEqual(3);
       for (const card of rolled!.insights) {
         if (rolled!.deferred_detectors.includes(card.id) || card.id === "city_error_spikes") continue;
+        if (card.id === "shield_path_degradation" || card.id === "botnet_grouping") {
+          expect(card.not_evaluated).toEqual({ reason: "summary_schema" });
+          continue;
+        }
         const rawCard = raw.insights.find((c) => c.id === card.id)!;
         const approximate = rolled!.rollup.approximate.includes(card.id);
         expect(card.severity, card.id).toBe(rawCard.severity);
@@ -749,14 +964,79 @@ describe("IP detectors from the window's ins_ip", () => {
       ["ins_ip", new Map([["ip", new Map(ips.map(([ip, errors, count]) => [ip, { ...emptyAgg(), requests: errors + count, errors, count }]))]])],
       ["ins_url", new Map([["url", new Map([["/x", { ...emptyAgg(), requests: 1 }]])]])],
     ]),
-    present: new Set(["ins_ip/ip", "ins_url/url"]),
+    present: new Set(["ins_ip/ip", "ins_url/url", "ins_source/ip", "ins_source/url", "ins_source/status"]),
     ...extra,
+  });
+
+  it.each([
+    ["ip", "session_harvesting"],
+    ["ja4", "repeated_patterns_fp"],
+    ["asn", "asn_metro_performance"],
+    ["country", "asn_metro_performance"],
+    ["metro", "metro_delivery_degradation"],
+    ["c_type", "connection_type_mix"],
+    ["ua", "stale_browser_version"],
+  ])("does not use partial %s counts to rule out %s", (field, detector) => {
+    const rollup: Rollup = {
+      dims: new Map([["proto", new Map([["HTTP/2", { ...emptyAgg(), requests: 1000 }]])]]),
+      series: new Map(), seriesStepMs: 300_000, fields: new Map([[field, new Map([["x", 1]])]]),
+      truncated: new Set(), groups: new Map(), present: new Set(),
+    };
+    expect(rawDetectorsRuledOut(rollup, rollup, "ja4").has(detector)).toBe(false);
+    rollup.present!.add(`ins_source/${field}`);
+    expect(rawDetectorsRuledOut(rollup, rollup, "ja4").has(detector)).toBe(true);
+  });
+
+  it("requires URL provenance before using either window or baseline URL bounds", () => {
+    const rollup = (): Rollup => ({
+      dims: new Map([["proto", new Map([["HTTP/2", { ...emptyAgg(), requests: 1000 }]])]]),
+      series: new Map(), seriesStepMs: 300_000, fields: new Map(), truncated: new Set(),
+      groups: new Map([["ins_url", new Map([["url", new Map([["/.env", { ...emptyAgg(), requests: 10 }]])]])]]),
+      present: new Set(["ins_url/url"]),
+    });
+    const window = rollup();
+    const baseline = rollup();
+    expect(rawDetectorsRuledOut(window, baseline, "ja4").has("new_probe_urls")).toBe(false);
+    window.present!.add("ins_source/url");
+    expect(rawDetectorsRuledOut(window, baseline, "ja4").has("new_probe_urls")).toBe(false);
+    baseline.present!.add("ins_source/url");
+    expect(rawDetectorsRuledOut(window, baseline, "ja4").has("new_probe_urls")).toBe(true);
+  });
+
+  it("does not use cache or origin-status counts to rule out independent TTL and retry inputs", () => {
+    const rollup: Rollup = {
+      dims: new Map([["proto", new Map([["HTTP/2", { ...emptyAgg(), requests: 1000 }]])]]),
+      series: new Map(), seriesStepMs: 300_000,
+      fields: new Map([["cache", new Map([["MISS", 1000]])], ["ost", new Map([["200", 1]])]]),
+      truncated: new Set(), groups: new Map(), present: new Set(["ins_source/cache", "ins_source/ost"]),
+    };
+    const ruled = rawDetectorsRuledOut(rollup, rollup, "ja4");
+    expect(ruled.has("cache_ttl_mismatch")).toBe(false);
+    expect(ruled.has("origin_retries")).toBe(false);
+    rollup.dims.get("proto")!.get("HTTP/2")!.requests = 5;
+    expect(rawDetectorsRuledOut(rollup, rollup, "ja4").has("origin_retries")).toBe(false);
+  });
+
+  it("does not rule out a JA3-selected detector from unrelated JA4 counts", () => {
+    const rollup: Rollup = {
+      dims: new Map([["proto", new Map([["HTTP/2", { ...emptyAgg(), requests: 1000 }]])]]),
+      series: new Map(), seriesStepMs: 300_000,
+      fields: new Map([["ja3", new Map([["active", 100]])], ["ja4", new Map([["other", 1]])]]),
+      truncated: new Set(), groups: new Map(), present: new Set(["ins_source/ja3", "ins_source/ja4"]),
+    };
+    expect(rawDetectorsRuledOut(rollup, rollup, "ja3").has("residential_fingerprint_dispersion")).toBe(false);
   });
 
   const IP_IDS = ["content_discovery", "credential_enumeration"];
   const ruledOut = (window: Rollup, baseline: Rollup = ipRollup([])) => [...ipDetectorsRuledOut(window, baseline, 1, 1)].sort();
   const withIpCounts = (rollup: Rollup, counts: [string, number][]): Rollup =>
     ({ ...rollup, fields: new Map([["ip", new Map(counts)]]) });
+
+  it("does not rule detectors out from a partially covered window", () => {
+    const window = ipRollup([["1.1.1.1", 1, 1]]);
+    window.present!.delete("ins_source/status");
+    expect(ruledOut(window)).toEqual([]);
+  });
 
   it("rules both out only when every IP's denials and 404s are under the 20 either needs", () => {
     expect(ruledOut(ipRollup([["1.1.1.1", 19, 19], ["2.2.2.2", 0, 3]]))).toEqual(IP_IDS);
@@ -805,6 +1085,7 @@ describe("IP detectors from the window's ins_ip", () => {
         { name: "ip", type: "STRING", data: rows.map((r) => r[0]) },
         { name: "status", type: "INT64", data: rows.map((r) => BigInt(r[1])) },
         { name: "url", type: "STRING", data: rows.map((r) => r[2]) },
+        { name: "_fla_source_fields_v1", type: "STRING", data: rows.map(() => sourceMarker(["timestamp", "ip", "status", "url"])) },
       ],
     });
   };
@@ -827,15 +1108,22 @@ describe("IP detectors from the window's ins_ip", () => {
     }
   };
 
+  const expectedIpFixtureDeferred = (crawler: boolean) => [
+    "city_surges", "city_error_spikes", "city_latency_regressions", "new_city_traffic", "new_country_traffic",
+    "latency_regression", "asn_concentration", "proxy_surge", "ua_monoculture", "request_size_anomaly",
+    "cache_ttl_mismatch", "waf_signal_spikes", "network_asn_health", "region_latency",
+    "repeated_patterns", "repeated_patterns_fp", "cipher_spread", "impossible_distance", "connection_abuse",
+    "origin_latency_spike", "origin_error_rate", "origin_retries", "origin_ip_failure", "cache_collapse",
+    "cacheability_regression", "tail_latency", "referer_monoculture", "method_drift", "new_asn_traffic",
+    "asn_hosting_shift", "connection_type_mix", "pop_latency_regression", "http3_fallback", "cache_hit_cliff",
+    "payload_compression_regression", "session_harvesting", "timeout_split",
+    ...(crawler ? ["crawler_disparity"] : []),
+    "residential_fingerprint_dispersion",
+  ];
+
   it.each([19, 0])("evaluates them clean without the raw follow-up when no IP reaches 20 (%i 404s)", async (n404) => {
     const result = await answer(n404);
-    expect(result.deferred_detectors).toEqual([
-      "cache_ttl_mismatch",
-      "repeated_patterns",
-      "repeated_patterns_fp",
-      "impossible_distance",
-      "origin_retries",
-    ]);
+    expect(result.deferred_detectors).toEqual(expectedIpFixtureDeferred(false));
     expect(result.deferred_detectors).not.toContain("credential_enumeration");
     expect(result.deferred_detectors).not.toContain("content_discovery");
     for (const id of ["credential_enumeration", "content_discovery"]) {
@@ -846,13 +1134,7 @@ describe("IP detectors from the window's ins_ip", () => {
   });
 
   it("evaluates content_discovery in Tier 1 without deferring when raw residual builds ins_ip/ip_win, and skips when 404s are under 70%", async () => {
-    const expectedRawDeferred = [
-      "cache_ttl_mismatch",
-      "repeated_patterns",
-      "repeated_patterns_fp",
-      "impossible_distance",
-      "origin_retries",
-    ];
+    const expectedRawDeferred = expectedIpFixtureDeferred(true);
     const detected = await answer(20);
     expect(detected.deferred_detectors).toEqual(expectedRawDeferred);
     const cd = detected.insights.find((c) => c.id === "content_discovery")!;
@@ -1632,6 +1914,12 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
           { bundle: "all_fields_ip", bucket: opts.fromMs, field: "ja4", value: "t13d_spike", truncated: null, count: ja4Reqs, requests: null, errors: null, auth_attempts: null, ip_total_reqs: null, auth_path_sketch: null, not_found_path_sketch: null, ip_sketch: ja4Hll.toBytes(), ost_total_count: null, ost_5xx_count: null, overhead_hist: null, elapsed_count: null, elapsed_hist: null, status_5xx: null, hit_requests: null, miss_requests: null, pass_requests: null },
         ] : []),
       ];
+      rows.push(...fullCoverageFields.map((field) => ({
+        bundle: "dim_totals", bucket: null, field, value: "ins_source", truncated: false, count: null, requests: 0,
+        errors: null, auth_attempts: null, ip_total_reqs: null, auth_path_sketch: null, not_found_path_sketch: null,
+        ip_sketch: null, ost_total_count: null, ost_5xx_count: null, overhead_hist: null, elapsed_count: null,
+        elapsed_hist: null, status_5xx: null, hit_requests: null, miss_requests: null, pass_requests: null,
+      })));
       return parquetWriteBuffer({
         kvMetadata: [{ key: "flp_summary", value: "3" }],
         columnData: [
@@ -1687,17 +1975,24 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
       ))!;
       expect(res.deferred_detectors).toEqual([
         "low_and_slow",
+        "request_size_anomaly",
         "cache_ttl_mismatch",
+        "network_asn_health",
+        "region_latency",
         "repeated_patterns",
         "repeated_patterns_fp",
+        "cipher_spread",
         "impossible_distance",
         "connection_abuse",
+        "origin_latency_spike",
         "origin_retries",
         "image_optimization_opportunities",
         "asn_metro_performance",
         "metro_delivery_degradation",
         "connection_type_mix",
+        "payload_compression_regression",
         "session_harvesting",
+        "timeout_split",
         "crawler_disparity",
         "orphaned_deep_crawl",
         "residential_fingerprint_dispersion",
@@ -1806,52 +2101,34 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
     return runWithWindow;
   };
 
-  it("evaluates botnet_grouping and shield_path_degradation clean in Tier 1 when window counts rule them out even against legacy baselines", async () => {
+  const legacyMixedDeferred = [
+    "error_spikes", "low_and_slow", "credential_enumeration", "content_discovery",
+    "city_surges", "city_error_spikes", "city_latency_regressions", "new_city_traffic", "new_country_traffic",
+    "latency_regression", "asn_concentration", "proxy_surge", "ua_monoculture", "request_size_anomaly",
+    "cache_ttl_mismatch", "waf_signal_spikes", "network_asn_health", "region_latency",
+    "repeated_patterns", "repeated_patterns_fp", "new_probe_urls", "cipher_spread", "impossible_distance",
+    "connection_abuse", "origin_latency_spike", "origin_error_rate", "origin_retries", "origin_ip_failure",
+    "cache_collapse", "cacheability_regression", "tail_latency", "image_optimization_opportunities",
+    "asn_metro_performance", "referer_monoculture", "method_drift", "new_asn_traffic", "asn_hosting_shift",
+    "metro_delivery_degradation", "connection_type_mix", "pop_latency_regression", "http3_fallback",
+    "cache_hit_cliff", "payload_compression_regression", "session_harvesting", "timeout_split",
+    "crawler_disparity", "orphaned_deep_crawl", "residential_fingerprint_dispersion",
+  ];
+
+  it("preserves the legacy schema fallback when source provenance is unavailable", async () => {
     const res = await makeLegacyMixedHelper()({ ja4Ips: 2, ja4Reqs: 4, shieldReqs: 0 });
-    expect(res.deferred_detectors).toEqual([
-      "low_and_slow",
-      "cache_ttl_mismatch",
-      "repeated_patterns",
-      "impossible_distance",
-      "connection_abuse",
-      "origin_retries",
-      "image_optimization_opportunities",
-      "asn_metro_performance",
-      "metro_delivery_degradation",
-      "connection_type_mix",
-      "session_harvesting",
-      "crawler_disparity",
-      "orphaned_deep_crawl",
+    expect(res.deferred_detectors).toEqual(legacyMixedDeferred);
+    expect((res as { unevaluated_detectors?: unknown }).unevaluated_detectors).toEqual([
+      { id: "botnet_grouping", reason: "summary_schema" },
+      { id: "shield_path_degradation", reason: "summary_schema" },
     ]);
-    expect((res as { unevaluated_detectors?: unknown }).unevaluated_detectors).toBeUndefined();
-    for (const id of ["botnet_grouping", "shield_path_degradation"]) {
-      const card = res.insights.find((c) => c.id === id)!;
-      expect(card.severity, id).toBe("clean");
-      expect(card.items, id).toEqual([]);
-      expect(card.placeholder, id).toBeFalsy();
-      expect((card as { not_evaluated?: unknown }).not_evaluated, id).toBeUndefined();
-    }
+    for (const id of ["botnet_grouping", "shield_path_degradation"])
+      expect(res.insights.find((c) => c.id === id)?.not_evaluated).toEqual({ reason: "summary_schema" });
   });
 
   it("marks botnet_grouping and shield_path_degradation summary_schema not_evaluated in Tier 1 without deferring when window has candidates and baseline lacks fields", async () => {
     const res = await makeLegacyMixedHelper()({ ja4Ips: 20, ja4Reqs: 30, shieldReqs: 10 });
-    expect(res.deferred_detectors).toEqual([
-      "low_and_slow",
-      "cache_ttl_mismatch",
-      "repeated_patterns",
-      "repeated_patterns_fp",
-      "impossible_distance",
-      "connection_abuse",
-      "origin_retries",
-      "image_optimization_opportunities",
-      "asn_metro_performance",
-      "metro_delivery_degradation",
-      "connection_type_mix",
-      "session_harvesting",
-      "crawler_disparity",
-      "orphaned_deep_crawl",
-      "residential_fingerprint_dispersion",
-    ]);
+    expect(res.deferred_detectors).toEqual(legacyMixedDeferred);
     expect((res as { unevaluated_detectors?: unknown }).unevaluated_detectors).toEqual([
       { id: "botnet_grouping", reason: "summary_schema" },
       { id: "shield_path_degradation", reason: "summary_schema" },
@@ -1904,6 +2181,17 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
       vi.advanceTimersByTime(35_000);
       const baselineEntries = [...sharedDerived.entries()].filter(([k]) => k.includes("insights-baseline"));
       expect(baselineEntries).toHaveLength(1);
+      sharedDerived.clear();
+      for (const [k, v] of baselineEntries) {
+        sharedDerived.set(k.replace(`|${INSIGHTS_RESIDUAL.id}-p2-5`, ""), v);
+      }
+      const staleSource = makeSource("warm-reload-scope");
+      const refreshedBaseline = await insightsBaselineFromRollup(req, [], staleSource, signal);
+      expect(refreshedBaseline).not.toBeNull();
+      expect(staleSource.ranges.length + staleSource.log.files.length).toBeGreaterThan(0);
+
+      clearRollupQueryCache();
+      vi.advanceTimersByTime(35_000);
       sharedDerived.clear();
       for (const [k, v] of baselineEntries) sharedDerived.set(k, v);
 
@@ -2031,7 +2319,9 @@ const defaultCtx = {
       fields: new Map(),
       truncated: new Set(),
       groups: new Map(),
-      present: new Set(),
+      present: new Set([
+        ...[...(overrides.fields?.keys() ?? [])].map((field) => `ins_source/${field}`),
+      ]),
       ...overrides,
     });
     const quiet = rawDetectorsRuledOut(mkRollup(1), mkRollup(0), "ja4");
@@ -2229,6 +2519,7 @@ describe("P2-5 summary-backed Insights detectors", () => {
     });
 
   const basePresenceRows = (totalReqs: number, truncFlags: { insUrl?: boolean; ipSh?: boolean } = {}): SummaryRow[] => [
+    ...fullCoverageFields.map((field) => ({ bundle: "dim_totals", bucket: null, field, value: "ins_source" })),
     { bundle: "dims", bucket: null, field: "proto", value: "HTTP/2", requests: totalReqs, errors: 0 },
     { bundle: "dim_totals", bucket: null, field: "proto", value: "dims", truncated: false, requests: totalReqs },
     { bundle: "dim_totals", bucket: null, field: "city", value: "dims", truncated: false, requests: 0 },
@@ -2256,7 +2547,7 @@ describe("P2-5 summary-backed Insights detectors", () => {
     { bundle: "field_ip_totals", bucket: null, field: "ja3", value: null, count: 0 },
   ];
 
-  it("evaluates all 11 P2-5 detectors in Tier 1 without deferring when full v3 summaries are present", async () => {
+  it("evaluates covered P2-5 detectors while deferring crawler bandwidth to raw", async () => {
     const bKey = "processed/summary_bundle/request/year=2030/month=01/day=02/hour_bundle=00-c1-n1000-hp25b.parquet";
     const wKey = "processed/summary_bundle/request/year=2030/month=01/day=02/hour_bundle=01-c1-n1000-hp25w.parquet";
     const bBuf = writeSummaryParquet([
@@ -2308,7 +2599,6 @@ describe("P2-5 summary-backed Insights detectors", () => {
       ))!;
       for (const id of [
         "new_probe_urls",
-        "crawler_disparity",
         "connection_type_mix",
         "metro_delivery_degradation",
         "asn_metro_performance",
@@ -2324,6 +2614,7 @@ describe("P2-5 summary-backed Insights detectors", () => {
         expect(card.placeholder, id).toBeFalsy();
         expect(card.items.length, id).toBeGreaterThan(0);
       }
+      expect(res.deferred_detectors).toContain("crawler_disparity");
 
       // Truncated baseline ins_ip/ip_sh or ins_url/url falls back to deferred cleanly.
       const truncBBuf = writeSummaryParquet(basePresenceRows(1000, { insUrl: true, ipSh: true }));
@@ -2349,7 +2640,7 @@ describe("P2-5 summary-backed Insights detectors", () => {
     }
   });
 
-  it("preserves P2-5 keys across open-hour residual raw merge in Tier 1 and evaluates them in Tier 2 without needless deferral", async () => {
+  it("preserves covered P2-5 keys across residual merging and Tier 2", async () => {
     const W2 = END + HOUR;
     const bKey = "processed/summary_bundle/request/year=2030/month=01/day=02/hour_bundle=00-c1-n1000-hp25m.parquet";
     const wSumKey = "processed/summary_bundle/request/year=2030/month=01/day=02/hour_bundle=01-c1-n1000-hp25mw.parquet";
@@ -2440,6 +2731,10 @@ describe("P2-5 summary-backed Insights detectors", () => {
         { name: "c_type", type: "STRING", data: rawRows.map((r) => r.c_type) },
         { name: "c_speed", type: "STRING", data: rawRows.map((r) => r.c_speed) },
         { name: "resp_bytes", type: "INT64", data: rawRows.map(() => BigInt(100)) },
+        { name: "_fla_source_fields_v1", type: "STRING", data: rawRows.map(() => sourceMarker([
+          "timestamp", "ip", "status", "url", "ua", "referer", "ja4", "p_type", "asn", "country",
+          "metro", "delivery_rate", "tcp_rtt", "conn_requests", "edge_sid", "c_type", "c_speed", "resp_bytes",
+        ])) },
       ],
     });
 
@@ -2465,7 +2760,6 @@ describe("P2-5 summary-backed Insights detectors", () => {
         signal,
       ))!;
       for (const id of [
-        "crawler_disparity",
         "connection_type_mix",
         "metro_delivery_degradation",
         "asn_metro_performance",
@@ -2477,6 +2771,7 @@ describe("P2-5 summary-backed Insights detectors", () => {
         expect(card.placeholder, id).toBeFalsy();
         expect(card.items.length, id).toBeGreaterThan(0);
       }
+      expect(tier1.deferred_detectors).toContain("crawler_disparity");
 
       const baselineRes = (await insightsBaselineFromRollup(
         { service_id: "example", window_size_hrs: 1, baseline_hours: 1, clamp_end: new Date(END).toISOString() },
@@ -2494,7 +2789,8 @@ describe("P2-5 summary-backed Insights detectors", () => {
         staleBrowser: [{ label: "Chrome 118", w_reqs: 500, w_ips: 2 }],
         crawlerDisparity: [{ label: "badscraper", sample_ua: "BadScraper/1.0", w_crawls: 60, w_referrals: 0, w_bytes: 0, crawls_per_referral: 60, baseline_crawls_per_referral: 0, bytes_per_referral: 0, baseline_bytes_per_referral: 0, bandwidth_share_pct: 0 }],
       });
-      for (const id of ["crawler_disparity", "asn_metro_performance", "stale_browser_version", "low_and_slow"]) {
+      expect(tier2Direct.source.deferred.has("crawler_disparity")).toBe(true);
+      for (const id of ["asn_metro_performance", "stale_browser_version", "low_and_slow"]) {
         expect(tier2Direct.source.deferred.has(id), id).toBe(false);
       }
       expect(tier2Direct.rows.asnMetro?.[0]).toMatchObject({ b_total: 60, b_med: 20 });
@@ -2509,7 +2805,8 @@ describe("P2-5 summary-backed Insights detectors", () => {
           { service_id: "example", window_size_hrs: 1, baseline_hours: 1, clamp_end: new Date(W2).toISOString() },
           { signal, maskIps: false, filters: [], engine: lease.readContext(), baseline: baselineRes },
         );
-        for (const id of ["crawler_disparity", "asn_metro_performance", "stale_browser_version", "low_and_slow"]) {
+        expect(tier2.deferred_detectors).toContain("crawler_disparity");
+        for (const id of ["asn_metro_performance", "stale_browser_version", "low_and_slow"]) {
           expect(tier2.deferred_detectors, id).not.toContain(id);
           const card = tier2.insights.find((c) => c.id === id)!;
           expect(card.placeholder, id).toBeFalsy();

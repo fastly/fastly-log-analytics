@@ -472,7 +472,7 @@ export class ParquetBindingStore {
     };
   }
 
-  private projection(bindings: readonly Binding[], schema: Schema, custom: Schema): string {
+  private projection(bindings: readonly Binding[], schema: Schema, custom: Schema, table: Table): string {
     const shape = bindings[0];
     const scopedKey = !shape ? "NULL::VARCHAR"
       : bindings.length === 1 ? literal(shape.meta.scopedKey)
@@ -483,6 +483,9 @@ export class ParquetBindingStore {
       `${scopedKey} AS scoped_key`,
       `${shape ? `(${shape.ts})::BIGINT` : "NULL::BIGINT"} AS ts_ms`,
       `${shape ? `epoch_ms((${shape.ts})::BIGINT)::TIMESTAMPTZ` : "NULL::TIMESTAMPTZ"} AS "timestamp"`,
+      ...(table === "requests" ? [
+        `${shape?.types.has("_fla_source_fields_v1") ? 'CAST("_fla_source_fields_v1" AS VARCHAR)' : "NULL::VARCHAR"} AS "_fla_source_fields_v1"`,
+      ] : []),
       ...Object.entries({ ...schema, ...custom }).map(([name, type]) => {
         const column = quoteDuckIdent(name);
         if (shape?.table !== "requests" && name === "event_id") {
@@ -537,8 +540,8 @@ export class ParquetBindingStore {
         const key = this.shapeKey(binding);
         shapes.set(key, [...(shapes.get(key) ?? []), binding]);
       }
-      const parts = shapes.size ? [...shapes.values()].map((group) => this.projection(group, this.config.schemas[table], custom))
-        : [this.projection([], this.config.schemas[table], custom)];
+      const parts = shapes.size ? [...shapes.values()].map((group) => this.projection(group, this.config.schemas[table], custom, table))
+        : [this.projection([], this.config.schemas[table], custom, table)];
       commands.push(`CREATE OR REPLACE VIEW ${table} AS ${parts.join(" UNION ALL ")}`);
     }
     commands.push("CREATE OR REPLACE VIEW logs AS SELECT * FROM requests");

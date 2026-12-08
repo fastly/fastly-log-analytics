@@ -1396,6 +1396,58 @@ mod request_compaction {
             .collect()
     }
 
+    #[test]
+    fn request_compaction_preserves_source_markers_and_summary_coverage() {
+        let fake = Fake::new(NOW);
+        for (i, enabled) in [true, false].into_iter().enumerate() {
+            let start = HOUR + i as i64 * 60;
+            let format = fastly_log_analytics::logging::generate_compact_log_format(&json!({
+                "preset": "full", "field_overrides": {"conn_requests": enabled}
+            }))
+            .unwrap();
+            let trailer = format.rsplit_once(",{").unwrap().1;
+            let marker: Value =
+                serde_json::from_str(&format!("{{{}", &trailer[..trailer.len() - 1])).unwrap();
+            let mut row: Value = serde_json::from_str(&line(start, "192.0.2.1")).unwrap();
+            row["_fla_source_fields_v1"] = marker["_fla_source_fields_v1"].clone();
+            let rows = ingest::convert::convert_object(&gz(&[row.to_string()]), 60, start).unwrap();
+            let bytes = ingest::convert::write_parquet(&[&rows.windows[&start]]).unwrap();
+            let key = ingest::processed_key(ROOT, start, start + 60, "abcdef012345", 1);
+            fake.bucket.borrow_mut().insert(key.clone(), bytes);
+            let now = fake.now.replace((start + 60) as u64);
+            publish_files(&fake, &[key], &[], &[]);
+            fake.now.set(now);
+        }
+        finish(&fake, TARGET);
+        let key = compacts(&fake).into_iter().next().unwrap();
+        let compact = fake.bucket.borrow()[&key].clone();
+        let markers = column(&compact, "_fla_source_fields_v1");
+        assert_eq!(markers.len(), 2);
+        assert_ne!(markers[0], markers[1]);
+        let batches: Vec<RecordBatch> =
+            ParquetRecordBatchReaderBuilder::try_new(Bytes::from(compact))
+                .unwrap()
+                .build()
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+        let summary =
+            ingest::summary::write_summary(&batches.iter().collect::<Vec<_>>(), HOUR).unwrap();
+        let bundles = column(&summary, "bundle");
+        let fields = column(&summary, "field");
+        let values = column(&summary, "value");
+        let sources: Vec<&str> = bundles
+            .iter()
+            .zip(fields.iter())
+            .zip(values.iter())
+            .filter_map(|((bundle, field), value)| {
+                (bundle == "dim_totals" && value == "ins_source").then_some(field.as_str())
+            })
+            .collect();
+        assert!(sources.contains(&"ip"));
+        assert!(!sources.contains(&"conn_requests"));
+    }
+
     /// Request files `/api/files` lists from `from` to `to`, the count a browser range scan
     /// registers.
     fn visible(fake: &Fake, from: i64, to: i64) -> usize {

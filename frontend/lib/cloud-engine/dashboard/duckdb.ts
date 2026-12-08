@@ -1,4 +1,5 @@
 import { sqlEscape } from "@/lib/sqlBuilder";
+import { SourceCoverageError, sourceFieldsFromMarker } from "../source-coverage";
 import type {
   Aggregator,
   FieldAggregate,
@@ -683,6 +684,8 @@ export type AggregateQueryOptions = {
   signal?: AbortSignal;
   /** Field search must match before ranking and cannot use approximate candidates. */
   fieldSearch?: { field: string; query: string };
+  sourceCoverageFields?: readonly string[];
+  captureSourceCoverageFields?: readonly string[];
 };
 
 function toScalarValue(value: unknown): Scalar | null {
@@ -989,6 +992,36 @@ export const RUM_ERRORS_COLUMNS: Readonly<Record<string, DuckDBColumnType>> = {
   edge_sid: "VARCHAR",
 };
 
+async function readSourceCoverage(
+  backend: DuckDBBackend,
+  relation: string,
+  where: string,
+  fields: readonly string[] | undefined,
+  signal?: AbortSignal,
+  capture: readonly string[] = [],
+): Promise<Set<string> | null> {
+  const required = new Set((fields ?? []).map((field) => GENERATED_VIRTUAL_CSV_COLUMNS[field] ?? field));
+  const covered = new Set([...required, ...capture.map((field) => GENERATED_VIRTUAL_CSV_COLUMNS[field] ?? field)]);
+  if (!covered.size) return null;
+  const markers = await backend.query(
+    `SELECT "_fla_source_fields_v1" AS marker FROM ${relation} WHERE ${where} GROUP BY 1 LIMIT 257`,
+    signal,
+  );
+  signal?.throwIfAborted();
+  if (!markers.numRows) return null;
+  const values = markers.getChild("marker")?.toJSON();
+  if (!values || values.length !== markers.numRows || markers.numRows > 256) {
+    covered.clear();
+  } else {
+    for (const marker of values) {
+      const available = sourceFieldsFromMarker(marker, covered);
+      for (const field of covered) if (!available.has(field)) covered.delete(field);
+    }
+  }
+  if ([...required].some((field) => !covered.has(field))) throw new SourceCoverageError();
+  return covered;
+}
+
 export class DuckDBAnalyticalEngine extends ParquetBindingStore {
   private nextVirtualFileId = 1;
   /** Most value rows and key bytes one per-file values pass may return. */
@@ -1041,24 +1074,30 @@ export class DuckDBAnalyticalEngine extends ParquetBindingStore {
       if (meta?.hasBytes) hasBytes = true;
       if (meta && !meta.hasEdge) noEdgeKeys.push(sk);
     }
-    const where = [
+    const coverageWhere = [
       `scoped_key IN (${scopedKeys.map(sqlString).join(", ")})`,
       "ts_ms IS NOT NULL",
       ...(Number.isFinite(fromMs) ? [`ts_ms >= ${Math.floor(fromMs)}`] : []),
       ...(Number.isFinite(toMs) ? [`ts_ms < ${Math.ceil(toMs)}`] : []),
+    ].join(" AND ");
+    const where = [
+      coverageWhere,
       `(${compileFiltersToSql(filters, Boolean(options.edgeOnly), noEdgeKeys, customTypes)})`,
     ].join(" AND ");
 
-    await this.runRead(context, signal, (backend) => this.queryRelation(
-      backend,
-      "requests",
-      where,
-      hasBytes,
-      customTypes,
-      aggregator,
-      options,
-      options.topK != null && !aggregator.isPristine() && !options.fieldSearch,
-    ));
+    await this.runRead(context, signal, async (backend) => {
+      await readSourceCoverage(backend, "requests", coverageWhere, options.sourceCoverageFields, signal);
+      await this.queryRelation(
+        backend,
+        "requests",
+        where,
+        hasBytes,
+        customTypes,
+        aggregator,
+        options,
+        options.topK != null && !aggregator.isPristine() && !options.fieldSearch,
+      );
+    });
   }
 
   async queryParquetIntoAggregator(
@@ -1081,9 +1120,16 @@ export class DuckDBAnalyticalEngine extends ParquetBindingStore {
         const relation = parquetRelation(
           group,
           [{ names: group.names, fromMs, toMs }],
-          [...aggregator.fields, ...filters.map((filter) => filter.field)],
+          [...aggregator.fields, ...filters.map((filter) => filter.field),
+            ...(options.sourceCoverageFields?.length || options.captureSourceCoverageFields?.length
+              ? ["_fla_source_fields_v1"] : [])],
           customTypes,
         );
+        const coverage = await readSourceCoverage(
+          backend, relation, "ts_ms IS NOT NULL", options.sourceCoverageFields, options.signal,
+          options.captureSourceCoverageFields,
+        );
+        if (coverage && options.captureSourceCoverageFields?.length) aggregator.recordSourceFields(coverage);
         await this.queryRelation(
           backend,
           relation,
@@ -1133,9 +1179,11 @@ export class DuckDBAnalyticalEngine extends ParquetBindingStore {
           const relation = parquetRelation(
             group,
             parts,
-            [...fields, ...filters.map((filter) => filter.field)],
+            [...fields, ...filters.map((filter) => filter.field),
+              ...(options.sourceCoverageFields?.length ? ["_fla_source_fields_v1"] : [])],
             customTypes,
           );
+          await readSourceCoverage(backend, relation, "ts_ms IS NOT NULL", options.sourceCoverageFields, options.signal);
           const targets = new Map(
             parts.map((part) => [part.file, files[part.file].target]),
           );
@@ -1727,7 +1775,7 @@ function parquetRelation(
     ...fields.map((f) => GENERATED_VIRTUAL_CSV_COLUMNS[f] ?? f),
   ]);
   const columns = [...needed].flatMap((field) => {
-    const type = FIELD_DUCKDB_TYPES[field] ?? customTypes.get(field);
+    const type = field === "_fla_source_fields_v1" ? "VARCHAR" : FIELD_DUCKDB_TYPES[field] ?? customTypes.get(field);
     if (!type) return [];
     const col = sqlIdent(field);
     const cast = `CAST(${col} AS ${type})`;

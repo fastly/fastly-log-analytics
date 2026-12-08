@@ -8516,6 +8516,8 @@ export interface components {
             missing_fields?: string[] | null;
             /** Required Fields */
             required_fields?: string[] | null;
+            /** Required Any Fields */
+            required_any_fields?: string[] | null;
             /** Required Groups */
             required_groups?: string[] | null;
             /** Available */
@@ -10459,6 +10461,8 @@ export interface components {
             description: string;
             /** Required Fields */
             required_fields: string[];
+            /** Required Any Fields */
+            required_any_fields?: string[] | null;
             /** Required Groups */
             required_groups: string[];
         } & {

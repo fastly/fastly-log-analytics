@@ -1,4 +1,5 @@
 import { parquetWriteBuffer } from "hyparquet-writer";
+import { GENERATED_CLOUD_WIRE_SLOTS } from "../../generated/catalogMeta.generated";
 
 // Kept free of the DuckDB engine so Playwright specs, compiled as CommonJS, can import it.
 export type FixtureRow = {
@@ -19,7 +20,21 @@ export type FixtureRow = {
 
 const OPTIONAL_DOUBLE_COLUMNS = ["ttl", "age"] as const;
 
+export function fixtureSourceMarker(fields: readonly string[]): string {
+  const slots = fields.map((field) => GENERATED_CLOUD_WIRE_SLOTS[field]).filter((slot) => slot !== undefined);
+  const bits = new Uint8Array(Math.floor(Math.max(0, ...slots) / 8) + 1);
+  for (const slot of slots) bits[Math.floor(slot / 8)] |= 1 << (slot % 8);
+  const custom = fields.filter((field) => GENERATED_CLOUD_WIRE_SLOTS[field] === undefined);
+  return `${[...bits].map((byte) => byte.toString(16).padStart(2, "0")).join("")}:${custom.join(",")}`;
+}
+
 export function parquetFixture(rows: FixtureRow[], omit: string[] = []) {
+  const captured = [
+    "timestamp", "status", "cache", "resp_bytes", "host", "country", "edge",
+    ...OPTIONAL_DOUBLE_COLUMNS.filter((name) => rows.some((row) => row[name] !== undefined)),
+    ...(["tenant", "score"] as const).filter((name) => rows.some((row) => row[name] !== undefined)),
+  ].filter((field) => !omit.includes(field));
+  const marker = fixtureSourceMarker(captured);
   const columns = [
     {
       name: "timestamp",
@@ -49,6 +64,11 @@ export function parquetFixture(rows: FixtureRow[], omit: string[] = []) {
       name: "edge",
       type: "BOOLEAN" as const,
       data: rows.map((r) => r.edge ?? null),
+    },
+    {
+      name: "_fla_source_fields_v1",
+      type: "STRING" as const,
+      data: rows.map(() => marker),
     },
     ...OPTIONAL_DOUBLE_COLUMNS.filter((name) =>
       rows.some((r) => r[name] !== undefined),

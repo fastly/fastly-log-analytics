@@ -998,7 +998,7 @@ const ORIGIN_SERIES_COLS: &[(C, Op)] = &[
     (C::OttlbHist, Merge),
 ];
 
-const GROUPS: [Group; 21] = [
+const GROUPS: [Group; 22] = [
     Group {
         name: "dims",
         cols: DIM_COLS,
@@ -1166,6 +1166,13 @@ const GROUPS: [Group; 21] = [
         fields: &summary::FILTERED_ROLLUP_FIELDS,
         gated: &summary::FILTERED_ROLLUP_FIELDS,
     },
+    Group {
+        name: "ins_source",
+        cols: &[],
+        timed: false,
+        fields: &[],
+        gated: &[],
+    },
 ];
 
 #[inline]
@@ -1192,6 +1199,7 @@ fn group_index(name: &str) -> Option<usize> {
         "ins_asn" => Some(18),
         "shield_routes" => Some(19),
         "filtered_rollups" => Some(20),
+        "ins_source" => Some(21),
         _ => None,
     }
 }
@@ -2805,6 +2813,7 @@ impl Acc {
             "ins_asn",
             "shield_routes",
             "filtered_rollups",
+            "ins_source",
             "sample",
         ];
         let bucket = start * 1000;
@@ -3184,7 +3193,9 @@ impl Acc {
                 let Some(acc) = fields.remove(&field) else {
                     continue;
                 };
-                if group.gated.contains(&field.as_str()) && acc.sources < sources {
+                if (group.name == "ins_source" || group.gated.contains(&field.as_str()))
+                    && acc.sources < sources
+                {
                     continue;
                 }
                 let cut = unit.map_or(acc.values.len(), |u| group.written(&field, u));

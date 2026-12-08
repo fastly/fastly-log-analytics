@@ -377,6 +377,92 @@ def test_insight_availability_follows_the_log_field_settings_not_the_stored_colu
     assert all(i["available"] for i in full)
 
 
+@pytest.mark.no_postgres
+@pytest.mark.parametrize(
+    ("fields", "available", "missing"),
+    [
+        (["ip", "ja3"], True, None),
+        (["ip", "ja4"], True, None),
+        (["ip", "ja3", "ja4"], True, None),
+        (["ip"], False, ["ja3", "ja4"]),
+        (["ja3"], False, ["ip"]),
+        ([], False, ["ip", "ja3", "ja4"]),
+    ],
+)
+def test_botnet_availability_accepts_either_fingerprint(fields, available, missing):
+    from backend.models.analytics.insights import InsightsAvailabilityResponse
+    from backend.routers.bootstrap import insight_availability
+
+    with (
+        patch("backend.routers.bootstrap.require_service_in_scope"),
+        patch.object(svcconfig, "load_config", return_value={}),
+        patch.object(svcconfig, "active_log_field_ids", return_value=fields),
+        patch.object(svcconfig, "is_edge_only", return_value=False),
+    ):
+        response = insight_availability(MagicMock(), {"name": MOCK_SERVICE_ID})
+    parsed = InsightsAvailabilityResponse.model_validate(response)
+    botnet = next(item for item in parsed.insights if item.id == "botnet_grouping")
+    assert botnet.available is available
+    assert botnet.missing_fields == missing
+    assert botnet.required_any_fields == ["ja3", "ja4"]
+
+
+@pytest.mark.no_postgres
+def test_residential_availability_still_requires_ja4():
+    from backend.routers.bootstrap import insight_availability
+
+    with (
+        patch("backend.routers.bootstrap.require_service_in_scope"),
+        patch.object(svcconfig, "load_config", return_value={}),
+        patch.object(svcconfig, "active_log_field_ids", return_value=["ja3", "ip", "asn", "p_type", "timestamp"]),
+        patch.object(svcconfig, "is_edge_only", return_value=False),
+    ):
+        response = insight_availability(MagicMock(), {"name": MOCK_SERVICE_ID})
+    residential = next(item for item in response["insights"] if item["id"] == "residential_fingerprint_dispersion")
+    assert residential["available"] is False
+    assert residential["missing_fields"] == ["ja4"]
+
+
+@pytest.mark.no_postgres
+def test_log_field_catalog_declares_and_preserves_fingerprint_alternatives():
+    from backend.core.log_fields import INSIGHT_DEFINITIONS
+    from backend.models.common.services import LogFieldInsightDefinition
+
+    botnet = next(item for item in INSIGHT_DEFINITIONS if item["id"] == "botnet_grouping")
+    assert "required_any_fields" in LogFieldInsightDefinition.model_json_schema()["properties"]
+    assert LogFieldInsightDefinition.model_validate(botnet).model_dump()["required_any_fields"] == ["ja3", "ja4"]
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize(
+    ("detector", "fields", "missing"),
+    [
+        ("cipher_spread", ["ip", "tls_ciphers_sha"], "ip"),
+        ("request_size_anomaly", ["ip", "req_header_bytes"], "ip"),
+        ("connection_abuse", ["ip", "conn_requests"], "ip"),
+        ("image_optimization_opportunities", ["url", "ua", "resp_bytes", "status"], "status"),
+        ("cache_ttl_mismatch", ["ttl", "age", "hits"], "ttl"),
+        ("waf_signal_spikes", ["waf_sig"], "waf_sig"),
+        ("region_latency", ["server_region", "elapsed"], "server_region"),
+    ],
+)
+def test_insight_availability_matches_detector_inputs(detector, fields, missing):
+    from backend.routers.bootstrap import insight_availability
+
+    with (
+        patch("backend.routers.bootstrap.require_service_in_scope"),
+        patch.object(svcconfig, "load_config", return_value={}),
+        patch.object(svcconfig, "active_log_field_ids", side_effect=[fields, [f for f in fields if f != missing]]),
+        patch.object(svcconfig, "is_edge_only", return_value=False),
+    ):
+        full = insight_availability(MagicMock(), {"name": MOCK_SERVICE_ID})
+        partial = insight_availability(MagicMock(), {"name": MOCK_SERVICE_ID})
+    assert next(item for item in full["insights"] if item["id"] == detector)["available"] is True
+    result = next(item for item in partial["insights"] if item["id"] == detector)
+    assert result["available"] is False
+    assert result["missing_fields"] == [missing]
+
+
 def test_insight_availability_marks_shield_path_degradation_unavailable_when_edge_only(client, test_service_source):
     from backend.core.log_fields import INSIGHT_DEFINITIONS
 

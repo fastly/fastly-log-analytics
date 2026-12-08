@@ -1,6 +1,8 @@
+import { SourceCoverageError } from "./source-coverage";
+
 export type WorkerCancelMsg = { id: number; type: "cancel" };
 
-export type WorkerErrorMsg = { id: number; type: "error"; message: string };
+export type WorkerErrorMsg = { id: number; type: "error"; message: string; code?: "source_coverage" };
 
 export type PendingJob = {
   reject: (err: Error) => void;
@@ -39,11 +41,10 @@ export class BaseWorkerRpcClient<TMsg extends { id: number; type: string }> {
           if (job) {
             this.pending.delete(msg.id);
             job.cleanup();
-            job.reject(
-              new Error(
-                (msg as unknown as WorkerErrorMsg).message ?? "Worker error",
-              ),
-            );
+            const error = msg as unknown as WorkerErrorMsg;
+            job.reject(error.code === "source_coverage"
+              ? new SourceCoverageError()
+              : new Error(error.message ?? "Worker error"));
           }
           return;
         }
@@ -155,6 +156,7 @@ export function createWorkerRpcHost<
           id: msg.id,
           type: "error",
           message: err instanceof Error ? err.message : String(err),
+          ...(err instanceof SourceCoverageError ? { code: "source_coverage" as const } : {}),
         };
         (self as unknown as Worker).postMessage(errMsg);
       }

@@ -10,6 +10,7 @@ import { readColumns } from "./parquet";
 import { parseFilters, serializeFilter, type DashboardFilter } from "./filters";
 import {
   fixtureSource,
+  fixtureSourceMarker,
   manifestEntry,
   parquetFixture,
   rangedReadsOnly,
@@ -913,6 +914,7 @@ describe("runDashboard", () => {
           { name: "tenant", type: "STRING", data: Array.from({ length: n }, (_, i) => `t${i % 4}`) },
           { name: "plan", type: "STRING", data: Array.from({ length: n }, (_, i) => (i % 2 ? "pro" : "free")) },
           { name: "rid", type: "STRING", data: Array.from({ length: n }, hex) },
+          { name: "_fla_source_fields_v1", type: "STRING", data: Array.from({ length: n }, () => fixtureSourceMarker(["country", "plan"])) },
         ],
       });
     };
@@ -1746,6 +1748,7 @@ describe("dashboard filters", () => {
         { name: "cache", type: "STRING", data: connRows.map((r) => r.cache) },
         { name: "resp_bytes", type: "INT64", data: connRows.map((r) => BigInt(r.resp_bytes!)) },
         { name: "conn_requests", type: "INT64", data: connVals },
+        { name: "_fla_source_fields_v1", type: "STRING", data: connRows.map(() => fixtureSourceMarker(["conn_requests"])) },
       ],
     });
     const manifest = [
@@ -1794,6 +1797,7 @@ describe("dashboard filters", () => {
         { name: "status", type: "INT32", data: uas.map(() => 200) },
         { name: "ua", type: "STRING", data: uas.map((r) => r.ua) },
         { name: "country", type: "STRING", data: uas.map((r) => r.country) },
+        { name: "_fla_source_fields_v1", type: "STRING", data: uas.map(() => fixtureSourceMarker(["country"])) },
       ],
     });
     const key = "pq/ua-ranked.parquet";
@@ -2096,6 +2100,57 @@ describe("dashboard filters", () => {
     expect([...source.log.files].sort()).toEqual(
       [kNone, kAll, kPartial, kPartial].sort(),
     );
+  });
+
+  it("refuses filtered results when historical field coverage is unknown", async () => {
+    const key = "pq/legacy-filter.parquet";
+    const source = fixtureSource([{
+      files: [manifestEntry(key, "2026-10-29T10:00:00Z", "2026-10-29T10:05:00Z", 1)],
+      next_cursor: null,
+      complete: true,
+    }], { [key]: await parquetFixture([row(5, { country: null })], ["_fla_source_fields_v1"]) });
+    await expect(runDashboard(source, {
+      from: "2026-10-29T10:00:00Z",
+      to: "2026-10-29T10:05:00Z",
+      filters: [f("include", "country", "US")],
+      concurrency: 1,
+    })).rejects.toThrow(/source.*coverage/i);
+  });
+
+  it("does not trust legacy cached rollups for filters or field search", async () => {
+    const key = "pq/legacy-rollup.parquet";
+    const from = "2026-10-29T10:00:00Z";
+    const to = "2026-10-29T10:05:00Z";
+    const source = fixtureSource([{
+      files: [manifestEntry(key, from, to, 1)],
+      next_cursor: null,
+      complete: true,
+    }], { [key]: parquetFixture([row(5, { country: null })], ["_fla_source_fields_v1"]) });
+    await runDashboard(source, { from, to });
+    await expect(runDashboard(source, {
+      from, to, filters: [f("exclude", "country", "US")],
+    })).rejects.toThrow(/source.*coverage/i);
+    await expect(searchFieldValues(source, {
+      from, to, column: "country", query: "",
+    })).rejects.toThrow(/source.*coverage/i);
+  });
+
+  it("reuses a covered selective-file rollup for a later filter", async () => {
+    const key = "pq/covered-rollup.parquet";
+    const from = "2026-10-29T10:00:00Z";
+    const to = "2026-10-29T10:05:00Z";
+    const bytes = parquetFixture([row(5, { country: "US" })]);
+    const source = fixtureSource([{
+      files: [manifestEntry(key, from, to, 1)],
+      next_cursor: null,
+      complete: true,
+    }], { [key]: bytes });
+    const openParquet = vi.fn(async () => ({ kind: "buffer" as const, bytes }));
+    const selective = { ...source, openParquet };
+    await runDashboard(selective, { from, to });
+    const result = await runDashboard(selective, { from, to, filters: [f("include", "country", "US")] });
+    expect(result.totalRequests).toBe(1);
+    expect(openParquet).toHaveBeenCalledTimes(1);
   });
 
   it("searchFieldValues filters case-insensitively and ignores its own column filter while honoring other filters", async () => {

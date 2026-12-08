@@ -59,6 +59,7 @@ class LogFieldInsightDefinition(WireSafeModel):
     title: str
     description: str
     required_fields: list[str]
+    required_any_fields: list[str] | None = None
     required_groups: list[str]
 
 

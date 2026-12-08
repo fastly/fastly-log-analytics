@@ -7,6 +7,7 @@ import {
 } from "./insight-scans";
 import { handleInsightAvailability, INSIGHT_DEFINITIONS } from "./insights";
 import { escapeSqlLiteral } from "./sql-validator";
+import { GENERATED_CLOUD_WIRE_SLOTS } from "../generated/catalogMeta.generated";
 
 const tableRows = (table: unknown) => (table as { toArray(): Record<string, unknown>[] }).toArray();
 
@@ -28,6 +29,21 @@ const signal = new AbortController().signal;
 const body = { service_id: "example", window_size_hrs: 1, baseline_hours: 48, clamp_end: end };
 const options = { signal, maskIps: false, filters: [] };
 
+function sourceMarker(fields: string[]): string {
+  const slots = fields.map((field) => GENERATED_CLOUD_WIRE_SLOTS[field]).filter((slot) => slot !== undefined);
+  const bytes = new Uint8Array(Math.floor(Math.max(0, ...slots) / 8) + 1);
+  for (const slot of slots) bytes[Math.floor(slot / 8)] |= 1 << (slot % 8);
+  const custom = fields.filter((field) => GENERATED_CLOUD_WIRE_SLOTS[field] === undefined);
+  return `${[...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("")}:${custom.join(",")}`;
+}
+
+function insertCovered(sql: string) {
+  const marker = sourceMarker([...SEEDED_FIELDS, "host", "sample_prob"]);
+  const marked = sql.replace(/(INSERT INTO requests\s*\()([^)]*)(\)\s*SELECT\s+)/i,
+    `$1_fla_source_fields_v1, $2$3'${marker}', `);
+  return engine.executeSql(marked);
+}
+
 beforeEach(async () => {
   await engine.reset();
   engine.setPresentColumnsOverride(null);
@@ -35,6 +51,7 @@ beforeEach(async () => {
 });
 
 async function seedRichHistory(nonAuth403 = false, includeAllCloudExtras = false) {
+  const engine = { executeSql: insertCovered };
   const baseline = endMs - 26 * 3_600_000;
   const current = endMs - 1800_000;
   await engine.executeSql(`INSERT INTO requests
@@ -127,6 +144,74 @@ async function seedRichHistory(nonAuth403 = false, includeAllCloudExtras = false
 }
 
 describe("local Parquet insight scans", () => {
+  it("projects every declared required field for a detector follow-up", () => {
+    for (const definition of INSIGHT_DEFINITIONS) {
+      const projected = new Set(insightScanColumns([], [definition.id]));
+      const missing = definition.required_fields.filter((field) => !projected.has(field));
+      expect(missing, definition.id).toEqual([]);
+      for (const field of definition.required_any_fields ?? []) {
+        expect(projected.has(field), `${definition.id}: ${field}`).toBe(true);
+      }
+    }
+  });
+
+  it("does not claim a definitive raw follow-up when historical source coverage is unknown", async () => {
+    const current = endMs - 1800_000;
+    await engine.executeSql(`INSERT INTO requests (timestamp, ts_ms, url, oretries)
+      VALUES (epoch_ms(${current}), ${current}, '/example', 10)`);
+    const result = await queryCloudInsights({ ...body, detectors: ["origin_retries"] }, options);
+    expect(result.insights.find((card) => card.id === "origin_retries")?.not_evaluated)
+      .toEqual({ reason: "source_coverage" });
+  });
+
+  it("checks raw window and baseline separately and accepts covered empty values", async () => {
+    const baseline = endMs - 26 * 3_600_000;
+    const current = endMs - 1800_000;
+    const baselineMarker = sourceMarker(["timestamp", "status"]);
+    const windowMarker = sourceMarker(["timestamp", "url", "status", "oretries"]);
+    await engine.executeSql(`INSERT INTO requests (timestamp, ts_ms, _fla_source_fields_v1)
+      VALUES (epoch_ms(${baseline}), ${baseline}, '${baselineMarker}'),
+             (epoch_ms(${current}), ${current}, '${windowMarker}')`);
+    const result = await queryCloudInsights({ ...body, detectors: ["error_spikes", "origin_retries"] }, options);
+    expect(result.insights.find((card) => card.id === "error_spikes")?.not_evaluated)
+      .toEqual({ reason: "source_coverage" });
+    expect(result.insights.find((card) => card.id === "origin_retries")?.not_evaluated).toBeUndefined();
+  });
+
+  it("accepts covered empty fields in both raw periods", async () => {
+    const marker = sourceMarker(["timestamp", "url", "status"]);
+    await engine.executeSql(`INSERT INTO requests (timestamp, ts_ms, _fla_source_fields_v1)
+      VALUES (epoch_ms(${endMs - 26 * 3_600_000}), ${endMs - 26 * 3_600_000}, '${marker}'),
+             (epoch_ms(${endMs - 1800_000}), ${endMs - 1800_000}, '${marker}')`);
+    const result = await queryCloudInsights({ ...body, detectors: ["error_spikes"] }, options);
+    expect(result.insights.find((card) => card.id === "error_spikes")?.not_evaluated).toBeUndefined();
+    expect(result.insights.find((card) => card.id === "error_spikes")?.items).toEqual([]);
+  });
+
+  it("intersects mixed raw window markers without blocking independent detectors", async () => {
+    const complete = sourceMarker(["timestamp", "url", "status", "oretries"]);
+    const withoutStatus = sourceMarker(["timestamp", "url", "oretries"]);
+    await engine.executeSql(`INSERT INTO requests (timestamp, ts_ms, _fla_source_fields_v1)
+      VALUES (epoch_ms(${endMs - 26 * 3_600_000}), ${endMs - 26 * 3_600_000}, '${complete}'),
+             (epoch_ms(${endMs - 1800_000}), ${endMs - 1800_000}, '${complete}'),
+             (epoch_ms(${endMs - 1799_000}), ${endMs - 1799_000}, '${withoutStatus}')`);
+    const result = await queryCloudInsights({ ...body, detectors: ["error_spikes", "origin_retries"] }, options);
+    expect(result.insights.find((card) => card.id === "error_spikes")?.not_evaluated)
+      .toEqual({ reason: "source_coverage" });
+    expect(result.insights.find((card) => card.id === "origin_retries")?.not_evaluated).toBeUndefined();
+  });
+
+  it("checks source coverage before filtering out rows with missing filter fields", async () => {
+    const marker = sourceMarker(["timestamp", "url", "oretries", "country"]);
+    await engine.executeSql(`INSERT INTO requests (timestamp, ts_ms, country, _fla_source_fields_v1)
+      VALUES (epoch_ms(${endMs - 1800_000}), ${endMs - 1800_000}, 'US', '${marker}'),
+             (epoch_ms(${endMs - 1799_000}), ${endMs - 1799_000}, NULL, NULL)`);
+    const result = await queryCloudInsights({ ...body, detectors: ["origin_retries"] }, {
+      ...options, filters: [{ field: "country", mode: "include", value: "US" }],
+    });
+    expect(result.insights[0].not_evaluated).toEqual({ reason: "source_coverage" });
+  });
+
   it("executes every advertised Cloud algorithm against measured request data", async () => {
     await seedRichHistory(false, true);
     const result = await queryCloudInsights(body, options);
@@ -145,6 +230,26 @@ describe("local Parquet insight scans", () => {
     const availability = handleInsightAvailability("example", settings.ids);
     expect(availability.insights.filter((d) => d.available).map((d) => d.id).sort())
       .toEqual(result.insights.map((card) => card.id).sort());
+  });
+
+  it("uses enabled JA3 for botnet detection when both fingerprint columns exist", async () => {
+    await seedRichHistory();
+    const present = await engine.getPresentColumns();
+    expect(present.has("ja3")).toBe(true);
+    expect(present.has("ja4")).toBe(true);
+    settings.ids.delete("ja4");
+    const result = await queryCloudInsights({ ...body, detectors: ["botnet_grouping"] }, options);
+    const card = result.insights.find((item) => item.id === "botnet_grouping");
+    expect(card?.not_evaluated).toBeUndefined();
+    expect(card?.items[0]).toMatchObject({ label: "ja3_spike", meta: { filters: { ja3: "ja3_spike" } } });
+  });
+
+  it("executes WAF and region detectors without unrelated optional fields", async () => {
+    await seedRichHistory();
+    settings.ids = new Set(["timestamp", "waf_sig", "server_region", "elapsed"]);
+    const result = await queryCloudInsights({ ...body, detectors: ["waf_signal_spikes", "region_latency"] }, options);
+    expect(result.insights.find((card) => card.id === "waf_signal_spikes")?.items[0].label).toBe("SQLI");
+    expect(result.insights.find((card) => card.id === "region_latency")?.items[0].label).toBe("US-East");
   });
 
   it("scopes every detector by filters and does not treat non-auth 403s as credential attacks", async () => {
@@ -182,12 +287,13 @@ describe("local Parquet insight scans", () => {
     await engine.reset();
     const baseline = endMs - 12.5 * 3_600_000;
     const current = endMs - 30 * 60_000;
+    const marker = sourceMarker(["timestamp", "country", "sample_prob"]);
     await engine.executeSql(`INSERT INTO requests
-      (scoped_key, timestamp, ts_ms, country, sample_prob)
+      (scoped_key, timestamp, ts_ms, country, sample_prob, _fla_source_fields_v1)
       VALUES
-        ('baseline', epoch_ms(${baseline}), ${baseline}, 'US', 1),
-        ('sampled-1', epoch_ms(${current}), ${current}, 'CA', 0.5),
-        ('sampled-2', epoch_ms(${current + 1}), ${current + 1}, 'CA', 0.5)`);
+        ('baseline', epoch_ms(${baseline}), ${baseline}, 'US', 1, '${marker}'),
+        ('sampled-1', epoch_ms(${current}), ${current}, 'CA', 0.5, '${marker}'),
+        ('sampled-2', epoch_ms(${current + 1}), ${current + 1}, 'CA', 0.5, '${marker}')`);
     settings.ids = new Set(["timestamp", "country", "sample_prob"]);
 
     const result = await queryCloudInsights(
@@ -201,6 +307,47 @@ describe("local Parquet insight scans", () => {
       items: [{ label: "CA", current_val: 4 }],
     });
     expect(result.estimates?.approximate).toContain("new_country_traffic");
+  });
+
+  it.each([false, true])("weights mixed historical rows regardless of current sampling setting (%s)", async (currentlyEnabled) => {
+    const baseline = endMs - 26 * 3_600_000;
+    const current = endMs - 1800_000;
+    const sampled = sourceMarker(["timestamp", "url", "status", "sample_prob"]);
+    const unsampled = sourceMarker(["timestamp", "url", "status"]);
+    await engine.executeSql(`INSERT INTO requests (timestamp, ts_ms, url, status, sample_prob, _fla_source_fields_v1)
+      SELECT epoch_ms(${baseline}), ${baseline}, '/sampled', 200, NULL, '${unsampled}' FROM range(16)`);
+    await engine.executeSql(`INSERT INTO requests (timestamp, ts_ms, url, status, sample_prob, _fla_source_fields_v1)
+      VALUES (epoch_ms(${baseline}), ${baseline}, '/sampled', 503, 0.25, '${sampled}'),
+             (epoch_ms(${current}), ${current}, '/sampled', 503, 0.5, '${sampled}'),
+             (epoch_ms(${current + 1}), ${current + 1}, '/sampled', 503, 0.5, '${sampled}'),
+             (epoch_ms(${current + 2}), ${current + 2}, '/sampled', 200, NULL, '${unsampled}'),
+             (epoch_ms(${current + 3}), ${current + 3}, '/sampled', 200, 0, '${unsampled}'),
+             (epoch_ms(${current + 4}), ${current + 4}, '/sampled', 200, -1, '${unsampled}'),
+             (epoch_ms(${current + 5}), ${current + 5}, '/sampled', 200, 2, '${unsampled}')`);
+    settings.ids = new Set(["timestamp", "url", "status"]);
+    if (currentlyEnabled) settings.ids.add("sample_prob");
+    const result = await queryCloudInsights({ ...body, detectors: ["error_spikes"] }, options);
+    expect(result.window_total_requests).toBe(8);
+    expect(result.sampling).toEqual({ weighted: true, min_sample_prob: 0.25 });
+    expect(result.insights[0].items[0]).toMatchObject({
+      label: "/sampled", current_val: 50, baseline_val: 20, meta: { requests: 8, errors: 4 },
+    });
+  });
+
+  it("counts invalid and non-finite sampling probabilities as unsampled", async () => {
+    const current = endMs - 1800_000;
+    await engine.executeSql(`INSERT INTO requests (timestamp, ts_ms, sample_prob)
+      VALUES (epoch_ms(${current}), ${current}, NULL),
+             (epoch_ms(${current + 1}), ${current + 1}, 'NaN'::DOUBLE),
+             (epoch_ms(${current + 2}), ${current + 2}, 'Infinity'::DOUBLE),
+             (epoch_ms(${current + 3}), ${current + 3}, '-Infinity'::DOUBLE),
+             (epoch_ms(${current + 4}), ${current + 4}, 0),
+             (epoch_ms(${current + 5}), ${current + 5}, -1),
+             (epoch_ms(${current + 6}), ${current + 6}, 2)`);
+    settings.ids = new Set(["timestamp"]);
+    const result = await queryCloudInsights(body, options);
+    expect(result.window_total_requests).toBe(7);
+    expect(result.sampling).toBeUndefined();
   });
 
   it("runs only what the log field settings enable, whatever the files hold, and flags insufficient history", async () => {
@@ -219,7 +366,7 @@ describe("local Parquet insight scans", () => {
     const recent = await queryCloudInsights(body, { ...options, engine: read });
     expect(recent.insights.length).toBeGreaterThan(0);
     expect(recent.insights.every((card) => card.severity === "info" && card.summary.includes("Not evaluated"))).toBe(true);
-    expect(execute.mock.calls).toHaveLength(1);
+    expect(execute.mock.calls).toHaveLength(2);
     execute.mockRestore();
   });
 
@@ -253,9 +400,9 @@ describe("local Parquet insight scans", () => {
   it("honors fractional windows and the selected short baseline", async () => {
     const baseline = endMs - 75 * 60_000;
     const current = endMs - 5 * 60_000;
-    await engine.executeSql(`INSERT INTO requests (scoped_key, timestamp, ts_ms, url, cache)
+    await insertCovered(`INSERT INTO requests (scoped_key, timestamp, ts_ms, url, cache)
       SELECT 'baseline', epoch_ms(${baseline}), ${baseline}, '/short', 'HIT' FROM range(100)`);
-    await engine.executeSql(`INSERT INTO requests (scoped_key, timestamp, ts_ms, url, cache)
+    await insertCovered(`INSERT INTO requests (scoped_key, timestamp, ts_ms, url, cache)
       SELECT 'current', epoch_ms(${current}), ${current}, '/short', 'MISS' FROM range(20)`);
     const result = await queryCloudInsights({ ...body, window_size_hrs: 0.25, baseline_hours: 1 }, options);
     expect(result.window_hours).toBe(0.25);
@@ -272,9 +419,10 @@ describe("local Parquet insight scans", () => {
     try {
       const physical = columns.filter((column) => column !== "timestamp" && column !== "ts_ms");
       await backend.query(`CREATE TABLE requests AS SELECT ts_ms, epoch_ms(ts_ms)::TIMESTAMPTZ AS "timestamp",
-        ${physical.map((column) => `NULL::${FIELD_DUCKDB_TYPES[column]} AS "${column}"`).join(", ")}
+        ${physical.map((column) => `NULL::${FIELD_DUCKDB_TYPES[column] ?? "VARCHAR"} AS "${column}"`).join(", ")}
         FROM (VALUES (${endMs - 1800_000}::BIGINT), (${endMs - 40 * 3_600_000}::BIGINT)) rows(ts_ms)`);
-      await backend.query(`UPDATE requests SET host = 'example.com', url = '/a', status = 200, cache = 'MISS'`);
+      await backend.query(`UPDATE requests SET host = 'example.com', url = '/a', status = 200, cache = 'MISS',
+        _fla_source_fields_v1 = '${sourceMarker([...SEEDED_FIELDS, "host", "sample_prob"])}'`);
       const sqls: string[] = [];
       const read = {
         executeSql: async (sql: string) => {
@@ -307,7 +455,7 @@ describe("local Parquet insight scans", () => {
     try {
       await backend.query(`CREATE TABLE requests AS SELECT ts_ms::BIGINT AS ts_ms,
         epoch_ms(ts_ms::BIGINT)::TIMESTAMPTZ AS "timestamp",
-        ${physical.map((column) => `"${column}"::${FIELD_DUCKDB_TYPES[column]} AS "${column}"`).join(", ")}
+        ${physical.map((column) => `"${column}"::${FIELD_DUCKDB_TYPES[column] ?? "VARCHAR"} AS "${column}"`).join(", ")}
         FROM (VALUES ${rows.map((row) => `(${["ts_ms", ...physical].map((c) => literal(row[c])).join(", ")})`).join(", ")})
         v(ts_ms, ${physical.map((c) => `"${c}"`).join(", ")})`);
       const read = {
@@ -332,9 +480,9 @@ describe("local Parquet insight scans", () => {
     const w24Body = { service_id: "example", window_size_hrs: 24, baseline_hours: 24, clamp_end: end };
     const baselineTs = endMs - 47 * 3_600_000;
     const currentTs = endMs - 1800_000;
-    await engine.executeSql(`INSERT INTO requests (scoped_key, timestamp, ts_ms, url, cache)
+    await insertCovered(`INSERT INTO requests (scoped_key, timestamp, ts_ms, url, cache)
       SELECT 'baseline', epoch_ms(${baselineTs}), ${baselineTs}, '/hot', 'HIT' FROM range(200)`);
-    await engine.executeSql(`INSERT INTO requests (scoped_key, timestamp, ts_ms, url, cache)
+    await insertCovered(`INSERT INTO requests (scoped_key, timestamp, ts_ms, url, cache)
       SELECT 'current', epoch_ms(${currentTs}), ${currentTs}, '/hot', 'MISS' FROM range(50)`);
     const result = await queryCloudInsights(w24Body, {
       ...options,
@@ -348,9 +496,9 @@ describe("local Parquet insight scans", () => {
   it("executes session_harvesting over edge_sid", async () => {
     const baseline = endMs - 26 * 3_600_000;
     const current = endMs - 1800_000;
-    await engine.executeSql(`INSERT INTO requests (scoped_key, timestamp, ts_ms, url, ip, status, edge_sid)
+    await insertCovered(`INSERT INTO requests (scoped_key, timestamp, ts_ms, url, ip, status, edge_sid)
       SELECT 'baseline', epoch_ms(${baseline}), ${baseline}, '/ok', '198.51.100.1', 200, 'b-esid' FROM range(50)`);
-    await engine.executeSql(`INSERT INTO requests (scoped_key, timestamp, ts_ms, url, ip, status, edge_sid)
+    await insertCovered(`INSERT INTO requests (scoped_key, timestamp, ts_ms, url, ip, status, edge_sid)
       SELECT 'current', epoch_ms(${current}), ${current}, '/ok', '198.51.100.50', 200, 'esid-' || range FROM range(20)`);
     settings.ids = new Set(["timestamp", "url", "ip", "status", "edge_sid"]);
     const res = await queryCloudInsights(body, options);
@@ -361,11 +509,11 @@ describe("local Parquet insight scans", () => {
 
   it("narrows single-detector follow-up projections and binds cleanly on partial url/ip column sets", async () => {
     const probeCols = insightScanColumns([], ["new_probe_urls"]);
-    expect(probeCols.sort()).toEqual(["sample_prob", "status", "timestamp", "ts_ms", "url"]);
+    expect(probeCols.sort()).toEqual(["_fla_source_fields_v1", "sample_prob", "status", "timestamp", "ts_ms", "url"]);
     const abuseCols = insightScanColumns([], ["connection_abuse"]);
-    expect(abuseCols.sort()).toEqual(["conn_requests", "ip", "sample_prob", "timestamp", "ts_ms"]);
+    expect(abuseCols.sort()).toEqual(["_fla_source_fields_v1", "conn_requests", "ip", "sample_prob", "timestamp", "ts_ms"]);
     const connMixCols = insightScanColumns([], ["connection_type_mix"]);
-    expect(connMixCols.sort()).toEqual(["c_speed", "c_type", "sample_prob", "timestamp", "ts_ms"]);
+    expect(connMixCols.sort()).toEqual(["_fla_source_fields_v1", "c_speed", "c_type", "sample_prob", "timestamp", "ts_ms"]);
   });
 
   it("rejects malformed ranges and surfaces failed local scans", async () => {

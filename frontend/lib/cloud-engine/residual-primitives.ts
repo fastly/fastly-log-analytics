@@ -2,11 +2,11 @@ import type { SchemaElement } from "hyparquet";
 import { Histogram } from "./dashboard/histogram";
 import { emptyAgg, type RollupAgg } from "./dashboard/rollup-query";
 
-export function addElapsed(agg: RollupAgg, elapsed: number | null): void {
+export function addElapsed(agg: RollupAgg, elapsed: number | null, weight = 1): void {
   if (elapsed === null) return;
-  (agg.hists.elapsed ??= new Histogram()).add(elapsed);
-  agg.elapsedCount += 1;
-  agg.elapsedSum += elapsed;
+  (agg.hists.elapsed ??= new Histogram()).add(elapsed, weight);
+  agg.elapsedCount += weight;
+  agg.elapsedSum += elapsed * weight;
 }
 
 export type ParquetKind = "s" | "i" | "f" | "b" | "ts" | null;

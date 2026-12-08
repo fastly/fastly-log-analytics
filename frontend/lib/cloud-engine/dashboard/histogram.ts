@@ -120,11 +120,11 @@ export class Histogram {
   }
 
   /** Adds one value as hist.rs `Hist::add`: its slot from the value, min/max clamped to ±(2^52 - 1). */
-  add(v: number) {
-    if (v <= 0) this.under++;
+  add(v: number, count = 1) {
+    if (v <= 0) this.under += count;
     else {
       const slot = findBucketSlot_v3(v);
-      this.buckets.set(slot, (this.buckets.get(slot) || 0) + 1);
+      this.buckets.set(slot, (this.buckets.get(slot) || 0) + count);
     }
     const clamped = Math.max(-LIMIT, Math.min(LIMIT, v));
     this.min = Math.min(this.min, clamped);

@@ -1036,6 +1036,8 @@ export function groupByCovers(uses: readonly SummaryUse[]): SummaryUse[][] {
 
 export type DecodedSummary = {
   rollup: FileRollupData;
+  /** Source fields present in every row represented by the summary. */
+  sourceFields?: ReadonlySet<string>;
   /** Card fields whose values were cut to the top K in some source. */
   truncated: string[];
   /** Distinct client IPs across the summary. */

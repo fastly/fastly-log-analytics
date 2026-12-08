@@ -202,6 +202,9 @@ impl RequestSchema {
             .iter()
             .map(|f| f.as_ref().clone())
             .collect();
+        index.insert("_fla_source_fields_v1".to_owned(), kinds.len());
+        kinds.push(Kind::Utf8);
+        fields.push(Field::new("_fla_source_fields_v1", DataType::Utf8, true));
         custom.retain(|c| !index.contains_key(&c.name));
         for column in custom.iter().filter(|c| !c.slot_only) {
             index.insert(column.name.clone(), kinds.len());
@@ -250,6 +253,7 @@ impl RequestSchema {
             for column in catalog {
                 digest.update(format!("{}:{:?};", column.id, column.kind));
             }
+            digest.update(b"_fla_source_fields_v1:Utf8;");
             for column in &custom {
                 let slot = if column.slot_only { ":slot" } else { "" };
                 digest.update(format!("custom:{}:{:?}{slot};", column.name, column.kind));
@@ -436,6 +440,7 @@ enum Raw<'a> {
     Bool(bool),
     Null,
     Other,
+    SourceFields(String),
 }
 
 impl<'de> de::Deserialize<'de> for Raw<'de> {
@@ -484,8 +489,20 @@ impl<'de> Visitor<'de> for RawVisitor {
         Ok(Raw::Other)
     }
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-        Ok(Raw::Other)
+        let mut marker = None;
+        let mut keys = 0;
+        while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+            keys += 1;
+            if key == "_fla_source_fields_v1" {
+                marker = map.next_value::<Value>()?.as_str().map(str::to_owned);
+            } else {
+                map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(match (keys, marker) {
+            (1, Some(value)) => Raw::SourceFields(value),
+            _ => Raw::Other,
+        })
     }
 }
 
@@ -494,6 +511,31 @@ impl<'de> Visitor<'de> for RawVisitor {
 struct RowSeed<'s, 'de> {
     schema: &'s RequestSchema,
     slots: &'s mut [Option<Raw<'de>>],
+}
+
+fn source_bits_for_prefix(encoded: &str, schema: &RequestSchema, count: usize) -> Option<String> {
+    let builtin_len = schema.wire.len() - schema.custom.len();
+    if count > builtin_len {
+        return None;
+    }
+    if count == builtin_len {
+        return Some(encoded.to_owned());
+    }
+    let mut bits = hex::decode(encoded).ok()?;
+    for column in schema.wire[count..builtin_len].iter().flatten() {
+        let Some(name) = schema.names[*column].as_deref() else {
+            continue;
+        };
+        let slot = crate::catalog::data()["fields"]
+            .as_array()?
+            .iter()
+            .find(|field| field["id"].as_str() == Some(name))?["wire_slot"]
+            .as_u64()?;
+        if let Some(byte) = bits.get_mut(slot as usize / 8) {
+            *byte &= !(1 << (slot % 8));
+        }
+    }
+    Some(hex::encode(bits))
 }
 
 impl<'de> DeserializeSeed<'de> for RowSeed<'_, 'de> {
@@ -546,7 +588,7 @@ impl<'de> Visitor<'de> for RowSeed<'_, 'de> {
                     )
                 }
                 Raw::Bool(_) => matches!(kind, Kind::Bool),
-                Raw::Other => false,
+                Raw::Other | Raw::SourceFields(_) => false,
             }
         };
         let mismatches = |vals: &[Raw<'_>], cols: &[Option<usize>]| -> usize {
@@ -558,9 +600,9 @@ impl<'de> Visitor<'de> for RowSeed<'_, 'de> {
                 .count()
         };
         if !self.schema.legacy_tail_gaps.is_empty() {
-            let mut raw_vals = Vec::with_capacity(self.schema.wire.len());
+            let mut raw_vals = Vec::with_capacity(self.schema.wire.len() + 1);
             let mut extra = false;
-            while raw_vals.len() < self.schema.wire.len() {
+            while raw_vals.len() < self.schema.wire.len() + 65 {
                 let Some(value) = seq.next_element::<Raw<'de>>()? else {
                     break;
                 };
@@ -569,6 +611,57 @@ impl<'de> Visitor<'de> for RowSeed<'_, 'de> {
             while seq.next_element::<IgnoredAny>()?.is_some() {
                 extra = true;
             }
+            if !extra {
+                if let Some(Raw::SourceFields(marker)) = raw_vals.last().cloned() {
+                    raw_vals.pop();
+                    if let Some((encoded, custom)) = marker.split_once(':') {
+                        let custom_names: Vec<&str> =
+                            custom.split(',').filter(|name| !name.is_empty()).collect();
+                        let builtin_len = self.schema.wire.len() - self.schema.custom.len();
+                        if let Some((source_len, encoded)) = raw_vals
+                            .len()
+                            .checked_sub(custom_names.len())
+                            .filter(|&count| count <= builtin_len)
+                            .and_then(|count| {
+                                source_bits_for_prefix(encoded, self.schema, count)
+                                    .map(|encoded| (count, encoded))
+                            })
+                        {
+                            for (val, &col) in raw_vals[..source_len]
+                                .iter()
+                                .zip(&self.schema.wire[..source_len])
+                            {
+                                if let Some(i) = col {
+                                    self.slots[i] = Some(val.clone());
+                                }
+                            }
+                            let mut known = Vec::new();
+                            for (val, marked_name) in
+                                raw_vals[source_len..].iter().zip(custom_names)
+                            {
+                                let name = marked_name.strip_prefix('!').unwrap_or(marked_name);
+                                if self
+                                    .schema
+                                    .custom
+                                    .iter()
+                                    .any(|c| c.name == name && !c.slot_only)
+                                {
+                                    let i = self.schema.index[name];
+                                    self.slots[i] = Some(val.clone());
+                                    known.push(marked_name);
+                                }
+                            }
+                            let i = self.schema.index["_fla_source_fields_v1"];
+                            self.slots[i] = Some(Raw::Str(Cow::Owned(format!(
+                                "{encoded}:{}",
+                                known.join(",")
+                            ))));
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            extra |= raw_vals.len() > self.schema.wire.len();
             let matched =
                 (!extra)
                     .then(|| {
@@ -613,17 +706,70 @@ impl<'de> Visitor<'de> for RowSeed<'_, 'de> {
             }
             return Ok(());
         }
-        for &column in &self.schema.wire {
+        for (position, &column) in self.schema.wire.iter().enumerate() {
             match column {
                 Some(i) => {
                     let Some(value) = seq.next_element()? else {
                         return Ok(());
                     };
+                    if let Raw::SourceFields(marker) = &value {
+                        if seq.next_element::<IgnoredAny>()?.is_none() {
+                            if let Some((encoded, custom)) = marker.split_once(':') {
+                                let names =
+                                    custom.split(',').filter(|name| !name.is_empty()).count();
+                                if let Some(source_len) = position.checked_sub(names) {
+                                    if let Some(encoded) =
+                                        source_bits_for_prefix(encoded, self.schema, source_len)
+                                    {
+                                        for col in
+                                            self.schema.wire[source_len..position].iter().flatten()
+                                        {
+                                            self.slots[*col] = None;
+                                        }
+                                        let marker_index =
+                                            self.schema.index["_fla_source_fields_v1"];
+                                        self.slots[marker_index] =
+                                            Some(Raw::Str(Cow::Owned(format!("{encoded}:"))));
+                                    }
+                                }
+                            }
+                        }
+                        while seq.next_element::<IgnoredAny>()?.is_some() {}
+                        return Ok(());
+                    }
                     self.slots[i] = Some(value);
                 }
                 None => {
                     if seq.next_element::<IgnoredAny>()?.is_none() {
                         return Ok(());
+                    }
+                }
+            }
+        }
+        let mut trailing = Vec::new();
+        while trailing.len() < 65 {
+            let Some(value) = seq.next_element::<Raw<'de>>()? else {
+                break;
+            };
+            trailing.push(value);
+        }
+        let extra = seq.next_element::<IgnoredAny>()?.is_some();
+        if !extra {
+            if let Some(Raw::SourceFields(marker)) = trailing.last() {
+                if let Some((encoded, custom)) = marker.split_once(':') {
+                    let names = custom.split(',').filter(|name| !name.is_empty()).count();
+                    if let Some(source_len) =
+                        (self.schema.wire.len() + trailing.len() - 1).checked_sub(names)
+                    {
+                        if let Some(encoded) =
+                            source_bits_for_prefix(encoded, self.schema, source_len)
+                        {
+                            for col in self.schema.wire[source_len..].iter().flatten() {
+                                self.slots[*col] = None;
+                            }
+                            let i = self.schema.index["_fla_source_fields_v1"];
+                            self.slots[i] = Some(Raw::Str(Cow::Owned(format!("{encoded}:"))));
+                        }
                     }
                 }
             }
@@ -1509,6 +1655,230 @@ fn write_with(
 mod tests {
     use super::*;
 
+    #[test]
+    fn positional_source_marker_survives_conversion_without_shifting_custom_fields() {
+        let schema = RequestSchema::for_fields(&serde_json::json!({
+            "custom_fields": [{"name": "edge_sid", "duckdb_type": "VARCHAR", "enabled": true}]
+        }));
+        let mut values = vec![Value::Null; schema.wire.len()];
+        values[schema.wire.len() - 1] = Value::String("session".into());
+        values.push(serde_json::json!({"_fla_source_fields_v1": "01:edge_sid"}));
+        let line = serde_json::to_vec(&values).unwrap();
+        let mut slots = vec![None; schema.kinds.len()];
+        assert!(decode_row(&schema, &line, &mut slots));
+        assert_eq!(show(&slots[schema.index["edge_sid"]]), "s:session");
+        assert_eq!(
+            show(&slots[schema.index["_fla_source_fields_v1"]]),
+            "s:01:edge_sid"
+        );
+    }
+
+    #[test]
+    fn positional_source_marker_is_not_a_custom_value_when_schema_changes() {
+        let schema = RequestSchema::for_fields(&serde_json::json!({
+            "custom_fields": [
+                {"name": "edge_sid", "duckdb_type": "VARCHAR", "enabled": true},
+                {"name": "other", "duckdb_type": "VARCHAR", "enabled": true}
+            ]
+        }));
+        let mut values = vec![Value::Null; schema.wire.len() - 1];
+        values[schema.wire.len() - 2] = Value::String("session".into());
+        values.push(serde_json::json!({"_fla_source_fields_v1": "01:edge_sid"}));
+        let line = serde_json::to_vec(&values).unwrap();
+        let mut slots = vec![None; schema.kinds.len()];
+        assert!(decode_row(&schema, &line, &mut slots));
+        assert_eq!(show(&slots[schema.index["edge_sid"]]), "s:session");
+        assert_eq!(show(&slots[schema.index["other"]]), "absent");
+        assert_eq!(
+            show(&slots[schema.index["_fla_source_fields_v1"]]),
+            "s:01:edge_sid"
+        );
+    }
+
+    #[test]
+    fn positional_source_marker_preserves_known_fields_after_custom_removal() {
+        let schema = RequestSchema::for_fields(&serde_json::json!({
+            "custom_fields": [{"name": "edge_sid", "duckdb_type": "VARCHAR", "enabled": true}]
+        }));
+        let builtin_len = schema.wire.len() - schema.custom.len();
+        let mut values = vec![Value::Null; builtin_len];
+        values.push(Value::String("session".into()));
+        values.push(Value::String("old".into()));
+        values.push(serde_json::json!({"_fla_source_fields_v1": "01:edge_sid,old_field"}));
+        let line = serde_json::to_vec(&values).unwrap();
+        let mut slots = vec![None; schema.kinds.len()];
+        assert!(decode_row(&schema, &line, &mut slots));
+        assert_eq!(show(&slots[schema.index["edge_sid"]]), "s:session");
+        assert_eq!(
+            show(&slots[schema.index["_fla_source_fields_v1"]]),
+            "s:01:edge_sid"
+        );
+    }
+
+    #[test]
+    fn positional_source_marker_survives_removal_of_all_custom_fields() {
+        let schema = RequestSchema::base();
+        let mut values = vec![Value::Null; schema.wire.len()];
+        values.push(Value::String("old".into()));
+        values.push(serde_json::json!({"_fla_source_fields_v1": "01:old_field"}));
+        let line = serde_json::to_vec(&values).unwrap();
+        let mut slots = vec![None; schema.kinds.len()];
+        assert!(decode_row(schema, &line, &mut slots));
+        assert_eq!(show(&slots[schema.index["_fla_source_fields_v1"]]), "s:01:");
+    }
+
+    #[test]
+    fn positional_source_marker_preserves_custom_fields_after_catalog_extension() {
+        let schema = RequestSchema::for_fields(&serde_json::json!({
+            "custom_fields": [{"name": "edge_sid", "duckdb_type": "VARCHAR", "enabled": true}]
+        }));
+        let builtin_len = schema.wire.len() - schema.custom.len();
+        let mut values = vec![Value::Null; builtin_len - 1];
+        values.push(Value::String("session".into()));
+        values.push(serde_json::json!({"_fla_source_fields_v1": "01:edge_sid"}));
+        let line = serde_json::to_vec(&values).unwrap();
+        let mut slots = vec![None; schema.kinds.len()];
+        assert!(decode_row(&schema, &line, &mut slots));
+        assert_eq!(show(&slots[schema.index["edge_sid"]]), "s:session");
+        assert_eq!(
+            show(&slots[schema.index["_fla_source_fields_v1"]]),
+            "s:01:edge_sid"
+        );
+    }
+
+    #[test]
+    fn positional_source_marker_survives_catalog_extension_without_custom_fields() {
+        let schema = RequestSchema::base();
+        let mut values = vec![Value::Null; schema.wire.len() - 1];
+        values.push(serde_json::json!({"_fla_source_fields_v1": "01:"}));
+        let line = serde_json::to_vec(&values).unwrap();
+        let mut slots = vec![None; schema.kinds.len()];
+        assert!(decode_row(schema, &line, &mut slots));
+        assert_eq!(show(&slots[schema.index["_fla_source_fields_v1"]]), "s:01:");
+    }
+
+    #[test]
+    fn removed_custom_values_do_not_fill_new_catalog_slots() {
+        let schema = RequestSchema::base();
+        let mut values = vec![Value::Null; schema.wire.len() - 1];
+        values.push(Value::String("old custom".into()));
+        values.push(Value::String("another custom".into()));
+        values.push(serde_json::json!({"_fla_source_fields_v1": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff:old,other"}));
+        let line = serde_json::to_vec(&values).unwrap();
+        let mut slots = vec![None; schema.kinds.len()];
+        assert!(decode_row(schema, &line, &mut slots));
+        let last = schema.wire.last().unwrap().unwrap();
+        assert_eq!(show(&slots[last]), "absent");
+        let Some(Raw::Str(marker)) = &slots[schema.index["_fla_source_fields_v1"]] else {
+            panic!("missing marker");
+        };
+        let bits = hex::decode(marker.split_once(':').unwrap().0).unwrap();
+        let field = schema.names[last].as_deref().unwrap();
+        let slot = crate::catalog::data()["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == field)
+            .unwrap()["wire_slot"]
+            .as_u64()
+            .unwrap() as usize;
+        assert_eq!(bits[slot / 8] & (1 << (slot % 8)), 0);
+    }
+
+    #[test]
+    fn removed_custom_values_before_an_early_marker_do_not_fill_catalog_slots() {
+        let schema = RequestSchema::base();
+        let mut values = vec![Value::Null; schema.wire.len() - 2];
+        values.push(Value::String("old custom".into()));
+        values.push(serde_json::json!({"_fla_source_fields_v1": "01:old"}));
+        let line = serde_json::to_vec(&values).unwrap();
+        let mut slots = vec![None; schema.kinds.len()];
+        assert!(decode_row(schema, &line, &mut slots));
+        let removed_slot = schema.wire[schema.wire.len() - 2].unwrap();
+        assert_eq!(show(&slots[removed_slot]), "absent");
+        assert_eq!(show(&slots[schema.index["_fla_source_fields_v1"]]), "s:01:");
+    }
+
+    #[test]
+    fn custom_source_names_cannot_overwrite_catalog_columns() {
+        let schema = RequestSchema::for_fields(&serde_json::json!({
+            "custom_fields": [{"name": "edge_sid", "duckdb_type": "VARCHAR", "enabled": true}]
+        }));
+        let mut values = vec![Value::Null; schema.wire.len()];
+        let ip = schema.index["ip"];
+        let ip_slot = schema
+            .wire
+            .iter()
+            .position(|column| *column == Some(ip))
+            .unwrap();
+        values[ip_slot] = Value::String("192.0.2.1".into());
+        *values.last_mut().unwrap() = Value::String("bad".into());
+        values.push(serde_json::json!({"_fla_source_fields_v1": "01:ip"}));
+        let line = serde_json::to_vec(&values).unwrap();
+        let mut slots = vec![None; schema.kinds.len()];
+        assert!(decode_row(&schema, &line, &mut slots));
+        assert_eq!(show(&slots[ip]), "s:192.0.2.1");
+    }
+
+    #[test]
+    fn compact_log_format_marks_enabled_and_disabled_source_fields() {
+        let config = serde_json::json!({
+            "preset": "full",
+            "field_overrides": {"conn_requests": false},
+            "custom_fields": [{"name": "edge_sid", "duckdb_type": "VARCHAR", "enabled": true}]
+        });
+        let format = crate::logging::generate_compact_log_format(&config).unwrap();
+        let trailer = format.rsplit_once(",{").expect("source marker").1;
+        let trailer: Value =
+            serde_json::from_str(&format!("{{{}", &trailer[..trailer.len() - 1])).unwrap();
+        let marker = trailer["_fla_source_fields_v1"].as_str().unwrap();
+        let (bits, custom) = marker.split_once(':').unwrap();
+        let bits = hex::decode(bits).unwrap();
+        let slot = |name| {
+            crate::catalog::data()["fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|f| f["id"] == name)
+                .unwrap()["wire_slot"]
+                .as_u64()
+                .unwrap() as usize
+        };
+        assert_ne!(bits[slot("ip") / 8] & (1 << (slot("ip") % 8)), 0);
+        assert_eq!(
+            bits[slot("conn_requests") / 8] & (1 << (slot("conn_requests") % 8)),
+            0
+        );
+        assert_eq!(custom, "edge_sid");
+    }
+
+    #[test]
+    fn compact_log_format_does_not_claim_zero_length_url_capture() {
+        let config = serde_json::json!({"preset": "full", "field_limits": {"url": 1}});
+        let format = crate::logging::generate_compact_log_format(&config).unwrap();
+        let trailer = format.rsplit_once(",{").unwrap().1;
+        let trailer: Value =
+            serde_json::from_str(&format!("{{{}", &trailer[..trailer.len() - 1])).unwrap();
+        let bits = hex::decode(
+            trailer["_fla_source_fields_v1"]
+                .as_str()
+                .unwrap()
+                .split_once(':')
+                .unwrap()
+                .0,
+        )
+        .unwrap();
+        let slot = crate::catalog::data()["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["id"] == "url")
+            .unwrap()["wire_slot"]
+            .as_u64()
+            .unwrap() as usize;
+        assert_eq!(bits[slot / 8] & (1 << (slot % 8)), 0);
+    }
+
     const BASE: i64 = 1_700_000_040;
 
     fn line(fields: &str) -> Vec<u8> {
@@ -1578,7 +1948,7 @@ mod tests {
             Some(Raw::Num(n)) => format!("n:{n}"),
             Some(Raw::Bool(b)) => format!("b:{b}"),
             Some(Raw::Null) => "null".into(),
-            Some(Raw::Other) => "other".into(),
+            Some(Raw::Other | Raw::SourceFields(_)) => "other".into(),
         }
     }
 

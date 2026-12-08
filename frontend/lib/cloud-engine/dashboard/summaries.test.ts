@@ -1,9 +1,10 @@
 // @vitest-environment node
-import { parquetMetadata } from "hyparquet";
+import { parquetMetadata, parquetReadObjects } from "hyparquet";
+import { compressors } from "hyparquet-compressors";
 import { parquetWriteBuffer } from "hyparquet-writer";
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   CARD_FIELDS,
   customCards,
@@ -17,7 +18,7 @@ import {
   summaryValue,
   type CustomField,
 } from "./summaries";
-import { decodeRollup, rollupToDecodedSummary } from "./rollup-query";
+import { decodeRollup, mergeRollups, rollupToDecodedSummary } from "./rollup-query";
 import {
   classifySummaryAgainstFilters,
   clearDashboardMemo,
@@ -36,7 +37,7 @@ import type { ManifestFile } from "./manifest";
 import { readColumns } from "./parquet";
 import { editSummaryRows, LAYOUT_B, withSummaryLayout } from "./summary-layout-fixture";
 import { defineSummarySpec, readSummaryProjection, summaryProjectionLimits } from "./summary-projection";
-import { fixtureSource, parquetFixture, projectingSource, rangedReadsOnly } from "./test-fixtures";
+import { fixtureSource, fixtureSourceMarker, parquetFixture, projectingSource, rangedReadsOnly } from "./test-fixtures";
 
 async function decodeSummary(
   data: ArrayBuffer | readonly ArrayBuffer[],
@@ -76,6 +77,44 @@ const BUFFERS: Record<string, ArrayBuffer> = Object.fromEntries(
     ];
   }),
 );
+const LEGACY_BUFFERS = { ...BUFFERS };
+beforeAll(async () => {
+  const captured = ["timestamp", "status", "cache", "resp_bytes", "host", "url", "method", "country",
+    "asn", "pop", "edge", "is_ipv6", "ttl", "age", "ua", "ip"];
+  const marker = fixtureSourceMarker(captured);
+  for (const entry of INDEX.filter((e) => e.kind === "raw")) {
+    const data = BUFFERS[entry.key];
+    const schema = parquetMetadata(data).schema.slice(1);
+    const rows = await parquetReadObjects({ file: data, compressors });
+    const columns = schema.map((field) => ({
+      name: field.name,
+      type: (field.logical_type?.type === "TIMESTAMP" ? "TIMESTAMP"
+        : field.type === "BYTE_ARRAY" ? "STRING" : field.type) as "TIMESTAMP" | "STRING" | "INT64" | "DOUBLE" | "BOOLEAN",
+      data: rows.map((row) => row[field.name]),
+    }));
+    BUFFERS[entry.key] = parquetWriteBuffer({ columnData: [
+      ...columns,
+      { name: "_fla_source_fields_v1", type: "STRING", data: rows.map(() => marker) },
+    ] });
+    entry.size = BUFFERS[entry.key].byteLength;
+  }
+  const rawSchemas = INDEX.filter((e) => e.kind === "raw").map((e) =>
+    new Set(parquetMetadata(BUFFERS[e.key]).schema.slice(1).map((field) => field.name)),
+  );
+  const fields = captured.filter((field) =>
+    rawSchemas.every((schema) => schema.has(field)),
+  );
+  for (const entry of INDEX.filter((e) => e.kind !== "raw")) {
+    const marked = await editSummaryRows(BUFFERS[entry.key], (rows) => [
+      ...rows,
+      ...fields.map((field) => ({
+        bundle: "dim_totals", field, value: "ins_source", truncated: false,
+      })),
+    ]);
+    BUFFERS[entry.key] = await withSummaryLayout(marked);
+    entry.size = BUFFERS[entry.key].byteLength;
+  }
+}, 60_000);
 const iso = (s: number) => new Date(s * 1000).toISOString();
 const entry = (e: IndexEntry): ManifestFile => ({
   key: e.key,
@@ -1107,6 +1146,41 @@ describe("pivot slices", () => {
   const status = (value: string, mode: DashboardFilter["mode"] = "include") =>
     ({ field: "status", value, mode }) as DashboardFilter;
 
+  it("does not classify missing field counts without source coverage as empty", async () => {
+    const [hour] = pick("hour", (e) => !e.early);
+    const decoded = (await decodeSummary(LEGACY_BUFFERS[hour.key], 0, 4e12, [], { slices: true }))!;
+    const { country: _countryCounts, ...counts } = decoded.rollup.counts;
+    const { country: _countryNonNull, ...nonNull } = decoded.rollup.nonNull;
+    const summary = { ...decoded, rollup: { ...decoded.rollup, counts, nonNull } };
+    expect(classifySummaryAgainstFilters(summary, [{ field: "country", value: "US", mode: "include" }])).toBe("partial");
+    expect(classifySummaryAgainstFilters(summary, [{ field: "country", value: "US", mode: "exclude" }])).toBe("partial");
+    expect(resolveSummaryFromSlices(summary, [status("418")])).toBeNull();
+    expect(classifySummaryAgainstFilters(summary, [{ field: "country", value: "", mode: "include" }])).toBe("all");
+    const empty = { ...summary, rollup: { ...summary.rollup, totalRequests: 0 } };
+    expect(classifySummaryAgainstFilters(empty, [{ field: "country", value: "US", mode: "include" }])).toBe("none");
+  });
+
+  it("treats a covered empty field as empty, but a legacy part makes its coverage unknown", async () => {
+    const [hour] = pick("hour", (e) => !e.early);
+    const covered = await editSummaryRows(LEGACY_BUFFERS[hour.key], (rows) => [
+      ...rows.filter((row) => row.field !== "country"),
+      { ...rows[0], bundle: "dim_totals", field: "country", value: "ins_source", truncated: false },
+    ]);
+    const legacy = await editSummaryRows(LEGACY_BUFFERS[hour.key], (rows) =>
+      rows.filter((row) => row.field !== "country"),
+    );
+    const filter = [{ field: "country", value: "US", mode: "include" }] as const;
+    const coveredRollup = (await decodeRollup(covered, 300_000, DASHBOARD_FILTERED_SUMMARY_SPEC))!;
+    const decoded = rollupToDecodedSummary(coveredRollup, 0, 4e12)!;
+    expect(classifySummaryAgainstFilters(decoded, filter)).toBe("none");
+    expect(classifySummaryAgainstFilters(decoded, [{ field: "country", value: "US", mode: "exclude" }])).toBe("all");
+    const withoutSlices = (await decodeRollup(covered, 300_000, DASHBOARD_SUMMARY_SPEC))!;
+    expect(classifySummaryAgainstFilters(rollupToDecodedSummary(withoutSlices, 0, 4e12)!, filter)).toBe("none");
+    const legacyRollup = (await decodeRollup(legacy, 300_000, DASHBOARD_FILTERED_SUMMARY_SPEC))!;
+    const mixed = rollupToDecodedSummary(mergeRollups([coveredRollup, legacyRollup]), 0, 4e12)!;
+    expect(classifySummaryAgainstFilters(mixed, filter)).toBe("partial");
+  });
+
   it("splits every summary's time-series rows across its status slices", async () => {
     for (const file of INDEX.filter((e) => e.kind !== "raw").map(entry)) {
       const decoded = (await decodeSummary(BUFFERS[file.key], 0, 4e12, [], {
@@ -1631,6 +1705,7 @@ describe("summary field value search", () => {
       { name: "ttl", type: "DOUBLE", data: [3600.027, 3600.4, 60.1] },
       { name: "age", type: "DOUBLE", data: [0.4, 0.49, 12.1] },
       { name: "conn_requests", type: "INT64", data: [BigInt(2), BigInt(4), BigInt(25)] },
+      { name: "_fla_source_fields_v1", type: "STRING", data: Array(3).fill(fixtureSourceMarker(["ttl", "age", "conn_requests"])) },
     ] });
     const source = fixtureSource([{
       files: [{ key, start: from, end: to, size: bytes.byteLength, rows: 3 }],
@@ -1747,9 +1822,13 @@ describe("projected dashboard summaries", () => {
       let changed = false;
       for (const file of SUMMARIES) {
         const bytes = split[file.key];
-        const got = await decodeSummary(await projected(file, bytes, without), 0, 4e12).catch(() => "threw");
-        if (JSON.stringify(got, (_, v) => (v instanceof Hll ? [...v.toBytes()] : v))
-          !== JSON.stringify(await decodeSummary(bytes, 0, 4e12), (_, v) => (v instanceof Hll ? [...v.toBytes()] : v))) {
+        const got = await decodeRollup(await projected(file, bytes, without), 300_000, without)
+          .then((rollup) => rollup && rollupToDecodedSummary(rollup, 0, 4e12))
+          .catch(() => "threw");
+        const normalize = (_: string, value: unknown) =>
+          value instanceof Hll ? [...value.toBytes()] : value instanceof Set ? [...value].sort() : value;
+        if (JSON.stringify(got, normalize)
+          !== JSON.stringify(await decodeSummary(bytes, 0, 4e12), normalize)) {
           changed = true;
           break;
         }
@@ -1761,10 +1840,10 @@ describe("projected dashboard summaries", () => {
 
   it("reads under half the data bytes from a file announcing its layout as from today's", async () => {
     const [file] = pick("hour");
-    const bytes = await withSummaryLayout([...pick("hour"), ...pick("day")].map((f) => BUFFERS[f.key]));
+    const bytes = await withSummaryLayout([...pick("hour"), ...pick("day")].map((f) => LEGACY_BUFFERS[f.key]));
     const buffers = { [file.key]: bytes };
     const source = projectingSource(fixtureSource([], buffers), buffers);
-    const legacy = await withSummaryLayout([...pick("hour"), ...pick("day")].map((f) => BUFFERS[f.key]), null);
+    const legacy = await withSummaryLayout([...pick("hour"), ...pick("day")].map((f) => LEGACY_BUFFERS[f.key]), null);
     const legacyBuffers = { [file.key]: legacy };
     const legacySource = projectingSource(fixtureSource([], legacyBuffers), legacyBuffers);
     const sized = (data: ArrayBuffer) => ({ ...file, size: data.byteLength });

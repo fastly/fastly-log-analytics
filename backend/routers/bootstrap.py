@@ -916,8 +916,11 @@ def insight_availability(
     result = []
     for d in INSIGHT_DEFINITIONS:
         req_cols = d.get("required_fields", [])
-        available = all(c in enabled for c in req_cols)
         missing_fields = [c for c in req_cols if c not in enabled]
+        alternatives = d.get("required_any_fields", [])
+        if alternatives and not any(c in enabled for c in alternatives):
+            missing_fields.extend(alternatives)
+        available = not missing_fields
         if d.get("id") == "shield_path_degradation" and edge_only:
             available = False
         result.append(

@@ -16,6 +16,7 @@ if str(ROOT) not in sys.path:
 from backend.core import catalog  # noqa: E402
 
 SCHEMA_PATH = ROOT / "catalog_data" / "request_log_schema.json"
+CATALOGS_PATH = ROOT / "catalog_data" / "catalogs.json"
 TS_PATH = ROOT / "frontend" / "lib" / "generated" / "catalogMeta.generated.ts"
 REQUEST_SCHEMA_SQL_PATH = ROOT / "backend" / "high_scale" / "sql" / "request_schema.sql"
 RUM_SCHEMA_SQL_PATH = ROOT / "backend" / "high_scale" / "sql" / "rum_schema.sql"
@@ -29,11 +30,108 @@ def _schema_target_type(entry: dict[str, Any]) -> str:
     return catalog._sql_type_to_duckdb(entry)
 
 
+def _insight_summary_contract(definitions: list[dict[str, Any]], known_fields: set[str]) -> dict[str, Any]:
+    allowed = {
+        "all",
+        "window_all",
+        "any",
+        "uncut",
+        "extra_fields",
+        "exclude_fields",
+        "initially_deferred",
+        "schema_unevaluated",
+        "raw_only",
+        "window_only",
+    }
+    seen_ids: set[str] = set()
+    for definition in definitions:
+        detector_id = definition.get("id")
+        if not isinstance(detector_id, str) or not detector_id:
+            raise ValueError("insight id must be a non-empty string")
+        if detector_id in seen_ids:
+            raise ValueError(f"{detector_id}: duplicate insight id")
+        seen_ids.add(detector_id)
+        if "cloud_rollup" not in definition:
+            raise ValueError(f"{definition['id']}: missing cloud_rollup metadata")
+        spec = definition["cloud_rollup"]
+        if not isinstance(spec, dict):
+            raise ValueError(f"{definition['id']}: cloud_rollup must be an object")
+        invalid_keys = set(spec) - allowed
+        if invalid_keys:
+            raise ValueError(f"{definition['id']}: unsupported cloud_rollup keys: {sorted(invalid_keys)}")
+        for key in ("initially_deferred", "schema_unevaluated", "raw_only", "window_only"):
+            if key in spec and not isinstance(spec[key], bool):
+                raise ValueError(f"{definition['id']}: {key} must be a boolean")
+        for key in ("all", "window_all", "uncut", "extra_fields", "exclude_fields"):
+            if key in spec and (
+                not isinstance(spec[key], list) or not all(isinstance(value, str) and value for value in spec[key])
+            ):
+                raise ValueError(f"{definition['id']}: {key} must be a list of non-empty strings")
+        if "any" in spec and (
+            not isinstance(spec["any"], list)
+            or not all(
+                isinstance(choice, dict)
+                and set(choice) == {"field", "group"}
+                and all(isinstance(value, str) and value for value in choice.values())
+                for choice in spec["any"]
+            )
+        ):
+            raise ValueError(f"{definition['id']}: any must contain field and group strings")
+        alternatives = definition.get("required_any_fields", [])
+        if "required_any_fields" in definition and (
+            not isinstance(alternatives, list) or not alternatives or not all(isinstance(f, str) for f in alternatives)
+        ):
+            raise ValueError(f"{definition['id']}: invalid required_any_fields")
+        if alternatives and set(alternatives) != {choice["field"] for choice in spec.get("any", [])}:
+            raise ValueError(f"{definition['id']}: summary choices do not match required_any_fields")
+        if set(spec.get("exclude_fields", [])) - set(definition["required_fields"]):
+            raise ValueError(f"{definition['id']}: excluded fields must be required by the insight")
+        fields = [
+            *definition["required_fields"],
+            *alternatives,
+            *spec.get("extra_fields", []),
+            *spec.get("exclude_fields", []),
+            *(choice["field"] for choice in spec.get("any", [])),
+        ]
+        unknown = set(fields) - known_fields
+        if unknown:
+            raise ValueError(f"{definition['id']}: unknown cloud_rollup fields: {sorted(unknown)}")
+    return {
+        definition["id"]: {
+            **{
+                key: value
+                for key, value in definition["cloud_rollup"].items()
+                if key not in {"extra_fields", "exclude_fields"}
+            },
+            "required_fields": [
+                field
+                for field in [*definition["required_fields"], *definition["cloud_rollup"].get("extra_fields", [])]
+                if field not in definition["cloud_rollup"].get("exclude_fields", [])
+            ],
+        }
+        for definition in definitions
+        if "cloud_rollup" in definition
+    }
+
+
 def _render_ts() -> str:
+    definitions = json.loads(CATALOGS_PATH.read_text(encoding="utf-8"))["insight_definitions"]
+    schema_contract = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+    known_fields = {str(entry["id"]) for entry in catalog.LOG_FIELD_CATALOG}
+    known_fields.update(
+        str(col["name"])
+        for col in [*schema_contract.get("shared", []), *schema_contract.get("extensions", {}).get("cloud", [])]
+    )
+    insight_summary_contract = _insight_summary_contract(definitions, known_fields)
     ui_cats = catalog.get_ui_card_categories()
     cloud_cats = catalog.get_cloud_card_categories()
     cloud_ids = [fid for cat in cloud_cats for fid in cat["cardIds"]]
     by_id = {str(entry["id"]): entry for entry in catalog.LOG_FIELD_CATALOG}
+    cloud_wire_slots = {
+        str(entry["id"]): entry["wire_slot"]
+        for entry in catalog.LOG_FIELD_CATALOG
+        if isinstance(entry.get("wire_slot"), int)
+    }
     duckdb_types = catalog.get_catalog_duckdb_types()
     # Keep only types valid in Cloud DuckDB tables ("BIGINT" | "DOUBLE" | "BOOLEAN" | "VARCHAR").
     cloud_duckdb_types = {
@@ -41,7 +139,6 @@ def _render_ts() -> str:
         for k, v in duckdb_types.items()
         if k not in ("timestamp", "ts_ms")
     }
-    schema_contract = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
     request_duckdb_types: dict[str, str] = {}
     for col in [*schema_contract.get("shared", []), *schema_contract.get("extensions", {}).get("cloud", [])]:
         name = str(col["name"])
@@ -109,6 +206,12 @@ def _render_ts() -> str:
         "// Generated by scripts/generate_catalog_artifacts.py from backend/core/catalog.py. Do not edit.",
         "",
         "export type GeneratedDuckDBColumnType = 'BIGINT' | 'DOUBLE' | 'BOOLEAN' | 'VARCHAR';",
+        "",
+        "export type GeneratedInsightSummaryRequirement = { all?: string[]; window_all?: string[]; any?: { group: string; field: string }[]; uncut?: string[]; required_fields: string[]; initially_deferred?: boolean; schema_unevaluated?: boolean; raw_only?: boolean; window_only?: boolean };",
+        "",
+        f"export const GENERATED_INSIGHT_SUMMARY_CONTRACT: Record<string, GeneratedInsightSummaryRequirement> = {json.dumps(insight_summary_contract, indent=2)};",
+        "",
+        f"export const GENERATED_CLOUD_WIRE_SLOTS: Record<string, number> = {json.dumps(cloud_wire_slots, indent=2)};",
         "",
         "export type GeneratedCardTint = { bg: string; border: string; dot: string };",
         "",

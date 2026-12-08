@@ -666,7 +666,32 @@ pub fn generate_compact_log_format(config: &Value) -> Result<String, String> {
         .map(Vec::as_slice)
         .unwrap_or_default();
     let custom = catalog::logged_custom_fields(config);
+    let mut captured = enabled.clone();
+    let mut custom_captured: Vec<String> = custom
+        .iter()
+        .filter_map(|f| {
+            f["name"].as_str().map(|name| {
+                if f["enabled"] == false {
+                    format!("!{name}")
+                } else {
+                    name.to_owned()
+                }
+            })
+        })
+        .collect();
+    let slots = fields
+        .iter()
+        .filter_map(|f| f["wire_slot"].as_u64())
+        .max()
+        .map_or(32, |slot| 32.max((slot as usize / 8) + 1));
+    let marker_len = 2 * slots + custom_captured.join(",").len() + 1 + custom.len();
+    let metadata_len = format!(
+        "{{\"_fla_source_fields_v1\":\"{}\"}}",
+        "0".repeat(marker_len)
+    )
+    .len();
     let mut budget = catalog::LOG_LINE_MAX_BYTES - (2 + (fields.len() + custom.len()) as i64 * 2);
+    budget -= (metadata_len + 1) as i64;
     for field in fields {
         let id = text(field, "id", "");
         if enabled.contains(id) && field["default_limit"].is_null() {
@@ -674,6 +699,9 @@ pub fn generate_compact_log_format(config: &Value) -> Result<String, String> {
         }
     }
     let has_ts_ms = enabled.contains("ts_ms");
+    if has_ts_ms {
+        captured.insert("timestamp".to_owned());
+    }
     let mut ordered_logged: Vec<(usize, &Value)> = fields
         .iter()
         .enumerate()
@@ -697,6 +725,9 @@ pub fn generate_compact_log_format(config: &Value) -> Result<String, String> {
                 .min(budget)
                 .max(0);
             budget -= limit;
+            if limit / 6 == 0 {
+                captured.remove(id);
+            }
             let mut url_expr = "req.url".to_string();
 
             if let Some(pii_rules) = config["pii_query_params"].as_object() {
@@ -744,6 +775,9 @@ pub fn generate_compact_log_format(config: &Value) -> Result<String, String> {
                 .min(budget)
                 .max(0);
             budget -= limit;
+            if limit / 6 == 0 {
+                captured.remove(id);
+            }
             vcl = format!("\"{id}\":\"%{{json.escape(substr(if(req.http.x-fos-edge-data:{id} != \"\", req.http.x-fos-edge-data:{id}, req.http.{header}), 0, {}))}}V\"", limit / 6);
         }
         let prefix = format!("\"{id}\":");
@@ -779,6 +813,14 @@ pub fn generate_compact_log_format(config: &Value) -> Result<String, String> {
         }
         limit = limit.min(budget).max(0);
         budget -= limit;
+        if limit == 0 || (!numeric && limit / 6 == 0) {
+            if let Some(field) = custom_captured
+                .iter_mut()
+                .find(|field| field.as_str() == name)
+            {
+                field.insert(0, '!');
+            }
+        }
         let stage = text(&field, "collection_stage", "edge");
         let raw = text(&field, "vcl_log_expression", "");
         if !raw.is_empty() {
@@ -816,6 +858,16 @@ pub fn generate_compact_log_format(config: &Value) -> Result<String, String> {
             ));
         }
     }
+    let mut bits = vec![0u8; slots];
+    for field in fields {
+        if let (Some(id), Some(slot)) = (field["id"].as_str(), field["wire_slot"].as_u64()) {
+            if captured.contains(id) {
+                bits[slot as usize / 8] |= 1 << (slot % 8);
+            }
+        }
+    }
+    let marker = format!("{}:{}", hex::encode(bits), custom_captured.join(","));
+    parts.push(serde_json::json!({"_fla_source_fields_v1": marker}).to_string());
     let format = format!("[{}]", parts.join(","))
         .split_whitespace()
         .collect::<Vec<_>>()

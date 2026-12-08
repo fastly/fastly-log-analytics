@@ -11,7 +11,13 @@
       ],
       "required_groups": [
         "A"
-      ]
+      ],
+      "cloud_rollup": {
+        "all": [
+          "ins_url/url",
+          "urls/url"
+        ]
+      }
     },
     {
       "id": "botnet_grouping",
@@ -19,12 +25,28 @@
       "title": "Botnet Grouping",
       "description": "TLS fingerprints (JA3/JA4) using far more distinct IPs than their baseline — attackers rotate IPs but rarely change TLS stacks",
       "required_fields": [
+        "ip"
+      ],
+      "required_any_fields": [
         "ja3",
         "ja4"
       ],
       "required_groups": [
         "H"
-      ]
+      ],
+      "cloud_rollup": {
+        "any": [
+          {
+            "group": "all_fields_ip/ja4",
+            "field": "ja4"
+          },
+          {
+            "group": "all_fields_ip/ja3",
+            "field": "ja3"
+          }
+        ],
+        "schema_unevaluated": true
+      }
     },
     {
       "id": "low_and_slow",
@@ -37,7 +59,16 @@
       ],
       "required_groups": [
         "A"
-      ]
+      ],
+      "cloud_rollup": {
+        "all": [
+          "ins_ip/ip_ls"
+        ],
+        "extra_fields": [
+          "timestamp"
+        ],
+        "initially_deferred": true
+      }
     },
     {
       "id": "credential_enumeration",
@@ -51,7 +82,15 @@
       ],
       "required_groups": [
         "A"
-      ]
+      ],
+      "cloud_rollup": {
+        "all": [
+          "ins_ip/ip"
+        ],
+        "window_all": [
+          "ins_ip/ip_win"
+        ]
+      }
     },
     {
       "id": "content_discovery",
@@ -65,10 +104,19 @@
       ],
       "required_groups": [
         "A"
-      ]
+      ],
+      "cloud_rollup": {
+        "all": [
+          "ins_ip/ip"
+        ],
+        "window_all": [
+          "ins_ip/ip_win"
+        ]
+      }
     },
     {
       "id": "city_surges",
+      "cloud_rollup": {"all": ["dims/city"]},
       "category": "traffic",
       "title": "City Traffic Surges",
       "description": "Cities with traffic volumes significantly higher than their historical baseline",
@@ -82,6 +130,7 @@
     },
     {
       "id": "city_error_spikes",
+      "cloud_rollup": {"all": ["dims/city"], "extra_fields": ["country"]},
       "category": "origin",
       "title": "City Error Spikes",
       "description": "Cities experiencing abnormally high error rates compared to their own baseline",
@@ -104,10 +153,20 @@
       ],
       "required_groups": [
         "D"
-      ]
+      ],
+      "cloud_rollup": {
+        "all": [
+          "ins_lat/city"
+        ],
+        "extra_fields": [
+          "region",
+          "country"
+        ]
+      }
     },
     {
       "id": "new_city_traffic",
+      "cloud_rollup": {"all": ["dims/city"], "extra_fields": ["country"]},
       "category": "traffic",
       "title": "New City Traffic",
       "description": "Cities with zero baseline presence now sending traffic",
@@ -120,6 +179,7 @@
     },
     {
       "id": "new_country_traffic",
+      "cloud_rollup": {},
       "category": "traffic",
       "title": "New Country Traffic",
       "description": "Countries with zero baseline presence now sending traffic",
@@ -141,10 +201,17 @@
       ],
       "required_groups": [
         "A"
-      ]
+      ],
+      "cloud_rollup": {
+        "all": [
+          "ins_url/url",
+          "urls/url"
+        ]
+      }
     },
     {
       "id": "asn_concentration",
+      "cloud_rollup": {},
       "category": "network",
       "title": "ASN Concentration",
       "description": "ISPs (ASNs) with a disproportionately large share of total traffic compared to the baseline",
@@ -157,6 +224,7 @@
     },
     {
       "id": "proxy_surge",
+      "cloud_rollup": {},
       "category": "security",
       "title": "Anonymizing Proxy Surge",
       "description": "Significant increase in traffic from known anonymizing proxies (VPN, Tor, etc.)",
@@ -169,6 +237,7 @@
     },
     {
       "id": "ua_monoculture",
+      "cloud_rollup": {},
       "category": "traffic",
       "title": "User-Agent Monoculture",
       "description": "A single User-Agent string responsible for a massive percentage of traffic — typical for scraping or DDoS bots",
@@ -181,12 +250,13 @@
     },
     {
       "id": "request_size_anomaly",
+      "cloud_rollup": {"raw_only": true, "initially_deferred": true},
       "category": "security",
       "title": "Oversized Request Headers",
-      "description": "Drastic increase in average request body or header size — signal for data exfiltration or buffer overflow attempts",
+      "description": "Drastic increase in average request header size — signal for data exfiltration or buffer overflow attempts",
       "required_fields": [
-        "req_bytes",
-        "req_header_bytes"
+        "req_header_bytes",
+        "ip"
       ],
       "required_groups": [
         "A"
@@ -194,11 +264,11 @@
     },
     {
       "id": "cache_ttl_mismatch",
+      "cloud_rollup": {"raw_only": true, "window_only": true, "extra_fields": ["url"]},
       "category": "edge",
       "title": "Cache TTL Inefficiency",
       "description": "Objects being served from cache with very low hits and low TTLs — indicates inefficient caching strategy",
       "required_fields": [
-        "cache",
         "ttl",
         "age",
         "hits"
@@ -209,14 +279,12 @@
     },
     {
       "id": "waf_signal_spikes",
+      "cloud_rollup": {},
       "category": "security",
       "title": "WAF Signal Spikes",
-      "description": "Abnormal increase in specific NGWAF signals (e.g. SQLi, XSS) across multiple IPs",
+      "description": "Abnormal increase in specific NGWAF signals (e.g. SQLi, XSS)",
       "required_fields": [
-        "waf",
-        "waf_sig",
-        "waf_resp",
-        "status"
+        "waf_sig"
       ],
       "required_groups": [
         "J"
@@ -224,6 +292,7 @@
     },
     {
       "id": "network_asn_health",
+      "cloud_rollup": {"raw_only": true, "initially_deferred": true},
       "category": "network",
       "title": "Network Path (ASN) Health",
       "description": "ASNs experiencing elevated packet loss, jitter, or TCP retransmissions vs. their baseline",
@@ -240,15 +309,13 @@
     },
     {
       "id": "region_latency",
+      "cloud_rollup": {"raw_only": true, "initially_deferred": true},
       "category": "network",
       "title": "Regional Latency Degradation",
-      "description": "Fastly regions showing elevated edge latency or TTFB spikes",
+      "description": "Fastly regions showing elevated edge latency",
       "required_fields": [
         "server_region",
-        "elapsed",
-        "ttfb",
-        "asn",
-        "ottfb"
+        "elapsed"
       ],
       "required_groups": [
         "C",
@@ -258,6 +325,7 @@
     },
     {
       "id": "repeated_patterns",
+      "cloud_rollup": {"raw_only": true, "window_only": true, "extra_fields": ["ua", "timestamp"]},
       "category": "security",
       "title": "Scripted Traffic Patterns",
       "description": "IPs demonstrating highly regular request intervals — automated scrapers, pollers, or cron-scheduled scripts that evade volumetric rate limits",
@@ -268,6 +336,7 @@
     },
     {
       "id": "repeated_patterns_fp",
+      "cloud_rollup": {"raw_only": true, "window_only": true, "extra_fields": ["ua", "timestamp"]},
       "category": "security",
       "title": "Scripted Traffic Patterns (by TLS Fingerprint)",
       "description": "TLS fingerprints sending requests on a highly regular cadence — catches IP-rotating scrapers sharing a stable TLS stack",
@@ -287,15 +356,27 @@
       ],
       "required_groups": [
         "A"
-      ]
+      ],
+      "cloud_rollup": {
+        "all": [
+          "ins_url/url",
+          "urls/url"
+        ],
+        "uncut": [
+          "ins_url/url"
+        ],
+        "initially_deferred": true
+      }
     },
     {
       "id": "cipher_spread",
+      "cloud_rollup": {"all": ["all_fields_ip/tls_ciphers_sha"]},
       "category": "security",
       "title": "Cipher Fingerprint Clustering",
       "description": "TLS cipher suites being used by a suspiciously large and spiking number of distinct IPs",
       "required_fields": [
-        "tls_ciphers_sha"
+        "tls_ciphers_sha",
+        "ip"
       ],
       "required_groups": [
         "H"
@@ -303,6 +384,7 @@
     },
     {
       "id": "impossible_distance",
+      "cloud_rollup": {"raw_only": true, "window_only": true, "extra_fields": ["ip", "country", "city", "is_shield", "timestamp"]},
       "category": "security",
       "title": "Impossible Distance / Spoofing",
       "description": "Traffic where the network latency (RTT) is physically too low for the reported client distance",
@@ -324,14 +406,22 @@
       "title": "Connection Reuse Anomaly",
       "description": "IPs making an unusually high number of requests per single TCP connection",
       "required_fields": [
-        "conn_requests"
+        "conn_requests",
+        "ip"
       ],
       "required_groups": [
         "C"
-      ]
+      ],
+      "cloud_rollup": {
+        "all": [
+          "ins_ip/ip_ca"
+        ],
+        "initially_deferred": true
+      }
     },
     {
       "id": "origin_latency_spike",
+      "cloud_rollup": {"raw_only": true, "initially_deferred": true},
       "category": "origin",
       "title": "Origin Latency Spike",
       "description": "Sudden and significant increase in P95 response time from the origin server",
@@ -344,6 +434,7 @@
     },
     {
       "id": "origin_error_rate",
+      "cloud_rollup": {},
       "category": "origin",
       "title": "Origin Error Rate",
       "description": "Significant increase in 5xx errors returned by the origin server",
@@ -356,6 +447,7 @@
     },
     {
       "id": "origin_retries",
+      "cloud_rollup": {"raw_only": true, "window_only": true, "extra_fields": ["url"]},
       "category": "origin",
       "title": "Origin Retries Elevated",
       "description": "URLs experiencing frequent retries when fetching from origin, indicating backend instability",
@@ -368,6 +460,7 @@
     },
     {
       "id": "origin_ip_failure",
+      "cloud_rollup": {"all": ["dims/oip"], "window_only": true},
       "category": "origin",
       "title": "Specific Origin IP Failing",
       "description": "One or more origin IP addresses are returning significantly more errors than their peers",
@@ -394,7 +487,13 @@
       "required_groups": [
         "C",
         "L"
-      ]
+      ],
+      "cloud_rollup": {
+        "all": [
+          "shield_routes/route"
+        ],
+        "schema_unevaluated": true
+      }
     },
     {
       "id": "cache_collapse",
@@ -407,7 +506,13 @@
       ],
       "required_groups": [
         "A"
-      ]
+      ],
+      "cloud_rollup": {
+        "all": [
+          "ins_url/url",
+          "urls/url"
+        ]
+      }
     },
     {
       "id": "cacheability_regression",
@@ -420,10 +525,17 @@
       ],
       "required_groups": [
         "A"
-      ]
+      ],
+      "cloud_rollup": {
+        "all": [
+          "ins_url/url",
+          "urls/url"
+        ]
+      }
     },
     {
       "id": "tail_latency",
+      "cloud_rollup": {"all": ["ins_url/url", "urls/url"], "window_only": true},
       "category": "edge",
       "title": "Tail Latency Anomaly",
       "description": "Endpoints where P99 latency is more than 5× higher than P50, indicating major outliers",
@@ -437,13 +549,15 @@
     },
     {
       "id": "image_optimization_opportunities",
+      "cloud_rollup": {"raw_only": true, "window_only": true},
       "category": "edge",
       "title": "Image Optimization Opportunities",
       "description": "Large images being served without modern compression (WebP/AVIF), especially to mobile users",
       "required_fields": [
         "url",
         "ua",
-        "resp_bytes"
+        "resp_bytes",
+        "status"
       ],
       "required_groups": [
         "A"
@@ -464,10 +578,17 @@
         "D",
         "E",
         "F"
-      ]
+      ],
+      "cloud_rollup": {
+        "all": [
+          "ins_lat/asn_metro"
+        ],
+        "initially_deferred": true
+      }
     },
     {
       "id": "referer_monoculture",
+      "cloud_rollup": {},
       "category": "traffic",
       "title": "Referer Monoculture",
       "description": "A single Referer driving an outsized, spiking share of total traffic — scraping, hotlinking, or a spoofed-referer flood",
@@ -480,6 +601,7 @@
     },
     {
       "id": "method_drift",
+      "cloud_rollup": {},
       "category": "traffic",
       "title": "HTTP Method Drift",
       "description": "A write method (POST/PUT/DELETE/…) surging to an outsized share of traffic vs a read-dominated baseline — API abuse or form/credential floods",
@@ -492,6 +614,7 @@
     },
     {
       "id": "new_asn_traffic",
+      "cloud_rollup": {},
       "category": "network",
       "title": "New ASN Traffic",
       "description": "An ASN (ISP/datacenter) with zero baseline presence now sending meaningful traffic — a new botnet source, proxy pool, or datacenter range",
@@ -514,7 +637,12 @@
       "required_groups": [
         "F",
         "I"
-      ]
+      ],
+      "cloud_rollup": {
+        "all": [
+          "ins_asn/asn"
+        ]
+      }
     },
     {
       "id": "metro_delivery_degradation",
@@ -528,7 +656,13 @@
       "required_groups": [
         "E",
         "G"
-      ]
+      ],
+      "cloud_rollup": {
+        "all": [
+          "ins_lat/metro_dr"
+        ],
+        "initially_deferred": true
+      }
     },
     {
       "id": "connection_type_mix",
@@ -541,7 +675,13 @@
       ],
       "required_groups": [
         "G"
-      ]
+      ],
+      "cloud_rollup": {
+        "all": [
+          "ins_asn/c_type_mix"
+        ],
+        "initially_deferred": true
+      }
     },
     {
       "id": "pop_latency_regression",
@@ -554,10 +694,16 @@
       ],
       "required_groups": [
         "C"
-      ]
+      ],
+      "cloud_rollup": {
+        "all": [
+          "ins_lat/pop"
+        ]
+      }
     },
     {
       "id": "http3_fallback",
+      "cloud_rollup": {},
       "category": "network",
       "title": "HTTP/3 → TCP Fallback Spike",
       "description": "A service-wide drop in QUIC (HTTP/3) share vs. baseline — clients failing to sustain QUIC and falling back to TCP (middlebox/UDP throttling)",
@@ -570,6 +716,7 @@
     },
     {
       "id": "cache_hit_cliff",
+      "cloud_rollup": {},
       "category": "edge",
       "title": "Cache HIT-Ratio Cliff",
       "description": "The whole service's edge cache HIT ratio (HIT/(HIT+MISS)) fell off a cliff vs. baseline — a purge storm, TTL change, or origin Cache-Control regression",
@@ -580,6 +727,7 @@
     },
     {
       "id": "payload_compression_regression",
+      "cloud_rollup": {"raw_only": true, "initially_deferred": true},
       "category": "edge",
       "title": "Payload Compression Regression",
       "description": "Compressible responses (JS/CSS/HTML/JSON/SVG/XML) that flipped from compressed (gzip/br) to served uncompressed vs. baseline — a broken Accept-Encoding path or origin regression inflating egress and TTFB",
@@ -602,10 +750,20 @@
         "ip",
         "edge_sid"
       ],
-      "required_groups": []
+      "required_groups": [],
+      "cloud_rollup": {
+        "all": [
+          "ins_ip/ip_sh"
+        ],
+        "uncut": [
+          "ins_ip/ip_sh"
+        ],
+        "initially_deferred": true
+      }
     },
     {
       "id": "timeout_split",
+      "cloud_rollup": {"raw_only": true, "initially_deferred": true},
       "category": "origin",
       "title": "Origin Connect vs Read Timeout Split",
       "description": "Splits origin slowness into connect (TCP+TLS handshake) vs read (processing to first byte) phases and flags whichever P95 regressed — slow-connect points at origin/LB saturation, slow-read at app/DB processing",
@@ -619,6 +777,7 @@
     },
     {
       "id": "crawler_disparity",
+      "cloud_rollup": {"raw_only": true, "initially_deferred": true},
       "category": "security",
       "title": "Bot & Crawler Referral & Bandwidth Disparity",
       "description": "Identifies bots, scrapers, and search/AI crawlers consuming high request volume and egress bandwidth while driving negligible human referral traffic back to the platform",
@@ -645,7 +804,13 @@
       ],
       "required_groups": [
         "A"
-      ]
+      ],
+      "cloud_rollup": {
+        "all": [
+          "ins_ip/stale_browser"
+        ],
+        "initially_deferred": true
+      }
     },
     {
       "id": "orphaned_deep_crawl",
@@ -660,7 +825,13 @@
       ],
       "required_groups": [
         "A"
-      ]
+      ],
+      "cloud_rollup": {
+        "all": [
+          "ins_ip/ip_odc"
+        ],
+        "initially_deferred": true
+      }
     },
     {
       "id": "residential_fingerprint_dispersion",
@@ -677,7 +848,23 @@
       "required_groups": [
         "H",
         "I"
-      ]
+      ],
+      "cloud_rollup": {
+        "any": [
+          {
+            "group": "ins_ip/rfd_ja4",
+            "field": "ja4"
+          },
+          {
+            "group": "ins_ip/rfd_ja3",
+            "field": "ja3"
+          }
+        ],
+        "exclude_fields": [
+          "ja4"
+        ],
+        "initially_deferred": true
+      }
     }
   ],
   "query_presets": [

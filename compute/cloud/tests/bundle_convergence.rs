@@ -4,6 +4,8 @@
 //! tens to hundreds of milliseconds. The catalog test runs a day of a 60 s log period through
 //! catalog commits and the maintenance cadence, as the live service does.
 
+use arrow_array::{Array, StringArray};
+use bytes::Bytes;
 use fastly_log_analytics::{
     admin::{
         schedule::{self, JobState, Jobs, Mirror},
@@ -13,6 +15,7 @@ use fastly_log_analytics::{
     setup::SetupStores,
     shell::Runtime,
 };
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde_json::{json, Value};
 use std::{
     cell::{Cell, RefCell},
@@ -472,6 +475,82 @@ fn precharged_resume_keeps_the_partial_and_finishes_exactly_across_slices() {
     let key = hour_bundle(&fake, BASE).expect("durable slices finish the hour");
     assert_eq!(fake.bucket.borrow()[&key], expected);
     assert!(fake.keys("partial=").is_empty());
+}
+
+#[test]
+fn resumed_hour_intersects_source_coverage_across_all_windows() {
+    let make = |disabled: bool| {
+        let config = json!({"preset": "full", "field_overrides": {"conn_requests": !disabled}});
+        let format = fastly_log_analytics::logging::generate_compact_log_format(&config).unwrap();
+        let trailer = format.rsplit_once(",{").unwrap().1;
+        let marker: Value =
+            serde_json::from_str(&format!("{{{}", &trailer[..trailer.len() - 1])).unwrap();
+        let line = json!({
+            "timestamp": ingest::rfc3339(BASE),
+            "ip": "192.0.2.1",
+            "_fla_source_fields_v1": marker["_fla_source_fields_v1"],
+        })
+        .to_string();
+        let encoded = zstd::stream::encode_all(line.as_bytes(), 1).unwrap();
+        let rows = convert::convert_object(&encoded, 60, BASE).unwrap();
+        let batch = rows.windows.into_values().next().unwrap();
+        summary::write_summary(&[&batch], BASE).unwrap()
+    };
+    let complete = make(false);
+    let disabled = make(true);
+    let fake = Fake::default();
+    minute(&fake, BASE, &[complete, disabled]);
+    fake.now.set(BASE + 2 * HOUR);
+    watermark(&fake, fake.now.get());
+    let sources: Vec<Vec<u8>> = fake.bucket.borrow().values().cloned().collect();
+    let expected = bundle::merge(
+        &sources.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+        BASE,
+        bundle::Unit::Hour,
+    )
+    .unwrap();
+    assert_eq!(
+        run_with_cpu(&fake, &service(), bundle::VCPU_STOP_MS - 150).partials,
+        1
+    );
+    for _ in 0..20 {
+        run(&fake, &service());
+        if hour_bundle(&fake, BASE).is_some() {
+            break;
+        }
+    }
+    let key = hour_bundle(&fake, BASE).expect("resumed hour completes");
+    let actual = fake.bucket.borrow()[&key].clone();
+    assert_eq!(actual, expected);
+    let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(actual))
+        .unwrap()
+        .build()
+        .unwrap();
+    let mut fields = Vec::new();
+    for batch in reader {
+        let batch = batch.unwrap();
+        let column = |name| {
+            batch
+                .column_by_name(name)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+        };
+        let (bundle, value, field) = (column("bundle"), column("value"), column("field"));
+        for i in 0..batch.num_rows() {
+            if !bundle.is_null(i)
+                && !value.is_null(i)
+                && !field.is_null(i)
+                && bundle.value(i) == "dim_totals"
+                && value.value(i) == "ins_source"
+            {
+                fields.push(field.value(i).to_owned());
+            }
+        }
+    }
+    assert!(fields.iter().any(|field| field == "ip"));
+    assert!(!fields.iter().any(|field| field == "conn_requests"));
 }
 
 #[test]

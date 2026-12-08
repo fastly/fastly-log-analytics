@@ -42,6 +42,10 @@ import { defineSummarySpec, type SummarySpec } from "./dashboard/summary-project
 import { INSIGHTS_RESIDUAL, INSIGHTS_RESIDUAL_FIELDS } from "./insights-residual";
 import { loadAsnNames } from "./asn-names";
 import { stemsMatch } from "./bots/summarize";
+import {
+  GENERATED_INSIGHT_SUMMARY_CONTRACT,
+  type GeneratedInsightSummaryRequirement,
+} from "../generated/catalogMeta.generated";
 
 /**
  * How an /insights response whose baseline came from v3 summaries differs from
@@ -67,17 +71,9 @@ export type InsightsBaselineSource = {
  * deferred in summary-backed mode unless ruled out or explicitly requested via follow-up.
  */
 export const INSIGHTS_DEFERRED: ReadonlySet<string> = new Set([
-  "asn_metro_performance",
-  "connection_type_mix",
-  "metro_delivery_degradation",
-  "new_probe_urls",
-  "stale_browser_version",
-  "connection_abuse",
-  "crawler_disparity",
-  "low_and_slow",
-  "orphaned_deep_crawl",
-  "residential_fingerprint_dispersion",
-  "session_harvesting",
+  ...Object.entries(GENERATED_INSIGHT_SUMMARY_CONTRACT)
+    .filter(([, requirement]) => requirement.initially_deferred)
+    .map(([id]) => id),
 ]);
 
 /** Window-only detectors that need raw window Parquet when Tier 1 evaluates summaries-only. */
@@ -90,53 +86,53 @@ const SUMMARY_WINDOW_DEFERRED: ReadonlySet<string> = new Set([
   "repeated_patterns_fp",
 ]);
 
-const INS_URL_DETECTORS = [
-  "error_spikes", "cache_collapse", "cacheability_regression", "latency_regression",
-] as const;
 const INS_IP_DETECTORS = ["credential_enumeration", "content_discovery"] as const;
 
-const hasBotnetSketch = (rollup: Rollup): boolean =>
-  Boolean(rollup.present?.has("all_fields_ip/ja4") || rollup.present?.has("all_fields_ip/ja3"));
+function hasSummaryCoverage(
+  rollup: Rollup,
+  requirement: GeneratedInsightSummaryRequirement,
+  range: "baseline" | "window",
+  fingerprint?: "ja3" | "ja4",
+): boolean {
+  const hasGroup = (key: string) => {
+    const [group, field] = key.split("/");
+    return rollupGroup(rollup, group, field) !== null;
+  };
+  const hasSource = (field: string) => rollup.present?.has(`ins_source/${field}`) === true;
+  const groups = [...requirement.all ?? [], ...(range === "window" ? requirement.window_all ?? [] : [])];
+  return groups.every(hasGroup)
+    && requirement.required_fields.every(hasSource)
+    && (requirement.any?.some(({ group, field }) => (!fingerprint || field === fingerprint) && hasGroup(group) && hasSource(field)) ?? true)
+    && (requirement.uncut?.every((group) => !rollup.truncated.has(group)) ?? true);
+}
 
 /** Detectors whose rollup fields are missing from legacy summaries and cannot run from summaries alone. */
-export function insightsSchemaUnevaluatedDetectors(rollup: Rollup): ReadonlySet<string> {
+export function insightsSchemaUnevaluatedDetectors(rollup: Rollup, fingerprint?: "ja3" | "ja4"): ReadonlySet<string> {
   const out = new Set<string>();
-  if (!rollupGroup(rollup, "shield_routes", "route")) out.add("shield_path_degradation");
-  if (!hasBotnetSketch(rollup)) out.add("botnet_grouping");
+  if (!hasSummaryCoverage(rollup, GENERATED_INSIGHT_SUMMARY_CONTRACT.shield_path_degradation, "baseline")) {
+    out.add("shield_path_degradation");
+  }
+  if (!hasSummaryCoverage(rollup, GENERATED_INSIGHT_SUMMARY_CONTRACT.botnet_grouping, "baseline", fingerprint)) {
+    out.add("botnet_grouping");
+  }
   return out;
 }
 
 /** Detectors deferred for this rollup: always-deferred ones plus any whose group is absent. */
-export function insightsDeferredDetectors(rollup: Rollup): ReadonlySet<string> {
+export function insightsDeferredDetectors(
+  rollup: Rollup,
+  range: "baseline" | "window" = "baseline",
+  fingerprint?: "ja3" | "ja4",
+): ReadonlySet<string> {
   const out = new Set(INSIGHTS_DEFERRED);
-  if (!rollupGroup(rollup, "ins_url", "url") || !rollupGroup(rollup, "urls", "url")) {
-    for (const id of INS_URL_DETECTORS) out.add(id);
+  for (const [id, requirement] of Object.entries(GENERATED_INSIGHT_SUMMARY_CONTRACT)) {
+    if (requirement.schema_unevaluated) continue;
+    const eligible = range === "baseline" && requirement.window_only
+      ? true
+      : !requirement.raw_only && hasSummaryCoverage(rollup, requirement, range, fingerprint);
+    if (eligible) out.delete(id);
+    else out.add(id);
   }
-  if (rollupGroup(rollup, "ins_url", "url") && !rollup.truncated.has("ins_url/url")) {
-    out.delete("new_probe_urls");
-  }
-  if (rollup.present?.has(`all_fields_ip/${REF_STEM}`)) {
-    out.delete("crawler_disparity");
-  }
-  if (rollupGroup(rollup, "ins_asn", "c_type_mix")) out.delete("connection_type_mix");
-  if (rollupGroup(rollup, "ins_lat", "metro_dr")) out.delete("metro_delivery_degradation");
-  if (rollupGroup(rollup, "ins_lat", "asn_metro")) out.delete("asn_metro_performance");
-  if (rollupGroup(rollup, "ins_ip", "stale_browser")) out.delete("stale_browser_version");
-  if (rollupGroup(rollup, "ins_ip", "ip_ls")) out.delete("low_and_slow");
-  if (rollupGroup(rollup, "ins_ip", "ip_odc")) out.delete("orphaned_deep_crawl");
-  if (rollupGroup(rollup, "ins_ip", "ip_ca")) out.delete("connection_abuse");
-  if (rollupGroup(rollup, "ins_ip", "ip_sh") && !rollup.truncated.has("ins_ip/ip_sh")) {
-    out.delete("session_harvesting");
-  }
-  if (rollupGroup(rollup, "ins_ip", "rfd_ja4") || rollupGroup(rollup, "ins_ip", "rfd_ja3")) {
-    out.delete("residential_fingerprint_dispersion");
-  }
-  if (!rollupGroup(rollup, "ins_ip", "ip")) {
-    for (const id of INS_IP_DETECTORS) out.add(id);
-  }
-  if (!rollupGroup(rollup, "ins_lat", "city")) out.add("city_latency_regressions");
-  if (!rollupGroup(rollup, "ins_lat", "pop")) out.add("pop_latency_regression");
-  if (!rollupGroup(rollup, "ins_asn", "asn")) out.add("asn_hosting_shift");
   return out;
 }
 
@@ -144,6 +140,9 @@ function botnetGroupingRuledOut(
   window: Rollup,
   fpCol: "ja4" | "ja3",
 ): { ruledOut: boolean; approximate: boolean } {
+  if (!window.present?.has("ins_source/ip") || !window.present.has(`ins_source/${fpCol}`)) {
+    return { ruledOut: false, approximate: false };
+  }
   if (window.truncated.has(`all_fields/${fpCol}`) || sumTotalRequests(window) <= 0) {
     return { ruledOut: false, approximate: false };
   }
@@ -190,6 +189,8 @@ export function ipDetectorsRuledOut(
   windowHours: number,
   baselineHours: number,
 ): ReadonlySet<string> {
+  if (!GENERATED_INSIGHT_SUMMARY_CONTRACT.credential_enumeration.required_fields
+    .every((field) => window.present?.has(`ins_source/${field}`))) return new Set();
   const ips = rollupGroup(window, "ins_ip", "ip");
   const requests = window.fields.get("ip");
   if (!ips || (!ips.size && !requests?.size) || window.truncated.has("ins_ip/ip")
@@ -294,7 +295,7 @@ const INSIGHTS_ROLLUP_RESIDUAL: RollupResidual = {
 export const INSIGHTS_SUMMARY_SPEC = defineSummarySpec({
   groups: [
     "dims", "all_fields", "all_fields_ip", "field_totals", "field_ip_totals",
-    "dim_totals", "urls", "ins_url", "ins_ip", "ins_lat", "ins_asn", "shield_routes",
+    "dim_totals", "ins_source", "urls", "ins_url", "ins_ip", "ins_lat", "ins_asn", "shield_routes",
   ],
   columns: [
     "count", "requests", "errors",
@@ -335,7 +336,7 @@ export const INSIGHTS_SUMMARY_SPEC = defineSummarySpec({
 export const INSIGHTS_BASELINE_SUMMARY_SPEC = defineSummarySpec({
   groups: [
     "dims", "all_fields", "all_fields_ip", "field_totals", "field_ip_totals",
-    "dim_totals", "urls", "ins_url", "ins_ip", "ins_lat", "ins_asn", "shield_routes",
+    "dim_totals", "ins_source", "urls", "ins_url", "ins_ip", "ins_lat", "ins_asn", "shield_routes",
   ],
   columns: [
     "count", "requests", "errors",
@@ -417,7 +418,7 @@ function baselineDerivedIdentity(
 ): string {
   const sumSig = fnv1aHashManifest(filesOverlapping(manifest.summaries.files, fromMs, toMs));
   const rawSig = fnv1aHashManifest(filesOverlapping(manifest.raw.files, fromMs, toMs));
-  return `insights-baseline-v${INSIGHTS_BASELINE_DERIVED_VERSION}|${cacheScope ?? "default"}|${fromMs}|${toMs}|${spec?.id ?? "whole"}|${sumSig}|${rawSig}`;
+  return `insights-baseline-v${INSIGHTS_BASELINE_DERIVED_VERSION}|${INSIGHTS_ROLLUP_RESIDUAL.id}|${cacheScope ?? "default"}|${fromMs}|${toMs}|${spec?.id ?? "whole"}|${sumSig}|${rawSig}`;
 }
 
 type PersistedBaselineMeta = {
@@ -793,8 +794,9 @@ export function insightsBaselineRollup(result: RollupResult): RollupResult {
     if (!src?.size) continue;
     fieldIpSketchBytes.set(field, new Map([...src].map(([v, hll]) => [v, hll.toBytes()])));
   }
-  const present = new Set(
-    [
+  const present = new Set([
+    ...[...rollup.present ?? []].filter((key) => key.startsWith("ins_source/")),
+    ...[
       "ins_url/url", "urls/url", "ins_ip/ip",
       "ins_ip/stale_browser", "ins_ip/ip_ls", "ins_ip/ip_odc", "ins_ip/ip_ca", "ins_ip/ip_sh",
       "ins_ip/rfd_ja4", "ins_ip/rfd_ja3",
@@ -803,7 +805,7 @@ export function insightsBaselineRollup(result: RollupResult): RollupResult {
       "shield_routes/route",
       ...IP_SKETCH_FIELDS.map((field) => `all_fields_ip/${field}`),
     ].filter((key) => rollup.present?.has(key)),
-  );
+  ]);
   const dims = new Map<string, Map<string, RollupAgg>>();
   if (cities) dims.set("city", bare(cities));
   if (protos) dims.set("proto", bare(protos));
@@ -835,7 +837,7 @@ export function insightsBaselineRollup(result: RollupResult): RollupResult {
  * for the rest, so the rows still sum to every baseline request), per ASN and
  * service-wide cache and transport shares.
  */
-export function rollupInsightsBaseline(result: RollupResult, rows: InsightScanRows): {
+export function rollupInsightsBaseline(result: RollupResult, rows: InsightScanRows, fingerprint?: "ja3" | "ja4"): {
   rows: InsightScanRows;
   baselineRequests: number;
   source: InsightsBaselineSource;
@@ -1145,8 +1147,8 @@ export function rollupInsightsBaseline(result: RollupResult, rows: InsightScanRo
     });
   })();
 
-  const deferred = new Set(insightsDeferredDetectors(rollup));
-  const notEvaluated = insightsSchemaUnevaluatedDetectors(rollup);
+  const deferred = new Set(insightsDeferredDetectors(rollup, "baseline", fingerprint));
+  const notEvaluated = insightsSchemaUnevaluatedDetectors(rollup, fingerprint);
   const skipped = new Set([...deferred, ...notEvaluated]);
   const approximate = new Set(ALWAYS_APPROXIMATE);
   for (const id of [
@@ -1208,6 +1210,8 @@ export function rawDetectorsRuledOut(
   fpCol: "ja4" | "ja3",
 ): ReadonlySet<string> {
   const ruled = new Set<string>();
+  const windowCovered = (field: string) => window.present?.has(`ins_source/${field}`) === true;
+  const baselineCovered = (field: string) => baseline.present?.has(`ins_source/${field}`) === true;
   const windowRequests = sumTotalRequests(window);
   const baselineRequests = sumTotalRequests(baseline);
   if (windowRequests < 500) ruled.add("stale_browser_version");
@@ -1228,24 +1232,8 @@ export function rawDetectorsRuledOut(
   }
   if (windowRequests < 10) {
     ruled.add("cache_ttl_mismatch");
-    ruled.add("origin_retries");
   }
-  const wCache = window.fields.get("cache");
-  if (wCache && wCache.size > 0 && !window.truncated.has("all_fields/cache")) {
-    let hitReqs = 0;
-    for (const [val, cnt] of wCache) {
-      if (val.startsWith("HIT")) hitReqs += cnt;
-    }
-    if (hitReqs < 10) ruled.add("cache_ttl_mismatch");
-  }
-  const wOst = window.fields.get("ost");
-  if (wOst && wOst.size > 0 && !window.truncated.has("all_fields/ost")) {
-    let ostReqs = 0;
-    for (const [val, cnt] of wOst) {
-      if (val) ostReqs += cnt;
-    }
-    if (ostReqs < 10) ruled.add("origin_retries");
-  }
+  if (windowRequests < 5) ruled.add("origin_retries");
   if (windowRequests < 2) ruled.add("impossible_distance");
   if (baselineRequests < 50) {
     ruled.add("asn_metro_performance");
@@ -1256,7 +1244,7 @@ export function rawDetectorsRuledOut(
 
   const wInsUrl = rollupGroup(window, "ins_url", "url");
   const bInsUrl = rollupGroup(baseline, "ins_url", "url");
-  if (wInsUrl && !window.truncated.has("ins_url/url") && wInsUrl.size > 0) {
+  if (windowCovered("url") && wInsUrl && !window.truncated.has("ins_url/url") && wInsUrl.size > 0) {
     let anyNewProbe = false;
     let anyUnoptImg = false;
     let deepDistinct = 0;
@@ -1264,7 +1252,7 @@ export function rawDetectorsRuledOut(
     let wProbeDistinct = 0;
     let wProbeReqs = 0;
     const seenProbeUrls = new Set<string>();
-    const bUrlUncut = Boolean(bInsUrl && !baseline.truncated.has("ins_url/url"));
+    const bUrlUncut = Boolean(baselineCovered("url") && bInsUrl && !baseline.truncated.has("ins_url/url"));
     for (const [u, agg] of wInsUrl) {
       const reqs = agg.requests;
       if (reqs <= 0) continue;
@@ -1300,7 +1288,7 @@ export function rawDetectorsRuledOut(
 
   const maxCount = (field: string): number | null => {
     const map = window.fields.get(field);
-    if (!map || !map.size || window.truncated.has(`all_fields/${field}`)) return null;
+    if (!windowCovered(field) || !map || !map.size || window.truncated.has(`all_fields/${field}`)) return null;
     let max = 0;
     for (const [k, v] of map) {
       if (k && v > max) max = v;
@@ -1320,12 +1308,11 @@ export function rawDetectorsRuledOut(
     if (maxFp < 2) ruled.add("impossible_distance");
     if (maxFp < 13) ruled.add("repeated_patterns_fp");
   }
-  const maxJa4 = fpCol === "ja4" ? maxFp : maxCount("ja4");
-  if (maxJa4 !== null && maxJa4 < 30) {
+  if (maxFp !== null && maxFp < 30) {
     ruled.add("residential_fingerprint_dispersion");
   }
   const wAsn = window.fields.get("asn");
-  if (wAsn && wAsn.size > 0 && !window.truncated.has("all_fields/asn")) {
+  if (windowCovered("asn") && wAsn && wAsn.size > 0 && !window.truncated.has("all_fields/asn")) {
     let nonEmptyAsns = 0;
     let maxAsn = 0;
     for (const [k, v] of wAsn) {
@@ -1338,7 +1325,7 @@ export function rawDetectorsRuledOut(
     if (maxAsn < 20) ruled.add("asn_metro_performance");
   }
   const wCountry = window.fields.get("country");
-  if (wCountry && wCountry.size > 0 && !window.truncated.has("all_fields/country")) {
+  if (windowCovered("country") && wCountry && wCountry.size > 0 && !window.truncated.has("all_fields/country")) {
     if ((wCountry.get("US") ?? 0) < 20) ruled.add("asn_metro_performance");
   }
   const maxMetro = maxCount("metro");
@@ -1347,7 +1334,7 @@ export function rawDetectorsRuledOut(
     ruled.add("metro_delivery_degradation");
   }
   const bMetro = baseline.fields.get("metro");
-  if (bMetro && bMetro.size > 0 && !baseline.truncated.has("all_fields/metro")) {
+  if (baselineCovered("metro") && bMetro && bMetro.size > 0 && !baseline.truncated.has("all_fields/metro")) {
     let maxBMetro = 0;
     for (const [k, v] of bMetro) {
       if (k && v > maxBMetro) maxBMetro = v;
@@ -1362,7 +1349,7 @@ export function rawDetectorsRuledOut(
     ruled.add("connection_type_mix");
   }
   const wUa = window.fields.get("ua");
-  if (wUa && wUa.size > 0 && !window.truncated.has("all_fields/ua")) {
+  if (windowCovered("ua") && wUa && wUa.size > 0 && !window.truncated.has("all_fields/ua")) {
     const staleByMajor = new Map<string, number>();
     let crawlerTotal = 0;
     for (const [ua, count] of wUa) {
@@ -1792,12 +1779,12 @@ export async function insightsFromRollup(
     wInsUrl && bInsUrl && !wRollup.truncated.has("ins_url/url") && !bRollup.truncated.has("ins_url/url"),
   );
   const url: Row[] = [];
-  if (wInsUrl && bInsUrl && wUrls && bUrls) {
+  if (wInsUrl && wUrls) {
     for (const key of new Set([...wInsUrl.keys(), ...wUrls.keys()])) {
       const wIns = wInsUrl.get(key);
-      const bIns = bInsUrl.get(key);
+      const bIns = bInsUrl?.get(key);
       const wU = wUrls.get(key);
-      const bU = bUrls.get(key);
+      const bU = bUrls?.get(key);
       const isProbe = NEW_PROBE_RE.test(key);
       const wTotal = wIns?.requests ?? 0;
       const bTotal = bIns?.requests ?? 0;
@@ -1843,7 +1830,9 @@ export async function insightsFromRollup(
   const bIpCa = rollupGroup(bRollup, "ins_ip", "ip_ca");
   const wIpSh = rollupGroup(wRollup, "ins_ip", "ip_sh");
   const bIpSh = rollupGroup(bRollup, "ins_ip", "ip_sh");
-  const hasTier1IpWin = wInsIpWin !== null && bInsIp !== null;
+  const hasTier1IpWin = wInsIpWin !== null && bInsIp !== null
+    && !insightsDeferredDetectors(wRollup, "window").has("credential_enumeration")
+    && !insightsDeferredDetectors(bRollup).has("credential_enumeration");
   const hasLs = Boolean(wIpLs && bIpLs);
   const hasOdc = Boolean(wIpOdc && bIpOdc);
   const hasCa = Boolean(wIpCa && bIpCa);
@@ -1914,9 +1903,8 @@ export async function insightsFromRollup(
 
   const enabled = new Set(body.enabled_log_fields ?? []);
   const fpCol = enabled.has("ja4") ? "ja4" : "ja3";
-  const canBotnet = (
-    Boolean(wRollup.present?.has(`all_fields_ip/${fpCol}`) && bRollup.present?.has(`all_fields_ip/${fpCol}`))
-  );
+  const canBotnet = hasSummaryCoverage(wRollup, GENERATED_INSIGHT_SUMMARY_CONTRACT.botnet_grouping, "window", fpCol)
+    && hasSummaryCoverage(bRollup, GENERATED_INSIGHT_SUMMARY_CONTRACT.botnet_grouping, "baseline", fpCol);
   const rfdField = fpCol === "ja4" ? "rfd_ja4" : "rfd_ja3";
   const wRfd = rollupGroup(wRollup, "ins_ip", rfdField);
   const bRfd = rollupGroup(bRollup, "ins_ip", rfdField);
@@ -2091,8 +2079,11 @@ export async function insightsFromRollup(
   }
 
   const edgeOnly = body.edge_only === true;
-  const wShield = edgeOnly ? null : rollupGroup(wRollup, "shield_routes", "route");
-  const bShield = edgeOnly ? null : rollupGroup(bRollup, "shield_routes", "route");
+  const shieldRequirement = GENERATED_INSIGHT_SUMMARY_CONTRACT.shield_path_degradation;
+  const wShield = edgeOnly || !hasSummaryCoverage(wRollup, shieldRequirement, "window")
+    ? null : rollupGroup(wRollup, "shield_routes", "route");
+  const bShield = edgeOnly || !hasSummaryCoverage(bRollup, shieldRequirement, "baseline")
+    ? null : rollupGroup(bRollup, "shield_routes", "route");
   const shieldP50Ms = (agg: RollupAgg | undefined) => {
     const h = agg?.hists.overhead;
     const q50 = h && h.count() > 0 ? h.quantile(0.5) : null;
@@ -2128,8 +2119,8 @@ export async function insightsFromRollup(
   const deferred = new Set<string>([
     ...INS_IP_DETECTORS,
     ...SUMMARY_WINDOW_DEFERRED,
-    ...insightsDeferredDetectors(wRollup),
-    ...insightsDeferredDetectors(bRollup),
+    ...insightsDeferredDetectors(wRollup, "window", fpCol),
+    ...insightsDeferredDetectors(bRollup, "baseline", fpCol),
   ].filter((id) => !ipRuledOut.has(id) && !rawRuledOut.has(id)));
   const approximate = new Set(ALWAYS_APPROXIMATE);
   for (const id of [

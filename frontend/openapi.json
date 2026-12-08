@@ -50735,6 +50735,20 @@
             ],
             "title": "Required Fields"
           },
+          "required_any_fields": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Required Any Fields"
+          },
           "required_groups": {
             "anyOf": [
               {
@@ -57164,6 +57178,20 @@
             },
             "type": "array",
             "title": "Required Fields"
+          },
+          "required_any_fields": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Required Any Fields"
           },
           "required_groups": {
             "items": {

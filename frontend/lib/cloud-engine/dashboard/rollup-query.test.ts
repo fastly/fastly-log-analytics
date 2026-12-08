@@ -28,6 +28,7 @@ import {
 } from "./summary-fixtures";
 import { fixtureSource, projectingSource, rangedReadsOnly } from "./test-fixtures";
 import { INSIGHTS_RESIDUAL } from "../insights-residual";
+import { INSIGHTS_BASELINE_SUMMARY_SPEC } from "../insights-rollup";
 import { MissingCloudFileError } from "./file-errors";
 
 const HOUR = 3_600_000;
@@ -1013,6 +1014,23 @@ describe("queryRollup", () => {
     for (const key of missingKeys) {
       expect(readsByKey.get(key)).toBe(1);
     }
+  });
+
+  it("preserves source coverage through projected reads and intersects it across summaries", async () => {
+    const summary = (sourceMarker: boolean) => parquetWriteBuffer({
+      kvMetadata: [{ key: "flp_summary", value: "3" }],
+      columnData: [
+        { name: "bundle", type: "STRING", data: ["dim_totals", "dim_totals"] },
+        { name: "field", type: "STRING", data: ["ip_ca", sourceMarker ? "conn_requests" : "ip_ca"] },
+        { name: "value", type: "STRING", data: ["ins_ip", sourceMarker ? "ins_source" : "ins_ip"] },
+      ],
+    });
+    const spec = INSIGHTS_BASELINE_SUMMARY_SPEC;
+    const covered = (await decodeRollup(summary(true), 300_000, spec))!;
+    const legacy = (await decodeRollup(summary(false), 300_000, spec))!;
+    expect(covered.present?.has("ins_source/conn_requests")).toBe(true);
+    expect(mergeRollups([covered, legacy]).present?.has("ins_source/conn_requests")).toBe(false);
+    expect(deserializeDecodedRollup(serializeDecodedRollup(covered), spec)?.present?.has("ins_source/conn_requests")).toBe(true);
   });
 
   it("decodes, merges, and persists ins_ip/ip_win, all_fields_ip sketches, and field_ip_totals gating", async () => {

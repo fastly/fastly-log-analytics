@@ -1841,6 +1841,15 @@ async function cloudInsightsBaseline(
       const deferred = insightsDeferredDetectors(baseline.rollup);
       const schemaUnevaluated = insightsSchemaUnevaluatedDetectors(baseline.rollup);
       if (detectors.some((id) => deferred.has(id) || schemaUnevaluated.has(id))) return null;
+      if (detectors.some((id) => id === "residential_fingerprint_dispersion" || id === "botnet_grouping")) {
+        const enabledFields = await cloudActiveLogFieldIds(serviceId, request.signal);
+        assertAdapterEpoch(request, entryMetaEpoch);
+        const fingerprint = enabledFields.has("ja4") ? "ja4" : "ja3";
+        if (detectors.includes("residential_fingerprint_dispersion")
+          && insightsDeferredDetectors(baseline.rollup, "baseline", fingerprint).has("residential_fingerprint_dispersion")) return null;
+        if (detectors.includes("botnet_grouping")
+          && insightsSchemaUnevaluatedDetectors(baseline.rollup, fingerprint).has("botnet_grouping")) return null;
+      }
     }
     return baseline;
   } catch (error) {

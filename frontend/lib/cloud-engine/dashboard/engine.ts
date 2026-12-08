@@ -1,6 +1,7 @@
 import { GENERATED_VIRTUAL_CSV_COLUMNS } from "../../generated/catalogMeta.generated";
 import { BOT_UA_CLASSIFY_LIMIT } from "../bots/classify";
 import { fetchLanes, rawLaneForBytes } from "../fetch-lanes";
+import { SourceCoverageError, sourceFieldsFromMarker } from "../source-coverage";
 import { isCdnHit } from "./cdn-cache";
 import {
   FIELD_DUCKDB_TYPES,
@@ -64,7 +65,7 @@ export type Scalar = string | number | boolean;
 
 /** The summary groups and columns `readDashboardSummaryViaRollup` reads. */
 export const DASHBOARD_SUMMARY_SPEC = defineSummarySpec({
-  groups: ["overview", "time_series", "field_totals", "all_fields"],
+  groups: ["overview", "time_series", "field_totals", "all_fields", "dim_totals", "ins_source"],
   columns: [...SUMMARY_COLUMNS, "ip_sketch"],
   only: { ip_sketch: ["overview"] },
 });
@@ -167,6 +168,7 @@ export type FileRollupData = {
   buckets: MinuteBucket[];
   counts: Record<string, [Scalar, number][]>;
   nonNull: Record<string, number>;
+  sourceFields?: string[];
 };
 
 export type FileRollup = FileRollupData & {
@@ -468,7 +470,7 @@ function topEntries(
   return top;
 }
 
-function toMs(value: unknown): number | null {
+function timestampMs(value: unknown): number | null {
   if (value instanceof Date) return value.getTime();
   if (typeof value === "bigint") return Number(value);
   if (typeof value === "number") return Number.isFinite(value) ? value : null;
@@ -509,6 +511,7 @@ export class Aggregator {
   private readonly toMs: number;
   private readonly rowFilter: RowFilter | null;
   private readonly edgeOnly: boolean;
+  private sourceFields: Set<string> | null = null;
 
   constructor(
     from: string | number,
@@ -560,7 +563,7 @@ export class Aggregator {
     let i = 0;
     const read = (field: string) => toScalar(filterColumns!.get(field)?.[i]);
     for (i = 0; i < rows; i++) {
-      const ts = toMs(timestamps[i]);
+      const ts = timestampMs(timestamps[i]);
       if (ts === null) continue;
       if (!alreadyFiltered) {
         if (ts < this.fromMs || ts >= this.toMs) continue;
@@ -649,7 +652,13 @@ export class Aggregator {
       buckets: [...this.buckets.values()].sort((a, b) => a.t - b.t),
       counts,
       nonNull,
+      ...(this.sourceFields ? { sourceFields: [...this.sourceFields] } : {}),
     };
+  }
+
+  recordSourceFields(fields: ReadonlySet<string>): void {
+    if (this.sourceFields === null) this.sourceFields = new Set(fields);
+    else for (const field of this.sourceFields) if (!fields.has(field)) this.sourceFields.delete(field);
   }
 
   toRollup(
@@ -963,7 +972,7 @@ function canonicalJson(value: unknown): string {
   return JSON.stringify(value) ?? "null";
 }
 
-const FILTERED_RESULT_FORMAT = 1;
+const FILTERED_RESULT_FORMAT = 2;
 
 /**
  * Names a whole-file filtered result: the file's immutable identity plus
@@ -1106,6 +1115,7 @@ export function classifySummaryAgainstFilters(
 ): "none" | "all" | "partial" {
   const { rollup } = summary;
   if (rollup.totalRequests === 0) return "none";
+  if (!summaryCoversFilters(summary, filters)) return "partial";
 
   const truncatedSet = new Set(summary.truncated);
   let allMatch = true;
@@ -1186,6 +1196,16 @@ export function classifySummaryAgainstFilters(
   return allMatch ? "all" : "partial";
 }
 
+function summaryCoversFilters(
+  summary: DecodedSummary,
+  filters: readonly DashboardFilter[],
+): boolean {
+  return filters.every(({ field, value }) =>
+    !field || value === "" ||
+    Boolean(summary.sourceFields?.has(GENERATED_VIRTUAL_CSV_COLUMNS[field] ?? field)),
+  );
+}
+
 function mergeDecoded(parts: readonly DecodedSummary[]): DecodedSummary {
   const buckets = new Map<number, MinuteBucket>();
   const counts = new Map<string, Map<Scalar, number>>();
@@ -1193,6 +1213,12 @@ function mergeDecoded(parts: readonly DecodedSummary[]): DecodedSummary {
   const truncated = new Set<string>();
   let ipSketch: Hll | null = null;
   let totalRequests = 0;
+  const sourceFields = new Set(parts[0]?.sourceFields ?? []);
+  for (const part of parts.slice(1)) {
+    for (const field of sourceFields) {
+      if (!part.sourceFields?.has(field)) sourceFields.delete(field);
+    }
+  }
   for (const { rollup, truncated: cut, ipSketch: sketch } of parts) {
     totalRequests += rollup.totalRequests;
     for (const b of rollup.buckets) {
@@ -1238,6 +1264,7 @@ function mergeDecoded(parts: readonly DecodedSummary[]): DecodedSummary {
       nonNull,
     },
     truncated: [...truncated],
+    sourceFields,
     ipSketch,
   };
 }
@@ -1255,7 +1282,7 @@ export function resolveSummaryFromSlices(
   filters: readonly DashboardFilter[],
   edgeOnly = false,
 ): DecodedSummary | "none" | null {
-  if (!summary.slices) return null;
+  if (!summary.slices || !summaryCoversFilters(summary, filters)) return null;
   for (const [field, pivot] of summary.slices) {
     const own = filters.filter((f) => f.field === field && f.value !== "");
     if (own.length === 0 || pivot.truncated) continue;
@@ -1458,6 +1485,12 @@ async function collectAggregator(
   const fromMs = Date.parse(from);
   const toMs = Date.parse(to);
   const hasFilters = Boolean(options.filters && options.filters.length > 0);
+  const sourceCoverageFields = [...new Set([
+    ...(options.filters ?? []).filter(({ field, value }) => field && value !== "").map(({ field }) =>
+      GENERATED_VIRTUAL_CSV_COLUMNS[field] ?? field),
+    ...(searchQuery === undefined ? [] : [GENERATED_VIRTUAL_CSV_COLUMNS[fields[0]] ?? fields[0]]),
+  ])];
+  const requiredSources = new Set(sourceCoverageFields);
   const customFields = options.customFields ?? [];
   const generation = lease.readContext();
   const assertActive = () => {
@@ -1468,11 +1501,12 @@ async function collectAggregator(
   const summaryEligibleFields =
     fields.length > 0 && fields.every((field) => cardFields.includes(field));
   const isSummaryUsableForFields = (
-    summary: Pick<DecodedSummary, "truncated">,
+    summary: Pick<DecodedSummary, "truncated" | "sourceFields">,
   ) =>
-    topK !== null ||
-    allowTruncatedSummaries ||
-    !fields.some((field) => summary.truncated.includes(field));
+    (searchQuery === undefined || sourceCoverageFields.every((field) => summary.sourceFields?.has(field))) &&
+    (topK !== null ||
+      allowTruncatedSummaries ||
+      !fields.some((field) => summary.truncated.includes(field)));
   const variant = customFieldsKey(customFields);
   const readFields = columnFields(options);
   const unknownFilter = (options.filters ?? []).find(
@@ -1971,7 +2005,8 @@ async function collectAggregator(
   const buildFullRollup =
     topK !== null &&
     (fields.length === cardFields.length || Boolean(source.writeRollup));
-  const wanted = [...BASE_COLUMNS, ...(buildFullRollup ? cardFields : fields)];
+  const wanted = [...BASE_COLUMNS, ...(buildFullRollup ? cardFields : fields),
+    ...(sourceCoverageFields.length || buildFullRollup ? ["_fla_source_fields_v1"] : [])];
   const duckdb = getDuckDBEngine();
   const scopedKeyOf = (key: string) => `${scope}:${key}`;
   const duckdbScopedKeys: string[] = [];
@@ -2105,7 +2140,8 @@ async function collectAggregator(
 
     if (hasFilters) {
       const filterList = options.filters ?? [];
-      if (cachedRollup && countedFilters) {
+      if (cachedRollup && countedFilters &&
+          sourceCoverageFields.every((field) => cachedRollup.sourceFields?.includes(field))) {
         const matchClass = activeRollup
           ? classifyRollupAgainstFilters(activeRollup, filterList)
           : classifyRollupAgainstFilters(cachedRollup, filterList) === "none"
@@ -2148,7 +2184,7 @@ async function collectAggregator(
       return;
     }
 
-    if (cachedRollup) {
+    if (cachedRollup && searchQuery === undefined) {
       if (activeRollup && isInteriorRollup(activeRollup, fromMs, toMs)) {
         aggregator.mergeRollup(activeRollup);
         next?.interior.set(file.key, unitMeta(activeRollup, cachedRollup));
@@ -2318,6 +2354,8 @@ async function collectAggregator(
         signal,
         fieldSearch: searchQuery === undefined
           ? undefined : { field: fields[0], query: searchQuery },
+        sourceCoverageFields,
+        ...(target !== aggregator ? { captureSourceCoverageFields: cardFields } : {}),
         context: lease.readContext(),
       },
       readFields,
@@ -2333,7 +2371,7 @@ async function collectAggregator(
         toMs: Infinity,
       })),
       options.filters ?? [],
-      { edgeOnly, topK: null, signal, context: lease.readContext() },
+      { edgeOnly, topK: null, signal, context: lease.readContext(), sourceCoverageFields },
       readFields,
     );
   // DuckDB answers one query at a time and each pays a fixed cost, so files
@@ -2417,9 +2455,13 @@ async function collectAggregator(
   );
   // A filtered scan or field search reads rows of only its cards' and filters'
   // columns, so it fetches those column chunks rather than the whole file.
+  const projectionColumns = dashboardScanColumns(fields, options.filters ?? [], readFields);
+  const coverageProjection = projectionColumns
+    ? [...projectionColumns, ...(sourceCoverageFields.length ? ["_fla_source_fields_v1"] : [])]
+    : null;
   const scanColumns =
     (hasFilters || edgeOnly || searchQuery !== undefined) && source.fetchRange
-      ? dashboardScanColumns(fields, options.filters ?? [], readFields)
+      ? coverageProjection
       : null;
   const readProjected = scanColumns
     ? projectedReader(source, scanColumns, signal)
@@ -2427,7 +2469,7 @@ async function collectAggregator(
   // A file straddling the range edge (the closed hour a relative range starts
   // in) is read only in the row groups its footer says reach into the range.
   const edgeColumns = source.fetchRange
-    ? (scanColumns ?? dashboardScanColumns(fields, options.filters ?? [], readFields))
+    ? (scanColumns ?? coverageProjection)
     : null;
   const readEdge = edgeColumns
     ? projectedReader(source, edgeColumns, signal, { fromMs, toMs })
@@ -2700,6 +2742,21 @@ async function collectAggregator(
     if (!decoded.columns.has("timestamp")) {
       throw new Error(`${file.key} has no timestamp column`);
     }
+    if (requiredSources.size) {
+      const timestamps = decoded.columns.get("timestamp")!;
+      const markers = decoded.columns.get("_fla_source_fields_v1");
+      let previous: unknown = Symbol();
+      for (let i = 0; i < decoded.rows; i++) {
+        const ts = timestampMs(timestamps[i]);
+        if (ts === null || ts < fromMs || ts >= toMs) continue;
+        const marker = markers?.[i];
+        if (marker === previous) continue;
+        previous = marker;
+        if (sourceFieldsFromMarker(marker, requiredSources).size !== requiredSources.size) {
+          throw new SourceCoverageError();
+        }
+      }
+    }
     if (buildFullRollup) {
       let rollupToWrite: FileRollup | null = null;
       let rollupForFile = cachedRollup;
@@ -2711,6 +2768,17 @@ async function collectAggregator(
           decoded.rows,
           bytes.byteLength,
         );
+        const available = new Set(cardFields.map((field) => GENERATED_VIRTUAL_CSV_COLUMNS[field] ?? field));
+        const markers = decoded.columns.get("_fla_source_fields_v1");
+        const timestamps = decoded.columns.get("timestamp")!;
+        let previous: unknown = Symbol();
+        for (let i = 0; i < decoded.rows && available.size; i++) {
+          if (timestampMs(timestamps[i]) === null || markers?.[i] === previous) continue;
+          previous = markers?.[i];
+          const covered = sourceFieldsFromMarker(previous, available);
+          for (const field of available) if (!covered.has(field)) available.delete(field);
+        }
+        rollupForFile.sourceFields = [...available];
         if (!isRollupCompatibleWithEdgeOnly(rollupForFile, true)) {
           const edgeAgg = new Aggregator(
             -Infinity,
@@ -2721,6 +2789,7 @@ async function collectAggregator(
           );
           edgeAgg.add(decoded.rows, decoded.columns, false);
           rollupForFile.edgeRollup = edgeAgg.toRollupData();
+          rollupForFile.edgeRollup.sourceFields = rollupForFile.sourceFields;
         }
         rollupToWrite = rollupForFile;
       } else if (
@@ -2813,6 +2882,7 @@ async function collectAggregator(
         signal,
         fieldSearch: searchQuery === undefined
           ? undefined : { field: fields[0], query: searchQuery },
+        sourceCoverageFields,
         context: lease.readContext(),
       },
     );

@@ -674,6 +674,7 @@ class InsightAvailability(BaseModel):
     category: str | None = None
     missing_fields: list[str] | None = None
     required_fields: list[str] | None = None
+    required_any_fields: list[str] | None = None
     required_groups: list[str] | None = None
     available: bool
 

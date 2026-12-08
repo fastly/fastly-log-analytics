@@ -3401,6 +3401,45 @@ def test_insufficient_history_and_missing_fields_or_pop_coords(monkeypatch: pyte
     assert "impossible_distance" not in _insight_cards(_run_insights(_InsightsClient()))
 
 
+@pytest.mark.no_postgres
+def test_botnet_uses_enabled_ja3_even_when_ja4_is_stored(monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.core.catalog import LOG_FIELD_CATALOG
+
+    monkeypatch.setattr("backend.config.load_config", lambda _service_id: {})
+    monkeypatch.setattr(
+        "backend.config.active_log_field_ids",
+        lambda _cfg: [field["id"] for field in LOG_FIELD_CATALOG if field["id"] != "ja4"],
+    )
+    client = _InsightsClient(fields=[*ALL_FIELDS, "ja3", "ja4"])
+    cards = _insight_cards(_run_insights(client))
+    assert "botnet_grouping" in cards
+    assert "residential_fingerprint_dispersion" not in cards
+    queries = client.queries()
+    sql = queries[_query_key_for("botnet_grouping", queries)][0]
+    assert "custom_fields['ja3'] != ''" in sql
+    assert "custom_fields['ja4'] != ''" not in sql
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize(
+    ("insight_id", "fields"),
+    [
+        ("waf_signal_spikes", ["waf_sig"]),
+        ("region_latency", ["server_region", "elapsed"]),
+    ],
+)
+def test_insights_dispatch_with_minimal_fields(
+    monkeypatch: pytest.MonkeyPatch, insight_id: str, fields: list[str]
+) -> None:
+    monkeypatch.setattr("backend.config.load_config", lambda _service_id: {})
+    monkeypatch.setattr("backend.config.active_log_field_ids", lambda _cfg: ["timestamp", *fields])
+    client = _InsightsClient(fields=["timestamp", *fields])
+
+    assert insight_id in _insight_cards(_run_insights(client))
+    queries = client.queries()
+    assert _query_key_for(insight_id, queries) in queries
+
+
 def test_insights_failures_masking_asn_and_window_clamping(monkeypatch: pytest.MonkeyPatch) -> None:
     client_fail = _InsightsClient(
         {"error_spikes": [{"url": "/x", "w_rate": 0.9, "b_rate": 0.0, "w_errors": 9, "w_total": 10, "b_total": 99}]},

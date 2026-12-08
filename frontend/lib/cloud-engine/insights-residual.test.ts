@@ -40,6 +40,148 @@ async function residualOf(buffers: ArrayBuffer[], fromMs = -Infinity, toMs = Inf
 }
 
 describe("INSIGHTS_RESIDUAL", () => {
+  it("weights sampled residuals when merged with summaries without weighting distinct IPs", async () => {
+    const probabilities = [null, 1, 0, -0.5, NaN, Infinity, 2, 0.4, 0.001];
+    const { buffers, files } = loadSummaryFixtures("network-summaries");
+    const summary = (await decodeRollup(buffers[files("window")[0].key], 300_000, INSIGHTS_SUMMARY_SPEC))!;
+    const [protoKey, summaryProto] = [...summary.dims.get("proto")!][0];
+    const file = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: probabilities.map(() => new Date(1_000)) },
+        { name: "sample_prob", type: "DOUBLE", data: probabilities },
+        { name: "ip", type: "STRING", data: probabilities.map(() => "198.51.100.55") },
+        { name: "url", type: "STRING", data: probabilities.map(() => "/admin/login") },
+        { name: "protocol", type: "STRING", data: probabilities.map(() => protoKey) },
+        { name: "status", type: "INT64", data: probabilities.map(() => BigInt(500)) },
+        { name: "elapsed", type: "INT64", data: probabilities.map(() => BigInt(1000)) },
+        { name: "conn_requests", type: "INT64", data: probabilities.map(() => BigInt(12)) },
+        { name: "ja4", type: "STRING", data: probabilities.map(() => "weighted-fingerprint") },
+        { name: "waf_sig", type: "STRING", data: probabilities.map(() => "SQLI") },
+        { name: "_fla_source_fields_v1", type: "STRING", data: probabilities.map(() => "05000004:") },
+      ],
+    });
+    const residual = await residualOf([file]);
+    const merged = mergeRollups([summary, residual]);
+    expect(merged.dims.get("proto")?.get(protoKey)?.requests).toBe(summaryProto.requests + 110);
+    const url = merged.groups!.get("ins_url")!.get("url")!.get("/admin/login")!;
+    expect(url).toMatchObject({ requests: 110, status5xx: 110 });
+    const timed = merged.groups!.get("urls")!.get("url")!.get("/admin/login")!;
+    expect(timed.elapsedCount).toBe(110);
+    expect(timed.elapsedSum).toBe(110_000);
+    expect(timed.hists.elapsed?.count()).toBe(110);
+    const connection = merged.groups!.get("ins_ip")!.get("ip_ca")!.get("198.51.100.55")!;
+    expect(connection).toMatchObject({ requests: 110, elapsedSum: 1320 });
+    expect(connection.hists.elapsed?.count()).toBe(110);
+    expect(residual.fields.get("waf_sig_ind")?.get("SQLI")).toBe(110);
+    expect(residual.fieldIpSketches?.get("ja4")?.get("weighted-fingerprint")?.count()).toBe(1);
+    expect(residual.present?.has("ins_source/ip")).toBe(true);
+    expect(residual.present?.has("ins_source/conn_requests")).toBe(true);
+    expect(residual.truncated.size).toBe(0);
+  });
+
+  it("weights each populated counter and histogram but leaves distinct sketches unchanged", async () => {
+    const file = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(1_000), new Date(2_000)] },
+        { name: "sample_prob", type: "DOUBLE", data: [0.25, null] },
+        { name: "ip", type: "STRING", data: ["198.51.100.1", "198.51.100.1"] },
+        { name: "url", type: "STRING", data: ["/admin/login", "/a/b/c"] },
+        { name: "status", type: "INT64", data: [BigInt(403), BigInt(404)] },
+        { name: "cache", type: "STRING", data: ["MISS", "HIT"] },
+        { name: "elapsed", type: "INT64", data: [BigInt(1000), BigInt(2000)] },
+        { name: "city", type: "STRING", data: ["Boston", "Boston"] },
+        { name: "country", type: "STRING", data: ["US", "US"] },
+        { name: "pop", type: "STRING", data: ["BOS", "BOS"] },
+        { name: "asn", type: "INT64", data: [BigInt(12), BigInt(12)] },
+        { name: "metro", type: "INT64", data: [BigInt(501), BigInt(501)] },
+        { name: "delivery_rate", type: "INT64", data: [BigInt(100), BigInt(200)] },
+        { name: "tcp_rtt", type: "INT64", data: [BigInt(50), BigInt(100)] },
+        { name: "p_type", type: "STRING", data: ["hosting", "hosting"] },
+        { name: "c_type", type: "STRING", data: ["cellular", "cellular"] },
+        { name: "c_speed", type: "STRING", data: ["mobile", "mobile"] },
+        { name: "ua", type: "STRING", data: ["Mozilla/5.0 Chrome/118.0", "Mozilla/5.0 Chrome/118.0"] },
+        { name: "referer", type: "STRING", data: ["https://google.com/search", "-"] },
+        { name: "edge_sid", type: "STRING", data: ["s1", "s1"] },
+        { name: "oip", type: "STRING", data: ["10.0.0.1", "10.0.0.1"] },
+        { name: "ost", type: "INT64", data: [BigInt(502), BigInt(200)] },
+      ],
+    });
+    const r = await residualOf([file]);
+    const group = (name: string, field: string, key: string) => r.groups!.get(name)!.get(field)!.get(key)!;
+    expect(r.dims.get("city")?.get(JSON.stringify(["US", "Boston"]))).toMatchObject({ requests: 5, errors: 5 });
+    expect(r.dims.get("oip")?.get("10.0.0.1")).toMatchObject({ requests: 5, ostTotal: 5, ost5xx: 4 });
+    expect(r.fields.get("cache")?.get("MISS")).toBe(4);
+    expect(r.fields.get("_ref_stem")?.get("google")).toBe(4);
+    expect(group("ins_url", "url", "/admin/login")).toMatchObject({ requests: 4, missRequests: 4 });
+    const ip = group("ins_ip", "ip_win", "198.51.100.1");
+    expect(ip).toMatchObject({ ipTotalReqs: 5, authAttempts: 4, errors: 4, count: 1 });
+    expect(ip.sketches.authPath?.count()).toBe(1);
+    expect(group("ins_ip", "stale_browser", "Chrome 118").requests).toBe(5);
+    expect(group("ins_ip", "ip_ls", "198.51.100.1").hists.elapsed?.count()).toBe(4);
+    expect(group("ins_ip", "ip_odc", "198.51.100.1").requests).toBe(1);
+    const session = group("ins_ip", "ip_sh", "198.51.100.1");
+    expect(session.requests).toBe(5);
+    expect(session.sketches.authPath?.count()).toBe(1);
+    expect(group("ins_lat", "pop", "BOS")).toMatchObject({ requests: 5, elapsedCount: 5, elapsedSum: 6000 });
+    expect(group("ins_lat", "metro_dr", "501").hists.elapsed?.count()).toBe(5);
+    expect(group("ins_lat", "asn_metro", JSON.stringify([12, 501])).hists.elapsed?.count()).toBe(5);
+    expect(group("ins_asn", "asn", "12")).toMatchObject({ requests: 5, count: 5 });
+    expect(group("ins_asn", "c_type_mix", JSON.stringify(["cellular", "mobile"])).requests).toBe(5);
+  });
+
+  it("treats a non-double sampling column as absent, as the summary producer does", async () => {
+    const file = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(1_000)] },
+        { name: "sample_prob", type: "FLOAT", data: [0.25] },
+        { name: "url", type: "STRING", data: ["/sample"] },
+      ],
+    });
+    const url = (await residualOf([file])).groups!.get("ins_url")!.get("url")!.get("/sample")!;
+    expect(url.requests).toBe(1);
+  });
+
+  it("weights both legs of sampled shield links and their negative overhead histogram", async () => {
+    const file = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(1_000), new Date(2_000)] },
+        { name: "sample_prob", type: "DOUBLE", data: [0.25, 0.5] },
+        { name: "edge", type: "BOOLEAN", data: [true, false] },
+        { name: "rid", type: "STRING", data: ["r1", null] },
+        { name: "prid", type: "STRING", data: [null, "r1"] },
+        { name: "pop", type: "STRING", data: ["IAD", "DCA"] },
+        { name: "ottfb", type: "INT64", data: [BigInt(10_000), BigInt(20_000)] },
+      ],
+    });
+    const route = (await residualOf([file])).groups!.get("shield_routes")!.get("route")!
+      .get(JSON.stringify(["IAD", "DCA"]))!;
+    expect(route).toMatchObject({ requests: 8, errors: 8 });
+    expect(route.hists.overhead?.count()).toBe(8);
+    expect(route.hists.overhead?.min).toBe(-10_000);
+  });
+
+  it("intersects source coverage across raw files, even when values are empty", async () => {
+    const raw = (marker: string | null) => parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(1_000)] },
+        { name: "ip", type: "STRING", data: [""] },
+        { name: "conn_requests", type: "INT64", data: [null] },
+        ...(marker === null ? [] : [{ name: "_fla_source_fields_v1", type: "STRING" as const, data: [marker] }]),
+      ],
+    });
+    const covered = await residualOf([raw("05000004:")]);
+    expect(covered.present?.has("ins_source/ip")).toBe(true);
+    expect(covered.present?.has("ins_source/conn_requests")).toBe(true);
+    const disabledCustom = await residualOf([raw("05000004:!edge_sid")]);
+    expect(disabledCustom.present?.has("ins_source/ip")).toBe(true);
+    expect(disabledCustom.present?.has("ins_source/conn_requests")).toBe(true);
+    expect(disabledCustom.present?.has("ins_source/edge_sid")).toBe(false);
+    const mixed = await residualOf([raw("05000004:"), raw("05000000:")]);
+    expect(mixed.present?.has("ins_source/ip")).toBe(true);
+    expect(mixed.present?.has("ins_source/conn_requests")).toBe(false);
+    expect((await residualOf([raw(null)])).present?.has("ins_source/ip")).toBe(false);
+  });
+
   for (const dir of ["network-summaries", "origin-summaries", "security-value-summaries"]) {
     it(`rolls up raw windows as summary.rs does (${dir})`, async () => {
       const { buffers, files } = loadSummaryFixtures(dir);

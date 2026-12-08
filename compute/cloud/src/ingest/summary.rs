@@ -22,7 +22,7 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use parquet::file::metadata::KeyValue;
 use std::{
     borrow::Cow,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, OnceLock},
 };
 
@@ -3581,6 +3581,81 @@ struct InsIpHistAgg {
     hist: Hist,
 }
 
+fn write_insight_source_coverage(rows: &[Rows], bucket: i64, out: &mut Out) {
+    let fields = crate::catalog::data()["fields"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let mut common: Option<BTreeSet<String>> = None;
+    let mut previous = None;
+    for row in rows {
+        let Some(values): Option<&StringArray> = col(row.batch, "_fla_source_fields_v1") else {
+            return;
+        };
+        for &i in &row.live_rows {
+            if values.is_null(i) {
+                return;
+            }
+            let marker = values.value(i);
+            if previous == Some(marker) {
+                continue;
+            }
+            previous = Some(marker);
+            let Some((encoded, custom)) = marker.split_once(':') else {
+                return;
+            };
+            if encoded.len() > fields.len() * 2 + 64 || custom.len() > 64 * 50 {
+                return;
+            }
+            let Ok(bits) = hex::decode(encoded) else {
+                return;
+            };
+            let mut available = BTreeSet::new();
+            for field in fields {
+                let (Some(id), Some(slot)) = (field["id"].as_str(), field["wire_slot"].as_u64())
+                else {
+                    continue;
+                };
+                if bits
+                    .get(slot as usize / 8)
+                    .is_some_and(|byte| byte & (1 << (slot % 8)) != 0)
+                {
+                    available.insert(id.to_owned());
+                }
+            }
+            for entry in custom.split(',').filter(|_| !custom.is_empty()) {
+                let name = entry.strip_prefix('!').unwrap_or(entry);
+                if name.is_empty()
+                    || !name
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                {
+                    return;
+                }
+                if !entry.starts_with('!')
+                    && !fields.iter().any(|field| {
+                        field["id"].as_str() == Some(name) && field["wire_slot"].as_u64().is_some()
+                    })
+                {
+                    available.insert(name.to_owned());
+                }
+            }
+            match &mut common {
+                Some(existing) => {
+                    existing.retain(|name| available.contains(name));
+                    if existing.is_empty() {
+                        return;
+                    }
+                }
+                None => common = Some(available),
+            }
+        }
+    }
+    for field in common.into_iter().flatten() {
+        push_total(out, bucket, "ins_source", &field, 0, false);
+    }
+}
+
 /// The /insights and /shielding URL/IP/route rows (`ins_url`, `ins_ip`, and `shield_routes`), in [`GROUPS`] order.
 fn write_insights(rows: &[Rows], bucket: i64, out: &mut Out) {
     let mut ins_urls: FastMap<Cow<str>, InsUrlAgg> = FastMap::default();
@@ -4461,6 +4536,7 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
     write_shield_routes(&rows, bucket, &mut out);
     write_filtered_rollups(filtered, bucket, &mut out);
     write_sample(&rows, sample, &mut out);
+    write_insight_source_coverage(&rows, bucket, &mut out);
 
     let batch = out.finish()?;
     convert::encode_record_batch(
