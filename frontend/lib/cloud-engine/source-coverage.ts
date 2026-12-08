@@ -12,8 +12,8 @@ export function sourceFieldsFromMarker(marker: unknown, fields: ReadonlySet<stri
   const custom = new Set(match?.[2].split(",").filter((field) => field && !field.startsWith("!")) ?? []);
   return new Set([...fields].filter((field) => {
     if (!match) return false;
+    if (!Object.hasOwn(GENERATED_CLOUD_WIRE_SLOTS, field)) return custom.has(field);
     const slot = GENERATED_CLOUD_WIRE_SLOTS[field];
-    if (slot === undefined) return custom.has(field);
     const byte = match[1].slice(Math.floor(slot / 8) * 2, Math.floor(slot / 8) * 2 + 2);
     return byte.length === 2 && (parseInt(byte, 16) & (1 << (slot % 8))) !== 0;
   }));

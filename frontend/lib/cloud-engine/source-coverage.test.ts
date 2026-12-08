@@ -19,6 +19,15 @@ describe("source coverage wire markers", () => {
     expect(sourceFieldsFromMarker("00000000:ip", fields)).toEqual(new Set());
   });
 
+  it("recognizes custom names that match inherited object properties", () => {
+    expect(sourceFieldsFromMarker("00:constructor", new Set(["constructor"]))).toEqual(
+      new Set(["constructor"]),
+    );
+    expect(sourceFieldsFromMarker("00:!constructor", new Set(["constructor"]))).toEqual(
+      new Set(),
+    );
+  });
+
   it.each(["04:edge_sid,", "04:edge_sid,!invalid-name", "04:edge_sid,,another"])(
     "rejects malformed marker %s",
     (marker) => {
