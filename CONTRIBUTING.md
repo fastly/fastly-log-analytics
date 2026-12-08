@@ -61,6 +61,25 @@ disabled, empty, mixed-version, and truncated inputs as well as successful
 results. Dashboard filters and field searches check coverage before filtering;
 cached results must preserve coverage or be treated as unknown.
 
+When changing a field, check its consumers as well as ingestion:
+
+| Consumer | Dependency checks to inspect |
+| --- | --- |
+| Dashboard | Generated card and virtual-field prerequisites; Cloud filters and field searches also check historical source coverage. |
+| Insights | Catalog availability and Cloud rollup requirements; the contract test checks the High-Scale detector registry against the catalog. |
+| Security | Bot panels use generated virtual-field prerequisites; the proxy classification uses current `p_type` settings. |
+| Fastly Value / Image Optimizer | IO format settings distinguish an unavailable field from an enabled field with no transforms. |
+| Assets & Shield, Origin, Network | Panels use their field settings or response availability; Network also reads Cloud's missing TCP-field metadata. |
+| Alerts | The creation form checks the selected metric's required fields against current settings. |
+
+These settings checks do not prove that a field was captured throughout a
+historical window. Unfiltered cards and analytics panels do not all propagate
+Cloud source-coverage metadata, and High-Scale field settings describe the
+current configuration. Treat their historical completeness as unverified, not
+as an empty result. Other pages, including Cache, Performance, Logs, Query,
+Sessions and Streaming, require their own consumer checks when a field they use
+changes; the inventory above is not a guarantee for every page or widget.
+
 Run `make cloud-sync-catalog` after changing catalog metadata, then run
 `uv run python scripts/generate_catalog_artifacts.py --check` and the focused
 tests for each affected producer and consumer.

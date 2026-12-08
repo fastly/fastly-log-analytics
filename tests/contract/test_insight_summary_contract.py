@@ -8,11 +8,23 @@ from scripts.generate_catalog_artifacts import _insight_summary_contract
 @pytest.mark.no_postgres
 def test_backend_detector_requirements_are_declared_in_availability_catalog() -> None:
     definitions = {definition["id"]: definition for definition in INSIGHT_DEFINITIONS}
-    for detector in registry.get_all():
+    detectors = registry.get_all()
+    assert {detector.id for detector in detectors} == definitions.keys(), (
+        "detector registry and availability catalog differ"
+    )
+    for detector in detectors:
         declared = definitions[detector.id]
         fields = set(declared["required_fields"]) | set(declared.get("required_any_fields", []))
         missing = set(detector.required_fields) - fields - {"timestamp"}
         assert not missing, f"{detector.id} availability omits required fields: {sorted(missing)}"
+
+
+@pytest.mark.no_postgres
+def test_missing_backend_detector_is_detected(monkeypatch: pytest.MonkeyPatch) -> None:
+    detectors = registry.get_all()
+    monkeypatch.setattr(registry, "get_all", lambda: detectors[:-1])
+    with pytest.raises(AssertionError, match="detector registry"):
+        test_backend_detector_requirements_are_declared_in_availability_catalog()
 
 
 @pytest.mark.no_postgres
