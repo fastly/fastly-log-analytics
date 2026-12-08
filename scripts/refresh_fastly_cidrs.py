@@ -51,14 +51,15 @@ MATCHER_BLOCK_RE = re.compile(
     r"(\s*\}\s*\n)",
 )
 
+GATEWAY_MATCHER_BLOCK_RE = re.compile(
+    r"(@from_fastly_edge\s*\{\s*\n)"
+    r"(\s*client_ip)[^\n]*\n"
+    r"(\s*\}\s*\n)",
+)
 
-def fetch_fastly_cidrs(client: httpx.Client | None = None) -> list[str]:
-    """Fetch and return the current Fastly v4 edge CIDR list, sorted.
 
-    Sorting is by (first-octet, network-size) so the output is stable across
-    runs — Fastly's API returns the list in insertion order, which would
-    cause spurious diffs on every refresh.
-    """
+def fetch_fastly_cidr_lists(client: httpx.Client | None = None) -> tuple[list[str], list[str]]:
+    """Fetch and return sorted (v4, v6) Fastly edge CIDR lists."""
     owns_client = client is None
     if owns_client:
         client = httpx.Client(timeout=10.0)
@@ -76,7 +77,18 @@ def fetch_fastly_cidrs(client: httpx.Client | None = None) -> list[str]:
             "Fastly public-ip-list returned no v4 addresses — refusing to "
             "overwrite the Caddyfile with an empty allow-list."
         )
-    return sort_cidrs(addresses)
+    v6_addresses = sorted(payload.get("ipv6_addresses") or [])
+    return sort_cidrs(addresses), v6_addresses
+
+
+def fetch_fastly_cidrs(client: httpx.Client | None = None) -> list[str]:
+    """Fetch and return the current Fastly v4 edge CIDR list, sorted.
+
+    Sorting is by (first-octet, network-size) so the output is stable across
+    runs — Fastly's API returns the list in insertion order, which would
+    cause spurious diffs on every refresh.
+    """
+    return fetch_fastly_cidr_lists(client=client)[0]
 
 
 def sort_cidrs(cidrs: list[str]) -> list[str]:
@@ -110,6 +122,16 @@ def rewrite_caddyfile(original: str, cidrs: list[str]) -> str:
     return original[: match.start()] + replacement + original[match.end() :]
 
 
+def rewrite_public_gateway_yaml(original: str, v4_cidrs: list[str], v6_cidrs: list[str]) -> str:
+    """Return ``original`` with the ``@from_fastly_edge`` client_ip line refreshed."""
+    match = GATEWAY_MATCHER_BLOCK_RE.search(original)
+    if not match:
+        raise RuntimeError("Could not locate the @from_fastly_edge { client_ip ... } block in public-gateway.yaml.")
+    all_cidrs = [*v4_cidrs, *v6_cidrs]
+    replacement = f"{match.group(1)}{match.group(2)} {' '.join(all_cidrs)}\n{match.group(3)}"
+    return original[: match.start()] + replacement + original[match.end() :]
+
+
 def _diff(before: str, after: str, path: str) -> str:
     return "".join(
         difflib.unified_diff(
@@ -122,12 +144,22 @@ def _diff(before: str, after: str, path: str) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
+    default_caddyfile = Path(__file__).resolve().parent.parent / "Caddyfile"
+    default_gateway = (
+        Path(__file__).resolve().parent.parent / "deploy/chart/fastly-log-analytics/templates/public-gateway.yaml"
+    )
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0] if __doc__ else None)
     parser.add_argument(
         "--caddyfile",
         type=Path,
-        default=Path(__file__).resolve().parent.parent / "Caddyfile",
+        default=default_caddyfile,
         help="Path to the Caddyfile (defaults to repo-root Caddyfile).",
+    )
+    parser.add_argument(
+        "--gateway-template",
+        type=Path,
+        default=None,
+        help="Optional path to Helm public-gateway.yaml (defaults to chart template when --caddyfile is default).",
     )
     parser.add_argument(
         "--dry-run",
@@ -137,32 +169,41 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--check",
         action="store_true",
-        help="Exit 1 if the file would change. For CI use.",
+        help="Exit 1 if any target file would change. For CI use.",
     )
     args = parser.parse_args(argv)
 
     caddyfile_path: Path = args.caddyfile
-    original = caddyfile_path.read_text()
+    gateway_path: Path | None = args.gateway_template
+    if gateway_path is None and caddyfile_path == default_caddyfile and default_gateway.is_file():
+        gateway_path = default_gateway
 
-    cidrs = fetch_fastly_cidrs()
-    updated = rewrite_caddyfile(original, cidrs)
+    v4_cidrs, v6_cidrs = fetch_fastly_cidr_lists()
+    targets: list[tuple[Path, str, str]] = []
+    caddy_original = caddyfile_path.read_text()
+    targets.append((caddyfile_path, caddy_original, rewrite_caddyfile(caddy_original, v4_cidrs)))
+    if gateway_path is not None:
+        gw_original = gateway_path.read_text()
+        targets.append((gateway_path, gw_original, rewrite_public_gateway_yaml(gw_original, v4_cidrs, v6_cidrs)))
 
-    if updated == original:
-        print(f"No changes — Caddyfile already lists {len(cidrs)} current Fastly v4 CIDRs.")
+    changed = [(p, old, new) for p, old, new in targets if new != old]
+    if not changed:
+        print(f"No changes — edge lists already match {len(v4_cidrs)} Fastly v4 CIDRs.")
         return 0
 
-    diff = _diff(original, updated, str(caddyfile_path))
+    diff = "".join(_diff(old, new, str(p)) for p, old, new in changed)
     if args.dry_run:
         print(diff)
         return 0
 
     if args.check:
         print(diff)
-        print("Caddyfile is stale — run without --check to refresh.", file=sys.stderr)
+        print("Fastly edge CIDR config is stale — run without --check to refresh.", file=sys.stderr)
         return 1
 
-    caddyfile_path.write_text(updated)
-    print(f"Refreshed Caddyfile with {len(cidrs)} Fastly v4 CIDRs.")
+    for path, _, updated in changed:
+        path.write_text(updated)
+    print(f"Refreshed {', '.join(str(p) for p, _, _ in changed)} with {len(v4_cidrs)} Fastly v4 CIDRs.")
     return 0
 
 

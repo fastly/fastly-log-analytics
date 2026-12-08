@@ -37,9 +37,9 @@ from env vars or config, never hard-coded infra.
 | `clickhouse_replay.py` | Replays quarantined or archived batches into High-Scale ClickHouse tables. |
 
 `restore_from_fos.py` is non-interactive by default and accepts credentials only
-through the environment. Set `FASTLY_API_KEY`, or set both
+through the environment. Set `FASTLY_API_KEY` (required), and optionally also
 `FOS_ACCESS_KEY_ID` (alias: `FOS_ACCESS_KEY`) and `FOS_SECRET_ACCESS_KEY`
-(alias: `FOS_SECRET_KEY`), then pass only non-secret restore options:
+(alias: `FOS_SECRET_KEY`) when overriding bucket credentials, then pass only non-secret restore options:
 
 ```bash
 uv run python scripts/restore_from_fos.py \

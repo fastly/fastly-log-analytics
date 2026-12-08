@@ -640,7 +640,7 @@ impl<'a, S: StateStore> AuthService<'a, S> {
             .map(|(user, usage, _)| (user, usage))
     }
 
-    fn authenticate_full(
+    pub fn authenticate_full(
         &self,
         cookie: &str,
         now: u64,

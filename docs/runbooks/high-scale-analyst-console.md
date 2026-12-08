@@ -92,7 +92,7 @@ configs:
           <quota>default</quota>
           <grants>
             <query>GRANT ACCESS MANAGEMENT ON *.* WITH GRANT OPTION</query>
-            <query>GRANT SELECT, CREATE VIEW, DROP VIEW ON fastly_log_analytics.* WITH GRANT OPTION</query>
+            <query>GRANT SELECT, CREATE VIEW, DROP VIEW ON fla.* WITH GRANT OPTION</query>
           </grants>
         </fla_provisioner>
       </users>

@@ -218,6 +218,15 @@ services:
       - CLICKHOUSE_PASSWORD=${CLICKHOUSE_PASSWORD:?CLICKHOUSE_PASSWORD is required}
       - CLICKHOUSE_DATABASE=${CLICKHOUSE_DATABASE:-fla}
       - CLICKHOUSE_SECURE=${CLICKHOUSE_SECURE:-false}
+      - OTEL_EXPORTER=${OTEL_EXPORTER:-none}
+      - OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=${OTEL_EXPORTER_OTLP_METRICS_ENDPOINT:-}
+      - OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=${OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:-}
+    healthcheck:
+      test: ["CMD-SHELL", "grep -q backend.high_scale.worker /proc/[0-9]*/cmdline"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
     depends_on:
       - postgres
       - clickhouse

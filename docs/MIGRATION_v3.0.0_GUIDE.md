@@ -36,7 +36,7 @@ Use the Teardown action in the admin UI or the CLI (`uv run python -m backend.pr
 ### 4. Note what does not carry forward
 
 - **The analyst "independent instance" (Path A) is removed in v3.** Use live shared-instance access (remote sharing) instead. See [ADR-21](adr/21-high-scale-serving-architecture.md) and [ADR-22](adr/22-postgres-only-metadata.md).
-- **SQLite metadata and file-backed local engines are retired from the High-Scale edition.** High-Scale uses PostgreSQL 16 (`METADATA_DSN`) and ClickHouse (`CLICKHOUSE_URL`); the Cloud edition uses Fastly Stores, FOS, and browser analytics.
+- **SQLite metadata and file-backed local engines are retired from the High-Scale edition.** High-Scale uses PostgreSQL 16 (`METADATA_DSN`) and ClickHouse (`CLICKHOUSE_HOST`/`PORT`/`DATABASE`/`USER`/`PASSWORD`/`SECURE`); the Cloud edition uses Fastly Stores, FOS, and browser analytics.
 
 ---
 
@@ -90,4 +90,4 @@ See [the chart README](../deploy/chart/fastly-log-analytics/README.md) for the H
 ## What changed that you may notice
 
 - **A cron job was renamed**: `sync_{id}` → `log_discovery_{id}`. Cron history starts empty on a fresh install.
-- **Committed data lives in FOS Archive Parquet and ClickHouse.** Canonical archive batches are stored under `s3://{bucket}/{prefix}/archive/` with ClickHouse (`request_facts`, `rum_vitals`, `rum_errors`) as the analytical serving store. FOS no longer holds an Iceberg table.
+- **Committed data lives in FOS Archive Parquet and ClickHouse.** Canonical archive batches are stored under `s3://{bucket}/high-scale/archive/` (`HIGH_SCALE_ARCHIVE_PREFIX`) with ClickHouse (`request_facts`, `rum_vitals_facts`, `rum_error_facts`) as the analytical serving store. FOS no longer holds an Iceberg table.

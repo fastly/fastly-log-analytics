@@ -127,7 +127,10 @@ fn collect_batch_hashes(
 }
 
 fn is_bloom_indexed_column(name: &str) -> bool {
-    matches!(name, "ip" | "fastly_req_id" | "req_id" | "ja4" | "url")
+    matches!(
+        name,
+        "ip" | "fastly_req_id" | "req_id" | "rid" | "ja4" | "url"
+    )
 }
 
 pub fn extract_bf_hashes_from_batches(

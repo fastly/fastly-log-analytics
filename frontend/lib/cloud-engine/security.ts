@@ -28,7 +28,9 @@ import {
 import { POP_COORDINATES, haversineKm } from "./origin";
 import { buildBaseWhere, formatAsnLabel, type FilterSpec } from "./performance";
 import type { components, Expect } from "@/types/api";
-import { readJsonObjectBody, roundTo, toNum } from "./engine-utils";
+import { useSessionRoleStore } from "@/stores/filterStore";
+import { productRoleMasksPii } from "@/types/product-role";
+import { roundTo, toNum } from "./engine-utils";
 import { loadAsnNames } from "./asn-names";
 import { extractFilterFieldNames } from "./query-params";
 import {
@@ -129,6 +131,7 @@ export interface SecurityAggregatesRequest {
   custom_filters?: FilterSpec | null;
   sections?: SecuritySectionName[] | null;
   mask_ips?: boolean;
+  signal?: AbortSignal;
 }
 
 export interface SecurityFingerprintItem {
@@ -255,7 +258,7 @@ export interface SecurityEngineClient {
     name: string,
     opts: { startTime: string; endTime: string; serviceId: string },
   ) => Promise<Record<string, unknown>[] | null>;
-  query: (sql: string, params?: unknown[]) => Promise<Record<string, unknown>[]>;
+  query: (sql: string, params?: unknown[], signal?: AbortSignal) => Promise<Record<string, unknown>[]>;
 }
 
 let customSecurityClient: SecurityEngineClient | null = null;
@@ -268,8 +271,8 @@ export async function getSecurityEngineClient(context?: DuckDBReadContext): Prom
   if (customSecurityClient) return customSecurityClient;
   const engine = (context ?? getDuckDBEngine().readContext()) as unknown as {
     getPresentColumns: () => Promise<ReadonlySet<string>>;
-    querySql?: (sql: string) => Promise<Record<string, unknown>[]>;
-    executeSql?: (sql: string) => Promise<Record<string, unknown>[]>;
+    querySql?: (sql: string, params?: unknown[], signal?: AbortSignal) => Promise<Record<string, unknown>[]>;
+    executeSql?: (sql: string, params?: unknown[], signal?: AbortSignal) => Promise<Record<string, unknown>[]>;
     queryRollup?: (
       name: string,
       opts: { startTime: string; endTime: string; serviceId: string },
@@ -280,10 +283,10 @@ export async function getSecurityEngineClient(context?: DuckDBReadContext): Prom
       return engine.getPresentColumns();
     },
     tryRollup: engine.queryRollup ? (name, opts) => engine.queryRollup!(name, opts) : undefined,
-    async query(sql: string): Promise<Record<string, unknown>[]> {
+    async query(sql: string, params?: unknown[], signal?: AbortSignal): Promise<Record<string, unknown>[]> {
       const rewritten = sql.replace(/\bFROM\s+logs\b/gi, "FROM requests");
-      if (typeof engine.querySql === "function") return engine.querySql(rewritten);
-      if (typeof engine.executeSql === "function") return engine.executeSql(rewritten);
+      if (typeof engine.querySql === "function") return engine.querySql(rewritten, params, signal);
+      if (typeof engine.executeSql === "function") return engine.executeSql(rewritten, params, signal);
       return [];
     },
   };
@@ -1180,7 +1183,7 @@ async function runCoalescedSecurityDists(
     GROUP BY GROUPING SETS (${groupingSets.join(", ")})
   `.trim();
 
-  const rows = await client.query(sql, params);
+  const rows = await client.query(sql, params, req.signal);
   const reqRows: Array<{ bucket: string; count: number; minVal: number }> = [];
   const connRows: Array<{ bucket: string; count: number; minVal: number }> = [];
   const ipv6Rows: SecurityIpv6Point[] = [];
@@ -1288,7 +1291,7 @@ export async function executeSecurityAggregates(
           ipCol,
           availableColumns,
         });
-        const rows = await client.query(sql, sqlParams);
+        const rows = await client.query(sql, sqlParams, req.signal);
         (response as Record<string, unknown>)[spec.section] = shapeDimensionBreakdownRows(spec, rows);
       })(),
     );
@@ -1298,7 +1301,7 @@ export async function executeSecurityAggregates(
     tasks.push(
       (async () => {
         const { sql, params } = buildSecurityFingerprintCoverageSql(req, availableColumns);
-        const rows = await client.query(sql, params);
+        const rows = await client.query(sql, params, req.signal);
         const total = toNum(rows[0]?.total_rows, 0);
         const pop = toNum(rows[0]?.populated, 0);
         response.fingerprint_coverage = {
@@ -1312,7 +1315,7 @@ export async function executeSecurityAggregates(
     tasks.push(
       (async () => {
         const { sql, params } = buildSecurityReqSizeDistSql(req, availableColumns);
-        const rows = await client.query(sql, params);
+        const rows = await client.query(sql, params, req.signal);
         response.req_size_dist = rows.map((r) => ({
           bucket: String(r.bucket ?? ""),
           count: Math.trunc(toNum(r.count)),
@@ -1325,7 +1328,7 @@ export async function executeSecurityAggregates(
     tasks.push(
       (async () => {
         const { sql, params } = buildSecurityTopIpsHeaderSql(req, availableColumns);
-        const rows = await client.query(sql, params);
+        const rows = await client.query(sql, params, req.signal);
         response.top_ips_header = rows.map((r) => ({
           ip: maskIpValue(String(r.ip ?? ""), maskIps),
           max_header: Math.trunc(toNum(r.max_header)),
@@ -1338,7 +1341,7 @@ export async function executeSecurityAggregates(
     tasks.push(
       (async () => {
         const { sql, params } = buildSecurityConnReuseDistSql(req, availableColumns);
-        const rows = await client.query(sql, params);
+        const rows = await client.query(sql, params, req.signal);
         response.conn_reuse_dist = rows.map((r) => ({
           bucket: String(r.bucket ?? ""),
           count: Math.trunc(toNum(r.count)),
@@ -1351,7 +1354,7 @@ export async function executeSecurityAggregates(
     tasks.push(
       (async () => {
         const { sql, params } = buildSecurityIpv6AdoptionSql(req, availableColumns);
-        const rows = await client.query(sql, params);
+        const rows = await client.query(sql, params, req.signal);
         response.ipv6_adoption = rows.map((r) => ({
           time: toIsoTimestamp(r.bucket_ts ?? r.time),
           pct: roundTo(toNum(r.pct), 2),
@@ -1364,7 +1367,7 @@ export async function executeSecurityAggregates(
     tasks.push(
       (async () => {
         const { sql, params } = buildSecurityProxyDistSql(req, availableColumns);
-        const rows = await client.query(sql, params);
+        const rows = await client.query(sql, params, req.signal);
         const merged = new Map<string, number>();
         for (const r of rows) {
           const decoded = decodeProxyType(String(r.type ?? r.proxy_type ?? ""));
@@ -1381,7 +1384,7 @@ export async function executeSecurityAggregates(
     tasks.push(
       (async () => {
         const { sql, params } = buildSecurityVerifiedBotsTsSql(req, availableColumns);
-        const rows = await client.query(sql, params);
+        const rows = await client.query(sql, params, req.signal);
         response.verified_bots_ts = rows.map((r) => ({
           time: toIsoTimestamp(r.bucket_ts ?? r.time),
           bot_type: String(r.bot_type ?? ""),
@@ -1409,13 +1412,13 @@ export async function executeSecurityAggregates(
         (async () => {
           const top = buildSecurityTopUserAgentsSql(req, availableColumns, WELLKNOWN_UA_CANDIDATES);
           const all = await getBots();
-          const botUas = (await client.query(top.sql, top.params))
+          const botUas = (await client.query(top.sql, top.params, req.signal))
             .map((r) => String(r.ua ?? ""))
             .filter((ua) => matchWellKnownBots(all, ua).length > 0)
             .slice(0, WELLKNOWN_UA_MATCHES);
           if (botUas.length === 0) return;
           const { sql, params } = buildSecurityWellKnownBotPairsSql(req, botUas, availableColumns);
-          const rows = await client.query(sql, params);
+          const rows = await client.query(sql, params, req.signal);
           response.wellknown_bots = await summarizeWellKnownBotRows(
             rows.map((r) => [String(r.ua ?? ""), String(r.ip ?? ""), Math.trunc(toNum(r.cnt))] as const),
             all,
@@ -1431,7 +1434,7 @@ export async function executeSecurityAggregates(
       tasks.push(
         (async () => {
           const { sql, params } = buildSecurityBotEfficiencySql(req, availableColumns);
-          const [rows, all] = await Promise.all([client.query(sql, params), getBots()]);
+          const [rows, all] = await Promise.all([client.query(sql, params, req.signal), getBots()]);
           const tagged: [string, string, number, number][] = [];
           const site = rows.find((r) => r.kind === "ua");
           if (site) tagged.push(["site", "", Math.trunc(toNum(site.site_cnt)), Math.trunc(toNum(site.site_resp_bytes))]);
@@ -1451,7 +1454,7 @@ export async function executeSecurityAggregates(
       tasks.push(
         (async () => {
           const { sql, params } = buildSecurityTopUserAgentsSql(req, availableColumns);
-          const [rows, all] = await Promise.all([client.query(sql, params), getBots()]);
+          const [rows, all] = await Promise.all([client.query(sql, params, req.signal), getBots()]);
           response.bots = classifyUserAgentCountsSync(
             rows.map((r) => [String(r.ua ?? ""), Math.trunc(toNum(r.cnt))] as const),
             10,
@@ -1466,7 +1469,7 @@ export async function executeSecurityAggregates(
     tasks.push(
       (async () => {
         const { sql, params } = buildSecurityProxiesAggSql(req, availableColumns);
-        const [rows] = await Promise.all([client.query(sql, params), loadAsnNames()]);
+        const [rows] = await Promise.all([client.query(sql, params, req.signal), loadAsnNames()]);
         if (rows.some((r) => typeof r.kind === "string")) {
           const proxiesAcc = createSecurityProxiesAcc();
           mergeSecurityProxiesRows(proxiesAcc, rows, maskIps);
@@ -1776,20 +1779,20 @@ export async function executeSecurityAggregatesChunked(
       const acc = chunkedBreakdowns.get(spec.section);
       if (!acc) continue;
       if (spec.requireAvailableColumn && !availableColumns.has(spec.field)) continue;
-      const rows = await client.query(buildChunkedBreakdownSql(spec, whereSql, ipCol), params);
+      const rows = await client.query(buildChunkedBreakdownSql(spec, whereSql, ipCol), params, req.signal);
       accumulateChunkedBreakdownRows(spec, acc, rows);
     }
 
     if (sections.has("fingerprint_coverage")) {
       const { sql, params: p } = buildSecurityFingerprintCoverageSql(chunkReq, availableColumns);
-      const rows = await client.query(sql, p);
+      const rows = await client.query(sql, p, req.signal);
       fpTotalRows += toNum(rows[0]?.total_rows, 0);
       fpPopulated += toNum(rows[0]?.populated, 0);
     }
 
     if (sections.has("req_size_dist")) {
       const { sql, params: p } = buildSecurityReqSizeDistSql(chunkReq, availableColumns);
-      const rows = await client.query(sql, p);
+      const rows = await client.query(sql, p, req.signal);
       for (const r of rows) {
         const b = String(r.bucket ?? "");
         const cur = reqDist.get(b);
@@ -1802,7 +1805,7 @@ export async function executeSecurityAggregatesChunked(
 
     if (sections.has("top_ips_header")) {
       const { sql, params: p } = buildSecurityTopIpsHeaderSql(chunkReq, availableColumns);
-      const rows = await client.query(sql, p);
+      const rows = await client.query(sql, p, req.signal);
       for (const r of rows) {
         const ip = String(r.ip ?? "");
         const maxH = Math.trunc(toNum(r.max_header));
@@ -1812,7 +1815,7 @@ export async function executeSecurityAggregatesChunked(
 
     if (sections.has("conn_reuse_dist")) {
       const { sql, params: p } = buildSecurityConnReuseDistSql(chunkReq, availableColumns);
-      const rows = await client.query(sql, p);
+      const rows = await client.query(sql, p, req.signal);
       for (const r of rows) {
         const b = String(r.bucket ?? "");
         const cur = connDist.get(b);
@@ -1832,6 +1835,7 @@ export async function executeSecurityAggregatesChunked(
           COUNT(*) AS total, COUNT(*) FILTER (WHERE ${ipv6Expr}) AS ipv6_cnt
          FROM logs WHERE (${whereSql}) GROUP BY 1`,
         params,
+        req.signal,
       );
       for (const r of rows) {
         const t = toIsoTimestamp(r.bucket_ts);
@@ -1844,7 +1848,7 @@ export async function executeSecurityAggregatesChunked(
 
     if (sections.has("proxy_dist")) {
       const { sql, params: p } = buildSecurityProxyDistSql(chunkReq, availableColumns);
-      const rows = await client.query(sql, p);
+      const rows = await client.query(sql, p, req.signal);
       for (const r of rows) {
         const decoded = decodeProxyType(String(r.type ?? r.proxy_type ?? ""));
         proxyDist.set(decoded, (proxyDist.get(decoded) ?? 0) + Math.trunc(toNum(r.count)));
@@ -1853,7 +1857,7 @@ export async function executeSecurityAggregatesChunked(
 
     if (sections.has("verified_bots_ts")) {
       const { sql, params: p } = buildSecurityVerifiedBotsTsSql(chunkReq, availableColumns);
-      const rows = await client.query(sql, p);
+      const rows = await client.query(sql, p, req.signal);
       for (const r of rows) {
         const time = toIsoTimestamp(r.bucket_ts ?? r.time);
         const bot_type = String(r.bot_type ?? "");
@@ -1867,13 +1871,13 @@ export async function executeSecurityAggregatesChunked(
     if (sections.has("wellknown_bots") && hasUa && hasIp) {
       const all = await botsPromise!;
       const top = buildSecurityTopUserAgentsSql(chunkReq, availableColumns, WELLKNOWN_UA_CANDIDATES);
-      const botUas = (await client.query(top.sql, top.params))
+      const botUas = (await client.query(top.sql, top.params, req.signal))
         .map((r) => String(r.ua ?? ""))
         .filter((ua) => matchWellKnownBots(all, ua).length > 0)
         .slice(0, WELLKNOWN_UA_MATCHES);
       if (botUas.length > 0) {
         const { sql, params: p } = buildSecurityWellKnownBotPairsSql(chunkReq, botUas, availableColumns);
-        const rows = await client.query(sql, p);
+        const rows = await client.query(sql, p, req.signal);
         for (const r of rows) {
           const ua = String(r.ua ?? "");
           const ip = String(r.ip ?? "");
@@ -1887,7 +1891,7 @@ export async function executeSecurityAggregatesChunked(
 
     if (sections.has("bot_efficiency") && hasUa) {
       const { sql, params: p } = buildSecurityBotEfficiencySql(chunkReq, availableColumns);
-      const rows = await client.query(sql, p);
+      const rows = await client.query(sql, p, req.signal);
       const site = rows.find((r) => r.kind === "ua");
       if (site) {
         botEffSiteCnt += Math.trunc(toNum(site.site_cnt));
@@ -1906,7 +1910,7 @@ export async function executeSecurityAggregatesChunked(
 
     if (sections.has("top_bots") && hasUa) {
       const { sql, params: p } = buildSecurityTopUserAgentsSql(chunkReq, availableColumns);
-      const rows = await client.query(sql, p);
+      const rows = await client.query(sql, p, req.signal);
       for (const r of rows) {
         const ua = String(r.ua ?? "");
         topUas.set(ua, (topUas.get(ua) ?? 0) + Math.trunc(toNum(r.cnt)));
@@ -1915,7 +1919,7 @@ export async function executeSecurityAggregatesChunked(
 
     if (sections.has("proxies")) {
       const { sql, params: p } = buildSecurityProxiesAggSql(chunkReq, availableColumns);
-      const rows = await client.query(sql, p);
+      const rows = await client.query(sql, p, req.signal);
       mergeSecurityProxiesRows(proxiesAcc, rows, maskIps);
     }
   });
@@ -2031,6 +2035,7 @@ export async function executeSecurityThreatIntelChunked(
         ${pTypeExpr} AS is_anonymized_proxy
        FROM logs WHERE (${whereSql}) AND ${fpExpr} IS NOT NULL GROUP BY tls_fingerprint`,
       params,
+      req.signal,
     );
     for (const r of rows) {
       const fp = String(r.tls_fingerprint ?? "");
@@ -2073,12 +2078,39 @@ export async function executeSecurityThreatIntel(
   const client = await getSecurityEngineClient(read);
   const availableColumns = await client.getAvailableColumns();
   const { sql, params } = buildSecurityThreatIntelSql(req, availableColumns);
-  const rows = await client.query(sql, params);
+  const rows = await client.query(sql, params, req.signal);
   return shapeSecurityThreatIntelRows(rows);
 }
 
+function roleMasksPiiFromStore(): boolean {
+  try {
+    return productRoleMasksPii(useSessionRoleStore.getState().role);
+  } catch {
+    return false;
+  }
+}
+
+async function readStrictSecurityJsonBody(req: Request): Promise<Record<string, unknown>> {
+  if (req.method !== "POST" || req.body === null) return {};
+  const cloned = req.clone();
+  let parsed: unknown;
+  try {
+    parsed = await cloned.json();
+  } catch (err) {
+    if (err instanceof SyntaxError) {
+      const raw = await req.clone().text().catch(() => "x");
+      if (!raw.trim()) return {};
+    }
+    throw err;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new SyntaxError("request body must be a JSON object");
+  }
+  return parsed as Record<string, unknown>;
+}
+
 async function parseSecurityRequest(req: Request, url: URL): Promise<SecurityAggregatesRequest> {
-  const body = await readJsonObjectBody(req);
+  const body = await readStrictSecurityJsonBody(req);
   let filters = (body.filters as FilterSpec | undefined) ?? null;
   if (!filters) {
     const rawFilters = url.searchParams.get("filters");
@@ -2106,17 +2138,26 @@ async function parseSecurityRequest(req: Request, url: URL): Promise<SecurityAgg
     custom_filters: (body.custom_filters as FilterSpec | undefined) ?? null,
     sections: Array.isArray(body.sections) ? (body.sections as SecuritySectionName[]) : null,
     mask_ips: securityMaskIps(req, url, body),
+    signal: req.signal,
   };
 }
 
-/** Whether a /security read explicitly requests client-IP masking. */
+/** Whether a /security read requires or requests client-IP masking. */
 export function securityMaskIps(req: Request, url: URL, body: Record<string, unknown>): boolean {
   const maskParam = url.searchParams.get("mask_ips");
   return Boolean(
     body.mask_ips ||
       maskParam === "1" ||
       maskParam === "true" ||
-      req.headers.get("x-mask-ips") === "1",
+      req.headers.get("x-mask-ips") === "1" ||
+      roleMasksPiiFromStore(),
+  );
+}
+
+function badSecurityJsonResponse(err: SyntaxError): Response {
+  return Response.json(
+    { detail: { error: "bad_request", message: err.message } },
+    { status: 400 },
   );
 }
 
@@ -2130,13 +2171,25 @@ export async function handleSecurityRequestChunked(
   const pathname = (path ?? parsedUrl.pathname).replace(/\/+$/, "");
 
   if (pathname === "/api/security/aggregates" || pathname === "/api/security/bundle") {
-    const secReq = await parseSecurityRequest(req, parsedUrl);
+    let secReq: SecurityAggregatesRequest;
+    try {
+      secReq = await parseSecurityRequest(req, parsedUrl);
+    } catch (err) {
+      if (err instanceof SyntaxError) return badSecurityJsonResponse(err);
+      throw err;
+    }
     const data = await executeSecurityAggregatesChunked(secReq, streamChunks);
     return Response.json(data, { status: 200 });
   }
 
   if (pathname === "/api/security/threat-intel") {
-    const secReq = await parseSecurityRequest(req, parsedUrl);
+    let secReq: SecurityAggregatesRequest;
+    try {
+      secReq = await parseSecurityRequest(req, parsedUrl);
+    } catch (err) {
+      if (err instanceof SyntaxError) return badSecurityJsonResponse(err);
+      throw err;
+    }
     const data = await executeSecurityThreatIntelChunked(secReq, streamChunks);
     return Response.json(data, { status: 200 });
   }
@@ -2156,7 +2209,13 @@ export async function handleSecurityRequestChunked(
         { status: 400 },
       );
     }
-    const secReq = await parseSecurityRequest(req, parsedUrl);
+    let secReq: SecurityAggregatesRequest;
+    try {
+      secReq = await parseSecurityRequest(req, parsedUrl);
+    } catch (err) {
+      if (err instanceof SyntaxError) return badSecurityJsonResponse(err);
+      throw err;
+    }
     secReq.sections = ["proxies"];
     const data = await executeSecurityAggregatesChunked(secReq, streamChunks);
     const exported = formatProxiesExportPayload(data.active_clients ?? [], { threshold, format });
@@ -2188,13 +2247,25 @@ export async function handleSecurityRequest(
   }
 
   if (pathname === "/api/security/aggregates" || pathname === "/api/security/bundle") {
-    const secReq = await parseSecurityRequest(req, parsedUrl);
+    let secReq: SecurityAggregatesRequest;
+    try {
+      secReq = await parseSecurityRequest(req, parsedUrl);
+    } catch (err) {
+      if (err instanceof SyntaxError) return badSecurityJsonResponse(err);
+      throw err;
+    }
     const data = await executeSecurityAggregates(secReq, context);
     return Response.json(data, { status: 200 });
   }
 
   if (pathname === "/api/security/threat-intel") {
-    const secReq = await parseSecurityRequest(req, parsedUrl);
+    let secReq: SecurityAggregatesRequest;
+    try {
+      secReq = await parseSecurityRequest(req, parsedUrl);
+    } catch (err) {
+      if (err instanceof SyntaxError) return badSecurityJsonResponse(err);
+      throw err;
+    }
     const data = await executeSecurityThreatIntel(secReq, context);
     return Response.json(data, { status: 200 });
   }
@@ -2214,7 +2285,13 @@ export async function handleSecurityRequest(
         { status: 400 },
       );
     }
-    const secReq = await parseSecurityRequest(req, parsedUrl);
+    let secReq: SecurityAggregatesRequest;
+    try {
+      secReq = await parseSecurityRequest(req, parsedUrl);
+    } catch (err) {
+      if (err instanceof SyntaxError) return badSecurityJsonResponse(err);
+      throw err;
+    }
     secReq.sections = ["proxies"];
     const data = await executeSecurityAggregates(secReq, context);
     const exported = formatProxiesExportPayload(data.active_clients ?? [], {

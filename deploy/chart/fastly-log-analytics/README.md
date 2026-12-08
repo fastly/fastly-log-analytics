@@ -60,7 +60,7 @@ install -d -m 0700 /secure/path/fla-secret-values
 #   METADATA_DSN
 #   CLICKHOUSE_PASSWORD
 #   HIGH_SCALE_CURSOR_SECRET
-# VALKEY_URL is required only when the selected backplane/KEDA setup uses it.
+# VALKEY_URL is required only when using the optional Redis/Valkey backplane (KEDA scales workers directly on METADATA_DSN).
 
 kubectl create secret generic fla-connections \
   --from-file=METADATA_DSN=/secure/path/fla-secret-values/METADATA_DSN \

@@ -701,8 +701,9 @@ def _main() -> int:
         try:
             from prometheus_client import start_http_server
 
-            logging.info("Starting Prometheus metrics server on port 8000")
-            start_http_server(8000)
+            metrics_host = os.getenv("HIGH_SCALE_METRICS_HOST", "127.0.0.1")
+            logging.info("Starting Prometheus metrics server on %s:8000", metrics_host)
+            start_http_server(8000, addr=metrics_host)
         except Exception as e:
             logging.warning(f"Failed to start prometheus_client: {e}")
     parser = ArgumentParser(description="Run the bounded high-scale source worker")

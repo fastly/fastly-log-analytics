@@ -26,6 +26,7 @@ spec:
         app.kubernetes.io/name: {{ include "fastly-log-analytics.name" . }}-redis-exporter
         app.kubernetes.io/instance: {{ .Release.Name }}
     spec:
+      automountServiceAccountToken: false
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
       containers:
@@ -76,6 +77,7 @@ spec:
         app.kubernetes.io/name: {{ include "fastly-log-analytics.name" . }}-postgres-exporter
         app.kubernetes.io/instance: {{ .Release.Name }}
     spec:
+      automountServiceAccountToken: false
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
       containers:
@@ -90,7 +92,14 @@ spec:
             {{- toYaml .Values.observability.resources | nindent 12 }}
           env:
             - name: DATA_SOURCE_NAME
+              {{- if .Values.observability.exporters.postgres.dataSourceName }}
               value: {{ .Values.observability.exporters.postgres.dataSourceName | quote }}
+              {{- else }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "fastly-log-analytics.secretName" . }}
+                  key: METADATA_DSN
+              {{- end }}
           ports:
             - name: http
               containerPort: 9187

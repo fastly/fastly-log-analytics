@@ -485,7 +485,7 @@ export async function queryRumResourceTimingsChunked(
   return finalizeRumResourceAcc(acc);
 }
 
-function redactRumAnalytics<
+export function redactRumAnalytics<
   T extends {
     worst_pages: Array<{ path: string }>;
     slowest_urls: Array<{ url?: unknown }>;
@@ -1043,12 +1043,22 @@ export function rumWaterfallColumns(maskIps = false): string[] {
     : [...RUM_WATERFALL_REQUEST_COLUMNS];
 }
 
+export class EdgeSidRestrictedError extends Error {
+  constructor() {
+    super("Forbidden by PII masking policy");
+    this.name = "EdgeSidRestrictedError";
+  }
+}
+
 export async function cloudRumWaterfall(
   params: RumQueryParams & { rid?: string; trace_id?: string; edge_sid?: string; url?: string; timestamp?: string },
 ) {
   const rid = typeof params.rid === "string" ? params.rid.trim() : "";
   const traceId = typeof params.trace_id === "string" ? params.trace_id.trim() : "";
   const edgeSid = typeof params.edge_sid === "string" ? params.edge_sid.trim() : "";
+  if (params.maskIps && edgeSid) {
+    throw new EdgeSidRestrictedError();
+  }
   const urlVal = typeof params.url === "string" ? params.url.trim() : "";
   if (!rid && !traceId && !edgeSid && !(urlVal && params.timestamp)) {
     return { found: false, waterfall: null };
@@ -1218,7 +1228,10 @@ export async function cloudRumWaterfall(
 
   const resolvedRid = rid || String(firstReq.rid ?? redactedVitals[0]?.req_id ?? "") || null;
   const resolvedTrace = traceId || String(firstReq.trace_id ?? redactedVitals[0]?.trace_id ?? "") || null;
-  const resolvedSid = edgeSid || String(firstReq.edge_sid ?? redactedVitals[0]?.edge_sid ?? "") || null;
+  const rawSid = firstReq.edge_sid ?? redactedVitals[0]?.edge_sid;
+  const resolvedSid = params.maskIps
+    ? (rawSid != null && rawSid !== "" ? "[redacted]" : null)
+    : (edgeSid || String(rawSid ?? "") || null);
 
   return {
     found: true,

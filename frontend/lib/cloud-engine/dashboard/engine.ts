@@ -2921,5 +2921,3 @@ function sendBeacon(source: FileSource, stats: FetchStats): void {
 }
 
 export const MAX_PAGES = 100;
-export const queryFieldValues = searchFieldValues;
-export const getFieldValues = searchFieldValues;

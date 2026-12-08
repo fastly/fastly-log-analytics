@@ -895,8 +895,8 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
         let result: Result<Response, AuthError> = (|| {
             let authenticated = request
                 .cookie("flp_session")
-                .and_then(|cookie| match auth.authenticate_session(&cookie, now) {
-                    Ok(pair) => Some(Ok(pair)),
+                .and_then(|cookie| match auth.authenticate_full(&cookie, now) {
+                    Ok(triple) => Some(Ok(triple)),
                     Err(AuthError::Unauthorized) => None,
                     Err(other) => Some(Err(other)),
                 })
@@ -904,17 +904,20 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
             self.timings
                 .borrow_mut()
                 .push(("auth", auth_started.elapsed()));
-            let auth_epoch = authenticated.as_ref().map_or(0, |(_, epoch)| *epoch);
-            let user = authenticated.map(|(user, _)| user);
+            let auth_epoch = authenticated.as_ref().map_or(0, |(_, _, epoch)| *epoch);
+            let auth_settings = authenticated
+                .as_ref()
+                .map(|(_, settings, _)| settings.clone());
+            let user = authenticated.map(|(user, _, _)| user);
             let debug_calls_allowed = if request.header("x-debug-responses") == Some("1") {
-                user.as_ref().is_some_and(|user| {
-                    self.state.load().ok().is_some_and(|record| {
+                user.as_ref()
+                    .zip(auth_settings.as_ref())
+                    .is_some_and(|(user, settings)| {
                         auth::settings::allows_debug_role(
-                            &record.state.usage_logging.api_call_debug_visibility,
+                            &settings.api_call_debug_visibility,
                             user.role,
                         )
                     })
-                })
             } else {
                 false
             };
@@ -1182,8 +1185,14 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                         }) {
                             Ok(mut upstream) => {
                                 upstream.head_only = request.method == "HEAD";
+                                let content_type =
+                                    if wanted("key").is_some_and(|key| key.ends_with(".bf")) {
+                                        "application/octet-stream"
+                                    } else {
+                                        "application/vnd.apache.parquet"
+                                    };
                                 Response::streamed(upstream)
-                                    .header("content-type", "application/vnd.apache.parquet")
+                                    .header("content-type", content_type)
                                     .header("cache-control", "private, max-age=31536000, immutable")
                                     .header("vary", "Cookie")
                             }

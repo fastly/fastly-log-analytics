@@ -53,12 +53,6 @@ _HIGH_SCALE_PRESETS: list[dict[str, str]] = [
     },
 ]
 
-from backend.core.catalog import SLO_MV_SCHEMA_COLUMNS as _SLO_MV_COLUMNS_TUPLE
-
-_SLO_MV_SCHEMA_COLUMNS: list[dict[str, str]] = [
-    {"name": name, "column": name, "type": col_type} for name, col_type in _SLO_MV_COLUMNS_TUPLE
-]
-
 
 def _get_presets(src: dict | None) -> list[dict]:
     if not src:

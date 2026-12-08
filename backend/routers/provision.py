@@ -790,6 +790,15 @@ def _validate_provision_vcl_inputs(cfg: dict[str, Any], *, strict_rum_path: bool
                         status_code=400,
                         detail=make_error("invalid_scoring_domain", "scoring.domain must be a valid hostname."),
                     )
+                from backend.utils.webhook_url import restricted_webhook_host
+
+                if restricted_webhook_host(dom_val):
+                    raise HTTPException(
+                        status_code=400,
+                        detail=make_error(
+                            "invalid_scoring_domain", "scoring.domain must not target a private or restricted host."
+                        ),
+                    )
                 if not resolved_scoring_domain:
                     resolved_scoring_domain = dom_val
     if scoring_enabled and not resolved_scoring_domain:

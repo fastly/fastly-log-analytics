@@ -3,6 +3,9 @@
 **Status:** Accepted
 **Decided by:** Engineering retrospective
 
+> [!NOTE]
+> v3 updates to §2.1–2.2: FOS access keys support token-only one-click rotation via `PATCH /api/services/{service_id}/credentials`, session-scoring AES key rotation lives in [`backend/routers/session_scoring/scoring_admin.py`](../../backend/routers/session_scoring/scoring_admin.py), share audit lives in PostgreSQL `remote_share_audit_logs`, and database metadata lives in PostgreSQL 16 ([ADR-22](22-postgres-only-metadata.md)).
+
 ## 1. Context & Motivation
 
 The project handles five categories of secret with five different lifecycles, only one of which has a documented rotation procedure:

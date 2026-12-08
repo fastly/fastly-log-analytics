@@ -896,6 +896,17 @@ async def _body_service_ids(request: Request) -> list[str]:
     for k, v in pairs:
         if k in ("service_id", "service") and isinstance(v, (str, int)) and not isinstance(v, bool) and str(v):
             out.append(str(v))
+    if request.url.path == "/api/mcp":
+        body = await _inspect_request_body(request)
+        params = body.get("params") if isinstance(body, dict) else None
+        if isinstance(params, dict):
+            arguments = params.get("arguments")
+            for candidate in (
+                params.get("service_id"),
+                arguments.get("service_id") if isinstance(arguments, dict) else None,
+            ):
+                if isinstance(candidate, (str, int)) and not isinstance(candidate, bool) and str(candidate):
+                    out.append(str(candidate))
     return out
 
 
@@ -1045,16 +1056,20 @@ async def _enforce_service_and_pii_scope(request: Request, session) -> JSONRespo
     caller_supplied = bool(raw_candidates)
     cdn_map = svcconfig.get_cdn_service_id_map() if raw_candidates else {}
     resolved_candidates = [cand if svcconfig.load_config(cand) else cdn_map.get(cand, cand) for cand in raw_candidates]
-    if not resolved_candidates:
-        fallback = svcconfig.get_active_service_id()
-        if fallback:
-            resolved_candidates.append(fallback)
     allowed_services = set(session.service_ids or [])
-    if not resolved_candidates:
-        return _error_json(403, "service_not_authorized", service="")
-    for eff in resolved_candidates:
-        if not eff or eff not in allowed_services:
-            return _error_json(403, "service_not_authorized", service=(eff or "") if caller_supplied else "")
+    if request.url.path == "/api/mcp" and not raw_candidates:
+        if not allowed_services:
+            return _error_json(403, "service_not_authorized", service="")
+    else:
+        if not resolved_candidates:
+            fallback = svcconfig.get_active_service_id()
+            if fallback:
+                resolved_candidates.append(fallback)
+        if not resolved_candidates:
+            return _error_json(403, "service_not_authorized", service="")
+        for eff in resolved_candidates:
+            if not eff or eff not in allowed_services:
+                return _error_json(403, "service_not_authorized", service=(eff or "") if caller_supplied else "")
     if mask_ips_for(session):
         from backend.repositories.utils.filters import normalize_filter_key
 

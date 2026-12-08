@@ -58,7 +58,7 @@ tests/fixtures/scoring/
 tests/perf/latest.json
 
 # Trained matrix.json carries real customer route names. Regenerable via
-# POST /api/session-scoring/retrain (backend.scoring.build_matrix).
+# POST /api/services/{service_id}/scoring/retrain (backend.scoring.build_matrix).
 compute/scorer/matrix.json
 
 # Per-tenant matrices pulled from FOS on every backend startup

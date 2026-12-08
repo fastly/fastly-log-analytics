@@ -22,6 +22,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import structlog
 from botocore.exceptions import ClientError
+from cachetools import LRUCache
 
 from backend import config
 from backend.core.catalog import get_materialized_catalog_cf_keys
@@ -180,10 +181,11 @@ class ClickHouseClient:
         self._state_lock = threading.Lock()
         self._closed = False
         self._active = 0
-        self._pub_fence_cache: dict[str, tuple[float, dict[str, tuple[str, ...]] | None]] = {}
+        self._pub_fence_cache: LRUCache[str, tuple[float, dict[str, tuple[str, ...]] | None]] = LRUCache(maxsize=256)
         self._pub_fence_refreshing: set[str] = set()
-        self._empty_stale_batches: set[tuple[str, str, str]] = set()
-        self._non_empty_stale_batches: set[tuple[str, str, str]] = set()
+        self._stale_batch_lock = threading.Lock()
+        self._empty_stale_batches: LRUCache[tuple[str, str, str], bool] = LRUCache(maxsize=4096)
+        self._non_empty_stale_batches: LRUCache[tuple[str, str, str], bool] = LRUCache(maxsize=4096)
         self._cf_materialized_cache: tuple[float, frozenset[str]] | None = None
         self._pub_fence_lock = threading.Lock()
         self._http = httpx.Client(
@@ -204,19 +206,17 @@ class ClickHouseClient:
 
     def _filter_empty_stale_batches(self, service_id: str, domain: str, stale_bids: list[str]) -> set[str]:
         valid_pairs: list[tuple[str, str]] = []
-        for bid in stale_bids:
-            if (service_id, domain, bid) in self._empty_stale_batches or (
-                service_id,
-                domain,
-                bid,
-            ) in self._non_empty_stale_batches:
-                continue
-            try:
-                normalized = str(UUID(bid))
-            except ValueError:
-                self._non_empty_stale_batches.add((service_id, domain, bid))
-                continue
-            valid_pairs.append((bid, normalized))
+        with self._stale_batch_lock:
+            for bid in stale_bids:
+                key = (service_id, domain, bid)
+                if key in self._empty_stale_batches or key in self._non_empty_stale_batches:
+                    continue
+                try:
+                    normalized = str(UUID(bid))
+                except ValueError:
+                    self._non_empty_stale_batches[key] = True
+                    continue
+                valid_pairs.append((bid, normalized))
         if valid_pairs and (tables := _DOMAIN_TABLES.get(domain)):
             try:
                 non_empty: set[str] = set()
@@ -244,14 +244,17 @@ class ClickHouseClient:
                         for r in rows or []:
                             if b := str(r.get("batch_id") or ""):
                                 non_empty.add(b)
-                for raw_bid, norm_bid in valid_pairs:
-                    if raw_bid not in non_empty and norm_bid not in non_empty:
-                        self._empty_stale_batches.add((service_id, domain, raw_bid))
-                    else:
-                        self._non_empty_stale_batches.add((service_id, domain, raw_bid))
+                with self._stale_batch_lock:
+                    for raw_bid, norm_bid in valid_pairs:
+                        key = (service_id, domain, raw_bid)
+                        if raw_bid not in non_empty and norm_bid not in non_empty:
+                            self._empty_stale_batches[key] = True
+                        else:
+                            self._non_empty_stale_batches[key] = True
             except Exception as exc:
                 structlog.get_logger(__name__).debug("clickhouse_empty_stale_batch_probe_failed", error=str(exc))
-        return {bid for bid in stale_bids if (service_id, domain, bid) in self._empty_stale_batches}
+        with self._stale_batch_lock:
+            return {bid for bid in stale_bids if (service_id, domain, bid) in self._empty_stale_batches}
 
     def _compute_pending_batches(self, service_id: str) -> dict[str, tuple[str, ...]] | None:
         try:
@@ -567,14 +570,15 @@ class ClickHouseClient:
         elif table in CLICKHOUSE_HIGH_SCALE_TABLES and "batch_id" in columns:
             b_idx = columns.index("batch_id")
             inserted_bids = {str(r[b_idx]) for r in rows}
-            with self._pub_fence_lock:
-                if self._empty_stale_batches:
-                    before = len(self._empty_stale_batches)
-                    self._empty_stale_batches = {
-                        item for item in self._empty_stale_batches if item[2] not in inserted_bids
-                    }
-                    if len(self._empty_stale_batches) != before:
-                        self._pub_fence_cache.clear()
+            removed_any = False
+            with self._stale_batch_lock:
+                stale_keys = [item for item in self._empty_stale_batches if item[2] in inserted_bids]
+                for item in stale_keys:
+                    self._empty_stale_batches.pop(item, None)
+                    removed_any = True
+            if removed_any:
+                with self._pub_fence_lock:
+                    self._pub_fence_cache.clear()
         self._request("insert", sql=sql, content=content, rows_written=len(rows))
 
     def delete_batch_rows(self, table: str, batch_id: str) -> None:

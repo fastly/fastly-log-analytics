@@ -1,14 +1,5 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Current UTC Unix timestamp in whole seconds.
-#[inline]
-pub fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
 /// Current UTC Unix timestamp in milliseconds.
 #[inline]
 pub fn now_ms() -> u64 {
@@ -38,14 +29,6 @@ pub fn fill_random(buf: &mut [u8]) -> Result<(), &'static str> {
     getrandom::getrandom(buf).map_err(|_| "rng_failed")
 }
 
-/// Returns a fixed-size array of cryptographic random bytes.
-#[inline]
-pub fn random_bytes<const N: usize>() -> Result<[u8; N], &'static str> {
-    let mut bytes = [0u8; N];
-    fill_random(&mut bytes)?;
-    Ok(bytes)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -54,12 +37,5 @@ mod tests {
     fn formats_rfc3339_timestamps() {
         assert_eq!(rfc3339(0), "1970-01-01T00:00:00Z");
         assert_eq!(rfc3339_from_secs(1_700_000_000), "2023-11-14T22:13:20Z");
-    }
-
-    #[test]
-    fn generates_random_bytes() {
-        let a: [u8; 32] = random_bytes().unwrap();
-        let b: [u8; 32] = random_bytes().unwrap();
-        assert_ne!(a, b);
     }
 }

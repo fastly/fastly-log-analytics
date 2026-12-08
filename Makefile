@@ -375,7 +375,7 @@ e2e-all:
 # CPU core exhaustion and memory swap thrashing.
 ci:
 	$(MAKE) gen-types
-	@$(MAKE) -j4 typecheck-frontend lint-frontend lint format-check typecheck import-contracts vcl-test scorer-test scorer-audit verify-deps secret-scan osv otel-guard urllib-guard dateparse-guard retry-guard coalesce-guard security-regression openapi-drift deploy-validate stray-file-gate
+	@$(MAKE) -j4 typecheck-frontend lint-frontend lint format-check typecheck import-contracts deps-check security-scan-bandit vcl-test scorer-test scorer-audit verify-deps secret-scan osv otel-guard urllib-guard dateparse-guard retry-guard coalesce-guard security-regression openapi-drift deploy-validate stray-file-gate
 	$(MAKE) test-ci
 	$(MAKE) test-frontend-ci
 	$(MAKE) cloud-ci

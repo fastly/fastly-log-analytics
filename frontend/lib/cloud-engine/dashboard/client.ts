@@ -562,6 +562,17 @@ async function executeIdentityTransition(
   if (failed) {
     throw failed.reason;
   }
+  if (target.kind === "clear") {
+    try {
+      const [{ useServiceStore, useSessionRoleStore }, { setActiveServiceCookie }] =
+        await Promise.all([import("@/stores/filterStore"), import("@/lib/utils")]);
+      useSessionRoleStore.getState().setRole("analyst_masked");
+      useServiceStore.setState({ activeServiceId: null, services: [], isInitialized: false });
+      useServiceStore.persist.clearStorage();
+      setActiveServiceCookie(null);
+    } catch {
+    }
+  }
   appliedTabIdentity = target.kind === "clear" ? null : target.identity;
   if (target.kind === "set" && target.syncStorage && target.identity !== null
     && dashboardCacheIdentity() === target.identity) {
@@ -846,6 +857,4 @@ export function searchFieldValuesInWorker(
   });
 }
 
-export const queryFieldValues = searchFieldValues;
-export const getFieldValues = searchFieldValues;
 export { clearRequestLogCaches, getStoreStats } from "./sources";

@@ -15,7 +15,7 @@ language = "rust"
 # block multi-tenant rollout.
 
 [scripts]
-build = "cargo build --bin session-scorer --release --target wasm32-wasip1 --color always"
+build = "cargo build --locked --bin session-scorer --release --target wasm32-wasip1 --color always && mkdir -p bin && cp \"${CARGO_TARGET_DIR:-../target}/wasm32-wasip1/release/session-scorer.wasm\" bin/main.wasm"
 # After the Wasm is produced (bin/main.wasm) but before packaging, run binaryen's
 # wasm-opt to shrink the module by ~14% on top of the cargo `lto`/`strip` pass.
 # A smaller artifact compiles faster at deploy and is cheaper to load per pop.

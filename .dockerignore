@@ -13,9 +13,15 @@ frontend/.next-e2e/
 frontend/out/
 frontend/public/maplibre-gl-worker.mjs
 frontend/public/maplibre-gl-shared.mjs
+frontend/public/duckdb/
 .env
 .DS_Store
 .claude/
+.worktrees/
+graft/
+scratch/
+.benchmarks/
+artifacts/
 
 # Test / lint caches
 **/.pytest_cache/
@@ -31,10 +37,16 @@ frontend/__tests__/
 frontend/e2e/
 frontend/playwright-report/
 frontend/test-results/
+test-results/
 frontend/coverage/
 frontend/vitest.config.*
 frontend/vitest.setup.ts
 frontend/playwright.config.*
+target/
+compute/target/
+compute/cloud/target/
+compute/cloud/bin/
+compute/cloud/pkg/
 compute/scorer/target/
 compute/scorer/bin/
 compute/scorer/pkg/

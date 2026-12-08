@@ -73,7 +73,7 @@ Each entry: symptom → first thing to look at → next thing → resolution if 
 **Symptom:** browser sees panel queries take seconds where they normally take hundreds of ms; correlated with sync/commit cron firing.
 **Look at:** `app.thread_wait_ms` p95 on the dashboard endpoint. Pool-wait p95 > 50ms = pool saturation; > 200ms = red flag.
 **Then:** check `/api/admin/health-snapshot` for `in_flight_runs` overlap. Check `cron_progress.list_active_runs()` output.
-**Resolution:** ADR-06 (writer-driven view warming) — if cron isn't calling `warm_pool_for_service` after view-fingerprint mutations, dashboard readers eat the rebuild cost. Verify the `warm_pool_for_service` call landed in sync.py + commit.py.
+**Resolution:** ClickHouse serving removes the per-service DuckDB view-warming path; inspect `cron_runs` for ingestion backlog and query ClickHouse / PostgreSQL telemetry via `/api/admin/health-snapshot` and `/api/admin/queries`.
 
 #### B. Analyst dashboard 403 spam on admin endpoint
 **Symptom:** backend stdout shows repeated `GET /api/<some-admin-endpoint> HTTP/1.1 403 Forbidden` from non-loopback IPs.

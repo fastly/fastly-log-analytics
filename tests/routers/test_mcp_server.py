@@ -391,3 +391,91 @@ def test_mcp_rum_request_pivot_enforces_analyst_window_and_session_mask_ips(monk
     assert res_sid.error is not None
     assert res_sid.error.code == -32602
     assert calls == []
+
+
+@pytest.mark.security_regression
+def test_mcp_through_remote_access_middleware_allows_non_default_service_and_blocks_unauthorized(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from backend.routers.mcp import router as mcp_router
+    from backend.utils.remote_access import ANALYST_SESSION_COOKIE, RemoteAccessMiddleware
+
+    session = SimpleNamespace(
+        session_id="sess-mcp-1",
+        invite_id="inv-mcp-1",
+        role="analyst_masked",
+        pii_policy={"mask_ips": True},
+        service_ids=["svc-2"],
+        tos_pending=False,
+        fingerprint_signature="fp-1",
+        ip_address="testclient",
+        email="alex@example.com",
+        name="Alex",
+    )
+
+    mgr_stub = SimpleNamespace(
+        is_sharing_active=lambda: True,
+        validate_session=lambda sid: session if sid == "sess-mcp-1" else None,
+        touch_session=lambda *_a, **_kw: None,
+        boot_session=lambda *_a, **_kw: None,
+    )
+    monkeypatch.setattr("backend.utils.remote_access.is_request_remote", lambda _req: True)
+    monkeypatch.setattr("backend.utils.remote_access._remote_host_allowed", lambda _host, _req=None: True)
+    monkeypatch.setattr("backend.utils.remote_access._origin_allowed", lambda _origin: True)
+    monkeypatch.setattr("backend.utils.remote_access.compute_fingerprint", lambda _hdrs: "fp-1")
+    monkeypatch.setattr("backend.utils.remote_access.get_tunnel_manager", lambda: mgr_stub)
+    monkeypatch.setattr(
+        "backend.utils.remote_access.share_db.get_remote_invite",
+        lambda _iid: {"id": "inv-mcp-1", "service_ids": ["svc-2"], "ip_whitelist": None},
+    )
+    monkeypatch.setattr("backend.config.get_active_service_id", lambda: "svc-1")
+    monkeypatch.setattr(
+        "backend.config.load_config", lambda sid: {"service_id": sid} if sid in ("svc-1", "svc-2") else None
+    )
+    monkeypatch.setattr("backend.config.get_cdn_service_id_map", lambda: {})
+    monkeypatch.setattr("backend.config.list_service_ids", lambda: ["svc-1", "svc-2"])
+    monkeypatch.setattr(
+        "backend.high_scale.insights.insights_endpoint", lambda *_a, **_kw: {"insights": [], "pending": False}
+    )
+    monkeypatch.setattr(
+        "backend.high_scale.ingest_controller.get_high_scale_service_registry",
+        lambda: SimpleNamespace(resolve=lambda sid: SimpleNamespace(service_id=sid, client=MagicMock())),
+    )
+
+    app = FastAPI()
+    app.add_middleware(RemoteAccessMiddleware)
+    app.include_router(mcp_router)
+
+    with TestClient(app) as client:
+        client.cookies.set(ANALYST_SESSION_COOKIE, "sess-mcp-1")
+
+        for method, extra in (("initialize", {}), ("tools/list", {})):
+            r = client.post("/api/mcp", json={"jsonrpc": "2.0", "method": method, "params": extra, "id": 1})
+            assert r.status_code == 200, r.text
+            assert r.json().get("error") is None
+
+        r_ok = client.post(
+            "/api/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "method": "tools/call",
+                "params": {"name": "fla_insights_list", "arguments": {"service_id": "svc-2"}},
+                "id": 3,
+            },
+        )
+        assert r_ok.status_code == 200
+        assert r_ok.json().get("error") is None
+
+        r_bad = client.post(
+            "/api/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "method": "tools/call",
+                "params": {"name": "fla_insights_list", "arguments": {"service_id": "svc-1"}},
+                "id": 4,
+            },
+        )
+        assert r_bad.status_code == 403

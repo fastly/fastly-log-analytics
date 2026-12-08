@@ -145,4 +145,4 @@ async def patterns_endpoint(
     req.clamp_end = clamp_end
     high_scale_service = require_high_scale(ctx)
     async with _get_insights_sem(ctx.service_id):
-        return await asyncio.to_thread(get_patterns, high_scale_service, req, mask_ips)
+        return await asyncio.to_thread(get_patterns, high_scale_service, req, mask_ips, clamp_start=clamp_start)

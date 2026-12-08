@@ -19,6 +19,7 @@ from backend.core.metadata.pg_pool import (
 )
 from backend.core.retry import retry_call
 from backend.utils.date_utils import iso_z, iso_z_now, parse_iso_utc
+from backend.utils.pii_masking import redact_error_text
 
 logger = logging.getLogger(__name__)
 
@@ -257,6 +258,8 @@ def log_cron_run(
     keys_json = json.dumps(parquet_keys or [])
     outcome_counters = _normalize_outcome_counters(outcome_counters) if outcome_counters is not None else None
     final_status = status
+    safe_error_message = redact_error_text(error_message) if error_message is not None else None
+    safe_summary = redact_error_text(summary) if summary is not None else None
     row_started_at = started_at
 
     def _write() -> None:
@@ -316,7 +319,7 @@ def log_cron_run(
                     (
                         duration_s,
                         final_status,
-                        error_message,
+                        safe_error_message,
                         files_downloaded,
                         files_deleted_fos,
                         final_rows_ingested,
@@ -324,7 +327,7 @@ def log_cron_run(
                         parquet_files_created,
                         keys_json,
                         json.dumps(persisted_counters or {}),
-                        summary,
+                        safe_summary,
                         log_output,
                         run_id,
                         service_id,
@@ -342,7 +345,7 @@ def log_cron_run(
                         started_at,
                         duration_s,
                         status,
-                        error_message,
+                        safe_error_message,
                         files_downloaded,
                         files_deleted_fos,
                         final_rows_ingested,
@@ -350,7 +353,7 @@ def log_cron_run(
                         parquet_files_created,
                         keys_json,
                         json.dumps(outcome_counters or {}),
-                        summary,
+                        safe_summary,
                         log_output,
                     ),
                 )
@@ -609,6 +612,9 @@ def finalize_cron_run_if_running(
         return False
     con = get_con(service_id)
 
+    safe_error_message = redact_error_text(error_message) if error_message is not None else None
+    safe_summary = redact_error_text(summary) if summary is not None else None
+
     def _write() -> bool:
         import time
 
@@ -621,7 +627,7 @@ def finalize_cron_run_if_running(
             "UPDATE cron_runs SET status = 'error', duration_s = ?, "
             "error_message = COALESCE(error_message, ?), summary = COALESCE(summary, ?) "
             "WHERE id = ? AND service_id = ? AND status = 'running'",
-            (max(duration_s, 0.0), error_message, summary, run_id, service_id),
+            (max(duration_s, 0.0), safe_error_message, safe_summary, run_id, service_id),
         )
         if cur.rowcount:
             con.execute(

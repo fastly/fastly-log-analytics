@@ -124,7 +124,6 @@ export function AppLayout({
   const hasActiveFilters = useFilterStore((state) => state.filters.length > 0 || state.edgeOnly)
   const bootstrapQuery = useBootstrap()
   const { data: bootstrapData, isSuccess, isLoading, isError, refetch: refetchBootstrap } = bootstrapQuery
-  useBootstrapSyncEffects(bootstrapQuery)
   const [isRawQueryMode, setIsRawQueryMode] = React.useState(false)
 
   const [sidebarCollapsed, setSidebarCollapsed] = React.useState(initialCollapsed)

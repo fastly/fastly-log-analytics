@@ -10,7 +10,7 @@ The repository uses a single, unified ClickHouse + PostgreSQL 16 + Fastly Object
 | Operation | Unified Architecture (`high_scale`) |
 |---|---|
 | Source discovery | PostgreSQL ingest ledger (`high_scale_source_cursors`, `high_scale_partition_cursors`) |
-| Durable event store | Verified FOS batch archive (`{prefix}/high-scale/archive/`) |
+| Durable event store | Verified FOS batch archive (`high-scale/archive/`, `HIGH_SCALE_ARCHIVE_PREFIX`) |
 | Serving store | ClickHouse (`request_facts`, `rum_vitals_facts`, `rum_error_facts`, `cmcd_projection_facts`, minute projections) |
 | Source deletion | Archive deletion controller (`HighScaleDeletionSweeper`, `HighScaleArchiveExpirer`) |
 | RUM ingest | Stateless worker RUM pipeline (`rum_vitals` + `rum_errors` sibling publication) |

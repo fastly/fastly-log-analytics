@@ -52,18 +52,6 @@ from backend.utils.sse import sse_response
 
 logger = logging.getLogger(__name__)
 
-_RUM_SETTING_KEYS = (
-    "capture_vitals",
-    "capture_performance",
-    "capture_errors",
-    "capture_events",
-    "capture_resources",
-    "sample_rate",
-    "error_sample_rate",
-    "resource_sample_rate",
-    "custom_condition",
-)
-
 rum_provisioning_router = APIRouter()
 
 
@@ -75,13 +63,6 @@ def _reload_rum_scheduler_and_cfg(service_id: str, action: str) -> dict[str, Any
     except Exception as se:
         logger.error(f"[rum] Failed to reload scheduler after {action}: {se}")
     return svcconfig.load_config(service_id) or {}
-
-
-def _normalize_sec(val: float | int | None) -> float | None:
-    """Convert a metric value to seconds rounded to 2 decimal places when > 20ms."""
-    if val is None:
-        return None
-    return round(val / 1000.0, 2) if val > 20 else round(val, 2)
 
 
 @rum_provisioning_router.post("/{service_id}/rum/enable", dependencies=[Depends(require_admin)])

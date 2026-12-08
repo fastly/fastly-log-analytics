@@ -251,11 +251,15 @@ class FeatureState:
         if not isinstance(self.scoring.domain, str):
             raise ValueError("scoring.domain must be a string")
         if self.scoring.domain:
+            from backend.utils.webhook_url import restricted_webhook_host
+
             validate_quoted_literal(self.scoring.domain, field="scoring.domain")
-            if ".." in self.scoring.domain or not re.fullmatch(
-                r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$", self.scoring.domain
+            if (
+                ".." in self.scoring.domain
+                or not re.fullmatch(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$", self.scoring.domain)
+                or restricted_webhook_host(self.scoring.domain)
             ):
-                raise ValueError(f"scoring.domain must be a valid hostname, got {self.scoring.domain!r}")
+                raise ValueError(f"scoring.domain must be a valid public hostname, got {self.scoring.domain!r}")
         if self.scoring.enabled and not self.scoring.domain:
             raise ValueError("scoring.enabled=True requires scoring.domain to be set")
         if self.scoring.enabled:

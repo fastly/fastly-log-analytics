@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import math
 import re
 from typing import Any
 from urllib.parse import parse_qsl, urlparse
 
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 
+from backend.core.share_db import scrub_ip_text
 from backend.high_scale._common import visible_fact_clauses
 from backend.high_scale.ingest_controller.service import HighScaleService
 from backend.high_scale.insights.evaluator import _use_materialized_cf, _window
@@ -20,6 +22,13 @@ class PatternsRequest(BaseModel):
     baseline_hours: float
     clamp_end: str | None = None
     filters: dict[str, Any] | None = None
+
+    @field_validator("window_size_hrs", "baseline_hours")
+    @classmethod
+    def _validate_finite_hours(cls, v: float) -> float:
+        if not math.isfinite(v) or v <= 0 or v > 8760:
+            raise ValueError("hours must be a finite number in (0, 8760]")
+        return v
 
 
 class PatternCluster(BaseModel):
@@ -146,10 +155,16 @@ def matches_template(tokens: list[str], template: list[str]) -> bool:
     return True
 
 
-def get_patterns(service: HighScaleService, req: PatternsRequest, mask_ips: bool = False) -> PatternsResponse:
+def get_patterns(
+    service: HighScaleService,
+    req: PatternsRequest,
+    mask_ips: bool = False,
+    *,
+    clamp_start: str | None = None,
+) -> PatternsResponse:
     window_hours = req.window_size_hrs
     baseline_hours = req.baseline_hours
-    baseline_start, window_start, now = _window(window_hours, baseline_hours, None, req.clamp_end)
+    baseline_start, window_start, now = _window(window_hours, baseline_hours, clamp_start, req.clamp_end)
 
     scope = " AND ".join(
         [
@@ -199,10 +214,14 @@ def get_patterns(service: HighScaleService, req: PatternsRequest, mask_ips: bool
     templates.sort(key=lambda t: (sum(1 for x in t if x == "<*>"), -len(t)))
 
     cluster_stats = {}
+    templates_by_len: dict[int, list[tuple[int, list[str]]]] = {}
     for i, t in enumerate(templates):
         tmpl_str = "/" + "/".join(t)
         if tmpl_str == "/":
             tmpl_str = "/"
+        if mask_ips:
+            tmpl_str = scrub_ip_text(tmpl_str)
+        templates_by_len.setdefault(len(t), []).append((i, t))
         cluster_stats[i] = {
             "template_tokens": t,
             "template": tmpl_str,
@@ -227,7 +246,7 @@ def get_patterns(service: HighScaleService, req: PatternsRequest, mask_ips: bool
         b_count = int(row["b_count"])
 
         match_idx = None
-        for i, t in enumerate(templates):
+        for i, t in templates_by_len.get(len(tokens), ()):
             if matches_template(tokens, t):
                 match_idx = i
                 break
@@ -249,7 +268,7 @@ def get_patterns(service: HighScaleService, req: PatternsRequest, mask_ips: bool
                 if len(c["sample_urls"]) < 5:
                     url = row["url"]
                     if mask_ips:
-                        url = IP_REGEX.sub("***", url)
+                        url = scrub_ip_text(url)
                     c["sample_urls"].append(url)
 
                 req_ids = row.get("sample_req_ids", [])

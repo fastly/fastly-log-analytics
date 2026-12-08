@@ -4,6 +4,9 @@
 **Decided by:** Engineering retrospective
 **Supersedes:** the implicit "CSR everywhere" pattern + the warm-up workarounds it forced
 
+> [!NOTE]
+> For High-Scale deployments, SSR runs in Node alongside Next.js as described below. Cloud Serverless builds use `STATIC_EXPORT=1` (`frontend/static-export-policy.json`) with client-side DuckDB-WASM execution in [`frontend/lib/cloud-engine/`](../../frontend/lib/cloud-engine/).
+
 ## Context
 
 The current frontend is essentially CSR-everywhere with Next.js routing. Symptoms of not having an RSC/CSR decision in writing:

@@ -668,7 +668,7 @@ export async function ensureCloudRange(
 
           const isCompact = file.key.includes("/compact=") || file.key.startsWith("compact=");
           let bfBitmask: Uint8Array | null = null;
-          const pointFilters = rowGroupFilters?.filter(f => f.mode === "include" && ["ip", "fastly_req_id", "req_id", "ja4", "url"].includes(f.field));
+          const pointFilters = rowGroupFilters?.filter(f => f.mode === "include" && ["ip", "fastly_req_id", "req_id", "rid", "ja4", "url"].includes(f.field));
           if (isCompact && pointFilters && pointFilters.length > 0 && file.key.includes("processed/") && file.key.endsWith(".parquet")) {
             try {
               const bfKey = file.key.replace("processed/", "processed/bloom/").replace(/\.parquet$/, ".bf");
@@ -699,6 +699,7 @@ export async function ensureCloudRange(
               }
               if (allMiss) {
                 skippedKeys.add(file.scopedKey);
+                probedCount += 1;
                 return;
               }
               bfBitmask = anyMatchRg;

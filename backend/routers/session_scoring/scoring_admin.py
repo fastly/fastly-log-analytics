@@ -322,8 +322,11 @@ def scoring_retrain(
     ch_client = hs.client if hs is not None and getattr(hs, "client", None) is not None else get_clickhouse_client()
     if ch_client is None:
         raise HTTPException(status_code=503, detail={"error": "ClickHouse client unavailable"})
+    from backend.high_scale._common import visible_publication_fence_sql
+
+    fence = visible_publication_fence_sql("request", client=ch_client, service_id=service_id)
     trace_rows = ch_client.execute(
-        """
+        f"""
         SELECT
             event_timestamp AS timestamp,
             client_ip AS ip,
@@ -336,10 +339,11 @@ def scoring_retrain(
             country,
             toInt32OrNull(nullIf(custom_fields['asn'], '')) AS asn
         FROM request_facts
-        WHERE service_id = {service_id:String}
-          AND publication_state = 'visible'
-          AND event_timestamp >= {start_time:DateTime64(3)}
+        WHERE service_id = {{service_id:String}}
+          AND {fence}
+          AND event_timestamp >= {{start_time:DateTime64(3)}}
         ORDER BY ip, ua, timestamp
+        LIMIT 250000
         """,
         {"service_id": service_id, "start_time": start},
     )

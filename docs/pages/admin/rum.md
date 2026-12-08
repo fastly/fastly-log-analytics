@@ -37,7 +37,7 @@ Routes in [`backend/routers/rum/provisioning.py`](../../../backend/routers/rum/p
 - `POST .../rum/settings` (`RumSettingsUpdateRequest`: the 5 `capture_*` booleans, 3 sample rates `0.01..1.0`, `custom_condition`, optional `faro_version`, `token`): updates config and reconciles VCL/bundle (`skipped` when unchanged on High-Scale; Cloud waits for job completion).
 - `GET .../rum/versions` (`RumVersionsResponse`: `available`, `current`, `latest`, `update_available`) and `POST .../rum/upgrade` (SSE, `version`, `token`): pin a different Faro SDK version; unknown versions are `400 unknown_faro_version`.
 
-**Ingest & Storage:** High-Scale drives RUM ingest via `rum_discovery` + stateless worker (`backend/high_scale/`) into ClickHouse (`rum_vitals`, `rum_errors`) with `ledger_rum_sweep` recovery ([docs/cron](../../cron/README.md)); Cloud Serverless converts `raw/rum/` via Compute `/_tick` [`rum_ingest`](../../cloud/crons/rum-ingest.md) (`client_vitals`, `client_errors` Parquet + `rum_summary_bundle`) read locally in DuckDB-WASM ([rum.md](../rum.md)).
+**Ingest & Storage:** High-Scale drives RUM ingest via `rum_discovery` + stateless worker (`backend/high_scale/`) into ClickHouse (`rum_vitals_facts`, `rum_error_facts`) with `ledger_rum_sweep` recovery ([docs/cron](../../cron/README.md)); Cloud Serverless converts `raw/rum/` via Compute `/_tick` [`rum_ingest`](../../cloud/crons/rum-ingest.md) (`client_vitals`, `client_errors` Parquet + `rum_summary_bundle`) read locally in DuckDB-WASM ([rum.md](../rum.md)).
 
 ## Widgets and data
 

@@ -3,7 +3,7 @@
 **Status:** Accepted (tenancy rules); storage references superseded by [ADR-21](21-high-scale-serving-architecture.md) and [ADR-22](22-postgres-only-metadata.md)
 
 > [!NOTE]
-> The Iceberg/PyIceberg and DuckDB references below describe the earlier design. Analytical storage is now ClickHouse + FOS batch archive ([ADR-21](21-high-scale-serving-architecture.md)) and metadata is PostgreSQL 16 ([ADR-22](22-postgres-only-metadata.md)).
+> The Iceberg/PyIceberg, `AnalyticsDeps`, and DuckDB pool references below describe the earlier design. Analytical storage is now ClickHouse + FOS batch archive ([ADR-21](21-high-scale-serving-architecture.md)), metadata is PostgreSQL 16 ([ADR-22](22-postgres-only-metadata.md)), and request-scoped tenancy is enforced in [`backend/core/request_context.py`](../../backend/core/request_context.py).
 **Decided by:** Engineering retrospective
 **Supersedes:** the "tenancy is whatever each route remembered to enforce" pattern
 

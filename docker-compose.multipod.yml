@@ -242,6 +242,12 @@ services:
     - CLICKHOUSE_PASSWORD=${CLICKHOUSE_PASSWORD:-fla_local_dev}
     - CLICKHOUSE_DATABASE=${CLICKHOUSE_DATABASE:-fla}
     - CLICKHOUSE_SECURE=${CLICKHOUSE_SECURE:-false}
+    healthcheck:
+      test: ["CMD-SHELL", "grep -q backend.high_scale.worker /proc/[0-9]*/cmdline"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
     networks:
     - app-network
     restart: unless-stopped

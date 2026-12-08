@@ -424,15 +424,25 @@ function syncBootstrapServiceStore(data: {
   }
 }
 
+const _cloudInvalidationSubscribers = new WeakSet<ReturnType<typeof useQueryClient>>()
+
 function useBootstrapQuery() {
   const queryClient = useQueryClient()
-  useEffect(() => subscribeCloudMetadataInvalidation(() => {
-    void queryClient.invalidateQueries({ queryKey: queryKeys.bootstrap() })
-    void queryClient.invalidateQueries({ queryKey: queryKeys.services() })
-    void queryClient.invalidateQueries({ queryKey: queryKeys.logFieldsCatalog() })
-    void queryClient.invalidateQueries({ queryKey: queryKeys.rumStatusAll() })
-    void queryClient.invalidateQueries({ queryKey: queryKeys.scoringStatusAll() })
-  }), [queryClient])
+  useEffect(() => {
+    if (_cloudInvalidationSubscribers.has(queryClient)) return
+    _cloudInvalidationSubscribers.add(queryClient)
+    const unsubscribe = subscribeCloudMetadataInvalidation(() => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.bootstrap() })
+      void queryClient.invalidateQueries({ queryKey: queryKeys.services() })
+      void queryClient.invalidateQueries({ queryKey: queryKeys.logFieldsCatalog() })
+      void queryClient.invalidateQueries({ queryKey: queryKeys.rumStatusAll() })
+      void queryClient.invalidateQueries({ queryKey: queryKeys.scoringStatusAll() })
+    })
+    return () => {
+      unsubscribe()
+      _cloudInvalidationSubscribers.delete(queryClient)
+    }
+  }, [queryClient])
 
   return useQuery({
     queryKey: queryKeys.bootstrap(),

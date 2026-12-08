@@ -1151,3 +1151,91 @@ def test_dashboard_bubbleup_clamps_explicit_epoch_and_default_baseline_windows(m
         assert r_default_oob.status_code == 400
         assert r_default_oob.json()["detail"]["time_range_empty"] is True
         assert executed == []
+
+
+@pytest.mark.security_regression
+def test_insights_patterns_clamps_baseline_rejects_nonfinite_and_scrubs_ipv6(monkeypatch) -> None:
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from pydantic import ValidationError
+
+    from backend.core.request_context import RequestContext, build_request_context
+    from backend.repositories.patterns import PatternsRequest
+    from backend.routers import insights as insights_router
+    from backend.utils.remote_access import TimeBounds
+
+    win_start = datetime(2026, 12, 8, 10, 0, 0, tzinfo=UTC)
+    win_end = datetime(2026, 12, 8, 12, 0, 0, tzinfo=UTC)
+    tb = TimeBounds(start=win_start, end=win_end)
+    session = SimpleNamespace(
+        role="analyst_masked",
+        pii_policy={"mask_ips": True},
+        service_ids=["svc-a"],
+        query_start_time=win_start.isoformat(),
+        query_end_time=win_end.isoformat(),
+        query_window_hours=None,
+    )
+    executed: list[tuple[str, dict]] = []
+
+    class _FakeChClient:
+        def execute(self, sql, params=None):
+            executed.append((sql, dict(params or {})))
+            if "count(" in sql.lower() and "groupArraySample" in sql:
+                return [
+                    {
+                        "url": "/users/2001:db8::1/profile",
+                        "sample_req_ids": ["rid-1"],
+                        "sample_timestamps": [int(win_start.timestamp()) + 60],
+                        "w_count": 10,
+                        "b_count": 0,
+                    }
+                ]
+            return []
+
+    hs_svc = SimpleNamespace(service_id="svc-a", client=_FakeChClient())
+    monkeypatch.setattr(
+        "backend.high_scale.ingest_controller.get_high_scale_service_registry",
+        lambda: SimpleNamespace(resolve=lambda _sid: hs_svc),
+    )
+    monkeypatch.setattr("backend.high_scale.insights.evaluator._use_materialized_cf", lambda _client: False)
+    monkeypatch.setattr("backend.routers.insights.record_insights_request", lambda _sid: None)
+
+    app = FastAPI()
+    app.include_router(insights_router.router)
+
+    def _override_ctx() -> RequestContext:
+        return RequestContext(
+            service_id="svc-a",
+            source={"service_id": "svc-a", "name": "svc-a"},
+            telemetry=SimpleNamespace(),
+            analyst_session=session,
+            time_bounds=tb,
+        )
+
+    app.dependency_overrides[build_request_context] = _override_ctx
+
+    with TestClient(app) as client:
+        with pytest.raises(ValidationError):
+            PatternsRequest(service_id="svc-a", window_size_hrs=float("nan"), baseline_hours=1.0)
+        for bad_hrs in (1e20, -1.0, "nan", "inf"):
+            r_bad = client.post(
+                "/api/insights/patterns",
+                json={"service_id": "svc-a", "window_size_hrs": bad_hrs, "baseline_hours": 1.0},
+            )
+            assert r_bad.status_code == 422
+            assert executed == []
+
+        r_ok = client.post(
+            "/api/insights/patterns",
+            json={"service_id": "svc-a", "window_size_hrs": 1.0, "baseline_hours": 8760.0},
+        )
+        assert r_ok.status_code == 200, r_ok.text
+        assert len(executed) >= 1
+        params = executed[0][1]
+        assert params["baseline_start"] >= win_start
+        clusters = r_ok.json()["clusters"]
+        assert clusters
+        assert "2001:db8::1" not in clusters[0]["sample_urls"][0]

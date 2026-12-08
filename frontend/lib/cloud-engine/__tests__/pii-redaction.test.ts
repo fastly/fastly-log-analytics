@@ -2,7 +2,10 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { DuckDBAnalyticalEngine } from '../dashboard/duckdb'
 import { executeCloudQuery, getQuerySchema, redactQueryRowsForPii, rewriteCloudQuerySql } from '../query'
+import { redactRumAnalytics } from '../rum-wire'
+import { handleSecurityRequest, securityMaskIps } from '../security'
 import { handleSessionsDetail, sealSessionToken } from '../sessions'
+import { useSessionRoleStore } from '@/stores/filterStore'
 
 const SHARED_18_PII_KEYS = [
   'ip',
@@ -848,6 +851,30 @@ describe('cloud-engine executeCloudQuery shadow-masked CTE and handleSessionsDet
     } finally {
       await engine.executeSql(`DROP VIEW IF EXISTS main.pct_logs`)
       await engine.executeSql(`DROP TABLE IF EXISTS main.pct_urls`)
+    }
+  })
+
+  it('scrubs IPs from RUM analytics, enforces analyst_masked in securityMaskIps, and returns 400 on malformed JSON', async () => {
+    const scrubbed = redactRumAnalytics({
+      worst_pages: [{ path: '/checkout?ip=203.0.113.9&v6=2001:db8::1', views: 2 }],
+      slowest_urls: [{ url: 'https://edge.example/a?client=198.51.100.7', avg_ms: 120 }],
+      errors: [{ message: 'Fetch failed for 2001:db8::42', file: '/app/192.0.2.8/main.js' }],
+    })
+    const serialized = JSON.stringify(scrubbed)
+    expect(serialized).not.toContain('203.0.113.9')
+    expect(serialized).not.toContain('198.51.100.7')
+    expect(serialized).not.toContain('192.0.2.8')
+    expect(serialized).not.toContain('2001:db8::')
+
+    const prevRole = useSessionRoleStore.getState().role
+    try {
+      useSessionRoleStore.getState().setRole('analyst_masked')
+      const req = new Request('http://localhost/api/security/aggregates', { method: 'POST', body: '{bad' })
+      expect(securityMaskIps(req, new URL(req.url), {})).toBe(true)
+      const res = await handleSecurityRequest(req)
+      expect(res?.status).toBe(400)
+    } finally {
+      useSessionRoleStore.getState().setRole(prevRole)
     }
   })
 })

@@ -99,8 +99,8 @@ python -m scripts.dev.verify_observability verify-request \
   --output <new-owner-only-result.json> --timeout-seconds 90
 ```
 
-Run verification in the backend container (on Kubernetes use
-`http://<release>-prometheus:9090` and `http://<release>-tempo:3200`), copying in
+Run verification in the backend container (`http://prometheus:9090` and
+`http://tempo:3200` resolve in both Docker Compose and Kubernetes), copying in
 the receipt securely. Normal HTTP proof covers that request, not all endpoints,
 worker instrumentation, historical completeness, page performance or off-host
 durability.

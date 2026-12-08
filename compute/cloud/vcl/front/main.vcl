@@ -145,11 +145,11 @@ sub vcl_recv {
     if ((req.method == "GET" || req.method == "HEAD") && (var.cdn_cookie != "" || req.http.Cookie:flp_session)) {
       if (req.url.path == "/api/file") {
         set var.browser_file_key = regsuball(subfield(req.url.qs, "key", "&"), "\+", "%20");
-      } else if ((!req.http.x-fastly-key || req.http.x-fastly-key == "") && req.url.path ~ "^/fos/pq/((?:[A-Za-z0-9._-]+/)*processed/(?:request|rum|ops|summary|summary_bundle)/.+\.parquet)$") {
+      } else if ((!req.http.x-fastly-key || req.http.x-fastly-key == "") && req.url.path ~ "^/fos/pq/((?:[A-Za-z0-9._-]+/)*(?:processed/(?:request|rum|ops|summary|summary_bundle)/.+\.parquet|processed/bloom/.+\.bf))$") {
         set var.browser_file_key = re.group.1;
-      } else if ((!req.http.x-fastly-key || req.http.x-fastly-key == "") && req.url.path ~ "^/fos/((?:[A-Za-z0-9._-]+/)*processed/(?:request|rum|ops|summary|summary_bundle)/.+\.parquet)$") {
+      } else if ((!req.http.x-fastly-key || req.http.x-fastly-key == "") && req.url.path ~ "^/fos/((?:[A-Za-z0-9._-]+/)*(?:processed/(?:request|rum|ops|summary|summary_bundle)/.+\.parquet|processed/bloom/.+\.bf))$") {
         set var.browser_file_key = re.group.1;
-      } else if (req.url.path ~ "^/((?:[A-Za-z0-9._-]+/)+processed/(?:request|rum|ops|summary|summary_bundle)/.+\.parquet)$") {
+      } else if (req.url.path ~ "^/((?:[A-Za-z0-9._-]+/)+(?:processed/(?:request|rum|ops|summary|summary_bundle)/.+\.parquet|processed/bloom/.+\.bf))$") {
         set var.browser_file_key = re.group.1;
       }
     }
@@ -211,8 +211,10 @@ sub vcl_recv {
             }
             set var.rel_key = substr(var.file_key, std.strlen(var.cdn_scope));
             if (
-              var.rel_key !~ "^processed/(request|rum|ops|summary|summary_bundle)/" ||
-              var.file_key !~ "\.parquet$" ||
+              !(
+                (var.rel_key ~ "^processed/(request|rum|ops|summary|summary_bundle)/" && var.file_key ~ "\.parquet$") ||
+                (var.rel_key ~ "^processed/bloom/" && var.file_key ~ "\.bf$")
+              ) ||
               var.file_key ~ "(\.\.|//|[^A-Za-z0-9._=/\-])"
             ) {
               error 626 "Bad Request";
@@ -652,7 +654,7 @@ sub vcl_deliver {
           set resp.http.Content-Range = "bytes 0-" + var.last + "/" + var.len;
         }
       }
-      set resp.http.Content-Type = "application/vnd.apache.parquet";
+      set resp.http.Content-Type = if(req.url.path ~ "\.bf$", "application/octet-stream", "application/vnd.apache.parquet");
       set resp.http.Cache-Control = "private, max-age=31536000, immutable";
       set resp.http.Vary = "Cookie";
       set resp.http.x-flp-cdn-cache = resp.http.x-flp-fos-cache;

@@ -48,7 +48,7 @@ and creates static TLS backends and the front's dictionaries, routes and clock.
 It validates the front draft but **does not upload packages or activate anything**.
 Deploy through `make cloud-build` and `make cloud-deploy NAME=<install>` from the repository root, which own frozen-source provenance, paired Compute activation and the `flp-html` purge.
 
-The default public origin is `https://<name>.global.ssl.fastly.net`.
+The default public origin is `https://fla-<24hex>.global.ssl.fastly.net` (generated opaque service label per install unless `--public-host` is set).
 `--public-host`, `--compute-host` and `--worker-host` override the domains.
 A custom public domain still needs Fastly TLS configured by its owner.
 
@@ -79,7 +79,7 @@ it never resets users, sessions or other secrets.
 See [`docs/disaster-recovery.md`](../../../docs/disaster-recovery.md) for the full runbook covering both recovery modes:
 
 - **Mode A (services deleted, stores survive)**: `uv run compute/cloud/infra/provision.py recover --mode relink --name <install> --inventory <path> --apply`, followed by `make cloud-deploy NAME=<install>`.
-- **Mode B (Compute services and KV Store lost, FOS bucket survives)**: bootstrap and deploy a fresh install, complete `/setup`, then run `uv run compute/cloud/infra/provision.py recover --mode fos --base-url https://<install>.global.ssl.fastly.net --service-id <sid> --bucket <bucket> --region <region> --apply` (or use **Recover from FOS** in `/admin`).
+- **Mode B (Compute services and KV Store lost, FOS bucket survives)**: bootstrap and deploy a fresh install, complete `/setup`, then run `uv run compute/cloud/infra/provision.py recover --mode fos --base-url https://fla-<24hex>.global.ssl.fastly.net --service-id <sid> --bucket <bucket> --region <region> --apply` (or use **Recover from FOS** in `/admin`).
 
 Both commands default to dry-run (`"writes": false`) and read credentials only from environment variables or `getpass` prompts.
 

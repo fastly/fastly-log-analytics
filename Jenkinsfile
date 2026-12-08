@@ -89,20 +89,24 @@ fastlyPipeline(script: this) {
     }
     stage('Tag Release') {
       def commitTag = env.GIT_COMMIT ? env.GIT_COMMIT.take(12) : (env.BUILD_NUMBER ?: 'latest')
+      def releaseTag = ref.name.replaceFirst('^origin/', '')
+      if (!(releaseTag ==~ /^[A-Za-z0-9._-]+$/)) {
+        error("Invalid tag ref: ${releaseTag}")
+      }
       fastlyTagContainer(script: this,
         containerName: backendImage,
         containerVersion: commitTag,
-        containerTag: [ref.name],
+        containerTag: [releaseTag],
       )
       fastlyTagContainer(script: this,
         containerName: frontendImage,
         containerVersion: commitTag,
-        containerTag: [ref.name],
+        containerTag: [releaseTag],
       )
       fastlyTagContainer(script: this,
         containerName: adminGatewayImage,
         containerVersion: commitTag,
-        containerTag: [ref.name],
+        containerTag: [releaseTag],
       )
     }
   }

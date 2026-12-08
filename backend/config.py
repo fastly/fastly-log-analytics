@@ -546,7 +546,7 @@ def _refresh_table_snapshot_locked() -> _ConfigTableSnapshot:
         if missing_ids:
             placeholders = ", ".join("?" for _ in missing_ids)
             full_rows = conn.execute(
-                f"SELECT service_id, revision, config_json FROM service_configs "  # nosec B608
+                "SELECT service_id, revision, config_json FROM service_configs "
                 f"WHERE service_id IN ({placeholders}) ORDER BY service_id",
                 tuple(missing_ids),
             ).fetchall()

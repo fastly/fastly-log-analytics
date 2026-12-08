@@ -10,8 +10,6 @@ path = "src/lib.rs"
 
 [dependencies]
 base64.workspace = true
-cookie.workspace = true
-fastly.workspace = true
 getrandom.workspace = true
 hex.workspace = true
 hmac.workspace = true

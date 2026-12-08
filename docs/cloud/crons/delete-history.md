@@ -30,7 +30,7 @@ Scheduled retention only removes data once it ages past the configured cutoff. D
    - Any other status sets `error = purge_status_N` and leaves the job in `purging`.
 3. CAS the job only if status, `deleted` or `error` changed.
 
-****Tick continuation** (`logs.rs:1340-1381`)
+**Tick continuation** (`logs.rs:1340-1381`)
 - Delete-history runs on its round-robin turn in the stage worker ([stage-worker.md](stage-worker.md), `history_stage`, dispatched at `admin/logs.rs:777`).
 - If `enough(3)`, read the job. If it is not `complete` and `enough(4)`, run `step_history` with reserve `TAIL` (3).
 

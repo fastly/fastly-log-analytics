@@ -94,6 +94,12 @@ jobs:
         #     web ↔ analytics layering).
         run: uv run lint-imports
 
+      - name: Dependency hygiene (deptry)
+        run: uv run deptry backend/
+
+      - name: Security pattern scan (bandit HIGH)
+        run: uv run bandit -r backend/ -lll --quiet
+
       - name: Install falco
         # Pinned to match backend/Dockerfile's FALCO_VERSION so CI lints VCL
         # with the SAME falco the prod backend uses. An unpinned `latest` is a

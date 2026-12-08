@@ -24,7 +24,7 @@
 ## 3. Architecture Execution Matrix
 | Component | Execution Engine | Data Path | Concurrency & Locks |
 |---|---|---|---|
-| **Unified ClickHouse Architecture** | APScheduler + Stateless Ingest Worker | Discovers FOS `raw/rum/` keys across 5-minute minute prefixes, writes to PostgreSQL `high_scale_source_objects`, and lets workers publish verified batches to FOS Archive Parquet and ClickHouse (`rum_vitals`, `rum_errors`). | PostgreSQL row-level locks & fenced claims on `high_scale_source_objects`. Gated by `FLA_DEV_NO_CRONS=1`. |
+| **Unified ClickHouse Architecture** | APScheduler + Stateless Ingest Worker | Discovers FOS `raw/rum/` keys across 5-minute minute prefixes, writes to PostgreSQL `high_scale_source_objects`, and lets workers publish verified batches to FOS Archive Parquet and ClickHouse (`rum_vitals_facts`, `rum_error_facts`). | PostgreSQL row-level locks & fenced claims on `high_scale_source_objects`. Gated by `FLA_DEV_NO_CRONS=1`. |
 
 ---
 

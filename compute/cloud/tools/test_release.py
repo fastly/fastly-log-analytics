@@ -523,3 +523,19 @@ def test_snapshot_sources_includes_catalog_data_for_cloud_layout(tmp_path: Path)
     assert (destination / "compute/cloud/lib.rs").is_file()
     assert (destination / "frontend/package.json").is_file()
     assert (destination / "catalog_data/catalogs.json").read_text() == '{"insights": []}\n'
+
+
+def test_explicit_build_builds_scorer_before_cloud(
+    repository: Path, release_cli, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (repository / "compute/scorer").mkdir(parents=True)
+    (repository / "compute/scorer/fastly.toml").write_text('name = "session-scorer"\n')
+    git(repository, "add", "compute/scorer/fastly.toml")
+    git(repository, "commit", "-qm", "Add scorer manifest")
+
+    invoke, commands = release_cli
+    invoke("build")
+
+    assert commands[-2][:3] == ["fastly", "compute", "build"]
+    assert commands[-1][:3] == ["fastly", "compute", "build"]
+    assert json.loads(capsys.readouterr().out)["build_sha"] == frozen_source(repository)

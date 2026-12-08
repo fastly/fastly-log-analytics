@@ -109,7 +109,7 @@ Measured against the **102,484,916-row** ClickHouse dataset on a single 6 vCPU /
 
 ### Storage sizing
 
-ClickHouse stores compressed MergeTree parts on disk for low-latency serving while Fastly Object Storage holds the canonical Archive Parquet batches (`s3://{bucket}/{prefix}/archive/`), and PostgreSQL 16 holds operational metadata and ingest control state. On synthetic traffic, compressed storage is roughly 40 bytes/row; **plan for 50–150 bytes/row** on real traffic (long URLs, user agents, and high IP cardinality compress less).
+ClickHouse stores compressed MergeTree parts on disk for low-latency serving while Fastly Object Storage holds the canonical Archive Parquet batches (`s3://{bucket}/high-scale/archive/`, configurable via `HIGH_SCALE_ARCHIVE_PREFIX`), and PostgreSQL 16 holds operational metadata and ingest control state. On synthetic traffic, compressed storage is roughly 40 bytes/row; **plan for 50–150 bytes/row** on real traffic (long URLs, user agents, and high IP cardinality compress less).
 
 | Log rate (100% logged) | Rows/day | Compressed storage per day | 7 days retained |
 |---|---|---|---|
@@ -211,7 +211,7 @@ Once ingestion is active, you can collaborate with teammates by sharing the live
 - **Streaming analytics** — CMCD (Common Media Client Data v1/v2) fleet QoE ([`/streaming`](docs/pages/streaming.md)) and per-session drill-down ([`/sessions/stream`](docs/pages/sessions-stream.md)), powered by `cmcd_summary` bundles on Cloud
 - **Ingest error quarantine** — corrupt or unparseable log lines/containers isolated and inspectable in the admin UI (per-item download & SHA-256 on High-Scale; container records & purge on Cloud)
 - **Session scoring (Cookie v3)** — edge-computed `0`–`100` risk score combining sliding 20-entry dwell/replay L1 signals and a Laplace-smoothed L2 route-transition matrix (`FSM1`), with browser DuckDB retraining on Cloud and threshold enforcement/matrix restore in both editions ([`/admin/session-scoring`](docs/pages/admin/session-scoring.md), [runbook](docs/session_scoring_runbook.md))
-- **Real User Monitoring (RUM)** — full parity across both editions: Core Web Vitals (`LCP`, `CLS`, `INP`, `FCP`, `TTFB`), JS errors, Worst Performing Pages, environments, `rum_cid` session scoring correlation, Client TTLB vs Edge `rid` matching, VCL drift detection & Re-apply, configurable RUM log period & retention, and extended filter columns (`request_ingest` + `rum_ingest` with self-hosted vendored Grafana Faro SDK `2.10.0`/`2.13.0` on Cloud; ClickHouse `rum_vitals`/`rum_errors` with configurable npm-fetched Faro SDK versions on High-Scale — [`/rum`](docs/pages/rum.md), [`/admin/rum`](docs/pages/admin/rum.md))
+- **Real User Monitoring (RUM)** — full parity across both editions: Core Web Vitals (`LCP`, `CLS`, `INP`, `FCP`, `TTFB`), JS errors, Worst Performing Pages, environments, `rum_cid` session scoring correlation, Client TTLB vs Edge `rid` matching, VCL drift detection & Re-apply, configurable RUM log period & retention, and extended filter columns (`request_ingest` + `rum_ingest` with self-hosted vendored Grafana Faro SDK `2.10.0`/`2.13.0` on Cloud; ClickHouse `rum_vitals_facts`/`rum_error_facts` with configurable npm-fetched Faro SDK versions on High-Scale — [`/rum`](docs/pages/rum.md), [`/admin/rum`](docs/pages/admin/rum.md))
 - **Remote Frontend Deployment** *(High-Scale only)* — one-click public Fastly reverse proxy deployment in front of a self-hosted High-Scale VM ([`/admin/share`](docs/pages/admin/share.md))
 
 Documentation index: [Page Specs](docs/pages/README.md) · [High-Scale Crons](docs/cron/README.md) · [Cloud Crons](docs/cloud/crons/README.md) · [Feature Reference](docs/features.md).
@@ -328,7 +328,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the system design, and [AGE
 ## Troubleshooting
 
 ### Port already in use (3000 / 8000)
-The frontend listens on **3000** and the backend on **8000** by default. If another process holds one, find it with `lsof -i :3000` or `lsof -i :8000`, then either stop it or run on different ports: set `FRONTEND_PORT` / `BACKEND_PORT` (and `API_PROXY_URL` to match the backend) in `.env`, or pass `--frontend-port` / `--backend-port` to `run.sh`.
+The frontend listens on **3000** and the backend on **8000** by default. If another process holds one, find it with `lsof -i :3000` or `lsof -i :8000`, then either stop it or run on different ports: set `FRONTEND_PORT` / `BACKEND_PORT` (and `API_PROXY_URL` to match the backend) in `.env`, or pass `--frontend-port` / `--backend-port` to `run.sh`. Note that `run.sh` rejects explicit `BACKEND_PORT=8000` or `FRONTEND_PORT=3001` overrides (reserved for SSH tunnels), so pick another port such as `BACKEND_PORT=8001` or `FRONTEND_PORT=3002`.
 
 ### Browser: `ERR_ALPN_NEGOTIATION_FAILED`
 Usually a protocol mismatch from a security setting forcing HTTPS on a port that only speaks HTTP. Hit `http://localhost:3000` (not `127.0.0.1`), and make sure the frontend is going through the Next.js proxy rather than calling the backend port directly.

@@ -2,7 +2,7 @@
 
 Converts settled/available raw zstd NDJSON RUM beacon objects in `raw/rum/` into dual-domain Parquet window files under `processed/client_vitals/` and `processed/client_errors/` using the same sharded coordinator and worker pipeline as [`request_ingest`](request-ingest.md).
 
-> **High-Scale Edition:** Runs via [`rum_discovery_{service_id}`](../../cron/jobs/rum-discovery.md) + stateless worker decoding (`backend/high_scale/`) into ClickHouse `rum_vitals` and `rum_errors`, recovered by [`ledger_rum_sweep_{service_id}`](../../cron/jobs/ledger-rum-sweep.md).
+> **High-Scale Edition:** Runs via [`rum_discovery_{service_id}`](../../cron/jobs/rum-discovery.md) + stateless worker decoding (`backend/high_scale/`) into ClickHouse `rum_vitals_facts` and `rum_error_facts`, recovered by [`ledger_rum_sweep_{service_id}`](../../cron/jobs/ledger-rum-sweep.md).
 
 ## How it works
 

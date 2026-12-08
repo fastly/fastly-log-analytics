@@ -489,6 +489,9 @@ def health_check(
     services_report: list[dict] = []
     overall_ok = True
 
+    has_service_id: bool | None = None
+    has_id: bool | None = None
+
     for sid in config.list_service_ids():
         svc_state: dict = {"service_id": sid, "status": "ok"}
         try:
@@ -500,19 +503,19 @@ def health_check(
             last_ingest = row["last_ingest"] if row else None
             svc_state["last_ingest"] = last_ingest
 
-            has_service_id = False
-            try:
-                con.execute("SELECT service_id FROM cron_runs LIMIT 0")
-                has_service_id = True
-            except Exception:
-                has_service_id = False
+            if has_service_id is None:
+                try:
+                    con.execute("SELECT service_id FROM cron_runs LIMIT 0")
+                    has_service_id = True
+                except Exception:
+                    has_service_id = False
 
-            has_id = False
-            try:
-                con.execute("SELECT id FROM cron_runs LIMIT 0")
-                has_id = True
-            except Exception:
-                has_id = False
+            if has_id is None:
+                try:
+                    con.execute("SELECT id FROM cron_runs LIMIT 0")
+                    has_id = True
+                except Exception:
+                    has_id = False
 
             order_suffix = ", id DESC" if has_id else ""
             where_service = "service_id = ? AND " if has_service_id else ""

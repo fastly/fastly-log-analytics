@@ -9,7 +9,7 @@
 - **Category:** Real User Monitoring (RUM) Faro Bundle Reconciliation & Beacon Parsing
 - **Purpose:**
   1. Reconciles the self-hosted Grafana Faro Web SDK bundle in Fastly Object Storage (`_reconcile_faro_bundle`) and purges the CDN surrogate key (`_faro_purge_surrogate_key`) when the bundle changes.
-  2. Shared RUM beacon parser (`_parse_rum_beacon_file`, `_parse_rum_line`) and exact-byte quarantine capture (`_quarantine_rum_corrupt_lines`) live in `backend/core/rum_ingest.py`, while `backend/high_scale/` drives worker claiming, decoding, archive writes, and ClickHouse publication (`rum_vitals` and `rum_errors`).
+  2. Shared RUM beacon parser (`_parse_rum_beacon_file`, `_parse_rum_line`) and exact-byte quarantine capture (`_quarantine_rum_corrupt_lines`) live in `backend/core/rum_ingest.py`, while `backend/high_scale/` drives worker claiming, decoding, archive writes, and ClickHouse publication (`rum_vitals_facts` and `rum_error_facts`).
 
 ---
 

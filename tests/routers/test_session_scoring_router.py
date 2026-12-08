@@ -2438,3 +2438,96 @@ def test_sessions_stale_view_retry_wrapped(client, test_service_source, monkeypa
     r = client.post("/api/sessions", headers=_HDR, json={})
     assert r.status_code == 200
     assert called, "backend.high_scale.sessions.sessions_endpoint should be called by sessions_endpoint"
+
+
+def test_scoring_health_cache_does_not_leak_l2_enforce_across_roles(monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from backend.routers.session_scoring import router as scoring_router
+
+    app = FastAPI()
+    app.include_router(scoring_router)
+
+    current_analyst = {"session": None}
+
+    @app.middleware("http")
+    async def _inject_role(request, call_next):
+        request.state.analyst_session = current_analyst["session"]
+        return await call_next(request)
+
+    sample_row = {
+        "total_edge_rows": 100,
+        "scored_rows": 80,
+        "distinct_sids": 20,
+        "avg_score": 15.0,
+        "p50_score": 10.0,
+        "p95_score": 40.0,
+        "max_score": 80,
+        "scorer_errors": 0,
+        "l2_evaluated": 50,
+        "l2_high_count": 5,
+        "top_reasons": [],
+        "fail_open_breakdown": [],
+    }
+    l2_stub = {
+        "available": True,
+        "enabled": True,
+        "l2_enabled_at": 1700000000,
+        "days_since_optin": 5.0,
+        "ramp_progress": 1.0,
+        "fully_ramped": True,
+        "warmup_days_remaining": 0.0,
+        "scoring_enabled_at": 1699000000,
+        "deployment_age_days": 15.0,
+        "ready": True,
+        "ramp_days": 3.0,
+        "readiness_days": 7.0,
+    }
+    monkeypatch.setattr(
+        "backend.routers.session_scoring.scoring_analytics._enforce_scoring_service_scope",
+        lambda *_a, **_kw: None,
+    )
+    monkeypatch.setattr("backend.routers.session_scoring.scoring_analytics._table_columns", lambda _sid: set())
+    monkeypatch.setattr(
+        "backend.routers.session_scoring.scoring_analytics.query_logs",
+        lambda _sid, _sql, *_a, **_kw: [sample_row],
+    )
+    monkeypatch.setattr(
+        "backend.routers.session_scoring.scoring_analytics.l2_enforce_readiness_block",
+        lambda _sid: l2_stub,
+    )
+
+    with TestClient(app) as c:
+        r_admin = c.get(
+            "/api/services/svc1/scoring/health", params={"since_hours": 1, "end_time": "2026-12-08T12:00:00Z"}
+        )
+        assert r_admin.status_code == 200
+        assert r_admin.json()["l2_enforce"] == l2_stub
+
+        analyst_stub = SimpleNamespace(
+            role="analyst",
+            service_ids=["svc1"],
+            query_start_time=None,
+            query_end_time=None,
+            query_window_hours=None,
+        )
+        current_analyst["session"] = analyst_stub
+        r_analyst = c.get(
+            "/api/services/svc1/scoring/health", params={"since_hours": 1, "end_time": "2026-12-08T12:00:00Z"}
+        )
+        assert r_analyst.status_code == 200
+        assert r_analyst.json()["l2_enforce"] is None
+
+        # Also verify the reverse direction (analyst first, then admin).
+        current_analyst["session"] = analyst_stub
+        r_analyst2 = c.get(
+            "/api/services/svc1/scoring/health", params={"since_hours": 2, "end_time": "2026-12-08T12:00:00Z"}
+        )
+        assert r_analyst2.status_code == 200 and r_analyst2.json()["l2_enforce"] is None
+
+        current_analyst["session"] = None
+        r_admin2 = c.get(
+            "/api/services/svc1/scoring/health", params={"since_hours": 2, "end_time": "2026-12-08T12:00:00Z"}
+        )
+        assert r_admin2.status_code == 200 and r_admin2.json()["l2_enforce"] == l2_stub
