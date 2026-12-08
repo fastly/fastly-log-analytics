@@ -354,7 +354,12 @@ function NetworkBody({ startTime, endTime, activeServiceId, filterPayload }: Rep
       />
 
       <NetworkKpiGrid
-        summary={data?.summary}
+        summary={data?.has_data === false || (
+          data && 'missing_tcp_fields' in data &&
+          Array.isArray(data.missing_tcp_fields) &&
+          data.missing_tcp_fields.includes('client_rtt_us') &&
+          !(data.summary?.avg_rtt_ms && data.summary.avg_rtt_ms > 0)
+        ) ? undefined : data?.summary}
         isCoreLoadingInitial={isCoreLoadingInitial}
         rollup={rollup}
         approx={data?._approx}

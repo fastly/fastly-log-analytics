@@ -1263,6 +1263,40 @@ describe('Performance, Fastly-Value & Origin smoke tests', () => {
   } as unknown as IOData
 
   describe('IOValueTab tables', () => {
+    it('does not interpret a default zero as enabled IO when capture fields are disabled', () => {
+      const empty = { ...baseIOData, io_transforms: 0 } as unknown as IOData
+      const { rerender } = render(<IOValueTab data={empty} ioFieldsEnabled={false} />)
+      expect(screen.getByText(/Image Optimizer is not enabled on this service/i)).toBeInTheDocument()
+
+      rerender(<IOValueTab data={empty} ioFieldsEnabled={true} />)
+      expect(screen.queryByText(/Image Optimizer is not enabled on this service/i)).toBeNull()
+      expect(screen.getByText(/Image Optimizer fields are enabled/i)).toBeInTheDocument()
+
+      const populated = {
+        ...empty,
+        io_transforms: 10,
+        io_format_conversion_pairs: [{ input_format: 'png', output_format: 'webp', count: 10, avg_ratio: 2 }],
+      } as unknown as IOData
+      rerender(<IOValueTab data={populated} ioFieldsEnabled={true} />)
+      expect(screen.getByText('png')).toBeInTheDocument()
+      expect(screen.getByText('webp')).toBeInTheDocument()
+
+      rerender(<IOValueTab data={populated} ioFieldsEnabled={false} />)
+      expect(screen.getByText('png')).toBeInTheDocument()
+      expect(screen.getByText('webp')).toBeInTheDocument()
+    })
+
+    it('uses active field settings when no explicit IO setting is supplied', () => {
+      useSecurityActiveFields = true
+      securityActiveFields.clear()
+      const empty = { ...baseIOData, io_transforms: 0 } as unknown as IOData
+      const { rerender } = renderWithQuery(<IOValueTab data={empty} />, { queryClient })
+      expect(screen.getByText(/Image Optimizer is not enabled on this service/i)).toBeInTheDocument()
+      securityActiveFields.add('io_input_format')
+      rerender(<IOValueTab data={empty} />)
+      expect(screen.getByText(/Image Optimizer fields are enabled/i)).toBeInTheDocument()
+    })
+
     it('upsell view lists the top image URLs', () => {
       render(<IOValueTab data={baseIOData} />)
       for (const name of ['URL', 'Requests', 'Avg KB', 'Total Bandwidth']) {

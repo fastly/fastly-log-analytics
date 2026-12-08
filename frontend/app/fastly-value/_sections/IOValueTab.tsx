@@ -459,7 +459,7 @@ function IOValueTabWithActiveFields({
   const ioNotEnabled = ready ? !ioActive : true
   const contentTypeLogged =
     contentTypeLoggedProp ?? (ready ? isFieldActive('content_type') || isFieldActive('resp_header_content_type') : false)
-  if (data.io_transforms != null) {
+  if (data.io_transforms != null && data.io_transforms > 0) {
     return <IOEnabledView data={data} rollup={rollup} />
   }
   return <IOUpsellView data={data} ioNotEnabled={ioNotEnabled} contentTypeLogged={contentTypeLogged} />
@@ -495,7 +495,7 @@ export function IOValueTab({
   if (!data) {
     return <p className="text-muted-foreground py-8 text-center">No image traffic detected for this service.</p>
   }
-  if (data.io_transforms != null) {
+  if (data.io_transforms != null && data.io_transforms > 0) {
     return <IOEnabledView data={data} rollup={rollup} />
   }
   if (ioFieldsEnabled !== undefined) {

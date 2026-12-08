@@ -105,6 +105,56 @@ afterEach(() => {
 })
 
 describe('NetworkClient on Cloud', () => {
+  it.each([true, false])('does not present an empty response as zero network health (Cloud: %s)', async (cloud) => {
+    setCloudModeRuntime(cloud)
+    recordNetworkBundle({
+      ...coreResponse(), has_data: false,
+      summary: { ...coreResponse().summary, global_health_score: 0, avg_rtt_ms: 0 },
+    })
+    renderWithQuery(<NetworkClient />, { withNuqs: true })
+    await screen.findAllByText('AS64500')
+    expect(await screen.findByText('--/100')).toBeInTheDocument()
+    expect(screen.queryByText('0/100')).not.toBeInTheDocument()
+    expect(screen.queryByText('0ms')).not.toBeInTheDocument()
+  })
+
+  it('does not present synthetic zero health when Cloud RTT fields are missing', async () => {
+    setCloudModeRuntime(true)
+    const response = {
+      ...coreResponse(),
+      summary: { ...coreResponse().summary, global_health_score: 0, avg_rtt_ms: 0 },
+      missing_tcp_fields: ['client_rtt_us', 'client_tcpi_rtt'],
+    }
+    recordNetworkBundle(response)
+    renderWithQuery(<NetworkClient />, { withNuqs: true })
+    await screen.findAllByText('AS64500')
+    expect(await screen.findByText('--/100')).toBeInTheDocument()
+    expect(screen.queryByText('0/100')).not.toBeInTheDocument()
+    expect(screen.queryByText('0ms')).not.toBeInTheDocument()
+  })
+
+  it.each([true, false])('preserves actual zero network measurements when RTT data is available (Cloud: %s)', async (cloud) => {
+    setCloudModeRuntime(cloud)
+    const response = {
+      ...coreResponse(),
+      summary: { ...coreResponse().summary, global_health_score: 0, avg_rtt_ms: 0 },
+      missing_tcp_fields: [],
+    }
+    recordNetworkBundle(response)
+    renderWithQuery(<NetworkClient />, { withNuqs: true })
+    expect(await screen.findByText('0/100')).toBeInTheDocument()
+    expect(screen.getByText('0ms')).toBeInTheDocument()
+  })
+
+  it('preserves historical RTT measurements when current Cloud settings disable capture', async () => {
+    setCloudModeRuntime(true)
+    const response = { ...coreResponse(), missing_tcp_fields: ['client_rtt_us', 'client_tcpi_rtt'] }
+    recordNetworkBundle(response)
+    renderWithQuery(<NetworkClient />, { withNuqs: true })
+    expect(await screen.findByText('87/100')).toBeInTheDocument()
+    expect(screen.getByText('21.5ms')).toBeInTheDocument()
+  })
+
   it('asks summaries for the unfiltered core + pop_health + transport in one /api/network/bundle, reads the map apart, and labels what summaries answer', async () => {
     setCloudModeRuntime(true)
     const { healthSections, bundleSections } = recordNetworkBundle(
