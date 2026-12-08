@@ -538,20 +538,22 @@ fn prepare<R: Runtime>(
     for (day, index) in day_cache {
         work.days.insert(day, put(store, &index)?);
     }
-    let encoded = serde_json::to_value(&work).map_err(|e| e.to_string())?;
-    if serde_json::to_vec(&encoded)
-        .map_err(|e| e.to_string())?
-        .len()
-        > LIMIT
-    {
-        return Err("source_index_capacity".into());
-    }
-    if !store.runtime.admin_cas(
-        PREPARING,
-        record.as_ref().map(|record| record.generation.as_str()),
-        &encoded,
-    )? {
-        return Err(SourceIndexError::Pending);
+    if !(groups == 0 && work.done == keys.len()) {
+        let encoded = serde_json::to_value(&work).map_err(|e| e.to_string())?;
+        if serde_json::to_vec(&encoded)
+            .map_err(|e| e.to_string())?
+            .len()
+            > LIMIT
+        {
+            return Err("source_index_capacity".into());
+        }
+        if !store.runtime.admin_cas(
+            PREPARING,
+            record.as_ref().map(|record| record.generation.as_str()),
+            &encoded,
+        )? {
+            return Err(SourceIndexError::Pending);
+        }
     }
     if work.done < keys.len() {
         return Err(SourceIndexError::Pending);

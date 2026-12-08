@@ -365,6 +365,7 @@ pub fn publish<R: Runtime>(
     if root.recent.len() > REPLAY_COMMITS {
         root.recent.drain(..root.recent.len() - REPLAY_COMMITS);
     }
+    super::prune_retired_tombstones(&mut root, runtime.now());
     let mut value = record.value;
     value["catalog"] = serde_json::to_value(&root).map_err(|e| e.to_string())?;
     if runtime.admin_cas(WATERMARK_KEY, Some(&record.generation), &value)? {
@@ -451,6 +452,7 @@ pub fn drop_missing<R: Runtime>(
     if root.recent.len() > REPLAY_COMMITS {
         root.recent.drain(..root.recent.len() - REPLAY_COMMITS);
     }
+    super::prune_retired_tombstones(&mut root, runtime.now());
     let mut value = record.value;
     value["catalog"] = serde_json::to_value(&root).map_err(|e| e.to_string())?;
     if runtime.admin_cas(WATERMARK_KEY, Some(&record.generation), &value)? {
@@ -469,14 +471,35 @@ pub fn cleanup<R: Runtime>(
         return Ok(0);
     };
     let mut root = head(&record.value)?;
+    let now = store.runtime.now();
     let keys = root
         .bundle_retired
         .iter()
-        .filter(|(_, at)| **at > 0 && **at <= store.runtime.now())
+        .filter(|(_, at)| **at > 0 && **at <= now)
         .take(1000)
         .map(|(key, _)| key.clone())
         .collect::<Vec<_>>();
-    if keys.is_empty() || store.runtime.admin_remaining_calls() < reserve + 2 || !admitted(store) {
+    if keys.is_empty() {
+        let before_len = root.bundle_retired.len();
+        super::prune_retired_tombstones(&mut root, now);
+        if root.bundle_retired.len() < before_len
+            && store.runtime.admin_remaining_calls() > reserve
+            && admitted(store)
+        {
+            let mut value = record.value.clone();
+            value["catalog"] = serde_json::to_value(root).map_err(|e| e.to_string())?;
+            if !store
+                .runtime
+                .admin_cas(WATERMARK_KEY, Some(&record.generation), &value)?
+            {
+                store
+                    .runtime
+                    .admin_event(serde_json::json!({"event":"catalog.bundle_cleanup_conflict"}));
+            }
+        }
+        return Ok(0);
+    }
+    if store.runtime.admin_remaining_calls() < reserve + 2 || !admitted(store) {
         return Ok(0);
     }
     // Keys that failed stay due and are retried; a missing object counts as deleted.
@@ -491,6 +514,7 @@ pub fn cleanup<R: Runtime>(
     for key in &deleted.deleted {
         root.bundle_retired.insert(key.clone(), 0);
     }
+    super::prune_retired_tombstones(&mut root, now);
     let mut value = record.value.clone();
     value["catalog"] = serde_json::to_value(root).map_err(|e| e.to_string())?;
     if !store
@@ -869,6 +893,203 @@ mod tests {
         assert_eq!(
             collect_counting(&store, &mut inv, 0).err().as_deref(),
             Some("catalog_parent_invalid")
+        );
+    }
+
+    #[test]
+    fn cleanup_prunes_stale_zero_tombstones_both_with_and_without_due_deletes() {
+        struct CleanupRt {
+            kv: RefCell<BTreeMap<String, (u64, Value)>>,
+            objects: RefCell<BTreeSet<String>>,
+            remaining: Cell<u32>,
+        }
+        impl SetupStores for CleanupRt {
+            fn config_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn secret_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                Ok(true)
+            }
+        }
+        impl Runtime for CleanupRt {
+            fn config(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn secret(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(Some("tok".into()))
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                Ok([0; 32])
+            }
+            fn now(&self) -> u64 {
+                1_800_010_800
+            }
+            fn checks(&self, _: bool) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn versions(&self) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                None
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                None
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+                Ok(self.kv.borrow().get(key).map(|(g, v)| Record {
+                    generation: g.to_string(),
+                    value: v.clone(),
+                }))
+            }
+            fn admin_cas(
+                &self,
+                key: &str,
+                expected: Option<&str>,
+                value: &Value,
+            ) -> Result<bool, String> {
+                let mut kv = self.kv.borrow_mut();
+                let current_gen = kv.get(key).map(|(g, _)| g.to_string());
+                if current_gen.as_deref() != expected {
+                    return Ok(false);
+                }
+                let next_gen = kv.get(key).map_or(1, |(g, _)| g + 1);
+                kv.insert(key.to_owned(), (next_gen, value.clone()));
+                Ok(true)
+            }
+            fn admin_fos(&self, request: FosRequest<'_>) -> Result<FosResponse, String> {
+                let rem = self.remaining.get();
+                if rem == 0 {
+                    return Err("backend_budget_exhausted".into());
+                }
+                self.remaining.set(rem - 1);
+                if request.method == "POST" && request.query == "delete" {
+                    let text = std::str::from_utf8(&request.body).unwrap_or("");
+                    let mut out = String::from("<DeleteResult>");
+                    let mut rest = text;
+                    while let Some(s) = rest.find("<Key>") {
+                        let after = &rest[s + 5..];
+                        let Some(e) = after.find("</Key>") else {
+                            break;
+                        };
+                        let key = &after[..e];
+                        self.objects.borrow_mut().remove(key);
+                        out.push_str(&format!("<Deleted><Key>{key}</Key></Deleted>"));
+                        rest = &after[e + 6..];
+                    }
+                    out.push_str("</DeleteResult>");
+                    return Ok(FosResponse {
+                        status: 200,
+                        body: out.into_bytes(),
+                        cdn_cache: None,
+                        retry_after: None,
+                    });
+                }
+                Ok(FosResponse {
+                    status: 404,
+                    body: Vec::new(),
+                    cdn_cache: None,
+                    retry_after: None,
+                })
+            }
+            fn admin_remaining_calls(&self) -> u32 {
+                self.remaining.get()
+            }
+        }
+
+        let svc = test_service();
+        let now = 1_800_010_800u64;
+        let closed_hour = 1_800_000_000i64;
+        let stale_zero = format!(
+            "processed/summary_bundle/request/year=2027/month=01/day=15/open_bundle=08-{}-c1-n1-h11.parquet",
+            closed_hour * 1000
+        );
+        let due_key = format!(
+            "processed/summary_bundle/request/year=2027/month=01/day=15/open_bundle=08-{}-c2-n2-h22.parquet",
+            (closed_hour + 60) * 1000
+        );
+        let recent_zero = format!(
+            "processed/summary_bundle/request/year=2027/month=01/day=15/open_bundle=10-{}-c3-n3-h33.parquet",
+            (now as i64 - 60) * 1000
+        );
+        let make_head = |entries: BTreeMap<String, u64>| Head {
+            version: VERSION,
+            hour_bundles: BTreeMap::from([(
+                closed_hour,
+                Reference {
+                    key: "processed/_catalog/h08.json".into(),
+                    generation: 1,
+                },
+            )]),
+            bundle_retired: entries,
+            ..Default::default()
+        };
+
+        // Case 1: Only stale 0-tombstones (no due at > 0 deletes) -> still prunes from WATERMARK_KEY.
+        let rt = CleanupRt {
+            kv: RefCell::new(BTreeMap::from([(
+                WATERMARK_KEY.to_owned(),
+                (
+                    1,
+                    json!({ "catalog": make_head(BTreeMap::from([
+                        (stale_zero.clone(), 0),
+                        (recent_zero.clone(), 0),
+                    ])) }),
+                ),
+            )])),
+            objects: RefCell::new(BTreeSet::new()),
+            remaining: Cell::new(16),
+        };
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let rec = rt.admin_get(WATERMARK_KEY).unwrap().unwrap();
+        assert_eq!(cleanup(&store, Some(&rec), 2).unwrap(), 0);
+        let after_head = head(&rt.kv.borrow()[WATERMARK_KEY].1).unwrap();
+        assert_eq!(
+            after_head.bundle_retired,
+            BTreeMap::from([(recent_zero.clone(), 0)])
+        );
+
+        // Case 2: Due at > 0 delete in a closed hour is deleted AND pruned cleanly alongside stale 0-tombstones.
+        let rt2 = CleanupRt {
+            kv: RefCell::new(BTreeMap::from([(
+                WATERMARK_KEY.to_owned(),
+                (
+                    1,
+                    json!({ "catalog": make_head(BTreeMap::from([
+                        (stale_zero, 0),
+                        (due_key.clone(), now - 1),
+                        (recent_zero.clone(), 0),
+                    ])) }),
+                ),
+            )])),
+            objects: RefCell::new(BTreeSet::from([due_key.clone()])),
+            remaining: Cell::new(16),
+        };
+        let store2 = Store {
+            runtime: &rt2,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let rec2 = rt2.admin_get(WATERMARK_KEY).unwrap().unwrap();
+        assert_eq!(cleanup(&store2, Some(&rec2), 2).unwrap(), 1);
+        assert!(!rt2.objects.borrow().contains(&due_key));
+        let after_head2 = head(&rt2.kv.borrow()[WATERMARK_KEY].1).unwrap();
+        assert_eq!(
+            after_head2.bundle_retired,
+            BTreeMap::from([(recent_zero, 0)])
         );
     }
 }

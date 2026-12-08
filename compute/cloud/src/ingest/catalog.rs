@@ -549,6 +549,7 @@ pub fn prepare_reserving<R: Runtime>(
         return Err("catalog_prepare_pending".into());
     }
     let mut head = head(watermark)?;
+    let pass_vcpu_start = store.runtime.vcpu_ms();
     // Version one was only a journal. The approved reset does not import its objects.
     if head.version != VERSION {
         head.days.clear();
@@ -643,7 +644,8 @@ pub fn prepare_reserving<R: Runtime>(
         if work.days.contains_key(day) {
             continue;
         }
-        if runtime.admin_remaining_calls() <= reserve + 1 || !admitted(store) {
+        if runtime.admin_remaining_calls() <= reserve + 1 || !pass_admitted(store, pass_vcpu_start)
+        {
             return pending(&mut work);
         }
         let index = head
@@ -696,7 +698,9 @@ pub fn prepare_reserving<R: Runtime>(
             visited_blocks: BTreeSet::new(),
         });
         while !work.proofs[hour].remaining.is_empty() {
-            if runtime.admin_remaining_calls() <= reserve + 1 || !admitted(store) {
+            if runtime.admin_remaining_calls() <= reserve + 1
+                || !pass_admitted(store, pass_vcpu_start)
+            {
                 return pending(&mut work);
             }
             let proof = work
@@ -759,7 +763,9 @@ pub fn prepare_reserving<R: Runtime>(
             .collect::<Vec<_>>();
         let mut offset = work.offsets.get(hour).copied().unwrap_or(0);
         while offset < entries.len().max(1) {
-            if runtime.admin_remaining_calls() <= reserve + 3 || !admitted(store) {
+            if runtime.admin_remaining_calls() <= reserve + 3
+                || !pass_admitted(store, pass_vcpu_start)
+            {
                 return pending(&mut work);
             }
             let end = (offset + 64).min(entries.len());
@@ -1050,7 +1056,8 @@ pub fn prepare_reserving<R: Runtime>(
         if work.published.contains_key(day) {
             continue;
         }
-        if runtime.admin_remaining_calls() <= reserve + 1 || !admitted(store) {
+        if runtime.admin_remaining_calls() <= reserve + 1 || !pass_admitted(store, pass_vcpu_start)
+        {
             return pending(&mut work);
         }
         let (index, day_key, day_body) = computed_days
@@ -1061,7 +1068,8 @@ pub fn prepare_reserving<R: Runtime>(
         work.published_statistics.insert(*day, index.statistics);
     }
     if work.manifest.is_none() {
-        if runtime.admin_remaining_calls() <= reserve + 1 || !admitted(store) {
+        if runtime.admin_remaining_calls() <= reserve + 1 || !pass_admitted(store, pass_vcpu_start)
+        {
             return pending(&mut work);
         }
         work.manifest = Some(put_manifest(
@@ -1083,6 +1091,7 @@ pub fn prepare_reserving<R: Runtime>(
     head.version = VERSION;
     head.generation = generation;
     head.manifest = Some(key.clone());
+    prune_retired_tombstones(&mut head, runtime.now());
     if batch != "compaction" && !files.is_empty() {
         head.compaction_due = true;
         head.next_compaction_check = runtime
@@ -1166,6 +1175,24 @@ pub(super) fn is_file_published<R: Runtime>(
     Ok(false)
 }
 
+pub(crate) fn prune_retired_tombstones(head: &mut Head, now: u64) {
+    let cutoff = (now as i64).saturating_sub((2 * super::compaction::DELETE_GRACE_S) as i64);
+    head.bundle_retired.retain(|key, at| {
+        if *at > 0 {
+            return true;
+        }
+        let Some((start, end)) = file_bounds(key) else {
+            return false;
+        };
+        let is_open =
+            super::bundle::parse_name(key).is_some_and(|n| n.kind == super::bundle::NameKind::Open);
+        if is_open && head.hour_bundles.contains_key(&start) {
+            return false;
+        }
+        end > cutoff
+    });
+}
+
 pub(crate) fn memory_admitted<R: Runtime>(runtime: &R) -> bool {
     runtime.heap_mib().is_none_or(|heap| heap < 96)
         && runtime
@@ -1175,6 +1202,13 @@ pub(crate) fn memory_admitted<R: Runtime>(runtime: &R) -> bool {
 
 pub fn admitted<R: Runtime>(store: &Store<'_, R>) -> bool {
     store.within_wall() && store.vcpu_ms() < VCPU_STOP_MS && memory_admitted(store.runtime)
+}
+
+fn pass_admitted<R: Runtime>(store: &Store<'_, R>, pass_vcpu_start: u64) -> bool {
+    store.within_wall()
+        && store.runtime.vcpu_ms().saturating_sub(pass_vcpu_start) < VCPU_STOP_MS
+        && store.vcpu_ms() < super::coordinator::VCPU_STOP_MS
+        && memory_admitted(store.runtime)
 }
 
 pub fn retire<R: Runtime>(store: &Store<'_, R>) -> Result<u64, String> {
@@ -1187,6 +1221,7 @@ pub fn retire_reserving<R: Runtime>(store: &Store<'_, R>, reserve: u32) -> Resul
         return Ok(0);
     };
     let mut catalog = head(&record.value)?;
+    let pass_vcpu_start = runtime.vcpu_ms();
     if catalog.version != VERSION || store.service.log_retention_days == 0 {
         return Ok(0);
     }
@@ -1196,7 +1231,8 @@ pub fn retire_reserving<R: Runtime>(store: &Store<'_, R>, reserve: u32) -> Resul
     let cutoff_day = day_start(cutoff);
     let mut partial = None;
     if let Some(key) = catalog.days.get(&cutoff_day) {
-        if runtime.admin_remaining_calls() <= reserve + 1 || !admitted(store) {
+        if runtime.admin_remaining_calls() <= reserve + 1 || !pass_admitted(store, pass_vcpu_start)
+        {
             return Err("catalog_prepare_pending".into());
         }
         let mut day = read_day(store, key)?;
@@ -1248,7 +1284,7 @@ pub fn retire_reserving<R: Runtime>(store: &Store<'_, R>, reserve: u32) -> Resul
     }
     if runtime.admin_remaining_calls()
         < reserve + 3 + u32::from(partial.as_ref().is_some_and(|day| !day.hours.is_empty()))
-        || !admitted(store)
+        || !pass_admitted(store, pass_vcpu_start)
     {
         return Err("catalog_prepare_pending".into());
     }
@@ -1312,6 +1348,7 @@ pub fn retire_reserving<R: Runtime>(store: &Store<'_, R>, reserve: u32) -> Resul
     catalog
         .bundle_retired
         .retain(|key, _| file_bounds(key).is_some_and(|(_, end)| end > cutoff));
+    prune_retired_tombstones(&mut catalog, runtime.now());
     catalog.generation = generation;
     catalog.manifest = Some(key.clone());
     catalog.retirement_grace_until = runtime
@@ -2719,5 +2756,273 @@ mod tests {
         )
         .unwrap();
         assert!(rt.timeouts.borrow().last().unwrap().1 > Duration::from_secs(30));
+    }
+
+    #[test]
+    fn prepare_reserving_measures_vcpu_budget_from_pass_start_not_stage_start() {
+        struct VcpuRt {
+            inner: MockRt,
+            vcpu_ms: Cell<u64>,
+            vcpu_per_get: u64,
+        }
+        impl SetupStores for VcpuRt {
+            fn config_present(&self, n: &str) -> Result<bool, String> {
+                self.inner.config_present(n)
+            }
+            fn secret_present(&self, n: &str) -> Result<bool, String> {
+                self.inner.secret_present(n)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                self.inner.state_linked()
+            }
+        }
+        impl Runtime for VcpuRt {
+            fn config(&self, k: &str) -> Result<Option<String>, String> {
+                self.inner.config(k)
+            }
+            fn secret(&self, k: &str) -> Result<Option<String>, String> {
+                self.inner.secret(k)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                self.inner.random()
+            }
+            fn now(&self) -> u64 {
+                self.inner.now()
+            }
+            fn checks(&self, l: bool) -> Result<Value, String> {
+                self.inner.checks(l)
+            }
+            fn versions(&self) -> Result<Value, String> {
+                self.inner.versions()
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                self.inner.compute_service_id()
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                self.inner.compute_service_version()
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+                self.inner.admin_get(key)
+            }
+            fn admin_cas(&self, k: &str, g: Option<&str>, v: &Value) -> Result<bool, String> {
+                self.inner.admin_cas(k, g, v)
+            }
+            fn admin_remaining_calls(&self) -> u32 {
+                self.inner.admin_remaining_calls()
+            }
+            fn vcpu_ms(&self) -> u64 {
+                self.vcpu_ms.get()
+            }
+            fn admin_fos(&self, request: FosRequest<'_>) -> Result<FosResponse, String> {
+                if request.method == "GET" {
+                    self.vcpu_ms.set(self.vcpu_ms.get() + self.vcpu_per_get);
+                }
+                self.inner.admin_fos(request)
+            }
+            fn admin_fos_etag(
+                &self,
+                request: FosRequest<'_>,
+            ) -> Result<(FosResponse, Option<String>), String> {
+                self.inner.admin_fos_etag(request)
+            }
+        }
+
+        let svc = test_service();
+        let hour = 1_800_000_000i64;
+        let day = day_start(hour);
+        let day_key = "processed/_catalog/day-vcpu.json".to_owned();
+        let day_index = Day {
+            version: VERSION,
+            service_id: Some(svc.service_id.clone()),
+            ..Default::default()
+        };
+        let head = Head {
+            version: VERSION,
+            generation: 5,
+            recent: vec![Event {
+                cursor: "5".into(),
+                generation: 5,
+                committed_at: None,
+                manifest: None,
+            }],
+            days: BTreeMap::from([(day, day_key.clone())]),
+            ..Default::default()
+        };
+        let wm = json!({ "catalog": serde_json::to_value(&head).unwrap() });
+        let new_file = Output {
+            key: "processed/request/year=2027/month=01/day=15/hour=08/window=1800000000-1800000120-0.parquet"
+                .to_owned(),
+            bytes: 128,
+            rows: 10,
+            ..Default::default()
+        };
+
+        // 1. Pre-catalog stage work already spent 220ms (> catalog::VCPU_STOP_MS = 150, < coordinator::VCPU_STOP_MS = 800):
+        //    prepare_reserving must still run and commit when this pass spends < 150ms.
+        let rt = VcpuRt {
+            inner: MockRt {
+                kv: RefCell::new(BTreeMap::new()),
+                objects: RefCell::new(BTreeMap::from([(
+                    day_key.clone(),
+                    serde_json::to_vec(&day_index).unwrap(),
+                )])),
+                remaining: Cell::new(32),
+                gets: Cell::new(0),
+            },
+            vcpu_ms: Cell::new(220),
+            vcpu_per_get: 10,
+        };
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let next = prepare_reserving(
+            &store,
+            &wm,
+            "batch-1",
+            "v2",
+            std::slice::from_ref(&new_file),
+            &[],
+            &[],
+            &[],
+            0,
+        )
+        .expect("pass starting at 220ms must still commit within its 150ms budget");
+        assert_eq!(next["catalog"]["generation"], 6);
+
+        // 2. When the pass itself exceeds VCPU_STOP_MS (150ms) during a day read, it defers with catalog_prepare_pending.
+        let rt_pass_cap = VcpuRt {
+            inner: MockRt {
+                kv: RefCell::new(BTreeMap::new()),
+                objects: RefCell::new(BTreeMap::from([(
+                    day_key.clone(),
+                    serde_json::to_vec(&day_index).unwrap(),
+                )])),
+                remaining: Cell::new(32),
+                gets: Cell::new(0),
+            },
+            vcpu_ms: Cell::new(370),
+            vcpu_per_get: VCPU_STOP_MS,
+        };
+        let store_cap = Store {
+            runtime: &rt_pass_cap,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 220,
+        };
+        assert_eq!(
+            prepare_reserving(
+                &store_cap,
+                &wm,
+                "batch-2",
+                "v2",
+                std::slice::from_ref(&new_file),
+                &[],
+                &[],
+                &[],
+                0,
+            )
+            .err()
+            .as_deref(),
+            Some("catalog_prepare_pending")
+        );
+
+        // 3. When cumulative stage vCPU reaches coordinator::VCPU_STOP_MS (800ms), it defers even with 0 pass vCPU.
+        let rt_stage_cap = VcpuRt {
+            inner: MockRt {
+                kv: RefCell::new(BTreeMap::new()),
+                objects: RefCell::new(BTreeMap::from([(
+                    day_key,
+                    serde_json::to_vec(&day_index).unwrap(),
+                )])),
+                remaining: Cell::new(32),
+                gets: Cell::new(0),
+            },
+            vcpu_ms: Cell::new(super::super::coordinator::VCPU_STOP_MS),
+            vcpu_per_get: 0,
+        };
+        let store_stage = Store {
+            runtime: &rt_stage_cap,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        assert_eq!(
+            prepare_reserving(
+                &store_stage,
+                &wm,
+                "batch-3",
+                "v2",
+                std::slice::from_ref(&new_file),
+                &[],
+                &[],
+                &[],
+                0,
+            )
+            .err()
+            .as_deref(),
+            Some("catalog_prepare_pending")
+        );
+    }
+
+    #[test]
+    fn prune_retired_tombstones_drops_closed_hour_and_expired_zero_entries_only() {
+        let hour_closed = 1_800_000_000i64;
+        let hour_open = hour_closed + 3600;
+        let grace = super::super::compaction::DELETE_GRACE_S as i64;
+        let now = (hour_open + 3600) as u64;
+        let expired_end_ms = ((now as i64 - 2 * grace) * 1000) as u64;
+        let recent_end_ms = ((now as i64 - 60) * 1000) as u64;
+
+        let closed_open = format!(
+            "processed/summary_bundle/request/year=2027/month=01/day=15/open_bundle=08-{expired_end_ms}-c1-n1-h11.parquet"
+        );
+        let closed_open_recent = format!(
+            "processed/summary_bundle/request/year=2027/month=01/day=15/open_bundle=08-{recent_end_ms}-c2-n2-h22.parquet"
+        );
+        let open_hour_recent_zero = format!(
+            "processed/summary_bundle/request/year=2027/month=01/day=15/open_bundle=09-{recent_end_ms}-c3-n3-h33.parquet"
+        );
+        let expired_hour_bundle =
+            "processed/summary_bundle/request/year=2027/month=01/day=15/hour_bundle=08-c1-n1-h44.parquet"
+                .to_owned();
+        let unparseable_zero = "processed/summary_bundle/request/not-a-bundle.parquet".to_owned();
+        let due_pending = format!(
+            "processed/summary_bundle/request/year=2027/month=01/day=15/open_bundle=08-{expired_end_ms}-c4-n4-h55.parquet"
+        );
+
+        let mut head = Head {
+            version: VERSION,
+            hour_bundles: BTreeMap::from([(
+                hour_closed,
+                Reference {
+                    key: "processed/_catalog/h08.json".into(),
+                    generation: 1,
+                },
+            )]),
+            bundle_retired: BTreeMap::from([
+                (closed_open, 0),
+                (closed_open_recent, 0),
+                (open_hour_recent_zero.clone(), 0),
+                (expired_hour_bundle, 0),
+                (unparseable_zero, 0),
+                (due_pending.clone(), now + 300),
+            ]),
+            ..Default::default()
+        };
+
+        prune_retired_tombstones(&mut head, now);
+        assert_eq!(
+            head.bundle_retired,
+            BTreeMap::from([(open_hour_recent_zero, 0), (due_pending, now + 300),])
+        );
     }
 }

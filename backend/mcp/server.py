@@ -202,18 +202,23 @@ def paginate_items_80kib(
     return encoded_items, None
 
 
-def _analyst_clamp_bounds(analyst_session: Any) -> tuple[str | None, str | None]:
+def _analyst_clamp_bounds(
+    analyst_session: Any,
+    *,
+    baseline_hours: float = 168.0,
+    window_hours: float = 24.0,
+) -> tuple[str | None, str | None, str | None]:
     if analyst_session is None:
-        return None, None
-    q_start = getattr(analyst_session, "query_start_time", None)
-    q_end = getattr(analyst_session, "query_end_time", None)
-    q_hours = getattr(analyst_session, "query_window_hours", None)
-    if q_start or q_end:
-        return q_start, q_end
-    if q_hours:
-        now = datetime.now(UTC)
-        return (now - timedelta(hours=float(q_hours))).isoformat(), now.isoformat()
-    return None, None
+        return None, None, None
+    from backend.utils.remote_access import resolve_analyst_insights_clamp
+
+    return resolve_analyst_insights_clamp(
+        getattr(analyst_session, "query_start_time", None),
+        getattr(analyst_session, "query_end_time", None),
+        getattr(analyst_session, "query_window_hours", None),
+        baseline_hours=baseline_hours,
+        window_hours=window_hours,
+    )
 
 
 def _dispatch_tool(
@@ -445,9 +450,13 @@ def _dispatch_tool(
 
         window_hrs = float(params.get("window_size_hrs") or 24.0)
         baseline_hrs = float(params.get("baseline_hours") or 168.0)
-        clamp_start, clamp_end = _analyst_clamp_bounds(analyst_session)
+        clamp_start, clamp_end, clamp_cache_key = _analyst_clamp_bounds(
+            analyst_session, baseline_hours=baseline_hrs, window_hours=window_hrs
+        )
         req_obj = InsightsRequest(window_size_hrs=window_hrs, baseline_hours=baseline_hrs)
-        ins_res = insights_endpoint(hs_service, req_obj, clamp_start, clamp_end, mask_ips=mask_ips)
+        ins_res = insights_endpoint(
+            hs_service, req_obj, clamp_start, clamp_end, mask_ips=mask_ips, clamp_cache_key=clamp_cache_key
+        )
         dumped = ins_res.model_dump() if hasattr(ins_res, "model_dump") else dict(ins_res)
         cards = list(dumped.get("insights") or [])
         if detail == "summary":
@@ -492,24 +501,32 @@ def _dispatch_tool(
 
     if name == "fla_rum_request_pivot":
         from backend.high_scale.rum import hs_rum_waterfall, rum_live_events
+        from backend.utils.remote_access import resolve_rum_lookup_window
 
         rid = params.get("rid")
         trace_id = params.get("trace_id")
         edge_sid = params.get("edge_sid")
         url = params.get("url")
         timestamp = params.get("timestamp")
-        if timestamp is not None and analyst_session is not None:
-            timestamp, _ = _session_window_bounds(analyst_session, str(timestamp), str(timestamp))
-        elif analyst_session is not None and (rid or trace_id or edge_sid):
-            _session_window_bounds(analyst_session, None, None)
-        if rid or trace_id or edge_sid or (url and timestamp):
+        ts_str = str(timestamp) if timestamp is not None else None
+        if edge_sid and mask_ips:
+            raise ValueError("edge_sid lookup is not permitted when PII masking is enabled")
+        if rid or trace_id or edge_sid or (url and ts_str):
+            w_start, w_end = resolve_rum_lookup_window(
+                lambda s, e: _session_window_bounds(analyst_session, s, e),
+                ts_str,
+                half_window=timedelta(minutes=5),
+                default_lookback=timedelta(hours=24),
+            )
             wf = hs_rum_waterfall(
                 hs_service,
                 rid=str(rid) if rid else None,
                 trace_id=str(trace_id) if trace_id else None,
                 edge_sid=str(edge_sid) if edge_sid else None,
                 url=str(url) if url else None,
-                timestamp=str(timestamp) if timestamp else None,
+                timestamp=ts_str,
+                start_time=w_start,
+                end_time=w_end,
             )
             found = bool(wf.get("found"))
             return [wf], ("complete" if found else "partial"), ("none" if found else "not_found")
@@ -550,7 +567,7 @@ def handle_mcp_request(
     except Exception as exc:
         return McpJsonRpcResponse(
             id=req.id,
-            error=make_error(-32603, f"Internal error: {exc}"),
+            error=make_error(-32603, f"Internal error: {redact_error_text(str(exc))}"),
         )
 
 
@@ -596,6 +613,11 @@ def _handle_mcp_request_inner(
     if service_id and allowed_services is not None and service_id not in allowed_services:
         return McpJsonRpcResponse(id=req.id, error=make_error(-32603, "Service not authorized"))
 
+    if analyst_session is not None:
+        from backend.utils.auth import mask_ips_for
+
+        mask_ips = bool(mask_ips or mask_ips_for(analyst_session))
+
     try:
         items, coverage, limitation = _dispatch_tool(
             name,
@@ -611,7 +633,7 @@ def _handle_mcp_request_inner(
     except Exception as exc:
         err_name = type(exc).__name__.lower()
         if "sqlvalidationerror" in err_name or "httpexception" in err_name:
-            return McpJsonRpcResponse(id=req.id, error=make_error(-32602, str(exc)))
+            return McpJsonRpcResponse(id=req.id, error=make_error(-32602, redact_error_text(str(exc))))
         items, coverage, limitation = [], "partial", redact_error_text(str(exc) or "query_failed")
 
     if mask_ips:

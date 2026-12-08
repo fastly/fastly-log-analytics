@@ -537,22 +537,31 @@ fn is_sustained_replay(cookie_value: &str, now_secs: u32) -> bool {
 }
 
 fn check_replay_hash(h: u64, now_secs: u32) -> bool {
+    check_replay_hash_in(&REPLAY_HASH, &REPLAY_FIRST_SEEN, h, now_secs)
+}
+
+fn check_replay_hash_in(
+    hashes: &[AtomicU64; REPLAY_CACHE_SIZE],
+    first_seen: &[AtomicU64; REPLAY_CACHE_SIZE],
+    h: u64,
+    now_secs: u32,
+) -> bool {
     let start = (h as usize) & (REPLAY_CACHE_SIZE - 1);
     let mut expired_idx: Option<usize> = None;
     let mut oldest: Option<(u32, usize)> = None;
     for probe in 0..REPLAY_PROBES {
         let idx = (start + probe) & (REPLAY_CACHE_SIZE - 1);
-        let slot = REPLAY_HASH[idx].load(Ordering::Acquire);
+        let slot = hashes[idx].load(Ordering::Acquire);
         if slot == h {
-            let first = REPLAY_FIRST_SEEN[idx].load(Ordering::Acquire) as u32;
+            let first = first_seen[idx].load(Ordering::Acquire) as u32;
             return now_secs.saturating_sub(first) > REPLAY_WINDOW_S;
         }
         if slot == 0 {
-            REPLAY_FIRST_SEEN[idx].store(u64::from(now_secs), Ordering::Release);
-            REPLAY_HASH[idx].store(h, Ordering::Release);
+            first_seen[idx].store(u64::from(now_secs), Ordering::Release);
+            hashes[idx].store(h, Ordering::Release);
             return false;
         }
-        let first = REPLAY_FIRST_SEEN[idx].load(Ordering::Acquire) as u32;
+        let first = first_seen[idx].load(Ordering::Acquire) as u32;
         if now_secs.saturating_sub(first) > SESSION_IDLE_EXPIRE_S {
             expired_idx.get_or_insert(idx);
         }
@@ -563,8 +572,8 @@ fn check_replay_hash(h: u64, now_secs: u32) -> bool {
     let victim = expired_idx
         .or_else(|| oldest.map(|(_, idx)| idx))
         .unwrap_or(start);
-    REPLAY_FIRST_SEEN[victim].store(u64::from(now_secs), Ordering::Release);
-    REPLAY_HASH[victim].store(h, Ordering::Release);
+    first_seen[victim].store(u64::from(now_secs), Ordering::Release);
+    hashes[victim].store(h, Ordering::Release);
     false
 }
 
@@ -1112,31 +1121,62 @@ mod tests {
 
     #[test]
     fn replay_reclaims_idle_expired_slot_and_evicts_oldest_when_full() {
-        // Use dedicated buckets (0x0f00 and 0x0f80) with unique high bits so parallel tests don't collide.
+        let hashes: [AtomicU64; REPLAY_CACHE_SIZE] = std::array::from_fn(|_| AtomicU64::new(0));
+        let first_seen: [AtomicU64; REPLAY_CACHE_SIZE] = std::array::from_fn(|_| AtomicU64::new(0));
         let bucket_a = 0x0f00u64;
         let hash_a = |k: u64| ((k + 1) << 16) | bucket_a;
-        assert!(!check_replay_hash(hash_a(0), 2_000));
-        assert!(!check_replay_hash(hash_a(1), 2_000));
-        assert!(!check_replay_hash(hash_a(2), 2_000));
+        assert!(!check_replay_hash_in(
+            &hashes,
+            &first_seen,
+            hash_a(0),
+            2_000
+        ));
+        assert!(!check_replay_hash_in(
+            &hashes,
+            &first_seen,
+            hash_a(1),
+            2_000
+        ));
+        assert!(!check_replay_hash_in(
+            &hashes,
+            &first_seen,
+            hash_a(2),
+            2_000
+        ));
         // Slot 3 is old enough to be idle-expired at t=4000 (4000 - 100 = 3900 > 1800)
-        assert!(!check_replay_hash(hash_a(3), 100));
+        assert!(!check_replay_hash_in(&hashes, &first_seen, hash_a(3), 100));
         for k in 4..REPLAY_PROBES as u64 {
-            assert!(!check_replay_hash(hash_a(k), 2_000));
+            assert!(!check_replay_hash_in(
+                &hashes,
+                &first_seen,
+                hash_a(k),
+                2_000
+            ));
         }
-        assert!(!check_replay_hash(hash_a(99), 3_000));
+        assert!(!check_replay_hash_in(
+            &hashes,
+            &first_seen,
+            hash_a(99),
+            3_000
+        ));
         // Slot 0 (t=2000, age=1000 > REPLAY_WINDOW_S) must STILL be present and flagged!
-        assert!(check_replay_hash(hash_a(0), 3_000));
+        assert!(check_replay_hash_in(&hashes, &first_seen, hash_a(0), 3_000));
 
         // Bucket B: all slots < SESSION_IDLE_EXPIRE_S; slot 4 is oldest (t=1000 vs t=1500)
         let bucket_b = 0x0f80u64;
         let hash_b = |k: u64| ((k + 1) << 16) | bucket_b;
         for k in 0..REPLAY_PROBES as u64 {
             let ts = if k == 4 { 1_000 } else { 1_500 };
-            assert!(!check_replay_hash(hash_b(k), ts));
+            assert!(!check_replay_hash_in(&hashes, &first_seen, hash_b(k), ts));
         }
         // Insert 9th hash at t=1600 -> must evict oldest (slot 4, t=1000), keeping slot 0 (t=1500)
-        assert!(!check_replay_hash(hash_b(99), 1_600));
-        assert!(check_replay_hash(hash_b(0), 1_600));
+        assert!(!check_replay_hash_in(
+            &hashes,
+            &first_seen,
+            hash_b(99),
+            1_600
+        ));
+        assert!(check_replay_hash_in(&hashes, &first_seen, hash_b(0), 1_600));
     }
 
     #[test]

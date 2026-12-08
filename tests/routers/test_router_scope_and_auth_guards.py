@@ -903,3 +903,136 @@ def test_saved_view_contains_pii_preserves_safe_bracket_scalars_and_blocks_norma
 
     kept = share_db.filter_saved_views_for_pii([*safe_views, *blocked_views], {"mask_ips": True})
     assert [v["id"] for v in kept] == [v["id"] for v in safe_views]
+
+
+@pytest.mark.security_regression
+def test_rum_waterfall_and_request_log_enforce_analyst_window_clamping(monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.core.request_context import build_request_context
+    from backend.routers.rum import analytics as rum_analytics_mod
+    from tests.conftest import override_request_context
+
+    win_start = datetime(2026, 12, 8, 10, 0, 0, tzinfo=UTC)
+    win_end = datetime(2026, 12, 8, 11, 0, 0, tzinfo=UTC)
+    tb = remote_access.TimeBounds(start=win_start, end=win_end)
+    session = SimpleNamespace(
+        service_ids=["svc-a"],
+        role="analyst_masked",
+        query_start_time=win_start.isoformat(),
+        query_end_time=win_end.isoformat(),
+        query_window_hours=None,
+        pii_policy={"mask_ips": True},
+    )
+    executed: list[tuple[str, dict]] = []
+
+    class _FakeChClient:
+        def execute(self, sql: str, params: dict | None = None):
+            executed.append((sql, dict(params or {})))
+            if "rum_waterfall_req" in sql:
+                return [
+                    {
+                        "timestamp": datetime(2026, 12, 8, 10, 2, 0, tzinfo=UTC),
+                        "rid": "r1",
+                        "trace_id": "t1",
+                        "edge_sid": "e1",
+                        "method": "GET",
+                        "url": "/index.html",
+                        "host": "example.com",
+                        "status": 200,
+                        "cache": "HIT",
+                        "pop": "SJC",
+                        "elapsed_ms": 12.0,
+                        "ttfb_ms": 4.0,
+                        "origin_ttfb_ms": None,
+                        "origin_ttlb_ms": None,
+                        "client_ip": "198.51.100.77",
+                    }
+                ]
+            if "rum_request_log" in sql:
+                return [
+                    {
+                        "timestamp": datetime(2026, 12, 8, 10, 30, 0, tzinfo=UTC),
+                        "rid": "r1",
+                        "method": "GET",
+                        "url": "/index.html",
+                        "host": "example.com",
+                        "status": 200,
+                        "cache": "HIT",
+                        "pop": "SJC",
+                        "country": "US",
+                        "city": "San Jose",
+                        "region": "CA",
+                        "asn": 15169,
+                        "elapsed_ms": 12.0,
+                        "ttfb_ms": 4.0,
+                        "resp_bytes": 512,
+                        "client_ip": "198.51.100.77",
+                        "ua": "Mozilla/5.0",
+                        "proto": "HTTP/2",
+                        "tls": "TLSv1.3",
+                    }
+                ]
+            return []
+
+    hs_svc = SimpleNamespace(service_id="svc-a", client=_FakeChClient())
+    monkeypatch.setattr(
+        "backend.high_scale.ingest_controller.get_high_scale_service_registry",
+        lambda: SimpleNamespace(resolve=lambda _sid: hs_svc),
+    )
+
+    app = FastAPI()
+    app.include_router(rum_analytics_mod.rum_analytics_router)
+    source = {"service_id": "svc-a", "name": "svc-a"}
+    app.dependency_overrides[build_request_context] = override_request_context(
+        source=source, session=session, time_bounds=tb
+    )
+
+    with TestClient(app) as client:
+        # Out-of-window timestamp must be rejected with 400 time_range_empty before any ClickHouse query.
+        r_wf_oob = client.get("/svc-a/rum/waterfall", params={"rid": "r1", "timestamp": "2026-12-08T09:58:00Z"})
+        assert r_wf_oob.status_code == 400
+        assert r_wf_oob.json()["detail"]["time_range_empty"] is True
+        assert executed == []
+
+        r_rl_oob = client.get("/svc-a/rum/request-log", params={"req_id": "r1", "timestamp": "2026-12-08T09:00:00Z"})
+        assert r_rl_oob.status_code == 400
+        assert r_rl_oob.json()["detail"]["time_range_empty"] is True
+        assert executed == []
+
+        # Boundary-adjacent timestamp (10:02) must clamp +/-5m to [10:00, 10:07], never leaking into 09:57.
+        r_wf_ok = client.get("/svc-a/rum/waterfall", params={"rid": "r1", "timestamp": "2026-12-08T10:02:00Z"})
+        assert r_wf_ok.status_code == 200
+        assert executed
+        for _sql, p in executed:
+            assert p["start"] == win_start
+            assert p["end"] == datetime(2026, 12, 8, 10, 7, 0, tzinfo=UTC)
+        assert r_wf_ok.json()["waterfall"]["spans"][0]["client_ip"] == "198.51.100.xxx"
+
+        # Omitted timestamp in waterfall must scan only [win_start, win_end], not [now-24h, now].
+        executed.clear()
+        r_wf_omitted = client.get("/svc-a/rum/waterfall", params={"rid": "r1"})
+        assert r_wf_omitted.status_code == 200
+        for _sql, p in executed:
+            assert p["start"] == win_start
+            assert p["end"] == win_end
+
+        # Boundary-adjacent request-log timestamp (10:30) must clamp +/-2h to [10:00, 11:00].
+        executed.clear()
+        r_rl_ok = client.get("/svc-a/rum/request-log", params={"req_id": "r1", "timestamp": "2026-12-08T10:30:00Z"})
+        assert r_rl_ok.status_code == 200
+        assert len(executed) == 1
+        assert executed[0][1]["start"] == win_start
+        assert executed[0][1]["end"] == win_end
+        assert r_rl_ok.json()["request"]["client_ip"] == "[redacted]"
+
+        # Masked analysts cannot pivot on session token edge_sid or trigger 500 on extreme timestamps.
+        r_wf_sid = client.get("/svc-a/rum/waterfall", params={"edge_sid": "sess-secret"})
+        assert r_wf_sid.status_code == 403
+        r_wf_ext = client.get("/svc-a/rum/waterfall", params={"rid": "r1", "timestamp": "0001-01-01T00:00:00Z"})
+        assert r_wf_ext.status_code == 400
+
+        # Omitted timestamp in request-log must scan [win_start, win_end].
+        executed.clear()
+        r_rl_omitted = client.get("/svc-a/rum/request-log", params={"req_id": "r1"})
+        assert r_rl_omitted.status_code == 200
+        assert executed[0][1]["start"] == win_start
+        assert executed[0][1]["end"] == win_end

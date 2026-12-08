@@ -637,10 +637,10 @@ def get_groups_for_api() -> list:
                 "requires": info.get("requires"),
                 "note": info.get("note"),
                 "recommended_with": info.get("recommended_with"),
-                **({"ngwaf_only": True} if info.get("ngwaf_only") else {}),
                 "total_bytes": sum(f["typical_bytes"] for f in fields),
                 "default_bytes": sum(f["typical_bytes"] for f in fields if not f.get("default_off")),
                 "fields": [f["id"] for f in fields],
+                **({"ngwaf_only": True} if info.get("ngwaf_only") else {}),
             }
         )
     return result
@@ -1205,13 +1205,10 @@ def get_numeric_query_columns() -> frozenset[str]:
         and str(entry.get("sql_type", "")).upper() in _NUMERIC_SQL_TYPES
     }
     cols.update({"ts_ms", "metric_value", "error_line", "error_col"})
-    try:
-        for src in (_CMCD_CUSTOM_FIELDS, _RUM_CUSTOM_FIELDS, _SCORING_CUSTOM_FIELDS):
-            for f in src:
-                if str(f.get("sql_type", "")).upper() in _NUMERIC_SQL_TYPES:
-                    cols.add(str(f["name"]).lower())
-    except Exception:
-        pass
+    for src in (_CMCD_CUSTOM_FIELDS, _RUM_CUSTOM_FIELDS, _SCORING_CUSTOM_FIELDS):
+        for f in src:
+            if str(f.get("sql_type", "")).upper() in _NUMERIC_SQL_TYPES:
+                cols.add(str(f["name"]).lower())
     return frozenset(cols)
 
 

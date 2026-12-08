@@ -1084,6 +1084,9 @@ def rum_request_log(
     service: HighScaleService,
     req_id: str,
     timestamp: str | None = None,
+    *,
+    start_time: str | None = None,
+    end_time: str | None = None,
 ) -> dict[str, Any]:
     """Look up the matching edge request log row by ``_cf_rid`` for a RUM event."""
     clean_rid = req_id.strip()
@@ -1092,7 +1095,13 @@ def rum_request_log(
 
     params: dict[str, Any] = {"service_id": service.service_id, "req_id": clean_rid}
     clauses = [*visible_fact_clauses("request"), "_cf_rid = {req_id:String}"]
-    if timestamp:
+    if start_time is not None or end_time is not None:
+        start_dt, end_dt = parse_time_window(
+            start_time, end_time, default=timedelta(days=7), utc=True, now=datetime.now(UTC)
+        )
+        params["start"] = start_dt
+        params["end"] = end_dt
+    elif timestamp:
         start_dt, end_dt = parse_time_window(timestamp, timestamp, utc=True, now=datetime.now(UTC))
         params["start"] = start_dt - timedelta(hours=2)
         params["end"] = end_dt + timedelta(hours=2)
@@ -1149,13 +1158,22 @@ def hs_rum_waterfall(
     edge_sid: str | None = None,
     url: str | None = None,
     timestamp: str | None = None,
+    *,
+    start_time: str | None = None,
+    end_time: str | None = None,
 ) -> dict[str, Any]:
     """Fetch interleaved span timeline and related data for a RUM waterfall."""
     if not (rid or trace_id or edge_sid or (url and timestamp)):
         raise ValueError("Must provide rid, trace_id, edge_sid, or url+timestamp")
 
     params: dict[str, Any] = {"service_id": service.service_id}
-    if timestamp:
+    if start_time is not None or end_time is not None:
+        start_dt, end_dt = parse_time_window(
+            start_time, end_time, default=timedelta(hours=24), utc=True, now=datetime.now(UTC)
+        )
+        params["start"] = start_dt
+        params["end"] = end_dt
+    elif timestamp:
         start_dt, end_dt = parse_time_window(timestamp, timestamp, utc=True, now=datetime.now(UTC))
         params["start"] = start_dt - timedelta(minutes=5)
         params["end"] = end_dt + timedelta(minutes=5)

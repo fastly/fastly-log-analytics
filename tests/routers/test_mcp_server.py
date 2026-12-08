@@ -268,3 +268,126 @@ def test_mcp_query_sql_blocks_archive_logs_for_masked_analyst(monkeypatch: pytes
     assert res.error is not None
     assert res.error.code == -32602
     assert "archive" in res.error.message.lower()
+
+
+def test_mcp_rum_request_pivot_enforces_analyst_window_and_session_mask_ips(monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+    from datetime import UTC, datetime
+
+    _MCP_RESULT_CACHE.clear()
+    win_start = datetime(2026, 12, 8, 10, 0, 0, tzinfo=UTC)
+    win_end = datetime(2026, 12, 8, 11, 0, 0, tzinfo=UTC)
+    calls: list[dict[str, object]] = []
+
+    def _fake_waterfall(
+        hs_service, rid=None, trace_id=None, edge_sid=None, url=None, timestamp=None, *, start_time=None, end_time=None
+    ):
+        calls.append({"rid": rid, "timestamp": timestamp, "start_time": start_time, "end_time": end_time})
+        return {
+            "found": True,
+            "waterfall": {
+                "timestamp": "2026-12-08T10:02:00Z",
+                "rid": rid or "r1",
+                "client_ip": "198.51.100.42",
+                "url": "/home",
+            },
+        }
+
+    monkeypatch.setattr(
+        "backend.high_scale.ingest_controller.get_high_scale_service_registry",
+        lambda: SimpleNamespace(resolve=lambda _sid: SimpleNamespace(service_id="svc1", client=MagicMock())),
+    )
+    monkeypatch.setattr("backend.high_scale.rum.hs_rum_waterfall", _fake_waterfall)
+
+    session = SimpleNamespace(
+        service_ids=["svc1"],
+        role="analyst_masked",
+        query_start_time=win_start.isoformat(),
+        query_end_time=win_end.isoformat(),
+        query_window_hours=None,
+        pii_policy={"mask_ips": True},
+    )
+
+    # 1. Valid in-window timestamp must NOT fail with "clamped time range is empty", and must pass clamped bounds + mask IPs even when caller leaves mask_ips=False.
+    res_in = handle_mcp_request(
+        McpJsonRpcRequest(
+            jsonrpc="2.0",
+            method="tools/call",
+            params={
+                "name": "fla_rum_request_pivot",
+                "service_id": "svc1",
+                "rid": "r1",
+                "timestamp": "2026-12-08T10:02:00Z",
+            },
+            id=201,
+        ),
+        mask_ips=False,
+        allowed_services={"svc1"},
+        is_admin=False,
+        analyst_session=session,
+    )
+    assert res_in.error is None, res_in.error
+    assert len(calls) == 1
+    assert calls[0]["start_time"] == win_start.isoformat()
+    assert calls[0]["end_time"] == datetime(2026, 12, 8, 10, 7, 0, tzinfo=UTC).isoformat()
+    payload = json.loads(res_in.result["content"][0]["text"])
+    assert "198.51.100.42" not in json.dumps(payload)
+
+    # 2. Out-of-window timestamp must return JSON-RPC -32602 error before calling waterfall.
+    calls.clear()
+    res_oob = handle_mcp_request(
+        McpJsonRpcRequest(
+            jsonrpc="2.0",
+            method="tools/call",
+            params={
+                "name": "fla_rum_request_pivot",
+                "service_id": "svc1",
+                "rid": "r1",
+                "timestamp": "2026-12-08T09:58:00Z",
+            },
+            id=202,
+        ),
+        mask_ips=False,
+        allowed_services={"svc1"},
+        is_admin=False,
+        analyst_session=session,
+    )
+    assert res_oob.error is not None
+    assert res_oob.error.code == -32602
+    assert calls == []
+
+    # 3. Omitted timestamp must forward clamped window bounds to hs_rum_waterfall (never discarding _session_window_bounds).
+    calls.clear()
+    res_omit = handle_mcp_request(
+        McpJsonRpcRequest(
+            jsonrpc="2.0",
+            method="tools/call",
+            params={"name": "fla_rum_request_pivot", "service_id": "svc1", "rid": "r1"},
+            id=203,
+        ),
+        mask_ips=False,
+        allowed_services={"svc1"},
+        is_admin=False,
+        analyst_session=session,
+    )
+    assert res_omit.error is None, res_omit.error
+    assert calls[0]["start_time"] == win_start.isoformat()
+    assert calls[0]["end_time"] == win_end.isoformat()
+
+    # 4. Masked analyst cannot pivot by edge_sid session token.
+    calls.clear()
+    res_sid = handle_mcp_request(
+        McpJsonRpcRequest(
+            jsonrpc="2.0",
+            method="tools/call",
+            params={"name": "fla_rum_request_pivot", "service_id": "svc1", "edge_sid": "sess-secret"},
+            id=204,
+        ),
+        mask_ips=False,
+        allowed_services={"svc1"},
+        is_admin=False,
+        analyst_session=session,
+    )
+    assert res_sid.error is not None
+    assert res_sid.error.code == -32602
+    assert calls == []

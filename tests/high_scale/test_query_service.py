@@ -1148,7 +1148,12 @@ def test_perf_filters_against_request_facts_and_validation() -> None:
     assert "ORDER BY avg_ms DESC NULLS LAST" in c_sort.sql_for("top_urls")[0] and "NOT IN" in c_sort.sql_for("top_asns")[0]  # fmt: skip
 
     with pytest.raises(ValueError, match="unsupported"):
-        _run_perf(_PerfClient(), _perf_req(filters={"not_a_field": FilterSpec(mode="include", values=["x"])}))
+        _run_perf(_PerfClient(), _perf_req(filters={"_tunnel_requests": FilterSpec(mode="include", values=["x"])}))
+    with pytest.raises(ValueError, match="unsupported"):
+        _run_perf(_PerfClient(), _perf_req(filters={"1bad": FilterSpec(mode="include", values=["x"])}))
+    custom_client = _PerfClient()
+    _run_perf(custom_client, _perf_req(filters={"not_a_field": FilterSpec(mode="include", values=["x"])}))
+    assert any("custom_fields" in sql and "not_a_field" in str(params) for sql, params in custom_client.calls)
 
     c_empty = _PerfClient()
     _run_perf(c_empty, _perf_req(filters={"country": FilterSpec(mode="include", values=[])}), sections={"waterfall"})

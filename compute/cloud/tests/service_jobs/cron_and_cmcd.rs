@@ -1198,7 +1198,7 @@ fn spoofed_continue_without_tick_pass_does_not_suppress_clock_continuation() {
         continued: RefCell::new(Vec::new()),
     };
 
-    // 1. Spoofed x-flp-continue: 20 WITHOUT x-flp-tick-pass must NOT suppress self-continuation on /_tick or /_flush!
+    // 1. Spoofed x-flp-continue: 3 WITHOUT x-flp-tick-pass must NOT suppress self-continuation on /_tick or /_flush!
     for path in ["/_tick", "/_flush"] {
         rt.continued.borrow_mut().clear();
         let spoofed = Request {
@@ -1206,7 +1206,7 @@ fn spoofed_continue_without_tick_pass_does_not_suppress_clock_continuation() {
             path: path.into(),
             headers: BTreeMap::from([
                 ("x-flp-front-key".into(), "fixture-front-key".into()),
-                ("x-flp-continue".into(), "20".into()),
+                ("x-flp-continue".into(), "3".into()),
             ]),
             body: vec![],
         };
@@ -1215,17 +1215,17 @@ fn spoofed_continue_without_tick_pass_does_not_suppress_clock_continuation() {
         assert_eq!(
             *rt.continued.borrow(),
             vec![(path.to_owned(), 1)],
-            "spoofed x-flp-continue: 20 without x-flp-tick-pass suppressed continuation on {path}"
+            "spoofed x-flp-continue: 3 without x-flp-tick-pass suppressed continuation on {path}"
         );
 
-        // Wrong x-flp-tick-pass value ("0") must ALSO ignore spoofed x-flp-continue: 20:
+        // Wrong x-flp-tick-pass value ("0") must ALSO ignore spoofed x-flp-continue: 3:
         rt.continued.borrow_mut().clear();
         let bad_pass = Request {
             method: "GET".into(),
             path: path.into(),
             headers: BTreeMap::from([
                 ("x-flp-front-key".into(), "fixture-front-key".into()),
-                ("x-flp-continue".into(), "20".into()),
+                ("x-flp-continue".into(), "3".into()),
                 ("x-flp-tick-pass".into(), "0".into()),
             ]),
             body: vec![],
@@ -1234,30 +1234,30 @@ fn spoofed_continue_without_tick_pass_does_not_suppress_clock_continuation() {
         assert_eq!(resp_bad.status, 200, "path={path}");
         assert_eq!(*rt.continued.borrow(), vec![(path.to_owned(), 1)]);
 
-        // Authorized continuation (x-flp-tick-pass: 1 + x-flp-continue: 4) advances to depth 5:
+        // Authorized continuation (x-flp-tick-pass: 1 + x-flp-continue: 2) advances to depth 3:
         rt.continued.borrow_mut().clear();
         let auth_mid = Request {
             method: "GET".into(),
             path: path.into(),
             headers: BTreeMap::from([
                 ("x-flp-front-key".into(), "fixture-front-key".into()),
-                ("x-flp-continue".into(), "4".into()),
+                ("x-flp-continue".into(), "2".into()),
                 ("x-flp-tick-pass".into(), "1".into()),
             ]),
             body: vec![],
         };
         let resp_mid = Shell::new(&rt, &store, &[]).handle(&auth_mid);
         assert_eq!(resp_mid.status, 200, "path={path}");
-        assert_eq!(*rt.continued.borrow(), vec![(path.to_owned(), 5)]);
+        assert_eq!(*rt.continued.borrow(), vec![(path.to_owned(), 3)]);
 
-        // Authorized continuation at cap (x-flp-tick-pass: 1 + x-flp-continue: 20) stops chaining:
+        // Authorized continuation at cap (x-flp-tick-pass: 1 + x-flp-continue: 3) stops chaining:
         rt.continued.borrow_mut().clear();
         let auth_cap = Request {
             method: "GET".into(),
             path: path.into(),
             headers: BTreeMap::from([
                 ("x-flp-front-key".into(), "fixture-front-key".into()),
-                ("x-flp-continue".into(), "20".into()),
+                ("x-flp-continue".into(), "3".into()),
                 ("x-flp-tick-pass".into(), "1".into()),
             ]),
             body: vec![],
@@ -1266,7 +1266,7 @@ fn spoofed_continue_without_tick_pass_does_not_suppress_clock_continuation() {
         assert_eq!(resp_cap.status, 200, "path={path}");
         assert!(
             rt.continued.borrow().is_empty(),
-            "authorized cap at depth 20 must stop chaining on {path}"
+            "authorized cap at depth 3 must stop chaining on {path}"
         );
     }
 }

@@ -454,8 +454,9 @@ struct Trace {
 }
 
 /// Consecutive self-continued clock turns before the probes take over again, so a job that keeps
-/// reporting work left can't chain executions without end.
-pub const MAX_CLOCK_CONTINUATIONS: u32 = 20;
+/// reporting work left can't chain executions without end (3 continuations = 4 turns = 8 front
+/// POP visits across edge+shield, staying within Fastly's loop-detection limit).
+pub const MAX_CLOCK_CONTINUATIONS: u32 = 3;
 
 /// The depth the continuation of a clock request carries (its `x-flp-continue` plus one), or
 /// `None` once the chain reaches [`MAX_CLOCK_CONTINUATIONS`].
@@ -2698,18 +2699,16 @@ mod tests {
             body: vec![],
         };
         assert_eq!(next_continuation(&tick(None)), Some(1));
-        assert_eq!(next_continuation(&tick(Some("4"))), Some(5));
-        assert_eq!(next_continuation(&tick(Some("junk"))), Some(1));
         assert_eq!(
-            next_continuation(&tick(Some("19"))),
+            next_continuation(&tick(Some("2"))),
             Some(MAX_CLOCK_CONTINUATIONS)
         );
-        assert_eq!(next_continuation(&tick(Some("20"))), None);
+        assert_eq!(next_continuation(&tick(Some("3"))), None);
         // Spoofed x-flp-continue without front-verified x-flp-tick-pass: 1 is ignored.
         let spoofed = Request {
             method: "GET".into(),
             path: "/_tick".into(),
-            headers: BTreeMap::from([("x-flp-continue".into(), "20".into())]),
+            headers: BTreeMap::from([("x-flp-continue".into(), "3".into())]),
             body: vec![],
         };
         assert_eq!(next_continuation(&spoofed), Some(1));
@@ -3038,7 +3037,7 @@ mod tests {
             path: "/_tick".into(),
             headers: BTreeMap::from([
                 ("x-flp-tick-pass".into(), "1".into()),
-                ("x-flp-continue".into(), "3".into()),
+                ("x-flp-continue".into(), "2".into()),
             ]),
             body: vec![],
         };
@@ -3066,7 +3065,7 @@ mod tests {
         // A stale record still wants a run: continue one level deeper.
         seed(&rt, crate::admin::schedule::Sched::default());
         Shell::new(&rt, &store, &[]).continue_clock(&tick, "/_tick");
-        assert_eq!(*rt.continued.borrow(), vec![("/_tick".to_owned(), 4)]);
+        assert_eq!(*rt.continued.borrow(), vec![("/_tick".to_owned(), 3)]);
 
         let fresh = MemRuntime {
             shield: true,

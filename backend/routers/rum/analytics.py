@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from datetime import timedelta
 from types import SimpleNamespace
 from typing import Annotated, Any
 
@@ -206,15 +207,37 @@ async def rum_waterfall(
             status_code=400,
             detail=make_error("missing_query", "Must provide one of rid, trace_id, edge_sid, or url+timestamp"),
         )
+    if edge_sid and mask_ips_for(ctx.analyst_session):
+        raise HTTPException(
+            status_code=403,
+            detail=make_error("edge_sid_restricted", "edge_sid lookup is not permitted when PII masking is enabled"),
+        )
 
     high_scale_service = ctx.high_scale
     if high_scale_service is None:
         return {"found": False, "waterfall": None}
 
     from backend.high_scale.rum import hs_rum_waterfall
+    from backend.utils.remote_access import resolve_rum_lookup_window
 
     try:
-        res = await asyncio.to_thread(hs_rum_waterfall, high_scale_service, rid, trace_id, edge_sid, url, timestamp)
+        start_time, end_time = resolve_rum_lookup_window(
+            ctx.clamp,
+            timestamp,
+            half_window=timedelta(minutes=5),
+            default_lookback=timedelta(hours=24),
+        )
+        res = await asyncio.to_thread(
+            hs_rum_waterfall,
+            high_scale_service,
+            rid,
+            trace_id,
+            edge_sid,
+            url,
+            timestamp,
+            start_time=start_time,
+            end_time=end_time,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=make_error("invalid_query", redact_error_text(str(exc)))) from exc
 
@@ -243,9 +266,27 @@ async def rum_request_log(
         return {"found": False, "req_id": clean_rid, "request": None}
 
     from backend.high_scale.rum import rum_request_log as hs_rum_request_log
+    from backend.utils.remote_access import resolve_rum_lookup_window
 
     try:
-        res = await asyncio.to_thread(hs_rum_request_log, high_scale_service, clean_rid, timestamp)
+        start_time, end_time = resolve_rum_lookup_window(
+            ctx.clamp,
+            timestamp,
+            half_window=timedelta(hours=2),
+            default_lookback=timedelta(days=7),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=make_error("invalid_query", redact_error_text(str(exc)))) from exc
+
+    try:
+        res = await asyncio.to_thread(
+            hs_rum_request_log,
+            high_scale_service,
+            clean_rid,
+            timestamp,
+            start_time=start_time,
+            end_time=end_time,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=make_error("invalid_req_id", "Invalid request ID")) from exc
 

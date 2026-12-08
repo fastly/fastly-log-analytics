@@ -11,7 +11,7 @@ import re
 import secrets
 import sys
 import time
-from collections.abc import MutableMapping
+from collections.abc import Callable, MutableMapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -1404,6 +1404,45 @@ def clamp_or_400(
     return start.isoformat(), end.isoformat()
 
 
+def resolve_rum_lookup_window(
+    clamp_fn: Callable[[str | None, str | None], tuple[str | None, str | None]],
+    timestamp: str | None,
+    *,
+    half_window: timedelta,
+    default_lookback: timedelta,
+) -> tuple[str | None, str | None]:
+    """Clamp a single-timestamp or open-window RUM lookup against analyst bounds."""
+    if timestamp is not None:
+        clean_ts = timestamp.strip()
+        ts_dt = parse_iso_utc(clean_ts) if clean_ts else None
+        if ts_dt is None:
+            raise ValueError("Invalid timestamp")
+        try:
+            pt_start, pt_end = clamp_fn(
+                (ts_dt - timedelta(milliseconds=1)).isoformat(),
+                (ts_dt + timedelta(milliseconds=1)).isoformat(),
+            )
+            c_pt_start = parse_iso_utc(pt_start) if pt_start else None
+            c_pt_end = parse_iso_utc(pt_end) if pt_end else None
+            if c_pt_start is None or c_pt_end is None or not c_pt_start <= ts_dt <= c_pt_end:
+                raise HTTPException(
+                    status_code=400,
+                    detail={"error": "clamped time range is empty", "time_range_empty": True},
+                )
+            return clamp_fn((ts_dt - half_window).isoformat(), (ts_dt + half_window).isoformat())
+        except OverflowError as exc:
+            raise ValueError("Invalid timestamp") from exc
+
+    c_start, c_end = clamp_fn(None, None)
+    if c_start is None and c_end is None:
+        return None, None
+    s_dt = parse_iso_utc(c_start) if c_start else None
+    e_dt = parse_iso_utc(c_end) if c_end else None
+    if s_dt is not None and e_dt is not None and (e_dt - s_dt) > default_lookback:
+        s_dt = e_dt - default_lookback
+    return (s_dt.isoformat() if s_dt is not None else c_start, e_dt.isoformat() if e_dt is not None else c_end)
+
+
 __all__ = [
     "ADMIN_GATEWAY_HEADER",
     "ALT_ADMIN_GATEWAY_HEADER",
@@ -1476,6 +1515,7 @@ __all__ = [
     "require_owned_row",
     "require_service_in_scope",
     "resolve_analyst_insights_clamp",
+    "resolve_rum_lookup_window",
     "safe_audit_email",
     "set_analyst_session_cookies",
     "validate_admin_gateway_config",
