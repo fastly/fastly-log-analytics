@@ -13,6 +13,7 @@ import { BotsSection } from '@/app/security/_sections/BotsSection'
 import {
   HeaderAnomaliesSection,
   NetworkSection,
+  ThreatIntelPanel,
 } from '@/app/security/_sections/ThreatIntelSection'
 import { ProxyWatchdogSection } from '@/app/security/_sections/ProxyWatchdogSection'
 import { botColumns, cipherColumns, type TlsCipher, type WellknownBot } from '@/app/security/_sections/botsSectionConfig'
@@ -501,6 +502,8 @@ describe('SecurityClient, BotsSection, HeaderAnomaliesSection, NetworkSection & 
     })
 
     it('renders empty-state messages when arrays are empty', () => {
+      securityActiveFields.add('waf_sig')
+      securityActiveFields.add('ua')
       render(
         <BotsSection
           {...baseProps({
@@ -516,6 +519,73 @@ describe('SecurityClient, BotsSection, HeaderAnomaliesSection, NetworkSection & 
       )
       expect(screen.getAllByText(/no ngwaf bot detections/i).length).toBe(2)
       expect(screen.getAllByTestId('data-table-0').length).toBeGreaterThanOrEqual(3)
+    })
+
+    it.each([false, true])('distinguishes disabled, enabled empty, and populated bot inputs (cloud=%s)', (cloud) => {
+      setCloudModeRuntime(cloud)
+      try {
+        const emptyData = partial<BotsData>({
+          ngwaf_configured: true,
+          ngwaf_verified_bots_ts: [],
+          ngwaf_verified_bots: [],
+          wellknown_bots: [],
+        })
+        const { rerender } = render(<BotsSection {...baseProps({ data: emptyData })} />)
+        expect(screen.getAllByText('Requires NGWAF fields to be enabled in Fastly logging.')).toHaveLength(2)
+        expect(screen.getByText('Requires User-Agent field to be enabled in Fastly logging.')).toBeInTheDocument()
+        expect(screen.queryByText(/no ngwaf bot detections/i)).toBeNull()
+        expect(screen.queryByText(/no known bots detected/i)).toBeNull()
+
+        securityActiveFields.add('ua')
+        for (const field of ['waf_sig', 'ngwaf_action', 'waf_req_id']) {
+          securityActiveFields.add(field)
+          rerender(<BotsSection {...baseProps({ data: emptyData })} />)
+          expect(screen.getAllByText(/no ngwaf bot detections/i)).toHaveLength(2)
+          expect(screen.getByText(/no known bots detected/i)).toBeInTheDocument()
+          securityActiveFields.delete(field)
+        }
+        securityActiveFields.add('waf_req_id')
+
+        const populated = partial<BotsData>({
+          ...emptyData,
+          ngwaf_verified_bots_ts: [{ time: '2026-01-01T00:00:00Z', bot_name: 'OpenAI', count: 12 }],
+          ngwaf_verified_bots: [{ bot_name: 'OpenAI', category: 'search-engine', request_count: 12 }],
+          wellknown_bots: [{ id: 'gb', name: 'Googlebot', category: 'search-engine', request_count: 10, verified_count: 5, impersonator_count: 2, unverified_count: 0, pending_count: 3 }],
+        })
+        rerender(<BotsSection {...baseProps({ data: populated })} />)
+        expect(screen.getByText('OpenAI')).toBeInTheDocument()
+        expect(screen.getByText('Googlebot')).toBeInTheDocument()
+        expect(screen.queryByText(/no ngwaf bot detections/i)).toBeNull()
+      } finally {
+        setCloudModeRuntime(false)
+      }
+    })
+
+    it.each([false, true])('does not label uncaptured proxy data as residential (cloud=%s)', async (cloud) => {
+      setCloudModeRuntime(cloud)
+      useInteractiveDataTableMock = false
+      mockIsDataReady = true
+      mockGet.mockResolvedValue({
+        data: { data: [
+          { tls_fingerprint: 'ja3-a', requests: 2, top_country: 'US', matched_waf_rules_count: 0, bot_percentage: 0, is_anonymized_proxy: false },
+          { tls_fingerprint: 'ja3-b', requests: 1, top_country: 'US', matched_waf_rules_count: 0, bot_percentage: 0, is_anonymized_proxy: true },
+        ] },
+      })
+      try {
+        const props = { serviceId: 'test-svc', startTime: '2026-01-01T00:00:00Z', endTime: '2026-01-01T01:00:00Z' }
+        const { rerender } = renderWithQuery(<ThreatIntelPanel {...props} />, { queryClient })
+        await screen.findByText('ja3-a')
+        expect(screen.queryByText('Residential')).toBeNull()
+        expect(screen.getByText('Unknown')).toBeInTheDocument()
+        expect(screen.getByText('VPN / Proxy / Tor')).toBeInTheDocument()
+
+        securityActiveFields.add('p_type')
+        rerender(<ThreatIntelPanel {...props} />)
+        expect(screen.getByText('Residential')).toBeInTheDocument()
+        expect(screen.getByText('VPN / Proxy / Tor')).toBeInTheDocument()
+      } finally {
+        setCloudModeRuntime(false)
+      }
     })
 
     it('hides NGWAF cards entirely when ngwaf_configured=false or bootstrap ngwaf_configured=false while loading', () => {

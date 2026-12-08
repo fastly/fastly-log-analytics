@@ -53,6 +53,17 @@ export function isCapabilityAvailable(
   return bootstrap[cap] === true
 }
 
+export function areVirtualFieldRequirementsMet(
+  fieldId: string,
+  isFieldActive: (id: string) => boolean,
+): boolean {
+  const prereq = GENERATED_VIRTUAL_FIELD_PREREQS[fieldId]
+  if (!prereq) return isFieldActive(fieldId)
+  const reqAll = prereq.required_fields ?? []
+  const reqAny = prereq.required_any_fields ?? []
+  return reqAll.every(isFieldActive) && (reqAny.length === 0 || reqAny.some(isFieldActive))
+}
+
 export function isVirtualOrCatalogFieldActive(
   fieldId: string,
   {
@@ -69,12 +80,7 @@ export function isVirtualOrCatalogFieldActive(
   if (!prereq) return isFieldActive(fieldId)
   if (!isCapabilityAvailable(prereq.requires_capability, bootstrap)) return false
   if (!activeFieldsReady) return true
-  const reqAll = prereq.required_fields ?? []
-  const reqAny = prereq.required_any_fields ?? []
-  return (
-    reqAll.every((req) => isFieldActive(req)) &&
-    (reqAny.length === 0 || reqAny.some((req) => isFieldActive(req)))
-  )
+  return areVirtualFieldRequirementsMet(fieldId, isFieldActive)
 }
 
 function isDashboardHiddenCustomField(id: string): boolean {

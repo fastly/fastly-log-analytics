@@ -5,7 +5,9 @@ import type { Dispatch, SetStateAction } from 'react'
 import { QueryClientContext } from '@tanstack/react-query'
 import type { ColumnVisibilityState } from '@tanstack/react-table'
 import { useActiveLogFields } from '@/hooks/useBootstrap'
+import { areVirtualFieldRequirementsMet } from '@/hooks/useDashboardCardDefinitions'
 import { queryKeys } from '@/lib/api'
+import { GENERATED_VIRTUAL_FIELD_PREREQS } from '@/lib/generated/catalogMeta.generated'
 import { AnalyticsCard, type AnalyticsCardError } from '@/components/AnalyticsCard'
 import { DataTable, ColumnVisibilityDropdown } from '@/components/DataTable'
 import { DimensionBreakdownCard } from '@/components/DimensionBreakdownCard'
@@ -128,6 +130,18 @@ export function BotsSection({
     approxMark(sum.rollup, 'bot_efficiency.referrals') && '≈ referrals',
   ].filter(Boolean).join(', ')
   const efficiencySuffix = efficiencyMarks ? ` (${efficiencyMarks})` : ''
+  const ngwafEmptyMessage = !ngwafConfigured
+    ? 'Set ngwaf_workspace_id in service settings to enable NGWAF bot tracking.'
+    : !activeFieldsReady
+      ? 'Checking log field settings...'
+      : !areVirtualFieldRequirementsMet('_ngwaf_bot_name', isFieldActive)
+        ? GENERATED_VIRTUAL_FIELD_PREREQS._ngwaf_bot_name.prereq_message
+        : 'No NGWAF bot detections in this time window.'
+  const knownBotsEmptyMessage = !activeFieldsReady
+    ? 'Checking log field settings...'
+    : !areVirtualFieldRequirementsMet('_bot_name', isFieldActive)
+      ? GENERATED_VIRTUAL_FIELD_PREREQS._bot_name.prereq_message
+      : 'No known bots detected. Ensure bot sources are cached in Admin settings.'
   const uaEmptyMsg = isFieldActive('ua')
     ? 'No bot or crawler traffic detected in this time window.'
     : 'Requires User-Agent (ua) field to be enabled in Fastly logging.'
@@ -151,14 +165,7 @@ export function BotsSection({
           >
             {ngwafBotsData.length === 0 && !sum.isLoading ? (
               <div className="flex items-center justify-center h-full text-muted-foreground text-sm text-center px-4">
-                {ngwafConfigured ? (
-                  'No NGWAF bot detections in this time window.'
-                ) : (
-                  <>
-                    Set <code className="mx-1 text-xs bg-muted px-1 rounded">ngwaf_workspace_id</code> in service
-                    settings to enable NGWAF bot tracking.
-                  </>
-                )}
+                {ngwafEmptyMessage}
               </div>
             ) : (
               <PlotlyChart
@@ -199,9 +206,7 @@ export function BotsSection({
               emptyMessage={
                 sum.isLoading
                   ? ''
-                  : ngwafConfigured
-                    ? 'No NGWAF bot detections in this time window.'
-                    : 'Set ngwaf_workspace_id in service settings to enable NGWAF bot tracking.'
+                  : ngwafEmptyMessage
               }
               hideToolbar
               tableContainerClassName="max-h-[280px]"
@@ -235,7 +240,7 @@ export function BotsSection({
           <DataTable
             columns={resolvedBotColumns}
             data={data?.wellknown_bots || []}
-            emptyMessage={isLoading ? '' : 'No known bots detected. Ensure bot sources are cached in Admin settings.'}
+            emptyMessage={isLoading ? '' : knownBotsEmptyMessage}
             hideToolbar
             tableContainerClassName="max-h-[280px]"
             columnVisibility={botVisibility}

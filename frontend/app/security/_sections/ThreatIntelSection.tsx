@@ -24,6 +24,7 @@ import { hasFilterValues } from '@/lib/cloud-engine/rollup-sections'
 
 type TopIpHeader = components['schemas']['TopIpHeaderRow']
 type ThreatIntelItem = components['schemas']['ThreatIntelItem']
+type ThreatIntelRow = ThreatIntelItem & { proxyFieldActive: boolean }
 type SecurityFilters = components['schemas']['SecurityAggregatesRequest']['filters']
 
 const TOP_IP_COLUMN_IDS = ['ip', 'max_header']
@@ -40,6 +41,8 @@ export function ThreatIntelPanel({
   filterPayload?: SecurityFilters
 }) {
   const [isHelpOpen, setIsHelpOpen] = React.useState(false)
+  const { ready: activeFieldsReady, isFieldActive } = useActiveLogFields()
+  const proxyFieldActive = activeFieldsReady && isFieldActive('p_type')
   const hasFilters = hasFilterValues(filterPayload)
 
   const { data: response, isLoading, error } = useServiceQuery<{ data?: ThreatIntelItem[] } | undefined>(
@@ -63,11 +66,15 @@ export function ThreatIntelPanel({
     { enabled: !!serviceId },
   )
   const data = response?.data
+  const tableData = React.useMemo<ThreatIntelRow[]>(
+    () => data?.map((row) => ({ ...row, proxyFieldActive })) ?? [],
+    [data, proxyFieldActive],
+  )
   const rollup = readRollupMeta(response)
   const requestsMark = boundMark(rollup, 'threat_intel.requests')
   const countryMark = approxMark(rollup, 'threat_intel.top_country')
 
-  const columns = React.useMemo<ColumnDef<ThreatIntelItem>[]>(
+  const columns = React.useMemo<ColumnDef<ThreatIntelRow>[]>(
     () => [
       {
         accessorKey: 'tls_fingerprint',
@@ -145,6 +152,8 @@ export function ThreatIntelPanel({
             >
               VPN / Proxy / Tor
             </Badge>
+          ) : !row.original.proxyFieldActive ? (
+            <span className="text-xs text-muted-foreground font-medium">Unknown</span>
           ) : (
             <Badge
               variant="secondary"
@@ -206,7 +215,7 @@ export function ThreatIntelPanel({
       <Card className="col-span-12 border-muted/40 shadow-sm bg-card p-0">
         <DataTable
           columns={columns}
-          data={data || []}
+          data={tableData}
           isLoading={isLoading}
           searchKey="tls_fingerprint"
           initialSorting={[{ id: 'requests', desc: true }]}
