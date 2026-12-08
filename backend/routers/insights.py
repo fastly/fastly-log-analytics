@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import weakref
 from collections import OrderedDict
 from datetime import UTC, datetime, timedelta
-from weakref import WeakKeyDictionary
 
 from fastapi import APIRouter, Depends
 
@@ -35,10 +35,8 @@ insights_router = router
 
 # Per-service semaphore (capacity=1) serialises concurrent insights scans.
 _INSIGHTS_SEMS_MAXSIZE = 256
-_insights_sems_by_loop: WeakKeyDictionary[asyncio.AbstractEventLoop, OrderedDict[str, asyncio.Semaphore]] = (
-    WeakKeyDictionary()
-)
-_fallback_insights_sems: OrderedDict[str, asyncio.Semaphore] = OrderedDict()
+_insights_sems: OrderedDict[str, asyncio.Semaphore] = OrderedDict()
+_insights_sem_loops: dict[str, weakref.ReferenceType[asyncio.AbstractEventLoop] | None] = {}
 _insights_sems_lock = threading.Lock()
 
 
@@ -53,24 +51,24 @@ def _get_insights_sem(
     except RuntimeError:
         loop = None
     with _insights_sems_lock:
-        if loop is None:
-            sems = _fallback_insights_sems
-        else:
-            loop_sems = _insights_sems_by_loop.get(loop)
-            if loop_sems is None:
-                loop_sems = OrderedDict()
-                _insights_sems_by_loop[loop] = loop_sems
-            sems = loop_sems
-        existing = sems.get(service_id)
+        if not _insights_sems and _insights_sem_loops:
+            _insights_sem_loops.clear()
+        existing = _insights_sems.get(service_id)
         if existing is not None:
-            sems.move_to_end(service_id)
-            return existing
-        if len(sems) >= _INSIGHTS_SEMS_MAXSIZE:
-            evict_key = next((k for k, sem in sems.items() if not sem.locked()), None)
+            prev_ref = _insights_sem_loops.get(service_id)
+            prev_loop = prev_ref() if prev_ref is not None else None
+            if (loop is None and prev_ref is None) or (loop is not None and prev_loop is loop):
+                _insights_sems.move_to_end(service_id)
+                return existing
+        if service_id not in _insights_sems and len(_insights_sems) >= _INSIGHTS_SEMS_MAXSIZE:
+            evict_key = next((k for k, sem in _insights_sems.items() if not sem.locked()), None)
             if evict_key is not None:
-                sems.pop(evict_key, None)
+                _insights_sems.pop(evict_key, None)
+                _insights_sem_loops.pop(evict_key, None)
         sem = asyncio.Semaphore(1)
-        sems[service_id] = sem
+        _insights_sems[service_id] = sem
+        _insights_sems.move_to_end(service_id)
+        _insights_sem_loops[service_id] = weakref.ref(loop) if loop is not None else None
         return sem
 
 

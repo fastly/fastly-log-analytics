@@ -575,9 +575,9 @@ async function executeIdentityTransition(
         await Promise.all([import("@/stores/filterStore"), import("@/lib/utils")]);
       useSessionRoleStore.getState().setRole("analyst_masked");
       useServiceStore.setState({ activeServiceId: null, services: [], isInitialized: false });
-      useServiceStore.persist.clearStorage();
+      useServiceStore.persist?.clearStorage?.();
       useDebugStore.setState({ enabled: false, apiCallsEnabled: false, queries: [], apiCalls: [] });
-      useDebugStore.persist.clearStorage();
+      useDebugStore.persist?.clearStorage?.();
       setActiveServiceCookie(null);
     } catch {
     }

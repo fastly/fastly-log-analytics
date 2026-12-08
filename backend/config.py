@@ -196,6 +196,7 @@ _EMPTY_TABLE_SNAPSHOT = _ConfigTableSnapshot(
     cdn_map={},
 )
 _table_snapshot: _ConfigTableSnapshot | None = None
+_cache_invalidation_gen: int = 0
 _valkey_client_lock = threading.Lock()
 _valkey_client: Any = None
 _valkey_backoff_until = 0.0
@@ -291,8 +292,9 @@ def _invalidate_service_ids_cache() -> None:
 
 def invalidate_config_cache(service_id: str | None = None) -> None:
     """Invalidate in-process (and optional Valkey epoch) config caches."""
-    global _cdn_service_id_map, _table_snapshot
+    global _cache_invalidation_gen, _cdn_service_id_map, _table_snapshot
     with _config_cache_lock:
+        _cache_invalidation_gen += 1
         _table_snapshot = None
         if service_id is None:
             _config_cache.clear()
@@ -528,58 +530,68 @@ def _refresh_table_snapshot_locked() -> _ConfigTableSnapshot:
     global _cdn_service_id_map, _table_snapshot
     from backend.core.metadata import pg_pool
 
-    pool_token = _snapshot_pool_token()
-    with contextlib.closing(pg_pool.get_pg_readonly_connection()) as conn:
-        rev_rows = conn.execute("SELECT service_id, revision FROM service_configs ORDER BY service_id").fetchall()
-        revisions = [(str(r["service_id"]), int(r["revision"])) for r in rev_rows]
-
-        by_id: dict[str, tuple[int, dict]] = {}
-        missing_ids: list[str] = []
+    for attempt in range(2):
         with _config_cache_lock:
-            for sid, rev in revisions:
-                hit = _config_cache.get(sid)
-                if hit is not None and hit[0] == rev:
-                    by_id[sid] = hit
-                else:
-                    missing_ids.append(sid)
+            start_gen = _cache_invalidation_gen
+        pool_token = _snapshot_pool_token()
+        with contextlib.closing(pg_pool.get_pg_readonly_connection()) as conn:
+            rev_rows = conn.execute("SELECT service_id, revision FROM service_configs ORDER BY service_id").fetchall()
+            revisions = [(str(r["service_id"]), int(r["revision"])) for r in rev_rows]
 
-        if missing_ids:
-            placeholders = ", ".join("?" for _ in missing_ids)
-            full_rows = conn.execute(
-                "SELECT service_id, revision, config_json FROM service_configs "
-                f"WHERE service_id IN ({placeholders}) ORDER BY service_id",
-                tuple(missing_ids),
-            ).fetchall()
-            for r in full_rows:
-                sid = str(r["service_id"])
-                rev = int(r["revision"])
-                parsed = json.loads(r["config_json"])
-                if not isinstance(parsed, dict):
-                    raise ValueError(f"Config for {sid!r} must be a JSON object")
-                by_id[sid] = (rev, parsed)
+            by_id: dict[str, tuple[int, dict]] = {}
+            missing_ids: list[str] = []
+            with _config_cache_lock:
+                for sid, rev in revisions:
+                    hit = _config_cache.get(sid)
+                    if hit is not None and hit[0] == rev:
+                        by_id[sid] = hit
+                    else:
+                        missing_ids.append(sid)
 
-    ordered_ids = tuple(sid for sid, _ in revisions if sid in by_id)
-    cdn_map = {str(by_id[sid][1]["cdn_service_id"]): sid for sid in ordered_ids if by_id[sid][1].get("cdn_service_id")}
-    now = time.monotonic()
-    snap = _ConfigTableSnapshot(
-        fetched_mono=now,
-        epoch_checked_mono=now,
-        epoch=_read_valkey_epoch(),
-        pool_token=pool_token,
-        by_id={sid: by_id[sid] for sid in ordered_ids},
-        service_ids=ordered_ids,
-        cdn_map=cdn_map,
-    )
-    with _config_cache_lock:
-        present = set(ordered_ids)
-        for stale_sid in [k for k in list(_config_cache.keys()) if k not in present]:
-            _config_cache.pop(stale_sid, None)
-        for sid in ordered_ids:
-            _config_cache[sid] = snap.by_id[sid]
-        if _snapshot_ttl_seconds() > 0:
-            _table_snapshot = snap
-    _cdn_service_id_map = dict(cdn_map)
-    return snap
+            if missing_ids:
+                placeholders = ", ".join("?" for _ in missing_ids)
+                full_rows = conn.execute(
+                    "SELECT service_id, revision, config_json FROM service_configs "
+                    f"WHERE service_id IN ({placeholders}) ORDER BY service_id",
+                    tuple(missing_ids),
+                ).fetchall()
+                for r in full_rows:
+                    sid = str(r["service_id"])
+                    rev = int(r["revision"])
+                    parsed = json.loads(r["config_json"])
+                    if not isinstance(parsed, dict):
+                        raise ValueError(f"Config for {sid!r} must be a JSON object")
+                    by_id[sid] = (rev, parsed)
+
+        ordered_ids = tuple(sid for sid, _ in revisions if sid in by_id)
+        cdn_map = {
+            str(by_id[sid][1]["cdn_service_id"]): sid for sid in ordered_ids if by_id[sid][1].get("cdn_service_id")
+        }
+        now = time.monotonic()
+        snap = _ConfigTableSnapshot(
+            fetched_mono=now,
+            epoch_checked_mono=now,
+            epoch=_read_valkey_epoch(),
+            pool_token=pool_token,
+            by_id={sid: by_id[sid] for sid in ordered_ids},
+            service_ids=ordered_ids,
+            cdn_map=cdn_map,
+        )
+        with _config_cache_lock:
+            if _cache_invalidation_gen != start_gen:
+                if attempt == 0:
+                    continue
+                return snap
+            present = set(ordered_ids)
+            for stale_sid in [k for k in list(_config_cache.keys()) if k not in present]:
+                _config_cache.pop(stale_sid, None)
+            for sid in ordered_ids:
+                _config_cache[sid] = snap.by_id[sid]
+            if _snapshot_ttl_seconds() > 0:
+                _table_snapshot = snap
+        _cdn_service_id_map = dict(cdn_map)
+        return snap
+    raise AssertionError("unreachable")
 
 
 def _refresh_table_snapshot() -> _ConfigTableSnapshot:
@@ -794,8 +806,10 @@ def active_log_field_ids(cfg: dict) -> list[str]:
 
 def save_config(service_id: str, cfg: dict):
     """Write a service config atomically to PostgreSQL under per-service lock."""
-    with config_lock(service_id):
-        _save_config_unlocked(service_id, cfg)
+    sid = _validate_service_id(service_id)
+    with config_lock(sid):
+        _save_config_unlocked(sid, cfg)
+    invalidate_config_cache(sid)
 
 
 def mutate_config(
@@ -808,13 +822,15 @@ def mutate_config(
     ``allow_cid_salt_change`` is reserved for ``backend.core.fos_client.rotate_cid_salt``; every other
     writer has the persisted cid salt re-adopted.
     """
-    with config_lock(service_id):
-        cfg = _read_config_fresh(service_id)
+    sid = _validate_service_id(service_id)
+    with config_lock(sid):
+        cfg = _read_config_fresh(sid)
         if cfg is None:
             return None
         mutate(cfg)
-        _save_config_unlocked(service_id, cfg, allow_cid_salt_change=allow_cid_salt_change)
-        return cfg
+        _save_config_unlocked(sid, cfg, allow_cid_salt_change=allow_cid_salt_change)
+    invalidate_config_cache(sid)
+    return cfg
 
 
 def delete_config(service_id: str) -> bool:
@@ -1395,8 +1411,9 @@ from backend.utils.bounded_cache import CacheRegistry as _CacheRegistry  # noqa:
 class _ConfigScalarCaches:
     @staticmethod
     def clear() -> None:
-        global _cdn_service_id_map, _table_snapshot
+        global _cache_invalidation_gen, _cdn_service_id_map, _table_snapshot
         with _config_cache_lock:
+            _cache_invalidation_gen += 1
             _table_snapshot = None
         _cdn_service_id_map = None
         _invalidate_service_ids_cache()

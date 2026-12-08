@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import contextvars
 import inspect
 import json
@@ -930,10 +929,6 @@ def _start_or_join(
             with _JOBS_LOCK:
                 if _INSIGHTS_JOBS.get(cache_key) is job:
                     del _INSIGHTS_JOBS[cache_key]
-            with contextlib.suppress(Exception):
-                from backend.core.metadata.pg_pool import release_thread_connection
-
-                release_thread_connection()
 
     job.run = refresh
     with _JOBS_LOCK:

@@ -4480,7 +4480,7 @@ async function dispatchCloudRequest(
   // Page 10: Security Analytics (/api/security/*); /api/security/ngwaf-bots is served by Compute edge.
   if (pathname.startsWith("/api/security/") && pathname !== "/api/security/ngwaf-bots") {
     const secRequest =
-      productRoleMasksPii(useSessionRoleStore.getState().role) &&
+      controlRoomPrivacy(request).maskIps &&
       request.headers.get("x-mask-ips") !== "1"
         ? (() => {
             const headers = new Headers(request.headers);

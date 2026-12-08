@@ -3,7 +3,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { useTimeseriesToTraces } from "@/lib/chartUtils";
-import { useSessionRoleStore } from "@/stores/filterStore";
 import { resetBotSourceCacheForTests } from "./bots/classify";
 import { DuckDBAnalyticalEngine, getDuckDBEngine } from "./dashboard/test-fixtures";
 import {
@@ -56,17 +55,12 @@ describe("security cloud-engine module (F20)", () => {
   });
 
   beforeEach(() => {
-    useSessionRoleStore.getState().setRole("analyst");
     setSecurityEngineClient(null);
     resetBotSourceCacheForTests();
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) =>
       (input instanceof Request ? input.url : String(input)).endsWith("/api/bot-sources/classifier")
         ? Response.json({ enabled_ua_source_ids: ["well-known-bots"], generation: null })
         : new Response(null, { status: 204 })));
-  });
-
-  afterEach(() => {
-    useSessionRoleStore.getState().setRole("analyst_masked");
   });
 
   it("executes mandatory page sections against populated short fields without alias collisions", async () => {

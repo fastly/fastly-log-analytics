@@ -121,6 +121,7 @@ vi.mock('@/stores/filterStore', async (importOriginal) => {
           return () => { finishHydrationCb = null }
         },
         rehydrate: () => {},
+        clearStorage: () => {},
       },
     },
   )

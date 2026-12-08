@@ -28,8 +28,6 @@ import {
 import { POP_COORDINATES, haversineKm } from "./origin";
 import { buildBaseWhere, formatAsnLabel, type FilterSpec } from "./performance";
 import type { components, Expect } from "@/types/api";
-import { useSessionRoleStore } from "@/stores/filterStore";
-import { productRoleMasksPii } from "@/types/product-role";
 import { roundTo, toNum } from "./engine-utils";
 import { loadAsnNames } from "./asn-names";
 import { extractFilterFieldNames } from "./query-params";
@@ -2082,14 +2080,6 @@ export async function executeSecurityThreatIntel(
   return shapeSecurityThreatIntelRows(rows);
 }
 
-function roleMasksPiiFromStore(): boolean {
-  try {
-    return productRoleMasksPii(useSessionRoleStore.getState().role);
-  } catch {
-    return false;
-  }
-}
-
 async function readStrictSecurityJsonBody(req: Request): Promise<Record<string, unknown>> {
   if (req.method !== "POST" || req.body === null) return {};
   const cloned = req.clone();
@@ -2149,8 +2139,7 @@ export function securityMaskIps(req: Request, url: URL, body: Record<string, unk
     body.mask_ips ||
       maskParam === "1" ||
       maskParam === "true" ||
-      req.headers.get("x-mask-ips") === "1" ||
-      roleMasksPiiFromStore(),
+      req.headers.get("x-mask-ips") === "1",
   );
 }
 
