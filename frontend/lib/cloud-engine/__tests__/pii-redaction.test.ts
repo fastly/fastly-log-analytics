@@ -5,7 +5,6 @@ import { executeCloudQuery, getQuerySchema, redactQueryRowsForPii, rewriteCloudQ
 import { redactRumAnalytics } from '../rum-wire'
 import { handleSecurityRequest, securityMaskIps } from '../security'
 import { handleSessionsDetail, sealSessionToken } from '../sessions'
-import { useSessionRoleStore } from '@/stores/filterStore'
 
 const SHARED_18_PII_KEYS = [
   'ip',
@@ -866,15 +865,19 @@ describe('cloud-engine executeCloudQuery shadow-masked CTE and handleSessionsDet
     expect(serialized).not.toContain('192.0.2.8')
     expect(serialized).not.toContain('2001:db8::')
 
-    const prevRole = useSessionRoleStore.getState().role
-    try {
-      useSessionRoleStore.getState().setRole('analyst_masked')
-      const req = new Request('http://localhost/api/security/aggregates', { method: 'POST', body: '{bad' })
-      expect(securityMaskIps(req, new URL(req.url), {})).toBe(true)
-      const res = await handleSecurityRequest(req)
-      expect(res?.status).toBe(400)
-    } finally {
-      useSessionRoleStore.getState().setRole(prevRole)
-    }
+    const maskedRoleReq = new Request('http://localhost/api/security/aggregates', {
+      method: 'POST',
+      headers: { 'x-session-role': 'analyst_masked' },
+      body: '{bad',
+    })
+    const analystRoleReq = new Request('http://localhost/api/security/aggregates', {
+      method: 'POST',
+      headers: { 'x-session-role': 'analyst' },
+      body: '{}',
+    })
+    expect(securityMaskIps(maskedRoleReq, new URL(maskedRoleReq.url), {})).toBe(true)
+    expect(securityMaskIps(analystRoleReq, new URL(analystRoleReq.url), {})).toBe(false)
+    const res = await handleSecurityRequest(maskedRoleReq)
+    expect(res?.status).toBe(400)
   })
 })

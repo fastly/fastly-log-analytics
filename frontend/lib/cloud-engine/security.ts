@@ -28,6 +28,7 @@ import {
 import { POP_COORDINATES, haversineKm } from "./origin";
 import { buildBaseWhere, formatAsnLabel, type FilterSpec } from "./performance";
 import type { components, Expect } from "@/types/api";
+import { normalizeProductRole, productRoleMasksPii } from "@/types/product-role";
 import { roundTo, toNum } from "./engine-utils";
 import { loadAsnNames } from "./asn-names";
 import { extractFilterFieldNames } from "./query-params";
@@ -2135,11 +2136,13 @@ async function parseSecurityRequest(req: Request, url: URL): Promise<SecurityAgg
 /** Whether a /security read requires or requests client-IP masking. */
 export function securityMaskIps(req: Request, url: URL, body: Record<string, unknown>): boolean {
   const maskParam = url.searchParams.get("mask_ips");
+  const headerRole = req.headers.get("x-session-role") ?? req.headers.get("x-analyst-role");
   return Boolean(
     body.mask_ips ||
       maskParam === "1" ||
       maskParam === "true" ||
-      req.headers.get("x-mask-ips") === "1",
+      req.headers.get("x-mask-ips") === "1" ||
+      (headerRole !== null && productRoleMasksPii(normalizeProductRole(headerRole))),
   );
 }
 
