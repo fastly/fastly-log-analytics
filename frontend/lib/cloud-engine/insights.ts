@@ -54,7 +54,7 @@ export interface InsightDefinitionMeta {
 
 /** Complete catalog of anomaly insight detectors shared with the backend. */
 export const INSIGHT_DEFINITIONS =
-  catalogData.insight_definitions as readonly InsightDefinitionMeta[];
+  catalogData.insight_definitions.map(({ cloud_rollup: _rollup, ...definition }) => definition) as readonly InsightDefinitionMeta[];
 
 export const INSIGHT_CARDS = INSIGHT_DEFINITIONS;
 

@@ -40,6 +40,7 @@ describe("cloud-engine insights module", () => {
 
   it("computes insight availability based on active service columns", () => {
     const partial = handleInsightAvailability("svc-1", ["status", "url"]);
+    expect(partial.insights.every((insight) => !("cloud_rollup" in insight))).toBe(true);
     const errorSpikes = partial.insights.find((i) => i.id === "error_spikes");
     const botnet = partial.insights.find((i) => i.id === "botnet_grouping");
     expect(errorSpikes?.available).toBe(true);

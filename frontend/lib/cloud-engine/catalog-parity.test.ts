@@ -22,7 +22,8 @@ describe("catalog parity", () => {
       sql: preset.sql.replace("{table}", "__TABLE__"),
     }));
 
-    expect(catalogData.insight_definitions).toEqual(fixture.insight_definitions);
+    expect(catalogData.insight_definitions.map(({ cloud_rollup: _rollup, ...definition }) => definition))
+      .toEqual(fixture.insight_definitions);
     expect(queryPresets).toEqual(fixture.query_presets);
   });
 
