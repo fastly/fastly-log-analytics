@@ -1036,3 +1036,118 @@ def test_rum_waterfall_and_request_log_enforce_analyst_window_clamping(monkeypat
         assert r_rl_omitted.status_code == 200
         assert executed[0][1]["start"] == win_start
         assert executed[0][1]["end"] == win_end
+
+
+@pytest.mark.security_regression
+def test_dashboard_bubbleup_clamps_explicit_epoch_and_default_baseline_windows(monkeypatch) -> None:
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from backend.core.request_context import RequestContext, build_request_context
+    from backend.routers import dashboard as dashboard_router
+    from backend.utils.remote_access import TimeBounds
+
+    win_start = datetime(2026, 12, 8, 10, 0, 0, tzinfo=UTC)
+    win_end = datetime(2026, 12, 8, 12, 0, 0, tzinfo=UTC)
+    tb = TimeBounds(start=win_start, end=win_end)
+    session = SimpleNamespace(
+        role="analyst_masked",
+        pii_policy={"mask_ips": True},
+        service_ids=["svc-a"],
+        query_start_time=win_start.isoformat(),
+        query_end_time=win_end.isoformat(),
+        query_window_hours=None,
+    )
+    executed: list[tuple[str, dict]] = []
+
+    class _FakeChClient:
+        def execute(self, sql, params=None):
+            executed.append((sql, dict(params or {})))
+            return [{"sel_total": 0, "base_total": 0}]
+
+    hs_svc = SimpleNamespace(service_id="svc-a", client=_FakeChClient())
+    monkeypatch.setattr(
+        "backend.high_scale.ingest_controller.get_high_scale_service_registry",
+        lambda: SimpleNamespace(resolve=lambda _sid: hs_svc),
+    )
+
+    app = FastAPI()
+    app.include_router(dashboard_router.router)
+    source = {"service_id": "svc-a", "name": "svc-a"}
+
+    def _override_ctx() -> RequestContext:
+        return RequestContext(
+            service_id="svc-a",
+            source=source,
+            telemetry=SimpleNamespace(),
+            analyst_session=session,
+            time_bounds=tb,
+        )
+
+    app.dependency_overrides[build_request_context] = _override_ctx
+
+    with TestClient(app) as client:
+        # (a) Explicit out-of-window ISO & epoch-int baseline -> 400 time_range_empty before any ClickHouse query.
+        for bad_base in (
+            {"baseline_start_time": "2026-12-08T08:00:00Z", "baseline_end_time": "2026-12-08T09:00:00Z"},
+            {"baseline_start_time": 1_765_180_800, "baseline_end_time": 1_765_184_400},
+        ):
+            r_oob = client.post(
+                "/api/dashboard/bubbleup",
+                json={
+                    "service_id": "svc-a",
+                    "start_time": "2026-12-08T10:30:00Z",
+                    "end_time": "2026-12-08T11:30:00Z",
+                    **bad_base,
+                },
+            )
+            assert r_oob.status_code == 400
+            assert r_oob.json()["detail"]["time_range_empty"] is True
+            assert executed == []
+
+        # (b) Partial-overlap explicit baseline clamps base_start to win_start.
+        r_partial = client.post(
+            "/api/dashboard/bubbleup",
+            json={
+                "service_id": "svc-a",
+                "start_time": "2026-12-08T11:00:00Z",
+                "end_time": "2026-12-08T12:00:00Z",
+                "baseline_start_time": "2026-12-08T09:30:00Z",
+                "baseline_end_time": "2026-12-08T10:45:00Z",
+            },
+        )
+        assert r_partial.status_code == 200
+        assert len(executed) == 1
+        assert executed[0][1]["base_start"] == win_start
+        assert executed[0][1]["base_end"] == datetime(2026, 12, 8, 10, 45, 0, tzinfo=UTC)
+
+        # (c) Omitted baseline with [10:30Z, 11:00Z] clamps default [10:00Z, 10:30Z].
+        executed.clear()
+        r_default_ok = client.post(
+            "/api/dashboard/bubbleup",
+            json={
+                "service_id": "svc-a",
+                "start_time": "2026-12-08T10:30:00Z",
+                "end_time": "2026-12-08T11:00:00Z",
+            },
+        )
+        assert r_default_ok.status_code == 200
+        assert executed[0][1]["base_start"] == win_start
+        assert executed[0][1]["base_end"] == datetime(2026, 12, 8, 10, 30, 0, tzinfo=UTC)
+
+        # (d) Omitted baseline when sel_start == win_start ([10:00Z, 11:00Z]) -> 400 time_range_empty before ClickHouse.
+        executed.clear()
+        r_default_oob = client.post(
+            "/api/dashboard/bubbleup",
+            json={
+                "service_id": "svc-a",
+                "start_time": "2026-12-08T10:00:00Z",
+                "end_time": "2026-12-08T11:00:00Z",
+            },
+        )
+        assert r_default_oob.status_code == 400
+        assert r_default_oob.json()["detail"]["time_range_empty"] is True
+        assert executed == []

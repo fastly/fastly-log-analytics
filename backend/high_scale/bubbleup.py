@@ -56,20 +56,56 @@ _PII_FILTER_KEYS: frozenset[str] = (
 def _to_ch_bound(value: str | int | None, *, fallback: datetime) -> datetime:
     if value is None:
         return fallback
-    if isinstance(value, int):
-        ts_s = value / 1000.0 if abs(value) > 10_000_000_000 else float(value)
-        return datetime.fromtimestamp(ts_s, tz=UTC)
-    text = str(value).strip()
-    if not text:
-        return fallback
-    if text.isdigit():
-        num = int(text)
-        ts_s = num / 1000.0 if num > 10_000_000_000 else float(num)
-        return datetime.fromtimestamp(ts_s, tz=UTC)
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    parsed = datetime.fromisoformat(text)
-    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+    try:
+        if isinstance(value, int):
+            ts_s = value / 1000.0 if abs(value) > 10_000_000_000 else float(value)
+            return datetime.fromtimestamp(ts_s, tz=UTC)
+        text = str(value).strip()
+        if not text:
+            return fallback
+        if text.isdigit():
+            num = int(text)
+            ts_s = num / 1000.0 if num > 10_000_000_000 else float(num)
+            return datetime.fromtimestamp(ts_s, tz=UTC)
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        parsed = datetime.fromisoformat(text)
+        return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+    except (OverflowError, OSError, ValueError) as exc:
+        raise ValueError("Invalid timestamp") from exc
+
+
+def resolve_baseline_bounds(
+    req: BubbleUpRequest,
+    ctx: RequestContext,
+    start_time: str | int | None,
+    end_time: str | int | None,
+    *,
+    now: datetime | None = None,
+) -> tuple[datetime, datetime, datetime, datetime]:
+    """Resolve and analyst-clamp BubbleUp selection and baseline bounds."""
+    anchor = now if now is not None else datetime.now(UTC)
+    sel_start = _to_ch_bound(start_time, fallback=anchor - timedelta(hours=1))
+    sel_end = _to_ch_bound(end_time, fallback=anchor)
+    span = sel_end - sel_start if sel_end > sel_start else timedelta(hours=1)
+    default_base_end = sel_start
+    default_base_start = default_base_end - span
+    base_start = _to_ch_bound(req.baseline_start_time, fallback=default_base_start)
+    base_end = _to_ch_bound(req.baseline_end_time, fallback=default_base_end)
+    if getattr(ctx, "analyst_session", None) is not None:
+        clamp_fn = getattr(ctx, "clamp", None)
+        if callable(clamp_fn):
+            c_base_start, c_base_end = clamp_fn(base_start.isoformat(), base_end.isoformat())
+        else:
+            from backend.utils.remote_access import TimeBounds, clamp_or_400
+
+            tb = getattr(ctx, "time_bounds", None) or TimeBounds()
+            c_base_start, c_base_end = clamp_or_400(
+                tb, base_start.isoformat(), base_end.isoformat(), analyst_session=ctx.analyst_session
+            )
+        base_start = _to_ch_bound(c_base_start, fallback=base_start)
+        base_end = _to_ch_bound(c_base_end, fallback=base_end)
+    return sel_start, sel_end, base_start, base_end
 
 
 def _ensure_no_pii_filters(filters: Mapping[str, Any] | None) -> None:
@@ -98,6 +134,9 @@ def bubbleup(
     ctx: RequestContext,
     start_time: str | int | None,
     end_time: str | int | None,
+    *,
+    baseline_start_time: datetime | str | int | None = None,
+    baseline_end_time: datetime | str | int | None = None,
 ) -> BubbleUpResponse:
     mask_ips = mask_ips_for(ctx.analyst_session)
     if mask_ips:
@@ -123,15 +162,16 @@ def bubbleup(
     eff_where = " AND ".join(vis_clauses + clauses) if clauses else " AND ".join(vis_clauses)
 
     now = datetime.now(UTC)
-    sel_start = _to_ch_bound(start_time, fallback=now - timedelta(hours=1))
-    sel_end = _to_ch_bound(end_time, fallback=now)
-    span = sel_end - sel_start if sel_end > sel_start else timedelta(hours=1)
-    default_base_end = sel_start
-    default_base_start = default_base_end - span
+    if isinstance(baseline_start_time, datetime) and isinstance(baseline_end_time, datetime):
+        sel_start = _to_ch_bound(start_time, fallback=now - timedelta(hours=1))
+        sel_end = _to_ch_bound(end_time, fallback=now)
+        base_start, base_end = baseline_start_time, baseline_end_time
+    else:
+        sel_start, sel_end, base_start, base_end = resolve_baseline_bounds(req, ctx, start_time, end_time, now=now)
     params["sel_start"] = sel_start
     params["sel_end"] = sel_end
-    params["base_start"] = _to_ch_bound(req.baseline_start_time, fallback=default_base_start)
-    params["base_end"] = _to_ch_bound(req.baseline_end_time, fallback=default_base_end)
+    params["base_start"] = base_start
+    params["base_end"] = base_end
 
     tot_query = f"""
     WITH

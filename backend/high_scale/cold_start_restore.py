@@ -6,9 +6,10 @@ using only the Fastly API key + bucket/service (with explicit FOS keys as a fall
 1. Mints/rotates a fresh bucket-scoped FOS access key via ``ensure_fos_access_key``
    (or uses explicit FOS credentials when both are provided).
 2. Reads ``meta/dr_state.json`` directly from FOS via SigV4 boto3 S3 (never through
-   direct FOS access before ``configs/{service_id}.json`` exists), reconstructs
-   and persists ``configs/{service_id}.json``, and idempotently restores Postgres
-   metadata tables (``views``, ``alerts``, ``scoring_labels``, ``audit_logs``).
+   direct FOS access before the service config exists), reconstructs and
+   persists the service configuration into PostgreSQL (``service_configs``), and
+   idempotently restores Postgres metadata tables (``views``, ``alerts``,
+   ``scoring_labels``, ``audit_logs``).
 3. Initializes the High-Scale Postgres control plane, scans committed archive manifests
    under ``archive/manifests/*.commit``, registers them with grace-window-aware states,
    and records their source objects in ``high_scale_source_objects`` to prevent
@@ -231,7 +232,7 @@ def reconstruct_service_config(
     fastly_api_key: str | None = None,
     dr_service_config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Build a complete, valid ``configs/{service_id}.json`` payload from DR state + inputs."""
+    """Build a complete, valid service configuration payload from DR state + inputs."""
     cfg: dict[str, Any] = copy.deepcopy(dr_service_config) if isinstance(dr_service_config, dict) else {}
     clean_prefix = prefix.strip("/")
     cfg["service_id"] = service_id

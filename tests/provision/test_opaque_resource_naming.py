@@ -448,7 +448,7 @@ def test_non_admin_service_and_bootstrap_projections_strip_internal_hosts():
         "fos_bucket": "fla-secretbucket1234567890ab",
         "fos_bucket_name": "fla-secretbucket1234567890ab",
         "fos_prefix": "logs/secret",
-        "cdn_url": "https://fla-secretcdn1234567890abcd.global.ssl.fastly.net",
+        "cdn_url": "https://fla-privatecdn1234567890abcd.global.ssl.fastly.net",
         "scorer_domain": "fla-secretscorer1234567890ab.edgecompute.app",
         "scoring": {
             "enabled": True,
@@ -461,7 +461,7 @@ def test_non_admin_service_and_bootstrap_projections_strip_internal_hosts():
         "status": {
             "schema": "v2",
             "fos_bucket": "fla-secretbucket1234567890ab",
-            "cdn_url": "https://fla-secretcdn1234567890abcd.global.ssl.fastly.net",
+            "cdn_url": "https://fla-privatecdn1234567890abcd.global.ssl.fastly.net",
         },
     }
 
@@ -481,7 +481,7 @@ def test_non_admin_service_and_bootstrap_projections_strip_internal_hosts():
     trimmed_boot = _project_analyst_bootstrap_service(full_service)
     serialized_boot = str(trimmed_boot)
     assert "fla-secretbucket" not in serialized_boot
-    assert "fla-secretcdn" not in serialized_boot
+    assert "fla-privatecdn" not in serialized_boot
     assert "fla-secretscorer" not in serialized_boot
     assert "edgecompute.app" not in serialized_boot
     assert "global.ssl.fastly.net" not in serialized_boot

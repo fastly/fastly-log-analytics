@@ -165,14 +165,14 @@ def test_generate_wordphrase_shape_and_strength():
 
 @pytest.mark.parametrize(
     "bad",
-    ["", "   ", "<script>", "Drew\x00Bad", 'Bad"name', "Tag<a>", "amp&er"],
+    ["", "   ", "<script>", "Alex\x00Bad", 'Bad"name', "Tag<a>", "amp&er"],
 )
 def test_validate_name_rejects_bad(bad):
     with pytest.raises(share_db.InvalidNameError):
         share_db.validate_name(bad)
 
 
-@pytest.mark.parametrize("ok", ["Drew Michael", "Émilie O'Brien", "D'Angelo", "First-Last", "Mary J."])
+@pytest.mark.parametrize("ok", ["Alex Morgan", "Émilie O'Brien", "D'Angelo", "First-Last", "Mary J."])
 def test_validate_name_accepts_ok(ok):
     assert share_db.validate_name(ok) == ok
 
@@ -184,7 +184,7 @@ def test_validate_email_rejects_bad(bad):
 
 
 def test_validate_email_lowercases():
-    assert share_db.validate_email("Drew@Example.COM") == "drew@example.com"
+    assert share_db.validate_email("Alex@Example.COM") == "alex@example.com"
 
 
 def test_parse_ip_whitelist_handles_ips_and_cidrs():
@@ -300,8 +300,8 @@ def test_mask_ip_values_handles_ipv6_nested_and_xff():
 
 def test_create_invite_round_trips():
     inv = share_db.create_remote_invite(
-        name="Drew Michael",
-        email="drew@example.com",
+        name="Alex Morgan",
+        email="alex@example.com",
         passcode="ocean-breeze-cabin-42",
         expires_at_utc=None,
         ip_whitelist="10.0.0.0/8",
@@ -309,8 +309,8 @@ def test_create_invite_round_trips():
     )
     fetched = share_db.get_remote_invite(inv["id"])
     assert fetched is not None
-    assert fetched["email"] == "drew@example.com"
-    assert fetched["name"] == "Drew Michael"
+    assert fetched["email"] == "alex@example.com"
+    assert fetched["name"] == "Alex Morgan"
     assert fetched["service_ids"] == ["svcA", "svcB"]
     assert fetched["pii_policy"] == {"mask_ips": False}
     assert fetched["revoked"] == 0
@@ -348,8 +348,8 @@ def test_legacy_invite_rows_dual_read_to_canonical_role(fresh_share_con, mask_ip
 def test_create_invite_rejects_non_analyst_roles(role):
     with pytest.raises(ValueError, match="role"):
         share_db.create_remote_invite(
-            name="Drew",
-            email="drew@example.com",
+            name="Alex",
+            email="alex@example.com",
             passcode="ocean-breeze-cabin-42",
             expires_at_utc=None,
             ip_whitelist=None,
@@ -360,8 +360,8 @@ def test_create_invite_rejects_non_analyst_roles(role):
 
 def test_create_invite_serializes_canonical_role_and_compatibility_projection():
     invite = share_db.create_remote_invite(
-        name="Drew",
-        email="drew@example.com",
+        name="Alex",
+        email="alex@example.com",
         passcode="ocean-breeze-cabin-42",
         expires_at_utc=None,
         ip_whitelist=None,
@@ -375,8 +375,8 @@ def test_create_invite_serializes_canonical_role_and_compatibility_projection():
 
 def test_create_invite_defaults_allow_concurrent_sessions_false():
     inv = share_db.create_remote_invite(
-        name="Drew",
-        email="drew@example.com",
+        name="Alex",
+        email="alex@example.com",
         passcode="ocean-breeze-cabin-42",
         expires_at_utc=None,
         ip_whitelist=None,
@@ -388,8 +388,8 @@ def test_create_invite_defaults_allow_concurrent_sessions_false():
 
 def test_create_invite_allow_concurrent_sessions_persists():
     inv = share_db.create_remote_invite(
-        name="Drew",
-        email="drew@example.com",
+        name="Alex",
+        email="alex@example.com",
         passcode="ocean-breeze-cabin-42",
         expires_at_utc=None,
         ip_whitelist=None,
@@ -404,8 +404,8 @@ def test_create_invite_allow_concurrent_sessions_persists():
 
 def test_set_invite_concurrent_sessions_toggles():
     inv = share_db.create_remote_invite(
-        name="Drew",
-        email="drew@example.com",
+        name="Alex",
+        email="alex@example.com",
         passcode="ocean-breeze-cabin-42",
         expires_at_utc=None,
         ip_whitelist=None,
@@ -421,8 +421,8 @@ def test_set_invite_concurrent_sessions_toggles():
 def test_create_invite_weak_passcode_raises():
     with pytest.raises(share_db.WeakPasscodeError):
         share_db.create_remote_invite(
-            name="Drew",
-            email="drew@example.com",
+            name="Alex",
+            email="alex@example.com",
             passcode="weak",
             expires_at_utc=None,
             ip_whitelist=None,
@@ -432,41 +432,41 @@ def test_create_invite_weak_passcode_raises():
 
 def test_get_by_email_passcode_succeeds():
     share_db.create_remote_invite(
-        name="Drew",
-        email="drew@example.com",
+        name="Alex",
+        email="alex@example.com",
         passcode="ocean-breeze-cabin-42",
         expires_at_utc=None,
         ip_whitelist=None,
         service_ids=[],
     )
-    found = share_db.get_remote_invite_by_email_passcode("drew@example.com", "ocean-breeze-cabin-42")
+    found = share_db.get_remote_invite_by_email_passcode("alex@example.com", "ocean-breeze-cabin-42")
     assert found is not None
-    assert found["email"] == "drew@example.com"
+    assert found["email"] == "alex@example.com"
 
 
 def test_get_by_email_passcode_wrong_passcode_returns_none():
     share_db.create_remote_invite(
-        name="Drew",
-        email="drew@example.com",
+        name="Alex",
+        email="alex@example.com",
         passcode="ocean-breeze-cabin-42",
         expires_at_utc=None,
         ip_whitelist=None,
         service_ids=[],
     )
-    assert share_db.get_remote_invite_by_email_passcode("drew@example.com", "wrong-one") is None
+    assert share_db.get_remote_invite_by_email_passcode("alex@example.com", "wrong-one") is None
 
 
 def test_get_by_email_passcode_revoked_returns_none():
     inv = share_db.create_remote_invite(
-        name="Drew",
-        email="drew@example.com",
+        name="Alex",
+        email="alex@example.com",
         passcode="ocean-breeze-cabin-42",
         expires_at_utc=None,
         ip_whitelist=None,
         service_ids=[],
     )
     share_db.revoke_remote_invite(inv["id"])
-    assert share_db.get_remote_invite_by_email_passcode("drew@example.com", "ocean-breeze-cabin-42") is None
+    assert share_db.get_remote_invite_by_email_passcode("alex@example.com", "ocean-breeze-cabin-42") is None
 
 
 def test_get_by_email_passcode_expired_returns_none():
@@ -474,20 +474,20 @@ def test_get_by_email_passcode_expired_returns_none():
 
     past = share_db.iso_z(datetime.now(UTC) - timedelta(days=1))
     share_db.create_remote_invite(
-        name="Drew",
-        email="drew@example.com",
+        name="Alex",
+        email="alex@example.com",
         passcode="ocean-breeze-cabin-42",
         expires_at_utc=past,
         ip_whitelist=None,
         service_ids=[],
     )
-    assert share_db.get_remote_invite_by_email_passcode("drew@example.com", "ocean-breeze-cabin-42") is None
+    assert share_db.get_remote_invite_by_email_passcode("alex@example.com", "ocean-breeze-cabin-42") is None
 
 
 def test_update_invite_services_replaces_set():
     inv = share_db.create_remote_invite(
-        name="Drew",
-        email="drew@example.com",
+        name="Alex",
+        email="alex@example.com",
         passcode="ocean-breeze-cabin-42",
         expires_at_utc=None,
         ip_whitelist=None,
@@ -510,8 +510,8 @@ def test_fresh_db_has_oauth_columns(fresh_share_con):
 
 def test_create_passcode_invite_defaults_auth_method():
     inv = share_db.create_remote_invite(
-        name="Drew",
-        email="drew@example.com",
+        name="Alex",
+        email="alex@example.com",
         passcode="ocean-breeze-cabin-42",
         expires_at_utc=None,
         ip_whitelist=None,
@@ -525,8 +525,8 @@ def test_create_passcode_invite_defaults_auth_method():
 
 def test_create_oauth_invite_synthesizes_placeholder_passcode():
     inv = share_db.create_remote_invite(
-        name="Drew",
-        email="drew@example.com",
+        name="Alex",
+        email="alex@example.com",
         passcode=None,
         expires_at_utc=None,
         ip_whitelist=None,
@@ -544,8 +544,8 @@ def test_create_oauth_invite_synthesizes_placeholder_passcode():
 def test_create_oauth_invite_requires_provider():
     with pytest.raises(ValueError, match="oauth_provider is required"):
         share_db.create_remote_invite(
-            name="Drew",
-            email="drew@example.com",
+            name="Alex",
+            email="alex@example.com",
             passcode=None,
             expires_at_utc=None,
             ip_whitelist=None,
@@ -558,8 +558,8 @@ def test_create_oauth_invite_requires_provider():
 def test_create_passcode_invite_requires_passcode():
     with pytest.raises(ValueError, match="passcode is required"):
         share_db.create_remote_invite(
-            name="Drew",
-            email="drew@example.com",
+            name="Alex",
+            email="alex@example.com",
             passcode=None,
             expires_at_utc=None,
             ip_whitelist=None,
@@ -570,8 +570,8 @@ def test_create_passcode_invite_requires_passcode():
 def test_create_invite_rejects_unknown_auth_method():
     with pytest.raises(ValueError, match="unknown auth_method"):
         share_db.create_remote_invite(
-            name="Drew",
-            email="drew@example.com",
+            name="Alex",
+            email="alex@example.com",
             passcode="ocean-breeze-cabin-42",
             expires_at_utc=None,
             ip_whitelist=None,
@@ -686,7 +686,7 @@ def test_backup_round_trip_preserves_allow_concurrent_sessions(monkeypatch, tmp_
     allow_concurrent_sessions, silently flipping shared invites back to
     single-seat on restore."""
     share_db.create_remote_invite(
-        name="Drew",
+        name="Alex",
         email="shared@corp.com",
         passcode="ocean-breeze-cabin-42",
         expires_at_utc=None,
@@ -727,7 +727,7 @@ def test_backup_round_trip_with_string_tos_version_v1():
 def test_log_and_fetch_audit_logs():
     share_db.log_share_audit_event(
         event_type="LOGIN_SUCCESS",
-        email="drew@example.com",
+        email="alex@example.com",
         ip_address="10.0.0.5",
         details="ok",
     )
@@ -740,7 +740,7 @@ def test_purge_old_audit_logs():
     con = share_db.get_global_share_con()
     con.execute(
         "INSERT INTO remote_share_audit_logs(timestamp, event_type, email, ip_address, details) VALUES (?, ?, ?, ?, ?)",
-        ("2020-01-01T00:00:00Z", "ANCIENT", "drew@x.com", "1.2.3.4", "x"),
+        ("2020-01-01T00:00:00Z", "ANCIENT", "alex@x.com", "1.2.3.4", "x"),
     )
     con.commit()
     n = share_db.purge_old_audit_logs(retention_days=30)
@@ -778,8 +778,8 @@ def test_get_last_login_by_email_empty():
 
 def test_claim_token_one_shot():
     inv = share_db.create_remote_invite(
-        name="Drew",
-        email="drew@example.com",
+        name="Alex",
+        email="alex@example.com",
         passcode="ocean-breeze-cabin-42",
         expires_at_utc=None,
         ip_whitelist=None,
@@ -793,8 +793,8 @@ def test_claim_token_one_shot():
 
 def test_claim_token_expired_returns_none():
     inv = share_db.create_remote_invite(
-        name="Drew",
-        email="drew@example.com",
+        name="Alex",
+        email="alex@example.com",
         passcode="ocean-breeze-cabin-42",
         expires_at_utc=None,
         ip_whitelist=None,
@@ -812,8 +812,8 @@ def test_claim_token_expired_returns_none():
 
 def test_backup_round_trip(monkeypatch, tmp_path):
     share_db.create_remote_invite(
-        name="Drew",
-        email="drew@example.com",
+        name="Alex",
+        email="alex@example.com",
         passcode="ocean-breeze-cabin-42",
         expires_at_utc=None,
         ip_whitelist=None,
@@ -829,14 +829,14 @@ def test_backup_round_trip(monkeypatch, tmp_path):
     assert out["inserted"] == 1
     invs = share_db.get_remote_invites()
     assert len(invs) == 1
-    assert invs[0]["email"] == "drew@example.com"
+    assert invs[0]["email"] == "alex@example.com"
     assert invs[0]["service_ids"] == ["svcA"]
 
 
 def test_import_wrong_passphrase_raises():
     share_db.create_remote_invite(
-        name="Drew",
-        email="drew@example.com",
+        name="Alex",
+        email="alex@example.com",
         passcode="ocean-breeze-cabin-42",
         expires_at_utc=None,
         ip_whitelist=None,
@@ -854,8 +854,8 @@ def test_import_truncated_blob_raises():
 
 def test_import_skips_collisions_by_default():
     share_db.create_remote_invite(
-        name="Drew",
-        email="drew@example.com",
+        name="Alex",
+        email="alex@example.com",
         passcode="ocean-breeze-cabin-42",
         expires_at_utc=None,
         ip_whitelist=None,
@@ -869,8 +869,8 @@ def test_import_skips_collisions_by_default():
 
 def test_import_merges_services_on_collision():
     inv = share_db.create_remote_invite(
-        name="Drew",
-        email="drew@example.com",
+        name="Alex",
+        email="alex@example.com",
         passcode="ocean-breeze-cabin-42",
         expires_at_utc=None,
         ip_whitelist=None,
@@ -886,8 +886,8 @@ def test_import_merges_services_on_collision():
 
 def test_import_abort_on_collision_raises():
     share_db.create_remote_invite(
-        name="Drew",
-        email="drew@example.com",
+        name="Alex",
+        email="alex@example.com",
         passcode="ocean-breeze-cabin-42",
         expires_at_utc=None,
         ip_whitelist=None,
@@ -922,8 +922,8 @@ def test_import_rejects_newer_schema():
 
 def test_gdpr_erase_deletes_invite_and_redacts_old_audits():
     share_db.create_remote_invite(
-        name="Drew",
-        email="drew@example.com",
+        name="Alex",
+        email="alex@example.com",
         passcode="ocean-breeze-cabin-42",
         expires_at_utc=None,
         ip_whitelist=None,
@@ -932,21 +932,21 @@ def test_gdpr_erase_deletes_invite_and_redacts_old_audits():
     con = share_db.get_global_share_con()
     con.execute(
         "INSERT INTO remote_share_audit_logs(timestamp, event_type, email, ip_address, details) VALUES (?, ?, ?, ?, ?)",
-        ("2020-01-01T00:00:00Z", "LOGIN_SUCCESS", "drew@example.com", "1.2.3.4", "x"),
+        ("2020-01-01T00:00:00Z", "LOGIN_SUCCESS", "alex@example.com", "1.2.3.4", "x"),
     )
     share_db.log_share_audit_event(
         event_type="LOGIN_SUCCESS",
-        email="drew@example.com",
+        email="alex@example.com",
         ip_address="2.3.4.5",
         details="recent",
     )
 
-    out = share_db.gdpr_erase("drew@example.com", reason="DSR-2026-001")
+    out = share_db.gdpr_erase("alex@example.com", reason="DSR-2026-001")
     assert out["deleted_invites"] == 1
     assert out["redacted_log_rows"] == 1
     assert out["retained_recent_rows"] >= 1
 
-    assert share_db.get_remote_invite_by_email_passcode("drew@example.com", "ocean-breeze-cabin-42") is None
+    assert share_db.get_remote_invite_by_email_passcode("alex@example.com", "ocean-breeze-cabin-42") is None
     rows = share_db.get_share_audit_logs()
     ancient = [r for r in rows if r["timestamp"].startswith("2020")]
     assert ancient and ancient[0]["email"] == "[GDPR-ERASED]"
@@ -1029,7 +1029,7 @@ def test_get_remote_invite_timing_equalization():
     # 2. Call with an existing email but wrong passcode -> must NOT equalize timing because we already paid
     # verify cost in loop
     share_db.create_remote_invite(
-        name="Drew",
+        name="Alex",
         email="existing_timing_test@example.com",
         passcode="ocean-breeze-cabin-42",
         expires_at_utc=None,
@@ -1117,8 +1117,8 @@ def test_rate_limiter_per_ip_isolation():
 
 def _seed_invite(service_ids=None, *, allow_concurrent_sessions=False, pii_policy=None) -> dict:
     return share_db.create_remote_invite(
-        name="Drew",
-        email="drew@example.com",
+        name="Alex",
+        email="alex@example.com",
         passcode="ocean-breeze-cabin-42",
         expires_at_utc=None,
         ip_whitelist=None,
@@ -1138,7 +1138,7 @@ def test_create_session_persists_and_returns_fingerprint():
         headers={"user-agent": "Chrome/126 Mac OS X", "sec-ch-ua-platform": '"macOS"'},
     )
     assert session.session_id
-    assert session.email == "drew@example.com"
+    assert session.email == "alex@example.com"
     assert session.service_ids == ["svcA"]
     assert session.fingerprint_signature
     rows = share_db.get_all_sessions()

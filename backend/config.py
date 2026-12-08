@@ -221,11 +221,9 @@ def _snapshot_pool_token() -> Any:
     from backend.core.metadata import pg_pool
 
     pool_obj = getattr(pg_pool, "_pool", None)
-    sqlite_obj = getattr(pg_pool, "_sqlite_shim_conn", None)
     return (
         id(pg_pool),
         id(pool_obj) if pool_obj is not None else None,
-        id(sqlite_obj) if sqlite_obj is not None else None,
         os.getenv("METADATA_DSN", ""),
         id(pg_pool.get_pg_readonly_connection),
     )

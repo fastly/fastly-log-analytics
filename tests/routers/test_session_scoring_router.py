@@ -2013,13 +2013,7 @@ def test_put_rejects_vcl_control_char_injection(seeded_service):
 
 @pytest.mark.security_regression
 def test_validate_rejects_catastrophic_backtracking_vector(seeded_service):
-    """Classic ReDoS patterns like ``(a+)+$`` compile fine under Python's
-    ``re`` module and pass the disallowed-char check. Currently the only
-    backstop is falco's 10 s timeout at lint time. This test documents
-    the gap: without falco, the regex passes validation.
-
-    When a dedicated ReDoS checker is added, this test should flip to
-    asserting ``ok=False`` with a ``redos`` reason."""
+    """Classic ReDoS patterns like ``(a+)+$`` must be rejected offline even when falco is absent."""
     with (
         TestClient(app) as c,
         patch.dict("os.environ", {"SCORING_REQUIRE_FALCO": "0"}),
@@ -2030,8 +2024,8 @@ def test_validate_rejects_catastrophic_backtracking_vector(seeded_service):
         )
     assert r.status_code == 200
     body = r.json()
-    # DEBT(FLA-DEBT-005): validate_url_exclusion_regex lacks an offline ReDoS check when SCORING_REQUIRE_FALCO=0.
-    assert body["ok"] is True
+    assert body["ok"] is False
+    assert body["reason"] == "redos"
 
 
 def test_rotate_key_happy_path(seeded_service):

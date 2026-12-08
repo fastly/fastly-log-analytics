@@ -247,7 +247,13 @@ def _pg_worker_schema():
                 try:
                     admin_conn.execute(f'CREATE DATABASE "{db_to_ensure}"')
                     break
-                except (psycopg.errors.ObjectInUse, psycopg.errors.DuplicateDatabase):
+                except (
+                    psycopg.errors.ObjectInUse,
+                    psycopg.errors.DuplicateDatabase,
+                    psycopg.errors.UniqueViolation,
+                ):
+                    if admin_conn.execute("SELECT 1 FROM pg_database WHERE datname = %s", (db_to_ensure,)).fetchone():
+                        break
                     if time.monotonic() > deadline:
                         raise
                     time.sleep(0.25)

@@ -11,8 +11,8 @@
 
 Tenancy was retrofitted onto a single-tenant codebase. The symptoms:
 
-- Cross-tenant remediation findings (tracked at the time in a since-removed `audit-findings/` folder; now resolved, but the underlying shape that allowed them remains)
-- Service-scope desync on path-params (`fastly_service_id` in URL diverging from the service the connection was opened against — finding 41f806e)
+- Cross-tenant remediation findings (now resolved, though the underlying structural shape required dedicated architectural controls)
+- Service-scope desync on path-params (`fastly_service_id` in URL diverging from the service the connection was opened against)
 - Writer contention between cron and API on the same DuckDB connection pool
 - Per-service slug rollup view names (carry the service id in the SQL identifier; identifier collisions become tenancy bugs)
 - A security-load-bearing private attribute on `AnalyticsDeps` that exists to keep query-string params from forging it (`deps.py:84`)
@@ -30,7 +30,7 @@ The middleware that constructs `RequestContext` (ADR-02) is the sole resolver of
 
 ### 2. Cron and API never share a DuckDB connection or pool.
 
-Phase 6 splits the pool: API requests use the read pool; cron jobs use a dedicated writer connection (or a separate process, decided on Phase 1 thread-wait data). The deferred-invalidation hack (commit 8364335, reverted 395a194) goes away because writer contention is no longer possible by construction.
+The pool split isolates API requests onto the read pool while background jobs use a dedicated writer connection, eliminating the need for deferred invalidation because writer contention is prevented by construction.
 
 ### 3. Analyst-session tenancy is enforced at the context boundary, not at each route.
 
@@ -39,16 +39,16 @@ Phase 6 splits the pool: API requests use the read pool; cron jobs use a dedicat
 ## Boundary-crossing rules
 
 - **Background workers (cron, scheduler)** construct a `BackgroundContext` with explicit `service_id` (never inferred from anywhere). The pyiceberg `ThreadPoolExecutor` ContextVar propagation patch (monkeypatch #6) stays in place until CPython gains first-class context propagation for `concurrent.futures`.
-- **Composite endpoints** (Phase 8) aggregate within a single service. Cross-service aggregation is not a v2.0 feature.
+- **Composite endpoints** aggregate within a single service. Cross-service aggregation is not a supported feature.
 - **Admin endpoints** that operate on a specific service still construct a context for that service — admin bypass means the tenancy check passes, not that it is skipped.
 
 ## Consequences
 
-- Phase 2 (RequestContext) and Phase 6 (cron isolation) jointly close the tenancy gap.
+- `RequestContext` and cron isolation jointly close the tenancy gap.
 - The `_read_only` private-attribute trick is structurally eliminated by ADR-02; this ADR makes its security guarantee load-bearing in a different way.
-- `tests/routers/test_cross_tenant_scope.py` (test removed) keeps every existing assertion and gets new ones tagged `@pytest.mark.security_regression`.
-- Per-service slug-named views (e.g., per-tenant rollup view identifiers) get reviewed in Phase 4 carve-up to confirm identifier collisions can't become tenancy bugs (UUIDs or service-id hashes instead of slugs).
-- The security-regression count baseline (Phase 0.8, originally derived from the since-removed `audit-findings/` folder) protects the 24 verified fixes against silent regression during refactor.
+- Tenant isolation assertions are tagged `@pytest.mark.security_regression`.
+- Per-service slug-named views use UUIDs or service-id hashes instead of raw slugs to prevent identifier collisions from becoming tenancy bugs.
+- The security-regression baseline protects verified cross-tenant fixes against silent regression during refactors.
 
 ## Out of scope
 

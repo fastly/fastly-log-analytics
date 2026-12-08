@@ -53,14 +53,14 @@ Several coupled failure modes emerged across SSR prefetching, CDN caching, CSP e
 
 ## Implementation & Code Pointers
 
-- `frontend/app/layout.tsx` (`C06901`) — Per-request `/api/bootstrap` SSR seed forwarding `X-Remote-Analyst` via `frontend/lib/ssr/upstream.ts` with `null` fallback.
-- `frontend/app/alerts/page.tsx` (`C06860`), `frontend/app/logs/page.tsx` (`C06917`), `frontend/app/security/page.tsx` (`C06936`) — `force-dynamic` RSC shells and `?service=` cold-load query-key parity.
-- `frontend/app/error.tsx` (`C06883`), `frontend/app/global-error.tsx` (`C06891`) — Segment vs. zero-dependency root error boundaries.
-- `frontend/next.config.ts` (`C09762`) — `Cache-Control: private, no-cache` override for non-static routes.
-- `frontend/proxy.ts` (`C09770`, `C09773`) — `X-Proxied-By-Caddy` admin `307` gating, `x-nonce` + `'strict-dynamic'` CSP, and dev-only HMR/backend-port CSP allowances.
-- `frontend/components/QueryProvider.tsx` (`C07220`, `C07226`, `C07237`, `C07241`) — `useSyncExternalStore` reload-loop breaker, post-mount Zustand `rehydrate()`, module-load `hydrateFilterStoreFromUrl()`, and `4xx`/`5xx`/`503-busy` retry policy.
-- `frontend/components/ReportLayout.tsx` (`C07244`) — Post-mount effect scoped strictly to async `?view=<id>` and page-local `?metric=`.
-- `frontend/components/SyncStatusBadge/SyncStatusBadge.tsx` (`C07291`) — Single persistent multiplexed admin SSE stream.
+- `frontend/app/layout.tsx` — Per-request `/api/bootstrap` SSR seed forwarding `X-Remote-Analyst` via `frontend/lib/ssr/upstream.ts` with `null` fallback.
+- `frontend/app/alerts/page.tsx`, `frontend/app/logs/page.tsx`, `frontend/app/security/page.tsx` — `force-dynamic` RSC shells and `?service=` cold-load query-key parity.
+- `frontend/app/error.tsx`, `frontend/app/global-error.tsx` — Segment vs. zero-dependency root error boundaries.
+- `frontend/next.config.ts` — `Cache-Control: private, no-cache` override for non-static routes.
+- `frontend/proxy.ts` — `X-Proxied-By-Caddy` admin `307` gating, `x-nonce` + `'strict-dynamic'` CSP, and dev-only HMR/backend-port CSP allowances.
+- `frontend/components/QueryProvider.tsx` — `useSyncExternalStore` reload-loop breaker, post-mount Zustand `rehydrate()`, module-load `hydrateFilterStoreFromUrl()`, and `4xx`/`5xx`/`503-busy` retry policy.
+- `frontend/components/ReportLayout.tsx` — Post-mount effect scoped strictly to async `?view=<id>` and page-local `?metric=`.
+- `frontend/components/SyncStatusBadge/SyncStatusBadge.tsx` — Single persistent multiplexed admin SSE stream.
 
 ---
 

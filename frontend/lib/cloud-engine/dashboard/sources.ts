@@ -294,34 +294,6 @@ export async function openCache(name = CACHE_NAME): Promise<Cache | null> {
   }
 }
 
-export async function cacheGetBytes(
-  cache: Cache | null,
-  url: string,
-): Promise<ArrayBuffer | null> {
-  if (!cache) return null;
-  try {
-    const hit = await cache.match(url);
-    return hit ? await hit.arrayBuffer() : null;
-  } catch {
-    return null;
-  }
-}
-
-export async function cachePutBytes(
-  cache: Cache | null,
-  url: string,
-  bytes: ArrayBuffer,
-  headers: Record<string, string> = {
-    "content-type": "application/octet-stream",
-  },
-): Promise<void> {
-  if (!cache) return;
-  try {
-    await cache.put(url, new Response(bytes.slice(0), { headers }));
-  } catch {
-  }
-}
-
 /**
  * The rollup version for runs that also count custom fields (`variant`, see
  * `customFieldsKey`); without any it is `ROLLUP_CACHE_VERSION`, so existing

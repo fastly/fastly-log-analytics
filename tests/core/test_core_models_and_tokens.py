@@ -1294,8 +1294,8 @@ def test_custom_origin_and_edge_fields_and_budget_clamps():
         "groups": ["L"],
         "custom_fields": [
             {
-                "name": "bereq_drew",
-                "vcl_log_expression": "beresp.http.x-drew",
+                "name": "bereq_tag",
+                "vcl_log_expression": "beresp.http.x-tag",
                 "collection_stage": "origin",
                 "origin_log_frequency": "all",
                 "enabled": True,
@@ -1303,8 +1303,8 @@ def test_custom_origin_and_edge_fields_and_budget_clamps():
         ],
     }
     deliver = generate_capture_vcl(cfg_orig)["deliver"]
-    assert 'if (req.http.x-is-cluster-fetch != "1") {\n  unset resp.http.x-fos-origin-data:bereq_drew;\n}' in deliver
-    assert "\nunset resp.http.x-fos-origin-data:bereq_drew;" not in deliver
+    assert 'if (req.http.x-is-cluster-fetch != "1") {\n  unset resp.http.x-fos-origin-data:bereq_tag;\n}' in deliver
+    assert "\nunset resp.http.x-fos-origin-data:bereq_tag;" not in deliver
 
     snippets_edge = generate_capture_vcl(
         {

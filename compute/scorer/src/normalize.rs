@@ -503,8 +503,8 @@ mod tests {
     #[test]
     fn known_limitation_word_like_user_id() {
         // DEBT(FLA-DEBT-004): Word-like dynamic path segments (`/users/<handle>/profile`) do not collapse until per-service route templates exist.
-        let r = normalize("/users/drew/profile");
-        assert_eq!(r.path, "/users/drew/profile");
+        let r = normalize("/users/alex/profile");
+        assert_eq!(r.path, "/users/alex/profile");
         assert_eq!(r.category, "account");
     }
 

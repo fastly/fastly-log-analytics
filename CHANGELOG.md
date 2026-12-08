@@ -5,241 +5,55 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [3.0.0-beta1] - 2026-12-02
+## [3.0.0-beta1] - 2026-12-08
 
 > **Upgrading from v2:** there is no upgrade path. Tear down your services on v2, install v3 fresh, and re-provision. All v2 data is discarded. See [the migration guide](docs/MIGRATION_v3.0.0_GUIDE.md).
 
 ### Highlights
 
 - **Two deployment editions in one codebase** — **High-Scale** (ClickHouse + PostgreSQL 16 + stateless ingest workers on Docker Compose or Kubernetes) and **Cloud** (serverless Fastly Compute + Fastly Object Storage + browser DuckDB-WASM analytical engine) share one frontend and response contract.
-- **Unified ClickHouse + PostgreSQL 16 + FOS Archive Parquet architecture** — ClickHouse serves all analytical queries across every deployment footprint (from single-worker Docker Compose on a laptop up to 1,000,000 RPS on Kubernetes), PostgreSQL 16 stores all operational metadata and ingest control-plane state, and stateless ingest workers write canonical Archive Parquet batches to Fastly Object Storage (`{prefix}/archive/`).
+- **Unified ClickHouse + PostgreSQL 16 + FOS Archive Parquet architecture** — ClickHouse serves all analytical queries across every deployment footprint (from single-worker Docker Compose on a laptop up to 1,000,000 RPS on Kubernetes), PostgreSQL 16 stores operational metadata and ingest control-plane state, and stateless ingest workers write canonical Archive Parquet batches to Fastly Object Storage (`{prefix}/archive/`).
+- **Declarative log-field, route, and breakdown catalog** — `backend/catalog/` drives Cloud and High-Scale schemas, query projections, Edge Data Capture snippets, UI column metadata, and contract tests from a single source of truth, including exact millisecond request timing parity.
 - **Unified local storage and usage billing** — `/usage` computes incurred Fastly Object Storage GB-hours (including 30-day minimum billing on deleted objects) and Class A/B operations directly from service-local telemetry on both editions, keeping Fastly Platform stats informational.
-- **Cross-edition parity across all analytics pages** — `/network` (DMA polygons, health score, request-weighted summaries), `/streaming` (CMCD), `/insights` (28 Cloud Tier-1 rollup detectors with HLL/sketch parity), `/rum`, `/assets-shield`, `/fastly-value`, `/security`, `/performance`, `/sessions`, and `/admin/session-scoring` share consistent metrics, contracts, and contextual `?` card help modals across all analytical and operational views on Cloud and High-Scale.
-- **Query, ingest, and bandwidth optimizations** — High-Scale batches 40 insight detectors into 13 single-pass ClickHouse queries with 15 s header / 30 s SSR cache tuning and adds 60 s bucketed warm caching on `/usage` and `/streaming`; Cloud folds 30-day FOS deletions in-worker, bounds multi-file/whole-file compaction and catalog manifest reuse, caps projected wire-byte scans, defers `/rum` offscreen resource queries, and uses narrow two-pass projections for `/admin/session-scoring`.
-- **Hardened ingest, recovery, and security gates** — archive replay, receipt fencing, stale-owner/epoch protection, offline access lifecycle, DR parity, SQL validation, secret redaction, and multi-browser Playwright E2E coverage.
+- **Cross-edition parity across all analytics pages** — `/network` (DMA polygons, health score, request-weighted summaries), `/streaming` (CMCD), `/insights` (28 Cloud Tier-1 rollup detectors and 51 High-Scale detections with HLL/sketch parity), `/rum`, `/assets-shield`, `/fastly-value`, `/security`, `/performance`, `/sessions`, and `/admin/session-scoring` share consistent metrics, contracts, and contextual `?` card help modals across Cloud and High-Scale, with edge-only shielding controls gated automatically when Origin Shield is disabled.
+- **Query, ingest, and bandwidth optimizations** — High-Scale batches 40 insight detectors into 13 single-pass ClickHouse queries with 15 s header / 30 s SSR cache tuning and adds 60 s bucketed warm caching on `/usage` and `/streaming`; Cloud folds 30-day FOS deletions in-worker, prunes stale catalog tombstones, caps single-tick clock catch-up loops, bounds multi-file/whole-file compaction and catalog manifest reuse, caps projected wire-byte scans, defers `/rum` offscreen resource queries, and uses narrow two-pass projections for `/admin/session-scoring`.
+- **Hardened ingest, recovery, and security gates** — archive replay, receipt fencing, stale-owner/epoch protection, offline access lifecycle, SSRF validation, analyst window clamping (RUM, MCP, and BubbleUp baselines), offline ReDoS pattern rejection, DR parity, SQL validation, secret redaction, and multi-browser Playwright E2E coverage.
+
+### Added
+
+- **ClickHouse SQL console & 30-day projection backfill** — `POST /api/query` supports scoped High-Scale ClickHouse SQL queries pinned to `request_facts`, `rum_vitals_facts`, `rum_error_facts`, and `cmcd_projection_facts` with `additional_table_filters`, row-cap enforcement, and unsafe-function rejection; `scripts/backfill_high_scale.py` (`--projection {origin,cmcd,rum_vitals,rum_errors,performance,security} --replace-existing`) rebuilds historical ClickHouse projections from verified Archive Parquet objects with resumable `--rebuild-id`.
+- **High-Scale RUM & archive durability** — `restore-data` restores saved views from cloud admin state, High-Scale archive artifacts enforce per-service `data_retention_days` / `rum_retention_days`, archive deletes count toward 30-day FOS minimum billing, and multi-event Faro `rum_body` beacons expand into deterministic per-sub-event rows.
+- **Observability & deployment** — OTLP metrics and traces export, per-route span names, a local Grafana/Prometheus/Tempo compose stack (`docs/deploy/observability.md`), Kubernetes Helm chart (`deploy/chart/fastly-log-analytics`), and `v*` release branch GitHub Actions CI/E2E gates.
 
 ### Changed
 
-- **Cloud dashboard startup and file access hardened** — persisted generation-scoped manifests, scoped in-flight file coalescing, whole-file range reuse, and compact/open-bundle planning remove redundant reads without weakening completeness checks.
-- **High-Scale publication and recovery strengthened** — archive replay, receipt fencing, stale-owner/epoch protection, and disposable Postgres/ClickHouse proofs cover interrupted publication paths.
+- **Cloud catalog, compaction, and ingest hardening** — persisted generation-scoped manifests, stale zero-byte tombstone pruning during compaction/watermarks, bounded continuation passes to avoid ingest starvation under bursty clocks, scoped in-flight file coalescing, and whole-file range reuse remove redundant object-store reads without weakening completeness checks.
+- **High-Scale ingest, projection recovery, and reader parity** — workers process source objects concurrently (`HIGH_SCALE_OBJECT_CONCURRENCY`), hold batch acknowledgement when derived projection writes fail, run raw-source deletion sweeps asynchronously, and route filtered `/api/origin/*`, `/api/network/*`, and analytical readers natively through ClickHouse projections and `request_facts`.
 - **Removed legacy mode flags and catalog fields** — removed single-mode compatibility shims, legacy catalog/pool status fields, and obsolete custom-field `sql_type` aliases across backend models, frontend components, Helm templates, Docker Compose manifests, and operational scripts.
 - **KEDA scales ingest workers on the real backlog** — with `autoscaling.enabled`, the worker ScaledObject now uses a PostgreSQL trigger on the count of `discovered` rows in `high_scale_source_objects` (target `autoscaling.workerBacklogPerReplica`, default 100) instead of unused Redis lists. It needs `secrets.metadataDsn` or `secrets.existingSecret` (a `METADATA_DSN` key) whose host resolves from KEDA's namespace; the unused `broker` values block is removed.
-- **Removed the unused Celery worker** — ingest runs directly in the High-Scale workers (`python -m backend.high_scale.worker`). Removed the `celery` dependency, the Celery app and worker inspection, the `broker_reachable` / `workers` / `queues` fields of ingest status, the `celery` field of the health snapshot, `dispatched` from ledger retry/purge responses, the queue-depth/worker/Celery trend panels on `/admin/queue` and the System Health card, and the `celery-exporter` (`observability.exporters.celery`, its Compose service, Prometheus job, and Grafana panels). The admin overview's Workers & Queues card is now an Ingest Ledger card. Valkey remains active as the SSE backplane and log flusher.
-- **Release and security gates expanded** — offline access lifecycle, DR parity, SQL validation, raw-socket forwarding, secret redaction, generated-file hygiene, and multi-browser Playwright E2E contracts are covered by CI.
+- **Removed intermediate Celery worker and broker mode** — ingest runs directly in the High-Scale workers (`python -m backend.high_scale.worker`). Removed the `celery` dependency, the Celery app and worker inspection, the `broker_reachable` / `workers` / `queues` fields of ingest status, the `celery` field of the health snapshot, `dispatched` from ledger retry/purge responses, the queue-depth/worker trend panels on `/admin/queue` and the System Health card, and `celery-exporter`. Valkey remains active as the SSE backplane and log flusher.
+- **Zstd S3 log compression and streaming SSR proxy** — Fastly S3 logging endpoints provision with `zstd` compression (with transparent `.zst`/`.gz` ingest decoding), RUM collector snippets batch sub-events per flush, Next.js `/api/*` and `/js/*` proxy through streaming Route Handlers (`frontend/app/api/[...path]/route.ts`, `frontend/app/js/[...path]/route.ts`), and `InsightsPrewarmer` yields to active ingest while refreshing only recently viewed services.
+
+### Security
+
+- **Analyst time-window clamping & BubbleUp baseline hardening** — limited shares clamp requested windows across RUM, MCP, and `/api/dashboard/bubbleup` baselines via shared `RequestContext.resolve_window()` and `resolve_baseline_bounds()` helpers before execution.
+- **Offline ReDoS protection on URL exclusion rules** — `validate_url_exclusion_regex` rejects nested quantifiers and ambiguous alternations statically without evaluating input strings.
+- **Bot-source fetcher & alert webhook SSRF hardening** — `backend/utils/bot_sources/fetcher.py` and `backend/routers/alerts.py` resolve hostnames across all `A`/`AAAA` records, reject private, loopback, link-local, multicast, CGNAT, and IPv4-mapped IPv6 addresses, and validate every redirect hop.
+- **Analyst service-scope tenancy enforcement & Helm guards** — `/api/sync-status`, `/api/log-extents`, `/api/presets`, and session-scoring analytics enforce `require_service_access`, and the Helm chart requires explicit ClickHouse credentials or `existingSecret` plus `postgresql://` DSNs for `metadataDsn`.
 
 ### Deprecated
 
-- `CELERY_BROKER_URL` is now `VALKEY_URL`, and the Helm value
-  `secrets.celeryBrokerUrl` is now `secrets.valkeyUrl`. The old names are still
-  read when the new ones are unset, including a `CELERY_BROKER_URL` key in a
-  pre-created `secrets.existingSecret`; they will be removed in a later release.
+- `CELERY_BROKER_URL` is now `VALKEY_URL`, and the Helm value `secrets.celeryBrokerUrl` is now `secrets.valkeyUrl`. The old names are still read when the new ones are unset, including a `CELERY_BROKER_URL` key in a pre-created `secrets.existingSecret`; they will be removed in a later release.
 
 ### Breaking
 
-- The admin ingest-status routes dropped their Celery-era names:
-  `GET /api/admin/celery/status`, `GET /api/admin/celery/ledger`,
-  `POST /api/admin/celery/ledger/retry` and `POST /api/admin/celery/ledger/purge`
-  are now `/api/admin/ingest/status`, `/api/admin/ingest/ledger`,
-  `/api/admin/ingest/ledger/retry` and `/api/admin/ingest/ledger/purge`. The
-  `celery-status` admin SSE channel is now `ingest-status`.
-- Removed Control Room actuation/wizard stubs and legacy sampling/cookie dimensions:
-  `/api/services/{service_id}/control-room/{tab}`,
-  `/api/services/{service_id}/control-room/allowlist`,
-  `/api/services/{service_id}/control-room/big-red-button`,
-  `/api/services/{service_id}/control-room/cost-governor`,
-  `/api/services/{service_id}/control-room/mitigations`,
-  `/api/services/{service_id}/control-room/rules`,
-  `/api/services/{service_id}/control-room/wizard/state`, and
-  `/api/services/{service_id}/control-room/wizard/step`.
-- Removed uncalled High-Scale async/export/aggregate endpoints (keeping
-  `POST /api/high-scale/services/{service_id}/request-facts` and
-  `POST /api/high-scale/restore-from-fos`):
-  `/api/high-scale/request-facts`,
-  `/api/high-scale/services/{service_id}/aggregates`,
-  `/api/high-scale/services/{service_id}/cmcd-facts`,
-  `/api/high-scale/services/{service_id}/exports`,
-  `/api/high-scale/services/{service_id}/exports/{export_id}`,
-  `/api/high-scale/services/{service_id}/exports/{export_id}/cancel`,
-  `/api/high-scale/services/{service_id}/queries`,
-  `/api/high-scale/services/{service_id}/queries/{job_id}`,
-  `/api/high-scale/services/{service_id}/queries/{job_id}/cancel`, and
-  `/api/high-scale/services/{service_id}/rum-facts/{domain}`.
-- Removed superseded, duplicate, and legacy admin/analytics/debug endpoints:
-  `/api/origin/drilldown`, `/api/origin/ip-health`, `/api/origin/path-breakdown`,
-  `/api/origin/pop-latency`, `/api/origin/shielding-analysis`,
-  `/api/origin/status-codes`, `/api/origin/summary`,
-  `/api/usage/geography`, `/api/usage/platform`,
-  `/api/debug/recent-sqlite`, `/api/debug/clear-sqlite`, `/api/debug/state`,
-  `/api/debug/page-telemetry`, `/api/dashboard/raw/csv`, `/api/download-all`,
-  `/api/services/{service_id}/log-field-audit`, `POST /api/services/{service_id}/log-fields`,
-  `POST /api/services/{service_id}/rollback`, `/api/services/{service_id}/time-range`,
-  `/api/services/{service_id}/cmcd/status`, `/api/services/{service_id}/cmcd/enable`,
-  `/api/services/{service_id}/cmcd/disable`, `/api/services/{service_id}/scoring/dashboard`,
-  `DELETE /api/admin/slow-queries`, `/api/admin/high-scale/retention-recommendation`,
-  `/api/admin/sync-status`, `/api/admin/share/invites/{invite_id}/reactivate`,
-  `/api/admin/share/invites/{invite_id}/regenerate-passcode`,
-  `/api/admin/share/invites/{invite_id}/revoke`, and
-  `/api/admin/share/sessions/{session_id}/revoke`.
-
-## [3.0.0-rc1] - 2026-11-02
-
-> **Upgrading from v2:** there is no upgrade path. Tear down your services on v2, install v3 fresh, and re-provision. All v2 data is discarded. See [the migration guide](docs/MIGRATION_v3.0.0_GUIDE.md).
-
-### Changes since 3.0.0-beta4 (prerelease; not relevant to fresh installs)
-
-#### Removed
-
-- The `backend.core.local_compaction` import alias and the `backend/__init__.py` module-alias machinery behind it (nothing else used it). Import compaction helpers from `backend.core.storage`.
-- Dead legacy SQLite `db_path()` and `_DATA_DIR` compatibility shims from `backend.core.metadata`, and the unused `avro` extension from `backend/Dockerfile`.
-
-#### Added
-
-- `restore-data` restores saved views from the cloud admin-state snapshot, and High-Scale compaction/retention deletions now count as still-billed FOS storage for 30 days in the cost surfaces.
-- `POST /api/admin/rebuild-country-daily-rollup` rebuilds defective daily `country` rollup bundles in isolated staging from a complete 24-hour retained raw request-event window after validating against retained hourly or daily-minute reference totals, with compaction guards so partial hourly remnants never overwrite a newer raw-backed daily repair.
-
-#### Changed
-
-- **Zstd S3 log compression and batched RUM beacons** — Fastly S3 logging endpoints now provision with `zstd` compression (and `ingest` transparently decodes both `.zst` and `.gz`), RUM collector snippets batch sub-events per flush and strip redundant `service_id`/request query parameters before logging, and the cost calculator / UI field-size estimators reflect `zstd` compression ratios and batched RUM beacon overhead.
-- **Dashboard and analytical query fast paths** — `POST /api/dashboard/bundle` reuses an inclusive shared active-hour temp table (`t_active_direct_*`) across total-row counts, exact endpoint counts, Top-N cards, connection-request histograms, time series, and bot summaries, pushes contiguous boundary ranges down via `UNION ALL` in `verified_boundary_table`, and caches lake view resolution when local cache and buffer state match.
-- Dashboard aggregate queries (`POST /api/aggregates`) now project only the columns required by the currently visible Dashboard cards (`fields` parameter), defaulting to all fields only when `fields` is omitted while honoring an explicit empty list.
-- `rum_commit` log summaries now label captured client exception files as `js files` instead of `errors files` so normal RUM beacon commits are not mistaken for ingestion failures.
-- Versioned `v*` release branches now run full GitHub Actions CI/E2E gates and Jenkins container image builds.
-
-#### Security
-
-- **Bot-source fetcher & alert webhook SSRF hardening** — `backend/utils/bot_sources/fetcher.py` and `backend/routers/alerts.py` resolve hostnames across all `A`/`AAAA` records, reject private, loopback, link-local, multicast, CGNAT, and IPv4-mapped IPv6 addresses, and validate every redirect hop.
-- **Analyst service-scope tenancy enforcement** — `/api/sync-status`, `/api/log-extents`, `/api/presets` (`backend/routers/admin/sync_status.py`), and session-scoring events (`backend/routers/session_scoring/scoring_analytics.py`) strictly enforce `require_service_access` against the analyst's allowed services.
-- **Helm chart credential & Postgres DSN guards** — `deploy/chart/fastly-log-analytics` requires an explicit ClickHouse password or `existingSecret` and enforces `postgresql://` DSNs for `metadataDsn`.
-
-#### Fixed
-
-- **Log accounting and 30-day rolling retention boundary verification** — `/api/admin/log-accounting` and `/api/admin/health-snapshot` reconcile RUM beacon rows, active-hour committed lake rows, and `table_name`/`file_date` filters without false ingest-gap warnings, and `minute_reference_proofs` allows idle in-window hours on 30-day retention-pruned leading boundary days without demanding pruned pre-window hours.
-- Hiding all Dashboard cards no longer leaves infinite loading skeletons; the Dashboard UI now distinguishes a pending field catalog from an explicitly empty card selection.
-- Running `python -m backend.provision.cli` no longer emits a `RuntimeWarning` from `backend/provision/__init__.py`.
-- **High-Scale ingest coordinator, projection recovery, and reader parity** — `backend/high_scale/ingest_controller/coordinator.py` and `backend/high_scale/recovery.py` hold batch acknowledgement when derived projection writes fail and replay derived projections during recovery; `backend/high_scale/dashboard.py`, `backend/high_scale/cmcd.py`, `backend/high_scale/performance.py`, `backend/high_scale/rum.py`, and `backend/high_scale/security.py` filter non-event archive rows, preserve sub-minute cache-key bounds, and include the exact `end_time` endpoint.
-- **Metadata summary transactions, `job_runs` retention, and rollup bundle safety** — `backend/core/metadata/fos_usage.py` and `backend/core/metadata/ingest_log.py` wrap summary updates in transactions scoped to the `logs` table; `backend/core/metadata/cron_runs.py` prunes terminal `job_runs` rows older than 7 days; `backend/core/reset.py` propagates ClickHouse purge failures; and `backend/core/rollups/day_bundles.py` preserves existing rollup bundles on query error.
-- **Frontend SQL worker offload, scoring UI state, and E2E paint stability** — SQL result JSON parsing runs in a Web Worker, `LabelsTab` and `TopFlaggedTable` (`frontend/components/SessionScoring/LabelsTab.tsx`, `frontend/components/SessionScoring/TopFlaggedTable.tsx`) invalidate and bound state cleanly, and compositor paint checks are aligned on headless Linux Chromium.
-
-#### Breaking
-
-- Renamed the storage admin API: `/api/admin/iceberg-info` is now `/api/admin/storage-info`, `/api/admin/iceberg-calendar` is `/api/admin/storage-calendar`, `/api/admin/iceberg-tree` is `/api/admin/storage-tree` (it now lists the archive data files in FOS), and `/api/admin/commit-iceberg` is `/api/admin/commit-storage`. The status fields `iceberg_bytes` and `iceberg_files` are now `storage_bytes` and `storage_files`, and the `Iceberg*` response models are `Storage*`.
-- Admin state, the scoring matrix and its history moved from `{prefix}/iceberg/meta/` to `{prefix}/meta/` in the FOS bucket, and the CDN never-cache rule now matches `/meta/admin_state.json`. There is no read fallback: re-provision beta services (the old objects can be deleted).
-- Removed `POST /api/admin/backfill-window` (it only called a no-op). New CDN services no longer get the `iceberg-metadata-pointer-ttl` snippet, and the `iceberg` extension is no longer installed in the backend image.
-- Removed analyst Path A (the "independent instance" analyst join that used read-only FOS credentials). Remote sharing (Path B) is the only analyst access model. Removed endpoints: `POST /api/services/{service_id}/generate-viewer-key`, `GET /api/services/{service_id}/lake-info` and `POST /api/provision/lake-info`. Also removed: the `invite-analyst` CLI command, the Provision Wizard "Analyst: Join" mode and its analyze, settings and confirm steps, the `metadata_sync` cron job and `import_admin_state`, the read-only `access_level` service setting (the `access_level` and `analyst_path_a_supported` fields are gone from API responses), and the `iceberg_metadata_location` field.
-- `POST /api/admin/rebuild-local-view` now rebuilds the view in a background thread and no longer returns a `run_id`; it no longer starts a `metadata_sync` run.
-- Service reset and teardown now remove archive data (the FOS `archive/` prefix and the service's analytical tables) instead of the legacy `iceberg/default/` prefix.
-
-- Removed the raw-logs and live-tail endpoints `POST /api/logs`, `POST /api/logs/query`, `GET /api/logs`, `GET /api/logs/{service_id}`, `GET /api/stream/{service_id}` and `GET /api/services/{service_id}/stream`. Their only consumers, the `/logs` Raw Logs and Live Tail tabs, were removed; use `POST /api/query` raw-query mode instead.
-
-## [3.0.0-beta4] - 2026-10-20
-
-### Added
-
-- **High-Scale reader parity and 30-day ClickHouse projection backfill tooling** — High-Scale ClickHouse readers across Dashboard, Logs, Sessions, Security, Network, Origin, Performance, CMCD, RUM, and all 51 Insights detections now serve filtered analytics, merged histogram percentiles, and visibility-fenced availability natively from ClickHouse projections and `request_facts`. Added `scripts/backfill_high_scale.py` (`--projection {origin,cmcd,rum_vitals,rum_errors,performance,security} --replace-existing`, which prints its `rebuild_id` up front so an interrupted run can resume via `--rebuild-id`) to backfill historical ClickHouse projections from verified archive Parquet artifacts.
-- **Ratchet gates for hand-rolled retry loops and inline `COALESCE(` SQL** — `make retry-guard` and `make coalesce-guard` (wired into `make ci` and CI) fail on new copies of either pattern; baselines only go down.
-- **Shared null-default SQL helpers** — `sum_or_zero`, `column_or_default`, `coalesce` and `HIT_STATES` in `metric_expressions`, with golden-string tests per call site.
-- **Single SQL identifier validator** — `backend.core.sql_ident` replaces the private identifier regexes in the lake, buffer and rollup modules.
-- **Shared-helpers documentation** — AGENTS.md, the architecture guide, ADR-09 and the cron docs now describe `cron_run`, `draft_version`, the service-config lock and snapshot helpers, `retry_call`, the cache registry, the date helpers, the error and SSE helpers, and the Postgres busy-connection rule.
-
-### Changed
-
-- **Insights prewarmer now runs only on active `/api/insights` demand** — `insights_prewarmer` skips ticks when `/api/insights` has not been requested for a service within the configurable idle window (`provisioning.cron_insights_prewarmer.idle_minutes` / `INSIGHTS_PREWARM_IDLE_MINUTES`, default 30 minutes), avoiding background analytical scans when the Insights page is unused.
-- **Insights cold-compute SQL prunes 30-day baseline scans to window candidates** — window-first `AS NOT MATERIALIZED` CTEs, distinct-dimension regex pre-evaluation, pre-filtered window-function sorts, and schema-driven scratch column pruning reduce cold `/api/insights` wall p50 by 28% (p95 by 35%) and process CPU p50 by 21% with identical outputs across all 51 detections.
-- **Schema cache is now a bounded TTL cache** — the per-source schema cache expires and evicts through `BoundedTTLCache` and is cleared in place, so modules that import it by name no longer read a stale copy after a clear.
-- **Metadata retention cleanup no longer carries a constant Postgres flag** — the `usage_log` table keeps its dedicated statements; behavior is unchanged.
-- **Repository null-default SQL now renders through shared helpers** — rendered SQL is byte-identical.
-
-### Fixed
-
-- The Usage page cost calculator and `/api/usage` now follow each service's own settings and the cleanup. The prefill used an unrelated `log_retention_days` instead of the service's `data_retention_days`; it now also returns `rum_retention_days`, and the calculator models request and RUM retention separately, the High-Scale archive (measured per-artifact and per-row size, deleted a day after retention) and the 30-day billing of deleted objects. `current-storage` adds the live archive and recently expired archive bytes.
-- High-Scale archive artifacts are now deleted after the service's retention. The design said the archive follows `data_retention_days` (`rum_retention_days` for RUM), but nothing enforced it: every artifact since the first day was still in FOS. The worker's deletion sweep now removes a manifest's artifact, manifest and commit marker one day after the retention window (0 keeps forever), once its raw source is gone, and marks the manifest expired so replay skips it.
-- Committed Parquet artifacts are mirrored to Fastly Object Storage. Every commit (and RUM commit, optimize and expire run) mirrors the catalog's live files to `{prefix}/archive/`, and `python -m backend.provision.cli restore-data --service-id <id>` rebuilds data from that copy. Reset now also deletes the cloud copy. A fresh catalog after a full loss never deletes the old copy: pushes only delete files this catalog wrote until the catalog adopts the copy (a `_catalog.json` marker, written by `restore-data` or when the copy holds nothing foreign).
-- **High-Scale SQL console (`POST /api/query`) scope pinning and HTTP settings enforcement** — `backend/high_scale/query.py` and `backend/core/clickhouse/client.py` now pin every allowed ClickHouse fact table (`request_facts`, `rum_vitals_facts`, `rum_error_facts`, `cmcd_projection_facts`) with `additional_table_filters` and row-cap settings (`max_result_rows`, `result_overflow_mode = break`) passed as HTTP query parameters alongside an outer `SELECT * FROM (\n{sql}\n) LIMIT {row_cap}` wrapper, verify filter enforcement with a `system.one` probe (`_assert_table_filters_enforced`), and reject unsafe ClickHouse table/dictionary functions (`_reject_unsafe_functions`), preventing user `OR` clauses or trailing `--` comments from escaping service, visibility-fence, or time-window scope.
-- **Filtered High-Scale Origin queries served from `request_facts`** — `backend/high_scale/origin.py` and `backend/high_scale/query_service.py` now route filtered `/api/origin/*` and `/api/origin/aggregates` requests to `request_facts` when filters reference fields outside `origin_minute_dimensions`, instead of failing or dropping filter predicates.
-- **High-Scale Network and header readers no longer swallow ClickHouse failures** — `backend/high_scale/network.py` and `backend/high_scale/query_service.py` propagate unexpected ClickHouse query failures instead of silently returning empty fallback responses.
-- **Active proxy client risk-level sort order** — `GET_ACTIVE_PROXY_CLIENTS` in `backend/repositories/security/sql.py` now orders rows by severity rank (`High` → `Medium` → `Low`) rather than lexicographical `risk_level DESC` (which placed `'Medium'` ahead of `'High'`).
-- **Rollup gap warning on freshly booted hosts** — `backend/core/rollups/_common.py` now emits the first rollup-gap warning even when `time.monotonic()` is below the throttle interval (`_GAP_WARN_THROTTLE_SECS`).
-- **RUM queries dropped live rows when racing `rum_commit` buffer unlinks** — `_view_cache` was keyed by `source_name` alone so `logs`, `client_vitals`, and `client_errors` overwrote each other's view fingerprints, and `fetch_rum_analytics` / `fetch_rum_live_events` did not retry on stale buffer file errors (`is_stale_view_error`). `_view_cache` is now keyed by `(source_name, table_name)`, pooled connections track RUM buffer mtimes, and RUM reads self-heal and re-glob on concurrent buffer unlinks.
-- **Long-window (`> 6h`) RUM views lagged behind `1h` by the rollup interval** — windows over 6 hours (`24h`, `7d`, `30d`) read only pre-aggregated `rum_vitals_aggregates` / `rum_error_aggregates`. They now merge the deduplicated active/un-rolled tail since `MAX(hour_bucket)` from `client_vitals` and `client_errors` (keyed by composite natural key) on read so newly ingested RUM beacons appear immediately across all windows without double-counting rolled-up hours.
-- **High-Scale RUM decoder emitted only one row per multi-event Faro `rum_body` beacon** — `decode_source_object` in `backend/high_scale/ingest_controller/service.py` now expands multi-measurement and multi-exception Faro payloads via `extract_metrics_from_faro_payload` with deterministic per-sub-event UUIDs, matching multi-event row emission.
-- **Historical RUM hours written by earlier builds lacked `total_beacons` rollup rows** — `backfill_missing_rum_aggregates()` previously skipped hours that already had any `rum_vitals_aggregates` row, leaving pre-existing hours without `(dimension='total', value='total_beacons')` rows on 7d/30d RUM views. It now detects and recomputes any hour within the 30-day lookback window missing `total_beacons` (or missing `rum_error_aggregates` for `client_errors` hours) during `rum_commit` and `rollup_heal`.
-- **Next.js frontend logged recurring `ECONNRESET` errors when proxying to `backend-svc`** — `NextResponse.rewrite` in `frontend/proxy.ts` routed `/api/*` and `/js/*` through Next.js's internal `httpxy` rewrite proxy, which enforced a 30-second `proxyTimeout` (dropping `/api/events` SSE streams every 30s) and logged `Failed to proxy ... ECONNRESET` on normal client aborts or upstream keep-alive socket recycling, while SSR fetches in `frontend/lib/ssr/upstream.ts` reused pooled keep-alive sockets across uvicorn's 5s `--timeout-keep-alive` boundary. Replaced rewrite proxying with streaming Route Handlers (`frontend/app/api/[...path]/route.ts`, `frontend/app/js/[...path]/route.ts`) and `frontend/lib/apiSsrProxy.ts` (`agent: false`, `Connection: close`, no timeout on SSE, quiet client-disconnect handling, and one-shot `GET`/`HEAD` retry on `ECONNRESET`/`EPIPE`), and disabled keep-alive pooling with one-shot retry in `frontend/lib/ssr/upstream.ts`.
-- **High-Scale RUM archive replay failed on mixed vitals/error manifests and downloaded Parquet artifacts twice** — `replay_manifest` in `backend/high_scale/recovery.py` now filters archived rows with `row_matches_serving_domain` and skips empty serving batches (matching live ingest), and `ArchivePublication.read_artifact` in `backend/high_scale/archive/jobs.py` reuses the verified artifact bytes instead of issuing a second object-store GET.
-
-- **Raw logs showed the previous service's rows after a service switch** — the explorer kept the last result set as placeholder data across services; placeholders are now kept only within the same service.
-- **Synthesized live-stream event ids could be reversed to the client IP** — events without a native id got an unkeyed hash that included the raw client address; the id is now a keyed HMAC, stable within a session.
-- **Concurrent service-config edits could overwrite each other** — config read-modify-write paths now run under the per-service config lock, and a config rollback can no longer undo a cid-salt rotation.
-- **Missing `service_id` returned 422 on some routes** — every route now returns 400 `service_id_required`.
-- **Background Postgres queries could be cut off at shutdown** — draining connections now leaves a connection with a statement in flight to its owning thread.
-- **Insights prewarm competed with ingest** — the prewarmer now yields to in-flight request and RUM ingest for the same service while the cached result is still fresh.
-
-- **RUM ingestion unified with request ingestion** — `rum_sync` previously listed the full `raw/rum/` prefix on every tick, never deleted raw objects inline, used a divergent parser that silently dropped unparseable timestamps, lacked a time budget, and left `ingested_files` untrimmed. RUM ingest now shares discovery (incremental minute-prefixes via `rum_minute_list_prefix`), inline raw deletion (`_delete_objects_robust_with_failures` under `resolve_raw_delete_after`), Trap #41 time budgeting (`max_seconds`), parser and exact-byte quarantine (`_parse_rum_beacon_file`, `_quarantine_rum_corrupt_lines`), and durable row bookkeeping. Re-enabled RUM `ingested_files` trimming in `metadata_cleanup` using a window strictly larger than raw retention (`log_retention_days + 1`).
-- **Daily metadata cleanup re-ingested RUM beacons as duplicates** — `metadata_cleanup` trimmed RUM `ingested_files` rows after 1 day, but RUM raw objects are kept far longer and `rum_sync` lists `raw/rum/` in full, so every aged-out beacon file was ingested again (about 50k files in one run, which also tripped the 300 s cron watchdog). RUM dedup rows are no longer trimmed.
-- **Dashboard traffic delayed request ingest by 20–30 s** — `log_discovery` used the active-request start gate, so any in-flight API request (including the dashboard's own polling) made a tick return silently and wait a full interval. Back-to-back skips pushed ingest lag past 30 s. The freshness-critical tick now always runs; in-flight requests still get priority mid-tick through `yield_to_api`.
-- **Filter-suggestion refresh held back the newest request rows** — once a minute the request-discovery tick rebuilt filter suggestions (about 5 s on a busy host) before publishing the header status, so the rows that tick ingested appeared that much later. Status now publishes first.
-- **Usage-log bookkeeping ran on every request-discovery tick** — the ~3 s backfill, reconciliation, and retention purge sat between one tick's last ingest pass and the next tick's first, adding to request lag. It now runs once per 60 s heavy-refresh window.
-- **Usage-log backfill delayed the next FOS poll by ~5 s** — every `log_discovery` tick loaded every historical `fastly.edge` URL from `usage_log` (~450k on long-lived services) to find the last hour's unbackfilled files. The lookup now queries only those files' URLs.
-- **Adaptive polling hid ingested rows for up to 20 s** — `log_discovery` re-polls FOS up to twice within a tick, but only published the view and header extents after the last pass. Each follow-up pass now publishes the previous pass's rows first.
-- **Post-ingest view refresh stalled behind lake commits** — every buffer commit and table optimize paginated through all legacy Iceberg `metadata.json` objects in FOS while holding the per-service lock (30 s+ on services with long Iceberg history), so the dashboard view kept serving stale buffer paths. The lake catalog writes no Iceberg metadata, so both calls are removed.
-- **Single-node request lag exceeded one minute** — `log_discovery` ran hourly rollup recomputes inline (90–170 s on a busy service), so most ticks were skipped. Rollups now run on a per-service single-flight background worker that coalesces queued hours.
-- **High-scale request lag reached minutes under load** — the isolated high-scale worker processed each page's source objects serially at about 3 s per object. Objects in a page now run concurrently (`HIGH_SCALE_OBJECT_CONCURRENCY`, default 4).
-- **Local analytical scheduler deadlock froze the backend** — the pool and insights prewarmer changed the instance-global `threads` setting at runtime, deadlocking worker relaunch against an in-flight lake scan. Threads are now set once at startup.
-- **Dashboard failed with `schema "lake" does not exist`** — returning a pooled connection detached `lake` from the shared per-service analytical instance, evicting it from sibling requests still mid-query. Pool release no longer detaches.
-- **High-scale source cursor stalled under multiple worker replicas** — every replica lists the same page, and a claim lost to a sibling counted as a failure, which blocked cursor advancement. Contended claims now count as duplicates; expired sibling leases are still recovered independently.
-- **High-scale deletion sweeps stalled ingest for minutes** — each worker ran its raw-source deletion sweep inline after every page, and each deletion re-verifies the archive in FOS (about 1 s), so a 100-object sweep blocked ingest for over a minute. Sweeps now run on a background thread that never overlaps itself.
-
-### Breaking
-
-- **Removed intermediate Celery ledger mode** — The intermediate Celery ledger mode has been completely removed in favor of ClickHouse and dedicated stateless micro-batching workers.
-- The legacy `GET /api/admin/quarantine/export` and
-  `GET /api/admin/quarantine/{quarantine_id}/download` endpoints were removed.
-  Quarantine now exposes paginated per-item evidence and exact-byte downloads
-  through `GET /api/admin/quarantine` and
-  `GET /api/admin/quarantine/download/{item_id}`.
-
-## [3.0.0-alpha1] - 2026-09-02
-
-Scalable ingest architecture. The commit-path storage engine, the ingest data
-plane, and the metadata backend were all replaced to allow ingestion to scale
-horizontally across many worker processes.
-
-**Read before upgrading:** [ADR-15](docs/adr/15-multi-writer-topology.md) (multi-writer
-topology), [ADR-16](docs/adr/16-ingest-ledger.md) (ingest ledger), and
-[ADR-18](docs/adr/18-serving-tier-single-pod.md) (serving tier).
-
-### Added
-
-- **Parquet lake commit path** — replaces Apache Iceberg/pyiceberg as the catalog and write path; committed parquet lands in Fastly Object Storage for cloud-backed sources.
-- **Distributed ingest ledger** — discovery and conversion fan out across workers coordinated by an `ingest_ledger` state machine (`discovered → claimed → committed`, with `quarantined` / `dead_letter` terminal states) instead of running in one process's scheduler loop. Converts are idempotent, so at-least-once redelivery is safe, and a sweeper reclaims dead-worker claims, re-dispatches lost messages, and diffs a lookback window against object storage to catch anything discovery missed.
-- **Batched commits** — a batch of objects costs one catalog transaction rather than one per file, keeping catalog snapshots proportional to batches instead of to file count. Tunable via `LEDGER_CONVERT_BATCH_SIZE` (default 50).
-- **Postgres metadata backend** — `METADATA_DSN` switches cron state, the ingest ledger, and ingested-file manifests from per-node SQLite to a shared Postgres database, which is what allows more than one ingest process to coordinate. Cron leases are acquired atomically via a partial unique index so two processes can never run the same job.
-- **RUM beacon ingest on the ledger** — client vitals and client errors ingest through the same ledger/worker path, writing both tables in one transaction.
-- **Observability** — OTLP metrics and traces export, per-route span names, and a local Grafana/Prometheus/Tempo stack for the multi-node topology.
-- **Deployment** — a multi-node Docker Compose topology and a Helm chart.
-
-### Changed
-
-- **Scheduled jobs run on the unified in-process APScheduler.** Jobs that fan out conversion work dispatch tasks to workers; jobs that read or write node-local state execute directly on the serving pod's scheduler. Two job families were renamed as part of this: `sync_{id}` → `log_discovery_{id}` and `commit_{id}` → `log_ingest_{id}`. Historical `cron_runs` rows under the old names are still read.
-- Retention deletion, snapshot expiry, table info, and the snapshot calendar all read and write the Parquet catalog rather than the previous catalog.
-
-### Breaking
-
-- **Distributed ingest requires Postgres.** `METADATA_DSN` must be a Postgres DSN, and the backend and workers refuse to boot otherwise. Per-node SQLite metadata cannot serialize a cron lease across processes.
-- `POST /api/security/top-bots` and `POST /api/security/proxies` were removed in favor of `POST /api/security/aggregates`.
-- Deployments missing the required Postgres DSN will not start until it is configured, and the Helm chart rejects an install that is missing the Postgres DSN at `helm template` time.
-
-### Upgrading from 2.x
-
-Upgrading is code-and-restart: the app migrates itself.
-
-- **The Postgres metadata schema is created at startup** when `METADATA_DSN` is set — by the backend lifespan and by each worker, idempotently and safe against several pods booting at once. `scripts/setup_pg_schema.py` still works and remains the explicit ops command for provisioning a database ahead of a deploy.
-- **Pre-3.0 log history is adopted on first boot**, once per service, in the background. The legacy Iceberg table's own data files are enumerated from object storage — not from the local cache, which only holds `cache_retention_days` of history — and registered in place, so nothing is copied and no egress is incurred.
-
-### Known limitations
-
-- **Only the ingest tier scales horizontally in beta1.** Several scheduled jobs write node-local output under a cross-node lease. See [ADR-18](docs/adr/18-serving-tier-single-pod.md).
-- **Analyst "independent instance" (Path A) is unsupported.** The previous catalog could be reconstructed from object-storage contents alone, which is what let an analyst run a self-sufficient copy with only read-only bucket credentials; the v3 catalog cannot.
-- Under a shared catalog, snapshot retention and file cleanup are catalog-global rather than per-service, so one service's retention window applies to every service sharing that catalog.
+- **PostgreSQL 16 and ClickHouse required for High-Scale** — `METADATA_DSN` must be a `postgresql://` DSN; single-node SQLite metadata and legacy Iceberg catalogs are no longer supported (`deploy/chart/fastly-log-analytics` fails `helm template` if `METADATA_DSN` or credentials are missing).
+- **Storage API & FOS layout moved from Iceberg to Archive Parquet** — `/api/admin/iceberg-info`, `/api/admin/iceberg-calendar`, `/api/admin/iceberg-tree`, and `/api/admin/commit-iceberg` were replaced by `/api/admin/storage-info`, `/api/admin/storage-calendar`, `/api/admin/storage-tree`, and `/api/admin/commit-storage` (fields renamed from `iceberg_*` / `Iceberg*` to `storage_*` / `Storage*`), admin state/scoring history moved from `{prefix}/iceberg/meta/` to `{prefix}/meta/`, and `POST /api/admin/backfill-window`, `POST /api/admin/rebuild-local-view` `run_id` responses, and `iceberg_metadata_location` were removed.
+- **Removed analyst "independent instance" (Path A) join flow** — remote sharing is the only analyst access model. Removed `POST /api/services/{service_id}/generate-viewer-key`, `GET /api/services/{service_id}/lake-info`, `POST /api/provision/lake-info`, `invite-analyst`, the Provision Wizard "Analyst: Join" steps, `access_level`, and `analyst_path_a_supported`.
+- **Admin ingest-status and quarantine routes replaced** — `GET /api/admin/celery/status`, `GET /api/admin/celery/ledger`, `POST /api/admin/celery/ledger/retry`, and `POST /api/admin/celery/ledger/purge` moved to `/api/admin/ingest/status`, `/api/admin/ingest/ledger`, `/api/admin/ingest/ledger/retry`, and `/api/admin/ingest/ledger/purge` (`celery-status` SSE channel renamed to `ingest-status`). Legacy `GET /api/admin/quarantine/export` and `GET /api/admin/quarantine/{quarantine_id}/download` were replaced by paginated `GET /api/admin/quarantine` and `GET /api/admin/quarantine/download/{item_id}`.
+- **Removed raw-logs and live-tail endpoints** — removed `POST /api/logs`, `POST /api/logs/query`, `GET /api/logs`, `GET /api/logs/{service_id}`, `GET /api/stream/{service_id}`, and `GET /api/services/{service_id}/stream` (use `POST /api/query`).
+- **Removed Control Room stubs and uncalled High-Scale export/job endpoints** — removed `/api/services/{service_id}/control-room/{tab}`, `/api/services/{service_id}/control-room/allowlist`, `/api/services/{service_id}/control-room/big-red-button`, `/api/services/{service_id}/control-room/cost-governor`, `/api/services/{service_id}/control-room/mitigations`, `/api/services/{service_id}/control-room/rules`, `/api/services/{service_id}/control-room/wizard/state`, `/api/services/{service_id}/control-room/wizard/step`, `/api/high-scale/request-facts`, `/api/high-scale/services/{service_id}/aggregates`, `/api/high-scale/services/{service_id}/cmcd-facts`, `/api/high-scale/services/{service_id}/exports`, `/api/high-scale/services/{service_id}/exports/{export_id}`, `/api/high-scale/services/{service_id}/exports/{export_id}/cancel`, `/api/high-scale/services/{service_id}/queries`, `/api/high-scale/services/{service_id}/queries/{job_id}`, `/api/high-scale/services/{service_id}/queries/{job_id}/cancel`, and `/api/high-scale/services/{service_id}/rum-facts/{domain}` (keeping `POST /api/high-scale/services/{service_id}/request-facts` and `POST /api/high-scale/restore-from-fos`).
+- **Removed superseded analytics, security, admin, and share routes** — removed `POST /api/security/top-bots`, `POST /api/security/proxies` (use `POST /api/security/aggregates`), `/api/origin/drilldown`, `/api/origin/ip-health`, `/api/origin/path-breakdown`, `/api/origin/pop-latency`, `/api/origin/shielding-analysis`, `/api/origin/status-codes`, `/api/origin/summary`, `/api/usage/geography`, `/api/usage/platform`, `/api/debug/recent-sqlite`, `/api/debug/clear-sqlite`, `/api/debug/state`, `/api/debug/page-telemetry`, `/api/dashboard/raw/csv`, `/api/download-all`, `/api/services/{service_id}/log-field-audit`, `POST /api/services/{service_id}/log-fields`, `POST /api/services/{service_id}/rollback`, `/api/services/{service_id}/time-range`, `/api/services/{service_id}/cmcd/status`, `/api/services/{service_id}/cmcd/enable`, `/api/services/{service_id}/cmcd/disable`, `/api/services/{service_id}/scoring/dashboard`, `DELETE /api/admin/slow-queries`, `/api/admin/high-scale/retention-recommendation`, `/api/admin/sync-status`, `/api/admin/share/invites/{invite_id}/reactivate`, `/api/admin/share/invites/{invite_id}/regenerate-passcode`, `/api/admin/share/invites/{invite_id}/revoke`, and `/api/admin/share/sessions/{session_id}/revoke`.
 
 ## [2.4.1] - 2026-08-25
 
@@ -1944,8 +1758,6 @@ Initial public release. Self-hosted dashboard for searching, filtering, and visu
 
 See [docs/features.md](docs/features.md) for the full feature reference.
 
-[3.0.0-rc1]: https://github.com/fastly/fastly-log-analytics/releases/tag/v3.0.0-rc1
-[3.0.0-beta4]: https://github.com/fastly/fastly-log-analytics/releases/tag/v3.0.0-beta4
 [3.0.0-beta1]: https://github.com/fastly/fastly-log-analytics/releases/tag/v3.0.0-beta1
 [2.4.1]: https://github.com/fastly/fastly-log-analytics/releases/tag/v2.4.1
 [2.4.0]: https://github.com/fastly/fastly-log-analytics/releases/tag/v2.4.0

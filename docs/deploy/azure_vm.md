@@ -94,8 +94,8 @@ cd fastly-log-analytics
 # Create .env from .env.example and set POSTGRES_PASSWORD, CLICKHOUSE_PASSWORD, and HIGH_SCALE_CURSOR_SECRET.
 # Restore PostgreSQL and ClickHouse from their backups (or recover cold-start
 # service config and archives from FOS via scripts/restore_from_fos.py).
-# The backend and worker run as UID/GID 1000: make data/ writable by that user
-# (sudo chown -R 1000:1000 /mnt/app-data/data).
+# The backend and worker run as UID/GID 1000: make data/ and configs/ writable by that user
+# (sudo chown -R 1000:1000 /mnt/app-data/{data,configs}).
 docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
 ```
 

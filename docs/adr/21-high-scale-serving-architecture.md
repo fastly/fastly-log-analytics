@@ -1,6 +1,6 @@
 # ADR-21 - Unified ClickHouse Serving, Ownership, and Recovery Gate
 
-**Status:** Accepted (Unified as the single architecture in `v3.0.0-rc3`, superseding [ADR-01](01-storage-model.md), [ADR-06](06-view-warming.md), [ADR-14](14-ducklake-replacement.md), [ADR-18](18-serving-tier-single-pod.md), and [ADR-19](19-fos-native-v3-topology.md)).
+**Status:** Accepted (Unified as the single architecture in `v3.0.0-beta1`, superseding [ADR-01](01-storage-model.md), [ADR-06](06-view-warming.md), [ADR-14](14-ducklake-replacement.md), [ADR-18](18-serving-tier-single-pod.md), and [ADR-19](19-fos-native-v3-topology.md)).
 **Date:** 2026-09-11 (Updated 2026-10-09, Unified 2026-11-04)
 
 ## Decision
@@ -54,18 +54,19 @@ insert, replication factor, live-ingest reservation, and recovery window. A
 budget is feasible only when the slowest measured stage can sustain the
 required replay rate after reserving live-ingest capacity.
 
-For 2,000,000 request events/sec and a 15-minute recovery window, the minimum
-replay rate is 192,000,000 events/sec before live-ingest reservation. With a
-25% reservation, the pipeline must sustain 256,000,000 events/sec.
+As an illustrative calculation for 2,000,000 request events/sec and a 15-minute
+recovery window (beyond the documented 1,000,000 RPS benchmark target — see
+[docs/runbooks/high-scale-capacity-and-recovery.md](../runbooks/high-scale-capacity-and-recovery.md)),
+the minimum replay rate would be 192,000,000 events/sec before live-ingest
+reservation (256,000,000 events/sec with a 25% reservation).
 
 ## Consequences
 
-- The existing ClickHouse prototype remains diagnostic tooling under ADR-20;
-  `CLICKHOUSE_ENABLED` does not become a serving switch.
-- High-scale code must not import the current DuckLake commit/admission path
-  as its durable or deletion authority.
-- RUM vitals, RUM errors, request facts, and CMCD projections require separate
-  identities, watermarks, retention, and conservation checks.
-- A selected ClickHouse/Keeper operator, continuous-ingest vertical slice,
-  archive-only recovery test, differential canary, and rollback evidence are
-  required before enabling the runtime mode.
+- ClickHouse + PostgreSQL 16 + FOS batch archive (`high_scale`) is the single
+  serving and ingest architecture across all container deployments; the legacy
+  DuckLake/DuckDB serving tiers and `CLICKHOUSE_ENABLED` feature switch have
+  been retired.
+- RUM vitals, RUM errors, request facts, and CMCD projections maintain separate
+  identities, watermarks, retention rules, and publication/conservation checks.
+- Archive-backed cold-start recovery (`scripts/restore_from_fos.py`) and
+  pending-to-visible batch publication gates uphold FOS as recovery authority.

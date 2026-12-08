@@ -80,7 +80,7 @@ A budget miss is not a bug to fire-drill — it's a signal that the scale model 
 ## 3. Out of Scope
 
 - **Global SLOs.** This ADR is per-feature, not service-wide. Service SLOs (uptime, error rate) belong in [ADR-08 — Observability Strategy](08-observability.md).
-- **CI enforcement.** No linter checks for the budget block. The cost of enforcement (lint rule, parser, escape hatches) outweighs the benefit for a solo-dev project where every PR has a human reviewer (the author). Re-evaluate if/when the project grows beyond one regular contributor.
+- **CI enforcement.** No linter checks for the budget block. The cost of enforcement (lint rule, parser, escape hatches) outweighs the benefit compared to catching vague or missing budgets in PR code review. Re-evaluate if enforcement becomes useful at larger scale.
 - **Cost-per-request accounting.** Real-time cost attribution per endpoint (FOS Class A/B ops, CDN egress, DuckDB compute time) is a separate problem. The `storage_growth` and `scale_boundary` fields here are coarse-grained estimates for design-time reasoning, not finance-grade.
 - **Frontend perf budgets.** Bundle size, route-level LCP/TBT, and chart render time live in [docs/adr/05-frontend-rendering-boundary.md](05-frontend-rendering-boundary.md). This ADR is backend/API only.
 - **Cost-modeling for the existing endpoint catalog.** Retrofitting budgets to every endpoint is busywork; grandfather them and document on next material change.
@@ -89,10 +89,10 @@ A budget miss is not a bug to fire-drill — it's a signal that the scale model 
 
 | Scenario | Behavior |
 |---|---|
-| Author writes a vague budget (`"p95: fast enough"`) | Reviewer pushes back; if reviewer is the same person as author, they push back on themselves at re-read time. The format above gives concrete anchor points. |
+| Author writes a vague budget (`"p95: fast enough"`) | Reviewer pushes back at review time. The format above gives concrete anchor points. |
 | Budget turns out to be optimistic and the endpoint is slow in prod | Revise budget in a follow-up; investigate whether the design needs to change. Slow endpoint stays in production; revising the budget is the cheap path. |
 | Budget is so conservative it blocks a useful feature | Loosen it. The budget is a forcing function for thinking, not a contract with users. Document the loosening with a one-line rationale. |
-| PR author skips the budget block entirely | Reviewer flags it as a missing checklist item ([CONTRIBUTING.md](../../CONTRIBUTING.md)). For solo work, leaving it out is a signal to stop and think — not a bug. |
+| PR author skips the budget block entirely | Reviewer flags it as a missing checklist item ([CONTRIBUTING.md](../../CONTRIBUTING.md)). Treat an omitted budget as a prompt to measure before merging, not a fatal blocker. |
 | Endpoint genuinely cannot be budgeted (e.g., an open-ended user query) | State that explicitly: `"unbounded by design — capped at 30s server-side timeout, otherwise returns 504."` That IS the budget. |
 
 ## 5. Verification

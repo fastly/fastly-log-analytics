@@ -8,7 +8,7 @@
 > - **Metadata Storage ([ADR-22](22-postgres-only-metadata.md)):** Per-service SQLite metadata and `sqlite_migrations.py` (`PRAGMA user_version`) have been eliminated. Metadata schema evolution is defined in `backend/core/metadata/pg_schema.py` against unified PostgreSQL 16.
 > - **Table Schema ([ADR-21](21-high-scale-serving-architecture.md)):** Durable analytical serving runs on ClickHouse (`backend/high_scale/sql/*_schema.sql`, for example [`request_schema.sql`](../../backend/high_scale/sql/request_schema.sql)) and canonical FOS Archive Parquet rather than PyIceberg or DuckLake schema alteration methods.
 > - **Strict Invariants Preserved:** Additive-only schema changes and positional stability rules (`_FIELD_ORDER` and `WIRE_ORDER` in `field_registry.py` matching the Rust Scorer in `compute/scorer/`) remain active and mandatory.
-> - **Field order today:** `_FIELD_ORDER` (the DuckDB column order in `backend/core/storage/catalog.py`) was removed with that storage layer, and `WIRE_ORDER` was removed in v3.0.0-rc1. The wire order is now the order of [`LOG_FIELD_CATALOG`](../../backend/core/catalog.py) entries that have a VCL expression, which `REGISTRY` follows; `tests/core/test_field_registry.py::test_wire_order_matches_legacy_emission_order` checks it.
+> - **Field order today:** `_FIELD_ORDER` (the DuckDB column order in `backend/core/storage/catalog.py`) was removed with that storage layer, and `WIRE_ORDER` was removed in v3.0.0-beta1. The wire order is now the order of [`LOG_FIELD_CATALOG`](../../backend/core/catalog.py) entries that have a VCL expression, which `REGISTRY` follows; `tests/core/test_field_registry.py::test_wire_order_matches_legacy_emission_order` checks it.
 
 ## 1. Context & Motivation
 

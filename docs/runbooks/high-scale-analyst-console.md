@@ -36,10 +36,11 @@ Set it as a secret on the backend deployment only (the workers do not need it). 
 
 ## Provisioning
 
-The backend provisions every registered high-scale service at startup (`provision_configured_services`), using the
-application's own ClickHouse user, which therefore needs access management (the bundled ClickHouse chart sets
-`CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1`). It is idempotent. A failure is logged and leaves that service without
-an analyst console; it never blocks startup.
+The backend provisions every registered high-scale service at startup (`provision_configured_services`), using
+`CLICKHOUSE_PROVISION_USER`/`CLICKHOUSE_PROVISION_PASSWORD` when set or the application's own ClickHouse user
+otherwise (the bundled ClickHouse chart defaults `auth.accessManagement: false` for least privilege, so either
+set `auth.accessManagement=true` or enable `provisioner.enabled=true`). It is idempotent. A failure is logged and
+leaves that service without an analyst console; it never blocks startup.
 
 Statement order is deliberate: **each user's views are created and verified present before that user is granted
 anything.** A half-finished provision leaves a grantless user, never a leaky one. Provisioning also removes the
@@ -54,10 +55,10 @@ to serve, so even a mis-provisioned user fails closed.
 
 ## Keeping access management away from the application user (recommended)
 
-By default the application's own ClickHouse user provisions the identities, which requires it to hold access
-management (the ClickHouse chart sets `CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1`). Anything that can run SQL as that
-user could then mint users and grants. To avoid it, give provisioning its own account that is used only during
-backend startup and then closed:
+Without `CLICKHOUSE_PROVISION_USER`, the application's own ClickHouse user provisions the identities, which
+requires it to hold access management (`auth.accessManagement=true` in the ClickHouse chart, which defaults to
+`false`). Anything that can run SQL as that user could then mint users and grants. To avoid it, give
+provisioning its own account that is used only during provisioning and backend startup and then closed:
 
 1. **ClickHouse chart** (`deploy/chart/clickhouse`): set `provisioner.enabled=true`, `provisioner.password=<secret>`
    and `auth.accessManagement=false`. The chart then defines `fla_provisioner` in `users.d` (password read from
@@ -128,8 +129,9 @@ Things to know before applying it:
 
 ## Adding a service
 
-Nothing to do: it is provisioned the next time the backend starts. Until then analysts on that service see
-`console_unavailable_for_analysts`.
+Nothing to do: new high-scale services provision their console identities immediately during service provisioning
+(and again on backend startup). If provisioning fails (for instance, because the ClickHouse account lacks
+rights), analysts on that service see `console_unavailable_for_analysts` until repaired.
 
 ## Verifying
 

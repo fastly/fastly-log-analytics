@@ -4,7 +4,7 @@
 **Decided by:** v3 scalability review
 
 > [!NOTE]
-> **Superseded in v3.0.0-rc3 ([ADR-21](21-high-scale-serving-architecture.md)):**
+> **Superseded in v3.0.0-beta1 ([ADR-21](21-high-scale-serving-architecture.md)):**
 > Fastly Log Analytics now uses ClickHouse 24.8 + PostgreSQL 16 + stateless ingest workers (`python -m backend.high_scale.worker`) across all deployments. Per-service `.duckdb` files, local Parquet buffers, and pod-local Top-N rollup files have been removed. This ADR is retained as historical record of why file-backed DuckDB and pod-local rollups could not scale horizontally.
 
 ## Context

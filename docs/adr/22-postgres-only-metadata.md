@@ -2,7 +2,7 @@
 
 **Status:** Accepted
 **Decided by:** v3.0.0 PostgreSQL unification, superseding [ADR-15](15-multi-writer-topology.md)
-**Date:** 2026-09-24 (Updated 2026-11-04 for v3.0.0-rc3 unified ClickHouse architecture)
+**Date:** 2026-09-24 (Updated 2026-11-04 for v3.0.0-beta1 unified ClickHouse architecture)
 
 ---
 

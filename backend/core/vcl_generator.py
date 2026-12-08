@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
 import os
 import re
@@ -450,12 +451,305 @@ def validate_url_exclusion_regex(value: str) -> str:
             f"regex contains disallowed VCL/template sequence: {exc}",
         ) from exc
     try:
-        re.compile(cleaned)
+        parsed_regex = re.compile(cleaned)
     except re.error as exc:
         raise RegexValidationError(
             "invalid_regex", f"regex failed to compile: {exc.msg} at position {exc.pos}"
         ) from exc
+    _reject_redos_pattern(parsed_regex.pattern)
     return cleaned
+
+
+def _char_spec_for_category(cat: Any, sre_const: Any) -> frozenset[int] | None:
+    if cat == sre_const.CATEGORY_DIGIT:
+        return frozenset(range(ord("0"), ord("9") + 1))
+    if cat == sre_const.CATEGORY_WORD:
+        return frozenset(
+            {ord("_"), *range(ord("0"), ord("9") + 1), *range(ord("A"), ord("Z") + 1), *range(ord("a"), ord("z") + 1)}
+        )
+    if cat == sre_const.CATEGORY_SPACE:
+        return frozenset({9, 10, 11, 12, 13, 32})
+    return None
+
+
+def _can_match_empty(nodes: Any, sre_const: Any) -> bool:
+    for op, av in nodes:
+        if op in (sre_const.AT, sre_const.ASSERT, sre_const.ASSERT_NOT):
+            continue
+        if op in (sre_const.MAX_REPEAT, sre_const.MIN_REPEAT, sre_const.POSSESSIVE_REPEAT):
+            min_c, _max_c, sub = av
+            if min_c == 0 or _can_match_empty(sub, sre_const):
+                continue
+            return False
+        if op == sre_const.SUBPATTERN:
+            if _can_match_empty(av[-1], sre_const):
+                continue
+            return False
+        if op == sre_const.ATOMIC_GROUP:
+            if _can_match_empty(av, sre_const):
+                continue
+            return False
+        if op == sre_const.BRANCH:
+            if any(_can_match_empty(b, sre_const) for b in av[1]):
+                continue
+            return False
+        if op == sre_const.GROUPREF_EXISTS:
+            yes_sub = av[1]
+            no_sub = av[2]
+            if _can_match_empty(yes_sub, sre_const) or (no_sub is not None and _can_match_empty(no_sub, sre_const)):
+                continue
+            return False
+        return False
+    return True
+
+
+def _atom_first_chars(op: Any, av: Any, sre_const: Any) -> tuple[frozenset[int] | None, bool]:
+    """Return ``(first_char_ordinals_or_None_for_any, is_zero_width_or_nullable)``."""
+    if op in (sre_const.AT, sre_const.ASSERT, sre_const.ASSERT_NOT):
+        return frozenset(), True
+    if op == sre_const.LITERAL:
+        return frozenset({av}), False
+    if op in (sre_const.ANY, sre_const.NOT_LITERAL, sre_const.GROUPREF):
+        return None, False
+    if op == sre_const.CATEGORY:
+        return _char_spec_for_category(av, sre_const), False
+    if op == sre_const.IN:
+        chars: set[int] = set()
+        for item_op, item_av in av:
+            if item_op == sre_const.NEGATE:
+                return None, False
+            if item_op == sre_const.LITERAL:
+                chars.add(item_av)
+            elif item_op == sre_const.RANGE:
+                lo, hi = item_av
+                if hi - lo > 256:
+                    return None, False
+                chars.update(range(lo, hi + 1))
+            elif item_op == sre_const.CATEGORY:
+                cat_chars = _char_spec_for_category(item_av, sre_const)
+                if cat_chars is None:
+                    return None, False
+                chars.update(cat_chars)
+            else:
+                return None, False
+        return frozenset(chars), False
+    if op in (sre_const.MAX_REPEAT, sre_const.MIN_REPEAT, sre_const.POSSESSIVE_REPEAT):
+        min_c, _max_c, sub = av
+        sub_chars, sub_nullable = _first_chars_of_seq(sub, sre_const)
+        return sub_chars, (min_c == 0 or sub_nullable)
+    if op == sre_const.SUBPATTERN:
+        return _first_chars_of_seq(av[-1], sre_const)
+    if op == sre_const.ATOMIC_GROUP:
+        return _first_chars_of_seq(av, sre_const)
+    if op == sre_const.BRANCH:
+        union_chars: set[int] = set()
+        nullable = False
+        is_any = False
+        for branch in av[1]:
+            b_chars, b_null = _first_chars_of_seq(branch, sre_const)
+            nullable = nullable or b_null
+            if b_chars is None:
+                is_any = True
+            else:
+                union_chars.update(b_chars)
+        return (None if is_any else frozenset(union_chars)), nullable
+    if op == sre_const.GROUPREF_EXISTS:
+        yes_chars, yes_null = _first_chars_of_seq(av[1], sre_const)
+        if av[2] is None:
+            return yes_chars, True
+        no_chars, no_null = _first_chars_of_seq(av[2], sre_const)
+        if yes_chars is None or no_chars is None:
+            return None, (yes_null or no_null)
+        return (yes_chars | no_chars), (yes_null or no_null)
+    return None, False
+
+
+def _first_chars_of_seq(nodes: Any, sre_const: Any) -> tuple[frozenset[int] | None, bool]:
+    chars: set[int] = set()
+    is_any = False
+    for op, av in nodes:
+        node_chars, node_nullable = _atom_first_chars(op, av, sre_const)
+        if node_chars is None:
+            is_any = True
+        else:
+            chars.update(node_chars)
+        if not node_nullable:
+            return (None if is_any else frozenset(chars)), False
+    return (None if is_any else frozenset(chars)), True
+
+
+def _branches_share_first_char(branches: Any, sre_const: Any) -> bool:
+    seen_any = False
+    seen_chars: set[int] = set()
+    for branch in branches:
+        b_chars, _ = _first_chars_of_seq(branch, sre_const)
+        if b_chars is None:
+            if seen_any or seen_chars:
+                return True
+            seen_any = True
+        else:
+            if seen_any or (seen_chars & b_chars):
+                return True
+            seen_chars.update(b_chars)
+    return False
+
+
+def _chars_overlap(a: frozenset[int] | None, b: frozenset[int] | None) -> bool:
+    if a is None or b is None:
+        return True
+    return bool(a & b)
+
+
+def _has_nested_or_ambiguous_repetition(nodes: Any, in_repeat: bool = False) -> bool:
+    sre_const: Any = importlib.import_module("re._constants")
+
+    node_list = list(nodes)
+    chained_overlapping_unbounded = 0
+    repeat_ops = (sre_const.MAX_REPEAT, sre_const.MIN_REPEAT, sre_const.POSSESSIVE_REPEAT)
+    for idx, (op, av) in enumerate(node_list):
+        if op in repeat_ops:
+            min_c, max_c, sub = av
+            is_unbounded = max_c is sre_const.MAXREPEAT
+            repeats_multiple = is_unbounded or (isinstance(max_c, int) and max_c > 1)
+            if in_repeat and (repeats_multiple or min_c == 0 or _can_match_empty(sub, sre_const)):
+                return True
+            if is_unbounded and idx + 1 < len(node_list):
+                repeat_chars, _ = _first_chars_of_seq(sub, sre_const)
+                tail_chars, _ = _first_chars_of_seq(node_list[idx + 1 :], sre_const)
+                if tail_chars != frozenset() and _chars_overlap(repeat_chars, tail_chars):
+                    chained_overlapping_unbounded += 1
+                    if chained_overlapping_unbounded >= 3:
+                        return True
+            if _has_nested_or_ambiguous_repetition(sub, in_repeat=in_repeat or repeats_multiple):
+                return True
+        elif op == sre_const.SUBPATTERN:
+            if _has_nested_or_ambiguous_repetition(av[-1], in_repeat=in_repeat):
+                return True
+        elif op == sre_const.ATOMIC_GROUP:
+            if _has_nested_or_ambiguous_repetition(av, in_repeat=in_repeat):
+                return True
+        elif op in (sre_const.ASSERT, sre_const.ASSERT_NOT):
+            if _has_nested_or_ambiguous_repetition(av[1], in_repeat=in_repeat):
+                return True
+        elif op == sre_const.GROUPREF_EXISTS:
+            if _has_nested_or_ambiguous_repetition(av[1], in_repeat=in_repeat):
+                return True
+            if av[2] is not None and _has_nested_or_ambiguous_repetition(av[2], in_repeat=in_repeat):
+                return True
+        elif op == sre_const.GROUPREF:
+            if in_repeat:
+                return True
+        elif op == sre_const.BRANCH:
+            branches = av[1]
+            if in_repeat:
+                if any(_can_match_empty(b, sre_const) for b in branches):
+                    return True
+                if _branches_share_first_char(branches, sre_const):
+                    return True
+            if any(_has_nested_or_ambiguous_repetition(b, in_repeat=in_repeat) for b in branches):
+                return True
+    return False
+
+
+def _strip_group_prefix(inner: str) -> str:
+    if not inner.startswith("?"):
+        return inner
+    if inner.startswith(("?<=", "?<!")):
+        return inner[3:]
+    if inner.startswith(("?:", "?=", "?!", "?>")):
+        return inner[2:]
+    if inner.startswith("?P<"):
+        end = inner.find(">")
+        return inner[end + 1 :] if end != -1 else inner
+    return inner
+
+
+def _has_quantifier_multiple(pattern: str, idx: int) -> bool:
+    if idx >= len(pattern):
+        return False
+    ch = pattern[idx]
+    if ch in ("*", "+"):
+        return True
+    if ch == "{":
+        close = pattern.find("}", idx + 1)
+        if close != -1:
+            body = pattern[idx + 1 : close]
+            if "," in body:
+                hi = body.split(",", 1)[1].strip()
+                return hi == "" or (hi.isdigit() and int(hi) > 1)
+            if body.strip().isdigit():
+                return int(body.strip()) > 1
+    return False
+
+
+def _has_unfolded_overlapping_group_branches(pattern: str, sre_const: Any, sre_parse: Any) -> bool:
+    stack: list[list[int]] = []
+    i = 0
+    in_char_class = False
+    while i < len(pattern):
+        ch = pattern[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if in_char_class:
+            if ch == "]":
+                in_char_class = False
+            i += 1
+            continue
+        if ch == "[":
+            in_char_class = True
+            i += 1
+            if i < len(pattern) and pattern[i] == "^":
+                i += 1
+            if i < len(pattern) and pattern[i] == "]":
+                i += 1
+            continue
+        if ch == "(":
+            stack.append([i + 1])
+        elif ch == "|" and stack:
+            stack[-1].append(i)
+        elif ch == ")" and stack:
+            splits = stack.pop()
+            start = splits[0]
+            if len(splits) > 1 and _has_quantifier_multiple(pattern, i + 1):
+                raw_inner = pattern[start:i]
+                stripped = _strip_group_prefix(raw_inner)
+                shift = len(raw_inner) - len(stripped)
+                first_start = start + shift
+                if first_start <= splits[1]:
+                    cut_points = [first_start, *splits[1:], i]
+                    raw_branches = [
+                        pattern[cut_points[k] + (1 if k > 0 else 0) : cut_points[k + 1]]
+                        for k in range(len(cut_points) - 1)
+                    ]
+                    try:
+                        parsed_branches = [sre_parse.parse(b) for b in raw_branches]
+                    except re.error:
+                        parsed_branches = []
+                    if parsed_branches and (
+                        any(_can_match_empty(b, sre_const) for b in parsed_branches)
+                        or _branches_share_first_char(parsed_branches, sre_const)
+                    ):
+                        return True
+        i += 1
+    return False
+
+
+def _reject_redos_pattern(pattern: str) -> None:
+    sre_const: Any = importlib.import_module("re._constants")
+    sre_parse: Any = importlib.import_module("re._parser")
+
+    try:
+        parsed = sre_parse.parse(pattern)
+    except re.error as exc:
+        raise RegexValidationError("invalid_regex", f"regex failed to parse: {exc.msg} at position {exc.pos}") from exc
+    if _has_nested_or_ambiguous_repetition(parsed) or _has_unfolded_overlapping_group_branches(
+        pattern, sre_const, sre_parse
+    ):
+        raise RegexValidationError(
+            "redos",
+            "regex contains nested repetition quantifiers that risk catastrophic backtracking",
+        )
 
 
 def _falco_binary() -> str | None:
